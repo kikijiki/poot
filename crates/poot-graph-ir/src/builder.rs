@@ -1239,11 +1239,11 @@ impl Builder {
         a: Traced,
         b: Traced,
     ) -> Result<Traced, BuilderError> {
-        // `OpKind::Binary::infer` takes its output dtype from `ins[0]` alone and cannot distinguish this two-value call
+        // `infer_binary` takes its output dtype from `ins[0]` alone and cannot distinguish this two-value call
         // from `binary_scalar` (where a differing literal dtype is legitimate, baked as an immediate). Here both
         // operands are real buffers read by the planner's broadcast-value kernel at one element type (`fty(odt)`); a
         // dtype mismatch would reinterpret the other operand's bytes at the wrong width, so `emit` checks it for a
-        // binary equation of two values (R466-012, the one rule: `OpKind::infer`'s `Binary` arm).
+        // binary equation of two values (R466-012, the one rule: `infer_binary` in `op/infer.rs`).
         self.emit(OpKind::Binary(op), vec![self.operand(a)?, self.operand(b)?])
     }
 

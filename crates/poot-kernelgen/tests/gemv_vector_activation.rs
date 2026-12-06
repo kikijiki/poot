@@ -80,7 +80,7 @@ fn interpret(activation: kg::GemvActivation) -> Vec<u32> {
         .collect()
 }
 
-/// Mutation: in `gemv_body`, read group `g + 1` instead of `g` for the vector read; the outputs differ (or the
+/// Mutation: in `emit_activation_groups` (`contraction/gemv.rs`), read group `g + 1` instead of `g` for the vector read; the outputs differ (or the
 /// interpreter faults past the activation) and this row goes red.
 #[test]
 fn a_dense_vector_activation_read_matches_the_scalar_read_bit_for_bit() {

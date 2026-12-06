@@ -133,7 +133,15 @@ if [ -n "$no_device_lane" ] && [ ${#bank_cases[@]} -gt 0 ]; then
   echo "--no-device-lane excludes --bank-case: the pod runs the bank cases after the device lane" >&2; exit 2
 fi
 [[ $passes =~ ^[1-9][0-9]*$ ]] || { echo "--passes needs a positive number, got '$passes'" >&2; exit 2; }
-if [ -n "$calibrate" ] && [ -z "${calibrate_modes//[[:space:]]/}" ]; then echo "--calibrate-modes names no mode" >&2; exit 2; fi
+if [ -n "$calibrate" ]; then
+  [ -n "${calibrate_modes//[[:space:]]/}" ] || { echo "--calibrate-modes names no mode" >&2; exit 2; }
+  for mode in $calibrate_modes; do
+    case $mode in
+      tilings|indexed|gemv|packedgemv|packed|dense|fragment|heldout) ;;
+      *) echo "unknown --calibrate-modes mode '$mode' (expected tilings|indexed|gemv|packedgemv|packed|dense|fragment|heldout)" >&2; exit 2 ;;
+    esac
+  done
+fi
 if [ -z "$device_lane" ] && [ -z "$checkpoint_filter" ] && [ -z "$speed_model" ] && [ -z "$multi_gpu" ] && [ -z "$calibrate" ]; then
   echo "--no-device-lane needs --checkpoint-filter or --calibrate: nothing would run" >&2; exit 2
 fi
@@ -174,7 +182,7 @@ patch_elf() { # stock loader, no nix rpath, no debug info (the upload runs at ab
   patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 --remove-rpath "$1" 2>/dev/null || patchelf --remove-rpath "$1"
 }
 [ -n "$device_lane$multi_gpu$models" ] && need_archive=1
-exec 8>>/tmp/poot-heavy.lock; flock 8
+exec 8>>"${PTX_POD_HEAVY_LOCK:-/tmp/poot-heavy.lock}"; flock 8
 if [ -n "$need_archive" ]; then
 # 2. the archive. RUSTC_WRAPPER is cleared: a compile cache must not bake its paths into the binaries.
 RUSTC_WRAPPER= cargo nextest archive --lib --bins --tests ${release[@]+"${release[@]}"} \
@@ -269,9 +277,56 @@ save_xml() {
   mkdir -p "$(dirname "$2")"
   if ! extract "$1" | base64 -d | gunzip > "$2" || [ ! -s "$2" ]; then rm -f "$2"; lost "$1"; fi
 }
-if [ ${#bank_cases[@]} -gt 0 ]; then save_dir BANK "$work/bank"; fi
-if [ -n "$calibrate" ]; then save_dir CALIBRATE "$work/calibrate"; fi
-if [ -n "$speed_model" ]; then save_dir SPEED "$work/speed"; fi
+require_side_file() { # label path
+  if [ ! -s "$2" ]; then
+    echo "ptx-pod-lane: missing or empty $1 output file: $2" >&2
+    status=1
+  fi
+}
+if [ ${#bank_cases[@]} -gt 0 ]; then
+  save_dir BANK "$work/bank"
+  for case_id in "${bank_cases[@]}"; do
+    for pass in $(seq 1 "$passes"); do
+      require_side_file "bank ($case_id pass $pass)" "$work/bank/$case_id.$pass.json"
+    done
+  done
+fi
+if [ -n "$calibrate" ]; then
+  save_dir CALIBRATE "$work/calibrate"
+  for mode in $calibrate_modes; do
+    case $mode in
+      tilings|gemv)
+        require_side_file "calibrate $mode rows" "$work/calibrate/$mode/rows.tsv"
+        require_side_file "calibrate $mode entry" "$work/calibrate/$mode/entry.rs"
+        ;;
+      indexed)
+        require_side_file "calibrate indexed rows" "$work/calibrate/indexed/rows.tsv"
+        require_side_file "calibrate indexed choices" "$work/calibrate/indexed/choices.tsv"
+        require_side_file "calibrate indexed entry" "$work/calibrate/indexed/entry.rs"
+        ;;
+      packed|dense|packedgemv)
+        require_side_file "calibrate $mode rows" "$work/calibrate/$mode/rows.tsv"
+        ;;
+      fragment)
+        for sub in expert-prefill-packed-iq2xs-up expert-prefill-packed-iq4nl-down dense; do
+          require_side_file "calibrate fragment/$sub rows" "$work/calibrate/fragment/$sub/rows.tsv"
+        done
+        ;;
+      heldout)
+        for sub in expert-prefill-packed-q4k-up expert-prefill-packed-q4k-down; do
+          require_side_file "calibrate heldout/$sub rows" "$work/calibrate/heldout/$sub/rows.tsv"
+        done
+        ;;
+    esac
+  done
+fi
+if [ -n "$speed_model" ]; then
+  save_dir SPEED "$work/speed"
+  require_side_file "speed 1.exact" "$work/speed/1.exact.json"
+  require_side_file "speed 2.narrow" "$work/speed/2.narrow.json"
+  require_side_file "speed 3.narrow" "$work/speed/3.narrow.json"
+  require_side_file "speed 4.exact" "$work/speed/4.exact.json"
+fi
 if [ -n "$models" ]; then
   save_xml CHECKPOINT-RESULTS "$checkpoint_results"
   if [ -n "$checkpoint_lane" ]; then

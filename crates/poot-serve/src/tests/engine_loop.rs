@@ -2,6 +2,7 @@
 //! release registers, the engine thread's death, and the faults a step can end in.
 
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 
 use poot_llm::driver::{PrefixOutcome, Release};
 
@@ -1066,5 +1067,219 @@ fn an_engine_fault_resets_batch_size_to_zero() {
             "a panicked engine loop leaves batch_size at 0"
         );
         drop(engine);
+    }
+}
+
+/// POOT-1661: when the engine publishes `max_chain >= 2`, `Scheduler::step` dispatches
+/// `Work::Chain { steps }` sized to `min(max_chain, min_remaining)` whenever every scheduled row
+/// is decoding with a chainable sampler, shrinks to `remaining` near `max_new`, and falls back to
+/// `Work::Decode` when only 1 token remains or when any row has prefill work, a guided constraint,
+/// or logprobs.
+///
+/// Mutations: ignore `remaining` in `chain_steps` (emits `Chain { steps: 4 }` when only 1 or 3
+/// tokens remain); drop the guided or logprobs check in `chain_steps` (emits `Chain` for a guided
+/// or logprobs row).
+#[test]
+fn chained_decode_shrinks_to_remaining_and_falls_back_for_prefill_guided_and_logprobs() {
+    let nz = |n| NonZeroUsize::new(n).unwrap();
+    let step_works = |events: &[Event]| -> Vec<Vec<Work>> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Step(rows) => Some(rows.iter().map(|&(_, work)| work).collect()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Single request, `max_new = 10`, `max_chain = 4`:
+    //    Prefill (1 token) -> Chain(4) -> Chain(4) -> Decode(1 remaining).
+    {
+        let mut engine = RecordingEngine::new(1).picking(|_, at| vec![10 + at as u32]);
+        engine.max_chain = Some(nz(4));
+        let (_, _, submitted) = serve(&mut engine, vec![JobSpec::new("ab", 10)]);
+        let (_, event) = outcome(&submitted[0]);
+        let GenEvent::Done(done) = event else {
+            panic!("expected Done");
+        };
+        assert_eq!(done.tokens, (10..20).collect::<Vec<_>>());
+        assert_eq!(
+            step_works(&engine.events()),
+            vec![
+                vec![Work::Prefill { upto: 2 }],
+                vec![Work::Chain { steps: nz(4) }],
+                vec![Work::Chain { steps: nz(4) }],
+                vec![Work::Decode],
+            ]
+        );
+    }
+
+    // 2. Remaining < max_chain shrinks cleanly (`max_new = 4`: Prefill 1, then Chain(3)).
+    {
+        let mut engine = RecordingEngine::new(1).picking(|_, at| vec![20 + at as u32]);
+        engine.max_chain = Some(nz(4));
+        let (_, _, submitted) = serve(&mut engine, vec![JobSpec::new("ab", 4)]);
+        let GenEvent::Done(done) = outcome(&submitted[0]).1 else {
+            panic!("expected Done");
+        };
+        assert_eq!(done.tokens, vec![20, 21, 22, 23]);
+        assert_eq!(
+            step_works(&engine.events()),
+            vec![
+                vec![Work::Prefill { upto: 2 }],
+                vec![Work::Chain { steps: nz(3) }],
+            ]
+        );
+    }
+
+    // 3. Logprobs row alone and mixed with a plain row both fall back to `Work::Decode`.
+    {
+        let mut engine = RecordingEngine::new(2).picking(|_, at| vec![30 + at as u32]);
+        engine.max_chain = Some(nz(4));
+        let (_, _, submitted) = serve(
+            &mut engine,
+            vec![
+                JobSpec::new("ab", 4),
+                JobSpec::new("cd", 4).with_sampler(Sampler::greedy().with_logprobs(2)),
+            ],
+        );
+        let GenEvent::Done(plain) = outcome(&submitted[0]).1 else {
+            panic!("expected Done");
+        };
+        let GenEvent::Done(with_lp) = outcome(&submitted[1]).1 else {
+            panic!("expected Done");
+        };
+        assert_eq!(plain.tokens, vec![30, 31, 32, 33]);
+        assert_eq!(with_lp.logprobs.len(), 4);
+        assert!(
+            step_works(&engine.events())
+                .into_iter()
+                .flatten()
+                .all(|w| !matches!(w, Work::Chain { .. })),
+            "logprobs row prevents chaining in the batch"
+        );
+    }
+
+    // 4. Guided row mixed with a plain row falls back to `Work::Decode`.
+    {
+        let constraint = tiny_model()
+            .text()
+            .build_choice_constraint(&["c".to_string()])
+            .expect("choice constraint");
+        let mut engine = RecordingEngine::new(2).picking(|_, at| vec![40 + at as u32]);
+        engine.max_chain = Some(nz(4));
+        let (_, _, submitted) = serve(
+            &mut engine,
+            vec![
+                JobSpec::new("ab", 4),
+                JobSpec::new("cd", 4).with_sampler(Sampler::greedy().with_constraint(constraint)),
+            ],
+        );
+        assert!(matches!(outcome(&submitted[0]).1, GenEvent::Done(_)));
+        assert!(matches!(outcome(&submitted[1]).1, GenEvent::Done(_)));
+        assert!(
+            step_works(&engine.events())
+                .into_iter()
+                .flatten()
+                .all(|w| !matches!(w, Work::Chain { .. })),
+            "guided row prevents chaining in the batch"
+        );
+    }
+
+    // 5. Mixed prefill + decode batch falls back until all rows are decoding, then chains.
+    {
+        let mut engine = RecordingEngine::new(2).picking(|_, at| vec![50 + at as u32]);
+        engine.widest = 2;
+        engine.max_chain = Some(nz(4));
+        let (_, _, submitted) = serve(
+            &mut engine,
+            vec![JobSpec::new("ab", 6), JobSpec::new("abcdef", 6)],
+        );
+        assert!(matches!(outcome(&submitted[0]).1, GenEvent::Done(_)));
+        assert!(matches!(outcome(&submitted[1]).1, GenEvent::Done(_)));
+        let steps = step_works(&engine.events());
+        assert!(
+            steps.iter().any(|row_works| row_works
+                .iter()
+                .any(|w| matches!(w, Work::Prefill { .. }))
+                && row_works.iter().any(|w| matches!(w, Work::Decode))),
+            "while row 2 prefills, row 1 decodes unchained: {steps:?}"
+        );
+        assert!(
+            steps.iter().any(|row_works| row_works.len() == 2
+                && row_works.iter().all(|w| matches!(w, Work::Chain { .. }))),
+            "once both rows decode, the batch chains: {steps:?}"
+        );
+    }
+}
+
+/// POOT-1661: EOS and stop strings arriving mid-chain stop immediately, stream only kept pieces,
+/// commit only the kept prefix, and never emit tokens past the terminator.
+#[test]
+fn chained_decode_truncates_on_stop_sequence_and_eos_mid_chain() {
+    let nz = |n| NonZeroUsize::new(n).unwrap();
+
+    // 1. EOS at index 2 inside a 4-token chain (`[10]` from prefill, then `[11, 99, 13, 14]`).
+    {
+        let mut engine = RecordingEngine::new(1).picking(|_, at| match at {
+            0 => vec![10],
+            1 => vec![11],
+            2 => vec![99], // EOS
+            3 => vec![13],
+            _ => vec![14],
+        });
+        engine.max_chain = Some(nz(4));
+        let (_, _, submitted) = serve(&mut engine, vec![JobSpec::new("ab", 10).streaming()]);
+        let (pieces, event) = outcome(&submitted[0]);
+        let GenEvent::Done(done) = event else {
+            panic!("expected Done");
+        };
+        assert_eq!(done.finish, FinishReason::Eos);
+        assert_eq!(done.tokens, vec![10, 11]);
+        assert_eq!(pieces, vec!["<10>", "<11>"]);
+        let commits: Vec<usize> = engine
+            .events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Commit { kept, .. } => Some(kept),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            commits,
+            vec![1, 1],
+            "chain committed only the 1 token before EOS"
+        );
+    }
+
+    // 2. Stop string `<12><13>` mid-chain (`[10]` from prefill, then `[11, 12, 13, 14]`).
+    {
+        let mut engine = RecordingEngine::new(1).picking(|_, at| vec![10 + at as u32]);
+        engine.max_chain = Some(nz(4));
+        let (_, _, submitted) = serve(
+            &mut engine,
+            vec![JobSpec::new("ab", 10).stop("<12><13>").streaming()],
+        );
+        let (pieces, event) = outcome(&submitted[0]);
+        let GenEvent::Done(done) = event else {
+            panic!("expected Done");
+        };
+        assert_eq!(done.finish, FinishReason::Stop);
+        assert_eq!(done.tokens, vec![10, 11, 12, 13]);
+        assert_eq!(done.text, "<10><11>");
+        assert_eq!(pieces.concat(), "<10><11>");
+        let commits: Vec<usize> = engine
+            .events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Commit { kept, .. } => Some(kept),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            commits,
+            vec![1, 3],
+            "chain committed 3 tokens up through the stop string and dropped token 14"
+        );
     }
 }

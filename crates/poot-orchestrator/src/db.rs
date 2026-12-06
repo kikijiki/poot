@@ -29,7 +29,8 @@ pub(crate) use intents::{IntentOutcome, NewIntent, OpenIntent};
 pub(crate) use pods::Pod;
 pub(crate) use pool::{
     BackoffRow, GpuClassConfig, JobKind, JobState, Lease, LeaseState, OperationKind,
-    OperationState, PoolJob, PoolOperation, PoolPod, PoolPodState, SchedulerLeader,
+    OperationState, PodShapeSnapshot, PoolJob, PoolOperation, PoolPod, PoolPodState,
+    SchedulerLeader,
 };
 pub(crate) use reset::{ResetFacts, ResetSource, Unanswered, stored_schema};
 pub(crate) use runs::{

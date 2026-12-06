@@ -95,6 +95,18 @@ impl<D: Device> KernelTable<D> {
         self.resolved
     }
 
+    /// Artifacts this engine's kernel cache (register-probe lowers included) built by running the compiler.
+    pub(super) fn artifact_builds(&self) -> Option<u64> {
+        self.cache.as_ref().map(poot_codegen::KernelCache::builds)
+    }
+
+    /// Whether this engine has an enabled on-disk kernel artifact cache.
+    pub(super) fn artifact_cache_enabled(&self) -> bool {
+        self.cache
+            .as_ref()
+            .is_some_and(|cache| cache.dir().is_some())
+    }
+
     /// The planner's compile feedback from this engine's device, if its compiler can be asked (POOT-1505): the engine
     /// lowers each probe through its own kernel cache, the device compiles the kernel and reports its registers.
     fn register_feedback(

@@ -80,8 +80,8 @@ The AMD XDNA2 and Intel NPUs are experimental: `--backend xdna` or `vpu` opens o
 server or command runs a whole model on either alone. `poot-serve` and the library driver can split a model by step
 width over two devices (`--wide-device`), using `vpu` or `xdna` for the earlier pieces of each prompt. The Intel NPU
 serves completions over the split with shared state; AMD XDNA2 runs end-to-end contiguous-KV width splits paired with
-ROCm through the library driver (`open_split` / `Driver::placed` with host-staged KV handoff), while paged serving over
-`poot-serve` on XDNA2 is not yet verified. See [the width split](../architecture/npu.mdx#width-split).
+ROCm through the library driver (`open_split` / `Driver::placed`) with zero-copy shared dma-buf KV homes, while paged
+serving over `poot-serve` on XDNA2 is not yet verified. See [the width split](../architecture/npu.mdx#width-split).
 :::
 
 ## What runs where

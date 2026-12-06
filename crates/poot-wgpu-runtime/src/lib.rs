@@ -189,6 +189,10 @@ pub struct WgpuContext {
     blocked: Cell<std::time::Duration>,
     /// Whether the device imports dma-bufs another driver allocated ([`WgpuContext::import_dma_buf`]).
     imports_dma_buf: bool,
+    /// The memory domain of the adapter, read once at construction.
+    memory_domain: poot_target::MemoryDomain,
+    /// The PCI location of the adapter (`VK_EXT_pci_bus_info` on Vulkan), read once at construction.
+    pci_address: poot_target::Queried<poot_target::PciAddress>,
     /// What the device's memory costs to use with another device, timed as it opened.
     links: poot_target::LinkCalibration,
     /// The ownership transfers that go ahead of the next submission ([`WgpuContext::transfer_ownership`]).

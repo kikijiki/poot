@@ -34,6 +34,8 @@ pub struct PtxContext {
     /// The memory domain of this device, read once from the CUDA `INTEGRATED` attribute at construction
     /// ([`memory_domain_from_integrated`]).
     pub(crate) memory_domain: MemoryDomain,
+    /// The PCI location of this device (`cuDeviceGetPCIBusId`), read once at construction.
+    pub(crate) pci_address: poot_target::Queried<poot_target::PciAddress>,
     /// Card 552 (SC-006): true when this context was built via
     /// [`PtxContext::new_with_device_timing`], so [`PtxContext::launch_timed`] brackets each replay
     /// with one CUDA event pair instead of skipping timing (a plain [`PtxGraphExec::launch`] with no
@@ -113,6 +115,41 @@ fn measure_memory_domain(dev: sys::CUdevice) -> Result<MemoryDomain, PtxError> {
     }
     .map_err(PtxError::Driver)?;
     Ok(memory_domain_from_integrated(integrated))
+}
+
+/// Parse CUDA's `cuDeviceGetPCIBusId` string (`[domain]:[bus]:[device].[function]`, hexadecimal, 4- or
+/// 8-digit domain) into a [`poot_target::PciAddress`].
+pub(crate) fn pci_address_from_bus_id(bus_id: &str) -> Option<poot_target::PciAddress> {
+    let (domain, rest) = bus_id.trim().split_once(':')?;
+    let (bus, rest) = rest.split_once(':')?;
+    let (device, function) = rest.split_once('.')?;
+    let domain = u32::from_str_radix(domain, 16).ok()?;
+    let bus = u8::from_str_radix(bus, 16).ok()?;
+    let device = u8::from_str_radix(device, 16).ok().filter(|&d| d < 32)?;
+    let function = u8::from_str_radix(function, 16).ok().filter(|&f| f < 8)?;
+    Some(poot_target::PciAddress {
+        domain,
+        bus,
+        device,
+        function,
+    })
+}
+
+/// Queries `cuDeviceGetPCIBusId` for `dev`; [`poot_target::Queried::Unknown`] when the device is not on PCI
+/// or the driver refuses the query.
+fn measure_pci_address(dev: sys::CUdevice) -> poot_target::Queried<poot_target::PciAddress> {
+    let mut buf = [0 as std::ffi::c_char; 32];
+    // SAFETY: `dev` came from `result::device::get` at context construction, and `buf` holds 32 bytes.
+    let status = unsafe { sys::cuDeviceGetPCIBusId(buf.as_mut_ptr(), buf.len() as i32, dev) };
+    if status.result().is_err() {
+        return poot_target::Queried::Unknown;
+    }
+    buf[buf.len() - 1] = 0;
+    // SAFETY: `buf` ends in a NUL byte (`buf[31] = 0` above), so `CStr::from_ptr` stays within `buf`.
+    let Ok(text) = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_str() else {
+        return poot_target::Queried::Unknown;
+    };
+    pci_address_from_bus_id(text).map_or(poot_target::Queried::Unknown, poot_target::Queried::Known)
 }
 
 /// The `cuDeviceGetAttribute` values [`caps_from_attributes`] reads: the seam a test feeds sentinels
@@ -237,6 +274,7 @@ impl PtxContext {
         // returns this stored `Copy` instead of re-querying the driver.
         let device_caps = measure_device_caps(device)?;
         let memory_domain = measure_memory_domain(device)?;
+        let pci_address = measure_pci_address(device);
         Ok(PtxContext {
             upload: RefCell::new(UploadRing::new(Arc::clone(&owner))),
             owner,
@@ -244,6 +282,7 @@ impl PtxContext {
             capture: CaptureRetention::default(),
             device_caps,
             memory_domain,
+            pci_address,
             device_timing: false,
             peers: RefCell::new(Vec::new()),
         })
@@ -460,6 +499,11 @@ impl PtxContext {
     /// the CUDA `INTEGRATED` attribute at construction.
     pub fn memory_domain(&self) -> MemoryDomain {
         self.memory_domain
+    }
+
+    /// The PCI location of this device, read once from `cuDeviceGetPCIBusId` at construction.
+    pub fn pci_address(&self) -> poot_target::Queried<poot_target::PciAddress> {
+        self.pci_address
     }
 
     /// Overwrite an existing device buffer's contents in place (H2D to its stable address), e.g. to refresh a

@@ -1778,6 +1778,7 @@ mod tests {
             visibility_ns: Queried::Unknown,
             completion_wait_ns: Queried::Unknown,
             host_memory_bytes: Queried::Known(64 << 30),
+            pci_address: Queried::Unknown,
         };
         let gpu = |dram_channels| Target::Gpu {
             backend: Backend::Nvptx,
@@ -1868,6 +1869,7 @@ mod tests {
             visibility_ns: Queried::Unknown,
             completion_wait_ns: Queried::Unknown,
             host_memory_bytes: Queried::Known(64 << 30),
+            pci_address: Queried::Unknown,
         };
         let gpu = Target::Gpu {
             backend: Backend::Nvptx,

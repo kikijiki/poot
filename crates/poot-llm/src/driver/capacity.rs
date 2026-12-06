@@ -43,7 +43,9 @@ use poot_graph_plan::{
 use poot_models::io::InputId;
 use poot_runtime_common::host_memory::HOST_RESERVE_BYTES;
 use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters};
-use poot_target::{BufferStorage, MemoryDomain, MemoryTopology, ShareMechanism};
+use poot_target::{
+    BufferStorage, MemoryDomain, MemoryTopology, PciAddress, Queried, ShareMechanism,
+};
 
 use super::error::{DriverError, Unsupported};
 use super::placement::{Placed, Placement};
@@ -257,6 +259,8 @@ pub struct DeviceObservation {
     pub device: DeviceId,
     /// The device's target.
     pub target: Target,
+    /// The physical PCI location of the device ([`MemoryTopology::pci_address`]).
+    pub pci_address: Queried<PciAddress>,
     /// [`poot_executor::DeviceMemory::free_bytes`]: what the device could still allocate, or `None` where
     /// its runtime cannot say.
     pub free_bytes: Option<u64>,
@@ -280,6 +284,9 @@ impl Observation {
                     .find(|&&(id, _)| id == memory.device)
                     .map(|&(_, target)| target)
                     .expect("an executor reports the memory of its own devices"),
+                pci_address: targets
+                    .topology(memory.device)
+                    .map_or(Queried::Unknown, |topology| topology.pci_address),
                 free_bytes: memory.free_bytes,
                 held_bytes: memory.live.iter().fold(0u64, |sum, (_, snapshot)| {
                     sum.saturating_add(snapshot.live_bytes)
@@ -307,6 +314,25 @@ impl Observation {
 pub struct Budget {
     devices: BTreeMap<DeviceId, DeviceBudget>,
     host: Option<HostBudget>,
+    shared_devices: BTreeMap<PciAddress, SharedDeviceBudget>,
+}
+
+/// What one physical PCI GPU's shared allocation pool may take across two or more handles opened on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SharedDeviceBudget {
+    /// The handles at this [`PciAddress`].
+    devices: Vec<DeviceId>,
+    /// The bytes the physical GPU pool has for this process; `None` where any handle at it could not report
+    /// its free memory.
+    bytes: Option<u64>,
+    /// Bytes of `bytes` kept back: `reserve` per handle in [`Self::devices`].
+    reserve: u64,
+}
+
+impl SharedDeviceBudget {
+    fn available(&self) -> Option<u64> {
+        Some(self.bytes?.saturating_sub(self.reserve))
+    }
 }
 
 /// What the host's memory may take.
@@ -410,6 +436,32 @@ pub enum CapacityRefusal {
         /// Bytes the host may take.
         available: u64,
     },
+    /// What one physical PCI GPU's shared pool may take across two or more handles on it is not known, and
+    /// the footprint puts bytes on one of them.
+    #[error(
+        "the free memory of shared physical device {pci} is unknown, so the {required} bytes the plan puts on it cannot be admitted"
+    )]
+    UnknownSharedDevice {
+        /// The physical PCI device.
+        pci: PciAddress,
+        /// Bytes the footprint puts across its handles.
+        required: u64,
+    },
+    /// What the footprint puts across two or more handles on one physical PCI GPU, plus what the ledger still
+    /// charges them, exceeds that physical GPU pool's available bytes.
+    #[error(
+        "the plan puts {required} bytes across handles on physical device {pci} plus {charged} still charged, over the {available} its shared pool can give"
+    )]
+    OverSharedDevice {
+        /// The physical PCI device whose shared pool is exceeded.
+        pci: PciAddress,
+        /// Bytes the footprint owns across its handles.
+        required: u64,
+        /// Bytes the ledger still charges its handles.
+        charged: u64,
+        /// Bytes the shared physical GPU pool may take after per-handle reserves.
+        available: u64,
+    },
     /// Planning stopped before it had a footprint: what the candidate puts in a memory, or has one device
     /// reach, is more than that memory or the device's budget holds.
     #[error("planning cannot hold the candidate: {0}")]
@@ -493,6 +545,25 @@ impl Budget {
         self
     }
 
+    /// Budget the shared pool of physical PCI device `pci` at `bytes` (`None`: unknown) across `devices`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_shared_device(
+        mut self,
+        pci: PciAddress,
+        devices: &[DeviceId],
+        bytes: Option<u64>,
+    ) -> Self {
+        self.shared_devices.insert(
+            pci,
+            SharedDeviceBudget {
+                devices: devices.to_vec(),
+                bytes,
+                reserve: 0,
+            },
+        );
+        self
+    }
+
     /// The budget of the device behind `observation`, with `reserve` kept back. What the process may
     /// allocate is what the runtime says is free now plus what the process already holds, capped by the
     /// ceiling the device reported at open when it had one: the open-time figure alone would miss memory
@@ -523,6 +594,36 @@ impl Budget {
             };
             budget.devices.insert(*device, device_budget);
         }
+        let mut by_pci: BTreeMap<PciAddress, Vec<&DeviceObservation>> = BTreeMap::new();
+        for observed in &observation.devices {
+            if let Some(pci) = observed.pci_address.known() {
+                by_pci.entry(pci).or_default().push(observed);
+            }
+        }
+        for (pci, members) in by_pci {
+            if members.len() < 2 {
+                continue;
+            }
+            let held_on_pci = members
+                .iter()
+                .fold(0u64, |sum, member| sum.saturating_add(member.held_bytes));
+            let bytes = members.iter().try_fold(0u64, |pool, member| {
+                let live = member.free_bytes?.saturating_add(held_on_pci);
+                let capped = member
+                    .target
+                    .memory_budget_bytes()
+                    .map_or(live, |ceiling| live.min(ceiling));
+                Some(pool.max(capped))
+            });
+            budget.shared_devices.insert(
+                pci,
+                SharedDeviceBudget {
+                    devices: members.iter().map(|member| member.device).collect(),
+                    bytes,
+                    reserve: (members.len() as u64).saturating_mul(reserve),
+                },
+            );
+        }
         budget.host = observation.host.as_ref().map(|host| {
             let held = observation
                 .devices
@@ -552,21 +653,54 @@ impl Budget {
     }
 
     /// What `devices` may take together: each device with memory of its own its figure ([`Budget::available`]),
-    /// and the devices that allocate from the host's memory together no more than the host's figure, which each
-    /// of theirs is a share of. `None` where a figure that counts is unknown.
+    /// handles sharing one physical [`PciAddress`] together no more than that GPU pool's figure, and the devices
+    /// that allocate from the host's memory together no more than the host's figure. `None` where a figure that
+    /// counts is unknown.
     pub fn together(&self, devices: &[DeviceId]) -> Option<u64> {
         let in_host: &[DeviceId] = self.host.as_ref().map_or(&[], |host| &host.devices);
         let mut apart = 0u64;
-        let mut shared = None::<u64>;
+        let mut shared_host = None::<u64>;
+        let mut pci_host: BTreeMap<PciAddress, u64> = BTreeMap::new();
+        let mut pci_apart: BTreeMap<PciAddress, u64> = BTreeMap::new();
         for &device in devices {
             let bytes = self.available(device)?;
-            if in_host.contains(&device) {
-                shared = Some(shared.unwrap_or(0).saturating_add(bytes));
-            } else {
-                apart = apart.saturating_add(bytes);
+            let shared_pci = self
+                .shared_devices
+                .iter()
+                .find_map(|(&pci, group)| group.devices.contains(&device).then_some(pci));
+            match (shared_pci, in_host.contains(&device)) {
+                (Some(pci), true) => {
+                    let entry = pci_host.entry(pci).or_default();
+                    *entry = entry.saturating_add(bytes);
+                }
+                (Some(pci), false) => {
+                    let entry = pci_apart.entry(pci).or_default();
+                    *entry = entry.saturating_add(bytes);
+                }
+                (None, true) => {
+                    shared_host = Some(shared_host.unwrap_or(0).saturating_add(bytes));
+                }
+                (None, false) => {
+                    apart = apart.saturating_add(bytes);
+                }
             }
         }
-        let shared = match shared {
+        let pcis: std::collections::BTreeSet<PciAddress> =
+            pci_host.keys().chain(pci_apart.keys()).copied().collect();
+        for pci in pcis {
+            let cap = self.shared_devices.get(&pci)?.available()?;
+            let host_part = pci_host.get(&pci).copied().unwrap_or(0).min(cap);
+            let apart_part = pci_apart
+                .get(&pci)
+                .copied()
+                .unwrap_or(0)
+                .min(cap.saturating_sub(host_part));
+            if pci_host.contains_key(&pci) {
+                shared_host = Some(shared_host.unwrap_or(0).saturating_add(host_part));
+            }
+            apart = apart.saturating_add(apart_part);
+        }
+        let shared = match shared_host {
             Some(shares) => shares.min(self.host.as_ref()?.available()?),
             None => 0,
         };
@@ -574,8 +708,9 @@ impl Budget {
     }
 
     /// Admit `footprint` when, on every device it touches, its bytes plus what `ledger` still charges
-    /// fit the budget less its reserve; and when what it puts in the host's memory, its `Host` devices'
-    /// bytes and its host staging together, fits the host's figure beside what the ledger charges them.
+    /// fit the budget less its reserve; when handles sharing one physical [`PciAddress`] fit that GPU
+    /// pool's figure together; and when what it puts in the host's memory, its `Host` devices' bytes and
+    /// its host staging together, fits the host's figure beside what the ledger charges them.
     pub fn admit(&self, footprint: &Footprint, ledger: &Ledger) -> Result<(), CapacityRefusal> {
         for device in footprint.devices() {
             let required = footprint.device_bytes(device)?;
@@ -601,7 +736,41 @@ impl Budget {
                 });
             }
         }
+        self.admit_shared_devices(footprint, ledger)?;
         self.admit_host(footprint, ledger)
+    }
+
+    fn admit_shared_devices(
+        &self,
+        footprint: &Footprint,
+        ledger: &Ledger,
+    ) -> Result<(), CapacityRefusal> {
+        for (&pci, shared) in &self.shared_devices {
+            let mut required = 0u64;
+            let mut charged = 0u64;
+            for &device in &shared.devices {
+                required = required
+                    .checked_add(footprint.device_bytes(device)?)
+                    .ok_or(CapacityError::Overflow { device })?;
+                charged = charged.saturating_add(ledger.charged(device));
+            }
+            let needed = required.saturating_add(charged);
+            if needed == 0 {
+                continue;
+            }
+            let available = shared
+                .available()
+                .ok_or(CapacityRefusal::UnknownSharedDevice { pci, required })?;
+            if needed > available {
+                return Err(CapacityRefusal::OverSharedDevice {
+                    pci,
+                    required,
+                    charged,
+                    available,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn admit_host(&self, footprint: &Footprint, ledger: &Ledger) -> Result<(), CapacityRefusal> {
@@ -930,18 +1099,28 @@ impl CandidatePlanError {
                         available: free,
                     });
                 }
+                CoordinatorError::SharedDeviceMemory { pci, need, free } => {
+                    return Some(CapacityRefusal::OverSharedDevice {
+                        pci,
+                        required: need,
+                        charged: 0,
+                        available: free,
+                    });
+                }
                 _ => return None,
             },
             _ => return None,
         };
         match refused {
             AccountingError::CapacityExceeded { .. }
-            | AccountingError::DeviceCapacityExceeded { .. } => {
+            | AccountingError::DeviceCapacityExceeded { .. }
+            | AccountingError::SharedDeviceCapacityExceeded { .. } => {
                 Some(CapacityRefusal::Planning(refused))
             }
             AccountingError::Overflow { .. }
             | AccountingError::UnknownCapacity { .. }
-            | AccountingError::UnbudgetedDevice { .. } => None,
+            | AccountingError::UnbudgetedDevice { .. }
+            | AccountingError::UnbudgetedSharedDevice { .. } => None,
         }
     }
 }
@@ -1013,6 +1192,8 @@ pub struct FittedChunk {
     pub chunk: NonZeroUsize,
     /// What the chunk allocates, or `None` where the device's budget is unknown and nothing was admitted.
     pub footprint: Option<Footprint>,
+    /// Kernel artifacts the fit's planning pass built by running the compiler.
+    pub artifact_builds: u64,
 }
 
 /// Choose the prefill chunk of `shapes` on the one device of `targets` before the driver allocates a
@@ -1047,10 +1228,12 @@ pub fn fit_prefill_chunk(
         },
         observe,
     );
+    let artifact_builds = planner.kernels.builds();
     match fit {
         Ok(fit) => Ok(FittedChunk {
             chunk: fit.chosen,
             footprint: Some(fit.footprint),
+            artifact_builds,
         }),
         Err(FitError::Plan(error)) => Err(error.into()),
         Err(FitError::Footprint(error)) => Err(error.into()),
@@ -1062,6 +1245,7 @@ pub fn fit_prefill_chunk(
                 CapacityRefusal::UnknownBudget { .. } => Ok(FittedChunk {
                     chunk: candidates[0],
                     footprint: None,
+                    artifact_builds,
                 }),
                 refusal => Err(AdmitError::NoChunkFits {
                     chunk: candidate,
@@ -1985,6 +2169,9 @@ mod tests {
             CoordinatorError::UnknownHostMemory { need: 10 },
             CoordinatorError::Capacity(AccountingError::UnknownCapacity {
                 domain: DomainKey::Host,
+                reason: poot_graph_plan::multi_device::CapacityUnknown::MissingFigure {
+                    device: Some(D0),
+                },
             }),
         ] {
             let result = searched(refusal);
@@ -2012,6 +2199,7 @@ mod tests {
                     devices: vec![DeviceObservation {
                         device: D0,
                         target,
+                        pci_address: Queried::Unknown,
                         free_bytes: free,
                         held_bytes: held,
                     }],
@@ -2119,6 +2307,7 @@ mod tests {
             let device = |device, held_bytes| DeviceObservation {
                 device,
                 target,
+                pci_address: Queried::Unknown,
                 free_bytes: Some(1000),
                 held_bytes,
             };
@@ -2171,18 +2360,21 @@ mod tests {
                         DeviceObservation {
                             device: D0,
                             target,
+                            pci_address: Queried::Unknown,
                             free_bytes: Some(unified_free),
                             held_bytes: 0,
                         },
                         DeviceObservation {
                             device: D1,
                             target,
+                            pci_address: Queried::Unknown,
                             free_bytes: Some(unified_free),
                             held_bytes: 0,
                         },
                         DeviceObservation {
                             device: LOCAL,
                             target,
+                            pci_address: Queried::Unknown,
                             free_bytes: Some(16 << 30),
                             held_bytes: 0,
                         },
@@ -2534,5 +2726,131 @@ mod tests {
                 .admit(&resident.footprint, &ledger)
                 .is_err()
         );
+    }
+
+    /// POOT-1690 (R2): two handles opened on one physical PCI GPU (`ROCm` with a `1_120`-byte ceiling and
+    /// `Vulkan` with a `720`-byte ceiling on `0000:c6:00.0`) share one observed pool budget (`max` of the
+    /// handles' capped live pools less `reserve` per handle), cap `Budget::together`, refuse footprints that
+    /// exceed the shared pool (`OverSharedDevice`) or touch a shared pool with an unknown figure
+    /// (`UnknownSharedDevice`), and let `fit` step down past a candidate refused by
+    /// `SharedDeviceCapacityExceeded` or `SharedDeviceMemory`.
+    ///
+    /// Mutations, each red: omit `shared_devices` from `Budget::observed` (`over` admits and `together` sums
+    /// `1_090 + 710 = 1_800`); count only one `reserve` on `SharedDeviceBudget` (`exact + 1` admits); omit
+    /// `SharedDeviceCapacityExceeded` or `SharedDeviceMemory` from `CandidatePlanError::capacity_refusal`
+    /// (`fit` aborts with `FitError::Plan` instead of choosing the smaller candidate).
+    #[test]
+    fn two_handles_on_one_pci_gpu_share_one_observed_pool_budget_and_reserve_per_handle() {
+        let igpu = PciAddress {
+            domain: 0,
+            bus: 0xc6,
+            device: 0,
+            function: 0,
+        };
+        let target_with_ceiling = |ceiling: u64| {
+            let mut target = Target::Gpu {
+                backend: poot_target::Backend::SpirvVulkan,
+                caps: poot_test_util::device_caps::wgpu_rdna3_igpu(),
+            };
+            gpu_caps_mut(&mut target).memory_budget_bytes = Some(ceiling);
+            target
+        };
+        let rocm = target_with_ceiling(1_120);
+        let vulkan = target_with_ceiling(720);
+        let reserve = 10;
+        let observed = Budget::observed(
+            &Observation {
+                devices: vec![
+                    DeviceObservation {
+                        device: D0,
+                        target: rocm,
+                        pci_address: Queried::Known(igpu),
+                        free_bytes: Some(1_000),
+                        held_bytes: 120,
+                    },
+                    DeviceObservation {
+                        device: D1,
+                        target: vulkan,
+                        pci_address: Queried::Known(igpu),
+                        free_bytes: Some(720),
+                        held_bytes: 0,
+                    },
+                ],
+                host: Some(HostObservation {
+                    devices: vec![D0, D1],
+                    free_bytes: Some(HOST_RESERVE_BYTES + 2_000),
+                    staging_bytes: 0,
+                }),
+            },
+            reserve,
+        );
+        // Pool ceiling is `max(min(1000 + 120, 1120), min(720 + 120, 720)) = 1_120`, less `2 * 10 = 20` -> `1_100`.
+        assert_eq!(observed.together(&[D0, D1]), Some(1_100));
+
+        let footprint_of = |d0_bytes: u64, d1_bytes: u64| {
+            let mut fp = Footprint::new();
+            fp.insert(owner("rocm", D0, BufferRole::State, d0_bytes))
+                .unwrap();
+            fp.insert(owner("vulkan", D1, BufferRole::State, d1_bytes))
+                .unwrap();
+            fp
+        };
+        let ledger = Ledger::default();
+        assert_eq!(observed.admit(&footprint_of(600, 500), &ledger), Ok(()));
+        assert_eq!(
+            observed.admit(&footprint_of(601, 500), &ledger),
+            Err(CapacityRefusal::OverSharedDevice {
+                pci: igpu,
+                required: 1_101,
+                charged: 0,
+                available: 1_100,
+            })
+        );
+
+        let unknown_shared = Budget::new()
+            .with(D0, known(1_000))
+            .with(D1, known(1_000))
+            .with_shared_device(igpu, &[D0, D1], None);
+        assert_eq!(
+            unknown_shared.admit(&footprint_of(10, 0), &ledger),
+            Err(CapacityRefusal::UnknownSharedDevice {
+                pci: igpu,
+                required: 10,
+            })
+        );
+
+        let fit_result = fit(
+            &[64u32, 32, 16],
+            |&chunk| match chunk {
+                64 => Err(CandidatePlanError::Driver(DriverError::Unsupported(
+                    Unsupported::Residency(Box::new(ResidencyPlanError::Capacity(
+                        AccountingError::SharedDeviceCapacityExceeded {
+                            pci: igpu,
+                            required: 1_200,
+                            usable: 1_120,
+                        },
+                    ))),
+                ))),
+                32 => Err(CandidatePlanError::Driver(DriverError::Device(
+                    ExecError::Coordinator(Box::new(CoordinatorError::SharedDeviceMemory {
+                        pci: igpu,
+                        need: 1_150,
+                        free: 1_100,
+                    })),
+                ))),
+                _ => Ok(CandidatePlan {
+                    footprint: footprint_of(400, 400),
+                    residue: BTreeMap::new(),
+                    weight_bytes_read: 0,
+                    kernels_resolved: 0,
+                    planned_with: Vec::new(),
+                    compiles: 1,
+                }),
+            },
+            || observed.clone(),
+        )
+        .expect("smaller candidate fits after shared-GPU refusals");
+        assert_eq!(fit_result.chosen, 16);
+        assert_eq!(fit_result.rejected.len(), 2);
     }
 }

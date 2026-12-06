@@ -39,6 +39,10 @@ pub enum SharedMemory {
 pub struct DmaBuf {
     /// A descriptor of the allocation's dma-buf. Its pages live while any descriptor or import of it does.
     pub fd: OwnedFd,
+    /// Byte offset inside the dma-buf where the exported buffer starts: zero when the buffer begins at the
+    /// dma-buf's base, or the sub-allocation offset when the exporter packs smaller allocations into a larger
+    /// backing slab.
+    pub offset: u64,
     /// The size of the exported buffer.
     pub bytes: u64,
     /// The exporter's hold on its allocation, which every importer keeps with its buffer: the exporter's
@@ -630,8 +634,9 @@ pub trait Device {
     ///
     /// - per dispatch, only the work the backend cannot keep from one replay to the next: nothing (one graph
     ///   launch, a prerecorded command buffer or packet block), one encode (an API that cannot resubmit a command
-    ///   buffer), resetting the error word of a kernel that can trap, or, for a device that runs a dispatch over
-    ///   staging memory of its own, copying and cache-syncing its tensors;
+    ///   buffer), resetting the error word of a kernel that can trap, or, for a device that runs each dispatch
+    ///   synchronously over staging memory of its own (XDNA), copying and cache-syncing its tensors plus one
+    ///   command submission and completion wait per dispatch;
     /// - per submission, what a submission uses up: a command buffer and its encoder, a completion signal;
     /// - on a device opened to measure device time ([`Self::measures_device_time`]), the timing objects it
     ///   cannot reuse, which may be one per dispatch (a completion signal per packet) or sized by the dispatches

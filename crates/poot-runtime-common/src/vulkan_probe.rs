@@ -3,7 +3,7 @@
 //! once here, over the raw `ash` handles.
 
 use ash::{amd, vk};
-use poot_target::MemoryDomain;
+use poot_target::{MemoryDomain, PciAddress, Queried};
 
 /// The summed `VK_EXT_memory_budget` figures of a device's device-local heaps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +151,60 @@ pub unsafe fn amd_vulkan_shader_core(
     }
 }
 
+/// Convert `VK_EXT_pci_bus_info`'s four `u32` fields to a [`PciAddress`] when `bus`, `device` and
+/// `function` fit PCI's bounds (`bus <= 255`, `device < 32`, `function < 8`).
+fn pci_address_from_bus_info(
+    domain: u32,
+    bus: u32,
+    device: u32,
+    function: u32,
+) -> Option<PciAddress> {
+    let bus = u8::try_from(bus).ok()?;
+    let device = u8::try_from(device).ok().filter(|&d| d < 32)?;
+    let function = u8::try_from(function).ok().filter(|&f| f < 8)?;
+    Some(PciAddress {
+        domain,
+        bus,
+        device,
+        function,
+    })
+}
+
+/// A Vulkan device's PCI location (`VK_EXT_pci_bus_info`); [`Queried::Unknown`] when the driver does not
+/// implement the extension or reports out-of-range fields.
+///
+/// # Safety
+///
+/// `physical_device` must come from `instance`'s own enumeration, and `instance` must be live.
+pub unsafe fn pci_address(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> Queried<PciAddress> {
+    // SAFETY: the caller's contract makes both handles valid; `VK_EXT_pci_bus_info` is chained onto
+    // `vkGetPhysicalDeviceProperties2` only after `vkEnumerateDeviceExtensionProperties` lists it.
+    unsafe {
+        let Ok(extensions) = instance.enumerate_device_extension_properties(physical_device) else {
+            return Queried::Unknown;
+        };
+        let has_pci = extensions
+            .iter()
+            .any(|ext| ext.extension_name_as_c_str() == Ok(ash::ext::pci_bus_info::NAME));
+        if !has_pci {
+            return Queried::Unknown;
+        }
+        let mut bus_info = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut bus_info);
+        instance.get_physical_device_properties2(physical_device, &mut props);
+        pci_address_from_bus_info(
+            bus_info.pci_domain,
+            bus_info.pci_bus,
+            bus_info.pci_device,
+            bus_info.pci_function,
+        )
+        .map_or(Queried::Unknown, Queried::Known)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,5 +286,21 @@ mod tests {
             memory_domain(vk::PhysicalDeviceType::DISCRETE_GPU, &rebar),
             MemoryDomain::Local
         );
+    }
+
+    #[test]
+    fn pci_bus_info_is_converted_only_within_pci_bounds() {
+        assert_eq!(
+            pci_address_from_bus_info(0, 0xc6, 0, 0),
+            Some(PciAddress {
+                domain: 0,
+                bus: 0xc6,
+                device: 0,
+                function: 0,
+            })
+        );
+        assert_eq!(pci_address_from_bus_info(0, 256, 0, 0), None);
+        assert_eq!(pci_address_from_bus_info(0, 0xc6, 32, 0), None);
+        assert_eq!(pci_address_from_bus_info(0, 0xc6, 0, 8), None);
     }
 }

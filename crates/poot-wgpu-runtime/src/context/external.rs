@@ -151,11 +151,14 @@ impl WgpuContext {
     /// # Errors
     ///
     /// [`WgpuError::NoDmaBufImport`] on a device that cannot import, [`WgpuError::DmaBufTooSmall`] when the
-    /// dma-buf holds fewer bytes than the buffer, [`WgpuError::DmaBufMemory`] when no memory type of the device
-    /// takes it, or the Vulkan call that failed.
+    /// exported slice (`export_bytes`) or backing dma-buf holds fewer bytes than the buffer,
+    /// [`WgpuError::DmaBufAlignment`] when `offset` does not satisfy Vulkan's buffer alignment,
+    /// [`WgpuError::DmaBufMemory`] when no memory type of the device takes it, or the Vulkan call that failed.
     pub fn import_dma_buf(
         &self,
         fd: BorrowedFd<'_>,
+        offset: u64,
+        export_bytes: u64,
         storage: BufferStorage,
         elems: usize,
         exporter: Rc<dyn Any>,
@@ -164,12 +167,32 @@ impl WgpuContext {
         if !self.imports_dma_buf {
             return Err(WgpuError::NoDmaBufImport);
         }
-        let elems = elems.max(1);
-        let bytes = (elems * storage.element().byte_width()).div_ceil(4) * 4;
+        let logical_bytes =
+            elems
+                .checked_mul(storage.element().byte_width())
+                .ok_or(WgpuError::ImportTooLarge {
+                    bytes: usize::MAX,
+                    limit: self.max_buffer_size,
+                })?;
+        let bytes =
+            logical_bytes
+                .max(1)
+                .div_ceil(4)
+                .checked_mul(4)
+                .ok_or(WgpuError::ImportTooLarge {
+                    bytes: usize::MAX,
+                    limit: self.max_buffer_size,
+                })?;
         if bytes as u64 > self.max_buffer_size {
             return Err(WgpuError::ImportTooLarge {
                 bytes,
                 limit: self.max_buffer_size,
+            });
+        }
+        if logical_bytes as u64 > export_bytes {
+            return Err(WgpuError::DmaBufTooSmall {
+                need: logical_bytes as u64,
+                held: export_bytes,
             });
         }
         let fd = fd
@@ -179,6 +202,18 @@ impl WgpuContext {
         let held = seeker
             .seek(SeekFrom::End(0))
             .map_err(WgpuError::DmaBufDescriptor)?;
+        let slice_end = offset
+            .checked_add(export_bytes)
+            .ok_or(WgpuError::DmaBufTooSmall {
+                need: u64::MAX,
+                held,
+            })?;
+        if slice_end > held {
+            return Err(WgpuError::DmaBufTooSmall {
+                need: slice_end,
+                held,
+            });
+        }
         // SAFETY: `as_hal` yields the live wgpu-hal Vulkan device for the guard's lifetime; `imports_dma_buf`
         // established that it is one, with the extensions the calls below use.
         let hal = unsafe { self.device.as_hal::<Vulkan>() }.ok_or(WgpuError::NoDmaBufImport)?;
@@ -201,11 +236,20 @@ impl WgpuContext {
         let imported = (|| {
             // SAFETY: `raw` was just created on `device`.
             let needs = unsafe { device.get_buffer_memory_requirements(raw) };
-            if needs.size > held {
-                return Err(WgpuError::DmaBufTooSmall {
-                    need: needs.size,
-                    held,
+            if needs.alignment > 0 && !offset.is_multiple_of(needs.alignment) {
+                return Err(WgpuError::DmaBufAlignment {
+                    offset,
+                    alignment: needs.alignment,
                 });
+            }
+            let end = offset
+                .checked_add(needs.size)
+                .ok_or(WgpuError::DmaBufTooSmall {
+                    need: u64::MAX,
+                    held,
+                })?;
+            if end > held {
+                return Err(WgpuError::DmaBufTooSmall { need: end, held });
             }
             let mut takes = vk::MemoryFdPropertiesKHR::default();
             let loader = ash::khr::external_memory_fd::Device::new(instance, device);
@@ -231,19 +275,29 @@ impl WgpuContext {
             let mut import = vk::ImportMemoryFdInfoKHR::default()
                 .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
                 .fd(given.as_raw_fd());
+            // Vulkan VUID-vkBindBufferMemory-memory-01508 forbids a non-zero bind offset on a dedicated
+            // allocation: sub-allocated dma-buf slabs (such as ROCr's 2 MiB slabs) bind at `offset` over the
+            // whole imported slab (`held`), while zero-offset imports stay dedicated to `raw`.
             let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(raw);
-            let allocate = vk::MemoryAllocateInfo::default()
-                .allocation_size(needs.size)
-                .memory_type_index(kind)
-                .push_next(&mut import)
-                .push_next(&mut dedicated);
+            let allocate = if offset == 0 {
+                vk::MemoryAllocateInfo::default()
+                    .allocation_size(needs.size)
+                    .memory_type_index(kind)
+                    .push_next(&mut import)
+                    .push_next(&mut dedicated)
+            } else {
+                vk::MemoryAllocateInfo::default()
+                    .allocation_size(held)
+                    .memory_type_index(kind)
+                    .push_next(&mut import)
+            };
             // SAFETY: `allocate` and its chain outlive the call; a successful import takes `given`.
             let memory = unsafe { device.allocate_memory(&allocate, None) }
                 .map_err(vulkan("vkAllocateMemory"))?;
             // Vulkan owns the descriptor now and closes it with the memory.
             let _ = given.into_raw_fd();
-            // SAFETY: `memory` was imported for `raw`, which is unbound.
-            if let Err(error) = unsafe { device.bind_buffer_memory(raw, memory, 0) } {
+            // SAFETY: `memory` was imported for `raw`, which is unbound, and `offset + needs.size <= held`.
+            if let Err(error) = unsafe { device.bind_buffer_memory(raw, memory, offset) } {
                 // SAFETY: nothing uses `memory`.
                 unsafe { device.free_memory(memory, None) };
                 return Err(vulkan("vkBindBufferMemory")(error));
@@ -258,10 +312,10 @@ impl WgpuContext {
                 return Err(error);
             }
         };
-        // SAFETY: `raw` is bound to the whole of `memory`, `size` bytes of it, and both are handed to wgpu,
+        // SAFETY: `raw` is bound to `memory` at `offset` for `size` bytes, and both are handed to wgpu,
         // which destroys them when it destroys the buffer.
         let hal_buffer =
-            unsafe { wgpu_hal::vulkan::Buffer::from_raw_managed(raw, memory, 0, size) };
+            unsafe { wgpu_hal::vulkan::Buffer::from_raw_managed(raw, memory, offset, size) };
         drop(hal);
         // SAFETY: `hal_buffer` is of this device, made with the size and usages the descriptor states; its
         // bytes are the exporter's, which is what an initialized buffer needs.

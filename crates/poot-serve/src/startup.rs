@@ -79,12 +79,13 @@ impl Transport {
     }
 }
 
-/// What the operator asked of the engine plan: the backend, the placement, the draft policy, the expert
-/// pool and the KV cache dtype.
+/// What the operator asked of the engine plan: the backend, the placement, the draft policy, the
+/// decode chain depth, the expert pool and the KV cache dtype.
 pub(crate) fn engine_args(config: &ServeConfig, draft: DraftPolicy) -> EngineArgs {
     EngineArgs::new(config.backend, draft)
         .with_shape(config.rows, config.max_seq)
         .with_placement(config.placement_spec())
+        .with_decode_chain_steps(config.decode_chain_steps)
         .with_expert_pool(config.expert_pool)
         .with_kv_dtype(config.kv_dtype)
         .with_matmul_precision(config.matmul_precision)
@@ -327,6 +328,7 @@ fn spawn_engine(
                 placement = ?plan.placement,
                 model = plan.model,
                 rows = plan.rows(),
+                chain = plan.caps.chain.map(std::num::NonZeroUsize::get),
                 workload = ?plan.workload,
                 budget = ?plan.budget.devices,
                 host_staging_bytes = plan.budget.planned_host_staging_bytes,

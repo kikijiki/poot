@@ -1,6 +1,6 @@
-//! POOT-1254, POOT-1691, POOT-1707: whether a replay call waits for the device where the device says it waited on
-//! nothing, on a queue of replays deep enough to fill a driver's launch queue. A device whose replay waits on
-//! nothing of its own states a `Device::blocked_time` that a replay leaves unchanged, and states none where its
+//! POOT-1254, POOT-1691, POOT-1695, POOT-1707: whether a replay call waits for the device where the device says it
+//! waited on nothing, on a queue of replays deep enough to fill a driver's launch queue. A device whose replay waits
+//! on nothing of its own states a `Device::blocked_time` that a replay leaves unchanged, and states none where its
 //! driver may have held a call. This holds it to what it states. A device lane measures its own device with
 //! [`measure_deep_launch_queue`] and judges the figures with [`DeepQueueTiming::check`]. The tests of this module
 //! run the same measurement and the same rule on drivers of known behaviour on a virtual clock, so what the rule
@@ -22,12 +22,13 @@
 //! 4096 calls, once about 3000 launches are pending: with a launch that runs ten times as long as it takes to
 //! submit, a queue that blocks its last 58 calls still passes (28 at twenty times, 14 at forty, 7 at a hundred),
 //! and waits for whole batches of launches pass no more blocked calls than that. A single blocked call is limited
-//! only by the bound on the calls' total: at ten times, one that waits for 600 launches passes (30 ms on the
-//! virtual queue, with about 3100 launches pending), and at forty times one that waits for 200. A single slow call
-//! is not judged by itself, because the host can stall any one call. The printed slowest calls are for whoever
+//! only by the bounds on the calls' total and on the queue's depth: at ten times, where the depth rule refuses
+//! first, one that waits for 600 launches passes (30 ms on the virtual queue, with about 3100 launches pending),
+//! and at forty times, where the total bound does, one that waits for 200. A single slow call is not judged by
+//! itself, because the host can stall any one call. The printed slowest calls and first slow call are for whoever
 //! reads the run to explain. Of the calls a device states nothing for, the rule says nothing: the printed first
-//! call over half a launch in the whole queue shows a run how far past the device's own bound its driver held a
-//! call.
+//! call over half a launch, or over three median short-queue calls, in the whole queue shows a run how far past
+//! the device's own bound its driver held a call.
 //!
 //! "Ten times" is the launch's run over its submission. The guard measures a launch run alone, which also holds
 //! a synchronize, so the true ratio can be lower: with a synchronize of 40 us, a submission of 5 us and a
@@ -276,8 +277,8 @@ impl fmt::Display for Excess {
 }
 
 /// Why a deep queue does not show that its replay calls waited on nothing where `Device::blocked_time` says so. A
-/// refusal that shows what the device stated wrongly names `Device::blocked_time`; one that starts with
-/// "inconclusive" does not.
+/// refusal on what the device stated, or on calls over a bound that no one or two slow calls account for, names
+/// `Device::blocked_time`; one that starts with "inconclusive" does not.
 #[derive(Debug, thiserror::Error)]
 pub enum QueueRefusal {
     /// The device states no total for calls of the short queue.
@@ -328,11 +329,13 @@ pub enum QueueRefusal {
         /// The median call of the short queue.
         submit: Duration,
     },
-    /// The figures break a rule, and would break none without one or two slow calls that stand out from all
-    /// the other slow calls: too few to say what slowed them.
+    /// The figures break a rule, and taking one or two slow calls that stand out from all the other slow calls
+    /// out of the call sums (with the queue's total time left as measured) leaves the bounds satisfied: too few
+    /// to say what slowed them.
     #[error(
-        "inconclusive: {excess}. With these calls taken out of the sums, every rule holds: {calls}. One or two \
-         slow calls do not show what slowed them; keep this run's figures"
+        "inconclusive: {excess}. With these calls taken out of the call sums and the queue's total time left as \
+         measured, the bounds hold: {calls}. One or two slow calls do not show what slowed them; keep this run's \
+         figures"
     )]
     FewSlowCalls {
         /// The first rule the figures break.
@@ -343,10 +346,10 @@ pub enum QueueRefusal {
     /// The judged calls, taken together, were too slow.
     #[error(
         "`Device::blocked_time` says these replays waited on nothing, but the {calls} replay calls it states a \
-         total for took {launched:?} of the {total:?} the whole queue needed, over the bound {bound:?} \
+         total for took {launched:?} of the {total:?} the whole queue needed, longer than the bound {bound:?} \
          ({PACED_OVER_SUBMIT} median short-queue calls each), and no one or two calls that stand out account for \
-         it: they are paced by the device, so a replay waits for it. A host that stalled that many calls would \
-         look the same: read the slow calls in the figures"
+         it: either replays waited for the device or the host stalled that many calls; read the slow calls in \
+         the figures"
     )]
     Paced {
         /// How many calls the device states a total for.
@@ -361,10 +364,9 @@ pub enum QueueRefusal {
     /// One stretch of consecutive judged calls was too slow.
     #[error(
         "`Device::blocked_time` says these replays waited on nothing, but the {calls} replay calls from deep call \
-         {first} took {took:?} without the slowest of them, over the bound {bound:?} ({PACED_OVER_SUBMIT} median \
-         short-queue calls each), and no one or two calls that stand out account for it: they are paced by the \
-         device, so a replay waits for it once the queue is deep. A host that stalled that many calls would look \
-         the same: read the slow calls in the figures"
+         {first} took {took:?} without the slowest of them, longer than the bound {bound:?} ({PACED_OVER_SUBMIT} \
+         median short-queue calls each), and no one or two calls that stand out account for it: either replays \
+         waited for the device or the host stalled that many calls; read the slow calls in the figures"
     )]
     PacedStretch {
         /// The stretch's first call, counted from the start of the deep queue.
@@ -514,9 +516,9 @@ impl DeepQueueTiming {
         None
     }
 
-    /// Whether every rule would hold with the calls of `held` taken out of the sums. `over` are the stretches
-    /// over their bound.
-    fn keeps_every_rule_without(&self, held: &[DeepCall], over: &[Range<usize>]) -> bool {
+    /// Whether the bounds hold with the calls of `held` taken out of the call sums and `self.total` left as
+    /// measured. `over` are the stretches over their bound.
+    fn bounds_hold_without(&self, held: &[DeepCall], over: &[Range<usize>]) -> bool {
         let launched = self.judged_launched - held.iter().map(|call| call.took).sum::<Duration>();
         launched <= self.queue_bound()
             && self.got_deep(launched)
@@ -531,10 +533,10 @@ impl DeepQueueTiming {
             })
     }
 
-    /// The one or two calls that account for a refusal, if there are such calls: slow ones, without which every
-    /// rule would hold, and which stand out, each more than [`STAND_OUT`] times as long as every other slow call
-    /// under the broken rules. Calls of like length are a pattern, even where two of them would be enough to
-    /// bring the figures within a bound.
+    /// The one or two calls that account for a refusal, if there are such calls: slow ones, without which in the
+    /// call sums (and with `self.total` left as measured) the bounds hold, and which stand out, each more than
+    /// [`STAND_OUT`] times as long as every other slow call under the broken rules. Calls of like length are a
+    /// pattern, even where two of them would be enough to bring the figures within a bound.
     fn few_calls_that_account(&self) -> Option<DeepCalls> {
         let over: Vec<Range<usize>> = self
             .stretches()
@@ -558,7 +560,7 @@ impl DeepQueueTiming {
             let stand_out = others
                 .first()
                 .is_none_or(|next| held[count - 1].took > next.took * STAND_OUT);
-            (stand_out && self.keeps_every_rule_without(held, &over)).then(|| {
+            (stand_out && self.bounds_hold_without(held, &over)).then(|| {
                 let mut held = held.to_vec();
                 held.sort_by_key(|call| call.at);
                 DeepCalls(held)
@@ -653,10 +655,12 @@ impl fmt::Display for DeepQueueTiming {
             ..
         } = self;
         let half_a_launch = *alone / 2;
+        let slow_over = self.slow_over();
         let judged = &calls[..*stated];
         let over_half = judged.iter().filter(|&&call| call > half_a_launch);
-        let over_slow = judged.iter().filter(|&&call| call > self.slow_over());
+        let over_slow = judged.iter().filter(|&&call| call > slow_over);
         let first_over_half = calls.iter().position(|&call| call > half_a_launch);
+        let first_over_slow = calls.iter().position(|&call| call > slow_over);
         let stretch = self.slowest_stretch();
         write!(
             f,
@@ -665,7 +669,7 @@ impl fmt::Display for DeepQueueTiming {
              {judged_launched:?}; among them: calls over half a launch: {}, over {PACED_OVER_SUBMIT} median \
              short-queue calls: {}; slowest {} calls in a row without their slowest {:?} (from deep call {}); \
              slowest {LISTED_CALLS} calls: {}; first call over half a launch in the whole queue: \
-             {first_over_half:?}",
+             {first_over_half:?}, over {PACED_OVER_SUBMIT} median short-queue calls: {first_over_slow:?}",
             calls.len(),
             over_half.count(),
             over_slow.count(),
@@ -878,7 +882,12 @@ mod tests {
                 matches!(refusal, QueueRefusal::Paced { .. }),
                 "bound {bound}, depth {depth}: {refusal}"
             );
-            assert!(refusal.to_string().contains("they are paced by the device"));
+            let text = refusal.to_string();
+            assert!(
+                text.contains("longer than the bound")
+                    && text.contains("either replays waited for the device or the host stalled"),
+                "bound {bound}, depth {depth}: {text}"
+            );
         }
     }
 
@@ -974,7 +983,12 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(refusal, QueueRefusal::Paced { .. }), "{refusal}");
-        assert!(refusal.to_string().contains("they are paced by the device"));
+        let text = refusal.to_string();
+        assert!(
+            text.contains("longer than the bound")
+                && text.contains("either replays waited for the device or the host stalled"),
+            "{text}"
+        );
     }
 
     /// A driver that holds 64 launches pending, or 2100, blocks for most of the deep queue. With 2100 the
@@ -1053,63 +1067,77 @@ mod tests {
     }
 
     /// A driver that never blocks, on a host that stalls one or two calls past a bound: the queue is refused,
-    /// as inconclusive, with those calls and with no cause.
+    /// as inconclusive, with those calls, with what was computed and with no cause.
     #[test]
     fn a_refusal_that_one_or_two_slow_calls_account_for_names_no_cause() {
-        // The stalls, the submit and run times of a launch, and the calls the refusal must name.
+        // The stalls, the submit, run and synchronize times of a launch, and the calls the refusal must name.
         type Case = (
             &'static str,
             &'static [(usize, Duration)],
-            (Duration, Duration),
+            (Duration, Duration, Duration),
             &'static [usize],
         );
-        const CASES: [Case; 6] = [
+        const CASES: [Case; 7] = [
             (
                 "one stall past the queue's bound",
                 &[(1981, us(25_000))],
-                (us(3), us(200)),
+                (us(3), us(200), us(10)),
                 &[1981],
             ),
             (
                 "one stall of most of the queue's time",
                 &[(1981, us(100_000))],
-                (us(5), us(50)),
+                (us(5), us(50), us(10)),
                 &[1981],
             ),
             (
                 "two stalls in one stretch",
                 &[(1981, us(1_600)), (2081, us(1_600))],
-                (us(3), us(200)),
+                (us(3), us(200), us(10)),
                 &[1981, 2081],
             ),
             (
                 "two stalls past the queue's bound together",
                 &[(1981, us(13_000)), (2981, us(13_000))],
-                (us(3), us(200)),
+                (us(3), us(200), us(10)),
                 &[1981, 2981],
             ),
             (
                 "one stall under the time bounds that leaves the queue shallow",
                 &[(1981, us(35_000))],
-                (us(5), us(50)),
+                (us(5), us(50), us(10)),
                 &[1981],
             ),
             (
                 "two stalls in one stretch beside a longer one the bounds allow",
                 &[(481, us(20_000)), (1981, us(1_600)), (2081, us(1_600))],
-                (us(3), us(200)),
+                (us(3), us(200), us(10)),
                 &[1981, 2081],
             ),
+            (
+                "one stall that masks a shallow queue's total time",
+                &[(1981, us(100_000))],
+                (us(5), us(8), us(60)),
+                &[1981],
+            ),
         ];
-        for (case, stalls, (submit, execute), named) in CASES {
+        for (case, stalls, (submit, execute, sync), named) in CASES {
             let driver = Driver {
                 stalls,
                 ..NEVER_BLOCKS
             };
-            let text = judge_at(driver, submit, execute, us(10))
+            let text = judge_at(driver, submit, execute, sync)
                 .expect_err(case)
                 .to_string();
             assert!(text.starts_with("inconclusive: "), "{case}: {text}");
+            assert!(
+                text.contains(
+                    "With these calls taken out of the call sums and the queue's total time left as measured, \
+                     the bounds hold: "
+                ),
+                "{case}: {text}"
+            );
+            assert!(!text.contains("every rule holds"), "{case}: {text}");
             for cause in ["wait", "paced", "blocked_time", "stall", "too light"] {
                 assert!(!text.contains(cause), "{case} says {cause:?}: {text}");
             }
@@ -1123,14 +1151,15 @@ mod tests {
         }
     }
 
-    /// Slow calls that no one or two account for: the refusal keeps its cause, and says what else would look
-    /// the same. Mutations, one for each case in order: allow three calls; in `keeps_every_rule_without`, drop
-    /// the queue's bound, then the stretches' bound; in `few_calls_that_account`, drop the test that the calls
-    /// stand out.
+    /// Slow calls that no one or two account for: the refusal states that the calls took longer than the bound
+    /// and that either replays waited or the host stalled, without calling it device pacing. Mutations, one for
+    /// each case in order: allow three calls; in `bounds_hold_without`, drop the queue's bound, then the
+    /// stretches' bound; in `few_calls_that_account`, drop the test that the calls stand out, then lower
+    /// `STAND_OUT` to 1.
     #[test]
     fn slow_calls_that_two_do_not_account_for_are_refused_with_the_cause() {
         type Case = (&'static str, &'static [(usize, Duration)]);
-        const CASES: [Case; 4] = [
+        const CASES: [Case; 5] = [
             (
                 "three in one stretch",
                 &[(1981, us(1_600)), (2031, us(1_600)), (2081, us(1_600))],
@@ -1157,6 +1186,10 @@ mod tests {
                     }
                 },
             ),
+            (
+                "two in one stretch that are not more than twice a third",
+                &[(1981, us(1_600)), (2031, us(1_600)), (2081, us(900))],
+            ),
         ];
         for (case, stalls) in CASES {
             let driver = Driver {
@@ -1167,20 +1200,18 @@ mod tests {
                 .expect_err(case)
                 .to_string();
             assert!(text.contains("`Device::blocked_time`"), "{case}: {text}");
+            assert!(text.contains("longer than the bound"), "{case}: {text}");
             assert!(
-                text.contains("they are paced by the device"),
+                text.contains("either replays waited for the device or the host stalled"),
                 "{case}: {text}"
             );
-            assert!(
-                text.contains("A host that stalled that many calls would look the same"),
-                "{case}: {text}"
-            );
+            assert!(!text.contains("paced"), "{case}: {text}");
         }
     }
 
     /// A queue that fills late is refused by only a little more than one blocked call at some depths: taking
-    /// two calls out then brings it within the bound, and the many other slow calls still show the wait. No
-    /// depth of a full queue may end as inconclusive over a few calls.
+    /// two calls out then brings it within the bound, and the many other slow calls still keep it from ending
+    /// as inconclusive over a few calls.
     #[test]
     fn a_full_queue_refused_by_a_narrow_margin_keeps_its_cause() {
         for execute in [us(50), us(52)] {
@@ -1197,7 +1228,9 @@ mod tests {
                 let text = refusal.to_string();
                 assert!(
                     text.contains("`Device::blocked_time`")
-                        && text.contains("they are paced by the device"),
+                        && text.contains("longer than the bound")
+                        && text
+                            .contains("either replays waited for the device or the host stalled"),
                     "depth {depth}, launch {execute:?}: {text}"
                 );
             }
@@ -1223,14 +1256,16 @@ mod tests {
             let text = judge(driver).unwrap_err().to_string();
             assert!(
                 text.contains("`Device::blocked_time`")
-                    && text.contains("they are paced by the device"),
+                    && text.contains("longer than the bound")
+                    && text.contains("either replays waited for the device or the host stalled"),
                 "depth {depth}, batches of {drain}: {text}"
             );
         }
     }
 
-    /// The figures a receipt quotes, to the letter: how many calls were slow by each measure and which the
-    /// slowest were. Mutation: drop either count or the list from the `Display`; the text differs.
+    /// The figures a receipt quotes, to the letter: how many calls were slow by each measure, which the slowest
+    /// were, and where in the queue a call first passed each threshold. Mutation: drop a count, the list or a
+    /// first-call place from the `Display`; the text differs.
     #[test]
     fn the_printed_figures_count_and_place_the_slow_calls() {
         // Two stalls past half a launch run alone, and one only past three short-queue calls.
@@ -1248,7 +1283,7 @@ mod tests {
              without their slowest 1.275ms (from deep call 0); slowest 8 calls: 2.005ms (deep call 2981), \
              1.005ms (deep call 1981), 25µs (deep call 3481), 5µs (deep call 0), 5µs (deep call 1), 5µs (deep \
              call 2), 5µs (deep call 3), 5µs (deep call 4); first call over half a launch in the whole queue: \
-             Some(1981)"
+             Some(1981), over 3 median short-queue calls: Some(1981)"
         );
         // A device that states a total below a bound, over a driver that holds calls further on: how many calls
         // are judged, and where in the whole queue the driver first held one.
@@ -1265,11 +1300,14 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.ends_with("first call over half a launch in the whole queue: Some(2222)"),
+            text.ends_with(
+                "first call over half a launch in the whole queue: Some(2222), over 3 median short-queue \
+                 calls: Some(2222)"
+            ),
             "{text}"
         );
         // A synchronize longer than a launch runs: no held call is over half of the launch run alone, and the
-        // count over three short-queue calls still shows them.
+        // count and first place over three short-queue calls still show them.
         let refused = Driver {
             depth: 3200,
             ..NEVER_BLOCKS
@@ -1282,7 +1320,10 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.ends_with("first call over half a launch in the whole queue: None"),
+            text.ends_with(
+                "first call over half a launch in the whole queue: None, over 3 median short-queue calls: \
+                 Some(3555)"
+            ),
             "{text}"
         );
     }
@@ -1298,7 +1339,7 @@ mod tests {
         );
         assert!(refusal.to_string().contains("depth claim is unproven"));
         // Two slow calls in that queue do not account for it: it is as shallow without them. Mutation: in
-        // `keeps_every_rule_without`, drop the depth.
+        // `bounds_hold_without`, drop the depth.
         let two_slow = Driver {
             stalls: const { &[(1000, us(100)), (2000, us(100))] },
             ..NEVER_BLOCKS

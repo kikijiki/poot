@@ -4,7 +4,9 @@ refused at publication."""
 
 import fcntl
 import os
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -317,6 +319,9 @@ class RunQuietCellWithTheGate(unittest.TestCase):
 
 
 class FakeMeter:
+    def __init__(self, *_args, **_kwargs):
+        pass
+
     def __enter__(self):
         return self
 
@@ -380,6 +385,186 @@ class PublicationRefusesTheRunner(unittest.TestCase):
         rows = [self.row() for _ in range(5)]
         rows[3] = self.row(binary_sha256="b" * 64)
         self.assertIn("is not the recorded build", perf_page.contract_exclusion(rows, receipts.POLICY))
+
+
+class MemAvailableAndLockHolderTests(unittest.TestCase):
+    """R2-C6-015: record MemAvailable and device-lock holders before and after each cell, marking foreign holders contended."""
+
+    def test_load_meter_records_mem_available_and_lock_holders_before_and_after(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "proc"
+            proc.mkdir()
+            lock_file = Path(tmp) / "poot-gpu.lock"
+            lock_file.write_text("")
+            st = os.stat(lock_file)
+            dev_ino = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+
+            me = os.getpid()
+            fake_proc(proc, 0, 4, {me: (0, 1)})
+            (proc / str(me) / "comm").write_text("bench-runner\n")
+            (proc / "meminfo").write_text("MemTotal: 1000000 kB\nMemAvailable: 500000 kB\n")
+            (proc / "locks").write_text(f"1: FLOCK  ADVISORY  WRITE {me} {dev_ino} 0 EOF\n")
+
+            def update(window):
+                # Memory drops during the cell while our own PID continues to hold the lock.
+                (proc / "meminfo").write_text("MemTotal: 1000000 kB\nMemAvailable: 400000 kB\n")
+
+            out = run_windows(proc, 2, update, gpu=FakeGpu(0), lock_paths=(str(lock_file),)).result()
+            self.assertEqual(out["mem_available_before_bytes"], 500000 * 1024)
+            self.assertEqual(out["mem_available_after_bytes"], 400000 * 1024)
+            self.assertEqual(out["device_locks"]["before"][str(lock_file)], [{"pid": me, "comm": "bench-runner"}])
+            self.assertEqual(out["device_locks"]["after"][str(lock_file)], [{"pid": me, "comm": "bench-runner"}])
+            self.assertEqual(out["device_locks"]["foreign_holders"], [])
+            self.assertFalse(out["contended"])
+
+    def test_foreign_lock_holder_marks_cell_contended(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "proc"
+            proc.mkdir()
+            lock_file = Path(tmp) / "poot-gpu.lock"
+            lock_file.write_text("")
+            st = os.stat(lock_file)
+            dev_ino = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+
+            me = os.getpid()
+            foreign_pid = 999999
+            fake_proc(proc, 0, 4, {me: (0, 1), foreign_pid: (0, 1)})
+            (proc / str(foreign_pid) / "comm").write_text("other-lane\n")
+            (proc / "meminfo").write_text("MemAvailable: 500000 kB\n")
+            (proc / "locks").write_text(f"1: FLOCK  ADVISORY  WRITE {foreign_pid} {dev_ino} 0 EOF\n")
+
+            out = run_windows(proc, 2, lambda _w: None, gpu=FakeGpu(0), lock_paths=(str(lock_file),)).result()
+            self.assertTrue(out["contended"])
+            self.assertEqual(
+                out["device_locks"]["foreign_holders"],
+                [{"lock": str(lock_file), "pid": foreign_pid, "comm": "other-lane"}],
+            )
+            self.assertIn("other-lane", out["contention"]["contenders"])
+
+    def test_real_flock_is_visible_through_device_locks_holders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_file = str(Path(tmp) / "test.lock")
+            with device_locks.held((lock_file,)):
+                seen = device_locks.holders((lock_file,))
+                pids = [entry["pid"] for entry in seen[lock_file]]
+                self.assertIn(os.getpid(), pids)
+
+    def test_run_quiet_cell_snapshots_locks_before_releasing_them_with_queued_waiter(self):
+        """Regression test (rv1261 Finding 1): a foreign process legitimately queued on flock must not poison a clean cell."""
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_file = str(Path(tmp) / "gpu.lock")
+            pid_file = Path(tmp) / "waiter.pid"
+            waiting_file = Path(tmp) / "waiter.waiting"
+            stop_file = Path(tmp) / "waiter.stop"
+            waiter_pid = None
+
+            # Double-fork so the waiter is reparented outside our process tree (genuinely foreign to LoadMeter).
+            spawner = (
+                "import fcntl, os, pathlib, time\n"
+                f"lock_path = {lock_file!r}\n"
+                f"pid_path = pathlib.Path({str(pid_file)!r})\n"
+                f"waiting_path = pathlib.Path({str(waiting_file)!r})\n"
+                f"stop_path = pathlib.Path({str(stop_file)!r})\n"
+                "pid = os.fork()\n"
+                "if pid == 0:\n"
+                "    os.setsid()\n"
+                "    pid_path.write_text(str(os.getpid()))\n"
+                "    with open(lock_path, 'a') as handle:\n"
+                "        waiting_path.write_text('1')\n"
+                "        fcntl.flock(handle, fcntl.LOCK_EX)\n"
+                "        deadline = time.monotonic() + 10.0\n"
+                "        while not stop_path.exists() and time.monotonic() < deadline:\n"
+                "            time.sleep(0.01)\n"
+                "    os._exit(0)\n"
+                "os._exit(0)\n"
+            )
+
+            def once():
+                nonlocal waiter_pid
+                subprocess.run([sys.executable, "-c", spawner], check=True)
+                deadline = time.monotonic() + 5.0
+                while not (pid_file.exists() and waiting_file.exists()):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("queued flock waiter did not start in time")
+                    time.sleep(0.005)
+                waiter_pid = int(pid_file.read_text().strip())
+                # Give the waiter a moment to enter the blocking flock(LOCK_EX) syscall.
+                time.sleep(0.05)
+                return {"status": "ok", "decode_tok_s": 20.0}
+
+            try:
+                with (
+                    mock.patch.object(bench.host_load, "wait_quiet", return_value=(True, 0.0, {"quiet": True})),
+                    mock.patch.object(bench.host_load, "default_gpu", return_value=None),
+                ):
+                    row = bench.run_quiet_cell(once, 0.0, gate=None, lock_paths=(lock_file,))
+            finally:
+                stop_file.write_text("1")
+                if waiter_pid is not None:
+                    try:
+                        os.kill(waiter_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+            self.assertEqual(row["status"], "ok")
+            locks = row["host_load"]["device_locks"]
+            before_pids = [entry["pid"] for entry in locks["before"][lock_file]]
+            after_pids = [entry["pid"] for entry in locks["after"][lock_file]]
+            self.assertIn(os.getpid(), before_pids)
+            self.assertIn(os.getpid(), after_pids)
+            self.assertEqual(locks["foreign_holders"], [])
+            self.assertFalse(row["host_load"].get("contended", False))
+
+    def test_zero_window_foreign_lock_holder_is_named_by_contenders_and_describe_contention(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "proc"
+            proc.mkdir()
+            lock_file = Path(tmp) / "poot-gpu.lock"
+            lock_file.write_text("")
+            st = os.stat(lock_file)
+            dev_ino = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+
+            me = os.getpid()
+            foreign_named = 999998
+            foreign_unnamed = 999999
+            fake_proc(proc, 0, 4, {me: (0, 1), foreign_named: (0, 1), foreign_unnamed: (0, 1)})
+            (proc / str(foreign_named) / "comm").write_text("other-lane\n")
+            (proc / "meminfo").write_text("MemAvailable: 500000 kB\n")
+            (proc / "locks").write_text(
+                f"1: FLOCK  ADVISORY  WRITE {foreign_named} {dev_ino} 0 EOF\n"
+                f"2: FLOCK  ADVISORY  WRITE {foreign_unnamed} {dev_ino} 0 EOF\n"
+            )
+
+            # 0-window cell: begin() + end() + result() with no sample() calls -> available: False.
+            meter = host_load.LoadMeter(proc_root=str(proc), gpu=FakeGpu(0), lock_paths=(str(lock_file),))
+            meter.begin()
+            meter.end()
+            row = {"host_load": meter.result()}
+
+            self.assertFalse(row["host_load"]["available"])
+            self.assertTrue(row["host_load"]["contended"])
+            self.assertEqual(host_load.contenders(row), ["other-lane", f"pid-{foreign_unnamed}"])
+            self.assertEqual(host_load.describe_contention(row), f"other-lane, pid-{foreign_unnamed}")
+
+    def test_device_locks_holders_does_not_match_unrelated_anon_ofd_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "proc"
+            proc.mkdir()
+            lock_file = Path(tmp) / "gpu.lock"
+            lock_file.write_text("")
+            # Fake stat on anonymous mount (major=0, minor=0x26, ino=12345).
+            fake_st = os.stat_result((stat.S_IFREG | 0o644, 12345, os.makedev(0, 0x26), 1, 0, 0, 0, 0, 0, 0))
+            # Unrelated OFDLCK (pid == -1) on a different anonymous minor (00:ff) with colliding inode 12345.
+            (proc / "locks").write_text("1: OFDLCK ADVISORY  WRITE -1 00:ff:12345 0 EOF\n")
+            with mock.patch.object(device_locks.os, "stat", return_value=fake_st):
+                seen = device_locks.holders((str(lock_file),), proc_root=str(proc))
+            self.assertEqual(seen[str(lock_file)], [])
+
+            # Exact (major, minor, ino) match still preserves pid == -1.
+            (proc / "locks").write_text("1: OFDLCK ADVISORY  WRITE -1 00:26:12345 0 EOF\n")
+            with mock.patch.object(device_locks.os, "stat", return_value=fake_st):
+                seen_exact = device_locks.holders((str(lock_file),), proc_root=str(proc))
+            self.assertEqual(seen_exact[str(lock_file)], [{"pid": -1, "comm": None}])
 
 
 if __name__ == "__main__":

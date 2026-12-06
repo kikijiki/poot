@@ -110,6 +110,7 @@ impl Device for PtxDevice {
 
     fn memory_topology(&self) -> poot_target::MemoryTopology {
         poot_runtime_common::host_memory::memory_topology(self.ctx.memory_domain())
+            .at_pci(self.ctx.pci_address())
     }
 
     fn copy_mechanism(&mut self) -> poot_executor::CopyMechanism<'_, Self::Error> {

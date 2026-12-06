@@ -300,6 +300,18 @@ def _make_tree_cpu_sampler(pid):
     return sampler
 
 
+def _mem_available_bytes(proc_root=Path("/proc")):
+    """MemAvailable from /proc/meminfo in bytes, or None when absent/unreadable."""
+    try:
+        with open(Path(proc_root) / "meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
 def _empty_sample_result(baseline_vram):
     return {
         "peak_vram_bytes": baseline_vram,
@@ -683,6 +695,7 @@ def run_observed(cmd, env=None, cwd=None, device=None, gpu_index=0, interval_s=0
     """
     out_buf, err_buf = [], []
     marks, mark_errors = {}, []
+    mem_available_before = _mem_available_bytes()
 
     def emit(line):
         try:
@@ -905,6 +918,8 @@ def run_observed(cmd, env=None, cwd=None, device=None, gpu_index=0, interval_s=0
         "stderr": err,
         "returncode": proc.returncode,
         "timed_out": timed_out,
+        "mem_available_before_bytes": mem_available_before,
+        "mem_available_after_bytes": _mem_available_bytes(),
         "sampler_interval_ms": interval_s * 1000.0,
         "memory_marks": marks,
         "memory_phases": memory_phases.exact_phases(samples or [], marks, sample_result["vram_baseline_bytes"]),

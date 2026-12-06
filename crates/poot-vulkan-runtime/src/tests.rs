@@ -386,6 +386,8 @@ fn mock_context(fail_at: Option<FailPoint>) -> (VulkanContext, Arc<MockDispatch>
                 perf_calibration: poot_target::calibration::Calibrated::Portable,
             },
             memory_budget: false,
+            memory_domain: poot_target::MemoryDomain::Host,
+            pci_address: poot_target::Queried::Unknown,
             pipeline_cache: HashMap::new(),
             pipeline_builds: 0,
             graphs_recorded: AtomicUsize::new(0),

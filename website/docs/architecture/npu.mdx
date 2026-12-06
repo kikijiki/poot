@@ -19,8 +19,8 @@ Prefill on an NPU with another device decoding from its KV cache is the [width s
 `poot-serve` and the library driver generate tokens with shared state. Over AMD XDNA2, `--wide-device xdna` opens the
 NPU with configured step widths, `XdnaDevice` runs programs with more than 16 distinct linked regions within the part's
 16 hardware contexts via a bounded 16-slot resident context table with schedule-aware eviction, and the library driver
-runs end-to-end Qwen2.5-0.5B width splits over XDNA2 prefill and ROCm decode through a host-staged KV handoff (paged
-serving over `poot-serve` and zero-copy shared state are not yet verified on XDNA2). The generated
+runs end-to-end Qwen2.5-0.5B width splits over XDNA2 prefill and ROCm decode over zero-copy shared dma-buf KV homes
+(paged serving over `poot-serve` is not yet verified on XDNA2). The generated
 [XDNA2 table](../develop/supported-models.md#xdna2-npu) lists the ops the planner admits.
 :::
 
@@ -46,9 +46,10 @@ poot-serve --backend wgpu --wide-device vpu --wide-from 2 \
 - At most one of the two devices may have memory of its own, as a discrete GPU does. Nothing a runtime reports shows
   two such devices to be two GPUs, and one GPU opened as both would be admitted against its free memory twice. The
   check relies on the memory a runtime reports: a discrete AMD card that ROCm reports as host memory is not caught.
-- Where one device can export an allocation of the host's memory and the other import it, each carried state has one
-  home that both address: nothing is copied and no handoff runs. Today that is the Intel NPU beside an iGPU over
-  wgpu on the same chip ([shared state](#shared-state)).
+- Where one device can export an allocation of the host's memory and the other import it, each carried state whose
+  stored form agrees on both devices has one home that both address: nothing is copied and no handoff runs. Today that
+  covers both the Intel NPU beside an Arc iGPU over wgpu on Lunar Lake and AMD XDNA2 beside a Radeon iGPU over ROCm on
+  Strix Halo ([shared state](#shared-state)).
 - Otherwise each device holds the carried state in a home of its own, and a planned handoff copies the rows a step reads
   from the other one through host memory.
 - An Intel or AMD NPU prepares only the step widths it is configured with (`--wide-step-widths`), counted as rows times
@@ -115,24 +116,30 @@ with no iGPU step before the first token):
 The library driver (`open_split` and `Driver::placed` with `Placement::ByStepWidth`) runs the contiguous-KV width split
 over AMD XDNA2 and AMD ROCm. It was checked on one Strix Halo workstation, the XDNA2 NPU (`/dev/accel/accel0`) as the
 wide device (`step_widths = [64, 128]`, `wide_from = 2`) and the Radeon 8060S iGPU (`gfx1151`) over ROCm as the narrow
-one, with Qwen2.5-0.5B-Instruct (its `BF16` safetensors checkpoint) over a `BF16` KV cache. Paged serving over
-`poot-serve` and zero-copy shared state between XDNA2 and ROCm are not yet verified.
+one, with Qwen2.5-0.5B-Instruct (its `BF16` safetensors checkpoint) over a `BF16` KV cache in zero-copy shared dma-buf
+homes (exported by ROCm, imported by XDNA2). Paged serving over `poot-serve` on XDNA2 is not yet verified.
 
-- **Exact tokens through the production path.** Two prompts of 193 tokens, one of prose and one that counts, run on
-  XDNA2 in pieces of 128 and 64 tokens; one planned host-staged handoff moves the 48 KV states and the sampler history
-  from XDNA2 to ROCm (`4,968,960` bytes at capacity 256, `196.7 ms` wall time); ROCm then runs the prompt's last token
-  and 31 one-token decode steps, producing the exact 32 greedy tokens of the all-ROCm run on both prompts.
-- **Handed-over KV parity.** On the prose prompt, every element of ROCm's 48 `BF16` KV states across all 193 prompt
+- **Exact tokens with zero-copy shared KV.** Two prompts of 193 tokens, one of prose and one that counts, run at
+  contiguous capacity `264` (a non-camping head stride on Strix Halo's 16 DRAM channels: `33,792 B`, alias factor 4, and
+  a multiple of 8 for the AIE2p matrix unit). XDNA2 runs the 128- and 64-token pieces directly into the 48 shared KV
+  homes (`0` handoff entries, `0` host staging bytes); ROCm then runs the prompt's last token and 31 one-token decode
+  steps over the same homes, producing the exact 32 greedy tokens of the all-ROCm run on both prompts.
+- **Shared KV parity.** On the prose prompt, every element of ROCm's 48 `BF16` KV states across all 193 prompt
   positions is finite and within `2.81e-2` (worst head: `kv.l14.v` head 0) of the all-ROCm prefill's KV, relative to
   the largest value of each head in each tensor (tested to `4e-2`).
+- **DRAM-channel stride interaction.** A contiguous KV capacity whose head stride camps on Strix Halo's 16 DRAM
+  channels (such as `256` or `1088` positions of 64-dim `BF16`) is padded by `+1` position on ROCm while XDNA2 stores
+  only the declared extent, so the planner intentionally falls back to a host-staged handoff on those KV caches while
+  still sharing non-camping states (`sampler.history`). Choosing a non-camping contiguous capacity (`capacity % 16 == 8`
+  for 64-dim `BF16`, such as `264` or `1096`) lets every carried state share one home with zero staging copy.
 
 Equal tokens are a result on those prompts, not a promise. Every token is ROCm's pick from its own logits, over a KV
 cache XDNA2 computed under its `BF16` matrix-unit and AIE pointwise contracts, so where two logits nearly tie it can
 differ from the all-ROCm run's.
 
-Time to first token, in a release build, one uncontended run on Strix Halo, a 1088-position `BF16` cache, with prompts
-of 129, 513 and 1025 tokens (1, 4 and 8 XDNA2 pieces of 128 tokens plus one ROCm last-token step, against all-ROCm
-batched 128-token prefill):
+Time to first token, in a release build, one uncontended run on Strix Halo, measured over the earlier 1088-position
+host-staged baseline with prompts of 129, 513 and 1025 tokens (1, 4 and 8 XDNA2 pieces of 128 tokens plus one ROCm
+last-token step, against all-ROCm batched 128-token prefill):
 
 | Prompt tokens | All-ROCm, warm | Split, warm | Split, first request (warm cache) |
 | --- | --- | --- | --- |
@@ -141,32 +148,40 @@ batched 128-token prefill):
 | 1025 | 92.4 ms | 1384.4 s | 1386.1 s |
 
 - All three prompt lengths produced the exact tokens of the all-ROCm run.
-- At capacity 1088, the `XDNA2 -> ROCm` host-staged handoff moved `15,192,576` bytes (`48` `BF16` KV states plus
-  `sampler.history`) in `869` to `874 ms` warm (`876` to `948 ms` on a driver's first request). `RouteCost` reports no
-  estimated duration (`None`) because neither XDNA2 nor ROCm calibrates host-staging bandwidth yet.
-- After the handoff, ROCm decoded at its native rate: `6.7` to `7.2 ms` for the last-token pick and `6.3` to `7.0 ms`
-  per decode token, against `6.0` to `7.1 ms` on the all-ROCm run (all-ROCm's first request at each length took `2.1`
-  to `5.0 s`).
+- At capacity 1088 in that staged baseline, the `XDNA2 -> ROCm` handoff moved `15,192,576` bytes (`48` `BF16` KV states
+  plus `sampler.history`) in `869` to `874 ms` warm (`876` to `948 ms` on a driver's first request). With shared dma-buf
+  homes at a non-camping capacity, zero handoff entries are prepared and zero bytes are staged (`~4` to `15 us`
+  calibrated host-wait ordering cost per direction).
+- After prefill, ROCm decoded at its native rate: `6.7` to `7.2 ms` for the last-token pick and `6.3` to `7.0 ms` per
+  decode token, against `6.0` to `7.1 ms` on the all-ROCm run (all-ROCm's first request at each length took `2.1` to
+  `5.0 s`).
 - XDNA2 prefill is correctness-scoped and far slower than ROCm (`~170 s` per 128-token piece at 1088 positions): scalar
   AIE cores run non-matmul ops, 1,400+ regions cycle through 16 hardware contexts with eviction, and each region copies
   through host staging arenas.
 
 ### Shared state
 
-On Lunar Lake the NPU and the Arc iGPU share one copy of the KV cache.
+On both Lunar Lake and Strix Halo, the NPU and the iGPU share one copy of each carried state in unified host memory:
 
-- The NPU allocates it in the host's memory (`zeMemAllocHost`) and exports it as a dma-buf, which the iGPU imports
-  through Vulkan. Importing the NPU's pointer itself is not possible: it is a mapping of the NPU driver's device file,
-  which the GPU driver cannot pin, and Vulkan loses the device on trying.
-- Every step of the iGPU takes the cache from the other drivers of the memory and gives it back, with the explicit
-  transfer to and from a foreign queue family that Vulkan requires of memory shared with another API. The transfers
-  travel with submissions the step makes anyway. The NPU's caches are snooped, so it does nothing.
-- The two drivers share no event, so the host waits for the writing device before it submits the reading one.
-- The allocation lives until the last buffer or recording over it, on either device, is dropped, and is counted once, by
-  the NPU.
-- Both devices time their links as they open, and the planner states what an exchange costs from those figures: the
-  writer's and the reader's transfers and the host's wait. The server logs it. On the test laptop an exchange from the
-  NPU to the iGPU was about 0.1 ms, and the other way about 0.4 ms.
+- **Lunar Lake (Intel NPU -> Arc iGPU over wgpu).** The NPU allocates in host memory (`zeMemAllocHost`) and exports a
+  dma-buf, which the iGPU imports through Vulkan external dma-buf memory. Importing the NPU's pointer itself is not
+  possible: it is a mapping of the NPU driver's device file, which the GPU driver cannot pin, and Vulkan loses the
+  device on trying. Every step of the iGPU takes the cache from the foreign queue family and gives it back; the NPU's
+  caches are snooped, so it does nothing. On the test laptop an exchange from the NPU to the iGPU was about `0.1 ms`,
+  and the other way about `0.4 ms`.
+- **Strix Halo (AMD ROCm -> AMD XDNA2).** KFD rejects foreign `amdxdna` dma-buf imports from its kernel ioctl, so
+  sharing runs in the reverse direction: ROCm allocates the home in unified host memory and exports `(fd, offset)` via
+  `hsa_amd_portable_export_dmabuf` (preserving ROCr's backing TTM slab offset), and XDNA2 imports the dma-buf via
+  `xrt::bo(device, fd)` at that byte offset with zero copy. Vulkan (`wgpu`) also imports ROCm's dma-buf exports at both
+  zero and non-zero offsets. Coherency relies on the `HSA_FENCE_SCOPE_SYSTEM` acquire and release fences on ROCm's AQL
+  batch boundaries and coherent host-mapped pages on `amdxdna`, adding zero extra visibility operations
+  (`visibility_ns = 0` on both devices). On the Strix Halo workstation, open-time calibration measured an exchange cost
+  of about `4.3 us` from ROCm to XDNA2 and `7.7` to `15.3 us` from XDNA2 to ROCm.
+- **Ordering, lifetime, and costing.** The two drivers share no event, so the host waits for the writing device before
+  submitting the reading one. Each shared allocation lives until the last buffer or recording over it on either device
+  is dropped, and is charged once, by its exporter. Both devices calibrate their staging bandwidth, visibility cost, and
+  completion-wait latency when they open, and the planner costs both shared exchanges and staged fallback routes from
+  those measurements.
 
 ## AMD XDNA2
 
@@ -548,11 +563,11 @@ Every other equation is refused with a typed capability: other unary ops, stocha
 non-greedy `sample_token` rules), matmuls with non-trivial batch broadcasts, `F16` operands or results, `exact` `BF16`
 results or left operands, quantized matmuls, fused attention kernels, collectives.
 
-A traced 24-layer Qwen2.5-0.5B wide step (`BF16` weights, 64 or 128 tokens, capacity 256 or 1088, greedy pick) compiles,
-loads, and replays on XDNA2 hardware within the 16-context limit for both `F32` and `BF16` KV caches, and the library
-driver's contiguous-KV width split over XDNA2 prefill and ROCm decode is verified end to end (see
-[Over AMD XDNA2](#over-amd-xdna2)). Paged serving over `poot-serve` and zero-copy shared state between XDNA2 and ROCm
-are not yet verified, and performance is not a goal.
+A traced 24-layer Qwen2.5-0.5B wide step (`BF16` weights, 64 or 128 tokens, capacity 256, 264, or 1088, greedy pick)
+compiles, loads, and replays on XDNA2 hardware within the 16-context limit for both `F32` and `BF16` KV caches, and the
+library driver's contiguous-KV width split over XDNA2 prefill and ROCm decode is verified end to end over zero-copy
+shared dma-buf KV homes (see [Over AMD XDNA2](#over-amd-xdna2)). Paged serving over `poot-serve` on XDNA2 is not yet
+verified, and performance is not a goal.
 
 ## Intel NPU
 

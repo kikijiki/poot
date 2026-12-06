@@ -44,6 +44,8 @@ CLAIM_STATUSES = ("verified", "missing", "refused")
 # What an independent reference is: computed without the engine under test. Internal parity (the engine
 # against itself on another backend or path) is a different claim and does not back a speed receipt.
 INDEPENDENT_REFERENCE = "independent-golden"
+KERNEL_CELL = "kernel"
+DEVICE_CELL = "device"
 KERNEL_METRIC = "step_us"
 DEVICE_METRIC = "device_us"
 BASELINE_ROLE = "baseline"
@@ -492,6 +494,57 @@ def _roots(root, default):
     return BANK_ROOT, default()
 
 
+def _has_device_time(rec):
+    cells = rec.get("cells") if isinstance(rec, dict) else None
+    device = (cells or {}).get(DEVICE_CELL) if isinstance(cells, dict) else None
+    if not isinstance(device, dict):
+        return False
+    repeats = device.get("repeats")
+    if not isinstance(repeats, list) or not repeats:
+        return False
+    return any(
+        isinstance(repeat, dict)
+        and isinstance(repeat.get("metrics"), dict)
+        and receipts.is_finite(repeat["metrics"].get(DEVICE_METRIC))
+        for repeat in repeats
+    )
+
+
+def compare_kernel_receipts(baseline, candidate, policy=receipts.POLICY):
+    """Compare two performance-bank kernel receipts on their device clock (`cells.device` / `device_us`).
+
+    A bank kernel claim without device time fails the comparator (`INVALID`): host wall time (`cells.kernel` /
+    `step_us`) includes submission, synchronization and readback overhead and cannot back a kernel claim.
+    """
+    mismatches = receipts.identity_mismatches(baseline.get("identity") or {}, candidate.get("identity") or {})
+    if mismatches:
+        return {
+            "status": receipts.INCOMPLETE,
+            "passed": False,
+            "verdict": receipts.INCOMPARABLE,
+            "identity_mismatches": mismatches,
+            "entries": [],
+        }
+    missing = [
+        side
+        for side, rec in (("baseline", baseline), ("candidate", candidate))
+        if not _has_device_time(rec)
+    ]
+    if missing:
+        note = (
+            f"bank kernel claim has no device time (missing cells.{DEVICE_CELL} on {' and '.join(missing)}); "
+            "wall time cannot back a kernel claim"
+        )
+        return {
+            "status": receipts.INCOMPLETE,
+            "passed": False,
+            "verdict": receipts.INVALID,
+            "identity_mismatches": [],
+            "entries": [{"cell": DEVICE_CELL, "metric": DEVICE_METRIC, "verdict": receipts.INVALID, "note": note}],
+        }
+    return receipts.compare_receipts(baseline, candidate, {"cells": {DEVICE_CELL: [DEVICE_METRIC]}}, policy)
+
+
 def validate_bank(root=None):
     """Every error in the bank and its receipt claims, case definitions first. Without `root` the receipts are read
     from the committed bank of `results_root.py`, and fail loudly when it is missing."""
@@ -520,8 +573,13 @@ def main(argv=None):
     parser.add_argument("--root", help="a self-contained bank directory; default: the checkout's cases and the results setting's receipts")
     parser.add_argument("--stamp", action="store_true", help="rewrite the case identities after an intended edit")
     parser.add_argument("--record", nargs=2, metavar=("CASE", "BACKEND"), help="measure a case and register its receipt")
+    parser.add_argument("--compare", nargs=2, metavar=("BASELINE", "CANDIDATE"), help="compare two bank kernel receipts on device_us")
     parser.add_argument("--wrap", default="", help="command prefix for --record, one string, e.g. 'poot-cargo nix develop -c'")
     args = parser.parse_args(argv)
+    if args.compare:
+        report = compare_kernel_receipts(load_json(args.compare[0]), load_json(args.compare[1]))
+        print(json.dumps(report, indent=2))
+        return 0 if report["passed"] else 1
     if args.stamp:
         stamp_bank(args.root)
     if args.record:

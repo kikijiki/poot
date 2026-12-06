@@ -11,6 +11,33 @@ use std::num::NonZeroU64;
 
 use crate::Queried;
 
+/// The PCI domain, bus, device and function of a physical device, as its driver reports them.
+///
+/// Two device handles opened through different driver stacks on the same physical GPU (such as ROCm/HSA,
+/// raw Vulkan and wgpu on one iGPU) report the same [`PciAddress`], so admission recognizes that they draw
+/// from one physical GPU allocation pool without consulting backend or marketing names.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PciAddress {
+    /// PCI domain (segment group).
+    pub domain: u32,
+    /// PCI bus number.
+    pub bus: u8,
+    /// PCI device (slot) number, `0..32`.
+    pub device: u8,
+    /// PCI function number, `0..8`.
+    pub function: u8,
+}
+
+impl std::fmt::Display for PciAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:04x}:{:02x}:{:02x}.{:x}",
+            self.domain, self.bus, self.device, self.function
+        )
+    }
+}
+
 /// Where a device's memory lives relative to the host's RAM.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MemoryDomain {
@@ -91,11 +118,15 @@ pub struct MemoryTopology {
     /// device's staging buffers live in. It is a size, not a limit on what any one device may allocate: that is
     /// the device's own memory budget. [`Queried::Unknown`] is never an unlimited memory.
     pub host_memory_bytes: Queried<u64>,
+    /// The PCI location of the physical device behind this handle, where its driver reports one. Two handles
+    /// that report the same [`PciAddress`] allocate from the same physical GPU's driver pool even when opened
+    /// through different APIs; [`Queried::Unknown`] when the device is not on PCI or its API does not expose it.
+    pub pci_address: Queried<PciAddress>,
 }
 
 impl MemoryTopology {
-    /// A device in `domain` that shares no memory and of whose memory nothing was measured: no cost and no
-    /// host memory size. A runtime states what it measured over it.
+    /// A device in `domain` that shares no memory and of whose memory nothing was measured: no cost, no host
+    /// memory size and no PCI location. A runtime states what it measured over it.
     pub const fn unmeasured(domain: MemoryDomain) -> Self {
         Self {
             domain,
@@ -104,6 +135,7 @@ impl MemoryTopology {
             visibility_ns: Queried::Unknown,
             completion_wait_ns: Queried::Unknown,
             host_memory_bytes: Queried::Unknown,
+            pci_address: Queried::Unknown,
         }
     }
 
@@ -122,6 +154,13 @@ impl MemoryTopology {
         self.host_memory_bytes = bytes;
         self
     }
+
+    /// This topology at `pci_address`.
+    #[must_use]
+    pub const fn at_pci(mut self, pci_address: Queried<PciAddress>) -> Self {
+        self.pci_address = pci_address;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -137,5 +176,23 @@ mod tests {
         assert_eq!(topology.visibility_ns, Queried::Unknown);
         assert_eq!(topology.completion_wait_ns, Queried::Unknown);
         assert_eq!(topology.host_memory_bytes, Queried::Unknown);
+        assert_eq!(topology.pci_address, Queried::Unknown);
+    }
+
+    #[test]
+    fn pci_address_formats_domain_bus_device_and_function() {
+        let pci = PciAddress {
+            domain: 0,
+            bus: 0xc6,
+            device: 0,
+            function: 0,
+        };
+        assert_eq!(pci.to_string(), "0000:c6:00.0");
+        assert_eq!(
+            MemoryTopology::unmeasured(MemoryDomain::Host)
+                .at_pci(Queried::Known(pci))
+                .pci_address,
+            Queried::Known(pci)
+        );
     }
 }

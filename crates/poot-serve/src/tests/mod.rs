@@ -206,6 +206,7 @@ pub(crate) fn test_caps(rows: usize) -> DriverCaps {
                 .map(|len| std::num::NonZeroUsize::new(len).expect("nonzero"))
                 .to_vec(),
         }),
+        chain: None,
     }
 }
 

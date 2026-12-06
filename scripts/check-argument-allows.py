@@ -11,8 +11,8 @@ only when no such pair exists, and it says why. Over every file cargo compiles i
   * no two adjacent parameters of that signature have the same type. A tuple or array pattern counts as its
     elements, so `(rows, cols): (usize, usize)` and `[q, k]: [Local; 2]` are adjacent pairs. Types are compared as
     written, lifetimes and array lengths aside;
-  * no wider allow hides the lint: neither `clippy::all` nor `clippy::complexity`, in an attribute or in a
-    manifest's lint table, and no `clippy.toml` raises the threshold.
+  * no wider allow hides the lint: none of `clippy::all`, `clippy::complexity` or `warnings`, in an attribute or
+    in the workspace's or a package's lint table, and no `clippy.toml` or `.clippy.toml` raises the threshold.
 
 There is no allow-list. Give a signature that fails a parameter struct with named fields.
 
@@ -35,7 +35,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "dead-pub"))
 import dead_pub  # noqa: E402
 
 LINT = "too_many_arguments"
-WIDER = ("all", "complexity")
+LINT_PATH = f"clippy::{LINT}"
+CLIPPY_WIDER = ("all", "complexity")
+WIDER = (*(f"clippy::{name}" for name in CLIPPY_WIDER), "warnings")
 QUALIFIERS = {"pub", "const", "async", "unsafe", "extern", "default"}
 OPEN = {"(": ")", "[": "]", "{": "}", "<": ">"}
 
@@ -152,14 +154,23 @@ def excused_fn(toks: list[dead_pub.Tok], after: int) -> int | None:
 
 
 def suppressed_lints(attribute: list[dead_pub.Tok]) -> set[str]:
-    """The `clippy::` lints an attribute turns off through `allow` or `expect`, `cfg_attr` included."""
+    """The lints and lint groups an attribute turns off through `allow` or `expect`, `cfg_attr` included."""
     found: set[str] = set()
     for i, tok in enumerate(attribute):
-        if tok.text in ("allow", "expect") and i + 1 < len(attribute) and attribute[i + 1].text == "(":
+        if (
+            tok.kind == "id"
+            and tok.text in ("allow", "expect")
+            and i + 1 < len(attribute)
+            and attribute[i + 1].text == "("
+        ):
             inner = attribute[i + 2 : closing(attribute, i + 1)]
-            for j, word in enumerate(inner):
-                if word.text == "clippy" and j + 3 < len(inner):
-                    found.add(inner[j + 3].text)
+            for entry in split_top(inner, ","):
+                if len(entry) >= 2 and entry[0].text == "reason" and entry[1].text == "=":
+                    continue
+                while len(entry) >= 2 and entry[0].text == ":" and entry[1].text == ":":
+                    entry = entry[2:]
+                if entry:
+                    found.add(render(entry))
     return found
 
 
@@ -189,8 +200,8 @@ def check_file(f: dead_pub.SourceFile) -> tuple[list[str], int]:
         where = f"{f.rel}:{tok.line}"
         for wider in WIDER:
             if wider in lints:
-                problems.append(f"{where}: `clippy::{wider}` hides `{LINT}`: name the lints you need off")
-        if LINT not in lints:
+                problems.append(f"{where}: `{wider}` hides `{LINT}`: name the lints you need off")
+        if LINT_PATH not in lints:
             continue
         kept += 1
         fn_i = None if inner else excused_fn(toks, close_i + 1)
@@ -210,19 +221,49 @@ def check_file(f: dead_pub.SourceFile) -> tuple[list[str], int]:
     return problems, kept
 
 
-def manifest_findings(root: Path) -> list[str]:
-    """Lint tables and clippy configuration that would hide the lint everywhere."""
+def allows_level(entry: object) -> bool:
+    return (entry.get("level") if isinstance(entry, dict) else entry) == "allow"
+
+
+def lint_table_findings(where: str, kind: str, lints: object) -> list[str]:
+    if not isinstance(lints, dict):
+        return []
     problems: list[str] = []
+    raw_clippy = lints.get("clippy")
+    clippy = {k.replace("-", "_"): v for k, v in raw_clippy.items()} if isinstance(raw_clippy, dict) else {}
+    for lint in (LINT, *CLIPPY_WIDER):
+        if allows_level(clippy.get(lint)):
+            problems.append(f"{where}: the {kind} lint table allows `clippy::{lint}`")
+    raw_rust = lints.get("rust")
+    rust = {k.replace("-", "_"): v for k, v in raw_rust.items()} if isinstance(raw_rust, dict) else {}
+    if allows_level(rust.get("warnings")):
+        problems.append(f"{where}: the {kind} lint table allows `warnings`")
+    return problems
+
+
+def manifest_findings(root: Path) -> list[str]:
+    """Lint tables and clippy configuration that would hide the lint in the workspace or a member crate."""
     workspace = tomllib.loads((root / "Cargo.toml").read_text())
-    table = workspace.get("workspace", {}).get("lints", {}).get("clippy", {})
-    for lint in (LINT, *WIDER):
-        level = table.get(lint)
-        if (level.get("level") if isinstance(level, dict) else level) == "allow":
-            problems.append(f"Cargo.toml: the workspace lint table allows `clippy::{lint}`")
-    for name in ("clippy.toml", ".clippy.toml"):
-        config = root / name
-        if config.exists() and "too-many-arguments-threshold" in tomllib.loads(config.read_text()):
-            problems.append(f"{name}: `too-many-arguments-threshold` moves the lint's limit")
+    problems = lint_table_findings("Cargo.toml", "workspace", workspace.get("workspace", {}).get("lints"))
+    problems.extend(lint_table_findings("Cargo.toml", "package", workspace.get("lints")))
+    members: list[str] = workspace.get("workspace", {}).get("members", [])
+    config_dirs: set[Path] = {root}
+    for member in members:
+        manifest_rel = f"{member}/Cargo.toml"
+        manifest = tomllib.loads((root / manifest_rel).read_text())
+        problems.extend(lint_table_findings(manifest_rel, "package", manifest.get("lints")))
+        current = (root / member).resolve()
+        while current != root and root in current.parents:
+            config_dirs.add(current)
+            current = current.parent
+    for directory in sorted(config_dirs):
+        for name in ("clippy.toml", ".clippy.toml"):
+            config = directory / name
+            if config.is_file():
+                keys = {k.replace("_", "-") for k in tomllib.loads(config.read_text())}
+                if "too-many-arguments-threshold" in keys:
+                    rel = config.relative_to(root)
+                    problems.append(f"{rel}: `too-many-arguments-threshold` moves the lint's limit")
     return problems
 
 
@@ -350,10 +391,70 @@ def self_test() -> int:
         "the workspace lint table allows `clippy::too_many_arguments`",
     )
     expect(
+        "a package lint table",
+        run(
+            "",
+            extra={
+                "crates/a/Cargo.toml": '[package]\nname = "a"\nversion = "0.0.0"\n'
+                '[lints.clippy]\ntoo_many_arguments = "allow"\n'
+            },
+        ),
+        1,
+        "crates/a/Cargo.toml: the package lint table allows `clippy::too_many_arguments`",
+    )
+    expect(
+        "a package rust warnings allow",
+        run(
+            "",
+            extra={
+                "crates/a/Cargo.toml": '[package]\nname = "a"\nversion = "0.0.0"\n'
+                '[lints.rust]\nwarnings = "allow"\n'
+            },
+        ),
+        1,
+        "crates/a/Cargo.toml: the package lint table allows `warnings`",
+    )
+    expect(
         "a raised threshold",
         run("", extra={"clippy.toml": "too-many-arguments-threshold = 20\n"}),
         1,
         "moves the lint's limit",
+    )
+    expect(
+        "a package clippy.toml raising the threshold",
+        run("", extra={"crates/a/clippy.toml": "too-many-arguments-threshold = 20\n"}),
+        1,
+        "crates/a/clippy.toml: `too-many-arguments-threshold` moves the lint's limit",
+    )
+    expect(
+        "a package .clippy.toml raising the threshold",
+        run("", extra={"crates/a/.clippy.toml": "too-many-arguments-threshold = 20\n"}),
+        1,
+        "crates/a/.clippy.toml: `too-many-arguments-threshold` moves the lint's limit",
+    )
+    expect(
+        "an unrelated package clippy.toml",
+        run("", extra={"crates/a/clippy.toml": "disallowed-methods = []\n"}),
+        0,
+        "0 production allows",
+    )
+    expect(
+        "a module-wide allow of warnings",
+        run('#![allow(warnings, reason = "r")]\nfn f() {}\n'),
+        1,
+        "`warnings` hides `too_many_arguments`",
+    )
+    expect(
+        "a module-wide expect of warnings",
+        run('#![expect(warnings, reason = "r")]\nfn f() {}\n'),
+        1,
+        "`warnings` hides `too_many_arguments`",
+    )
+    expect(
+        "warnings on an impl",
+        run('struct S;\n#[allow(warnings, reason = "r")]\nimpl S {}\n'),
+        1,
+        "`warnings` hides `too_many_arguments`",
     )
     # Test code may keep any signature.
     expect(

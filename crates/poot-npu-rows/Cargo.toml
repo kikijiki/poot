@@ -41,6 +41,7 @@ poot-target.workspace = true
 poot-tensor.workspace = true
 poot-test-util.workspace = true
 poot-wgpu-device.workspace = true
+poot-wgpu-runtime.workspace = true
 poot-weights.workspace = true
 
 [lints]

@@ -101,7 +101,7 @@ fn assert_close(got: &[f32], want: &[f32], ctx: &str) {
 /// body with a `[K, N]` weight slab per block. Across the RADV tile ceiling the plan splits into dispatches over
 /// disjoint tile ranges of the same body; the split result equals the unsplit one bit for bit and the oracle.
 ///
-/// Mutation: in `tiled_body`'s `[K, N]` staging, drop the block's slab base (`slab`) from the weight index;
+/// Mutation: in `stage_column_weight` (`contraction/tiled.rs`), drop the block's slab base (`b_slab`) from the weight index;
 /// every block past the first reads block 0's slab and the oracle comparison goes red.
 #[test]
 fn batched_tiled_gemm_is_one_body_across_the_tile_ceiling() {

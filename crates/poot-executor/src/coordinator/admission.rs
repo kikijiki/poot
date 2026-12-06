@@ -29,7 +29,7 @@ use poot_graph_plan::multi_device::{
 use poot_graph_plan::staged::StagedProgram;
 use poot_runtime_common::BufferRole;
 use poot_runtime_common::host_memory::HOST_RESERVE_BYTES;
-use poot_target::{MemoryDomain, ShareMechanism};
+use poot_target::{MemoryDomain, PciAddress, ShareMechanism};
 
 use super::{Coordinator, CoordinatorError, Executable};
 use crate::MemoryBound;
@@ -42,6 +42,9 @@ pub(super) struct Demand {
     /// The bytes of the shared homes each rank would newly address through an import, which it does not
     /// allocate: they count against its budget and not again in its memory.
     pub(super) imported: Vec<u64>,
+    /// The bytes of shared homes newly imported by handles at each [`PciAddress`] from an exporter outside
+    /// that [`PciAddress`], counted once per home per [`PciAddress`].
+    pub(super) imported_on_pci: BTreeMap<PciAddress, u64>,
     /// A bound on the device memory of the native objects each rank's recordings would create.
     pub(super) objects: Vec<u64>,
     /// New host staging, in the host's memory.
@@ -54,6 +57,7 @@ impl Demand {
         Self {
             allocated: vec![ByteCategories::default(); ranks],
             imported: vec![0; ranks],
+            imported_on_pci: BTreeMap::new(),
             objects: vec![0; ranks],
             staging: 0,
         }
@@ -110,14 +114,18 @@ impl Coordinator {
                 .expect("the coordinator's own devices are in its target set")
         };
         let bounds: Vec<MemoryBound> = self.parts.iter().map(|part| part.memory_bound()).collect();
+        let records_only = |rank: usize| bounds[rank] == MemoryBound::RecordsOnly;
         let mut admitted = BTreeMap::new();
         let mut domains: BTreeMap<DomainKey, ByteCategories> = BTreeMap::new();
         let mut addressed: BTreeMap<DeviceId, ByteCategories> = BTreeMap::new();
+        let mut on_pci: BTreeMap<PciAddress, ByteCategories> = BTreeMap::new();
         for (rank, part) in self.parts.iter().enumerate() {
             let device = self.devices[rank];
+            let topology = part.memory_topology();
             let states = |budget_bytes| AdmittedDevice {
                 domain: domain_of(rank),
-                host_memory_bytes: part.memory_topology().host_memory_bytes,
+                host_memory_bytes: topology.host_memory_bytes,
+                pci_address: topology.pci_address,
                 budget_bytes,
             };
             let MemoryBound::Budget(budget) = bounds[rank] else {
@@ -145,9 +153,55 @@ impl Coordinator {
             }
             if total(&owned) > 0 {
                 domains.entry(domain_of(rank)).or_default().absorb(&owned);
+                if let Some(pci) = topology.pci_address.known() {
+                    on_pci.entry(pci).or_default().absorb(&owned);
+                }
             }
             if total(&reached) > 0 {
                 addressed.insert(device, reached);
+            }
+        }
+        // Shared homes imported onto `pci` from an exporter outside `pci` (such as an NPU dma-buf imported by
+        // wgpu) map into `pci`'s pool once per home; homes exported by a handle already at `pci` are already in
+        // that handle's `owned` above.
+        for (_, executable) in self.executables.iter() {
+            let Some(plan) = &executable.residency else {
+                continue;
+            };
+            for home in plan.states().iter().flat_map(|state| &state.homes) {
+                let Allocation::Shared {
+                    exporter,
+                    ref importers,
+                    ..
+                } = home.allocation
+                else {
+                    continue;
+                };
+                let exporter_pci = self
+                    .rank_of(exporter)
+                    .and_then(|rank| self.parts[rank].memory_topology().pci_address.known());
+                let mut seen_pci = BTreeSet::new();
+                for &importer in importers {
+                    if let Some(rank) = self.rank_of(importer)
+                        && !records_only(rank)
+                        && let Some(pci) = self.parts[rank].memory_topology().pci_address.known()
+                        && Some(pci) != exporter_pci
+                        && seen_pci.insert(pci)
+                    {
+                        let state = &mut on_pci.entry(pci).or_default().state;
+                        *state = state.saturating_add(home.stored.bytes());
+                    }
+                }
+            }
+        }
+        for (&pci, &bytes) in &demand.imported_on_pci {
+            let has_allocating_handle = (0..self.parts.len()).any(|rank| {
+                !records_only(rank)
+                    && self.parts[rank].memory_topology().pci_address.known() == Some(pci)
+            });
+            if bytes > 0 && has_allocating_handle {
+                let state = &mut on_pci.entry(pci).or_default().state;
+                *state = state.saturating_add(bytes);
             }
         }
         let staging = self.held_staging_bytes().saturating_add(demand.staging);
@@ -155,9 +209,9 @@ impl Coordinator {
             let host = domains.entry(DomainKey::Host).or_default();
             host.communication = host.communication.saturating_add(staging);
         }
-        admit_capacity(&admitted, &domains, &addressed).map_err(CoordinatorError::Capacity)?;
+        admit_capacity(&admitted, &domains, &addressed, &on_pci)
+            .map_err(CoordinatorError::Capacity)?;
 
-        let records_only = |rank: usize| bounds[rank] == MemoryBound::RecordsOnly;
         let new_in_host = (0..self.parts.len())
             .filter(|&rank| !records_only(rank) && domain_of(rank) == DomainKey::Host)
             .map(|rank| total(&demand.allocated[rank]).saturating_add(demand.objects[rank]))
@@ -175,7 +229,13 @@ impl Coordinator {
                 .into());
             }
         }
+        let mut ranks_by_pci: BTreeMap<PciAddress, Vec<usize>> = BTreeMap::new();
         for (rank, part) in self.parts.iter().enumerate() {
+            if !records_only(rank)
+                && let Some(pci) = part.memory_topology().pci_address.known()
+            {
+                ranks_by_pci.entry(pci).or_default().push(rank);
+            }
             let need = total(&demand.allocated[rank]).saturating_add(demand.objects[rank]);
             if need == 0 || records_only(rank) {
                 continue;
@@ -186,6 +246,29 @@ impl Coordinator {
                 .ok_or(CoordinatorError::UnknownFreeMemory { device })?;
             if need > free {
                 return Err(CoordinatorError::DeviceMemory { device, need, free }.into());
+            }
+        }
+        for (pci, ranks) in ranks_by_pci {
+            if ranks.len() < 2 {
+                continue;
+            }
+            let need = ranks
+                .iter()
+                .map(|&rank| total(&demand.allocated[rank]).saturating_add(demand.objects[rank]))
+                .fold(0u64, u64::saturating_add);
+            if need == 0 {
+                continue;
+            }
+            let mut free = 0u64;
+            for rank in ranks {
+                let device = self.devices[rank];
+                let rank_free = self.parts[rank]
+                    .free_memory_bytes()
+                    .ok_or(CoordinatorError::UnknownFreeMemory { device })?;
+                free = free.max(rank_free);
+            }
+            if need > free {
+                return Err(CoordinatorError::SharedDeviceMemory { pci, need, free }.into());
             }
         }
         Ok(())
@@ -234,10 +317,22 @@ impl Coordinator {
                     }
                     Ok(found)
                 };
-                declares(exporter, true)?;
+                let exporter_rank = declares(exporter, true)?;
+                let exporter_pci = self.parts[exporter_rank]
+                    .memory_topology()
+                    .pci_address
+                    .known();
+                let mut seen_pci = BTreeSet::new();
                 for &importer in importers {
                     let found = declares(importer, false)?;
                     demand.imported[found] = demand.imported[found].saturating_add(bytes);
+                    if let Some(pci) = self.parts[found].memory_topology().pci_address.known()
+                        && Some(pci) != exporter_pci
+                        && seen_pci.insert(pci)
+                    {
+                        let on_pci = demand.imported_on_pci.entry(pci).or_default();
+                        *on_pci = on_pci.saturating_add(bytes);
+                    }
                 }
             }
         }

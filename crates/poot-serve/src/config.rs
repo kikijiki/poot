@@ -203,6 +203,19 @@ pub(crate) struct ServeConfig {
     /// device group and a width split.
     #[arg(long, value_name = "K", value_parser = parse_draft_mtp)]
     pub(crate) draft_mtp: Option<NonZeroUsize>,
+    /// Chain up to N plain decode steps on the device behind one host wait (2 to 255; off by default).
+    /// Reduces per-step host sync overhead on tied, single-device generative models when every active
+    /// row is decoding without guided decoding or logprobs; rows with guided decoding, logprobs,
+    /// prefill work or one token left fall back to a single-token step automatically. Refused at
+    /// startup on host-fed models, encoder-only models, multi-device placements, width splits and
+    /// speculative decoding.
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = parse_decode_chain_steps,
+        conflicts_with_all = ["draft_lookup", "draft_model", "draft_mtp", "wide_device"]
+    )]
+    pub(crate) decode_chain_steps: Option<NonZeroUsize>,
     /// `--expert-pool ROWS` pages every routed expert table through a pool of ROWS resident rows per
     /// layer, instead of holding every expert on the device. At least the experts one token selects
     /// and below the model's expert count; a model with no routed experts is refused at startup.
@@ -481,6 +494,10 @@ pub(crate) enum ConfigError {
     /// A split from one token, which the driver refuses too.
     #[error("{}", InvalidOptions::WideFromOne)]
     WideFromOne,
+    #[error("a decode chain needs at least 2 steps, got 1")]
+    ChainBelowTwo,
+    #[error("{}", InvalidOptions::ChainTooLong)]
+    ChainTooLong,
     #[error(transparent)]
     StepWidth(#[from] NotAPowerOfTwo),
 }
@@ -642,6 +659,17 @@ fn parse_kv_dtype(raw: &str) -> Result<KvDtype, ConfigError> {
 
 fn parse_draft_mtp(raw: &str) -> Result<NonZeroUsize, ConfigError> {
     positive(raw, "the draft length")
+}
+
+fn parse_decode_chain_steps(raw: &str) -> Result<NonZeroUsize, ConfigError> {
+    let steps = positive(raw, "the decode chain length")?;
+    if steps.get() < 2 {
+        return Err(ConfigError::ChainBelowTwo);
+    }
+    if steps.get() > usize::from(u8::MAX) {
+        return Err(ConfigError::ChainTooLong);
+    }
+    Ok(steps)
 }
 
 fn parse_draft_lookup(spec: &str) -> Result<PromptLookup, ConfigError> {

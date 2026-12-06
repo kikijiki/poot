@@ -219,6 +219,8 @@ impl Device for WgpuDevice {
                 .ctx
                 .import_dma_buf(
                     dma_buf.fd.as_fd(),
+                    dma_buf.offset,
+                    dma_buf.bytes,
                     storage,
                     elems,
                     Rc::clone(&dma_buf.exporter),

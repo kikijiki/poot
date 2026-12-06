@@ -1994,7 +1994,7 @@ fn assert_sink_attention_matches_the_oracle(label: &str, rows: usize, cap: usize
 
 /// SC-001 on wgpu, gpt-oss: a GQA decode with a per-head attention sink over more keys than lanes is the
 /// generated attention carrying its sink. Mutation: drop the sink from the kernel's initial `(m, l)` state in
-/// `attention_body`; the sink's mass vanishes from the normalizer and the device differs from the oracle.
+/// `emit_sink` (`attention/clustered.rs`); the sink's mass vanishes from the normalizer and the device differs from the oracle.
 #[test]
 fn sink_decode_gpu_matches_cpu() {
     assert_sink_attention_matches_the_oracle("sink decode", 1, 70);
@@ -2077,7 +2077,7 @@ fn assert_causal_attention_matches_the_oracle(
 
 /// SC-001 (R2-C7-006) on wgpu: a decode at position 53 of a 70-slot cache, every earlier key visible, then the
 /// same under a 16-key window, is the generated attention with a structural causal mask. Mutation: leave the
-/// causal row's `key_end` at the capacity in `attention_body`; the window row reads keys the window hides and
+/// causal row's end at `key_end` in `emit_visited_range` (`attention/clustered.rs`); the window row reads keys the window hides and
 /// differs from the oracle.
 #[test]
 fn causal_decode_gpu_matches_cpu() {

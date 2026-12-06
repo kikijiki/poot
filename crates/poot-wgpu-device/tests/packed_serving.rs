@@ -818,8 +818,8 @@ fn an_unaligned_expert_slab_table_runs_bit_exact() {
 /// A prefill-sized routed table (wgpu): `PREFILL_ROWS` rows is past the decode row count, so the indexed packed
 /// contraction runs the register-tiled schedule over the grouped rows (rows routed by `gapped`, so a tile holds several
 /// experts and may skip one) over every format, with `N = 11` leaving edge columns in the last column tile. One-hot rows bit-exact
-/// against the oracle decoder. Mutation: take the Tiled step's slab from the wrong segment (`weight.step(.., lo,
-/// ..)` in `tiled_body`); rows routed to an expert after a gap read another expert and go red.
+/// against the oracle decoder. Mutation: hand the grouped step the tile index instead of the tile's expert word in
+/// `tiled_body` (`contraction/tiled.rs`); rows routed to an expert after a gap read another expert and go red.
 #[test]
 fn packed_indexed_prefill_runs_bit_exact() {
     let Some(device) =
@@ -845,7 +845,7 @@ fn packed_indexed_prefill_runs_bit_exact() {
 /// A routed prefill above the wgpu Gemv-body route's `DispatchGridLimit` (more than 65,535 x 256 outputs) (wgpu): `4096 x 4160` outputs of a Q8_0 table is 17.0M, past
 /// 65,535 x 256, which the Gemv-body route refused; the register-tiled schedule plans it (folded onto `GroupY` where the
 /// device's X extent is smaller than the tile count) and every one of the 17M outputs is bit-exact against the
-/// oracle decoder. Mutation: read the tile index from `GroupX` alone in `tiled_body`; every tile past
+/// oracle decoder. Mutation: read the tile index from `GroupX` alone in `emit_grid_tile` (`contraction/tiled.rs`); every tile past
 /// the first fold row is never computed and goes red.
 #[test]
 fn packed_indexed_prefill_above_the_gemv_grid_limit_runs_bit_exact() {
@@ -1520,7 +1520,8 @@ fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_wgpu() {
 /// when the epilogue sees each column's completed sum, and the fused result is `residual` to a few ulps of the
 /// head. An epilogue applied to a lane's partial accumulator (before the LDS reduction) adds the bias once per
 /// lane and saturates the activation, moving the result by about half the lane count. Mutation: apply the
-/// epilogue to the per-lane partial before the LDS reduction in `gemv_body`; the cancellation row and the
+/// epilogue to the per-lane partial before the LDS reduction (in `emit_publish` instead of `emit_column_stores`,
+/// `contraction/gemv.rs`); the cancellation row and the
 /// oracle row go red.
 #[test]
 fn a_packed_gemv_epilogue_agrees_with_the_oracle_on_wgpu() {

@@ -10,8 +10,9 @@ use crate::context::{
 };
 use crate::discovery::{
     GpuPicker, PoolState, agent_isa_name, agent_limits, agent_name, agent_vendor,
-    agent_wavefront_size, amd_agent_is_apu, amd_agent_memory_avail, amd_agent_product_name,
-    amd_agent_u32_info, amd_pool_size, enable_device_timing, runtime_version,
+    agent_wavefront_size, amd_agent_is_apu, amd_agent_memory_avail, amd_agent_pci_address,
+    amd_agent_product_name, amd_agent_u32_info, amd_pool_size, enable_device_timing,
+    runtime_version,
 };
 use crate::error::check;
 use crate::ffi::Hsa;
@@ -268,6 +269,8 @@ impl RocmContext {
         let compute_units = unsafe {
             amd_agent_u32_info(&hsa.funcs, gpu_agent, HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT)
         };
+        // SAFETY: discovery contract (above).
+        let pci_address = unsafe { amd_agent_pci_address(&hsa.funcs, gpu_agent) };
 
         // SAFETY: discovery contract (above).
         let limits = unsafe { agent_limits(&hsa.funcs, gpu_agent) }?;
@@ -276,7 +279,7 @@ impl RocmContext {
         // not also fire.
         shutdown_guard.armed = false;
 
-        Ok(RocmContext {
+        let mut ctx = RocmContext {
             hsa: Arc::new(HsaRuntimeOwner {
                 hsa,
                 memory: poot_runtime_common::MemoryCounters::new(),
@@ -288,6 +291,7 @@ impl RocmContext {
             fine_pool,
             coarse_pool: gpu_coarse_pool,
             memory_domain,
+            pci_address,
             queue,
             vram_total_bytes,
             unified_memory,
@@ -302,7 +306,10 @@ impl RocmContext {
             blocked_nanos: std::sync::atomic::AtomicU64::new(0),
             wait_timeout: options.wait_timeout,
             device_timing,
-        })
+            links: None,
+        };
+        ctx.links = Some(crate::external::calibrate(&ctx)?);
+        Ok(ctx)
     }
 
     /// The GPU agent's product name (its agent name when none is reported) and the HSA runtime version it
@@ -821,12 +828,21 @@ impl RocmContext {
                 fill(offset..offset + len, out);
                 Ok(())
             }
-            // SAFETY: `dst` is a live allocation of `len` bytes, kept alive by `buf` (function contract).
-            _ => unsafe {
-                self.ring_write(dst, len, &mut |chunk, out| {
-                    fill(offset + chunk.start..offset + chunk.end, out);
-                })
-            },
+            _ => {
+                // SAFETY: `dst` is a live allocation of `len` bytes, kept alive by `buf` (function contract).
+                unsafe {
+                    self.ring_write(dst, len, &mut |chunk, out| {
+                        fill(offset + chunk.start..offset + chunk.end, out);
+                    })?;
+                }
+                // An exported allocation may be read directly by another device (for example XDNA2 or
+                // Vulkan) without passing through this context's queue, so host writes must land before
+                // `write_with` returns (`Device::export` contract).
+                if buf.alloc.is_exported() {
+                    self.drain_uploads("write_with")?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -927,6 +943,7 @@ impl RocmContext {
                 owner: self.resource_owner(),
                 guard: std::mem::ManuallyDrop::new(self.tag_alloc(role, byte_capacity)),
                 poison: self.timeouts.device_poison(),
+                exported: std::sync::atomic::AtomicBool::new(false),
             }),
             elem_count,
             byte_capacity,
@@ -938,6 +955,11 @@ impl RocmContext {
     /// flags: what the device reports through `Device::memory_topology`.
     pub fn memory_domain(&self) -> MemoryDomain {
         self.memory_domain
+    }
+
+    /// The PCI location of this context's GPU agent, read once at construction from HSA.
+    pub fn pci_address(&self) -> poot_target::Queried<poot_target::PciAddress> {
+        self.pci_address
     }
 
     /// How host<->device transfers reach this context's buffer pool: derived from its [`Self::memory_domain`].

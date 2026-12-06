@@ -46,6 +46,10 @@ fn the_unified_memory_adapter_reports_the_host_domain_on_wgpu() {
         (MemoryDomain::Host, Queried::Known(total)),
         "{adapter}: a unified-memory adapter is Host on this host's memory"
     );
+    assert!(
+        topology.pci_address.known().is_some(),
+        "{adapter}: wgpu on Vulkan reports VK_EXT_pci_bus_info: {topology:?}"
+    );
     let dma_buf: &[ShareMechanism] = &[ShareMechanism::DmaBuf];
     assert_eq!(
         (topology.share.export, topology.share.import),

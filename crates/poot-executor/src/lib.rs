@@ -390,6 +390,11 @@ pub struct ExecutorStats {
     /// kernel. An engine built over [`SharedKernels`] does not count a kernel another engine of that
     /// table already resolved.
     pub kernels_resolved: u64,
+    /// Kernel artifacts this executor's cache built by running the compiler (probe lowers included);
+    /// `None` on a target with no kernel cache.
+    pub artifact_builds: Option<u64>,
+    /// Whether this executor has an enabled on-disk kernel artifact cache.
+    pub artifact_cache_enabled: bool,
     /// Bounded typed timing (Card 552): exact cumulative step/host/device-sum counters per entry,
     /// plus whatever per-dispatch detail the engine's [`TimingOptions`] retained. Never an
     /// append-only history; see [`poot_profile::TimingSnapshot`].
@@ -419,6 +424,8 @@ impl ExecutorStats {
             hosted_sync_ns: 0,
             hosted_table_bytes: 0,
             kernels_resolved: 0,
+            artifact_builds: None,
+            artifact_cache_enabled: false,
             timing,
         }
     }

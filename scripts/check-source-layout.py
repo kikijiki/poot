@@ -5,7 +5,9 @@ Two rules over every file cargo compiles in the workspace (`dead_pub.load_worksp
 code: a `#[cfg(test)]` or `test-support` item, the modules it declares, and every tests/examples/benches target):
 
   * size: a production file holds at most MAX_PRODUCTION_LINES lines outside its test items. A test file, and
-    the source of a crate only dev-dependencies take (test infrastructure), is not measured.
+    the source of a crate only dev-dependencies take (test infrastructure), is not measured. Per-function line count
+    is not gated (POOT-1676): exhaustive `match` dispatchers over closed op or action enums grow with their variants,
+    while the file ceiling bounds module scope.
   * names: no `pub struct`, `enum`, `union`, `trait` or `type` name is declared in two crates. A name that means two
     things forces `as` renames at every site that needs both, and an error or a log line that says it names neither.
     The scan is over tokens, so a declaration written inside a macro invocation counts. Test items do not.

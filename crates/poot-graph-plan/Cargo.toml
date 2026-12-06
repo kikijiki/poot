@@ -33,6 +33,7 @@ poot-runtime-common.workspace = true
 poot-target.workspace = true
 poot-tensor.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 serde_json.workspace = true
 blake3.workspace = true
 
@@ -59,6 +60,7 @@ poot-test-util.workspace = true
 # The AIE bind-check fixtures `kernel_mapping`'s tests drive (`check_aie_bindings`, `core_lengths`).
 poot-npu-artifacts = { workspace = true, features = ["test-support"] }
 poot-runtime-common = { workspace = true, features = ["test-support"] }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

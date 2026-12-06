@@ -46,6 +46,12 @@ gen_tokens = 32
 # decode-curve (spec 115): at each ISL (context length) the runner prefills exactly ISL synthetic random
 # tokens, then decodes a fixed OSL window, timing every token. The harness reports TPOT/ITL percentiles and
 # steady decode tok/s per ISL. Drives every runner's `--mode decode-curve --isl-list ... --osl ... --synthetic`.
+[decode_curve_fixture]
+id = "splitmix64-seed0-vocab"
+generator = "splitmix64"
+seed = 0
+distribution = "uniform u32 in 0..vocab from splitmix64(seed), reset per ISL"
+
 [[scenario]]
 id = "decode-curve"
 kind = "decode-curve"
@@ -137,8 +143,14 @@ direction = "higher"
 practical_threshold = 0.20
 max_uncertainty = 0.10
 
-# Kernel-level wall time of one bank step (the performance bank's metric).
+# Kernel-level wall time of one bank step (beside the device clock).
 [performance.metrics.step_us]
+direction = "lower"
+practical_threshold = 0.20
+max_uncertainty = 0.10
+
+# Kernel-level device-clock time of one bank step (the performance bank's metric for kernel claims).
+[performance.metrics.device_us]
 direction = "lower"
 practical_threshold = 0.20
 max_uncertainty = 0.10

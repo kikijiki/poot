@@ -48,18 +48,23 @@ device="${POOT_BANK_DEVICE:-$backend}"
 rows="$out/rows.tsv"
 : >"$rows"
 if [ -z "${CALIBRATE_LAUNCH_LOCKED:-}" ]; then
-  exec 9>/tmp/poot-gpu.lock
+  exec 9>"${PTX_POD_GPU_LOCK:-/tmp/poot-gpu.lock}"
   flock 9
-  exec 8>/tmp/poot-heavy.lock
+  exec 8>"${PTX_POD_HEAVY_LOCK:-/tmp/poot-heavy.lock}"
   flock 8
 fi
+require_nonempty() { # label path
+  [ -s "$2" ] || { echo "calibrate-launch ($mode): missing or empty $1 ($2)" >&2; exit 1; }
+}
 case "$mode" in
 tilings)
   "$bin" shapes >"$out/tilings.tsv"
   while IFS=$'\t' read -r shape tiling; do
     "$bin" measure --bank "$bank" --shape "$shape" --tiling "$tiling" >>"$rows"
   done <"$out/tilings.tsv"
+  require_nonempty "rows.tsv" "$rows"
   "$bin" fit --rows "$rows" --out "$out/entry.rs" --device "$device"
+  require_nonempty "entry.rs" "$out/entry.rs"
   ;;
 indexed)
   "$bin" indexed-cells >"$out/cells.tsv"
@@ -68,8 +73,11 @@ indexed)
       "$bin" indexed-measure --bank "$bank" --cell "$cell" --rows "$pin" >>"$rows"
     done
   done <"$out/cells.tsv"
+  require_nonempty "rows.tsv" "$rows"
   "$bin" indexed-choice >"$out/choices.tsv"
+  require_nonempty "choices.tsv" "$out/choices.tsv"
   "$bin" indexed-fit --rows "$rows" --choices "$out/choices.tsv" --out "$out/entry.rs"
+  require_nonempty "entry.rs" "$out/entry.rs"
   ;;
 packed)
   # CALIBRATE_LAUNCH_CASE names the packed_grouped_experts bank case (default: the IQ2_XS expert up projection).
@@ -78,12 +86,14 @@ packed)
   while IFS=$'\t' read -r tokens precision tiling; do
     "$bin" packed-measure --bank "$bank" --case "$case_id" --tokens "$tokens" --precision "$precision" --tiling "$tiling" >>"$rows"
   done <"$out/cells.tsv"
+  require_nonempty "rows.tsv" "$rows"
   ;;
 dense)
   "$bin" dense-cells --bank "$bank" >"$out/cells.tsv"
   while IFS=$'\t' read -r shape precision tiling; do
     "$bin" dense-measure --bank "$bank" --shape "$shape" --precision "$precision" --tiling "$tiling" >>"$rows"
   done <"$out/cells.tsv"
+  require_nonempty "rows.tsv" "$rows"
   ;;
 fragment)
   # The corpus of POOT-1547: the packed cases and the dense cells, one hold. The committed file adds the cell, K and
@@ -108,7 +118,9 @@ gemv)
   while IFS=$'\t' read -r cell cols; do
     "$bin" gemv-measure --bank "$bank" --cell "$cell" --cols "$cols" >>"$rows"
   done <"$out/cells.tsv"
+  require_nonempty "rows.tsv" "$rows"
   "$bin" gemv-fit --rows "$rows" --out "$out/entry.rs"
+  require_nonempty "entry.rs" "$out/entry.rs"
   ;;
 packedgemv)
   # One process per geometry. A geometry the compile refuses is recorded in failed.tsv and skipped, so one refusal does
@@ -184,6 +196,7 @@ packedgemv)
       done <"$out/cells.tsv"
     done
   fi
+  require_nonempty "rows.tsv (all $(wc -l <"$out/failed.tsv") cells refused)" "$rows"
   echo "rows are in $rows ($(wc -l <"$rows") of $(wc -l <"$out/cells.tsv") cells; refused: $(wc -l <"$out/failed.tsv")); fit with" >&2
   echo "python3 -I benchmarks/calibration/fit_packed_gemv.py $rows" >&2
   ;;

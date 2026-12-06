@@ -321,8 +321,8 @@ mod tests {
     /// rows by 41 columns (ragged in both, a block-diagonal product whose blocks read their own weight rows or
     /// slab), with a `K` that stages as whole four-value runs (20), one whose runs are single values with a tail
     /// past the last 16-value round (17) and one of whole rounds (32: no tail mask, the round the pipeline issues
-    /// past the last clamped), match a host dot product. Mutation: in `tiled_body`'s `[K, N]` staging, drop the
-    /// block's slab from `source`; every `KnF32` case goes red at the second block's rows. Mutation: drop the
+    /// past the last clamped), match a host dot product. Mutation: in `stage_column_weight` (`contraction/tiled.rs`), drop
+    /// `b_slab` from `first`; every `KnF32` case goes red at the second block's rows. Mutation: drop the
     /// `min(round, last_round)` clamp in `stage_round`; the `K = 32` cases read past the activation.
     #[test]
     fn the_dense_tiled_body_matches_a_host_product_at_every_planned_tiling() {
@@ -407,7 +407,7 @@ mod tests {
     /// (the products read the same values as when the body rounds an f32 activation itself), and an epilogue whose
     /// output is a `Narrow` step stores each sum rounded once: at every planned tiling, over a bf16 `[N, K]` weight,
     /// with a `K` tail and with whole rounds, the narrow body's output is the f32 body's, rounded to nearest even.
-    /// Mutation: in `tiled_body` read the activation as f32 whatever its storage (`read_activation(load, None, ..)`);
+    /// Mutation: in `stage_activation` (`contraction/tiled.rs`) read the activation as f32 whatever its storage (`read_activation(load, None, ..)`);
     /// the interpreter faults on the bf16 buffer read as f32.
     #[test]
     fn a_narrow_stored_activation_and_a_narrowed_store_match_the_f32_body() {

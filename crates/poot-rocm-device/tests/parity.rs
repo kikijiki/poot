@@ -38,7 +38,8 @@ fn checkpoint_orientation_projection_matches_the_oracle_on_rocm() {
 /// POOT-1430: the checkpoint-orientation projections (f32, f16 and bf16 weights, at `M = 1`, `4` and `33`) and every
 /// packed linear and indexed packed expert contraction, compiled
 /// for rocm under the `Narrow` policy, match the CPU oracle of the declared semantics: the
-/// register-tiled and decode GEMV bodies read their operands as the pass declared. Mutation: in `tiled_body` stage
+/// register-tiled and decode GEMV bodies read their operands as the pass declared. Mutation: in `stage_activation`
+/// (`contraction/tiled.rs`) stage
 /// the activation unrounded; every `Narrow` row goes red.
 #[test]
 fn narrowed_projections_match_the_declared_oracle_on_rocm() {
@@ -73,7 +74,8 @@ fn narrowed_projections_match_the_declared_oracle_on_rocm() {
 /// bf16 (`fragment_only`) the norm's region and the up projection's epilogue store bf16, and a pointwise producer
 /// whose values all sit just above a bf16 rounding midpoint holds the store to rounding to nearest even: a store that
 /// truncated would move its outputs past the tolerance. Mutation: emit `FusedScalarOp::Narrow` as a plain copy (no
-/// `round_to_fragment`; the bf16 store then truncates): the rounding fixture goes red. Mutation: in `tiled_body` read
+/// `round_to_fragment`; the bf16 store then truncates): the rounding fixture goes red. Mutation: in `stage_activation`
+/// (`contraction/tiled.rs`) read
 /// a stored activation as f32 (`read_activation(load, None, ..)`): every fixture is refused.
 #[test]
 fn narrow_stored_activations_match_the_declared_oracle_on_rocm() {
@@ -396,7 +398,7 @@ fn split_kv_decode_matches_the_oracle_on_rocm() {
 /// of the qwen2.5 shape (`n_rep = 7`, `dk = 64`), an `f32` attention over a 512-key cache stepped at live lengths
 /// 512, 77 and 1, matches the CPU oracle's evaluation of each length within `SPLIT_KV_DEVICE_TOLERANCE` on every query
 /// head of every group.
-/// Mutation: in `poot-kernelgen`'s clustered attention body (`attention/clustered.rs`), load the query row at
+/// Mutation: in `emit_heads` (`poot-kernelgen`'s `attention/clustered.rs`), load the query row at
 /// `row - r * lq` (every head of a group reads the group's first head's query); the `n_rep = 6` case goes red
 /// against the oracle (worst error 0.038 on ROCm).
 #[test]
@@ -414,7 +416,7 @@ fn gqa_decode_matches_the_oracle_on_rocm() {
 /// bit-identical outputs, though the two plan different grids: the live length alone partitions the keys. The
 /// keys past the length are NaN in both caches.
 ///
-/// Mutation: in `poot-kernelgen`'s `attention_body`, cut the shares from the capacity (`per = ceil(lk / splits)`,
+/// Mutation: in `emit_share` (`poot-kernelgen`'s `attention/clustered.rs`), cut the shares from the capacity (`per = ceil(lk / splits)`,
 /// every split published); the 129-key step differs in bits between the two capacities.
 #[test]
 fn split_kv_decode_is_capacity_independent_on_rocm() {
@@ -433,7 +435,7 @@ fn split_kv_decode_is_capacity_independent_on_rocm() {
 /// A paged decode attention reads the K and V pools in place through the `[B, Lk]` read map: the plan holds one
 /// attention over the pools (no gather, no transpose), and two steps with different scattered maps over the
 /// same pools match the CPU oracle's evaluation of the gathered views, the second as a pure replay.
-/// Mutation: in `poot-kernelgen`'s `attention_body`, address a paged key by the position instead of the slot it
+/// Mutation: in `emit_key_addresses` (`poot-kernelgen`'s `attention/clustered.rs`), address a paged key by the position instead of the slot it
 /// names (`read[b * lk + t]` becomes `t` in `KeyRows::Paged`); both steps go red against the oracle.
 #[test]
 fn paged_attention_reads_the_pools_in_place_and_matches_the_oracle_on_rocm() {

@@ -397,7 +397,7 @@ fn the_tiled_gemm_equals_the_host_product_over_the_declared_operands() {
 
 /// The scalar bodies multiply exact operands (a narrowed precision is a matrix-unit schedule's: the planner refuses
 /// it any other, POOT-1476). The decode GEMV and the serial matmul compute the host product, over data that makes a
-/// rounding of either operand visible. Mutation: in the Gemv loop nest (`gemv_body`) add the activation and the weight instead of multiplying them; the
+/// rounding of either operand visible. Mutation: in `RunLoop::accumulate` (`contraction/gemv.rs`) add the activation and the weight instead of multiplying them; the
 /// GEMV row goes red.
 #[test]
 fn the_scalar_contraction_bodies_equal_the_exact_host_product() {

@@ -105,6 +105,7 @@ fn observe(free: u64) -> Observation {
         devices: vec![DeviceObservation {
             device: DeviceId(0),
             target: rtx_pro_6000().devices()[0].1,
+            pci_address: poot_target::Queried::Unknown,
             free_bytes: Some(free),
             held_bytes: 0,
         }],

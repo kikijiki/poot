@@ -375,7 +375,7 @@ pub(crate) struct HoldArgs {
     /// How long to hold the pod lease (`30m`, `2h`; at most 12h).
     #[arg(long = "for", value_name = "DURATION", value_parser = parse_max_cmd)]
     pub(crate) duration: Duration,
-    /// Named GPU pool class to share pods across invocations (optional; derived from GPU/cloud/disk when omitted).
+    /// Named GPU pool class to share pods across invocations (optional; derived from the full pod shape when omitted).
     #[arg(long)]
     pub(crate) gpu_class: Option<String>,
     /// GPU types to try in order.
@@ -429,10 +429,10 @@ pub(crate) struct ReleaseArgs {
 pub(crate) struct ExecArgs {
     #[command(flatten)]
     pub(crate) spend: SpendArgs,
-    /// Named GPU pool class to share pods across invocations (optional; derived from GPU/cloud/disk when omitted).
+    /// Named GPU pool class to share pods across invocations (optional; derived from the full pod shape when omitted).
     #[arg(long)]
     pub(crate) gpu_class: Option<String>,
-    /// the command to run on the pod (its output is printed when it exits).
+    /// the command to run on the pod (its output streams while running and is drained on completion or `--max-cmd`).
     #[arg(long)]
     pub(crate) cmd: String,
     /// longest the setup and `--cmd` may run on the pod before the lease expires (`90s`, `30m`, `2h`; at most 12h).

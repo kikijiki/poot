@@ -22,6 +22,12 @@ The driver reserves a request's KV blocks for its whole `max_tokens` when it ope
 
 Batch composition changes between steps without compiling anything: every step runs on a prepared entry sized for the engine's row capacity. `/metrics` reports `engine_compiles`, which stays constant once the first request has been served.
 
+## Chained decode
+
+With `--decode-chain-steps N` (`2` to `255`), the engine prepares `N` chained decode entries per row count, chainable sampling head (greedy, plain draw, and penalized/biased draw), and loaded LoRA adapter generation. Whenever every scheduled row in a step is decoding without a guided-decoding constraint or logprobs, and every row has at least two tokens left before `max_tokens`, the loop runs `min(N, min_remaining)` decode steps back to back on the device behind one host wait, then commits and streams tokens up to the first end-of-sequence token, stop string, or `max_tokens`. Steps with any prefilling row, guided constraint, logprobs request, or single remaining token fall back to ordinary single-token decode automatically.
+
+Chained decode is off by default: it reduces host-sync overhead on backends where per-step waits dominate (such as `wgpu` or discrete GPUs), at the cost of per-step activation memory and `N`-token bursts on streaming responses. It requires a single-device generative model whose decode runs on the device alone (tied embeddings, no hosted gather tables) and cannot be combined with speculative decoding.
+
 ## Cancellation and prefix reuse
 
 - **Cancellation:** a client that disconnects ends its request within one step, streaming or not. The engine releases the sequence and registers the prompt prefix it had filled.

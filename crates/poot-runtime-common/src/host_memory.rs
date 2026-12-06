@@ -2,6 +2,7 @@
 //! topology every runtime reports over it.
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 use poot_target::{MemoryDomain, MemoryTopology, Queried};
 
@@ -21,10 +22,27 @@ pub fn meminfo_bytes(meminfo: &str, field: &str) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
-/// The size of the host's memory a `/proc/meminfo` text states: `MemTotal`, the RAM the kernel manages, which
-/// leaves out what the firmware carved away from it. A text that states none leaves the size unknown.
+/// The size of the host's memory a `/proc/meminfo` text states: `MemTotal`, the RAM the kernel manages.
+///
+/// Firmware/BIOS UMA carve-outs (`mem_info_vram_total`) are intentionally excluded: non-GPU `Host`
+/// allocators (`XdnaDevice`, `VpuDevice` host allocations, and coordinator `HostStaged` buffers) allocate
+/// from Linux `System RAM` and cannot touch a GPU's firmware carve-out, so adding a carve-out to `Host`
+/// capacity would admit impossible NPU or staging allocations (and live host admission in
+/// `Coordinator::admit_memory` and `Budget::observed` likewise bounds `Host` allocations by `MemAvailable`).
+/// On a machine with a large firmware carve-out, `MemTotal` fails closed with a typed capacity refusal rather
+/// than guessing unverified per-heap placement. A text that states no `MemTotal` leaves the size unknown.
 fn total_of(meminfo: &str) -> Queried<u64> {
     meminfo_bytes(meminfo, "MemTotal").map_or(Queried::Unknown, Queried::Known)
+}
+
+/// `MemTotal` read once per process, so repeated [`memory_topology`] calls neither re-read `/proc/meminfo`
+/// nor observe two different figures across memory hotplug or ballooning.
+fn host_total_bytes() -> Queried<u64> {
+    static HOST_TOTAL_BYTES: OnceLock<Queried<u64>> = OnceLock::new();
+    *HOST_TOTAL_BYTES.get_or_init(|| {
+        std::fs::read_to_string("/proc/meminfo")
+            .map_or(Queried::Unknown, |meminfo| total_of(&meminfo))
+    })
 }
 
 /// What the host could still give this process now, in bytes, read when asked: `MemAvailable`, and no more
@@ -81,13 +99,12 @@ fn cgroup_headroom(root: &Path, membership: &str) -> Option<u64> {
     Some(headroom)
 }
 
-/// The memory topology of a device in `domain` on a host of the memory this machine has, sharing nothing and
-/// with nothing measured. Every runtime builds its topology here, so the `Host` devices of one machine state
-/// one figure, and a runtime that shares memory or has measured its links states that over it.
+/// The memory topology of a device in `domain` on a host of the memory this machine has, read once per
+/// process, sharing nothing and with nothing measured. Every runtime builds its topology here, so the `Host`
+/// devices of one machine state one figure, and a runtime that shares memory, has measured its links or
+/// queried its PCI location states that over it.
 pub fn memory_topology(domain: MemoryDomain) -> MemoryTopology {
-    let total = std::fs::read_to_string("/proc/meminfo")
-        .map_or(Queried::Unknown, |meminfo| total_of(&meminfo));
-    MemoryTopology::unmeasured(domain).on_host_of(total)
+    MemoryTopology::unmeasured(domain).on_host_of(host_total_bytes())
 }
 
 #[cfg(test)]
@@ -195,5 +212,43 @@ mod tests {
         let status = std::fs::read_to_string("/proc/self/status").expect("a process status");
         let resident = meminfo_bytes(&status, "VmRSS").expect("a resident size");
         assert!(total > resident, "{total} <= {resident}");
+    }
+
+    fn thread_read_syscalls() -> u64 {
+        let io = std::fs::read_to_string("/proc/thread-self/io").expect("Linux thread I/O stats");
+        io.lines()
+            .find_map(|line| line.strip_prefix("syscr:"))
+            .expect("syscr counter")
+            .trim()
+            .parse()
+            .expect("numeric syscr")
+    }
+
+    /// POOT-1690 (R6): `MemTotal` is read once per process, so repeated `memory_topology` calls neither
+    /// re-read `/proc/meminfo` nor risk observing two different totals across ballooning or hotplug.
+    ///
+    /// Mutation: read `/proc/meminfo` directly in `memory_topology` instead of caching in `OnceLock`; the 16
+    /// calls perform at least 16 extra `read` syscalls and the assertion below fails.
+    #[test]
+    fn memory_topology_reads_meminfo_at_most_once_per_process() {
+        let first = memory_topology(MemoryDomain::Host);
+        assert!(first.host_memory_bytes.known().is_some());
+
+        let probe_start = thread_read_syscalls();
+        let probe_cost = thread_read_syscalls() - probe_start;
+
+        let before = thread_read_syscalls();
+        for _ in 0..16 {
+            assert_eq!(
+                memory_topology(MemoryDomain::Host).host_memory_bytes,
+                first.host_memory_bytes
+            );
+        }
+        let elapsed_reads = thread_read_syscalls() - before;
+        assert_eq!(
+            elapsed_reads, probe_cost,
+            "16 warm memory_topology calls made {} read syscalls (expected {probe_cost} for reading /proc/thread-self/io alone)",
+            elapsed_reads
+        );
     }
 }

@@ -15,6 +15,48 @@ nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
 ldconfig -p | grep libcuda.so.1 || { echo "no libcuda.so.1: not a GPU pod"; exit 1; }
 rm -rf ex ws stage bank speed calibrate checkpoint.log lane.log probe-cells.tsv probe.err
 mkdir -p ex ws stage bank
+cpid=
+remote_done=
+checkpoint_sent=
+speed_sent=
+calibrate_sent=
+bank_sent=
+results_sent=
+results_xml_target=
+emit_dir_if_nonempty() { # NAME dir
+  [ -d "$2" ] && [ -n "$(find "$2" -type f -size +0c 2>/dev/null | head -n 1)" ] || return 0
+  echo "===$1-BEGIN==="
+  tar -C "$2" -czf - . | base64 -w0
+  echo
+  echo "===$1-END==="
+}
+flush_partial_on_exit() {
+  trap '' TERM HUP INT
+  if [ -n "${cpid:-}" ] && kill -0 "$cpid" 2>/dev/null; then
+    kill -TERM "$cpid" 2>/dev/null || true
+    wait "$cpid" 2>/dev/null || true
+  fi
+  [ -z "${remote_done:-}" ] || return 0
+  if [ -z "$checkpoint_sent" ] && [ -s /root/checkpoint-filter.txt ] && [ -s /root/ws/target/nextest/device-checkpoint-ptx/results.xml ]; then
+    checkpoint_sent=1
+    echo ===CHECKPOINT-RESULTS-BEGIN===
+    gzip -c /root/ws/target/nextest/device-checkpoint-ptx/results.xml | base64 -w0
+    echo
+    echo ===CHECKPOINT-RESULTS-END===
+  fi
+  if [ -z "$speed_sent" ] && [ -s /root/speed-model ]; then speed_sent=1; emit_dir_if_nonempty SPEED /root/speed; fi
+  if [ -z "$calibrate_sent" ] && [ -s /root/calibrate-modes ]; then calibrate_sent=1; emit_dir_if_nonempty CALIBRATE /root/calibrate; fi
+  if [ -z "$results_sent" ] && [ -n "$results_xml_target" ] && [ -s "$results_xml_target" ]; then
+    results_sent=1
+    echo ===RESULTS-BEGIN===
+    gzip -c "$results_xml_target" | base64 -w0
+    echo
+    echo ===RESULTS-END===
+  fi
+  if [ -z "$bank_sent" ] && [ -s /root/bank-cases.txt ]; then bank_sent=1; emit_dir_if_nonempty BANK /root/bank; fi
+}
+trap flush_partial_on_exit EXIT
+trap 'exit 143' TERM HUP INT
 tar -C ws -xzf src.tar.gz
 if [ -f toolchain.tar.gz ]; then          # a calibrate-only run ships neither the lane archive nor the toolchain
   tar -C / -xzf toolchain.tar.gz          # the toolchain closure at its /nix/store paths
@@ -52,6 +94,7 @@ if [ -s /root/checkpoint-filter.txt ]; then
   grep -E '^NARROW-GATE|POOT-SKIP|RECEIPT peak host memory' /root/checkpoint.log
   grep -E '^ +(FAIL|TIMEOUT|SIG[A-Z]+|ABORT|LEAK) +\[' /root/checkpoint.log
   tail -60 /root/checkpoint.log; echo "CHECKPOINT_EXIT=$crc"
+  checkpoint_sent=1
   echo ===CHECKPOINT-RESULTS-BEGIN===
   gzip -c /root/ws/target/nextest/device-checkpoint-ptx/results.xml | base64 -w0
   echo
@@ -67,6 +110,7 @@ if [ -s /root/speed-model ]; then
       --isl-list 128,1024,4096 --osl 64 --warmup 2 --iters 5 --json \
       > "/root/speed/$n.$policy.json" 2> "/root/speed/$n.$policy.log"; rc=$?; echo "speed $n $policy"; echo "SPEED_${n}_EXIT=$rc"
   done
+  speed_sent=1
   echo ===SPEED-BEGIN===; tar -C /root/speed -czf - . | base64 -w0; echo; echo ===SPEED-END===
 fi
 # the launch calibration (--calibrate): scripts/calibrate-launch over the prebuilt example, one process per measurement,
@@ -90,21 +134,32 @@ if [ -s /root/calibrate-modes ]; then
     tail -3 "/root/calibrate/$mode.log"
     echo "CALIBRATE_${mode}_EXIT=$rc"
   done
+  cpid=
+  calibrate_sent=1
   echo ===CALIBRATE-BEGIN===; tar -C /root/calibrate -czf - . | base64 -w0; echo; echo ===CALIBRATE-END===
 fi
-if [ -s /root/no-device-lane ]; then exit 0; fi
+if [ -s /root/no-device-lane ]; then remote_done=1; exit 0; fi
 if [ -s /root/multi-gpu ]; then
   n=$(cat /root/multi-gpu)
   nvidia-smi -L
-  rm -f "/root/ws/target/nextest/device-ptx-${n}gpu/results.xml"
+  results_xml_target="/root/ws/target/nextest/device-ptx-${n}gpu/results.xml"
+  rm -f "$results_xml_target"
   env "POOT_REQUIRE_PTX_${n}GPU=1" $nx --profile "device-ptx-${n}gpu" -E "$(cat /root/selection.txt)" > /root/lane.log 2>&1; rc=$?
   tail -300 /root/lane.log; echo "NEXTEST_EXIT=$rc"
-  echo ===RESULTS-BEGIN===; gzip -c "/root/ws/target/nextest/device-ptx-${n}gpu/results.xml" | base64 -w0; echo; echo ===RESULTS-END===
+  results_sent=1
+  echo ===RESULTS-BEGIN===; gzip -c "$results_xml_target" | base64 -w0; echo; echo ===RESULTS-END===
+  remote_done=1
   exit 0
 fi
-rm -f /root/ws/target/nextest/device-ptx/results.xml
+results_xml_target=/root/ws/target/nextest/device-ptx/results.xml
+rm -f "$results_xml_target"
 $nx --profile device-ptx -E "$(cat /root/selection.txt)" > /root/lane.log 2>&1; rc=$?
 tail -400 /root/lane.log; echo "NEXTEST_EXIT=$rc"
+results_sent=1
+echo ===RESULTS-BEGIN===
+gzip -c "$results_xml_target" | base64 -w0
+echo
+echo ===RESULTS-END===
 # the kernels `ptx-check` runs, staged fresh for this run (the justfile's recipe does the same)
 POOT_PTX_STAGE_DIR=/root/stage $nx -E 'binary_id(=poot-kernelgen) | binary_id(=poot-kernelgen::emit_nvptx)' 2>&1 | tail -15
 echo "EMIT_EXIT=${PIPESTATUS[0]}"
@@ -118,9 +173,7 @@ if [ -s /root/bank-cases.txt ]; then
         < /dev/null > "/root/bank/$c.$pass.log" 2>&1; rc=$?; echo "bank $c pass $pass"; echo "BANK_${pass}_${c}_EXIT=$rc"
     done < /root/bank-cases.txt
   done
+  bank_sent=1
   echo ===BANK-BEGIN===; tar -C /root/bank -czf - . | base64 -w0; echo; echo ===BANK-END===
 fi
-echo ===RESULTS-BEGIN===
-gzip -c /root/ws/target/nextest/device-ptx/results.xml | base64 -w0
-echo
-echo ===RESULTS-END===
+remote_done=1

@@ -343,9 +343,18 @@ fn prune_kind_root(kind: &PrivateDir, root: &Path, current: &str, now: SystemTim
     report
 }
 
-/// Prune unused entries ([`ENTRY_MIN_AGE`]) and abandoned temporaries ([`TEMPORARY_MIN_AGE`]) from the
-/// `<mcpu>` directories (and their `register-verdicts/<compiler>` subdirectories) of one surviving epoch.
+/// Prune unused entries ([`ENTRY_MIN_AGE`]) and abandoned temporaries ([`TEMPORARY_MIN_AGE`]) from one
+/// surviving epoch directory (`EPOCH` temporaries) and its `<mcpu>` directories (entries and their
+/// `register-verdicts/<compiler>` subdirectories).
 fn prune_epoch_dir(epoch_dir: &PrivateDir, root: &Path, now: SystemTime, report: &mut PruneReport) {
+    prune_dir_files(
+        epoch_dir,
+        root,
+        now,
+        |_| false,
+        |name| PrivateDir::temporary_for(name) == Some(EPOCH_SIDECAR),
+        report,
+    );
     let Ok(arch_dirs) = epoch_dir.entries() else {
         return;
     };
@@ -365,7 +374,14 @@ fn prune_epoch_dir(epoch_dir: &PrivateDir, root: &Path, now: SystemTime, report:
                 continue;
             }
         };
-        prune_dir_files(&arch_dir, root, now, is_cache_entry_name, report);
+        prune_dir_files(
+            &arch_dir,
+            root,
+            now,
+            is_cache_entry_name,
+            |name| PrivateDir::temporary_for(name).is_some(),
+            report,
+        );
         prune_verdicts_in(&arch_dir, root, now, report);
     }
 }
@@ -407,18 +423,26 @@ fn prune_verdicts_in(
                 continue;
             }
         };
-        prune_dir_files(&compiler_dir, root, now, is_verdict_entry_name, report);
+        prune_dir_files(
+            &compiler_dir,
+            root,
+            now,
+            is_verdict_entry_name,
+            |name| PrivateDir::temporary_for(name).is_some_and(is_verdict_entry_name),
+            report,
+        );
     }
 }
 
 /// Remove from `dir` the regular entry files (`is_entry`) unused for at least [`ENTRY_MIN_AGE`] and the
-/// regular temporary files ([`PrivateDir::temporary_for`]) untouched for at least [`TEMPORARY_MIN_AGE`].
+/// regular temporary files (`is_temporary`) untouched for at least [`TEMPORARY_MIN_AGE`].
 /// Foreign regular files, symlinks and subdirectories are never touched.
 fn prune_dir_files(
     dir: &PrivateDir,
     root: &Path,
     now: SystemTime,
     is_entry: fn(&str) -> bool,
+    is_temporary: fn(&str) -> bool,
     report: &mut PruneReport,
 ) {
     let Ok(files) = dir.entries() else {
@@ -434,7 +458,7 @@ fn prune_dir_files(
         };
         let (min_age, is_temp) = if is_entry(&name) {
             (ENTRY_MIN_AGE, false)
-        } else if PrivateDir::temporary_for(&name).is_some() {
+        } else if is_temporary(&name) {
             (TEMPORARY_MIN_AGE, true)
         } else {
             continue;
@@ -525,6 +549,45 @@ impl CacheEnv {
             .as_ref()
             .map(|home| home.join(".cache").join("poot").join("kernels"))
     }
+
+    /// Cached artifacts (`is_cache_entry_name`) already inside `$POOT_KERNEL_CACHE_DIR` when the cache is
+    /// enabled and that directory is private (`0` when it does not exist yet); `None` when the cache is
+    /// disabled, no explicit directory is named, or the named directory is not private
+    /// ([`PrivateDir::open_existing`]).
+    pub fn explicit_dir_entries(&self) -> Option<u64> {
+        if self.disabled {
+            return None;
+        }
+        let dir = self.dir.as_deref()?;
+        match PrivateDir::open_existing(dir) {
+            Ok(Some(base)) => Some(count_private_entries(&base)),
+            Ok(None) => Some(0),
+            Err(_) => None,
+        }
+    }
+}
+
+fn count_private_entries(dir: &PrivateDir) -> u64 {
+    let Ok(entries) = dir.entries() else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if kind.is_file() && is_cache_entry_name(&name) {
+            total += 1;
+        } else if kind.is_dir()
+            && let Ok(Some(child)) = dir.open_existing_dir(&name)
+        {
+            total += count_private_entries(&child);
+        }
+    }
+    total
 }
 
 /// The directories an enabled cache works in, each held open and the user's alone ([`PrivateDir`]).
@@ -800,6 +863,7 @@ pub struct CachedArtifact {
 #[derive(Debug, Clone)]
 pub struct KernelCache {
     dirs: Option<Arc<CacheDirs>>,
+    builds: Arc<AtomicU64>,
     epoch: String,
     target: CodegenTarget,
     toolchain: Toolchain,
@@ -818,6 +882,7 @@ impl KernelCache {
     pub fn open_in(target: CodegenTarget, toolchain: &Toolchain, env: &CacheEnv) -> Self {
         Self {
             dirs: open_shared(cache_kind(target), target, toolchain, env).map(Arc::new),
+            builds: Arc::default(),
             epoch: epoch_with(target, toolchain),
             target,
             toolchain: toolchain.clone(),
@@ -844,6 +909,7 @@ impl KernelCache {
         };
         Self {
             dirs,
+            builds: Arc::default(),
             epoch,
             target,
             toolchain: Toolchain::from_env(),
@@ -854,6 +920,11 @@ impl KernelCache {
     /// is disabled (it keeps nothing, and still compiles). The cache itself works through the directory it holds.
     pub fn dir(&self) -> Option<&Path> {
         self.dirs.as_ref().map(|dirs| dirs.path.as_path())
+    }
+
+    /// Artifacts this cache (and its clones) built by running the compiler rather than serving a cache hit.
+    pub fn builds(&self) -> u64 {
+        self.builds.load(Ordering::Relaxed)
     }
 
     /// The directory beside the entries where the planner's register verdicts are kept, as private as the
@@ -1020,6 +1091,7 @@ impl KernelCache {
         let bytes = build()?;
         ArtifactTooLarge::check(bytes.len() as u64, max_artifact_bytes)?;
         self.store(key, &bytes)?;
+        self.builds.fetch_add(1, Ordering::Relaxed);
         Ok(CachedArtifact { bytes, built: true })
     }
 
@@ -2736,6 +2808,122 @@ mod tests {
         assert!(compiler_path.join("f".repeat(64)).is_dir());
         assert_eq!(std::fs::read(&outside_file).unwrap(), b"outside");
         assert!(outside_verdict.is_file());
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// Abandoned `EPOCH` temporaries in an epoch directory and abandoned verdict temporaries in
+    /// `<mcpu>/register-verdicts/<compiler>/` are pruned once past [`TEMPORARY_MIN_AGE`], while the `EPOCH`
+    /// sidecar itself (even past [`ENTRY_MIN_AGE`]), recent temporaries of live writers, symlinks under
+    /// temporary names, and foreign `.tmp` files are never removed.
+    ///
+    /// Mutations, each red: skip pruning `epoch_dir` files in `prune_epoch_dir`; accept any `temporary_for`
+    /// target instead of `EPOCH_SIDECAR` / `is_verdict_entry_name`.
+    #[test]
+    fn abandoned_epoch_and_verdict_temporaries_are_pruned_without_touching_live_or_foreign_ones() {
+        let base = unique_tmp("prune-epoch-verdict-temps");
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = unique_tmp("prune-epoch-verdict-outside");
+        let _ = std::fs::remove_dir_all(&outside);
+        private_dirs(&outside);
+        let outside_file = outside.join("keep");
+        std::fs::write(&outside_file, b"keep").unwrap();
+
+        let now = SystemTime::now();
+        let cache = open_under(&base, CodegenTarget::Nvptx);
+        let root = base.join("ptx");
+        let epoch_path = layout(&cache)[1].clone();
+        let entries_dir = cache.dir().unwrap();
+        let sidecar = epoch_path.join(EPOCH_SIDECAR);
+        // Age `EPOCH` past `ENTRY_MIN_AGE` so a bug that treated `EPOCH` as an entry would delete it.
+        set_mtime(&sidecar, now - ENTRY_MIN_AGE - 2 * DAY);
+
+        let epoch_held = PrivateDir::open(&epoch_path).unwrap();
+        let (stale_epoch_tmp, _) = epoch_held.create_temporary(EPOCH_SIDECAR).unwrap();
+        let (live_epoch_tmp, _) = epoch_held.create_temporary(EPOCH_SIDECAR).unwrap();
+        set_mtime(
+            &epoch_path.join(&stale_epoch_tmp),
+            now - 2 * TEMPORARY_MIN_AGE,
+        );
+        set_mtime(
+            &epoch_path.join(&live_epoch_tmp),
+            now - Duration::from_secs(60),
+        );
+        let symlink_epoch_tmp = format!("{EPOCH_SIDECAR}.8888.0.tmp");
+        std::os::unix::fs::symlink(&outside_file, epoch_path.join(&symlink_epoch_tmp)).unwrap();
+        let foreign_epoch_tmp = "notes.8888.1.tmp";
+        write_aged(
+            &epoch_path.join(foreign_epoch_tmp),
+            2 * TEMPORARY_MIN_AGE,
+            now,
+        );
+
+        let verdicts = cache.register_verdicts().unwrap();
+        let compiler_name = verdict_compiler_dir(KernelCompiler {
+            release: 13_020,
+            compute_capability: (12, 0),
+        });
+        let compiler_dir = verdicts.open_dir(&compiler_name).unwrap();
+        let compiler_path = entries_dir.join(REGISTER_VERDICTS_DIR).join(&compiler_name);
+        let verdict_name = verdict_entry_name("probe-lowering");
+        let (stale_verdict_tmp, _) = compiler_dir.create_temporary(&verdict_name).unwrap();
+        let (live_verdict_tmp, _) = compiler_dir.create_temporary(&verdict_name).unwrap();
+        set_mtime(
+            &compiler_path.join(&stale_verdict_tmp),
+            now - 2 * TEMPORARY_MIN_AGE,
+        );
+        set_mtime(
+            &compiler_path.join(&live_verdict_tmp),
+            now - Duration::from_secs(60),
+        );
+        let symlink_verdict_tmp = format!("{verdict_name}.8888.2.tmp");
+        std::os::unix::fs::symlink(&outside_file, compiler_path.join(&symlink_verdict_tmp))
+            .unwrap();
+        let foreign_verdict_tmp = "notes.8888.3.tmp";
+        write_aged(
+            &compiler_path.join(foreign_verdict_tmp),
+            2 * TEMPORARY_MIN_AGE,
+            now,
+        );
+
+        let report = prune(&root, &cache.epoch, now);
+
+        assert_eq!(
+            report,
+            PruneReport {
+                removed_epochs: 0,
+                removed_entries: 0,
+                removed_temporaries: 2,
+                failures: 0,
+            }
+        );
+        assert!(
+            sidecar.is_file(),
+            "EPOCH sidecar itself must never be pruned"
+        );
+        assert!(
+            !epoch_path.join(&stale_epoch_tmp).exists(),
+            "abandoned EPOCH temporary must be pruned"
+        );
+        assert!(
+            epoch_path.join(&live_epoch_tmp).is_file(),
+            "recent EPOCH temporary of a live writer must stay"
+        );
+        assert!(epoch_path.join(&symlink_epoch_tmp).is_symlink());
+        assert!(epoch_path.join(foreign_epoch_tmp).is_file());
+
+        assert!(
+            !compiler_path.join(&stale_verdict_tmp).exists(),
+            "abandoned verdict temporary must be pruned"
+        );
+        assert!(
+            compiler_path.join(&live_verdict_tmp).is_file(),
+            "recent verdict temporary of a live writer must stay"
+        );
+        assert!(compiler_path.join(&symlink_verdict_tmp).is_symlink());
+        assert!(compiler_path.join(foreign_verdict_tmp).is_file());
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"keep");
+
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&outside);
     }

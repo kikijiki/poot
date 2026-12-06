@@ -22,6 +22,7 @@ path = "src/bin/score.rs"
 
 [dependencies]
 poot-build-identity.workspace = true
+poot-codegen.workspace = true
 poot-llm.workspace = true
 poot-executor.workspace = true
 poot-models.workspace = true
@@ -37,6 +38,7 @@ poot-build-identity.workspace = true
 
 [dev-dependencies]
 poot-models = { workspace = true, features = ["test-support"] }
+poot-graph-plan.workspace = true
 poot-quant = { workspace = true, features = ["test-support"] }
 poot-target.workspace = true
 poot-test-util.workspace = true

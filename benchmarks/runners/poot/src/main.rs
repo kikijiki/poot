@@ -75,8 +75,27 @@ use poot_runtime_common::{BufferRole, MemoryCounterSnapshot};
 /// compiler, recorded with every result. The server states the same four through the same type.
 const BUILD: BuildIdentity = poot_build_identity::build_identity!();
 
-/// The context every decode-curve point cycles to reach its exact length.
-const CURVE_BASE_PHRASE: &str = "The quick brown fox jumps over the lazy dog. ";
+/// The seeded in-vocabulary decode-curve token fixture shared with `benchmarks/manifest.toml`
+/// (`[decode_curve_fixture]`): uniform `u32` in `0..vocab` from SplitMix64 with seed 0, reset per ISL so
+/// every ISL point's token sequence depends only on `(fixture, isl, vocab)` and never on `--isl-list`.
+const CURVE_TOKEN_FIXTURE_ID: &str = "splitmix64-seed0-vocab";
+const CURVE_TOKEN_FIXTURE_SEED: u64 = 0;
+
+/// Deterministic synthetic in-vocabulary token IDs (`0..vocab`) from SplitMix64, reset per ISL.
+fn curve_token_ids(isl: usize, vocab: usize, seed: u64) -> Vec<u32> {
+    assert!(vocab > 0, "vocab size must be positive");
+    let mut state = seed;
+    (0..isl)
+        .map(|_| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            (z % vocab as u64) as u32
+        })
+        .collect()
+}
 
 /// The backends a benchmark row can name: a row's identity is the device that ran it, so `auto` is not one.
 const BACKENDS: [BackendChoice; 4] = [
@@ -358,7 +377,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<Invocation> {
             })
             .transpose()?,
         check_ranges: switches.contains("--check-ranges"),
-        artifact_entries_at_start: artifact_cache_entries(),
+        artifact_entries_at_start: poot_codegen::CacheEnv::from_env().explicit_dir_entries(),
     };
 
     anyhow::ensure!(config.iters > 0, "--iters must be positive");
@@ -407,6 +426,12 @@ fn device_time_receipt(window: &poot_profile::WindowReport) -> Value {
 /// trait.
 trait Generate {
     fn encode(&self, text: &str) -> anyhow::Result<Vec<u32>>;
+
+    /// The loaded model's vocabulary size, for generating seeded in-vocabulary decode-curve token IDs.
+    fn vocab_size(&self) -> usize;
+
+    /// The KV cache capacity (in tokens) of the currently open driver.
+    fn kv_capacity(&self) -> usize;
 
     /// Fill `context`'s KV in one batched prefill, then decode up to `max_new` tokens with EOS ignored.
     /// `on_token` runs once per generated token.
@@ -457,6 +482,11 @@ trait Generate {
     /// preparation count starts, since the engine prepares while it opens.
     fn initial_counters(&self) -> PreparationCounters {
         PreparationCounters::default()
+    }
+
+    /// Whether the engine has an enabled on-disk kernel artifact cache.
+    fn artifact_cache_enabled(&self) -> bool {
+        true
     }
 
     /// The decode work this engine has done so far, as it counted it: tokens, its own step-clock wall
@@ -653,10 +683,12 @@ struct DriverCell {
     /// The executor between drivers; `None` while a driver holds it (or after a driver failed to open).
     executor: Option<Box<dyn Executor>>,
     open: Option<OpenDriver>,
-    /// The counters of the cell before its first `Driver::prepare` ran.
+    /// The counters of the cell before its first workload opened.
     initial: PreparationCounters,
     /// What the drivers handed back already counted.
     retired: Retired,
+    /// Kernel artifacts built while fitting prefill chunks across workloads.
+    planning_artifact_builds: u64,
     /// The capacity and prefill chunk of the longest workload opened so far: the chunk the cell reports.
     reported: Option<(NonZeroUsize, NonZeroUsize)>,
     /// The executor's timing snapshot when `reset_profile` last ran: the start of the profiled window.
@@ -678,6 +710,8 @@ struct DriverRecipe {
 struct OpenDriver {
     driver: Driver<Serving>,
     workload: Workload,
+    /// The actual KV capacity (in tokens) passed to `Driver::new` after alignment.
+    capacity: NonZeroUsize,
 }
 
 /// The driver counters of drivers the cell has handed their executor back from: a cell's counters run on
@@ -701,12 +735,18 @@ impl Retired {
     }
 }
 
-/// Each driver stat in its own layer: programs compiled are the plan, entries added are the entries, and
-/// the executor's recordings are the recordings. Every other layer has no producer counter.
-fn counters_from(stats: &DriverStats, recordings: u64) -> PreparationCounters {
+/// Each driver and executor stat in its own layer: programs compiled are the plan, entries added are the
+/// entries, kernel artifacts built are `artifact_builds`, and the executor's recordings are the recordings.
+/// Every other layer has no producer counter.
+fn counters_from(
+    stats: &DriverStats,
+    artifact_builds: Option<u64>,
+    recordings: u64,
+) -> PreparationCounters {
     PreparationCounters {
         plan: Some(stats.compiles),
         entries: Some(stats.entries_added),
+        artifact_builds,
         recordings: Some(recordings),
         ..PreparationCounters::default()
     }
@@ -823,6 +863,7 @@ impl DriverCell {
             &candidates,
         )
         .context("fit the prefill chunk to the device")?;
+        self.planning_artifact_builds += fitted.artifact_builds;
         if fitted.chunk != workload.wanted {
             eprintln!(
                 "poot-bench: prefill chunk {} does not fit the device; running with {}",
@@ -841,7 +882,6 @@ impl DriverCell {
         } else {
             driver
         };
-        self.initial = counters_from(&self.total_stats(), driver.executor_stats().recordings);
         let driver = driver
             .prepare(&shapes)
             .map_err(DriverError::from)
@@ -853,7 +893,11 @@ impl DriverCell {
         {
             self.reported = Some((workload.capacity, fitted.chunk));
         }
-        self.open = Some(OpenDriver { driver, workload });
+        self.open = Some(OpenDriver {
+            driver,
+            workload,
+            capacity,
+        });
         Ok(())
     }
 
@@ -890,6 +934,14 @@ impl DriverCell {
 impl Generate for DriverCell {
     fn encode(&self, text: &str) -> anyhow::Result<Vec<u32>> {
         Ok(self.handle.text().encode(text)?)
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.handle.config().vocab
+    }
+
+    fn kv_capacity(&self) -> usize {
+        self.open.as_ref().map_or(0, |open| open.capacity.get())
     }
 
     fn generate_context(
@@ -956,14 +1008,25 @@ impl Generate for DriverCell {
     }
 
     fn counters(&self) -> PreparationCounters {
+        let executor = self.executor_stats();
         counters_from(
             &self.total_stats(),
-            self.executor_stats().map_or(0, |stats| stats.recordings),
+            executor.as_ref().and_then(|stats| {
+                stats
+                    .artifact_builds
+                    .map(|b| b + self.planning_artifact_builds)
+            }),
+            executor.map_or(0, |stats| stats.recordings),
         )
     }
 
     fn initial_counters(&self) -> PreparationCounters {
         self.initial
+    }
+
+    fn artifact_cache_enabled(&self) -> bool {
+        self.executor_stats()
+            .is_some_and(|stats| stats.artifact_cache_enabled)
     }
 
     fn engine_receipt(&self) -> Option<Value> {
@@ -1064,11 +1127,23 @@ fn open_driver(
         open_executor(config.backend)
     }
     .context("open the executor")?;
+    open_driver_on(config, handle, family, precision, first, executor)
+}
+
+fn open_driver_on(
+    config: &Config,
+    handle: Arc<ModelHandle>,
+    family: &str,
+    precision: String,
+    first: Workload,
+    executor: Box<dyn Executor>,
+) -> anyhow::Result<(Box<dyn Generate>, Resolved)> {
     let device = executor
         .device_identity()
         .context("the device cannot name its adapter and driver")?;
     let run = RunIdentity::of(BUILD, family.to_string(), device, handle.store())
         .context("digest the checkpoint")?;
+    let initial = counters_from(&DriverStats::default(), executor.stats().artifact_builds, 0);
     let mut cell = DriverCell {
         handle,
         recipe: DriverRecipe {
@@ -1079,8 +1154,9 @@ fn open_driver(
         },
         executor: Some(executor),
         open: None,
-        initial: PreparationCounters::default(),
+        initial,
         retired: Retired::default(),
+        planning_artifact_builds: 0,
         reported: None,
         mark: None,
         decode: PhaseTiming::default(),
@@ -1289,34 +1365,6 @@ impl PreparationCounters {
     }
 }
 
-/// Files under the artifact cache directory `POOT_KERNEL_CACHE_DIR` names: each built artifact is one file,
-/// so the count is the number of artifacts the cache holds. `None` when no directory is named.
-fn artifact_cache_entries() -> Option<u64> {
-    fn count(dir: &Path) -> u64 {
-        std::fs::read_dir(dir).map_or(0, |entries| {
-            entries
-                .flatten()
-                .map(|entry| match entry.file_type() {
-                    Ok(kind) if kind.is_dir() => count(&entry.path()),
-                    Ok(_) => 1,
-                    Err(_) => 0,
-                })
-                .sum()
-        })
-    }
-    std::env::var_os("POOT_KERNEL_CACHE_DIR").map(|dir| count(Path::new(&dir)))
-}
-
-/// The counters now: what the engine counts, plus the artifact builds the cache directory shows as
-/// files written since the process began (`since`).
-fn snapshot(engine: &dyn Generate, entries_at_start: Option<u64>) -> [Option<u64>; 8] {
-    let mut counters = engine.counters();
-    counters.artifact_builds = artifact_cache_entries()
-        .zip(entries_at_start)
-        .map(|(now, start)| now.saturating_sub(start));
-    counters.layers()
-}
-
 /// Preparation work per layer: what preparing the declared set cost (`prepare`) and what repeating it added
 /// (`repeat`). A layer is Unknown if any snapshot of it was.
 struct PreparationProbe {
@@ -1351,11 +1399,9 @@ impl PreparationProbe {
         let cold_start = self.first && self.passes() == 1;
         self.first = false;
         self.mark = if cold_start {
-            let mut counters = engine.initial_counters();
-            counters.artifact_builds = self.artifact_entries_at_start.map(|_| 0);
-            counters.layers()
+            engine.initial_counters().layers()
         } else {
-            snapshot(engine, self.artifact_entries_at_start)
+            engine.counters().layers()
         };
     }
 
@@ -1371,14 +1417,16 @@ impl PreparationProbe {
 
     /// The declared set is prepared: work since `begin` is the preparation.
     fn prepared(&mut self, engine: &dyn Generate) {
-        let now = snapshot(engine, self.artifact_entries_at_start);
-        Self::advance(&mut self.prepare, &mut self.mark, now);
+        Self::advance(
+            &mut self.prepare,
+            &mut self.mark,
+            engine.counters().layers(),
+        );
     }
 
     /// The timed window ran: work since `prepared` is what repeating the set added.
     fn repeated(&mut self, engine: &dyn Generate) {
-        let now = snapshot(engine, self.artifact_entries_at_start);
-        Self::advance(&mut self.repeat, &mut self.mark, now);
+        Self::advance(&mut self.repeat, &mut self.mark, engine.counters().layers());
     }
 
     fn receipt(&self) -> Value {
@@ -1417,7 +1465,10 @@ fn measure(
     engine: &mut dyn Generate,
     resolved: &Resolved,
 ) -> anyhow::Result<Value> {
-    let mut probe = PreparationProbe::new(config.prepared_state, config.artifact_entries_at_start);
+    let entries_at_start = config
+        .artifact_entries_at_start
+        .filter(|_| engine.artifact_cache_enabled());
+    let mut probe = PreparationProbe::new(config.prepared_state, entries_at_start);
     let body = match config.mode {
         Mode::Single => measure_single(config, engine, &mut probe)?,
         Mode::DecodeCurve => measure_curve(config, engine, &mut probe)?,
@@ -1581,6 +1632,7 @@ fn measure_single(
         "runs": runs.iter().map(Run::receipt).collect::<Vec<_>>(),
         "prompt_tokens": engine.encode(&prompt)?.len(),
         "gen_tokens": runs.last().map_or(0, |run| run.tokens),
+        "kv_capacity": engine.kv_capacity(),
         "iterations": config.iters,
         "device_time": device_time,
         "roofline": roofline,
@@ -1593,17 +1645,17 @@ fn measure_single(
     }))
 }
 
-/// One ISL's measurement: warmup, then `iters` timed runs, as the curve-point object. The context is the
-/// base phrase's tokens cycled to exactly `isl`.
+/// One ISL's measurement: warmup, then `iters` timed runs, as the curve-point object. The context is
+/// exactly `isl` deterministic seeded in-vocabulary token IDs from [`CURVE_TOKEN_FIXTURE_ID`].
 fn measure_isl(
     config: &Config,
     engine: &mut dyn Generate,
-    base: &[u32],
+    vocab: usize,
     isl: usize,
     first: bool,
     probe: &mut PreparationProbe,
 ) -> anyhow::Result<Value> {
-    let context: Vec<u32> = (0..isl).map(|i| base[i % base.len()]).collect();
+    let context = curve_token_ids(isl, vocab, CURVE_TOKEN_FIXTURE_SEED);
     // One iteration is two requests on an empty cache each (a finished request releases its sequence):
     // the prefill alone (llama-bench `-p ISL -n 0`: the context, one token out) and the decode window
     // (`-p 0 -n OSL -d ISL`: the context filled, then `osl` tokens). The iteration the harness reads is the
@@ -1669,6 +1721,7 @@ fn measure_isl(
     Ok(json!({
         "isl": isl,
         "prompt_tokens": isl,
+        "kv_capacity": engine.kv_capacity(),
         "warmup_runs": warmup_runs,
         "iters": iters,
         "device_time": device_time,
@@ -1687,14 +1740,13 @@ fn measure_curve(
     engine: &mut dyn Generate,
     probe: &mut PreparationProbe,
 ) -> anyhow::Result<Value> {
-    let base = engine
-        .encode(CURVE_BASE_PHRASE)
-        .context("encode base context")?;
-    anyhow::ensure!(!base.is_empty(), "base context encoded to zero tokens");
+    let vocab = engine.vocab_size();
+    anyhow::ensure!(vocab > 0, "model vocabulary is empty");
     eprintln!(
-        "poot-bench: decode-curve isls={:?} osl={} warmup={} iters={} backend={}",
+        "poot-bench: decode-curve isls={:?} osl={} fixture={} warmup={} iters={} backend={}",
         config.isl_list,
         config.osl,
+        CURVE_TOKEN_FIXTURE_ID,
         config.warmup,
         config.iters,
         config.backend.name()
@@ -1709,7 +1761,7 @@ fn measure_curve(
         // is not scoped per model. An uncaught panic would abort the process and discard every smaller
         // measured ISL, so it takes the same path as any per-ISL error.
         let point = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            measure_isl(config, engine, &base, isl, index == 0, probe)
+            measure_isl(config, engine, vocab, isl, index == 0, probe)
         }))
         .unwrap_or_else(|payload| {
             let message = payload
@@ -1752,6 +1804,7 @@ fn measure_curve(
         .then(|| roofline_fit(curve.iter().map(|point| &point["roofline"])));
     Ok(json!({
         "osl": config.osl,
+        "token_fixture": CURVE_TOKEN_FIXTURE_ID,
         "caveats": caveats,
         "curve": curve,
         "roofline_fit": fit,
@@ -1956,6 +2009,10 @@ mod tests {
         /// Every workload the loop asked the engine to open, in order (an open of the same workload twice
         /// in a row is one entry, as the real cell keeps its driver).
         opened: RefCell<Vec<Workload>>,
+        /// Every context token slice passed to `generate_context`.
+        contexts: RefCell<Vec<Vec<u32>>>,
+        /// Vocabulary size exposed by `vocab_size`.
+        vocab: usize,
     }
 
     impl Stub {
@@ -1968,6 +2025,8 @@ mod tests {
                 steps: std::cell::Cell::new(0),
                 counters: std::cell::Cell::new(PreparationCounters::default()),
                 opened: RefCell::new(Vec::new()),
+                contexts: RefCell::new(Vec::new()),
+                vocab: 32_000,
             }
         }
 
@@ -1997,12 +2056,24 @@ mod tests {
             Ok((0..text.split_whitespace().count() as u32).collect())
         }
 
+        fn vocab_size(&self) -> usize {
+            self.vocab
+        }
+
+        fn kv_capacity(&self) -> usize {
+            self.opened
+                .borrow()
+                .last()
+                .map_or(0, |workload| workload.capacity.get())
+        }
+
         fn generate_context(
             &mut self,
             context: &[u32],
             max_new: usize,
             on_token: &mut dyn FnMut(&str),
         ) -> anyhow::Result<()> {
+            self.contexts.borrow_mut().push(context.to_vec());
             self.events.borrow_mut().push(Event::Context {
                 len: context.len(),
                 max_new,
@@ -2313,6 +2384,200 @@ mod tests {
         }
     }
 
+    /// POOT-1261 SC-001: two cells with ISL 128 and 2048 open drivers with capacities `128 + osl` and
+    /// `2048 + osl`, record `kv_capacity` per curve point, and agree on `kv_capacity: "isl+osl"` in the
+    /// harness row identity. Mutation: size `Workload::curve_point` from the max ISL in `config.isl_list`;
+    /// red: ISL 128 opens capacity `2048 + osl` instead of `128 + osl` and its row identity diverges.
+    #[test]
+    fn two_cells_with_isl_128_and_2048_open_drivers_at_isl_plus_osl_and_record_capacity_in_row_identity(
+    ) {
+        let osl = 128;
+        let single_isl = config(&[
+            "--mode",
+            "decode-curve",
+            "--isl-list",
+            "128",
+            "--osl",
+            "128",
+            "--warmup",
+            "0",
+            "--iters",
+            "1",
+        ]);
+        let sweep = config(&[
+            "--mode",
+            "decode-curve",
+            "--isl-list",
+            "128,2048",
+            "--osl",
+            "128",
+            "--warmup",
+            "0",
+            "--iters",
+            "1",
+        ]);
+        let mut stub_a = Stub::new();
+        let line_a = measure(&single_isl, &mut stub_a, &resolved("stub_family")).unwrap();
+        let mut stub_b = Stub::new();
+        let line_b = measure(&sweep, &mut stub_b, &resolved("stub_family")).unwrap();
+
+        let caps_a: Vec<usize> = stub_a
+            .opened
+            .borrow()
+            .iter()
+            .map(|w| w.capacity.get())
+            .collect();
+        let caps_b: Vec<usize> = stub_b
+            .opened
+            .borrow()
+            .iter()
+            .map(|w| w.capacity.get())
+            .collect();
+        assert_eq!(caps_a, [128 + osl], "ISL 128 cell opens 128 + osl");
+        assert_eq!(
+            caps_b,
+            [128 + osl, 2048 + osl],
+            "ISL 128 and 2048 cell opens 128 + osl and 2048 + osl"
+        );
+        assert_eq!(line_a["curve"][0]["kv_capacity"], json!(128 + osl));
+        assert_eq!(line_b["curve"][0]["kv_capacity"], json!(128 + osl));
+        assert_eq!(line_b["curve"][1]["kv_capacity"], json!(2048 + osl));
+
+        let harness = format!("{}/../../harness", poot_test_util::manifest_dir().display());
+        let script = format!(
+            "import json, sys\n\
+             sys.path.insert(0, {harness:?})\n\
+             import performance_receipt as pr\n\
+             from result_contract import validate_runner_result\n\
+             rows = json.load(sys.stdin)\n\
+             a = validate_runner_result(rows[0], framework='poot', precision='bf16', \
+                 scenario={{'kind': 'decode-curve', 'osl': 128, 'isl': [128]}}, gen_tokens=128, backend='ptx')\n\
+             b = validate_runner_result(rows[1], framework='poot', precision='bf16', \
+                 scenario={{'kind': 'decode-curve', 'osl': 128, 'isl': [128, 2048]}}, gen_tokens=128, backend='ptx')\n\
+             id_a, id_b = pr.row_identity(a), pr.row_identity(b)\n\
+             assert id_a['kv_capacity'] == 'isl+osl', id_a\n\
+             assert id_b['kv_capacity'] == 'isl+osl', id_b\n\
+             assert pr.identity_mismatches(id_a, id_b, fields=pr.ROW_IDENTITY_FIELDS) == [], \
+                 pr.identity_mismatches(id_a, id_b, fields=pr.ROW_IDENTITY_FIELDS)\n"
+        );
+        let mut child = Command::new("python3")
+            .args(["-c", &script])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("python3 is on PATH in the dev shell");
+        let payload = json!([as_release_line(&line_a), as_release_line(&line_b)]);
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "harness row identity check failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// POOT-1261 SC-003: the decode-curve fixture id is recorded per row, matches `manifest.toml`, and
+    /// feeds high-entropy seeded in-vocab token IDs (not a repeated sentence). Mutation: restore
+    /// `CURVE_BASE_PHRASE` cycling in `measure_isl`; red: Shannon entropy drops below 4 bits/token.
+    #[test]
+    fn decode_curve_records_fixture_id_and_uses_high_entropy_seeded_tokens_not_repeated_sentence() {
+        let curve = config(&[
+            "--mode",
+            "decode-curve",
+            "--isl-list",
+            "128,256",
+            "--osl",
+            "4",
+            "--warmup",
+            "0",
+            "--iters",
+            "1",
+        ]);
+        let mut stub = Stub::new();
+        let line = measure(&curve, &mut stub, &resolved("stub_family")).unwrap();
+
+        assert_eq!(line["token_fixture"], json!(CURVE_TOKEN_FIXTURE_ID));
+
+        // Verify agreement with benchmarks/manifest.toml [decode_curve_fixture].
+        let manifest = format!(
+            "{}/../../manifest.toml",
+            poot_test_util::manifest_dir().display()
+        );
+        let script = format!(
+            "import json, tomllib\n\
+             m = tomllib.load(open({manifest:?}, 'rb'))\n\
+             print(json.dumps(m['decode_curve_fixture']))\n"
+        );
+        let output = Command::new("python3")
+            .args(["-c", &script])
+            .output()
+            .expect("python3 is on PATH in the dev shell");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let fixture: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(fixture["id"], json!(CURVE_TOKEN_FIXTURE_ID));
+        assert_eq!(fixture["generator"], json!("splitmix64"));
+        assert_eq!(fixture["seed"], json!(CURVE_TOKEN_FIXTURE_SEED));
+
+        // Inspect the actual context token IDs fed to the engine at ISL 128 and 256.
+        let contexts = stub.contexts.borrow();
+        let ctx_128 = contexts
+            .iter()
+            .find(|c| c.len() == 128)
+            .expect("ISL 128 context recorded");
+        let ctx_256 = contexts
+            .iter()
+            .find(|c| c.len() == 256)
+            .expect("ISL 256 context recorded");
+
+        assert!(
+            ctx_256.iter().all(|&id| (id as usize) < stub.vocab),
+            "all synthetic tokens must lie within 0..vocab"
+        );
+        assert_eq!(
+            &ctx_256[..128],
+            ctx_128.as_slice(),
+            "reset per ISL: prefix of 256 matches 128 and is independent of --isl-list"
+        );
+
+        // Shannon entropy H = -sum p log2 p over ISL 128 tokens: a repeated 10-token sentence has
+        // H <= log2(10) ~ 3.32 bits; 128 uniform draws from vocab=32000 have H ~ 7.0 bits.
+        let shannon_entropy = |tokens: &[u32]| -> f64 {
+            let mut counts: HashMap<u32, usize> = HashMap::new();
+            for &id in tokens {
+                *counts.entry(id).or_insert(0) += 1;
+            }
+            let n = tokens.len() as f64;
+            counts
+                .values()
+                .map(|&c| {
+                    let p = c as f64 / n;
+                    -p * p.log2()
+                })
+                .sum()
+        };
+        let entropy_128 = shannon_entropy(ctx_128);
+        let unique_128: HashSet<u32> = ctx_128.iter().copied().collect();
+        assert!(
+            entropy_128 >= 6.5,
+            "decode-curve input entropy too low ({entropy_128:.2} bits, {} unique of 128): looks like a repeated sentence",
+            unique_128.len()
+        );
+        assert!(
+            unique_128.len() >= 100,
+            "expected near-unique seeded tokens in 128 draws from 32000-vocab, got {}",
+            unique_128.len()
+        );
+    }
+
     /// The `--prefill-chunk` limit bounds every point's wanted chunk, and a bounded chunk is not shrinkable.
     #[test]
     fn a_curve_point_workload_honours_the_prefill_chunk_limit() {
@@ -2607,7 +2872,7 @@ mod tests {
     }
 
     /// A tiny qwen2 checkpoint (config, word-level tokenizer, BF16 weights) in a fresh temp directory.
-    fn tiny_bf16_checkpoint(name: &str) -> std::path::PathBuf {
+    pub(super) fn tiny_bf16_checkpoint(name: &str) -> std::path::PathBuf {
         use poot_models::test_support::weight_map::{qwen2, Projections, DIMS};
         use tokenizers::models::wordlevel::WordLevel;
 
@@ -2768,6 +3033,12 @@ mod tests {
             }
             fn encode(&self, _: &str) -> anyhow::Result<Vec<u32>> {
                 Ok(vec![1, 2])
+            }
+            fn vocab_size(&self) -> usize {
+                32_000
+            }
+            fn kv_capacity(&self) -> usize {
+                64
             }
             fn generate_context(
                 &mut self,
@@ -3036,6 +3307,7 @@ mod preparation_tests {
                 counters: Cell::new(PreparationCounters {
                     plan: Some(0),
                     entries: Some(0),
+                    artifact_builds: Some(0),
                     recordings: Some(0),
                     ..PreparationCounters::default()
                 }),
@@ -3049,6 +3321,7 @@ mod preparation_tests {
         fn prepared_while_opening(self, work: u64) -> Self {
             let mut counters = self.counters.get();
             counters.plan = Some(work);
+            counters.artifact_builds = Some(work);
             counters.recordings = Some(work);
             self.counters.set(counters);
             self
@@ -3070,6 +3343,7 @@ mod preparation_tests {
             let mut counters = self.counters.get();
             let redone = if first { 0 } else { self.late_recordings };
             counters.plan = counters.plan.map(|n| n + work);
+            counters.artifact_builds = counters.artifact_builds.map(|n| n + work);
             counters.recordings = counters.recordings.map(|n| n + work + redone);
             self.counters.set(counters);
             for _ in 0..max_new {
@@ -3088,6 +3362,12 @@ mod preparation_tests {
         }
         fn encode(&self, text: &str) -> anyhow::Result<Vec<u32>> {
             Ok((0..text.split_whitespace().count() as u32).collect())
+        }
+        fn vocab_size(&self) -> usize {
+            32_000
+        }
+        fn kv_capacity(&self) -> usize {
+            64
         }
         fn generate_context(
             &mut self,
@@ -3125,6 +3405,7 @@ mod preparation_tests {
             PreparationCounters {
                 plan: Some(0),
                 entries: Some(0),
+                artifact_builds: Some(0),
                 recordings: Some(0),
                 ..PreparationCounters::default()
             }
@@ -3152,6 +3433,7 @@ mod preparation_tests {
         let line = measure(&config, &mut Counting::new(4, 0), &resolved("f")).unwrap();
 
         assert_eq!(layer(&line, "plan"), (json!(4), json!(0)));
+        assert_eq!(layer(&line, "artifact_builds"), (json!(4), json!(0)));
         assert_eq!(layer(&line, "recordings"), (json!(4), json!(0)));
         // No producer counts these: Unknown (null), never a zero.
         for unknown in [
@@ -3211,10 +3493,11 @@ mod preparation_tests {
             host_picks: 19,
             ..DriverStats::default()
         };
-        let counters = counters_from(&stats, 13);
+        let counters = counters_from(&stats, Some(5), 13);
 
         assert_eq!(counters.plan, Some(7));
         assert_eq!(counters.entries, Some(11));
+        assert_eq!(counters.artifact_builds, Some(5));
         assert_eq!(counters.recordings, Some(13));
         // Steps and host picks are not preparation, and no producer counts the other layers.
         assert_eq!(
@@ -3223,7 +3506,7 @@ mod preparation_tests {
                 .iter()
                 .filter(|layer| layer.is_some())
                 .count(),
-            3
+            4
         );
     }
 
@@ -3331,6 +3614,250 @@ mod preparation_tests {
         );
         assert_eq!(harness[1], json!(PREPARATION_LAYERS));
     }
+
+    static CACHE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct RecordingSpirvDevice;
+
+    impl poot_executor::Device for RecordingSpirvDevice {
+        type Buffer = ();
+        type Kernel = ();
+        type Recording = ();
+        type Error = std::convert::Infallible;
+
+        fn memory_topology(&self) -> poot_target::MemoryTopology {
+            poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Host)
+        }
+
+        fn identity(&self) -> Option<poot_runtime_common::DeviceIdentity> {
+            Some(poot_runtime_common::DeviceIdentity {
+                adapter: "recording spirv".to_string(),
+                driver: "test 1.0".to_string(),
+            })
+        }
+
+        fn copy_mechanism(&mut self) -> poot_executor::CopyMechanism<'_, Self::Error> {
+            poot_executor::CopyMechanism::Native
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "wgpu"
+        }
+
+        fn target(&self) -> poot_graph_plan::Target {
+            poot_graph_plan::Target::Gpu {
+                backend: poot_target::Backend::SpirvVulkan,
+                caps: poot_test_util::device_caps::wgpu_rdna3_igpu(),
+            }
+        }
+
+        fn memory(&self) -> Vec<(BufferRole, MemoryCounterSnapshot)> {
+            Vec::new()
+        }
+
+        fn allocate(
+            &mut self,
+            _role: BufferRole,
+            _storage: poot_target::BufferStorage,
+            _elems: usize,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn view(
+            &self,
+            _buffer: &(),
+            _storage: poot_target::BufferStorage,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn buffer_elems(&self, _buffer: &()) -> usize {
+            usize::MAX
+        }
+
+        fn load_kernel(
+            &mut self,
+            _key: &str,
+            _kernel: poot_codegen::CompiledKernel,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn begin(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn dispatch(
+            &mut self,
+            _d: poot_executor::DeviceDispatch<'_, Self>,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn copy(&mut self, _src: &(), _src_offset: u64, _dst: &()) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn replay(&mut self, _recording: &()) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn write_with(
+            &mut self,
+            _dst: &(),
+            _offset: usize,
+            _len: usize,
+            _fill: &mut dyn FnMut(std::ops::Range<usize>, &mut [u8]),
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn read(&mut self, _src: &(), out: &mut [u8]) -> Result<(), Self::Error> {
+            for chunk in out.as_chunks_mut::<8>().0 {
+                chunk[..4].copy_from_slice(&1i32.to_le_bytes());
+                chunk[4..].copy_from_slice(&(-1i32).to_le_bytes());
+            }
+            Ok(())
+        }
+
+        fn synchronize(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn device_time(&self) -> poot_executor::DeviceTime {
+            poot_executor::DeviceTime::Unknown
+        }
+
+        fn abort(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    /// POOT-1734: `artifact_builds` comes from the engine's actual builds, not file counts under
+    /// `POOT_KERNEL_CACHE_DIR`. A disabled cache (`POOT_KERNEL_CACHE=0` or a `0755` directory refused by
+    /// `PrivateDir`) still records the positive build count the engine ran and `null` for
+    /// `artifact_entries_at_start`, while an enabled `0700` cache builds once on cold start and zero times
+    /// when populated.
+    #[test]
+    fn a_disabled_or_refused_kernel_cache_still_records_the_engines_artifact_builds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var_os("POOT_KERNEL_CACHE_DIR");
+        let prev_cache = std::env::var_os("POOT_KERNEL_CACHE");
+
+        let checkpoint = super::tests::tiny_bf16_checkpoint("artifact-builds-cache");
+        let root =
+            std::env::temp_dir().join(format!("poot-bench-artifact-builds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let run_cell = |state: &str| -> Value {
+            let registry = Registry::builtin().unwrap();
+            let handle = ModelHandle::load(
+                &checkpoint,
+                &registry,
+                &poot_llm::driver::LoadOptions::default(),
+            )
+            .unwrap();
+            let mut cfg = config(&[
+                "--precision",
+                "bf16",
+                "--backend",
+                "wgpu",
+                "--warmup",
+                "1",
+                "--iters",
+                "1",
+                "--gen-tokens",
+                "2",
+                "--prepared-state",
+                state,
+            ]);
+            cfg.weights = Weights::Safetensors(checkpoint.display().to_string());
+            let handle = Arc::new(handle);
+            let precision = ensure_store_holds(&cfg.precision, handle.store()).unwrap();
+            let first = first_workload(&cfg, &handle).unwrap();
+            let executor = Box::new(poot_executor::Engine::new(RecordingSpirvDevice));
+            let (mut engine, resolved) =
+                open_driver_on(&cfg, handle, "qwen2", precision, first, executor).unwrap();
+            measure(&cfg, engine.as_mut(), &resolved).unwrap()
+        };
+
+        // 1. Refused `0755` directory (`mkdir` with default umask): cache is disabled, engine builds > 0.
+        let shared_dir = root.join("shared-0755");
+        std::fs::create_dir(&shared_dir).unwrap();
+        std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("POOT_KERNEL_CACHE_DIR", &shared_dir);
+        std::env::remove_var("POOT_KERNEL_CACHE");
+        let shared_line = run_cell("cold-process-empty-artifacts");
+        let (shared_prep, shared_rep) = layer(&shared_line, "artifact_builds");
+        assert!(
+            shared_prep.as_u64().is_some_and(|n| n > 0),
+            "a refused 0755 cache directory still compiles kernels and must not report 0 builds, got: {shared_prep}"
+        );
+        assert_eq!(shared_rep, json!(0));
+        assert_eq!(
+            shared_line["preparation"]["artifact_entries_at_start"],
+            Value::Null,
+            "a refused cache directory has no active cache entries"
+        );
+
+        // 2. Valid `0700` empty directory -> cold builds > 0, then warm populated builds == 0.
+        let private_dir = root.join("private-0700");
+        std::env::set_var("POOT_KERNEL_CACHE_DIR", &private_dir);
+        std::env::remove_var("POOT_KERNEL_CACHE");
+        let cold_line = run_cell("cold-process-empty-artifacts");
+        let cold_builds = layer(&cold_line, "artifact_builds").0.as_u64().unwrap();
+        assert!(cold_builds > 0, "cold empty cache must build kernels");
+        assert_eq!(layer(&cold_line, "artifact_builds").1, json!(0));
+        assert_eq!(
+            cold_line["preparation"]["artifact_entries_at_start"],
+            json!(0)
+        );
+        // With a refused cache, both fit_prefill_chunk and Driver::prepare had to compile every kernel.
+        assert_eq!(shared_prep, json!(2 * cold_builds));
+
+        let warm_line = run_cell("cold-process-populated-artifacts");
+        assert_eq!(layer(&warm_line, "artifact_builds"), (json!(0), json!(0)));
+        assert_eq!(
+            warm_line["preparation"]["artifact_entries_at_start"],
+            json!(cold_builds),
+            "populated cache starts with the built kernel entries (excluding EPOCH sidecar)"
+        );
+
+        // 3. `POOT_KERNEL_CACHE=0` over that same populated directory: builds == 2 * cold_builds and entries_at_start is null.
+        std::env::set_var("POOT_KERNEL_CACHE", "0");
+        let disabled_line = run_cell("cold-process-populated-artifacts");
+        let (disabled_prep, disabled_rep) = layer(&disabled_line, "artifact_builds");
+        assert_eq!(
+            disabled_prep,
+            json!(2 * cold_builds),
+            "POOT_KERNEL_CACHE=0 over a populated directory compiles every kernel and must not report 0 builds"
+        );
+        assert_eq!(disabled_rep, json!(0));
+        assert_eq!(
+            disabled_line["preparation"]["artifact_entries_at_start"],
+            Value::Null
+        );
+
+        match prev_dir {
+            Some(v) => std::env::set_var("POOT_KERNEL_CACHE_DIR", v),
+            None => std::env::remove_var("POOT_KERNEL_CACHE_DIR"),
+        }
+        match prev_cache {
+            Some(v) => std::env::set_var("POOT_KERNEL_CACHE", v),
+            None => std::env::remove_var("POOT_KERNEL_CACHE"),
+        }
+        let _ = std::fs::remove_dir_all(&checkpoint);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
@@ -3351,6 +3878,12 @@ mod roofline_tests {
             1
         }
         fn encode(&self, _text: &str) -> anyhow::Result<Vec<u32>> {
+            unreachable!("the roofline receipt reads the decode window only")
+        }
+        fn vocab_size(&self) -> usize {
+            unreachable!("the roofline receipt reads the decode window only")
+        }
+        fn kv_capacity(&self) -> usize {
             unreachable!("the roofline receipt reads the decode window only")
         }
 

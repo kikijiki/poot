@@ -14,14 +14,16 @@
 //!
 //! # What the budgets guard
 //!
-//! Both are ceilings, recorded at what the programs cost now; the first row prints each target's cost.
+//! Both are held tight at what the programs cost now; the first row prints each target's cost and checks
+//! the ceiling.
 //!
 //! - **Dispatches** are held tight. A launch added to a layer is over the budget, and a launch saved turns
 //!   `a_layer_with_one_more_dispatch_is_over_budget` red (its extra launch no longer overruns), so this budget
 //!   follows a saving down.
-//! - **Bytes** are red when the figure above grows past the budget, and only then. The budget does not follow
-//!   a saving down: after one it has slack, and a later change that reads up to that much more passes. Lower
-//!   it in the change that saves the bytes; nothing here forces that.
+//! - **Bytes** are held tight too. Reading more than the budget turns
+//!   `each_decode_layer_is_within_its_dispatch_and_byte_budget` red, and reading less (or raising the budget
+//!   past what the plan reads) turns `no_decode_layer_byte_budget_has_slack` red, so this budget also follows
+//!   a saving down.
 //! - The byte figure is **derived from the plan, not measured**. It moves with the set of values an
 //!   equation's launches read, a value's planned storage or shape, a scratch buffer's size and the
 //!   state-commit copies. It does not move when a kernel reads more inside a launch, or when a split plan
@@ -261,6 +263,29 @@ fn a_layer_with_one_more_dispatch_is_over_budget() {
             target.id
         );
     }
+}
+
+/// No reference target's byte budget carries slack: a saving in what a layer's plan reads turns this row red
+/// until the budget is lowered with it. Mutation: raise any target's `bytes_read` budget by 1024 (or 1); the
+/// target has slack and this row is red.
+#[test]
+fn no_decode_layer_byte_budget_has_slack() {
+    let (two, three) = (decode_graph(2, DType::BF16), decode_graph(3, DType::BF16));
+    let mut slack = Vec::new();
+    for target in reference_targets() {
+        let cost = layer_cost(&two, &three, &target);
+        let budget = budget(target.id);
+        if cost.bytes_read < budget.bytes_read {
+            slack.push(format!(
+                "{}: {} bytes of slack (cost {}, budget {})",
+                target.id,
+                budget.bytes_read - cost.bytes_read,
+                cost.bytes_read,
+                budget.bytes_read,
+            ));
+        }
+    }
+    assert!(slack.is_empty(), "decode byte budget has slack: {slack:#?}");
 }
 
 /// A layer that reads twice the bytes is over the byte budget: the same decode over an F32 checkpoint reads

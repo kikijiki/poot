@@ -94,6 +94,14 @@ pub enum WgpuError {
         /// The bytes the dma-buf holds.
         held: u64,
     },
+    /// The byte offset into the dma-buf does not satisfy the Vulkan buffer's memory alignment requirement.
+    #[error("dma-buf offset {offset} is not a multiple of the required alignment {alignment}")]
+    DmaBufAlignment {
+        /// Byte offset inside the dma-buf.
+        offset: u64,
+        /// Required alignment from `vkGetBufferMemoryRequirements`.
+        alignment: u64,
+    },
     /// No memory type of the device takes the buffer and the dma-buf alike.
     #[error(
         "no memory type takes the buffer (types {buffer:#x}) and the dma-buf (types {dma_buf:#x})"

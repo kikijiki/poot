@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use poot_codegen::{ArtifactTooLarge, CodegenError, CompiledArtifact, KernelId};
@@ -21,6 +22,7 @@ use poot_target::TargetId;
 pub struct SharedKernels {
     target: TargetId,
     artifacts: Arc<Mutex<HashMap<KernelId, CompiledArtifact>>>,
+    builds: Arc<AtomicU64>,
 }
 
 /// An engine was given a [`SharedKernels`] it cannot use.
@@ -48,12 +50,18 @@ impl SharedKernels {
         Self {
             target,
             artifacts: Arc::default(),
+            builds: Arc::default(),
         }
     }
 
     /// The target this table's artifacts were compiled for.
     pub fn target(&self) -> TargetId {
         self.target
+    }
+
+    /// Artifacts resolved through this table that ran the compiler rather than serving a cache hit.
+    pub fn builds(&self) -> u64 {
+        self.builds.load(Ordering::Relaxed)
     }
 
     /// The artifact for `id` and whether `resolve` ran for it. `resolve` runs under the table's
@@ -70,6 +78,9 @@ impl SharedKernels {
             Some(artifact) => (artifact.clone(), false),
             None => {
                 let artifact = resolve()?;
+                if artifact.built() {
+                    self.builds.fetch_add(1, Ordering::Relaxed);
+                }
                 artifacts.insert(id, artifact.clone());
                 (artifact, true)
             }

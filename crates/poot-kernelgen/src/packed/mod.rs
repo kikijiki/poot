@@ -549,8 +549,8 @@ mod float_shift_tests {
 
     /// POOT-1560 SC-e over the planar bodies (shared scale, sliced field, per-element codes): `rows` and `depth` change
     /// no bit of a row's sum, at `K` 17 (a ragged tail) and 64, over 12 weight rows (a multiple of every row count).
-    /// Mutation: in `gemv_body` run the products of rows after the first in reverse order of the run (the `MUTATION`
-    /// line); every row count above one goes red for the planar formats too.
+    /// Mutation: in `RunLoop::accumulate` (`contraction/gemv.rs`) run the products of rows after the first in reverse
+    /// order of the run; every row count above one goes red for the planar formats too.
     #[test]
     fn rows_and_depth_do_not_change_a_planar_rows_sum() {
         for format in every_planar_format() {
@@ -1883,11 +1883,6 @@ mod contraction_tests {
         }
     }
 
-    /// POOT-1405: a Gemv that reads its full runs' activation values as 4-lane vector groups
-    /// ([`crate::GemvActivation::Vec4`]) computes the same output bits as the scalar read, for every block-32 and
-    /// K-quant format, over the Gemv shapes whose run is a multiple of four (a 4-element run, and a 32-element run
-    /// across K-quant sub-blocks), blocks 1 and 2 (activation row `b` starts at `b * K`). Both stay within the
-    /// reference's tolerance. Mutation: extract each group's lanes in reverse in `gemv_body`; every row goes red.
     #[test]
     fn a_gemv_refuses_a_narrowed_precision() {
         use poot_graph_ir::{FragmentDtype, OperandPrecision};
@@ -1921,6 +1916,12 @@ mod contraction_tests {
         }
     }
 
+    /// POOT-1405: a Gemv that reads its full runs' activation values as 4-lane vector groups
+    /// ([`crate::GemvActivation::Vec4`]) computes the same output bits as the scalar read, for every block-32 and
+    /// K-quant format, over the Gemv shapes whose run is a multiple of four (a 4-element run, and a 32-element run
+    /// across K-quant sub-blocks), blocks 1 and 2 (activation row `b` starts at `b * K`). Both stay within the
+    /// reference's tolerance. Mutation: extract each group's lanes in reverse in `emit_activation_groups`
+    /// (`contraction/gemv.rs`); every row goes red.
     #[test]
     fn a_vector_activation_read_matches_the_scalar_read_bit_for_bit() {
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
@@ -2080,8 +2081,8 @@ mod contraction_tests {
     /// trips of a K-quant row, one of 3 values that no block divides), over two blocks of 12 outputs. 12 is a multiple of
     /// every row count, and 24 columns over groups of up to 4 columns of 4 rows leave the last workgroup's tail past the
     /// output.
-    /// Mutation: in `gemv_body` run the products of rows after the first in reverse order of the run (the
-    /// `MUTATION` line); every row count above one goes red, rows = 1 stays green.
+    /// Mutation: in `RunLoop::accumulate` (`contraction/gemv.rs`) run the products of rows after the first in reverse
+    /// order of the run; every row count above one goes red, rows = 1 stays green.
     #[test]
     fn rows_and_depth_do_not_change_a_rows_sum() {
         let launches = [
@@ -2119,7 +2120,7 @@ mod contraction_tests {
     /// A launch whose lane rows straddle two blocks (`out_per_block` not a multiple of `rows`) would meet one
     /// activation row with weight rows of another; the body computes NaN for every output instead of a sum over the
     /// wrong activation, and the same launch at one row, or at a count that divides `out_per_block`, is finite.
-    /// Mutation: drop the poison term from the published partials in `gemv_body`; the straddling launch is finite and
+    /// Mutation: drop the poison term from the published partials in `emit_publish` (`contraction/gemv.rs`); the straddling launch is finite and
     /// the row goes red.
     #[test]
     fn a_launch_whose_rows_straddle_a_block_computes_nan() {
@@ -2435,7 +2436,7 @@ mod contraction_tests {
     /// weight row - the straddling hazard card 658 closed - would show up as a
     /// wrong value on every block boundary row, not just an out-of-range access. `out_per_block = 5`
     /// (also not a multiple of `tile`) exercises the ragged column edge at the same time.
-    /// Mutation: in `tiled_body`, replace the tile-fixed `b` with the
+    /// Mutation: in `emit_grid_tile` (`contraction/tiled.rs`), replace the tile-fixed `block` with the
     /// old per-row derivation (`row.min(rows - 1) / m_per_block`, `row` from the global `(trow, tcol)`
     /// tile index rather than block-major `g`) - the row-tile at the block-2/block-3 boundary mixes
     /// block 1's weight into some of block 2's rows, and this test goes red.
@@ -2792,11 +2793,11 @@ mod contraction_tests {
     /// `Schedule::RegisterTiled` dispatch folded onto a 2-D `(x_groups, y_groups)` grid (`tiles =
     /// ceil(12/4)*ceil(4/8) = 3` over a synthetic `x_groups` cap of 2, folding to `(2, 2)`, the smallest
     /// shape that exercises a real `GroupY > 0` workgroup) matches the CPU oracle on real hardware, not
-    /// just the KIR interpreter - proving `tiled_body`'s `g = gy*x_groups+gx` reconstruction
-    /// (`metadata[3]`) is correct on the real SPIR-V/RADV lowering of `GroupY`, not only in the
+    /// just the KIR interpreter - proving `emit_grid_tile`'s `g = gy*x_groups+gx` reconstruction
+    /// (`metadata[3]`, `contraction/tiled.rs`) is correct on the real SPIR-V/RADV lowering of `GroupY`, not only in the
     /// zero-cost interpreter path every other row here exercises at `GroupY == 0`.
     ///
-    /// Mutation: in `tiled_body`'s `g = gy*x_groups + gx`, zero the `x_groups` operand (`g =
+    /// Mutation: in `emit_grid_tile`'s `g = gy*x_groups + gx`, zero the `x_groups` operand (`g =
     /// gy*0 + gx`), dropping `GroupY`'s contribution. Red on real wgpu/RADV: `Q4_0 ... folded
     /// grid=[64,2,1] (wgpu) element 64: got 0 want -55.689743` - element 64 is the first output of the
     /// fold's second row (`GroupY == 1`), which the mutated body never reaches. Restored; green again.
@@ -3900,7 +3901,7 @@ mod planar_wgpu_tests {
     /// and up near zero, the upper waves' LDS writes invisible after the barrier), which does not reproduce on this
     /// body: the widest tiling the RADV caps plan, the 16x16 lane grid of 8x8 register tiles, a 256-lane workgroup of
     /// four waves staging 16.5 KiB of LDS, matches the reference on RADV. Mutation (the defect's own shape): in
-    /// `tiled_body`'s stage block, stage zeros from the lanes past the first wave64; the upper rows read zeros and
+    /// `stage_round` (`contraction/tiled.rs`), stage zeros from the lanes past the first wave64; the upper rows read zeros and
     /// this row goes red ("element 2080: got 0 want 2460.198").
     #[test]
     fn the_register_tiled_body_runs_256_lane_workgroups_on_radv() {

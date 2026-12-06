@@ -2666,3 +2666,154 @@ fn observe_prepared_entries_fires_after_each_added_entry_and_replaces_earlier_ob
         "refused entry adds nothing and fires nothing"
     );
 }
+
+/// POOT-1661: `DriverCaps::chain` publishes the prepared contiguous chain depth (at least two)
+/// across every chainable decode entry, `None` when no chain (or depth 1) is prepared, and a depth
+/// above 255 is refused with `InvalidOptions::ChainTooLong` before compiling any entry.
+///
+/// Mutations: hardcode `chain: None` in `Driver::refresh_caps`; or drop the upfront `u8::MAX` check
+/// in `Driver::extend` (then `ChainTooLong` compiles base entries before failing).
+#[test]
+fn driver_caps_reports_prepared_chain_depth_and_rejects_excess_length_before_compiling() {
+    let heads = [EntrySuffix::GREEDY];
+    let rows = [nz(1), nz(2)];
+
+    let unchained = paged_rig(RigOptions::default())
+        .prepare(&shapes(pool(8, 2), &rows, &heads, &[]))
+        .unwrap();
+    assert_eq!(unchained.driver.caps().unwrap().chain, None);
+
+    let depth_one = paged_rig(RigOptions::default())
+        .prepare(&ServingShapes {
+            chain: Some(nz(1)),
+            ..shapes(pool(8, 2), &rows, &heads, &[])
+        })
+        .unwrap();
+    assert_eq!(depth_one.driver.caps().unwrap().chain, None);
+
+    let chained = paged_rig(RigOptions::default())
+        .prepare(&ServingShapes {
+            chain: Some(nz(4)),
+            ..shapes(pool(8, 2), &rows, &heads, &[])
+        })
+        .unwrap();
+    assert_eq!(chained.driver.caps().unwrap().chain, Some(nz(4)));
+
+    let refused = paged_rig(RigOptions::default())
+        .driver
+        .prepare(&ServingShapes {
+            chain: Some(nz(256)),
+            ..shapes(pool(8, 2), &rows, &heads, &[])
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused.error,
+            DriverError::InvalidOptions(InvalidOptions::ChainTooLong)
+        ),
+        "{:?}",
+        refused.error
+    );
+    assert_eq!(
+        refused.driver.stats().compiles,
+        0,
+        "an over-long chain is refused before compiling any entry"
+    );
+}
+
+/// POOT-1661: `RowWork::Chain` advances `Cadence::Every` request inputs (`MROPE`) by `+ step`
+/// across every replayed chain entry — both for plain text requests (`Fill::Positions`) and for
+/// requests carrying explicit `MROPE` coordinates with `Fill::Advance` — matching single-step
+/// `Decode`.
+///
+/// Mutation: drop `+ step` in `Driver::run_chain`'s `RowFeed { start: plan.start + step, .. }`;
+/// steps `1..depth` repeat `plan.start` instead of advancing.
+#[test]
+fn chained_decode_advances_mrope_request_inputs_across_steps() {
+    let depth = nz(4);
+    let mrope_key = SlotKey::new(Slot::MropePosition, None).to_string();
+    let run = |inputs: RequestInputs, chained: bool| -> Vec<Vec<i32>> {
+        let (heads, rows) = ([EntrySuffix::GREEDY], [nz(1)]);
+        let mut rig = paged_rig(RigOptions {
+            variant: Variant::Sectioned,
+            ..RigOptions::default()
+        })
+        .prepare(&ServingShapes {
+            warm: Warm::Prompts(&[2]),
+            chain: chained.then_some(depth),
+            ..shapes(pool(8, 2), &rows, &heads, &[])
+        })
+        .unwrap();
+        let Admission::Opened { seq, .. } = rig
+            .driver
+            .open(SeqRequest::new(&[1, 2], 6, AdapterRef::Base).with_inputs(inputs))
+            .unwrap()
+        else {
+            panic!("sequence opens");
+        };
+        step_rows(
+            &mut rig,
+            &mut [(seq, RowWork::Prefill { upto: 2 }, plain())],
+        )
+        .unwrap();
+
+        let before = rig.world.borrow().steps.len();
+        if chained {
+            let mut sampler = plain();
+            let mut work = [StepRow {
+                seq,
+                work: RowWork::Chain { steps: depth },
+                sampler: &mut sampler,
+            }];
+            let out = rig.driver.step(&mut work).unwrap();
+            assert_eq!(out[0].tokens.len(), depth.get());
+            rig.driver.commit(seq, depth.get(), &mut sampler).unwrap();
+        } else {
+            for _ in 0..depth.get() {
+                step_rows(&mut rig, &mut [(seq, DECODE, plain())]).unwrap();
+            }
+        }
+        rig.world.borrow().steps[before..]
+            .iter()
+            .map(|step| {
+                step.slot_i32(&mrope_key)
+                    .expect("sectioned decode step binds mrope_position")
+            })
+            .collect()
+    };
+
+    // Plain text request (default `Fill::Positions`) after a 2-token prompt (`start = 2`).
+    let plain_chain = run(RequestInputs::none(), true);
+    let plain_decode = run(RequestInputs::none(), false);
+    assert_eq!(
+        plain_chain,
+        vec![vec![2, 2, 2], vec![3, 3, 3], vec![4, 4, 4], vec![5, 5, 5]],
+        "plain text chain advances defaulted mrope_position across steps"
+    );
+    assert_eq!(plain_chain, plain_decode);
+
+    // Explicit `MROPE` request with per-axis `Fill::Advance` beyond the 2-token prompt.
+    let make_advanced = || {
+        let prompt_coords = HostTensor::i32(vec![2, 3], vec![0, 0, 0, 1, 2, 3]);
+        let values = TokenValues::dense(prompt_coords)
+            .unwrap()
+            .with_beyond(Fill::Advance {
+                from: vec![10, 20, 30],
+                step: 1,
+            });
+        RequestInputs::none().with(MROPE, InputValue::Tokens(values))
+    };
+    let advanced_chain = run(make_advanced(), true);
+    let advanced_decode = run(make_advanced(), false);
+    assert_eq!(
+        advanced_chain,
+        vec![
+            vec![10, 20, 30],
+            vec![11, 21, 31],
+            vec![12, 22, 32],
+            vec![13, 23, 33],
+        ],
+        "explicit MROPE chain advances Fill::Advance across steps"
+    );
+    assert_eq!(advanced_chain, advanced_decode);
+}

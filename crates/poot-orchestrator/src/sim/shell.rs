@@ -98,7 +98,9 @@ impl PodShell for SimShell {
                     ));
                 }
                 Ok(PodReply::Gpu {
-                    devices: vec![format!("GPU 0: {}", pod.hardware.gpu_name)],
+                    devices: (0..pod.gpu_count.max(1))
+                        .map(|i| format!("GPU {i}: {}", pod.hardware.gpu_name))
+                        .collect(),
                 })
             }
             PodOp::ProbeHealth => {
@@ -298,6 +300,24 @@ impl PodShell for SimShell {
                     .find(|p| p.id == self.pod_id)
                     .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
                 Ok(PodReply::Partial(pod.partial_files.get(set).cloned()))
+            }
+            PodOp::ReadLog {
+                offset, max_bytes, ..
+            } => {
+                self.charge(Duration::from_millis(200), deadline)?;
+                let chunk = {
+                    let st = self.world.state();
+                    let pod = st
+                        .pods
+                        .iter()
+                        .find(|p| p.id == self.pod_id)
+                        .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                    let raw = pod.exec_stdout.as_bytes();
+                    let start = (offset as usize).min(raw.len());
+                    let end = start.saturating_add(max_bytes as usize).min(raw.len());
+                    raw[start..end].to_vec()
+                };
+                Ok(PodReply::LogChunk(chunk))
             }
             PodOp::Exec { .. } => {
                 let (duration, code, stdout) = {

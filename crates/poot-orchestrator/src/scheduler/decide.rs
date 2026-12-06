@@ -219,6 +219,35 @@ pub(crate) enum Action {
     CreatePod { class_id: String, job_id: String },
 }
 
+/// Effective hourly price cap (USD/h) for `job` on `class`: the tighter of `class.max_price_per_hour`
+/// and `job.max_price_per_hour`.
+pub(crate) fn effective_job_price_cap(
+    class: Option<&GpuClassConfig>,
+    job: &PoolJob,
+) -> Option<f64> {
+    match (
+        class.and_then(|c| c.max_price_per_hour),
+        job.max_price_per_hour,
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+/// Whether `pod`'s recorded hourly price satisfies `effective_job_price_cap(class, job)`.
+/// When a price cap is set, a pod with an unknown (`None`) hourly price is refused rather than assumed free.
+pub(crate) fn pod_fits_price_cap(
+    pod: &PoolPod,
+    class: Option<&GpuClassConfig>,
+    job: &PoolJob,
+) -> bool {
+    match effective_job_price_cap(class, job) {
+        None => true,
+        Some(cap) => pod.cost_per_hr.is_some_and(|price| price <= cap + 1e-9),
+    }
+}
+
 /// Score a queued job for serial assignment on an `IDLE` pod (design 5.1, owner Q6):
 /// - `bench` jobs strictly preempt `exec` / `hold` jobs (owner Q6: exec takes the pod only when no bench job is queued).
 /// - Within the same priority tier, longer remaining work goes first, breaking ties by oldest submission.
@@ -234,6 +263,64 @@ fn job_priority_key(job: &PoolJob) -> (u8, std::cmp::Reverse<i64>, i64, &str) {
         job.created_at,
         job.id.as_str(),
     )
+}
+
+/// Returns `true` when `pod` is an unleased (`Booting` or `Idle`) pod of `job.class_id` that is
+/// actively booting within `pod.boot_deadline_at` or ready in `Idle` to be leased to `job` on this tick.
+///
+/// `--give-up-after-min` bounds how long a queued job waits *without* capacity (400s / backoff / no pod);
+/// once a pod of the class has been provisioned and is actively pulling its image or ready in `Idle`,
+/// cancelling the queued job before `boot_deadline_at` would discard a pod already rented for it. If that
+/// pod fails boot/probe or hits `boot_deadline_at` past `give_up_at`, this returns `false` so the job
+/// cancels immediately instead of retrying in backoff.
+fn pod_viable_for_queued_job(
+    pod: &PoolPod,
+    job: &PoolJob,
+    world: &WorldSnapshot,
+    now_s: i64,
+) -> bool {
+    if !world.halts.is_empty() || pod.class_id != job.class_id {
+        return false;
+    }
+    if !matches!(pod.state, PoolPodState::Booting | PoolPodState::Idle) {
+        return false;
+    }
+    if now_s >= pod.max_age_at || now_s >= pod.deadline_at {
+        return false;
+    }
+    let class_cfg = world.classes.get(&pod.class_id);
+    if pod.shape_mismatch(class_cfg).is_some() || !pod_fits_price_cap(pod, class_cfg, job) {
+        return false;
+    }
+    let mut unknown_status = false;
+    if let Some(observed_map) = &world.observed_pods {
+        match observed_map.get(&pod.id) {
+            None => {
+                if now_s - pod.created_at > LISTING_GRACE_SECS {
+                    return false;
+                }
+            }
+            Some(obs) => match obs.status {
+                PodStatus::Terminated | PodStatus::Exited | PodStatus::Error => return false,
+                PodStatus::Provisioning | PodStatus::Starting
+                    if pod.state == PoolPodState::Idle =>
+                {
+                    return false;
+                }
+                PodStatus::Unknown => {
+                    unknown_status = true;
+                }
+                PodStatus::Provisioning | PodStatus::Starting | PodStatus::Running => {}
+            },
+        }
+    }
+    match pod.state {
+        PoolPodState::Booting => {
+            now_s < pod.boot_deadline_at && pod.ssh_fail_count < MAX_BOOT_SSH_FAILS
+        }
+        PoolPodState::Idle => !unknown_status,
+        PoolPodState::Leased | PoolPodState::Terminating | PoolPodState::Terminated => false,
+    }
 }
 
 /// Pure reconciliation decision function (design 5 step 2).
@@ -271,11 +358,17 @@ pub(crate) fn decide(
     });
 
     // 3. Give-up deadline on queued jobs (`--give-up-after-min`, design 6.3).
+    //    Hold `give_up_at` while an unleased pod of `job.class_id` is actively `Booting` (bounded by
+    //    `pod.boot_deadline_at`) or ready in `Idle` to grant the lease on this tick.
     let mut expired_job_ids: HashSet<&str> = HashSet::new();
     for job in &world.jobs {
         if job.state == JobState::Queued
             && let Some(give_up_at) = job.give_up_at
             && now_s >= give_up_at
+            && !world
+                .pods
+                .iter()
+                .any(|pod| pod_viable_for_queued_job(pod, job, world, now_s))
         {
             expired_job_ids.insert(job.id.as_str());
             actions.push(Action::CancelJobGiveUp {
@@ -477,7 +570,7 @@ pub(crate) fn decide(
                 let class_has_queued = queued_by_class
                     .get(pod.class_id.as_str())
                     .is_some_and(|q| !q.is_empty());
-                let image_stale = class_cfg.is_some_and(|c| c.image != pod.image);
+                let shape_mismatch = pod.shape_mismatch(class_cfg);
                 let idle_expired = !class_has_queued
                     && pod
                         .idle_since
@@ -491,10 +584,10 @@ pub(crate) fn decide(
                         reason: "halt latched: deleting idle pod".to_string(),
                     });
                     handled_pods.insert(pod.id.as_str());
-                } else if image_stale {
+                } else if let Some(reason) = shape_mismatch {
                     actions.push(Action::TerminatePod {
                         pod_id: pod.id.clone(),
-                        reason: "class image digest changed".to_string(),
+                        reason,
                     });
                     handled_pods.insert(pod.id.as_str());
                 } else if idle_expired {
@@ -519,11 +612,10 @@ pub(crate) fn decide(
                     && let Some(queue) = queued_by_class.get(pod.class_id.as_str())
                     && !queue.is_empty()
                 {
-                    let fitting = queue.iter().copied().find(|job| {
-                        job.max_price_per_hour.is_none_or(|cap| {
-                            pod.cost_per_hr.is_none_or(|price| price <= cap + 1e-9)
-                        })
-                    });
+                    let fitting = queue
+                        .iter()
+                        .copied()
+                        .find(|job| pod_fits_price_cap(pod, class_cfg, job));
                     if let Some(job) = fitting {
                         let pod_dl =
                             lease_pod_deadline(now_s, job.kind, job.budget_s, pod.max_age_at);
@@ -538,8 +630,12 @@ pub(crate) fn decide(
                     } else {
                         actions.push(Action::TerminatePod {
                             pod_id: pod.id.clone(),
-                            reason: "idle pod hourly price exceeds queued job max_price_per_hour"
-                                .to_string(),
+                            reason: if pod.cost_per_hr.is_none() {
+                                "idle pod has no recorded hourly price while price cap is set"
+                                    .to_string()
+                            } else {
+                                "idle pod hourly price exceeds max_price_per_hour".to_string()
+                            },
                         });
                         handled_pods.insert(pod.id.as_str());
                     }
@@ -760,6 +856,7 @@ mod tests {
             probed: state != PoolPodState::Booting,
             ssh_fail_count: 0,
             terminated_reason: None,
+            created_shape: Some(crate::db::PodShapeSnapshot::from_class(&sample_class())),
         }
     }
 
@@ -903,5 +1000,264 @@ mod tests {
             Timestamp::from_secs(t0 + 120),
         );
         assert!(halted.is_empty(), "halt must block creates: {halted:?}");
+    }
+
+    /// Canary 1679 regression: `--give-up-after-min` bounds capacity wait when no pod is available,
+    /// NOT cold-image pull / boot probe on an already-provisioned class pod within `boot_deadline_at`.
+    /// Once that pod transitions to `Idle`, the queued job still receives `GrantLease` rather than being
+    /// cancelled at the top of the tick; if the booting pod instead fails or hits `boot_deadline_at` past
+    /// `give_up_at`, the job cancels immediately without provisioning a replacement pod.
+    #[test]
+    fn decide_defers_give_up_while_class_pod_is_booting_or_idle_and_cancels_once_boot_fails() {
+        let t0 = 1_800_000_000;
+        let mut class = sample_class();
+        class.boot_deadline_secs = 1500; // 25m provision timeout
+        let mut classes = HashMap::new();
+        classes.insert("rtx3090".to_string(), class);
+
+        let mut job = sample_job("exec-canary", JobKind::Exec, t0, 480);
+        job.give_up_at = Some(t0 + 600); // 10m capacity give-up
+
+        let mut booting_pod = sample_pod(PoolPodState::Booting, t0 + 20);
+        booting_pod.ssh_host = None;
+        booting_pod.ssh_port = None;
+        booting_pod.boot_deadline_at = t0 + 20 + 1500;
+        booting_pod.deadline_at = t0 + 20 + 1800;
+
+        // 1. Capacity drought (no pod for class) at t0 + 600 -> cancels immediately.
+        let drought_world = WorldSnapshot {
+            halts: vec![],
+            open_intents: vec![],
+            classes: classes.clone(),
+            pods: vec![],
+            leases: vec![],
+            jobs: vec![job.clone()],
+            operations: vec![],
+            backoffs: HashMap::new(),
+            observed_pods: Some(HashMap::new()),
+            list_failing_since: None,
+            is_leader: true,
+        };
+        let drought_actions = decide(
+            &drought_world,
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0 + 600),
+        );
+        assert!(
+            matches!(
+                drought_actions.as_slice(),
+                [Action::CancelJobGiveUp { job_id, .. }] if job_id == "exec-canary"
+            ),
+            "with no class pod, give_up_at must cancel queued job: {drought_actions:?}"
+        );
+
+        // 2. Pod is actively Booting at t0 + 930 (15m30s, past 10m give_up_at, within 25m boot_deadline_at)
+        //    -> must NOT emit CancelJobGiveUp; fetches endpoint instead.
+        let mut world = WorldSnapshot {
+            pods: vec![booting_pod.clone()],
+            observed_pods: Some(HashMap::from([(
+                "pod-1".to_string(),
+                ObservedPod {
+                    status: PodStatus::Running,
+                },
+            )])),
+            ..drought_world.clone()
+        };
+        let boot_actions = decide(
+            &world,
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0 + 930),
+        );
+        assert!(
+            !boot_actions
+                .iter()
+                .any(|a| matches!(a, Action::CancelJobGiveUp { .. })),
+            "must not cancel queued job while class pod is actively Booting: {boot_actions:?}"
+        );
+        assert!(matches!(
+            boot_actions.as_slice(),
+            [Action::FetchBootingEndpoint { pod_id }] if pod_id == "pod-1"
+        ));
+
+        // 3. Next tick after boot probe succeeds: pod is now Idle at t0 + 990 (past give_up_at) ->
+        //    must grant lease to the waiting job instead of cancelling it!
+        let mut idle_pod = sample_pod(PoolPodState::Idle, t0 + 20);
+        idle_pod.idle_since = Some(t0 + 960);
+        idle_pod.deadline_at =
+            idle_pod_deadline(t0 + 960, DEFAULT_IDLE_TTL_SECS, idle_pod.max_age_at);
+        world.pods = vec![idle_pod];
+        let idle_actions = decide(
+            &world,
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0 + 990),
+        );
+        assert!(
+            matches!(
+                idle_actions.as_slice(),
+                [Action::GrantLease { pod_id, job_id, .. }]
+                    if pod_id == "pod-1" && job_id == "exec-canary"
+            ),
+            "once booting pod reaches Idle, waiting job must receive GrantLease: {idle_actions:?}"
+        );
+
+        // 4. If the Booting pod instead exceeds boot_deadline_at past give_up_at -> cancels job AND
+        //    terminates the failed pod, without emitting CreatePod!
+        world.pods = vec![booting_pod];
+        let fail_actions = decide(
+            &world,
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0 + 20 + 1500),
+        );
+        assert!(
+            fail_actions.iter().any(
+                |a| matches!(a, Action::CancelJobGiveUp { job_id, .. } if job_id == "exec-canary")
+            ),
+            "failed boot past give_up_at must cancel queued job: {fail_actions:?}"
+        );
+        assert!(
+            fail_actions
+                .iter()
+                .any(|a| matches!(a, Action::TerminatePod { pod_id, .. } if pod_id == "pod-1")),
+            "boot timeout must terminate failed pod: {fail_actions:?}"
+        );
+        assert!(
+            !fail_actions
+                .iter()
+                .any(|a| matches!(a, Action::CreatePod { .. })),
+            "must never create a replacement pod once job gave up: {fail_actions:?}"
+        );
+
+        // 5. A pod Leased to another job (or Booting with Exited status) does NOT defer give_up_at.
+        let leased_pod = sample_pod(PoolPodState::Leased, t0 + 20);
+        world.pods = vec![leased_pod];
+        let busy_actions = decide(
+            &world,
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0 + 600),
+        );
+        assert!(
+            busy_actions.iter().any(
+                |a| matches!(a, Action::CancelJobGiveUp { job_id, .. } if job_id == "exec-canary")
+            ),
+            "leased pod held by another job must not defer give_up_at: {busy_actions:?}"
+        );
+
+        // 6. A shape-mismatched pod or unknown-price pod under a cap does NOT defer give_up_at.
+        let mut mismatched_pod = sample_pod(PoolPodState::Booting, t0 + 20);
+        mismatched_pod.boot_deadline_at = t0 + 20 + 1500;
+        mismatched_pod.deadline_at = t0 + 20 + 1800;
+        mismatched_pod.created_shape = None;
+        world.pods = vec![mismatched_pod];
+        let mismatch_actions = decide(
+            &world,
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0 + 600),
+        );
+        assert!(
+            mismatch_actions.iter().any(
+                |a| matches!(a, Action::CancelJobGiveUp { job_id, .. } if job_id == "exec-canary")
+            ),
+            "shape-mismatched pod must not defer give_up_at: {mismatch_actions:?}"
+        );
+
+        let mut unknown_price_pod = sample_pod(PoolPodState::Booting, t0 + 20);
+        unknown_price_pod.boot_deadline_at = t0 + 20 + 1500;
+        unknown_price_pod.deadline_at = t0 + 20 + 1800;
+        unknown_price_pod.cost_per_hr = None;
+        world.pods = vec![unknown_price_pod];
+        let unknown_price_actions = decide(
+            &world,
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0 + 600),
+        );
+        assert!(
+            unknown_price_actions.iter().any(
+                |a| matches!(a, Action::CancelJobGiveUp { job_id, .. } if job_id == "exec-canary")
+            ),
+            "unknown-price pod under cap must not defer give_up_at: {unknown_price_actions:?}"
+        );
+    }
+
+    #[test]
+    fn decide_refuses_idle_pod_on_every_shape_or_unknown_price_mismatch() {
+        let t0 = 1_800_000_000;
+        let run_case = |mutate_class: fn(&mut GpuClassConfig), mutate_pod: fn(&mut PoolPod)| {
+            let mut cls = sample_class();
+            let mut pod = sample_pod(PoolPodState::Idle, t0);
+            mutate_class(&mut cls);
+            mutate_pod(&mut pod);
+            let world = WorldSnapshot {
+                halts: vec![],
+                open_intents: vec![],
+                classes: HashMap::from([("rtx3090".to_string(), cls)]),
+                pods: vec![pod],
+                leases: vec![],
+                jobs: vec![sample_job("exec-1", JobKind::Exec, t0 + 10, 600)],
+                operations: vec![],
+                backoffs: HashMap::new(),
+                observed_pods: Some(HashMap::from([(
+                    "pod-1".to_string(),
+                    ObservedPod {
+                        status: PodStatus::Running,
+                    },
+                )])),
+                list_failing_since: None,
+                is_leader: true,
+            };
+            decide(
+                &world,
+                &SchedulerPolicy::default(),
+                Timestamp::from_secs(t0 + 100),
+            )
+        };
+
+        for (label, actions) in [
+            ("gpu_count", run_case(|c| c.gpu_count = 2, |_| {})),
+            (
+                "container_disk_gb",
+                run_case(|c| c.container_disk_gb = 120, |_| {}),
+            ),
+            (
+                "gpu_types",
+                run_case(|c| c.gpu_types = vec!["NVIDIA L40S".to_string()], |_| {}),
+            ),
+            (
+                "clouds",
+                run_case(|c| c.clouds = vec!["SECURE".to_string()], |_| {}),
+            ),
+            (
+                "min_cuda",
+                run_case(|c| c.min_cuda = Some("13.0".to_string()), |_| {}),
+            ),
+            (
+                "data_centers",
+                run_case(|c| c.data_centers = vec!["US-TX-3".to_string()], |_| {}),
+            ),
+            (
+                "env",
+                run_case(
+                    |c| {
+                        c.env.insert("FOO".to_string(), "bar".to_string());
+                    },
+                    |_| {},
+                ),
+            ),
+            (
+                "missing_created_shape",
+                run_case(|_| {}, |p| p.created_shape = None),
+            ),
+            (
+                "unknown_cost_under_cap",
+                run_case(|_| {}, |p| p.cost_per_hr = None),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    actions.as_slice(),
+                    [Action::TerminatePod { pod_id, .. }] if pod_id == "pod-1"
+                ),
+                "case {label} must terminate mismatched idle pod instead of leasing it; got {actions:?}"
+            );
+        }
     }
 }

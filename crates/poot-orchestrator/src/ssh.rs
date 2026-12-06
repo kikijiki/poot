@@ -297,6 +297,25 @@ impl Endpoint {
         self.ssh_until(cmd, Instant::now() + budget)
     }
 
+    /// Run `cmd` on the pod with a relative timeout `budget`, returning raw byte [`std::process::Output`]
+    /// so chunked log reads never corrupt multi-byte sequences split across chunk boundaries.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "production OpenSSH transport converts relative budget to Instant for output_until"
+    )]
+    pub(crate) fn ssh_output_for(
+        &self,
+        cmd: &str,
+        budget: Duration,
+    ) -> Result<std::process::Output, DeadlineError> {
+        let deadline = Instant::now() + budget;
+        if Instant::now() >= deadline {
+            return Err(DeadlineError::Timeout);
+        }
+        let mut c = self.ssh_command(cmd);
+        output_until(&mut c, deadline)
+    }
+
     /// Shared scp-down argv builder so plain and `_for` options cannot drift.
     fn scp_down_command(&self, remote: &str, local: &str) -> Command {
         let mut c = Command::new("scp");

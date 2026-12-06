@@ -11,7 +11,7 @@ use crate::bindings::{
 use crate::buffer::{Pool, RocmAlloc};
 use crate::context::{
     DevicePoison, Held, StagingBuffer, TimeoutLeaks, UploadStrategy, memory_domain_for_pool,
-    ticks_to_duration,
+    pci_address_from_hsa, ticks_to_duration,
 };
 use crate::discovery::agent_isa_name;
 use crate::error::{check, describe};
@@ -213,6 +213,7 @@ fn mock_buffer_sharing_with(
             owner,
             guard: std::mem::ManuallyDrop::new(memory.record_alloc(BufferRole::Activation, 4)),
             poison,
+            exported: std::sync::atomic::AtomicBool::new(false),
         }),
         elem_count: 1,
         byte_capacity: 4,
@@ -496,6 +497,7 @@ fn test_buffer(elements: usize, storage: BufferStorage) -> RocmBuffer {
                 memory.record_alloc(BufferRole::Activation, byte_capacity as u64),
             ),
             poison: DevicePoison::default(),
+            exported: std::sync::atomic::AtomicBool::new(false),
         }),
         elem_count: elements,
         byte_capacity,
@@ -781,6 +783,29 @@ fn kernel_symbol_matching_is_exact_except_for_amdhsa_descriptor_suffix() {
     assert!(kernel_symbol_matches("resident", "resident"));
     assert!(!kernel_symbol_matches("resident_suffix.kd", "resident"));
     assert!(!kernel_symbol_matches("other.kd", "resident"));
+}
+
+#[test]
+fn hsa_bdfid_decodes_domain_bus_device_and_function() {
+    assert_eq!(
+        pci_address_from_hsa(0, 0xc600),
+        Some(poot_target::PciAddress {
+            domain: 0,
+            bus: 0xc6,
+            device: 0,
+            function: 0,
+        })
+    );
+    assert_eq!(
+        pci_address_from_hsa(7, (0x3b << 8) | (0x1f << 3) | 0x5),
+        Some(poot_target::PciAddress {
+            domain: 7,
+            bus: 0x3b,
+            device: 0x1f,
+            function: 5,
+        })
+    );
+    assert_eq!(pci_address_from_hsa(0, 1 << 16), None);
 }
 
 // Card 125 (spec 120 FR-004/SC-004): `memory_domain_for_pool` is a pure function of (location,
@@ -3777,6 +3802,7 @@ mod fake_hsa {
                 fine_pool: bindings::hsa_amd_memory_pool_t { handle: 1 },
                 coarse_pool: bindings::hsa_amd_memory_pool_t { handle: 2 },
                 memory_domain,
+                pci_address: poot_target::Queried::Unknown,
                 queue: queue_ptr,
                 vram_total_bytes: 1 << 30,
                 unified_memory: memory_domain == MemoryDomain::Host,
@@ -3796,6 +3822,7 @@ mod fake_hsa {
                 blocked_nanos: std::sync::atomic::AtomicU64::new(0),
                 wait_timeout: std::time::Duration::from_secs(2),
                 device_timing: None,
+                links: None,
             }
         }
     }
@@ -4192,6 +4219,14 @@ mod fake_hsa {
         _cb: bindings::hsa_executable_iterate_symbols_cb_t,
         _data: *mut c_void
     );
+    unused_fn!(
+        unused_export_dmabuf,
+        bindings::hsa_status_t,
+        _ptr: *const c_void,
+        _size: usize,
+        _dmabuf: *mut std::ffi::c_int,
+        _offset: *mut u64
+    );
 
     fn fake_funcs() -> Funcs {
         Funcs {
@@ -4223,6 +4258,7 @@ mod fake_hsa {
             hsa_amd_memory_async_copy: fake_async_copy,
             hsa_amd_memory_lock: fake_memory_lock,
             hsa_amd_memory_unlock: fake_memory_unlock,
+            hsa_amd_portable_export_dmabuf: unused_export_dmabuf,
             hsa_amd_register_system_event_handler: unused_reg_sys_event,
             hsa_code_object_reader_create_from_memory: unused_reader_create,
             hsa_code_object_reader_destroy: unused_reader_destroy,

@@ -65,6 +65,9 @@ pub(crate) struct EngineArgs {
     pub(crate) max_seq: NonZeroUsize,
     /// How decode rows propose tokens to verify; `Off` serves one token a step.
     pub(crate) draft: DraftPolicy,
+    /// Chained decode depth prepared for eligible decode batches (`ServingShapes::chain`); `None`
+    /// prepares no chain.
+    pub(crate) chain: Option<NonZeroUsize>,
     /// Prompts carry embedding rows (an image front end feeds the engine): the `PrefillEmbeds`
     /// entries are planned and prepared beside the token ones.
     pub(crate) embeds: bool,
@@ -86,6 +89,7 @@ impl EngineArgs {
             backend,
             placement: PlacementSpec::Single,
             draft,
+            chain: None,
             embeds: false,
             expert_pool: None,
             kv_dtype: None,
@@ -142,6 +146,11 @@ impl EngineArgs {
             embeds: true,
             ..self
         }
+    }
+
+    /// Prepare chained decode entries of up to `chain` steps when `Some`.
+    pub(crate) fn with_decode_chain_steps(self, chain: Option<NonZeroUsize>) -> Self {
+        Self { chain, ..self }
     }
 }
 
@@ -481,6 +490,9 @@ pub(crate) enum StartupError {
     /// planner bug, never an operator error.
     #[error(transparent)]
     PlanningKernels(SharedKernelsMismatch),
+    /// `--decode-chain-steps` was passed for an encoder-only model that serves no decode step.
+    #[error("--decode-chain-steps applies to generative models; this checkpoint only encodes")]
+    ChainOnEncoder,
 }
 
 impl From<DriverError> for StartupError {
@@ -599,7 +611,11 @@ const SERVING_HEADS: [EntrySuffix; 5] = [
 /// The shapes a generation workload serves: every admitted prefill piece and the decode step, with the
 /// [`SERVING_HEADS`], over the candidate's paged pool. `rows` is the candidate's own row count, held by
 /// the caller so the shapes can borrow it.
-fn shapes_of<'a>(candidate: &Candidate, rows: &'a [NonZeroUsize; 1]) -> ServingShapes<'a> {
+fn shapes_of<'a>(
+    candidate: &Candidate,
+    rows: &'a [NonZeroUsize; 1],
+    chain: Option<NonZeroUsize>,
+) -> ServingShapes<'a> {
     ServingShapes {
         layout: AdmittedKvLayout::Paged(candidate.pool()),
         rows,
@@ -607,7 +623,7 @@ fn shapes_of<'a>(candidate: &Candidate, rows: &'a [NonZeroUsize; 1]) -> ServingS
         warm: Warm::Admitted,
         windows: &[],
         adapters: &[],
-        chain: None,
+        chain,
     }
 }
 
@@ -727,6 +743,9 @@ impl EnginePlan {
         let max_seq = NonZeroUsize::new(args.max_seq.get().min(config.max_positions))
             .expect("a model has positions");
         let workload = Workload::of(handle.schema(), args.rows, max_seq);
+        if matches!(workload, Workload::Encode { .. }) && args.chain.is_some() {
+            return Err(StartupError::ChainOnEncoder);
+        }
         let opened = open(args).map_err(|source| match &args.placement {
             PlacementSpec::Split(split) => StartupError::Split {
                 wide: split.wide,
@@ -877,7 +896,7 @@ fn fit_and_prepare(
             match workload {
                 Workload::Generate { .. } => planner.plan_workload_keeping(
                     options,
-                    Some((&shapes_of(candidate, &rows), carried.as_slice())),
+                    Some((&shapes_of(candidate, &rows, args.chain), carried.as_slice())),
                     Some((&encode, EncodeNeed::IfTraced)),
                 ),
                 Workload::Encode { .. } => planner.plan_workload_keeping(
@@ -929,12 +948,11 @@ fn fit_and_prepare(
     let prepare_started = Instant::now();
     let driver = match workload {
         Workload::Generate { .. } => {
-            let mut driver = driver
-                .prepare(&shapes_of(&chosen, &rows))
-                .map_err(DriverError::from)?;
+            let shapes = shapes_of(&chosen, &rows, args.chain);
+            let mut driver = driver.prepare(&shapes).map_err(DriverError::from)?;
             let carried = carried_inputs(args, handle);
             if !carried.is_empty() {
-                driver.prepare_carried(&shapes_of(&chosen, &rows), &carried)?;
+                driver.prepare_carried(&shapes, &carried)?;
             }
             prepare_encode(
                 &mut driver,

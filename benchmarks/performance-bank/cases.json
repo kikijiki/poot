@@ -636,7 +636,7 @@
         "ptx"
       ],
       "status": "planned",
-      "planned_reason": "no packed-weight bank producer in the backend runners yet; the packed gemv is measured by the request-level decode curve until then",
+      "planned_reason": "unmeasured: no packed-decode-gemv bank receipt has been recorded on any backend yet",
       "fixture_id": "d1539fe2046fba85178e2d500ebc62aaeec4e8841d68c94230d3ccd411912ed4",
       "schedule_id": "d49a78ddb52a610abcbaeef93c812e4a2548064b64390b568c395ab3b274db77",
       "cache_id": "6f9c88e074c47ba8a55bcb66180a49c8d849dec363867775261398cb2d0fecd1",

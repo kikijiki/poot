@@ -3603,4 +3603,709 @@ pods_created_max = 1
             );
         }
     }
+
+    /// Canary 1679 regression: a pooled `exec` job with `--give-up-after-min 10` and `--provision-timeout-s 1500`
+    /// (25m) whose pod takes 15m11s to cold-pull the 34.9 GB image must NOT be cancelled at 10m while its class
+    /// pod is actively `Booting`; it leases that pod once boot probe finishes and completes cleanly.
+    /// Conversely, if that pod fails to boot (never publishes SSH by 25m) or if RunPod has a true capacity drought
+    /// (0 pods created), the job cancels cleanly on `--give-up-after-min` with zero queue wedge and no extra pod.
+    #[test]
+    fn booting_pod_defers_capacity_give_up_until_boot_settles() {
+        // Part A: 15m11s cold image pull (< 25m provision_timeout_s) with 10m give_up_after_min -> completes on 1 pod!
+        let cold_boot_toml = r#"
+id = "canary1679-cold-boot"
+description = "15m11s cold image pull (< 25m provision timeout) completes despite 10m capacity give-up"
+mode = "pool_scheduler"
+seed = 1679
+balance_usd = 30.0
+billing_mode = "PREPAID"
+budget_usd = 0.50
+max_burn_usd_per_hour = 0.78
+spend_rate_limit = 80.0
+give_up_after_min = 10
+max_pod_age_min = 120
+provision_timeout_s = 1500
+idle_ttl_secs = 900
+tick_secs = 30
+
+[[gpu_catalog]]
+id = "NVIDIA RTX 2000 Ada Generation"
+name = "RTX 2000 Ada"
+secure = true
+community = false
+secure_price = 0.24
+community_price = 0.24
+cuda_version = "13.2"
+
+[[pod_profiles]]
+running_after_secs = 900
+ssh_publish_after_secs = 911
+uplink_mbps = 5.0
+exec_duration_secs = 10
+
+[[jobs]]
+id = "exec-canary-ok"
+kind = "exec"
+class_id = "rtx2000ada-canary"
+gpu_types = "NVIDIA RTX 2000 Ada Generation"
+cloud = "secure"
+max_price_per_hour = 0.28
+container_disk_gb = 50
+cmd = "nvidia-smi -L && uname -a"
+job_budget_secs = 480
+submit_at_secs = 0
+
+[expect]
+outcome = "completed"
+pods_created_min = 1
+pods_created_max = 1
+max_tick_virtual_secs = 60
+"#;
+        let cold_boot = Scenario::from_toml(cold_boot_toml).unwrap();
+        let ok_report = run_scenario(&cold_boot, None).unwrap();
+        assert_eq!(ok_report.outcome, "completed");
+        assert_eq!(ok_report.pods_created, 1);
+
+        // Part B: pod never publishes SSH (hits 25m boot deadline past 10m give-up) -> gives up without creating a 2nd pod!
+        let boot_timeout_toml = r#"
+id = "canary1679-boot-timeout-gives-up"
+description = "Boot failure past give_up_after_min cancels job without creating a second pod"
+mode = "pool_scheduler"
+seed = 1679
+balance_usd = 30.0
+billing_mode = "PREPAID"
+budget_usd = 2.00
+max_burn_usd_per_hour = 0.78
+spend_rate_limit = 80.0
+give_up_after_min = 10
+max_pod_age_min = 120
+provision_timeout_s = 1500
+idle_ttl_secs = 900
+tick_secs = 30
+
+[[gpu_catalog]]
+id = "NVIDIA RTX 2000 Ada Generation"
+name = "RTX 2000 Ada"
+secure = true
+community = false
+secure_price = 0.24
+community_price = 0.24
+cuda_version = "13.2"
+
+[[pod_profiles]]
+running_after_secs = 30
+uplink_mbps = 5.0
+exec_duration_secs = 10
+
+[[pod_profiles]]
+running_after_secs = 20
+ssh_publish_after_secs = 30
+uplink_mbps = 5.0
+exec_duration_secs = 10
+
+[[jobs]]
+id = "exec-canary-bootfail"
+kind = "exec"
+class_id = "rtx2000ada-canary"
+gpu_types = "NVIDIA RTX 2000 Ada Generation"
+cloud = "secure"
+max_price_per_hour = 0.28
+container_disk_gb = 50
+cmd = "nvidia-smi -L"
+job_budget_secs = 480
+submit_at_secs = 0
+
+[expect]
+outcome = "gave_up"
+pods_created_min = 1
+pods_created_max = 1
+max_tick_virtual_secs = 60
+"#;
+        let boot_timeout = Scenario::from_toml(boot_timeout_toml).unwrap();
+        let fail_report = run_scenario(&boot_timeout, None).unwrap();
+        assert_eq!(fail_report.outcome, "gave_up");
+        assert_eq!(
+            fail_report.pods_created, 1,
+            "must not rent a second pod when boot failed after give_up_after_min"
+        );
+
+        // Part C: true capacity drought (0 pods available) still cancels promptly at 10m despite 25m provision_timeout_s.
+        let drought_toml = r#"
+id = "canary1679-pool-drought"
+description = "Pool capacity drought cancels at 10m give_up_after_min with zero spend"
+mode = "pool_scheduler"
+seed = 1679
+balance_usd = 30.0
+billing_mode = "PREPAID"
+budget_usd = 0.50
+max_burn_usd_per_hour = 0.78
+spend_rate_limit = 80.0
+give_up_after_min = 10
+max_pod_age_min = 120
+provision_timeout_s = 1500
+idle_ttl_secs = 900
+tick_secs = 30
+
+[[gpu_catalog]]
+id = "NVIDIA RTX 2000 Ada Generation"
+name = "RTX 2000 Ada"
+secure = true
+community = false
+secure_price = 0.24
+community_price = 0.24
+cuda_version = "13.2"
+
+[[jobs]]
+id = "exec-canary-drought"
+kind = "exec"
+class_id = "rtx2000ada-canary"
+gpu_types = "NVIDIA RTX 2000 Ada Generation"
+cloud = "secure"
+max_price_per_hour = 0.28
+container_disk_gb = 50
+cmd = "nvidia-smi -L"
+job_budget_secs = 480
+submit_at_secs = 0
+
+[[events]]
+kind = "capacity_drought"
+at_secs = 0
+duration_secs = 1800
+gpu_type = "NVIDIA RTX 2000 Ada Generation"
+cloud = "SECURE"
+
+[expect]
+outcome = "gave_up"
+pods_created_min = 0
+pods_created_max = 0
+expect_zero_spend = true
+max_tick_virtual_secs = 60
+"#;
+        let drought = Scenario::from_toml(drought_toml).unwrap();
+        let drought_report = run_scenario(&drought, None).unwrap();
+        assert_eq!(drought_report.outcome, "gave_up");
+        assert_eq!(drought_report.pods_created, 0);
+        assert!(
+            drought_report.virtual_elapsed_secs <= 660,
+            "capacity drought must cancel at 10m give-up, not 25m provision timeout: elapsed={}s",
+            drought_report.virtual_elapsed_secs
+        );
+    }
+
+    /// POOT-1674 (item 2): when `--max-cmd` (`budget_s`) fires on a running `exec` job, finished steps'
+    /// output is streamed incrementally while running and pulled back in full at timeout, while the job
+    /// still ends `Failed` (`rc=124`, naming `--max-cmd`) rather than turning into a silent exit-0 pass.
+    #[test]
+    fn exec_timeout_pulls_back_finished_step_results_and_fails_cleanly() {
+        let scratch = SimScratch::new("exec-timeout-pullback").unwrap();
+        let world = SimWorld::new(1674, 25.0);
+        let env = SimEnv::start(Arc::clone(&world)).unwrap();
+        let db = Db::open_sim(scratch.db_path.to_str().unwrap()).unwrap();
+        let clock = world.clock();
+        let now_s = clock.now().as_secs();
+
+        db.upsert_gpu_class(
+            &GpuClassConfig {
+                id: "timeout-class".to_string(),
+                gpu_types: vec!["NVIDIA GeForce RTX 3090".to_string()],
+                clouds: vec!["COMMUNITY".to_string()],
+                image: "ghcr.io/kikijiki/poot-bench@sha256:abc".to_string(),
+                container_disk_gb: 40,
+                gpu_count: 1,
+                min_cuda: None,
+                max_price_per_hour: Some(0.50),
+                idle_ttl_secs: 900,
+                boot_deadline_secs: 1200,
+                max_age_secs: 12 * 3600,
+                data_centers: Vec::new(),
+                env: HashMap::new(),
+                min_uplink_mbps: 1.0,
+            },
+            now_s,
+        )
+        .unwrap();
+
+        let local_log = scratch.dir.join("exec-timeout.log");
+        let job = PoolJob {
+            id: "exec-timeout-1".to_string(),
+            plan_id: "exec-timeout-1".to_string(),
+            kind: JobKind::Exec,
+            class_id: "timeout-class".to_string(),
+            state: JobState::Queued,
+            budget_usd: 5.0,
+            max_burn_usd_per_hour: 2.0,
+            max_price_per_hour: Some(0.50),
+            est_s: 60,
+            budget_s: 60, // --max-cmd 60s
+            give_up_at: None,
+            payload_json: serde_json::to_string(&ExecJobPayload {
+                cmd: "bash /root/ptx-pod-lane-remote.sh".to_string(),
+                setup: None,
+                uploads: Vec::new(),
+                ssh_key: "sim-key".to_string(),
+                log_path: local_log.to_string_lossy().into_owned(),
+                image_digest: "sha256:abc".to_string(),
+            })
+            .unwrap(),
+            pod_id: None,
+            lease_token: None,
+            exit_code: None,
+            reason: None,
+            created_at: now_s,
+            updated_at: now_s,
+            started_at: None,
+            ended_at: None,
+        };
+        db.insert_job(&job).unwrap();
+
+        let mut sched = Scheduler::new(
+            &db,
+            env.client().unwrap(),
+            Arc::new(clock.clone()),
+            Box::new(SimShellFactory {
+                world: Arc::clone(&world),
+            }),
+            Box::new(SimTransferPool::new(Arc::clone(&world))),
+            Some(ExecOwner {
+                hostname: "sim-host".to_string(),
+                pid: 1674,
+                boot_id: "sim-boot".to_string(),
+                start_ticks: "1674".to_string(),
+                pid_ns: "sim-ns".to_string(),
+            }),
+            SchedulerConfig {
+                shadow: false,
+                default_ssh_key: "sim-key".to_string(),
+                default_pubkey: String::new(),
+                policy: SchedulerPolicy::default(),
+                spend_limits: SpendLimits::STANDARD,
+            },
+            1674,
+        );
+        sched.acquire_leadership(|_| OwnerLiveness::Dead).unwrap();
+
+        // Tick 1 creates the pod; adjust pod's exec_duration to 300s (> 60s budget_s) with step-1 output.
+        sched.tick().unwrap();
+        let finished_step_out = "===CHECKPOINT-RESULTS-BEGIN===\ngreen-checkpoint-xml\n===CHECKPOINT-RESULTS-END===\nCHECKPOINT_EXIT=0\n";
+        {
+            let mut st = world.state();
+            st.pods[0].exec_duration = Duration::from_secs(300);
+            st.pods[0].exec_stdout = finished_step_out.to_string();
+        }
+
+        // Advance until the job enters Running (before --max-cmd 60s expires).
+        for _ in 0..8 {
+            clock.advance(Duration::from_secs(15));
+            sched.tick().unwrap();
+            if db.job("exec-timeout-1").unwrap().unwrap().state == JobState::Running {
+                break;
+            }
+        }
+        assert_eq!(
+            db.job("exec-timeout-1").unwrap().unwrap().state,
+            JobState::Running
+        );
+
+        // One tick into Running (at +20s < 60s budget_s): finished step 1 output is already streamed locally!
+        clock.advance(Duration::from_secs(20));
+        sched.tick().unwrap();
+        assert_eq!(
+            db.job("exec-timeout-1").unwrap().unwrap().state,
+            JobState::Running
+        );
+        let streamed_mid_run = std::fs::read_to_string(&local_log).unwrap_or_default();
+        assert!(
+            streamed_mid_run.contains("CHECKPOINT_EXIT=0")
+                && streamed_mid_run.contains("green-checkpoint-xml"),
+            "finished step output must be pulled back while Running before timeout; got: {streamed_mid_run:?}"
+        );
+
+        // Now step 2 writes another line before --max-cmd (60s) fires.
+        {
+            let mut st = world.state();
+            st.pods[0]
+                .exec_stdout
+                .push_str("===SPEED-BEGIN===\nabba\n===SPEED-END===\nSPEED_1_EXIT=0\n");
+        }
+        clock.advance(Duration::from_secs(50));
+        sched.tick().unwrap();
+
+        let ended = db.job("exec-timeout-1").unwrap().unwrap();
+        assert_eq!(
+            ended.state,
+            JobState::Failed,
+            "timed-out exec must fail, never succeed"
+        );
+        assert_eq!(ended.exit_code, Some(124));
+        assert!(
+            ended
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("exceeded --max-cmd"),
+            "reason must name --max-cmd: {:?}",
+            ended.reason
+        );
+        let full_pulled = std::fs::read_to_string(&local_log).unwrap_or_default();
+        assert!(
+            full_pulled.contains("green-checkpoint-xml") && full_pulled.contains("SPEED_1_EXIT=0"),
+            "all finished steps' output must be present without duplication after --max-cmd timeout: {full_pulled:?}"
+        );
+        assert_eq!(
+            full_pulled.matches("CHECKPOINT_EXIT=0").count(),
+            1,
+            "incremental + final pull must not duplicate earlier output: {full_pulled:?}"
+        );
+    }
+
+    /// POOT-1674 (item 3): a warm `IDLE` pool pod must match the full requested pod shape (image, GPU count,
+    /// GPU type, cloud, container disk, data center, CUDA floor, env, and known price within cap), or be
+    /// refused/replaced instead of matching on image + price cap alone.
+    #[test]
+    fn warm_pod_must_match_full_shape_or_be_refused() {
+        let scratch = SimScratch::new("warm-pod-full-shape").unwrap();
+        let world = SimWorld::new(1675, 25.0);
+        let env = SimEnv::start(Arc::clone(&world)).unwrap();
+        let db = Db::open_sim(scratch.db_path.to_str().unwrap()).unwrap();
+        let clock = world.clock();
+        let now_s = clock.now().as_secs();
+
+        // 1. Run a 1-GPU, 40 GB disk, COMMUNITY RTX 3090 job on class "shared-pool" so the pod becomes warm IDLE.
+        db.upsert_gpu_class(
+            &GpuClassConfig {
+                id: "shared-pool".to_string(),
+                gpu_types: vec!["NVIDIA GeForce RTX 3090".to_string()],
+                clouds: vec!["COMMUNITY".to_string()],
+                image: "ghcr.io/kikijiki/poot-bench@sha256:abc".to_string(),
+                container_disk_gb: 40,
+                gpu_count: 1,
+                min_cuda: None,
+                max_price_per_hour: Some(1.0),
+                idle_ttl_secs: 900,
+                boot_deadline_secs: 1200,
+                max_age_secs: 12 * 3600,
+                data_centers: Vec::new(),
+                env: HashMap::new(),
+                min_uplink_mbps: 1.0,
+            },
+            now_s,
+        )
+        .unwrap();
+
+        let mk_job = |id: &str, t: i64| PoolJob {
+            id: id.to_string(),
+            plan_id: id.to_string(),
+            kind: JobKind::Exec,
+            class_id: "shared-pool".to_string(),
+            state: JobState::Queued,
+            budget_usd: 5.0,
+            max_burn_usd_per_hour: 2.0,
+            max_price_per_hour: Some(1.0),
+            est_s: 60,
+            budget_s: 60,
+            give_up_at: None,
+            payload_json: serde_json::to_string(&ExecJobPayload {
+                cmd: "true".to_string(),
+                setup: None,
+                uploads: Vec::new(),
+                ssh_key: "sim-key".to_string(),
+                log_path: scratch
+                    .dir
+                    .join(format!("{id}.log"))
+                    .to_string_lossy()
+                    .into_owned(),
+                image_digest: "sha256:abc".to_string(),
+            })
+            .unwrap(),
+            pod_id: None,
+            lease_token: None,
+            exit_code: None,
+            reason: None,
+            created_at: t,
+            updated_at: t,
+            started_at: None,
+            ended_at: None,
+        };
+
+        db.insert_job(&mk_job("job-warm-1", now_s)).unwrap();
+        let mut sched = Scheduler::new(
+            &db,
+            env.client().unwrap(),
+            Arc::new(clock.clone()),
+            Box::new(SimShellFactory {
+                world: Arc::clone(&world),
+            }),
+            Box::new(SimTransferPool::new(Arc::clone(&world))),
+            Some(ExecOwner {
+                hostname: "sim-host".to_string(),
+                pid: 1675,
+                boot_id: "sim-boot".to_string(),
+                start_ticks: "1675".to_string(),
+                pid_ns: "sim-ns".to_string(),
+            }),
+            SchedulerConfig {
+                shadow: false,
+                default_ssh_key: "sim-key".to_string(),
+                default_pubkey: String::new(),
+                policy: SchedulerPolicy::default(),
+                spend_limits: SpendLimits::STANDARD,
+            },
+            1675,
+        );
+        sched.acquire_leadership(|_| OwnerLiveness::Dead).unwrap();
+
+        for _ in 0..12 {
+            sched.tick().unwrap();
+            if db.job("job-warm-1").unwrap().unwrap().state == JobState::Done {
+                break;
+            }
+            clock.advance(Duration::from_secs(15));
+        }
+        let j1 = db.job("job-warm-1").unwrap().unwrap();
+        assert_eq!(j1.state, JobState::Done);
+        let warm_pod_id = j1.pod_id.unwrap();
+        assert_eq!(
+            db.pool_pod(&warm_pod_id).unwrap().unwrap().state,
+            crate::db::PoolPodState::Idle
+        );
+
+        // 2. Now request a 2-GPU, 150 GB disk, SECURE RTX 4090 pod with the SAME image and price cap!
+        let now2 = clock.now().as_secs();
+        db.upsert_gpu_class(
+            &GpuClassConfig {
+                id: "shared-pool".to_string(),
+                gpu_types: vec!["NVIDIA GeForce RTX 4090".to_string()],
+                clouds: vec!["SECURE".to_string()],
+                image: "ghcr.io/kikijiki/poot-bench@sha256:abc".to_string(),
+                container_disk_gb: 150,
+                gpu_count: 2,
+                min_cuda: None,
+                max_price_per_hour: Some(1.0),
+                idle_ttl_secs: 900,
+                boot_deadline_secs: 1200,
+                max_age_secs: 12 * 3600,
+                data_centers: Vec::new(),
+                env: HashMap::new(),
+                min_uplink_mbps: 1.0,
+            },
+            now2,
+        )
+        .unwrap();
+        db.insert_job(&mk_job("job-mismatch-2", now2)).unwrap();
+
+        clock.advance(Duration::from_secs(15));
+        sched.tick().unwrap();
+        let j2 = db.job("job-mismatch-2").unwrap().unwrap();
+        assert_ne!(
+            j2.pod_id.as_deref(),
+            Some(warm_pod_id.as_str()),
+            "warm 1-GPU 40GB COMMUNITY RTX 3090 pod must NOT be leased to a 2-GPU 150GB SECURE RTX 4090 job!"
+        );
+    }
+
+    /// Regression for POOT-1679 Round-4 review (Finding 1): a non-zero `patchelf` exit on a `--bin`
+    /// upload must immediately fail the `exec` job (`JobState::Failed`, `exit_code = Some(1)`), release
+    /// the lease (`LeaseState::Released`) without ever calling `StartDetached` or wedging `JobState::Setup`
+    /// until pod dead-man kill + requeue, and return the healthy pod to `PoolPodState::Idle`.
+    #[test]
+    fn patchelf_failure_fails_exec_job_immediately_and_returns_pod_to_idle() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::clock::Deadline;
+        use crate::db::pool::{ExecJobPayload, GpuClassConfig, LeaseState, PoolJob, UploadSpec};
+        use crate::scheduler::decide::SchedulerPolicy;
+        use crate::shell::{PodError, PodOp, PodReply, PodShell};
+
+        struct PatchelfFailingShell {
+            inner: SimShell,
+            start_detached_calls: Arc<AtomicUsize>,
+        }
+
+        impl PodShell for PatchelfFailingShell {
+            fn run(
+                &self,
+                op: PodOp<'_>,
+                deadline: Deadline,
+            ) -> std::result::Result<PodReply, PodError> {
+                match &op {
+                    PodOp::Exec { cmd } if cmd.contains("patchelf") => {
+                        Ok(PodReply::Exec(crate::ssh::Run {
+                            code: 1,
+                            stdout: String::new(),
+                            stderr: "patchelf: not an ELF executable".to_string(),
+                        }))
+                    }
+                    PodOp::StartDetached { .. } => {
+                        self.start_detached_calls.fetch_add(1, Ordering::SeqCst);
+                        self.inner.run(op, deadline)
+                    }
+                    _ => self.inner.run(op, deadline),
+                }
+            }
+        }
+
+        struct PatchelfFailingShellFactory {
+            world: Arc<SimWorld>,
+            start_detached_calls: Arc<AtomicUsize>,
+        }
+
+        impl PodShellFactory for PatchelfFailingShellFactory {
+            fn shell_for(&self, pod: &PoolPod, _ssh_key: &str) -> Result<Box<dyn PodShell>> {
+                Ok(Box::new(PatchelfFailingShell {
+                    inner: SimShell::new(Arc::clone(&self.world), pod.id.clone()),
+                    start_detached_calls: Arc::clone(&self.start_detached_calls),
+                }))
+            }
+
+            fn transfer_endpoint(
+                &self,
+                _pod: &PoolPod,
+                _ssh_key: &str,
+            ) -> Option<(String, u16, String, PathBuf)> {
+                None
+            }
+        }
+
+        let scratch = SimScratch::new("patchelf-fail").unwrap();
+        let bin_path = scratch.dir.join("not-an-elf.bin");
+        std::fs::write(&bin_path, b"not-an-elf").unwrap();
+        let local_log = scratch.dir.join("patchelf-fail.log");
+
+        let world = SimWorld::new(1679, 50.0);
+        let env = SimEnv::start(Arc::clone(&world)).unwrap();
+        let db = Db::open_sim(scratch.db_path.to_str().unwrap()).unwrap();
+        let clock = world.clock();
+        let now_s = clock.now().as_secs();
+
+        db.upsert_gpu_class(
+            &GpuClassConfig {
+                id: "ada-pool".to_string(),
+                gpu_types: vec!["NVIDIA GeForce RTX 3090".to_string()],
+                clouds: vec!["COMMUNITY".to_string()],
+                image: "ghcr.io/kikijiki/poot-bench@sha256:abc".to_string(),
+                container_disk_gb: 40,
+                gpu_count: 1,
+                min_cuda: None,
+                max_price_per_hour: Some(1.0),
+                idle_ttl_secs: 900,
+                boot_deadline_secs: 1200,
+                max_age_secs: 12 * 3600,
+                data_centers: Vec::new(),
+                env: HashMap::new(),
+                min_uplink_mbps: 1.0,
+            },
+            now_s,
+        )
+        .unwrap();
+
+        db.insert_job(&PoolJob {
+            id: "exec-patchelf-fail".to_string(),
+            plan_id: "exec:exec-patchelf-fail".to_string(),
+            kind: JobKind::Exec,
+            class_id: "ada-pool".to_string(),
+            state: JobState::Queued,
+            budget_usd: 5.0,
+            max_burn_usd_per_hour: 5.0,
+            max_price_per_hour: Some(1.0),
+            est_s: 60,
+            budget_s: 480,
+            give_up_at: None,
+            payload_json: serde_json::to_string(&ExecJobPayload {
+                cmd: "/root/not-an-elf.bin".to_string(),
+                setup: None,
+                uploads: vec![UploadSpec {
+                    local_path: bin_path.to_string_lossy().into_owned(),
+                    remote_path: "/root/not-an-elf.bin".to_string(),
+                    sha256: "b".repeat(64),
+                    bytes: 10,
+                    patchelf: true,
+                }],
+                ssh_key: "sim-key".to_string(),
+                log_path: local_log.to_string_lossy().into_owned(),
+                image_digest: "sha256:abc".to_string(),
+            })
+            .unwrap(),
+            pod_id: None,
+            lease_token: None,
+            exit_code: None,
+            reason: None,
+            created_at: now_s,
+            updated_at: now_s,
+            started_at: None,
+            ended_at: None,
+        })
+        .unwrap();
+
+        let start_detached_calls = Arc::new(AtomicUsize::new(0));
+        let mut sched = Scheduler::new(
+            &db,
+            env.client().unwrap(),
+            Arc::new(clock.clone()),
+            Box::new(PatchelfFailingShellFactory {
+                world: Arc::clone(&world),
+                start_detached_calls: Arc::clone(&start_detached_calls),
+            }),
+            Box::new(SimTransferPool::new(Arc::clone(&world))),
+            Some(ExecOwner {
+                hostname: "sim-host".to_string(),
+                pid: 1679,
+                boot_id: "sim-boot".to_string(),
+                start_ticks: "1679".to_string(),
+                pid_ns: "sim-ns".to_string(),
+            }),
+            SchedulerConfig {
+                shadow: false,
+                default_ssh_key: "sim-key".to_string(),
+                default_pubkey: String::new(),
+                policy: SchedulerPolicy::default(),
+                spend_limits: SpendLimits::STANDARD,
+            },
+            1679,
+        );
+        sched.acquire_leadership(|_| OwnerLiveness::Dead).unwrap();
+
+        for _ in 0..10 {
+            sched.tick().unwrap();
+            if db
+                .job("exec-patchelf-fail")
+                .unwrap()
+                .unwrap()
+                .state
+                .is_terminal()
+            {
+                break;
+            }
+            clock.advance(Duration::from_secs(15));
+        }
+
+        let job = db.job("exec-patchelf-fail").unwrap().unwrap();
+        assert_eq!(
+            job.state,
+            JobState::Failed,
+            "patchelf failure must deterministically fail the exec job instead of wedging Setup: {job:?}"
+        );
+        assert_eq!(job.exit_code, Some(1));
+        let reason = job.reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains("patchelf") && reason.contains("not an ELF executable"),
+            "job failure reason must report patchelf stderr, got: {reason:?}"
+        );
+        assert_eq!(
+            start_detached_calls.load(Ordering::SeqCst),
+            0,
+            "StartDetached must never run an unpatched --bin upload"
+        );
+        let pod_id = job.pod_id.expect("job had a leased pod");
+        let token = job.lease_token.expect("job had a lease token");
+        let lease = db.lease_by_token(token).unwrap().unwrap();
+        assert_eq!(lease.state, LeaseState::Released);
+        let pod = db.pool_pod(&pod_id).unwrap().unwrap();
+        assert_eq!(pod.state, crate::db::PoolPodState::Idle);
+        assert_eq!(
+            world.state().pods.len(),
+            1,
+            "deterministic patchelf failure must not requeue or rent replacement pods"
+        );
+    }
 }

@@ -1,13 +1,13 @@
-//! POOT-1282: the width split over AMD XDNA2 (`/dev/accel/accel0`, wide) and AMD ROCm (`gfx1151`, narrow),
-//! producing tokens on Qwen2.5-0.5B-Instruct (its BF16 safetensors checkpoint) over contiguous BF16 KV with
-//! a planned host-staged handoff.
+//! POOT-1282 / POOT-1280: the width split over AMD XDNA2 (`/dev/accel/accel0`, wide) and AMD ROCm
+//! (`gfx1151`, narrow), producing tokens on Qwen2.5-0.5B-Instruct (its BF16 safetensors checkpoint) over
+//! contiguous BF16 KV in shared dma-buf homes (exported by ROCm, imported by XDNA2, zero staging copy).
 //!
 //! The prompts are 193 tokens and XDNA2 is configured for steps of 64 and 128 tokens. The wide device never
-//! picks: XDNA2 runs the 128- and 64-token pieces, one staged handoff moves the 48 KV cache states from
-//! XDNA2 to ROCm through host memory, and ROCm runs the prompt's last token (which picks the first new
-//! token) and every one-token decode step. The tokens must equal the all-ROCm run's on both a prose prompt
-//! and a counting prompt, and every element of ROCm's KV after the handoff must match the all-ROCm prefill's
-//! KV head by head under the AIE tier-2 numerical contracts, with NaN or infinity failing.
+//! picks: XDNA2 runs the 128- and 64-token pieces directly into the shared KV homes, and ROCm runs the
+//! prompt's last token (which picks the first new token) and every one-token decode step over the same homes
+//! with zero handoff entries and zero host staging bytes. The tokens must equal the all-ROCm run's on both a
+//! prose prompt and a counting prompt, and every element of ROCm's KV after prefill must match the all-ROCm
+//! prefill's KV head by head under the AIE tier-2 numerical contracts, with NaN or infinity failing.
 //!
 //! **Near ties.** Every token is ROCm's pick from its own logits over KV that XDNA2 computed under its
 //! BF16 matrix-unit and AIE pointwise contracts, so a near tie could break either way. The token rows hold
@@ -33,7 +33,7 @@ use std::time::Instant;
 
 use common::{Counted, Seen};
 use poot_executor::{Coordinator, CoordinatorDevice, Device, DeviceGroup, Engine, Executor};
-use poot_graph_plan::multi_device::{DeviceId, Route};
+use poot_graph_plan::multi_device::DeviceId;
 use poot_llm::driver::placement::Placement;
 use poot_llm::driver::{
     AdmittedKvLayout, BackendChoice, Driver, DriverOptions, GenerateRequest, Generation,
@@ -52,8 +52,12 @@ use poot_tensor::float::bf16_to_f32;
 const PROMPT: usize = 193;
 /// Generated tokens per request.
 const NEW: usize = 32;
-/// Contiguous cache capacity for SC-002 and SC-003.
-const CAPACITY: usize = 256;
+/// Contiguous cache capacity for SC-004: 264 positions of 64-dim BF16 (33,792 B head stride, alias
+/// factor 4 <= MAX_ALIAS on Strix Halo's 16 DRAM channels) does not camp on `gfx1151` (POOT-1229) and is
+/// a multiple of 8 for XDNA2's 4x8x8 matrix unit, so both devices legally store the declared extent and
+/// share all 48 KV homes with zero staging copy. (A camping capacity such as 256 forces ROCm to pad to
+/// 257 while XDNA2 stores 256, intentionally falling back to `StorageDisagrees` per POOT-1274.)
+const CAPACITY: usize = 264;
 /// Largest prompt chunk width.
 const CHUNK: usize = 128;
 /// Minimum tokens per step that run on XDNA2 (`>= 2`; the wide device never picks).
@@ -211,11 +215,7 @@ fn setup() -> Option<(File, RocmDevice, PathBuf, Arc<ModelHandle>)> {
     Some((lock, hsa_keepalive, path, handle))
 }
 
-fn expected_kv_bytes(capacity: usize) -> u64 {
-    (2 * LAYERS * KV_HEADS * capacity * HEAD_DIM * 2) as u64
-}
-
-fn assert_staged_residency(driver: &Driver<Serving>, capacity: usize) {
+fn assert_shared_residency(driver: &Driver<Serving>) {
     let report = driver.residency_report().expect("the homes are planned");
     println!("RECEIPT residency {report:?}");
     let kv_states: Vec<_> = report
@@ -225,53 +225,38 @@ fn assert_staged_residency(driver: &Driver<Serving>, capacity: usize) {
         .collect();
     assert_eq!(kv_states.len(), 2 * LAYERS, "48 KV states across 24 layers");
     assert!(
-        kv_states
+        report
+            .states
             .iter()
-            .all(|state| state.homes == 2 && state.staged_because.is_some()),
-        "every KV state has two homes (staged): {report:?}"
+            .all(|state| state.homes == 1 && state.staged_because.is_none()),
+        "every carried state (all 48 KV states + sampler.history) has one shared home: {report:?}"
     );
     assert!(
-        report.shared.is_empty(),
-        "no zero-copy shared home until POOT-1280: {report:?}"
+        report.handoffs.is_empty(),
+        "no handoff entry is prepared over shared homes: {report:?}"
     );
-    assert_eq!(
-        report.handoffs.len(),
-        2,
-        "both handoff directions prepared: {report:?}"
+    assert!(
+        !report.shared.is_empty()
+            && report
+                .shared
+                .iter()
+                .all(|exchange| exchange.seconds_per_exchange.is_some()),
+        "both directions of the shared homes are costed: {report:?}"
     );
-    // Handoff carries all 48 KV states plus `sampler.history` (and ROCm's reverse handoff carries
-    // ROCm's padded KV layout before XDNA2 slices it down).
-    let min_kv_bytes = expected_kv_bytes(capacity);
-    for handoff in &report.handoffs {
-        assert_eq!(handoff.route, Route::HostStaged, "{handoff:?}");
-        assert!(
-            handoff.bytes_per_run >= min_kv_bytes,
-            "handoff bytes {} below 48-state KV floor {min_kv_bytes}: {handoff:?}",
-            handoff.bytes_per_run
-        );
-    }
-    let wide_to_narrow = report
-        .handoffs
-        .iter()
-        .find(|handoff| handoff.from == DeviceId(0) && handoff.to == DeviceId(1))
-        .expect("XDNA2 -> ROCm handoff report");
     assert_eq!(
         driver.handoff_stats(),
-        HandoffStats {
-            runs: 1,
-            rows: 1,
-            blocks: 0,
-            bytes: wide_to_narrow.bytes_per_run,
-        }
+        HandoffStats::default(),
+        "zero handoff runs and zero staged bytes"
     );
-    assert!(
-        driver.live_host_staging() > 0,
-        "host-staged handoff holds host staging buffers"
+    assert_eq!(
+        driver.live_host_staging(),
+        0,
+        "shared homes hold zero host staging buffers"
     );
 }
 
 /// Run `prompt` on all-ROCm, then on the production `open_split` XDNA2+ROCm driver, asserting exact
-/// greedy token match, staged residency, and one handoff run.
+/// greedy token match and shared residency with zero handoff runs.
 fn split_gives_the_all_rocm_tokens(handle: &Arc<ModelHandle>, prompt: &[u32]) -> Option<Vec<u32>> {
     let executor = open_or_skip(DeviceBackend::Rocm, open_executor(BackendChoice::Rocm))?;
     let mut whole = Driver::new(Arc::clone(handle), executor, options(CAPACITY))
@@ -311,18 +296,18 @@ fn split_gives_the_all_rocm_tokens(handle: &Arc<ModelHandle>, prompt: &[u32]) ->
         tokens, reference,
         "the XDNA2+ROCm split's tokens against the all-ROCm run's"
     );
-    assert_staged_residency(&opened, CAPACITY);
+    assert_shared_residency(&opened);
     Some(reference)
 }
 
-/// SC-002 (prose): `open_split` over XDNA2 and ROCm with `Placement::ByStepWidth`, Qwen2.5-0.5B BF16,
+/// SC-004 (prose): `open_split` over XDNA2 and ROCm with `Placement::ByStepWidth`, Qwen2.5-0.5B BF16,
 /// greedy, a two-chunk prompt (128 + 64 on XDNA2, last token on ROCm) and 32 new tokens produces exactly
-/// the all-ROCm tokens. Device counters prove: 2 wide prompt steps on XDNA2, 1 staged handoff entry
-/// (1 XDNA2 gather replay + 1 ROCm scatter replay), and `NEW` (32) one-token steps on ROCm.
+/// the all-ROCm tokens over `StateExchange::Shared` with zero handoff entries and zero staging bytes.
+/// Device counters prove: 2 wide prompt steps on XDNA2, 0 handoff replays, and `NEW` (32) one-token steps
+/// on ROCm.
 ///
-/// Mutation: scatter the handoff into the next row / drop the write (`HandoffRows::new` emits
-/// `ForwardSlotMap::PADDING` or writes the wrong row in `crates/poot-llm/src/driver/residency.rs`);
-/// ROCm decodes over zeroed KV, the tokens differ, and the row goes red.
+/// Mutation: drop `ShareMechanism::DmaBuf` from `RocmContext::memory_topology()`; the split falls back to
+/// `StateExchange::Staged`, prepares handoff entries, and `assert_shared_residency` goes red.
 #[test]
 fn the_split_over_xdna2_and_rocm_gives_the_all_rocm_runs_tokens() {
     let Some((_lock, _hsa_keepalive, _, handle)) = setup() else {
@@ -347,44 +332,27 @@ fn the_split_over_xdna2_and_rocm_gives_the_all_rocm_runs_tokens() {
         .0
         .tokens;
     assert_eq!(tokens, reference, "the counted split's tokens");
-    assert_staged_residency(&counted, CAPACITY);
+    assert_shared_residency(&counted);
 
     let seen = seen.borrow();
-    // XDNA2: 2 prompt chunks (128, 64) + 1 handoff gather stage = 3 replays.
-    // ROCm: 1 handoff scatter stage + NEW (32) one-token steps (last prompt token + 31 decodes) = 33 replays.
+    // XDNA2: 2 prompt chunks (128, 64), 0 handoff replays = 2 replays.
+    // ROCm: 0 handoff replays + NEW (32) one-token steps (last prompt token + 31 decodes) = 32 replays.
     assert_eq!(
         (seen.replays("xdna"), seen.replays("rocm")),
-        (3, NEW + 1),
-        "replays by device (2 prompt + 1 handoff on XDNA2, 1 handoff + {NEW} narrow steps on ROCm)"
+        (2, NEW),
+        "replays by device (2 prompt on XDNA2, {NEW} narrow steps on ROCm, 0 handoff replays)"
     );
-    // Handoff wall time: from the 3rd XDNA2 replay (handoff gather start) to the 1st ROCm synchronize
-    // (handoff scatter completion).
-    let handoff_start = seen
-        .events
-        .iter()
-        .filter(|&&(d, what, _)| d == "xdna" && what == "replay")
-        .nth(2)
-        .map(|&(_, _, when)| when)
-        .expect("handoff gather replay");
-    let handoff_end = seen
-        .events
-        .iter()
-        .find(|&&(d, what, _)| d == "rocm" && what == "synchronized")
-        .map(|&(_, _, when)| when)
-        .expect("handoff scatter synchronized");
     let report = counted.residency_report().expect("residency report");
     println!(
-        "RECEIPT handoff entry (XDNA2->ROCm, cap {CAPACITY}): wall {:?}, bytes={}, route_cost_seconds={:?}",
-        handoff_end.saturating_duration_since(handoff_start),
-        report.handoffs[0].bytes_per_run,
-        report.handoffs[0].seconds_per_run
+        "RECEIPT shared exchange (XDNA2<->ROCm, cap {CAPACITY}): handoffs=0, shared={:?}",
+        report.shared
     );
 }
 
-/// SC-002 (counting): a prompt (`1, 2, 3, ...`) whose continuation depends on exact KV row positions
-/// produces the all-ROCm tokens identically through `open_split`, with one handoff run.
+/// SC-004 (counting): a prompt (`1, 2, 3, ...`) whose continuation depends on exact KV row positions
+/// produces the all-ROCm tokens identically through `open_split` over shared homes with zero handoffs.
 ///
-/// Mutation: same as SC-002 (corrupt the handoff scatter write or shift XDNA2 KV update position); red.
+/// Mutation: drop `ShareMechanism::DmaBuf` from `RocmContext::memory_topology()`; red.
 #[test]
 fn the_split_over_xdna2_and_rocm_gives_the_all_rocm_runs_tokens_after_a_counting_prompt() {
     let Some((_lock, _hsa_keepalive, _, handle)) = setup() else {
@@ -417,14 +385,14 @@ fn prompt_positions_bf16(bytes: &[u8]) -> Vec<Vec<f32>> {
         .collect()
 }
 
-/// SC-003: after the staged handoff from XDNA2 to ROCm, every element of ROCm's 48 KV states over the
-/// prompt positions matches the all-ROCm prefill's KV at tier 2 (head by head, bound `KV_BOUND`), with
-/// NaN or infinity failing.
+/// SC-004 (KV parity): after XDNA2 prefills directly into the shared KV homes, every element of ROCm's 48
+/// KV states over the prompt positions matches the all-ROCm prefill's KV at tier 2 (head by head, bound
+/// `KV_BOUND`), with NaN or infinity failing and zero handoff runs.
 ///
-/// Mutation: same as SC-002 (scatter the handoff into the wrong row / drop the write); ROCm's KV stays
-/// zeroed and fails normwise parity.
+/// Mutation: make `XdnaDevice::import` copy once into an owned buffer; XDNA2's writes never reach ROCm's
+/// shared KV homes and ROCm's KV stays zeroed, failing normwise parity.
 #[test]
-fn rocm_reads_the_xdna2_prefills_kv_after_the_staged_handoff() {
+fn rocm_reads_the_xdna2_prefills_kv_through_the_shared_homes() {
     let Some((_lock, _hsa_keepalive, _, handle)) = setup() else {
         return;
     };
@@ -445,7 +413,7 @@ fn rocm_reads_the_xdna2_prefills_kv_after_the_staged_handoff() {
     let split_seen = Rc::new(RefCell::new(Seen::default()));
     let mut split = counted_split(&handle, devices, &split_seen, CAPACITY, true);
     generate(&mut split, &prompt, 2, Sampler::greedy());
-    assert_staged_residency(&split, CAPACITY);
+    assert_shared_residency(&split);
 
     let min_bytes = KV_HEADS * CAPACITY * HEAD_DIM * 2;
     let caches = |seen: &Rc<RefCell<Seen>>| -> Vec<(String, Vec<u8>)> {
@@ -462,7 +430,11 @@ fn rocm_reads_the_xdna2_prefills_kv_after_the_staged_handoff() {
     let mut worst = (0.0f64, String::new());
     for ((name, want), (other, got)) in want.iter().zip(&got) {
         assert_eq!(name, other);
-        assert_eq!(want.len(), got.len(), "{name}: stored KV byte size differs");
+        assert_eq!(
+            got.len(),
+            min_bytes,
+            "{name}: shared KV home should use unpadded capacity {CAPACITY}"
+        );
         let heads = prompt_positions_bf16(want)
             .into_iter()
             .zip(prompt_positions_bf16(got));
@@ -495,14 +467,14 @@ fn rocm_reads_the_xdna2_prefills_kv_after_the_staged_handoff() {
 }
 
 /// Recorded, not acceptance: unprofiled wall-clock cold and warm TTFT at 129 (1x128 XDNA2 + 1 ROCm),
-/// 513 (4x128 XDNA2 + 1 ROCm), and 1025 (8x128 XDNA2 + 1 ROCm) prompt tokens in a 1088-position BF16
-/// cache, comparing the XDNA2+ROCm width split against all-ROCm batched 128-token prefill, plus handoff
-/// entry wall time and bytes vs `RouteCost`. Every request asserts exact token equality with all-ROCm.
+/// 513 (4x128 XDNA2 + 1 ROCm), and 1025 (8x128 XDNA2 + 1 ROCm) prompt tokens in a 1096-position BF16
+/// cache, comparing the XDNA2+ROCm width split over zero-copy shared dma-buf homes (zero handoffs)
+/// against all-ROCm batched 128-token prefill. Every request asserts exact token equality with all-ROCm.
 /// Run in release under `/tmp/poot-gpu.lock` via `just test-xdna-ttft`.
 #[test]
-#[ignore = "a time-to-first-token receipt at 1088 positions: run in release under /tmp/poot-gpu.lock (just test-xdna-ttft)"]
+#[ignore = "a time-to-first-token receipt at 1096 positions: run in release under /tmp/poot-gpu.lock (just test-xdna-ttft)"]
 fn the_xdna_splits_time_to_first_token_is_recorded_beside_the_all_rocm_runs() {
-    const LONG_CAPACITY: usize = 1088;
+    const LONG_CAPACITY: usize = 1096;
     const ROCM_REQUESTS: usize = 4;
     // Request 0 measures first-request (cold entry preparation + run), request 1 measures warm replay.
     const SPLIT_REQUESTS: usize = 2;
@@ -548,41 +520,37 @@ fn the_xdna_splits_time_to_first_token_is_recorded_beside_the_all_rocm_runs() {
         for request in 0..SPLIT_REQUESTS {
             let events_before = seen.borrow().events.len();
             let xdna_before = seen.borrow().replays("xdna");
-            let handoffs_before = split.handoff_stats().runs;
             let started = Instant::now();
             let (generation, at) = generate(&mut split, &prompt, 3, Sampler::greedy());
-            let handoffs_after = split.handoff_stats();
             assert_eq!(
-                handoffs_after.runs - handoffs_before,
-                1,
-                "prompt {tokens} request {request}: one handoff per request"
+                split.handoff_stats(),
+                HandoffStats::default(),
+                "prompt {tokens} request {request}: zero handoff runs over shared homes"
             );
             assert_eq!(
                 seen.borrow().replays("xdna") - xdna_before,
-                expected_pieces + 1,
-                "prompt {tokens} request {request}: {expected_pieces} prompt chunks + 1 handoff gather on XDNA2"
+                expected_pieces,
+                "prompt {tokens} request {request}: {expected_pieces} prompt chunks on XDNA2, 0 handoff replays"
             );
             let req_events = &seen.borrow().events[events_before..];
-            let handoff_start = req_events
+            let xdna_done = req_events
                 .iter()
-                .filter(|&&(d, what, _)| d == "xdna" && what == "replay")
-                .nth(expected_pieces)
+                .rfind(|&&(d, what, _)| d == "xdna" && what == "synchronized")
                 .map(|&(_, _, when)| when)
-                .expect("handoff gather replay");
-            let handoff_end = req_events
-                .iter()
-                .find(|&&(d, what, _)| d == "rocm" && what == "synchronized")
-                .map(|&(_, _, when)| when)
-                .expect("handoff scatter synchronized");
+                .expect("XDNA2 prefill synchronized");
             let report = split.residency_report().expect("residency report");
+            assert!(
+                report.handoffs.is_empty(),
+                "no handoff entries over shared homes: {report:?}"
+            );
             println!(
-                "RECEIPT xdna-split prompt {tokens} request {request}: TTFT {:?}, handoff {:?} ({} bytes, route_cost {:?}), \
-                 rocm pick after handoff {:?}, second token +{:?}, third +{:?}; tokens {:?} all-ROCm {reference:?}",
+                "RECEIPT xdna-split prompt {tokens} request {request}: TTFT {:?}, xdna_prefill {:?}, \
+                 rocm_pick {:?}, handoff 0ms (shared={:?}), second token +{:?}, third +{:?}; \
+                 tokens {:?} all-ROCm {reference:?}",
                 at[0] - started,
-                handoff_end.saturating_duration_since(handoff_start),
-                report.handoffs[0].bytes_per_run,
-                report.handoffs[0].seconds_per_run,
-                at[0].saturating_duration_since(handoff_end),
+                xdna_done.saturating_duration_since(started),
+                at[0].saturating_duration_since(xdna_done),
+                report.shared,
                 at[1] - at[0],
                 at[2] - at[1],
                 generation.tokens

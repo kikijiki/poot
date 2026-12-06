@@ -57,6 +57,7 @@ mod buffer;
 mod context;
 mod discovery;
 mod error;
+mod external;
 mod host_memory;
 mod hsaco;
 mod in_flight;

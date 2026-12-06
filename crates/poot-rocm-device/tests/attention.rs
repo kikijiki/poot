@@ -338,7 +338,7 @@ fn check_per_head_sink(label: &str, rows: usize, lk: usize) {
 
 /// SC-001 on ROCm, gpt-oss: a GQA decode with a per-head attention sink, over more keys than lanes, fuses to the
 /// generated attention (the chain's `Attention` equation carries the sink) and matches the oracle. Mutation:
-/// drop the sink from the kernel's initial `(m, l)` state in `attention_body`; the sink's mass vanishes from the
+/// drop the sink from the kernel's initial `(m, l)` state in `emit_sink` (`attention/clustered.rs`); the sink's mass vanishes from the
 /// normalizer and the row differs from the oracle.
 #[test]
 fn per_head_sink_decode_matches_the_oracle_on_rocm() {
@@ -403,7 +403,7 @@ fn check_causal(label: &str, rows: usize, lk: usize, pos0: i32, window: Option<u
 }
 
 /// SC-001 (R2-C7-006) on ROCm: a decode at position 77 of a 96-slot cache, every earlier key visible. Mutation:
-/// leave the causal row's `key_end` at the capacity in `attention_body`; the windowed rows below read keys
+/// leave the causal row's end at `key_end` in `emit_visited_range` (`attention/clustered.rs`); the windowed rows below read keys
 /// their window hides and differ from the oracle.
 #[test]
 fn causal_decode_matches_the_oracle_on_rocm() {

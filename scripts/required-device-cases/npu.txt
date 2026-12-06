@@ -40,12 +40,23 @@
 # Bounded 16-slot resident xrt::hw_context table with Belady cyclic eviction and per-(recording, kernel) shared staging
 # arenas runs >16 distinct region artifacts (synthetic 23-artifact program and real 24-layer Qwen2.5-0.5B 64-token steps
 # for F32 and BF16 KV caches) within the 16-context limit, while keeping upfront xclbin validation at load (POOT-1738).
-# End-to-end XDNA2+ROCm width split on Qwen2.5-0.5B BF16 over contiguous BF16 KV with host-staged handoff: 3-tile
-# ScatterUpdate and 1088-position axis-streamed DynamicUpdateSlice match the CPU oracle bit for bit, and the split
-# produces exact all-ROCm tokens on prose and counting prompts with tier-2 head-by-head KV parity (POOT-1282).
+# End-to-end XDNA2+ROCm width split on Qwen2.5-0.5B BF16 over contiguous BF16 KV in shared dma-buf homes
+# (ROCm exports dma-buf at slab offset, XDNA2 imports with zero copy, calibrated link costs on both devices):
+# 3-tile ScatterUpdate and 1088-position axis-streamed DynamicUpdateSlice match the CPU oracle bit for bit,
+# bidirectional zero-copy compute exchange, lifetime retention, ROCm->wgpu offset import with silent Vulkan
+# validation, and the split produces exact all-ROCm tokens on prose and counting prompts with tier-2
+# head-by-head KV parity and zero handoff entries or staging bytes (POOT-1282, POOT-1280).
+# An XrtRun whose start missed its deadline is marked abandoned by the XRT C++ shim and deterministically
+# refused before starting again (POOT-1729).
+poot-npu	xrt::tests::an_abandoned_run_is_refused_before_it_starts_again
 poot-npu-rows::xdna_qwen_step	qwen2_5_0_5b_24_layer_step_bf16_kv_replays_within_sixteen_contexts_on_xdna2
 poot-npu-rows::xdna_qwen_step	qwen2_5_0_5b_24_layer_step_f32_kv_replays_within_sixteen_contexts_on_xdna2
-poot-npu-rows::xdna_split	rocm_reads_the_xdna2_prefills_kv_after_the_staged_handoff
+poot-npu-rows::xdna_shared	both_devices_declare_the_dma_buf_they_share_and_what_it_costs
+poot-npu-rows::xdna_shared	rocm_exported_dma_buf_imports_into_wgpu_at_zero_and_nonzero_offsets
+poot-npu-rows::xdna_shared	the_rocm_allocation_lives_until_the_xdna2_recording_over_it_drops
+poot-npu-rows::xdna_shared	what_rocm_writes_into_a_shared_home_xdna2_reads_with_nothing_staged
+poot-npu-rows::xdna_shared	what_xdna2_writes_into_a_shared_home_rocm_reads_with_nothing_staged
+poot-npu-rows::xdna_split	rocm_reads_the_xdna2_prefills_kv_through_the_shared_homes
 poot-npu-rows::xdna_split	the_split_over_xdna2_and_rocm_gives_the_all_rocm_runs_tokens
 poot-npu-rows::xdna_split	the_split_over_xdna2_and_rocm_gives_the_all_rocm_runs_tokens_after_a_counting_prompt
 poot-npu::aie_bf16	a_cast_to_bf16_rounds_to_nearest_even_on_the_npu

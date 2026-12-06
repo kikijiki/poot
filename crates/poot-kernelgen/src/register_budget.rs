@@ -288,7 +288,7 @@ fn a_held_query_the_planner_refuses_spills() {
 
 /// V is staged `[channel][key]` from `[key][channel]` rows: each lane stages a run of 16 keys of one channel as two
 /// 16-byte stores (POOT-1447), where one 2-byte store per key put adjacent lanes `(bc + 8) / 2` words apart.
-/// Mutation: stage V `StageOrder::AlongColumns` in `tiled_body`; the listing has no 16-byte store.
+/// Mutation: stage V `StageOrder::AlongColumns` in `emit_weigh_and_stage_values` (`attention/tiled.rs`); the listing has no 16-byte store.
 #[test]
 fn the_fragment_attention_stages_v_in_wide_stores() {
     for tiling in [PLANNED_FRAGMENT_TILING, HELD_FRAGMENT_TILING] {
@@ -624,7 +624,7 @@ fn compiled_k_loop(body: &poot_kernel_ir::Body) -> Option<Vec<String>> {
 /// waits for them only after the last multiply, on gfx1151: in the compiled `K` loop every `global_load` comes
 /// before the first `v_wmma` and no `s_waitcnt vmcnt` sits between the first load and the last multiply. Checked at
 /// the planner's tiling of a narrowed `[N, K]` bf16 projection and of a `[K, N]` f32 one. Mutation: drop the
-/// `SchedulingBoundary` ahead of the multiplies in `tiled_body`; the machine scheduler sinks loads below the first
+/// `SchedulingBoundary` ahead of the multiplies in `emit_pipeline` (`contraction/tiled.rs`); the machine scheduler sinks loads below the first
 /// multiply and this row goes red. Mutation: emit the uses of the loaded values at the end of the latch instead of
 /// at the top of the loop header; their wait lands before the multiplies and this row goes red.
 #[test]

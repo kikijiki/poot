@@ -789,6 +789,7 @@ impl Device for VpuDevice {
             .map_err(refused)?;
         Ok(SharedMemory::DmaBuf(DmaBuf {
             fd,
+            offset: 0,
             bytes: buffer.bytes() as u64,
             exporter: Rc::new(Rc::clone(&buffer.0)),
         }))

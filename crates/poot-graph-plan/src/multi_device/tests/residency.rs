@@ -710,7 +710,10 @@ fn a_split_over_a_host_memory_of_unknown_size_is_refused() {
         plan(&targets, 2),
         Err(ResidencyPlanError::Capacity(
             AccountingError::UnknownCapacity {
-                domain: DomainKey::Host
+                domain: DomainKey::Host,
+                reason: crate::multi_device::CapacityUnknown::MissingFigure {
+                    device: Some(DeviceId(0)),
+                },
             }
         ))
     ));
@@ -763,4 +766,60 @@ fn a_staged_handoff_moves_the_planned_bytes_of_a_row() {
     let declared = &planned.states()[0].declared;
     assert_eq!(declared.shape[2], 512);
     assert_eq!(handoff.row_bytes, cache_bytes(513));
+}
+
+/// POOT-1690 (R2): when two handles sit at the same [`poot_target::PciAddress`] (such as ROCm + Vulkan or
+/// Vulkan + wgpu on one iGPU), `plan_residency` holds their distinct homes together against that physical GPU's
+/// pool ceiling (`max` of the handles' budgets) even when `Host` `MemTotal` holds the sum, while a home they
+/// genuinely share through dma-buf is counted once on that PCI GPU.
+///
+/// Mutations, each red: omit `on_pci` in `admit_homes` (the unshared `pool_ceiling - 1` case is admitted); sum
+/// `addressed` by `pci` without deduplicating shared homes (the shared `exporter + importer` case double-counts
+/// `2 * per_device > per_device` and is refused).
+#[test]
+fn two_handles_at_one_pci_address_share_its_pool_ceiling_and_count_a_shared_home_once() {
+    let igpu = poot_target::PciAddress {
+        domain: 0,
+        bus: 0xc6,
+        device: 0,
+        function: 0,
+    };
+    let per_device = 2 * cache_bytes(512) + POOL_AND_MIX;
+    let unshared_igpu = unshared().at_pci(Queried::Known(igpu));
+
+    let exact = set(&[
+        (with_budget(plain(), Some(2 * per_device)), unshared_igpu),
+        (with_budget(plain(), Some(per_device)), unshared_igpu),
+    ]);
+    plan(&exact, 2).expect("the shared GPU pool holds exactly both separate homes");
+
+    let short = set(&[
+        (
+            with_budget(plain(), Some(2 * per_device - 1)),
+            unshared_igpu,
+        ),
+        (with_budget(plain(), Some(per_device)), unshared_igpu),
+    ]);
+    assert!(matches!(
+        plan(&short, 2),
+        Err(ResidencyPlanError::Capacity(
+            AccountingError::SharedDeviceCapacityExceeded {
+                pci,
+                required,
+                usable,
+            }
+        )) if pci == igpu && required == 2 * per_device && usable == 2 * per_device - 1
+    ));
+
+    let shared_pair = set(&[
+        (
+            with_budget(plain(), Some(per_device)),
+            exporter().at_pci(Queried::Known(igpu)),
+        ),
+        (
+            with_budget(plain(), Some(per_device)),
+            importer().at_pci(Queried::Known(igpu)),
+        ),
+    ]);
+    plan(&shared_pair, 2).expect("a dma-buf shared home on one PCI GPU is counted once, not twice");
 }

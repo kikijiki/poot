@@ -131,11 +131,23 @@ pub(crate) struct RocmAlloc {
     pub(crate) guard: std::mem::ManuallyDrop<AllocGuard>,
     /// Set once a timed-out submission of the creating runtime may still reference this allocation.
     pub(crate) poison: DevicePoison,
+    /// Set once this allocation has been exported as a dma-buf: host writes through `write_with` drain the
+    /// upload ring before returning so another device of the same memory sees them from its next acquire.
+    pub(crate) exported: std::sync::atomic::AtomicBool,
 }
 
 impl RocmAlloc {
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.ptr as *mut c_void
+    }
+
+    pub(crate) fn mark_exported(&self) {
+        self.exported
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn is_exported(&self) -> bool {
+        self.exported.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 

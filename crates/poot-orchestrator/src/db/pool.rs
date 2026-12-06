@@ -210,6 +210,59 @@ impl OperationState {
     }
 }
 
+/// Immutable create-time shape recorded in `pod_events` (`kind = 'pod_shape'`) when a pool pod is
+/// provisioned, so warm-pod reuse checks the pod's full shape alongside `pods` columns without
+/// persisting plaintext `--env` values in SQLite or `Debug` output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PodShapeSnapshot {
+    pub(crate) container_disk_gb: u32,
+    pub(crate) gpu_count: u32,
+    pub(crate) min_cuda: Option<String>,
+    pub(crate) data_centers: Vec<String>,
+    pub(crate) env_sha256: String,
+}
+
+impl PodShapeSnapshot {
+    pub(crate) fn hash_env(env: &HashMap<String, String>) -> String {
+        let mut pairs: Vec<(&str, &str)> =
+            env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        pairs.sort_unstable();
+        let canonical = serde_json::to_vec(&pairs).unwrap_or_default();
+        let digest = ring::digest::digest(&ring::digest::SHA256, &canonical);
+        let mut hex = String::with_capacity(64);
+        for b in digest.as_ref() {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        hex
+    }
+
+    pub(crate) fn from_class(cfg: &GpuClassConfig) -> Self {
+        let mut data_centers = cfg.data_centers.clone();
+        data_centers.sort();
+        data_centers.dedup();
+        Self {
+            container_disk_gb: cfg.container_disk_gb,
+            gpu_count: cfg.gpu_count,
+            min_cuda: cfg.min_cuda.clone(),
+            data_centers,
+            env_sha256: Self::hash_env(&cfg.env),
+        }
+    }
+}
+
+/// Why an explicit `--gpu-class` submission cannot overwrite an active class with a different pod shape.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum ClassShapeError {
+    #[error(
+        "GPU class {class_id:?} is active with a different pod shape ({}); pass a distinct --gpu-class or omit --gpu-class",
+        .mismatches.join(", ")
+    )]
+    ActiveMismatch {
+        class_id: String,
+        mismatches: Vec<String>,
+    },
+}
+
 /// One configured GPU class persisted in `gpu_classes` (design 8.1, 8.3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GpuClassConfig {
@@ -244,6 +297,61 @@ impl GpuClassConfig {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Compare every pod-shape field against `other`, returning human-readable descriptions of any
+    /// differences (empty when the two configs describe the exact same pod shape).
+    pub(crate) fn shape_mismatches(&self, other: &Self) -> Vec<String> {
+        let mut diffs = Vec::new();
+        if self.image != other.image {
+            diffs.push(format!("image {:?} vs {:?}", self.image, other.image));
+        }
+        if self.gpu_count != other.gpu_count {
+            diffs.push(format!(
+                "gpu_count {} vs {}",
+                self.gpu_count, other.gpu_count
+            ));
+        }
+        if self.container_disk_gb != other.container_disk_gb {
+            diffs.push(format!(
+                "container_disk_gb {} vs {}",
+                self.container_disk_gb, other.container_disk_gb
+            ));
+        }
+        let norm_gpus = |v: &[String]| -> Vec<String> {
+            v.iter()
+                .map(|g| crate::runpod::normalize_gpu_type_id(g).to_string())
+                .collect()
+        };
+        if norm_gpus(&self.gpu_types) != norm_gpus(&other.gpu_types) {
+            diffs.push(format!(
+                "gpu_types {:?} vs {:?}",
+                self.gpu_types, other.gpu_types
+            ));
+        }
+        let norm_clouds =
+            |v: &[String]| -> Vec<String> { v.iter().map(|c| c.to_ascii_uppercase()).collect() };
+        if norm_clouds(&self.clouds) != norm_clouds(&other.clouds) {
+            diffs.push(format!("clouds {:?} vs {:?}", self.clouds, other.clouds));
+        }
+        if self.min_cuda != other.min_cuda {
+            diffs.push(format!(
+                "min_cuda {:?} vs {:?}",
+                self.min_cuda, other.min_cuda
+            ));
+        }
+        let snap_self = PodShapeSnapshot::from_class(self);
+        let snap_other = PodShapeSnapshot::from_class(other);
+        if snap_self.data_centers != snap_other.data_centers {
+            diffs.push(format!(
+                "data_centers {:?} vs {:?}",
+                snap_self.data_centers, snap_other.data_centers
+            ));
+        }
+        if self.env != other.env {
+            diffs.push("env differs".to_string());
+        }
+        diffs
     }
 }
 
@@ -305,6 +413,84 @@ pub(crate) struct PoolPod {
     pub(crate) probed: bool,
     pub(crate) ssh_fail_count: u32,
     pub(crate) terminated_reason: Option<String>,
+    pub(crate) created_shape: Option<PodShapeSnapshot>,
+}
+
+impl PoolPod {
+    /// Check that this pod matches every shape field of `class` (`None` when it matches; `Some(why)`
+    /// naming the mismatch when it does not).
+    pub(crate) fn shape_mismatch(&self, class: Option<&GpuClassConfig>) -> Option<String> {
+        let Some(class) = class else {
+            return Some("idle pod class is missing from gpu_classes".to_string());
+        };
+        if self.image != class.image {
+            return Some("class image digest changed".to_string());
+        }
+        let pod_gpu = crate::runpod::normalize_gpu_type_id(&self.gpu_type);
+        if !class
+            .gpu_types
+            .iter()
+            .any(|g| crate::runpod::normalize_gpu_type_id(g) == pod_gpu)
+        {
+            return Some(format!(
+                "pod GPU {} is outside class gpu_types {:?}",
+                self.gpu_type, class.gpu_types
+            ));
+        }
+        if !class
+            .clouds
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&self.cloud))
+        {
+            return Some(format!(
+                "pod cloud {} is outside class clouds {:?}",
+                self.cloud, class.clouds
+            ));
+        }
+        if !class.data_centers.is_empty()
+            && self
+                .data_center
+                .as_deref()
+                .is_some_and(|dc| !class.data_centers.iter().any(|allowed| allowed == dc))
+        {
+            return Some(format!(
+                "pod data center {:?} is outside class data_centers {:?}",
+                self.data_center, class.data_centers
+            ));
+        }
+        let Some(recorded) = &self.created_shape else {
+            return Some("pod has no recorded create shape".to_string());
+        };
+        let wanted = PodShapeSnapshot::from_class(class);
+        if recorded.gpu_count != wanted.gpu_count {
+            return Some(format!(
+                "pod gpu_count {} != class gpu_count {}",
+                recorded.gpu_count, wanted.gpu_count
+            ));
+        }
+        if recorded.container_disk_gb != wanted.container_disk_gb {
+            return Some(format!(
+                "pod container_disk_gb {} != class container_disk_gb {}",
+                recorded.container_disk_gb, wanted.container_disk_gb
+            ));
+        }
+        if recorded.min_cuda != wanted.min_cuda {
+            return Some(format!(
+                "pod min_cuda {:?} != class min_cuda {:?}",
+                recorded.min_cuda, wanted.min_cuda
+            ));
+        }
+        if recorded.data_centers != wanted.data_centers {
+            return Some(format!(
+                "pod data_centers {:?} != class data_centers {:?}",
+                recorded.data_centers, wanted.data_centers
+            ));
+        }
+        if recorded.env_sha256 != wanted.env_sha256 {
+            return Some("pod create-time env != class env".to_string());
+        }
+        None
+    }
 }
 
 /// One pool job row from `jobs`.
@@ -553,6 +739,41 @@ impl Db {
 
     // --- GPU classes ---
 
+    /// Admit or update a GPU class configuration for a client submission (`exec` / `hold`): refuses with
+    /// [`ClassShapeError::ActiveMismatch`] when `cfg.id` already has a live pool pod, open create intent,
+    /// or non-terminal job under a different pod shape.
+    pub(crate) fn admit_gpu_class(&self, cfg: &GpuClassConfig, now: i64) -> Result<()> {
+        if let Some(existing) = self.gpu_classes()?.remove(&cfg.id) {
+            let mismatches = existing.shape_mismatches(cfg);
+            if !mismatches.is_empty() && self.class_has_active_work(&cfg.id)? {
+                return Err(ClassShapeError::ActiveMismatch {
+                    class_id: cfg.id.clone(),
+                    mismatches,
+                }
+                .into());
+            }
+        }
+        self.upsert_gpu_class(cfg, now)
+    }
+
+    fn class_has_active_work(&self, class_id: &str) -> Result<bool> {
+        let active: bool = self.conn.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pods
+                 WHERE managed_by = 'pool' AND class_id = ?1 AND pool_state != 'terminated'
+             ) OR EXISTS (
+                 SELECT 1 FROM create_intents
+                 WHERE class = ?1 AND state = 'open'
+             ) OR EXISTS (
+                 SELECT 1 FROM jobs
+                 WHERE class_id = ?1 AND state NOT IN ('done', 'failed', 'cancelled')
+             )",
+            params![class_id],
+            |row| row.get(0),
+        )?;
+        Ok(active)
+    }
+
     pub(crate) fn upsert_gpu_class(&self, cfg: &GpuClassConfig, now: i64) -> Result<()> {
         self.conn.execute(
             "INSERT INTO gpu_classes (
@@ -706,6 +927,30 @@ impl Db {
                 pod.boot_deadline_at,
             ],
         )?;
+        self.ensure_pod_shape_recorded(pod.id, pod.class_id, now)?;
+        Ok(())
+    }
+
+    pub(crate) fn ensure_pod_shape_recorded(
+        &self,
+        pod_id: &str,
+        class_id: &str,
+        now: i64,
+    ) -> Result<()> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pod_events WHERE pod_id = ?1 AND kind = 'pod_shape')",
+            params![pod_id],
+            |row| row.get(0),
+        )?;
+        if !exists && let Some(cfg) = self.gpu_classes()?.get(class_id) {
+            let snap = PodShapeSnapshot::from_class(cfg);
+            self.record_pod_event(
+                pod_id,
+                now,
+                "pod_shape",
+                Some(&serde_json::to_string(&snap)?),
+            )?;
+        }
         Ok(())
     }
 
@@ -720,7 +965,8 @@ impl Db {
             "SELECT id, intent_id, class_id, gpu_type, cloud, data_center, cost_per_hr, image,
                     pool_state, ssh_host, ssh_port, created_at, deadline_at, max_age_at,
                     idle_since, boot_deadline_at, terminate_since, runner_sha, hardware_json,
-                    host_key, uplink_mbps, probed, ssh_fail_count, terminated_reason
+                    host_key, uplink_mbps, probed, ssh_fail_count, terminated_reason,
+                    (SELECT detail FROM pod_events e WHERE e.pod_id = pods.id AND e.kind = 'pod_shape' ORDER BY e.id DESC LIMIT 1)
              FROM pods WHERE id = ?1 AND managed_by = 'pool'",
         )?;
         let mut rows = stmt.query_map(params![pod_id], Self::row_to_pool_pod)?;
@@ -732,7 +978,8 @@ impl Db {
             "SELECT id, intent_id, class_id, gpu_type, cloud, data_center, cost_per_hr, image,
                     pool_state, ssh_host, ssh_port, created_at, deadline_at, max_age_at,
                     idle_since, boot_deadline_at, terminate_since, runner_sha, hardware_json,
-                    host_key, uplink_mbps, probed, ssh_fail_count, terminated_reason
+                    host_key, uplink_mbps, probed, ssh_fail_count, terminated_reason,
+                    (SELECT detail FROM pod_events e WHERE e.pod_id = pods.id AND e.kind = 'pod_shape' ORDER BY e.id DESC LIMIT 1)
              FROM pods {where_clause}"
         ))?;
         let rows = stmt
@@ -752,6 +999,10 @@ impl Db {
         let deadline_at: Option<i64> = row.get(12)?;
         let max_age_at: Option<i64> = row.get(13)?;
         let boot_deadline_at: Option<i64> = row.get(15)?;
+        let shape_json: Option<String> = row.get(24)?;
+        let created_shape = shape_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<PodShapeSnapshot>(s).ok());
         Ok(PoolPod {
             id: row.get(0)?,
             intent_id: row.get(1)?,
@@ -777,6 +1028,7 @@ impl Db {
             probed: row.get::<_, i64>(21)? != 0,
             ssh_fail_count: row.get::<_, u32>(22)?,
             terminated_reason: row.get(23)?,
+            created_shape,
         })
     }
 
@@ -1571,5 +1823,90 @@ impl Db {
         self.conn
             .execute("DELETE FROM backoff WHERE class_id = ?1", params![class_id])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Finding 2 (rv1674): `pod_events` (`kind = 'pod_shape'`) and `PoolPod`'s `Debug` representation must
+    /// never persist or expose plaintext `--env` values (e.g. `HF_TOKEN`), while `PoolPod::shape_mismatch`
+    /// still detects any change in `env`.
+    #[test]
+    fn pod_shape_event_and_debug_never_persist_plaintext_env_secrets() {
+        let db = Db::open(":memory:").unwrap();
+        let now = 1_800_000_000;
+        let secret = "hf_secret_1674_never_persist_plaintext";
+        let mut cls = GpuClassConfig {
+            id: "sec-class".to_string(),
+            gpu_types: vec!["NVIDIA GeForce RTX 3090".to_string()],
+            clouds: vec!["SECURE".to_string()],
+            image: "ghcr.io/kikijiki/poot-bench@sha256:abc".to_string(),
+            container_disk_gb: 60,
+            gpu_count: 1,
+            min_cuda: Some("12.8".to_string()),
+            max_price_per_hour: Some(0.50),
+            idle_ttl_secs: 900,
+            boot_deadline_secs: 1200,
+            max_age_secs: 43200,
+            data_centers: vec!["EU-RO-1".to_string()],
+            env: HashMap::from([("HF_TOKEN".to_string(), secret.to_string())]),
+            min_uplink_mbps: 1.0,
+        };
+        db.admit_gpu_class(&cls, now).unwrap();
+        db.insert_pool_pod(
+            &NewPoolPod {
+                id: "pod-sec-1",
+                intent_id: None,
+                class_id: "sec-class",
+                gpu_type: "NVIDIA GeForce RTX 3090",
+                cloud: "SECURE",
+                data_center: Some("EU-RO-1"),
+                cost_per_hr: Some(0.40),
+                image: "ghcr.io/kikijiki/poot-bench@sha256:abc",
+                created_at: now,
+                deadline_at: now + 1200,
+                max_age_at: now + 43200,
+                boot_deadline_at: now + 1200,
+            },
+            now,
+        )
+        .unwrap();
+
+        let detail: String = db
+            .conn
+            .query_row(
+                "SELECT detail FROM pod_events WHERE pod_id = 'pod-sec-1' AND kind = 'pod_shape'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            !detail.contains(secret),
+            "pod_events kind='pod_shape' must never contain plaintext env secret; got: {detail}"
+        );
+
+        let pod = db.pool_pod("pod-sec-1").unwrap().unwrap();
+        let dbg = format!("{pod:?}");
+        assert!(
+            !dbg.contains(secret),
+            "PoolPod Debug must never expose plaintext env secret; got: {dbg}"
+        );
+        assert_eq!(pod.shape_mismatch(Some(&cls)), None);
+        let id_before = crate::scheduler::client::derive_class_id(None, &cls);
+        assert!(!id_before.contains(secret));
+
+        cls.env
+            .insert("HF_TOKEN".to_string(), "hf_rotated_other_value".to_string());
+        let id_after = crate::scheduler::client::derive_class_id(None, &cls);
+        assert_ne!(
+            id_before, id_after,
+            "derive_class_id must detect env changes"
+        );
+        assert_eq!(
+            pod.shape_mismatch(Some(&cls)).as_deref(),
+            Some("pod create-time env != class env")
+        );
     }
 }

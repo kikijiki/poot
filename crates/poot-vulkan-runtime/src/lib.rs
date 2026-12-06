@@ -118,6 +118,10 @@ pub struct VulkanContext {
     /// `VK_EXT_memory_budget` is enabled on the device: [`VulkanContext::free_memory_bytes`] can read the live
     /// heap budget. Without it the runtime cannot say, and reports no budget.
     memory_budget: bool,
+    /// The memory domain of the selected physical device, read once at construction.
+    memory_domain: poot_target::MemoryDomain,
+    /// The PCI location of the selected physical device (`VK_EXT_pci_bus_info`), read once at construction.
+    pci_address: poot_target::Queried<poot_target::PciAddress>,
     /// Pipeline/module cache keyed by the caller's kernel key (see the module doc), used by `VulkanContext::pipeline`.
     pipeline_cache: HashMap<String, Arc<Pipeline>>,
     /// Count of pipeline builds (cache misses) via `VulkanContext::pipeline`, like `poot-wgpu-runtime`'s `pipeline_builds()`.

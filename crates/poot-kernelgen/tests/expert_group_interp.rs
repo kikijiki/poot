@@ -206,7 +206,7 @@ fn run_grouped(x: &[f32], ids: &[i32]) -> Vec<f32> {
 /// expert's weight.
 ///
 /// Mutation (observed red): store each grouped position at its position instead of the row it holds (`row` left
-/// unmapped in `tiled_body`'s store); rows land out of order, padding overwrites rows and `row 0` differs.
+/// unmapped in `emit_stores` in `contraction/tiled.rs`); rows land out of order, padding overwrites rows and `row 0` differs.
 #[test]
 fn a_grouped_contraction_writes_each_rows_own_product_and_an_invalid_id_stays_a_nan_row() {
     let ids: Vec<i32> = (0..30)

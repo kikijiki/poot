@@ -335,6 +335,7 @@ fn qwen4_35b_a3b_q6_engram_hosted_and_plans_across_wgpu_vulkan_rocm_and_ptx() {
             devices: vec![DeviceObservation {
                 device: DeviceId(0),
                 target: tset.devices()[0].1,
+                pci_address: poot_target::Queried::Unknown,
                 free_bytes: Some(free),
                 held_bytes: 0,
             }],

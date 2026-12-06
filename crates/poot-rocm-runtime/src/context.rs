@@ -54,6 +54,18 @@ pub(crate) fn memory_domain_for_pool(location: u32, flags: u32) -> MemoryDomain 
     }
 }
 
+/// Convert `HSA_AMD_AGENT_INFO_DOMAIN` and `HSA_AMD_AGENT_INFO_BDFID` (`(bus << 8) | (device << 3) | fn`
+/// in a 16-bit location ID) to a [`poot_target::PciAddress`]; `None` when `bdfid` has upper bits set.
+pub(crate) fn pci_address_from_hsa(domain: u32, bdfid: u32) -> Option<poot_target::PciAddress> {
+    let bdf = u16::try_from(bdfid).ok()?;
+    Some(poot_target::PciAddress {
+        domain,
+        bus: (bdf >> 8) as u8,
+        device: ((bdf >> 3) & 0x1f) as u8,
+        function: (bdf & 0x7) as u8,
+    })
+}
+
 impl UploadStrategy {
     /// How a transfer reaches a pool in `domain`: a host write into host memory, a DMA copy into a device's
     /// own memory.
@@ -145,6 +157,9 @@ pub struct RocmContext {
     /// gates every host<->device transfer (`allocate_f32`'s zero-init, `upload_f32`/`upload_i32`/
     /// `upload_bytes_batch`, `download_f32`) between a raw pointer write and `hsa_amd_memory_async_copy` DMA.
     pub(crate) memory_domain: MemoryDomain,
+    /// The PCI location of `gpu_agent` (`HSA_AMD_AGENT_INFO_DOMAIN` and `HSA_AMD_AGENT_INFO_BDFID`), read once
+    /// at construction.
+    pub(crate) pci_address: poot_target::Queried<poot_target::PciAddress>,
     /// The context's one HSA queue, an ordinary MULTI queue. Destroyed (or leaked when poisoned) by
     /// `Drop`.
     pub(crate) queue: *mut hsa_queue_t,
@@ -192,6 +207,9 @@ pub struct RocmContext {
     pub(crate) wait_timeout: std::time::Duration,
     /// `Some` when constructed with [`RocmContextOptions::device_timing`].
     pub(crate) device_timing: Option<DeviceTiming>,
+    /// Link costs measured at open (`calibrate` in `external.rs`); `None` only before calibration finishes
+    /// or in unit-test fake contexts.
+    pub(crate) links: Option<poot_target::LinkCalibration>,
 }
 
 /// Construction-time options for [`RocmContext::new_with_options`] (Card 548): the
@@ -681,6 +699,20 @@ impl RocmContext {
             compute_units: self.compute_units,
             limits: self.limits,
         })
+    }
+
+    /// This device's memory topology: the pool's domain, host memory size, PCI location, dma-buf export
+    /// capability on unified-memory (`Host`) devices, and the link costs measured at open.
+    pub fn memory_topology(&self) -> poot_target::MemoryTopology {
+        let mut topology = poot_runtime_common::host_memory::memory_topology(self.memory_domain)
+            .at_pci(self.pci_address);
+        if self.memory_domain == MemoryDomain::Host {
+            topology.share.export = &[poot_target::ShareMechanism::DmaBuf];
+        }
+        if let Some(links) = self.links {
+            topology = topology.calibrated(links);
+        }
+        topology
     }
 
     /// The context queue's fixed `hsa_queue_t` fields (ring base, doorbell, size, id).

@@ -348,9 +348,35 @@ impl<const SIDE: u8> Device for FixtureDevice<SIDE> {
     }
     fn read(&mut self, _src: &(), out: &mut [u8]) -> Result<(), FixtureError> {
         if self.answers_picks {
-            for record in out.as_chunks_mut::<8>().0 {
-                record[..4].copy_from_slice(&1i32.to_le_bytes());
-                record[4..].copy_from_slice(&(-1i32).to_le_bytes());
+            let logprob_row_bytes = (3 + 2 * crate::api::MAX_LOGPROBS) * 4;
+            if out.len() >= logprob_row_bytes && out.len().is_multiple_of(logprob_row_bytes) {
+                for row in out.chunks_exact_mut(logprob_row_bytes) {
+                    let mut words = row.as_chunks_mut::<4>().0.iter_mut();
+                    words.next().unwrap().copy_from_slice(&1.0f32.to_le_bytes());
+                    words
+                        .next()
+                        .unwrap()
+                        .copy_from_slice(&(-1.0f32).to_le_bytes());
+                    words
+                        .next()
+                        .unwrap()
+                        .copy_from_slice(&(-0.5f32).to_le_bytes());
+                    for k in 0..crate::api::MAX_LOGPROBS {
+                        words
+                            .next()
+                            .unwrap()
+                            .copy_from_slice(&((k as u32 + 1) as f32).to_le_bytes());
+                        words
+                            .next()
+                            .unwrap()
+                            .copy_from_slice(&(-0.5 - k as f32).to_le_bytes());
+                    }
+                }
+            } else {
+                for record in out.as_chunks_mut::<8>().0 {
+                    record[..4].copy_from_slice(&1i32.to_le_bytes());
+                    record[4..].copy_from_slice(&(-1i32).to_le_bytes());
+                }
             }
         }
         Ok(())
@@ -588,6 +614,7 @@ fn args(backend: BackendChoice) -> EngineArgs {
         rows: NonZeroUsize::new(4),
         max_seq: NonZeroUsize::new(64).unwrap(),
         draft: DraftPolicy::Off,
+        chain: None,
         embeds: false,
         expert_pool: None,
         kv_dtype: None,
@@ -619,7 +646,7 @@ fn live_total(handle: &Arc<ModelHandle>, candidate: &Candidate) -> u64 {
     .expect("driver");
     let rows = [candidate.rows];
     let driver = driver
-        .prepare(&shapes_of(candidate, &rows))
+        .prepare(&shapes_of(candidate, &rows, None))
         .expect("the candidate prepares");
     driver
         .live_role_bytes()
@@ -873,7 +900,7 @@ fn every_candidates_planned_bytes_equal_a_real_preparation_without_reading_weigh
         let planned = planner
             .plan(
                 driver_options(&handle, generate(candidate), DraftPolicy::Off, None, None),
-                &shapes_of(&candidate, &rows),
+                &shapes_of(&candidate, &rows, None),
                 &[],
             )
             .expect("plans");
@@ -884,7 +911,7 @@ fn every_candidates_planned_bytes_equal_a_real_preparation_without_reading_weigh
             driver_options(&handle, generate(candidate), DraftPolicy::Off, None, None),
         )
         .unwrap();
-        let driver = driver.prepare(&shapes_of(&candidate, &rows)).unwrap();
+        let driver = driver.prepare(&shapes_of(&candidate, &rows, None)).unwrap();
         assert_eq!(
             planned.weight_bytes_read, 0,
             "{candidate:?}: planning reads no weights"
@@ -1002,7 +1029,7 @@ fn the_planned_footprints_match_the_numbers_the_full_load_pass_produced() {
         let planned = planner
             .plan(
                 driver_options(&handle, generate(candidate), DraftPolicy::Off, None, None),
-                &shapes_of(candidate, &r),
+                &shapes_of(candidate, &r, None),
                 &[],
             )
             .unwrap();
@@ -1045,7 +1072,7 @@ fn startup_reads_the_weights_once_however_many_candidates_it_plans() {
         .expect("driver");
         let rows = [chosen.rows];
         let driver = driver
-            .prepare(&shapes_of(&chosen, &rows))
+            .prepare(&shapes_of(&chosen, &rows, None))
             .expect("the candidate prepares");
         driver.executor_stats().weight_bytes_read
     };
@@ -1097,7 +1124,7 @@ fn loaded_kernels(handle: &Arc<ModelHandle>, candidate: &Candidate) -> HashSet<u
     .expect("driver");
     let rows = [candidate.rows];
     let driver = driver
-        .prepare(&shapes_of(candidate, &rows))
+        .prepare(&shapes_of(candidate, &rows, None))
         .expect("the candidate prepares");
     drop(driver);
     Arc::try_unwrap(loaded)
@@ -1134,7 +1161,7 @@ fn a_planner_resolves_each_distinct_kernel_once_across_candidates() {
         planner
             .plan(
                 driver_options(&handle, generate(candidate), DraftPolicy::Off, None, None),
-                &shapes_of(candidate, &rows),
+                &shapes_of(candidate, &rows, None),
                 &[],
             )
             .expect("plans")
@@ -1268,7 +1295,7 @@ fn admission_uses_the_fresh_budget_and_publishes_only_the_chosen_candidate() {
         .expect("driver");
         let rows = [domain[k].rows];
         let _prepared = driver
-            .prepare(&shapes_of(&domain[k], &rows))
+            .prepare(&shapes_of(&domain[k], &rows, None))
             .expect("prepares");
     }
     let chosen_entries = reference_entries.load(Ordering::SeqCst);
@@ -1661,7 +1688,9 @@ fn a_lower_live_budget_than_the_open_time_figure_refuses_the_plan() {
         driver_options(&handle, generate(first), DraftPolicy::Off, None, None),
     )
     .unwrap();
-    let oracle = oracle.prepare(&shapes_of(&first, &[first.rows])).unwrap();
+    let oracle = oracle
+        .prepare(&shapes_of(&first, &[first.rows], None))
+        .unwrap();
     let first_bytes: u64 = oracle.live_role_bytes().iter().map(|&(_, b)| b).sum();
     drop(oracle);
 
@@ -1701,7 +1730,7 @@ fn a_lower_live_budget_than_the_open_time_figure_refuses_the_plan() {
             .unwrap()
             .plan(
                 driver_options(&handle, generate(c), DraftPolicy::Off, None, None),
-                &shapes_of(&c, &rows),
+                &shapes_of(&c, &rows, None),
                 &[],
             )
             .unwrap()
@@ -1797,7 +1826,7 @@ fn planned_weight_bytes_equal_the_stored_tensor_bytes() {
     let planned = planner
         .plan(
             driver_options(&handle, generate(candidate), DraftPolicy::Off, None, None),
-            &shapes_of(&candidate, &rows),
+            &shapes_of(&candidate, &rows, None),
             &[],
         )
         .expect("plans");
@@ -1814,7 +1843,7 @@ fn planned_weight_bytes_equal_the_stored_tensor_bytes() {
         driver_options(&handle, generate(candidate), DraftPolicy::Off, None, None),
     )
     .unwrap();
-    let driver = driver.prepare(&shapes_of(&candidate, &rows)).unwrap();
+    let driver = driver.prepare(&shapes_of(&candidate, &rows, None)).unwrap();
     let live = weight(driver.live_role_bytes());
     assert!(live > 0, "the fixture carries weights");
     assert_eq!(
@@ -2141,7 +2170,7 @@ fn smallest_candidate_bytes(
     .expect("a planner")
     .plan(
         driver_options(handle, generate(candidate), DraftPolicy::Off, None, None),
-        &shapes_of(&candidate, &rows),
+        &shapes_of(&candidate, &rows, None),
         &[],
     )
     .expect("the candidate plans");
@@ -2968,5 +2997,120 @@ fn the_served_family_list_of_the_api_page_is_the_engine_plans_verdict() {
     assert!(
         page == rendered,
         "website/docs/serve/api.md differs from the engine plan's verdict; run `just serve-served-regen`"
+    );
+}
+
+/// POOT-1661: `EnginePlan::build` prepares `ServingShapes::chain` for a tied single-device
+/// generative model (replaying 100% of planned programs with `caps.chain == Some(4)` and exact
+/// footprint admission), while refusing a host-fed model (`ChainOnHostFed`, even as default
+/// `chain: None` starts cleanly), an encoder-only model (`ChainOnEncoder`, without opening any
+/// device), and a multi-device placement (`Incompatible(DecodeChain, PipelinePlacement)`).
+///
+/// Mutations: hardcode `chain: None` in `shapes_of` (then `plan.caps.chain` is `None`); drop the
+/// `ChainOnEncoder` check in `EnginePlan::build` (then encoder starts with `--decode-chain-steps`).
+#[test]
+fn engine_plan_with_decode_chain_prepares_tied_model_and_refuses_host_fed_encoder_and_group() {
+    use poot_llm::driver::error::InvalidOptions;
+    use poot_llm::driver::{Feature, Incompatible};
+
+    let depth = NonZeroUsize::new(4).unwrap();
+
+    // 1. Tied generative model with `chain: Some(4)` fits, replays all planned programs, and
+    //    publishes `caps.chain == Some(4)`.
+    let (tied, _) = crate::tests::qwen2_fixture::tied_qwen2();
+    let (executor, _) = probe(spirv_target(), 0);
+    let health = EngineHealth::starting();
+    let (started, opened) = build_with(
+        &args(BackendChoice::Wgpu).with_decode_chain_steps(Some(depth)),
+        &tied,
+        executor,
+        roomy,
+        &health,
+    );
+    let Started { plan, driver } = started.expect("tied model starts with decode chain");
+    assert_eq!(opened.len(), 1);
+    assert_eq!(plan.caps.chain, Some(depth));
+    assert_eq!(
+        driver.stats().compiles,
+        0,
+        "serving driver replays every planned chain program without recompiling"
+    );
+    assert_eq!(driver.stats().replayed, driver.stats().entries_added);
+
+    // 2. Host-fed (untied) model starts cleanly by default (`chain: None`) and refuses `chain: Some(4)`
+    //    with `InvalidOptions::ChainOnHostFed`.
+    let (untied, _) = crate::tests::qwen2_fixture::qwen2();
+    let (executor, _) = probe(spirv_target(), 0);
+    let (default_ok, _) = build_with(
+        &args(BackendChoice::Wgpu),
+        &untied,
+        executor,
+        roomy,
+        &EngineHealth::starting(),
+    );
+    let default_started = default_ok.expect("untied model starts with default chain: None");
+    assert_eq!(default_started.plan.caps.chain, None);
+
+    let (executor, _) = probe(spirv_target(), 0);
+    let (refused_host_fed, _) = build_with(
+        &args(BackendChoice::Wgpu).with_decode_chain_steps(Some(depth)),
+        &untied,
+        executor,
+        roomy,
+        &EngineHealth::starting(),
+    );
+    assert!(
+        matches!(
+            refused_host_fed,
+            Err(StartupError::Driver(DriverError::InvalidOptions(
+                InvalidOptions::ChainOnHostFed
+            )))
+        ),
+        "expected ChainOnHostFed, got {:?}",
+        refused_host_fed.err()
+    );
+
+    // 3. Encoder-only model with `chain: Some(4)` refuses `StartupError::ChainOnEncoder` before opening.
+    let encoder = crate::tests::encoder_routes::encoder_handle(None);
+    let (executor, _) = probe(spirv_target(), 0);
+    let (refused_encoder, opened) = build_with(
+        &args(BackendChoice::Wgpu).with_decode_chain_steps(Some(depth)),
+        &encoder,
+        executor,
+        roomy,
+        &EngineHealth::starting(),
+    );
+    assert!(
+        matches!(refused_encoder, Err(StartupError::ChainOnEncoder)),
+        "expected ChainOnEncoder, got {:?}",
+        refused_encoder.err()
+    );
+    assert!(
+        opened.is_empty(),
+        "encoder refusal happens before opening any device"
+    );
+
+    // 4. Multi-device pipeline placement with `chain: Some(4)` refuses via the feature table.
+    let loaded = Arc::new(Mutex::new(HashSet::new()));
+    let refused_pipeline = build_group(
+        &group_args(pipeline_over_two()).with_decode_chain_steps(Some(depth)),
+        &tied,
+        group(&loaded),
+        |_| known_pair(u64::MAX / 2, u64::MAX / 2),
+        &EngineHealth::starting(),
+    );
+    assert!(
+        matches!(
+            refused_pipeline,
+            Err(StartupError::Driver(DriverError::Unsupported(
+                Unsupported::Incompatible(Incompatible {
+                    first: Feature::DecodeChain,
+                    second: Feature::PipelinePlacement,
+                    ..
+                })
+            )))
+        ),
+        "expected Incompatible(DecodeChain, PipelinePlacement), got {:?}",
+        refused_pipeline.err()
     );
 }

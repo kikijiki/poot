@@ -666,6 +666,19 @@ pub(in crate::driver) fn witness_mtp_adapters() -> DriverError {
         .expect_err("an adapter request is refused under an MTP policy")
 }
 
+/// Chained decode cannot combine with MTP speculation: `prepare` refuses it before compiling.
+pub(in crate::driver) fn witness_mtp_chain() -> DriverError {
+    toy_driver(Kind::Plain, mtp(2))
+        .unwrap()
+        .prepare(&ServingShapes {
+            chain: Some(nz(2)),
+            ..toy_shapes(AdmittedKvLayout::Contiguous)
+        })
+        .map(|_| ())
+        .expect_err("a decode chain under an MTP policy is refused")
+        .error
+}
+
 /// A prompt with embedding rows runs under an MTP policy but is never speculated: the layer would
 /// embed the placeholder tokens the rows replace, so a draft program that does not read the sequence's
 /// request inputs serves no sequence that carries one. The row decodes one token, reports

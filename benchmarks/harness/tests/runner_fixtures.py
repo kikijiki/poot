@@ -48,6 +48,9 @@ OPTIONAL_OBSERVER_FIELDS = (
 class QuietMeter:
     """A load meter that saw nothing foreign: the stand-in for `host_load.LoadMeter` in a test that runs a cell."""
 
+    def __init__(self, *_args, **_kwargs):
+        pass
+
     def __enter__(self):
         return self
 
@@ -177,10 +180,11 @@ def valid_single():
     }
 
 
-def curve_point(isl):
+def curve_point(isl, osl=3):
     return {
         "isl": isl,
         "prompt_tokens": isl,
+        "kv_capacity": isl + osl,
         "iters": [
             timed_request([float(isl), isl + 2.0, isl + 4.0], float(isl + 6)),
             timed_request([isl + 1.0, isl + 4.0, isl + 7.0], float(isl + 9)),
@@ -199,6 +203,7 @@ def valid_curve():
         "precision": "bf16",
         "mode": "decode-curve",
         "osl": 3,
+        "token_fixture": "splitmix64-seed0-vocab",
         "curve": [curve_point(4), curve_point(8)],
         "preparation": preparation_block(),
         "caveats": ["runner caveat"],

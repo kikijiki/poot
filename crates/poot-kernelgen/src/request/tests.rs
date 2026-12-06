@@ -542,7 +542,7 @@ fn weight_values(len: usize, seed: u64) -> Vec<f32> {
 /// unroll 4), a wide `cols` 64, and a narrow launch whose `unroll` does not divide `K`, equals an f64 host
 /// dot product within ADR-0101 tier 2 on every output. The shapes leave a `K` tail past the last full run, an
 /// `N` that is not a multiple of `cols`, and an odd `K` (packed rows that start mid-word). Mutation: in
-/// `gemv_body` skip the tail runs (the `k0 < K` block) or start every lane one run late; every shape with a
+/// `emit_partial_run` (`contraction/gemv.rs`) skip the tail runs (the `k0 < K` block), or start every lane one run late in `emit_lane_setup`; every shape with a
 /// `K` tail goes red.
 #[test]
 fn the_dense_gemv_matches_a_host_dot_product_in_every_lane_and_launch() {

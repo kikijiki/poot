@@ -9,6 +9,7 @@ use crate::refusal::RefusalDtypes;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use poot_graph_ir::{Atom, Graph, Storage, TensorType, ValueId};
+use poot_target::PciAddress;
 
 use super::{
     DeviceId, DevicePlacement, Partition, StageId, StagedCompileError, TargetSet, Transfer,
@@ -371,8 +372,26 @@ pub(super) fn domain_footprints(
     domains
 }
 
-/// Admit each memory domain's footprint against its capacity, and each device's own against its budget
-/// ([`admit_capacity`]). A device with no known budget is refused: an unknown budget is never an unlimited one.
+/// What each physical PCI GPU holds across the handles in `per_device` that sit at one [`PciAddress`].
+fn pci_footprints(
+    targets: &TargetSet,
+    per_device: &BTreeMap<DeviceId, ByteCategories>,
+) -> BTreeMap<PciAddress, ByteCategories> {
+    let mut on_pci: BTreeMap<PciAddress, ByteCategories> = BTreeMap::new();
+    for (&device, categories) in per_device {
+        if let Some(pci) = targets
+            .topology(device)
+            .and_then(|memory| memory.pci_address.known())
+        {
+            on_pci.entry(pci).or_default().absorb(categories);
+        }
+    }
+    on_pci
+}
+
+/// Admit each memory domain's footprint against its capacity, each device's own against its budget, and each
+/// shared physical PCI GPU's footprint against its pool ceiling ([`admit_capacity`]). A device with no known
+/// budget is refused: an unknown budget is never an unlimited one.
 pub(super) fn admit_domains(
     targets: &TargetSet,
     placement: &Placement,
@@ -388,7 +407,8 @@ pub(super) fn admit_domains(
                 .ok_or(StagedCompileError::UnknownBudget(stage.device))
         })
         .collect::<Result<_, _>>()?;
-    admit_capacity(&admitted, domains, per_device).map_err(StagedCompileError::Capacity)
+    let on_pci = pci_footprints(targets, per_device);
+    admit_capacity(&admitted, domains, per_device, &on_pci).map_err(StagedCompileError::Capacity)
 }
 
 #[cfg(test)]

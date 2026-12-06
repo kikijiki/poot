@@ -37,7 +37,8 @@ pub use matrix::{
     MatrixUnits, OperandNarrowing, RoundingConversions,
 };
 pub use memory::{
-    LinkCalibration, LinkCost, MemoryDomain, MemoryTopology, ShareMechanism, ShareMechanisms,
+    LinkCalibration, LinkCost, MemoryDomain, MemoryTopology, PciAddress, ShareMechanism,
+    ShareMechanisms,
 };
 pub use register_file::{RegisterBudget, RegisterFile};
 pub use step_widths::{NotAPowerOfTwo, StepWidths};

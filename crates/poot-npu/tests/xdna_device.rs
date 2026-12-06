@@ -977,33 +977,46 @@ fn the_xdna_device_exports_exactly_the_mechanisms_it_declares() {
     poot_executor::test_support::assert_shares_as_declared(&mut device);
 }
 
-/// POOT-1273 SC-004: the XDNA device reports the `Host` memory domain (its buffers are system DRAM, the memory
-/// the iGPU shares), with no share mechanism and no measured cost until POOT-1280, so a target set that holds it
-/// keys it with a `Host` GPU. The GPU side of that claim is the ROCm and wgpu `memory_topology` rows, which
-/// assert a `Host` topology of the iGPU. POOT-1274: it states the size of
-/// the host's memory, which admission holds the `Host` domain against: its own budget is a locked-memory ceiling,
-/// not that size.
-/// Mutation: make `XdnaDevice::memory_topology` report `Local`; both assertions go red.
-/// Mutation: build the topology with `MemoryTopology::unmeasured`; the memory's size is unknown and the first
-/// assertion goes red.
+/// The XDNA device reports the `Host` memory domain (its buffers are system DRAM, the memory the iGPU
+/// shares), declares `DmaBuf` import, states the host's memory size, and calibrates its staging,
+/// visibility and completion-wait costs at open (POOT-1280). A target set holding it keys it with a `Host`
+/// GPU.
+/// Mutation: make `XdnaDevice::memory_topology` report `Local`, omit `DmaBuf` import, or skip `calibrate`
+/// at open; this row goes red.
 #[test]
 fn the_xdna_device_reports_the_host_domain_and_keys_with_a_host_gpu() {
     use poot_graph_plan::multi_device::DomainKey;
     use poot_graph_plan::staged::{DeviceId, TargetSet};
     use poot_runtime_common::host_memory::meminfo_bytes;
-    use poot_target::{MemoryDomain, MemoryTopology, Queried};
+    use poot_target::{MemoryDomain, MemoryTopology, Queried, ShareMechanism};
 
     let Some((_lock, device)) = device(XdnaConfig::default()) else {
         return;
     };
     let meminfo = std::fs::read_to_string("/proc/meminfo").expect("Linux states its memory");
     let total = meminfo_bytes(&meminfo, "MemTotal").expect("a total");
-    let host = MemoryTopology::unmeasured(MemoryDomain::Host).on_host_of(Queried::Known(total));
-    assert_eq!(device.memory_topology(), host);
+    let topology = device.memory_topology();
+    assert_eq!(topology.domain, MemoryDomain::Host);
+    assert_eq!(topology.host_memory_bytes, Queried::Known(total));
+    assert!(topology.share.export.is_empty());
+    assert_eq!(topology.share.import, &[ShareMechanism::DmaBuf]);
+    let Queried::Known(staging) = topology.staging else {
+        panic!("staging cost is calibrated at open: {topology:?}");
+    };
+    assert!(
+        staging.bytes_per_second.get() > 0,
+        "staging bandwidth must be positive: {staging:?}"
+    );
+    assert_eq!(topology.visibility_ns, Queried::Known(0));
+    let Queried::Known(wait_ns) = topology.completion_wait_ns else {
+        panic!("completion wait is calibrated at open: {topology:?}");
+    };
+    assert!(wait_ns > 0, "completion wait must be positive: {wait_ns}");
 
+    let host = MemoryTopology::unmeasured(MemoryDomain::Host).on_host_of(Queried::Known(total));
     let set = TargetSet::new(vec![
-        (DeviceId(0), device.target(), device.memory_topology()),
-        // The iGPU of the same box: its rocm row asserts this topology.
+        (DeviceId(0), device.target(), topology),
+        // The iGPU of the same box: its rocm row asserts this domain.
         (DeviceId(1), device.target(), host),
     ])
     .expect("distinct devices");

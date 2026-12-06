@@ -35,6 +35,8 @@ REPO_ROOT = bench.BENCH_ROOT.parent
 COMPARED_IDENTITY = (
     "precision",
     "prompt_tokens",
+    "kv_capacity",
+    "token_fixture",
     "build_profile",
     "build_features",
     "rustc_version",
@@ -231,6 +233,8 @@ class IdentityComparisonTests(unittest.TestCase):
         changed = {
             "precision": "f16",
             "prompt_tokens": 99,
+            "kv_capacity": 4096,
+            "token_fixture": "other-fixture",
             "build_profile": "debug",
             "build_features": "fast-math",
             "rustc_version": "rustc 1.0.0",
@@ -258,6 +262,83 @@ class IdentityComparisonTests(unittest.TestCase):
             self.verdict(repeats(BASELINE, prefill_chunk=1), repeats(BASELINE, prefill_chunk=2)),
             receipts.INCOMPARABLE,
         )
+
+    def test_decode_curve_per_isl_capacity_is_in_row_identity(self):
+        """POOT-1261 SC-001: a cell sized per ISL (`128+osl` and `2048+osl`) shares `kv_capacity == 'isl+osl'`
+        with a single-ISL `[128]` cell, while a cell sized to `max(isl)+osl` (2048+osl for ISL 128) is
+        INCOMPARABLE. Mutation: drop `kv_capacity` from `ROW_IDENTITY_FIELDS`; the max-ISL cell compares."""
+        def point(isl, cap, tpot, ttft):
+            return {
+                "isl": isl,
+                "osl": 128,
+                "prompt_tokens": isl,
+                "kv_capacity": cap,
+                "iters": 5,
+                "ttft_ms": {"p50": ttft, "min": ttft - 0.1, "max": ttft + 0.1},
+                "tpot_ms": {"p50": tpot, "min": tpot - 0.1, "max": tpot + 0.1},
+                "itl_ms": {"p50": tpot, "min": tpot - 0.1, "max": tpot + 0.1},
+                "decode_tok_s": 1000.0 / tpot,
+            }
+
+        def curve_repeats(caps_by_isl):
+            rows = []
+            for idx, tok_s in enumerate(BASELINE):
+                tpot = 1000.0 / tok_s
+                ttft = 9.8 + 0.1 * idx
+                rows.append(
+                    result_row(
+                        tok_s,
+                        scenario="decode-curve",
+                        osl=128,
+                        isl=128,
+                        token_fixture="splitmix64-seed0-vocab",
+                        curve=[point(isl, cap, tpot, ttft) for isl, cap in caps_by_isl],
+                    )
+                )
+            return rows
+
+        per_isl_128 = curve_repeats([(128, 256)])
+        per_isl_sweep = curve_repeats([(128, 256), (2048, 2176)])
+        max_isl_sweep = curve_repeats([(128, 2176), (2048, 2176)])
+
+        self.assertEqual(receipts.row_identity(per_isl_128[0])["kv_capacity"], "isl+osl")
+        self.assertEqual(receipts.row_identity(per_isl_sweep[0])["kv_capacity"], "isl+osl")
+        self.assertEqual(receipts.row_identity(max_isl_sweep[0])["kv_capacity"], [[128, 2176], [2048, 2176]])
+        self.assertEqual(self.verdict(per_isl_128, per_isl_sweep), receipts.WITHIN_NOISE)
+        self.assertEqual(self.verdict(per_isl_128, max_isl_sweep), receipts.INCOMPARABLE)
+        self.assertEqual(self.verdict(per_isl_sweep, max_isl_sweep), receipts.INCOMPARABLE)
+
+    def test_decode_curve_token_fixture_is_in_row_identity(self):
+        """POOT-1261 SC-003: rows with different decode-curve token fixtures are INCOMPARABLE."""
+        def curve_with_fixture(fixture):
+            rows = []
+            for idx, tok_s in enumerate(BASELINE):
+                tpot = 1000.0 / tok_s
+                ttft = 9.8 + 0.1 * idx
+                row = result_row(
+                    tok_s,
+                    scenario="decode-curve",
+                    osl=128,
+                    isl=128,
+                    curve=[{
+                        "isl": 128, "osl": 128, "prompt_tokens": 128, "kv_capacity": 256, "iters": 5,
+                        "ttft_ms": {"p50": ttft, "min": ttft - 0.1, "max": ttft + 0.1},
+                        "tpot_ms": {"p50": tpot, "min": tpot - 0.1, "max": tpot + 0.1},
+                        "itl_ms": {"p50": tpot, "min": tpot - 0.1, "max": tpot + 0.1},
+                        "decode_tok_s": tok_s,
+                    }],
+                )
+                if fixture is not None:
+                    row["token_fixture"] = fixture
+                rows.append(row)
+            return rows
+
+        seeded = curve_with_fixture("splitmix64-seed0-vocab")
+        sentence = curve_with_fixture("repeated-sentence")
+        legacy = curve_with_fixture(None)
+        self.assertEqual(self.verdict(seeded, seeded), receipts.WITHIN_NOISE)
+        self.assertEqual(self.verdict(seeded, sentence), receipts.INCOMPARABLE)
+        self.assertEqual(self.verdict(seeded, legacy), receipts.INCOMPARABLE)
 
     def test_the_build_sha_is_what_a_comparison_varies_not_identity(self):
         candidate = [

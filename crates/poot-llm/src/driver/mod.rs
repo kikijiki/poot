@@ -716,6 +716,10 @@ impl<S: State> Driver<S> {
                 ),
                 Feature::PagedKv,
             )
+            .with_if(
+                self.ledger.entries.keys().any(|key| key.chain > 0),
+                Feature::DecodeChain,
+            )
     }
 
     /// Whether `extra` composes with the features the driver has: the one place a combination is

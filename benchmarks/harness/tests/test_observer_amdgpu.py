@@ -108,6 +108,13 @@ class SamplerSelectionTests(unittest.TestCase):
             nvml.assert_called_once_with(0)
             amd.assert_called_once_with(1)
 
+    def test_mem_available_bytes_parses_proc_meminfo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "meminfo").write_text("MemTotal: 65536 kB\nMemAvailable: 32768 kB\n")
+            self.assertEqual(observer._mem_available_bytes(root), 32768 * 1024)
+            self.assertIsNone(observer._mem_available_bytes(root / "missing"))
+
 
 if __name__ == "__main__":
     unittest.main()

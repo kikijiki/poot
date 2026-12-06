@@ -871,3 +871,58 @@ fn the_readme_flag_list_is_what_clap_declares() {
         "crates/poot-serve/README.md differs from the flags clap declares; run `just serve-readme-regen`"
     );
 }
+
+/// POOT-1661: `--decode-chain-steps` parses 2..=255 into `EngineArgs::chain` (default `None`),
+/// refuses 0, 1, 256, negative and non-integer inputs, and conflicts with speculation and width
+/// splits.
+///
+/// Mutations: drop `.with_decode_chain_steps(...)` in `engine_args`; admit `1` or `256` in
+/// `parse_decode_chain_steps`; drop any entry from `conflicts_with_all`.
+#[test]
+fn the_decode_chain_steps_flag_reaches_engine_args_and_refuses_bad_values_and_conflicts() {
+    assert_eq!(engine_args(&config(&[]), DraftPolicy::Off).chain, None);
+    for raw in ["2", "4", "255"] {
+        let parsed = config(&["--decode-chain-steps", raw]);
+        assert_eq!(
+            engine_args(&parsed, DraftPolicy::Off).chain,
+            NonZeroUsize::new(raw.parse().unwrap())
+        );
+    }
+    for (flags, expected) in [
+        (&["--decode-chain-steps", "0"][..], "not a positive integer"),
+        (&["--decode-chain-steps", "1"], "at least 2 steps"),
+        (&["--decode-chain-steps", "256"], "at most 255 steps"),
+        (&["--decode-chain-steps=-4"], "not a positive integer"),
+        (&["--decode-chain-steps", "four"], "not a positive integer"),
+        (
+            &["--decode-chain-steps", "4", "--draft-lookup", "2:2"],
+            "cannot be used with",
+        ),
+        (
+            &["--decode-chain-steps", "4", "--draft-model", "draft:2"],
+            "cannot be used with",
+        ),
+        (
+            &["--decode-chain-steps", "4", "--draft-mtp", "2"],
+            "cannot be used with",
+        ),
+        (
+            &[
+                "--decode-chain-steps",
+                "4",
+                "--wide-device",
+                "vpu",
+                "--wide-from",
+                "2",
+                "--wide-step-widths",
+                "64",
+                "--wide-blob-cache",
+                "/tmp/blobs",
+            ],
+            "cannot be used with",
+        ),
+    ] {
+        let refused = parse(flags).expect_err(&format!("{flags:?} is refused"));
+        assert!(refused.contains(expected), "{flags:?}: {refused}");
+    }
+}

@@ -22,7 +22,7 @@
 use poot_codegen::CompiledKernel;
 use poot_executor::{
     Arg, CopyKernel, CopyKernelSink, CopyMechanism, Device, DeviceDispatch, DeviceTime,
-    DispatchDeviceTime, LaunchKind, MeasuredDeviceTime,
+    DispatchDeviceTime, DmaBuf, LaunchKind, MeasuredDeviceTime, ShareError, SharedMemory,
 };
 use poot_graph_plan::Target;
 use poot_rocm_runtime::{
@@ -30,7 +30,7 @@ use poot_rocm_runtime::{
     RocmBuffer, RocmContext, RocmContextOptions, RocmError,
 };
 use poot_runtime_common::{BufferRole, DeviceIdentity, MemoryCounterSnapshot};
-use poot_target::{AmdArch, Backend, BufferStorage, ElementKind, TargetId};
+use poot_target::{AmdArch, Backend, BufferStorage, ElementKind, ShareMechanism, TargetId};
 
 use crate::error::RocmGpuError;
 
@@ -219,7 +219,31 @@ impl Device for RocmDevice {
     type Error = RocmGpuError;
 
     fn memory_topology(&self) -> poot_target::MemoryTopology {
-        poot_runtime_common::host_memory::memory_topology(self.ctx.memory_domain())
+        self.ctx.memory_topology()
+    }
+
+    fn export(
+        &mut self,
+        buffer: &Self::Buffer,
+        mechanism: ShareMechanism,
+    ) -> Result<SharedMemory, ShareError> {
+        if !self.memory_topology().share.export.contains(&mechanism) {
+            return Err(ShareError::Unsupported(mechanism));
+        }
+        match mechanism {
+            ShareMechanism::DmaBuf => {
+                let (fd, offset) = self
+                    .ctx
+                    .export_dma_buf(buffer)
+                    .map_err(|error| ShareError::Device(Box::new(RocmGpuError::from(error))))?;
+                Ok(SharedMemory::DmaBuf(DmaBuf {
+                    fd,
+                    offset,
+                    bytes: buffer.byte_capacity() as u64,
+                    exporter: std::rc::Rc::new(buffer.clone()),
+                }))
+            }
+        }
     }
 
     fn copy_mechanism(&mut self) -> CopyMechanism<'_, RocmGpuError> {

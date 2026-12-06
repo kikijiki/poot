@@ -31,6 +31,7 @@ poot-rocm-runtime	tests::completion_wait_policy_stops_at_a_reported_device_fault
 poot-rocm-runtime	tests::completion_wait_policy_times_out_on_a_signal_that_never_drops	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::dispatch_geometry_table_refuses_each_malformed_shape_with_its_own_violation	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::fnv1a_known_value	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
+poot-rocm-runtime	tests::hsa_bdfid_decodes_domain_bus_device_and_function	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::hsa_queue_constants_match_the_public_abi	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::hsa_status_describe_known_codes	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::immutable_metadata_and_valid_copy_share_one_allocation_contract	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`

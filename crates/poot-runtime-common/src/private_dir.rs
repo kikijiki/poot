@@ -109,6 +109,17 @@ impl PrivateDir {
         Self::open_as(path, effective_user())
     }
 
+    /// The directory at `path`, if one is there, required to be what [`Self::open`] requires; unlike
+    /// [`Self::open`], an absent path is `Ok(None)` and nothing is created.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn open_existing(path: &Path) -> Result<Option<Self>, PrivateDirError> {
+        let path: PathBuf = path.components().collect();
+        Self::judge_existing(&path, path.clone(), effective_user())
+    }
+
     /// [`Self::open`] for `user`.
     fn open_as(path: &Path, user: u32) -> Result<Self, PrivateDirError> {
         // Without a trailing slash, which would follow a symlink.
@@ -659,7 +670,10 @@ mod tests {
     #[test]
     fn open_existing_dir_creates_nothing_and_judges_what_is_there() {
         let root = scratch("existing-dir");
+        assert!(PrivateDir::open_existing(&root).unwrap().is_none());
+        assert!(!root.exists());
         let held = PrivateDir::open(&root).unwrap();
+        assert!(PrivateDir::open_existing(&root).unwrap().is_some());
         assert!(held.open_existing_dir("missing").unwrap().is_none());
         assert!(!root.join("missing").exists());
 
@@ -678,14 +692,26 @@ mod tests {
             held.open_existing_dir("link"),
             Err(PrivateDirError::NotADirectory(_))
         ));
+        assert!(matches!(
+            PrivateDir::open_existing(&root.join("link")),
+            Err(PrivateDirError::NotADirectory(_))
+        ));
         held.create_file("plain").unwrap();
         assert!(matches!(
             held.open_existing_dir("plain"),
             Err(PrivateDirError::NotADirectory(_))
         ));
+        assert!(matches!(
+            PrivateDir::open_existing(&root.join("plain")),
+            Err(PrivateDirError::NotADirectory(_))
+        ));
         set_mode(&root.join("present"), 0o755);
         assert!(matches!(
             held.open_existing_dir("present"),
+            Err(PrivateDirError::Shared { mode: 0o755, .. })
+        ));
+        assert!(matches!(
+            PrivateDir::open_existing(&root.join("present")),
             Err(PrivateDirError::Shared { mode: 0o755, .. })
         ));
         let _ = fs::remove_dir_all(&root);

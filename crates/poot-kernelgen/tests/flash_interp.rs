@@ -367,7 +367,7 @@ fn prefill_matches_the_reference() {
 /// the last is shorter than the others. A run that restarts its rows at zero, or reads its place in the run as
 /// the row, leaves the later rows NaN or overwrites the first.
 ///
-/// Mutation: in `attention_body`, drop `rows.start` from `gi`; every run recomputes the first rows and the
+/// Mutation: in `clustered_body` (`attention/clustered.rs`), drop `rows.start` from `gi`; every run recomputes the first rows and the
 /// rest of the output stays NaN.
 #[test]
 fn a_prefill_split_into_runs_of_rows_matches_the_reference() {
@@ -430,7 +430,7 @@ fn a_run_of_rows_outside_the_grid_is_a_typed_error() {
 /// not to the maximum, or gathers a value row for it differs from the reference by far more than the
 /// tolerance.
 ///
-/// Mutation: in `attention_body`, skip the sink's initial `(m, l)` state; the output equals the sinkless
+/// Mutation: in `emit_sink` (`attention/clustered.rs`), skip the sink's initial `(m, l)` state; the output equals the sinkless
 /// reference and the heads whose sink is large go red.
 #[test]
 fn a_sink_joins_the_softmax_and_no_value_sum() {
@@ -1232,7 +1232,7 @@ fn poison_key(operands: &mut Operands, spec: &kg::AttentionSpec, b: usize, t: us
 /// (every row a different window), and a long decode whose window starts at a key no lane begins on, so each
 /// lane's first key moves to its own stride.
 ///
-/// Mutation: in `attention_body`, start every causal row at its lane's first key (drop the window start); the
+/// Mutation: in `emit_visited_range` (`attention/clustered.rs`), start every causal row at 0 (drop the window start); the
 /// windowed rows read keys the window hides and go red.
 #[test]
 fn a_causal_mask_is_the_additive_mask_of_its_positions() {
@@ -1268,7 +1268,7 @@ fn a_causal_mask_is_the_additive_mask_of_its_positions() {
 /// A causal row never reads a key it cannot see: the keys past the position and before the window carry NaN,
 /// and the output is finite and equal to the reference. The additive kernel reads every key and takes the NaN.
 ///
-/// Mutation: in `attention_body`, leave the causal row's `key_end` at the capacity; the poison past the
+/// Mutation: in `emit_visited_range` (`attention/clustered.rs`), leave the causal row's end at `key_end`; the poison past the
 /// position reaches the row and the output goes NaN.
 #[test]
 fn a_causal_row_never_reads_a_key_it_cannot_see() {
@@ -1360,7 +1360,7 @@ const ROW_SHARES: [(i32, usize); 6] = [(1, 1), (5, 1), (16, 1), (17, 2), (100, 7
 ///
 /// Mutation: in `attention_combine_body`, loop to `splits` instead of the published count; the combine reads
 /// the NaN of the unused splits and every short row goes NaN.
-/// Mutation: in `attention_body`, run the workgroups past a row's shares too; they publish neutral partials
+/// Mutation: in `clustered_body` (`attention/clustered.rs`), run the workgroups past a row's shares too; they publish neutral partials
 /// into slots that must stay untouched and the NaN check goes red.
 #[test]
 fn the_combine_reads_only_the_splits_stage_one_published() {
@@ -1459,7 +1459,7 @@ fn capacity_spec(lk: usize, splits: usize) -> kg::AttentionSpec {
 /// past the length is read). Live lengths 5, 128, 129, 200 and 256 cover one share, the edge of the floor, and
 /// two shares with the second ragged and full.
 ///
-/// Mutation: in `attention_body`, cut the shares from the capacity (`per = ceil(lk / splits)`, every split
+/// Mutation: in `emit_share` (`attention/clustered.rs`), cut the shares from the capacity (`per = ceil(lk / splits)`, every split
 /// published); the 129-key row is two shares of 128 and 1 keys on the 256-key cache and one on the 4096-key
 /// cache, and differs in bits.
 #[test]
@@ -1503,7 +1503,7 @@ fn the_partition_does_not_depend_on_the_cache_capacity() {
 /// 64 visits 64 keys, which a grid of 8 splits with shares of at least 16 steps cuts into 4. The keys outside
 /// the window are NaN, so a share that strayed outside it would poison the output.
 ///
-/// Mutation: in `attention_body`, start a causal row's range at 0 instead of its window's first key; the
+/// Mutation: in `emit_visited_range` (`attention/clustered.rs`), start a causal row's range at 0 instead of its window's first key; the
 /// shares reach the poisoned keys before the window and the output goes NaN (and the row would publish 8
 /// splits).
 #[test]
@@ -2079,7 +2079,7 @@ fn small_tiled(spec: kg::AttentionSpec) -> kg::AttentionSpec {
 /// tail block runs past the capacity), two batch rows and GQA heads packed into the tile rows. The same with the
 /// mask stated as an additive tensor, per batch row and per head.
 ///
-/// Mutation: in `tiled_body`, skip the hidden scores of a partial block (`partial` always false); every
+/// Mutation: in `emit_hide_unseen` (`attention/tiled.rs`), skip the hidden scores of a partial block (`partial` always false); every
 /// diagonal block reads keys past its rows' positions and the causal rows go red.
 #[test]
 fn a_tiled_prefill_matches_the_reference_and_the_streaming_kernel() {

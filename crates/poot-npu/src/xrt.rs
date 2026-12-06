@@ -11,7 +11,8 @@
 
 #[cfg(any(test, feature = "test-support"))]
 use std::cell::Cell;
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{CString, c_char, c_int, c_void};
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::time::Duration;
@@ -29,6 +30,14 @@ unsafe extern "C" {
         err: *mut c_char,
         err_len: usize,
     ) -> *mut c_void;
+    fn poot_xrt_bo_import_dmabuf(
+        device: *mut c_void,
+        fd: c_int,
+        offset: usize,
+        bytes: usize,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> *mut c_void;
     fn poot_xrt_bo_free(handle: *mut c_void);
     fn poot_xrt_bo_map(handle: *mut c_void) -> *mut c_void;
     fn poot_xrt_bo_sync(
@@ -39,6 +48,14 @@ unsafe extern "C" {
         err: *mut c_char,
         err_len: usize,
     ) -> i32;
+    fn poot_xrt_wait_probe_open(index: u32, err: *mut c_char, err_len: usize) -> *mut c_void;
+    fn poot_xrt_wait_probe_step(
+        handle: *mut c_void,
+        timeout_ns: u64,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> i32;
+    fn poot_xrt_wait_probe_free(handle: *mut c_void);
     fn poot_xrt_kernel_register(
         device: *mut c_void,
         xclbin: *const u8,
@@ -154,6 +171,45 @@ impl XrtDevice {
                 unsafe { poot_xrt_bo_free(handle.as_ptr()) };
                 Err(XrtError::new(
                     "bo alloc: the buffer object has no host mapping",
+                ))
+            }
+        }
+    }
+
+    /// Import `[offset, offset + bytes)` of a foreign dma-buf descriptor with no copy. Does not close `fd`.
+    pub(crate) fn import_dma_buf(
+        &self,
+        fd: BorrowedFd<'_>,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<XrtBo, XrtError> {
+        let mut err = [0u8; ERR_LEN];
+        // SAFETY: `self.handle` is a live device handle, `fd` is a live borrowed descriptor for the call,
+        // and `err` is writable for `ERR_LEN` bytes.
+        let handle = unsafe {
+            poot_xrt_bo_import_dmabuf(
+                self.handle.as_ptr(),
+                fd.as_raw_fd(),
+                offset,
+                bytes,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        let handle = NonNull::new(handle).ok_or_else(|| XrtError::from_buffer(&err))?;
+        // SAFETY: `handle` is a live imported buffer object; its mapping stays valid until it is freed.
+        let map = unsafe { poot_xrt_bo_map(handle.as_ptr()) }.cast::<u8>();
+        match NonNull::new(map) {
+            Some(map) => Ok(XrtBo {
+                handle,
+                map,
+                len: bytes,
+            }),
+            None => {
+                // SAFETY: `handle` was just created and is not used again.
+                unsafe { poot_xrt_bo_free(handle.as_ptr()) };
+                Err(XrtError::new(
+                    "dmabuf import: the buffer object has no host mapping",
                 ))
             }
         }
@@ -322,7 +378,8 @@ impl XrtBo {
 
     fn sync(&self, to_device: bool, offset: usize, size: usize) -> Result<(), XrtError> {
         let mut err = [0u8; ERR_LEN];
-        // SAFETY: `handle` is live; XRT bounds-checks the range itself and reports a bad one as an error.
+        // SAFETY: `handle` is live; the C++ shim bounds-checks `[offset, offset + size)` against the slice's
+        // `bo->size` before forwarding `bo->offset + offset` to XRT.
         let status = unsafe {
             poot_xrt_bo_sync(
                 self.handle.as_ptr(),
@@ -343,8 +400,51 @@ impl XrtBo {
 
 impl Drop for XrtBo {
     fn drop(&mut self) {
-        // SAFETY: the handle came from `poot_xrt_bo_alloc` and is freed exactly once, here.
+        // SAFETY: the handle came from `poot_xrt_bo_alloc` or `poot_xrt_bo_import_dmabuf` and is freed
+        // exactly once, here.
         unsafe { poot_xrt_bo_free(self.handle.as_ptr()) };
+    }
+}
+
+/// Minimal `amdxdna` hardware context for timing an empty command submission + timeline syncobj wait at open.
+pub(crate) struct XrtWaitProbe {
+    handle: NonNull<c_void>,
+}
+
+impl XrtWaitProbe {
+    pub(crate) fn open(index: u32) -> Result<Self, XrtError> {
+        let mut err = [0u8; ERR_LEN];
+        // SAFETY: `err` is writable for `ERR_LEN` bytes.
+        let handle = unsafe { poot_xrt_wait_probe_open(index, err.as_mut_ptr().cast(), err.len()) };
+        NonNull::new(handle)
+            .map(|handle| Self { handle })
+            .ok_or_else(|| XrtError::from_buffer(&err))
+    }
+
+    pub(crate) fn step(&self, timeout: Duration) -> Result<(), XrtError> {
+        let mut err = [0u8; ERR_LEN];
+        let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        // SAFETY: `self.handle` is live and `err` is writable for `ERR_LEN` bytes.
+        let status = unsafe {
+            poot_xrt_wait_probe_step(
+                self.handle.as_ptr(),
+                timeout_ns,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(XrtError::from_buffer(&err))
+        }
+    }
+}
+
+impl Drop for XrtWaitProbe {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` came from `poot_xrt_wait_probe_open` and is freed exactly once, here.
+        unsafe { poot_xrt_wait_probe_free(self.handle.as_ptr()) };
     }
 }
 
@@ -416,9 +516,10 @@ impl XrtRun {
     }
 
     /// Run once and wait up to `timeout_us` microseconds for a successful completion. A timeout and a
-    /// non-success completion are both errors, after which the run object must not be started again (the
-    /// device that owns it is poisoned). `blocked` is increased by the time the call waited for the started
-    /// command, whatever the outcome.
+    /// non-success completion are both errors that mark the run object abandoned: any later call on it is
+    /// refused by the shim before starting, and the device that owns it is poisoned. `blocked` is increased
+    /// by the time the call waited for the started command (zero when refused before starting), whatever the
+    /// outcome.
     pub(crate) fn start_and_wait(
         &self,
         timeout_us: u64,
@@ -474,5 +575,203 @@ mod tests {
         let message = error.to_string();
         assert!(message.starts_with("device open: "), "got {message:?}");
         assert!(message.len() < ERR_LEN, "got {} bytes", message.len());
+    }
+
+    /// POOT-1729: an [`XrtRun`] whose start missed its deadline is marked abandoned by the C++ shim, and any
+    /// second [`XrtRun::start_and_wait`] on that handle is deterministically refused before `xrt::run::start`
+    /// with zero wait time, independent of `XdnaDevice`'s own poison flag. A fresh context on `/dev/accel/accel0`
+    /// afterwards runs the same linked kernel bit-exact.
+    ///
+    /// Mutation: omit the `if (r->abandoned)` guard at the top of `poot_xrt_run_start_and_wait`; the second
+    /// start reaches `xrt::run::start` instead of returning `"kernel run: cannot restart an abandoned XRT run"`.
+    #[test]
+    fn an_abandoned_run_is_refused_before_it_starts_again() {
+        use std::fs::File;
+        use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+
+        use poot_codegen::{CodegenTarget, KernelCache, Toolchain};
+        use poot_kernelgen::{
+            BodyLimits, Fold, FusedInput, FusedKernel, FusedScalarOp, KernelRequest, Layout,
+            LeafId, LeafTy, PointwiseForm, PointwiseSpec, ViewOperand,
+        };
+        use poot_npu_artifacts::{AieBinding, AieShapeAbi};
+        use poot_runtime_common::DeviceBackend;
+        use poot_runtime_common::device_skip::{fail_if_required, open_or_skip};
+        use poot_target::{AieTargetId, ArgAccess, BufferStorage};
+
+        const N: usize = 6;
+
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open("/tmp/poot-npu.lock")
+            .expect("open the NPU lock file");
+        lock.lock().expect("take the NPU lock");
+
+        let get = |name: &str| std::env::var(name).ok();
+        for variable in ["POOT_AIE_LLC", "POOT_AIE_IRON"] {
+            if get(variable).is_none() {
+                let missing = format!("${variable} is unset (run under `nix develop .#npu`)");
+                let reason = fail_if_required(DeviceBackend::Npu, get, missing);
+                eprintln!("POOT-SKIP: NPU toolchain unavailable: {reason}");
+                return;
+            }
+        }
+        let Some(device) = open_or_skip(DeviceBackend::Npu, XrtDevice::open(0)) else {
+            return;
+        };
+
+        let shape = vec![N];
+        let operand = || ViewOperand {
+            shape: shape.clone(),
+            layout: Layout::contiguous(&shape),
+        };
+        let leaf = |index| FusedInput::Leaf(LeafId::new(index));
+        let request = KernelRequest::Pointwise(PointwiseSpec {
+            out_shape: shape.clone(),
+            numel: N,
+            leaves: vec![operand(), operand()],
+            kernel: FusedKernel::one_step(
+                FusedScalarOp::Binary(poot_kernel_ir::BinOp::Add),
+                vec![LeafTy::F32; 2],
+                vec![leaf(0), leaf(1)],
+            ),
+            form: PointwiseForm::Float {
+                fold: Fold {
+                    numel: N,
+                    two_d: false,
+                    width: 256,
+                },
+            },
+        });
+        let limits = BodyLimits {
+            max_instructions: NonZeroUsize::new(4096).unwrap(),
+            max_locals: NonZeroUsize::new(256).unwrap(),
+        };
+        let generated = poot_kernelgen::serialized_schedule(&request, &limits).unwrap();
+        let bindings = generated
+            .accesses
+            .iter()
+            .enumerate()
+            .map(|(index, access_info)| {
+                let access = if access_info.writes {
+                    ArgAccess::Write
+                } else {
+                    ArgAccess::Read
+                };
+                AieBinding::new(
+                    index,
+                    BufferStorage::f32(),
+                    access,
+                    &[N as u64],
+                    access_info.accessed,
+                )
+                .unwrap()
+            })
+            .collect();
+        let abi = AieShapeAbi::new(bindings).unwrap();
+        let dir = poot_test_util::unique_temp_path("npu-xrt-abandoned-run");
+        std::fs::create_dir_all(&*dir).unwrap();
+        let compiled = crate::compile_aie(
+            &[(&generated.body).into()],
+            &crate::test_support::single_tile_recipe(AieTargetId::Xdna2, &abi),
+            &Toolchain::from_env(),
+            &KernelCache::at(dir.join("cache"), CodegenTarget::AieCore),
+            NonZeroU64::new(1 << 24).unwrap(),
+        )
+        .unwrap_or_else(|e| panic!("the real Peano and IRON toolchain links the add: {e}"));
+        let _ = NonZeroU32::new((compiled.artifact.instructions().len() / 4) as u32)
+            .expect("a linked artifact has an instruction stream");
+
+        let registered = device
+            .register_kernel(
+                compiled.artifact.xclbin(),
+                "MLIR_AIE",
+                compiled.artifact.instructions(),
+            )
+            .expect("register linked add");
+
+        let alloc_arenas = |dev: &XrtDevice| -> Vec<XrtBo> {
+            let arenas: Vec<XrtBo> = abi
+                .arenas()
+                .iter()
+                .map(|arena| {
+                    let bytes = arena.elements() as usize * arena.element().byte_width();
+                    dev.alloc(bytes).expect("allocate arena")
+                })
+                .collect();
+            let input_bytes: Vec<u8> = (0..N)
+                .map(|i| (i + 1) as f32)
+                .chain((0..N).map(|i| 10.0 * (i + 1) as f32))
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            arenas[0].write(0..input_bytes.len(), |dst| {
+                dst.copy_from_slice(&input_bytes)
+            });
+            arenas[0]
+                .sync_to_device(0, input_bytes.len())
+                .expect("sync read arena");
+            arenas
+        };
+
+        let abandoned_arenas = alloc_arenas(&device);
+        let abandoned_refs: Vec<&XrtBo> = abandoned_arenas.iter().collect();
+        let active = Rc::new(device.open_context(&registered).expect("open hw_context"));
+        let run = XrtRun::new(Rc::clone(&active), &abandoned_refs).expect("build XrtRun");
+
+        let mut first_blocked = Duration::ZERO;
+        let first_err = run
+            .start_and_wait(1, &mut first_blocked)
+            .expect_err("1 us deadline misses completion");
+        assert_eq!(first_err.to_string(), "kernel run: timed out after 1 us");
+        assert!(
+            !first_blocked.is_zero(),
+            "the timed-out start recorded its wait: {first_blocked:?}"
+        );
+
+        // Let the short 6-element stream (~30 us) finish on `/dev/accel/accel0` before touching the run again.
+        std::thread::sleep(Duration::from_millis(20));
+
+        let mut second_blocked = Duration::ZERO;
+        let second_err = run
+            .start_and_wait(5_000_000, &mut second_blocked)
+            .expect_err("an abandoned XrtRun must be refused before starting again");
+        assert_eq!(
+            second_err.to_string(),
+            "kernel run: cannot restart an abandoned XRT run"
+        );
+        assert!(
+            second_blocked.is_zero(),
+            "refused before r->run.start(), so waited_ns must be zero: {second_blocked:?}"
+        );
+
+        // A fresh context on the same NPU runs the kernel bit-exact afterwards.
+        let healthy_arenas = alloc_arenas(&device);
+        let healthy_refs: Vec<&XrtBo> = healthy_arenas.iter().collect();
+        let healthy_active = Rc::new(
+            device
+                .open_context(&registered)
+                .expect("open fresh hw_context"),
+        );
+        let healthy_run = XrtRun::new(healthy_active, &healthy_refs).expect("build fresh XrtRun");
+        let mut healthy_blocked = Duration::ZERO;
+        healthy_run
+            .start_and_wait(5_000_000, &mut healthy_blocked)
+            .expect("fresh run completes cleanly");
+        assert!(!healthy_blocked.is_zero());
+        healthy_arenas[1]
+            .sync_from_device(0, N * 4)
+            .expect("sync output arena");
+        let mut out_bytes = [0u8; N * 4];
+        healthy_arenas[1].read(0, &mut out_bytes);
+        let got: Vec<f32> = out_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let want: Vec<f32> = (0..N).map(|i| 11.0 * (i + 1) as f32).collect();
+        assert_eq!(got, want);
     }
 }

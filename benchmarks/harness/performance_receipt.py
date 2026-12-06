@@ -577,14 +577,17 @@ BUILD_IDENTITY_FRAMEWORKS = frozenset({"poot"})
 # What a results.jsonl row states about the workload and the build and platform that ran it. Backend and device
 # are the cell key, not identity. Every field here must agree between baseline and candidate or the cell is
 # incomparable: a debug-profile runner, other cargo features or compiler, a different checkpoint under one model
-# id, another adapter or driver stack, a device-timed (profiled) run, a dtype the weights are not stored in, or a
-# different prefill chunk (chunked and whole-prompt prefill time differently) is not the cell it is compared with.
-# `build_sha` is deliberately absent: it is what a comparison varies.
+# id, another adapter or driver stack, a device-timed (profiled) run, a dtype the weights are not stored in, a
+# different prefill chunk (chunked and whole-prompt prefill time differently), a different per-ISL KV capacity
+# (max-ISL vs per-ISL `isl+osl`), or a different decode-curve synthetic token fixture is not the cell it is
+# compared with. `build_sha` is deliberately absent: it is what a comparison varies.
 # These are the fields of a row of a repository-built runner (poot); the runner states every one of them.
 ROW_IDENTITY_FIELDS = (
     "precision",
     "prompt_tokens",
     "requested_output",
+    "kv_capacity",
+    "token_fixture",
     "build_profile",
     "build_features",
     "rustc_version",
@@ -637,14 +640,24 @@ WHOLE_PROMPT_PREFILL = "whole"
 # What a curve row's `prompt_tokens` identity is when every point prefills exactly its context length.
 CURVE_PROMPT_IS_ISL = "isl"
 
+# What a curve row's `kv_capacity` identity is when every point opens its driver at `isl + osl`.
+CURVE_CAPACITY_IS_ISL_PLUS_OSL = "isl+osl"
+
+# What a row recorded before `kv_capacity` or `token_fixture` were emitted carries as its identity: comparable
+# only with another pre-field row, never silently comparable with a row that states the field.
+UNRECORDED_LEGACY = "unrecorded"
+
+# What a single-mode row (using a prompt file rather than the decode-curve synthetic token fixture) carries.
+SINGLE_PROMPT_FIXTURE = "prompt-file"
+
 
 def row_workload_field(row, field):
     """One workload field of a stored row.
 
-    A decode-curve row states its prompt length per curve point, not at the top, and the result contract
-    pins each point's prompt to its context length: the curve's prompt identity is that agreement
-    (`CURVE_PROMPT_IS_ISL`), or the points that break it. Which context lengths ran is cell coverage, judged
-    by the cells and not by identity.
+    A decode-curve row states its prompt length and KV capacity per curve point, not at the top, and the result
+    contract pins each point's prompt to its context length and its KV capacity to `isl + osl`: the curve's
+    identity is that agreement (`CURVE_PROMPT_IS_ISL`, `CURVE_CAPACITY_IS_ISL_PLUS_OSL`), or the points that
+    break it. Which context lengths ran is cell coverage, judged by the cells and not by identity.
     """
     if field == "requested_output":
         return row.get("osl", row.get("gen_tokens"))
@@ -662,6 +675,21 @@ def row_workload_field(row, field):
             if point.get("prompt_tokens") != point.get("isl")
         )
         return broken or CURVE_PROMPT_IS_ISL
+    if field == "kv_capacity":
+        if row.get("curve"):
+            points = row["curve"]
+            if all("kv_capacity" not in point for point in points):
+                return UNRECORDED_LEGACY
+            osl = row.get("osl")
+            if osl is not None and all(point.get("kv_capacity") == point.get("isl", -1) + osl for point in points):
+                return CURVE_CAPACITY_IS_ISL_PLUS_OSL
+            return sorted([point.get("isl"), point.get("kv_capacity")] for point in points)
+        cap = row.get("kv_capacity")
+        return UNRECORDED_LEGACY if cap is None else cap
+    if field == "token_fixture":
+        if row.get("curve"):
+            return row.get("token_fixture") or UNRECORDED_LEGACY
+        return row.get("token_fixture", SINGLE_PROMPT_FIXTURE)
     return row.get(field)
 
 

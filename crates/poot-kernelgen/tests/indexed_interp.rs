@@ -327,8 +327,8 @@ fn an_f16_packed_indexed_weight_is_refused_by_name() {
 /// the refused ids included, bit for bit as at one row and one trip, over both expert layouts and both weight storages.
 /// The inputs have full mantissas (the BF16 weights ones a BF16 holds), so a sum in another order changes bits; the
 /// fixture of the invalid-id row sums exactly in any order and would not show it.
-/// Mutation: in `gemv_body` run the products of rows after the first in reverse order of the run (the `MUTATION`
-/// line); every row count above one goes red.
+/// Mutation: in `RunLoop::accumulate` (`contraction/gemv.rs`) run the products of rows after the first in reverse order
+/// of the run; every row count above one goes red.
 #[test]
 fn indexed_gemv_rows_and_depth_do_not_change_a_sum() {
     // Two lanes per column read 2 values each: a lane sums three runs of two products in sequence (K = 10), so the

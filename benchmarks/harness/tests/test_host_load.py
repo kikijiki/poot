@@ -137,6 +137,9 @@ class FakeMeter:
     """Stands in for LoadMeter: each cell attempt gets the next scripted verdict."""
     scripted = []
 
+    def __init__(self, *_args, **_kwargs):
+        pass
+
     def __enter__(self):
         return self
 

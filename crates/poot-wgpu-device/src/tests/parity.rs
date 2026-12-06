@@ -52,7 +52,7 @@ fn checkpoint_orientation_projection_matches_the_oracle_on_wgpu() {
 /// packed linear and indexed packed expert contraction, compiled
 /// for wgpu under the `Narrow` policy, match the CPU oracle of the declared semantics: the f16
 /// fragment dtype wgpu's cooperative matrix takes, operands rounded by the register-tiled and decode GEMV bodies.
-/// Mutation: in `tiled_body` stage the activation unrounded; every `Narrow` row goes red.
+/// Mutation: in `stage_activation` (`contraction/tiled.rs`) stage the activation unrounded; every `Narrow` row goes red.
 #[test]
 fn narrowed_projections_match_the_declared_oracle_on_wgpu() {
     let Some(device) = wgpu() else {
@@ -375,7 +375,7 @@ fn split_kv_decode_matches_the_oracle_on_wgpu() {
 /// of the qwen2.5 shape (`n_rep = 7`, `dk = 64`), an `f32` attention over a 512-key cache stepped at live lengths
 /// 512, 77 and 1, matches the CPU oracle's evaluation of each length within `SPLIT_KV_DEVICE_TOLERANCE` on every query
 /// head of every group.
-/// Mutation: in `poot-kernelgen`'s clustered attention body (`attention/clustered.rs`), load the query row at
+/// Mutation: in `emit_heads` (`poot-kernelgen`'s `attention/clustered.rs`), load the query row at
 /// `row - r * lq` (every head of a group reads the group's first head's query); the `n_rep = 6` case goes red
 /// against the oracle (worst error 0.038 on ROCm).
 #[test]
@@ -393,7 +393,7 @@ fn gqa_decode_matches_the_oracle_on_wgpu() {
 /// bit-identical outputs, though the two plan different grids: the live length alone partitions the keys. The
 /// keys past the length are NaN in both caches.
 ///
-/// Mutation: in `poot-kernelgen`'s `attention_body`, cut the shares from the capacity (`per = ceil(lk / splits)`,
+/// Mutation: in `emit_share` (`poot-kernelgen`'s `attention/clustered.rs`), cut the shares from the capacity (`per = ceil(lk / splits)`,
 /// every split published); the 129-key step differs in bits between the two capacities.
 #[test]
 fn split_kv_decode_is_capacity_independent_on_wgpu() {
@@ -413,7 +413,7 @@ fn split_kv_decode_is_capacity_independent_on_wgpu() {
 /// attention over the pools (no gather, no transpose), and two steps with different scattered maps over the
 /// same pools match the CPU oracle's evaluation of the gathered views, the second as a pure replay.
 ///
-/// Mutation: in `poot-kernelgen`'s `attention_body`, address a paged key by the position instead of the slot it
+/// Mutation: in `emit_key_addresses` (`poot-kernelgen`'s `attention/clustered.rs`), address a paged key by the position instead of the slot it
 /// names (`read[b * lk + t]` becomes `t` in `KeyRows::Paged`); both steps go red against the oracle.
 #[test]
 fn paged_attention_reads_the_pools_in_place_and_matches_the_oracle_on_wgpu() {

@@ -29,9 +29,15 @@ pub(crate) fn write_deadline_command(deadline_unix: Timestamp) -> String {
 /// Where content-addressed uploaded artifacts live on a pool pod (design 2).
 pub(crate) const POD_CACHE_DIR: &str = "/workspace/cache";
 
-/// Public HF CDN probe URL used by [`PodOp::MeasureUplink`] (15 s timed read to `/dev/null`).
+/// Public HF resolve URL used by [`PodOp::MeasureUplink`] (`302` -> CDN `16 MiB` range read to `/dev/null`).
 pub(crate) const UPLINK_PROBE_URL: &str =
     "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/model.safetensors";
+
+/// Byte sample requested by [`PodOp::MeasureUplink`] (`16 MiB`, `Range: bytes=0-16777215`).
+const UPLINK_PROBE_RANGE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum transfer wall time (seconds) passed to `curl --max-time` by [`PodOp::MeasureUplink`].
+const UPLINK_PROBE_MAX_TIME_SECS: u64 = 15;
 
 /// Long pod-side work launched detached in `tmux` by [`PodOp::StartDetached`] (design 9.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +75,7 @@ pub(crate) enum PodOp<'a> {
     ProbeHealth,
     /// Read host GPU name, driver version, and CPU model for host-equivalence checks.
     ProbeHardware,
-    /// Measure pod download uplink speed (MB/s) over a 15 s CDN probe.
+    /// Measure pod download uplink speed (MB/s) over a bounded 16 MiB CDN range probe.
     MeasureUplink,
     /// Atomically update `/run/poot/deadline` for the pod-side dead-man watcher.
     WriteDeadline(Timestamp),
@@ -103,6 +109,12 @@ pub(crate) enum PodOp<'a> {
         expect(dead_code, reason = "held for POOT-1680 (ADR-0121 stage 3 bench jobs)")
     )]
     ReadPartial(&'a str),
+    /// Read a byte range `[offset, offset + max_bytes)` of a remote log file without corrupting raw bytes.
+    ReadLog {
+        path: &'a str,
+        offset: u64,
+        max_bytes: u64,
+    },
     /// Run a short bounded command on the pod.
     Exec { cmd: &'a str },
 }
@@ -139,6 +151,7 @@ pub(crate) enum PodReply {
     CompleteSets(Vec<String>),
     FetchedSet { bytes: u64 },
     Partial(Option<String>),
+    LogChunk(Vec<u8>),
     Exec(ssh::Run),
 }
 
@@ -204,23 +217,58 @@ pub(crate) fn is_valid_sha256_hex(sha256: &str) -> bool {
 
 static UPLOAD_NONCE: AtomicU64 = AtomicU64::new(1);
 
+/// Render the read-only health-probe shell command, probing `workspace_dir` when mounted/present and
+/// falling back to `/` when no network volume is mounted and `/workspace` has not been created yet.
+fn render_probe_health_command(workspace_dir: &str) -> String {
+    let q_ws = shell_quote(workspace_dir);
+    format!(
+        "nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits; \
+         echo '---DISK---'; \
+         df -BG --output=avail \"$( [ -d {q_ws} ] && printf '%s' {q_ws} || printf / )\" | tail -n1 | tr -dc '0-9'; echo; \
+         echo '---TMUX---'; \
+         tmux list-sessions -F '#{{session_name}}' 2>/dev/null || true"
+    )
+}
+
+/// Render the [`PodOp::MeasureUplink`] shell command: follows HTTP redirects (`-L`), requests a bounded
+/// `[0, range_bytes - 1]` byte range (`HTTP 206` when supported, `HTTP 200` otherwise), and accepts
+/// `curl` exit code `28` (`--max-time` expiry) only when `200`/`206` payload bytes were actively streaming
+/// so slow links report measured throughput rather than `CommandFailed { code: 28 }`.
+pub(crate) fn render_measure_uplink_command(
+    url: &str,
+    max_time_secs: u64,
+    range_bytes: u64,
+) -> String {
+    let range_end = range_bytes.saturating_sub(1);
+    let q_url = shell_quote(url);
+    format!(
+        "out=$(curl -fsSL --connect-timeout 5 --max-time {max_time_secs} -r 0-{range_end} -o /dev/null \
+         -w '%{{http_code}} %{{size_download}} %{{speed_download}}\\n' {q_url}); \
+         rc=$?; \
+         set -f; set -- $out; set +f; \
+         code=${{1:-000}}; size=${{2:-0}}; speed=${{3:-0}}; size_int=${{size%.*}}; \
+         if {{ [ \"$rc\" -eq 0 ] || [ \"$rc\" -eq 28 ]; }} \
+         && {{ [ \"$code\" = \"200\" ] || [ \"$code\" = \"206\" ]; }} \
+         && [ \"${{size_int:-0}}\" -gt 0 ] 2>/dev/null; then \
+         printf '%s\\n' \"$speed\"; \
+         else \
+         printf 'uplink probe failed: rc=%s http=%s size=%s\\n' \"$rc\" \"$code\" \"$size\" >&2; \
+         if [ \"$rc\" -eq 0 ]; then exit 1; else exit \"$rc\"; fi; \
+         fi"
+    )
+}
+
 /// Render a [`PodOp`] to the exact command string(s) [`SshShell`] sends over SSH/SCP.
 pub(crate) fn render_op_command(op: &PodOp<'_>) -> RenderedOp {
     match op {
         PodOp::Ping => RenderedOp::Ssh("echo ok".to_string()),
         PodOp::ProbeGpu => RenderedOp::Ssh("nvidia-smi -L".to_string()),
-        PodOp::ProbeHealth => RenderedOp::Ssh(
-            "nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits; \
-             echo '---DISK---'; \
-             df -BG --output=avail /workspace | tail -n1 | tr -dc '0-9'; echo; \
-             echo '---TMUX---'; \
-             tmux list-sessions -F '#{session_name}' 2>/dev/null || true"
-                .to_string(),
-        ),
+        PodOp::ProbeHealth => RenderedOp::Ssh(render_probe_health_command("/workspace")),
         PodOp::ProbeHardware => RenderedOp::Ssh(PROBE_COMMAND.to_string()),
-        PodOp::MeasureUplink => RenderedOp::Ssh(format!(
-            "curl -fsS --max-time 15 -o /dev/null -w '%{{speed_download}}\\n' {}",
-            shell_quote(UPLINK_PROBE_URL)
+        PodOp::MeasureUplink => RenderedOp::Ssh(render_measure_uplink_command(
+            UPLINK_PROBE_URL,
+            UPLINK_PROBE_MAX_TIME_SECS,
+            UPLINK_PROBE_RANGE_BYTES,
         )),
         PodOp::WriteDeadline(ts) => RenderedOp::Ssh(write_deadline_command(*ts)),
         PodOp::Upload { remote, sha256, .. } => {
@@ -287,7 +335,13 @@ pub(crate) fn render_op_command(op: &PodOp<'_>) -> RenderedOp {
         PodOp::StopSession(session) => {
             let q_session = shell_quote(session);
             RenderedOp::Ssh(format!(
-                "tmux kill-session -t {q_session} 2>/dev/null || true"
+                "p=$(tmux list-panes -t {q_session} -F '#{{pane_pid}}' 2>/dev/null | head -n1); \
+                 if [ -n \"$p\" ] && [ \"$p\" -gt 1 ] 2>/dev/null; then \
+                 kill -TERM -\"$p\" 2>/dev/null || kill -TERM \"$p\" 2>/dev/null || true; \
+                 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do \
+                 kill -0 -\"$p\" 2>/dev/null || break; sleep 0.2; done; \
+                 kill -KILL -\"$p\" 2>/dev/null || kill -KILL \"$p\" 2>/dev/null || true; fi; \
+                 tmux kill-session -t {q_session} 2>/dev/null || true"
             ))
         }
         PodOp::ListCompleteSets(expected) => {
@@ -306,6 +360,17 @@ pub(crate) fn render_op_command(op: &PodOp<'_>) -> RenderedOp {
         PodOp::ReadPartial(set) => {
             let q_path = shell_quote(&format!("{POD_RESULTS}/{set}/results.jsonl"));
             RenderedOp::Ssh(format!("if [ -f {q_path} ]; then cat {q_path}; fi"))
+        }
+        PodOp::ReadLog {
+            path,
+            offset,
+            max_bytes,
+        } => {
+            let q_path = shell_quote(path);
+            let start = offset.saturating_add(1);
+            RenderedOp::Ssh(format!(
+                "if [ -f {q_path} ]; then tail -c +{start} {q_path} | head -c {max_bytes}; fi"
+            ))
         }
         PodOp::Exec { cmd } => RenderedOp::Ssh((*cmd).to_string()),
     }
@@ -340,26 +405,59 @@ impl SshShell {
         }
         Ok(run)
     }
+
+    fn run_ssh_bytes(&self, cmd: &str, deadline: Deadline) -> Result<Vec<u8>, PodError> {
+        let now = self.clock.monotonic();
+        if now >= deadline {
+            return Err(PodError::Timeout);
+        }
+        let budget = deadline.saturating_duration_since(now);
+        let out = self
+            .endpoint
+            .ssh_output_for(cmd, budget)
+            .map_err(|err| match err {
+                DeadlineError::Timeout => PodError::Timeout,
+                DeadlineError::Spawn(e) | DeadlineError::Wait(e) => PodError::Local(e),
+            })?;
+        let code = out.status.code().unwrap_or(-1);
+        if code == SSH_UNREACHABLE {
+            return Err(PodError::Unreachable(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ));
+        }
+        if !out.status.success() {
+            return Err(PodError::CommandFailed {
+                code,
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        Ok(out.stdout)
+    }
 }
 
 impl PodShell for SshShell {
     fn run(&self, op: PodOp<'_>, deadline: Deadline) -> Result<PodReply, PodError> {
         match render_op_command(&op) {
-            RenderedOp::Ssh(cmd) => {
-                let run = self.run_ssh(&cmd, deadline)?;
-                match op {
-                    PodOp::Exec { .. } => Ok(PodReply::Exec(run)),
-                    other => {
-                        if !run.ok() {
-                            return Err(PodError::CommandFailed {
-                                code: run.code,
-                                stderr: run.stderr.trim().to_string(),
-                            });
-                        }
-                        parse_ssh_reply(&other, &run.stdout)
-                    }
+            RenderedOp::Ssh(cmd) => match op {
+                PodOp::ReadLog { .. } => {
+                    let bytes = self.run_ssh_bytes(&cmd, deadline)?;
+                    Ok(PodReply::LogChunk(bytes))
                 }
-            }
+                PodOp::Exec { .. } => {
+                    let run = self.run_ssh(&cmd, deadline)?;
+                    Ok(PodReply::Exec(run))
+                }
+                other => {
+                    let run = self.run_ssh(&cmd, deadline)?;
+                    if !run.ok() {
+                        return Err(PodError::CommandFailed {
+                            code: run.code,
+                            stderr: run.stderr.trim().to_string(),
+                        });
+                    }
+                    parse_ssh_reply(&other, &run.stdout)
+                }
+            },
             RenderedOp::Upload {
                 check_cache_cmd,
                 cache_path,
@@ -567,6 +665,11 @@ pub(crate) fn parse_ssh_reply(op: &PodOp<'_>, stdout: &str) -> Result<PodReply, 
                 .trim()
                 .parse()
                 .map_err(|_| PodError::Parse(format!("bad curl speed_download {stdout:?}")))?;
+            if !bytes_per_sec.is_finite() || bytes_per_sec < 0.0 {
+                return Err(PodError::Parse(format!(
+                    "non-finite or negative curl speed_download {stdout:?}"
+                )));
+            }
             Ok(PodReply::Uplink {
                 mbps: bytes_per_sec / 1_000_000.0,
             })
@@ -609,7 +712,10 @@ pub(crate) fn parse_ssh_reply(op: &PodOp<'_>, stdout: &str) -> Result<PodReply, 
                 Ok(PodReply::Partial(Some(stdout.to_string())))
             }
         }
-        PodOp::Upload { .. } | PodOp::FetchSet { .. } | PodOp::Exec { .. } => {
+        PodOp::Upload { .. }
+        | PodOp::FetchSet { .. }
+        | PodOp::ReadLog { .. }
+        | PodOp::Exec { .. } => {
             unreachable!("handled directly by SshShell::run")
         }
     }
@@ -633,9 +739,36 @@ mod tests {
             RenderedOp::Ssh("nvidia-smi -L".into())
         );
         assert_eq!(
+            render_op_command(&PodOp::ProbeHealth),
+            RenderedOp::Ssh(
+                "nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits; \
+                 echo '---DISK---'; \
+                 df -BG --output=avail \"$( [ -d '/workspace' ] && printf '%s' '/workspace' || printf / )\" | tail -n1 | tr -dc '0-9'; echo; \
+                 echo '---TMUX---'; \
+                 tmux list-sessions -F '#{session_name}' 2>/dev/null || true"
+                    .into()
+            )
+        );
+        assert_eq!(
             render_op_command(&PodOp::ProbeHardware),
             RenderedOp::Ssh(PROBE_COMMAND.into())
         );
+        assert_eq!(
+            render_op_command(&PodOp::MeasureUplink),
+            RenderedOp::Ssh(render_measure_uplink_command(
+                UPLINK_PROBE_URL,
+                15,
+                16 * 1024 * 1024,
+            ))
+        );
+        if let RenderedOp::Ssh(uplink_cmd) = render_op_command(&PodOp::MeasureUplink) {
+            assert!(
+                uplink_cmd.contains("curl -fsSL --connect-timeout 5 --max-time 15 -r 0-16777215")
+            );
+            assert!(uplink_cmd.contains(&shell_quote(UPLINK_PROBE_URL)));
+        } else {
+            panic!("MeasureUplink must render as RenderedOp::Ssh");
+        }
         assert_eq!(
             render_op_command(&PodOp::WriteDeadline(Timestamp::from_secs(1_700_000_000))),
             RenderedOp::Ssh(
@@ -678,7 +811,27 @@ mod tests {
         );
         assert_eq!(
             render_op_command(&PodOp::StopSession("sweep-1")),
-            RenderedOp::Ssh("tmux kill-session -t 'sweep-1' 2>/dev/null || true".into())
+            RenderedOp::Ssh(
+                "p=$(tmux list-panes -t 'sweep-1' -F '#{pane_pid}' 2>/dev/null | head -n1); \
+                 if [ -n \"$p\" ] && [ \"$p\" -gt 1 ] 2>/dev/null; then \
+                 kill -TERM -\"$p\" 2>/dev/null || kill -TERM \"$p\" 2>/dev/null || true; \
+                 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do \
+                 kill -0 -\"$p\" 2>/dev/null || break; sleep 0.2; done; \
+                 kill -KILL -\"$p\" 2>/dev/null || kill -KILL \"$p\" 2>/dev/null || true; fi; \
+                 tmux kill-session -t 'sweep-1' 2>/dev/null || true"
+                    .into()
+            )
+        );
+        assert_eq!(
+            render_op_command(&PodOp::ReadLog {
+                path: "/tmp/poot-exec-1.log",
+                offset: 100,
+                max_bytes: 4096,
+            }),
+            RenderedOp::Ssh(
+                "if [ -f '/tmp/poot-exec-1.log' ]; then tail -c +101 '/tmp/poot-exec-1.log' | head -c 4096; fi"
+                    .into()
+            )
         );
         assert_eq!(
             render_op_command(&PodOp::ListCompleteSets(&["run-1-m-r1".into()])),
@@ -773,6 +926,12 @@ mod tests {
             PodReply::Uplink { mbps: 25.0 }
         );
         assert_eq!(
+            parse_ssh_reply(&PodOp::MeasureUplink, "1250000.000\n").unwrap(),
+            PodReply::Uplink { mbps: 1.25 }
+        );
+        assert!(parse_ssh_reply(&PodOp::MeasureUplink, "NaN\n").is_err());
+        assert!(parse_ssh_reply(&PodOp::MeasureUplink, "-1\n").is_err());
+        assert_eq!(
             parse_ssh_reply(&PodOp::SessionStatus("s"), "RUNNING\n").unwrap(),
             PodReply::SessionStatus(SessionState::Running)
         );
@@ -817,5 +976,738 @@ mod tests {
             }),
             RenderedOp::Ssh(s) if s.contains("convert.py")
         ));
+    }
+
+    /// Canary 1679 regression: on RunPod REST v2 pods created without a network volume (`mounts: {}`),
+    /// `/workspace` does not exist at container boot (`Dockerfile` sets `WORKDIR /opt/benchmarks` and
+    /// `mkdir -p /workspace/cache` runs only later in `PodOp::Upload`). Executing the rendered `PodOp::ProbeHealth`
+    /// command via `sh -c` with no `/workspace` directory must stay side-effect-free, emit zero stderr, and
+    /// produce valid free-disk output for `parse_ssh_reply`.
+    #[test]
+    fn probe_health_succeeds_without_workspace_dir_via_real_sh() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("poot-probe-health-sh-{}-{seq}", std::process::id()));
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let fake_smi = bin_dir.join("nvidia-smi");
+        std::fs::write(&fake_smi, "#!/bin/sh\nprintf '23500, 24576\\n'\n").unwrap();
+        std::fs::set_permissions(&fake_smi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_tmux = bin_dir.join("tmux");
+        std::fs::write(&fake_tmux, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let host_path = std::env::var("PATH").unwrap_or_default();
+        let test_path = format!("{}:{host_path}", bin_dir.display());
+        let workspace_existed_before = Path::new("/workspace").exists();
+
+        let RenderedOp::Ssh(cmd) = render_op_command(&PodOp::ProbeHealth) else {
+            panic!("expected RenderedOp::Ssh for ProbeHealth");
+        };
+        let run_and_check = |shell_cmd: &str, label: &str| {
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(shell_cmd)
+                .env("PATH", &test_path)
+                .output()
+                .expect("spawn sh -c ProbeHealth");
+            assert!(
+                out.status.success(),
+                "ProbeHealth ({label}) sh -c exited non-zero: {:?}",
+                out.status
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let reply = parse_ssh_reply(&PodOp::ProbeHealth, &stdout).unwrap_or_else(|err| {
+                panic!(
+                    "ProbeHealth ({label}) reply failed to parse: {err} (stdout={stdout:?}, stderr={stderr:?})"
+                )
+            });
+            assert!(
+                stderr.trim().is_empty(),
+                "ProbeHealth ({label}) must not emit df errors to stderr: {stderr:?}"
+            );
+            match reply {
+                PodReply::Health(h) => {
+                    assert!(h.free_vram_pct > 95.0, "unexpected free_vram_pct: {h:?}");
+                    assert!(h.free_disk_gb > 0, "expected positive free_disk_gb: {h:?}");
+                    assert!(
+                        h.active_sessions.is_empty(),
+                        "expected no tmux sessions: {h:?}"
+                    );
+                }
+                other => panic!("expected PodReply::Health, got {other:?}"),
+            }
+        };
+
+        // 1. Direct production `PodOp::ProbeHealth` command.
+        run_and_check(&cmd, "production /workspace");
+        if !workspace_existed_before {
+            assert!(
+                !Path::new("/workspace").exists(),
+                "ProbeHealth must remain read-only and never create /workspace"
+            );
+        }
+
+        // 2. Guaranteed-missing directory (fallback to `/`, 100% read-only even on a host with `/workspace`).
+        let missing_ws = dir.join("missing-workspace");
+        run_and_check(
+            &render_probe_health_command(missing_ws.to_str().unwrap()),
+            "missing workspace fallback",
+        );
+        assert!(
+            !missing_ws.exists(),
+            "ProbeHealth must never create a missing workspace directory"
+        );
+
+        // 3. Mounted/present workspace directory.
+        let mounted_ws = dir.join("mounted-workspace");
+        std::fs::create_dir_all(&mounted_ws).unwrap();
+        run_and_check(
+            &render_probe_health_command(mounted_ws.to_str().unwrap()),
+            "mounted workspace present",
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Finding 1 (rv1674): when `PodOp::StartDetached` runs `( cmd ) > log 2>&1; echo $? > rc`, the pane's
+    /// initial process (`sh -c`) dies immediately on `SIGTERM` (and pty teardown delivers `SIGHUP`), making
+    /// `tmux has-session` return false at 0 ms while the child's `EXIT` trap is still flushing output.
+    /// `PodOp::StopSession` must poll process-group liveness (`kill -0 -"$p"`) rather than `tmux has-session`
+    /// so the trapped child finishes flushing its `===...-BEGIN===` block before `SIGKILL` fires.
+    #[test]
+    fn stop_session_waits_for_process_group_trap_flush_before_sigkill() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("poot-stop-session-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin_dir = dir.join("bin");
+        let tmux_state = dir.join("tmux-state");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&tmux_state).unwrap();
+
+        // Fake `tmux` faithfully reproducing real tmux's session + process-group lifecycle on Linux:
+        // - `new-session -d -s S W`: launches `setsid sh -c W` (`pane_pid == pgid`), and as soon as `pane_pid`
+        //   exits (e.g. immediately on `SIGTERM`), marks the session gone and delivers `SIGHUP` to `-pane_pid`
+        //   just like tmux pty teardown.
+        // - `list-panes -t S -F '#{pane_pid}'`: prints `pane_pid`.
+        // - `has-session -t S`: true iff `pane_pid` is still alive.
+        // - `kill-session -t S`: kills `pane_pid` if still alive and deletes session state.
+        let fake_tmux = bin_dir.join("tmux");
+        std::fs::write(
+            &fake_tmux,
+            r#"#!/usr/bin/env bash
+set -u
+sub=${1:-}; shift || true
+case "$sub" in
+  new-session)
+    sess=; cmd=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -d) shift ;;
+        -s) sess=$2; shift 2 ;;
+        *) cmd=$1; shift ;;
+      esac
+    done
+    setsid sh -c "$cmd" >/dev/null 2>&1 </dev/null &
+    p=$!
+    printf '%s\n' "$p" > "$FAKE_TMUX_DIR/$sess.pid"
+    (
+      tail --pid="$p" -f /dev/null 2>/dev/null || true
+      rm -f "$FAKE_TMUX_DIR/$sess.pid"
+      kill -HUP -"$p" 2>/dev/null || true
+    ) >/dev/null 2>&1 </dev/null &
+    ;;
+  list-panes)
+    sess=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -t) sess=$2; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    [ -f "$FAKE_TMUX_DIR/$sess.pid" ] && cat "$FAKE_TMUX_DIR/$sess.pid"
+    ;;
+  has-session)
+    sess=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -t) sess=$2; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    [ -f "$FAKE_TMUX_DIR/$sess.pid" ] && kill -0 "$(cat "$FAKE_TMUX_DIR/$sess.pid")" 2>/dev/null
+    ;;
+  kill-session)
+    sess=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -t) sess=$2; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    if [ -f "$FAKE_TMUX_DIR/$sess.pid" ]; then
+      p=$(cat "$FAKE_TMUX_DIR/$sess.pid")
+      rm -f "$FAKE_TMUX_DIR/$sess.pid"
+      kill -HUP -"$p" 2>/dev/null || true
+    fi
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ready_fifo = dir.join("ready.fifo");
+        let mkfifo_status = std::process::Command::new("mkfifo")
+            .arg(&ready_fifo)
+            .status()
+            .unwrap();
+        assert!(mkfifo_status.success());
+
+        let child_script = dir.join("remote.sh");
+        std::fs::write(
+            &child_script,
+            format!(
+                "#!/usr/bin/env bash\n\
+                 flush_on_exit() {{\n\
+                   trap '' TERM HUP INT\n\
+                   echo FLUSH_START\n\
+                   sleep 0.35\n\
+                   echo '===BANK-BEGIN==='\n\
+                   echo 'flushed-payload'\n\
+                   echo '===BANK-END==='\n\
+                 }}\n\
+                 trap flush_on_exit EXIT\n\
+                 trap 'exit 143' TERM HUP INT\n\
+                 echo ready > {}\n\
+                 sleep 30\n",
+                shell_quote(&ready_fifo.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&child_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let log_file = dir.join("exec.log");
+        let sess_name = format!("rv1674-flush-{}", std::process::id());
+        let cmd_str = format!("bash {}", shell_quote(&child_script.to_string_lossy()));
+        let RenderedOp::Ssh(start_sh) = render_op_command(&PodOp::StartDetached {
+            session: &sess_name,
+            job: Detached::Exec {
+                cmd: &cmd_str,
+                log_file: &log_file.to_string_lossy(),
+            },
+        }) else {
+            panic!("expected RenderedOp::Ssh for StartDetached");
+        };
+        let RenderedOp::Ssh(stop_sh) = render_op_command(&PodOp::StopSession(&sess_name)) else {
+            panic!("expected RenderedOp::Ssh for StopSession");
+        };
+
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let start_out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&start_sh)
+            .env("PATH", &path_env)
+            .env("FAKE_TMUX_DIR", &tmux_state)
+            .output()
+            .unwrap();
+        assert!(start_out.status.success(), "start failed: {start_out:?}");
+
+        // Block until the child script has armed its traps (`ready.fifo`).
+        let ready = std::fs::read_to_string(&ready_fifo).unwrap();
+        assert_eq!(ready.trim(), "ready");
+
+        let stop_out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&stop_sh)
+            .env("PATH", &path_env)
+            .env("FAKE_TMUX_DIR", &tmux_state)
+            .output()
+            .unwrap();
+        assert!(stop_out.status.success(), "stop failed: {stop_out:?}");
+
+        let captured = std::fs::read_to_string(&log_file).unwrap_or_default();
+        let _ = std::fs::remove_file(format!("/tmp/poot-session-{sess_name}.rc"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            captured.contains("===BANK-BEGIN===\nflushed-payload\n===BANK-END==="),
+            "StopSession killed the process group before EXIT trap finished flushing; got: {captured:?}"
+        );
+    }
+
+    fn accept_until_done(
+        listener: &std::net::TcpListener,
+        done: &std::sync::atomic::AtomicBool,
+    ) -> Option<std::net::TcpStream> {
+        let (stream, _) = listener.accept().ok()?;
+        if done.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(stream)
+    }
+
+    fn finish_listeners(done: &std::sync::atomic::AtomicBool, addrs: &[std::net::SocketAddr]) {
+        done.store(true, Ordering::Release);
+        for addr in addrs {
+            let _ = std::net::TcpStream::connect_timeout(addr, Duration::from_millis(50));
+        }
+    }
+
+    fn read_http_request_headers(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read as _;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = Vec::with_capacity(1024);
+        let mut byte = [0u8; 1];
+        while buf.len() < 16 * 1024 {
+            match stream.read(&mut byte) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    buf.push(byte[0]);
+                    if buf.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn hold_until_client_closes(stream: &mut std::net::TcpStream) {
+        use std::io::Read as _;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut sink = [0u8; 16];
+        while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+    }
+
+    fn run_local_shell_no_proxy(cmd: &str) -> std::process::Output {
+        let mut child = std::process::Command::new("sh");
+        child.arg("-c").arg(cmd);
+        for key in [
+            "http_proxy",
+            "HTTP_PROXY",
+            "https_proxy",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+            "no_proxy",
+            "NO_PROXY",
+        ] {
+            child.env_remove(key);
+        }
+        child.output().expect("spawn sh -c for MeasureUplink test")
+    }
+
+    /// Canary 1679 Attempt 2 regression (a): HuggingFace `/resolve/main/model.safetensors` responds with
+    /// `HTTP 302` (`~1 KB` body) redirecting to the XetHub CDN (`Accept-Ranges: bytes`). `MeasureUplink`
+    /// must follow the redirect (`-L`), send `Range: bytes=0-16777215`, measure the 16 MiB `206 Partial Content`
+    /// payload rather than the tiny `302` body, and fail RED when `-L` is removed.
+    #[test]
+    fn measure_uplink_follows_302_redirect_with_range_206_and_fails_without_location_flag() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cdn_addr = cdn_listener.local_addr().unwrap();
+        let cdn_port = cdn_addr.port();
+        let hub_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub_addr = hub_listener.local_addr().unwrap();
+        let hub_port = hub_addr.port();
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_hub = Arc::clone(&done);
+        let hub_handle = std::thread::spawn(move || {
+            let mut stream = accept_until_done(&hub_listener, &done_hub)?;
+            let req = read_http_request_headers(&mut stream);
+            let body = b"Found. Redirecting to XetHub CDN safetensors";
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\n\
+                 Location: http://127.0.0.1:{cdn_port}/xet-blob\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+            Some(req)
+        });
+
+        let payload_len = UPLINK_PROBE_RANGE_BYTES as usize;
+        let done_cdn = Arc::clone(&done);
+        let cdn_handle = std::thread::spawn(move || {
+            let mut stream = accept_until_done(&cdn_listener, &done_cdn)?;
+            let req = read_http_request_headers(&mut stream);
+            let resp = format!(
+                "HTTP/1.1 206 Partial Content\r\n\
+                 Accept-Ranges: bytes\r\n\
+                 Content-Range: bytes 0-{}/1503300328\r\n\
+                 Content-Length: {payload_len}\r\n\
+                 Connection: close\r\n\r\n",
+                payload_len - 1
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let chunk = vec![0x5au8; 64 * 1024];
+            let mut remaining = payload_len;
+            while remaining > 0 {
+                let n = remaining.min(chunk.len());
+                if stream.write_all(&chunk[..n]).is_err() {
+                    break;
+                }
+                remaining -= n;
+            }
+            let _ = stream.flush();
+            Some(req)
+        });
+
+        let hub_url =
+            format!("http://127.0.0.1:{hub_port}/Qwen/Qwen3-0.6B/resolve/main/model.safetensors");
+        let cmd = render_measure_uplink_command(
+            &hub_url,
+            UPLINK_PROBE_MAX_TIME_SECS,
+            UPLINK_PROBE_RANGE_BYTES,
+        );
+        let out = run_local_shell_no_proxy(&cmd);
+        finish_listeners(&done, &[hub_addr, cdn_addr]);
+        let hub_req = hub_handle.join().unwrap();
+        let cdn_req = cdn_handle.join().unwrap();
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "MeasureUplink 302 -> 206 failed: status={:?} stdout={stdout:?} stderr={stderr:?}",
+            out.status
+        );
+        let hub_req = hub_req.expect("hub listener did not receive initial request");
+        let cdn_req = cdn_req.expect("CDN listener did not receive redirected request");
+        assert!(
+            hub_req
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("range: bytes=0-16777215")),
+            "initial hub request missing Range: bytes=0-16777215 header:\n{hub_req}"
+        );
+        assert!(
+            cdn_req
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("range: bytes=0-16777215")),
+            "redirected CDN request missing Range: bytes=0-16777215 header:\n{cdn_req}"
+        );
+
+        let reply = parse_ssh_reply(&PodOp::MeasureUplink, &stdout).unwrap();
+        match reply {
+            PodReply::Uplink { mbps } => {
+                assert!(
+                    mbps > 1.0,
+                    "expected realistic > 1.0 MB/s loopback throughput on 16 MiB 206 payload, got {mbps:.3} MB/s"
+                );
+            }
+            other => panic!("expected PodReply::Uplink, got {other:?}"),
+        }
+
+        // Mutation guard: removing `-L` (`-fsSL` -> `-fsS`) against the same `302` response must fail RED.
+        let red_hub = TcpListener::bind("127.0.0.1:0").unwrap();
+        let red_addr = red_hub.local_addr().unwrap();
+        let red_port = red_addr.port();
+        let red_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let red_done_hub = Arc::clone(&red_done);
+        let red_handle = std::thread::spawn(move || {
+            let Some(mut stream) = accept_until_done(&red_hub, &red_done_hub) else {
+                return;
+            };
+            let _ = read_http_request_headers(&mut stream);
+            let body = b"Found. Redirecting to XetHub CDN safetensors";
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\n\
+                 Location: http://127.0.0.1:9/unreachable\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        });
+        let red_url =
+            format!("http://127.0.0.1:{red_port}/Qwen/Qwen3-0.6B/resolve/main/model.safetensors");
+        let cmd_without_location = render_measure_uplink_command(
+            &red_url,
+            UPLINK_PROBE_MAX_TIME_SECS,
+            UPLINK_PROBE_RANGE_BYTES,
+        )
+        .replace("-fsSL", "-fsS");
+        let red_out = run_local_shell_no_proxy(&cmd_without_location);
+        finish_listeners(&red_done, &[red_addr]);
+        red_handle.join().unwrap();
+        assert!(
+            !red_out.status.success(),
+            "MeasureUplink without -L must fail on unfollowed 302 redirect: stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&red_out.stdout),
+            String::from_utf8_lossy(&red_out.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&red_out.stderr).contains("http=302"),
+            "expected http=302 diagnostic on unfollowed redirect, got stderr={:?}",
+            String::from_utf8_lossy(&red_out.stderr),
+        );
+    }
+
+    /// Canary 1679 Attempt 2 regression (b): when a slow link streams `206` payload bytes (e.g. `64 KiB`)
+    /// after `302 -> 206` headers and hits `--max-time 1` mid-body (`curl` exit `28`), the shell command
+    /// must exit `0` with the measured throughput (`~0.06 MB/s`) so `engine.rs` compares `mbps < min_uplink`
+    /// cleanly instead of failing with `CommandFailed { code: 28 }`.
+    #[test]
+    fn measure_uplink_slow_streaming_body_at_max_time_reports_throughput_instead_of_rc28() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cdn_addr = cdn_listener.local_addr().unwrap();
+        let cdn_port = cdn_addr.port();
+        let hub_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub_addr = hub_listener.local_addr().unwrap();
+        let hub_port = hub_addr.port();
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready = Arc::new(std::sync::Barrier::new(3));
+        let ready_hub = Arc::clone(&ready);
+        let done_hub = Arc::clone(&done);
+        let hub_handle = std::thread::spawn(move || {
+            ready_hub.wait();
+            let Some(mut stream) = accept_until_done(&hub_listener, &done_hub) else {
+                return;
+            };
+            let _ = read_http_request_headers(&mut stream);
+            let body = b"redirecting";
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\n\
+                 Location: http://127.0.0.1:{cdn_port}/slow-blob\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        });
+
+        let total_range = UPLINK_PROBE_RANGE_BYTES as usize;
+        let ready_cdn = Arc::clone(&ready);
+        let done_cdn = Arc::clone(&done);
+        let cdn_handle = std::thread::spawn(move || {
+            ready_cdn.wait();
+            let mut stream = accept_until_done(&cdn_listener, &done_cdn)?;
+            let req = read_http_request_headers(&mut stream);
+            let resp = format!(
+                "HTTP/1.1 206 Partial Content\r\n\
+                 Accept-Ranges: bytes\r\n\
+                 Content-Range: bytes 0-{}/1503300328\r\n\
+                 Content-Length: {total_range}\r\n\r\n",
+                total_range - 1
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            // Stream 64 KiB immediately, then hold the connection open past `--max-time 1`.
+            let _ = stream.write_all(&vec![0x42u8; 64 * 1024]);
+            let _ = stream.flush();
+            hold_until_client_closes(&mut stream);
+            Some(req)
+        });
+
+        ready.wait();
+        let hub_url = format!("http://127.0.0.1:{hub_port}/resolve/main/model.safetensors");
+        let cmd = render_measure_uplink_command(&hub_url, 1, UPLINK_PROBE_RANGE_BYTES);
+        let out = run_local_shell_no_proxy(&cmd);
+        finish_listeners(&done, &[hub_addr, cdn_addr]);
+        hub_handle.join().unwrap();
+        let cdn_req = cdn_handle.join().unwrap();
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "partial 206 transfer at --max-time must exit 0 instead of rc=28: status={:?} stdout={stdout:?} stderr={stderr:?}",
+            out.status
+        );
+        let cdn_req = cdn_req.expect("slow CDN listener did not receive redirected request");
+        assert!(
+            cdn_req
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("range: bytes=0-16777215")),
+            "slow CDN request missing Range header:\n{cdn_req}"
+        );
+        let reply = parse_ssh_reply(&PodOp::MeasureUplink, &stdout).unwrap();
+        match reply {
+            PodReply::Uplink { mbps } => {
+                assert!(
+                    (0.01..0.5).contains(&mbps),
+                    "expected ~0.06 MB/s (0.01..0.5 MB/s) for 64 KiB over 1 s timeout, got {mbps:.4} MB/s (stdout={stdout:?})"
+                );
+            }
+            other => panic!("expected PodReply::Uplink, got {other:?}"),
+        }
+    }
+
+    /// Canary 1679 Attempt 2 regression (c): when `curl` times out (`rc=28`) before receiving any `200`/`206`
+    /// payload bytes (hung TCP accept with `http=000`, `302` redirect to a hung target with `http=302`, or
+    /// `206` headers with `0` body bytes), the shell command must exit `28` so `SshShell::run` reports
+    /// `CommandFailed { code: 28 }`.
+    #[test]
+    fn measure_uplink_hung_before_payload_exits_28() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready = Arc::new(std::sync::Barrier::new(5));
+
+        // Subcase 1: TCP accept hangs with zero HTTP response bytes (`http=000`, `size=0`).
+        let hung_accept = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hung_accept_addr = hung_accept.local_addr().unwrap();
+        let hung_accept_port = hung_accept_addr.port();
+        let r1 = Arc::clone(&ready);
+        let d1 = Arc::clone(&done);
+        let srv1 = std::thread::spawn(move || {
+            r1.wait();
+            if let Some(mut stream) = accept_until_done(&hung_accept, &d1) {
+                let _ = read_http_request_headers(&mut stream);
+                hold_until_client_closes(&mut stream);
+            }
+        });
+
+        // Subcase 2: `302` redirect (with non-empty 302 body) whose target accepts TCP and hangs (`http=302`, `size=0`).
+        let hung_cdn = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hung_cdn_addr = hung_cdn.local_addr().unwrap();
+        let hung_cdn_port = hung_cdn_addr.port();
+        let hub_302 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub_302_addr = hub_302.local_addr().unwrap();
+        let hub_302_port = hub_302_addr.port();
+        let r2_hub = Arc::clone(&ready);
+        let d2_hub = Arc::clone(&done);
+        let srv2_hub = std::thread::spawn(move || {
+            r2_hub.wait();
+            let Some(mut stream) = accept_until_done(&hub_302, &d2_hub) else {
+                return;
+            };
+            let _ = read_http_request_headers(&mut stream);
+            let body = b"redirecting to hung cdn";
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\n\
+                 Location: http://127.0.0.1:{hung_cdn_port}/hung\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        });
+        let r2_cdn = Arc::clone(&ready);
+        let d2_cdn = Arc::clone(&done);
+        let srv2_cdn = std::thread::spawn(move || {
+            r2_cdn.wait();
+            if let Some(mut stream) = accept_until_done(&hung_cdn, &d2_cdn) {
+                let _ = read_http_request_headers(&mut stream);
+                hold_until_client_closes(&mut stream);
+            }
+        });
+
+        // Subcase 3: `206` headers sent, zero payload bytes sent before `--max-time 1` (`http=206`, `size=0`).
+        let zero_body_cdn = TcpListener::bind("127.0.0.1:0").unwrap();
+        let zero_body_addr = zero_body_cdn.local_addr().unwrap();
+        let zero_body_port = zero_body_addr.port();
+        let r3 = Arc::clone(&ready);
+        let d3 = Arc::clone(&done);
+        let srv3 = std::thread::spawn(move || {
+            r3.wait();
+            if let Some(mut stream) = accept_until_done(&zero_body_cdn, &d3) {
+                let _ = read_http_request_headers(&mut stream);
+                let resp = "HTTP/1.1 206 Partial Content\r\n\
+                            Content-Range: bytes 0-16777215/1503300328\r\n\
+                            Content-Length: 16777216\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                hold_until_client_closes(&mut stream);
+            }
+        });
+
+        ready.wait();
+
+        // Run all three 1s timeout checks concurrently so wall time stays ~1s.
+        let run1 = std::thread::spawn(move || {
+            let url = format!("http://127.0.0.1:{hung_accept_port}/model.safetensors");
+            run_local_shell_no_proxy(&render_measure_uplink_command(
+                &url,
+                1,
+                UPLINK_PROBE_RANGE_BYTES,
+            ))
+        });
+        let run2 = std::thread::spawn(move || {
+            let url = format!("http://127.0.0.1:{hub_302_port}/model.safetensors");
+            run_local_shell_no_proxy(&render_measure_uplink_command(
+                &url,
+                1,
+                UPLINK_PROBE_RANGE_BYTES,
+            ))
+        });
+        let run3 = std::thread::spawn(move || {
+            let url = format!("http://127.0.0.1:{zero_body_port}/model.safetensors");
+            run_local_shell_no_proxy(&render_measure_uplink_command(
+                &url,
+                1,
+                UPLINK_PROBE_RANGE_BYTES,
+            ))
+        });
+
+        let out1 = run1.join().unwrap();
+        let out2 = run2.join().unwrap();
+        let out3 = run3.join().unwrap();
+        finish_listeners(
+            &done,
+            &[
+                hung_accept_addr,
+                hub_302_addr,
+                hung_cdn_addr,
+                zero_body_addr,
+            ],
+        );
+        srv1.join().unwrap();
+        srv2_hub.join().unwrap();
+        srv2_cdn.join().unwrap();
+        srv3.join().unwrap();
+
+        for (label, expected_http, out) in [
+            ("hung TCP accept", "http=000", out1),
+            ("302 to hung target", "http=302", out2),
+            ("206 headers with 0 body bytes", "http=206", out3),
+        ] {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(28),
+                "{label} must exit 28: status={:?} stdout={stdout:?} stderr={stderr:?}",
+                out.status
+            );
+            assert!(
+                stdout.is_empty(),
+                "{label} must not emit speed stdout on failure: {stdout:?}"
+            );
+            assert!(
+                stderr.contains("uplink probe failed: rc=28") && stderr.contains(expected_http),
+                "{label} stderr missing expected diagnostic ({expected_http}): {stderr:?}"
+            );
+        }
     }
 }

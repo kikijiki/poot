@@ -3,6 +3,7 @@
 pub(crate) mod client;
 pub(crate) mod decide;
 pub(crate) mod engine;
+pub(crate) mod exec_log;
 pub(crate) mod leader;
 pub(crate) mod transfers;
 

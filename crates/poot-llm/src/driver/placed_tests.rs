@@ -821,6 +821,7 @@ impl<const SIDE: u8> Device for Interp<SIDE> {
             fd: std::fs::File::open("/dev/null")
                 .expect("the null device")
                 .into(),
+            offset: 0,
             bytes: buffer.data().len() as u64,
             exporter: Rc::new(Arc::clone(&buffer.memory)),
         }))
@@ -1439,6 +1440,18 @@ pub(in crate::driver) fn witness_tensor_encode() -> DriverError {
             max_len: nz(2),
         })
         .expect_err("an encode step under a tensor placement is refused")
+}
+
+/// Chained decode runs on a single device, so any multi-device placement refuses it at `prepare`.
+pub(in crate::driver) fn witness_chain_placement(placed_as: Feature) -> DriverError {
+    let (driver, _) = placed(&handle(), placement_of(placed_as)).expect("the placement opens");
+    driver
+        .prepare(&ServingShapes {
+            chain: Some(nz(2)),
+            ..serving()
+        })
+        .expect_err("a decode chain under a multi-device placement is refused")
+        .error
 }
 
 /// A draft model's layers are not the target's, so a placement that cuts or divides layers refuses it.

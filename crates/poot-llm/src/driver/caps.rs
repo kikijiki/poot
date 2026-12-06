@@ -187,6 +187,9 @@ pub struct DriverCaps {
     pub inputs: InputCaps,
     /// The token-row shapes [`Driver::prepare_encode`] admitted; `None` when none were.
     pub encode: Option<EncodeCaps>,
+    /// The longest chained decode depth prepared across every admitted row count, adapter generation
+    /// and chainable sampling head (at least two); `None` when no decode chain is prepared.
+    pub chain: Option<NonZeroUsize>,
 }
 
 impl Driver<Unprepared> {
@@ -275,6 +278,14 @@ impl Driver<Serving> {
         if let Some(width) = shapes.windows.iter().find(|width| width.get() < 2) {
             return Err(InvalidOptions::WindowBelowTwo { width: width.get() }.into());
         }
+        if let Some(depth) = shapes.chain {
+            if depth.get() > usize::from(u8::MAX) {
+                return Err(InvalidOptions::ChainTooLong.into());
+            }
+            if depth.get() >= 2 {
+                self.compose(FeatureSet::NONE.with(Feature::DecodeChain))?;
+            }
+        }
         let held = self.state.layout();
         if held != shapes.layout {
             return Err(InvalidOptions::LayoutChanged.into());
@@ -360,6 +371,9 @@ impl Driver<Serving> {
         kv: KvLayout,
         depth: NonZeroUsize,
     ) -> Result<(), DriverError> {
+        if depth.get() < 2 {
+            return Ok(());
+        }
         let decode = self.piece_key(Piece::Decode);
         let adapters = std::iter::once(None).chain(shapes.adapters.iter().copied().map(Some));
         for adapters in adapters {
@@ -378,18 +392,26 @@ impl Driver<Serving> {
                     if spec.logprobs.is_some() || spec.adjust == Adjust::Guided {
                         continue;
                     }
+                    let base = self.step_key(
+                        ModelRole::Target,
+                        kv,
+                        decode,
+                        rows,
+                        head,
+                        adapters,
+                        InputSet::EMPTY,
+                    );
+                    if self
+                        .ledger
+                        .entries
+                        .get(&base)
+                        .is_some_and(|entry| entry.host_fed)
+                    {
+                        return Err(InvalidOptions::ChainOnHostFed.into());
+                    }
                     for step in 1..depth.get() {
-                        let key = self.step_key(
-                            ModelRole::Target,
-                            kv,
-                            decode,
-                            rows,
-                            head,
-                            adapters,
-                            InputSet::EMPTY,
-                        );
                         let chain = u8::try_from(step).map_err(|_| InvalidOptions::ChainTooLong)?;
-                        if self.prepared(EntryKey { chain, ..key })?.host_fed {
+                        if self.prepared(EntryKey { chain, ..base })?.host_fed {
                             return Err(InvalidOptions::ChainOnHostFed.into());
                         }
                     }
@@ -769,6 +791,7 @@ impl<S: State> Driver<S> {
         let mut heads = HeadSet::default();
         let mut windows = Vec::new();
         let mut generations = HashSet::new();
+        let mut chainable_bases = Vec::new();
         let target_entries = self.ledger.entries.keys().filter(|key| {
             key.role == ModelRole::Target
                 && key.shape.kv == kv
@@ -790,6 +813,15 @@ impl<S: State> Driver<S> {
                 }
                 EntrySuffix::Sample(_) => {}
             }
+            if key.shape.is_decode()
+                && matches!(
+                    key.head,
+                    EntrySuffix::Sample(spec)
+                        if spec.logprobs.is_none() && spec.adjust != Adjust::Guided
+                )
+            {
+                chainable_bases.push(*key);
+            }
             if key.shape.logits == LogitRows::All {
                 let window = WindowCap {
                     rows,
@@ -803,6 +835,23 @@ impl<S: State> Driver<S> {
             }
             generations.extend(key.adapters);
         }
+        let chain = chainable_bases
+            .into_iter()
+            .map(|base| {
+                let mut depth = 1usize;
+                while let Ok(next) = u8::try_from(depth)
+                    && self.ledger.entries.contains_key(&EntryKey {
+                        chain: next,
+                        ..base
+                    })
+                {
+                    depth += 1;
+                }
+                depth
+            })
+            .min()
+            .filter(|&depth| depth >= 2)
+            .and_then(NonZeroUsize::new);
         row_counts.sort();
         widths.sort();
         heads.suffix.sort();
@@ -830,6 +879,7 @@ impl<S: State> Driver<S> {
             speculation: self.speculation.policy.caps(),
             inputs: self.input_caps(),
             encode: self.ledger.encode_shapes.map(EncodeShapes::caps),
+            chain,
         })
     }
 

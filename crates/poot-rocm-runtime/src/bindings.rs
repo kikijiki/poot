@@ -139,8 +139,12 @@ pub(crate) const HSA_ISA_INFO_NAME: u32 = 1;
 
 /// The agent's compute-unit count (`uint32_t`).
 pub(crate) const HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT: u32 = 0xA002;
+/// AMD agent attribute: 16-bit PCI BDF (`(bus << 8) | (device << 3) | function`), stored in a `uint32_t`.
+pub(crate) const HSA_AMD_AGENT_INFO_BDFID: u32 = 0xA006;
 /// AMD agent attribute: the marketing product name, a NUL-terminated string.
 pub(crate) const HSA_AMD_AGENT_INFO_PRODUCT_NAME: u32 = 0xA009;
+/// AMD agent attribute: PCIe domain (`uint32_t`), paired with [`HSA_AMD_AGENT_INFO_BDFID`].
+pub(crate) const HSA_AMD_AGENT_INFO_DOMAIN: u32 = 0xA00F;
 /// Bit-mask (`uint8_t[8]`) of agent memory properties. Test bits with `hsa_flag_isset64` using
 /// [`HSA_AMD_MEMORY_PROPERTY_AGENT_IS_APU`] as the bit index (the enum value is `1 << 0`, not a
 /// mask against the first byte).
@@ -202,6 +206,8 @@ pub(crate) type hsa_packet_header_t = u16;
 
 /// `hsa_packet_type_t::HSA_PACKET_TYPE_KERNEL_DISPATCH` (`hsa.h`).
 pub(crate) const HSA_PACKET_TYPE_KERNEL_DISPATCH: u16 = 2;
+/// `hsa_packet_type_t::HSA_PACKET_TYPE_BARRIER_AND` (`hsa.h`).
+pub(crate) const HSA_PACKET_TYPE_BARRIER_AND: u16 = 3;
 /// Bit offset of `HSA_PACKET_HEADER_BARRIER` (`hsa.h`).
 pub(crate) const HSA_PACKET_HEADER_BARRIER: u16 = 8;
 /// Bit offset of `HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE` (`hsa.h`).
@@ -276,6 +282,31 @@ pub(crate) struct hsa_kernel_dispatch_packet_t {
 const _: () = assert!(
     std::mem::size_of::<hsa_kernel_dispatch_packet_t>() == 64,
     "hsa_kernel_dispatch_packet_t must be 64 bytes (HSA_LARGE_MODEL); check the layout"
+);
+
+/// A 64-byte AQL barrier-AND packet (`hsa.h` `hsa_barrier_and_packet_t`): waits on up to five
+/// dependent signals (zero handles are satisfied at once), applies its acquire/release fences, and
+/// decrements `completion_signal`.
+#[derive(Copy, Clone, Debug)]
+#[repr(C)]
+pub(crate) struct hsa_barrier_and_packet_t {
+    /// Packet header: type (`HSA_PACKET_TYPE_BARRIER_AND`), barrier bit and fence scopes. Published last.
+    pub(crate) header: hsa_packet_header_t,
+    /// Reserved by the spec; zero.
+    pub(crate) reserved0: u16,
+    /// Reserved by the spec; zero.
+    pub(crate) reserved1: u32,
+    /// Dependent signals; handle 0 means satisfied.
+    pub(crate) dep_signal: [hsa_signal_t; 5],
+    /// Reserved by the spec; zero.
+    pub(crate) reserved2: u64,
+    /// Signal decremented when the barrier completes; handle 0 means none.
+    pub(crate) completion_signal: hsa_signal_t,
+}
+
+const _: () = assert!(
+    std::mem::size_of::<hsa_barrier_and_packet_t>() == 64,
+    "hsa_barrier_and_packet_t must be 64 bytes (AQL packet slot size)"
 );
 
 // C callback types (declared so ffi.rs's `unsafe extern "C" fn(...)` items type-check)
@@ -600,6 +631,12 @@ unsafe extern "C" {
         agent_ptr: *mut *mut c_void,
     ) -> hsa_status_t;
     pub(crate) fn hsa_amd_memory_unlock(host_ptr: *mut c_void) -> hsa_status_t;
+    pub(crate) fn hsa_amd_portable_export_dmabuf(
+        ptr: *const c_void,
+        size: usize,
+        dmabuf: *mut std::ffi::c_int,
+        offset: *mut u64,
+    ) -> hsa_status_t;
     pub(crate) fn hsa_amd_register_system_event_handler(
         callback: HsaAmdSystemEventCb,
         data: *mut c_void,

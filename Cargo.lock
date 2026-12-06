@@ -1798,7 +1798,9 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "poot-build-identity",
+ "poot-codegen",
  "poot-executor",
+ "poot-graph-plan",
  "poot-llm",
  "poot-models",
  "poot-profile",
@@ -1935,6 +1937,8 @@ dependencies = [
  "poot-weights",
  "serde_json",
  "thiserror 2.0.18",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2168,6 +2172,7 @@ dependencies = [
  "poot-test-util",
  "poot-weights",
  "poot-wgpu-device",
+ "poot-wgpu-runtime",
  "wgpu-hal",
 ]
 

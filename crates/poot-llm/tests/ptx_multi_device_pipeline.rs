@@ -900,8 +900,9 @@ fn a_link_that_cannot_deliver_is_refused_by_name_never_admitted_on_ptx() {
 /// own. Each stage must plan the split schedule (two launches, one scratch) on its own device's caps, and
 /// every step of the live lengths 1024, 5, 400, 1, 1024 must equal the CPU oracle's sum of the two layers.
 ///
-/// Mutation: in `poot-kernelgen`'s `attention_body`, skip the numerator term of split 0 in the combine; the
-/// first step goes red. Skip the `(m, l)` publication of a split with no key; the length-5 step goes red.
+/// Mutation: in `poot-kernelgen`'s `attention_combine_body`, skip the numerator term of split 0 in the combine; the
+/// first step goes red. Publish `grid.splits` instead of `active` from split 0 in `emit_merge`
+/// (`attention/clustered.rs`); the length-5 step goes red.
 /// Deliver zero bytes at the stage boundary (`peer_copy` of `bytes.min(0)`); the first step goes red.
 #[test]
 fn split_kv_decode_in_each_stage_of_a_two_device_pipeline_matches_the_oracle_on_ptx() {

@@ -219,8 +219,19 @@ impl<O: ProbeLowering> CompiledRegisters for VerdictCache<O> {
             return Ok(verdict);
         }
         let name = poot_codegen::verdict_entry_name(&self.inner.lowering(probe)?);
+        let compiler = self.compiler_name();
         // A directory that cannot be had, read or written is a slower planner, not a wrong one.
-        let kept = self.dir.open_dir(&self.compiler_name()).ok();
+        let kept = self
+            .dir
+            .open_dir(&compiler)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    compiler,
+                    %error,
+                    "register-verdict cache directory is unusable"
+                );
+            })
+            .ok();
         let verdict = match kept.as_ref().and_then(|dir| read_verdict(dir, &name)) {
             Some(verdict) => verdict,
             None => {
@@ -566,5 +577,104 @@ mod tests {
             "a corrupt verdict miss must not refresh mtime"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An unusable `<register-verdicts>/<compiler>` directory (shared `0755` or symlinked) still compiles the
+    /// probe, and logs a warning naming the directory and why `PrivateDir::open_dir` refused it; recompiling a
+    /// single refused verdict file inside a valid directory replaces the file without warning about the directory.
+    /// Mutation: drop `open_dir(..)`'s error with `.ok()` in `VerdictCache::compile`; `logged` is empty.
+    #[test]
+    fn an_unusable_verdict_directory_logs_a_warning_naming_its_reason() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let capture = |run: &dyn Fn()| -> String {
+            let log = CapturedLog::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, run);
+            String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("poot-verdict-dir-warn-test-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!(
+            "poot-verdict-dir-outside-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+
+        // 1. Shared (`0755`) compiler verdict directory: warns with path and mode, still compiles.
+        let cache = VerdictCache::new(counting(0), held(&dir));
+        let compiler_name = cache.compiler_name();
+        let compiler_dir = dir.join(&compiler_name);
+        std::fs::create_dir(&compiler_dir).unwrap();
+        std::fs::set_permissions(&compiler_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shared_log = capture(&|| {
+            assert!(!cache.compile(&probe("shared")).unwrap().spills());
+        });
+        assert!(
+            shared_log.contains(&compiler_dir.display().to_string())
+                && shared_log.contains("mode 0755, not 0700"),
+            "shared verdict dir warning must name the directory and mode refusal, got: {shared_log:?}"
+        );
+
+        // 2. Symlinked compiler verdict directory: warns with path and not-a-real-directory reason, still compiles.
+        std::fs::remove_dir(&compiler_dir).unwrap();
+        PrivateDir::open(&outside).unwrap();
+        symlink(&outside, &compiler_dir).unwrap();
+
+        let symlink_cache = VerdictCache::new(counting(16), held(&dir));
+        let symlink_log = capture(&|| {
+            assert!(symlink_cache.compile(&probe("symlinked")).unwrap().spills());
+        });
+        assert!(
+            symlink_log.contains(&compiler_dir.display().to_string())
+                && symlink_log.contains("not a real directory"),
+            "symlinked verdict dir warning must name the directory and symlink refusal, got: {symlink_log:?}"
+        );
+
+        // 3. Valid `0700` compiler directory with one group-writable verdict file: replaced without a directory warn.
+        std::fs::remove_file(&compiler_dir).unwrap();
+        let clean = VerdictCache::new(counting(0), held(&dir));
+        assert!(!clean.compile(&probe("file_only")).unwrap().spills());
+        let [verdict_file]: [std::path::PathBuf; 1] = std::fs::read_dir(&compiler_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        std::fs::set_permissions(&verdict_file, std::fs::Permissions::from_mode(0o620)).unwrap();
+
+        let recompile = VerdictCache::new(counting(16), held(&dir));
+        let file_log = capture(&|| {
+            assert!(recompile.compile(&probe("file_only")).unwrap().spills());
+        });
+        assert!(
+            file_log.is_empty(),
+            "a single refused verdict file is replaced without a directory warning, got: {file_log:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

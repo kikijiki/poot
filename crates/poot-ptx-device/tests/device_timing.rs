@@ -239,7 +239,7 @@ fn assert_a_deep_launch_queue_states_no_wait_only_below_the_bound(
     eprintln!(
         "ptx deep queue: {commands} commands a replay, bound {QUEUED_COMMAND_BOUND}: {timing}"
     );
-    // The refusal's own text says whether it shows a wait or is inconclusive: the row adds no reading of it.
+    // The refusal's own text states what broke and what could explain it: the row adds no reading of it.
     if let Err(refusal) = timing.check() {
         panic!("{refusal}");
     }
@@ -261,7 +261,8 @@ fn assert_a_deep_launch_queue_states_no_wait_only_below_the_bound(
 /// command.
 ///
 /// Mutation: in `CommandStream::blocked_time`, compare with `u64::MAX`; the device states a total for every
-/// replay, as it did before the bound, and the row fails with "they are paced by the device".
+/// replay, as it did before the bound, and the row fails with "either replays waited for the device or the
+/// host stalled".
 #[test]
 fn ptx_replays_state_no_wait_only_below_the_queue_bound() {
     let Some(mut device) = open_or_skip(DeviceBackend::Ptx, PtxDevice::new()) else {
@@ -287,7 +288,7 @@ fn timed_ptx_replays_state_no_wait_only_below_the_queue_bound() {
 /// [`assert_a_deep_launch_queue_states_no_wait_only_below_the_bound`] for a recording of many commands, copies
 /// among them: each dispatch and each commit is one. Mutations: as the untimed row's; or have `graph_commands`
 /// return 1, and the device states a total for 512 replays of sixteen commands each, past the driver's depth, so
-/// the row fails with "they are paced by the device".
+/// the row fails with "either replays waited for the device or the host stalled".
 #[test]
 fn ptx_replays_of_many_commands_state_no_wait_only_below_the_queue_bound() {
     let Some(mut device) = open_or_skip(DeviceBackend::Ptx, PtxDevice::new()) else {

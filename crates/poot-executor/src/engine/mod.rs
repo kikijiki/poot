@@ -389,6 +389,8 @@ impl<D: Device> Executor for Engine<D> {
             output_read_bytes: counters.output_read_bytes,
             waits: counters.waits,
             kernels_resolved: self.kernels.resolved(),
+            artifact_builds: self.kernels.artifact_builds(),
+            artifact_cache_enabled: self.kernels.artifact_cache_enabled(),
             timing: self.timer.snapshot().clone(),
         }
     }

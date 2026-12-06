@@ -256,6 +256,129 @@ fn open_split_places_the_named_devices_at_their_ranks() {
     );
 }
 
+/// POOT-1690 (R2): raw Vulkan and wgpu opened via `open_split` on one unified-memory iGPU report the exact
+/// same queried [`poot_target::PciAddress`], cap their combined [`poot_llm::driver::capacity::Budget::together`]
+/// to that single GPU's pool rather than summing two `VK_EXT_memory_budget` heaps or growing to `MemAvailable`,
+/// and `plan_residency` refuses separate homes that fit each API's budget and `MemTotal` individually when their
+/// sum exceeds the shared GPU pool (`SharedDeviceCapacityExceeded`).
+///
+/// Mutation: leave `pci_address` as `Queried::Unknown` in `VulkanContext::memory_topology` or
+/// `WgpuContext::memory_topology`, or omit `on_pci` in `admit_homes`; `plan_residency` admits both separate
+/// homes past the single GPU's heap budget and this row goes red.
+#[test]
+fn open_split_bounds_two_apis_on_one_igpu_to_one_shared_pool() {
+    use poot_graph_ir::{Builder, ElementwiseBinOp, Outputs, Scalar, StateRole, TensorType};
+    use poot_graph_plan::multi_device::{
+        AccountingError, DeviceId, ResidencyPlanError, plan_residency,
+    };
+    use poot_graph_plan::{CompileLimits, CompileOptions};
+    use poot_llm::driver::capacity::{Budget, Observation, SUPPORT_RESERVE_BYTES};
+    use poot_target::Queried;
+    use poot_target::dram_channels::DramChannels;
+
+    let Some(probe) = open_or_skip(DeviceBackend::Vulkan, open_executor(BackendChoice::Vulkan))
+    else {
+        return;
+    };
+    let adapter = probe
+        .device_identity()
+        .map(|id| id.adapter)
+        .unwrap_or_default();
+    if DramChannels::of_device_name(&adapter).is_none() {
+        eprintln!("POOT-SKIP: {adapter} is not a known unified-memory iGPU");
+        return;
+    }
+    drop(probe);
+    if open_or_skip(DeviceBackend::Wgpu, open_executor(BackendChoice::Wgpu)).is_none() {
+        return;
+    }
+
+    let (group, _) = open_split(&WidthSplit {
+        wide: BackendChoice::Vulkan,
+        wide_step_widths: StepWidths::NONE,
+        wide_blob_cache: None,
+        narrow: BackendChoice::Wgpu,
+        wide_from: NonZeroUsize::new(2).unwrap(),
+    })
+    .expect("both Vulkan and wgpu opened above");
+    let targets = group.target_set();
+    let (d0, d1) = (DeviceId(0), DeviceId(1));
+    let (top0, top1) = (
+        targets.topology(d0).expect("rank 0 topology"),
+        targets.topology(d1).expect("rank 1 topology"),
+    );
+    let Queried::Known(pci) = top0.pci_address else {
+        panic!("raw Vulkan reports its PCI bus info: {top0:?}");
+    };
+    assert_eq!(
+        top1.pci_address,
+        Queried::Known(pci),
+        "raw Vulkan and wgpu on one iGPU report the same PCI address"
+    );
+
+    let obs = Observation::of(&*group);
+    let budget = Budget::observed(&obs, SUPPORT_RESERVE_BYTES);
+    let (b0, b1) = (
+        targets.devices()[0].1.memory_budget_bytes().unwrap(),
+        targets.devices()[1].1.memory_budget_bytes().unwrap(),
+    );
+    let usable = b0.max(b1);
+    let together = budget.together(&[d0, d1]).expect("known live budgets");
+    assert!(
+        together <= usable.saturating_sub(2 * SUPPORT_RESERVE_BYTES),
+        "together ({together}) must be bounded by the single GPU pool ({usable}) less two reserves"
+    );
+
+    const CHUNK_BYTES: u64 = 256 << 20;
+    const CHUNK_ELEMS: usize = (CHUNK_BYTES / 4) as usize;
+    let host_total = top0.host_memory_bytes.known().expect("Linux MemTotal");
+    let chunks_per_device = (usable / 2 / CHUNK_BYTES) + 1;
+    let per_device = chunks_per_device * CHUNK_BYTES;
+    if per_device > b0.min(b1) || 2 * per_device > host_total {
+        eprintln!(
+            "POOT-SKIP: pool geometry ({b0}, {b1}, host {host_total}) leaves no window between GPU pool and MemTotal"
+        );
+        return;
+    }
+
+    let b = Builder::for_tests();
+    let tok = b.constant("x", TensorType::f32(vec![1, 4])).unwrap();
+    let out = b
+        .binary_scalar(ElementwiseBinOp::Add, tok, Scalar::F32(1.0))
+        .unwrap();
+    let mut pairs = Vec::with_capacity(chunks_per_device as usize);
+    for idx in 0..chunks_per_device {
+        let name = format!("state.{idx}");
+        let s = b
+            .state_input(
+                &name,
+                TensorType::f32(vec![1, CHUNK_ELEMS]),
+                StateRole::Recurrent,
+            )
+            .unwrap();
+        pairs.push((s, s));
+    }
+    let graph = b.finish(Outputs::new(out).with_state(&pairs)).unwrap();
+    let err = plan_residency(
+        &graph,
+        &targets,
+        &[d0, d1],
+        &CompileOptions::new(CompileLimits::STANDARD),
+    )
+    .expect_err("separate homes on one PCI iGPU exceed its shared pool");
+    assert!(
+        matches!(
+            err,
+            ResidencyPlanError::Capacity(AccountingError::SharedDeviceCapacityExceeded {
+                pci: refused_pci,
+                required,
+                usable: refused_usable,
+            }) if refused_pci == pci && required == 2 * per_device && refused_usable == usable
+        ),
+        "expected SharedDeviceCapacityExceeded on {pci}, got {err:?}"
+    );
+}
+
 /// The prompt in chunks of 5 (two prefill entries and a decode entry share one executable) generates
 /// the same tokens as the whole prompt at once.
 #[test]

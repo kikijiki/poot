@@ -483,8 +483,8 @@ def run_cell(model, scen, fw, fw_cfg, runners, models_dir, suite, interval_ms, o
     row = {**base, "status": "ok", "timing_claim": timing_claim(fw, scen)}
     # Timing fields come from the runner; copy only the schema-known keys for this scenario.
     timing_fields = [*BUILD_IDENTITY_FIELDS, *MEASUREMENT_IDENTITY_FIELDS, "framework_version", "family",
-                     "engine", "profiled", "prefill_chunk", "kv_dtype", "driver", "backend", "self_reported_vram_bytes",
-                     "preparation", "memory_classes"]
+                     "engine", "profiled", "prefill_chunk", "kv_dtype", "kv_capacity", "token_fixture",
+                     "driver", "backend", "self_reported_vram_bytes", "preparation", "memory_classes"]
     if not curve and not served:
         timing_fields += [
             "prompt_tokens", "gen_tokens", "ttft_ms", "tpot_ms", "e2e_ms",
@@ -522,6 +522,8 @@ def run_cell(model, scen, fw, fw_cfg, runners, models_dir, suite, interval_ms, o
 
 
 _OBSERVER_RESULT_FIELDS = (
+    "mem_available_before_bytes",
+    "mem_available_after_bytes",
     "peak_vram_bytes",
     "vram_baseline_bytes",
     "peak_gtt_bytes",
@@ -733,11 +735,13 @@ def run_quiet_cell(run_once, quiet_wait_s, gate=None, lock_paths=()):
                                        "start": {k: v for k, v in reading.items() if k.endswith("_c")}}
                         break
                     continue
-            with host_load.LoadMeter() as meter, (gate.meter() if gate is not None and gate.available()
-                                                  else contextlib.nullcontext()) as thermal_meter:
+            observed_locks = tuple(lock_paths) or device_locks.ORDER
+            with host_load.LoadMeter(lock_paths=observed_locks) as meter, (
+                gate.meter() if gate is not None and gate.available() else contextlib.nullcontext()
+            ) as thermal_meter:
                 row = run_once()
-        load = meter.result()
-        thermal_row = thermal_meter.result(waited) if thermal_meter is not None else None
+            load = meter.result()
+            thermal_row = thermal_meter.result(waited) if thermal_meter is not None else None
         if row.get("status") != "ok":
             break
         uncovered = short_pass.uncovered_in_row(row)
@@ -750,6 +754,9 @@ def run_quiet_cell(run_once, quiet_wait_s, gate=None, lock_paths=()):
                              f"{host_load.FOREIGN_SHARE_LIMIT:.0%}, or a short pass without evidence): {discarded}"}
             break
     row["host_load"] = {**load, "discarded": len(discarded)}
+    locks_record = dict(row["host_load"].get("device_locks") or {})
+    locks_record["held_by_harness"] = list(lock_paths)
+    row["host_load"]["device_locks"] = locks_record
     if discarded:
         row["host_load"]["discarded_loads"] = discarded
     if gate is not None:

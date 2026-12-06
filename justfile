@@ -85,9 +85,13 @@ test: test-model-free
 
 # the model-free gate: source layout, argument allows, dead-pub and unused-dependency checks, docs-path references, the inventory and lane self-tests, device-probe
 # self-test, then every model-free test and doctest
-test-model-free: gate-check source-layout argument-allows dead-pub machete docs-paths receipts-guard home-paths-guard variant-coverage mutation-sample-report diagrams-check dashboard-check aie-link-driver npu-build vpu-build crates-stale-names merge-lost-lines-check cargo-freshness wgpu-hal-patch crates-standalone test-model-free-inventory test-lane-coverage test-bench-runner test-bench-harness
+test-model-free: gate-check source-layout argument-allows dead-pub machete docs-paths receipts-guard home-paths-guard variant-coverage mutation-sample-report diagrams-check dashboard-check aie-link-driver npu-build vpu-build crates-stale-names merge-lost-lines-check cargo-freshness wgpu-hal-patch crates-standalone test-ptx-pod-lane test-model-free-inventory test-lane-coverage test-bench-runner test-bench-harness
     scripts/with-required-backend.sh --self-test
     scripts/test-model-free.sh run
+
+# Hermetic stubbed test of scripts/ptx-pod-lane, scripts/ptx-pod-lane-remote.sh, and scripts/calibrate-launch (POOT-1674).
+test-ptx-pod-lane:
+    scripts/test-ptx-pod-lane.sh
 
 # The bench runner's host tests, which the model-free lane cannot carry (a binary with no library target, which the
 # lane's `--lib` selection rejects). They are rows of the model-free inventory like any

@@ -14,7 +14,9 @@ pub mod exchange;
 pub mod residency;
 pub mod topology;
 
-pub use accounting::{AccountingError, AdmittedDevice, ByteCategories, admit_capacity};
+pub use accounting::{
+    AccountingError, AdmittedDevice, ByteCategories, CapacityUnknown, admit_capacity,
+};
 pub use exchange::{
     ReaderOrdering, Route, RouteCost, SharedCost, StateExchange, UnknownCost, state_exchange,
 };

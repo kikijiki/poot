@@ -79,14 +79,13 @@ impl WgpuContext {
         self.effective_max_buffer_size
     }
 
-    /// The memory topology of the adapter this context opened (POOT-1273): its domain, read from the adapter's
-    /// memory heaps and device type, on a host of this machine's memory; an import of dma-bufs where the device
-    /// can take one and hand it to and from the other drivers of the memory; and the costs timed as it opened.
-    /// It exports nothing.
+    /// The memory topology of the adapter this context opened (POOT-1273, POOT-1690): its domain and PCI
+    /// location, read once from the adapter as it opened, on a host of this machine's memory; an import of
+    /// dma-bufs where the device can take one and hand it to and from the other drivers of the memory; and the
+    /// costs timed as it opened. It exports nothing.
     pub fn memory_topology(&self) -> poot_target::MemoryTopology {
-        let mut topology = poot_runtime_common::host_memory::memory_topology(
-            adapter_memory_domain(&self._adapter),
-        );
+        let mut topology = poot_runtime_common::host_memory::memory_topology(self.memory_domain)
+            .at_pci(self.pci_address);
         if self.imports_dma_buf {
             topology.share.import = &[poot_target::ShareMechanism::DmaBuf];
         }
@@ -313,6 +312,8 @@ impl WgpuContext {
                 driver_message,
             });
         });
+        let memory_domain = adapter_memory_domain(&adapter);
+        let pci_address = adapter_pci_address(&adapter);
         let imports_dma_buf = external::imports_dma_buf(&device);
         // Timed over the queue directly, so no counter of the context moves.
         let links = external::calibrate(&device, &queue, imports_dma_buf)?;
@@ -359,6 +360,8 @@ impl WgpuContext {
             blocked: Cell::new(std::time::Duration::ZERO),
             pending_faults: RefCell::new(Vec::new()),
             imports_dma_buf,
+            memory_domain,
+            pci_address,
             links,
             ahead: RefCell::new(Vec::new()),
             transferred: RefCell::new(Vec::new()),
@@ -565,6 +568,23 @@ fn probe_amd_shader_core(
             hal.shared_instance().raw_instance(),
             hal.raw_physical_device(),
         )
+    }
+}
+
+/// The adapter's PCI location through [`poot_runtime_common::vulkan_probe::pci_address`];
+/// [`poot_target::Queried::Unknown`] off Vulkan or where the driver exposes no PCI bus info.
+fn adapter_pci_address(adapter: &wgpu::Adapter) -> poot_target::Queried<poot_target::PciAddress> {
+    // SAFETY: `as_hal` yields the live wgpu-hal Vulkan adapter for the guard's lifetime, so its
+    // instance and physical device are valid for the call.
+    unsafe {
+        adapter
+            .as_hal::<wgpu_hal::vulkan::Api>()
+            .map_or(poot_target::Queried::Unknown, |hal| {
+                poot_runtime_common::vulkan_probe::pci_address(
+                    hal.shared_instance().raw_instance(),
+                    hal.raw_physical_device(),
+                )
+            })
     }
 }
 

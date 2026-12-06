@@ -36,6 +36,45 @@ pub(crate) fn qwen2() -> (Arc<ModelHandle>, poot_models::registry::Fixture) {
     (handle, fixture)
 }
 
+/// The registered qwen2 fixture with its output head tied to `model.embed_tokens.weight` (no separate
+/// `lm_head.weight`), so its decode program runs on the device alone and supports chained decode.
+pub(crate) fn tied_qwen2() -> (Arc<ModelHandle>, poot_models::registry::Fixture) {
+    let registry = Registry::builtin().expect("shipped families register disjoint keys");
+    let entry = registry
+        .entries()
+        .iter()
+        .find(|entry| entry.family.as_str() == "qwen2")
+        .expect("the qwen2 family is registered");
+    let fixture = poot_models::test_support::family_fixtures::base(entry.family);
+    let mut config = fixture.config.clone();
+    config["tie_word_embeddings"] = serde_json::json!(true);
+    let mut store = poot_quant::weights::WeightStore::builder();
+    for (key, value) in fixture.store.iter() {
+        if key.as_str() != "lm_head.weight" {
+            store
+                .insert(key.as_str(), value.clone())
+                .expect("unique key");
+        }
+    }
+    let tied_store = store.build();
+    let vocab: String = (0..48)
+        .map(|i| format!("\"w{i}\":{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let tokenizer = format!(
+        r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{{"type":"WhitespaceSplit"}},"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{{vocab}}},"unk_token":"w0"}}}}"#
+    );
+    let dir =
+        std::env::temp_dir().join(format!("poot_serve_tied_qwen2_{}", unique_fixture_suffix()));
+    std::fs::create_dir_all(&dir).expect("create the checkpoint directory");
+    std::fs::write(dir.join("config.json"), config.to_string()).expect("write config");
+    std::fs::write(dir.join("tokenizer.json"), tokenizer).expect("write tokenizer");
+    poot_quant::test_support::safetensors::write(&dir.join("model.safetensors"), &tied_store);
+    let handle = load_handle(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    (handle, fixture)
+}
+
 /// `n` values of a seeded stream in `[-0.5, 0.5)`.
 pub(crate) fn fill(n: usize, seed: u64) -> Vec<f32> {
     let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;

@@ -293,7 +293,8 @@ def run_decode_curve(args):
         backend = reported_backend(tg_rows)
         curve.append({"isl": isl, "prompt_tokens": isl, "iters": curve_iterations(isl, osl, pp, gp, args.warmup)})
     print(json.dumps({"framework": "llamacpp", **({"backend": backend} if backend else {}), "framework_version": version,
-                      "precision": args.precision, "mode": "decode-curve", "osl": osl, "caveats": caveats, "curve": curve,
+                      "precision": args.precision, "mode": "decode-curve", "osl": osl,
+                      "itl_distribution": "not-measured", "caveats": caveats, "curve": curve,
                       **({"memory_classes": memory_classes} if memory_classes else {})}))
 
 

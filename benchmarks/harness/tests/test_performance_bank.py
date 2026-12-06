@@ -119,18 +119,150 @@ class CheckedInBankTests(unittest.TestCase):
     def test_a_verified_receipt_compares_with_a_later_candidate_of_the_same_identity(self):
         pairs = verified_pairs()
         self.assertTrue(pairs, "this card records hardware baselines for the runnable cases")
-        case, backend = pairs[0]
+        device_pair = next(
+            (
+                (case, backend)
+                for case, backend in pairs
+                if "device" in bank.load_json(committed_bank() / "receipts" / backend / f"{case}.json").get("cells", {})
+            ),
+            None,
+        )
+        self.assertIsNotNone(device_pair, "committed bank must hold device-timed verified receipts")
+        case, backend = device_pair
         receipt = bank.load_json(committed_bank() / "receipts" / backend / f"{case}.json")
-        spec = {"cells": {"kernel": [bank.KERNEL_METRIC]}}
-        samples = [r["metrics"][bank.KERNEL_METRIC] for r in receipt["cells"]["kernel"]["repeats"]]
+        samples = [r["metrics"][bank.DEVICE_METRIC] for r in receipt["cells"]["device"]["repeats"]]
         shift = 20 * sorted(samples)[len(samples) // 2]
-        slower = {**receipt, "cells": {"kernel": {"repeats": [
-            {"status": "ok", "metrics": {bank.KERNEL_METRIC: sample + shift}} for sample in samples
-        ]}}}
-        report = pr.compare_receipts(receipt, slower, spec, pr.POLICY)
-        # Same identity: the pair compares. A slowdown of twenty medians clears even a noisy shared-GPU baseline's band.
+        slower = {
+            **receipt,
+            "cells": {
+                **receipt["cells"],
+                "device": {
+                    "repeats": [
+                        {"status": "ok", "metrics": {bank.DEVICE_METRIC: sample + shift}} for sample in samples
+                    ]
+                },
+            },
+        }
+        report = bank.compare_kernel_receipts(receipt, slower, pr.POLICY)
+        # Same identity: the pair compares on device_us. A slowdown of twenty medians clears even a noisy baseline's band.
         self.assertEqual(report["identity_mismatches"], [])
+        self.assertEqual(report["entries"][0]["metric"], bank.DEVICE_METRIC)
         self.assertEqual(report["entries"][0]["verdict"], pr.REGRESSION)
+
+    def test_packed_decode_gemv_states_unmeasured_not_request_level_coverage(self):
+        # R2-C6-011: packed-decode-gemv is unmeasured; it must never claim f32 wgpu request-level receipts cover it.
+        data = bank.load_json(bank.BANK_ROOT / "cases.json")
+        packed = next(c for c in data["cases"] if c["id"] == "packed-decode-gemv")
+        reason = packed.get("planned_reason", "").lower()
+        self.assertIn("unmeasured", reason)
+        self.assertNotIn("request-level", reason)
+
+
+class KernelComparatorTests(BankRoot):
+    """POOT-1261 SC-002: bank kernel claims are judged on device time (`cells.device` / `device_us`), never wall time."""
+
+    def device_receipt(self, wall_samples, device_samples=None):
+        case, backend = ("dense-decode-gemv", "wgpu")
+        base = bank.load_json(self.root / self.entry(case, backend)["receipt"])
+        cells = {
+            "kernel": {"repeats": [{"slot": i, "status": "ok", "metrics": {bank.KERNEL_METRIC: v}}
+                                   for i, v in enumerate(wall_samples)]},
+        }
+        if device_samples is not None:
+            cells["device"] = {"repeats": [{"slot": i, "status": "ok", "metrics": {bank.DEVICE_METRIC: v}}
+                                           for i, v in enumerate(device_samples)]}
+        return {**base, "cells": cells}
+
+    def test_a_bank_kernel_claim_without_device_time_fails_the_comparator(self):
+        """SC-002: a bank kernel claim without device time fails the comparator. Mutation: accept wall time; red."""
+        wall = [100.0, 100.5, 101.0, 101.5, 102.0, 100.8, 101.2, 100.6, 101.4]
+        device = [40.0, 40.2, 40.4, 40.6, 40.8, 40.3, 40.5, 40.1, 40.7]
+        wall_only = self.device_receipt(wall, device_samples=None)
+        with_device = self.device_receipt(wall, device_samples=device)
+
+        for label, a, b in (
+            ("candidate wall-only", with_device, wall_only),
+            ("baseline wall-only", wall_only, with_device),
+            ("both wall-only", wall_only, wall_only),
+        ):
+            with self.subTest(case=label):
+                report = bank.compare_kernel_receipts(a, b)
+                self.assertFalse(report["passed"], report)
+                self.assertEqual(report["verdict"], pr.INVALID)
+                self.assertIn(report["verdict"], pr.FAILING_VERDICTS)
+                self.assertIn("device time", report["entries"][0]["note"])
+
+    def test_the_kernel_comparator_judges_device_time_not_wall_time(self):
+        wall = [100.0, 100.5, 101.0, 101.5, 102.0, 100.8, 101.2, 100.6, 101.4]
+        device = [40.0, 40.2, 40.4, 40.6, 40.8, 40.3, 40.5, 40.1, 40.7]
+        base = self.device_receipt(wall, device)
+
+        # Wall time is identical, device time doubled -> REGRESSION.
+        slower_device = self.device_receipt(wall, [v * 2.0 for v in device])
+        reg = bank.compare_kernel_receipts(base, slower_device)
+        self.assertFalse(reg["passed"])
+        self.assertEqual(reg["verdict"], pr.REGRESSION)
+
+        # Wall time doubled (host overhead), device time unchanged -> WITHIN_NOISE (passes).
+        slower_wall_only = self.device_receipt([v * 2.0 for v in wall], device)
+        ok = bank.compare_kernel_receipts(base, slower_wall_only)
+        self.assertTrue(ok["passed"], ok)
+        self.assertEqual(ok["verdict"], pr.WITHIN_NOISE)
+
+    def test_compare_cli_rejects_wall_only_and_accepts_device_timed(self):
+        wall = [100.0, 100.5, 101.0, 101.5, 102.0, 100.8, 101.2, 100.6, 101.4]
+        device = [40.0, 40.2, 40.4, 40.6, 40.8, 40.3, 40.5, 40.1, 40.7]
+        a_path = self.root / "cmp_a.json"
+        b_path = self.root / "cmp_b.json"
+        w_path = self.root / "cmp_w.json"
+        a_path.write_text(json.dumps(self.device_receipt(wall, device)))
+        b_path.write_text(json.dumps(self.device_receipt(wall, device)))
+        w_path.write_text(json.dumps(self.device_receipt(wall, None)))
+
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc_ok = bank.main(["--compare", str(a_path), str(b_path)])
+        self.assertEqual(rc_ok, 0, buf.getvalue())
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc_fail = bank.main(["--compare", str(a_path), str(w_path)])
+        self.assertEqual(rc_fail, 1, buf.getvalue())
+        self.assertEqual(json.loads(buf.getvalue())["verdict"], pr.INVALID)
+
+    def test_cells_none_and_malformed_or_empty_device_cells_fail_as_invalid(self):
+        wall = [100.0, 100.5, 101.0, 101.5, 102.0, 100.8, 101.2, 100.6, 101.4]
+        device = [40.0, 40.2, 40.4, 40.6, 40.8, 40.3, 40.5, 40.1, 40.7]
+        good = self.device_receipt(wall, device)
+        bad_variants = (
+            ("cells is None", {**good, "cells": None}),
+            ("device cell is not a dict", {**good, "cells": {**good["cells"], "device": "not-a-dict"}}),
+            ("device cell is empty dict", {**good, "cells": {**good["cells"], "device": {}}}),
+            ("device cell has empty repeats", {**good, "cells": {**good["cells"], "device": {"repeats": []}}}),
+            (
+                "device cell has only step_us",
+                {**good, "cells": {**good["cells"], "device": {"repeats": [
+                    {"slot": 0, "status": "ok", "metrics": {bank.KERNEL_METRIC: 100.0}}
+                ]}}},
+            ),
+            (
+                "device cell has only non-finite device_us",
+                {**good, "cells": {**good["cells"], "device": {"repeats": [
+                    {"slot": 0, "status": "ok", "metrics": {bank.DEVICE_METRIC: float("nan")}}
+                ]}}},
+            ),
+        )
+        for label, bad in bad_variants:
+            for side, a, b in (("baseline", bad, good), ("candidate", good, bad)):
+                with self.subTest(case=label, side=side):
+                    report = bank.compare_kernel_receipts(a, b)
+                    self.assertFalse(report["passed"], report)
+                    self.assertEqual(report["verdict"], pr.INVALID)
+                    self.assertIn(report["verdict"], pr.FAILING_VERDICTS)
+                    self.assertIn("device time", report["entries"][0]["note"])
 
 
 class DefinitionIdentityTests(BankRoot):

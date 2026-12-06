@@ -439,10 +439,14 @@ order), `--cloud` (COMMUNITY/SECURE/ALL), `--image`, `--ssh-key`, `--repeats`, `
 - `--skip-repeats 1,2` is a `bench.py run` flag, not an orchestrator one: the orchestrator passes it so a
   replacement pod runs only the repeats whose sets are not yet local.
 
-The `exec` subcommand submits an exec job to the pool scheduler: the scheduler leases an `IDLE` pod of the matching GPU
-class (or creates one if none exists), uploads `--bin` (patchelf'd to the stock glibc loader) and repeatable
-`--upload local:remote` files in the background using the `/workspace/cache/<sha256>` cache, runs optional `--setup` and
-required `--cmd`, fetches captured output logs on completion, and returns the pod to `IDLE` for its 15-minute idle TTL. Useful flags:
+The `exec` subcommand submits an exec job to the pool scheduler: the scheduler leases an `IDLE` pod matching the full
+requested pod shape (`image`, `gpu_types`, `gpu_count`, `clouds`, `container_disk_gb`, `min_cuda`, `data_centers`,
+`env`, and known `cost_per_hr` within `--max-price-per-hour`; an `IDLE` pod whose class shape changed is terminated
+instead of leased, and an explicit `--gpu-class` refuses overwriting an active class with a different shape), uploads
+`--bin` (patchelf'd to the stock glibc loader) and repeatable `--upload local:remote` files in the background using the
+`/workspace/cache/<sha256>` cache, runs optional `--setup` and required `--cmd`, streams captured output logs while
+running and drains any remaining bytes on completion or `--max-cmd` timeout, and returns the pod to `IDLE` for its
+15-minute idle TTL. Useful flags:
 `--gpu-class <id>`, `--gpu-count N`, `--gpu-types`, `--cloud`, `--image`, `--min-cuda-version`, `--max-cmd <dur>`,
 `--env KEY=VAL` (repeatable create-time container env; `exec` defaults `NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics`).
 `hold --for <dur>` acquires an interactive lease and prints the pod's SSH command and lease token; `release <token>`
@@ -470,7 +474,7 @@ one read of the pod) is the backstop when the catalog is unreachable or omits th
 deleted (the delete is retried with 2, 4, 8 s backoff, and a refused delete never aborts the run: it is logged
 loudly, retried later and left for `reap`). A pod whose price RunPod never reports is deleted at once and latches a
 `price` halt. A pool pod is leased only
-when its recorded price is within the job's cap. The `--cloud all` order is fixed (COMMUNITY, then SECURE), not computed per GPU type. When a whole pass finds no capacity it waits 20 s, then 1.5x longer after every pass
+when its full create shape matches the class and its recorded price is known and within the job's cap. The `--cloud all` order is fixed (COMMUNITY, then SECURE), not computed per GPU type. When a whole pass finds no capacity it waits 20 s, then 1.5x longer after every pass
 up to 5 minutes, with up to 10% jitter, and tries again; the run's status reads
 `provisioning (waiting for capacity, pass k)`. A refusal counts as waitable when it is RunPod's no-capacity 400 ("no instances available with the requested
 specifications"), an HTTP 403 (`CandidateDenied`, which skips that `(gpu, cloud)` pair for 24 h in `denied_candidates`

@@ -281,12 +281,13 @@ impl Db {
                                 image,
                                 iso_from_secs(sent_at),
                                 iso_from_secs(at),
-                                class_id,
+                                &class_id,
                                 deadline_at,
                                 max_age_at,
                                 boot_deadline_at,
                             ],
                         )?;
+                        self.ensure_pod_shape_recorded(pod_id, &class_id, at)?;
                     }
                     Ok(())
                 }

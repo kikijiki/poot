@@ -3,6 +3,7 @@
 //! model or a device.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 
 use poot_executor::ExecError;
 use poot_llm::TokenLogprob;
@@ -129,6 +130,8 @@ pub(crate) struct RecordingEngine {
     pub(crate) admin_error: Option<AdminError>,
     /// Runs inside every `Admin` call.
     pub(crate) on_admin: Box<dyn FnMut() + Send>,
+    /// Maximum chained decode depth this fake accepts; `None` runs one token a step.
+    pub(crate) max_chain: Option<NonZeroUsize>,
     /// The executor timing the engine reports; `None` is an engine with no executor.
     pub(crate) timing: Option<poot_profile::TimingSnapshot>,
     open: HashMap<u64, Open>,
@@ -159,6 +162,7 @@ impl RecordingEngine {
             adapters: Vec::new(),
             admin_error: None,
             on_admin: Box::new(|| {}),
+            max_chain: None,
             timing: None,
             open: HashMap::new(),
             registered: Vec::new(),
@@ -234,6 +238,10 @@ impl ServeEngine for RecordingEngine {
 
     fn widest_piece(&self) -> usize {
         self.widest
+    }
+
+    fn max_chain(&self) -> Option<NonZeroUsize> {
+        self.max_chain
     }
 
     fn eos(&self) -> &BTreeSet<u32> {
@@ -324,18 +332,28 @@ impl ServeEngine for RecordingEngine {
         for row in rows.iter_mut() {
             (self.probe)(row.seq.0, row.sampler);
             let state = self.open.get_mut(&row.seq.0).expect("an open sequence");
-            let (consumed, picks) = match row.work {
+            let (consumed, tokens) = match row.work {
                 Work::Prefill { upto } => {
                     let consumed = (upto - state.done).min(self.widest);
                     state.done += consumed;
-                    (consumed, state.done == state.prompt.len())
+                    let tokens = if state.done == state.prompt.len() {
+                        (self.picks)(row.seq.0, state.committed)
+                    } else {
+                        Vec::new()
+                    };
+                    (consumed, tokens)
                 }
-                Work::Decode => (0, true),
-            };
-            let tokens = if picks {
-                (self.picks)(row.seq.0, state.committed)
-            } else {
-                Vec::new()
+                Work::Decode => (0, (self.picks)(row.seq.0, state.committed)),
+                Work::Chain { steps } => {
+                    let mut tokens = Vec::with_capacity(steps.get());
+                    for offset in 0..steps.get() {
+                        let picked = (self.picks)(row.seq.0, state.committed + offset);
+                        if let Some(&token) = picked.first() {
+                            tokens.push(token);
+                        }
+                    }
+                    (0, tokens)
+                }
             };
             state.pending = tokens.len();
             // A sampler that records logprobs gets one record per pick: the pick, then token 3.
@@ -493,6 +511,7 @@ impl ReplyStream {
 pub(crate) struct JobSpec {
     pub(crate) prompt: String,
     pub(crate) max_new: usize,
+    pub(crate) sampler: Sampler,
     pub(crate) stop: Vec<String>,
     pub(crate) ignore_eos: bool,
     pub(crate) stream: bool,
@@ -519,6 +538,7 @@ impl JobSpec {
         Self {
             prompt: prompt.to_string(),
             max_new,
+            sampler: Sampler::greedy(),
             stop: Vec::new(),
             ignore_eos: false,
             stream: false,
@@ -530,6 +550,11 @@ impl JobSpec {
     /// A multimodal prompt: one embedding row stands in for the first token.
     pub(crate) fn with_embeds(mut self) -> Self {
         self.embeds = true;
+        self
+    }
+
+    pub(crate) fn with_sampler(mut self, sampler: Sampler) -> Self {
+        self.sampler = sampler;
         self
     }
 
@@ -570,7 +595,7 @@ impl JobSpec {
         let job = Job {
             prompt,
             max_new: self.max_new,
-            sampler: Sampler::greedy(),
+            sampler: self.sampler,
             stop: self.stop,
             ignore_eos: self.ignore_eos,
             stream: self.stream,

@@ -11,10 +11,10 @@
 //! `compile`'s own passes up to the stored KV extent, on that device's target, because whether a cache can
 //! store one position more depends on the equations the passes leave reading it (POOT-1229).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use poot_graph_ir::{Graph, IndexRange, StateRole, TensorType, ValueId};
-use poot_target::{BufferStorage, MemoryTopology, ShareMechanism};
+use poot_target::{BufferStorage, MemoryTopology, PciAddress, ShareMechanism};
 
 use crate::compile::state_forms;
 use crate::multi_device::accounting::{
@@ -622,6 +622,7 @@ fn admit_homes(
     };
     let mut held: BTreeMap<DomainKey, ByteCategories> = BTreeMap::new();
     let mut addressed: BTreeMap<DeviceId, ByteCategories> = BTreeMap::new();
+    let mut on_pci: BTreeMap<PciAddress, ByteCategories> = BTreeMap::new();
     for home in states.iter().flat_map(|state| &state.homes) {
         let bytes = ByteCategories {
             state: home.stored.bytes(),
@@ -630,8 +631,16 @@ fn admit_homes(
         held.entry(domain(home.allocation.allocator()))
             .or_default()
             .absorb(&bytes);
+        let mut seen_pci = BTreeSet::new();
         for device in home.allocation.devices() {
             addressed.entry(device).or_default().absorb(&bytes);
+            if let Some(pci) = targets
+                .topology(device)
+                .and_then(|memory| memory.pci_address.known())
+                && seen_pci.insert(pci)
+            {
+                on_pci.entry(pci).or_default().absorb(&bytes);
+            }
         }
     }
     if devices.len() > 1 {
@@ -643,7 +652,7 @@ fn admit_homes(
                     .ok_or(ResidencyPlanError::UnknownBudget(device))
             })
             .collect::<Result<BTreeMap<_, _>, _>>()?;
-        admit_capacity(&admitted, &held, &addressed)?;
+        admit_capacity(&admitted, &held, &addressed, &on_pci)?;
     }
     Ok(held.into_iter().collect())
 }

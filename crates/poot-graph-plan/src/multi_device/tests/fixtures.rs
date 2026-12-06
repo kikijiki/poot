@@ -56,6 +56,7 @@ pub(crate) fn memory(
         visibility_ns: Queried::Unknown,
         completion_wait_ns: Queried::Unknown,
         host_memory_bytes: Queried::Known(HOST_MEMORY),
+        pci_address: Queried::Unknown,
     }
 }
 

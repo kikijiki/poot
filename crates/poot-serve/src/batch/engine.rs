@@ -111,6 +111,8 @@ pub(crate) enum Work {
     Prefill { upto: usize },
     /// Feed the last committed token and pick the next.
     Decode,
+    /// Chain `steps` decode steps on the device behind one host wait (at least two).
+    Chain { steps: NonZeroUsize },
 }
 
 /// One row of a step: a sequence, its work and the sampler its pick goes through.
@@ -167,6 +169,11 @@ pub(crate) trait ServeEngine {
     fn max_seq(&self) -> usize;
     /// The widest prefill piece one step feeds a row.
     fn widest_piece(&self) -> usize;
+    /// Maximum chained decode steps prepared across all chainable heads and row counts (`None` when
+    /// no chain is prepared or speculation owns decode steps).
+    fn max_chain(&self) -> Option<NonZeroUsize> {
+        None
+    }
     /// The model's end-of-sequence tokens.
     fn eos(&self) -> &BTreeSet<u32>;
     /// The text of the generated tokens `tokens[gen_start..]` whole: the pieces [`Self::piece`] returns
@@ -335,7 +342,7 @@ impl DriverEngine {
             warm: Warm::Admitted,
             windows: &[],
             adapters: &[generation],
-            chain: None,
+            chain: caps.chain,
         })?;
         Ok(())
     }
@@ -423,6 +430,12 @@ impl ServeEngine for DriverEngine {
             .unwrap_or(1)
     }
 
+    fn max_chain(&self) -> Option<NonZeroUsize> {
+        self.caps()
+            .chain
+            .filter(|_| self.caps().speculation.is_none())
+    }
+
     fn eos(&self) -> &BTreeSet<u32> {
         &self.handle.config().eos
     }
@@ -459,6 +472,7 @@ impl ServeEngine for DriverEngine {
                 work: match row.work {
                     Work::Prefill { upto } => RowWork::Prefill { upto },
                     Work::Decode => RowWork::Decode { ahead: &[] },
+                    Work::Chain { steps } => RowWork::Chain { steps },
                 },
                 sampler: &mut *row.sampler,
             })
@@ -892,6 +906,33 @@ impl<E: ServeEngine> Scheduler<'_, E> {
         Ok(())
     }
 
+    /// The chained decode depth for `order`, when chaining is prepared, every scheduled row is
+    /// decoding with a chainable sampling head (no guided mask and no logprobs), and every row has
+    /// at least two tokens left before `max_new`. Returns `None` otherwise so the step runs plain
+    /// `Work::Prefill` / `Work::Decode`.
+    fn chain_steps(&self, order: &[usize]) -> Option<NonZeroUsize> {
+        let max_chain = self.engine.max_chain()?.get();
+        if max_chain < 2 || order.is_empty() {
+            return None;
+        }
+        let mut depth = max_chain;
+        for &index in order {
+            let slot = &self.slots[index];
+            if slot.prefilling()
+                || slot.generated == 0
+                || slot.sampler.adjustment() == poot_blocks::sampling::Adjust::Guided
+                || slot.sampler.logprob_count().is_some()
+            {
+                return None;
+            }
+            depth = depth.min(slot.max_new.saturating_sub(slot.generated));
+            if depth < 2 {
+                return None;
+            }
+        }
+        NonZeroUsize::new(depth)
+    }
+
     /// One step over the rows that have work, then the commit of what it picked.
     fn step(&mut self) -> Result<(), EngineFault> {
         let widest = self.engine.widest_piece();
@@ -907,6 +948,7 @@ impl<E: ServeEngine> Scheduler<'_, E> {
         let order: Vec<usize> = (0..self.slots.len())
             .filter(|index| !self.slots[*index].prefilling() || prefill.contains(index))
             .collect();
+        let chain = self.chain_steps(&order);
         let results = {
             let mut rows: Vec<Row<'_, E::Seq>> = self
                 .slots
@@ -915,7 +957,9 @@ impl<E: ServeEngine> Scheduler<'_, E> {
                 .filter(|(index, _)| order.contains(index))
                 .map(|(_, slot)| Row {
                     seq: slot.seq,
-                    work: if slot.prefilling() {
+                    work: if let Some(steps) = chain {
+                        Work::Chain { steps }
+                    } else if slot.prefilling() {
                         Work::Prefill {
                             upto: slot.prompt_len,
                         }
@@ -1174,4 +1218,19 @@ pub(crate) fn run_engine_thread<E: ServeEngine>(
     }
     drop(guard);
     engine
+}
+
+#[cfg(test)]
+mod test_only {
+    use super::DriverEngine;
+
+    impl DriverEngine {
+        pub(crate) fn chains(&self) -> u64 {
+            self.driver.stats().chains
+        }
+
+        pub(crate) fn waits(&self) -> u64 {
+            self.driver.executor_stats().waits
+        }
+    }
 }

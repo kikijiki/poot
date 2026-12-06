@@ -67,6 +67,7 @@ use poot_graph_plan::{
 };
 use poot_profile::{HostTiming, ReplayTiming, StageTiming};
 use poot_quant::weights::WeightStore;
+use poot_target::PciAddress;
 use poot_weights::WeightMap;
 
 use crate::device::{Device, DeviceTime, DispatchDeviceTime, MeasuredDeviceTime, NativeCounters};
@@ -165,6 +166,19 @@ pub enum CoordinatorError {
     UnknownFreeMemory {
         /// The device that cannot report its free memory.
         device: DeviceId,
+    },
+    /// What the load would newly put on one physical PCI GPU across two or more handles opened on it (with a
+    /// bound on the native objects their recordings create) is more than that physical GPU pool reports free.
+    #[error(
+        "physical device {pci}: the load is bounded at {need} new bytes across its handles and only {free} are free"
+    )]
+    SharedDeviceMemory {
+        /// The physical PCI device whose live pool headroom is exceeded.
+        pci: PciAddress,
+        /// The summed new bytes across the handles at `pci`.
+        need: u64,
+        /// Free bytes reported for the shared physical GPU pool.
+        free: u64,
     },
     /// The coordinator was asked to retain detail over a device that measures no device time.
     #[error(transparent)]
@@ -1206,6 +1220,9 @@ impl Executor for Coordinator {
             stats.sync_wait_ns += device.sync_wait_ns;
             stats.hosted_table_bytes += device.hosted_table_bytes;
             stats.kernels_resolved += device.kernels_resolved;
+            if let Some(builds) = device.artifact_builds {
+                *stats.artifact_builds.get_or_insert(0) += builds;
+            }
             stats.recordings += device.recordings;
             for &(role, snapshot) in &device.memory {
                 let total = memory.entry(role).or_default();
@@ -1214,6 +1231,12 @@ impl Executor for Coordinator {
                 total.allocations += snapshot.allocations;
             }
         }
+        let mut caches = engine_stats
+            .iter()
+            .filter(|device| device.artifact_builds.is_some())
+            .peekable();
+        stats.artifact_cache_enabled =
+            caches.peek().is_some() && caches.all(|device| device.artifact_cache_enabled);
         for role in BufferRole::ALL {
             if let Some(snapshot) = memory.remove(&role) {
                 stats.memory.push((role, snapshot));

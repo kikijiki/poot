@@ -39,6 +39,11 @@ import time
 from collections import namedtuple
 from pathlib import Path
 
+try:
+    from . import device_locks
+except ImportError:
+    import device_locks
+
 # A window with more foreign CPU than this share of the machine is not quiet.
 FOREIGN_SHARE_LIMIT = 0.10
 # The same dose-response argument for the GPU: a foreign client holding the engines for a share s of a window costs a
@@ -176,6 +181,22 @@ def loadavg(proc_root="/proc"):
     return float(text.split()[0]) if text else None
 
 
+def mem_available_bytes(proc_root="/proc"):
+    """MemAvailable from `<proc_root>/meminfo` in bytes, or None when absent/unreadable."""
+    text = _read(Path(proc_root) / "meminfo")
+    if not text:
+        return None
+    for line in text.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return int(parts[1]) * 1024
+                except ValueError:
+                    return None
+    return None
+
+
 def foreign_share(ticks, cpus, seconds, clk_tck):
     """The share of the machine (0..1) that `ticks` of foreign CPU time are in a window."""
     capacity = cpus * seconds * clk_tck
@@ -211,13 +232,14 @@ class LoadMeter:
     """
 
     def __init__(self, root_pid=None, proc_root="/proc", interval_s=SAMPLE_INTERVAL_S, limit=FOREIGN_SHARE_LIMIT,
-                 gpu_limit=FOREIGN_GPU_SHARE_LIMIT, gpu=None, clock=time.monotonic):
+                 gpu_limit=FOREIGN_GPU_SHARE_LIMIT, gpu=None, clock=time.monotonic, lock_paths=device_locks.ORDER):
         self.root_pid = os.getpid() if root_pid is None else root_pid
         self.proc_root = proc_root
         self.interval_s = interval_s
         self.limit = limit
         self.gpu_limit = gpu_limit
         self.gpu = default_gpu() if gpu is None else gpu
+        self.lock_paths = tuple(lock_paths)
         self.windows = []
         self.gpu_windows = []
         self.busy = [] if self.gpu is None else [self.gpu.util_pct()]  # [0] is the reading before the repeat
@@ -225,6 +247,11 @@ class LoadMeter:
         self.started = {}  # comm -> {"count": processes, "cpu_share_max": ..., "gpu_share_max": ...}
         self.contenders = {}  # comm -> the largest cpu / gpu share a window saw it hold above a limit
         self.loadavg_start = loadavg(proc_root)
+        self.mem_available_before = mem_available_bytes(proc_root)
+        self.locks_before = device_locks.holders(self.lock_paths, proc_root=proc_root)
+        self.mem_available_after = None
+        self.locks_after = None
+        self._ended = False
         self._stop = threading.Event()
         self._thread = None
         self._clk_tck = os.sysconf("SC_CLK_TCK")
@@ -272,9 +299,20 @@ class LoadMeter:
 
     def begin(self):
         """Take the baseline: the reads every later window is measured against."""
+        self.mem_available_before = mem_available_bytes(self.proc_root)
+        self.locks_before = device_locks.holders(self.lock_paths, proc_root=self.proc_root)
+        self.mem_available_after = None
+        self.locks_after = None
+        self._ended = False
         self._last = self._point()
         self._cpus = cpu_count(self.proc_root)
         self._seen = {(pid, proc.started) for pid, proc in self._last[1].items()}
+
+    def end(self):
+        """Take the end-of-cell memory and lock-holder snapshot while the cell's device locks are still held."""
+        self.mem_available_after = mem_available_bytes(self.proc_root)
+        self.locks_after = device_locks.holders(self.lock_paths, proc_root=self.proc_root)
+        self._ended = True
 
     def sample(self):
         """Close one window: the foreign load since the previous point. The sampling thread calls this once per
@@ -297,6 +335,7 @@ class LoadMeter:
     def __exit__(self, *exc):
         self._stop.set()
         self._thread.join()
+        self.end()
 
     def _top(self, window):
         ranked = sorted(window.items(), key=lambda item: -(item[1]["cpu"] + item[1]["gpu"]))
@@ -326,14 +365,47 @@ class LoadMeter:
             "contenders": {comm: {k: round(v, 4) for k, v in held.items()} for comm, held in self.contenders.items()},
         }
 
+    def _foreign_lock_holders(self, locks_after):
+        inside = tree_pids(self._last[1], self.root_pid) if self._last else {self.root_pid}
+        found = {}
+        for snapshot_locks in (self.locks_before, locks_after):
+            for path, entries in (snapshot_locks or {}).items():
+                for entry in entries or ():
+                    pid = entry.get("pid")
+                    if pid is not None and pid > 0 and pid not in inside:
+                        found[(path, pid)] = {"lock": path, "pid": pid, "comm": entry.get("comm")}
+        return [found[k] for k in sorted(found)]
+
     def result(self):
         out = verdict(self.windows, self.limit)
         out["loadavg_start"] = self.loadavg_start
         out["loadavg_end"] = loadavg(self.proc_root)
+        out["mem_available_before_bytes"] = self.mem_available_before
+        out["mem_available_after_bytes"] = (
+            self.mem_available_after if self._ended else mem_available_bytes(self.proc_root)
+        )
+        locks_after = (
+            self.locks_after if self._ended else device_locks.holders(self.lock_paths, proc_root=self.proc_root)
+        )
+        foreign_locks = self._foreign_lock_holders(locks_after)
+        out["device_locks"] = {
+            "before": self.locks_before,
+            "after": locks_after,
+            "foreign_holders": foreign_locks,
+        }
         if out["available"]:
             contention = self.contention()
+            for holder in foreign_locks:
+                name = holder["comm"] or f"pid-{holder['pid']}"
+                contention["contenders"].setdefault(name, {"cpu_share_max": 0.0, "gpu_share_max": 0.0})
             out["contention"] = contention
-            out["contended"] = not out["quiet"] or contention["gpu_windows_over_limit"] > 0
+            out["contended"] = (
+                not out["quiet"]
+                or contention["gpu_windows_over_limit"] > 0
+                or bool(foreign_locks)
+            )
+        elif foreign_locks:
+            out["contended"] = True
         return out
 
 
@@ -343,7 +415,14 @@ def contenders(row):
     if not load.get("contended"):
         return []
     held = (load.get("contention") or {}).get("contenders") or {}
-    return sorted(held, key=lambda comm: -max(held[comm].values())) or ["an unnamed process"]
+    names = sorted(held, key=lambda comm: -max(held[comm].values()))
+    seen = set(names)
+    for holder in (load.get("device_locks") or {}).get("foreign_holders") or ():
+        name = holder.get("comm") or (f"pid-{holder['pid']}" if holder.get("pid") is not None else None)
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names or ["an unnamed process"]
 
 
 def describe_contention(row):

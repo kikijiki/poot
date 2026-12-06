@@ -180,6 +180,38 @@ class BenchmarkResultContractTests(unittest.TestCase):
         self.assertIn("must contain 2 samples", row["reason"])
         self.assertIn("vllm generated 2, expected 3 tokens", row["reason"])
 
+    def test_llamacpp_aggregate_rate_labels_percentiles_not_measured(self):
+        # R2-C6-004: llama-bench reports an aggregate tg rate repeated osl-1 times per iteration, not a per-token
+        # distribution. With itl_distribution="not-measured", p90 and p99 are omitted rather than equal to p50.
+        osl = 25
+        scenario = {"id": "decode-curve", "kind": "decode-curve", "isl": [128], "osl": osl, "synthetic": True}
+        payload = {
+            "framework": "llamacpp",
+            "framework_version": "b1234",
+            "precision": "bf16",
+            "backend": "vulkan",
+            "mode": "decode-curve",
+            "osl": osl,
+            "itl_distribution": "not-measured",
+            "curve": [{
+                "isl": 128,
+                "prompt_tokens": 128,
+                "iters": [
+                    {"ttft_ms": 10.0, "e2e_ms": 10.0 + 2.0 * osl, "itl_ms": [2.0] * (osl - 1)}
+                    for _ in range(3)
+                ],
+            }],
+        }
+        row, _ = self.run_payload(payload, scenario=scenario, framework="llamacpp")
+        self.assertEqual(row["status"], "ok", row.get("reason"))
+        point = row["curve"][0]
+        self.assertEqual(point["percentiles"], "not-measured")
+        self.assertNotIn("p90", point["itl_ms"])
+        self.assertNotIn("p99", point["itl_ms"])
+        self.assertNotIn("p90", point["tpot_ms"])
+        self.assertNotIn("p99", point["tpot_ms"])
+        self.assert_schema_valid(row)
+
     def test_invalid_single_results_are_error_rows(self):
         cases = (
             (

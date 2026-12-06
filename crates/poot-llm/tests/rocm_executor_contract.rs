@@ -1406,3 +1406,112 @@ fn bf16_activation_slot_and_state_row_bind_and_replay_exact_on_rocm() {
     );
     engine.unload(exe2).unwrap();
 }
+
+/// POOT-1690 (R2): ROCm and raw Vulkan opened on one unified-memory iGPU (`gfx1151`, `0000:c6:00.0`) report
+/// the exact same queried [`poot_target::PciAddress`], and `plan_residency` over `open_split` refuses separate
+/// homes whose sum exceeds the iGPU's `112 GiB` GTT pool (`SharedDeviceCapacityExceeded`) even though each
+/// fits its own API budget (`<= 72.7 GiB` on Vulkan, `<= 112 GiB` on ROCm) and their sum fits `124 GiB`
+/// `MemTotal`.
+///
+/// Mutation: leave `pci_address` as `Queried::Unknown` in `RocmDevice::memory_topology` or omit `on_pci` in
+/// `admit_homes`; `plan_residency` admits `112.5 GiB` across ROCm + Vulkan into a `112 GiB` GTT pool and this
+/// row goes red.
+#[test]
+fn rocm_and_vulkan_on_one_igpu_report_one_pci_address_and_share_its_pool() {
+    use poot_graph_ir::{Builder, ElementwiseBinOp, Outputs, Scalar, StateRole, TensorType};
+    use poot_graph_plan::multi_device::{
+        AccountingError, DeviceId, ResidencyPlanError, plan_residency,
+    };
+    use poot_graph_plan::{CompileLimits, CompileOptions};
+    use poot_llm::driver::open::{BackendChoice, WidthSplit, open_executor, open_split};
+    use poot_target::{MemoryDomain, Queried, StepWidths};
+    use std::num::NonZeroUsize;
+
+    if open_or_skip(DeviceBackend::Vulkan, open_executor(BackendChoice::Vulkan)).is_none() {
+        return;
+    }
+    let Some((group, _)) = open_or_skip(
+        DeviceBackend::Rocm,
+        open_split(&WidthSplit {
+            wide: BackendChoice::Rocm,
+            wide_step_widths: StepWidths::NONE,
+            wide_blob_cache: None,
+            narrow: BackendChoice::Vulkan,
+            wide_from: NonZeroUsize::new(2).unwrap(),
+        }),
+    ) else {
+        return;
+    };
+    let targets = group.target_set();
+    let (d0, d1) = (DeviceId(0), DeviceId(1));
+    let (top0, top1) = (
+        targets.topology(d0).expect("rank 0 topology"),
+        targets.topology(d1).expect("rank 1 topology"),
+    );
+    if top0.domain != MemoryDomain::Host {
+        eprintln!("POOT-SKIP: the ROCm device is not in the Host memory domain");
+        return;
+    }
+    let Queried::Known(pci) = top0.pci_address else {
+        panic!("ROCm reports HSA_AMD_AGENT_INFO_DOMAIN + BDFID: {top0:?}");
+    };
+    assert_eq!(
+        top1.pci_address,
+        Queried::Known(pci),
+        "ROCm and raw Vulkan on one iGPU report the same PCI address"
+    );
+
+    const CHUNK_BYTES: u64 = 256 << 20;
+    const CHUNK_ELEMS: usize = (CHUNK_BYTES / 4) as usize;
+    let (b0, b1) = (
+        targets.devices()[0].1.memory_budget_bytes().unwrap(),
+        targets.devices()[1].1.memory_budget_bytes().unwrap(),
+    );
+    let usable = b0.max(b1);
+    let host_total = top0.host_memory_bytes.known().expect("Linux MemTotal");
+    let chunks_per_device = (usable / 2 / CHUNK_BYTES) + 1;
+    let per_device = chunks_per_device * CHUNK_BYTES;
+    if per_device > b0.min(b1) || 2 * per_device > host_total {
+        eprintln!(
+            "POOT-SKIP: pool geometry ({b0}, {b1}, host {host_total}) leaves no window between GTT pool and MemTotal"
+        );
+        return;
+    }
+
+    let b = Builder::for_tests();
+    let tok = b.constant("x", TensorType::f32(vec![1, 4])).unwrap();
+    let out = b
+        .binary_scalar(ElementwiseBinOp::Add, tok, Scalar::F32(1.0))
+        .unwrap();
+    let mut pairs = Vec::with_capacity(chunks_per_device as usize);
+    for idx in 0..chunks_per_device {
+        let name = format!("state.{idx}");
+        let s = b
+            .state_input(
+                &name,
+                TensorType::f32(vec![1, CHUNK_ELEMS]),
+                StateRole::Recurrent,
+            )
+            .unwrap();
+        pairs.push((s, s));
+    }
+    let graph = b.finish(Outputs::new(out).with_state(&pairs)).unwrap();
+    let err = plan_residency(
+        &graph,
+        &targets,
+        &[d0, d1],
+        &CompileOptions::new(CompileLimits::STANDARD),
+    )
+    .expect_err("separate ROCm and Vulkan homes on one iGPU exceed its shared GTT pool");
+    assert!(
+        matches!(
+            err,
+            ResidencyPlanError::Capacity(AccountingError::SharedDeviceCapacityExceeded {
+                pci: refused_pci,
+                required,
+                usable: refused_usable,
+            }) if refused_pci == pci && required == 2 * per_device && refused_usable == usable
+        ),
+        "expected SharedDeviceCapacityExceeded on {pci}, got {err:?}"
+    );
+}

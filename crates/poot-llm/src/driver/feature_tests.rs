@@ -11,14 +11,14 @@
 use crate::driver::error::{DriverError, Unsupported};
 use crate::driver::features::tests::refusal;
 use crate::driver::placed_tests::{
-    witness_draft_model_placement, witness_mtp_placement, witness_split_adapters,
-    witness_split_encode, witness_tensor_adapters, witness_tensor_encode,
+    witness_chain_placement, witness_draft_model_placement, witness_mtp_placement,
+    witness_split_adapters, witness_split_encode, witness_tensor_adapters, witness_tensor_encode,
 };
-use crate::driver::step::mtp_tests::witness_mtp_adapters;
+use crate::driver::step::mtp_tests::{witness_mtp_adapters, witness_mtp_chain};
 use crate::driver::{Feature, Incompatible};
 
 use super::serving_tests::{witness_recurrent_verify_windows, witness_resume_with_inputs};
-use super::{witness_recurrent_draft_model, witness_resume_paged};
+use super::{witness_recurrent_draft_model, witness_resume_paged, witness_speculation_chain};
 
 /// How a refused pair is observed.
 enum Observed {
@@ -32,7 +32,7 @@ enum Observed {
 
 fn observe(first: Feature, second: Feature) -> Observed {
     use Feature::{
-        Adapters, DraftModel, Encode, Mtp, PagedKv, PipelinePlacement, PromptLookup,
+        Adapters, DecodeChain, DraftModel, Encode, Mtp, PagedKv, PipelinePlacement, PromptLookup,
         RecurrentDraftState, RecurrentState, RequestInputs, Resume, StepWidthPlacement,
         TensorPlacement, VerifyWindows,
     };
@@ -42,11 +42,15 @@ fn observe(first: Feature, second: Feature) -> Observed {
         | (DraftModel, Mtp)
         | (PipelinePlacement, TensorPlacement)
         | (PipelinePlacement | TensorPlacement, StepWidthPlacement) => Observed::OneOfAKind,
+        (draft @ (PromptLookup | DraftModel), DecodeChain) => {
+            driven(witness_speculation_chain(draft))
+        }
         (DraftModel, RecurrentDraftState) => driven(witness_recurrent_draft_model()),
         (DraftModel, placed @ (PipelinePlacement | TensorPlacement | StepWidthPlacement)) => {
             driven(witness_draft_model_placement(placed))
         }
         (Mtp, Adapters) => driven(witness_mtp_adapters()),
+        (Mtp, DecodeChain) => driven(witness_mtp_chain()),
         (Mtp, placed @ (PipelinePlacement | TensorPlacement | StepWidthPlacement)) => {
             driven(witness_mtp_placement(placed))
         }
@@ -57,6 +61,9 @@ fn observe(first: Feature, second: Feature) -> Observed {
         (Resume, PagedKv) => driven(witness_resume_paged()),
         (Encode, TensorPlacement) => driven(witness_tensor_encode()),
         (Encode, StepWidthPlacement) => driven(witness_split_encode()),
+        (DecodeChain, placed @ (PipelinePlacement | TensorPlacement | StepWidthPlacement)) => {
+            driven(witness_chain_placement(placed))
+        }
         _ => Observed::Undriven,
     }
 }

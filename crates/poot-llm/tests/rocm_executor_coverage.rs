@@ -213,7 +213,7 @@ fn captured_replay_of_the_toy_graphs_equals_the_recording_step_on_rocm() {
 /// gfx1151 at the gemma4-MoE router shape `M = 32, K = 2816, N = 128`), and adds the same shape with a
 /// remainder tile on both output axes (`M = 33`, `N = 130`). Each matches the oracle at every step.
 ///
-/// Mutation: in `poot-kernelgen`'s `tiled_body`, drop the last column tile (the column tile count is
+/// Mutation: in `emit_grid_tile` (`poot-kernelgen`'s `contraction/tiled.rs`), drop the last column tile (the column tile count is
 /// `out_per_block / edge_n` in place of the ceiling), with a fresh `POOT_KERNEL_CACHE_DIR`; the remainder-tile
 /// row goes red and the exact router shape stays green.
 #[test]
@@ -610,7 +610,7 @@ fn expert_grouping_is_block_aligned_and_keeps_every_row_on_rocm() {
 /// expert, and every row is its own expert's product, bit for bit.
 ///
 /// Mutation: store each grouped position at its position instead of the row it holds (`row` left unmapped in
-/// `tiled_body`'s store); rows land out of order and the first misplaced row differs.
+/// `emit_stores` in `contraction/tiled.rs`); rows land out of order and the first misplaced row differs.
 #[test]
 fn a_grouped_moe_prefill_runs_the_fragment_tile_on_rocm() {
     let Some((mut exec, target)) = rocm() else {

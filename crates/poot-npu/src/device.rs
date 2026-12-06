@@ -29,24 +29,36 @@
 //! the device (a hardware context that timed out is not known to be idle) and keeps the failed run's
 //! buffers and arenas alive, charged, until the device itself is dropped.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::os::fd::AsFd;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use poot_codegen::{CompiledKernel, KernelCode};
-use poot_executor::{Arg, Device, DeviceDispatch, DeviceTime, LaunchKind, RegionLoader};
+use poot_executor::{
+    Arg, Device, DeviceDispatch, DeviceTime, LaunchKind, RegionLoader, ShareError, SharedMemory,
+};
 use poot_graph_plan::{NpuTarget, Target};
 use poot_npu_artifacts::{AieContractionChunks, AieInvocation, AieLinkedArtifact};
+use poot_runtime_common::link_calibration::{
+    CALIBRATION_TIMEOUT, LARGE_TRANSFER_BYTES, median_time, staging_cost,
+};
 use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters};
 use poot_target::ArgAccess;
 use poot_target::aie::RegionLimits;
-use poot_target::{AieCaps, AieElement, AieTargetId, BufferStorage, Queried, StepWidths, TargetId};
+use poot_target::{
+    AieCaps, AieElement, AieTargetId, BufferStorage, LinkCalibration, MemoryDomain, MemoryTopology,
+    Queried, ShareMechanism, StepWidths, TargetId,
+};
 
 use crate::aie_compile::CORE_STACK_BYTES;
 use crate::region_loader::AieRegionLoader;
 use crate::xdna_contexts::{ContextTable, MAX_RESIDENT_HW_CONTEXTS, ScheduleIndex};
-use crate::xrt::{XrtActiveContext, XrtBo, XrtDevice, XrtError, XrtRegisteredKernel, XrtRun};
+use crate::xrt::{
+    XrtActiveContext, XrtBo, XrtDevice, XrtError, XrtRegisteredKernel, XrtRun, XrtWaitProbe,
+};
 
 type XdnaContextTable = ContextTable<XrtActiveContext, XrtRun>;
 
@@ -283,17 +295,31 @@ pub enum XdnaError {
     /// A previous run failed; the device cannot be trusted with more work.
     #[error("the XDNA device is poisoned by an earlier failed run")]
     Poisoned,
+    /// An imported dma-buf does not hold the requested byte range.
+    #[error("dmabuf import of {bytes} bytes at offset {offset} exceeds the {held}-byte export")]
+    ImportRange {
+        /// Byte offset inside the dma-buf.
+        offset: u64,
+        /// Bytes requested by the imported buffer.
+        bytes: u64,
+        /// Bytes declared by the exported dma-buf.
+        held: u64,
+    },
 }
 
 fn xrt(operation: &'static str) -> impl FnOnce(XrtError) -> XdnaError {
     move |source| XdnaError::Xrt { operation, source }
 }
 
-/// One buffer object plus the charge it holds against the device's memory counters. The charge drops with
-/// the buffer.
+/// One buffer object plus either the charge it holds against this device's memory counters (for an owned
+/// allocation) or the exporter handle keeping a foreign dma-buf allocation alive (for an imported buffer).
+///
+/// Field declaration order is drop order: `bo` drops before `_exporter`, so the `amdxdna` GEM import is
+/// unmapped and closed before the exporter's allocation can be freed.
 struct BufferCell {
     bo: XrtBo,
-    _charge: AllocGuard,
+    _charge: Option<AllocGuard>,
+    _exporter: Option<Rc<dyn Any>>,
 }
 
 /// A buffer of the XDNA device. Cloning shares the buffer object: a recording holds clones of the buffers
@@ -435,6 +461,7 @@ pub struct XdnaDevice {
     quarantine: Vec<XdnaBuffer>,
     device: XrtDevice,
     caps: AieCaps,
+    topology: MemoryTopology,
     /// Links this device's regions for the engine (see [`RegionLoader`]).
     loader: Rc<dyn RegionLoader>,
     counters: MemoryCounters,
@@ -482,6 +509,10 @@ impl XdnaDevice {
     /// [`XdnaDevice::open`] with `config`.
     pub fn open_with(config: XdnaConfig) -> Result<Self, XdnaError> {
         let device = XrtDevice::open(0).map_err(xrt("device open"))?;
+        let links = calibrate(&device, 0)?;
+        let mut topology =
+            poot_runtime_common::host_memory::memory_topology(MemoryDomain::Host).calibrated(links);
+        topology.share.import = &[ShareMechanism::DmaBuf];
         let caps = AieCaps {
             target: AieTargetId::Xdna2,
             tile_local_bytes: Queried::Known(TILE_LOCAL_BYTES),
@@ -498,6 +529,7 @@ impl XdnaDevice {
             quarantine: Vec::new(),
             device,
             caps,
+            topology,
             loader: Rc::new(AieRegionLoader::new(caps)),
             counters: MemoryCounters::new(),
             run_timeout: config.run_timeout,
@@ -853,15 +885,99 @@ fn locked_memory_limit() -> Option<u64> {
     }
 }
 
+/// Time what this device's memory costs to use with another device, as it opens:
+///
+/// - `staging`: round-trip host <-> XRT buffer object write, sync, and read over an uncounted buffer.
+/// - `completion_wait_ns`: submitting an empty `ERT_CMD_CHAIN` command on `/dev/accel/accel{index}` and
+///   waiting on its hardware context's timeline syncobj.
+/// - `visibility_ns`: `0` (imported dma-bufs are coherent host-mapped pages on `amdxdna`, so `publish` and
+///   `acquire` add no operation).
+fn calibrate(device: &XrtDevice, index: u32) -> Result<LinkCalibration, XdnaError> {
+    let bo = device
+        .alloc(LARGE_TRANSFER_BYTES)
+        .map_err(xrt("calibrate alloc"))?;
+    let mut host = vec![0u8; LARGE_TRANSFER_BYTES];
+    let staging = staging_cost(|bytes| -> Result<(), XdnaError> {
+        bo.write(0..bytes, |dst| dst.copy_from_slice(&host[..bytes]));
+        bo.sync_to_device(0, bytes).map_err(xrt("calibrate sync"))?;
+        bo.sync_from_device(0, bytes)
+            .map_err(xrt("calibrate sync"))?;
+        bo.read(0, &mut host[..bytes]);
+        Ok(())
+    })?;
+    drop(bo);
+    let probe = XrtWaitProbe::open(index).map_err(xrt("calibrate wait open"))?;
+    let completion = median_time(|| {
+        probe
+            .step(CALIBRATION_TIMEOUT)
+            .map_err(xrt("calibrate wait"))
+    })?;
+    Ok(LinkCalibration {
+        staging,
+        visibility_ns: Queried::Known(0),
+        completion_wait_ns: u64::try_from(completion.as_nanos()).unwrap_or(u64::MAX),
+    })
+}
+
 impl Device for XdnaDevice {
     type Buffer = XdnaBuffer;
     type Kernel = XdnaKernel;
     type Recording = XdnaRecording;
     type Error = XdnaError;
 
-    /// `Host`: the XDNA NPU allocates its buffers as XRT host-mapped buffer objects in system DRAM, the memory the CPU and the iGPU address too.
-    fn memory_topology(&self) -> poot_target::MemoryTopology {
-        poot_runtime_common::host_memory::memory_topology(poot_target::MemoryDomain::Host)
+    /// `Host`: the XDNA NPU allocates its buffers as XRT host-mapped buffer objects in system DRAM, imports
+    /// dma-bufs exported by another `Host` device (such as ROCm on Strix Halo), and reports the link costs
+    /// measured at open.
+    fn memory_topology(&self) -> MemoryTopology {
+        self.topology
+    }
+
+    fn import(
+        &mut self,
+        memory: &SharedMemory,
+        storage: BufferStorage,
+        elems: usize,
+    ) -> Result<XdnaBuffer, ShareError> {
+        self.healthy()
+            .map_err(|error| ShareError::Device(Box::new(error)))?;
+        match memory {
+            SharedMemory::DmaBuf(dma_buf) => {
+                let width = storage.element().byte_width();
+                let bytes = elems.checked_mul(width).ok_or_else(|| {
+                    ShareError::Device(Box::new(XdnaError::Size {
+                        elems: elems as u64,
+                        width,
+                    }))
+                })?;
+                let offset = usize::try_from(dma_buf.offset).map_err(|_| {
+                    ShareError::Device(Box::new(XdnaError::ImportRange {
+                        offset: dma_buf.offset,
+                        bytes: bytes as u64,
+                        held: dma_buf.bytes,
+                    }))
+                })?;
+                if (bytes as u64) > dma_buf.bytes {
+                    return Err(ShareError::Device(Box::new(XdnaError::ImportRange {
+                        offset: dma_buf.offset,
+                        bytes: bytes as u64,
+                        held: dma_buf.bytes,
+                    })));
+                }
+                let bo = self
+                    .device
+                    .import_dma_buf(dma_buf.fd.as_fd(), offset, bytes)
+                    .map_err(|error| ShareError::Device(Box::new(xrt("dmabuf import")(error))))?;
+                Ok(XdnaBuffer(
+                    Rc::new(BufferCell {
+                        bo,
+                        _charge: None,
+                        _exporter: Some(Rc::clone(&dma_buf.exporter)),
+                    }),
+                    storage,
+                ))
+            }
+            SharedMemory::Recorded { .. } => Err(ShareError::NoMemory),
+        }
     }
 
     fn copy_mechanism(&mut self) -> poot_executor::CopyMechanism<'_, Self::Error> {
@@ -918,7 +1034,8 @@ impl Device for XdnaDevice {
         Ok(XdnaBuffer(
             Rc::new(BufferCell {
                 bo,
-                _charge: charge,
+                _charge: Some(charge),
+                _exporter: None,
             }),
             storage,
         ))

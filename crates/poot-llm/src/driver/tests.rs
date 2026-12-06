@@ -748,7 +748,10 @@ impl Device for FakeDevice {
             slot_keys: world.entry_slots[entry].0.clone(),
             output: Some(world.entry_slots[entry].1.clone()),
         };
-        world.writes.clear();
+        let owned = world.entry_inputs[entry].clone();
+        for id in owned {
+            world.writes.remove(&id);
+        }
         world.steps.push(record.clone());
         world.last = record;
         Ok(())
@@ -1068,6 +1071,8 @@ pub(super) struct RigOptions {
     max_positions: usize,
     /// Speculate with the rig's own model as the draft, `k` tokens a round.
     draft_model_k: Option<NonZeroUsize>,
+    /// Speculate by prompt lookup `(ngram, k)`.
+    draft_lookup: Option<(NonZeroUsize, NonZeroUsize)>,
     /// The KV dtype the driver options name.
     kv_dtype: Option<KvDtype>,
     /// The KV dtype the family's config prefers.
@@ -1086,6 +1091,7 @@ impl Default for RigOptions {
             charge: crate::driver::program_retention,
             max_positions: 256,
             draft_model_k: None,
+            draft_lookup: None,
             kv_dtype: None,
             model_kv: None,
         }
@@ -1152,12 +1158,13 @@ fn build_rig(options: RigOptions, script: Script) -> Result<Rig, DriverError> {
     };
     let compile = CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD);
     let handle = Arc::new(handle);
-    let draft = match options.draft_model_k {
-        Some(k) => crate::driver::DraftPolicy::DraftModel {
+    let draft = match (options.draft_model_k, options.draft_lookup) {
+        (Some(k), _) => crate::driver::DraftPolicy::DraftModel {
             handle: Arc::clone(&handle),
             k,
         },
-        None => crate::driver::DraftPolicy::Off,
+        (None, Some((ngram, k))) => crate::driver::DraftPolicy::PromptLookup { ngram, k },
+        (None, None) => crate::driver::DraftPolicy::Off,
     };
     let driver = Driver::new(
         handle,
@@ -3371,6 +3378,29 @@ pub(super) fn witness_recurrent_draft_model() -> DriverError {
     ))
     .map(|_| ())
     .expect_err("a draft model with recurrent state is refused")
+}
+
+/// `PromptLookup` or `DraftModel` combined with `DecodeChain`: `prepare` refuses it before compiling.
+pub(super) fn witness_speculation_chain(draft_feature: Feature) -> DriverError {
+    let options = match draft_feature {
+        Feature::PromptLookup => RigOptions {
+            draft_lookup: Some((nz(2), nz(2))),
+            ..RigOptions::default()
+        },
+        Feature::DraftModel => RigOptions {
+            draft_model_k: Some(nz(2)),
+            ..RigOptions::default()
+        },
+        other => panic!("{other} is not a host-rig draft policy"),
+    };
+    build_rig(options, logits_script(vec![favoring(1)]))
+        .unwrap()
+        .prepare(&ServingShapes {
+            chain: Some(nz(2)),
+            ..ServingShapes::turn(AdmittedKvLayout::Contiguous, &[EntrySuffix::GREEDY])
+        })
+        .map(|_| ())
+        .expect_err("a decode chain under speculation is refused")
 }
 
 /// POOT-1094 SC-005: a conversation holds the contiguous layout's one slot between its turns and

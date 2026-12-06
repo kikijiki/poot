@@ -517,6 +517,15 @@ def _validate_curve_result(result, scenario, claim, framework):
     elif osl != requested_osl:
         errors.append(f"osl mismatch: requested {requested_osl!r}, reported {osl!r}")
 
+    if framework in BUILD_IDENTITY_FRAMEWORKS:
+        fixture = result.get("token_fixture")
+        if not (isinstance(fixture, str) and fixture.strip()):
+            errors.append(f"decode-curve result must record a non-empty token_fixture; got {fixture!r}")
+
+    itl_dist = result.get("itl_distribution")
+    if itl_dist is not None and itl_dist not in ("measured", "not-measured"):
+        errors.append(f"itl_distribution must be 'measured' or 'not-measured'; got {itl_dist!r}")
+
     curve = result.get("curve")
     if not isinstance(curve, list) or not curve:
         errors.append("curve must be a non-empty array")
@@ -572,6 +581,16 @@ def _validate_curve_result(result, scenario, claim, framework):
                 f"{prefix}prompt_tokens must equal its ISL {isl!r}; "
                 f"got {point.get('prompt_tokens')!r}"
             )
+        if framework in BUILD_IDENTITY_FRAMEWORKS:
+            cap = point.get("kv_capacity")
+            if not (_is_int(cap) and cap > 0):
+                errors.append(f"{prefix}kv_capacity must be a positive integer; got {cap!r}")
+            elif _is_int(isl) and osl_valid and cap < isl + requested_osl:
+                errors.append(
+                    f"{prefix}kv_capacity {cap} is below isl + osl ({isl + requested_osl})"
+                )
+        elif "kv_capacity" in point and not (_is_int(point["kv_capacity"]) and point["kv_capacity"] > 0):
+            errors.append(f"{prefix}kv_capacity must be a positive integer; got {point['kv_capacity']!r}")
 
         iterations = point.get("iters")
         if not isinstance(iterations, list):
@@ -596,7 +615,8 @@ def _validate_curve_result(result, scenario, claim, framework):
     if errors:
         return errors, None
 
-    aggregated = _aggregate_curve(curve, requested_osl, claim)
+    percentiles_measured = itl_dist != "not-measured"
+    aggregated = _aggregate_curve(curve, requested_osl, claim, percentiles_measured=percentiles_measured)
     errors.extend(_validate_curve_aggregates(aggregated))
     return errors, aggregated
 
@@ -621,10 +641,14 @@ TAIL_PERCENTILE_MIN_SAMPLES = 20
 _TAIL_PERCENTILES = (("p90", 90), ("p99", 99))
 
 
-def _summary(values):
-    """The median and observed range of `values`, plus p90 and p99 once there are enough samples to estimate a tail."""
+def _summary(values, *, include_tail=True):
+    """The median and observed range of `values`, plus p90 and p99 once there are enough samples to estimate a tail.
+
+    When `include_tail` is False (e.g. llama-bench reports an aggregate rate rather than a per-token distribution),
+    tail percentiles are omitted rather than reporting equal p50/p90/p99.
+    """
     summary = {"p50": _pct(values, 50), "min": min(values), "max": max(values)}
-    if len(values) >= TAIL_PERCENTILE_MIN_SAMPLES:
+    if include_tail and len(values) >= TAIL_PERCENTILE_MIN_SAMPLES:
         summary.update({name: _pct(values, percentile) for name, percentile in _TAIL_PERCENTILES})
     return summary
 
@@ -636,7 +660,7 @@ _CURVE_AGGREGATE_FIELDS = (
 )
 
 
-def _aggregate_curve(raw_curve, osl, claim):
+def _aggregate_curve(raw_curve, osl, claim, *, percentiles_measured=True):
     points = []
     for point in raw_curve:
         iterations = point["iters"]
@@ -646,7 +670,7 @@ def _aggregate_curve(raw_curve, osl, claim):
             tpots = [request_tpot_ms(iteration) for iteration in iterations]
         else:
             tpots = [_row_level_tpot_ms(i["e2e_ms"], i["ttft_ms"], osl) for i in iterations]
-        tpot_percentiles = _summary(tpots)
+        tpot_percentiles = _summary(tpots, include_tail=percentiles_measured)
         tpot_median = tpot_percentiles["p50"]
         try:
             throughput = 1000.0 / tpot_median
@@ -659,9 +683,13 @@ def _aggregate_curve(raw_curve, osl, claim):
                 "iters": len(iterations),
                 "ttft_ms": _summary(ttfts),
                 "tpot_ms": tpot_percentiles,
-                "itl_ms": _summary(all_itls),
+                "itl_ms": _summary(all_itls, include_tail=percentiles_measured),
                 "decode_tok_s": throughput,
         }
+        if not percentiles_measured:
+            entry["percentiles"] = "not-measured"
+        if "kv_capacity" in point:
+            entry["kv_capacity"] = point["kv_capacity"]
         if "device_time" in point:
             entry["device_time"] = point["device_time"]
         points.append(entry)

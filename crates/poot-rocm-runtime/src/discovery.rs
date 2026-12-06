@@ -8,9 +8,9 @@
 use crate::bindings::{
     HSA_AGENT_INFO_DEVICE, HSA_AGENT_INFO_GRID_MAX_DIM, HSA_AGENT_INFO_ISA, HSA_AGENT_INFO_NAME,
     HSA_AGENT_INFO_VENDOR_NAME, HSA_AGENT_INFO_WAVEFRONT_SIZE, HSA_AGENT_INFO_WORKGROUP_MAX_DIM,
-    HSA_AGENT_INFO_WORKGROUP_MAX_SIZE, HSA_AMD_AGENT_INFO_MEMORY_AVAIL,
-    HSA_AMD_AGENT_INFO_MEMORY_PROPERTIES, HSA_AMD_AGENT_INFO_PRODUCT_NAME,
-    HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED,
+    HSA_AGENT_INFO_WORKGROUP_MAX_SIZE, HSA_AMD_AGENT_INFO_BDFID, HSA_AMD_AGENT_INFO_DOMAIN,
+    HSA_AMD_AGENT_INFO_MEMORY_AVAIL, HSA_AMD_AGENT_INFO_MEMORY_PROPERTIES,
+    HSA_AMD_AGENT_INFO_PRODUCT_NAME, HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED,
     HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_EXTENDED_SCOPE_FINE_GRAINED,
     HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED, HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_KERNARG_INIT,
     HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, HSA_AMD_MEMORY_POOL_INFO_LOCATION,
@@ -21,7 +21,7 @@ use crate::bindings::{
     HSA_REGION_SEGMENT_GROUP, hsa_agent_t, hsa_amd_memory_pool_t, hsa_isa_t, hsa_queue_t,
     hsa_region_t, hsa_status_t,
 };
-use crate::context::DeviceTiming;
+use crate::context::{DeviceTiming, pci_address_from_hsa};
 use crate::error::check;
 use crate::ffi::Funcs;
 use crate::{MissingAgentResource, RocmError, bindings};
@@ -289,6 +289,30 @@ pub(crate) unsafe fn amd_agent_u32_info(
             Ok(()) => Some(val),
             Err(_) => None,
         }
+    }
+}
+
+/// The PCI location of `agent` from `HSA_AMD_AGENT_INFO_DOMAIN` and `HSA_AMD_AGENT_INFO_BDFID`;
+/// [`poot_target::Queried::Unknown`] when either query fails or `bdfid` is outside PCI's 16-bit BDF layout.
+///
+/// # Safety
+///
+/// The module contract: `funcs` belongs to an initialized runtime, and `agent` to the same runtime.
+pub(crate) unsafe fn amd_agent_pci_address(
+    funcs: &Funcs,
+    agent: hsa_agent_t,
+) -> poot_target::Queried<poot_target::PciAddress> {
+    // SAFETY: both attributes write one `uint32_t` (`hsa_ext_amd.h`).
+    let (domain, bdfid) = unsafe {
+        (
+            amd_agent_u32_info(funcs, agent, HSA_AMD_AGENT_INFO_DOMAIN),
+            amd_agent_u32_info(funcs, agent, HSA_AMD_AGENT_INFO_BDFID),
+        )
+    };
+    match (domain, bdfid) {
+        (Some(domain), Some(bdfid)) => pci_address_from_hsa(domain, bdfid)
+            .map_or(poot_target::Queried::Unknown, poot_target::Queried::Known),
+        _ => poot_target::Queried::Unknown,
     }
 }
 

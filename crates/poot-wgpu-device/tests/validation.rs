@@ -583,7 +583,7 @@ fn assert_within(label: &str, got: &[f32], want: &[f32], tolerance: f32) {
 /// from position 64 on. The plan bounds the loop by the live length (`bound=live`), and the device output is
 /// finite and within the attention tier of both the CPU evaluation of the guarded graph and the first-64-key
 /// oracle. Mutation: bound the generated loop by the capacity (`KeyBound::Live` read as `lk` in
-/// `attention_body`); the device consumes the poisoned tail and the output is NaN.
+/// `emit_key_end` in `attention/clustered.rs`); the device consumes the poisoned tail and the output is NaN.
 #[test]
 fn wgpu_live_attention_never_reads_the_poisoned_tail() {
     let _gpu_guard = gpu_lock();

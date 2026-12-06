@@ -42,10 +42,16 @@ fn the_unified_memory_adapter_reports_the_host_domain_on_vulkan() {
     }
     let meminfo = std::fs::read_to_string("/proc/meminfo").expect("Linux states its memory");
     let total = meminfo_bytes(&meminfo, "MemTotal").expect("a total");
+    let topology = device.memory_topology();
+    let Queried::Known(pci) = topology.pci_address else {
+        panic!("{adapter}: RADV reports VK_EXT_pci_bus_info: {topology:?}");
+    };
     assert_eq!(
-        device.memory_topology(),
-        MemoryTopology::unmeasured(MemoryDomain::Host).on_host_of(Queried::Known(total)),
-        "{adapter}: a unified-memory adapter is Host on this host's memory, shares nothing and has no measured \
-         cost"
+        topology,
+        MemoryTopology::unmeasured(MemoryDomain::Host)
+            .on_host_of(Queried::Known(total))
+            .at_pci(Queried::Known(pci)),
+        "{adapter}: a unified-memory adapter is Host on this host's memory at {pci}, shares nothing and has no \
+         measured cost"
     );
 }

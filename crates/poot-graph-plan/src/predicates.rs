@@ -1586,7 +1586,7 @@ pub(crate) fn is_elementwise_2d_in(
 
 /// The `M` (activation rows per block) a `PackedContraction` equation's own shapes imply: `numel/k`
 /// for a dense (`blocks == 1`) contraction, else `activation_shape[1]` (`OpKind::PackedContraction`'s
-/// own rank-3 `[blocks, M, K]` shape, `op/infer.rs`'s `infer`), which `packed_dequant::try_plan_contraction`'s
+/// own rank-3 `[blocks, M, K]` shape, `op/infer.rs`'s `infer_packed_contraction`), which `packed_dequant::try_plan_contraction`'s
 /// schedule choice reads. The launch it plans is never widened, by its request type
 /// ([`poot_kernelgen::LaunchOwnership::OwnsLaunch`], Card 727), not by re-deriving this shape.
 pub(crate) fn packed_contraction_m_per_block(

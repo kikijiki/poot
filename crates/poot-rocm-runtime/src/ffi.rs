@@ -234,6 +234,14 @@ fnptr!(
     *mut *mut c_void
 );
 fnptr!(HsaAmdMemoryUnlock, bindings::hsa_status_t, *mut c_void);
+fnptr!(
+    HsaAmdPortableExportDmabuf,
+    bindings::hsa_status_t,
+    *const c_void,
+    usize,
+    *mut std::ffi::c_int,
+    *mut u64
+);
 
 // Code-object loading + executable + symbol queries
 
@@ -346,6 +354,7 @@ declared_as! {
     HsaAmdMemoryAsyncCopy = hsa_amd_memory_async_copy;
     HsaAmdMemoryLock = hsa_amd_memory_lock;
     HsaAmdMemoryUnlock = hsa_amd_memory_unlock;
+    HsaAmdPortableExportDmabuf = hsa_amd_portable_export_dmabuf;
     HsaAmdRegisterSystemEventHandler = hsa_amd_register_system_event_handler;
     HsaCodeObjectReaderCreateFromMemory = hsa_code_object_reader_create_from_memory;
     HsaCodeObjectReaderDestroy = hsa_code_object_reader_destroy;
@@ -417,6 +426,8 @@ pub(crate) struct Funcs {
     pub(crate) hsa_amd_memory_lock: HsaAmdMemoryLock,
     /// `hsa_amd_memory_unlock`: unpins memory pinned by `hsa_amd_memory_lock`.
     pub(crate) hsa_amd_memory_unlock: HsaAmdMemoryUnlock,
+    /// `hsa_amd_portable_export_dmabuf`: exports a GPU-pool allocation as a dma-buf fd and sub-allocation offset.
+    pub(crate) hsa_amd_portable_export_dmabuf: HsaAmdPortableExportDmabuf,
     /// `hsa_amd_register_system_event_handler`: registers the process's one GPU fault handler.
     pub(crate) hsa_amd_register_system_event_handler: HsaAmdRegisterSystemEventHandler,
     // code-object + executable + symbols + signals
@@ -488,6 +499,7 @@ impl Funcs {
             hsa_amd_memory_async_copy: sym!(hsa_amd_memory_async_copy),
             hsa_amd_memory_lock: sym!(hsa_amd_memory_lock),
             hsa_amd_memory_unlock: sym!(hsa_amd_memory_unlock),
+            hsa_amd_portable_export_dmabuf: sym!(hsa_amd_portable_export_dmabuf),
             hsa_amd_register_system_event_handler: sym!(hsa_amd_register_system_event_handler),
             hsa_code_object_reader_create_from_memory: sym!(
                 hsa_code_object_reader_create_from_memory

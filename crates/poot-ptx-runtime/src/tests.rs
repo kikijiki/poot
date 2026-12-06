@@ -598,6 +598,7 @@ fn surviving_graph_scopes_launch_and_sync_after_context_switch_or_clear() {
         capture: CaptureRetention::default(),
         device_caps: poot_target::DeviceCaps::ptx_default(),
         memory_domain: poot_target::MemoryDomain::Local,
+        pci_address: poot_target::Queried::Unknown,
         device_timing: false,
         peers: RefCell::new(Vec::new()),
     };
@@ -799,6 +800,7 @@ fn children_delay_context_cleanup_and_preserve_dependency_order() {
         capture: CaptureRetention::default(),
         device_caps: poot_target::DeviceCaps::ptx_default(),
         memory_domain: poot_target::MemoryDomain::Local,
+        pci_address: poot_target::Queried::Unknown,
         device_timing: false,
         peers: RefCell::new(Vec::new()),
     };
@@ -868,6 +870,7 @@ fn mock_context(mock: &Arc<MockCleanup>) -> PtxContext {
         capture: CaptureRetention::default(),
         device_caps: poot_target::DeviceCaps::ptx_default(),
         memory_domain: poot_target::MemoryDomain::Local,
+        pci_address: poot_target::Queried::Unknown,
         device_timing: false,
         peers: RefCell::new(Vec::new()),
     }
@@ -2261,4 +2264,30 @@ fn subgroup_shuffle_xor_matches_the_interpreter_on_ptx() {
             .collect();
         assert_eq!(got, subgroup_shuffle_xor_expected(&ty, THREADS), "{name}");
     }
+}
+
+#[test]
+fn cuda_pci_bus_id_parses_domain_bus_device_and_function() {
+    use crate::context::pci_address_from_bus_id;
+    assert_eq!(
+        pci_address_from_bus_id("0000:41:00.0"),
+        Some(poot_target::PciAddress {
+            domain: 0,
+            bus: 0x41,
+            device: 0,
+            function: 0,
+        })
+    );
+    assert_eq!(
+        pci_address_from_bus_id("00010000:3b:1f.7"),
+        Some(poot_target::PciAddress {
+            domain: 0x0001_0000,
+            bus: 0x3b,
+            device: 0x1f,
+            function: 7,
+        })
+    );
+    assert_eq!(pci_address_from_bus_id("0000:41:20.0"), None);
+    assert_eq!(pci_address_from_bus_id("0000:41:00.8"), None);
+    assert_eq!(pci_address_from_bus_id("not-a-bus-id"), None);
 }

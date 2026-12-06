@@ -308,6 +308,7 @@ fn topology(
         visibility_ns: Queried::Unknown,
         completion_wait_ns: Queried::Unknown,
         host_memory_bytes: Queried::Known(1 << 40),
+        pci_address: Queried::Unknown,
     }
 }
 
@@ -541,6 +542,7 @@ impl<K: Kind> Device for Fake<K> {
             fd: std::fs::File::open("/dev/null")
                 .expect("the null device")
                 .into(),
+            offset: 0,
             bytes: buffer.region().bytes.lock().unwrap().len() as u64,
             exporter: Rc::new(Arc::clone(&buffer.memory)),
         }))
@@ -2255,4 +2257,121 @@ fn a_fake_exports_exactly_the_mechanisms_it_declares() {
             &log, 1, specs[1],
         ));
     }
+}
+
+/// POOT-1690 (R2): two handles opened on one physical PCI GPU (`0000:c6:00.0`, such as ROCm + Vulkan or
+/// Vulkan + wgpu on one iGPU) share one physical GPU pool: `Coordinator::load_weights` refuses before any
+/// allocation when their distinct homes exceed either the shared pool's static ceiling
+/// (`AccountingError::SharedDeviceCapacityExceeded`) or its live free bytes
+/// (`CoordinatorError::SharedDeviceMemory`), even though each handle fits its own budget and `free_memory_bytes`
+/// and the host's `MemTotal` and `MemAvailable - HOST_RESERVE_BYTES` hold the sum.
+///
+/// Mutations, each red: omit `on_pci` in `Coordinator::admit_memory` (the `2 * home - 1` static ceiling case
+/// allocates); omit the `ranks_by_pci` loop in `Coordinator::admit_memory` (the `2 * home - 1` live free-bytes
+/// case allocates).
+#[test]
+fn two_handles_on_one_pci_gpu_are_bounded_by_its_pool_ceiling_and_live_free_bytes() {
+    let (graph, store, map) = step_graph();
+    let home = (ROWS * WIDTH * 4) as u64;
+    let igpu = poot_target::PciAddress {
+        domain: 0,
+        bus: 0xc6,
+        device: 0,
+        function: 0,
+    };
+    let plan_set = {
+        let specs = [
+            Spec::ample(MemoryDomain::Host),
+            Spec::ample(MemoryDomain::Host),
+        ];
+        coordinator(&Arc::new(Log::default()), specs).target_set()
+    };
+    let plan = planned(&graph, &plan_set);
+
+    let load_ceiling = |pool_ceiling: u64| {
+        let mut specs = [
+            Spec::ample(MemoryDomain::Host),
+            Spec::ample(MemoryDomain::Host),
+        ];
+        specs[0].target = nvidia(pool_ceiling);
+        specs[1].target = nvidia(home);
+        for spec in &mut specs {
+            spec.topology = spec.topology.at_pci(Queried::Known(igpu));
+        }
+        let log = Arc::new(Log::default());
+        let mut coord = coordinator(&log, specs);
+        let result = coord
+            .load_weights(
+                Arc::clone(&store),
+                Arc::clone(&map),
+                Some(Arc::clone(&plan)),
+            )
+            .map(drop);
+        (result, log.allocations())
+    };
+    let (fits, allocations) = load_ceiling(2 * home);
+    fits.expect("the shared GPU pool holds both separate homes");
+    assert_eq!(allocations, 2);
+
+    let (short, allocations) = load_ceiling(2 * home - 1);
+    let error = short.expect_err("one byte over the shared physical GPU pool ceiling");
+    assert!(
+        matches!(
+            &error,
+            ExecError::Coordinator(refused) if matches!(
+                **refused,
+                CoordinatorError::Capacity(AccountingError::SharedDeviceCapacityExceeded {
+                    pci,
+                    required,
+                    usable,
+                }) if pci == igpu && required == 2 * home && usable == 2 * home - 1
+            )
+        ),
+        "{error:?}"
+    );
+    assert_eq!(allocations, 0);
+
+    let load_live = |pool_free: u64| {
+        let mut specs = [
+            Spec::ample(MemoryDomain::Host),
+            Spec::ample(MemoryDomain::Host),
+        ];
+        specs[0].free = Some(pool_free);
+        specs[1].free = Some(home);
+        for spec in &mut specs {
+            spec.topology = spec.topology.at_pci(Queried::Known(igpu));
+        }
+        let log = Arc::new(Log::default());
+        let mut coord = coordinator(&log, specs);
+        let result = coord
+            .load_weights(
+                Arc::clone(&store),
+                Arc::clone(&map),
+                Some(Arc::clone(&plan)),
+            )
+            .map(drop);
+        (result, log.allocations())
+    };
+    let (fits_live, allocations) = load_live(2 * home);
+    fits_live.expect("live shared GPU pool headroom holds both separate homes");
+    assert_eq!(allocations, 2);
+
+    let (short_live, allocations) = load_live(2 * home - 1);
+    let error =
+        short_live.expect_err("one byte over the shared physical GPU pool's live free memory");
+    assert!(
+        matches!(
+            &error,
+            ExecError::Coordinator(refused) if matches!(
+                **refused,
+                CoordinatorError::SharedDeviceMemory {
+                    pci,
+                    need,
+                    free,
+                } if pci == igpu && need == 2 * home && free == 2 * home - 1
+            )
+        ),
+        "{error:?}"
+    );
+    assert_eq!(allocations, 0);
 }

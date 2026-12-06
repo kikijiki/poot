@@ -90,9 +90,9 @@ fn interpret(storage: BufferStorage, k: usize, rows: u32, depth: u32) -> Vec<u32
         .collect()
 }
 
-/// Mutation: in `gemv_body` run the products of rows after the first in reverse order of the run (the `MUTATION`
-/// line); every row count above one goes red. Mutation: drop the `fits` guard of the prefetch block; the last
-/// row's prefetch reads past the weight and the interpreter faults.
+/// Mutation: in `RunLoop::accumulate` (`contraction/gemv.rs`) run the products of rows after the first in reverse order
+/// of the run; every row count above one goes red. Mutation: drop the `fits` guard of the prefetch block in
+/// `emit_full_runs`; the last row's prefetch reads past the weight and the interpreter faults.
 #[test]
 fn dense_rows_and_depth_do_not_change_a_rows_sum() {
     for storage in [

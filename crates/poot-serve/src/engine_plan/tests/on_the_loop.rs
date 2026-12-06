@@ -15,7 +15,7 @@ use crate::lifecycle::{GenerationRequest, submit_admin};
 use crate::metrics::Metrics;
 use crate::startup::new_metrics;
 use crate::tests::exposition::series;
-use crate::tests::qwen2_fixture::{qwen2, write_adapter};
+use crate::tests::qwen2_fixture::{qwen2, tied_qwen2, write_adapter};
 use crate::tests::submit_one;
 use crate::types::{AdminRequest, EngineMsg, EngineView, PromptInput, Served};
 
@@ -25,7 +25,7 @@ pub(super) struct Running {
     pub(super) metrics: Arc<Metrics>,
     /// The health the loop writes.
     pub(super) health: EngineHealth,
-    thread: std::thread::JoinHandle<()>,
+    thread: std::thread::JoinHandle<(u64, u64)>,
 }
 
 impl Running {
@@ -33,6 +33,16 @@ impl Running {
     /// `step_gate`.
     pub(super) fn start(
         model: Arc<ModelHandle>,
+        add_gate: Option<Gate>,
+        step_gate: Option<Gate>,
+    ) -> Self {
+        Self::start_with_args(model, args(BackendChoice::Wgpu), add_gate, step_gate)
+    }
+
+    /// Serve `model` with explicit [`EngineArgs`] over a fixture device.
+    pub(super) fn start_with_args(
+        model: Arc<ModelHandle>,
+        engine_args: EngineArgs,
         add_gate: Option<Gate>,
         step_gate: Option<Gate>,
     ) -> Self {
@@ -59,8 +69,7 @@ impl Running {
                     add_gate,
                     step_gate,
                 };
-                let (started, _) =
-                    build_with(&args(BackendChoice::Wgpu), &model, executor, roomy, &health);
+                let (started, _) = build_with(&engine_args, &model, executor, roomy, &health);
                 let Started { plan, driver } = started.expect("the plan builds");
                 let mut metrics = new_metrics(
                     "fixture".to_string(),
@@ -76,12 +85,13 @@ impl Running {
                 started_tx
                     .send((Arc::clone(&metrics), view.clone()))
                     .expect("the row waits");
-                run_engine_thread(
+                let finished = run_engine_thread(
                     DriverEngine::new(driver, model, view, &health),
                     queue,
                     &metrics,
                     &health,
                 );
+                (finished.chains(), finished.waits())
             })
         };
         let (metrics, view) = started_rx
@@ -105,9 +115,14 @@ impl Running {
 
     /// Close the queue and wait for the loop to end, so everything it publishes is published.
     pub(super) fn stop(self) -> Arc<Metrics> {
+        self.stop_with_stats().0
+    }
+
+    /// Close the queue and wait for the loop to end, returning `(metrics, chains, waits)`.
+    pub(super) fn stop_with_stats(self) -> (Arc<Metrics>, u64, u64) {
         drop(self.served);
-        self.thread.join().expect("the engine thread ends");
-        self.metrics
+        let (chains, waits) = self.thread.join().expect("the engine thread ends");
+        (self.metrics, chains, waits)
     }
 }
 
@@ -439,4 +454,230 @@ fn a_request_refused_for_lack_of_kv_room_publishes_the_prefix_blocks_it_evicted(
     drop(engine_tx);
     thread.join().expect("the engine thread ends");
     assert_eq!(kv_series(&metrics), (0.0, 0.0));
+}
+
+/// POOT-1661: end-to-end chained decode through `EnginePlan::build`, `DriverEngine`, and
+/// `run_engine_thread` on a tied generative checkpoint:
+/// 1. Plain greedy and penalized decode run `RowWork::Chain` (`driver.stats().chains > 0`), execute
+///    strictly fewer host waits than unchained decode, and produce identical tokens.
+/// 2. Guided decoding and logprobs requests fall back cleanly to unchained `Work::Decode` with
+///    `chains == 0` while returning valid constrained / logprob completions.
+/// 3. Stop-sequence truncation and short `max_new` (`remaining < max_chain` and `remaining == 1`)
+///    stream and commit exact prefixes.
+/// 4. Hot-loaded LoRA adapters (`AdminRequest::Load`) prepare with `chain: caps.chain` so
+///    `view.caps().chain` stays set and adapter requests also run chained decode.
+///
+/// Mutations: make `DriverEngine::max_chain` return `None` (`chains == 0` and wait reduction fails);
+/// pass `chain: None` in `DriverEngine::prepare_adapters` (`view.caps().chain` drops to `None` after
+/// LoRA load and the adapter request runs unchained).
+#[test]
+fn chained_decode_runs_through_the_production_loop_with_fallbacks_stops_and_lora() {
+    let depth = NonZeroUsize::new(4).unwrap();
+    let (model, fixture) = tied_qwen2();
+    let req = |max_new: usize, sampler: Sampler, stop: Vec<String>, stream: bool, adapter| {
+        GenerationRequest {
+            prompt: PromptInput::text(vec![1, 2, 3]),
+            max_new,
+            sampler,
+            stop,
+            ignore_eos: true,
+            stream,
+            lora_adapter: adapter,
+        }
+    };
+
+    // 1. Unchained baseline vs chained decode (greedy + penalized): exact token parity,
+    //    `chains > 0`, and strictly fewer host waits.
+    let unchained_engine =
+        Running::start_with_args(Arc::clone(&model), args(BackendChoice::Wgpu), None, None);
+    let baseline_greedy = submit_one(
+        &unchained_engine.served.engine,
+        &unchained_engine.metrics,
+        req(9, Sampler::greedy(), Vec::new(), false, AdapterRef::Base),
+        &|| false,
+        |_, _| GenerationControl::Continue(()),
+    )
+    .expect("unchained greedy");
+    let baseline_penalized = submit_one(
+        &unchained_engine.served.engine,
+        &unchained_engine.metrics,
+        req(
+            9,
+            Sampler::greedy().with_penalties(1.0, 0.5, 0.0),
+            Vec::new(),
+            false,
+            AdapterRef::Base,
+        ),
+        &|| false,
+        |_, _| GenerationControl::Continue(()),
+    )
+    .expect("unchained penalized");
+    let (_, baseline_chains, baseline_waits) = unchained_engine.stop_with_stats();
+    assert_eq!(baseline_chains, 0);
+
+    let chained_engine = Running::start_with_args(
+        Arc::clone(&model),
+        args(BackendChoice::Wgpu).with_decode_chain_steps(Some(depth)),
+        None,
+        None,
+    );
+    assert_eq!(chained_engine.served.view.caps().chain, Some(depth));
+    let chained_greedy = submit_one(
+        &chained_engine.served.engine,
+        &chained_engine.metrics,
+        req(9, Sampler::greedy(), Vec::new(), false, AdapterRef::Base),
+        &|| false,
+        |_, _| GenerationControl::Continue(()),
+    )
+    .expect("chained greedy");
+    let chained_penalized = submit_one(
+        &chained_engine.served.engine,
+        &chained_engine.metrics,
+        req(
+            9,
+            Sampler::greedy().with_penalties(1.0, 0.5, 0.0),
+            Vec::new(),
+            false,
+            AdapterRef::Base,
+        ),
+        &|| false,
+        |_, _| GenerationControl::Continue(()),
+    )
+    .expect("chained penalized");
+    let (_, chained_chains, chained_waits) = chained_engine.stop_with_stats();
+    assert_eq!(chained_greedy.tokens, baseline_greedy.tokens);
+    assert_eq!(chained_penalized.tokens, baseline_penalized.tokens);
+    assert_eq!(
+        chained_chains, 4,
+        "two 9-token requests each do 1 prefill + two 4-step chains"
+    );
+    assert!(
+        chained_waits < baseline_waits,
+        "chained waits ({chained_waits}) must be below unchained waits ({baseline_waits})"
+    );
+
+    // 2. Guided decoding and logprobs fall back to unchained decode (`chains == 0`).
+    let fallback_engine = Running::start_with_args(
+        Arc::clone(&model),
+        args(BackendChoice::Wgpu).with_decode_chain_steps(Some(depth)),
+        None,
+        None,
+    );
+    let constraint = model
+        .text()
+        .build_regex_constraint(".*")
+        .expect("regex constraint");
+    let guided = submit_one(
+        &fallback_engine.served.engine,
+        &fallback_engine.metrics,
+        req(
+            4,
+            Sampler::greedy().with_constraint(constraint),
+            Vec::new(),
+            false,
+            AdapterRef::Base,
+        ),
+        &|| false,
+        |_, _| GenerationControl::Continue(()),
+    )
+    .expect("guided request succeeds on chained engine");
+    assert!(!guided.tokens.is_empty());
+    let with_logprobs = submit_one(
+        &fallback_engine.served.engine,
+        &fallback_engine.metrics,
+        req(
+            5,
+            Sampler::greedy().with_logprobs(2),
+            Vec::new(),
+            false,
+            AdapterRef::Base,
+        ),
+        &|| false,
+        |_, _| GenerationControl::Continue(()),
+    )
+    .expect("logprobs request succeeds on chained engine");
+    assert_eq!(with_logprobs.logprobs.len(), 5);
+    let (_, fallback_chains, _) = fallback_engine.stop_with_stats();
+    assert_eq!(
+        fallback_chains, 0,
+        "guided and logprobs requests must never enter RowWork::Chain"
+    );
+
+    // 3. Streaming stop-sequence truncation mid-chain, short remaining (`max_new = 3`), and
+    //    hot-loaded LoRA adapter preserving `caps.chain` and chaining adapter decode.
+    let lora_engine = Running::start_with_args(
+        Arc::clone(&model),
+        args(BackendChoice::Wgpu).with_decode_chain_steps(Some(depth)),
+        None,
+        None,
+    );
+    // Stop after the 3rd generated token (mid-chain: prefill yields 1, chain yields 4).
+    let mut prompt_and_three = vec![1u32, 2, 3];
+    prompt_and_three.extend_from_slice(&baseline_greedy.tokens[..3]);
+    let stop_str = model
+        .text()
+        .generated_text(&prompt_and_three, 3)
+        .expect("three-token stop string");
+    let mut streamed = String::new();
+    let stopped = submit_one(
+        &lora_engine.served.engine,
+        &lora_engine.metrics,
+        req(9, Sampler::greedy(), vec![stop_str], true, AdapterRef::Base),
+        &|| false,
+        |piece, _| {
+            streamed.push_str(piece);
+            GenerationControl::Continue(())
+        },
+    )
+    .expect("stop-sequence request");
+    assert_eq!(stopped.finish, crate::types::FinishReason::Stop);
+    assert_eq!(stopped.tokens, baseline_greedy.tokens[..3]);
+    assert_eq!(streamed, stopped.text);
+
+    // `max_new = 3`: 1 prefill + 1 chain of 2 (shrunk from 4).
+    let shrunk = submit_one(
+        &lora_engine.served.engine,
+        &lora_engine.metrics,
+        req(3, Sampler::greedy(), Vec::new(), false, AdapterRef::Base),
+        &|| false,
+        |_, _| GenerationControl::Continue(()),
+    )
+    .expect("shrunk chain");
+    assert_eq!(shrunk.tokens.len(), 3);
+
+    // Hot-load a PEFT LoRA adapter: `DriverEngine::prepare_adapters` must carry `chain: caps.chain`.
+    let adapter_dir = write_adapter(&fixture, 19, 4.0);
+    submit_admin(
+        &lora_engine.served.engine,
+        AdminRequest::Load {
+            name: "tuned".to_string(),
+            path: adapter_dir.to_string_lossy().into_owned(),
+        },
+    )
+    .expect("LoRA adapter loads on chained engine");
+    assert_eq!(
+        lora_engine.served.view.caps().chain,
+        Some(depth),
+        "loading a LoRA adapter keeps caps.chain prepared"
+    );
+    let adapter_ref = lora_engine
+        .served
+        .view
+        .adapter("tuned")
+        .expect("adapter published");
+    let adapted = submit_one(
+        &lora_engine.served.engine,
+        &lora_engine.metrics,
+        req(9, Sampler::greedy(), Vec::new(), false, adapter_ref),
+        &|| false,
+        |_, _| GenerationControl::Continue(()),
+    )
+    .expect("chained decode under LoRA adapter");
+    assert_eq!(adapted.tokens.len(), 9);
+    let (_, lora_chains, _) = lora_engine.stop_with_stats();
+    let _ = std::fs::remove_dir_all(&adapter_dir);
+    assert_eq!(
+        lora_chains, 4,
+        "1 chain for stopped + 1 shrunk chain + 2 chains for the 9-token LoRA request"
+    );
 }

@@ -60,6 +60,8 @@ features! {
     Encode => "encode steps",
     /// The paged KV pool.
     PagedKv => "the paged KV pool",
+    /// Chained decode steps run back to back on one device behind one host wait.
+    DecodeChain => "chained decode",
     /// A pipeline placement over several devices.
     PipelinePlacement => "a pipeline placement",
     /// A tensor-parallel placement over several devices.
@@ -169,6 +171,9 @@ const ONE_PLACEMENT: &str = "a driver has one placement";
 const NO_DRAFT_PROGRAM: &str = "prompt lookup runs no draft program";
 const DRAFT_PLACEMENT: &str =
     "the draft program's layers are not the target's, so the placement's cut names nothing in them";
+const CHAIN_AND_SPECULATION: &str =
+    "speculation verifies draft windows, while chained decode runs plain decode steps back to back";
+const CHAIN_SINGLE_DEVICE: &str = "chained decode carries each step's pick into the next on one device; multi-device placements run no chain";
 const MTP_BASE_WEIGHTS: &str = "the MTP layer drafts for the base weights, and an adapter changes \
                                 the target's effective weights";
 const SPLIT_ONE_EXECUTABLE: &str = "a width split plans the homes of one executable's carried state, so no second \
@@ -184,6 +189,7 @@ pub(super) const TABLE: &[Row] = &[
             (Feature::DraftModel, ONE_DRAFT_POLICY),
             (Feature::Mtp, ONE_DRAFT_POLICY),
             (Feature::RecurrentDraftState, NO_DRAFT_PROGRAM),
+            (Feature::DecodeChain, CHAIN_AND_SPECULATION),
         ],
     },
     Row {
@@ -194,6 +200,7 @@ pub(super) const TABLE: &[Row] = &[
                 Feature::RecurrentDraftState,
                 "a draft model's recurrent state cannot be rolled back, only the target's",
             ),
+            (Feature::DecodeChain, CHAIN_AND_SPECULATION),
             (Feature::PipelinePlacement, DRAFT_PLACEMENT),
             (Feature::TensorPlacement, DRAFT_PLACEMENT),
             (Feature::StepWidthPlacement, DRAFT_PLACEMENT),
@@ -203,6 +210,7 @@ pub(super) const TABLE: &[Row] = &[
         feature: Feature::Mtp,
         refuses: &[
             (Feature::Adapters, MTP_BASE_WEIGHTS),
+            (Feature::DecodeChain, CHAIN_AND_SPECULATION),
             (
                 Feature::PipelinePlacement,
                 "the MTP layer's hidden-state carry and cache sit on one device past the target's stages",
@@ -264,6 +272,14 @@ pub(super) const TABLE: &[Row] = &[
     Row {
         feature: Feature::PagedKv,
         refuses: &[],
+    },
+    Row {
+        feature: Feature::DecodeChain,
+        refuses: &[
+            (Feature::PipelinePlacement, CHAIN_SINGLE_DEVICE),
+            (Feature::TensorPlacement, CHAIN_SINGLE_DEVICE),
+            (Feature::StepWidthPlacement, CHAIN_SINGLE_DEVICE),
+        ],
     },
     Row {
         feature: Feature::PipelinePlacement,

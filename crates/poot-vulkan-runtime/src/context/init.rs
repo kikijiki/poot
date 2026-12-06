@@ -5,7 +5,9 @@ use crate::util::c_char_text;
 use crate::validation::Validation;
 use crate::{DeviceOwner, VulkanContext, VulkanError, validation};
 use ash::vk;
-use poot_runtime_common::vulkan_probe::{amd_vulkan_shader_core, device_local_heap_budget};
+use poot_runtime_common::vulkan_probe::{
+    amd_vulkan_shader_core, device_local_heap_budget, memory_domain, pci_address,
+};
 use poot_runtime_common::{BufferRole, MemoryCounterSnapshot};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -380,6 +382,10 @@ impl VulkanContext {
             perf_calibration,
         };
 
+        let memory_domain = memory_domain(props.device_type, &mem_props);
+        // SAFETY: `physical_device` is from this instance's own enumeration.
+        let pci_address = unsafe { pci_address(&owner.instance, physical_device) };
+
         Ok(VulkanContext {
             instance: owner.instance.clone(),
             device: owner.device.clone(),
@@ -392,6 +398,8 @@ impl VulkanContext {
             max_workgroup_count,
             device_caps,
             memory_budget: features.memory_budget(),
+            memory_domain,
+            pci_address,
             pipeline_cache: HashMap::new(),
             pipeline_builds: 0,
             graphs_recorded: AtomicUsize::new(0),
@@ -424,22 +432,13 @@ impl VulkanContext {
         self.graphs_recorded.load(Ordering::Relaxed)
     }
 
-    /// The memory topology of the selected physical device (POOT-1273): its domain, read from the adapter's
-    /// memory heaps and device type ([`poot_runtime_common::vulkan_probe::memory_domain`]), on a host of this
-    /// machine's memory; no share mechanism and no measured cost.
+    /// The memory topology of the selected physical device (POOT-1273, POOT-1690): its domain, read once from
+    /// the adapter's memory heaps and device type ([`poot_runtime_common::vulkan_probe::memory_domain`]), and
+    /// its PCI location (`VK_EXT_pci_bus_info`), on a host of this machine's memory; no share mechanism and no
+    /// measured cost.
     pub fn memory_topology(&self) -> poot_target::MemoryTopology {
-        // SAFETY: `self.physical_device` is valid for `self.instance`'s whole lifetime.
-        let (props, memory) = unsafe {
-            (
-                self.instance
-                    .get_physical_device_properties(self.physical_device),
-                self.instance
-                    .get_physical_device_memory_properties(self.physical_device),
-            )
-        };
-        poot_runtime_common::host_memory::memory_topology(
-            poot_runtime_common::vulkan_probe::memory_domain(props.device_type, &memory),
-        )
+        poot_runtime_common::host_memory::memory_topology(self.memory_domain)
+            .at_pci(self.pci_address)
     }
 
     /// The selected physical device's name (e.g. `"AMD Radeon Graphics (RADV GFX1151)"`), for diagnostics.

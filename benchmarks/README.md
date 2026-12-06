@@ -112,12 +112,12 @@ is under half the 10% noise band at the measured 0.35% per point, discards the a
 times; the row's `host_load` records the windows' mean and maximum, the load average and the number of discards with
 their loads. A cell that never runs quiet is an error row. Pinning the process to cores does not help and is not done.
 
-**Contention (POOT-1508).** The same meter records, per repeat, who else used the GPU: `gpu_busy_percent` before and in
+**Contention (POOT-1508).** The same meter records, per repeat, `MemAvailable` before and after the cell (`mem_available_before_bytes`, `mem_available_after_bytes`), the advisory lock holders of `/tmp/poot-gpu.lock` and `/tmp/poot-heavy.lock` before and after (`host_load.device_locks`), and who else used the GPU: `gpu_busy_percent` before and in
 every window, the engine time each foreign process holds (`/proc/<pid>/fdinfo`, `drm-engine-*`), the top consumers by
 process name in the first and last window, and every foreign process that started during the repeat. A window with a
-foreign GPU share over 5% (half the 10% noise band at a slope of at most 1) or a foreign CPU share over 10% makes the
-repeat `contended`; the names and the shares they held are in `host_load.contention`. A CPU-contended attempt is
-discarded and rerun as above; a GPU-contended one is kept and marked, and `compare` reports the cell unverified naming the
+foreign GPU share over 5% (half the 10% noise band at a slope of at most 1), a foreign CPU share over 10%, or a foreign
+holder on a device lock makes the repeat `contended`; the names and the shares they held are in `host_load.contention`. A CPU-contended attempt is
+discarded and rerun as above; a GPU-contended or lock-contended one is kept and marked, and `compare` reports the cell unverified naming the
 repeat and the contender (it is not dropped or reweighted). The Performance page excludes such a cell likewise.
 
 **Private runner.** `bench run` copies every repository-built runner once, before the first cell, and measures the copy:
@@ -370,8 +370,9 @@ pipelines, recordings, graph instantiations), as the work preparing the declared
 repeating it added, under one of three labelled states: `cold-process-empty-artifacts`,
 `cold-process-populated-artifacts`, `reused-prepared-driver`. Repeating the declared set must add no work to
 any layer. A layer no producer counts is `null` (Unknown) and makes the receipt incomplete for it; the poot
-runner counts plan, entries and recordings and the artifact cache directory (`POOT_KERNEL_CACHE_DIR`), and
-reports the rest as Unknown. Pass `--prepared-state` to declare the state.
+runner counts plan, entries, artifact builds and recordings from the engine (and starting cache entries in
+`POOT_KERNEL_CACHE_DIR` when the cache is enabled), and reports the rest as Unknown. Pass `--prepared-state`
+to declare the state.
 
 `performance-bank/` is the small bank's source: `cases.json` defines each case (shape, storage, numerics,
 token fixture, cache condition, schedules) once, for the validator and for the backend runners
@@ -384,6 +385,7 @@ case and backend, a verified baseline receipt or the case as missing/refused wit
 ```bash
 python3 harness/performance_bank.py                       # validate identities, claims and receipt files
 python3 harness/performance_bank.py --stamp               # restamp identities after an intended case edit
+python3 harness/performance_bank.py --compare BASE CAND   # compare two bank kernel receipts on device_us
 flock /tmp/poot-gpu.lock python3 harness/performance_bank.py --record dense-decode-gemv wgpu \
     --wrap "poot-cargo nix develop -c"                    # measure on this device, register the receipt
 ```
@@ -398,7 +400,10 @@ wall `kernel` cell when the device reports timestamps: `device_us`, the sum of t
 device clock, measured on a second engine over a device built with timing (so its per-dispatch timestamp work never
 lands in the wall numbers). A claim then states `device_tflop_per_s` too, the same work over the median
 `device_us`, which judges the kernel without the output readback; a device with no timestamps records no device
-cell and states none.
+cell and states none. Bank kernel comparisons (`performance_bank.compare_kernel_receipts` / `--compare`) judge
+`device_us` only and fail (`INVALID`) any kernel claim that lacks device time; wall time never stands in for device
+time. Unmeasured cases (such as `packed-decode-gemv`) stay explicitly unmeasured and are not claimed covered by f32
+request-level receipts.
 The bank directory's `request-level/` receipts hold the poot runner's own decode-curve lines from the three preparation states on one device (qwen2.5-0.5b, wgpu): measurements, not claims, so `receipts.json` does not list them.
 Hardware numbers are recorded with their noise: a baseline taken next to other GPU work shows it, and the
 uncertainty rule above then calls a later comparison unverified instead of passing it.
