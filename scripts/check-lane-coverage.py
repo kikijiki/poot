@@ -63,8 +63,8 @@ NEXTEST_CONFIG = ROOT / ".config" / "nextest.toml"
 # The features the device lanes build, named here so the listing sees the tests that exist only under them
 # (R2-L13-012). A lane may ask for no other, except through the NPU shell: `poot-npu/xdna` needs `nix develop .#npu`
 # (XRT), so its listings run there.
-FEATURES = "poot-npu/vpu,poot-serve/vpu"
-NPU_FEATURES = "poot-npu/xdna,poot-npu/vpu"
+FEATURES = "poot-npu/vpu,poot-npu-rows/vpu,poot-serve/vpu"
+NPU_FEATURES = "poot-npu/xdna,poot-npu/vpu,poot-npu-rows/xdna,poot-npu-rows/vpu"
 XDNA_FEATURE = "poot-npu/xdna"
 # A host with no NPU shell sets this to skip the xdna listings, as `just npu-build` does.
 ALLOW_NO_NPU_SHELL = "POOT_ALLOW_NO_NPU_SHELL"
@@ -380,13 +380,13 @@ def nextest_listing(filterset: str) -> dict:
         print(f"{ALLOW_NO_NPU_SHELL}=1: the xdna rows are not listed", file=sys.stderr)
         return listing
     npu = run_listing([
-        "nix", "develop", ".#npu", "-c", "cargo", "nextest", "list", "-p", "poot-npu", "--lib", "--bins", "--tests",
-        "--features", NPU_FEATURES, "--message-format", "json", "-E", filterset,
+        "nix", "develop", ".#npu", "-c", "cargo", "nextest", "list", "-p", "poot-npu", "-p", "poot-npu-rows",
+        "--lib", "--bins", "--tests", "--features", NPU_FEATURES, "--message-format", "json", "-E", filterset,
     ])  # fmt: skip
     listing["rust-suites"] = {
         binary: suite
         for binary, suite in listing["rust-suites"].items()
-        if suite["package-name"] != "poot-npu"
+        if suite["package-name"] not in ("poot-npu", "poot-npu-rows")
     } | npu["rust-suites"]
     return listing
 

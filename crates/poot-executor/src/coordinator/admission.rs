@@ -8,9 +8,12 @@
 //! also between devices that each have memory of their own. What is held is read from the devices' own
 //! live counters; what is new is sized from the programs before anything is allocated. Three facts must
 //! agree: each domain's total fits its capacity and what each device addresses fits its budget
-//! ([`admit_capacity`]); what is new in the host's memory fits what the host can still give now; and what
+//! ([`admit_capacity`]); what is new in the host's memory (including the native-object bound of each
+//! `Host` device's recordings and new host staging) fits what the host can still give now beyond its
+//! [`HOST_RESERVE_BYTES`] floor; and what
 //! is new on a device fits what its runtime says is free now. The middle one is what a per-device check
-//! cannot see: two devices of the host's memory can each have room while their sum does not.
+//! cannot see: two devices of the host's memory can each pass their own floor while their sum starves the
+//! host.
 //!
 //! A device that only records ([`MemoryBound::RecordsOnly`]) owns no memory, so none of what it is asked
 //! to allocate enters any of the three. The coordinator's own staging buffers are real whatever its
@@ -25,6 +28,7 @@ use poot_graph_plan::multi_device::{
 };
 use poot_graph_plan::staged::StagedProgram;
 use poot_runtime_common::BufferRole;
+use poot_runtime_common::host_memory::HOST_RESERVE_BYTES;
 use poot_target::{MemoryDomain, ShareMechanism};
 
 use super::{Coordinator, CoordinatorError, Executable};
@@ -156,12 +160,13 @@ impl Coordinator {
         let records_only = |rank: usize| bounds[rank] == MemoryBound::RecordsOnly;
         let new_in_host = (0..self.parts.len())
             .filter(|&rank| !records_only(rank) && domain_of(rank) == DomainKey::Host)
-            .map(|rank| total(&demand.allocated[rank]))
+            .map(|rank| total(&demand.allocated[rank]).saturating_add(demand.objects[rank]))
             .fold(demand.staging, u64::saturating_add);
         if new_in_host > 0 {
             let free = self
                 .host_free_bytes()
-                .ok_or(CoordinatorError::UnknownHostMemory { need: new_in_host })?;
+                .ok_or(CoordinatorError::UnknownHostMemory { need: new_in_host })?
+                .saturating_sub(HOST_RESERVE_BYTES);
             if new_in_host > free {
                 return Err(CoordinatorError::HostMemory {
                     need: new_in_host,

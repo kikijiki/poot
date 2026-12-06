@@ -19,10 +19,9 @@ use poot_models::registry::Registry;
 use crate::admin::LoraAdminPolicy;
 use crate::api::{
     ApiError, ChatReq, CompletionReq, Constraints, MAX_CHOICES, MAX_LOGPROBS, MAX_NEW_TOKENS_CAP,
-    MAX_STOP_SEQUENCES, RefusalKind, ReplyId, ReplyKind, RequestBody, ResponseFormatConstraint,
-    Stop, apply_guided, clamp_logprobs, clamp_n, default_max, parse_request, parse_tool_calls,
-    reject_unsupported_modality, resolve_forced_tools, response_format_constraint, sampler_of,
-    tool_call_stream_deltas,
+    MAX_STOP_SEQUENCES, RefusalKind, ReplyId, ReplyKind, RequestBody, ResponseFormat, Stop,
+    apply_guided, clamp_logprobs, clamp_n, default_max, parse_request, parse_tool_calls,
+    reject_unsupported_modality, resolve_forced_tools, sampler_of, tool_call_stream_deltas,
 };
 use crate::batch::commit::{SlotFate, commit_tokens};
 use crate::batch::engine::{
@@ -47,7 +46,9 @@ use crate::lifecycle::{
     CANCELLATION_SETTLE_TIMEOUT, GenerationRequest, WorkerRegistry, deadline_after,
     drain_cancellation_requested, reset_drain_cancellation, submit,
 };
-use crate::metrics::{CacheMetrics, Histogram, Metrics, SpeculativeMetrics, TimingMetrics};
+use crate::metrics::{
+    CacheMetrics, Histogram, Metrics, SpeculativeMetrics, TimingMetrics, WaitingJobs,
+};
 use crate::types::{
     Completion, EngineMsg, EngineView, Failure, FinishReason, GenEvent, GenerationError, Job,
     PerTokenInfo, PromptInput, SHUTDOWN, Served, terminal_delivery_probe,
@@ -118,8 +119,10 @@ where
             stop,
             stream,
             reply,
+            queued,
             ..
         } = *job;
+        drop(queued);
         let decode_start = Instant::now();
         let mut last_token: Option<Instant> = None;
         let mut token_idx = 0usize;
@@ -644,6 +647,7 @@ pub(crate) fn test_metrics(model: &str) -> Metrics {
         requests_cancelled: AtomicU64::new(0),
         requests_errored: AtomicU64::new(0),
         inflight: AtomicU64::new(0),
+        waiting: WaitingJobs::default(),
         ttft: Histogram::new(),
         itl: Histogram::new(),
         e2e: Histogram::new(),

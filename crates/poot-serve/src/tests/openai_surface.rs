@@ -498,9 +498,9 @@ fn two_calls_codec() -> poot_text::TextCodec {
     .expect("build the SPM codec")
 }
 
-/// `parallel_tool_calls: true` is what the server does: it limits no reply to one call, and every call
-/// the model's reply holds comes back, streamed and not. Mutation: keep the first parsed call in
-/// `parse_tool_calls` (`.take(1)`).
+/// `parallel_tool_calls: true` is what the server does on an unforced reply: it caps no unforced reply
+/// at one call, and every call the model's reply holds comes back, streamed and not. Mutation: keep the
+/// first parsed call in `parse_tool_calls` (`.take(1)`).
 #[test]
 fn every_tool_call_of_a_reply_is_returned() {
     let mut engine = counting().picking(|_, committed| vec![3 + committed as u32]);
@@ -995,6 +995,548 @@ fn a_non_finite_sampling_number_is_refused_naming_its_field() {
         serde_json::from_str(r#"{"prompt":"a","max_tokens":1,"temperature":3.4e38,"seed":7}"#)
             .unwrap(),
     )]);
+    assert_eq!(
+        status_line(&responses[0]),
+        "HTTP/1.1 200 OK",
+        "{}",
+        responses[0]
+    );
+    assert!(!events.is_empty());
+}
+
+/// POOT-1689 R2-1a: every refusal that names a client value cuts a long value short, on all four model
+/// routes: `lora_adapter` (with or without loaded adapters), `response_format.type`, string `tool_choice`,
+/// a non-text content part's `type`, embeddings `pooling` and `encoding_format`, `guided_json` `$ref` and
+/// `type` (direct and through forced `tools`), `guided_grammar` rule names and `guided_regex` patterns.
+#[test]
+fn refusals_clip_long_values_across_every_route() {
+    let long = "v".repeat(1 << 20);
+    let med = "v".repeat(4_000);
+    let pat = format!("(a|b)*a(a|b){{17}}{}", "v".repeat(3_000));
+    let check_bounded = |served: &Arc<Served>,
+                         metrics: &Arc<Metrics>,
+                         label: &str,
+                         path: &str,
+                         body: String,
+                         expected_type: &str,
+                         needle: &str| {
+        let response = roundtrip(served, metrics, "POST", path, &body);
+        assert_eq!(
+            status_line(&response),
+            "HTTP/1.1 400 Bad Request",
+            "{label}"
+        );
+        let parsed = json_body(&response);
+        assert_eq!(parsed["error"]["type"], expected_type, "{label}: {parsed}");
+        let message = parsed["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.contains(needle),
+            "{label}: {needle:?} missing from {} bytes",
+            message.len()
+        );
+        assert!(
+            message.contains("vvv..."),
+            "{label}: clipped prefix missing from {message:?}"
+        );
+        assert!(
+            message.len() < 1024,
+            "{label}: error echoed {} bytes",
+            message.len()
+        );
+    };
+
+    let metrics = Arc::new(test_metrics("surface-model"));
+    let (served, thread) = serve_with_fake(counting(), tiny_model(), &metrics);
+    for (label, path, body, expected_type, needle) in [
+        (
+            "lora_adapter without lora caps",
+            COMPLETIONS,
+            serde_json::json!({ "prompt": "a", "lora_adapter": long }).to_string(),
+            "invalid_request_error",
+            "unknown lora_adapter",
+        ),
+        (
+            "response_format.type",
+            CHAT,
+            serde_json::json!({
+                "messages": [{ "role": "user", "content": "a" }],
+                "response_format": { "type": long },
+            })
+            .to_string(),
+            "invalid_request_error",
+            "unknown response_format type",
+        ),
+        (
+            "string tool_choice",
+            CHAT,
+            serde_json::json!({
+                "messages": [{ "role": "user", "content": "a" }],
+                "tool_choice": long,
+            })
+            .to_string(),
+            "invalid_request_error",
+            "unknown tool_choice",
+        ),
+        (
+            "non-text content part type",
+            CHAT,
+            serde_json::json!({
+                "messages": [{ "role": "user", "content": [{ "type": long }] }],
+            })
+            .to_string(),
+            "unsupported_capability",
+            "content part",
+        ),
+        (
+            "embeddings pooling",
+            "/v1/embeddings",
+            serde_json::json!({ "input": "a", "pooling": long }).to_string(),
+            "invalid_request_error",
+            "unknown pooling",
+        ),
+        (
+            "embeddings encoding_format",
+            "/v1/embeddings",
+            serde_json::json!({ "input": "a", "encoding_format": long }).to_string(),
+            "invalid_request_error",
+            "unknown encoding_format",
+        ),
+        (
+            "guided_json dangling $ref",
+            COMPLETIONS,
+            serde_json::json!({
+                "prompt": "a",
+                "guided_json": { "$ref": format!("#/$defs/{med}") },
+            })
+            .to_string(),
+            "invalid_request_error",
+            "$ref",
+        ),
+        (
+            "guided_json recursive $ref",
+            COMPLETIONS,
+            serde_json::json!({
+                "prompt": "a",
+                "guided_json": {
+                    "$defs": { (&med): { "$ref": format!("#/$defs/{med}") } },
+                    "$ref": format!("#/$defs/{med}"),
+                },
+            })
+            .to_string(),
+            "invalid_request_error",
+            "recursive $ref",
+        ),
+        (
+            "guided_json unsupported type",
+            COMPLETIONS,
+            serde_json::json!({
+                "prompt": "a",
+                "guided_json": { "type": med },
+            })
+            .to_string(),
+            "invalid_request_error",
+            "unsupported type",
+        ),
+        (
+            "guided_grammar undefined rule",
+            COMPLETIONS,
+            serde_json::json!({
+                "prompt": "a",
+                "guided_grammar": format!("root ::= {med}"),
+            })
+            .to_string(),
+            "invalid_request_error",
+            "never defined",
+        ),
+        (
+            "guided_regex blow-up pattern",
+            COMPLETIONS,
+            serde_json::json!({
+                "prompt": "a",
+                "guided_regex": pat,
+            })
+            .to_string(),
+            "invalid_request_error",
+            "compile guided regex",
+        ),
+    ] {
+        check_bounded(&served, &metrics, label, path, body, expected_type, needle);
+    }
+    assert!(thread.finish(served).events().is_empty());
+
+    // Second branch of `resolve_lora_adapter`: the engine has adapter generations, and the name is absent.
+    let model = tiny_model();
+    let mut caps = default_caps(&model, 1);
+    caps.lora = Some(poot_llm::driver::LoraCaps { generations: 1 });
+    let metrics = Arc::new(test_metrics("surface-model"));
+    let (served, thread) = serve_with_fake_caps(counting(), model, caps, &metrics);
+    check_bounded(
+        &served,
+        &metrics,
+        "lora_adapter with lora caps",
+        COMPLETIONS,
+        serde_json::json!({ "prompt": "a", "lora_adapter": long }).to_string(),
+        "invalid_request_error",
+        "no loaded adapter has that name",
+    );
+    assert!(thread.finish(served).events().is_empty());
+
+    // Forced tool call whose schema carries a 1 MiB `$ref` (not bounded by `MAX_GUIDED_SCHEMA_BYTES`).
+    let mut engine = counting();
+    engine.codec = Some(two_calls_codec());
+    let path = write_tiny_gguf();
+    let chatml_model = load_handle(&path);
+    let _ = std::fs::remove_file(&path);
+    let metrics = Arc::new(test_metrics("surface-model"));
+    let (served, thread) = serve_with_fake(engine, chatml_model, &metrics);
+    let forced_body = serde_json::json!({
+        "messages": [{ "role": "user", "content": "a" }],
+        "tool_choice": "required",
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "f",
+                "parameters": { "$ref": format!("#/$defs/{long}") },
+            }
+        }],
+    })
+    .to_string();
+    let response = roundtrip(&served, &metrics, "POST", CHAT, &forced_body);
+    assert_eq!(status_line(&response), "HTTP/1.1 400 Bad Request");
+    let message = json_body(&response)["error"]["message"]
+        .as_str()
+        .expect("a message")
+        .to_string();
+    assert!(
+        message.len() < 1024,
+        "forced tool error echoed {} bytes",
+        message.len()
+    );
+    assert!(thread.finish(served).events().is_empty());
+}
+
+/// POOT-1689 R2-1b: a malformed `response_format` (such as a bare `"json_object"` string, `{}` with no
+/// `type`, `{"type": 5}`, an extra unknown key, or a malformed `json_schema` wrapper) is refused as a 400
+/// naming its field instead of silently serving unconstrained, even when a higher-precedence `guided_*`
+/// field is also present. Also covers wrong-typed `guided_json` and `tools`.
+#[test]
+fn a_malformed_response_format_is_refused_naming_its_field() {
+    let bad_formats = [
+        (
+            serde_json::json!("json_object"),
+            "`response_format` is not a JSON object",
+        ),
+        (
+            serde_json::json!(5),
+            "`response_format` is not a JSON object",
+        ),
+        (
+            serde_json::json!([]),
+            "`response_format` is not a JSON object",
+        ),
+        (
+            serde_json::json!({}),
+            "missing field `response_format.type`",
+        ),
+        (
+            serde_json::json!({ "type": null }),
+            "missing field `response_format.type`",
+        ),
+        (serde_json::json!({ "type": 5 }), "`response_format.type`: "),
+        (
+            serde_json::json!({ "type": "text", "extra": 1 }),
+            "`response_format.extra`",
+        ),
+        (
+            serde_json::json!({ "type": "json_schema" }),
+            "missing field `response_format.json_schema`",
+        ),
+        (
+            serde_json::json!({ "type": "json_schema", "json_schema": 5 }),
+            "`response_format.json_schema` is not a JSON object",
+        ),
+        (
+            serde_json::json!({ "type": "json_schema", "json_schema": { "name": "r" } }),
+            "missing field `response_format.json_schema.schema`",
+        ),
+        (
+            serde_json::json!({ "type": "json_schema", "json_schema": { "schema": 5 } }),
+            "`response_format.json_schema.schema`: ",
+        ),
+        (
+            serde_json::json!({
+                "type": "json_schema",
+                "json_schema": { "name": 5, "schema": { "type": "integer" } },
+            }),
+            "`response_format.json_schema.name`: ",
+        ),
+        (
+            serde_json::json!({
+                "type": "json_schema",
+                "json_schema": { "strict": "yes", "schema": { "type": "integer" } },
+            }),
+            "`response_format.json_schema.strict`: ",
+        ),
+    ];
+    for (rf, needle) in &bad_formats {
+        for stream in [false, true] {
+            let comp = with(
+                completion(),
+                serde_json::json!({ "stream": stream, "response_format": rf }),
+            );
+            let ch = with(
+                chat(),
+                serde_json::json!({ "stream": stream, "response_format": rf }),
+            );
+            assert_refused(&[
+                (COMPLETIONS, comp.to_string(), &[*needle]),
+                (CHAT, ch.to_string(), &[*needle]),
+            ]);
+        }
+    }
+    // Even alongside `guided_choice`, a malformed `response_format` or `guided_json` is refused at parse,
+    // and a non-array `tools` on chat is refused naming `tools`.
+    assert_refused(&[
+        (
+            COMPLETIONS,
+            with(
+                completion(),
+                serde_json::json!({ "guided_choice": ["a"], "response_format": "json_object" }),
+            )
+            .to_string(),
+            &["`response_format` is not a JSON object"],
+        ),
+        (
+            COMPLETIONS,
+            with(
+                completion(),
+                serde_json::json!({ "guided_choice": ["a"], "guided_json": 5 }),
+            )
+            .to_string(),
+            &["`guided_json`: "],
+        ),
+        (
+            CHAT,
+            with(chat(), serde_json::json!({ "tools": 5 })).to_string(),
+            &["`tools`: "],
+        ),
+    ]);
+
+    // Valid `response_format` shapes still succeed.
+    let valid_schema = serde_json::json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "flag",
+            "description": "single choice",
+            "strict": true,
+            "schema": { "enum": ["a"] }
+        }
+    });
+    let (responses, events) = exchange(&[
+        (
+            COMPLETIONS,
+            with(
+                completion(),
+                serde_json::json!({ "max_tokens": 1, "response_format": { "type": "text" } }),
+            ),
+        ),
+        (
+            CHAT,
+            with(
+                chat(),
+                serde_json::json!({ "max_tokens": 1, "response_format": valid_schema }),
+            ),
+        ),
+    ]);
+    for r in &responses {
+        assert_eq!(status_line(r), "HTTP/1.1 200 OK", "{r}");
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Open { .. }))
+            .count(),
+        2
+    );
+}
+
+/// An HF qwen2 checkpoint loaded through `ModelHandle::load` whose `config.json` declares two EOS tokens
+/// (`1` = `"</s>"` and `2` = `"<|endoftext|>"`) and whose byte-level tokenizer spells all ASCII bytes in
+/// the test plus the three UTF-8 bytes of `U+FFFD` (`0xEF`, `0xBF`, `0xBD`) and a literal `"\u{FFFD}"`
+/// piece.
+fn multi_eos_byte_model() -> Arc<ModelHandle> {
+    let registry = Registry::builtin().expect("shipped families register disjoint keys");
+    let entry = registry
+        .entries()
+        .iter()
+        .find(|entry| entry.family.as_str() == "qwen2")
+        .expect("qwen2 registered");
+    let mut fixture = poot_models::test_support::family_fixtures::base(entry.family);
+    fixture.config["eos_token_id"] = serde_json::json!([1, 2]);
+
+    let mut vocab = serde_json::Map::new();
+    vocab.insert("<unk>".into(), serde_json::json!(0));
+    vocab.insert("</s>".into(), serde_json::json!(1));
+    vocab.insert("<|endoftext|>".into(), serde_json::json!(2));
+    // Byte-level pieces for the characters under test: printable ASCII is itself; 0xEF, 0xBF, 0xBD are
+    // Latin-1 printable in GPT-2's `bytes_to_unicode`, so `char::from(byte)` decodes back to that byte.
+    let single_bytes: &[u8] = &[
+        b'a', b'b', b'x', b'<', b'/', b's', b'>', b'|', b'e', b'n', b'd', b'o', b'f', b't', 0xEF,
+        0xBF, 0xBD,
+    ];
+    for (idx, &b) in single_bytes.iter().enumerate() {
+        vocab.insert(char::from(b).to_string(), serde_json::json!(3 + idx));
+    }
+    // Whole literal U+FFFD in byte-level spelling (`\u{00ef}\u{00bf}\u{00bd}`).
+    vocab.insert(
+        "\u{00ef}\u{00bf}\u{00bd}".into(),
+        serde_json::json!(3 + single_bytes.len()),
+    );
+    let filled = 4 + single_bytes.len();
+    for id in filled..48 {
+        vocab.insert(format!("pad{id}"), serde_json::json!(id));
+    }
+    let tokenizer = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [
+            {
+                "id": 1, "content": "</s>", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            },
+            {
+                "id": 2, "content": "<|endoftext|>", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }
+        ],
+        "normalizer": null,
+        "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true },
+        "post_processor": null,
+        "decoder": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true },
+        "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<unk>" }
+    });
+    let dir =
+        std::env::temp_dir().join(format!("poot_serve_multi_eos_{}", unique_fixture_suffix()));
+    std::fs::create_dir_all(&dir).expect("create checkpoint dir");
+    std::fs::write(dir.join("config.json"), fixture.config.to_string()).expect("write config");
+    std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).expect("write tokenizer");
+    poot_quant::test_support::safetensors::write(&dir.join("model.safetensors"), &fixture.store);
+    let handle = load_handle(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    handle
+}
+
+/// POOT-1689 R2-3 end-to-end on `http::handle`: a `guided_choice` ending in `U+FFFD` is refused as a 400
+/// (and a Choice with `U+FFFD` inside it still emits whole), while a choice containing either of the
+/// model's EOS token strings (`"</s>"` or `"<|endoftext|>"`) is spelled with non-EOS tokens even when the
+/// model ranks both EOS tokens highest, returning the exact choice streamed and not.
+#[test]
+fn served_guided_choice_refuses_trailing_replacement_and_spells_eos_text() {
+    let model = multi_eos_byte_model();
+    assert_eq!(model.config().eos, std::collections::BTreeSet::from([1, 2]));
+    let tokenizer_bytes =
+        serde_json::to_vec(model.text().tokenizer()).expect("serialize tokenizer");
+    let make_engine = || {
+        let drawn = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let probe_drawn = Arc::clone(&drawn);
+        let pick_drawn = Arc::clone(&drawn);
+        let mut logits = vec![0.0f32; 48];
+        // Both EOS tokens outrank every ordinary token whenever unmasked.
+        logits[1] = 100.0;
+        logits[2] = 90.0;
+        let codec = poot_text::TextCodec::from_hf_files(
+            &poot_text::HfTextFiles {
+                tokenizer: tokenizer_bytes.clone(),
+                ..poot_text::HfTextFiles::default()
+            },
+            1,
+            None,
+            poot_text::ChatFormat::ChatML,
+        )
+        .expect("build engine codec");
+        let mut engine = RecordingEngine::new(1)
+            .probing(move |_, sampler| {
+                let token = sampler.pick(&logits).expect("a pick") as u32;
+                sampler.observe(token);
+                probe_drawn.lock().unwrap().push(token);
+            })
+            .picking(move |_, _| vec![pick_drawn.lock().unwrap().pop().expect("drawn")]);
+        engine.eos = model.config().eos.clone();
+        engine.codec = Some(codec);
+        engine.widest = 64;
+        engine.max_seq = 256;
+        engine
+    };
+
+    // Trailing U+FFFD is refused on both routes (400, bounded echo).
+    let huge_bad = format!("{}\u{FFFD}", "x".repeat(1 << 20));
+    for choice in ["x\u{FFFD}".to_string(), "\u{FFFD}".to_string(), huge_bad] {
+        for (path, base) in [(COMPLETIONS, completion()), (CHAT, chat())] {
+            let body = with(base, serde_json::json!({ "guided_choice": [choice] }));
+            let (responses, events) =
+                exchange_with(make_engine(), Arc::clone(&model), &[(path, body)]);
+            assert_eq!(status_line(&responses[0]), "HTTP/1.1 400 Bad Request");
+            let msg = json_body(&responses[0])["error"]["message"]
+                .as_str()
+                .expect("message")
+                .to_string();
+            assert!(msg.contains("guided_choice"), "{msg}");
+            assert!(msg.len() < 1024, "{} bytes", msg.len());
+            assert!(events.is_empty());
+        }
+    }
+
+    // Mid-choice U+FFFD and choices containing either EOS string emit byte-for-byte, streamed and not.
+    for want in ["a\u{FFFD}b", "a</s>b", "</s>", "a<|endoftext|>b"] {
+        let whole_req = with(
+            completion(),
+            serde_json::json!({ "max_tokens": 32, "guided_choice": [want] }),
+        );
+        let stream_req = with(whole_req.clone(), serde_json::json!({ "stream": true }));
+        let (responses, _) = exchange_with(
+            make_engine(),
+            Arc::clone(&model),
+            &[(COMPLETIONS, whole_req), (COMPLETIONS, stream_req)],
+        );
+        let reply = ok_body(&responses[0]);
+        assert_eq!(reply["choices"][0]["text"], want, "{want:?}: {reply}");
+        assert_eq!(reply["choices"][0]["finish_reason"], "stop", "{want:?}");
+        assert_eq!(
+            streamed_text(&responses[1], "/choices/0/text"),
+            want,
+            "{want:?}: streamed"
+        );
+    }
+}
+
+/// POOT-1689 R2-4: `guided_choice` refuses a list above the 1,024-choice limit as a 400 before the engine
+/// sees anything, and serves a 1,024-choice list one step inside the limit. Both lists use `tiny_model`'s
+/// `a`/`b` alphabet, so without the count limit the 1,025-choice list is served (`200 OK`).
+#[test]
+fn guided_choice_over_the_count_limit_is_a_400_and_at_the_limit_succeeds() {
+    let spell = |i: usize, bits: usize| -> String {
+        (0..bits)
+            .map(|bit| if (i >> bit) & 1 == 0 { 'a' } else { 'b' })
+            .collect()
+    };
+    let over: Vec<String> = (0..1025).map(|i| spell(i, 11)).collect();
+    for (path, base) in [(COMPLETIONS, completion()), (CHAT, chat())] {
+        for stream in [false, true] {
+            let body = with(
+                base.clone(),
+                serde_json::json!({ "stream": stream, "guided_choice": over }),
+            );
+            assert_refused(&[(path, body.to_string(), &["`guided_choice`", "1024"])]);
+        }
+    }
+    // Control at 1,024 choices: accepted and served.
+    let within: Vec<String> = (0..1024).map(|i| spell(i, 10)).collect();
+    let body = with(
+        completion(),
+        serde_json::json!({ "max_tokens": 1, "guided_choice": within }),
+    );
+    let (responses, events) = exchange(&[(COMPLETIONS, body)]);
     assert_eq!(
         status_line(&responses[0]),
         "HTTP/1.1 200 OK",

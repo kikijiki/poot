@@ -407,6 +407,231 @@ mod aie_engine {
         );
         assert!(engine.device().seen.loaded.is_empty(), "nothing was loaded");
     }
+
+    /// POOT-1738 F2: `AieRegionLoader`'s in-memory compiled-region cache must re-check `max_artifact_bytes`
+    /// on every hit so a second call with a tighter limit is refused with `AieCompileError::TooLarge` rather
+    /// than silently returning the cached artifact.
+    ///
+    /// Mutation: omit the `bundle_bytes > max_artifact_bytes.get()` check on the `self.compiled` hit path in
+    /// `AieRegionLoader::compile`; the tighter call returns `Ok` and this row goes red.
+    #[test]
+    fn a_cached_region_still_enforces_a_tighter_max_artifact_bytes_limit() {
+        use std::num::NonZeroU64;
+
+        let dir = poot_test_util::unique_temp_path("aie-loader-limit-hit");
+        std::fs::create_dir_all(&*dir).unwrap();
+        let caps = caps();
+        let loader = AieRegionLoader::with_toolchain(
+            caps,
+            scripted_toolchain(&dir, true),
+            KernelCache::at(dir.join("cache"), CodegenTarget::AieCore),
+        );
+        let b = Builder::for_tests();
+        let x = b
+            .constant(&A.const_name(), TensorType::f32(vec![2, 3]))
+            .unwrap();
+        let y = b
+            .constant(&B.const_name(), TensorType::f32(vec![2, 3]))
+            .unwrap();
+        let out = b
+            .binary(poot_graph_ir::ElementwiseBinOp::Add, x, y)
+            .unwrap();
+        let g = b.finish(out).unwrap();
+        let program = poot_graph_plan::compile(
+            &g,
+            &Target::Npu(NpuTarget::Aie {
+                target: AieTargetId::Xdna2,
+                caps,
+            }),
+            &CompileOptions {
+                npu: Some(npu_lowering()),
+                ..CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
+            },
+        )
+        .expect("the add compiles for an AIE target");
+        let region = &program.regions()[0];
+
+        // First compile populates `AieRegionLoader::compiled`.
+        loader
+            .compile_region(
+                &program,
+                region,
+                poot_graph_plan::CompileLimits::STANDARD.max_artifact_bytes,
+            )
+            .expect("first compile fits the standard limit");
+
+        // Second compile hits `AieRegionLoader::compiled` with a 1-byte limit and must refuse with the
+        // exact bundle byte length.
+        let error = loader
+            .compile_region(&program, region, NonZeroU64::new(1).unwrap())
+            .expect_err("cached hit must enforce the tighter max_artifact_bytes limit");
+        let cause = error
+            .downcast_ref::<AieLoadError>()
+            .unwrap_or_else(|| panic!("not an AieLoadError: {error}"));
+        let AieLoadError::Compile(poot_npu::AieCompileError::TooLarge(
+            poot_codegen::ArtifactTooLarge { bytes, limit: 1 },
+        )) = *cause
+        else {
+            panic!("expected TooLarge with limit=1, got {cause:?}");
+        };
+        assert!(bytes > 1, "bundle length must exceed 1 byte, got {bytes}");
+
+        // Boundary check: `bytes` fits, `bytes - 1` is refused.
+        loader
+            .compile_region(&program, region, NonZeroU64::new(bytes).unwrap())
+            .expect("exact bundle byte limit must succeed on cache hit");
+        let one_under = loader
+            .compile_region(&program, region, NonZeroU64::new(bytes - 1).unwrap())
+            .expect_err("one byte under bundle length must fail on cache hit");
+        let one_under_cause = one_under
+            .downcast_ref::<AieLoadError>()
+            .unwrap_or_else(|| panic!("not an AieLoadError: {one_under}"));
+        assert!(
+            matches!(
+                one_under_cause,
+                AieLoadError::Compile(poot_npu::AieCompileError::TooLarge(
+                    poot_codegen::ArtifactTooLarge { bytes: b, limit: l }
+                )) if *b == bytes && *l == bytes - 1
+            ),
+            "expected TooLarge(bytes={bytes}, limit={}), got {one_under_cause:?}",
+            bytes - 1
+        );
+    }
+
+    /// POOT-1738 F1: `AieRegionLoader` resolves and verifies the AIE toolchain once per loader instance
+    /// across distinct regions, with no process-global cache: rewriting the delegated driver's output
+    /// (leaving the wrapper file untouched) is caught immediately by a fresh `AieRegionLoader`.
+    ///
+    /// Mutation: remove `resolved_tools` memoization from `AieRegionLoader` (`version_log` grows to 2 lines
+    /// within one loader), or cache `resolve_aie_tools` globally by wrapper `(path, len, modified)` (the
+    /// second loader returns `Ok` instead of `LinkDriverRevision`).
+    #[test]
+    fn a_region_loader_resolves_tools_once_per_instance_and_fresh_across_instances() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = poot_test_util::unique_temp_path("aie-loader-tool-memo");
+        std::fs::create_dir_all(&*dir).unwrap();
+        let base = scripted_toolchain(&dir, false);
+        let peano = base
+            .aie_llc()
+            .expect("scripted_toolchain provides POOT_AIE_LLC")
+            .to_owned();
+        let version_file = dir.join("delegated-version.txt");
+        let version_log = dir.join("version-calls.log");
+        std::fs::write(
+            &version_file,
+            poot_npu::test_support::scripted_iron_version(&peano, "delegated"),
+        )
+        .unwrap();
+
+        let iron_path = dir.join("iron-wrapper");
+        std::fs::write(
+            &iron_path,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n\
+                 --version) echo call >> '{}'; cat '{}'; echo; exit 0;;\n\
+                 --platforms) echo npu2; exit 0;;\n\
+                 esac\n\
+                 while [ $# -gt 0 ]; do case \"$1\" in --xclbin) x=\"$2\";; --insts) i=\"$2\";; esac; shift; done\n\
+                 printf 'xclbin2\\0payload' > \"$x\"; printf 'IIII' > \"$i\"\n",
+                version_log.display(),
+                version_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&iron_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let iron = iron_path.to_string_lossy().into_owned();
+
+        let make_toolchain = || {
+            let peano = peano.clone();
+            let iron = iron.clone();
+            poot_codegen::Toolchain::from_env_with(move |name| match name {
+                "POOT_AIE_LLC" => Some(peano.clone()),
+                "POOT_AIE_IRON" => Some(iron.clone()),
+                _ => None,
+            })
+        };
+
+        let caps = caps();
+        let compile_op = |op: poot_graph_ir::ElementwiseBinOp| {
+            let b = Builder::for_tests();
+            let x = b
+                .constant(&A.const_name(), TensorType::f32(vec![2, 3]))
+                .unwrap();
+            let y = b
+                .constant(&B.const_name(), TensorType::f32(vec![2, 3]))
+                .unwrap();
+            let out = b.binary(op, x, y).unwrap();
+            let g = b.finish(out).unwrap();
+            poot_graph_plan::compile(
+                &g,
+                &Target::Npu(NpuTarget::Aie {
+                    target: AieTargetId::Xdna2,
+                    caps,
+                }),
+                &CompileOptions {
+                    npu: Some(npu_lowering()),
+                    ..CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
+                },
+            )
+            .expect("binary op compiles for AIE")
+        };
+        let add_program = compile_op(poot_graph_ir::ElementwiseBinOp::Add);
+        let mul_program = compile_op(poot_graph_ir::ElementwiseBinOp::Mul);
+        let limit = poot_graph_plan::CompileLimits::STANDARD.max_artifact_bytes;
+
+        // First loader resolves tools once across two distinct regions.
+        let loader1 = AieRegionLoader::with_toolchain(
+            caps,
+            make_toolchain(),
+            KernelCache::at(dir.join("cache"), CodegenTarget::AieCore),
+        );
+        loader1
+            .compile_region(&add_program, &add_program.regions()[0], limit)
+            .expect("add compiles on loader1");
+        loader1
+            .compile_region(&mul_program, &mul_program.regions()[0], limit)
+            .expect("mul compiles on loader1");
+        let calls_after_loader1 = std::fs::read_to_string(&version_log).unwrap();
+        assert_eq!(
+            calls_after_loader1.lines().count(),
+            1,
+            "one loader should query IRON --version once across distinct regions"
+        );
+
+        // Mutate the delegated driver's reported revision while keeping `iron-wrapper` untouched.
+        std::fs::write(
+            &version_file,
+            "poot-aie-link 0000000000000000; mlir-aie 1.4.2; peano deadbeef; llc 0000000000000000",
+        )
+        .unwrap();
+
+        // A separate loader instance must re-verify tools and immediately refuse the mutated driver.
+        let loader2 = AieRegionLoader::with_toolchain(
+            caps,
+            make_toolchain(),
+            KernelCache::at(dir.join("cache"), CodegenTarget::AieCore),
+        );
+        let error = loader2
+            .compile_region(&add_program, &add_program.regions()[0], limit)
+            .expect_err("a new AieRegionLoader must catch the mutated delegated driver");
+        let cause = error
+            .downcast_ref::<AieLoadError>()
+            .unwrap_or_else(|| panic!("not an AieLoadError: {error}"));
+        assert!(
+            matches!(
+                cause,
+                AieLoadError::Compile(poot_npu::AieCompileError::LinkDriverRevision { .. })
+            ),
+            "expected LinkDriverRevision on loader2, got {cause:?}"
+        );
+        let calls_after_loader2 = std::fs::read_to_string(&version_log).unwrap();
+        assert_eq!(
+            calls_after_loader2.lines().count(),
+            2,
+            "the second loader must have re-queried IRON --version"
+        );
+    }
 }
 
 /// POOT-1164: the engine's Intel NPU arm. A device whose target is an Intel NPU loads one graph artifact per

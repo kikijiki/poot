@@ -1,6 +1,7 @@
 //! The XRT FFI boundary: the one module of this crate with `unsafe`. It wraps the C++ shim
-//! (`xrt_shim.cpp`) in four RAII handles, [`XrtDevice`], [`XrtBo`], [`XrtKernel`] and [`XrtRun`], each freed
-//! exactly once on drop, and turns every shim failure into the typed [`XrtError`] carrying XRT's own message.
+//! (`xrt_shim.cpp`) in five RAII handles, [`XrtDevice`], [`XrtBo`], [`XrtRegisteredKernel`],
+//! [`XrtActiveContext`] and [`XrtRun`], each freed exactly once on drop, and turns every shim failure into
+//! the typed [`XrtError`] carrying XRT's own message.
 //!
 //! None of the handles is `Send` or `Sync`: a device and everything it allocated live on one thread, which is
 //! what makes the unsynchronized view [`XrtBo`] gives of its mapping sound.
@@ -38,7 +39,7 @@ unsafe extern "C" {
         err: *mut c_char,
         err_len: usize,
     ) -> i32;
-    fn poot_xrt_kernel_load(
+    fn poot_xrt_kernel_register(
         device: *mut c_void,
         xclbin: *const u8,
         xclbin_bytes: usize,
@@ -49,9 +50,16 @@ unsafe extern "C" {
         err: *mut c_char,
         err_len: usize,
     ) -> *mut c_void;
-    fn poot_xrt_kernel_free(handle: *mut c_void);
+    fn poot_xrt_kernel_unregister(handle: *mut c_void);
+    fn poot_xrt_active_open(
+        device: *mut c_void,
+        registered_kernel: *mut c_void,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> *mut c_void;
+    fn poot_xrt_active_free(handle: *mut c_void);
     fn poot_xrt_run_new(
-        kernel: *mut c_void,
+        active: *mut c_void,
         bos: *const *mut c_void,
         n: usize,
         err: *mut c_char,
@@ -59,7 +67,7 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn poot_xrt_run_free(handle: *mut c_void);
     fn poot_xrt_run_start_and_wait(
-        kernel: *mut c_void,
+        active: *mut c_void,
         run: *mut c_void,
         timeout_us: u64,
         waited_ns: *mut u64,
@@ -151,13 +159,14 @@ impl XrtDevice {
         }
     }
 
-    /// Register `xclbin`, open a hardware context and the kernel `name`, and upload `instructions`.
-    pub(crate) fn load_kernel(
+    /// Parse and register `xclbin`, check that it declares `name`, and retain `instructions`. Opens no
+    /// `xrt::hw_context` slot.
+    pub(crate) fn register_kernel(
         &self,
         xclbin: &[u8],
         name: &str,
         instructions: &[u8],
-    ) -> Result<XrtKernel, XrtError> {
+    ) -> Result<XrtRegisteredKernel, XrtError> {
         let name_c = CString::new(name)
             .map_err(|_| XrtError::new("kernel load: the kernel name holds a NUL byte"))?;
         let mut err = [0u8; ERR_LEN];
@@ -165,7 +174,7 @@ impl XrtDevice {
         // SAFETY: the pointers and lengths describe live slices; `name_c` is NUL-terminated; `arg_count`
         // and `err` are writable for what the shim writes.
         let handle = unsafe {
-            poot_xrt_kernel_load(
+            poot_xrt_kernel_register(
                 self.handle.as_ptr(),
                 xclbin.as_ptr(),
                 xclbin.len(),
@@ -178,9 +187,29 @@ impl XrtDevice {
             )
         };
         NonNull::new(handle)
-            .map(|handle| XrtKernel {
+            .map(|handle| XrtRegisteredKernel { handle, arg_count })
+            .ok_or_else(|| XrtError::from_buffer(&err))
+    }
+
+    /// Open one hardware context and upload the instruction stream for a registered kernel.
+    pub(crate) fn open_context(
+        &self,
+        registered: &XrtRegisteredKernel,
+    ) -> Result<XrtActiveContext, XrtError> {
+        let mut err = [0u8; ERR_LEN];
+        // SAFETY: both `self.handle` and `registered.handle` are live handles; `err` is writable for its
+        // length.
+        let handle = unsafe {
+            poot_xrt_active_open(
+                self.handle.as_ptr(),
+                registered.handle.as_ptr(),
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        NonNull::new(handle)
+            .map(|handle| XrtActiveContext {
                 handle,
-                arg_count,
                 #[cfg(any(test, feature = "test-support"))]
                 runs_built: Rc::clone(&self.runs_built),
             })
@@ -319,15 +348,14 @@ impl Drop for XrtBo {
     }
 }
 
-/// A loaded kernel: its registered xclbin, hardware context, kernel object and instruction buffer.
-pub(crate) struct XrtKernel {
+/// A registered kernel: its parsed and registered xclbin, kernel name, instruction bytes and declared
+/// argument count. Holds no `xrt::hw_context` slot.
+pub(crate) struct XrtRegisteredKernel {
     handle: NonNull<c_void>,
     arg_count: u32,
-    #[cfg(any(test, feature = "test-support"))]
-    runs_built: Rc<Cell<u64>>,
 }
 
-impl XrtKernel {
+impl XrtRegisteredKernel {
     /// The number of arguments the xclbin declares for this kernel (opcode, instruction buffer, its length
     /// and the data buffers).
     pub(crate) fn arg_count(&self) -> u32 {
@@ -335,23 +363,46 @@ impl XrtKernel {
     }
 }
 
-/// One run object (`xrt::run`) of a kernel over fixed buffers (argument slots 3.., in order): its arguments
-/// are set once, here, and every [`XrtRun::start_and_wait`] runs it again. It shares its kernel, so the
-/// kernel outlives it, and the shim's handle holds the buffers.
+impl Drop for XrtRegisteredKernel {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from `poot_xrt_kernel_register` and is freed exactly once, here.
+        unsafe { poot_xrt_kernel_unregister(self.handle.as_ptr()) };
+    }
+}
+
+/// One resident hardware context (`xrt::hw_context`), its kernel handle and its uploaded instruction buffer.
+/// Dropping it releases the hardware context synchronously (unless a timed-out run wedged it).
+pub(crate) struct XrtActiveContext {
+    handle: NonNull<c_void>,
+    #[cfg(any(test, feature = "test-support"))]
+    runs_built: Rc<Cell<u64>>,
+}
+
+impl Drop for XrtActiveContext {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from `poot_xrt_active_open` and is freed exactly once, here.
+        unsafe { poot_xrt_active_free(self.handle.as_ptr()) };
+    }
+}
+
+/// One run object (`xrt::run`) of an active hardware context over fixed buffers (argument slots 3.., in
+/// order): its arguments are set once, here, and every [`XrtRun::start_and_wait`] runs it again. It shares
+/// its active context so the context cannot be freed while a run handle exists; owning slots drop all run
+/// handles before releasing the context so `AMDXDNA_DESTROY_HWCTX` runs synchronously on eviction.
 pub(crate) struct XrtRun {
     handle: NonNull<c_void>,
-    kernel: Rc<XrtKernel>,
+    active: Rc<XrtActiveContext>,
 }
 
 impl XrtRun {
-    pub(crate) fn new(kernel: Rc<XrtKernel>, buffers: &[&XrtBo]) -> Result<Self, XrtError> {
+    pub(crate) fn new(active: Rc<XrtActiveContext>, buffers: &[&XrtBo]) -> Result<Self, XrtError> {
         let handles: Vec<*mut c_void> = buffers.iter().map(|bo| bo.handle.as_ptr()).collect();
         let mut err = [0u8; ERR_LEN];
-        // SAFETY: the kernel handle is live; `handles` holds live buffer handles for the length it is passed
-        // with, and the shim takes its own reference to each buffer.
+        // SAFETY: the active context handle is live; `handles` holds live buffer handles for the length it
+        // is passed with, and the shim takes its own reference to each buffer.
         let handle = unsafe {
             poot_xrt_run_new(
-                kernel.handle.as_ptr(),
+                active.handle.as_ptr(),
                 handles.as_ptr(),
                 handles.len(),
                 err.as_mut_ptr().cast(),
@@ -360,8 +411,8 @@ impl XrtRun {
         };
         let handle = NonNull::new(handle).ok_or_else(|| XrtError::from_buffer(&err))?;
         #[cfg(any(test, feature = "test-support"))]
-        kernel.runs_built.set(kernel.runs_built.get() + 1);
-        Ok(Self { handle, kernel })
+        active.runs_built.set(active.runs_built.get() + 1);
+        Ok(Self { handle, active })
     }
 
     /// Run once and wait up to `timeout_us` microseconds for a successful completion. A timeout and a
@@ -375,12 +426,13 @@ impl XrtRun {
     ) -> Result<(), XrtError> {
         let mut err = [0u8; ERR_LEN];
         let mut waited_ns = 0u64;
-        // SAFETY: both handles are live and the run was built from this kernel. The handle is not `Sync` and
-        // this call returns only when its wait has ended, so no second start overlaps this one; a run the
-        // shim abandoned in flight is covered by the copy it leaks. `waited_ns` is a valid out-pointer.
+        // SAFETY: both handles are live and the run was built from this active context. The handle is not
+        // `Sync` and this call returns only when its wait has ended, so no second start overlaps this one; a
+        // run the shim abandoned in flight is covered by the copy it leaks. `waited_ns` is a valid
+        // out-pointer.
         let status = unsafe {
             poot_xrt_run_start_and_wait(
-                self.kernel.handle.as_ptr(),
+                self.active.handle.as_ptr(),
                 self.handle.as_ptr(),
                 timeout_us,
                 &mut waited_ns,
@@ -400,15 +452,8 @@ impl XrtRun {
 impl Drop for XrtRun {
     fn drop(&mut self) {
         // SAFETY: the handle came from `poot_xrt_run_new` and is freed exactly once, here, before this
-        // value's share of the kernel is released.
+        // value's share of the active context is released.
         unsafe { poot_xrt_run_free(self.handle.as_ptr()) };
-    }
-}
-
-impl Drop for XrtKernel {
-    fn drop(&mut self) {
-        // SAFETY: the handle came from `poot_xrt_kernel_load` and is freed exactly once, here.
-        unsafe { poot_xrt_kernel_free(self.handle.as_ptr()) };
     }
 }
 

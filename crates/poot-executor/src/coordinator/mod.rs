@@ -127,15 +127,17 @@ pub enum CoordinatorError {
     /// device's budget.
     #[error(transparent)]
     Capacity(AccountingError),
-    /// What the load would newly put in the host's memory is more than the host can still give,
-    /// whichever devices put it there.
+    /// What the load would newly put in the host's memory (with a bound on the native objects its `Host`
+    /// devices' recordings create) is more than the host can still give above its
+    /// [`poot_runtime_common::host_memory::HOST_RESERVE_BYTES`] floor, whichever devices put it there.
     #[error(
         "the load needs {need} new bytes of the host's memory and the host can give only {free}"
     )]
     HostMemory {
-        /// The new bytes: every `Host` device's, and the new host staging.
+        /// The new bytes: every `Host` device's allocations and native-object bound, and the new host
+        /// staging.
         need: u64,
-        /// What the host said it could still give.
+        /// What the host can still give above its reserve.
         free: u64,
     },
     /// The host's free memory is not known, so what the load puts there cannot be admitted.

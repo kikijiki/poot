@@ -4,6 +4,17 @@
 /// The text services' result type.
 pub type Result<T, E = TextError> = std::result::Result<T, E>;
 
+/// The most characters of a caller string an error repeats.
+pub(crate) const ECHO_CHARS: usize = 64;
+
+/// `text` cut to its first `limit` characters, marked where it was cut.
+pub(crate) fn clipped(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((at, _)) => format!("{}...", &text[..at]),
+        None => text.to_string(),
+    }
+}
+
 /// Why a tokenizer, a chat template or a guided constraint could not be built or used.
 #[derive(Debug, thiserror::Error)]
 pub enum TextError {
@@ -39,6 +50,13 @@ pub enum TextError {
         choice: String,
         /// The byte no token spells.
         byte: u8,
+    },
+    /// A `guided_choice` entry ends in `U+FFFD`, which the detokenizer holds back at a token boundary
+    /// so the server would never emit it.
+    #[error("guided_choice {choice:?}: a choice ending in U+FFFD cannot be emitted")]
+    ChoiceEndsWithReplacement {
+        /// The choice, cut to its first characters.
+        choice: String,
     },
     /// The anchored DFA of a guided regex could not be built: the pattern does not parse, or its
     /// automaton passes the size limits.

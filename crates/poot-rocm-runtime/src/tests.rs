@@ -943,9 +943,9 @@ fn a_unified_memory_device_leaves_the_host_its_floor() {
     let free = ctx.vram_free_bytes().expect("a pool free figure");
     let host = crate::host_memory::host_available_bytes().expect("MemAvailable");
     assert!(
-        free + crate::host_memory::UNIFIED_HOST_FLOOR_BYTES <= host + SLACK,
+        free + poot_runtime_common::host_memory::HOST_RESERVE_BYTES <= host + SLACK,
         "free {free} leaves the host less than its floor of {} (MemAvailable {host})",
-        crate::host_memory::UNIFIED_HOST_FLOOR_BYTES
+        poot_runtime_common::host_memory::HOST_RESERVE_BYTES
     );
 }
 

@@ -334,6 +334,7 @@ impl FakePods {
             },
             cuda_version: None,
             cost_per_hr: None,
+            created_at: None,
         }
     }
 }
@@ -593,6 +594,7 @@ fn provision_cfg<'a>(owner: &'a PodOwnerPrefix, run_id: &'a str) -> ProvisionCfg
         owner,
         run_id,
         min_cuda: None,
+        deadman: DeadmanLimits::default(),
     }
 }
 
@@ -3343,8 +3345,21 @@ fn the_sweep_pod_ttl_covers_its_budget_and_is_armed_first() {
 
     let pod = LocalPod::new(0);
     let db = Db::open(":memory:").unwrap();
-    ready_pod(&db, "pod-1", &pod, Duration::from_secs(1), ttl).unwrap();
-    assert_eq!(pod.commands(), [pod_ttl_command(ttl)]);
+    let before = now_secs();
+    let deadline_unix = ready_pod(&db, "pod-1", &pod, Duration::from_secs(1), ttl).unwrap();
+    let after = now_secs();
+    assert!(
+        (before + ttl.as_secs() as i64..=after + ttl.as_secs() as i64).contains(&deadline_unix),
+        "deadline_unix={deadline_unix}, expected in [{}, {}]",
+        before + ttl.as_secs() as i64,
+        after + ttl.as_secs() as i64
+    );
+    assert_eq!(
+        pod.commands(),
+        [crate::shell::write_deadline_command(Timestamp::from_secs(
+            deadline_unix
+        ))]
+    );
 }
 
 /// The signal handler and the main thread can both delete the pod; the second delete of a pod
@@ -3463,7 +3478,7 @@ impl Remote for LocalPod {
 
     fn ssh_until(&self, cmd: &str, deadline: Instant) -> Result<ssh::Run, ssh::DeadlineError> {
         self.commands.lock().unwrap().push(cmd.to_string());
-        if cmd.contains(POD_TTL_PID_FILE) {
+        if cmd.contains(crate::shell::POD_DEADLINE_PATH) {
             use std::sync::atomic::Ordering::SeqCst;
             let armed = self
                 .ttl_arms
@@ -3541,22 +3556,42 @@ fn exec_kills_a_command_that_outlives_max_cmd() {
     assert_eq!(db.run_status("exec-1").unwrap().as_deref(), Some("failed"));
 }
 
-/// The pod-side TTL is the first remote command, and it is the default window: `--max-cmd` plus
-/// `--keep-warm` plus the margin. Not arming it leaves a dead orchestrator's pod billing.
+/// The pod-side deadline write (`/run/poot/deadline`) is the first remote command, and it is the default
+/// window: `--max-cmd` plus `--keep-warm` plus the margin. Not writing it leaves a dead orchestrator's pod
+/// billing past the boot deadline.
 #[test]
 fn exec_arms_the_pod_ttl_before_anything_else() {
     let pod = LocalPod::new(0);
     let a = exec_args_with(&["--cmd", "true", "--max-cmd", "10m", "--keep-warm", "20"]);
+    let before = now_secs();
     let (result, _db, _cloud) = exec_on_fake_pod(&a, &pod);
+    let after = now_secs();
     result.unwrap();
     let commands = pod.commands();
-    let expected = pod_ttl_command(Duration::from_secs((10 + 20 + 30) * 60));
-    assert_eq!(commands.first(), Some(&expected), "{commands:?}");
-    assert!(expected.contains("sleep 3600;"), "{expected}");
+    let first = commands.first().expect("first remote command");
+    let expected_secs = (10 + 20 + 30) * 60;
+    let written = parse_written_deadline(first).expect("first command writes /run/poot/deadline");
+    assert!(
+        (before + expected_secs..=after + expected_secs).contains(&written),
+        "written={written}, expected in [{}, {}] ({first})",
+        before + expected_secs,
+        after + expected_secs
+    );
+    assert_eq!(
+        *first,
+        crate::shell::write_deadline_command(Timestamp::from_secs(written))
+    );
     assert_eq!(
         pod_ttl(&exec_args_with(&["--cmd", "x", "--pod-ttl", "5"])).as_secs(),
         300
     );
+}
+
+/// Extract the unix timestamp written by [`crate::shell::write_deadline_command`].
+pub(super) fn parse_written_deadline(cmd: &str) -> Option<i64> {
+    let rest = cmd.split("printf '%s\\n' '").nth(1)?;
+    let num = rest.split('\'').next()?;
+    num.parse::<i64>().ok()
 }
 
 /// An exec's setup and command see the digest of the image the pod runs in `POOT_BENCH_IMAGE_DIGEST`, so a
@@ -5545,6 +5580,7 @@ fn halt_now_counts_a_pod_deleted_by_id_and_still_listed_once() {
             ssh: Default::default(),
             cuda_version: None,
             cost_per_hr: Some(0.22),
+            created_at: None,
         })),
     };
 

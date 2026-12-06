@@ -17,8 +17,8 @@ use poot_text::TextError;
 
 use crate::api::{
     ApiError, ChatChoice, ChatReq, ChatResp, ChatRespMsg, Choice, CompletionReq, CompletionResp,
-    Fields, Refused, ReplyId, ReplyKind, RequestBody, Stop, Usage, apply_guided,
-    chat_logprobs_json, check_choices, clamp_logprobs, clamp_n, completion_logprobs_json,
+    Fields, NAME_CHARS, Refused, ReplyId, ReplyKind, RequestBody, Stop, Usage, apply_guided,
+    chat_logprobs_json, check_choices, clamp_logprobs, clamp_n, clipped, completion_logprobs_json,
     is_image_part, parse_request, parse_tool_calls, reject_unsupported_modality,
     resolve_forced_tools, resolve_lora_adapter, sampler_of, tool_call_stream_deltas,
     wants_stream_usage,
@@ -173,20 +173,23 @@ fn shape_completion(served: &Served, req: &CompletionReq) -> Result<Shaped, ApiE
     })
 }
 
-/// One choice's sampler: reseeded per choice so sampled choices differ (greedy ones are identical), with
-/// the request's logprobs and guided constraint. A constraint that cannot be built is the client's.
-fn completion_sampler(
+/// Each choice's sampler for a completion request: built once with the guided constraint and cloned
+/// per choice so `n` choices share the compiled constraint and differ only in their seed.
+fn completion_samplers(
     model: &ModelHandle,
     req: &CompletionReq,
     seed: u64,
-    choice: usize,
-) -> Result<Sampler, Refused> {
-    let mut sampler = sampler_of(&req.sampling).reseed(seed.wrapping_add(choice as u64));
+    n: usize,
+) -> Result<Vec<Sampler>, Refused> {
+    let mut base = sampler_of(&req.sampling);
     if let Some(k) = req.logprobs {
-        sampler = sampler.with_logprobs(clamp_logprobs(k));
+        base = base.with_logprobs(clamp_logprobs(k));
     }
     // Completions carry no tools, so none are forced.
-    apply_guided(sampler, model.text(), &req.constraints, None)
+    let base = apply_guided(base, model.text(), &req.constraints, None)?;
+    Ok((0..n)
+        .map(|choice| base.clone().reseed(seed.wrapping_add(choice as u64)))
+        .collect())
 }
 
 fn shape_chat(
@@ -284,26 +287,21 @@ fn image_prompt(
     })
 }
 
-fn chat_sampler(
+fn chat_samplers(
     model: &ModelHandle,
     req: &ChatReq,
     seed: u64,
-    choice: usize,
-) -> Result<Sampler, Refused> {
-    let mut sampler = sampler_of(&req.sampling).reseed(seed.wrapping_add(choice as u64));
+    n: usize,
+) -> Result<Vec<Sampler>, Refused> {
+    let mut base = sampler_of(&req.sampling);
     if req.logprobs {
-        sampler = sampler.with_logprobs(clamp_logprobs(req.top_logprobs.unwrap_or(0)));
+        base = base.with_logprobs(clamp_logprobs(req.top_logprobs.unwrap_or(0)));
     }
     let forced = resolve_forced_tools(&req.tools, &req.tool_choice)?;
-    apply_guided(sampler, model.text(), &req.constraints, forced.as_deref())
-}
-
-/// Every choice's sampler, built before any job is submitted so a bad constraint is refused up front.
-fn samplers(
-    n: usize,
-    build: impl Fn(usize) -> Result<Sampler, Refused>,
-) -> Result<Vec<Sampler>, Refused> {
-    (0..n).map(build).collect()
+    let base = apply_guided(base, model.text(), &req.constraints, forced.as_deref())?;
+    Ok((0..n)
+        .map(|choice| base.clone().reseed(seed.wrapping_add(choice as u64)))
+        .collect())
 }
 
 /// The completion's generated tokens as the response counts them: a stop string cuts the text, so the
@@ -331,9 +329,7 @@ pub(crate) fn stream_completion(
     // Validate before sending the 200 + SSE headers: a bad `guided_json`/`guided_regex`, a failed encode
     // or a refused request must be a 4xx, not a 200 followed by a broken stream.
     let prepared = shape_completion(served, req).and_then(|shaped| -> Result<_, ApiError> {
-        let choices = samplers(shaped.n, |i| {
-            completion_sampler(&served.model, req, shaped.seed, i)
-        })?;
+        let choices = completion_samplers(&served.model, req, shaped.seed, shaped.n)?;
         let reply = ReplyId::new(ReplyKind::Completion, &metrics.model)?;
         Ok((shaped, choices, reply))
     });
@@ -419,9 +415,7 @@ pub(crate) fn handle_completion(
 ) -> Result<String, ApiError> {
     let _inflight = InFlight::enter(metrics);
     let shaped = shape_completion(served, req)?;
-    let choices = samplers(shaped.n, |i| {
-        completion_sampler(&served.model, req, shaped.seed, i)
-    })?;
+    let choices = completion_samplers(&served.model, req, shaped.seed, shaped.n)?;
     let reply = ReplyId::new(ReplyKind::Completion, &metrics.model)?;
     let completions = submit(
         &served.engine,
@@ -502,9 +496,7 @@ pub(crate) fn handle_chat(
 ) -> Result<String, ApiError> {
     let _inflight = InFlight::enter(metrics);
     let shaped = shape_chat(served, req, client_gone)?;
-    let choices = samplers(shaped.n, |i| {
-        chat_sampler(&served.model, req, shaped.seed, i)
-    })?;
+    let choices = chat_samplers(&served.model, req, shaped.seed, shaped.n)?;
     let reply = ReplyId::new(ReplyKind::Chat, &metrics.model)?;
     let completions = submit(
         &served.engine,
@@ -592,9 +584,7 @@ pub(crate) fn stream_chat(
     let gone = || probe.as_ref().is_some_and(peer_closed);
     // Validate before sending the 200 + SSE headers (as in stream_completion).
     let prepared = shape_chat(served, req, &gone).and_then(|shaped| -> Result<_, ApiError> {
-        let choices = samplers(shaped.n, |i| {
-            chat_sampler(&served.model, req, shaped.seed, i)
-        })?;
+        let choices = chat_samplers(&served.model, req, shaped.seed, shaped.n)?;
         let reply = ReplyId::new(ReplyKind::ChatChunk, &metrics.model)?;
         Ok((shaped, choices, reply))
     });
@@ -856,8 +846,9 @@ pub(crate) fn handle_embeddings(
         Some(mode) if mode.eq_ignore_ascii_case("cls") => Pooling::Cls,
         Some(mode) if mode.eq_ignore_ascii_case("mean") => Pooling::Mean,
         Some(mode) => {
+            let shown = clipped(mode, NAME_CHARS);
             return Err(Refused::invalid(format!(
-                "unknown pooling {mode:?}: expected \"mean\" or \"cls\""
+                "unknown pooling {shown:?}: expected \"mean\" or \"cls\""
             ))
             .into());
         }
@@ -866,8 +857,9 @@ pub(crate) fn handle_embeddings(
         None | Some("float") => false,
         Some("base64") => true,
         Some(other) => {
+            let shown = clipped(other, NAME_CHARS);
             return Err(Refused::invalid(format!(
-                "unknown encoding_format {other:?}: expected \"float\" or \"base64\""
+                "unknown encoding_format {shown:?}: expected \"float\" or \"base64\""
             ))
             .into());
         }

@@ -15,7 +15,7 @@ use poot_models::io::RequestInputs;
 use poot_text::TextError;
 
 use crate::batch::engine::{EngineError, EngineFault};
-use crate::metrics::Metrics;
+use crate::metrics::{Metrics, QueueTicket};
 use crate::vision::ImageClient;
 
 /// Global shutdown flag: set by the SIGINT/SIGTERM handler so the accept loop exits cleanly.
@@ -72,6 +72,18 @@ pub(crate) struct Job {
     /// the client disconnected or the drain expired. The engine releases the request at its next step
     /// boundary, streaming or not.
     pub(crate) cancel: Arc<AtomicBool>,
+    /// Holds this job's [`QueueTicket`] from [`crate::lifecycle::submit`] until the engine opens a
+    /// decode slot for it, rejects it, or drops it. `None` once [`Self::leave_queue`] has lowered
+    /// `poot_queue_depth` (or in unit tests that build a standalone `Job` outside `submit`).
+    pub(crate) queued: Option<QueueTicket>,
+}
+
+impl Job {
+    /// Lower `poot_queue_depth` for this job before opening its slot or delivering its terminal event.
+    /// Idempotent; dropping `Job` while still queued lowers the gauge through [`QueueTicket`]'s `Drop`.
+    pub(crate) fn leave_queue(&mut self) {
+        drop(self.queued.take());
+    }
 }
 
 /// One token row of an encode job: its ids and each id's segment (empty for all zero).
@@ -82,6 +94,8 @@ pub(crate) struct EncodeRow {
 }
 
 /// An encode job: token rows run through one `Encode` step on the engine thread (embeddings, rerank).
+/// Carries no [`QueueTicket`]: encode work never acquires a decode slot, runs one-shot synchronously
+/// when polled, and is accounted in `poot_inflight_requests` and `poot_requests_total`.
 pub(crate) struct EncodeJob {
     pub(crate) rows: Vec<EncodeRow>,
     pub(crate) reply: Sender<EncodeReply>,
@@ -318,6 +332,9 @@ thread_local! {
     /// Told the metrics at the instant a terminal's count is published and its event not yet sent.
     /// Installed by a test on its own thread; none in a served build.
     static DELIVERY_RECORDER: std::cell::Cell<Option<fn(&Metrics)>> = const { std::cell::Cell::new(None) };
+    /// Told the metrics at the instant a producer failure is counted and before its event is sent.
+    /// Installed by a test on its own thread; none in a served build.
+    static FAILURE_RECORDER: std::cell::Cell<Option<fn(&Metrics)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Publish a terminal `Done`'s outcome count, then deliver it: the order [`GenEvent::failed`] uses for
@@ -456,6 +473,9 @@ impl AccountedGenerationFailure {
     /// Count the failure, then build it: the count exists before the failure can be observed.
     pub(crate) fn new(metrics: &Metrics, cause: Failure) -> Self {
         metrics.record_terminal_failure();
+        if let Some(record) = FAILURE_RECORDER.get() {
+            record(metrics);
+        }
         Self { cause }
     }
 
@@ -537,7 +557,7 @@ impl GenerationError {
 /// records nothing and the test's `expect` fails. One slot per thread, installed by the test.
 #[cfg(test)]
 pub(crate) mod terminal_delivery_probe {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::sync::atomic::Ordering;
 
     use crate::metrics::Metrics;
@@ -547,31 +567,50 @@ pub(crate) mod terminal_delivery_probe {
         pub(crate) completed: u64,
         pub(crate) cancelled: u64,
         pub(crate) errored: u64,
+        pub(crate) queue_depth: u64,
     }
 
     thread_local! {
         static LAST: Cell<Option<Snapshot>> = const { Cell::new(None) };
+        static FAILURES: RefCell<Vec<Snapshot>> = const { RefCell::new(Vec::new()) };
     }
 
-    fn record(metrics: &Metrics) {
-        let snapshot = Snapshot {
+    fn snapshot_of(metrics: &Metrics) -> Snapshot {
+        Snapshot {
             completed: metrics.requests_completed.load(Ordering::Relaxed),
             cancelled: metrics.requests_cancelled.load(Ordering::Relaxed),
             errored: metrics.requests_errored.load(Ordering::Relaxed),
-        };
-        LAST.with(|last| last.set(Some(snapshot)));
+            queue_depth: metrics.queue_depth(),
+        }
     }
 
-    /// Record the outcome counters at each terminal delivery the calling thread makes from now on, and
-    /// drop any earlier snapshot, so a path that bypasses `deliver_terminal` yields `None` from
-    /// [`at_delivery`] instead of a stale pass.
+    fn record(metrics: &Metrics) {
+        LAST.with(|last| last.set(Some(snapshot_of(metrics))));
+    }
+
+    fn record_failure(metrics: &Metrics) {
+        let snapshot = snapshot_of(metrics);
+        FAILURES.with(|failures| failures.borrow_mut().push(snapshot));
+    }
+
+    /// Record the outcome counters and queue depth at each terminal delivery the calling thread makes
+    /// from now on, and drop any earlier snapshots, so a path that bypasses `deliver_terminal` yields
+    /// `None` from [`at_delivery`] instead of a stale pass.
     pub(crate) fn reset() {
         super::DELIVERY_RECORDER.set(Some(record));
+        super::FAILURE_RECORDER.set(Some(record_failure));
         LAST.with(|last| last.set(None));
+        FAILURES.with(|failures| failures.borrow_mut().clear());
     }
 
     /// The most recent snapshot the calling thread recorded at a terminal delivery.
     pub(crate) fn at_delivery() -> Option<Snapshot> {
         LAST.with(|last| last.get())
+    }
+
+    /// Snapshots recorded in order at each [`super::AccountedGenerationFailure::new`] on this thread
+    /// since [`reset`].
+    pub(crate) fn failures() -> Vec<Snapshot> {
+        FAILURES.with(|failures| failures.borrow().clone())
     }
 }

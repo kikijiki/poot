@@ -44,8 +44,8 @@ use db::Db;
 use logging::{log, state_dir};
 use runpod::RunPod;
 use workflow::{
-    cmd_exec, cmd_image, cmd_logs, cmd_reconcile, cmd_run, cmd_state_reset, cmd_status, halt_now,
-    reap, reconcile_for_status, runpod_api_key,
+    cmd_exec, cmd_image, cmd_logs, cmd_reconcile, cmd_run, cmd_state_reset, cmd_status,
+    cmd_watchdog, halt_now, reap, reconcile_for_status, runpod_api_key,
 };
 
 pub use db::PodOwnerPrefix;
@@ -81,6 +81,7 @@ fn run(cli: Cli) -> Result<()> {
     let db = Db::open(&state_db)?;
     match cli.command {
         Command::Reconcile => cmd_reconcile(&db, runpod_api_key().and_then(RunPod::new)),
+        Command::Watchdog => cmd_watchdog(&db, runpod_api_key().and_then(RunPod::new)),
         Command::Status => {
             workflow::gc_zombies(&db);
             reconcile_for_status(&db);
@@ -570,6 +571,7 @@ frameworks.transformers = { support = true, precision = "bf16" }
             },
             cuda_version: None,
             cost_per_hr: None,
+            created_at: None,
         }
     }
 

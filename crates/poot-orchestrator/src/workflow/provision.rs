@@ -3,11 +3,47 @@
 use super::{
     Cancelled, CandidateDenied, CatalogPrice, Clock, CloudChoice, CloudType, CreateError,
     CreateHold, CreateSpec, CudaVersion, Db, Duration, GpuCatalog, HashMap, ImageLabels,
-    IntentOutcome, Pod, PodApi, PodCreate, PodOwnerPrefix, PodSsh, PodStatus, RegistryV2Resolver,
-    Result, RunArgs, SpendRefusal, SystemTime, UNIX_EPOCH, Unrecoverable, anyhow,
-    delete_pod_confirmed, gpu_class, image_min_cuda, is_rate_limited, is_unauthorized, log,
+    IntentOutcome, MAX_POD_AGE, Pod, PodApi, PodCreate, PodOwnerPrefix, PodSsh, PodStatus,
+    RegistryV2Resolver, Result, RunArgs, SpendRefusal, SystemTime, UNIX_EPOCH, Unrecoverable,
+    anyhow, delete_pod_confirmed, gpu_class, image_min_cuda, is_rate_limited, is_unauthorized, log,
     unresolved_create_warning,
 };
+
+/// Margin added to the boot/provision timeout for create-time `POOT_DEADLINE_UNIX` (design 4.5).
+pub(crate) const BOOT_DEADLINE_MARGIN_SECS: u64 = 5 * 60;
+
+/// Pod-side dead-man limits injected into every create request's `env` (`POOT_DEADLINE_UNIX` and
+/// `POOT_MAX_AGE_UNIX`, design 4.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeadmanLimits {
+    /// Ceiling on the initial boot deadline (`min(timeout_s + 5 min, boot_cap, max_age)`).
+    pub(crate) boot_cap: Duration,
+    /// Immutable maximum pod age (`POOT_MAX_AGE_UNIX = created + max_age`, capped at [`MAX_POD_AGE`]).
+    pub(crate) max_age: Duration,
+}
+
+impl Default for DeadmanLimits {
+    fn default() -> Self {
+        Self {
+            boot_cap: MAX_POD_AGE,
+            max_age: MAX_POD_AGE,
+        }
+    }
+}
+
+/// Compute `(POOT_DEADLINE_UNIX, POOT_MAX_AGE_UNIX)` for a create sent at `now_secs`.
+pub(crate) fn create_deadman_env(
+    now_secs: i64,
+    boot_timeout_s: u64,
+    limits: DeadmanLimits,
+) -> (i64, i64) {
+    let max_age_secs = limits.max_age.min(MAX_POD_AGE).as_secs() as i64;
+    let boot_cap_secs = limits.boot_cap.min(MAX_POD_AGE).as_secs() as i64;
+    let boot_secs = (boot_timeout_s.saturating_add(BOOT_DEADLINE_MARGIN_SECS) as i64)
+        .min(boot_cap_secs)
+        .min(max_age_secs);
+    (now_secs + boot_secs, now_secs + max_age_secs)
+}
 
 /// Provision settings shared by the bench sweep (`run`) and `exec`, both of which call `provision_pod`.
 pub(crate) struct ProvisionCfg<'a> {
@@ -35,6 +71,8 @@ pub(crate) struct ProvisionCfg<'a> {
     /// `allowedCudaVersions` enum stops at 13.0, so this is checked on the pod's reported `cudaVersion` after the
     /// create, not sent.
     pub(crate) min_cuda: Option<CudaVersion>,
+    /// Pod-side dead-man limits (`POOT_DEADLINE_UNIX` and `POOT_MAX_AGE_UNIX`) written into every create body.
+    pub(crate) deadman: DeadmanLimits,
 }
 
 /// The interval production waits between endpoint checks.
@@ -435,6 +473,7 @@ fn rent<P: PodCreate + ?Sized>(
                         ssh: PodSsh::default(),
                         cuda_version: None,
                         cost_per_hr: Some(price_per_hr),
+                        created_at: None,
                     }),
                     IntentOutcome::Deleted { pod_id } => Err(anyhow!(
                         "pod {pod_id}, rented by intent i{intent}, is already deleted"
@@ -504,6 +543,11 @@ pub(super) fn create_in_first_cloud<P: PodCreate + ?Sized>(
                 CatalogPrice::PerHour(_) | CatalogPrice::Unlisted => {}
             }
         }
+        let mut attempt_env = env.clone();
+        let (deadline_unix, max_age_unix) =
+            create_deadman_env(checks.clock.now().as_secs(), cfg.timeout_s, cfg.deadman);
+        attempt_env.insert("POOT_DEADLINE_UNIX".to_string(), deadline_unix.to_string());
+        attempt_env.insert("POOT_MAX_AGE_UNIX".to_string(), max_age_unix.to_string());
         let spec = CreateSpec {
             owner: cfg.owner,
             run_id: cfg.run_id,
@@ -514,7 +558,7 @@ pub(super) fn create_in_first_cloud<P: PodCreate + ?Sized>(
             gpu_count: cfg.gpu_count,
             container_disk_gb: cfg.container_disk_gb,
             ports: &["22/tcp"],
-            env,
+            env: &attempt_env,
             network_volume_id: cfg.network_volume_id,
             data_center_ids: cfg.data_center_ids,
         };
@@ -918,6 +962,7 @@ pub(super) fn provision<P: PodCreate + ?Sized>(
         owner: &owner,
         run_id,
         min_cuda,
+        deadman: DeadmanLimits::default(),
     };
     // The pod's record is `provisioning` (spec 030); run_phases promotes it to `busy`.
     let pod = provision_pod(

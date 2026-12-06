@@ -304,6 +304,7 @@ impl ModelHandle {
                 config.chat,
             )
             .map_err(|e| ModelLoadError::Text(Box::new(e)))?
+            .with_eos_tokens(config.eos.clone())
             .with_tool_codec(config.tool_codec.clone());
             Ok(match template {
                 Some(template) => text.with_chat_template(template),
@@ -372,6 +373,7 @@ impl ModelHandle {
             let vocab = gguf_vocab(&index).map_err(|e| ModelLoadError::Text(Box::new(e)))?;
             let text = TextCodec::from_gguf(&vocab, constraint_eos(config), config.chat)
                 .map_err(|e| ModelLoadError::Text(Box::new(e)))?
+                .with_eos_tokens(config.eos.clone())
                 .with_tool_codec(config.tool_codec.clone());
             Ok(match template {
                 Some(template) => text.with_chat_template(template),

@@ -575,6 +575,32 @@ impl Db {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Ledger pods whose `DELETE` has not been confirmed (`delete_confirmed = 0`), oldest first. Used by
+    /// `watchdog` so even a pod transiently omitted from an earlier list (`deleted_at IS NOT NULL`) keeps its
+    /// recorded `created_at` and `expires_at` if RunPod still lists it.
+    pub(crate) fn watchdog_ledger_pods(&self) -> Result<Vec<LedgerPod>> {
+        let mut statement = self.conn.prepare(
+            "SELECT l.pod_id, COALESCE(h.run_id, i.plan_id), l.price_per_hr, i.sent_at, l.deleted_at, i.resolved_at, l.expires_at
+             FROM ledger l
+             JOIN create_intents i ON i.id = l.intent
+             LEFT JOIN pod_holders h ON h.pod_id = l.pod_id AND h.held_until IS NULL
+             WHERE l.delete_confirmed = 0
+             ORDER BY i.sent_at, i.id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(LedgerPod {
+                pod_id: row.get(0)?,
+                holder: row.get(1)?,
+                price_per_hr: row.get(2)?,
+                created_at: row.get(3)?,
+                deleted_at: row.get(4)?,
+                known_at: row.get(5)?,
+                expires_at: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// The live ledger pod `pod_id`, if the ledger holds one.
     pub(crate) fn spend_live_pod(&self, pod_id: &str) -> Result<Option<LedgerPod>> {
         Ok(self

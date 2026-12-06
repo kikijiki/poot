@@ -1172,6 +1172,49 @@ impl Db {
         Ok(true)
     }
 
+    /// True when at least one unfinished run holds `pod_id` and its recorded owner process is provably
+    /// [`OwnerLiveness::Live`] according to `liveness`. Used by `watchdog` rule (b) when no scheduler heartbeat
+    /// row exists in `state_meta`.
+    pub(crate) fn pod_has_live_holder(
+        &self,
+        pod_id: &str,
+        liveness: impl Fn(&ExecOwner) -> OwnerLiveness,
+    ) -> Result<bool> {
+        let mut stmt = self.conn.prepare(concat!(
+            "SELECT owner_hostname, owner_pid, owner_boot_id, owner_start_ticks, owner_pid_ns
+             FROM runs WHERE pod_id = ?1 AND ",
+            unfinished!()
+        ))?;
+        let owners = stmt
+            .query_map(params![pod_id], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (hostname, pid, boot_id, start_ticks, pid_ns) in owners {
+            if let (Some(hostname), Some(pid), Some(boot_id), Some(start_ticks), Some(pid_ns)) =
+                (hostname, pid, boot_id, start_ticks, pid_ns)
+            {
+                let owner = ExecOwner {
+                    hostname,
+                    pid,
+                    boot_id,
+                    start_ticks,
+                    pid_ns,
+                };
+                if liveness(&owner) == OwnerLiveness::Live {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// The pod_id recorded for a run, if any (card 230). The SIGINT/SIGTERM handler calls this on a fresh
     /// connection because the main thread's `Connection` is not `Sync`. `Ok(None)` when there is no pod
     /// or row; an error makes the handler skip teardown.

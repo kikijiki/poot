@@ -156,6 +156,12 @@ pub(crate) enum Command {
     /// ledger shows this database created; a delete that fails latches a `teardown` halt, which refuses creates),
     /// then record pods RunPod no longer lists as terminated. It deletes no other pod. A failed list records nothing.
     Reconcile,
+    /// Independent safety timer pass (ADR-0121 section 4.5, SC-009): list pods once, run `reconcile_listed`, and
+    /// delete ONLY pods this database can prove it created when (a) age exceeds max_age + 10 min, (b) the
+    /// scheduler heartbeat is stale (> 15 min) or no live holder owns the pod and its recorded deadline has passed
+    /// by >= 10 min, or (c) a prefixed pod has no active `pods` row (or is `reaping`), no open create intent, and
+    /// is older than the listing grace. Foreign pods are never touched.
+    Watchdog,
     /// Show recent runs and their phase (first reconciling the DB with RunPod when an API key is set).
     Status,
     /// Serve a read-only web dashboard (runs + phases + per-model progress) over the state DB.

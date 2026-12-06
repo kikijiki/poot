@@ -270,6 +270,21 @@ pub(crate) fn secs_from_iso(iso: &str) -> Option<i64> {
     Some(days * 86400 + h * 3600 + mi * 60 + s)
 }
 
+/// Parse a UTC RFC3339 timestamp with optional fractional seconds (e.g. RunPod v2 `createdAt` such as
+/// `"2026-12-06T01:02:03.456Z"` or `"2026-12-06T01:02:03Z"`) into unix seconds.
+pub(crate) fn secs_from_rfc3339_utc(ts: &str) -> Option<i64> {
+    if let Some(secs) = secs_from_iso(ts) {
+        return Some(secs);
+    }
+    let stripped = ts.strip_suffix('Z')?;
+    let (head, frac) = stripped.split_once('.')?;
+    if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let normalized = format!("{head}Z");
+    secs_from_iso(&normalized)
+}
+
 /// The current time, seconds since the epoch.
 #[expect(
     clippy::disallowed_methods,

@@ -177,6 +177,7 @@ impl PodApi for Listed {
                 ssh: Default::default(),
                 cuda_version: None,
                 cost_per_hr: None,
+                created_at: None,
             })
             .collect())
     }

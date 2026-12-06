@@ -1721,6 +1721,51 @@ exit 1"#,
     }
 }
 
+/// POOT-1738 F1: `compile_aie` must never reuse a process-global cached `AieTools` across calls when a
+/// wrapper script at `$POOT_AIE_IRON` delegates to an underlying `poot-aie-link.py` that changed on disk
+/// (leaving the wrapper's path, length, and mtime untouched).
+///
+/// Mutation: memoize `resolve_aie_tools` in a process-global map keyed by `(path, len, modified)` of the
+/// wrapper; the second `compile_aie` returns `Ok` and this row goes red.
+#[test]
+fn rewriting_a_delegated_driver_script_between_compiles_is_refused_immediately() {
+    let dir = scratch("delegated-driver-rewrite");
+    let (body, abi) = generated(6, &[2, 3]);
+    let recipe = single_tile_recipe(AieTargetId::Xdna2, &abi);
+    let ran = dir.join("ran");
+    let logged_peano = logged_peano(&dir, &ran);
+
+    let own = poot_test_util::manifest_dir().join("aie-link/poot-aie-link.py");
+    let own_source = std::fs::read(&own).unwrap();
+    let driver_py = dir.join("poot-aie-link.py");
+    std::fs::write(&driver_py, &own_source).unwrap();
+
+    // The wrapper delegates `--version` and `--platforms` to `driver_py`. The wrapper file itself is never
+    // modified after creation, so its `(path, len, mtime)` is identical on both calls.
+    let wrapper = wrapped_driver(&dir, &driver_py, &ran, Under::pinned(&logged_peano));
+    let tc = toolchain(Some(logged_peano), Some(wrapper.clone()));
+    let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
+
+    let first = compile_aie(&[(&body).into()], &recipe, &tc, &cache, LIMIT)
+        .expect("matching delegated driver links");
+    assert!(first.built);
+
+    // Mutate the delegated Python driver in place while keeping the wrapper untouched.
+    let mut edited = own_source;
+    edited.extend_from_slice(b"# mutated between calls\n");
+    std::fs::write(&driver_py, &edited).unwrap();
+
+    let error = compile_aie(&[(&body).into()], &recipe, &tc, &cache, LIMIT)
+        .expect_err("mutated delegated driver must be refused without stale tool memoization");
+    assert!(
+        matches!(
+            error,
+            AieCompileError::LinkDriverRevision { ref driver, .. } if driver == &wrapper
+        ),
+        "expected LinkDriverRevision for {wrapper}, got {error:?}"
+    );
+}
+
 /// The stand-in Peano under `dir` that appends `compile` to `ran` for every call but `--version`.
 fn logged_peano(dir: &Path, ran: &Path) -> String {
     let llc = peano(dir, "aie2p");

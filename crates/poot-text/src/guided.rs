@@ -1,21 +1,22 @@
 //! Guided decoding: Constraint (choice/regex/JSON-schema/grammar/tool-call) and token masks.
 
-use crate::error::{GuidedJsonError, Result, TextError};
+use crate::error::{ECHO_CHARS, GuidedJsonError, Result, TextError, clipped};
 use crate::grammar;
 use crate::tokenize::TextCodec;
 
 impl TextCodec {
-    /// Build a `guided_choice` constraint: the output is exactly one of `choices`, matched byte for byte
-    /// against what each token adds to the reply ([`Self::token_bytes`]), so a word-initial
+    /// Build a `guided_choice` constraint: the output is one of `choices`, matched byte for byte
+    /// against what each non-EOS token adds to the reply ([`Self::token_bytes`]), so a word-initial
     /// SentencePiece token spells a choice only where the choice has its space. Empty choices are
     /// dropped.
     ///
-    /// A choice with a byte that no token spells alone is [`TextError::ChoiceNotSpellable`]: the
-    /// vocabulary could lead into such a choice and have no token to finish it, which would end the
-    /// reply on a part of it. A vocabulary with all 256 single bytes (byte-level BPE, SentencePiece
-    /// with byte fallback) spells every choice.
+    /// A choice ending in `U+FFFD` is [`TextError::ChoiceEndsWithReplacement`] (trailing `U+FFFD` is
+    /// held back by the detokenizer). A choice with a byte that no non-EOS token spells alone is
+    /// [`TextError::ChoiceNotSpellable`]: the vocabulary could lead into such a choice and have no
+    /// token to finish it, which would end the reply on a part of it. A vocabulary with all 256 single
+    /// bytes (byte-level BPE, SentencePiece with byte fallback) spells every other choice.
     pub fn build_choice_constraint(&self, choices: &[String]) -> Result<Constraint> {
-        let bytes = self.token_byte_table();
+        let bytes = self.constraint_byte_table();
         let mut alone = [false; 256];
         for token in bytes.iter() {
             if let &[byte] = token.as_slice() {
@@ -23,9 +24,14 @@ impl TextCodec {
             }
         }
         for choice in choices {
+            if choice.ends_with('\u{FFFD}') {
+                return Err(TextError::ChoiceEndsWithReplacement {
+                    choice: clipped(choice, ECHO_CHARS),
+                });
+            }
             if let Some(byte) = choice.bytes().find(|&byte| !alone[usize::from(byte)]) {
                 return Err(TextError::ChoiceNotSpellable {
-                    choice: choice.chars().take(CHOICE_ECHO_CHARS).collect(),
+                    choice: clipped(choice, ECHO_CHARS),
                     byte,
                 });
             }
@@ -46,7 +52,7 @@ impl TextCodec {
         Ok(Constraint::regex(
             dfa,
             start,
-            self.token_byte_table(),
+            self.constraint_byte_table(),
             self.eos,
         ))
     }
@@ -82,7 +88,7 @@ impl TextCodec {
                 .thompson(thompson::Config::new().nfa_size_limit(Some(NFA_SIZE_LIMIT)))
                 .build(&whole)
                 .map_err(|source| TextError::GuidedRegex {
-                    pattern: pattern.to_string(),
+                    pattern: clipped(pattern, ECHO_CHARS),
                     source: Box::new(source),
                 })?,
         );
@@ -131,11 +137,36 @@ impl TextCodec {
             .clone()
     }
 
+    /// [`Self::token_byte_table`] with every end-of-sequence token cleared to empty bytes: sampling an
+    /// EOS token ends generation without decoding its piece, so no guided constraint may treat an EOS
+    /// token as spelling text.
+    fn constraint_byte_table(&self) -> std::sync::Arc<Vec<Vec<u8>>> {
+        self.constraint_byte_table
+            .get_or_init(|| {
+                let raw = self.token_byte_table();
+                if !self
+                    .eos_tokens
+                    .iter()
+                    .any(|&id| raw.get(id as usize).is_some_and(|b| !b.is_empty()))
+                {
+                    return raw;
+                }
+                let mut table = (*raw).clone();
+                for &id in &self.eos_tokens {
+                    if let Some(entry) = table.get_mut(id as usize) {
+                        entry.clear();
+                    }
+                }
+                std::sync::Arc::new(table)
+            })
+            .clone()
+    }
+
     /// The bytes token `id` contributes to the output text, read from the vocabulary's token piece, not
     /// from decoding the token alone: a word-initial SentencePiece token (`\u{2581}the`) keeps its
     /// leading space (0x20) where an isolated decode strips it, and a byte-fallback token (`<0x41>`) is
-    /// its one byte. Guided masks and logprob `bytes` both read this. Empty for an id outside the
-    /// vocabulary.
+    /// its one byte. Logprob `bytes` reads this directly; guided masks read [`Self::constraint_byte_table`].
+    /// Empty for an id outside the vocabulary.
     pub fn token_bytes(&self, id: u32) -> Vec<u8> {
         self.token_byte_table()
             .get(id as usize)
@@ -154,7 +185,10 @@ impl TextCodec {
     /// JSON value of any shape and depth. Uses the pushdown [`Constraint::JsonValue`] acceptor, so nesting
     /// is unbounded. Prefer `build_json_constraint` when the schema is known.
     pub fn build_json_object_constraint(&self) -> Result<Constraint> {
-        Ok(Constraint::json_value(self.token_byte_table(), self.eos))
+        Ok(Constraint::json_value(
+            self.constraint_byte_table(),
+            self.eos,
+        ))
     }
 
     /// Build a `guided_grammar` constraint from GBNF source. The output is constrained to a sentence of
@@ -164,14 +198,11 @@ impl TextCodec {
         let g = grammar::Grammar::parse(gbnf)?;
         Ok(Constraint::grammar(
             std::sync::Arc::new(g),
-            self.token_byte_table(),
+            self.constraint_byte_table(),
             self.eos,
         ))
     }
 }
-
-/// The most characters of a choice an error repeats: the choice is request text of any length.
-const CHOICE_ECHO_CHARS: usize = 64;
 
 /// Largest compiled DFA (bytes) a client pattern may build. A pattern past it is refused with a 400.
 const DFA_SIZE_LIMIT: usize = 1 << 20;
@@ -360,13 +391,24 @@ impl StateMasks {
     }
 }
 
+/// Cached allowed-token masks of a [`ChoicePrefix`], keyed by `(live.start, live.end, depth)` and shared
+/// across clones of one constraint (`n` choices of one request).
+#[derive(Default)]
+struct ChoiceMasks {
+    by_range: std::sync::Mutex<
+        std::collections::HashMap<(usize, usize, usize), std::sync::Arc<TokenMask>>,
+    >,
+}
+
 /// The choices that begin with the bytes generated so far. The choices are sorted, so those that share
 /// a beginning are one range of them, narrowed a byte at a time: a trie of the choices that costs no
-/// memory beyond the choices themselves.
+/// memory beyond the choices themselves, with the allowed-token mask memoized per `(live, depth)`.
 #[derive(Clone)]
 pub struct ChoicePrefix {
     /// All the choices, sorted, distinct and none empty.
     choices: std::sync::Arc<[Box<[u8]>]>,
+    /// Allowed-token bitmasks for visited `(live, depth)` ranges, shared across clones.
+    masks: std::sync::Arc<ChoiceMasks>,
     /// The range of `choices` that begins with the generated bytes; empty once none does.
     live: std::ops::Range<usize>,
     /// How many bytes have been generated.
@@ -385,8 +427,31 @@ impl ChoicePrefix {
         Self {
             live: 0..choices.len(),
             choices: choices.into(),
+            masks: std::sync::Arc::default(),
             depth: 0,
         }
+    }
+
+    fn mask(&self, bytes: &[Vec<u8>]) -> std::sync::Arc<TokenMask> {
+        let key = (self.live.start, self.live.end, self.depth);
+        if let Some(mask) = lock_cache(&self.masks.by_range).get(&key) {
+            return mask.clone();
+        }
+        let mut words = vec![0u64; bytes.len().div_ceil(64)];
+        if !self.live.is_empty() {
+            for (id, tok_bytes) in bytes.iter().enumerate() {
+                if !tok_bytes.is_empty() && self.narrowed(tok_bytes).is_some() {
+                    words[id / 64] |= 1 << (id % 64);
+                }
+            }
+        }
+        let mask = std::sync::Arc::new(TokenMask { words });
+        let mut cache = lock_cache(&self.masks.by_range);
+        if cache.len() >= STATE_MASK_CAP {
+            cache.clear();
+        }
+        cache.insert(key, mask.clone());
+        mask
     }
 
     /// The live range after `bytes` from the one at `depth`; `None` when no choice continues so.
@@ -538,11 +603,7 @@ impl Constraint {
         let mut allowed = std::collections::HashSet::new();
         match self {
             Constraint::Choices { prefix, bytes, .. } => {
-                for (id, tok_bytes) in bytes.iter().enumerate() {
-                    if !tok_bytes.is_empty() && prefix.narrowed(tok_bytes).is_some() {
-                        allowed.insert(id as u32);
-                    }
-                }
+                allowed.extend(prefix.mask(bytes).ids());
                 (allowed, prefix.is_complete())
             }
             Constraint::Regex {
@@ -1239,7 +1300,7 @@ pub(crate) fn json_schema_to_regex(schema: &serde_json::Value) -> Result<String>
         let ptr = r.strip_prefix('#').ok_or(GuidedJsonError::RemoteRef)?;
         root.pointer(ptr).ok_or_else(|| {
             GuidedJsonError::DanglingRef {
-                reference: r.to_string(),
+                reference: clipped(r, ECHO_CHARS),
             }
             .into()
         })
@@ -1279,7 +1340,7 @@ pub(crate) fn json_schema_to_regex(schema: &serde_json::Value) -> Result<String>
         if let Some(serde_json::Value::String(r)) = schema.get("$ref") {
             if active.iter().any(|a| a == r) {
                 return Err(GuidedJsonError::RecursiveRef {
-                    reference: r.clone(),
+                    reference: clipped(r, ECHO_CHARS),
                 }
                 .into());
             }
@@ -1417,7 +1478,7 @@ pub(crate) fn json_schema_to_regex(schema: &serde_json::Value) -> Result<String>
             "object" => object_regex(schema, ws, root, active)?,
             other => {
                 return Err(GuidedJsonError::UnsupportedType {
-                    name: other.to_string(),
+                    name: clipped(other, ECHO_CHARS),
                 }
                 .into());
             }
@@ -1587,6 +1648,31 @@ mod guided_byte_table_cache {
         assert!(poisoner.is_err() && r.guided_dfa_cache.is_poisoned());
         r.guided_dfa("[0-9]{3}")
             .expect("a poisoned idempotent cache is recovered");
+    }
+
+    #[test]
+    fn choice_clones_share_sorted_choices_and_cached_masks() {
+        let bytes: Arc<Vec<Vec<u8>>> = Arc::new((0..=255u8).map(|b| vec![b]).collect());
+        let first = super::Constraint::choices(
+            [b"yes".to_vec(), b"no".to_vec(), b"maybe".to_vec()],
+            bytes,
+            999,
+        );
+        let second = first.clone();
+        let (
+            super::Constraint::Choices { prefix: p1, .. },
+            super::Constraint::Choices { prefix: p2, .. },
+        ) = (&first, &second)
+        else {
+            panic!("Choices variant");
+        };
+        assert!(Arc::ptr_eq(&p1.choices, &p2.choices));
+        assert!(Arc::ptr_eq(&p1.masks, &p2.masks));
+        let (a1, _) = first.allowed_next();
+        assert_eq!(p1.masks.by_range.lock().unwrap().len(), 1);
+        let (a2, _) = second.allowed_next();
+        assert_eq!(a1, a2);
+        assert_eq!(p2.masks.by_range.lock().unwrap().len(), 1);
     }
 }
 

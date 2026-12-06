@@ -777,7 +777,9 @@ fn npu_table() -> String {
     writeln!(out, "### XDNA2 NPU\n").unwrap();
     writeln!(
         out,
-        "The AMD XDNA2 NPU is not a column above because no model compiles for it. This table compiles one \
+        "The AMD XDNA2 NPU is not a column above because it is an experimental width-split target whose model \
+         coverage is still narrow (for example, Qwen2.5-0.5B compiles and replays 64-token steps over BF16 \
+         weights on hardware; other families are not yet supported). This table compiles one \
          F32 pointwise equation per row for the XDNA2 target with the limits measured on the hardware. \
          [NPU offload](../architecture/npu.mdx) states what is verified on the hardware and each op's \
          numerical contract.\n"

@@ -37,6 +37,10 @@ pub(crate) struct Slot<S> {
 impl<S> Slot<S> {
     /// Open `job` as `seq`, whose first `reused` prompt tokens are already resident.
     pub(crate) fn new(seq: S, job: Job, reused: usize, max_new: usize) -> Self {
+        debug_assert!(
+            job.queued.is_none(),
+            "Scheduler::admit leaves the queue before observing queue_wait and opening a Slot"
+        );
         let prompt = job.prompt.tokens;
         Self {
             seq,
@@ -114,8 +118,9 @@ impl<S> Slot<S> {
     }
 }
 
-/// Reject work before admission. The job is consumed so its adapter lease is released whether or not
-/// the failure event is delivered.
-pub(crate) fn reject_job(job: Job, metrics: &Metrics, failure: Failure) {
+/// Reject work before admission. The job leaves `poot_queue_depth` before the failure event is
+/// published, and is consumed so its adapter lease is released whether or not the event is delivered.
+pub(crate) fn reject_job(mut job: Job, metrics: &Metrics, failure: Failure) {
+    job.leave_queue();
     let _ = job.reply.send(GenEvent::failed(metrics, failure));
 }

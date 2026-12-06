@@ -2149,6 +2149,7 @@ name = "poot-npu-rows"
 version = "0.0.0"
 dependencies = [
  "ash",
+ "poot-blocks",
  "poot-codegen",
  "poot-eval",
  "poot-executor",

@@ -41,6 +41,7 @@ use poot_graph_plan::{
     staged::{StagedCompileError, TargetSet},
 };
 use poot_models::io::InputId;
+use poot_runtime_common::host_memory::HOST_RESERVE_BYTES;
 use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters};
 use poot_target::{BufferStorage, MemoryDomain, MemoryTopology, ShareMechanism};
 
@@ -313,8 +314,20 @@ pub struct Budget {
 struct HostBudget {
     /// The devices that allocate from it.
     devices: Vec<DeviceId>,
-    /// The bytes the process may hold there; `None` where unknown.
+    /// The bytes the host has for this process (what is still free plus what the process already holds
+    /// there); `None` where unknown.
     bytes: Option<u64>,
+    /// Bytes of `bytes` kept back: [`HOST_RESERVE_BYTES`] for the host itself plus the per-device
+    /// runtime-private reserve for each of [`Self::devices`].
+    reserve: u64,
+}
+
+impl HostBudget {
+    /// Bytes the workload may hold in the host's memory once [`Self::reserve`] is kept back; `None` where
+    /// [`Self::bytes`] is unknown.
+    fn available(&self) -> Option<u64> {
+        Some(self.bytes?.saturating_sub(self.reserve))
+    }
 }
 
 /// Bytes still held by attempts that did not release them, per device: a poisoned or still-pending
@@ -475,6 +488,7 @@ impl Budget {
         self.host = Some(HostBudget {
             devices: devices.to_vec(),
             bytes,
+            reserve: 0,
         });
         self
     }
@@ -486,8 +500,9 @@ impl Budget {
     /// admission refuses; the open-time ceiling is never promoted to a budget.
     ///
     /// Over several devices the host's memory is budgeted too: what the host says it could still give plus
-    /// what the `Host` devices and the executor's staging already hold. Nothing of it is kept back, as the
-    /// coordinator's own host admission keeps nothing back.
+    /// what the `Host` devices and the executor's staging already hold, with [`HOST_RESERVE_BYTES`] kept
+    /// back once for the host itself and `reserve` kept back for each `Host` device's runtime-private
+    /// allocations.
     pub fn observed(observation: &Observation, reserve: u64) -> Self {
         let mut budget = Self::new();
         for observed in &observation.devices {
@@ -516,9 +531,12 @@ impl Budget {
                 .fold(host.staging_bytes, |sum, observed| {
                     sum.saturating_add(observed.held_bytes)
                 });
+            let reserve = HOST_RESERVE_BYTES
+                .saturating_add((host.devices.len() as u64).saturating_mul(reserve));
             HostBudget {
                 devices: host.devices.clone(),
                 bytes: host.free_bytes.map(|free| free.saturating_add(held)),
+                reserve,
             }
         });
         budget
@@ -549,7 +567,7 @@ impl Budget {
             }
         }
         let shared = match shared {
-            Some(shares) => shares.min(self.host.as_ref()?.bytes?),
+            Some(shares) => shares.min(self.host.as_ref()?.available()?),
             None => 0,
         };
         Some(apart.saturating_add(shared))
@@ -608,7 +626,7 @@ impl Budget {
             return Ok(());
         }
         let available = host
-            .bytes
+            .available()
             .ok_or(CapacityRefusal::UnknownHost { required })?;
         if needed > available {
             return Err(CapacityRefusal::OverHost {
@@ -2116,9 +2134,109 @@ mod tests {
                 10,
             )
         };
-        let available = |free| observed(free).host.and_then(|host| host.bytes);
-        assert_eq!(available(Some(500)), Some(607));
+        let available = |free| observed(free).host.and_then(|host| host.available());
+        assert_eq!(available(Some(HOST_RESERVE_BYTES + 500)), Some(597));
+        assert_eq!(available(Some(HOST_RESERVE_BYTES - 50)), Some(47));
         assert_eq!(available(None), None);
+    }
+
+    /// POOT-1712: two host-memory devices that each fit their own per-device budget (even when each applies
+    /// the 8 GiB unified floor on its own) are refused when together they leave the host less than
+    /// `HOST_RESERVE_BYTES` plus `SUPPORT_RESERVE_BYTES` per `Host` device; a `Local` device adds no support
+    /// reserve to the host's figure.
+    ///
+    /// Mutations, each red: omit `HOST_RESERVE_BYTES` from `Budget::observed` (`short` admits); omit the
+    /// per-`Host`-device `reserve` or count only one device (`short` admits); count `Local` devices in the
+    /// host's per-device reserve (`exact` refuses); omit the host reserve from `Budget::together` (the
+    /// together figure exceeds what the host can give).
+    #[test]
+    fn two_host_devices_fitting_alone_are_refused_when_together_they_exceed_the_host_reserve_and_support_bound()
+     {
+        assert_eq!(HOST_RESERVE_BYTES, 8 << 30);
+        assert_eq!(SUPPORT_RESERVE_BYTES, 256 << 20);
+
+        const SHARE: u64 = 3 << 30;
+        const LOCAL: DeviceId = DeviceId(2);
+        let mut target = Target::Gpu {
+            backend: poot_target::Backend::SpirvVulkan,
+            caps: poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        };
+        gpu_caps_mut(&mut target).memory_budget_bytes = Some(64 << 30);
+
+        let observe = |host_free: u64| {
+            let unified_free = host_free.saturating_sub(8 << 30);
+            Budget::observed(
+                &Observation {
+                    devices: vec![
+                        DeviceObservation {
+                            device: D0,
+                            target,
+                            free_bytes: Some(unified_free),
+                            held_bytes: 0,
+                        },
+                        DeviceObservation {
+                            device: D1,
+                            target,
+                            free_bytes: Some(unified_free),
+                            held_bytes: 0,
+                        },
+                        DeviceObservation {
+                            device: LOCAL,
+                            target,
+                            free_bytes: Some(16 << 30),
+                            held_bytes: 0,
+                        },
+                    ],
+                    host: Some(HostObservation {
+                        devices: vec![D0, D1],
+                        free_bytes: Some(host_free),
+                        staging_bytes: 0,
+                    }),
+                },
+                SUPPORT_RESERVE_BYTES,
+            )
+        };
+
+        let exact_host = (8 << 30) + 2 * (256 << 20) + 2 * SHARE;
+        let short_budget = observe(exact_host - 1);
+        let ledger = Ledger::default();
+
+        // Each host device's share fits alone even at `exact_host - 1`.
+        for device in [D0, D1] {
+            let mut solo = Footprint::new();
+            solo.insert(owner("kv", device, BufferRole::State, SHARE))
+                .unwrap();
+            assert_eq!(
+                short_budget.admit(&solo, &ledger),
+                Ok(()),
+                "{device:?} fits alone above the reserve"
+            );
+        }
+
+        // Together they need `2 * SHARE`, which fits at `exact_host` and is 1 byte over at `exact_host - 1`.
+        let mut both = Footprint::new();
+        both.insert(owner("kv0", D0, BufferRole::State, SHARE))
+            .unwrap();
+        both.insert(owner("kv1", D1, BufferRole::State, SHARE))
+            .unwrap();
+        both.insert(owner("local", LOCAL, BufferRole::State, 1 << 30))
+            .unwrap();
+
+        assert_eq!(
+            short_budget.admit(&both, &ledger),
+            Err(CapacityRefusal::OverHost {
+                required: 2 * SHARE,
+                charged: 0,
+                available: 2 * SHARE - 1,
+            })
+        );
+        let exact_budget = observe(exact_host);
+        assert_eq!(exact_budget.admit(&both, &ledger), Ok(()));
+        assert_eq!(
+            exact_budget.together(&[D0, D1]),
+            Some(2 * SHARE),
+            "together caps the shared host devices by what the host leaves after its reserves"
+        );
     }
 
     /// An executor holding more host staging than the plan counted admitted nothing, and the live staging is

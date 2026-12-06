@@ -144,6 +144,18 @@ impl WireReply {
         }
     }
 
+    fn sse(body: String) -> Self {
+        Self {
+            status: 200,
+            content_type: Some("text/event-stream"),
+            body: Some(Value::String(body)),
+            extra_headers: vec![
+                ("Cache-Control".to_string(), "no-cache".to_string()),
+                ("X-Accel-Buffering".to_string(), "no".to_string()),
+            ],
+        }
+    }
+
     fn no_content() -> Self {
         Self {
             status: 204,
@@ -303,9 +315,10 @@ fn send_reply(
     _path: &str,
     reply: WireReply,
 ) {
-    let body_bytes = match reply.body {
-        Some(v) => serde_json::to_vec(&v).unwrap_or_default(),
-        None => Vec::new(),
+    let body_bytes = match (reply.content_type, reply.body) {
+        (Some("text/event-stream"), Some(Value::String(text))) => text.into_bytes(),
+        (_, Some(v)) => serde_json::to_vec(&v).unwrap_or_default(),
+        (_, None) => Vec::new(),
     };
     let mut response = Response::from_data(body_bytes).with_status_code(reply.status);
     if let Some(ct) = reply.content_type
@@ -652,6 +665,31 @@ fn dispatch(
                 }),
             )
         }
+        ("GET", p) if pod_logs_id_from_path(p).is_some() => {
+            let id = pod_logs_id_from_path(p).unwrap();
+            let Some(pod) = st.pods.iter().find(|pod| pod.id == id) else {
+                return WireReply::problem(404, "Not Found", "pod not found", None);
+            };
+            let source = query
+                .iter()
+                .find(|(k, _)| k == "source")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("container");
+            let ts = now.iso();
+            let line = format!(
+                "[poot-deadman] pod_id={} status={} deadline={:?} max_age={:?}",
+                pod.id,
+                pod.status.as_str(),
+                pod.deadline_unix,
+                pod.max_age_unix
+            );
+            let event = json!({
+                "ts": ts,
+                "source": source,
+                "line": line,
+            });
+            WireReply::sse(format!("id: {ts}/000000000001\ndata: {event}\n\n"))
+        }
         ("GET", p) if pod_id_from_path(p).is_some() => {
             let id = pod_id_from_path(p).unwrap();
             let Some(pod) = st.pods.iter_mut().find(|pod| pod.id == id) else {
@@ -704,6 +742,12 @@ fn pod_id_from_path(path: &str) -> Option<&str> {
         .filter(|id| !id.is_empty() && !id.contains('/'))
 }
 
+fn pod_logs_id_from_path(path: &str) -> Option<&str> {
+    path.strip_prefix("/v2/pods/")?
+        .strip_suffix("/logs")
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+}
+
 fn status_title(code: u16) -> &'static str {
     match code {
         400 => "Bad Request",
@@ -745,7 +789,7 @@ mod tests {
         let _ = client.list_pods().unwrap();
         let _ = client.gpu_catalog().unwrap();
         let _ = client.spend_rate().unwrap();
-        let _ = client.pod_billing(None).unwrap();
+        let _ = client.pod_billing(None, Some("hour")).unwrap();
         let after = crate::workflow::api_key_read_count();
         assert_eq!(
             before, after,
@@ -910,7 +954,7 @@ mod tests {
             single.ssh_endpoint().is_some(),
             "GET /v2/pods/{{id}} must expose ssh.direct once RUNNING"
         );
-        let billing = client.pod_billing(Some(&ids[0])).unwrap();
+        let billing = client.pod_billing(Some(&ids[0]), Some("hour")).unwrap();
         assert_eq!(billing.records.len(), 1);
         assert!(billing.records[0].gpu_amount > 0.0);
         assert!(billing.records[0].disk_amount > 0.0);

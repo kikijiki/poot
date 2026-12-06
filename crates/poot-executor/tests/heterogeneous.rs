@@ -85,6 +85,7 @@ enum Event {
 struct Log {
     events: Mutex<Vec<Event>>,
     allocations: Mutex<usize>,
+    host_live: std::sync::atomic::AtomicU64,
     /// The device whose next wait also sleeps, and for how long.
     slow_wait: Mutex<Option<(usize, Duration)>>,
     /// The device whose next wait reports a kernel fault.
@@ -148,12 +149,16 @@ struct Region {
     id: usize,
     bytes: Mutex<Vec<u8>>,
     visibility: Mutex<Visibility>,
+    host_bytes: u64,
     log: Arc<Log>,
     _charge: AllocGuard,
 }
 
 impl Drop for Region {
     fn drop(&mut self) {
+        self.log
+            .host_live
+            .fetch_sub(self.host_bytes, std::sync::atomic::Ordering::Relaxed);
         self.log.push(Event::Freed(self.id));
     }
 }
@@ -250,6 +255,9 @@ struct Spec {
     topology: MemoryTopology,
     free: Option<u64>,
     host_free: Option<u64>,
+    support_bound: SupportBound,
+    tracks_host_pool: bool,
+    unified_floor: bool,
 }
 
 struct Fake<K: Kind> {
@@ -311,6 +319,9 @@ impl Spec {
             topology: topology(domain, &[], &[]),
             free: Some(1 << 40),
             host_free: Some(1 << 40),
+            support_bound: SupportBound::default(),
+            tracks_host_pool: false,
+            unified_floor: false,
         }
     }
 
@@ -361,10 +372,20 @@ impl<K: Kind> Fake<K> {
     fn new_region(&mut self, role: BufferRole, bytes: usize) -> Arc<Region> {
         let mut allocations = self.log.allocations.lock().unwrap();
         *allocations += 1;
+        let host_bytes = if self.spec.topology.domain == MemoryDomain::Host {
+            let b = bytes as u64;
+            self.log
+                .host_live
+                .fetch_add(b, std::sync::atomic::Ordering::Relaxed);
+            b
+        } else {
+            0
+        };
         Arc::new(Region {
             id: *allocations,
             bytes: Mutex::new(vec![0; bytes]),
             visibility: Mutex::default(),
+            host_bytes,
             log: Arc::clone(&self.log),
             _charge: self.memory.record_alloc(role, bytes as u64),
         })
@@ -486,11 +507,24 @@ impl<K: Kind> Device for Fake<K> {
     }
 
     fn free_memory_bytes(&self) -> Option<u64> {
-        self.spec.free
+        if self.spec.unified_floor {
+            self.host_free_memory_bytes()
+                .map(|avail| avail.saturating_sub(8 << 30))
+        } else {
+            self.spec.free
+        }
     }
 
     fn host_free_memory_bytes(&self) -> Option<u64> {
-        self.spec.host_free
+        if self.spec.tracks_host_pool {
+            let live = self
+                .log
+                .host_live
+                .load(std::sync::atomic::Ordering::Relaxed);
+            self.spec.host_free.map(|pool| pool.saturating_sub(live))
+        } else {
+            self.spec.host_free
+        }
     }
 
     fn export(
@@ -690,7 +724,7 @@ impl<K: Kind> Collectives for Fake<K> {
     }
 
     fn support_bound(&self) -> SupportBound {
-        SupportBound::default()
+        self.spec.support_bound
     }
 
     fn open_route(&mut self, _peer: &Self) -> Result<(), Fault> {
@@ -1870,11 +1904,12 @@ fn what_is_new_in_the_hosts_memory_is_held_to_what_the_host_can_give_across_devi
             .map(drop);
         (loaded, log.allocations())
     };
-    let (fits, allocations) = load(2 * home);
+    let (fits, allocations) = load(poot_runtime_common::host_memory::HOST_RESERVE_BYTES + 2 * home);
     fits.expect("the host gives both homes");
     assert_eq!(allocations, 2);
 
-    let (short, allocations) = load(2 * home - 1);
+    let (short, allocations) =
+        load(poot_runtime_common::host_memory::HOST_RESERVE_BYTES + 2 * home - 1);
     let error = short.expect_err("one byte short of the two homes");
     let ExecError::Coordinator(refused) = &error else {
         panic!("expected a coordinator refusal, got {error:?}");
@@ -1888,6 +1923,158 @@ fn what_is_new_in_the_hosts_memory_is_held_to_what_the_host_can_give_across_devi
         "{refused:?}"
     );
     assert_eq!(allocations, 0, "refused before either device allocates");
+}
+
+/// POOT-1712: two host-memory devices that each pass their own 8 GiB floor alone (and can each load their
+/// own share alone) are refused when together, with the native-object bound of each `Host` device's
+/// recording, they would dip into the host's 8 GiB reserve.
+///
+/// Mutations, each red: drop `HOST_RESERVE_BYTES` from `Coordinator::admit_memory` (the 8 GiB margin hides
+/// the shortfall and both loads succeed); drop `demand.objects[rank]` from `new_in_host` (the 128-byte
+/// native-object bound hides the 1-byte shortfall while both per-device checks still pass).
+#[test]
+fn two_host_devices_fitting_alone_are_refused_when_together_they_exceed_the_host_reserve() {
+    assert_eq!(
+        poot_runtime_common::host_memory::HOST_RESERVE_BYTES,
+        8 << 30
+    );
+
+    const GRAPH_BYTES: u64 = 64;
+    let (graph, store, map) = step_graph();
+    let home = (ROWS * WIDTH * 4) as u64;
+    let support = SupportBound {
+        graph_bytes: GRAPH_BYTES,
+        event_bytes: 0,
+    };
+
+    // Measure what the two-stage handoff entry newly allocates on A, on B, and in host staging.
+    let (allocated_a, allocated_b, staging) = {
+        let mut specs = host_pair(1 << 40);
+        for spec in &mut specs {
+            spec.support_bound = support;
+        }
+        let log = Arc::new(Log::default());
+        let mut probe = coordinator(&log, specs);
+        let targets = probe.target_set();
+        let plan = planned(&graph, &targets);
+        let exe = probe
+            .load_weights(
+                Arc::clone(&store),
+                Arc::clone(&map),
+                Some(Arc::clone(&plan)),
+            )
+            .unwrap();
+        let before = live(&probe);
+        probe
+            .add_entry(exe, &handoff(&plan, &targets, A, B, ROWS))
+            .unwrap();
+        let after = live(&probe);
+        let staging = probe.host_admission().unwrap().staging_bytes;
+        (after[0] - before[0], after[1] - before[1], staging)
+    };
+    let need_a = allocated_a + GRAPH_BYTES;
+    let need_b = allocated_b + GRAPH_BYTES;
+    let need_handoff = need_a + need_b + staging;
+
+    // 1. Over `load_weights`: at `(8 << 30) + 2 * home - 1`, each device's unified floor
+    //    (`2 * home - 1 >= home`) admits its own home alone (and a shared single-allocation home loads),
+    //    while two separate homes together dip 1 byte into the 8 GiB host reserve and are refused.
+    let short_for_two = (8 << 30) + 2 * home - 1;
+    {
+        let mut specs = sharing();
+        for spec in &mut specs {
+            spec.tracks_host_pool = true;
+            spec.unified_floor = true;
+            spec.host_free = Some(short_for_two);
+        }
+        let log = Arc::new(Log::default());
+        let mut one = coordinator(&log, specs);
+        let plan = planned(&graph, &sharing_set(1 << 40));
+        one.load_weights(Arc::clone(&store), Arc::clone(&map), Some(plan))
+            .expect("one device's share fits above the 8 GiB host reserve");
+        assert_eq!(log.allocations(), 1);
+    }
+    let load_homes = |pool: u64| {
+        let mut specs = host_pair(1 << 40);
+        for spec in &mut specs {
+            spec.tracks_host_pool = true;
+            spec.unified_floor = true;
+            spec.host_free = Some(pool);
+        }
+        let log = Arc::new(Log::default());
+        let mut exec = coordinator(&log, specs);
+        let plan = planned(&graph, &exec.target_set());
+        let res = exec
+            .load_weights(Arc::clone(&store), Arc::clone(&map), Some(plan))
+            .map(drop);
+        (res, log.allocations())
+    };
+    let (fits, allocations) = load_homes((8 << 30) + 2 * home);
+    fits.expect("two homes fit at exact 8 GiB reserve + 2 * home");
+    assert_eq!(allocations, 2);
+
+    let (short, allocations) = load_homes(short_for_two);
+    let error = short.expect_err("two homes together dip 1 byte into the 8 GiB host reserve");
+    let ExecError::Coordinator(refused) = &error else {
+        panic!("expected a coordinator refusal, got {error:?}");
+    };
+    assert!(
+        matches!(
+            **refused,
+            CoordinatorError::HostMemory { need, free }
+                if need == 2 * home && free == 2 * home - 1
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(allocations, 0, "refused before either device allocates");
+
+    // 2. Over `add_entry` with native objects (`SupportBound`): `load_weights` consumes `2 * home` from the
+    //    shared host pool, leaving `post_homes` before `add_entry`. At `post_homes = HOST_RESERVE_BYTES +
+    //    need_handoff - 1`, each device's own unified floor (`need_handoff - 1`) exceeds both `need_a` and
+    //    `need_b`, so neither per-device check fires; only `new_in_host` (including both `Host` devices'
+    //    `demand.objects`) against `host_free - HOST_RESERVE_BYTES` refuses the entry.
+    let load_handoff = |post_homes: u64| {
+        let mut specs = host_pair(1 << 40);
+        for spec in &mut specs {
+            spec.support_bound = support;
+            spec.tracks_host_pool = true;
+            spec.unified_floor = true;
+            spec.host_free = Some(2 * home + post_homes);
+        }
+        let log = Arc::new(Log::default());
+        let mut exec = coordinator(&log, specs);
+        let targets = exec.target_set();
+        let plan = planned(&graph, &targets);
+        let exe = exec
+            .load_weights(
+                Arc::clone(&store),
+                Arc::clone(&map),
+                Some(Arc::clone(&plan)),
+            )
+            .expect("the homes fit");
+        let before = log.allocations();
+        let res = exec
+            .add_entry(exe, &handoff(&plan, &targets, A, B, ROWS))
+            .map(drop);
+        (res, log.allocations() - before)
+    };
+    let (fits, _) = load_handoff((8 << 30) + need_handoff);
+    fits.expect("exact host reserve + allocations + staging + native objects fits");
+
+    let (short, entry_allocations) = load_handoff((8 << 30) + need_handoff - 1);
+    let error = short.expect_err("1 byte short once both devices' native objects are counted");
+    let ExecError::Coordinator(refused) = &error else {
+        panic!("expected a coordinator refusal, got {error:?}");
+    };
+    assert!(
+        matches!(
+            **refused,
+            CoordinatorError::HostMemory { need, free }
+                if need == need_handoff && free == need_handoff - 1
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(entry_allocations, 0, "refused before the entry allocates");
 }
 
 /// Combined admission: the host staging between two devices that each have memory of their own is the

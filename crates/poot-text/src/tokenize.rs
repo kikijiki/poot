@@ -1,7 +1,7 @@
 //! Tokenizer family: GGUF SPM/BPE construction, encode/decode, streaming detokenization, and the
 //! [`TextCodec`] those services hang off.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use aho_corasick::{AhoCorasick, Input, MatchKind};
@@ -87,6 +87,9 @@ pub struct TextCodec {
     pub(crate) eos_suffix: Option<u32>,
     /// The id a guided constraint permits once its pattern is complete.
     pub(crate) eos: u32,
+    /// Every end-of-sequence token id of the model: none is treated as spelling content bytes in a
+    /// guided constraint.
+    pub(crate) eos_tokens: BTreeSet<u32>,
     pub(crate) chat_format: ChatFormat,
     /// The model's tool-call output format; `None` when its family has no tool-call markup.
     pub(crate) tool_codec: Option<Arc<dyn ToolCallCodec>>,
@@ -94,6 +97,8 @@ pub struct TextCodec {
     /// Per-token UTF-8 bytes (token id -> decoded bytes), built once on first use: it depends only on
     /// the static tokenizer (~50ms for a 150k vocab).
     pub(crate) guided_byte_table: OnceLock<Arc<Vec<Vec<u8>>>>,
+    /// [`Self::guided_byte_table`] with [`Self::eos_tokens`] cleared to empty bytes, for guided masks.
+    pub(crate) constraint_byte_table: OnceLock<Arc<Vec<Vec<u8>>>>,
     /// Bounded cache of compiled guided-decoding DFAs, keyed by regex pattern: the DFA build
     /// dominates a guided request's cost.
     pub(crate) guided_dfa_cache: Mutex<DfaCache>,
@@ -122,6 +127,10 @@ impl TextCodec {
         chat_template: ChatTemplate,
     ) -> Self {
         let specials = special_scanner(&tokenizer);
+        let mut eos_tokens = BTreeSet::new();
+        if eos != u32::MAX {
+            eos_tokens.insert(eos);
+        }
         Self {
             tokenizer,
             spm,
@@ -129,10 +138,12 @@ impl TextCodec {
             bos,
             eos_suffix: None,
             eos,
+            eos_tokens,
             chat_format,
             tool_codec: None,
             chat_template,
             guided_byte_table: OnceLock::new(),
+            constraint_byte_table: OnceLock::new(),
             guided_dfa_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -196,7 +207,7 @@ impl TextCodec {
             bos_token: token_str(g.bos_token_id),
             eos_token: token_str(g.eos_token_id),
         };
-        Ok(Self::new(
+        let mut codec = Self::new(
             tokenizer,
             gguf_spm_data(g),
             bos,
@@ -204,7 +215,22 @@ impl TextCodec {
             chat_format,
             chat_template,
         )
-        .with_eos_suffix(eos_suffix))
+        .with_eos_suffix(eos_suffix);
+        if let Some(id) = g.eos_token_id {
+            codec.eos_tokens.insert(id);
+        }
+        Ok(codec)
+    }
+
+    /// This codec with `eos_tokens` as the model's full set of end-of-sequence token ids, none of
+    /// which a guided constraint treats as spelling content bytes.
+    pub fn with_eos_tokens(mut self, mut eos_tokens: BTreeSet<u32>) -> Self {
+        if self.eos != u32::MAX {
+            eos_tokens.insert(self.eos);
+        }
+        self.eos_tokens = eos_tokens;
+        self.constraint_byte_table = OnceLock::new();
+        self
     }
 
     /// This codec with `encode` appending `eos_suffix` (a GGUF's `add_eos_token`).
@@ -433,10 +459,8 @@ impl TextCodec {
         } else {
             context.trim_end_matches(REPLACEMENT).len()
         };
-        Ok(after
-            .get(before.len().max(reply)..)
-            .unwrap_or("")
-            .to_string())
+        let start = after.ceil_char_boundary(before.len().max(reply));
+        Ok(after[start..].to_string())
     }
 
     /// Where the decode window of a reply starting at `gen_start` begins, and the text of the prompt tokens
@@ -1447,6 +1471,103 @@ mod stream_piece_tests {
         // `decode(&tokens[gen_start..])` is not the reference here: with one generated token it is itself the
         // isolated single-token decode and drops the marker like `naive` above. The multi-token byte-level
         // tests above check the equivalence with left context.
+    }
+
+    /// POOT-1689 R2-2: when a SentencePiece prompt ends in a character spelled by byte-fallback tokens
+    /// (`<0xC3> <0xA9>`, 2 bytes, or a 4-byte character) and the reply begins with an invalid byte token
+    /// (`<0x81>`), `ByteFallback` replaces every byte of the combined run with `U+FFFD` (3 bytes each).
+    /// The prompt context's byte length (2 or 4) then lands inside a `U+FFFD` of the decoded window;
+    /// advancing to the character boundary keeps the reply's text instead of dropping the whole reply.
+    /// Mutation: slice with `after.get(before.len().max(reply)..).unwrap_or("")` in `text_added`; the
+    /// whole reply of the 2-byte prompt is `""` and the streamed reply drops the first `" ok"`.
+    #[test]
+    fn invalid_utf8_after_a_byte_spelled_prompt_keeps_the_reply() {
+        let spm = byte_fallback_codec();
+        let accent = bytes("\u{E9}".as_bytes());
+        assert_reply(
+            &spm,
+            &[vec![OK], accent].concat(),
+            &[4 + 0x81, OK, OK],
+            "\u{FFFD}\u{FFFD} ok ok",
+            "2-byte prompt character followed by invalid byte and words",
+        );
+        let flamingo = bytes("\u{1F9A9}".as_bytes());
+        assert_reply(
+            &spm,
+            &[vec![OK], flamingo].concat(),
+            &[4 + 0x81, OK, OK],
+            "\u{FFFD}\u{FFFD}\u{FFFD} ok ok",
+            "4-byte prompt character followed by invalid byte and words",
+        );
+    }
+
+    /// POOT-1689 R2-3a: a `guided_choice` ending in a literal `U+FFFD` cannot be emitted because the
+    /// detokenizer holds back trailing `U+FFFD`, so `build_choice_constraint` refuses it up front (with a
+    /// long choice clipped in the error); a `U+FFFD` followed by another character is kept byte for byte.
+    /// Mutation: omit the trailing-`U+FFFD` check in `build_choice_constraint`; `"x\u{FFFD}"` builds and
+    /// replies `"x"`.
+    #[test]
+    fn a_choice_ending_in_replacement_is_refused_and_mid_choice_replacement_stays() {
+        for codec in [byte_fallback_codec(), byte_level_codec()] {
+            for bad in ["x\u{FFFD}".to_string(), "\u{FFFD}".to_string()] {
+                let err = codec
+                    .build_choice_constraint(std::slice::from_ref(&bad))
+                    .err()
+                    .unwrap_or_else(|| panic!("{bad:?} must be refused"));
+                assert!(err.to_string().contains("guided_choice"), "{err}");
+            }
+            let huge = format!("{}\u{FFFD}", "x".repeat(1 << 20));
+            let err = codec
+                .build_choice_constraint(&[huge])
+                .err()
+                .expect("a long choice ending in U+FFFD is refused");
+            assert!(
+                err.to_string().len() < 256,
+                "{} bytes",
+                err.to_string().len()
+            );
+
+            let mid = vec!["a\u{FFFD}b".to_string()];
+            let mut constraint = codec
+                .build_choice_constraint(&mid)
+                .expect("a mid-choice U+FFFD is spellable and emitted");
+            let reply = constrained_reply(&mut constraint);
+            let prompt = codec.encode("ok").unwrap();
+            assert_reply(&codec, &prompt, &reply, "a\u{FFFD}b", "mid-choice U+FFFD");
+        }
+    }
+
+    /// POOT-1689 R2-3b: a `guided_choice` containing the literal text of an EOS token (`"</s>"`, token 2
+    /// on `byte_fallback_codec`, before every `<0xNN>` byte token `4..=259`) is never spelled with the
+    /// EOS token id, which the generation loop treats as end-of-sequence; it is spelled with ordinary
+    /// tokens so the full choice is emitted, or refused when no non-EOS token spells one of its bytes.
+    /// Mutation: keep EOS token surface bytes in the constraint byte table; `constrained_reply` picks
+    /// token 2 (`</s>`) mid-choice.
+    #[test]
+    fn a_choice_containing_eos_text_never_picks_the_eos_token_mid_choice() {
+        let spm = byte_fallback_codec();
+        for want in ["a</s>b", "</s>"] {
+            let choices = vec![want.to_string()];
+            let mut constraint = spm.build_choice_constraint(&choices).unwrap();
+            let reply = constrained_reply(&mut constraint);
+            assert!(
+                !reply.contains(&2),
+                "{want:?} must not use EOS token 2 as content: {reply:?}"
+            );
+            assert_reply(&spm, &[OK], &reply, want, want);
+        }
+        // When the EOS token itself is the only token carrying one of the choice's bytes, the choice is
+        // refused as unspellable rather than using the EOS token.
+        let eos_only = metaspace_codec_over(&["a", "</s>"]);
+        let eos_only = TextCodec::new(
+            eos_only.tokenizer,
+            None,
+            None,
+            2,
+            ChatFormat::ChatML,
+            ChatTemplate::default(),
+        );
+        assert!(eos_only.build_choice_constraint(&["</s>".into()]).is_err());
     }
 }
 

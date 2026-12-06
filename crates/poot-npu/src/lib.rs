@@ -3,7 +3,7 @@
 //!
 //! The NPU runs the ordinary pipeline: the planner admits a shape for an AIE target, `poot-codegen` compiles
 //! it to a Peano core object, this crate links it with IRON into an xclbin and instruction stream, the shared
-//! `Engine` loads that artifact and records its dispatches as finite AIE invocations, and [`XdnaDevice`] runs
+//! `Engine` loads that artifact and records its dispatches as finite AIE invocations, and `XdnaDevice` runs
 //! them through XRT. No graph matcher, no kernel emitter, no second executor: the NPU-specific halves of
 //! compilation sit behind two capability objects the foundation crates define and this crate implements.
 //!
@@ -23,9 +23,9 @@
 //!
 //! # The `vpu` feature
 //!
-//! [`VpuDevice`] is the Intel NPU: the engine hands it one region per program, the OpenVINO IR `poot-codegen`
+//! `VpuDevice` is the Intel NPU: the engine hands it one region per program, the OpenVINO IR `poot-codegen`
 //! emitted for every planned equation, and the driver's vendor graph compiler turns that into the blob the
-//! NPU runs. Compiled blobs are kept under [`VpuConfig::cache_dir`], keyed by the region, the options, the device
+//! NPU runs. Compiled blobs are kept under `VpuConfig::cache_dir`, keyed by the region, the options, the device
 //! and the driver's and compiler's files. The Level Zero
 //! loader, the NPU driver and its compiler are `dlopen`ed (through `poot-l0-runtime`), so the feature builds
 //! anywhere; a run needs `nix develop .#npu-intel`.
@@ -62,12 +62,21 @@ mod vpu_bounds;
 mod vpu_ir;
 mod vpu_lowering;
 mod vpu_native;
+// The resident hardware-context table and Belady eviction policy are pure and their rows run on every host;
+// only the `xdna` device consumes them.
+#[cfg_attr(
+    not(any(test, feature = "xdna")),
+    expect(dead_code, reason = "consumed by the `xdna` device alone")
+)]
+mod xdna_contexts;
 mod xdna_lowering;
 
 pub use aie_bundle::{decode_bundle, encode_bundle};
+#[cfg(any(test, feature = "test-support"))]
+pub use aie_compile::compile_aie;
 pub use aie_compile::{
     AieCompileError, AieCompiled, AieIdentity, AiePinnedTool, AieStage, AieTileProgram,
-    AieToolIdentity, AieTools, compile_aie,
+    AieToolIdentity, AieTools,
 };
 pub use aie_recipe::{AieFifo, AieLinkRecipe, AieScratch, AieTile, DmaWindow, FifoEnd};
 pub use kernel_handle::{aie_kernel_handle, vpu_kernel_handle};

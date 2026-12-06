@@ -11,8 +11,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::cli::CloudChoice;
 use crate::cli::{ExecArgs, ImageArgs, LogsArgs, RunArgs};
 use crate::clock::{
-    Clock, LISTING_GRACE_SECS, SystemClock, created_within_listing_grace, iso_from_secs,
-    new_exec_run_id, now_iso, now_secs,
+    Clock, LISTING_GRACE_SECS, SystemClock, Timestamp, created_within_listing_grace, iso_from_secs,
+    new_exec_run_id, now_iso, now_secs, secs_from_iso, secs_from_rfc3339_utc,
 };
 use crate::cuda::CudaVersion;
 use crate::db::runs::OwnerLiveness;
@@ -50,6 +50,7 @@ mod run;
 mod setup;
 mod state_reset;
 mod sweep;
+mod watchdog;
 
 use build::{build_poot_runner, patchelf_for_pod};
 pub(crate) use commands::*;
@@ -61,6 +62,7 @@ pub(crate) use run::*;
 pub(crate) use setup::*;
 pub(crate) use state_reset::cmd_state_reset;
 use sweep::{SSH_GRACE, Watch, gather, postprocess, stop_sweep_command, sweep};
+pub(crate) use watchdog::*;
 
 #[cfg(test)]
 mod tests;

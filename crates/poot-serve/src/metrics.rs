@@ -1,7 +1,7 @@
 //! Server metrics: latency histograms, counters, gauges, and their JSON/Prometheus rendering.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use poot_llm::driver::RowSpeculation;
@@ -319,8 +319,12 @@ pub(crate) struct Metrics {
     pub(crate) requests_cancelled: AtomicU64,
     /// requests that ended in an engine/generation error (`GenEvent::Failed` or equivalent).
     pub(crate) requests_errored: AtomicU64,
-    /// generation requests currently being processed (a gauge: +1 on entry, -1 on completion/error).
+    /// model requests currently inside a route handler (completions, chat, embeddings, rerank):
+    /// +1 in [`InFlight::enter`], -1 when [`InFlight`] drops.
     pub(crate) inflight: AtomicU64,
+    /// generation jobs submitted by [`crate::lifecycle::submit`] that are still waiting to open a
+    /// decode slot (including jobs still unread in the engine's `mpsc` channel).
+    pub(crate) waiting: WaitingJobs,
     /// time-to-first-token distribution (streaming requests, where TTFT is observable).
     pub(crate) ttft: Histogram,
     /// inter-token latency distribution (streaming requests: the gap between consecutive emitted tokens).
@@ -348,6 +352,33 @@ pub(crate) struct Metrics {
     /// the executor's device timing as the engine last published it; counters only unless the server was
     /// started with `--device-timing`.
     pub(crate) timing: TimingMetrics,
+}
+
+/// Generation jobs queued for the engine that have not yet opened a decode slot, been rejected, or
+/// been dropped. Shared by `Arc` so each [`QueueTicket`] travels inside its [`crate::types::Job`]
+/// across the engine channel without borrowing [`Metrics`].
+#[derive(Default)]
+pub(crate) struct WaitingJobs(Arc<AtomicU64>);
+
+impl WaitingJobs {
+    pub(crate) fn enter(&self) -> QueueTicket {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        QueueTicket(Arc::clone(&self.0))
+    }
+
+    pub(crate) fn count(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// One generation job's place in [`WaitingJobs`]: raises `poot_queue_depth` when created in
+/// [`crate::lifecycle::submit`] and lowers it once when dropped.
+pub(crate) struct QueueTicket(Arc<AtomicU64>);
+
+impl Drop for QueueTicket {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// What a route handler holds while it runs: [`Self::enter`] counts the request and raises the
@@ -423,12 +454,22 @@ impl Metrics {
             + self.cache.gpu_kv_bytes.load(Ordering::Relaxed)
     }
 
-    /// Requests admitted but waiting: `inflight` minus `batch_size`, i.e. jobs in the engine channel because every
-    /// slot is busy (vLLM's `num_requests_waiting`). `saturating_sub` so a brief gauge skew reads 0.
+    /// Count one newly submitted generation job (`1` per choice) in `poot_queue_depth`.
+    pub(crate) fn enter_queue(&self) -> QueueTicket {
+        self.waiting.enter()
+    }
+
+    /// Generation jobs waiting for a decode slot (`vLLM`'s `num_requests_waiting`): raised per choice
+    /// when [`crate::lifecycle::submit`] sends a [`crate::types::Job`], so jobs still unread in the
+    /// engine channel while a step executes are included, and lowered when the loop opens, rejects,
+    /// cancels, or drops the job.
+    ///
+    /// Queued [`crate::types::EncodeJob`]s (`/v1/embeddings`, `/v1/rerank`) are not counted here and
+    /// have no separate queue-depth series: they never acquire a decode slot, observe no
+    /// `poot_queue_wait_ms`, run one-shot synchronously when polled by the engine thread, and are
+    /// already counted while active in `poot_inflight_requests` and `poot_requests_total`.
     pub(crate) fn queue_depth(&self) -> u64 {
-        self.inflight
-            .load(Ordering::Relaxed)
-            .saturating_sub(self.batch_size.load(Ordering::Relaxed))
+        self.waiting.count()
     }
 
     pub(crate) fn json(&self) -> String {
@@ -510,10 +551,10 @@ impl Metrics {
              # HELP poot_requests_errored_total Requests that ended in an engine/generation error.\n\
              # TYPE poot_requests_errored_total counter\n\
              poot_requests_errored_total {}\n\
-             # HELP poot_inflight_requests Generation requests currently being processed.\n\
+             # HELP poot_inflight_requests Model requests (completions, chat, embeddings, rerank) currently in a route handler.\n\
              # TYPE poot_inflight_requests gauge\n\
              poot_inflight_requests {}\n\
-             # HELP poot_queue_depth Requests waiting for a free decode slot (in-flight minus actively decoding); vLLM num_requests_waiting.\n\
+             # HELP poot_queue_depth Generation jobs waiting for a decode slot; vLLM num_requests_waiting.\n\
              # TYPE poot_queue_depth gauge\n\
              poot_queue_depth {}\n\
              # HELP poot_batch_size Sequences holding a decode slot, as of the last engine step or release.\n\

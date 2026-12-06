@@ -116,7 +116,40 @@ impl Db {
     }
 }
 
+/// `state_meta` key storing the scheduler's latest heartbeat (unix seconds), read by `watchdog` (design 4.5).
+pub(crate) const SCHEDULER_HEARTBEAT_KEY: &str = "scheduler_heartbeat_unix";
+
 impl Db {
+    /// Read the scheduler's latest heartbeat timestamp (unix seconds) from `state_meta`, if recorded.
+    pub(crate) fn scheduler_heartbeat(&self) -> Result<Option<i64>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM state_meta WHERE key = ?1",
+                params![SCHEDULER_HEARTBEAT_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| s.trim().parse::<i64>().ok()))
+    }
+
+    /// Record the scheduler's latest heartbeat timestamp (unix seconds) in `state_meta`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "held for POOT-1679 (ADR-0121 stage 2 scheduler service) and SC-009 watchdog tests"
+        )
+    )]
+    pub(crate) fn set_scheduler_heartbeat(&self, unix_secs: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO state_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SCHEDULER_HEARTBEAT_KEY, unix_secs.to_string()],
+        )?;
+        Ok(())
+    }
+
     /// The prefix every pod created against this database carries. The state id is committed here, before
     /// the first create call, so a pod created and then lost to a crash is still named under a prefix
     /// `reap` can find.

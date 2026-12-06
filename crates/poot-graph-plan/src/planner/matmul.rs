@@ -346,7 +346,7 @@ fn aie_matmul_dtypes(g: GraphTables<'_>, eqn: &Eqn) -> Option<([DType; 3], bool)
 /// ([`Capability::AieSchedule`] and [`Capability::AieLimit`]) leave the matmul exact, and only where the scalar
 /// schedule reads its operands. A fit refusal with no scalar schedule to fall back on (a BF16 operand) is the
 /// matmul's refusal, and so is every other one, a link recipe built wrong among them. A matmul the unit has no
-/// schedule for at all, BF16 by BF16 among them, is asked too and is refused with the unit's cause.
+/// schedule for at all (for example, F16 operands) is asked too and is refused with the unit's cause.
 ///
 /// # Errors
 ///

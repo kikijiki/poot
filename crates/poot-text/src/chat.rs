@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::chat_format::ChatFormat;
 
-use crate::error::{ChatRenderError, ChatTemplateError, Result, TextError};
+use crate::error::{ChatRenderError, ChatTemplateError, ECHO_CHARS, Result, TextError, clipped};
 use crate::tokenize::{ChatTemplate, SpecialScanner, TextCodec};
 
 impl TextCodec {
@@ -148,7 +148,9 @@ impl ChatTemplateOverride {
     pub fn check(&self) -> std::result::Result<CheckedChatTemplate, ChatTemplateError> {
         let template = match self {
             Self::Jinja(text) if !["{{", "{%", "{#"].iter().any(|open| text.contains(open)) => {
-                return Err(ChatTemplateError::UnknownBuiltin { name: text.clone() });
+                return Err(ChatTemplateError::UnknownBuiltin {
+                    name: clipped(text, ECHO_CHARS),
+                });
             }
             Self::Jinja(text) => text.clone(),
             Self::File(path) => {

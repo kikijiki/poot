@@ -117,57 +117,68 @@ fn request_parses_response_format() {
     let c: CompletionReq = request_of(
         r#"{"prompt":"x","response_format":{"type":"json_schema","json_schema":{"name":"r","schema":{"type":"integer"}}}}"#,
     );
-    let format_type = |constraints: &crate::api::Constraints| {
-        constraints.response_format.as_ref().unwrap()["type"].clone()
-    };
-    assert_eq!(format_type(&c.constraints), "json_schema");
+    assert_eq!(
+        c.constraints.response_format,
+        Some(ResponseFormat::JsonSchema(
+            serde_json::json!({"type": "integer"})
+        ))
+    );
     let ch: ChatReq = request_of(
         r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"text"}}"#,
     );
-    assert_eq!(format_type(&ch.constraints), "text");
+    assert_eq!(ch.constraints.response_format, Some(ResponseFormat::Text));
     let plain: CompletionReq = request_of(r#"{"prompt":"x"}"#);
     assert!(plain.constraints.response_format.is_none());
 }
 
 #[test]
 fn response_format_maps_to_the_inner_schema() {
-    // A `json_schema` response_format yields exactly its `json_schema.schema` - the same value a client
-    // could have passed via `guided_json`, so both routes constrain identically.
-    let rf = serde_json::json!({
-        "type": "json_schema",
-        "json_schema": {"name": "person", "strict": true,
-            "schema": {"type": "object", "properties": {"age": {"type": "integer"}}}},
-    });
-    let schema = match response_format_constraint(&rf).unwrap() {
-        ResponseFormatConstraint::Schema(s) => s,
-        _ => panic!("json_schema response_format must resolve to a Schema"),
-    };
+    // A `json_schema` response_format yields its `json_schema.schema` - the same value a client could
+    // have passed via `guided_json`, so both routes constrain identically.
+    let c: CompletionReq = request_of(serde_json::json!({
+        "prompt": "x",
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "person",
+                "strict": true,
+                "schema": {"type": "object", "properties": {"age": {"type": "integer"}}},
+            },
+        },
+    }));
     assert_eq!(
-        schema,
-        &serde_json::json!({"type":"object","properties":{"age":{"type":"integer"}}})
+        c.constraints.response_format,
+        Some(ResponseFormat::JsonSchema(serde_json::json!({
+            "type": "object",
+            "properties": {"age": {"type": "integer"}},
+        })))
     );
-    // `text` (and an absent type) impose no constraint.
-    assert!(matches!(
-        response_format_constraint(&serde_json::json!({"type":"text"})).unwrap(),
-        ResponseFormatConstraint::Unconstrained
-    ));
-    assert!(matches!(
-        response_format_constraint(&serde_json::json!({})).unwrap(),
-        ResponseFormatConstraint::Unconstrained
-    ));
+    // `text` imposes no constraint; an object without `type` is refused.
+    let text: CompletionReq = request_of(r#"{"prompt":"x","response_format":{"type":"text"}}"#);
+    assert_eq!(text.constraints.response_format, Some(ResponseFormat::Text));
+    assert!(parse_request::<CompletionReq>(r#"{"prompt":"x","response_format":{}}"#).is_err());
 }
 
 #[test]
 fn response_format_json_object_resolves_and_garbage_rejected() {
-    // `json_object` (arbitrary-depth JSON) resolves to the JsonObject constraint (served by the pushdown acceptor) rather than erroring.
-    assert!(matches!(
-        response_format_constraint(&serde_json::json!({"type":"json_object"})).unwrap(),
-        ResponseFormatConstraint::JsonObject
-    ));
-    // a `json_schema` type missing its inner schema is still rejected.
-    assert!(response_format_constraint(&serde_json::json!({"type":"json_schema"})).is_err());
-    // an unknown type is still rejected rather than ignored.
-    let err = response_format_constraint(&serde_json::json!({"type":"yaml"})).unwrap_err();
+    // `json_object` (arbitrary-depth JSON) resolves to `ResponseFormat::JsonObject`.
+    let obj: CompletionReq =
+        request_of(r#"{"prompt":"x","response_format":{"type":"json_object"}}"#);
+    assert_eq!(
+        obj.constraints.response_format,
+        Some(ResponseFormat::JsonObject)
+    );
+    // a `json_schema` type missing its inner schema is rejected.
+    assert!(
+        parse_request::<CompletionReq>(
+            r#"{"prompt":"x","response_format":{"type":"json_schema"}}"#
+        )
+        .is_err()
+    );
+    // an unknown type is rejected rather than ignored.
+    let err = parse_request::<CompletionReq>(r#"{"prompt":"x","response_format":{"type":"yaml"}}"#)
+        .err()
+        .expect("unknown type is refused");
     assert!(err.to_string().contains("unknown response_format type"));
 }
 

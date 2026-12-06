@@ -12,7 +12,7 @@ The completion and chat endpoints can constrain the output so it is guaranteed w
 
 Four fields, checked in this order:
 
-- `guided_choice: ["yes", "no", "maybe"]`: the output is exactly one of the strings, byte for byte, streamed or not. It starts with a space only if the string does. A choice with a byte that no single token of the model spells is a `400`.
+- `guided_choice: ["yes", "no", "maybe"]`: a finished choice is one of the strings byte for byte, streamed or not; `max_tokens` (default 64) or a stop string (a chat template's turn-end marker included) can still cut it short to a prefix, with `finish_reason` `"length"` or `"stop"`. It starts with a space only if the choice does: when the prompt ends where the model would naturally write a leading space (such as `"The capital of France is"` without a trailing space), give the choices a leading space (for example `" Paris"`) so word-initial tokens stay allowed. A choice ending in `U+FFFD`, or with a byte that no single non-EOS token of the model spells, is a `400`.
 - `guided_regex: "[0-9]{4}-[0-9]{2}-[0-9]{2}"`: the output matches the regex.
 - `guided_grammar: "root ::= ..."`: the output is a sentence of a context-free grammar in GBNF (the llama.cpp grammar syntax). It can be recursive. Rules use `::=`, `|`, `[...]`, `.`, `"..."`, `()` groups and `* + ? {m} {m,} {m,n}`; the entry rule is `root`.
 - `guided_json: <JSON Schema>`: the output is JSON conforming to the schema.
@@ -23,13 +23,14 @@ An invalid constraint is a `400` before the engine is asked.
 
 Each of these is a `400`:
 
-| Input                                                            | Limit      |
-| ---------------------------------------------------------------- | ---------- |
-| `guided_regex`                                                   | 4096 bytes |
-| `guided_grammar`                                                 | 16 KiB     |
-| `guided_json` or `response_format` schema, as JSON text          | 16 KiB     |
-| A regex whose automaton needs more working memory                | 256 KiB    |
-| A `guided_json` schema whose compiled regex is larger            | 256 KiB    |
+| Input                                                            | Limit        |
+| ---------------------------------------------------------------- | ------------ |
+| `guided_choice`                                                  | 1024 choices |
+| `guided_regex`                                                   | 4096 bytes   |
+| `guided_grammar`                                                 | 16 KiB       |
+| `guided_json` or `response_format` schema, as JSON text          | 16 KiB       |
+| A regex whose automaton needs more working memory                | 256 KiB      |
+| A `guided_json` schema whose compiled regex is larger            | 256 KiB      |
 
 The error names the regex and the limit it hit. A large automaton, such as a counted repetition over an alternation like `(a|b)*a(a|b){17}`, is refused rather than slowly built. Deeply nested arrays or many optional properties can pass the schema bound.
 
@@ -72,11 +73,11 @@ The content is then guaranteed to parse and conform, for example `{"age":42,"cla
 
 OpenAI clients send `response_format` instead of `guided_json`. poot maps it to the same constraint:
 
-- `{"type": "json_schema", "json_schema": {"name": "...", "schema": <JSON Schema>}}`: the output conforms to `schema`. `name` and `strict` are accepted and ignored.
+- `{"type": "json_schema", "json_schema": {"name": "...", "schema": <JSON Schema>}}`: the output conforms to `schema`. `name`, `description` and `strict` are accepted and ignored.
 - `{"type": "json_object"}`: the output is one well-formed JSON value of any shape and depth. Keys and types are not constrained; use `json_schema` for that.
 - `{"type": "text"}`: unconstrained (the default).
 
-The explicit `guided_*` fields take precedence over `response_format`.
+Any other `response_format` shape or `type` is a `400`. The explicit `guided_*` fields take precedence over `response_format`.
 
 ## Token bytes
 

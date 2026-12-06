@@ -583,6 +583,7 @@ impl JobSpec {
             },
             lora_adapter: AdapterRef::Base,
             cancel: Arc::clone(&cancel),
+            queued: None,
         };
         (
             job,
@@ -599,18 +600,19 @@ pub(crate) fn serve(
     engine: &mut RecordingEngine,
     specs: Vec<JobSpec>,
 ) -> (Exit, Arc<Metrics>, Vec<Submitted>) {
+    let metrics = Arc::new(test_metrics("recording-engine"));
     let (tx, rx) = mpsc::channel();
     let submitted = specs
         .into_iter()
         .map(|spec| {
-            let (job, submitted) = spec.build();
+            let (mut job, submitted) = spec.build();
+            job.queued = Some(metrics.enter_queue());
             tx.send(EngineMsg::Generate(Box::new(job)))
                 .expect("queue the job");
             submitted
         })
         .collect();
     drop(tx);
-    let metrics = Arc::new(test_metrics("recording-engine"));
     let exit = run_engine(engine, &rx, &metrics, &EngineHealth::starting());
     (exit, metrics, submitted)
 }

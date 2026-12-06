@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Pod-side dead-man switch (POOT-ADR-0121 section 4.5).
+#
+# Launched from /start.sh before sshd so container stdout/stderr carries every
+# [poot-deadman] log line (readable via GET /v2/pods/{id}/logs) and boot is
+# bounded from the container's first second.
+#
+# Deadline calculation on every poll:
+#   effective = min(file_deadline or POOT_DEADLINE_UNIX, POOT_MAX_AGE_UNIX)
+# where POOT_MAX_AGE_UNIX is captured once at startup and immutable.
+set -u
+trap '' HUP
+
+POD_ID="${RUNPOD_POD_ID:-}"
+API_KEY="${RUNPOD_API_KEY:-}"
+API_BASE="${POOT_DEADMAN_API_BASE:-https://api.runpod.io}"
+API_BASE="${API_BASE%/}"
+DEADLINE_FILE="${POOT_DEADMAN_DEADLINE_FILE:-/run/poot/deadline}"
+POLL_SECS="${POOT_DEADMAN_POLL_SECS:-30}"
+RETRY_SECS="${POOT_DEADMAN_RETRY_SECS:-60}"
+RUNPODCTL="${POOT_DEADMAN_RUNPODCTL:-/usr/local/bin/runpodctl}"
+
+log() {
+  printf '[poot-deadman] %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
+}
+
+parse_int() {
+  local raw="$1"
+  raw="${raw//$'\r'/}"
+  raw="${raw//$'\n'/}"
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  if [[ "$raw" =~ ^[0-9]+$ ]]; then
+    printf '%s' "$raw"
+  fi
+}
+
+ENV_DEADLINE="$(parse_int "${POOT_DEADLINE_UNIX:-}")"
+MAX_AGE="$(parse_int "${POOT_MAX_AGE_UNIX:-}")"
+
+compute_effective() {
+  local base=""
+  if [ -r "$DEADLINE_FILE" ]; then
+    local file_raw=""
+    file_raw="$(cat "$DEADLINE_FILE" 2>/dev/null || true)"
+    base="$(parse_int "$file_raw")"
+  fi
+  if [ -z "$base" ]; then
+    base="$ENV_DEADLINE"
+  fi
+  if [ -n "$MAX_AGE" ]; then
+    if [ -z "$base" ] || [ "$MAX_AGE" -lt "$base" ]; then
+      printf '%s' "$MAX_AGE"
+      return
+    fi
+  fi
+  printf '%s' "$base"
+}
+
+api_key_present="no"
+if [ -n "$API_KEY" ]; then
+  api_key_present="yes"
+fi
+
+initial_effective="$(compute_effective)"
+log "started pod_id=${POD_ID:-unset} env_deadline=${ENV_DEADLINE:-unset} max_age=${MAX_AGE:-unset} effective=${initial_effective:-unset} api_key_present=${api_key_present} api_base=${API_BASE} deadline_file=${DEADLINE_FILE} poll_secs=${POLL_SECS} retry_secs=${RETRY_SECS}"
+
+last_effective="$initial_effective"
+
+delete_pod_loop() {
+  local escaped_key=""
+  escaped_key="${API_KEY//\\/\\\\}"
+  escaped_key="${escaped_key//\"/\\\"}"
+
+  while true; do
+    if [ -z "$POD_ID" ]; then
+      log "error: RUNPOD_POD_ID is unset; cannot delete pod"
+      sleep "$RETRY_SECS"
+      continue
+    fi
+
+    local resp_file="" err_file="" curl_rc=0 http_code="000" body="" curl_err=""
+    resp_file="$(mktemp)"
+    err_file="$(mktemp)"
+    http_code="$(
+      printf 'header = "Authorization: Bearer %s"\n' "$escaped_key" | \
+        curl -sS --max-time 30 -K - -o "$resp_file" -w '%{http_code}' \
+          -X DELETE \
+          "${API_BASE}/v2/pods/${POD_ID}" 2>"$err_file"
+    )" || curl_rc=$?
+    body="$(head -c 512 "$resp_file" 2>/dev/null | tr '\r\n' ' ')"
+    curl_err="$(head -c 256 "$err_file" 2>/dev/null | tr '\r\n' ' ')"
+    rm -f "$resp_file" "$err_file"
+
+    log "v2 DELETE ${API_BASE}/v2/pods/${POD_ID} http=${http_code} curl_rc=${curl_rc}${body:+ body=${body}}${curl_err:+ err=${curl_err}}"
+
+    if [ "$curl_rc" -eq 0 ] && { [ "$http_code" = "204" ] || [ "$http_code" = "404" ] || [ "$http_code" = "200" ]; }; then
+      log "pod ${POD_ID} self-deleted via v2 API (http=${http_code})"
+      exit 0
+    fi
+
+    if [ -x "$RUNPODCTL" ]; then
+      log "v2 DELETE did not confirm deletion (http=${http_code} curl_rc=${curl_rc}); running fallback ${RUNPODCTL} remove pod ${POD_ID}"
+      local ctl_rc=0 ctl_out="" ctl_out_clean=""
+      ctl_out="$(RUNPOD_API_KEY="$API_KEY" "$RUNPODCTL" remove pod "$POD_ID" 2>&1)" || ctl_rc=$?
+      ctl_out_clean="$(printf '%s' "$ctl_out" | head -c 512 | tr '\r\n' ' ')"
+      log "runpodctl remove pod exit=${ctl_rc}${ctl_out_clean:+ output=${ctl_out_clean}}"
+    else
+      log "fallback runpodctl is not executable at ${RUNPODCTL}"
+    fi
+
+    sleep "$RETRY_SECS"
+  done
+}
+
+while true; do
+  now="$(date +%s)"
+  effective="$(compute_effective)"
+
+  if [ "$effective" != "$last_effective" ]; then
+    if [ -n "$effective" ]; then
+      log "deadline updated effective=${effective} now=${now} remaining=$((effective - now))s"
+    else
+      log "deadline updated effective=unset now=${now}"
+    fi
+    last_effective="$effective"
+  fi
+
+  if [ -n "$effective" ] && [ "$now" -ge "$effective" ]; then
+    log "deadline reached now=${now} effective=${effective} pod_id=${POD_ID:-unset}"
+    delete_pod_loop
+  fi
+
+  sleep "$POLL_SECS"
+done

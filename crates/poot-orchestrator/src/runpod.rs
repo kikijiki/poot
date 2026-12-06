@@ -208,6 +208,9 @@ pub(crate) struct Pod {
     /// What the pod bills per hour (USD). Present on every response, including a create.
     #[serde(rename = "cost", default)]
     pub cost_per_hr: Option<f64>,
+    /// UTC RFC3339 timestamp when RunPod created the pod.
+    #[serde(rename = "createdAt", default)]
+    pub created_at: Option<String>,
 }
 
 impl Pod {
@@ -562,6 +565,47 @@ pub(crate) struct PodBillingResponse {
     pub(crate) records: Vec<PodBillingRecord>,
 }
 
+/// One SSE `data:` payload from `GET /v2/pods/{id}/logs`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "v2 pod log event shape tested against MockV2Server and held for stage 2 diagnostics"
+    )
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct PodLogEvent {
+    pub(crate) source: String,
+    pub(crate) line: String,
+    pub(crate) ts: String,
+}
+
+/// Parse an SSE `text/event-stream` body from `GET /v2/pods/{id}/logs` into typed [`PodLogEvent`] entries.
+/// Non-`data:` lines (`id:`, comments, blank separators) are skipped.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "v2 pod log SSE parser tested against MockV2Server and held for stage 2 diagnostics"
+    )
+)]
+pub(crate) fn parse_pod_log_sse(sse: &str) -> Result<Vec<PodLogEvent>> {
+    let mut events = Vec::new();
+    for raw_line in sse.lines() {
+        let Some(payload) = raw_line.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = payload.trim();
+        if payload.is_empty() {
+            continue;
+        }
+        let event: PodLogEvent = serde_json::from_str(payload)
+            .with_context(|| format!("parse pod log SSE event: {payload}"))?;
+        events.push(event);
+    }
+    Ok(events)
+}
+
 /// Verify that `base` targets a loopback host (`127.0.0.1`, `::1`, or `localhost`). Simulate mode refuses
 /// every non-loopback origin so a simulated run can never touch the live RunPod API (design 9.3).
 pub(crate) fn ensure_loopback_base(base: &str) -> Result<()> {
@@ -834,11 +878,19 @@ impl RunPod {
         }
     }
 
-    /// Read pod billing records (`GET /v2/billing/pods`), optionally filtered to one `pod_id`.
-    pub(crate) fn pod_billing(&self, pod_id: Option<&str>) -> Result<PodBillingResponse> {
+    /// Read pod billing records (`GET /v2/billing/pods`), optionally filtered to one `pod_id` and
+    /// `bucket_size` (`hour`, `day`, `week`, `month`, `year`).
+    pub(crate) fn pod_billing(
+        &self,
+        pod_id: Option<&str>,
+        bucket_size: Option<&str>,
+    ) -> Result<PodBillingResponse> {
         let mut request = self.client.get(format!("{}/billing/pods", self.base));
         if let Some(id) = pod_id {
             request = request.query(&[("podId", id)]);
+        }
+        if let Some(bucket) = bucket_size {
+            request = request.query(&[("bucketSize", bucket)]);
         }
         let resp = self.send(request, "pod_billing")?;
         let status = resp.status();
@@ -853,6 +905,76 @@ impl RunPod {
         }
         serde_json::from_str::<PodBillingResponse>(&text)
             .with_context(|| format!("parse pod_billing: {text}"))
+    }
+
+    /// Read container/system log events from `GET /v2/pods/{id}/logs` (SSE stream) up to `max_wait`.
+    /// Because RunPod keeps SSE streams open while a pod runs, lines are collected incrementally and a read
+    /// timeout after receiving headers returns the events collected so far instead of discarding them.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "v2 pod log reader tested against MockV2Server and held for stage 2 diagnostics"
+        )
+    )]
+    pub(crate) fn pod_logs(
+        &self,
+        id: &str,
+        source: Option<&str>,
+        tail: Option<u32>,
+        max_wait: Duration,
+    ) -> Result<Vec<PodLogEvent>> {
+        use std::io::BufRead as _;
+
+        let mut request = self
+            .client
+            .get(format!("{}/pods/{id}/logs", self.base))
+            .timeout(max_wait);
+        if let Some(src) = source {
+            request = request.query(&[("source", src)]);
+        }
+        if let Some(n) = tail {
+            request = request.query(&[("tail", n.to_string())]);
+        }
+        let resp = self.send(request, "pod_logs")?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(PodNotFound(id.to_string()).into());
+        }
+        if !status.is_success() {
+            let text = resp.text().unwrap_or_default();
+            return Err(ApiError {
+                op: format!("pod_logs {id}"),
+                status: status.as_u16(),
+                body: problem_text(&text),
+            }
+            .into());
+        }
+        let mut reader = std::io::BufReader::new(resp);
+        let mut raw = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => raw.push_str(&line),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    break;
+                }
+                Err(e) => {
+                    if !raw.is_empty() {
+                        break;
+                    }
+                    return Err(e).context(format!("read pod_logs {id}"));
+                }
+            }
+        }
+        parse_pod_log_sse(&raw)
     }
 
     /// Permanently delete a pod. A 404 counts as already gone.

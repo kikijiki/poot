@@ -17,8 +17,10 @@
 //! storage) and returns them concatenated: the engine reads only an entry's own output.
 //!
 //! ```text
-//! POOT_MODELS_DIR=$HOME/models nix develop .#npu-intel -c cargo nextest run -p poot-npu-rows --test vpu_qwen_prompt --test-threads=1 --no-capture
+//! POOT_MODELS_DIR=$HOME/models nix develop .#npu-intel -c cargo nextest run -p poot-npu-rows --features vpu --test vpu_qwen_prompt --test-threads=1 --no-capture
 //! ```
+
+#![cfg(feature = "vpu")]
 
 mod common;
 

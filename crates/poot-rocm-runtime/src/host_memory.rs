@@ -2,18 +2,14 @@
 //! so the HSA pool's free figure alone overstates what a process may take: the device is not the only
 //! tenant of that memory.
 
-use poot_runtime_common::host_memory::meminfo_bytes;
-
-/// What the host keeps for itself when the device is an APU: the operating system, the desktop and the
-/// kernel's own buffers. A device plan that leaves the host less than this starves the box, whatever the
-/// HSA pool still reports free.
-pub(crate) const UNIFIED_HOST_FLOOR_BYTES: u64 = 8 << 30;
+use poot_runtime_common::host_memory::{HOST_RESERVE_BYTES, meminfo_bytes};
 
 /// The memory a unified-memory device may still allocate: the HSA pool's free bytes, bounded by what the
 /// host reports available (`MemAvailable`, which counts reclaimable page cache) less
-/// [`UNIFIED_HOST_FLOOR_BYTES`].
+/// [`HOST_RESERVE_BYTES`]: a device plan that leaves the host less than its reserve starves the box,
+/// whatever the HSA pool still reports free.
 pub(crate) fn unified_free_bytes(pool_free: u64, host_available: u64) -> u64 {
-    pool_free.min(host_available.saturating_sub(UNIFIED_HOST_FLOOR_BYTES))
+    pool_free.min(host_available.saturating_sub(HOST_RESERVE_BYTES))
 }
 
 /// The host's available memory now, in bytes; `None` where `/proc/meminfo` cannot be read or parsed.

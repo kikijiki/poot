@@ -247,14 +247,14 @@ npu-build:
         echo "npu-build: nix develop .#npu cannot be entered; poot-npu --features xdna was not built (set POOT_ALLOW_NO_NPU_SHELL=1 on a host that has no NPU shell)" >&2
         exit 1
     fi
-    nix develop .#npu -c cargo clippy -p poot-npu -p poot-llm -p poot-serve --features poot-npu/xdna,poot-llm/xdna,poot-serve/xdna --all-targets -- -D warnings
+    nix develop .#npu -c cargo clippy -p poot-npu -p poot-npu-rows -p poot-llm -p poot-serve --features poot-npu/xdna,poot-npu-rows/xdna,poot-llm/xdna,poot-serve/xdna --all-targets -- -D warnings
 
 # Build and lint poot-npu with its `vpu` feature (the Intel NPU device over Level Zero, the blob cache, the device
 # rows), and the driver and server that open it, against the current workspace APIs. The Level Zero loader, the NPU
 # driver and its compiler are `dlopen`ed, so this builds in the default shell; only running the rows needs
 # `nix develop .#npu-intel`. It builds only: the rows run in `test-device-vpu`.
 vpu-build:
-    cargo clippy -p poot-npu -p poot-llm -p poot-serve --features poot-npu/vpu,poot-llm/vpu,poot-serve/vpu --all-targets -- -D warnings
+    cargo clippy -p poot-npu -p poot-npu-rows -p poot-llm -p poot-serve --features poot-npu/vpu,poot-npu-rows/vpu,poot-llm/vpu,poot-serve/vpu --all-targets -- -D warnings
 
 # each workspace library builds alone (`cargo check --workspace` unifies features and hides a gated import: POOT-1296)
 crates-standalone:
@@ -518,8 +518,8 @@ rocm_lane := "-p poot-rocm-device -p poot-llm -p poot-rocm-runtime -p poot-serve
 ptx_lane := "-p poot-ptx-device -p poot-ptx-runtime -p poot-kernelgen -p pootc -p poot-llm -p poot-serve -E '" + ptx_selection + "'"
 ptx_2gpu_lane := "-p poot-llm -p poot-serve -E '" + ptx_2gpu_selection + "'"
 ptx_4gpu_lane := "-p poot-llm -E '" + ptx_4gpu_selection + "'"
-npu_lane := "-p poot-npu --features poot-npu/xdna -E '" + npu_selection + "'"
-vpu_lane := "-p poot-npu -p poot-npu-rows -p poot-serve --features poot-npu/vpu,poot-serve/vpu -E '" + vpu_selection + "'"
+npu_lane := "-p poot-npu -p poot-npu-rows --features poot-npu/xdna,poot-npu-rows/xdna -E '" + npu_selection + "'"
+vpu_lane := "-p poot-npu -p poot-npu-rows -p poot-serve --features poot-npu/vpu,poot-npu-rows/vpu,poot-serve/vpu -E '" + vpu_selection + "'"
 l0_lane := "-p poot-l0-runtime --run-ignored only -E '" + l0_selection + "'"
 
 # poot-bench-runner is a binary with no library target, so its host tests (inventory rows of the `isolated` policy,
@@ -631,7 +631,7 @@ test-vpu-ttft:
     nix develop .#npu-intel -c scripts/with-required-backend.sh POOT_REQUIRE_INTEL_NPU \
         env POOT_REQUIRE_MODELS=1 POOT_REQUIRE_WGPU=1 \
         {{nextest}} --profile lane-vpu-ttft --release --test-threads=1 --run-ignored all --no-capture \
-        -p poot-npu-rows --features poot-npu/vpu -E "$(scripts/check-lane-coverage.py --lane-filter vpu-ttft)" || status=$?; \
+        -p poot-npu-rows --features poot-npu/vpu,poot-npu-rows/vpu -E "$(scripts/check-lane-coverage.py --lane-filter vpu-ttft)" || status=$?; \
     scripts/check-required-cases.py check vpu-ttft {{results}}/lane-vpu-ttft/results.xml || status=$?; \
     exit $status
 

@@ -20,7 +20,9 @@ use crate::runpod::{
     CreateSpec, PodStatus, SpendGuard, SpendLimits, SpendPolicy, gpu_class, resolve_intents,
 };
 use crate::shell::{Detached, PodOp, PodReply, PodShell, SessionState};
-use crate::workflow::{PodApi, PodCreate, ProvisionCfg, provision_pod, reap, reconcile_listed};
+use crate::workflow::{
+    DeadmanLimits, PodApi, PodCreate, ProvisionCfg, provision_pod, reap, reconcile_listed,
+};
 
 use super::checker::{ActiveLease, TickSnapshot, check_end_of_scenario, check_tick_invariants};
 use super::mock_v2::SimEnv;
@@ -198,7 +200,7 @@ fn run_scenario_in_env(
         .map(|h| h.accrued(now.as_secs()))
         .sum();
     let client = env.client()?;
-    let billing_resp = client.pod_billing(None)?;
+    let billing_resp = client.pod_billing(None, None)?;
     let billed_records_total: f64 = billing_resp
         .records
         .iter()
@@ -408,6 +410,10 @@ fn run_provision_exec(
         owner: &owner,
         run_id: plan_id,
         min_cuda: None,
+        deadman: DeadmanLimits {
+            boot_cap: policy.max_pod_age,
+            max_age: policy.max_pod_age,
+        },
     };
 
     let job_hosts: HashMap<String, Vec<Hardware>> = HashMap::new();

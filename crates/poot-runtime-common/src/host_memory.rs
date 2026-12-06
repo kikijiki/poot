@@ -5,6 +5,12 @@ use std::path::Path;
 
 use poot_target::{MemoryDomain, MemoryTopology, Queried};
 
+/// Bytes of the host's available memory kept back for the operating system, the desktop and the kernel's own
+/// buffers (`8 GiB`). Admission against `MemAvailable` (a unified-memory device's free-memory bound, a
+/// coordinator's host admission and the capacity planner's host budget) never plans into this floor: a load
+/// that leaves the host less starves the box even when a device's own pool or context reports room.
+pub const HOST_RESERVE_BYTES: u64 = 8 << 30;
+
 /// The `field` of a `/proc/meminfo` text (`"MemTotal"`, `"MemAvailable"`), in bytes; `None` where the text
 /// has no such field in kibibytes.
 pub fn meminfo_bytes(meminfo: &str, field: &str) -> Option<u64> {

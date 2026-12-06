@@ -7,9 +7,10 @@
 //! where wgpu-hal records what the layer reports.
 //!
 //! ```text
-//! nix develop .#npu-intel -c cargo nextest run -p poot-npu-rows --features poot-npu/vpu --test vpu_shared --test-threads=1 --no-capture
+//! nix develop .#npu-intel -c cargo nextest run -p poot-npu-rows --features vpu --test vpu_shared --test-threads=1 --no-capture
 //! ```
 
+#![cfg(feature = "vpu")]
 #![expect(
     unsafe_code,
     reason = "asking the Vulkan loader for its layers is an unsafe call"

@@ -432,6 +432,7 @@ pub(crate) fn new_metrics(
         requests_cancelled: AtomicU64::new(0),
         requests_errored: AtomicU64::new(0),
         inflight: AtomicU64::new(0),
+        waiting: crate::metrics::WaitingJobs::default(),
         ttft: Histogram::new(),
         itl: Histogram::new(),
         e2e: Histogram::new(),

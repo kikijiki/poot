@@ -79,7 +79,7 @@ Every other series is always exported. It reads `0` when nothing has happened ye
 - **Gauges:** `poot_inflight_requests`, `poot_queue_depth`, `poot_batch_size`, `poot_slot_capacity`, `poot_kv_cache_usage_ratio`, `poot_kv_cache_blocks_used`, `poot_kv_cache_blocks_total`, `poot_prefix_cache_hit_rate`, `poot_gpu_weight_bytes`, `poot_gpu_kv_cache_bytes`, `poot_gpu_resident_bytes`, `poot_gpu_vram_used_bytes`, `poot_gpu_vram_total_bytes` (only when the device reports its memory budget), `poot_cpu_percent`, `poot_mem_used_megabytes`, `poot_mem_total_megabytes`, `poot_uptime_seconds`
 - **Info:** `poot_backend_info`, `poot_timing_info`
 
-`poot_requests_total` counts the model requests a route handler took (completions, chat, embeddings, rerank), whatever their outcome. A request refused before that, for example by the rate limit or the pending-request cap, is not counted.
+`poot_requests_total` counts the model requests a route handler took (completions, chat, embeddings, rerank), whatever their outcome, and `poot_inflight_requests` is how many are in a route handler now. A request refused before that, for example by the rate limit or the pending-request cap, is not counted. `poot_queue_depth` counts generation jobs (one per choice) sent to the engine queue that are still waiting for a decode slot; encode jobs run without decode slots and are not counted there.
 
 </details>
 

@@ -67,6 +67,7 @@ pub(crate) fn check_pickable(logits: &[f32]) -> Result<(), SamplerFault> {
 
 /// Next-token sampling: greedy (temperature 0), or temperature + top-k + top-p (nucleus) sampling with a
 /// small deterministic RNG (no `rand` dep). Used by the runner's `*_sampled` generate methods + the server.
+#[derive(Clone)]
 pub struct Sampler {
     /// 0 = greedy (argmax); otherwise logits are divided by this before softmax.
     pub temperature: f32,

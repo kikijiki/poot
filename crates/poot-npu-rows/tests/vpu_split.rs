@@ -17,8 +17,10 @@
 //! The rows need the NPU, a wgpu adapter and the checkpoint, and a box without them fails them in the lane.
 //!
 //! ```text
-//! POOT_MODELS_DIR=$HOME/models nix develop .#npu-intel -c cargo nextest run -p poot-npu-rows --features poot-npu/vpu --test vpu_split --test-threads=1 --no-capture
+//! POOT_MODELS_DIR=$HOME/models nix develop .#npu-intel -c cargo nextest run -p poot-npu-rows --features vpu --test vpu_split --test-threads=1 --no-capture
 //! ```
+
+#![cfg(feature = "vpu")]
 
 mod common;
 

@@ -37,6 +37,11 @@
 # before linking or loading a hardware context, while a configured width links and runs on the NPU (POOT-1727).
 # BF16-result matrix-unit contractions keep K-streamed running sums in a tile-local F32 scratch buffer and narrow once
 # (RNE) on the final step, counting scratch in the 64,512-byte tile budget before linking (POOT-1666).
+# Bounded 16-slot resident xrt::hw_context table with Belady cyclic eviction and per-(recording, kernel) shared staging
+# arenas runs >16 distinct region artifacts (synthetic 23-artifact program and real 24-layer Qwen2.5-0.5B 64-token steps
+# for F32 and BF16 KV caches) within the 16-context limit, while keeping upfront xclbin validation at load (POOT-1738).
+poot-npu-rows::xdna_qwen_step	qwen2_5_0_5b_24_layer_step_bf16_kv_replays_within_sixteen_contexts_on_xdna2
+poot-npu-rows::xdna_qwen_step	qwen2_5_0_5b_24_layer_step_f32_kv_replays_within_sixteen_contexts_on_xdna2
 poot-npu::aie_bf16	a_cast_to_bf16_rounds_to_nearest_even_on_the_npu
 poot-npu::aie_bf16	bf16_bindings_move_as_stored_on_the_npu
 poot-npu::aie_contraction	a_contraction_longer_than_a_run_may_be_is_refused_or_split_further
@@ -83,6 +88,7 @@ poot-npu::aie_runs	model_shape_gathers_over_oversized_tables_run_exact_on_the_np
 poot-npu::aie_runs	model_shape_reductions_and_norms_run_in_runs_on_the_npu
 poot-npu::aie_runs	model_shape_unary_and_same_shape_binaries_run_in_runs_on_the_npu
 poot-npu::xdna_device	a_byte_artifact_kernel_is_refused_at_load
+poot-npu::xdna_device	a_corrupt_xclbin_is_refused_at_load
 poot-npu::xdna_device	a_dispatch_that_is_not_the_kernels_abi_is_refused_before_it_runs
 poot-npu::xdna_device	a_run_that_misses_its_deadline_poisons_the_device_and_keeps_its_buffers
 poot-npu::xdna_device	a_step_of_a_width_the_operator_did_not_configure_is_refused_before_linking
@@ -101,5 +107,6 @@ poot-npu::xdna_region	a_region_at_every_declared_limit_links_and_one_past_is_ref
 poot-npu::xdna_region	a_reordered_chain_is_its_own_artifact_and_computes_its_own_function
 poot-npu::xdna_region	a_six_equation_region_is_one_run_per_step
 poot-npu::xdna_region	a_value_that_is_returned_and_read_on_chip_is_right_on_both_paths
+poot-npu::xdna_region	more_than_sixteen_distinct_region_artifacts_replay_within_the_context_budget
 poot-npu::xdna_region	packaging_splits_at_the_declared_bounds_and_each_split_program_runs
 poot-npu::xdna_region	twenty_equations_of_distinct_shapes_run_within_the_sixteen_hardware_contexts

@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use super::Refused;
 
 /// The most characters of a key or field name a refusal repeats.
-const NAME_CHARS: usize = 64;
+pub(crate) const NAME_CHARS: usize = 64;
 /// The most characters of a type error's detail, which quotes the value it refuses.
 const DETAIL_CHARS: usize = 256;
 /// The most unsupported fields a refusal names; it counts the rest.
@@ -24,7 +24,7 @@ const NAMED_FIELDS: usize = 8;
 const LABELS: [&str; 2] = ["model", "user"];
 
 /// `text` cut to its first `limit` characters, marked where it was cut.
-fn clipped(text: &str, limit: usize) -> String {
+pub(crate) fn clipped(text: &str, limit: usize) -> String {
     match text.char_indices().nth(limit) {
         Some((at, _)) => format!("{}...", &text[..at]),
         None => text.to_string(),

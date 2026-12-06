@@ -13,6 +13,7 @@ fn prometheus_exposition_is_well_formed() {
         requests_cancelled: AtomicU64::new(1),
         requests_errored: AtomicU64::new(2),
         inflight: AtomicU64::new(2),
+        waiting: WaitingJobs::default(),
         ttft: Histogram::new(),
         itl: Histogram::new(),
         e2e: Histogram::new(),
@@ -62,8 +63,6 @@ fn prometheus_exposition_is_well_formed() {
     assert!(out.contains("# TYPE poot_requests_errored_total counter"));
     assert!(out.contains("poot_requests_errored_total 2"));
     assert!(out.contains("poot_inflight_requests 2"));
-    // inflight 2, batch_size 3 -> saturating_sub = 0 waiting (more decoding than in-system is a transient
-    // gauge skew, clamped to 0).
     assert!(out.contains("poot_queue_depth 0"));
     assert!(out.contains("poot_batch_size 3"));
     assert!(out.contains("poot_slot_capacity 4"));
@@ -109,15 +108,18 @@ fn prometheus_exposition_is_well_formed() {
         assert!(out.contains(&format!("poot_speculative_{name}_total {value}\n")));
     }
 
-    // queue_depth = inflight - batch_size (vLLM num_requests_waiting), saturating.
-    m.inflight.store(5, Ordering::Relaxed);
-    m.batch_size.store(2, Ordering::Relaxed);
-    assert_eq!(m.queue_depth(), 3, "5 in-system, 2 decoding -> 3 waiting");
-    m.batch_size.store(7, Ordering::Relaxed);
+    // `queue_depth` counts generation jobs holding a `QueueTicket` (from `lifecycle::submit`),
+    // independent of `inflight` and `batch_size`.
+    let tickets = [m.enter_queue(), m.enter_queue(), m.enter_queue()];
+    assert_eq!(m.queue_depth(), 3, "three generation jobs waiting");
+    assert!(m.prometheus().contains("poot_queue_depth 3\n"));
+    let json: serde_json::Value = serde_json::from_str(&m.json()).expect("metrics json");
+    assert_eq!(json["queue_depth"], 3);
+    drop(tickets);
     assert_eq!(
         m.queue_depth(),
         0,
-        "more decoding than in-system -> saturating 0"
+        "dropping tickets returns queue_depth to 0"
     );
 }
 

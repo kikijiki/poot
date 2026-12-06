@@ -736,13 +736,19 @@ impl<E: ServeEngine> Scheduler<'_, E> {
     }
 
     /// Fail the waiting requests the engine has not opened by their `start_by`, as unavailable: a request
-    /// does not queue without bound behind a long-running one.
+    /// does not queue without bound behind a long-running one. Every expired job leaves `poot_queue_depth`
+    /// before the first failure event is sent, so a multi-choice caller woken by choice 0 never observes
+    /// sibling expired choices still queued.
     fn fail_overdue(&mut self) {
         let now = Instant::now();
-        let (overdue, waiting): (VecDeque<Job>, VecDeque<Job>) = std::mem::take(&mut self.waiting)
-            .into_iter()
-            .partition(|job| now >= job.start_by);
+        let (mut overdue, waiting): (VecDeque<Job>, VecDeque<Job>) =
+            std::mem::take(&mut self.waiting)
+                .into_iter()
+                .partition(|job| now >= job.start_by);
         self.waiting = waiting;
+        for job in &mut overdue {
+            job.leave_queue();
+        }
         for job in overdue {
             let waited_secs = job.submitted.elapsed().as_secs();
             reject_job(job, self.metrics, Failure::NotStarted { waited_secs });
@@ -833,7 +839,8 @@ impl<E: ServeEngine> Scheduler<'_, E> {
             // The KV cap shortens the generation, as `max_tokens` past the window always has.
             let max_new = front.max_new.min(max_seq - prompt_len);
             if max_new == 0 {
-                let job = self.waiting.pop_front().expect("peeked above");
+                let mut job = self.waiting.pop_front().expect("peeked above");
+                job.leave_queue();
                 let completion = Completion {
                     prompt_tokens: prompt_len,
                     tokens: Vec::new(),
@@ -852,7 +859,8 @@ impl<E: ServeEngine> Scheduler<'_, E> {
             };
             match self.engine.open(request) {
                 Ok(Opening::Opened { seq, reused }) => {
-                    let job = self.waiting.pop_front().expect("peeked above");
+                    let mut job = self.waiting.pop_front().expect("peeked above");
+                    job.leave_queue();
                     self.metrics
                         .queue_wait
                         .observe(job.submitted.elapsed().as_secs_f64() * 1000.0);
@@ -1075,16 +1083,21 @@ impl<E: ServeEngine> Scheduler<'_, E> {
     }
 
     /// The engine faulted: every request fails with the reason and nothing is released, because the
-    /// device may still own the buffers a release would hand back.
+    /// device may still own the buffers a release would hand back. Unread channel messages are drained
+    /// and every waiting job leaves `poot_queue_depth` before any failure event is sent, so a caller
+    /// woken by choice 0 never observes doomed sibling jobs still queued.
     fn fail_everything(&mut self, fault: &Arc<EngineFault>) {
         let failure = Failure::Faulted(fault.clone());
+        while let Ok(msg) = self.rx.try_recv() {
+            self.accept(msg);
+        }
+        for job in &mut self.waiting {
+            job.leave_queue();
+        }
         for slot in self.slots.drain(..) {
             let _ = slot
                 .reply
                 .send(GenEvent::failed(self.metrics, failure.clone()));
-        }
-        while let Ok(msg) = self.rx.try_recv() {
-            self.accept(msg);
         }
         for job in std::mem::take(&mut self.waiting) {
             reject_job(job, self.metrics, failure.clone());

@@ -232,6 +232,10 @@ struct FixtureDevice<const SIDE: u8 = 0> {
     /// When set, the device holds this many bytes in all and reports the rest as free, so its free
     /// figure falls as the engine allocates, as a real runtime's does.
     capacity_bytes: Option<u64>,
+    /// When set, what `host_free_memory_bytes` answers on each call; `None` answers an ample `1 << 40`.
+    host_free: Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>,
+    /// When set, `free_memory_bytes` reports `host_free_memory_bytes` less the 8 GiB host reserve, like an APU.
+    unified_host_floor: bool,
     /// When set, every readback answers a greedy pick record, `(token 1, no non-finite logit)`, per row:
     /// what a row that serves requests over this device reads. Off, a readback is left as it was.
     answers_picks: bool,
@@ -268,9 +272,20 @@ impl<const SIDE: u8> Device for FixtureDevice<SIDE> {
         self.memory.snapshot_all()
     }
     fn free_memory_bytes(&self) -> Option<u64> {
+        if self.unified_host_floor {
+            return self
+                .host_free_memory_bytes()
+                .map(|avail| avail.saturating_sub(8 << 30));
+        }
         match self.capacity_bytes {
             Some(capacity) => Some(capacity.saturating_sub(self.memory.total_live_bytes())),
             None => self.free_bytes,
+        }
+    }
+    fn host_free_memory_bytes(&self) -> Option<u64> {
+        match &self.host_free {
+            Some(observe) => observe(),
+            None => Some(1 << 40),
         }
     }
     fn allocate(
@@ -523,6 +538,8 @@ fn probe_reporting(
             loaded_kernels: None,
             free_bytes,
             capacity_bytes: None,
+            host_free: None,
+            unified_host_floor: false,
             answers_picks: false,
         }),
         add_entries: Arc::clone(&add_entries),
@@ -1052,6 +1069,8 @@ fn loaded_kernels(handle: &Arc<ModelHandle>, candidate: &Candidate) -> HashSet<u
         inflate_state: 0,
         free_bytes: None,
         capacity_bytes: None,
+        host_free: None,
+        unified_host_floor: false,
         answers_picks: false,
         loaded_kernels: Some(Arc::clone(&loaded)),
     });
@@ -1995,6 +2014,8 @@ fn group_member<const SIDE: u8>(
         loaded_kernels: Some(Arc::clone(loaded)),
         free_bytes: Some(u64::MAX / 2),
         capacity_bytes,
+        host_free: None,
+        unified_host_floor: false,
         answers_picks: false,
     }
 }
@@ -2435,6 +2456,115 @@ fn a_width_split_is_fitted_with_the_hosts_memory_and_published() {
     ] {
         assert!(logged.contains(line), "{line:?} in {logged}");
     }
+}
+
+/// POOT-1712: through the production `device_budget` observer, two host-memory devices of a width split that
+/// each fit their own per-device budget and 8 GiB unified floor alone are refused when together they leave
+/// less than `HOST_RESERVE_BYTES + 2 * SUPPORT_RESERVE_BYTES`, and start at the exact byte boundary.
+///
+/// Mutations, each red: omit `HOST_RESERVE_BYTES` or the per-`Host`-device `SUPPORT_RESERVE_BYTES` from
+/// `Budget::observed` (`exact_host - 1` starts instead of refusing).
+#[test]
+fn a_width_split_whose_devices_each_fit_alone_is_refused_when_together_they_violate_the_host_reserve()
+ {
+    let handle = dense_model();
+    let split_spec = WidthSplit {
+        wide: BackendChoice::Ptx,
+        wide_step_widths: StepWidths::NONE,
+        wide_blob_cache: None,
+        narrow: BackendChoice::Ptx,
+        wide_from: NonZeroUsize::new(2).expect("two"),
+    };
+    let args = group_args(PlacementSpec::Split(split_spec));
+    let smallest = *candidates(&handle, &args).last().expect("candidates");
+    let placement = Placement::ByStepWidth {
+        wide_from: NonZeroUsize::new(2).expect("two"),
+        wide: 0,
+        narrow: 1,
+    };
+
+    // Plan the smallest candidate over the same peer group to learn its exact per-device bytes (staging is 0
+    // on a peer group, so `live_0 + live_1` accounts for every host byte allocated).
+    let needs = smallest_candidate_bytes(&handle, &args, placement);
+    assert!(needs[0] > 0 && needs[1] > 0, "{needs:?}");
+    let total = needs[0] + needs[1];
+    let exact_host = (8 << 30) + 2 * (256 << 20) + total;
+
+    let shared_host_group = |loaded: &Arc<Mutex<HashSet<u64>>>, initial_host_free: u64| {
+        let c0 = MemoryCounters::new();
+        let c1 = MemoryCounters::new();
+        let (obs0, obs1) = (c0.clone(), c1.clone());
+        let host_free: Arc<dyn Fn() -> Option<u64> + Send + Sync> = Arc::new(move || {
+            let used = obs0
+                .total_live_bytes()
+                .saturating_add(obs1.total_live_bytes());
+            Some(initial_host_free.saturating_sub(used))
+        });
+        let member = |memory: MemoryCounters| FixtureDevice::<0> {
+            target: ptx_target(),
+            memory,
+            inflate_state: 0,
+            loaded_kernels: Some(Arc::clone(loaded)),
+            free_bytes: None,
+            capacity_bytes: None,
+            host_free: Some(Arc::clone(&host_free)),
+            unified_host_floor: true,
+            answers_picks: false,
+        };
+        Coordinator::new(vec![
+            CoordinatorDevice::new(DeviceId(0), member(c0)),
+            CoordinatorDevice::new(DeviceId(1), member(c1)),
+        ])
+        .expect("two devices")
+    };
+
+    // At `exact_host - 1`, each device's own `available` in `device_budget` exceeds its own `needs[rank]`.
+    let probe = shared_host_group(&Arc::new(Mutex::new(HashSet::new())), exact_host - 1);
+    let short_observed = device_budget(&Observation::of(&probe));
+    assert!(short_observed.available(DeviceId(0)).unwrap() > needs[0]);
+    assert!(short_observed.available(DeviceId(1)).unwrap() > needs[1]);
+
+    // Together they dip 1 byte into `HOST_RESERVE_BYTES + 2 * SUPPORT_RESERVE_BYTES`: refused before prepare.
+    let loaded = Arc::new(Mutex::new(HashSet::new()));
+    let health = EngineHealth::starting();
+    let refused = build_group(
+        &args,
+        &handle,
+        shared_host_group(&loaded, exact_host - 1),
+        device_budget,
+        &health,
+    );
+    let Err(StartupError::Capacity(FitError::NoCandidateFits { rejected })) = refused else {
+        panic!("expected every candidate refused, got {:?}", refused.err());
+    };
+    let last = rejected.last().expect("rejected candidates");
+    assert_eq!(
+        last.why,
+        CapacityRefusal::OverHost {
+            required: total,
+            charged: 0,
+            available: total - 1,
+        }
+    );
+    assert!(
+        loaded.lock().unwrap().is_empty(),
+        "nothing was prepared on the real devices"
+    );
+
+    // At `exact_host`, the smallest candidate fits, prepares through the coordinator, and passes `verify_prepared`.
+    let started = build_group(
+        &args,
+        &handle,
+        shared_host_group(&loaded, exact_host),
+        device_budget,
+        &health,
+    )
+    .unwrap_or_else(|error| panic!("exact host reserve boundary starts: {error}"));
+    let Workload::Generate { rows, max_seq } = started.plan.workload else {
+        panic!("generation workload");
+    };
+    assert_eq!((rows, max_seq), (smallest.rows, smallest.max_seq));
+    assert_eq!(started.plan.budget.together_bytes, Some(total));
 }
 
 /// An unknown budget on one device of a pipeline is a typed refusal, never room.

@@ -4,16 +4,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
-    Cancelled, Clock, Context, Db, DigestResolver, Duration, ExecArgs, ExecOwner, HashMap, Instant,
-    MAX_POD_AGE, PROVISION_POLL_INTERVAL, Path, PathBuf, PodApi, PodClaim, PodCreate, PodState,
-    ProvisionCfg, Provisioned, RegistryV2Resolver, Remote, Result, Run, RunArgs, RunPod,
-    SpendGuard, SpendLimits, SpendPolicy, SystemClock, SystemTime, TICK_INTERVAL, Ticker,
-    UNIX_EPOCH, WarmExec, Write, anyhow, bail, build_exec_create_env, cuda_floor,
-    delete_pod_confirmed, expand_tilde, iso_from_secs, log, log_taken_from, logs_dir,
+    Cancelled, Clock, Context, Db, DeadmanLimits, DigestResolver, Duration, ExecArgs, ExecOwner,
+    HashMap, Instant, MAX_POD_AGE, PROVISION_POLL_INTERVAL, Path, PathBuf, PodApi, PodClaim,
+    PodCreate, PodState, ProvisionCfg, Provisioned, RegistryV2Resolver, Remote, Result, Run,
+    RunArgs, RunPod, SpendGuard, SpendLimits, SpendPolicy, SystemClock, SystemTime, TICK_INTERVAL,
+    Ticker, Timestamp, UNIX_EPOCH, WarmExec, Write, anyhow, bail, build_exec_create_env,
+    cuda_floor, delete_pod_confirmed, expand_tilde, iso_from_secs, log, log_taken_from, logs_dir,
     new_exec_run_id, now_iso, now_secs, pin_image, pinned_digest, pod_state, provision_pod, reap,
     resolve_open_intents, runpod_api_key, set_log_sink, sh, ssh, warm_pod_over_cap,
     warn_unresolved_creates,
 };
+use crate::shell::write_deadline_command;
 
 /// Margin on top of `--max-cmd` and `--keep-warm` in the default pod TTL: the upload, patch and setup
 /// steps that run before the command's own deadline starts.
@@ -24,13 +25,9 @@ pub(super) const POD_TTL_MARGIN: Duration = Duration::from_secs(30 * 60);
 /// [`reconcile`](super::reconcile) deletes the pod at its first pass after the window.
 pub(super) const WARM_REMOVAL_GRACE: Duration = Duration::from_secs(5 * 60);
 
-/// Budget for the short fixed remote steps (arming the TTL, patching the binary), which run before the
-/// command's own `--max-cmd` deadline starts.
+/// Budget for the short fixed remote steps (updating the deadline file, patching the binary), which run
+/// before the command's own `--max-cmd` deadline starts.
 pub(super) const REMOTE_STEP_BUDGET: Duration = Duration::from_secs(5 * 60);
-
-/// Where the pod-side TTL records the process group of its sleeper, so a later `exec` that adopts the
-/// pod can replace it.
-pub(super) const POD_TTL_PID_FILE: &str = "/root/.poot-pod-ttl.pid";
 
 /// The directory on the pod that holds one kernel cache directory per `exec`.
 pub(super) const POD_KERNEL_CACHES: &str = "/root/.poot-kernel-caches";
@@ -61,28 +58,6 @@ pub(super) fn pod_ttl(a: &ExecArgs) -> Duration {
         None => a.max_cmd + Duration::from_secs(a.keep_warm.unwrap_or(0) * 60) + POD_TTL_MARGIN,
     };
     raw.min(MAX_POD_AGE)
-}
-
-/// The remote command that makes the pod remove itself after `ttl`, independent of this machine: a
-/// detached sleeper that runs `runpodctl remove pod` with the pod's own credentials (RunPod's REST
-/// DELETE refuses the pod's key). An ssh session does not inherit the container's environment, so the
-/// sleeper reads the pod id and key from the container's init process. It replaces an earlier sleeper
-/// (this `exec`'s own when it keeps the pod warm, an earlier `exec`'s on an adopted pod), and the command
-/// fails unless `runpodctl` exists and the new sleeper has started.
-pub(super) fn pod_ttl_command(ttl: Duration) -> String {
-    let secs = ttl.as_secs();
-    format!(
-        "command -v runpodctl >/dev/null || {{ echo 'runpodctl is missing: the pod cannot remove itself' >&2; exit 1; }}; \
-         if [ -s {POD_TTL_PID_FILE} ]; then kill -- \"-$(cat {POD_TTL_PID_FILE})\" 2>/dev/null; fi; \
-         rm -f {POD_TTL_PID_FILE}; \
-         setsid sh -c 'echo $$ > {POD_TTL_PID_FILE}; \
-         pod_env() {{ tr \"\\0\" \"\\n\" </proc/1/environ | sed -n \"s/^$1=//p\"; }}; \
-         sleep {secs}; \
-         RUNPOD_API_KEY=$(pod_env RUNPOD_API_KEY) runpodctl remove pod \"$(pod_env RUNPOD_POD_ID)\"' \
-         </dev/null >/root/.poot-pod-ttl.log 2>&1 & \
-         for i in 1 2 3 4 5 6 7 8 9 10; do [ -s {POD_TTL_PID_FILE} ] && exit 0; sleep 0.2; done; \
-         echo 'the pod TTL sleeper did not start' >&2; exit 1"
-    )
 }
 
 /// The remote command that points an uploaded binary at the pod's glibc loader and makes it executable.
@@ -556,22 +531,19 @@ impl KeptWarm {
     }
 }
 
-/// Keep the pod of `run_id` warm for `window`: move the pod's own removal to [`WARM_REMOVAL_GRACE`] after the
-/// window, then record the window. The removal is never moved past `lifetime_end`, the one armed when this exec
-/// started, which `--pod-ttl` and the plan's budget bound: a window that does not fit is cut short, and one that
-/// leaves no time at all is an error.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "legacy keep-warm path; deleted in ADR-0121 stage 2"
-)]
+/// Keep the pod of `run_id` warm for `window`: update `/run/poot/deadline` to [`WARM_REMOVAL_GRACE`] after
+/// the window, then record the window. The deadline is never moved past `lifetime_end` (unix seconds), the one
+/// written when this exec started, which `--pod-ttl` and the plan's budget bound: a window that does not fit is
+/// cut short, and one that leaves no time at all is an error.
 fn keep_pod_warm<R: Remote + ?Sized>(
     db: &Db,
     remote: &R,
     run_id: &str,
     window: Duration,
-    lifetime_end: Instant,
+    lifetime_end: i64,
 ) -> Result<KeptWarm> {
-    let left = lifetime_end.saturating_duration_since(Instant::now());
+    let from = now_secs();
+    let left = Duration::from_secs((lifetime_end - from).max(0) as u64);
     let lifetime = (window + WARM_REMOVAL_GRACE).min(left);
     let window = lifetime.saturating_sub(WARM_REMOVAL_GRACE);
     if window.as_secs() == 0 {
@@ -581,32 +553,21 @@ fn keep_pod_warm<R: Remote + ?Sized>(
             WARM_REMOVAL_GRACE.as_secs()
         );
     }
-    // Read before the pod is told, so the pod never removes itself sooner than the grace after the window.
-    let from = now_secs();
-    arm_pod_ttl(remote, lifetime)?;
+    let removal = from + lifetime.as_secs() as i64;
+    write_pod_deadline(remote, removal)?;
     let until = from + window.as_secs() as i64;
     db.set_warm(run_id, &iso_from_secs(until))?;
     Ok(KeptWarm {
         window,
         until,
-        removal: from + lifetime.as_secs() as i64,
+        removal,
     })
 }
 
-/// What removes a pod `--keep` left alive, and when; `lifetime_end` is `None` when arming its own timer failed.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "legacy --keep path; deleted in ADR-0121 stage 2"
-)]
-fn debug_pod_line(pod_id: &str, lifetime_end: Option<Instant>) -> String {
+/// What removes a pod `--keep` left alive, and when; `lifetime_end` is `None` when writing its deadline failed.
+fn debug_pod_line(pod_id: &str, lifetime_end: Option<i64>) -> String {
     let own = match lifetime_end {
-        Some(end) => {
-            let left = end.saturating_duration_since(Instant::now()).as_secs() as i64;
-            format!(
-                "its own timer removes it at {}",
-                iso_from_secs(now_secs() + left)
-            )
-        }
+        Some(end) => format!("its own timer removes it at {}", iso_from_secs(end)),
         None => "its own timer could not be armed".to_string(),
     };
     format!(
@@ -615,46 +576,47 @@ fn debug_pod_line(pod_id: &str, lifetime_end: Option<Instant>) -> String {
     )
 }
 
-/// Wait for ssh, then arm the pod-side TTL before anything else runs, so every later failure (and this
-/// process dying) is bounded by it. Shared by `exec` and the sweep. The timer is `ttl`, cut to what is left of the
-/// pod's limit in the ledger, so the pod is never told to live past the instant every process deletes it at, also
-/// when ssh was slow to come up or an attempt arms it again. Returns when the pod removes itself.
+/// Wait for ssh, then atomically write `/run/poot/deadline` for `poot-deadman` before anything else runs, so
+/// every later failure (and this process dying) is bounded by it. Shared by `exec` and the sweep. The deadline
+/// is `now + ttl`, capped to the pod's limit in the ledger (`ledger.expires_at`), so the pod is never told to
+/// live past the instant every process deletes it at, also when ssh was slow to come up or an attempt updates it
+/// again (e.g. on an adopted pod). Returns the written unix timestamp.
 pub(super) fn ready_pod<R: Remote + ?Sized>(
     db: &Db,
     pod_id: &str,
     remote: &R,
     ssh_timeout: Duration,
     ttl: Duration,
-) -> Result<Instant> {
+) -> Result<i64> {
     remote.wait_ssh(ssh_timeout)?;
-    let ttl = match db.spend_live_pod(pod_id)? {
-        Some(pod) => ttl.min(Duration::from_secs(
-            (pod.expires_at - now_secs()).max(0).unsigned_abs(),
-        )),
-        None => ttl,
-    };
-    arm_pod_ttl(remote, ttl)
+    let now = now_secs();
+    let mut deadline_unix = now.saturating_add(ttl.as_secs() as i64);
+    if let Some(pod) = db.spend_live_pod(pod_id)? {
+        deadline_unix = deadline_unix.min(pod.expires_at);
+    }
+    write_pod_deadline(remote, deadline_unix)?;
+    Ok(deadline_unix)
 }
 
-/// Make the pod remove itself `ttl` from now, replacing the timer armed before. Returns that time by this
-/// machine's clock, read before the pod is told, so the pod's timer never fires earlier.
+/// Atomically write `/run/poot/deadline` on the pod so `poot-deadman` deletes the pod at `deadline_unix`
+/// (unix seconds).
 #[expect(
     clippy::disallowed_methods,
-    reason = "legacy ssh-armed TTL path; replaced by dead-man watcher in ADR-0121 stage 0c/2"
+    reason = "legacy Remote::ssh_until step timeout; replaced by PodShell in ADR-0121 stage 2"
 )]
-fn arm_pod_ttl<R: Remote + ?Sized>(remote: &R, ttl: Duration) -> Result<Instant> {
+fn write_pod_deadline<R: Remote + ?Sized>(remote: &R, deadline_unix: i64) -> Result<()> {
+    let remaining_min = (deadline_unix - now_secs()).max(0) / 60;
     log(format!(
-        "pod removes itself after {} min",
-        ttl.as_secs() / 60
+        "pod removes itself at {} (in ~{remaining_min} min; /run/poot/deadline={deadline_unix})",
+        iso_from_secs(deadline_unix)
     ));
-    let removal = Instant::now() + ttl;
     remote_checked(
         remote,
-        &pod_ttl_command(ttl),
+        &write_deadline_command(Timestamp::from_secs(deadline_unix)),
         Instant::now() + REMOTE_STEP_BUDGET,
-        "pod TTL",
+        "pod deadline",
     )?;
-    Ok(removal)
+    Ok(())
 }
 
 /// How long a sweep pod lives: every model's repeats at the full `--sweep-timeout-s`, plus the margin
@@ -1011,6 +973,12 @@ pub(super) fn acquire_exec_pod<P: PodCreate + ?Sized>(
     let min_cuda = cuda_floor(a.min_cuda_version, &image);
     let data_center_ids: Vec<&str> = a.data_center.iter().map(String::as_str).collect();
     let owner_prefix = db.pod_owner_prefix()?;
+    let deadman = DeadmanLimits {
+        boot_cap: pod_ttl(a)
+            .saturating_add(Duration::from_secs(a.provision_timeout_s))
+            .min(MAX_POD_AGE),
+        max_age: MAX_POD_AGE,
+    };
     let cfg = ProvisionCfg {
         gpu_types: &a.gpu_types,
         gpu_count: a.gpu_count,
@@ -1026,6 +994,7 @@ pub(super) fn acquire_exec_pod<P: PodCreate + ?Sized>(
         owner: &owner_prefix,
         run_id,
         min_cuda,
+        deadman,
     };
     let Provisioned {
         pod_id,

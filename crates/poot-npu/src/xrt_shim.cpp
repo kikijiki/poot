@@ -46,16 +46,24 @@ struct Bo {
     std::size_t size;
 };
 
-struct Kernel {
+struct RegisteredKernel {
     xrt::xclbin xclbin;
+    std::string name;
+    std::vector<std::uint8_t> instructions;
+    std::uint32_t arg_count;
+};
+
+struct ActiveContext {
+    // Member declaration order is reverse destruction order: `instructions` destroys first, then `kernel`,
+    // then `context`, matching XRT's lifetime rule that instruction BOs and kernels release before their
+    // hardware context.
     xrt::hw_context context;
     xrt::kernel kernel;
     xrt::bo instructions;
     std::uint32_t instruction_bytes;
-    std::uint32_t arg_count;
     // Set when a run was abandoned unfinished: XRT aborts the process if an `xrt::run` is destroyed while its
-    // command is still in progress, and a hardware context is not known idle, so such a kernel is never
-    // destroyed (see `poot_xrt_kernel_free`).
+    // command is still in progress, and a hardware context is not known idle, so such a context is never
+    // destroyed (see `poot_xrt_active_free`).
     bool wedged = false;
 };
 
@@ -123,33 +131,28 @@ int poot_xrt_bo_sync(void* handle, int to_device, std::size_t size, std::size_t 
     return -1;
 }
 
-// Register `xclbin`, open a hardware context and the kernel `name`, and upload `instructions` to a
-// device-visible instruction buffer. `arg_count` receives the kernel's declared argument count.
-void* poot_xrt_kernel_load(void* device, const std::uint8_t* xclbin, std::size_t xclbin_bytes,
-                           const char* name, const std::uint8_t* instructions,
-                           std::size_t instruction_bytes, std::uint32_t* arg_count, char* err,
-                           std::size_t err_len) {
+// Parse and register `xclbin`, verify that it declares `name`, read its declared argument count into
+// `*arg_count`, and retain `instructions` for later hardware-context opens. Opens no `xrt::hw_context`.
+void* poot_xrt_kernel_register(void* device, const std::uint8_t* xclbin, std::size_t xclbin_bytes,
+                               const char* name, const std::uint8_t* instructions,
+                               std::size_t instruction_bytes, std::uint32_t* arg_count, char* err,
+                               std::size_t err_len) {
     if (err && err_len > 0) err[0] = '\0';
     try {
         auto* dev = static_cast<Device*>(device);
         std::vector<char> image(reinterpret_cast<const char*>(xclbin),
                                 reinterpret_cast<const char*>(xclbin) + xclbin_bytes);
         xrt::xclbin xclb(image);
+        const std::string kernel_name(name);
+        auto k = xclb.get_kernel(kernel_name);
+        if (!k) {
+            throw std::runtime_error("kernel not found in xclbin: " + kernel_name);
+        }
+        *arg_count = static_cast<std::uint32_t>(k.get_args().size());
         dev->device.register_xclbin(xclb);
-        xrt::hw_context context(dev->device, xclb.get_uuid());
-        xrt::kernel kernel(context, std::string(name));
-        // Argument 1 is the instruction buffer's bank (mlir-aie hostruntime: `kernel.group_id(1)`).
-        xrt::bo insts(dev->device, instruction_bytes, XRT_BO_FLAGS_CACHEABLE,
-                      static_cast<xrt::memory_group>(kernel.group_id(1)));
-        insts.write(instructions, instruction_bytes, 0);
-        insts.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-        *arg_count = static_cast<std::uint32_t>(xclb.get_kernel(std::string(name)).get_args().size());
-        return new Kernel{std::move(xclb),
-                          std::move(context),
-                          std::move(kernel),
-                          std::move(insts),
-                          static_cast<std::uint32_t>(instruction_bytes),
-                          *arg_count};
+        std::vector<std::uint8_t> insts(instructions, instructions + instruction_bytes);
+        return new RegisteredKernel{
+            std::move(xclb), kernel_name, std::move(insts), *arg_count};
     } catch (const std::exception& e) {
         set_err(err, err_len, std::string("kernel load: ") + e.what());
     } catch (...) {
@@ -158,24 +161,50 @@ void* poot_xrt_kernel_load(void* device, const std::uint8_t* xclbin, std::size_t
     return nullptr;
 }
 
-// A kernel that abandoned a run is leaked on purpose: destroying its context or the in-flight command would
-// abort the process, and the process teardown reclaims the context.
-void poot_xrt_kernel_free(void* handle) {
-    auto* k = static_cast<Kernel*>(handle);
-    if (k != nullptr && !k->wedged) delete k;
-}
+void poot_xrt_kernel_unregister(void* handle) { delete static_cast<RegisteredKernel*>(handle); }
 
-// One run object of the loaded kernel over `n` data buffers (argument slots 3..3+n): everything a start
-// needs, so a replay only starts and waits. XRT keeps a run's arguments from one start to the next. The
-// handle also holds its buffers, so none is freed while the run object can still be started.
-void* poot_xrt_run_new(void* kernel, void* const* bos, std::size_t n, char* err, std::size_t err_len) {
+// Open one hardware context for `registered_kernel`, open its kernel handle, and upload its instruction
+// stream to a device-visible buffer on the context's instruction bank (`kernel.group_id(1)`).
+void* poot_xrt_active_open(void* device, void* registered_kernel, char* err, std::size_t err_len) {
     if (err && err_len > 0) err[0] = '\0';
     try {
-        auto* k = static_cast<Kernel*>(kernel);
-        auto built = std::make_unique<Run>(Run{xrt::run(k->kernel), {}});
+        auto* dev = static_cast<Device*>(device);
+        auto* reg = static_cast<RegisteredKernel*>(registered_kernel);
+        xrt::hw_context context(dev->device, reg->xclbin.get_uuid());
+        xrt::kernel kernel(context, reg->name);
+        // Argument 1 is the instruction buffer's bank (mlir-aie hostruntime: `kernel.group_id(1)`).
+        xrt::bo insts(dev->device, reg->instructions.size(), XRT_BO_FLAGS_CACHEABLE,
+                      static_cast<xrt::memory_group>(kernel.group_id(1)));
+        insts.write(reg->instructions.data(), reg->instructions.size(), 0);
+        insts.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        return new ActiveContext{std::move(context), std::move(kernel), std::move(insts),
+                                 static_cast<std::uint32_t>(reg->instructions.size()), false};
+    } catch (const std::exception& e) {
+        set_err(err, err_len, std::string("hw_context open: ") + e.what());
+    } catch (...) {
+        set_err(err, err_len, "hw_context open: unknown C++ exception");
+    }
+    return nullptr;
+}
+
+// A context that abandoned a run is leaked on purpose: destroying its hardware context or the in-flight
+// command would abort the process, and process teardown reclaims the context.
+void poot_xrt_active_free(void* handle) {
+    auto* a = static_cast<ActiveContext*>(handle);
+    if (a != nullptr && !a->wedged) delete a;
+}
+
+// One run object of the active hardware context over `n` data buffers (argument slots 3..3+n): everything a
+// start needs, so a replay only starts and waits. XRT keeps a run's arguments from one start to the next. The
+// handle also holds its buffers, so none is freed while the run object can still be started.
+void* poot_xrt_run_new(void* active, void* const* bos, std::size_t n, char* err, std::size_t err_len) {
+    if (err && err_len > 0) err[0] = '\0';
+    try {
+        auto* a = static_cast<ActiveContext*>(active);
+        auto built = std::make_unique<Run>(Run{xrt::run(a->kernel), {}});
         built->run.set_arg(0, static_cast<std::uint64_t>(3));
-        built->run.set_arg(1, k->instructions);
-        built->run.set_arg(2, k->instruction_bytes);
+        built->run.set_arg(1, a->instructions);
+        built->run.set_arg(2, a->instruction_bytes);
         built->buffers.reserve(n);
         for (std::size_t i = 0; i < n; ++i) {
             built->buffers.push_back(static_cast<Bo*>(bos[i])->bo);
@@ -194,19 +223,19 @@ void* poot_xrt_run_new(void* kernel, void* const* bos, std::size_t n, char* err,
 // reference-counted command alive.
 void poot_xrt_run_free(void* handle) { delete static_cast<Run*>(handle); }
 
-// Start `run_handle`, a run object of the loaded kernel `kernel` whose previous start (if any) completed in
-// time, and wait up to `timeout_us` microseconds from this start for a successful completion. A completion
-// first seen later than that is a timeout like no completion at all, however long the host thread was held up;
-// a timeout or any other terminal state is a failure (-1), after which the run object is not started again.
-// The wait polls the run's state: XRT's own wait has millisecond resolution, and a finite AIE stream finishes
-// in well under one. `*waited_ns` receives the time from the command's start until the wait ended, on success
-// and on failure alike (0 when the command was never started): the time the host spent blocked on the run.
-int poot_xrt_run_start_and_wait(void* kernel, void* run_handle, std::uint64_t timeout_us,
+// Start `run_handle`, a run object of `active` whose previous start (if any) completed in time, and wait up
+// to `timeout_us` microseconds from this start for a successful completion. A completion first seen later
+// than that is a timeout like no completion at all, however long the host thread was held up; a timeout or
+// any other terminal state is a failure (-1), after which the run object is not started again. The wait polls
+// the run's state: XRT's own wait has millisecond resolution, and a finite AIE stream finishes in well under
+// one. `*waited_ns` receives the time from the command's start until the wait ended, on success and on failure
+// alike (0 when the command was never started): the time the host spent blocked on the run.
+int poot_xrt_run_start_and_wait(void* active, void* run_handle, std::uint64_t timeout_us,
                                 std::uint64_t* waited_ns, char* err, std::size_t err_len) {
     if (err && err_len > 0) err[0] = '\0';
     *waited_ns = 0;
     try {
-        auto* k = static_cast<Kernel*>(kernel);
+        auto* a = static_cast<ActiveContext*>(active);
         xrt::run& run = static_cast<Run*>(run_handle)->run;
         // Taken before the start, so that no part of the run's time goes uncounted.
         const auto started = std::chrono::steady_clock::now();
@@ -224,10 +253,10 @@ int poot_xrt_run_start_and_wait(void* kernel, void* run_handle, std::uint64_t ti
         // From here the command is in flight: whatever ends this scope without a terminal state, a timeout or
         // an exception from the state query or the sleep, abandons the run the same way. XRT aborts the
         // process when an `xrt::run` is destroyed in progress, so a copy of the (reference-counted) run is
-        // leaked and the kernel marked wedged.
+        // leaked and the active context marked wedged.
         auto abandon = [&](const std::string& why) {
             new xrt::run(run);
-            k->wedged = true;
+            a->wedged = true;
             set_err(err, err_len, why);
             return -1;
         };

@@ -17,8 +17,9 @@ served on either alone. Each is a `Device` in `poot-npu`, which `--backend` name
 
 Prefill on an NPU with another device decoding from its KV cache is the [width split](#width-split). Over the Intel NPU,
 `poot-serve` and the library driver generate tokens with it. `--wide-device xdna` opens the XDNA2 NPU with configured
-step widths and compiles a 24-layer Qwen2.5-0.5B step, though running that step on hardware exceeds the part's 16
-hardware contexts (55 distinct contexts for F32 KV, 56 for BF16 KV). The
+step widths; `XdnaDevice` runs programs with more than 16 distinct linked regions within the part's 16 hardware contexts
+via a bounded 16-slot resident context table with schedule-aware eviction, and a 24-layer Qwen2.5-0.5B 64-token step
+loads and replays on XDNA2 hardware for both `F32` and `BF16` KV caches. The
 generated [XDNA2 table](../develop/supported-models.md#xdna2-npu) lists the ops the planner admits.
 :::
 
@@ -55,7 +56,8 @@ poot-serve --backend wgpu --wide-device vpu --wide-from 2 \
   them instead of compiling ([blob cache](#blob-cache)). The split is refused without one, from the server or the
   library.
 - The server fits a split like any placement: a candidate shape that planning or admission cannot hold is passed over
-  for a smaller one. It holds the host's memory to what the devices in it and the host staging take together.
+  for a smaller one. It holds the host's memory, less an 8 GiB host reserve and each host-memory device's support
+  reserve, to what the devices in it and the host staging take together.
 - A split serves generation only: no embedding request, no draft model, no `--draft-mtp` and no adapter.
 - A model either device refuses fails startup with the planner's typed refusal. Nothing runs elsewhere instead.
 
@@ -128,13 +130,29 @@ On Lunar Lake the NPU and the Arc iGPU share one copy of the KV cache.
 
 ### How a program runs
 
-The NPU has a bounded number of hardware contexts (16 on this XDNA2), and one loaded artifact takes one. The compiler groups
-planned equations into **regions**, each one artifact and one run per step.
+XDNA2 firmware and `amdxdna` enforce a device-global limit of 16 simultaneous `xrt::hw_context` handles. The compiler
+groups planned equations into **regions**, each one linked artifact and one run per step, and `XdnaDevice` serves
+programs with arbitrarily many distinct regions within that 16-context budget:
 
-- Each equation is a Peano core object on its own compute tile. An equation that has to be cut into several runs on one
-  tile or over several tiles - a [matmul](#verified-matmul), a [greedy pick](#verified-greedy-pick), or an elementwise op,
-  cast, reduction, norm or [movement op](#verified-movement-and-state-writes) whose tensors exceed tile memory or a tile's
-  two input streams - is a region of its own.
+- **Load-time registration without context slots.** `XdnaDevice::load_kernel` parses the xclbin, checks the kernel entry
+  name and declared argument count, and registers the xclbin with XRT while opening zero hardware contexts. Corrupt or
+  mismatched artifacts fail at load time, never at replay.
+- **Bounded 16-slot resident context table.** Hardware contexts open on demand into a 16-slot table. At record time,
+  dispatches pre-warm contexts and build their `xrt::run` handles while headroom remains, so programs of at most 16
+  distinct regions build zero run handles during replay. When a program exceeds 16 distinct regions, replay evicts one
+  non-wedged resident context per miss using cyclic Belady next-use distance over the recording's static dispatch schedule
+  (LRU outside a recording), dropping every `xrt::run` before destroying the `xrt::hw_context` so the driver releases
+  the hardware-context slot synchronously. Single-victim eviction keeps the remaining contexts open (avoiding the
+  ~74.5 ms 0-to-1 power-gating cliff) and retries eviction if another process holds global slots.
+- **Per-`(recording, kernel)` shared staging arenas.** Because replay is synchronous, every dispatch of the same kernel
+  inside one recording shares one set of host staging arenas and one cached `xrt::run` while resident, cutting staging
+  buffer count and memory on multi-layer models.
+- **Failure isolation.** A timed-out or failed run marks its active slot wedged (never evicted or destroyed), poisons the
+  device, and quarantines its buffers and staging arenas.
+- **Region packaging.** Each equation is a Peano core object on its own compute tile. An equation that has to be cut into
+  several runs on one tile or over several tiles - a [matmul](#verified-matmul), a [greedy pick](#verified-greedy-pick),
+  or an elementwise op, cast, reduction, norm or [movement op](#verified-movement-and-state-writes) whose tensors exceed
+  tile memory or a tile's two input streams - is a region of its own.
 - Values read only inside the region move tile to tile and never reach host memory.
 - A region closes where the next equation would break a measured bound:
 
@@ -480,10 +498,13 @@ over changing inputs.
 Every other equation is refused with a typed capability: other unary ops, paged scatter writes (`scatter_update`),
 stochastic sampling (`RandomUniform` and non-greedy `sample_token` rules), matmuls with non-trivial batch broadcasts,
 `F16` operands or results, or `exact` `BF16` results or left operands, quantized matmuls, fused attention kernels,
-collectives. A traced 24-layer
-Qwen2.5-0.5B step (BF16 weights, 64 tokens, capacity 256, greedy pick) compiles for XDNA2 with zero planning or packaging
-refusals for both `F32` and `BF16` KV caches, though its compiled program needs 55 distinct hardware contexts (`F32` KV)
-or 56 (`BF16` KV) where the part holds 16, so no full model runs on XDNA2 hardware yet, and performance is not a goal.
+collectives.
+
+A traced 24-layer Qwen2.5-0.5B wide step (`BF16` weights, 64 tokens, capacity 256, greedy pick) compiles, loads, and
+replays on XDNA2 hardware within the 16-context limit for both `F32` KV (54 staged NPU artifacts over 1,428 regions,
+with embedding rows hosted on the CPU) and `BF16` KV (55 staged NPU artifacts over 1,476 regions), matching the CPU
+oracle across all 48 KV states and greedy picks. End-to-end split serving over ROCm and XDNA2 is not yet verified, and
+performance is not a goal.
 
 ## Intel NPU
 
@@ -521,8 +542,9 @@ does not open.
 
 What the device could still allocate is read when asked: the lesser of the driver's total less what the device already
 holds, and what the host can still give (`MemAvailable`, within the process's cgroup limits). It is an upper bound, not a
-promise of fit: other processes use the same RAM, `MemAvailable` counts memory the kernel has yet to reclaim, and nothing
-is kept back for the host. Where either figure is unknown, so is the free memory, and a load over several devices that
+promise of fit: other processes use the same RAM, `MemAvailable` counts memory the kernel has yet to reclaim, and the
+device's own figure keeps nothing back for the host (admission over several devices keeps the 8 GiB host reserve once
+across the host's memory). Where either figure is unknown, so is the free memory, and a load over several devices that
 puts bytes on the NPU is refused.
 
 ### FP16 narrowing

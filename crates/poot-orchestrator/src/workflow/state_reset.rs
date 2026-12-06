@@ -24,16 +24,22 @@ use super::{
 };
 
 /// The units that run the dashboard's copy of the binary on this box, in the order they are stopped: the
-/// timer first, so it cannot start the reconcile service again.
-pub(super) const DASHBOARD_UNITS: [&str; 3] = [
+/// timers first, so they cannot start the reconcile or watchdog services again.
+pub(super) const DASHBOARD_UNITS: [&str; 5] = [
     "poot-reconcile.timer",
     "poot-reconcile.service",
+    "poot-watchdog.timer",
+    "poot-watchdog.service",
     "poot-dashboard.service",
 ];
 
-/// What is started again, in this order, of what was stopped. The reconcile service is a oneshot: its timer
-/// starts it.
-const STARTED_AGAIN: [&str; 2] = ["poot-dashboard.service", "poot-reconcile.timer"];
+/// What is started again, in this order, of what was stopped. The reconcile and watchdog services are oneshots:
+/// their timers start them.
+const STARTED_AGAIN: [&str; 3] = [
+    "poot-dashboard.service",
+    "poot-reconcile.timer",
+    "poot-watchdog.timer",
+];
 
 /// How much later than `spend_creates.created_at` a schema-4 create could send its POST: that build read the
 /// clock before fetching the GPU catalog and balance (60 s client timeout each) and before taking the 10 s

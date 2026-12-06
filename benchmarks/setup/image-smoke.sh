@@ -12,3 +12,6 @@ for bin in "$LLAMA_BENCH_BIN" "$LLAMA_SERVER_BIN" "$POOT_BENCH_CANDLE_BIN"; do
   missing=$(echo "$out" | grep 'not found' | grep -v -E 'libcuda\.so|libnvidia' || true)
   [ -z "$missing" ] || { echo "unresolved libraries in $bin:" >&2; echo "$missing" >&2; exit 1; }
 done
+[ -x /usr/local/bin/poot-deadman ] || { echo "missing executable /usr/local/bin/poot-deadman" >&2; exit 1; }
+bash -n /usr/local/bin/poot-deadman
+/usr/local/bin/runpodctl --version | grep -q "3.1.1" || { echo "unexpected runpodctl version" >&2; exit 1; }

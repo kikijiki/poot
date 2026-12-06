@@ -265,27 +265,60 @@ limit ends it ("A pod's limit") or a successful list no longer shows it.
 Runpod pods have no native lifetime and a kept pod bills until somebody deletes it, so the end of a window needs no
 session. Two independent things remove the pod (POOT-ADR-0121: the pod-side deadline and a watcher on this machine):
 
-- **The pod's own timer.** When the command of `exec --keep-warm` ends, the `exec` replaces the lifetime timer it armed
-  at the start with one that fires 5 minutes after the window (the grace in which an `exec` that adopts the pod inside
-  the window arms its own). It runs `runpodctl remove pod` on the pod, so it works with this machine off or offline and
-  with no session. It is one attempt, and it cannot tell this machine whether it worked. It never fires later than the
-  lifetime armed at the start (`--pod-ttl`, else `--max-cmd` plus `--keep-warm` plus 30 minutes): a window that does
-  not fit is cut short. A pod whose timer cannot be moved, or with no room for any window, is torn down at once and the
-  `exec` fails.
-- **This machine's pass.** `reconcile` deletes every pod whose window has ended, and so do `reap` and the opening
-  `reap` of every `run` and `exec`. Only a pod the spend ledger shows this database created is deleted, by id, so a
-  pod list that fails or omits it does not matter. A delete that fails, or that cannot be sent for lack of an API key,
-  **latches a `teardown` spend halt**, keeps the record, and is tried again by the next pass. The halt refuses new
-  creates and touches no running pod; only `halt --clear <id> --reason <text>` lifts it. A pod the ledger already has as gone when its
-  delete fails latches nothing, but keeps its record, since a list can omit a live pod: the next pass tries again, and
-  a delete that succeeds (a 404 counts) closes it.
+- **The pod's own dead-man watcher (`poot-deadman`).** Every pod created by `run` or `exec` carries
+  `POOT_DEADLINE_UNIX` (boot deadline, capped by the command's limit) and immutable `POOT_MAX_AGE_UNIX` (12 h hard
+  cap) in its create-body `env`. The bench image's `/start.sh` launches `/usr/local/bin/poot-deadman` before `sshd`,
+  inheriting container stdout/stderr so every `[poot-deadman]` line is readable externally via
+  `GET /v2/pods/{id}/logs`. Once SSH comes up, `ready_pod` atomically writes `/run/poot/deadline` (capped by
+  `ledger.expires_at`). When `exec --keep-warm` finishes its command, it updates `/run/poot/deadline` to 5 minutes
+  after the warm window (never later than the lifetime written at start). Every 30 s `poot-deadman` computes
+  `min(file_deadline or POOT_DEADLINE_UNIX, POOT_MAX_AGE_UNIX)`; once reached, it calls
+  `DELETE https://api.runpod.io/v2/pods/$RUNPOD_POD_ID` with the pod-injected key, falling back to pinned
+  `/usr/local/bin/runpodctl` (v3.1.1) `remove pod` if v2 DELETE does not confirm deletion, retrying every 60 s. It
+  works with this machine off or offline and covers boot from the container's first second. A pod whose deadline
+  cannot be moved, or with no room for any window, is torn down at once and the `exec` fails.
+- **This machine's pass (`reconcile` and `watchdog`).** `reconcile` deletes every pod whose keep-warm window has
+  ended, and so do `reap` and the opening `reap` of every `run` and `exec`. `watchdog` is an independent safety pass
+  that lists pods once, runs `reconcile_listed`, and deletes ONLY pods this database can prove it created (carrying
+  this database's `PodOwnerPrefix` or recorded in `ledger`; foreign pods are never touched) when (a) age exceeds
+  `MAX_POD_AGE + 10 min`, (b) `state_meta['scheduler_heartbeat_unix']` is stale (`> 15 min`, or no live local holder
+  owns the pod when no scheduler heartbeat exists) and the pod's recorded deadline (`ledger.expires_at`) has passed
+  by `>= 10 min` (a fresh heartbeat `<= 15 min` suppresses rule (b)), or (c) a prefixed orphan has no active `pods`
+  row (or is `reaping`), no open `create_intent`, and is older than `LISTING_GRACE_SECS`. A delete that fails, or
+  that cannot be sent for lack of an API key, **latches a `teardown` spend halt** (or `key` halt on HTTP 401),
+  refusing new creates without touching running pods until a human runs `halt --clear <id> --reason <text>`.
 
-On this machine the pass is the user units `poot-reconcile.timer` (every 10 minutes) and `poot-reconcile.service`
-(`poot-orchestrator-dash reconcile`). So with the machine up the pod is gone within 10 minutes of its window, or when
-its own timer fires, whichever is first; with the machine off, asleep or offline only its own timer removes it. The
-service reads `RUNPOD_API_KEY` from the user manager's environment (`systemctl --user import-environment
-RUNPOD_API_KEY`), which a reboot loses, and it runs the installed copy of the binary, which only `state reset` or a
-manual copy updates.
+On this machine `poot-reconcile.timer` runs `reconcile` every 10 minutes and `poot-watchdog.timer` runs `watchdog`
+every 5 minutes, both reading the sops-nix durable `RUNPOD_API_KEY` from `%t/secrets/poot-runpod-env` (mode `0600`,
+surviving reboots) and executing `~/.local/bin/poot-orchestrator-dash`:
+
+```ini
+# ~/.config/systemd/user/poot-watchdog.service
+[Unit]
+Description=poot orchestrator: independent safety watchdog for owned RunPod pods
+After=sops-nix.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/dev/poot
+EnvironmentFile=%t/secrets/poot-runpod-env
+ExecStart=%h/.local/bin/poot-orchestrator-dash watchdog
+MemoryMax=512M
+Nice=10
+```
+
+```ini
+# ~/.config/systemd/user/poot-watchdog.timer
+[Unit]
+Description=poot orchestrator watchdog, every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+```
 
 A pod is taken off its window by one claim, made in one transaction: an `exec` that adopts it, or a `run --reuse-pod`
 that names it. From then on no pass deletes it for that window and nobody else takes it, and the claimant holds it for
@@ -318,6 +351,11 @@ cargo run -p poot-orchestrator --release -- reap --all
 # the periodic pass, safe for a timer: delete kept-warm pods past their window and un-TTL'd `reaping` ledger pods, then
 # record pods RunPod no longer lists as terminated (a failed list records nothing). `reap` does all three; `status` only records:
 cargo run -p poot-orchestrator --release -- reconcile
+
+# independent safety watchdog pass (every 5 min via poot-watchdog.timer): reconcile list, then delete owned pods past
+# max_age + 10 min, past deadline + 10 min when scheduler heartbeat is stale (> 15 min) or no live holder owns them,
+# or aged prefixed orphans with no active pods row and no open intent (foreign pods are never touched):
+cargo run -p poot-orchestrator --release -- watchdog
 
 # what runs exist + their phase (reconciles first when RUNPOD_API_KEY is set):
 cargo run -p poot-orchestrator --release -- status
@@ -574,9 +612,10 @@ of RunPod's public REST v2 OpenAPI 3.1 document (`tests/fixtures/runpod-v2-opena
 sha256 `ee63b7d169e48cfdd7bc7caf28c0c595c07bea8e9507c73cea67cbee6aa8f180`).
 
 - **In-process OpenAPI validation (`src/sim/openapi.rs`, `src/sim/mock_v2.rs`).** The loopback mock v2 service
-  (`tiny_http` on `127.0.0.1:0`) serves the eight v2 operations the client uses (`POST /v2/pods`, `GET /v2/pods` with
-  cursor pagination, `GET /v2/pods/{id}`, `DELETE /v2/pods/{id}`, `GET /v2/catalog/gpus`, `GET /v2/billing/balance`,
-  `GET /v2/account/limits`, `GET /v2/billing/pods`). Every request received and every response emitted is validated
+  (`tiny_http` on `127.0.0.1:0`) serves the nine v2 operations the client uses (`POST /v2/pods`, `GET /v2/pods` with
+  cursor pagination, `GET /v2/pods/{id}`, `GET /v2/pods/{id}/logs`, `DELETE /v2/pods/{id}`, `GET /v2/catalog/gpus`,
+  `GET /v2/billing/balance`, `GET /v2/account/limits`, `GET /v2/billing/pods`). Every request received and every
+  response emitted is validated
   against the committed OpenAPI snapshot (JSON Schema 2020-12, including `unevaluatedProperties: false`, required
   fields, and RFC 9457 problem documents). `SimWorld` maintains an independent billing model and ledger (compute while
   running, container disk while existing including `EXITED`) and enforces pod-side dead-man deadlines.
@@ -597,7 +636,7 @@ sha256 `ee63b7d169e48cfdd7bc7caf28c0c595c07bea8e9507c73cea67cbee6aa8f180`).
   (`POOT_SIM_SEEDS` overrides the count).
 - **Developer CLI commands:**
   - `poot-orchestrator dev openapi-drift [--url <URL> | --file <PATH>]`: read-only check (no API key) that fetches
-    RunPod's live v2 OpenAPI document and reports structural drift on the eight used operations and their reachable
+    RunPod's live v2 OpenAPI document and reports structural drift on the nine used operations and their reachable
     schemas. Never runs inside `just test`.
   - `poot-orchestrator dev sim <SCENARIO_TOML> [--seed N] [--crash-matrix]`: runs a scenario TOML locally against the
     in-process mock inside `SimEnv` (never reads `RUNPOD_API_KEY` or touches host `state.db`).

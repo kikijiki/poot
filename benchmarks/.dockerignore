@@ -7,7 +7,8 @@ results/
 **/.venv/
 **/.pytest_cache/
 *.log
-docker/
+docker/*
+!docker/poot-deadman
 flake.nix
 flake.lock
 justfile

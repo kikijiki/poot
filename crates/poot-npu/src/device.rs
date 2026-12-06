@@ -1,23 +1,24 @@
 //! [`XdnaDevice`]: the `poot_executor::Device` of the AMD XDNA2 NPU over XRT.
 //!
 //! There is one engine over every backend, so this is a thin mechanism below the executor contract: it
-//! allocates host-mapped buffer objects, loads a linked artifact as an XRT hardware context, records the
-//! engine's dispatches and copies, and replays a recording by running each kernel once and waiting for it.
-//! It recognizes no graph and links nothing: the compiler (`poot-codegen`'s `compile_aie`) produced the
-//! artifact, the planner admitted the shape, and the engine's AIE arm checked the artifact against
-//! [`AieCaps`] before this device was handed it.
+//! allocates host-mapped buffer objects, validates and registers linked artifacts without consuming hardware
+//! context slots, manages a bounded 16-slot table of resident `xrt::hw_context` handles with schedule-aware
+//! (Belady next-use) eviction over recorded dispatches, and replays a recording by running each kernel once
+//! and waiting for it. It recognizes no graph and links nothing: the compiler (`poot-codegen`'s
+//! `compile_aie`) produced the artifact, the planner admitted the shape, and the engine's AIE arm checked the
+//! artifact against [`AieCaps`] before this device was handed it.
 //!
-//! # Regions and arenas
+//! # Regions, resident contexts and arenas
 //!
-//! A loaded kernel is a region: many planned equations in one hardware context, run by one `xrt::run` per
-//! dispatch, which record builds with its arguments set and every replay starts again. The
-//! firmware binds a fixed handful of host buffers whatever the region's tensor count, so the artifact's
-//! shape ABI lays the region's tensors out in a few host arenas, each tensor at a fixed offset the
-//! instruction stream addresses. A dispatch names one buffer per tensor, in the ABI's binding order, the
-//! last of which is written; this device owns the arenas of each dispatch it records. A run gathers the
-//! tensors the region reads into its read arenas, runs the stream once, and scatters the tensors the
-//! region writes back to the buffers the dispatch named. Values only the region's own equations read never
-//! reach a buffer at all.
+//! A loaded kernel is a region: many planned equations in one registered xclbin, executed inside one of at
+//! most 16 simultaneously resident `xrt::hw_context` slots. The firmware binds a fixed handful of host
+//! buffers whatever the region's tensor count, so the artifact's shape ABI lays the region's tensors out in a
+//! few host arenas, each tensor at a fixed offset the instruction stream addresses. A dispatch names one
+//! buffer per tensor, in the ABI's binding order, the last of which is written. Because replay is strictly
+//! synchronous, one recording shares a single set of staging arenas (and a single cached `xrt::run` while its
+//! context is resident) across all dispatches of the same kernel. A run gathers the tensors the region reads
+//! into its read arenas, runs the stream once, and scatters the tensors the region writes back to the buffers
+//! the dispatch named. Values only the region's own equations read never reach a buffer at all.
 //!
 //! What this device checks on its own, before any XRT work, are the things only it can see: the kernel is
 //! an AIE artifact for this target, the xclbin's declared interface is the one the link driver builds, and
@@ -28,7 +29,9 @@
 //! the device (a hardware context that timed out is not known to be idle) and keeps the failed run's
 //! buffers and arenas alive, charged, until the device itself is dropped.
 
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use poot_codegen::{CompiledKernel, KernelCode};
@@ -42,7 +45,10 @@ use poot_target::{AieCaps, AieElement, AieTargetId, BufferStorage, Queried, Step
 
 use crate::aie_compile::CORE_STACK_BYTES;
 use crate::region_loader::AieRegionLoader;
-use crate::xrt::{XrtBo, XrtDevice, XrtError, XrtKernel, XrtRun};
+use crate::xdna_contexts::{ContextTable, MAX_RESIDENT_HW_CONTEXTS, ScheduleIndex};
+use crate::xrt::{XrtActiveContext, XrtBo, XrtDevice, XrtError, XrtRegisteredKernel, XrtRun};
+
+type XdnaContextTable = ContextTable<XrtActiveContext, XrtRun>;
 
 /// The data buffer arguments of the kernel the IRON link driver builds: the NPU firmware's dispatch ABI is
 /// `opcode, instruction buffer, instruction length, bo0 .. bo4`. Checked against the xclbin's declared
@@ -302,13 +308,15 @@ impl XdnaBuffer {
     }
 }
 
-/// A loaded kernel: the XRT kernel and the artifact facts every dispatch is checked against.
+/// A loaded kernel: its registered xclbin and the artifact facts every dispatch is checked against.
+/// Hardware contexts are activated on demand inside [`XdnaDevice`]'s bounded resident table.
 pub struct XdnaKernel(Rc<LoadedKernel>);
 
 struct LoadedKernel {
+    id: u64,
     key: String,
-    /// Shared with the run objects recorded over this kernel.
-    xrt: Rc<XrtKernel>,
+    registered: XrtRegisteredKernel,
+    contexts: Weak<RefCell<XdnaContextTable>>,
     artifact_target: AieTargetId,
     instruction_words: u32,
     /// Per binding, in ABI order: its storage, its element count, whether the region writes it and where
@@ -316,6 +324,14 @@ struct LoadedKernel {
     bindings: Vec<Binding>,
     /// The host arenas, in ABI order (argument `i` of the firmware dispatch).
     arenas: Vec<Arena>,
+}
+
+impl Drop for LoadedKernel {
+    fn drop(&mut self) {
+        if let Some(contexts) = self.contexts.upgrade() {
+            contexts.borrow_mut().evict_kernel(self.id);
+        }
+    }
 }
 
 /// One tensor of a region, as the artifact's shape ABI declares it.
@@ -358,16 +374,29 @@ impl Arena {
     }
 }
 
+/// Releases every cached `xrt::run` handle built for `id` when its recording drops or is aborted, freeing
+/// the recording's staging arenas immediately on unload.
+struct RecordingLease {
+    id: u64,
+    contexts: Weak<RefCell<XdnaContextTable>>,
+}
+
+impl Drop for RecordingLease {
+    fn drop(&mut self) {
+        if let Some(contexts) = self.contexts.upgrade() {
+            contexts.borrow_mut().release_recording(self.id);
+        }
+    }
+}
+
 /// One recorded step of a recording.
 enum Op {
     Dispatch {
         kernel: Rc<LoadedKernel>,
         /// One buffer per binding of the kernel, in ABI order.
         buffers: Vec<XdnaBuffer>,
-        /// The host arenas this dispatch runs over: gathered into, run, scattered out of.
-        arenas: Vec<XdnaBuffer>,
-        /// The kernel's run object over those arenas, built at record; every replay starts it.
-        run: XrtRun,
+        /// The host arenas shared across all dispatches of `kernel` in this recording.
+        arenas: Rc<[XdnaBuffer]>,
         /// Multi-invocation contraction chunk metadata, when one linked chunk artifact runs over slices.
         chunks: Option<AieContractionChunks>,
     },
@@ -377,11 +406,33 @@ enum Op {
     },
 }
 
+/// Recording builder while `begin`..`finish` is open.
+struct OpenRecording {
+    lease: RecordingLease,
+    ops: Vec<Op>,
+    /// Per-`(recording, kernel_id)` shared staging arenas. Because replay is synchronous, every dispatch of
+    /// the same kernel inside one recording reuses one arena set and one cached `XrtRun`.
+    shared_arenas: HashMap<u64, Rc<[XdnaBuffer]>>,
+}
+
+struct RecordingInner {
+    lease: RecordingLease,
+    ops: Box<[Op]>,
+    schedule: ScheduleIndex,
+}
+
 /// A closed recording: the steps one replay runs, in order.
-pub struct XdnaRecording(Rc<[Op]>);
+pub struct XdnaRecording(Rc<RecordingInner>);
 
 /// The AMD XDNA2 NPU as an executor [`Device`].
 pub struct XdnaDevice {
+    // Field declaration order is drop order: drop open recordings and resident hardware contexts (with
+    // their run objects) before the quarantined buffers and the underlying `XrtDevice`.
+    open: Option<OpenRecording>,
+    contexts: Rc<RefCell<XdnaContextTable>>,
+    /// Buffers a failed run was using. They stay allocated and charged: the hardware context is not known
+    /// to be idle, so nothing it may still write can be freed under it.
+    quarantine: Vec<XdnaBuffer>,
     device: XrtDevice,
     caps: AieCaps,
     /// Links this device's regions for the engine (see [`RegionLoader`]).
@@ -390,16 +441,14 @@ pub struct XdnaDevice {
     run_timeout: Duration,
     /// The time every run so far spent waiting for its command ([`Device::blocked_time`]).
     blocked: Duration,
-    open: Option<Vec<Op>>,
     poisoned: bool,
-    /// Buffers a failed run was using. They stay allocated and charged: the hardware context is not known
-    /// to be idle, so nothing it may still write can be freed under it.
-    quarantine: Vec<XdnaBuffer>,
+    next_kernel_id: u64,
+    next_recording_id: u64,
     /// Kernel runs started on this device: one per dispatch replayed, however many equations the region
     /// it runs holds.
     #[cfg(any(test, feature = "test-support"))]
     runs: u64,
-    /// Kernels loaded on this device: one hardware context each, and the device holds a bounded number.
+    /// Distinct kernels registered on this device via [`Device::load_kernel`].
     #[cfg(any(test, feature = "test-support"))]
     loads: u64,
 }
@@ -444,15 +493,18 @@ impl XdnaDevice {
             matrix_units: AieTargetId::Xdna2.matrix_units(),
         };
         Ok(Self {
+            open: None,
+            contexts: Rc::new(RefCell::new(ContextTable::new(MAX_RESIDENT_HW_CONTEXTS))),
+            quarantine: Vec::new(),
             device,
             caps,
             loader: Rc::new(AieRegionLoader::new(caps)),
             counters: MemoryCounters::new(),
             run_timeout: config.run_timeout,
             blocked: Duration::ZERO,
-            open: None,
             poisoned: false,
-            quarantine: Vec::new(),
+            next_kernel_id: 0,
+            next_recording_id: 0,
             #[cfg(any(test, feature = "test-support"))]
             runs: 0,
             #[cfg(any(test, feature = "test-support"))]
@@ -465,25 +517,6 @@ impl XdnaDevice {
         self.caps
     }
 
-    /// How many kernels this device has loaded: each is one hardware context, and an XDNA2 holds 16.
-    #[cfg(any(test, feature = "test-support"))]
-    pub const fn kernels_loaded(&self) -> u64 {
-        self.loads
-    }
-
-    /// How many kernel runs this device has started: one per dispatch replayed, whatever the number of
-    /// equations in the region the dispatch runs.
-    #[cfg(any(test, feature = "test-support"))]
-    pub const fn kernel_runs(&self) -> u64 {
-        self.runs
-    }
-
-    /// How many run objects this device has built: one per recorded dispatch, and none at a replay.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn run_objects_built(&self) -> u64 {
-        self.device.runs_built()
-    }
-
     fn healthy(&self) -> Result<(), XdnaError> {
         if self.poisoned {
             Err(XdnaError::Poisoned)
@@ -491,55 +524,97 @@ impl XdnaDevice {
             Ok(())
         }
     }
+}
 
-    fn recording(&mut self) -> Result<&mut Vec<Op>, XdnaError> {
-        self.open.as_mut().ok_or(XdnaError::NotRecording)
+impl Drop for XdnaDevice {
+    fn drop(&mut self) {
+        let table = self.contexts.borrow();
+        tracing::debug!(
+            resident = table.resident_count(),
+            peak_resident = table.peak_resident(),
+            evictions = table.evictions(),
+            "closing XDNA device"
+        );
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl XdnaDevice {
+    /// How many distinct kernels this device has registered via [`Device::load_kernel`].
+    pub const fn kernels_loaded(&self) -> u64 {
+        self.loads
     }
 
-    /// Run one dispatch to completion: gather what the region reads into its arenas, run the stream once
-    /// (or once per chunk for a multi-invocation contraction), scatter what it wrote back to the buffers the
-    /// dispatch named. On failure the device is poisoned and the dispatch's buffers and arenas are quarantined.
-    fn run(
-        &mut self,
-        kernel: &LoadedKernel,
-        run: &XrtRun,
-        buffers: &[XdnaBuffer],
-        arenas: &[XdnaBuffer],
-        chunks: Option<AieContractionChunks>,
-    ) -> Result<(), XdnaError> {
-        let timeout_us = u64::try_from(self.run_timeout.as_micros()).unwrap_or(u64::MAX);
-        #[cfg(any(test, feature = "test-support"))]
-        let runs_counter = &mut self.runs;
-        #[cfg(not(any(test, feature = "test-support")))]
-        let mut ignored_runs = 0u64;
-        #[cfg(not(any(test, feature = "test-support")))]
-        let runs_counter = &mut ignored_runs;
+    /// How many kernel runs this device has started: one per dispatch replayed (or per chunk for a
+    /// multi-invocation contraction), whatever the number of equations in the region the dispatch runs.
+    pub const fn kernel_runs(&self) -> u64 {
+        self.runs
+    }
 
-        let ran = match chunks {
-            None => {
-                *runs_counter += 1;
-                stage_and_run(kernel, run, buffers, arenas, timeout_us, &mut self.blocked)
-            }
-            Some(chunks) => stage_and_run_chunked(
-                ChunkedDispatch {
-                    kernel,
-                    run,
-                    buffers,
-                    arenas,
-                    chunks,
-                },
-                timeout_us,
-                &mut self.blocked,
-                runs_counter,
-            ),
-        };
-        if let Err(error) = &ran {
-            tracing::warn!(kernel = %kernel.key, %error, "XDNA run failed; the device is poisoned");
-            self.poisoned = true;
-            self.quarantine.extend(buffers.iter().cloned());
-            self.quarantine.extend(arenas.iter().cloned());
+    /// How many run objects this device has built: for programs of at most 16 distinct kernels, one per
+    /// `(recording, kernel)` built at record time and none during replay.
+    pub fn run_objects_built(&self) -> u64 {
+        self.device.runs_built()
+    }
+
+    /// How many `xrt::hw_context` handles are currently resident in this device's context table.
+    pub fn resident_hw_contexts(&self) -> usize {
+        self.contexts.borrow().resident_count()
+    }
+
+    /// Peak number of `xrt::hw_context` handles resident simultaneously on this device.
+    pub fn peak_resident_hw_contexts(&self) -> usize {
+        self.contexts.borrow().peak_resident()
+    }
+
+    /// Total hardware-context evictions performed by this device's resident context table.
+    pub fn hw_context_evictions(&self) -> u64 {
+        self.contexts.borrow().evictions()
+    }
+}
+
+/// Per-replay timing and run-counter state threaded through a dispatch execution.
+struct RunState<'a> {
+    timeout_us: u64,
+    blocked: &'a mut Duration,
+    runs: &'a mut u64,
+}
+
+/// Run one dispatch to completion over its resident `run` and shared `arenas`: gather what the region reads
+/// into its arenas, run the stream once (or once per chunk for a multi-invocation contraction), and scatter
+/// what it wrote back to the buffers the dispatch named.
+fn execute_dispatch(
+    kernel: &LoadedKernel,
+    run: &XrtRun,
+    buffers: &[XdnaBuffer],
+    arenas: &[XdnaBuffer],
+    chunks: Option<AieContractionChunks>,
+    state: RunState<'_>,
+) -> Result<(), XdnaError> {
+    match chunks {
+        None => {
+            *state.runs += 1;
+            stage_and_run(
+                kernel,
+                run,
+                buffers,
+                arenas,
+                state.timeout_us,
+                state.blocked,
+            )
         }
-        ran
+        Some(chunks) => stage_and_run_chunked(
+            ChunkedDispatch {
+                kernel,
+                run,
+                buffers,
+                arenas,
+                chunks,
+            },
+            state.timeout_us,
+            state.blocked,
+            state.runs,
+        ),
     }
 }
 
@@ -867,7 +942,16 @@ impl Device for XdnaDevice {
         if self.open.is_some() {
             return Err(XdnaError::AlreadyRecording);
         }
-        self.open = Some(Vec::new());
+        let id = self.next_recording_id;
+        self.next_recording_id += 1;
+        self.open = Some(OpenRecording {
+            lease: RecordingLease {
+                id,
+                contexts: Rc::downgrade(&self.contexts),
+            },
+            ops: Vec::new(),
+            shared_arenas: HashMap::new(),
+        });
         Ok(())
     }
 
@@ -887,27 +971,63 @@ impl Device for XdnaDevice {
             .collect();
         let chunks = invocation.chunks();
         let buffers = check_bindings(&kernel, &args, chunks)?;
-        // The arenas this dispatch runs over: one host buffer each, owned by the recording and freed with it.
-        let arenas = kernel
-            .arenas
-            .iter()
-            .map(|arena| {
-                let elements = usize::try_from(arena.elements).map_err(|_| XdnaError::Size {
-                    elems: arena.elements,
-                    width: arena.element.byte_width(),
-                })?;
-                self.allocate(BufferRole::Staging, arena.element.storage(), elements)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let arena_bos: Vec<_> = arenas.iter().map(|arena| &arena.0.bo).collect();
-        let run = XrtRun::new(Rc::clone(&kernel.xrt), &arena_bos).map_err(xrt("run object"))?;
-        self.recording()?.push(Op::Dispatch {
-            kernel,
-            buffers,
-            arenas,
-            run,
-            chunks,
-        });
+        let recording_id = self.open.as_ref().ok_or(XdnaError::NotRecording)?.lease.id;
+        // Reuse one staging arena set per `(recording, kernel_id)`: replay is synchronous, so repeated
+        // dispatches of the same kernel share both the arenas and their cached `XrtRun`.
+        let arenas = if let Some(existing) = self
+            .open
+            .as_ref()
+            .and_then(|open| open.shared_arenas.get(&kernel.id))
+            .cloned()
+        {
+            existing
+        } else {
+            let allocated: Rc<[XdnaBuffer]> = kernel
+                .arenas
+                .iter()
+                .map(|arena| {
+                    let elements =
+                        usize::try_from(arena.elements).map_err(|_| XdnaError::Size {
+                            elems: arena.elements,
+                            width: arena.element.byte_width(),
+                        })?;
+                    self.allocate(BufferRole::Staging, arena.element.storage(), elements)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .into();
+            self.open
+                .as_mut()
+                .expect("recording checked open above")
+                .shared_arenas
+                .insert(kernel.id, Rc::clone(&allocated));
+            allocated
+        };
+        // Pre-warm the hardware context and `XrtRun` at record time while the resident table has headroom
+        // (so `<= 16`-kernel programs build zero run objects during replay). Kernels past the 16th avoid
+        // record-time thrashing and activate on demand under Belady eviction during replay.
+        {
+            let mut table = self.contexts.borrow_mut();
+            if table.is_resident(kernel.id) || table.resident_count() < table.max_resident() {
+                let slot = table
+                    .ensure_resident(kernel.id, None, || {
+                        self.device.open_context(&kernel.registered)
+                    })
+                    .map_err(xrt("hw_context open"))?;
+                let arena_bos: Vec<_> = arenas.iter().map(|arena| &arena.0.bo).collect();
+                slot.get_or_build_run(recording_id, |active| XrtRun::new(active, &arena_bos))
+                    .map_err(xrt("run object"))?;
+            }
+        }
+        self.open
+            .as_mut()
+            .expect("recording checked open above")
+            .ops
+            .push(Op::Dispatch {
+                kernel,
+                buffers,
+                arenas,
+                chunks,
+            });
         Ok(())
     }
 
@@ -927,29 +1047,116 @@ impl Device for XdnaDevice {
                 dst: dst.bytes(),
             });
         }
-        self.recording()?.push(Op::Copy {
-            src: src.clone(),
-            dst: dst.clone(),
-        });
+        self.open
+            .as_mut()
+            .ok_or(XdnaError::NotRecording)?
+            .ops
+            .push(Op::Copy {
+                src: src.clone(),
+                dst: dst.clone(),
+            });
         Ok(())
     }
 
     fn finish(&mut self) -> Result<XdnaRecording, XdnaError> {
-        let ops = self.open.take().ok_or(XdnaError::NotRecording)?;
-        Ok(XdnaRecording(ops.into()))
+        let open = self.open.take().ok_or(XdnaError::NotRecording)?;
+        let schedule = ScheduleIndex::from_dispatches(
+            open.ops.len(),
+            open.ops.iter().enumerate().filter_map(|(op_idx, op)| {
+                if let Op::Dispatch { kernel, .. } = op {
+                    Some((op_idx, kernel.id))
+                } else {
+                    None
+                }
+            }),
+        );
+        Ok(XdnaRecording(Rc::new(RecordingInner {
+            lease: open.lease,
+            ops: open.ops.into_boxed_slice(),
+            schedule,
+        })))
     }
 
     fn replay(&mut self, recording: &XdnaRecording) -> Result<(), XdnaError> {
         self.healthy()?;
-        for op in recording.0.iter() {
+        let timeout_us = u64::try_from(self.run_timeout.as_micros()).unwrap_or(u64::MAX);
+        let recording_id = recording.0.lease.id;
+        for (op_idx, op) in recording.0.ops.iter().enumerate() {
             match op {
                 Op::Dispatch {
                     kernel,
                     buffers,
                     arenas,
-                    run,
                     chunks,
-                } => self.run(kernel, run, buffers, arenas, *chunks)?,
+                } => {
+                    let mut table = self.contexts.borrow_mut();
+                    let slot = match table.ensure_resident(
+                        kernel.id,
+                        Some((&recording.0.schedule, op_idx)),
+                        || self.device.open_context(&kernel.registered),
+                    ) {
+                        Ok(slot) => slot,
+                        Err(source) => {
+                            let error = xrt("hw_context open")(source);
+                            tracing::warn!(
+                                kernel = %kernel.key,
+                                %error,
+                                "XDNA hardware context open failed mid-replay; the device is poisoned"
+                            );
+                            self.poisoned = true;
+                            table.poisoned = true;
+                            return Err(error);
+                        }
+                    };
+                    let run = match slot.get_or_build_run(recording_id, |active| {
+                        let arena_bos: Vec<_> = arenas.iter().map(|arena| &arena.0.bo).collect();
+                        XrtRun::new(active, &arena_bos)
+                    }) {
+                        Ok(run) => run,
+                        Err(source) => {
+                            let error = xrt("run object")(source);
+                            tracing::warn!(
+                                kernel = %kernel.key,
+                                %error,
+                                "XDNA run object build failed mid-replay; the device is poisoned"
+                            );
+                            self.poisoned = true;
+                            table.poisoned = true;
+                            return Err(error);
+                        }
+                    };
+                    #[cfg(any(test, feature = "test-support"))]
+                    let runs_counter = &mut self.runs;
+                    #[cfg(not(any(test, feature = "test-support")))]
+                    let mut ignored_runs = 0u64;
+                    #[cfg(not(any(test, feature = "test-support")))]
+                    let runs_counter = &mut ignored_runs;
+
+                    if let Err(error) = execute_dispatch(
+                        kernel,
+                        run,
+                        buffers,
+                        arenas,
+                        *chunks,
+                        RunState {
+                            timeout_us,
+                            blocked: &mut self.blocked,
+                            runs: runs_counter,
+                        },
+                    ) {
+                        tracing::warn!(
+                            kernel = %kernel.key,
+                            %error,
+                            "XDNA run failed; the device is poisoned"
+                        );
+                        slot.wedged = true;
+                        self.poisoned = true;
+                        table.poisoned = true;
+                        self.quarantine.extend(buffers.iter().cloned());
+                        self.quarantine.extend(arenas.iter().cloned());
+                        return Err(error);
+                    }
+                }
                 Op::Copy { src, dst } => {
                     // A failed sync leaves `dst` half updated or the source not visible, which no later
                     // step can tell from a good state: the device is poisoned and keeps both buffers.
@@ -965,6 +1172,7 @@ impl Device for XdnaDevice {
                     if let Err(error) = copied {
                         tracing::warn!(%error, "XDNA copy failed; the device is poisoned");
                         self.poisoned = true;
+                        self.contexts.borrow_mut().poisoned = true;
                         self.quarantine.extend([src.clone(), dst.clone()]);
                         return Err(error);
                     }
@@ -1068,11 +1276,11 @@ impl XdnaDevice {
                 key: key.to_owned(),
             });
         }
-        let loaded = self
+        let registered = self
             .device
-            .load_kernel(artifact.xclbin(), entry, artifact.instructions())
+            .register_kernel(artifact.xclbin(), entry, artifact.instructions())
             .map_err(xrt("kernel load"))?;
-        let declared = loaded.arg_count();
+        let declared = registered.arg_count();
         if declared != LEADING_ARGS + HOST_BINDINGS {
             return Err(XdnaError::KernelInterface {
                 key: key.to_owned(),
@@ -1081,19 +1289,24 @@ impl XdnaDevice {
         }
         let instruction_words = u32::try_from(artifact.instructions().len() / 4)
             .expect("the engine bounds the instruction stream to u32 words before it loads");
+        let id = self.next_kernel_id;
+        self.next_kernel_id += 1;
         #[cfg(any(test, feature = "test-support"))]
         {
             self.loads += 1;
         }
         tracing::debug!(
             key,
+            id,
             instruction_words,
             bindings = bindings.len(),
-            "loaded an AIE kernel"
+            "registered an AIE kernel"
         );
         Ok(XdnaKernel(Rc::new(LoadedKernel {
+            id,
             key: key.to_owned(),
-            xrt: Rc::new(loaded),
+            registered,
+            contexts: Rc::downgrade(&self.contexts),
             artifact_target: artifact.target(),
             instruction_words,
             bindings: bindings

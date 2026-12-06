@@ -271,6 +271,10 @@ impl Device for FakeDevice {
         self.world.free_memory.get()
     }
 
+    fn host_free_memory_bytes(&self) -> Option<u64> {
+        Some(1 << 40)
+    }
+
     fn allocate(
         &mut self,
         role: BufferRole,

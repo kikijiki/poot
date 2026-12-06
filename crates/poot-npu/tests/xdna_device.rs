@@ -789,6 +789,88 @@ fn an_artifact_whose_last_binding_is_read_only_is_refused_at_load() {
     assert!(device.memory().is_empty(), "nothing was allocated");
 }
 
+/// POOT-1738: upfront xclbin validation happens at `load_kernel` with zero open hardware contexts, never
+/// deferred to replay. Corrupt xclbin bytes and a valid xclbin missing the requested kernel name are both
+/// refused at `load_kernel`, leaving the device healthy with zero resident contexts.
+///
+/// Mutation: omit the `if (!k)` check in `poot_xrt_kernel_register`; loading `"MISSING_KERNEL"` crashes or
+/// returns an unvalidated kernel instead of `"kernel not found in xclbin"`.
+#[test]
+fn a_corrupt_xclbin_is_refused_at_load() {
+    use poot_codegen::KernelCode;
+    use poot_npu::XdnaError;
+    use poot_npu_artifacts::{AieBinding, AieLinkedArtifact, AieShapeAbi};
+    use poot_target::{AieTargetId, ArgAccess, BufferStorage};
+
+    let Some((_lock, mut device)) = device(XdnaConfig::default()) else {
+        return;
+    };
+    let binding = |i, access| AieBinding::new(i, BufferStorage::f32(), access, &[4], 4).unwrap();
+    let abi = AieShapeAbi::new(vec![
+        binding(0, ArgAccess::Read),
+        binding(1, ArgAccess::Write),
+    ])
+    .unwrap();
+    let corrupt = AieLinkedArtifact::new(
+        b"xclbin2\0corrupt_payload".to_vec(),
+        b"IIII".to_vec(),
+        "MLIR_AIE",
+        abi,
+        AieTargetId::Xdna2,
+        "synthetic toolchain",
+        0,
+    )
+    .unwrap();
+    let err = device
+        .load_kernel("corrupt", poot_npu::aie_kernel_handle(corrupt))
+        .err()
+        .expect("corrupt xclbin refused at load");
+    assert!(
+        matches!(
+            &err,
+            XdnaError::Xrt {
+                operation: "kernel load",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(device.kernels_loaded(), 0);
+    assert_eq!(device.resident_hw_contexts(), 0);
+
+    // Valid xclbin with a missing kernel entry name: refused upfront by `if (!k)` before opening a context.
+    let valid = linked_add(6);
+    let KernelCode::Aie(artifact) = valid.kernel.code() else {
+        panic!("expected AIE artifact");
+    };
+    let missing_name = AieLinkedArtifact::new(
+        artifact.xclbin().to_vec(),
+        artifact.instructions().to_vec(),
+        "MISSING_KERNEL",
+        artifact.abi().clone(),
+        artifact.target(),
+        artifact.toolchain(),
+        0,
+    )
+    .unwrap();
+    let err = device
+        .load_kernel("missing_name", poot_npu::aie_kernel_handle(missing_name))
+        .err()
+        .expect("missing kernel name refused at load");
+    assert!(
+        matches!(
+            &err,
+            XdnaError::Xrt { operation: "kernel load", source }
+                if source.to_string().contains("kernel not found in xclbin")
+        ),
+        "{err:?}"
+    );
+    assert_eq!(device.kernels_loaded(), 0);
+    assert_eq!(device.resident_hw_contexts(), 0);
+    // The device stays healthy after both load refusals.
+    device.synchronize().expect("device remains healthy");
+}
+
 /// Failure lifetime: a run that does not complete within the device's deadline is a typed `Xrt` error, the
 /// device is poisoned (every later call is `Poisoned`, none touches XRT), and the buffers the run named stay
 /// allocated and charged: nothing the hardware may still write is freed under it.

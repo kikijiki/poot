@@ -51,6 +51,8 @@ impl Running {
                         loaded_kernels: None,
                         free_bytes: Some(u64::MAX / 2),
                         capacity_bytes: None,
+                        host_free: None,
+                        unified_host_floor: false,
                         answers_picks: true,
                     }),
                     add_entries: Arc::default(),

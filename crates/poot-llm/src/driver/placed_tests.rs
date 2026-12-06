@@ -873,6 +873,10 @@ impl<const SIDE: u8> Device for Interp<SIDE> {
         Some(self.free_bytes)
     }
 
+    fn host_free_memory_bytes(&self) -> Option<u64> {
+        Some(1 << 40)
+    }
+
     fn allocate(
         &mut self,
         role: BufferRole,
@@ -3835,8 +3839,8 @@ fn a_tensor_candidate_planning_cannot_hold_is_passed_over() {
 }
 
 /// POOT-1281: over a split with a discrete GPU, the host's memory is held to what the devices in it put there and
-/// the staging, never to what the discrete one holds in memory of its own: a host that can give exactly that much
-/// admits the planned split.
+/// the staging (above its 8 GiB reserve), never to what the discrete one holds in memory of its own: a host that
+/// can give exactly that much admits the planned split.
 ///
 /// Mutation: observe every device as in the host's memory (`Observation::of` drops the domain filter); the discrete
 /// device's bytes are held to the host and the split is refused.
@@ -3860,7 +3864,7 @@ fn a_discrete_devices_own_bytes_are_not_held_to_the_hosts_memory() {
     assert!(bytes(DeviceId(1)) > 0, "the discrete device holds bytes");
     let mut observed = Observation::of(&coordinator);
     let host = observed.host.as_mut().expect("a coordinator");
-    host.free_bytes = Some(bytes(DeviceId(0)) + planned.footprint.host_staging());
+    host.free_bytes = Some((8 << 30) + bytes(DeviceId(0)) + planned.footprint.host_staging());
     assert_eq!(
         Budget::observed(&observed, 0).admit(&planned.footprint, &Ledger::default()),
         Ok(())

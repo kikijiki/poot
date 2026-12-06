@@ -29,11 +29,12 @@ pub(crate) const OPENAPI_SNAPSHOT_SHA256: &str =
 pub(crate) const OPENAPI_SNAPSHOT_JSON: &str =
     include_str!("../../tests/fixtures/runpod-v2-openapi.json");
 
-/// The eight RunPod REST v2 operations the orchestrator uses (design 9.3).
+/// The nine RunPod REST v2 operations the orchestrator uses (design 9.3 + stage 0c logs).
 pub(crate) const USED_OPERATIONS: &[(&str, &str)] = &[
     ("post", "/v2/pods"),
     ("get", "/v2/pods"),
     ("get", "/v2/pods/{id}"),
+    ("get", "/v2/pods/{id}/logs"),
     ("delete", "/v2/pods/{id}"),
     ("get", "/v2/catalog/gpus"),
     ("get", "/v2/billing/balance"),

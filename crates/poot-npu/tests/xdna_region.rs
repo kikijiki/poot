@@ -754,3 +754,95 @@ fn a_reordered_chain_is_its_own_artifact_and_computes_its_own_function() {
     assert_eq!(run(&mut device, &chain(Add, Sub)), a_plus_b_minus_c);
     assert_eq!(run(&mut device, &chain(Sub, Add)), a_minus_b_plus_c);
 }
+
+/// POOT-1738 SC-001: a synthetic AIE program with >= 20 distinct linked region artifacts loads, records,
+/// and replays twice on `/dev/accel/accel0` within XDNA2's 16-context hardware ceiling, matching the CPU
+/// oracle bit for bit across all 20 distinct-shape equations and carried states.
+///
+/// Each equation `next_i = s_i <add/sub> x_i` has shape `[4096 + 64 * i]` (exceeding the 64,512-byte tile
+/// memory so packaging isolates every equation into its own `TiledNotAlone` region), and two 10-way concats
+/// plus a 2-way concat publish every element of all 20 equations in the step output (23 distinct artifacts).
+///
+/// Mutation: disable eviction in `ContextTable::evict_one` (return `false`) and set
+/// `MAX_RESIDENT_HW_CONTEXTS = 64` so every loaded kernel pins an open `xrt::hw_context`; the 17th
+/// distinct kernel fails with `DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed (err=-22)`.
+#[test]
+fn more_than_sixteen_distinct_region_artifacts_replay_within_the_context_budget() {
+    const ARTIFACTS: usize = 20;
+    const STEPS: usize = 3;
+    let Some(mut npu) = npu() else { return };
+
+    let b = Builder::for_tests();
+    let mut carried = Vec::with_capacity(ARTIFACTS);
+    let mut outputs = Vec::with_capacity(ARTIFACTS);
+    let mut slots = Vec::with_capacity(ARTIFACTS);
+    for i in 0..ARTIFACTS {
+        let elems = 4096 + 64 * i;
+        let ty = || TensorType::f32(vec![elems]);
+        let state = b
+            .state_input(&format!("s{i}"), ty(), StateRole::Recurrent)
+            .unwrap();
+        let x = b
+            .slot_named(Slot::Activation, &format!("x{i}"), ty())
+            .unwrap();
+        slots.push((format!("x{i}"), vec![elems]));
+        let op = if i % 2 == 0 {
+            ElementwiseBinOp::Add
+        } else {
+            ElementwiseBinOp::Sub
+        };
+        let next = b.binary(op, state, x).unwrap();
+        outputs.push(next);
+        carried.push((state, next));
+    }
+    let first_half = b.concat(0, &outputs[..10]).unwrap();
+    let second_half = b.concat(0, &outputs[10..]).unwrap();
+    let combined = b.concat(0, &[first_half, second_half]).unwrap();
+    let graph = b
+        .finish(Outputs::new(combined).with_state(&carried))
+        .unwrap();
+    let steps = (0..STEPS)
+        .map(|step| {
+            slots
+                .iter()
+                .enumerate()
+                .flat_map(|(i, (name, shape))| {
+                    x_step(name, shape, move |element| slot_value(i, step, element))
+                })
+                .collect()
+        })
+        .collect();
+    let fixture = Fixture {
+        name: "twenty_plus_distinct_artifacts",
+        graph,
+        store: WeightStore::builder().build(),
+        steps,
+    };
+
+    run_against_oracle(&mut npu.engine, &fixture);
+    let loaded = npu.engine.device().kernels_loaded();
+    let peak = npu.engine.device().peak_resident_hw_contexts();
+    let resident = npu.engine.device().resident_hw_contexts();
+    let evictions = npu.engine.device().hw_context_evictions();
+    println!(
+        "SC-001 receipt: kernels_loaded={loaded}, peak_resident={peak}, resident={resident}, \
+         evictions={evictions}, kernel_runs={}",
+        npu.engine.device().kernel_runs()
+    );
+    assert!(
+        loaded >= 20,
+        "expected >= 20 distinct linked region artifacts, got {loaded}"
+    );
+    assert!(
+        peak <= 16,
+        "peak resident hardware contexts {peak} exceeded XDNA2's 16-context limit"
+    );
+    assert!(
+        resident <= 16,
+        "resident hardware contexts {resident} exceeded XDNA2's 16-context limit"
+    );
+    assert!(
+        evictions >= 4,
+        "expected hardware-context evictions across {STEPS} steps of {loaded} artifacts, got {evictions}"
+    );
+}

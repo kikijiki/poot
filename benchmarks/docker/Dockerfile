@@ -25,11 +25,14 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --pr
 
 # llama.cpp (CUDA, sm_80 + sm_86: A100 and the 3090). ggml-cuda links the driver stub, so libggml-cuda.so gets NEEDED=libcuda.so.1,
 # but the toolkit's stubs/ dir only has libcuda.so. Symlink it to the .1 soname so the link resolves; at
-# runtime the pod injects the real driver.
+# runtime the pod injects the real driver. LLAMA_USE_PREBUILT_UI=OFF skips fetching prebuilt web UI assets
+# from HF Bucket (the harness only uses llama-bench / llama-server HTTP API, and upstream bucket layout
+# drifts independently of the pinned v0.4.1 tag).
 RUN ln -sf libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
 RUN git clone --depth 1 --branch v0.4.1 https://github.com/ggml-org/llama.cpp.git /opt/llama.cpp \
     && cd /opt/llama.cpp \
     && cmake -B build -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DCMAKE_BUILD_TYPE=Release \
+       -DLLAMA_USE_PREBUILT_UI=OFF \
        -DCMAKE_CUDA_ARCHITECTURES="80;86" \
        -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
     && cmake --build build -j"$(nproc)" --target llama-bench llama-server llama-cli
@@ -93,15 +96,28 @@ ENV CUDA_HOME=/usr/local/cuda-13.0 \
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 RUN /root/.local/bin/uv tool install huggingface_hub
 
-# Start script: inject the create-pod PUBLIC_KEY env into authorized_keys, then run sshd in the foreground.
+# Pinned runpodctl v3.1.1: fallback for poot-deadman if RunPod's REST v2 DELETE refuses the pod-injected key.
+RUN curl -fsSL -o /usr/local/bin/runpodctl \
+      https://github.com/runpod/runpodctl/releases/download/v3.1.1/runpodctl-linux-amd64 \
+    && echo "ae0a2e5ff723c8fceb609e7120dfcaa4d681bf3015adc74141812a21f2bb9486  /usr/local/bin/runpodctl" | sha256sum -c - \
+    && chmod +x /usr/local/bin/runpodctl
+
+# Pod-side dead-man watcher (POOT-ADR-0121 section 4.5).
+COPY docker/poot-deadman /usr/local/bin/poot-deadman
+RUN chmod +x /usr/local/bin/poot-deadman
+
+# Start script: prepare /run/poot, inject PUBLIC_KEY into authorized_keys, start poot-deadman
+# inheriting PID 1 stdout/stderr (readable via GET /v2/pods/{id}/logs), then exec sshd.
 RUN printf '%s\n' \
       '#!/bin/bash' \
       'set -e' \
+      'mkdir -p /run/poot && chmod 755 /run/poot' \
       'if [ -n "$PUBLIC_KEY" ]; then' \
       '  echo "$PUBLIC_KEY" > /root/.ssh/authorized_keys' \
       '  chmod 600 /root/.ssh/authorized_keys' \
       'fi' \
       'ssh-keygen -A' \
+      '/usr/local/bin/poot-deadman &' \
       'exec /usr/sbin/sshd -D -e' \
     > /start.sh && chmod +x /start.sh
 
@@ -153,6 +169,8 @@ ENV POOT_BENCH_CANDLE_BIN=/opt/benchmarks/runners/candle/target/release/bench-ca
 
 # Smoke check: the CUDA 13 toolkit runs and the baked llama.cpp / candle binaries still resolve their libraries.
 RUN /opt/benchmarks/setup/image-smoke.sh
+
+LABEL org.opencontainers.image.source="https://github.com/kikijiki/poot"
 
 # The nvidia base ENTRYPOINT execs CMD.
 CMD ["/start.sh"]

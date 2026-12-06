@@ -62,6 +62,8 @@ pub(super) fn smoke_image(image: &str) -> Result<()> {
         r#"command -v vulkaninfo >/dev/null; "#,
         r#"help_rc=0; vulkaninfo --help >/tmp/vulkaninfo-help 2>&1 || help_rc=$?; "#,
         r#"test "$help_rc" -eq 0 -o "$help_rc" -eq 1; grep -q "USAGE" /tmp/vulkaninfo-help; "#,
+        r#"test -x /usr/local/bin/poot-deadman; bash -n /usr/local/bin/poot-deadman; "#,
+        r#"/usr/local/bin/runpodctl --version | grep -q "3.1.1"; "#,
         r#"/opt/tf-venv/bin/python -c "import transformers, torch; print(\"tf\", transformers.__version__)"; "#,
         "ls /opt/vllm-venv/bin/python ",
         "/opt/llama.cpp/build/bin/llama-bench ",

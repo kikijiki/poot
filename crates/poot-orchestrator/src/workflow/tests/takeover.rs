@@ -499,6 +499,7 @@ fn the_pods_own_timer_never_fires_after_its_limit() {
     let remote = LocalPod::new(0);
     let logpath = unique_temp_dir("log").join("exec-1.log");
 
+    let before = now_secs();
     exec_on_pod(
         &account.db,
         &guard,
@@ -510,16 +511,17 @@ fn the_pods_own_timer_never_fires_after_its_limit() {
     )
     .result
     .unwrap();
+    let after = now_secs();
 
     let armed = remote.commands()[0].clone();
-    let secs: u64 = armed
-        .split("sleep ")
-        .nth(1)
-        .and_then(|rest| rest.split(';').next())
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert!((890..=900).contains(&secs), "{secs}");
+    let written = parse_written_deadline(&armed)
+        .unwrap_or_else(|| panic!("expected /run/poot/deadline write, got {armed}"));
+    assert!(
+        (before + 890..=after + 900).contains(&written),
+        "written={written}, expected in [{}, {}] ({armed})",
+        before + 890,
+        after + 900
+    );
 }
 
 /// A pod this ledger holds no live create of has no limit a claim could keep it to, so none is admitted.

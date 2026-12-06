@@ -2,26 +2,29 @@
 //!
 //! The engine is one engine over every backend and knows no vendor. For a region program it asks the device's
 //! loader for the region's kernel and launch: the AMD loader links the region's tile bodies against the
-//! recipe the plans derive (Peano and IRON, through [`compile_aie`], behind the kernel cache) and checks the
-//! linked artifact against the part's limits; the Intel loader serializes the planner's region to OpenVINO IR
-//! and builds the artifact the vendor graph compiler takes. Both refuse with a typed cause and load nothing.
+//! recipe the plans derive (Peano and IRON, through [`compile_aie_with_tools`], behind the kernel cache) and
+//! checks the linked artifact against the part's limits; the Intel loader serializes the planner's region to
+//! OpenVINO IR and builds the artifact the vendor graph compiler takes. Both refuse with a typed cause and load
+//! nothing.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::num::{NonZeroU32, NonZeroU64};
 
 use crate::{VpuElem, VpuEmitError, emit_vpu};
 use crate::{aie_kernel_handle, vpu_kernel_handle};
-use poot_codegen::{CodegenTarget, KernelCache, Toolchain};
+use poot_codegen::{ArtifactTooLarge, CodegenTarget, KernelCache, Toolchain};
 use poot_executor::{CompiledRegion, LaunchKind, RegionLoadError, RegionLoader};
 use poot_graph_plan::{
     AieAbiRefusal, NpuHandle, NpuRegionRefusal, NpuTarget, Program, Region, Target,
 };
 use poot_npu_artifacts::{
-    AieInvocation, AieLimitRefusal, VpuArtifactError, VpuBinding, VpuGraphArtifact, VpuInvocation,
-    VpuLayer,
+    AieInvocation, AieLimitRefusal, AieLinkedArtifact, VpuArtifactError, VpuBinding,
+    VpuGraphArtifact, VpuInvocation, VpuLayer,
 };
 use poot_target::{AieCaps, AieTargetId, BufferStorage, VpuTargetId};
 
-use crate::aie_compile::{AieCompileError, compile_aie};
+use crate::aie_compile::{AieCompileError, AieTools, compile_aie_with_tools, resolve_aie_tools};
 use crate::lowering::npu_lowering;
 use crate::vpu_lowering::plan_vpu_region;
 use crate::xdna_lowering::{region_chunks, region_link, validate_linked_artifact};
@@ -66,6 +69,16 @@ pub enum VpuLoadError {
     Artifact(#[from] VpuArtifactError),
 }
 
+/// One validated region artifact cached inside an [`AieRegionLoader`].
+#[derive(Clone, Debug)]
+struct CachedRegion {
+    artifact: AieLinkedArtifact,
+    words: NonZeroU32,
+    /// Encoded bundle byte length checked by `KernelCache::load_or_build`, re-checked against
+    /// `max_artifact_bytes` on every cache hit.
+    bundle_bytes: u64,
+}
+
 /// Links an AMD XDNA device's regions: the toolchain, the kernel cache and the limits of the part.
 #[derive(Debug)]
 pub struct AieRegionLoader {
@@ -73,6 +86,12 @@ pub struct AieRegionLoader {
     caps: AieCaps,
     toolchain: Toolchain,
     cache: KernelCache,
+    /// Verified tools for this loader's toolchain, memoized per target inside this loader instance so
+    /// multi-region loads do not re-spawn the IRON driver per region.
+    resolved_tools: RefCell<HashMap<AieTargetId, AieTools>>,
+    /// Already-compiled and validated regions in this loader, keyed by `(recipe, tile bodies)` identity, so
+    /// repeated layers skip redundant cache decoding.
+    compiled: RefCell<HashMap<String, CachedRegion>>,
 }
 
 impl AieRegionLoader {
@@ -93,7 +112,20 @@ impl AieRegionLoader {
             caps,
             toolchain,
             cache,
+            resolved_tools: RefCell::new(HashMap::new()),
+            compiled: RefCell::new(HashMap::new()),
         }
+    }
+
+    fn resolve_tools(&self, target: AieTargetId) -> Result<AieTools, AieCompileError> {
+        if let Some(tools) = self.resolved_tools.borrow().get(&target).cloned() {
+            return Ok(tools);
+        }
+        let tools = resolve_aie_tools(&self.toolchain, target)?;
+        self.resolved_tools
+            .borrow_mut()
+            .insert(target, tools.clone());
+        Ok(tools)
     }
 
     /// The region's link recipe and tile bodies are read from the program's own plans (`compile` already
@@ -121,28 +153,51 @@ impl AieRegionLoader {
             }
             text
         };
-        let compiled = compile_aie(
-            &programs,
-            &recipe,
-            &self.toolchain,
-            &self.cache,
-            max_artifact_bytes,
-        )?;
-        validate_linked_artifact(&compiled.artifact, &self.caps)?;
-        let stream_bytes = compiled.artifact.instructions().len();
-        let words = u32::try_from(stream_bytes / 4)
-            .ok()
-            .and_then(NonZeroU32::new)
-            .ok_or(AieLoadError::InstructionStream {
-                bytes: stream_bytes,
-            })?;
+        let (artifact, words) = if let Some(cached) = self.compiled.borrow().get(&identity).cloned()
+        {
+            if cached.bundle_bytes > max_artifact_bytes.get() {
+                return Err(AieCompileError::TooLarge(ArtifactTooLarge {
+                    bytes: cached.bundle_bytes,
+                    limit: max_artifact_bytes.get(),
+                })
+                .into());
+            }
+            (cached.artifact, cached.words)
+        } else {
+            let tools = self.resolve_tools(recipe.target())?;
+            let (compiled, bundle_bytes) = compile_aie_with_tools(
+                &programs,
+                &recipe,
+                &self.toolchain,
+                &tools,
+                &self.cache,
+                max_artifact_bytes,
+            )?;
+            validate_linked_artifact(&compiled.artifact, &self.caps)?;
+            let stream_bytes = compiled.artifact.instructions().len();
+            let words = u32::try_from(stream_bytes / 4)
+                .ok()
+                .and_then(NonZeroU32::new)
+                .ok_or(AieLoadError::InstructionStream {
+                    bytes: stream_bytes,
+                })?;
+            self.compiled.borrow_mut().insert(
+                identity.clone(),
+                CachedRegion {
+                    artifact: compiled.artifact.clone(),
+                    words,
+                    bundle_bytes,
+                },
+            );
+            (compiled.artifact, words)
+        };
         let mut invocation = AieInvocation::new(self.target, words);
         if let Some(chunks) = region_chunks(program, region) {
             invocation = invocation.with_chunks(chunks);
         }
         Ok(CompiledRegion {
             identity,
-            kernel: aie_kernel_handle(compiled.artifact),
+            kernel: aie_kernel_handle(artifact),
             launch: LaunchKind::Aie(invocation),
         })
     }

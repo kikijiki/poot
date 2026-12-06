@@ -257,6 +257,7 @@ fn streaming_rejects_bad_guided_with_400_before_headers() {
         requests_cancelled: AtomicU64::new(0),
         requests_errored: AtomicU64::new(0),
         inflight: AtomicU64::new(0),
+        waiting: WaitingJobs::default(),
         ttft: Histogram::new(),
         itl: Histogram::new(),
         e2e: Histogram::new(),

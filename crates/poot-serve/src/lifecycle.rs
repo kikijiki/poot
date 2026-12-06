@@ -442,7 +442,8 @@ pub(crate) fn submit(
         } = request;
         let (guard, cancel) = JobGuard::new();
         let started = Instant::now();
-        // A choice whose send fails returns here, and the guards of the choices already queued cancel them.
+        // A choice whose send fails returns here, and the guards of the choices already queued cancel them;
+        // dropping the unsent `Job` drops its `QueueTicket` immediately.
         tx.send(EngineMsg::Generate(Box::new(Job {
             prompt,
             max_new,
@@ -455,6 +456,7 @@ pub(crate) fn submit(
             start_by: started + max_queue_wait,
             lora_adapter,
             cancel,
+            queued: Some(metrics.enter_queue()),
         })))
         .map_err(|_| GenerationError::EngineUnavailable)?;
         choices.push(ChoiceInFlight {
@@ -496,7 +498,8 @@ pub(crate) fn submit(
 }
 
 /// Submit an encode job over token `rows` and block until the engine thread answers. A finished
-/// request is recorded in the request metrics here, with the tokens it encoded.
+/// request is recorded in the request metrics here, with the tokens it encoded. Encode jobs never
+/// acquire a decode slot, so they do not enter `metrics.waiting` (`poot_queue_depth`).
 pub(crate) fn submit_encode(
     tx: &Sender<EngineMsg>,
     metrics: &Metrics,

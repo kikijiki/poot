@@ -865,32 +865,32 @@ pub struct AieCompiled {
     pub identity: AieIdentity,
 }
 
-/// The whole pipeline: resolve the tools, then serve the artifact for `(programs, recipe)` from `cache`
-/// or build it (core objects, recipe, IRON link), publishing the validated bundle as one entry. `programs` are
-/// one per tile of `recipe`, in tile order. Tool resolution comes first, so a missing or unsupported
-/// toolchain fails before any scratch exists or any entry is written.
-pub fn compile_aie(
+/// Serve the artifact for `(programs, recipe)` from `cache` or build it using already-verified `tools`,
+/// returning both the compiled artifact and its encoded bundle length in bytes (`built.bytes.len() as u64`,
+/// matching what `KernelCache::load_or_build` checks against `max_artifact_bytes`).
+pub(crate) fn compile_aie_with_tools(
     programs: &[AieTileProgram<'_>],
     recipe: &AieLinkRecipe,
     toolchain: &Toolchain,
+    tools: &AieTools,
     cache: &KernelCache,
     max_artifact_bytes: NonZeroU64,
-) -> Result<AieCompiled, AieCompileError> {
+) -> Result<(AieCompiled, u64), AieCompileError> {
     let (abi, target) = (recipe.abi(), recipe.target());
-    let tools = resolve_aie_tools(toolchain, target)?;
     check_programs(programs, recipe)?;
-    let identity = AieIdentity::new(programs, recipe, &tools)?;
+    let identity = AieIdentity::new(programs, recipe, tools)?;
     let key = identity.cache_key();
     let built = cache.load_or_build(&key, max_artifact_bytes, || {
         let scratch = WorkDir::new()?;
         let plan = build_object_plan(programs, recipe, toolchain, scratch.path())?;
         Ok::<_, AieCompileError>(encode_bundle(&link_object(
             &plan,
-            &tools,
+            tools,
             target,
             scratch.path(),
         )?))
     })?;
+    let bundle_bytes = built.bytes.len() as u64;
     let artifact = decode_bundle(&built.bytes, target)?;
     // The identity is a 64-bit digest pair: an entry that does not describe this request (a stale file or a
     // collision) is refused here, whether it was just built or served.
@@ -900,11 +900,38 @@ pub fn compile_aie(
     if artifact.toolchain() != tools.canonical() {
         return Err(AieCompileError::StaleEntry { what: "toolchain" });
     }
-    Ok(AieCompiled {
-        artifact,
-        built: built.built,
-        identity,
-    })
+    Ok((
+        AieCompiled {
+            artifact,
+            built: built.built,
+            identity,
+        },
+        bundle_bytes,
+    ))
+}
+
+/// The whole pipeline: resolve the tools, then serve the artifact for `(programs, recipe)` from `cache`
+/// or build it (core objects, recipe, IRON link), publishing the validated bundle as one entry. `programs` are
+/// one per tile of `recipe`, in tile order. Tool resolution comes first, so a missing or unsupported
+/// toolchain fails before any scratch exists or any entry is written.
+#[cfg(any(test, feature = "test-support"))]
+pub fn compile_aie(
+    programs: &[AieTileProgram<'_>],
+    recipe: &AieLinkRecipe,
+    toolchain: &Toolchain,
+    cache: &KernelCache,
+    max_artifact_bytes: NonZeroU64,
+) -> Result<AieCompiled, AieCompileError> {
+    let tools = resolve_aie_tools(toolchain, recipe.target())?;
+    let (compiled, _bundle_bytes) = compile_aie_with_tools(
+        programs,
+        recipe,
+        toolchain,
+        &tools,
+        cache,
+        max_artifact_bytes,
+    )?;
+    Ok(compiled)
 }
 
 #[cfg(test)]

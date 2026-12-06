@@ -12,7 +12,7 @@ compiles llama.cpp and the candle runner, and only the artifacts ship into a sli
 the orchestrator needs.
 
 - **In:** the five engines (vLLM 0.22.1, transformers 5.0.0, candle 0.10.2 + CUDA, llama.cpp
-  v0.4.1 + CUDA), built for the A100 (sm_80) and the 3090 (sm_86): llama.cpp for both, candle as compute_80 PTX that the driver JITs for either, the torch wheels multi-arch (cu130 adds Blackwell sm_120); the harness venv, `hf` + `uv` + `tmux` + sshd, the Vulkan loader/diagnostic tools needed by
+  v0.4.1 + CUDA), built for the A100 (sm_80) and the 3090 (sm_86): llama.cpp for both, candle as compute_80 PTX that the driver JITs for either, the torch wheels multi-arch (cu130 adds Blackwell sm_120); the harness venv, `hf` + `uv` + `tmux` + sshd, the pod-side dead-man watcher (`/usr/local/bin/poot-deadman`, launched from `/start.sh` before `sshd`) and pinned `runpodctl` v3.1.1 (`/usr/local/bin/runpodctl`), the Vulkan loader/diagnostic tools needed by
   NVIDIA wgpu (`libvulkan1`, `vulkan-tools`), and the benchmark suite source. The torch venvs pin an explicit
   `--torch-backend` (cu130 for both vLLM and transformers) so they are CUDA builds, not the CPU wheel uv
   picks on the GPU-less build host.

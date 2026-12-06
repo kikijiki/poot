@@ -14,14 +14,15 @@ use crate::hardware::{Hardware, PROBE_COMMAND};
 use crate::ssh::{self, DeadlineError, Remote, SSH_UNREACHABLE};
 
 /// Where the pod-side dead-man watcher reads its updated deadline (design 4.5).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
-    )
-)]
 pub(crate) const POD_DEADLINE_PATH: &str = "/run/poot/deadline";
+
+/// Atomic shell command that updates [`POD_DEADLINE_PATH`] to `deadline_unix` (unix seconds).
+pub(crate) fn write_deadline_command(deadline_unix: Timestamp) -> String {
+    format!(
+        "mkdir -p /run/poot && printf '%s\\n' '{}' > {POD_DEADLINE_PATH}.tmp && mv -f {POD_DEADLINE_PATH}.tmp {POD_DEADLINE_PATH}",
+        deadline_unix.as_secs()
+    )
+}
 
 /// Where content-addressed uploaded artifacts live on a pool pod (design 2).
 #[cfg_attr(
@@ -277,10 +278,7 @@ pub(crate) fn render_op_command(op: &PodOp<'_>) -> RenderedOp {
             "curl -fsS --max-time 15 -o /dev/null -w '%{{speed_download}}\\n' {}",
             shell_quote(UPLINK_PROBE_URL)
         )),
-        PodOp::WriteDeadline(ts) => RenderedOp::Ssh(format!(
-            "mkdir -p /run/poot && printf '%s\\n' '{}' > {POD_DEADLINE_PATH}.tmp && mv -f {POD_DEADLINE_PATH}.tmp {POD_DEADLINE_PATH}",
-            ts.as_secs()
-        )),
+        PodOp::WriteDeadline(ts) => RenderedOp::Ssh(write_deadline_command(*ts)),
         PodOp::Upload { remote, sha256, .. } => {
             let cache_path = format!("{POD_CACHE_DIR}/{sha256}");
             let q_cache = shell_quote(&cache_path);

@@ -16,7 +16,7 @@ use crate::vision::VisionFault;
 
 mod body;
 
-pub(crate) use body::{Fields, FiniteF32, RequestBody, parse_request};
+pub(crate) use body::{Fields, FiniteF32, NAME_CHARS, RequestBody, clipped, parse_request};
 
 /// Sampling knobs shared by `/v1/completions` and `/v1/chat/completions`. All optional; defaults are
 /// greedy with no penalties.
@@ -126,14 +126,15 @@ pub(crate) fn resolve_lora_adapter(
     let Some(name) = name.as_deref() else {
         return Ok(AdapterRef::Base);
     };
+    let shown = clipped(name, NAME_CHARS);
     if view.caps().lora.is_none() {
         return Err(Refused::invalid(format!(
-            "unknown lora_adapter {name:?}: no adapter is loaded"
+            "unknown lora_adapter {shown:?}: no adapter is loaded"
         )));
     }
     view.adapter(name).ok_or_else(|| {
         Refused::invalid(format!(
-            "unknown lora_adapter {name:?}: no loaded adapter has that name"
+            "unknown lora_adapter {shown:?}: no loaded adapter has that name"
         ))
     })
 }
@@ -306,10 +307,11 @@ pub(crate) fn reject_unsupported_modality(
             None => "the part type is not one this server knows",
         };
         let input = modality.map_or("content", Modality::name);
+        let shown = clipped(part_type, NAME_CHARS);
         return Err(Refused {
             kind: RefusalKind::UnsupportedCapability,
             reason: format!(
-                "unsupported capability: {input} input (content part {part_type:?}) is not supported by the loaded model: {missing}"
+                "unsupported capability: {input} input (content part {shown:?}) is not supported by the loaded model: {missing}"
             ),
         });
     }
@@ -333,6 +335,9 @@ pub(crate) fn check_choices(n: usize, caps: &DriverCaps) -> Result<(), Refused> 
     Ok(())
 }
 
+/// Most strings a `guided_choice` list may carry: each step narrows the live range across the
+/// vocabulary, so keeping the sorted choice table small bounds step latency.
+pub(crate) const MAX_GUIDED_CHOICES: usize = 1024;
 /// Longest `guided_regex` pattern accepted, in bytes. The compiled automaton is bounded separately
 /// (`poot-text`), so this only keeps the request itself small.
 const MAX_GUIDED_PATTERN_BYTES: usize = 4096;
@@ -364,9 +369,9 @@ pub(crate) struct Constraints {
     /// guided decoding (vLLM extension): the output conforms to this JSON Schema.
     pub(crate) guided_json: Option<serde_json::Value>,
     /// OpenAI structured outputs: `{"type":"json_schema","json_schema":{"schema":{..}}}` enforces that
-    /// schema (same constraint as `guided_json`); `{"type":"text"}` is unconstrained. Lower precedence
-    /// than the explicit `guided_*` fields.
-    pub(crate) response_format: Option<serde_json::Value>,
+    /// schema (same constraint as `guided_json`); `{"type":"json_object"}` enforces well-formed JSON;
+    /// `{"type":"text"}` is unconstrained. Lower precedence than the explicit `guided_*` fields.
+    pub(crate) response_format: Option<ResponseFormat>,
 }
 
 impl Constraints {
@@ -375,17 +380,20 @@ impl Constraints {
             guided_choice: fields.optional("guided_choice")?,
             guided_regex: fields.optional("guided_regex")?,
             guided_grammar: fields.optional("guided_grammar")?,
-            guided_json: fields.optional("guided_json")?,
-            response_format: fields.optional("response_format")?,
+            guided_json: fields
+                .optional::<serde_json::Map<String, serde_json::Value>>("guided_json")?
+                .map(serde_json::Value::Object),
+            response_format: ResponseFormat::read(fields)?,
         })
     }
 
     /// Each constraint by name and whether it would shape the output: what `ignore_eos` contradicts. A
     /// `response_format` of plain text shapes nothing.
     fn shaping(&self) -> [(&'static str, bool); 5] {
-        let constrains = self.response_format.as_ref().is_some_and(|format| {
-            format.get("type").and_then(|kind| kind.as_str()) != Some("text")
-        });
+        let constrains = self
+            .response_format
+            .as_ref()
+            .is_some_and(|format| *format != ResponseFormat::Text);
         [
             ("`guided_choice`", self.guided_choice.is_some()),
             ("`guided_regex`", self.guided_regex.is_some()),
@@ -426,6 +434,12 @@ pub(crate) fn apply_guided(
         return Ok(sampler.with_constraint(constraint));
     }
     if let Some(choices) = guided_choice.as_ref().filter(|c| !c.is_empty()) {
+        if choices.len() > MAX_GUIDED_CHOICES {
+            return Err(Refused::invalid(format!(
+                "`guided_choice` has {} entries: the limit is {MAX_GUIDED_CHOICES}",
+                choices.len()
+            )));
+        }
         return Ok(sampler.with_constraint(text.build_choice_constraint(choices).map_err(refuse)?));
     }
     if let Some(pattern) = guided_regex.as_ref().filter(|p| !p.is_empty()) {
@@ -446,8 +460,8 @@ pub(crate) fn apply_guided(
     }
     // OpenAI structured outputs (the standard field clients send, vs poot's `guided_json` extension).
     if let Some(rf) = response_format {
-        match response_format_constraint(rf)? {
-            ResponseFormatConstraint::Schema(schema) => {
+        match rf {
+            ResponseFormat::JsonSchema(schema) => {
                 check_guided_len(
                     "response_format schema",
                     schema.to_string().len(),
@@ -457,52 +471,58 @@ pub(crate) fn apply_guided(
                     sampler.with_constraint(text.build_json_constraint(schema).map_err(refuse)?)
                 );
             }
-            ResponseFormatConstraint::JsonObject => {
+            ResponseFormat::JsonObject => {
                 return Ok(
                     sampler.with_constraint(text.build_json_object_constraint().map_err(refuse)?)
                 );
             }
-            ResponseFormatConstraint::Unconstrained => {}
+            ResponseFormat::Text => {}
         }
     }
     Ok(sampler)
 }
 
 /// What an OpenAI `response_format` object asks the sampler to enforce.
-#[derive(Debug)]
-pub(crate) enum ResponseFormatConstraint<'a> {
-    /// `{"type":"text"}` or an absent type: no constraint.
-    Unconstrained,
-    /// `{"type":"json_schema", ...}`: constrain to this JSON Schema (a byte-DFA via `guided_json`).
-    Schema(&'a serde_json::Value),
-    /// `{"type":"json_object"}`: constrain to any well-formed JSON value of arbitrary depth (the
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ResponseFormat {
+    /// `{"type": "text"}`: no constraint.
+    Text,
+    /// `{"type": "json_object"}`: constrain to any well-formed JSON value of arbitrary depth (the
     /// pushdown acceptor; the regex/DFA engine cannot count brackets).
     JsonObject,
+    /// `{"type": "json_schema", ...}`: constrain to this JSON Schema (a byte-DFA via `guided_json`).
+    JsonSchema(serde_json::Value),
 }
 
-/// Resolve an OpenAI `response_format` object into the constraint it asks for. Errors on a
-/// malformed `json_schema` (missing inner schema) and unknown types.
-pub(crate) fn response_format_constraint(
-    rf: &serde_json::Value,
-) -> Result<ResponseFormatConstraint<'_>, Refused> {
-    match rf.get("type").and_then(|t| t.as_str()) {
-        Some("json_schema") => {
-            let schema = rf
-                .get("json_schema")
-                .and_then(|j| j.get("schema"))
-                .ok_or_else(|| {
-                    Refused::invalid(
-                        "response_format json_schema needs a `json_schema.schema` object",
-                    )
+impl ResponseFormat {
+    fn read(fields: &mut Fields) -> Result<Option<Self>, Refused> {
+        let Some(mut rf) = fields.object("response_format")? else {
+            return Ok(None);
+        };
+        let kind: String = rf.required("type")?;
+        let out = match kind.as_str() {
+            "text" => Self::Text,
+            "json_object" => Self::JsonObject,
+            "json_schema" => {
+                let mut js = rf.object("json_schema")?.ok_or_else(|| {
+                    Refused::invalid("missing field `response_format.json_schema`")
                 })?;
-            Ok(ResponseFormatConstraint::Schema(schema))
-        }
-        // Arbitrary-depth JSON: served by the pushdown acceptor rather than the regex/DFA engine.
-        Some("json_object") => Ok(ResponseFormatConstraint::JsonObject),
-        Some("text") | None => Ok(ResponseFormatConstraint::Unconstrained), // explicit/implicit unconstrained
-        Some(other) => Err(Refused::invalid(format!(
-            "unknown response_format type {other:?}"
-        ))),
+                js.optional::<String>("name")?;
+                js.optional::<String>("description")?;
+                js.optional::<bool>("strict")?;
+                let schema: serde_json::Map<String, serde_json::Value> = js.required("schema")?;
+                js.finish()?;
+                Self::JsonSchema(serde_json::Value::Object(schema))
+            }
+            other => {
+                let shown = clipped(other, NAME_CHARS);
+                return Err(Refused::invalid(format!(
+                    "unknown response_format type {shown:?}"
+                )));
+            }
+        };
+        rf.finish()?;
+        Ok(Some(out))
     }
 }
 
@@ -524,7 +544,10 @@ pub(crate) fn resolve_forced_tools(
         serde_json::Value::String(s) => match s.as_str() {
             "required" => None,
             "auto" | "none" => return Ok(None),
-            other => return Err(Refused::invalid(format!("unknown tool_choice {other:?}"))),
+            other => {
+                let shown = clipped(other, NAME_CHARS);
+                return Err(Refused::invalid(format!("unknown tool_choice {shown:?}")));
+            }
         },
         serde_json::Value::Object(_) => Some(
             choice
@@ -761,7 +784,8 @@ pub(crate) struct ChatReq {
 
 impl RequestBody for ChatReq {
     fn read(fields: &mut Fields) -> Result<Self, Refused> {
-        // No reply is limited to one tool call: every call parsed from it is returned.
+        // An unforced reply is not capped at one tool call (every call parsed from it is returned;
+        // only a forced `tool_choice` constrains generation to a single call).
         fields.only("parallel_tool_calls", serde_json::json!(true))?;
         // No completion is kept once it is answered.
         fields.only("store", serde_json::json!(false))?;
@@ -784,7 +808,9 @@ impl RequestBody for ChatReq {
             top_logprobs: fields.optional("top_logprobs")?,
             constraints: Constraints::read(fields)?,
             n: fields.optional("n")?.unwrap_or(1),
-            tools: fields.optional("tools")?,
+            tools: fields
+                .optional::<Vec<serde_json::Value>>("tools")?
+                .map(serde_json::Value::Array),
             tool_choice: fields.optional("tool_choice")?,
             lora_adapter: fields.optional("lora_adapter")?,
         })

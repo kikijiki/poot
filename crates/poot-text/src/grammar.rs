@@ -20,6 +20,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::error::{ECHO_CHARS, clipped};
+
 /// Why GBNF source is refused ([`Grammar::parse`]). Offsets count characters from the start of the source.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum GrammarError {
@@ -405,7 +407,9 @@ impl Parser {
         // every referenced/defined rule must be non-empty (an empty rule = referenced but never defined).
         for (name, &id) in &self.names {
             if self.rules[id].is_empty() {
-                return Err(GrammarError::Undefined { rule: name.clone() });
+                return Err(GrammarError::Undefined {
+                    rule: clipped(name, ECHO_CHARS),
+                });
             }
         }
         Ok(Grammar {
@@ -443,7 +447,9 @@ impl Parser {
         elems.push(Element::End);
         // fill the (possibly forward-declared) rule; reject a duplicate definition.
         if !self.rules[id].is_empty() {
-            return Err(GrammarError::Redefined { rule: name });
+            return Err(GrammarError::Redefined {
+                rule: clipped(&name, ECHO_CHARS),
+            });
         }
         self.set_rule(id, elems)?;
         Ok(())

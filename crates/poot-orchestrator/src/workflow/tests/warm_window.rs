@@ -66,10 +66,9 @@ fn deleted_at(db: &Db, cloud: &FakePods, now: i64) -> Vec<String> {
     delete_expired_warm_pods(db, now, |id| delete_pod_confirmed(cloud, id)).unwrap()
 }
 
-/// The seconds the pod-side timer of `command` sleeps before it removes the pod.
-fn timer_secs(command: &str) -> u64 {
-    let after = command.split("sleep ").nth(1).unwrap();
-    after.split(';').next().unwrap().parse().unwrap()
+/// The unix timestamp written to `/run/poot/deadline` by `command`.
+fn written_deadline(command: &str) -> i64 {
+    parse_written_deadline(command).unwrap_or_else(|| panic!("not a deadline write: {command}"))
 }
 
 /// POOT-1708 (acceptance): a warm window that ends with no further `exec` ends with the pod deleted by the next
@@ -116,12 +115,18 @@ fn an_exec_that_keeps_its_pod_warm_ends_it_with_its_window() {
     end.result.unwrap();
 
     let commands = remote.commands();
+    let last = commands.last().expect("last command updates deadline");
+    let moved = written_deadline(last);
+    let want_secs = (20 * 60) + WARM_REMOVAL_GRACE.as_secs() as i64;
+    assert!(
+        (before + want_secs..=after + want_secs).contains(&moved),
+        "moved={moved}, expected in [{}, {}] ({commands:?})",
+        before + want_secs,
+        after + want_secs
+    );
     assert_eq!(
-        commands.last(),
-        Some(&pod_ttl_command(
-            Duration::from_secs(20 * 60) + WARM_REMOVAL_GRACE
-        )),
-        "{commands:?}"
+        *last,
+        crate::shell::write_deadline_command(Timestamp::from_secs(moved))
     );
     assert!(cloud.deleted.borrow().is_empty(), "kept");
     let line = end.pod_left.expect("a kept pod says what removes it");
@@ -156,8 +161,11 @@ fn a_warm_window_never_moves_the_pod_past_its_lifetime() {
     let after = now_secs();
     end.result.unwrap();
 
-    let moved = timer_secs(remote.commands().last().unwrap());
-    assert!((30 * 60 - 60..=30 * 60).contains(&moved), "{moved} s");
+    let moved = written_deadline(remote.commands().last().unwrap());
+    assert!(
+        (before + 30 * 60 - 60..=after + 30 * 60).contains(&moved),
+        "moved={moved}, before={before}, after={after}"
+    );
     assert!(deleted_at(&db, &cloud, before + 24 * 60 - 1).is_empty());
     assert_eq!(deleted_at(&db, &cloud, after + 25 * 60), [pod_id]);
 }
@@ -200,7 +208,7 @@ fn a_pod_whose_timer_cannot_be_moved_to_its_window_is_torn_down() {
 
     let err = format!("{:#}", end.result.unwrap_err());
     assert!(err.contains("could not be kept warm"), "{err}");
-    assert!(err.contains("remote pod TTL failed"), "{err}");
+    assert!(err.contains("remote pod deadline failed"), "{err}");
     assert_eq!(*cloud.deleted.borrow(), [pod_id]);
     assert_eq!(run_status(&db, "exec-1"), "done");
 }
