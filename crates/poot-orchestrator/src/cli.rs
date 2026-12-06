@@ -7,10 +7,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::runpod::CloudType;
 
-/// The most `--keep-warm` minutes `exec` accepts: a kept pod bills until its window ends.
-pub(crate) const MAX_KEEP_WARM_MINUTES: u64 = 240;
-
-/// The longest `--max-cmd` `exec` accepts.
+/// The longest `--max-cmd` `exec` (and `--for` `hold`) accepts.
 pub(crate) const MAX_CMD_CEILING: Duration = Duration::from_secs(12 * 3600);
 
 /// `--cloud`: which RunPod clouds provisioning may rent from. RunPod itself only knows
@@ -150,11 +147,11 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Run (or resume) a sweep: build, provision, setup, sweep, gather, teardown.
     Run(RunArgs),
-    /// Terminate orphaned pods (our name prefix) not tied to an in-progress run. Safe to run anytime.
+    /// Terminate orphaned pods of this state database's prefix not tied to an in-progress run, or list pods
+    /// not owned by this state database (`--list-foreign`). Safe to run anytime.
     Reap(ReapArgs),
-    /// The periodic pass, safe for a timer: delete the kept-warm pods whose window has ended (only pods the spend
-    /// ledger shows this database created; a delete that fails latches a `teardown` halt, which refuses creates),
-    /// then record pods RunPod no longer lists as terminated. It deletes no other pod. A failed list records nothing.
+    /// The periodic pass, safe for a timer: record pods RunPod no longer lists as terminated and delete any
+    /// ledger pod marked `reaping`. It deletes no other pod. A failed list records nothing.
     Reconcile,
     /// Independent safety timer pass (ADR-0121 section 4.5, SC-009): list pods once, run `reconcile_listed`, and
     /// delete ONLY pods this database can prove it created when (a) age exceeds max_age + 10 min, (b) the
@@ -162,7 +159,11 @@ pub(crate) enum Command {
     /// by >= 10 min, or (c) a prefixed pod has no active `pods` row (or is `reaping`), no open create intent, and
     /// is older than the listing grace. Foreign pods are never touched.
     Watchdog,
-    /// Show recent runs and their phase (first reconciling the DB with RunPod when an API key is set).
+    /// Run the continuous pool scheduler service (Observe -> Decide -> Act). Pass `--shadow` to observe and log
+    /// decisions without creating/deleting pods or writing the state DB.
+    Scheduler(SchedulerArgs),
+    /// Show the state DB path, state id and pod prefix, recent runs, pool jobs, active leases, and live pods
+    /// (first reconciling the DB with RunPod when an API key is set).
     Status,
     /// Serve a read-only web dashboard (runs + phases + per-model progress) over the state DB.
     Serve(ServeArgs),
@@ -170,9 +171,12 @@ pub(crate) enum Command {
     Image(ImageArgs),
     /// Tail a run/build log from the shared state dir's logs/ (no name lists them).
     Logs(LogsArgs),
-    /// Provision a pod, scp a binary, run a command, tear down. For poot tests on real NVIDIA hardware,
-    /// not the bench sweep.
+    /// Run a command on a pooled GPU pod (submitted to the pool scheduler; warm pods are reused across runs).
     Exec(ExecArgs),
+    /// Lease an interactive pooled GPU pod for a bounded duration (`--for`), returning its SSH endpoint.
+    Hold(HoldArgs),
+    /// Release an active `hold` lease early so the scheduler re-probes and returns the pod to `IDLE`.
+    Release(ReleaseArgs),
     /// Latch a halt in the state database: every create is refused until `--clear`. Works with no scheduler and no
     /// network (`--now` also deletes the pods, which needs `RUNPOD_API_KEY`). `--list` prints every halt.
     Halt(HaltArgs),
@@ -348,26 +352,96 @@ pub(crate) struct HaltArgs {
 }
 
 #[derive(Args)]
+pub(crate) struct SchedulerArgs {
+    /// Read-only shadow mode: observe RunPod and the state DB and log planned decisions, without creating/deleting
+    /// pods or writing the state DB (ADR-0121 section 9.6).
+    #[arg(long)]
+    pub(crate) shadow: bool,
+    /// Reconcile loop tick cadence in seconds (default 30).
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+    pub(crate) tick_secs: u64,
+    /// Run one Observe -> Decide -> Act tick and exit cleanly.
+    #[arg(long)]
+    pub(crate) once: bool,
+    /// Default SSH private key path for pool pods.
+    #[arg(long, default_value = "~/.ssh/id_ed25519")]
+    pub(crate) ssh_key: String,
+}
+
+#[derive(Args)]
+pub(crate) struct HoldArgs {
+    #[command(flatten)]
+    pub(crate) spend: SpendArgs,
+    /// How long to hold the pod lease (`30m`, `2h`; at most 12h).
+    #[arg(long = "for", value_name = "DURATION", value_parser = parse_max_cmd)]
+    pub(crate) duration: Duration,
+    /// Named GPU pool class to share pods across invocations (optional; derived from GPU/cloud/disk when omitted).
+    #[arg(long)]
+    pub(crate) gpu_class: Option<String>,
+    /// GPU types to try in order.
+    #[arg(
+        long,
+        default_value = "NVIDIA L40S,NVIDIA A100 80GB PCIe,NVIDIA RTX A5000,NVIDIA GeForce RTX 4090"
+    )]
+    pub(crate) gpu_types: String,
+    /// GPUs per pod, at least 1.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) gpu_count: u32,
+    /// RunPod data-center ids to pin the pod to (`dataCenterIds`), e.g. EU-RO-1. Repeatable or comma-separated.
+    #[arg(
+        long = "data-center",
+        value_name = "ID",
+        value_delimiter = ',',
+        value_parser = parse_data_center_id
+    )]
+    pub(crate) data_center: Vec<String>,
+    /// Pod image, resolved to a digest before submitting the hold.
+    #[arg(long, default_value = "ghcr.io/kikijiki/poot-bench:latest")]
+    pub(crate) image: String,
+    #[arg(long, value_enum, ignore_case = true, default_value_t = CloudChoice::Secure)]
+    pub(crate) cloud: CloudChoice,
+    /// Refuse a pod that bills more than this per hour (USD).
+    #[arg(long, value_name = "USD", value_parser = parse_max_price)]
+    pub(crate) max_price_per_hour: Option<f64>,
+    /// Minimum host CUDA version (`major.minor[.patch]`).
+    #[arg(long, value_name = "VERSION")]
+    pub(crate) min_cuda_version: Option<CudaVersion>,
+    #[arg(long, default_value_t = 30)]
+    pub(crate) container_disk_gb: u32,
+    #[arg(long, default_value = "~/.ssh/id_ed25519")]
+    pub(crate) ssh_key: String,
+    /// Stop waiting for capacity after this many minutes.
+    #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u64).range(1..))]
+    pub(crate) give_up_after_min: Option<u64>,
+    /// Boot deadline cap in seconds for provisioning a fresh pod.
+    #[arg(long, default_value_t = 1200)]
+    pub(crate) provision_timeout_s: u64,
+}
+
+#[derive(Args)]
+pub(crate) struct ReleaseArgs {
+    /// Active hold job id (e.g. `hold-...`) or numeric lease token to release early.
+    #[arg(value_name = "JOB_OR_LEASE")]
+    pub(crate) target: String,
+}
+
+#[derive(Args)]
 pub(crate) struct ExecArgs {
     #[command(flatten)]
     pub(crate) spend: SpendArgs,
+    /// Named GPU pool class to share pods across invocations (optional; derived from GPU/cloud/disk when omitted).
+    #[arg(long)]
+    pub(crate) gpu_class: Option<String>,
     /// the command to run on the pod (its output is printed when it exits).
     #[arg(long)]
     pub(crate) cmd: String,
-    /// longest the setup and `--cmd` may run on the pod before ssh is killed and the exec fails with a
-    /// timeout (`90s`, `30m`, `2h`; at most 12h). The pod is torn down afterwards.
+    /// longest the setup and `--cmd` may run on the pod before the lease expires (`90s`, `30m`, `2h`; at most 12h).
     #[arg(long, default_value = "2h", value_parser = parse_max_cmd)]
     pub(crate) max_cmd: Duration,
-    /// minutes after which the pod removes itself, whether or not this machine is still running.
-    /// Default: `--max-cmd` plus `--keep-warm` plus a 30 minute margin for upload and setup; never later than the
-    /// pod's limit. With `--keep-warm` the removal is moved earlier when the command ends, to 5 minutes after the
-    /// window.
-    #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u64).range(1..))]
-    pub(crate) pod_ttl: Option<u64>,
-    /// a local binary to scp to /root/ before running (patchelf'd to the stock glibc loader).
+    /// a local binary to upload to /root/ before running (patchelf'd to the stock glibc loader; cached by SHA-256).
     #[arg(long)]
     pub(crate) bin: Option<String>,
-    /// extra files to scp before `--cmd`, each `local:remote` (repeatable). Copied verbatim, no patchelf.
+    /// extra files to upload before `--cmd`, each `local:remote` (repeatable; cached by SHA-256).
     #[arg(long = "upload", value_name = "LOCAL:REMOTE")]
     pub(crate) uploads: Vec<String>,
     /// a setup command run on the pod before `--cmd` (e.g. an `hf download`).
@@ -403,12 +477,8 @@ pub(crate) struct ExecArgs {
     /// tries the next one). Optional: no cap by default.
     #[arg(long, value_name = "USD", value_parser = parse_max_price)]
     pub(crate) max_price_per_hour: Option<f64>,
-    /// Minimum host CUDA version, `major.minor[.patch]` compared as numbers (13.10 > 13.9). Optional: with no
-    /// value there is no CUDA filter. The driver, and so the host's CUDA version, is the host's, while the CUDA
-    /// toolkit is the image's, so a floor only means "a host driver new enough for the image's CUDA"; an image
-    /// that declares what it needs (label `org.poot.bench.min-cuda`) sets the default floor for itself. RunPod's
-    /// `allowedCudaVersions` stops at 13.0, so the floor is checked on the pod's reported `cudaVersion` right
-    /// after the create: a pod below it is terminated and the attempt continues.
+    /// Minimum host CUDA version, `major.minor[.patch]` compared as numbers (13.10 > 13.9). Sent via RunPod REST
+    /// v2 `gpu.minCudaVersion` and also verified on the created pod's reported `cudaVersion`.
     #[arg(long, value_name = "VERSION")]
     pub(crate) min_cuda_version: Option<CudaVersion>,
     #[arg(long, default_value_t = 30)]
@@ -427,22 +497,6 @@ pub(crate) struct ExecArgs {
     /// more than ten minutes.
     #[arg(long, default_value_t = 1200)]
     pub(crate) provision_timeout_s: u64,
-    #[arg(long, default_value_t = 600)]
-    pub(crate) ssh_timeout_s: u64,
-    /// keep the pod alive after the run (debug). It is still reaped on the next `run`/`reap`, and removes
-    /// itself through the pod-side TTL (`--max-cmd` plus 30 minutes unless `--pod-ttl` says otherwise).
-    #[arg(long)]
-    pub(crate) keep: bool,
-    /// keep the pod warm for this many minutes so the next `exec` with the same image adopts it (skipping
-    /// provision and the image pull). Once the window ends, `reconcile` (a timer's pass), `reap` or the next
-    /// `exec` delete it, and the pod removes itself 5 minutes after the window even with this machine off; never
-    /// later than `--pod-ttl` allows, which then cuts the window short. Supersedes `--keep`. At most 240.
-    #[arg(
-        long,
-        value_name = "MINUTES",
-        value_parser = clap::value_parser!(u64).range(1..=MAX_KEEP_WARM_MINUTES)
-    )]
-    pub(crate) keep_warm: Option<u64>,
 }
 
 #[derive(Args)]
@@ -533,22 +587,13 @@ pub(crate) struct RunArgs {
     /// as it takes; a run only ends when it is done, cancelled, or hits an error waiting cannot fix).
     #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) give_up_after_min: Option<u64>,
-    /// run on this existing pod (one of this state database's, alive, not driven by a live run, inside the time it
-    /// may live, and if kept warm still inside its window) instead of provisioning: the upload and setup still run,
-    /// models already on its disk are not fetched again. The run then holds the pod for its own maximum pod age; if
-    /// that is longer than the pod had, it needs no latched halt, a budget that covers it and the balance reserve,
-    /// and the pod is booked to this run from the claim on. The command takes this pod or fails, also when it
-    /// resumes a dead run of the same request; an unfinished run of a gone process that held the pod is aborted.
-    #[arg(long, value_name = "POD_ID")]
-    pub(crate) reuse_pod: Option<String>,
     /// add repeats to the result sets of an earlier run, named by its set id (`run-<epoch>-<pid>`, the prefix of
     /// the set's pod-side name): use a larger `--repeats`; repeats 1..N already gathered are not run again and the
     /// new ones join the same sets. Every selected model must already have a gathered set of it. Run it with the
     /// same `--poot-bin` as the first run, or the sets mix binaries. The pod must have the sets' hardware (GPU name,
     /// driver and host CPU model, from their `env.json`): TTFT and per-point times depend on the host CPU, so
     /// repeats from another host are another cell. After the pod is up the run compares them, and on a mismatch
-    /// ends and terminates the pod. A rented pod's host CPU cannot be chosen, so in practice only the pod the sets
-    /// ran on (`--reuse-pod`, kept with `--keep-pod` on the first run) can extend them.
+    /// ends and terminates the pod.
     #[arg(long, value_name = "SET_ID")]
     pub(crate) extend_set: Option<String>,
     /// replace a lost pod at most this many times, then end the run as cancelled (default: unlimited).
@@ -568,10 +613,6 @@ pub(crate) struct RunArgs {
     /// `bench compare` baseline needs 5.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     pub(crate) repeats: u32,
-    /// do NOT terminate the pod at the end (debug). `reap` leaves it alone; the next `run` can adopt it. It removes
-    /// itself through the pod-side TTL (every model's repeats at `--sweep-timeout-s`, plus 30 minutes).
-    #[arg(long)]
-    pub(crate) keep_pod: bool,
     /// skip building the poot runner; use this prebuilt binary.
     #[arg(long)]
     pub(crate) poot_bin: Option<String>,
@@ -593,9 +634,13 @@ impl RunArgs {
 
 #[derive(Args)]
 pub(crate) struct ReapArgs {
-    /// terminate ALL pods with the name prefix, even ones tied to an in-progress run (force cleanup).
+    /// terminate ALL pods with this state database's prefix, even ones tied to an in-progress run (force cleanup).
     #[arg(long)]
     pub(crate) all: bool,
+    /// print pods listed at RunPod that do not carry this state database's prefix (another state id or manual
+    /// pods), and delete nothing.
+    #[arg(long, conflicts_with = "all")]
+    pub(crate) list_foreign: bool,
 }
 
 #[cfg(test)]
@@ -807,40 +852,102 @@ mod tests {
         assert!(parse("1").is_ok());
     }
 
-    /// SC-003: `--keep-warm` above the cap is refused at parse time; the cap itself is accepted.
-    /// Removing the range from the value parser makes 100000 parse and this red.
+    /// POOT-1679: legacy `--keep`, `--keep-warm`, `--keep-pod`, `--reuse-pod`, and `--pod-ttl` are deleted with
+    /// zero shims; `hold`, `release`, and `scheduler [--shadow]` parse cleanly.
     #[test]
-    fn exec_keep_warm_is_capped() {
-        let over = Cli::try_parse_from([
-            "poot-orchestrator",
-            "exec",
-            "--budget-usd",
-            "5",
-            "--cmd",
-            "true",
-            "--keep-warm",
-            "100000",
-        ]);
-        let Err(err) = over else {
-            panic!("--keep-warm 100000 must be refused");
-        };
-        assert!(err.to_string().contains("100000"), "{err}");
-
-        let at_cap = Cli::try_parse_from([
-            "poot-orchestrator",
-            "exec",
-            "--budget-usd",
-            "5",
-            "--cmd",
-            "true",
-            "--keep-warm",
-            &MAX_KEEP_WARM_MINUTES.to_string(),
-        ])
-        .unwrap();
-        match at_cap.command {
-            Command::Exec(a) => assert_eq!(a.keep_warm, Some(MAX_KEEP_WARM_MINUTES)),
-            _ => panic!("expected exec"),
+    fn deleted_legacy_warm_flags_are_rejected_and_pool_commands_parse() {
+        for rejected in [
+            &[
+                "poot-orchestrator",
+                "exec",
+                "--budget-usd",
+                "5",
+                "--cmd",
+                "true",
+                "--keep",
+            ][..],
+            &[
+                "poot-orchestrator",
+                "exec",
+                "--budget-usd",
+                "5",
+                "--cmd",
+                "true",
+                "--keep-warm",
+                "30",
+            ],
+            &[
+                "poot-orchestrator",
+                "exec",
+                "--budget-usd",
+                "5",
+                "--cmd",
+                "true",
+                "--pod-ttl",
+                "60",
+            ],
+            &[
+                "poot-orchestrator",
+                "run",
+                "--budget-usd",
+                "5",
+                "--keep-pod",
+            ],
+            &[
+                "poot-orchestrator",
+                "run",
+                "--budget-usd",
+                "5",
+                "--reuse-pod",
+                "pod-1",
+            ],
+        ] {
+            let err = match Cli::try_parse_from(rejected) {
+                Ok(_) => panic!("{rejected:?} must be rejected"),
+                Err(e) => e,
+            };
+            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{err}");
         }
+
+        // `hold` requires `--budget-usd` and `--for`.
+        assert!(Cli::try_parse_from(["poot-orchestrator", "hold", "--for", "30m"]).is_err());
+        assert!(Cli::try_parse_from(["poot-orchestrator", "hold", "--budget-usd", "2"]).is_err());
+        let Command::Hold(h) = Cli::try_parse_from([
+            "poot-orchestrator",
+            "hold",
+            "--budget-usd",
+            "2",
+            "--for",
+            "30m",
+            "--gpu-class",
+            "rtx4090",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected hold");
+        };
+        assert_eq!(h.duration, Duration::from_secs(1800));
+        assert_eq!(h.gpu_class.as_deref(), Some("rtx4090"));
+
+        let Command::Release(r) = Cli::try_parse_from(["poot-orchestrator", "release", "hold-123"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected release");
+        };
+        assert_eq!(r.target, "hold-123");
+
+        let Command::Scheduler(s) =
+            Cli::try_parse_from(["poot-orchestrator", "scheduler", "--shadow", "--once"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected scheduler");
+        };
+        assert!(s.shadow);
+        assert!(s.once);
+        assert_eq!(s.tick_secs, 30);
     }
 
     /// `--max-cmd` is mandatory in effect (2h default), parses s/m/h and refuses zero, junk and values
@@ -891,6 +998,36 @@ mod tests {
                 "k"
             ])
             .is_err()
+        );
+    }
+
+    /// `reap --list-foreign` parses cleanly and conflicts with `reap --all` so a print-only flag can never
+    /// combine with a force-delete flag.
+    #[test]
+    fn reap_list_foreign_parses_and_conflicts_with_all() {
+        let parse = |argv: &[&str]| {
+            let mut full = vec!["poot-orchestrator", "reap"];
+            full.extend_from_slice(argv);
+            Cli::try_parse_from(full)
+        };
+        let Command::Reap(plain) = parse(&[]).unwrap().command else {
+            panic!("expected reap");
+        };
+        assert!(!plain.all && !plain.list_foreign);
+
+        let Command::Reap(all) = parse(&["--all"]).unwrap().command else {
+            panic!("expected reap --all");
+        };
+        assert!(all.all && !all.list_foreign);
+
+        let Command::Reap(foreign) = parse(&["--list-foreign"]).unwrap().command else {
+            panic!("expected reap --list-foreign");
+        };
+        assert!(!foreign.all && foreign.list_foreign);
+
+        assert!(
+            parse(&["--all", "--list-foreign"]).is_err(),
+            "--all and --list-foreign must conflict"
         );
     }
 }

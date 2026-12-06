@@ -236,7 +236,7 @@ impl ResetSource {
         }
         // Carried in the order they were latched.
         halts.sort_by_key(|halt| halt.at);
-        let live_runs = if self.has_column("runs", "owner_pid_ns")? {
+        let mut live_runs = if self.has_column("runs", "owner_pid_ns")? {
             self.old
                 .unfinished_run_owners()?
                 .into_iter()
@@ -250,6 +250,12 @@ impl ResetSource {
         } else {
             Vec::new()
         };
+        if self.has_column("leases", "state")? {
+            live_runs.extend(self.texts(
+                "SELECT 'lease:' || token || ':' || job_id FROM leases WHERE state IN ('granted', 'active') ORDER BY token",
+                [],
+            )?);
+        }
         Ok(ResetFacts {
             state_id,
             owner,

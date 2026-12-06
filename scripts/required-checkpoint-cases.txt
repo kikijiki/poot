@@ -20,6 +20,8 @@
 #   regen-kernel-assets  `just regen-kernel-assets`: the generator that rewrites the committed kernel assets.
 #   vpu-ttft             `just test-vpu-ttft`: the width split's time-to-first-token receipt on the Intel NPU
 #                        laptop, in release; the NPU's vendor compile makes it too slow for `just test-device-vpu`.
+#   xdna-ttft            `just test-xdna-ttft`: the AMD XDNA2+ROCm width split's time-to-first-token receipt
+#                        on Strix Halo, in release at 1088 positions.
 #
 # The device lanes' rows (wgpu, ROCm, PTX, Vulkan, and the large-checkpoint twins) are the `checkpoint-<backend>`
 # and `checkpoint-large-<backend>` lists in scripts/required-device-cases/, which the required-case gate reads.
@@ -68,3 +70,4 @@ real-dims-long	poot-models	architectures::qwen38::qsa::tests::the_32k_selection_
 regen-kernel-assets	pootc::import_run	regen_kernel_assets
 vpu-ttft	poot-npu-rows::vpu_split	the_splits_first_and_second_starts_are_timed_at_1088_positions
 vpu-ttft	poot-npu-rows::vpu_split	the_splits_time_to_first_token_is_recorded_beside_the_all_igpu_runs
+xdna-ttft	poot-npu-rows::xdna_split	the_xdna_splits_time_to_first_token_is_recorded_beside_the_all_rocm_runs

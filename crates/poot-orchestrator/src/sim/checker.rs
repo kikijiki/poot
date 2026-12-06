@@ -161,24 +161,48 @@ pub(crate) fn check_tick_invariants(
     }
 
     // Invariant 4: plan accrued spend + remaining liability does not exceed plan budget.
-    let plan_holds = db.spend_holds(Some(snap.plan_id), None).unwrap_or_default();
-    let mut plan_committed = 0.0_f64;
-    for h in &plan_holds {
-        plan_committed += h.accrued(now.as_secs());
-        if h.held_until.is_none() && h.deleted_at.is_none() {
-            plan_committed += h.remaining_commitment(now.as_secs());
+    if !snap.plan_id.is_empty() {
+        let plan_holds = db.spend_holds(Some(snap.plan_id), None).unwrap_or_default();
+        let mut plan_committed = 0.0_f64;
+        for h in &plan_holds {
+            plan_committed += h.accrued(now.as_secs());
+            if h.held_until.is_none() && h.deleted_at.is_none() {
+                plan_committed += h.remaining_commitment(now.as_secs());
+            }
+        }
+        for intent in &open_intents {
+            if intent.plan_id == snap.plan_id {
+                plan_committed += intent.liability();
+            }
+        }
+        if plan_committed > snap.plan_budget_usd + 1e-4 {
+            violations.push(format!(
+                "invariant 4: plan {} committed spend {:.4} USD exceeds plan budget {:.4} USD",
+                snap.plan_id, plan_committed, snap.plan_budget_usd
+            ));
         }
     }
-    for intent in &open_intents {
-        if intent.plan_id == snap.plan_id {
-            plan_committed += intent.liability();
+    // Also check every pool job's plan budget (multi-job pool scenarios).
+    for job in db.all_jobs().unwrap_or_default() {
+        let plan_holds = db.spend_holds(Some(&job.plan_id), None).unwrap_or_default();
+        let mut committed = 0.0_f64;
+        for h in &plan_holds {
+            committed += h.accrued(now.as_secs());
+            if h.held_until.is_none() && h.deleted_at.is_none() {
+                committed += h.remaining_commitment(now.as_secs());
+            }
         }
-    }
-    if plan_committed > snap.plan_budget_usd + 1e-4 {
-        violations.push(format!(
-            "invariant 4: plan {} committed spend {:.4} USD exceeds plan budget {:.4} USD",
-            snap.plan_id, plan_committed, snap.plan_budget_usd
-        ));
+        for intent in &open_intents {
+            if intent.plan_id == job.plan_id {
+                committed += intent.liability();
+            }
+        }
+        if committed > job.budget_usd + 1e-4 {
+            violations.push(format!(
+                "invariant 4: pool job {} plan {} committed spend {:.4} USD exceeds budget {:.4} USD",
+                job.id, job.plan_id, committed, job.budget_usd
+            ));
+        }
     }
 
     // Invariant 5: all repeats of a single job share one host identity (GPU name, driver, CPU).
@@ -251,6 +275,53 @@ pub(crate) fn check_tick_invariants(
                 ));
             }
             Some(_) => {}
+        }
+    }
+
+    // Invariant 7 & SC-014: per-state pod-side deadlines on pool pods (BOOTING <= boot + 5 min; IDLE <= now +
+    // idle_ttl + 5 min; LEASED >= min(granted + budget, max_age); every state <= created + max_age).
+    let classes = db.gpu_classes().unwrap_or_default();
+    for ppod in db.live_pool_pods().unwrap_or_default() {
+        let Some(spod) = st.pods.iter().find(|p| p.id == ppod.id) else {
+            continue;
+        };
+        if spod.status == SimPodStatus::Terminated {
+            continue;
+        }
+        let Some(dl) = spod.effective_deadline_unix() else {
+            continue;
+        };
+        let idle_ttl = classes
+            .get(&ppod.class_id)
+            .map_or(crate::scheduler::DEFAULT_IDLE_TTL_SECS, |c| c.idle_ttl_secs);
+        let boot_dl_secs = classes
+            .get(&ppod.class_id)
+            .map_or(1200, |c| c.boot_deadline_secs);
+        match ppod.state {
+            crate::db::PoolPodState::Booting => {
+                let cap = (ppod.created_at + boot_dl_secs + 5 * 60).min(ppod.max_age_at);
+                if dl > cap {
+                    violations.push(format!(
+                        "invariant 7 (SC-014): BOOTING pool pod {} deadline {dl} exceeds boot cap {cap}",
+                        ppod.id
+                    ));
+                }
+            }
+            crate::db::PoolPodState::Idle => {
+                let cap_from_now = (now.as_secs() + idle_ttl + 5 * 60).min(ppod.max_age_at);
+                let cap_from_idle = (ppod.idle_since.unwrap_or(now.as_secs()) + idle_ttl + 5 * 60)
+                    .min(ppod.max_age_at);
+                let cap = cap_from_now.min(cap_from_idle);
+                if dl > cap {
+                    violations.push(format!(
+                        "invariant 7 (SC-014): IDLE pool pod {} deadline {dl} exceeds idle cap {cap}",
+                        ppod.id
+                    ));
+                }
+            }
+            crate::db::PoolPodState::Leased
+            | crate::db::PoolPodState::Terminating
+            | crate::db::PoolPodState::Terminated => {}
         }
     }
 
@@ -335,11 +406,18 @@ pub(crate) fn check_end_of_scenario(
         }
     }
 
-    // 4. No active lease remains.
+    // 4. No active lease remains (neither in caller snapshot nor in DB `leases` table).
     if !active_leases.is_empty() {
         violations.push(format!(
             "leak: {} active lease(s) remain at end of scenario",
             active_leases.len()
+        ));
+    }
+    let db_leases = db.active_leases().unwrap_or_default();
+    if !db_leases.is_empty() {
+        violations.push(format!(
+            "leak: {} active DB lease(s) remain at end of scenario",
+            db_leases.len()
         ));
     }
 
@@ -455,6 +533,7 @@ mod tests {
                 env: &pod_env,
                 network_volume_id: None,
                 data_center_ids: &[],
+                min_cuda_version: None,
             })
             .unwrap();
         guard.delete_pod(&pod.id).unwrap();
@@ -506,6 +585,7 @@ mod tests {
                 env: &pod_env,
                 network_volume_id: None,
                 data_center_ids: &[],
+                min_cuda_version: None,
             })
             .unwrap();
         // Trigger ghost transition via get_pod -> 404.
@@ -564,6 +644,7 @@ mod tests {
                 env: &empty,
                 network_volume_id: None,
                 data_center_ids: &[],
+                min_cuda_version: None,
             })
             .unwrap();
         let hosts = HashMap::new();

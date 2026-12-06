@@ -1,0 +1,61 @@
+# Scenario ab (design 9.5, SC-016): two schedulers on one state database.
+# 1. Live second scheduler refuses cleanly (`RefusedHeld`).
+# 2. Stale holder with `Unknown` liveness refuses takeover, latches `leader-unknown` halt,
+#    leaves single leader row untouched, and existing pod still terminates via its own dead-man deadline.
+id = "ab-two-schedulers"
+description = "Second scheduler refuses live leader and latches leader-unknown halt on stale Unknown holder"
+mode = "pool_scheduler"
+seed = 1
+balance_usd = 25.0
+billing_mode = "PREPAID"
+budget_usd = 5.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 120
+provision_timeout_s = 900
+idle_ttl_secs = 900
+tick_secs = 30
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 25
+uplink_mbps = 5.0
+exec_duration_secs = 10
+
+[[jobs]]
+id = "exec-ab-1"
+kind = "exec"
+class_id = "rtx3090-pool"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 30
+cmd = "echo before-split"
+job_budget_secs = 1800
+submit_at_secs = 0
+
+[[events]]
+kind = "second_scheduler"
+at_secs = 60
+liveness = "live"
+
+[[events]]
+kind = "second_scheduler"
+at_secs = 240
+liveness = "unknown"
+
+[expect]
+outcome = "halted"
+pods_created_min = 1
+pods_created_max = 1
+expect_halt = "leader-unknown"
+max_tick_virtual_secs = 60

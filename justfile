@@ -85,7 +85,7 @@ test: test-model-free
 
 # the model-free gate: source layout, argument allows, dead-pub and unused-dependency checks, docs-path references, the inventory and lane self-tests, device-probe
 # self-test, then every model-free test and doctest
-test-model-free: gate-check source-layout argument-allows dead-pub machete docs-paths receipts-guard home-paths-guard variant-coverage mutation-sample-report diagrams-check aie-link-driver npu-build vpu-build crates-stale-names merge-lost-lines-check cargo-freshness wgpu-hal-patch crates-standalone test-model-free-inventory test-lane-coverage test-bench-runner test-bench-harness
+test-model-free: gate-check source-layout argument-allows dead-pub machete docs-paths receipts-guard home-paths-guard variant-coverage mutation-sample-report diagrams-check dashboard-check aie-link-driver npu-build vpu-build crates-stale-names merge-lost-lines-check cargo-freshness wgpu-hal-patch crates-standalone test-model-free-inventory test-lane-coverage test-bench-runner test-bench-harness
     scripts/with-required-backend.sh --self-test
     scripts/test-model-free.sh run
 
@@ -166,6 +166,15 @@ diagrams *args:
 diagrams-check:
     scripts/diagrams.py --self-test
     scripts/diagrams.py --check
+
+# rebuild crates/poot-orchestrator/src/dashboard.html from crates/poot-orchestrator/ui/ (npm ci, UI tests, tsc, Vite single-file bundle)
+dashboard-build:
+    scripts/dashboard.py build
+
+# the dashboard's self-test (mutating ui/ without rebuilding fails), UI unit/component tests, and staleness check against crates/poot-orchestrator/src/dashboard.html
+dashboard-check:
+    scripts/dashboard.py --self-test
+    scripts/dashboard.py --check
 
 # fail on a `docs/<name>.md` reference in a tracked file whose target does not exist (project notes live in
 # Backstage, not in this repository's docs/)
@@ -598,6 +607,7 @@ test-device-npu:
     scripts/check-required-cases.py begin npu {{results}}/device-npu/results.xml
     status=0; \
     nix develop .#npu -c scripts/with-required-backend.sh POOT_REQUIRE_NPU \
+        env POOT_MODELS_DIR={{models_dir}} POOT_REQUIRE_MODELS=1 POOT_REQUIRE_ROCM=1 \
         {{nextest}} --profile device-npu --test-threads=1 {{npu_lane}} || status=$?; \
     scripts/check-required-cases.py check npu {{results}}/device-npu/results.xml || status=$?; \
     exit $status
@@ -633,6 +643,20 @@ test-vpu-ttft:
         {{nextest}} --profile lane-vpu-ttft --release --test-threads=1 --run-ignored all --no-capture \
         -p poot-npu-rows --features poot-npu/vpu,poot-npu-rows/vpu -E "$(scripts/check-lane-coverage.py --lane-filter vpu-ttft)" || status=$?; \
     scripts/check-required-cases.py check vpu-ttft {{results}}/lane-vpu-ttft/results.xml || status=$?; \
+    exit $status
+
+# The AMD XDNA2+ROCm width split's time-to-first-token receipt, in release, on Strix Halo (POOT-1282):
+# XDNA2 prefill and ROCm decode of Qwen2.5-0.5B BF16 over host-staged handoffs at 129, 513 and 1025 prompt
+# tokens against all-ROCm batched prefill. Holds `/tmp/poot-gpu.lock` when invoked under `flock`.
+test-xdna-ttft:
+    scripts/check-required-cases.py --self-test
+    scripts/check-required-cases.py begin xdna-ttft {{results}}/lane-xdna-ttft/results.xml
+    status=0; \
+    nix develop .#npu -c scripts/with-required-backend.sh POOT_REQUIRE_NPU \
+        env POOT_MODELS_DIR={{models_dir}} POOT_REQUIRE_MODELS=1 POOT_REQUIRE_ROCM=1 \
+        {{nextest}} --profile lane-xdna-ttft --release --test-threads=1 --run-ignored all --no-capture \
+        -p poot-npu-rows --features poot-npu/xdna,poot-npu-rows/xdna -E "$(scripts/check-lane-coverage.py --lane-filter xdna-ttft)" || status=$?; \
+    scripts/check-required-cases.py check xdna-ttft {{results}}/lane-xdna-ttft/results.xml || status=$?; \
     exit $status
 
 # Level Zero device rows (POOT-1164) through poot-l0-runtime: the Intel NPU's graph extension (IR compiled by the

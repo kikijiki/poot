@@ -221,8 +221,53 @@ pub(crate) enum SpendRefusal {
         "account spend limit {limit:.2} USD per hour would be exceeded: current {current:.2} + this pod {pod:.2}"
     )]
     OverAccountSpendLimit { limit: f64, current: f64, pod: f64 },
+    #[error("pod {pod_id} reached its maximum age and can no longer be leased")]
+    PodAgeExceeded { pod_id: String },
     #[error("create breaker: {0}")]
     Breaker(String),
+}
+
+/// Evaluate POOT-1719 / ADR-0121 account-wide and per-plan burn rules across all active plans in `burns`:
+/// 1. Every active plan `P` must satisfy `P.live_rate <= P.max_burn` (unrecorded holders have `max_burn = 0.0`,
+///    so this fails closed instead of ignoring them).
+/// 2. `account_spend_rate` must not exceed the strictest active plan's effective ceiling:
+///    `min_{P} (P.max_burn + sum_{Q != P} min(Q.live_rate, Q.max_burn))`.
+///
+/// Returns `Some(reason)` when a `HaltKind::Burn` must be latched.
+pub(crate) fn check_account_burn_violation(
+    burns: &[PlanBurn],
+    account_spend_rate: f64,
+) -> Option<String> {
+    if burns.is_empty() {
+        return None;
+    }
+    for b in burns {
+        if b.live_rate > b.max_burn + RATE_EPSILON {
+            return Some(format!(
+                "plan {} live rate {:.2} USD/h exceeds its max_burn {:.2} USD/h",
+                b.plan_id, b.live_rate, b.max_burn
+            ));
+        }
+    }
+    let total_credit = sibling_burn_credit(burns, None);
+    let mut strictest: Option<(f64, &str, f64, f64)> = None;
+    for b in burns {
+        let own_credit = plan_burn_credit(b);
+        let others = (total_credit - own_credit).max(0.0);
+        let effective = b.max_burn + others;
+        if strictest.is_none_or(|(best, _, _, _)| effective < best) {
+            strictest = Some((effective, b.plan_id.as_str(), b.max_burn, others));
+        }
+    }
+    if let Some((effective, plan_id, plan_cap, others)) = strictest
+        && account_spend_rate > effective + RATE_EPSILON
+    {
+        return Some(format!(
+            "account spend rate {account_spend_rate:.2} USD/h exceeds effective burn limit {effective:.2} USD/h \
+             (plan {plan_id} cap {plan_cap:.2} + sibling credit {others:.2})"
+        ));
+    }
+    None
 }
 
 pub(crate) struct SpendGuard<'a> {
@@ -368,6 +413,12 @@ impl<'a> SpendGuard<'a> {
 
     fn ensure_budget_recorded(&self, plan_id: &str, now: i64) -> Result<bool> {
         if self.recorded_budgets.borrow().contains(plan_id) {
+            return Ok(false);
+        }
+        if let Some(existing) = self.db.latest_budget(plan_id)?
+            && (existing.budget_usd - self.policy.budget_usd).abs() <= RATE_EPSILON
+            && (existing.max_burn - self.policy.max_burn_usd_per_hour).abs() <= RATE_EPSILON
+        {
             return Ok(false);
         }
         self.db.insert_budget(
@@ -1106,6 +1157,98 @@ impl<'a> SpendGuard<'a> {
         }
         Ok((delta, ledger))
     }
+
+    /// Admit a pool lease grant or mid-lease deadline extension on `pod_id` for `plan_id` up to `wanted_deadline`
+    /// (capped at `max_age_at`), enforcing Invariant 4 (design 3, 4.5, 5.5, 5.6):
+    /// 1. No halt latched (`halts` empty).
+    /// 2. Live balance read succeeds (401 latches `key`, failure refuses with `BalanceUnreadable`).
+    /// 3. `plan_id`'s billed spend + open commitment + new lease liability <= `plan_id`'s budget.
+    /// 4. Account balance - total live liability (with new deadline) >= reserve (`PREPAID`).
+    /// 5. `plan_id`'s live burn rate + this pod <= `max_burn_usd_per_hour`.
+    ///
+    /// On admission, atomically records `budgets`/`plan_limits`, updates `ledger.expires_at` to `admitted_deadline`,
+    /// and switches `pod_holders` to `plan_id`. Returns the admitted deadline (unix seconds).
+    pub(crate) fn admit_pool_deadline(
+        &self,
+        pod_id: &str,
+        plan_id: &str,
+        wanted_deadline: i64,
+        max_age_at: i64,
+    ) -> Result<Result<i64, SpendRefusal>> {
+        let balance_at = self.now();
+        let balance = match self.balance_for_claim() {
+            Ok(b) => b,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let outcome = self.db.spend_atomically(|| {
+            if !self.db.schema_is_current()? {
+                return Ok(Err(SpendRefusal::SchemaChanged));
+            }
+            let halts = self.db.spend_halts()?;
+            if !halts.is_empty() {
+                return Ok(Err(SpendRefusal::Halted(halts)));
+            }
+            let live = self.db.spend_live_pods()?;
+            let Some(pod) = live.iter().find(|p| p.pod_id == pod_id) else {
+                return Ok(Err(SpendRefusal::NoPodPrice {
+                    pod_id: pod_id.to_string(),
+                }));
+            };
+            let now = self.now();
+            let age_cap =
+                (pod.created_at + self.limits.max_pod_age.as_secs() as i64).min(max_age_at);
+            let target = wanted_deadline.min(age_cap);
+            if now >= age_cap || target <= now {
+                return Ok(Err(SpendRefusal::PodAgeExceeded {
+                    pod_id: pod_id.to_string(),
+                }));
+            }
+            let burns = self.db.spend_plan_burns()?;
+            let own_live = live_rate_of(&burns, plan_id);
+            let own = pod.holder == plan_id;
+            let added_rate = if own { 0.0 } else { pod.price_per_hr };
+            if own_live + added_rate > self.policy.max_burn_usd_per_hour + RATE_EPSILON {
+                return Ok(Err(SpendRefusal::OverBurnLimit {
+                    limit: self.policy.max_burn_usd_per_hour,
+                    live: own_live,
+                    pod: added_rate,
+                }));
+            }
+            let open = self.db.open_intents()?;
+            let delta_account_secs = (target - pod.expires_at).max(0);
+            let added_account_usd = pod.price_per_hr * delta_account_secs as f64 / 3600.0;
+            let added_plan_secs = if own {
+                delta_account_secs
+            } else {
+                (target - now).max(0)
+            };
+            let added_plan_usd = pod.price_per_hr * added_plan_secs as f64 / 3600.0;
+            if let Err(refusal) = self.check_budget(plan_id, &open, added_plan_usd, now)? {
+                return Ok(Err(refusal));
+            }
+            if let Err(refusal) =
+                self.check_reserve(&live, &open, balance, added_account_usd, 0.0, now)
+            {
+                return Ok(Err(refusal));
+            }
+            let inserted = self.ensure_budget_recorded(plan_id, now)?;
+            self.db
+                .upsert_plan_limit(plan_id, self.policy.max_burn_usd_per_hour, now)?;
+            self.db.spend_lease_pod(pod_id, plan_id, now, target)?;
+            Ok(Ok((target, inserted)))
+        })?;
+        match outcome {
+            Ok((target, inserted)) => {
+                if inserted {
+                    self.mark_budget_committed(plan_id);
+                }
+                self.remember_plan(plan_id);
+                self.record_baseline(balance, balance_at);
+                Ok(Ok(target))
+            }
+            Err(refusal) => Ok(Err(refusal)),
+        }
+    }
 }
 
 impl PodCreate for SpendGuard<'_> {
@@ -1310,12 +1453,12 @@ mod tests {
     use std::sync::atomic::{AtomicI64, Ordering};
 
     use super::*;
-    use crate::clock::{SystemClock, iso_from_secs};
+    use crate::clock::SystemClock;
     use crate::db::Run;
     use crate::runpod::intents::{MISS_SPACING_SECS, RESOLVE_AFTER_SECS};
     use crate::runpod::mock::{Mock, POD_WITHOUT_PRICE, pod_page};
     use crate::runpod::{CloudType, RunPod};
-    use crate::workflow::{delete_expired_warm_pods, halt_now, record_gone_pods};
+    use crate::workflow::{delete_reaping_ledger_pods, halt_now, record_gone_pods};
 
     const POST: &str = "POST /v2/pods";
     const LIST: &str = "GET /v2/pods";
@@ -1471,6 +1614,7 @@ mod tests {
             env: &env,
             network_volume_id: None,
             data_center_ids: &[],
+            min_cuda_version: None,
         })
     }
 
@@ -1852,33 +1996,19 @@ mod tests {
         assert_eq!(rig.mock.count(DELETE_POD_1), 1, "now deletes at once");
     }
 
-    /// Rent a pod as exec `run` and keep it warm with a window that has already ended.
+    /// Rent a pod as `run` and fence it `reaping` so the next reconcile pass attempts to delete it.
     fn rent_expired_warm(rig: &Rig, guard: &SpendGuard<'_>, run: &str) -> String {
         let pod = create_for(&rig.db, guard, run, run).unwrap();
         rig.db
-            .create_run(&Run {
-                id: run.into(),
-                kind: "exec".into(),
-                git_ref: "abc".into(),
-                scenario: "--test".into(),
-                repeats: 1,
-                models: vec![],
-                gpu_types: CLASS.into(),
-                image: "img".into(),
-                status: "running".into(),
-                pod_id: None,
-            })
+            .create_pod_record(&pod.id, CLASS, "COMMUNITY", Some(0.22), "img")
             .unwrap();
-        rig.db.set_pod(run, &pod.id, None, None).unwrap();
-        rig.db
-            .set_warm(run, &iso_from_secs(rig.clock.get() - 60))
-            .unwrap();
+        rig.db.fence_pod_reaping(&pod.id).unwrap();
         pod.id
     }
 
     /// The timer's pass with every delete refused: what latches a `teardown` halt.
     fn fail_the_expired_deletes(rig: &Rig) {
-        delete_expired_warm_pods(&rig.db, rig.clock.get(), |id| {
+        delete_reaping_ledger_pods(&rig.db, rig.clock.get(), |id| {
             Err(anyhow::anyhow!("delete_pod {id} failed (500): refused"))
         })
         .unwrap_err();
@@ -1909,7 +2039,6 @@ mod tests {
         guard.tick().unwrap();
 
         assert_eq!(rig.mock.count(DELETE_POD_1), 0, "the healthy pod runs on");
-        assert_eq!(rig.mock.count("DELETE /v2/pods/pod-2"), 0);
         let error = rig.create(&guard, "run-2").unwrap_err();
         assert!(
             matches!(
@@ -2612,6 +2741,7 @@ mod tests {
                                     env: &env,
                                     network_volume_id: None,
                                     data_center_ids: &[],
+                                    min_cuda_version: None,
                                 })
                                 .is_ok()
                         })
@@ -2821,6 +2951,7 @@ mod tests {
                 env: &env,
                 network_volume_id: None,
                 data_center_ids: &[],
+                min_cuda_version: None,
             })
             .unwrap_err();
 
@@ -2906,6 +3037,7 @@ mod tests {
                 env: &env,
                 network_volume_id: None,
                 data_center_ids: &[],
+                min_cuda_version: None,
             })
             .unwrap();
 
@@ -3296,7 +3428,6 @@ mod tests {
             owner: &actual_owner,
             pod_id: "pod-2",
             endpoint: Some(("1.2.3.4", 40001)),
-            warm: None,
         };
         let claim_res = rig
             .db
@@ -3793,7 +3924,6 @@ mod tests {
                     owner: &owner,
                     pod_id: &pod.id,
                     endpoint: Some(("1.2.3.4", 40001)),
-                    warm: None,
                 },
                 over_cap.claim_admission(),
             )
@@ -3934,7 +4064,6 @@ mod tests {
                     owner: &owner,
                     pod_id: &pod.id,
                     endpoint: Some(("1.2.3.4", 40001)),
-                    warm: None,
                 },
                 guard.claim_admission(),
             )

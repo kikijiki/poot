@@ -435,6 +435,10 @@ fn dispatch(
                 .get("count")
                 .and_then(Value::as_u64)
                 .unwrap_or(1) as u32;
+            let min_cuda_req = req_body["gpu"]
+                .get("minCudaVersion")
+                .and_then(Value::as_str)
+                .map(String::from);
             let disk_gb = req_body.get("disk").and_then(Value::as_u64).unwrap_or(40) as u32;
             let ports: Vec<String> = req_body
                 .get("ports")
@@ -498,6 +502,20 @@ fn dispatch(
                     None,
                 );
             };
+            if let Some(req_cuda) = min_cuda_req.as_deref()
+                && let (Ok(floor), Ok(host_cuda)) = (
+                    req_cuda.parse::<crate::cuda::CudaVersion>(),
+                    offer.cuda_version.parse::<crate::cuda::CudaVersion>(),
+                )
+                && host_cuda < floor
+            {
+                return WireReply::problem(
+                    400,
+                    "Bad Request",
+                    "There are no instances available with the requested specifications",
+                    None,
+                );
+            }
             let cost_per_hr = unit_price * f64::from(gpu_count);
 
             // Check `create_500_but_created` fault: create the pod AND return 500!
@@ -937,6 +955,7 @@ mod tests {
                     env: &empty,
                     network_volume_id: None,
                     data_center_ids: &[],
+                    min_cuda_version: None,
                 })
                 .unwrap();
             ids.push(pod.id);

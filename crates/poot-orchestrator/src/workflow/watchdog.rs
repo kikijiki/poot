@@ -727,6 +727,7 @@ mod tests {
                 env: &pod_env,
                 network_volume_id: None,
                 data_center_ids: &[],
+                min_cuda_version: None,
             })
             .unwrap()
     }

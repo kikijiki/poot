@@ -21,6 +21,8 @@ pub(crate) enum ScenarioMode {
     ProvisionExec,
     /// Drives the commit-before-act action-boundary loop with crash injection (`SC-011`, scenario `k`).
     ActionLoop,
+    /// Drives the real pool-of-one [`crate::scheduler::Scheduler`] Observe -> Decide -> Act loop (`SC-013`..`SC-016`).
+    PoolScheduler,
 }
 
 /// Top-level TOML scenario definition (design 9.4).
@@ -48,6 +50,12 @@ pub(crate) struct Scenario {
     pub(crate) provision_timeout_s: u64,
     #[serde(default = "default_poll_interval_s")]
     pub(crate) poll_interval_s: u64,
+    /// Pool idle TTL in seconds (`PoolScheduler` mode; default 900 = 15 min).
+    #[serde(default = "default_idle_ttl_secs")]
+    pub(crate) idle_ttl_secs: i64,
+    /// Scheduler tick cadence in seconds (`PoolScheduler` mode; default 30 s).
+    #[serde(default = "default_tick_secs")]
+    pub(crate) tick_secs: u64,
     #[serde(default)]
     pub(crate) foreign_pods: Vec<ForeignPodSpec>,
     #[serde(default)]
@@ -85,6 +93,12 @@ fn default_provision_timeout_s() -> u64 {
 }
 fn default_poll_interval_s() -> u64 {
     15
+}
+fn default_idle_ttl_secs() -> i64 {
+    900
+}
+fn default_tick_secs() -> u64 {
+    30
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -221,6 +235,24 @@ pub(crate) struct ScenarioJob {
     /// Job execution budget in virtual seconds (bounds pod deadline during lease).
     #[serde(default = "default_job_budget_secs")]
     pub(crate) job_budget_secs: u64,
+    /// Optional explicit GPU pool class id (`PoolScheduler` mode).
+    #[serde(default)]
+    pub(crate) class_id: Option<String>,
+    /// Optional content-addressed SHA-256 digest for uploads (`PoolScheduler` mode; enables cache-hit testing).
+    #[serde(default)]
+    pub(crate) upload_sha256: Option<String>,
+    /// Optional virtual timestamp offset (seconds from start) when this job is submitted (`PoolScheduler` mode).
+    #[serde(default)]
+    pub(crate) submit_at_secs: u64,
+    /// Optional hold duration in seconds (for `kind = "hold"`).
+    #[serde(default)]
+    pub(crate) hold_duration_secs: Option<u64>,
+    /// Optional early release delay after hold lease grant (seconds).
+    #[serde(default)]
+    pub(crate) hold_release_after_secs: Option<u64>,
+    /// Optional per-job budget override (defaults to `scenario.budget_usd`).
+    #[serde(default)]
+    pub(crate) budget_usd: Option<f64>,
 }
 
 fn default_job_kind() -> String {

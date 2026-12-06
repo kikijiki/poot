@@ -687,26 +687,37 @@ fn only_progress_restarts_the_stall_wait() {
     assert_eq!(health.waiting_since_for_test(), None);
 }
 
-/// POOT-1259: an encode step and an administration operation each restart the stall wait when they
-/// return. One encode job and two administration jobs are queued; with no sequence open they run one an
-/// iteration, an encode first. Each administration call finds a wait that began after the call before it
-/// ran.
+/// POOT-1259 / POOT-1699: an encode step, a generation step and an administration operation each restart
+/// the stall wait *after* they return, never before. One encode job, one administration job and one
+/// two-step generation job are queued: iteration 1 runs the encode job, opens the generation job and runs
+/// step 1; iteration 2 runs the administration job and then step 2. Each call sleeps 5 ms and records its
+/// completion instant after the sleep, and the call that runs next checks `waiting_since` before its own
+/// `progressed` runs.
 ///
-/// Mutations: drop the `progressed` call after `ServeEngine::encode`, or the one after
-/// `ServeEngine::admin`; the next call's wait began before the call it follows.
+/// Mutations: drop `progressed` after `ServeEngine::encode` or `ServeEngine::admin`, or move `progressed`
+/// before `ServeEngine::encode` or `ServeEngine::admin`; the following call observes a `waiting_since`
+/// earlier than the preceding call's completion instant.
 #[test]
 fn an_encode_step_and_an_administration_operation_restart_the_stall_wait() {
-    /// `(call, when the wait it found began, when it ran)`.
+    /// `(call, when the wait it found began, when it finished)`.
     type Calls = Arc<Mutex<Vec<(&'static str, Instant, Instant)>>>;
     fn note(health: &EngineHealth, calls: &Calls, call: &'static str) {
         let since = health.waiting_since_for_test().expect("a queued job waits");
-        calls.lock().unwrap().push((call, since, Instant::now()));
-        // The call takes a while, so a wait from before it is not read as one from after.
-        std::thread::sleep(Duration::from_millis(2));
+        // Sleep before recording completion, so moving `progressed` before this call leaves `waiting_since`
+        // strictly earlier than `finished`.
+        std::thread::sleep(Duration::from_millis(5));
+        let finished = Instant::now();
+        calls.lock().unwrap().push((call, since, finished));
     }
     let health = EngineHealth::serving_for_test("fake", 1, 64);
     let calls = Calls::default();
-    let mut engine = RecordingEngine::new(1);
+    let mut engine = RecordingEngine::new(1).on_step({
+        let (health, calls) = (health.clone(), Arc::clone(&calls));
+        move |_, _| {
+            note(&health, &calls, "step");
+            Ok(())
+        }
+    });
     engine.on_encode = {
         let (health, calls) = (health.clone(), Arc::clone(&calls));
         Box::new(move |_| {
@@ -729,30 +740,29 @@ fn an_encode_step_and_an_administration_operation_restart_the_stall_wait() {
         cancel: Arc::default(),
     }))
     .unwrap();
-    let mut admin_answers = Vec::new();
-    for _ in 0..2 {
-        let (reply, answer) = mpsc::channel();
-        tx.send(EngineMsg::Admin(crate::types::AdminJob {
-            request: crate::types::AdminRequest::List,
-            reply,
-        }))
-        .unwrap();
-        admin_answers.push(answer);
-    }
+    let (admin_reply, _admin_answer) = mpsc::channel();
+    tx.send(EngineMsg::Admin(crate::types::AdminJob {
+        request: crate::types::AdminRequest::List,
+        reply: admin_reply,
+    }))
+    .unwrap();
+    let (gen_job, gen_submitted) = JobSpec::new("ab", 2).build();
+    tx.send(EngineMsg::Generate(Box::new(gen_job))).unwrap();
     drop(tx);
     let metrics = test_metrics("progress-after-calls");
     let exit = run_engine(&mut engine, &rx, &metrics, &health);
     assert!(matches!(exit, Exit::Shutdown), "{exit:?}");
+    assert!(matches!(outcome(&gen_submitted).1, GenEvent::Done(..)));
     let calls = calls.lock().unwrap().clone();
     let order: Vec<&str> = calls.iter().map(|&(call, ..)| call).collect();
-    assert_eq!(order, ["encode", "admin", "admin"]);
+    assert_eq!(order, ["encode", "step", "admin", "step"]);
     for pair in calls.windows(2) {
-        let [(before, _, ran), (after, since, _)] = pair else {
+        let [(before, _, finished), (after, since, _)] = pair else {
             unreachable!("windows of two")
         };
         assert!(
-            since >= ran,
-            "the {after} call's wait began before the {before} call before it ran"
+            since >= finished,
+            "the {after} call's wait began before the {before} call before it finished"
         );
     }
 }
@@ -948,4 +958,113 @@ fn a_loop_that_completes_steps_is_not_stalled_however_long_its_work_runs() {
     );
     assert!(matches!(outcome(&submitted).1, GenEvent::Done(..)));
     thread.join().expect("the loop ends once the work is done");
+}
+
+/// After an engine fault (a faulting step, a failed release in `fail_slot`, or a panicking step), no
+/// sequence holds a decode slot of a running loop: `poot_batch_size` is reset to 0 before any terminal
+/// failure event is sent (and before `/health` turns `dead` on a panic), while `kv_used_blocks` keeps
+/// reporting the unreleased KV blocks.
+///
+/// Mutations: omit the gauge refresh / `batch_size` reset in `fail_everything`, in `fail_slot` when
+/// `release` fails, or on panic in `run_engine_thread`; `batch_size` keeps its pre-fault non-zero count.
+#[test]
+fn an_engine_fault_resets_batch_size_to_zero() {
+    // 1. A faulting step after step 1 published `batch_size == 2`: `fail_everything` resets `batch_size`
+    //    to 0 before sending any failure event, while `kv_used_blocks` keeps the 2 unreleased blocks.
+    {
+        terminal_delivery_probe::reset();
+        let mut engine = RecordingEngine::new(2).on_step(|step, _| {
+            if step == 2 {
+                return Err(faulted("device lost"));
+            }
+            Ok(())
+        });
+        let (exit, metrics, submitted) = serve(
+            &mut engine,
+            vec![JobSpec::new("ab", 4), JobSpec::new("cd", 4)],
+        );
+        assert!(matches!(exit, Exit::Fault(_)), "{exit:?}");
+        for req in &submitted {
+            assert!(matches!(outcome(req).1, GenEvent::Failed(_)));
+        }
+        let failures = terminal_delivery_probe::failures();
+        assert_eq!(failures.len(), 2);
+        assert_eq!(
+            failures.iter().map(|s| s.batch_size).collect::<Vec<_>>(),
+            vec![0, 0],
+            "fail_everything resets batch_size before delivering any Failed event"
+        );
+        assert_eq!(
+            failures
+                .iter()
+                .map(|s| s.kv_used_blocks)
+                .collect::<Vec<_>>(),
+            vec![2, 2],
+            "nothing was released on a fault, so KV blocks stay counted"
+        );
+        assert_eq!(metrics.batch_size.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.cache.kv_used_blocks.load(Ordering::Relaxed), 2);
+    }
+
+    // 2. Step 2 is refused (`fail_slot`) after step 1 published `batch_size == 2`, and `release` itself
+    //    faults inside `fail_slot`: `batch_size` is 0 at the failure delivery of both slots and after exit.
+    {
+        terminal_delivery_probe::reset();
+        let mut engine = RecordingEngine::new(2).on_step(|step, _| {
+            if step == 2 {
+                return Err(refused());
+            }
+            Ok(())
+        });
+        engine.release_error = Some("release faulted".into());
+        let (exit, metrics, submitted) = serve(
+            &mut engine,
+            vec![JobSpec::new("ab", 4), JobSpec::new("cd", 4)],
+        );
+        assert!(
+            matches!(&exit, Exit::Fault(fault) if fault.call == EngineCall::Release),
+            "{exit:?}"
+        );
+        for req in &submitted {
+            assert!(matches!(outcome(req).1, GenEvent::Failed(_)));
+        }
+        let failures = terminal_delivery_probe::failures();
+        assert_eq!(failures.len(), 2);
+        assert_eq!(
+            failures.iter().map(|s| s.batch_size).collect::<Vec<_>>(),
+            vec![0, 0],
+            "a failed release in fail_slot resets batch_size before delivering Failed"
+        );
+        assert_eq!(metrics.batch_size.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.cache.kv_used_blocks.load(Ordering::Relaxed), 2);
+    }
+
+    // 3. Step 2 panics after step 1 published `batch_size == 1`: `run_engine_thread` resets `batch_size`
+    //    to 0 before publishing `Dead(Panicked)`.
+    {
+        let engine = RecordingEngine::new(1).on_step(|step, _| {
+            if step == 2 {
+                panic!("step panicked");
+            }
+            Ok(())
+        });
+        let health = EngineHealth::serving_for_test("fake", 1, 64);
+        let (tx, rx) = mpsc::channel::<EngineMsg>();
+        let metrics = Arc::new(test_metrics("panic-batch-size"));
+        let (job, submitted) = JobSpec::new("ab", 4).build();
+        tx.send(EngineMsg::Generate(Box::new(job))).unwrap();
+        drop(tx);
+        let engine = run_engine_thread(engine, rx, &metrics, &health);
+        assert!(matches!(
+            health.state(),
+            EngineState::Dead(Death::Panicked(_))
+        ));
+        assert!(submitted.replies.recv().is_err());
+        assert_eq!(
+            metrics.batch_size.load(Ordering::Relaxed),
+            0,
+            "a panicked engine loop leaves batch_size at 0"
+        );
+        drop(engine);
+    }
 }

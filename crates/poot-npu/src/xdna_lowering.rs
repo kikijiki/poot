@@ -562,7 +562,14 @@ pub fn region_link<'p>(
                     recipe.tiles().len()
                 ],
                 kg::AieRunPrograms::Roles(roles) => (0..recipe.tiles().len())
-                    .map(|t| AieTileProgram::from(&roles[t % roles.len()]))
+                    .map(|t| {
+                        let (first, carried) = &roles[t % roles.len()];
+                        AieTileProgram {
+                            body: first,
+                            carried: carried.as_ref(),
+                            last: None,
+                        }
+                    })
                     .collect(),
             };
             return Ok((recipe, programs));

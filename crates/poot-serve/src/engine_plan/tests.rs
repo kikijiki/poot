@@ -372,9 +372,17 @@ struct Gate {
     armed: Arc<AtomicBool>,
     entered: mpsc::Sender<()>,
     release: mpsc::Receiver<()>,
+    last_compile: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Gate {
+    fn note_compile(&self) {
+        if self.armed.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+            *self.last_compile.lock().expect("compile stamp") = Some(Instant::now());
+        }
+    }
+
     fn pass(&self) {
         if self.armed.load(Ordering::SeqCst) {
             // A keeper that is gone releases this call and every later one.
@@ -389,6 +397,7 @@ struct GateKeeper {
     armed: Arc<AtomicBool>,
     entered: mpsc::Receiver<()>,
     release: mpsc::Sender<()>,
+    last_compile: Arc<Mutex<Option<Instant>>>,
 }
 
 /// A gate, armed or not, and its keeper.
@@ -396,16 +405,19 @@ fn gate(armed: bool) -> (Gate, GateKeeper) {
     let armed = Arc::new(AtomicBool::new(armed));
     let (entered_tx, entered) = mpsc::channel();
     let (release, release_rx) = mpsc::channel();
+    let last_compile = Arc::new(Mutex::new(None));
     (
         Gate {
             armed: Arc::clone(&armed),
             entered: entered_tx,
             release: release_rx,
+            last_compile: Arc::clone(&last_compile),
         },
         GateKeeper {
             armed,
             entered,
             release,
+            last_compile,
         },
     )
 }
@@ -430,6 +442,9 @@ impl Executor for Probe {
         &self,
         limits: poot_graph_plan::CompileLimits,
     ) -> poot_graph_plan::DeviceOptions {
+        if let Some(gate) = &self.add_gate {
+            gate.note_compile();
+        }
         self.inner.device_options(limits)
     }
     fn device_memory(&self) -> Vec<poot_executor::DeviceMemory> {

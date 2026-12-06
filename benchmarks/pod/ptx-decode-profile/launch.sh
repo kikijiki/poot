@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# POOT-1319 launcher (LOCAL). Starts ONE secure-cloud pod, runs pod.sh on it detached, keeps the pod for follow-ups
-# until its keep-warm window ends (poot-orchestrator README).
+# POOT-1319 launcher (LOCAL). Submits ONE secure-cloud pod job to the pool scheduler, runs pod.sh on it detached, and
+# returns the results. The pool scheduler keeps the pod IDLE for its 15-minute idle TTL for follow-ups (or use
+# `poot-orchestrator hold --for ...`).
 #   launch.sh print | start | extract LOG DEST       (state the hourly price first; tear down BY ID afterwards)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -16,8 +17,8 @@ need_budget() { : "${BUDGET_USD:?BUDGET_USD must be set: the most this run may s
 setup='set -e; mkdir -p /root/bin; mv /root/poot-bench-runner /root/bin/; chmod +x /root/bin/* /root/pod.sh; (command -v patchelf >/dev/null || (apt-get update -qq && apt-get install -y -qq patchelf)) >/dev/null 2>&1; patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 /root/bin/poot-bench-runner 2>/dev/null || true'
 cmd='setsid nohup bash /root/pod.sh >/root/sweep.out 2>&1 </dev/null & n=0; while [ ! -e /root/results/SWEEP_DONE ] && [ "$n" -lt '"$WAIT_CEILING_S"' ]; do sleep 20; n=$((n+20)); done; echo ===RESULTS-TGZ-BEGIN===; base64 -w0 /root/results.tgz; echo; echo ===RESULTS-TGZ-END==='
 args=(exec --budget-usd "$BUDGET_USD" --image ghcr.io/kikijiki/poot-bench:latest --gpu-count 1 --gpu-types "$GPU_TYPES" --cloud SECURE
-  --max-price-per-hour "${MAX_PRICE:-3.0}" --container-disk-gb 200 --provision-timeout-s 1800 --ssh-timeout-s 900
-  --keep-warm "${KEEP_WARM_MIN:-240}" --keep --max-cmd "${MAX_CMD:-5h}" --pod-ttl "${POD_TTL_MIN:-480}"
+  --max-price-per-hour "${MAX_PRICE:-3.0}" --container-disk-gb 200 --provision-timeout-s 1800
+  --max-cmd "${MAX_CMD:-5h}"
   --upload "$STAGE/poot-bench-runner:/root/poot-bench-runner" --upload "$HERE/pod.sh:/root/pod.sh"
   --setup "$setup" --cmd "$cmd")
 case "${1:-}" in

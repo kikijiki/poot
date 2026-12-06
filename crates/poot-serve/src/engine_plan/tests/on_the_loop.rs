@@ -53,7 +53,7 @@ impl Running {
                         capacity_bytes: None,
                         host_free: None,
                         unified_host_floor: false,
-                        answers_picks: true,
+                        answers_picks: model.schema().step().is_some(),
                     }),
                     add_entries: Arc::default(),
                     add_gate,
@@ -131,11 +131,20 @@ fn through_each_entry(
         match adds.entered.recv_timeout(Duration::from_millis(10)) {
             Ok(()) => {
                 entries += 1;
+                let since = engine
+                    .health
+                    .waiting_since_for_test()
+                    .expect("an administration job is work");
+                let compiled = adds
+                    .last_compile
+                    .lock()
+                    .expect("compile stamp")
+                    .expect("each new adapter entry compiles before add_entry");
+                assert!(
+                    since < compiled,
+                    "entry {entries} restarted the stall wait before executor.add_entry finished"
+                );
                 if let Some(released) = released {
-                    let since = engine
-                        .health
-                        .waiting_since_for_test()
-                        .expect("an administration job is work");
                     assert!(
                         since >= released,
                         "completing entry {} did not restart the stall wait: the wait had run since \
@@ -287,4 +296,147 @@ fn each_prepared_entry_of_a_lora_load_or_unload_restarts_the_stall_wait() {
     for dir in [first, second] {
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// A request refused with `NoRoom` after `Driver::open` evicted unreferenced cached prefixes still
+/// publishes the freed KV blocks when no sequence is open, so `poot_kv_cache_blocks_used` and
+/// `poot_kv_cache_usage_ratio` drop back to 0 instead of keeping the evicted prefix's blocks.
+///
+/// Mutation: omit `self.refresh_gauges()` before `reject_job` on `Opening::NoRoom` in `Scheduler::admit`;
+/// the idle pool keeps reporting 1 used block (`0.5` ratio) after the prefix was evicted.
+#[test]
+fn a_request_refused_for_lack_of_kv_room_publishes_the_prefix_blocks_it_evicted() {
+    let model = fixture_model();
+    let (engine_tx, queue) = mpsc::channel::<EngineMsg>();
+    let (started_tx, started_rx) = mpsc::channel();
+    let health = EngineHealth::starting();
+    let thread = {
+        let (model, health) = (Arc::clone(&model), health.clone());
+        std::thread::spawn(move || {
+            let executor = Probe {
+                inner: Engine::new(FixtureDevice {
+                    target: spirv_target(),
+                    memory: MemoryCounters::new(),
+                    inflate_state: 0,
+                    loaded_kernels: None,
+                    free_bytes: Some(u64::MAX / 2),
+                    capacity_bytes: None,
+                    host_free: None,
+                    unified_host_floor: false,
+                    answers_picks: true,
+                }),
+                add_entries: Arc::default(),
+                add_gate: None,
+                step_gate: None,
+            };
+            let rows = [NonZeroUsize::MIN];
+            let max_seq = NonZeroUsize::new(64).expect("nonzero");
+            let options = driver_options(
+                &model,
+                Workload::Generate {
+                    rows: rows[0],
+                    max_seq,
+                },
+                DraftPolicy::Off,
+                None,
+                None,
+            );
+            let pool = PoolShape {
+                blocks: NonZeroUsize::new(2).expect("nonzero"),
+                max_seqs: rows[0],
+            };
+            let driver = Driver::new(Arc::clone(&model), Box::new(executor), options)
+                .expect("driver opens")
+                .prepare(&ServingShapes {
+                    layout: AdmittedKvLayout::Paged(pool),
+                    rows: &rows,
+                    heads: &[EntrySuffix::GREEDY],
+                    warm: Warm::Admitted,
+                    windows: &[],
+                    adapters: &[],
+                    chain: None,
+                })
+                .expect("shapes prepare");
+            let caps = driver.caps().expect("prepared").clone();
+            let metrics = Arc::new(test_metrics("evicted-prefix-no-room"));
+            metrics.cache.kv_total_blocks.store(2, Ordering::Relaxed);
+            let view = EngineView::new(caps);
+            started_tx
+                .send(Arc::clone(&metrics))
+                .expect("the row waits");
+            run_engine_thread(
+                DriverEngine::new(driver, model, view, &health),
+                queue,
+                &metrics,
+                &health,
+            );
+        })
+    };
+    let metrics = started_rx
+        .recv_timeout(Duration::from_secs(120))
+        .expect("the engine started");
+
+    // 17 prompt tokens + 4 generated = 21 positions (2 blocks): finishes and caches 1 full 16-token block.
+    let first = submit_one(
+        &engine_tx,
+        &metrics,
+        GenerationRequest {
+            prompt: PromptInput::text(vec![1; 17]),
+            max_new: 4,
+            sampler: Sampler::greedy(),
+            stop: Vec::new(),
+            ignore_eos: true,
+            stream: false,
+            lora_adapter: AdapterRef::Base,
+        },
+        &|| false,
+        |_, _| GenerationControl::Continue(()),
+    )
+    .expect("two blocks fit the pool");
+    assert_eq!(first.tokens.len(), 4);
+    assert_eq!(
+        metrics
+            .cache
+            .prefix_registered_tokens
+            .load(Ordering::Relaxed),
+        16
+    );
+    assert_eq!(
+        kv_series(&metrics),
+        (1.0, 0.5),
+        "the cached prefix holds 1 of 2 blocks"
+    );
+
+    // 20 prompt tokens + 20 generated = 40 positions (3 blocks, within max_seq = 64): `Driver::open`
+    // evicts the cached prefix block and still answers `NoRoom` on the 2-block pool.
+    let err = submit_one(
+        &engine_tx,
+        &metrics,
+        GenerationRequest {
+            prompt: PromptInput::text(vec![2; 20]),
+            max_new: 20,
+            sampler: Sampler::greedy(),
+            stop: Vec::new(),
+            ignore_eos: true,
+            stream: false,
+            lora_adapter: AdapterRef::Base,
+        },
+        &|| false,
+        |_, _| GenerationControl::Continue(()),
+    )
+    .expect_err("three blocks exceed the two-block pool");
+    assert!(
+        err.to_string()
+            .contains("the KV pool cannot hold the request: 1 more blocks needed"),
+        "{err}"
+    );
+    assert_eq!(
+        kv_series(&metrics),
+        (0.0, 0.0),
+        "the evicted prefix block is no longer reported as in use"
+    );
+
+    drop(engine_tx);
+    thread.join().expect("the engine thread ends");
+    assert_eq!(kv_series(&metrics), (0.0, 0.0));
 }

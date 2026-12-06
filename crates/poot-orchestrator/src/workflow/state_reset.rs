@@ -24,19 +24,21 @@ use super::{
 };
 
 /// The units that run the dashboard's copy of the binary on this box, in the order they are stopped: the
-/// timers first, so they cannot start the reconcile or watchdog services again.
-pub(super) const DASHBOARD_UNITS: [&str; 5] = [
+/// timers first, so they cannot start the reconcile or watchdog services again, then the scheduler and dashboard.
+pub(super) const DASHBOARD_UNITS: [&str; 6] = [
     "poot-reconcile.timer",
     "poot-reconcile.service",
     "poot-watchdog.timer",
     "poot-watchdog.service",
+    "poot-scheduler.service",
     "poot-dashboard.service",
 ];
 
 /// What is started again, in this order, of what was stopped. The reconcile and watchdog services are oneshots:
 /// their timers start them.
-const STARTED_AGAIN: [&str; 3] = [
+const STARTED_AGAIN: [&str; 4] = [
     "poot-dashboard.service",
+    "poot-scheduler.service",
     "poot-reconcile.timer",
     "poot-watchdog.timer",
 ];

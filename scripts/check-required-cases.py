@@ -77,7 +77,7 @@ REQUIRED_DIR = ROOT / "scripts" / "required-device-cases"
 REQUIRED_CHECKPOINTS = ROOT / "scripts" / "required-checkpoint-cases.txt"
 
 # The non-device lanes whose required rows are in REQUIRED_CHECKPOINTS, and run under the profile `lane-<lane>`.
-CHECKPOINT_STYLE_LANES = ("checkpoint", "checkpoint-large", "npu-toolchain", "real-dims-long", "vpu-ttft")
+CHECKPOINT_STYLE_LANES = ("checkpoint", "checkpoint-large", "npu-toolchain", "real-dims-long", "vpu-ttft", "xdna-ttft")
 
 MODEL_FREE_LANE = "model-free"
 

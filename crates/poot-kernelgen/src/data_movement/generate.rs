@@ -60,6 +60,11 @@ pub fn movement_body(
             data_shapes.push(update_shape.clone());
             reads_index = matches!(index, UpdateIndex::Runtime);
         }
+        MovementOp::ScatterUpdate { src_shape } => {
+            data_shapes.push(spec.out_shape.clone());
+            data_shapes.push(src_shape.clone());
+            reads_index = true;
+        }
         // The rows are written in place into the output buffer, which already holds the base: the
         // kernel reads the source rows and the slot map, never the base.
         MovementOp::ScatterRows { src_shape, .. } => {
@@ -69,7 +74,7 @@ pub fn movement_body(
     }
     // The input an update or a row scatter writes from: its element type is `written` when the write converts.
     let written_input = match &spec.op {
-        MovementOp::UpdateSlice { .. } => Some(1),
+        MovementOp::UpdateSlice { .. } | MovementOp::ScatterUpdate { .. } => Some(1),
         MovementOp::WriteSlice { .. } | MovementOp::ScatterRows { .. } => Some(0),
         _ => None,
     };
@@ -348,6 +353,60 @@ impl Source<'_> {
                     };
                     cfg.assign(Place::local(value), Rvalue::Use(copy(written)));
                 });
+                value
+            }
+            MovementOp::ScatterUpdate { src_shape } => {
+                let inner: usize = out_shape[1..].iter().product();
+                let n_rows = src_shape[0];
+                let slots = self.index.expect("a scatter reads its slot map");
+                let row = if inner == 1 {
+                    flat
+                } else {
+                    cfg.bin(Ty::Usize, BinOp::Div, copy(flat), cu(inner))
+                };
+                let col = if inner == 1 {
+                    cfg.usize_const(0)
+                } else {
+                    cfg.bin(Ty::Usize, BinOp::Rem, copy(flat), cu(inner))
+                };
+                let row_i32 = cfg.let_(
+                    Ty::I32,
+                    Rvalue::Cast {
+                        to: Ty::I32,
+                        operand: copy(row),
+                    },
+                );
+                let kept = read_lane(cfg, storage, &self.inputs[0], flat);
+                let value = cfg.var(storage.unit_ty(), Rvalue::Use(copy(kept)));
+                let t = cfg.var(Ty::Usize, Rvalue::Use(cu(0)));
+                cfg.while_(
+                    |cfg| cfg.bin(Ty::Bool, BinOp::Lt, copy(t), cu(n_rows)),
+                    |cfg| {
+                        let slot = cfg.let_(Ty::I32, Rvalue::Use(Operand::Copy(elem(slots, t))));
+                        let hit = cfg.bin(Ty::Bool, BinOp::Eq, copy(slot), copy(row_i32));
+                        cfg.if_then(hit, |cfg| {
+                            let base = if inner == 1 {
+                                t
+                            } else {
+                                cfg.bin(Ty::Usize, BinOp::Mul, copy(t), cu(inner))
+                            };
+                            let src_idx = if inner == 1 {
+                                base
+                            } else {
+                                cfg.bin(Ty::Usize, BinOp::Add, copy(base), copy(col))
+                            };
+                            let written = match self.spec.written {
+                                Some(_) => {
+                                    read_written(cfg, self.spec, self.inputs[1].param, src_idx)
+                                }
+                                None => read_lane(cfg, storage, &self.inputs[1], src_idx),
+                            };
+                            cfg.assign(Place::local(value), Rvalue::Use(copy(written)));
+                        });
+                        let next_t = cfg.bin(Ty::Usize, BinOp::Add, copy(t), cu(1));
+                        cfg.assign(Place::local(t), Rvalue::Use(copy(next_t)));
+                    },
+                );
                 value
             }
             MovementOp::ScatterRows { .. } | MovementOp::WriteSlice { .. } => {

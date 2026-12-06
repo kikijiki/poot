@@ -98,22 +98,6 @@ impl<'a> Emitter<'a> {
                 let inst = match (op, is_float) {
                     (AtomicOp::Add, true) => "fadd",
                     (AtomicOp::Add, false) => "add",
-                    (AtomicOp::Min, true) => "fmin",
-                    (AtomicOp::Min, false) => "min",
-                    (AtomicOp::Max, true) => "fmax",
-                    (AtomicOp::Max, false) => "max",
-                    (AtomicOp::And, false) => "and",
-                    (AtomicOp::Or, false) => "or",
-                    (AtomicOp::Xor, false) => "xor",
-                    (AtomicOp::Exchange, _) => "xchg",
-                    (other_op, _) => {
-                        return Err(EmitRefusal::Atomic {
-                            workgroup: true,
-                            op: *other_op,
-                            llty: elem.clone(),
-                        }
-                        .into());
-                    }
                 };
                 let us = self.usize_llty();
                 let name = self.body.name.clone();
@@ -153,22 +137,6 @@ impl<'a> Emitter<'a> {
                 let inst = match (op, is_float) {
                     (AtomicOp::Add, true) => "fadd",
                     (AtomicOp::Add, false) => "add",
-                    (AtomicOp::Min, true) => "fmin",
-                    (AtomicOp::Min, false) => "min",
-                    (AtomicOp::Max, true) => "fmax",
-                    (AtomicOp::Max, false) => "max",
-                    (AtomicOp::And, false) => "and",
-                    (AtomicOp::Or, false) => "or",
-                    (AtomicOp::Xor, false) => "xor",
-                    (AtomicOp::Exchange, _) => "xchg",
-                    (other_op, _) => {
-                        return Err(EmitRefusal::Atomic {
-                            workgroup: false,
-                            op: *other_op,
-                            llty: elem_llty.clone(),
-                        }
-                        .into());
-                    }
                 };
                 let t = self.fresh();
                 let align = align_of(&elem_llty);
@@ -181,7 +149,7 @@ impl<'a> Emitter<'a> {
             }
             // Compare-and-swap on a workgroup-local (LDS) array element, returning the old value (spec 138).
             // Integer-only: LLVM `cmpxchg` rejects float operands and Vulkan has no float `OpAtomicCompareExchange`, so
-            // this type domain is narrower than the RMW atomics (which support float add/min/max); a float element gets a
+            // this type domain is narrower than the RMW atomics (which support float add); a float element gets a
             // named diagnostic. AieCore is rejected here (in `emit_rvalue`, not `emit_terminator`): a single AIE core has
             // no other CTA to CAS against, as for Barrier.
             //

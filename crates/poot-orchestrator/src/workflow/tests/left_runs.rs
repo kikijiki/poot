@@ -2,8 +2,8 @@
 //! a `run` finds it cannot resume. Both ask RunPod before they act. Here another process claims the run or its pod
 //! during that read, or tries to during the delete.
 
+use super::DuringRead;
 use super::pod_limits::{Account, HOUR};
-use super::warm_window::DuringRead;
 use super::*;
 use crate::db::ClaimRefused;
 
@@ -45,7 +45,6 @@ fn claim(
         owner: &claimant(),
         pod_id: "pod-1",
         endpoint: Some(("1.2.3.4", 40022)),
-        warm: None,
     };
     db.claim_pod(&claim, admit)
         .unwrap()

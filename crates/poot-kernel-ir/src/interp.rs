@@ -1391,12 +1391,6 @@ fn bitcast(to: &Ty, a: Scalar) -> Result<Scalar, Fault> {
 fn atomic(op: AtomicOp, old: Scalar, operand: Scalar) -> Result<Scalar, Fault> {
     match op {
         AtomicOp::Add => binary(BinOp::Add, old, operand),
-        AtomicOp::Min => binary(BinOp::Min, old, operand),
-        AtomicOp::Max => binary(BinOp::Max, old, operand),
-        AtomicOp::And => binary(BinOp::BitAnd, old, operand),
-        AtomicOp::Or => binary(BinOp::BitOr, old, operand),
-        AtomicOp::Xor => binary(BinOp::BitXor, old, operand),
-        AtomicOp::Exchange => Ok(operand),
     }
 }
 
@@ -1594,44 +1588,6 @@ mod tests {
         let mut seen = u32s(&buffers[1]);
         seen.sort_unstable();
         assert_eq!(seen, (0..groups * wg).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn atomic_exchange_max_min_and_bit_ops_update_the_cell() {
-        // A single lane applying one op: cell 0b1100, operand 0b1010.
-        let cases = [
-            (AtomicOp::Exchange, 0b1010),
-            (AtomicOp::Max, 0b1100),
-            (AtomicOp::Min, 0b1010),
-            (AtomicOp::And, 0b1000),
-            (AtomicOp::Or, 0b1110),
-            (AtomicOp::Xor, 0b0110),
-        ];
-        for (op, want) in cases {
-            // _1 cell, _2 zero, _3 old
-            let body = body_of(
-                1,
-                vec![buffer_ty(Ty::U32), Ty::Usize, Ty::U32],
-                vec![block(
-                    vec![
-                        assign(2, Rvalue::Use(cusize(0))),
-                        assign(
-                            3,
-                            Rvalue::GlobalAtomic {
-                                place: element_of(1, 2),
-                                value: cu32(0b1010),
-                                op,
-                            },
-                        ),
-                    ],
-                    Terminator::Return,
-                )],
-                [1, 1, 1],
-            );
-            let mut buffers = [Buffer::from_u32s(&[0b1100])];
-            run(&body, [1, 1, 1], &mut buffers).unwrap();
-            assert_eq!(u32s(&buffers[0]), vec![want], "{op:?}");
-        }
     }
 
     #[test]

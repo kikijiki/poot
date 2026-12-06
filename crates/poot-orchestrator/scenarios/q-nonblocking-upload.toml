@@ -1,0 +1,65 @@
+# Scenario q (design 9.5, SC-015): non-blocking 1.8 GB upload on a 3 MB/s link.
+# Upload spans 600 s across 20 scheduler ticks; every tick completes in <= 60 s virtual time while lease
+# heartbeats continue; a second job with the same SHA-256 hits `/workspace/cache/<sha256>` on the reused pod.
+id = "q-nonblocking-upload"
+description = "1.8 GB upload at 3 MB/s stays non-blocking (<= 60 s ticks) with heartbeats and content-addressed cache hit"
+mode = "pool_scheduler"
+seed = 1
+balance_usd = 25.0
+billing_mode = "PREPAID"
+budget_usd = 5.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 120
+provision_timeout_s = 900
+idle_ttl_secs = 900
+tick_secs = 30
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 25
+uplink_mbps = 3.0
+exec_duration_secs = 10
+
+[[jobs]]
+id = "exec-q-1"
+kind = "exec"
+class_id = "rtx3090-pool"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 30
+cmd = "echo first-upload"
+upload_bytes = 1800000000
+upload_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+job_budget_secs = 2400
+submit_at_secs = 0
+
+[[jobs]]
+id = "exec-q-2"
+kind = "exec"
+class_id = "rtx3090-pool"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 30
+cmd = "echo cached-upload"
+upload_bytes = 1800000000
+upload_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+job_budget_secs = 2400
+submit_at_secs = 0
+
+[expect]
+outcome = "completed"
+pods_created_min = 1
+pods_created_max = 1
+max_tick_virtual_secs = 60

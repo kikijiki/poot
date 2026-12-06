@@ -67,9 +67,8 @@ pub(crate) struct ProvisionCfg<'a> {
     /// The state database's pod prefix and the run the pods belong to; each attempt is one pod.
     pub(crate) owner: &'a PodOwnerPrefix,
     pub(crate) run_id: &'a str,
-    /// The lowest host CUDA version a pod may report, or `None` for no filter (the default). RunPod's
-    /// `allowedCudaVersions` enum stops at 13.0, so this is checked on the pod's reported `cudaVersion` after the
-    /// create, not sent.
+    /// The lowest host CUDA version a pod may report, or `None` for no filter (the default). Sent via RunPod REST
+    /// v2 `gpu.minCudaVersion` (`major.minor`) and also verified on the pod's reported `cudaVersion` after create.
     pub(crate) min_cuda: Option<CudaVersion>,
     /// Pod-side dead-man limits (`POOT_DEADLINE_UNIX` and `POOT_MAX_AGE_UNIX`) written into every create body.
     pub(crate) deadman: DeadmanLimits,
@@ -170,7 +169,7 @@ pub(super) fn cuda_floor(explicit: Option<CudaVersion>, image: &str) -> Option<C
 }
 
 /// [`cuda_floor`] with the label source given.
-pub(super) fn floor_for(
+pub(crate) fn floor_for(
     explicit: Option<CudaVersion>,
     image: &str,
     labels: &dyn ImageLabels,
@@ -548,6 +547,7 @@ pub(super) fn create_in_first_cloud<P: PodCreate + ?Sized>(
             create_deadman_env(checks.clock.now().as_secs(), cfg.timeout_s, cfg.deadman);
         attempt_env.insert("POOT_DEADLINE_UNIX".to_string(), deadline_unix.to_string());
         attempt_env.insert("POOT_MAX_AGE_UNIX".to_string(), max_age_unix.to_string());
+        let min_cuda_str = cfg.min_cuda.map(CudaVersion::major_minor);
         let spec = CreateSpec {
             owner: cfg.owner,
             run_id: cfg.run_id,
@@ -561,6 +561,7 @@ pub(super) fn create_in_first_cloud<P: PodCreate + ?Sized>(
             env: &attempt_env,
             network_volume_id: cfg.network_volume_id,
             data_center_ids: cfg.data_center_ids,
+            min_cuda_version: min_cuda_str.as_deref(),
         };
         match rent(pods, &spec, checks.clock, cfg.give_up_after) {
             // A wait for an unresolved create ended without its outcome, or a request/key/account/halt refusal
@@ -977,5 +978,9 @@ pub(super) fn provision<P: PodCreate + ?Sized>(
         },
         clock,
     )?;
+    log(format!(
+        "endpoint up: {}:{} (pod {}, {})",
+        pod.host, pod.port, pod.pod_id, pod.placement
+    ));
     Ok((pod.pod_id, pod.host, pod.port))
 }

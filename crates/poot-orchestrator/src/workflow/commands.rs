@@ -140,15 +140,32 @@ pub(crate) fn reconcile_for_status(db: &Db) {
 }
 
 pub(crate) fn cmd_status(db: &Db, state_db: &str) -> Result<()> {
-    use std::io::Write as _;
+    let stdout = std::io::stdout();
+    write_status(db, state_db, &mut stdout.lock())
+}
 
+pub(crate) fn write_status(db: &Db, state_db: &str, out: &mut impl std::io::Write) -> Result<()> {
+    let state_id = db.state_id()?;
+    let pod_prefix = db.pod_owner_prefix()?;
     let runs = db.recent_runs(20)?;
     let pods = db.live_pods()?;
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
+    let leader = db.scheduler_leader()?;
+    let active_jobs = db.active_jobs()?;
+    let active_leases = db.active_leases()?;
     let write_result = (|| -> std::io::Result<()> {
-        // Print the resolved DB path so a split-state bug is visible.
+        // Print the resolved DB path, state id, and pod prefix so a split-state bug or foreign pod is visible.
         writeln!(out, "state db: {state_db}")?;
+        writeln!(out, "state id: {state_id} (pod prefix: {pod_prefix})")?;
+        if let Some(l) = &leader {
+            writeln!(
+                out,
+                "scheduler: pid {} on {} (hb {}, liveness {:?})",
+                l.owner.pid,
+                l.owner.hostname,
+                crate::clock::iso_from_secs(l.heartbeat_at),
+                l.owner.local_liveness()
+            )?;
+        }
         for (run, updated) in runs {
             let owner = match db.run_owner(&run.id) {
                 Ok(Some(o)) => format!(
@@ -172,6 +189,31 @@ pub(crate) fn cmd_status(db: &Db, state_db: &str) -> Result<()> {
                 owner,
                 run.models.join(","),
                 updated
+            )?;
+        }
+        for job in &active_jobs {
+            writeln!(
+                out,
+                "job {}  {:6}  {:10}  class={}  pod={}  lease={}",
+                job.id,
+                job.kind.as_str(),
+                job.state.as_str(),
+                job.class_id,
+                job.pod_id.as_deref().unwrap_or("-"),
+                job.lease_token
+                    .map_or_else(|| "-".to_string(), |t| t.to_string())
+            )?;
+        }
+        for lease in &active_leases {
+            writeln!(
+                out,
+                "lease #{}  {:8}  job={}  pod={}  expires={}  deadman={}",
+                lease.token,
+                lease.state.as_str(),
+                lease.job_id,
+                lease.pod_id,
+                crate::clock::iso_from_secs(lease.expires_at),
+                crate::clock::iso_from_secs(lease.deadline_at),
             )?;
         }
         for pod in &pods {

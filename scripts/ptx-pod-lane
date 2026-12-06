@@ -32,18 +32,11 @@
 # such as POOT-TP-LAUNCH-COST, comes from an optimized build and says so. Run the default build for correctness.
 # --calibrate also ships the `calibrate_launch` example and runs `scripts/calibrate-launch ptx` (tilings, indexed, gemv) on
 # the pod before the device lane (--calibrate-modes "fragment dense" picks other modes), and brings the raw rows and fitted entries back as calibrate/ (POOT-1490).
-# --keep-warm MINUTES (at most 240) passes `exec --keep-warm` to the orchestrator: the pod is NOT torn down when this run's
-# command ends but kept for that many minutes, and the next `exec` with the same image adopts it (no provision, no 30 GB
-# image pull). Use it for any multi-step session (a hold, an ABBA, a red/green on one pod): every step but the last needs it,
-# because a plain `exec` deletes its pod the moment its command exits, which strands a session still in progress. The last
-# step without --keep-warm tears the pod down at once. Otherwise the kept pod bills until it is removed, which needs no
-# session: once the window ends, `poot-orchestrator reconcile` (this box: poot-reconcile.timer, every 10 minutes, while the
-# box is up and the user manager holds RUNPOD_API_KEY), `reap` or the next `exec` delete it, and the pod's own timer
-# removes it 5 minutes after the window even with the box off. After a command that failed the window is at most 5 minutes.
-# A delete that fails latches a spend halt that refuses new pods until the owner clears it. The exec's last line (above
-# this script's own) gives both times.
+# Pods are managed by the orchestrator's pool scheduler (`poot-orchestrator scheduler` / `poot-scheduler.service`):
+# after a command finishes, the pod returns to IDLE for the pool's 15-minute idle TTL so sequential runs with the same
+# GPU class reuse it without re-provisioning or re-pulling the image, and unchanged uploads hit `/workspace/cache/<sha256>`.
 # Every exec runs with a kernel cache of its own (`poot-orchestrator exec` exports a new, empty POOT_KERNEL_CACHE_DIR), so a
-# kept-warm pod does not hand this lane the kernels of an earlier exec (a step compiles cold).
+# reused pool pod does not hand this lane the kernels of an earlier exec (a step compiles cold).
 # --no-device-lane runs only the checkpoint rows, speed runs or calibration (no `test-device-ptx`, kernelgen emit,
 # ptx-check or gate). It excludes --bank-case: the pod runs the bank cases after the device lane.
 #
@@ -69,16 +62,8 @@
 # and releases it before the pod, whose wait is long and not heavy, so do not wrap it in flock. Needs RUNPOD_API_KEY.
 # Environment: PTX_POD_BUDGET_USD (required, USD: the orchestrator's SpendGuard refuses a pod that could pass it),
 # PTX_POD_GPU_TYPES (tried in order), PTX_POD_MAX_PRICE (USD/h, default 1.0), PTX_POD_MAX_CMD (default 3h),
-# PTX_POD_WORK (default target/ptx-pod-lane), PTX_POD_DISK_GB (container disk, default 40; checkpoints need more),
-# PTX_POD_TTL_MINUTES (see "Pod lifetime").
-# Pod lifetime: the pod removes itself after this many minutes, counted from BEFORE the uploads (with --keep-warm the
-# command's end moves that to 5 minutes after the window, never later). Unset, outside
-# --checkpoint-lane: the orchestrator's default, --max-cmd + --keep-warm + 30 min. With --checkpoint-lane the default is
-# --max-cmd + --keep-warm + 120 min (30 for setup, 90 for the upload of about 9 GB at 2 MB/s or better), at least 300.
-# A PTX_POD_TTL_MINUTES shorter than --max-cmd + --keep-warm + 30 min (120 with --checkpoint-lane) is refused. The
-# orchestrator reserves price x (lifetime + 20 min provisioning) of PTX_POD_BUDGET_USD before it creates the pod:
-# 5.33 times the hourly price at 300 min; the script prints the figure when it sets the lifetime.
-# Prints the pod id, its price and the teardown line from the orchestrator.
+# PTX_POD_WORK (default target/ptx-pod-lane), PTX_POD_DISK_GB (container disk, default 40; checkpoints need more).
+# Prints the pod id, its price and the job status lines from the orchestrator.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -90,7 +75,6 @@ work=${PTX_POD_WORK:-target/ptx-pod-lane}
 passes=3
 calibrate=
 calibrate_modes='tilings indexed gemv'
-keep_warm=
 speed_model=
 multi_gpu=
 release=()
@@ -116,8 +100,7 @@ while [ $# -gt 0 ]; do
       device_lane=; shift ;;
     --release) release=(--release); shift ;;
     --no-device-lane) device_lane=; no_device_lane=1; shift ;;
-    --keep-warm) keep_warm=$2; shift 2 ;;
-    *) echo "usage: $0 [--bank-case ID]... [--passes N] [--models MANIFEST --checkpoint-filter FILTERSET] [--checkpoint-lane [--models MANIFEST]] [--speed MODEL] [--keep-warm MINUTES] [--no-device-lane] [--two-gpu|--four-gpu [--release]]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--bank-case ID]... [--passes N] [--models MANIFEST --checkpoint-filter FILTERSET] [--checkpoint-lane [--models MANIFEST]] [--speed MODEL] [--no-device-lane] [--two-gpu|--four-gpu [--release]]" >&2; exit 2 ;;
   esac
 done
 if [ -n "$checkpoint_lane" ]; then
@@ -153,30 +136,6 @@ fi
 if [ -n "$calibrate" ] && [ -z "${calibrate_modes//[[:space:]]/}" ]; then echo "--calibrate-modes names no mode" >&2; exit 2; fi
 if [ -z "$device_lane" ] && [ -z "$checkpoint_filter" ] && [ -z "$speed_model" ] && [ -z "$multi_gpu" ] && [ -z "$calibrate" ]; then
   echo "--no-device-lane needs --checkpoint-filter or --calibrate: nothing would run" >&2; exit 2
-fi
-
-# the pod's lifetime ("Pod lifetime" above); empty leaves the orchestrator's own default
-minutes_of() { # a --max-cmd value in the orchestrator's grammar (90s, 30m, 2h), in minutes rounded up
-  [[ $1 =~ ^([0-9]+)([smh])$ ]] || return 1
-  local n=$((10#${BASH_REMATCH[1]}))
-  case ${BASH_REMATCH[2]} in s) echo $(((n + 59) / 60)) ;; m) echo "$n" ;; h) echo $((n * 60)) ;; esac
-}
-pod_ttl=${PTX_POD_TTL_MINUTES:-}
-if [ -n "$checkpoint_lane$pod_ttl" ]; then
-  cmd_min=$(minutes_of "$max_cmd") || { echo "PTX_POD_MAX_CMD must look like 90s, 30m or 2h, got '$max_cmd'" >&2; exit 2; }
-  [[ ${keep_warm:-0} =~ ^[0-9]+$ ]] || { echo "--keep-warm needs minutes, got '$keep_warm'" >&2; exit 2; }
-  warm_min=$((10#${keep_warm:-0}))
-  margin=30; [ -z "$checkpoint_lane" ] || margin=120
-  need=$((cmd_min + warm_min + margin))
-  need_text="--max-cmd $cmd_min + --keep-warm $warm_min + $margin for uploads and setup"
-  if [ -z "$pod_ttl" ]; then
-    pod_ttl=$((need > 300 ? need : 300))
-  else
-    [[ $pod_ttl =~ ^[0-9]+$ ]] || { echo "PTX_POD_TTL_MINUTES needs minutes, got '$pod_ttl'" >&2; exit 2; }
-    pod_ttl=$((10#$pod_ttl))
-    [ "$pod_ttl" -ge "$need" ] || { echo "PTX_POD_TTL_MINUTES=$pod_ttl is shorter than the $need min this run needs ($need_text)" >&2; exit 2; }
-  fi
-  echo "pod lifetime $pod_ttl min (needs at least $need: $need_text); the orchestrator reserves price x $((pod_ttl + 20)) min of PTX_POD_BUDGET_USD before it creates the pod"
 fi
 
 results=target/nextest/device-ptx/results.xml
@@ -298,7 +257,7 @@ if [ -n "$speed_model" ]; then uploads+=(--upload "$work/poot-bench-runner:/root
 exec_rc=0
 cargo run -q --release -p poot-orchestrator -- exec --budget-usd "$PTX_POD_BUDGET_USD" --image ghcr.io/kikijiki/poot-bench:latest --cloud secure \
   --gpu-types "$gpu_types" --max-price-per-hour "$max_price" --gpu-count "${multi_gpu:-1}" --max-cmd "$max_cmd" --container-disk-gb "$disk_gb" \
-  ${keep_warm:+--keep-warm "$keep_warm"} ${pod_ttl:+--pod-ttl "$pod_ttl"} "${uploads[@]}" --cmd 'bash /root/ptx-pod-lane-remote.sh' | tee "$work/exec.log" || exec_rc=$?
+  "${uploads[@]}" --cmd 'bash /root/ptx-pod-lane-remote.sh' | tee "$work/exec.log" || exec_rc=$?
 
 # 6. the results come back between markers. Whatever came back is saved and judged, even after a failure.
 status=0

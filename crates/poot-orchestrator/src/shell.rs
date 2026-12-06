@@ -7,11 +7,13 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use crate::clock::{Clock, Deadline, Timestamp};
 use crate::gather::POD_RESULTS;
 use crate::hardware::{Hardware, PROBE_COMMAND};
-use crate::ssh::{self, DeadlineError, Remote, SSH_UNREACHABLE};
+use crate::ssh::{self, DeadlineError, SSH_UNREACHABLE};
 
 /// Where the pod-side dead-man watcher reads its updated deadline (design 4.5).
 pub(crate) const POD_DEADLINE_PATH: &str = "/run/poot/deadline";
@@ -25,23 +27,9 @@ pub(crate) fn write_deadline_command(deadline_unix: Timestamp) -> String {
 }
 
 /// Where content-addressed uploaded artifacts live on a pool pod (design 2).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
-    )
-)]
 pub(crate) const POD_CACHE_DIR: &str = "/workspace/cache";
 
 /// Public HF CDN probe URL used by [`PodOp::MeasureUplink`] (15 s timed read to `/dev/null`).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
-    )
-)]
 pub(crate) const UPLINK_PROBE_URL: &str =
     "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/model.safetensors";
 
@@ -51,13 +39,13 @@ pub(crate) enum Detached<'a> {
     /// Download a HuggingFace model into `dest`.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "held for POOT-1679 (ADR-0121 stage 2 pool)")
+        expect(dead_code, reason = "held for POOT-1680 (ADR-0121 stage 3 bench jobs)")
     )]
     Download { model_id: &'a str, dest: &'a str },
     /// Convert a downloaded model to GGUF (`quant`) into `dest`.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "held for POOT-1679 (ADR-0121 stage 2 pool)")
+        expect(dead_code, reason = "held for POOT-1680 (ADR-0121 stage 3 bench jobs)")
     )]
     Convert {
         model_id: &'a str,
@@ -66,6 +54,8 @@ pub(crate) enum Detached<'a> {
     },
     /// Run a benchmark sweep with the given harness arguments.
     Sweep { args: &'a [String] },
+    /// Run an `exec` job command detached in `tmux`, capturing output to `log_file`.
+    Exec { cmd: &'a str, log_file: &'a str },
 }
 
 /// Typed operation executed against one pod (design 9.2).
@@ -85,10 +75,6 @@ pub(crate) enum PodOp<'a> {
     WriteDeadline(Timestamp),
     /// Upload a local artifact into the pod's content-addressed cache and link/copy to `remote`.
     /// Intended to be driven through the background operation runner so scheduler ticks never block.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "held for POOT-1679 (ADR-0121 stage 2 pool)")
-    )]
     Upload {
         local: &'a Path,
         remote: &'a str,
@@ -99,36 +85,26 @@ pub(crate) enum PodOp<'a> {
     /// Query whether a detached `tmux` session is still running or exited.
     SessionStatus(&'a str),
     /// Terminate a detached `tmux` session.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "held for POOT-1679 (ADR-0121 stage 2 pool)")
-    )]
     StopSession(&'a str),
     /// List which of the expected result set directories under `/opt/benchmarks/results` are complete.
     ListCompleteSets(&'a [String]),
     /// Copy a completed result set directory off the pod into `local`.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "held for POOT-1679 (ADR-0121 stage 2 pool)")
+        expect(
+            dead_code,
+            reason = "held for POOT-1680 (ADR-0121 stage 3 bench result fetches)"
+        )
     )]
     FetchSet { remote: &'a str, local: &'a Path },
     /// Read the partial progress file of an in-flight result set.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "held for POOT-1679 (ADR-0121 stage 2 pool)")
+        expect(dead_code, reason = "held for POOT-1680 (ADR-0121 stage 3 bench jobs)")
     )]
     ReadPartial(&'a str),
-    /// Run an arbitrary command (`exec` job).
-    Exec {
-        #[cfg_attr(
-            not(test),
-            expect(
-                dead_code,
-                reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
-            )
-        )]
-        cmd: &'a str,
-    },
+    /// Run a short bounded command on the pod.
+    Exec { cmd: &'a str },
 }
 
 /// Observed state of a detached `tmux` session on the pod.
@@ -173,33 +149,12 @@ pub(crate) enum PodError {
     Timeout,
     #[error("pod unreachable over SSH: {0}")]
     Unreachable(String),
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
-        )
-    )]
     #[error("remote command failed (rc={code}): {stderr}")]
     CommandFailed { code: i32, stderr: String },
     #[error("pod host fault: {0}")]
     HostFault(String),
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
-        )
-    )]
     #[error("parse error on pod reply: {0}")]
     Parse(String),
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
-        )
-    )]
     #[error("local transfer error: {0}")]
     Local(String),
 }
@@ -210,13 +165,6 @@ pub(crate) trait PodShell {
 }
 
 /// POSIX single-quote escaping for shell arguments rendered by [`SshShell`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
-    )
-)]
 pub(crate) fn shell_quote(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('\'');
@@ -232,13 +180,6 @@ pub(crate) fn shell_quote(raw: &str) -> String {
 }
 
 /// Exact rendered shell / SCP invocation for one [`PodOp`], pinned by unit tests.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
-    )
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RenderedOp {
     Ssh(String),
@@ -253,14 +194,17 @@ pub(crate) enum RenderedOp {
     },
 }
 
+/// Validate that `sha256` is strictly 64 lowercase hexadecimal characters before constructing cache paths.
+pub(crate) fn is_valid_sha256_hex(sha256: &str) -> bool {
+    sha256.len() == 64
+        && sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+static UPLOAD_NONCE: AtomicU64 = AtomicU64::new(1);
+
 /// Render a [`PodOp`] to the exact command string(s) [`SshShell`] sends over SSH/SCP.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
-    )
-)]
 pub(crate) fn render_op_command(op: &PodOp<'_>) -> RenderedOp {
     match op {
         PodOp::Ping => RenderedOp::Ssh("echo ok".to_string()),
@@ -283,14 +227,18 @@ pub(crate) fn render_op_command(op: &PodOp<'_>) -> RenderedOp {
             let cache_path = format!("{POD_CACHE_DIR}/{sha256}");
             let q_cache = shell_quote(&cache_path);
             let q_remote = shell_quote(remote);
-            let check_cache_cmd = format!(
-                "mkdir -p {POD_CACHE_DIR} && if [ -f {q_cache} ]; then ln -sf {q_cache} {q_remote} && echo HIT; else echo MISS; fi"
+            // Always materialize with an independent copy (reflink when supported) so mutating `remote`
+            // (e.g. `patchelf` / `chmod +x` on `--bin`) NEVER mutates the shared `/workspace/cache/<sha256>` entry.
+            let materialize_cmd = format!(
+                "mkdir -p \"$(dirname {q_remote})\" && (cp -f --reflink=auto {q_cache} {q_remote} 2>/dev/null || cp -f {q_cache} {q_remote})"
             );
-            let link_cmd = format!("ln -sf {q_cache} {q_remote}");
+            let check_cache_cmd = format!(
+                "mkdir -p {POD_CACHE_DIR} && if [ -f {q_cache} ]; then {materialize_cmd} && echo HIT; else echo MISS; fi"
+            );
             RenderedOp::Upload {
                 check_cache_cmd,
                 cache_path,
-                link_cmd,
+                link_cmd: materialize_cmd,
             }
         }
         PodOp::StartDetached { session, job } => {
@@ -316,6 +264,9 @@ pub(crate) fn render_op_command(op: &PodOp<'_>) -> RenderedOp {
                 Detached::Sweep { args } => {
                     let joined: Vec<String> = args.iter().map(|a| shell_quote(a)).collect();
                     format!("python3 /opt/benchmarks/bench.py run {}", joined.join(" "))
+                }
+                Detached::Exec { cmd, log_file } => {
+                    format!("( {cmd} ) > {} 2>&1", shell_quote(log_file))
                 }
             };
             let wrapped = format!("{inner}; echo $? > {q_rc}");
@@ -361,25 +312,11 @@ pub(crate) fn render_op_command(op: &PodOp<'_>) -> RenderedOp {
 }
 
 /// Production [`PodShell`] backed by OpenSSH (`ssh::Endpoint`) and a [`Clock`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
-    )
-)]
 pub(crate) struct SshShell {
     endpoint: ssh::Endpoint,
     clock: Arc<dyn Clock + Send + Sync>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
-    )
-)]
 impl SshShell {
     pub(crate) fn new(endpoint: ssh::Endpoint, clock: Arc<dyn Clock + Send + Sync>) -> Self {
         Self { endpoint, clock }
@@ -428,9 +365,14 @@ impl PodShell for SshShell {
                 cache_path,
                 link_cmd,
             } => {
-                let PodOp::Upload { local, .. } = op else {
+                let PodOp::Upload { local, sha256, .. } = op else {
                     unreachable!("RenderedOp::Upload only comes from PodOp::Upload");
                 };
+                if !is_valid_sha256_hex(sha256) {
+                    return Err(PodError::Local(format!(
+                        "invalid sha256 digest {sha256:?} (expected 64 lowercase hex chars)"
+                    )));
+                }
                 let bytes = std::fs::metadata(local)
                     .map_err(|e| PodError::Local(format!("stat {}: {e}", local.display())))?
                     .len();
@@ -447,14 +389,54 @@ impl PodShell for SshShell {
                         cached: true,
                     });
                 }
-                self.endpoint
-                    .scp_up(&local.to_string_lossy(), &cache_path)
-                    .map_err(|e| PodError::Local(format!("{e:#}")))?;
-                let linked = self.run_ssh(&link_cmd, deadline)?;
-                if !linked.ok() {
+                // Stage upload to a unique temp file and atomically rename into `/workspace/cache/<sha256>`
+                // only after `scp_up_for` completes cleanly, preventing partial-upload cache poisoning.
+                let nonce = UPLOAD_NONCE.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = format!(
+                    "{POD_CACHE_DIR}/.{sha256}.tmp.{}.{nonce}",
+                    std::process::id()
+                );
+                let q_tmp = shell_quote(&tmp_path);
+                let q_cache = shell_quote(&cache_path);
+
+                let now = self.clock.monotonic();
+                if now >= deadline {
+                    return Err(PodError::Timeout);
+                }
+                let budget = deadline.saturating_duration_since(now);
+                let scp_res = self
+                    .endpoint
+                    .scp_up_for(&local.to_string_lossy(), &tmp_path, budget);
+                let scp_err = match scp_res {
+                    Ok(run) if run.ok() => None,
+                    Ok(run) => Some(if run.code == SSH_UNREACHABLE {
+                        PodError::Unreachable(run.stderr.trim().to_string())
+                    } else {
+                        PodError::CommandFailed {
+                            code: run.code,
+                            stderr: run.stderr.trim().to_string(),
+                        }
+                    }),
+                    Err(DeadlineError::Timeout) => Some(PodError::Timeout),
+                    Err(DeadlineError::Spawn(e) | DeadlineError::Wait(e)) => {
+                        Some(PodError::Local(e))
+                    }
+                };
+                if let Some(err) = scp_err {
+                    // Best-effort cleanup of partial staging file so it never accumulates on disk.
+                    let cleanup_dl = self.clock.deadline(Duration::from_secs(10));
+                    let _ = self.run_ssh(&format!("rm -f {q_tmp}"), cleanup_dl);
+                    return Err(err);
+                }
+
+                let commit_cmd = format!("mv -f {q_tmp} {q_cache} && {link_cmd}");
+                let committed = self.run_ssh(&commit_cmd, deadline)?;
+                if !committed.ok() {
+                    let cleanup_dl = self.clock.deadline(Duration::from_secs(10));
+                    let _ = self.run_ssh(&format!("rm -f {q_tmp}"), cleanup_dl);
                     return Err(PodError::CommandFailed {
-                        code: linked.code,
-                        stderr: linked.stderr.trim().to_string(),
+                        code: committed.code,
+                        stderr: committed.stderr.trim().to_string(),
                     });
                 }
                 Ok(PodReply::Uploaded {
@@ -466,9 +448,28 @@ impl PodShell for SshShell {
                 remote_path,
                 local_path,
             } => {
-                self.endpoint
-                    .scp_down(&remote_path, &local_path)
-                    .map_err(|e| PodError::Local(format!("{e:#}")))?;
+                let now = self.clock.monotonic();
+                if now >= deadline {
+                    return Err(PodError::Timeout);
+                }
+                let budget = deadline.saturating_duration_since(now);
+                let run = self
+                    .endpoint
+                    .scp_down_for(&remote_path, &local_path, budget)
+                    .map_err(|err| match err {
+                        DeadlineError::Timeout => PodError::Timeout,
+                        DeadlineError::Spawn(e) | DeadlineError::Wait(e) => PodError::Local(e),
+                    })?;
+                if !run.ok() {
+                    return Err(if run.code == SSH_UNREACHABLE {
+                        PodError::Unreachable(run.stderr.trim().to_string())
+                    } else {
+                        PodError::CommandFailed {
+                            code: run.code,
+                            stderr: run.stderr.trim().to_string(),
+                        }
+                    });
+                }
                 let bytes = dir_size(Path::new(&local_path));
                 Ok(PodReply::FetchedSet { bytes })
             }
@@ -476,13 +477,6 @@ impl PodShell for SshShell {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
-    )
-)]
 fn dir_size(path: &Path) -> u64 {
     let Ok(meta) = std::fs::metadata(path) else {
         return 0;
@@ -496,13 +490,6 @@ fn dir_size(path: &Path) -> u64 {
     entries.flatten().map(|entry| dir_size(&entry.path())).sum()
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
-    )
-)]
 pub(crate) fn parse_ssh_reply(op: &PodOp<'_>, stdout: &str) -> Result<PodReply, PodError> {
     match op {
         PodOp::Ping => {
@@ -663,9 +650,9 @@ mod tests {
                 sha256: "deadbeef",
             }),
             RenderedOp::Upload {
-                check_cache_cmd: "mkdir -p /workspace/cache && if [ -f '/workspace/cache/deadbeef' ]; then ln -sf '/workspace/cache/deadbeef' '/opt/poot/runner.tar' && echo HIT; else echo MISS; fi".into(),
+                check_cache_cmd: "mkdir -p /workspace/cache && if [ -f '/workspace/cache/deadbeef' ]; then mkdir -p \"$(dirname '/opt/poot/runner.tar')\" && (cp -f --reflink=auto '/workspace/cache/deadbeef' '/opt/poot/runner.tar' 2>/dev/null || cp -f '/workspace/cache/deadbeef' '/opt/poot/runner.tar') && echo HIT; else echo MISS; fi".into(),
                 cache_path: "/workspace/cache/deadbeef".into(),
-                link_cmd: "ln -sf '/workspace/cache/deadbeef' '/opt/poot/runner.tar'".into(),
+                link_cmd: "mkdir -p \"$(dirname '/opt/poot/runner.tar')\" && (cp -f --reflink=auto '/workspace/cache/deadbeef' '/opt/poot/runner.tar' 2>/dev/null || cp -f '/workspace/cache/deadbeef' '/opt/poot/runner.tar')".into(),
             }
         );
         assert_eq!(
@@ -723,6 +710,46 @@ mod tests {
             render_op_command(&PodOp::Exec { cmd: "nvidia-smi" }),
             RenderedOp::Ssh("nvidia-smi".into())
         );
+    }
+
+    /// Finding 3 (rv1679): upload must never symlink directly into `/workspace/cache/<sha256>` (which lets
+    /// `patchelf` / `chmod` mutate the shared cache in place), must ensure destination parent directories exist,
+    /// and `patch_command` must shell-quote paths containing spaces or metacharacters.
+    #[test]
+    fn finding3_upload_copies_immutably_and_quotes_patch_command() {
+        let sha = "a".repeat(64);
+        let rendered = render_op_command(&PodOp::Upload {
+            local: Path::new("/tmp/runner"),
+            remote: "/opt/nested dir/runner",
+            sha256: &sha,
+        });
+        match rendered {
+            RenderedOp::Upload {
+                check_cache_cmd,
+                link_cmd,
+                ..
+            } => {
+                assert!(
+                    !check_cache_cmd.contains("ln -sf") && !link_cmd.contains("ln -sf"),
+                    "upload must copy, never symlink directly into shared cache: check={check_cache_cmd} link={link_cmd}"
+                );
+                assert!(
+                    check_cache_cmd.contains("mkdir -p") && link_cmd.contains("mkdir -p"),
+                    "upload must create destination parent dir: check={check_cache_cmd} link={link_cmd}"
+                );
+            }
+            other => panic!("expected Upload, got {other:?}"),
+        }
+
+        let cmd = crate::workflow::patch_command("/tmp/my bin; touch /tmp/pwn");
+        assert!(
+            cmd.contains("'/tmp/my bin; touch /tmp/pwn'"),
+            "patch_command must single-quote remote path: {cmd}"
+        );
+        assert!(is_valid_sha256_hex(&"0123456789abcdef".repeat(4)));
+        assert!(!is_valid_sha256_hex("../escape"));
+        assert!(!is_valid_sha256_hex(&"A".repeat(64)));
+        assert!(!is_valid_sha256_hex("deadbeef"));
     }
 
     #[test]

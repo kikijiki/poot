@@ -1020,6 +1020,7 @@ mod tests {
                 env: &env,
                 network_volume_id: None,
                 data_center_ids: &[],
+                min_cuda_version: None,
             })
             .unwrap();
 
@@ -1047,7 +1048,6 @@ mod tests {
                 owner: &owner,
                 pod_id: &pod.id,
                 endpoint: Some(("1.2.3.4", 40001)),
-                warm: None,
             },
             guard2.claim_admission(),
         )

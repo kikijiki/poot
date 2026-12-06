@@ -16,7 +16,7 @@ publish = false
 # Enables the Intel NPU real-model device rows (`just test-device-vpu`, `just test-vpu-ttft`).
 vpu = ["poot-npu/vpu", "poot-llm/vpu"]
 # Enables the AMD XDNA2 real-model device rows (requires `nix develop .#npu`; `just test-device-npu`).
-xdna = ["poot-npu/xdna"]
+xdna = ["poot-npu/xdna", "poot-llm/xdna"]
 
 [dev-dependencies]
 # The shared-memory rows ask the Vulkan loader for the validation layer, and read what it reported through
@@ -35,6 +35,7 @@ poot-load.workspace = true
 poot-models = { workspace = true, features = ["test-support"] }
 poot-npu = { workspace = true, features = ["test-support"] }
 poot-quant.workspace = true
+poot-rocm-device.workspace = true
 poot-runtime-common = { workspace = true, features = ["test-support"] }
 poot-target.workspace = true
 poot-tensor.workspace = true

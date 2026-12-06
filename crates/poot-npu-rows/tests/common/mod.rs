@@ -34,6 +34,11 @@ pub(crate) fn checkpoint() -> Option<PathBuf> {
     ))
 }
 
+/// Qwen2.5-0.5B-Instruct from its official BF16 safetensors directory, or `None` (a printed SKIP) without it.
+pub(crate) fn bf16_checkpoint() -> Option<PathBuf> {
+    poot_test_util::model_path(poot_test_util::checkpoint!("qwen2.5-0.5b"))
+}
+
 /// The family model over the checkpoint's own store, mapped once: what a row that runs the traced step itself
 /// binds.
 pub(crate) fn model(path: &std::path::Path) -> (Box<dyn Model>, Arc<WeightStore>) {
@@ -59,7 +64,7 @@ pub(crate) fn load(path: &std::path::Path) -> Arc<ModelHandle> {
     )
 }
 
-/// Hold `/tmp/poot-vpu.lock` until the returned file drops: two runs never share the device.
+/// Hold `/tmp/poot-vpu.lock` until the returned file drops: two runs never share the Intel NPU.
 pub(crate) fn lock() -> File {
     let lock = File::options()
         .create(true)
@@ -68,6 +73,18 @@ pub(crate) fn lock() -> File {
         .open("/tmp/poot-vpu.lock")
         .expect("open the NPU lock file");
     lock.lock().expect("take the NPU lock");
+    lock
+}
+
+/// Hold `/tmp/poot-npu.lock` until the returned file drops: two runs never share the AMD XDNA2 NPU.
+pub(crate) fn xdna_lock() -> File {
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open("/tmp/poot-npu.lock")
+        .expect("open the XDNA2 NPU lock file");
+    lock.lock().expect("take the XDNA2 NPU lock");
     lock
 }
 

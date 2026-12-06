@@ -556,6 +556,8 @@ struct World {
     fail_abort: bool,
     /// Make `reset_state` fail, for the failed-open row.
     fail_reset: bool,
+    /// Make `add_entry` fail, for the entry-observer row.
+    fail_add_entry: bool,
 }
 
 /// One thing the fake device was asked to do, for rows that order the host's work against the device's.
@@ -852,6 +854,12 @@ impl Executor for Counting {
         exe: ExecutableId,
         program: &StagedProgram,
     ) -> Result<EntryId, ExecError> {
+        if self.world.borrow().fail_add_entry {
+            return Err(ExecError::Device(Box::new(poot_executor::DeviceError {
+                backend: "fake",
+                source: Box::new(FakeError),
+            })));
+        }
         let before = self.world.borrow().allocated.len();
         let id = self.inner.add_entry(exe, program)?;
         let mut world = self.world.borrow_mut();
@@ -1131,6 +1139,7 @@ fn build_rig(options: RigOptions, script: Script) -> Result<Rig, DriverError> {
         fail_synchronize: false,
         fail_abort: false,
         fail_reset: false,
+        fail_add_entry: false,
     }));
     let device = FakeDevice {
         world: world.clone(),

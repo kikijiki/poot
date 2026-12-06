@@ -763,6 +763,34 @@ pub(super) fn serialized_movement(spec: &MovementSpec) -> Result<Scheduled, Kern
                 acc,
             )
         }
+        MovementOp::ScatterUpdate { src_shape } => {
+            let (src_elem, contract_id) = match (&spec.written, element) {
+                (None, _) => (element, "movement-copy-v1"),
+                (Some(Ty::F32), ElementKind::Bf16) => {
+                    (ElementKind::F32, "scatter-update-bf16-narrow-v1")
+                }
+                _ => {
+                    return Err(unsupported(
+                        GENERATOR,
+                        "only F32-to-BF16 narrowing is supported in AIE ScatterUpdate",
+                    ));
+                }
+            };
+            let acc = vec![
+                access(element, false, out_elems),
+                access(src_elem, false, product(src_shape)),
+                access(ElementKind::I32, false, src_shape[0] as u64),
+                access(element, true, out_elems),
+            ];
+            (
+                NumericalContract {
+                    id: contract_id,
+                    bound: ErrorBound::Exact,
+                    domain: (f32::MIN, f32::MAX),
+                },
+                acc,
+            )
+        }
         MovementOp::WriteSlice { .. } | MovementOp::ScatterRows { .. } => {
             return Err(unsupported(
                 GENERATOR,

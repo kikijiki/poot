@@ -16,11 +16,12 @@ served on either alone. Each is a `Device` in `poot-npu`, which `--backend` name
 - Intel: `--backend vpu`, the `vpu` feature, under `nix develop .#npu-intel`.
 
 Prefill on an NPU with another device decoding from its KV cache is the [width split](#width-split). Over the Intel NPU,
-`poot-serve` and the library driver generate tokens with it. `--wide-device xdna` opens the XDNA2 NPU with configured
-step widths; `XdnaDevice` runs programs with more than 16 distinct linked regions within the part's 16 hardware contexts
-via a bounded 16-slot resident context table with schedule-aware eviction, and a 24-layer Qwen2.5-0.5B 64-token step
-loads and replays on XDNA2 hardware for both `F32` and `BF16` KV caches. The
-generated [XDNA2 table](../develop/supported-models.md#xdna2-npu) lists the ops the planner admits.
+`poot-serve` and the library driver generate tokens with shared state. Over AMD XDNA2, `--wide-device xdna` opens the
+NPU with configured step widths, `XdnaDevice` runs programs with more than 16 distinct linked regions within the part's
+16 hardware contexts via a bounded 16-slot resident context table with schedule-aware eviction, and the library driver
+runs end-to-end Qwen2.5-0.5B width splits over XDNA2 prefill and ROCm decode through a host-staged KV handoff (paged
+serving over `poot-serve` and zero-copy shared state are not yet verified on XDNA2). The generated
+[XDNA2 table](../develop/supported-models.md#xdna2-npu) lists the ops the planner admits.
 :::
 
 ## Width split
@@ -108,6 +109,47 @@ with no iGPU step before the first token):
   NPU and took 1.3 s.
 - Nothing is copied between the devices. Warm, the second token followed the first by 23 ms at 128 and 512 prompt tokens
   and 28 to 29 ms at 1024, and the third followed the second by 23 to 25 ms, against about 23 ms on the all-iGPU run.
+
+### Over AMD XDNA2
+
+The library driver (`open_split` and `Driver::placed` with `Placement::ByStepWidth`) runs the contiguous-KV width split
+over AMD XDNA2 and AMD ROCm. It was checked on one Strix Halo workstation, the XDNA2 NPU (`/dev/accel/accel0`) as the
+wide device (`step_widths = [64, 128]`, `wide_from = 2`) and the Radeon 8060S iGPU (`gfx1151`) over ROCm as the narrow
+one, with Qwen2.5-0.5B-Instruct (its `BF16` safetensors checkpoint) over a `BF16` KV cache. Paged serving over
+`poot-serve` and zero-copy shared state between XDNA2 and ROCm are not yet verified.
+
+- **Exact tokens through the production path.** Two prompts of 193 tokens, one of prose and one that counts, run on
+  XDNA2 in pieces of 128 and 64 tokens; one planned host-staged handoff moves the 48 KV states and the sampler history
+  from XDNA2 to ROCm (`4,968,960` bytes at capacity 256, `196.7 ms` wall time); ROCm then runs the prompt's last token
+  and 31 one-token decode steps, producing the exact 32 greedy tokens of the all-ROCm run on both prompts.
+- **Handed-over KV parity.** On the prose prompt, every element of ROCm's 48 `BF16` KV states across all 193 prompt
+  positions is finite and within `2.81e-2` (worst head: `kv.l14.v` head 0) of the all-ROCm prefill's KV, relative to
+  the largest value of each head in each tensor (tested to `4e-2`).
+
+Equal tokens are a result on those prompts, not a promise. Every token is ROCm's pick from its own logits, over a KV
+cache XDNA2 computed under its `BF16` matrix-unit and AIE pointwise contracts, so where two logits nearly tie it can
+differ from the all-ROCm run's.
+
+Time to first token, in a release build, one uncontended run on Strix Halo, a 1088-position `BF16` cache, with prompts
+of 129, 513 and 1025 tokens (1, 4 and 8 XDNA2 pieces of 128 tokens plus one ROCm last-token step, against all-ROCm
+batched 128-token prefill):
+
+| Prompt tokens | All-ROCm, warm | Split, warm | Split, first request (warm cache) |
+| --- | --- | --- | --- |
+| 129 | 15.1 ms | 170.6 s | 173.6 s (188.1 s compiling new 1088-position regions) |
+| 513 | 55.5 ms | 682.3 s | 702.1 s |
+| 1025 | 92.4 ms | 1384.4 s | 1386.1 s |
+
+- All three prompt lengths produced the exact tokens of the all-ROCm run.
+- At capacity 1088, the `XDNA2 -> ROCm` host-staged handoff moved `15,192,576` bytes (`48` `BF16` KV states plus
+  `sampler.history`) in `869` to `874 ms` warm (`876` to `948 ms` on a driver's first request). `RouteCost` reports no
+  estimated duration (`None`) because neither XDNA2 nor ROCm calibrates host-staging bandwidth yet.
+- After the handoff, ROCm decoded at its native rate: `6.7` to `7.2 ms` for the last-token pick and `6.3` to `7.0 ms`
+  per decode token, against `6.0` to `7.1 ms` on the all-ROCm run (all-ROCm's first request at each length took `2.1`
+  to `5.0 s`).
+- XDNA2 prefill is correctness-scoped and far slower than ROCm (`~170 s` per 128-token piece at 1088 positions): scalar
+  AIE cores run non-matmul ops, 1,400+ regions cycle through 16 hardware contexts with eviction, and each region copies
+  through host staging arenas.
 
 ### Shared state
 
@@ -307,9 +349,10 @@ to the 4-byte DMA unit rule for `BF16`, so an odd innermost `BF16` extent is ref
   object and launching no run.
 - **`broadcast`:** pure shape expansion cut across collapsed outer dimensions into runs and tiles, repeating along
   broadcast axes through the shim DMA.
-- **`slice`:** cuts along outer or row axes when the shim DMA can address the sub-row window directly; when an
-  odd-element `BF16` offset prevents a 4-byte-aligned sub-row shim window, the DMA streams chunks of full aligned source
-  rows (`[chunk_outer, in_axis * inner]`) and the core slices each row in tile memory.
+- **`slice`:** cuts along outer or row axes when the shim DMA can address the sub-row window directly, including
+  multi-head tensors whose per-head rows exceed tile memory (such as dropping positional KV padding during a handoff);
+  when an odd-element `BF16` offset prevents a 4-byte-aligned sub-row shim window, the DMA streams chunks of full
+  aligned source rows (`[chunk_outer, in_axis * inner]`) and the core slices each row in tile memory.
 - **`concat`:** two-input concats run in one core when chunks fit two input channels, and general N-input concats
   (`N >= 2`) stream each input straight into its disjoint output window.
 - **`transpose`:** 2D and collapsed higher-rank transposes tile both input and output through 4-loop shim DMA windows
@@ -326,8 +369,14 @@ to the 4-byte DMA unit rule for `BF16`, so an odd innermost `BF16` extent is ref
   has two input DMA channels and the update reads three tensors (`base`, `update`, `index`), each tile group runs a
   three-tile pipeline inside one hardware context: tile 0 masks the base slice to zero inside `[start, start + extent)`,
   tile 1 places (and narrows when needed) the update inside that window and zeros outside, and tile 2 merges the two
-  on-chip streams bit for bit (bitwise OR for `F32` and `I32`, non-zero lane select for `BF16`). Replaying the same
-  compiled executable over changing positions and updates matches the CPU oracle bit for bit.
+  on-chip streams bit for bit (bitwise OR for `F32` and `I32`, non-zero lane select for `BF16`). When the updated axis
+  exceeds `shim_loop_elements` (for example, 1088-position KV caches), tile 0 and tile 1 stream chunks along the updated
+  axis using a 1-word `I32` tile-local cursor while holding the update across chunks. Replaying the same compiled
+  executable over changing positions and updates matches the CPU oracle bit for bit.
+- **`scatter_update`:** updates carried state rows addressed by an `I32` slot map (with `-1` skipping padding rows),
+  supporting `F32`, `BF16`, `I32`, and `F32`-to-`BF16` narrowing. Each tile group runs the same three-tile pipeline
+  (mask base, place source, and merge) cut across inner row elements so both handoff directions and row writes fit
+  within two input channels and tile memory, verified bit for bit on hardware against the CPU oracle.
 
 ### Verified: matmul
 
@@ -495,16 +544,15 @@ over changing inputs.
 
 ### Not verified
 
-Every other equation is refused with a typed capability: other unary ops, paged scatter writes (`scatter_update`),
-stochastic sampling (`RandomUniform` and non-greedy `sample_token` rules), matmuls with non-trivial batch broadcasts,
-`F16` operands or results, or `exact` `BF16` results or left operands, quantized matmuls, fused attention kernels,
-collectives.
+Every other equation is refused with a typed capability: other unary ops, stochastic sampling (`RandomUniform` and
+non-greedy `sample_token` rules), matmuls with non-trivial batch broadcasts, `F16` operands or results, `exact` `BF16`
+results or left operands, quantized matmuls, fused attention kernels, collectives.
 
-A traced 24-layer Qwen2.5-0.5B wide step (`BF16` weights, 64 tokens, capacity 256, greedy pick) compiles, loads, and
-replays on XDNA2 hardware within the 16-context limit for both `F32` KV (54 staged NPU artifacts over 1,428 regions,
-with embedding rows hosted on the CPU) and `BF16` KV (55 staged NPU artifacts over 1,476 regions), matching the CPU
-oracle across all 48 KV states and greedy picks. End-to-end split serving over ROCm and XDNA2 is not yet verified, and
-performance is not a goal.
+A traced 24-layer Qwen2.5-0.5B wide step (`BF16` weights, 64 or 128 tokens, capacity 256 or 1088, greedy pick) compiles,
+loads, and replays on XDNA2 hardware within the 16-context limit for both `F32` and `BF16` KV caches, and the library
+driver's contiguous-KV width split over XDNA2 prefill and ROCm decode is verified end to end (see
+[Over AMD XDNA2](#over-amd-xdna2)). Paged serving over `poot-serve` and zero-copy shared state between XDNA2 and ROCm
+are not yet verified, and performance is not a goal.
 
 ## Intel NPU
 

@@ -11,9 +11,11 @@
 use super::{
     AIE_ENTRY, Body, BodyBudget, BodyLimits, BodySize, BodyStage, CastSpec, Fold, GreedyPickSpec,
     KernelGenError, KernelRequest, LaneStorage, Layout, MovementOp, MovementRead, MovementSpec,
-    PointwiseForm, PointwiseSpec, RowSpec, UpdateIndex, ViewOperand, gather_axis_chunk_body,
-    greedy_pick_chunk_body, serialized_schedule, unsupported, update_slice_mask_body,
-    update_slice_merge_body, update_slice_place_body,
+    PointwiseForm, PointwiseSpec, RowSpec, UpdateIndex, UpdateSliceAxisChunk, ViewOperand,
+    gather_axis_chunk_body, greedy_pick_chunk_body, scatter_update_mask_body,
+    scatter_update_place_body, serialized_schedule, unsupported, update_slice_axis_mask_body,
+    update_slice_axis_place_body, update_slice_mask_body, update_slice_merge_body,
+    update_slice_place_body,
 };
 use crate::helpers::row_major_strides;
 
@@ -440,9 +442,9 @@ pub enum AieRunPrograms {
         /// Later-step core body when it differs from `first` (e.g. `GatherCut::Axis`).
         carried: Option<Box<Body>>,
     },
-    /// Tile `t` runs `roles[t % roles.len()]` on every step (e.g. 3-tile runtime `UpdateSlice`, or
-    /// per-input disjoint-drain `Concat`).
-    Roles(Vec<Body>),
+    /// Tile `t` runs `roles[t % roles.len()]` (`first` on step 0, `carried` when `Some` on later steps:
+    /// e.g. 3-tile runtime `UpdateSlice` / `ScatterUpdate`, or per-input disjoint-drain `Concat`).
+    Roles(Vec<(Body, Option<Body>)>),
 }
 
 /// How a non-contraction AIE equation is cut over compute tiles and runs per tile so each run's FIFO buffers
@@ -525,10 +527,22 @@ pub enum AieRunTiling {
         steps: usize,
         /// Outer slices processed per step.
         chunk_outer: usize,
+        /// Axis positions processed per step (`axis_len` when uncut, or a proper divisor when streamed along the axis).
+        chunk_axis: usize,
         /// Inner elements processed per step.
         chunk_inner: usize,
         /// Whether the update position comes from a runtime `I32` buffer (3-tile pipeline per group).
         runtime_index: bool,
+    },
+    /// Copy-form row scatter update (`MovementOp::ScatterUpdate`): `groups` 3-tile pipelines
+    /// `(mask_base, place_src, merge_bits)` cutting across the inner row elements.
+    ScatterUpdate {
+        /// Parallel 3-tile groups (`tiles = groups * 3`).
+        groups: usize,
+        /// Runs each tile executes (`>= 1`).
+        steps: usize,
+        /// Inner elements processed per step.
+        chunk_inner: usize,
     },
     /// Greedy token pick (`GreedyPickSpec`): cut across rows when one row fits tile SRAM, or streamed
     /// along the vocabulary axis using a 5-word `I32` tile-local scratch state.
@@ -564,6 +578,7 @@ impl AieRunTiling {
                     groups
                 }
             }
+            Self::ScatterUpdate { groups, .. } => groups * 3,
         }
     }
 
@@ -577,6 +592,7 @@ impl AieRunTiling {
             | Self::Transpose2d { steps, .. }
             | Self::Concat { steps, .. }
             | Self::UpdateSlice { steps, .. }
+            | Self::ScatterUpdate { steps, .. }
             | Self::GreedyPick { steps, .. } => steps,
         }
     }
@@ -892,6 +908,7 @@ impl AieRunTiling {
             }
             Self::UpdateSlice {
                 chunk_outer,
+                chunk_axis,
                 chunk_inner,
                 runtime_index: false,
                 ..
@@ -912,6 +929,7 @@ impl AieRunTiling {
                 let extent = update_shape[*axis];
                 let inner: usize = spec.out_shape[*axis + 1..].iter().product();
                 if *chunk_outer == 0
+                    || *chunk_axis != axis_len
                     || *chunk_inner == 0
                     || !outer.is_multiple_of(*chunk_outer)
                     || !inner.is_multiple_of(*chunk_inner)
@@ -958,6 +976,7 @@ impl AieRunTiling {
                 runtime_index: true,
                 ..
             }
+            | Self::ScatterUpdate { .. }
             | Self::GreedyPick {
                 cut: GreedyPickCut::Vocab { .. },
                 ..
@@ -1053,12 +1072,13 @@ impl AieRunTiling {
                 let mut bodies = Vec::with_capacity(per_input.len());
                 for cut in per_input {
                     let req = contiguous_copy(&spec.storage, cut.chunk_elems);
-                    bodies.push(serialized_schedule(&req, limits)?.body);
+                    bodies.push((serialized_schedule(&req, limits)?.body, None));
                 }
                 Ok(AieRunPrograms::Roles(bodies))
             }
             Self::UpdateSlice {
                 chunk_outer,
+                chunk_axis,
                 chunk_inner,
                 runtime_index: true,
                 ..
@@ -1083,33 +1103,119 @@ impl AieRunTiling {
                 let extent = update_shape[*axis];
                 let inner: usize = spec.out_shape[*axis + 1..].iter().product();
                 if *chunk_outer == 0
+                    || *chunk_axis == 0
                     || *chunk_inner == 0
                     || !outer.is_multiple_of(*chunk_outer)
+                    || !axis_len.is_multiple_of(*chunk_axis)
                     || !inner.is_multiple_of(*chunk_inner)
                     || i32::try_from(axis_len).is_err()
                 {
                     return Err(mismatch());
                 }
                 let chunk_elems = chunk_outer
-                    .checked_mul(axis_len)
+                    .checked_mul(*chunk_axis)
                     .and_then(|v| v.checked_mul(*chunk_inner))
                     .ok_or_else(mismatch)?;
-                let mask = update_slice_mask_body(
+                let merge = update_slice_merge_body(AIE_ENTRY, carrier, chunk_elems);
+                if *chunk_axis == axis_len {
+                    let mask = update_slice_mask_body(
+                        AIE_ENTRY,
+                        carrier,
+                        *chunk_outer,
+                        axis_len,
+                        extent,
+                        *chunk_inner,
+                    )
+                    .ok_or_else(mismatch)?;
+                    let place = update_slice_place_body(
+                        AIE_ENTRY,
+                        carrier,
+                        update_ty,
+                        *chunk_outer,
+                        axis_len,
+                        extent,
+                        *chunk_inner,
+                    )
+                    .ok_or_else(mismatch)?;
+                    for body in [&mask, &place, &merge] {
+                        BodyBudget::new(*limits).reserve(
+                            GENERATOR,
+                            BodyStage::Finished,
+                            BodySize::of(body),
+                        )?;
+                    }
+                    Ok(AieRunPrograms::Roles(vec![
+                        (mask, None),
+                        (place, None),
+                        (merge, None),
+                    ]))
+                } else {
+                    let chunk = UpdateSliceAxisChunk {
+                        chunk_outer: *chunk_outer,
+                        chunk_axis: *chunk_axis,
+                        extent,
+                        chunk_inner: *chunk_inner,
+                    };
+                    let mask_first = update_slice_axis_mask_body(AIE_ENTRY, carrier, chunk, false)
+                        .ok_or_else(mismatch)?;
+                    let mask_carried = update_slice_axis_mask_body(AIE_ENTRY, carrier, chunk, true)
+                        .ok_or_else(mismatch)?;
+                    let place_first =
+                        update_slice_axis_place_body(AIE_ENTRY, carrier, update_ty, chunk, false)
+                            .ok_or_else(mismatch)?;
+                    let place_carried =
+                        update_slice_axis_place_body(AIE_ENTRY, carrier, update_ty, chunk, true)
+                            .ok_or_else(mismatch)?;
+                    for body in [
+                        &mask_first,
+                        &mask_carried,
+                        &place_first,
+                        &place_carried,
+                        &merge,
+                    ] {
+                        BodyBudget::new(*limits).reserve(
+                            GENERATOR,
+                            BodyStage::Finished,
+                            BodySize::of(body),
+                        )?;
+                    }
+                    Ok(AieRunPrograms::Roles(vec![
+                        (mask_first, Some(mask_carried)),
+                        (place_first, Some(place_carried)),
+                        (merge, None),
+                    ]))
+                }
+            }
+            Self::ScatterUpdate { chunk_inner, .. } => {
+                let KernelRequest::Movement(spec) = whole else {
+                    return Err(mismatch());
+                };
+                let MovementOp::ScatterUpdate { src_shape } = &spec.op else {
+                    return Err(mismatch());
+                };
+                let LaneStorage::Elements { carrier } = &spec.storage else {
+                    return Err(mismatch());
+                };
+                let src_ty = spec.written.as_ref().unwrap_or(carrier);
+                let pool_rows = *spec.out_shape.first().ok_or_else(mismatch)?;
+                let n_rows = *src_shape.first().ok_or_else(mismatch)?;
+                let inner: usize = spec.out_shape[1..].iter().product();
+                if *chunk_inner == 0
+                    || !inner.is_multiple_of(*chunk_inner)
+                    || i32::try_from(pool_rows).is_err()
+                {
+                    return Err(mismatch());
+                }
+                let chunk_elems = pool_rows.checked_mul(*chunk_inner).ok_or_else(mismatch)?;
+                let mask =
+                    scatter_update_mask_body(AIE_ENTRY, carrier, pool_rows, n_rows, *chunk_inner)
+                        .ok_or_else(mismatch)?;
+                let place = scatter_update_place_body(
                     AIE_ENTRY,
                     carrier,
-                    *chunk_outer,
-                    axis_len,
-                    extent,
-                    *chunk_inner,
-                )
-                .ok_or_else(mismatch)?;
-                let place = update_slice_place_body(
-                    AIE_ENTRY,
-                    carrier,
-                    update_ty,
-                    *chunk_outer,
-                    axis_len,
-                    extent,
+                    src_ty,
+                    pool_rows,
+                    n_rows,
                     *chunk_inner,
                 )
                 .ok_or_else(mismatch)?;
@@ -1121,7 +1227,11 @@ impl AieRunTiling {
                         BodySize::of(body),
                     )?;
                 }
-                Ok(AieRunPrograms::Roles(vec![mask, place, merge]))
+                Ok(AieRunPrograms::Roles(vec![
+                    (mask, None),
+                    (place, None),
+                    (merge, None),
+                ]))
             }
             Self::GreedyPick {
                 cut: GreedyPickCut::Vocab { chunk_v },

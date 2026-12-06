@@ -362,7 +362,7 @@ impl EngineHealth {
         }
     }
 
-    /// Count the loop as stalled after `stall_timeout` with work and no completed step.
+    /// Count the loop as stalled after `stall_timeout` with work and nothing completing.
     pub(crate) fn with_stall_timeout(mut self, stall_timeout: Duration) -> Self {
         self.stall_timeout = stall_timeout;
         self
@@ -407,8 +407,8 @@ impl EngineHealth {
     }
 
     /// The engine got something done: a step, an encode step or an administration operation returned,
-    /// whether it succeeded or was refused, or an entry was prepared inside one. A wait that runs starts
-    /// again; with no work there is none to restart.
+    /// whether it succeeded or was refused, or the driver added an entry while serving. A wait that runs
+    /// starts again; with no work there is none to restart.
     pub(crate) fn progressed(&self) {
         if let Some(since) = self.waiting_since().as_mut() {
             *since = Instant::now();

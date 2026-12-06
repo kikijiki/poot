@@ -19,17 +19,22 @@ use crate::clock::now_iso;
 mod core;
 mod intents;
 mod pods;
+pub(crate) mod pool;
 mod reset;
 pub(crate) mod runs;
 mod spend;
 
 pub(crate) use core::{Db, SchemaFound};
 pub(crate) use intents::{IntentOutcome, NewIntent, OpenIntent};
-pub(crate) use pods::{Pod, idle_pods};
+pub(crate) use pods::Pod;
+pub(crate) use pool::{
+    BackoffRow, GpuClassConfig, JobKind, JobState, Lease, LeaseState, OperationKind,
+    OperationState, PoolJob, PoolOperation, PoolPod, PoolPodState, SchedulerLeader,
+};
 pub(crate) use reset::{ResetFacts, ResetSource, Unanswered, stored_schema};
 pub(crate) use runs::{
-    ClaimAdmission, ClaimRefused, ExecOwner, ExecReapReport, ExpiredWarm, OnClaimCommitted,
-    PodClaim, ReapProtection, Run, WarmExec,
+    ClaimAdmission, ClaimRefused, ExecOwner, ExecReapReport, OnClaimCommitted, PodClaim,
+    ReapProtection, Run,
 };
 pub(crate) use spend::{ClearHaltOutcome, Halt, HaltKind, LedgerPod, PlanBurn, PodStop};
 
@@ -38,7 +43,7 @@ const POD_NAME_PREFIX: &str = "poot-orch-";
 
 /// The schema version this build writes. A database with another version is refused (no migrations):
 /// `state reset` is the only way to change it.
-pub(crate) const SCHEMA_VERSION: i64 = 9;
+pub(crate) const SCHEMA_VERSION: i64 = 10;
 
 /// The name prefix of every pod created against one state database: the only thing `reap` selects by.
 ///
@@ -74,6 +79,7 @@ pub(crate) const SCHEMA_VERSION: i64 = 9;
 ///     env: &env,
 ///     network_volume_id: None,
 ///     data_center_ids: &[],
+///     min_cuda_version: None,
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +101,12 @@ impl PodOwnerPrefix {
     }
 }
 
+impl std::fmt::Display for PodOwnerPrefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 impl Db {
     /// The identity of this state database: eight lowercase hex digits, minted the first time it is
     /// asked for and committed before this returns, so every later open of the same file sees the same
@@ -102,7 +114,7 @@ impl Db {
     ///
     /// Every pod the orchestrator creates carries it in its cloud name, so `reap` can tell this
     /// database's pods from another database's (worktrees and tests each have their own).
-    fn state_id(&self) -> Result<String> {
+    pub(crate) fn state_id(&self) -> Result<String> {
         // INSERT OR IGNORE then SELECT: two processes minting at once converge on the row that won.
         self.conn.execute(
             "INSERT OR IGNORE INTO state_meta (key, value) VALUES ('state_id', ?1)",
@@ -134,13 +146,6 @@ impl Db {
     }
 
     /// Record the scheduler's latest heartbeat timestamp (unix seconds) in `state_meta`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "held for POOT-1679 (ADR-0121 stage 2 scheduler service) and SC-009 watchdog tests"
-        )
-    )]
     pub(crate) fn set_scheduler_heartbeat(&self, unix_secs: i64) -> Result<()> {
         self.conn.execute(
             "INSERT INTO state_meta (key, value) VALUES (?1, ?2)

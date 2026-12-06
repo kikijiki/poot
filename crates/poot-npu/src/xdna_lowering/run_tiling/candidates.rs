@@ -37,6 +37,11 @@ pub(super) fn run_core_work(request: &KernelRequest, tiling: &AieRunTiling) -> u
     {
         return (spec.fold.numel as u64).div_ceil(groups.max(1) as u64);
     }
+    if let AieRunTiling::ScatterUpdate { groups, .. } = *tiling
+        && let KernelRequest::Movement(spec) = request
+    {
+        return (spec.fold.numel as u64).div_ceil(groups.max(1) as u64);
+    }
     if let AieRunTiling::Concat {
         cut: ConcatCut::DisjointDrain { per_input },
         ..
@@ -184,15 +189,31 @@ pub(super) fn candidates(
                             ));
                         }
                     }
-                    if geom.outer == 1 {
-                        let row = geom.out_axis * geom.inner;
-                        for chunk_row in divisors(row) {
-                            let total_steps = row / chunk_row;
-                            for tiles in divisors(total_steps)
+                    let row = geom.out_axis * geom.inner;
+                    for chunk_row in divisors(row) {
+                        let row_chunks = row / chunk_row;
+                        for tiles in divisors(geom.outer)
+                            .into_iter()
+                            .take_while(|&t| t <= most_tiles)
+                        {
+                            let steps = (geom.outer / tiles) * row_chunks;
+                            out.push((
+                                (tiles, steps, 1),
+                                AieRunTiling::Slice {
+                                    tiles,
+                                    steps,
+                                    cut: SliceCut::Row { chunk_row },
+                                },
+                            ));
+                        }
+                        if geom.outer <= most_tiles {
+                            for tiles_row in divisors(row_chunks)
                                 .into_iter()
-                                .take_while(|&t| t <= most_tiles)
+                                .skip(1)
+                                .take_while(|&tr| geom.outer * tr <= most_tiles)
                             {
-                                let steps = total_steps / tiles;
+                                let tiles = geom.outer * tiles_row;
+                                let steps = row_chunks / tiles_row;
                                 out.push((
                                     (tiles, steps, 1),
                                     AieRunTiling::Slice {
@@ -442,9 +463,14 @@ pub(super) fn candidates(
                     }
                 }
             }
-            MovementOp::UpdateSlice { axis, index, .. } => {
+            MovementOp::UpdateSlice {
+                update_shape,
+                axis,
+                index,
+            } => {
                 let outer: usize = spec.out_shape[..*axis].iter().product();
                 let axis_len = spec.out_shape[*axis];
+                let extent = update_shape[*axis];
                 let inner: usize = spec.out_shape[*axis + 1..].iter().product();
                 let runtime_index = matches!(index, UpdateIndex::Runtime);
                 let tiles_per_group = if runtime_index { 3 } else { 1 };
@@ -454,6 +480,7 @@ pub(super) fn candidates(
                     as usize;
                 let o_divs = divisors(outer);
                 let i_divs = divisors(inner);
+                // 1. Uncut axis (`chunk_axis == axis_len`): zero scratch, arbitrary `(o, i)` grouping.
                 for &chunk_outer in &o_divs {
                     let o_blocks = outer / chunk_outer;
                     for &chunk_inner in &i_divs {
@@ -482,8 +509,101 @@ pub(super) fn candidates(
                                     groups,
                                     steps,
                                     chunk_outer,
+                                    chunk_axis: axis_len,
                                     chunk_inner,
                                     runtime_index,
+                                },
+                            ));
+                        }
+                    }
+                }
+                // 2. Axis-streamed runtime update (`chunk_axis < axis_len`): each group owns one `(o, i)`
+                // block, holds its `update` chunk across `a_blocks = axis_len / chunk_axis` steps, and
+                // tracks `a_base` in a 1-word `I32` scratch cursor (needed when `axis_len` exceeds shim
+                // loop bounds or tile SRAM, e.g. 1088+ KV cache positions).
+                if runtime_index && axis_len > 1 {
+                    let max_fifo_elems = (tile_budget_bytes
+                        / (u64::from(AieLinkRecipe::FIFO_DEPTH) * out_elem_bytes.max(1)))
+                        as usize;
+                    let a_divs = divisors(axis_len);
+                    for &chunk_outer in &o_divs {
+                        let o_blocks = outer / chunk_outer;
+                        for &chunk_inner in &i_divs {
+                            let i_blocks = inner / chunk_inner;
+                            let Some(groups) = o_blocks.checked_mul(i_blocks) else {
+                                continue;
+                            };
+                            if groups == 0 || groups > max_groups {
+                                continue;
+                            }
+                            let Some(upd_elems) = chunk_outer
+                                .checked_mul(extent)
+                                .and_then(|v| v.checked_mul(chunk_inner))
+                            else {
+                                continue;
+                            };
+                            if upd_elems >= max_fifo_elems {
+                                continue;
+                            }
+                            for &chunk_axis in &a_divs {
+                                if chunk_axis == axis_len {
+                                    continue;
+                                }
+                                let Some(elems) = chunk_outer
+                                    .checked_mul(chunk_axis)
+                                    .and_then(|v| v.checked_mul(chunk_inner))
+                                else {
+                                    continue;
+                                };
+                                if elems > max_chunk_elems {
+                                    continue;
+                                }
+                                let steps = axis_len / chunk_axis;
+                                let tiles = groups * tiles_per_group;
+                                out.push((
+                                    (tiles, steps, 1),
+                                    AieRunTiling::UpdateSlice {
+                                        groups,
+                                        steps,
+                                        chunk_outer,
+                                        chunk_axis,
+                                        chunk_inner,
+                                        runtime_index: true,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            MovementOp::ScatterUpdate { .. } => {
+                let pool_rows = *spec.out_shape.first().unwrap_or(&0);
+                let inner: usize = spec.out_shape[1..].iter().product();
+                if pool_rows > 0 && inner > 0 {
+                    let max_groups = most_tiles / 3;
+                    let max_chunk_elems = (tile_budget_bytes
+                        / (3 * u64::from(AieLinkRecipe::FIFO_DEPTH) * out_elem_bytes.max(1)))
+                        as usize;
+                    for chunk_inner in divisors(inner) {
+                        let Some(elems) = pool_rows.checked_mul(chunk_inner) else {
+                            continue;
+                        };
+                        if elems > max_chunk_elems {
+                            continue;
+                        }
+                        let i_blocks = inner / chunk_inner;
+                        for groups in divisors(i_blocks)
+                            .into_iter()
+                            .take_while(|&g| g <= max_groups)
+                        {
+                            let steps = i_blocks / groups;
+                            let tiles = groups * 3;
+                            out.push((
+                                (tiles, steps, 0),
+                                AieRunTiling::ScatterUpdate {
+                                    groups,
+                                    steps,
+                                    chunk_inner,
                                 },
                             ));
                         }

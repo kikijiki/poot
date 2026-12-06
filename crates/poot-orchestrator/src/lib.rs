@@ -32,6 +32,7 @@ mod heal;
 mod hf;
 mod logging;
 mod manifest;
+mod scheduler;
 mod shell;
 mod sim;
 mod workflow;
@@ -44,8 +45,8 @@ use db::Db;
 use logging::{log, state_dir};
 use runpod::RunPod;
 use workflow::{
-    cmd_exec, cmd_image, cmd_logs, cmd_reconcile, cmd_run, cmd_state_reset, cmd_status,
-    cmd_watchdog, halt_now, reap, reconcile_for_status, runpod_api_key,
+    cmd_image, cmd_logs, cmd_reap, cmd_reconcile, cmd_run, cmd_state_reset, cmd_status,
+    cmd_watchdog, halt_now, reconcile_for_status, runpod_api_key,
 };
 
 pub use db::PodOwnerPrefix;
@@ -82,6 +83,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Reconcile => cmd_reconcile(&db, runpod_api_key().and_then(RunPod::new)),
         Command::Watchdog => cmd_watchdog(&db, runpod_api_key().and_then(RunPod::new)),
+        Command::Scheduler(a) => scheduler::cmd_scheduler(&db, a),
         Command::Status => {
             workflow::gc_zombies(&db);
             reconcile_for_status(&db);
@@ -89,9 +91,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Reap(a) => {
             let rp = RunPod::new(runpod_api_key()?)?;
-            let n = reap(&db, &rp, a.all)?;
-            log(format!("reaped {n} orphan pod(s)"));
-            Ok(())
+            let stdout = std::io::stdout();
+            cmd_reap(&db, &rp, &a, &mut stdout.lock())
         }
         Command::Run(a) => cmd_run(db, state_db, a),
         Command::Serve(s) => {
@@ -100,7 +101,9 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Image(a) => cmd_image(&a),
         Command::Logs(a) => cmd_logs(&a),
-        Command::Exec(a) => cmd_exec(&db, &state_db, a),
+        Command::Exec(a) => scheduler::cmd_exec_pool(&db, a),
+        Command::Hold(a) => scheduler::cmd_hold(&db, a),
+        Command::Release(a) => scheduler::cmd_release(&db, a),
         Command::Halt(a) => halt(&db, &a),
         Command::State(_) => unreachable!("`state` is dispatched before the database is opened"),
         Command::Dev(_) => unreachable!("`dev` is dispatched before the database is opened"),
@@ -221,7 +224,7 @@ fn halt_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::{exec_run_id_from, iso_from_secs, iso_in_minutes, now_iso, secs_from_iso};
+    use crate::clock::{exec_run_id_from, iso_from_secs, now_iso, secs_from_iso};
     use crate::logging::{
         LogKind, LogState, classify_log_kind, classify_log_state, safe_log_name, state_dir_from,
     };
@@ -401,6 +404,7 @@ mod tests {
             env: &env,
             network_volume_id: None,
             data_center_ids: &[],
+            min_cuda_version: None,
         };
 
         // 1. Rent one live pod (`0.22 * 3h = 0.66` USD remaining commitment), then hit 402 on a second create.
@@ -706,6 +710,7 @@ frameworks.transformers = { support = true, precision = "bf16" }
             env: &env,
             network_volume_id: None,
             data_center_ids: &[],
+            min_cuda_version: None,
         };
         let body = create_pod_body(&spec, "n");
         let env_val = &body["env"];
@@ -1156,158 +1161,6 @@ frameworks.transformers = { support = true, precision = "bf16" }
         ); // only the exec row
         assert_eq!(db.live_pod_ids().unwrap().len(), 0); // exec pod no longer protected
         assert!(resumable(&db, &sweep).is_some()); // the sweep is still resumable
-        let _ = std::fs::remove_file(&tmp);
-    }
-
-    #[test]
-    fn an_expired_warm_exec_row_stays_until_its_pod_is_deleted() {
-        let tmp = std::env::temp_dir().join(format!("pbo-warm-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        let db = Db::open(tmp.to_str().unwrap()).unwrap();
-        let mk = |id: &str, image: &str| Run {
-            id: id.into(),
-            kind: "exec".into(),
-            git_ref: "abc".into(),
-            scenario: "--scatter-check".into(),
-            repeats: 1,
-            models: vec![],
-            gpu_types: "NVIDIA L40S".into(),
-            image: image.into(),
-            status: "running".into(),
-            pod_id: None,
-        };
-        db.create_run_with_owner(
-            &mk("exec-warm", "ghcr-img"),
-            Some(&ExecOwner::current().unwrap()),
-        )
-        .unwrap();
-        db.set_pod("exec-warm", "pod-warm", Some("1.2.3.4"), Some(40000))
-            .unwrap();
-
-        // Warm in-window: adoptable and protected from reap.
-        db.set_warm("exec-warm", &iso_in_minutes(30)).unwrap();
-        let w = db
-            .find_warm_execs("ghcr-img")
-            .unwrap()
-            .into_iter()
-            .next()
-            .expect("warm pod found");
-        assert_eq!(w.pod_id, "pod-warm");
-        assert_eq!((w.host.as_str(), w.port), ("1.2.3.4", 40000));
-        assert_eq!(
-            db.abort_stale_execs_with(false, |_| db::runs::OwnerLiveness::Dead)
-                .unwrap()
-                .aborted,
-            0,
-            "in-window warm row is not stale"
-        );
-        assert_eq!(db.live_pod_ids().unwrap(), vec!["pod-warm".to_string()]);
-        // A different image must not adopt this warm pod.
-        assert!(db.find_warm_execs("other-img").unwrap().is_empty());
-
-        // Expired warm: no longer adoptable, but a dead owner does not finalize it. Only the delete of its pod
-        // closes the row, so a refused delete is tried again.
-        db.set_warm("exec-warm", &iso_in_minutes(0)).unwrap(); // warm_until == ~now, not strictly > now
-        assert_eq!(
-            db.abort_stale_execs_with(false, |_| db::runs::OwnerLiveness::Dead)
-                .unwrap()
-                .aborted,
-            0,
-            "an expired warm row is not a stale exec"
-        );
-        assert_eq!(db.live_pod_ids().unwrap(), vec!["pod-warm".to_string()]);
-        let due = db.expired_warm_execs(&now_iso()).unwrap();
-        assert_eq!(
-            due.iter().map(|w| w.pod_id.as_str()).collect::<Vec<_>>(),
-            ["pod-warm"]
-        );
-        let _ = std::fs::remove_file(&tmp);
-    }
-
-    /// Card 437 fixture: a run whose pod is kept warm and still inside its window.
-    fn card437_warm_row(tag: &str) -> (Db, std::path::PathBuf) {
-        let tmp = std::env::temp_dir().join(format!("pbo-437-{tag}-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        let db = Db::open(tmp.to_str().unwrap()).unwrap();
-        let run = Run {
-            id: "exec-437".into(),
-            kind: "exec".into(),
-            git_ref: "abc".into(),
-            scenario: "packed mutation row".into(),
-            repeats: 1,
-            models: vec![],
-            gpu_types: "NVIDIA L40S".into(),
-            image: "ghcr-img".into(),
-            status: "running".into(),
-            pod_id: None,
-        };
-        db.create_run_with_owner(&run, Some(&ExecOwner::current().unwrap()))
-            .unwrap();
-        db.set_pod("exec-437", "pod-437", Some("1.2.3.4"), Some(40000))
-            .unwrap();
-        db.set_warm("exec-437", &iso_in_minutes(30)).unwrap();
-        (db, tmp)
-    }
-
-    /// Card 437 (1 of 2): a terminal `set_status` must not make a live keep-warm row unadoptable.
-    /// `set_warm` stores warm-ness in `status`, and `find_warm_execs` filters `status='warm'`. Kept
-    /// separate from half 2 so each claim can fail independently.
-    #[test]
-    fn card437_terminal_status_must_not_make_a_live_warm_row_unadoptable() {
-        let (db, tmp) = card437_warm_row("adopt");
-        assert!(
-            !db.find_warm_execs("ghcr-img").unwrap().is_empty(),
-            "precondition: a freshly warmed row is adoptable"
-        );
-
-        db.set_status("exec-437", "failed").unwrap();
-
-        assert!(
-            !db.find_warm_execs("ghcr-img").unwrap().is_empty(),
-            "a terminal status write must not make a live warm row unadoptable - \
-             find_warm_execs filters status='warm', so clobbering that column hides the pod"
-        );
-        let _ = std::fs::remove_file(&tmp);
-    }
-
-    /// Card 437 (2 of 2): a terminal `set_status` must not strip reap protection from a live keep-warm
-    /// row. `reap_protection` treats terminal statuses as reapable, so the next `exec`'s opening reap
-    /// would terminate a pod still inside its warm window (reap runs before adoption).
-    #[test]
-    fn card437_terminal_status_must_not_strip_reap_protection_from_a_live_warm_row() {
-        let (db, tmp) = card437_warm_row("reap");
-        assert!(
-            db.reap_protection()
-                .unwrap()
-                .pod_ids
-                .contains(&"pod-437".to_string()),
-            "precondition: a freshly warmed row's pod is reap-protected"
-        );
-
-        db.set_status("exec-437", "failed").unwrap();
-
-        assert!(
-            db.reap_protection()
-                .unwrap()
-                .pod_ids
-                .contains(&"pod-437".to_string()),
-            "a terminal status write must not strip reap protection from a live warm row - \
-             the next exec's opening reap would terminate a pod still inside its warm window"
-        );
-        let _ = std::fs::remove_file(&tmp);
-    }
-
-    /// Card 437: the guard covers only a live window; an expired warm row must accept a terminal status.
-    #[test]
-    fn card437_expired_warm_row_still_accepts_a_terminal_status() {
-        let (db, tmp) = card437_warm_row("expired");
-        db.set_warm("exec-437", &iso_in_minutes(0)).unwrap();
-        db.set_status("exec-437", "failed").unwrap();
-        assert_eq!(
-            db.run_status("exec-437").unwrap().as_deref(),
-            Some("failed"),
-            "an EXPIRED warm row must still accept a terminal status"
-        );
         let _ = std::fs::remove_file(&tmp);
     }
 

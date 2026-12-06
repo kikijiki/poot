@@ -40,8 +40,14 @@
 # Bounded 16-slot resident xrt::hw_context table with Belady cyclic eviction and per-(recording, kernel) shared staging
 # arenas runs >16 distinct region artifacts (synthetic 23-artifact program and real 24-layer Qwen2.5-0.5B 64-token steps
 # for F32 and BF16 KV caches) within the 16-context limit, while keeping upfront xclbin validation at load (POOT-1738).
+# End-to-end XDNA2+ROCm width split on Qwen2.5-0.5B BF16 over contiguous BF16 KV with host-staged handoff: 3-tile
+# ScatterUpdate and 1088-position axis-streamed DynamicUpdateSlice match the CPU oracle bit for bit, and the split
+# produces exact all-ROCm tokens on prose and counting prompts with tier-2 head-by-head KV parity (POOT-1282).
 poot-npu-rows::xdna_qwen_step	qwen2_5_0_5b_24_layer_step_bf16_kv_replays_within_sixteen_contexts_on_xdna2
 poot-npu-rows::xdna_qwen_step	qwen2_5_0_5b_24_layer_step_f32_kv_replays_within_sixteen_contexts_on_xdna2
+poot-npu-rows::xdna_split	rocm_reads_the_xdna2_prefills_kv_after_the_staged_handoff
+poot-npu-rows::xdna_split	the_split_over_xdna2_and_rocm_gives_the_all_rocm_runs_tokens
+poot-npu-rows::xdna_split	the_split_over_xdna2_and_rocm_gives_the_all_rocm_runs_tokens_after_a_counting_prompt
 poot-npu::aie_bf16	a_cast_to_bf16_rounds_to_nearest_even_on_the_npu
 poot-npu::aie_bf16	bf16_bindings_move_as_stored_on_the_npu
 poot-npu::aie_contraction	a_contraction_longer_than_a_run_may_be_is_refused_or_split_further
@@ -66,11 +72,13 @@ poot-npu::aie_fragments	bf16_fragment_tile_programs_equal_the_oracle_on_the_npu
 poot-npu::aie_greedy	greedy_pick_parity_bank_is_exact_on_the_npu
 poot-npu::aie_greedy	non_greedy_sample_rules_are_refused_with_gpu_only_on_the_npu
 poot-npu::aie_greedy	qwen2_vocab_greedy_pick_replays_ties_and_non_finite_across_chunks_on_the_npu
+poot-npu::aie_movement	axis_streamed_dynamic_update_slice_at_1088_positions_replays_exact_on_the_npu
 poot-npu::aie_movement	bf16_embedding_gather_at_qwen2_vocab_runs_exact_on_the_npu
 poot-npu::aie_movement	broadcasts_at_qwen2_shapes_run_exact_on_the_npu
 poot-npu::aie_movement	concats_at_qwen2_shapes_and_multi_input_run_exact_on_the_npu
 poot-npu::aie_movement	reshapes_are_zero_copy_aliases_on_the_npu
 poot-npu::aie_movement	runtime_index_dynamic_update_slice_f32_and_bf16_kv_state_replays_exact_on_the_npu
+poot-npu::aie_movement	scatter_update_f32_bf16_and_i32_replays_exact_on_the_npu
 poot-npu::aie_movement	slices_at_qwen2_shapes_run_exact_on_the_npu
 poot-npu::aie_movement	transposed_bf16_checkpoint_weight_contraction_reads_without_copying_on_the_npu
 poot-npu::aie_movement	transposes_at_qwen2_activation_and_bf16_weight_shapes_run_exact_on_the_npu

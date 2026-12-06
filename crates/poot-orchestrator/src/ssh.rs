@@ -289,13 +289,6 @@ impl Endpoint {
     }
 
     /// Run `cmd` on the pod with a relative timeout `budget`, used by [`crate::shell::SshShell`].
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
-        )
-    )]
     #[expect(
         clippy::disallowed_methods,
         reason = "production OpenSSH transport converts relative budget to Instant for output_until"
@@ -304,7 +297,8 @@ impl Endpoint {
         self.ssh_until(cmd, Instant::now() + budget)
     }
 
-    pub(crate) fn scp_down(&self, remote: &str, local: &str) -> Result<()> {
+    /// Shared scp-down argv builder so plain and `_for` options cannot drift.
+    fn scp_down_command(&self, remote: &str, local: &str) -> Command {
         let mut c = Command::new("scp");
         for o in self.base_opts() {
             c.arg(o);
@@ -314,6 +308,51 @@ impl Endpoint {
             .arg(self.port.to_string())
             .arg(format!("root@{}:{remote}", self.host))
             .arg(local);
+        c
+    }
+
+    /// Upload `local` to `remote` enforcing relative timeout `budget` (kills the child process group on expiry).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "production OpenSSH transport converts relative budget to Instant for output_until"
+    )]
+    pub(crate) fn scp_up_for(
+        &self,
+        local: &str,
+        remote: &str,
+        budget: Duration,
+    ) -> Result<Run, DeadlineError> {
+        let deadline = Instant::now() + budget;
+        if Instant::now() >= deadline {
+            return Err(DeadlineError::Timeout);
+        }
+        let mut c = self.scp_up_command(local, remote);
+        let out = output_until(&mut c, deadline)?;
+        Ok(run_from_output(out))
+    }
+
+    /// Download `remote` to `local` enforcing relative timeout `budget` (kills the child process group on expiry).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "production OpenSSH transport converts relative budget to Instant for output_until"
+    )]
+    pub(crate) fn scp_down_for(
+        &self,
+        remote: &str,
+        local: &str,
+        budget: Duration,
+    ) -> Result<Run, DeadlineError> {
+        let deadline = Instant::now() + budget;
+        if Instant::now() >= deadline {
+            return Err(DeadlineError::Timeout);
+        }
+        let mut c = self.scp_down_command(remote, local);
+        let out = output_until(&mut c, deadline)?;
+        Ok(run_from_output(out))
+    }
+
+    pub(crate) fn scp_down(&self, remote: &str, local: &str) -> Result<()> {
+        let mut c = self.scp_down_command(remote, local);
         let st = c.status().map_err(|e| anyhow!("spawn scp: {e}"))?;
         if !st.success() {
             return Err(anyhow!(

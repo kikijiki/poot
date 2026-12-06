@@ -2,7 +2,7 @@
 # POOT-1184 local dry run: no GPU, no pod, no network, no model. Proves
 #   1. every script parses (bash -n) and summarize.py compiles;
 #   2. the launcher's exact `poot-orchestrator exec` argv is accepted by the REAL clap parser (the run is stopped
-#      by the missing API key right after parsing: RUNPOD_API_KEY is unset for that call);
+#      offline at the missing staged upload file right after parsing, using a temporary state DB);
 #   3. every flag pod-sweep.sh passes to poot-bench-runner / poot-serve exists (the real binaries, pointed at a
 #      nonexistent model: a flag the binary does not know fails with "unknown argument", a known one gets as far
 #      as the model load);
@@ -22,8 +22,10 @@ python3 -I -m py_compile "$HERE/summarize.py" && ok "py_compile summarize.py" ||
 
 # 2. the orchestrator accepts the launcher's argv. Take it from `launch.sh print` so the check cannot drift.
 eval "set -- $(ORCH="$ORCH" STAGE=/nonexistent BUDGET_USD=1 "$HERE/launch.sh" print)"
-out=$(env -u RUNPOD_API_KEY "$@" 2>&1); rc=$?
-if [ "$rc" -ne 0 ] && echo "$out" | grep -qi 'runpod_api_key\|api key'; then ok "orchestrator exec argv parses (stopped at the API key, rc=$rc)"
+orch_db=$(mktemp -u /tmp/poot-1184-dry-db.XXXXXX)
+out=$(env -u RUNPOD_API_KEY PBO_STATE_DB="$orch_db" "$@" 2>&1); rc=$?
+rm -f "$orch_db" "$orch_db-wal" "$orch_db-shm"
+if [ "$rc" -ne 0 ] && echo "$out" | grep -qi 'open upload file /nonexistent'; then ok "orchestrator exec argv parses (stopped at missing staged upload, rc=$rc)"
 else bad "orchestrator exec argv: rc=$rc: $(echo "$out" | head -3)"; fi
 
 # 3. runner / serve flags, read from the script itself

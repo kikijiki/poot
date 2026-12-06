@@ -505,16 +505,28 @@ fn plan_eqn_refuses_for_aie_what_has_no_serialized_schedule() {
         b.reduce(RedOp::Sum, x, 1, false).unwrap()
     });
     assert_eq!(kernel_gen(aie_refusal(&bf16_rows)).0, "serialized_schedule");
-    // A scatter update remains GPU-only on AIE.
-    let scatter = graph_of(|b| {
-        let base = b.constant("base", TensorType::f32(vec![4, 2])).unwrap();
-        let src = b.constant("src", TensorType::f32(vec![2, 2])).unwrap();
+    // An F16 scatter update is refused for its dtype on AIE (only F32, BF16, I32 lower).
+    let f16_scatter = graph_of(|b| {
+        let base = b
+            .constant("base", TensorType::new(vec![4, 2], DType::F16))
+            .unwrap();
+        let src = b
+            .constant("src", TensorType::new(vec![2, 2], DType::F16))
+            .unwrap();
         let inv = b
             .constant("inv", TensorType::new(vec![2], DType::I32))
             .unwrap();
         b.scatter_update(base, src, inv).unwrap()
     });
-    assert_eq!(aie_refusal(&scatter), Capability::GpuOnly);
+    assert_eq!(aie_refusal(&f16_scatter), Capability::DtypeLowering);
+    // Stochastic RNG has no AIE lowering and is refused as GPU-only.
+    let rng = graph_of(|b| {
+        let seed = b
+            .constant("seed", TensorType::new(vec![2], DType::I32))
+            .unwrap();
+        b.random_uniform(seed, 4).unwrap()
+    });
+    assert_eq!(aie_refusal(&rng), Capability::GpuOnly);
     // A collective is a cut between stage programs on every target.
     let reduce = graph_of(|b| {
         let x = b.constant("x", TensorType::f32(vec![2, 3])).unwrap();
@@ -2322,4 +2334,187 @@ fn aie_greedy_pick_plans_whole_row_cut_and_vocab_stream_with_scratch() {
         matches!(aie_refusal(&empty), Capability::AieAbi(_)),
         "expected AieAbi refusal for empty vocab"
     );
+}
+
+/// POOT-1282: `ScatterUpdate` lowers to a 3-tile pipeline (`mask`, `place`, `merge`) per group on AIE
+/// across `F32`, `BF16`, and `I32` (including `F32 -> BF16` narrowing and contiguous-KV handoff shapes
+/// at 256 and 1088 positions), respecting `tile_input_channels = 2` and validating every tile's schema.
+#[test]
+fn aie_scatter_update_uses_three_tile_pipeline_and_passes_handoff_shapes() {
+    use poot_graph_plan::AieSchedule;
+    use poot_kernelgen::AieRunTiling;
+
+    let caps = xdna_like_caps();
+    let cases = [
+        (vec![4, 8], vec![2, 8], DType::F32, DType::F32),
+        (vec![4, 8], vec![2, 8], DType::BF16, DType::BF16),
+        (vec![4, 8], vec![2, 8], DType::I32, DType::I32),
+        (vec![4, 8], vec![2, 8], DType::BF16, DType::F32),
+        (
+            vec![1, 2, 256, 64],
+            vec![1, 2, 256, 64],
+            DType::BF16,
+            DType::BF16,
+        ),
+        (
+            vec![1, 2, 1088, 64],
+            vec![1, 2, 1088, 64],
+            DType::BF16,
+            DType::BF16,
+        ),
+        (
+            vec![1, 2, 1088, 64],
+            vec![1, 2, 1088, 64],
+            DType::F32,
+            DType::F32,
+        ),
+    ];
+    for (base_shape, src_shape, base_dtype, src_dtype) in cases {
+        let n_rows = src_shape[0];
+        let g = {
+            let b = poot_graph_ir::Builder::for_tests();
+            let base = b
+                .state_input(
+                    "base",
+                    TensorType::new(base_shape.clone(), base_dtype),
+                    poot_graph_ir::StateRole::Positional { axis: 0 },
+                )
+                .unwrap();
+            let src = b
+                .constant("src", TensorType::new(src_shape.clone(), src_dtype))
+                .unwrap();
+            let slots = b
+                .constant("slots", TensorType::new(vec![n_rows], DType::I32))
+                .unwrap();
+            let out = b.scatter_update(base, src, slots).unwrap();
+            b.finish(poot_graph_ir::Outputs::new(out).with_state(&[(base, out)]))
+                .unwrap()
+        };
+        let prog = compile_aie_program(&g, caps);
+        let [region] = prog.regions() else {
+            panic!("one region expected for {base_shape:?} {base_dtype:?}");
+        };
+        let (recipe, programs) = super::region_link(&prog, region).unwrap();
+        super::validate_region_recipe(&recipe, &caps).unwrap();
+        assert!(matches!(
+            prog.kernel_choice(last_eqn(prog.graph())),
+            KernelChoice::Serialized {
+                schedule: AieSchedule::Run(run),
+                ..
+            } if matches!(run.tiling, AieRunTiling::ScatterUpdate { .. })
+        ));
+        assert!(recipe.tiles().len().is_multiple_of(3));
+        for (tile_idx, program) in programs.iter().enumerate() {
+            let (reads, writes) = recipe.tile_streams(tile_idx);
+            assert!(reads <= 2 && writes <= 2);
+            let args: Vec<_> = poot_codegen::try_arg_schema(program.body)
+                .unwrap()
+                .iter()
+                .map(|a| (a.element(), a.access()))
+                .collect();
+            recipe
+                .check_tile(tile_idx, program.body.has_trap(), &args)
+                .unwrap();
+        }
+    }
+    // Also verify the multi-head KV padding drop (`ROCm -> XDNA2` handoff stage 1):
+    // `Slice { axis: 2, start: 0, end: cap }` over `[1, 2, cap + 64, 64]` BF16/F32 cuts along
+    // the row when each outer head exceeds tile memory.
+    for (padded, cap, dtype) in [
+        (320, 256, DType::BF16),
+        (1152, 1088, DType::BF16),
+        (1152, 1088, DType::F32),
+    ] {
+        let g = {
+            let b = poot_graph_ir::Builder::for_tests();
+            let src = b
+                .constant("src", TensorType::new(vec![1, 2, padded, 64], dtype))
+                .unwrap();
+            let out = b.slice(src, 2, 0, cap).unwrap();
+            b.finish(poot_graph_ir::Outputs::new(out)).unwrap()
+        };
+        let prog = compile_aie_program(&g, caps);
+        let [region] = prog.regions() else {
+            panic!("one region expected for KV slice {padded}->{cap} {dtype:?}");
+        };
+        let (recipe, programs) = super::region_link(&prog, region).unwrap();
+        super::validate_region_recipe(&recipe, &caps).unwrap();
+        assert!(matches!(
+            prog.kernel_choice(last_eqn(prog.graph())),
+            KernelChoice::Serialized {
+                schedule: AieSchedule::Run(run),
+                ..
+            } if matches!(run.tiling, AieRunTiling::Slice { cut: poot_kernelgen::SliceCut::Row { .. }, .. })
+        ));
+        for (tile_idx, program) in programs.iter().enumerate() {
+            let args: Vec<_> = poot_codegen::try_arg_schema(program.body)
+                .unwrap()
+                .iter()
+                .map(|a| (a.element(), a.access()))
+                .collect();
+            recipe
+                .check_tile(tile_idx, program.body.has_trap(), &args)
+                .unwrap();
+        }
+    }
+}
+
+/// POOT-1282: runtime-index `DynamicUpdateSlice` at 1088 KV positions (past `shim_loop_elements = 1023`)
+/// streams along the updated axis (`chunk_axis < 1088`) using a 1-word `I32` cursor on roles 0 and 1,
+/// compiling cleanly for 64- and 128-token chunks in both `BF16` and `F32` KV caches.
+#[test]
+fn aie_axis_streamed_dynamic_update_slice_compiles_at_1088_positions() {
+    use poot_graph_plan::AieSchedule;
+    use poot_kernelgen::AieRunTiling;
+
+    let caps = xdna_like_caps();
+    for tokens in [64usize, 128] {
+        for kv_dtype in [DType::BF16, DType::F32] {
+            let g = graph_of(|b| {
+                let base = b
+                    .constant("kv", TensorType::new(vec![1, 2, 1088, 64], kv_dtype))
+                    .unwrap();
+                let upd = b
+                    .constant("upd", TensorType::f32(vec![1, 2, tokens, 64]))
+                    .unwrap();
+                let pos = b
+                    .constant("pos", TensorType::new(vec![], DType::I32))
+                    .unwrap();
+                b.dynamic_update_slice_dyn(base, upd, pos, 2).unwrap()
+            });
+            let prog = compile_aie_program(&g, caps);
+            let [region] = prog.regions() else {
+                panic!("one region expected for tokens={tokens} {kv_dtype:?}");
+            };
+            let (recipe, programs) = super::region_link(&prog, region).unwrap();
+            super::validate_region_recipe(&recipe, &caps).unwrap();
+            assert!(matches!(
+                prog.kernel_choice(last_eqn(prog.graph())),
+                KernelChoice::Serialized {
+                    schedule: AieSchedule::Run(run),
+                    ..
+                } if matches!(
+                    run.tiling,
+                    AieRunTiling::UpdateSlice {
+                        chunk_axis,
+                        runtime_index: true,
+                        ..
+                    } if chunk_axis < 1088
+                )
+            ));
+            assert!(recipe.tiles().len().is_multiple_of(3));
+            for (tile_idx, program) in programs.iter().enumerate() {
+                let (reads, writes) = recipe.tile_streams(tile_idx);
+                assert!(reads <= 2 && writes <= 2);
+                for body in std::iter::once(program.body).chain(program.carried) {
+                    let args: Vec<_> = poot_codegen::try_arg_schema(body)
+                        .unwrap()
+                        .iter()
+                        .map(|a| (a.element(), a.access()))
+                        .collect();
+                    recipe.check_tile(tile_idx, body.has_trap(), &args).unwrap();
+                }
+            }
+        }
+    }
 }

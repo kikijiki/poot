@@ -1531,3 +1531,158 @@ fn a_schema_8_database_is_refused_until_state_reset_switches_it_to_schema_9() {
         .unwrap();
     assert_eq!(next_intent, 2);
 }
+
+/// POOT-1679: a schema 9 database is refused without writing until `state reset` switches it to schema 10,
+/// carrying `state_id`, latched halts (with `pod_id`), and `create_intents` numbering, and stopping/restarting
+/// `poot-scheduler.service` alongside the other dashboard units.
+#[test]
+fn a_schema_9_database_is_refused_until_state_reset_switches_it_to_schema_10() {
+    const SCHEMA_9: &str = "
+        CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE runs (
+            id TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            git_ref TEXT NOT NULL,
+            scenario TEXT NOT NULL,
+            models TEXT NOT NULL,
+            gpu_types TEXT NOT NULL,
+            image TEXT NOT NULL,
+            status TEXT NOT NULL,
+            pod_id TEXT,
+            ssh_host TEXT,
+            ssh_port INTEGER,
+            kind TEXT NOT NULL DEFAULT 'sweep',
+            owner_hostname TEXT,
+            owner_pid INTEGER,
+            owner_boot_id TEXT,
+            owner_start_ticks TEXT,
+            owner_pid_ns TEXT,
+            warm_until TEXT,
+            repeats INTEGER NOT NULL DEFAULT 1,
+            set_id TEXT
+        );
+        CREATE TABLE pods (
+            id TEXT PRIMARY KEY,
+            gpu_type TEXT NOT NULL,
+            cloud TEXT NOT NULL,
+            cost_per_hr REAL,
+            image TEXT NOT NULL,
+            status TEXT NOT NULL,
+            ssh_host TEXT,
+            ssh_port INTEGER,
+            current_run TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE halts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL,
+            pod_id TEXT,
+            reason TEXT NOT NULL,
+            set_at INTEGER NOT NULL,
+            cleared_at INTEGER,
+            clear_reason TEXT
+        );
+        CREATE TABLE create_intents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            plan_id TEXT NOT NULL,
+            class TEXT NOT NULL,
+            gpu TEXT NOT NULL,
+            cloud TEXT NOT NULL,
+            rate REAL NOT NULL,
+            expires_at INTEGER NOT NULL,
+            state TEXT NOT NULL,
+            sent_at INTEGER NOT NULL,
+            missed_at INTEGER,
+            resolved_at INTEGER
+        );
+        CREATE TABLE ledger (
+            intent INTEGER PRIMARY KEY,
+            pod_id TEXT NOT NULL UNIQUE,
+            price_per_hr REAL NOT NULL,
+            expires_at INTEGER NOT NULL,
+            deleted_at INTEGER,
+            delete_confirmed INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO state_meta (key, value) VALUES ('state_id', '9009c167');
+        INSERT INTO create_intents (id, plan_id, class, gpu, cloud, rate, expires_at, state, sent_at, resolved_at)
+        VALUES (7, 'run-old', 'c', 'g', 'SECURE', 0.22, 1000, 'absent', 100, 101);
+        INSERT INTO halts (kind, pod_id, reason, set_at)
+        VALUES ('drain', NULL, 'v9 drain', 800);
+        PRAGMA user_version = 9;
+    ";
+
+    let old = Old::new("from-v9");
+    let path = old.dir.join("v9.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!("PRAGMA journal_mode=WAL; {SCHEMA_9}"))
+        .unwrap();
+
+    let open_err = Db::open(path.to_str().unwrap())
+        .err()
+        .expect("schema 9 must be refused");
+    assert!(
+        format!("{open_err:#}").contains(&format!(
+            "has schema version 9, this build needs {SCHEMA_VERSION}"
+        )),
+        "{open_err:#}"
+    );
+    assert_eq!(contents_of(&path).0, 9, "refused open must not write");
+
+    let services = FakeServices::running(&path);
+    services
+        .running
+        .borrow_mut()
+        .insert("poot-scheduler.service");
+    let dash = dashboard(&old, &services);
+    let report = reset_state(
+        &path,
+        &Listed::default(),
+        Some(&dash),
+        NOW,
+        &Waits::default(),
+    )
+    .unwrap();
+    assert_eq!(report.halts_carried, 1);
+    assert_eq!(contents_of(&report.backup).0, 9);
+
+    let db = Db::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        db.pod_owner_prefix().unwrap().intent_name(1),
+        "poot-orch-9009c167-i1"
+    );
+    assert!(
+        services
+            .calls
+            .borrow()
+            .iter()
+            .any(|e| e == "stop poot-scheduler.service v9"),
+        "state reset must stop poot-scheduler.service before switch: {:?}",
+        services.calls.borrow()
+    );
+    assert!(
+        services
+            .calls
+            .borrow()
+            .iter()
+            .any(|e| e == &format!("start poot-scheduler.service v{SCHEMA_VERSION}")),
+        "state reset must restart poot-scheduler.service after switch: {:?}",
+        services.calls.borrow()
+    );
+    let next_intent = db
+        .insert_intent(
+            &NewIntent {
+                plan_id: "run-v10",
+                class: "c",
+                gpu: "g",
+                cloud: "SECURE",
+                rate: 0.22,
+                expires_at: NOW + 3600,
+            },
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(next_intent, 8, "create numbering carries across 9 -> 10");
+}

@@ -2565,3 +2565,104 @@ fn a_non_finite_sampler_knob_is_refused_before_any_step_runs() {
     }
     assert_eq!(paged.world.borrow().steps.len(), steps, "no step executed");
 }
+
+/// `Driver::observe_prepared_entries` fires after each entry the executor adds, never before `add_entry`
+/// completes and never on a cache hit, a retention refusal or a failed `add_entry`; installing another
+/// observer replaces the earlier one.
+///
+/// Mutation: move the observer call before `executor.add_entry` in `Driver::add_entry`; the first observer
+/// sees `[0, 1]` instead of `[1, 2]` and also fires on the failed `add_entry`.
+#[test]
+fn observe_prepared_entries_fires_after_each_added_entry_and_replaces_earlier_observer() {
+    let mut rig = paged_rig(RigOptions {
+        max_entries: 3,
+        ..RigOptions::default()
+    });
+    let first_seen: Rc<RefCell<Vec<usize>>> = Rc::default();
+    {
+        let (world, seen) = (Rc::clone(&rig.world), Rc::clone(&first_seen));
+        rig.driver.observe_prepared_entries(move || {
+            seen.borrow_mut().push(world.borrow().add_entry_calls);
+        });
+    }
+
+    let greedy = poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy);
+    let logprob = EntrySuffix::Sample(greedy.with_logprobs(0));
+    let mut rig = rig
+        .prepare(&shapes(
+            pool(8, 3),
+            &[nz(1), nz(2)],
+            &[EntrySuffix::GREEDY],
+            &[],
+        ))
+        .unwrap();
+    assert_eq!(
+        *first_seen.borrow(),
+        vec![1, 2],
+        "observer runs after executor.add_entry has recorded each entry"
+    );
+
+    // Cache hit: already-prepared entries do not fire the observer.
+    rig.driver
+        .extend(&shapes(
+            pool(8, 3),
+            &[nz(1), nz(2)],
+            &[EntrySuffix::GREEDY],
+            &[],
+        ))
+        .unwrap();
+    assert_eq!(*first_seen.borrow(), vec![1, 2], "cache hit adds nothing");
+
+    // Failed executor.add_entry: nothing was added, so the observer does not fire.
+    rig.world.borrow_mut().fail_add_entry = true;
+    let err = rig
+        .driver
+        .extend(&shapes(pool(8, 3), &[nz(1)], &[logprob], &[]))
+        .unwrap_err();
+    assert!(matches!(err, DriverError::Device(_)), "{err:?}");
+    assert_eq!(
+        *first_seen.borrow(),
+        vec![1, 2],
+        "failed add_entry must not fire the observer"
+    );
+    rig.world.borrow_mut().fail_add_entry = false;
+
+    // Installing a new observer replaces the earlier one; a subsequent refusal still fires neither.
+    let second_seen: Rc<RefCell<Vec<usize>>> = Rc::default();
+    {
+        let (world, seen) = (Rc::clone(&rig.world), Rc::clone(&second_seen));
+        rig.driver.observe_prepared_entries(move || {
+            seen.borrow_mut().push(world.borrow().add_entry_calls);
+        });
+    }
+    rig.driver
+        .extend(&shapes(pool(8, 3), &[nz(1)], &[logprob], &[]))
+        .unwrap();
+    assert_eq!(
+        *first_seen.borrow(),
+        vec![1, 2],
+        "the replaced observer is no longer called"
+    );
+    assert_eq!(
+        *second_seen.borrow(),
+        vec![3],
+        "the replacement observer hears the third added entry"
+    );
+
+    let err = rig
+        .driver
+        .extend(&shapes(pool(8, 3), &[nz(2)], &[logprob], &[]))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DriverError::PreparedSet(PreparedSetRefusal::Entries { held: 3, limit: 3 })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        *second_seen.borrow(),
+        vec![3],
+        "refused entry adds nothing and fires nothing"
+    );
+}

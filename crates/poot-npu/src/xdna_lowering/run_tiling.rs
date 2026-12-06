@@ -9,6 +9,7 @@
 //! one region.
 
 mod candidates;
+mod state_writes;
 
 use poot_graph_plan::Capability;
 use poot_kernelgen::{
@@ -24,6 +25,9 @@ use crate::aie_recipe::{
 };
 
 use self::candidates::{candidates, run_core_work};
+use self::state_writes::{
+    ScatterUpdateFifoPlan, UpdateSliceFifoPlan, scatter_update_fifos, update_slice_fifos,
+};
 use super::{binding_element, validate_recipe_tile_local, validate_region_recipe, within};
 
 /// How one port of a tiled equation is delivered between its host binding and the `tiles` compute tiles.
@@ -716,39 +720,90 @@ fn slice_ports(
             ])
         }
         SliceCut::Row { chunk_row } => {
-            if geom.outer != 1
-                || chunk_row == 0
-                || tiles.checked_mul(steps)?.checked_mul(chunk_row)? != (out_row as usize)
-            {
+            if chunk_row == 0 {
                 return None;
             }
-            let row_per_tile = (steps as u64).checked_mul(chunk_row as u64)?;
-            let in_windows = (0..tiles)
-                .map(|t| DmaWindow {
-                    offset: base_off + (t as u64) * row_per_tile,
-                    sizes: [1, 1, 1, row_per_tile],
-                    strides: [0, 0, 0, 1],
-                })
-                .collect();
-            let out_windows = (0..tiles)
-                .map(|t| DmaWindow {
-                    offset: (t as u64) * row_per_tile,
-                    sizes: [1, 1, 1, row_per_tile],
-                    strides: [0, 0, 0, 1],
-                })
-                .collect();
-            Some(vec![
-                PortDelivery::PerTile {
-                    windows: in_windows,
-                    elements: chunk_row as u64,
-                    per_run: steps_u32,
-                },
-                PortDelivery::PerTile {
-                    windows: out_windows,
-                    elements: chunk_row as u64,
-                    per_run: steps_u32,
-                },
-            ])
+            if tiles.is_multiple_of(geom.outer) {
+                let tiles_row = tiles / geom.outer;
+                if tiles_row.checked_mul(steps)?.checked_mul(chunk_row)? != (out_row as usize) {
+                    return None;
+                }
+                let row_per_tile = (steps as u64).checked_mul(chunk_row as u64)?;
+                let in_windows = (0..tiles)
+                    .map(|t| {
+                        let to = (t / tiles_row) as u64;
+                        let tr = (t % tiles_row) as u64;
+                        DmaWindow {
+                            offset: to * in_row + base_off + tr * row_per_tile,
+                            sizes: [1, 1, 1, row_per_tile],
+                            strides: [0, 0, 0, 1],
+                        }
+                    })
+                    .collect();
+                let out_windows = (0..tiles)
+                    .map(|t| {
+                        let to = (t / tiles_row) as u64;
+                        let tr = (t % tiles_row) as u64;
+                        DmaWindow {
+                            offset: to * out_row + tr * row_per_tile,
+                            sizes: [1, 1, 1, row_per_tile],
+                            strides: [0, 0, 0, 1],
+                        }
+                    })
+                    .collect();
+                Some(vec![
+                    PortDelivery::PerTile {
+                        windows: in_windows,
+                        elements: chunk_row as u64,
+                        per_run: steps_u32,
+                    },
+                    PortDelivery::PerTile {
+                        windows: out_windows,
+                        elements: chunk_row as u64,
+                        per_run: steps_u32,
+                    },
+                ])
+            } else if geom.outer.is_multiple_of(tiles) {
+                let outer_per_tile = geom.outer / tiles;
+                if !steps.is_multiple_of(outer_per_tile) {
+                    return None;
+                }
+                let row_chunks = steps / outer_per_tile;
+                if row_chunks.checked_mul(chunk_row)? != (out_row as usize) {
+                    return None;
+                }
+                let outer_u64 = outer_per_tile as u64;
+                let out_per_tile = outer_u64.checked_mul(out_row)?;
+                let (in_sizes, in_strides) = simplify_loops(&[(outer_u64, in_row), (out_row, 1)])?;
+                let in_windows = (0..tiles)
+                    .map(|t| DmaWindow {
+                        offset: (t as u64) * outer_u64 * in_row + base_off,
+                        sizes: in_sizes,
+                        strides: in_strides,
+                    })
+                    .collect();
+                let out_windows = (0..tiles)
+                    .map(|t| DmaWindow {
+                        offset: (t as u64) * out_per_tile,
+                        sizes: [1, 1, 1, out_per_tile],
+                        strides: [0, 0, 0, 1],
+                    })
+                    .collect();
+                Some(vec![
+                    PortDelivery::PerTile {
+                        windows: in_windows,
+                        elements: chunk_row as u64,
+                        per_run: steps_u32,
+                    },
+                    PortDelivery::PerTile {
+                        windows: out_windows,
+                        elements: chunk_row as u64,
+                        per_run: steps_u32,
+                    },
+                ])
+            } else {
+                None
+            }
         }
         SliceCut::AlignedOuter { chunk_outer } => {
             if chunk_outer == 0 || tiles.checked_mul(steps)?.checked_mul(chunk_outer)? != geom.outer
@@ -1097,271 +1152,6 @@ fn concat_fifos(plan: &ConcatFifoPlan<'_>) -> Option<(Vec<AieTile>, Vec<AieFifo>
     }
 }
 
-/// Parameters for [`update_slice_fifos`].
-struct UpdateSliceFifoPlan<'a> {
-    out_shape: &'a [usize],
-    update_shape: &'a [usize],
-    axis: usize,
-    out_elem: AieElement,
-    upd_elem: AieElement,
-    read_hosts: &'a [usize],
-    write_host: usize,
-    groups: usize,
-    steps: usize,
-    chunk_outer: usize,
-    chunk_inner: usize,
-    runtime_index: bool,
-}
-
-/// Build `(tiles, fifos)` for an `UpdateSlice` tiling (static 1-tile/group or runtime 3-tile/group).
-fn update_slice_fifos(plan: &UpdateSliceFifoPlan<'_>) -> Option<(Vec<AieTile>, Vec<AieFifo>)> {
-    let UpdateSliceFifoPlan {
-        out_shape,
-        update_shape,
-        axis,
-        out_elem,
-        upd_elem,
-        read_hosts,
-        write_host,
-        groups,
-        steps,
-        chunk_outer,
-        chunk_inner,
-        runtime_index,
-    } = *plan;
-    if groups == 0 || steps == 0 || chunk_outer == 0 || chunk_inner == 0 {
-        return None;
-    }
-    let outer: usize = out_shape[..axis].iter().product();
-    let axis_len = out_shape[axis];
-    let extent = update_shape[axis];
-    let inner: usize = out_shape[axis + 1..].iter().product();
-    if !outer.is_multiple_of(chunk_outer) || !inner.is_multiple_of(chunk_inner) {
-        return None;
-    }
-    let o_blocks = outer / chunk_outer;
-    let i_blocks = inner / chunk_inner;
-    if o_blocks.checked_mul(i_blocks)? != groups.checked_mul(steps)? {
-        return None;
-    }
-    let steps_u32 = u32::try_from(steps).ok()?;
-
-    // Distribute `groups` across `o_blocks` if divisible, else (when `o_blocks == 1`) across `i_blocks`.
-    let (o_per_g, i_per_g, split_outer) = if o_blocks.is_multiple_of(groups) {
-        (o_blocks / groups, i_blocks, true)
-    } else if o_blocks == 1 && i_blocks.is_multiple_of(groups) {
-        (1, i_blocks / groups, false)
-    } else {
-        return None;
-    };
-
-    let build_windows = |len_axis: usize| -> Option<Vec<DmaWindow>> {
-        let (l, ci, co, inn) = (
-            len_axis as u64,
-            chunk_inner as u64,
-            chunk_outer as u64,
-            inner as u64,
-        );
-        let (sizes, strides) = simplify_loops(&[
-            (o_per_g as u64, co * l * inn),
-            (i_per_g as u64, ci),
-            (co, l * inn),
-            (l, inn),
-            (ci, 1),
-        ])?;
-        let group_stride = if split_outer {
-            (o_per_g as u64) * co * l * inn
-        } else {
-            (i_per_g as u64) * ci
-        };
-        Some(
-            (0..groups)
-                .map(|g| DmaWindow {
-                    offset: g as u64 * group_stride,
-                    sizes,
-                    strides,
-                })
-                .collect(),
-        )
-    };
-
-    let base_windows = build_windows(axis_len)?;
-    let upd_windows = build_windows(extent)?;
-    let out_windows = base_windows.clone();
-    let base_elems = (chunk_outer as u64)
-        .checked_mul(axis_len as u64)?
-        .checked_mul(chunk_inner as u64)?;
-    let upd_elems = (chunk_outer as u64)
-        .checked_mul(extent as u64)?
-        .checked_mul(chunk_inner as u64)?;
-
-    if !runtime_index {
-        if read_hosts.len() != 2 {
-            return None;
-        }
-        let ports = vec![
-            PortDelivery::PerTile {
-                windows: base_windows,
-                elements: base_elems,
-                per_run: steps_u32,
-            },
-            PortDelivery::PerTile {
-                windows: upd_windows,
-                elements: upd_elems,
-                per_run: steps_u32,
-            },
-            PortDelivery::PerTile {
-                windows: out_windows,
-                elements: base_elems,
-                per_run: steps_u32,
-            },
-        ];
-        return Some(assemble_fifos(
-            ports,
-            &[out_elem, upd_elem, out_elem],
-            read_hosts,
-            write_host,
-            groups,
-            steps_u32,
-            &[],
-        ));
-    }
-
-    // Runtime index: 3 tiles per group `(mask_base, place_update, merge_bits)` + 1 shared index FIFO.
-    if read_hosts.len() != 3 {
-        return None;
-    }
-    let mut fifos = Vec::with_capacity(1 + groups * 5);
-    let mut placed = Vec::with_capacity(groups * 3);
-
-    let index_consumers: Vec<FifoEnd> = (0..groups)
-        .flat_map(|g| {
-            [
-                FifoEnd::Tile {
-                    tile: g * 3,
-                    port: 1,
-                },
-                FifoEnd::Tile {
-                    tile: g * 3 + 1,
-                    port: 1,
-                },
-            ]
-        })
-        .collect();
-    let index_fifo = fifos.len();
-    fifos.push(AieFifo {
-        producer: FifoEnd::Host {
-            binding: read_hosts[2],
-            window: DmaWindow::whole(1),
-        },
-        consumers: index_consumers,
-        depth: AieLinkRecipe::FIFO_DEPTH,
-        elements: 1,
-        per_run: 1,
-        element: AieElement::I32,
-    });
-
-    for g in 0..groups {
-        let mask_tile = g * 3;
-        let place_tile = g * 3 + 1;
-        let merge_tile = g * 3 + 2;
-
-        let base_fifo = fifos.len();
-        fifos.push(AieFifo {
-            producer: FifoEnd::Host {
-                binding: read_hosts[0],
-                window: base_windows[g],
-            },
-            consumers: vec![FifoEnd::Tile {
-                tile: mask_tile,
-                port: 0,
-            }],
-            depth: AieLinkRecipe::FIFO_DEPTH,
-            elements: base_elems,
-            per_run: steps_u32,
-            element: out_elem,
-        });
-        let upd_fifo = fifos.len();
-        fifos.push(AieFifo {
-            producer: FifoEnd::Host {
-                binding: read_hosts[1],
-                window: upd_windows[g],
-            },
-            consumers: vec![FifoEnd::Tile {
-                tile: place_tile,
-                port: 0,
-            }],
-            depth: AieLinkRecipe::FIFO_DEPTH,
-            elements: upd_elems,
-            per_run: steps_u32,
-            element: upd_elem,
-        });
-        let t0_fifo = fifos.len();
-        fifos.push(AieFifo {
-            producer: FifoEnd::Tile {
-                tile: mask_tile,
-                port: 2,
-            },
-            consumers: vec![FifoEnd::Tile {
-                tile: merge_tile,
-                port: 0,
-            }],
-            depth: AieLinkRecipe::FIFO_DEPTH,
-            elements: base_elems,
-            per_run: steps_u32,
-            element: out_elem,
-        });
-        let t1_fifo = fifos.len();
-        fifos.push(AieFifo {
-            producer: FifoEnd::Tile {
-                tile: place_tile,
-                port: 2,
-            },
-            consumers: vec![FifoEnd::Tile {
-                tile: merge_tile,
-                port: 1,
-            }],
-            depth: AieLinkRecipe::FIFO_DEPTH,
-            elements: base_elems,
-            per_run: steps_u32,
-            element: out_elem,
-        });
-        let out_fifo = fifos.len();
-        fifos.push(AieFifo {
-            producer: FifoEnd::Tile {
-                tile: merge_tile,
-                port: 2,
-            },
-            consumers: vec![FifoEnd::Host {
-                binding: write_host,
-                window: out_windows[g],
-            }],
-            depth: AieLinkRecipe::FIFO_DEPTH,
-            elements: base_elems,
-            per_run: steps_u32,
-            element: out_elem,
-        });
-
-        placed.push(AieTile {
-            ports: vec![base_fifo, index_fifo, t0_fifo],
-            steps: steps_u32,
-            scratch: Vec::new(),
-        });
-        placed.push(AieTile {
-            ports: vec![upd_fifo, index_fifo, t1_fifo],
-            steps: steps_u32,
-            scratch: Vec::new(),
-        });
-        placed.push(AieTile {
-            ports: vec![t0_fifo, t1_fifo, out_fifo],
-            steps: steps_u32,
-            scratch: Vec::new(),
-        });
-    }
-
-    Some((placed, fifos))
-}
-
 /// Assemble `(tiles, fifos)` from `ports` (one entry per body parameter: reads then write).
 fn assemble_fifos(
     ports: Vec<PortDelivery>,
@@ -1493,6 +1283,7 @@ pub(super) fn run_fifos(
             groups,
             steps,
             chunk_outer,
+            chunk_axis,
             chunk_inner,
             runtime_index,
         } => {
@@ -1516,8 +1307,32 @@ pub(super) fn run_fifos(
                 groups: *groups,
                 steps: *steps,
                 chunk_outer: *chunk_outer,
+                chunk_axis: *chunk_axis,
                 chunk_inner: *chunk_inner,
                 runtime_index: *runtime_index,
+            });
+        }
+        AieRunTiling::ScatterUpdate {
+            groups,
+            steps,
+            chunk_inner,
+        } => {
+            let KernelRequest::Movement(spec) = request else {
+                return None;
+            };
+            let MovementOp::ScatterUpdate { src_shape } = &spec.op else {
+                return None;
+            };
+            return scatter_update_fifos(&ScatterUpdateFifoPlan {
+                out_shape: &spec.out_shape,
+                src_shape,
+                out_elem: *elements.last()?,
+                src_elem: *elements.get(1)?,
+                read_hosts,
+                write_host,
+                groups: *groups,
+                steps: *steps,
+                chunk_inner: *chunk_inner,
             });
         }
         _ => {}
@@ -1598,7 +1413,9 @@ pub(super) fn run_fifos(
             };
             greedy_pick_ports(spec.rows, spec.vocab, *tiles, *steps, *cut)?
         }
-        AieRunTiling::Concat { .. } | AieRunTiling::UpdateSlice { .. } => unreachable!(),
+        AieRunTiling::Concat { .. }
+        | AieRunTiling::UpdateSlice { .. }
+        | AieRunTiling::ScatterUpdate { .. } => unreachable!(),
     };
     if ports.len() != elements.len() {
         return None;

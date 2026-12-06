@@ -1,0 +1,61 @@
+# Scenario j (design 9.5): interactive `hold --for` lease and early `release`.
+# Hold protects the pod across its 15 min idle TTL; early release returns it to IDLE;
+# a follow-up `exec` reuses the same pod (1 pod created total).
+id = "j-hold-lease"
+description = "Hold lease protects pod past idle TTL, release returns it to IDLE, follow-up exec reuses it"
+mode = "pool_scheduler"
+seed = 1
+balance_usd = 25.0
+billing_mode = "PREPAID"
+budget_usd = 5.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 120
+provision_timeout_s = 900
+idle_ttl_secs = 900
+tick_secs = 30
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 25
+uplink_mbps = 5.0
+exec_duration_secs = 10
+
+[[jobs]]
+id = "hold-j-1"
+kind = "hold"
+class_id = "rtx3090-pool"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 30
+hold_duration_secs = 3600
+hold_release_after_secs = 1200
+submit_at_secs = 0
+
+[[jobs]]
+id = "exec-j-2"
+kind = "exec"
+class_id = "rtx3090-pool"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 30
+cmd = "echo after-hold"
+job_budget_secs = 1800
+submit_at_secs = 1350
+
+[expect]
+outcome = "completed"
+pods_created_min = 1
+pods_created_max = 1
+max_tick_virtual_secs = 60

@@ -109,8 +109,8 @@ mod blob_cache;
 mod range_guard;
 #[cfg(feature = "vpu")]
 mod vpu;
-// The rule is pure and its rows run on every host; only the `vpu` device consumes it.
-#[cfg(any(test, feature = "vpu"))]
+// The rule is pure and its rows run on every host; both NPU devices consume it.
+#[cfg(any(test, feature = "vpu", feature = "xdna"))]
 mod vpu_memory;
 
 #[cfg(feature = "vpu")]

@@ -70,7 +70,7 @@ cargo run -p poot-serve --release -- ~/models/bge-small-en 0.0.0.0:8080
 | `--max-pending-requests N` | `256` | Model requests admitted at once. One more gets `429` with `Retry-After`. At least `1`. |
 | `--max-receiving-requests N` | `64` | Admitted requests reading their body at once. One more gets `429` with `Retry-After`. At least `1`. |
 | `--max-queue-wait-secs N` | `60` | Seconds an admitted generation request may wait for the engine; then `503`. At least `1`. |
-| `--stall-timeout-secs N` | `60` | Seconds the engine may have work with nothing completing before `/health` answers `503` `stalled`. A LoRA load, or an unload that leaves an adapter loaded, prepares several entries and each one counts, so this bounds one step or one compile, not the whole operation. At least `1`. |
+| `--stall-timeout-secs N` | `60` | Seconds the engine may have work with nothing completing before `/health` answers `503` `stalled`. Every completed step, encode step, LoRA operation and prepared entry counts, so this bounds one step, or one entry compile and add (plus reading and stacking an adapter before the first), not a whole operation. At least `1`. |
 | `--max-body-mib N` | `4` | Largest request body, in MiB, of every route but a chat on a server that takes images. Larger gets `413`. |
 | `--max-image-body-mib N` | `64` | Largest request body, in MiB, of a chat on a server that takes images. |
 | `--request-timeout-secs N` | `30` | Seconds from accept for the whole request to arrive; slower gets `408`. At least `1`. |

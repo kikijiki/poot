@@ -103,10 +103,8 @@ pub(crate) fn series(text: &str) -> BTreeMap<String, f64> {
         .collect()
 }
 
-/// After exactly one served streaming request: the exposition holds exactly the [`EXPORTED`] samples,
-/// the request is counted once, and every series reads non-zero except the named true zeros. A series
-/// nothing writes is in neither set, so it fails, and so does one that goes missing.
-pub(crate) fn assert_written_after_one_request(text: &str) {
+/// The exposition holds every [`EXPORTED`] sample name and no other.
+pub(crate) fn assert_exported_set(text: &str) {
     let exported: BTreeSet<&str> = samples(text).map(|(name, _)| name).collect();
     let expected = BTreeSet::from(EXPORTED);
     let missing: Vec<_> = expected.difference(&exported).collect();
@@ -115,6 +113,13 @@ pub(crate) fn assert_written_after_one_request(text: &str) {
         missing.is_empty() && unexpected.is_empty(),
         "missing: {missing:?}; not expected: {unexpected:?}\n{text}"
     );
+}
+
+/// After exactly one served streaming request: the exposition holds exactly the [`EXPORTED`] samples,
+/// the request is counted once, and every series reads non-zero except the named true zeros. A series
+/// nothing writes is in neither set, so it fails, and so does one that goes missing.
+pub(crate) fn assert_written_after_one_request(text: &str) {
+    assert_exported_set(text);
     let series = series(text);
     assert_eq!(series.get("poot_requests_total"), Some(&1.0), "{text}");
     let dead: Vec<&str> = series

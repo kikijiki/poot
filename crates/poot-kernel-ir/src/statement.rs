@@ -28,6 +28,7 @@ ir_node! {
         /// vector-group index (elements `[i*lanes, i*lanes+lanes)`), naturally aligned like any buffer group.
         /// Unlike [`Rvalue::VectorLoad`] the index counts groups, not elements. `lanes`/`elem` come from
         /// `value`'s type.
+        // dead-pub: awaits POOT-144: vector slice store awaits a production vector consumer (spec POOT-134 P1)
         VectorStore {
             /// The slice element group stored to.
             place: Place,
@@ -171,6 +172,7 @@ ir_node! {
         /// Lowers to one LLVM `fence` scoped by `scope`/`ordering`; see `emit_statement`'s
         /// `Statement::Fence` arm for the per-target syncscope mapping. AieCore rejects it by name (one AIE
         /// core has nothing to fence against, like Barrier/CAS).
+        // dead-pub: awaits POOT-1070: scoped memory fence awaits cooperative-launch cross-block sync (ADR-0042)
         Fence {
             /// How far the fence's effects are visible.
             scope: MemoryScope,

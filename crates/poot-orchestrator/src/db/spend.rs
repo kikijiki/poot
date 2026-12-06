@@ -43,13 +43,17 @@ pub(crate) enum HaltKind {
     Key,
     /// Runpod answered 413 or 422: the create request is wrong, and every create shares its shape.
     Contract,
-    /// A pod due for an automatic delete, a kept-warm pod past its window, could not be deleted. That pod is
-    /// retried by every pass; no other pod is touched for it.
+    /// A pod due for an automatic delete could not be deleted. That pod is retried by every pass; no other pod is
+    /// touched for it.
     Teardown,
+    /// A second scheduler found an existing leader row whose owner liveness is `Unknown` with a stale heartbeat
+    /// (design 4.4, SC-016): never taken over; creates and extensions stay refused while existing pods are left
+    /// to their deadlines and the watchdog until a human clears the halt.
+    LeaderUnknown,
 }
 
 impl HaltKind {
-    const ALL: [HaltKind; 10] = [
+    const ALL: [HaltKind; 11] = [
         HaltKind::Drain,
         HaltKind::Now,
         HaltKind::Payment,
@@ -60,11 +64,12 @@ impl HaltKind {
         HaltKind::Key,
         HaltKind::Contract,
         HaltKind::Teardown,
+        HaltKind::LeaderUnknown,
     ];
 
     pub(crate) fn pod_stop(self) -> PodStop {
         match self {
-            HaltKind::Drain | HaltKind::Teardown => PodStop::Never,
+            HaltKind::Drain | HaltKind::Teardown | HaltKind::LeaderUnknown => PodStop::Never,
             HaltKind::Payment
             | HaltKind::Burn
             | HaltKind::Breaker
@@ -88,6 +93,7 @@ impl HaltKind {
             HaltKind::Key => "key",
             HaltKind::Contract => "contract",
             HaltKind::Teardown => "teardown",
+            HaltKind::LeaderUnknown => "leader-unknown",
         }
     }
 
@@ -518,6 +524,61 @@ impl Db {
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Update a pool pod's stored `ledger.expires_at` to match its per-state deadline (for example when entering
+    /// `IDLE`, shortening liability to `now + idle_ttl + 5 min`, or extending on an admitted lease/extension).
+    pub(crate) fn spend_update_pod_deadline(&self, pod_id: &str, deadline_at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE ledger SET expires_at = ?2 WHERE pod_id = ?1 AND deleted_at IS NULL",
+            params![pod_id, deadline_at],
+        )?;
+        Ok(())
+    }
+
+    /// Record an admitted pool lease on `pod_id` for `plan_id` at `at` with per-state deadline `deadline_at`:
+    /// sets `ledger.expires_at = deadline_at`, closes the previous open holder span at `at`, and opens `plan_id`'s
+    /// holder span. Only `SpendGuard` calls this inside its `IMMEDIATE` transaction.
+    pub(crate) fn spend_lease_pod(
+        &self,
+        pod_id: &str,
+        plan_id: &str,
+        at: i64,
+        deadline_at: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE ledger SET expires_at = ?2 WHERE pod_id = ?1 AND deleted_at IS NULL",
+            params![pod_id, deadline_at],
+        )?;
+        let prev: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT run_id, held_from FROM pod_holders WHERE pod_id = ?1 AND held_until IS NULL",
+                params![pod_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match prev {
+            Some((ref prev_plan, _)) if prev_plan == plan_id => {}
+            Some((_, prev_from)) => {
+                let start = at.max(prev_from);
+                self.conn.execute(
+                    "UPDATE pod_holders SET held_until = ?2 WHERE pod_id = ?1 AND held_until IS NULL",
+                    params![pod_id, start],
+                )?;
+                self.conn.execute(
+                    "INSERT INTO pod_holders (pod_id, run_id, held_from) VALUES (?1, ?2, ?3)",
+                    params![pod_id, plan_id, start],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "INSERT INTO pod_holders (pod_id, run_id, held_from) VALUES (?1, ?2, ?3)",
+                    params![pod_id, plan_id, at],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Record an admitted claim of `pod_id` by `run_id` at `at` (unix seconds) with wanted limit `until`: raise

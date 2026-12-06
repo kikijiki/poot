@@ -211,6 +211,14 @@ pub enum MovementOp {
         /// Where the update starts on `axis`.
         index: UpdateIndex,
     },
+    /// [`MovementOp::ScatterRows`] in copy form: `out = base`, with `out[slots[t], ..] = src[t, ..]` for
+    /// each source row `t` with `0 <= slots[t] < out_shape[0]` (distinct slots per `ForwardSlotMap`).
+    /// Takes three inputs (`base`, `src`, `slots`) and writes `out`, for targets without in-place state
+    /// donation (such as AIE regions).
+    ScatterUpdate {
+        /// The shape of the source rows' tensor (rows, then the trailing axes the output shares).
+        src_shape: Vec<usize>,
+    },
     /// `out[slots[t], ..] = src[t, ..]` for each source row `t` with `slots[t] >= 0`: the paged-KV append,
     /// written in place. The kernel's output buffer is the pool itself (it already holds the base), so only
     /// the `src` rows and the `I32` `slots` buffer of `src_shape[0]` entries are inputs; `out_shape` is the
@@ -348,6 +356,7 @@ impl MovementSpec {
                 self.op,
                 MovementOp::UpdateSlice { .. }
                     | MovementOp::WriteSlice { .. }
+                    | MovementOp::ScatterUpdate { .. }
                     | MovementOp::ScatterRows { .. }
             );
             let narrowing = *written == Ty::F32
@@ -525,6 +534,25 @@ impl MovementSpec {
                     }
                     UpdateIndex::Runtime => Ok(()),
                 }
+            }
+            MovementOp::ScatterUpdate { src_shape } => {
+                same_rank("src_shape", src_shape)?;
+                nonempty("src_shape", src_shape)?;
+                if matches!(self.storage, LaneStorage::PackedRows { .. }) {
+                    return Err(KernelGenError::Unsupported {
+                        request: G,
+                        reason: "copy-form scatter update supports element storage only",
+                    });
+                }
+                if rank == 0 || src_shape[1..] != self.out_shape[1..] {
+                    return Err(KernelGenError::ShapeMismatch {
+                        generator: G,
+                        what: "scatter source off axis 0".to_string(),
+                        a: src_shape.clone(),
+                        b: self.out_shape.clone(),
+                    });
+                }
+                Ok(())
             }
             MovementOp::ScatterRows { src_shape, window } => {
                 same_rank("src_shape", src_shape)?;

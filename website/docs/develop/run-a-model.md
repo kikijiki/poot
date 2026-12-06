@@ -77,10 +77,11 @@ A model that ships a chat template answers the prompt as a user turn of it and p
 
 :::note
 The AMD XDNA2 and Intel NPUs are experimental: `--backend xdna` or `vpu` opens one in a build with that feature, and no
-server or command runs a whole model on either alone. `poot-serve` can also split a model by step width over two devices
-(`--wide-device`), using `vpu` or `xdna` for the earlier pieces of each prompt. The Intel NPU serves completions over
-the split; XDNA2 compiles and replays 24-layer Qwen2.5-0.5B wide steps within its 16-context hardware budget, while
-end-to-end split serving on XDNA2 is not yet verified. See [the width split](../architecture/npu.mdx#width-split).
+server or command runs a whole model on either alone. `poot-serve` and the library driver can split a model by step
+width over two devices (`--wide-device`), using `vpu` or `xdna` for the earlier pieces of each prompt. The Intel NPU
+serves completions over the split with shared state; AMD XDNA2 runs end-to-end contiguous-KV width splits paired with
+ROCm through the library driver (`open_split` / `Driver::placed` with host-staged KV handoff), while paged serving over
+`poot-serve` on XDNA2 is not yet verified. See [the width split](../architecture/npu.mdx#width-split).
 :::
 
 ## What runs where

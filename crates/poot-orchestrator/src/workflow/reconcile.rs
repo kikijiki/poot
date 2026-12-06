@@ -3,37 +3,27 @@
 use std::collections::BTreeSet;
 
 use super::{
-    Clock, Context, Db, ExecReapReport, ExpiredWarm, HaltKind, INTENT_POLL, LISTING_GRACE_SECS,
-    Pod, PodApi, ReapProtection, Result, anyhow, bail, created_within_listing_grace,
-    delete_pod_confirmed, is_unauthorized, iso_from_secs, log, now_secs, reap_targets,
+    Clock, Context, Db, ExecReapReport, HaltKind, INTENT_POLL, LISTING_GRACE_SECS, Pod, PodApi,
+    ReapArgs, ReapProtection, Result, anyhow, bail, created_within_listing_grace,
+    delete_pod_confirmed, finish_status_output, is_unauthorized, log, now_secs, reap_targets,
     resolve_intents,
 };
 
 /// What one [`reconcile`] changed.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReconcileReport {
-    /// Kept-warm pods past their window, deleted at RunPod.
-    pub(crate) warm_pods_deleted: Vec<String>,
     /// Pods the DB called live that RunPod no longer lists, now `terminated`.
     pub(crate) pods_gone: Vec<String>,
 }
 
-/// The periodic pass (`poot-orchestrator reconcile`, which a timer runs with no session): delete the kept-warm
-/// pods whose window has ended, record the pods RunPod no longer lists (resolving due create intents), and delete
-/// any ledger pod marked `reaping` (such as a pod whose create resolved after its run ended or died without
-/// arming a pod-side TTL, or after its intent closed `absent`). Neither half is skipped because another failed.
+/// The periodic pass (`poot-orchestrator reconcile`, which a timer runs with no session): record the pods RunPod
+/// no longer lists (resolving due create intents), and delete any ledger pod marked `reaping` (such as a pod
+/// whose create resolved after its run ended or died without arming a pod-side TTL, or after its intent closed
+/// `absent`). Neither half is skipped because the other failed.
 pub(crate) fn reconcile<P: PodApi + ?Sized>(db: &Db, rp: &P) -> Result<ReconcileReport> {
-    let deleted = delete_expired_warm_pods(db, now_secs(), |id| delete_pod_confirmed(rp, id));
     let gone = record_gone_pods(db, rp);
     let reaping = delete_reaping_ledger_pods(db, now_secs(), |id| delete_pod_confirmed(rp, id));
     let mut errors = Vec::new();
-    let warm_pods_deleted = match deleted {
-        Ok(ids) => ids,
-        Err(e) => {
-            errors.push(e);
-            Vec::new()
-        }
-    };
     let pods_gone = match gone {
         Ok(ids) => ids,
         Err(e) => {
@@ -51,34 +41,25 @@ pub(crate) fn reconcile<P: PodApi + ?Sized>(db: &Db, rp: &P) -> Result<Reconcile
         }
         return Err(first);
     }
-    Ok(ReconcileReport {
-        warm_pods_deleted,
-        pods_gone,
-    })
+    Ok(ReconcileReport { pods_gone })
 }
 
-/// [`reconcile`] as the CLI runs it. Without a RunPod client nothing can be deleted, which for a kept-warm pod
-/// past its window or a ledger pod marked `reaping` is a failed delete like any other.
+/// [`reconcile`] as the CLI runs it. Without a RunPod client nothing can be deleted, which for a ledger pod
+/// marked `reaping` is a failed delete like any other.
 pub(crate) fn cmd_reconcile<P: PodApi>(db: &Db, rp: Result<P>) -> Result<()> {
     let rp = match rp {
         Ok(rp) => rp,
         Err(no_api) => {
             let now = now_secs();
-            let warm_err = delete_expired_warm_pods(db, now, |id| {
+            delete_reaping_ledger_pods(db, now, |id| {
                 Err(anyhow!("no delete of pod {id} could be sent: {no_api:#}"))
-            });
-            let reaping_err = delete_reaping_ledger_pods(db, now, |id| {
-                Err(anyhow!("no delete of pod {id} could be sent: {no_api:#}"))
-            });
-            warm_err?;
-            reaping_err?;
+            })?;
             return Err(no_api.context("reconcile cannot reach RunPod, so it deleted nothing"));
         }
     };
     let report = reconcile(db, &rp)?;
     log(format!(
-        "reconciled: {} kept-warm pod(s) past their window deleted, {} pod(s) recorded gone",
-        report.warm_pods_deleted.len(),
+        "reconciled: {} pod(s) recorded gone",
         report.pods_gone.len()
     ));
     Ok(())
@@ -139,85 +120,6 @@ pub(crate) fn delete_reaping_ledger_pods(
     Ok(deleted)
 }
 
-/// Delete every pod whose keep-warm window has ended by `now`, through `delete`. The one place an expired warm pod
-/// is deleted: the timer's [`reconcile`] and every [`reap`] run it. Nobody can adopt such a pod, so its owner's
-/// liveness does not matter.
-///
-/// Only a pod this database can show it created (its spend ledger holds the create) is deleted; another warm row is
-/// closed and its pod left to `reap` (POOT-ADR-0121 Q9). A delete that fails latches a `teardown` halt, which
-/// refuses creates and deletes nothing else, keeps the row, so the next pass tries again, and is returned as an
-/// error after every pod has been tried. A pod already gone counts as deleted. When a delete fails for a pod the
-/// ledger already has as gone (it removed itself, another process deleted it, or a list omitted it) nothing is
-/// latched and the row is kept: only a delete that succeeds, a 404 included, closes it.
-pub(crate) fn delete_expired_warm_pods(
-    db: &Db,
-    now: i64,
-    delete: impl Fn(&str) -> Result<()>,
-) -> Result<Vec<String>> {
-    let mut deleted = Vec::new();
-    let mut failed = Vec::new();
-    for warm in db.expired_warm_execs(&iso_from_secs(now))? {
-        let ExpiredWarm {
-            run_id,
-            pod_id,
-            warm_until,
-            ..
-        } = &warm;
-        if !warm.created_here {
-            log(format!(
-                "pod {pod_id} (kept warm by {run_id} until {warm_until}) has no create in the spend ledger, so it is \
-                 not deleted automatically; closing the record and leaving the pod to `reap`"
-            ));
-            db.close_expired_warm(&warm)?;
-            continue;
-        }
-        log(format!(
-            "deleting pod {pod_id}: the window {run_id} kept it warm for ended at {warm_until}"
-        ));
-        match delete(pod_id) {
-            Ok(()) => {
-                db.pod_confirmed_deleted(pod_id, now)?;
-                db.close_expired_warm(&warm)?;
-                deleted.push(pod_id.clone());
-            }
-            Err(e) => {
-                let detail = format!(
-                    "kept warm by {run_id} until {warm_until}, it may still be billing: {e:#}"
-                );
-                // The ledger is read again under the write lock the latch is written under.
-                let gone = db.spend_atomically(|| {
-                    let gone = db.spend_pod_is_gone(pod_id)?;
-                    if !gone {
-                        db.latch_teardown_halt(pod_id, &detail, now)?;
-                    }
-                    Ok(gone)
-                })?;
-                if gone {
-                    log(format!(
-                        "pod {pod_id} is already recorded gone, so its failed delete halts nothing; the next pass \
-                         tries again: {e:#}"
-                    ));
-                    continue;
-                }
-                log(format!(
-                    "SPEND HALT ({}): pod {pod_id} could not be deleted: {detail}. Creates stay refused until the \
-                     owner runs `poot-orchestrator halt --clear <id> --reason <text>`; running pods are left alone",
-                    HaltKind::Teardown
-                ));
-                failed.push(format!("pod {pod_id}: {detail}"));
-            }
-        }
-    }
-    if !failed.is_empty() {
-        bail!(
-            "{} kept-warm pod(s) past their window were not deleted, and the spend halt is latched: {}",
-            failed.len(),
-            failed.join("; ")
-        );
-    }
-    Ok(deleted)
-}
-
 /// Bring the state DB in line with RunPod: every pod record not `terminated` that a SUCCESSFUL list does not show
 /// (and that is older than the listing grace) is recorded `terminated`. DB only: it never deletes anything at
 /// RunPod. A failed list is an error and changes nothing, so an outage cannot make every live pod read gone. The
@@ -264,7 +166,7 @@ pub(crate) fn reconcile_listed(db: &Db, pods: &[Pod], now: i64) -> Result<Vec<St
         {
             continue;
         }
-        if db.mark_pod_gone(&pod.id)? {
+        if db.mark_pod_gone(&pod.id, now)? {
             log(format!(
                 "pod {} ({}) is no longer listed at RunPod: recorded terminated",
                 pod.id, pod.status
@@ -281,10 +183,75 @@ pub(crate) fn reconcile_listed(db: &Db, pods: &[Pod], now: i64) -> Result<Vec<St
     Ok(gone)
 }
 
-/// Delete the kept-warm pods past their window, then terminate this state database's orphan pods. Returns how
-/// many the API confirmed deleted; a pod it would not delete is an error after every target has been tried.
+/// CLI entry point for `poot-orchestrator reap`: either print foreign pods without deleting anything
+/// (`--list-foreign`) or terminate this state database's orphan pods (all owned pods with `--all`).
+pub(crate) fn cmd_reap<P: PodApi + ?Sized>(
+    db: &Db,
+    rp: &P,
+    args: &ReapArgs,
+    out: &mut impl std::io::Write,
+) -> Result<()> {
+    if args.list_foreign {
+        return list_foreign_pods(db, rp, out);
+    }
+    let n = reap(db, rp, args.all)?;
+    log(format!("reaped {n} orphan pod(s)"));
+    Ok(())
+}
+
+/// List pods at RunPod that do not carry this state database's [`PodOwnerPrefix`] (pods of another state id
+/// or pods created outside this orchestrator), printing one line per pod and deleting nothing.
+fn list_foreign_pods<P: PodApi + ?Sized>(
+    db: &Db,
+    rp: &P,
+    out: &mut impl std::io::Write,
+) -> Result<()> {
+    let owner = db.pod_owner_prefix()?;
+    let listing = list_for_reap(rp).inspect_err(|e| {
+        if is_unauthorized(e) {
+            let _ = db.latch_halt(
+                HaltKind::Key,
+                &format!("Runpod answered 401 on list_pods: {e:#}"),
+                now_secs(),
+            );
+        }
+    })?;
+    let foreign: Vec<&Pod> = listing
+        .pods
+        .iter()
+        .filter(|pod| !owner.owns(&pod.name))
+        .collect();
+    let write_result = (|| -> std::io::Result<()> {
+        for pod in &foreign {
+            writeln!(out, "{}", foreign_pod_line(pod))?;
+        }
+        Ok(())
+    })();
+    finish_status_output(write_result)?;
+    log(format!(
+        "listed {} foreign pod(s) (this db owns {owner}*)",
+        foreign.len()
+    ));
+    Ok(())
+}
+
+fn foreign_pod_line(pod: &Pod) -> String {
+    let price = pod.cost_per_hr.map_or_else(
+        || "price unknown".to_string(),
+        |cost| format!("{cost:.2} per hour"),
+    );
+    let created = pod.created_at.as_deref().unwrap_or("-");
+    format!(
+        "pod {}  {:12}  name={}  {price}  created={created}",
+        pod.id,
+        pod.status.to_string(),
+        pod.name
+    )
+}
+
+/// Terminate this state database's orphan pods. Returns how many the API confirmed deleted; a pod it would not
+/// delete is an error after every target has been tried.
 pub(crate) fn reap<P: PodApi + ?Sized>(db: &Db, rp: &P, force: bool) -> Result<usize> {
-    let expired = delete_expired_warm_pods(db, now_secs(), |id| delete_pod_confirmed(rp, id));
     // Finalize killed exec rows next, only once their owner process is provably gone: a concurrent
     // exec may be provisioning in the same DB. `--all` overrides. Split into a helper so the DB half is
     // testable without a RunPod client.
@@ -303,7 +270,6 @@ pub(crate) fn reap<P: PodApi + ?Sized>(db: &Db, rp: &P, force: bool) -> Result<u
         })?,
         force,
     )?;
-    let expired = expired?;
     if !pass.failed.is_empty() {
         bail!(
             "reap could not delete {} of {} orphan pod(s): {}",
@@ -312,7 +278,7 @@ pub(crate) fn reap<P: PodApi + ?Sized>(db: &Db, rp: &P, force: bool) -> Result<u
             pass.failed.join(", ")
         );
     }
-    Ok(expired.len() + pass.confirmed.len())
+    Ok(pass.confirmed.len())
 }
 
 /// A successful pod list and the time its request was sent.

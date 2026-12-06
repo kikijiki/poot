@@ -17,7 +17,7 @@ ORCH="${ORCH:-poot-orchestrator}"
 GPU_TYPES="${GPU_TYPES:-NVIDIA H100 80GB HBM3,NVIDIA A100-SXM4-80GB}"
 # vLLM 0.22.1 in the image is a cu130 wheel: it needs a host driver that supports CUDA 13.0.
 MIN_CUDA="${MIN_CUDA:-13.0}"
-KEEP_WARM_MIN="${KEEP_WARM_MIN:-120}"
+MAX_CMD="${MAX_CMD:-6h}"
 WAIT_CEILING_S="${WAIT_CEILING_S:-21600}"
 # The most this session may spend in total (USD); the orchestrator's SpendGuard refuses any pod that could pass it. No default.
 # The account may burn at most this much per hour before the guard latches a halt: the H100 at 3.99 plus storage and margin.
@@ -36,8 +36,7 @@ args=(exec
   --budget-usd "$BUDGET_USD" --max-burn-usd-per-hour "$MAX_BURN_USD_PER_HOUR"
   --image ghcr.io/kikijiki/poot-bench:latest
   --gpu-count 1 --gpu-types "$GPU_TYPES" --cloud SECURE --min-cuda-version "$MIN_CUDA"
-  --container-disk-gb 200 --provision-timeout-s 1800 --ssh-timeout-s 900
-  --keep-warm "$KEEP_WARM_MIN" --keep
+  --container-disk-gb 200 --provision-timeout-s 1800 --max-cmd "$MAX_CMD"
   --upload "$STAGE/poot-bench-runner:/root/poot-bench-runner"
   --upload "$STAGE/poot-serve:/root/poot-serve"
   --upload "$HERE/pod-sweep.sh:/root/pod-sweep.sh"

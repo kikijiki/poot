@@ -1,0 +1,66 @@
+# Scenario n (design 9.5, SC-013 & SC-014): pool of one lease & reuse.
+# Two sequential `exec` jobs on one class share 1 warm pod; second starts < 3 min after first returns;
+# pod idle-expires cleanly after 15 min idle TTL; per-state deadlines hold on every tick.
+id = "n-pool-reuse"
+description = "Two sequential exec jobs reuse one pooled pod within 3 min, then idle TTL tears it down"
+mode = "pool_scheduler"
+seed = 1
+balance_usd = 25.0
+billing_mode = "PREPAID"
+budget_usd = 5.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 120
+provision_timeout_s = 900
+poll_interval_s = 15
+idle_ttl_secs = 900
+tick_secs = 30
+
+[[foreign_pods]]
+id = "foreign-pod-n"
+name = "other-db-pod-1"
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 25
+uplink_mbps = 5.0
+exec_duration_secs = 10
+
+[[jobs]]
+id = "exec-n-1"
+kind = "exec"
+class_id = "rtx3090-pool"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 30
+cmd = "echo first-job"
+job_budget_secs = 1800
+submit_at_secs = 0
+
+[[jobs]]
+id = "exec-n-2"
+kind = "exec"
+class_id = "rtx3090-pool"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 30
+cmd = "echo second-job"
+job_budget_secs = 1800
+submit_at_secs = 120
+
+[expect]
+outcome = "completed"
+pods_created_min = 1
+pods_created_max = 1
+max_tick_virtual_secs = 60

@@ -85,7 +85,7 @@ Every other series is always exported. It reads `0` when nothing has happened ye
 
 ## Health and tracing
 
-`GET /health` reports progress, not only that the engine thread is alive. It answers `503` `stalled` once the engine has had work for `--stall-timeout-secs` (default 60) with nothing completing, as it does behind a device call that never returns. A completed step, encode step or LoRA operation counts, and so does each entry a LoRA operation prepares. See [OpenAI-compatible API](../serve/api.md).
+`GET /health` reports progress, not only that the engine thread is alive. It answers `503` `stalled` once the engine has had work for `--stall-timeout-secs` (default 60) with nothing completing, as it does behind a device call that never returns. A completed step, encode step or LoRA operation counts, and so does each entry the driver prepares while serving (reading and stacking an adapter share the first entry's window). See [OpenAI-compatible API](../serve/api.md).
 
 The driver and the executor open [`tracing`](https://docs.rs/tracing) spans, all at `debug`: `driver.step`, one `driver.prefill` or `driver.decode` per model pass a step runs, `driver.encode`, and `engine.compile`, `engine.record` and `engine.replay`. The pass and executor spans name their entry (a chain of decode steps is one pass, named by its first entry), so a driver pass can be matched to the entry's compile and replays. The spans add no device wait and do not change how work is submitted. `poot-serve` logs each enabled span's duration when it closes, for example with `RUST_LOG=info,poot_llm=debug,poot_executor=debug`.
 

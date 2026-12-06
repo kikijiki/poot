@@ -2,23 +2,22 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::cli::CloudChoice;
-use crate::cli::{ExecArgs, ImageArgs, LogsArgs, RunArgs};
+use crate::cli::{ImageArgs, LogsArgs, ReapArgs, RunArgs};
 use crate::clock::{
     Clock, LISTING_GRACE_SECS, SystemClock, Timestamp, created_within_listing_grace, iso_from_secs,
-    new_exec_run_id, now_iso, now_secs, secs_from_iso, secs_from_rfc3339_utc,
+    now_secs, secs_from_iso, secs_from_rfc3339_utc,
 };
 use crate::cuda::CudaVersion;
 use crate::db::runs::OwnerLiveness;
 use crate::db::{
-    ClaimAdmission, ClaimRefused, Db, ExecOwner, ExecReapReport, ExpiredWarm, HaltKind,
-    IntentOutcome, PodClaim, PodOwnerPrefix, ReapProtection, Run, WarmExec,
+    ClaimAdmission, ClaimRefused, Db, ExecOwner, ExecReapReport, HaltKind, IntentOutcome, PodClaim,
+    PodOwnerPrefix, ReapProtection, Run,
 };
 use crate::gather;
 use crate::hardware;

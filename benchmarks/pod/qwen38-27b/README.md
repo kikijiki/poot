@@ -22,9 +22,9 @@ benchmarks/pod/qwen38-27b/launch.sh print      # review
 benchmarks/pod/qwen38-27b/launch.sh start      # pod id: grep 'pod .* created' /tmp/claude-1000/poot-1184-exec.log
 # live progress (the exec only returns at the end): ssh -i ~/.ssh/id_ed25519 -p PORT root@HOST tail -f /root/results/progress.log
 benchmarks/pod/qwen38-27b/launch.sh extract /tmp/claude-1000/poot-1184-exec.log /tmp/claude-1000/poot-1184-out
-# then TEAR DOWN BY ID (mcp delete-pod <id>). The launcher passes --keep and --keep-warm 120: after a dropped SSH the pod
-# is left alone (it bills until its lifetime limit or the next exec or reap), so the results survive; after a command
-# that ran to its end the pod is deleted once the keep-warm window ends (poot-orchestrator README), so extract at once.
+# Under the pool scheduler (poot-orchestrator README), the pod returns to IDLE for its 15-minute idle TTL after the
+# command exits and is terminated automatically once idle expires (or earlier via `poot-orchestrator reap`). Extract at
+# once, or acquire a hold (`poot-orchestrator hold --for 30m ...`) if you need interactive follow-up on the same pod.
 cp /tmp/claude-1000/poot-1184-out/results/crates/poot-llm/tests/data/qwen38_27b_fp8_oracle_top5.json crates/poot-llm/tests/data/
 ```
 
@@ -76,7 +76,7 @@ A failed phase is a recorded row, not an abort; `MAX_TOTAL_S` (4 h) stops new ph
 ## Dry run (done, no GPU/pod/network)
 
 `dry-run.sh <runner> <serve> <orchestrator>` (it sets `BUDGET_USD=1` for the argv check): 43 checks. The launcher's argv is parsed by the real clap parser (stopped
-at the missing API key); the real runner accepts the exact curve/roofline/profile flags and rejects unknown ones; the
+offline at the missing staged upload file); the real runner accepts the exact curve/roofline/profile flags and rejects unknown ones; the
 real `poot-serve` takes `--backend ptx MODEL ADDR`; the whole of `pod-sweep.sh` runs against mock engines (phases,
 VRAM sampling, budget skip, summarize, oracle fixture, tarball) and `launch.sh extract` round-trips the tarball. Mock
 engines prove control flow and file shapes only, not any engine's real JSON (vLLM / llama.cpp output schemas are

@@ -28,9 +28,11 @@ use crate::contraction::{
     fragment_tile_program, indexed_contraction, scalar_transposed_tile_program,
 };
 use crate::data_movement::{
-    LaneStorage, MovementOp, MovementRead, MovementSpec, UpdateIndex, arg_top_k_dt, expert_group,
-    expert_group_lanes, gather_axis_chunk_body, movement_body, rope_dt, update_slice_mask_body,
-    update_slice_merge_body, update_slice_place_body,
+    LaneStorage, MovementOp, MovementRead, MovementSpec, UpdateIndex, UpdateSliceAxisChunk,
+    arg_top_k_dt, expert_group, expert_group_lanes, gather_axis_chunk_body, movement_body, rope_dt,
+    scatter_update_mask_body, scatter_update_place_body, update_slice_axis_mask_body,
+    update_slice_axis_place_body, update_slice_mask_body, update_slice_merge_body,
+    update_slice_place_body,
 };
 use crate::elementwise::{
     ELEMENTWISE_2D_WORKGROUP_SIZE, cast_bf16_to_f32, cast_f16_to_f32, cast_f32_to_bf16,

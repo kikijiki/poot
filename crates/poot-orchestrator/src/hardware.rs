@@ -23,7 +23,7 @@ pub(crate) const PROBE_COMMAND: &str = "nvidia-smi --query-gpu=name,driver_versi
      grep -m1 'model name' /proc/cpuinfo | cut -d: -f2";
 
 /// What `env.json` records about the machine a set ran on, and what is compared.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Hardware {
     pub gpu_name: String,
     pub gpu_driver: String,
@@ -139,8 +139,8 @@ pub(crate) fn require_same_hardware<R: Remote + ?Sized>(
         if !differs.is_empty() {
             return Err(Unrecoverable(format!(
                 "--extend-set {set}: this pod's {} differs from {dir} ({hardware}); the pod is {pod}. \
-                 Sets of different hosts are different cells: run a new set on this pod, or extend on the pod \
-                 the set ran on (--reuse-pod).",
+                 Sets of different hosts are different cells: run a new set on this pod, or extend on the same \
+                 pool pod.",
                 differs.join(" and "),
             ))
             .into());
@@ -250,7 +250,7 @@ mod tests {
             text.contains("EPYC 7452") && text.contains("EPYC 7663"),
             "{text}"
         );
-        assert!(text.contains("--reuse-pod"), "{text}");
+        assert!(text.contains("same pool pod"), "{text}");
     }
 
     #[test]

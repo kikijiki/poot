@@ -901,3 +901,306 @@ fn runtime_index_dynamic_update_slice_f32_and_bf16_kv_state_replays_exact_on_the
         }
     }
 }
+
+/// POOT-1282: `ScatterUpdate` on XDNA2 across `F32`, `BF16`, `I32`, `F32 -> BF16` narrowing, `-1` padding
+/// entries (`ForwardSlotMap::PADDING`), and contiguous-KV handoff shape `[1, 2, 256, 64]`, bit-for-bit exact
+/// against the CPU oracle across multiple replays over donated carried state.
+#[test]
+fn scatter_update_f32_bf16_and_i32_replays_exact_on_the_npu() {
+    use poot_graph_ir::ForwardSlotMap;
+
+    // 1. Multi-row `[4, 8]` across F32, BF16, I32, and F32->BF16 narrowing with active slots and `-1` padding.
+    for (name, base_dtype, src_dtype) in [
+        ("scatter_update F32 [4,8]", DType::F32, DType::F32),
+        ("scatter_update BF16 [4,8]", DType::BF16, DType::BF16),
+        ("scatter_update I32 [4,8]", DType::I32, DType::I32),
+        ("scatter_update F32->BF16 [4,8]", DType::BF16, DType::F32),
+    ] {
+        let Some(mut npu) = npu() else { return };
+        let target = npu.engine.device().target();
+        let b = Builder::for_tests();
+        let state = b
+            .state_input(
+                "pool",
+                TensorType::new(vec![4, 8], base_dtype),
+                StateRole::Positional { axis: 0 },
+            )
+            .unwrap();
+        let src = b
+            .slot_named(
+                Slot::Activation,
+                "src",
+                TensorType::new(vec![2, 8], src_dtype),
+            )
+            .unwrap();
+        let slots = b.write_map("slots", 2, 4).unwrap();
+        let next = b.scatter_update(state, src, slots).unwrap();
+        let graph = b
+            .finish(Outputs::new(next).with_state(&[(state, next)]))
+            .unwrap();
+
+        let slot_steps: &[[i32; 2]] = &[
+            [2, 0],
+            [ForwardSlotMap::PADDING, 3],
+            [1, ForwardSlotMap::PADDING],
+            [ForwardSlotMap::PADDING, ForwardSlotMap::PADDING],
+        ];
+        let steps: Vec<Vec<StepFixture>> = slot_steps
+            .iter()
+            .enumerate()
+            .map(|(step, &map)| {
+                let src_tensor = match src_dtype {
+                    DType::F32 => HostTensor::f32(
+                        vec![2, 8],
+                        (0..16)
+                            .map(|i| match (step, i % 8) {
+                                (_, 0) => -0.0,
+                                (_, 1) => f32::from_bits(0x3F80_8000),
+                                (_, 2) => f32::from_bits(0x3F81_8000),
+                                _ => (step as f32 + 1.0) * 3.25 + (i as f32) * 0.5 - 4.0,
+                            })
+                            .collect(),
+                    ),
+                    DType::BF16 => HostTensor::bf16(
+                        vec![2, 8],
+                        (0..16)
+                            .map(|i| {
+                                poot_tensor::float::f32_to_bf16(
+                                    (step as f32 + 1.0) * 2.5 + (i as f32) * 0.25 - 3.0,
+                                )
+                            })
+                            .collect(),
+                    ),
+                    DType::I32 => HostTensor::i32(
+                        vec![2, 8],
+                        (0..16).map(|i| (step as i32 + 1) * 100 - i * 7).collect(),
+                    ),
+                    _ => unreachable!(),
+                };
+                vec![
+                    StepFixture {
+                        key: slot_key("src"),
+                        tensor: src_tensor,
+                    },
+                    StepFixture {
+                        key: poot_graph_ir::SlotKey::new(Slot::WriteMap, Some("slots")),
+                        tensor: HostTensor::i32(vec![2], map.to_vec()),
+                    },
+                ]
+            })
+            .collect();
+        let fixture = Fixture {
+            name,
+            graph,
+            store: store(&[]),
+            steps,
+        };
+        let program = compile_aie(&fixture, &target);
+        let eqn = program
+            .graph()
+            .eqns()
+            .iter()
+            .find(|e| matches!(e.op, OpKind::ScatterUpdate))
+            .unwrap();
+        let KernelChoice::Serialized {
+            contract,
+            schedule: AieSchedule::Run(run),
+            ..
+        } = program.kernel_choice(eqn)
+        else {
+            panic!("{name}: expected AieSchedule::Run");
+        };
+        assert_eq!(contract.bound, ErrorBound::Exact, "{name}");
+        assert!(matches!(run.tiling, AieRunTiling::ScatterUpdate { .. }));
+
+        let mut oracle = oracle_for(&fixture.graph, &fixture.store);
+        let outputs = poot_executor_parity::run_outputs(&mut npu.engine, target, &fixture)
+            .unwrap_or_else(|e| panic!("{name}: run failed: {e}"));
+        for (step, got) in outputs.iter().enumerate() {
+            let want = oracle(&fixture.steps[step]);
+            assert_eq!(
+                got.view().bytes(),
+                want.view().bytes(),
+                "{name} step {step}: bits differ from oracle"
+            );
+        }
+    }
+
+    // 2. Contiguous KV handoff shape `[1, 2, 256, 64]` BF16 with `slots = [0]` then `[-1]` (keep base).
+    let Some(mut npu) = npu() else { return };
+    let target = npu.engine.device().target();
+    let shape = vec![1, 2, 256, 64];
+    let numel: usize = shape.iter().product();
+    let b = Builder::for_tests();
+    let state = b
+        .state_input(
+            "kv",
+            TensorType::new(shape.clone(), DType::BF16),
+            StateRole::Positional { axis: 2 },
+        )
+        .unwrap();
+    let src = b
+        .slot_named(
+            Slot::Activation,
+            "src",
+            TensorType::new(shape.clone(), DType::BF16),
+        )
+        .unwrap();
+    let slots = b.write_map("slots", 1, 1).unwrap();
+    let next = b.scatter_update(state, src, slots).unwrap();
+    let graph = b
+        .finish(Outputs::new(next).with_state(&[(state, next)]))
+        .unwrap();
+    let steps = vec![
+        vec![
+            StepFixture {
+                key: slot_key("src"),
+                tensor: HostTensor::bf16(
+                    shape.clone(),
+                    (0..numel)
+                        .map(|i| poot_tensor::float::f32_to_bf16(((i % 199) as f32) * 0.125 - 12.0))
+                        .collect(),
+                ),
+            },
+            StepFixture {
+                key: poot_graph_ir::SlotKey::new(Slot::WriteMap, Some("slots")),
+                tensor: HostTensor::i32(vec![1], vec![0]),
+            },
+        ],
+        vec![
+            StepFixture {
+                key: slot_key("src"),
+                tensor: HostTensor::bf16(
+                    shape.clone(),
+                    (0..numel)
+                        .map(|i| poot_tensor::float::f32_to_bf16(((i % 71) as f32) * 0.5 + 50.0))
+                        .collect(),
+                ),
+            },
+            StepFixture {
+                key: poot_graph_ir::SlotKey::new(Slot::WriteMap, Some("slots")),
+                tensor: HostTensor::i32(vec![1], vec![ForwardSlotMap::PADDING]),
+            },
+        ],
+    ];
+    let fixture = Fixture {
+        name: "scatter_update BF16 KV handoff [1,2,256,64]",
+        graph,
+        store: store(&[]),
+        steps,
+    };
+    let mut oracle = oracle_for(&fixture.graph, &fixture.store);
+    let outputs = poot_executor_parity::run_outputs(&mut npu.engine, target, &fixture)
+        .expect("KV handoff scatter runs");
+    for (step, got) in outputs.iter().enumerate() {
+        let want = oracle(&fixture.steps[step]);
+        assert_eq!(
+            got.view().bytes(),
+            want.view().bytes(),
+            "KV handoff scatter step {step}: bits differ from oracle"
+        );
+    }
+}
+
+/// POOT-1282: axis-streamed runtime-index `DynamicUpdateSlice` at 1088 KV positions (`[1, 2, 1088, 64]`,
+/// past `shim_loop_elements = 1023`) replays bit-for-bit exact against the CPU oracle for both BF16 and
+/// F32 KV caches across positions spanning the full 1088-position window (`0, 512, 960, 1024`).
+#[test]
+fn axis_streamed_dynamic_update_slice_at_1088_positions_replays_exact_on_the_npu() {
+    for kv_dtype in [DType::BF16, DType::F32] {
+        let Some(mut npu) = npu() else { return };
+        let target = npu.engine.device().target();
+        let kv_shape = vec![1, 2, 1088, 64];
+        let upd_shape = vec![1, 2, 64, 64];
+        let upd_numel: usize = upd_shape.iter().product();
+
+        let b = Builder::for_tests();
+        let state = b
+            .state_input(
+                "kv",
+                TensorType::new(kv_shape.clone(), kv_dtype),
+                StateRole::Positional { axis: 2 },
+            )
+            .unwrap();
+        let upd = b
+            .slot_named(Slot::Activation, "upd", TensorType::f32(upd_shape.clone()))
+            .unwrap();
+        let pos = b
+            .slot_named(Slot::Activation, "pos", TensorType::new(vec![], DType::I32))
+            .unwrap();
+        let next = b.dynamic_update_slice_dyn(state, upd, pos, 2).unwrap();
+        let graph = b
+            .finish(Outputs::new(next).with_state(&[(state, next)]))
+            .unwrap();
+
+        let positions = [0i32, 512, 960, 1024];
+        let steps: Vec<Vec<StepFixture>> = positions
+            .iter()
+            .enumerate()
+            .map(|(step, &p)| {
+                let vals: Vec<f32> = (0..upd_numel)
+                    .map(|i| match (step, i % 64) {
+                        (_, 0) => -0.0,
+                        (_, 1) => f32::from_bits(0x3F80_8000),
+                        (_, 2) => f32::from_bits(0x3F81_8000),
+                        _ => ((step as f32) * 7.5) + ((i % 193) as f32) * 0.125 - 10.0,
+                    })
+                    .collect();
+                vec![
+                    StepFixture {
+                        key: slot_key("upd"),
+                        tensor: HostTensor::f32(upd_shape.clone(), vals),
+                    },
+                    StepFixture {
+                        key: slot_key("pos"),
+                        tensor: HostTensor::i32(vec![], vec![p]),
+                    },
+                ]
+            })
+            .collect();
+        let fixture = Fixture {
+            name: match kv_dtype {
+                DType::BF16 => "axis_streamed_dus BF16 [1,2,1088,64]",
+                DType::F32 => "axis_streamed_dus F32 [1,2,1088,64]",
+                _ => unreachable!(),
+            },
+            graph,
+            store: store(&[]),
+            steps,
+        };
+        let program = compile_aie(&fixture, &target);
+        let eqn = program
+            .graph()
+            .eqns()
+            .iter()
+            .find(|e| matches!(e.op, OpKind::DynamicUpdateSlice { .. }))
+            .unwrap();
+        assert!(matches!(
+            program.kernel_choice(eqn),
+            KernelChoice::Serialized {
+                schedule: AieSchedule::Run(run),
+                ..
+            } if matches!(
+                run.tiling,
+                AieRunTiling::UpdateSlice {
+                    chunk_axis,
+                    runtime_index: true,
+                    ..
+                } if chunk_axis < 1088
+            )
+        ));
+        let mut oracle = oracle_for(&fixture.graph, &fixture.store);
+        let outputs = poot_executor_parity::run_outputs(&mut npu.engine, target, &fixture)
+            .unwrap_or_else(|e| panic!("{}: run failed: {e}", fixture.name));
+        for (step, got) in outputs.iter().enumerate() {
+            let want = oracle(&fixture.steps[step]);
+            assert_eq!(
+                got.view().bytes(),
+                want.view().bytes(),
+                "{} step {step} (pos={}): bits differ from oracle",
+                fixture.name,
+                positions[step]
+            );
+        }
+    }
+}

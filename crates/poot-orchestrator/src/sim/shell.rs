@@ -207,9 +207,9 @@ impl PodShell for SimShell {
                     .iter_mut()
                     .find(|p| p.id == self.pod_id)
                     .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
-                let (duration, sets) = match job {
-                    Detached::Download { .. } => (Duration::from_secs(60), Vec::new()),
-                    Detached::Convert { .. } => (Duration::from_secs(30), Vec::new()),
+                let (duration, sets, exit_code) = match job {
+                    Detached::Download { .. } => (Duration::from_secs(60), Vec::new(), 0),
+                    Detached::Convert { .. } => (Duration::from_secs(30), Vec::new(), 0),
                     Detached::Sweep { args } => {
                         let sets: Vec<String> = args
                             .windows(2)
@@ -221,8 +221,9 @@ impl PodShell for SimShell {
                         } else {
                             sets
                         };
-                        (pod.sweep_duration, sets)
+                        (pod.sweep_duration, sets, 0)
                     }
+                    Detached::Exec { .. } => (pod.exec_duration, Vec::new(), pod.exec_exit_code),
                 };
                 let finishes_at = tick.saturating_add(duration);
                 clock.schedule_event(finishes_at);
@@ -230,7 +231,7 @@ impl PodShell for SimShell {
                     session.to_string(),
                     SimSession {
                         finishes_at,
-                        exit_code: 0,
+                        exit_code,
                         stopped: false,
                         produces_sets: sets,
                     },
@@ -424,6 +425,14 @@ impl BackgroundOpRunner {
 
     pub(crate) fn get(&self, id: u64) -> Option<&BackgroundOp> {
         self.ops.iter().find(|op| op.id == id)
+    }
+
+    pub(crate) fn cancel(&mut self, id: u64) {
+        self.ops.retain(|op| op.id != id);
+    }
+
+    pub(crate) fn cancel_pod(&mut self, pod_id: &str) {
+        self.ops.retain(|op| op.pod_id != pod_id);
     }
 
     /// Advance all queued/running transfers to `now` using each pod's simulated bandwidth (never sleeps).

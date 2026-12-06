@@ -84,6 +84,7 @@ CHECKPOINT_LANES = {
     "real-dims-long",
     "regen-kernel-assets",
     "vpu-ttft",
+    "xdna-ttft",
 }
 
 

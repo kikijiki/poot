@@ -333,12 +333,17 @@ fn running_and_queued_embeddings_requests_report_zero_queue_depth() {
 /// read 0 instead of 2 and the row goes red.
 #[test]
 fn jobs_submitted_while_a_step_is_held_are_counted_before_intake() {
+    let (first_queued_tx, first_queued_rx) = mpsc::channel();
     let (held_tx, held_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let engine = RecordingEngine::new(2).on_step(move |step, rows| {
-        // Even if step 1 raced between the two `tx.send` calls of Request A, step 2 runs both rows
-        // and publishes `batch_size = 2`; step 3 holds the engine thread with both rows open so
-        // `Scheduler::intake` cannot drain Request B from the channel.
+        // Hold step 1 until `first` has pushed both of its `n = 2` jobs onto `served.engine` (observed
+        // via `first`'s `client_gone` poll after its `tx.send` loop). That guarantees `Scheduler::intake`
+        // drains the second row before step 2, step 2 runs both rows and publishes `batch_size = 2`, and
+        // step 3 holds the engine thread with both rows open regardless of OS thread preemption.
+        if step == 1 {
+            let _ = first_queued_rx.recv_timeout(Duration::from_secs(60));
+        }
         if step == 3 {
             assert_eq!(rows.len(), 2);
             held_tx.send(()).expect("engine held in step 3");
@@ -350,17 +355,24 @@ fn jobs_submitted_while_a_step_is_held_are_counted_before_intake() {
     let (served, thread) = serve_with_fake(engine, tiny_model(), &metrics);
     let first_req: CompletionReq = request_of(r#"{"prompt":"a","max_tokens":4,"n":2}"#);
     let second_req: CompletionReq = request_of(r#"{"prompt":"a","max_tokens":2,"n":2}"#);
+    let first_signalled = AtomicBool::new(false);
     let (queued_tx, queued_rx) = mpsc::channel();
     let signalled = AtomicBool::new(false);
 
     std::thread::scope(|scope| {
         let release_tx = release_tx;
         let first = scope.spawn(|| {
-            handle_completion(&served, &metrics, &first_req, &|| false).expect("first n=2 ok")
+            handle_completion(&served, &metrics, &first_req, &|| {
+                if !first_signalled.swap(true, Ordering::SeqCst) {
+                    let _ = first_queued_tx.send(());
+                }
+                false
+            })
+            .expect("first n=2 ok")
         });
         held_rx
             .recv_timeout(Duration::from_secs(60))
-            .expect("step 2 held");
+            .expect("step 3 held");
         assert_eq!(metrics.inflight.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.batch_size.load(Ordering::Relaxed), 2);
         assert_eq!(metrics.queue_depth(), 0);

@@ -272,8 +272,9 @@ pub(crate) struct ServeConfig {
     pub(crate) max_queue_wait_secs: Duration,
     /// Seconds the engine may have work with nothing completing before `/health` answers 503 `stalled`;
     /// it answers `serving` again once something does. A completed step, encode step or LoRA operation
-    /// counts, and so does each entry a LoRA load, or an unload that leaves an adapter loaded, prepares:
-    /// this bounds one step or one compile, not a whole operation. At least 1.
+    /// counts, and so does each entry the driver prepares while serving: this bounds one step, or one
+    /// entry compile and add (plus reading and stacking an adapter before the first), not a whole
+    /// operation. At least 1.
     #[arg(
         long,
         value_name = "SECS",

@@ -98,18 +98,6 @@ ir_node! {
     pub enum AtomicOp {
         /// Atomic add.
         Add,
-        /// Atomic minimum.
-        Min,
-        /// Atomic maximum.
-        Max,
-        /// Atomic bitwise and.
-        And,
-        /// Atomic bitwise or.
-        Or,
-        /// Atomic bitwise exclusive or.
-        Xor,
-        /// Atomic exchange: store the operand, return the old value.
-        Exchange,
     }
 }
 
@@ -134,10 +122,13 @@ ir_node! {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum MemoryOrdering {
         /// Later accesses may not move before the fence.
+        // dead-pub: awaits POOT-1070: acquire fence ordering awaits cooperative-launch cross-block sync (ADR-0042)
         Acquire,
         /// Earlier accesses may not move after the fence.
+        // dead-pub: awaits POOT-1070: release fence ordering awaits cooperative-launch cross-block sync (ADR-0042)
         Release,
         /// Both acquire and release.
+        // dead-pub: awaits POOT-1070: acquire-release fence ordering awaits cooperative-launch cross-block sync (ADR-0042)
         AcqRel,
     }
 }

@@ -129,7 +129,6 @@ pub(super) fn create_schema(conn: &Connection) -> Result<()> {
             ssh_host    TEXT,
             ssh_port    INTEGER,
             kind        TEXT NOT NULL DEFAULT 'sweep',   -- sweep | exec
-            warm_until  TEXT,
             -- the local process that created the run; a run is resumed only once this process is gone
             owner_hostname    TEXT,
             owner_pid         INTEGER,
@@ -148,25 +147,158 @@ pub(super) fn create_schema(conn: &Connection) -> Result<()> {
             gathered    INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (run_id, model)
         );
-        -- spec 030: pods (workers) get their own lifecycle, decoupled from runs. A pod can serve many
-        -- runs over its life; a run is ASSIGNED a pod (runs.pod_id) rather than owning provisioning.
+        -- Pods (pool workers and legacy `run` pods until stage 3 moves `run` onto the pool).
         CREATE TABLE pods (
-            id          TEXT PRIMARY KEY,
-            gpu_type    TEXT NOT NULL,
-            cloud       TEXT NOT NULL,
-            cost_per_hr REAL,            -- USD per hour as RunPod reported it at create; NULL if it did not
-            image       TEXT NOT NULL,
-            status      TEXT NOT NULL,   -- provisioning | idle | busy | unresponsive | reaping | terminated
-            ssh_host    TEXT,
-            ssh_port    INTEGER,
-            current_run TEXT,
-            created_at  TEXT NOT NULL,
-            updated_at  TEXT NOT NULL
+            id                TEXT PRIMARY KEY,
+            gpu_type          TEXT NOT NULL,
+            cloud             TEXT NOT NULL,
+            cost_per_hr       REAL,            -- USD per hour as RunPod reported it at create; NULL if it did not
+            image             TEXT NOT NULL,
+            status            TEXT NOT NULL,   -- provisioning | idle | busy | unresponsive | reaping | terminated
+            ssh_host          TEXT,
+            ssh_port          INTEGER,
+            current_run       TEXT,
+            created_at        TEXT NOT NULL,
+            updated_at        TEXT NOT NULL,
+            -- Pool fields (ADR-0121 stage 2, schema 10):
+            managed_by        TEXT NOT NULL DEFAULT 'legacy' CHECK (managed_by IN ('legacy', 'pool')),
+            intent_id         INTEGER,
+            class_id          TEXT,
+            data_center       TEXT,
+            pool_state        TEXT CHECK (pool_state IS NULL OR pool_state IN ('booting', 'idle', 'leased', 'terminating', 'terminated')),
+            deadline_at       INTEGER,
+            max_age_at        INTEGER,
+            idle_since        INTEGER,
+            boot_deadline_at  INTEGER,
+            terminate_since   INTEGER,
+            runner_sha        TEXT,
+            models_json       TEXT NOT NULL DEFAULT '[]',
+            hardware_json     TEXT,
+            host_key          TEXT,
+            uplink_mbps       REAL,
+            probed            INTEGER NOT NULL DEFAULT 0 CHECK (probed IN (0, 1)),
+            ssh_fail_count    INTEGER NOT NULL DEFAULT 0,
+            terminated_reason TEXT
         );
-        -- The owner prefix of every pod name (`state_id`). `state reset` carries it to the new schema.
+        CREATE INDEX pods_pool_class_state ON pods (managed_by, class_id, pool_state);
+        -- The owner prefix of every pod name (`state_id`) and `scheduler_heartbeat_unix`. `state reset` carries `state_id`.
         CREATE TABLE state_meta (
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        );
+        -- Singleton leader row for `poot-scheduler.service` (design 4.4).
+        CREATE TABLE scheduler (
+            id                INTEGER PRIMARY KEY CHECK (id = 1),
+            owner_hostname    TEXT NOT NULL,
+            owner_pid         INTEGER NOT NULL,
+            owner_boot_id     TEXT NOT NULL,
+            owner_start_ticks TEXT NOT NULL,
+            owner_pid_ns      TEXT NOT NULL,
+            started_at        INTEGER NOT NULL,
+            heartbeat_at      INTEGER NOT NULL
+        );
+        -- Configured GPU class definitions submitted by plans / `exec` / `hold` (design 8.1, 8.3).
+        CREATE TABLE gpu_classes (
+            id                 TEXT PRIMARY KEY,
+            gpu_types_json     TEXT NOT NULL,
+            clouds_json        TEXT NOT NULL,
+            image              TEXT NOT NULL,
+            container_disk_gb  INTEGER NOT NULL,
+            gpu_count          INTEGER NOT NULL DEFAULT 1,
+            min_cuda           TEXT,
+            max_price_per_hour REAL,
+            idle_ttl_secs      INTEGER NOT NULL DEFAULT 900,
+            boot_deadline_secs INTEGER NOT NULL DEFAULT 1200,
+            max_age_secs       INTEGER NOT NULL DEFAULT 43200,
+            data_centers_json  TEXT NOT NULL DEFAULT '[]',
+            env_json           TEXT NOT NULL DEFAULT '{}',
+            min_uplink_mbps    REAL NOT NULL DEFAULT 1.0,
+            updated_at         INTEGER NOT NULL
+        );
+        -- Pool jobs (`exec`, `hold`, and `bench` in stage 3; design 4.2, 8.3).
+        CREATE TABLE jobs (
+            id                    TEXT PRIMARY KEY,
+            plan_id               TEXT NOT NULL,
+            kind                  TEXT NOT NULL CHECK (kind IN ('exec', 'hold', 'bench')),
+            class_id              TEXT NOT NULL,
+            state                 TEXT NOT NULL CHECK (state IN ('queued', 'setup', 'running', 'retry_wait', 'done', 'failed', 'cancelled', 'blocked')),
+            budget_usd            REAL NOT NULL,
+            max_burn_usd_per_hour REAL NOT NULL,
+            max_price_per_hour    REAL,
+            est_s                 INTEGER NOT NULL,
+            budget_s              INTEGER NOT NULL,
+            give_up_at            INTEGER,
+            payload_json          TEXT NOT NULL,
+            pod_id                TEXT,
+            lease_token           INTEGER,
+            exit_code             INTEGER,
+            reason                TEXT,
+            created_at            INTEGER NOT NULL,
+            updated_at            INTEGER NOT NULL,
+            started_at            INTEGER,
+            ended_at              INTEGER
+        );
+        CREATE INDEX jobs_class_state ON jobs (class_id, state, created_at);
+        -- Monotonic fenced leases (design 4.3, 8.3). At most one active lease per pod (invariant 1).
+        CREATE TABLE leases (
+            token              INTEGER PRIMARY KEY AUTOINCREMENT,
+            pod_id             TEXT NOT NULL,
+            job_id             TEXT NOT NULL,
+            kind               TEXT NOT NULL CHECK (kind IN ('exec', 'hold', 'bench')),
+            holder_hostname    TEXT,
+            holder_pid         INTEGER,
+            holder_boot_id     TEXT,
+            holder_start_ticks TEXT,
+            holder_pid_ns      TEXT,
+            state              TEXT NOT NULL CHECK (state IN ('granted', 'active', 'released', 'revoked', 'expired')),
+            granted_at         INTEGER NOT NULL,
+            heartbeat_at       INTEGER NOT NULL,
+            expires_at         INTEGER NOT NULL,
+            deadline_at        INTEGER NOT NULL,
+            extended           INTEGER NOT NULL DEFAULT 0 CHECK (extended IN (0, 1)),
+            ended_at           INTEGER,
+            end_reason         TEXT
+        );
+        CREATE UNIQUE INDEX leases_active_pod ON leases (pod_id) WHERE state IN ('granted', 'active');
+        -- Tracked background operations: uploads, fetches, mirrors, detached pod sessions (design 5, 8.3).
+        CREATE TABLE operations (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind              TEXT NOT NULL CHECK (kind IN ('upload', 'fetch', 'mirror', 'detached')),
+            pod_id            TEXT NOT NULL,
+            job_id            TEXT NOT NULL,
+            lease_token       INTEGER NOT NULL,
+            local_path        TEXT,
+            remote_path       TEXT,
+            sha256            TEXT,
+            session_name      TEXT,
+            started_at        INTEGER NOT NULL,
+            deadline_at       INTEGER NOT NULL,
+            total_bytes       INTEGER NOT NULL DEFAULT 0,
+            transferred_bytes INTEGER NOT NULL DEFAULT 0,
+            cached            INTEGER NOT NULL DEFAULT 0 CHECK (cached IN (0, 1)),
+            state             TEXT NOT NULL CHECK (state IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+            detail            TEXT,
+            updated_at        INTEGER NOT NULL
+        );
+        CREATE INDEX operations_job_lease ON operations (job_id, lease_token, state);
+        -- Pod lifecycle event log for start-cost estimation and auditing (design 7, 8.3).
+        CREATE TABLE pod_events (
+            id     INTEGER PRIMARY KEY AUTOINCREMENT,
+            pod_id TEXT NOT NULL,
+            at     INTEGER NOT NULL,
+            kind   TEXT NOT NULL,
+            detail TEXT
+        );
+        CREATE INDEX pod_events_pod ON pod_events (pod_id, at);
+        -- Per-(class, cloud) capacity backoff (design 5, 8.3).
+        CREATE TABLE backoff (
+            class_id        TEXT NOT NULL,
+            cloud           TEXT NOT NULL,
+            next_try_at     INTEGER NOT NULL,
+            pass            INTEGER NOT NULL DEFAULT 0,
+            same_400_detail TEXT,
+            same_400_passes INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (class_id, cloud)
         );
         -- One row per create call, committed before the POST (unix seconds). The pod's name is
         -- `<owner prefix>i<id>`; AUTOINCREMENT never hands an id out twice, and `state reset` carries the

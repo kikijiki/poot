@@ -505,7 +505,7 @@ mod tests {
 
     /// The exhaustive sweep body (POOT-1458, design section 3.4): lane `i` takes the bit pattern `meta[0] + i`,
     /// computes `sweep` both ways (the integer form and the kept conversion), and where the two differ (a NaN
-    /// matches any NaN) counts one in `out[0]` and leaves the pattern in `out[1]`.
+    /// matches any NaN) counts one in `out[0]` and leaves the first mismatching pattern in `out[1]`.
     pub(super) fn sweep_body(sweep: Sweep) -> Body {
         let mut al = Alloc::new(vec![
             ld(Ty::Unit, false),
@@ -596,10 +596,9 @@ mod tests {
                 )
             }
         };
-        let compare = e.take();
+        let compare_stmts = e.take();
         let mut e = Emit::new(&mut al);
-        let one = e.let_(Ty::Usize, Rvalue::Use(Operand::Const(Constant::Usize(1))));
-        e.let_(
+        let old = e.let_(
             Ty::U32,
             Rvalue::GlobalAtomic {
                 place: elem(out, zero),
@@ -607,15 +606,12 @@ mod tests {
                 op: poot_kernel_ir::AtomicOp::Add,
             },
         );
-        e.let_(
-            Ty::U32,
-            Rvalue::GlobalAtomic {
-                place: elem(out, one),
-                value: copy(bits),
-                op: poot_kernel_ir::AtomicOp::Exchange,
-            },
-        );
-        let record = e.take();
+        let first = compare(&mut e, BinOp::Eq, old, 0);
+        let count_mismatch = e.take();
+        let mut e = Emit::new(&mut al);
+        let one = e.let_(Ty::Usize, Rvalue::Use(Operand::Const(Constant::Usize(1))));
+        e.assign(elem(out, one), Rvalue::Use(copy(bits)));
+        let save_example = e.take();
         let blocks = vec![
             BasicBlock {
                 statements: vec![],
@@ -626,13 +622,17 @@ mod tests {
                 },
             },
             BasicBlock {
-                statements: compare,
-                terminator: crate::helpers::guard(mismatch, 3, 2),
+                statements: compare_stmts,
+                terminator: crate::helpers::guard(mismatch, 4, 2),
             },
             BasicBlock {
-                statements: record,
+                statements: count_mismatch,
+                terminator: crate::helpers::guard(first, 4, 3),
+            },
+            BasicBlock {
+                statements: save_example,
                 terminator: Terminator::Goto {
-                    target: BlockId { index: 3 },
+                    target: BlockId { index: 4 },
                 },
             },
             BasicBlock {

@@ -29,8 +29,8 @@ format (a type that derives `Deserialize` and not `Serialize`) are constructed b
 reads variants, and a type the workspace both writes and reads back holds only the variants some code constructed.
 A field is used only where production code reads it: a `.name` access that is not the left side of a plain assignment,
 a binding in a destructuring pattern, or a `{name}` in the type's own format string; a struct literal writes it. The
-fields of a serde or clap derive and of a `repr` struct are read by reflection or FFI. Items written inside a braced
-macro invocation are not examined.
+fields of a serde or clap derive and of a `repr` struct are read by reflection or FFI. Items inside a braced macro
+invocation around ordinary definitions (`ir_node! { pub enum .. }`) are examined like any other.
 
 A binary is a user of what it names only if something runs it: a recipe, script or the benchmark harness (`--bin
 name`, or its built path), or its manifest declares it a product users run
@@ -372,6 +372,19 @@ def constructed_or_read_by_reflection(derived: set[str], keyword: str) -> bool:
     return bool(derived & SERDE_DERIVES)
 
 
+def wraps_items(toks: list[Tok], match: dict[int, int], keyword: str, k: int, terminator: int, end: int) -> bool:
+    """Whether the item at `k` is a braced macro invocation around ordinary item definitions (`ir_node! { pub enum
+    .. }`): its body, past any attributes, starts with `pub`."""
+    if keyword in ("", "macro_rules") or terminator >= end or toks[terminator].text != "{":
+        return False
+    if k + 2 != terminator or toks[k + 1].text != "!":
+        return False
+    i = terminator + 1
+    while i + 1 < end and toks[i].text == "#" and toks[i + 1].text == "[":
+        i = match[i + 1] + 1
+    return i < end and toks[i].text == "pub"
+
+
 def member_spans(toks: list[Tok], match: dict[int, int], open_i: int) -> list[tuple[int, int]]:
     """The token spans of the comma-separated members inside the braces at `open_i`."""
     out: list[tuple[int, int]] = []
@@ -528,7 +541,9 @@ def parse_zone(
         if "bare" in gates and not in_test and keyword != "mod":
             f.bare_cfg_test.append((toks[head].line, f"{keyword or 'item'} {name}".strip()))
 
-        if keyword == "use" and is_pub:
+        if wraps_items(toks, match, keyword, k, terminator, end):
+            parse_zone(f, match, terminator + 1, item_end, zone, test, mdir)
+        elif keyword == "use" and is_pub:
             f.reexport_ranges.append((head, item_end))
         elif keyword == "mod" and name:
             if terminator >= end or toks[terminator].text == ";":
@@ -1353,6 +1368,37 @@ pub struct Fields {
 pub struct Reflected {
     pub serialized: u32,
 }
+macro_rules! wrapped_item {
+    ($(#[$m:meta])* $vis:vis enum $name:ident { $($body:tt)* }) => {
+        $(#[$m])* $vis enum $name { $($body)* }
+    };
+    ($(#[$m:meta])* $vis:vis struct $name:ident $($rest:tt)*) => {
+        $(#[$m])* $vis struct $name $($rest)*
+    };
+}
+macro_rules! dsl_entries {
+    ($($k:ident = $v:expr;)*) => {};
+}
+dsl_entries! {
+    alpha = 1;
+}
+wrapped_item! {
+    #[derive(Clone, Copy)]
+    pub enum MacroWrapped {
+        Built,
+        NeverBuilt,
+        OnlyMatched,
+    }
+}
+wrapped_item! {
+    pub struct MacroFields {
+        pub macro_read: u32,
+        pub macro_never_read: u32,
+    }
+}
+wrapped_item! {
+    pub struct MacroDeadType;
+}
 pub fn used_only_by_test_infrastructure() {} // `t` is a dev-only crate: its source is test code
 pub fn used_only_by_unlinked_product() {} // `p` declares itself a product: its source is production
 pub fn cross_crate_shadow() {} // F7: dead, but `c` (which does not depend on `a`) has a same-named fn
@@ -1499,6 +1545,13 @@ fn main() {
     let _ = fields.read;
     let a::Fields { destructured, .. } = fields;
     let _ = a::Reflected { serialized: 1 };
+    let mw = a::MacroWrapped::Built;
+    match mw {
+        a::MacroWrapped::OnlyMatched => {}
+        _ => {}
+    }
+    let mf = a::MacroFields { macro_read: 1, macro_never_read: 2 };
+    let _ = mf.macro_read;
 }
 """
 
@@ -1582,6 +1635,10 @@ def self_test() -> int:
             "crates/a/src/lib.rs field Failure::hidden",
             "crates/a/src/lib.rs field Fields::only_assigned",
             "crates/a/src/lib.rs field Fields::only_read_by_a_test",
+            "crates/a/src/lib.rs variant MacroWrapped::NeverBuilt",
+            "crates/a/src/lib.rs variant MacroWrapped::OnlyMatched",
+            "crates/a/src/lib.rs field MacroFields::macro_never_read",
+            "crates/a/src/lib.rs struct MacroDeadType",
         }
         # `new` on a type nothing uses is dead even though `new` is a common name
         if dead != expected:

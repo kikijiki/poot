@@ -2,7 +2,6 @@ use super::build::{RUNNER_BIN, build_runner_artifact};
 use super::sweep::{gather_and_probe, start_sweep, sweep_command};
 use super::*;
 use crate::cli::{Cli, Command};
-use crate::clock::iso_in_minutes;
 use crate::db::NewIntent;
 use crate::image_resolve::ImageResolveError;
 use crate::runpod::spend::PlanScope;
@@ -10,13 +9,50 @@ use crate::runpod::{PodSsh, SshEndpoint};
 use clap::Parser as _;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::io::Write as _;
 
 mod left_runs;
 mod orphan_reap;
 mod pod_limits;
 mod settle_signals;
 mod takeover;
-mod warm_window;
+
+/// A provider on which something else happens while a pod is being read.
+struct DuringRead<'a, P = FakePods> {
+    pods: &'a P,
+    happens: &'a dyn Fn(),
+}
+
+impl<P: PodApi> PodApi for DuringRead<'_, P> {
+    fn get_pod(&self, id: &str) -> Result<Pod> {
+        (self.happens)();
+        self.pods.get_pod(id)
+    }
+    fn list_pods(&self) -> Result<Vec<Pod>> {
+        self.pods.list_pods()
+    }
+    fn gpu_catalog(&self) -> Result<GpuCatalog> {
+        self.pods.gpu_catalog()
+    }
+    fn delete_pod(&self, id: &str) -> Result<()> {
+        self.pods.delete_pod(id)
+    }
+}
+
+impl<P: PodCreate> PodCreate for DuringRead<'_, P> {
+    fn create_pod(&self, _spec: &CreateSpec<'_>) -> Result<Pod> {
+        unimplemented!("the pod already exists")
+    }
+    fn tick(&self) -> Result<()> {
+        unimplemented!("nothing waits")
+    }
+    fn intent_outcome(&self, _intent: i64) -> Result<IntentOutcome> {
+        unimplemented!("the fake makes no create intents")
+    }
+    fn claim_admission(&self) -> ClaimAdmission<'_> {
+        self.pods.claim_admission()
+    }
+}
 
 /// A machine that records what is uploaded to it.
 #[derive(Default)]
@@ -843,40 +879,6 @@ fn a_sweeps_pod_record_keeps_the_time_of_its_create() {
     assert_eq!(db.pod_id_for_run("run-1").unwrap(), Some(pod_id));
 }
 
-/// The same for `exec`.
-#[test]
-fn an_execs_pod_record_keeps_the_time_of_its_create() {
-    let mock = crate::runpod::mock::Mock::start();
-    mock.state.lock().unwrap().rented = Some(Vec::new());
-    let db = Db::open(":memory:").unwrap();
-    let clock = WallClock::starting_at(now_secs() - 3600);
-    let guard = clock.guard(&mock, &db);
-
-    let pod = acquire_exec_pod(
-        &db,
-        &guard,
-        &MockRegistry::resolving_to(DIGEST),
-        &exec_args_with(&[
-            "--cmd",
-            "true",
-            "--gpu-types",
-            "NVIDIA GeForce RTX 3090",
-            "--min-cuda-version",
-            "12.0",
-        ]),
-        "exec-1",
-        &no_warm_probe(),
-        &HashMap::new(),
-        Duration::ZERO,
-    )
-    .unwrap();
-
-    let record = db.pod_record(&pod.pod_id).unwrap().unwrap();
-    assert_eq!(record.created_at, iso_from_secs(clock.started));
-    assert_eq!(record.status, "busy");
-    assert_eq!(record.current_run.as_deref(), Some("exec-1"));
-}
-
 /// A provisioning clock during whose first wait a human types `halt --now`.
 struct HaltedWhileWaiting<'a> {
     wall: &'a WallClock,
@@ -1107,60 +1109,39 @@ fn assert_may_be_billing(text: &str, pod_name: &str) {
 }
 
 /// A signal that ends an `exec` or a sweep while a create has no known outcome says that its pod may be
-/// billing, under its name, instead of saying there is none. Mutation: drop the warning from either path.
+/// billing, under its name, instead of saying there is none. Mutation: drop the warning from `finalize_on_signal`.
 #[test]
 fn a_signal_with_an_unresolved_create_says_its_pod_may_be_billing() {
     let logpath = unique_temp_dir("signal-warning").join("log");
     set_log_sink(&logpath);
     let db = Db::open(":memory:").unwrap();
     let owner = db.pod_owner_prefix().unwrap();
-    db.create_run(&exec_run("exec-1")).unwrap();
     db.create_run(&sweep_run("run-1", "provisioning", None))
         .unwrap();
-    let of_exec = ledger_intent(&db, "exec-1", now_secs());
     let of_sweep = ledger_intent(&db, "run-1", now_secs());
-    let new_lines = |seen: &mut usize| {
-        let log = std::fs::read_to_string(&logpath).unwrap();
-        let new = log[*seen..].to_string();
-        *seen = log.len();
-        new
-    };
-    let mut seen = 0;
 
-    exec_signal_teardown(&db, &FakePods::default(), "exec-1", false).unwrap();
-    let said = new_lines(&mut seen);
-    assert_may_be_billing(&said, &owner.intent_name(of_exec));
-    assert!(!said.contains("no pod to tear down"), "{said}");
-    assert!(!said.contains(&owner.intent_name(of_sweep)), "{said}");
-
-    finalize_on_signal(&db, &FakePods::default(), "run-1", false).unwrap();
-    assert_may_be_billing(&new_lines(&mut seen), &owner.intent_name(of_sweep));
+    finalize_on_signal(&db, &FakePods::default(), "run-1").unwrap();
+    let said = std::fs::read_to_string(&logpath).unwrap();
+    assert_may_be_billing(&said, &owner.intent_name(of_sweep));
 }
 
 /// The warning never stands between a signal and the teardown: when the create intents cannot be read, the
 /// run's pod is still deleted, and nothing claims there is no unresolved create. Mutation: return the read's
-/// error before the teardown and both pods stay.
+/// error before the teardown and the pod stays.
 #[test]
 fn a_signal_tears_the_pod_down_even_when_the_intents_cannot_be_read() {
     let db = Db::open(":memory:").unwrap();
     db.pod_owner_prefix().unwrap();
     let cloud = FakePods::default();
-    for (run, pod) in [("exec-1", "pod-exec"), ("run-1", "pod-sweep")] {
-        let record = if run == "exec-1" {
-            exec_run(run)
-        } else {
-            sweep_run(run, "provisioning", None)
-        };
-        db.create_run(&record).unwrap();
-        db.set_pod(run, pod, None, None).unwrap();
-        cloud.seed(pod, "n", true);
-    }
+    db.create_run(&sweep_run("run-1", "provisioning", None))
+        .unwrap();
+    db.set_pod("run-1", "pod-sweep", None, None).unwrap();
+    cloud.seed("pod-sweep", "n", true);
     db.break_intent_reads();
 
-    exec_signal_teardown(&db, &cloud, "exec-1", false).unwrap();
-    finalize_on_signal(&db, &cloud, "run-1", false).unwrap();
+    finalize_on_signal(&db, &cloud, "run-1").unwrap();
 
-    assert_eq!(*cloud.deleted.borrow(), ["pod-exec", "pod-sweep"]);
+    assert_eq!(*cloud.deleted.borrow(), ["pod-sweep"]);
 }
 
 /// POOT-1684 (item 2): a hard-killed sweep (`dead_owner`) whose create had no answer never armed a pod-side TTL
@@ -1774,6 +1755,7 @@ fn reap_selects_a_pod_whose_creation_crashed_before_it_was_recorded() {
             env: &HashMap::new(),
             network_volume_id: None,
             data_center_ids: &[],
+            min_cuda_version: None,
         })
         .unwrap();
 
@@ -1848,30 +1830,7 @@ fn reap_reports_a_pod_the_api_would_not_delete() {
     assert_eq!(cloud.ids(), vec!["stuck-pod".to_string()]);
 }
 
-/// SC-002, site 1 (`exec`): a refused delete returns the error and leaves the run non-terminal, so
-/// the pod stays recorded live and protected. The control shows the same call finishing the run once
-/// the API confirms. `let _ = delete_pod(..)` marks the run done and the pod unprotected.
-#[test]
-fn exec_teardown_failure_keeps_the_pod_recorded_live() {
-    let db = Db::open(":memory:").unwrap();
-    db.create_run(&exec_run("exec-1")).unwrap();
-    db.set_pod("exec-1", "pod-1", None, None).unwrap();
-
-    let stuck = FakePods::refusing_deletes();
-    stuck.seed("pod-1", "poot-orch-x-exec-1-a1", true);
-    let err = finish_exec_pod(&db, &stuck, "exec-1", "pod-1", "done").unwrap_err();
-    assert!(format!("{err:#}").contains("pod-1"), "{err:#}");
-    assert_eq!(db.run_status("exec-1").unwrap().as_deref(), Some("running"));
-    assert_eq!(db.reap_protection().unwrap().pod_ids, vec!["pod-1"]);
-
-    let cloud = FakePods::default();
-    cloud.seed("pod-1", "poot-orch-x-exec-1-a1", true);
-    finish_exec_pod(&db, &cloud, "exec-1", "pod-1", "done").unwrap();
-    assert_eq!(db.run_status("exec-1").unwrap().as_deref(), Some("done"));
-    assert!(cloud.ids().is_empty());
-}
-
-/// SC-002, site 2 (`run` teardown): a refused delete returns the error, the pod record stays `busy`
+/// SC-002 (`run` teardown): a refused delete returns the error, the pod record stays `busy`
 /// and the run keeps its phase. The control confirms the same call terminates the pod and finishes
 /// the run. `let _ = delete_pod(..)` records the pod terminated and the run done.
 #[test]
@@ -2198,59 +2157,6 @@ impl DigestResolver for MockRegistry {
     }
 }
 
-fn exec_args(image: &str) -> ExecArgs {
-    let Command::Exec(args) = Cli::try_parse_from([
-        "poot-orchestrator",
-        "exec",
-        "--budget-usd",
-        "5",
-        "--cmd",
-        "true",
-        "--image",
-        image,
-    ])
-    .unwrap()
-    .command
-    else {
-        panic!("`exec` parses to Command::Exec");
-    };
-    args
-}
-
-/// SC-002: `exec` resolves its image tag against the registry and creates the pod from the digest
-/// reference; the run row records the digest reference too. Creating the pod from the tag records
-/// `ghcr.io/kikijiki/poot-bench:latest` as the create call's image and this goes red.
-#[test]
-fn exec_resolves_its_image_and_creates_the_pod_from_the_digest() {
-    let db = Db::open(":memory:").unwrap();
-    let cloud = FakePods::default();
-    let registry = MockRegistry::resolving_to(DIGEST);
-    let tag = "ghcr.io/kikijiki/poot-bench:latest";
-    let by_digest = format!("ghcr.io/kikijiki/poot-bench@{DIGEST}");
-
-    let pod = acquire_exec_pod(
-        &db,
-        &cloud,
-        &registry,
-        &exec_args(tag),
-        "exec-1",
-        &no_warm_probe(),
-        &HashMap::new(),
-        Duration::ZERO,
-    )
-    .unwrap();
-
-    assert_eq!(*registry.asked.borrow(), [tag]);
-    assert_eq!(
-        cloud.images.borrow().as_slice(),
-        std::slice::from_ref(&by_digest)
-    );
-    let runs = db.recent_runs(10).unwrap();
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].0.image, by_digest, "the run records what ran");
-    assert_eq!(runs[0].0.pod_id.as_deref(), Some(pod.pod_id.as_str()));
-}
-
 /// `provision_pod` for `--cloud all` against `cloud` with the given clock; returns where the pod landed.
 fn provision_all_on(
     cloud: &FakePods,
@@ -2568,143 +2474,6 @@ fn a_capped_run_records_the_pod_it_kept_with_its_cloud_and_price() {
     assert_eq!(cloud.ids(), [pod_id]);
 }
 
-/// POOT-1326: a capped `exec` end to end through `acquire_exec_pod`: the pod is refused above the cap,
-/// the kept one is recorded with its cloud and price and held busy by the exec run, and finishing the
-/// exec marks the record terminated.
-#[test]
-fn a_capped_exec_records_its_pod_cloud_and_price() {
-    let db = Db::open(":memory:").unwrap();
-    let cloud = FakePods::default();
-    cloud.community_cost.set(Some(1.69));
-    cloud.secure_cost.set(Some(0.5));
-    let a = exec_args_with(&[
-        "--cmd",
-        "true",
-        "--cloud",
-        "all",
-        "--max-price-per-hour",
-        "1.0",
-    ]);
-
-    let pod = acquire_exec_pod(
-        &db,
-        &Recorded {
-            pods: &cloud,
-            db: &db,
-        },
-        &MockRegistry::resolving_to(DIGEST),
-        &a,
-        "exec-1",
-        &no_warm_probe(),
-        &HashMap::new(),
-        Duration::ZERO,
-    )
-    .unwrap();
-
-    let record = db
-        .pod_record(&pod.pod_id)
-        .unwrap()
-        .expect("exec pod recorded");
-    assert_eq!(
-        (record.cloud.as_str(), record.cost_per_hr),
-        ("SECURE", Some(0.5))
-    );
-    assert_eq!(record.status, "busy");
-    assert_eq!(record.current_run.as_deref(), Some("exec-1"));
-    assert_eq!(
-        *cloud.deleted.borrow(),
-        ["fake-pod-1"],
-        "the dear pod was refused"
-    );
-
-    finish_exec_pod(&db, &cloud, "exec-1", &pod.pod_id, "done").unwrap();
-    assert_eq!(
-        db.pod_record(&pod.pod_id).unwrap().unwrap().status,
-        "terminated"
-    );
-}
-
-/// POOT-1326: `--max-price-per-hour` also holds for reuse: an idle pod whose recorded price is over the
-/// cap is not adopted (a fresh pod is provisioned), and an explicit `--reuse-pod` of it is refused. A pod
-/// within the cap, or with no recorded price, is adopted. Mutation: skip the adoption cap check in
-/// `resolve_run` -> red.
-#[test]
-fn reuse_cannot_bypass_the_price_cap() {
-    let image = run_args(&[]).image;
-    let reuse = |cost: Option<f64>, extra: &[&str]| {
-        let db = Db::open(":memory:").unwrap();
-        db.create_pod_record("pod-warm", "H100", "SECURE", cost, &image)
-            .unwrap();
-        db.set_pod_endpoint("pod-warm", "1.2.3.4", 40022).unwrap();
-        db.set_pod_status("pod-warm", "idle").unwrap();
-        let cloud = FakePods::default();
-        cloud.seed("pod-warm", "poot-orch-x-old-a1", true);
-        let mut argv = vec!["--max-price-per-hour", "1.0"];
-        argv.extend_from_slice(extra);
-        resolve_run(
-            &db,
-            &cloud,
-            &run_args(&argv),
-            &named_models(&["m"]),
-            "abc",
-            Duration::ZERO,
-        )
-        .map(|(_, endpoint)| endpoint.is_some())
-    };
-
-    assert!(!reuse(Some(2.0), &[]).unwrap(), "over the cap: not adopted");
-    let err = reuse(Some(2.0), &["--reuse-pod", "pod-warm"]).unwrap_err();
-    assert!(err.downcast_ref::<Unrecoverable>().is_some(), "{err:#}");
-    assert!(
-        format!("{err:#}").contains("over --max-price-per-hour"),
-        "{err:#}"
-    );
-    assert!(reuse(Some(0.5), &[]).unwrap(), "within the cap: adopted");
-    assert!(reuse(None, &[]).unwrap(), "no recorded price: adopted");
-}
-
-/// POOT-1326: a kept-warm exec pod over the cap is not reused by `exec`: a fresh pod is created and the
-/// warm one is left alone until it expires. Mutation: drop the `warm_pod_over_cap` arm in
-/// `acquire_exec_pod` -> red (the exec tries to reach the warm pod's SSH).
-#[test]
-fn a_warm_exec_pod_over_the_cap_is_not_reused() {
-    let image = format!("ghcr.io/kikijiki/poot-bench@{DIGEST}");
-    let db = Db::open(":memory:").unwrap();
-    let mut warm = exec_run("exec-warm");
-    warm.image = image.clone();
-    warm.status = "running".into();
-    db.create_run_with_owner(&warm, Some(&ExecOwner::current().unwrap()))
-        .unwrap();
-    db.set_pod("exec-warm", "pod-warm", Some("1.2.3.4"), Some(40000))
-        .unwrap();
-    db.set_warm("exec-warm", &crate::clock::iso_in_minutes(30))
-        .unwrap();
-    db.create_pod_record("pod-warm", "H100", "SECURE", Some(2.0), &image)
-        .unwrap();
-    let cloud = FakePods::default();
-    cloud.seed("pod-warm", "poot-orch-x-exec-warm-a1", true);
-    let a = exec_args_with(&["--cmd", "true", "--max-price-per-hour", "1.0"]);
-
-    let pod = acquire_exec_pod(
-        &db,
-        &cloud,
-        &MockRegistry::resolving_to(DIGEST),
-        &a,
-        "exec-1",
-        &no_warm_probe(),
-        &HashMap::new(),
-        Duration::ZERO,
-    )
-    .unwrap();
-
-    assert_ne!(pod.pod_id, "pod-warm");
-    assert_eq!(cloud.created.get(), 1);
-    assert!(
-        cloud.deleted.borrow().is_empty(),
-        "the warm pod is left alone"
-    );
-}
-
 /// A finished run is only DONE when every requested model has all its valid sets: the qwen3-4b run ended
 /// DONE with 0 of 15. The summary names each short model with its valid and requested counts; a set recorded as
 /// failed is not valid. Mutation: count `local_failed_set` as valid and the first model drops out of the line.
@@ -2909,277 +2678,6 @@ fn the_periodic_gather_step_faults_a_pod_that_lost_its_gpu() {
     assert!(error.downcast_ref::<HostFault>().is_some(), "{error:#}");
 }
 
-/// A db holding exec `exec-warm`'s kept-warm pod `pod-warm` (inside its window) and, when `listed`, RunPod
-/// listing it.
-fn warm_pod_fixture(listed: bool) -> (Db, FakePods, String) {
-    let image = format!("ghcr.io/kikijiki/poot-bench@{DIGEST}");
-    let db = Db::open(":memory:").unwrap();
-    let mut warm = exec_run("exec-warm");
-    warm.image = image.clone();
-    warm.status = "running".into();
-    db.create_run_with_owner(&warm, Some(&ExecOwner::current().unwrap()))
-        .unwrap();
-    db.set_pod("exec-warm", "pod-warm", Some("1.2.3.4"), Some(40000))
-        .unwrap();
-    db.set_warm("exec-warm", &crate::clock::iso_in_minutes(30))
-        .unwrap();
-    db.create_pod_record("pod-warm", "H100", "SECURE", None, &image)
-        .unwrap();
-    let cloud = FakePods::default();
-    if listed {
-        cloud.seed("pod-warm", "poot-orch-x-exec-warm-a1", true);
-    }
-    (db, cloud, image)
-}
-
-/// `exec` with a warm probe that answers per `answers` (true = ssh answered), counting the attempts.
-fn exec_with_probe(db: &Db, cloud: &FakePods, answers: &[bool]) -> (ExecPod, usize) {
-    let attempts = std::cell::Cell::new(0usize);
-    let reachable = |_: &str, _: u16| {
-        let n = attempts.get();
-        attempts.set(n + 1);
-        answers.get(n).copied().unwrap_or(false)
-    };
-    let pod = acquire_exec_pod(
-        db,
-        cloud,
-        &MockRegistry::resolving_to(DIGEST),
-        &exec_args_with(&["--cmd", "true"]),
-        "exec-1",
-        &WarmProbe {
-            reachable: &reachable,
-            pause: Duration::ZERO,
-        },
-        &HashMap::new(),
-        Duration::ZERO,
-    )
-    .unwrap();
-    (pod, attempts.get())
-}
-
-/// POOT-1350: another job's warm pod that looks unreachable (RunPod lists it, ssh never answers) is neither
-/// adopted nor deleted: the exec creates its own pod and the warm pod stays warm for its owner's window.
-/// Mutation: delete the pod in the `Unresponsive` arm of `acquire_exec_pod` and `deleted` is not empty.
-#[test]
-fn an_unreachable_looking_warm_pod_of_another_job_is_left_alone() {
-    let (db, cloud, _) = warm_pod_fixture(true);
-
-    let (pod, attempts) = exec_with_probe(&db, &cloud, &[]);
-
-    assert_ne!(pod.pod_id, "pod-warm");
-    assert_eq!(cloud.created.get(), 1, "its own pod");
-    assert_eq!(attempts, 4, "four probes before it counts as not answering");
-    assert!(cloud.deleted.borrow().is_empty(), "{:?}", cloud.deleted);
-    assert!(
-        !db.find_warm_execs(&format!("ghcr.io/kikijiki/poot-bench@{DIGEST}"))
-            .unwrap()
-            .is_empty(),
-        "still kept warm for its owner"
-    );
-}
-
-/// POOT-1350: one failed ssh probe is a busy host, not a dead pod: the next answer adopts it.
-/// Mutation: `WARM_PROBES = 1` -> a fresh pod is created and the warm one is not adopted.
-#[test]
-fn one_failed_ssh_probe_does_not_make_a_warm_pod_unreachable() {
-    let (db, cloud, _) = warm_pod_fixture(true);
-
-    let (pod, attempts) = exec_with_probe(&db, &cloud, &[false, true]);
-
-    assert_eq!(pod.pod_id, "pod-warm");
-    assert_eq!(attempts, 2);
-    assert_eq!(cloud.created.get(), 0);
-    assert!(cloud.deleted.borrow().is_empty());
-}
-
-/// POOT-1350 (the c1337 case): the kept pod is already gone from RunPod. The exec closes the record, issues no
-/// delete for a pod it does not need to touch, and provisions its own. Mutation: delete in the `Gone` arm and
-/// `deleted` lists `pod-warm`.
-#[test]
-fn a_warm_pod_runpod_no_longer_lists_is_closed_without_a_delete() {
-    let (db, cloud, image) = warm_pod_fixture(false);
-
-    let (pod, attempts) = exec_with_probe(&db, &cloud, &[]);
-
-    assert_ne!(pod.pod_id, "pod-warm");
-    assert_eq!(attempts, 0, "no ssh to a pod RunPod says is gone");
-    assert!(cloud.deleted.borrow().is_empty(), "{:?}", cloud.deleted);
-    assert!(
-        db.find_warm_execs(&image).unwrap().is_empty(),
-        "no longer adoptable"
-    );
-    assert_eq!(
-        db.pod_record("pod-warm").unwrap().unwrap().status,
-        "terminated"
-    );
-}
-
-/// Another kept-warm exec `run` for the fixture's image, holding `pod` at `host`, kept warm for 30 minutes.
-/// `updated` orders it: the larger sorts newer.
-fn add_warm_pod(db: &Db, cloud: &FakePods, run: &str, pod: &str, host: &str, listed: bool) {
-    let image = format!("ghcr.io/kikijiki/poot-bench@{DIGEST}");
-    let mut warm = exec_run(run);
-    warm.image = image.clone();
-    warm.status = "running".into();
-    db.create_run_with_owner(&warm, Some(&ExecOwner::current().unwrap()))
-        .unwrap();
-    db.set_pod(run, pod, Some(host), Some(40000)).unwrap();
-    db.set_warm(run, &crate::clock::iso_in_minutes(30)).unwrap();
-    db.create_pod_record(pod, "H100", "SECURE", None, &image)
-        .unwrap();
-    if listed {
-        cloud.seed(pod, &format!("poot-orch-x-{run}-a1"), true);
-    }
-}
-
-/// `exec` whose warm probe answers only for the hosts in `reachable`, counting the attempts per host.
-fn exec_probing_hosts(
-    db: &Db,
-    cloud: &FakePods,
-    exec_id: &str,
-    reachable: &[&str],
-) -> (ExecPod, Vec<String>) {
-    let probed = RefCell::new(Vec::new());
-    let probe = |host: &str, _: u16| {
-        probed.borrow_mut().push(host.to_string());
-        reachable.contains(&host)
-    };
-    let pod = acquire_exec_pod(
-        db,
-        cloud,
-        &MockRegistry::resolving_to(DIGEST),
-        &exec_args_with(&["--cmd", "true"]),
-        exec_id,
-        &WarmProbe {
-            reachable: &probe,
-            pause: Duration::ZERO,
-        },
-        &HashMap::new(),
-        Duration::ZERO,
-    )
-    .unwrap();
-    (pod, probed.into_inner())
-}
-
-/// Two concurrent execs, one pod each. Exec 1 is RUNNING on a pod RunPod lists whose ssh looks dead; exec 2
-/// provisions its own pod without probing, adopting or deleting exec 1's, and a `reap` keeps both. Mutation:
-/// let `find_warm_execs` return running rows and exec 2 reaches the panicking probe.
-#[test]
-fn a_second_exec_never_touches_the_first_execs_running_pod() {
-    let image = format!("ghcr.io/kikijiki/poot-bench@{DIGEST}");
-    let db = Db::open(":memory:").unwrap();
-    let cloud = FakePods::default();
-    let mut first = exec_run("exec-first");
-    first.image = image.clone();
-    first.status = "running".into();
-    db.create_run_with_owner(&first, Some(&ExecOwner::current().unwrap()))
-        .unwrap();
-    db.set_pod("exec-first", "pod-first", Some("10.0.0.1"), Some(40000))
-        .unwrap();
-    db.create_pod_record("pod-first", "H100", "SECURE", None, &image)
-        .unwrap();
-    db.assign_pod("pod-first", "exec-first").unwrap();
-    cloud.seed(
-        "pod-first",
-        &db.pod_owner_prefix().unwrap().intent_name(1),
-        true,
-    );
-
-    let second = acquire_exec_pod(
-        &db,
-        &cloud,
-        &MockRegistry::resolving_to(DIGEST),
-        &exec_args_with(&["--cmd", "true"]),
-        "exec-2",
-        &no_warm_probe(),
-        &HashMap::new(),
-        Duration::ZERO,
-    )
-    .unwrap();
-    let reaped = reap(&db, &cloud, false).unwrap();
-
-    assert_ne!(second.pod_id, "pod-first");
-    assert_eq!(cloud.created.get(), 1, "exec 2 has its own pod");
-    assert_eq!(reaped, 0, "reap keeps both execs' pods");
-    assert!(cloud.deleted.borrow().is_empty(), "{:?}", cloud.deleted);
-    let row = db.pod_record("pod-first").unwrap().unwrap();
-    assert_eq!(
-        (row.status.as_str(), row.current_run.as_deref()),
-        ("busy", Some("exec-first"))
-    );
-    assert_eq!(
-        db.run_status("exec-first").unwrap().as_deref(),
-        Some("running")
-    );
-}
-
-/// One stuck newest warm pod does not hide an older reachable one: the newest is probed and left alone, the
-/// older is adopted. Mutation: take only the first candidate and a fresh pod is created.
-#[test]
-fn a_stuck_newest_warm_pod_does_not_hide_an_older_reachable_one() {
-    let (db, cloud, _) = warm_pod_fixture(true);
-    add_warm_pod(&db, &cloud, "exec-newer", "pod-stuck", "9.9.9.9", true);
-    // `updated_at` has second resolution: make the stuck pod unambiguously the newest.
-    db.set_warm("exec-newer", &crate::clock::iso_in_minutes(31))
-        .unwrap();
-
-    let (pod, probed) = exec_probing_hosts(&db, &cloud, "exec-1", &["1.2.3.4"]);
-
-    assert_eq!(pod.pod_id, "pod-warm", "the older one is adopted");
-    assert_eq!(cloud.created.get(), 0);
-    assert!(cloud.deleted.borrow().is_empty());
-    assert_eq!(probed.iter().filter(|h| *h == "9.9.9.9").count(), 4);
-}
-
-/// An unresponsive warm pod is recorded as missed: the next exec does not spend another probe round on it.
-/// Mutation: skip the `missed_recently` check and the second exec probes it four more times.
-#[test]
-fn an_unresponsive_warm_pod_is_not_probed_again_within_the_miss_window() {
-    let (db, cloud, _) = warm_pod_fixture(true);
-
-    let (_, first) = exec_probing_hosts(&db, &cloud, "exec-1", &[]);
-    let (_, second) = exec_probing_hosts(&db, &cloud, "exec-2", &[]);
-
-    assert_eq!(first.len(), 4);
-    assert!(second.is_empty(), "no probes the second time: {second:?}");
-    assert_eq!(
-        db.pod_record("pod-warm").unwrap().unwrap().status,
-        "unresponsive"
-    );
-    assert!(cloud.deleted.borrow().is_empty());
-}
-
-/// A pod RunPod lists as running but without an ssh endpoint cannot be adopted. It still exists, so unlike a gone
-/// one its record stays warm, and its window ends it. Mutation: close the record in the `NoEndpoint` arm and no
-/// pass deletes the pod at the end of its window.
-#[test]
-fn a_warm_pod_without_an_ssh_endpoint_is_distinguished_from_a_gone_one() {
-    let (db, cloud, _) = warm_pod_fixture(false);
-    cloud.seed("pod-warm", "poot-orch-x-exec-warm-a1", false);
-
-    let (pod, probed) = exec_probing_hosts(&db, &cloud, "exec-1", &[]);
-
-    assert_ne!(pod.pod_id, "pod-warm");
-    assert!(probed.is_empty(), "no ssh to a pod with no endpoint");
-    assert!(cloud.deleted.borrow().is_empty());
-    assert_eq!(db.run_status("exec-warm").unwrap().as_deref(), Some("warm"));
-    assert_eq!(
-        judge_warm_pod(
-            &cloud,
-            &WarmExec {
-                run_id: "exec-warm".into(),
-                image: String::new(),
-                pod_id: "pod-warm".into(),
-                host: "1.2.3.4".into(),
-                port: 40000,
-                warm_until: String::new(),
-            },
-            &no_warm_probe()
-        ),
-        WarmVerdict::NoEndpoint
-    );
-}
-
 /// A pod that reports `ERROR` (or exited or was deleted) never publishes an endpoint: the wait fails at once
 /// with the status instead of polling out its timeout, while a pod still `STARTING` keeps being polled until
 /// its endpoint appears. Mutation: drop the status arm of `wait_for_ssh_endpoint` and the ERROR row runs to
@@ -3297,30 +2795,6 @@ fn cloud_flag_parses_the_three_choices_and_nothing_else() {
     assert!(parse("ANY").is_err());
 }
 
-/// A registry that will not resolve the tag stops `exec` before the run row or any pod exists.
-#[test]
-fn exec_creates_nothing_when_its_image_cannot_be_pinned() {
-    let db = Db::open(":memory:").unwrap();
-    let cloud = FakePods::default();
-
-    let err = acquire_exec_pod(
-        &db,
-        &cloud,
-        &MockRegistry::refusing(),
-        &exec_args("ghcr.io/kikijiki/poot-bench:latest"),
-        "exec-1",
-        &no_warm_probe(),
-        &HashMap::new(),
-        Duration::ZERO,
-    )
-    .map(|_| ())
-    .unwrap_err();
-
-    assert!(format!("{err:#}").contains("denied"), "{err:#}");
-    assert_eq!(cloud.created.get(), 0, "no pod was created");
-    assert!(db.recent_runs(10).unwrap().is_empty(), "no run row");
-}
-
 /// The sweep arms the same pod-side TTL, sized from its own budget: every model's repeats at the full
 /// sweep timeout plus the margin. A sweep that skips `ready_pod` leaks its pod when killed.
 #[test]
@@ -3362,20 +2836,6 @@ fn the_sweep_pod_ttl_covers_its_budget_and_is_armed_first() {
     );
 }
 
-/// The signal handler and the main thread can both delete the pod; the second delete of a pod
-/// RunPod already removed is tolerated and the run still ends terminal.
-#[test]
-fn a_second_delete_after_signal_teardown_is_tolerated() {
-    let db = Db::open(":memory:").unwrap();
-    db.create_run(&exec_run("exec-1")).unwrap();
-    db.set_pod("exec-1", "pod-1", None, None).unwrap();
-    let pods = SharedPods::default();
-    exec_signal_teardown(&db, &pods, "exec-1", false).unwrap();
-    finish_exec_pod(&db, &pods, "exec-1", "pod-1", "failed").unwrap();
-    assert_eq!(*pods.deleted.lock().unwrap(), ["pod-1", "pod-1"]);
-    assert_eq!(db.run_status("exec-1").unwrap().as_deref(), Some("failed"));
-}
-
 /// A scratch directory and what is in it are gone when it is dropped.
 #[test]
 fn scratch_is_removed_on_drop() {
@@ -3385,34 +2845,6 @@ fn scratch_is_removed_on_drop() {
     assert!(dir.join("known_hosts").exists());
     drop(scratch);
     assert!(!dir.exists());
-}
-
-/// A warm probe for tests that never reach a warm pod's ssh.
-fn no_warm_probe() -> WarmProbe<'static> {
-    fn never_reached(_: &str, _: u16) -> bool {
-        panic!("this test never probes a warm pod over ssh")
-    }
-    WarmProbe {
-        reachable: &never_reached,
-        pause: Duration::ZERO,
-    }
-}
-
-fn exec_args_with(extra: &[&str]) -> ExecArgs {
-    let argv = [
-        "poot-orchestrator",
-        "exec",
-        "--budget-usd",
-        "5",
-        "--max-burn-usd-per-hour",
-        "5",
-    ]
-    .into_iter()
-    .chain(extra.iter().copied());
-    let Command::Exec(args) = Cli::try_parse_from(argv).unwrap().command else {
-        panic!("`exec` parses to Command::Exec");
-    };
-    args
 }
 
 /// A pod that is a local directory: remote commands run in a local `sh` with `/root/` rewritten to
@@ -3444,13 +2876,6 @@ impl LocalPod {
             commands: Default::default(),
             ttl_arms: u32::MAX.into(),
         }
-    }
-
-    /// A pod on which only the first timer, the one armed at the start, can be armed.
-    fn arming_only_once() -> LocalPod {
-        let pod = LocalPod::new(0);
-        pod.ttl_arms.store(1, std::sync::atomic::Ordering::SeqCst);
-        pod
     }
 
     fn sandboxed(&self, text: &str) -> String {
@@ -3506,357 +2931,11 @@ impl Remote for LocalPod {
     }
 }
 
-fn fake_exec_pod() -> ExecPod {
-    ExecPod {
-        pod_id: "pod-1".into(),
-        host: String::new(),
-        port: 0,
-        image_digest: DIGEST.into(),
-    }
-}
-
-/// A tracked exec run on `pod-1`, in a fresh in-memory state DB and a cloud that holds the pod.
-fn exec_on_fake_pod(a: &ExecArgs, remote: &LocalPod) -> (Result<()>, Db, FakePods) {
-    let db = Db::open(":memory:").unwrap();
-    db.create_run(&exec_run("exec-1")).unwrap();
-    db.set_pod("exec-1", "pod-1", None, None).unwrap();
-    let cloud = FakePods::default();
-    cloud.seed("pod-1", "poot-orch-x-exec-1-a1", true);
-    let logpath = unique_temp_dir("log").join("exec-1.log");
-    let end = exec_on_pod(&db, &cloud, remote, a, "exec-1", &logpath, &fake_exec_pod());
-    (end.result, db, cloud)
-}
-
-/// SC-002: a remote command past `--max-cmd` is killed at the deadline with the typed timeout, and
-/// the failed exec still tears the pod down. Giving the command a longer deadline than `--max-cmd`
-/// lets `sleep 20` finish and this goes red.
-#[test]
-fn exec_kills_a_command_that_outlives_max_cmd() {
-    let pod = LocalPod::new(0);
-    let a = exec_args_with(&["--cmd", "sleep 20", "--max-cmd", "2s"]);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy real-child timeout test measures wall-clock elapsed time"
-    )]
-    let started = Instant::now();
-    let (result, db, cloud) = exec_on_fake_pod(&a, &pod);
-    let elapsed = started.elapsed();
-
-    let err = result.unwrap_err();
-    assert_eq!(
-        err.downcast_ref::<ssh::DeadlineError>(),
-        Some(&ssh::DeadlineError::Timeout),
-        "{err:#}"
-    );
-    assert!(
-        elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(10),
-        "killed at --max-cmd, elapsed {elapsed:?}"
-    );
-    assert!(cloud.ids().is_empty(), "the pod was torn down");
-    assert_eq!(db.run_status("exec-1").unwrap().as_deref(), Some("failed"));
-}
-
-/// The pod-side deadline write (`/run/poot/deadline`) is the first remote command, and it is the default
-/// window: `--max-cmd` plus `--keep-warm` plus the margin. Not writing it leaves a dead orchestrator's pod
-/// billing past the boot deadline.
-#[test]
-fn exec_arms_the_pod_ttl_before_anything_else() {
-    let pod = LocalPod::new(0);
-    let a = exec_args_with(&["--cmd", "true", "--max-cmd", "10m", "--keep-warm", "20"]);
-    let before = now_secs();
-    let (result, _db, _cloud) = exec_on_fake_pod(&a, &pod);
-    let after = now_secs();
-    result.unwrap();
-    let commands = pod.commands();
-    let first = commands.first().expect("first remote command");
-    let expected_secs = (10 + 20 + 30) * 60;
-    let written = parse_written_deadline(first).expect("first command writes /run/poot/deadline");
-    assert!(
-        (before + expected_secs..=after + expected_secs).contains(&written),
-        "written={written}, expected in [{}, {}] ({first})",
-        before + expected_secs,
-        after + expected_secs
-    );
-    assert_eq!(
-        *first,
-        crate::shell::write_deadline_command(Timestamp::from_secs(written))
-    );
-    assert_eq!(
-        pod_ttl(&exec_args_with(&["--cmd", "x", "--pod-ttl", "5"])).as_secs(),
-        300
-    );
-}
-
 /// Extract the unix timestamp written by [`crate::shell::write_deadline_command`].
 pub(super) fn parse_written_deadline(cmd: &str) -> Option<i64> {
     let rest = cmd.split("printf '%s\\n' '").nth(1)?;
     let num = rest.split('\'').next()?;
     num.parse::<i64>().ok()
-}
-
-/// An exec's setup and command see the digest of the image the pod runs in `POOT_BENCH_IMAGE_DIGEST`, so a
-/// result they record names its image. Both commands fail unless the variable holds the digest. Mutation:
-/// `ExecEnvironment::command` returns `cmd` unchanged and this goes red (`command exited non-zero`).
-#[test]
-fn an_exec_passes_the_image_digest_to_its_setup_and_command() {
-    let check = format!("test \"$POOT_BENCH_IMAGE_DIGEST\" = {DIGEST}");
-    let a = exec_args_with(&["--setup", &check, "--cmd", &check]);
-
-    let (result, _db, _cloud) = exec_on_fake_pod(&a, &LocalPod::new(0));
-
-    result.unwrap();
-}
-
-/// A kept-warm pod does not carry one exec's kernels into the next (POOT-1692 F3). Two execs run on one pod, as the
-/// second adopts the first's pod. The first sees a kernel cache directory that exists and is empty, fills it, and
-/// leaves its path on the pod; the second sees another directory, which is empty too, so a build of poot that runs
-/// there reads no kernel another build compiled. Setup and command of one exec share their directory.
-/// Mutation: give every exec one fixed `POOT_KERNEL_CACHE_DIR` in `ExecEnvironment::command`; the second exec's
-/// directory holds the first's kernel and this goes red (`command exited non-zero`).
-#[test]
-fn every_exec_on_a_kept_warm_pod_gets_a_kernel_cache_of_its_own() {
-    let pod = LocalPod::new(0);
-    let empty =
-        r#"test -d "$POOT_KERNEL_CACHE_DIR" && test -z "$(ls -A "$POOT_KERNEL_CACHE_DIR")""#;
-    let first = exec_args_with(&[
-        "--setup",
-        &format!(r#"{empty} && echo "$POOT_KERNEL_CACHE_DIR" > /root/setup-cache"#),
-        "--cmd",
-        r#"test "$POOT_KERNEL_CACHE_DIR" = "$(cat /root/setup-cache)" \
-           && echo "a kernel" > "$POOT_KERNEL_CACHE_DIR/k0.ptx" \
-           && echo "$POOT_KERNEL_CACHE_DIR" > /root/first-cache"#,
-    ]);
-    let (result, _db, _cloud) = exec_on_fake_pod(&first, &pod);
-    result.unwrap();
-    let first_cache = std::fs::read_to_string(pod.dir.join("first-cache")).unwrap();
-    assert!(
-        std::path::Path::new(first_cache.trim())
-            .join("k0.ptx")
-            .is_file(),
-        "the first exec's kernel is in the directory it was given: {first_cache}"
-    );
-
-    let second = exec_args_with(&[
-        "--cmd",
-        &format!(r#"{empty} && test "$POOT_KERNEL_CACHE_DIR" != "$(cat /root/first-cache)""#),
-    ]);
-    let (result, _db, _cloud) = exec_on_fake_pod(&second, &pod);
-    result.unwrap();
-}
-
-/// Across consecutive `exec`s on a kept-warm pod, `exec.*` directories older than the pod's last `exec` are
-/// removed so per-exec kernel caches never accumulate beyond the previous and current `exec` (POOT-1705).
-///
-/// Mutations, each red: never remove prior `exec.*` directories (3+ directories accumulate); remove every prior
-/// `exec.*` directory without sparing `last` (the previous exec's directory disappears on the second exec).
-#[test]
-fn per_exec_kernel_caches_older_than_the_last_exec_are_removed() {
-    let pod = LocalPod::new(0);
-    let list_exec_dirs = || {
-        let mut dirs: Vec<PathBuf> = std::fs::read_dir(pod.dir.join(".poot-kernel-caches"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("exec."))
-            })
-            .collect();
-        dirs.sort();
-        dirs
-    };
-    let run_exec_n = |n: usize| -> PathBuf {
-        let out = format!("/root/cache-{n}");
-        let cmd = format!(
-            r#"test -d "$POOT_KERNEL_CACHE_DIR" \
-               && test -z "$(ls -A "$POOT_KERNEL_CACHE_DIR")" \
-               && echo "kernel-{n}" > "$POOT_KERNEL_CACHE_DIR/k{n}.ptx" \
-               && printf '%s' "$POOT_KERNEL_CACHE_DIR" > {out}"#
-        );
-        let args = exec_args_with(&["--cmd", &cmd]);
-        let (result, _db, _cloud) = exec_on_fake_pod(&args, &pod);
-        result.unwrap();
-        PathBuf::from(
-            std::fs::read_to_string(pod.dir.join(format!("cache-{n}")))
-                .unwrap()
-                .trim(),
-        )
-    };
-
-    let dir1 = run_exec_n(1);
-    assert_eq!(list_exec_dirs(), vec![dir1.clone()]);
-
-    let dir2 = run_exec_n(2);
-    assert_ne!(dir1, dir2);
-    assert!(
-        dir1.join("k1.ptx").is_file() && dir2.join("k2.ptx").is_file(),
-        "the pod's last exec directory ({dir1:?}) stays alongside the current one ({dir2:?})"
-    );
-    assert_eq!(list_exec_dirs().len(), 2);
-
-    let dir3 = run_exec_n(3);
-    assert_ne!(dir2, dir3);
-    assert!(
-        !dir1.exists(),
-        "per-exec directory older than the pod's last exec must be removed: {dir1:?}"
-    );
-    assert!(
-        dir2.join("k2.ptx").is_file() && dir3.join("k3.ptx").is_file(),
-        "the pod's last exec ({dir2:?}) and current exec ({dir3:?}) stay"
-    );
-    assert_eq!(list_exec_dirs().len(), 2);
-
-    let dir4 = run_exec_n(4);
-    assert!(!dir1.exists() && !dir2.exists());
-    assert!(dir3.join("k3.ptx").is_file() && dir4.join("k4.ptx").is_file());
-    assert_eq!(list_exec_dirs().len(), 2);
-}
-
-/// SC-005: a patch step that fails fails the exec, and the command never runs. Chaining the steps
-/// with `;` lets the trailing `chmod` succeed and this goes red. The control shows the same exec
-/// running its command once the patch succeeds.
-#[test]
-fn a_failing_remote_patch_step_fails_the_exec() {
-    let bin = unique_temp_dir("bin").join("runner");
-    std::fs::write(&bin, "not an elf").unwrap();
-    let bin = bin.to_str().unwrap();
-
-    let broken = LocalPod::new(3);
-    let a = exec_args_with(&["--cmd", "echo ran", "--bin", bin]);
-    let (result, _db, _cloud) = exec_on_fake_pod(&a, &broken);
-    let err = format!("{:#}", result.unwrap_err());
-    assert!(err.contains("binary patch failed (rc=3)"), "{err}");
-    assert!(
-        !broken.commands().iter().any(|c| c.ends_with("echo ran")),
-        "the command must not run on an unpatched binary: {:?}",
-        broken.commands()
-    );
-
-    let sound = LocalPod::new(0);
-    let (result, _db, _cloud) = exec_on_fake_pod(&a, &sound);
-    result.unwrap();
-    assert!(sound.commands().iter().any(|c| c.ends_with("echo ran")));
-}
-
-/// A pod and a DB shared with the signal handler thread.
-#[derive(Clone, Default)]
-struct SharedPods {
-    deleted: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-}
-
-impl PodApi for SharedPods {
-    fn get_pod(&self, _id: &str) -> Result<Pod> {
-        unimplemented!("not used")
-    }
-    fn list_pods(&self) -> Result<Vec<Pod>> {
-        unimplemented!("not used")
-    }
-    fn gpu_catalog(&self) -> Result<GpuCatalog> {
-        unimplemented!("not used")
-    }
-    fn delete_pod(&self, id: &str) -> Result<()> {
-        self.deleted.lock().unwrap().push(id.to_string());
-        Ok(())
-    }
-}
-
-impl PodCreate for SharedPods {
-    fn create_pod(&self, _spec: &CreateSpec<'_>) -> Result<Pod> {
-        unimplemented!("the pod already exists")
-    }
-    fn tick(&self) -> Result<()> {
-        Ok(())
-    }
-    fn intent_outcome(&self, _intent: i64) -> Result<IntentOutcome> {
-        unimplemented!("the fake makes no create intents")
-    }
-    fn claim_admission(&self) -> ClaimAdmission<'_> {
-        unimplemented!("no pod is taken over")
-    }
-}
-
-/// SC-001: a SIGTERM delivered while `exec` is mid-command runs the teardown once: the pod is
-/// deleted and the run row is terminal. Without the installed handler the signal kills this process.
-#[test]
-fn sigterm_during_an_exec_tears_the_pod_down_once() {
-    let state_db = unique_temp_dir("sig").join("state.db");
-    let state_db = state_db.to_str().unwrap().to_string();
-    {
-        let db = Db::open(&state_db).unwrap();
-        db.create_run(&exec_run("exec-1")).unwrap();
-        db.set_pod("exec-1", "pod-1", None, None).unwrap();
-    }
-    let pods = SharedPods::default();
-    let pod = std::sync::Arc::new(LocalPod::new(0));
-
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    install_signal_teardown(
-        {
-            let (state_db, pods) = (state_db.clone(), pods.clone());
-            move || {
-                let db = Db::open(&state_db).unwrap();
-                exec_signal_teardown(&db, &pods, "exec-1", false).unwrap();
-            }
-        },
-        move || done_tx.send(()).unwrap(),
-    )
-    .unwrap();
-
-    let exec = {
-        let (state_db, pods, pod) = (state_db.clone(), pods.clone(), pod.clone());
-        std::thread::spawn(move || {
-            let db = Db::open(&state_db).unwrap();
-            let a = exec_args_with(&["--cmd", "sleep 20", "--max-cmd", "60s"]);
-            let logpath = unique_temp_dir("log").join("exec-1.log");
-            let _ = exec_on_pod(&db, &pods, &*pod, &a, "exec-1", &logpath, &fake_exec_pod());
-        })
-    };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy signal test polls child command thread with wall-clock deadline"
-    )]
-    let started = Instant::now();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy signal test polls child command thread"
-    )]
-    while !pod.commands().iter().any(|c| c.ends_with("sleep 20")) {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "exec never reached its command"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    let status = std::process::Command::new("kill")
-        .args(["-TERM", &std::process::id().to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    done_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the SIGTERM handler ran its teardown");
-
-    assert_eq!(
-        *pods.deleted.lock().unwrap(),
-        ["pod-1"],
-        "terminated exactly once"
-    );
-    let db = Db::open(&state_db).unwrap();
-    assert_eq!(db.run_status("exec-1").unwrap().as_deref(), Some("aborted"));
-    drop(exec); // still inside `sleep 20`; the process exit ends it
-}
-
-/// `--keep` leaves the pod to the next `reap` but still marks the signalled run terminal.
-#[test]
-fn signal_teardown_with_keep_leaves_the_pod_and_ends_the_run() {
-    let db = Db::open(":memory:").unwrap();
-    db.create_run(&exec_run("exec-1")).unwrap();
-    db.set_pod("exec-1", "pod-1", None, None).unwrap();
-    let pods = SharedPods::default();
-    exec_signal_teardown(&db, &pods, "exec-1", true).unwrap();
-    assert!(pods.deleted.lock().unwrap().is_empty());
-    assert_eq!(db.run_status("exec-1").unwrap().as_deref(), Some("aborted"));
 }
 
 /// A stand-in `cargo` that insists on `--release --message-format=json` and prints `messages`.
@@ -4623,80 +3702,6 @@ fn a_pod_lost_after_repeat_two_is_replaced_and_only_the_rest_runs() {
     std::fs::remove_dir_all(&scratch).unwrap();
 }
 
-/// `--reuse-pod` attaches the run to the named live pod and creates none. Mutation: ignore `a.reuse_pod`
-/// (provision anyway) and the pod count is one.
-#[test]
-fn a_reused_pod_is_not_reprovisioned() {
-    let db = Db::open(":memory:").unwrap();
-    db.create_pod_record("pod-warm", "H100", "SECURE", None, &run_args(&[]).image)
-        .unwrap();
-    db.set_pod_endpoint("pod-warm", "1.2.3.4", 40022).unwrap();
-    let cloud = FakePods::default();
-    cloud.seed("pod-warm", "poot-orch-x-old-a1", true);
-    let args = run_args(&["--reuse-pod", "pod-warm"]);
-
-    let (run, endpoint) = resolve_run(
-        &db,
-        &cloud,
-        &args,
-        &named_models(&["m"]),
-        "abc",
-        Duration::ZERO,
-    )
-    .unwrap();
-
-    assert_eq!(cloud.created.get(), 0);
-    assert_eq!(run.pod_id.as_deref(), Some("pod-warm"));
-    assert!(endpoint.is_some());
-    let missing = run_args(&["--reuse-pod", "pod-nope"]);
-    let err = resolve_run(
-        &Db::open(":memory:").unwrap(),
-        &cloud,
-        &missing,
-        &named_models(&["m"]),
-        "abc",
-        Duration::ZERO,
-    )
-    .unwrap_err();
-    assert!(err.downcast_ref::<Unrecoverable>().is_some(), "{err:#}");
-}
-/// The opening `reap` of a `run` spares a pod an earlier `--keep-pod` run released to idle, so `--reuse-pod`
-/// finds it alive; a pod no record covers is still taken. Mutation: drop the `idle` rows from
-/// `reap_protection` and the reap deletes the kept pod ("pod-kept") before the run can use it.
-#[test]
-fn the_opening_reap_spares_the_idle_pod_a_reuse_names() {
-    let db = Db::open(":memory:").unwrap();
-    let owner = db.pod_owner_prefix().unwrap();
-    let image = run_args(&[]).image;
-    db.create_pod_record("pod-kept", "H100", "SECURE", None, &image)
-        .unwrap();
-    db.set_pod_endpoint("pod-kept", "1.2.3.4", 40022).unwrap();
-    db.release_pod("pod-kept").unwrap();
-    let cloud = FakePods::default();
-    cloud.seed("pod-kept", &owner.intent_name(1), true);
-    cloud.seed("pod-orphan", &owner.intent_name(2), true);
-
-    let reaped = reap(&db, &cloud, false).unwrap();
-
-    assert_eq!(
-        *cloud.deleted.borrow(),
-        ["pod-orphan"],
-        "reap deleted the pod --keep-pod released ({reaped} reaped)"
-    );
-    let (run, endpoint) = resolve_run(
-        &db,
-        &cloud,
-        &run_args(&["--reuse-pod", "pod-kept"]),
-        &named_models(&["m"]),
-        "abc",
-        Duration::ZERO,
-    )
-    .unwrap();
-    assert_eq!(run.pod_id.as_deref(), Some("pod-kept"));
-    assert!(endpoint.is_some());
-    assert_eq!(cloud.created.get(), 0);
-}
-
 /// SIGINT/SIGTERM: the run ends 'cancelled', its pod is deleted and recorded terminated. Mutation: leave the
 /// status alone in `finalize_on_signal` and the run stays 'sweeping' (a zombie on the dashboard).
 #[test]
@@ -4713,7 +3718,7 @@ fn a_signal_ends_the_run_cancelled_with_its_pod_terminated() {
     let cloud = FakePods::default();
     cloud.seed("pod-1", "poot-orch-x-run-1-a1", true);
 
-    finalize_on_signal(&db, &cloud, "run-1", false).unwrap();
+    finalize_on_signal(&db, &cloud, "run-1").unwrap();
 
     assert_eq!(
         db.run_status("run-1").unwrap().as_deref(),
@@ -4739,7 +3744,7 @@ fn a_refused_delete_still_cancels_the_run() {
     let stuck = FakePods::refusing_deletes();
     stuck.seed("pod-1", "poot-orch-x-run-1-a1", true);
 
-    finalize_on_signal(&db, &stuck, "run-1", false).unwrap();
+    finalize_on_signal(&db, &stuck, "run-1").unwrap();
 
     assert_eq!(
         db.run_status("run-1").unwrap().as_deref(),
@@ -4991,16 +3996,14 @@ fn an_image_label_sets_the_default_floor_and_the_flag_overrides_it() {
     assert_eq!(floor_for(None, "img", &bare), None);
     assert_eq!(floor_for(v("13.2"), "img", &bare), v("13.2"));
 }
-/// A failure of this machine keeps the pod; so does `--keep-pod`; an ordinary failure or a clean run does not.
-/// Mutation: treat a local fault like any failure (return only the flag) and the first case goes red.
+/// A failure of this machine keeps the pod; an ordinary failure or a clean run does not.
 #[test]
 fn a_local_fault_keeps_the_pod_up() {
     let fault: Result<Outcome> = Err(LocalFault("unparseable".into()).into());
-    assert!(keep_pod_after(&fault, false));
+    assert!(keep_pod_after(&fault));
     let other: Result<Outcome> = Err(anyhow!("boom"));
-    assert!(!keep_pod_after(&other, false));
-    assert!(!keep_pod_after(&Ok(Outcome::Done), false));
-    assert!(keep_pod_after(&Ok(Outcome::Done), true));
+    assert!(!keep_pod_after(&other));
+    assert!(!keep_pod_after(&Ok(Outcome::Done)));
 }
 
 /// `--extend-set` finds the set of a one-repeat run, which has no `-r<N>` in its name.
@@ -5210,11 +4213,7 @@ fn a_403_skips_that_gpu_and_cloud_for_24h_and_never_fails_the_run_outright() {
     assert_eq!(rented_fb.placement.cloud, CloudType::Community);
     assert_eq!(fallback_mock.count("POST /v2/pods"), 3);
 
-    // 4. `pod_ttl` and `sweep_pod_ttl` clamp to 12 h even when flags ask for > 12 h.
-    assert_eq!(
-        pod_ttl(&exec_args_with(&["--cmd", "true", "--pod-ttl", "1500"])),
-        Duration::from_secs(12 * 3600)
-    );
+    // 4. `sweep_pod_ttl` clamps to 12 h even when flags ask for > 12 h.
     assert_eq!(
         sweep_pod_ttl(&run_args(&["--repeats", "5"]), 4),
         Duration::from_secs(12 * 3600)
@@ -5468,13 +4467,6 @@ fn signal_teardown_sends_delete_before_waiting_on_a_contending_db_writer() {
     let owner = {
         let setup = Db::open(state_db).unwrap();
         let owner = setup.pod_owner_prefix().unwrap();
-        setup.create_run(&exec_run("exec-1")).unwrap();
-        let i_exec = ledger_intent(&setup, "exec-1", now_secs() - 60);
-        setup
-            .intent_created(i_exec, "pod-exec", 0.22, now_secs() - 50)
-            .unwrap();
-        let _open_exec = ledger_intent(&setup, "exec-1", now_secs() - 10);
-
         setup
             .create_run(&sweep_run("run-1", "sweeping", None))
             .unwrap();
@@ -5486,29 +4478,7 @@ fn signal_teardown_sends_delete_before_waiting_on_a_contending_db_writer() {
         owner
     };
 
-    // 1. `exec_signal_teardown` on a freshly opened `Db` while another writer holds `BEGIN IMMEDIATE`.
-    let contender_exec = rusqlite::Connection::open(&db_path).unwrap();
-    contender_exec.execute_batch("BEGIN IMMEDIATE").unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy busy-timeout test measures real wall elapsed time"
-    )]
-    let start = std::time::Instant::now();
-    let hdb_exec = Db::open(state_db).unwrap();
-    let api_exec = DeleteWhileLocked {
-        db_path: &db_path,
-        contender: RefCell::new(Some(contender_exec)),
-        deleted: RefCell::new(Vec::new()),
-    };
-    exec_signal_teardown(&hdb_exec, &api_exec, "exec-1", false).unwrap();
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "exec signal teardown waited on busy_timeout: {:?}",
-        start.elapsed()
-    );
-    assert_eq!(*api_exec.deleted.borrow(), ["pod-exec"]);
-
-    // 2. `finalize_on_signal` on a freshly opened `Db` while another writer holds `BEGIN IMMEDIATE`.
+    // `finalize_on_signal` on a freshly opened `Db` while another writer holds `BEGIN IMMEDIATE`.
     let contender_sweep = rusqlite::Connection::open(&db_path).unwrap();
     contender_sweep.execute_batch("BEGIN IMMEDIATE").unwrap();
     #[expect(
@@ -5522,7 +4492,7 @@ fn signal_teardown_sends_delete_before_waiting_on_a_contending_db_writer() {
         contender: RefCell::new(Some(contender_sweep)),
         deleted: RefCell::new(Vec::new()),
     };
-    finalize_on_signal(&hdb_sweep, &api_sweep, "run-1", false).unwrap();
+    finalize_on_signal(&hdb_sweep, &api_sweep, "run-1").unwrap();
     assert!(
         start_sweep.elapsed() < Duration::from_secs(2),
         "sweep signal teardown waited on busy_timeout: {:?}",
@@ -5532,7 +4502,6 @@ fn signal_teardown_sends_delete_before_waiting_on_a_contending_db_writer() {
 
     let logged = std::fs::read_to_string(&logpath).unwrap();
     assert_may_be_billing(&logged, &owner.intent_name(2));
-    assert_may_be_billing(&logged, &owner.intent_name(4));
     assert!(hdb_sweep.spend_unconfirmed_pods().unwrap().is_empty());
 }
 

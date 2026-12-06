@@ -1,0 +1,907 @@
+//! Pure decision function `decide(&WorldSnapshot, &SchedulerPolicy, now) -> Vec<Action>` (design 4.1-4.5, 5).
+//!
+//! Zero I/O, zero database handles, zero wall-clock reads: every pool policy rule lives here and is unit-testable
+//! directly on in-memory snapshots.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::clock::{LISTING_GRACE_SECS, Timestamp};
+use crate::db::{
+    BackoffRow, GpuClassConfig, Halt, JobKind, JobState, Lease, OpenIntent, PodStop, PoolJob,
+    PoolOperation, PoolPod, PoolPodState,
+};
+use crate::runpod::PodStatus;
+
+/// Default per-class idle TTL for the first scope (design 5.3, owner Q3: 15 minutes).
+pub(crate) const DEFAULT_IDLE_TTL_SECS: i64 = 15 * 60;
+
+/// Default maximum pod age cap (design 4.5, owner Q3: 12 hours).
+pub(crate) const DEFAULT_MAX_AGE_SECS: i64 = 12 * 3600;
+
+/// Boot deadline floor (design 4.1 / 7: 15 minutes).
+pub(crate) const MIN_BOOT_DEADLINE_SECS: i64 = 15 * 60;
+
+/// Boot deadline cap (design 4.1 / 7: 60 minutes).
+pub(crate) const MAX_BOOT_DEADLINE_SECS: i64 = 60 * 60;
+
+/// Margin on top of boot and idle deadlines written to `/run/poot/deadline` (design 4.5: 5 minutes).
+pub(crate) const STATE_DEADLINE_MARGIN_SECS: i64 = 5 * 60;
+
+/// Margin on top of `exec`/`bench` lease job budget written to `/run/poot/deadline` (design 4.5: 15 minutes).
+pub(crate) const LEASE_DEADLINE_MARGIN_SECS: i64 = 15 * 60;
+
+/// Margin on top of `hold` lease expiry written to `/run/poot/deadline` (design 4.5: 5 minutes).
+pub(crate) const HOLD_DEADLINE_MARGIN_SECS: i64 = 5 * 60;
+
+/// Lease heartbeat interval for scheduler-owned leases (design 4.3: 60 s).
+pub(crate) const LEASE_HEARTBEAT_INTERVAL_SECS: i64 = 60;
+
+/// Lease expiry window from last heartbeat (design 4.3: 10 min). Distinct from pod deadline!
+pub(crate) const LEASE_EXPIRY_WINDOW_SECS: i64 = 10 * 60;
+
+/// Maximum SSH probe failures during `BOOTING` before classifying `BootFault` (design 6.3: 4 probes).
+pub(crate) const MAX_BOOT_SSH_FAILS: u32 = 4;
+
+/// How long pod list failures may persist before creates are blocked and an alarm is raised (design 6.1: 30 min).
+pub(crate) const LIST_FAIL_BLOCK_SECS: i64 = 30 * 60;
+
+/// How long a refused DELETE may persist before raising an alarm (design 4.1 / 6.1: 30 min).
+pub(crate) const DELETE_REFUSED_ALARM_SECS: i64 = 30 * 60;
+
+/// Gather window for `PodStop::AfterGather` halts (design 5.5, owner Q3: 10 min).
+pub(crate) const HALT_GATHER_WINDOW_SECS: i64 = 10 * 60;
+
+/// Minimum free VRAM percentage required by pre-lease and post-release probes (design 4.1: within 5% of total).
+pub(crate) const MIN_FREE_VRAM_PCT: f64 = 95.0;
+
+/// Capacity backoff base, multiplier, and cap (design 6.3: 20 s x 1.5 to 5 min).
+pub(crate) const BACKOFF_BASE_SECS: f64 = 20.0;
+pub(crate) const BACKOFF_MAX_SECS: f64 = 300.0;
+
+/// Compute the initial `BOOTING` pod-side deadline: `created + boot_deadline + 5 min`, capped at `max_age_at`
+/// (design 4.5).
+pub(crate) fn boot_pod_deadline(created_at: i64, boot_deadline_secs: i64, max_age_at: i64) -> i64 {
+    let clamped_boot = boot_deadline_secs.clamp(MIN_BOOT_DEADLINE_SECS, MAX_BOOT_DEADLINE_SECS);
+    (created_at + clamped_boot + STATE_DEADLINE_MARGIN_SECS).min(max_age_at)
+}
+
+/// Compute the `IDLE` pod-side deadline: `now + idle_ttl + 5 min`, capped at `max_age_at` (design 4.5).
+pub(crate) fn idle_pod_deadline(now: i64, idle_ttl_secs: i64, max_age_at: i64) -> i64 {
+    (now + idle_ttl_secs + STATE_DEADLINE_MARGIN_SECS).min(max_age_at)
+}
+
+/// Compute the `LEASED` pod-side deadline (design 4.5, SC-014):
+/// - `exec` / `bench`: `grant + job_budget + 15 min`, capped at `max_age_at`
+/// - `hold`: `grant + hold_duration + 5 min`, capped at `max_age_at`
+pub(crate) fn lease_pod_deadline(
+    granted_at: i64,
+    kind: JobKind,
+    budget_s: i64,
+    max_age_at: i64,
+) -> i64 {
+    let margin = match kind {
+        JobKind::Hold => HOLD_DEADLINE_MARGIN_SECS,
+        JobKind::Exec | JobKind::Bench => LEASE_DEADLINE_MARGIN_SECS,
+    };
+    (granted_at + budget_s + margin).min(max_age_at)
+}
+
+/// Compute the initial DB lease expiry timestamp (design 4.3 — separate from the pod deadline!):
+/// - `exec` / `bench`: `granted_at + 10 min` (renewed every 60 s by heartbeat)
+/// - `hold`: `granted_at + hold_duration` (exact human-requested hold time, never reclaimed early)
+pub(crate) fn initial_lease_expiry(granted_at: i64, kind: JobKind, budget_s: i64) -> i64 {
+    match kind {
+        JobKind::Hold => granted_at + budget_s,
+        JobKind::Exec | JobKind::Bench => granted_at + LEASE_EXPIRY_WINDOW_SECS,
+    }
+}
+
+/// Compute the next capacity backoff delay (seconds) for retry `pass` (0-indexed) with deterministic jitter
+/// fraction `jitter_unit` in `[0.0, 1.0)` (up to +10% jitter, design 6.3).
+pub(crate) fn capacity_backoff_secs(pass: u32, jitter_unit: f64) -> i64 {
+    let exp = 1.5_f64.powi(pass.min(16) as i32);
+    let base = (BACKOFF_BASE_SECS * exp).min(BACKOFF_MAX_SECS);
+    let jitter = base * 0.10 * jitter_unit.clamp(0.0, 1.0);
+    (base + jitter).round() as i64
+}
+
+/// Scheduler policy knobs (design 5).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SchedulerPolicy {
+    pub(crate) gather_window_secs: i64,
+    pub(crate) list_fail_block_secs: i64,
+    pub(crate) delete_refused_alarm_secs: i64,
+}
+
+impl Default for SchedulerPolicy {
+    fn default() -> Self {
+        Self {
+            gather_window_secs: HALT_GATHER_WINDOW_SECS,
+            list_fail_block_secs: LIST_FAIL_BLOCK_SECS,
+            delete_refused_alarm_secs: DELETE_REFUSED_ALARM_SECS,
+        }
+    }
+}
+
+/// Observed state of one pod from `GET /v2/pods` in the Observe phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ObservedPod {
+    pub(crate) status: PodStatus,
+}
+
+/// Complete immutable snapshot fed into [`decide`] (design 5 step 2).
+#[derive(Debug, Clone)]
+pub(crate) struct WorldSnapshot {
+    pub(crate) halts: Vec<Halt>,
+    pub(crate) open_intents: Vec<OpenIntent>,
+    pub(crate) classes: HashMap<String, GpuClassConfig>,
+    pub(crate) pods: Vec<PoolPod>,
+    pub(crate) leases: Vec<Lease>,
+    pub(crate) jobs: Vec<PoolJob>,
+    pub(crate) operations: Vec<PoolOperation>,
+    pub(crate) backoffs: HashMap<(String, String), BackoffRow>,
+    /// Successful pod list observation keyed by pod id (`None` when the list failed this tick).
+    pub(crate) observed_pods: Option<HashMap<String, ObservedPod>>,
+    /// Timestamp when consecutive list failures started (`None` if latest list succeeded).
+    pub(crate) list_failing_since: Option<Timestamp>,
+    /// Whether this tick's scheduler leader is alive and not in `Unknown` state.
+    pub(crate) is_leader: bool,
+}
+
+/// Concrete actions produced by [`decide`] and executed by the Act phase (design 5 step 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Action {
+    /// Emit an operational alarm log (e.g., list failing >= 30 min, delete refused >= 30 min, unknown PodStatus).
+    Alarm { message: String },
+    /// Cancel a queued job whose `--give-up-after-min` deadline has expired.
+    CancelJobGiveUp { job_id: String, reason: String },
+    /// A pod is no longer listed past `LISTING_GRACE_SECS` (or reported `TERMINATED`): mark gone and requeue any
+    /// leased job (without sending a redundant DELETE).
+    MarkPodGone { pod_id: String, reason: String },
+    /// Transition pod to `TERMINATING` (revoking any lease and requeueing its job) and send `DELETE /v2/pods/{id}`.
+    TerminatePod { pod_id: String, reason: String },
+    /// Retry `DELETE /v2/pods/{id}` on a pod already in `TERMINATING`.
+    RetryDeletePod { pod_id: String },
+    /// `GET /v2/pods/{id}` on a `BOOTING` pod observed `RUNNING` that has no SSH endpoint yet.
+    FetchBootingEndpoint { pod_id: String },
+    /// Probe a `BOOTING` pod whose SSH endpoint is known (`Ping`, `ProbeGpu`, `ProbeHealth`, `ProbeHardware`,
+    /// `MeasureUplink`), write `IDLE` deadline, and transition `BOOTING -> IDLE`.
+    ProbeBootingPod {
+        pod_id: String,
+        idle_deadline_at: i64,
+    },
+    /// Renew DB heartbeat (`heartbeat_at`, `expires_at = now + 10 min`) on an active scheduler-owned lease.
+    HeartbeatLease {
+        pod_id: String,
+        token: i64,
+        new_expires_at: i64,
+    },
+    /// Release a `hold` lease that reached its `--for` expiry or received `release`, re-probe pod, and return to `IDLE`.
+    ReleaseHold {
+        pod_id: String,
+        job_id: String,
+        token: i64,
+        idle_deadline_at: i64,
+        reason: String,
+    },
+    /// Release a leased `exec`/`bench` job that has already transitioned to a terminal state (e.g. `Cancelled`),
+    /// stopping any remote tmux session, cancelling in-flight uploads, ending the lease, and returning the pod
+    /// to `IDLE`.
+    ReleaseCancelledExec {
+        pod_id: String,
+        job_id: String,
+        token: i64,
+        idle_deadline_at: i64,
+        reason: String,
+    },
+    /// Advance a leased `exec` job (`SETUP` uploads / `RUNNING` tmux session polling / completion & return to `IDLE`).
+    AdvanceExecJob {
+        pod_id: String,
+        job_id: String,
+        token: i64,
+    },
+    /// Reconcile an `IDLE` pod whose stored deadline exceeds `idle_pod_deadline` (for example after a crash
+    /// between `admit_pool_deadline` and `grant_lease`), pulling `/run/poot/deadline` and `ledger.expires_at`
+    /// back down to satisfy SC-014.
+    ReconcileIdleDeadline {
+        pod_id: String,
+        idle_deadline_at: i64,
+    },
+    /// Probe an `IDLE` pod, admit spend, write the lease pod deadline, and grant a fenced lease to `job_id`.
+    GrantLease {
+        pod_id: String,
+        job_id: String,
+        pod_deadline_at: i64,
+        lease_expires_at: i64,
+    },
+    /// Provision one new pod for `class_id` (pool of one: only when class has queued job, no live pod, no open
+    /// intent, no halt, and backoff expired).
+    CreatePod { class_id: String, job_id: String },
+}
+
+/// Score a queued job for serial assignment on an `IDLE` pod (design 5.1, owner Q6):
+/// - `bench` jobs strictly preempt `exec` / `hold` jobs (owner Q6: exec takes the pod only when no bench job is queued).
+/// - Within the same priority tier, longer remaining work goes first, breaking ties by oldest submission.
+fn job_priority_key(job: &PoolJob) -> (u8, std::cmp::Reverse<i64>, i64, &str) {
+    let tier = match job.kind {
+        JobKind::Bench => 0,
+        JobKind::Hold => 1,
+        JobKind::Exec => 2,
+    };
+    (
+        tier,
+        std::cmp::Reverse(job.est_s),
+        job.created_at,
+        job.id.as_str(),
+    )
+}
+
+/// Pure reconciliation decision function (design 5 step 2).
+pub(crate) fn decide(
+    world: &WorldSnapshot,
+    policy: &SchedulerPolicy,
+    now: Timestamp,
+) -> Vec<Action> {
+    let now_s = now.as_secs();
+    let mut actions = Vec::new();
+    let mut handled_pods: HashSet<&str> = HashSet::new();
+
+    // 1. Alarms for prolonged list outage (design 6.1).
+    let list_blocked = world
+        .list_failing_since
+        .is_some_and(|since| now_s - since.as_secs() >= policy.list_fail_block_secs);
+    if list_blocked {
+        actions.push(Action::Alarm {
+            message: format!(
+                "RunPod pod list has failed for {}s (>= {}s); blocking new creates",
+                now_s - world.list_failing_since.unwrap().as_secs(),
+                policy.list_fail_block_secs
+            ),
+        });
+    }
+
+    // 2. Halt state analysis.
+    let halted = !world.halts.is_empty();
+    let stop_at_once = world
+        .halts
+        .iter()
+        .any(|h| h.kind.pod_stop() == PodStop::AtOnce);
+    let stop_after_gather_due = world.halts.iter().any(|h| {
+        h.kind.pod_stop() == PodStop::AfterGather && now_s >= h.at + policy.gather_window_secs
+    });
+
+    // 3. Give-up deadline on queued jobs (`--give-up-after-min`, design 6.3).
+    let mut expired_job_ids: HashSet<&str> = HashSet::new();
+    for job in &world.jobs {
+        if job.state == JobState::Queued
+            && let Some(give_up_at) = job.give_up_at
+            && now_s >= give_up_at
+        {
+            expired_job_ids.insert(job.id.as_str());
+            actions.push(Action::CancelJobGiveUp {
+                job_id: job.id.clone(),
+                reason: "capacity wait exceeded --give-up-after-min".to_string(),
+            });
+        }
+    }
+
+    // Helper: queued jobs per class (excluding those just cancelled for give-up).
+    let mut queued_by_class: HashMap<&str, Vec<&PoolJob>> = HashMap::new();
+    for job in &world.jobs {
+        if job.state == JobState::Queued && !expired_job_ids.contains(job.id.as_str()) {
+            queued_by_class
+                .entry(job.class_id.as_str())
+                .or_default()
+                .push(job);
+        }
+    }
+    for list in queued_by_class.values_mut() {
+        list.sort_by_key(|j| job_priority_key(j));
+    }
+
+    // Helper: active lease by pod id.
+    let lease_by_pod: HashMap<&str, &Lease> = world
+        .leases
+        .iter()
+        .filter(|l| l.state.is_live())
+        .map(|l| (l.pod_id.as_str(), l))
+        .collect();
+    let job_by_id: HashMap<&str, &PoolJob> =
+        world.jobs.iter().map(|j| (j.id.as_str(), j)).collect();
+
+    // 4. Reconcile existing pool pods against observed status, deadlines, halts, and idle TTL.
+    for pod in &world.pods {
+        let class_cfg = world.classes.get(&pod.class_id);
+        let idle_ttl_secs = class_cfg.map_or(DEFAULT_IDLE_TTL_SECS, |c| c.idle_ttl_secs);
+
+        // Already TERMINATING -> retry DELETE each tick (and alarm after 30 min).
+        if pod.state == PoolPodState::Terminating {
+            if let Some(since) = pod.terminate_since
+                && now_s - since >= policy.delete_refused_alarm_secs
+            {
+                actions.push(Action::Alarm {
+                    message: format!(
+                        "pod {} has stayed TERMINATING for {}s (delete refused)",
+                        pod.id,
+                        now_s - since
+                    ),
+                });
+            }
+            actions.push(Action::RetryDeletePod {
+                pod_id: pod.id.clone(),
+            });
+            handled_pods.insert(pod.id.as_str());
+            continue;
+        }
+
+        // Hard stop from halt (`AtOnce`, or `AfterGather` once gather window expired).
+        if stop_at_once || stop_after_gather_due {
+            actions.push(Action::TerminatePod {
+                pod_id: pod.id.clone(),
+                reason: if stop_at_once {
+                    "halt --now".to_string()
+                } else {
+                    "halt gather window elapsed".to_string()
+                },
+            });
+            handled_pods.insert(pod.id.as_str());
+            continue;
+        }
+
+        // Maximum pod age hard cap (design 4.5 / 5.6).
+        if now_s >= pod.max_age_at {
+            actions.push(Action::TerminatePod {
+                pod_id: pod.id.clone(),
+                reason: "maximum pod age reached".to_string(),
+            });
+            handled_pods.insert(pod.id.as_str());
+            continue;
+        }
+
+        // Check observed RunPod status when list succeeded (design 6.2).
+        let mut unknown_status = false;
+        if let Some(observed_map) = &world.observed_pods {
+            match observed_map.get(&pod.id) {
+                None => {
+                    // Not listed: gone only past LISTING_GRACE_SECS.
+                    if now_s - pod.created_at > LISTING_GRACE_SECS {
+                        actions.push(Action::MarkPodGone {
+                            pod_id: pod.id.clone(),
+                            reason: "pod no longer listed by RunPod".to_string(),
+                        });
+                        handled_pods.insert(pod.id.as_str());
+                        continue;
+                    }
+                }
+                Some(obs) => match obs.status {
+                    PodStatus::Terminated => {
+                        actions.push(Action::MarkPodGone {
+                            pod_id: pod.id.clone(),
+                            reason: "RunPod reported pod TERMINATED".to_string(),
+                        });
+                        handled_pods.insert(pod.id.as_str());
+                        continue;
+                    }
+                    PodStatus::Exited => {
+                        // Design 4.1 & 6.2: EXITED goes straight to TERMINATING (stopped pod bills disk).
+                        actions.push(Action::TerminatePod {
+                            pod_id: pod.id.clone(),
+                            reason: if pod.state == PoolPodState::Booting {
+                                "BootFault: pod EXITED during boot".to_string()
+                            } else {
+                                "PodLost: pod EXITED".to_string()
+                            },
+                        });
+                        handled_pods.insert(pod.id.as_str());
+                        continue;
+                    }
+                    PodStatus::Error => {
+                        actions.push(Action::TerminatePod {
+                            pod_id: pod.id.clone(),
+                            reason: if pod.state == PoolPodState::Booting {
+                                "BootFault: pod ERROR during boot".to_string()
+                            } else {
+                                "HostFault: pod ERROR".to_string()
+                            },
+                        });
+                        handled_pods.insert(pod.id.as_str());
+                        continue;
+                    }
+                    PodStatus::Provisioning | PodStatus::Starting
+                        if matches!(pod.state, PoolPodState::Idle | PoolPodState::Leased) =>
+                    {
+                        actions.push(Action::TerminatePod {
+                            pod_id: pod.id.clone(),
+                            reason: format!(
+                                "PodLost: pod restarted into {} while {:?}",
+                                obs.status, pod.state
+                            ),
+                        });
+                        handled_pods.insert(pod.id.as_str());
+                        continue;
+                    }
+                    PodStatus::Unknown => {
+                        unknown_status = true;
+                        actions.push(Action::Alarm {
+                            message: format!(
+                                "pod {} reports unknown RunPod status; refusing new leases",
+                                pod.id
+                            ),
+                        });
+                    }
+                    PodStatus::Provisioning | PodStatus::Starting | PodStatus::Running => {}
+                },
+            }
+        }
+
+        // State-specific transitions.
+        match pod.state {
+            PoolPodState::Booting => {
+                if now_s >= pod.boot_deadline_at {
+                    actions.push(Action::TerminatePod {
+                        pod_id: pod.id.clone(),
+                        reason: "BootFault: boot deadline exceeded".to_string(),
+                    });
+                    handled_pods.insert(pod.id.as_str());
+                    continue;
+                }
+                if pod.ssh_fail_count >= MAX_BOOT_SSH_FAILS {
+                    actions.push(Action::TerminatePod {
+                        pod_id: pod.id.clone(),
+                        reason: format!(
+                            "BootFault: SSH did not answer after {} probes",
+                            pod.ssh_fail_count
+                        ),
+                    });
+                    handled_pods.insert(pod.id.as_str());
+                    continue;
+                }
+                let is_running = world
+                    .observed_pods
+                    .as_ref()
+                    .and_then(|m| m.get(&pod.id))
+                    .is_some_and(|o| o.status == PodStatus::Running);
+                if pod.ssh_host.is_some() && pod.ssh_port.is_some() {
+                    let idle_dl = idle_pod_deadline(now_s, idle_ttl_secs, pod.max_age_at);
+                    actions.push(Action::ProbeBootingPod {
+                        pod_id: pod.id.clone(),
+                        idle_deadline_at: idle_dl,
+                    });
+                } else if is_running {
+                    actions.push(Action::FetchBootingEndpoint {
+                        pod_id: pod.id.clone(),
+                    });
+                }
+            }
+            PoolPodState::Idle => {
+                let class_has_queued = queued_by_class
+                    .get(pod.class_id.as_str())
+                    .is_some_and(|q| !q.is_empty());
+                let image_stale = class_cfg.is_some_and(|c| c.image != pod.image);
+                let idle_expired = !class_has_queued
+                    && pod
+                        .idle_since
+                        .is_some_and(|since| now_s - since >= idle_ttl_secs);
+                let deadline_passed = now_s >= pod.deadline_at;
+
+                let max_idle_dl = idle_pod_deadline(now_s, idle_ttl_secs, pod.max_age_at);
+                if halted {
+                    actions.push(Action::TerminatePod {
+                        pod_id: pod.id.clone(),
+                        reason: "halt latched: deleting idle pod".to_string(),
+                    });
+                    handled_pods.insert(pod.id.as_str());
+                } else if image_stale {
+                    actions.push(Action::TerminatePod {
+                        pod_id: pod.id.clone(),
+                        reason: "class image digest changed".to_string(),
+                    });
+                    handled_pods.insert(pod.id.as_str());
+                } else if idle_expired {
+                    actions.push(Action::TerminatePod {
+                        pod_id: pod.id.clone(),
+                        reason: format!("idle TTL ({idle_ttl_secs}s) expired with no queued jobs"),
+                    });
+                    handled_pods.insert(pod.id.as_str());
+                } else if deadline_passed {
+                    actions.push(Action::TerminatePod {
+                        pod_id: pod.id.clone(),
+                        reason: "idle pod deadline reached".to_string(),
+                    });
+                    handled_pods.insert(pod.id.as_str());
+                } else if pod.deadline_at > max_idle_dl {
+                    actions.push(Action::ReconcileIdleDeadline {
+                        pod_id: pod.id.clone(),
+                        idle_deadline_at: max_idle_dl,
+                    });
+                    handled_pods.insert(pod.id.as_str());
+                } else if !unknown_status
+                    && let Some(queue) = queued_by_class.get(pod.class_id.as_str())
+                    && !queue.is_empty()
+                {
+                    let fitting = queue.iter().copied().find(|job| {
+                        job.max_price_per_hour.is_none_or(|cap| {
+                            pod.cost_per_hr.is_none_or(|price| price <= cap + 1e-9)
+                        })
+                    });
+                    if let Some(job) = fitting {
+                        let pod_dl =
+                            lease_pod_deadline(now_s, job.kind, job.budget_s, pod.max_age_at);
+                        let lease_exp = initial_lease_expiry(now_s, job.kind, job.budget_s);
+                        actions.push(Action::GrantLease {
+                            pod_id: pod.id.clone(),
+                            job_id: job.id.clone(),
+                            pod_deadline_at: pod_dl,
+                            lease_expires_at: lease_exp,
+                        });
+                        handled_pods.insert(pod.id.as_str());
+                    } else {
+                        actions.push(Action::TerminatePod {
+                            pod_id: pod.id.clone(),
+                            reason: "idle pod hourly price exceeds queued job max_price_per_hour"
+                                .to_string(),
+                        });
+                        handled_pods.insert(pod.id.as_str());
+                    }
+                }
+            }
+            PoolPodState::Leased => {
+                let Some(lease) = lease_by_pod.get(pod.id.as_str()) else {
+                    // Leased pod with no live lease -> terminate or re-probe back to idle.
+                    actions.push(Action::TerminatePod {
+                        pod_id: pod.id.clone(),
+                        reason: "leased pod has no active lease row".to_string(),
+                    });
+                    handled_pods.insert(pod.id.as_str());
+                    continue;
+                };
+                match lease.kind {
+                    JobKind::Hold => {
+                        let release_requested = job_by_id
+                            .get(lease.job_id.as_str())
+                            .and_then(|j| j.hold_payload().ok())
+                            .is_some_and(|p| p.release_requested);
+                        if release_requested || now_s >= lease.expires_at {
+                            let idle_dl = idle_pod_deadline(now_s, idle_ttl_secs, pod.max_age_at);
+                            actions.push(Action::ReleaseHold {
+                                pod_id: pod.id.clone(),
+                                job_id: lease.job_id.clone(),
+                                token: lease.token,
+                                idle_deadline_at: idle_dl,
+                                reason: if release_requested {
+                                    "released by user".to_string()
+                                } else {
+                                    "hold duration expired".to_string()
+                                },
+                            });
+                        }
+                    }
+                    JobKind::Exec | JobKind::Bench => {
+                        let job_live = job_by_id
+                            .get(lease.job_id.as_str())
+                            .is_some_and(|j| !j.state.is_terminal());
+                        if !job_live {
+                            let idle_dl = idle_pod_deadline(now_s, idle_ttl_secs, pod.max_age_at);
+                            actions.push(Action::ReleaseCancelledExec {
+                                pod_id: pod.id.clone(),
+                                job_id: lease.job_id.clone(),
+                                token: lease.token,
+                                idle_deadline_at: idle_dl,
+                                reason: "exec job cancelled or terminal".to_string(),
+                            });
+                        } else {
+                            // Renew heartbeat every 60 s (does NOT move pod deadline).
+                            if now_s - lease.heartbeat_at >= LEASE_HEARTBEAT_INTERVAL_SECS {
+                                actions.push(Action::HeartbeatLease {
+                                    pod_id: pod.id.clone(),
+                                    token: lease.token,
+                                    new_expires_at: now_s + LEASE_EXPIRY_WINDOW_SECS,
+                                });
+                            }
+                            actions.push(Action::AdvanceExecJob {
+                                pod_id: pod.id.clone(),
+                                job_id: lease.job_id.clone(),
+                                token: lease.token,
+                            });
+                        }
+                    }
+                }
+            }
+            PoolPodState::Terminating | PoolPodState::Terminated => {}
+        }
+    }
+
+    // 4b. Reconcile orphaned active leases whose pod is missing from `world.pods` or already `Terminated`
+    //     (for instance after an external delete or crash before lease cleanup).
+    let live_pod_ids: HashSet<&str> = world
+        .pods
+        .iter()
+        .filter(|p| p.state != PoolPodState::Terminated)
+        .map(|p| p.id.as_str())
+        .collect();
+    let mut orphaned_pods: HashSet<&str> = HashSet::new();
+    for lease in &world.leases {
+        if lease.state.is_live()
+            && !live_pod_ids.contains(lease.pod_id.as_str())
+            && orphaned_pods.insert(lease.pod_id.as_str())
+        {
+            actions.push(Action::MarkPodGone {
+                pod_id: lease.pod_id.clone(),
+                reason: "pod missing or terminated while lease active".to_string(),
+            });
+        }
+    }
+
+    // 5. Pool of one creation (design 5.2): for each class with a queued job, no live pod, no open intent,
+    //    no halt, list not blocked, and backoff expired, create one pod.
+    if !halted && !list_blocked && world.is_leader {
+        let mut class_ids: Vec<&str> = queued_by_class.keys().copied().collect();
+        class_ids.sort_unstable();
+        for class_id in class_ids {
+            let Some(queue) = queued_by_class.get(class_id) else {
+                continue;
+            };
+            let Some(top_job) = queue.first() else {
+                continue;
+            };
+            let has_live_pod = world
+                .pods
+                .iter()
+                .any(|p| p.class_id == class_id && p.state != PoolPodState::Terminated);
+            if has_live_pod {
+                continue;
+            }
+            let has_open_intent = world.open_intents.iter().any(|i| i.class == class_id);
+            if has_open_intent {
+                continue;
+            }
+            let Some(class_cfg) = world.classes.get(class_id) else {
+                continue;
+            };
+            let any_cloud_ready = class_cfg.clouds.iter().any(|cloud| {
+                world
+                    .backoffs
+                    .get(&(class_id.to_string(), cloud.clone()))
+                    .is_none_or(|b| now_s >= b.next_try_at)
+            });
+            if !any_cloud_ready {
+                continue;
+            }
+            actions.push(Action::CreatePod {
+                class_id: class_id.to_string(),
+                job_id: top_job.id.clone(),
+            });
+        }
+    }
+
+    // Silence unused-variable warning on `handled_pods` (kept for clarity as phases extend in Stage 3).
+    let _ = handled_pods;
+    let _ = &world.operations;
+
+    actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::HaltKind;
+
+    fn sample_class() -> GpuClassConfig {
+        GpuClassConfig {
+            id: "rtx3090".to_string(),
+            gpu_types: vec!["NVIDIA GeForce RTX 3090".to_string()],
+            clouds: vec!["SECURE".to_string(), "COMMUNITY".to_string()],
+            image: "ghcr.io/kikijiki/poot-bench@sha256:abc".to_string(),
+            container_disk_gb: 60,
+            gpu_count: 1,
+            min_cuda: Some("12.8".to_string()),
+            max_price_per_hour: Some(0.50),
+            idle_ttl_secs: DEFAULT_IDLE_TTL_SECS,
+            boot_deadline_secs: 1200,
+            max_age_secs: DEFAULT_MAX_AGE_SECS,
+            data_centers: vec![],
+            env: HashMap::new(),
+            min_uplink_mbps: 1.0,
+        }
+    }
+
+    fn sample_job(id: &str, kind: JobKind, created_at: i64, budget_s: i64) -> PoolJob {
+        PoolJob {
+            id: id.to_string(),
+            plan_id: id.to_string(),
+            kind,
+            class_id: "rtx3090".to_string(),
+            state: JobState::Queued,
+            budget_usd: 5.0,
+            max_burn_usd_per_hour: 2.0,
+            max_price_per_hour: None,
+            est_s: budget_s / 2,
+            budget_s,
+            give_up_at: None,
+            payload_json: "{}".to_string(),
+            pod_id: None,
+            lease_token: None,
+            exit_code: None,
+            reason: None,
+            created_at,
+            updated_at: created_at,
+            started_at: None,
+            ended_at: None,
+        }
+    }
+
+    fn sample_pod(state: PoolPodState, created_at: i64) -> PoolPod {
+        PoolPod {
+            id: "pod-1".to_string(),
+            intent_id: Some(1),
+            class_id: "rtx3090".to_string(),
+            gpu_type: "NVIDIA GeForce RTX 3090".to_string(),
+            cloud: "COMMUNITY".to_string(),
+            data_center: Some("EU-RO-1".to_string()),
+            cost_per_hr: Some(0.22),
+            image: "ghcr.io/kikijiki/poot-bench@sha256:abc".to_string(),
+            state,
+            ssh_host: Some("1.2.3.4".to_string()),
+            ssh_port: Some(22000),
+            created_at,
+            deadline_at: if state == PoolPodState::Idle {
+                created_at + 60 + DEFAULT_IDLE_TTL_SECS + STATE_DEADLINE_MARGIN_SECS
+            } else {
+                created_at + 1500
+            },
+            max_age_at: created_at + DEFAULT_MAX_AGE_SECS,
+            idle_since: (state == PoolPodState::Idle).then_some(created_at + 60),
+            boot_deadline_at: created_at + 1200,
+            terminate_since: None,
+            runner_sha: None,
+            hardware: None,
+            host_key: None,
+            uplink_mbps: Some(10.0),
+            probed: state != PoolPodState::Booting,
+            ssh_fail_count: 0,
+            terminated_reason: None,
+        }
+    }
+
+    /// Per-state deadline invariants (design 4.5, SC-014):
+    /// - leased exec pod deadline >= grant + budget_s (and == grant + budget_s + 15m up to max_age)
+    /// - leased hold pod deadline == grant + duration + 5m up to max_age
+    /// - idle pod deadline <= now + idle_ttl + 5m
+    /// - lease expiry is a separate 10-min clock for exec, exact duration for hold.
+    #[test]
+    fn per_state_deadlines_and_lease_expiry_are_separate_clocks() {
+        let t0 = 1_800_000_000;
+        let max_age = t0 + DEFAULT_MAX_AGE_SECS;
+
+        // 2-hour exec job: pod deadline = grant + 2h + 15m, lease expiry = grant + 10m.
+        let exec_dl = lease_pod_deadline(t0, JobKind::Exec, 7200, max_age);
+        let exec_exp = initial_lease_expiry(t0, JobKind::Exec, 7200);
+        assert_eq!(exec_dl, t0 + 7200 + LEASE_DEADLINE_MARGIN_SECS);
+        assert_eq!(exec_exp, t0 + LEASE_EXPIRY_WINDOW_SECS);
+        assert!(
+            exec_dl > exec_exp,
+            "pod deadline must outlive lease expiry for a 2h job"
+        );
+
+        // 2-hour hold: pod deadline = grant + 2h + 5m, lease expiry = grant + 2h.
+        let hold_dl = lease_pod_deadline(t0, JobKind::Hold, 7200, max_age);
+        let hold_exp = initial_lease_expiry(t0, JobKind::Hold, 7200);
+        assert_eq!(hold_dl, t0 + 7200 + HOLD_DEADLINE_MARGIN_SECS);
+        assert_eq!(hold_exp, t0 + 7200);
+
+        // Idle pod: now + 15m + 5m.
+        let idle_dl = idle_pod_deadline(t0, DEFAULT_IDLE_TTL_SECS, max_age);
+        assert_eq!(
+            idle_dl,
+            t0 + DEFAULT_IDLE_TTL_SECS + STATE_DEADLINE_MARGIN_SECS
+        );
+
+        // Never exceeds max_age_at.
+        let near_cap = max_age - 300;
+        assert_eq!(
+            lease_pod_deadline(near_cap, JobKind::Exec, 7200, max_age),
+            max_age
+        );
+        assert_eq!(
+            idle_pod_deadline(near_cap, DEFAULT_IDLE_TTL_SECS, max_age),
+            max_age
+        );
+    }
+
+    #[test]
+    fn decide_grants_idle_pod_to_bench_before_exec_and_expires_idle_after_ttl() {
+        let t0 = 1_800_000_000;
+        let mut classes = HashMap::new();
+        classes.insert("rtx3090".to_string(), sample_class());
+
+        let mut world = WorldSnapshot {
+            halts: vec![],
+            open_intents: vec![],
+            classes,
+            pods: vec![sample_pod(PoolPodState::Idle, t0)],
+            leases: vec![],
+            jobs: vec![
+                sample_job("exec-1", JobKind::Exec, t0 + 10, 1800),
+                sample_job("bench-1", JobKind::Bench, t0 + 20, 1800),
+            ],
+            operations: vec![],
+            backoffs: HashMap::new(),
+            observed_pods: Some(HashMap::from([(
+                "pod-1".to_string(),
+                ObservedPod {
+                    status: PodStatus::Running,
+                },
+            )])),
+            list_failing_since: None,
+            is_leader: true,
+        };
+
+        // Bench preempts exec (owner Q6).
+        let actions = decide(
+            &world,
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0 + 100),
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::GrantLease { pod_id, job_id, .. }] if pod_id == "pod-1" && job_id == "bench-1"
+        ));
+
+        // With no queued jobs, pod stays idle before TTL and terminates at TTL.
+        world.jobs.clear();
+        let before_ttl = decide(
+            &world,
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0 + 60 + DEFAULT_IDLE_TTL_SECS - 1),
+        );
+        assert!(
+            before_ttl.is_empty(),
+            "must not expire before idle TTL: {before_ttl:?}"
+        );
+
+        let at_ttl = decide(
+            &world,
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0 + 60 + DEFAULT_IDLE_TTL_SECS),
+        );
+        assert!(matches!(
+            at_ttl.as_slice(),
+            [Action::TerminatePod { pod_id, reason }] if pod_id == "pod-1" && reason.contains("idle TTL")
+        ));
+
+        // EXITED pod goes straight to TERMINATING even while within TTL.
+        world.observed_pods.as_mut().unwrap().insert(
+            "pod-1".to_string(),
+            ObservedPod {
+                status: PodStatus::Exited,
+            },
+        );
+        let exited = decide(
+            &world,
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0 + 100),
+        );
+        assert!(matches!(
+            exited.as_slice(),
+            [Action::TerminatePod { pod_id, reason }] if pod_id == "pod-1" && reason.contains("EXITED")
+        ));
+
+        // Halt blocks new creates.
+        world.pods.clear();
+        world
+            .jobs
+            .push(sample_job("exec-2", JobKind::Exec, t0 + 100, 600));
+        world.halts.push(Halt {
+            kind: HaltKind::LeaderUnknown,
+            pod_id: None,
+            reason: "unknown leader".to_string(),
+            at: t0 + 50,
+        });
+        let halted = decide(
+            &world,
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0 + 120),
+        );
+        assert!(halted.is_empty(), "halt must block creates: {halted:?}");
+    }
+}

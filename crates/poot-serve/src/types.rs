@@ -568,6 +568,8 @@ pub(crate) mod terminal_delivery_probe {
         pub(crate) cancelled: u64,
         pub(crate) errored: u64,
         pub(crate) queue_depth: u64,
+        pub(crate) batch_size: u64,
+        pub(crate) kv_used_blocks: u64,
     }
 
     thread_local! {
@@ -581,6 +583,8 @@ pub(crate) mod terminal_delivery_probe {
             cancelled: metrics.requests_cancelled.load(Ordering::Relaxed),
             errored: metrics.requests_errored.load(Ordering::Relaxed),
             queue_depth: metrics.queue_depth(),
+            batch_size: metrics.batch_size.load(Ordering::Relaxed),
+            kv_used_blocks: metrics.cache.kv_used_blocks.load(Ordering::Relaxed),
         }
     }
 

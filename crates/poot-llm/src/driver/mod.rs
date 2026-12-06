@@ -912,9 +912,9 @@ impl<S: State> Driver<S> {
         self.runtime.executor.stats()
     }
 
-    /// From now on, call `observer` after every entry the driver compiles and adds, whichever call
-    /// prepares it. One [`Driver::extend`] compiles many entries, so a caller that watches for progress
-    /// hears from each of them and not only from the call's return.
+    /// Call `observer` after each entry the driver adds to the executor, whichever call prepares it,
+    /// replacing any earlier observer. One [`Driver::extend`] prepares many entries, so a caller that
+    /// watches for progress hears after each entry is added and not only when the call returns.
     pub fn observe_prepared_entries(&mut self, observer: impl FnMut() + 'static) {
         self.settings.entry_observer = Some(Box::new(observer));
     }

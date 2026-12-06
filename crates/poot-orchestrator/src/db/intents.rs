@@ -241,7 +241,55 @@ impl Db {
                     )?;
                     Ok(())
                 }
-                ("open", None) => Ok(()),
+                ("open", None) => {
+                    // Pool create (no `runs` row): if `gpu_classes` knows this intent's class, adopt the pod
+                    // directly into the pool in `booting` state in the same transaction that closes the intent
+                    // (invariant 2: never between open intent and `pods` row).
+                    let class_row: Option<(String, String, i64, i64)> = self
+                        .conn
+                        .query_row(
+                            "SELECT i.class, c.image, c.boot_deadline_secs, c.max_age_secs
+                             FROM create_intents i
+                             JOIN gpu_classes c ON c.id = i.class
+                             WHERE i.id = ?1",
+                            params![intent],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        )
+                        .optional()?;
+                    if let Some((class_id, image, boot_deadline_secs, max_age_secs)) = class_row {
+                        let clamped_max_age =
+                            max_age_secs.min(crate::scheduler::decide::DEFAULT_MAX_AGE_SECS);
+                        let clamped_boot = boot_deadline_secs.clamp(
+                            crate::scheduler::decide::MIN_BOOT_DEADLINE_SECS,
+                            crate::scheduler::decide::MAX_BOOT_DEADLINE_SECS,
+                        );
+                        let max_age_at = sent_at + clamped_max_age;
+                        let boot_deadline_at = (sent_at + clamped_boot).min(max_age_at);
+                        let deadline_at = expires_at.min(max_age_at);
+                        self.conn.execute(
+                            "INSERT OR IGNORE INTO pods (
+                                id, gpu_type, cloud, cost_per_hr, image, status, created_at, updated_at,
+                                managed_by, intent_id, class_id, pool_state, deadline_at, max_age_at, boot_deadline_at
+                             )
+                             SELECT ?2, i.gpu, i.cloud, ?3, ?4, 'provisioning', ?5, ?6,
+                                    'pool', ?1, ?7, 'booting', ?8, ?9, ?10
+                             FROM create_intents i WHERE i.id = ?1",
+                            params![
+                                intent,
+                                pod_id,
+                                price_per_hr,
+                                image,
+                                iso_from_secs(sent_at),
+                                iso_from_secs(at),
+                                class_id,
+                                deadline_at,
+                                max_age_at,
+                                boot_deadline_at,
+                            ],
+                        )?;
+                    }
+                    Ok(())
+                }
                 _ => unreachable!("filtered to open or absent above"),
             }
         })

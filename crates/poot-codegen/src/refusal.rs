@@ -1,7 +1,7 @@
 //! Why a verified kernel body cannot be emitted for a target: each refused construct is a variant that
 //! holds what was asked for, so a caller matches the construct instead of searching the message.
 
-use poot_kernel_ir::{AtomicOp, BinOp, MathOp, ProjectionElem, Ty, WmmaDtype, WmmaShape};
+use poot_kernel_ir::{BinOp, MathOp, ProjectionElem, Ty, WmmaDtype, WmmaShape};
 use poot_target::AmdArch;
 
 use crate::CodegenTarget;
@@ -100,16 +100,6 @@ pub enum EmitRefusal {
     SubgroupShuffleType {
         /// The operand's type.
         ty: Ty,
-    },
-    /// An atomic operation the element type has no instruction for.
-    #[error("{}atomic {op:?} on {llty}", if *.workgroup { "workgroup " } else { "" })]
-    Atomic {
-        /// Whether the atomic is on workgroup memory.
-        workgroup: bool,
-        /// The operation.
-        op: AtomicOp,
-        /// The element's LLVM type.
-        llty: String,
     },
     /// Compare-exchange on SPIR-V.
     #[error(

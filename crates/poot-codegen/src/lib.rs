@@ -165,14 +165,11 @@ impl CodegenTarget {
                 // `--spirv-ext` does not accumulate across repeated occurrences (a later flag replaces the
                 // earlier one; seen as workgroup_local_atomic_compiles_to_both_backends failing "requires
                 // SPV_EXT_shader_atomic_float_add"), so all extensions ride one comma-separated flag. They
-                // are inert unless the IR uses them: float atomics (min_max covers emit_rvalue's
-                // AtomicOp::Min/Max lowering to atomicrmw fmin/fmax), and
+                // are inert unless the IR uses them: float atomic add and
                 // SPV_KHR_cooperative_matrix (card 154) for `OpTypeCooperativeMatrixKHR` /
                 // `OpCooperativeMatrix{Load,Store,MulAdd}KHR` in the SPIR-V WMMA path (RADV coopmat
                 // config 13: F16xF16->F32).
-                "--spirv-ext=+SPV_EXT_shader_atomic_float_add,+SPV_EXT_shader_atomic_float_min_max,\
-                 +SPV_KHR_cooperative_matrix"
-                    .into(),
+                "--spirv-ext=+SPV_EXT_shader_atomic_float_add,+SPV_KHR_cooperative_matrix".into(),
             ],
             // Peano (llvm-aie) lowers scalar LLVM IR to the AIE2p core ISA. The IRON harness links the `.o`
             // by C symbol via `external_func(..., link_with=...)`. aie2p Peano is reported -O0-stable-only

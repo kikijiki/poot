@@ -6,7 +6,7 @@ use std::net::Shutdown;
 use super::on_the_loop::Running;
 use super::*;
 use crate::metrics::Metrics;
-use crate::tests::exposition::assert_written_after_one_request;
+use crate::tests::exposition::{assert_exported_set, assert_written_after_one_request, series};
 use crate::types::Served;
 
 /// One request over its own connection through the production `handle`: the whole response.
@@ -67,4 +67,49 @@ fn after_one_served_request_every_exported_series_is_counted_or_a_true_zero() {
     let response = exchange(&served, &metrics, "GET", "/metrics/prometheus", "");
     let (_, exposition) = response.split_once("\r\n\r\n").expect("a body");
     assert_written_after_one_request(exposition);
+}
+
+/// A server with no paged KV pool (an encoder workload, `kv_total_blocks == 0`) still exports the full
+/// Prometheus sample set, including `poot_kv_cache_usage_ratio`, `poot_kv_cache_blocks_used` and
+/// `poot_kv_cache_blocks_total`, reading 0.
+///
+/// Mutation: omit the `poot_kv_cache_*` series in `Metrics::prometheus` when `kv_total_blocks == 0`; the
+/// exact-set assertion fails naming the missing KV series.
+#[test]
+fn a_server_with_no_kv_pool_still_exports_the_kv_series_at_zero() {
+    let model = crate::tests::encoder_routes::encoder_handle(None);
+    let engine = Running::start(Arc::clone(&model), None, None);
+    let response = exchange(
+        &engine.served,
+        &engine.metrics,
+        "POST",
+        "/v1/embeddings",
+        r#"{"input":"a"}"#,
+    );
+    assert!(
+        response.starts_with("HTTP/1.1 200 OK"),
+        "embeddings failed: {response}"
+    );
+    let metrics = engine.stop();
+
+    let (served, _queue) = crate::tests::served_over(model, 1);
+    let prom_response = exchange(&served, &metrics, "GET", "/metrics/prometheus", "");
+    let (_, exposition) = prom_response.split_once("\r\n\r\n").expect("a body");
+    assert_exported_set(exposition);
+    let exported = series(exposition);
+    for name in [
+        "poot_kv_cache_blocks_total",
+        "poot_kv_cache_blocks_used",
+        "poot_kv_cache_usage_ratio",
+        "poot_gpu_kv_cache_bytes",
+    ] {
+        assert_eq!(exported.get(name), Some(&0.0), "{name} in:\n{exposition}");
+    }
+
+    let json_response = exchange(&served, &metrics, "GET", "/metrics", "");
+    let (_, json_body) = json_response.split_once("\r\n\r\n").expect("a body");
+    let json: serde_json::Value = serde_json::from_str(json_body).expect("metrics json");
+    assert_eq!(json["kv_cache_blocks_total"], 0, "{json}");
+    assert_eq!(json["kv_cache_blocks_used"], 0, "{json}");
+    assert_eq!(json["kv_cache_usage"], 0.0, "{json}");
 }

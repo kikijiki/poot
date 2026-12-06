@@ -23,7 +23,8 @@ pub(crate) mod spend;
 pub(crate) use intents::{CreateHold, MISS_SPACING_SECS, RESOLVE_AFTER_SECS, resolve_intents};
 pub(crate) use spend::{
     CandidateDenied, MAX_POD_AGE, SpendGuard, SpendLimits, SpendPolicy, SpendRefusal,
-    TICK_INTERVAL, Ticker, format_halts, verify_reserve_for_payment_clear,
+    TICK_INTERVAL, Ticker, check_account_burn_violation, format_halts,
+    verify_reserve_for_payment_clear,
 };
 
 pub(crate) const BASE: &str = "https://api.runpod.io/v2";
@@ -353,6 +354,8 @@ pub struct CreateSpec<'a> {
     pub network_volume_id: Option<&'a str>,
     /// Data centers to pin the pod to (`dataCenterIds`). Empty means no pin (field omitted).
     pub data_center_ids: &'a [&'a str],
+    /// Minimum host CUDA version (`major.minor`, e.g. `"12.8"`), sent as `gpu.minCudaVersion` (design 4.1).
+    pub min_cuda_version: Option<&'a str>,
 }
 
 /// ONE table of GPU types this orchestrator provisions: (underscore spelling a `--gpu-types` token may use,
@@ -402,10 +405,17 @@ pub(crate) fn gpu_class(gpu_types: &str) -> String {
 /// storage only through `mounts` (no `mounts` means no persistent storage) and rejects unknown fields with a 422.
 /// Separate function so tests can assert the wire shape without a live API.
 pub(crate) fn create_pod_body(spec: &CreateSpec<'_>, name: &str) -> serde_json::Value {
+    let mut gpu = serde_json::json!({
+        "id": normalize_gpu_type_id(spec.gpu_type_id),
+        "count": spec.gpu_count,
+    });
+    if let Some(min_cuda) = spec.min_cuda_version {
+        gpu["minCudaVersion"] = serde_json::json!(min_cuda);
+    }
     let mut body = serde_json::json!({
         "name": name,
         "image": spec.image,
-        "gpu": { "id": normalize_gpu_type_id(spec.gpu_type_id), "count": spec.gpu_count },
+        "gpu": gpu,
         "cloud": spec.cloud_type,
         "disk": spec.container_disk_gb,
         "ports": spec.ports,
@@ -1034,6 +1044,7 @@ mod tests {
             env,
             network_volume_id: None,
             data_center_ids: &[],
+            min_cuda_version: None,
         }
     }
 

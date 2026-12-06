@@ -129,25 +129,13 @@ pub(super) fn log_taken_from(aborted: &[String], pod_id: &str, taker: &str) {
 }
 
 /// Delete a pod through the API. Callers record the pod as gone only after this returns `Ok`.
-pub(super) fn delete_pod_confirmed<P: PodApi + ?Sized>(pods: &P, pod_id: &str) -> Result<()> {
+pub(crate) fn delete_pod_confirmed<P: PodApi + ?Sized>(pods: &P, pod_id: &str) -> Result<()> {
     pods.delete_pod(pod_id).with_context(|| {
         format!(
             "pod {pod_id} was not deleted and may still be billing; retry with `reap` or delete it \
              on the RunPod dashboard"
         )
     })
-}
-
-/// The recorded hourly price when it is above `max`. A pod with no recorded price is never over: the cap is not
-/// enforced on a price nobody knows.
-pub(super) fn over_price_cap(cost_per_hr: Option<f64>, max: Option<f64>) -> Option<f64> {
-    cost_per_hr.filter(|cost| max.is_some_and(|max| *cost > max))
-}
-
-/// Whether the kept-warm pod `pod_id` bills above `max`, by the price its `pods` record kept.
-pub(super) fn warm_pod_over_cap(db: &Db, pod_id: &str, max: Option<f64>) -> Result<bool> {
-    let cost = db.pod_record(pod_id)?.and_then(|pod| pod.cost_per_hr);
-    Ok(over_price_cap(cost, max).is_some())
 }
 
 /// Delete a pod, then mark its `pods` record terminated. If the API refuses the delete the record stays
@@ -206,37 +194,6 @@ pub(crate) fn pod_state<P: PodApi + ?Sized>(
             Some((host, port)) => PodState::Ready(host, port),
             None if within_provision_window => PodState::Booting,
             None => PodState::Gone,
-        },
-    }
-}
-
-/// What one read says of a pod a `run` may take over without having it yet.
-pub(super) enum Offer {
-    /// RunPod publishes its ssh endpoint (host, port).
-    Up(String, u16),
-    /// RunPod answered that the pod is gone: 404, or the pod itself TERMINATED. Only this ends its record.
-    Gone,
-    /// It cannot be taken now, for this reason, and RunPod did not say it is gone: the read failed, the pod is
-    /// stopped or in error, or it publishes no ssh endpoint.
-    NotNow(String),
-}
-
-/// Ask RunPod about a pod on offer. Unlike [`pod_state`], which says whether a run's own pod is lost to it (and
-/// whoever acts on that deletes the pod), this says that a pod is gone only when RunPod does.
-pub(super) fn offered_pod<P: PodApi + ?Sized>(api: &P, pod_id: &str) -> Offer {
-    match api.get_pod(pod_id) {
-        Err(e) if e.downcast_ref::<PodNotFound>().is_some() => Offer::Gone,
-        Err(e) => Offer::NotNow(format!("RunPod could not be asked about it: {e:#}")),
-        Ok(pod) if pod.status == PodStatus::Terminated => Offer::Gone,
-        Ok(pod) if matches!(pod.status, PodStatus::Exited | PodStatus::Error) => {
-            Offer::NotNow(format!("RunPod reports it {}", pod.status))
-        }
-        Ok(pod) => match pod.ssh_endpoint() {
-            Some((host, port)) => Offer::Up(host, port),
-            None => Offer::NotNow(format!(
-                "RunPod reports it {} with no SSH endpoint",
-                pod.status
-            )),
         },
     }
 }

@@ -359,14 +359,12 @@ fn equations_the_npu_cannot_lower_are_refused_with_typed_capabilities() {
         let out = b.cast(x, poot_tensor::DType::BF16).unwrap();
         b.finish(out).unwrap()
     };
-    let scatter_update = {
+    let gpu_only = {
         let b = Builder::for_tests();
-        let base = b.constant("base", f32s(&[4, 2])).unwrap();
-        let src = b.constant("src", f32s(&[2, 2])).unwrap();
-        let slots = b
-            .constant("slots", TensorType::new(vec![2], poot_tensor::DType::I32))
+        let seed = b
+            .constant("seed", TensorType::new(vec![2], poot_tensor::DType::I32))
             .unwrap();
-        let out = b.scatter_update(base, src, slots).unwrap();
+        let out = b.random_uniform(seed, 4).unwrap();
         b.finish(out).unwrap()
     };
     // A dense or matching-batch matmul has a schedule (`aie_contraction.rs`); a non-trivial batch broadcast has none.
@@ -390,12 +388,8 @@ fn equations_the_npu_cannot_lower_are_refused_with_typed_capabilities() {
         Capability::DtypeLowering,
         "{narrowing_cast:?}"
     );
-    let scatter_update = refusal_of(scatter_update, target);
-    assert_eq!(
-        scatter_update.missing,
-        Capability::GpuOnly,
-        "{scatter_update:?}"
-    );
+    let gpu_only = refusal_of(gpu_only, target);
+    assert_eq!(gpu_only.missing, Capability::GpuOnly, "{gpu_only:?}");
     let matmul = refusal_of(matmul, target);
     assert_eq!(matmul.missing, Capability::AieSchedule, "{matmul:?}");
     let collective = refusal_of(collective, target);
@@ -404,7 +398,7 @@ fn equations_the_npu_cannot_lower_are_refused_with_typed_capabilities() {
         Capability::CollectiveInStage,
         "{collective:?}"
     );
-    for refusal in [&narrowing_cast, &scatter_update, &matmul, &collective] {
+    for refusal in [&narrowing_cast, &gpu_only, &matmul, &collective] {
         assert_eq!(
             refusal.target,
             poot_target::TargetId::Aie(poot_target::AieTargetId::Xdna2)

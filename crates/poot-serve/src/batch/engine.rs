@@ -260,8 +260,9 @@ pub(crate) struct DriverEngine {
 }
 
 impl DriverEngine {
-    /// `health` hears from every entry the driver prepares while it serves: one administration call
-    /// compiles many, so the stall timeout bounds each compile and not the call.
+    /// `health` hears from every entry the driver adds while it serves: one administration call
+    /// prepares many, so the stall timeout bounds each entry (plus reading and stacking an adapter
+    /// before the first) and not the whole call.
     pub(crate) fn new(
         mut driver: Driver<Serving>,
         handle: Arc<ModelHandle>,
@@ -872,6 +873,8 @@ impl<E: ServeEngine> Scheduler<'_, E> {
                         // A running request frees its blocks when it ends: wait.
                         break;
                     }
+                    // `open` may have evicted unreferenced cached prefixes before answering `NoRoom`.
+                    self.refresh_gauges();
                     let job = self.waiting.pop_front().expect("peeked above");
                     reject_job(
                         job,
@@ -1026,9 +1029,12 @@ impl<E: ServeEngine> Scheduler<'_, E> {
     /// End `slot` with a failure. Its sequence did not run to an end, so it registers no prefix.
     fn fail_slot(&mut self, slot: Slot<E::Seq>, failure: Failure) -> Result<(), EngineFault> {
         let released = self.engine.release(slot.seq, Release::Preempted);
-        // A refused step ends here with no completed step to publish what it gave back.
+        // A refused step ends here with no completed step to publish what it gave back; a failed
+        // release faults the loop, so no sequence holds a running slot once this event goes out.
         if released.is_ok() {
             self.refresh_gauges();
+        } else {
+            self.metrics.batch_size.store(0, Ordering::Relaxed);
         }
         // The client hears why its request failed even when the release failed too.
         let _ = slot.reply.send(GenEvent::failed(self.metrics, failure));
@@ -1094,7 +1100,9 @@ impl<E: ServeEngine> Scheduler<'_, E> {
         for job in &mut self.waiting {
             job.leave_queue();
         }
-        for slot in self.slots.drain(..) {
+        let slots = std::mem::take(&mut self.slots);
+        self.refresh_gauges();
+        for slot in slots {
             let _ = slot
                 .reply
                 .send(GenEvent::failed(self.metrics, failure.clone()));
@@ -1158,6 +1166,7 @@ pub(crate) fn run_engine_thread<E: ServeEngine>(
             guard.death = Some(Death::Fault(fault.to_string()));
         }
         Err(payload) => {
+            metrics.batch_size.store(0, Ordering::Relaxed);
             let reason = panic_reason(payload.as_ref());
             tracing::error!(reason, "engine thread panicked");
             guard.death = Some(Death::Panicked(reason));

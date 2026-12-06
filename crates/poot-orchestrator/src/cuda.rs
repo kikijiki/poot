@@ -12,6 +12,13 @@ pub(crate) struct CudaVersion {
     patch: u32,
 }
 
+impl CudaVersion {
+    /// Format as `major.minor` for RunPod REST v2 `gpu.minCudaVersion` (`^\d+\.\d+$`).
+    pub(crate) fn major_minor(self) -> String {
+        format!("{}.{}", self.major, self.minor)
+    }
+}
+
 /// A text that is not a CUDA version.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{text:?} is not a CUDA version (major.minor[.patch], e.g. 13.0)")]

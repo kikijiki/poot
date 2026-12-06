@@ -30,12 +30,13 @@ fn movement_storage(dtype: DType) -> Option<LaneStorage> {
     }
 }
 
-/// Plan a data-movement equation for an AIE core (POOT-1174, POOT-1724):
+/// Plan a data-movement equation for an AIE core (POOT-1174, POOT-1724, POOT-1282):
 /// - `Reshape` is a zero-copy alias (`Plan::Alias`).
-/// - `Broadcast`, `Transpose`, `Slice`, `Concat`, `Gather`, and `DynamicUpdateSlice` (static or runtime
-///   `I32` index, including F32-to-BF16 narrowing update) plan through the shared `MovementSpec` request
-///   under the target's serialized one-core schedule (and run/tile cutting when oversized or > 2 inputs).
-/// - Collectives are stage cuts; `ScatterUpdate` remains GPU-only.
+/// - `Broadcast`, `Transpose`, `Slice`, `Concat`, `Gather`, `DynamicUpdateSlice` (static or runtime
+///   `I32` index, including F32-to-BF16 narrowing update), and `ScatterUpdate` (copy-form 3-tile row
+///   scatter, including F32-to-BF16 narrowing) plan through the shared `MovementSpec` request under the
+///   target's serialized one-core schedule (and run/tile cutting when oversized or > 2 inputs).
+/// - Collectives are stage cuts.
 pub(super) fn plan_serialized(
     g: GraphTables<'_>,
     eqn: &Eqn,
@@ -47,9 +48,6 @@ pub(super) fn plan_serialized(
     let site = Site::new(g, eqn, lowering.id(), limits);
     if matches!(eqn.op, OpKind::AllReduce { .. } | OpKind::AllGather { .. }) {
         return Err(site.refuse(Capability::CollectiveInStage));
-    }
-    if matches!(eqn.op, OpKind::ScatterUpdate) {
-        return Err(site.refuse(Capability::GpuOnly));
     }
     if !matches!(odt, DType::F32 | DType::I32 | DType::BF16) {
         return Err(site.refuse(Capability::DtypeLowering));
@@ -115,6 +113,29 @@ pub(super) fn plan_serialized(
                     axis: *axis,
                 },
             );
+            Planned::lowered(site, KernelRequest::Movement(spec), lowering)
+        }
+        OpKind::ScatterUpdate => {
+            if g.aval(ids[2]).dtype != DType::I32 {
+                return Err(site.refuse(Capability::IndexOperand));
+            }
+            let src_shape = shape(ids[1]);
+            let src_dtype = g.aval(ids[1]).dtype;
+            let written = if src_dtype == odt {
+                None
+            } else if odt == DType::BF16 && src_dtype == DType::F32 {
+                Some(poot_kernel_ir::Ty::F32)
+            } else {
+                return Err(site.refuse(Capability::DtypeLowering));
+            };
+            let mut spec = MovementSpec::new(
+                storage,
+                out_shape.to_vec(),
+                MovementOp::ScatterUpdate { src_shape },
+            );
+            if let Some(ty) = written {
+                spec = spec.writing(ty);
+            }
             Planned::lowered(site, KernelRequest::Movement(spec), lowering)
         }
         OpKind::DynamicUpdateSlice { axis } => {

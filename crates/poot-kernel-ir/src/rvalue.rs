@@ -112,6 +112,7 @@ ir_node! {
             table: u8,
         },
         /// Atomic on workgroup-local array `array` at `idx`.
+        // dead-pub: awaits POOT-144: workgroup-local atomic awaits two-level subgroup reduction compaction (spec POOT-134 FR-006)
         WorkgroupLocalAtomic {
             /// The element index.
             idx: Operand,
@@ -135,6 +136,7 @@ ir_node! {
         /// if it holds `expected`, returning the old value (spec 138). Separate from `AtomicOp` because CAS
         /// takes two value operands. Integer-only in codegen (LLVM `cmpxchg` rejects float; Vulkan has no
         /// float `OpAtomicCompareExchange`).
+        // dead-pub: awaits POOT-1070: workgroup compare-exchange awaits cooperative-launch cross-block sync (ADR-0042)
         WorkgroupLocalCompareExchange {
             /// The element index.
             idx: Operand,
@@ -147,6 +149,7 @@ ir_node! {
         },
         /// Compare-and-swap on a global slice element: replace `place` with `desired` if it holds
         /// `expected`, returning the old value (spec 138). Integer-only in codegen (see `WorkgroupLocalCompareExchange`).
+        // dead-pub: awaits POOT-1070: global compare-exchange awaits cooperative-launch cross-block sync (ADR-0042)
         GlobalCompareExchange {
             /// The slice element operated on.
             place: Place,
@@ -174,6 +177,7 @@ ir_node! {
             align_bytes: u32,
         },
         /// Broadcast a scalar operand to every lane of the destination's declared `Ty::Vec` type.
+        // dead-pub: awaits POOT-144: scalar-to-vector broadcast awaits a production vector consumer (spec POOT-134 P1)
         VectorSplat(Operand),
         /// Lane `lane` of a `Ty::Vec` operand, a scalar of its element type (spec 134 FR-002: the lane is a
         /// constant, below the vector's lane count).

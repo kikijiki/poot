@@ -886,11 +886,19 @@ impl Device for XdnaDevice {
         self.counters.snapshot_all()
     }
 
+    /// The lesser of the process's locked-memory ceiling less what this device already holds, and what the
+    /// host can still give (`MemAvailable` within cgroup limits), both read now. An upper bound, not a
+    /// promise of fit, and unknown where either side is ([`crate::vpu_memory::free_bytes`]).
     fn free_memory_bytes(&self) -> Option<u64> {
-        match self.caps.memory_budget_bytes {
-            Queried::Known(budget) => Some(budget.saturating_sub(self.counters.total_live_bytes())),
+        let budget = match self.caps.memory_budget_bytes {
+            Queried::Known(bytes) => Some(bytes),
             Queried::Unknown => None,
-        }
+        };
+        crate::vpu_memory::free_bytes(
+            budget,
+            Some(self.counters.total_live_bytes()),
+            poot_runtime_common::host_memory::available_bytes(),
+        )
     }
 
     fn allocate(

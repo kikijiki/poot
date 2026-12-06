@@ -1,7 +1,7 @@
 use super::{Db, Result, now_iso, params};
 
-/// A pod (worker) record, spec 030. Its lifecycle is independent of any run: provisioned, `idle`,
-/// assigned to a run (`busy`), released to `idle`, eventually `terminated`. A re-run can adopt an idle pod.
+/// A pod (worker) record. Its lifecycle is independent of any run: provisioned, `idle`,
+/// assigned (`busy`), released to `idle`, eventually `terminated`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct Pod {
     pub id: String,
@@ -18,18 +18,7 @@ pub(crate) struct Pod {
     pub updated_at: String,
 }
 
-/// The `idle` pods with a matching image and an SSH endpoint, in the order of `pods` (oldest first from
-/// [`Db::live_pods`]).
-pub(crate) fn idle_pods<'a>(pods: &'a [Pod], image: &str) -> impl Iterator<Item = &'a Pod> {
-    pods.iter().filter(move |p| {
-        p.status == "idle"
-            && p.image == image
-            && p.ssh_host.as_deref().is_some_and(|h| !h.is_empty())
-            && p.ssh_port.is_some()
-    })
-}
-
-// --- pods (spec 030): workers with a lifecycle independent of runs. ---
+// --- pods: workers with a lifecycle independent of runs. ---
 impl Db {
     pub(crate) fn set_pod_status(&self, id: &str, status: &str) -> Result<()> {
         self.conn.execute(
@@ -44,7 +33,11 @@ impl Db {
     /// `reaping` record is left as it is.
     pub(crate) fn fence_pod_reaping(&self, id: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE pods SET status='reaping', current_run=NULL, updated_at=?2
+            "UPDATE pods
+             SET status='reaping',
+                 pool_state = CASE WHEN managed_by = 'pool' THEN 'terminating' ELSE pool_state END,
+                 current_run=NULL,
+                 updated_at=?2
              WHERE id=?1 AND status NOT IN ('terminated', 'reaping')",
             params![id, now_iso()],
         )?;
@@ -52,13 +45,18 @@ impl Db {
     }
 
     /// Runpod confirmed the delete of `id`: the ledger records `delete_confirmed = 1` and stops accruing it, and
-    /// its record, if it has one, is `terminated`.
+    /// its record, if it has one, is `terminated` (revoking any active pool leases so jobs are never stranded).
     pub(crate) fn pod_confirmed_deleted(&self, id: &str, at: i64) -> Result<()> {
         self.spend_confirm_pod_deleted(id, at)?;
         self.conn.execute(
-            "UPDATE pods SET status='terminated', updated_at=?2 WHERE id=?1 AND status != 'terminated'",
+            "UPDATE pods
+             SET status='terminated',
+                 pool_state = CASE WHEN managed_by = 'pool' THEN 'terminated' ELSE pool_state END,
+                 updated_at=?2
+             WHERE id=?1 AND status != 'terminated'",
             params![id, now_iso()],
         )?;
+        let _ = self.revoke_pod_leases_and_requeue(id, "pod confirmed deleted", at)?;
         Ok(())
     }
 
@@ -92,12 +90,17 @@ impl Db {
 
     /// Record a pod RunPod no longer has (a successful list omits it, or a read of it answers that it is gone) as
     /// `terminated`, keeping `updated_at`: the dashboard ends the pod's billing span there, so the time it was found
-    /// gone must not stretch it. False when it was already terminated.
-    pub(crate) fn mark_pod_gone(&self, id: &str) -> Result<bool> {
+    /// gone must not stretch it. Also revokes any active pool leases on that pod so jobs are never stranded.
+    /// False when it was already terminated.
+    pub(crate) fn mark_pod_gone(&self, id: &str, now: i64) -> Result<bool> {
         let n = self.conn.execute(
-            "UPDATE pods SET status='terminated' WHERE id=?1 AND status != 'terminated'",
+            "UPDATE pods
+             SET status='terminated',
+                 pool_state = CASE WHEN managed_by = 'pool' THEN 'terminated' ELSE pool_state END
+             WHERE id=?1 AND status != 'terminated'",
             params![id],
         )?;
+        let _ = self.revoke_pod_leases_and_requeue(id, "pod no longer listed at RunPod", now)?;
         Ok(n > 0)
     }
 

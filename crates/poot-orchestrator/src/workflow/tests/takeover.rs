@@ -1,9 +1,8 @@
-//! Every way a run takes a pod another process left (POOT-1717, POOT-1718): `run --reuse-pod`, the resume of a
-//! dead sweep, and what each leaves behind when it is refused. Through the real [`SpendGuard`] against the Runpod
-//! mock.
+//! Resume of a dead sweep and what it leaves behind when refused (POOT-1717, POOT-1718). Through the real
+//! [`SpendGuard`] against the Runpod mock.
 
-use super::pod_limits::{Account, HOUR, claim_pod_1, exec_on_a_pod, limit_of_pod_1};
-use super::warm_window::DuringRead;
+use super::DuringRead;
+use super::pod_limits::{Account, HOUR, claim_pod_1, limit_of_pod_1, rent_sweep_pod};
 use super::*;
 use crate::db::HaltKind;
 
@@ -46,17 +45,6 @@ impl Account {
     fn status(&self, run_id: &str) -> String {
         self.db.run_status(run_id).unwrap().unwrap()
     }
-
-    /// The sweeps a later `run` of `args` could resume, whoever owns them.
-    fn resumable(&self, args: &RunArgs) -> Vec<String> {
-        let request = requested_run(args, &named_models(&["m"]), "abc", "asker".into());
-        self.db
-            .resumable_runs(&request, |_| OwnerLiveness::Dead)
-            .unwrap()
-            .into_iter()
-            .map(|(run, _)| run.id)
-            .collect()
-    }
 }
 
 /// `run` of `args` up to the point where it has its run and, when it takes one, its pod.
@@ -75,157 +63,10 @@ fn resolve(
     )
 }
 
-/// A run id carries the second and the pid, so two `run`s of this one process must not start in one second.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "legacy takeover test waits for next unix second for unique run id"
-)]
-fn next_second() {
-    let second = now_secs();
-    while now_secs() == second {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 fn refused(result: Result<(Run, Option<(String, u16)>)>) -> String {
     let error = result.unwrap_err();
     assert!(error.downcast_ref::<Unrecoverable>().is_some(), "{error:#}");
     format!("{error:#}")
-}
-
-/// A refused `run --reuse-pod` leaves nothing a rerun resumes into a rental: the same command refuses again, and
-/// with room it takes the pod it names. Mutation: leave the refused run's row as it was created.
-#[test]
-fn a_refused_reuse_leaves_nothing_a_rerun_rents_for() {
-    let account = Account::new();
-    account.warm_pod(1.5, HOUR);
-    let args = run_args_3090(&["--reuse-pod", "pod-1"]);
-    let (poor, _) = account.plan(3.0, 0.65);
-
-    let first = refused(resolve(&account, &poor, &args));
-    assert!(first.contains("budget"), "{first}");
-    assert_eq!(account.resumable(&args), [""; 0], "left to be resumed");
-    next_second();
-    let again = refused(resolve(&account, &poor, &args));
-    assert!(again.contains("budget"), "{again}");
-
-    next_second();
-    let (rich, _) = account.plan(3.0, 100.0);
-    let (run, endpoint) = resolve(&account, &rich, &args).unwrap();
-    assert_eq!(run.pod_id.as_deref(), Some("pod-1"));
-    assert!(endpoint.is_some());
-    assert_eq!(account.creates(), 1, "only the pod's own create");
-}
-
-/// Every other way `--reuse-pod` refuses after it recorded its run closes that run too. Mutation: close the run
-/// only when the claim refused.
-#[test]
-fn every_refusal_of_a_reuse_closes_its_run() {
-    let cases: [(&str, &[&str], u32); 3] = [
-        ("no such live pod", &["--reuse-pod", "pod-9"], 0),
-        (
-            "over --max-price-per-hour",
-            &["--reuse-pod", "pod-1", "--max-price-per-hour", "0.1"],
-            0,
-        ),
-        ("with no SSH endpoint", &["--reuse-pod", "pod-1"], 99),
-    ];
-    for (why, extra, booting_reads) in cases {
-        let account = Account::new();
-        account.warm_pod(1.5, HOUR);
-        account.mock.state.lock().unwrap().booting_reads = booting_reads;
-        let args = run_args_3090(extra);
-        let (guard, _) = account.plan(3.0, 100.0);
-
-        let error = refused(resolve(&account, &guard, &args));
-
-        assert!(error.contains(why), "{error}");
-        assert_eq!(account.resumable(&args), [""; 0], "{why}");
-        assert_eq!(account.creates(), 1, "{why}");
-    }
-}
-
-/// `--reuse-pod` binds a resumed run too: a dead sweep of this request with no pod takes the named one, and a
-/// refusal leaves that sweep as it was, to be refused again. Mutation: resume a run with no pod without reading
-/// `--reuse-pod`.
-#[test]
-fn a_resumed_run_takes_the_pod_reuse_names() {
-    let account = Account::new();
-    account.warm_pod(1.5, HOUR);
-    let args = run_args_3090(&["--reuse-pod", "pod-1"]);
-    stored_sweep(
-        &account.db,
-        "run-1",
-        &args,
-        &named_models(&["m"]),
-        &dead_owner(),
-        None,
-    );
-
-    let (poor, _) = account.plan(3.0, 0.01);
-    for _ in 0..2 {
-        refused(resolve(&account, &poor, &args));
-        assert_eq!(account.resumable(&args), ["run-1"]);
-    }
-    let (rich, _) = account.plan(3.0, 100.0);
-    let (run, endpoint) = resolve(&account, &rich, &args).unwrap();
-
-    assert_eq!(run.id, "run-1");
-    assert_eq!(run.pod_id.as_deref(), Some("pod-1"));
-    assert!(endpoint.is_some());
-    assert_eq!(account.creates(), 1);
-}
-
-/// A dead sweep of the same request that holds another pod is not what `--reuse-pod` names: it is left alone and a
-/// new run takes the named pod. Mutation: reattach to whatever pod a resumable run holds.
-#[test]
-fn a_reuse_leaves_a_dead_run_that_holds_another_pod() {
-    let account = Account::new();
-    account.warm_pod(1.5, HOUR);
-    let args = run_args_3090(&["--reuse-pod", "pod-1"]);
-    let held = account.dead_sweep(&args, 3.0, 60);
-    assert_eq!(held, "pod-2");
-    let (guard, _) = account.plan(3.0, 100.0);
-
-    let (run, _) = resolve(&account, &guard, &args).unwrap();
-
-    assert_ne!(run.id, "run-1");
-    assert_eq!(run.pod_id.as_deref(), Some("pod-1"));
-    assert_eq!(account.status("run-1"), "sweeping");
-    assert_eq!(account.db.run_owner("run-1").unwrap(), Some(dead_owner()));
-    assert_eq!(account.db.pod_id_for_run("run-1").unwrap(), Some(held));
-}
-
-/// POOT-1718: a pod `run --reuse-pod` takes from a dead sweep is that sweep's no longer. Rerunning the sweep's
-/// request gets a run of its own, and the day-old sweep is not abandoned with the pod under the run that has it.
-/// Mutation: leave the other unfinished rows of a claimed pod as they are.
-#[test]
-fn a_dead_sweep_whose_pod_another_run_took_never_reattaches() {
-    let account = Account::new();
-    let args = run_args_3090(&[]);
-    account.dead_sweep(&args, 12.0, HOUR);
-    let taker = run_args_3090(&["--reuse-pod", "pod-1", "--repeats", "2"]);
-    let (guard, _) = account.plan(12.0, 100.0);
-    let (taken, _) = resolve(&account, &guard, &taker).unwrap();
-    account.db.set_status(&taken.id, "sweeping").unwrap();
-
-    next_second();
-    let (rerun, endpoint) = resolve(&account, &guard, &args).unwrap();
-    let in_a_day = now_secs() as u64 + 25 * 3600;
-    abandon_zombies(&account.db, Some(&guard), in_a_day, RESUME_WINDOW_S, |o| {
-        o.local_liveness()
-    })
-    .unwrap();
-
-    assert_ne!(rerun.id, "run-1", "reattached to the pod another run has");
-    assert_eq!(rerun.pod_id, None);
-    assert_eq!(endpoint, None);
-    assert_eq!(account.status("run-1"), "aborted");
-    assert_eq!(account.deletes(), 0);
-    assert_eq!(
-        account.db.pod_record("pod-1").unwrap().unwrap().current_run,
-        Some(taken.id)
-    );
 }
 
 /// A resume never takes a pod a live run records, whether the pod answers or is still booting: refused, with the
@@ -489,27 +330,23 @@ fn a_resume_of_a_pod_past_its_limit_ends_that_run() {
     assert_eq!(account.deletes(), 1);
 }
 
-/// The pod's own timer never fires after the pod's limit: an `exec` whose `--pod-ttl` asks for ten hours on a pod
-/// held for a quarter of one arms at most that. Mutation: arm the timer without reading the ledger.
+/// The pod's own timer never fires after the pod's limit: `ready_pod` asking for ten hours on a pod held for a
+/// quarter of one arms at most that. Mutation: arm the timer without reading the ledger.
 #[test]
 fn the_pods_own_timer_never_fires_after_its_limit() {
     let account = Account::new();
     let (guard, _) = account.plan(0.25, 100.0);
-    let pod = exec_on_a_pod(&account.db, &guard, "exec-1");
+    let pod_id = rent_sweep_pod(&account.db, &guard, "run-1");
     let remote = LocalPod::new(0);
-    let logpath = unique_temp_dir("log").join("exec-1.log");
 
     let before = now_secs();
-    exec_on_pod(
+    ready_pod(
         &account.db,
-        &guard,
+        &pod_id,
         &remote,
-        &exec_args_with(&["--cmd", "true", "--pod-ttl", "600"]),
-        "exec-1",
-        &logpath,
-        &pod,
+        Duration::from_secs(30),
+        Duration::from_secs(600 * 60),
     )
-    .result
     .unwrap();
     let after = now_secs();
 
@@ -538,236 +375,4 @@ fn a_pod_the_ledger_does_not_hold_is_not_claimed() {
     let refused = claim_pod_1(&account.db, &guard).unwrap_err();
 
     assert!(refused.to_string().contains("ledger"), "{refused}");
-}
-
-/// `exec` after a refused claim goes on to rent, where the same halt refuses the create: nothing is rented, and
-/// the warm pod is as it was. Mutation: adopt the pod although its claim was refused.
-#[test]
-fn an_exec_refused_its_warm_pod_under_a_halt_rents_nothing() {
-    let account = Account::new();
-    account.warm_pod(1.5, HOUR);
-    let limit = limit_of_pod_1(&account.db);
-    account
-        .db
-        .latch_halt(HaltKind::Drain, "a human said so", now_secs())
-        .unwrap();
-    let (guard, _) = account.plan(3.0, 100.0);
-
-    let error = acquire_exec_pod(
-        &account.db,
-        &guard,
-        &MockRegistry::resolving_to(DIGEST),
-        &exec_args_with(&["--cmd", "true", "--min-cuda-version", "12.0"]),
-        "exec-2",
-        &WarmProbe {
-            reachable: &|_, _| true,
-            pause: Duration::ZERO,
-        },
-        &HashMap::new(),
-        Duration::ZERO,
-    )
-    .err()
-    .expect("no pod");
-
-    let error = format!("{error:#}");
-    assert!(error.contains("spend halt latched (drain"), "{error}");
-    assert_eq!((account.creates(), account.deletes()), (1, 0));
-    assert_eq!(account.status("exec-1"), "warm");
-    assert_eq!(account.status("exec-2"), "failed");
-    assert_eq!(limit_of_pod_1(&account.db), limit);
-}
-
-/// A `run` that may not take the idle pod it picked goes on to provision, leaving that pod idle as it was.
-/// Mutation: fail the run on a refusal of a pod nobody named.
-#[test]
-fn a_run_refused_the_idle_pod_goes_on_to_provision() {
-    let account = Account::new();
-    let earlier = run_args_3090(&["--repeats", "3"]);
-    account.dead_sweep(&earlier, 1.5, HOUR);
-    account
-        .db
-        .set_pod_endpoint("pod-1", "1.2.3.4", 40001)
-        .unwrap();
-    account.db.release_pod("pod-1").unwrap();
-    account.db.set_status("run-1", "done").unwrap();
-    let limit = limit_of_pod_1(&account.db);
-    account
-        .db
-        .latch_halt(HaltKind::Drain, "a human said so", now_secs())
-        .unwrap();
-    let (guard, _) = account.plan(3.0, 100.0);
-
-    let (run, endpoint) = resolve(&account, &guard, &run_args_3090(&[])).unwrap();
-
-    assert_eq!((run.pod_id, endpoint), (None, None));
-    assert_eq!(
-        account.db.pod_record("pod-1").unwrap().unwrap().status,
-        "idle"
-    );
-    assert_eq!(limit_of_pod_1(&account.db), limit);
-
-    // The pod was picked and refused, not overlooked: with the halt cleared the next run takes it.
-    account
-        .db
-        .clear_halt_by_id(1, "lifted", now_secs())
-        .unwrap();
-    next_second();
-    let (taken, _) = resolve(&account, &guard, &run_args_3090(&["--repeats", "2"])).unwrap();
-    assert_eq!(taken.pod_id.as_deref(), Some("pod-1"));
-}
-
-/// A pod an earlier `--keep-pod` run released to idle, billing `cost` per hour, recorded `at` (which orders the
-/// idle pods, oldest first).
-fn kept_pod(db: &Db, id: &str, cost: Option<f64>, at: &str) {
-    db.create_pod_record(id, "H100", "SECURE", cost, &run_args(&[]).image)
-        .unwrap();
-    db.set_pod_endpoint(id, "1.2.3.4", 40022).unwrap();
-    db.release_pod(id).unwrap();
-    db.set_pod_times(id, at, at).unwrap();
-}
-
-/// What RunPod answers a `run` that reads the idle pod it picked.
-#[derive(Debug, Clone, Copy)]
-enum IdleAnswer {
-    /// The read fails: nothing is said of the pod.
-    FailedRead,
-    /// Running, publishing no ssh endpoint.
-    NoEndpoint,
-    /// Stopped: the pod exists.
-    Exited,
-    /// 404.
-    NotFound,
-    /// The pod, permanently deleted.
-    Terminated,
-}
-
-/// A `run` that cannot take the idle pod it picked leaves it recorded idle, so no `reap` takes it, unless RunPod
-/// answered that the pod is gone. A gone pod's record keeps its time, where the dashboard ends its billing span.
-/// Mutations: record the pod terminated after any read that gives no endpoint; count a stopped pod as gone; count
-/// only a 404 as gone; record a gone pod with `set_pod_status`.
-#[test]
-fn only_an_answer_that_an_idle_pod_is_gone_ends_its_protection() {
-    const KEPT_AT: &str = "2026-01-01T00:00:00Z";
-    for answer in [
-        IdleAnswer::FailedRead,
-        IdleAnswer::NoEndpoint,
-        IdleAnswer::Exited,
-        IdleAnswer::NotFound,
-        IdleAnswer::Terminated,
-    ] {
-        let db = Db::open(":memory:").unwrap();
-        kept_pod(&db, "pod-kept", None, KEPT_AT);
-        let name = db.pod_owner_prefix().unwrap().intent_name(1);
-        let cloud = FakePods::default();
-        let mut gone = false;
-        match answer {
-            IdleAnswer::FailedRead => {
-                cloud.seed("pod-kept", &name, true);
-                cloud.refuse_next_reads.set(1);
-            }
-            IdleAnswer::NoEndpoint => cloud.seed("pod-kept", &name, false),
-            IdleAnswer::Exited => {
-                cloud.seed("pod-kept", &name, true);
-                cloud
-                    .statuses
-                    .borrow_mut()
-                    .insert("pod-kept".into(), PodStatus::Exited);
-            }
-            IdleAnswer::NotFound => gone = true,
-            IdleAnswer::Terminated => {
-                cloud.seed("pod-kept", &name, false);
-                cloud
-                    .statuses
-                    .borrow_mut()
-                    .insert("pod-kept".into(), PodStatus::Terminated);
-                gone = true;
-            }
-        }
-
-        let (run, endpoint) =
-            resolve_run(&db, &cloud, &run_args(&[]), &[], "abc", Duration::ZERO).unwrap();
-
-        assert_eq!((run.pod_id, endpoint), (None, None), "{answer:?}");
-        let record = db.pod_record("pod-kept").unwrap().unwrap();
-        let expected = if gone { "terminated" } else { "idle" };
-        assert_eq!(record.status, expected, "{answer:?}");
-        assert_eq!(
-            db.reap_protection()
-                .unwrap()
-                .pod_ids
-                .contains(&"pod-kept".to_string()),
-            !gone,
-            "{answer:?}"
-        );
-        if gone {
-            assert_eq!(record.updated_at, KEPT_AT, "{answer:?}");
-        } else {
-            reap(&db, &cloud, false).unwrap();
-            assert!(cloud.deleted.borrow().is_empty(), "{answer:?}: reaped");
-        }
-    }
-}
-
-/// Why a `run` cannot take the older of two idle pods.
-#[derive(Debug, Clone, Copy)]
-enum Untakeable {
-    OverThePriceCap,
-    FailedRead,
-    Gone,
-    /// A live run records it, so the claim is refused.
-    Held,
-}
-
-/// An idle pod a `run` cannot take does not hide a younger one: the run takes that and rents nothing. Mutation: give
-/// up on the idle pods at the first that cannot be taken, at each of the places one is passed over.
-#[test]
-fn an_idle_pod_that_cannot_be_taken_does_not_hide_the_next() {
-    for older in [
-        Untakeable::OverThePriceCap,
-        Untakeable::FailedRead,
-        Untakeable::Gone,
-        Untakeable::Held,
-    ] {
-        let db = Db::open(":memory:").unwrap();
-        let args = run_args(&["--max-price-per-hour", "1.0"]);
-        if matches!(older, Untakeable::Held) {
-            stored_sweep(&db, "run-live", &args, &[], &live_owner(), None);
-        }
-        let cost = matches!(older, Untakeable::OverThePriceCap).then_some(2.0);
-        kept_pod(&db, "pod-old", cost, "2026-01-01T00:00:00Z");
-        kept_pod(&db, "pod-new", None, "2026-01-02T00:00:00Z");
-        let cloud = FakePods::default();
-        if !matches!(older, Untakeable::Gone) {
-            cloud.seed("pod-old", "poot-orch-x-i1", true);
-        }
-        cloud.seed("pod-new", "poot-orch-x-i2", true);
-        match older {
-            Untakeable::OverThePriceCap | Untakeable::Gone => {}
-            Untakeable::FailedRead => cloud.refuse_next_reads.set(1),
-            Untakeable::Held => db.set_pod("run-live", "pod-old", None, None).unwrap(),
-        }
-
-        let (run, endpoint) = resolve_run(
-            &db,
-            &cloud,
-            &args,
-            &named_models(&["m"]),
-            "abc",
-            Duration::ZERO,
-        )
-        .unwrap();
-
-        assert_eq!(run.pod_id.as_deref(), Some("pod-new"), "{older:?}");
-        assert!(endpoint.is_some(), "{older:?}");
-        assert_eq!(cloud.created.get(), 0, "{older:?}");
-        let expected = match older {
-            Untakeable::Gone => "terminated",
-            _ => "idle",
-        };
-        assert_eq!(
-            db.pod_record("pod-old").unwrap().unwrap().status,
-            expected,
-            "{older:?}"
-        );
-    }
 }

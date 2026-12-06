@@ -21,10 +21,12 @@ pub(super) struct KernelTable<D: Device> {
     /// different bodies (SC-024), and a string-keyed fast path here would alias the second one onto
     /// the first's kernel before ever reaching `cache`'s own content-keyed lookup below.
     index: HashMap<poot_codegen::KernelId, usize>,
-    /// The regions this table loaded, by the identity the device's [`crate::RegionLoader`] gave each artifact, with
-    /// the loaded index and the launch its dispatches carry. Empty for a device that runs per-equation
-    /// kernels.
-    regions: HashMap<String, (usize, LaunchKind)>,
+    /// The regions this table loaded, by the identity the device's [`crate::RegionLoader`] gave each artifact,
+    /// mapping to its loaded kernel index. Each dispatch still takes the [`LaunchKind`] `compile_region` built
+    /// for its own region, because two regions (for example, two step widths of a chunked contraction) can
+    /// share one linked artifact while carrying different host chunk-loop metadata. Empty for a device that
+    /// runs per-equation kernels.
+    regions: HashMap<String, usize>,
     cache: Option<poot_codegen::KernelCache>,
     /// The register feedback built for each artifact limit a compile asked under ([`Self::register_feedback`]): one
     /// per limit for the engine's life, so the verdicts a feedback keeps in memory (a cache with no directory) are
@@ -251,8 +253,8 @@ impl<D: Device> KernelTable<D> {
                 key: key.clone(),
                 source,
             })?;
-        if let Some(&loaded) = self.regions.get(&compiled.identity) {
-            return Ok(loaded);
+        if let Some(&index) = self.regions.get(&compiled.identity) {
+            return Ok((index, compiled.launch));
         }
         let label = device.backend_name();
         let kernel = device
@@ -260,9 +262,9 @@ impl<D: Device> KernelTable<D> {
             .map_err(device_error(label))?;
         self.resolved += 1;
         self.loaded.push(kernel);
-        let loaded = (self.loaded.len() - 1, compiled.launch);
-        self.regions.insert(compiled.identity, loaded);
-        Ok(loaded)
+        let index = self.loaded.len() - 1;
+        self.regions.insert(compiled.identity, index);
+        Ok((index, compiled.launch))
     }
 }
 

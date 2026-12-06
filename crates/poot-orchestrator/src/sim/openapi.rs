@@ -1317,6 +1317,7 @@ mod tests {
             env: &env,
             network_volume_id: None,
             data_center_ids: &[],
+            min_cuda_version: None,
         };
         let mut body = create_pod_body(&create, &owner.intent_name(1));
         spec.validate_request("POST", "/v2/pods", &[], Some(&body))
@@ -1332,6 +1333,81 @@ mod tests {
                 .any(|e| e.contains("minDownloadMbps")),
             "expected error naming minDownloadMbps, got {errs:?}"
         );
+    }
+
+    /// Finding 5 (rv1679): `gpu.minCudaVersion` validates against the committed OpenAPI `^\d+\.\d+$` pattern
+    /// (`"12.8"` passes, patch string `"12.8.1"` fails), and `MockV2Server` filters placement on it.
+    #[test]
+    fn finding5_create_request_min_cuda_version_openapi_and_mock_filter() {
+        let spec = OpenApiSpec::bundled();
+        let owner = Db::open(":memory:").unwrap().pod_owner_prefix().unwrap();
+        let mut env = HashMap::new();
+        env.insert("PUBLIC_KEY".to_string(), "ssh-ed25519 AAAA".to_string());
+        let create = CreateSpec {
+            owner: &owner,
+            run_id: "run-cuda",
+            class: "NVIDIA GeForce RTX 3090",
+            image: "ghcr.io/kikijiki/poot-bench:latest",
+            gpu_type_id: "NVIDIA GeForce RTX 3090",
+            cloud_type: CloudType::Community,
+            gpu_count: 1,
+            container_disk_gb: 60,
+            ports: &["22/tcp"],
+            env: &env,
+            network_volume_id: None,
+            data_center_ids: &[],
+            min_cuda_version: Some("12.8"),
+        };
+        let mut body = create_pod_body(&create, &owner.intent_name(1));
+        assert_eq!(body["gpu"]["minCudaVersion"], json!("12.8"));
+        spec.validate_request("POST", "/v2/pods", &[], Some(&body))
+            .expect("gpu.minCudaVersion='12.8' must conform to OpenAPI CreatePodRequest");
+
+        body["gpu"]["minCudaVersion"] = json!("12.8.1");
+        let errs = spec
+            .validate_request("POST", "/v2/pods", &[], Some(&body))
+            .expect_err("patch string '12.8.1' must fail OpenAPI ^\\d+\\.\\d+$ regex");
+        assert!(
+            errs.violations.iter().any(|e| e.contains("minCudaVersion")),
+            "expected error naming minCudaVersion, got {errs:?}"
+        );
+
+        use crate::clock::Clock as _;
+        // MockV2Server placement filtering on `gpu.minCudaVersion`.
+        let world = std::sync::Arc::new(crate::sim::world::SimWorld::new(505, 10.0));
+        // Set RTX 3090 catalog CUDA to 12.6 so minCudaVersion 13.0 is rejected (400) while 12.6 succeeds.
+        for g in &mut world.state().catalog {
+            g.cuda_version = "12.6".to_string();
+        }
+        let sim_env = crate::sim::mock_v2::SimEnv::start(std::sync::Arc::clone(&world)).unwrap();
+        let db = Db::open(":memory:").unwrap();
+        let rp = sim_env.client().unwrap();
+        let guard = crate::runpod::SpendGuard::new(
+            rp,
+            &db,
+            crate::runpod::SpendPolicy {
+                budget_usd: 5.0,
+                max_burn_usd_per_hour: 2.0,
+                max_pod_age: std::time::Duration::from_secs(3600),
+            },
+            crate::runpod::SpendLimits::STANDARD,
+            || world.clock().now().as_secs(),
+        );
+        let too_high = CreateSpec {
+            min_cuda_version: Some("13.0"),
+            ..create
+        };
+        assert!(
+            crate::workflow::PodCreate::create_pod(&guard, &too_high).is_err(),
+            "offer CUDA 12.6 must be rejected when gpu.minCudaVersion=13.0"
+        );
+        let ok_spec = CreateSpec {
+            min_cuda_version: Some("12.6"),
+            ..create
+        };
+        let pod = crate::workflow::PodCreate::create_pod(&guard, &ok_spec)
+            .expect("offer CUDA 12.6 must satisfy gpu.minCudaVersion=12.6");
+        assert_eq!(pod.reported_cuda().as_deref(), Some("12.6"));
     }
 
     /// SC-010: a mock response missing a required field (e.g. `cost` or `createdAt` on `Pod`, or `billingMode`

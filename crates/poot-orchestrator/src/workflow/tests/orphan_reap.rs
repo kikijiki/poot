@@ -22,15 +22,27 @@ fn orphan_exec_pod(db: &Db, cloud: &FakePods, run_id: &str, pod_id: &str, intent
     cloud.seed(pod_id, &owner.intent_name(intent), true);
 }
 
-fn reuse(db: &Db, cloud: &FakePods, pod_id: &str) -> Result<(Run, Option<(String, u16)>)> {
-    resolve_run(
+fn claim_pod_direct(db: &Db, cloud: &FakePods, run_id: &str, pod_id: &str) -> Result<String> {
+    let owner = live_owner();
+    stored_sweep(
         db,
-        cloud,
-        &run_args(&["--reuse-pod", pod_id]),
+        run_id,
+        &run_args(&[]),
         &named_models(&["m"]),
-        "abc",
-        Duration::ZERO,
-    )
+        &owner,
+        None,
+    );
+    let claim = PodClaim {
+        run_id,
+        recorded: &owner,
+        owner: &owner,
+        pod_id,
+        endpoint: Some(("1.2.3.4", 40022)),
+    };
+    match db.claim_pod(&claim, cloud.claim_admission())? {
+        Ok(_) => Ok(run_id.to_string()),
+        Err(refused) => Err(Unrecoverable(format!("{refused}")).into()),
+    }
 }
 
 /// What the claimant has done with `pod-1` by the time `reap` reaches it.
@@ -62,13 +74,15 @@ fn an_orphan_claimed_between_the_protection_read_and_its_delete_is_not_reaped() 
                 if claimed_run.borrow().is_some() {
                     return;
                 }
-                let (run, endpoint) = reuse(&db, &cloud, "pod-1").unwrap();
-                assert_eq!(run.pod_id.as_deref(), Some("pod-1"));
-                assert!(endpoint.is_some());
+                let run_id = claim_pod_direct(&db, &cloud, "run-claimed", "pod-1").unwrap();
+                assert_eq!(
+                    db.pod_id_for_run(&run_id).unwrap().as_deref(),
+                    Some("pod-1")
+                );
                 if matches!(state, ClaimState::ReleasedIdle) {
-                    finish_run(&db, &cloud, &run.id, Some("pod-1"), true, "done").unwrap();
+                    finish_run(&db, &cloud, &run_id, Some("pod-1"), true, "done").unwrap();
                 }
-                *claimed_run.borrow_mut() = Some(run.id);
+                *claimed_run.borrow_mut() = Some(run_id);
             };
             let deleting = DuringDelete {
                 pods: &cloud,
@@ -131,7 +145,7 @@ fn a_claim_during_an_orphan_reap_delete_is_refused() {
         orphan_exec_pod(&db, &cloud, "exec-1", "pod-1", 1);
         let refused_msg = RefCell::new(None);
         let claims = || {
-            let err = reuse(&db, &cloud, "pod-1").unwrap_err();
+            let err = claim_pod_direct(&db, &cloud, "run-during-reap", "pod-1").unwrap_err();
             assert!(err.downcast_ref::<Unrecoverable>().is_some(), "{err:#}");
             *refused_msg.borrow_mut() = Some(format!("{err:#}"));
         };
@@ -163,7 +177,10 @@ fn a_refused_orphan_reap_delete_keeps_the_pod_live_and_fenced_for_retry() {
     assert_eq!(db.live_pods().unwrap().len(), 1, "still recorded live");
     assert_eq!(pod_status(&db, "pod-1"), "reaping");
 
-    let reuse_err = format!("{:#}", reuse(&db, &cloud, "pod-1").unwrap_err());
+    let reuse_err = format!(
+        "{:#}",
+        claim_pod_direct(&db, &cloud, "run-after-refuse", "pod-1").unwrap_err()
+    );
     assert!(reuse_err.contains("changed meanwhile"), "{reuse_err}");
 
     cloud.refuse_delete.set(false);
@@ -171,4 +188,88 @@ fn a_refused_orphan_reap_delete_keeps_the_pod_live_and_fenced_for_retry() {
     assert_eq!(*cloud.deleted.borrow(), ["pod-1"]);
     assert_eq!(pod_status(&db, "pod-1"), "terminated");
     assert!(db.live_pods().unwrap().is_empty());
+}
+
+/// POOT-1262 (SC-001): `reap --list-foreign` prints pods of another state id (and any non-owned pod) and
+/// deletes nothing, leaving even an orphan pod of this state database untouched.
+/// Mutation: Make `--list-foreign` delete pods (or fall through to `reap`); red.
+#[test]
+fn reap_list_foreign_prints_pods_of_another_state_id_and_deletes_nothing() {
+    let db_this = Db::open(":memory:").unwrap();
+    let db_other = Db::open(":memory:").unwrap();
+    let this_prefix = db_this.pod_owner_prefix().unwrap();
+    let other_prefix = db_other.pod_owner_prefix().unwrap();
+    assert_ne!(this_prefix, other_prefix);
+
+    let cloud = FakePods::default();
+    orphan_exec_pod(&db_this, &cloud, "exec-mine", "pod-mine", 1);
+    let foreign_orch_name = other_prefix.intent_name(7);
+    cloud.seed("pod-foreign-orch", &foreign_orch_name, true);
+    cloud.seed("pod-manual", "manual-dev-pod", false);
+
+    let Command::Reap(args) = Cli::try_parse_from(["poot-orchestrator", "reap", "--list-foreign"])
+        .unwrap()
+        .command
+    else {
+        panic!("expected Command::Reap");
+    };
+    assert!(args.list_foreign && !args.all);
+
+    let mut out = Vec::new();
+    cmd_reap(&db_this, &cloud, &args, &mut out).unwrap();
+    let printed = String::from_utf8(out).unwrap();
+
+    assert!(
+        cloud.deleted.borrow().is_empty(),
+        "reap --list-foreign must delete nothing, deleted {:?}",
+        cloud.deleted.borrow()
+    );
+    assert_eq!(
+        cloud.ids(),
+        ["pod-mine", "pod-foreign-orch", "pod-manual"],
+        "every cloud pod must remain listed"
+    );
+    assert_eq!(
+        db_this.run_status("exec-mine").unwrap().as_deref(),
+        Some("running"),
+        "reap --list-foreign must not finalize runs"
+    );
+    assert!(
+        printed.contains("pod-foreign-orch") && printed.contains(&foreign_orch_name),
+        "expected foreign orchestrator pod in output, got:\n{printed}"
+    );
+    assert!(
+        printed.contains("pod-manual") && printed.contains("manual-dev-pod"),
+        "expected non-owned pod in output, got:\n{printed}"
+    );
+    assert!(
+        !printed.contains("pod-mine") && !printed.contains(&this_prefix.intent_name(1)),
+        "this database's own pod must not be listed as foreign:\n{printed}"
+    );
+}
+
+/// POOT-1262 (SC-001): `status` prints both the resolved state database path and this database's `state_id`
+/// and `PodOwnerPrefix` so foreign vs owned pods are immediately distinguishable.
+#[test]
+fn status_prints_state_id_and_pod_owner_prefix() {
+    let db = Db::open(":memory:").unwrap();
+    let state_id = db.state_id().unwrap();
+    let prefix = db.pod_owner_prefix().unwrap();
+
+    let mut out = Vec::new();
+    write_status(&db, "/tmp/test-state.db", &mut out).unwrap();
+    let printed = String::from_utf8(out).unwrap();
+
+    assert!(
+        printed.contains("state db: /tmp/test-state.db"),
+        "missing state db line:\n{printed}"
+    );
+    assert!(
+        printed.contains(&state_id),
+        "missing state_id {state_id:?} in status output:\n{printed}"
+    );
+    assert!(
+        printed.contains(&prefix.to_string()),
+        "missing pod owner prefix {prefix} in status output:\n{printed}"
+    );
 }

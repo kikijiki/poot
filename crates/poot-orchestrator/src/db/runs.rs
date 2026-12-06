@@ -44,28 +44,6 @@ fn repeat_dirs(run_id: &str, repeats: u32) -> Vec<String> {
     }
 }
 
-/// A kept-warm exec pod a later exec may adopt (see [`Db::find_warm_execs`]).
-#[derive(Debug, Clone)]
-pub(crate) struct WarmExec {
-    pub run_id: String,
-    pub image: String,
-    pub pod_id: String,
-    pub host: String,
-    pub port: u16,
-    pub warm_until: String, // UTC ISO; expired once <= now_iso()
-}
-
-/// A kept-warm exec run whose window has ended (see [`Db::expired_warm_execs`]).
-#[derive(Debug, Clone)]
-pub(crate) struct ExpiredWarm {
-    pub run_id: String,
-    pub pod_id: String,
-    pub warm_until: String,
-    /// The spend ledger holds a create of `pod_id`: this database can show it rented the pod, which an automatic
-    /// delete requires (POOT-ADR-0121 Q9).
-    pub created_here: bool,
-}
-
 /// A run's claim on a pod another run left (see [`Db::claim_pod`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PodClaim<'a> {
@@ -78,8 +56,6 @@ pub(crate) struct PodClaim<'a> {
     pub pod_id: &'a str,
     /// The pod's ssh host and port; `None` while it is still booting.
     pub endpoint: Option<(&'a str, u16)>,
-    /// For an `exec` adopting a warm pod: the warm row it probed, which must still be the one on the pod.
-    pub warm: Option<&'a WarmExec>,
 }
 
 /// What [`ClaimAdmission`] runs once [`Db::claim_pod`] has committed the claim.
@@ -95,8 +71,6 @@ pub(crate) type ClaimAdmission<'a> = Box<
 /// Why [`Db::claim_pod`] refused a claim. Nothing was changed.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub(crate) enum ClaimRefused {
-    #[error("the window it was kept warm for has ended, so it is due to be deleted")]
-    WindowEnded,
     #[error("run {0} is still driving it")]
     Held(String),
     #[error("the pod or the claiming run changed meanwhile")]
@@ -156,7 +130,6 @@ pub(crate) struct ReapProtection {
 struct ExecReapCandidate {
     id: String,
     status: String,
-    warm_until: Option<String>,
     owner_hostname: Option<String>,
     owner_pid: Option<i64>,
     owner_boot_id: Option<String>,
@@ -568,20 +541,10 @@ impl Db {
         })
     }
 
-    /// Card 437: refuses to overwrite a row still inside its keep-warm window. [`Self::set_warm`] stores
-    /// warm-ness in `status`, so an unguarded write would leave a terminal status with `warm_until` in the
-    /// future: unadoptable ([`Self::find_warm_execs`] filters `status='warm'`) and reapable
-    /// ([`Self::reap_protection`] treats terminal statuses as reapable), destroying a deliberately kept pod.
-    ///
-    /// Legitimate exits from 'warm' use their own guarded SQL ([`Self::claim_pod`],
-    /// [`Self::try_abort_warm_exec`], [`Self::close_expired_warm`], and `abort_exec_candidate` under `reap --all`).
-    /// This write does not refuse an expired warm row.
     pub(crate) fn set_status(&self, run_id: &str, status: &str) -> Result<()> {
         let now = now_iso();
         self.conn.execute(
-            "UPDATE runs SET status=?2, updated_at=?3
-             WHERE id=?1
-               AND NOT (status='warm' AND warm_until IS NOT NULL AND warm_until > ?3)",
+            "UPDATE runs SET status=?2, updated_at=?3 WHERE id=?1",
             params![run_id, status, now],
         )?;
         Ok(())
@@ -723,12 +686,7 @@ impl Db {
         }))
     }
 
-    /// Finalize nonterminal `exec` rows only when their owner is gone. An `exec` is non-resumable, but
-    /// another process may be running it, so normal reap checks the owner identity before releasing its
-    /// pod from `live_pod_ids`. A kept-warm row is left to its window, whoever owned it: while the window
-    /// runs the pod is kept on purpose, and once it ends only the delete of the pod closes the row
-    /// ([`Self::close_expired_warm`]), so a refused delete is tried again. `force` is the `reap --all`
-    /// override.
+    /// Finalize nonterminal `exec` rows only when their owner is gone. `force` is the `reap --all` override.
     pub(crate) fn abort_stale_execs(&self, force: bool) -> Result<ExecReapReport> {
         self.abort_stale_execs_with(force, |owner| owner.local_liveness())
     }
@@ -740,22 +698,18 @@ impl Db {
     ) -> Result<ExecReapReport> {
         let now = now_iso();
         let candidates = {
-            let mut stmt = self.conn.prepare(
-                concat!("SELECT id, status, warm_until, owner_hostname, owner_pid, owner_boot_id, owner_start_ticks, owner_pid_ns
+            let mut stmt = self.conn.prepare(concat!(
+                "SELECT id, status, owner_hostname, owner_pid, owner_boot_id, owner_start_ticks, owner_pid_ns
                  FROM runs
-                 WHERE kind='exec' AND ", unfinished!()),
-            )?;
+                 WHERE kind='exec' AND ",
+                unfinished!()
+            ))?;
             stmt.query_map([], Self::row_to_candidate)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
 
         let mut report = ExecReapReport::default();
         for candidate in candidates {
-            if !force && candidate.status == "warm" {
-                report.kept_live += 1;
-                continue;
-            }
-
             let abort = if force {
                 true
             } else {
@@ -780,17 +734,16 @@ impl Db {
         Ok(report)
     }
 
-    /// `id, status, warm_until` and the five owner columns.
+    /// `id, status` and the five owner columns.
     fn row_to_candidate(row: &rusqlite::Row) -> rusqlite::Result<ExecReapCandidate> {
         Ok(ExecReapCandidate {
             id: row.get(0)?,
             status: row.get(1)?,
-            warm_until: row.get(2)?,
-            owner_hostname: row.get(3)?,
-            owner_pid: row.get(4)?,
-            owner_boot_id: row.get(5)?,
-            owner_start_ticks: row.get(6)?,
-            owner_pid_ns: row.get(7)?,
+            owner_hostname: row.get(2)?,
+            owner_pid: row.get(3)?,
+            owner_boot_id: row.get(4)?,
+            owner_start_ticks: row.get(5)?,
+            owner_pid_ns: row.get(6)?,
         })
     }
 
@@ -806,18 +759,16 @@ impl Db {
                     unfinished!(),
                     "
                    AND status IS ?3
-                   AND warm_until IS ?4
-                   AND owner_hostname IS ?5
-                   AND owner_pid IS ?6
-                   AND owner_boot_id IS ?7
-                   AND owner_start_ticks IS ?8
-                   AND owner_pid_ns IS ?9"
+                   AND owner_hostname IS ?4
+                   AND owner_pid IS ?5
+                   AND owner_boot_id IS ?6
+                   AND owner_start_ticks IS ?7
+                   AND owner_pid_ns IS ?8"
                 ),
                 params![
                     candidate.id.as_str(),
                     now,
                     candidate.status.as_str(),
-                    candidate.warm_until.as_deref(),
                     candidate.owner_hostname.as_deref(),
                     candidate.owner_pid,
                     candidate.owner_boot_id.as_deref(),
@@ -828,29 +779,10 @@ impl Db {
             .map_err(Into::into)
     }
 
-    /// Keep a finished exec's pod warm until `warm_until` (UTC ISO); a later exec with the same image
-    /// adopts it via [`find_warm_execs`].
-    pub(crate) fn set_warm(&self, run_id: &str, warm_until: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE runs SET status='warm', warm_until=?2, updated_at=?3 WHERE id=?1",
-            params![run_id, warm_until, now_iso()],
-        )?;
-        Ok(())
-    }
-
-    /// Give the run `claim.run_id` a pod another process left. This is the one way a run takes a pod its own process
-    /// did not rent: an `exec` adopting a warm pod, a `run` reusing a pod, and a resume taking over a dead sweep and
-    /// its pod. In one `IMMEDIATE` transaction it records `claim.owner` as the run's process, the pod and its
-    /// endpoint on the run, and the run as the pod record's holder; and it ends every other unfinished run that
-    /// records the pod (a keep-warm row becomes `done`, the row of a gone process `aborted`), so no later pass
-    /// deletes the pod under the claimant and nothing resumes onto it. Returns the runs it aborted.
-    ///
-    /// Refused, changing nothing, when a warm window on the pod has ended, also while the pod was being looked at
-    /// (the pod is then the deleter's); when another unfinished run whose owner is not provably dead records it;
-    /// when `reap` has taken the pod or its record is `terminated`; or when the pod, the claiming run or `claim.warm`
-    /// is no longer as the caller saw it; and when `admit`, run inside the transaction once the claim is otherwise
-    /// good, refuses it. The time is read under the write lock that [`Self::expired_warm_execs`] reads under too, so a
-    /// pod it returned is never claimed afterwards.
+    /// Give the run `claim.run_id` a pod another process left (used by `run` resume until stage 3 moves `run`
+    /// onto the pool). In one `IMMEDIATE` transaction it records `claim.owner` as the run's process, the pod and
+    /// its endpoint on the run, and the run as the pod record's holder; and it aborts every other unfinished run
+    /// of a gone process that records the pod. Returns the runs it aborted.
     pub(crate) fn claim_pod(
         &self,
         claim: &PodClaim<'_>,
@@ -863,24 +795,15 @@ impl Db {
         let now = now_iso();
         let others = tx
             .prepare(concat!(
-                "SELECT id, status, warm_until, owner_hostname, owner_pid, owner_boot_id, owner_start_ticks,
+                "SELECT id, status, owner_hostname, owner_pid, owner_boot_id, owner_start_ticks,
                         owner_pid_ns
                  FROM runs WHERE pod_id=?1 AND id<>?2 AND ",
                 unfinished!()
             ))?
             .query_map(params![claim.pod_id, claim.run_id], Self::row_to_candidate)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut probed_row_stands = claim.warm.is_none();
         for other in &others {
-            if other.status == "warm" {
-                let until = other.warm_until.as_deref();
-                if until.is_none_or(|until| until <= now.as_str()) {
-                    return Ok(Err(ClaimRefused::WindowEnded));
-                }
-                probed_row_stands |= claim.warm.is_some_and(|warm| {
-                    warm.run_id == other.id && Some(warm.warm_until.as_str()) == until
-                });
-            } else if other
+            if other
                 .owner()
                 .is_none_or(|owner| owner.local_liveness() != OwnerLiveness::Dead)
             {
@@ -892,21 +815,15 @@ impl Db {
             params![claim.pod_id],
             |row| row.get(0),
         )?;
-        if !probed_row_stands || ended {
+        if ended {
             return Ok(Err(ClaimRefused::Changed));
         }
         let on_commit = match admit(claim)? {
             Ok(on_commit) => on_commit,
             Err(refused) => return Ok(Err(refused)),
         };
-        tx.execute(
-            "UPDATE runs SET status='done', updated_at=?3 WHERE pod_id=?1 AND id<>?2 AND status='warm'",
-            params![claim.pod_id, claim.run_id, now],
-        )?;
-        // What is left unfinished on the pod belongs to a gone process: a live or unprovable one was refused above.
         let aborted = others
             .iter()
-            .filter(|other| other.status != "warm")
             .map(|other| other.id.clone())
             .collect::<Vec<_>>();
         tx.execute(
@@ -962,102 +879,6 @@ impl Db {
         Ok(Ok(aborted))
     }
 
-    /// Close a still-matching warm row whose pod cannot be adopted any more because it is gone. False when
-    /// another process changed the row first.
-    pub(crate) fn try_abort_warm_exec(&self, warm: &WarmExec) -> Result<bool> {
-        let n = self.conn.execute(
-            "UPDATE runs
-             SET status='aborted', updated_at=?7
-             WHERE id=?1
-               AND kind='exec'
-               AND status='warm'
-               AND image=?2
-               AND pod_id=?3
-               AND ssh_host=?4
-               AND ssh_port IS ?5
-               AND warm_until IS ?6",
-            params![
-                warm.run_id.as_str(),
-                warm.image.as_str(),
-                warm.pod_id.as_str(),
-                warm.host.as_str(),
-                warm.port as i64,
-                warm.warm_until.as_str(),
-                now_iso(),
-            ],
-        )?;
-        Ok(n > 0)
-    }
-
-    /// Kept-warm exec rows whose window has ended by `now` (UTC ISO), whatever their image, owner or endpoint.
-    /// Read under the write lock, so an adoption in flight is either seen or reads a later time and refuses
-    /// ([`Self::claim_pod`]).
-    pub(crate) fn expired_warm_execs(&self, now: &str) -> Result<Vec<ExpiredWarm>> {
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        let rows = tx
-            .prepare(
-                "SELECT id, pod_id, warm_until,
-                        EXISTS (SELECT 1 FROM ledger WHERE ledger.pod_id = runs.pod_id)
-                 FROM runs
-                 WHERE kind='exec' AND status='warm' AND warm_until IS NOT NULL AND warm_until <= ?1
-                   AND pod_id IS NOT NULL
-                 ORDER BY warm_until, id",
-            )?
-            .query_map(params![now], |row| {
-                Ok(ExpiredWarm {
-                    run_id: row.get(0)?,
-                    pod_id: row.get(1)?,
-                    warm_until: row.get(2)?,
-                    created_here: row.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        tx.commit()?;
-        Ok(rows)
-    }
-
-    /// Record an expired warm row `aborted`: its pod is deleted, or the row is handed to `reap`.
-    pub(crate) fn close_expired_warm(&self, warm: &ExpiredWarm) -> Result<()> {
-        self.conn.execute(
-            "UPDATE runs SET status='aborted', updated_at=?4
-             WHERE id=?1 AND kind='exec' AND status='warm' AND pod_id=?2 AND warm_until IS ?3",
-            params![
-                warm.run_id.as_str(),
-                warm.pod_id.as_str(),
-                warm.warm_until.as_str(),
-                now_iso()
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// The kept-warm exec pods for `image` with a recorded endpoint, newest first (a tie in `updated_at` goes to
-    /// the later row). The caller checks expiry and SSH reachability.
-    pub(crate) fn find_warm_execs(&self, image: &str) -> Result<Vec<WarmExec>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, image, pod_id, ssh_host, ssh_port, warm_until FROM runs
-             WHERE kind='exec' AND status='warm' AND image=?1 AND pod_id IS NOT NULL
-               AND ssh_host IS NOT NULL AND ssh_port IS NOT NULL
-             ORDER BY updated_at DESC, rowid DESC",
-        )?;
-        let rows = stmt
-            .query_map(params![image], |row| {
-                Ok(WarmExec {
-                    run_id: row.get(0)?,
-                    image: row.get(1)?,
-                    pod_id: row.get(2)?,
-                    host: row.get(3)?,
-                    port: row.get::<_, i64>(4)? as u16,
-                    warm_until: row.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
     /// Make `pod_id` the pod of `run_id` while the run is unfinished; no run of that id changes nothing.
     pub(crate) fn attach_pod_to_unfinished_run(&self, run_id: &str, pod_id: &str) -> Result<()> {
         self.conn.execute(
@@ -1071,10 +892,8 @@ impl Db {
         Ok(())
     }
 
-    /// Whether `run_id` in `runs` is an active (nonterminal, non-`warm`) run without another live pod whose
-    /// recorded owner is not provably dead (`None` when `runs` holds no row for `run_id`). When `Some(false)`,
-    /// the creator ended, already holds another live pod, or died before learning of `pod_id`, so nothing will
-    /// arm a pod-side TTL on it.
+    /// Whether `run_id` in `runs` is an active (nonterminal) run without another live pod whose recorded owner is
+    /// not provably dead (`None` when `runs` holds no row for `run_id`).
     pub(super) fn run_can_take_created_pod(
         &self,
         run_id: &str,
@@ -1086,7 +905,7 @@ impl Db {
                 concat!(
                     "SELECT (",
                     unfinished!(),
-                    " AND status != 'warm'),
+                    "),
                      EXISTS (
                          SELECT 1 FROM pods p
                          WHERE p.id = runs.pod_id AND p.id != ?2 AND p.status != 'terminated'
@@ -1110,8 +929,8 @@ impl Db {
     }
 
     /// Snapshot what protects a pod from a normal reap, after the cloud pod list has been read (the caller
-    /// owns that ordering). Both reads are one transaction: an intent that closes between them has also made
-    /// its pod the run's, so the snapshot sees it one way or the other.
+    /// owns that ordering). Protects unfinished `runs`, open `create_intents`, `LocalFault`-held `idle` pods,
+    /// and live pool pods (`managed_by = 'pool'` and `pool_state IN ('booting', 'idle', 'leased')`).
     pub(crate) fn reap_protection(&self) -> Result<ReapProtection> {
         let owner = self.pod_owner_prefix()?;
         let snapshot = self.conn.unchecked_transaction()?;
@@ -1131,14 +950,16 @@ impl Db {
             for id in stmt.query_map([], |row| row.get::<_, String>(0))? {
                 protection.pod_ids.push(id?);
             }
-            // A pod released to `idle` (`--keep-pod`) belongs to no unfinished run, yet it is kept on purpose:
-            // the next `run` adopts it (`--reuse-pod`, or the same image). Reaping it first would delete what
-            // that run is about to use. Its pod-side TTL ends it if nobody comes.
-            let mut idle = self
-                .conn
-                .prepare("SELECT id FROM pods WHERE status = 'idle'")?;
-            for id in idle.query_map([], |row| row.get::<_, String>(0))? {
-                protection.pod_ids.push(id?);
+            let mut kept = self.conn.prepare(
+                "SELECT id FROM pods
+                 WHERE status = 'idle'
+                    OR (managed_by = 'pool' AND pool_state IN ('booting', 'idle', 'leased'))",
+            )?;
+            for id in kept.query_map([], |row| row.get::<_, String>(0))? {
+                let id = id?;
+                if !protection.pod_ids.contains(&id) {
+                    protection.pod_ids.push(id);
+                }
             }
         }
         snapshot.commit()?;
@@ -1147,9 +968,9 @@ impl Db {
 
     /// Take a listed orphan pod (`pod_id`, already past [`reap_targets`](crate::workflow::reap_targets) so no open
     /// create intent names it) before `reap` deletes it: in one `IMMEDIATE` transaction, check again that no
-    /// unfinished run records `pod_id` and its pod record is not `idle`, and mark the pod record `reaping`
-    /// ([`Self::fence_pod_reaping`]) so no concurrent [`Self::claim_pod`] can take it while the delete is at RunPod.
-    /// False, changing nothing, when another process claimed or released the pod since the protection list was read.
+    /// unfinished run records `pod_id` and it is not a live pool pod or `idle` pod, and mark the pod record
+    /// `reaping` ([`Self::fence_pod_reaping`]) so no concurrent claim or lease can take it while the delete is at
+    /// RunPod. False, changing nothing, when another process claimed or protected the pod since the list was read.
     pub(crate) fn take_orphan_pod(&self, pod_id: &str) -> Result<bool> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
@@ -1159,7 +980,8 @@ impl Db {
             concat!(
                 "SELECT EXISTS (SELECT 1 FROM runs WHERE pod_id=?1 AND ",
                 unfinished!(),
-                ") OR EXISTS (SELECT 1 FROM pods WHERE id=?1 AND status='idle')"
+                ") OR EXISTS (SELECT 1 FROM pods WHERE id=?1 AND (status='idle' OR (managed_by='pool' AND pool_state IN ('booting', 'idle', 'leased'))))
+                 OR EXISTS (SELECT 1 FROM leases WHERE pod_id=?1 AND state IN ('granted', 'active'))"
             ),
             params![pod_id],
             |row| row.get(0),

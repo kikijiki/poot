@@ -2161,6 +2161,7 @@ dependencies = [
  "poot-models",
  "poot-npu",
  "poot-quant",
+ "poot-rocm-device",
  "poot-runtime-common",
  "poot-target",
  "poot-tensor",

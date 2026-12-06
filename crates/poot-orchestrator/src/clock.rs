@@ -178,21 +178,6 @@ pub(crate) fn now_iso() -> String {
     iso_from_secs(secs)
 }
 
-/// UTC ISO `minutes` from now, negative for the past (the `--keep-warm` expiry and the miss window). Same format as
-/// [`now_iso`], so they compare as strings.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "legacy wall-clock helper outside pool/scheduler paths"
-)]
-pub(crate) fn iso_in_minutes(minutes: i64) -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-        + minutes * 60;
-    iso_from_secs(secs)
-}
-
 /// How long after its creation a pod may be missing from RunPod's list without being gone: the list is eventually
 /// consistent, so a pod created moments before it was read can be absent.
 pub(crate) const LISTING_GRACE_SECS: i64 = 60;
