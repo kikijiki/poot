@@ -24,6 +24,12 @@ pub(super) struct Seq {
     pub(super) prompt_len: usize,
     /// Prompt positions whose K/V is resident: reused at open, then advanced by prefill.
     pub(super) done: usize,
+    /// Leading positions of `tokens` whose K/V (and recurrent state) is resident: `reused` at `open`,
+    /// advanced as prefill and decode steps feed tokens into the cache.
+    pub(super) resident: usize,
+    /// Leading tokens of `pending` whose K/V the last step already wrote (the accepted drafts of a
+    /// verified window, or all but the last pick of a device chain).
+    pub(super) pending_resident: usize,
     /// Positions the block table covers: the prompt and `max_new`.
     pub(super) reserved: usize,
     pub(super) adapter: AdapterRef,
@@ -32,7 +38,8 @@ pub(super) struct Seq {
     /// The last step's picks, until `commit` takes them.
     pub(super) pending: Vec<u32>,
     /// The tokens of `pending` a recurrent state already holds: a verified row's result, whose kept
-    /// prefix the round folded (or replayed) into it. Zero for a row whose state folds nothing ahead.
+    /// prefix the round folded (or replayed) into it, or all but the last pick of a device chain.
+    /// Zero for a row whose state folds nothing ahead.
     pub(super) folded: usize,
     /// A commit kept fewer tokens than `folded`, so the recurrent state holds tokens the sequence
     /// dropped. Only a release, or a resume that resets the row, ends it.

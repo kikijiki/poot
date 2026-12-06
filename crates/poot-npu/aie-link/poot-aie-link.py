@@ -127,11 +127,11 @@ def version_line():
 def parse_recipe(text):
     """The recipe's canonical text (`tag[len]=value` lines under a versioned header) as a dict.
 
-    `tile`, `fifo`, `arena`, `binding`, `object` and `carried` repeat; the rest are singletons. A length prefix that
+    `tile`, `fifo`, `arena`, `binding`, `object`, `carried` and `last` repeat; the rest are singletons. A length prefix that
     does not match its value is a refusal: the recipe is length-tagged so a truncated or re-flowed file is
     detected, not interpreted.
     """
-    repeated = ("tile", "fifo", "arena", "binding", "object", "carried")
+    repeated = ("tile", "fifo", "arena", "binding", "object", "carried", "last")
     lines = text.split("\n")
     if lines[0] != RECIPE_HEADER:
         raise DriverError(f"recipe header is {lines[0]!r}, expected {RECIPE_HEADER!r}")
@@ -375,7 +375,8 @@ def parse_end(raw, what):
 
 def check_recipe(recipe, platform, objects_dir=None):
     """The validated region the recipe describes: `(arenas, bindings, tiles, fifos, objects)`. Each tile is
-    `{"ports": [..], "steps": n}` and each of `objects` is `{"first": obj, "carried": obj or None}`.
+    `{"ports": [..], "steps": n, "scratch": [..]}` and each of `objects` is
+    `{"first": obj, "carried": obj or None, "last": obj or None}`.
 
     Every refusal here is the driver's own, raised before the toolchain is touched. Passing `objects_dir`
     also checks that each tile's object file exists in it.
@@ -507,7 +508,12 @@ def check_recipe(recipe, platform, objects_dir=None):
                     drains[end[1]].append(end[2])
             else:
                 _, tile, port = end
-                if tile >= len(tiles) or port >= len(tiles[tile]["ports"]):
+                if tile >= len(tiles):
+                    raise DriverError(f"{what}: tile {tile} port {port} does not exist")
+                n_ports = len(tiles[tile]["ports"])
+                if n_ports <= port < n_ports + len(tiles[tile]["scratch"]):
+                    raise DriverError(f"{what}: tile {tile} port {port} is a scratch buffer and takes no FIFO")
+                if port >= n_ports:
                     raise DriverError(f"{what}: tile {tile} port {port} does not exist")
                 if tiles[tile]["ports"][port] == index:
                     claimed[tile][port] += 1
@@ -561,7 +567,7 @@ def check_recipe(recipe, platform, objects_dir=None):
         tile, obj = object_line(raw, f"object {index}")
         if tile != index:
             raise DriverError(f"object {index} is out of order (tile {tile})")
-        objects.append({"first": obj, "carried": None})
+        objects.append({"first": obj, "carried": None, "last": None})
     if len(objects) != len(tiles):
         raise DriverError(f"recipe has {len(objects)} objects for {len(tiles)} tiles")
     for index, raw in enumerate(recipe["carried"]):
@@ -569,9 +575,18 @@ def check_recipe(recipe, platform, objects_dir=None):
         if tile >= len(tiles) or objects[tile]["carried"] is not None:
             raise DriverError(f"carried object {index} names tile {tile}, which has none to take")
         objects[tile]["carried"] = obj
+    for index, raw in enumerate(recipe["last"]):
+        tile, obj = object_line(raw, f"last object {index}")
+        if tile >= len(tiles) or objects[tile]["last"] is not None:
+            raise DriverError(f"last object {index} names tile {tile}, which has none to take")
+        objects[tile]["last"] = obj
     for tile, placed in enumerate(tiles):
+        if objects[tile]["last"] is not None and placed["steps"] == 1:
+            raise DriverError(f"tile {tile} runs 1 step; it takes no last object")
         if objects[tile]["carried"] is not None and placed["steps"] == 1:
             raise DriverError(f"tile {tile} runs 1 step; it takes no carried object")
+        if objects[tile]["carried"] is not None and objects[tile]["last"] is not None and placed["steps"] == 2:
+            raise DriverError(f"tile {tile} runs 2 steps with a last object; it takes no carried object")
     return arenas, bindings, tiles, fifos, objects
 
 
@@ -595,7 +610,7 @@ def link(platform, objects_dir, recipe_path, xclbin_path, insts_path):
     with tempfile.TemporaryDirectory(prefix="poot-aie-link-") as work:
         # aiecc resolves a core's `link_with` object relative to its working directory.
         for programs in objects:
-            for obj in (programs["first"], programs["carried"]):
+            for obj in (programs["first"], programs["carried"], programs["last"]):
                 if obj is not None:
                     shutil.copyfile(os.path.join(objects_dir, obj["file"]), os.path.join(work, obj["file"]))
 
@@ -630,8 +645,12 @@ def link(platform, objects_dir, recipe_path, xclbin_path, insts_path):
                 return kernels[obj["file"]]
 
             programs = [kernel(objects[index]["first"])]
-            if objects[index]["carried"] is not None:
+            has_carried = objects[index]["carried"] is not None
+            has_last = objects[index]["last"] is not None
+            if has_carried:
                 programs.append(kernel(objects[index]["carried"]))
+            if has_last:
+                programs.append(kernel(objects[index]["last"]))
             handles = []
             for port, fifo_index in enumerate(ports):
                 if fifos[fifo_index]["producer"] == ("tile", index, port):
@@ -649,12 +668,17 @@ def link(platform, objects_dir, recipe_path, xclbin_path, insts_path):
                 scratch_lengths=scratch_lengths,
                 streamed=streamed,
                 steps=tile["steps"],
+                has_carried=has_carried,
+                has_last=has_last,
             ):
                 n_ports = len(lengths)
                 n_scratch = len(scratch_lengths)
                 core_handles = handles_and_kernels[:n_ports]
                 core_scratches = handles_and_kernels[n_ports : n_ports + n_scratch]
                 funcs = handles_and_kernels[n_ports + n_scratch :]
+                first_fn = funcs[0]
+                carried_fn = funcs[1] if has_carried else None
+                last_fn = funcs[1 + int(has_carried)] if has_last else None
                 held = {port: handle.acquire(1) for port, handle in enumerate(core_handles) if not streamed[port]}
 
                 def step(func):
@@ -673,14 +697,21 @@ def link(platform, objects_dir, recipe_path, xclbin_path, insts_path):
                             handle.release(1)
 
                 if steps == 1:
-                    step(funcs[0])
-                elif len(funcs) == 2:
-                    step(funcs[0])
+                    step(first_fn)
+                elif last_fn is not None:
+                    step(first_fn)
+                    if steps > 2:
+                        mid_fn = carried_fn if carried_fn is not None else first_fn
+                        for _ in range_(steps - 2):
+                            step(mid_fn)
+                    step(last_fn)
+                elif carried_fn is not None:
+                    step(first_fn)
                     for _ in range_(steps - 1):
-                        step(funcs[1])
+                        step(carried_fn)
                 else:
                     for _ in range_(steps):
-                        step(funcs[0])
+                        step(first_fn)
                 for port, handle in enumerate(core_handles):
                     if not streamed[port]:
                         handle.release(1)
@@ -861,6 +892,20 @@ def self_test():
         recipe(tiles=["index=0;ports=0,1,2;steps=1;scratch=bad", "index=1;ports=2,3,4;steps=1"]),
         needle="malformed scratch",
     )
+    # A FIFO end naming a tile's scratch parameter slot is refused.
+    refused(
+        recipe(
+            tiles=["index=0;ports=0,1,2;steps=1;scratch=6:F32", "index=1;ports=2,3,4;steps=1"],
+            fifos=[
+                "index=0;producer=host.0.0.1x1x1x6.0x0x0x1;consumers=tile.0.0,tile.0.3;depth=2;elems=6;per_run=1;elem=F32",
+                "index=1;producer=host.1.0.1x1x1x6.0x0x0x1;consumers=tile.0.1;depth=2;elems=6;per_run=1;elem=F32",
+                "index=2;producer=tile.0.2;consumers=tile.1.0;depth=2;elems=6;per_run=1;elem=F32",
+                "index=3;producer=host.2.0.1x1x1x6.0x0x0x1;consumers=tile.1.1;depth=2;elems=6;per_run=1;elem=F32",
+                "index=4;producer=tile.1.2;consumers=host.3.0.1x1x1x6.0x0x0x1;depth=2;elems=6;per_run=1;elem=F32",
+            ],
+        ),
+        needle="tile 0 port 3 is a scratch buffer and takes no FIFO",
+    )
     # fifos
     one = "index=0;producer=host.0.0.1x1x1x6.0x0x0x1;consumers=tile.0.0;depth=2;elems=6;per_run=1;elem=F32"
     rest = good_fifos = [
@@ -1005,6 +1050,53 @@ def self_test():
     check_recipe(parse_recipe(streamed(carried=streamed_carried[:1])), "npu2")
     refused(streamed(carried=[*streamed_carried, streamed_carried[0]]), needle="has none to take")
     refused(recipe() + field("carried", "tile=0;file=core-a.o;symbol=s"), needle="tile 0 runs 1 step")
+    # Last objects: valid on steps >= 2 (without carried at steps == 2; with or without carried at steps >= 3),
+    # refused on steps == 1 and refused with carried on steps == 2.
+    _, _, _, _, last_objs = check_recipe(
+        parse_recipe(
+            streamed(carried=[])
+            + field("last", "tile=0;file=last.o;symbol=l")
+            + field("last", "tile=1;file=last.o;symbol=l")
+        ),
+        "npu2",
+    )
+    assert last_objs[0]["carried"] is None and last_objs[0]["last"]["file"] == "last.o"
+    refused(
+        streamed() + field("last", "tile=0;file=last.o;symbol=l"),
+        needle="tile 0 runs 2 steps with a last object; it takes no carried object",
+    )
+    refused(
+        recipe() + field("last", "tile=0;file=core-a.o;symbol=s"),
+        needle="tile 0 runs 1 step; it takes no last object",
+    )
+    refused(
+        streamed(carried=[])
+        + field("last", "tile=0;file=last.o;symbol=l")
+        + field("last", "tile=0;file=last.o;symbol=l"),
+        needle="has none to take",
+    )
+    three_step_fifos = [
+        "index=0;producer=host.0.0.1x3x2x2.0x2x6x1;consumers=tile.0.0;depth=2;elems=4;per_run=3;elem=F32",
+        "index=1;producer=tile.0.1;consumers=host.1.0.1x1x1x6.0x0x0x1;depth=2;elems=6;per_run=1;elem=F32",
+    ]
+    three_step = (
+        recipe(
+            tiles=["index=0;ports=0,1;steps=3;scratch=6:F32"],
+            fifos=three_step_fifos,
+            arenas=["index=0;access=Read;elem=F32;elements=12", "index=1;access=Write;elem=F32;elements=6"],
+            bindings=[
+                "index=0;element=F32;access=Read;dims=[2, 6];accessed=12;arena=0;offset=0",
+                "index=1;element=F32;access=Write;dims=[2, 3];accessed=6;arena=1;offset=0",
+            ],
+            objects=["tile=0;file=first.o;symbol=f"],
+        )
+        + field("carried", "tile=0;file=carry.o;symbol=c")
+        + field("last", "tile=0;file=last.o;symbol=l")
+    )
+    _, _, _, _, objs3 = check_recipe(parse_recipe(three_step), "npu2")
+    assert objs3[0]["first"]["file"] == "first.o"
+    assert objs3[0]["carried"]["file"] == "carry.o"
+    assert objs3[0]["last"]["file"] == "last.o"
     # BF16, moved as stored: two elements to a transfer unit
     half_bindings = [
         "index=0;element=Bf16;access=Read;dims=[3, 4];accessed=12;arena=0;offset=0",

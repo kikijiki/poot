@@ -13,9 +13,6 @@ use poot_graph_plan::{
 };
 use poot_target::KernelCompiler;
 
-/// The directory, beside a kernel cache's entries, that keeps its register verdicts.
-const VERDICTS: &str = "register-verdicts";
-
 /// Why a device has no registers for a kernel.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum KernelRegistersError {
@@ -95,7 +92,7 @@ pub(crate) fn register_feedback(
     kernels: KernelCache,
     max_artifact_bytes: std::num::NonZeroU64,
 ) -> RegisterFeedback {
-    let verdicts = kernels.subdirectory(VERDICTS);
+    let verdicts = kernels.register_verdicts();
     let lowered = LoweredRegisters {
         device,
         kernels,

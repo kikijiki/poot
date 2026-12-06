@@ -52,11 +52,17 @@ impl PauseOnSettleSleep {
 }
 
 impl Clock for PauseOnSettleSleep {
-    fn elapsed(&self) -> Duration {
-        Duration::from_secs(self.slept.load(Ordering::SeqCst))
+    fn now(&self) -> crate::clock::Timestamp {
+        crate::clock::Timestamp::from_secs(self.slept.load(Ordering::SeqCst) as i64)
     }
 
-    fn sleep(&self, d: Duration) {
+    fn monotonic(&self) -> crate::clock::Tick {
+        crate::clock::Tick::from_secs(self.slept.load(Ordering::SeqCst))
+    }
+
+    fn sleep_until(&self, target: crate::clock::Tick) {
+        let now = self.monotonic();
+        let d = target.saturating_duration_since(now);
         let _ = self.entered.try_send(());
         let unwind = self.release.lock().unwrap().recv().unwrap_or(false);
         if unwind {

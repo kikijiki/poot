@@ -113,10 +113,10 @@ pub(crate) fn check_input<'a>(
         }
     }
     if !crate::lanes::lane_holds_host(view.dtype(), slot.storage) {
-        return Err(BindError::Lane {
+        return Err(BindError::Storage {
             key: slot.key.clone(),
-            expected: slot.aval.dtype,
-            got: view.dtype(),
+            dtype: view.dtype(),
+            storage: slot.storage,
         });
     }
     Ok(view.bytes())

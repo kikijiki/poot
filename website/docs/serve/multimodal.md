@@ -46,4 +46,4 @@ cargo run --release -p poot-llm --features cli --bin poot -- \
   --mmproj <path-to-mmproj.gguf> --backend rocm
 ```
 
-`--backend` is `wgpu`, `rocm`, `ptx`, `vulkan` or `auto` (the default). The library path is `ModelHandle::load` (with `LoadOptions::mmproj` for GGUF sidecar projectors) and `poot_llm::FrontEndSession`.
+`--backend` is `wgpu`, `rocm`, `ptx`, `vulkan`, `vpu` or `xdna` (an NPU, in builds with those features; see [NPU Offload](../architecture/npu.mdx)), or `auto` (the default). The library path is `ModelHandle::load` (with `LoadOptions::mmproj` for GGUF sidecar projectors) and `poot_llm::FrontEndSession`.

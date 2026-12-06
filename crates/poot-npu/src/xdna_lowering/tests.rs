@@ -970,11 +970,12 @@ fn compile_refusal(
     }
 }
 
-/// POOT-1665: under the default operand-precision policy the precision pass narrows an AIE matmul to bf16
-/// wherever the matrix unit's schedule plans it (an F32 `A` over a BF16 or an F32 `B`), and the planner puts it
-/// on the unit; under `Exact`, or where no tiling cuts into whole fragments, an F32 matmul keeps the scalar
-/// schedule. A BF16 operand has no schedule off the unit: read exactly it is refused as `DtypeLowering`, and one
-/// the unit cannot cut is refused with the unit's own refusal. A BF16 result has no AIE schedule.
+/// POOT-1665, POOT-1666: under the default operand-precision policy the precision pass narrows an AIE matmul
+/// to bf16 wherever the matrix unit's schedule plans it (an F32 `A` over a BF16 or an F32 `B` to F32, and a
+/// BF16 `A` over a BF16 `B` to BF16), and the planner puts it on the unit; under `Exact`, or where no tiling
+/// cuts into whole fragments, an F32 matmul keeps the scalar schedule. A BF16 operand has no schedule off the
+/// unit: read exactly it is refused as `DtypeLowering`, and one the unit cannot cut is refused with the unit's
+/// own refusal.
 ///
 /// Mutation: answer `None` for an AIE target in `Target::fragment_units`: the BF16 weight is refused as
 /// `DtypeLowering` where the first case expects the matrix unit's schedule. Mutation: answer `Ok(true)` in
@@ -987,6 +988,7 @@ fn a_narrowed_matmul_plans_on_the_aie_matrix_unit() {
     let fragments = |b| AieMultiply::Bf16Fragments {
         a: FragmentOperand::F32,
         b,
+        out: FragmentOperand::F32,
     };
     let narrow = OperandPrecision::Narrow(FragmentDtype::Bf16);
     for (weight, operand) in [
@@ -1040,8 +1042,135 @@ fn a_narrowed_matmul_plans_on_the_aie_matrix_unit() {
         )),
         Capability::DtypeLowering
     );
+    // BF16 x BF16 -> BF16: refused under Exact (no scalar schedule), planned on the matrix unit under DEFAULT
+    // (no scratch when k_steps == 1; F32 tile-local scratch + last body when K-streamed).
     let bf16 = matmul_graph(vec![16, 64], vec![64, 32], DType::BF16);
     assert_eq!(aie_refusal(&bf16), Capability::DtypeLowering);
+    let target = Target::Npu(NpuTarget::Aie {
+        target: AieTargetId::Xdna2,
+        caps: xdna_like_caps(),
+    });
+    let bf16_opts = |policy| {
+        poot_graph_plan::CompileOptions {
+            npu: Some(npu_lowering()),
+            ..poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
+        }
+        .with_matmul_precision(policy)
+    };
+    let single_bf16 =
+        poot_graph_plan::compile(&bf16, &target, &bf16_opts(MatmulPrecision::DEFAULT)).unwrap();
+    assert_eq!(
+        contraction_of(&single_bf16),
+        (
+            narrow,
+            AieMultiply::Bf16Fragments {
+                a: FragmentOperand::Bf16,
+                b: FragmentOperand::Bf16,
+                out: FragmentOperand::Bf16,
+            },
+            (1, 1),
+        )
+    );
+    let (single_recipe, single_progs) =
+        super::region_link(&single_bf16, &single_bf16.regions()[0]).unwrap();
+    assert!(single_recipe.tiles()[0].scratch.is_empty());
+    assert!(single_progs[0].carried.is_none() && single_progs[0].last.is_none());
+
+    let streamed_bf16_g = matmul_graph(vec![8, 2048], vec![2048, 64], DType::BF16);
+    let streamed_bf16 = poot_graph_plan::compile(
+        &streamed_bf16_g,
+        &target,
+        &bf16_opts(MatmulPrecision::DEFAULT),
+    )
+    .unwrap();
+    let (streamed_recipe, streamed_progs) =
+        super::region_link(&streamed_bf16, &streamed_bf16.regions()[0]).unwrap();
+    assert_eq!(
+        streamed_recipe.tiles()[0].scratch,
+        vec![crate::AieScratch {
+            elements: 8 * 64,
+            element: poot_target::AieElement::F32,
+        }]
+    );
+    assert!(streamed_progs[0].carried.is_some() && streamed_progs[0].last.is_some());
+}
+
+/// POOT-1666 SC-002: the tile-local `F32` scratch buffer of a K-streamed `BF16`-result contraction counts in
+/// the tile-local byte budget before linking.
+///
+/// - On `[1, 16] x [16, 8]` `BF16` (`M = 1` and `N = 8` cannot be split further): `k_steps = 1` needs 608 B,
+///   while `k_steps = 2` needs 320 B of FIFOs plus 32 B of `F32` scratch (352 B total). At a 352 B budget it
+///   plans with `k_steps = 2` and no `carried` body (`first` + `last`); at a 336 B budget (which fits only
+///   without scratch) planning refuses with `Capability::AieSchedule`.
+/// - On real XDNA2's 64,512 B budget, `[960, 4096] x [4096, 8]` `BF16` fits on 1 tile ONLY without its
+///   30,720 B `F32` scratch (61,696 B FIFOs <= 64,512 B; 92,416 B with scratch > 64,512 B), so `choose_tiling`
+///   splits it across 2 tiles instead of emitting an oversized 1-tile recipe.
+///
+/// Mutation: drop tile-local scratch from `busiest_tile_bytes` and `search_invocation`; the 336 B shape plans
+/// instead of returning `Capability::AieSchedule`, and the 960 x 4096 x 8 shape picks 1 tile (92,416 B > 64 KB).
+#[test]
+fn bf16_result_scratch_counts_in_the_tile_local_budget() {
+    use poot_graph_ir::MatmulPrecision;
+    use poot_kernelgen::{AieMultiply, ContractionTiling, FragmentOperand};
+
+    let multiply = AieMultiply::Bf16Fragments {
+        a: FragmentOperand::Bf16,
+        b: FragmentOperand::Bf16,
+        out: FragmentOperand::Bf16,
+    };
+    let g_tight = matmul_graph(vec![1, 16], vec![16, 8], DType::BF16);
+    let compile_budget = |bytes: u32| {
+        let mut caps = xdna_like_caps();
+        caps.tile_local_bytes = Queried::Known(bytes);
+        let target = Target::Npu(NpuTarget::Aie {
+            target: AieTargetId::Xdna2,
+            caps,
+        });
+        poot_graph_plan::compile(
+            &g_tight,
+            &target,
+            &poot_graph_plan::CompileOptions {
+                npu: Some(npu_lowering()),
+                ..poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
+            }
+            .with_matmul_precision(MatmulPrecision::DEFAULT),
+        )
+    };
+    // 352 B = 320 B FIFOs + 32 B F32 scratch: plans as 1 tile x 2 K steps (`first` + `last`, no `carried`).
+    let ok = compile_budget(352).expect("352 B fits 320 B FIFOs + 32 B scratch");
+    assert_eq!(contraction_of(&ok).2, (1, 2));
+    let (recipe, progs) = super::region_link(&ok, &ok.regions()[0]).unwrap();
+    assert_eq!(recipe.tile_local_bytes(), 352);
+    assert!(progs[0].carried.is_none() && progs[0].last.is_some());
+
+    // 336 B fits 320 B FIFOs ONLY without the 32 B scratch -> refused with `Capability::AieSchedule`.
+    assert_eq!(
+        compile_refusal(compile_budget(336)),
+        Capability::AieSchedule
+    );
+
+    // On real XDNA2's 64,512 B budget, `[960, 4096] x [4096, 8]` fits 1 tile without scratch (61,696 B)
+    // and overflows with scratch (92,416 B).
+    let caps = xdna_like_caps();
+    let one_tile = ContractionTiling::new(960, 4096, 8, 1, 512).unwrap();
+    let abi = contraction_abi(one_tile, multiply).unwrap();
+    let one_tile_recipe =
+        contraction_recipe(one_tile, multiply, abi, [0, 1, 2], AieTargetId::Xdna2).unwrap();
+    assert_eq!(one_tile_recipe.tile_local_bytes(), 92_416);
+    assert_eq!(
+        super::validate_region_recipe(&one_tile_recipe, &caps),
+        Err(AieLimitRefusal::Exceeded {
+            resource: "link recipe tile-local bytes",
+            needed: 92_416,
+            available: 64_512,
+        })
+    );
+    let chosen = super::choose_tiling([1, 960, 4096, 8], multiply, AieTargetId::Xdna2, &caps)
+        .expect("960x4096x8 splits across tiles");
+    assert!(
+        chosen.tiles() > 1 || chosen.invocations() > 1,
+        "1-tile cut overflows with scratch, got {chosen:?}"
+    );
 }
 
 /// POOT-1665: the matrix unit's tiling is chosen like the scalar one's, over its smaller BF16 weight, cutting
@@ -1085,6 +1214,7 @@ fn the_matrix_units_windows_deliver_its_fragment_blocks() {
     let multiply = AieMultiply::Bf16Fragments {
         a: FragmentOperand::F32,
         b: FragmentOperand::Bf16,
+        out: FragmentOperand::F32,
     };
     let abi = contraction_abi(tiling, multiply).unwrap();
     let recipe = contraction_recipe(tiling, multiply, abi, [0, 1, 2], AieTargetId::Xdna2).unwrap();

@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use poot_target::{BufferStorage, ElementKind, LogicalDType};
+use poot_target::BufferStorage;
 use poot_tensor::DType;
 
 /// Why a stored dense weight cannot land in its planned lane.
@@ -209,13 +209,16 @@ pub(crate) fn encode_words(bytes: &[u8]) -> Vec<u8> {
 /// Whether a buffer planned as `planned` holds host values of `dtype` bit for bit (slots, computed consts,
 /// pool maps and state rows): their bytes are then written as they are, and never converted.
 pub(crate) fn lane_holds_host(dtype: DType, planned: BufferStorage) -> bool {
-    matches!(
-        (dtype, planned.element(), planned.dtype()),
-        (DType::F32, ElementKind::F32, LogicalDType::F32)
-            | (DType::I32, ElementKind::I32, LogicalDType::I32)
-            // Native F16 words: a target that computes in F16 (an Intel NPU) stores an F16 slot as it is.
-            | (DType::F16, ElementKind::F16, LogicalDType::F16)
-    )
+    let expected = match dtype {
+        DType::F32 => BufferStorage::f32(),
+        DType::I32 => BufferStorage::i32(),
+        // Native two-byte floats: a target that stores F16 (Intel NPU, GPU) or BF16 (XDNA2, GPU) in
+        // dense two-byte elements holds a slot or state row of that dtype as it is.
+        DType::F16 => BufferStorage::f16(),
+        DType::BF16 => BufferStorage::bf16(),
+        _ => return false,
+    };
+    planned == expected
 }
 
 #[cfg(test)]
@@ -250,12 +253,34 @@ mod tests {
     /// A slot or computed const lands in the lane it is planned in, bit for bit: F16 words in a native F16
     /// buffer (an Intel NPU's lane), and never in a lane of another width.
     ///
-    /// Mutation: drop the `(F16, F16, F16)` arm of `lane_holds_host`; the native F16 lane holds nothing.
+    /// Mutation: drop the `DType::F16` arm of `lane_holds_host`; the native F16 lane holds nothing.
     #[test]
     fn a_host_f16_view_lands_only_in_the_native_f16_lane() {
         assert!(lane_holds_host(DType::F16, BufferStorage::f16()));
+        assert!(!lane_holds_host(DType::F16, BufferStorage::f16_packed()));
         assert!(!lane_holds_host(DType::F16, BufferStorage::f32()));
         assert!(!lane_holds_host(DType::F32, BufferStorage::f16()));
+    }
+
+    /// POOT-1731: a BF16 slot or state row lands bit for bit in a dense two-byte BF16 buffer (XDNA2, ROCm, PTX),
+    /// and never in a word-packed `bf16_packed` lane or a lane of another dtype or layout.
+    ///
+    /// Mutation: drop the `DType::BF16` arm of `lane_holds_host`; the native BF16 lane holds nothing.
+    #[test]
+    fn a_host_bf16_view_lands_only_in_the_native_bf16_lane() {
+        assert!(lane_holds_host(DType::BF16, BufferStorage::bf16()));
+        assert!(!lane_holds_host(DType::BF16, BufferStorage::bf16_packed()));
+        assert!(!lane_holds_host(DType::BF16, BufferStorage::f16()));
+        assert!(!lane_holds_host(DType::BF16, BufferStorage::f32()));
+        assert!(!lane_holds_host(DType::F32, BufferStorage::bf16()));
+        assert!(!lane_holds_host(
+            DType::BF16,
+            BufferStorage::new(
+                poot_target::ElementKind::Bf16,
+                poot_target::LogicalDType::Bf16,
+                poot_target::StorageLayout::Bf16Packed,
+            )
+        ));
     }
 
     /// POOT-1535: a BF16 weight has no encoding into the f16 lane: the bytes land as stored, or not at all. The f16

@@ -94,7 +94,11 @@ counts every retained arena.
 ## The executor contract
 
 `poot-executor` holds the backend-neutral contract: one generic `Engine<D>` over a per-backend `Device` trait implements an
-object-safe `Executor`, so the driver never branches on a backend.
+object-safe `Executor`, so the driver never branches on a backend. For multi-GPU groups (layer pipeline, tensor parallel) and
+heterogeneous width splits (such as an Intel NPU beside an iGPU), `Coordinator` implements the same `Executor` trait across
+devices of different types, coordinating carried state from one per-executable `ResidencyPlan` via `StateExchange::Shared`
+(zero-copy export and import, such as dma-buf) or `StateExchange::Staged` (planned gather, transfer and scatter handoffs over
+`Route::Peer` or `Route::HostStaged`).
 
 | Item | Members |
 | --- | --- |

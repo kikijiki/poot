@@ -23,7 +23,9 @@ pub use aie::{
     AieContractionSchedule, AieMultiply, ContractionTiling, FRAGMENT, FragmentBlocks,
     FragmentOperand, aie_contraction_schedule, contraction_contract, fragment_contraction_contract,
 };
-pub(crate) use aie::{fragment_tile_program, scalar_transposed_tile_program};
+pub(crate) use aie::{
+    fragment_contraction_bf16_contract, fragment_tile_program, scalar_transposed_tile_program,
+};
 use cost::ContractionCost;
 pub use cost::CostTerms;
 pub use cost::GemvShape;

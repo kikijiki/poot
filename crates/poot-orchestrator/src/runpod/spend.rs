@@ -1435,12 +1435,20 @@ mod tests {
     }
 
     impl Clock for Rig {
-        fn elapsed(&self) -> Duration {
-            Duration::from_secs(self.clock.secs().max(0) as u64)
+        fn now(&self) -> crate::clock::Timestamp {
+            crate::clock::Timestamp::from_secs(self.clock.secs())
         }
 
-        fn sleep(&self, d: Duration) {
-            self.clock.0.fetch_add(d.as_secs() as i64, Ordering::SeqCst);
+        fn monotonic(&self) -> crate::clock::Tick {
+            crate::clock::Tick::from_secs(self.clock.secs().max(0) as u64)
+        }
+
+        fn sleep_until(&self, target: crate::clock::Tick) {
+            let now = self.monotonic();
+            let delta = target.saturating_duration_since(now).as_secs() as i64;
+            if delta > 0 {
+                self.clock.0.fetch_add(delta, Ordering::SeqCst);
+            }
         }
     }
 
@@ -2670,6 +2678,10 @@ mod tests {
                 if mock.count("GET /v2/account/limits") >= from + 3 {
                     return;
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "legacy background ticker test polls real thread"
+                )]
                 std::thread::sleep(Duration::from_millis(10));
             }
             panic!("the ticker stopped ticking");
@@ -2767,6 +2779,10 @@ mod tests {
                 SpendGuard::new(rp, &db, holding(1), roomy(), || 1_000_000 + 2 * HOUR).tick()
             }));
             // Long enough for a tick that does not wait to have read the old limit and sent its delete.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "legacy background ticker test waits on real thread"
+            )]
             std::thread::sleep(Duration::from_millis(500));
             assert_eq!(mock.count(DELETE_POD_1), 0, "deleted under the claim");
             Ok(())
@@ -2909,6 +2925,10 @@ mod tests {
                 if mock.count(request) >= min_count {
                     return;
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "legacy background ticker test polls real thread"
+                )]
                 std::thread::sleep(Duration::from_millis(10));
             }
         };

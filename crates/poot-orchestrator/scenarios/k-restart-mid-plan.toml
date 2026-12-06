@@ -1,0 +1,51 @@
+# Scenario k (design 9.5, SC-011): orchestrator restart mid-plan across every action boundary.
+# Includes a 1.8 GB background upload at 3 MB/s (spanning ~20 ticks with tick duration <= 60s),
+# commit-before-act lease + detached sweep reattach/recovery, host-identity check, and clean teardown.
+id = "k-restart-mid-plan"
+description = "Orchestrator crash & restart at every action boundary preserves invariants 1-8 across 8 seeds"
+mode = "action_loop"
+seed = 0
+balance_usd = 25.0
+billing_mode = "PREPAID"
+budget_usd = 5.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 120
+provision_timeout_s = 600
+poll_interval_s = 15
+
+[[foreign_pods]]
+id = "foreign-pod-k"
+name = "other-db-pod-1"
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+sweep_duration_secs = 120
+
+[[jobs]]
+id = "job-k"
+kind = "bench"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+repeats = 2
+upload_bytes = 1800000000
+job_budget_secs = 1800
+
+[expect]
+outcome = "completed"
+pods_created_min = 1
+pods_created_max = 1
+max_tick_virtual_secs = 60

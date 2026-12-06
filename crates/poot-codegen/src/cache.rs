@@ -20,13 +20,13 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use poot_kernel_ir::Body;
-use poot_runtime_common::{PrivateDir, PrivateFile};
+use poot_runtime_common::{PrivateDir, PrivateDirError, PrivateFile};
 
 use crate::{
     CodegenError, CodegenTarget, CompiledArtifact, EmitError, Toolchain, capability,
     codegen_source_hash,
 };
-use poot_target::Backend;
+use poot_target::{Backend, KernelCompiler};
 
 /// The 128-bit content identity of one compiled kernel: a blake3 hash over the target (its whole `Debug`
 /// form, so an AMD arch's wavefront width counts), the target's [`CodegenSupport`](crate::CodegenSupport) (what
@@ -194,13 +194,42 @@ const EPOCH_SIDECAR: &str = "EPOCH";
 /// An entry is written in seconds, so an older one belongs to a process that died.
 const TEMPORARY_MIN_AGE: Duration = Duration::from_secs(60 * 60);
 
+/// A regular entry (a compiled kernel, an AIE linked bundle or a register verdict) inside a surviving epoch
+/// directory is removed once nothing has loaded or written it for this long. Edits outside `poot-codegen`
+/// (`poot-kernel-ir`, `poot-tensor`, `poot-target`) change the emitted IR and add entries under the same
+/// epoch while keeping the epoch's sidecar warm; aging individual entries bounds what an active epoch holds.
+const ENTRY_MIN_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// How old an entry's modification time gets before a hit sets it to now, bounding last-use tracking to the
+/// `fstat` the read already does and at most one `futimens` per hour per entry.
+const ENTRY_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// The subdirectory beside an `<mcpu>` directory's kernel entries where register verdicts are kept
+/// (`<mcpu>/register-verdicts/<compiler>/<lowering>`).
+const REGISTER_VERDICTS_DIR: &str = "register-verdicts";
+
 /// What one prune of a kind root did. Failures are counted and logged, never returned as errors: cleanup
 /// is housekeeping and must not fail the compile that triggered it.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct PruneReport {
     removed_epochs: usize,
+    removed_entries: usize,
     removed_temporaries: usize,
     failures: usize,
+}
+
+/// Record that the open cache entry `file` was read as a hit, refreshing its modification time once the
+/// recorded one is at least [`ENTRY_REFRESH_INTERVAL`] old. Shared by kernel entries and register verdicts.
+pub fn record_entry_use(file: &File) -> io::Result<()> {
+    refresh_modified(file, SystemTime::now(), ENTRY_REFRESH_INTERVAL)
+}
+
+fn refresh_modified(file: &File, now: SystemTime, interval: Duration) -> io::Result<()> {
+    let modified = file.metadata()?.modified()?;
+    if age(now, modified) >= interval {
+        file.set_modified(now)?;
+    }
+    Ok(())
 }
 
 /// When epoch directory `dir` was last in use: the mtime of its `EPOCH` sidecar, which creation writes and
@@ -219,15 +248,7 @@ fn epoch_recency(dir: &Path) -> Option<SystemTime> {
 fn refresh_epoch_sidecar(epoch: &PrivateDir, entries: &Path) {
     let now = SystemTime::now();
     let refreshed = match epoch.open_file(EPOCH_SIDECAR) {
-        Ok(PrivateFile::Open(sidecar)) => sidecar
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .and_then(|modified| {
-                if age(now, modified) < SIDECAR_REFRESH_INTERVAL {
-                    return Ok(());
-                }
-                sidecar.set_modified(now)
-            }),
+        Ok(PrivateFile::Open(sidecar)) => refresh_modified(&sidecar, now, SIDECAR_REFRESH_INTERVAL),
         Ok(PrivateFile::Absent) => Ok(()),
         Ok(PrivateFile::Refused(refused)) => Err(io::Error::other(refused)),
         Err(error) => Err(error),
@@ -256,42 +277,46 @@ fn age(now: SystemTime, modified: SystemTime) -> Duration {
 }
 
 /// Bound the disk the held kind root `kind` (`<base>/<kind>`, `root` as named) holds: remove epoch directories
-/// beyond the newest [`RETAINED_EPOCHS`] that are also older than [`EPOCH_MIN_AGE`], then abandoned temporaries
-/// inside the directories that remain. `current` is never removed.
+/// beyond the newest [`RETAINED_EPOCHS`] that are also older than [`EPOCH_MIN_AGE`], then unused entries
+/// ([`ENTRY_MIN_AGE`]) and abandoned temporaries ([`TEMPORARY_MIN_AGE`]) inside the epoch directories that
+/// remain. `current` is never removed as a whole epoch.
 ///
 /// Only a real directory (not a symlink) directly under the root that carries a regular `EPOCH` sidecar
-/// is an epoch; anything else under the root is left alone, and every removal is of a name read from the held
-/// root itself. A failed removal is counted and logged and the walk continues.
+/// is an epoch; anything else under the root is left alone, and every walk and removal goes through the held
+/// [`PrivateDir`] handles. A failed removal is counted and logged and the walk continues.
 fn prune_kind_root(kind: &PrivateDir, root: &Path, current: &str, now: SystemTime) -> PruneReport {
     let mut report = PruneReport::default();
     let Ok(entries) = kind.entries() else {
         return report;
     };
-    let mut surviving: Vec<PathBuf> = Vec::new();
-    let mut epochs: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut surviving: Vec<String> = Vec::new();
+    let mut epochs: Vec<(SystemTime, String, PathBuf)> = Vec::new();
     for entry in entries
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
     {
         let dir = entry.path();
-        if entry.file_name() == current {
-            surviving.push(dir);
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name == current {
+            surviving.push(name);
         } else if std::fs::symlink_metadata(dir.join(EPOCH_SIDECAR))
             .is_ok_and(|m| m.file_type().is_file())
             && let Some(recency) = epoch_recency(&dir)
         {
-            epochs.push((recency, dir));
+            epochs.push((recency, name, dir));
         }
     }
     // Newest first; the name breaks ties so the order is deterministic.
     epochs.sort_by(|a, b| b.cmp(a));
 
     let mut doomed = Vec::new();
-    for (rank, (recency, dir)) in epochs.into_iter().enumerate() {
+    for (rank, (recency, name, dir)) in epochs.into_iter().enumerate() {
         if rank >= RETAINED_EPOCHS && age(now, recency) >= EPOCH_MIN_AGE {
             doomed.push(dir);
         } else {
-            surviving.push(dir);
+            surviving.push(name);
         }
     }
     // Oldest first, so a failure part way leaves the newest directories in place.
@@ -305,45 +330,131 @@ fn prune_kind_root(kind: &PrivateDir, root: &Path, current: &str, now: SystemTim
             }
         }
     }
-    for epoch_dir in surviving {
-        prune_temporaries(&epoch_dir, root, now, &mut report);
+    for epoch_name in surviving {
+        match kind.open_existing_dir(&epoch_name) {
+            Ok(Some(epoch_dir)) => prune_epoch_dir(&epoch_dir, root, now, &mut report),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(?root, epoch = epoch_name, %error, "could not open a kernel cache epoch directory to prune it");
+                report.failures += 1;
+            }
+        }
     }
     report
 }
 
-/// Remove the temporaries older than [`TEMPORARY_MIN_AGE`] from the `<mcpu>` directories of one epoch under
-/// `root`.
-fn prune_temporaries(epoch_dir: &Path, root: &Path, now: SystemTime, report: &mut PruneReport) {
-    let Ok(arch_dirs) = std::fs::read_dir(epoch_dir) else {
+/// Prune unused entries ([`ENTRY_MIN_AGE`]) and abandoned temporaries ([`TEMPORARY_MIN_AGE`]) from the
+/// `<mcpu>` directories (and their `register-verdicts/<compiler>` subdirectories) of one surviving epoch.
+fn prune_epoch_dir(epoch_dir: &PrivateDir, root: &Path, now: SystemTime, report: &mut PruneReport) {
+    let Ok(arch_dirs) = epoch_dir.entries() else {
         return;
     };
-    for arch_dir in arch_dirs
+    for arch_entry in arch_dirs
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
     {
-        let Ok(files) = std::fs::read_dir(arch_dir.path()) else {
+        let Some(arch_name) = arch_entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        for file in files.flatten() {
-            let abandoned = file.file_type().is_ok_and(|t| t.is_file())
-                && file
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| PrivateDir::temporary_for(name).is_some())
-                && file
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|modified| age(now, modified) >= TEMPORARY_MIN_AGE);
-            if !abandoned {
+        let arch_dir = match epoch_dir.open_existing_dir(&arch_name) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(?root, arch = arch_name, %error, "could not open a kernel cache target directory to prune it");
+                report.failures += 1;
                 continue;
             }
-            match std::fs::remove_file(file.path()) {
-                Ok(()) => report.removed_temporaries += 1,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    tracing::warn!(?root, name = ?file.file_name(), %error, "could not remove an abandoned kernel cache temporary");
-                    report.failures += 1;
-                }
+        };
+        prune_dir_files(&arch_dir, root, now, is_cache_entry_name, report);
+        prune_verdicts_in(&arch_dir, root, now, report);
+    }
+}
+
+fn prune_verdicts_in(
+    arch_dir: &PrivateDir,
+    root: &Path,
+    now: SystemTime,
+    report: &mut PruneReport,
+) {
+    let verdicts_dir = match arch_dir.open_existing_dir(REGISTER_VERDICTS_DIR) {
+        Ok(Some(dir)) => dir,
+        Ok(None) | Err(PrivateDirError::NotADirectory(_)) => return,
+        Err(error) => {
+            tracing::warn!(?root, %error, "could not open register-verdicts cache directory to prune it");
+            report.failures += 1;
+            return;
+        }
+    };
+    let Ok(compilers) = verdicts_dir.entries() else {
+        return;
+    };
+    for compiler_entry in compilers
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+    {
+        let Some(compiler_name) = compiler_entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_verdict_compiler_dir_name(&compiler_name) {
+            continue;
+        }
+        let compiler_dir = match verdicts_dir.open_existing_dir(&compiler_name) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(?root, compiler = compiler_name, %error, "could not open register-verdicts compiler directory to prune it");
+                report.failures += 1;
+                continue;
+            }
+        };
+        prune_dir_files(&compiler_dir, root, now, is_verdict_entry_name, report);
+    }
+}
+
+/// Remove from `dir` the regular entry files (`is_entry`) unused for at least [`ENTRY_MIN_AGE`] and the
+/// regular temporary files ([`PrivateDir::temporary_for`]) untouched for at least [`TEMPORARY_MIN_AGE`].
+/// Foreign regular files, symlinks and subdirectories are never touched.
+fn prune_dir_files(
+    dir: &PrivateDir,
+    root: &Path,
+    now: SystemTime,
+    is_entry: fn(&str) -> bool,
+    report: &mut PruneReport,
+) {
+    let Ok(files) = dir.entries() else {
+        return;
+    };
+    for file in files.flatten() {
+        // `DirEntry::file_type` and `DirEntry::metadata` inspect the link itself and never follow a symlink.
+        if !file.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let Some(name) = file.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let (min_age, is_temp) = if is_entry(&name) {
+            (ENTRY_MIN_AGE, false)
+        } else if PrivateDir::temporary_for(&name).is_some() {
+            (TEMPORARY_MIN_AGE, true)
+        } else {
+            continue;
+        };
+        let stale = file
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|m| m.modified().ok())
+            .is_some_and(|modified| age(now, modified) >= min_age);
+        if !stale {
+            continue;
+        }
+        match dir.remove_file(&name) {
+            Ok(()) if is_temp => report.removed_temporaries += 1,
+            Ok(()) => report.removed_entries += 1,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(?root, name, %error, "could not remove a stale kernel cache file");
+                report.failures += 1;
             }
         }
     }
@@ -519,9 +630,13 @@ pub struct KernelKey {
 
 impl KernelKey {
     /// The key of an artifact an external compiler (the NPU's linker) builds and names itself: `name` is the
-    /// entry's file name and `id` its identity. The epoch is not part of it, so every input to that
-    /// compiler's output must be in `id`.
+    /// entry's file name (`a<32-hex digest>.aie`) and `id` its identity. The epoch is not part of it, so
+    /// every input to that compiler's output must be in `id`.
     pub fn artifact(name: String, id: KernelId) -> Self {
+        debug_assert!(
+            is_cache_entry_name(&name),
+            "external kernel cache entry {name:?} is not a canonical entry name"
+        );
         Self { name, id }
     }
 
@@ -536,6 +651,55 @@ impl KernelKey {
     }
 }
 
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `name` is a canonical entry file name [`KernelCache`] writes in `<mcpu>`: either a byte kernel
+/// (`k<16-hex epoch>-<32-hex kernel id>-<32-hex IR digest>.<ext>`) or an AIE linked bundle
+/// (`a<32-hex core+link digest>.aie`).
+fn is_cache_entry_name(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix('k') {
+        let Some((stem, ext)) = rest.rsplit_once('.') else {
+            return false;
+        };
+        if !matches!(ext, "ptx" | "spv" | "o" | "hsaco") {
+            return false;
+        }
+        let mut parts = stem.split('-');
+        return matches!(
+            (parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some(epoch), Some(id), Some(ir), None)
+                if is_lower_hex(epoch, 16) && is_lower_hex(id, 32) && is_lower_hex(ir, 32)
+        );
+    }
+    name.strip_prefix('a')
+        .and_then(|rest| rest.strip_suffix(".aie"))
+        .is_some_and(|digest| is_lower_hex(digest, 32))
+}
+
+/// Directory name under `register-verdicts/` for `compiler`'s verdicts (16 lowercase hex digits).
+pub fn verdict_compiler_dir(compiler: KernelCompiler) -> String {
+    let name = blake3::hash(format!("{compiler:?}").as_bytes()).to_hex()[..16].to_owned();
+    debug_assert!(is_verdict_compiler_dir_name(&name));
+    name
+}
+
+fn is_verdict_compiler_dir_name(name: &str) -> bool {
+    is_lower_hex(name, 16)
+}
+
+/// Entry file name inside `register-verdicts/<compiler>/` for a probe `lowering` (64 lowercase hex digits).
+pub fn verdict_entry_name(lowering: &str) -> String {
+    let name = blake3::hash(lowering.as_bytes()).to_hex().to_string();
+    debug_assert!(is_verdict_entry_name(&name));
+    name
+}
+
+fn is_verdict_entry_name(name: &str) -> bool {
+    is_lower_hex(name, blake3::OUT_LEN * 2)
+}
+
 /// The 128-bit blake3 digest of emitted LLVM IR, in hex: the half of an entry's name that says what emission
 /// produced.
 fn ir_digest(ir: &str) -> String {
@@ -545,10 +709,12 @@ fn ir_digest(ir: &str) -> String {
 /// The one key function every backend's disk cache uses. Pure: it reads no environment and touches no disk,
 /// so the epoch, target and IR it is given are exactly what scopes the entry.
 fn kernel_entry_key(epoch: &str, target: CodegenTarget, id: KernelId, ir: &str) -> KernelKey {
-    KernelKey {
-        name: format!("k{epoch}-{id}-{}.{}", ir_digest(ir), target.output_ext()),
-        id,
-    }
+    let name = format!("k{epoch}-{id}-{}.{}", ir_digest(ir), target.output_ext());
+    debug_assert!(
+        is_cache_entry_name(&name),
+        "kernel cache key {name:?} is not a canonical entry name"
+    );
+    KernelKey { name, id }
 }
 
 /// blake3 over the key name, the key's id and the artifact bytes. Binding the name means an entry copied or
@@ -590,7 +756,7 @@ impl ArtifactTooLarge {
 /// Read all of an open file of at most `limit` bytes. The length is checked from metadata first and the read
 /// itself is bounded one byte past the limit, so a file that grows or lies about its size is still
 /// refused without being held in memory.
-fn read_bounded(file: File, limit: u64) -> io::Result<Result<Vec<u8>, ArtifactTooLarge>> {
+fn read_bounded(file: &File, limit: u64) -> io::Result<Result<Vec<u8>, ArtifactTooLarge>> {
     let length = file.metadata()?.len();
     if length > limit {
         return Ok(Err(ArtifactTooLarge {
@@ -690,14 +856,19 @@ impl KernelCache {
         self.dirs.as_ref().map(|dirs| dirs.path.as_path())
     }
 
-    /// The directory `name` beside the entries, as private as they are: for what is kept per kernel next to
-    /// them (the planner's register verdicts). `None` on a disabled cache, and where it cannot be had (logged).
-    pub fn subdirectory(&self, name: &str) -> Option<PrivateDir> {
+    /// The directory beside the entries where the planner's register verdicts are kept, as private as the
+    /// entries are, and pruned alongside them. `None` on a disabled cache, and where it cannot be had (logged).
+    pub fn register_verdicts(&self) -> Option<PrivateDir> {
         let dirs = self.dirs.as_ref()?;
         dirs.entries
-            .open_dir(name)
+            .open_dir(REGISTER_VERDICTS_DIR)
             .inspect_err(|error| {
-                tracing::warn!(dir = ?dirs.path, name, %error, "kernel cache subdirectory is unusable");
+                tracing::warn!(
+                    dir = ?dirs.path,
+                    name = REGISTER_VERDICTS_DIR,
+                    %error,
+                    "kernel cache register-verdicts directory is unusable"
+                );
             })
             .ok()
     }
@@ -754,7 +925,7 @@ impl KernelCache {
         let entry_limit = max_artifact_bytes
             .get()
             .saturating_add(ENTRY_HEADER_LEN as u64);
-        let mut bytes = match read_bounded(file, entry_limit) {
+        let mut bytes = match read_bounded(&file, entry_limit) {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(oversize)) => {
                 return Err(ArtifactTooLarge {
@@ -787,6 +958,9 @@ impl KernelCache {
             return Ok(None);
         }
         bytes.drain(..ENTRY_HEADER_LEN);
+        if let Err(error) = record_entry_use(&file) {
+            tracing::warn!(?path, %error, "could not refresh a kernel cache entry's last-use time");
+        }
         if let Some(epoch) = &dirs.epoch {
             refresh_epoch_sidecar(epoch, &dirs.path);
         }
@@ -826,7 +1000,7 @@ impl KernelCache {
         let work = WorkDir::new()?;
         let scratch = work.path().join("out");
         crate::lower(ir, self.target, &scratch, &self.toolchain)?;
-        read_bounded(File::open(&scratch)?, max_artifact_bytes.get())?.map_err(CodegenError::from)
+        read_bounded(&File::open(&scratch)?, max_artifact_bytes.get())?.map_err(CodegenError::from)
     }
 
     /// The artifact for `key`: a verified hit, else `build`'s output, stored before it is returned. A hit
@@ -2019,6 +2193,7 @@ mod tests {
             report,
             PruneReport {
                 removed_epochs: 2,
+                removed_entries: 0,
                 removed_temporaries: 2,
                 failures: 0
             }
@@ -2237,5 +2412,331 @@ mod tests {
             "a hit past the interval must refresh"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Unused regular entries inside a surviving epoch directory (byte kernels, AIE bundles and register
+    /// verdicts) are removed once their modification time exceeds [`ENTRY_MIN_AGE`], while the active epoch
+    /// itself and younger or future-dated entries stay.
+    ///
+    /// Mutations, each red: skip `prune_dir_files` for entries (keep only temporary pruning); treat a time
+    /// ahead of `now` as old.
+    #[test]
+    fn unused_entries_inside_a_live_epoch_are_pruned_while_recent_ones_stay() {
+        let base = unique_tmp("prune-intra-epoch");
+        let _ = std::fs::remove_dir_all(&base);
+        let now = SystemTime::now();
+        let cache = open_under(&base, CodegenTarget::Nvptx);
+        let root = base.join("ptx");
+        let entries_dir = cache.dir().unwrap();
+        let sidecar = layout(&cache)[1].join(EPOCH_SIDECAR);
+        set_mtime(&sidecar, now);
+
+        let stale_key = cache.key(&sample_body("stale_kernel")).unwrap();
+        let recent_key = cache.key(&sample_body("recent_kernel")).unwrap();
+        let future_key = cache.key(&sample_body("future_kernel")).unwrap();
+        cache.store(&stale_key, b"stale").unwrap();
+        cache.store(&recent_key, b"recent").unwrap();
+        cache.store(&future_key, b"future").unwrap();
+        let stale_path = entries_dir.join(stale_key.as_str());
+        let recent_path = entries_dir.join(recent_key.as_str());
+        let future_path = entries_dir.join(future_key.as_str());
+        set_mtime(&stale_path, now - ENTRY_MIN_AGE - DAY);
+        set_mtime(&recent_path, now - ENTRY_MIN_AGE + DAY);
+        set_mtime(&future_path, now + 365 * DAY);
+
+        let stale_aie = KernelKey::artifact(format!("a{:032x}.aie", 1u128), KernelId([1; 16]));
+        let recent_aie = KernelKey::artifact(format!("a{:032x}.aie", 2u128), KernelId([2; 16]));
+        cache.store(&stale_aie, b"stale aie").unwrap();
+        cache.store(&recent_aie, b"recent aie").unwrap();
+        let stale_aie_path = entries_dir.join(stale_aie.as_str());
+        let recent_aie_path = entries_dir.join(recent_aie.as_str());
+        set_mtime(&stale_aie_path, now - ENTRY_MIN_AGE - DAY);
+        set_mtime(&recent_aie_path, now - ENTRY_MIN_AGE + DAY);
+
+        let verdicts = cache.register_verdicts().unwrap();
+        let compiler = KernelCompiler {
+            release: 13_020,
+            compute_capability: (12, 0),
+        };
+        let compiler_name = verdict_compiler_dir(compiler);
+        let compiler_dir = verdicts.open_dir(&compiler_name).unwrap();
+        let stale_verdict = verdict_entry_name("stale-lowering");
+        let recent_verdict = verdict_entry_name("recent-lowering");
+        compiler_dir
+            .publish(&stale_verdict, |f| f.write_all(b"32 0\n"))
+            .unwrap();
+        compiler_dir
+            .publish(&recent_verdict, |f| f.write_all(b"64 0\n"))
+            .unwrap();
+        let compiler_path = entries_dir.join(REGISTER_VERDICTS_DIR).join(&compiler_name);
+        let stale_verdict_path = compiler_path.join(&stale_verdict);
+        let recent_verdict_path = compiler_path.join(&recent_verdict);
+        set_mtime(&stale_verdict_path, now - ENTRY_MIN_AGE - DAY);
+        set_mtime(&recent_verdict_path, now - ENTRY_MIN_AGE + DAY);
+        write_aged(
+            &compiler_path.join(format!("{stale_verdict}.9999.0.tmp")),
+            2 * TEMPORARY_MIN_AGE,
+            now,
+        );
+        write_aged(
+            &compiler_path.join(format!("{recent_verdict}.9999.1.tmp")),
+            Duration::from_secs(60),
+            now,
+        );
+
+        let report = prune(&root, &cache.epoch, now);
+
+        assert_eq!(
+            report,
+            PruneReport {
+                removed_epochs: 0,
+                removed_entries: 3,
+                removed_temporaries: 1,
+                failures: 0,
+            }
+        );
+        assert!(
+            layout(&cache)[1].is_dir() && sidecar.is_file(),
+            "the active epoch stays: {report:?}"
+        );
+        assert!(
+            !stale_path.exists(),
+            "an unused kernel entry past the idle limit must be removed: {report:?}"
+        );
+        assert_eq!(load(&cache, &stale_key), None);
+        assert_eq!(load(&cache, &recent_key).as_deref(), Some(&b"recent"[..]));
+        assert_eq!(load(&cache, &future_key).as_deref(), Some(&b"future"[..]));
+        assert!(!stale_aie_path.exists(), "stale AIE bundle must be removed");
+        assert!(recent_aie_path.exists(), "recent AIE bundle must stay");
+        assert!(
+            !stale_verdict_path.exists(),
+            "stale register verdict must be removed"
+        );
+        assert!(
+            recent_verdict_path.exists(),
+            "recent register verdict must stay"
+        );
+        assert!(
+            !compiler_path
+                .join(format!("{stale_verdict}.9999.0.tmp"))
+                .exists()
+        );
+        assert!(
+            compiler_path
+                .join(format!("{recent_verdict}.9999.1.tmp"))
+                .exists()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A verified cache hit (`load_or_compile` and `load_or_build`) refreshes an aging entry's modification
+    /// time once it is past [`ENTRY_REFRESH_INTERVAL`], so a later prune keeps the used entry while removing
+    /// an unhit sibling of the same initial age. Hits within the interval and corrupted misses do not write.
+    ///
+    /// Mutations, each red: make `record_entry_use` a no-op; refresh on every hit; refresh before verifying
+    /// the header/digest.
+    #[test]
+    fn a_cache_hit_refreshes_an_aging_entry_so_the_prune_keeps_it() {
+        let root = unique_tmp("hit-refreshes-entry");
+        let _ = std::fs::remove_dir_all(&root);
+        let now = SystemTime::now();
+        let llc = scripted_llc(&root.join("tools"), "22.1.5");
+        let toolchain = toolchain_of(&[("POOT_LLC", llc.to_str().unwrap())]);
+        let base = root.join("cache");
+        let cache = KernelCache::open_in(CodegenTarget::Nvptx, &toolchain, &cache_dir_env(&base));
+        let kind_root = base.join("ptx");
+        let entries_dir = cache.dir().unwrap();
+        let mtime = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+
+        let used_body = sample_body("hit_kept");
+        let unused_body = sample_body("unhit_pruned");
+        assert!(cache.load_or_compile(&used_body, ROOMY).unwrap().built());
+        assert!(cache.load_or_compile(&unused_body, ROOMY).unwrap().built());
+
+        let used_aie = KernelKey::artifact(format!("a{:032x}.aie", 10u128), KernelId([10; 16]));
+        cache
+            .load_or_build(&used_aie, ROOMY, || {
+                Ok::<_, CodegenError>(b"bundle".to_vec())
+            })
+            .unwrap();
+
+        let used_path = entries_dir.join(cache.key(&used_body).unwrap().as_str());
+        let unused_path = entries_dir.join(cache.key(&unused_body).unwrap().as_str());
+        let used_aie_path = entries_dir.join(used_aie.as_str());
+        let aged = now - (ENTRY_MIN_AGE - DAY);
+        set_mtime(&used_path, aged);
+        set_mtime(&unused_path, aged);
+        set_mtime(&used_aie_path, aged);
+
+        let hit = cache.load_or_compile(&used_body, ROOMY).unwrap();
+        assert!(!hit.built(), "the cached entry is served");
+        let aie_hit = cache
+            .load_or_build(&used_aie, ROOMY, || -> Result<Vec<u8>, CodegenError> {
+                panic!("cached AIE bundle must hit")
+            })
+            .unwrap();
+        assert!(!aie_hit.built);
+
+        // Corrupted file: miss, no mtime refresh.
+        let corrupt_key = cache.key(&sample_body("corrupt_unhit")).unwrap();
+        let corrupt_path = entries_dir.join(corrupt_key.as_str());
+        std::fs::write(&corrupt_path, b"corrupt").unwrap();
+        set_mtime(&corrupt_path, aged);
+        assert_eq!(load(&cache, &corrupt_key), None);
+        assert_eq!(mtime(&corrupt_path), aged);
+        std::fs::remove_file(&corrupt_path).unwrap();
+
+        prune(&kind_root, &cache.epoch, now + 2 * DAY);
+
+        assert!(
+            used_path.exists() && used_aie_path.exists(),
+            "the hit-refreshed entries must survive the prune"
+        );
+        assert!(
+            !unused_path.exists(),
+            "the unhit sibling of the same initial age must be removed"
+        );
+        assert!(!cache.load_or_compile(&used_body, ROOMY).unwrap().built());
+        assert!(cache.load_or_compile(&unused_body, ROOMY).unwrap().built());
+
+        // Within ENTRY_REFRESH_INTERVAL: no write.
+        let recent = now - Duration::from_secs(10 * 60);
+        set_mtime(&used_path, recent);
+        assert!(!cache.load_or_compile(&used_body, ROOMY).unwrap().built());
+        assert_eq!(mtime(&used_path), recent);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Intra-epoch pruning removes only regular files whose names match canonical kernel, AIE or verdict
+    /// entries: foreign regular files, symlinks (even under canonical entry names or `register-verdicts`) and
+    /// subdirectories (even under canonical entry names) are left untouched.
+    ///
+    /// Mutation: make `is_cache_entry_name` accept any regular file name; foreign regular files are removed.
+    #[test]
+    fn pruning_inside_an_epoch_leaves_foreign_files_symlinks_and_subdirectories_alone() {
+        let base = unique_tmp("prune-foreign-safe");
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = unique_tmp("prune-foreign-outside");
+        let _ = std::fs::remove_dir_all(&outside);
+        private_dirs(&outside.join("verdicts"));
+        let outside_file = outside.join("keep.bin");
+        std::fs::write(&outside_file, b"outside").unwrap();
+        let outside_verdict = outside.join("verdicts").join("c".repeat(64));
+        std::fs::write(&outside_verdict, b"32 0\n").unwrap();
+
+        let now = SystemTime::now();
+        let cache = open_under(&base, CodegenTarget::Nvptx);
+        let root = base.join("ptx");
+        let entries_dir = cache.dir().unwrap();
+
+        // Positive controls: one real stale kernel entry and one real stale verdict entry.
+        let real_stale = cache.key(&sample_body("real_stale")).unwrap();
+        cache.store(&real_stale, b"stale").unwrap();
+        let verdicts = cache.register_verdicts().unwrap();
+        let compiler_name = verdict_compiler_dir(KernelCompiler {
+            release: 13_020,
+            compute_capability: (12, 0),
+        });
+        let compiler_dir = verdicts.open_dir(&compiler_name).unwrap();
+        let real_stale_verdict = verdict_entry_name("real-stale-verdict");
+        compiler_dir
+            .publish(&real_stale_verdict, |f| f.write_all(b"16 0\n"))
+            .unwrap();
+        let compiler_path = entries_dir.join(REGISTER_VERDICTS_DIR).join(&compiler_name);
+
+        // Foreign regular files inside `<mcpu>`.
+        let foreign_files = [
+            "notes.txt".to_string(),
+            "entry.hsaco".to_string(),
+            "k1-0000000000000001.hsaco".to_string(),
+            format!(
+                "k{}-{}-{}.ptx",
+                "0".repeat(16),
+                "A".repeat(32),
+                "0".repeat(32)
+            ),
+            "a0123.aie".to_string(),
+            "notes.tmp".to_string(),
+        ];
+        for name in &foreign_files {
+            std::fs::write(entries_dir.join(name), b"foreign").unwrap();
+        }
+
+        // Symlink and subdirectory under valid canonical kernel entry names.
+        let symlink_key = cache.key(&sample_body("symlink_entry")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, entries_dir.join(symlink_key.as_str())).unwrap();
+        let subdir_key = cache.key(&sample_body("subdir_entry")).unwrap();
+        private_dirs(&entries_dir.join(subdir_key.as_str()));
+        std::fs::write(entries_dir.join(subdir_key.as_str()).join("child"), b"x").unwrap();
+        private_dirs(&entries_dir.join("custom-subdir"));
+        std::fs::write(entries_dir.join("custom-subdir").join("data"), b"y").unwrap();
+
+        // Foreign items inside `register-verdicts/` and `register-verdicts/<compiler>/`.
+        private_dirs(
+            &entries_dir
+                .join(REGISTER_VERDICTS_DIR)
+                .join("not-a-compiler"),
+        );
+        std::fs::write(
+            entries_dir
+                .join(REGISTER_VERDICTS_DIR)
+                .join("not-a-compiler")
+                .join("d".repeat(64)),
+            b"32 0\n",
+        )
+        .unwrap();
+        std::fs::write(compiler_path.join("README"), b"keep").unwrap();
+        std::fs::write(compiler_path.join("A".repeat(64)), b"32 0\n").unwrap();
+        std::os::unix::fs::symlink(&outside_file, compiler_path.join("e".repeat(64))).unwrap();
+        private_dirs(&compiler_path.join("f".repeat(64)));
+
+        // Sibling `<mcpu>` directory whose `register-verdicts` is a symlink to `outside/verdicts`.
+        let sibling_arch = layout(&cache)[1].join("SpirvVulkan");
+        private_dirs(&sibling_arch);
+        std::os::unix::fs::symlink(
+            outside.join("verdicts"),
+            sibling_arch.join(REGISTER_VERDICTS_DIR),
+        )
+        .unwrap();
+
+        let report = prune(&root, &cache.epoch, now + 90 * DAY);
+
+        assert_eq!(
+            report,
+            PruneReport {
+                removed_epochs: 0,
+                removed_entries: 2,
+                removed_temporaries: 0,
+                failures: 0,
+            }
+        );
+        assert!(!entries_dir.join(real_stale.as_str()).exists());
+        assert!(!compiler_path.join(&real_stale_verdict).exists());
+        for name in &foreign_files {
+            assert!(entries_dir.join(name).is_file(), "{name} must stay");
+        }
+        assert!(entries_dir.join(symlink_key.as_str()).is_symlink());
+        assert!(
+            entries_dir
+                .join(subdir_key.as_str())
+                .join("child")
+                .is_file()
+        );
+        assert!(entries_dir.join("custom-subdir").join("data").is_file());
+        assert!(
+            entries_dir
+                .join(REGISTER_VERDICTS_DIR)
+                .join("not-a-compiler")
+                .join("d".repeat(64))
+                .is_file()
+        );
+        assert!(compiler_path.join("README").is_file());
+        assert!(compiler_path.join("A".repeat(64)).is_file());
+        assert!(compiler_path.join("e".repeat(64)).is_symlink());
+        assert!(compiler_path.join("f".repeat(64)).is_dir());
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"outside");
+        assert!(outside_verdict.is_file());
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

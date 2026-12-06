@@ -132,6 +132,16 @@ impl PrivateDir {
         Self::create_and_judge(&self.path_of(name)?, self.path.join(name), self.user)
     }
 
+    /// The directory `name` in the held directory, if one is there, held in turn and required to be what
+    /// [`Self::open`] requires. Unlike [`Self::open_dir`], an absent name is `Ok(None)` and nothing is created.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn open_existing_dir(&self, name: &str) -> Result<Option<Self>, PrivateDirError> {
+        Self::judge_existing(&self.path_of(name)?, self.path.join(name), self.user)
+    }
+
     /// The directory looked up at `at`, named `path` in an error: created when absent, then opened and judged for
     /// `user`.
     fn create_and_judge(at: &Path, path: PathBuf, user: u32) -> Result<Self, PrivateDirError> {
@@ -139,14 +149,36 @@ impl PrivateDir {
             Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error.into()),
             _ => {}
         }
-        let handle = OpenOptions::new()
+        Self::judge_existing(at, path.clone(), user)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} disappeared", path.display()),
+            )
+            .into()
+        })
+    }
+
+    /// The directory already at `at`, named `path` in an error: opened without following a symlink and judged for
+    /// `user`, or `Ok(None)` when nothing is at `at`.
+    fn judge_existing(
+        at: &Path,
+        path: PathBuf,
+        user: u32,
+    ) -> Result<Option<Self>, PrivateDirError> {
+        let handle = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(at)
-            .map_err(|error| match error.raw_os_error() {
-                Some(libc::ENOTDIR | libc::ELOOP) => PrivateDirError::NotADirectory(path.clone()),
-                _ => error.into(),
-            })?;
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                return match error.raw_os_error() {
+                    Some(libc::ENOENT) => Ok(None),
+                    Some(libc::ENOTDIR | libc::ELOOP) => Err(PrivateDirError::NotADirectory(path)),
+                    _ => Err(error.into()),
+                };
+            }
+        };
         // What the handle holds is judged, whatever is at the path by now.
         let held = handle.metadata()?;
         if held.uid() != user {
@@ -160,7 +192,7 @@ impl PrivateDir {
         if mode & OTHERS != 0 {
             return Err(PrivateDirError::Shared { path, mode });
         }
-        Ok(Self { handle, user, path })
+        Ok(Some(Self { handle, user, path }))
     }
 
     /// The entries of the held directory. The path of one leads to it through the handle, so it holds while
@@ -620,5 +652,43 @@ mod tests {
             PrivateFile::Absent
         ));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Opening an existing child directory returns `Ok(None)` and creates nothing when absent, opens a private
+    /// child directory when present, and refuses symlinks, regular files and shared directories.
+    #[test]
+    fn open_existing_dir_creates_nothing_and_judges_what_is_there() {
+        let root = scratch("existing-dir");
+        let held = PrivateDir::open(&root).unwrap();
+        assert!(held.open_existing_dir("missing").unwrap().is_none());
+        assert!(!root.join("missing").exists());
+
+        let child = held.open_dir("present").unwrap();
+        child.create_file("inside").unwrap();
+        let reopened = held.open_existing_dir("present").unwrap().unwrap();
+        assert!(matches!(
+            reopened.open_file("inside").unwrap(),
+            PrivateFile::Open(_)
+        ));
+
+        let outside = scratch("existing-outside");
+        PrivateDir::open(&outside).unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+        assert!(matches!(
+            held.open_existing_dir("link"),
+            Err(PrivateDirError::NotADirectory(_))
+        ));
+        held.create_file("plain").unwrap();
+        assert!(matches!(
+            held.open_existing_dir("plain"),
+            Err(PrivateDirError::NotADirectory(_))
+        ));
+        set_mode(&root.join("present"), 0o755);
+        assert!(matches!(
+            held.open_existing_dir("present"),
+            Err(PrivateDirError::Shared { mode: 0o755, .. })
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

@@ -73,6 +73,7 @@ BindError	Duplicate	covered	crates/poot-executor/src/engine/weight_source_tests.
 BindError	Shape	covered	crates/poot-llm/tests/wgpu_executor_contract.rs	binder_and_target_refusals_are_typed
 BindError	ElementCount	covered	crates/poot-llm/tests/wgpu_executor_contract.rs	binder_and_target_refusals_are_typed
 BindError	Lane	covered	crates/poot-llm/tests/wgpu_executor_contract.rs	binder_and_target_refusals_are_typed
+BindError	Storage	covered	crates/poot-executor/src/engine/weight_source_tests.rs	a_packed_slot_is_refused_by_its_planned_storage_not_its_dtype_lane
 BindError	Range	covered	crates/poot-executor/src/engine/weight_source_tests.rs	a_write_map_binds_only_as_a_checked_forward_slot_map
 BindError	UncheckedWriteMap	covered	crates/poot-executor/src/engine/weight_source_tests.rs	a_write_map_binds_only_as_a_checked_forward_slot_map
 BindError	NotAWriteMap	covered	crates/poot-executor/src/engine/weight_source_tests.rs	a_write_map_binds_only_as_a_checked_forward_slot_map

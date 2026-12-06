@@ -505,10 +505,8 @@ env vars, and run `uv run bench run ...`.
   run shows otherwise; the AMD backends are unaffected. On a pod the runner runs its `ptx` backend (NVIDIA
   capture/replay) and needs libcuda (the pod driver) at runtime; the backend is
   `POOT_BENCH_BACKEND`. Per-call CUDA-graph capture lands in TTFT, not in decode tok/s.
-- **poot prefill is naive and serial; cap the ISL if the top point is impractical.** TTFT is super-linear in
-  context (qwen3-0.6b: 4 s / 20 s / 133 s at isl 128 / 512 / 2048), so isl=8192 can be a multi-hour cell.
-  Raise `POOT_BENCH_CELL_TIMEOUT_S`, or cap poot at a lower ISL (edit the scenario `isl` list) and run
-  baselines at full ISL; the poot line just stops early.
+- **Long-context or large-model cells can exceed the default cell timeout.** Raise `POOT_BENCH_CELL_TIMEOUT_S` when
+  sweeping long contexts or 20B+ models, or narrow the scenario `isl` list when testing a subset.
 
 **Budget:** confirm spend and tear pods down immediately. The image costs nothing to store (public GHCR);
 once a clean baseline curve is committed, a poot-only re-run is a single ~30-40 min pod. The orchestrator

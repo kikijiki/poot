@@ -10,7 +10,7 @@ The `Driver` turns a [`ModelHandle`](./registry.mdx) and an executor into genera
 
 ## Lifecycle
 
-`Driver::new(handle, executor, options)` binds a handle to one executor. The options fix the prefill and decode compile options, the KV capacity, the prefill chunk size and the bound on what the driver may retain.
+`Driver::new(handle, executor, options)` binds a handle to one executor; `Driver::placed` binds it over a multi-GPU group (layer pipeline or tensor parallel) or a `Placement::ByStepWidth` width split. The options fix the prefill and decode compile options, the KV capacity, the prefill chunk size and the bound on what the driver may retain.
 
 A new driver is `Driver<Unprepared>`. `prepare` takes it by value and returns the `Driver<Serving>`, so `open`, `step`, `commit` and `release` do not exist before it. A refused `prepare` hands the unprepared driver back with the typed error.
 
@@ -23,7 +23,7 @@ A new driver is `Driver<Unprepared>`. `prepare` takes it by value and returns th
 
 Every sampling rule runs on the device, as a suffix of the decode graph (`EntrySuffix::Sample`): draws, penalties and bias, the guided-decoding mask and logprobs. [Serving design](./serving-design.mdx) lists them. The host reads back a token id and a non-finite flag, plus the logprob record when asked, never the logits.
 
-A step runs the narrowest prepared head that serves all its rows; a request none serves is a typed refusal. `EntrySuffix::Logits` is for callers that ask for full logits. With no guided row and no hosted gather table, `RowWork::Chain` chains several decode steps on the device, and the host waits once. A model whose token embedding is hosted ([Execution](./execution.mdx)) copies rows every step, so asking for a chain on it is a typed refusal when the entries are prepared. Chaining is a driver API that no shipped caller uses yet: `poot serve` and the `poot` command line prepare no chain.
+A step runs the narrowest prepared head that serves all its rows; a request none serves is a typed refusal. `EntrySuffix::Logits` is for callers that ask for full logits. With no guided row and no hosted gather table, `RowWork::Chain` chains several decode steps on the device, and the host waits once. A model whose token embedding is hosted ([Execution](./execution.mdx)) copies rows every step, so asking for a chain on it is a typed refusal when the entries are prepared. Chaining is a driver API that no shipped caller uses yet: `poot-serve` and the `poot` command line prepare no chain.
 
 ## Serving surface
 

@@ -132,10 +132,11 @@ pub(crate) struct ServeConfig {
     /// Split the model by step width over a second device (experimental): the prompt pieces of at least
     /// `--wide-from` tokens per row run on DEVICE, which never picks a token; `--backend`'s device runs
     /// everything narrower, each prompt's last token and every decode step among it, and does all the
-    /// sampling. The two hand a sequence's KV across. DEVICE is wgpu, rocm, ptx, vulkan or vpu (an Intel NPU,
-    /// in a build with the `vpu` feature, with `--wide-step-widths` and `--wide-blob-cache`); not `auto`, and
-    /// not yet `xdna`, whose NPU declares no step widths. A split serves generation only: no embedding
-    /// request, no draft model and no adapter. A model either device refuses fails startup.
+    /// sampling. The two hand a sequence's KV across. DEVICE is wgpu, rocm, ptx, vulkan, vpu (an Intel NPU,
+    /// in a build with the `vpu` feature, with `--wide-step-widths` and `--wide-blob-cache`) or xdna (an AMD
+    /// XDNA2 NPU, in a build with the `xdna` feature, with `--wide-step-widths`); not `auto`. A split serves
+    /// generation only: no embedding request, no draft model, no `--draft-mtp` and no adapter. A model either device refuses
+    /// fails startup.
     #[arg(
         long,
         value_name = "DEVICE",
@@ -143,6 +144,7 @@ pub(crate) struct ServeConfig {
         requires = "wide_from",
         requires_if("vpu", "wide_step_widths"),
         requires_if("vpu", "wide_blob_cache"),
+        requires_if("xdna", "wide_step_widths"),
         conflicts_with = "placement"
     )]
     pub(crate) wide_device: Option<BackendChoice>,
@@ -150,8 +152,8 @@ pub(crate) struct ServeConfig {
     /// a decode step is the narrow device's.
     #[arg(long, value_name = "TOKENS", value_parser = parse_wide_from, requires = "wide_device")]
     pub(crate) wide_from: Option<NonZeroUsize>,
-    /// With `--wide-device vpu`: the step widths the Intel NPU is configured for, in tokens times rows, each a
-    /// power of two (`64,128`). It compiles no other width.
+    /// With `--wide-device vpu` or `--wide-device xdna`: the step widths the NPU is configured for, in tokens
+    /// times rows, each a power of two (`64,128`). It prepares no other width.
     #[arg(
         long,
         value_name = "W,...",
@@ -196,9 +198,9 @@ pub(crate) struct ServeConfig {
     )]
     pub(crate) draft_model: Option<DraftModel>,
     /// Speculate with the served model's own multi-token-prediction layer, K tokens a round. There is
-    /// no default K (1 is the usual start; 2 to 3 are worth measuring); a model with no such layer, or
-    /// one whose layer carries recurrent state, is refused at startup. Exclusive with `--draft-lookup`
-    /// and `--draft-model`, and with adapters, beam search and a device group.
+    /// no default K (1 is the usual start; 2 to 3 are worth measuring); a model with no such layer is
+    /// refused at startup. Exclusive with `--draft-lookup` and `--draft-model`, and with adapters, a
+    /// device group and a width split.
     #[arg(long, value_name = "K", value_parser = parse_draft_mtp)]
     pub(crate) draft_mtp: Option<NonZeroUsize>,
     /// `--expert-pool ROWS` pages every routed expert table through a pool of ROWS resident rows per
@@ -478,20 +480,14 @@ pub(crate) enum ConfigError {
     /// A split from one token, which the driver refuses too.
     #[error("{}", InvalidOptions::WideFromOne)]
     WideFromOne,
-    /// The AMD XDNA2 NPU declares no step width, so no step of a split could be fed to it.
-    #[error(
-        "the AMD XDNA2 NPU declares no step widths yet, so it cannot be the wide device of a split"
-    )]
-    XdnaWideDevice,
     #[error(transparent)]
     StepWidth(#[from] NotAPowerOfTwo),
 }
 
-/// The wide device of a width split: a backend by name, never `auto`, and never one that can take no step.
+/// The wide device of a width split: a backend by name, never `auto`.
 fn parse_wide_device(raw: &str) -> Result<BackendChoice, ConfigError> {
     match raw.parse::<BackendChoice>()? {
         BackendChoice::Auto => Err(ConfigError::AutoWideDevice),
-        BackendChoice::Xdna => Err(ConfigError::XdnaWideDevice),
         named => Ok(named),
     }
 }

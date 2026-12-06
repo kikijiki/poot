@@ -224,6 +224,26 @@ impl Sampler {
         self.recorded.push(record);
     }
 
+    /// Name the first sampling knob that is not a finite `f32`, `None` when all are finite.
+    pub(crate) fn first_non_finite(&self) -> Option<&'static str> {
+        for (name, value) in [
+            ("temperature", self.temperature),
+            ("top_p", self.top_p),
+            ("min_p", self.min_p),
+            ("repetition_penalty", self.repetition_penalty),
+            ("presence_penalty", self.presence_penalty),
+            ("frequency_penalty", self.frequency_penalty),
+        ] {
+            if !value.is_finite() {
+                return Some(name);
+            }
+        }
+        if self.logit_bias.values().any(|bias| !bias.is_finite()) {
+            return Some("logit_bias");
+        }
+        None
+    }
+
     /// Whether any penalty or bias would change the raw logits (and thus the argmax).
     fn adjusts_logits(&self) -> bool {
         self.repetition_penalty != 1.0
@@ -232,12 +252,20 @@ impl Sampler {
             || !self.logit_bias.is_empty()
     }
 
-    /// A sampler at `temperature` with `top_k` and `top_p` truncation (`temperature` clamped to >= 0, `top_p` to 0..=1) and an RNG state derived from `seed`; every other knob starts as in [`Self::greedy`].
+    /// A sampler at `temperature` with `top_k` and `top_p` truncation (finite `temperature` clamped to >= 0, finite `top_p` to 0..=1; non-finite values stay non-finite so the driver refuses them) and an RNG state derived from `seed`; every other knob starts as in [`Self::greedy`].
     pub fn new(temperature: f32, top_k: usize, top_p: f32, seed: u64) -> Self {
         Sampler {
-            temperature: temperature.max(0.0),
+            temperature: if temperature.is_finite() {
+                temperature.max(0.0)
+            } else {
+                temperature
+            },
             top_k,
-            top_p: top_p.clamp(0.0, 1.0),
+            top_p: if top_p.is_finite() {
+                top_p.clamp(0.0, 1.0)
+            } else {
+                top_p
+            },
             rng: Self::seed_to_rng_state(seed),
             ..Sampler::greedy()
         }
@@ -261,15 +289,23 @@ impl Sampler {
     /// prompt's and the generated tokens (1.0 = off); `presence`/`frequency` are the additive OpenAI
     /// penalties over the generated tokens only (0.0 = off).
     pub fn with_penalties(mut self, repetition: f32, presence: f32, frequency: f32) -> Self {
-        self.repetition_penalty = if repetition > 0.0 { repetition } else { 1.0 };
+        self.repetition_penalty = if repetition.is_finite() && repetition <= 0.0 {
+            1.0
+        } else {
+            repetition
+        };
         self.presence_penalty = presence;
         self.frequency_penalty = frequency;
         self
     }
 
-    /// Set the min-p floor (builder style); clamped to [0, 1].
+    /// Set the min-p floor (builder style); finite values clamped to [0, 1].
     pub fn with_min_p(mut self, min_p: f32) -> Self {
-        self.min_p = min_p.clamp(0.0, 1.0);
+        self.min_p = if min_p.is_finite() {
+            min_p.clamp(0.0, 1.0)
+        } else {
+            min_p
+        };
         self
     }
 

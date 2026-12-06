@@ -1686,3 +1686,162 @@ fn bf16_embed_weight_feeds_gather_and_decode_gemv_with_no_host_f32_copy() {
         .to_vec();
     assert_close_rel(&actual, &oracle, 1e-4);
 }
+
+/// POOT-1731: on wgpu, a dense BF16 `Slot::Activation` at an odd element count (`[3, 5]` -> `[15]`) binds and
+/// reads back bit-accurately, a `Cast(BF16 -> F32)` over a dense `Slot::Activation` is refused at `compile` with
+/// `Capability::DtypeLowering`, and a BF16 slot planned in `BufferStorage::bf16_packed()` refuses at `step` by
+/// naming its packed storage (never `"expected BF16, got BF16"`), while wrong-dtype views remain `BindError::Lane`.
+#[test]
+fn bf16_slot_binds_dense_and_refuses_packed_storage_by_name_on_wgpu() {
+    use poot_graph_ir::{Builder, OwnedSlot};
+    use poot_graph_plan::{
+        Capability, CompileError, CompileLimits, CompileOptions, PlanError, compile,
+    };
+
+    const PACKED_SLOT: OwnedSlot = OwnedSlot::new("packedbf16", true, |_, _| None);
+
+    let Some(device) = require_wgpu() else {
+        return;
+    };
+    let target = wgpu_target(&device);
+    let mut engine = poot_executor::Engine::new(device);
+
+    // 1. A dense BF16 `Slot::Activation` read by `Cast -> F32` on wgpu (no native 2-byte floats) is refused at
+    //    planning, naming the equation and `DtypeLowering`.
+    let b_cast = Builder::for_tests();
+    let x_cast = b_cast
+        .slot_named(
+            Slot::Activation,
+            "x",
+            TensorType::new(vec![3, 5], DType::BF16),
+        )
+        .unwrap();
+    let out_cast = b_cast.cast(x_cast, DType::F32).unwrap();
+    let g_cast = b_cast.finish(out_cast).unwrap();
+    let plan_err = compile(
+        &g_cast,
+        &target,
+        &CompileOptions::new(CompileLimits::STANDARD),
+    )
+    .expect_err("SPIR-V has no native bf16 cast over a dense activation slot");
+    assert!(
+        matches!(
+            &plan_err,
+            CompileError::Plan(p)
+                if matches!(&**p, PlanError::Refused(r) if matches!(r.missing, Capability::DtypeLowering))
+        ),
+        "{plan_err}"
+    );
+
+    // 2. An aliased BF16 `Slot::Activation` at an odd element count (`[3, 5]` -> `[15]`, 30 bytes) plans in
+    //    `BufferStorage::bf16()`, binds, replays and reads back bit-for-bit on wgpu.
+    let b_alias = Builder::for_tests();
+    let x_alias = b_alias
+        .slot_named(
+            Slot::Activation,
+            "x",
+            TensorType::new(vec![3, 5], DType::BF16),
+        )
+        .unwrap();
+    let reshaped = b_alias.reshape(x_alias, vec![15]).unwrap();
+    let g_alias = b_alias.finish(reshaped).unwrap();
+    let empty_store = Arc::new(WeightStore::builder().build());
+    let empty_map = Arc::new(WeightMap::builder(&empty_store).build());
+    let exe = engine
+        .load_weights(Arc::clone(&empty_store), Arc::clone(&empty_map), None)
+        .unwrap();
+    let entry = engine.add_entry(exe, &staged(&g_alias, target)).unwrap();
+    let in_shape = [3usize, 5];
+    let key_x = SlotKey::new(Slot::Activation, Some("x"));
+    for step_idx in 0..2u16 {
+        let words: Vec<u16> = (0..15u16)
+            .map(|i| 0x3C00 + step_idx * 37 + i * 13)
+            .collect();
+        let tensor = HostTensor::bf16(vec![3, 5], words.clone());
+        let mut inputs = StepInputs::new();
+        inputs.push(key_x.clone(), &in_shape, tensor.view());
+        let got = engine
+            .step(exe, entry, &inputs, &mut NoSync)
+            .unwrap()
+            .to_host()
+            .unwrap();
+        assert_eq!(got.dtype(), DType::BF16);
+        assert_eq!(got.shape(), &[15]);
+        assert_eq!(got.view().bytes(), tensor.view().bytes(), "step {step_idx}");
+    }
+    engine.unload(exe).unwrap();
+
+    // 3. A BF16 slot planned in `BufferStorage::bf16_packed()` (odd element count 17 = 34 host bytes vs 36
+    //    packed device bytes) refuses at `step` naming its packed storage, never `"expected BF16, got BF16"`.
+    let b_packed = Builder::for_tests();
+    let x_packed = b_packed
+        .slot_named(
+            Slot::Owned(PACKED_SLOT),
+            "x",
+            TensorType::new(vec![17], DType::BF16),
+        )
+        .unwrap();
+    let out_packed = b_packed.cast(x_packed, DType::F32).unwrap();
+    let g_packed = b_packed.finish(out_packed).unwrap();
+    let exe_packed = engine.load_weights(empty_store, empty_map, None).unwrap();
+    let entry_packed = engine
+        .add_entry(exe_packed, &staged(&g_packed, target))
+        .unwrap();
+    let key_packed = SlotKey::new(Slot::Owned(PACKED_SLOT), Some("x"));
+    let packed_shape = [17usize];
+    let replays_before = engine.stats().replays;
+    let writes_before = engine.stats().host_write_bytes;
+    let host_bf16 = HostTensor::bf16(vec![17], vec![0x3f80; 17]);
+    let mut step_packed = StepInputs::new();
+    step_packed.push(key_packed.clone(), &packed_shape, host_bf16.view());
+    let err = engine
+        .step(exe_packed, entry_packed, &step_packed, &mut NoSync)
+        .err()
+        .expect("unencoded host slice must not bind to bf16_packed slot");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Bf16 (I32, bf16-packed)") && !msg.contains("expected BF16, got BF16"),
+        "packed slot refusal must name storage, got: {msg}"
+    );
+    assert!(
+        matches!(
+            &err,
+            poot_executor::ExecError::Bind(b)
+                if matches!(
+                    &**b,
+                    BindError::Storage {
+                        key,
+                        dtype: DType::BF16,
+                        storage,
+                    } if *key == key_packed && *storage == poot_target::BufferStorage::bf16_packed()
+                )
+        ),
+        "{err}"
+    );
+    assert_eq!(engine.stats().replays, replays_before);
+    assert_eq!(engine.stats().host_write_bytes, writes_before);
+
+    let wrong_f32 = HostTensor::f32(vec![17], vec![0.0f32; 17]);
+    let mut step_wrong = StepInputs::new();
+    step_wrong.push(key_packed, &packed_shape, wrong_f32.view());
+    let wrong_err = engine
+        .step(exe_packed, entry_packed, &step_wrong, &mut NoSync)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            &wrong_err,
+            poot_executor::ExecError::Bind(b)
+                if matches!(
+                    &**b,
+                    BindError::Lane {
+                        expected: DType::BF16,
+                        got: DType::F32,
+                        ..
+                    }
+                )
+        ),
+        "{wrong_err}"
+    );
+    engine.unload(exe_packed).unwrap();
+}

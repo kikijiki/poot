@@ -3,7 +3,9 @@
 //! `[tiles_b, tiles_m, tiles_n]`, and one per-tile streaming axis (`b_per_tile`, `m_steps`, `n_steps`, or `k_steps`),
 //! then building its FIFO wiring, chunk ABI, link recipe, and optional [`AieContractionChunks`] replay metadata.
 
-use crate::aie_recipe::{AieFifo, AieLinkRecipe, AieTile, DmaWindow, FifoEnd, busiest_tile_bytes};
+use crate::aie_recipe::{
+    AieFifo, AieLinkRecipe, AieScratch, AieTile, DmaWindow, FifoEnd, busiest_tile_bytes,
+};
 use poot_graph_plan::{AieAbiRefusal, Capability};
 use poot_kernelgen::{self as kg, AieMultiply, ContractionTiling, FragmentOperand};
 use poot_npu_artifacts::{
@@ -51,9 +53,8 @@ pub(super) fn contraction_elements(multiply: AieMultiply) -> [AieElement; 3] {
     match multiply {
         AieMultiply::ScalarF32 => [AieElement::F32; 3],
         AieMultiply::ScalarTransposed { b } => [AieElement::F32, bound(b), AieElement::F32],
-        AieMultiply::Bf16Fragments { a, b } | AieMultiply::Bf16FragmentsTransposed { a, b } => {
-            [bound(a), bound(b), AieElement::F32]
-        }
+        AieMultiply::Bf16Fragments { a, b, out }
+        | AieMultiply::Bf16FragmentsTransposed { a, b, out } => [bound(a), bound(b), bound(out)],
     }
 }
 
@@ -350,6 +351,17 @@ pub(super) fn contraction_fifos(
         }
     }
 
+    // A K-streamed BF16-result contraction holds its running F32 sums in a tile-local scratch buffer
+    // (`aie.buffer`, no host end and no FIFO) and narrows once on the final step (POOT-1666).
+    let tile_scratch = if multiply.narrow_output() && tiling.k_steps() > 1 {
+        vec![AieScratch {
+            elements: run_m * run_n,
+            element: AieElement::F32,
+        }]
+    } else {
+        Vec::new()
+    };
+
     let mut placed = Vec::with_capacity(total_tiles);
     for tb in 0..tiles_b {
         for tm in 0..tiles_m {
@@ -362,7 +374,7 @@ pub(super) fn contraction_fifos(
                         a_count + b_count + idx,
                     ],
                     steps,
-                    scratch: Vec::new(),
+                    scratch: tile_scratch.clone(),
                 });
             }
         }
@@ -562,8 +574,12 @@ fn search_invocation(
     let [batch, m, k, n] = extents;
     let [inv_b, inv_m, inv_n] = inv;
     let (cb, cm, cn) = (batch / inv_b, m / inv_m, n / inv_n);
-    let [a_elem, b_elem, _] = contraction_elements(multiply);
-    let (eb_a, eb_b) = (a_elem.byte_width(), b_elem.byte_width());
+    let [a_elem, b_elem, c_elem] = contraction_elements(multiply);
+    let (eb_a, eb_b, eb_c) = (
+        a_elem.byte_width(),
+        b_elem.byte_width(),
+        c_elem.byte_width(),
+    );
     let depth = AieLinkRecipe::FIFO_DEPTH as usize;
     let budget_per_depth = tile_budget / depth;
     let max_grid_tiles = most_tiles.min(max_host_out);
@@ -642,14 +658,34 @@ fn search_invocation(
         }
         let tile_m = cm / tm;
         let tile_n = cn / tn;
-        let c_bytes = tile_m.saturating_mul(tile_n).saturating_mul(4);
+        let out_elems = tile_m.saturating_mul(tile_n);
+        let c_fifo_bytes = depth.saturating_mul(out_elems.saturating_mul(eb_c));
         let ab_per_k = tile_m
             .saturating_mul(eb_a)
             .saturating_add(tile_n.saturating_mul(eb_b));
-        if c_bytes < budget_per_depth
-            && let Some(raw_k) = (budget_per_depth - c_bytes).checked_div(ab_per_k)
+        let ab_bytes_per_k = depth.saturating_mul(ab_per_k);
+        // Try `k_steps == 1` (`run_k == k`) first: no tile-local scratch buffer is needed when the whole K
+        // runs in one step.
+        if c_fifo_bytes.saturating_add(k.saturating_mul(ab_bytes_per_k)) <= tile_budget
+            && let Some(tiling) =
+                ContractionTiling::with_grid(extents, inv, [tb, tm, tn], [1, 1, 1])
+            && let Some(found) = try_tiling(tiling)?
         {
-            let max_run_k = raw_k.min(k);
+            return Ok(Some(found));
+        }
+        // For `k_steps > 1` (`run_k < k`), a BF16-result contraction reserves an `F32` scratch buffer of
+        // `out_elems * 4` bytes on the tile in addition to the double-buffered FIFOs.
+        let scratch_bytes = if multiply.narrow_output() {
+            out_elems.saturating_mul(4)
+        } else {
+            0
+        };
+        let fixed_bytes = c_fifo_bytes.saturating_add(scratch_bytes);
+        if fixed_bytes < tile_budget
+            && k > k_step_gran
+            && let Some(raw_k) = (tile_budget - fixed_bytes).checked_div(ab_bytes_per_k)
+        {
+            let max_run_k = raw_k.min(k - 1);
             let top = (max_run_k / k_step_gran) * k_step_gran;
             let mut run_k = top;
             while run_k >= k_step_gran {
@@ -688,7 +724,7 @@ fn search_invocation(
         let a_bytes = tile_m.saturating_mul(k).saturating_mul(eb_a);
         let bc_per_n = k
             .saturating_mul(eb_b)
-            .saturating_add(tile_m.saturating_mul(4));
+            .saturating_add(tile_m.saturating_mul(eb_c));
         if a_bytes < budget_per_depth
             && tile_n > n_step_gran
             && let Some(raw_n) = (budget_per_depth - a_bytes).checked_div(bc_per_n)
@@ -719,7 +755,7 @@ fn search_invocation(
         let b_bytes = k.saturating_mul(tile_n).saturating_mul(eb_b);
         let ac_per_m = k
             .saturating_mul(eb_a)
-            .saturating_add(tile_n.saturating_mul(4));
+            .saturating_add(tile_n.saturating_mul(eb_c));
         if b_bytes < budget_per_depth
             && tile_m > 1
             && let Some(raw_m) = (budget_per_depth - b_bytes).checked_div(ac_per_m)

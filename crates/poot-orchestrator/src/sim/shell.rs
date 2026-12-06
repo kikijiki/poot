@@ -1,0 +1,674 @@
+//! Simulated typed pod transport (`SimShell`) and non-blocking [`BackgroundOpRunner`] (design 5, 9.2).
+//!
+//! `SimShell` applies each [`PodOp`] to a simulated pod inside [`SimWorld`] while charging virtual time through
+//! `SimClock`. `BackgroundOpRunner` executes `Upload` and `FetchSet` transfers incrementally across ticks
+//! (bounded at 2 concurrent uploads, design 5 step 3) so a 1.8 GB upload at 3 MB/s never blocks a scheduler
+//! tick past its 60 s virtual duration bound.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::clock::{Clock, Deadline, Tick};
+use crate::shell::{Detached, PodError, PodHealth, PodOp, PodReply, PodShell, SessionState};
+use crate::ssh;
+
+use super::world::{SimPodStatus, SimSession, SimWorld};
+
+/// Maximum concurrent local-to-pod uploads (design 5 step 3: local uplink is ~3 MB/s).
+pub(crate) const MAX_CONCURRENT_UPLOADS: usize = 2;
+
+/// Simulated [`PodShell`] backed by [`SimWorld`] and [`super::clock::SimClock`].
+pub(crate) struct SimShell {
+    world: Arc<SimWorld>,
+    pod_id: String,
+}
+
+impl SimShell {
+    pub(crate) fn new(world: Arc<SimWorld>, pod_id: impl Into<String>) -> Self {
+        Self {
+            world,
+            pod_id: pod_id.into(),
+        }
+    }
+
+    fn charge(&self, latency: Duration, deadline: Deadline) -> Result<(), PodError> {
+        let clock = self.world.clock();
+        let now = clock.monotonic();
+        if now >= deadline {
+            return Err(PodError::Timeout);
+        }
+        let target = now.saturating_add(latency);
+        if target > deadline {
+            clock.sleep_until(deadline);
+            return Err(PodError::Timeout);
+        }
+        clock.sleep_until(target);
+        Ok(())
+    }
+
+    fn check_reachable(&self) -> Result<(), PodError> {
+        self.world.sync();
+        let tick = self.world.clock().monotonic();
+        let st = self.world.state();
+        let Some(pod) = st.pods.iter().find(|p| p.id == self.pod_id) else {
+            return Err(PodError::Unreachable(format!(
+                "pod {} does not exist",
+                self.pod_id
+            )));
+        };
+        if pod.status != SimPodStatus::Running || pod.is_ghost {
+            return Err(PodError::Unreachable(format!(
+                "pod {} is {}",
+                self.pod_id,
+                pod.status.as_str()
+            )));
+        }
+        if !pod
+            .ssh_publish_tick
+            .is_some_and(|publish_at| tick >= publish_at)
+        {
+            return Err(PodError::Unreachable(format!(
+                "pod {} has not published SSH endpoint yet",
+                self.pod_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl PodShell for SimShell {
+    fn run(&self, op: PodOp<'_>, deadline: Deadline) -> Result<PodReply, PodError> {
+        self.check_reachable()?;
+        match op {
+            PodOp::Ping => {
+                self.charge(Duration::from_millis(200), deadline)?;
+                Ok(PodReply::Pong)
+            }
+            PodOp::ProbeGpu => {
+                self.charge(Duration::from_millis(500), deadline)?;
+                let st = self.world.state();
+                let pod = st
+                    .pods
+                    .iter()
+                    .find(|p| p.id == self.pod_id)
+                    .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                if !pod.gpu_healthy {
+                    return Err(PodError::HostFault(
+                        "simulated GPU missing / NO_DEVICE".into(),
+                    ));
+                }
+                Ok(PodReply::Gpu {
+                    devices: vec![format!("GPU 0: {}", pod.hardware.gpu_name)],
+                })
+            }
+            PodOp::ProbeHealth => {
+                self.charge(Duration::from_secs(1), deadline)?;
+                let tick = self.world.clock().monotonic();
+                let st = self.world.state();
+                let pod = st
+                    .pods
+                    .iter()
+                    .find(|p| p.id == self.pod_id)
+                    .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                if !pod.gpu_healthy {
+                    return Err(PodError::HostFault("simulated GPU unhealthy".into()));
+                }
+                let active_sessions: Vec<String> = pod
+                    .sessions
+                    .iter()
+                    .filter(|(_, s)| !s.stopped && tick < s.finishes_at)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                Ok(PodReply::Health(PodHealth {
+                    free_vram_pct: pod.vram_free_pct,
+                    free_disk_gb: pod.disk_free_gb,
+                    active_sessions,
+                }))
+            }
+            PodOp::ProbeHardware => {
+                self.charge(Duration::from_secs(1), deadline)?;
+                let st = self.world.state();
+                let pod = st
+                    .pods
+                    .iter()
+                    .find(|p| p.id == self.pod_id)
+                    .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                Ok(PodReply::Hardware(pod.hardware.clone()))
+            }
+            PodOp::MeasureUplink => {
+                self.charge(Duration::from_secs(15), deadline)?;
+                let st = self.world.state();
+                let pod = st
+                    .pods
+                    .iter()
+                    .find(|p| p.id == self.pod_id)
+                    .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                Ok(PodReply::Uplink {
+                    mbps: pod.uplink_mbps,
+                })
+            }
+            PodOp::WriteDeadline(ts) => {
+                self.charge(Duration::from_millis(300), deadline)?;
+                let clock = self.world.clock();
+                let now = clock.now();
+                let tick = clock.monotonic();
+                let mut st = self.world.state();
+                let pod = st
+                    .pods
+                    .iter_mut()
+                    .find(|p| p.id == self.pod_id)
+                    .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                pod.deadline_unix = Some(ts.as_secs());
+                if let Some(limit) = pod.effective_deadline_unix() {
+                    let delta = (limit - now.as_secs()).max(0) as u64;
+                    clock.schedule_event(tick.saturating_add(Duration::from_secs(delta)));
+                }
+                Ok(PodReply::DeadlineWritten(ts))
+            }
+            PodOp::Upload { local, sha256, .. } => {
+                let bytes = std::fs::metadata(local)
+                    .map(|m| m.len())
+                    .unwrap_or(1_000_000);
+                let (cached, uplink_mbps) = {
+                    let st = self.world.state();
+                    let pod = st
+                        .pods
+                        .iter()
+                        .find(|p| p.id == self.pod_id)
+                        .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                    (pod.cached_uploads.contains_key(sha256), pod.uplink_mbps)
+                };
+                if cached {
+                    self.charge(Duration::from_millis(200), deadline)?;
+                    return Ok(PodReply::Uploaded {
+                        bytes,
+                        cached: true,
+                    });
+                }
+                let bps = (uplink_mbps * 1_000_000.0).max(1.0);
+                let secs = (bytes as f64 / bps).ceil() as u64;
+                self.charge(Duration::from_secs(secs.max(1)), deadline)?;
+                let mut st = self.world.state();
+                if let Some(pod) = st.pods.iter_mut().find(|p| p.id == self.pod_id) {
+                    pod.cached_uploads.insert(sha256.to_string(), bytes);
+                }
+                Ok(PodReply::Uploaded {
+                    bytes,
+                    cached: false,
+                })
+            }
+            PodOp::StartDetached { session, job } => {
+                self.charge(Duration::from_millis(500), deadline)?;
+                let clock = self.world.clock();
+                let tick = clock.monotonic();
+                let mut st = self.world.state();
+                let pod = st
+                    .pods
+                    .iter_mut()
+                    .find(|p| p.id == self.pod_id)
+                    .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                let (duration, sets) = match job {
+                    Detached::Download { .. } => (Duration::from_secs(60), Vec::new()),
+                    Detached::Convert { .. } => (Duration::from_secs(30), Vec::new()),
+                    Detached::Sweep { args } => {
+                        let sets: Vec<String> = args
+                            .windows(2)
+                            .filter(|w| w[0] == "--set")
+                            .map(|w| w[1].clone())
+                            .collect();
+                        let sets = if sets.is_empty() {
+                            vec![format!("{session}-r1")]
+                        } else {
+                            sets
+                        };
+                        (pod.sweep_duration, sets)
+                    }
+                };
+                let finishes_at = tick.saturating_add(duration);
+                clock.schedule_event(finishes_at);
+                pod.sessions.insert(
+                    session.to_string(),
+                    SimSession {
+                        finishes_at,
+                        exit_code: 0,
+                        stopped: false,
+                        produces_sets: sets,
+                    },
+                );
+                Ok(PodReply::DetachedStarted {
+                    session: session.to_string(),
+                })
+            }
+            PodOp::SessionStatus(session) => {
+                self.charge(Duration::from_millis(300), deadline)?;
+                self.world.sync();
+                let tick = self.world.clock().monotonic();
+                let st = self.world.state();
+                let pod = st
+                    .pods
+                    .iter()
+                    .find(|p| p.id == self.pod_id)
+                    .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                let state = match pod.sessions.get(session) {
+                    None => SessionState::Missing,
+                    Some(s) if s.stopped => SessionState::Exited(137),
+                    Some(s) if tick >= s.finishes_at => SessionState::Exited(s.exit_code),
+                    Some(_) => SessionState::Running,
+                };
+                Ok(PodReply::SessionStatus(state))
+            }
+            PodOp::StopSession(session) => {
+                self.charge(Duration::from_millis(300), deadline)?;
+                let mut st = self.world.state();
+                if let Some(pod) = st.pods.iter_mut().find(|p| p.id == self.pod_id)
+                    && let Some(s) = pod.sessions.get_mut(session)
+                {
+                    s.stopped = true;
+                }
+                Ok(PodReply::SessionStopped)
+            }
+            PodOp::ListCompleteSets(expected) => {
+                self.charge(Duration::from_millis(400), deadline)?;
+                self.world.sync();
+                let st = self.world.state();
+                let pod = st
+                    .pods
+                    .iter()
+                    .find(|p| p.id == self.pod_id)
+                    .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                let done: Vec<String> = expected
+                    .iter()
+                    .filter(|s| pod.completed_sets.contains(*s))
+                    .cloned()
+                    .collect();
+                Ok(PodReply::CompleteSets(done))
+            }
+            PodOp::FetchSet { .. } => {
+                let bytes = 4 * 1024 * 1024;
+                self.charge(Duration::from_secs(1), deadline)?;
+                Ok(PodReply::FetchedSet { bytes })
+            }
+            PodOp::ReadPartial(set) => {
+                self.charge(Duration::from_millis(300), deadline)?;
+                let st = self.world.state();
+                let pod = st
+                    .pods
+                    .iter()
+                    .find(|p| p.id == self.pod_id)
+                    .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                Ok(PodReply::Partial(pod.partial_files.get(set).cloned()))
+            }
+            PodOp::Exec { .. } => {
+                let (duration, code, stdout) = {
+                    let st = self.world.state();
+                    let pod = st
+                        .pods
+                        .iter()
+                        .find(|p| p.id == self.pod_id)
+                        .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                    (
+                        pod.exec_duration,
+                        pod.exec_exit_code,
+                        pod.exec_stdout.clone(),
+                    )
+                };
+                self.charge(duration, deadline)?;
+                Ok(PodReply::Exec(ssh::Run {
+                    code,
+                    stdout,
+                    stderr: String::new(),
+                }))
+            }
+        }
+    }
+}
+
+/// Kind of non-blocking background transfer managed by [`BackgroundOpRunner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BackgroundOpKind {
+    Upload { sha256: String, remote: String },
+    FetchSet { remote: String, local: String },
+}
+
+/// Lifecycle state of a tracked background operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BackgroundOpState {
+    Queued,
+    Running,
+    Completed { cached: bool },
+    Failed(PodError),
+}
+
+/// One background transfer tracked across scheduler ticks (design 5 step 3, 9.2).
+#[derive(Debug, Clone)]
+pub(crate) struct BackgroundOp {
+    pub(crate) id: u64,
+    pub(crate) kind: BackgroundOpKind,
+    pub(crate) pod_id: String,
+    pub(crate) deadline: Deadline,
+    pub(crate) total_bytes: u64,
+    pub(crate) transferred_bytes: u64,
+    pub(crate) last_polled: Tick,
+    pub(crate) state: BackgroundOpState,
+}
+
+/// Parameters for enqueuing a non-blocking transfer on [`BackgroundOpRunner`].
+pub(crate) struct TransferRequest {
+    pub(crate) pod_id: String,
+    pub(crate) total_bytes: u64,
+    pub(crate) now: Tick,
+    pub(crate) deadline: Deadline,
+}
+
+/// Non-blocking transfer runner polled by the scheduler loop on each tick.
+#[derive(Default)]
+pub(crate) struct BackgroundOpRunner {
+    next_id: u64,
+    ops: Vec<BackgroundOp>,
+}
+
+impl BackgroundOpRunner {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enqueue a background upload without blocking the current tick.
+    pub(crate) fn start_upload(
+        &mut self,
+        req: TransferRequest,
+        sha256: impl Into<String>,
+        remote: impl Into<String>,
+    ) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.ops.push(BackgroundOp {
+            id,
+            kind: BackgroundOpKind::Upload {
+                sha256: sha256.into(),
+                remote: remote.into(),
+            },
+            pod_id: req.pod_id,
+            deadline: req.deadline,
+            total_bytes: req.total_bytes,
+            transferred_bytes: 0,
+            last_polled: req.now,
+            state: BackgroundOpState::Queued,
+        });
+        id
+    }
+
+    /// Enqueue a background result-set fetch without blocking the current tick.
+    pub(crate) fn start_fetch(
+        &mut self,
+        req: TransferRequest,
+        remote: impl Into<String>,
+        local: impl Into<String>,
+    ) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.ops.push(BackgroundOp {
+            id,
+            kind: BackgroundOpKind::FetchSet {
+                remote: remote.into(),
+                local: local.into(),
+            },
+            pod_id: req.pod_id,
+            deadline: req.deadline,
+            total_bytes: req.total_bytes,
+            transferred_bytes: 0,
+            last_polled: req.now,
+            state: BackgroundOpState::Queued,
+        });
+        id
+    }
+
+    pub(crate) fn get(&self, id: u64) -> Option<&BackgroundOp> {
+        self.ops.iter().find(|op| op.id == id)
+    }
+
+    /// Advance all queued/running transfers to `now` using each pod's simulated bandwidth (never sleeps).
+    pub(crate) fn poll(&mut self, world: &SimWorld, now: Tick) {
+        let mut active_uploads = self
+            .ops
+            .iter()
+            .filter(|op| {
+                matches!(op.kind, BackgroundOpKind::Upload { .. })
+                    && op.state == BackgroundOpState::Running
+            })
+            .count();
+
+        let mut st = world.state();
+        for op in &mut self.ops {
+            if matches!(
+                op.state,
+                BackgroundOpState::Completed { .. } | BackgroundOpState::Failed(_)
+            ) {
+                continue;
+            }
+            // Start queued ops up to the bounded upload worker pool limit.
+            if op.state == BackgroundOpState::Queued {
+                if now >= op.deadline {
+                    op.last_polled = now;
+                    op.state = BackgroundOpState::Failed(PodError::Timeout);
+                    continue;
+                }
+                match &op.kind {
+                    BackgroundOpKind::Upload { .. } => {
+                        if active_uploads >= MAX_CONCURRENT_UPLOADS {
+                            op.last_polled = now;
+                            continue;
+                        }
+                        active_uploads += 1;
+                    }
+                    BackgroundOpKind::FetchSet { .. } => {}
+                }
+                op.state = BackgroundOpState::Running;
+                op.last_polled = now;
+            }
+
+            let is_upload = matches!(op.kind, BackgroundOpKind::Upload { .. });
+            let Some(pod) = st.pods.iter_mut().find(|p| p.id == op.pod_id) else {
+                op.state = BackgroundOpState::Failed(PodError::Unreachable(format!(
+                    "pod {} vanished",
+                    op.pod_id
+                )));
+                if is_upload {
+                    active_uploads = active_uploads.saturating_sub(1);
+                }
+                continue;
+            };
+            if pod.status != SimPodStatus::Running || pod.is_ghost {
+                op.state = BackgroundOpState::Failed(PodError::Unreachable(format!(
+                    "pod {} is {}",
+                    op.pod_id,
+                    pod.status.as_str()
+                )));
+                if is_upload {
+                    active_uploads = active_uploads.saturating_sub(1);
+                }
+                continue;
+            }
+
+            // Content-addressed cache hit completes immediately without transferring bytes.
+            if let BackgroundOpKind::Upload { sha256, .. } = &op.kind
+                && pod.cached_uploads.contains_key(sha256)
+            {
+                op.transferred_bytes = op.total_bytes;
+                op.last_polled = now;
+                op.state = BackgroundOpState::Completed { cached: true };
+                active_uploads = active_uploads.saturating_sub(1);
+                continue;
+            }
+
+            let elapsed_s = now.saturating_duration_since(op.last_polled).as_secs_f64();
+            op.last_polled = now;
+            let bytes_per_sec = (pod.uplink_mbps * 1_000_000.0).max(0.0);
+            let added = (elapsed_s * bytes_per_sec) as u64;
+            op.transferred_bytes = op
+                .transferred_bytes
+                .saturating_add(added)
+                .min(op.total_bytes);
+
+            if op.transferred_bytes >= op.total_bytes {
+                if let BackgroundOpKind::Upload { sha256, .. } = &op.kind {
+                    pod.cached_uploads.insert(sha256.clone(), op.total_bytes);
+                }
+                op.state = BackgroundOpState::Completed { cached: false };
+                if is_upload {
+                    active_uploads = active_uploads.saturating_sub(1);
+                }
+            } else if now >= op.deadline {
+                op.state = BackgroundOpState::Failed(PodError::Timeout);
+                if is_upload {
+                    active_uploads = active_uploads.saturating_sub(1);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::Timestamp;
+
+    #[test]
+    fn background_upload_1800mb_at_3mbps_spans_ticks_and_reused_pod_hits_cache() {
+        let world = SimWorld::new(9, 20.0);
+        world.seed_foreign_pod("simpod-1", "poot-orch-test-i1");
+        {
+            let mut st = world.state();
+            st.pods[0].uplink_mbps = 3.0;
+        }
+        let clock = world.clock();
+        let mut runner = BackgroundOpRunner::new();
+        let start = clock.monotonic();
+        let op_id = runner.start_upload(
+            TransferRequest {
+                pod_id: "simpod-1".to_string(),
+                total_bytes: 1_800_000_000,
+                now: start,
+                deadline: start.saturating_add(Duration::from_secs(1200)),
+            },
+            "sha256-lane-archive",
+            "/opt/poot/lane.tar",
+        );
+
+        let mut ticks = 0u32;
+        loop {
+            let tick_start = clock.monotonic();
+            runner.poll(&world, tick_start);
+            let tick_virtual = clock.monotonic().saturating_duration_since(tick_start);
+            assert!(
+                tick_virtual <= Duration::from_secs(60),
+                "background poll must not block tick (took {tick_virtual:?})"
+            );
+            if let BackgroundOpState::Completed { cached } = runner.get(op_id).unwrap().state {
+                assert!(!cached, "first upload must not be a cache hit");
+                break;
+            }
+            ticks += 1;
+            assert!(
+                ticks < 40,
+                "1.8 GB at 3 MB/s must finish in ~20 ticks of 30s"
+            );
+            clock.advance(Duration::from_secs(30));
+        }
+        assert!(
+            ticks >= 15,
+            "1.8 GB at 3 MB/s must span many 30s ticks, got {ticks}"
+        );
+
+        // Second upload with the same sha256 hits the content-addressed cache on the very first poll.
+        let now2 = clock.monotonic();
+        let op2 = runner.start_upload(
+            TransferRequest {
+                pod_id: "simpod-1".to_string(),
+                total_bytes: 1_800_000_000,
+                now: now2,
+                deadline: now2.saturating_add(Duration::from_secs(120)),
+            },
+            "sha256-lane-archive",
+            "/opt/poot/lane.tar",
+        );
+        runner.poll(&world, now2);
+        assert_eq!(
+            runner.get(op2).unwrap().state,
+            BackgroundOpState::Completed { cached: true }
+        );
+
+        // Verify SimShell WriteDeadline updates the pod's deadline and self-deletes on virtual time advance.
+        let shell = SimShell::new(Arc::clone(&world), "simpod-1");
+        let target_ts = Timestamp::from_secs(clock.now().as_secs() + 60);
+        let reply = shell
+            .run(
+                PodOp::WriteDeadline(target_ts),
+                clock.deadline(Duration::from_secs(10)),
+            )
+            .unwrap();
+        assert_eq!(reply, PodReply::DeadlineWritten(target_ts));
+        clock.advance(Duration::from_secs(65));
+        assert_eq!(world.state().pods[0].status, SimPodStatus::Terminated);
+    }
+
+    #[test]
+    fn queued_upload_behind_full_slots_times_out_at_deadline() {
+        let world = SimWorld::new(10, 20.0);
+        world.seed_foreign_pod("simpod-1", "poot-orch-test-i1");
+        {
+            let mut st = world.state();
+            st.pods[0].uplink_mbps = 1.0;
+        }
+        let clock = world.clock();
+        let mut runner = BackgroundOpRunner::new();
+        let start = clock.monotonic();
+
+        // Fill both MAX_CONCURRENT_UPLOADS slots with long-running uploads (1000s each at 1 MB/s).
+        let op1 = runner.start_upload(
+            TransferRequest {
+                pod_id: "simpod-1".to_string(),
+                total_bytes: 1_000_000_000,
+                now: start,
+                deadline: start.saturating_add(Duration::from_secs(2000)),
+            },
+            "sha-1",
+            "/opt/poot/1.tar",
+        );
+        let op2 = runner.start_upload(
+            TransferRequest {
+                pod_id: "simpod-1".to_string(),
+                total_bytes: 1_000_000_000,
+                now: start,
+                deadline: start.saturating_add(Duration::from_secs(2000)),
+            },
+            "sha-2",
+            "/opt/poot/2.tar",
+        );
+        // 3rd upload stays Queued behind the 2 active uploads with a short 60s deadline.
+        let op3 = runner.start_upload(
+            TransferRequest {
+                pod_id: "simpod-1".to_string(),
+                total_bytes: 100_000_000,
+                now: start,
+                deadline: start.saturating_add(Duration::from_secs(60)),
+            },
+            "sha-3",
+            "/opt/poot/3.tar",
+        );
+
+        runner.poll(&world, start);
+        assert_eq!(runner.get(op1).unwrap().state, BackgroundOpState::Running);
+        assert_eq!(runner.get(op2).unwrap().state, BackgroundOpState::Running);
+        assert_eq!(runner.get(op3).unwrap().state, BackgroundOpState::Queued);
+
+        // Advance past op3's deadline while op1 and op2 are still running: op3 must time out.
+        clock.advance(Duration::from_secs(60));
+        runner.poll(&world, clock.monotonic());
+        assert_eq!(runner.get(op1).unwrap().state, BackgroundOpState::Running);
+        assert_eq!(runner.get(op2).unwrap().state, BackgroundOpState::Running);
+        assert_eq!(
+            runner.get(op3).unwrap().state,
+            BackgroundOpState::Failed(PodError::Timeout)
+        );
+    }
+}

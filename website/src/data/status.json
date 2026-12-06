@@ -355,10 +355,10 @@
     },
     {
       "id": "npu",
-      "column": "next",
+      "column": "building",
       "icon": "chip",
       "title": "NPU backends",
-      "line": "AMD XDNA2 and Intel NPU4; a few ops run today.",
+      "line": "Intel NPU4 serves width-split prefill with an iGPU; AMD XDNA2 compiles full model steps.",
       "badge": "experimental",
       "link": "/docs/architecture/npu"
     },

@@ -513,7 +513,8 @@ fn aie_scalar_transposed_schedule(
 }
 
 /// One run's program of a contraction over the AIE core's matrix unit ([`ContractionSpec::AieFragment`]):
-/// the operands in the unit's blocks, F32 sums in the output tile.
+/// the operands in the unit's blocks, `F32` or narrowed-once `BF16` sums in the output tile (and an `F32`
+/// tile-local scratch parameter when K-streamed to `BF16`).
 fn aie_fragment_schedule(
     spec: &AieFragmentContraction,
     limits: &BodyLimits,
@@ -533,7 +534,7 @@ fn aie_fragment_schedule(
         spec.b_transposed,
         layout,
         n,
-        spec.carried,
+        spec.step,
     );
     BodyBudget::new(*limits).reserve(GENERATOR, BodyStage::Finished, BodySize::of(&body))?;
     let read = |element, accessed| SerializedAccess {
@@ -542,14 +543,19 @@ fn aie_fragment_schedule(
         accessed,
     };
     let (m, k, n) = (m as u64, k as u64, n as u64);
+    let contract = if spec.step.is_bf16_output() {
+        crate::contraction::fragment_contraction_bf16_contract(k as usize)
+    } else {
+        crate::fragment_contraction_contract(k as usize)
+    };
     Ok(SerializedGenerated {
         body,
-        contract: crate::fragment_contraction_contract(k as usize),
+        contract,
         accesses: vec![
             read(spec.a.element(), m * k),
             read(spec.b.element(), k * n),
             SerializedAccess {
-                element: ElementKind::F32,
+                element: spec.step.out_element(),
                 writes: true,
                 accessed: m * n,
             },

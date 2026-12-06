@@ -372,6 +372,10 @@ pub(crate) fn abandon_zombies<P: PodApi + ?Sized>(
 }
 
 /// [`abandon_zombies`] for the CLI: asks RunPod about pods when an API key is set.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy zombie cleanup outside pool scheduler"
+)]
 pub(crate) fn gc_zombies(db: &Db) {
     let rp = runpod_api_key().ok().and_then(|key| RunPod::new(key).ok());
     let now = SystemTime::now()
@@ -651,6 +655,10 @@ pub(super) fn requested_run(a: &RunArgs, models: &[Model], sha: &str, id: String
 /// this run's own time, and a dead sweep this does not resume is closed only once taken ([`close_left_run`]).
 /// `--reuse-pod` binds a resumed run as much as a new one: this returns that pod or fails, and never a run left to
 /// provision. A new run this fails to resolve is closed, so no later `run` resumes it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy run-id generation outside pool scheduler"
+)]
 pub(super) fn resolve_run<P: PodCreate + ?Sized>(
     db: &Db,
     rp: &P,
@@ -756,6 +764,7 @@ pub(super) fn resolve_run<P: PodCreate + ?Sized>(
                     pid,
                     Duration::from_secs(a.provision_timeout_s),
                     poll_interval,
+                    &SystemClock::start(),
                 ) {
                     Ok(endpoint) => return Ok((candidate, Some(endpoint))),
                     Err(e) => {
@@ -1116,6 +1125,10 @@ impl Healing for LiveRun<'_> {
                 "  pod {pid} not answering ssh; retrying in {}s",
                 wait.as_secs()
             ));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "legacy per-run supervision loop; deleted in ADR-0121 stage 3"
+            )]
             std::thread::sleep(wait);
             waited += wait;
             wait = (wait * 3 / 2).min(Duration::from_secs(60));
@@ -1139,6 +1152,10 @@ impl Healing for LiveRun<'_> {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy per-run supervision loop; deleted in ADR-0121 stage 3"
+    )]
     fn discard_pod(&mut self, why: Replacement) {
         // A new pod has none of the models: every model's setup is done again before any repeat.
         for m in self.models {
@@ -1195,6 +1212,10 @@ impl Healing for LiveRun<'_> {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy per-run supervision loop; deleted in ADR-0121 stage 3"
+    )]
     fn pause(&mut self, d: Duration) {
         std::thread::sleep(d);
     }

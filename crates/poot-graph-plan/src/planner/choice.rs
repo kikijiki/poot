@@ -39,15 +39,17 @@ pub enum NoDispatch {
 }
 
 /// A contraction planned for AIE cores: its tiling, chosen by the NPU's lowering from the part's limits, and
-/// the program of every run after the first.
+/// the programs of its middle (`carried`) and final (`last`) runs.
 #[derive(Clone, Debug)]
 pub struct AieContraction {
     /// How the contraction is cut over cores and runs of `K`.
     pub tiling: poot_kernelgen::ContractionTiling,
     /// What each tile multiplies with, and so how its operands are laid out.
     pub multiply: poot_kernelgen::AieMultiply,
-    /// `C += A @ B` over one tile's run; `Some` exactly when the tiling streams more than one run.
+    /// Middle-step body (`C += A @ B` or `scratch += A @ B`); `Some` when there are middle steps along `K`.
     pub carried: Option<Body>,
+    /// Final-step body (`C = bf16(scratch + A @ B)`); `Some` when a `BF16`-result contraction streams `K`.
+    pub last: Option<Body>,
 }
 
 /// The carried body is generated from the tiling and the multiply (and the shapes the request holds), so the
@@ -298,14 +300,17 @@ impl PlannedDispatch {
 }
 
 /// The binding of a dispatch over an equation's value operands: the kernel's params are `[operands..,
-/// meta?, side writes.., out]`, so the operand count is what is left after the metadata buffer, the request's
-/// side writes ([`KernelRequest::side_writes`]) and the output.
-fn eqn_binding(body: &Body, launch: &Launch, side_writes: usize) -> Binding {
+/// meta?, side writes.., out, tile_scratch..]`, so the operand count is what is left after the metadata buffer,
+/// the request's side writes ([`KernelRequest::side_writes`]), the output, and any AIE tile-local scratch buffers.
+fn eqn_binding(body: &Body, launch: &Launch, side_writes: usize, tile_scratch: usize) -> Binding {
     let meta = usize::from(!launch.meta.is_empty());
     Binding::eqn_with_side_writes(
-        body.params().count().saturating_sub(meta + side_writes + 1),
+        body.params()
+            .count()
+            .saturating_sub(meta + side_writes + 1 + tile_scratch),
         side_writes,
     )
+    .with_tile_scratch(tile_scratch)
 }
 
 /// A one-dispatch plan with no scratch. Its binding is the equation's own, so only a kernel whose
@@ -346,7 +351,14 @@ impl Built {
             }
             KernelChoice::Imported { .. } | KernelChoice::NoDispatch(_) => 0,
         };
-        let binding = eqn_binding(&body, &launch, side_writes);
+        let tile_scratch = match &choice {
+            KernelChoice::Serialized {
+                schedule: AieSchedule::Contraction(contraction),
+                ..
+            } if contraction.multiply.narrow_output() && contraction.tiling.k_steps() > 1 => 1,
+            _ => 0,
+        };
+        let binding = eqn_binding(&body, &launch, side_writes, tile_scratch);
         PlannedDispatch {
             dispatch: Dispatch::new(body, key, label, launch, binding, choice),
         }
@@ -495,6 +507,7 @@ fn build_aie_contraction(
             tiling,
             multiply,
             carried: schedule.carried,
+            last: schedule.last,
         })),
     };
     let key = choice.key(target.into());
@@ -667,7 +680,7 @@ impl Planned {
             grid,
             meta: meta.unwrap_or_default(),
         };
-        let binding = eqn_binding(&body, &launch, 0);
+        let binding = eqn_binding(&body, &launch, 0, 0);
         PlannedDispatch {
             dispatch: Dispatch::new(body, key, label, launch, binding, choice),
         }

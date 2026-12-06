@@ -339,8 +339,8 @@ fn the_qwen2_5_0_5b_wide_step_plans_on_the_npu_with_no_refusal() {
 /// for. The same Qwen2.5-0.5B step of 128 tokens on a device configured for 64 and 256 is a typed
 /// `StepWidth` refusal naming both, before one equation is lowered; a device configured for none refuses it too.
 ///
-/// Mutation: in `plan_vpu_region` skip the width check; the 64/256 target plans the 128-token step and this row
-/// goes red.
+/// Mutation: in `compile_in_homes` (poot-graph-plan) skip the width check; the 64/256 target plans the 128-token
+/// step and this row goes red.
 #[test]
 fn a_step_of_a_width_the_operator_did_not_configure_is_a_typed_refusal() {
     for widths in [&[64, 256][..], &[][..]] {

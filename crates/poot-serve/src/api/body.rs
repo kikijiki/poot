@@ -34,6 +34,21 @@ fn clipped(text: &str, limit: usize) -> String {
 /// A JSON value whose objects each name a key once.
 struct UniqueKeys(Value);
 
+/// An `f32` read from JSON that fits `f32`'s finite range. `serde`'s `f32` deserializer casts an `f64`
+/// with `as f32`, which turns `1e39` into `f32::INFINITY` instead of refusing an out-of-range number.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FiniteF32(pub(crate) f32);
+
+impl<'de> Deserialize<'de> for FiniteF32 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = f32::deserialize(deserializer)?;
+        if !value.is_finite() {
+            return Err(D::Error::custom("must be a finite f32"));
+        }
+        Ok(Self(value))
+    }
+}
+
 impl<'de> Deserialize<'de> for UniqueKeys {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(UniqueKeysVisitor).map(Self)
@@ -165,6 +180,13 @@ impl Fields {
         self.take(field)
             .map(|value| T::deserialize(value).map_err(|error| self.wrong(field, error)))
             .transpose()
+    }
+
+    /// Take `field` as an `f32` within `f32`'s finite range.
+    pub(crate) fn optional_f32(&mut self, field: &str) -> Result<Option<f32>, Refused> {
+        Ok(self
+            .optional::<FiniteF32>(field)?
+            .map(|FiniteF32(value)| value))
     }
 
     /// Take `field` as a `T` the request must have.

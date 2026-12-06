@@ -69,7 +69,7 @@ pub use aie_compile::{
     AieCompileError, AieCompiled, AieIdentity, AiePinnedTool, AieStage, AieTileProgram,
     AieToolIdentity, AieTools, compile_aie,
 };
-pub use aie_recipe::{AieFifo, AieLinkRecipe, AieTile, DmaWindow, FifoEnd};
+pub use aie_recipe::{AieFifo, AieLinkRecipe, AieScratch, AieTile, DmaWindow, FifoEnd};
 pub use kernel_handle::{aie_kernel_handle, vpu_kernel_handle};
 pub use lowering::npu_lowering;
 pub use region_loader::{AieLoadError, AieRegionLoader, VpuLoadError, VpuRegionLoader};

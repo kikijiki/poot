@@ -1496,14 +1496,16 @@ impl<S: State> Driver<S> {
     /// The tokens a generation entry may generate: `request` checked as [`Self::check_admission`] checks
     /// it, `None` when it asks for none. Every entry takes it before it prepares, opens or resumes
     /// anything, and the one loop ([`Self::decode_sequence`]) runs only on a nonzero budget: it hands the
-    /// prefill's pick to the sink before it can count it. A request of no token therefore compiles and
-    /// runs nothing and leaves a conversation as it was; opening its sequence without prefilling it would
-    /// leave one that [`Driver::resume`] takes for resident.
+    /// prefill's pick to the sink before it can count it. A request of no token therefore compiles, opens
+    /// and runs nothing, and leaves a conversation as it was.
     fn token_budget(
         &self,
         request: &GenerateRequest,
     ) -> Result<Option<NonZeroUsize>, InvalidRequest> {
         self.check_admission(&request.prompt, request.max_new)?;
+        if let Some(parameter) = request.sampler.first_non_finite() {
+            return Err(InvalidRequest::NonFiniteSampling { parameter });
+        }
         Ok(NonZeroUsize::new(request.max_new))
     }
 }

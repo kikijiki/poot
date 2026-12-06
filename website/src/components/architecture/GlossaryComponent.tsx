@@ -15,7 +15,7 @@ const ENTRIES: Entry[] = [
   },
   {
     term: "ash",
-    def: "A Rust crate of low-level Vulkan API bindings (unsafe, close to the C API). poot.vulkan-runtime uses ash to record and resubmit command buffers without going through wgpu.",
+    def: "A Rust crate of low-level Vulkan API bindings (unsafe, close to the C API). poot-vulkan-runtime uses ash to record and resubmit command buffers without going through wgpu.",
     see: "backends",
   },
   {
@@ -192,7 +192,7 @@ const ENTRIES: Entry[] = [
   },
   {
     term: "OpenVINO",
-    def: "Intel's model compiler/runtime stack. poot lowers graph regions to OpenVINO IR text for the Intel NPU, which the NPU runtime consumes. The NPU is under active development, with prefill as the goal.",
+    def: "Intel's model compiler/runtime stack. poot lowers graph regions to OpenVINO IR text for the Intel NPU, which the NPU runtime consumes. Intel NPU4 runs prompt prefill in a served width split with an Arc iGPU over shared host memory; see the NPU Offload page.",
     see: "npu",
   },
   {
@@ -330,7 +330,7 @@ const ENTRIES: Entry[] = [
   },
   {
     term: "XDNA2",
-    def: "AMD's second-generation AI Engine tile array, present in Ryzen AI Max processors. poot compiles to a typed AIE artifact through Peano (an LLVM fork with aie2p target support) and an IRON link step, and the experimental `poot-npu` device (behind its `xdna` feature) runs the linked artifacts on the NPU. It is verified for F32 add, sub and mul only.",
+    def: "AMD's second-generation AI Engine tile array, present in Ryzen AI Max processors. poot compiles to a typed AIE artifact through Peano (an LLVM fork with aie2p target support) and an IRON link step, and the experimental `poot-npu` device (behind its `xdna` feature) runs the linked artifacts on the NPU. See the NPU Offload page for verified ops, BF16 matrix-unit contractions, model compilation and hardware limits.",
     see: "npu",
   },
 ].sort((a, b) => a.term.localeCompare(b.term));

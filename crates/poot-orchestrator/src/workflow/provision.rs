@@ -2,7 +2,7 @@
 
 use super::{
     Cancelled, CandidateDenied, CatalogPrice, Clock, CloudChoice, CloudType, CreateError,
-    CreateHold, CreateSpec, CudaVersion, Db, Duration, GpuCatalog, HashMap, ImageLabels, Instant,
+    CreateHold, CreateSpec, CudaVersion, Db, Duration, GpuCatalog, HashMap, ImageLabels,
     IntentOutcome, Pod, PodApi, PodCreate, PodOwnerPrefix, PodSsh, PodStatus, RegistryV2Resolver,
     Result, RunArgs, SpendRefusal, SystemTime, UNIX_EPOCH, Unrecoverable, anyhow,
     delete_pod_confirmed, gpu_class, image_min_cuda, is_rate_limited, is_unauthorized, log,
@@ -10,7 +10,7 @@ use super::{
 };
 
 /// Provision settings shared by the bench sweep (`run`) and `exec`, both of which call `provision_pod`.
-pub(super) struct ProvisionCfg<'a> {
+pub(crate) struct ProvisionCfg<'a> {
     pub(crate) gpu_types: &'a str,
     /// GPUs per pod (multi-GPU, e.g. tensor-parallel).
     pub(crate) gpu_count: u32,
@@ -165,18 +165,18 @@ pub(crate) fn wait_for_ssh_endpoint(
     pod_id: &str,
     timeout: Duration,
     poll_interval: Duration,
+    clock: &dyn Clock,
 ) -> anyhow::Result<(String, u16)> {
-    let start = Instant::now();
-    let deadline = start + timeout;
-    let mut last_beat = Instant::now();
-    while Instant::now() < deadline {
-        std::thread::sleep(poll_interval);
+    let start = clock.monotonic();
+    let deadline = start.saturating_add(timeout);
+    let mut last_beat = start;
+    while clock.monotonic() < deadline {
         match get_pod(pod_id) {
             Ok(cur) => {
                 if let Some((h, p)) = cur.ssh_endpoint() {
                     log(format!(
                         "  endpoint up after {}s: {h}:{p}",
-                        start.elapsed().as_secs()
+                        clock.monotonic().saturating_duration_since(start).as_secs()
                     ));
                     return Ok((h, p));
                 }
@@ -187,16 +187,17 @@ pub(crate) fn wait_for_ssh_endpoint(
                     return Err(anyhow!(
                         "pod {pod_id} is {} after {}s and will not publish an SSH endpoint",
                         cur.status,
-                        start.elapsed().as_secs()
+                        clock.monotonic().saturating_duration_since(start).as_secs()
                     ));
                 }
-                if last_beat.elapsed() >= Duration::from_secs(60) {
+                if clock.monotonic().saturating_duration_since(last_beat) >= Duration::from_secs(60)
+                {
                     log(format!(
                         "  ...still waiting ({}s): status={}, direct SSH endpoint not published yet (image pulling / scheduling)",
-                        start.elapsed().as_secs(),
+                        clock.monotonic().saturating_duration_since(start).as_secs(),
                         cur.status,
                     ));
-                    last_beat = Instant::now();
+                    last_beat = clock.monotonic();
                 }
             }
             Err(e) => {
@@ -206,6 +207,16 @@ pub(crate) fn wait_for_ssh_endpoint(
                 log(format!("  get_pod: {e}"));
             }
         }
+        let step = if poll_interval.is_zero() {
+            Duration::from_millis(10)
+        } else {
+            poll_interval
+        };
+        let remaining = deadline.saturating_duration_since(clock.monotonic());
+        if remaining.is_zero() {
+            break;
+        }
+        clock.sleep(step.min(remaining));
     }
     Err(anyhow!("no SSH endpoint within {}s", timeout.as_secs()))
 }
@@ -642,6 +653,10 @@ pub(crate) fn capacity_backoff_secs(pass: u32) -> u64 {
 }
 
 /// A little jitter on top of the backoff, up to a tenth of it, so concurrent runs do not retry in step.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy provisioning jitter outside the pool scheduler"
+)]
 pub(super) fn jittered(base: u64) -> Duration {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -651,11 +666,11 @@ pub(super) fn jittered(base: u64) -> Duration {
 
 /// A pod that is up: where it landed and its SSH endpoint.
 #[derive(Debug)]
-pub(super) struct Provisioned {
-    pub(super) pod_id: String,
-    pub(super) host: String,
-    pub(super) port: u16,
-    pub(super) placement: Placement,
+pub(crate) struct Provisioned {
+    pub(crate) pod_id: String,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) placement: Placement,
 }
 
 /// Provision one GPU pod and return it with its SSH endpoint. It cycles over `cfg.gpu_types` (each tried in
@@ -667,7 +682,7 @@ pub(super) struct Provisioned {
 ///
 /// It records nothing: the commit that records a create's outcome (the guard's, or the list that adopts the
 /// pod) is the one writer of the pod record and of the run's pod, so no crash can leave a rented pod unrecorded.
-pub(super) fn provision_pod<P: PodCreate + ?Sized>(
+pub(crate) fn provision_pod<P: PodCreate + ?Sized>(
     pods: &P,
     cfg: &ProvisionCfg,
     env: &HashMap<String, String>,
@@ -785,6 +800,7 @@ pub(super) fn provision_attempts<P: PodCreate + ?Sized>(
                         &pod.id,
                         Duration::from_secs(cfg.timeout_s),
                         cfg.poll_interval,
+                        clock,
                     ) {
                         Ok((h, p)) => {
                             // The API reports no CUDA version until a host picks the pod up: ask again now that one has.

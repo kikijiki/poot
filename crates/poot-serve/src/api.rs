@@ -16,7 +16,7 @@ use crate::vision::VisionFault;
 
 mod body;
 
-pub(crate) use body::{Fields, RequestBody, parse_request};
+pub(crate) use body::{Fields, FiniteF32, RequestBody, parse_request};
 
 /// Sampling knobs shared by `/v1/completions` and `/v1/chat/completions`. All optional; defaults are
 /// greedy with no penalties.
@@ -42,16 +42,20 @@ pub(crate) const MAX_LOGIT_BIAS_ENTRIES: usize = 10_000;
 
 impl SamplingParams {
     fn read(fields: &mut Fields) -> Result<Self, Refused> {
+        let logit_bias = fields
+            .optional::<std::collections::HashMap<String, FiniteF32>>("logit_bias")?
+            .map(|bias| bias.into_iter().map(|(k, FiniteF32(v))| (k, v)).collect())
+            .unwrap_or_default();
         Ok(Self {
-            temperature: fields.optional("temperature")?.unwrap_or(0.0),
+            temperature: fields.optional_f32("temperature")?.unwrap_or(0.0),
             top_k: fields.optional("top_k")?.unwrap_or(0),
-            top_p: fields.optional("top_p")?.unwrap_or(1.0),
+            top_p: fields.optional_f32("top_p")?.unwrap_or(1.0),
             seed: fields.optional("seed")?,
-            min_p: fields.optional("min_p")?.unwrap_or(0.0),
-            repetition_penalty: fields.optional("repetition_penalty")?.unwrap_or(1.0),
-            presence_penalty: fields.optional("presence_penalty")?.unwrap_or(0.0),
-            frequency_penalty: fields.optional("frequency_penalty")?.unwrap_or(0.0),
-            logit_bias: fields.optional("logit_bias")?.unwrap_or_default(),
+            min_p: fields.optional_f32("min_p")?.unwrap_or(0.0),
+            repetition_penalty: fields.optional_f32("repetition_penalty")?.unwrap_or(1.0),
+            presence_penalty: fields.optional_f32("presence_penalty")?.unwrap_or(0.0),
+            frequency_penalty: fields.optional_f32("frequency_penalty")?.unwrap_or(0.0),
+            logit_bias,
         })
     }
 

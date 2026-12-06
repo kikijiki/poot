@@ -464,7 +464,10 @@ fn a_contraction_no_tiling_fits_is_refused_before_linking() {
 #[test]
 fn a_contraction_longer_than_a_run_may_be_is_refused_or_split_further() {
     let budget = |run_timeout| {
-        let (_lock, device) = common::device(XdnaConfig { run_timeout })?;
+        let (_lock, device) = common::device(XdnaConfig {
+            run_timeout,
+            ..XdnaConfig::default()
+        })?;
         Some(device.caps().region.core_work_per_run)
     };
     // The sooner of the two deadlines: the driver's for the default 5 s and for a longer one.
@@ -626,6 +629,7 @@ fn run_narrowed(case: &Narrowed) -> Option<NarrowRun> {
         AieMultiply::Bf16Fragments {
             a: FragmentOperand::F32,
             b: case.weight,
+            out: FragmentOperand::F32,
         },
         "{}: the matrix unit's schedule",
         case.name
@@ -1480,4 +1484,310 @@ fn model_shape_m_splitting_and_tail_rows_run_on_the_npu() {
             want[at]
         );
     }
+}
+
+struct Bf16Run {
+    got: Vec<u16>,
+    want: Vec<u16>,
+    tiling: (usize, usize),
+    runs: u64,
+}
+
+/// Run a `MatMul(BF16, BF16) -> BF16` fixture (2D or batched) on XDNA2 through the production route, asserting
+/// the BF16 output dtype, matrix-unit BF16-result contract, and `worst <= 1.0` against the CPU oracle.
+fn run_bf16_result_matmul(
+    name: &'static str,
+    a_shape: &[usize],
+    b_shape: &[usize],
+    a: &[f32],
+    b: &[f32],
+) -> Option<Bf16Run> {
+    let mut npu = npu()?;
+    let target = npu.engine.device().target();
+    let builder = Builder::for_tests();
+    let x = builder
+        .constant("a", TensorType::new(a_shape.to_vec(), DType::BF16))
+        .unwrap();
+    let w = builder
+        .constant("b", TensorType::new(b_shape.to_vec(), DType::BF16))
+        .unwrap();
+    let out = builder.matmul(x, w).unwrap();
+    let graph = builder.finish(out).unwrap();
+    let fixture = Fixture {
+        name,
+        graph,
+        store: store(&[
+            constant_bf16("a", a_shape, |i| a[i]),
+            constant_bf16("b", b_shape, |i| b[i]),
+        ]),
+        steps: vec![Vec::new()],
+    };
+    let program = compiled(&fixture, &target, MatmulPrecision::DEFAULT);
+    let plan = planned(&program, name);
+    assert_eq!(
+        plan.precision,
+        OperandPrecision::Narrow(FragmentDtype::Bf16),
+        "{name}: precision pass narrows BF16 x BF16 onto the matrix unit"
+    );
+    assert_eq!(
+        plan.multiply,
+        AieMultiply::Bf16Fragments {
+            a: FragmentOperand::Bf16,
+            b: FragmentOperand::Bf16,
+            out: FragmentOperand::Bf16,
+        },
+        "{name}: BF16-result matrix-unit schedule"
+    );
+    assert_eq!(
+        plan.contract.id, "bf16-contraction-aie2p-mmul-bf16-v1",
+        "{name}: BF16-result contract id"
+    );
+    assert_eq!(program.regions().len(), 1, "{name}: one artifact");
+    let declared = poot_graph_plan::with_operand_precision(
+        &fixture.graph,
+        &target,
+        MatmulPrecision::DEFAULT,
+        Some(&poot_npu::npu_lowering()),
+    )
+    .unwrap();
+    let outputs = poot_executor_parity::run_outputs_under(
+        &mut npu.engine,
+        target,
+        &fixture,
+        MatmulPrecision::DEFAULT,
+    )
+    .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let runs = npu.engine.device().kernel_runs();
+    assert_eq!(
+        npu.engine.device().kernels_loaded(),
+        1,
+        "{name}: one hardware context"
+    );
+    assert_eq!(outputs[0].dtype(), DType::BF16, "{name}: BF16 output dtype");
+    let want = oracle_for(&declared, &fixture.store)(&fixture.steps[0]);
+    assert_eq!(want.dtype(), DType::BF16, "{name}: oracle BF16 dtype");
+    assert_eq!(outputs[0].shape(), want.shape(), "{name}: output shape");
+
+    let (got_f32, want_f32) = (outputs[0].to_f32().unwrap(), want.to_f32().unwrap());
+    let ra = a_shape.len();
+    let batch: usize = a_shape[..ra - 2].iter().product::<usize>().max(1);
+    let (m, k, n) = (a_shape[ra - 2], a_shape[ra - 1], b_shape[b_shape.len() - 1]);
+    let terms = batched_magnitude_sums(a, b, [batch, m, k, n], false, true);
+    let (worst, at) = worst_against(&plan.contract, &[], &terms, &got_f32, &want_f32);
+    eprintln!(
+        "{name}: {} tiles x {} steps, runs={runs}, {} worst error/allowed {worst:.4}",
+        plan.tiling.0, plan.tiling.1, plan.contract.id
+    );
+    assert!(
+        worst <= 1.0,
+        "{name} ({}): element {at}: NPU computed {}, oracle {}, contract {:?} over terms {}",
+        plan.contract.id,
+        got_f32[at],
+        want_f32[at],
+        plan.contract.bound,
+        terms[at]
+    );
+    let got: Vec<u16> = got_f32.iter().map(|&v| f32_to_bf16(v)).collect();
+    let want: Vec<u16> = want_f32.iter().map(|&v| f32_to_bf16(v)).collect();
+    Some(Bf16Run {
+        got,
+        want,
+        tiling: plan.tiling,
+        runs,
+    })
+}
+
+/// POOT-1666 SC-001 (and POOT-1665 N3 BF16 `A` hardware verification): a K-streamed `MatMul(BF16, BF16) -> BF16`
+/// accumulates in a tile-local `F32` scratch buffer (`first` -> `carried`* -> `last`) and rounds once (RNE) to
+/// `BF16` on the final step, matching the CPU oracle on XDNA2.
+///
+/// - On targeted data where step 0 produces `256.75` (rounds to `256.0` in BF16) and each later step adds `0.75`
+///   (lost if rounded per step against `256.0`), both 2-step (`first` + `last`, no `carried`) and 4-step (`first` +
+///   `carried` + `last`) K-streamed contractions match the oracle bit for bit (`258.0` and `260.0`, vs `256.0` if
+///   rounded every step).
+/// - On heavy-tailed data, single-step (`k_steps == 1`, no scratch), 2-step, multi-step, multi-tile, tail-row
+///   (`M = 6`, `M = 1`), batched, and multi-invocation `MatMul(BF16, BF16) -> BF16` all run on XDNA2 and meet
+///   `bf16-contraction-aie2p-mmul-bf16-v1`, exercising BF16 `A` DMA windows on hardware.
+///
+/// Mutation: keep the running sum in the BF16 output buffer, rounding every K step (`SingleBf16` / BF16 carry
+/// instead of F32 scratch + `last`); the targeted K-streamed cases return `256.0` instead of `258.0`/`260.0`
+/// and fail both the bit-exact check and the contract bound.
+#[test]
+fn a_k_streamed_bf16_result_contraction_accumulates_in_f32_scratch_and_rounds_once() {
+    // 1. Targeted per-step-vs-once rounding cases: `k_steps == 2` (`first` + `last`) and `k_steps == 4`
+    //    (`first` + `carried` + `last`).
+    for (name, [m, k, n], expected_steps) in [
+        ("bf16 round-once 2-step 16x512x32", [16, 512, 32], 2usize),
+        ("bf16 round-once 4-step 16x1024x16", [16, 1024, 16], 4usize),
+    ] {
+        let run_k = k / expected_steps;
+        let mut a = vec![0.0f32; m * k];
+        let b = vec![1.0f32; k * n];
+        for r in 0..m {
+            // Step 0 sums to 256.0 + 0.75 = 256.75 (rounds to 256.0 in BF16).
+            a[r * k] = 256.0;
+            a[r * k + 1] = 0.75;
+            // Every later step adds 0.75 (exact in BF16 and F32; lost if rounded per step against 256.0).
+            for s in 1..expected_steps {
+                a[r * k + s * run_k] = 0.75;
+            }
+        }
+        let per_step_bf16: Vec<u16> = (0..m * n)
+            .map(|i| {
+                let r = i / n;
+                let mut acc = 0.0f32;
+                for s in 0..expected_steps {
+                    let mut step_sum = acc;
+                    for kk in s * run_k..(s + 1) * run_k {
+                        step_sum += a[r * k + kk] * b[kk * n + i % n];
+                    }
+                    acc = bf16_to_f32(f32_to_bf16(step_sum));
+                }
+                f32_to_bf16(acc)
+            })
+            .collect();
+        let Some(Bf16Run {
+            got,
+            want,
+            tiling,
+            runs,
+        }) = run_bf16_result_matmul(name, &[m, k], &[k, n], &a, &b)
+        else {
+            return;
+        };
+        assert_eq!(runs, 1, "{name}: one invocation");
+        assert_eq!(
+            tiling,
+            (1, expected_steps),
+            "{name}: expected K-streamed tiling"
+        );
+        assert_ne!(
+            want, per_step_bf16,
+            "{name}: test data must distinguish per-step BF16 rounding from rounding once"
+        );
+        assert_eq!(
+            got, want,
+            "{name}: K-streamed BF16 contraction must accumulate in F32 scratch and round once"
+        );
+    }
+
+    // 2. Heavy-tailed BF16 x BF16 -> BF16 across single-step, K-streamed, multi-tile, tail rows, batched,
+    //    and multi-invocation (also verifying POOT-1665 N3 BF16 A operand DMA windows on XDNA2).
+    let heavy_cases: &[(&str, &[usize], &[usize], u64)] = &[
+        (
+            "bf16 single-step 16x64x32",
+            &[16, 64],
+            &[64, 32],
+            0x1666_1001,
+        ),
+        (
+            "bf16 k-streamed 8x2048x64",
+            &[8, 2048],
+            &[2048, 64],
+            0x1666_1002,
+        ),
+        (
+            "bf16 multi-tile streamed 64x256x512",
+            &[64, 256],
+            &[256, 512],
+            0x1666_1003,
+        ),
+        (
+            "bf16 tail single-step 6x64x16",
+            &[6, 64],
+            &[64, 16],
+            0x1666_1004,
+        ),
+        (
+            "bf16 tail k-streamed 6x2048x64",
+            &[6, 2048],
+            &[2048, 64],
+            0x1666_1005,
+        ),
+        (
+            "bf16 m1 k-streamed 1x2048x64",
+            &[1, 2048],
+            &[2048, 64],
+            0x1666_1006,
+        ),
+        (
+            "bf16 batched 1x4x8x64x16",
+            &[1, 4, 8, 64],
+            &[1, 4, 64, 16],
+            0x1666_1007,
+        ),
+        (
+            "bf16 chunked 64x4864x128",
+            &[64, 4864],
+            &[4864, 128],
+            0x1666_1008,
+        ),
+    ];
+    for &(name, a_shape, b_shape, seed) in heavy_cases {
+        let mut s = Stream(seed);
+        let a = s.heavy_tailed(a_shape.iter().product());
+        let b = s.heavy_tailed(b_shape.iter().product());
+        if run_bf16_result_matmul(name, a_shape, b_shape, &a, &b).is_none() {
+            return;
+        }
+    }
+}
+
+/// POOT-1666 SC-002 on XDNA2: the tile-local `F32` scratch buffer counts in the 64,512-byte tile budget before
+/// linking.
+///
+/// - `[64, 64] x [64, 128]` `BF16` cannot fit in `k_steps = 1` (81,920 B FIFOs > 64,512 B), and fits 1 tile
+///   at `k_steps = 2` ONLY without its 32,768 B `F32` scratch (57,344 B FIFOs <= 64,512 B; 90,112 B with
+///   scratch > 64,512 B). Counting scratch forces the planner to split across multiple tiles, which links and
+///   runs cleanly on XDNA2.
+/// - `[1, 16] x [16, 8]` `BF16` at a tight 336 B tile budget (fits 320 B FIFOs only without the 32 B scratch)
+///   is refused with `Capability::AieSchedule` before linking.
+///
+/// Mutation: drop tile-local scratch from `busiest_tile_bytes` and `search_invocation`; `[64, 64] x [64, 128]`
+/// plans as 1 tile (90,112 B > 64 KB) and fails in `aiecc` during linking, and `[1, 16] x [16, 8]` at 336 B
+/// plans instead of returning `Capability::AieSchedule`.
+#[test]
+fn bf16_result_scratch_fits_the_tile_budget_and_refuses_overflow_before_linking() {
+    let Some(npu_ref) = npu() else { return };
+    let Target::Npu(poot_graph_plan::NpuTarget::Aie { target, mut caps }) =
+        npu_ref.engine.device().target()
+    else {
+        panic!("expected AIE target");
+    };
+    drop(npu_ref);
+
+    // 1. Real 64,512 B XDNA2 budget: `[64, 64] x [64, 128]` BF16 must not pick 1 tile (90,112 B with scratch
+    //    > 64 KB); it splits, links, and matches the oracle on XDNA2.
+    let mut s = Stream(0x1666_2002);
+    let a = s.linear(64 * 64, -1.0, 1.0);
+    let b = s.linear(64 * 128, -1.0, 1.0);
+    let Some(Bf16Run { tiling, runs, .. }) = run_bf16_result_matmul(
+        "bf16 scratch budget 64x64x128",
+        &[64, 64],
+        &[64, 128],
+        &a,
+        &b,
+    ) else {
+        return;
+    };
+    assert!(
+        tiling.0 > 1 || runs > 1,
+        "64x64x128 BF16 must split beyond 1 tile because of its 32,768 B F32 scratch, got {tiling:?} runs={runs}"
+    );
+
+    // 2. Tight-budget unsplittable shape `[1, 16] x [16, 8]` BF16 refused as `Capability::AieSchedule` before
+    //    linking when scratch pushes it over `tile_local_bytes`.
+    caps.tile_local_bytes = Queried::Known(336);
+    let tight_target = Target::Npu(poot_graph_plan::NpuTarget::Aie { target, caps });
+    let builder = Builder::for_tests();
+    let x = builder
+        .constant("a", TensorType::new(vec![1, 16], DType::BF16))
+        .unwrap();
+    let w = builder
+        .constant("b", TensorType::new(vec![16, 8], DType::BF16))
+        .unwrap();
+    let out = builder.matmul(x, w).unwrap();
+    let tight_graph = builder.finish(out).unwrap();
+    let refusal = refusal_of(tight_graph, tight_target);
+    assert_eq!(refusal.missing, Capability::AieSchedule);
 }

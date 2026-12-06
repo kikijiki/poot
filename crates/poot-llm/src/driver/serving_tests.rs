@@ -2469,3 +2469,99 @@ fn every_step_of_a_two_row_chain_counts_as_a_batched_decode_step() {
     assert_eq!(rig.driver.stats().chains, 2);
     assert_eq!(rig.driver.stats().batched_decode_steps, 4);
 }
+
+/// POOT-1687: a non-finite `f32` sampling knob (`NaN`, `+inf` or `-inf`) is refused typed by
+/// `Driver::generate`, `Driver::generate_turn` and `Driver::step` before anything is prepared or run.
+/// Mutation: drop `first_non_finite` from `token_budget` or `plan_rows`.
+#[test]
+fn a_non_finite_sampler_knob_is_refused_before_any_step_runs() {
+    let cases = || -> Vec<(&'static str, Sampler)> {
+        let mut out = Vec::new();
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            out.push(("temperature", Sampler::new(bad, 0, 1.0, 1)));
+            out.push(("top_p", Sampler::new(1.0, 0, bad, 1)));
+            out.push(("min_p", Sampler::new(1.0, 0, 1.0, 1).with_min_p(bad)));
+            out.push((
+                "repetition_penalty",
+                Sampler::greedy().with_penalties(bad, 0.0, 0.0),
+            ));
+            out.push((
+                "presence_penalty",
+                Sampler::greedy().with_penalties(1.0, bad, 0.0),
+            ));
+            out.push((
+                "frequency_penalty",
+                Sampler::greedy().with_penalties(1.0, 0.0, bad),
+            ));
+            out.push((
+                "logit_bias",
+                Sampler::greedy().with_logit_bias(std::collections::HashMap::from([(2u32, bad)])),
+            ));
+        }
+        out
+    };
+
+    let mut rig = rig_default(picks_one());
+    let compiles = rig.driver.compile_count();
+    for (want, sampler) in cases() {
+        let err = rig
+            .driver
+            .generate(request(&[1, 2], 2, sampler), &mut |_: u32, _: &str| {
+                GenerationControl::Continue(())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DriverError::InvalidRequest(InvalidRequest::NonFiniteSampling { parameter })
+                    if parameter == want
+            ),
+            "want {want}, got {err:?}"
+        );
+    }
+    let mut conversation = crate::driver::Conversation::default();
+    for (want, sampler) in cases() {
+        let err = rig
+            .driver
+            .generate_turn(
+                &mut conversation,
+                request(&[1, 2], 2, sampler),
+                &mut |_: u32, _: &str| GenerationControl::Continue(()),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DriverError::InvalidRequest(InvalidRequest::NonFiniteSampling { parameter })
+                    if parameter == want
+            ),
+            "want {want}, got {err:?}"
+        );
+    }
+    assert_eq!(rig.driver.compile_count(), compiles, "nothing compiled");
+
+    let mut paged = paged_rig(RigOptions::default())
+        .prepare(&shapes(pool(4, 1), &[nz(1)], &[EntrySuffix::GREEDY], &[]))
+        .unwrap();
+    let seq = open_one(&mut paged, &[1], AdapterRef::Base);
+    let steps = paged.world.borrow().steps.len();
+    for (want, mut sampler) in cases() {
+        let err = paged
+            .driver
+            .step(&mut [StepRow {
+                seq,
+                work: PREFILL1,
+                sampler: &mut sampler,
+            }])
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DriverError::InvalidRequest(InvalidRequest::NonFiniteSampling { parameter })
+                    if parameter == want
+            ),
+            "want {want}, got {err:?}"
+        );
+    }
+    assert_eq!(paged.world.borrow().steps.len(), steps, "no step executed");
+}

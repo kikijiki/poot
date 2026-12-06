@@ -275,10 +275,10 @@ pub(super) fn matmul_cost_shape(g: &Graph, eqn: &Eqn, caps: &DeviceCaps) -> Opti
     }
 }
 
-/// What an AIE core multiplies a matmul with, read as `precision` says, over operands stored `a` and `b` with an
-/// F32 result: the scalar F32 core for exact F32 operands, the bf16 matrix unit for a contraction narrowed to
-/// bf16, each operand as bound (an F32 one is rounded in the core). `None` when no AIE schedule reads the
-/// operands that way.
+/// What an AIE core multiplies a matmul with, read as `precision` says, over operands stored `a` and `b` with
+/// result `out`: the scalar F32 core for exact F32 operands to F32, the bf16 matrix unit for a contraction
+/// narrowed to bf16, each operand as bound (an F32 one is rounded in the core) and storing F32 or narrowing
+/// once to BF16. `None` when no AIE schedule reads the operands or writes the output that way.
 fn aie_multiply(
     precision: OperandPrecision,
     [a, b, out]: [DType; 3],
@@ -289,15 +289,13 @@ fn aie_multiply(
         DType::BF16 => Some(kg::FragmentOperand::Bf16),
         _ => None,
     };
-    if out != DType::F32 {
-        return None;
-    }
     match (precision, transposed) {
         (OperandPrecision::Exact, false) => {
-            (a == DType::F32 && b == DType::F32).then_some(kg::AieMultiply::ScalarF32)
+            (a == DType::F32 && b == DType::F32 && out == DType::F32)
+                .then_some(kg::AieMultiply::ScalarF32)
         }
         (OperandPrecision::Exact, true) => {
-            if a == DType::F32 {
+            if a == DType::F32 && out == DType::F32 {
                 Some(kg::AieMultiply::ScalarTransposed { b: bound(b)? })
             } else {
                 None
@@ -307,12 +305,14 @@ fn aie_multiply(
             Some(kg::AieMultiply::Bf16Fragments {
                 a: bound(a)?,
                 b: bound(b)?,
+                out: bound(out)?,
             })
         }
         (OperandPrecision::Narrow(FragmentDtype::Bf16), true) => {
             Some(kg::AieMultiply::Bf16FragmentsTransposed {
                 a: bound(a)?,
                 b: bound(b)?,
+                out: bound(out)?,
             })
         }
         (OperandPrecision::Narrow(FragmentDtype::F16), _) => None,
@@ -417,10 +417,10 @@ fn aie_contraction_extents(
     }
 }
 
-/// An AIE target's plan of a matmul or dense contraction (POOT-1283, POOT-1665, POOT-1725): a dense
-/// `[..., M, K] x [..., K, N]` (or transposed `[..., M, K] x [N, K]`) product to F32, over exact F32/BF16
+/// An AIE target's plan of a matmul or dense contraction (POOT-1283, POOT-1665, POOT-1666, POOT-1725): a dense
+/// `[..., M, K] x [..., K, N]` (or transposed `[..., M, K] x [N, K]`) product to F32 or BF16, over exact F32/BF16
 /// operands or operands narrowed to bf16, cut as the NPU's lowering says fits the part. Non-trivial batch
-/// broadcasts, f16 or epilogue-carrying contractions, or contractions whose result is not F32 are refused.
+/// broadcasts, f16 or epilogue-carrying contractions, or exact BF16 contractions are refused.
 pub(super) fn plan_aie(
     ctx: &PlanCtx<'_>,
     target: AieTargetId,

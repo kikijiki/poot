@@ -93,15 +93,20 @@ pub(crate) use pin::{AIE_TOOLCHAIN_PIN, pin_value};
 pub(crate) use stack::CORE_STACK_BYTES;
 use stack::check_core_stack;
 
-/// What one tile of a region runs: its body, and for a tile of several steps the body of every later step.
-/// The two take the same parameters.
+/// What one tile of a region runs: its first-step body, an optional middle-step (`carried`) body, and an
+/// optional final-step (`last`) body. Every body of one tile takes the same parameters.
 #[derive(Clone, Copy, Debug)]
 pub struct AieTileProgram<'a> {
     /// The body of the first step (of the only step, for a tile that runs one).
     pub body: &'a Body,
-    /// The body of every later step when it differs from `body` (e.g. a contraction accumulating into a held
-    /// output); `None` when every step runs `body`. Always `None` when [`crate::AieTile::steps`] is one.
+    /// The body of every middle step (`1 .. steps - 1` when `last` is `Some`, or `1 .. steps` when `last` is
+    /// `None`) when it differs from `body`; `None` when those steps run `body` (or when there are none). Always
+    /// `None` when [`crate::AieTile::steps`] is one, or two with a `last` body.
     pub carried: Option<&'a Body>,
+    /// The body of the final step (`steps - 1`) when it differs from `body` / `carried` (for example,
+    /// accumulating into an `F32` tile-local scratch buffer and narrowing once into a held `BF16` output port);
+    /// `None` when the final step runs `carried` (or `body`). Always `None` when [`crate::AieTile::steps`] is one.
+    pub last: Option<&'a Body>,
 }
 
 impl<'a> From<&'a Body> for AieTileProgram<'a> {
@@ -110,14 +115,17 @@ impl<'a> From<&'a Body> for AieTileProgram<'a> {
         Self {
             body,
             carried: None,
+            last: None,
         }
     }
 }
 
 impl<'a> AieTileProgram<'a> {
-    /// The program's bodies, first then carried.
-    fn bodies(self) -> impl Iterator<Item = &'a Body> {
-        std::iter::once(self.body).chain(self.carried)
+    /// The program's bodies, first then carried then last.
+    pub(crate) fn bodies(self) -> impl Iterator<Item = &'a Body> {
+        std::iter::once(self.body)
+            .chain(self.carried)
+            .chain(self.last)
     }
 }
 
@@ -549,15 +557,15 @@ impl AieIdentity {
             &format!("{:016x}", poot_runtime_common::fnv1a_bytes(core.as_bytes())),
         );
         for (tile, program) in programs.iter().enumerate() {
-            let bodies: Vec<String> = program
-                .bodies()
-                .map(|body| format!("{:016x}", body_fingerprint(body)))
-                .collect();
-            canonical_field(
-                &mut link,
-                "placed",
-                &format!("tile={tile};bodies={}", bodies.join(",")),
-            );
+            let mut bodies = vec![format!("{:016x}", body_fingerprint(program.body))];
+            if let Some(carried) = program.carried {
+                bodies.push(format!("{:016x}", body_fingerprint(carried)));
+            }
+            let mut placed = format!("tile={tile};bodies={}", bodies.join(","));
+            if let Some(last) = program.last {
+                placed.push_str(&format!(";last={:016x}", body_fingerprint(last)));
+            }
+            canonical_field(&mut link, "placed", &placed);
         }
         link.push_str(&recipe.canonical());
         canonical_field(&mut link, "platform", target.platform().name());
@@ -610,11 +618,12 @@ pub(crate) struct AieObjectPlan {
     pub recipe: AieLinkRecipe,
 }
 
-/// The core objects one tile runs: its first step's and, for several steps, every later step's.
+/// The core objects one tile runs: its first step's, optional middle steps', and optional final step's.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TileObjects {
     pub first: usize,
     pub carried: Option<usize>,
+    pub last: Option<usize>,
 }
 
 /// One compiled core object.
@@ -640,7 +649,12 @@ pub(crate) fn build_object_plan(
         let mut object = |body| core_object(body, recipe, tile, toolchain, scratch, &mut objects);
         let first = object(program.body)?;
         let carried = program.carried.map(&mut object).transpose()?;
-        tile_objects.push(TileObjects { first, carried });
+        let last = program.last.map(&mut object).transpose()?;
+        tile_objects.push(TileObjects {
+            first,
+            carried,
+            last,
+        });
     }
     Ok(AieObjectPlan {
         objects,
@@ -743,7 +757,15 @@ fn check_programs(
         });
     }
     for (tile, (program, placed)) in programs.iter().zip(recipe.tiles()).enumerate() {
-        if program.carried.is_some() && placed.steps == 1 {
+        if program.last.is_some() && placed.steps == 1 {
+            return Err(AieAbiMismatch::LastBody {
+                tile,
+                steps: placed.steps,
+            });
+        }
+        if program.carried.is_some()
+            && (placed.steps == 1 || (placed.steps == 2 && program.last.is_some()))
+        {
             return Err(AieAbiMismatch::CarriedBody {
                 tile,
                 steps: placed.steps,
@@ -782,6 +804,7 @@ pub(crate) fn link_object(
         for (tag, object) in [
             ("object", Some(objects.first)),
             ("carried", objects.carried),
+            ("last", objects.last),
         ] {
             let Some(object) = object else { continue };
             let object = &plan.objects[object];

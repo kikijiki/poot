@@ -35,12 +35,22 @@ pub(super) const POD_TTL_PID_FILE: &str = "/root/.poot-pod-ttl.pid";
 /// The directory on the pod that holds one kernel cache directory per `exec`.
 pub(super) const POD_KERNEL_CACHES: &str = "/root/.poot-kernel-caches";
 
-/// The remote command that makes a new, empty kernel cache directory for one `exec` and prints its path. A kept-warm
-/// pod outlives the exec that ran on it, and the next exec may run another build of poot: the kernel cache of the
-/// pod's user is one directory for every build, so a build would read the kernels of the one before it. An exec
-/// gets a cache no other exec ever used (POOT-1692).
+/// The remote command that prunes `exec.*` directories older than the pod's last `exec`, makes a new, empty kernel
+/// cache directory for this `exec`, records it as the last one, and prints its path. A kept-warm pod outlives the
+/// exec that ran on it, and the next exec may run another build of poot: an exec gets a cache no other exec ever
+/// used (POOT-1692), while keeping at most the previous exec's directory bounds disk across warm re-adoptions
+/// (POOT-1705).
 pub(super) fn fresh_kernel_cache_command() -> String {
-    format!("mkdir -p {POD_KERNEL_CACHES} && mktemp -d {POD_KERNEL_CACHES}/exec.XXXXXXXX")
+    format!(
+        "mkdir -p -m 0700 {POD_KERNEL_CACHES} \
+         && last=$(cat {POD_KERNEL_CACHES}/last 2>/dev/null || true) \
+         && for d in {POD_KERNEL_CACHES}/exec.*; do \
+              if [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ \"$d\" != \"$last\" ]; then rm -rf -- \"$d\" || exit; fi; \
+            done \
+         && dir=$(mktemp -d {POD_KERNEL_CACHES}/exec.XXXXXXXX) \
+         && printf '%s\\n' \"$dir\" > {POD_KERNEL_CACHES}/last \
+         && printf '%s\\n' \"$dir\""
+    )
 }
 
 /// How long the pod lives before it removes itself: `--pod-ttl`, else the longest this `exec` can run, capped at
@@ -122,6 +132,10 @@ pub(super) fn remote_checked<R: Remote + ?Sized>(
 pub(super) struct Scratch(PathBuf);
 
 impl Scratch {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy scratch directory uniqueness outside pool scheduler"
+    )]
     pub(super) fn new(tag: &str) -> Result<Scratch> {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let dir =
@@ -546,6 +560,10 @@ impl KeptWarm {
 /// window, then record the window. The removal is never moved past `lifetime_end`, the one armed when this exec
 /// started, which `--pod-ttl` and the plan's budget bound: a window that does not fit is cut short, and one that
 /// leaves no time at all is an error.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy keep-warm path; deleted in ADR-0121 stage 2"
+)]
 fn keep_pod_warm<R: Remote + ?Sized>(
     db: &Db,
     remote: &R,
@@ -576,6 +594,10 @@ fn keep_pod_warm<R: Remote + ?Sized>(
 }
 
 /// What removes a pod `--keep` left alive, and when; `lifetime_end` is `None` when arming its own timer failed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy --keep path; deleted in ADR-0121 stage 2"
+)]
 fn debug_pod_line(pod_id: &str, lifetime_end: Option<Instant>) -> String {
     let own = match lifetime_end {
         Some(end) => {
@@ -616,6 +638,10 @@ pub(super) fn ready_pod<R: Remote + ?Sized>(
 
 /// Make the pod remove itself `ttl` from now, replacing the timer armed before. Returns that time by this
 /// machine's clock, read before the pod is told, so the pod's timer never fires earlier.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy ssh-armed TTL path; replaced by dead-man watcher in ADR-0121 stage 0c/2"
+)]
 fn arm_pod_ttl<R: Remote + ?Sized>(remote: &R, ttl: Duration) -> Result<Instant> {
     log(format!(
         "pod removes itself after {} min",
@@ -645,6 +671,10 @@ pub(super) fn sweep_pod_ttl(a: &RunArgs, models: usize) -> Duration {
 
 /// The remote half of `exec`, on a pod [`ready_pod`] has readied. Setup and `--cmd` share one `--max-cmd`
 /// budget; the steps before it have a fixed one. Returns whether `--cmd` exited zero.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy Remote::ssh_until path; replaced by PodShell in ADR-0121 stage 2"
+)]
 pub(super) fn exec_body<R: Remote + ?Sized>(
     remote: &R,
     a: &ExecArgs,
@@ -767,6 +797,10 @@ pub(super) enum WarmVerdict {
 
 /// Judge a kept-warm pod. RunPod is asked first and last (a pod it no longer lists is gone whatever ssh says,
 /// and needs no delete call); ssh is tried [`WARM_PROBES`] times in between.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy warm probe path; deleted in ADR-0121 stage 2"
+)]
 pub(super) fn judge_warm_pod<P: PodApi + ?Sized>(
     pods: &P,
     warm: &WarmExec,

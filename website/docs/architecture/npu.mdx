@@ -16,7 +16,9 @@ served on either alone. Each is a `Device` in `poot-npu`, which `--backend` name
 - Intel: `--backend vpu`, the `vpu` feature, under `nix develop .#npu-intel`.
 
 Prefill on an NPU with another device decoding from its KV cache is the [width split](#width-split). Over the Intel NPU,
-`poot-serve` and the library driver generate tokens with it; the XDNA2 NPU cannot be the wide device yet. The
+`poot-serve` and the library driver generate tokens with it. `--wide-device xdna` opens the XDNA2 NPU with configured
+step widths and compiles a 24-layer Qwen2.5-0.5B step, though running that step on hardware exceeds the part's 16
+hardware contexts (55 distinct contexts for F32 KV, 56 for BF16 KV). The
 generated [XDNA2 table](../develop/supported-models.md#xdna2-npu) lists the ops the planner admits.
 :::
 
@@ -36,8 +38,9 @@ poot-serve --backend wgpu --wide-device vpu --wide-from 2 \
   prefills in granules) out of the wide pieces, and the narrow device runs it and picks the first token: one step of
   the narrow device's own before that token. All sampling runs on the narrow device, so the wide one needs no sampling
   head beyond the greedy pick its programs carry, whose output nothing reads. `N` is at least 2.
-- `DEVICE` is `wgpu`, `rocm`, `ptx`, `vulkan` or `vpu`. The XDNA2 NPU declares no step widths yet, so it cannot be the
-  wide device.
+- `DEVICE` is `wgpu`, `rocm`, `ptx`, `vulkan`, `vpu` or `xdna` (not `auto`). Both NPUs require `--wide-step-widths`;
+  only the Intel NPU takes `--wide-blob-cache` (XDNA2 uses poot's own kernel cache, and has no F16 so runs over it use
+  BF16 checkpoints).
 - At most one of the two devices may have memory of its own, as a discrete GPU does. Nothing a runtime reports shows
   two such devices to be two GPUs, and one GPU opened as both would be admitted against its free memory twice. The
   check relies on the memory a runtime reports: a discrete AMD card that ROCm reports as host memory is not caught.
@@ -46,14 +49,14 @@ poot-serve --backend wgpu --wide-device vpu --wide-from 2 \
   wgpu on the same chip ([shared state](#shared-state)).
 - Otherwise each device holds the carried state in a home of its own, and a planned handoff copies the rows a step reads
   from the other one through host memory.
-- An Intel NPU compiles only the step widths it is configured with (`--wide-step-widths`), counted as rows times tokens.
-  The driver feeds it those widths alone, and batches rows on it only where the product is one of them.
+- An Intel or AMD NPU prepares only the step widths it is configured with (`--wide-step-widths`), counted as rows times
+  tokens. The driver feeds it those widths alone, and batches rows on it only where the product is one of them.
 - An Intel NPU keeps the graphs its compiler builds in the directory `--wide-blob-cache` names, so a later start loads
   them instead of compiling ([blob cache](#blob-cache)). The split is refused without one, from the server or the
   library.
 - The server fits a split like any placement: a candidate shape that planning or admission cannot hold is passed over
   for a smaller one. It holds the host's memory to what the devices in it and the host staging take together.
-- A split serves generation only: no embedding request, no draft model and no adapter.
+- A split serves generation only: no embedding request, no draft model, no `--draft-mtp` and no adapter.
 - A model either device refuses fails startup with the planner's typed refusal. Nothing runs elsewhere instead.
 
 A split over two GPU backends serves. It was checked on one AMD iGPU (Strix Halo), with `--wide-device vulkan` beside
@@ -198,9 +201,10 @@ Verified on hardware, in a core handed to the compiler as a kernel body:
 - A copy of `BF16` buffers returns all 65536 bit patterns unchanged.
 
 This is the compiler's ABI, not model support. The planner admits `BF16` operands for XDNA2 in a
-[cast to `F32`](#verified-pointwise-f32-ops), the weight of a [matmul](#verified-matmul), and the
-[movement and state-write ops](#verified-movement-and-state-writes) (`reshape`, `broadcast`, `transpose`, `slice`,
-`concat`, `gather`, and `dynamic_update_slice` including `F32` updates rounded to `BF16` KV state).
+[cast to `F32`](#verified-pointwise-f32-ops), a [matmul](#verified-matmul) (as either operand, and as the result of a
+`BF16` matmul under `narrow`), and the [movement and state-write ops](#verified-movement-and-state-writes) (`reshape`,
+`broadcast`, `transpose`, `slice`, `concat`, `gather`, and `dynamic_update_slice` including `F32` updates rounded to
+`BF16` KV state).
 
 ### Matrix fragments
 
@@ -309,24 +313,39 @@ to the 4-byte DMA unit rule for `BF16`, so an odd innermost `BF16` extent is ref
 
 ### Verified: matmul
 
-A dense matmul `[..., M, K] x [..., K, N]` (or a folded transposed `[..., M, K] x [N, K]` weight) with an `F32` result runs
-on one of two schedules. When `B` is rank-2 or has unit leading dimensions, leading dimensions of `A` fold into `M`; when `A`
-and `B` share matching leading batch dimensions, those fold into a batch extent. Non-trivial batch broadcasts are refused.
+A dense matmul `[..., M, K] x [..., K, N]` (or a folded transposed `[..., M, K] x [N, K]` weight) with an `F32` result,
+or a `BF16 x BF16 -> BF16` matmul under `narrow`, runs on one of two schedules. When `B` is rank-2 or has unit leading
+dimensions, leading dimensions of `A` fold into `M`; when `A` and `B` share matching leading batch dimensions, those
+fold into a batch extent. Non-trivial batch broadcasts are refused.
 
 | Schedule | Operands | When |
 | --- | --- | --- |
 | Scalar | `F32` `A`; `F32` `B` (or folded `[N, K]` `BF16` `B` widened to `F32` on load) | `--matmul-precision exact`, or a shape the matrix unit cannot cut |
-| [Matrix unit](#matrix-fragments) | `F32` `A`; `F32` or `BF16` `B`; both read as `BF16` | The default `narrow` policy, when `M >= 1` and `K` and `N` are multiples of 8, in a cut that fits |
+| [Matrix unit](#matrix-fragments) | `F32` or `BF16` `A`; `F32` or `BF16` `B`; `F32` result, or `BF16` result when both operands are `BF16` | The default `narrow` policy, when `M >= 1` and `K` and `N` are multiples of 8, in a cut that fits |
 
 The [operand precision](./graph-ir.mdx#operand-precision) policy decides whether a matmul may use the matrix unit.
 Unlike a GPU, the core has no cost model, so the rule is plain:
 
-- Under `narrow`, an `F32` matmul (or one with a `BF16` weight) runs on the matrix unit wherever the unit admits it,
-  rounding `F32` operands to `BF16`.
-- Under `exact`, nothing is rounded: every admitted matmul runs on the scalar schedule.
+- Under `narrow`, an `F32` matmul (or one with `BF16` operands, including a `BF16` result) runs on the matrix unit
+  wherever the unit admits it, rounding `F32` operands to `BF16`.
+- Under `exact`, nothing is rounded: every admitted `F32`-result matmul runs on the scalar schedule, while `BF16` left
+  operands and `BF16` results are refused for their dtype.
 
-The core rounds an `F32` operand to `BF16` on the matrix unit, to nearest with ties to even. A `BF16` weight is bound as
-stored (widened to `F32` on load when a folded `[N, K]` weight runs on the scalar schedule).
+The core rounds an `F32` operand to `BF16` on the matrix unit, to nearest with ties to even. A `BF16` operand is bound
+as stored (a folded `[N, K]` `BF16` weight widens to `F32` on load when it runs on the scalar schedule).
+
+**`BF16` results: tile-local `F32` scratch and the `last` step.** A `BF16`-result matmul keeps its running sums in `F32`
+and narrows to `BF16` once (round-to-nearest-even) on store, matching the CPU oracle regardless of how `K` is cut:
+
+- When `K` fits in one step (`k_steps == 1`), the tile narrows each finished `4 x 8` `F32` accumulator directly to
+  `BF16` into its output FIFO and reserves no scratch buffer.
+- When `K` streams across multiple steps (`k_steps > 1`), the tile reserves a tile-local `F32` scratch buffer of
+  `run_m x run_n` elements (an on-core buffer with no host end and no FIFO) and runs up to three step bodies: `first`
+  writes the initial `F32` sums into scratch, `carried` (when `steps > 2`) adds each middle step into scratch, and
+  `last` adds the final step into scratch and narrows the tile once into the held `BF16` output FIFO.
+- The scratch buffer is counted in the 64512-byte tile-local budget before linking, so a cut that fits only without it
+  splits further or is refused as a schedule limit before IRON runs. The recipe refuses any FIFO wired to a scratch
+  slot, a `last` body on a one-step tile, and a `carried` body on a two-step tile that has a `last` body.
 
 A matmul stays on the scalar schedule under `narrow` only when the unit's refusal is about fit (no cut of its shape fits,
 or every cut that fits passes a limit, counting a limit the planner could not measure) and the scalar schedule accepts its
@@ -388,12 +407,14 @@ number of runs are each within them: `[8, 2048] x [2048, 2048]` runs on 8 tiles 
 **Scalar contract.** Every scalar cut adds the products in the same order, so all cuts compute the same bits and share one
 contract: each output is within `(3K + 1) x 2^-23` of the sum of its product magnitudes, for finite operands.
 
-**Matrix-unit contract** (`bf16-contraction-aie2p-mmul-v1`), against the CPU oracle of the same matmul narrowed to `BF16`
-(both operands rounded, sums accumulated in `F32` in order):
+**Matrix-unit contracts** (`bf16-contraction-aie2p-mmul-v1` for `F32` results and `bf16-contraction-aie2p-mmul-bf16-v1`
+for `BF16` results), against the CPU oracle of the same matmul narrowed to `BF16` (both operands rounded, sums
+accumulated in `F32` in order, narrowed once to `BF16` for a `BF16` result):
 
-- Each output is within `1.5 K x 2^-23` of the sum of its product magnitudes, plus `K x 2^-126`. The unit's adds are
-  within one unit in the last place where the oracle's round to nearest, and it flushes results below `2^-126` to zero.
-  It reads subnormal `BF16` operands exactly (verified on hardware).
+- Each `F32` output is within `1.5 K x 2^-23` of the sum of its product magnitudes, plus `K x 2^-126`. A `BF16` output
+  adds one `BF16` round-to-nearest-even rounding (`max(|w| / 128, 2^-133)`) for the single final cast from the `F32`
+  accumulator. The unit's adds are within one unit in the last place where the oracle's round to nearest, and it flushes
+  results below `2^-126` to zero. It reads subnormal `BF16` operands exactly (verified on hardware).
 - The bound holds only while every product and every partial sum of the oracle is finite in `F32`. A product of `2^128`
   or more need not become an infinity on the unit before it is added. So past that range, the unit may give a finite value
   where the oracle gives an infinity, or an infinity where the oracle gives NaN (verified on hardware). An overflow
@@ -401,7 +422,10 @@ contract: each output is within `(3K + 1) x 2^-23` of the sum of its product mag
 - What narrowing costs against the exact `F32` matmul is the policy's [operand precision](./graph-ir.mdx#operand-precision)
   cost, not part of this contract.
 - Verified on hardware on data of both signs spread over 25 binades, on one tile and several, with `K` streamed up to 128
-  runs, with `F32` and `BF16` weights: the largest error measured was 0.124 of `K x 2^-23` of that sum.
+  runs, with `F32` and `BF16` operands: the largest `F32`-result error measured was 0.124 of `K x 2^-23` of that sum.
+  For `BF16` results, verified on 2-step and 4-step K-streamed data where per-step `BF16` rounding loses the carry
+  (matching the oracle bit for bit where per-step rounding fails), as well as single-step, multi-tile, tail-row
+  (`M = 1` and `M = 6`), batched, and tile-budget boundary shapes.
 - A core that rounded its `F32` operands toward minus infinity (the mode of a new hardware context) would be far outside
   this bound: that mutation fails the same row.
 
@@ -454,10 +478,12 @@ over changing inputs.
 ### Not verified
 
 Every other equation is refused with a typed capability: other unary ops, paged scatter writes (`scatter_update`),
-stochastic sampling (`RandomUniform` and non-greedy `sample_token` rules), matmuls with non-trivial batch broadcasts or a
-`BF16` or `F16` result or left operand, quantized matmuls, fused attention kernels, collectives. A traced one-layer
-Qwen2.5-0.5B step with greedy sampling compiles for XDNA2 (for both `F32` and `BF16` KV caches), though no full model is
-served on XDNA2 yet, and performance is not a goal.
+stochastic sampling (`RandomUniform` and non-greedy `sample_token` rules), matmuls with non-trivial batch broadcasts,
+`F16` operands or results, or `exact` `BF16` results or left operands, quantized matmuls, fused attention kernels,
+collectives. A traced 24-layer
+Qwen2.5-0.5B step (BF16 weights, 64 tokens, capacity 256, greedy pick) compiles for XDNA2 with zero planning or packaging
+refusals for both `F32` and `BF16` KV caches, though its compiled program needs 55 distinct hardware contexts (`F32` KV)
+or 56 (`BF16` KV) where the part holds 16, so no full model runs on XDNA2 hardware yet, and performance is not a goal.
 
 ## Intel NPU
 

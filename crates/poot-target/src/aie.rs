@@ -169,8 +169,9 @@ pub struct AieCaps {
     pub memory_budget_bytes: Queried<u64>,
     /// What one region artifact (one xclbin, one hardware context) may hold.
     pub region: RegionLimits,
-    /// The widths of a model step the device prepares region artifacts for. The AMD device states its own
-    /// when it can run a wide step (POOT-1282); until then it is the empty set.
+    /// The widths of a model step (rows times tokens) the device was configured to prepare: one set of region
+    /// artifacts per width. A step of another width is refused before any lowering. The operator states them when
+    /// it opens the device; none is the empty set.
     pub step_widths: crate::StepWidths,
     /// The matrix units of the target's cores ([`AieTargetId::matrix_units`]): what the planner's operand
     /// precision pass narrows a matmul into, as it reads [`crate::DeviceCaps::matrix_units`] on a GPU. It is

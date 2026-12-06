@@ -39,7 +39,7 @@ curl -i http://localhost:8080/v1/completions \
 | `POST /v1/chat/completions` | `messages`, `max_tokens` or `max_completion_tokens`, `logprobs`/`top_logprobs`, `tools`/`tool_choice`, `response_format`, plus the completions fields. |
 | `POST /v1/embeddings`, `POST /v1/rerank` | See [Embeddings and reranking](./embeddings-and-reranking.md). |
 | `GET /v1/models`, `GET /v1/models/{id}` | One served model; an unknown id is 404. |
-| `GET /v1/identity` | What the server runs on: build (`build_sha`, `build_profile`, `build_features`, `rustc_version`), `adapter`, `driver_version`, `checkpoint_digest` and `compute_dtype`. Read once at startup; 404 on a placement over several devices. |
+| `GET /v1/identity` | What the server runs on: build (`build_sha`, `build_profile`, `build_features`, `rustc_version`), model `family`, stored weight `precision`, `adapter`, `driver_version`, `checkpoint_digest` and `compute_dtype`. Read once at startup; 404 on a placement over several devices. |
 | `GET`/`POST`/`DELETE /v1/lora_adapters` | See [LoRA adapters](./lora-adapters.md). |
 | `GET /health`, `GET /metrics`, `GET /metrics/prometheus` | Engine health and metrics. |
 
@@ -84,6 +84,7 @@ A request invalid on its face is a `400` before the engine is asked:
 - an invalid guided-decoding constraint, or image input the served model cannot take;
 - `n` above the engine's rows, or `logprobs` on a stream;
 - more than 10,000 `logit_bias` entries;
+- a sampling float (`temperature`, `top_p`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty` or a `logit_bias` value) outside finite `f32` range;
 - a `stop` string over 1,024 bytes, or `stop` strings totalling over 4,096 bytes;
 - `ignore_eos` together with `stop`, a guided-decoding field, a `response_format` that constrains the output, `tools` or `tool_choice`.
 
@@ -117,7 +118,7 @@ On a stream the `200` is already sent, so the class is the `code` of the closing
 
 ## Checkpoints
 
-The model is a safetensors directory or a single **GGUF** file.
+The model is a safetensors directory or a **GGUF** checkpoint (one file, or a split set named by any of its `-0000N-of-0000M.gguf` shards).
 
 - A causal decoder of a registered family is served if compiling its graph for the chosen backend succeeds. A refusal names the equation and the missing capability.
 - An embedding encoder or cross-encoder serves `/v1/embeddings` and `/v1/rerank`. So does a decoder whose family has an embedding pass.

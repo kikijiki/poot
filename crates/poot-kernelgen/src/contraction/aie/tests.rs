@@ -208,6 +208,7 @@ fn tiled_fragments(
         AieMultiply::Bf16Fragments {
             a: a_operand,
             b: b_operand,
+            out: FragmentOperand::F32,
         },
         &roomy(),
     )
@@ -327,6 +328,7 @@ fn a_fragment_schedule_that_does_not_cut_into_whole_fragments_is_refused() {
     let multiply = AieMultiply::Bf16Fragments {
         a: FragmentOperand::F32,
         b: FragmentOperand::Bf16,
+        out: FragmentOperand::F32,
     };
     // A run of K of 12, and a tile of 4 columns.
     for (m, k, n, tiles, steps) in [(4, 24, 8, 1, 2), (4, 16, 8, 2, 1)] {
@@ -367,11 +369,13 @@ fn tail_row_and_transposed_fragment_programs_match_oracle_bit_for_bit() {
                     AieMultiply::Bf16FragmentsTransposed {
                         a: operands[0],
                         b: operands[1],
+                        out: FragmentOperand::F32,
                     }
                 } else {
                     AieMultiply::Bf16Fragments {
                         a: operands[0],
                         b: operands[1],
+                        out: FragmentOperand::F32,
                     }
                 };
                 let schedule = aie_contraction_schedule(tiling, multiply, &roomy()).unwrap();
@@ -436,4 +440,255 @@ fn a_tiling_that_does_not_cut_evenly_is_not_a_tiling() {
     assert!(ContractionTiling::new(0, 12, 8, 1, 1).is_none());
     let tiling = ContractionTiling::new(3, 12, 8, 4, 3).unwrap();
     assert_eq!((tiling.run_k(), tiling.tile_n()), (4, 2));
+}
+
+/// CPU oracle of `MatMul(BF16, BF16) -> BF16` (`poot-eval` accumulates in `f32` in `k` order and narrows once
+/// to RNE `BF16` on store), returning the raw `u16` BF16 bit patterns.
+fn bf16_output_oracle([m, k, n]: [usize; 3], a: &[f32], b: &[f32]) -> Vec<u16> {
+    let builder = Builder::for_tests();
+    let x = builder
+        .slot_named(
+            Slot::Activation,
+            "a",
+            TensorType::new(vec![m, k], DType::BF16),
+        )
+        .unwrap();
+    let y = builder
+        .slot_named(
+            Slot::Activation,
+            "b",
+            TensorType::new(vec![k, n], DType::BF16),
+        )
+        .unwrap();
+    let out = builder
+        .matmul_as(x, y, OperandPrecision::Narrow(FragmentDtype::Bf16))
+        .unwrap();
+    let graph = builder.finish(out).unwrap();
+    let to_bf16 = |shape: Vec<usize>, values: &[f32]| {
+        HostTensor::bf16(shape, values.iter().map(|&v| f32_to_bf16(v)).collect())
+    };
+    let inputs = graph
+        .inputs()
+        .iter()
+        .map(|&id| {
+            let value = match graph.meta(id).name().as_deref() {
+                Some("activation.a") => to_bf16(vec![m, k], a),
+                Some("activation.b") => to_bf16(vec![k, n], b),
+                other => panic!("unexpected input {other:?}"),
+            };
+            (id, Value::Host(value))
+        })
+        .collect();
+    let evaluation = poot_eval::eval(&graph, &inputs, EvalOptions::default()).unwrap();
+    let Value::Host(output) = evaluation.output else {
+        panic!("expected a host result");
+    };
+    assert_eq!(output.dtype(), DType::BF16);
+    output
+        .to_f32()
+        .unwrap()
+        .iter()
+        .map(|&v| f32_to_bf16(v))
+        .collect()
+}
+
+/// Execute a BF16-output fragment contraction tiling (`k_steps == 1`, `k_steps == 2`, or `k_steps > 2`,
+/// untransposed or transposed `B`, full or tail rows) on the kernel IR interpreter and return the `u16` BF16
+/// bits.
+fn run_bf16_fragment_tiling(
+    tiling: ContractionTiling,
+    b_transposed: bool,
+    a: &[f32],
+    b: &[f32],
+) -> Vec<u16> {
+    let multiply = if b_transposed {
+        AieMultiply::Bf16FragmentsTransposed {
+            a: FragmentOperand::Bf16,
+            b: FragmentOperand::Bf16,
+            out: FragmentOperand::Bf16,
+        }
+    } else {
+        AieMultiply::Bf16Fragments {
+            a: FragmentOperand::Bf16,
+            b: FragmentOperand::Bf16,
+            out: FragmentOperand::Bf16,
+        }
+    };
+    let schedule = aie_contraction_schedule(tiling, multiply, &roomy()).unwrap();
+    assert_eq!(
+        schedule.first.contract.id,
+        "bf16-contraction-aie2p-mmul-bf16-v1"
+    );
+    assert_eq!(schedule.first.accesses.len(), 3);
+    assert_eq!(
+        schedule.first.accesses[2].element,
+        poot_target::ElementKind::Bf16
+    );
+    let steps = tiling.k_steps();
+    assert_eq!(schedule.last.is_some(), steps > 1);
+    assert_eq!(schedule.carried.is_some(), steps > 2);
+    let expected_params = if steps > 1 { 4 } else { 3 };
+    assert_eq!(schedule.first.body.param_count, expected_params);
+    if let Some(carried) = &schedule.carried {
+        assert_eq!(carried.param_count, expected_params);
+    }
+    if let Some(last) = &schedule.last {
+        assert_eq!(last.param_count, expected_params);
+    }
+
+    let (m, k, n) = (tiling.m(), tiling.k(), tiling.n());
+    let (run_k, tile_n) = (tiling.run_k(), tiling.tile_n());
+    let blocks = tiling.fragment_blocks().unwrap();
+    let b_t: Vec<f32> = (0..n)
+        .flat_map(|col| (0..k).map(move |row| b[row * n + col]))
+        .collect();
+    let mut out = vec![0u16; m * n];
+    for tile in 0..tiling.tiles() {
+        let mut c = Buffer::from_halves(poot_kernel_ir::Ty::BF16, &vec![f32::NAN; m * tile_n]);
+        let mut scratch = Buffer::from_f32s(&vec![f32::NAN; m * tile_n]);
+        for step in 0..steps {
+            let k0 = step * run_k;
+            let mut a_run = Vec::with_capacity(m * run_k);
+            for kb in 0..blocks.k_blocks {
+                for row in 0..m {
+                    for ki in 0..8 {
+                        a_run.push(a[row * k + k0 + kb * 8 + ki]);
+                    }
+                }
+            }
+            let mut b_run = Vec::with_capacity(run_k * tile_n);
+            if b_transposed {
+                for col in 0..tile_n {
+                    let gcol = tile * tile_n + col;
+                    b_run.extend_from_slice(&b_t[gcol * k + k0..gcol * k + k0 + run_k]);
+                }
+            } else {
+                for nb in 0..blocks.column_blocks {
+                    for kk in 0..run_k {
+                        for ni in 0..8 {
+                            b_run.push(b[(k0 + kk) * n + tile * tile_n + nb * 8 + ni]);
+                        }
+                    }
+                }
+            }
+            let body = if step == 0 {
+                &schedule.first.body
+            } else if step + 1 == steps {
+                schedule.last.as_ref().expect("last body for steps > 1")
+            } else {
+                schedule
+                    .carried
+                    .as_ref()
+                    .expect("carried body for steps > 2")
+            };
+            if steps > 1 {
+                let mut buffers = [
+                    operand_buffer(FragmentOperand::Bf16, &a_run),
+                    operand_buffer(FragmentOperand::Bf16, &b_run),
+                    c,
+                    scratch,
+                ];
+                run(body, [1, 1, 1], &mut buffers).unwrap();
+                let [_, _, out_buf, scratch_buf] = buffers;
+                c = out_buf;
+                scratch = scratch_buf;
+            } else {
+                let mut buffers = [
+                    operand_buffer(FragmentOperand::Bf16, &a_run),
+                    operand_buffer(FragmentOperand::Bf16, &b_run),
+                    c,
+                ];
+                run(body, [1, 1, 1], &mut buffers).unwrap();
+                let [_, _, out_buf] = buffers;
+                c = out_buf;
+            }
+        }
+        let tile_bits: Vec<u16> = c
+            .to_halves()
+            .unwrap()
+            .into_iter()
+            .map(f32_to_bf16)
+            .collect();
+        for (i, bits) in tile_bits.into_iter().enumerate() {
+            out[(i / tile_n) * n + tile * tile_n + i % tile_n] = bits;
+        }
+    }
+    out
+}
+
+/// POOT-1666: BF16-result fragment schedules (`SingleBf16` for `k_steps == 1`, `FirstScratchBf16` +
+/// `LastScratchBf16` for `k_steps == 2`, and `FirstScratchBf16` + `CarriedScratchBf16` + `LastScratchBf16` for
+/// `k_steps > 2`, over full and tail rows, multi-tile, and untransposed/transposed `B`) accumulate in `f32`
+/// across K steps and narrow once to RNE `BF16` on the final step, matching the CPU oracle bit for bit.
+///
+/// Includes targeted data where step 0 produces `256.75` (rounds to `256.0` in BF16) and later steps add
+/// `0.75` each: rounding once gives `258.0` / `260.0`, while per-step BF16 rounding stays at `256.0`.
+///
+/// Mutation: keep the running sum in the BF16 output buffer (round every step instead of accumulating in F32
+/// scratch); the K-streamed rounding-once assertions fail.
+#[test]
+fn bf16_result_fragment_tilings_narrow_once_and_match_oracle_bit_for_bit() {
+    // 1. Heavy-tailed random data over full rows, tail rows (M = 1, M = 6), multi-tile, and transposed B.
+    for (m, k, n, tiles, steps) in [
+        (8, 32, 24, 1, 1),
+        (8, 32, 24, 1, 2),
+        (8, 32, 24, 1, 4),
+        (8, 32, 24, 3, 4),
+        (1, 32, 16, 1, 1),
+        (1, 32, 16, 1, 2),
+        (1, 32, 16, 1, 4),
+        (6, 32, 16, 1, 1),
+        (6, 32, 16, 1, 2),
+        (6, 32, 16, 1, 4),
+    ] {
+        let a = heavy_tailed(m * k, 0x1666_0001 + m as u64);
+        let b = heavy_tailed(k * n, 0x1666_0002 + steps as u64);
+        let want = bf16_output_oracle([m, k, n], &a, &b);
+        let tiling = ContractionTiling::new(m, k, n, tiles, steps).unwrap();
+        for b_transposed in [false, true] {
+            let got = run_bf16_fragment_tiling(tiling, b_transposed, &a, &b);
+            assert_eq!(
+                got, want,
+                "m={m} k={k} n={n} tiles={tiles} steps={steps} transposed={b_transposed}"
+            );
+        }
+    }
+
+    // 2. Targeted data where per-step BF16 rounding disagrees with rounding once (both k_steps = 2 and 4).
+    for steps in [2usize, 4] {
+        let (m, k, n) = (4, steps * 8, 8);
+        let mut a = vec![0.0f32; m * k];
+        let b = vec![1.0f32; k * n];
+        for r in 0..m {
+            // Step 0 sums to 256.0 + 0.75 = 256.75 (rounds to 256.0 in BF16 since ULP at 256 is 2.0).
+            a[r * k] = 256.0;
+            a[r * k + 1] = 0.75;
+            // Every later step adds 0.75 (exact in BF16 and F32; lost if rounded per step against 256.0).
+            for s in 1..steps {
+                a[r * k + s * 8] = 0.75;
+            }
+        }
+        let want = bf16_output_oracle([m, k, n], &a, &b);
+        let per_step_bf16: Vec<u16> = (0..m * n)
+            .map(|i| {
+                let r = i / n;
+                let mut acc = 0.0f32;
+                for s in 0..steps {
+                    let mut step_sum = acc;
+                    for kk in s * 8..(s + 1) * 8 {
+                        step_sum += a[r * k + kk] * b[kk * n + i % n];
+                    }
+                    acc = bf16_to_f32(f32_to_bf16(step_sum));
+                }
+                f32_to_bf16(acc)
+            })
+            .collect();
+        assert_ne!(
+            want, per_step_bf16,
+            "steps={steps}: test data must distinguish per-step BF16 rounding from rounding once"
+        );
+        let tiling = ContractionTiling::new(m, k, n, 1, steps).unwrap();
+        let got = run_bf16_fragment_tiling(tiling, false, &a, &b);
+        assert_eq!(got, want, "steps={steps}: must match oracle bit for bit");
+    }
 }

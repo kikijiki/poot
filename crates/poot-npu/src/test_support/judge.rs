@@ -56,6 +56,16 @@ pub fn worst_against(
             ErrorBound::FlushedTermsUlps { ulps, flushes } => {
                 ulps as f32 * terms[i] * f32::EPSILON + flushes as f32 * f32::MIN_POSITIVE
             }
+            ErrorBound::FlushedTermsUlpsBf16 { ulps, flushes } => {
+                // One final RNE rounding to BF16: at most 1 BF16 ULP (`2^-7 * |w|`, or `2^-133` for
+                // subnormals) on top of the f32 accumulation bound.
+                const BF16_SUBNORMAL_ULP: f32 = f32::from_bits(0x0001_0000);
+                const BF16_REL_ULP: f32 = 1.0 / 128.0;
+                let bf16_ulp = (w.abs() * BF16_REL_ULP).max(BF16_SUBNORMAL_ULP);
+                ulps as f32 * terms[i] * f32::EPSILON
+                    + flushes as f32 * f32::MIN_POSITIVE
+                    + bf16_ulp
+            }
             ErrorBound::Result { abs, rel } => abs + rel * w.abs(),
         };
         // Only a finite allowance of positive sign judges: a NaN one gives a NaN ratio, an infinite one a ratio
@@ -100,10 +110,14 @@ mod tests {
         )
     }
 
-    const BOUNDS: [ErrorBound; 4] = [
+    const BOUNDS: [ErrorBound; 5] = [
         ErrorBound::OperandUlps(1),
         ErrorBound::TermsUlps(12),
         ErrorBound::FlushedTermsUlps {
+            ulps: 12,
+            flushes: 8,
+        },
+        ErrorBound::FlushedTermsUlpsBf16 {
             ulps: 12,
             flushes: 8,
         },

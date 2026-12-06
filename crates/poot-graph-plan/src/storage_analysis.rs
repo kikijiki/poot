@@ -231,7 +231,8 @@ fn check_param_elements(
                     Some((position, bound?))
                 });
             let side_writes = binding.side_writes();
-            let first_side = params.len() - 1 - side_writes;
+            let write_pos = params.len() - 1 - binding.tile_scratch();
+            let first_side = write_pos - side_writes;
             let side_writes = (0..side_writes).filter_map(|index| {
                 let value = sides.get(&(eqn.out, index)).copied()?;
                 Some((first_side + index, of_value(value)))
@@ -240,7 +241,7 @@ fn check_param_elements(
                 Sink::Out => Some((Some(eqn.out), storage.storage(eqn.out).buffer_storage())),
                 Sink::Scratch(id) => of_scratch(id),
             }
-            .map(|bound| (params.len() - 1, bound));
+            .map(|bound| (write_pos, bound));
             for (position, (value, held)) in reads.chain(side_writes).chain(write) {
                 let param = body.local_ty(params[position]);
                 if !slice_elem(param).is_some_and(|elem| param_reads_storage(elem, held)) {

@@ -78,9 +78,17 @@ pub enum AieAbiMismatch {
     /// The recipe's wiring is not a region: see [`RecipeFault`].
     #[error("the link recipe is malformed: {0}")]
     Recipe(#[from] RecipeFault),
-    /// A tile of one step was given a carried body for later steps it does not run.
-    #[error("tile {tile}: a program of {steps} step takes no carried body")]
+    /// A tile of one step (or two steps with a last body) was given a carried body for middle steps it does not run.
+    #[error("tile {tile}: a program of {steps} step(s) takes no carried body")]
     CarriedBody {
+        /// The tile.
+        tile: usize,
+        /// Steps the recipe has the tile run.
+        steps: u32,
+    },
+    /// A tile of one step was given a last body for a final step it does not separate from its first.
+    #[error("tile {tile}: a program of {steps} step takes no last body")]
+    LastBody {
         /// The tile.
         tile: usize,
         /// Steps the recipe has the tile run.
@@ -272,6 +280,18 @@ pub enum RecipeFault {
         port: usize,
         /// The FIFO it lists.
         fifo: usize,
+    },
+    /// A FIFO end names a tile's scratch parameter slot: tile-local scratch buffers have no FIFO and no host end.
+    #[error(
+        "FIFO {fifo} names tile {tile} port {port}, which is a tile-local scratch buffer and takes no FIFO"
+    )]
+    ScratchFifo {
+        /// The FIFO.
+        fifo: usize,
+        /// The tile it names.
+        tile: usize,
+        /// The scratch parameter slot it names.
+        port: usize,
     },
     /// A FIFO's producer and consumer are both the host: it would move host data to host memory.
     #[error("FIFO {fifo} runs from the host to the host")]

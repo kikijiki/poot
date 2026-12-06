@@ -1,0 +1,55 @@
+# Scenario b (design 9.5): SSH never published on first pod (RUNNING, no ssh.direct endpoint).
+# Hits boot deadline, deletes pod, replaces with healthy second pod, completes job with zero leaks.
+id = "b-ssh-never-published"
+description = "First pod reaches RUNNING without ssh.direct; boot timeout deletes and replaces it"
+mode = "provision_exec"
+seed = 102
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 4.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 60
+provision_timeout_s = 900
+poll_interval_s = 30
+
+[[foreign_pods]]
+id = "foreign-pod-b"
+name = "peer-orchestrator-pod"
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+# Pod 1: reaches RUNNING at 30s, never publishes ssh.direct.
+[[pod_profiles]]
+running_after_secs = 30
+uplink_mbps = 3.0
+exec_duration_secs = 5
+
+# Pod 2: reaches RUNNING at 20s and publishes ssh.direct at 45s.
+[[pod_profiles]]
+running_after_secs = 20
+ssh_publish_after_secs = 45
+uplink_mbps = 3.0
+exec_duration_secs = 5
+
+[[jobs]]
+id = "job-b"
+kind = "exec"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo ok"
+
+[expect]
+outcome = "completed"
+pods_created_min = 2
+pods_created_max = 2
+max_tick_virtual_secs = 60

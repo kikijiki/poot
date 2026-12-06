@@ -1228,3 +1228,181 @@ fn sliding_window_mask_from_pos_rocm_matches_cpu() {
         "the fixture's output did not change when Slot::Pos changed; its mask may not be reading Pos"
     );
 }
+
+/// POOT-1731: on ROCm, a BF16 `Slot::Activation` and a BF16 carried state at an odd element count (`[3, 5]`, 15
+/// elements = 30 bytes, 10 bytes per row) bind verbatim, seed a single row via `write_state_range`, replay over
+/// changing BF16 inputs and read back a BF16 `HostTensor` bit-for-bit equal to the CPU oracle; meanwhile a slot
+/// planned in `BufferStorage::bf16_packed()` refuses at `step` naming its packed storage, never `"expected BF16,
+/// got BF16"`.
+#[test]
+fn bf16_activation_slot_and_state_row_bind_and_replay_exact_on_rocm() {
+    use poot_executor::{BindError, ExecError};
+    use poot_graph_ir::{Outputs, OwnedSlot, Slot, SlotKey};
+    use poot_weights::WeightMap;
+
+    const PACKED_SLOT: OwnedSlot = OwnedSlot::new("packedbf16", true, |_, _| None);
+
+    let Some(device) = require_rocm() else {
+        return;
+    };
+    let mut engine = Engine::new(device);
+    let target = engine.device().target();
+
+    let shape = vec![3usize, 5];
+    let numel = 15usize;
+    let b = Builder::for_tests();
+    let x = b
+        .slot_named(
+            Slot::Activation,
+            "x",
+            TensorType::new(shape.clone(), DType::BF16),
+        )
+        .unwrap();
+    let s = b
+        .state_input(
+            "s",
+            TensorType::new(shape.clone(), DType::BF16),
+            StateRole::Recurrent,
+        )
+        .unwrap();
+    let xf = b.cast(x, DType::F32).unwrap();
+    let sf = b.cast(s, DType::F32).unwrap();
+    let sum = b.binary(ElementwiseBinOp::Add, xf, sf).unwrap();
+    let next = b.cast(sum, DType::BF16).unwrap();
+    let g = b
+        .finish(Outputs::new(next).with_state(&[(s, next)]))
+        .unwrap();
+
+    let empty_store = Arc::new(WeightStore::builder().build());
+    let empty_map = Arc::new(WeightMap::builder(&empty_store).build());
+    let exe = engine
+        .load_weights(Arc::clone(&empty_store), Arc::clone(&empty_map), None)
+        .unwrap();
+    let entry = engine.add_entry(exe, &decode_staged(&g, target)).unwrap();
+
+    let mut state_words = vec![0u16; numel];
+    let x_key = g.meta(x.id()).slot_key().unwrap().clone();
+    for step_idx in 0..2u16 {
+        if step_idx == 1 {
+            let row1_words: Vec<u16> = [0.5f32, -1.25, 3.0, -0.125, 65280.0]
+                .into_iter()
+                .map(poot_tensor::float::f32_to_bf16)
+                .collect();
+            let row1_tensor = HostTensor::bf16(vec![5], row1_words.clone());
+            engine
+                .write_state_range(exe, "s", 1, 0, row1_tensor.view())
+                .unwrap();
+            state_words[5..10].copy_from_slice(&row1_words);
+        }
+        let step_words: Vec<u16> = (0..numel)
+            .map(|i| {
+                poot_tensor::float::f32_to_bf16(((i as f32) - 7.0) * 0.25 + f32::from(step_idx))
+            })
+            .collect();
+        let x_tensor = HostTensor::bf16(shape.clone(), step_words);
+        let mut step_in = StepInputs::new();
+        step_in.push(x_key.clone(), &shape, x_tensor.view());
+        let got = engine
+            .step(exe, entry, &step_in, &mut NoSync)
+            .unwrap()
+            .to_host()
+            .unwrap();
+        assert_eq!(got.dtype(), DType::BF16);
+        assert_eq!(got.shape(), shape.as_slice());
+
+        let mut oracle_in: HashMap<poot_graph_ir::ValueId, Value> = HashMap::new();
+        oracle_in.insert(x.id(), x_tensor.into());
+        oracle_in.insert(
+            s.id(),
+            HostTensor::bf16(shape.clone(), state_words.clone()).into(),
+        );
+        let stepped = eval(&g, &oracle_in, EvalOptions::default()).unwrap();
+        let want = stepped.output.into_host().unwrap();
+        assert_eq!(
+            got.view().bytes(),
+            want.view().bytes(),
+            "step {step_idx} BF16 output bits"
+        );
+        state_words = stepped.state[0]
+            .clone()
+            .into_host()
+            .unwrap()
+            .view()
+            .bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+    }
+    engine.unload(exe).unwrap();
+
+    // A BF16 slot planned in `bf16_packed` (a weight-bytes carrier slot read only by `Cast -> F32`) refuses
+    // host binding by naming its planned storage, never `"expected BF16, got BF16"`.
+    let b2 = Builder::for_tests();
+    let packed_in = b2
+        .slot_named(
+            Slot::Owned(PACKED_SLOT),
+            "x",
+            TensorType::new(vec![17], DType::BF16),
+        )
+        .unwrap();
+    let widened = b2.cast(packed_in, DType::F32).unwrap();
+    let g_packed = b2.finish(widened).unwrap();
+    let exe2 = engine.load_weights(empty_store, empty_map, None).unwrap();
+    let entry2 = engine
+        .add_entry(exe2, &decode_staged(&g_packed, target))
+        .unwrap();
+    let key2 = SlotKey::new(Slot::Owned(PACKED_SLOT), Some("x"));
+    let packed_shape = [17usize];
+    let host_bf16 = HostTensor::bf16(vec![17], vec![0x3f80; 17]);
+    let mut step_packed = StepInputs::new();
+    step_packed.push(key2.clone(), &packed_shape, host_bf16.view());
+    let err = engine
+        .step(exe2, entry2, &step_packed, &mut NoSync)
+        .err()
+        .expect("unencoded host slice must not bind to bf16_packed slot");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Bf16 (I32, bf16-packed)") && !msg.contains("expected BF16, got BF16"),
+        "packed slot refusal must name storage, got: {msg}"
+    );
+    assert!(
+        matches!(
+            &err,
+            ExecError::Bind(b)
+                if matches!(
+                    &**b,
+                    BindError::Storage {
+                        key,
+                        dtype: DType::BF16,
+                        storage,
+                    } if *key == key2 && *storage == BufferStorage::bf16_packed()
+                )
+        ),
+        "{err}"
+    );
+    let wrong_f32 = HostTensor::f32(vec![17], vec![0.0f32; 17]);
+    let mut step_wrong = StepInputs::new();
+    step_wrong.push(key2, &packed_shape, wrong_f32.view());
+    let wrong_err = engine
+        .step(exe2, entry2, &step_wrong, &mut NoSync)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            &wrong_err,
+            ExecError::Bind(b)
+                if matches!(
+                    &**b,
+                    BindError::Lane {
+                        expected: DType::BF16,
+                        got: DType::F32,
+                        ..
+                    }
+                )
+        ),
+        "{wrong_err}"
+    );
+    engine.unload(exe2).unwrap();
+}

@@ -7,7 +7,7 @@
 //! parsed here and nowhere else.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -47,6 +47,10 @@ struct SystemRateClock {
 }
 
 impl SystemRateClock {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "SystemRateClock is the production 429 Retry-After monotonic clock"
+    )]
     fn new() -> Self {
         Self {
             epoch: Instant::now(),
@@ -59,6 +63,10 @@ impl RateClock for SystemRateClock {
         u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "SystemRateClock is the production 429 Retry-After sleep"
+    )]
     fn sleep(&self, duration: Duration) {
         std::thread::sleep(duration);
     }
@@ -533,6 +541,49 @@ pub(crate) struct SpendRate {
     pub(crate) limit: Option<f64>,
 }
 
+/// One pod billing record from `GET /v2/billing/pods`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct PodBillingRecord {
+    #[serde(rename = "podId")]
+    pub(crate) pod_id: String,
+    #[serde(rename = "totalAmount")]
+    pub(crate) total_amount: f64,
+    #[serde(rename = "gpuAmount")]
+    pub(crate) gpu_amount: f64,
+    #[serde(rename = "diskAmount")]
+    pub(crate) disk_amount: f64,
+    #[serde(rename = "timeBilledMs")]
+    pub(crate) time_billed_ms: u64,
+}
+
+/// Parsed `GET /v2/billing/pods` response.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct PodBillingResponse {
+    pub(crate) records: Vec<PodBillingRecord>,
+}
+
+/// Verify that `base` targets a loopback host (`127.0.0.1`, `::1`, or `localhost`). Simulate mode refuses
+/// every non-loopback origin so a simulated run can never touch the live RunPod API (design 9.3).
+pub(crate) fn ensure_loopback_base(base: &str) -> Result<()> {
+    let url =
+        reqwest::Url::parse(base).with_context(|| format!("invalid simulate base URL {base:?}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("simulate base URL must use http or https, got {base:?}");
+    }
+    let host_ok = match url.host_str() {
+        Some("localhost") => true,
+        Some(host) => host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    };
+    if !host_ok {
+        bail!("simulate mode refuses non-loopback base URL {base:?}");
+    }
+    Ok(())
+}
+
 /// One page of `GET /v2/pods`: the wrapped pods and the cursor of the next page.
 #[derive(Debug, Deserialize)]
 struct PodPage {
@@ -614,6 +665,39 @@ impl RunPod {
             client,
             key,
             base: base.into(),
+            limiter: Arc::new(RateLimiter::new(clock)),
+        })
+    }
+
+    /// Shared blocking HTTP client for loopback simulate-mode requests. Built once with `.no_proxy()` and
+    /// cloned via its internal `Arc` so crash-matrix runs do not spin up hundreds of TLS/tokio runtimes.
+    fn shared_sim_http_client() -> Result<reqwest::blocking::Client> {
+        static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+        if let Some(client) = CLIENT.get() {
+            return Ok(client.clone());
+        }
+        let built = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(0)
+            .timeout(std::time::Duration::from_secs(60))
+            .build()?;
+        Ok(CLIENT.get_or_init(|| built).clone())
+    }
+
+    /// Build a simulate-mode client pinned to a loopback origin. Never accepts or reads an API key and refuses
+    /// any non-loopback base URL (design 9.3).
+    pub(crate) fn with_sim_base(
+        base: impl Into<String>,
+        clock: Arc<dyn RateClock>,
+    ) -> Result<RunPod> {
+        let base = base.into();
+        ensure_loopback_base(&base)?;
+        let client = Self::shared_sim_http_client()?;
+        Ok(RunPod {
+            client,
+            key: "sim-loopback-no-key".to_string(),
+            base,
             limiter: Arc::new(RateLimiter::new(clock)),
         })
     }
@@ -748,6 +832,27 @@ impl RunPod {
                 }
             }
         }
+    }
+
+    /// Read pod billing records (`GET /v2/billing/pods`), optionally filtered to one `pod_id`.
+    pub(crate) fn pod_billing(&self, pod_id: Option<&str>) -> Result<PodBillingResponse> {
+        let mut request = self.client.get(format!("{}/billing/pods", self.base));
+        if let Some(id) = pod_id {
+            request = request.query(&[("podId", id)]);
+        }
+        let resp = self.send(request, "pod_billing")?;
+        let status = resp.status();
+        let text = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            return Err(ApiError {
+                op: "pod_billing".to_string(),
+                status: status.as_u16(),
+                body: problem_text(&text),
+            }
+            .into());
+        }
+        serde_json::from_str::<PodBillingResponse>(&text)
+            .with_context(|| format!("parse pod_billing: {text}"))
     }
 
     /// Permanently delete a pod. A 404 counts as already gone.

@@ -1,0 +1,8 @@
+# Ban direct wall-clock and sleep calls in pool, scheduler, shell, and simulation code (ADR-0121, design 9.1,
+# SC-012). Only SystemClock (`clock.rs`), the production OpenSSH transport (`ssh.rs`), and explicitly annotated
+# legacy paths outside the pool carry `#[expect(clippy::disallowed_methods, reason = "...")]`.
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "use crate::clock::Clock::sleep_until instead of blocking wall-clock sleep (ADR-0121, SC-012)" },
+    { path = "std::time::Instant::now", reason = "use crate::clock::Clock::monotonic instead of direct Instant::now (ADR-0121, SC-012)" },
+    { path = "std::time::SystemTime::now", reason = "use crate::clock::Clock::now instead of direct SystemTime::now (ADR-0121, SC-012)" },
+]

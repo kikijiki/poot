@@ -265,6 +265,13 @@ pub enum InvalidRequest {
     /// An encode request the driver cannot batch into one step.
     #[error(transparent)]
     Encode(EncodeError),
+    /// A sampling float is NaN or infinite in `f32`: the host and device samplers require finite
+    /// `f32` knobs.
+    #[error("sampling parameter `{parameter}` is not a finite f32")]
+    NonFiniteSampling {
+        /// The offending sampling parameter's name.
+        parameter: &'static str,
+    },
 }
 
 /// Why an encode request is refused.
@@ -453,8 +460,7 @@ pub enum InvalidOptions {
     #[error(
         "the wide device declares the step widths {declared:?}, and the split can feed it none of them: it needs a \
          width of at least {wide_from} tokens, at most the prefill chunk of {chunk} and the trace limit of \
-         {max_tokens}, and a multiple of {granule}. An Intel NPU declares the widths it is opened with; the AMD \
-         XDNA2 NPU declares none."
+         {max_tokens}, and a multiple of {granule}. An NPU declares the widths it is opened with."
     )]
     NoStepWidth {
         /// The widths the wide device declares.

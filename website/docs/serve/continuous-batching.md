@@ -6,7 +6,7 @@ sidebar_position: 9
 
 # Continuous batching and concurrency
 
-`poot-serve` runs every generation request through one scheduling loop on its engine thread. The loop drives the driver's `step` on the backend the engine plan chose (`wgpu`, `rocm`, `ptx` or `vulkan`); there is no second loop per backend. [Speculative decoding](./speculative-decoding.md) is a draft policy of the driver, not a branch of the loop.
+`poot-serve` runs every generation request through one scheduling loop on its engine thread. The loop drives the driver's `step` on the backend the engine plan chose (`wgpu`, `rocm`, `ptx` or `vulkan`, or a `--wide-device` split); there is no second loop per backend. [Speculative decoding](./speculative-decoding.md) is a draft policy of the driver, not a branch of the loop.
 
 Each iteration of the loop:
 
@@ -34,4 +34,4 @@ Batch composition changes between steps without compiling anything: every step r
 - A step that never returns (a hung device) leaves the engine thread alive. Once the engine has had work for `--stall-timeout-secs` with nothing completing, `GET /health` answers `503` with `"status": "stalled"`. The server does not restart itself: a supervisor that probes `/health` decides.
 - During shutdown `/health` answers `503` with `"status": "draining"` while in-flight requests finish.
 
-Row count and positions are not options; the engine plan fits them to the device ([Configuration](./configuration.md)).
+`--rows` and `--max-seq` set the requested row count and context length; the engine plan halves them if needed to fit the device ([Configuration](./configuration.md)).

@@ -39,30 +39,62 @@ fn ones(count: usize) -> HostTensor {
 
 /// `Narrow` rounds every operand to nearest even before the product, in each dtype.
 ///
-/// The activation holds, in bf16, the tie `1 + 2^-8` (between 1 and `1 + 2^-7`: goes to the even 1.0) and
-/// `1 + 3 * 2^-8` (a tie that goes up to `1 + 2^-6`); in f16 the ties `1 + 2^-11` (down to 1.0) and `1 + 3 * 2^-11`
-/// (up to `1 + 2^-9`). Against a column of ones the dot is the sum of the rounded values. Mutation: in
-/// `round_to_fragment`, truncate instead of rounding to nearest (clear the dropped bits); the tie-up values change
-/// and this row goes red.
+/// In bf16, `1 + 2^-8` is the tie between `1.0` (even) and `1 + 2^-7` (odd) and rounds down to `1.0`, while
+/// `1 + 3 * 2^-8` is the tie between `1 + 2^-7` (odd) and `1 + 2^-6` (even) and rounds up to `1 + 2^-6`; in f16 the
+/// analogous ties are `1 + 2^-11` (down to `1.0`) and `1 + 3 * 2^-11` (up to `1 + 2^-9`). Weighting the pair by
+/// `[1.0, 2.0]` keeps the downward and upward rounding steps from cancelling, on both the left and the right operand,
+/// and contracting `t_down` with itself proves each operand is narrowed before multiplying rather than after.
+///
+/// Mutations, each red: return `x` unrounded from `round_to_fragment` (or skip `narrowed_operand` on either side);
+/// truncate dropped bits instead of rounding to nearest; round ties away from zero instead of to even.
 #[test]
 fn narrow_rounds_each_operand_to_nearest_even() {
+    let weights = [1.0f32, 2.0];
+
     let bf16_ties = [1.0 + 2f32.powi(-8), 1.0 + 3.0 * 2f32.powi(-8)];
-    let want = 1.0 + (1.0 + 2f32.powi(-6));
+    let want_bf16 = 1.0 + 2.0 * (1.0 + 2f32.powi(-6));
     assert_eq!(
-        dot(&row(&bf16_ties), &ones(2), BF16).to_bits(),
-        want.to_bits()
+        dot(&row(&bf16_ties), &column(&weights), BF16).to_bits(),
+        want_bf16.to_bits()
+    );
+    assert_eq!(
+        dot(&row(&weights), &column(&bf16_ties), BF16).to_bits(),
+        want_bf16.to_bits()
+    );
+    assert_eq!(
+        dot(&row(&[bf16_ties[0]]), &column(&[bf16_ties[0]]), BF16).to_bits(),
+        1.0f32.to_bits()
     );
 
     let f16_ties = [1.0 + 2f32.powi(-11), 1.0 + 3.0 * 2f32.powi(-11)];
-    let want = 1.0 + (1.0 + 2f32.powi(-9));
+    let want_f16 = 1.0 + 2.0 * (1.0 + 2f32.powi(-9));
     assert_eq!(
-        dot(&row(&f16_ties), &ones(2), F16).to_bits(),
-        want.to_bits()
+        dot(&row(&f16_ties), &column(&weights), F16).to_bits(),
+        want_f16.to_bits()
+    );
+    assert_eq!(
+        dot(&row(&weights), &column(&f16_ties), F16).to_bits(),
+        want_f16.to_bits()
+    );
+    assert_eq!(
+        dot(&row(&[f16_ties[0]]), &column(&[f16_ties[0]]), F16).to_bits(),
+        1.0f32.to_bits()
     );
 
-    // Exact keeps the f32 values: the same dot differs from both narrow ones.
-    let exact = dot(&row(&bf16_ties), &ones(2), OperandPrecision::Exact);
-    assert_eq!(exact, bf16_ties[0] + bf16_ties[1]);
+    // Exact keeps the f32 values, which do not cancel against `[1.0, 2.0]` and differ from both narrowed dots.
+    let exact_bf16 = dot(&row(&bf16_ties), &column(&weights), OperandPrecision::Exact);
+    assert_eq!(
+        exact_bf16.to_bits(),
+        (bf16_ties[0] + 2.0 * bf16_ties[1]).to_bits()
+    );
+    assert_ne!(exact_bf16.to_bits(), want_bf16.to_bits());
+
+    let exact_f16 = dot(&row(&f16_ties), &column(&weights), OperandPrecision::Exact);
+    assert_eq!(
+        exact_f16.to_bits(),
+        (f16_ties[0] + 2.0 * f16_ties[1]).to_bits()
+    );
+    assert_ne!(exact_f16.to_bits(), want_f16.to_bits());
 }
 
 /// The narrowing conversion does not saturate: an f32 beyond the f16 range becomes infinity and reaches the

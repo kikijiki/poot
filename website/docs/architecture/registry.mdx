@@ -79,4 +79,4 @@ pub struct FamilyEntry {
 
 ## ModelHandle
 
-`ModelHandle::load(path, &registry, &options)` resolves the family, reads the safetensors or GGUF into a `WeightStore`, builds the model, and builds the tokenizer and chat template from the model's config. GPTQ, AWQ and FP8 linears are packed from their stored bytes and never decoded. One handle can back several drivers.
+`ModelHandle::load(path, &registry, &options)` resolves the family, reads the safetensors or GGUF into a `WeightStore`, builds the model (attaching a sidecar GGUF multimodal projector when `LoadOptions::mmproj` is set), and builds the tokenizer and chat template from the model's config. GPTQ, AWQ, FP8 and MXFP4 linears are packed from their stored bytes and never decoded. One handle can back several drivers.

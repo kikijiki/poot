@@ -1364,6 +1364,18 @@ pub(crate) fn compile_in_homes(
     options: &CompileOptions,
     homes: Option<&StageHomes>,
 ) -> Result<Program, CompileError> {
+    // A model step has one width, the elements of its position slot (one position per token row; the token slot
+    // may be gone, a hosted embedding gather consumes it). A target that declares fixed step widths (an Intel
+    // or AMD NPU) prepares artifacts only for those widths and refuses any other before any pass or lowering.
+    // A graph with no position slot is not a model step and has no width.
+    if let Some(configured) = target.step_widths()
+        && let Some(&(positions, _)) = g.slots().iter().find(|&&(_, slot)| slot == Slot::Pos)
+    {
+        let width = g.aval(positions).shape.iter().product::<usize>();
+        if !configured.contains(width) {
+            return Err(PlanError::StepWidth { width, configured }.into());
+        }
+    }
     let Passed {
         outcome:
             PassOutcome {
@@ -2025,9 +2037,6 @@ fn npu_region_error(
             target: target.into(),
             gap,
         },
-        NpuRegionRefusal::StepWidth { width, configured } => {
-            PlanError::StepWidth { width, configured }
-        }
     }
 }
 

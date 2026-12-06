@@ -48,13 +48,13 @@ The decode dispatch sequence is captured once into a CUDA graph and replayed per
 
 PTX can drive several GPUs from one executor. A layer pipeline gives each stage its own CUDA graph on its own device, and activations crossing a stage boundary are copied peer to peer. Tensor parallelism divides each layer over the ranks and joins the partial results: the planner lowers each reduction and gather to adds and concatenations inside each rank's stages, so the only thing that crosses devices is the same peer copy. Both placements serve requests: see [Tensor parallelism](../serve/tensor-parallelism.md). A route that would stage through the host cannot be captured into a CUDA graph and is refused.
 
-Verified on NVIDIA L40S through rented pods.
+Verified on NVIDIA data-center GPUs (including L40S and RTX PRO 6000 Blackwell) through rented pods.
 
 ## ROCm (AMD)
 
 ROCm talks to the GPU through raw HSA, not HIP math libraries; poot supplies every kernel. The HSA library is loaded at run time, so ROCm is in every build and `--backend rocm` needs no build flag.
 
-With no vendor graph API, poot records the dispatch sequence as AQL packets and resubmits them per token. Paged KV and flash attention are hardware-verified on AMD Radeon 8060S (gfx1151) and gfx1100.
+With no vendor graph API, poot records the dispatch sequence as AQL packets and resubmits them per token. Host-addressable fine-grained allocations are zeroed directly on the host (`write_bytes(0)`), while non-host-addressable allocations copy from a dedicated read-only 4 MiB pinned zero buffer (`zero_source`) via signal-ordered `hsa_amd_memory_async_copy` chunks whose completion signals are awaited before `allocate_zeroed` or `zero_fill` returns. Paged KV and flash attention are hardware-verified on AMD Radeon 8060S (gfx1151) and gfx1100.
 
 ## Sampling and precision
 

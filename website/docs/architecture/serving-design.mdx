@@ -18,6 +18,7 @@ import ContinuousBatchingDiagram from "@site/src/components/architecture/Continu
 | `POST /v1/completions` | Raw text completion |
 | `POST /v1/embeddings`, `POST /v1/rerank` | Vectors and scores (an encoder, or a decoder's embedding pass) |
 | `GET /v1/models`, `GET /v1/models/{id}` | The served model(s) |
+| `GET /v1/identity` | Build identity (`build_sha`, `build_profile`, `build_features`, `rustc_version`), model `family`, stored weight `precision`, `adapter`, `driver_version`, `checkpoint_digest` and `compute_dtype` |
 | `/v1/lora_adapters` | LoRA administration: list, hot-load, unload |
 | `GET /metrics`, `GET /metrics/prometheus` | Server metrics as JSON, or in Prometheus format |
 | `GET /health` | Engine state, and whether the engine is progressing |
@@ -38,20 +39,20 @@ The driver reserves a request's paged KV blocks for its whole `max_tokens` when 
 
 **Guided decoding.** Regex, JSON schema, GBNF grammar, choice lists and forced tool calls constrain sampling with a CPU automaton. The host builds the token mask while the forward pass runs, and the device applies it.
 
-**Speculative decoding** is a driver policy: a decode row proposes drafts (prompt lookup or a second model) and verifies them in one step. `poot-serve` takes it with `--draft-lookup` or `--draft-model`; see [Speculative decoding](../serve/speculative-decoding.md).
+**Speculative decoding** is a driver policy: a decode row proposes drafts (prompt lookup, a second model or the model's own MTP layer) and verifies them in one step. `poot-serve` takes it with `--draft-lookup`, `--draft-model` or `--draft-mtp`; see [Speculative decoding](../serve/speculative-decoding.md).
 
 ## Weights, adapters and multiple GPUs
 
-**Quantized checkpoints.** The library loads one GGUF file or a safetensors directory, and packed projections stay packed. Dense contractions and embedding gathers decode as they consume the weight. A packed MoE expert stack is read by one indexed contraction that decodes only the selected experts.
+**Quantized checkpoints.** The library loads a GGUF checkpoint (one file, or a split `-0000N-of-0000M.gguf` shard set) or a safetensors directory, and packed projections stay packed. Dense contractions and embedding gathers decode as they consume the weight. A packed MoE expert stack is read by one indexed contraction that decodes only the selected experts.
 
 | Format | Packed on GPU |
 | --- | --- |
-| GGUF K-quants and Q4_0/Q8_0-style quants [^gguf] | Yes, by default |
-| MXFP4 (routed MoE experts) | Packed at load, read in place |
+| GGUF legacy, K-quants, I-quants and ternary (`TQ1_0`, `TQ2_0`) [^gguf] | Yes, by default |
+| MXFP4 (GGUF and routed MoE experts) | Packed at load, read in place |
 | GPTQ [^gptq], AWQ [^awq] | Packed 4-bit projections by default |
 | FP8 (`compressed-tensors`) | Packed E4M3 per-channel projections |
 
-Mixed K-quant files such as `Q4_K_M` widen some layers. See [Using quantized checkpoints](../serve/quantized-checkpoints.md).
+Mixed quant files such as `Q4_K_M` or `UD-Q6_K_XL` use higher-precision formats for selected tensors while preserving each tensor's stored format. See [Using quantized checkpoints](../serve/quantized-checkpoints.md).
 
 **LoRA adapters** [^lora] use the PEFT [^peft] layout and are loaded, selected and unloaded while the server runs. They apply to the seven attention and MLP projections of dense decoder families. See [Using LoRA adapters](../serve/lora-adapters.md).
 

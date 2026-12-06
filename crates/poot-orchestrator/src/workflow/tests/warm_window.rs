@@ -386,6 +386,10 @@ fn a_window_that_ends_while_its_pod_is_probed_is_not_adopted() {
     let probes = Cell::new(0);
     let slow = |_: &str, _: u16| {
         probes.set(probes.get() + 1);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "legacy warm window expiry test waits on wall-clock second boundary"
+        )]
         while now_secs() <= until {
             std::thread::sleep(Duration::from_millis(100));
         }

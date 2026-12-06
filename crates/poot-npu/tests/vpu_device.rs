@@ -1644,8 +1644,8 @@ fn step_of_width(width: usize) -> Fixture {
 /// never ran for it (the compile counter stays at the one compile of the accepted width, and a refused step alone
 /// leaves it at zero).
 ///
-/// Mutation: in `plan_vpu_region` accept any width; the 64-token step plans, the vendor compiler runs for it and the
-/// row sees a compile where it expects a refusal.
+/// Mutation: in `compile_in_homes` (poot-graph-plan) accept any width; the 64-token step plans, the vendor
+/// compiler runs for it and the row sees a compile where it expects a refusal.
 #[test]
 fn a_step_of_a_width_the_operator_did_not_configure_is_refused_before_any_vendor_compile() {
     use poot_executor::Executor;

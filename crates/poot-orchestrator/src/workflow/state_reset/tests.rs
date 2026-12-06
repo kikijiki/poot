@@ -125,10 +125,15 @@ struct Waits<'a> {
 }
 
 impl Clock for Waits<'_> {
-    fn elapsed(&self) -> Duration {
-        self.waited.borrow().iter().sum()
+    fn now(&self) -> crate::clock::Timestamp {
+        crate::clock::Timestamp::from_secs(self.elapsed().as_secs() as i64)
     }
-    fn sleep(&self, d: Duration) {
+    fn monotonic(&self) -> crate::clock::Tick {
+        let sum: Duration = self.waited.borrow().iter().sum();
+        crate::clock::Tick::from_millis(u64::try_from(sum.as_millis()).unwrap_or(u64::MAX))
+    }
+    fn sleep_until(&self, target: crate::clock::Tick) {
+        let d = target.saturating_duration_since(self.monotonic());
         self.waited.borrow_mut().push(d);
         if let Some(during) = self.during {
             during();
@@ -889,6 +894,10 @@ impl PodApi for WaitingOldWriter {
             conn.execute_batch("PRAGMA user_version = 4")
         });
         about_to_write.recv()?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "state_reset lock contention test waits briefly for background SQLite writer thread"
+        )]
         std::thread::sleep(WRITER_SETTLES);
         assert!(
             !writer.is_finished(),

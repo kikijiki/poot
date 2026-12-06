@@ -1,35 +1,175 @@
-//! Timestamp formatting and process-unique execution identifiers.
+//! Virtualizable time (`Clock`, `Timestamp`, `Tick`, `Deadline`), timestamp formatting, and process-unique
+//! execution identifiers.
+//!
+//! Production pool/scheduler paths use [`SystemClock`]; the simulator injects [`crate::sim::SimClock`].
+//! Direct `std::thread::sleep`, `Instant::now`, and `SystemTime::now` calls are banned by `clippy.toml`
+//! `disallowed-methods` and permitted only here, in the production OpenSSH transport (`ssh.rs`), and on
+//! explicitly marked unmigrated legacy functions.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Time as provisioning sees it: how long it has been going, and a sleep. Production is [`SystemClock`]; tests
-/// advance a fake one instead of waiting.
-pub(crate) trait Clock {
-    fn elapsed(&self) -> std::time::Duration;
-    fn sleep(&self, d: std::time::Duration);
+/// Wall-clock UTC timestamp in whole seconds since the Unix epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub(crate) struct Timestamp(i64);
+
+impl Timestamp {
+    pub(crate) const fn from_secs(secs: i64) -> Self {
+        Self(secs)
+    }
+
+    pub(crate) const fn as_secs(self) -> i64 {
+        self.0
+    }
+
+    pub(crate) fn iso(self) -> String {
+        iso_from_secs(self.0)
+    }
 }
 
-pub(crate) struct SystemClock(std::time::Instant);
+impl std::fmt::Display for Timestamp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.iso())
+    }
+}
+
+/// Monotonic time in milliseconds since a [`Clock`] started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub(crate) struct Tick(u64);
+
+impl Tick {
+    pub(crate) const ZERO: Self = Self(0);
+
+    pub(crate) const fn from_millis(ms: u64) -> Self {
+        Self(ms)
+    }
+
+    pub(crate) const fn from_secs(secs: u64) -> Self {
+        Self(secs.saturating_mul(1000))
+    }
+
+    pub(crate) const fn as_millis(self) -> u64 {
+        self.0
+    }
+
+    pub(crate) const fn as_secs(self) -> u64 {
+        self.0 / 1000
+    }
+
+    pub(crate) fn saturating_add(self, d: Duration) -> Self {
+        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        Self(self.0.saturating_add(ms))
+    }
+
+    pub(crate) const fn saturating_duration_since(self, earlier: Self) -> Duration {
+        Duration::from_millis(self.0.saturating_sub(earlier.0))
+    }
+}
+
+/// Monotonic deadline passed to operations with a time budget (design 9.1).
+pub(crate) type Deadline = Tick;
+
+/// Time as the pool, scheduler, and provisioning see it: UTC wall clock, monotonic tick, and bounded waits.
+/// Production is [`SystemClock`]; tests advance [`crate::sim::SimClock`] instead of sleeping in real time.
+pub(crate) trait Clock {
+    /// Current wall-clock UTC timestamp (unix seconds).
+    fn now(&self) -> Timestamp;
+    /// Monotonic elapsed tick since this clock started (milliseconds).
+    fn monotonic(&self) -> Tick;
+    /// Wait until `target` (or, for `SimClock`, `min(target, next_world_event)`).
+    fn sleep_until(&self, target: Tick);
+
+    /// Elapsed monotonic duration since this clock started.
+    fn elapsed(&self) -> Duration {
+        Duration::from_millis(self.monotonic().as_millis())
+    }
+
+    /// Sleep for `d` monotonic time.
+    fn sleep(&self, d: Duration) {
+        if d.is_zero() {
+            return;
+        }
+        let target = self.monotonic().saturating_add(d);
+        while self.monotonic() < target {
+            let before = self.monotonic();
+            self.sleep_until(target);
+            if self.monotonic() <= before {
+                break;
+            }
+        }
+    }
+
+    /// Compute a monotonic [`Deadline`] `budget` from now.
+    fn deadline(&self, budget: Duration) -> Deadline {
+        self.monotonic().saturating_add(budget)
+    }
+}
+
+pub(crate) struct SystemClock(Instant);
 
 impl SystemClock {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "SystemClock is the production monotonic time source"
+    )]
     pub(crate) fn start() -> Self {
-        Self(std::time::Instant::now())
+        Self(Instant::now())
     }
 }
 
 impl Clock for SystemClock {
-    fn elapsed(&self) -> std::time::Duration {
-        self.0.elapsed()
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "SystemClock is the production wall-clock time source"
+    )]
+    fn now(&self) -> Timestamp {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        Timestamp::from_secs(secs)
     }
-    fn sleep(&self, d: std::time::Duration) {
-        std::thread::sleep(d);
+
+    fn monotonic(&self) -> Tick {
+        Tick::from_millis(u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "SystemClock is the production sleep implementation"
+    )]
+    fn sleep_until(&self, target: Tick) {
+        let now = self.monotonic();
+        if target > now {
+            std::thread::sleep(target.saturating_duration_since(now));
+        }
+    }
+}
+
+/// Real wall-clock stopwatch used solely by [`crate::sim::SimClock`] to assert that virtual `sleep_until`
+/// never blocks on real wall time (SC-012: `< 50 ms`).
+pub(crate) struct RealWallStopwatch(Instant);
+
+impl RealWallStopwatch {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "measures real wall time inside SimClock::sleep_until to enforce SC-012"
+    )]
+    pub(crate) fn start() -> Self {
+        Self(Instant::now())
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.0.elapsed()
     }
 }
 
 static EXEC_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy wall-clock helper outside pool/scheduler paths"
+)]
 pub(crate) fn now_iso() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -40,6 +180,10 @@ pub(crate) fn now_iso() -> String {
 
 /// UTC ISO `minutes` from now, negative for the past (the `--keep-warm` expiry and the miss window). Same format as
 /// [`now_iso`], so they compare as strings.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy wall-clock helper outside pool/scheduler paths"
+)]
 pub(crate) fn iso_in_minutes(minutes: i64) -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -59,6 +203,10 @@ pub(crate) fn created_within_listing_grace(created_at: &str, checked_at: i64) ->
     secs_from_iso(created_at).is_some_and(|created| created > checked_at - LISTING_GRACE_SECS)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy exec run id helper outside pool/scheduler paths"
+)]
 pub(crate) fn new_exec_run_id() -> String {
     let seq = EXEC_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     exec_run_id_from(SystemTime::now(), std::process::id(), seq)
@@ -123,6 +271,10 @@ pub(crate) fn secs_from_iso(iso: &str) -> Option<i64> {
 }
 
 /// The current time, seconds since the epoch.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy wall-clock helper outside pool/scheduler paths"
+)]
 pub(crate) fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -155,6 +307,10 @@ fn local_offset_secs() -> i64 {
 }
 
 /// Current local wall-clock as `HH:MM:SS` for the log prefix.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy log timestamp helper outside pool/scheduler paths"
+)]
 pub(crate) fn now_local_hms() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)

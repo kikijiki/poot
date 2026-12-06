@@ -225,6 +225,10 @@ pub(super) fn spawn_verifier() -> SharedView {
                     pods,
                 });
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "read-only dashboard background verifier thread outside pool scheduler"
+            )]
             std::thread::sleep(VERIFY_EVERY);
         }
     });

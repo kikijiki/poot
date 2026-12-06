@@ -53,7 +53,7 @@ use crate::{VpuElem, VpuInput, VpuNode, VpuOp, VpuRegion, VpuScalar, VpuTensor, 
 use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp, SampleRule};
 use poot_graph_ir::{
     Atom, EditError, Eqn, ForwardSlotMap, Graph, GraphEdit, IndexRange, LayerIndex, OpKind, Scalar,
-    Slot, Storage, TensorType, ValueId, ValueMeta,
+    Storage, TensorType, ValueId, ValueMeta,
 };
 use poot_graph_plan::{Capability, NpuRegionRefusal, Region, StorageGap};
 use poot_target::{VpuCaps, VpuTargetId};
@@ -555,7 +555,6 @@ fn unsupported(op: &OpKind) -> Capability {
 ///
 /// # Errors
 ///
-/// [`NpuRegionRefusal::StepWidth`] for a step of a width the device is not configured for,
 /// [`NpuRegionRefusal::Eqn`] for the first equation the table refuses, or [`NpuRegionRefusal::Argument`] when a
 /// region argument has a dtype the device does not carry.
 pub(crate) fn plan_vpu_region(
@@ -564,19 +563,6 @@ pub(crate) fn plan_vpu_region(
     caps: &VpuCaps,
 ) -> Result<VpuRegion, NpuRegionRefusal> {
     let g = graph;
-    // A model step has one width, the elements of its position slot (one position per token row; the token slot
-    // may be gone, a hosted embedding gather consumes it); the device compiles one artifact per configured width
-    // and refuses any other before it lowers anything. A graph with no position slot is not a model step and has
-    // no width.
-    if let Some(&(positions, _)) = graph.slots().iter().find(|&&(_, slot)| slot == Slot::Pos) {
-        let width = graph.aval(positions).shape.iter().product::<usize>();
-        if !caps.step_widths.contains(width) {
-            return Err(NpuRegionRefusal::StepWidth {
-                width,
-                configured: caps.step_widths,
-            });
-        }
-    }
     let words = moved_values(g);
     let lowered = graph
         .eqns()
@@ -947,6 +933,7 @@ fn input_of(g: &Graph, id: ValueId) -> Result<VpuInput, NpuRegionRefusal> {
 #[cfg(test)]
 mod tests {
     use crate::{VpuRegion, emit_vpu};
+    use poot_graph_ir::Slot;
     use poot_graph_ir::analysis::Tier2Class;
     use poot_graph_ir::{
         BoundaryId, Builder, ComputedConst, ElementwiseBinOp, ElementwiseUnOp, Graph, Outputs,

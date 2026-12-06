@@ -611,7 +611,7 @@ mod tests {
             refused.to_string(),
             "the wide device declares the step widths [128, 256], and the split can feed it none of them: it needs \
              a width of at least 64 tokens, at most the prefill chunk of 32 and the trace limit of 1024, and a \
-             multiple of 1. An Intel NPU declares the widths it is opened with; the AMD XDNA2 NPU declares none."
+             multiple of 1. An NPU declares the widths it is opened with."
         );
     }
 

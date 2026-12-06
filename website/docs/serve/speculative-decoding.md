@@ -28,7 +28,7 @@ The driver verifies the drafts in one step with the logits of every position. Ev
 - **Sampled rows** accept a draft with probability `min(1, p/q)` and resample a rejection from the normalized `max(0, p - q)`, so the output distribution is the target's.
 - **Stops:** a stop string, the end-of-sequence token or the token limit inside a multi-token result cuts the result there.
 
-A model with recurrent state restores its state after a rejected draft and replays the accepted tokens. A rejecting round costs one more forward, and each row holds one extra copy of the state. Measure with the policy and prompts you intend to serve: these models, and draft models, gain only where drafts are accepted often enough to pay for it.
+A model with recurrent state (or an MTP layer with its own recurrent state) restores that state after a rejected draft and replays the accepted tokens. A rejecting round costs one more forward, and each row holds one extra copy of the state. Measure with the policy and prompts you intend to serve: these models, and draft models, gain only where drafts are accepted often enough to pay for it.
 
 ## When a row does not speculate
 
@@ -47,7 +47,7 @@ Each case is counted in `speculative_skipped_rows`; `Driver::stats().speculation
 
 - a model whose recurrent state advances in granules of more than one token;
 - a draft model with recurrent state, a larger vocabulary than the target's, a tokenizer that gives a token another id, or fewer positions than the driver's capacity;
-- `--draft-mtp` on a model with no MTP program, or an MTP program with recurrent state, with an adapter set, or over a device group (`--placement pipeline:` or `tensor:`).
+- `--draft-mtp` on a model with no MTP program, with an adapter set, over a device group (`--placement pipeline:` or `tensor:`), or under a width split (`--wide-device`).
 
 Under `--draft-mtp` prefix reuse is off: a resumed conversation reuses one position less than without the policy. A prompt that carries request inputs such as embedding rows is admitted but decodes one token a step.
 

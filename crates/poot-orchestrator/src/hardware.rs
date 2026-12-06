@@ -19,8 +19,8 @@ const PROBE_BUDGET: Duration = Duration::from_secs(60);
 
 /// Prints the GPU name and driver (as `nvidia-smi` reports them, which is what the harness records in
 /// `env.json`) on the first line and the host CPU model on the second.
-const PROBE_COMMAND: &str = "nvidia-smi --query-gpu=name,driver_version --format=csv,noheader | head -n 1; \
-                             grep -m1 'model name' /proc/cpuinfo | cut -d: -f2";
+pub(crate) const PROBE_COMMAND: &str = "nvidia-smi --query-gpu=name,driver_version --format=csv,noheader | head -n 1; \
+     grep -m1 'model name' /proc/cpuinfo | cut -d: -f2";
 
 /// What `env.json` records about the machine a set ran on, and what is compared.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +60,10 @@ impl Hardware {
     }
 
     /// The hardware of the machine behind `remote`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy Remote::ssh_until takes std::time::Instant; pool paths use PodShell"
+    )]
     pub(crate) fn probe<R: Remote + ?Sized>(remote: &R) -> Result<Self> {
         let run = remote
             .ssh_until(PROBE_COMMAND, Instant::now() + PROBE_BUDGET)
@@ -67,7 +71,7 @@ impl Hardware {
         Self::of_probe(&run.stdout)
     }
 
-    fn of_probe(stdout: &str) -> Result<Self> {
+    pub(crate) fn of_probe(stdout: &str) -> Result<Self> {
         let mut lines = stdout.lines();
         let smi = lines.next().unwrap_or_default();
         let (gpu_name, gpu_driver) = smi

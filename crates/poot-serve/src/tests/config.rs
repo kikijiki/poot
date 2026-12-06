@@ -44,17 +44,17 @@ fn the_stall_timeout_flag_reaches_the_engine_health() {
     assert!(refused.contains("the stall timeout"), "{refused}");
 }
 
-/// POOT-1281 SC-003: `--wide-device`, `--wide-from`, `--wide-step-widths` and `--wide-blob-cache` make the typed
-/// width split the engine plan opens, the narrow device being `--backend`'s: an Intel NPU wide device beside
-/// wgpu. A device name no backend has is refused naming it, never read as the iGPU; `auto` is no wide device,
-/// nor is `xdna`, whose NPU declares no step widths; each of the two split flags needs the other, an Intel NPU
-/// needs its step widths and its blob cache, and a split excludes `--placement`. A split from one token, which
-/// would leave the narrow device no step, is refused by name (POOT-1711).
+/// POOT-1281 SC-003 / POOT-1727: `--wide-device`, `--wide-from`, `--wide-step-widths` and `--wide-blob-cache`
+/// make the typed width split the engine plan opens, the narrow device being `--backend`'s: an Intel NPU or AMD
+/// XDNA2 NPU wide device beside wgpu. A device name no backend has is refused naming it, never read as the iGPU;
+/// `auto` is no wide device; each of the two split flags needs the other, an Intel NPU needs its step widths and
+/// its blob cache, an AMD XDNA2 NPU needs its step widths (with no blob cache), and a split excludes `--placement`.
+/// A split from one token, which would leave the narrow device no step, is refused by name (POOT-1711).
 ///
 /// Mutations, each red: read an unknown wide device as wgpu (`parse_wide_device` falls back on an unknown
-/// name); admit `auto` or `xdna` as the wide device; drop `requires = "wide_from"`, either `requires_if("vpu",
-/// ..)` or `conflicts_with = "placement"`; give `placement_spec` a `wide_blob_cache` of `None`; parse
-/// `--wide-from` as any positive integer.
+/// name); admit `auto` as the wide device; drop `requires = "wide_from"`, any `requires_if` (`vpu` or `xdna`),
+/// or `conflicts_with = "placement"`; give `placement_spec` a `wide_blob_cache` of `None`; parse `--wide-from`
+/// as any positive integer.
 #[test]
 fn the_split_flags_name_the_typed_width_split() {
     let split = config(&[
@@ -79,6 +79,26 @@ fn the_split_flags_name_the_typed_width_split() {
             wide_from: NonZeroUsize::new(2).expect("two"),
         })
     );
+    let xdna_split = config(&[
+        "--backend",
+        "rocm",
+        "--wide-device",
+        "xdna",
+        "--wide-from",
+        "2",
+        "--wide-step-widths",
+        "64,128",
+    ]);
+    assert_eq!(
+        engine_args(&xdna_split, DraftPolicy::Off).placement,
+        PlacementSpec::Split(WidthSplit {
+            wide: BackendChoice::Xdna,
+            wide_step_widths: StepWidths::new([64, 128]).expect("powers of two"),
+            wide_blob_cache: None,
+            narrow: BackendChoice::Rocm,
+            wide_from: NonZeroUsize::new(2).expect("two"),
+        })
+    );
     assert_eq!(
         engine_args(&config(&[]), DraftPolicy::Off).placement,
         PlacementSpec::Single
@@ -92,11 +112,12 @@ fn the_split_flags_name_the_typed_width_split() {
             &["--wide-device", "auto", "--wide-from", "2"],
             "auto is not one",
         ),
+        (&["--wide-device", "vpu"], "--wide-from"),
+        (&["--wide-device", "xdna"], "--wide-from"),
         (
             &["--wide-device", "xdna", "--wide-from", "2"],
-            "the AMD XDNA2 NPU declares no step widths yet",
+            "--wide-step-widths",
         ),
-        (&["--wide-device", "vpu"], "--wide-from"),
         (
             &[
                 "--wide-device",

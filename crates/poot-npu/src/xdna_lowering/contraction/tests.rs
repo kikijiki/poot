@@ -50,56 +50,96 @@ fn qwen2_model_shapes_plan_and_validate_against_xdna2_limits() {
         (
             "kv_matmul",
             [1, 64, 896, 128],
-            AieMultiply::Bf16Fragments { a: F32, b: Bf16 },
+            AieMultiply::Bf16Fragments {
+                a: F32,
+                b: Bf16,
+                out: F32,
+            },
         ),
         (
             "kv_dense_narrow",
             [1, 64, 896, 128],
-            AieMultiply::Bf16FragmentsTransposed { a: F32, b: Bf16 },
+            AieMultiply::Bf16FragmentsTransposed {
+                a: F32,
+                b: Bf16,
+                out: F32,
+            },
         ),
         // Q/O projection [1, 64, 896] x [896, 896] and [896, 896]^T
         (
             "qo_matmul",
             [1, 64, 896, 896],
-            AieMultiply::Bf16Fragments { a: F32, b: Bf16 },
+            AieMultiply::Bf16Fragments {
+                a: F32,
+                b: Bf16,
+                out: F32,
+            },
         ),
         (
             "qo_dense_narrow",
             [1, 64, 896, 896],
-            AieMultiply::Bf16FragmentsTransposed { a: F32, b: Bf16 },
+            AieMultiply::Bf16FragmentsTransposed {
+                a: F32,
+                b: Bf16,
+                out: F32,
+            },
         ),
         // FFN gate/up [1, 64, 896] x [896, 4864] and [4864, 896]^T
         (
             "ffn_gate_up_matmul",
             [1, 64, 896, 4864],
-            AieMultiply::Bf16Fragments { a: F32, b: Bf16 },
+            AieMultiply::Bf16Fragments {
+                a: F32,
+                b: Bf16,
+                out: F32,
+            },
         ),
         (
             "ffn_gate_up_dense",
             [1, 64, 896, 4864],
-            AieMultiply::Bf16FragmentsTransposed { a: F32, b: Bf16 },
+            AieMultiply::Bf16FragmentsTransposed {
+                a: F32,
+                b: Bf16,
+                out: F32,
+            },
         ),
         // FFN down [1, 64, 4864] x [4864, 896] and [896, 4864]^T
         (
             "ffn_down_matmul",
             [1, 64, 4864, 896],
-            AieMultiply::Bf16Fragments { a: F32, b: Bf16 },
+            AieMultiply::Bf16Fragments {
+                a: F32,
+                b: Bf16,
+                out: F32,
+            },
         ),
         (
             "ffn_down_dense",
             [1, 64, 4864, 896],
-            AieMultiply::Bf16FragmentsTransposed { a: F32, b: Bf16 },
+            AieMultiply::Bf16FragmentsTransposed {
+                a: F32,
+                b: Bf16,
+                out: F32,
+            },
         ),
         // Vocab head M=1 [1, 1, 896] x [896, 151936] and [151936, 896]^T (Narrow & Exact)
         (
             "vocab_matmul",
             [1, 1, 896, 151_936],
-            AieMultiply::Bf16Fragments { a: F32, b: Bf16 },
+            AieMultiply::Bf16Fragments {
+                a: F32,
+                b: Bf16,
+                out: F32,
+            },
         ),
         (
             "vocab_dense_narrow",
             [1, 1, 896, 151_936],
-            AieMultiply::Bf16FragmentsTransposed { a: F32, b: Bf16 },
+            AieMultiply::Bf16FragmentsTransposed {
+                a: F32,
+                b: Bf16,
+                out: F32,
+            },
         ),
         (
             "vocab_dense_exact",
@@ -110,14 +150,22 @@ fn qwen2_model_shapes_plan_and_validate_against_xdna2_limits() {
         (
             "attn_qkt_narrow",
             [14, 64, 64, 256],
-            AieMultiply::Bf16Fragments { a: F32, b: F32 },
+            AieMultiply::Bf16Fragments {
+                a: F32,
+                b: F32,
+                out: F32,
+            },
         ),
         ("attn_qkt_exact", [14, 64, 64, 256], AieMultiply::ScalarF32),
         // Batched runtime F32 attention: probs @ V [1, 14, 64, 256] x [1, 14, 256, 64]
         (
             "attn_pv_narrow",
             [14, 64, 256, 64],
-            AieMultiply::Bf16Fragments { a: F32, b: F32 },
+            AieMultiply::Bf16Fragments {
+                a: F32,
+                b: F32,
+                out: F32,
+            },
         ),
         ("attn_pv_exact", [14, 64, 256, 64], AieMultiply::ScalarF32),
     ];

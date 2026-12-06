@@ -2809,6 +2809,511 @@ fn a_recurrent_conversation_resumes_only_over_what_its_state_consumed() {
     );
 }
 
+/// POOT-1687: `Driver::resume` counts only positions that were actually written to K/V or recurrent
+/// state. Resuming right after `open` (before any prefill) keeps 0 positions and prefills the whole
+/// prompt; resuming after one chunk of a multi-chunk prompt keeps only that chunk; resuming a
+/// recurrent conversation whose previous turn ended on EOS keeps the query token that decode step
+/// already folded instead of folding it a second time.
+/// Mutation: `let resident = state.done.max(state.tokens.len() - 1)` in `Driver::resume`.
+#[test]
+fn resume_keeps_only_the_positions_actually_written_to_state() {
+    use crate::driver::{AdapterRef, Admission, RowWork, SeqRequest, StepRow};
+
+    // 1. `open` followed by `resume` with zero prefill steps run: 0 positions are resident.
+    let mut rig = build_rig(RigOptions::default(), logits_script(vec![favoring(1)]))
+        .unwrap()
+        .prepare(&ServingShapes::turn(
+            AdmittedKvLayout::Contiguous,
+            &[EntrySuffix::GREEDY],
+        ))
+        .unwrap();
+    let Admission::Opened { seq, reused } = rig
+        .driver
+        .open(SeqRequest::new(&[5, 6, 7], 2, AdapterRef::Base))
+        .unwrap()
+    else {
+        panic!("the contiguous slot is free");
+    };
+    assert_eq!(reused, 0);
+    let kept = rig.driver.resume(seq, &[5, 6, 7], 2).unwrap();
+    assert_eq!(kept, 0, "nothing was prefilled before resume");
+    let before = rig.world.borrow().steps.len();
+    let mut sampler = Sampler::greedy();
+    let mut fed_tokens = Vec::new();
+    let mut fed_positions = Vec::new();
+    loop {
+        let mut rows = [StepRow {
+            seq,
+            work: RowWork::Prefill { upto: 3 },
+            sampler: &mut sampler,
+        }];
+        let out = rig.driver.step(&mut rows).unwrap().remove(0);
+        if !out.tokens.is_empty() {
+            break;
+        }
+    }
+    for step in &rig.world.borrow().steps[before..] {
+        fed_tokens.extend_from_slice(&step.tokens);
+        fed_positions.extend_from_slice(&step.positions);
+    }
+    assert_eq!(fed_positions, [0, 1, 2]);
+    assert_eq!(fed_tokens, [5, 6, 7]);
+
+    // 2. Partly prefilled sequence (2 of 4 prompt tokens fed): `resume` keeps 2, not `len - 1 = 3`.
+    let mut rig = build_rig(
+        RigOptions {
+            chunk: 2,
+            ..RigOptions::default()
+        },
+        logits_script(vec![favoring(1)]),
+    )
+    .unwrap()
+    .prepare(&ServingShapes::turn(
+        AdmittedKvLayout::Contiguous,
+        &[EntrySuffix::GREEDY],
+    ))
+    .unwrap();
+    let Admission::Opened { seq, .. } = rig
+        .driver
+        .open(SeqRequest::new(&[5, 6, 7, 8], 2, AdapterRef::Base))
+        .unwrap()
+    else {
+        panic!("the contiguous slot is free");
+    };
+    let mut sampler = Sampler::greedy();
+    let first_piece = rig
+        .driver
+        .step(&mut [StepRow {
+            seq,
+            work: RowWork::Prefill { upto: 4 },
+            sampler: &mut sampler,
+        }])
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        (first_piece.consumed, first_piece.tokens.is_empty()),
+        (2, true)
+    );
+    let kept = rig.driver.resume(seq, &[5, 6, 7, 8], 2).unwrap();
+    assert_eq!(kept, 2, "only the first two prompt tokens were prefilled");
+    let before = rig.world.borrow().steps.len();
+    let rest = rig
+        .driver
+        .step(&mut [StepRow {
+            seq,
+            work: RowWork::Prefill { upto: 4 },
+            sampler: &mut sampler,
+        }])
+        .unwrap()
+        .remove(0);
+    assert_eq!((rest.consumed, rest.tokens.as_slice()), (2, &[1][..]));
+    let tail = &rig.world.borrow().steps[before];
+    assert_eq!(
+        (tail.positions.as_slice(), tail.tokens.as_slice()),
+        (&[2, 3][..], &[7, 8][..])
+    );
+
+    // 3. Recurrent turn ending on EOS (`commit(0)` after decode folded token 1 at position 3):
+    //    the next turn keeps all 4 folded positions instead of folding position 3 twice.
+    let mut rig = build_rig(
+        RigOptions {
+            variant: Variant::Recurrent,
+            ..RigOptions::default()
+        },
+        logits_script(vec![favoring(1), favoring(EOS as usize), favoring(1)]),
+    )
+    .unwrap()
+    .serve();
+    let mut conversation = crate::driver::Conversation::default();
+    let (first, _) = turn(&mut rig, &mut conversation, &[5, 6, 7], 4);
+    assert_eq!(
+        (first.tokens.as_slice(), first.finish),
+        (&[1][..], FinishReason::Eos)
+    );
+    let resets = rig.world.borrow().state_writes.len();
+    let extended = [5, 6, 7, 1, 8, 9];
+    let (_, positions) = turn(&mut rig, &mut conversation, &extended, 1);
+    assert_eq!(prefill_positions(&positions, extended.len(), 4), [4, 5]);
+    assert_eq!(
+        rig.world.borrow().state_writes.len(),
+        resets,
+        "recurrent state already holds [5, 6, 7, 1] and is kept without reset"
+    );
+}
+
+/// POOT-1687: a `RowWork::Chain` step on a recurrent target folds `seq.tokens[start]` plus the first
+/// `steps - 1` chain picks (`pending_resident`) into recurrent state on the device. Committing fewer
+/// than `pending_resident` tokens leaves discarded chain tokens folded into the slot's recurrent
+/// state, so a follow-on `Decode` or `Chain` step is refused with `InvalidRequest::RecurrentStateAhead`
+/// and `Driver::resume` resets the row's recurrent state (`kept == 0`) so prefill matches a fresh run.
+/// Mutation: leave `seq.folded = 0` when `target_recurrent && chain.is_some()` in `Driver::step`.
+#[test]
+fn a_short_recurrent_chain_commit_refuses_decode_and_resets_on_resume() {
+    use crate::driver::{AdapterRef, Admission, RowWork, SeqRequest, StepRow};
+
+    let depth = nz(3);
+    let shapes = ServingShapes {
+        chain: Some(depth),
+        ..ServingShapes::turn(AdmittedKvLayout::Contiguous, &[EntrySuffix::GREEDY])
+    };
+    let mut rig = build_rig(
+        RigOptions {
+            variant: Variant::Recurrent,
+            ..RigOptions::default()
+        },
+        logits_script(vec![
+            favoring(1),
+            favoring(2),
+            favoring(3),
+            favoring(4),
+            favoring(7),
+        ]),
+    )
+    .unwrap()
+    .prepare(&shapes)
+    .unwrap();
+    let Admission::Opened { seq, reused } = rig
+        .driver
+        .open(SeqRequest::new(&[5, 6], 5, AdapterRef::Base))
+        .unwrap()
+    else {
+        panic!("the contiguous slot is free");
+    };
+    assert_eq!(reused, 0);
+    let mut sampler = Sampler::greedy();
+    let prefill = rig
+        .driver
+        .step(&mut [StepRow {
+            seq,
+            work: RowWork::Prefill { upto: 2 },
+            sampler: &mut sampler,
+        }])
+        .unwrap()
+        .remove(0);
+    assert_eq!((prefill.consumed, prefill.tokens.as_slice()), (2, &[1][..]));
+    rig.driver.commit(seq, 1, &mut sampler).unwrap();
+
+    // Chain of 3 decode steps folds query `1` (pos 2), `2` (pos 3), and `3` (pos 4), picking `4`.
+    let chained = rig
+        .driver
+        .step(&mut [StepRow {
+            seq,
+            work: RowWork::Chain { steps: depth },
+            sampler: &mut sampler,
+        }])
+        .unwrap()
+        .remove(0);
+    assert_eq!(chained.tokens, [2, 3, 4]);
+    // Short commit (`kept = 1 < pending_resident = 2`) drops `3`, which was already folded at pos 4.
+    rig.driver.commit(seq, 1, &mut sampler).unwrap();
+
+    let replays_before = rig.world.borrow().steps.len();
+    for work in [
+        RowWork::Decode { ahead: &[] },
+        RowWork::Chain { steps: depth },
+    ] {
+        let err = rig
+            .driver
+            .step(&mut [StepRow {
+                seq,
+                work,
+                sampler: &mut sampler,
+            }])
+            .expect_err("recurrent state holds discarded chain token 3");
+        assert!(
+            matches!(
+                err,
+                DriverError::InvalidRequest(InvalidRequest::RecurrentStateAhead(s)) if s == seq
+            ),
+            "{err:?}"
+        );
+    }
+    assert_eq!(
+        rig.world.borrow().steps.len(),
+        replays_before,
+        "refused steps replay nothing"
+    );
+
+    let resets = rig.world.borrow().state_writes.len();
+    let extended = [5, 6, 1, 2, 8, 9];
+    let kept = rig.driver.resume(seq, &extended, 2).unwrap();
+    assert_eq!(kept, 0, "polluted recurrent state must reset on resume");
+    assert_eq!(
+        rig.world.borrow().state_writes.len(),
+        resets + 1,
+        "row state was reset before prefilling the resumed prompt"
+    );
+    assert!(
+        rig.world
+            .borrow()
+            .state_bytes
+            .last()
+            .is_some_and(|bytes| bytes.iter().all(|&b| b == 0)),
+        "recurrent state row was zeroed"
+    );
+
+    let prefill_all = |rig: &mut Rig<Serving>, seq, upto: usize| {
+        let before = rig.world.borrow().steps.len();
+        let mut sampler = Sampler::greedy();
+        let pick = loop {
+            let out = rig
+                .driver
+                .step(&mut [StepRow {
+                    seq,
+                    work: RowWork::Prefill { upto },
+                    sampler: &mut sampler,
+                }])
+                .unwrap()
+                .remove(0);
+            if !out.tokens.is_empty() {
+                break out.tokens;
+            }
+        };
+        let pieces: Vec<(Vec<i32>, Vec<i32>)> = rig.world.borrow().steps[before..]
+            .iter()
+            .map(|step| (step.positions.clone(), step.tokens.clone()))
+            .collect();
+        (pieces, pick)
+    };
+    let (resumed_pieces, resumed_pick) = prefill_all(&mut rig, seq, extended.len());
+
+    let mut fresh = build_rig(
+        RigOptions {
+            variant: Variant::Recurrent,
+            ..RigOptions::default()
+        },
+        logits_script(vec![favoring(7)]),
+    )
+    .unwrap()
+    .prepare(&shapes)
+    .unwrap();
+    let Admission::Opened { seq: fresh_seq, .. } = fresh
+        .driver
+        .open(SeqRequest::new(&extended, 2, AdapterRef::Base))
+        .unwrap()
+    else {
+        panic!("the contiguous slot is free");
+    };
+    let (fresh_pieces, fresh_pick) = prefill_all(&mut fresh, fresh_seq, extended.len());
+    assert_eq!(resumed_pieces, fresh_pieces);
+    assert_eq!(resumed_pick, fresh_pick);
+}
+
+/// POOT-1687: when a recurrent sequence commits `0` tokens after a plain decode (or commits exactly
+/// `pending_resident` tokens after a device chain, such as EOS on the final chain step), every token
+/// in `seq.tokens` has already been folded once and nothing past `seq.tokens` was folded. Calling
+/// `Decode` or `Chain` next would fold `seq.tokens[start]` a second time and is refused with
+/// `InvalidRequest::RecurrentStateAhead`, while `Driver::resume` with an extended prompt reuses the
+/// exact folded prefix in place without resetting.
+/// Mutations: drop `seq.resident > start` in `Driver::plan_rows`, or set `seq.folded = tokens.len()`
+/// instead of `seq.pending_resident` for `target_recurrent && chain.is_some()`.
+#[test]
+fn a_recurrent_zero_or_chain_boundary_commit_refuses_decode_yet_resumes_in_place() {
+    use crate::driver::{AdapterRef, Admission, RowWork, SeqRequest, StepRow};
+
+    let depth = nz(3);
+    let shapes = ServingShapes {
+        chain: Some(depth),
+        ..ServingShapes::turn(AdmittedKvLayout::Contiguous, &[EntrySuffix::GREEDY])
+    };
+
+    // 1. Plain decode `commit(0)` on a recurrent target: `seq.tokens[3] = 1` is already folded.
+    let mut rig = build_rig(
+        RigOptions {
+            variant: Variant::Recurrent,
+            ..RigOptions::default()
+        },
+        logits_script(vec![favoring(1), favoring(EOS as usize), favoring(7)]),
+    )
+    .unwrap()
+    .prepare(&shapes)
+    .unwrap();
+    let Admission::Opened { seq, .. } = rig
+        .driver
+        .open(SeqRequest::new(&[5, 6, 7], 5, AdapterRef::Base))
+        .unwrap()
+    else {
+        panic!("the contiguous slot is free");
+    };
+    let mut sampler = Sampler::greedy();
+    let first = loop {
+        let out = rig
+            .driver
+            .step(&mut [StepRow {
+                seq,
+                work: RowWork::Prefill { upto: 3 },
+                sampler: &mut sampler,
+            }])
+            .unwrap()
+            .remove(0);
+        if !out.tokens.is_empty() {
+            break out;
+        }
+    };
+    assert_eq!(first.tokens, [1]);
+    rig.driver.commit(seq, 1, &mut sampler).unwrap();
+
+    let eos_step = rig
+        .driver
+        .step(&mut [StepRow {
+            seq,
+            work: RowWork::Decode { ahead: &[] },
+            sampler: &mut sampler,
+        }])
+        .unwrap()
+        .remove(0);
+    assert_eq!(eos_step.tokens, [EOS]);
+    rig.driver.commit(seq, 0, &mut sampler).unwrap();
+
+    for work in [
+        RowWork::Decode { ahead: &[] },
+        RowWork::Chain { steps: depth },
+    ] {
+        let err = rig
+            .driver
+            .step(&mut [StepRow {
+                seq,
+                work,
+                sampler: &mut sampler,
+            }])
+            .expect_err("seq.tokens[start] was already folded by the decode step");
+        assert!(
+            matches!(
+                err,
+                DriverError::InvalidRequest(InvalidRequest::RecurrentStateAhead(s)) if s == seq
+            ),
+            "{err:?}"
+        );
+    }
+
+    let resets = rig.world.borrow().state_writes.len();
+    let extended = [5, 6, 7, 1, 8, 9];
+    let kept = rig.driver.resume(seq, &extended, 2).unwrap();
+    assert_eq!(kept, 4, "all 4 tokens in seq.tokens were folded once");
+    assert_eq!(
+        rig.world.borrow().state_writes.len(),
+        resets,
+        "exact folded prefix is reused without reset"
+    );
+    let before = rig.world.borrow().steps.len();
+    let resumed = rig
+        .driver
+        .step(&mut [StepRow {
+            seq,
+            work: RowWork::Prefill {
+                upto: extended.len(),
+            },
+            sampler: &mut sampler,
+        }])
+        .unwrap()
+        .remove(0);
+    assert_eq!((resumed.consumed, resumed.tokens.as_slice()), (2, &[7][..]));
+    let tail = &rig.world.borrow().steps[before];
+    assert_eq!(
+        (tail.positions.as_slice(), tail.tokens.as_slice()),
+        (&[4, 5][..], &[8, 9][..])
+    );
+
+    // 2. Chain `commit(pending_resident)` (`depth = 3`, `kept = 2`, dropping EOS on the final step):
+    //    `[5, 6, 1, 2, 3]` were folded once and nothing past them was folded.
+    let mut rig = build_rig(
+        RigOptions {
+            variant: Variant::Recurrent,
+            ..RigOptions::default()
+        },
+        logits_script(vec![
+            favoring(1),
+            favoring(2),
+            favoring(3),
+            favoring(EOS as usize),
+            favoring(7),
+        ]),
+    )
+    .unwrap()
+    .prepare(&shapes)
+    .unwrap();
+    let Admission::Opened { seq, .. } = rig
+        .driver
+        .open(SeqRequest::new(&[5, 6], 6, AdapterRef::Base))
+        .unwrap()
+    else {
+        panic!("the contiguous slot is free");
+    };
+    let mut sampler = Sampler::greedy();
+    let first = rig
+        .driver
+        .step(&mut [StepRow {
+            seq,
+            work: RowWork::Prefill { upto: 2 },
+            sampler: &mut sampler,
+        }])
+        .unwrap()
+        .remove(0);
+    assert_eq!(first.tokens, [1]);
+    rig.driver.commit(seq, 1, &mut sampler).unwrap();
+
+    let chained = rig
+        .driver
+        .step(&mut [StepRow {
+            seq,
+            work: RowWork::Chain { steps: depth },
+            sampler: &mut sampler,
+        }])
+        .unwrap()
+        .remove(0);
+    assert_eq!(chained.tokens, [2, 3, EOS]);
+    rig.driver.commit(seq, 2, &mut sampler).unwrap();
+
+    for work in [
+        RowWork::Decode { ahead: &[] },
+        RowWork::Chain { steps: depth },
+    ] {
+        let err = rig
+            .driver
+            .step(&mut [StepRow {
+                seq,
+                work,
+                sampler: &mut sampler,
+            }])
+            .expect_err("token 3 at start was already folded by the last chain step");
+        assert!(
+            matches!(
+                err,
+                DriverError::InvalidRequest(InvalidRequest::RecurrentStateAhead(s)) if s == seq
+            ),
+            "{err:?}"
+        );
+    }
+
+    let resets = rig.world.borrow().state_writes.len();
+    let extended = [5, 6, 1, 2, 3, 8, 9];
+    let kept = rig.driver.resume(seq, &extended, 2).unwrap();
+    assert_eq!(kept, 5, "all 5 tokens in seq.tokens were folded once");
+    assert_eq!(
+        rig.world.borrow().state_writes.len(),
+        resets,
+        "exact folded chain prefix is reused without reset"
+    );
+    let before = rig.world.borrow().steps.len();
+    let resumed = rig
+        .driver
+        .step(&mut [StepRow {
+            seq,
+            work: RowWork::Prefill {
+                upto: extended.len(),
+            },
+            sampler: &mut sampler,
+        }])
+        .unwrap()
+        .remove(0);
+    assert_eq!((resumed.consumed, resumed.tokens.as_slice()), (2, &[7][..]));
+    let tail = &rig.world.borrow().steps[before];
+    assert_eq!(
+        (tail.positions.as_slice(), tail.tokens.as_slice()),
+        (&[5, 6][..], &[8, 9][..])
+    );
+}
+
 /// `Resume` on a paged pool: a paged sequence shares earlier turns through the prefix cache, so the
 /// conversation's next turn is refused `resume`.
 pub(super) fn witness_resume_paged() -> DriverError {

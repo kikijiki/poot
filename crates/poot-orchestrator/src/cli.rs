@@ -172,6 +172,48 @@ pub(crate) enum Command {
     Halt(HaltArgs),
     /// Operations on the state database itself.
     State(StateArgs),
+    /// Developer contract and simulator utilities (`openapi-drift`, `sim`). Never reads `RUNPOD_API_KEY` or the
+    /// host state database.
+    Dev(DevArgs),
+}
+
+#[derive(Args)]
+pub(crate) struct DevArgs {
+    #[command(subcommand)]
+    pub(crate) command: DevCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum DevCommand {
+    /// Fetch RunPod's public REST v2 OpenAPI document (read-only, no API key) and report structural drift
+    /// against the committed snapshot on the operations and schemas `poot-orchestrator` uses.
+    OpenapiDrift(OpenapiDriftArgs),
+    /// Run a simulated world scenario TOML locally against the in-process OpenAPI-validated v2 mock (never reads
+    /// `RUNPOD_API_KEY`, never contacts any non-loopback host, and never touches the host state database).
+    Sim(DevSimArgs),
+}
+
+#[derive(Args)]
+pub(crate) struct OpenapiDriftArgs {
+    /// URL to fetch the live RunPod REST v2 OpenAPI JSON from.
+    #[arg(long, default_value = crate::sim::OPENAPI_SNAPSHOT_URL)]
+    pub(crate) url: String,
+    /// Compare against a local OpenAPI JSON file instead of fetching over the network.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) file: Option<std::path::PathBuf>,
+}
+
+#[derive(Args)]
+pub(crate) struct DevSimArgs {
+    /// Path to a scenario TOML file (e.g. `crates/poot-orchestrator/scenarios/k-restart-mid-plan.toml`).
+    #[arg(value_name = "SCENARIO_TOML")]
+    pub(crate) scenario: std::path::PathBuf,
+    /// Override the scenario's deterministic RNG seed.
+    #[arg(long)]
+    pub(crate) seed: Option<u64>,
+    /// Rerun the scenario crashing at every action boundary across 8 seeds (or `--seed` if specified).
+    #[arg(long)]
+    pub(crate) crash_matrix: bool,
 }
 
 #[derive(Args)]

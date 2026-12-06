@@ -16,6 +16,8 @@ Enter the dev shell. It provides the right `rustc`, `llc` and Vulkan loader; out
 nix develop
 ```
 
+For NPU builds, enter the matching dev shell instead: `nix develop .#npu` (AMD XDNA2, Peano and IRON) or `nix develop .#npu-intel` (Intel NPU, Level Zero).
+
 Check that both kernel targets and a GPU are visible.
 
 ```bash
@@ -54,7 +56,7 @@ cargo build --release -p poot-llm --features cli --bin poot
 
 Backends are selected at runtime with `--backend`. See [the supported backends](../serve/choosing-a-backend.md#supported-backends).
 
-- Every backend is built into every binary.
+- Every GPU backend (`wgpu`, `rocm`, `ptx`, `vulkan`) is built into every binary; the NPU backends (`vpu`, `xdna`) require their Cargo feature.
 - A backend whose device is absent is refused when it opens.
 - `auto` probes devices, not features.
 
@@ -80,7 +82,7 @@ The cache holds code the device runs, so the cache directory, and the directorie
 - External compilers never work in the cache directory. They get a private directory under `TMPDIR`. `TMPDIR` must be a
   directory where other users cannot rename your files, as a sticky `/tmp` is.
 
-The cache removes whole directories of an older compiler or toolchain once they have been idle for more than a day. Inside a directory that is still in use, entries are kept: a kernel that poot no longer emits stays on disk until you delete it, so clear the cache directory now and then if you change poot often.
+The cache prunes itself when it opens. Whole directories of an older compiler or toolchain go once they are past the eight most recent and have been idle for more than a day. Inside an active directory, individual entries (compiled kernels and register verdicts) have their last-use time refreshed on a hit and are removed once they go unused for more than a week.
 
 ## Run a binary outside the dev shell
 

@@ -76,6 +76,10 @@ fn resolve(
 }
 
 /// A run id carries the second and the pid, so two `run`s of this one process must not start in one second.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy takeover test waits for next unix second for unique run id"
+)]
 fn next_second() {
     let second = now_secs();
     while now_secs() == second {

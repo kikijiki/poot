@@ -522,6 +522,8 @@ impl Driver<Serving> {
                 tokens: prompt.to_vec(),
                 prompt_len: prompt.len(),
                 done: reused,
+                resident: reused,
+                pending_resident: 0,
                 reserved,
                 adapter,
                 identity,
@@ -650,8 +652,7 @@ impl Driver<Serving> {
         if !state.pending.is_empty() {
             return Err(InvalidRequest::UncommittedResult(seq).into());
         }
-        // A decode step writes the K/V of the token it feeds, so the last committed token has none.
-        let resident = state.done.max(state.tokens.len() - 1);
+        let resident = state.resident;
         let shared = state.tokens[..resident]
             .iter()
             .zip(prompt)
@@ -679,6 +680,8 @@ impl Driver<Serving> {
         state.tokens = prompt.to_vec();
         state.prompt_len = prompt.len();
         state.done = reused;
+        state.resident = reused;
+        state.pending_resident = 0;
         state.reserved = reserved;
         state.seeded = false;
         state.history_synced = false;
@@ -809,12 +812,30 @@ impl Driver<Serving> {
             let seq = serving.seqs.get_mut(&row.seq).expect("planned above");
             let consumed = if plan.prefill { plan.feed.len() } else { 0 };
             seq.done += consumed;
+            seq.resident = if plan.prefill {
+                seq.done
+            } else {
+                seq.tokens.len()
+            };
+            seq.pending_resident = if plan.prefill {
+                0
+            } else if chain.is_some() || !plan.drafts().is_empty() {
+                tokens.len().saturating_sub(1)
+            } else {
+                plan.feed[1..]
+                    .iter()
+                    .zip(&tokens)
+                    .take_while(|(fed, picked)| fed == picked)
+                    .count()
+            };
             seq.seeded = true;
             seq.pending.clone_from(&tokens);
             seq.folded = if (target_recurrent && !plan.drafts().is_empty())
                 || (mtp_recurrent && mtp_drafts[row_idx] && !tokens.is_empty())
             {
                 tokens.len()
+            } else if target_recurrent && chain.is_some() {
+                seq.pending_resident
             } else {
                 0
             };
@@ -1565,6 +1586,7 @@ impl Driver<Serving> {
             .into());
         }
         let pending = std::mem::take(&mut state.pending);
+        let pending_resident = std::mem::take(&mut state.pending_resident);
         // A recurrent state cannot step back from the tokens a verified row folded: keeping fewer
         // leaves it ahead of the sequence.
         state.state_ahead |= kept < std::mem::take(&mut state.folded);
@@ -1575,6 +1597,7 @@ impl Driver<Serving> {
             sampler.observe(token);
         }
         state.tokens.extend_from_slice(&pending[..kept]);
+        state.resident += kept.min(pending_resident);
         Ok(())
     }
 
@@ -1637,6 +1660,9 @@ impl Driver<Serving> {
                 return Err(InvalidRequest::DuplicateRow(row.seq).into());
             }
             seen.push(row.seq);
+            if let Some(parameter) = row.sampler.first_non_finite() {
+                return Err(InvalidRequest::NonFiniteSampling { parameter }.into());
+            }
             let seq = serving
                 .seqs
                 .get(&row.seq)
@@ -1693,6 +1719,14 @@ impl Driver<Serving> {
                         return Err(InvalidRequest::DecodeBeforePrefill(row.seq).into());
                     }
                     let start = seq.tokens.len() - 1;
+                    // On a recurrent target, a commit that kept 0 decode tokens (or `pending_resident`
+                    // chain tokens) already folded `seq.tokens[start]`: decoding again would fold it a
+                    // second time.
+                    if self.ledger.target_residency == StateResidency::Recurrent
+                        && seq.resident > start
+                    {
+                        return Err(InvalidRequest::RecurrentStateAhead(row.seq).into());
+                    }
                     // A chained step writes the K/V of every token it decodes: the whole chain must
                     // lie inside the blocks the sequence reserved.
                     if start + steps > seq.reserved {

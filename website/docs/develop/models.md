@@ -10,10 +10,10 @@ poot traces model forwards into a primitive graph and runs them on its own kerne
 
 ## Checkpoint formats
 
-- **Safetensors**: a Hugging Face directory (`config.json`, `tokenizer.json`, the weight files). Dense, GPTQ, AWQ and FP8 layouts load. Quantized projections stay packed as stored, and dense BF16/F16 weights stay BF16/F16.
+- **Safetensors**: a Hugging Face directory (`config.json`, `tokenizer.json`, the weight files). Dense, GPTQ, AWQ, FP8 and MXFP4 layouts load. Quantized projections stay packed as stored, and dense BF16/F16 weights stay BF16/F16.
 - **GGUF**: one file, or a split set named by any of its `-0000N-of-0000M.gguf` shards, with the config and tokenizer embedded. K-quant, IQ and ternary (`TQ1_0`, `TQ2_0`) tensor types stay packed. A tensor of a type poot has no format for is refused by tensor name and type.
 
-The checkpoint's config decides the family: `ModelHandle::load` resolves it through the model registry. A family the registry does not know is a typed refusal. A config value a family cannot trace (an unsupported scaling mode, per-layer input embeddings) is refused with an unsupported-config error that names it. Layer, expert and head counts come from the config.
+The checkpoint's config decides the family: `ModelHandle::load` resolves it through the model registry. A family the registry does not know is a typed refusal. A config value a family cannot trace (an unsupported scaling mode, or per-layer input embeddings on a family that does not trace them) is refused with an unsupported-config error that names it. Layer, expert and head counts come from the config.
 
 ## Kinds of model
 
@@ -29,7 +29,7 @@ All kinds load with `ModelHandle::load` and generate with `Driver`.
 
 ### Vision-language
 
-A vision-language family is one registry entry whose build function returns a container: the text decoder, one or more `encode`-only vision towers and the family's front end. The front end preprocesses images (and video frames where the family takes them), runs the tower on each item, renders the conversation through the checkpoint's chat template, and returns the prompt's tokens and the request inputs the text model declares (see [Multimodal](../serve/multimodal.md)).
+A vision-language family is one registry entry whose build function returns a container: the text decoder, one or more `encode`-only vision towers and the family's front end. A GGUF text checkpoint can also pair with a sidecar multimodal projector via `--mmproj` (`LoadOptions::mmproj`, `clip` `qwen3vl_merger`), attaching the tower and front end at load. The front end preprocesses images (and video frames where the family takes them), runs the tower on each item, renders the conversation through the checkpoint's chat template, and returns the prompt's tokens and the request inputs the text model declares (see [Multimodal](../serve/multimodal.md)).
 
 The library path is `ModelHandle::load`, `ModelHandle::front_end` and `FrontEndSession`, which runs a loaded front end on one driver per tower, plus the `poot caption` command.
 

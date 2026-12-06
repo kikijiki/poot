@@ -1141,6 +1141,282 @@ fn drains_of_any_number_of_rows_are_compared_without_listing_them() {
     );
 }
 
+/// POOT-1666 SC-003: a tile-local scratch buffer has no FIFO and no host end, and a `last` body is refused
+/// exactly when `steps == 1` (and `carried` is refused when `steps == 2` with a `last` body, leaving no middle
+/// step). `AieIdentity` also distinguishes `(first, carried, None)` from `(first, None, last)` and
+/// `(first, carried, last)`.
+///
+/// Mutations:
+/// - Drop the `ScratchFifo` check in `AieLinkRecipe::new`: the FIFO-on-scratch rows return `UnknownPort`
+///   instead of `ScratchFifo`.
+/// - Drop the `program.last.is_some() && placed.steps == 1` check in `check_programs`: compiling a 1-step tile
+///   with a `last` body succeeds instead of returning `AieAbiMismatch::LastBody`.
+/// - Drop the `steps == 2 && program.last.is_some()` check in `check_programs`: compiling a 2-step tile with
+///   both `carried` and `last` succeeds instead of returning `AieAbiMismatch::CarriedBody`.
+#[test]
+fn a_scratch_port_takes_no_fifo_and_a_last_body_needs_multiple_steps() {
+    use poot_kernel_ir::{BasicBlock, Body, LocalDecl, Terminator, Ty};
+    use poot_npu::{AieFifo, AieScratch, AieTile, DmaWindow, FifoEnd};
+    use poot_npu_artifacts::RecipeFault;
+
+    let dims = [2u64, 3];
+    let binding = |i, access| AieBinding::new(i, BufferStorage::f32(), access, &dims, 6).unwrap();
+    let abi = || {
+        AieShapeAbi::new(vec![
+            binding(0, ArgAccess::Read),
+            binding(1, ArgAccess::Write),
+        ])
+        .unwrap()
+    };
+    let host = |b| FifoEnd::Host {
+        binding: b,
+        window: DmaWindow::whole(6),
+    };
+    let tile = |port| FifoEnd::Tile { tile: 0, port };
+    let fifo = |producer, consumers, elements, per_run| AieFifo {
+        producer,
+        consumers,
+        depth: 2,
+        elements,
+        per_run,
+        element: AieElement::F32,
+    };
+
+    // Control: 2 FIFO ports (0, 1) plus 1 tile-local F32 scratch buffer (parameter slot 2).
+    let tile_with_scratch = |steps| {
+        vec![AieTile {
+            ports: vec![0, 1],
+            steps,
+            scratch: vec![AieScratch {
+                elements: 6,
+                element: AieElement::F32,
+            }],
+        }]
+    };
+    let good_fifos = || {
+        vec![
+            fifo(host(0), vec![tile(0)], 6, 1),
+            fifo(tile(1), vec![host(1)], 6, 1),
+        ]
+    };
+    let recipe_1 = AieLinkRecipe::new(
+        AieTargetId::Xdna2,
+        abi(),
+        tile_with_scratch(1),
+        good_fifos(),
+    )
+    .unwrap();
+    assert_eq!(recipe_1.tile_local_bytes(), 2 * (2 * 6 * 4) + 6 * 4);
+
+    // 1. A host-fed FIFO targeting the tile's scratch slot (port 2) is refused with `ScratchFifo`.
+    let mut host_to_scratch = good_fifos();
+    host_to_scratch[0].consumers.push(tile(2));
+    assert_eq!(
+        AieLinkRecipe::new(
+            AieTargetId::Xdna2,
+            abi(),
+            tile_with_scratch(1),
+            host_to_scratch
+        ),
+        Err(RecipeFault::ScratchFifo {
+            fifo: 0,
+            tile: 0,
+            port: 2,
+        }
+        .into())
+    );
+
+    // 2. A FIFO produced by the tile's scratch slot (port 2) and drained to the host is refused with `ScratchFifo`.
+    let mut scratch_to_host = good_fifos();
+    scratch_to_host.push(fifo(tile(2), vec![host(1)], 6, 1));
+    assert_eq!(
+        AieLinkRecipe::new(
+            AieTargetId::Xdna2,
+            abi(),
+            tile_with_scratch(1),
+            scratch_to_host
+        ),
+        Err(RecipeFault::ScratchFifo {
+            fifo: 2,
+            tile: 0,
+            port: 2,
+        }
+        .into())
+    );
+
+    // 3. A tile-to-tile FIFO targeting the scratch slot (no host end) is also refused with `ScratchFifo`.
+    let mut tile_to_scratch = good_fifos();
+    tile_to_scratch.push(fifo(tile(1), vec![tile(2)], 6, 1));
+    assert_eq!(
+        AieLinkRecipe::new(
+            AieTargetId::Xdna2,
+            abi(),
+            tile_with_scratch(1),
+            tile_to_scratch
+        ),
+        Err(RecipeFault::ScratchFifo {
+            fifo: 2,
+            tile: 0,
+            port: 2,
+        }
+        .into())
+    );
+
+    // 4. `AieTileProgram::last` validation and `AieIdentity` separation.
+    let make_body = |name: &str| {
+        let ro = Ty::Ref {
+            mutable: false,
+            pointee: Box::new(Ty::Slice(Box::new(Ty::F32))),
+        };
+        let rw = Ty::Ref {
+            mutable: true,
+            pointee: Box::new(Ty::Slice(Box::new(Ty::F32))),
+        };
+        Body {
+            name: name.into(),
+            param_count: 3,
+            locals: [Ty::Unit, ro, rw.clone(), rw]
+                .map(|ty| LocalDecl { ty, mutable: true })
+                .into(),
+            blocks: vec![BasicBlock {
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }],
+            workgroup_size: [1, 1, 1],
+            workgroup_locals: Vec::new(),
+            constant_tables: Vec::new(),
+            index_width: Default::default(),
+            unrolling: Default::default(),
+        }
+    };
+    let first_body = make_body("poot_first");
+    let carried_body = make_body("poot_carried");
+    let last_body = make_body("poot_last");
+
+    let dir = poot_test_util::unique_temp_path("aie-sc003");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let tc = poot_npu::test_support::scripted_toolchain(&dir, true);
+    let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
+    let limit = NonZeroU64::new(1 << 20).unwrap();
+
+    // `steps == 1`: `last: Some` is refused with `AieAbiMismatch::LastBody`.
+    let err = compile_aie(
+        &[AieTileProgram {
+            body: &first_body,
+            carried: None,
+            last: Some(&last_body),
+        }],
+        &recipe_1,
+        &tc,
+        &cache,
+        limit,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AieCompileError::Abi(AieAbiMismatch::LastBody { tile: 0, steps: 1 })
+        ),
+        "expected LastBody on steps == 1, got {err:?}"
+    );
+
+    // Build 2-step and 3-step recipes with streamed input and held output + scratch.
+    let stepped_recipe = |steps: u32| {
+        let fifos = vec![
+            fifo(
+                FifoEnd::Host {
+                    binding: 0,
+                    window: DmaWindow::whole(6),
+                },
+                vec![tile(0)],
+                6 / u64::from(steps),
+                steps,
+            ),
+            fifo(tile(1), vec![host(1)], 6, 1),
+        ];
+        AieLinkRecipe::new(AieTargetId::Xdna2, abi(), tile_with_scratch(steps), fifos).unwrap()
+    };
+    let recipe_2 = stepped_recipe(2);
+    let recipe_3 = stepped_recipe(3);
+
+    // `steps == 2`: `last: Some, carried: None` succeeds.
+    compile_aie(
+        &[AieTileProgram {
+            body: &first_body,
+            carried: None,
+            last: Some(&last_body),
+        }],
+        &recipe_2,
+        &tc,
+        &cache,
+        limit,
+    )
+    .expect("steps == 2 with first + last must compile");
+
+    // `steps == 2`: `carried: Some, last: Some` is refused (no middle step for `carried`).
+    let err2 = compile_aie(
+        &[AieTileProgram {
+            body: &first_body,
+            carried: Some(&carried_body),
+            last: Some(&last_body),
+        }],
+        &recipe_2,
+        &tc,
+        &cache,
+        limit,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err2,
+            AieCompileError::Abi(AieAbiMismatch::CarriedBody { tile: 0, steps: 2 })
+        ),
+        "expected CarriedBody on steps == 2 with last, got {err2:?}"
+    );
+
+    // `steps == 3`: `first + carried + last` succeeds.
+    compile_aie(
+        &[AieTileProgram {
+            body: &first_body,
+            carried: Some(&carried_body),
+            last: Some(&last_body),
+        }],
+        &recipe_3,
+        &tc,
+        &cache,
+        limit,
+    )
+    .expect("steps == 3 with first + carried + last must compile");
+
+    // `AieIdentity` distinguishes `(first, Some(x), None)` from `(first, None, Some(x))`.
+    let t = tools(tool("peano 1", 1), tool("iron 1", 2));
+    let id_carried = AieIdentity::new(
+        &[AieTileProgram {
+            body: &first_body,
+            carried: Some(&last_body),
+            last: None,
+        }],
+        &recipe_3,
+        &t,
+    )
+    .unwrap();
+    let id_last = AieIdentity::new(
+        &[AieTileProgram {
+            body: &first_body,
+            carried: None,
+            last: Some(&last_body),
+        }],
+        &recipe_3,
+        &t,
+    )
+    .unwrap();
+    assert_ne!(
+        id_carried.link_digest(),
+        id_last.link_digest(),
+        "carried vs last with the same body must produce distinct link identities"
+    );
+}
+
 // ---- SC-003: unavailable toolchain, typed, nothing published ---------------------------------------------
 
 fn assert_nothing_published(cache: &KernelCache) {

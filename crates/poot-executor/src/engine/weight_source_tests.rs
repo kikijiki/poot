@@ -3638,3 +3638,147 @@ fn an_unloaded_executable_with_pending_work_keeps_its_uploads_until_synchronize(
         "the drained upload's residency entry is pruned"
     );
 }
+
+/// POOT-1731: a dense BF16 `Slot::Activation` and a BF16 carried state row bind their host bytes verbatim, while a
+/// BF16 slot planned in `BufferStorage::bf16_packed()` (a weight-bytes carrier slot read only by `Cast -> F32`) is
+/// refused at `step` with `BindError::Storage` naming the planned storage - never `BindError::Lane` (`"expected
+/// BF16, got BF16"`), which remains the refusal for a wrong-dtype view.
+///
+/// Mutation: in `binder::check_input`, drop the `!lanes::lane_holds_host` check (the packed slot binds unpadded
+/// bytes) or return `BindError::Lane` from it; the `BindError::Storage` assertion goes red.
+#[test]
+fn a_packed_slot_is_refused_by_its_planned_storage_not_its_dtype_lane() {
+    use poot_graph_ir::{Outputs, OwnedSlot, StateRole};
+    use poot_tensor::HostTensor;
+
+    const PACKED_SLOT: OwnedSlot = OwnedSlot::new("packedbf16", true, |_, _| None);
+
+    let mut engine = Engine::new(Recorder::default());
+    let empty = store(vec![]);
+    let exe = engine
+        .load_weights(Arc::clone(&empty), map(&empty, vec![]), None)
+        .unwrap();
+
+    // 1. Dense BF16 activation slot and carried state row bind verbatim at an odd element count.
+    let b_dense = Builder::for_tests();
+    let x_dense = b_dense
+        .slot_named(
+            Slot::Activation,
+            "x",
+            TensorType::new(vec![3, 5], DType::BF16),
+        )
+        .unwrap();
+    let s_dense = b_dense
+        .state_input(
+            "s",
+            TensorType::new(vec![3, 5], DType::BF16),
+            StateRole::Recurrent,
+        )
+        .unwrap();
+    let reshaped = b_dense.reshape(x_dense, vec![3, 5]).unwrap();
+    let g_dense = b_dense
+        .finish(Outputs::new(reshaped).with_state(&[(s_dense, reshaped)]))
+        .unwrap();
+    let entry_dense = engine.add_entry(exe, &compile(&engine, &g_dense)).unwrap();
+
+    let row1 = HostTensor::bf16(vec![5], vec![0x3f80, 0xc000, 0x4040, 0x3f00, 0x477f]);
+    let writes_before_state = engine.device().writes.len();
+    engine
+        .write_state_range(exe, "s", 1, 0, row1.view())
+        .unwrap();
+    assert_eq!(engine.device().writes.len(), writes_before_state + 1);
+    assert_eq!(engine.device().write_offsets[writes_before_state], 5 * 2);
+    assert_eq!(
+        engine.device().writes[writes_before_state].1,
+        row1.view().bytes()
+    );
+
+    let dense_shape = [3usize, 5];
+    let x_tensor = HostTensor::bf16(vec![3, 5], (0..15u16).map(|i| 0x3c00 + i).collect());
+    let mut dense_in = StepInputs::new();
+    dense_in.push(
+        SlotKey::new(Slot::Activation, Some("x")),
+        &dense_shape,
+        x_tensor.view(),
+    );
+    let out = engine
+        .step(exe, entry_dense, &dense_in, &mut NoSync)
+        .unwrap()
+        .to_host()
+        .unwrap();
+    assert_eq!(out.dtype(), DType::BF16);
+    assert_eq!(out.shape(), &[3, 5]);
+
+    // 2. Packed BF16 slot refuses with `BindError::Storage` naming `Bf16 (I32, bf16-packed)` and writes nothing.
+    let b_packed = Builder::for_tests();
+    let x_packed = b_packed
+        .slot_named(
+            Slot::Owned(PACKED_SLOT),
+            "x",
+            TensorType::new(vec![17], DType::BF16),
+        )
+        .unwrap();
+    let widened = b_packed.cast(x_packed, DType::F32).unwrap();
+    let g_packed = b_packed.finish(widened).unwrap();
+    let entry_packed = engine.add_entry(exe, &compile(&engine, &g_packed)).unwrap();
+
+    let key = SlotKey::new(Slot::Owned(PACKED_SLOT), Some("x"));
+    let packed_shape = [17usize];
+    let writes_before = engine.device().writes.len();
+    let packed_tensor = HostTensor::bf16(vec![17], vec![0x3f80; 17]);
+    let mut step_packed = StepInputs::new();
+    step_packed.push(key.clone(), &packed_shape, packed_tensor.view());
+    let err = engine
+        .step(exe, entry_packed, &step_packed, &mut NoSync)
+        .err()
+        .expect("unencoded host slice must be refused for a bf16_packed slot");
+    assert_eq!(
+        engine.device().writes.len(),
+        writes_before,
+        "a refused slot bind writes nothing"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Bf16 (I32, bf16-packed)") && !msg.contains("expected BF16, got BF16"),
+        "unexpected error text: {msg}"
+    );
+    match err {
+        ExecError::Bind(b) => match *b {
+            BindError::Storage {
+                key: got_key,
+                dtype,
+                storage,
+            } => {
+                assert_eq!(got_key, key);
+                assert_eq!(dtype, DType::BF16);
+                assert_eq!(storage, BufferStorage::bf16_packed());
+            }
+            other => panic!("expected BindError::Storage, got {other:?}"),
+        },
+        other => panic!("expected ExecError::Bind, got {other}"),
+    }
+
+    // Wrong dtype on the same packed slot still yields `BindError::Lane`.
+    let wrong_f32 = HostTensor::f32(vec![17], vec![1.0; 17]);
+    let mut step_wrong = StepInputs::new();
+    step_wrong.push(key, &packed_shape, wrong_f32.view());
+    let wrong_err = engine
+        .step(exe, entry_packed, &step_wrong, &mut NoSync)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            &wrong_err,
+            ExecError::Bind(b)
+                if matches!(
+                    &**b,
+                    BindError::Lane {
+                        expected: DType::BF16,
+                        got: DType::F32,
+                        ..
+                    }
+                )
+        ),
+        "{wrong_err}"
+    );
+}

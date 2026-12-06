@@ -119,6 +119,10 @@ pub(crate) fn output_plain(cmd: &mut Command) -> Result<std::process::Output, De
 /// tree does not outlive the deadline.
 ///
 /// Returns [`DeadlineError::Timeout`] when the kill path was taken.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production OpenSSH process-group deadline loop uses monotonic Instant and short poll sleep"
+)]
 pub(crate) fn output_until(
     cmd: &mut Command,
     deadline: Instant,
@@ -284,6 +288,22 @@ impl Endpoint {
         c
     }
 
+    /// Run `cmd` on the pod with a relative timeout `budget`, used by [`crate::shell::SshShell`].
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "held for POOT-1679 (ADR-0121 stage 2 pool SshShell)"
+        )
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "production OpenSSH transport converts relative budget to Instant for output_until"
+    )]
+    pub(crate) fn ssh_for(&self, cmd: &str, budget: Duration) -> Result<Run, DeadlineError> {
+        self.ssh_until(cmd, Instant::now() + budget)
+    }
+
     pub(crate) fn scp_down(&self, remote: &str, local: &str) -> Result<()> {
         let mut c = Command::new("scp");
         for o in self.base_opts() {
@@ -310,6 +330,10 @@ impl Remote for Endpoint {
     /// Does not fail on a non-zero exit; the caller inspects `code`.
     ///
     /// This is a buffered capture path: nothing streams before the command exits.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "production OpenSSH transport enforces Instant deadline"
+    )]
     fn ssh_until(&self, cmd: &str, deadline: Instant) -> Result<Run, DeadlineError> {
         if Instant::now() >= deadline {
             return Err(DeadlineError::Timeout);
@@ -335,6 +359,10 @@ impl Remote for Endpoint {
 
     /// Poll until an `echo` over SSH succeeds (PUBLIC_KEY injection lags the endpoint by tens of seconds),
     /// or `timeout` elapses.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "production OpenSSH wait_ssh polls with Instant and sleep"
+    )]
     fn wait_ssh(&self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -359,6 +387,10 @@ impl Remote for Endpoint {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "ssh transport unit tests spawn real local child processes and measure real wall time"
+)]
 mod tests {
     /// Group 0 is the caller's own group and 1 is init's: `kill_process_group` refuses both before any
     /// signal is sent, and says so.

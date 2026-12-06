@@ -1,0 +1,53 @@
+# Scenario p (design 9.5): ghost pod created (201), then 404 on first read and absent from lists.
+# Recorded gone through listing grace, not deleted twice, replacement succeeds with zero leaks.
+id = "p-ghost-pod"
+description = "Ghost pod vanishes with 404 on first get_pod; reconciled gone without double delete"
+mode = "provision_exec"
+seed = 104
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 4.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 60
+provision_timeout_s = 120
+poll_interval_s = 15
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+# Pod 1: becomes a ghost (404 + absent from list) on the very first get_pod read.
+[[pod_profiles]]
+running_after_secs = 10
+ssh_publish_after_secs = 20
+ghost_after_reads = 1
+uplink_mbps = 3.0
+exec_duration_secs = 5
+
+# Pod 2: healthy replacement pod.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+exec_duration_secs = 5
+
+[[jobs]]
+id = "job-p"
+kind = "exec"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo ok"
+
+[expect]
+outcome = "completed"
+pods_created_min = 2
+pods_created_max = 2
+max_tick_virtual_secs = 60

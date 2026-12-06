@@ -171,8 +171,8 @@ pub struct AieLinkRecipe {
     fifos: Vec<AieFifo>,
     /// One finite invocation: every core runs its loop once over the whole tensors.
     invocations: u64,
-    /// Tile-local bytes the busiest tile reserves for its FIFO buffers at their depth, checked once at
-    /// construction.
+    /// Tile-local bytes the busiest tile reserves for its FIFO buffers (at their depth) and tile-local scratch
+    /// buffers, checked once at construction.
     tile_local_bytes: u64,
 }
 
@@ -294,16 +294,33 @@ impl AieLinkRecipe {
                         }
                     }
                     FifoEnd::Tile { tile, port } => {
-                        let listed = tiles.get(tile).and_then(|t| t.ports.get(port));
-                        if listed.is_none() {
+                        let Some(placed) = tiles.get(tile) else {
                             return Err(RecipeFault::UnknownPort {
                                 fifo: fifo_index,
                                 tile,
                                 port,
                             }
                             .into());
+                        };
+                        if port >= placed.ports.len()
+                            && port < placed.ports.len().saturating_add(placed.scratch.len())
+                        {
+                            return Err(RecipeFault::ScratchFifo {
+                                fifo: fifo_index,
+                                tile,
+                                port,
+                            }
+                            .into());
                         }
-                        if listed == Some(&fifo_index) {
+                        let Some(&listed) = placed.ports.get(port) else {
+                            return Err(RecipeFault::UnknownPort {
+                                fifo: fifo_index,
+                                tile,
+                                port,
+                            }
+                            .into());
+                        };
+                        if listed == fifo_index {
                             claimed[tile][port] += 1;
                         } else {
                             stray.get_or_insert(RecipeFault::StrayEnd {
@@ -428,8 +445,8 @@ impl AieLinkRecipe {
         self.invocations
     }
 
-    /// Tile-local bytes the busiest tile reserves for its FIFO buffers at their depth (no overflow:
-    /// construction refused one).
+    /// Tile-local bytes the busiest tile reserves for its FIFO buffers (at their depth) and tile-local scratch
+    /// buffers (no overflow: construction refused one).
     pub fn tile_local_bytes(&self) -> u64 {
         self.tile_local_bytes
     }
@@ -522,8 +539,8 @@ impl AieLinkRecipe {
     }
 }
 
-/// Tile-local bytes the busiest of `tiles` reserves for the buffers of the FIFOs it lists in `fifos`, at their
-/// depth.
+/// Tile-local bytes the busiest of `tiles` reserves for the buffers of the FIFOs it lists in `fifos` (at their
+/// depth) and its tile-local scratch buffers.
 ///
 /// # Errors
 ///

@@ -812,6 +812,17 @@ pub enum BindError {
         /// The dtype of the bound view.
         got: DType,
     },
+    /// A slot's planned device storage is packed or non-native, so it cannot take the caller's
+    /// host bytes verbatim.
+    #[error("slot {key}: planned storage {storage} does not hold host {dtype:?} bytes verbatim")]
+    Storage {
+        /// The slot.
+        key: SlotKey,
+        /// The dtype the slot and bound view share.
+        dtype: DType,
+        /// The device storage the plan chose for the slot.
+        storage: BufferStorage,
+    },
     /// A step input holds a word outside the range its slot declares (POOT-726: `Token` in
     /// `[0, vocab)`, `Pos` in `[0, capacity)`). The graph's consumers rely on the declaration (an
     /// `I32 -> F32` cast of the slot was proven exact from it), so nothing dispatches.

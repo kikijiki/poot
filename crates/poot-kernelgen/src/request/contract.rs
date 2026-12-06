@@ -26,6 +26,15 @@ pub enum ErrorBound {
         /// The most results the sum may flush.
         flushes: u32,
     },
+    /// [`ErrorBound::FlushedTermsUlps`] followed by one round-to-nearest-even narrowing to `BF16` on store:
+    /// `|got - oracle| <= ulps * f32::EPSILON * sum(|term|) + flushes * f32::MIN_POSITIVE + bf16_ulp(|oracle|)`,
+    /// covering a faithful `f32` sum and the oracle's `f32` sum landing on opposite sides of a `BF16` tie.
+    FlushedTermsUlpsBf16 {
+        /// The multiple of `f32::EPSILON` of the sum of the term magnitudes.
+        ulps: u32,
+        /// The most results the sum may flush.
+        flushes: u32,
+    },
     /// `|got - exact| <= abs + rel * |exact|`.
     Result {
         /// The absolute part of the bound.
@@ -59,7 +68,8 @@ impl std::hash::Hash for ErrorBound {
         match self {
             Self::Exact => {}
             Self::OperandUlps(n) | Self::TermsUlps(n) => n.hash(state),
-            Self::FlushedTermsUlps { ulps, flushes } => {
+            Self::FlushedTermsUlps { ulps, flushes }
+            | Self::FlushedTermsUlpsBf16 { ulps, flushes } => {
                 ulps.hash(state);
                 flushes.hash(state);
             }

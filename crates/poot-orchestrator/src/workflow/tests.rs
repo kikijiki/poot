@@ -560,6 +560,10 @@ fn scratch_results(tag: &str) -> (PathBuf, PathBuf) {
     (root, results)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy test helper creates unique temp dir name with SystemTime"
+)]
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "poot-orch-{tag}-{}-{}",
@@ -729,6 +733,10 @@ fn a_spend_session_starts_its_ticker() {
         if mock.count("GET /v2/account/limits") > 0 {
             break;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "legacy background ticker test polls real thread"
+        )]
         std::thread::sleep(Duration::from_millis(10));
     }
     drop(ticker);
@@ -773,12 +781,21 @@ impl WallClock {
 }
 
 impl Clock for WallClock {
-    fn elapsed(&self) -> Duration {
-        Duration::from_secs((self.now.get() - self.started).unsigned_abs())
+    fn now(&self) -> crate::clock::Timestamp {
+        crate::clock::Timestamp::from_secs(self.now.get())
     }
-    fn sleep(&self, d: Duration) {
+    fn monotonic(&self) -> crate::clock::Tick {
+        crate::clock::Tick::from_secs((self.now.get() - self.started).unsigned_abs())
+    }
+    fn sleep_until(&self, target: crate::clock::Tick) {
         assert!(self.elapsed() < Duration::from_secs(3600), "runaway wait");
-        self.now.set(self.now.get() + d.as_secs() as i64);
+        let delta_ms = target
+            .saturating_duration_since(self.monotonic())
+            .as_millis();
+        if delta_ms > 0 {
+            let delta = delta_ms.div_ceil(1000) as i64;
+            self.now.set(self.now.get() + delta);
+        }
     }
 }
 
@@ -865,14 +882,17 @@ struct HaltedWhileWaiting<'a> {
 }
 
 impl Clock for HaltedWhileWaiting<'_> {
-    fn elapsed(&self) -> Duration {
-        self.wall.elapsed()
+    fn now(&self) -> crate::clock::Timestamp {
+        self.wall.now()
     }
-    fn sleep(&self, d: Duration) {
+    fn monotonic(&self) -> crate::clock::Tick {
+        self.wall.monotonic()
+    }
+    fn sleep_until(&self, target: crate::clock::Tick) {
         self.db
             .latch_halt(crate::db::HaltKind::Now, "test", self.wall.now.get())
             .unwrap();
-        self.wall.sleep(d);
+        self.wall.sleep_until(target);
     }
 }
 
@@ -1202,10 +1222,13 @@ struct AppearsLate<'a> {
 }
 
 impl Clock for AppearsLate<'_> {
-    fn elapsed(&self) -> Duration {
-        Duration::ZERO
+    fn now(&self) -> crate::clock::Timestamp {
+        crate::clock::Timestamp::from_secs(0)
     }
-    fn sleep(&self, _d: Duration) {
+    fn monotonic(&self) -> crate::clock::Tick {
+        crate::clock::Tick::ZERO
+    }
+    fn sleep_until(&self, _target: crate::clock::Tick) {
         assert!(
             self.cloud.deleted.borrow().is_empty(),
             "looked on after the delete"
@@ -1243,10 +1266,13 @@ struct AppearsOnce<'a> {
 }
 
 impl Clock for AppearsOnce<'_> {
-    fn elapsed(&self) -> Duration {
-        Duration::ZERO
+    fn now(&self) -> crate::clock::Timestamp {
+        crate::clock::Timestamp::from_secs(0)
     }
-    fn sleep(&self, _d: Duration) {
+    fn monotonic(&self) -> crate::clock::Tick {
+        crate::clock::Tick::ZERO
+    }
+    fn sleep_until(&self, _target: crate::clock::Tick) {
         assert!(self.sleeps.get() < 50, "runaway halt loop");
         if self.sleeps.get() == 0 {
             self.cloud.seed("late-pod", &self.name, true);
@@ -1420,10 +1446,13 @@ struct HealsRunReads<'a> {
 }
 
 impl Clock for HealsRunReads<'_> {
-    fn elapsed(&self) -> Duration {
-        Duration::ZERO
+    fn now(&self) -> crate::clock::Timestamp {
+        crate::clock::Timestamp::from_secs(0)
     }
-    fn sleep(&self, _d: Duration) {
+    fn monotonic(&self) -> crate::clock::Tick {
+        crate::clock::Tick::ZERO
+    }
+    fn sleep_until(&self, _target: crate::clock::Tick) {
         let mut first = self.deleted_by_the_first_wait.borrow_mut();
         assert!(first.is_none(), "it healed after one wait");
         *first = Some(self.cloud.deleted.borrow().clone());
@@ -3161,8 +3190,14 @@ fn the_ssh_wait_stops_at_once_on_a_pod_that_cannot_come_up() {
         }
     };
     for status in ["ERROR", "EXITED", "TERMINATED"] {
-        let err = wait_for_ssh_endpoint(read(status), "p", Duration::from_secs(2), Duration::ZERO)
-            .unwrap_err();
+        let err = wait_for_ssh_endpoint(
+            read(status),
+            "p",
+            Duration::from_secs(2),
+            Duration::ZERO,
+            &FakeClock::default(),
+        )
+        .unwrap_err();
         assert!(
             format!("{err:#}").contains(&format!("pod p is {status}")),
             "{status}: {err:#}"
@@ -3171,20 +3206,21 @@ fn the_ssh_wait_stops_at_once_on_a_pod_that_cannot_come_up() {
 
     let mut reads = 0;
     let endpoint = wait_for_ssh_endpoint(
-            |_| {
-                reads += 1;
-                let json = if reads < 3 {
-                    r#"{"id":"p","status":"STARTING"}"#
-                } else {
-                    r#"{"id":"p","status":"RUNNING","ssh":{"proxy":null,"direct":{"host":"9.9.9.9","port":41000}}}"#
-                };
-                Ok(serde_json::from_str(json).unwrap())
-            },
-            "p",
-            Duration::from_secs(3600),
-            Duration::ZERO,
-        )
-        .unwrap();
+        |_| {
+            reads += 1;
+            let json = if reads < 3 {
+                r#"{"id":"p","status":"STARTING"}"#
+            } else {
+                r#"{"id":"p","status":"RUNNING","ssh":{"proxy":null,"direct":{"host":"9.9.9.9","port":41000}}}"#
+            };
+            Ok(serde_json::from_str(json).unwrap())
+        },
+        "p",
+        Duration::from_secs(3600),
+        Duration::ZERO,
+        &FakeClock::default(),
+    )
+    .unwrap();
     assert_eq!(endpoint, ("9.9.9.9".to_string(), 41000));
 }
 
@@ -3483,6 +3519,10 @@ fn exec_on_fake_pod(a: &ExecArgs, remote: &LocalPod) -> (Result<()>, Db, FakePod
 fn exec_kills_a_command_that_outlives_max_cmd() {
     let pod = LocalPod::new(0);
     let a = exec_args_with(&["--cmd", "sleep 20", "--max-cmd", "2s"]);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy real-child timeout test measures wall-clock elapsed time"
+    )]
     let started = Instant::now();
     let (result, db, cloud) = exec_on_fake_pod(&a, &pod);
     let elapsed = started.elapsed();
@@ -3567,6 +3607,74 @@ fn every_exec_on_a_kept_warm_pod_gets_a_kernel_cache_of_its_own() {
     ]);
     let (result, _db, _cloud) = exec_on_fake_pod(&second, &pod);
     result.unwrap();
+}
+
+/// Across consecutive `exec`s on a kept-warm pod, `exec.*` directories older than the pod's last `exec` are
+/// removed so per-exec kernel caches never accumulate beyond the previous and current `exec` (POOT-1705).
+///
+/// Mutations, each red: never remove prior `exec.*` directories (3+ directories accumulate); remove every prior
+/// `exec.*` directory without sparing `last` (the previous exec's directory disappears on the second exec).
+#[test]
+fn per_exec_kernel_caches_older_than_the_last_exec_are_removed() {
+    let pod = LocalPod::new(0);
+    let list_exec_dirs = || {
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(pod.dir.join(".poot-kernel-caches"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("exec."))
+            })
+            .collect();
+        dirs.sort();
+        dirs
+    };
+    let run_exec_n = |n: usize| -> PathBuf {
+        let out = format!("/root/cache-{n}");
+        let cmd = format!(
+            r#"test -d "$POOT_KERNEL_CACHE_DIR" \
+               && test -z "$(ls -A "$POOT_KERNEL_CACHE_DIR")" \
+               && echo "kernel-{n}" > "$POOT_KERNEL_CACHE_DIR/k{n}.ptx" \
+               && printf '%s' "$POOT_KERNEL_CACHE_DIR" > {out}"#
+        );
+        let args = exec_args_with(&["--cmd", &cmd]);
+        let (result, _db, _cloud) = exec_on_fake_pod(&args, &pod);
+        result.unwrap();
+        PathBuf::from(
+            std::fs::read_to_string(pod.dir.join(format!("cache-{n}")))
+                .unwrap()
+                .trim(),
+        )
+    };
+
+    let dir1 = run_exec_n(1);
+    assert_eq!(list_exec_dirs(), vec![dir1.clone()]);
+
+    let dir2 = run_exec_n(2);
+    assert_ne!(dir1, dir2);
+    assert!(
+        dir1.join("k1.ptx").is_file() && dir2.join("k2.ptx").is_file(),
+        "the pod's last exec directory ({dir1:?}) stays alongside the current one ({dir2:?})"
+    );
+    assert_eq!(list_exec_dirs().len(), 2);
+
+    let dir3 = run_exec_n(3);
+    assert_ne!(dir2, dir3);
+    assert!(
+        !dir1.exists(),
+        "per-exec directory older than the pod's last exec must be removed: {dir1:?}"
+    );
+    assert!(
+        dir2.join("k2.ptx").is_file() && dir3.join("k3.ptx").is_file(),
+        "the pod's last exec ({dir2:?}) and current exec ({dir3:?}) stay"
+    );
+    assert_eq!(list_exec_dirs().len(), 2);
+
+    let dir4 = run_exec_n(4);
+    assert!(!dir1.exists() && !dir2.exists());
+    assert!(dir3.join("k3.ptx").is_file() && dir4.join("k4.ptx").is_file());
+    assert_eq!(list_exec_dirs().len(), 2);
 }
 
 /// SC-005: a patch step that fails fails the exec, and the command never runs. Chaining the steps
@@ -3668,7 +3776,15 @@ fn sigterm_during_an_exec_tears_the_pod_down_once() {
             let _ = exec_on_pod(&db, &pods, &*pod, &a, "exec-1", &logpath, &fake_exec_pod());
         })
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy signal test polls child command thread with wall-clock deadline"
+    )]
     let started = Instant::now();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy signal test polls child command thread"
+    )]
     while !pod.commands().iter().any(|c| c.ends_with("sleep 20")) {
         assert!(
             started.elapsed() < Duration::from_secs(10),
@@ -4181,10 +4297,16 @@ struct FakeClock {
 }
 
 impl Clock for FakeClock {
-    fn elapsed(&self) -> Duration {
-        self.now.get()
+    fn now(&self) -> crate::clock::Timestamp {
+        crate::clock::Timestamp::from_secs(self.now.get().as_secs() as i64)
     }
-    fn sleep(&self, d: Duration) {
+    fn monotonic(&self) -> crate::clock::Tick {
+        crate::clock::Tick::from_millis(
+            u64::try_from(self.now.get().as_millis()).unwrap_or(u64::MAX),
+        )
+    }
+    fn sleep_until(&self, target: crate::clock::Tick) {
+        let d = target.saturating_duration_since(self.monotonic());
         assert!(self.sleeps.borrow().len() < 500, "runaway retry loop");
         self.sleeps.borrow_mut().push(d);
         self.now.set(self.now.get() + d);
@@ -5076,11 +5198,20 @@ fn provisioning_pauses_on_429_without_class_backoff_and_aborts_on_get_pod_401() 
 
     struct SharedVirtualClock(Arc<AtomicI64>);
     impl Clock for SharedVirtualClock {
-        fn elapsed(&self) -> Duration {
-            Duration::from_secs((self.0.load(Ordering::SeqCst) - 1_000_000).max(0) as u64)
+        fn now(&self) -> crate::clock::Timestamp {
+            crate::clock::Timestamp::from_secs(self.0.load(Ordering::SeqCst))
         }
-        fn sleep(&self, d: Duration) {
-            self.0.fetch_add(d.as_secs() as i64, Ordering::SeqCst);
+        fn monotonic(&self) -> crate::clock::Tick {
+            crate::clock::Tick::from_secs((self.0.load(Ordering::SeqCst) - 1_000_000).max(0) as u64)
+        }
+        fn sleep_until(&self, target: crate::clock::Tick) {
+            let delta = target
+                .saturating_duration_since(self.monotonic())
+                .as_millis()
+                .div_ceil(1000);
+            if delta > 0 {
+                self.0.fetch_add(delta as i64, Ordering::SeqCst);
+            }
         }
     }
     impl RateClock for SharedVirtualClock {
@@ -5323,6 +5454,10 @@ fn signal_teardown_sends_delete_before_waiting_on_a_contending_db_writer() {
     // 1. `exec_signal_teardown` on a freshly opened `Db` while another writer holds `BEGIN IMMEDIATE`.
     let contender_exec = rusqlite::Connection::open(&db_path).unwrap();
     contender_exec.execute_batch("BEGIN IMMEDIATE").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy busy-timeout test measures real wall elapsed time"
+    )]
     let start = std::time::Instant::now();
     let hdb_exec = Db::open(state_db).unwrap();
     let api_exec = DeleteWhileLocked {
@@ -5341,6 +5476,10 @@ fn signal_teardown_sends_delete_before_waiting_on_a_contending_db_writer() {
     // 2. `finalize_on_signal` on a freshly opened `Db` while another writer holds `BEGIN IMMEDIATE`.
     let contender_sweep = rusqlite::Connection::open(&db_path).unwrap();
     contender_sweep.execute_batch("BEGIN IMMEDIATE").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy busy-timeout test measures real wall elapsed time"
+    )]
     let start_sweep = std::time::Instant::now();
     let hdb_sweep = Db::open(state_db).unwrap();
     let api_sweep = DeleteWhileLocked {
@@ -5450,10 +5589,13 @@ fn halt_now_deletes_unconfirmed_ledger_pods_after_reconcile_omission_or_interrup
     // 2. Interrupted `halt --now` after a refused delete + list omission, followed by a rerun in a fresh Db.
     struct InterruptOnSleep;
     impl Clock for InterruptOnSleep {
-        fn elapsed(&self) -> Duration {
-            Duration::ZERO
+        fn now(&self) -> crate::clock::Timestamp {
+            crate::clock::Timestamp::from_secs(0)
         }
-        fn sleep(&self, _d: Duration) {
+        fn monotonic(&self) -> crate::clock::Tick {
+            crate::clock::Tick::ZERO
+        }
+        fn sleep_until(&self, _target: crate::clock::Tick) {
             std::panic::panic_any("simulated SIGINT during halt --now wait");
         }
     }
@@ -5494,10 +5636,13 @@ fn halt_now_does_not_reconcile_or_finish_when_the_ledger_cannot_be_read() {
         healed: Cell<bool>,
     }
     impl Clock for HealsLedgerOnSleep<'_> {
-        fn elapsed(&self) -> Duration {
-            Duration::ZERO
+        fn now(&self) -> crate::clock::Timestamp {
+            crate::clock::Timestamp::from_secs(0)
         }
-        fn sleep(&self, _d: Duration) {
+        fn monotonic(&self) -> crate::clock::Tick {
+            crate::clock::Tick::ZERO
+        }
+        fn sleep_until(&self, _target: crate::clock::Tick) {
             assert!(!self.healed.replace(true), "should heal after one sleep");
             assert!(
                 self.cloud.deleted.borrow().is_empty(),

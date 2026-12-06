@@ -77,6 +77,10 @@ pub(super) fn smoke_image(image: &str) -> Result<()> {
 }
 
 /// Tail a run/build log, or list available logs when no name is given.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "interactive `logs --follow` CLI tail loop outside pool scheduler"
+)]
 pub(crate) fn cmd_logs(a: &LogsArgs) -> Result<()> {
     let Some(name) = &a.name else {
         for (name, size, mtime) in list_logs() {
@@ -103,9 +107,18 @@ pub(crate) fn cmd_logs(a: &LogsArgs) -> Result<()> {
     Ok(())
 }
 
+static API_KEY_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Number of times [`runpod_api_key`] has been called in this process (checked by simulate-mode isolation in
+/// both production `dev sim` and tests, design 9.3).
+pub(crate) fn api_key_read_count() -> usize {
+    API_KEY_READS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// The RunPod API key, read from `RUNPOD_API_KEY` only: a key given as a command-line argument is
 /// visible to every local user in the process list.
 pub(crate) fn runpod_api_key() -> Result<String> {
+    API_KEY_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     std::env::var("RUNPOD_API_KEY")
         .ok()
         .filter(|k| !k.is_empty())

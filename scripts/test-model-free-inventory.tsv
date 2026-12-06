@@ -55,6 +55,7 @@ poot-codegen	poot-codegen	model-free	arch_tests::scratch_paths_handle_an_out_wit
 poot-codegen	poot-codegen	model-free	arch_tests::toolchain_maps_the_environment_to_one_binary_per_target
 poot-codegen	poot-codegen	model-free	cache::tests::a_base_directory_that_is_a_symlink_is_refused
 poot-codegen	poot-codegen	model-free	cache::tests::a_cache_compiles_with_the_tools_it_was_opened_over
+poot-codegen	poot-codegen	model-free	cache::tests::a_cache_hit_refreshes_an_aging_entry_so_the_prune_keeps_it
 poot-codegen	poot-codegen	model-free	cache::tests::a_compiled_artifact_over_the_limit_is_refused_and_its_scratch_removed
 poot-codegen	poot-codegen	model-free	cache::tests::a_directory_swapped_in_after_the_open_is_neither_read_nor_written
 poot-codegen	poot-codegen	model-free	cache::tests::a_hit_within_the_refresh_interval_does_not_write_the_sidecar
@@ -87,10 +88,12 @@ poot-codegen	poot-codegen	model-free	cache::tests::no_cache_location_in_the_envi
 poot-codegen	poot-codegen	model-free	cache::tests::one_body_on_two_targets_has_two_keys
 poot-codegen	poot-codegen	model-free	cache::tests::prune_keeps_current_and_newest_epochs_and_only_abandoned_temporaries_go
 poot-codegen	poot-codegen	model-free	cache::tests::prune_never_leaves_its_kind_root
+poot-codegen	poot-codegen	model-free	cache::tests::pruning_inside_an_epoch_leaves_foreign_files_symlinks_and_subdirectories_alone
 poot-codegen	poot-codegen	model-free	cache::tests::the_compiler_works_outside_the_cache_in_a_directory_of_the_users_own
 poot-codegen	poot-codegen	model-free	cache::tests::the_devshells_llc_reports_a_version_number
 poot-codegen	poot-codegen	model-free	cache::tests::the_host_cpu_is_not_in_the_epoch
 poot-codegen	poot-codegen	model-free	cache::tests::the_kill_switch_disables_the_cache
+poot-codegen	poot-codegen	model-free	cache::tests::unused_entries_inside_a_live_epoch_are_pruned_while_recent_ones_stay
 poot-codegen	poot-codegen	model-free	debranch::tests::an_unreachable_terminator_becomes_unconditional_accumulate_then_return
 poot-codegen	poot-codegen	model-free	debranch::tests::assert_guard_becomes_branchless_and_the_trap_becomes_return
 poot-codegen	poot-codegen	model-free	debranch::tests::expected_false_shape_is_handled_symmetrically
@@ -477,6 +480,7 @@ poot-executor	poot-executor	model-free	engine::weight_source_tests::a_hosted_gat
 poot-executor	poot-executor	model-free	engine::weight_source_tests::a_hosted_table_uploads_nothing_and_leaves_the_page_cache
 poot-executor	poot-executor	model-free	engine::weight_source_tests::a_map_const_that_is_only_a_store_key_is_unbound
 poot-executor	poot-executor	model-free	engine::weight_source_tests::a_packed_embed_of_another_width_than_the_map_is_refused_at_load_weights
+poot-executor	poot-executor	model-free	engine::weight_source_tests::a_packed_slot_is_refused_by_its_planned_storage_not_its_dtype_lane
 poot-executor	poot-executor	model-free	engine::weight_source_tests::a_packed_weight_with_a_non_finite_scale_is_refused_by_the_upload_that_reads_it
 poot-executor	poot-executor	model-free	engine::weight_source_tests::a_paged_block_table_word_outside_the_pool_is_a_typed_bind_refusal
 poot-executor	poot-executor	model-free	engine::weight_source_tests::a_pooled_step_calls_the_host_once_per_sync_point_after_its_stage_completes
@@ -516,6 +520,7 @@ poot-executor	poot-executor	model-free	host_memory::tests::a_status_without_a_fi
 poot-executor	poot-executor	model-free	host_memory::tests::the_live_reading_sees_anonymous_memory_the_process_touches
 poot-executor	poot-executor	model-free	lanes::tests::a_bf16_weight_has_no_encoding_into_the_f16_lane
 poot-executor	poot-executor	model-free	lanes::tests::a_bf16_weight_past_the_f16_range_is_found_by_index
+poot-executor	poot-executor	model-free	lanes::tests::a_host_bf16_view_lands_only_in_the_native_bf16_lane
 poot-executor	poot-executor	model-free	lanes::tests::a_host_f16_view_lands_only_in_the_native_f16_lane
 poot-executor	poot-executor	model-free	lanes::tests::an_e4m3_table_pads_each_row_to_a_whole_word
 poot-executor	poot-executor	model-free	lanes::tests::dense_e4m3_storage_has_no_encoding
@@ -1157,6 +1162,7 @@ poot-graph-plan	poot-graph-plan	model-free	predicates::reshape_stride_tests::a_m
 poot-graph-plan	poot-graph-plan	model-free	register_feedback::tests::a_verdict_is_compiled_once_and_read_back_from_disk
 poot-graph-plan	poot-graph-plan	model-free	register_feedback::tests::a_verdict_kept_for_one_lowering_is_not_read_for_another
 poot-graph-plan	poot-graph-plan	model-free	register_feedback::tests::a_verdict_others_could_have_written_is_not_read
+poot-graph-plan	poot-graph-plan	model-free	register_feedback::tests::a_verdict_read_from_disk_refreshes_its_last_use_time
 poot-graph-plan	poot-graph-plan	model-free	register_feedback::tests::local_memory_and_a_failed_compile_refuse_the_probe
 poot-graph-plan	poot-graph-plan	model-free	staged::devices::tests::a_device_over_its_budget_refuses_the_placement
 poot-graph-plan	poot-graph-plan	model-free	staged::devices::tests::a_device_with_an_unknown_budget_is_refused
@@ -1762,6 +1768,7 @@ poot-kernelgen	poot-kernelgen	model-free	attention::tests::a_spec_outside_the_ge
 poot-kernelgen	poot-kernelgen	model-free	attention::tests::a_walk_outside_the_clusters_contract_is_a_typed_error
 poot-kernelgen	poot-kernelgen	model-free	contraction::aie::tests::a_fragment_schedule_that_does_not_cut_into_whole_fragments_is_refused
 poot-kernelgen	poot-kernelgen	model-free	contraction::aie::tests::a_tiling_that_does_not_cut_evenly_is_not_a_tiling
+poot-kernelgen	poot-kernelgen	model-free	contraction::aie::tests::bf16_result_fragment_tilings_narrow_once_and_match_oracle_bit_for_bit
 poot-kernelgen	poot-kernelgen	model-free	contraction::aie::tests::every_fragment_tiling_assembles_the_narrowed_oracle_bit_for_bit
 poot-kernelgen	poot-kernelgen	model-free	contraction::aie::tests::every_tiling_assembles_the_sequential_contraction
 poot-kernelgen	poot-kernelgen	model-free	contraction::aie::tests::tail_row_and_transposed_fragment_programs_match_oracle_bit_for_bit
@@ -2772,6 +2779,7 @@ poot-llm	poot-llm	model-free	driver::open::split_tests::a_split_from_one_token_i
 poot-llm	poot-llm	model-free	driver::open::split_tests::a_wide_npu_without_a_blob_cache_and_a_cache_on_a_gpu_are_refused_by_name
 poot-llm	poot-llm	model-free	driver::open::split_tests::an_auto_wide_device_and_widths_on_a_gpu_are_refused_by_name
 poot-llm	poot-llm	model-free	driver::open::split_tests::an_npu_this_build_lacks_is_a_typed_refusal_of_the_split
+poot-llm	poot-llm	model-free	driver::placed_tests::a_chunked_prefill_step_reads_its_last_position_at_its_view_offset
 poot-llm	poot-llm	model-free	driver::placed_tests::a_discrete_devices_own_bytes_are_not_held_to_the_hosts_memory
 poot-llm	poot-llm	model-free	driver::placed_tests::a_draft_model_has_no_placed_form
 poot-llm	poot-llm	model-free	driver::placed_tests::a_group_is_admitted_by_its_devices_capability_not_its_backends_name
@@ -2782,6 +2790,7 @@ poot-llm	poot-llm	model-free	driver::placed_tests::a_paged_tensor_placement_deco
 poot-llm	poot-llm	model-free	driver::placed_tests::a_pipeline_candidate_planning_cannot_hold_is_passed_over
 poot-llm	poot-llm	model-free	driver::placed_tests::a_placement_that_disagrees_with_the_devices_is_a_typed_refusal
 poot-llm	poot-llm	model-free	driver::placed_tests::a_prefix_hit_on_blocks_the_wide_device_wrote_hands_off_those_blocks
+poot-llm	poot-llm	model-free	driver::placed_tests::a_recurrent_model_under_a_split_does_not_pad_its_tail
 poot-llm	poot-llm	model-free	driver::placed_tests::a_sampled_verify_window_steps_beside_a_wide_prompt_piece
 poot-llm	poot-llm	model-free	driver::placed_tests::a_second_prepare_over_another_layout_is_refused_after_a_refused_one
 poot-llm	poot-llm	model-free	driver::placed_tests::a_sequence_opened_in_a_used_slot_runs_no_handoff_for_the_old_rows
@@ -2815,6 +2824,7 @@ poot-llm	poot-llm	model-free	driver::placed_tests::each_ranks_paged_kv_footprint
 poot-llm	poot-llm	model-free	driver::placed_tests::each_stage_plans_with_its_own_devices_compiler
 poot-llm	poot-llm	model-free	driver::placed_tests::every_planned_owner_names_a_device_of_the_placement
 poot-llm	poot-llm	model-free	driver::placed_tests::every_planned_program_asks_its_device_compiler
+poot-llm	poot-llm	model-free	driver::placed_tests::resuming_before_any_prefill_prefills_every_position_and_matches_a_fresh_run
 poot-llm	poot-llm	model-free	driver::placed_tests::the_fit_refuses_a_short_rank_of_either_placement_naming_it
 poot-llm	poot-llm	model-free	driver::placed_tests::the_planner_keeps_a_footprint_per_device
 poot-llm	poot-llm	model-free	driver::placed_tests::the_planner_plans_a_shared_width_split_with_each_home_once
@@ -2883,9 +2893,11 @@ poot-llm	poot-llm	model-free	driver::tests::a_pin_is_checked_over_the_mapping_no
 poot-llm	poot-llm	model-free	driver::tests::a_pooled_driver_keeps_graphs_without_routed_experts_resident
 poot-llm	poot-llm	model-free	driver::tests::a_prepared_set_replays_without_compiling
 poot-llm	poot-llm	model-free	driver::tests::a_recurrent_conversation_resumes_only_over_what_its_state_consumed
+poot-llm	poot-llm	model-free	driver::tests::a_recurrent_zero_or_chain_boundary_commit_refuses_decode_yet_resumes_in_place
 poot-llm	poot-llm	model-free	driver::tests::a_refused_chat_template_fails_the_load_before_the_weights_are_read
 poot-llm	poot-llm	model-free	driver::tests::a_returned_executor_serves_a_driver_of_another_capacity
 poot-llm	poot-llm	model-free	driver::tests::a_sampled_request_binds_its_sampler_slots_and_discarded_steps_leave_the_stream_alone
+poot-llm	poot-llm	model-free	driver::tests::a_short_recurrent_chain_commit_refuses_decode_and_resets_on_resume
 poot-llm	poot-llm	model-free	driver::tests::a_sink_that_stops_ends_the_run
 poot-llm	poot-llm	model-free	driver::tests::a_stop_string_ends_generation_without_decoding_past_it
 poot-llm	poot-llm	model-free	driver::tests::a_tail_below_the_granule_runs_as_decode_steps
@@ -2910,6 +2922,7 @@ poot-llm	poot-llm	model-free	driver::tests::options_the_model_cannot_honor_are_t
 poot-llm	poot-llm	model-free	driver::tests::phase_timing_is_reported_only_when_asked_for
 poot-llm	poot-llm	model-free	driver::tests::pos_is_the_live_position_whatever_the_capacity
 poot-llm	poot-llm	model-free	driver::tests::read_bytes_are_the_weights_per_step_plus_the_cache_per_attended_position
+poot-llm	poot-llm	model-free	driver::tests::resume_keeps_only_the_positions_actually_written_to_state
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::a_batched_step_with_penalty_and_bias_rows_reads_back_only_tokens_and_logprobs
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::a_chain_is_one_decode_span_naming_its_first_entry
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::a_device_error_in_one_encode_step_fails_that_step_and_the_driver_encodes_again
@@ -2922,6 +2935,7 @@ poot-llm	poot-llm	model-free	driver::tests::serving_tests::a_failed_row_reset_le
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::a_failed_unload_leaves_the_generation_and_a_retry_frees_its_blocks
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::a_guided_row_builds_its_mask_while_the_forward_pass_runs
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::a_new_adapter_generation_over_the_byte_budget_leaves_the_old_ones_running
+poot-llm	poot-llm	model-free	driver::tests::serving_tests::a_non_finite_sampler_knob_is_refused_before_any_step_runs
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::a_paged_step_uploads_the_blocks_a_sequence_gained_and_nothing_per_capacity
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::a_per_row_value_longer_than_the_traced_extent_is_refused_at_admission
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::a_preempted_sequence_registers_no_prefix
@@ -3138,6 +3152,7 @@ poot-llm	poot-llm::rocm_batched_decode_plan_classify	device	rocm_batched_decode_
 poot-llm	poot-llm::rocm_executor_contract	device	a_state_window_commits_from_its_offset_on_rocm
 poot-llm	poot-llm::rocm_executor_contract	device	a_timed_out_dispatch_through_the_device_trait_retains_its_allocations_and_poisons
 poot-llm	poot-llm::rocm_executor_contract	device	an_ordinary_unload_with_completion_proven_releases_its_allocations
+poot-llm	poot-llm::rocm_executor_contract	device	bf16_activation_slot_and_state_row_bind_and_replay_exact_on_rocm
 poot-llm	poot-llm::rocm_executor_contract	device	copy_round_trips_every_narrow_element_width_with_no_sentinel_corruption
 poot-llm	poot-llm::rocm_executor_contract	device	i32_slot_gather_variants_compiled_match_cpu_oracle_on_rocm
 poot-llm	poot-llm::rocm_executor_contract	device	live_bound_decode_matches_the_oracle_at_the_first_a_middle_and_the_last_position
@@ -3268,6 +3283,7 @@ poot-llm	poot-llm::vulkan_parity_models	device	sixteen_replayed_steps_record_onc
 poot-llm	poot-llm::vulkan_parity_models	device	softcapped_qwen2_matches_the_oracle_on_vulkan
 poot-llm	poot-llm::wgpu_executor_contract	device	a_state_window_commits_from_its_offset_on_wgpu
 poot-llm	poot-llm::wgpu_executor_contract	device	bf16_embed_weight_feeds_gather_and_decode_gemv_with_no_host_f32_copy
+poot-llm	poot-llm::wgpu_executor_contract	device	bf16_slot_binds_dense_and_refuses_packed_storage_by_name_on_wgpu
 poot-llm	poot-llm::wgpu_executor_contract	device	binder_and_target_refusals_are_typed
 poot-llm	poot-llm::wgpu_executor_contract	device	lp3_wgpu_write_with_is_exact_across_staging_chunks
 poot-llm	poot-llm::wgpu_executor_contract	device	many_layer_prefill_splits_submits_by_dispatch_count_and_matches_the_oracle
@@ -4109,6 +4125,8 @@ poot-models	poot-models	real-dims	architectures::deepseek4::tests::a_real_dims_f
 poot-models	poot-models	real-dims	architectures::deepseek4::tests::a_real_dims_layer_fixture_compiles_for_every_backend_real_dims
 poot-models	poot-models	real-dims	architectures::qwen38::qsa::tests::the_block_keys_at_depth_are_the_repooled_ones_real_dims
 poot-models	poot-models	real-dims	architectures::qwen38::qsa::tests::the_depth_sweep_selects_what_a_full_repool_selects_real_dims
+poot-models	poot-models::aie_qwen_refusals	model-free	an_xdna2_step_of_an_unconfigured_width_is_a_typed_refusal
+poot-models	poot-models::aie_qwen_refusals	model-free	the_real_24_layer_qwen2_step_has_zero_refusals_and_compiles_for_xdna2
 poot-models	poot-models::aie_qwen_refusals	model-free	the_traced_qwen2_step_compiles_for_xdna2
 poot-models	poot-models::aie_qwen_refusals	model-free	the_traced_qwen2_step_is_refused_on_xdna2_line_by_line
 poot-models	poot-models::alibi_decode_flash_fusion	model-free	alibi_decode_chain_fuses_to_flash_without_changing_logits
@@ -4366,6 +4384,7 @@ poot-npu	poot-npu	model-free	xdna_lowering::tests::aie_dense_contraction_folds_t
 poot-npu	poot-npu	model-free	xdna_lowering::tests::aie_greedy_pick_plans_whole_row_cut_and_vocab_stream_with_scratch
 poot-npu	poot-npu	model-free	xdna_lowering::tests::aie_movement_ops_plan_and_tile_within_xdna2_limits
 poot-npu	poot-npu	model-free	xdna_lowering::tests::aie_runtime_dynamic_update_slice_uses_three_tile_pipeline_within_two_input_channels
+poot-npu	poot-npu	model-free	xdna_lowering::tests::bf16_result_scratch_counts_in_the_tile_local_budget
 poot-npu	poot-npu	model-free	xdna_lowering::tests::oversized_broadcast_binaries_cut_with_outer_repeat_or_held_operand
 poot-npu	poot-npu	model-free	xdna_lowering::tests::oversized_gather_cuts_along_inner_and_index_dimensions
 poot-npu	poot-npu	model-free	xdna_lowering::tests::oversized_self_binary_links_both_operands_from_one_host_binding
@@ -4397,6 +4416,7 @@ poot-npu	poot-npu::npu_artifact	model-free	a_failed_link_leaves_no_half_publishe
 poot-npu	poot-npu::npu_artifact	model-free	a_link_driver_of_another_revision_is_refused_before_anything_is_built_or_served
 poot-npu	poot-npu::npu_artifact	model-free	a_linked_artifact_is_published_once_and_served_by_identity
 poot-npu	poot-npu::npu_artifact	model-free	a_non_canonical_logical_dtype_is_refused_not_silently_rewritten
+poot-npu	poot-npu::npu_artifact	model-free	a_scratch_port_takes_no_fifo_and_a_last_body_needs_multiple_steps
 poot-npu	poot-npu::npu_artifact	model-free	a_serialized_artifact_round_trips_and_rejects_corruption
 poot-npu	poot-npu::npu_artifact	model-free	a_stale_cache_entry_for_another_shape_is_refused
 poot-npu	poot-npu::npu_artifact	model-free	a_wiring_that_is_not_a_region_is_a_typed_fault_at_construction
@@ -4580,6 +4600,30 @@ poot-orchestrator	poot-orchestrator	model-free	runpod::tests::pod_endpoint_pendi
 poot-orchestrator	poot-orchestrator	model-free	runpod::tests::post_pod_posts_the_v2_body_to_pods
 poot-orchestrator	poot-orchestrator	model-free	runpod::tests::spend_rate_reads_current_and_limit_from_account_limits
 poot-orchestrator	poot-orchestrator	model-free	runpod::tests::the_gpu_catalog_parses_and_reads_a_false_flag_or_zero_price_as_not_offered
+poot-orchestrator	poot-orchestrator	model-free	shell::tests::parse_ssh_reply_handles_health_uplink_and_session_states
+poot-orchestrator	poot-orchestrator	model-free	shell::tests::ssh_shell_renders_exact_commands_for_every_pod_op
+poot-orchestrator	poot-orchestrator	model-free	sim::checker::tests::end_of_scenario_rejects_duplicate_delete_on_live_and_ghost_pods
+poot-orchestrator	poot-orchestrator	model-free	sim::checker::tests::tick_invariant_7_rejects_live_owned_pod_without_deadline_or_past_max_age
+poot-orchestrator	poot-orchestrator	model-free	sim::checker::tests::tick_invariants_1_and_2_reject_unknown_leased_pod_and_duplicate_create_names
+poot-orchestrator	poot-orchestrator	model-free	sim::clock::tests::sc012_real_sleep_inside_fake_fails_sim_clock_assertion
+poot-orchestrator	poot-orchestrator	model-free	sim::clock::tests::sim_clock_advances_to_min_of_target_and_next_event
+poot-orchestrator	poot-orchestrator	model-free	sim::harness::tests::cmd_dev_sim_cli_entry_never_reads_api_key_or_creates_host_db
+poot-orchestrator	poot-orchestrator	model-free	sim::harness::tests::mock_world_independent_ledger_bills_disk_on_exited_and_deadman_self_deletes
+poot-orchestrator	poot-orchestrator	model-free	sim::harness::tests::sc011_scenario_k_crash_at_every_action_boundary_across_eight_seeds
+poot-orchestrator	poot-orchestrator	model-free	sim::harness::tests::sc011_unleased_running_sweep_after_crash_fails_invariant_6
+poot-orchestrator	poot-orchestrator	model-free	sim::harness::tests::scenario_dsl_parses_and_exercises_every_provider_fault_event
+poot-orchestrator	poot-orchestrator	model-free	sim::harness::tests::scenarios_a_b_e_p_pass_with_invariants_and_under_two_seconds_each
+poot-orchestrator	poot-orchestrator	model-free	sim::mock_v2::tests::mock_v2_cursor_pagination_and_billing_pods_conform_to_openapi
+poot-orchestrator	poot-orchestrator	model-free	sim::mock_v2::tests::sc010_mock_v2_rejects_unknown_create_field_and_flags_incomplete_response
+poot-orchestrator	poot-orchestrator	model-free	sim::mock_v2::tests::simulate_mode_never_reads_runpod_api_key
+poot-orchestrator	poot-orchestrator	model-free	sim::mock_v2::tests::simulate_mode_refuses_non_loopback_base_url
+poot-orchestrator	poot-orchestrator	model-free	sim::openapi::tests::committed_openapi_snapshot_matches_pinned_sha256_and_covers_used_operations
+poot-orchestrator	poot-orchestrator	model-free	sim::openapi::tests::openapi_drift_reports_no_diff_on_identical_and_detects_structural_changes
+poot-orchestrator	poot-orchestrator	model-free	sim::openapi::tests::sc010_create_request_accepts_client_body_and_rejects_unknown_field
+poot-orchestrator	poot-orchestrator	model-free	sim::openapi::tests::sc010_response_missing_required_field_fails_validation
+poot-orchestrator	poot-orchestrator	model-free	sim::shell::tests::background_upload_1800mb_at_3mbps_spans_ticks_and_reused_pod_hits_cache
+poot-orchestrator	poot-orchestrator	model-free	sim::shell::tests::queued_upload_behind_full_slots_times_out_at_deadline
+poot-orchestrator	poot-orchestrator	model-free	sim::world::tests::enforce_zero_balance_stops_volume_pods_and_terminates_ephemeral_pods
 poot-orchestrator	poot-orchestrator	model-free	ssh::tests::kill_process_group_refuses_the_callers_group_and_init
 poot-orchestrator	poot-orchestrator	model-free	ssh::tests::n1_deadline_variant_still_kills_at_short_budget
 poot-orchestrator	poot-orchestrator	model-free	ssh::tests::n1_plain_local_child_outlives_short_budget_without_being_killed
@@ -4788,6 +4832,7 @@ poot-orchestrator	poot-orchestrator	model-free	workflow::tests::one_failed_ssh_p
 poot-orchestrator	poot-orchestrator	model-free	workflow::tests::orphan_reap::a_claim_during_an_orphan_reap_delete_is_refused
 poot-orchestrator	poot-orchestrator	model-free	workflow::tests::orphan_reap::a_refused_orphan_reap_delete_keeps_the_pod_live_and_fenced_for_retry
 poot-orchestrator	poot-orchestrator	model-free	workflow::tests::orphan_reap::an_orphan_claimed_between_the_protection_read_and_its_delete_is_not_reaped
+poot-orchestrator	poot-orchestrator	model-free	workflow::tests::per_exec_kernel_caches_older_than_the_last_exec_are_removed
 poot-orchestrator	poot-orchestrator	model-free	workflow::tests::pod_limits::a_claim_never_shortens_a_pods_limit
 poot-orchestrator	poot-orchestrator	model-free	workflow::tests::pod_limits::a_claim_that_extends_a_pod_below_the_reserve_is_refused
 poot-orchestrator	poot-orchestrator	model-free	workflow::tests::pod_limits::a_claim_that_extends_a_pod_is_refused_under_a_halt
@@ -4893,6 +4938,7 @@ poot-orchestrator	poot-orchestrator	model-free	workflow::tests::warm_window::a_w
 poot-orchestrator	poot-orchestrator	model-free	workflow::tests::warm_window::an_exec_that_keeps_its_pod_warm_ends_it_with_its_window
 poot-orchestrator	poot-orchestrator	model-free	workflow::tests::warm_window::reap_deletes_an_expired_warm_pod_whose_owner_cannot_be_proven_dead
 poot-orchestrator	poot-orchestrator	model-free	workflow::tests::without_a_catalog_price_the_created_pod_decides
+poot-orchestrator	poot-orchestrator::dev_sim_isolation	model-free	dev_sim_binary_ignores_sentinel_api_key_and_creates_no_state_db
 poot-profile	poot-profile	model-free	coverage::tests::coverage_complete_is_the_only_complete_variant
 poot-profile	poot-profile	model-free	replay::tests::an_unseparated_call_leaves_no_mean
 poot-profile	poot-profile	model-free	replay::tests::blocked_time_is_not_host_cost
@@ -5439,6 +5485,7 @@ poot-runtime-common	poot-runtime-common	model-free	private_dir::tests::a_name_th
 poot-runtime-common	poot-runtime-common	model-free	private_dir::tests::a_publish_replaces_a_file_whole_or_not_at_all
 poot-runtime-common	poot-runtime-common	model-free	private_dir::tests::only_a_file_no_other_user_can_have_written_is_opened
 poot-runtime-common	poot-runtime-common	model-free	private_dir::tests::only_a_real_directory_that_no_other_user_can_use_passes
+poot-runtime-common	poot-runtime-common	model-free	private_dir::tests::open_existing_dir_creates_nothing_and_judges_what_is_there
 poot-runtime-common	poot-runtime-common	model-free	ring::tests::a_write_is_cut_into_consecutive_chunks_that_cover_it_exactly
 poot-runtime-common	poot-runtime-common	model-free	ring::tests::slot_size_is_a_power_of_two_between_the_floor_and_one_chunk
 poot-runtime-common	poot-runtime-common	model-free	ring::tests::the_cursor_wraps_after_the_last_slot
@@ -5659,6 +5706,7 @@ poot-serve	poot-serve::bin/poot-serve	model-free	tests::lifecycle::health_report
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::lifecycle::rerank_orders_documents_by_cosine_and_top_n_cuts_the_list
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::lifecycle::typed_engine_errors_are_answered_by_class
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::a_duplicate_key_is_refused_at_every_depth
+poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::a_non_finite_sampling_number_is_refused_naming_its_field
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::a_null_field_is_an_absent_field
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::a_reply_is_byte_identical_streamed_and_not
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::a_stream_reports_usage_only_when_asked

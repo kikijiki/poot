@@ -557,6 +557,7 @@ pub fn region_link<'p>(
                     AieTileProgram {
                         body: first.as_ref(),
                         carried: carried.as_deref(),
+                        last: None,
                     };
                     recipe.tiles().len()
                 ],
@@ -607,16 +608,17 @@ pub(crate) fn region_chunks(program: &Program, region: &Region) -> Option<AieCon
 
 /// The program a tile placed for `dispatch` runs.
 fn tile_program(dispatch: &Dispatch) -> AieTileProgram<'_> {
-    let carried = match dispatch.choice() {
+    let (carried, last) = match dispatch.choice() {
         KernelChoice::Serialized {
             schedule: AieSchedule::Contraction(contraction),
             ..
-        } => contraction.carried.as_ref(),
-        _ => None,
+        } => (contraction.carried.as_ref(), contraction.last.as_ref()),
+        _ => (None, None),
     };
     AieTileProgram {
         body: dispatch.body(),
         carried,
+        last,
     }
 }
 

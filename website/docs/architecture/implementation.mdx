@@ -21,7 +21,7 @@ Which crate owns which layer, and the few constraints that span several pages.
 | Kernel IR, synth | `poot-kernel-ir`, `poot-kernelgen` | Kernel body IR; synthesized bodies |
 | Codegen | `poot-codegen` | Kernel IR to LLVM IR to SPIR-V, PTX, AMDGCN or AIE: the `CompiledKernel` |
 | Runtimes | `poot-{wgpu,rocm,ptx,vulkan}-runtime`, `poot-runtime-common` | Devices, buffers, transfers |
-| Executor | `poot-executor` | `Engine<D: Device>`: the one contract every backend implements |
+| Executor | `poot-executor` | `Engine<D: Device>` and `Coordinator`: the one contract every backend and multi-device placement implements |
 | Devices | `poot-{wgpu,rocm,ptx,vulkan}-device` | Load, bind, capture, replay, read back |
 | NPU | `poot-npu`, `poot-npu-artifacts`, `poot-l0-runtime` | Experimental devices ([NPU Offload](./npu.mdx)) |
 | Models | `poot-models` | `Model`, the registry, family tracers |

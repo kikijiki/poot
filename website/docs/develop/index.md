@@ -29,7 +29,7 @@ This section is for embedding poot as a library and contributing kernels and eng
 | ROCm | AMD GPUs | `--backend rocm` |
 | PTX | NVIDIA GPUs | `--backend ptx` |
 | Vulkan (raw) | Any Vulkan-capable GPU | `--backend vulkan` |
-| NPUs (AMD XDNA2, Intel NPU4) | The NPU of a Ryzen AI or Core Ultra processor; no model is served on one alone, and the Intel NPU can run the earlier prompt pieces of a [width split](../architecture/npu.mdx#width-split) | `--backend xdna` or `vpu`, in a build with that feature |
+| NPUs (AMD XDNA2, Intel NPU4) | The NPU of a Ryzen AI or Core Ultra processor; no model is served on either alone, and `--wide-device` pairs `vpu` or `xdna` with a GPU in a [width split](../architecture/npu.mdx#width-split) | `--backend xdna` or `vpu`, in a build with that feature |
 
 `--backend auto` is the default. [Picking a backend](../serve/choosing-a-backend.md#supported-backends) has the
 tradeoffs and what is verified where; [Backends](../architecture/backends.mdx) has codegen and runtime details.

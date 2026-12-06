@@ -77,6 +77,10 @@ pub(super) fn forward_hf_token<R: Remote + ?Sized>(
             });
         }
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy Remote::ssh_until takes std::time::Instant; pool paths use PodShell"
+    )]
     let made = remote
         .ssh_until(
             "mkdir -p /root/.cache/huggingface",

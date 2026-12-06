@@ -18,6 +18,10 @@ fn is_sqlite_busy(error: &anyhow::Error) -> bool {
 /// Retry transient `SQLITE_BUSY` / `SQLITE_LOCKED` during initial WAL / schema open up to
 /// [`OPEN_BUSY_TIMEOUT`]: SQLite's `PRAGMA journal_mode = WAL` and initial WAL-index recovery bypass the
 /// connection's `busy_timeout` handler when processes create a brand-new database concurrently.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "SQLite WAL open busy-retry runs outside the scheduler loop"
+)]
 fn with_busy_retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
     let start = Instant::now();
     let mut pause = Duration::from_millis(1);
@@ -254,6 +258,16 @@ impl Db {
     /// other version, older or newer, is refused without writing to it. An existing database is never
     /// re-stamped.
     pub(crate) fn open(path: &str) -> Result<Db> {
+        Self::open_with(path, false)
+    }
+
+    /// Open a scratch simulation state database with `PRAGMA synchronous = OFF` so crash-matrix reopen tests
+    /// preserve SQLite WAL process-crash semantics without disk `fsync` stalls on non-tmpfs `/tmp`.
+    pub(crate) fn open_sim(path: &str) -> Result<Db> {
+        Self::open_with(path, true)
+    }
+
+    fn open_with(path: &str, synchronous_off: bool) -> Result<Db> {
         let conn = Connection::open(path)?;
         // The default state DB is machine-wide shared (see logging.rs `state_dir_from`), so several
         // orchestrator processes from different git worktrees write concurrently. WAL lets readers run during
@@ -262,6 +276,9 @@ impl Db {
         // is far more than enough. Set before journal_mode: taking WAL needs an exclusive lock itself, so it
         // is the first statement that can hit SQLITE_BUSY.
         conn.execute_batch("PRAGMA busy_timeout=10000")?;
+        if synchronous_off {
+            conn.execute_batch("PRAGMA synchronous=OFF")?;
+        }
         let refuse = |found: i64| -> anyhow::Error {
             let path = path.to_string();
             if found > SCHEMA_VERSION {

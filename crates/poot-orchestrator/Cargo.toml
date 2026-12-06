@@ -23,8 +23,12 @@ anyhow.workspace = true
 thiserror.workspace = true
 ctrlc.workspace = true
 libc.workspace = true
-# Blocking HTTP server for the read-only `serve` dashboard (the crate is sync, no tokio).
+# Blocking HTTP server for the read-only `serve` dashboard and in-process v2 contract mock (sync, no tokio).
 tiny_http.workspace = true
+# SHA-256 digests for the pinned OpenAPI snapshot and content-addressed pod upload cache.
+ring.workspace = true
+# JSON Schema 2020-12 `pattern` validation against the committed RunPod v2 OpenAPI snapshot.
+regex-automata.workspace = true
 
 # A binary users run: its references are uses (scripts/dead-pub).
 [package.metadata.dead-pub]

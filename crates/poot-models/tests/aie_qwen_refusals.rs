@@ -15,7 +15,8 @@ use poot_graph_ir::op::SampleRule;
 use poot_graph_ir::{Atom, Graph, OpKind};
 use poot_graph_plan::test_support::{EveryRefusal, every_refusal};
 use poot_graph_plan::{
-    Capability, CompileLimits, CompileOptions, NpuTarget, Refusal, Target, compile,
+    Capability, CompileError, CompileLimits, CompileOptions, NpuTarget, PlanError, Refusal, Target,
+    compile,
 };
 use poot_kernelgen::KernelGenError;
 use poot_models::model::{KvDtype, StepShape, StepSpec};
@@ -56,11 +57,11 @@ fn caps() -> AieCaps {
     }
 }
 
-/// Qwen2.5-0.5B's step graph over BF16 weights with one layer, the greedy pick appended.
-fn step_graph(kv: KvDtype) -> Graph {
+/// Qwen2.5-0.5B's step graph over BF16 weights with `layers` decoder layers, the greedy pick appended.
+fn step_graph_layers(layers: usize, kv: KvDtype) -> Graph {
     let dense = Dense::new(Family::Qwen2)
         .vocab(151_936)
-        .dims(896, 4864, 1)
+        .dims(896, 4864, layers)
         .heads(14, 2)
         .head_dim(64)
         .max_positions(32_768);
@@ -94,9 +95,14 @@ fn step_graph(kv: KvDtype) -> Graph {
     builder.finish(outputs).unwrap()
 }
 
-fn refusals(kv: KvDtype) -> EveryRefusal {
+/// Qwen2.5-0.5B's step graph over BF16 weights with one layer, the greedy pick appended.
+fn step_graph(kv: KvDtype) -> Graph {
+    step_graph_layers(1, kv)
+}
+
+fn refusals_for(layers: usize, kv: KvDtype) -> EveryRefusal {
     every_refusal(
-        &step_graph(kv),
+        &step_graph_layers(layers, kv),
         &Target::Npu(NpuTarget::Aie {
             target: AieTargetId::Xdna2,
             caps: caps(),
@@ -107,6 +113,10 @@ fn refusals(kv: KvDtype) -> EveryRefusal {
         },
     )
     .expect("every equation is planned or refused")
+}
+
+fn refusals(kv: KvDtype) -> EveryRefusal {
+    refusals_for(1, kv)
 }
 
 /// One refused equation as a line: its op, its operands (a literal by value) and result, and what is missing.
@@ -252,6 +262,132 @@ fn the_traced_qwen2_step_compiles_for_xdna2() {
         assert!(
             !program.regions().is_empty(),
             "KV {kv:?}: compiled program has regions"
+        );
+    }
+}
+
+/// POOT-1727: Qwen2.5-0.5B at its real 24 layers (BF16 weights, 64-token step against a 256-position cache,
+/// greedy pick appended, both F32 and BF16 KV caches) has zero planning refusals, zero packaging refusals,
+/// and compiles end-to-end through [`compile`] on `Target::Aie` (covering the whole-program checks that
+/// [`every_refusal`] skips).
+///
+/// Mutation: in `plan_aie_eqn` refuse `OpKind::SampleToken` or `OpKind::DynamicUpdateSlice`, or in
+/// `compile_in_homes` skip `StepWidths` admission; the refusal table or the step-width refusal row goes red.
+#[test]
+fn the_real_24_layer_qwen2_step_has_zero_refusals_and_compiles_for_xdna2() {
+    let target = Target::Npu(NpuTarget::Aie {
+        target: AieTargetId::Xdna2,
+        caps: caps(),
+    });
+    let options = CompileOptions {
+        npu: Some(poot_npu::npu_lowering()),
+        ..CompileOptions::new(CompileLimits::STANDARD)
+    };
+    let cases = [
+        (KvDtype::F32, 1627, PLANNING_F32_KV, PACKAGING_F32_KV),
+        (KvDtype::Bf16, 1675, PLANNING_BF16_KV, PACKAGING_BF16_KV),
+    ];
+    for (kv, expected_eqns, planning, packaging) in cases {
+        let refused = refusals_for(24, kv);
+        let got_planning = table(&refused.graph, &refused.planning);
+        let got_packaging = table(&refused.graph, &refused.packaging);
+        println!(
+            "24-layer KV {kv:?}: {} equations",
+            refused.graph.eqns().len()
+        );
+        print("24-layer planning", &got_planning);
+        print("24-layer packaging", &got_packaging);
+        assert_eq!(
+            refused.graph.eqns().len(),
+            expected_eqns,
+            "24-layer KV {kv:?}: equation count changed"
+        );
+        assert_eq!(
+            got_planning,
+            pinned(&[PLANNING_SHARED, planning]),
+            "24-layer KV {kv:?}: planner refusals differ"
+        );
+        assert_eq!(
+            got_packaging,
+            pinned(&[PACKAGING_SHARED, packaging]),
+            "24-layer KV {kv:?}: packaging refusals differ"
+        );
+
+        let program = compile(&step_graph_layers(24, kv), &target, &options).unwrap_or_else(|e| {
+            panic!("24-layer KV {kv:?}: whole step graph failed to compile for XDNA2: {e}")
+        });
+        let regions = program.regions();
+        assert!(
+            !regions.is_empty(),
+            "24-layer KV {kv:?}: compiled program has regions"
+        );
+        let updates = program
+            .graph()
+            .eqns()
+            .iter()
+            .filter(|eqn| matches!(eqn.op, OpKind::DynamicUpdateSlice { .. }))
+            .count();
+        assert_eq!(
+            updates,
+            2 * 24,
+            "24-layer KV {kv:?}: every layer writes its K and V cache rows"
+        );
+
+        // Count distinct hardware contexts (`AieRegionLoader::compile` keys each region by `recipe.canonical()`
+        // plus each tile's `body` and optional `carried` body; `KernelTable::region_kernel` deduplicates by that
+        // identity and calls `XdnaDevice::load_kernel` once per unique identity).
+        let mut distinct = BTreeMap::<(String, Vec<String>), usize>::new();
+        for (ri, region) in regions.iter().enumerate() {
+            let (recipe, programs) = poot_npu::region_link(&program, region).unwrap_or_else(|e| {
+                panic!("24-layer KV {kv:?}: region {ri} link recipe failed: {e}")
+            });
+            let bodies: Vec<String> = programs
+                .iter()
+                .flat_map(|p| std::iter::once(p.body).chain(p.carried))
+                .map(|b| format!("{b:?}"))
+                .collect();
+            *distinct.entry((recipe.canonical(), bodies)).or_default() += 1;
+        }
+        println!(
+            "24-layer KV {kv:?}: total regions = {}, distinct hardware contexts = {}",
+            regions.len(),
+            distinct.len(),
+        );
+        assert!(!distinct.is_empty());
+    }
+}
+
+/// POOT-1727: an XDNA2 target configured for a set of step widths compiles a model step only at those widths;
+/// any other width (and `StepWidths::NONE`) is refused with `PlanError::StepWidth` before lowering any equation.
+///
+/// Mutation: in `compile_in_homes` (poot-graph-plan) skip the `target.step_widths()` check; the 128/256 and
+/// empty targets compile the 64-token step and this row goes red.
+#[test]
+fn an_xdna2_step_of_an_unconfigured_width_is_a_typed_refusal() {
+    let options = CompileOptions {
+        npu: Some(poot_npu::npu_lowering()),
+        ..CompileOptions::new(CompileLimits::STANDARD)
+    };
+    let graph = step_graph_layers(24, KvDtype::Bf16);
+    for widths in [&[128, 256][..], &[][..]] {
+        let configured = StepWidths::new(widths.iter().copied()).unwrap();
+        let target = Target::Npu(NpuTarget::Aie {
+            target: AieTargetId::Xdna2,
+            caps: AieCaps {
+                step_widths: configured,
+                ..caps()
+            },
+        });
+        let error = compile(&graph, &target, &options)
+            .err()
+            .unwrap_or_else(|| panic!("{widths:?}: the 64-token step compiled"));
+        assert!(
+            matches!(
+                error,
+                CompileError::Plan(ref plan)
+                    if matches!(**plan, PlanError::StepWidth { width: TOKENS, configured: got } if got == configured)
+            ),
+            "{widths:?}: expected PlanError::StepWidth {{ width: {TOKENS}, configured: {configured:?} }}, got {error:?}"
         );
     }
 }

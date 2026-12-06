@@ -146,6 +146,10 @@ pub(super) fn sweep(
         }
         // Poll the logfile for progress and completion (skipped if the sweep already succeeded).
         if !succeeded {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "legacy per-run sweep poll loop; replaced in ADR-0121 stage 3"
+            )]
             let deadline =
                 Instant::now() + Duration::from_secs(a.sweep_timeout_s.saturating_mul(remaining));
             let mut offset = 0usize;
@@ -161,6 +165,10 @@ pub(super) fn sweep(
             let mut strikes = 0u32;
             let mut unreachable_since: Option<Instant> = None;
             let mut mirroring = gather::Mirroring::default();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "legacy per-run sweep poll loop; replaced in ADR-0121 stage 3"
+            )]
             loop {
                 if Instant::now() >= deadline {
                     gather_quietly(ep, &dirs)?;

@@ -38,7 +38,7 @@ use poot_npu_artifacts::{AieContractionChunks, AieInvocation, AieLinkedArtifact}
 use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters};
 use poot_target::ArgAccess;
 use poot_target::aie::RegionLimits;
-use poot_target::{AieCaps, AieElement, AieTargetId, BufferStorage, Queried, TargetId};
+use poot_target::{AieCaps, AieElement, AieTargetId, BufferStorage, Queried, StepWidths, TargetId};
 
 use crate::aie_compile::CORE_STACK_BYTES;
 use crate::region_loader::AieRegionLoader;
@@ -60,12 +60,17 @@ pub struct XdnaConfig {
     /// driver ends a command on its own after about 2 s, so a longer time here does not let a run go on
     /// longer. A shorter one lowers the work the device's plans may put in one run.
     pub run_timeout: Duration,
+    /// The step widths the operator configured this device for: the device prepares a model step of one of these
+    /// widths and refuses any other before any lowering or linking. A set is the operator's, never a constant of
+    /// the crate.
+    pub step_widths: StepWidths,
 }
 
 impl Default for XdnaConfig {
     fn default() -> Self {
         Self {
             run_timeout: Duration::from_secs(5),
+            step_widths: StepWidths::NONE,
         }
     }
 }
@@ -435,7 +440,7 @@ impl XdnaDevice {
             instruction_bytes: Queried::Known(INSTRUCTION_BYTES),
             memory_budget_bytes: locked_memory_limit().map_or(Queried::Unknown, Queried::Known),
             region: region_limits(config.run_timeout),
-            step_widths: poot_target::StepWidths::NONE,
+            step_widths: config.step_widths,
             matrix_units: AieTargetId::Xdna2.matrix_units(),
         };
         Ok(Self {

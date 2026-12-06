@@ -46,7 +46,7 @@ One path serves every model and backend.
 
 - **Backends.** Tracing, optimization, planning, kernel import, codegen and capture/replay work on wgpu, raw Vulkan, ROCm and PTX, for any family the registry holds.
 - **Compile.** `compile` owns the pass sequence and returns a `Program` with plans, storage, slots and numerics. Runtime `DeviceCaps` and typed planner refusals are implemented.
-- **Executor.** `Engine<D>` runs over a per-backend `Device`; the first step on an entry records, later steps replay.
+- **Executor.** `Engine<D>` runs over a per-backend `Device`, and `Coordinator` runs the same `Executor` contract across multi-device groups and heterogeneous width splits; the first step on an entry records, later steps replay.
 - **Serving.** `poot-serve` serves every registered model through the driver on one engine thread. See [Serving design](./serving-design.mdx).
 - **Weights.** Packed projections keep their stored representation through loading. Dense BF16/F16 weights stay as stored words with no host f32 copy, and packed MoE experts are read in place, so no expert table is materialized.
 

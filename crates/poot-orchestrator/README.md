@@ -567,6 +567,41 @@ ever gains fields (`scripts/status-board` reads it).
   `npm run build && CHROMIUM=<chromium> npm run screens -- <dir>` renders every view against the fixture API
   (`ui/src/fixtures.ts`, the same data the component tests use) with headless Chromium.
 
+## Simulated world and OpenAPI contract checks (`dev`)
+
+`src/sim/` ships in the binary and provides an isolated, virtual-time test world validated against a committed snapshot
+of RunPod's public REST v2 OpenAPI 3.1 document (`tests/fixtures/runpod-v2-openapi.json`, fetched 2026-12-06,
+sha256 `ee63b7d169e48cfdd7bc7caf28c0c595c07bea8e9507c73cea67cbee6aa8f180`).
+
+- **In-process OpenAPI validation (`src/sim/openapi.rs`, `src/sim/mock_v2.rs`).** The loopback mock v2 service
+  (`tiny_http` on `127.0.0.1:0`) serves the eight v2 operations the client uses (`POST /v2/pods`, `GET /v2/pods` with
+  cursor pagination, `GET /v2/pods/{id}`, `DELETE /v2/pods/{id}`, `GET /v2/catalog/gpus`, `GET /v2/billing/balance`,
+  `GET /v2/account/limits`, `GET /v2/billing/pods`). Every request received and every response emitted is validated
+  against the committed OpenAPI snapshot (JSON Schema 2020-12, including `unevaluatedProperties: false`, required
+  fields, and RFC 9457 problem documents). `SimWorld` maintains an independent billing model and ledger (compute while
+  running, container disk while existing including `EXITED`) and enforces pod-side dead-man deadlines.
+- **Simulate-mode isolation (`SimEnv`).** `SimEnv` has no API key field, never reads `RUNPOD_API_KEY`, never opens the
+  host state database, and refuses any non-loopback base URL (`RunPod::with_sim_base`).
+- **Virtual time and typed pod transport (`src/clock.rs`, `src/shell.rs`, `src/sim/clock.rs`, `src/sim/shell.rs`).**
+  `Clock` exposes `now() -> Timestamp`, `monotonic() -> Tick`, `sleep_until(Tick)`, and `Deadline`. `SimClock` advances
+  virtual time to `min(target, next_world_event)`, fails if a single `sleep_until` consumes 50 ms or more of real wall
+  time, and prints its deterministic RNG seed on failure. `clippy.toml` bans direct `std::thread::sleep`,
+  `std::time::Instant::now`, and `std::time::SystemTime::now` in pool, scheduler, shell, and simulator code.
+  `PodShell` (`SshShell` in production, `SimShell` in simulation) executes typed `PodOp` commands while charging virtual
+  time, and `BackgroundOpRunner` drives multi-tick `Upload` and `FetchSet` transfers without blocking ticks past 60 s.
+- **Scenarios, per-tick invariants, and crash boundaries (`scenarios/`, `src/sim/scenario.rs`, `src/sim/checker.rs`,
+  `src/sim/harness.rs`).** TOML scenarios under `scenarios/` cover capacity droughts (`a`), unpublished SSH endpoints
+  (`b`), 35-minute image pulls (`e`), ghost pods (`p`), and orchestrator restarts mid-plan (`k`). Every tick checks
+  invariants 1-8 plus end-of-scenario leak and independent-ledger assertions. Crash runs drop all in-memory state at
+  each action boundary, reopen the on-disk SQLite DB against the same mock world, and recover across 8 seeds
+  (`POOT_SIM_SEEDS` overrides the count).
+- **Developer CLI commands:**
+  - `poot-orchestrator dev openapi-drift [--url <URL> | --file <PATH>]`: read-only check (no API key) that fetches
+    RunPod's live v2 OpenAPI document and reports structural drift on the eight used operations and their reachable
+    schemas. Never runs inside `just test`.
+  - `poot-orchestrator dev sim <SCENARIO_TOML> [--seed N] [--crash-matrix]`: runs a scenario TOML locally against the
+    in-process mock inside `SimEnv` (never reads `RUNPOD_API_KEY` or touches host `state.db`).
+
 ## Design notes
 
 - Runpod is reached via its REST v2 API (`https://api.runpod.io/v2`, Bearer auth; v1 was retired on 2026-11-15):

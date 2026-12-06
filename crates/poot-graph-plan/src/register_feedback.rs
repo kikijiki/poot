@@ -183,11 +183,12 @@ impl<O: ProbeLowering> VerdictCache<O> {
 
     /// The name of the directory of this cache's compiler's verdicts.
     fn compiler_name(&self) -> String {
-        blake3::hash(format!("{:?}", self.inner.compiler()).as_bytes()).to_hex()[..16].to_owned()
+        poot_codegen::verdict_compiler_dir(self.inner.compiler())
     }
 }
 
-/// The verdict in the file `name` of `dir`, if there is one to read there.
+/// The verdict in the file `name` of `dir`, if there is one to read there; a verified read refreshes the
+/// entry's modification time ([`poot_codegen::record_entry_use`]).
 fn read_verdict(dir: &PrivateDir, name: &str) -> Option<RegisterVerdict> {
     let Ok(PrivateFile::Open(mut file)) = dir.open_file(name) else {
         return None;
@@ -196,10 +197,13 @@ fn read_verdict(dir: &PrivateDir, name: &str) -> Option<RegisterVerdict> {
     file.read_to_string(&mut text).ok()?;
     let mut fields = text.split_whitespace().map(str::parse::<u32>);
     match (fields.next(), fields.next()) {
-        (Some(Ok(registers)), Some(Ok(local_bytes))) => Some(RegisterVerdict {
-            registers,
-            local_bytes,
-        }),
+        (Some(Ok(registers)), Some(Ok(local_bytes))) => {
+            let _ = poot_codegen::record_entry_use(&file);
+            Some(RegisterVerdict {
+                registers,
+                local_bytes,
+            })
+        }
         _ => None,
     }
 }
@@ -214,7 +218,7 @@ impl<O: ProbeLowering> CompiledRegisters for VerdictCache<O> {
         if let Some(&verdict) = self.memory.lock().expect("the verdict map").get(&digest) {
             return Ok(verdict);
         }
-        let name = blake3::hash(self.inner.lowering(probe)?.as_bytes()).to_hex();
+        let name = poot_codegen::verdict_entry_name(&self.inner.lowering(probe)?);
         // A directory that cannot be had, read or written is a slower planner, not a wrong one.
         let kept = self.dir.open_dir(&self.compiler_name()).ok();
         let verdict = match kept.as_ref().and_then(|dir| read_verdict(dir, &name)) {
@@ -494,5 +498,73 @@ mod tests {
         });
         assert!(!failing.holds(&probe("a")));
         assert_eq!(spilled, clean, "the same compiler");
+    }
+
+    #[test]
+    fn a_verdict_read_from_disk_refreshes_its_last_use_time() {
+        use std::time::{Duration, SystemTime};
+        let dir =
+            std::env::temp_dir().join(format!("poot-verdict-refresh-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = SystemTime::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+
+        let first = VerdictCache::new(counting(0), held(&dir));
+        assert!(!first.compile(&probe("a")).unwrap().spills());
+        let compiler = dir.join(first.compiler_name());
+        let [file]: [std::path::PathBuf; 1] = std::fs::read_dir(&compiler)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let set_mtime = |t: SystemTime| {
+            std::fs::File::open(&file)
+                .and_then(|f| f.set_modified(t))
+                .unwrap();
+        };
+        let mtime = || std::fs::metadata(&file).unwrap().modified().unwrap();
+
+        let aged = now - 6 * day;
+        set_mtime(aged);
+        let second = VerdictCache::new(counting(16), held(&dir));
+        assert!(!second.compile(&probe("a")).unwrap().spills());
+        assert!(
+            mtime() > aged,
+            "reading an aging verdict from disk must refresh its mtime"
+        );
+
+        let recent = now - Duration::from_secs(10 * 60);
+        set_mtime(recent);
+        let third = VerdictCache::new(counting(16), held(&dir));
+        assert!(!third.compile(&probe("a")).unwrap().spills());
+        assert_eq!(
+            mtime(),
+            recent,
+            "a verdict hit within the refresh interval must not rewrite mtime"
+        );
+
+        std::fs::write(&file, "not a verdict\n").unwrap();
+        set_mtime(aged);
+        let failing = VerdictCache::new(
+            FakeCompiledRegisters {
+                compiler: CUDA,
+                verdict: Box::new(|probe| {
+                    Err(FeedbackError::Compile {
+                        name: probe.body.name.clone(),
+                        reason: "refused".into(),
+                    })
+                }),
+                compiles: Default::default(),
+            },
+            held(&dir),
+        );
+        assert!(failing.compile(&probe("a")).is_err());
+        assert_eq!(
+            mtime(),
+            aged,
+            "a corrupt verdict miss must not refresh mtime"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

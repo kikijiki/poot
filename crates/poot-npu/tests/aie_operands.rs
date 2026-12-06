@@ -407,6 +407,116 @@ fn a_cast_of_bf16_to_f32_is_exact_on_the_npu() {
     }
 }
 
+/// A cast to F32 of the BF16 activation slot `x` of `shape`, replayed over one step per word list of `steps`.
+fn cast_of_bf16_slot(name: &'static str, shape: &[usize], steps: Vec<Vec<u16>>) -> Fixture {
+    let b = Builder::for_tests();
+    let x = b
+        .slot_named(
+            Slot::Activation,
+            "x",
+            TensorType::new(shape.to_vec(), DType::BF16),
+        )
+        .unwrap();
+    let out = b.cast(x, DType::F32).unwrap();
+    Fixture {
+        name,
+        graph: b.finish(out).unwrap(),
+        store: store(&[]),
+        steps: steps
+            .into_iter()
+            .map(|words| {
+                vec![StepFixture {
+                    key: slot_key("x"),
+                    tensor: HostTensor::bf16(shape.to_vec(), words),
+                }]
+            })
+            .collect(),
+    }
+}
+
+/// POOT-1731: a BF16 activation slot binds and replays through `Cast BF16 -> F32` on the XDNA2 NPU, matching the
+/// CPU oracle bit for bit across all 65536 BF16 bit patterns (except NaNs) in 32 steps of one loaded entry and
+/// over multi-rank step shapes. A wrong-dtype view bound to the same slot is still refused with `BindError::Lane`.
+///
+/// Mutation: drop the `DType::BF16` arm of `lanes::lane_holds_host`; binding `activation.x` fails at step 0.
+#[test]
+fn a_bf16_activation_slot_casts_to_f32_exactly_on_the_npu() {
+    use poot_executor::{BindError, ExecError, Executor, NoSync, StepInputs};
+    use poot_graph_plan::multi_device::topology::DeviceId;
+    use poot_graph_plan::staged::StagedProgram;
+    use poot_weights::WeightMap;
+    use std::sync::Arc;
+
+    const LANES: usize = 2048;
+    let Some(mut npu) = npu() else { return };
+    let chunks: Vec<Vec<u16>> = (0..65536 / LANES)
+        .map(|chunk| (0..LANES).map(|i| (chunk * LANES + i) as u16).collect())
+        .collect();
+    let patterns = cast_of_bf16_slot("bf16 slot patterns [2048]", &[LANES], chunks);
+    assert_exact(&mut npu, &patterns);
+
+    let mut s = Stream(0xD1B5_4A32_D192_ED03);
+    for (name, shape) in [
+        ("bf16 activation [1, 2, 896]", &[1usize, 2, 896][..]),
+        ("bf16 activation [1, 2, 16, 64]", &[1usize, 2, 16, 64][..]),
+    ] {
+        let len: usize = shape.iter().product();
+        let steps = (0..2)
+            .map(|_| {
+                s.heavy_tailed(len)
+                    .into_iter()
+                    .map(poot_tensor::float::f32_to_bf16)
+                    .collect()
+            })
+            .collect();
+        assert_exact(&mut npu, &cast_of_bf16_slot(name, shape, steps));
+    }
+
+    let target = npu.engine.device().target();
+    let program = compile(
+        &patterns.graph,
+        &target,
+        &CompileOptions {
+            npu: Some(poot_npu::npu_lowering()),
+            ..CompileOptions::new(CompileLimits::STANDARD)
+        },
+    )
+    .unwrap();
+    let staged = StagedProgram::single(program, DeviceId(0));
+    let empty_store = Arc::new(store(&[]));
+    let empty_map = Arc::new(WeightMap::builder(&empty_store).build());
+    let exe = npu
+        .engine
+        .load_weights(empty_store, empty_map, None)
+        .unwrap();
+    let entry = npu.engine.add_entry(exe, &staged).unwrap();
+    let wrong_f32 = HostTensor::f32(vec![LANES], vec![0.0f32; LANES]);
+    let shape = [LANES];
+    let mut wrong = StepInputs::new();
+    wrong.push(slot_key("x"), &shape, wrong_f32.view());
+    let err = npu
+        .engine
+        .step(exe, entry, &wrong, &mut NoSync)
+        .err()
+        .expect("F32 view for BF16 slot must fail");
+    assert!(
+        matches!(
+            &err,
+            ExecError::Bind(b)
+                if matches!(
+                    **b,
+                    BindError::Lane {
+                        expected: DType::BF16,
+                        got: DType::F32,
+                        ..
+                    }
+                )
+        ),
+        "{err}"
+    );
+    npu.engine.unload(exe).unwrap();
+}
+
 /// A cast to F32 of the I32 activation slot `x` of `shape`, declared in the integers F32 holds (the range a
 /// compile requires of an `I32` it converts), replayed over one step per word list of `steps`.
 fn cast_of_slot(name: &'static str, shape: &[usize], steps: Vec<Vec<i32>>) -> Fixture {

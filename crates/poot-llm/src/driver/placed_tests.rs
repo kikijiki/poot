@@ -642,8 +642,8 @@ type Buf = Rc<Alloc>;
 enum Recorded {
     Dispatch {
         body: Body,
-        /// Each bound buffer and its logical element count, in parameter order, output last.
-        args: Vec<(Buf, usize)>,
+        /// Each bound buffer, its byte offset, and its logical element count, in parameter order, output last.
+        args: Vec<(Buf, usize, usize)>,
         workgroups: [u32; 3],
     },
     /// A copy of all of the destination from the source, from the byte offset.
@@ -735,18 +735,27 @@ fn fault(reason: impl std::fmt::Display) -> InterpFault {
     InterpFault(reason.to_string())
 }
 
-/// Run one dispatch over its buffers' bytes ([`run_over_bytes`]).
-fn execute(body: &Body, args: &[(Buf, usize)], workgroups: [u32; 3]) -> Result<(), InterpFault> {
+/// Run one dispatch over its buffers' bytes ([`run_over_bytes`]), honouring each argument's byte offset.
+fn execute(
+    body: &Body,
+    args: &[(Buf, usize, usize)],
+    workgroups: [u32; 3],
+) -> Result<(), InterpFault> {
     let bound: Vec<BoundBytes> = args
         .iter()
-        .map(|(buf, elems)| BoundBytes {
-            bytes: buf.data().clone(),
+        .map(|(buf, offset, elems)| BoundBytes {
+            bytes: buf.data()[*offset..].to_vec(),
             elems: *elems,
         })
         .collect();
     let written = run_over_bytes(body, workgroups, &bound).map_err(fault)?;
-    for ((buf, _), bytes) in args.iter().zip(written) {
-        buf.data()[..bytes.len()].copy_from_slice(&bytes);
+    for ((param, (buf, offset, _)), bytes) in body.params().zip(args).zip(written) {
+        if matches!(
+            body.local_ty(param),
+            poot_kernel_ir::Ty::Ref { mutable: true, .. }
+        ) {
+            buf.data()[*offset..*offset + bytes.len()].copy_from_slice(&bytes);
+        }
     }
     Ok(())
 }
@@ -914,8 +923,8 @@ impl<const SIDE: u8> Device for Interp<SIDE> {
         let args = d
             .inputs
             .iter()
-            .map(|arg| (Rc::clone(arg.buffer), arg.elems))
-            .chain([(Rc::clone(d.output.buffer), d.output.elems)])
+            .chain([&d.output])
+            .map(|arg| (Rc::clone(arg.buffer), arg.offset as usize, arg.elems))
             .collect();
         let poot_executor::LaunchKind::Grid { threads, workgroup } = d.launch else {
             panic!("the interpreter device runs thread grids only");
@@ -2117,9 +2126,8 @@ fn whole(handle: &Arc<ModelHandle>) -> Driver {
     whole_in(handle).0
 }
 
-/// The one-device driver fed the pieces `split` plans, so it steps the shapes the split steps. The fixture's
-/// pick moves with the width of the step it is picked in (its KV does not), so a split's tokens are held to
-/// these.
+/// The one-device driver fed the pieces `split` plans, for the step-by-step rows that compare each `step`
+/// call's consumed count and output against a single device stepping the same piece sizes.
 fn whole_in_pieces_of(handle: &Arc<ModelHandle>, split: &Driver) -> (Driver, Rc<World>) {
     let (mut driver, world) = whole_in(handle);
     driver.settings.chunks = split.settings.chunks.clone();
@@ -2171,7 +2179,7 @@ fn split_driver(
 /// wide device never picks. The 40-token prompt over the options' chunk of four is nine pieces of four and one
 /// of two on the wide device, then two one-token pieces on the narrow one, the second picking the first token,
 /// and seven decode steps; each device also replays the one handoff that brought the prompt's row across. The
-/// tokens equal the one device's over the same pieces.
+/// tokens equal the one device's.
 ///
 /// Mutations, each red: make `Placed::partition` ignore the shape (always the narrow device); offer the wide
 /// device the whole prompt (`ChunkPolicy::plan` ignores `ends_prompt`): it runs ten pieces of four and picks
@@ -2181,7 +2189,7 @@ fn a_width_split_runs_the_prompts_end_and_every_decode_step_on_the_narrow_device
     let handle = by_token_handle();
     let prompt = long_prompt(40);
     let (driver, world) = split_driver(&handle, false).expect("the split opens");
-    let (reference, reference_world) = whole_in_pieces_of(&handle, &driver);
+    let (reference, reference_world) = whole_in(&handle);
     let mut reference = reference.serve(AdmittedKvLayout::Contiguous);
     let want = run(&mut reference, prompt.clone(), 8).tokens;
     assert_eq!(want.len(), 8);
@@ -2219,9 +2227,7 @@ fn a_staged_split_hands_the_prompts_row_to_the_narrow_device_once() {
     let handle = by_token_handle();
     let prompt = long_prompt(40);
     let (driver, world) = split_driver(&handle, false).expect("the split opens");
-    let mut reference = whole_in_pieces_of(&handle, &driver)
-        .0
-        .serve(AdmittedKvLayout::Contiguous);
+    let mut reference = whole(&handle).serve(AdmittedKvLayout::Contiguous);
     let want = run(&mut reference, prompt.clone(), 8).tokens;
 
     let mut driver = driver.serve(AdmittedKvLayout::Contiguous);
@@ -2278,6 +2284,89 @@ fn a_turn_after_decoding_on_the_narrow_device_hands_the_row_back_first() {
     assert_eq!(driver.handoff_stats().runs, 3);
 }
 
+/// POOT-1687: `open` followed by `resume` before any prefill prefills every position of the prompt and
+/// produces the same K/V state and decoded tokens as a fresh `open` + prefill on the attention model.
+/// Mutation: `let resident = state.done.max(state.tokens.len() - 1)` in `Driver::resume`; `resume`
+/// treats `len - 1` positions as resident, skips positions `0..4`, and leaves their K/V zeroed.
+#[test]
+fn resuming_before_any_prefill_prefills_every_position_and_matches_a_fresh_run() {
+    let handle = by_token_handle();
+    let prompt = [3u32, 1, 4, 1, 5];
+    let run_seq = |resumed_before_prefill: bool| -> (usize, usize, Vec<u32>, Vec<Vec<u8>>) {
+        let (driver, world) = single(&handle);
+        let mut driver = driver
+            .prepare(&ServingShapes::turn(
+                AdmittedKvLayout::Contiguous,
+                &[EntrySuffix::GREEDY],
+            ))
+            .expect("the turn shapes prepare");
+        let Admission::Opened { seq, reused } = driver
+            .open(SeqRequest::new(&prompt, 4, AdapterRef::Base))
+            .expect("the contiguous slot opens")
+        else {
+            panic!("the contiguous slot is free");
+        };
+        assert_eq!(reused, 0);
+        let kept = if resumed_before_prefill {
+            driver.resume(seq, &prompt, 4).expect("resume succeeds")
+        } else {
+            0
+        };
+        let mut sampler = Sampler::greedy();
+        let mut consumed = 0;
+        let first = loop {
+            let mut rows = [StepRow {
+                seq,
+                work: RowWork::Prefill { upto: prompt.len() },
+                sampler: &mut sampler,
+            }];
+            let out = driver.step(&mut rows).expect("prefill step").remove(0);
+            consumed += out.consumed;
+            if !out.tokens.is_empty() {
+                break out.tokens[0];
+            }
+        };
+        driver.commit(seq, 1, &mut sampler).expect("commit first");
+        let mut generated = vec![first];
+        for _ in 0..3 {
+            let mut rows = [StepRow {
+                seq,
+                work: RowWork::Decode { ahead: &[] },
+                sampler: &mut sampler,
+            }];
+            let out = driver.step(&mut rows).expect("decode step").remove(0);
+            driver.commit(seq, 1, &mut sampler).expect("commit decode");
+            generated.push(out.tokens[0]);
+        }
+        let kv_bytes: Vec<Vec<u8>> = world
+            .states
+            .borrow()
+            .iter()
+            .filter_map(|(_, weak)| {
+                weak.upgrade()
+                    .map(|alloc| alloc.memory.bytes.lock().unwrap().clone())
+            })
+            .collect();
+        (kept, consumed, generated, kv_bytes)
+    };
+
+    let (fresh_kept, fresh_consumed, fresh_tokens, fresh_kv) = run_seq(false);
+    let (resumed_kept, resumed_consumed, resumed_tokens, resumed_kv) = run_seq(true);
+    assert_eq!(fresh_kept, 0);
+    assert_eq!(fresh_consumed, prompt.len());
+    assert_eq!(resumed_kept, 0, "resume before prefill keeps 0 positions");
+    assert_eq!(
+        resumed_consumed,
+        prompt.len(),
+        "every prompt position is prefilled"
+    );
+    assert_eq!(
+        resumed_tokens, fresh_tokens,
+        "decoded tokens match a fresh prefill"
+    );
+    assert_eq!(resumed_kv, fresh_kv, "resident K/V matches a fresh prefill");
+}
+
 /// SC-003: with a shared exchange there is one home per state, so no handoff entry is prepared or run, and the
 /// tokens equal the one device's. Mutation: treat a shared home as two homes (`Homes::tracks` answers true);
 /// the handoff of a home no device has twice refuses to compile and the row goes red.
@@ -2286,9 +2375,7 @@ fn a_shared_split_prepares_and_runs_no_handoff() {
     let handle = by_token_handle();
     let prompt = long_prompt(40);
     let (driver, world) = split_driver(&handle, true).expect("the split opens");
-    let mut reference = whole_in_pieces_of(&handle, &driver)
-        .0
-        .serve(AdmittedKvLayout::Contiguous);
+    let mut reference = whole(&handle).serve(AdmittedKvLayout::Contiguous);
     let want = run(&mut reference, prompt.clone(), 8).tokens;
 
     let mut driver = driver.serve(AdmittedKvLayout::Contiguous);
@@ -2917,9 +3004,9 @@ fn declaring_widths(mut driver: Driver, from: usize, widths: &[usize]) -> Driver
 /// prompt's last token padded; a contiguous cache writes a step's window from the row's first position, so
 /// that tail runs there as the narrow device's own pieces, the pieces the chunk planner already emits for a
 /// model whose state cannot pad. The prompt ends on the narrow device either way (POOT-1711), which then holds
-/// every position, and the wide device holds those it wrote; both are compared byte for byte (the fixture's
-/// picks move with a step's width, so tokens would flip by numerics alone). Every prompt length is run on both
-/// layouts before the row judges, so a failure names each case that differs.
+/// every position, and the wide device holds those it wrote; both are compared byte for byte so a misplaced
+/// cache write is caught directly whether or not it flips the greedy pick, along with the generated tokens.
+/// Every prompt length is run on both layouts before the row judges, so a failure names each case that differs.
 ///
 /// Mutation: let a contiguous layout pad (`ChunkPolicy::for_layout` keeps `layout_pads`); the tail's real
 /// K and V land late and the contiguous cases with a tail go red, while the paged cases stay green.
@@ -2936,11 +3023,16 @@ fn a_tail_leaves_the_cache_a_one_device_run_leaves_on_each_layout() {
             let prompt = long_prompt(len);
             let (reference, reference_world) = whole_in(&handle);
             let mut reference = reference.serve(layout);
-            run(&mut reference, prompt.clone(), 1);
+            let want_tokens = run(&mut reference, prompt.clone(), 1).tokens;
 
             let (driver, world) = split_driver(&handle, false).expect("the split opens");
             let mut driver = declaring_widths(driver, 2, &[4]).serve(layout);
-            run(&mut driver, prompt, 1);
+            let got_tokens = run(&mut driver, prompt, 1).tokens;
+            if got_tokens != want_tokens {
+                wrong.push(format!(
+                    "{name}, {len} tokens: picked {got_tokens:?}, want {want_tokens:?}"
+                ));
+            }
             let last = *world.order.borrow().last().expect("the split ran");
             if last != 1 {
                 wrong.push(format!(
@@ -4254,4 +4346,186 @@ fn an_unread_prefill_group_precedes_a_sampled_verify_window() {
     let mut driver = open_driver();
     let got = drive(&mut driver, true);
     assert_eq!(got, want, "joint recurrent step matches rows stepped alone");
+}
+
+/// POOT-1709: `Interp` honours [`Arg::offset`](poot_executor::Arg::offset) on every read and write. A
+/// dispatch over non-zero input and output offsets reads from the input slice's offset and writes only into
+/// the output slice's offset, and a one-row prefill step of two or more tokens slices its last position's
+/// hidden state as a zero-copy view at a non-zero byte offset, so prefill chunks of 1, 2 and 4 tokens decode
+/// the exact same sequence on both KV layouts.
+///
+/// Mutations, each red: ignore `arg.offset` in `Interp::dispatch` (record `0`), or read/write from byte `0`
+/// instead of `*offset` in `execute`.
+#[test]
+fn a_chunked_prefill_step_reads_its_last_position_at_its_view_offset() {
+    let world = Rc::new(World::default());
+    let mut dev = interp(&world, 0);
+    let src = dev
+        .allocate(BufferRole::Input, BufferStorage::i32(), 4)
+        .expect("allocate src");
+    let dst = dev
+        .allocate(BufferRole::Output, BufferStorage::i32(), 4)
+        .expect("allocate dst");
+    let src_words: Vec<u8> = [10u32, 20, 30, 40]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let dst_words: Vec<u8> = [1u32, 2, 3, 4]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    dev.write_with(&src, 0, 16, &mut |_, out| out.copy_from_slice(&src_words))
+        .expect("seed src");
+    dev.write_with(&dst, 0, 16, &mut |_, out| out.copy_from_slice(&dst_words))
+        .expect("seed dst");
+    dev.begin().expect("begin");
+    let copy_body = poot_executor::CopyKernel::body().clone();
+    let inputs = [poot_executor::Arg::<Interp> {
+        buffer: &src,
+        offset: 8,
+        elems: 2,
+    }];
+    dev.dispatch(DeviceDispatch {
+        kernel: &copy_body,
+        inputs: &inputs,
+        output: poot_executor::Arg {
+            buffer: &dst,
+            offset: 4,
+            elems: 2,
+        },
+        launch: poot_executor::LaunchKind::Grid {
+            threads: [2, 1, 1],
+            workgroup: copy_body.workgroup_size,
+        },
+        work: 1,
+    })
+    .expect("dispatch");
+    let rec = dev.finish().expect("finish");
+    dev.replay(&rec).expect("replay");
+    let mut got_bytes = [0u8; 16];
+    dev.read(&dst, &mut got_bytes).expect("read dst");
+    let got_words: Vec<u32> = got_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect();
+    assert_eq!(
+        got_words,
+        [1, 30, 40, 4],
+        "dispatch reads src at byte offset 8 and writes dst at byte offset 4"
+    );
+
+    let handle = by_token_handle();
+    let at_chunk = |chunk: usize, layout: AdmittedKvLayout, prompt: &[u32]| {
+        let world = Rc::new(World::default());
+        let driver = Driver::new(
+            Arc::clone(&handle),
+            Box::new(Engine::new(interp(&world, 0))),
+            DriverOptions {
+                prefill_chunk: nz(chunk),
+                ..split_options()
+            },
+        )
+        .expect("the one-device driver opens");
+        let mut driver = driver.serve(layout);
+        run(&mut driver, prompt.to_vec(), 4).tokens
+    };
+    let mut wrong = Vec::new();
+    for (name, layout) in [
+        ("contiguous", AdmittedKvLayout::Contiguous),
+        ("paged", paged_two()),
+    ] {
+        for prompt in [&[1u32, 8, 4, 0][..], &long_prompt(8)] {
+            let want = at_chunk(1, layout, prompt);
+            for chunk in [2, 4] {
+                let got = at_chunk(chunk, layout, prompt);
+                if got != want {
+                    wrong.push(format!(
+                        "{name}, prompt {prompt:?}, chunk {chunk}: got {got:?}, want {want:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// POOT-1709: a recurrent state folds every step column into its carried state, so `Driver::split_chunks`
+/// marks it unpaddable even on a paged layout whose KV cache could take padding. Under a split whose wide
+/// device declares width 4 alone, a 4-token prompt offers 3 tokens before its final pick; because the
+/// recurrent state cannot pad, those 3 tokens are not padded up to width 4 on the wide device and instead
+/// step unpadded on the narrow device, decoding the single-device tokens.
+///
+/// Mutation: force `state_pads` to `true` in `Driver::split_chunks`; the 3-token prefix is padded to width 4
+/// on the wide device and planning and `prepare` fail trying to compile a width-4 entry on it.
+#[test]
+fn a_recurrent_model_under_a_split_does_not_pad_its_tail() {
+    let handle = recurrent_handle();
+    let prompt = [1u32, 8, 4, 0];
+    let shapes = ServingShapes {
+        warm: Warm::Prompts(&[prompt.len()]),
+        ..paged_serving()
+    };
+    let drive = |driver: &mut Driver<Serving>| {
+        let (seq, _) = open_seq(driver, &prompt, 4);
+        let mut sampler = Sampler::greedy();
+        let mut work = RowWork::Prefill { upto: prompt.len() };
+        let mut tokens = Vec::new();
+        while tokens.len() < 4 {
+            let result = step_alone(driver, seq, work, &mut sampler);
+            if let Some(&token) = result.tokens.first() {
+                driver.commit(seq, 1, &mut sampler).expect("commit");
+                tokens.push(token);
+                work = RowWork::Decode { ahead: &[] };
+            }
+        }
+        tokens
+    };
+
+    let mut reference = whole(&handle)
+        .prepare(&shapes)
+        .expect("one device prepares");
+    let want = drive(&mut reference);
+
+    let world = Rc::new(World::default());
+    let wide = Interp {
+        declared: Some(vpu_declaring(&[4])),
+        loader: Some(Rc::new(VpuRegionLoader::new(VpuTargetId::Npu4))),
+        shares: true,
+        ..interp(&world, 0)
+    };
+    let coordinator = Coordinator::new(vec![
+        CoordinatorDevice::new(DeviceId(0), wide),
+        CoordinatorDevice::new(DeviceId(1), other_interp(&world, 1, true)),
+    ])
+    .expect("the two devices form a coordinator");
+    let planned = split_planner(&handle, &coordinator)
+        .plan(split_options(), &shapes, &[])
+        .expect("the recurrent split plans");
+    assert!(
+        planned
+            .planned_with
+            .iter()
+            .all(|&(device, _)| device == DeviceId(1)),
+        "no wide entry is planned for a 3-token recurrent prefix: {:?}",
+        planned.planned_with
+    );
+    let mut driver = Driver::placed(
+        Arc::clone(&handle),
+        Box::new(coordinator),
+        split_options(),
+        split(),
+    )
+    .expect("the recurrent split opens")
+    .prepare(&shapes)
+    .expect("the recurrent split prepares without padding to the wide device");
+    let got = drive(&mut driver);
+    assert_eq!(got, want, "recurrent split tokens against one device");
+    assert_eq!(
+        World::tally(&world.replays, 2),
+        [0, 7],
+        "the 3-token prefix was not padded onto the wide device; all 4 prompt and 3 decode steps ran narrow"
+    );
 }

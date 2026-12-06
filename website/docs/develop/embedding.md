@@ -42,7 +42,7 @@ let handle = ModelHandle::load("/path/to/model.gguf".as_ref(), &registry, &opts)
 let handle = ModelHandle::load("/path/to/quantized".as_ref(), &registry, &opts)?;
 ```
 
-GPTQ, AWQ and FP8 projections stay packed as stored. Dense BF16/F16 weights stay BF16/F16 words, never widened to f32 copies.
+GPTQ, AWQ, FP8 and MXFP4 projections stay packed as stored. Dense BF16/F16 weights stay BF16/F16 words, never widened to f32 copies.
 
 A family the registry does not know is a typed refusal, `DriverError::Unsupported(Unsupported::Registry(..))`; [Supported models and formats](./supported-models.md#model-families) lists the registered ones.
 
@@ -52,9 +52,9 @@ Accessors after load: `handle.config()` (family, vocabulary, positions, end-of-s
 
 ## Generate
 
-`Driver::new` runs one model on one device. `Driver::placed` runs it over a device group (what `open_group` returns for a backend whose devices copy to one another, today `ptx`) as a layer pipeline or tensor-parallel group, each device fitted against its own memory by `capacity::Planner::new(handle, targets, placement)`.
+`Driver::new` runs one model on one device. `Driver::placed` runs it over a device group (`open_group` for a layer pipeline or tensor-parallel group on a backend whose devices copy to one another, today `ptx`) or a width split (`open_split` for `Placement::ByStepWidth`), each device fitted against its own memory by `capacity::Planner::new(handle, targets, placement)`.
 
-`open_executor` takes `Wgpu`, `Rocm`, `Ptx`, `Vulkan` (raw Vulkan) or `Auto`: PTX if a CUDA device opens, else ROCm, else wgpu. `Auto` never picks `Vulkan`. Then generate:
+`open_executor` takes `Wgpu`, `Rocm`, `Ptx`, `Vulkan` (raw Vulkan), `Vpu` or `Xdna` (in builds with those features), or `Auto`: PTX if a CUDA device opens, else ROCm, else wgpu. `Auto` never picks `Vulkan`, `Vpu` or `Xdna`. Then generate:
 
 ```rust
 use std::num::{NonZeroU64, NonZeroUsize};

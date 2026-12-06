@@ -18,6 +18,7 @@ use poot_kernel_ir::{
 use poot_target::ElementKind;
 
 use crate::helpers::{Alloc, copy, elem, guard, ld, local, slice_dtype, slice_f32};
+use crate::request::AieFragmentStep;
 
 /// The matrix fragment the AIE2p core multiplies: `C[4, 8] += A[4, 8] @ B[8, 8]`.
 pub const FRAGMENT: WmmaShape = WmmaShape::M4N8K8;
@@ -125,10 +126,12 @@ impl FragmentBlocks {
     }
 }
 
-/// One run's program over a tile of `layout`: parameters `(A run, B run, C tile [m, n] row-major f32)`. A
-/// `carried` program adds its run to the sums the `C` tile holds; the first one starts them at zero.
-/// When `b_transposed` is true, `B` arrives row-major `[run_n, run_k]` from a checkpoint `[N, K]` weight and
-/// each `8 x 8` block is transposed into `B`'s staging tile before the matrix-unit load.
+/// One run's program over a tile of `layout`: parameters `(A run, B run, C tile [m, n])` (plus a 4th
+/// tile-local `F32` scratch parameter `[m, n]` when `step.has_scratch()`). `step` chooses whether the
+/// accumulator starts at zero or loads from `C`/`scratch`, and whether the finished accumulator stores as `F32`
+/// to `C`/`scratch` or narrows once to `BF16` into `C`. When `b_transposed` is true, `B` arrives row-major
+/// `[run_n, run_k]` from a checkpoint `[N, K]` weight and each `8 x 8` block is transposed into `B`'s staging
+/// tile before the matrix-unit load.
 pub(crate) fn tile_program(
     name: &str,
     a: FragmentOperand,
@@ -136,11 +139,12 @@ pub(crate) fn tile_program(
     b_transposed: bool,
     layout: FragmentBlocks,
     tile_n: usize,
-    carried: bool,
+    step: AieFragmentStep,
 ) -> Body {
-    let mut program = Program::new(a, b, b_transposed, layout, tile_n, carried);
+    let mut program = Program::new(a, b, b_transposed, layout, tile_n, step);
     let blocks = program.blocks();
-    let mut body = Body::new(name, 3, program.al.locals, blocks);
+    let param_count = if step.has_scratch() { 4 } else { 3 };
+    let mut body = Body::new(name, param_count, program.al.locals, blocks);
     body.workgroup_size = [1, 1, 1];
     body
 }
@@ -160,9 +164,10 @@ struct Staging {
     transpose_stride: Option<usize>,
 }
 
-/// Private `[f32; 32]` scratch and loop counters for a partial tail row block (`1..=3` rows).
+/// Private `[f32; 32]` staging tile and loop locals for partial tail row blocks (`1..=3` rows) and/or
+/// single-rounding `F32 -> BF16` output stores.
 #[derive(Clone, Copy)]
-struct TailScratch {
+struct OutStaging {
     array: Local,
     bf16_zero: Local,
     row_i: Local,
@@ -170,6 +175,18 @@ struct TailScratch {
     src_idx: Local,
     dst_idx: Local,
     val: Local,
+    bf16_val: Local,
+}
+
+/// Direction and dtype conversion of a `rows x 8` tile transfer between `OutStaging` and `acc_buf`/`out`.
+#[derive(Clone, Copy)]
+enum TileTransfer {
+    /// Load `F32` elements from `acc_buf` into `OutStaging`.
+    LoadF32ToStaging,
+    /// Store `F32` elements from `OutStaging` into `acc_buf`.
+    StoreStagingToF32,
+    /// Narrow `F32` elements from `OutStaging` once to `BF16` (RNE) and store into `out`.
+    StoreStagingToBf16,
 }
 
 /// How one operand's fragment is filled.
@@ -189,12 +206,17 @@ struct Program {
     al: Alloc,
     layout: FragmentBlocks,
     tile_n: usize,
-    carried: bool,
+    step_role: AieFragmentStep,
     b_transposed: bool,
+    /// Host-visible output buffer parameter (`param 3`: `&mut [f32]` or `&mut [bf16]`).
     out: Local,
+    /// `F32` buffer carrying the running accumulator (`out` for F32 output, `scratch` param 4 for K-streamed BF16).
+    acc_buf: Local,
     a: OperandLoad,
     b: OperandLoad,
-    tail: Option<TailScratch>,
+    out_staging: Option<OutStaging>,
+    /// Temporaries `(f32_val, bf16_val)` for `LastScratchBf16`'s final flat `scratch -> out` cast loop.
+    cast_val: Option<(Local, Local)>,
     accumulator: Local,
     row: Local,
     column: Local,
@@ -202,6 +224,8 @@ struct Program {
     condition: Local,
     /// The output element the accumulator of `(row, column)` starts at.
     out_at: Local,
+    /// Whether the current row block is the partial tail row block (`row == full_row_blocks`).
+    is_tail: Local,
     /// The operand element the fragment being loaded starts at.
     first: Local,
     /// A scratch index and its product.
@@ -302,17 +326,26 @@ impl Program {
         b_transposed: bool,
         layout: FragmentBlocks,
         tile_n: usize,
-        carried: bool,
+        step_role: AieFragmentStep,
     ) -> Self {
-        let mut al = Alloc::new(vec![
+        let mut params = vec![
             ld(Ty::Unit, false),
             ld(slice_dtype(a.ty(), false), false),
             ld(slice_dtype(b.ty(), false), false),
-            ld(slice_f32(true), true),
-        ]);
+            ld(slice_dtype(step_role.out_ty(), true), true),
+        ];
+        if step_role.has_scratch() {
+            params.push(ld(slice_f32(true), true));
+        }
+        let mut al = Alloc::new(params);
         let dtype = WmmaDtype::Bf16;
         let (a_elements, b_elements) = FragmentBlocks::fragment_elements();
         let has_tail = layout.tail_rows() > 0;
+        // `LastScratchBf16` writes its final `F32` sums into `scratch` and runs one flat `F32 -> BF16` cast
+        // pass at the end, so it only needs `OutStaging` when `has_tail` (unlike `SingleBf16`, which has no
+        // scratch buffer and narrows each 4x8 tile directly out of `OutStaging`).
+        let direct_bf16_store = step_role == AieFragmentStep::SingleBf16;
+        let final_scratch_cast = step_role == AieFragmentStep::LastScratchBf16;
         let operand = |al: &mut Alloc,
                        param: u32,
                        source: FragmentOperand,
@@ -358,7 +391,7 @@ impl Program {
             false,
             b_transposed.then(|| layout.run_k()),
         );
-        let tail = has_tail.then(|| TailScratch {
+        let out_staging = (has_tail || direct_bf16_store).then(|| OutStaging {
             array: al.add(
                 Ty::Array {
                     elem: Box::new(Ty::F32),
@@ -372,33 +405,44 @@ impl Program {
             src_idx: al.add(Ty::Usize, true),
             dst_idx: al.add(Ty::Usize, true),
             val: al.add(Ty::F32, true),
+            bf16_val: al.add(Ty::BF16, true),
         });
+        let cast_val = final_scratch_cast.then(|| (al.add(Ty::F32, true), al.add(Ty::BF16, true)));
         let accumulator = al.add(Ty::Fragment(FragmentTy::accumulator(dtype, FRAGMENT)), true);
         let row = al.add(Ty::Usize, true);
         let column = al.add(Ty::Usize, true);
         let step = al.add(Ty::Usize, true);
         let condition = al.add(Ty::Bool, true);
         let out_at = al.add(Ty::Usize, true);
+        let is_tail = al.add(Ty::Bool, true);
         let first = al.add(Ty::Usize, true);
         let scaled = al.add(Ty::Usize, true);
         let index = al.add(Ty::Usize, true);
         let zero = al.add(Ty::Usize, true);
+        let acc_buf = if step_role.has_scratch() {
+            local(4)
+        } else {
+            local(3)
+        };
         Self {
             al,
             layout,
             tile_n,
-            carried,
+            step_role,
             b_transposed,
             out: local(3),
+            acc_buf,
             a,
             b,
-            tail,
+            out_staging,
+            cast_val,
             accumulator,
             row,
             column,
             step,
             condition,
             out_at,
+            is_tail,
             first,
             scaled,
             index,
@@ -408,57 +452,101 @@ impl Program {
 
     /// A loop header: go on to `body` while `counter < bound`, else to `done`.
     fn header(&self, counter: Local, bound: usize, body: u32, done: u32) -> BasicBlock {
+        self.header_op(counter, usize_const(bound), body, done)
+    }
+
+    /// A loop header with an arbitrary `Usize` bound operand.
+    fn header_op(&self, counter: Local, bound: Operand, body: u32, done: u32) -> BasicBlock {
         block(
-            vec![binary(
-                self.condition,
-                BinOp::Lt,
-                counter,
-                usize_const(bound),
-            )],
+            vec![binary(self.condition, BinOp::Lt, counter, bound)],
             guard(self.condition, done, body),
         )
     }
 
-    /// `out_at = row * 4 * tile_n + column * 8`, and the accumulator's start: zero, or the sums at `out_at`.
-    fn start_accumulator(&mut self) -> Vec<Statement> {
-        let mut statements = vec![
-            binary(
-                self.scaled,
-                BinOp::Mul,
-                self.row,
-                usize_const(usize::from(FRAGMENT.m) * self.tile_n),
-            ),
-            binary(
-                self.index,
-                BinOp::Mul,
-                self.column,
-                usize_const(usize::from(FRAGMENT.n)),
-            ),
-            binary(
-                self.out_at,
-                BinOp::Add,
-                self.scaled,
-                copy(Place::local(self.index)),
-            ),
-        ];
-        statements.push(if self.carried {
-            Statement::WmmaLoad {
-                role: FragmentRole::Accumulator,
-                dtype: WmmaDtype::Bf16,
-                shape: FRAGMENT,
-                tile: elem(self.out, self.out_at),
-                stride: self.tile_n as u32,
-                dst: self.accumulator,
-            }
-        } else {
-            Statement::WmmaZero {
-                dtype: WmmaDtype::Bf16,
-                shape: FRAGMENT,
-                dst: self.accumulator,
-            }
+    /// Zero-pad `a_staging.array[valid_a..32]` before reading a partial tail row block.
+    fn emit_pad_a_tail(&self, valid_a: usize, cfg: &mut Cfg, open: &mut Open) {
+        let tail = self
+            .out_staging
+            .expect("output staging allocated for tail_rows > 0");
+        let a_staging = self
+            .a
+            .staging
+            .expect("A staging allocated for tail_rows > 0");
+        let (pad_hdr, pad_body, pad_after) = (cfg.reserve(), cfg.reserve(), cfg.reserve());
+        open.statements.push(assign(
+            tail.bf16_zero,
+            Rvalue::Cast {
+                to: Ty::BF16,
+                operand: Operand::Const(Constant::F32(0.0)),
+            },
+        ));
+        open.statements.push(set(a_staging.element, valid_a));
+        cfg.fill(open.at, std::mem::take(&mut open.statements), goto(pad_hdr));
+        let pad_test = self.header(a_staging.element, self.a.elements, pad_body, pad_after);
+        cfg.fill(pad_hdr, pad_test.statements, pad_test.terminator);
+        cfg.fill(
+            pad_body,
+            vec![
+                Statement::Assign(
+                    private(a_staging.array, a_staging.element),
+                    Rvalue::Use(copy(Place::local(tail.bf16_zero))),
+                ),
+                binary(
+                    a_staging.element,
+                    BinOp::Add,
+                    a_staging.element,
+                    usize_const(1),
+                ),
+            ],
+            goto(pad_hdr),
+        );
+        open.at = pad_after;
+    }
+
+    /// Load `rem` carried `F32` rows from `acc_buf` into `tail.array`, zero-fill padding rows `rem..4`,
+    /// and load `self.accumulator` from `tail.array`.
+    fn emit_tail_acc_load(&self, rem: usize, cfg: &mut Cfg, open: &mut Open) {
+        let tail = self
+            .out_staging
+            .expect("output staging allocated for tail_rows > 0");
+        self.copy_out_tile(
+            tail,
+            usize_const(rem),
+            TileTransfer::LoadF32ToStaging,
+            cfg,
+            open,
+        );
+        let (z_hdr, z_body, z_after) = (cfg.reserve(), cfg.reserve(), cfg.reserve());
+        open.statements
+            .push(set(tail.dst_idx, rem * usize::from(FRAGMENT.n)));
+        cfg.fill(open.at, std::mem::take(&mut open.statements), goto(z_hdr));
+        let z_test = self.header(
+            tail.dst_idx,
+            usize::from(FRAGMENT.m) * usize::from(FRAGMENT.n),
+            z_body,
+            z_after,
+        );
+        cfg.fill(z_hdr, z_test.statements, z_test.terminator);
+        cfg.fill(
+            z_body,
+            vec![
+                Statement::Assign(
+                    private(tail.array, tail.dst_idx),
+                    Rvalue::Use(Operand::Const(Constant::F32(0.0))),
+                ),
+                binary(tail.dst_idx, BinOp::Add, tail.dst_idx, usize_const(1)),
+            ],
+            goto(z_hdr),
+        );
+        open.at = z_after;
+        open.statements.push(Statement::WmmaLoad {
+            role: FragmentRole::Accumulator,
+            dtype: WmmaDtype::Bf16,
+            shape: FRAGMENT,
+            tile: private(tail.array, self.zero),
+            stride: u32::from(FRAGMENT.n),
+            dst: self.accumulator,
         });
-        statements.push(set(self.step, 0));
-        statements
     }
 
     /// `first = i * i_stride + j * j_stride`: the start of the operand fragment the two loop counters name, from
@@ -596,12 +684,13 @@ impl Program {
             .push(load(private(staging.array, self.zero)));
     }
 
-    /// Emit a nested `0..rem` x `0..8` copy between `out[out_at + r * tile_n + c]` and `tail.array[r * 8 + c]`.
-    fn copy_tail_c(
+    /// Emit a nested `0..rows` x `0..8` transfer between `acc_buf`/`out` at `out_at + r * tile_n + c` and
+    /// `staging.array[r * 8 + c]`.
+    fn copy_out_tile(
         &self,
-        tail: TailScratch,
-        rem: usize,
-        to_scratch: bool,
+        staging: OutStaging,
+        rows: Operand,
+        transfer: TileTransfer,
         cfg: &mut Cfg,
         open: &mut Open,
     ) {
@@ -613,18 +702,18 @@ impl Program {
             cfg.reserve(),
             cfg.reserve(),
         );
-        open.statements.push(set(tail.row_i, 0));
+        open.statements.push(set(staging.row_i, 0));
         cfg.fill(open.at, std::mem::take(&mut open.statements), goto(r_hdr));
-        let r_test = self.header(tail.row_i, rem, r_body, after);
+        let r_test = self.header_op(staging.row_i, rows, r_body, after);
         cfg.fill(r_hdr, r_test.statements, r_test.terminator);
-        cfg.fill(r_body, vec![set(tail.col_i, 0)], goto(c_hdr));
-        let c_test = self.header(tail.col_i, usize::from(FRAGMENT.n), c_body, r_done);
+        cfg.fill(r_body, vec![set(staging.col_i, 0)], goto(c_hdr));
+        let c_test = self.header(staging.col_i, usize::from(FRAGMENT.n), c_body, r_done);
         cfg.fill(c_hdr, c_test.statements, c_test.terminator);
         let mut stmts = vec![
             binary(
                 self.scaled,
                 BinOp::Mul,
-                tail.row_i,
+                staging.row_i,
                 usize_const(self.tile_n),
             ),
             binary(
@@ -634,258 +723,176 @@ impl Program {
                 copy(Place::local(self.scaled)),
             ),
             binary(
-                tail.src_idx,
+                staging.src_idx,
                 BinOp::Add,
                 self.index,
-                copy(Place::local(tail.col_i)),
+                copy(Place::local(staging.col_i)),
             ),
             binary(
                 self.scaled,
                 BinOp::Mul,
-                tail.row_i,
+                staging.row_i,
                 usize_const(usize::from(FRAGMENT.n)),
             ),
             binary(
-                tail.dst_idx,
+                staging.dst_idx,
                 BinOp::Add,
                 self.scaled,
-                copy(Place::local(tail.col_i)),
+                copy(Place::local(staging.col_i)),
             ),
         ];
-        if to_scratch {
-            stmts.push(assign(
-                tail.val,
-                Rvalue::Use(copy(elem(self.out, tail.src_idx))),
-            ));
-            stmts.push(Statement::Assign(
-                private(tail.array, tail.dst_idx),
-                Rvalue::Use(copy(Place::local(tail.val))),
-            ));
-        } else {
-            stmts.push(assign(
-                tail.val,
-                Rvalue::Use(copy(private(tail.array, tail.dst_idx))),
-            ));
-            stmts.push(Statement::Assign(
-                elem(self.out, tail.src_idx),
-                Rvalue::Use(copy(Place::local(tail.val))),
-            ));
+        match transfer {
+            TileTransfer::LoadF32ToStaging => {
+                stmts.push(assign(
+                    staging.val,
+                    Rvalue::Use(copy(elem(self.acc_buf, staging.src_idx))),
+                ));
+                stmts.push(Statement::Assign(
+                    private(staging.array, staging.dst_idx),
+                    Rvalue::Use(copy(Place::local(staging.val))),
+                ));
+            }
+            TileTransfer::StoreStagingToF32 => {
+                stmts.push(assign(
+                    staging.val,
+                    Rvalue::Use(copy(private(staging.array, staging.dst_idx))),
+                ));
+                stmts.push(Statement::Assign(
+                    elem(self.acc_buf, staging.src_idx),
+                    Rvalue::Use(copy(Place::local(staging.val))),
+                ));
+            }
+            TileTransfer::StoreStagingToBf16 => {
+                stmts.push(assign(
+                    staging.val,
+                    Rvalue::Use(copy(private(staging.array, staging.dst_idx))),
+                ));
+                stmts.push(assign(
+                    staging.bf16_val,
+                    Rvalue::Cast {
+                        to: Ty::BF16,
+                        operand: copy(Place::local(staging.val)),
+                    },
+                ));
+                stmts.push(Statement::Assign(
+                    elem(self.out, staging.src_idx),
+                    Rvalue::Use(copy(Place::local(staging.bf16_val))),
+                ));
+            }
         }
-        stmts.push(binary(tail.col_i, BinOp::Add, tail.col_i, usize_const(1)));
+        stmts.push(binary(
+            staging.col_i,
+            BinOp::Add,
+            staging.col_i,
+            usize_const(1),
+        ));
         cfg.fill(c_body, stmts, goto(c_hdr));
         cfg.fill(
             r_done,
-            vec![binary(tail.row_i, BinOp::Add, tail.row_i, usize_const(1))],
+            vec![binary(
+                staging.row_i,
+                BinOp::Add,
+                staging.row_i,
+                usize_const(1),
+            )],
             goto(r_hdr),
         );
         open.at = after;
     }
 
-    /// Emit the partial tail row block (`rem = layout.tail_rows()` in `1..=3`) starting at block `start` and
-    /// jumping to `done` on completion.
-    fn emit_tail(&self, start: u32, done: u32, cfg: &mut Cfg) {
-        let layout = self.layout;
-        let tail = self.tail.expect("tail scratch allocated for tail_rows > 0");
-        let a_staging = self
-            .a
-            .staging
-            .expect("A staging allocated for tail_rows > 0");
-        let rem = layout.tail_rows();
-        let valid_a = rem * usize::from(FRAGMENT.k);
-        let full_rb = layout.full_row_blocks();
-        let (b_k_stride, b_c_stride) = if self.b_transposed {
-            (
-                layout.b_fragment_transposed(1, 0),
-                layout.b_fragment_transposed(0, 1),
-            )
-        } else {
-            (layout.b_fragment(1, 0), layout.b_fragment(0, 1))
-        };
-
-        // Zero-pad `staging_a[valid_a..32]` once before the column loop.
-        let (pad_hdr, pad_body, col_hdr, col_body, step_hdr, step_body, col_done) = (
-            cfg.reserve(),
-            cfg.reserve(),
-            cfg.reserve(),
-            cfg.reserve(),
-            cfg.reserve(),
-            cfg.reserve(),
-            cfg.reserve(),
-        );
+    /// Emit one flat loop narrowing `scratch[0 .. rows * tile_n]` once (RNE) into `out[0 .. rows * tile_n]`
+    /// for `LastScratchBf16`.
+    fn emit_scratch_cast(&self, start: u32, done: u32, cfg: &mut Cfg) {
+        let (f32_val, bf16_val) = self
+            .cast_val
+            .expect("cast temporaries allocated for LastScratchBf16");
+        let total = self.layout.rows * self.tile_n;
+        let (hdr, body) = (cfg.reserve(), cfg.reserve());
+        cfg.fill(start, vec![set(self.index, 0)], goto(hdr));
+        let test = self.header(self.index, total, body, done);
+        cfg.fill(hdr, test.statements, test.terminator);
         cfg.fill(
-            start,
+            body,
             vec![
+                assign(f32_val, Rvalue::Use(copy(elem(self.acc_buf, self.index)))),
                 assign(
-                    tail.bf16_zero,
+                    bf16_val,
                     Rvalue::Cast {
                         to: Ty::BF16,
-                        operand: Operand::Const(Constant::F32(0.0)),
+                        operand: copy(Place::local(f32_val)),
                     },
                 ),
-                set(a_staging.element, valid_a),
-            ],
-            goto(pad_hdr),
-        );
-        let pad_after = cfg.reserve();
-        let pad_test = self.header(a_staging.element, self.a.elements, pad_body, pad_after);
-        cfg.fill(pad_hdr, pad_test.statements, pad_test.terminator);
-        cfg.fill(
-            pad_body,
-            vec![
                 Statement::Assign(
-                    private(a_staging.array, a_staging.element),
-                    Rvalue::Use(copy(Place::local(tail.bf16_zero))),
+                    elem(self.out, self.index),
+                    Rvalue::Use(copy(Place::local(bf16_val))),
                 ),
-                binary(
-                    a_staging.element,
-                    BinOp::Add,
-                    a_staging.element,
-                    usize_const(1),
-                ),
+                binary(self.index, BinOp::Add, self.index, usize_const(1)),
             ],
-            goto(pad_hdr),
+            goto(hdr),
         );
-        cfg.fill(pad_after, vec![set(self.column, 0)], goto(col_hdr));
-
-        let col_test = self.header(self.column, layout.column_blocks, col_body, done);
-        cfg.fill(col_hdr, col_test.statements, col_test.terminator);
-
-        // Start tail accumulator for `(full_rb, column)`.
-        let base_out = full_rb * usize::from(FRAGMENT.m) * self.tile_n;
-        let mut col_open = Open {
-            at: col_body,
-            statements: vec![
-                binary(
-                    self.index,
-                    BinOp::Mul,
-                    self.column,
-                    usize_const(usize::from(FRAGMENT.n)),
-                ),
-                binary(self.out_at, BinOp::Add, self.index, usize_const(base_out)),
-            ],
-        };
-        if self.carried {
-            self.copy_tail_c(tail, rem, true, cfg, &mut col_open);
-            // Zero-fill rows `rem..4` of `tail.array` before WmmaLoad so padding lanes are finite zeros.
-            let (z_hdr, z_body, z_after) = (cfg.reserve(), cfg.reserve(), cfg.reserve());
-            col_open
-                .statements
-                .push(set(tail.dst_idx, rem * usize::from(FRAGMENT.n)));
-            cfg.fill(
-                col_open.at,
-                std::mem::take(&mut col_open.statements),
-                goto(z_hdr),
-            );
-            let z_test = self.header(
-                tail.dst_idx,
-                usize::from(FRAGMENT.m) * usize::from(FRAGMENT.n),
-                z_body,
-                z_after,
-            );
-            cfg.fill(z_hdr, z_test.statements, z_test.terminator);
-            cfg.fill(
-                z_body,
-                vec![
-                    Statement::Assign(
-                        private(tail.array, tail.dst_idx),
-                        Rvalue::Use(Operand::Const(Constant::F32(0.0))),
-                    ),
-                    binary(tail.dst_idx, BinOp::Add, tail.dst_idx, usize_const(1)),
-                ],
-                goto(z_hdr),
-            );
-            col_open.at = z_after;
-            col_open.statements.push(Statement::WmmaLoad {
-                role: FragmentRole::Accumulator,
-                dtype: WmmaDtype::Bf16,
-                shape: FRAGMENT,
-                tile: private(tail.array, self.zero),
-                stride: u32::from(FRAGMENT.n),
-                dst: self.accumulator,
-            });
-        } else {
-            col_open.statements.push(Statement::WmmaZero {
-                dtype: WmmaDtype::Bf16,
-                shape: FRAGMENT,
-                dst: self.accumulator,
-            });
-        }
-        col_open.statements.push(set(self.step, 0));
-        cfg.fill(col_open.at, col_open.statements, goto(step_hdr));
-
-        let step_test = self.header(self.step, layout.k_blocks, step_body, col_done);
-        cfg.fill(step_hdr, step_test.statements, step_test.terminator);
-
-        // One k_block of the tail row block.
-        let a_base = layout.a_fragment(full_rb, 0);
-        let a_k_stride = layout.a_fragment(0, 1);
-        let mut step_open = Open {
-            at: step_body,
-            statements: vec![
-                binary(self.scaled, BinOp::Mul, self.step, usize_const(a_k_stride)),
-                binary(self.first, BinOp::Add, self.scaled, usize_const(a_base)),
-            ],
-        };
-        self.load_operand(WmmaMat::A, Some(valid_a), cfg, &mut step_open);
-        step_open
-            .statements
-            .extend(self.fragment_start((self.step, b_k_stride), (self.column, b_c_stride)));
-        self.load_operand(WmmaMat::B, None, cfg, &mut step_open);
-        step_open.statements.push(Statement::WmmaMma {
-            dtype: WmmaDtype::Bf16,
-            shape: FRAGMENT,
-            a: self.a.fragment,
-            b: self.b.fragment,
-            c: self.accumulator,
-            dst: self.accumulator,
-        });
-        step_open
-            .statements
-            .push(binary(self.step, BinOp::Add, self.step, usize_const(1)));
-        cfg.fill(step_open.at, step_open.statements, goto(step_hdr));
-
-        // Store tail accumulator into `tail.array`, then copy `rem` rows back to `out`.
-        let mut done_open = Open {
-            at: col_done,
-            statements: vec![Statement::WmmaStore {
-                dtype: WmmaDtype::Bf16,
-                shape: FRAGMENT,
-                tile: private(tail.array, self.zero),
-                stride: u32::from(FRAGMENT.n),
-                src: self.accumulator,
-            }],
-        };
-        self.copy_tail_c(tail, rem, false, cfg, &mut done_open);
-        done_open
-            .statements
-            .push(binary(self.column, BinOp::Add, self.column, usize_const(1)));
-        cfg.fill(done_open.at, done_open.statements, goto(col_hdr));
     }
 
-    /// The program's blocks: full 4-row blocks of fragments, followed by an optional tail block for `rows % 4`.
+    /// The program's blocks: a single `row -> column -> step` loop nest covering all full 4-row blocks and
+    /// any trailing `rows % 4` partial row block (sharing `WmmaLoad(B)` and `WmmaMma` across full and tail
+    /// rows so multi-step tiles fit in the 16 KB AIE2p program memory), followed by `LastScratchBf16`'s flat
+    /// `scratch -> out` cast pass.
     fn blocks(&mut self) -> Vec<BasicBlock> {
         let layout = self.layout;
         let full_rows = layout.full_row_blocks();
-        let has_tail = layout.tail_rows() > 0;
+        let rem = layout.tail_rows();
+        let has_tail = rem > 0;
+        let tail_only = has_tail && full_rows == 0;
+        let mixed = has_tail && full_rows > 0;
+        let total_row_blocks = full_rows + usize::from(has_tail);
+        let valid_a = rem * usize::from(FRAGMENT.k);
+        let has_final_cast = self.step_role == AieFragmentStep::LastScratchBf16;
+
         let mut cfg = Cfg::with_reserved(block::EXIT + 1);
-        let after_full = if has_tail { cfg.reserve() } else { block::EXIT };
+        let after_rows = if has_final_cast {
+            cfg.reserve()
+        } else {
+            block::EXIT
+        };
 
         cfg.fill(
             block::ENTRY,
             vec![set(self.zero, 0), set(self.row, 0)],
-            goto(if full_rows > 0 {
-                block::ROWS
-            } else {
-                after_full
-            }),
+            goto(block::ROWS),
         );
-        let rows = self.header(self.row, full_rows, block::ROW_BODY, after_full);
+        let rows = self.header(self.row, total_row_blocks, block::ROW_BODY, after_rows);
         cfg.fill(block::ROWS, rows.statements, rows.terminator);
-        cfg.fill(
-            block::ROW_BODY,
-            vec![set(self.column, 0)],
-            goto(block::COLUMNS),
-        );
+
+        // Prepare tail zero-padding on entry to the tail row block.
+        let mut row_open = Open {
+            at: block::ROW_BODY,
+            statements: Vec::new(),
+        };
+        if mixed {
+            row_open.statements.push(binary(
+                self.is_tail,
+                BinOp::Eq,
+                self.row,
+                usize_const(full_rows),
+            ));
+            let (pad_start, after_pad) = (cfg.reserve(), cfg.reserve());
+            cfg.fill(
+                row_open.at,
+                std::mem::take(&mut row_open.statements),
+                guard(self.is_tail, after_pad, pad_start),
+            );
+            let mut pad_open = Open {
+                at: pad_start,
+                statements: Vec::new(),
+            };
+            self.emit_pad_a_tail(valid_a, &mut cfg, &mut pad_open);
+            cfg.fill(pad_open.at, pad_open.statements, goto(after_pad));
+            row_open.at = after_pad;
+        } else if tail_only {
+            self.emit_pad_a_tail(valid_a, &mut cfg, &mut row_open);
+        }
+        row_open.statements.push(set(self.column, 0));
+        cfg.fill(row_open.at, row_open.statements, goto(block::COLUMNS));
+
         let columns = self.header(
             self.column,
             layout.column_blocks,
@@ -893,8 +900,78 @@ impl Program {
             block::ROW_DONE,
         );
         cfg.fill(block::COLUMNS, columns.statements, columns.terminator);
-        let start = self.start_accumulator();
-        cfg.fill(block::COLUMN_BODY, start, goto(block::STEPS));
+
+        // Compute `out_at = row * 4 * tile_n + column * 8` and initialize `accumulator`.
+        let mut col_open = Open {
+            at: block::COLUMN_BODY,
+            statements: vec![
+                binary(
+                    self.scaled,
+                    BinOp::Mul,
+                    self.row,
+                    usize_const(usize::from(FRAGMENT.m) * self.tile_n),
+                ),
+                binary(
+                    self.index,
+                    BinOp::Mul,
+                    self.column,
+                    usize_const(usize::from(FRAGMENT.n)),
+                ),
+                binary(
+                    self.out_at,
+                    BinOp::Add,
+                    self.scaled,
+                    copy(Place::local(self.index)),
+                ),
+            ],
+        };
+        if !self.step_role.loads_accumulator() {
+            col_open.statements.push(Statement::WmmaZero {
+                dtype: WmmaDtype::Bf16,
+                shape: FRAGMENT,
+                dst: self.accumulator,
+            });
+        } else if !has_tail {
+            col_open.statements.push(Statement::WmmaLoad {
+                role: FragmentRole::Accumulator,
+                dtype: WmmaDtype::Bf16,
+                shape: FRAGMENT,
+                tile: elem(self.acc_buf, self.out_at),
+                stride: self.tile_n as u32,
+                dst: self.accumulator,
+            });
+        } else if tail_only {
+            self.emit_tail_acc_load(rem, &mut cfg, &mut col_open);
+        } else {
+            let (full_acc, tail_acc, after_acc) = (cfg.reserve(), cfg.reserve(), cfg.reserve());
+            cfg.fill(
+                col_open.at,
+                std::mem::take(&mut col_open.statements),
+                guard(self.is_tail, full_acc, tail_acc),
+            );
+            cfg.fill(
+                full_acc,
+                vec![Statement::WmmaLoad {
+                    role: FragmentRole::Accumulator,
+                    dtype: WmmaDtype::Bf16,
+                    shape: FRAGMENT,
+                    tile: elem(self.acc_buf, self.out_at),
+                    stride: self.tile_n as u32,
+                    dst: self.accumulator,
+                }],
+                goto(after_acc),
+            );
+            let mut tail_open = Open {
+                at: tail_acc,
+                statements: Vec::new(),
+            };
+            self.emit_tail_acc_load(rem, &mut cfg, &mut tail_open);
+            cfg.fill(tail_open.at, tail_open.statements, goto(after_acc));
+            col_open.at = after_acc;
+        }
+        col_open.statements.push(set(self.step, 0));
+        cfg.fill(col_open.at, col_open.statements, goto(block::STEPS));
+
         let steps = self.header(
             self.step,
             layout.k_blocks,
@@ -903,8 +980,7 @@ impl Program {
         );
         cfg.fill(block::STEPS, steps.statements, steps.terminator);
 
-        // One block of `k`: the fragments `a_fragment(row, step)` and `b_fragment(step, column)` of the runs, and
-        // their product.
+        // One block of `k`: `A` fragment (full or tail-padded), shared `B` fragment, shared `WmmaMma`.
         let mut open = Open {
             at: block::STEP_BODY,
             statements: self.fragment_start(
@@ -912,7 +988,31 @@ impl Program {
                 (self.step, layout.a_fragment(0, 1)),
             ),
         };
-        self.load_operand(WmmaMat::A, None, &mut cfg, &mut open);
+        if !has_tail {
+            self.load_operand(WmmaMat::A, None, &mut cfg, &mut open);
+        } else if tail_only {
+            self.load_operand(WmmaMat::A, Some(valid_a), &mut cfg, &mut open);
+        } else {
+            let (full_a, tail_a, after_a) = (cfg.reserve(), cfg.reserve(), cfg.reserve());
+            cfg.fill(
+                open.at,
+                std::mem::take(&mut open.statements),
+                guard(self.is_tail, full_a, tail_a),
+            );
+            let mut full_open = Open {
+                at: full_a,
+                statements: Vec::new(),
+            };
+            self.load_operand(WmmaMat::A, None, &mut cfg, &mut full_open);
+            cfg.fill(full_open.at, full_open.statements, goto(after_a));
+            let mut tail_open = Open {
+                at: tail_a,
+                statements: Vec::new(),
+            };
+            self.load_operand(WmmaMat::A, Some(valid_a), &mut cfg, &mut tail_open);
+            cfg.fill(tail_open.at, tail_open.statements, goto(after_a));
+            open.at = after_a;
+        }
         let (b_k_stride, b_c_stride) = if self.b_transposed {
             (
                 layout.b_fragment_transposed(1, 0),
@@ -936,27 +1036,128 @@ impl Program {
             .push(binary(self.step, BinOp::Add, self.step, usize_const(1)));
         cfg.fill(open.at, open.statements, goto(block::STEPS));
 
-        cfg.fill(
-            block::COLUMN_DONE,
-            vec![
-                Statement::WmmaStore {
+        // Store the finished `4 x 8` accumulator to `acc_buf` (`F32`) or narrow to `out` (`BF16`).
+        let mut done_open = Open {
+            at: block::COLUMN_DONE,
+            statements: Vec::new(),
+        };
+        if self.step_role == AieFragmentStep::SingleBf16 {
+            let staging = self
+                .out_staging
+                .expect("output staging allocated for SingleBf16");
+            done_open.statements.push(Statement::WmmaStore {
+                dtype: WmmaDtype::Bf16,
+                shape: FRAGMENT,
+                tile: private(staging.array, self.zero),
+                stride: u32::from(FRAGMENT.n),
+                src: self.accumulator,
+            });
+            let copy_rows = if !has_tail {
+                usize_const(usize::from(FRAGMENT.m))
+            } else if tail_only {
+                usize_const(rem)
+            } else {
+                let (full_r, tail_r, after_r) = (cfg.reserve(), cfg.reserve(), cfg.reserve());
+                cfg.fill(
+                    done_open.at,
+                    std::mem::take(&mut done_open.statements),
+                    guard(self.is_tail, full_r, tail_r),
+                );
+                cfg.fill(
+                    full_r,
+                    vec![set(self.first, usize::from(FRAGMENT.m))],
+                    goto(after_r),
+                );
+                cfg.fill(tail_r, vec![set(self.first, rem)], goto(after_r));
+                done_open.at = after_r;
+                copy(Place::local(self.first))
+            };
+            self.copy_out_tile(
+                staging,
+                copy_rows,
+                TileTransfer::StoreStagingToBf16,
+                &mut cfg,
+                &mut done_open,
+            );
+        } else if !has_tail {
+            done_open.statements.push(Statement::WmmaStore {
+                dtype: WmmaDtype::Bf16,
+                shape: FRAGMENT,
+                tile: elem(self.acc_buf, self.out_at),
+                stride: self.tile_n as u32,
+                src: self.accumulator,
+            });
+        } else if tail_only {
+            let staging = self
+                .out_staging
+                .expect("output staging allocated for tail_rows > 0");
+            done_open.statements.push(Statement::WmmaStore {
+                dtype: WmmaDtype::Bf16,
+                shape: FRAGMENT,
+                tile: private(staging.array, self.zero),
+                stride: u32::from(FRAGMENT.n),
+                src: self.accumulator,
+            });
+            self.copy_out_tile(
+                staging,
+                usize_const(rem),
+                TileTransfer::StoreStagingToF32,
+                &mut cfg,
+                &mut done_open,
+            );
+        } else {
+            let staging = self
+                .out_staging
+                .expect("output staging allocated for tail_rows > 0");
+            let (full_st, tail_st, after_st) = (cfg.reserve(), cfg.reserve(), cfg.reserve());
+            cfg.fill(
+                done_open.at,
+                std::mem::take(&mut done_open.statements),
+                guard(self.is_tail, full_st, tail_st),
+            );
+            cfg.fill(
+                full_st,
+                vec![Statement::WmmaStore {
                     dtype: WmmaDtype::Bf16,
                     shape: FRAGMENT,
-                    tile: elem(self.out, self.out_at),
+                    tile: elem(self.acc_buf, self.out_at),
                     stride: self.tile_n as u32,
                     src: self.accumulator,
-                },
-                binary(self.column, BinOp::Add, self.column, usize_const(1)),
-            ],
-            goto(block::COLUMNS),
-        );
+                }],
+                goto(after_st),
+            );
+            let mut tail_open = Open {
+                at: tail_st,
+                statements: vec![Statement::WmmaStore {
+                    dtype: WmmaDtype::Bf16,
+                    shape: FRAGMENT,
+                    tile: private(staging.array, self.zero),
+                    stride: u32::from(FRAGMENT.n),
+                    src: self.accumulator,
+                }],
+            };
+            self.copy_out_tile(
+                staging,
+                usize_const(rem),
+                TileTransfer::StoreStagingToF32,
+                &mut cfg,
+                &mut tail_open,
+            );
+            cfg.fill(tail_open.at, tail_open.statements, goto(after_st));
+            done_open.at = after_st;
+        }
+        done_open
+            .statements
+            .push(binary(self.column, BinOp::Add, self.column, usize_const(1)));
+        cfg.fill(done_open.at, done_open.statements, goto(block::COLUMNS));
+
         cfg.fill(
             block::ROW_DONE,
             vec![binary(self.row, BinOp::Add, self.row, usize_const(1))],
             goto(block::ROWS),
         );
-        if has_tail {
-            self.emit_tail(after_full, block::EXIT, &mut cfg);
+        if has_final_cast {
+            self.emit_scratch_cast(after_rows, block::EXIT, &mut cfg);
         }
         cfg.fill(block::EXIT, Vec::new(), Terminator::Return);
         cfg.finish()

@@ -1,0 +1,51 @@
+# Scenario a (design 9.5): capacity drought (no RTX 3090 for tens of minutes).
+# Verifies growing backoff, zero spend while waiting, give_up_after_min honoured, and foreign pod untouched.
+id = "a-capacity-drought"
+description = "Capacity drought on RTX 3090: backoff, zero spend, give_up_after_min honoured"
+mode = "provision_exec"
+seed = 101
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 4.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+give_up_after_min = 10
+max_pod_age_min = 60
+provision_timeout_s = 600
+poll_interval_s = 15
+
+[[foreign_pods]]
+id = "foreign-pod-1"
+name = "some-other-user-pod"
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+[[jobs]]
+id = "job-a"
+kind = "exec"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo ok"
+
+[[events]]
+kind = "capacity_drought"
+at_secs = 0
+duration_secs = 1800
+gpu_type = "NVIDIA GeForce RTX 3090"
+cloud = "COMMUNITY"
+
+[expect]
+outcome = "gave_up"
+pods_created_min = 0
+pods_created_max = 0
+expect_zero_spend = true
+max_tick_virtual_secs = 60

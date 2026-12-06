@@ -922,3 +922,84 @@ fn completions_logprobs_have_the_legacy_shape() {
         .unwrap_or_else(|| panic!("chat logprobs keep the content array: {chat}"));
     assert_eq!(content.len(), 3, "{chat}");
 }
+
+/// POOT-1687: every sampling float on `/v1/completions` and `/v1/chat/completions` (streamed or not)
+/// must be finite in `f32`, the sampler's own number type. JSON parses `1e39` and `-1e39` as finite
+/// `f64`, which overflow to `+-inf` in `f32` and split the host and device samplers; each is refused at
+/// the request boundary with a 400 naming the field, while a finite `f32` near `f32::MAX` succeeds.
+/// Mutation: deserialize bare `f32` instead of `FiniteF32` in `SamplingParams::read`; the requests are
+/// accepted as `200 OK`.
+#[test]
+fn a_non_finite_sampling_number_is_refused_naming_its_field() {
+    let scalar_fields = [
+        "presence_penalty",
+        "frequency_penalty",
+        "repetition_penalty",
+        "temperature",
+        "top_p",
+        "min_p",
+    ];
+    let mut cases: Vec<(&str, String, Vec<String>)> = Vec::new();
+    for field in scalar_fields {
+        let named = format!("`{field}`:");
+        for literal in ["1e39", "-1e39", "3.5e38"] {
+            for stream in [false, true] {
+                cases.push((
+                    COMPLETIONS,
+                    format!(r#"{{"prompt":"a","stream":{stream},"{field}":{literal}}}"#),
+                    vec![named.clone()],
+                ));
+                cases.push((
+                    CHAT,
+                    format!(
+                        r#"{{"messages":[{{"role":"user","content":"a"}}],"stream":{stream},"{field}":{literal}}}"#
+                    ),
+                    vec![named.clone()],
+                ));
+            }
+        }
+    }
+    for literal in ["1e39", "-1e39", "3.5e38"] {
+        for stream in [false, true] {
+            cases.push((
+                COMPLETIONS,
+                format!(r#"{{"prompt":"a","stream":{stream},"logit_bias":{{"5":{literal}}}}}"#),
+                vec!["`logit_bias`:".to_string()],
+            ));
+            cases.push((
+                CHAT,
+                format!(
+                    r#"{{"messages":[{{"role":"user","content":"a"}}],"stream":{stream},"logit_bias":{{"5":{literal}}}}}"#
+                ),
+                vec!["`logit_bias`:".to_string()],
+            ));
+        }
+    }
+    let borrowed: Vec<(&str, String, Vec<&str>)> = cases
+        .iter()
+        .map(|(path, body, needles)| {
+            (
+                *path,
+                body.clone(),
+                needles.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    for (path, body, needles) in &borrowed {
+        assert_refused(&[(*path, body.clone(), needles.as_slice())]);
+    }
+
+    // Control just inside finite f32 (`f32::MAX` is ~3.4028235e38): accepted and served.
+    let (responses, events) = exchange(&[(
+        COMPLETIONS,
+        serde_json::from_str(r#"{"prompt":"a","max_tokens":1,"temperature":3.4e38,"seed":7}"#)
+            .unwrap(),
+    )]);
+    assert_eq!(
+        status_line(&responses[0]),
+        "HTTP/1.1 200 OK",
+        "{}",
+        responses[0]
+    );
+    assert!(!events.is_empty());
+}

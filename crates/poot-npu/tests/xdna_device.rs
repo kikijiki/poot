@@ -812,6 +812,7 @@ fn a_run_that_misses_its_deadline_poisons_the_device_and_keeps_its_buffers() {
     const N: usize = 6;
     let config = XdnaConfig {
         run_timeout: std::time::Duration::from_micros(1),
+        ..XdnaConfig::default()
     };
     let Some((_lock, mut device)) = device(config) else {
         return;
@@ -932,4 +933,98 @@ fn the_xdna_device_reports_the_host_domain_and_keys_with_a_host_gpu() {
     .expect("distinct devices");
     assert_eq!(set.domain_key(DeviceId(0)), Some(DomainKey::Host));
     assert_eq!(set.domain_key(DeviceId(0)), set.domain_key(DeviceId(1)));
+}
+
+/// POOT-1727: `XdnaConfig::step_widths` flows into `AieCaps::step_widths` on the real XDNA2 device; a model
+/// step whose width is not configured is refused with `PlanError::StepWidth` before any linking or hardware
+/// context load (`kernels_loaded() == 0`), while a configured width compiles, links, loads one hardware
+/// context and runs on `/dev/accel/accel0` matching the CPU oracle.
+///
+/// Mutation: ignore `config.step_widths` in `XdnaDevice::open_with` (leave `StepWidths::NONE`); the
+/// `caps().step_widths` check and the configured-width compile fail.
+/// Mutation: drop the `target.step_widths()` check in `compile_in_homes`; the 128-token step compiles instead
+/// of returning `PlanError::StepWidth`.
+#[test]
+fn a_step_of_a_width_the_operator_did_not_configure_is_refused_before_linking() {
+    use poot_eval::test_support::StepFixture;
+    use poot_eval::test_support::weight_map_oracle::oracle_for;
+    use poot_executor::{Engine, Executor};
+    use poot_executor_parity::Fixture;
+    use poot_graph_ir::{Builder, IndexRange, Slot, SlotKey, TensorType};
+    use poot_graph_plan::staged::StagedCompileError;
+    use poot_graph_plan::{CompileError, CompileLimits, PlanError};
+    use poot_quant::weights::WeightStore;
+    use poot_target::StepWidths;
+    use poot_tensor::{DType, HostTensor};
+
+    let step_fixture = |tokens: usize| -> Fixture {
+        let b = Builder::for_tests();
+        let pos = b
+            .slot_ranged(
+                Slot::Pos,
+                TensorType::new(vec![1, tokens], DType::I32),
+                IndexRange::below(256).unwrap(),
+            )
+            .unwrap();
+        let out = b.cast(pos, DType::F32).unwrap();
+        let graph = b.finish(out).unwrap();
+        let values: Vec<i32> = (0..tokens as i32).collect();
+        Fixture {
+            name: "xdna_step_width",
+            graph,
+            store: WeightStore::builder().build(),
+            steps: vec![vec![StepFixture {
+                key: SlotKey::new(Slot::Pos, None),
+                tensor: HostTensor::i32(vec![1, tokens], values),
+            }]],
+        }
+    };
+
+    let configured = StepWidths::new([64]).expect("64 is a power of two");
+    let Some((_lock, dev)) = device(XdnaConfig {
+        step_widths: configured,
+        ..XdnaConfig::default()
+    }) else {
+        return;
+    };
+    assert_eq!(dev.caps().step_widths, configured);
+    let mut engine = Engine::new(dev);
+    let target = engine.device().target();
+
+    // Unconfigured width: refused at compile time before any linking or hardware-context load.
+    let refused = step_fixture(128);
+    let error = poot_graph_plan::test_support::compile_single(
+        &refused.graph,
+        target,
+        &engine.compile_options(CompileLimits::STANDARD),
+    );
+    match &error {
+        Err(StagedCompileError::Compile(CompileError::Plan(plan))) => assert!(
+            matches!(
+                &**plan,
+                PlanError::StepWidth { width: 128, configured: got } if *got == configured
+            ),
+            "{plan:?}"
+        ),
+        Err(other) => panic!("expected PlanError::StepWidth, got {other:?}"),
+        Ok(_) => panic!("a 128-token step compiled on a device configured for {configured:?}"),
+    }
+    assert_eq!(
+        engine.device().kernels_loaded(),
+        0,
+        "no hardware context loaded for the refused width"
+    );
+
+    // Configured width: compiles, links, loads one hardware context and matches the CPU oracle.
+    let accepted = step_fixture(64);
+    let mut oracle = oracle_for(&accepted.graph, &accepted.store);
+    let outputs = poot_executor_parity::run_outputs(&mut engine, target, &accepted)
+        .unwrap_or_else(|e| panic!("configured width failed on XDNA2: {e}"));
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0], oracle(&accepted.steps[0]));
+    assert_eq!(
+        engine.device().kernels_loaded(),
+        1,
+        "one hardware context loaded for the configured step width"
+    );
 }

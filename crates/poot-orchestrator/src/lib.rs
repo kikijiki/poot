@@ -32,6 +32,8 @@ mod heal;
 mod hf;
 mod logging;
 mod manifest;
+mod shell;
+mod sim;
 mod workflow;
 
 use anyhow::Result;
@@ -59,6 +61,17 @@ fn run(cli: Cli) -> Result<()> {
     let state_db = cli
         .state_db
         .unwrap_or_else(|| state_dir().join("state.db").to_string_lossy().into_owned());
+    // `dev` utilities (`openapi-drift`, `sim`) never open the host state database or read `RUNPOD_API_KEY`.
+    if let Command::Dev(a) = &cli.command {
+        return match &a.command {
+            cli::DevCommand::OpenapiDrift(drift) => {
+                sim::cmd_openapi_drift(&drift.url, drift.file.as_deref())
+            }
+            cli::DevCommand::Sim(sim_args) => {
+                sim::cmd_dev_sim(&sim_args.scenario, sim_args.seed, sim_args.crash_matrix)
+            }
+        };
+    }
     // `state reset` is run on a database of another schema, which nothing else opens.
     if let Command::State(a) = &cli.command {
         return match a.command {
@@ -89,6 +102,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Exec(a) => cmd_exec(&db, &state_db, a),
         Command::Halt(a) => halt(&db, &a),
         Command::State(_) => unreachable!("`state` is dispatched before the database is opened"),
+        Command::Dev(_) => unreachable!("`dev` is dispatched before the database is opened"),
     }
 }
 
@@ -1296,6 +1310,10 @@ frameworks.transformers = { support = true, precision = "bf16" }
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy test generates unique temp db filename with SystemTime"
+    )]
     fn concurrent_reap_process_protects_live_exec_before_pod_id_callback() {
         let tmp = std::env::temp_dir().join(format!(
             "pbo-two-process-reap-{}-{}.db",

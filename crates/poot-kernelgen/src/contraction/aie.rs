@@ -28,7 +28,8 @@ use poot_kernel_ir::Body;
 use crate::KernelGenError;
 use crate::helpers::BodyLimits;
 use crate::request::{
-    AieFragmentContraction, ContractionSpec, Fold, KernelRequest, MatmulShapes, SerializedGenerated,
+    AieFragmentContraction, AieFragmentStep, ContractionSpec, Fold, KernelRequest, MatmulShapes,
+    SerializedGenerated,
 };
 use crate::{ErrorBound, NumericalContract, serialized_schedule};
 
@@ -370,12 +371,14 @@ pub enum AieMultiply {
         b: FragmentOperand,
     },
     /// The core's bf16 matrix unit, `C[4, 8] += A[4, 8] @ B[8, 8]` into f32 accumulators, on operands read as
-    /// bf16, each as bound (`A[M, K] @ B[K, N]`).
+    /// bf16, each as bound (`A[M, K] @ B[K, N]`), storing `F32` or narrowing once to `BF16`.
     Bf16Fragments {
         /// How the left operand is bound.
         a: FragmentOperand,
         /// How the right operand is bound.
         b: FragmentOperand,
+        /// How the result is stored (`F32` or `Bf16`).
+        out: FragmentOperand,
     },
     /// The core's bf16 matrix unit over a transposed checkpoint weight `W[N, K]` (`DenseContraction`),
     /// reading `W` directly without transposing it into a separate buffer.
@@ -384,6 +387,8 @@ pub enum AieMultiply {
         a: FragmentOperand,
         /// How the `[N, K]` right operand is bound.
         b: FragmentOperand,
+        /// How the result is stored (`F32` or `Bf16`).
+        out: FragmentOperand,
     },
 }
 
@@ -402,6 +407,20 @@ impl AieMultiply {
             self,
             Self::Bf16Fragments { .. } | Self::Bf16FragmentsTransposed { .. }
         )
+    }
+
+    /// How the contraction's result is stored (`F32` or `Bf16`).
+    pub const fn output(self) -> FragmentOperand {
+        match self {
+            Self::ScalarF32 | Self::ScalarTransposed { .. } => FragmentOperand::F32,
+            Self::Bf16Fragments { out, .. } | Self::Bf16FragmentsTransposed { out, .. } => out,
+        }
+    }
+
+    /// Whether the contraction stores a narrowed `BF16` result (requiring a tile-local `F32` scratch buffer and
+    /// a final narrowing `last` step whenever `k_steps > 1`).
+    pub const fn narrow_output(self) -> bool {
+        matches!(self.output(), FragmentOperand::Bf16)
     }
 }
 
@@ -451,17 +470,38 @@ pub fn fragment_contraction_contract(k: usize) -> NumericalContract {
     }
 }
 
+/// [`fragment_contraction_contract`] for a contraction whose result is narrowed once (RNE) to `BF16` on store
+/// (POOT-1666): `f32` accumulation across every K step in the tile-local `F32` scratch buffer (or directly in the
+/// accumulator when `k_steps == 1`), plus one final RNE rounding to `BF16`.
+pub(crate) fn fragment_contraction_bf16_contract(k: usize) -> NumericalContract {
+    let k = u32::try_from(k).unwrap_or(u32::MAX);
+    NumericalContract {
+        id: "bf16-contraction-aie2p-mmul-bf16-v1",
+        bound: ErrorBound::FlushedTermsUlpsBf16 {
+            ulps: k.saturating_add(k.div_ceil(2)),
+            flushes: k,
+        },
+        domain: (f32::MIN, f32::MAX),
+    }
+}
+
 /// The tile programs of one [`ContractionTiling`]. Each takes the parameters `(A run [M, K'], B run [K', N'],
-/// C tile [M, N'])` with `K' = K / steps` and `N' = N / tiles`, the matrix-unit programs' runs in the order of
-/// their [`FragmentBlocks`].
+/// C tile [M, N'])` (plus a 4th tile-local `F32` scratch buffer `[M, N']` when `out == Bf16` and `k_steps > 1`)
+/// with `K' = K / k_steps` and `N' = N / tiles_n`, the matrix-unit programs' runs in the order of their
+/// [`FragmentBlocks`].
 #[derive(Debug)]
 pub struct AieContractionSchedule {
     /// The request of the first run's program: the identity of the schedule's tile kernel.
     pub request: KernelRequest,
-    /// The program of the first run, `C = A @ B`; its contract is the whole contraction's.
+    /// The program of the first run, `C = A @ B` (or `scratch = A @ B` for K-streamed `BF16`); its contract is
+    /// the whole contraction's.
     pub first: SerializedGenerated,
-    /// The program of every later run, `C += A @ B`; `None` when the whole `K` arrives in one run.
+    /// The program of every middle run, `C += A @ B` (or `scratch += A @ B` for K-streamed `BF16` with
+    /// `k_steps > 2`); `None` when there are no middle runs.
     pub carried: Option<Body>,
+    /// The program of the final run, `C = bf16(scratch + A @ B)` for K-streamed `BF16` (`k_steps > 1`);
+    /// `None` when `k_steps == 1` or the output is `F32`.
+    pub last: Option<Body>,
 }
 
 /// The tile programs of `tiling` multiplying with `multiply`.
@@ -482,8 +522,17 @@ pub fn aie_contraction_schedule(
         b_shape,
     };
     let fold = Fold::flat(m.saturating_mul(run_n));
-    // The request of a run: the first one's, or a carried one's.
-    let run = |carried: bool| {
+    let k_steps = tiling.k_steps();
+    let fragment_req = |a, b, b_transposed, step| {
+        KernelRequest::Contraction(ContractionSpec::AieFragment(AieFragmentContraction {
+            a,
+            b,
+            b_transposed,
+            shapes: shapes.clone(),
+            step,
+        }))
+    };
+    let scalar_req = |carried: bool| {
         KernelRequest::Contraction(match multiply {
             AieMultiply::ScalarF32 if carried => ContractionSpec::Accumulate {
                 shapes: shapes.clone(),
@@ -500,43 +549,64 @@ pub fn aie_contraction_schedule(
                 shapes: shapes.clone(),
                 carried,
             },
-            AieMultiply::Bf16Fragments { a, b } => {
-                ContractionSpec::AieFragment(AieFragmentContraction {
-                    a,
-                    b,
-                    b_transposed: false,
-                    shapes: shapes.clone(),
-                    carried,
-                })
-            }
-            AieMultiply::Bf16FragmentsTransposed { a, b } => {
-                ContractionSpec::AieFragment(AieFragmentContraction {
-                    a,
-                    b,
-                    b_transposed: true,
-                    shapes: shapes.clone(),
-                    carried,
-                })
+            AieMultiply::Bf16Fragments { .. } | AieMultiply::Bf16FragmentsTransposed { .. } => {
+                unreachable!("handled by fragment arm")
             }
         })
     };
-    let request = run(false);
+    let (request, carried_req, last_req) = match multiply {
+        AieMultiply::ScalarF32 | AieMultiply::ScalarTransposed { .. } => (
+            scalar_req(false),
+            (k_steps > 1).then(|| scalar_req(true)),
+            None,
+        ),
+        AieMultiply::Bf16Fragments { a, b, out }
+        | AieMultiply::Bf16FragmentsTransposed { a, b, out } => {
+            let b_t = multiply.b_transposed();
+            match out {
+                FragmentOperand::F32 => (
+                    fragment_req(a, b, b_t, AieFragmentStep::FirstF32),
+                    (k_steps > 1).then(|| fragment_req(a, b, b_t, AieFragmentStep::CarriedF32)),
+                    None,
+                ),
+                FragmentOperand::Bf16 if k_steps == 1 => (
+                    fragment_req(a, b, b_t, AieFragmentStep::SingleBf16),
+                    None,
+                    None,
+                ),
+                FragmentOperand::Bf16 => (
+                    fragment_req(a, b, b_t, AieFragmentStep::FirstScratchBf16),
+                    (k_steps > 2)
+                        .then(|| fragment_req(a, b, b_t, AieFragmentStep::CarriedScratchBf16)),
+                    Some(fragment_req(a, b, b_t, AieFragmentStep::LastScratchBf16)),
+                ),
+            }
+        }
+    };
     let mut first = serialized_schedule(&request, limits)?;
     first.contract = match multiply {
         AieMultiply::ScalarF32 | AieMultiply::ScalarTransposed { .. } => {
             contraction_contract(tiling.k)
         }
-        AieMultiply::Bf16Fragments { .. } | AieMultiply::Bf16FragmentsTransposed { .. } => {
-            fragment_contraction_contract(tiling.k)
-        }
+        AieMultiply::Bf16Fragments { out, .. }
+        | AieMultiply::Bf16FragmentsTransposed { out, .. } => match out {
+            FragmentOperand::F32 => fragment_contraction_contract(tiling.k),
+            FragmentOperand::Bf16 => fragment_contraction_bf16_contract(tiling.k),
+        },
     };
-    let carried = (tiling.k_steps() > 1)
-        .then(|| serialized_schedule(&run(true), limits).map(|schedule| schedule.body))
+    let carried = carried_req
+        .as_ref()
+        .map(|req| serialized_schedule(req, limits).map(|schedule| schedule.body))
+        .transpose()?;
+    let last = last_req
+        .as_ref()
+        .map(|req| serialized_schedule(req, limits).map(|schedule| schedule.body))
         .transpose()?;
     Ok(AieContractionSchedule {
         request,
         first,
         carried,
+        last,
     })
 }
 

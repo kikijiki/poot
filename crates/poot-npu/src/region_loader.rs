@@ -111,8 +111,12 @@ impl AieRegionLoader {
         let identity = {
             let mut text = recipe.canonical();
             for program in &programs {
-                for body in std::iter::once(program.body).chain(program.carried) {
-                    text.push_str(&format!("{}\n", self.cache.kernel_id(body)));
+                text.push_str(&format!("first={}\n", self.cache.kernel_id(program.body)));
+                if let Some(carried) = program.carried {
+                    text.push_str(&format!("carried={}\n", self.cache.kernel_id(carried)));
+                }
+                if let Some(last) = program.last {
+                    text.push_str(&format!("last={}\n", self.cache.kernel_id(last)));
                 }
             }
             text

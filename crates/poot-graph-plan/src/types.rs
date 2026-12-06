@@ -69,8 +69,8 @@ pub enum PlanError {
         /// The NPU the program was to be compiled for.
         target: poot_target::TargetId,
     },
-    /// The program is a model step of a width the NPU was not configured to prepare. One vendor compile serves one
-    /// width, so the compile refuses any other before it plans anything.
+    /// The program is a model step of a width the NPU was not configured to prepare. Each NPU step width prepares
+    /// its own static artifacts, so the compile refuses any other before it plans anything.
     #[error("a step of width {width} is not one of the widths the NPU prepares: {configured:?}")]
     StepWidth {
         /// The step's width: its position slot's element count.
@@ -308,12 +308,14 @@ pub enum Sink {
     Scratch(ScratchId),
 }
 
-/// The explicit buffer binding of one [`Dispatch`]: its data reads in param order and its one write.
+/// The explicit buffer binding of one [`Dispatch`]: its data reads in param order, its side writes and output
+/// write, and any trailing AIE tile-local mutable scratch parameters (which have no host buffer).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Binding {
     reads: Vec<Source>,
     side_writes: usize,
     write: Sink,
+    tile_scratch: usize,
 }
 
 impl Binding {
@@ -323,6 +325,7 @@ impl Binding {
             reads,
             side_writes: 0,
             write,
+            tile_scratch: 0,
         }
     }
 
@@ -341,6 +344,13 @@ impl Binding {
         }
     }
 
+    /// Attach `tile_scratch` trailing tile-local mutable scratch parameters (AIE `aie.buffer`s with no host
+    /// binding) after the output parameter.
+    pub(crate) fn with_tile_scratch(mut self, tile_scratch: usize) -> Self {
+        self.tile_scratch = tile_scratch;
+        self
+    }
+
     /// The data reads, in param order.
     pub fn reads(&self) -> &[Source] {
         &self.reads
@@ -356,6 +366,12 @@ impl Binding {
     /// The last write.
     pub fn write(&self) -> Sink {
         self.write
+    }
+
+    /// How many trailing tile-local mutable scratch parameters follow the output parameter (AIE cores only;
+    /// zero on every GPU dispatch).
+    pub(crate) fn tile_scratch(&self) -> usize {
+        self.tile_scratch
     }
 }
 
@@ -555,9 +571,10 @@ impl DispatchPlan {
                 reads,
                 side_writes,
                 write,
+                tile_scratch,
             } = &dispatch.binding;
             let meta = usize::from(!dispatch.launch.meta.is_empty());
-            let bound = reads.len() + meta + side_writes + 1;
+            let bound = reads.len() + meta + side_writes + 1 + tile_scratch;
             let params: Vec<_> = dispatch.body.params().collect();
             if params.len() != bound {
                 return Err(DispatchPlanError::ParamCount {

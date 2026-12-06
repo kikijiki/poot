@@ -46,7 +46,7 @@ use std::process::Command;
 
 pub use cache::{
     ArtifactTooLarge, CacheEnv, CachedArtifact, KernelCache, KernelId, KernelKey, WorkDir,
-    epoch as kernel_cache_epoch,
+    epoch as kernel_cache_epoch, record_entry_use, verdict_compiler_dir, verdict_entry_name,
 };
 pub use emit::{AIE_CORE_PROLOGUE, emit_llvm_ir};
 pub use handle::{

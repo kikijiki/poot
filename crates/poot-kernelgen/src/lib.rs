@@ -49,15 +49,15 @@ pub use block_top_k::{BlockTopKSpec, LANES as BLOCK_TOP_K_LANES};
 pub use error::{BodyResource, BodyStage, KernelGenError};
 pub use greedy_pick::GREEDY_PICK_SCRATCH_WORDS;
 pub use request::{
-    AieFragmentContraction, AieOp, AieRunPrograms, AieRunTiling, BodyUse, CastSpec,
-    CollapsedBroadcast, ConcatCut, ConcatInputCut, ContractionSpec, DenseTiledContraction,
-    ErrorBound, ExpertGroupSpec, Fold, FragmentUse, GatherCut, Generated, GreedyPickCut,
-    GreedyPickSpec, IndexedContraction, KernelLaunch, KernelRequest, KernelRequirements,
-    LaunchOwnership, MatmulShapes, NumericalContract, PackedContraction, PackedRequest, PackedRows,
-    PointwiseForm, PointwiseSpec, RopeKernelSpec, RowSpec, SerializedAccess, SerializedBinding,
-    SerializedGenerated, SliceCut, SliceGeom, TopKSpec, Transpose2dGeom, TransposeTileAxis,
-    UnmeasurableLds, ViewOperand, Workgroup, fold_groups, generate, index_bound, packed_threads,
-    pure_broadcast_shape, serialized_schedule,
+    AieFragmentContraction, AieFragmentStep, AieOp, AieRunPrograms, AieRunTiling, BodyUse,
+    CastSpec, CollapsedBroadcast, ConcatCut, ConcatInputCut, ContractionSpec,
+    DenseTiledContraction, ErrorBound, ExpertGroupSpec, Fold, FragmentUse, GatherCut, Generated,
+    GreedyPickCut, GreedyPickSpec, IndexedContraction, KernelLaunch, KernelRequest,
+    KernelRequirements, LaunchOwnership, MatmulShapes, NumericalContract, PackedContraction,
+    PackedRequest, PackedRows, PointwiseForm, PointwiseSpec, RopeKernelSpec, RowSpec,
+    SerializedAccess, SerializedBinding, SerializedGenerated, SliceCut, SliceGeom, TopKSpec,
+    Transpose2dGeom, TransposeTileAxis, UnmeasurableLds, ViewOperand, Workgroup, fold_groups,
+    generate, index_bound, packed_threads, pure_broadcast_shape, serialized_schedule,
 };
 pub use scan::{ScanKernel, ScanSpec};
 pub use stable_rank::{STABLE_RANK_MAX_LANES, StableRankSpec};

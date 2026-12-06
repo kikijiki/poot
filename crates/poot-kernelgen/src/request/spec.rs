@@ -2,10 +2,11 @@
 
 use super::{
     AttentionCombineSpec, AttentionRows, AttentionSpec, BinOp, BlockTopKSpec, Body, BufferStorage,
-    DenseTiledWeight, DeviceCaps, ELEMENTWISE_2D_WORKGROUP_SIZE, Epilogue, FragmentDtype,
-    FragmentOperand, FusedInput, FusedKernel, GemvActivation, KernelGenError, LaneStorage, Layout,
-    MovementSpec, OperandPrecision, PackedKernelSpec, RowKernel, Rvalue, ScanSpec, Schedule,
-    StableRankSpec, Statement, Ty, WeightFormat, WeightLayout, WmmaDtype, WmmaShape, with,
+    DenseTiledWeight, DeviceCaps, ELEMENTWISE_2D_WORKGROUP_SIZE, ElementKind, Epilogue,
+    FragmentDtype, FragmentOperand, FusedInput, FusedKernel, GemvActivation, KernelGenError,
+    LaneStorage, Layout, MovementSpec, OperandPrecision, PackedKernelSpec, RowKernel, Rvalue,
+    ScanSpec, Schedule, StableRankSpec, Statement, Ty, WeightFormat, WeightLayout, WmmaDtype,
+    WmmaShape, with,
 };
 
 /// A launch: the total thread grid `[x, y, z]` and the optional read-only `u32` metadata buffer a body
@@ -802,7 +803,66 @@ pub enum ContractionSpec {
     AieFragment(AieFragmentContraction),
 }
 
-/// One run's program of an AIE core's matrix-unit contraction: its operands as bound and the run's shapes.
+/// How one run of an AIE core's matrix-unit contraction loads its starting accumulator and stores its result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AieFragmentStep {
+    /// First (or only) step into an `F32` output buffer (`out: &mut [f32]`): zero accumulator, store `F32` to `out`.
+    FirstF32,
+    /// Carried step (`k_steps > 1`) into an `F32` output buffer (`out: &mut [f32]`): load `F32` from `out`, store `F32` to `out`.
+    CarriedF32,
+    /// Single-K-step (`k_steps == 1`) into a `BF16` output buffer (`out: &mut [bf16]`, no scratch): zero accumulator, narrow once to `BF16` into `out`.
+    SingleBf16,
+    /// First step of a K-streamed (`k_steps > 1`) `BF16` contraction (`out: &mut [bf16], scratch: &mut [f32]`): zero accumulator, store `F32` to `scratch`.
+    FirstScratchBf16,
+    /// Middle step (`1 .. k_steps - 1`) of a K-streamed (`k_steps > 2`) `BF16` contraction (`out: &mut [bf16], scratch: &mut [f32]`): load `F32` from `scratch`, store `F32` to `scratch`.
+    CarriedScratchBf16,
+    /// Final step (`k_steps - 1`) of a K-streamed (`k_steps > 1`) `BF16` contraction (`out: &mut [bf16], scratch: &mut [f32]`): load `F32` from `scratch`, narrow once to `BF16` into `out`.
+    LastScratchBf16,
+}
+
+impl AieFragmentStep {
+    /// Whether the body takes a 4th tile-local `F32` scratch parameter (`&mut [f32]`).
+    pub(crate) const fn has_scratch(self) -> bool {
+        matches!(
+            self,
+            Self::FirstScratchBf16 | Self::CarriedScratchBf16 | Self::LastScratchBf16
+        )
+    }
+
+    /// Whether the body loads the starting accumulator from its `F32` accumulator buffer (`out` or `scratch`).
+    pub(crate) const fn loads_accumulator(self) -> bool {
+        matches!(
+            self,
+            Self::CarriedF32 | Self::CarriedScratchBf16 | Self::LastScratchBf16
+        )
+    }
+
+    /// Whether the contraction's host-visible output buffer holds `BF16` elements (vs `F32`).
+    pub(crate) const fn is_bf16_output(self) -> bool {
+        !matches!(self, Self::FirstF32 | Self::CarriedF32)
+    }
+
+    /// The kernel-IR element type of the output buffer parameter (`param 3`).
+    pub(crate) const fn out_ty(self) -> Ty {
+        if self.is_bf16_output() {
+            Ty::BF16
+        } else {
+            Ty::F32
+        }
+    }
+
+    /// The host-visible element kind of the output binding.
+    pub(crate) const fn out_element(self) -> ElementKind {
+        if self.is_bf16_output() {
+            ElementKind::Bf16
+        } else {
+            ElementKind::F32
+        }
+    }
+}
+
+/// One run's program of an AIE core's matrix-unit contraction: its operands as bound, the run's shapes, and
+/// its step role (`first` / `carried` / `last`, `F32` or `BF16` output).
 #[derive(Clone, Debug, Hash)]
 pub struct AieFragmentContraction {
     /// How the left operand's run is bound.
@@ -813,8 +873,8 @@ pub struct AieFragmentContraction {
     pub b_transposed: bool,
     /// This run's operands and the whole output tile.
     pub shapes: MatmulShapes,
-    /// Whether the program adds to the partial sums the output tile holds (every run after the first).
-    pub carried: bool,
+    /// How this step starts its accumulator and stores its result.
+    pub step: AieFragmentStep,
 }
 
 impl ContractionSpec {
