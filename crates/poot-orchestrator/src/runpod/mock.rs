@@ -24,25 +24,6 @@ impl MockReply {
             body: body.into(),
         }
     }
-
-    pub(crate) fn problem(status: u16, detail: &str) -> Self {
-        Self::json(
-            status,
-            format!(r#"{{"title":"Error","status":{status},"detail":"{detail}"}}"#),
-        )
-    }
-
-    pub(crate) fn rate_limited(retry_after: Option<&str>, detail: &str) -> Self {
-        let mut headers = Vec::new();
-        if let Some(value) = retry_after {
-            headers.push(("Retry-After".to_string(), value.to_string()));
-        }
-        Self {
-            status: 429,
-            headers,
-            body: format!(r#"{{"title":"Too Many Requests","status":429,"detail":"{detail}"}}"#),
-        }
-    }
 }
 
 type CreateHook = Box<dyn FnMut(&serde_json::Value) -> Option<MockReply> + Send>;
@@ -389,15 +370,5 @@ impl Mock {
     /// How many recorded requests equal `request`.
     pub(crate) fn count(&self, request: &str) -> usize {
         self.requests().iter().filter(|r| *r == request).count()
-    }
-
-    /// The pods the mock has rented and not deleted.
-    pub(crate) fn rented(&self) -> Vec<(String, String)> {
-        self.state
-            .lock()
-            .unwrap()
-            .rented
-            .clone()
-            .unwrap_or_default()
     }
 }

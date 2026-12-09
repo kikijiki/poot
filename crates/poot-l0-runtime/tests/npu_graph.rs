@@ -190,7 +190,7 @@ fn a_recording_replays_over_new_inputs_and_refuses_what_is_not_its_own() {
     let foreign = other.alloc_host(2 * N).unwrap();
     assert!(matches!(
         builder.execute_graph(&graph, &[&a, &foreign, &out]),
-        Err(L0Error::ForeignResource { what: "buffer" })
+        Err(L0Error::ForeignResource { resource: "buffer" })
     ));
     let short = context.alloc_host(2 * N - 2).unwrap();
     assert!(matches!(
@@ -201,7 +201,9 @@ fn a_recording_replays_over_new_inputs_and_refuses_what_is_not_its_own() {
     let recording = builder.finish().unwrap();
     assert!(matches!(
         other.execute(&recording, Duration::from_secs(1)),
-        Err(L0Error::ForeignResource { what: "recording" })
+        Err(L0Error::ForeignResource {
+            resource: "recording",
+        })
     ));
 
     for round in 0..3 {

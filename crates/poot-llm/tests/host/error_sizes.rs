@@ -49,23 +49,25 @@ fn slice_one_error_types_stay_under_the_clippy_threshold() {
 }
 
 fn ptx_cause() -> poot_ptx_runtime::PtxError {
-    poot_ptx_runtime::PtxError::CudaUnavailable("t".to_string())
+    poot_ptx_runtime::PtxError::CudaUnavailable {
+        loader: "t".to_string(),
+    }
 }
 
-/// A4. Boxing must not change output: retitle any `#[error(..)]` touched by this card and the
-/// matching row fails on the literal.
+/// A4. Boxing keeps the cause as `source()` (the next row checks the chain); the wrapper's own message
+/// names only what failed, so retitling a `#[error(..)]` fails on this literal.
 #[test]
 fn boxing_a_cause_does_not_change_what_an_error_prints() {
     assert_eq!(
         poot_ptx_device::PtxGpuError::from(ptx_cause()).to_string(),
-        format!("ptx runtime: {}", ptx_cause())
+        "ptx runtime"
     );
     assert_eq!(
         poot_rocm_device::RocmGpuError::from(poot_rocm_runtime::RocmError::MissingSymbol {
             symbol: "t"
         })
         .to_string(),
-        "rocm runtime: hsa symbol missing: t"
+        "rocm runtime"
     );
 }
 
@@ -120,7 +122,9 @@ fn ptx_chain_links() -> Vec<(&'static str, Box<dyn Error>, Option<String>)> {
         // poot_ptx_device::PtxGpuError (crates/poot-ptx-device/src/lib.rs): 2 links, both explicit `#[source]`.
         source_row(
             "poot_ptx_device::PtxGpuError::Ptx -> poot_ptx_runtime::PtxError",
-            poot_ptx_runtime::PtxError::CudaUnavailable("t".to_string()),
+            poot_ptx_runtime::PtxError::CudaUnavailable {
+                loader: "t".to_string(),
+            },
             poot_ptx_device::PtxGpuError::from,
         ),
         source_row(
@@ -147,7 +151,9 @@ fn rocm_chain_links() -> Vec<(&'static str, Box<dyn Error>, Option<String>)> {
         ),
         source_row(
             "poot_rocm_device::RocmGpuError::Arch -> poot_target::ArchError",
-            poot_target::ArchError::NoGfxCode("t".to_string()),
+            poot_target::ArchError::NoGfxCode {
+                isa: "t".to_string(),
+            },
             poot_rocm_device::RocmGpuError::from,
         ),
     ]

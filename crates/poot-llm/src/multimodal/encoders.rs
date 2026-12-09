@@ -78,7 +78,7 @@ pub enum Pooling {
 #[derive(Debug, thiserror::Error)]
 pub enum PoolingError {
     /// The file exists but cannot be read.
-    #[error("pooling config {path}: {source}")]
+    #[error("pooling config {path}")]
     Unreadable {
         /// The `1_Pooling/config.json` that could not be read.
         path: PathBuf,
@@ -86,7 +86,7 @@ pub enum PoolingError {
         source: std::io::Error,
     },
     /// The file is not a JSON object.
-    #[error("pooling config {path}: {source}")]
+    #[error("pooling config {path}")]
     Malformed {
         /// The `1_Pooling/config.json` that did not parse.
         path: PathBuf,

@@ -2,7 +2,6 @@
 # Recorded gone through listing grace, not deleted twice, replacement succeeds with zero leaks.
 id = "p-ghost-pod"
 description = "Ghost pod vanishes with 404 on first get_pod; reconciled gone without double delete"
-mode = "provision_exec"
 seed = 104
 balance_usd = 20.0
 billing_mode = "PREPAID"
@@ -11,7 +10,6 @@ max_burn_usd_per_hour = 2.0
 spend_rate_limit = 80.0
 max_pod_age_min = 60
 provision_timeout_s = 120
-poll_interval_s = 15
 
 [[gpu_catalog]]
 id = "NVIDIA GeForce RTX 3090"

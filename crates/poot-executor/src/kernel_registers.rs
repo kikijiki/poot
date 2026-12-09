@@ -14,14 +14,14 @@ use poot_graph_plan::{
 use poot_target::KernelCompiler;
 
 /// Why a device has no registers for a kernel.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum KernelRegistersError {
     /// The device's compiler refused the kernel.
-    #[error("{0}")]
-    Refused(String),
+    #[error("the device's compiler refused the kernel")]
+    Refused(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The device or its driver failed outside compiling: a context, a query.
-    #[error("{0}")]
-    Device(String),
+    #[error("the device failed outside compiling")]
+    Device(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 /// A device's compiler, asked what a compiled kernel allocates (PTX: the driver's JIT and `cuFuncGetAttribute`).
@@ -74,10 +74,12 @@ impl CompiledRegisters for LoweredRegisters {
         let kernel = poot_codegen::kernel_handle(&probe.body, &artifact)
             .map_err(|error| refused(error.to_string()))?;
         self.device.registers(&kernel).map_err(|error| match error {
-            KernelRegistersError::Refused(reason) => refused(reason),
-            KernelRegistersError::Device(reason) => FeedbackError::Device {
+            KernelRegistersError::Refused(cause) => {
+                refused(poot_runtime_common::error_chain(&*cause))
+            }
+            KernelRegistersError::Device(cause) => FeedbackError::Device {
                 name: name(),
-                reason,
+                reason: poot_runtime_common::error_chain(&*cause),
             },
         })
     }

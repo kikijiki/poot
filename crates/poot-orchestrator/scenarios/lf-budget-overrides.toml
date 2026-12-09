@@ -1,0 +1,57 @@
+# LocalFault hold, overridden by the budget (design 6.3: "a halt or the budget overrides the hold").
+# Plan budget 0.165 USD pays for this pod up to its own deadline (grant + 1520 s + 900 s margin), but
+# the hold wants the pod alive until t=3300 - past that deadline - and admitting that extension would
+# push the plan over its budget, so the SpendGuard refuses it and the hold ends at once (around
+# t=1530), not at t=3300 and never past the 30-minute end. Mutation: skip the extension admission (or
+# its budget check) and the hold runs on until the scenario fails on the job end time.
+id = "lf-budget-overrides"
+description = "The plan budget cannot pay to hold the pod to the end of the LocalFault hold: the hold ends"
+seed = 132
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 5.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 120
+provision_timeout_s = 900
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+sweep_duration_secs = 4000
+
+[[jobs]]
+id = "job-lf-budget"
+kind = "bench"
+class_id = "class-lf"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+model = "qwen3-0.6b"
+repeats = 1
+job_budget_secs = 1520
+budget_usd = 0.165
+
+[[events]]
+kind = "local_fault"
+at_secs = 1500
+duration_secs = 600
+
+[expect]
+expect_no_halt = true
+pods_created_min = 1
+pods_created_max = 1
+max_tick_virtual_secs = 60
+job_states = { "job-lf-budget" = "failed" }
+causes = [{ job = "job-lf-budget", cause = "LocalFault", charged = false }]

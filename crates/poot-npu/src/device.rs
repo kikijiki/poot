@@ -159,10 +159,10 @@ fn region_limits(run_timeout: Duration) -> RegionLimits {
 #[derive(Debug, thiserror::Error)]
 pub enum XdnaError {
     /// A buffer refused a typed view (POOT-1450, [`poot_target::BufferStorage::view_elems`]).
-    #[error("view refused: {0}")]
+    #[error("view refused")]
     View(#[from] poot_target::ViewError),
     /// XRT failed: opening the device, allocating, syncing, loading or running.
-    #[error("XRT {operation}: {source}")]
+    #[error("XRT {operation}")]
     Xrt {
         /// The XRT call that failed.
         operation: &'static str,

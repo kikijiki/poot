@@ -231,14 +231,12 @@ fn spirv_refuses_bf16_and_declared_element_access() {
     let dir = work_dir("poot-fragment-probe-spirv-refusals");
     let out = artifact_path(&dir, "refused", CodegenTarget::SpirvVulkan);
     let bf16 = portable_probes(WmmaDtype::Bf16).remove(0).body("refused");
-    let error = compile(&bf16, CodegenTarget::SpirvVulkan, &out)
-        .unwrap_err()
-        .to_string();
+    let error = compile(&bf16, CodegenTarget::SpirvVulkan, &out).unwrap_err();
+    let error = poot_runtime_common::error_chain(&error);
     assert!(error.to_lowercase().contains("bf16"), "{error}");
     let element = declared_probes(WmmaDtype::F16).remove(0).body("refused");
-    let error = compile(&element, CodegenTarget::SpirvVulkan, &out)
-        .unwrap_err()
-        .to_string();
+    let error = compile(&element, CodegenTarget::SpirvVulkan, &out).unwrap_err();
+    let error = poot_runtime_common::error_chain(&error);
     assert!(
         error.contains("WmmaElemRead needs a declared accumulator layout"),
         "{error}"
@@ -255,9 +253,8 @@ fn nvptx_probes_lower_layouts_and_refuse_element_access() {
     }
     let dir = work_dir("poot-fragment-probe-nvptx");
     let element = declared_probes(WmmaDtype::F16).remove(0).body("refused");
-    let error = compile(&element, CodegenTarget::Nvptx, &dir.join("refused.ptx"))
-        .unwrap_err()
-        .to_string();
+    let error = compile(&element, CodegenTarget::Nvptx, &dir.join("refused.ptx")).unwrap_err();
+    let error = poot_runtime_common::error_chain(&error);
     assert!(
         error.contains("WmmaElemRead needs a declared accumulator layout"),
         "{error}"

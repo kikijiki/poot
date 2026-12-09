@@ -1,0 +1,57 @@
+# Scenario d (design 9.5): the model directory is missing after the replacement.
+# The first pod's downloads finish without writing the model twice: the setup is redone on that pod, the
+# second failure discards it, and on the new pod the setup is redone before any repeat runs (SC-017).
+id = "d-missing-model-dir"
+description = "Model dir never appears: setup redone, pod discarded, new pod sweeps from repeat 1"
+seed = 111
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 4.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 60
+provision_timeout_s = 900
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+# Pod 1: every download on it finishes without writing the model.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+sweep_duration_secs = 60
+empty_downloads = 2
+
+# Pod 2: healthy replacement; its first download writes the model.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+sweep_duration_secs = 60
+
+[[jobs]]
+id = "job-d"
+kind = "bench"
+model = "qwen3-0.6b"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+repeats = 2
+job_budget_secs = 1800
+
+[expect]
+outcome = "completed"
+pods_created_min = 2
+pods_created_max = 2
+max_tick_virtual_secs = 60
+job_states = { "job-d" = "done" }
+# Twice on the first pod: the redo, then the failure that discards the pod. Never charged (design 6.3).
+causes = [{ job = "job-d", cause = "SetupFault", count = 2, charged = false }]

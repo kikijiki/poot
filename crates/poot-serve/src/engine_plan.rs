@@ -457,14 +457,14 @@ impl EngineHealth {
 /// Why the server cannot start. Every variant exits non-zero before the listener binds.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StartupError {
-    #[error("open the {choice} device: {source}")]
+    #[error("open the {choice} device")]
     Device {
         choice: BackendChoice,
         #[source]
         source: DriverError,
     },
     /// A width split did not open: one of its two devices, which the source names, or the options themselves.
-    #[error("open the width split (--wide-device {wide}, --backend {narrow}): {source}")]
+    #[error("open the width split (--wide-device {wide}, --backend {narrow})")]
     Split {
         wide: BackendChoice,
         narrow: BackendChoice,
@@ -476,13 +476,13 @@ pub(crate) enum StartupError {
     #[error("the {} target refuses the model: {refusal:?}", backend_label(refusal.target))]
     Unsupported { refusal: Box<Refusal> },
     /// No candidate of the declared shape domain fits the device memory.
-    #[error("the workload does not fit the device memory: {0}")]
+    #[error("the workload does not fit the device memory")]
     Capacity(#[source] FitError<Candidate>),
     /// The prepared engine holds more than its plan, or more than the budget observed now.
-    #[error("the prepared engine is not admitted: {0}")]
+    #[error("the prepared engine is not admitted")]
     Admission(#[source] CapacityRefusal),
     /// No layer pipeline over the devices holds the model's weights.
-    #[error("the model has no balanced pipeline over the devices: {0}")]
+    #[error("the model has no balanced pipeline over the devices")]
     Pipeline(#[source] BalanceError),
     #[error(transparent)]
     Driver(DriverError),

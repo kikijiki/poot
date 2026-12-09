@@ -89,8 +89,11 @@ impl fmt::Display for BackendChoice {
 
 /// A `--backend` value that names no [`BackendChoice`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("unknown backend {0:?}: expected wgpu, rocm, ptx, vulkan, vpu, xdna or auto")]
-pub struct UnknownBackend(pub String);
+#[error("unknown backend {name:?}: expected wgpu, rocm, ptx, vulkan, vpu, xdna or auto")]
+pub struct UnknownBackend {
+    /// The name the caller asked for.
+    pub name: String,
+}
 
 /// The one parser of a backend name: every binary and the server take `--backend` through it.
 impl FromStr for BackendChoice {
@@ -105,7 +108,9 @@ impl FromStr for BackendChoice {
             "vpu" => Ok(BackendChoice::Vpu),
             "xdna" => Ok(BackendChoice::Xdna),
             "auto" => Ok(BackendChoice::Auto),
-            other => Err(UnknownBackend(other.to_string())),
+            other => Err(UnknownBackend {
+                name: other.to_string(),
+            }),
         }
     }
 }
@@ -681,7 +686,12 @@ mod name_tests {
     #[test]
     fn an_unknown_backend_name_is_refused_by_name() {
         let refused = "metal".parse::<BackendChoice>().unwrap_err();
-        assert_eq!(refused, UnknownBackend("metal".to_string()));
+        assert_eq!(
+            refused,
+            UnknownBackend {
+                name: "metal".to_string()
+            }
+        );
         assert!(refused.to_string().contains("\"metal\""), "{refused}");
     }
 }

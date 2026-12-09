@@ -648,7 +648,14 @@ mod tests {
             }
         }
         let err = (ENTRY.build)(&fx.raw(), &store.build()).unwrap_err();
-        assert!(err.to_string().contains("lm_head.weight"), "{err}");
+        let mut text = err.to_string();
+        let mut source = std::error::Error::source(&err);
+        while let Some(cause) = source {
+            text.push_str(": ");
+            text.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        assert!(text.contains("lm_head.weight"), "{text}");
     }
 
     #[test]

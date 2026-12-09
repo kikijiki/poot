@@ -12,7 +12,11 @@
 //!
 //! One launch must take the device far longer than the host takes to submit it: a call that waits for a launch is
 //! then much slower than one that does not. The cost of a call that waits for nothing is the median call of a
-//! short queue, too short to fill anything.
+//! short queue, too short to fill anything. When that one reading comes within [`ALONE_OVER_SUBMIT`] of the
+//! launch alone, the window is read once more and the refusal rests on the second reading alone: a transient
+//! that inflated the first window is not the run's submission cost, while the two cases the guard exists for -
+//! a queue whose every call blocks, and a fixture whose launch is not ten times a quiet submission - read the
+//! same in both windows.
 //!
 //! The rule is on host times, so a slow call does not show what slowed it. Every queue over a bound is refused.
 //! When one or two slow calls that stand out from all the others account for that, the refusal is inconclusive
@@ -81,7 +85,8 @@ pub trait ReplayQueue {
 pub struct DeepQueueTiming {
     /// One launch run alone: from its call to the end of the synchronize after it.
     alone: Duration,
-    /// The median call of the short queue.
+    /// The median call of the short window: its second reading when the first came within
+    /// [`ALONE_OVER_SUBMIT`] of the launch alone and was read again.
     submit: Duration,
     /// Each call of the deep queue.
     calls: Vec<Duration>,
@@ -121,6 +126,19 @@ fn timed_call<Q: ReplayQueue>(queue: &mut Q) -> Result<Call, Q::Error> {
     Ok(Call { wall, moved })
 }
 
+/// Replay [`SHORT_REPLAYS`] calls of a short queue with a synchronize after them: the calls and their median
+/// wall time - what a call costs when it waits for nothing.
+fn short_window<Q: ReplayQueue>(queue: &mut Q) -> Result<(Vec<Call>, Duration), Q::Error> {
+    let mut short = Vec::with_capacity(SHORT_REPLAYS as usize);
+    for _ in 0..SHORT_REPLAYS {
+        short.push(timed_call(queue)?);
+    }
+    queue.synchronize()?;
+    let mut walls: Vec<Duration> = short.iter().map(|call| call.wall).collect();
+    walls.sort();
+    Ok((short, walls[walls.len() / 2]))
+}
+
 /// Replay once to warm up, once alone, a short queue, then 4096 times with no synchronize between the calls.
 pub fn measure_deep_launch_queue<Q: ReplayQueue>(
     queue: &mut Q,
@@ -134,14 +152,16 @@ pub fn measure_deep_launch_queue<Q: ReplayQueue>(
     queue.synchronize()?;
     let alone = queue.now() - started;
 
-    let mut short = Vec::new();
-    for _ in 0..SHORT_REPLAYS {
-        short.push(timed_call(queue)?);
+    let (mut short, mut submit) = short_window(queue)?;
+    // One re-read when the first window refuses the margin: its median can be inflated by a transient
+    // (a host stall, a clock dip) that the deep queue, seconds long, never shows. The refusal then rests
+    // on the second reading alone; both cases `NoMargin` exists for read the same in every window, so a
+    // re-read cannot let either through.
+    if alone < submit * ALONE_OVER_SUBMIT {
+        let (reread, quiet) = short_window(queue)?;
+        short = reread;
+        submit = quiet;
     }
-    queue.synchronize()?;
-    let mut walls: Vec<Duration> = short.iter().map(|call| call.wall).collect();
-    walls.sort();
-    let submit = walls[walls.len() / 2];
 
     queue.begin_step()?;
     let mut deep = Vec::with_capacity(DEEP_REPLAYS as usize);
@@ -717,6 +737,9 @@ mod tests {
         synchronizes_after: usize,
         /// Replays the host stalls: the call of the deep queue, and for how long.
         stalls: &'static [(usize, Duration)],
+        /// Absolute replay numbers (1-based: 1 warm-up, 2 alone, 3.. the short window) the host stalls,
+        /// and for how long: a transient inside the short window itself.
+        short_stalls: &'static [(usize, Duration)],
     }
 
     /// A driver that never blocks, under a device that states a total for every call.
@@ -726,9 +749,14 @@ mod tests {
         states: States::Below(usize::MAX),
         synchronizes_after: usize::MAX,
         stalls: &[],
+        short_stalls: &[],
     };
 
-    /// The replays before the deep queue: the warm-up, the launch alone and the short queue.
+    /// The replays before the deep queue when the guard read its short window once: the warm-up, the
+    /// launch alone and the window's sixteen calls. Every test here reads a quiet window, so this holds
+    /// for the `States` cases below; deep stalls do not use it - `VirtualQueue` anchors them at the
+    /// second `begin_step`, where the deep queue actually starts, so a re-read's extra window cannot
+    /// shift them (`deep_stalls_anchor_where_the_deep_queue_starts`).
     const BEFORE_DEEP: usize = 2 + SHORT_REPLAYS as usize;
 
     /// A device that runs its launches one after another, and the host that submits them, on a virtual clock.
@@ -743,12 +771,23 @@ mod tests {
         ends: Vec<Duration>,
         /// The replays since the last synchronize.
         since_synchronize: usize,
+        /// The absolute replay number (1-based) of the deep queue's first call: anchored at the second
+        /// `begin_step`, which `measure_deep_launch_queue` issues after the short window and any re-read,
+        /// so a deep stall lands on the call it names however many replays the guard's windows read.
+        /// `usize::MAX` until then, which matches no replay.
+        deep_from: usize,
     }
 
     impl ReplayQueue for VirtualQueue {
         type Error = Infallible;
 
         fn begin_step(&mut self) -> Result<(), Infallible> {
+            // The first `begin_step` of `measure_deep_launch_queue` runs before any replay and anchors
+            // nothing; the second opens the deep queue - after the short window and any re-read - and
+            // anchors the deep stalls to the replay that follows it.
+            if !self.ends.is_empty() {
+                self.deep_from = self.ends.len() + 1;
+            }
             Ok(())
         }
 
@@ -760,8 +799,13 @@ mod tests {
             }
             self.now += self.submit;
             let replay = self.ends.len() + 1;
+            for &(at, by) in self.driver.short_stalls {
+                if replay == at {
+                    self.now += by;
+                }
+            }
             for &(deep_call, by) in self.driver.stalls {
-                if replay == BEFORE_DEEP + deep_call + 1 {
+                if replay == self.deep_from.saturating_add(deep_call) {
                     self.now += by;
                 }
             }
@@ -812,6 +856,7 @@ mod tests {
             now: Duration::ZERO,
             ends: Vec::new(),
             since_synchronize: 0,
+            deep_from: usize::MAX,
         };
         let Ok(timing) = measure_deep_launch_queue(&mut queue);
         timing
@@ -970,6 +1015,90 @@ mod tests {
             "{refusal}"
         );
         assert!(refusal.to_string().contains("every call blocks"));
+    }
+
+    /// A short window inflated by a transient must not refuse the run: the guard reads the window once more
+    /// and the refusal rests on the second reading, whose median the rest of the run agrees with. Mutation:
+    /// judge on the first reading alone (drop the re-read from `measure_deep_launch_queue`); the queue is
+    /// refused as `NoMargin` on a median that nothing else in the run supports.
+    #[test]
+    fn a_transiently_inflated_short_window_is_reread_before_it_refuses() {
+        judge(Driver {
+            // Eight of the sixteen short-window calls (replays 3 to 10) each inflate by 500 us, so that
+            // window's median reads 505 us against an alone of 65 us - a reading the guard would refuse.
+            short_stalls: const {
+                &[
+                    (3, us(500)),
+                    (4, us(500)),
+                    (5, us(500)),
+                    (6, us(500)),
+                    (7, us(500)),
+                    (8, us(500)),
+                    (9, us(500)),
+                    (10, us(500)),
+                ]
+            },
+            ..NEVER_BLOCKS
+        })
+        .unwrap();
+    }
+
+    /// A fixture whose launch is not [`ALONE_OVER_SUBMIT`] times a quiet submission is refused, whichever
+    /// window reads it: the re-read returns the same quiet cost, so it cannot let a too-light fixture through.
+    #[test]
+    fn a_fixture_that_is_not_ten_times_its_submission_is_refused_as_too_light() {
+        let refusal = judge_at(NEVER_BLOCKS, us(5), us(20), us(10)).unwrap_err();
+        assert!(
+            matches!(refusal, QueueRefusal::NoMargin { .. }),
+            "{refusal}"
+        );
+        assert!(
+            refusal.to_string().contains("fixture is too light"),
+            "{refusal}"
+        );
+    }
+
+    /// Deep stalls land where the deep queue starts, however many replays the guard's windows read: the
+    /// queue anchors them at the second `begin_step`, which `measure_deep_launch_queue` issues after the
+    /// short window and any re-read, so a re-read's extra window cannot shift them (the `BEFORE_DEEP`
+    /// count covers the no-re-read case only). Mutation: index the stalls at `BEFORE_DEEP + deep_call + 1`
+    /// again; with a re-read's thirty-four replays ahead of the queue the stall fires inside the windows
+    /// and this test fails.
+    #[test]
+    fn deep_stalls_anchor_where_the_deep_queue_starts() {
+        for windows_read in [0usize, 1] {
+            let mut queue = VirtualQueue {
+                driver: Driver {
+                    stalls: const { &[(0, us(500))] },
+                    ..NEVER_BLOCKS
+                },
+                submit: us(5),
+                execute: us(50),
+                sync: us(10),
+                now: Duration::ZERO,
+                ends: Vec::new(),
+                since_synchronize: 0,
+                deep_from: usize::MAX,
+            };
+            queue.begin_step().expect("begin");
+            let pre = 2 + SHORT_REPLAYS as usize + windows_read * SHORT_REPLAYS as usize;
+            for _ in 0..pre {
+                queue.replay().expect("window replay");
+            }
+            assert_eq!(
+                queue.now,
+                us(5) * pre as u32,
+                "windows read: {windows_read}: the deep stall must not fire before the queue opens"
+            );
+            queue.begin_step().expect("open the deep queue");
+            let before = queue.now;
+            queue.replay().expect("the deep queue's first call");
+            assert_eq!(
+                queue.now,
+                before + us(5) + us(500),
+                "windows read: {windows_read}: the stall fires on the deep queue's first call"
+            );
+        }
     }
 
     /// A device that synchronizes inside every replay once more than 64 have run, and states its total unmoved,

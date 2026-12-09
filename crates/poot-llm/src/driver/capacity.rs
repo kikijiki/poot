@@ -868,7 +868,7 @@ pub enum FitError<C: std::fmt::Debug> {
         rejected: Vec<Rejected<C>>,
     },
     /// The planner failed for a reason no other candidate escapes.
-    #[error("planning failed: {0}")]
+    #[error("planning failed")]
     Plan(#[source] CandidatePlanError),
     /// A footprint could not be composed.
     #[error(transparent)]
@@ -1559,7 +1559,7 @@ enum PlanningError {
     #[error("a planning device executes nothing")]
     Executes,
     /// An arena buffer refused a typed view, as an executing device would.
-    #[error("view refused: {0}")]
+    #[error("view refused")]
     View(#[from] poot_target::ViewError),
 }
 

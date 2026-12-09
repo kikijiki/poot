@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::clock::{LISTING_GRACE_SECS, Timestamp};
+use crate::db::attempts::FailureCause;
 use crate::db::{
     BackoffRow, GpuClassConfig, Halt, JobKind, JobState, Lease, OpenIntent, PodStop, PoolJob,
     PoolOperation, PoolPod, PoolPodState,
@@ -157,9 +158,19 @@ pub(crate) enum Action {
     CancelJobGiveUp { job_id: String, reason: String },
     /// A pod is no longer listed past `LISTING_GRACE_SECS` (or reported `TERMINATED`): mark gone and requeue any
     /// leased job (without sending a redundant DELETE).
-    MarkPodGone { pod_id: String, reason: String },
+    MarkPodGone {
+        pod_id: String,
+        cause: FailureCause,
+        reason: String,
+    },
     /// Transition pod to `TERMINATING` (revoking any lease and requeueing its job) and send `DELETE /v2/pods/{id}`.
-    TerminatePod { pod_id: String, reason: String },
+    /// `cause` is the failure the pod's job (or the job it was rented for) records; `None` retires the pod by
+    /// policy (halt, maximum age, idle TTL, price cap, shape change).
+    TerminatePod {
+        pod_id: String,
+        cause: Option<FailureCause>,
+        reason: String,
+    },
     /// Retry `DELETE /v2/pods/{id}` on a pod already in `TERMINATING`.
     RetryDeletePod { pod_id: String },
     /// `GET /v2/pods/{id}` on a `BOOTING` pod observed `RUNNING` that has no SSH endpoint yet.
@@ -187,15 +198,16 @@ pub(crate) enum Action {
     /// Release a leased `exec`/`bench` job that has already transitioned to a terminal state (e.g. `Cancelled`),
     /// stopping any remote tmux session, cancelling in-flight uploads, ending the lease, and returning the pod
     /// to `IDLE`.
-    ReleaseCancelledExec {
+    ReleaseCancelledJob {
         pod_id: String,
         job_id: String,
         token: i64,
         idle_deadline_at: i64,
         reason: String,
     },
-    /// Advance a leased `exec` job (`SETUP` uploads / `RUNNING` tmux session polling / completion & return to `IDLE`).
-    AdvanceExecJob {
+    /// Advance a leased `exec` or `bench` job (`SETUP` uploads / `RUNNING` tmux session polling / completion & return to
+    /// `IDLE`).
+    AdvanceLeasedJob {
         pod_id: String,
         job_id: String,
         token: i64,
@@ -217,6 +229,28 @@ pub(crate) enum Action {
     /// Provision one new pod for `class_id` (pool of one: only when class has queued job, no live pod, no open
     /// intent, no halt, and backoff expired).
     CreatePod { class_id: String, job_id: String },
+}
+
+impl Action {
+    /// A short name for the action's kind: what a crash boundary is called in the simulator.
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Alarm { .. } => "alarm",
+            Self::CancelJobGiveUp { .. } => "cancel_give_up",
+            Self::MarkPodGone { .. } => "mark_pod_gone",
+            Self::TerminatePod { .. } => "terminate_pod",
+            Self::RetryDeletePod { .. } => "retry_delete",
+            Self::FetchBootingEndpoint { .. } => "fetch_endpoint",
+            Self::ProbeBootingPod { .. } => "probe_booting",
+            Self::HeartbeatLease { .. } => "heartbeat",
+            Self::ReleaseHold { .. } => "release_hold",
+            Self::ReleaseCancelledJob { .. } => "release_cancelled",
+            Self::AdvanceLeasedJob { .. } => "advance_job",
+            Self::ReconcileIdleDeadline { .. } => "reconcile_idle_deadline",
+            Self::GrantLease { .. } => "grant_lease",
+            Self::CreatePod { .. } => "create_pod",
+        }
+    }
 }
 
 /// Effective hourly price cap (USD/h) for `job` on `class`: the tighter of `class.max_price_per_hour`
@@ -323,6 +357,16 @@ fn pod_viable_for_queued_job(
     }
 }
 
+/// A pod that vanished or stopped: a boot fault while it booted (no job held it), `PodLost` once it was
+/// probed (design 6.2).
+fn lost_cause(state: PoolPodState) -> FailureCause {
+    if state == PoolPodState::Booting {
+        FailureCause::BootFault
+    } else {
+        FailureCause::PodLost
+    }
+}
+
 /// Pure reconciliation decision function (design 5 step 2).
 pub(crate) fn decide(
     world: &WorldSnapshot,
@@ -357,12 +401,14 @@ pub(crate) fn decide(
         h.kind.pod_stop() == PodStop::AfterGather && now_s >= h.at + policy.gather_window_secs
     });
 
-    // 3. Give-up deadline on queued jobs (`--give-up-after-min`, design 6.3).
+    // 3. Give-up deadline on queued jobs (`--give-up-after-min`, design 6.3 and 8.2: a run ends when it is
+    //    done, cancelled, or hits an error waiting cannot fix - a job BLOCKED behind a halt or a refused
+    //    floor that the user bounded is cancelled the same way).
     //    Hold `give_up_at` while an unleased pod of `job.class_id` is actively `Booting` (bounded by
     //    `pod.boot_deadline_at`) or ready in `Idle` to grant the lease on this tick.
     let mut expired_job_ids: HashSet<&str> = HashSet::new();
     for job in &world.jobs {
-        if job.state == JobState::Queued
+        if matches!(job.state, JobState::Queued | JobState::Blocked)
             && let Some(give_up_at) = job.give_up_at
             && now_s >= give_up_at
             && !world
@@ -431,6 +477,7 @@ pub(crate) fn decide(
         if stop_at_once || stop_after_gather_due {
             actions.push(Action::TerminatePod {
                 pod_id: pod.id.clone(),
+                cause: None,
                 reason: if stop_at_once {
                     "halt --now".to_string()
                 } else {
@@ -445,6 +492,7 @@ pub(crate) fn decide(
         if now_s >= pod.max_age_at {
             actions.push(Action::TerminatePod {
                 pod_id: pod.id.clone(),
+                cause: None,
                 reason: "maximum pod age reached".to_string(),
             });
             handled_pods.insert(pod.id.as_str());
@@ -460,6 +508,7 @@ pub(crate) fn decide(
                     if now_s - pod.created_at > LISTING_GRACE_SECS {
                         actions.push(Action::MarkPodGone {
                             pod_id: pod.id.clone(),
+                            cause: lost_cause(pod.state),
                             reason: "pod no longer listed by RunPod".to_string(),
                         });
                         handled_pods.insert(pod.id.as_str());
@@ -470,6 +519,7 @@ pub(crate) fn decide(
                     PodStatus::Terminated => {
                         actions.push(Action::MarkPodGone {
                             pod_id: pod.id.clone(),
+                            cause: lost_cause(pod.state),
                             reason: "RunPod reported pod TERMINATED".to_string(),
                         });
                         handled_pods.insert(pod.id.as_str());
@@ -479,10 +529,11 @@ pub(crate) fn decide(
                         // Design 4.1 & 6.2: EXITED goes straight to TERMINATING (stopped pod bills disk).
                         actions.push(Action::TerminatePod {
                             pod_id: pod.id.clone(),
+                            cause: Some(lost_cause(pod.state)),
                             reason: if pod.state == PoolPodState::Booting {
-                                "BootFault: pod EXITED during boot".to_string()
+                                "pod EXITED during boot".to_string()
                             } else {
-                                "PodLost: pod EXITED".to_string()
+                                "pod EXITED".to_string()
                             },
                         });
                         handled_pods.insert(pod.id.as_str());
@@ -491,10 +542,15 @@ pub(crate) fn decide(
                     PodStatus::Error => {
                         actions.push(Action::TerminatePod {
                             pod_id: pod.id.clone(),
-                            reason: if pod.state == PoolPodState::Booting {
-                                "BootFault: pod ERROR during boot".to_string()
+                            cause: Some(if pod.state == PoolPodState::Booting {
+                                FailureCause::BootFault
                             } else {
-                                "HostFault: pod ERROR".to_string()
+                                FailureCause::HostFault
+                            }),
+                            reason: if pod.state == PoolPodState::Booting {
+                                "pod ERROR during boot".to_string()
+                            } else {
+                                "pod ERROR".to_string()
                             },
                         });
                         handled_pods.insert(pod.id.as_str());
@@ -505,8 +561,9 @@ pub(crate) fn decide(
                     {
                         actions.push(Action::TerminatePod {
                             pod_id: pod.id.clone(),
+                            cause: Some(FailureCause::PodLost),
                             reason: format!(
-                                "PodLost: pod restarted into {} while {:?}",
+                                "pod restarted into {} while {:?}",
                                 obs.status, pod.state
                             ),
                         });
@@ -533,7 +590,8 @@ pub(crate) fn decide(
                 if now_s >= pod.boot_deadline_at {
                     actions.push(Action::TerminatePod {
                         pod_id: pod.id.clone(),
-                        reason: "BootFault: boot deadline exceeded".to_string(),
+                        cause: Some(FailureCause::BootFault),
+                        reason: "boot deadline exceeded".to_string(),
                     });
                     handled_pods.insert(pod.id.as_str());
                     continue;
@@ -541,10 +599,8 @@ pub(crate) fn decide(
                 if pod.ssh_fail_count >= MAX_BOOT_SSH_FAILS {
                     actions.push(Action::TerminatePod {
                         pod_id: pod.id.clone(),
-                        reason: format!(
-                            "BootFault: SSH did not answer after {} probes",
-                            pod.ssh_fail_count
-                        ),
+                        cause: Some(FailureCause::BootFault),
+                        reason: format!("SSH did not answer after {} probes", pod.ssh_fail_count),
                     });
                     handled_pods.insert(pod.id.as_str());
                     continue;
@@ -581,24 +637,28 @@ pub(crate) fn decide(
                 if halted {
                     actions.push(Action::TerminatePod {
                         pod_id: pod.id.clone(),
+                        cause: None,
                         reason: "halt latched: deleting idle pod".to_string(),
                     });
                     handled_pods.insert(pod.id.as_str());
                 } else if let Some(reason) = shape_mismatch {
                     actions.push(Action::TerminatePod {
                         pod_id: pod.id.clone(),
+                        cause: None,
                         reason,
                     });
                     handled_pods.insert(pod.id.as_str());
                 } else if idle_expired {
                     actions.push(Action::TerminatePod {
                         pod_id: pod.id.clone(),
+                        cause: None,
                         reason: format!("idle TTL ({idle_ttl_secs}s) expired with no queued jobs"),
                     });
                     handled_pods.insert(pod.id.as_str());
                 } else if deadline_passed {
                     actions.push(Action::TerminatePod {
                         pod_id: pod.id.clone(),
+                        cause: None,
                         reason: "idle pod deadline reached".to_string(),
                     });
                     handled_pods.insert(pod.id.as_str());
@@ -630,6 +690,7 @@ pub(crate) fn decide(
                     } else {
                         actions.push(Action::TerminatePod {
                             pod_id: pod.id.clone(),
+                            cause: None,
                             reason: if pod.cost_per_hr.is_none() {
                                 "idle pod has no recorded hourly price while price cap is set"
                                     .to_string()
@@ -646,6 +707,7 @@ pub(crate) fn decide(
                     // Leased pod with no live lease -> terminate or re-probe back to idle.
                     actions.push(Action::TerminatePod {
                         pod_id: pod.id.clone(),
+                        cause: None,
                         reason: "leased pod has no active lease row".to_string(),
                     });
                     handled_pods.insert(pod.id.as_str());
@@ -678,7 +740,7 @@ pub(crate) fn decide(
                             .is_some_and(|j| !j.state.is_terminal());
                         if !job_live {
                             let idle_dl = idle_pod_deadline(now_s, idle_ttl_secs, pod.max_age_at);
-                            actions.push(Action::ReleaseCancelledExec {
+                            actions.push(Action::ReleaseCancelledJob {
                                 pod_id: pod.id.clone(),
                                 job_id: lease.job_id.clone(),
                                 token: lease.token,
@@ -694,7 +756,7 @@ pub(crate) fn decide(
                                     new_expires_at: now_s + LEASE_EXPIRY_WINDOW_SECS,
                                 });
                             }
-                            actions.push(Action::AdvanceExecJob {
+                            actions.push(Action::AdvanceLeasedJob {
                                 pod_id: pod.id.clone(),
                                 job_id: lease.job_id.clone(),
                                 token: lease.token,
@@ -723,6 +785,7 @@ pub(crate) fn decide(
         {
             actions.push(Action::MarkPodGone {
                 pod_id: lease.pod_id.clone(),
+                cause: FailureCause::PodLost,
                 reason: "pod missing or terminated while lease active".to_string(),
             });
         }
@@ -823,6 +886,13 @@ mod tests {
             updated_at: created_at,
             started_at: None,
             ended_at: None,
+            model: None,
+            set_id: None,
+            host_identity: None,
+            repeats: 1,
+            repeats_gathered: 0,
+            attempts_charged: 0,
+            retry_after: None,
         }
     }
 
@@ -857,6 +927,7 @@ mod tests {
             ssh_fail_count: 0,
             terminated_reason: None,
             created_shape: Some(crate::db::PodShapeSnapshot::from_class(&sample_class())),
+            created_for_job: None,
         }
     }
 
@@ -963,7 +1034,7 @@ mod tests {
         );
         assert!(matches!(
             at_ttl.as_slice(),
-            [Action::TerminatePod { pod_id, reason }] if pod_id == "pod-1" && reason.contains("idle TTL")
+            [Action::TerminatePod { pod_id, reason, .. }] if pod_id == "pod-1" && reason.contains("idle TTL")
         ));
 
         // EXITED pod goes straight to TERMINATING even while within TTL.
@@ -980,7 +1051,7 @@ mod tests {
         );
         assert!(matches!(
             exited.as_slice(),
-            [Action::TerminatePod { pod_id, reason }] if pod_id == "pod-1" && reason.contains("EXITED")
+            [Action::TerminatePod { pod_id, reason, .. }] if pod_id == "pod-1" && reason.contains("EXITED")
         ));
 
         // Halt blocks new creates.
@@ -1259,5 +1330,146 @@ mod tests {
                 "case {label} must terminate mismatched idle pod instead of leasing it; got {actions:?}"
             );
         }
+    }
+
+    /// Design 6.3: every refused pass waits 1.5x the one before (20 s, 30 s, 45 s, 68 s, ...), capped at
+    /// five minutes. Mutations: linear growth, or no cap, and the vector below is red.
+    #[test]
+    fn the_backoff_grows_by_half_each_pass_and_stops_at_five_minutes() {
+        let got: Vec<i64> = (0..10)
+            .map(|pass| capacity_backoff_secs(pass, 0.0))
+            .collect();
+        assert_eq!(got, [20, 30, 45, 68, 101, 152, 228, 300, 300, 300]);
+    }
+
+    /// The same rule as the engine applies it: each pass waits strictly longer than the one before (up to the
+    /// cap) and the jitter stays within 10 % of the base. Mutation: pass the jitter unclamped or drop the
+    /// growth, and one of the bounds below goes red.
+    #[test]
+    fn capacity_refused_for_several_passes_is_waited_out_with_growing_pauses() {
+        let base: Vec<i64> = (0..7)
+            .map(|pass| capacity_backoff_secs(pass, 0.0))
+            .collect();
+        for pair in base.windows(2) {
+            assert!(
+                pair[1] > pair[0],
+                "each pass waits longer than the last: {base:?}"
+            );
+        }
+        assert_eq!(base.last(), Some(&228), "still growing below the cap");
+        assert_eq!(
+            capacity_backoff_secs(8, 0.0),
+            300,
+            "five minutes is the cap"
+        );
+
+        let jittered: Vec<i64> = (0..7)
+            .map(|pass| capacity_backoff_secs(pass, 1.0))
+            .collect();
+        for (pass, (b, j)) in base.iter().zip(jittered.iter()).enumerate() {
+            let over = j - b;
+            assert!(
+                over >= 0 && over * 10 <= b + 5,
+                "pass {pass}: {over}s of jitter must stay within 10 % of {b}s"
+            );
+        }
+    }
+
+    /// A halt whose kind stops pods after the gather window lets a leased sweep keep running until
+    /// [`HALT_GATHER_WINDOW_SECS`] from the latch has passed and then terminates the pod with that reason; a
+    /// `--now` halt terminates at once. Mutation: drop the `now_s >= h.at + policy.gather_window_secs`
+    /// comparison and the pod is deleted a window early (the first assertion is red).
+    #[test]
+    fn a_latched_halt_gathers_for_the_window_then_deletes() {
+        let t0 = 1_800_000_000;
+        let mut classes = HashMap::new();
+        classes.insert("rtx3090".to_string(), sample_class());
+        let world = |halts: Vec<Halt>| WorldSnapshot {
+            halts,
+            open_intents: vec![],
+            classes: classes.clone(),
+            pods: vec![sample_pod(PoolPodState::Leased, t0 + 20)],
+            leases: vec![crate::db::Lease {
+                token: 7,
+                pod_id: "pod-1".to_string(),
+                job_id: "bench-1".to_string(),
+                kind: JobKind::Bench,
+                holder: None,
+                state: crate::db::LeaseState::Active,
+                granted_at: t0 + 20,
+                heartbeat_at: t0 + 20,
+                expires_at: t0 + 20 + 600,
+                deadline_at: t0 + 20 + 1800,
+                extended: false,
+                ended_at: None,
+                end_reason: None,
+            }],
+            jobs: vec![sample_job("bench-1", JobKind::Bench, t0, 1800)],
+            operations: vec![],
+            backoffs: HashMap::new(),
+            observed_pods: Some(HashMap::from([(
+                "pod-1".to_string(),
+                ObservedPod {
+                    status: PodStatus::Running,
+                },
+            )])),
+            list_failing_since: None,
+            is_leader: true,
+        };
+        let terminated = |actions: &[Action]| {
+            actions.iter().find_map(|action| match action {
+                Action::TerminatePod { pod_id, reason, .. } if pod_id == "pod-1" => {
+                    Some(reason.clone())
+                }
+                _ => None,
+            })
+        };
+        let after_gather = Halt {
+            kind: HaltKind::Payment,
+            pod_id: None,
+            reason: "402 mid-plan".to_string(),
+            at: t0,
+        };
+
+        // One second short of the window the leased sweep keeps running (its repeats gather).
+        let actions = decide(
+            &world(vec![after_gather.clone()]),
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0 + HALT_GATHER_WINDOW_SECS - 1),
+        );
+        assert_eq!(
+            terminated(&actions),
+            None,
+            "the pod must not be deleted before the window: {actions:?}"
+        );
+
+        // At the window it is deleted, and the reason says why.
+        let actions = decide(
+            &world(vec![after_gather]),
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0 + HALT_GATHER_WINDOW_SECS),
+        );
+        assert_eq!(
+            terminated(&actions).as_deref(),
+            Some("halt gather window elapsed"),
+            "{actions:?}"
+        );
+
+        // `halt --now` deletes at once, window or not.
+        let actions = decide(
+            &world(vec![Halt {
+                kind: HaltKind::Now,
+                pod_id: None,
+                reason: "stop now".to_string(),
+                at: t0,
+            }]),
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0),
+        );
+        assert_eq!(
+            terminated(&actions).as_deref(),
+            Some("halt --now"),
+            "{actions:?}"
+        );
     }
 }

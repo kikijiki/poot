@@ -1,0 +1,68 @@
+# Design 4.6 (ADR-0121 stage 4): host keys with discard on landing.
+# Pod 1's probe fails on the class uplink floor after its hardware was probed, so its host key
+# `(data center, ssh host, probed GPU + driver + host CPU)` is recorded with a 24-hour window. Pod 2
+# lands on the SAME physical host (same data center, same ssh host, same probed hardware) and is
+# discarded at its first probe, counting as a capacity miss (a `Capacity` attempt and a class backoff)
+# - discard on landing, never exclude on create. Pod 3, on another host, runs the job. The 24-hour
+# expiry of the key itself is unit-tested on the real `Db::record_host_key` / `Db::active_host_key`
+# entry points in `db::hostkeys::tests`.
+id = "hk-discarded-on-landing"
+description = "A recorded host key discards the pod landing on it at its first probe, as a capacity miss"
+seed = 140
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 4.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 60
+provision_timeout_s = 900
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+# Pod 1: uplink 0.5 MB/s, below the class floor of 1.0: its probe fails after the hardware probe.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 0.5
+
+# Pod 2: the same physical host as pod 1 (its generated ssh host), healthy otherwise.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+ssh_host = "198.51.100.2"
+
+# Pod 3: another host (the default one host per pod): runs the job.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+
+[[jobs]]
+id = "job-hk"
+kind = "exec"
+class_id = "class-hk"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo hk"
+job_budget_secs = 1800
+
+[expect]
+outcome = "completed"
+pods_created_min = 3
+pods_created_max = 3
+max_tick_virtual_secs = 60
+job_states = { "job-hk" = "done" }
+causes = [
+    { job = "job-hk", cause = "Unhealthy", charged = false },
+    { job = "job-hk", cause = "Capacity", charged = false },
+]

@@ -167,7 +167,11 @@ impl PodShell for SimShell {
                 }
                 Ok(PodReply::DeadlineWritten(ts))
             }
-            PodOp::Upload { local, sha256, .. } => {
+            PodOp::Upload {
+                local,
+                remote,
+                sha256,
+            } => {
                 let bytes = std::fs::metadata(local)
                     .map(|m| m.len())
                     .unwrap_or(1_000_000);
@@ -182,6 +186,12 @@ impl PodShell for SimShell {
                 };
                 if cached {
                     self.charge(Duration::from_millis(200), deadline)?;
+                    let mut st = self.world.state();
+                    if let Some(pod) = st.pods.iter_mut().find(|p| p.id == self.pod_id) {
+                        pod.bench
+                            .installed
+                            .insert(remote.to_string(), sha256.to_string());
+                    }
                     return Ok(PodReply::Uploaded {
                         bytes,
                         cached: true,
@@ -193,6 +203,9 @@ impl PodShell for SimShell {
                 let mut st = self.world.state();
                 if let Some(pod) = st.pods.iter_mut().find(|p| p.id == self.pod_id) {
                     pod.cached_uploads.insert(sha256.to_string(), bytes);
+                    pod.bench
+                        .installed
+                        .insert(remote.to_string(), sha256.to_string());
                 }
                 Ok(PodReply::Uploaded {
                     bytes,
@@ -209,35 +222,93 @@ impl PodShell for SimShell {
                     .iter_mut()
                     .find(|p| p.id == self.pod_id)
                     .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
-                let (duration, sets, exit_code) = match job {
-                    Detached::Download { .. } => (Duration::from_secs(60), Vec::new(), 0),
-                    Detached::Convert { .. } => (Duration::from_secs(30), Vec::new(), 0),
-                    Detached::Sweep { args } => {
-                        let sets: Vec<String> = args
-                            .windows(2)
-                            .filter(|w| w[0] == "--set")
-                            .map(|w| w[1].clone())
-                            .collect();
-                        let sets = if sets.is_empty() {
-                            vec![format!("{session}-r1")]
-                        } else {
-                            sets
-                        };
-                        (pod.sweep_duration, sets, 0)
-                    }
-                    Detached::Exec { .. } => (pod.exec_duration, Vec::new(), pod.exec_exit_code),
+                let mut new = SimSession {
+                    finishes_at: tick,
+                    exit_code: 0,
+                    stopped: false,
+                    produces: Vec::new(),
+                    log_path: None,
+                    final_log: String::new(),
+                    finalized: false,
+                    creates_dir: None,
+                    started_at: tick,
                 };
-                let finishes_at = tick.saturating_add(duration);
-                clock.schedule_event(finishes_at);
-                pod.sessions.insert(
-                    session.to_string(),
-                    SimSession {
-                        finishes_at,
-                        exit_code,
-                        stopped: false,
-                        produces_sets: sets,
-                    },
-                );
+                match job {
+                    Detached::Download { dest, log_file, .. } => {
+                        pod.bench.downloads_started += 1;
+                        let knobs = pod.bench.knobs.clone();
+                        let empty = pod.bench.downloads_started <= knobs.empty_downloads;
+                        new.finishes_at = tick.saturating_add(Duration::from_secs(60));
+                        new.exit_code = knobs.download_exit_code;
+                        if knobs.download_exit_code != 0 {
+                            new.final_log = knobs.download_log;
+                        } else if !empty {
+                            new.creates_dir = Some((*dest).to_string());
+                        }
+                        new.log_path = Some((*log_file).to_string());
+                    }
+                    Detached::Convert { log_file, .. } => {
+                        new.finishes_at = tick.saturating_add(Duration::from_secs(30));
+                        new.log_path = Some((*log_file).to_string());
+                    }
+                    Detached::Sweep(spec) => {
+                        let knobs = pod.bench.knobs.clone();
+                        let failing = knobs.sweep_exit_code != 0
+                            && (knobs.sweep_failures == 0
+                                || pod.bench.sweep_failures_used < knobs.sweep_failures);
+                        if failing {
+                            pod.bench.sweep_failures_used += 1;
+                        }
+                        let to_run: Vec<u32> = (1..=spec.repeats)
+                            .filter(|n| !spec.skip_repeats.contains(n))
+                            .collect();
+                        let per_repeat = pod
+                            .sweep_duration
+                            .checked_div(spec.repeats.max(1))
+                            .unwrap_or(pod.sweep_duration)
+                            .max(Duration::from_secs(1));
+                        let produced = if failing {
+                            (knobs.fail_after_repeats as usize).min(to_run.len())
+                        } else {
+                            to_run.len()
+                        };
+                        for (i, n) in to_run.iter().take(produced).enumerate() {
+                            let dir = if spec.repeats == 1 {
+                                spec.run_id.to_string()
+                            } else {
+                                format!("{}-r{n}", spec.run_id)
+                            };
+                            let at = tick.saturating_add(per_repeat * (i as u32 + 1));
+                            new.produces.push((dir, at));
+                        }
+                        let steps = if failing {
+                            produced + 1
+                        } else {
+                            produced.max(1)
+                        };
+                        new.finishes_at = tick.saturating_add(per_repeat * steps as u32);
+                        new.exit_code = if failing { knobs.sweep_exit_code } else { 0 };
+                        new.final_log = if failing {
+                            knobs.sweep_log.clone()
+                        } else {
+                            String::new()
+                        };
+                        new.log_path = Some(spec.log_file.to_string());
+                        pod.bench.logs.insert(
+                            spec.log_file.to_string(),
+                            format!("[progress] sweep of {} started\n", spec.model),
+                        );
+                    }
+                    Detached::Exec { .. } => {
+                        new.finishes_at = tick.saturating_add(pod.exec_duration);
+                        new.exit_code = pod.exec_exit_code;
+                    }
+                }
+                clock.schedule_event(new.finishes_at);
+                for (_, at) in &new.produces {
+                    clock.schedule_event(*at);
+                }
+                pod.sessions.insert(session.to_string(), new);
                 Ok(PodReply::DetachedStarted {
                     session: session.to_string(),
                 })
@@ -246,6 +317,13 @@ impl PodShell for SimShell {
                 self.charge(Duration::from_millis(300), deadline)?;
                 self.world.sync();
                 let tick = self.world.clock().monotonic();
+                // This machine failed while polling a bench session (a local parse/permission error, the
+                // `PodError::Local` classification of stage 4's LocalFault hold); only the window drives it.
+                if session.starts_with("bench-") && self.world.local_fault_active(tick) {
+                    return Err(PodError::Local(format!(
+                        "reading the state of session {session} failed on this machine"
+                    )));
+                }
                 let st = self.world.state();
                 let pod = st
                     .pods
@@ -286,23 +364,124 @@ impl PodShell for SimShell {
                     .collect();
                 Ok(PodReply::CompleteSets(done))
             }
-            PodOp::FetchSet { .. } => {
+            PodOp::FetchSet { remote, local } => {
                 let bytes = 4 * 1024 * 1024;
                 self.charge(Duration::from_secs(1), deadline)?;
-                Ok(PodReply::FetchedSet { bytes })
-            }
-            PodOp::ReadPartial(set) => {
-                self.charge(Duration::from_millis(300), deadline)?;
                 let st = self.world.state();
                 let pod = st
                     .pods
                     .iter()
                     .find(|p| p.id == self.pod_id)
                     .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
-                Ok(PodReply::Partial(pod.partial_files.get(set).cloned()))
+                materialize_set(pod, remote, local)?;
+                Ok(PodReply::FetchedSet { bytes })
+            }
+            PodOp::FileExists(path) => {
+                self.charge(Duration::from_millis(200), deadline)?;
+                let st = self.world.state();
+                let pod = st
+                    .pods
+                    .iter()
+                    .find(|p| p.id == self.pod_id)
+                    .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                let in_model_dir = pod
+                    .bench
+                    .model_dirs
+                    .iter()
+                    .any(|dir| path.starts_with(&format!("{dir}/")));
+                Ok(PodReply::FileExists(
+                    in_model_dir || pod.bench.files.contains(path),
+                ))
+            }
+            PodOp::TailLog { path, bytes } => {
+                self.charge(Duration::from_millis(200), deadline)?;
+                let st = self.world.state();
+                let pod = st
+                    .pods
+                    .iter()
+                    .find(|p| p.id == self.pod_id)
+                    .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                let raw = pod
+                    .bench
+                    .logs
+                    .get(path)
+                    .map_or(&[][..], |text| text.as_bytes());
+                let start = raw.len().saturating_sub(bytes as usize);
+                Ok(PodReply::LogChunk(raw[start..].to_vec()))
+            }
+            PodOp::MirrorSets(dirs) => {
+                self.charge(Duration::from_millis(300), deadline)?;
+                self.world.sync();
+                let tick = self.world.clock().monotonic();
+                let st = self.world.state();
+                let pod = st
+                    .pods
+                    .iter()
+                    .find(|p| p.id == self.pod_id)
+                    .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                // A set still being swept shows the one row it has written so far.
+                let sets: Vec<(String, Vec<String>, Option<String>)> = dirs
+                    .iter()
+                    .filter(|dir| !pod.completed_sets.contains(dir))
+                    .filter(|dir| {
+                        pod.sessions.values().any(|s| {
+                            !s.stopped
+                                && s.produces.iter().any(|(d, _)| d == *dir)
+                                && tick > s.started_at
+                        })
+                    })
+                    .map(|dir| {
+                        (
+                            dir.clone(),
+                            vec![
+                                r#"{"framework":"poot","scenario":"decode-curve","status":"ok","model":"sim"}"#
+                                    .to_string(),
+                            ],
+                            Some(format!(
+                                "{{\"gpu_name\":{:?},\"gpu_driver\":{:?},\"cpu\":{:?}}}",
+                                pod.hardware.gpu_name, pod.hardware.gpu_driver, pod.hardware.cpu
+                            )),
+                        )
+                    })
+                    .collect();
+                Ok(PodReply::Frames(crate::gather::partial::render_frames(
+                    &sets,
+                )))
+            }
+            PodOp::PrepareBench {
+                runner_sha256,
+                harness_bundle,
+            } => {
+                self.charge(Duration::from_secs(2), deadline)?;
+                let st = self.world.state();
+                let pod = st
+                    .pods
+                    .iter()
+                    .find(|p| p.id == self.pod_id)
+                    .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
+                let runner_ok = pod
+                    .bench
+                    .installed
+                    .get(crate::shell::PodTools::IMAGE.runner)
+                    .is_some_and(|sha| sha == runner_sha256);
+                if !runner_ok {
+                    return Err(PodError::CommandFailed {
+                        code: crate::shell::PREPARE_STALE_EXIT,
+                        stderr: "runner checksum mismatch".to_string(),
+                    });
+                }
+                if !pod.bench.installed.contains_key(harness_bundle) {
+                    return Err(PodError::CommandFailed {
+                        code: 2,
+                        stderr: format!("tar: {harness_bundle}: Cannot open"),
+                    });
+                }
+                Ok(PodReply::Prepared)
             }
             PodOp::ReadLog {
-                offset, max_bytes, ..
+                path,
+                offset,
+                max_bytes,
             } => {
                 self.charge(Duration::from_millis(200), deadline)?;
                 let chunk = {
@@ -312,7 +491,11 @@ impl PodShell for SimShell {
                         .iter()
                         .find(|p| p.id == self.pod_id)
                         .ok_or_else(|| PodError::Unreachable(self.pod_id.clone()))?;
-                    let raw = pod.exec_stdout.as_bytes();
+                    let raw = pod
+                        .bench
+                        .logs
+                        .get(path)
+                        .map_or(pod.exec_stdout.as_bytes(), |text| text.as_bytes());
                     let start = (offset as usize).min(raw.len());
                     let end = start.saturating_add(max_bytes as usize).min(raw.len());
                     raw[start..end].to_vec()
@@ -342,6 +525,43 @@ impl PodShell for SimShell {
             }
         }
     }
+}
+
+/// Write the simulated pod's result set named by the last component of `remote` into `<local>/<name>/`, the way a
+/// recursive copy off a real pod would (a set the pod does not have is a failed copy).
+pub(crate) fn materialize_set(
+    pod: &super::world::SimPod,
+    remote: &str,
+    local: &std::path::Path,
+) -> Result<(), PodError> {
+    let name = remote.rsplit('/').next().unwrap_or(remote);
+    let set = pod
+        .bench
+        .sets
+        .get(name)
+        .ok_or_else(|| PodError::CommandFailed {
+            code: 1,
+            stderr: format!("scp: {remote}: No such file or directory"),
+        })?;
+    let dir = local.join(name);
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("env.json"),
+            serde_json::json!({
+                "gpu_name": set.env.gpu_name,
+                "gpu_driver": set.env.gpu_driver,
+                "cpu": set.env.cpu,
+            })
+            .to_string(),
+        )?;
+        std::fs::write(
+            dir.join("results.jsonl"),
+            format!("{}\n", set.rows.join("\n")),
+        )?;
+        std::fs::write(dir.join("report.md"), "# simulated report\n")
+    };
+    write().map_err(|e| PodError::Local(format!("write {}: {e}", dir.display())))
 }
 
 /// Kind of non-blocking background transfer managed by [`BackgroundOpRunner`].
@@ -466,12 +686,19 @@ impl BackgroundOpRunner {
             })
             .count();
 
+        // A blocked window (scenario z): the transfer neither progresses nor fails here; the operation's
+        // own deadline, checked in `drive_uploads`, is what ends it.
+        let blocked = world.upload_blocked(now);
         let mut st = world.state();
         for op in &mut self.ops {
             if matches!(
                 op.state,
                 BackgroundOpState::Completed { .. } | BackgroundOpState::Failed(_)
             ) {
+                continue;
+            }
+            if blocked {
+                op.last_polled = now;
                 continue;
             }
             // Start queued ops up to the bounded upload worker pool limit.
@@ -519,9 +746,10 @@ impl BackgroundOpRunner {
             }
 
             // Content-addressed cache hit completes immediately without transferring bytes.
-            if let BackgroundOpKind::Upload { sha256, .. } = &op.kind
+            if let BackgroundOpKind::Upload { sha256, remote } = &op.kind
                 && pod.cached_uploads.contains_key(sha256)
             {
+                pod.bench.installed.insert(remote.clone(), sha256.clone());
                 op.transferred_bytes = op.total_bytes;
                 op.last_polled = now;
                 op.state = BackgroundOpState::Completed { cached: true };
@@ -539,8 +767,18 @@ impl BackgroundOpRunner {
                 .min(op.total_bytes);
 
             if op.transferred_bytes >= op.total_bytes {
-                if let BackgroundOpKind::Upload { sha256, .. } = &op.kind {
-                    pod.cached_uploads.insert(sha256.clone(), op.total_bytes);
+                match &op.kind {
+                    BackgroundOpKind::Upload { sha256, remote } => {
+                        pod.cached_uploads.insert(sha256.clone(), op.total_bytes);
+                        pod.bench.installed.insert(remote.clone(), sha256.clone());
+                    }
+                    BackgroundOpKind::FetchSet { remote, local } => {
+                        if let Err(err) = materialize_set(pod, remote, std::path::Path::new(local))
+                        {
+                            op.state = BackgroundOpState::Failed(err);
+                            continue;
+                        }
+                    }
                 }
                 op.state = BackgroundOpState::Completed { cached: false };
                 if is_upload {
@@ -564,7 +802,7 @@ mod tests {
     #[test]
     fn background_upload_1800mb_at_3mbps_spans_ticks_and_reused_pod_hits_cache() {
         let world = SimWorld::new(9, 20.0);
-        world.seed_foreign_pod("simpod-1", "poot-orch-test-i1");
+        world.seed_foreign_pod("simpod-1", "poot-orch-test-i1", false);
         {
             let mut st = world.state();
             st.pods[0].uplink_mbps = 3.0;
@@ -643,7 +881,7 @@ mod tests {
     #[test]
     fn queued_upload_behind_full_slots_times_out_at_deadline() {
         let world = SimWorld::new(10, 20.0);
-        world.seed_foreign_pod("simpod-1", "poot-orch-test-i1");
+        world.seed_foreign_pod("simpod-1", "poot-orch-test-i1", false);
         {
             let mut st = world.state();
             st.pods[0].uplink_mbps = 1.0;

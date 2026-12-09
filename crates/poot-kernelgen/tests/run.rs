@@ -396,7 +396,7 @@ fn fence_rejects_on_aiecore() {
             "{name}-scope Fence on AieCore must be a named rejection, not a silently-accepted emit",
         );
         assert!(
-            err.to_string().contains("fence"),
+            poot_runtime_common::error_chain(&err).contains("fence"),
             "{name}-scope Fence on AieCore must be rejected BY THE FENCE (not some other unrelated \
              AieCore restriction); got: {err}"
         );
@@ -1966,10 +1966,13 @@ fn every_hot_synthesized_kernel_validates_as_spirv() {
     for (label, body) in &nvptx_only_kernels {
         let out = poot_codegen::artifact_path(&dir, label, CodegenTarget::SpirvVulkan);
         match compile(body, CodegenTarget::SpirvVulkan, &out) {
-            Err(e) if format!("{e}").contains("NVPTX-only") => nvptx_only_confirmed.push(label),
+            Err(e) if poot_runtime_common::error_chain(&e).contains("NVPTX-only") => {
+                nvptx_only_confirmed.push(label);
+            }
             Err(e) => failures.push(format!(
                 "{label}: rejected compile to SpirvVulkan, but NOT for the expected bf16/NVPTX-only \
-                 reason (the guard in emit.rs may have changed): {e}"
+                 reason (the guard in emit.rs may have changed): {}",
+                poot_runtime_common::error_chain(&e)
             )),
             Ok(_) => failures.push(format!(
                 "{label}: compile(.., SpirvVulkan) UNEXPECTEDLY SUCCEEDED - bf16 was thought to be \

@@ -1,0 +1,59 @@
+# Scenario sd (design 5.5, POOT-1739): the scheduler settles a plan whose client is gone.
+# A plan is submitted, its job completes, and no `run` client follows it (the simulator has no client). Its idle
+# pod still holds the plan, so the drain comes when the pod is gone: the account's balance is then wiped at 60 s
+# (spend outside this plan's ledger), and the scheduler's drain reconcile compares the plan's persisted baseline
+# (`budgets`) with the ledger and latches `mismatch`. Mutation: skip the drain-side settle in
+# `Scheduler::tick` -> no halt is ever latched and the expectation below goes red.
+id = "sd-settle-on-drain"
+description = "A clientless plan drains: the scheduler settles it against its persisted baseline and latches ledger"
+seed = 1739
+balance_usd = 25.0
+billing_mode = "PREPAID"
+budget_usd = 5.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 60
+provision_timeout_s = 900
+idle_ttl_secs = 900
+tick_secs = 10
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+[[pod_profiles]]
+running_after_secs = 5
+ssh_publish_after_secs = 10
+uplink_mbps = 5.0
+exec_duration_secs = 5
+
+[[jobs]]
+id = "job-sd"
+kind = "exec"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo drain"
+job_budget_secs = 1800
+
+# The plan's job is done and its pod is idle, held by the plan until its idle TTL; long after the lease is gone the
+# account loses all of its balance, which is exactly the outside spend the drain reconciliation catches (design
+# 5.5: a false halt is the conservative direction).
+[[events]]
+kind = "balance_zero"
+at_secs = 300
+
+[expect]
+outcome = "halted"
+pods_created_min = 1
+pods_created_max = 1
+expect_halt = "mismatch"
+halt_reason_contains = "the balance fell by 25.00 USD"
+max_tick_virtual_secs = 60
+job_states = { "job-sd" = "done" }

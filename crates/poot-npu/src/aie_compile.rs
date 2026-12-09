@@ -322,13 +322,13 @@ pub enum AieCompileError {
     TooLarge(#[from] ArtifactTooLarge),
     /// A cache entry under this identity describes a different kernel than the request (a stale or
     /// colliding entry): it is refused, never loaded.
-    #[error("the cached artifact's {what} differs from the request")]
+    #[error("the cached artifact's {property} differs from the request")]
     StaleEntry {
         /// Which recorded property of the entry differs from the request.
-        what: &'static str,
+        property: &'static str,
     },
     /// Reading, writing or publishing a file in the cache or scratch directory failed.
-    #[error("io: {0}")]
+    #[error("io")]
     Io(#[from] std::io::Error),
 }
 
@@ -895,10 +895,14 @@ pub(crate) fn compile_aie_with_tools(
     // The identity is a 64-bit digest pair: an entry that does not describe this request (a stale file or a
     // collision) is refused here, whether it was just built or served.
     if artifact.abi() != abi {
-        return Err(AieCompileError::StaleEntry { what: "shape ABI" });
+        return Err(AieCompileError::StaleEntry {
+            property: "shape ABI",
+        });
     }
     if artifact.toolchain() != tools.canonical() {
-        return Err(AieCompileError::StaleEntry { what: "toolchain" });
+        return Err(AieCompileError::StaleEntry {
+            property: "toolchain",
+        });
     }
     Ok((
         AieCompiled {

@@ -22,6 +22,7 @@ use crate::lifecycle::deadline_after;
 use crate::metrics::Metrics;
 use crate::types::Served;
 use poot_llm::driver::identity::RunIdentity;
+use poot_runtime_common::error_chain;
 
 /// Per-key request-rate limiter (card 058). Fixed 60-second window per key: the first request starts the
 /// window, later ones increment until `rpm` is reached, then the window rejects until it rolls over.
@@ -273,7 +274,7 @@ impl Refusal {
 pub(crate) enum ReadFailure {
     #[error(transparent)]
     Refused(#[from] Refusal),
-    #[error("read the request: {0}")]
+    #[error("read the request")]
     Io(#[from] std::io::Error),
 }
 
@@ -901,7 +902,7 @@ fn serve_model<R: BufRead>(
         Ok(json) => respond(stream, 200, &json),
         Err(e) => {
             let (status, type_) = e.status_and_type();
-            respond_error(stream, status, e, type_)
+            respond_error(stream, status, error_chain(&e), type_)
         }
     }
 }
@@ -924,6 +925,9 @@ pub(crate) fn respond(stream: &mut TcpStream, status: u16, body: &str) -> Result
 /// Write an OpenAI-shaped error: `{"error": {"message", "type", "code"}}`. Clients read `error.message`;
 /// a flat string makes them fall back to a generic message. `type` is "invalid_request_error" for 4xx,
 /// "server_error" for 5xx.
+/// One error and its causes in one line, so a message that says what failed still names why. The message
+/// itself never repeats a cause its `source()` gives (the `no_string_errors` check enforces that), so each
+/// cause appears once.
 pub(crate) fn respond_error(
     stream: &mut TcpStream,
     status: u16,

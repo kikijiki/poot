@@ -98,7 +98,7 @@ pub enum GroupingFault {
 #[derive(Debug, thiserror::Error)]
 pub enum EvalError {
     /// An iota or computed constant of the graph has no exact value.
-    #[error("computed constant: {0}")]
+    #[error("computed constant")]
     ComputedConstant(#[from] poot_graph_ir::error::ShapeError),
     /// The execution-validation packet failed; the failure is carried through unchanged.
     #[error(transparent)]
@@ -166,10 +166,10 @@ pub enum EvalError {
         shape: Vec<usize>,
     },
     /// `Value::into_host` asked for a host tensor, but the carrier is another kind.
-    #[error("the {what} is not a host tensor")]
+    #[error("the {carrier} is not a host tensor")]
     NotHost {
         /// Which carrier the value was (`"exact value"`, `"packed component"`, ...).
-        what: &'static str,
+        carrier: &'static str,
     },
     /// A host-tensor carrier refusal (dtype/payload mismatch), carried through unchanged.
     #[error(transparent)]
@@ -190,7 +190,7 @@ pub enum EvalError {
     },
     /// The decomposition a composite is evaluated through could not be built: the tracer refused it
     /// (it does not fit the decomposition limits, or its definition is defective).
-    #[error("eqn {eqn} ({op}): its decomposition could not be built: {source}")]
+    #[error("eqn {eqn} ({op}): its decomposition could not be built")]
     Decomposition {
         /// The composite equation whose decomposition failed.
         eqn: ValueId,

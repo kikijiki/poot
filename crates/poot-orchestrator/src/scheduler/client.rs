@@ -122,6 +122,7 @@ pub(crate) fn cmd_scheduler(db: &Db, a: SchedulerArgs) -> Result<()> {
         owner,
         SchedulerConfig {
             shadow: a.shadow,
+            identity_check: crate::gather::harness_identity_errors,
             default_ssh_key: ssh_key,
             default_pubkey: pubkey,
             policy: SchedulerPolicy::default(),
@@ -196,7 +197,22 @@ fn resolve_min_cuda(
     pinned_image: &str,
     labels: &dyn ImageLabels,
 ) -> Option<String> {
-    crate::workflow::floor_for(explicit, pinned_image, labels).map(|v| v.to_string())
+    if explicit.is_some() {
+        return explicit.map(|v| v.to_string());
+    }
+    match crate::image_resolve::image_min_cuda(labels, pinned_image) {
+        Ok(Some(floor)) => {
+            log(format!(
+                "  {pinned_image} declares a host CUDA floor of {floor}"
+            ));
+            Some(floor.to_string())
+        }
+        Ok(None) => None,
+        Err(e) => {
+            log(format!("  image CUDA floor: {e}; no floor"));
+            None
+        }
+    }
 }
 
 /// Submit an `exec` job to the pool and follow it until completion (design 8.2).
@@ -320,6 +336,13 @@ pub(crate) fn cmd_exec_pool(db: &Db, a: ExecArgs) -> Result<()> {
         updated_at: now_s,
         started_at: None,
         ended_at: None,
+        model: None,
+        set_id: None,
+        host_identity: None,
+        repeats: 1,
+        repeats_gathered: 0,
+        attempts_charged: 0,
+        retry_after: None,
     };
 
     db.spend_atomically(|| {
@@ -432,6 +455,13 @@ pub(crate) fn cmd_hold(db: &Db, a: HoldArgs) -> Result<()> {
         updated_at: now_s,
         started_at: None,
         ended_at: None,
+        model: None,
+        set_id: None,
+        host_identity: None,
+        repeats: 1,
+        repeats_gathered: 0,
+        attempts_charged: 0,
+        retry_after: None,
     };
 
     db.spend_atomically(|| {
@@ -547,7 +577,7 @@ pub(crate) fn cmd_release(db: &Db, a: ReleaseArgs) -> Result<()> {
     Ok(())
 }
 
-fn warn_if_scheduler_absent(db: &Db, now_s: i64) {
+pub(crate) fn warn_if_scheduler_absent(db: &Db, now_s: i64) {
     let fresh = db
         .scheduler_heartbeat()
         .ok()
@@ -650,6 +680,13 @@ mod tests {
             updated_at: now,
             started_at: None,
             ended_at: None,
+            model: None,
+            set_id: None,
+            host_identity: None,
+            repeats: 1,
+            repeats_gathered: 0,
+            attempts_charged: 0,
+            retry_after: None,
         };
         db.insert_job(&mk_hold("hold-q", JobState::Queued)).unwrap();
         db.insert_job(&mk_hold("hold-r", JobState::Running))
@@ -800,6 +837,13 @@ mod tests {
             updated_at: now,
             started_at: None,
             ended_at: None,
+            model: None,
+            set_id: None,
+            host_identity: None,
+            repeats: 1,
+            repeats_gathered: 0,
+            attempts_charged: 0,
+            retry_after: None,
         })
         .unwrap();
 
@@ -851,6 +895,13 @@ mod tests {
             updated_at: now + 30,
             started_at: Some(now),
             ended_at: Some(now + 30),
+            model: None,
+            set_id: None,
+            host_identity: None,
+            repeats: 1,
+            repeats_gathered: 0,
+            attempts_charged: 0,
+            retry_after: None,
         })
         .unwrap();
 

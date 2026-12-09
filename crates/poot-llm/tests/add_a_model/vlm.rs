@@ -70,6 +70,12 @@ pub(crate) fn quadrant_tags(image: &Image) -> [i32; 4] {
 #[derive(Debug)]
 struct Preprocessor;
 
+/// The fixture's own error for media its preprocessor does not take, so the example never builds a
+/// `Box<dyn Error>` from a string.
+#[derive(Debug, thiserror::Error)]
+#[error("this model takes exactly one image")]
+struct ExactlyOneImage;
+
 impl FrontEnd for Preprocessor {
     fn prepare(
         &self,
@@ -80,9 +86,7 @@ impl FrontEnd for Preprocessor {
     ) -> Result<Prepared, FrontEndError> {
         check_turn_media(turns, media.len())?;
         let [Media::Image(image)] = media else {
-            return Err(
-                MediaRefusal::Unservable("this model takes exactly one image".into()).into(),
-            );
+            return Err(MediaRefusal::Unservable(Box::new(ExactlyOneImage)).into());
         };
         let question = text
             .encode(turns[0].text)

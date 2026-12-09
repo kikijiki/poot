@@ -569,7 +569,7 @@ pub enum PreparedSetRefusal {
 #[derive(Debug, thiserror::Error)]
 pub enum ModelLoadError {
     /// Reading a file of the checkpoint failed.
-    #[error("{path}: {source}")]
+    #[error("{path}")]
     Io {
         /// The file that failed.
         path: PathBuf,
@@ -578,7 +578,7 @@ pub enum ModelLoadError {
         source: std::io::Error,
     },
     /// A JSON file of the checkpoint did not parse.
-    #[error("{path}: {source}")]
+    #[error("{path}")]
     Json {
         /// The file that failed.
         path: PathBuf,
@@ -599,7 +599,7 @@ pub enum ModelLoadError {
         file: String,
     },
     /// The tokenizer or chat template could not be built from the checkpoint.
-    #[error("tokenizer: {0}")]
+    #[error("tokenizer")]
     Text(#[source] Box<TextError>),
     /// The chat template given in place of the checkpoint's own is refused.
     #[error(transparent)]
@@ -642,7 +642,7 @@ pub enum DriverError {
     #[error(transparent)]
     Load(ModelLoadError),
     /// The text codec could not decode the generated tokens.
-    #[error("detokenization: {0}")]
+    #[error("detokenization")]
     Text(#[source] Box<TextError>),
     /// A handoff run named rows its program cannot move: the driver built them from its own tables, so
     /// this is a defect of the driver's account of which device holds what.
@@ -650,7 +650,7 @@ pub enum DriverError {
     Handoff(#[from] poot_graph_plan::handoff::HandoffRowsError),
     /// A step's write map names a pool slot twice or one outside the pool: the block table handed two
     /// tokens one slot, so the step was not run.
-    #[error("the step's write map is not one owner per slot: {0}")]
+    #[error("the step's write map is not one owner per slot")]
     WriteMap(#[from] SlotMapError),
 }
 

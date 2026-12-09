@@ -61,7 +61,7 @@ pub(crate) enum MinCudaError {
     #[error(transparent)]
     Labels(#[from] ImageResolveError),
     /// The label holds something that is no version.
-    #[error("label {MIN_CUDA_LABEL} of {image}: {source}")]
+    #[error("label {MIN_CUDA_LABEL} of {image}")]
     Label {
         image: String,
         #[source]
@@ -564,7 +564,7 @@ mod tests {
         ));
         assert!(matches!(
             image_min_cuda(&labelled(&[(MIN_CUDA_LABEL, "thirteen")]), "img"),
-            Err(MinCudaError::Label { source, .. }) if source.text == "thirteen"
+            Err(MinCudaError::Label { source, .. }) if source.value == "thirteen"
         ));
         let down = FakeLabels(Err(ImageResolveError::Http {
             context: "c".into(),

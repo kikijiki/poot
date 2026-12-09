@@ -151,10 +151,10 @@ impl VulkanContext {
     ) -> Result<(), VulkanError> {
         self.owner.check_live("record_dispatch")?;
         if !Arc::ptr_eq(&graph.core.owner, &self.owner) {
-            return Err(VulkanError::ForeignObject("graph"));
+            return Err(VulkanError::ForeignObject { object: "graph" });
         }
         if !Arc::ptr_eq(&pipeline.owner, &self.owner) {
-            return Err(VulkanError::ForeignObject("pipeline"));
+            return Err(VulkanError::ForeignObject { object: "pipeline" });
         }
         let groups = self.check_bindings(&pipeline.shape.args, wg, threads, args)?;
 
@@ -280,10 +280,10 @@ impl VulkanContext {
     ) -> Result<(), VulkanError> {
         self.owner.check_live("record_copy")?;
         if !Arc::ptr_eq(&graph.core.owner, &self.owner) {
-            return Err(VulkanError::ForeignObject("graph"));
+            return Err(VulkanError::ForeignObject { object: "graph" });
         }
         if !src.belongs_to(&self.owner) || !dst.belongs_to(&self.owner) {
-            return Err(VulkanError::ForeignObject("buffer"));
+            return Err(VulkanError::ForeignObject { object: "buffer" });
         }
         if src_offset.saturating_add(dst.byte_len() as u64) > src.byte_len() as u64 {
             return Err(VulkanError::CopyWindow {
@@ -328,7 +328,7 @@ impl VulkanContext {
     pub fn cut_graph(&self, graph: &mut RecordingGraph) -> Result<(), VulkanError> {
         self.owner.check_live("cut_graph")?;
         if !Arc::ptr_eq(&graph.core.owner, &self.owner) {
-            return Err(VulkanError::ForeignObject("graph"));
+            return Err(VulkanError::ForeignObject { object: "graph" });
         }
         let core = &mut graph.core;
         if core.commands_in_segment == 0 {
@@ -353,7 +353,7 @@ impl VulkanContext {
     /// from another context is refused with [`VulkanError::ForeignObject`].
     pub fn end_graph(&self, graph: RecordingGraph) -> Result<VulkanGraph, VulkanError> {
         if !Arc::ptr_eq(&graph.core.owner, &self.owner) {
-            return Err(VulkanError::ForeignObject("graph"));
+            return Err(VulkanError::ForeignObject { object: "graph" });
         }
         self.owner.check_live("end_graph")?;
         let open = *graph.core.segments.last().expect("a graph has a segment");

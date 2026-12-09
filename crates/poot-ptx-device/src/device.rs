@@ -239,8 +239,9 @@ impl Device for PtxDevice {
 
     /// A replay launches a graph and returns: it waits on nothing of its own, so the total is zero. The CUDA
     /// driver holds a call on a full queue without saying so, so `None` while more than
-    /// [`poot_ptx_runtime::QUEUED_COMMAND_BOUND`] commands (a graph node or a stream operation each) have been
-    /// queued since the last synchronize ([`PtxContext::blocked_time`]).
+    /// [`poot_ptx_runtime::QUEUED_PLACE_BOUND`] places of its launch queue (a launch, an event record or memory set
+    /// node of a graph, a stream operation each) are counted since the last synchronize
+    /// ([`PtxContext::blocked_time`]).
     fn blocked_time(&self) -> Option<std::time::Duration> {
         self.ctx.blocked_time()
     }

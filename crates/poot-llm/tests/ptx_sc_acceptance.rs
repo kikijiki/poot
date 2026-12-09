@@ -546,9 +546,9 @@ impl Device for FaultyOnceDevice {
     fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), Self::Error> {
         if self.armed {
             self.armed = false;
-            return Err(poot_ptx_runtime::PtxError::CudaUnavailable(
-                "sc009 injected dispatch failure".to_string(),
-            )
+            return Err(poot_ptx_runtime::PtxError::CudaUnavailable {
+                loader: "sc009 injected dispatch failure".to_string(),
+            }
             .into());
         }
         self.inner.dispatch(DeviceDispatch {
@@ -789,9 +789,10 @@ impl Device for FaultyOnceSyncDevice {
             self.armed.set(false);
             // The real replay already ran for real above; only the *proof* of completion is faked.
             let _ = self.inner.synchronize();
-            return Err(poot_ptx_runtime::PtxError::CudaUnavailable(
-                "sc010/sc011 injected synchronize failure (simulated device timeout)".to_string(),
-            )
+            return Err(poot_ptx_runtime::PtxError::CudaUnavailable {
+                loader: "sc010/sc011 injected synchronize failure (simulated device timeout)"
+                    .to_string(),
+            }
             .into());
         }
         self.inner.synchronize()

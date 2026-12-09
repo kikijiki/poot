@@ -1,6 +1,6 @@
 //! What the dashboard derives from the state DB, the run logs and RunPod's own pod list, as pure functions over
-//! their inputs so each can be tested without a server: the capacity wait of a run, whether RunPod still knows a
-//! pod the DB calls live, how long a pod record has been up, and the failure/replacement facts of run logs. Spend
+//! their inputs so each can be tested without a server: whether RunPod still knows a
+//! pod the DB calls live, how long a pod record has been up, and the last line of a run log. Spend
 //! and burn figures come from the `SpendGuard` ledger (`db::spend`), never from `pods`.
 
 use std::collections::HashMap;
@@ -17,47 +17,6 @@ use crate::db::Pod;
 /// How often the background check lists the pods RunPod knows.
 const VERIFY_EVERY: Duration = Duration::from_secs(30);
 
-/// A run's wait for a GPU, as the run log last reported it (`no capacity for any of ..., waiting 71s (pass 4,
-/// waiting 1 min so far)`; a miss on the price cap says `no price cap (--max-price-per-hour 0.5) for ...`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub(super) struct CapacityWait {
-    pub pass: u32,
-    pub waited_min: u64,
-    /// The pause the run took after that pass, seconds.
-    pub retry_secs: u64,
-    /// The `--max-price-per-hour` the last miss was against, when it was one.
-    pub price_cap: Option<f64>,
-}
-
-/// The number that follows `key` in `line`, up to the first non-digit.
-fn number_after(line: &str, key: &str) -> Option<u64> {
-    let rest = &line[line.rfind(key)? + key.len()..];
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
-}
-
-/// The last capacity-wait line of a run log, parsed.
-pub(super) fn capacity_wait(log: &str) -> Option<CapacityWait> {
-    let line = log.lines().rev().find(|l| {
-        l.contains(" so far)") && (l.contains("] no capacity for") || l.contains("] no price cap"))
-    })?;
-    let price_cap = line.find("--max-price-per-hour ").and_then(|at| {
-        let rest = &line[at + "--max-price-per-hour ".len()..];
-        rest[..rest.find(')')?].parse().ok()
-    });
-    // `<head>, waiting 71s (pass 4, waiting 1 min so far)`: the pause is in the head, the pass and the minutes after it.
-    let (head, tail) = line.split_once(" (pass ")?;
-    if !tail.contains(" min so far)") {
-        return None;
-    }
-    Some(CapacityWait {
-        pass: tail.split(',').next()?.parse().ok()?,
-        waited_min: number_after(tail, ", waiting ")?,
-        retry_secs: number_after(head, ", waiting ")?,
-        price_cap,
-    })
-}
-
 /// The log's last line, without its `[hh:mm:ss] ` stamp: why a run that ended, ended.
 pub(super) fn last_line(log: &str) -> Option<String> {
     let line = log.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
@@ -66,13 +25,6 @@ pub(super) fn last_line(log: &str) -> Option<String> {
         None => line,
     };
     Some(line.chars().take(240).collect())
-}
-
-/// How many times the run replaced its pod (a lost pod or a host fault), counted from its log.
-pub(super) fn replacements(log: &str) -> usize {
-    log.lines()
-        .filter(|l| l.contains(", provisioning replacement, "))
-        .count()
 }
 
 /// Seconds the run still needs, extrapolated from the sets it has gathered of the sets it will gather; `None`
@@ -158,10 +110,9 @@ pub(super) fn uptime_secs(pod: &Pod, verified: &Verified, now: i64) -> Option<i6
     Some(end - start)
 }
 
-/// What the overview reads of a run log.
+/// What the overview reads of a run log: why a run that ended, ended.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct LogFacts {
-    pub replacements: usize,
     pub last_line: Option<String>,
 }
 
@@ -180,10 +131,7 @@ pub(super) struct LogCache(HashMap<String, ((u64, u64), LogFacts)>);
 impl LogCache {
     pub(super) fn facts(&mut self, source: &dyn LogSource, name: &str) -> LogFacts {
         let Some(stamp) = source.stamp(name) else {
-            return LogFacts {
-                replacements: 0,
-                last_line: None,
-            };
+            return LogFacts { last_line: None };
         };
         if let Some((cached, facts)) = self.0.get(name)
             && *cached == stamp
@@ -192,7 +140,6 @@ impl LogCache {
         }
         let log = source.read(name);
         let facts = LogFacts {
-            replacements: replacements(&log),
             last_line: last_line(&log),
         };
         self.0.insert(name.to_string(), (stamp, facts.clone()));
@@ -259,43 +206,6 @@ mod tests {
         secs_from_iso(iso).unwrap()
     }
 
-    const WAIT: &str = "[23:15:09] no capacity for any of NVIDIA GeForce RTX 3090, waiting 71s (pass 4, waiting 1 min so far)\n";
-
-    /// The last wait line gives the pass, the minutes waited and the pause; the first pass is not the answer.
-    /// Mutation: take the first matching line instead of the last and the pass reads 1.
-    #[test]
-    fn a_capacity_wait_is_read_from_the_last_wait_line() {
-        let log = format!(
-            "[23:13:25] no capacity for any of X, waiting 21s (pass 1, waiting 0 min so far)\n{WAIT}[23:16:21] provision pass 5, try 5: X\n"
-        );
-        assert_eq!(
-            capacity_wait(&log),
-            Some(CapacityWait {
-                pass: 4,
-                waited_min: 1,
-                retry_secs: 71,
-                price_cap: None
-            })
-        );
-    }
-
-    /// A miss on the price cap carries the cap.
-    #[test]
-    fn a_price_cap_miss_names_the_cap() {
-        let log = "[10:00:00] no price cap (--max-price-per-hour 0.5) for any of NVIDIA L40S, waiting 30s (pass 2, waiting 7 min so far)\n";
-        let wait = capacity_wait(log).unwrap();
-        assert_eq!(
-            (wait.pass, wait.waited_min, wait.retry_secs, wait.price_cap),
-            (2, 7, 30, Some(0.5))
-        );
-    }
-
-    #[test]
-    fn a_log_without_a_wait_has_none() {
-        assert_eq!(capacity_wait("[10:00:00] pod abc created\n"), None);
-        assert_eq!(capacity_wait(""), None);
-    }
-
     #[test]
     fn the_last_line_loses_its_stamp() {
         assert_eq!(
@@ -303,12 +213,6 @@ mod tests {
             Some("build failed: boom")
         );
         assert_eq!(last_line("\n  \n"), None);
-    }
-
-    #[test]
-    fn replacements_are_counted_from_the_log() {
-        let log = "[1] pod a has no working GPU, provisioning replacement, 3 of 15 repeats already gathered\n[2] x\n[3] pod b lost, provisioning replacement, 0 of 15 repeats already gathered\n";
-        assert_eq!(replacements(log), 2);
     }
 
     #[test]

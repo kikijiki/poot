@@ -106,7 +106,7 @@ pub(crate) enum Qwen25VlProcessedMediaAssemblyError {
     #[error("Qwen2.5-VL processed-media feature width overflows usize")]
     FeatureWidthOverflow,
     /// The image batch's tensor and grids are inconsistent.
-    #[error("invalid Qwen2.5-VL processed image batch: {0}")]
+    #[error("invalid Qwen2.5-VL processed image batch")]
     ImageMedia(#[source] crate::multimodal::qwen_vl::media::Qwen25VlProcessorMediaError),
     /// The image tensor's feature width is not the one the processor config implies.
     #[error(
@@ -119,7 +119,7 @@ pub(crate) enum Qwen25VlProcessedMediaAssemblyError {
         actual: usize,
     },
     /// An image grid is not a valid patch grid.
-    #[error("invalid Qwen2.5-VL processed image grid {index}: {source}")]
+    #[error("invalid Qwen2.5-VL processed image grid {index}")]
     ImageGrid {
         /// Index of the image grid among the images.
         index: usize,
@@ -136,7 +136,7 @@ pub(crate) enum Qwen25VlProcessedMediaAssemblyError {
         actual: usize,
     },
     /// A video's tensor and grid are inconsistent.
-    #[error("invalid Qwen2.5-VL processed video {index}: {source}")]
+    #[error("invalid Qwen2.5-VL processed video {index}")]
     VideoMedia {
         /// Index of the video among the videos.
         index: usize,
@@ -233,7 +233,7 @@ pub(crate) enum Qwen25VlProcessedMediaAssemblyError {
         actual: usize,
     },
     /// A video's grid is not a valid patch grid.
-    #[error("invalid Qwen2.5-VL processed video grid {index}: {source}")]
+    #[error("invalid Qwen2.5-VL processed video grid {index}")]
     VideoGrid {
         /// Index of the video among the videos.
         index: usize,
@@ -254,7 +254,7 @@ pub(crate) enum Qwen25VlProcessedMediaAssemblyError {
         actual: usize,
     },
     /// A video's frame rate and temporal patch size do not form valid timing.
-    #[error("validate Qwen2.5-VL processed video {index} timing: {source}")]
+    #[error("validate Qwen2.5-VL processed video {index} timing")]
     VideoTiming {
         /// Index of the video among the videos.
         index: usize,

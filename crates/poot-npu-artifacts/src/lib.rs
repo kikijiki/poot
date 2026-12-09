@@ -17,7 +17,7 @@ pub mod vpu;
 
 pub use aie::{
     AieArena, AieArtifactError, AieBinding, AieContractionChunks, AieInvocation, AieLinkedArtifact,
-    AieShapeAbi,
+    AieShapeAbi, Malformed,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use aie::{AieBindError, AieBound, check_aie_bindings};

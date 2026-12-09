@@ -6,7 +6,9 @@
 //!                     `sets_total`, `eta_secs` (while it has not ended), `wait` (while it waits for capacity: the
 //!                     last `{pass, waited_min, retry_secs, price_cap}` its log reported), `cost_usd` (accrued in
 //!                     the `SpendGuard` ledger across its holder spans and open intents) and `budget_usd` (from
-//!                     `budgets`). A pod adds `uptime_secs`, `accrued_usd` (from the `SpendGuard` ledger) and
+//!                     `budgets`). A run's `job_ids` are the ids of its plan's jobs: the pool names the job it
+//!                     leases in `pods[].current_run`, so the page joins a pod to its plan through them. A pod adds
+//!                     `uptime_secs`, `accrued_usd` (from the `SpendGuard` ledger) and
 //!                     `verified` (RunPod's own pod list, listed every 30 s on a background thread: `confirmed`,
 //!                     `gone`, `unverified` with the reason, or `terminated`).
 //!   GET  /api/overview  JSON: `{spend_24h_usd, burn_usd_per_hr, billing_pods, failures:[{run, status, at, reason,
@@ -222,11 +224,7 @@ fn run_sets(db: &crate::db::Db, results: &Path, run_id: &str, active: bool) -> R
 }
 
 /// Why a run has no result sets to show, or `None` when it has some (or may yet have, while it sweeps).
-fn no_sets_reason(
-    run: &crate::db::runs::RunView,
-    results: Option<&Path>,
-    active: bool,
-) -> &'static str {
+fn no_sets_reason(run: &crate::db::RunView, results: Option<&Path>, active: bool) -> &'static str {
     if run.kind == "exec" {
         "exec_run"
     } else if results.is_none() {
@@ -319,7 +317,7 @@ fn modified_ms(path: &Path) -> u64 {
 }
 
 /// The sets a run has gathered, of the sets it will gather (every repeat of every model).
-fn sets_progress(db: &Db, results: &Path, run: &crate::db::runs::RunView) -> (usize, usize) {
+fn sets_progress(db: &Db, results: &Path, run: &crate::db::RunView) -> (usize, usize) {
     let done = db
         .snapshot_dirs(&run.id)
         .map(|dirs| {
@@ -365,8 +363,7 @@ fn state_json(
             run["budget_usd"] = budget.budget_usd.into();
         }
         if active && status.starts_with("provisioning (waiting for capacity") {
-            let log = crate::logging::read_log_tail(&format!("{id}.log"), 400).unwrap_or_default();
-            run["wait"] = serde_json::to_value(derive::capacity_wait(&log))?;
+            run["wait"] = serde_json::to_value(db.capacity_wait(&id, now)?)?;
         }
         let Some(results) = results else { continue };
         if run["kind"] == "sweep" {
@@ -441,7 +438,7 @@ fn overview_json(
     let spend_24h_usd = db.ledger_spend_since(since, now)?;
     let (burn_usd_per_hr, billing_pods) = db.ledger_burn_and_pods()?;
     let mut failures = Vec::new();
-    let mut replacements_24h = 0;
+    let replacements_24h = db.replacements_since(since)?;
     for run in db.dashboard(200)? {
         let at = secs_from_iso(&run.updated_at).unwrap_or(0);
         let started = secs_from_iso(&run.created_at).unwrap_or(0);
@@ -449,11 +446,10 @@ fn overview_json(
             continue;
         }
         let facts = cache.facts(logs, &format!("{}.log", run.id));
-        replacements_24h += facts.replacements;
         if matches!(run.status.as_str(), "failed" | "aborted") {
             failures.push(serde_json::json!({
                 "run": run.id, "status": run.status, "at": run.updated_at,
-                "reason": facts.last_line, "replacements": facts.replacements,
+                "reason": facts.last_line, "replacements": db.replacements_of_plan(&run.id)?,
             }));
         }
     }
@@ -555,7 +551,6 @@ fn build_response(form: &str) -> (u16, &'static str, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Run;
 
     /// A scratch directory removed on drop.
     struct TempDir(std::path::PathBuf);
@@ -589,30 +584,68 @@ mod tests {
         r#"{"framework":"poot","backend":"ptx","scenario":"decode-curve","status":"ok"}"#;
     const ERR: &str = r#"{"framework":"poot","backend":"ptx","scenario":"decode-curve","status":"error","reason":"rc=1: boom"}"#;
 
-    /// A sweep of two repeats of qwen3-4b whose sets the DB names as the pod did, in the given status.
+    /// The job state a run status the tests speak stands for.
+    fn job_state_of(status: &str) -> crate::db::JobState {
+        match status {
+            "done" => crate::db::JobState::Done,
+            "sweeping" => crate::db::JobState::Running,
+            "failed" => crate::db::JobState::Failed,
+            "abandoned" | "cancelled" => crate::db::JobState::Cancelled,
+            other => panic!("no job state stands for {other:?}"),
+        }
+    }
+
+    /// A plan of two repeats of qwen3-4b whose sets the DB names as the pod did, in the given state.
     fn run_of_two_repeats(status: &str) -> (Db, String) {
+        use crate::db::bench::BenchJobPayload;
         let db = Db::open(":memory:").unwrap();
         let id = "run-1792632197-3202502".to_string();
-        let run = Run {
-            id: id.clone(),
-            kind: "sweep".into(),
-            git_ref: "abc".into(),
-            scenario: "decode-curve".into(),
-            repeats: 2,
-            models: vec!["qwen3-4b".into()],
-            gpu_types: "NVIDIA GeForce RTX 3090".into(),
-            image: "img".into(),
-            status: status.into(),
-            pod_id: None,
+        let state = job_state_of(status);
+        let payload = BenchJobPayload {
+            model: "qwen3-4b".to_string(),
+            hf_repo: "org/qwen3-4b".to_string(),
+            model_dir: "/root/models/qwen3-4b".to_string(),
+            weights_marker: "config.json".to_string(),
+            scenario: "decode-curve".to_string(),
+            git_ref: "abc".to_string(),
+            image_digest: "sha256:img".to_string(),
+            models_root: "/root/models".to_string(),
+            ..BenchJobPayload::default()
         };
-        db.create_run(&run).unwrap();
-        db.set_status(&id, status).unwrap();
-        db.set_model_sweep(
-            &id,
-            "qwen3-4b",
-            true,
-            Some("run-1792632197-3202502-qwen3-4b"),
-        )
+        let now = now_secs();
+        db.insert_job(&crate::db::PoolJob {
+            id: format!("{id}-1"),
+            plan_id: id.clone(),
+            kind: crate::db::JobKind::Bench,
+            class_id: "sim:rtx3090".to_string(),
+            state,
+            budget_usd: 1.0,
+            max_burn_usd_per_hour: 1.0,
+            max_price_per_hour: None,
+            est_s: 60,
+            budget_s: 60,
+            give_up_at: None,
+            payload_json: serde_json::to_string(&payload).unwrap(),
+            pod_id: None,
+            lease_token: None,
+            exit_code: None,
+            reason: None,
+            created_at: now,
+            updated_at: now,
+            started_at: None,
+            ended_at: None,
+            model: Some("qwen3-4b".to_string()),
+            set_id: Some("run-1792632197-3202502-qwen3-4b".to_string()),
+            host_identity: None,
+            repeats: 2,
+            repeats_gathered: if state == crate::db::JobState::Done {
+                2
+            } else {
+                0
+            },
+            attempts_charged: 0,
+            retry_after: None,
+        })
         .unwrap();
         (db, id)
     }
@@ -773,56 +806,20 @@ mod tests {
             state["runs"][0]["progress"],
             "qwen3-4b: [progress] poot: isl 128 done (1/4), ETA 9m"
         );
-        db.set_status(&id, "done").unwrap();
+        db.update_job_state(
+            &format!("{id}-1"),
+            crate::db::JobState::Done,
+            Some(0),
+            None,
+            now_secs(),
+        )
+        .unwrap();
         let state: serde_json::Value = state_of(&db, &results);
         assert!(state["runs"][0]["progress"].is_null());
     }
 
     /// An exec run has no sets, and the reply says so; a sweep says why it has none yet or ever. Mutation: drop the
     /// kind check in `no_sets_reason` and an exec run reads `ended_without_sets`.
-    #[test]
-    fn a_run_with_no_sets_says_why() {
-        let tmp = TempDir::new();
-        let results = tmp.0.join("results");
-        let (db, id) = run_of_two_repeats("sweeping");
-        assert_eq!(
-            results_reply(&db, Some(&results), &id)["reason"],
-            "no_sets_yet"
-        );
-        assert_eq!(results_reply(&db, None, &id)["reason"], "no_results_dir");
-        db.set_status(&id, "cancelled").unwrap();
-        assert_eq!(
-            results_reply(&db, Some(&results), &id)["reason"],
-            "ended_without_sets"
-        );
-        assert_eq!(
-            results_reply(&db, Some(&results), "run-nope")["reason"],
-            "unknown_run"
-        );
-
-        let exec = Run {
-            id: "exec-1-2-3-0".into(),
-            kind: "exec".into(),
-            git_ref: "exec".into(),
-            scenario: "bash x".into(),
-            repeats: 1,
-            models: vec![],
-            gpu_types: "NVIDIA A100".into(),
-            image: "img".into(),
-            status: "running".into(),
-            pod_id: None,
-        };
-        db.create_run(&exec).unwrap();
-        let reply = results_reply(&db, Some(&results), &exec.id);
-        assert_eq!(
-            (
-                reply["reason"].as_str(),
-                reply["sets"].as_array().map(Vec::len)
-            ),
-            (Some("exec_run"), Some(0))
-        );
-    }
-
     /// A run with sets has no reason: the page shows the sets.
     #[test]
     fn a_run_with_sets_has_no_reason() {
@@ -843,6 +840,27 @@ mod tests {
         let (db, id) = run_of_two_repeats("sweeping");
         write_set(&results, C1, &[OK]);
         let sent_at = now_secs();
+        // The class must be registered or `intent_created` cannot adopt the pod into the pool.
+        db.upsert_gpu_class(
+            &crate::db::GpuClassConfig {
+                id: "NVIDIA GeForce RTX 3090".to_string(),
+                gpu_types: vec!["NVIDIA GeForce RTX 3090".to_string()],
+                clouds: vec!["COMMUNITY".to_string()],
+                image: "img".to_string(),
+                container_disk_gb: 40,
+                gpu_count: 1,
+                min_cuda: None,
+                max_price_per_hour: None,
+                idle_ttl_secs: 900,
+                boot_deadline_secs: 900,
+                max_age_secs: 43_200,
+                data_centers: Vec::new(),
+                env: std::collections::HashMap::new(),
+                min_uplink_mbps: 1.0,
+            },
+            sent_at,
+        )
+        .unwrap();
         let intent = db
             .insert_intent(
                 &crate::db::NewIntent {
@@ -878,8 +896,12 @@ mod tests {
             (Some(true), Some(1), Some(2))
         );
         assert_eq!(run["repeats"], 2);
+        // The plan's job ids, the space `pods.current_run` names a job in.
+        assert_eq!(run["job_ids"], serde_json::json!([format!("{id}-1")]));
         assert!(run["eta_secs"].as_u64().is_some());
-        assert!((run["cost_usd"].as_f64().unwrap() - 1.0).abs() < 0.01);
+        // The holder span bills compute (0.5 USD/h for two hours) plus the 40 GB container disk
+        // (design 5.5): 1.0 + 40 * 0.00014 * 2 = 1.0112.
+        assert!((run["cost_usd"].as_f64().unwrap() - 1.0112).abs() < 0.01);
         let pod = &state["pods"][0];
         assert_eq!(pod["verified"]["state"], "confirmed");
         assert!((pod["uptime_secs"].as_i64().unwrap() - 7200).abs() <= 2);
@@ -955,155 +977,6 @@ mod tests {
     /// POOT-1683 (item 4): `/api/overview` and `/api/state` read spend, burn, billing pod count, per-run
     /// `cost_usd` / `budget_usd`, and per-pod `accrued_usd` from the `SpendGuard` ledger (`pod_holders`,
     /// `ledger`, `create_intents`, `budgets`) over a mock-backed session, completely ignoring `pods.cost_per_hr`.
-    #[test]
-    fn dashboard_spend_reads_the_guards_ledger_and_ignores_pods() {
-        use crate::runpod::mock::Mock;
-        use crate::runpod::{CloudType, CreateSpec, RunPod, SpendGuard, SpendLimits, SpendPolicy};
-        use crate::workflow::PodCreate as _;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicI64, Ordering};
-
-        let mock = Mock::start();
-        {
-            let mut state = mock.state.lock().unwrap();
-            state.balance = Some(100.0);
-            state.gpu_price = 0.40;
-        }
-        let db = Db::open(":memory:").unwrap();
-        let owner = crate::db::ExecOwner::current().unwrap();
-        for id in ["run-1", "run-2"] {
-            db.create_run_with_owner(
-                &Run {
-                    id: id.into(),
-                    kind: "sweep".into(),
-                    git_ref: "abc".into(),
-                    scenario: "decode-curve".into(),
-                    repeats: 1,
-                    models: vec!["qwen3-4b".into()],
-                    gpu_types: "NVIDIA GeForce RTX 3090".into(),
-                    image: "img".into(),
-                    status: "sweeping".into(),
-                    pod_id: None,
-                },
-                Some(&owner),
-            )
-            .unwrap();
-        }
-        let t0 = now_secs() - 3 * 3600;
-        let clock = Arc::new(AtomicI64::new(t0));
-        let c1 = Arc::clone(&clock);
-        let guard1 = SpendGuard::new(
-            RunPod::with_base("key".into(), mock.base.clone()).unwrap(),
-            &db,
-            SpendPolicy {
-                budget_usd: 10.0,
-                max_burn_usd_per_hour: 3.0,
-                max_pod_age: std::time::Duration::from_secs(6 * 3600),
-            },
-            SpendLimits::STANDARD,
-            move || c1.load(Ordering::SeqCst),
-        );
-        guard1.bind_plan("run-1").unwrap();
-        let prefix = db.pod_owner_prefix().unwrap();
-        let env = std::collections::HashMap::new();
-        let pod = guard1
-            .create_pod(&CreateSpec {
-                owner: &prefix,
-                run_id: "run-1",
-                class: "NVIDIA GeForce RTX 3090",
-                image: "img",
-                gpu_type_id: "NVIDIA GeForce RTX 3090",
-                cloud_type: CloudType::Community,
-                gpu_count: 1,
-                container_disk_gb: 10,
-                ports: &["22/tcp"],
-                env: &env,
-                network_volume_id: None,
-                data_center_ids: &[],
-                min_cuda_version: None,
-            })
-            .unwrap();
-
-        // After 1 h (`0.40` USD for `run-1`), `run-1` finishes and releases `pod-1` to `idle`; `run-2` claims it
-        // and holds it for 2 h (`0.80` USD for `run-2`).
-        clock.store(t0 + 3600, Ordering::SeqCst);
-        db.set_status("run-1", "done").unwrap();
-        db.release_pod(&pod.id).unwrap();
-        let c2 = Arc::clone(&clock);
-        let guard2 = SpendGuard::new(
-            RunPod::with_base("key".into(), mock.base.clone()).unwrap(),
-            &db,
-            SpendPolicy {
-                budget_usd: 12.0,
-                max_burn_usd_per_hour: 3.0,
-                max_pod_age: std::time::Duration::from_secs(6 * 3600),
-            },
-            SpendLimits::STANDARD,
-            move || c2.load(Ordering::SeqCst),
-        );
-        db.claim_pod(
-            &crate::db::PodClaim {
-                run_id: "run-2",
-                recorded: &owner,
-                owner: &owner,
-                pod_id: &pod.id,
-                endpoint: Some(("1.2.3.4", 40001)),
-            },
-            guard2.claim_admission(),
-        )
-        .unwrap()
-        .unwrap();
-
-        // Also seed an open create intent (`0.60/h` for 0.5 h = `0.30` USD) AND poison `pods` with fake rates.
-        let now = t0 + 3 * 3600;
-        db.insert_intent(
-            &crate::db::NewIntent {
-                plan_id: "run-open",
-                class: "other",
-                gpu: "NVIDIA H100 80GB HBM3",
-                cloud: "SECURE",
-                rate: 0.60,
-                expires_at: now + 3600,
-            },
-            now - 1800,
-        )
-        .unwrap();
-        db.create_pod_record("pod-fake", "H100", "SECURE", Some(100.0), "img")
-            .unwrap();
-
-        let logs = FakeLogs::new(&[]);
-        let overview: serde_json::Value = serde_json::from_str(
-            &overview_json(&db, None, now, &logs, &mut derive::LogCache::default()).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            (overview["spend_24h_usd"].as_f64().unwrap() - 1.50).abs() < 1e-9,
-            "{overview}"
-        );
-        assert!(
-            (overview["burn_usd_per_hr"].as_f64().unwrap() - 1.00).abs() < 1e-9,
-            "{overview}"
-        );
-        assert_eq!(overview["billing_pods"], 2);
-
-        let state: serde_json::Value =
-            serde_json::from_str(&state_json(&db, None, None, now).unwrap()).unwrap();
-        let runs = state["runs"].as_array().unwrap();
-        let r1 = runs.iter().find(|r| r["id"] == "run-1").unwrap();
-        let r2 = runs.iter().find(|r| r["id"] == "run-2").unwrap();
-        assert!((r1["cost_usd"].as_f64().unwrap() - 0.40).abs() < 1e-9);
-        assert_eq!(r1["budget_usd"], 10.0);
-        assert!((r2["cost_usd"].as_f64().unwrap() - 0.80).abs() < 1e-9);
-        assert_eq!(r2["budget_usd"], 12.0);
-        let p1 = state["pods"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["id"] == pod.id)
-            .unwrap();
-        assert!((p1["accrued_usd"].as_f64().unwrap() - 1.20).abs() < 1e-9);
-    }
-
     /// Run logs held in memory, counting how often each is read.
     struct FakeLogs {
         logs: std::cell::RefCell<std::collections::HashMap<String, (String, u64)>>,
@@ -1157,6 +1030,16 @@ mod tests {
     #[test]
     fn the_overview_rereads_a_log_only_when_it_changes() {
         let (db, id) = run_of_two_repeats("failed");
+        // Replacements are counted from `job_attempts` now, not from the log's text: one pod fault of this
+        // plan is one replacement wherever it sits in the log.
+        db.record_instant_attempt(
+            &format!("{id}-1"),
+            Some("pod-a"),
+            now_secs(),
+            crate::db::attempts::FailureCause::HostFault,
+            "GPU gone mid-run",
+        )
+        .unwrap();
         let name = format!("{id}.log");
         let logs = FakeLogs::new(&[(
             name.as_str(),
@@ -1169,12 +1052,20 @@ mod tests {
         assert_eq!(first, again);
         assert_eq!(
             first["replacements_24h"], 1,
-            "a replacement before the last 4000 lines still counts"
+            "a replacement counts from job_attempts whatever the log holds"
         );
         assert_eq!(first["failures"][0]["reason"], "boom");
         assert_eq!(first["failures"][0]["replacements"], 1);
 
         logs.append(&name, REPLACED);
+        db.record_instant_attempt(
+            &format!("{id}-1"),
+            Some("pod-a"),
+            now_secs(),
+            crate::db::attempts::FailureCause::PodLost,
+            "pod stopped",
+        )
+        .unwrap();
         let grown = overview_of(&db, &logs, &mut cache);
         assert_eq!(logs.reads.get(), 2, "a log that grew is read again");
         assert_eq!(grown["replacements_24h"], 2);
@@ -1182,35 +1073,6 @@ mod tests {
 
     /// A run older than the 200 most recent still has its results looked up. Mutation: find it in `dashboard(200)`
     /// and the oldest run reads `unknown_run`.
-    #[test]
-    fn results_find_a_run_whatever_its_age() {
-        let tmp = TempDir::new();
-        let results = tmp.0.join("results");
-        let (db, oldest) = run_of_two_repeats("done");
-        db.set_created_at(&oldest, "2000-01-01T00:00:00Z").unwrap();
-        for n in 0..201 {
-            let run = Run {
-                id: format!("run-9{n:03}"),
-                kind: "sweep".into(),
-                git_ref: "abc".into(),
-                scenario: "decode-curve".into(),
-                repeats: 1,
-                models: vec![],
-                gpu_types: "NVIDIA GeForce RTX 3090".into(),
-                image: "img".into(),
-                status: "done".into(),
-                pod_id: None,
-            };
-            db.create_run(&run).unwrap();
-        }
-        assert_eq!(db.dashboard(200).unwrap().len(), 200);
-        assert!(db.dashboard(200).unwrap().iter().all(|r| r.id != oldest));
-        assert_eq!(
-            results_reply(&db, Some(&results), &oldest)["reason"],
-            "ended_without_sets"
-        );
-    }
-
     #[test]
     fn query_param_finds_key() {
         let q = "name=run-2.log&tail=400";

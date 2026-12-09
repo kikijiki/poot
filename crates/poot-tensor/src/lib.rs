@@ -91,11 +91,14 @@ impl Default for DType {
 
 /// A checkpoint header, or another caller, named a dtype string this crate does not recognize.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnknownDtype(pub String);
+pub struct UnknownDtype {
+    /// The name the caller asked for.
+    pub name: String,
+}
 
 impl fmt::Display for UnknownDtype {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "unknown dtype {:?}", self.0)
+        write!(f, "unknown dtype {:?}", self.name)
     }
 }
 
@@ -122,7 +125,11 @@ impl DType {
             "F64" => Self::F64,
             "F8_E4M3" => Self::E4M3FN,
             "F8_E8M0" => Self::E8M0,
-            other => return Err(UnknownDtype(other.to_string())),
+            other => {
+                return Err(UnknownDtype {
+                    name: other.to_string(),
+                });
+            }
         })
     }
 
@@ -263,7 +270,9 @@ mod tests {
     fn parse_rejects_an_unrecognized_spelling() {
         assert_eq!(
             DType::parse("COMPLEX64").unwrap_err(),
-            UnknownDtype("COMPLEX64".to_string())
+            UnknownDtype {
+                name: "COMPLEX64".to_string(),
+            }
         );
     }
 

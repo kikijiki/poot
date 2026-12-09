@@ -147,7 +147,7 @@ pub(crate) fn cmd_status(db: &Db, state_db: &str) -> Result<()> {
 pub(crate) fn write_status(db: &Db, state_db: &str, out: &mut impl std::io::Write) -> Result<()> {
     let state_id = db.state_id()?;
     let pod_prefix = db.pod_owner_prefix()?;
-    let runs = db.recent_runs(20)?;
+    let attempts = db.recent_attempts(10)?;
     let pods = db.live_pods()?;
     let leader = db.scheduler_leader()?;
     let active_jobs = db.active_jobs()?;
@@ -166,42 +166,32 @@ pub(crate) fn write_status(db: &Db, state_db: &str, out: &mut impl std::io::Writ
                 l.owner.local_liveness()
             )?;
         }
-        for (run, updated) in runs {
-            let owner = match db.run_owner(&run.id) {
-                Ok(Some(o)) => format!(
-                    "pid {} ({})",
-                    o.pid,
-                    match o.local_liveness() {
-                        crate::db::runs::OwnerLiveness::Live => "live",
-                        crate::db::runs::OwnerLiveness::Dead => "dead",
-                        crate::db::runs::OwnerLiveness::Unknown => "unknown",
-                    }
-                ),
-                _ => "none".to_string(),
-            };
-            writeln!(
-                out,
-                "{}  {:11}  {:20}  pod={}  owner={}  models={}  (updated {})",
-                run.id,
-                run.status,
-                run.git_ref,
-                run.pod_id.as_deref().unwrap_or("-"),
-                owner,
-                run.models.join(","),
-                updated
-            )?;
-        }
         for job in &active_jobs {
             writeln!(
                 out,
-                "job {}  {:6}  {:10}  class={}  pod={}  lease={}",
+                "job {}  {:6}  {:10}  class={}  pod={}  lease={}  repeats={}/{}  charged={}",
                 job.id,
                 job.kind.as_str(),
                 job.state.as_str(),
                 job.class_id,
                 job.pod_id.as_deref().unwrap_or("-"),
                 job.lease_token
-                    .map_or_else(|| "-".to_string(), |t| t.to_string())
+                    .map_or_else(|| "-".to_string(), |t| t.to_string()),
+                job.repeats_gathered,
+                job.repeats,
+                job.attempts_charged,
+            )?;
+        }
+        for attempt in &attempts {
+            writeln!(
+                out,
+                "attempt {}#{}  {:18}  pod={}  charged={}  {}",
+                attempt.job_id,
+                attempt.attempt_n,
+                attempt.cause.map_or("ok", |cause| cause.as_str()),
+                attempt.pod_id.as_deref().unwrap_or("-"),
+                attempt.charged,
+                attempt.detail.as_deref().unwrap_or(""),
             )?;
         }
         for lease in &active_leases {

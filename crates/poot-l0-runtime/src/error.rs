@@ -3,7 +3,7 @@
 #[derive(Debug, thiserror::Error)]
 pub enum L0Error {
     /// `libze_loader.so.1` is not on the loader path; the cause carries the OS `dlopen` message.
-    #[error("libze_loader.so.1 not found: {0}")]
+    #[error("libze_loader.so.1 not found")]
     LibraryNotFound(#[source] poot_runtime_common::DlError),
     /// The loader library lacks an entry point this runtime calls.
     #[error("the Level Zero loader has no symbol `{symbol}`")]
@@ -78,19 +78,19 @@ pub enum L0Error {
         len: usize,
     },
     /// A buffer, graph or recording created by one context was given to another.
-    #[error("{what} belongs to a different Level Zero context")]
+    #[error("{resource} belongs to a different Level Zero context")]
     ForeignResource {
         /// Which resource kind was foreign.
-        what: &'static str,
+        resource: &'static str,
     },
     /// The driver answered an export query without a descriptor.
     #[error("zeMemGetAllocProperties exported no descriptor")]
     NoDescriptor,
     /// The exported descriptor could not be duplicated.
-    #[error("cannot duplicate the exported descriptor: {0}")]
+    #[error("cannot duplicate the exported descriptor")]
     Descriptor(#[source] std::io::Error),
     /// The process's own mappings, where the loaded driver and compiler are found, cannot be read.
-    #[error("cannot read /proc/self/maps: {0}")]
+    #[error("cannot read /proc/self/maps")]
     ProcessMaps(#[source] std::io::Error),
     /// A library of the NPU user-mode stack is not mapped into this process under its expected name.
     #[error("no `{library}` of the NPU user-mode stack is mapped into this process")]

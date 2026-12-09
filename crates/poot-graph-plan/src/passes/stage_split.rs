@@ -630,7 +630,7 @@ pub enum StageSplitError {
         output: ValueId,
     },
     /// A stage's cut-out graph failed the edit check.
-    #[error("stage {stage} graph is invalid: {source}")]
+    #[error("stage {stage} graph is invalid")]
     InvalidStage {
         /// Index of the stage.
         stage: usize,

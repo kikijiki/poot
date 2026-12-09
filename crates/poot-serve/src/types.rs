@@ -440,8 +440,8 @@ pub(crate) enum Failure {
     #[error("the engine faulted: {0}")]
     Faulted(Arc<EngineFault>),
     /// A generated token could not be turned into text: the request fails rather than lose it.
-    #[error("detokenizing the generated tokens failed: {0}")]
-    Detokenize(Arc<TextError>),
+    #[error("detokenizing the generated tokens failed")]
+    Detokenize(#[source] Arc<TextError>),
 }
 
 impl Failure {
@@ -490,13 +490,19 @@ impl std::fmt::Display for AccountedGenerationFailure {
     }
 }
 
+impl std::error::Error for AccountedGenerationFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause.source()
+    }
+}
+
 /// A generation submission's terminal outcome when it is not [`GenEvent::Done`]: transport loss, an
 /// engine-reported failure, or client cancellation.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GenerationError {
     #[error("engine thread is gone")]
     EngineUnavailable,
-    #[error("{0}")]
+    #[error(transparent)]
     EngineFailed(AccountedGenerationFailure),
     #[error("generation reply channel closed before Done")]
     ReplyChannelClosed,

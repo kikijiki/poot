@@ -18,6 +18,7 @@ use super::graph::{
     create_event_pair, instantiate_graph,
 };
 use super::owner::{OwnerCounters, PtxNativeCounters, PtxOwner, construct_owner};
+use super::stream::launch_places;
 use super::upload::UploadRing;
 use poot_runtime_common::{checked_byte_range, checked_copy};
 
@@ -248,8 +249,8 @@ impl PtxContext {
         // typed error so callers skip cleanly (AGENTS.md: tests skip when GPUs are absent). A real driver error
         // still returns via `?` below.
         std::panic::catch_unwind(result::init)
-            .map_err(|_| {
-                PtxError::CudaUnavailable("libcuda not loadable (no NVIDIA driver)".to_string())
+            .map_err(|_| PtxError::CudaUnavailable {
+                loader: "libcuda not loadable (no NVIDIA driver)".to_string(),
             })?
             .map_err(PtxError::Driver)?;
         let cuda_ordinal =
@@ -307,8 +308,9 @@ impl PtxContext {
 
     /// The total time launches on this context's stream have blocked the host, as far as the runtime can say.
     /// A launch waits for nothing of the runtime's own, so the total is zero while no more than
-    /// [`crate::QUEUED_COMMAND_BOUND`] commands have been queued since the stream was last synchronized. Past
-    /// that it is `None` until the next synchronize: the driver may have held a call on a full queue, and
+    /// [`crate::QUEUED_PLACE_BOUND`] places in the driver's launch queue are counted: those of the commands put on
+    /// the stream since it was last synchronized, less what a host wait for an upload's event proved finished.
+    /// Past that it is `None` until the next synchronize: the driver may have held a call on a full queue, and
     /// nothing says for how long.
     pub fn blocked_time(&self) -> Option<Duration> {
         self.owner.stream.blocked_time()
@@ -598,7 +600,7 @@ impl PtxContext {
         let graph = self.owner.driver.end_capture(self.owner.stream.handle())?;
         let mut exec = instantiate_graph(Arc::clone(&self.owner), graph, captured, |exec| {
             self.owner.driver.instantiate_graph(graph, exec)?;
-            graph_commands(self.owner.driver.as_ref(), graph)
+            graph_places(self.owner.driver.as_ref(), graph)
         })?;
         exec.marks = marks;
         Ok(exec)
@@ -1091,7 +1093,7 @@ impl PtxContext {
         // waits for the device work in flight. The kernel text is trusted to index its slices within `len`, as
         // poot-codegen's emitter does; this runtime does not verify it.
         unsafe {
-            // Inside a capture the launch is recorded into the graph, which counts it as a node.
+            // Inside a capture the launch is recorded into the graph, and a kernel node takes no place of its own.
             let stream = if self.capture.is_open() {
                 self.owner.stream.handle()
             } else {
@@ -1112,8 +1114,8 @@ impl PtxContext {
         if let Some(f) = self.funcs.borrow().get(&key) {
             return Ok(*f);
         }
-        let entry_c = CString::new(entry).map_err(|e| PtxError::BadKernel(e.to_string()))?;
-        let ptx_c = CString::new(ptx).map_err(|e| PtxError::BadKernel(e.to_string()))?;
+        let entry_c = CString::new(entry).map_err(PtxError::BadKernel)?;
+        let ptx_c = CString::new(ptx).map_err(PtxError::BadKernel)?;
         // SAFETY: `ptx_c` is a NUL-terminated PTX image that outlives the call.
         let module = unsafe { result::module::load_data(ptx_c.as_ptr().cast()) }?;
         let guard = ModuleConstruction::new(module, Arc::clone(&self.owner));
@@ -1153,10 +1155,9 @@ fn check_ptx_args(
     Ok(())
 }
 
-/// What one launch of `graph` puts on a stream ([`crate::QUEUED_COMMAND_BOUND`]): its nodes, as the driver
-/// counts them, and at least one.
-fn graph_commands(driver: &dyn CudaDriver, graph: sys::CUgraph) -> Result<u64, PtxError> {
-    Ok((driver.graph_node_count(graph)? as u64).max(1))
+/// What one launch of `graph` takes in a stream's queue ([`crate::QUEUED_PLACE_BOUND`]): [`launch_places`] of its nodes.
+fn graph_places(driver: &dyn CudaDriver, graph: sys::CUgraph) -> Result<u64, PtxError> {
+    Ok(launch_places(&driver.graph_node_types(graph)?))
 }
 
 /// One kernel parameter of a dispatch: a window of `buffer` that starts `offset` bytes in and holds `elems` elements

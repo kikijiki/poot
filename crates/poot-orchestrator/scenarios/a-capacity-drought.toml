@@ -1,8 +1,11 @@
 # Scenario a (design 9.5): capacity drought (no RTX 3090 for tens of minutes).
-# Verifies growing backoff, zero spend while waiting, give_up_after_min honoured, and foreign pod untouched.
+# Verifies zero spend while waiting, give_up_after_min honoured, and the foreign pod untouched. The drought
+# does make every pass wait, but this scenario asserts only the outcome (`gave_up`, 0 pods, 0 spend): the
+# growth of the pause itself (1.5x per pass, 5 min cap, <= 10 % jitter) is asserted on `capacity_backoff_secs`
+# by `the_backoff_grows_by_half_each_pass_and_stops_at_five_minutes` and
+# `capacity_refused_for_several_passes_is_waited_out_with_growing_pauses` in `scheduler/decide.rs`.
 id = "a-capacity-drought"
-description = "Capacity drought on RTX 3090: backoff, zero spend, give_up_after_min honoured"
-mode = "provision_exec"
+description = "Capacity drought on RTX 3090: no spend while waiting, give_up_after_min honoured"
 seed = 101
 balance_usd = 20.0
 billing_mode = "PREPAID"
@@ -12,7 +15,6 @@ spend_rate_limit = 80.0
 give_up_after_min = 10
 max_pod_age_min = 60
 provision_timeout_s = 600
-poll_interval_s = 15
 
 [[foreign_pods]]
 id = "foreign-pod-1"

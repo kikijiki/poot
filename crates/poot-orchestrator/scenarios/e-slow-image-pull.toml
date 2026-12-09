@@ -2,7 +2,6 @@
 # Waited out in virtual time (< 100 ms real wall time), counted in start cost, completes cleanly.
 id = "e-slow-image-pull"
 description = "35-minute image pull inside 45-minute boot deadline succeeds without replacement"
-mode = "provision_exec"
 seed = 103
 balance_usd = 20.0
 billing_mode = "PREPAID"
@@ -11,7 +10,6 @@ max_burn_usd_per_hour = 2.0
 spend_rate_limit = 80.0
 max_pod_age_min = 120
 provision_timeout_s = 2700
-poll_interval_s = 30
 
 [[gpu_catalog]]
 id = "NVIDIA GeForce RTX 3090"

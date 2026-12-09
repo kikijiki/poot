@@ -1,7 +1,8 @@
 //! TOML scenario DSL for the simulated world (design 9.4, 9.5).
 //!
 //! Scenarios live under `crates/poot-orchestrator/scenarios/` and declare initial account state, GPU catalog,
-//! pod boot profiles, jobs, provider fault events, and expected outcomes.
+//! pod boot profiles, jobs, provider fault events, and expected outcomes. Every scenario runs the real pool
+//! scheduler against the simulated world.
 
 use std::path::Path;
 
@@ -11,27 +12,15 @@ use serde::Deserialize;
 use crate::cli::CloudChoice;
 use crate::hardware::Hardware;
 
-use super::world::{DEFAULT_DISK_USD_PER_GB_HR, SimGpuOffer, SimPodProfile, WorldFault};
-
-/// Execution driver for a scenario file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ScenarioMode {
-    /// Drives today's real `provision_pod` + `SpendGuard` + `reconcile_listed` + `SimShell` (`exec`/`run`).
-    ProvisionExec,
-    /// Drives the commit-before-act action-boundary loop with crash injection (`SC-011`, scenario `k`).
-    ActionLoop,
-    /// Drives the real pool-of-one [`crate::scheduler::Scheduler`] Observe -> Decide -> Act loop (`SC-013`..`SC-016`).
-    PoolScheduler,
-}
+use super::world::{
+    BenchKnobs, DEFAULT_DISK_USD_PER_GB_HR, SimGpuOffer, SimPodProfile, WorldFault,
+};
 
 /// Top-level TOML scenario definition (design 9.4).
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Scenario {
     pub(crate) id: String,
     pub(crate) description: String,
-    #[serde(default = "default_mode")]
-    pub(crate) mode: ScenarioMode,
     #[serde(default = "default_seed")]
     pub(crate) seed: u64,
     pub(crate) balance_usd: f64,
@@ -48,8 +37,6 @@ pub(crate) struct Scenario {
     pub(crate) max_pod_age_min: u64,
     #[serde(default = "default_provision_timeout_s")]
     pub(crate) provision_timeout_s: u64,
-    #[serde(default = "default_poll_interval_s")]
-    pub(crate) poll_interval_s: u64,
     /// Pool idle TTL in seconds (`PoolScheduler` mode; default 900 = 15 min).
     #[serde(default = "default_idle_ttl_secs")]
     pub(crate) idle_ttl_secs: i64,
@@ -68,11 +55,16 @@ pub(crate) struct Scenario {
     pub(crate) events: Vec<ScenarioEvent>,
     #[serde(default)]
     pub(crate) expect: ScenarioExpect,
+    /// Breaker override: creates of one plan before `breaker` latches (default: `2 * jobs + 2` over the
+    /// scenario's job count).
+    #[serde(default)]
+    pub(crate) max_creates_per_plan: Option<u32>,
+    /// Breaker override: creates across the whole state database in the last hour before `breaker` latches
+    /// (default: 4).
+    #[serde(default)]
+    pub(crate) max_creates_per_hour: Option<u32>,
 }
 
-fn default_mode() -> ScenarioMode {
-    ScenarioMode::ProvisionExec
-}
 fn default_seed() -> u64 {
     1
 }
@@ -91,9 +83,6 @@ fn default_max_pod_age_min() -> u64 {
 fn default_provision_timeout_s() -> u64 {
     900
 }
-fn default_poll_interval_s() -> u64 {
-    15
-}
 fn default_idle_ttl_secs() -> i64 {
     900
 }
@@ -105,6 +94,11 @@ fn default_tick_secs() -> u64 {
 pub(crate) struct ForeignPodSpec {
     pub(crate) id: String,
     pub(crate) name: String,
+    /// Whether this peer pod bills this database's account balance. A peer on the same account (design 9.5
+    /// row i: another DB, a live peer) does; the invariant-3 rows seed it with the default `false` so their
+    /// clean drains stay about ownership, and a scenario that wants the outside-spend reconcile opts in.
+    #[serde(default)]
+    pub(crate) bills_balance: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -169,6 +163,34 @@ pub(crate) struct PodProfileSpec {
     pub(crate) gpu_driver: String,
     #[serde(default = "default_cpu")]
     pub(crate) cpu: String,
+    /// Exit status of this pod's sweep (non-zero: it fails after `fail_after_repeats` finished repeats).
+    #[serde(default)]
+    pub(crate) sweep_exit_code: i32,
+    /// How many sweep sessions on this pod fail with `sweep_exit_code` before later ones succeed
+    /// (0 with a failing exit code: every session fails).
+    #[serde(default)]
+    pub(crate) sweep_failures: u32,
+    #[serde(default)]
+    pub(crate) fail_after_repeats: u32,
+    /// Text the sweep log ends with.
+    #[serde(default)]
+    pub(crate) sweep_log: String,
+    /// Every set the sweep finishes holds error rows with this reason.
+    #[serde(default)]
+    pub(crate) set_error_reason: Option<String>,
+    /// The physical host this pod lands on (`ssh.direct.host`): set to an earlier pod's host to model
+    /// two pods on one machine (design 4.6's host key needs it; default: a host per pod).
+    pub(crate) ssh_host: Option<String>,
+    /// Seconds after creation at which this pod's GPU dies.
+    #[serde(default)]
+    pub(crate) gpu_dies_after_secs: Option<u64>,
+    /// How many downloads on this pod finish without writing the model.
+    #[serde(default)]
+    pub(crate) empty_downloads: u32,
+    #[serde(default)]
+    pub(crate) download_exit_code: i32,
+    #[serde(default)]
+    pub(crate) download_log: String,
 }
 
 fn default_running_after() -> u64 {
@@ -201,12 +223,24 @@ impl From<&PodProfileSpec> for SimPodProfile {
             listing_lag_secs: spec.listing_lag_secs,
             uplink_mbps: spec.uplink_mbps,
             ghost_after_reads: spec.ghost_after_reads,
+            ssh_host: spec.ssh_host.clone(),
             exec_duration_secs: spec.exec_duration_secs,
             sweep_duration_secs: spec.sweep_duration_secs,
             hardware: Hardware {
                 gpu_name: spec.gpu_name.clone(),
                 gpu_driver: spec.gpu_driver.clone(),
                 cpu: spec.cpu.clone(),
+            },
+            bench: BenchKnobs {
+                sweep_exit_code: spec.sweep_exit_code,
+                sweep_failures: spec.sweep_failures,
+                fail_after_repeats: spec.fail_after_repeats,
+                sweep_log: spec.sweep_log.clone(),
+                set_error_reason: spec.set_error_reason.clone(),
+                gpu_dies_after_secs: spec.gpu_dies_after_secs,
+                empty_downloads: spec.empty_downloads,
+                download_exit_code: spec.download_exit_code,
+                download_log: spec.download_log.clone(),
             },
         }
     }
@@ -253,6 +287,20 @@ pub(crate) struct ScenarioJob {
     /// Optional per-job budget override (defaults to `scenario.budget_usd`).
     #[serde(default)]
     pub(crate) budget_usd: Option<f64>,
+    /// The model of a `bench` job.
+    #[serde(default = "default_model")]
+    pub(crate) model: String,
+    /// A `bench` job whose llama.cpp cell needs a GGUF converted on the pod.
+    #[serde(default)]
+    pub(crate) needs_gguf: bool,
+    /// The plan this job belongs to (default: the job's own id): two jobs of one plan share one budget
+    /// (design 3, stage 4: several plans share one pool).
+    #[serde(default)]
+    pub(crate) plan: Option<String>,
+}
+
+fn default_model() -> String {
+    "qwen3-0.6b".to_string()
 }
 
 fn default_job_kind() -> String {
@@ -284,6 +332,11 @@ impl ScenarioJob {
             "community" => CloudChoice::Community,
             _ => CloudChoice::All,
         }
+    }
+
+    /// The plan this job's budget, burn and halts are accounted under (default: the job's own id).
+    pub(crate) fn plan_id(&self) -> &str {
+        self.plan.as_deref().unwrap_or(&self.id)
     }
 }
 
@@ -370,6 +423,56 @@ pub(crate) enum ScenarioEvent {
         pod_index: usize,
         #[serde(default = "default_one")]
         after_reads: u32,
+    },
+    /// The scheduler process dies at `at_secs`: no more ticks, no more heartbeats (scenario ac).
+    SchedulerStops {
+        #[serde(default)]
+        at_secs: u64,
+    },
+    /// A fresh scheduler process takes the leader row over at `at_secs` (scenario ac).
+    SchedulerStarts {
+        #[serde(default)]
+        at_secs: u64,
+    },
+    /// `halt --now --reason` typed at `at_secs`: the CLI's own latch plus its delete-everything pass, with
+    /// no scheduler running (scenario ac).
+    HaltNow {
+        #[serde(default)]
+        at_secs: u64,
+    },
+    /// `halt --clear <id> --reason` typed at `at_secs` (scenario ac).
+    HaltClear {
+        #[serde(default)]
+        at_secs: u64,
+    },
+    /// A halt named `halt` latched at `at_secs`, as `halt --drain` or an automatic latch does.
+    HaltLatch {
+        #[serde(default)]
+        at_secs: u64,
+        halt: String,
+    },
+    /// Rewrite the pod's pod-side deadline to `at_secs + deadline_secs` while it is leased: the forced
+    /// too-short deadline of scenario y, which the per-tick checker must reject (design 9.5 y).
+    ShortLeaseDeadline {
+        #[serde(default)]
+        at_secs: u64,
+        #[serde(default)]
+        pod_index: usize,
+        deadline_secs: u64,
+    },
+    /// Uploads neither progress nor fail until `at_secs + duration_secs`, so the upload operation runs into
+    /// its own deadline (scenario z).
+    UploadBlocked {
+        #[serde(default)]
+        at_secs: u64,
+        duration_secs: u64,
+    },
+    /// This machine fails while a bench attempt polls its sweep (`PodError::Local`) during the window: the
+    /// sim knob that drives the real `LocalFault` classification and its 30-minute hold (design 6.3).
+    LocalFault {
+        #[serde(default)]
+        at_secs: u64,
+        duration_secs: u64,
     },
 }
 
@@ -480,6 +583,30 @@ impl ScenarioEvent {
                 after_reads: *after_reads,
                 applied: false,
             }),
+            Self::UploadBlocked {
+                at_secs,
+                duration_secs,
+            } => Some(WorldFault::UploadBlocked {
+                at_secs: *at_secs,
+                duration_secs: *duration_secs,
+                applied: false,
+            }),
+            Self::LocalFault {
+                at_secs,
+                duration_secs,
+            } => Some(WorldFault::LocalFault {
+                at_secs: *at_secs,
+                duration_secs: *duration_secs,
+                applied: false,
+            }),
+            // Handled by the scenario harness itself: they act on the scheduler process, the halt table or
+            // the pod table, not on the simulated provider.
+            Self::SchedulerStops { .. }
+            | Self::SchedulerStarts { .. }
+            | Self::HaltNow { .. }
+            | Self::HaltClear { .. }
+            | Self::HaltLatch { .. }
+            | Self::ShortLeaseDeadline { .. } => None,
         }
     }
 }
@@ -493,8 +620,46 @@ pub(crate) struct ScenarioExpect {
     #[serde(default)]
     pub(crate) expect_zero_spend: bool,
     pub(crate) expect_halt: Option<String>,
+    /// A substring an active halt's reason must carry (POOT-1739: the drain settlement's own figures).
+    #[serde(default)]
+    pub(crate) halt_reason_contains: Option<String>,
     #[serde(default = "default_max_tick_secs")]
     pub(crate) max_tick_virtual_secs: u64,
+    /// Causes that must be recorded in `job_attempts` (SC-017).
+    #[serde(default)]
+    pub(crate) causes: Vec<ExpectedCause>,
+    /// The state each named job must end in.
+    #[serde(default)]
+    pub(crate) job_states: std::collections::HashMap<String, String>,
+    /// Causes that must NOT be recorded for a job: fewer than `count` attempts may carry each
+    /// (SC-017: a scenario whose job ends without any such fault, e.g. w's 429).
+    #[serde(default)]
+    pub(crate) absent_causes: Vec<ExpectedCause>,
+    /// A scenario whose jobs saw no capacity backoff at all (SC-017 w).
+    #[serde(default)]
+    pub(crate) no_backoff: bool,
+    /// No halt may be latched at the end of the scenario: a refusal this scenario exercises must be
+    /// accounted as its own kind (a budget never becomes a halt; stage 4 multi-plan).
+    #[serde(default)]
+    pub(crate) expect_no_halt: bool,
+    /// The `budgets` row each named plan must hold at the end (plan id -> budget USD).
+    #[serde(default)]
+    pub(crate) expect_budgets: std::collections::HashMap<String, f64>,
+    /// The scenario must FAIL with a checker violation containing this text (scenario y: the forced
+    /// too-short deadline is caught by the guard's checker, which guards the guard).
+    #[serde(default)]
+    pub(crate) expect_invariant_failure: Option<String>,
+}
+
+/// A cause `job_attempts` must hold for a job: at least `count` attempts with it (and with the `charged` flag, when
+/// given).
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ExpectedCause {
+    pub(crate) job: String,
+    pub(crate) cause: String,
+    #[serde(default = "default_one")]
+    pub(crate) count: u32,
+    pub(crate) charged: Option<bool>,
 }
 
 fn default_max_tick_secs() -> u64 {
@@ -518,4 +683,23 @@ impl Scenario {
             _ => None,
         })
     }
+}
+
+/// The halt kind a scenario's `halt_latch` event names (the spellings `halt --list` prints).
+pub(crate) fn halt_kind_from_name(name: &str) -> Option<crate::db::HaltKind> {
+    use crate::db::HaltKind;
+    Some(match name {
+        "drain" => HaltKind::Drain,
+        "now" => HaltKind::Now,
+        "payment" => HaltKind::Payment,
+        "burn" => HaltKind::Burn,
+        "breaker" => HaltKind::Breaker,
+        "mismatch" => HaltKind::Mismatch,
+        "price" => HaltKind::Price,
+        "key" => HaltKind::Key,
+        "contract" => HaltKind::Contract,
+        "teardown" => HaltKind::Teardown,
+        "leader-unknown" => HaltKind::LeaderUnknown,
+        _ => return None,
+    })
 }

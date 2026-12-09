@@ -131,10 +131,10 @@ pub(crate) fn parse_max_price(raw: &str) -> Result<f64, CliError> {
 #[command(
     name = "poot-orchestrator",
     version,
-    about = "Resumable poot benchmark sweeps on RunPod"
+    about = "poot benchmark sweep jobs on a RunPod GPU pool"
 )]
 pub(crate) struct Cli {
-    /// SQLite run-state DB (enables resume + reap). Default: $XDG_STATE_HOME/poot-orchestrator/state.db
+    /// SQLite run-state DB (jobs, attempts, leases, spend; also read by `reap`). Default: $XDG_STATE_HOME/poot-orchestrator/state.db
     /// (else ~/.local/state/poot-orchestrator/state.db), shared by every git worktree.
     #[arg(long, global = true, env = "PBO_STATE_DB")]
     pub(crate) state_db: Option<String>,
@@ -145,7 +145,8 @@ pub(crate) struct Cli {
 #[derive(Subcommand)]
 // The enum is built once from argv, so the size gap is harmless.
 pub(crate) enum Command {
-    /// Run (or resume) a sweep: build, provision, setup, sweep, gather, teardown.
+    /// Submit a sweep plan to the pool and follow it: build the runner, pin the image, commit one bench job
+    /// per model and follow their logs (the scheduler service leases the pods and runs the sweeps).
     Run(RunArgs),
     /// Terminate orphaned pods of this state database's prefix not tied to an in-progress run, or list pods
     /// not owned by this state database (`--list-foreign`). Safe to run anytime.
@@ -162,8 +163,8 @@ pub(crate) enum Command {
     /// Run the continuous pool scheduler service (Observe -> Decide -> Act). Pass `--shadow` to observe and log
     /// decisions without creating/deleting pods or writing the state DB.
     Scheduler(SchedulerArgs),
-    /// Show the state DB path, state id and pod prefix, recent runs, pool jobs, active leases, and live pods
-    /// (first reconciling the DB with RunPod when an API key is set).
+    /// Show the state DB path, state id and pod prefix, pool jobs, recent attempts with their cause, active
+    /// leases, and live pods (first reconciling the DB with RunPod when an API key is set).
     Status,
     /// Serve a read-only web dashboard (runs + phases + per-model progress) over the state DB.
     Serve(ServeArgs),
@@ -234,9 +235,10 @@ pub(crate) struct StateArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum StateCommand {
-    /// Switch an older state database to this build's schema, the only way to change schema. No run history is
+    /// Switch an older state database to this build's schema, the only way to change schema. No job history is
     /// carried over; the owner prefix, any latched halt and the create numbering are. Refused while Runpod
-    /// lists an owned pod, a create intent is open or a run's process is alive (needs `RUNPOD_API_KEY`). A
+    /// lists an owned pod, a create intent is open or the old schema's run process is alive (needs
+    /// `RUNPOD_API_KEY`). A
     /// create of schema 4 that got no answer is resolved here, by two lists a minute apart that do not show it.
     /// The old file is backed up beside it. Start no other orchestrator process, of any build, while it runs. For the machine's default database it also stops the dashboard
     /// units, installs this binary as the dashboard's copy and starts them again.
@@ -246,16 +248,16 @@ pub(crate) enum StateCommand {
 /// What a plan may spend. Mandatory: there is no default budget.
 #[derive(Args, Debug, Clone, Copy)]
 pub(crate) struct SpendArgs {
-    /// the most this run may spend in total (USD), counting every pod it creates at its price over the pod's
-    /// maximum age and every pod it takes over over the span it holds it (a takeover that extends a pod's limit
-    /// needs that room at the claim; one inside the pod's limit adds no new commitment, and its spend while held
-    /// still counts against any later create or extension). It never renews: the next run needs its own budget.
+    /// the most this plan may spend in total (USD), counting every pod it creates at its price over the pod's
+    /// maximum age and every lease extension over the span it gives (one past the pod's limit needs that room;
+    /// one inside the pod's limit adds no new commitment, and its spend while held still counts against any later
+    /// create or extension). It never renews: the next run needs its own budget.
     #[arg(long, value_name = "USD", value_parser = parse_usd)]
     pub(crate) budget_usd: f64,
     /// the most this plan itself may burn per hour (USD per hour), including storage and untracked spend outside
     /// this state database; without it the limit is `--max-price-per-hour` plus 0.5 (one of the two is required).
-    /// Recorded in `plan_limits`: a create or claim that pushes this plan's own live rate past it is refused, and
-    /// each tick or create latches a `burn` halt when `spendRate.current` exceeds
+    /// Recorded in `plan_limits`: a create or lease extension that pushes this plan's own live rate past it is
+    /// refused, and every create, lease admission and scheduler tick latches a `burn` halt when `spendRate.current` exceeds
     /// `max_burn(self) + sum_{P != self} min(db_live_rate(P), max_burn(P))` (unrecorded holders get zero credit, so
     /// concurrent plans within their own limits do not trip each other while outside-spend slack never sums).
     #[arg(long, value_name = "USD_PER_HOUR", value_parser = parse_usd)]
@@ -273,32 +275,19 @@ impl SpendArgs {
             .or(max_price_per_hour.map(|price| price + BURN_MARGIN_USD_PER_HOUR))
             .ok_or(CliError::NoBurnLimit)
     }
-
-    /// The guard's policy for pods that may live `max_pod_age` (capped at [`crate::runpod::MAX_POD_AGE`], 12 h).
-    pub(crate) fn policy(
-        self,
-        max_price_per_hour: Option<f64>,
-        max_pod_age: Duration,
-    ) -> Result<crate::runpod::SpendPolicy, CliError> {
-        Ok(crate::runpod::SpendPolicy {
-            budget_usd: self.budget_usd,
-            max_burn_usd_per_hour: self.max_burn(max_price_per_hour)?,
-            max_pod_age: max_pod_age.min(crate::runpod::MAX_POD_AGE),
-        })
-    }
 }
 
 /// A positive, finite USD amount.
 fn parse_usd(text: &str) -> Result<f64, UsdError> {
     let usd: f64 = text.parse().map_err(|source| UsdError::NotANumber {
-        text: text.to_string(),
+        value: text.to_string(),
         source,
     })?;
     if usd.is_finite() && usd > 0.0 {
         Ok(usd)
     } else {
         Err(UsdError::NotPositive {
-            text: text.to_string(),
+            value: text.to_string(),
         })
     }
 }
@@ -306,23 +295,23 @@ fn parse_usd(text: &str) -> Result<f64, UsdError> {
 /// Why a USD amount on the command line is refused.
 #[derive(Debug, thiserror::Error)]
 enum UsdError {
-    #[error("{text:?} is not a number: {source}")]
+    #[error("{value:?} is not a number")]
     NotANumber {
-        text: String,
+        value: String,
         #[source]
         source: std::num::ParseFloatError,
     },
-    #[error("{text:?} must be a positive amount of USD")]
-    NotPositive { text: String },
+    #[error("{value:?} must be a positive amount of USD")]
+    NotPositive { value: String },
 }
 
 /// `halt`: stop spending, durably.
 #[derive(Args)]
 #[command(group(clap::ArgGroup::new("mode").required(true).args(["drain", "now", "clear", "list"])))]
 pub(crate) struct HaltArgs {
-    /// stop every create, and every claim that would move a pod's limit later (an adoption or reuse of a pod, or the
-    /// resume of a dead run, that needs it longer than it may live); pods that are running finish their work and
-    /// tear down as usual. Requires `--reason`.
+    /// stop every create, and every lease grant or deadline extension that would hold a pod past the limit it
+    /// already has; pods that are running finish their work inside the gather window and tear down as usual.
+    /// Requires `--reason`.
     #[arg(long, requires = "reason")]
     pub(crate) drain: bool,
     /// stop every create and delete every pod this state database owns, now (gathering is not waited for). Requires
@@ -596,17 +585,11 @@ pub(crate) struct RunArgs {
     /// ends and terminates the pod.
     #[arg(long, value_name = "SET_ID")]
     pub(crate) extend_set: Option<String>,
-    /// replace a lost pod at most this many times, then end the run as cancelled (default: unlimited).
-    #[arg(long, value_name = "N")]
-    pub(crate) max_replacements: Option<u32>,
     /// seconds to wait for a pod's SSH endpoint. The poot-bench image is ~34 GB, so a cold pull takes minutes.
     #[arg(long, default_value_t = 600)]
     pub(crate) provision_timeout_s: u64,
-    #[arg(long, default_value_t = 300)]
-    pub(crate) ssh_timeout_s: u64,
     /// seconds to wait for one repeat of a model's sweep; the wait for the model is this times `--repeats`. It sizes
-    /// how long the run holds its pod: a resume that needs a dead run's pod longer than that pod may live is
-    /// admitted like any claim of a pod, or refused.
+    /// the job's budget and the pod-side deadline while the job holds its pod (design 4.5, 7).
     #[arg(long, default_value_t = 4 * 3600)]
     pub(crate) sweep_timeout_s: u64,
     /// runs of the whole matrix per model, one results directory each. 1 records a snapshot; a
@@ -619,6 +602,19 @@ pub(crate) struct RunArgs {
     /// build + validate config, but do not touch RunPod.
     #[arg(long)]
     pub(crate) dry_run: bool,
+    /// submit even though an unfinished plan of the same request is already in the pool. The refusal compares
+    /// the whole request: models, `--repeats`, the GPU class (image digest, GPU types, clouds, container disk,
+    /// CUDA floor, data centers, env), `--max-price-per-hour`, `--scenario`, the ref under test (`--git-ref`
+    /// with its short sha, as each job's payload records it), the results and model roots, `--extend-set` and
+    /// `--sweep-timeout-s` - plus at least one of your models among that plan's cells and at least one of its
+    /// jobs still non-terminal. `--budget-usd`, the burn limit and `--poot-bin` are not compared: they bound
+    /// spend or select the binary, not the cells. The check runs before anything is built (after the image pin
+    /// the class id needs), so a refused run costs no build. A hard-killed `run` leaves its jobs to the
+    /// scheduler, which keeps running them with no client following, so a second submission of those cells
+    /// would duplicate work and spend; by default `run` refuses until that plan's jobs are terminal (check
+    /// `status`). `--dry-run` is never refused.
+    #[arg(long)]
+    pub(crate) allow_unfinished_plan: bool,
 }
 
 impl RunArgs {
@@ -697,7 +693,6 @@ mod tests {
             Ok(1.0 + BURN_MARGIN_USD_PER_HOUR)
         );
         assert_eq!(spend(None).max_burn(None), Err(CliError::NoBurnLimit));
-        assert!(spend(None).policy(None, Duration::from_secs(60)).is_err());
     }
 
     /// `halt` needs one mode, `--reason` on `--drain`, `--now`, and `--clear <id>`, and forbids `--reason` on

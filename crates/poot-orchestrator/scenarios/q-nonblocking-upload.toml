@@ -3,7 +3,6 @@
 # heartbeats continue; a second job with the same SHA-256 hits `/workspace/cache/<sha256>` on the reused pod.
 id = "q-nonblocking-upload"
 description = "1.8 GB upload at 3 MB/s stays non-blocking (<= 60 s ticks) with heartbeats and content-addressed cache hit"
-mode = "pool_scheduler"
 seed = 1
 balance_usd = 25.0
 billing_mode = "PREPAID"

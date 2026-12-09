@@ -115,10 +115,10 @@ impl Default for VpuConfig {
 #[derive(Debug, thiserror::Error)]
 pub enum VpuError {
     /// A buffer refused a typed view (POOT-1450, [`poot_target::BufferStorage::view_elems`]).
-    #[error("view refused: {0}")]
+    #[error("view refused")]
     View(#[from] poot_target::ViewError),
     /// Level Zero failed: opening the device, allocating, compiling, loading, recording or running.
-    #[error("Level Zero {operation}: {source}")]
+    #[error("Level Zero {operation}")]
     L0 {
         /// What the device was doing.
         operation: &'static str,
@@ -306,7 +306,7 @@ pub enum VpuError {
     },
     /// The blob cache's directory cannot be used: at the open, one that is not the running user's alone or takes
     /// no new file; later, one the filesystem fails in, as one removed since.
-    #[error("the blob cache directory {} cannot be used: {source}", dir.display())]
+    #[error("the blob cache directory {} cannot be used", dir.display())]
     CacheDirectory {
         /// The directory ([`VpuConfig::cache_dir`]).
         dir: PathBuf,
@@ -314,7 +314,7 @@ pub enum VpuError {
         source: PrivateDirError,
     },
     /// A file of the driver or compiler cannot be read for the blob cache's keys.
-    #[error("blob cache key: {0}")]
+    #[error("blob cache key")]
     CacheKey(#[source] std::io::Error),
     /// `dispatch`, `copy` or `finish` outside a `begin`..`finish` transaction.
     #[error("no recording is open")]

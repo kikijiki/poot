@@ -43,10 +43,13 @@ fn main() {
         if let CheckError::Rocm(error) = &e
             && no_device_is_a_non_result(error, kfd_present, |name| std::env::var(name).ok())
         {
-            eprintln!("no ROCm device: {error}");
+            eprintln!(
+                "no ROCm device: {}",
+                poot_runtime_common::error_chain(error)
+            );
             std::process::exit(EXIT_NO_DEVICE);
         }
-        eprintln!("{e}");
+        eprintln!("{}", poot_runtime_common::error_chain(&e));
         std::process::exit(EXIT_FAILURE);
     }
 }
@@ -221,7 +224,7 @@ enum CheckError {
     Artifact(#[from] ArtifactMismatch),
     #[error(transparent)]
     Rocm(#[from] RocmError),
-    #[error("io: {0}")]
+    #[error("io")]
     Io(#[from] std::io::Error),
     #[error("{failures} element(s) disagreed with CPU oracle")]
     Disagreement { failures: u32 },

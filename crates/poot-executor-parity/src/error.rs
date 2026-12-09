@@ -15,7 +15,7 @@ use crate::Policy;
 #[derive(Debug, thiserror::Error)]
 pub enum ParityError {
     /// A call failed.
-    #[error("{at}: {source}")]
+    #[error("{at}")]
     Call {
         /// The row and the call.
         at: String,
@@ -24,7 +24,7 @@ pub enum ParityError {
         source: Box<CallError>,
     },
     /// The calls succeeded and the row's check does not hold.
-    #[error("{at}: {source}")]
+    #[error("{at}")]
     Check {
         /// The row, and the step or case.
         at: String,
@@ -361,7 +361,7 @@ pub enum RowCheck {
     #[error("the detector let a step past f16's range pass")]
     DetectorPassed,
     /// A detector fault that does not name what it must.
-    #[error("the fault does not name {names:?}: {fault}")]
+    #[error("the fault does not name {names:?}")]
     FaultDoesNotName {
         /// The parts the fault's message must hold.
         names: Vec<String>,

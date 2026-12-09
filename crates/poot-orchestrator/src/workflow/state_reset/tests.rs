@@ -10,7 +10,7 @@ use rusqlite::{Connection, params};
 
 use super::*;
 use crate::db::{Db, ExecOwner, HaltKind, NewIntent};
-use crate::runpod::{GpuCatalog, MISS_SPACING_SECS, Pod, PodStatus, RESOLVE_AFTER_SECS};
+use crate::runpod::{MISS_SPACING_SECS, Pod, PodStatus, RESOLVE_AFTER_SECS};
 
 /// The tables of schema 4, as the last build of it created them (`spend_creates` held the creates, a NULL
 /// `pod_id` being one with no answer, and `spend_halt` the one halt).
@@ -108,12 +108,15 @@ fn contents_of(path: &Path) -> (i64, Vec<String>) {
     let version = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    let mut statement = conn.prepare("SELECT id FROM runs ORDER BY id").unwrap();
-    let runs = statement
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<std::result::Result<_, _>>()
-        .unwrap();
+    // Schema 11 dropped `runs`; an old-schema file still lists its run ids, a new one has none.
+    let runs = match conn.prepare("SELECT id FROM runs ORDER BY id") {
+        Ok(mut statement) => statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap(),
+        Err(_) => Vec::new(),
+    };
     (version, runs)
 }
 
@@ -155,9 +158,6 @@ struct Listed {
 }
 
 impl PodApi for Listed {
-    fn get_pod(&self, _id: &str) -> Result<Pod> {
-        unimplemented!("a reset reads only the list")
-    }
     fn list_pods(&self) -> Result<Vec<Pod>> {
         let call = self.calls.get() + 1;
         self.calls.set(call);
@@ -180,9 +180,6 @@ impl PodApi for Listed {
                 created_at: None,
             })
             .collect())
-    }
-    fn gpu_catalog(&self) -> Result<GpuCatalog> {
-        unimplemented!("a reset reads only the list")
     }
     fn delete_pod(&self, _id: &str) -> Result<()> {
         unimplemented!("a reset deletes nothing")
@@ -882,9 +879,6 @@ struct WaitingOldWriter {
 const WRITER_SETTLES: Duration = Duration::from_millis(500);
 
 impl PodApi for WaitingOldWriter {
-    fn get_pod(&self, _id: &str) -> Result<Pod> {
-        unimplemented!("a reset reads only the list")
-    }
     fn list_pods(&self) -> Result<Vec<Pod>> {
         let (writing, about_to_write) = std::sync::mpsc::channel();
         let db = self.db.clone();
@@ -906,9 +900,6 @@ impl PodApi for WaitingOldWriter {
         );
         *self.writer.borrow_mut() = Some(writer);
         Ok(Vec::new())
-    }
-    fn gpu_catalog(&self) -> Result<GpuCatalog> {
-        unimplemented!("a reset reads only the list")
     }
     fn delete_pod(&self, _id: &str) -> Result<()> {
         unimplemented!("a reset deletes nothing")
@@ -1343,7 +1334,7 @@ fn a_schema_7_database_is_refused_until_state_reset_switches_it_to_schema_8() {
         "poot-orch-7007c168-i1"
     );
     assert_eq!(db.spend_halt().unwrap().unwrap().reason, "v7 drain");
-    db.insert_budget("run-v8", 5.0, 1.5, NOW).unwrap();
+    db.insert_budget("run-v8", 5.0, 1.5, NOW, None).unwrap();
     assert_eq!(
         db.latest_budget("run-v8").unwrap().map(|b| b.budget_usd),
         Some(5.0)
@@ -1685,4 +1676,305 @@ fn a_schema_9_database_is_refused_until_state_reset_switches_it_to_schema_10() {
         )
         .unwrap();
     assert_eq!(next_intent, 8, "create numbering carries across 9 -> 10");
+}
+
+/// POOT-1680 (stage 3): a schema-10 database - the `runs`/`model_runs` tables this card deletes, and no
+/// `job_attempts` - is refused by `Db::open` without writing; `state reset` first refuses it while an
+/// unfinished run's owner process is alive on this machine (`LiveRuns`), and after that process is gone it
+/// backs the file up and rebuilds schema 11 carrying `state_id`, the latched halt and the `create_intents`
+/// sequence, with `jobs`/`job_attempts` in place of the run history.
+/// Mutations shown RED and restored GREEN: mint a new `state_id` (the owner prefix assertion is red), skip the
+/// sequence (the next intent is 1 again), or keep the old tables (the table assertions are red).
+#[test]
+fn a_schema_10_database_is_refused_until_state_reset_switches_it_to_schema_11() {
+    const SCHEMA_10: &str = "
+        CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE runs (
+            id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            git_ref TEXT NOT NULL, scenario TEXT NOT NULL, models TEXT NOT NULL,
+            gpu_types TEXT NOT NULL, image TEXT NOT NULL, status TEXT NOT NULL,
+            pod_id TEXT, ssh_host TEXT, ssh_port INTEGER,
+            kind TEXT NOT NULL DEFAULT 'sweep',
+            owner_hostname TEXT, owner_pid INTEGER, owner_boot_id TEXT,
+            owner_start_ticks TEXT, owner_pid_ns TEXT,
+            repeats INTEGER NOT NULL DEFAULT 1, set_id TEXT
+        );
+        CREATE TABLE model_runs (run_id TEXT NOT NULL, model TEXT NOT NULL,
+            setup_done INTEGER NOT NULL DEFAULT 0, sweep_done INTEGER NOT NULL DEFAULT 0, pod_run_id TEXT,
+            gathered INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (run_id, model));
+        CREATE TABLE pods (id TEXT PRIMARY KEY, gpu_type TEXT NOT NULL, cloud TEXT NOT NULL, cost_per_hr REAL,
+            image TEXT NOT NULL, status TEXT NOT NULL, ssh_host TEXT, ssh_port INTEGER, current_run TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE create_intents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL, class TEXT NOT NULL,
+            gpu TEXT NOT NULL, cloud TEXT NOT NULL, rate REAL NOT NULL, expires_at INTEGER NOT NULL,
+            state TEXT NOT NULL, sent_at INTEGER NOT NULL, missed_at INTEGER, resolved_at INTEGER
+        );
+        CREATE TABLE ledger (
+            intent INTEGER PRIMARY KEY, pod_id TEXT NOT NULL UNIQUE,
+            price_per_hr REAL NOT NULL, expires_at INTEGER NOT NULL, deleted_at INTEGER
+        );
+        CREATE TABLE halts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, pod_id TEXT, reason TEXT NOT NULL,
+            set_at INTEGER NOT NULL, cleared_at INTEGER, clear_reason TEXT
+        );
+        INSERT INTO state_meta (key, value) VALUES ('state_id', 'a0c10110');
+        INSERT INTO create_intents (id, plan_id, class, gpu, cloud, rate, expires_at, state, sent_at, resolved_at)
+        VALUES (1, 'run-v10', 'c', 'g', 'SECURE', 0.22, 4000, 'created', 100, 101);
+        INSERT INTO halts (kind, pod_id, reason, set_at) VALUES ('burn', NULL, 'v10 burn', 700);
+        INSERT INTO runs (id, created_at, updated_at, git_ref, scenario, models, gpu_types, image, status, kind)
+        VALUES ('run-v10', 't', 't', 'r', 's', '', 'g', 'i', 'done', 'sweep');
+        INSERT INTO model_runs (run_id, model, setup_done, sweep_done, gathered)
+        VALUES ('run-v10', 'dense', 1, 1, 1);
+        PRAGMA user_version = 10;
+    ";
+
+    let old = Old::new("from-v10");
+    let path = old.dir.join("v10.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!("PRAGMA journal_mode=WAL; {SCHEMA_10}"))
+        .unwrap();
+    // An unfinished run driven by this process: the reset must refuse until that process is gone.
+    let me = ExecOwner::current().unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO runs (id, created_at, updated_at, git_ref, scenario, models, gpu_types, image,
+                 status, kind, owner_hostname, owner_pid, owner_boot_id, owner_start_ticks, owner_pid_ns)
+             VALUES ('run-live', 't', 't', 'r', 's', '', 'g', 'i', 'running', 'exec', ?1, ?2, ?3, ?4, ?5)",
+            params![me.hostname, me.pid, me.boot_id, me.start_ticks, me.pid_ns],
+        )
+        .unwrap();
+
+    let open_err = Db::open(path.to_str().unwrap())
+        .err()
+        .expect("schema 10 must be refused");
+    let msg = format!("{open_err:#}");
+    assert!(
+        msg.contains(&format!(
+            "has schema version 10, this build needs {SCHEMA_VERSION}"
+        )),
+        "{msg}"
+    );
+    assert_eq!(contents_of(&path).0, 10, "refused open must not write");
+
+    let services = FakeServices::running(&path);
+    services
+        .running
+        .borrow_mut()
+        .insert("poot-scheduler.service");
+    let dash = dashboard(&old, &services);
+    let why = refusal(reset_state(
+        &path,
+        &Listed::default(),
+        Some(&dash),
+        NOW,
+        &Waits::default(),
+    ));
+    assert!(
+        matches!(&why, ResetRefusal::LiveRuns(runs) if *runs == ["run-live"]),
+        "{why}"
+    );
+    assert_eq!(contents_of(&path).0, 10, "a refused reset writes nothing");
+    assert!(services.calls.borrow().is_empty(), "{why}");
+
+    // The old run's process is gone (same host, namespace and boot id, a PID no longer there).
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE runs SET owner_pid = 999999", [])
+        .unwrap();
+
+    let report = reset_state(
+        &path,
+        &Listed::default(),
+        Some(&dash),
+        NOW,
+        &Waits::default(),
+    )
+    .unwrap();
+    assert_eq!(report.halts_carried, 1, "the latched halt survives");
+    assert_eq!(contents_of(&report.backup).0, 10, "the backup keeps v10");
+    assert!(
+        services
+            .calls
+            .borrow()
+            .iter()
+            .any(|e| e == "stop poot-scheduler.service v10"),
+        "state reset must stop poot-scheduler.service before the switch: {:?}",
+        services.calls.borrow()
+    );
+    assert!(
+        services
+            .calls
+            .borrow()
+            .iter()
+            .any(|e| e == &format!("start poot-scheduler.service v{SCHEMA_VERSION}")),
+        "state reset must restart poot-scheduler.service after the switch: {:?}",
+        services.calls.borrow()
+    );
+
+    let db = Db::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        db.pod_owner_prefix().unwrap().intent_name(1),
+        "poot-orch-a0c10110-i1",
+        "the state id, and so the pod owner prefix, carries across 10 -> 11"
+    );
+    assert_eq!(db.spend_halt().unwrap().unwrap().reason, "v10 burn");
+    assert_eq!(db.spend_halts().unwrap().len(), 1);
+    let next_intent = db
+        .insert_intent(
+            &NewIntent {
+                plan_id: "run-v11",
+                class: "c",
+                gpu: "g",
+                cloud: "SECURE",
+                rate: 0.22,
+                expires_at: NOW + 3600,
+            },
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(next_intent, 2, "create numbering carries across 10 -> 11");
+
+    let conn = Connection::open(&path).unwrap();
+    let table = |name: &str| {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![name],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    assert!(!table("runs"), "the run history is not carried");
+    assert!(
+        !table("model_runs"),
+        "the per-model run rows are not carried"
+    );
+    assert!(table("job_attempts"), "attempts replace the run history");
+    assert!(table("jobs"), "the pool's jobs table exists");
+}
+
+/// POOT-1681 (stage 4): a schema-11 database - this build's schema without the `host_keys` table this stage
+/// adds - is refused by `Db::open` without writing; `state reset` backs it up and rebuilds schema 12 carrying
+/// `state_id`, the latched halt and the `create_intents` sequence, and `host_keys` exists afterwards.
+/// Mutations shown RED and restored GREEN: skip the intent sequence (the next intent is 1 again), or create the
+/// new schema without `host_keys` (the table assertion is red).
+#[test]
+fn a_schema_11_database_is_refused_until_state_reset_switches_it_to_schema_12() {
+    let old = Old::new("from-v11");
+    let path = old.dir.join("v11.db");
+    // Schema 12 is schema 11 plus `host_keys` (this stage's only table), so a schema-11 file is this build's own
+    // schema with that table dropped and the version stamped back.
+    Db::open(path.to_str().unwrap()).unwrap();
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE host_keys; PRAGMA user_version = 11;")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO state_meta (key, value) VALUES ('state_id', 'b1c20220')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO halts (kind, reason, set_at) VALUES ('burn', 'v11 burn', 700)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO create_intents (id, plan_id, class, gpu, cloud, rate, expires_at, state, sent_at,
+                 resolved_at)
+             VALUES (1, 'run-v11', 'c', 'g', 'SECURE', 0.22, 4000, 'created', 100, 101)",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(contents_of(&path).0, 11, "the fixture is a schema-11 file");
+
+    let open_err = Db::open(path.to_str().unwrap())
+        .err()
+        .expect("schema 11 must be refused");
+    let msg = format!("{open_err:#}");
+    assert!(
+        msg.contains(&format!(
+            "has schema version 11, this build needs {SCHEMA_VERSION}"
+        )),
+        "{msg}"
+    );
+    assert_eq!(contents_of(&path).0, 11, "refused open must not write");
+
+    let services = FakeServices::running(&path);
+    services
+        .running
+        .borrow_mut()
+        .insert("poot-scheduler.service");
+    let dash = dashboard(&old, &services);
+    let report = reset_state(
+        &path,
+        &Listed::default(),
+        Some(&dash),
+        NOW,
+        &Waits::default(),
+    )
+    .unwrap();
+    assert_eq!(report.halts_carried, 1, "the latched halt survives");
+    assert_eq!(contents_of(&report.backup).0, 11, "the backup keeps v11");
+    assert!(
+        services
+            .calls
+            .borrow()
+            .iter()
+            .any(|e| e == "stop poot-scheduler.service v11"),
+        "state reset must stop poot-scheduler.service before the switch: {:?}",
+        services.calls.borrow()
+    );
+    assert!(
+        services
+            .calls
+            .borrow()
+            .iter()
+            .any(|e| e == &format!("start poot-scheduler.service v{SCHEMA_VERSION}")),
+        "state reset must restart poot-scheduler.service after the switch: {:?}",
+        services.calls.borrow()
+    );
+
+    let db = Db::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        db.pod_owner_prefix().unwrap().intent_name(1),
+        "poot-orch-b1c20220-i1",
+        "the state id, and so the pod owner prefix, carries across 11 -> 12"
+    );
+    assert_eq!(db.spend_halt().unwrap().unwrap().reason, "v11 burn");
+    let next_intent = db
+        .insert_intent(
+            &NewIntent {
+                plan_id: "run-v12",
+                class: "c",
+                gpu: "g",
+                cloud: "SECURE",
+                rate: 0.22,
+                expires_at: NOW + 3600,
+            },
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(next_intent, 2, "create numbering carries across 11 -> 12");
+
+    let conn = Connection::open(&path).unwrap();
+    let table = |name: &str| {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![name],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    assert!(
+        table("host_keys"),
+        "the host-key table this stage adds exists"
+    );
+    assert!(
+        table("jobs") && table("job_attempts"),
+        "the stage-3 tables survive the rebuild"
+    );
 }

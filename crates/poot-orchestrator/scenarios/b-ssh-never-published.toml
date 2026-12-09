@@ -2,7 +2,6 @@
 # Hits boot deadline, deletes pod, replaces with healthy second pod, completes job with zero leaks.
 id = "b-ssh-never-published"
 description = "First pod reaches RUNNING without ssh.direct; boot timeout deletes and replaces it"
-mode = "provision_exec"
 seed = 102
 balance_usd = 20.0
 billing_mode = "PREPAID"
@@ -11,7 +10,6 @@ max_burn_usd_per_hour = 2.0
 spend_rate_limit = 80.0
 max_pod_age_min = 60
 provision_timeout_s = 900
-poll_interval_s = 30
 
 [[foreign_pods]]
 id = "foreign-pod-b"
@@ -53,3 +51,6 @@ outcome = "completed"
 pods_created_min = 2
 pods_created_max = 2
 max_tick_virtual_secs = 60
+job_states = { "job-b" = "done" }
+# The boot that never published ssh is BootFault, recorded for the job and never charged to it (SC-017).
+causes = [{ job = "job-b", cause = "BootFault", charged = false }]

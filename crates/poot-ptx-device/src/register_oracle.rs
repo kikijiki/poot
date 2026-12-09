@@ -29,6 +29,11 @@ impl PtxKernelRegisters {
     }
 }
 
+/// A kernel this PTX device cannot ask the compiler about.
+#[derive(Debug, thiserror::Error)]
+#[error("the kernel is not PTX")]
+struct NotPtx;
+
 impl KernelRegisters for PtxKernelRegisters {
     fn compiler(&self) -> KernelCompiler {
         self.identity
@@ -36,17 +41,20 @@ impl KernelRegisters for PtxKernelRegisters {
 
     fn registers(&self, kernel: &CompiledKernel) -> Result<RegisterVerdict, KernelRegistersError> {
         let KernelCode::Ptx(ptx) = kernel.code() else {
-            return Err(KernelRegistersError::Refused(
-                "the kernel is not PTX".to_string(),
-            ));
+            return Err(KernelRegistersError::Refused(Box::new(NotPtx)));
         };
         match self.compiler.function_registers(ptx, kernel.entry_point()) {
             Ok(registers) => Ok(RegisterVerdict {
                 registers: registers.registers,
                 local_bytes: registers.local_bytes,
             }),
-            Err(ProbeError::Refused(reason)) => Err(KernelRegistersError::Refused(reason)),
-            Err(ProbeError::Device(error)) => Err(KernelRegistersError::Device(error.to_string())),
+            Err(error) => {
+                if matches!(&error, ProbeError::Refused(_) | ProbeError::NulByte) {
+                    Err(KernelRegistersError::Refused(Box::new(error)))
+                } else {
+                    Err(KernelRegistersError::Device(Box::new(error)))
+                }
+            }
         }
     }
 }

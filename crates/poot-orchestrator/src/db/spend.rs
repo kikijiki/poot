@@ -186,6 +186,18 @@ impl LedgerPod {
 }
 
 /// One span a run held a rented pod for. The creator's span opens at `created_at` (`create_intents.sent_at`);
+/// Container-disk price the ledger models: RunPod bills a pod's container disk while it exists, at this
+/// USD per GB per hour, over and above the compute rate the create reports (design 5.5; measured in the
+/// 1679 canary receipt: 50 GB over 35 m 38 s was $0.0041 of the balance delta, i.e. $0.0001375/GB/h, and
+/// the simulator models the same number independently).
+pub(crate) const DISK_USD_PER_GB_HR: f64 = 0.00014;
+
+/// What one pod's guard ledger and the simulator's independent ledger may differ by (SC-018, design 9.4): the
+/// two are computed from different sources on purpose, so they are matched to one cent per pod - a tolerance
+/// the container-disk term alone clears over a realistic pod life (see `db::tests::spend`). The scenario
+/// harness applies this per owned pod.
+pub(crate) const LEDGER_MATCH_TOLERANCE_USD: f64 = 0.01;
+
 /// each admitted claim closes the open span at the claim time and opens the claimant's. An open span
 /// (`held_until` `None`) runs until `deleted_at`, or `now` while the pod is live.
 #[derive(Debug, Clone, PartialEq)]
@@ -197,6 +209,9 @@ pub(crate) struct PodHold {
     pub(crate) held_until: Option<i64>,
     pub(crate) deleted_at: Option<i64>,
     pub(crate) expires_at: i64,
+    /// The pod's container disk, in GB: RunPod bills it while the pod exists, over and above the compute
+    /// rate the create reported (design 5.5).
+    pub(crate) disk_gb: u32,
 }
 
 impl PodHold {
@@ -210,10 +225,13 @@ impl PodHold {
         }
     }
 
-    /// What this holder span has billed in `[since, now]`, at the pod's price.
+    /// What this holder span has billed in `[since, now]`: the pod's compute rate plus its container disk,
+    /// over the span (design 5.5).
     pub(crate) fn accrued_since(&self, since: i64, now: i64) -> f64 {
         let from = self.held_from.max(since);
-        self.price_per_hr * (self.end_at(now) - from).max(0) as f64 / 3600.0
+        (self.price_per_hr + f64::from(self.disk_gb) * DISK_USD_PER_GB_HR)
+            * (self.end_at(now) - from).max(0) as f64
+            / 3600.0
     }
 
     /// What this holder span has billed over its whole span up to `now`, at the pod's price.
@@ -358,12 +376,107 @@ impl Db {
         budget_usd: f64,
         max_burn: f64,
         created_at: i64,
+        baseline: Option<(&crate::runpod::BillingBalance, i64)>,
     ) -> Result<i64> {
+        let (amount, mode, at) = match baseline {
+            Some((balance, at)) => (
+                Some(balance.amount),
+                Some(match balance.mode {
+                    crate::runpod::BillingMode::Prepaid => "PREPAID",
+                    crate::runpod::BillingMode::Postpaid => "POSTPAID",
+                }),
+                Some(at),
+            ),
+            None => (None, None, None),
+        };
         self.conn.execute(
-            "INSERT INTO budgets (plan_id, budget_usd, max_burn, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![plan_id, budget_usd, max_burn, created_at],
+            "INSERT INTO budgets (plan_id, budget_usd, max_burn, created_at, baseline_balance, baseline_mode,
+                                  baseline_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![plan_id, budget_usd, max_burn, created_at, amount, mode, at],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// The balance `plan_id`'s first create was made against and the instant it was read, when one was recorded:
+    /// the baseline [`crate::runpod::SpendGuard::settle`] diffs the balance against (design 5.5).
+    pub(crate) fn plan_baseline(
+        &self,
+        plan_id: &str,
+    ) -> Result<Option<(crate::runpod::BillingBalance, i64)>> {
+        use crate::runpod::{BillingBalance, BillingMode};
+        let row: Option<(Option<f64>, Option<String>, Option<i64>)> = self
+            .conn
+            .query_row(
+                "SELECT baseline_balance, baseline_mode, baseline_at FROM budgets
+                 WHERE plan_id = ?1 AND baseline_balance IS NOT NULL ORDER BY id ASC LIMIT 1",
+                params![plan_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(amount, mode, at)| {
+            let amount = amount?;
+            let at = at?;
+            let mode = match mode?.as_str() {
+                "POSTPAID" => BillingMode::Postpaid,
+                "PREPAID" => BillingMode::Prepaid,
+                _ => return None,
+            };
+            Some((BillingBalance { amount, mode }, at))
+        }))
+    }
+
+    /// `state_meta` key prefix under which a plan's concluded drain settlement (design 5.5) is recorded. A plan
+    /// that carries this key is never settled a second time, by the client's `run` or by the scheduler.
+    const SPEND_SETTLEMENT_KEY: &str = "spend-settlement:";
+
+    fn spend_settlement_key(plan_id: &str) -> String {
+        format!("{}{plan_id}", Self::SPEND_SETTLEMENT_KEY)
+    }
+
+    /// Whether `plan_id`'s drain settlement (design 5.5) has been concluded.
+    pub(crate) fn spend_settlement_concluded(&self, plan_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM state_meta WHERE key = ?1",
+                params![Self::spend_settlement_key(plan_id)],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Record that `plan_id`'s drain settlement is concluded at `at` (design 5.5). The first conclusion wins:
+    /// the client's `run` and the scheduler may both reach it, and the loser changes nothing.
+    pub(crate) fn conclude_spend_settlement(&self, plan_id: &str, at: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO state_meta (key, value) VALUES (?1, ?2)",
+            params![Self::spend_settlement_key(plan_id), at.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// The plans the scheduler reconciles (design 5.5): every job has ended, the plan holds no live pod and no
+    /// open create, it recorded a balance baseline, and its settlement has not been concluded. Taking a
+    /// concluded plan out here is what keeps the scheduler from settling a plan `run` already settled.
+    pub(crate) fn drained_plans(&self) -> Result<Vec<String>> {
+        let mut statement = self.conn.prepare(
+            "SELECT j.plan_id FROM jobs j
+             GROUP BY j.plan_id
+             HAVING COUNT(*) = SUM(CASE WHEN j.state IN ('done', 'failed', 'cancelled') THEN 1 ELSE 0 END)
+                AND EXISTS (SELECT 1 FROM budgets b
+                            WHERE b.plan_id = j.plan_id AND b.baseline_balance IS NOT NULL)
+                AND NOT EXISTS (SELECT 1 FROM state_meta m WHERE m.key = ?1 || j.plan_id)
+                AND NOT EXISTS (SELECT 1 FROM pod_holders h JOIN ledger l ON l.pod_id = h.pod_id
+                                WHERE h.run_id = j.plan_id AND h.held_until IS NULL
+                                  AND l.deleted_at IS NULL)
+                AND NOT EXISTS (SELECT 1 FROM create_intents i
+                                WHERE i.plan_id = j.plan_id AND i.state = 'open')
+             ORDER BY MIN(j.created_at), j.plan_id",
+        )?;
+        let rows = statement.query_map(params![Self::SPEND_SETTLEMENT_KEY], |row| row.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// The newest `budgets` row of `plan_id`, if any.
@@ -504,9 +617,12 @@ impl Db {
         since: Option<i64>,
     ) -> Result<Vec<PodHold>> {
         let mut statement = self.conn.prepare(
-            "SELECT h.pod_id, h.run_id, l.price_per_hr, h.held_from, h.held_until, l.deleted_at, l.expires_at
+            "SELECT h.pod_id, h.run_id, l.price_per_hr, h.held_from, h.held_until, l.deleted_at, l.expires_at,
+                    COALESCE(c.container_disk_gb, 0)
              FROM pod_holders h
              JOIN ledger l ON l.pod_id = h.pod_id
+             LEFT JOIN pods p ON p.id = h.pod_id
+             LEFT JOIN gpu_classes c ON c.id = p.class_id
              WHERE (?2 IS NULL OR ((h.held_until IS NULL OR h.held_until > ?2)
                                    AND (l.deleted_at IS NULL OR l.deleted_at > ?2)))
                AND (?1 IS NULL OR h.run_id = ?1)
@@ -521,6 +637,7 @@ impl Db {
                 held_until: row.get(4)?,
                 deleted_at: row.get(5)?,
                 expires_at: row.get(6)?,
+                disk_gb: row.get(7)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -578,37 +695,6 @@ impl Db {
                 )?;
             }
         }
-        Ok(())
-    }
-
-    /// Record an admitted claim of `pod_id` by `run_id` at `at` (unix seconds) with wanted limit `until`: raise
-    /// the pod's stored limit when `until` is later, close the previous open holder span at `at`, and open
-    /// `run_id`'s span there. Only the spend guard calls this, inside the claim's transaction.
-    pub(crate) fn spend_claim_pod(
-        &self,
-        pod_id: &str,
-        run_id: &str,
-        at: i64,
-        until: i64,
-    ) -> Result<()> {
-        self.conn.execute(
-            "UPDATE ledger SET expires_at = MAX(expires_at, ?2) WHERE pod_id = ?1",
-            params![pod_id, until],
-        )?;
-        let prev_from: i64 = self.conn.query_row(
-            "SELECT held_from FROM pod_holders WHERE pod_id = ?1 AND held_until IS NULL",
-            params![pod_id],
-            |row| row.get(0),
-        )?;
-        let start = at.max(prev_from);
-        self.conn.execute(
-            "UPDATE pod_holders SET held_until = ?2 WHERE pod_id = ?1 AND held_until IS NULL",
-            params![pod_id, start],
-        )?;
-        self.conn.execute(
-            "INSERT INTO pod_holders (pod_id, run_id, held_from) VALUES (?1, ?2, ?3)",
-            params![pod_id, run_id, start],
-        )?;
         Ok(())
     }
 

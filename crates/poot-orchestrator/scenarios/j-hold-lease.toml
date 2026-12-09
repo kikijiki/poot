@@ -3,7 +3,6 @@
 # a follow-up `exec` reuses the same pod (1 pod created total).
 id = "j-hold-lease"
 description = "Hold lease protects pod past idle TTL, release returns it to IDLE, follow-up exec reuses it"
-mode = "pool_scheduler"
 seed = 1
 balance_usd = 25.0
 billing_mode = "PREPAID"

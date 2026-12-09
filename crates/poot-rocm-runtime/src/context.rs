@@ -786,9 +786,18 @@ impl RocmContext {
         self.timeouts.for_each_abandoned_dispatch(|kernel, bound| {
             report.record(self, fault, kernel, bound);
         });
+        let in_flight = report.finish();
+        // Logged where the report is built, not where the error is returned: a caller may discard the
+        // error (the context's own `Drop` does), and then this line is the only record of the loss.
+        // The engine's abort log repeats it when an abort is the first call to see the loss.
+        tracing::error!(
+            fault = %fault,
+            in_flight = %in_flight,
+            "the GPU device was lost"
+        );
         RocmError::DeviceLost {
             fault,
-            in_flight: Box::new(report.finish()),
+            in_flight: Box::new(in_flight),
         }
     }
 

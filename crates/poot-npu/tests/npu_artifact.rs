@@ -2142,7 +2142,12 @@ fn a_stale_cache_entry_for_another_shape_is_refused() {
     .map(|_| ())
     .unwrap_err();
     assert!(
-        matches!(error, AieCompileError::StaleEntry { what: "shape ABI" }),
+        matches!(
+            error,
+            AieCompileError::StaleEntry {
+                property: "shape ABI"
+            }
+        ),
         "got {error:?}"
     );
 }

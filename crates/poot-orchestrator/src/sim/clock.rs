@@ -72,10 +72,6 @@ impl SimClock {
         }
     }
 
-    pub(crate) fn seed(&self) -> u64 {
-        self.inner.lock().unwrap().seed
-    }
-
     /// Schedule a virtual tick at which `sleep_until` will wake early and fire world hooks.
     pub(crate) fn schedule_event(&self, at: Tick) {
         let mut inner = self.inner.lock().unwrap();

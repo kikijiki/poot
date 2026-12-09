@@ -76,7 +76,7 @@ pub enum AieAbiMismatch {
         steps: u64,
     },
     /// The recipe's wiring is not a region: see [`RecipeFault`].
-    #[error("the link recipe is malformed: {0}")]
+    #[error("the link recipe is malformed")]
     Recipe(#[from] RecipeFault),
     /// A tile of one step (or two steps with a last body) was given a carried body for middle steps it does not run.
     #[error("tile {tile}: a program of {steps} step(s) takes no carried body")]

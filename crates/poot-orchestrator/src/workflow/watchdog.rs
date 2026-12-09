@@ -292,14 +292,14 @@ mod tests {
 
     use super::*;
     use crate::clock::{Clock, iso_from_secs};
-    use crate::db::{NewIntent, Run};
+    use crate::db::NewIntent;
     use crate::runpod::{
-        ApiError, CloudType, CreateSpec, GpuCatalog, Pod, PodSsh, PodStatus, SpendGuard,
-        SpendLimits, SpendPolicy,
+        ApiError, CloudType, CreateSpec, Pod, PodSsh, PodStatus, SpendGuard, SpendLimits,
+        SpendPolicy,
     };
     use crate::sim::mock_v2::SimEnv;
     use crate::sim::world::{SimWorld, WorldFault};
-    use crate::workflow::{DeadmanLimits, PodCreate as _, ProvisionCfg, provision_pod};
+    use crate::workflow::PodCreate as _;
 
     struct WatchdogCloud {
         pods: RefCell<Vec<Pod>>,
@@ -336,10 +336,6 @@ mod tests {
     }
 
     impl PodApi for WatchdogCloud {
-        fn get_pod(&self, id: &str) -> Result<Pod> {
-            Err(anyhow!("unexpected get_pod({id}) in watchdog"))
-        }
-
         fn list_pods(&self) -> Result<Vec<Pod>> {
             self.list_calls.set(self.list_calls.get() + 1);
             if let Some(status) = self.refuse_list_status.get() {
@@ -364,10 +360,6 @@ mod tests {
                     created_at: p.created_at.clone(),
                 })
                 .collect())
-        }
-
-        fn gpu_catalog(&self) -> Result<GpuCatalog> {
-            Err(anyhow!("unexpected gpu_catalog in watchdog"))
         }
 
         fn delete_pod(&self, id: &str) -> Result<()> {
@@ -423,34 +415,6 @@ mod tests {
         let name = owner.intent_name(intent_id);
         cloud.add(pod_id, &name, created_at);
         name
-    }
-
-    fn seed_run_with_owner(db: &Db, run_id: &str, pod_id: &str, owner: &ExecOwner) {
-        let run = Run {
-            id: run_id.to_string(),
-            kind: "exec".to_string(),
-            git_ref: "abc".to_string(),
-            scenario: "cmd".to_string(),
-            repeats: 1,
-            models: vec![],
-            gpu_types: "NVIDIA GeForce RTX 3090".to_string(),
-            image: "img".to_string(),
-            status: "running".to_string(),
-            pod_id: Some(pod_id.to_string()),
-        };
-        db.create_run_with_owner(&run, Some(owner)).unwrap();
-        db.set_pod(run_id, pod_id, Some("1.2.3.4"), Some(22000))
-            .unwrap();
-    }
-
-    fn fake_owner() -> ExecOwner {
-        ExecOwner {
-            hostname: "host-a".to_string(),
-            pid: 4242,
-            boot_id: "boot-1".to_string(),
-            start_ticks: "100".to_string(),
-            pid_ns: "pid:[1]".to_string(),
-        }
     }
 
     /// SC-009 (core): with a stale scheduler heartbeat (> 15 min), an owned pod past its recorded deadline by
@@ -538,36 +502,103 @@ mod tests {
         );
     }
 
-    /// When no `scheduler_heartbeat_unix` exists in `state_meta`, rule (b) falls back to whether a live local
-    /// holder owns the pod: a live holder suppresses rule (b); a dead holder allows deletion.
+    /// Scenario aa (stage 4): after a reboot the environment key is gone, so a pass with the lost key is
+    /// answered 401 on every route and latches `key` -- while the watchdog, reading its durable sops-nix key
+    /// (Q8), still lists pods and deletes the one whose recorded deadline passed (design 4.5, scenario aa).
+    ///
+    /// Mutations shown RED and restored GREEN on POOT-1681: (1) `is_unauthorized` never matches -> this
+    /// test fails at its 401 oracle (`the lost environment key must be answered 401`) and the scenario
+    /// aa row reports `expected outcome "halted", got "gave_up"`; (2) the mock answers 401 to the
+    /// durable key as well -> `called Result::unwrap() on an Err value: watchdog could not list RunPod
+    /// pods, so it changed nothing`.
     #[test]
-    fn sc009_watchdog_without_scheduler_heartbeat_respects_live_holder() {
+    fn aa_key_lost_after_reboot_latches_key_and_the_durable_key_watchdog_still_deletes() {
+        let world = SimWorld::new(42, 20.0);
+        let env = SimEnv::start(Arc::clone(&world)).unwrap();
         let db = Db::open(":memory:").unwrap();
-        let cloud = WatchdogCloud::default();
-        let now = 1_800_000_000;
+        let owner = db.pod_owner_prefix().unwrap();
+        let now = world.clock().now().as_secs();
 
-        seed_ledger_pod(
-            &db,
-            &cloud,
-            "pod-held",
-            "run-live",
-            now - 3600,
-            now - 15 * 60,
+        // Stale scheduler heartbeat (the scheduler died in the reboot) and a pod whose recorded deadline
+        // passed 10 minutes ago, exactly as SC-009 seeds it.
+        db.set_scheduler_heartbeat(now - 16 * 60).unwrap();
+        let intent_id = db
+            .insert_intent(
+                &NewIntent {
+                    plan_id: "run-aa",
+                    class: "NVIDIA GeForce RTX 3090",
+                    gpu: "NVIDIA GeForce RTX 3090",
+                    cloud: "COMMUNITY",
+                    rate: 0.22,
+                    expires_at: now - WATCHDOG_DEADLINE_GRACE_SECS,
+                },
+                now - 3600,
+            )
+            .unwrap();
+        let pod_id = "pod-aa-expired";
+        db.intent_created(intent_id, pod_id, 0.22, now - 3600)
+            .unwrap();
+        db.create_pod_record(
+            pod_id,
+            "NVIDIA GeForce RTX 3090",
+            "COMMUNITY",
+            Some(0.22),
+            "img",
+        )
+        .unwrap();
+        db.set_pod_status(pod_id, "busy").unwrap();
+        world.seed_foreign_pod(pod_id, &owner.intent_name(intent_id), false);
+
+        // The environment key is lost: every read answers 401, the pass changes nothing and latches `key`.
+        {
+            let mut st = world.state();
+            st.key_lost = true;
+        }
+        let lost = env.client().unwrap();
+        assert!(
+            is_unauthorized(&lost.list_pods().unwrap_err()),
+            "the lost environment key must be answered 401"
         );
-        seed_run_with_owner(&db, "run-live", "pod-held", &fake_owner());
-
-        // Live holder owns the pod -> suppressed.
-        let report_live = watchdog_at(&db, &cloud, now, |_| OwnerLiveness::Live).unwrap();
-        assert!(report_live.deleted.is_empty());
-
-        // Holder died -> rule (b) fires and deletes the pod.
-        let report_dead = watchdog_at(&db, &cloud, now, |_| OwnerLiveness::Dead).unwrap();
+        let err = watchdog_at(&db, &lost, now, |_| OwnerLiveness::Dead)
+            .expect_err("a watchdog pass with the lost key must change nothing");
+        assert!(is_unauthorized(&err), "expected a 401 error, got {err:#}");
+        assert!(
+            db.spend_halts()
+                .unwrap()
+                .iter()
+                .any(|h| h.kind == HaltKind::Key),
+            "a 401 must latch the `key` halt"
+        );
         assert_eq!(
-            report_dead.deleted,
-            vec![("pod-held".to_string(), WatchdogReason::DeadlineExpired)]
+            world.state().pods[0].status,
+            crate::sim::world::SimPodStatus::Running,
+            "the keyless pass must not have deleted anything"
+        );
+
+        // The durable key still answers: the pod past its recorded deadline is deleted (rule (b)), and the
+        // `key` halt of the keyless pass stays latched for a human to clear.
+        let durable = env.durable_client().unwrap();
+        let report = watchdog_at(&db, &durable, now, |_| OwnerLiveness::Dead).unwrap();
+        assert_eq!(
+            report.deleted,
+            vec![(pod_id.to_string(), WatchdogReason::DeadlineExpired)]
+        );
+        assert_eq!(
+            world.state().pods[0].status,
+            crate::sim::world::SimPodStatus::Terminated,
+            "the durable-key watchdog must have deleted the past-deadline pod"
+        );
+        assert!(
+            db.spend_halts()
+                .unwrap()
+                .iter()
+                .any(|h| h.kind == HaltKind::Key),
+            "the watchdog never clears a halt: `key` stays latched until a human clears it"
         );
     }
 
+    /// When no `scheduler_heartbeat_unix` exists in `state_meta`, rule (b) falls back to whether a live local
+    /// holder owns the pod: a live holder suppresses rule (b); a dead holder allows deletion.
     /// Rule (a): an owned pod older than `MAX_POD_AGE + 10 min` is deleted unconditionally, even when the
     /// scheduler heartbeat is fresh and the deadline has not passed.
     #[test]
@@ -960,98 +991,5 @@ mod tests {
             "API key must never appear in logs"
         );
         assert!(env.client().unwrap().list_pods().unwrap().is_empty());
-    }
-
-    /// Provisioning injects `POOT_DEADLINE_UNIX` and `POOT_MAX_AGE_UNIX` into `POST /v2/pods` env, overwriting
-    /// any user-supplied values, and the v2 `pod_logs` and `pod_billing(..., Some("hour"))` helpers conform to
-    /// the committed OpenAPI snapshot.
-    #[test]
-    fn provision_injects_deadman_env_and_v2_logs_billing_conform_to_openapi() {
-        let world = SimWorld::new(104, 20.0);
-        let env = SimEnv::start(Arc::clone(&world)).unwrap();
-        let db = Db::open(":memory:").unwrap();
-        let owner = db.pod_owner_prefix().unwrap();
-        let clock = world.clock();
-        let cg = clock.clone();
-        let guard = SpendGuard::new(
-            env.client().unwrap(),
-            &db,
-            SpendPolicy {
-                budget_usd: 10.0,
-                max_burn_usd_per_hour: 5.0,
-                max_pod_age: Duration::from_secs(3600),
-            },
-            SpendLimits::STANDARD,
-            move || cg.now().as_secs(),
-        );
-        let cfg = ProvisionCfg {
-            gpu_types: "NVIDIA GeForce RTX 3090",
-            gpu_count: 1,
-            cloud: crate::cli::CloudChoice::Community,
-            max_price_per_hour: Some(0.50),
-            image: "ghcr.io/kikijiki/poot-bench:latest",
-            container_disk_gb: 30,
-            network_volume_id: None,
-            data_center_ids: &[],
-            give_up_after: Some(Duration::from_secs(600)),
-            timeout_s: 600,
-            poll_interval: Duration::from_secs(5),
-            owner: &owner,
-            run_id: "run-deadman-env",
-            min_cuda: None,
-            deadman: DeadmanLimits {
-                boot_cap: Duration::from_secs(1800),
-                max_age: MAX_POD_AGE,
-            },
-        };
-        let mut user_env = HashMap::new();
-        user_env.insert("PUBLIC_KEY".to_string(), "ssh-ed25519 AAAA".to_string());
-        user_env.insert("POOT_DEADLINE_UNIX".to_string(), "99999999999".to_string());
-        user_env.insert("POOT_MAX_AGE_UNIX".to_string(), "99999999999".to_string());
-
-        let create_now = clock.now().as_secs();
-        let prov = provision_pod(&guard, &cfg, &user_env, |_| {}, &clock).unwrap();
-
-        let body = world.state().create_bodies[0].clone();
-        let dl: i64 = body["env"]["POOT_DEADLINE_UNIX"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
-        let max_age: i64 = body["env"]["POOT_MAX_AGE_UNIX"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert_eq!(dl, create_now + 600 + 300);
-        assert_eq!(max_age, create_now + MAX_POD_AGE.as_secs() as i64);
-
-        let logs = env
-            .client()
-            .unwrap()
-            .pod_logs(
-                &prov.pod_id,
-                Some("container"),
-                Some(100),
-                Duration::from_secs(5),
-            )
-            .unwrap();
-        assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].source, "container");
-        assert!(logs[0].line.contains("[poot-deadman]"), "{logs:?}");
-
-        let billing = env
-            .client()
-            .unwrap()
-            .pod_billing(Some(&prov.pod_id), Some("hour"))
-            .unwrap();
-        assert_eq!(billing.records.len(), 1);
-        assert_eq!(billing.records[0].pod_id, prov.pod_id);
-
-        assert!(
-            world.state().contract_violations.is_empty(),
-            "OpenAPI contract violations: {:?}",
-            world.state().contract_violations
-        );
     }
 }

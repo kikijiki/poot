@@ -1,0 +1,65 @@
+# Scenario ad (design 9.5): the breaker stops a class whose every pod fails boot.
+# Two classes whose pods never publish ssh each fail at their boot deadline; the fourth create in the
+# last hour (the default `max_creates_per_hour`) trips the runaway breaker on the fifth attempt: a
+# `breaker` halt latches, both waiting jobs go `blocked` (visible, not failed), and there is no
+# endless create loop - exactly four pods were ever created.
+id = "ad-breaker-boot-loop"
+description = "Every pod of both classes fails boot: breaker halt after max_creates_per_hour, no endless create loop"
+seed = 125
+balance_usd = 25.0
+billing_mode = "PREPAID"
+budget_usd = 5.0
+max_burn_usd_per_hour = 3.0
+spend_rate_limit = 80.0
+max_pod_age_min = 120
+provision_timeout_s = 900
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+# Every pod: reaches RUNNING but never publishes ssh.direct, so each dies at its 15-minute boot
+# deadline (the scenario b profile), for every pod of both classes.
+[[pod_profiles]]
+running_after_secs = 15
+uplink_mbps = 3.0
+exec_duration_secs = 30
+
+[[jobs]]
+id = "job-ad1"
+kind = "exec"
+class_id = "class-a"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 30
+cmd = "echo ad1"
+job_budget_secs = 1800
+
+[[jobs]]
+id = "job-ad2"
+kind = "exec"
+class_id = "class-b"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 30
+cmd = "echo ad2"
+job_budget_secs = 1800
+
+[expect]
+outcome = "halted"
+expect_halt = "breaker"
+pods_created_min = 4
+pods_created_max = 4
+max_tick_virtual_secs = 60
+job_states = { "job-ad1" = "blocked", "job-ad2" = "blocked" }
+causes = [
+    { job = "job-ad1", cause = "BootFault", charged = false },
+    { job = "job-ad2", cause = "BootFault", charged = false },
+]

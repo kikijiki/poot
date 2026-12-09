@@ -2314,8 +2314,14 @@ fn a_width_split_that_does_not_open_is_refused_naming_both_devices() {
     };
     assert_eq!(
         error.to_string(),
-        "open the width split (--wide-device vpu, --backend wgpu): backend vpu is not in this build: build with \
-         the `vpu` feature"
+        "open the width split (--wide-device vpu, --backend wgpu)"
+    );
+    let cause = std::error::Error::source(&error).expect("the split names its cause");
+    assert!(
+        cause
+            .to_string()
+            .contains("backend vpu is not in this build"),
+        "{cause}"
     );
     assert!(matches!(health.state(), EngineState::Starting));
 }

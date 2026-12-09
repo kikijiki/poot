@@ -165,7 +165,7 @@ fn expect_fault(
     match run_steps(exec, target, fixture, true) {
         Ok(_) => Err(RowCheck::DetectorPassed.at(fixture.name)),
         Err(fault) => {
-            let message = fault.to_string();
+            let message = poot_runtime_common::error_chain(&fault);
             if names.iter().all(|name| message.contains(name)) {
                 Ok(())
             } else {

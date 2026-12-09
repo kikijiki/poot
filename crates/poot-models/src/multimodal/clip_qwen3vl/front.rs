@@ -53,7 +53,7 @@ enum ClipQwen3VlError {
     Overflow,
     #[error("image grid {grid:?} has {patches} patches; the tower takes at most {MAX_PATCHES}")]
     TooManyPatches { grid: [usize; 3], patches: usize },
-    #[error("image grid {grid:?}: {source}")]
+    #[error("image grid {grid:?}")]
     Grid {
         grid: [usize; 3],
         #[source]

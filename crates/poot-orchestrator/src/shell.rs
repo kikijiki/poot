@@ -39,27 +39,68 @@ const UPLINK_PROBE_RANGE_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum transfer wall time (seconds) passed to `curl --max-time` by [`PodOp::MeasureUplink`].
 const UPLINK_PROBE_MAX_TIME_SECS: u64 = 15;
 
+/// Where the pod image keeps the tools the detached bench commands run (`benchmarks/docker/Dockerfile`). A
+/// non-interactive ssh shell and a tmux session see only sshd's reset `PATH`, so every command names these
+/// directories itself instead of trusting the environment; tests point them at a directory of fakes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PodTools {
+    /// Where `uv tool install` put `hf` and `uv` (`/root/.local/bin`).
+    pub(crate) user_bin: &'static str,
+    /// The harness directory: `run-sweep.sh` and the runners live under it.
+    pub(crate) benchmarks_dir: &'static str,
+    /// The poot runner the orchestrator uploads.
+    pub(crate) runner: &'static str,
+    /// llama.cpp's GGUF converter and the venv python that runs it.
+    pub(crate) convert_script: &'static str,
+    pub(crate) convert_python: &'static str,
+}
+
+impl PodTools {
+    /// The layout of the published bench image.
+    pub(crate) const IMAGE: PodTools = PodTools {
+        user_bin: "/root/.local/bin",
+        benchmarks_dir: "/opt/benchmarks",
+        runner: "/root/poot-bench-runner",
+        convert_script: "/opt/llama.cpp/convert_hf_to_gguf.py",
+        convert_python: "/opt/tf-venv/bin/python",
+    };
+}
+
+/// One model's `run-sweep.sh` invocation on the pod: its result sets are `<run_id>` (one repeat) or
+/// `<run_id>-r1 ..`, under the harness's results directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SweepSpec<'a> {
+    pub(crate) models_root: &'a str,
+    pub(crate) image_digest: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) scenario: &'a str,
+    pub(crate) run_id: &'a str,
+    pub(crate) repeats: u32,
+    /// Repeats (1-based) whose sets are already local: not run again.
+    pub(crate) skip_repeats: &'a [u32],
+    pub(crate) log_file: &'a str,
+}
+
 /// Long pod-side work launched detached in `tmux` by [`PodOp::StartDetached`] (design 9.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Detached<'a> {
-    /// Download a HuggingFace model into `dest`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "held for POOT-1680 (ADR-0121 stage 3 bench jobs)")
-    )]
-    Download { model_id: &'a str, dest: &'a str },
-    /// Convert a downloaded model to GGUF (`quant`) into `dest`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "held for POOT-1680 (ADR-0121 stage 3 bench jobs)")
-    )]
-    Convert {
-        model_id: &'a str,
-        quant: &'a str,
+    /// `hf download` of one model into `dest`: its `include` files only (all of the repo when empty), at
+    /// `revision` when it pins one.
+    Download {
+        repo: &'a str,
+        revision: Option<&'a str>,
+        include: &'a [String],
         dest: &'a str,
+        log_file: &'a str,
     },
-    /// Run a benchmark sweep with the given harness arguments.
-    Sweep { args: &'a [String] },
+    /// Convert the model in `src_dir` to an f16 GGUF at `outfile` for llama.cpp.
+    Convert {
+        src_dir: &'a str,
+        outfile: &'a str,
+        log_file: &'a str,
+    },
+    /// Run a model's decode-curve sweep.
+    Sweep(SweepSpec<'a>),
     /// Run an `exec` job command detached in `tmux`, capturing output to `log_file`.
     Exec { cmd: &'a str, log_file: &'a str },
 }
@@ -95,29 +136,33 @@ pub(crate) enum PodOp<'a> {
     /// List which of the expected result set directories under `/opt/benchmarks/results` are complete.
     ListCompleteSets(&'a [String]),
     /// Copy a completed result set directory off the pod into `local`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "held for POOT-1680 (ADR-0121 stage 3 bench result fetches)"
-        )
-    )]
     FetchSet { remote: &'a str, local: &'a Path },
-    /// Read the partial progress file of an in-flight result set.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "held for POOT-1680 (ADR-0121 stage 3 bench jobs)")
-    )]
-    ReadPartial(&'a str),
     /// Read a byte range `[offset, offset + max_bytes)` of a remote log file without corrupting raw bytes.
     ReadLog {
         path: &'a str,
         offset: u64,
         max_bytes: u64,
     },
+    /// Read the last `bytes` bytes of a log file without corrupting raw bytes.
+    TailLog { path: &'a str, bytes: u64 },
+    /// Whether a regular file exists on the pod.
+    FileExists(&'a str),
+    /// The rows so far and the environment of each named result set that has rows (the live-results frames of
+    /// [`crate::gather::partial::mirror_command`]).
+    MirrorSets(&'a [String]),
+    /// Install the uploaded runner and harness bundle: verify the runner's SHA-256 (exit status
+    /// [`PREPARE_STALE_EXIT`] when it differs), make it executable and unpack the bundle under the harness
+    /// directory.
+    PrepareBench {
+        runner_sha256: &'a str,
+        harness_bundle: &'a str,
+    },
     /// Run a short bounded command on the pod.
     Exec { cmd: &'a str },
 }
+
+/// The exit status of [`PodOp::PrepareBench`] when the runner on the pod is not the build the plan pins.
+pub(crate) const PREPARE_STALE_EXIT: i32 = 3;
 
 /// Observed state of a detached `tmux` session on the pod.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,19 +184,33 @@ pub(crate) struct PodHealth {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PodReply {
     Pong,
-    Gpu { devices: Vec<String> },
+    Gpu {
+        devices: Vec<String>,
+    },
     Health(PodHealth),
     Hardware(Hardware),
-    Uplink { mbps: f64 },
+    Uplink {
+        mbps: f64,
+    },
     DeadlineWritten(Timestamp),
-    Uploaded { bytes: u64, cached: bool },
-    DetachedStarted { session: String },
+    Uploaded {
+        bytes: u64,
+        cached: bool,
+    },
+    DetachedStarted {
+        session: String,
+    },
     SessionStatus(SessionState),
     SessionStopped,
     CompleteSets(Vec<String>),
-    FetchedSet { bytes: u64 },
-    Partial(Option<String>),
+    FetchedSet {
+        bytes: u64,
+    },
     LogChunk(Vec<u8>),
+    FileExists(bool),
+    /// The raw frames a [`PodOp::MirrorSets`] printed.
+    Frames(String),
+    Prepared,
     Exec(ssh::Run),
 }
 
@@ -258,6 +317,102 @@ pub(crate) fn render_measure_uplink_command(
     )
 }
 
+/// The `PATH` every detached bench command starts with: sshd's reset `PATH` has none of the image's tool
+/// directories (`uv`, `hf`, the CUDA toolkit).
+fn pod_path_export(tools: &PodTools) -> String {
+    format!(
+        "export PATH={}:/root/.cargo/bin:/usr/local/cuda/bin:\"$PATH\"",
+        shell_quote(tools.user_bin)
+    )
+}
+
+/// The shell text of one detached job, run in a subshell with all its output sent to `log_file` (a command that
+/// cannot start is reported there too). POSIX `sh` only: tmux runs it with the pod's `/bin/sh`, which is `dash`.
+fn render_detached_inner(tools: &PodTools, job: &Detached<'_>) -> (String, String) {
+    let path = pod_path_export(tools);
+    match job {
+        Detached::Download {
+            repo,
+            revision,
+            include,
+            dest,
+            log_file,
+        } => {
+            let revision = revision
+                .map(|r| format!(" --revision {}", shell_quote(r)))
+                .unwrap_or_default();
+            let include: String = include
+                .iter()
+                .map(|pattern| format!(" --include {}", shell_quote(pattern)))
+                .collect();
+            let hf = shell_quote(&format!("{}/hf", tools.user_bin));
+            (
+                format!(
+                    "{path}; mkdir -p {dest_q} && {hf} download {repo_q}{revision} --local-dir {dest_q}{include}",
+                    dest_q = shell_quote(dest),
+                    repo_q = shell_quote(repo),
+                ),
+                (*log_file).to_string(),
+            )
+        }
+        Detached::Convert {
+            src_dir,
+            outfile,
+            log_file,
+        } => {
+            let script = shell_quote(tools.convert_script);
+            let python = shell_quote(tools.convert_python);
+            (
+                format!(
+                    "{path}; mkdir -p \"$(dirname {outfile_q})\" && test -f {script} && {python} {script} {src_q} --outfile {outfile_q} --outtype f16",
+                    outfile_q = shell_quote(outfile),
+                    src_q = shell_quote(src_dir),
+                ),
+                (*log_file).to_string(),
+            )
+        }
+        Detached::Sweep(spec) => {
+            let skip = if spec.skip_repeats.is_empty() {
+                String::new()
+            } else {
+                let list: Vec<String> = spec.skip_repeats.iter().map(u32::to_string).collect();
+                format!(" --skip-repeats {}", list.join(","))
+            };
+            let bench_q = shell_quote(tools.benchmarks_dir);
+            let models_q = shell_quote(spec.models_root);
+            (
+                format!(
+                    "{path}; mkdir -p {bench_q} {models_q} && cd {bench_q} && MODELS_DIR={models_q} POOT_BENCH_IMAGE_DIGEST={} POOT_BENCH_POOT_BIN={} ./run-sweep.sh --model {} --scenario {} --run-id {} --repeats {}{skip} --skip-unsupported",
+                    shell_quote(spec.image_digest),
+                    shell_quote(tools.runner),
+                    shell_quote(spec.model),
+                    shell_quote(spec.scenario),
+                    shell_quote(spec.run_id),
+                    spec.repeats,
+                ),
+                spec.log_file.to_string(),
+            )
+        }
+        Detached::Exec { cmd, log_file } => ((*cmd).to_string(), (*log_file).to_string()),
+    }
+}
+
+/// The ssh command that starts `job` in a detached `tmux` session named `session`. The job's exit status lands in
+/// `/tmp/poot-session-<session>.rc`, which [`PodOp::SessionStatus`] reads once the session is gone.
+pub(crate) fn render_start_detached(tools: &PodTools, session: &str, job: &Detached<'_>) -> String {
+    let q_session = shell_quote(session);
+    let q_rc = shell_quote(&format!("/tmp/poot-session-{session}.rc"));
+    let (inner, log_file) = render_detached_inner(tools, job);
+    let wrapped = format!(
+        "( {inner} ) > {} 2>&1; echo $? > {q_rc}",
+        shell_quote(&log_file)
+    );
+    format!(
+        "rm -f {q_rc} && tmux new-session -d -s {q_session} {}",
+        shell_quote(&wrapped)
+    )
+}
+
 /// Render a [`PodOp`] to the exact command string(s) [`SshShell`] sends over SSH/SCP.
 pub(crate) fn render_op_command(op: &PodOp<'_>) -> RenderedOp {
     match op {
@@ -290,38 +445,7 @@ pub(crate) fn render_op_command(op: &PodOp<'_>) -> RenderedOp {
             }
         }
         PodOp::StartDetached { session, job } => {
-            let q_session = shell_quote(session);
-            let rc_file = format!("/tmp/poot-session-{session}.rc");
-            let q_rc = shell_quote(&rc_file);
-            let inner = match job {
-                Detached::Download { model_id, dest } => format!(
-                    "hf download {} --local-dir {}",
-                    shell_quote(model_id),
-                    shell_quote(dest)
-                ),
-                Detached::Convert {
-                    model_id,
-                    quant,
-                    dest,
-                } => format!(
-                    "python3 /opt/benchmarks/convert.py --model {} --quant {} --out {}",
-                    shell_quote(model_id),
-                    shell_quote(quant),
-                    shell_quote(dest)
-                ),
-                Detached::Sweep { args } => {
-                    let joined: Vec<String> = args.iter().map(|a| shell_quote(a)).collect();
-                    format!("python3 /opt/benchmarks/bench.py run {}", joined.join(" "))
-                }
-                Detached::Exec { cmd, log_file } => {
-                    format!("( {cmd} ) > {} 2>&1", shell_quote(log_file))
-                }
-            };
-            let wrapped = format!("{inner}; echo $? > {q_rc}");
-            RenderedOp::Ssh(format!(
-                "rm -f {q_rc} && tmux new-session -d -s {q_session} {}",
-                shell_quote(&wrapped)
-            ))
+            RenderedOp::Ssh(render_start_detached(&PodTools::IMAGE, session, job))
         }
         PodOp::SessionStatus(session) => {
             let q_session = shell_quote(session);
@@ -345,22 +469,12 @@ pub(crate) fn render_op_command(op: &PodOp<'_>) -> RenderedOp {
             ))
         }
         PodOp::ListCompleteSets(expected) => {
-            let quoted: Vec<String> = expected.iter().map(|s| shell_quote(s)).collect();
-            RenderedOp::Ssh(format!(
-                "for d in {}; do \
-                 if [ -s {POD_RESULTS}/\"$d\"/env.json ] && [ -s {POD_RESULTS}/\"$d\"/results.jsonl ] && [ -s {POD_RESULTS}/\"$d\"/report.md ]; then \
-                 printf '%s\\n' \"$d\"; fi; done",
-                quoted.join(" ")
-            ))
+            RenderedOp::Ssh(render_list_complete_sets(POD_RESULTS, expected))
         }
         PodOp::FetchSet { remote, local } => RenderedOp::Fetch {
             remote_path: remote.to_string(),
             local_path: local.to_string_lossy().into_owned(),
         },
-        PodOp::ReadPartial(set) => {
-            let q_path = shell_quote(&format!("{POD_RESULTS}/{set}/results.jsonl"));
-            RenderedOp::Ssh(format!("if [ -f {q_path} ]; then cat {q_path}; fi"))
-        }
         PodOp::ReadLog {
             path,
             offset,
@@ -372,8 +486,59 @@ pub(crate) fn render_op_command(op: &PodOp<'_>) -> RenderedOp {
                 "if [ -f {q_path} ]; then tail -c +{start} {q_path} | head -c {max_bytes}; fi"
             ))
         }
+        PodOp::TailLog { path, bytes } => {
+            let q_path = shell_quote(path);
+            RenderedOp::Ssh(format!(
+                "if [ -f {q_path} ]; then tail -c {bytes} {q_path}; fi"
+            ))
+        }
+        PodOp::FileExists(path) => RenderedOp::Ssh(format!(
+            "if [ -f {} ]; then echo Y; else echo N; fi",
+            shell_quote(path)
+        )),
+        PodOp::MirrorSets(dirs) => {
+            RenderedOp::Ssh(crate::gather::partial::mirror_command(POD_RESULTS, dirs))
+        }
+        PodOp::PrepareBench {
+            runner_sha256,
+            harness_bundle,
+        } => RenderedOp::Ssh(render_prepare_bench(
+            &PodTools::IMAGE,
+            runner_sha256,
+            harness_bundle,
+        )),
         PodOp::Exec { cmd } => RenderedOp::Ssh((*cmd).to_string()),
     }
+}
+
+/// The command that prints which of `expected` hold a complete set under `root` (all three files present):
+/// a POSIX `sh` loop with no tools beyond `test` and `printf`, so it runs on the pod's `/bin/sh` (`dash`).
+/// Parameterised by `root` so a test can point it at a temporary results tree.
+pub(crate) fn render_list_complete_sets(root: &str, expected: &[String]) -> String {
+    let quoted: Vec<String> = expected.iter().map(|s| shell_quote(s)).collect();
+    format!(
+        "for d in {}; do \
+         if [ -s {root}/\"$d\"/env.json ] && [ -s {root}/\"$d\"/results.jsonl ] && [ -s {root}/\"$d\"/report.md ]; then \
+         printf '%s\\n' \"$d\"; fi; done",
+        quoted.join(" ")
+    )
+}
+
+/// The command that checks the uploaded runner, makes it executable and unpacks the harness bundle under the
+/// harness directory (creating it first: a pod made without a volume has none of the paths the job needs).
+pub(crate) fn render_prepare_bench(
+    tools: &PodTools,
+    runner_sha256: &str,
+    harness_bundle: &str,
+) -> String {
+    let runner = shell_quote(tools.runner);
+    let dir = shell_quote(tools.benchmarks_dir);
+    format!(
+        "set -e; printf '%s  %s\\n' {} {runner} | sha256sum -c --status - || exit {PREPARE_STALE_EXIT}; \
+         chmod +x {runner}; mkdir -p {dir}; tar -xf {} -C {dir}; chmod +x {dir}/run-sweep.sh",
+        shell_quote(runner_sha256),
+        shell_quote(harness_bundle),
+    )
 }
 
 /// Production [`PodShell`] backed by OpenSSH (`ssh::Endpoint`) and a [`Clock`].
@@ -439,7 +604,7 @@ impl PodShell for SshShell {
     fn run(&self, op: PodOp<'_>, deadline: Deadline) -> Result<PodReply, PodError> {
         match render_op_command(&op) {
             RenderedOp::Ssh(cmd) => match op {
-                PodOp::ReadLog { .. } => {
+                PodOp::ReadLog { .. } | PodOp::TailLog { .. } => {
                     let bytes = self.run_ssh_bytes(&cmd, deadline)?;
                     Ok(PodReply::LogChunk(bytes))
                 }
@@ -705,16 +870,19 @@ pub(crate) fn parse_ssh_reply(op: &PodOp<'_>, stdout: &str) -> Result<PodReply, 
                 .map(String::from)
                 .collect(),
         )),
-        PodOp::ReadPartial(_) => {
-            if stdout.is_empty() {
-                Ok(PodReply::Partial(None))
-            } else {
-                Ok(PodReply::Partial(Some(stdout.to_string())))
-            }
-        }
+        PodOp::FileExists(_) => match stdout.trim() {
+            "Y" => Ok(PodReply::FileExists(true)),
+            "N" => Ok(PodReply::FileExists(false)),
+            other => Err(PodError::Parse(format!(
+                "unexpected file test output {other:?}"
+            ))),
+        },
+        PodOp::MirrorSets(_) => Ok(PodReply::Frames(stdout.to_string())),
+        PodOp::PrepareBench { .. } => Ok(PodReply::Prepared),
         PodOp::Upload { .. }
         | PodOp::FetchSet { .. }
         | PodOp::ReadLog { .. }
+        | PodOp::TailLog { .. }
         | PodOp::Exec { .. } => {
             unreachable!("handled directly by SshShell::run")
         }
@@ -788,17 +956,29 @@ mod tests {
                 link_cmd: "mkdir -p \"$(dirname '/opt/poot/runner.tar')\" && (cp -f --reflink=auto '/workspace/cache/deadbeef' '/opt/poot/runner.tar' 2>/dev/null || cp -f '/workspace/cache/deadbeef' '/opt/poot/runner.tar')".into(),
             }
         );
-        assert_eq!(
-            render_op_command(&PodOp::StartDetached {
-                session: "sweep-1",
-                job: Detached::Sweep {
-                    args: &["--model".into(), "qwen3-0.6b".into()],
-                },
+        let skip: &[u32] = &[];
+        let rendered = render_op_command(&PodOp::StartDetached {
+            session: "sweep-1",
+            job: Detached::Sweep(SweepSpec {
+                models_root: "/root/models",
+                image_digest: "sha256:abc",
+                model: "qwen3-0.6b",
+                scenario: "decode-curve",
+                run_id: "run-1-qwen3-0.6b",
+                repeats: 1,
+                skip_repeats: skip,
+                log_file: "/tmp/sweep.log",
             }),
-            RenderedOp::Ssh(
-                "rm -f '/tmp/poot-session-sweep-1.rc' && tmux new-session -d -s 'sweep-1' 'python3 /opt/benchmarks/bench.py run '\\''--model'\\'' '\\''qwen3-0.6b'\\''; echo $? > '\\''/tmp/poot-session-sweep-1.rc'\\'''"
-                    .into()
-            )
+        });
+        let RenderedOp::Ssh(sweep_cmd) = &rendered else {
+            panic!("a detached sweep renders to one ssh command: {rendered:?}");
+        };
+        assert!(
+            sweep_cmd.starts_with(
+                "rm -f '/tmp/poot-session-sweep-1.rc' && tmux new-session -d -s 'sweep-1' '"
+            ) && sweep_cmd.contains("run-sweep.sh")
+                && sweep_cmd.contains("run-1-qwen3-0.6b"),
+            "{sweep_cmd}"
         );
         assert_eq!(
             render_op_command(&PodOp::SessionStatus("sweep-1")),
@@ -851,13 +1031,6 @@ mod tests {
                 remote_path: "/opt/benchmarks/results/run-1-m-r1".into(),
                 local_path: "/tmp/out".into(),
             }
-        );
-        assert_eq!(
-            render_op_command(&PodOp::ReadPartial("run-1-m-r1")),
-            RenderedOp::Ssh(
-                "if [ -f '/opt/benchmarks/results/run-1-m-r1/results.jsonl' ]; then cat '/opt/benchmarks/results/run-1-m-r1/results.jsonl'; fi"
-                    .into()
-            )
         );
         assert_eq!(
             render_op_command(&PodOp::Exec { cmd: "nvidia-smi" }),
@@ -959,22 +1132,25 @@ mod tests {
             render_op_command(&PodOp::StartDetached {
                 session: "dl",
                 job: Detached::Download {
-                    model_id: "Qwen/Qwen3-0.6B",
-                    dest: "/workspace/models/qwen",
+                    repo: "Qwen/Qwen3-0.6B",
+                    revision: None,
+                    include: &[],
+                    dest: "/root/models/qwen",
+                    log_file: "/tmp/dl.log",
                 },
             }),
-            RenderedOp::Ssh(s) if s.contains("hf download")
+            RenderedOp::Ssh(s) if s.contains("hf") && s.contains("Qwen/Qwen3-0.6B")
         ));
         assert!(matches!(
             render_op_command(&PodOp::StartDetached {
                 session: "cv",
                 job: Detached::Convert {
-                    model_id: "Qwen/Qwen3-0.6B",
-                    quant: "Q4_K_M",
-                    dest: "/workspace/gguf",
+                    src_dir: "/root/models/qwen",
+                    outfile: "/root/models/qwen/f16.gguf",
+                    log_file: "/tmp/cv.log",
                 },
             }),
-            RenderedOp::Ssh(s) if s.contains("convert.py")
+            RenderedOp::Ssh(s) if s.contains("convert_hf_to_gguf.py")
         ));
     }
 
@@ -1709,5 +1885,471 @@ esac
                 "{label} stderr missing expected diagnostic ({expected_http}): {stderr:?}"
             );
         }
+    }
+
+    /// The shell the pod's tmux runs these commands under: `dash` where this host has it (that is the
+    /// bench image's `/bin/sh`), else the local `/bin/sh`. The commands themselves are POSIX `sh`.
+    fn posix_shell() -> &'static str {
+        static SHELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        SHELL
+            .get_or_init(|| {
+                match std::process::Command::new("dash")
+                    .arg("-c")
+                    .arg("exit 0")
+                    .status()
+                {
+                    Ok(status) if status.success() => "dash",
+                    _ => "sh",
+                }
+            })
+            .to_owned()
+    }
+
+    /// A fake `tmux` that runs the session command inline (so the `.rc` file is complete when this
+    /// returns) and reports no live session afterwards: enough for hermetic StartDetached tests.
+    fn write_sync_tmux(bin_dir: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmux = bin_dir.join("tmux");
+        std::fs::write(
+            &tmux,
+            r#"#!/bin/sh
+sub=$1; shift
+case "$sub" in
+  new-session)
+    cmd=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -d) shift ;;
+        -s) shift 2 ;;
+        *) cmd=$1; shift ;;
+      esac
+    done
+    sh -c "$cmd"
+    ;;
+  has-session) exit 1 ;;
+  *) exit 0 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A unique scratch directory with a `bin/` for fake tools.
+    fn toolchain_dir(tag: &str) -> std::path::PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("poot-{tag}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        dir
+    }
+
+    /// The rendered Download command must carry `hf` by exact path (a non-login `/bin/sh` on the pod has
+    /// none of the image's tool directories on `PATH`: sshd resets it), create the destination before
+    /// invoking it, and run to completion under the POSIX shell. `PATH` here holds only the system
+    /// directories, so `hf` can only be reached through the command's own PATH export.
+    #[test]
+    fn detached_download_resolves_hf_on_its_path_and_creates_the_destination() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = toolchain_dir("dl-sh");
+        let bin_dir = dir.join("bin");
+        let hf_args = dir.join("hf-args");
+        let fake_hf = bin_dir.join("hf");
+        std::fs::write(
+            &fake_hf,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FAKE_HF_ARGS\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_hf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = PodTools {
+            user_bin: Box::leak(bin_dir.to_string_lossy().into_owned().into_boxed_str()),
+            benchmarks_dir: "/opt/benchmarks",
+            runner: "/root/poot-bench-runner",
+            convert_script: "/opt/llama.cpp/convert_hf_to_gguf.py",
+            convert_python: "/opt/tf-venv/bin/python",
+        };
+        let dest = dir.join("models").join("qwen");
+        let log = dir.join("dl.log");
+        let dest_str = dest.to_string_lossy().into_owned();
+        let log_str = log.to_string_lossy().into_owned();
+        let job = Detached::Download {
+            repo: "org/qwen3-0.6b",
+            revision: Some("abc123"),
+            include: &["*.safetensors".to_string()],
+            dest: &dest_str,
+            log_file: &log_str,
+        };
+        let (inner, _) = render_detached_inner(&tools, &job);
+
+        let out = std::process::Command::new(posix_shell())
+            .arg("-c")
+            .arg(&inner)
+            .env("FAKE_HF_ARGS", &hf_args)
+            .output()
+            .expect("spawn posix shell for the Download command");
+        assert!(
+            out.status.success(),
+            "Download command failed under {}: {:?} stderr={:?}",
+            posix_shell(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let args = std::fs::read_to_string(&hf_args).expect("hf must have run with its arguments");
+        assert!(
+            args.contains("org/qwen3-0.6b")
+                && args.contains("--revision")
+                && args.contains("abc123")
+                && args.contains("--include")
+                && args.contains("*.safetensors")
+                && args.contains(dest_str.as_str()),
+            "unexpected hf arguments: {args:?}"
+        );
+        assert!(
+            dest.is_dir(),
+            "the rendered command must create the destination before downloading into it"
+        );
+    }
+
+    /// The rendered Convert command runs the image's pinned venv python on the exact converter script,
+    /// creates the outfile's directory first, and fails (session exit 1) when the script is absent.
+    #[test]
+    fn detached_convert_uses_the_exact_venv_and_creates_the_outfile_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = toolchain_dir("convert-sh");
+        let bin_dir = dir.join("bin");
+        write_sync_tmux(&bin_dir);
+
+        let script = dir.join("convert_hf_to_gguf.py");
+        std::fs::write(&script, "# fake converter\n").unwrap();
+        let py_args = dir.join("py-args");
+        let fake_python = bin_dir.join("fake-python");
+        std::fs::write(
+            &fake_python,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FAKE_PY_ARGS\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_python, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = PodTools {
+            user_bin: "/root/.local/bin",
+            benchmarks_dir: "/opt/benchmarks",
+            runner: "/root/poot-bench-runner",
+            convert_script: Box::leak(script.to_string_lossy().into_owned().into_boxed_str()),
+            convert_python: Box::leak(fake_python.to_string_lossy().into_owned().into_boxed_str()),
+        };
+        // The model directory does not exist yet: the command must create the outfile's directory.
+        let outfile = dir.join("models").join("qwen").join("f16.gguf");
+        let log = dir.join("convert.log");
+        let outfile_str = outfile.to_string_lossy().into_owned();
+        let log_str = log.to_string_lossy().into_owned();
+        let session = format!("cv-{}", std::process::id());
+        let start = render_start_detached(
+            &tools,
+            &session,
+            &Detached::Convert {
+                src_dir: "/root/models/qwen",
+                outfile: &outfile_str,
+                log_file: &log_str,
+            },
+        );
+        let out = std::process::Command::new(posix_shell())
+            .arg("-c")
+            .arg(&start)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin_dir.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("FAKE_PY_ARGS", &py_args)
+            .output()
+            .expect("spawn posix shell for the Convert command");
+        assert!(out.status.success(), "start failed: {out:?}");
+        let rc = std::fs::read_to_string(format!("/tmp/poot-session-{session}.rc")).unwrap();
+        assert_eq!(rc.trim(), "0", "the convert session must succeed");
+        assert!(
+            outfile.parent().unwrap().is_dir(),
+            "the rendered command must create the outfile's directory"
+        );
+        let args = std::fs::read_to_string(&py_args).expect("the venv python must have run");
+        let script_str = script.to_string_lossy().into_owned();
+        assert!(
+            args.contains(&script_str)
+                && args.contains("/root/models/qwen")
+                && args.contains("--outfile")
+                && args.contains("--outtype")
+                && args.contains("f16"),
+            "unexpected converter arguments: {args:?}"
+        );
+        let _ = std::fs::remove_file(format!("/tmp/poot-session-{session}.rc"));
+
+        // A converter script that is not on the pod: the session must exit non-zero, never silently succeed.
+        let session = format!("cv-missing-{}", std::process::id());
+        let mut tools_missing = tools;
+        tools_missing.convert_script = "/no/such/convert.py";
+        let start = render_start_detached(
+            &tools_missing,
+            &session,
+            &Detached::Convert {
+                src_dir: "/root/models/qwen",
+                outfile: &outfile_str,
+                log_file: &log_str,
+            },
+        );
+        let _ = std::process::Command::new(posix_shell())
+            .arg("-c")
+            .arg(&start)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin_dir.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .output()
+            .expect("spawn posix shell for the failing Convert command");
+        let rc = std::fs::read_to_string(format!("/tmp/poot-session-{session}.rc")).unwrap();
+        assert_eq!(
+            rc.trim(),
+            "1",
+            "a missing converter script must fail the session"
+        );
+        let _ = std::fs::remove_file(format!("/tmp/poot-session-{session}.rc"));
+    }
+
+    /// The rendered Sweep command runs the image's `run-sweep.sh` from the harness directory with the
+    /// model root, image digest and runner as exact environment/arguments, creating the directories it
+    /// enters first, under the POSIX shell.
+    #[test]
+    fn detached_sweep_runs_the_harness_with_the_exact_environment() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = toolchain_dir("sweep-sh");
+        let bin_dir = dir.join("bin");
+        write_sync_tmux(&bin_dir);
+        let bench_dir = dir.join("bench");
+        std::fs::create_dir_all(&bench_dir).unwrap();
+        let sweep_out = dir.join("sweep-env");
+        let stub = bench_dir.join("run-sweep.sh");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\n{ printf 'PWD=%s\\n' \"$PWD\"; printf 'MODELS=%s\\n' \"$MODELS_DIR\"; \
+             printf 'DIGEST=%s\\n' \"$POOT_BENCH_IMAGE_DIGEST\"; printf 'RUNNER=%s\\n' \"$POOT_BENCH_POOT_BIN\"; \
+             printf 'ARGS=%s\\n' \"$*\"; } > \"$SWEEP_STUB_OUT\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = PodTools {
+            user_bin: "/root/.local/bin",
+            benchmarks_dir: Box::leak(bench_dir.to_string_lossy().into_owned().into_boxed_str()),
+            runner: "/root/poot-bench-runner",
+            convert_script: "/opt/llama.cpp/convert_hf_to_gguf.py",
+            convert_python: "/opt/tf-venv/bin/python",
+        };
+        let models_root = dir.join("models-root");
+        let log = dir.join("sweep.log");
+        let models_root_str = models_root.to_string_lossy().into_owned();
+        let log_str = log.to_string_lossy().into_owned();
+        let session = format!("sweep-{}", std::process::id());
+        let spec = SweepSpec {
+            models_root: &models_root_str,
+            image_digest: "sha256:feedface",
+            model: "qwen3-0.6b",
+            scenario: "decode-curve",
+            run_id: "run-1-qwen3-0.6b",
+            repeats: 2,
+            skip_repeats: &[1],
+            log_file: &log_str,
+        };
+        let start = render_start_detached(&tools, &session, &Detached::Sweep(spec));
+        let out = std::process::Command::new(posix_shell())
+            .arg("-c")
+            .arg(&start)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin_dir.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("SWEEP_STUB_OUT", &sweep_out)
+            .output()
+            .expect("spawn posix shell for the Sweep command");
+        assert!(
+            out.status.success(),
+            "Sweep start failed: {out:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = std::fs::read_to_string(format!("/tmp/poot-session-{session}.rc")).unwrap();
+        assert_eq!(rc.trim(), "0");
+        let _ = std::fs::remove_file(format!("/tmp/poot-session-{session}.rc"));
+
+        let env = std::fs::read_to_string(&sweep_out).expect("run-sweep.sh must have run");
+        assert!(
+            env.contains(&format!("PWD={}", bench_dir.display())),
+            "the command must cd into the harness directory: {env:?}"
+        );
+        assert!(
+            env.contains(&format!("MODELS={}", models_root.display())),
+            "MODELS_DIR must be the job's model root: {env:?}"
+        );
+        assert!(env.contains("DIGEST=sha256:feedface"), "{env:?}");
+        assert!(env.contains("RUNNER=/root/poot-bench-runner"), "{env:?}");
+        assert!(
+            env.contains("--model qwen3-0.6b")
+                && env.contains("--scenario decode-curve")
+                && env.contains("--run-id run-1-qwen3-0.6b")
+                && env.contains("--repeats 2")
+                && env.contains("--skip-repeats 1")
+                && env.contains("--skip-unsupported"),
+            "unexpected sweep arguments: {env:?}"
+        );
+        assert!(
+            models_root.is_dir(),
+            "the rendered command must create the model root before the harness reads it"
+        );
+    }
+
+    /// The gather-side commands (`ListCompleteSets` and the partial mirror) are POSIX `sh` over a
+    /// temporary results tree: only complete sets are listed, and the mirror prints the frames of the
+    /// set still being swept.
+    #[test]
+    fn list_complete_sets_and_mirror_run_under_posix_sh() {
+        let dir = toolchain_dir("gather-sh");
+        let root = dir.join("results");
+        let complete = "run-1-model-r1";
+        let incomplete = "run-1-model-r2";
+        for (name, files) in [
+            (complete, vec!["env.json", "results.jsonl", "report.md"]),
+            (incomplete, vec!["env.json"]),
+        ] {
+            let set = root.join(name);
+            std::fs::create_dir_all(&set).unwrap();
+            for file in files {
+                std::fs::write(
+                    set.join(file),
+                    if file == "results.jsonl" {
+                        "{\"status\":\"ok\"}\n".to_string()
+                    } else if file == "env.json" {
+                        r#"{"gpu_name":"GPU"}"#.to_string()
+                    } else {
+                        "report".to_string()
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        let root_str = root.to_string_lossy().into_owned();
+        let cmd =
+            render_list_complete_sets(&root_str, &[complete.to_string(), incomplete.to_string()]);
+        let out = std::process::Command::new(posix_shell())
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .expect("spawn posix shell for ListCompleteSets");
+        assert!(out.status.success(), "ListCompleteSets failed: {out:?}",);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout.trim(), complete, "only complete sets are listed");
+
+        let mirror = crate::gather::partial::mirror_command(
+            &root_str,
+            &[complete.to_string(), incomplete.to_string()],
+        );
+        let out = std::process::Command::new(posix_shell())
+            .arg("-c")
+            .arg(&mirror)
+            .output()
+            .expect("spawn posix shell for the mirror command");
+        assert!(out.status.success(), "mirror command failed: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(complete) && stdout.contains(r#"{"status":"ok"}"#),
+            "the mirror must print the swept set's frames: {stdout:?}"
+        );
+    }
+
+    /// `PrepareBench` verifies the uploaded runner's SHA-256, unpacks the harness bundle under the
+    /// harness directory (creating it first) and makes `run-sweep.sh` executable, under the POSIX shell;
+    /// a runner that is not the pinned build exits `PREPARE_STALE_EXIT` without touching the pod.
+    #[test]
+    fn prepare_bench_unpacks_the_bundle_and_refuses_a_stale_runner() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = toolchain_dir("prepare-sh");
+        let runner = dir.join("poot-bench-runner");
+        std::fs::write(&runner, "#!/bin/sh\necho runner\n").unwrap();
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (sha, _) = crate::scheduler::client::sha256_file(&runner).unwrap();
+
+        let stage = dir.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("run-sweep.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(stage.join("manifest.toml"), "[]\n").unwrap();
+        let bundle = dir.join("harness.tar");
+        let tar_ok = std::process::Command::new("tar")
+            .arg("-cf")
+            .arg(&bundle)
+            .arg("-C")
+            .arg(&stage)
+            .arg("run-sweep.sh")
+            .arg("manifest.toml")
+            .status()
+            .unwrap();
+        assert!(tar_ok.success(), "test fixture tar failed");
+
+        let tools = PodTools {
+            user_bin: "/root/.local/bin",
+            benchmarks_dir: Box::leak(
+                dir.join("bench")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_boxed_str(),
+            ),
+            runner: Box::leak(runner.to_string_lossy().into_owned().into_boxed_str()),
+            convert_script: "/opt/llama.cpp/convert_hf_to_gguf.py",
+            convert_python: "/opt/tf-venv/bin/python",
+        };
+        let cmd = render_prepare_bench(&tools, &sha, &bundle.to_string_lossy());
+        let out = std::process::Command::new(posix_shell())
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .expect("spawn posix shell for PrepareBench");
+        assert!(
+            out.status.success(),
+            "PrepareBench failed: {out:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(dir.join("bench").join("manifest.toml").is_file());
+        assert!(dir.join("bench").join("run-sweep.sh").is_file());
+
+        // A runner that is not the pinned build: refused with the stale exit code, nothing unpacked.
+        let bench_before = std::fs::read(dir.join("bench").join("manifest.toml")).unwrap();
+        std::fs::write(&runner, "#!/bin/sh\necho other\n").unwrap();
+        let out = std::process::Command::new(posix_shell())
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .expect("spawn posix shell for the stale PrepareBench");
+        assert_eq!(
+            out.status.code(),
+            Some(PREPARE_STALE_EXIT),
+            "a stale runner must exit PREPARE_STALE_EXIT"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("bench").join("manifest.toml")).unwrap(),
+            bench_before,
+            "a stale runner must not re-unpack the bundle"
+        );
     }
 }

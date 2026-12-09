@@ -95,7 +95,7 @@ enum Qwen25VlError {
     #[error(transparent)]
     Timing(#[from] MropeProcessorTimingError),
     /// An image or video grid the vision tower cannot take.
-    #[error("image or video grid {grid:?}: {source}")]
+    #[error("image or video grid {grid:?}")]
     Grid {
         /// The grid as `[t, h, w]` patch counts.
         grid: [usize; 3],

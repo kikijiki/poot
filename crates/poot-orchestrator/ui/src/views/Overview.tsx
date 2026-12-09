@@ -1,6 +1,6 @@
 import React from 'react';
 import type {Overview as OverviewData, Pod, RunView, State} from '../api';
-import {bucketRuns, formatAgo, formatClock, formatDuration, formatUsd, isLivePod, podPill, runGpu, runPill, runTitle, setsProgress, shortId} from '../model';
+import {bucketRuns, formatAgo, formatClock, formatDuration, formatUsd, isLivePod, podPill, podRun, runGpu, runPill, runTitle, setsProgress, shortId} from '../model';
 import {Async, Empty, Kpi, Pill, ProgressBar} from '../ui';
 import type {Loadable} from '../ui';
 
@@ -105,7 +105,7 @@ export function PodTable(props: {pods: Pod[]; runs: RunView[]; now: number; onOp
         </thead>
         <tbody>
           {props.pods.map((p) => {
-            const owner = props.runs.find((r) => r.id === p.current_run || r.pod_id === p.id);
+            const owner = podRun(p, props.runs);
             return (
               <tr key={p.id} className={p.status === 'terminated' ? 'dim' : ''}>
                 <td data-label="Pod" className="mono">{p.id}</td>

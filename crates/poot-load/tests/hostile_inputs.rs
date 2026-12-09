@@ -525,15 +525,14 @@ fn an_array_is_refused_exactly_when_it_outruns_the_file() {
         .err()
         .expect("no data section follows");
     assert!(
-        error.to_string().contains("data start past end of file"),
+        poot_runtime_common::error_chain(&error).contains("data start past end of file"),
         "an array that fits: {error}"
     );
     let error = GgufIndex::parse(&StoredBytes::from(last_array(4, 3)))
         .err()
         .expect("one element more than the file holds");
     assert!(
-        error
-            .to_string()
+        poot_runtime_common::error_chain(&error)
             .contains("array length exceeds the bytes remaining"),
         "an array one element too long: {error}"
     );
@@ -675,7 +674,7 @@ fn assert_safetensors_message(result: Result<(), CheckpointLoadError>, needle: &
         matches!(
             &error,
             CheckpointLoadError::Tensor { .. } | CheckpointLoadError::SafeTensorsContainer(_)
-        ) && error.to_string().contains(needle),
+        ) && poot_runtime_common::error_chain(&error).contains(needle),
         "{what}: expected a safetensors refusal naming {needle:?}, got: {error}"
     );
 }

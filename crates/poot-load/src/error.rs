@@ -5,20 +5,20 @@
 #[derive(Debug, thiserror::Error)]
 pub enum CheckpointLoadError {
     /// Reading a checkpoint file or directory failed.
-    #[error("io: {0}")]
+    #[error("io")]
     Io(#[from] std::io::Error),
     /// A checkpoint file could not be mapped (not a regular file, or the mapping failed).
-    #[error("map: {0}")]
+    #[error("map")]
     Map(#[from] poot_quant::MapError),
     /// A mapped checkpoint file was modified in place, or replaced under the descriptor, while it was
     /// being loaded (ADR-0103 amendment): the validated bytes are no longer the file's bytes.
-    #[error("{0}")]
+    #[error(transparent)]
     SourceChanged(#[from] poot_quant::SourceChanged),
     /// A JSON document (`config.json`, a safetensors header, an index) did not parse.
-    #[error("json: {0}")]
+    #[error("json")]
     Json(#[from] serde_json::Error),
     /// A safetensors file or shard index is not the container it claims to be.
-    #[error("safetensors: {0}")]
+    #[error("safetensors")]
     SafeTensorsContainer(#[from] ContainerFault),
     /// One tensor's header entry or stored bytes cannot be read as the file declares them.
     #[error("tensor {tensor:?}: {reason}")]
@@ -29,13 +29,13 @@ pub enum CheckpointLoadError {
         reason: TensorFault,
     },
     /// A GGUF header or tensor directory is malformed.
-    #[error("gguf: {0}")]
+    #[error("gguf")]
     Gguf(#[from] GgufFault),
     /// A LoRA adapter's tensors do not form an adapter poot can apply.
-    #[error("lora adapter: {0}")]
+    #[error("lora adapter")]
     LoraAdapter(#[from] LoraFault),
     /// A `quantization_config` block names a variant or shape poot has no decoder for.
-    #[error("quantization_config: {0}")]
+    #[error("quantization_config")]
     QuantConfig(#[from] QuantConfigFault),
     /// A safetensors header names a dtype this loader has no `DType` for.
     #[error("unrecognized checkpoint dtype {name:?}")]
@@ -146,7 +146,7 @@ pub enum CheckpointLoadError {
     },
     /// The shards given for a split GGUF checkpoint are not the set its metadata declares, or the
     /// directory lacks tensors the metadata counts.
-    #[error("gguf split checkpoint: {0}")]
+    #[error("gguf split checkpoint")]
     GgufSplit(#[from] GgufSplitError),
     /// A planned job's byte range lies outside its checkpoint file (a plan bug: each reader checks its ranges
     /// against the container before planning, so this is the pipeline's own guard).
@@ -160,13 +160,13 @@ pub enum CheckpointLoadError {
         have: usize,
     },
     /// A GGUF quantized tensor's bytes were refused as a packed weight.
-    #[error("gguf packed weight: {0}")]
+    #[error("gguf packed weight")]
     GgufPackedWeight(#[from] poot_quant::PackedWeightError),
     /// A GGUF dense tensor's bytes were refused as a dense weight.
-    #[error("gguf dense weight: {0}")]
+    #[error("gguf dense weight")]
     GgufDenseWeight(#[from] poot_quant::weights::DenseWeightError),
     /// Two GGUF tensors resolved to one weight-store key.
-    #[error("gguf weight store: {0}")]
+    #[error("gguf weight store")]
     GgufDuplicateWeightKey(#[from] poot_quant::weights::DuplicateWeightKey),
     /// A quantized safetensors linear whose tensors do not form the packed weight its scheme
     /// describes (card 545a): a missing or mistyped part, or a shape the format cannot hold.
@@ -189,7 +189,7 @@ pub enum CheckpointLoadError {
     },
     /// A quantized safetensors linear's bytes refused by the packed payload's content checks
     /// (lengths, finiteness, group-index range).
-    #[error("quantized linear {linear}: {source}")]
+    #[error("quantized linear {linear}")]
     QuantizedLinearPayload {
         /// The packed weight's key (`{prefix}.weight`); `source` names the offending role.
         linear: String,
@@ -532,8 +532,8 @@ pub enum LoraFault {
 #[derive(Debug, thiserror::Error)]
 pub enum QuantConfigFault {
     /// The block does not parse.
-    #[error("{0}")]
-    Parse(#[source] serde_json::Error),
+    #[error(transparent)]
+    Parse(serde_json::Error),
     /// A GPTQ variant other than 4-bit symmetric without act-order.
     #[error(
         "unsupported GPTQ variant (bits={bits:?} desc_act={desc_act:?} sym={sym:?}); only 4-bit sym no-act-order"

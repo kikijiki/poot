@@ -27,6 +27,7 @@ ring.workspace = true
 # This crate's own `tests/*.rs` integration binaries build checkpoints with the gated `write_gguf`.
 poot-load = { path = ".", features = ["test-support"] }
 poot-quant = { workspace = true, features = ["test-support"] }
+poot-runtime-common.workspace = true
 poot-test-util.workspace = true
 
 [lints]

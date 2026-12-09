@@ -74,7 +74,7 @@ pub use context::{PtxBinding, PtxContext};
 pub use error::PtxError;
 pub use graph::{PtxGraphExec, PtxSpan, PtxSyncEvent};
 pub use owner::PtxNativeCounters;
-pub use stream::QUEUED_COMMAND_BOUND;
+pub use stream::QUEUED_PLACE_BOUND;
 
 #[cfg(test)]
 mod tests;

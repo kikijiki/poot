@@ -336,10 +336,10 @@ pub(crate) enum Qwen25VlImageProcessorConfigValidationError {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Qwen25VlImageProcessorConfigError {
     /// `preprocessor_config.json` is not JSON of the expected field types.
-    #[error("parse Qwen2.5-VL image processor config: {0}")]
+    #[error("parse Qwen2.5-VL image processor config")]
     Parse(#[source] serde_json::Error),
     /// The parsed overrides describe a configuration that is refused.
-    #[error("validate Qwen2.5-VL image processor config: {0}")]
+    #[error("validate Qwen2.5-VL image processor config")]
     Validate(#[source] Qwen25VlImageProcessorConfigValidationError),
 }
 

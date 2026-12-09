@@ -28,6 +28,7 @@ use crate::lifecycle::{ClientGone, GenerationRequest, peer_closed, submit, submi
 use crate::metrics::{InFlight, Metrics};
 use crate::types::{Completion, EncodeRow, GenerationError, PromptInput, Served};
 use crate::vision::{ImageClient, ImageTurn};
+use poot_runtime_common::error_chain;
 
 /// Count only response-side transport failures. Explicit `Failed`, `Done`, and receiver cancellation are
 /// already counted at their engine terminal boundary; a dead engine/job channel has no producer left.
@@ -41,7 +42,7 @@ pub(crate) fn account_generation_error(metrics: &Metrics, error: &GenerationErro
 /// type its cause decides ([`ApiError::status_and_type`]).
 fn respond_shaping_error(stream: &mut TcpStream, error: &ApiError) -> Result<()> {
     let (status, type_) = error.status_and_type();
-    respond_error(stream, status, error, type_)
+    respond_error(stream, status, error_chain(error), type_)
 }
 
 /// Emit the terminal response after SSE headers when generation did not reach `Done`: an OpenAI-shaped
@@ -62,13 +63,14 @@ pub(crate) fn stream_generation_error(
     }
 
     let status = error.stream_status();
+    let causes = error_chain(error);
     tracing::error!(
         terminal = error.kind(),
         status,
-        error = %error,
+        error = %causes,
         "generation stream failed"
     );
-    let body = error_body(status, error, error.error_type());
+    let body = error_body(status, causes, error.error_type());
     write_sse_data(stream, &body)?;
     Ok(())
 }
@@ -142,7 +144,10 @@ impl Shaped {
 
 /// The prompt as token ids; a prompt the tokenizer refuses is the client's.
 fn tokenize(model: &ModelHandle, prompt: &str) -> Result<Vec<u32>, Refused> {
-    model.text().encode(prompt).map_err(Refused::invalid)
+    model
+        .text()
+        .encode(prompt)
+        .map_err(|error| Refused::invalid_cause(&error))
 }
 
 fn shape_completion(served: &Served, req: &CompletionReq) -> Result<Shaped, ApiError> {
@@ -481,7 +486,7 @@ pub(crate) fn chat_tokens_and_stops(
     let rendered = handle
         .text()
         .render_chat_value(&msgs, req.tools.as_ref())
-        .map_err(Refused::invalid)?;
+        .map_err(|error| Refused::invalid_cause(&error))?;
     let tokens = handle.text().encode_chat(&rendered)?;
     Ok((tokens, rendered.stops))
 }
@@ -756,7 +761,7 @@ fn encoder_row(
     let tokens = model
         .text()
         .encode_for_encoder(first, second)
-        .map_err(Refused::invalid)?;
+        .map_err(|error| Refused::invalid_cause(&error))?;
     if tokens.ids.is_empty() {
         return Err(Refused::invalid("cannot embed empty text"));
     }

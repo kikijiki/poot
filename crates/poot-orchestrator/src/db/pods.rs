@@ -1,3 +1,4 @@
+use super::attempts::{FailureCause, LeaseEnd};
 use super::{Db, Result, now_iso, params};
 
 /// A pod (worker) record. Its lifecycle is independent of any run: provisioned, `idle`,
@@ -20,17 +21,9 @@ pub(crate) struct Pod {
 
 // --- pods: workers with a lifecycle independent of runs. ---
 impl Db {
-    pub(crate) fn set_pod_status(&self, id: &str, status: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE pods SET status=?2, updated_at=?3 WHERE id=?1",
-            params![id, status, now_iso()],
-        )?;
-        Ok(())
-    }
-
-    /// Mark `id`'s record `reaping` before its `DELETE` is sent, so [`Self::claim_pod`] refuses a claim that
-    /// arrives while the delete is at RunPod (or after a delete was attempted). A `terminated` or already
-    /// `reaping` record is left as it is.
+    /// Mark `id`'s record `reaping` before its `DELETE` is sent, so a lease or claim arriving while the delete
+    /// is at RunPod (or after a delete was attempted) cannot take it. A `terminated` or already `reaping`
+    /// record is left as it is.
     pub(crate) fn fence_pod_reaping(&self, id: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE pods
@@ -56,20 +49,15 @@ impl Db {
              WHERE id=?1 AND status != 'terminated'",
             params![id, now_iso()],
         )?;
-        let _ = self.revoke_pod_leases_and_requeue(id, "pod confirmed deleted", at)?;
+        let _ = self.revoke_pod_leases_and_requeue(
+            id,
+            &LeaseEnd {
+                cause: FailureCause::Retired,
+                detail: "pod confirmed deleted",
+            },
+            at,
+        )?;
         Ok(())
-    }
-
-    /// Pod ids whose `pods` record is marked `reaping` (an orphan taken for deletion, or a pod whose create
-    /// resolved after its run ended or its intent closed `absent`).
-    pub(crate) fn reaping_pod_ids(&self) -> Result<std::collections::HashSet<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id FROM pods WHERE status = 'reaping'")?;
-        let ids = stmt
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(ids)
     }
 
     /// Ledger-backed pods marked `reaping` whose `DELETE` has not yet been confirmed, oldest first.
@@ -100,34 +88,15 @@ impl Db {
              WHERE id=?1 AND status != 'terminated'",
             params![id],
         )?;
-        let _ = self.revoke_pod_leases_and_requeue(id, "pod no longer listed at RunPod", now)?;
+        let _ = self.revoke_pod_leases_and_requeue(
+            id,
+            &LeaseEnd {
+                cause: FailureCause::PodLost,
+                detail: "pod no longer listed at RunPod",
+            },
+            now,
+        )?;
         Ok(n > 0)
-    }
-
-    pub(crate) fn set_pod_endpoint(&self, id: &str, host: &str, port: u16) -> Result<()> {
-        self.conn.execute(
-            "UPDATE pods SET ssh_host=?2, ssh_port=?3, updated_at=?4 WHERE id=?1",
-            params![id, host, port as i64, now_iso()],
-        )?;
-        Ok(())
-    }
-
-    /// Mark a pod `busy` and record its holder. The run's own `pod_id` is set separately.
-    pub(crate) fn assign_pod(&self, id: &str, run_id: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE pods SET status='busy', current_run=?2, updated_at=?3 WHERE id=?1",
-            params![id, run_id, now_iso()],
-        )?;
-        Ok(())
-    }
-
-    /// Release a pod after a run: back to `idle`.
-    pub(crate) fn release_pod(&self, id: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE pods SET status='idle', current_run=NULL, updated_at=?2 WHERE id=?1",
-            params![id, now_iso()],
-        )?;
-        Ok(())
     }
 
     /// One pod record by id, whatever its status.

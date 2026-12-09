@@ -15,7 +15,7 @@ const HASH_BUFFER_BYTES: usize = 4096;
 #[derive(Debug, thiserror::Error)]
 pub enum PackedSafetensorsError {
     /// Reading a pinned file failed.
-    #[error("{file}: I/O failed: {error}")]
+    #[error("{file}: I/O failed")]
     Io {
         /// The file's name.
         file: String,

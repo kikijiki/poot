@@ -46,19 +46,90 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// Refuses a build whose [`CHECKOUT_ROOT_VAR`] does not name the checkout being built: the git toplevel, or for
 /// a source export a directory above the package. Cargo reruns this script for another checkout because that value
 /// differs, so a build where it does not follow the checkout could keep another one's identity.
+/// Why the build identity could not be resolved. The build script panics with this text; the crate keeps no
+/// dependency, because it runs in every binary's build.
+#[derive(Debug)]
+enum BuildIdentityError {
+    /// `POOT_CHECKOUT_ROOT` is absent.
+    CheckoutRootUnset,
+    /// A path could not be canonicalized.
+    Resolve {
+        /// The path that failed.
+        path: PathBuf,
+        /// Why it failed.
+        source: std::io::Error,
+    },
+    /// The declared root is not the checkout being built.
+    NotTheCheckout {
+        /// The root the variable named.
+        declared: PathBuf,
+        /// The package cargo builds.
+        manifest_dir: PathBuf,
+    },
+    /// The exported sha is not a sha.
+    ExportedNotSha {
+        /// The exported value.
+        value: String,
+    },
+    /// The exported sha and the checkout disagree.
+    ExportedDisagrees {
+        /// The exported value.
+        value: String,
+        /// The checkout's sha.
+        sha: String,
+    },
+    /// There is no checkout and no exported sha.
+    NoSource,
+}
+
+impl std::fmt::Display for BuildIdentityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let remedy = "run cargo from inside the checkout being built, so that its .cargo/config.toml applies";
+        match self {
+            BuildIdentityError::CheckoutRootUnset => {
+                write!(f, "{CHECKOUT_ROOT_VAR} is not set; {remedy}")
+            }
+            BuildIdentityError::Resolve { path, source } => {
+                write!(f, "cannot resolve {}: {source}", path.display())
+            }
+            BuildIdentityError::NotTheCheckout {
+                declared,
+                manifest_dir,
+            } => write!(
+                f,
+                "{CHECKOUT_ROOT_VAR}={} is not the checkout of {}; {remedy}",
+                declared.display(),
+                manifest_dir.display()
+            ),
+            BuildIdentityError::ExportedNotSha { value } => write!(
+                f,
+                "POOT_BUILD_SHA={value:?} is not 40 lowercase hex digits (optionally followed by -dirty)"
+            ),
+            BuildIdentityError::ExportedDisagrees { value, sha } => write!(
+                f,
+                "POOT_BUILD_SHA={value} disagrees with the checkout ({sha}); unset it, git is the source in a checkout"
+            ),
+            BuildIdentityError::NoSource => {
+                f.write_str("the source is not in a git checkout and POOT_BUILD_SHA is not set")
+            }
+        }
+    }
+}
+
 fn require_checkout_root(
     declared: Option<&Path>,
     manifest_dir: &Path,
     toplevel: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<(), BuildIdentityError> {
     let canonical = |path: &Path| {
         path.canonicalize()
-            .map_err(|error| format!("cannot resolve {}: {error}", path.display()))
+            .map_err(|source| BuildIdentityError::Resolve {
+                path: path.to_path_buf(),
+                source,
+            })
     };
-    let remedy =
-        "run cargo from inside the checkout being built, so that its .cargo/config.toml applies";
     let Some(declared) = declared else {
-        return Err(format!("{CHECKOUT_ROOT_VAR} is not set; {remedy}"));
+        return Err(BuildIdentityError::CheckoutRootUnset);
     };
     let root = canonical(declared)?;
     let own = match toplevel {
@@ -68,11 +139,10 @@ fn require_checkout_root(
     if own {
         Ok(())
     } else {
-        Err(format!(
-            "{CHECKOUT_ROOT_VAR}={} is not the checkout of {}; {remedy}",
-            declared.display(),
-            manifest_dir.display()
-        ))
+        Err(BuildIdentityError::NotTheCheckout {
+            declared: declared.to_path_buf(),
+            manifest_dir: manifest_dir.to_path_buf(),
+        })
     }
 }
 
@@ -147,14 +217,17 @@ fn is_sha(value: &str) -> bool {
 }
 
 /// The sha to embed, from the checkout when there is one and from the exported variable otherwise.
-fn resolve_sha(checkout: Option<Checkout>, exported: Option<&str>) -> Result<String, String> {
+fn resolve_sha(
+    checkout: Option<Checkout>,
+    exported: Option<&str>,
+) -> Result<String, BuildIdentityError> {
     let exported = exported.map(str::trim);
     if let Some(value) = exported
         && !is_sha(value)
     {
-        return Err(format!(
-            "POOT_BUILD_SHA={value:?} is not 40 lowercase hex digits (optionally followed by -dirty)"
-        ));
+        return Err(BuildIdentityError::ExportedNotSha {
+            value: value.to_string(),
+        });
     }
     match (checkout, exported) {
         (Some(Checkout { head, dirty }), exported) => {
@@ -164,16 +237,17 @@ fn resolve_sha(checkout: Option<Checkout>, exported: Option<&str>) -> Result<Str
                 head.clone()
             };
             match exported {
-                Some(value) if value != sha && value != head => Err(format!(
-                    "POOT_BUILD_SHA={value} disagrees with the checkout ({sha}); unset it, git is the source in a checkout"
-                )),
+                Some(value) if value != sha && value != head => {
+                    Err(BuildIdentityError::ExportedDisagrees {
+                        value: value.to_string(),
+                        sha,
+                    })
+                }
                 _ => Ok(sha),
             }
         }
         (None, Some(value)) => Ok(value.to_string()),
-        (None, None) => {
-            Err("the source is not in a git checkout and POOT_BUILD_SHA is not set".to_string())
-        }
+        (None, None) => Err(BuildIdentityError::NoSource),
     }
 }
 

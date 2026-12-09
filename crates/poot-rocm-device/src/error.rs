@@ -11,10 +11,10 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum RocmGpuError {
     /// The ROCm runtime (HSA, queue, buffer or code-object layer) failed.
-    #[error("rocm runtime: {0}")]
+    #[error("rocm runtime")]
     Rocm(#[source] Box<RocmError>),
     /// The GPU reported an ISA name this device cannot classify into an architecture.
-    #[error("rocm device: {0}")]
+    #[error("rocm device")]
     Arch(#[source] Box<ArchError>),
     /// `begin` was called while a recording was already open.
     #[error("rocm device: begin inside an open recording")]

@@ -38,6 +38,14 @@ export function runGpu(run: RunView, pods: Pod[]): string {
   return wanted.length > 1 ? `${shortGpu(wanted[0])} +${wanted.length - 1}` : shortGpu(wanted[0]);
 }
 
+// The run a pod is working on. `pods.current_run` names the job the pool leased to it, so the pod joins the plan
+// whose `job_ids` hold that job; a pod with no current_run (or one naming no listed plan) joins the plan that
+// reports holding it.
+export function podRun(pod: Pod, runs: RunView[]): RunView | null {
+  const job = pod.current_run;
+  return (job ? runs.find((r) => r.job_ids.includes(job)) : undefined) ?? runs.find((r) => r.pod_id === pod.id) ?? null;
+}
+
 // What a person calls the run: "decode-curve · qwen3-4b · RTX 3090", or the command of an exec run.
 export function runTitle(run: RunView, pods: Pod[]): string {
   if (run.kind === 'exec') {

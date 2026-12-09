@@ -7,11 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
-use crate::ssh::SSH_UNREACHABLE;
-
-use super::{POD_RESULTS, PodFiles, PodSet, canonical_dir, recorded_gpu};
+use super::{PodSet, canonical_dir, recorded_gpu};
 
 /// The suffix of the directory a set's in-progress rows are mirrored into.
 pub(crate) const PARTIAL_SUFFIX: &str = ".partial";
@@ -38,6 +36,19 @@ pub(crate) fn mirror_command(root: &str, dirs: &[String]) -> String {
          cat \"$f\"/env.json 2>/dev/null; printf '\\n{END}\\n'; done",
         dirs.join(" ")
     )
+}
+
+/// [`mirror_command`]'s output for sets `(dir, rows, env)` (what a pod prints; the simulated pod builds it here).
+pub(crate) fn render_frames(sets: &[(String, Vec<String>, Option<String>)]) -> String {
+    let mut out = String::new();
+    for (dir, rows, env) in sets {
+        out.push_str(&format!("\n{BEGIN}{dir}\n{}\n{ENV}\n", rows.join("\n")));
+        if let Some(env) = env {
+            out.push_str(env);
+        }
+        out.push_str(&format!("\n{END}\n"));
+    }
+    out
 }
 
 /// Parse [`mirror_command`]'s output. A row is kept only if it is a whole JSON line, so a cell the pod is writing
@@ -96,9 +107,10 @@ pub(crate) fn clear_partial(results: &Path, pod_dir: &str, gpu: Option<&str>) ->
 }
 
 /// Mirror the rows so far of every one of `dirs` that is not complete locally into its `.partial` directory,
-/// replacing the earlier copy, and drop the mirror of a set that is complete here. Returns the sets mirrored.
+/// replacing the earlier copy, and drop the mirror of a set that is complete here. `read_frames` asks the pod for
+/// the frames of the sets still open ([`mirror_command`]'s output). Returns the sets mirrored.
 pub(crate) fn mirror_partials(
-    pod: &dyn PodFiles,
+    read_frames: impl FnOnce(&[String]) -> Result<String>,
     results: &Path,
     dirs: &[String],
 ) -> Result<Vec<String>> {
@@ -122,15 +134,9 @@ pub(crate) fn mirror_partials(
     if open.is_empty() {
         return Ok(Vec::new());
     }
-    let listing = pod
-        .ssh(&mirror_command(POD_RESULTS, &open))
-        .context("read the rows so far on the pod")?;
-    // ssh exits 255 when it cannot connect, and then says nothing: that is a lost connection, not "no rows yet".
-    if listing.code == SSH_UNREACHABLE {
-        bail!("the pod is unreachable over ssh");
-    }
+    let frames = read_frames(&open).context("read the rows so far on the pod")?;
     let mut mirrored = Vec::new();
-    for set in parse_frames(&listing.stdout) {
+    for set in parse_frames(&frames) {
         if !open.contains(&set.dir) || set.rows.is_empty() {
             continue;
         }
@@ -148,44 +154,6 @@ pub(crate) fn mirror_partials(
         mirrored.push(set.dir);
     }
     Ok(mirrored)
-}
-
-/// The mirror's state across a sweep's ticks: it logs once when it pauses and once when it resumes, instead of on
-/// every tick of an outage.
-#[derive(Default)]
-pub(crate) struct Mirroring {
-    paused: bool,
-}
-
-impl Mirroring {
-    /// One tick, run after the sweep loop's own poll, whose result is `polled`: a pod that did not answer it (ssh
-    /// exit 255) is not asked again (each ask costs ssh's connect timeout, which would delay noticing the pod is
-    /// lost). Whether the pod answered is read from `polled` here and nowhere else. Returns the line to log, if the
-    /// mirror just paused or resumed.
-    pub(crate) fn tick(
-        &mut self,
-        pod: &dyn PodFiles,
-        results: &Path,
-        dirs: &[String],
-        polled: &crate::ssh::Run,
-    ) -> Option<String> {
-        let outcome = if polled.code != SSH_UNREACHABLE {
-            mirror_partials(pod, results, dirs).map(|_| ())
-        } else {
-            Err(anyhow::anyhow!("the last poll did not reach the pod"))
-        };
-        match (outcome, self.paused) {
-            (Ok(()), true) => {
-                self.paused = false;
-                Some("  live results resumed".to_string())
-            }
-            (Err(e), false) => {
-                self.paused = true;
-                Some(format!("  live results paused: {e:#}"))
-            }
-            _ => None,
-        }
-    }
 }
 
 /// Remove the `.partial` directories under `results` that mirror none of `active_pod_dirs` (the sets of the runs

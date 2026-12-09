@@ -3,7 +3,6 @@
 # commit-before-act lease + detached sweep reattach/recovery, host-identity check, and clean teardown.
 id = "k-restart-mid-plan"
 description = "Orchestrator crash & restart at every action boundary preserves invariants 1-8 across 8 seeds"
-mode = "action_loop"
 seed = 0
 balance_usd = 25.0
 billing_mode = "PREPAID"
@@ -12,7 +11,6 @@ max_burn_usd_per_hour = 2.0
 spend_rate_limit = 80.0
 max_pod_age_min = 120
 provision_timeout_s = 600
-poll_interval_s = 15
 
 [[foreign_pods]]
 id = "foreign-pod-k"

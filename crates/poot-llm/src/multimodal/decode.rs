@@ -13,7 +13,7 @@ const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
 #[derive(Debug, thiserror::Error)]
 pub enum ImageDecodeError {
     /// The bytes are not a decodable PNG or JPEG.
-    #[error("decode image: {0}")]
+    #[error("decode image")]
     Image(#[from] image::ImageError),
     /// The header's dimensions exceed the pixel cap; refused before any pixel is decoded.
     #[error("image {width}x{height} ({pixels} pixels) exceeds the {MAX_IMAGE_PIXELS}-pixel cap")]

@@ -727,18 +727,8 @@ fn bind_kernarg_refuses_more_buffers_than_the_segment_holds() {
 
 #[test]
 fn native_buffer_contract_roundtrip_rocm() {
-    let ctx = match RocmContext::new() {
-        Ok(ctx) => ctx,
-        Err(error @ (RocmError::LibraryNotFound(_) | RocmError::NoGpuAgent)) => {
-            poot_runtime_common::device_skip::open_or_skip::<(), _>(
-                poot_runtime_common::DeviceBackend::Rocm,
-                Err(error),
-            );
-            return;
-        }
-        Err(error) => {
-            panic!("native_buffer_contract_roundtrip_rocm failed to open HSA: {error}")
-        }
+    let Some(ctx) = open_context_or_skip("native_buffer_contract_roundtrip_rocm") else {
+        return;
     };
 
     let f32_buffer = ctx
@@ -890,29 +880,21 @@ fn a_transfer_into_a_pool_is_a_host_write_exactly_when_the_pool_is_host_memory()
 /// GPU agent) per FR-004 / FR-005.
 #[test]
 fn agent_enumeration_works() {
-    match RocmContext::new() {
-        Ok(ctx) => {
-            assert!(
-                ctx.gpu_agent.handle != 0,
-                "context picked a GPU agent with a zero handle"
-            );
-            assert!(
-                !ctx.isa_name.is_empty(),
-                "ISA name was empty; env var HSA_OVERRIDE_GFX_VERSION unset?"
-            );
-            tracing::info!(
-                "poot-rocm-runtime: agent_enumeration_works OK on ISA={}",
-                ctx.isa_name
-            );
-        }
-        Err(error @ (RocmError::LibraryNotFound(_) | RocmError::NoGpuAgent)) => {
-            poot_runtime_common::device_skip::open_or_skip::<(), _>(
-                poot_runtime_common::DeviceBackend::Rocm,
-                Err(error),
-            );
-        }
-        Err(e) => panic!("agent_enumeration_works failed: {e}"),
-    }
+    let Some(ctx) = open_context_or_skip("agent_enumeration_works") else {
+        return;
+    };
+    assert!(
+        ctx.gpu_agent.handle != 0,
+        "context picked a GPU agent with a zero handle"
+    );
+    assert!(
+        !ctx.isa_name.is_empty(),
+        "ISA name was empty; env var HSA_OVERRIDE_GFX_VERSION unset?"
+    );
+    tracing::info!(
+        "poot-rocm-runtime: agent_enumeration_works OK on ISA={}",
+        ctx.isa_name
+    );
 }
 
 /// Card 030: `vram_budget_bytes` returns a plausible value on real gfx1151: within a device-scale range
@@ -920,16 +902,8 @@ fn agent_enumeration_works() {
 /// config). Skips cleanly if ROCm is not installed.
 #[test]
 fn vram_budget_bytes_reports_a_plausible_value() {
-    let ctx = match RocmContext::new() {
-        Ok(ctx) => ctx,
-        Err(error @ (RocmError::LibraryNotFound(_) | RocmError::NoGpuAgent)) => {
-            poot_runtime_common::device_skip::open_or_skip::<(), _>(
-                poot_runtime_common::DeviceBackend::Rocm,
-                Err(error),
-            );
-            return;
-        }
-        Err(e) => panic!("vram_budget_bytes_reports_a_plausible_value failed: {e}"),
+    let Some(ctx) = open_context_or_skip("vram_budget_bytes_reports_a_plausible_value") else {
+        return;
     };
 
     let budget = ctx
@@ -975,18 +949,16 @@ fn a_unified_memory_device_leaves_the_host_its_floor() {
 }
 
 /// Open a context for a device test, or `None` (a logged skip) when ROCm or a GPU is absent.
+/// Open a context for a device test, or `None` (a logged skip) when ROCm or a GPU is absent. The open
+/// installs the test log ([`poot_runtime_common::device_skip::open_or_skip`]), so a fault under the row
+/// leaves its report in the lane log.
 fn open_context_or_skip(test: &str) -> Option<RocmContext> {
-    match RocmContext::new() {
-        Ok(ctx) => Some(ctx),
-        Err(error @ (RocmError::LibraryNotFound(_) | RocmError::NoGpuAgent)) => {
-            poot_runtime_common::device_skip::open_or_skip::<(), _>(
-                poot_runtime_common::DeviceBackend::Rocm,
-                Err(error),
-            );
-            None
-        }
+    let opened = match RocmContext::new() {
+        Ok(ctx) => Ok(ctx),
+        Err(error @ (RocmError::LibraryNotFound(_) | RocmError::NoGpuAgent)) => Err(error),
         Err(e) => panic!("{test} failed: {e}"),
-    }
+    };
+    poot_runtime_common::device_skip::open_or_skip(poot_runtime_common::DeviceBackend::Rocm, opened)
 }
 
 /// [`open_context_or_skip`] with a 1-second [`RocmContextOptions::wait_timeout`] (Card 548:
@@ -1001,20 +973,15 @@ fn open_context_with_wait_bound_or_skip(
     test: &str,
     wait_timeout: std::time::Duration,
 ) -> Option<RocmContext> {
-    match RocmContext::new_with_options(RocmContextOptions {
+    let opened = match RocmContext::new_with_options(RocmContextOptions {
         wait_timeout,
         ..RocmContextOptions::default()
     }) {
-        Ok(ctx) => Some(ctx),
-        Err(error @ (RocmError::LibraryNotFound(_) | RocmError::NoGpuAgent)) => {
-            poot_runtime_common::device_skip::open_or_skip::<(), _>(
-                poot_runtime_common::DeviceBackend::Rocm,
-                Err(error),
-            );
-            None
-        }
+        Ok(ctx) => Ok(ctx),
+        Err(error @ (RocmError::LibraryNotFound(_) | RocmError::NoGpuAgent)) => Err(error),
         Err(e) => panic!("{test} failed: {e}"),
-    }
+    };
+    poot_runtime_common::device_skip::open_or_skip(poot_runtime_common::DeviceBackend::Rocm, opened)
 }
 
 fn create_signal(ctx: &RocmContext, initial: i64) -> bindings::hsa_signal_t {
@@ -1777,16 +1744,8 @@ fn a_small_write_pins_a_small_ring_slot() {
 /// back to `1_000_000_000` makes this assert fail (elapsed ~1.05s, not the 50ms drop).
 #[test]
 fn wait_completion_bounded_wakes_when_signal_drops() {
-    let ctx = match RocmContext::new() {
-        Ok(ctx) => ctx,
-        Err(error @ (RocmError::LibraryNotFound(_) | RocmError::NoGpuAgent)) => {
-            poot_runtime_common::device_skip::open_or_skip::<(), _>(
-                poot_runtime_common::DeviceBackend::Rocm,
-                Err(error),
-            );
-            return;
-        }
-        Err(e) => panic!("wait_completion_bounded_wakes_when_signal_drops failed: {e}"),
+    let Some(ctx) = open_context_or_skip("wait_completion_bounded_wakes_when_signal_drops") else {
+        return;
     };
 
     let mut completion: bindings::hsa_signal_t = bindings::hsa_signal_t { handle: 0 };
@@ -1959,18 +1918,9 @@ fn completion_wait_policy_stops_at_a_reported_device_fault() {
 /// (round 8 addendum).
 #[test]
 fn enqueue_block_chunk_size_vs_granitemoe_step_aql_count() {
-    let ctx = match RocmContext::new() {
-        Ok(ctx) => ctx,
-        Err(error @ (RocmError::LibraryNotFound(_) | RocmError::NoGpuAgent)) => {
-            poot_runtime_common::device_skip::open_or_skip::<(), _>(
-                poot_runtime_common::DeviceBackend::Rocm,
-                Err(error),
-            );
-            return;
-        }
-        Err(e) => {
-            panic!("enqueue_block_chunk_size_vs_granitemoe_step_aql_count failed: {e}")
-        }
+    let Some(ctx) = open_context_or_skip("enqueue_block_chunk_size_vs_granitemoe_step_aql_count")
+    else {
+        return;
     };
 
     // SAFETY: same cast `enqueue_block` uses to read `q.size`, per the HSA spec v1.2 layout
@@ -2152,16 +2102,8 @@ fn ring_writer_completion_signal_rides_only_the_final_packet() {
 /// not share). Skips cleanly if ROCm is not installed.
 #[test]
 fn device_caps_matches_a_direct_hsa_query() {
-    let ctx = match RocmContext::new() {
-        Ok(ctx) => ctx,
-        Err(error @ (RocmError::LibraryNotFound(_) | RocmError::NoGpuAgent)) => {
-            poot_runtime_common::device_skip::open_or_skip::<(), _>(
-                poot_runtime_common::DeviceBackend::Rocm,
-                Err(error),
-            );
-            return;
-        }
-        Err(e) => panic!("device_caps_matches_a_direct_hsa_query failed: {e}"),
+    let Some(ctx) = open_context_or_skip("device_caps_matches_a_direct_hsa_query") else {
+        return;
     };
     let caps = ctx.device_caps();
 
@@ -3256,6 +3198,73 @@ fn queue_loss(refused: Result<(), RocmError>) -> Box<InFlightReport> {
         DeviceFault::QueueError(crate::HsaStatus { code: QUEUE_FAULT })
     );
     in_flight
+}
+
+/// An event capture for the rows that hold a log line. The visitor formats every field as
+/// `name=value` through `Debug` (a `%` field's wrapper prints its `Display`), so the assertion reads the
+/// same text a lane log would.
+#[derive(Clone, Default)]
+struct EventCapture(Arc<Mutex<Vec<String>>>);
+
+struct EventFields<'a>(&'a mut String);
+
+impl tracing::field::Visit for EventFields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write;
+        let _ = write!(self.0, "{}={value:?} ", field.name());
+    }
+}
+
+impl tracing::Subscriber for EventCapture {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = String::new();
+        event.record(&mut EventFields(&mut fields));
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("{} {fields}", event.metadata().level()));
+    }
+}
+
+/// POOT-1659: the report of a lost device is logged where it is built, not where the error is returned,
+/// so a caller that discards the error still leaves the loss in the lane log. This row drops the error,
+/// as the context's own `Drop` does, and reads the captured line. Mutation: delete the `tracing::error!`
+/// in `RocmContext::device_lost`; nothing is captured.
+#[test]
+fn a_lost_device_is_logged_with_its_report_even_when_the_error_is_dropped() {
+    let session = fake_hsa::FakeSession::start(fake_hsa::CopyPlan::Deferred { polls: 0 }, []);
+    let ctx = session.context(MemoryDomain::Local);
+    let capture = EventCapture::default();
+    let captured = Arc::clone(&capture.0);
+    tracing::subscriber::with_default(capture, || {
+        report_queue_error(&ctx.timeouts.device_poison());
+        // The error is dropped, as a `Drop` that cannot report it does.
+        drop(ctx.refusal("a call that dropped its error"));
+    });
+    let lines = captured.lock().unwrap();
+    assert!(
+        lines.iter().any(|line| line.starts_with("ERROR")
+            && line.contains("the GPU device was lost")
+            && line.contains("queue error")
+            && line.contains("0 dispatches not proven complete")),
+        "the loss was not logged: {lines:?}"
+    );
 }
 
 /// POOT-1659: a fault arrives on an HSA thread and can land with no batch pending (after a wait

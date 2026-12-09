@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 
 /// An SSH connection to a pod: public host, the mapped 22/tcp port, the private key path, and the
 /// run's known-hosts file.
@@ -18,13 +18,9 @@ pub(crate) struct Endpoint {
     pub known_hosts: PathBuf,
 }
 
-/// What `exec` needs from the machine it drives: [`Endpoint`] in production, a local shell in tests.
-/// Every remote command carries a deadline.
+/// What a bounded remote command needs: [`Endpoint`] in production, a canned machine in tests. Every
+/// command carries a deadline.
 pub(crate) trait Remote {
-    /// Block until the machine accepts ssh, or `timeout` elapses.
-    fn wait_ssh(&self, timeout: Duration) -> Result<()>;
-    /// Copy `local` to `remote`.
-    fn scp_up(&self, local: &str, remote: &str) -> Result<()>;
     /// Run `cmd`, killing it at `deadline`. A non-zero exit is a [`Run`], not an error.
     fn ssh_until(&self, cmd: &str, deadline: Instant) -> Result<Run, DeadlineError>;
 }
@@ -86,22 +82,6 @@ pub(crate) fn kill_process_group(pgid: i32, sig: i32) {
     unsafe {
         libc::killpg(pgid, sig);
     }
-}
-
-/// Spawn `cmd` with piped output and wait with **no deadline** (the plain-wrapper
-/// path used by [`Endpoint::ssh`] / [`Endpoint::scp_up`]).
-///
-/// R4/N1: long exec payloads (the `workflow` modules' main suite, setup, HF download, GGUF
-/// conversion) must not be killed by a budget they never opted into. Deadlines belong
-/// only on [`output_until`] / the `*_until` variants.
-pub(crate) fn output_plain(cmd: &mut Command) -> Result<std::process::Output, DeadlineError> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let out = cmd
-        .output()
-        .map_err(|e| DeadlineError::Spawn(e.to_string()))?;
-    Ok(out)
 }
 
 /// Spawn `cmd` in its own process group with piped output, reap it, and **kill the
@@ -239,41 +219,6 @@ impl Endpoint {
         v
     }
 
-    /// Run `cmd` to completion, capturing output. No deadline: long exec payloads
-    /// must not be killed by a budget they never opted into (R4/N1).
-    /// [`Remote::ssh_until`] is the deadline variant.
-    pub(crate) fn ssh(&self, cmd: &str) -> Result<Run> {
-        let mut c = self.ssh_command(cmd);
-        let out = output_plain(&mut c).map_err(|e| anyhow!("{e}"))?;
-        Ok(run_from_output(out))
-    }
-
-    /// Shared ssh argv builder so plain and `_until` options cannot drift.
-    fn ssh_command(&self, cmd: &str) -> Command {
-        let mut c = Command::new("ssh");
-        for o in self.base_opts() {
-            c.arg(o);
-        }
-        c.arg("-p")
-            .arg(self.port.to_string())
-            .arg(format!("root@{}", self.host))
-            .arg(cmd);
-        c
-    }
-
-    /// Run `cmd`; error if it exits non-zero (with stderr in the message).
-    pub(crate) fn ssh_checked(&self, cmd: &str) -> Result<String> {
-        let r = self.ssh(cmd)?;
-        if !r.ok() {
-            return Err(anyhow!(
-                "remote command failed (rc={}): {cmd}\n{}",
-                r.code,
-                r.stderr.trim()
-            ));
-        }
-        Ok(r.stdout)
-    }
-
     /// Shared scp-up argv builder so plain and `_until` options cannot drift.
     fn scp_up_command(&self, local: &str, remote: &str) -> Command {
         let mut c = Command::new("scp");
@@ -285,6 +230,19 @@ impl Endpoint {
             .arg(self.port.to_string())
             .arg(local)
             .arg(format!("root@{}:{remote}", self.host));
+        c
+    }
+
+    /// Shared ssh argv builder so every deadline variant builds the same command line.
+    fn ssh_command(&self, cmd: &str) -> Command {
+        let mut c = Command::new("ssh");
+        for o in self.base_opts() {
+            c.arg(o);
+        }
+        c.arg("-p")
+            .arg(self.port.to_string())
+            .arg(format!("root@{}", self.host))
+            .arg(cmd);
         c
     }
 
@@ -369,18 +327,6 @@ impl Endpoint {
         let out = output_until(&mut c, deadline)?;
         Ok(run_from_output(out))
     }
-
-    pub(crate) fn scp_down(&self, remote: &str, local: &str) -> Result<()> {
-        let mut c = self.scp_down_command(remote, local);
-        let st = c.status().map_err(|e| anyhow!("spawn scp: {e}"))?;
-        if !st.success() {
-            return Err(anyhow!(
-                "scp down {remote} -> {local} failed (rc={:?})",
-                st.code()
-            ));
-        }
-        Ok(())
-    }
 }
 
 impl Remote for Endpoint {
@@ -399,48 +345,6 @@ impl Remote for Endpoint {
         let mut c = self.ssh_command(cmd);
         let out = output_until(&mut c, deadline)?;
         Ok(run_from_output(out))
-    }
-
-    /// Upload `local` to `remote`. No deadline on the plain path (R4/N1).
-    /// `-r` lets directories copy whole and is a no-op for regular files.
-    fn scp_up(&self, local: &str, remote: &str) -> Result<()> {
-        let mut c = self.scp_up_command(local, remote);
-        let st = output_plain(&mut c).map_err(|e| anyhow!("{e}"))?;
-        if !st.status.success() {
-            return Err(anyhow!(
-                "scp up {local} -> {remote} failed (rc={:?})",
-                st.status.code()
-            ));
-        }
-        Ok(())
-    }
-
-    /// Poll until an `echo` over SSH succeeds (PUBLIC_KEY injection lags the endpoint by tens of seconds),
-    /// or `timeout` elapses.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "production OpenSSH wait_ssh polls with Instant and sleep"
-    )]
-    fn wait_ssh(&self, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if let Ok(r) = self.ssh_until("echo ok", deadline)
-                && r.ok()
-                && r.stdout.contains("ok")
-            {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_secs(8));
-        }
-        Err(anyhow!(
-            "SSH never came up at {}:{} within {:?} (PUBLIC_KEY injection failed?)",
-            self.host,
-            self.port,
-            timeout
-        ))
     }
 }
 
@@ -507,31 +411,6 @@ mod tests {
     }
 
     use super::*;
-
-    /// R4/N1: the production plain helper (`output_plain`, used by `Endpoint::ssh` /
-    /// `scp_up` with no deadline argument) waits for a child that outlives the
-    /// smallest budget any deadline path in this file uses (50ms in the tests below).
-    /// If a deadline were reintroduced into `output_plain` (e.g. by routing it through
-    /// `output_until` with a short budget), this child would be killed early.
-    #[test]
-    fn n1_plain_local_child_outlives_short_budget_without_being_killed() {
-        let shortest_budget_in_file = Duration::from_millis(50);
-        let mut cmd = Command::new("sleep");
-        cmd.arg("0.25");
-        let started = Instant::now();
-        let out = output_plain(&mut cmd).expect("plain path has no deadline");
-        let elapsed = started.elapsed();
-        assert!(
-            out.status.success(),
-            "plain child completed: {:?}",
-            out.status
-        );
-        assert!(
-            elapsed >= Duration::from_millis(200),
-            "N1: output_plain (production plain path) must wait for the full child \
-             (>{shortest_budget_in_file:?}), not kill early; elapsed={elapsed:?}"
-        );
-    }
 
     /// R4/N1: the explicit deadline variant still kills at a short budget.
     #[test]

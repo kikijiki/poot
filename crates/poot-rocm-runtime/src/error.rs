@@ -9,7 +9,7 @@ use poot_target::BufferStorage;
 pub enum RocmError {
     /// `libhsa-runtime64.so.1` (or one of its direct dependencies) is not on the loader path; the cause
     /// carries the OS loader's message. Reported at runtime, not build time (FR-004).
-    #[error("libhsa-runtime64.so.1 not found: {0}")]
+    #[error("libhsa-runtime64.so.1 not found")]
     LibraryNotFound(#[source] poot_runtime_common::DlError),
     /// A required HSA symbol was missing from the loaded library.
     #[error("hsa symbol missing: {symbol}")]
@@ -49,7 +49,7 @@ pub enum RocmError {
     /// argument schema (card 608, SC-002): a typed release-build error before
     /// any submission, checked against the schema `load_hsaco`/`lookup_kernel` carried from the
     /// `CompiledKernel`.
-    #[error("kernel argument schema violation: {0}")]
+    #[error("kernel argument schema violation")]
     KernelArgs(#[from] poot_codegen::KernelArgError),
     /// A GPU queue wait (`synchronize` / upload back-pressure) spun past the wall-clock guard without
     /// the dispatch completing. Fails with a clean error instead of an infinite 99%-CPU busy-spin. The
@@ -107,7 +107,7 @@ pub enum RocmError {
         violation: DispatchGeometryViolation,
     },
     /// The queue returned by HSA does not satisfy the requested type/features/size contract.
-    #[error("HSA queue contract violation: {0}")]
+    #[error("HSA queue contract violation")]
     QueueContract(#[source] QueueViolation),
     /// The process was launched with `HSA_ALLOCATE_QUEUE_DEV_MEM` set, which may put the packet ring in
     /// device memory; the runtime publishes into a system-memory ring only.
@@ -124,7 +124,7 @@ pub enum RocmError {
         element_bytes: usize,
     },
     /// A buffer refused a typed view (POOT-1450, [`poot_target::BufferStorage::view_elems`]).
-    #[error("view refused: {0}")]
+    #[error("view refused")]
     View(#[from] poot_target::ViewError),
     /// A typed transfer was requested against a differently represented allocation (card 527: checked
     /// against the buffer's full storage contract - element kind, logical dtype and layout - not just

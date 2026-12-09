@@ -160,7 +160,7 @@ fn read_file(path: &Path) -> io::Result<(FileStamp, blake3::Hash)> {
 pub(crate) enum OriginChanged {
     /// The files the process compiled with cannot be named, as when one was replaced after it was loaded or the
     /// compiler it has loaded is no longer the file at the compiler's path.
-    #[error("the files the process compiled with cannot be named: {0}")]
+    #[error("the files the process compiled with cannot be named")]
     Unnamed(#[source] L0Error),
     /// The process compiled with other files than were read.
     #[error("the process compiled with {now:?}, and the key was made from {read:?}")]

@@ -91,7 +91,9 @@ impl Scalar {
         match self {
             Scalar::Usize(v) => Ok(v as usize),
             Scalar::U32(v) => Ok(v as usize),
-            _ => Err(Fault::IllTyped("an index must be an unsigned integer")),
+            _ => Err(Fault::IllTyped {
+                invariant: "an index must be an unsigned integer",
+            }),
         }
     }
 }
@@ -108,8 +110,12 @@ impl Value {
     fn scalar(self) -> Result<Scalar, Fault> {
         match self {
             Value::Scalar(s) => Ok(s),
-            Value::Vector(_) => Err(Fault::IllTyped("expected a scalar, found a vector")),
-            Value::Fragment(_) => Err(Fault::IllTyped("expected a scalar, found a fragment")),
+            Value::Vector(_) => Err(Fault::IllTyped {
+                invariant: "expected a scalar, found a vector",
+            }),
+            Value::Fragment(_) => Err(Fault::IllTyped {
+                invariant: "expected a scalar, found a fragment",
+            }),
         }
     }
 
@@ -121,7 +127,9 @@ impl Value {
                 .map(f)
                 .collect::<Result<_, _>>()
                 .map(Value::Vector),
-            Value::Fragment(_) => Err(Fault::IllTyped("a lanewise op takes no fragment")),
+            Value::Fragment(_) => Err(Fault::IllTyped {
+                invariant: "a lanewise op takes no fragment",
+            }),
         }
     }
 
@@ -138,7 +146,9 @@ impl Value {
                 .map(|(a, b)| f(a, b))
                 .collect::<Result<_, _>>()
                 .map(Value::Vector),
-            _ => Err(Fault::IllTyped("operand shapes differ")),
+            _ => Err(Fault::IllTyped {
+                invariant: "operand shapes differ",
+            }),
         }
     }
 }
@@ -215,9 +225,12 @@ pub enum Fault {
         /// The requested type.
         to: Ty,
     },
-    #[error("{0}: the reference interpreter does not model it")]
+    #[error("{statement}: the reference interpreter does not model it")]
     /// An operation the interpreter does not model, by name.
-    Unsupported(&'static str),
+    Unsupported {
+        /// The statement the interpreter does not model.
+        statement: &'static str,
+    },
     /// A soundness backstop, not a live path: [`Body::verify`]'s static divergence analysis (card 618, a
     /// must-reach post-dominator check, hardened by its review) rejects every body that could produce
     /// this before [`run`] ever executes a lane, so this only fires if that analysis is ever wrong. Kept
@@ -231,9 +244,12 @@ pub enum Fault {
     /// The lanes executed more basic blocks than the step limit allows.
     #[error("more than {STEP_LIMIT} basic blocks executed: the body does not terminate")]
     StepLimit,
-    #[error("ill-typed operation that the verifier accepts: {0}")]
+    #[error("ill-typed operation that the verifier accepts: {invariant}")]
     /// An operation whose operand types the verifier accepted but the interpreter cannot evaluate.
-    IllTyped(&'static str),
+    IllTyped {
+        /// The invariant the body broke.
+        invariant: &'static str,
+    },
     #[error("narrowing {value:?} to {to:?} would round it: it is not a value of {to:?}")]
     /// An [`Rvalue::Narrow`] of an f32 that is not a value of the narrow type.
     InexactNarrow {
@@ -247,8 +263,13 @@ pub enum Fault {
     /// whose lanes can split, so those fire only if that analysis is unsound; a shuffle partner outside the
     /// workgroup, a workgroup too small for a collective and lanes naming different fragment tiles are found
     /// here alone.
-    #[error("lanes of one subgroup run did not take part in one collective op together: {0}")]
-    DivergentCollective(&'static str),
+    #[error(
+        "lanes of one subgroup run did not take part in one collective op together: {invariant}"
+    )]
+    DivergentCollective {
+        /// The invariant the lanes broke.
+        invariant: &'static str,
+    },
     #[error("kernel trap: a failed Assert or a reached Unreachable terminator ran (code {0})")]
     /// A lane reached a [`Terminator::Trap`] with this code.
     Trap(u32),
@@ -417,7 +438,7 @@ fn divergent(id: usize, lane: &Lane, why: &'static str) -> (u32, Site, Fault) {
     (
         id as u32,
         statement_site(lane),
-        Fault::DivergentCollective(why),
+        Fault::DivergentCollective { invariant: why },
     )
 }
 
@@ -707,9 +728,9 @@ impl Workgroup<'_> {
         let index_of = |local: Local| -> Result<usize, Fault> {
             match &lane.locals[local.index as usize] {
                 Some(Value::Scalar(s)) => s.index(),
-                Some(Value::Vector(_) | Value::Fragment(_)) => {
-                    Err(Fault::IllTyped("an index must be a scalar"))
-                }
+                Some(Value::Vector(_) | Value::Fragment(_)) => Err(Fault::IllTyped {
+                    invariant: "an index must be a scalar",
+                }),
                 None => Err(Fault::Uninitialized {
                     what: "index local",
                     index: local.index as usize,
@@ -726,7 +747,9 @@ impl Workgroup<'_> {
                 param: place.local.index as usize - 1,
                 index: index_of(*i)?,
             }),
-            _ => Err(Fault::IllTyped("a place is [], [Index] or [Deref, Index]")),
+            _ => Err(Fault::IllTyped {
+                invariant: "a place is [], [Index] or [Deref, Index]",
+            }),
         }
     }
 
@@ -737,9 +760,9 @@ impl Workgroup<'_> {
                 index: local,
             }),
             Cell::Private { local, index } => {
-                let array = lane.arrays[local]
-                    .as_ref()
-                    .ok_or(Fault::IllTyped("indexing a local that is not an array"))?;
+                let array = lane.arrays[local].as_ref().ok_or(Fault::IllTyped {
+                    invariant: "indexing a local that is not an array",
+                })?;
                 element(array, "private array", index).map(Value::Scalar)
             }
             Cell::Buffer { param, index } => {
@@ -764,9 +787,9 @@ impl Workgroup<'_> {
                 Ok(())
             }
             Cell::Private { local, index } => {
-                let array = lane.arrays[local]
-                    .as_mut()
-                    .ok_or(Fault::IllTyped("indexing a local that is not an array"))?;
+                let array = lane.arrays[local].as_mut().ok_or(Fault::IllTyped {
+                    invariant: "indexing a local that is not an array",
+                })?;
                 put(array, "private array", index, value.scalar()?)
             }
             Cell::Buffer { param, index } => {
@@ -828,10 +851,14 @@ impl Workgroup<'_> {
             }
             Statement::VectorStore { place, value } => {
                 let Value::Vector(lanes) = self.operand(lane, value)? else {
-                    return Err(Fault::IllTyped("a vector store needs a vector"));
+                    return Err(Fault::IllTyped {
+                        invariant: "a vector store needs a vector",
+                    });
                 };
                 let Cell::Buffer { param, index } = self.cell(lane, place)? else {
-                    return Err(Fault::IllTyped("a vector store targets a buffer"));
+                    return Err(Fault::IllTyped {
+                        invariant: "a vector store targets a buffer",
+                    });
                 };
                 let data = &mut self.buffers[param].data;
                 let range = vector_range(index, lanes.len(), data.len())?;
@@ -852,10 +879,18 @@ impl Workgroup<'_> {
             } => self.wmma_store(lane, tile, *stride, *src),
             Statement::WmmaZero { dst, .. } => self.wmma_zero(lane, *dst),
             // These expose a fragment's layout, which is per target.
-            Statement::WmmaLoadLds { .. } => Err(Fault::Unsupported("WmmaLoadLds")),
-            Statement::WmmaStoreLds { .. } => Err(Fault::Unsupported("WmmaStoreLds")),
-            Statement::WmmaElemRead { .. } => Err(Fault::Unsupported("WmmaElemRead")),
-            Statement::WmmaElemWrite { .. } => Err(Fault::Unsupported("WmmaElemWrite")),
+            Statement::WmmaLoadLds { .. } => Err(Fault::Unsupported {
+                statement: "WmmaLoadLds",
+            }),
+            Statement::WmmaStoreLds { .. } => Err(Fault::Unsupported {
+                statement: "WmmaStoreLds",
+            }),
+            Statement::WmmaElemRead { .. } => Err(Fault::Unsupported {
+                statement: "WmmaElemRead",
+            }),
+            Statement::WmmaElemWrite { .. } => Err(Fault::Unsupported {
+                statement: "WmmaElemWrite",
+            }),
         }
     }
 
@@ -867,7 +902,9 @@ impl Workgroup<'_> {
     ) -> Result<Value, Fault> {
         let lanes_of = |dest: Option<&Ty>| match dest {
             Some(Ty::Vec { lanes, .. }) => Ok(*lanes as usize),
-            _ => Err(Fault::IllTyped("a vector rvalue assigns a Ty::Vec local")),
+            _ => Err(Fault::IllTyped {
+                invariant: "a vector rvalue assigns a Ty::Vec local",
+            }),
         };
         match rvalue {
             Rvalue::Use(operand) => self.operand(lane, operand),
@@ -890,13 +927,17 @@ impl Workgroup<'_> {
             }
             Rvalue::Narrow { to, operand } => {
                 let Scalar::F32(value) = self.scalar_operand(lane, operand)? else {
-                    return Err(Fault::IllTyped("a narrowing reads an f32"));
+                    return Err(Fault::IllTyped {
+                        invariant: "a narrowing reads an f32",
+                    });
                 };
                 narrow(to, value).map(Value::Scalar)
             }
             Rvalue::FromLowBits { to, operand } => {
                 let Scalar::U32(word) = self.scalar_operand(lane, operand)? else {
-                    return Err(Fault::IllTyped("a low-bits reinterpretation reads a u32"));
+                    return Err(Fault::IllTyped {
+                        invariant: "a low-bits reinterpretation reads a u32",
+                    });
                 };
                 from_low_bits(to, word).map(Value::Scalar)
             }
@@ -910,7 +951,9 @@ impl Workgroup<'_> {
                     self.scalar_operand(lane, b)?,
                     self.scalar_operand(lane, c)?,
                 ) else {
-                    return Err(Fault::IllTyped("a multiply-add reads three f32 operands"));
+                    return Err(Fault::IllTyped {
+                        invariant: "a multiply-add reads three f32 operands",
+                    });
                 };
                 Ok(Value::Scalar(Scalar::F32(a.mul_add(b, c))))
             }
@@ -920,7 +963,9 @@ impl Workgroup<'_> {
                 if_false,
             } => {
                 let Scalar::Bool(chosen) = self.scalar_operand(lane, condition)? else {
-                    return Err(Fault::IllTyped("a select condition is a bool"));
+                    return Err(Fault::IllTyped {
+                        invariant: "a select condition is a bool",
+                    });
                 };
                 // Only the chosen branch is read: the other never reaches the result.
                 let branch = if chosen { if_true } else { if_false };
@@ -928,7 +973,9 @@ impl Workgroup<'_> {
             }
             Rvalue::Fp8Encode { format, operand } => {
                 let Scalar::F32(value) = self.scalar_operand(lane, operand)? else {
-                    return Err(Fault::IllTyped("fp8 encode reads an f32"));
+                    return Err(Fault::IllTyped {
+                        invariant: "fp8 encode reads an f32",
+                    });
                 };
                 let code = match format {
                     Fp8Format::E4M3Fn => f32_to_e4m3fn(value),
@@ -1004,13 +1051,17 @@ impl Workgroup<'_> {
             Rvalue::VectorLoad { place, align_bytes } => {
                 let lanes = lanes_of(dest)?;
                 let Some(Ty::Vec { elem, .. }) = dest else {
-                    return Err(Fault::IllTyped("a vector rvalue assigns a Ty::Vec local"));
+                    return Err(Fault::IllTyped {
+                        invariant: "a vector rvalue assigns a Ty::Vec local",
+                    });
                 };
-                let elem_bytes = elem
-                    .buffer_element_bytes()
-                    .ok_or(Fault::IllTyped("a vector load lane is a buffer element"))?;
+                let elem_bytes = elem.buffer_element_bytes().ok_or(Fault::IllTyped {
+                    invariant: "a vector load lane is a buffer element",
+                })?;
                 let Cell::Buffer { param, index } = self.cell(lane, place)? else {
-                    return Err(Fault::IllTyped("a vector load reads a buffer"));
+                    return Err(Fault::IllTyped {
+                        invariant: "a vector load reads a buffer",
+                    });
                 };
                 let buffer = &self.buffers[param];
                 let range = lane_run(index, lanes, buffer.data.len())?;
@@ -1033,18 +1084,22 @@ impl Workgroup<'_> {
             }
             // `step_lane` parks a lane at the shuffle statement and `exchange` completes it, so no rvalue
             // evaluation reaches here.
-            Rvalue::SubgroupShuffleXor { .. } => Err(Fault::IllTyped(
-                "a subgroup shuffle completes at its exchange, not as an expression",
-            )),
+            Rvalue::SubgroupShuffleXor { .. } => Err(Fault::IllTyped {
+                invariant: "a subgroup shuffle completes at its exchange, not as an expression",
+            }),
             Rvalue::VectorExtract { vector, lane: at } => {
                 let Value::Vector(lanes) = self.operand(lane, vector)? else {
-                    return Err(Fault::IllTyped("a vector extract reads a vector"));
+                    return Err(Fault::IllTyped {
+                        invariant: "a vector extract reads a vector",
+                    });
                 };
                 lanes
                     .get(*at as usize)
                     .copied()
                     .map(Value::Scalar)
-                    .ok_or(Fault::IllTyped("a vector extract lane past the vector"))
+                    .ok_or(Fault::IllTyped {
+                        invariant: "a vector extract lane past the vector",
+                    })
             }
         }
     }
@@ -1162,9 +1217,9 @@ fn switch_key(discr: Scalar) -> Result<u128, Fault> {
         Scalar::Usize(v) => Ok(u128::from(v)),
         Scalar::U32(v) => Ok(u128::from(v)),
         Scalar::I32(v) => Ok(u128::from(v as u32)),
-        _ => Err(Fault::IllTyped(
-            "a switch discriminant is a bool or an integer",
-        )),
+        _ => Err(Fault::IllTyped {
+            invariant: "a switch discriminant is a bool or an integer",
+        }),
     }
 }
 
@@ -1217,7 +1272,9 @@ macro_rules! float_binary {
             BinOp::Eq => Scalar::Bool(x == y),
             BinOp::Ne => Scalar::Bool(x != y),
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
-                return Err(Fault::IllTyped("a bit operation on floats"));
+                return Err(Fault::IllTyped {
+                    invariant: "a bit operation on floats",
+                });
             }
         })
     }};
@@ -1244,9 +1301,15 @@ fn binary(op: BinOp, a: Scalar, b: Scalar) -> Result<Scalar, Fault> {
             BinOp::BitOr => x | y,
             BinOp::BitXor | BinOp::Ne => x ^ y,
             BinOp::Eq => x == y,
-            _ => return Err(Fault::IllTyped("arithmetic on bools")),
+            _ => {
+                return Err(Fault::IllTyped {
+                    invariant: "arithmetic on bools",
+                });
+            }
         })),
-        _ => Err(Fault::IllTyped("binary operands have different types")),
+        _ => Err(Fault::IllTyped {
+            invariant: "binary operands have different types",
+        }),
     }
 }
 
@@ -1255,7 +1318,11 @@ fn shift(op: BinOp, value: Scalar, amount: Scalar) -> Result<Scalar, Fault> {
         Scalar::I32(v) => i128::from(v),
         Scalar::U32(v) => i128::from(v),
         Scalar::Usize(v) => i128::from(v),
-        _ => return Err(Fault::IllTyped("a shift amount is an integer")),
+        _ => {
+            return Err(Fault::IllTyped {
+                invariant: "a shift amount is an integer",
+            });
+        }
     };
     // The amount as a shift count for a value of `bits` bits.
     let count = |bits: u32| {
@@ -1269,7 +1336,9 @@ fn shift(op: BinOp, value: Scalar, amount: Scalar) -> Result<Scalar, Fault> {
         Scalar::I32(v) => count(32).map(|n| Scalar::I32(if left { v << n } else { v >> n })),
         Scalar::U32(v) => count(32).map(|n| Scalar::U32(if left { v << n } else { v >> n })),
         Scalar::Usize(v) => count(64).map(|n| Scalar::Usize(if left { v << n } else { v >> n })),
-        _ => Err(Fault::IllTyped("a shifted value is an integer")),
+        _ => Err(Fault::IllTyped {
+            invariant: "a shifted value is an integer",
+        }),
     }
 }
 
@@ -1286,7 +1355,11 @@ fn unary(op: UnOp, a: Scalar) -> Result<Scalar, Fault> {
         (UnOp::Not, Scalar::I32(v)) => Scalar::I32(!v),
         (UnOp::Not, Scalar::U32(v)) => Scalar::U32(!v),
         (UnOp::Not, Scalar::Usize(v)) => Scalar::Usize(!v),
-        _ => return Err(Fault::IllTyped("unary operator on an unsupported type")),
+        _ => {
+            return Err(Fault::IllTyped {
+                invariant: "unary operator on an unsupported type",
+            });
+        }
     })
 }
 
@@ -1326,7 +1399,11 @@ fn math(op: MathOp, a: Scalar) -> Result<Scalar, Fault> {
         Scalar::F64(v) => Scalar::F64(math_f64(op, v)),
         Scalar::F16(v) => Scalar::F16(round_to_f16(math_f32(op, v))),
         Scalar::BF16(v) => Scalar::BF16(round_to_bf16(math_f32(op, v))),
-        _ => return Err(Fault::IllTyped("float math on a non-float")),
+        _ => {
+            return Err(Fault::IllTyped {
+                invariant: "float math on a non-float",
+            });
+        }
     })
 }
 
@@ -1361,7 +1438,11 @@ fn cast(to: &Ty, a: Scalar) -> Result<Scalar, Fault> {
         (Ty::F16, Numeric::Float(v)) => Scalar::F16(round_to_f16(v as f32)),
         (Ty::BF16, Numeric::Int(v)) => Scalar::BF16(round_to_bf16(v as f32)),
         (Ty::BF16, Numeric::Float(v)) => Scalar::BF16(round_to_bf16(v as f32)),
-        _ => return Err(Fault::IllTyped("a cast targets a numeric scalar")),
+        _ => {
+            return Err(Fault::IllTyped {
+                invariant: "a cast targets a numeric scalar",
+            });
+        }
     })
 }
 
@@ -1398,7 +1479,9 @@ fn atomic(op: AtomicOp, old: Scalar, operand: Scalar) -> Result<Scalar, Fault> {
 fn compare_exchange_matches(old: Scalar, expected: Scalar) -> Result<bool, Fault> {
     match old {
         Scalar::I32(_) | Scalar::U32(_) | Scalar::Usize(_) => Ok(old == expected),
-        _ => Err(Fault::IllTyped("compare-exchange is integer-only")),
+        _ => Err(Fault::IllTyped {
+            invariant: "compare-exchange is integer-only",
+        }),
     }
 }
 
@@ -1411,7 +1494,11 @@ fn narrow(to: &Ty, value: f32) -> Result<Scalar, Fault> {
     let (dropped, rounded) = match to {
         Ty::BF16 => (0xffff, round_to_bf16(value)),
         Ty::F16 => (0x1fff, round_to_f16(value)),
-        _ => return Err(Fault::IllTyped("a narrowing targets f16 or bf16")),
+        _ => {
+            return Err(Fault::IllTyped {
+                invariant: "a narrowing targets f16 or bf16",
+            });
+        }
     };
     let exact = if value.is_nan() {
         value.to_bits() & dropped == 0
@@ -1435,17 +1522,17 @@ fn narrow(to: &Ty, value: f32) -> Result<Scalar, Fault> {
 /// (subnormals, infinities and NaN payloads included), bf16 as the high half of an f32.
 fn from_low_bits(to: &Ty, word: u32) -> Result<Scalar, Fault> {
     if word >> 16 != 0 {
-        return Err(Fault::IllTyped(
-            "a low-bits reinterpretation reads a word whose high half is zero",
-        ));
+        return Err(Fault::IllTyped {
+            invariant: "a low-bits reinterpretation reads a word whose high half is zero",
+        });
     }
     match to {
         Ty::BF16 => Ok(Scalar::BF16(f32::from_bits(word << 16))),
         // The high half is zero, checked above: the cast keeps the whole word.
         Ty::F16 => Ok(Scalar::F16(f16_to_f32(word as u16))),
-        _ => Err(Fault::IllTyped(
-            "a low-bits reinterpretation targets f16 or bf16",
-        )),
+        _ => Err(Fault::IllTyped {
+            invariant: "a low-bits reinterpretation targets f16 or bf16",
+        }),
     }
 }
 
@@ -2506,7 +2593,7 @@ mod tests {
             matches!(
                 err,
                 InterpError::Fault {
-                    fault: Fault::DivergentCollective(_),
+                    fault: Fault::DivergentCollective { .. },
                     ..
                 }
             ),

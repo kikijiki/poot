@@ -1,14 +1,18 @@
 # poot-orchestrator
 
-A local, resumable runner for poot benchmark sweeps on rented RunPod GPUs. It runs end to end:
+poot benchmark sweeps on rented RunPod GPUs, run as jobs on a single-pod-per-GPU-class pool. `run` is a client
+of that pool: it builds what the pool needs, commits one bench job per model and follows the jobs' logs, while the
+`poot-orchestrator scheduler` service does the rest. End to end:
 
-1. **build** the poot bench runner from a git ref (patchelf'd for a stock-glibc pod),
-2. **provision** a RunPod GPU pod (cycling the GPU types and both clouds, waiting for capacity for as long as it takes),
-3. **set it up** (upload the binary, sync the current harness, `hf download` each model, convert GGUFs),
-4. **sweep** the decode-curve scenario per model, in `tmux` on the pod, streaming live progress,
-5. **gather** the result sets back into the results root (`$POOT_BENCH_RESULTS`, by default the git-ignored
+1. **build** the poot bench runner from a git ref (patchelf'd for a stock-glibc pod) and **pin** the bench image
+   to a digest,
+2. **submit** one `bench` job per selected model (the plan: models, GPU types, clouds, budget, repeats),
+3. the scheduler **leases** a pool pod for a job (cycling the GPU types and both clouds, waiting for capacity for
+   as long as it takes), **sets it up** (upload the binary and harness, `hf download` each model, convert GGUFs),
+4. **sweeps** the decode-curve scenario per model, in `tmux` on the pod, streaming live progress into the job's log,
+5. **gathers** the result sets back into the results root (`$POOT_BENCH_RESULTS`, by default the git-ignored
    `benchmarks/results/`; see `benchmarks/README.md`), each as soon as the harness finishes it, regenerate `results/INDEX.md`,
-6. **tear the pod down** - always, even on failure.
+6. **tears the pod down** - always, even on failure - or back to `IDLE` for the pool's next job.
 
 It is a CLI you run locally in `nix develop`, which provides `cargo`/`pootc` to build the runner and
 `ssh`/`scp`.
@@ -60,32 +64,24 @@ the scheduler's deadline rules below; for `run` every model's repeats at `--swee
 its own plan's maximum is, and the budget, reserve and `settle` figures count every pod and unresolved create up to its
 own limit.
 
-A `run` resuming a dead sweep and its pod (booting or up) takes it through one claim and holds it for its own maximum
-pod age from then. If that is later than the pod's limit, the claim moves the limit, and it is admitted like spending:
-no halt is latched, the claiming run's budget covers what the claim gives it, and the balance keeps the reserve. For a
-resumed sweep that still holds its own pod, whose budget already counts the pod up to the limit, that is the time added;
-for any other run it is the pod's price over the whole time from the claim. A claim inside the pod's existing limit
-moves nothing and commits no new liability, so it needs no budget or reserve room at the takeover; every claim still
-requires the claiming run's live rate with the pod to stay within its `max_burn` and records `max_burn` in
-`plan_limits`. Pool pods do not use ad-hoc warm adoption: `exec` and `hold` acquire fenced leases from the pool
-scheduler (see "Pool scheduler").
+Pool pods are never adopted ad hoc: `exec`, `hold` and the bench jobs `run` commits acquire a fenced lease from
+the pool scheduler (see "Pool scheduler"). Every lease grant, and every extension of a lease's deadline, is admitted
+like spending: no halt is latched, the plan's budget covers what the extension gives it, the balance keeps the
+reserve, and the plan's live rate with the pod stays within its `max_burn` (which the admission records in
+`plan_limits`). An extension inside the pod's existing limit moves nothing and commits no new liability, so it
+needs no budget or reserve room; one past it does, and is refused when the room is not there.
 
-Running the same `run` command again therefore always asks for a later limit than the pod has: the pod's was counted
-from its create, the resume counts from now. While a halt is latched such a resume is always refused, and a
-`--budget-usd` that only just covered the first run may not cover it.
+A refused admission changes nothing: the pod keeps the deadline it had and no new liability is committed. A create
+refused by a latched halt, a spent breaker or the budget leaves the job `blocked` (design 4.2: visible, not failed,
+and no longer asking for a create every tick) until a human clears the cause or `--give-up-after-min` ends it;
+a lease refused by a halt leaves the job `queued` for the next tick. A pod past its own limit is never leased: it
+is deleted instead.
 
-Each pod records who holds it and over which span (`pod_holders`): the creating run or pool job holds it from the create
-until another claim or lease takes it over, and every admitted claim or lease closes the previous holder's span at the
-handover time and opens the new holder's span. Both per-run budgets (a replacement create, a later extension) and
-`settle` count pod spend by those holder spans, so a leased or claimed pod's spend while held counts against the active
-holder and stops accruing against the previous holder.
-
-A refused claim changes nothing. A resume fails, leaving the dead run and its pod as they were, saying until when the
-pod may live: the same command is refused again until the cause is gone, and rents nothing. A claim never moves a limit
-earlier. A pod past its limit is not claimed (a resume deletes it and aborts its run, once it has taken the run: see
-"Taking a run to end it"), nor is one the ledger holds no live create of. A claim that succeeds ends every other
-unfinished run recording the pod, which only a gone process can have left: it is `aborted`, so it is neither resumed
-onto the pod nor abandoned with it.
+Each pod records who holds it and over which span (`pod_holders`): the creating plan holds it from the create
+until a lease takes it over, and every admitted lease or extension closes the previous holder's span at the handover
+time and opens the new holder's span. Both per-plan budgets (a replacement create, a later extension) and `settle`
+count pod spend by those holder spans, so a leased pod's spend while held counts against the active holder and
+stops accruing against the previous one.
 
 A pod's own removal timer is never armed for longer than is left of its limit. The limit (`expires_at`, unix seconds)
 is stored explicitly on the create intent and on the ledger row, never reconstructed from `liability / rate`.
@@ -99,46 +95,52 @@ a readable pod, or a refusal (400, 401, 402, 403, 413, 422, 429). A 5xx, a timeo
 201 is **ambiguous**: the intent stays open, its liability stays committed (and counts in `settle`), and no other create
 of its GPU class is sent. Until the manifest names classes, a class is **the same `--gpu-types` set** (order, repeats
 and the underscore spelling ignored): lists that only overlap (`A` and `A,B`) do not block each other, and a catalog
-display name and its id are two classes. Only concurrent plans can meet that, because every start resolves all open
-intents first. A successful pod list read at least 120 s after the POST resolves it:
-a pod of its name is **adopted** into the ledger (becoming its run's pod when that run is still active with no other
-live pod and its owner is not provably dead, or marked `reaping` when the run already ended, holds another live pod, or
-died before arming a pod-side TTL); two such lists at least 60 s apart without it close it **absent**. If a pod carrying
-an `absent` intent's name appears on a later list anyway, it enters the ledger as `reaping` too. `tick`, `reconcile`,
-`reap` and `halt --now` delete every `reaping` pod at once. A list that fails resolves nothing. `run` and `exec` wait
-for the resolution (`--give-up-after-min` bounds the wait and leaves the intent open; any exit over an open intent emits
-the `may be billing` warning), and each start resolves every open intent before it does anything else. `tick`,
-`reconcile`, `status` and `reap` resolve due intents from the lists they read, and `reap` never takes a pod whose intent
-is open.
+display name and its id are two classes. Only concurrent plans can meet that, because the scheduler resolves every
+due open intent on every tick. A successful pod list read at least 120 s after the POST resolves it: a pod of its name
+is **adopted** into the ledger - into the pool as `BOOTING` when `gpu_classes` knows the intent's class (invariant 2:
+never between an open intent and a `pods` row), otherwise into the ledger alone - while two such lists at least 60 s
+apart without it close the intent **absent**. If a pod carrying an `absent` intent's name appears on a later list
+anyway, it enters the ledger as `reaping` too. `reconcile`, `reap` and `halt --now` delete every `reaping` pod at once.
+A list that fails resolves nothing. The scheduler resolves due intents from the list it reads every tick (so no
+second create of the class is sent while one is open), `reconcile`, `status` and `reap` resolve them from the lists
+they read, and `reap` never takes a pod whose intent is open. Any exit over an open intent emits the `may be billing`
+warning.
 
-A background ticker calls the guard's `tick` every minute for the whole of `run` and `exec`, including while `--cmd` or a
-setup download runs. For any plan `P`, `db_live_rate(P)` is the sum of `price_per_hr` across live `ledger` pods
-(`deleted_at IS NULL`) whose current open `pod_holders` holder is `P` (including an `IDLE` pool pod until leased or
-terminated), plus open `create_intents` of `P`. Each tick first requires `db_live_rate(self) <= max_burn(self)`, then reads
-`GET /v2/account/limits` (`spendRate.current` includes storage and pods made elsewhere) and compares `spendRate.current`
-against `effective_burn_limit(self) = max_burn(self) + sum_{P != self} min(db_live_rate(P), max_burn(P))`, where any
-holder with no `plan_limits` entry defaults to `max_burn(P) = 0` (zero credit). Concurrent plans that each stay within
-their own `max_burn` therefore do not halt one another, a crashed sibling exceeding its own `max_burn(P)` gets credit
-capped at `max_burn(P)`, and untracked outside spend slack is never multiplied across plans. Above either bound the tick
-latches a `burn` halt; it also resolves due intents, deletes pods past their own limit, and stops live pods when a halt
-in force says so (see "Halts"). The intents, the ledger, the holder spans, the invocation budgets, the plan limits, the
-denied candidates and the halts live in the state database (`create_intents`, `ledger`, `pod_holders`, `budgets`,
-`plan_limits`, `denied_candidates`, `halts`), so `halt` works with no scheduler running.
+For any plan `P`, `db_live_rate(P)` is the sum of `price_per_hr` across live `ledger` pods (`deleted_at IS NULL`)
+whose current open `pod_holders` holder is `P` (including an `IDLE` pool pod until leased or terminated), plus open
+`create_intents` of `P`. The burn limit is enforced where pods are taken: before every create (`db_live_rate(self) <=
+max_burn(self)`), on every lease grant and deadline extension, and by the scheduler on every tick, which reads
+`GET /v2/account/limits` (`spendRate.current` includes storage and pods made elsewhere) and compares
+`spendRate.current` against `effective_burn_limit(self) = max_burn(self) + sum_{P != self} min(db_live_rate(P),
+max_burn(P))`, where any holder with no `plan_limits` entry defaults to `max_burn(P) = 0` (zero credit). Concurrent
+plans that each stay within their own `max_burn` therefore do not halt one another, a crashed sibling exceeding its
+own `max_burn(P)` gets credit capped at `max_burn(P)`, and untracked outside spend slack is never multiplied across
+plans. Above either bound a `burn` halt is latched; the scheduler also resolves due intents, deletes pods past their
+own limit, and stops live pods when a halt in force says so (see "Halts"). The intents, the ledger, the holder spans,
+the plan budgets, the plan limits, the denied candidates and the halts live in the state database
+(`create_intents`, `ledger`, `pod_holders`, `budgets`, `plan_limits`, `denied_candidates`, `halts`), so `halt` works
+with no scheduler running.
 
-After a run drains on a `PREPAID` account, `settle` compares the balance fall with the ledger against a tolerance of
-`max(0.10 USD, 10%)`. Runpod posts pod charges to the balance in steps about every five minutes, so a fall still short
-of `ledger - tolerance` (or a transient balance read failure) is polled every 15 s for up to 8 minutes until the step
-lands; a fall already above `ledger + tolerance` latches at once, while a balance that stays unreadable across the whole
+After a plan drains on a `PREPAID` account, `settle` compares the balance fall with the ledger against a tolerance of
+`max(0.10 USD, 10%)`. The client's `run` and the scheduler both make the check (`run` for a plan it follows, the
+scheduler for a plan whose client is gone and whose jobs and pod are drained), and a plan is concluded once: the
+scheduler skips a plan `run` already settled. Runpod posts pod charges to the balance in steps about every five minutes,
+so a fall still short of `ledger - tolerance` (or a transient balance read failure) is polled every 15 s for up to 8
+minutes until the step lands (`run` sleeps; the scheduler keeps its tick non-blocking and polls on later ticks); a fall
+already above `ledger + tolerance` latches at once, while a balance that stays unreadable across the whole
 window logs `spend not settled` without latching a false mismatch (`POSTPAID` accounts have no prepaid credit balance to
-diff). It is account-wide: the baseline is the balance at the run's first create or admitted pod claim, compared against
+diff). It is account-wide: the baseline is the balance at the plan's first create (or admitted lease extension), recorded in `budgets`, compared against
 holder spans and unresolved creates from then on, so pods or storage created or billed elsewhere in the window (another
 orchestrator, the console, a volume), or a charge that still has not posted after the 8-minute window, can make the two
 differ and latch a `mismatch` halt. Only `halt --clear <id> --reason <text>`, typed by a human, lifts it, and until then
-live pods are deleted after the 10-minute gather window.
+live pods are deleted after the 10-minute gather window. The scheduler's pending posting window is in memory: a
+scheduler restart starts that plan's wait again (the plan stays a candidate, so the check is deferred, never lost),
+while a concluded plan is never re-read.
 
 ### Halts
 
-Every halt refuses new creates, and every claim that would move a pod's limit later, until a human clears it. What it
+Every halt refuses new creates, and every lease grant or deadline extension that would hold a pod past the limit
+it already has, until a human clears it. What it
 does to the pods already running depends on its kind:
 
 | Kind                                                                 | Running pods                                 |
@@ -150,7 +152,7 @@ does to the pods already running depends on its kind:
 One halt of each kind is in force at a time, `teardown` one per `pod_id` (`halts.pod_id`) that could not be deleted: a
 later latch of the same kind (or the same `pod_id` for `teardown`) neither adds to it nor moves its date, and no kind
 hides another. While several are in force the strictest decides what happens to running pods, each stays on record, and
-every refused create or extending claim (and `halt --clear` while other halts remain) names all active halts in force so
+every refused create or refused extension (and `halt --clear` while other halts remain) names all active halts in force so
 an older `drain` never hides a stuck `teardown` pod. `--drain` and `--now` require `--reason <text>`; `--clear <id>
 --reason <text>` lifts only the named halt row and records why it was cleared (`halt --list` shows ids, kinds, set
 reasons and clear reasons). Clearing a `payment` halt also requires `RUNPOD_API_KEY` and a live
@@ -219,40 +221,48 @@ the commit you want the dashboard and scheduler to run. Any other `--state-db` l
 
 ## Resilience
 
-- **Durable state.** Every phase transition and per-model flag is committed to a SQLite DB
+- **Durable state.** Every job transition and every attempt is committed to a SQLite DB
   (`$XDG_STATE_HOME/poot-orchestrator/state.db`, else `~/.local/state/poot-orchestrator/state.db`; override
   with `--state-db` / `PBO_STATE_DB`, and `status` prints the resolved path, `state_id`, and pod prefix). If
-  the orchestrator - or the whole machine - dies, the next `run` reads the state back and continues.
+  the scheduler - or the whole machine - dies, the restarted scheduler reads the state back, reattaches to a
+  session that is still running (or requeues its job on the same pod) and continues the plan; a `run` client that
+  dies leaves its plan to the scheduler (see "Run after a crash").
 - **One state dir per machine, not per checkout.** `reap` can only terminate pods it can see, so a
   per-checkout DB would hide one checkout's pods from another checkout's reap. Progress logs sit next to
   it in `logs/`.
 - **The sweep survives a crash.** It runs in `tmux` on the pod, so it keeps going while the orchestrator is
-  down. A resume takes the pod through the claim ("A pod's limit"), reattaches to the running session and keeps
-  streaming progress.
-- **A run always ends in a terminal state:** `done`, `failed` (an error waiting cannot fix), `cancelled`
-  (SIGINT/SIGTERM, a panic, `--give-up-after-min`, `--max-replacements`) or `abandoned` (see "Zombie runs").
-- **No dangling pods.** A create intent is committed before the pod is asked for, and the pod is made its
-  run's in the same transaction that records the create's answer. Every `run` starts by resolving open
-  intents and reaping orphans (any pod with this state database's prefix that no unfinished run records
-  and no open intent names), and the pod is always torn down at the end. `reap` cleans up manually for this
-  state database (`reap --all` force-deletes every pod carrying this database's prefix). If the machine dies
-  and never comes back, every pod carries `poot-deadman` (`POOT_DEADLINE_UNIX` and `POOT_MAX_AGE_UNIX <=
-created_at + 12 h`) to self-delete; from another machine or a fresh state database, `reap --list-foreign`
-  prints pods of another state id (without deleting them) so an operator can inspect or terminate them explicitly.
+  down. On its next tick the scheduler finds the sessions a lease actually left (`exec-*`, `bench-dl-*`,
+  `convert-*`, `sweep-*` of the attempt's token), reattaches to the one still running and keeps streaming its
+  progress; one it cannot reattach to is requeued and its pod re-probed (scenario `k`).
+- **A job always ends in a terminal state:** `done`, `failed` (an error waiting cannot fix, or its charged
+  budget is spent) or `cancelled` (SIGINT/SIGTERM to `run`, `--give-up-after-min`); `blocked` is not terminal
+  (a halt, a breaker or the budget refuses its create) but give-up ends it the same way. A plan ends when every
+  job of it is terminal.
+- **No dangling pods.** A create intent is committed before the pod is asked for, and the pod is taken into the
+  pool in the same transaction that records the create's answer. The scheduler resolves open intents every tick,
+  and every pod it holds is leased to a job, idling under its TTL or deleted; `reap` cleans up manually for this
+  state database (any prefixed pod no job and no open intent records; `reap --all` force-deletes every pod
+  carrying this database's prefix). If the machine dies and never comes back, every pod carries `poot-deadman`
+  (`POOT_DEADLINE_UNIX` and `POOT_MAX_AGE_UNIX <= created_at + 12 h`) to self-delete; from another machine or a
+  fresh state database, `reap --list-foreign` prints pods of another state id (without deleting them) so an
+  operator can inspect or terminate them explicitly.
 
-## Pool scheduler (schema 10)
+## Pool scheduler (schema 12)
 
-`exec`, `hold`, and `release` run on a single-pod-per-GPU-class pool owned by one `poot-orchestrator scheduler` process
-(`poot-scheduler.service`, schema 10: `pods` pool columns plus `scheduler`, `gpu_classes`, `jobs`, `leases`,
-`operations`, `pod_events`, and `backoff`; legacy `--keep`, `--keep-pod`, `--keep-warm`, `--reuse-pod`, `--pod-ttl`,
-and `runs.warm_until` are deleted with zero shims; `run` sweeps stay on their existing path until POOT-1680).
+`run`, `exec`, `hold`, and `release` run on a single-pod-per-GPU-class pool owned by one `poot-orchestrator scheduler`
+process (`poot-scheduler.service`, schema 12: `pods` pool columns plus `scheduler`, `gpu_classes`, `jobs`,
+`job_attempts`, `leases`, `operations`, `pod_events`, `backoff`, `budgets` (with the settle baseline), `halts` and
+`host_keys`;
+legacy `--keep`, `--keep-pod`, `--keep-warm`, `--reuse-pod`, `--pod-ttl`, `runs.warm_until` and the `runs` /
+`model_runs` tables are deleted with zero shims, and `state reset` is what carries an older database over).
 
 - **Pure `Observe -> Decide -> Act` loop.** Every 30 s tick the scheduler observes RunPod + SQLite + completed background
-  transfers, computes pure actions in `decide()`, and executes them. Clients (`exec`, `hold`) never spawn the scheduler:
-  they validate inputs, SHA-256 hash local uploads, pin the image digest, commit `gpu_classes` and `jobs` rows to
-  SQLite, and follow progress until completion or lease grant.
+  transfers, computes pure actions in `decide()`, and executes them. Clients (`run`, `exec`, `hold`) never spawn the
+  scheduler: they validate inputs, SHA-256 hash local uploads, pin the image digest, commit `gpu_classes` and `jobs`
+  rows to SQLite, and follow the jobs' logs until completion (or, for `hold`, until the lease is granted).
 - **Singleton leader election (`scheduler` table).** Only one scheduler may own a state database. A second scheduler
-  while the holder is `Live` refuses to start. After 180 s without a heartbeat, a `Dead` holder is replaced; an
+  while the holder is `Live` refuses to start. After 180 s without a heartbeat, a `Dead` holder is replaced - and takes
+  over the leases its predecessor left, reattaching to a session that still runs or requeueing the job - while an
   `Unknown` holder (unreadable `/proc`, another host, or another PID namespace) refuses takeover and latches
   `HaltKind::LeaderUnknown` (`PodStop::Never`, refusing creates while leaving running pods to finish or expire via
   their pod-side dead-man deadline).
@@ -266,11 +276,20 @@ and `runs.warm_until` are deleted with zero shims; `run` sweeps stay on their ex
 - **Probes and CUDA floor.** Fresh pool pods pass `gpu.minCudaVersion` (`major.minor`) in the RunPod create body, are
   verified against host CUDA once ready, and are probed over SSH for GPU/driver/CPU hardware (`hardware_json`), host
   key, and uplink speed before entering `IDLE`.
+- **Host keys (discard on landing).** A probe failure or a host fault records the host's key - the data center, the
+  `ssh.direct` host and the probed GPU name, driver and host CPU - in `host_keys` for 24 hours. A new pod that lands
+  on a recorded key is discarded at its first probe: a `host_key_discard` pod event, an uncharged `Capacity` attempt
+  for the job it was bought for and a class backoff. The pod is never excluded at create (v2 has no machine id or
+  host filter), and the record expires on its own after 24 hours.
 - **Background transfers and content-addressed cache.** Uploads run on a bounded 2-thread background worker pool so
   large uploads (e.g. 1.8 GB at 3 MB/s) never block scheduler ticks or lease heartbeats. Each uploaded file is staged to
   a unique temporary path, atomically renamed into `/workspace/cache/<sha256>`, and copied (`cp -f --reflink=auto` when
   supported) to its destination so `patchelf`/`chmod` never mutates the shared cache; a later job uploading the same
   SHA-256 hits the cache directly.
+- **Several plans share the pool.** Jobs of different plans are submitted while the scheduler runs and are served
+  from the same classes. Each plan keeps its own `budgets` row, holder spans and burn limit: a budget refusal blocks
+  only that plan's jobs (and latches no halt - a budget is never a halt), while the halts a human or the account
+  latches keep refusing every plan, as design 3 defines them.
 
 ### Per-state pod-side deadlines and safety layers
 
@@ -419,16 +438,61 @@ cargo run -p poot-orchestrator --release -- hold --budget-usd 3 --max-price-per-
 cargo run -p poot-orchestrator --release -- release <lease-token>
 ```
 
-Fire it in the background and it will keep going; re-run the same `run` command after a crash to resume.
+`run` follows its plan until every job of it ends. SIGINT/SIGTERM cancels the plan's jobs (`cancelled`) instead of
+leaving them running.
+
+### Run after a crash
+
+There is no resume: every `run` invocation mints a fresh plan id (`run-<epoch>-<pid>`), so it never picks up an
+earlier one. After a **hard kill** (SIGKILL, power loss, a dead machine) nothing follows the plan anymore, but the
+scheduler keeps working its jobs to the end and their result sets land - watch it with `status` or `serve`. To
+submit the same cells again while that plan is still unfinished is **refused**, because it would buy the same work
+and the same spend twice:
+
+```text
+an earlier run of the same request is unfinished: plan run-1765000000-1234 still has 2 of its 3 job(s) not
+terminal - run-1765000000-1234-1 (queued), run-1765000000-1234-2 (running). Its cells (a, b, c) are part of
+this request, and nothing follows that plan anymore (its client is gone; the scheduler keeps running its jobs
+to the end, and their result sets land), so submitting these cells again would duplicate work and spend. Watch
+it with `poot-orchestrator status` and run again once its jobs are terminal, or pass --allow-unfinished-plan to
+submit anyway.
+```
+
+The refusal compares a **request** - everything that decides what the cells measure - and needs all of it to
+match, plus at least one of your models to be among that plan's cells, plus at least one of that plan's jobs
+still non-terminal (a plan whose jobs have all ended is not a duplicate of anything, and its finished jobs do
+not hide it while others still run):
+
+| compared                        | what it is in the command                                                                                                     |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| models, `--repeats`             | `--models`, `--repeats`                                                                                                       |
+| the GPU class                   | `--image` (its digest), `--gpu-types`, `--cloud`, `--container-disk-gb`, `--min-cuda-version`, `--data-center`, the class env |
+| the price cap                   | `--max-price-per-hour`                                                                                                        |
+| the scenario                    | `--scenario`                                                                                                                  |
+| the ref under test              | `--git-ref` with its short sha, exactly as each job's payload records it                                                      |
+| the results root and model root | `POOT_BENCH_RESULTS`, `--network-volume-id`                                                                                   |
+| `--extend-set`                  | the set id being extended (a fresh run and an extension of the same models never match)                                       |
+| the sweep timeout               | `--sweep-timeout-s`                                                                                                           |
+
+Not compared: `--budget-usd`, `--max-burn-usd-per-hour`, `--give-up-after-min`, `--ssh-key`,
+`--provision-timeout-s`, and which binary is handed to the pod (`--poot-bin`, and local edits that do not move
+`--git-ref`). The ref is compared as the payload records it, not as built bytes, so the answer is known before
+anything is built; those flags bound what a run may spend, wait on or execute, not what it measures - the same
+cells under a larger budget are still the same cells, and are refused the same way. Anything else that differs
+is at your own risk: `--allow-unfinished-plan` submits anyway, and `--dry-run` is never refused.
+
+The check itself runs before anything is built - only `git rev-parse` and the image pin (plus the CUDA-floor
+lookup the class id needs) come first - so a refused `run` costs no release build, no scratch worktree and no
+database row, and nothing is ever rented.
 
 Key flags (see `run --help` for all): `--git-ref`, `--models`, `--scenario`, `--gpu-types` (tried in
 order), `--cloud` (COMMUNITY/SECURE/ALL), `--image`, `--ssh-key`, `--repeats`, `--give-up-after-min`,
-`--max-replacements`, `--sweep-timeout-s`, `--poot-bin` (skip the build), `--dry-run`.
+`--allow-unfinished-plan`, `--sweep-timeout-s`, `--poot-bin` (skip the build), `--dry-run`.
 
-- `--give-up-after-min N` ends the wait for capacity after N minutes: the run is `cancelled`, naming the GPU
-  types tried. Without it provisioning never gives up.
-- `--max-replacements N` ends the run as `cancelled` after N lost pods have been replaced. Without it
-  replacements are unlimited.
+- `--give-up-after-min N` ends the wait for capacity after N minutes: every queued or blocked job of the plan is
+  `cancelled`, naming the GPU types tried. Without it provisioning never gives up.
+- `--allow-unfinished-plan` submits even though an unfinished plan of the same request is still in the pool (see
+  "Run after a crash"). By default `run` refuses until that plan's jobs are terminal.
 - `--extend-set <SET_ID>` adds repeats to the sets of an earlier run (its set id, `run-<epoch>-<pid>`, the prefix
   of the sets' pod-side names): pass a larger `--repeats` and the repeats already gathered are not run again.
   Every selected model must already have a gathered set of it. Use the same `--poot-bin` as the first run.
@@ -499,84 +563,59 @@ reported CUDA version. A pod reporting no version is kept.
 A host whose driver cannot run the image's CUDA is a pod fault, not a failed cell: when the runner or the pod-side
 setup fails with "CUDA driver version is insufficient for CUDA runtime version", `cudaErrorInsufficientDriver`,
 a `cuInit` failure, "no CUDA-capable device is detected" or the container hook's `unsatisfied condition: cuda>=`,
-the pod is replaced (counting toward `--max-replacements`) and the failure counts neither as a failed cell nor
-toward the three identical failures that skip a cell.
+the pod is replaced (the attempt records `HostFault`, uncharged) and the failure counts neither as a failed cell
+nor toward the three identical failures that skip a cell.
 
-## Run ownership and resume
+## Jobs, attempts and failures
 
-Every run records its owner (host, boot id, pid namespace, process id, process start time), so liveness is
-decidable: a run is `live` while its owner process runs, `dead` once it is gone, `unknown` when it cannot be told
-(another host, or another or unreadable pid namespace: a sandboxed peer's pid is invisible in `/proc` here, which
-proves nothing).
+`run`, `exec` and `hold` commit jobs; the scheduler leases a pod to a job and drives it (setup, sweep, gather).
+Every attempt a job makes is a row in `job_attempts`: the pod it ran on, the host identity (GPU, driver, host CPU)
+its first gathered repeat pinned, when it started and ended, how many repeats it gathered, the failure **cause**
+and whether the failure was **charged** to the job's budget (design 6.3). `status`, the dashboard and the
+scenario checker read those rows; nothing infers a failure from log text.
 
-`run` resolves the run it is asked for before it provisions anything:
+The causes are the outcome taxonomy (design 6.1/6.3): `Capacity` (a pass found no pod; costs nothing),
+`BootFault` (no ssh endpoint by the boot deadline, or the pod exited or errored while booting), `Unhealthy` (a
+pre-lease probe found no GPU, held VRAM, a short disk or a hopeless uplink), `HostFault` (the GPU is unusable:
+driver markers, `gpu=None`, the GPU vanished mid-run), `PodLost` (the pod is gone or stopped), `SetupFault`
+(model files missing after setup), `Transient` (a hiccup; the pod still answers), `BenchFlaky` /
+`BenchDeterministic` (a repeat's own failure), `LocalFault` (this machine failed), `StaleBinary`, `Orphaned`,
+`Cancelled` and `Retired`. How a job recovers:
 
-- a **live** or **unknown** owner's run is never taken over and its pod is never reaped; a second `run` makes a
-  new run of its own,
-- a **dead** owner's unfinished run with the same request (ref, scenario, models, GPU types, image, repeats) is
-  **resumed** within 24 hours: a recorded pod that is alive is claimed ("A pod's limit"; refused, the command fails
-  and changes nothing) and reattached (setup and sweeps already done are skipped); one still booting is claimed and
-  waited for (up to `--provision-timeout-s`, so no second pod is bought beside it), and deleted if it publishes no
-  endpoint; one past its limit is deleted and its run aborted; one that is gone is replaced; and no pod yet means
-  provision. When RunPod cannot be asked about the pod, the command fails and rents nothing, leaving the dead run and
-  its pod alone until RunPod answers again (never starting a new run or buying a second pod beside a possibly live
-  one).
-- a **cancelled**, **abandoned** or **failed** run of the same request within 24 hours lends its result set: the
-  new run keeps the name `<set>-<model>-rN` of the old one, so the repeats of both are one set and the repeats
-  already gathered are not run again.
-
-One `run` invocation is one run row, however many times it waits or replaces a pod. Per-model
-`setup_done` / `sweep_done` / `gathered` flags make every phase idempotent.
-
-## Self-healing
-
-`run` supervises its own attempts (provision if needed, set up, sweep, gather):
-
-- **Lost pod.** A pod RunPod reports gone, or one unreachable over ssh for more than 10 minutes, is deleted, the
-  run clears its pod, a replacement is provisioned, and only the repeats not yet local run
-  (`--skip-repeats`). `--max-replacements` bounds this.
+- **Lost pod.** A pod RunPod no longer lists, or one stopped outside us, is deleted and recorded `PodLost`
+  (uncharged), the lease ends and the job is requeued (`retry_wait`): the next attempt runs setup again on
+  another pod and runs only the repeats not yet local (`--skip-repeats`).
 - **Dead GPU.** Before a sweep starts and at every incremental gather the pod is probed (`nvidia-smi -L`, or
   `rocminfo`). A set whose `env.json` lists no GPU, or whose rows carry a CUDA host-fault marker (a CPU fallback
-  is an error, never a result), is quarantined in `rejected/` and never gathered, and the pass fails with a host
-  fault: the pod is replaced (the dashboard reads "host fault, replaced") and the repeat count stays honest.
-- **Missing model files.** A repeat in which nothing measured and a row says the model files are absent is a setup
-  fault, quarantined the same way. A replacement pod sets every model up again; supervision sets the faulting model
-  up once more on the same pod, then fails that model with the reason. A run whose models lack valid sets ends
-  `incomplete: <model> <valid>/<requested>` (terminal, resumable, exit 1) and not `DONE`.
-- **Transient failure.** Any other failure first checks that the pod still answers (waiting with backoff within
-  the same 10 minutes); if it does, the attempt is retried on that pod after a pause.
-- **A cell that keeps failing.** The same failure of the same cell (model, phase, error kind) three times in a
-  row skips that repeat: the orchestrator writes it as a complete set holding one `error` row, with an `env.json`
-  note and a `report.md`, and the run continues.
-- **Pod-side crash.** `bench.py` turns an exception in one cell into that cell's `error` row; the sweep goes on.
-- **Signals.** SIGINT and SIGTERM, and a panic or early return, finalize the run as `cancelled`: the pod `DELETE` is
-  sent before any SQLite write (and `warn_unresolved_creates` is read-only) so a contending database writer cannot delay
-  teardown by `busy_timeout`, then the pod is recorded terminated. A refused delete
-  still ends the run `cancelled`, and `reap` takes the pod later.
+  is an error, never a result), is quarantined in `rejected/` and never gathered; the attempt records `HostFault`
+  (uncharged), the pod is revoked and the job requeued, so the repeat count stays honest.
+- **Missing model files.** A repeat in which nothing measured and a row says the model files are absent is a
+  `SetupFault`; the setup runs again on the replacement pod after a backoff, and the job ends `failed` naming the
+  model when the redo fails too.
+- **Transient failure.** Any other failure first checks that the pod still answers; if it does, the attempt is
+  retried on that pod after a pause, up to five times per step, before it is judged.
+- **This machine failed (`LocalFault`).** The job is paused and its lease and pod kept for at most 30 minutes -
+  the results may exist only on the pod, so the job log prints the pull command - with an `ALARM:` line. The
+  hold then ends with the hard-stop order for that pod: the job ends `failed` with its uncharged `LocalFault`
+  attempt and the pod is deleted. A latched halt ends the hold at once, and so does the budget: keeping the pod
+  alive to the end of the hold is a deadline extension, which the `SpendGuard` admits or refuses like any other
+  spend (design 6.3).
+- **A repeat that keeps failing.** A repeat failure is _charged_: the same failure key on two distinct healthy
+  hosts, or three times on one, is `BenchDeterministic` - the repeat is written as a complete set holding one
+  `error` row (with an `env.json` note and a `report.md`) and the job ends `failed`, while other jobs continue -
+  and anything less is `BenchFlaky`, retried after a pause on the same pod. At most three charged attempts per
+  repeat and six per job: past either the job ends `failed` (`repeat budget exhausted ...`, `attempt budget
+exhausted ...`). Pod-side faults are never charged, so a bad host cannot eat the job's budget.
+- **Blocked.** A create refused by a latched halt, a spent breaker or the budget leaves the job `blocked`
+  (design 4.2: visible rather than failed, and no longer asking for a create every tick); `--give-up-after-min`
+  cancels it when the user bounded the wait.
+- **Signals.** SIGINT or SIGTERM to `run` cancels every job of its plan (`cancelled`, exit 130) and exits; the
+  scheduler then ends the lease and the pod returns to its idle TTL (or is deleted if its deadline passed).
 
-## Zombie runs
-
-`run` (after resolving its own run), `status` and `serve` mark an unfinished run `abandoned` ("owner exited
-without finalizing") when its owner is dead and it has no pod, its pod is gone, or it is older than the 24-hour
-resume window; in the last case its live pod is terminated too. A run whose owner is live, unknown or not
-recorded, a dead-owner run with a live pod inside the window (still resumable), and a run whose pod RunPod
-cannot be asked about are never touched. The dashboard greys `cancelled` and `abandoned` runs and shows the reason.
-
-### Taking a run to end it
-
-A run is read from the database, then RunPod is asked about its pod, and another process may resume the run or claim
-the pod in between. So before it deletes a dead run's pod or closes the run, a process takes the run: a
-compare-and-swap on the owner and pod it read, which fails if either changed or the run has finished. A run it cannot
-take is left to whoever changed it, with its pod. This holds for abandoning, and for the abort of a sweep a `run` will
-not resume (its pod gone or past its limit). While the delete is at RunPod the run is the deleting process's, which is
-alive, so nothing claims the run or its pod; a refused delete hands the run back to the gone process it was taken from,
-to be tried again. A `run` of the same request that starts during that delete sees a live owner, so it goes on to a
-run of its own, which may rent, even if the delete is then refused.
-
-`reap` takes each orphan pod before its delete too: in one transaction it checks again that no unfinished run holds the
-pod and its record is not `idle`, and marks the record `reaping`, which refuses a concurrent claim while the delete is
-at RunPod (and if the delete fails, until a later `reap` finishes it). A pod another process claimed since the
-protection list was read is left alone.
+Owner liveness (`ExecOwner`: hostname, boot id, pid namespace, pid and process start ticks) still decides
+scheduler leadership, lease takeover, `reap`/`watchdog` protection and `state reset`'s `LiveRuns` refusal. There
+is no run row anymore (schema 12): what a hard kill leaves behind is a plan of jobs the scheduler finishes, see
+"Run after a crash" under Usage.
 
 ## Incremental gather
 
@@ -593,14 +632,15 @@ model B runs, and `bench index` accepts the sets as gathered. The perf page need
 A set with no `ok` row (every cell errored) would break the harness rule that every indexed run measured
 something, so it is gathered into `failed-results/<same name>/` beside the results root instead (git-ignored, never read by
 `bench index`, the perf page or `compare-committed`); a set that mixes `ok` and `error` rows stays in `results/`,
-where the harness handles error rows. A failed set counts as gathered, so a resume does not run it again.
+where the harness handles error rows. A failed set counts as gathered, so it is not run again.
 
-**Live results.** About every 20 s of a sweep the run process reads the rows the pod has so far (the harness
-appends one per finished cell) and mirrors them, with `env.json` once it exists, into
-`<committed name>.partial/` in the results root, replacing the previous copy. A `.partial` directory is not a set:
-the harness tools skip it (`bench.PARTIAL_SUFFIX`), git ignores it, and it is removed when the complete set is
-gathered. The run process also keeps the harness's latest `[progress]` line (`isl N done (k/4)`, ETA) in
-`benchmarks/.orchestrator/progress/<run id>.txt`. `serve` only reads these files and the DB.
+**Live results.** The scheduler's bench engine, not the `run` client, owns this: about every 20 s of a sweep it
+reads the rows the pod has so far (the harness appends one per finished cell) and mirrors them, with `env.json`
+once it exists, into `<committed name>.partial/` in the results root, replacing the previous copy. A `.partial`
+directory is not a set: the harness tools skip it (`bench.PARTIAL_SUFFIX`), git ignores it, and it is removed
+when the complete set is gathered. The engine also keeps the harness's latest `[progress]` line
+(`isl N done (k/4)`, ETA) in `benchmarks/.orchestrator/progress/<run id>.txt`. The `run` client only tails the
+job log files; `serve` only reads these files and the DB.
 
 ## Web dashboard
 
@@ -670,8 +710,13 @@ sha256 `ee63b7d169e48cfdd7bc7caf28c0c595c07bea8e9507c73cea67cbee6aa8f180`).
 - **Scenarios, per-tick invariants, and crash boundaries (`scenarios/`, `src/sim/scenario.rs`, `src/sim/checker.rs`,
   `src/sim/harness.rs`).** TOML scenarios under `scenarios/` cover capacity droughts (`a`), unpublished SSH endpoints
   (`b`), 35-minute image pulls (`e`), ghost pods (`p`), orchestrator restarts mid-plan (`k`), pool lease & reuse (`n`),
-  hold/release leases (`j`), non-blocking 1.8 GB uploads with SHA-256 cache hits (`q`), and two-scheduler leader
-  election (`ab`). Every tick checks invariants 1-8 (including per-state pod-side deadlines) plus end-of-scenario leak
+  hold/release leases (`j`), non-blocking 1.8 GB uploads with SHA-256 cache hits (`q`), two-scheduler leader
+  election (`ab`), refused deletes that the pod's own deadline ends (`u`), a pod list failing for 45 minutes with
+  creates blocked after 30 (`v`), a forced too-short lease deadline the checker must reject (`y`), a blocked upload
+  that fails its attempt `Transient` (`z`), a lost key that latches `key` (`aa`), `halt --now` with the scheduler
+  dead (`ac`), a boot-failure loop stopped by `breaker` (`ad`), two plans sharing one pool with their own budgets
+  (`mp`), a recorded host key discarding the pod that lands on it (`hk`), and the bounded `LocalFault` hold
+  (`lf-*`). Every tick checks invariants 1-8 (including per-state pod-side deadlines) plus end-of-scenario leak
   and independent-ledger assertions. Crash runs drop all in-memory state at each action boundary, reopen the on-disk
   SQLite DB against the same mock world, and recover across 8 seeds (`POOT_SIM_SEEDS` overrides the count).
 - **Developer CLI commands:**
@@ -691,7 +736,7 @@ sha256 `ee63b7d169e48cfdd7bc7caf28c0c595c07bea8e9507c73cea67cbee6aa8f180`).
   React app (Vite + vite-plugin-singlefile); regenerate it after editing `ui/` with `just dashboard-build`
   (`just dashboard-check` in `just test` fails when `ui/` changes without rebuilding). The Rust crate itself
   has no Cargo build script.
-- The decision logic (manifest parse, model selection, reap targeting, resume) is pure and unit-tested
+- The decision logic (manifest parse, model selection, job admission and backoff, reap targeting) is pure and unit-tested
   (`cargo test`); the I/O wrappers (`db`, `runpod`, `ssh`) are thin.
 - Part of the poot workspace. Run from the repo root as
   `cargo run -p poot-orchestrator [--release] -- <subcommand>`.
@@ -713,12 +758,13 @@ and the chosen GPU types must have SECURE stock there (drop the flags to fall ba
 
 ## Backlog
 
-- **Daemon/service mode.** The phase state machine + SQLite store already support it; a long-running mode
-  could expose status + accept enqueued sweeps.
+- **Submit without a terminal attached.** `scheduler`, `serve`, `reconcile` and `watchdog` already run as
+  services over the same state database; what is missing is enqueueing a plan and following it from one of
+  them instead of from a `run` process that must stay alive.
 
 ## Status
 
 Unit tests pass (`cargo test`) and clippy is clean. Validated live against real RunPod pods: provision +
 retry, SSH bring-up, binary/harness upload, model download, the tmux sweep, and teardown (no leaked pods
-across many runs). S3 volume populate + attach verified. Not yet validated: one fully green sweep
-(`SWEEP_EXIT=0`) plus the kill/restart reattach, on the slim image + the volume.
+across many runs). S3 volume populate + attach verified. Not yet validated live: one fully green sweep
+(`SWEEP_EXIT=0`) on the slim image + the volume; the scheduler's restart reattach is covered by scenario `k`.

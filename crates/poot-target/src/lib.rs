@@ -179,8 +179,11 @@ pub struct AmdArch {
 #[derive(Debug, thiserror::Error)]
 pub enum ArchError {
     /// The ISA name carries no `gfx` token to classify.
-    #[error("could not find a gfx code in AMD ISA name {0:?}")]
-    NoGfxCode(String),
+    #[error("could not find a gfx code in AMD ISA name {isa:?}")]
+    NoGfxCode {
+        /// The ISA name the runtime reported.
+        isa: String,
+    },
 }
 
 impl AmdArch {
@@ -220,7 +223,9 @@ impl AmdArch {
     /// `"gfx1151"`) plus the wavefront size. Returns [`ArchError::NoGfxCode`] if no `gfx<...>` token is
     /// present.
     pub fn from_isa_name(isa: &str, wave: u32) -> Result<Self, ArchError> {
-        let gfx = parse_gfx(isa).ok_or_else(|| ArchError::NoGfxCode(isa.to_string()))?;
+        let gfx = parse_gfx(isa).ok_or_else(|| ArchError::NoGfxCode {
+            isa: isa.to_string(),
+        })?;
         Ok(AmdArch::new(gfx, wave))
     }
 }

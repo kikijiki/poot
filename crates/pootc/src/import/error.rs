@@ -9,19 +9,19 @@ use poot_kernel_ir as kir;
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ImportError {
     /// The kernel uses something outside the supported subset.
-    #[error("unsupported in kernel: {0}")]
+    #[error("unsupported in kernel")]
     Unsupported(#[from] OutsideSubset),
     /// The kernel's `for` loop is not in a shape the counter-loop rewrite reads.
-    #[error("for-loop: {0}")]
+    #[error("for-loop")]
     ForLoop(#[from] ForLoopShape),
     /// The item has no MIR body.
     #[error("item has no MIR body")]
     NoMirBody,
     /// rustc could not type a callee.
-    #[error("callee type: {0}")]
+    #[error("callee type")]
     CalleeType(#[source] rustc_public::Error),
     /// rustc could not read a constant.
-    #[error("{constant} constant read failed: {source}")]
+    #[error("{constant} constant read failed")]
     ConstantRead {
         /// The constant's type.
         constant: &'static str,

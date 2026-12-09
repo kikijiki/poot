@@ -115,39 +115,7 @@ pub(super) fn schema_found(conn: &Connection) -> Result<SchemaFound> {
 pub(super) fn create_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         r#"
-        CREATE TABLE runs (
-            id          TEXT PRIMARY KEY,
-            created_at  TEXT NOT NULL,
-            updated_at  TEXT NOT NULL,
-            git_ref     TEXT NOT NULL,
-            scenario    TEXT NOT NULL,
-            models      TEXT NOT NULL,   -- comma-separated
-            gpu_types   TEXT NOT NULL,
-            image       TEXT NOT NULL,
-            status      TEXT NOT NULL,
-            pod_id      TEXT,
-            ssh_host    TEXT,
-            ssh_port    INTEGER,
-            kind        TEXT NOT NULL DEFAULT 'sweep',   -- sweep | exec
-            -- the local process that created the run; a run is resumed only once this process is gone
-            owner_hostname    TEXT,
-            owner_pid         INTEGER,
-            owner_boot_id     TEXT,
-            owner_start_ticks TEXT,
-            owner_pid_ns      TEXT,
-            repeats     INTEGER NOT NULL DEFAULT 1,
-            set_id      TEXT             -- the name of the result sets (the failed run this one resumes)
-        );
-        CREATE TABLE model_runs (
-            run_id      TEXT NOT NULL,
-            model       TEXT NOT NULL,
-            setup_done  INTEGER NOT NULL DEFAULT 0,
-            sweep_done  INTEGER NOT NULL DEFAULT 0,
-            pod_run_id  TEXT,
-            gathered    INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (run_id, model)
-        );
-        -- Pods (pool workers and legacy `run` pods until stage 3 moves `run` onto the pool).
+        -- Pods (pool workers; `run` moved onto the pool in ADR-0121 stage 3).
         CREATE TABLE pods (
             id                TEXT PRIMARY KEY,
             gpu_type          TEXT NOT NULL,
@@ -178,7 +146,8 @@ pub(super) fn create_schema(conn: &Connection) -> Result<()> {
             uplink_mbps       REAL,
             probed            INTEGER NOT NULL DEFAULT 0 CHECK (probed IN (0, 1)),
             ssh_fail_count    INTEGER NOT NULL DEFAULT 0,
-            terminated_reason TEXT
+            terminated_reason TEXT,
+            created_for_job   TEXT             -- the queued job this pod was rented for
         );
         CREATE INDEX pods_pool_class_state ON pods (managed_by, class_id, pool_state);
         -- The owner prefix of every pod name (`state_id`) and `scheduler_heartbeat_unix`. `state reset` carries `state_id`.
@@ -236,9 +205,35 @@ pub(super) fn create_schema(conn: &Connection) -> Result<()> {
             created_at            INTEGER NOT NULL,
             updated_at            INTEGER NOT NULL,
             started_at            INTEGER,
-            ended_at              INTEGER
+            ended_at              INTEGER,
+            model                 TEXT,             -- bench: the one model of the job (NULL for exec and hold)
+            set_id                TEXT,             -- bench: the result-set stem `<set id>-<model>`
+            host_identity         TEXT,             -- bench: JSON `Hardware` pinned by the first gathered repeat
+            repeats               INTEGER NOT NULL DEFAULT 1,
+            repeats_gathered      INTEGER NOT NULL DEFAULT 0,
+            attempts_charged      INTEGER NOT NULL DEFAULT 0,  -- failures charged to the job's budget (design 6.3)
+            retry_after           INTEGER           -- a retry_wait job returns to queued at this instant
         );
         CREATE INDEX jobs_class_state ON jobs (class_id, state, created_at);
+        -- One row per attempt of a job: a lease of a pod to the job, or a pod that failed before any lease was
+        -- granted for it. Every failure cause is recorded here (design 4.2, 6.3, SC-017).
+        CREATE TABLE job_attempts (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id           TEXT NOT NULL,
+            attempt_n        INTEGER NOT NULL,
+            pod_id           TEXT,
+            lease_token      INTEGER,
+            host_identity    TEXT,
+            started_at       INTEGER NOT NULL,
+            ended_at         INTEGER,
+            repeats_gathered INTEGER NOT NULL DEFAULT 0,
+            cause            TEXT,             -- NULL while open or when the attempt succeeded
+            detail           TEXT,
+            charged          INTEGER NOT NULL DEFAULT 0 CHECK (charged IN (0, 1)),
+            failure_key      TEXT,
+            UNIQUE (job_id, attempt_n)
+        );
+        CREATE INDEX job_attempts_job ON job_attempts (job_id, attempt_n);
         -- Monotonic fenced leases (design 4.3, 8.3). At most one active lease per pod (invariant 1).
         CREATE TABLE leases (
             token              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -341,12 +336,17 @@ pub(super) fn create_schema(conn: &Connection) -> Result<()> {
         CREATE UNIQUE INDEX pod_holders_current ON pod_holders (pod_id) WHERE held_until IS NULL;
         -- One row per invocation of a spending command (`run`, `exec`), recording the budget and maximum burn
         -- rate the human passed on the command line. Never renews automatically.
+        -- The balance the plan's first create was made against (`baseline_*`, design 5.5: `settle` diffs the
+        -- balance against the ledger from it) is recorded with the first row and never rewritten.
         CREATE TABLE budgets (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            plan_id    TEXT NOT NULL,
-            budget_usd REAL NOT NULL,
-            max_burn   REAL NOT NULL,
-            created_at INTEGER NOT NULL
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            plan_id          TEXT NOT NULL,
+            budget_usd       REAL NOT NULL,
+            max_burn         REAL NOT NULL,
+            created_at       INTEGER NOT NULL,
+            baseline_balance REAL,
+            baseline_mode    TEXT,             -- PREPAID | POSTPAID (the wire spelling of BillingMode)
+            baseline_at      INTEGER
         );
         CREATE INDEX budgets_plan_id ON budgets (plan_id, id);
         -- Each plan's burn limit (`--max-burn-usd-per-hour`, or `--max-price-per-hour` + margin). Lets a
@@ -378,6 +378,14 @@ pub(super) fn create_schema(conn: &Connection) -> Result<()> {
             clear_reason TEXT,
             CHECK (pod_id IS NULL OR kind = 'teardown'),
             CHECK ((cleared_at IS NULL) = (clear_reason IS NULL))
+        );
+        -- Hosts a probe failure or a host fault recorded (design 4.6, stage 4): a new pod that lands on a
+        -- live key is discarded at its first probe. `until` is the 24-hour window's end; expired rows are
+        -- pruned by the next record.
+        CREATE TABLE host_keys (
+            key    TEXT PRIMARY KEY,
+            until  INTEGER NOT NULL,
+            reason TEXT NOT NULL
         );
         "#,
     )?;

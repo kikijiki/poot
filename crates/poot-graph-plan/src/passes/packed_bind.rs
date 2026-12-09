@@ -192,7 +192,7 @@ pub enum PackedBindError {
         reason: ExpertStackRefusal,
     },
     /// The rewrite produced a graph the edit check refused.
-    #[error("binding packed constant {name} produced an invalid graph: {source}")]
+    #[error("binding packed constant {name} produced an invalid graph")]
     Graph {
         /// Name of the constant.
         name: String,

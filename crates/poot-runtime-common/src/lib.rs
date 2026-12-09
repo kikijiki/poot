@@ -120,6 +120,19 @@ pub fn checked_copy_range(
     })
 }
 
+/// One error and its causes in one line, for a presenter that prints a diagnostic: a message names what
+/// failed and `source()` carries the cause, so the chain is rendered exactly once.
+pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
 /// The refusals a typed copy or allocation can raise, as constructors a runtime's own error enum
 /// implements. The checks live here once ([`checked_layout`], [`checked_copy`], [`checked_byte_range`]);
 /// a runtime keeps only its error type and the mapping onto it.
@@ -576,5 +589,25 @@ mod device_backend_tests {
                 backend.variable()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod error_chain_tests {
+    use super::error_chain;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("outer")]
+    struct Outer(#[from] Inner);
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("inner")]
+    struct Inner(#[source] std::io::Error);
+
+    /// Each link appears once, in order: a presenter that prints a chain names the cause once.
+    #[test]
+    fn error_chain_prints_each_link_once() {
+        let error = Outer::from(Inner(std::io::Error::other("root")));
+        assert_eq!(error_chain(&error), "outer: inner: root");
     }
 }

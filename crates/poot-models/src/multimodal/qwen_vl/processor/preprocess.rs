@@ -202,7 +202,7 @@ pub(crate) enum Qwen25VlRawVideoPreprocessError {
     #[error(transparent)]
     Sampling(#[from] Qwen25VlVideoSamplingError),
     /// The caller's frame source failed on a selected frame.
-    #[error("decode Qwen2.5-VL source frame {frame_index}: {source}")]
+    #[error("decode Qwen2.5-VL source frame {frame_index}")]
     Decode {
         /// Source frame index that failed.
         frame_index: usize,

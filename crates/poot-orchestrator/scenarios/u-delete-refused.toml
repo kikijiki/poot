@@ -1,0 +1,67 @@
+# Scenario u (design 9.5): delete refused for hours.
+# The leased pod's GPU dies mid-sweep; the next GPU probe records `HostFault` and terminates the pod
+# around t=600, but every DELETE is refused for 45 minutes, so the pod stays TERMINATING with an alarm
+# once it has been stuck for 30 minutes (t=2400), the pod's own deadline (grant + 1800 s + 900 s
+# margin, t=2838) is what finally deletes it, and the guard's ledger counts its billing the whole time
+# (SC-018's independent-ledger match inside `run_scenario` is what proves the ledger did count it).
+id = "u-delete-refused"
+description = "Delete refused for 45 minutes: TERMINATING, a 30-minute alarm, the pod's own deadline deletes it"
+seed = 119
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 4.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 60
+provision_timeout_s = 900
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+# Pod 1: its GPU dies 450 s after the create, while the sweep runs.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+sweep_duration_secs = 600
+gpu_dies_after_secs = 450
+
+# Pod 2: healthy replacement with a short sweep.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+sweep_duration_secs = 60
+
+[[jobs]]
+id = "job-u"
+kind = "bench"
+class_id = "class-u"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+model = "qwen3-0.6b"
+repeats = 1
+job_budget_secs = 1800
+
+# Every DELETE from t=450 for 45 minutes: the pod's own deadline (t=2838) falls inside the window, so
+# nothing here deletes it.
+[[events]]
+kind = "delete_refused_for"
+at_secs = 450
+duration_secs = 2700
+
+[expect]
+outcome = "completed"
+pods_created_min = 2
+pods_created_max = 2
+max_tick_virtual_secs = 60
+job_states = { "job-u" = "done" }
+causes = [{ job = "job-u", cause = "HostFault", charged = false }]

@@ -86,17 +86,23 @@ struct PootFailure {
 }
 
 impl PootFailure {
-    fn import(kernel: &str, error: impl fmt::Display) -> Self {
+    fn import(kernel: &str, error: &(dyn std::error::Error + 'static)) -> Self {
         Self {
             class: FailureClass::KernelImport,
-            message: format!("kernel {kernel}: {error}"),
+            message: format!(
+                "kernel {kernel}: {}",
+                poot_runtime_common::error_chain(error)
+            ),
         }
     }
 
-    fn lowering(kernel: &str, backend: &str, error: impl fmt::Display) -> Self {
+    fn lowering(kernel: &str, backend: &str, error: &(dyn std::error::Error + 'static)) -> Self {
         Self {
             class: FailureClass::BackendLowering,
-            message: format!("kernel {kernel}, backend {backend}: {error}"),
+            message: format!(
+                "kernel {kernel}, backend {backend}: {}",
+                poot_runtime_common::error_chain(error)
+            ),
         }
     }
 
@@ -168,7 +174,8 @@ fn import_kernel(item: &rustc_public::CrateItem) -> Result<ImportedKernel, PootF
     use rustc_public::CrateDef;
 
     let item_name = item.name();
-    let body = import::import_item(item).map_err(|error| PootFailure::import(&item_name, error))?;
+    let body =
+        import::import_item(item).map_err(|error| PootFailure::import(&item_name, &error))?;
     eprintln!(
         "  {item_name}: imported -> Body {{ {} params, {} locals, {} blocks }}",
         body.param_count,
@@ -220,7 +227,7 @@ fn stage_artifact_set(
         ] {
             let artifact_name = format!("{}.{}", kernel.source_name, extension);
             poot_codegen::compile(&kernel.body, target, &stage.path().join(&artifact_name))
-                .map_err(|error| PootFailure::lowering(&kernel.item_name, backend, error))?;
+                .map_err(|error| PootFailure::lowering(&kernel.item_name, backend, &error))?;
             files.push(artifact_name);
         }
         eprintln!(
@@ -579,7 +586,7 @@ fn publication_failure(
                 "{cause}; rollback failed: {}; recovery data retained at {}{naming}",
                 faults
                     .iter()
-                    .map(ToString::to_string)
+                    .map(|fault| poot_runtime_common::error_chain(fault))
                     .collect::<Vec<_>>()
                     .join(", "),
                 recovery.display()
@@ -590,7 +597,7 @@ fn publication_failure(
 
 /// A file a rollback could not put back as it was.
 #[derive(Debug, thiserror::Error)]
-#[error("{step} {}: {source}", .destination.display())]
+#[error("{step} {}", .destination.display())]
 struct RollbackFault {
     step: &'static str,
     destination: PathBuf,
@@ -805,7 +812,10 @@ mod publication_regressions {
                     .expect_err("injected restore failure must fail");
             assert!(
                 failure.message.contains("rollback failed")
-                    && failure.message.contains("recovery data retained at")
+                    && failure.message.contains("injected rollback failure")
+                    && failure.message.contains("recovery data retained at"),
+                "{}",
+                failure.message
             );
             let recovery: Vec<_> = std::fs::read_dir(out.path())
                 .unwrap()

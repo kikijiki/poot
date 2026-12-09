@@ -1,0 +1,55 @@
+# LocalFault 30-minute bound (design 6.3): this machine fails while the sweep is polled, the job is
+# paused with its lease and its pod kept (results may exist only on the pod), and the hard-stop order
+# for the pod runs exactly at the 30-minute end of the hold: the job ends `LocalFault`, never charged.
+# Mutation: let the hold run past 30 minutes (drop the expiry check) and this scenario fails on the
+# job end time and never settles.
+id = "lf-hold-bounded"
+description = "LocalFault: the job is paused with its lease for at most 30 minutes, then the hard stop"
+seed = 130
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 5.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 120
+provision_timeout_s = 900
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+sweep_duration_secs = 4000
+
+[[jobs]]
+id = "job-lf-hold"
+kind = "bench"
+class_id = "class-lf"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+model = "qwen3-0.6b"
+repeats = 1
+job_budget_secs = 4000
+
+# This machine fails while the sweep is polled, from t=2100 (well into the sweep) for 10 minutes.
+[[events]]
+kind = "local_fault"
+at_secs = 2100
+duration_secs = 600
+
+[expect]
+pods_created_min = 1
+pods_created_max = 1
+max_tick_virtual_secs = 60
+job_states = { "job-lf-hold" = "failed" }
+causes = [{ job = "job-lf-hold", cause = "LocalFault", charged = false }]

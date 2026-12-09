@@ -1,0 +1,52 @@
+# Scenario y (design 9.5): a deadline firing during a lease cannot happen for an admitted job - the
+# grant deadline is at least grant + job budget (SC-014). This scenario forces a too-short pod-side
+# deadline under a live lease and expects the per-tick checker to fail: the checker guards the guard.
+# The test asserts the run FAILS with the invariant-3 message; if the checker's leased-deadline check
+# were removed, the scenario would pass and that test would go red.
+id = "y-deadline-during-lease"
+description = "A forced too-short deadline under a live lease: the checker must fail (it guards the guard)"
+seed = 120
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 4.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 60
+provision_timeout_s = 900
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+exec_duration_secs = 600
+
+[[jobs]]
+id = "job-y"
+kind = "exec"
+class_id = "class-y"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo y"
+job_budget_secs = 1800
+
+# While the lease is live, the pod's side deadline is rewritten to grant + 120 s, far short of the
+# 1800 s budget the grant admitted: no admitted job can produce this state, so only the checker can.
+[[events]]
+kind = "short_lease_deadline"
+at_secs = 150
+pod_index = 0
+deadline_secs = 120
+
+[expect]
+expect_invariant_failure = "invariant 3: leased pod"

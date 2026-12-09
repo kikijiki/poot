@@ -133,9 +133,10 @@ fn aie_core_refuses_a_constant_table() {
         terminator: Terminator::Return,
     }];
     let error = emit_llvm_ir(&body, CodegenTarget::AieCore).unwrap_err();
+    let cause = std::error::Error::source(&error).expect("the refusal names its cause");
     assert!(
-        error.to_string().contains("constant tables on AIE-core"),
-        "{error}"
+        cause.to_string().contains("constant tables on AIE-core"),
+        "{cause}"
     );
 }
 

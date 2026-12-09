@@ -1,0 +1,56 @@
+# Design 9.5 row i, same-account peer spend (POOT-1739): a foreign pod belongs to another DB on THIS account, so
+# its charges land on this balance while its owner is not in this database's ledger. One plan runs and drains; the
+# peer bills through the whole window. The drain reconcile compares the balance fall with this database's ledger
+# and latches `mismatch` (design 5.5: the conservative direction - a false halt, never a missed one). The peer is
+# never touched (invariant 3).
+id = "fp-peer-spend"
+description = "A same-account peer pod bills through a plan's drain: the reconcile latches mismatch"
+seed = 1740
+balance_usd = 25.0
+billing_mode = "PREPAID"
+budget_usd = 5.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 120
+provision_timeout_s = 900
+idle_ttl_secs = 4000
+tick_secs = 30
+
+# Another DB's pod on the same account: it bills this balance and must never be adopted or deleted.
+[[foreign_pods]]
+id = "foreign-pod-fp"
+name = "peer-orchestrator-pod"
+bills_balance = true
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 5.0
+exec_duration_secs = 5
+
+[[jobs]]
+id = "job-fp"
+kind = "exec"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo peer"
+job_budget_secs = 1800
+
+[expect]
+outcome = "halted"
+expect_halt = "mismatch"
+pods_created_min = 1
+pods_created_max = 1
+max_tick_virtual_secs = 60
+job_states = { "job-fp" = "done" }

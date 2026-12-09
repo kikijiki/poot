@@ -32,6 +32,42 @@ pub(crate) struct UploadJob {
     pub(crate) deadline: Deadline,
 }
 
+/// Spec for starting one background copy of a result-set directory off the pod.
+#[derive(Debug, Clone)]
+pub(crate) struct FetchJob {
+    pub(crate) db_op_id: i64,
+    pub(crate) pod_id: String,
+    pub(crate) endpoint: Option<(String, u16, String, PathBuf)>,
+    /// The set's directory on the pod.
+    pub(crate) remote_dir: String,
+    /// The local directory the pod's directory is copied into (its parent: the copy keeps its own name).
+    pub(crate) local_dir: PathBuf,
+    pub(crate) deadline: Deadline,
+}
+
+/// One queued background transfer.
+#[derive(Debug, Clone)]
+enum Task {
+    Upload(UploadJob),
+    Fetch(FetchJob),
+}
+
+impl Task {
+    fn db_op_id(&self) -> i64 {
+        match self {
+            Self::Upload(job) => job.db_op_id,
+            Self::Fetch(job) => job.db_op_id,
+        }
+    }
+
+    fn pod_id(&self) -> &str {
+        match self {
+            Self::Upload(job) => &job.pod_id,
+            Self::Fetch(job) => &job.pod_id,
+        }
+    }
+}
+
 /// Polled status of a tracked background transfer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TransferStatus {
@@ -45,6 +81,8 @@ pub(crate) enum TransferStatus {
 pub(crate) trait TransferPool {
     /// Enqueue an upload (never blocks the caller).
     fn enqueue_upload(&mut self, job: UploadJob, now: Tick);
+    /// Enqueue a copy of a result-set directory off the pod (never blocks the caller).
+    fn enqueue_fetch(&mut self, job: FetchJob, now: Tick);
     /// Cancel one queued or in-flight transfer by `db_op_id`.
     fn cancel(&mut self, db_op_id: i64);
     /// Cancel every queued or in-flight transfer targeting `pod_id`.
@@ -53,6 +91,9 @@ pub(crate) trait TransferPool {
     /// entries once observed.
     fn poll(&mut self, now: Tick) -> HashMap<i64, TransferStatus>;
 }
+
+/// Bytes the simulated pod reports for one result-set copy (a few rows and a report).
+const SIM_SET_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Simulated [`TransferPool`] backed by [`BackgroundOpRunner`] and [`SimWorld`] (zero real sleeps/threads).
 pub(crate) struct SimTransferPool {
@@ -85,6 +126,23 @@ impl TransferPool for SimTransferPool {
             },
             job.sha256,
             job.remote_path,
+        );
+        self.op_map.insert(job.db_op_id, sim_id);
+    }
+
+    fn enqueue_fetch(&mut self, job: FetchJob, now: Tick) {
+        if self.op_map.contains_key(&job.db_op_id) {
+            return;
+        }
+        let sim_id = self.runner.start_fetch(
+            TransferRequest {
+                pod_id: job.pod_id,
+                total_bytes: SIM_SET_BYTES,
+                now,
+                deadline: job.deadline,
+            },
+            job.remote_dir,
+            job.local_dir.to_string_lossy().into_owned(),
         );
         self.op_map.insert(job.db_op_id, sim_id);
     }
@@ -136,7 +194,7 @@ impl TransferPool for SimTransferPool {
 }
 
 struct SharedQueue {
-    tasks: VecDeque<UploadJob>,
+    tasks: VecDeque<Task>,
     statuses: HashMap<i64, TransferStatus>,
     pod_ops: HashMap<i64, String>,
     cancelled: HashSet<i64>,
@@ -175,6 +233,22 @@ impl LocalTransferPool {
     }
 }
 
+impl LocalTransferPool {
+    fn enqueue(&mut self, task: Task) {
+        let (lock, cv) = &*self.shared;
+        let mut q = lock.lock().unwrap();
+        let id = task.db_op_id();
+        if q.statuses.contains_key(&id) {
+            return;
+        }
+        q.cancelled.remove(&id);
+        q.pod_ops.insert(id, task.pod_id().to_string());
+        q.statuses.insert(id, TransferStatus::Queued);
+        q.tasks.push_back(task);
+        cv.notify_one();
+    }
+}
+
 impl Drop for LocalTransferPool {
     fn drop(&mut self) {
         {
@@ -189,6 +263,50 @@ impl Drop for LocalTransferPool {
     }
 }
 
+/// Run one transfer to its end over a fresh [`SshShell`] and report how it ended.
+fn run_task(task: &Task, clock: &Arc<dyn Clock + Send + Sync>) -> TransferStatus {
+    let (endpoint, deadline) = match task {
+        Task::Upload(job) => (&job.endpoint, job.deadline),
+        Task::Fetch(job) => (&job.endpoint, job.deadline),
+    };
+    let Some((host, port, ssh_key, known_hosts)) = endpoint else {
+        return TransferStatus::Failed(PodError::Unreachable(format!(
+            "pod {} has no SSH endpoint",
+            task.pod_id()
+        )));
+    };
+    let ep = ssh::Endpoint::new(host.clone(), *port, ssh_key.clone(), known_hosts.clone());
+    let shell = SshShell::new(ep, Arc::clone(clock));
+    let reply = match task {
+        Task::Upload(job) => shell.run(
+            PodOp::Upload {
+                local: &job.local_path,
+                remote: &job.remote_path,
+                sha256: &job.sha256,
+            },
+            deadline,
+        ),
+        Task::Fetch(job) => shell.run(
+            PodOp::FetchSet {
+                remote: &job.remote_dir,
+                local: &job.local_dir,
+            },
+            deadline,
+        ),
+    };
+    match reply {
+        Ok(PodReply::Uploaded { bytes, cached }) => TransferStatus::Completed { bytes, cached },
+        Ok(PodReply::FetchedSet { bytes }) => TransferStatus::Completed {
+            bytes,
+            cached: false,
+        },
+        Ok(other) => TransferStatus::Failed(PodError::Parse(format!(
+            "unexpected transfer reply: {other:?}"
+        ))),
+        Err(err) => TransferStatus::Failed(err),
+    }
+}
+
 fn worker_loop(shared: Arc<(Mutex<SharedQueue>, Condvar)>, clock: Arc<dyn Clock + Send + Sync>) {
     loop {
         let task = {
@@ -200,76 +318,47 @@ fn worker_loop(shared: Arc<(Mutex<SharedQueue>, Condvar)>, clock: Arc<dyn Clock 
             if q.shutdown && q.tasks.is_empty() {
                 return;
             }
-            let Some(u) = q.tasks.pop_front() else {
+            let Some(task) = q.tasks.pop_front() else {
                 continue;
             };
-            if q.cancelled.remove(&u.db_op_id) {
+            if q.cancelled.remove(&task.db_op_id()) {
                 continue;
             }
             q.statuses.insert(
-                u.db_op_id,
+                task.db_op_id(),
                 TransferStatus::Running {
                     transferred_bytes: 0,
                 },
             );
-            u
+            task
         };
-
-        let res = match task.endpoint {
-            Some((host, port, ssh_key, known_hosts)) => {
-                let ep = ssh::Endpoint::new(host, port, ssh_key, known_hosts);
-                let shell = SshShell::new(ep, Arc::clone(&clock));
-                shell.run(
-                    PodOp::Upload {
-                        local: &task.local_path,
-                        remote: &task.remote_path,
-                        sha256: &task.sha256,
-                    },
-                    task.deadline,
-                )
-            }
-            None => Err(PodError::Unreachable(format!(
-                "pod {} has no SSH endpoint",
-                task.pod_id
-            ))),
-        };
-        let status = match res {
-            Ok(PodReply::Uploaded { bytes, cached }) => TransferStatus::Completed { bytes, cached },
-            Ok(other) => TransferStatus::Failed(PodError::Parse(format!(
-                "unexpected upload reply: {other:?}"
-            ))),
-            Err(err) => TransferStatus::Failed(err),
-        };
+        let db_op_id = task.db_op_id();
+        let status = run_task(&task, &clock);
 
         let (lock, _) = &*shared;
         let mut q = lock.lock().unwrap();
-        if q.cancelled.remove(&task.db_op_id) {
-            q.statuses.remove(&task.db_op_id);
-            q.pod_ops.remove(&task.db_op_id);
+        if q.cancelled.remove(&db_op_id) {
+            q.statuses.remove(&db_op_id);
+            q.pod_ops.remove(&db_op_id);
         } else {
-            q.statuses.insert(task.db_op_id, status);
+            q.statuses.insert(db_op_id, status);
         }
     }
 }
 
 impl TransferPool for LocalTransferPool {
     fn enqueue_upload(&mut self, job: UploadJob, _now: Tick) {
-        let (lock, cv) = &*self.shared;
-        let mut q = lock.lock().unwrap();
-        if q.statuses.contains_key(&job.db_op_id) {
-            return;
-        }
-        q.cancelled.remove(&job.db_op_id);
-        q.pod_ops.insert(job.db_op_id, job.pod_id.clone());
-        q.statuses.insert(job.db_op_id, TransferStatus::Queued);
-        q.tasks.push_back(job);
-        cv.notify_one();
+        self.enqueue(Task::Upload(job));
+    }
+
+    fn enqueue_fetch(&mut self, job: FetchJob, _now: Tick) {
+        self.enqueue(Task::Fetch(job));
     }
 
     fn cancel(&mut self, db_op_id: i64) {
         let (lock, _) = &*self.shared;
         let mut q = lock.lock().unwrap();
-        q.tasks.retain(|t| t.db_op_id != db_op_id);
+        q.tasks.retain(|t| t.db_op_id() != db_op_id);
         let was_running = matches!(
             q.statuses.get(&db_op_id),
             Some(TransferStatus::Running { .. })
@@ -290,7 +379,7 @@ impl TransferPool for LocalTransferPool {
             .filter(|(_, p)| p.as_str() == pod_id)
             .map(|(&id, _)| id)
             .collect();
-        q.tasks.retain(|t| t.pod_id != pod_id);
+        q.tasks.retain(|t| t.pod_id() != pod_id);
         for id in ids {
             let was_running = matches!(q.statuses.get(&id), Some(TransferStatus::Running { .. }));
             q.statuses.remove(&id);

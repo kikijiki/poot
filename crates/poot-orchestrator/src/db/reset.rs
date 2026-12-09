@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::OpenFlags;
 
 use super::core::{create_schema, schema_found};
-use super::runs::OwnerLiveness;
+use super::owner::{ExecOwner, OwnerLiveness};
 use super::{Connection, Db, Halt, HaltKind, PodOwnerPrefix, Result, SchemaFound, params};
 use crate::clock::LISTING_GRACE_SECS;
 
@@ -152,6 +152,44 @@ impl ResetSource {
         }
     }
 
+    /// The unfinished `runs` of an old schema whose recorded owner process is alive on this machine.
+    fn live_run_owners(&self) -> Result<Vec<String>> {
+        let mut statement = self.old.conn.prepare(
+            "SELECT id, owner_hostname, owner_pid, owner_boot_id, owner_start_ticks, owner_pid_ns FROM runs
+             WHERE status NOT IN ('done','failed','aborted','cancelled','abandoned')
+               AND status NOT LIKE 'incomplete%'",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let owner = match (
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ) {
+                (Some(hostname), Some(pid), Some(boot_id), Some(start_ticks), Some(pid_ns)) => {
+                    Some(ExecOwner {
+                        hostname,
+                        pid,
+                        boot_id,
+                        start_ticks,
+                        pid_ns,
+                    })
+                }
+                _ => None,
+            };
+            Ok((row.get::<_, String>(0)?, owner))
+        })?;
+        let mut live = Vec::new();
+        for row in rows {
+            let (run, owner) = row?;
+            if owner.is_some_and(|o| o.local_liveness() == OwnerLiveness::Live) {
+                live.push(run);
+            }
+        }
+        Ok(live)
+    }
+
     /// Read what decides the reset. A table an old schema does not have holds nothing: schema 4 kept creates
     /// in `spend_creates` (a NULL `pod_id` was a create with no answer) and its one halt in `spend_halt`.
     /// Both sets of tables are read when a file has both (an older build opened it again after a switch), and
@@ -236,17 +274,9 @@ impl ResetSource {
         }
         // Carried in the order they were latched.
         halts.sort_by_key(|halt| halt.at);
+        // Schemas up to 10 kept one `runs` row per sweep or exec, with the local process that drove it.
         let mut live_runs = if self.has_column("runs", "owner_pid_ns")? {
-            self.old
-                .unfinished_run_owners()?
-                .into_iter()
-                .filter(|(_, owner)| {
-                    owner
-                        .as_ref()
-                        .is_some_and(|o| o.local_liveness() == OwnerLiveness::Live)
-                })
-                .map(|(run, _)| run)
-                .collect()
+            self.live_run_owners()?
         } else {
             Vec::new()
         };

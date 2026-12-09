@@ -9,6 +9,6 @@ pub(crate) mod transfers;
 
 pub(crate) use client::{cmd_exec_pool, cmd_hold, cmd_release, cmd_scheduler};
 pub(crate) use decide::{DEFAULT_IDLE_TTL_SECS, SchedulerPolicy};
-pub(crate) use engine::{PodShellFactory, Scheduler, SchedulerConfig};
+pub(crate) use engine::{ActionBoundary, PodShellFactory, Scheduler, SchedulerConfig};
 pub(crate) use leader::{LeaderAcquire, acquire_leader};
 pub(crate) use transfers::SimTransferPool;

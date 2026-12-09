@@ -96,22 +96,23 @@ unsafe extern "C" {
 /// An XRT call failed. The text is XRT's own (the exception's `what()`), prefixed by the shim with the
 /// operation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{message}")]
+#[error("{xrt}")]
 pub struct XrtError {
-    message: String,
+    /// XRT's own text, or the shim's note when the call never reached XRT.
+    xrt: String,
 }
 
 impl XrtError {
     fn from_buffer(buffer: &[u8; ERR_LEN]) -> Self {
         let end = buffer.iter().position(|&b| b == 0).unwrap_or(ERR_LEN);
         Self {
-            message: String::from_utf8_lossy(&buffer[..end]).into_owned(),
+            xrt: String::from_utf8_lossy(&buffer[..end]).into_owned(),
         }
     }
 
     fn new(message: impl Into<String>) -> Self {
         Self {
-            message: message.into(),
+            xrt: message.into(),
         }
     }
 }

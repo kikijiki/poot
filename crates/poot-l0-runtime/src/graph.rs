@@ -358,7 +358,9 @@ impl L0Context {
     /// must not trust the device or free the recording's buffers.
     pub fn execute(&self, recording: &L0Recording, timeout: Duration) -> Result<(), L0Error> {
         if !recording.0.list.context.same(self) {
-            return Err(L0Error::ForeignResource { what: "recording" });
+            return Err(L0Error::ForeignResource {
+                resource: "recording",
+            });
         }
         let mut lists = [recording.0.list.list];
         // SAFETY: the queue is live, `lists` holds one closed list, and no fence is used.
@@ -528,11 +530,11 @@ impl L0RecordingBuilder {
         })?;
         let list = self.list()?;
         if !list_context(self).same(&context) {
-            return Err(L0Error::ForeignResource { what: "graph" });
+            return Err(L0Error::ForeignResource { resource: "graph" });
         }
         for (index, buffer) in buffers.iter().enumerate() {
             if !buffer.belongs_to(&context) {
-                return Err(L0Error::ForeignResource { what: "buffer" });
+                return Err(L0Error::ForeignResource { resource: "buffer" });
             }
             let index = u32::try_from(index).expect("a graph has fewer than 2^32 arguments");
             // SAFETY: the graph is live and the pointer is a host allocation of this context; the driver
@@ -562,7 +564,7 @@ impl L0RecordingBuilder {
         let list = self.list()?;
         let context = list_context(self).clone();
         if !dst.belongs_to(&context) || !src.belongs_to(&context) {
-            return Err(L0Error::ForeignResource { what: "buffer" });
+            return Err(L0Error::ForeignResource { resource: "buffer" });
         }
         if dst.is_empty() {
             return Ok(());

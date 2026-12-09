@@ -38,6 +38,8 @@ export type RunView = {
   git_ref: string;
   gpu_types: string;
   image: string;
+  // Every job of the plan: the pool names the job a pod runs in `pods[].current_run`.
+  job_ids: string[];
   pod_id: string | null;
   ssh_host: string | null;
   ssh_port: number | null;
@@ -78,6 +80,7 @@ export type Pod = {
   status: PodStatus;
   ssh_host: string | null;
   ssh_port: number | null;
+  // The job the pool leased to this pod (a `jobs.id`, of the plan's `job_ids`), or null.
   current_run: string | null;
   created_at: string;
   updated_at: string;

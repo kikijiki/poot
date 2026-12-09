@@ -1,0 +1,71 @@
+# Scenario aa (design 9.5): the key is lost after a reboot.
+# The environment key stops answering (401) while nothing here can delete anything: the scheduler
+# latches the `key` halt on the first 401, the halt refuses every create (the second class's job never
+# gets a pod and ends by its give-up bound), and the halt stays latched. The watchdog half of aa - the
+# watchdog's durable key still deletes past-deadline pods - is tested at the real `watchdog_at` entry
+# point in `workflow::watchdog::tests::aa_key_lost_after_reboot...`.
+id = "aa-key-lost-after-reboot"
+description = "401 after a reboot: key halt latched, no further create, the latch stays"
+seed = 123
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 4.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 60
+provision_timeout_s = 900
+give_up_after_min = 10
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+exec_duration_secs = 30
+
+[[jobs]]
+id = "job-aa1"
+kind = "exec"
+class_id = "class-a"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo aa1"
+job_budget_secs = 1800
+
+# Submitted after the key was lost: the halt refuses its create until its give-up bound ends it.
+[[jobs]]
+id = "job-aa2"
+kind = "exec"
+class_id = "class-b"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo aa2"
+job_budget_secs = 1800
+submit_at_secs = 1300
+
+# The reboot took the environment key: the first pod of the first class is long gone (its idle TTL
+# delete succeeded at ~t=1050), and from here every scheduler read answers 401.
+[[events]]
+kind = "key_lost"
+at_secs = 1200
+
+[expect]
+outcome = "halted"
+expect_halt = "key"
+pods_created_min = 1
+pods_created_max = 1
+max_tick_virtual_secs = 60
+job_states = { "job-aa1" = "done", "job-aa2" = "cancelled" }
+absent_causes = [{ job = "job-aa2", cause = "Capacity" }]

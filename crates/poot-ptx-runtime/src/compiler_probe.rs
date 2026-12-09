@@ -25,8 +25,11 @@ pub struct FunctionRegisters {
 #[derive(Debug, thiserror::Error)]
 pub enum ProbeError {
     /// The driver's JIT refused the module or cannot compile it for this device.
-    #[error("the CUDA JIT refused the module: {0}")]
-    Refused(String),
+    #[error("the CUDA JIT refused the module")]
+    Refused(#[source] DriverError),
+    /// The kernel text or entry name is not a NUL-terminated C string.
+    #[error("the kernel text or entry name holds a NUL byte")]
+    NulByte,
     /// The device or driver failed outside compiling: a context, an attribute query, a lost device.
     #[error(transparent)]
     Device(#[from] PtxError),
@@ -109,9 +112,7 @@ impl PtxCompilerProbe {
         entry: &str,
     ) -> Result<FunctionRegisters, ProbeError> {
         let (Ok(ptx), Ok(entry)) = (CString::new(ptx), CString::new(entry)) else {
-            return Err(ProbeError::Refused(
-                "the kernel text or entry name holds a NUL byte".to_string(),
-            ));
+            return Err(ProbeError::NulByte);
         };
         crate::owner::OwnerCounters::bump(&self.owner.counters.register_probes);
         let outcome = self.owner.with_current(|_| {
@@ -145,6 +146,6 @@ impl PtxCompilerProbe {
                 Err(error) => Err(error),
             }
         })?;
-        outcome.map_err(|error| ProbeError::Refused(error.to_string()))
+        outcome.map_err(ProbeError::Refused)
     }
 }

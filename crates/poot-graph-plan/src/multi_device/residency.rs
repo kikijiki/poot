@@ -338,7 +338,7 @@ pub enum ResidencyPlanError {
     #[error(transparent)]
     Graph(Box<StagedCompileError>),
     /// The passes of one device's compile refused the graph.
-    #[error("device {device:?} does not compile the graph: {source}")]
+    #[error("device {device:?} does not compile the graph")]
     Compile {
         /// The device.
         device: DeviceId,

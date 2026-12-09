@@ -1,0 +1,96 @@
+# Scenario ac (design 9.5): `halt --now` with the scheduler dead.
+# The scheduler process stops (no ticks, no heartbeats), then the CLI's own `halt --now` body latches
+# the `now` halt and deletes every prefixed pod by itself; a job submitted meanwhile gets no pod while
+# the latch is in force (the harness asserts zero pods created while latched), `halt --clear` finds the
+# latch still set and lifts it, and the restarted scheduler then creates the waiting job's pod. A
+# foreign seeded pod is never touched (invariant 3 checks it on every tick).
+id = "ac-halt-now-scheduler-dead"
+description = "halt --now with no scheduler: the CLI deletes every owned pod, the latch stays until cleared"
+seed = 124
+balance_usd = 25.0
+billing_mode = "PREPAID"
+budget_usd = 5.0
+max_burn_usd_per_hour = 3.0
+spend_rate_limit = 80.0
+max_pod_age_min = 120
+provision_timeout_s = 900
+idle_ttl_secs = 900
+give_up_after_min = 20
+
+[[foreign_pods]]
+id = "foreign-pod-ac"
+name = "peer-orchestrator-pod"
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+exec_duration_secs = 30
+
+[[jobs]]
+id = "job-ac-a"
+kind = "exec"
+class_id = "class-a"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 30
+cmd = "echo a"
+job_budget_secs = 1800
+
+[[jobs]]
+id = "job-ac-b"
+kind = "exec"
+class_id = "class-b"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 30
+cmd = "echo b"
+job_budget_secs = 1800
+
+# Submitted while the latch is in force and the scheduler is dead: it must wait for the clear.
+[[jobs]]
+id = "job-ac-c"
+kind = "exec"
+class_id = "class-c"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 30
+cmd = "echo c"
+job_budget_secs = 1800
+submit_at_secs = 400
+
+[[events]]
+kind = "scheduler_stops"
+at_secs = 300
+
+[[events]]
+kind = "halt_now"
+at_secs = 360
+
+[[events]]
+kind = "scheduler_starts"
+at_secs = 520
+
+[[events]]
+kind = "halt_clear"
+at_secs = 600
+
+[expect]
+outcome = "completed"
+pods_created_min = 3
+pods_created_max = 3
+expect_no_halt = true
+max_tick_virtual_secs = 60
+job_states = { "job-ac-a" = "done", "job-ac-b" = "done", "job-ac-c" = "done" }

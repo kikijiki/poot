@@ -1,56 +1,36 @@
 //! The pod operations the workflow needs, and pod-state decisions shared by every command.
 
 use super::{
-    ClaimAdmission, Context, CreateSpec, Db, GpuCatalog, HashMap, IntentOutcome, PathBuf, Pod,
-    PodNotFound, PodOwnerPrefix, PodStatus, ReapProtection, Result, Run, RunPod, anyhow, bail, log,
-    now_secs,
+    Context, CreateSpec, HashMap, PathBuf, Pod, PodOwnerPrefix, ReapProtection, Result, RunPod,
+    anyhow, bail,
 };
 
 /// The RunPod operations that never spend: reads and deletes. Production is [`RunPod`]; tests fake it.
+/// (Reading one pod by id and the price catalog are read by the pool scheduler through [`RunPod`]
+/// itself; no generic workflow path needs them since `run` moved onto the pool.)
 pub(crate) trait PodApi {
-    fn get_pod(&self, id: &str) -> Result<Pod>;
     fn list_pods(&self) -> Result<Vec<Pod>>;
-    /// The GPU catalog with each cloud's hourly price, for pricing a cloud before a create.
-    fn gpu_catalog(&self) -> Result<GpuCatalog>;
     /// A pod that is already gone counts as deleted.
     fn delete_pod(&self, id: &str) -> Result<()>;
 }
 
-/// The operations that spend: renting a pod, and taking over one another run left. Production is the
-/// [`SpendGuard`](crate::runpod::SpendGuard) (no other type can reach Runpod's create); tests fake it.
-pub(crate) trait PodCreate: PodApi {
+/// The operation that spends: renting a pod. Production is the [`SpendGuard`](crate::runpod::SpendGuard)
+/// (no other type can reach Runpod's create); tests fake it. The per-tick account duties a legacy `run` needed
+/// this trait for moved to the pool scheduler (ADR-0121 stage 3).
+pub(crate) trait PodCreate {
     /// Rent a pod. A [`CreateHold`](crate::runpod::CreateHold) error is a wait: an open create intent, this
     /// call's own or an earlier one of its GPU class, stands in the way.
     fn create_pod(&self, spec: &CreateSpec<'_>) -> Result<Pod>;
-    /// One look at the account between polls: spend rate, due create intents, pod ages, the hard stop of a
-    /// latched halt.
-    fn tick(&self) -> Result<()>;
-    /// Where create intent `intent` stands, after resolving whatever a pod list can resolve now.
-    fn intent_outcome(&self, intent: i64) -> Result<IntentOutcome>;
-    /// The spend half of one [`Db::claim_pod`], built right before it.
-    fn claim_admission(&self) -> ClaimAdmission<'_>;
 }
 
 impl PodApi for RunPod {
-    fn get_pod(&self, id: &str) -> Result<Pod> {
-        RunPod::get_pod(self, id)
-    }
     fn list_pods(&self) -> Result<Vec<Pod>> {
         RunPod::list_pods(self)
-    }
-    fn gpu_catalog(&self) -> Result<GpuCatalog> {
-        RunPod::gpu_catalog(self)
     }
     fn delete_pod(&self, id: &str) -> Result<()> {
         RunPod::delete_pod(self, id)
     }
 }
-
-/// Prepend to on-pod commands that need uv / hf / the poot bin / cuda. A non-interactive ssh shell gets
-/// sshd's reset PATH (it ignores the image ENV), so these dirs are missing; restore them. `$PATH` is
-/// expanded by the remote shell, not locally.
-pub(super) const POD_PATH: &str =
-    "export PATH=\"/root/.local/bin:/root/.cargo/bin:/usr/local/cuda/bin:$PATH\"; ";
 
 /// Which pods to terminate from one cloud snapshot: those named under `owner` (this state
 /// database's pods), minus the ones the DB protection snapshot covers. Normal reap excludes recorded pod
@@ -73,61 +53,6 @@ pub(crate) fn reap_targets(
         .collect()
 }
 
-/// What to say when a command ends while the create of pod `pod_name` has no known outcome: the pod may exist,
-/// and nothing is armed on it that would remove it.
-pub(super) fn unresolved_create_warning(pod_name: &str) -> String {
-    format!(
-        "WARNING: pod {pod_name} may be billing: its create has no known outcome, so it has no pod-side TTL. Run \
-         `poot-orchestrator reap` 2 minutes from now or later; it finds the pod and deletes it once its run has \
-         ended"
-    )
-}
-
-/// Say [`unresolved_create_warning`] for every open create intent of `run_id`. Returns whether there may be
-/// one. Purely read-only (never writes to `state_meta`), so a contending writer cannot block signal teardown.
-pub(super) fn warn_unresolved_creates(db: &Db, run_id: &str) -> bool {
-    let read = db.open_intents().and_then(|open| {
-        let mine: Vec<_> = open
-            .into_iter()
-            .filter(|intent| intent.plan_id == run_id)
-            .collect();
-        if mine.is_empty() {
-            return Ok((None, mine));
-        }
-        Ok((db.existing_pod_owner_prefix()?, mine))
-    });
-    match read {
-        Ok((owner, mine)) => {
-            let mut warned = false;
-            for intent in mine {
-                let pod_name = match &owner {
-                    Some(owner) => owner.intent_name(intent.id),
-                    None => format!("intent i{}", intent.id),
-                };
-                log(unresolved_create_warning(&pod_name));
-                warned = true;
-            }
-            warned
-        }
-        Err(e) => {
-            log(format!(
-                "WARNING: could not look for an unresolved create of {run_id} ({e:#}): a pod of it may be \
-                 billing. Run `poot-orchestrator reap` 2 minutes from now or later"
-            ));
-            true
-        }
-    }
-}
-
-/// Say which runs of gone processes a claim of `pod_id` by `taker` ended ([`Db::claim_pod`]).
-pub(super) fn log_taken_from(aborted: &[String], pod_id: &str, taker: &str) {
-    for run in aborted {
-        log(format!(
-            "run {run}, whose process is gone, is aborted: its pod {pod_id} is run {taker}'s now"
-        ));
-    }
-}
-
 /// Delete a pod through the API. Callers record the pod as gone only after this returns `Ok`.
 pub(crate) fn delete_pod_confirmed<P: PodApi + ?Sized>(pods: &P, pod_id: &str) -> Result<()> {
     pods.delete_pod(pod_id).with_context(|| {
@@ -140,75 +65,6 @@ pub(crate) fn delete_pod_confirmed<P: PodApi + ?Sized>(pods: &P, pod_id: &str) -
 
 /// Delete a pod, then mark its `pods` record terminated. If the API refuses the delete the record stays
 /// live and the error is returned.
-pub(super) fn terminate_recorded_pod<P: PodApi + ?Sized>(
-    db: &Db,
-    pods: &P,
-    pod_id: &str,
-) -> Result<()> {
-    delete_pod_confirmed(pods, pod_id)?;
-    db.pod_confirmed_deleted(pod_id, now_secs())
-}
-
-#[derive(Debug, PartialEq)]
-pub(crate) enum Resume {
-    /// reuse this run; its pod is alive at (host, port).
-    Reattach(String, u16),
-    /// reuse this run once its pod publishes its endpoint: the pod is still booting, and a second one beside it
-    /// would be paid for twice.
-    AwaitBoot,
-    /// reuse this run; it never provisioned a (live) pod - start the pod phase fresh.
-    Reprovision,
-    /// the run had a pod that RunPod says is gone; the in-flight sweep is lost - abort it and go on.
-    AbortStale,
-    /// RunPod could not say: the pod is not known to be gone, so the run and its pod are left alone.
-    Leave,
-}
-
-/// What RunPod says about a run's recorded pod.
-#[derive(Debug, PartialEq)]
-pub(crate) enum PodState {
-    /// Running with its SSH endpoint published.
-    Ready(String, u16),
-    /// Running without an endpoint yet, inside its provision window: still booting.
-    Booting,
-    /// RunPod says 404, or the pod is EXITED/TERMINATED, or it never published an endpoint in its window.
-    Gone,
-    /// The API call failed for any other reason: nothing is known about the pod.
-    Unknown,
-}
-
-/// Classify a recorded pod. Only a definite answer makes it [`PodState::Gone`]; a pod that is still inside
-/// `within_provision_window` and has no endpoint yet is booting, not gone.
-pub(crate) fn pod_state<P: PodApi + ?Sized>(
-    api: &P,
-    pod_id: &str,
-    within_provision_window: bool,
-) -> PodState {
-    match api.get_pod(pod_id) {
-        Err(e) if e.downcast_ref::<PodNotFound>().is_some() => PodState::Gone,
-        Err(_) => PodState::Unknown,
-        Ok(pod) if matches!(pod.status, PodStatus::Exited | PodStatus::Terminated) => {
-            PodState::Gone
-        }
-        Ok(pod) => match pod.ssh_endpoint() {
-            Some((host, port)) => PodState::Ready(host, port),
-            None if within_provision_window => PodState::Booting,
-            None => PodState::Gone,
-        },
-    }
-}
-
-/// Decide how to handle a resumable run, given what RunPod says about its recorded pod.
-pub(crate) fn resume_decision(run: &Run, pod: PodState) -> Resume {
-    match (&run.pod_id, pod) {
-        (Some(_), PodState::Ready(h, p)) => Resume::Reattach(h, p),
-        (Some(_), PodState::Gone) => Resume::AbortStale,
-        (Some(_), PodState::Booting) => Resume::AwaitBoot,
-        (Some(_), PodState::Unknown) => Resume::Leave,
-        (None, _) => Resume::Reprovision,
-    }
-}
-
 /// Parse one `--env KEY=VAL` argument; the value may contain `=`.
 pub(crate) fn parse_env_pair(raw: &str) -> Result<(String, String)> {
     let (k, v) = raw

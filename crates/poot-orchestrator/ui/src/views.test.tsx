@@ -103,6 +103,21 @@ test('pods lists live pods first and folds the terminated ones', () => {
   assert.match(html(<Pods state={ready({runs: [], pods: []})} now={NOW} onOpen={noop} onRetry={noop} />), /No live pods/);
 });
 
+test('the pods table joins a pod to the plan of the job it runs, not by plan id', () => {
+  // Plan P holds pod-old (its first job's pod) while its second job runs on pod-new: pods.current_run names that
+  // job, so only the job-id join can point pod-new's row at P.
+  const planId = 'run-1792810000-abc123';
+  const plan = {...RUNS[0], id: planId, pod_id: 'pod-old', job_ids: [`${planId}-old`, `${planId}-qwen3-4b`]};
+  const busy = {...PODS[0], id: 'pod-new', current_run: `${planId}-qwen3-4b`};
+  const idle = {...PODS[0], id: 'pod-idle', status: 'idle' as const, current_run: null};
+  const out = html(<Overview state={ready({runs: [plan], pods: [busy, idle]})} overview={ready(OVERVIEW)} now={NOW} onOpen={noop} onRetry={noop} />);
+  const podsTable = out.slice(out.indexOf('<h2>Pods</h2>'));
+  const row = (id: string) => podsTable.split('</tr>').find((tr) => tr.includes(`>${id}</td>`)) ?? '';
+  const runCell = (id: string) => /<td data-label="Run">([\s\S]*?)<\/td>/.exec(row(id))?.[1] ?? '';
+  assert.match(runCell('pod-new'), /<button[^>]*>…-abc123<\/button>/);
+  assert.equal(runCell('pod-idle'), '<span class="muted">none</span>');
+});
+
 test('the images view and the compare view have empty states', () => {
   assert.match(html(<Images logfiles={[]} selected={null} now={NOW} onSelect={noop} onTriggered={noop} />), /No image builds yet/);
   assert.match(html(<Compare state={ready({runs: [], pods: []})} selected={[]} now={NOW} onSelect={noop} onRetry={noop} />), /Nothing to compare yet/);

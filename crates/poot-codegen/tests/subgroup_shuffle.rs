@@ -53,7 +53,8 @@ fn the_gpu_targets_declare_the_shuffle_and_the_aie_core_does_not() {
         target: BlockId { index: 1 },
     };
     let error = emit_llvm_ir(&body, CodegenTarget::AieCore).unwrap_err();
-    assert!(error.to_string().contains("SubgroupShuffleXor"), "{error}");
+    let cause = std::error::Error::source(&error).expect("the refusal names its cause");
+    assert!(cause.to_string().contains("SubgroupShuffleXor"), "{cause}");
 }
 
 #[test]

@@ -68,7 +68,7 @@ pub(crate) enum ImageError {
     /// The images or the question are the client's to fix.
     #[error(transparent)]
     Refused(#[from] Refused),
-    #[error("the image front end failed: {0}")]
+    #[error("the image front end failed")]
     Failed(#[from] VisionFault),
     /// The wait ended because the client hung up or the server is draining.
     #[error(transparent)]

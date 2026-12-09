@@ -23,7 +23,7 @@ pub enum MaterializeError {
         name: String,
     },
     /// The stored bytes did not form a host tensor of the stored dtype.
-    #[error("dense {dtype} tensor {name}: {source}")]
+    #[error("dense {dtype} tensor {name}")]
     Carrier {
         /// Tensor name.
         name: String,
@@ -33,7 +33,7 @@ pub enum MaterializeError {
         source: CarrierError,
     },
     /// The stored dtype has no f32 decoding.
-    #[error("tensor {name}: {source}")]
+    #[error("tensor {name}")]
     Undecodable {
         /// Tensor name.
         name: String,

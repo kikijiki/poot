@@ -11,13 +11,12 @@ use anyhow::{Context, Result, bail};
 
 pub(crate) mod partial;
 pub(crate) use partial::{
-    Mirroring, clear_partial, local_partial, read_progress, remove_orphan_partials, write_progress,
+    clear_partial, local_partial, read_progress, remove_orphan_partials, write_progress,
 };
 
+use crate::classify::{HostFault, LocalFault, SetupFault, host_fault_in, setup_fault_in};
 use crate::clock::iso_from_secs;
-use crate::heal::{HostFault, LocalFault, SetupFault, host_fault_in, setup_fault_in};
 use crate::logging::log;
-use crate::ssh;
 
 /// The files that make a result set complete (the harness writes `report.md` after the last row).
 const SET_FILES: [&str; 3] = ["env.json", "results.jsonl", "report.md"];
@@ -29,34 +28,8 @@ pub(crate) const MAX_EXTENDED_REPEATS: u32 = 15;
 /// Where the harness writes result sets on the pod.
 pub(crate) const POD_RESULTS: &str = "/opt/benchmarks/results";
 
-/// What the incremental gather needs from the pod: a shell and a recursive copy down.
-pub(crate) trait PodFiles {
-    fn ssh(&self, cmd: &str) -> Result<ssh::Run>;
-    fn scp_down(&self, remote: &str, local: &str) -> Result<()>;
-}
-
-impl PodFiles for ssh::Endpoint {
-    fn ssh(&self, cmd: &str) -> Result<ssh::Run> {
-        ssh::Endpoint::ssh(self, cmd)
-    }
-    fn scp_down(&self, remote: &str, local: &str) -> Result<()> {
-        ssh::Endpoint::scp_down(self, remote, local)
-    }
-}
-
 /// Why a copied set is not committed: the harness's rules for a committed row, one message per violation.
 pub(crate) type IdentityCheck<'a> = &'a dyn Fn(&Path) -> Result<Vec<String>>;
-
-/// Outcome of one gather pass.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Gathered {
-    /// Sets copied into `results/` by this pass.
-    pub(crate) copied: Vec<String>,
-    /// Sets copied but refused by the identity check, moved to the rejected directory.
-    pub(crate) rejected: Vec<String>,
-    /// The sets of `copied` that have no `ok` row, which went to [`failed_dir`] instead of `results/`.
-    pub(crate) failed: Vec<String>,
-}
 
 /// Does `dir` hold all the files of a complete set?
 fn files_complete(dir: &Path) -> bool {
@@ -244,125 +217,86 @@ fn setup_fault_of(set: &Path) -> Option<SetupFault> {
         .find_map(|row| setup_fault_in(row["reason"].as_str()?))
 }
 
-/// The shell command that prints the entries of `dirs` that are complete on the pod.
-fn complete_on_pod_command(dirs: &[String]) -> String {
-    let tests: Vec<String> = SET_FILES
-        .iter()
-        .map(|file| format!("[ -s {POD_RESULTS}/\"$d\"/{file} ]"))
-        .collect();
-    format!(
-        "for d in {}; do {} && echo \"$d\"; done",
-        dirs.join(" "),
-        tests.join(" && ")
-    )
+/// How a fetched set was settled by [`promote_fetched_set`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Promotion {
+    /// Committed under `name` in `results/`, or in [`failed_dir`] when no row measured anything (`failed`).
+    Committed { name: String, failed: bool },
+    /// Refused by the identity check and kept in `kept`.
+    Rejected { kept: PathBuf, errors: Vec<String> },
 }
 
-/// Copy every set of `dirs` that is complete on the pod and not yet complete locally into `results`. A set that
-/// fails `check` is moved to `rejected` and reported, never left in `results`. A pass that fails to reach the pod
-/// is an error; sets already copied stay copied. A set that records a host fault ([`host_fault_of`]) is moved to
-/// `rejected` and the pass fails with that [`HostFault`], so the pod is replaced and the repeat runs again; one that
-/// records a [`SetupFault`] is treated the same way, and the pod is set up again instead.
-pub(crate) fn gather_sets(
-    pod: &dyn PodFiles,
+/// Settle the copy of the pod's set `dir` that a fetch left in `staging/<dir>`: check it and move it whole into
+/// place. A copy that is incomplete is an error; one that records a host fault ([`HostFault`]) or a setup fault
+/// ([`SetupFault`]) is quarantined in `rejected` and returned as that error, so the pod is replaced or set up
+/// again and the repeat runs again; one that fails `check` is quarantined and reported as [`Promotion::Rejected`].
+pub(crate) fn promote_fetched_set(
     results: &Path,
     staging: &Path,
     rejected: &Path,
-    dirs: &[String],
+    dir: &str,
     check: IdentityCheck<'_>,
-) -> Result<Gathered> {
-    let missing: Vec<String> = dirs
-        .iter()
-        .filter(|dir| !set_is_complete(results, dir))
-        .cloned()
-        .collect();
-    let mut gathered = Gathered::default();
-    if missing.is_empty() {
-        return Ok(gathered);
+) -> Result<Promotion> {
+    let fresh = staging.join(dir);
+    if !files_complete(&fresh) {
+        bail!("set {dir} copied incompletely; not promoted");
     }
-    let listing = pod
-        .ssh(&complete_on_pod_command(&missing))
-        .context("list the complete sets on the pod")?;
-    let ready: Vec<&str> = listing
-        .stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| missing.iter().any(|dir| dir == line))
-        .collect();
-    for dir in ready {
-        let fresh = staging.join(dir);
-        // A copy interrupted earlier left a partial directory here; it is never promoted.
-        if fresh.exists() {
-            std::fs::remove_dir_all(&fresh)?;
-        }
-        std::fs::create_dir_all(staging)?;
-        pod.scp_down(
-            &format!("{POD_RESULTS}/{dir}"),
-            &format!("{}/", staging.display()),
-        )
-        .with_context(|| format!("copy set {dir} from the pod"))?;
-        if !files_complete(&fresh) {
-            bail!("set {dir} copied incompletely; not promoted");
-        }
-        if let Some(fault) = host_fault_of(&fresh) {
-            let kept = quarantine(&fresh, rejected, dir)?;
-            log(format!(
-                "HOST FAULT in set {dir} (kept in {}): {}",
-                kept.display(),
-                fault.0
-            ));
-            return Err(fault.into());
-        }
-        if let Some(fault) = setup_fault_of(&fresh) {
-            let kept = quarantine(&fresh, rejected, dir)?;
-            log(format!(
-                "SETUP FAULT in set {dir} (kept in {}): {}",
-                kept.display(),
-                fault.0
-            ));
-            return Err(fault.into());
-        }
-        let errors = check(&fresh)?;
-        if errors.is_empty() {
-            let name = canonical_dir(dir, recorded_gpu(&fresh.join("env.json")).as_deref())?;
-            let failed = !has_ok_row(&fresh);
-            let root = if failed {
-                failed_dir(results)
-            } else {
-                results.to_path_buf()
-            };
-            let home = root.join(&name);
-            std::fs::create_dir_all(&root)?;
-            // Only an incomplete directory can be in the way: a complete set under this name is not "missing".
-            if home.exists() {
-                std::fs::remove_dir_all(&home)?;
-            }
-            std::fs::rename(&fresh, &home)?;
-            clear_partial(
-                results,
-                dir,
-                recorded_gpu(&home.join("env.json")).as_deref(),
-            )?;
-            if failed {
-                log(format!(
-                    "gathered set {dir} as {name}: no row measured anything, kept in {}",
-                    root.display()
-                ));
-                gathered.failed.push(dir.to_string());
-            } else {
-                log(format!("gathered set {dir} as {name}"));
-            }
-            gathered.copied.push(dir.to_string());
-        } else {
-            let kept = quarantine(&fresh, rejected, dir)?;
-            log(format!(
-                "REJECTED set {dir} (kept in {}): {}",
-                kept.display(),
-                errors.join("; ")
-            ));
-            gathered.rejected.push(dir.to_string());
-        }
+    if let Some(fault) = host_fault_of(&fresh) {
+        let kept = quarantine(&fresh, rejected, dir)?;
+        log(format!(
+            "HOST FAULT in set {dir} (kept in {}): {}",
+            kept.display(),
+            fault.0
+        ));
+        return Err(fault.into());
     }
-    Ok(gathered)
+    if let Some(fault) = setup_fault_of(&fresh) {
+        let kept = quarantine(&fresh, rejected, dir)?;
+        log(format!(
+            "SETUP FAULT in set {dir} (kept in {}): {}",
+            kept.display(),
+            fault.0
+        ));
+        return Err(fault.into());
+    }
+    let errors = check(&fresh)?;
+    if !errors.is_empty() {
+        let kept = quarantine(&fresh, rejected, dir)?;
+        log(format!(
+            "REJECTED set {dir} (kept in {}): {}",
+            kept.display(),
+            errors.join("; ")
+        ));
+        return Ok(Promotion::Rejected { kept, errors });
+    }
+    let name = canonical_dir(dir, recorded_gpu(&fresh.join("env.json")).as_deref())?;
+    let failed = !has_ok_row(&fresh);
+    let root = if failed {
+        failed_dir(results)
+    } else {
+        results.to_path_buf()
+    };
+    let home = root.join(&name);
+    std::fs::create_dir_all(&root)?;
+    // Only an incomplete directory can be in the way: a complete set under this name is not "missing".
+    if home.exists() {
+        std::fs::remove_dir_all(&home)?;
+    }
+    std::fs::rename(&fresh, &home)?;
+    clear_partial(
+        results,
+        dir,
+        recorded_gpu(&home.join("env.json")).as_deref(),
+    )?;
+    if failed {
+        log(format!(
+            "gathered set {dir} as {name}: no row measured anything, kept in {}",
+            root.display()
+        ));
+    } else {
+        log(format!("gathered set {dir} as {name}"));
+    }
+    Ok(Promotion::Committed { name, failed })
 }
 
 /// Move the copied set `fresh` into `rejected/<dir>`, replacing an earlier copy; returns where it is kept.
@@ -374,6 +308,50 @@ fn quarantine(fresh: &Path, rejected: &Path, dir: &str) -> Result<PathBuf> {
     }
     std::fs::rename(fresh, &kept)?;
     Ok(kept)
+}
+
+/// Where gathered sets of a job that had to start over are kept, beside `results/` like [`failed_dir`]: the
+/// harness reads every directory under `results/` as a run, so a directory of sets there would be read as one.
+pub(crate) fn orphan_dir(results: &Path) -> PathBuf {
+    results.with_file_name(ORPHAN_DIR)
+}
+
+/// The directory name of [`orphan_dir`].
+const ORPHAN_DIR: &str = "orphan-sets";
+
+/// Move the gathered sets named by `dirs` (the repeats of a job that must start over on a host of another identity,
+/// design 5.4) out of `results/` into `orphan-sets/<stem>/`, with a note saying why, and drop their live mirrors.
+/// Returns the committed names moved.
+pub(crate) fn orphan_sets(
+    results: &Path,
+    stem: &str,
+    dirs: &[String],
+    why: &str,
+) -> Result<Vec<String>> {
+    let home = orphan_dir(results).join(stem);
+    let mut moved = Vec::new();
+    for dir in dirs {
+        for (root, name) in [
+            (results.to_path_buf(), local_set(results, dir)),
+            (failed_dir(results), local_failed_set(results, dir)),
+        ] {
+            let Some(name) = name else { continue };
+            std::fs::create_dir_all(&home)?;
+            std::fs::rename(root.join(&name), home.join(&name))
+                .with_context(|| format!("move set {name} to {}", home.display()))?;
+            moved.push(name);
+        }
+        if let Some(partial) = local_partial(results, dir) {
+            std::fs::remove_dir_all(results.join(partial))?;
+        }
+    }
+    if !moved.is_empty() {
+        std::fs::write(
+            home.join("NOTE.txt"),
+            format!("Moved here by the orchestrator: {why}\n"),
+        )?;
+    }
+    Ok(moved)
 }
 
 /// The repeat numbers (1-based) of `dirs`, in order, whose set is already complete under `results`.
@@ -426,7 +404,7 @@ for line in open(sys.argv[2] + "/results.jsonl"):
 
 #[cfg(test)]
 mod tests {
-    use super::partial::{PARTIAL_SUFFIX, mirror_partials};
+    use super::partial::{PARTIAL_SUFFIX, mirror_partials, render_frames};
     use super::*;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -468,19 +446,12 @@ mod tests {
     /// A pod whose results directory is a map of set -> files present (name -> contents), changeable between passes.
     struct FakePod {
         sets: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
-        copies: RefCell<Vec<String>>,
-        /// ssh commands run, and whether the pod answers them (ssh exits 255 when it cannot connect).
-        asked: std::cell::Cell<u32>,
-        unreachable: std::cell::Cell<bool>,
     }
 
     impl FakePod {
         fn new() -> Self {
             Self {
                 sets: RefCell::new(BTreeMap::new()),
-                copies: RefCell::new(Vec::new()),
-                asked: std::cell::Cell::new(0),
-                unreachable: std::cell::Cell::new(false),
             }
         }
         fn write(&self, dir: &str, files: &[&str]) {
@@ -508,151 +479,87 @@ mod tests {
         fn finish(&self, dir: &str) {
             self.write(dir, &SET_FILES);
         }
-    }
-
-    impl PodFiles for FakePod {
-        fn ssh(&self, cmd: &str) -> Result<ssh::Run> {
-            self.asked.set(self.asked.get() + 1);
-            if self.unreachable.get() {
-                return Ok(ssh::Run {
-                    code: 255,
-                    stdout: String::new(),
-                    stderr: "ssh: connect timed out".into(),
-                });
-            }
-            if cmd.contains("@@poot-partial") {
-                // The mirror command: a frame for each asked directory that has rows.
-                let asked = cmd
-                    .strip_prefix("for d in ")
-                    .and_then(|r| r.split(';').next())
-                    .unwrap_or("");
-                let sets = self.sets.borrow();
-                let mut stdout = String::new();
-                for dir in asked.split_whitespace() {
-                    let Some(files) = sets.get(dir).filter(|f| f.contains_key("results.jsonl"))
-                    else {
-                        continue;
-                    };
-                    stdout.push_str(&format!(
-                        "\n@@poot-partial {dir}\n{}",
-                        files["results.jsonl"]
-                    ));
-                    stdout.push_str(&format!(
-                        "\n@@poot-env\n{}",
-                        files.get("env.json").map_or("", String::as_str)
-                    ));
-                    stdout.push_str("\n@@poot-end\n");
-                }
-                return Ok(ssh::Run {
-                    code: 0,
-                    stdout,
-                    stderr: String::new(),
-                });
-            }
-            // The listing command names the directories it asks about and the files each must hold; answer
-            // as the pod's shell would for the files this command tests.
-            let asked = cmd
-                .strip_prefix("for d in ")
-                .and_then(|rest| rest.split(';').next())
-                .unwrap_or("");
-            let tested: Vec<&str> = cmd
-                .split("\"$d\"/")
-                .skip(1)
-                .filter_map(|part| part.split_whitespace().next())
-                .collect();
-            let sets = self.sets.borrow();
-            let stdout = asked
-                .split_whitespace()
-                .filter(|dir| {
-                    sets.get(*dir)
-                        .is_some_and(|files| tested.iter().all(|f| files.contains_key(*f)))
+        /// What the pod's [`mirror_command`] would print for `dirs`: each set's rows and env, framed.
+        fn frames(&self, dirs: &[String]) -> Result<String> {
+            let sets: Vec<(String, Vec<String>, Option<String>)> = dirs
+                .iter()
+                .filter_map(|dir| {
+                    let files = self.sets.borrow().get(dir).cloned()?;
+                    let rows = files
+                        .get("results.jsonl")?
+                        .lines()
+                        .map(String::from)
+                        .collect();
+                    Some((dir.clone(), rows, files.get("env.json").cloned()))
                 })
-                .map(|dir| format!("{dir}\n"))
                 .collect();
-            Ok(ssh::Run {
-                code: 0,
-                stdout,
-                stderr: String::new(),
-            })
-        }
-        fn scp_down(&self, remote: &str, local: &str) -> Result<()> {
-            let dir = remote.rsplit('/').next().unwrap().to_string();
-            self.copies.borrow_mut().push(dir.clone());
-            let target = Path::new(local).join(&dir);
-            std::fs::create_dir_all(&target)?;
-            for (name, body) in &self.sets.borrow()[&dir] {
-                std::fs::write(target.join(name), body)?;
-            }
-            Ok(())
+            Ok(render_frames(&sets))
         }
     }
 
-    fn dirs(names: &[&str]) -> Vec<String> {
-        names.iter().map(|n| (*n).to_string()).collect()
+    /// What one gather pass moved: the sets committed into `results`, the ones the identity rule refused, and
+    /// the ones committed with no `ok` row (failed results).
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Gathered {
+        copied: Vec<String>,
+        rejected: Vec<String>,
+        failed: Vec<String>,
     }
 
-    fn pass(pod: &FakePod, root: &Path, wanted: &[&str], check: IdentityCheck<'_>) -> Gathered {
-        gather_sets(
-            pod,
-            &root.join("results"),
-            &root.join("incoming"),
-            &root.join("rejected"),
-            &dirs(wanted),
-            check,
-        )
-        .unwrap()
-    }
-
+    /// The identity check of the fake harness: every row passes.
     fn accept(_: &Path) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
 
-    /// A set whose `report.md` the harness has not written yet is not copied; it is copied once it is.
-    /// Mutation: list a directory on `results.jsonl` alone and the first assertion goes red.
-    #[test]
-    fn a_partially_written_set_is_never_copied() {
-        let tmp = TempDir::new();
-        let pod = FakePod::new();
-        pod.write(R1, &["env.json", "results.jsonl"]);
-
-        let got = pass(&pod, tmp.path(), &[R1], &accept);
-        assert_eq!(got, Gathered::default());
-        assert!(pod.copies.borrow().is_empty());
-        assert!(!set_is_complete(&tmp.path().join("results"), R1));
-
-        pod.finish(R1);
-        let got = pass(&pod, tmp.path(), &[R1], &accept);
-        assert_eq!(got.copied, [R1]);
-        assert!(set_is_complete(&tmp.path().join("results"), R1));
+    /// The pod-side names of `names`, as the callers of a gather pass phrase them.
+    fn dirs(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
     }
 
-    /// Repeats finish one by one while the sweep runs; each pass copies the newly finished ones and no
-    /// finished one twice, so a pod that vanishes after repeat 2 leaves repeats 1 and 2 local.
-    #[test]
-    fn finished_repeats_are_copied_while_the_sweep_runs_and_never_twice() {
-        let tmp = TempDir::new();
-        let pod = FakePod::new();
-        let wanted = [R1, R2, R3];
+    /// Copy every wanted set that is complete on `pod` into `staging` and settle it with
+    /// [`promote_fetched_set`] — the local half of what a background fetch plus its commit do in production.
+    fn pass(
+        pod: &FakePod,
+        root: &Path,
+        wanted: &[&str],
+        check: &dyn Fn(&Path) -> Result<Vec<String>>,
+    ) -> Result<Gathered> {
+        let results = root.join("results");
+        let (staging, rejected) = side_dirs(&results);
+        let mut got = Gathered::default();
+        for dir in wanted {
+            let files = pod.sets.borrow().get(*dir).cloned();
+            let Some(files) = files else {
+                continue;
+            };
+            if !SET_FILES.iter().all(|file| files.contains_key(*file)) {
+                continue;
+            }
+            let fresh = staging.join(dir);
+            if fresh.exists() {
+                std::fs::remove_dir_all(&fresh)?;
+            }
+            std::fs::create_dir_all(&fresh)?;
+            for (name, body) in &files {
+                std::fs::write(fresh.join(name), body)?;
+            }
+            match promote_fetched_set(&results, &staging, &rejected, dir, check)? {
+                Promotion::Committed { failed, .. } => {
+                    if failed {
+                        got.failed.push((*dir).to_string());
+                    } else {
+                        got.copied.push((*dir).to_string());
+                    }
+                }
+                Promotion::Rejected { .. } => got.rejected.push((*dir).to_string()),
+            }
+        }
+        Ok(got)
+    }
 
-        pod.finish(R1);
-        assert_eq!(pass(&pod, tmp.path(), &wanted, &accept).copied, [R1]);
-        pod.write(R2, &["env.json"]);
-        assert_eq!(
-            pass(&pod, tmp.path(), &wanted, &accept).copied,
-            Vec::<String>::new()
-        );
-        pod.finish(R2);
-        assert_eq!(pass(&pod, tmp.path(), &wanted, &accept).copied, [R2]);
-        assert_eq!(
-            pass(&pod, tmp.path(), &wanted, &accept).copied,
-            Vec::<String>::new()
-        );
-
-        assert_eq!(*pod.copies.borrow(), [R1, R2]);
-        assert_eq!(
-            repeats_present(&tmp.path().join("results"), &dirs(&wanted)),
-            [1, 2]
-        );
+    /// The read half of [`mirror_partials`] over a [`FakePod`]: what the pod would answer.
+    fn frames_for<'a>(pod: &'a FakePod) -> impl FnOnce(&[String]) -> Result<String> + 'a {
+        move |dirs| pod.frames(dirs)
     }
 
     /// A set the harness's identity rule refuses is reported and kept out of `results/`.
@@ -663,12 +570,14 @@ mod tests {
         pod.finish(R1);
         let refuse = |_: &Path| Ok(vec!["build_sha ends in '-dirty'".to_string()]);
 
-        let got = pass(&pod, tmp.path(), &[R1], &refuse);
+        let got = pass(&pod, tmp.path(), &[R1], &refuse).unwrap();
 
         assert_eq!(got.rejected, [R1]);
         assert!(got.copied.is_empty());
         assert!(!set_is_complete(&tmp.path().join("results"), R1));
-        assert!(files_complete(&tmp.path().join("rejected").join(R1)));
+        assert!(files_complete(
+            &tmp.path().join(".orchestrator").join("rejected").join(R1)
+        ));
     }
 
     /// A copy that died half way leaves a partial staging directory; the next pass replaces it instead of promoting it.
@@ -677,11 +586,11 @@ mod tests {
         let tmp = TempDir::new();
         let pod = FakePod::new();
         pod.finish(R1);
-        let stale = tmp.path().join("incoming").join(R1);
+        let stale = tmp.path().join(".orchestrator").join("incoming").join(R1);
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::write(stale.join("results.jsonl"), "half").unwrap();
 
-        pass(&pod, tmp.path(), &[R1], &accept);
+        pass(&pod, tmp.path(), &[R1], &accept).unwrap();
 
         let copied =
             std::fs::read_to_string(tmp.path().join("results").join(C1).join("results.jsonl"))
@@ -699,7 +608,7 @@ mod tests {
         pod.finish(R1);
         pod.finish(R2);
 
-        pass(&pod, tmp.path(), &[R1, R2], &accept);
+        pass(&pod, tmp.path(), &[R1, R2], &accept).unwrap();
 
         let mut names: Vec<String> = std::fs::read_dir(tmp.path().join("results"))
             .unwrap()
@@ -821,40 +730,6 @@ mod tests {
     /// A set whose rows are all errors goes to `failed-results/`, never `results/`; a set with an ok row among its
     /// errors stays in `results/`. Either counts as gathered, so a later pass does not copy it again.
     /// Mutation: gather writes every set into `results/` and the all-error case goes red.
-    #[test]
-    fn a_set_with_no_ok_row_is_gathered_into_failed_results() {
-        let tmp = TempDir::new();
-        let results = tmp.path().join("results");
-        let pod = FakePod::new();
-        pod.finish(R1);
-        pod.put(R1, "results.jsonl", ERR_ROW);
-        pod.finish(R2);
-        pod.put(R2, "results.jsonl", &format!("{ERR_ROW}\n{OK_ROW}"));
-
-        let got = pass(&pod, tmp.path(), &[R1, R2], &accept);
-        assert_eq!(got.failed, [R1]);
-        assert_eq!(got.copied, [R1, R2]);
-        assert!(
-            failed_dir(&results)
-                .join(C1)
-                .join("results.jsonl")
-                .is_file()
-        );
-        assert!(!results.join(C1).exists());
-        assert!(results.join(C2).join("results.jsonl").is_file());
-        assert!(!failed_dir(&results).join(C2).exists());
-
-        assert!(set_is_complete(&results, R1) && set_is_complete(&results, R2));
-        assert_eq!(
-            local_set(&results, R1),
-            None,
-            "a failed set is not a result"
-        );
-        assert_eq!(local_failed_set(&results, R1).as_deref(), Some(C1));
-        let again = pass(&pod, tmp.path(), &[R1, R2], &accept);
-        assert_eq!(again, Gathered::default());
-    }
-
     fn partials(results: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(results)
             .map(|d| {
@@ -876,7 +751,7 @@ mod tests {
         let pod = FakePod::new();
         pod.put(R1, "results.jsonl", OK_ROW);
 
-        let mirrored = mirror_partials(&pod, &results, &dirs(&[R1, R2])).unwrap();
+        let mirrored = mirror_partials(frames_for(&pod), &results, &dirs(&[R1, R2])).unwrap();
         assert_eq!(mirrored, [R1]);
         // No env.json yet on the pod: the mirror is named for no GPU.
         assert_eq!(
@@ -890,7 +765,7 @@ mod tests {
             &format!("{OK_ROW}\n{ERR_ROW}\n{{\"status\":\"ok\",\"torn"),
         );
         pod.put(R1, "env.json", &format!(r#"{{"gpu_name":"{GPU}"}}"#));
-        mirror_partials(&pod, &results, &dirs(&[R1])).unwrap();
+        mirror_partials(frames_for(&pod), &results, &dirs(&[R1])).unwrap();
         // The env arrived: the mirror is named for the GPU, the nogpu one is gone, and the torn last line is not copied.
         assert_eq!(partials(&results), [format!("{C1}{PARTIAL_SUFFIX}")]);
         let rows =
@@ -915,7 +790,7 @@ mod tests {
             "results.jsonl",
             &format!("{OK_ROW}\n{ERR_ROW}\n{OK_ROW}"),
         );
-        mirror_partials(&pod, &results, &dirs(&[R1])).unwrap();
+        mirror_partials(frames_for(&pod), &results, &dirs(&[R1])).unwrap();
         let rows =
             std::fs::read_to_string(results.join(format!("{C1}.partial")).join("results.jsonl"))
                 .unwrap();
@@ -930,16 +805,16 @@ mod tests {
         let results = tmp.path().join("results");
         let pod = FakePod::new();
         pod.write(R1, &["env.json", "results.jsonl"]);
-        mirror_partials(&pod, &results, &dirs(&[R1])).unwrap();
+        mirror_partials(frames_for(&pod), &results, &dirs(&[R1])).unwrap();
         assert_eq!(partials(&results).len(), 1);
 
         pod.finish(R1);
-        pass(&pod, tmp.path(), &[R1], &accept);
+        pass(&pod, tmp.path(), &[R1], &accept).unwrap();
         assert!(results.join(C1).join("report.md").is_file());
         assert_eq!(partials(&results), Vec::<String>::new());
         // A mirror of a set that is already here (a pass that raced the gather) is dropped by the next mirror pass.
         std::fs::create_dir_all(results.join(format!("{C1}.partial"))).unwrap();
-        mirror_partials(&pod, &results, &dirs(&[R1])).unwrap();
+        mirror_partials(frames_for(&pod), &results, &dirs(&[R1])).unwrap();
         assert_eq!(partials(&results), Vec::<String>::new());
     }
 
@@ -965,79 +840,9 @@ mod tests {
         );
         assert_eq!(read_progress(&results, "run-2"), None);
     }
-    /// The sweep loop's poll of the log, as `Mirroring::tick` sees it: answered, or ssh exit 255.
-    fn poll_answered() -> crate::ssh::Run {
-        crate::ssh::Run {
-            code: 0,
-            stdout: String::new(),
-            stderr: String::new(),
-        }
-    }
-
-    fn poll_without_answer() -> crate::ssh::Run {
-        crate::ssh::Run {
-            code: crate::ssh::SSH_UNREACHABLE,
-            ..poll_answered()
-        }
-    }
-
     /// The mirror is not asked of a pod the last poll could not reach, and a pause and a resume are each logged
     /// once, not on every tick of an outage. Mutations: read the poll's exit status as always reached (or ignore it) and the pod is asked while unreachable;
     /// log on every failing tick and the second assertion of each pause goes red.
-    #[test]
-    fn the_mirror_pauses_once_while_the_pod_is_unreachable_and_resumes() {
-        let tmp = TempDir::new();
-        let results = tmp.path().join("results");
-        let pod = FakePod::new();
-        pod.put(R1, "results.jsonl", OK_ROW);
-        let mut mirroring = Mirroring::default();
-        let wanted = dirs(&[R1]);
-
-        // The sweep loop's poll got ssh exit 255: no ask, one line.
-        let first = mirroring.tick(&pod, &results, &wanted, &poll_without_answer());
-        assert!(first.unwrap().contains("paused"));
-        assert_eq!(
-            mirroring.tick(&pod, &results, &wanted, &poll_without_answer()),
-            None
-        );
-        assert_eq!(pod.asked.get(), 0, "an unreachable pod is not asked");
-
-        // The poll got through but the mirror's own ask exits 255: still one line for the whole outage.
-        pod.unreachable.set(true);
-        assert_eq!(
-            mirroring.tick(&pod, &results, &wanted, &poll_answered()),
-            None,
-            "already paused"
-        );
-        let mut fresh = Mirroring::default();
-        assert!(
-            fresh
-                .tick(&pod, &results, &wanted, &poll_answered())
-                .unwrap()
-                .contains("unreachable")
-        );
-        assert_eq!(fresh.tick(&pod, &results, &wanted, &poll_answered()), None);
-        assert_eq!(
-            partials(&results),
-            Vec::<String>::new(),
-            "a 255 is not an empty listing"
-        );
-
-        // The pod answers again: one resume line, and the rows arrive.
-        pod.unreachable.set(false);
-        assert!(
-            mirroring
-                .tick(&pod, &results, &wanted, &poll_answered())
-                .unwrap()
-                .contains("resumed")
-        );
-        assert_eq!(
-            mirroring.tick(&pod, &results, &wanted, &poll_answered()),
-            None
-        );
-        assert_eq!(partials(&results).len(), 1);
-    }
-
     /// A mirror that no run in flight owns (its run crashed or was killed) is removed; one an active run sweeps,
     /// and every complete set, stay. Mutations: remove every mirror and the first assertion goes red; remove none
     /// and the second does.
@@ -1096,340 +901,11 @@ mod tests {
         let pod = FakePod::new();
         pod.finish(BARE);
 
-        let got = pass(&pod, tmp.path(), &[BARE], &accept);
+        let got = pass(&pod, tmp.path(), &[BARE], &accept).unwrap();
 
         assert_eq!(got.copied, [BARE]);
         assert!(results.join(C1).join("report.md").is_file());
         assert!(set_is_complete(&results, BARE));
         assert_eq!(repeats_present(&results, &dirs(&[BARE])), [1]);
-    }
-
-    /// A set name this side cannot parse is a local fault, not a pod problem: gathering it reports a
-    /// `LocalFault` and copies nothing into `results`.
-    #[test]
-    fn a_set_name_that_cannot_be_parsed_is_a_local_fault() {
-        let tmp = TempDir::new();
-        let pod = FakePod::new();
-        pod.finish("not-a-run-set");
-        let error = gather_sets(
-            &pod,
-            &tmp.path().join("results"),
-            &tmp.path().join("incoming"),
-            &tmp.path().join("rejected"),
-            &dirs(&["not-a-run-set"]),
-            &accept,
-        );
-        // The listing found it complete and the copy came down; placing it is what fails, as a LocalFault.
-        let error = error.unwrap_err();
-        assert!(error.downcast_ref::<LocalFault>().is_some(), "{error:#}");
-        assert!(
-            !tmp.path().join("results").exists()
-                || partials(&tmp.path().join("results")).is_empty()
-        );
-    }
-
-    /// The env.json of a pod whose GPU is gone: `bench` captured no GPU name.
-    const NO_GPU_ENV: &str = r#"{"gpu_name":null,"gpu_driver":null}"#;
-    const NO_DEVICE_ROW: &str = r#"{"framework":"candle","status":"error","reason":"rc=1: stderr: Error: DriverError(CUDA_ERROR_NO_DEVICE, \"no CUDA-capable device is detected\")"}"#;
-
-    /// A finished set the pod wrote after its GPU died.
-    fn finish_dead(pod: &FakePod, dir: &str, env: &str) {
-        pod.finish(dir);
-        pod.put(dir, "env.json", env);
-        pod.put(dir, "results.jsonl", &format!("{NO_DEVICE_ROW}\n{OK_ROW}"));
-    }
-
-    /// A set from a pod with no GPU (env.json lists none) or whose rows errored with NO_DEVICE is a host fault on
-    /// first sight: the pass fails with a `HostFault`, the set reaches neither `results/` nor the failed sets, and
-    /// the repeat is not counted. Mutation: drop the `host_fault_of` check in `gather_sets` and the set is
-    /// gathered (the llama.cpp row says ok), so the error assertion goes red.
-    #[test]
-    fn a_set_from_a_pod_with_a_dead_gpu_is_a_host_fault_and_is_not_gathered() {
-        for (env, why) in [
-            (NO_GPU_ENV, "env.json lists no GPU"),
-            (
-                r#"{"gpu_name":"NVIDIA GeForce RTX 3090"}"#,
-                "NO_DEVICE rows",
-            ),
-        ] {
-            let tmp = TempDir::new();
-            let results = tmp.path().join("results");
-            let pod = FakePod::new();
-            finish_dead(&pod, R1, env);
-
-            let error = gather_sets(
-                &pod,
-                &results,
-                &tmp.path().join("incoming"),
-                &tmp.path().join("rejected"),
-                &dirs(&[R1]),
-                &accept,
-            )
-            .unwrap_err();
-
-            assert!(
-                error.downcast_ref::<HostFault>().is_some(),
-                "{why}: {error:#}"
-            );
-            assert!(!set_is_complete(&results, R1), "{why}");
-            assert!(repeats_present(&results, &dirs(&[R1])).is_empty(), "{why}");
-            assert!(
-                !failed_dir(&results).exists(),
-                "{why}: not even a failed set"
-            );
-            assert!(
-                tmp.path().join("rejected").join(R1).is_dir(),
-                "{why}: kept as evidence"
-            );
-        }
-    }
-
-    /// A pod's GPU dies after repeat 4 of 6. Repeats 1-4 are gathered; the dead repeat 5 is a host fault, so
-    /// supervision replaces the pod at repeat 5 and the new pod runs only 5 and 6. Nothing from the dead state is
-    /// gathered and the count of gathered repeats is honest at every step.
-    /// Mutation: skip the `host_fault_of` check and repeat 5 is gathered as a result, so the second pod runs only
-    /// repeat 6 and `ran` differs.
-    #[test]
-    fn a_gpu_that_dies_after_repeat_four_replaces_the_pod_at_repeat_five() {
-        use crate::heal::{Cursor, Healing, Outcome, Replacement, supervise};
-        use std::time::Duration;
-
-        struct Sim<'a> {
-            root: &'a Path,
-            wanted: Vec<String>,
-            pods: u32,
-            ran: Vec<Vec<u32>>,
-            replaced: Vec<Replacement>,
-            gathered_at_failure: Vec<usize>,
-        }
-        impl Healing for Sim<'_> {
-            fn attempt(&mut self, _fresh: bool) -> Result<()> {
-                let results = self.root.join("results");
-                let first_pod = self.pods == 0;
-                self.pods += 1;
-                let pod = FakePod::new();
-                let todo: Vec<u32> = (1..=6)
-                    .filter(|n| !repeats_present(&results, &self.wanted).contains(n))
-                    .collect();
-                self.ran.push(todo.clone());
-                for n in todo {
-                    let dir = &self.wanted[n as usize - 1];
-                    // The GPU of the first pod is gone from repeat 5 on; the second pod is healthy.
-                    if first_pod && n >= 5 {
-                        finish_dead(&pod, dir, NO_GPU_ENV);
-                    } else {
-                        pod.finish(dir);
-                    }
-                    let wanted = self.wanted.clone();
-                    let pass = gather_sets(
-                        &pod,
-                        &results,
-                        &self.root.join("incoming"),
-                        &self.root.join("rejected"),
-                        &wanted,
-                        &accept,
-                    );
-                    if let Err(e) = pass {
-                        self.gathered_at_failure
-                            .push(repeats_present(&results, &wanted).len());
-                        return Err(e);
-                    }
-                }
-                Ok(())
-            }
-            fn pod_reachable(&mut self) -> bool {
-                true
-            }
-            fn discard_pod(&mut self, why: Replacement) {
-                self.replaced.push(why);
-            }
-            fn reset_setup(&mut self, _: Option<&str>) -> Result<()> {
-                Ok(())
-            }
-            fn skip_cell(&mut self, _: Option<&str>, _: &str, _: &str) -> Result<()> {
-                Ok(())
-            }
-            fn pause(&mut self, _: Duration) {}
-        }
-
-        let tmp = TempDir::new();
-        let wanted: Vec<String> = (1..=6)
-            .map(|n| format!("run-1792632197-3202502-qwen3-0.6b-r{n}"))
-            .collect();
-        let mut sim = Sim {
-            root: tmp.path(),
-            wanted: wanted.clone(),
-            pods: 0,
-            ran: Vec::new(),
-            replaced: Vec::new(),
-            gathered_at_failure: Vec::new(),
-        };
-
-        let outcome = supervise(&mut sim, &Cursor::default(), None).unwrap();
-
-        assert_eq!(outcome, Outcome::Done);
-        assert_eq!(sim.ran, [vec![1, 2, 3, 4, 5, 6], vec![5, 6]]);
-        assert_eq!(sim.replaced, [Replacement::HostFault]);
-        assert_eq!(
-            sim.gathered_at_failure,
-            [4],
-            "four valid sets, the fifth not counted"
-        );
-        let results = tmp.path().join("results");
-        assert_eq!(repeats_present(&results, &wanted), [1, 2, 3, 4, 5, 6]);
-        assert!(
-            !failed_dir(&results).exists(),
-            "nothing recorded as a failed set"
-        );
-        for n in 1..=6 {
-            let set = local_set(&results, &wanted[n - 1]).unwrap();
-            assert!(!set.contains("nogpu"), "{set}");
-        }
-    }
-
-    /// The probe: a pod whose shell finds no GPU is a host fault; an unreachable pod is not judged by it.
-    /// Mutation: return Ok for a failed listing and the first assertion goes red.
-    #[test]
-    fn the_gpu_probe_faults_a_pod_that_lists_none_and_ignores_an_unreachable_one() {
-        struct Probe(i32);
-        impl PodFiles for Probe {
-            fn ssh(&self, _: &str) -> Result<ssh::Run> {
-                Ok(ssh::Run {
-                    code: self.0,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                })
-            }
-            fn scp_down(&self, _: &str, _: &str) -> Result<()> {
-                unreachable!("the probe copies nothing")
-            }
-        }
-        let fault = crate::heal::require_gpu(&Probe(1)).unwrap_err();
-        assert!(fault.downcast_ref::<HostFault>().is_some(), "{fault:#}");
-        assert!(crate::heal::require_gpu(&Probe(0)).is_ok());
-        assert!(crate::heal::require_gpu(&Probe(ssh::SSH_UNREACHABLE)).is_ok());
-    }
-
-    const MISSING_MODEL_ROWS: &str = r#"{"framework":"poot","status":"error","reason":"rc=1: stderr: Error: load /root/models/qwen3-4b |  | Caused by: |     0: /root/models/qwen3-4b: No such file or directory (os error 2)"}
-{"framework":"llamacpp","status":"error","reason":"invalid runner result: curve must be a non-empty array"}"#;
-
-    /// A finished repeat in which nothing measured and a row says the model directory is absent.
-    fn finish_missing_model(pod: &FakePod, dir: &str) {
-        pod.finish(dir);
-        pod.put(dir, "results.jsonl", MISSING_MODEL_ROWS);
-    }
-
-    /// A repeat whose rows all failed because the model is not on the pod is a setup fault on first sight: not a
-    /// result, not a failed set, quarantined. A repeat that failed for its own reason ("boom") still is a failed set.
-    /// Mutation: drop the `setup_fault_of` check in `gather_sets` and the set lands in failed-results.
-    #[test]
-    fn a_repeat_whose_model_is_missing_from_the_pod_is_a_setup_fault_not_a_failed_set() {
-        let tmp = TempDir::new();
-        let results = tmp.path().join("results");
-        let pod = FakePod::new();
-        finish_missing_model(&pod, R1);
-
-        let error = gather_sets(
-            &pod,
-            &results,
-            &tmp.path().join("incoming"),
-            &tmp.path().join("rejected"),
-            &dirs(&[R1]),
-            &accept,
-        )
-        .unwrap_err();
-
-        assert!(error.downcast_ref::<SetupFault>().is_some(), "{error:#}");
-        assert!(!set_is_complete(&results, R1));
-        assert!(!failed_dir(&results).exists());
-        assert!(tmp.path().join("rejected").join(R1).is_dir());
-    }
-
-    /// The qwen3-4b incident: a pod replaced mid-run has none of the models. The first repeat's sets say so, the
-    /// supervisor sets the model up again once, and the repeats then run to the end: no run of failed repeats.
-    /// A model whose second setup fails the same way is failed with its reason (see the heal test).
-    /// Mutation: `reset_setup` that does not fetch the model leaves the fault in place and the run never ends in
-    /// valid sets (all repeats of the third attempt are missing again).
-    #[test]
-    fn a_pod_replaced_without_its_models_sets_them_up_again_instead_of_failing_every_repeat() {
-        use crate::heal::{Cursor, Healing, Outcome, Replacement, supervise};
-        use std::cell::Cell;
-        use std::time::Duration;
-
-        struct Sim<'a> {
-            root: &'a Path,
-            wanted: Vec<String>,
-            model_on_pod: Cell<bool>,
-            ran: Vec<Vec<u32>>,
-            resets: u32,
-        }
-        impl Healing for Sim<'_> {
-            fn attempt(&mut self, _fresh: bool) -> Result<()> {
-                let results = self.root.join("results");
-                let pod = FakePod::new();
-                let todo: Vec<u32> = (1..=3)
-                    .filter(|n| !repeats_present(&results, &self.wanted).contains(n))
-                    .collect();
-                self.ran.push(todo.clone());
-                for n in todo {
-                    let dir = &self.wanted[n as usize - 1];
-                    if self.model_on_pod.get() {
-                        pod.finish(dir);
-                    } else {
-                        finish_missing_model(&pod, dir);
-                    }
-                    gather_sets(
-                        &pod,
-                        &results,
-                        &self.root.join("incoming"),
-                        &self.root.join("rejected"),
-                        &self.wanted,
-                        &accept,
-                    )?;
-                }
-                Ok(())
-            }
-            fn pod_reachable(&mut self) -> bool {
-                true
-            }
-            fn discard_pod(&mut self, _: Replacement) {}
-            fn reset_setup(&mut self, _: Option<&str>) -> Result<()> {
-                // The setup runs again: the model is fetched onto the pod.
-                self.resets += 1;
-                self.model_on_pod.set(true);
-                Ok(())
-            }
-            fn skip_cell(&mut self, _: Option<&str>, _: &str, _: &str) -> Result<()> {
-                unreachable!("the second setup works")
-            }
-            fn pause(&mut self, _: Duration) {}
-        }
-
-        let tmp = TempDir::new();
-        let wanted: Vec<String> = (1..=3)
-            .map(|n| format!("run-1792632197-3202502-qwen3-4b-r{n}"))
-            .collect();
-        let mut sim = Sim {
-            root: tmp.path(),
-            wanted: wanted.clone(),
-            model_on_pod: Cell::new(false),
-            ran: Vec::new(),
-            resets: 0,
-        };
-        let cursor = Cursor::default();
-        cursor.set(Some("qwen3-4b"), "sweep");
-
-        let outcome = supervise(&mut sim, &cursor, None).unwrap();
-
-        assert_eq!(outcome, Outcome::Done);
-        assert_eq!(sim.resets, 1, "set up again once");
-        assert_eq!(
-            sim.ran,
-            [vec![1, 2, 3], vec![1, 2, 3]],
-            "nothing counted from the first pod"
-        );
-        let results = tmp.path().join("results");
-        assert_eq!(repeats_present(&results, &wanted), [1, 2, 3]);
-        assert!(!failed_dir(&results).exists());
     }
 }

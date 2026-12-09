@@ -7,10 +7,10 @@ use ash::vk;
 pub enum VulkanError {
     /// The Vulkan loader library could not be dlopened; the Vulkan SDK is not needed to build, but a
     /// loader must exist at run time.
-    #[error("failed to load the Vulkan loader (libvulkan.so.1 or equivalent): {0}")]
+    #[error("failed to load the Vulkan loader (libvulkan.so.1 or equivalent)")]
     Loader(#[from] ash::LoadingError),
     /// A Vulkan entry point returned a failure code that has no more specific variant.
-    #[error("vulkan call failed: {0}")]
+    #[error("vulkan call failed")]
     Vk(#[from] vk::Result),
     /// No physical device exposes a queue family with compute support.
     #[error("no Vulkan physical device with a compute queue family was found")]
@@ -51,7 +51,7 @@ pub enum VulkanError {
     },
     /// The bound buffers did not meet the compiled kernel's argument schema (card 608, SC-002): a typed
     /// release-build error before any submission.
-    #[error("kernel argument schema violation: {0}")]
+    #[error("kernel argument schema violation")]
     KernelArgs(#[from] poot_codegen::KernelArgError),
     /// A dispatch argument told the kernel it holds more elements than its buffer does. The kernel trusts
     /// the length it is published, so the dispatch is refused before anything is recorded.
@@ -138,8 +138,11 @@ pub enum VulkanError {
     TimestampsUnavailable,
     /// Buffers, graphs and pipelines are children of one `VkDevice`; a handle from another
     /// [`VulkanContext`] cannot be bound or recorded here.
-    #[error("a {0} belongs to a different Vulkan context")]
-    ForeignObject(&'static str),
+    #[error("a {object} belongs to a different Vulkan context")]
+    ForeignObject {
+        /// The kind of object that was foreign.
+        object: &'static str,
+    },
     /// A submission may still be running after this error: its fence wait failed, or its submit failed
     /// without the guarantee that nothing was queued. The device is poisoned (see
     /// [`VulkanError::Poisoned`]) and everything it could reference is leaked, not destroyed.
@@ -180,7 +183,7 @@ pub enum VulkanError {
         capacity: usize,
     },
     /// A buffer refused a typed view (POOT-1450, [`poot_target::BufferStorage::view_elems`]).
-    #[error("view refused: {0}")]
+    #[error("view refused")]
     View(#[from] poot_target::ViewError),
     #[cfg(any(test, feature = "test-support"))]
     /// A typed transfer was requested against a differently represented allocation (card 527: checked

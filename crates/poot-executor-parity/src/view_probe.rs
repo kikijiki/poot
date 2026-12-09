@@ -76,7 +76,8 @@ pub fn an_arena_slot_is_bound_only_through_a_view_it_admits<D: Device>(
         "the probe reads its own length"
     );
     for (what, input) in [("the slot itself", &slot), ("its bf16 view", &bf16_view)] {
-        let refused = probe(device, input).expect_err(what).to_string();
+        let error = probe(device, input).expect_err(what);
+        let refused = poot_runtime_common::error_chain(&error);
         assert!(
             refused.contains("element-kind mismatch"),
             "{what} is refused by the schema check: {refused}"
@@ -89,8 +90,8 @@ pub fn an_arena_slot_is_bound_only_through_a_view_it_admits<D: Device>(
     let refused = device
         .view(&typed, BufferStorage::bf16())
         .err()
-        .expect("a typed f32 buffer has no bf16 view")
-        .to_string();
+        .expect("a typed f32 buffer has no bf16 view");
+    let refused = poot_runtime_common::error_chain(&refused);
     assert!(refused.contains("cannot be viewed as"), "{refused}");
     // Six bytes asked; a device that allocates whole words (raw Vulkan) holds eight, which are whole f32s.
     let short = device
@@ -102,10 +103,10 @@ pub fn an_arena_slot_is_bound_only_through_a_view_it_admits<D: Device>(
         let view = viewed.unwrap_or_else(|e| panic!("{held} bytes are whole f32s: {e}"));
         assert_eq!(device.buffer_elems(&view), held / 4);
     } else {
-        let refused = viewed
+        let error = viewed
             .err()
-            .unwrap_or_else(|| panic!("{held} bytes are not whole f32 elements"))
-            .to_string();
+            .unwrap_or_else(|| panic!("{held} bytes are not whole f32 elements"));
+        let refused = poot_runtime_common::error_chain(&error);
         assert!(refused.contains("is not whole"), "{refused}");
     }
 }

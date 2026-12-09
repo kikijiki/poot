@@ -3,11 +3,13 @@
 use std::collections::BTreeSet;
 
 use super::{
-    Clock, Context, Db, ExecReapReport, HaltKind, INTENT_POLL, LISTING_GRACE_SECS, Pod, PodApi,
-    ReapArgs, ReapProtection, Result, anyhow, bail, created_within_listing_grace,
-    delete_pod_confirmed, finish_status_output, is_unauthorized, log, now_secs, reap_targets,
-    resolve_intents,
+    Clock, Context, Db, Duration, HaltKind, LISTING_GRACE_SECS, Pod, PodApi, ReapArgs,
+    ReapProtection, Result, anyhow, bail, created_within_listing_grace, delete_pod_confirmed,
+    finish_status_output, is_unauthorized, log, now_secs, reap_targets, resolve_intents,
 };
+
+/// How often `halt --now` looks again while a create of unknown outcome may still turn into a pod.
+const INTENT_POLL: Duration = Duration::from_secs(15);
 
 /// What one [`reconcile`] changed.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -207,7 +209,7 @@ fn list_foreign_pods<P: PodApi + ?Sized>(
     out: &mut impl std::io::Write,
 ) -> Result<()> {
     let owner = db.pod_owner_prefix()?;
-    let listing = list_for_reap(rp).inspect_err(|e| {
+    let listing = list_for_reap(rp, now_secs()).inspect_err(|e| {
         if is_unauthorized(e) {
             let _ = db.latch_halt(
                 HaltKind::Key,
@@ -252,14 +254,10 @@ fn foreign_pod_line(pod: &Pod) -> String {
 /// Terminate this state database's orphan pods. Returns how many the API confirmed deleted; a pod it would not
 /// delete is an error after every target has been tried.
 pub(crate) fn reap<P: PodApi + ?Sized>(db: &Db, rp: &P, force: bool) -> Result<usize> {
-    // Finalize killed exec rows next, only once their owner process is provably gone: a concurrent
-    // exec may be provisioning in the same DB. `--all` overrides. Split into a helper so the DB half is
-    // testable without a RunPod client.
-    finalize_stale_claims(db, force)?;
     let pass = delete_listed(
         db,
         rp,
-        &list_for_reap(rp).inspect_err(|e| {
+        &list_for_reap(rp, now_secs()).inspect_err(|e| {
             if is_unauthorized(e) {
                 let _ = db.latch_halt(
                     HaltKind::Key,
@@ -287,8 +285,7 @@ struct Listing {
     listed_at: i64,
 }
 
-fn list_for_reap<P: PodApi + ?Sized>(rp: &P) -> Result<Listing> {
-    let listed_at = now_secs();
+fn list_for_reap<P: PodApi + ?Sized>(rp: &P, listed_at: i64) -> Result<Listing> {
     // Reap is the leak safety net, so a listing failure means orphans were not reaped either.
     let pods = rp.list_pods().context(
         "reap could not list RunPod pods, so it ALSO could not verify or terminate orphan pods right \
@@ -343,7 +340,7 @@ fn delete_listed<P: PodApi + ?Sized>(
                         .cost_per_hr
                         .filter(|cost| *cost > 0.0)
                         .unwrap_or(intent.rate);
-                    db.intent_created(intent.id, id, price, now_secs())?;
+                    db.intent_created(intent.id, id, price, listing.listed_at)?;
                 }
             }
             db.fence_pod_reaping(id)?;
@@ -356,7 +353,7 @@ fn delete_listed<P: PodApi + ?Sized>(
         log(format!("reaping orphan pod {id}"));
         match delete_pod_confirmed(rp, id) {
             Ok(()) => {
-                db.pod_confirmed_deleted(id, now_secs())?;
+                db.pod_confirmed_deleted(id, listing.listed_at)?;
                 pass.confirmed.push(id.clone());
             }
             Err(e) => {
@@ -381,8 +378,9 @@ fn delete_listed<P: PodApi + ?Sized>(
 pub(crate) fn halt_now<P: PodApi + ?Sized>(db: &Db, rp: &P, clock: &dyn Clock) -> Result<usize> {
     let mut unconfirmed = BTreeSet::new();
     let mut deleted = BTreeSet::new();
-    delete_known(db, rp, &mut unconfirmed, &mut deleted);
-    let first = list_for_reap(rp).map_err(|e| {
+    let mut now = clock.now().as_secs();
+    delete_known(db, rp, now, &mut unconfirmed, &mut deleted);
+    let first = list_for_reap(rp, now).map_err(|e| {
         if unconfirmed.is_empty() {
             e
         } else {
@@ -405,8 +403,9 @@ pub(crate) fn halt_now<P: PodApi + ?Sized>(db: &Db, rp: &P, clock: &dyn Clock) -
             INTENT_POLL.as_secs()
         ));
         clock.sleep(INTENT_POLL);
-        delete_known(db, rp, &mut unconfirmed, &mut deleted);
-        listing = list_for_reap(rp)
+        now = clock.now().as_secs();
+        delete_known(db, rp, now, &mut unconfirmed, &mut deleted);
+        listing = list_for_reap(rp, now)
             .inspect_err(|e| log(format!("  {e:#}")))
             .ok();
     }
@@ -425,6 +424,7 @@ fn remember_unconfirmed(db: &Db, unconfirmed: &mut BTreeSet<String>) -> Result<(
 fn delete_known<P: PodApi + ?Sized>(
     db: &Db,
     rp: &P,
+    now: i64,
     unconfirmed: &mut BTreeSet<String>,
     deleted: &mut BTreeSet<String>,
 ) {
@@ -434,7 +434,7 @@ fn delete_known<P: PodApi + ?Sized>(
     unconfirmed.retain(|id| match delete_pod_confirmed(rp, id) {
         Ok(()) => {
             deleted.insert(id.clone());
-            if let Err(e) = db.pod_confirmed_deleted(id, now_secs()) {
+            if let Err(e) = db.pod_confirmed_deleted(id, now) {
                 log(format!(
                     "  pod {id} is deleted but not recorded so yet: {e:#}"
                 ));
@@ -460,7 +460,6 @@ fn halt_pass<P: PodApi + ?Sized>(
 ) -> Result<bool> {
     // Propagate any ledger read failure here so nothing is reconciled over an unreadable ledger.
     remember_unconfirmed(db, unconfirmed)?;
-    finalize_stale_claims(db, true)?;
     let listed_clean = match listing {
         Some(listing) => {
             let pass = delete_listed(db, rp, listing, true)?;
@@ -486,23 +485,4 @@ fn halt_pass<P: PodApi + ?Sized>(
         ));
     }
     Ok(listed_clean && open == 0 && live == 0 && unconfirmed_in_db == 0 && unconfirmed.is_empty())
-}
-
-/// Finalize dead-owner claims before the cloud snapshot: killed `exec` runs via `abort_stale_execs`.
-/// `force` is `reap --all`. Split from [`reap`] so tests exercise this DB half without a RunPod client.
-pub(crate) fn finalize_stale_claims(db: &Db, force: bool) -> Result<ExecReapReport> {
-    let report = db.abort_stale_execs(force)?;
-    if report.aborted > 0 {
-        log(format!(
-            "finalized {} stale exec run(s) as aborted",
-            report.aborted
-        ));
-    }
-    if report.kept_unknown > 0 {
-        log(format!(
-            "kept {} exec run(s) protected because owner liveness could not be proven dead; use reap --all only for explicit force cleanup",
-            report.kept_unknown
-        ));
-    }
-    Ok(report)
 }

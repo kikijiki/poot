@@ -31,14 +31,18 @@ impl Tile {
     fn at(&self, row: usize, col: usize) -> Result<Scalar, Fault> {
         (row < self.rows && col < self.cols)
             .then(|| self.elements[row * self.cols + col])
-            .ok_or(Fault::IllTyped("a fragment operand has the wrong extents"))
+            .ok_or(Fault::IllTyped {
+                invariant: "a fragment operand has the wrong extents",
+            })
     }
 
     /// The `f32` value of the element at `(row, col)`.
     fn value_at(&self, row: usize, col: usize) -> Result<f32, Fault> {
         match self.at(row, col)? {
             Scalar::F16(v) | Scalar::BF16(v) | Scalar::F32(v) => Ok(v),
-            _ => Err(Fault::IllTyped("a fragment holds floats")),
+            _ => Err(Fault::IllTyped {
+                invariant: "a fragment holds floats",
+            }),
         }
     }
 }
@@ -46,7 +50,9 @@ impl Tile {
 /// The tile extents the declared type of fragment local `ty` names, as host sizes.
 fn extents(ty: &Ty) -> Result<(FragmentTy, usize, usize), Fault> {
     let Ty::Fragment(fragment) = ty else {
-        return Err(Fault::IllTyped("a fragment op names a fragment local"));
+        return Err(Fault::IllTyped {
+            invariant: "a fragment op names a fragment local",
+        });
     };
     let (rows, cols) = fragment.extents();
     Ok((*fragment, rows as usize, cols as usize))
@@ -90,9 +96,9 @@ impl Workgroup<'_> {
                     FragmentRole::Accumulator => matches!(element, Scalar::F32(_)),
                 };
                 if !reads_role {
-                    return Err(Fault::IllTyped(
-                        "a fragment load reads elements of its operand dtype, an accumulator load f32",
-                    ));
+                    return Err(Fault::IllTyped {
+                        invariant: "a fragment load reads elements of its operand dtype, an accumulator load f32",
+                    });
                 }
                 elements.push(element);
             }
@@ -159,7 +165,9 @@ impl Workgroup<'_> {
     /// The element a fragment op's `tile` place names, of a buffer or of a private array.
     pub(super) fn tile_start(&self, lane: &Lane, tile: &Place) -> Result<Cell, Fault> {
         match self.cell(lane, tile)? {
-            Cell::Local(_) => Err(Fault::IllTyped("a fragment tile is an element")),
+            Cell::Local(_) => Err(Fault::IllTyped {
+                invariant: "a fragment tile is an element",
+            }),
             start => Ok(start),
         }
     }
@@ -169,13 +177,19 @@ impl Workgroup<'_> {
 fn tile_cell(start: Cell, row: usize, col: usize, stride: u32) -> Result<Cell, Fault> {
     let first = match start {
         Cell::Private { index, .. } | Cell::Buffer { index, .. } => index,
-        Cell::Local(_) => return Err(Fault::IllTyped("a fragment tile is an element")),
+        Cell::Local(_) => {
+            return Err(Fault::IllTyped {
+                invariant: "a fragment tile is an element",
+            });
+        }
     };
     let index = row
         .checked_mul(stride as usize)
         .and_then(|offset| offset.checked_add(col))
         .and_then(|offset| offset.checked_add(first))
-        .ok_or(Fault::IllTyped("a fragment tile's index overflows"))?;
+        .ok_or(Fault::IllTyped {
+            invariant: "a fragment tile's index overflows",
+        })?;
     Ok(match start {
         Cell::Private { local, .. } => Cell::Private { local, index },
         Cell::Buffer { param, .. } => Cell::Buffer { param, index },
@@ -187,7 +201,9 @@ fn tile_cell(start: Cell, row: usize, col: usize, stride: u32) -> Result<Cell, F
 fn fragment_of(lane: &Lane, local: Local) -> Result<&Tile, Fault> {
     match &lane.locals[local.index as usize] {
         Some(Value::Fragment(tile)) => Ok(tile),
-        Some(_) => Err(Fault::IllTyped("a fragment local holds a fragment")),
+        Some(_) => Err(Fault::IllTyped {
+            invariant: "a fragment local holds a fragment",
+        }),
         None => Err(Fault::Uninitialized {
             what: "fragment local",
             index: local.index as usize,

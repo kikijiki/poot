@@ -14,6 +14,13 @@ use crate::db::{Db, ExecOwner};
 use crate::hardware::Hardware;
 use crate::runpod::CloudType;
 
+/// The column list every `jobs` read selects, in the order [`Db::row_to_job`] reads it.
+const JOB_COLUMNS: &str =
+    "id, plan_id, kind, class_id, state, budget_usd, max_burn_usd_per_hour, max_price_per_hour,
+    est_s, budget_s, give_up_at, payload_json, pod_id, lease_token,
+    exit_code, reason, created_at, updated_at, started_at, ended_at,
+    model, set_id, host_identity, repeats, repeats_gathered, attempts_charged, retry_after";
+
 /// Pool pod lifecycle state (design 4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -414,6 +421,9 @@ pub(crate) struct PoolPod {
     pub(crate) ssh_fail_count: u32,
     pub(crate) terminated_reason: Option<String>,
     pub(crate) created_shape: Option<PodShapeSnapshot>,
+    /// The job whose queue entry made the scheduler rent this pod: a boot or probe failure of the pod is
+    /// recorded as an attempt of that job (design 6.3).
+    pub(crate) created_for_job: Option<String>,
 }
 
 impl PoolPod {
@@ -516,6 +526,20 @@ pub(crate) struct PoolJob {
     pub(crate) updated_at: i64,
     pub(crate) started_at: Option<i64>,
     pub(crate) ended_at: Option<i64>,
+    /// The model of a `bench` job (`None` for `exec` and `hold`).
+    pub(crate) model: Option<String>,
+    /// The result-set stem of a `bench` job (`<set id>-<model>`): its repeats are `<stem>` or `<stem>-r<N>`.
+    pub(crate) set_id: Option<String>,
+    /// The host the job's first gathered repeat ran on; later repeats must come from an equivalent host (5.4).
+    pub(crate) host_identity: Option<Hardware>,
+    /// Repeats the job asks for (1 for `exec` and `hold`).
+    pub(crate) repeats: u32,
+    /// Repeats already gathered locally.
+    pub(crate) repeats_gathered: u32,
+    /// Failures charged to the job's attempt budget (design 6.3).
+    pub(crate) attempts_charged: u32,
+    /// A `retry_wait` job returns to `queued` at this instant.
+    pub(crate) retry_after: Option<i64>,
 }
 
 impl PoolJob {
@@ -613,6 +637,8 @@ pub(crate) struct NewPoolPod<'a> {
     pub(crate) deadline_at: i64,
     pub(crate) max_age_at: i64,
     pub(crate) boot_deadline_at: i64,
+    /// The queued job this pod was rented for.
+    pub(crate) for_job: Option<&'a str>,
 }
 
 /// Parameters for inserting a new background operation row.
@@ -899,10 +925,11 @@ impl Db {
             "INSERT INTO pods (
                 id, gpu_type, cloud, cost_per_hr, image, status, created_at, updated_at,
                 managed_by, intent_id, class_id, data_center, pool_state,
-                deadline_at, max_age_at, boot_deadline_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'provisioning', ?6, ?7, 'pool', ?8, ?9, ?10, 'booting', ?11, ?12, ?13)
+                deadline_at, max_age_at, boot_deadline_at, created_for_job
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'provisioning', ?6, ?7, 'pool', ?8, ?9, ?10, 'booting', ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                 managed_by = 'pool',
+                created_for_job = COALESCE(pods.created_for_job, excluded.created_for_job),
                 intent_id = COALESCE(pods.intent_id, excluded.intent_id),
                 class_id = COALESCE(pods.class_id, excluded.class_id),
                 data_center = COALESCE(excluded.data_center, pods.data_center),
@@ -925,6 +952,7 @@ impl Db {
                 pod.deadline_at,
                 pod.max_age_at,
                 pod.boot_deadline_at,
+                pod.for_job,
             ],
         )?;
         self.ensure_pod_shape_recorded(pod.id, pod.class_id, now)?;
@@ -966,7 +994,8 @@ impl Db {
                     pool_state, ssh_host, ssh_port, created_at, deadline_at, max_age_at,
                     idle_since, boot_deadline_at, terminate_since, runner_sha, hardware_json,
                     host_key, uplink_mbps, probed, ssh_fail_count, terminated_reason,
-                    (SELECT detail FROM pod_events e WHERE e.pod_id = pods.id AND e.kind = 'pod_shape' ORDER BY e.id DESC LIMIT 1)
+                    (SELECT detail FROM pod_events e WHERE e.pod_id = pods.id AND e.kind = 'pod_shape' ORDER BY e.id DESC LIMIT 1),
+                    created_for_job
              FROM pods WHERE id = ?1 AND managed_by = 'pool'",
         )?;
         let mut rows = stmt.query_map(params![pod_id], Self::row_to_pool_pod)?;
@@ -979,7 +1008,8 @@ impl Db {
                     pool_state, ssh_host, ssh_port, created_at, deadline_at, max_age_at,
                     idle_since, boot_deadline_at, terminate_since, runner_sha, hardware_json,
                     host_key, uplink_mbps, probed, ssh_fail_count, terminated_reason,
-                    (SELECT detail FROM pod_events e WHERE e.pod_id = pods.id AND e.kind = 'pod_shape' ORDER BY e.id DESC LIMIT 1)
+                    (SELECT detail FROM pod_events e WHERE e.pod_id = pods.id AND e.kind = 'pod_shape' ORDER BY e.id DESC LIMIT 1),
+                    created_for_job
              FROM pods {where_clause}"
         ))?;
         let rows = stmt
@@ -1029,6 +1059,7 @@ impl Db {
             ssh_fail_count: row.get::<_, u32>(22)?,
             terminated_reason: row.get(23)?,
             created_shape,
+            created_for_job: row.get(25)?,
         })
     }
 
@@ -1171,12 +1202,19 @@ impl Db {
     // --- Jobs ---
 
     pub(crate) fn insert_job(&self, job: &PoolJob) -> Result<()> {
+        let host_json = job
+            .host_identity
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         self.conn.execute(
             "INSERT INTO jobs (
                 id, plan_id, kind, class_id, state, budget_usd, max_burn_usd_per_hour, max_price_per_hour,
                 est_s, budget_s, give_up_at, payload_json, pod_id, lease_token,
-                exit_code, reason, created_at, updated_at, started_at, ended_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                exit_code, reason, created_at, updated_at, started_at, ended_at,
+                model, set_id, host_identity, repeats, repeats_gathered, attempts_charged, retry_after
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                       ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
             params![
                 job.id,
                 job.plan_id,
@@ -1198,31 +1236,32 @@ impl Db {
                 job.updated_at,
                 job.started_at,
                 job.ended_at,
+                job.model,
+                job.set_id,
+                host_json,
+                job.repeats,
+                job.repeats_gathered,
+                job.attempts_charged,
+                job.retry_after,
             ],
         )?;
         Ok(())
     }
 
     pub(crate) fn job(&self, job_id: &str) -> Result<Option<PoolJob>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, plan_id, kind, class_id, state, budget_usd, max_burn_usd_per_hour, max_price_per_hour,
-                    est_s, budget_s, give_up_at, payload_json, pod_id, lease_token,
-                    exit_code, reason, created_at, updated_at, started_at, ended_at
-             FROM jobs WHERE id = ?1",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1"))?;
         let mut rows = stmt.query_map(params![job_id], Self::row_to_job)?;
         Ok(rows.next().transpose()?)
     }
 
     pub(crate) fn active_jobs(&self) -> Result<Vec<PoolJob>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, plan_id, kind, class_id, state, budget_usd, max_burn_usd_per_hour, max_price_per_hour,
-                    est_s, budget_s, give_up_at, payload_json, pod_id, lease_token,
-                    exit_code, reason, created_at, updated_at, started_at, ended_at
-             FROM jobs
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs
              WHERE state NOT IN ('done', 'failed', 'cancelled')
-             ORDER BY created_at, id",
-        )?;
+             ORDER BY created_at, id"
+        ))?;
         let rows = stmt
             .query_map([], Self::row_to_job)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1230,13 +1269,9 @@ impl Db {
     }
 
     pub(crate) fn all_jobs(&self) -> Result<Vec<PoolJob>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, plan_id, kind, class_id, state, budget_usd, max_burn_usd_per_hour, max_price_per_hour,
-                    est_s, budget_s, give_up_at, payload_json, pod_id, lease_token,
-                    exit_code, reason, created_at, updated_at, started_at, ended_at
-             FROM jobs
-             ORDER BY created_at, id",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs ORDER BY created_at, id"
+        ))?;
         let rows = stmt
             .query_map([], Self::row_to_job)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1255,6 +1290,7 @@ impl Db {
     fn row_to_job(row: &rusqlite::Row) -> rusqlite::Result<PoolJob> {
         let kind: String = row.get(2)?;
         let state: String = row.get(4)?;
+        let host_json: Option<String> = row.get(22)?;
         Ok(PoolJob {
             id: row.get(0)?,
             plan_id: row.get(1)?,
@@ -1276,6 +1312,13 @@ impl Db {
             updated_at: row.get(17)?,
             started_at: row.get(18)?,
             ended_at: row.get(19)?,
+            model: row.get(20)?,
+            set_id: row.get(21)?,
+            host_identity: host_json.and_then(|json| serde_json::from_str(&json).ok()),
+            repeats: row.get(23)?,
+            repeats_gathered: row.get(24)?,
+            attempts_charged: row.get(25)?,
+            retry_after: row.get(26)?,
         })
     }
 
@@ -1564,62 +1607,6 @@ impl Db {
         Ok(n == 1)
     }
 
-    /// Revoke every active lease on `pod_id`, cancel any in-flight operations on it, and transition each leased
-    /// job cleanly (`Hold` -> `Failed`, `Exec`/`Bench` -> `Queued` unless already terminal). Safe to call when no
-    /// active leases exist (0-row no-op).
-    pub(crate) fn revoke_pod_leases_and_requeue(
-        &self,
-        pod_id: &str,
-        reason: &str,
-        now: i64,
-    ) -> Result<usize> {
-        let mut stmt = self.conn.prepare(
-            "SELECT token, job_id, kind
-             FROM leases
-             WHERE pod_id = ?1 AND state IN ('granted', 'active')
-             ORDER BY token",
-        )?;
-        let active: Vec<(i64, String, String)> = stmt
-            .query_map(params![pod_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        drop(stmt);
-
-        self.conn.execute(
-            "UPDATE operations
-             SET state = 'cancelled', detail = ?2, updated_at = ?3
-             WHERE pod_id = ?1 AND state IN ('queued', 'running')",
-            params![pod_id, reason, now],
-        )?;
-
-        let mut revoked = 0usize;
-        for (token, job_id, kind_str) in active {
-            if self.end_lease(pod_id, token, LeaseState::Revoked, reason, now)? {
-                revoked += 1;
-            }
-            if let Some(job) = self.job(&job_id)?
-                && !job.state.is_terminal()
-            {
-                match JobKind::from_stored(&kind_str) {
-                    JobKind::Hold => {
-                        self.update_job_state(
-                            &job.id,
-                            JobState::Failed,
-                            Some(1),
-                            Some(reason),
-                            now,
-                        )?;
-                    }
-                    JobKind::Exec | JobKind::Bench => {
-                        self.requeue_job(&job.id, reason, now)?;
-                    }
-                }
-            }
-        }
-        Ok(revoked)
-    }
-
     /// Fenced job state transition checked against `(pod_id, lease_token)` (design 4.3).
     pub(crate) fn update_leased_job_state(
         &self,
@@ -1869,6 +1856,7 @@ mod tests {
                 deadline_at: now + 1200,
                 max_age_at: now + 43200,
                 boot_deadline_at: now + 1200,
+                for_job: None,
             },
             now,
         )

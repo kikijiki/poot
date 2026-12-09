@@ -620,7 +620,7 @@ pub enum ModelError {
         reason: ConfigReason,
     },
     /// A weight could not be mapped from the checkpoint store.
-    #[error("{family}: {source}")]
+    #[error("{family}")]
     Weight {
         /// The family that refused.
         family: FamilyKey,
@@ -650,7 +650,7 @@ pub enum ModelError {
         format: HandleFormat,
     },
     /// The schema the family built is malformed.
-    #[error("{family}: malformed input schema: {source}")]
+    #[error("{family}: malformed input schema")]
     Schema {
         /// The family whose schema is malformed.
         family: FamilyKey,
@@ -658,7 +658,7 @@ pub enum ModelError {
         source: SchemaError,
     },
     /// A guarantee the family's wiring relies on does not hold.
-    #[error("{family}: {source}")]
+    #[error("{family}")]
     Wiring {
         /// The family whose wiring is defective.
         family: FamilyKey,
@@ -666,7 +666,7 @@ pub enum ModelError {
         source: WiringError,
     },
     /// The family's front end or tower could not be built from the checkpoint's config.
-    #[error("{family}: front end: {source}")]
+    #[error("{family}: front end")]
     FrontEnd {
         /// The family that refused.
         family: FamilyKey,
@@ -841,7 +841,7 @@ pub enum TraceError {
         input: InputId,
     },
     /// The traced graph's carried states are not the ones the program declares.
-    #[error("{family}: program {program}: {source}")]
+    #[error("{family}: program {program}")]
     StateMismatch {
         /// The family whose schema and tracer disagree.
         family: FamilyKey,
@@ -861,7 +861,7 @@ pub enum TraceError {
         reason: ShapeReason,
     },
     /// A rope table the family's spec cannot build.
-    #[error("rope table: {0}")]
+    #[error("rope table")]
     RopeTable(#[from] crate::components::rope_table::RopeSpecError),
     /// An index-bounds guard the tracer emitted refused its selector or bound.
     #[error("index guard: {0}")]
@@ -870,11 +870,11 @@ pub enum TraceError {
     #[error("u64 hash: {0}")]
     Hash(Box<crate::components::u64_hash::U64HashError>),
     /// The family's wiring is defective: see [`WiringError`].
-    #[error("the family's tracer wiring is defective: {0}")]
+    #[error("the family's tracer wiring is defective")]
     Wiring(#[from] WiringError),
     /// The step does not fit the caller's [`TraceLimits`]: the resource, the limit and the attempted
     /// total are in the cause. Nothing past the refusal was built.
-    #[error("the step exceeds the trace limits: {0}")]
+    #[error("the step exceeds the trace limits")]
     Budget(#[from] TraceBudgetExceeded),
     /// The tracer built something the graph IR refuses: a shape or dtype the operation does not
     /// admit, a handle of another builder, or a graph that is not well formed. A defect of the

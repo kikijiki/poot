@@ -233,7 +233,7 @@ fn gemv_loop_aie_shape() {
 fn aie_rejects_thread_index_by_name() {
     // The SPMD elementwise kernel uses thread_index, which a single AIE core cannot provide.
     let err = emit_llvm_ir(&fixtures::add_kernel(), CodegenTarget::AieCore).unwrap_err();
-    let msg = err.to_string();
+    let msg = poot_runtime_common::error_chain(&err);
     assert!(
         msg.contains("thread_index on AIE-core"),
         "diagnostic must name the construct: {msg}"

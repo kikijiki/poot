@@ -73,20 +73,28 @@ counts every retained arena.
 | Vulkan | Record command buffers (pipeline bind, descriptor bind, dispatch or copy, full barrier). | Write slots, resubmit verbatim with a fence wait each, raise the staged kernel fault at `synchronize`. |
 | wgpu | Build pipelines and bind groups, cache the dispatch list cut into submits. | Write slots, encode from cache, submit, map. |
 
-- **PTX:** the CUDA driver takes a limited number of commands from a stream, and may hold a call that adds one past that
-  without saying so. poot adds no wait of its own to prevent it. It counts the commands queued since the stream was last
-  synchronized.
-  - Every node of a launched graph counts, and so does every event record, event wait, copy and memory set. A host write
-    (such as a step's slot write) is a copy and an event record.
-  - While no more than 512 are counted, poot takes a replay to wait on nothing (half the depth measured; the driver
-    documents none), and the profile states its host cost.
-  - Past 512 a replay's blocked time is unknown, as is that of every replay after it until the stream is synchronized.
-  - One such replay leaves the whole reported window without a host cost per replay.
-  - `--device-timing` adds a graph node at the start of each recording and after every dispatch, and two event records
-    around each replay.
-  - Decode graphs of real models can pass the limit. A dense model records about 18 dispatches a layer, so its decode
-    step passes 512 commands at around 28 layers, and at around 14 layers with `--device-timing`.
-  - The first step after a model load can pass it too: what the load queued stays counted until the first synchronize.
+- **PTX:** the CUDA driver takes a limited number of places in a stream's launch queue (1022 measured: a call that
+  would end it at 1022 waits inside the driver without saying so). poot adds no wait of its own to prevent it. It
+  counts the places taken since the stream was last synchronized.
+  - A graph of only kernels and copies takes one place for its launch, however many nodes it holds. A graph that
+    holds an event record or memory set node takes one place per node that is not a copy, plus one place more when
+    it also holds a copy. Outside a graph, a launch, an event record, a copy and a memory set take one place each.
+    The driver queues nothing for an event wait (measured: a wait never held a call), while poot counts one for
+    every stream operation it makes, waits included: an over-count, which can only produce more unknowns and never
+    a false zero. A host write (such as a step's slot write) is a copy and an event record.
+  - A host wait for the event of an upload proves that upload and everything before it finished, and takes them out
+    of the count. A model load is counted as the uploads the loader has not waited for yet.
+  - While no more than 1021 places are counted (one short of the depth, the same on an RTX 2000 Ada, an RTX A4500
+    and an RTX A4000), poot takes a replay to wait on nothing, and the profile states its host cost.
+  - Past 1021 a replay's blocked time is unknown, as is that of every replay after it until the stream is
+    synchronized. One such replay leaves the whole reported window without a host cost per replay.
+  - `--device-timing` adds an event record node at the start of each recording and after every dispatch, and two
+    event records around each replay.
+  - A decode step states its host cost with and without `--device-timing`. Without it the recording is one place
+    however many layers it holds; with it every launch carries a mark, and the first step after the load of a
+    28-layer recording of 17 launches a layer queues 966 places, inside the bound (at 18 launches a layer the same
+    step measured 1022, one over, and stated nothing). A 36-layer timed recording queues past the depth at which
+    the driver holds a launch, and states nothing: no honest figure exists for it.
 - **Vulkan:** descriptor sets are baked at record time. A device with a watchdog budget gets several command buffers per replay,
   cut by the planner's per-dispatch work weight.
 - **wgpu:** the re-encode still encodes per token; a token step is not allocation-free.

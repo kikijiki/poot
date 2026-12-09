@@ -629,9 +629,9 @@ impl Device for FailingFinish {
         self.finishes.set(finishes);
         if self.fail_at.get() == Some(finishes) {
             // The capture is still open: the engine's abort must close it natively.
-            return Err(poot_ptx_runtime::PtxError::CudaUnavailable(
-                "injected finish failure".into(),
-            )
+            return Err(poot_ptx_runtime::PtxError::CudaUnavailable {
+                loader: "injected finish failure".into(),
+            }
             .into());
         }
         self.inner.finish()

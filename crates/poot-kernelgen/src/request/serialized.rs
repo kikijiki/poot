@@ -356,7 +356,8 @@ pub(super) fn serialized_row(spec: &RowSpec) -> Result<Scheduled, KernelGenError
                     "a row kernel leaf is a strided view; the AIE shape ABI binds dense row-major buffers",
                 ));
             }
-            let contract = row_contract(kernel).map_err(|reason| unsupported(GENERATOR, reason))?;
+            let contract = row_contract(kernel)
+                .map_err(|no_bound| unsupported(GENERATOR, no_bound.reason()))?;
             if !kernel.side_outputs.is_empty() || kernel.writes_per_row_scalar(kernel.output) {
                 return Err(unsupported(
                     GENERATOR,

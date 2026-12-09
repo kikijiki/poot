@@ -53,7 +53,9 @@ and `pods[].id/gpu_type/cloud/status`): fields are only added, never renamed.
 - `runs[]` gains `repeats`, `has_sets` (false for exec runs), `sets_done`/`sets_total` (repeats x models),
   `eta_secs` (extrapolated from the sets gathered, while the run has not ended), `wait`
   (`{pass, waited_min, retry_secs, price_cap}` parsed from the run log while it waits for capacity: the DB does not
-  hold the price cap) and `cost_usd` (its pod's estimate).
+  hold the price cap) and `cost_usd` (its pod's estimate). It also carries `job_ids`: the ids of the plan's jobs,
+  which is the space `pods[].current_run` names a job in, so the pods table joins a pod to its plan through them
+  (`podRun` in `ui/src/model.ts`).
 - `pods[]` gains `uptime_secs`, `accrued_usd` (price x lifetime, an estimate) and `verified`
   (`confirmed`/`gone`/`unverified`/`terminated`): RunPod's own pod list, read-only, listed every 30 s on a
   background thread so a request never waits on the network; owner-approved 2026-10-24. A pod RunPod does not list

@@ -30,21 +30,13 @@ fn pods_table_lifecycle_roundtrips() {
     let recorded = &db.live_pods().unwrap()[0];
     assert_eq!(recorded.cloud, "COMMUNITY");
     assert_eq!(recorded.cost_per_hr, Some(0.22));
-    db.set_pod_endpoint("p1", "1.2.3.4", 8700).unwrap();
-    db.set_pod_status("p1", "idle").unwrap();
-    let idle = db.live_pods().unwrap();
-    assert_eq!(idle[0].status, "idle");
-    assert_eq!(idle[0].ssh_host.as_deref(), Some("1.2.3.4"));
-    assert_eq!(idle[0].ssh_port, Some(8700));
-    // assign -> busy; release -> idle again.
-    db.assign_pod("p1", "run-1").unwrap();
-    let busy = db.live_pods().unwrap();
-    assert_eq!(busy[0].status, "busy");
-    assert_eq!(busy[0].current_run.as_deref(), Some("run-1"));
-    db.release_pod("p1").unwrap();
-    assert_eq!(db.live_pods().unwrap()[0].status, "idle");
-    // terminate -> drops out of live_pods.
-    db.set_pod_status("p1", "terminated").unwrap();
+    // A pod fenced for deletion is `reaping` and its pool state `terminating`: leases see it, `reap`
+    // protects nothing and the retry path deletes it (ADR-0121 invariant 2).
+    db.fence_pod_reaping("p1").unwrap();
+    let fenced = db.live_pods().unwrap();
+    assert_eq!(fenced[0].status, "reaping");
+    // terminate -> drops out of live_pods, but stays in history.
+    db.pod_confirmed_deleted("p1", 1_000).unwrap();
     assert!(db.live_pods().unwrap().is_empty());
     assert_eq!(db.all_pods(10).unwrap().len(), 1); // still in history
 }

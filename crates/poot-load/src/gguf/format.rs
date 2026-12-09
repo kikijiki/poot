@@ -763,7 +763,10 @@ mod tests {
             let error = GgufIndex::parse(&StoredBytes::from(header))
                 .err()
                 .expect("huge array");
-            assert!(error.to_string().contains("array length"), "{key}: {error}");
+            assert!(
+                poot_runtime_common::error_chain(&error).contains("array length"),
+                "{key}: {error}"
+            );
         }
     }
 
@@ -811,7 +814,10 @@ mod tests {
         let error = GgufIndex::parse(&StoredBytes::from(header))
             .err()
             .expect("over budget");
-        assert!(error.to_string().contains("some.table16"), "{error}");
+        assert!(
+            poot_runtime_common::error_chain(&error).contains("some.table16"),
+            "{error}"
+        );
     }
 
     /// A stored table longer than the cap is refused however many bytes back it.
@@ -823,7 +829,7 @@ mod tests {
             .err()
             .expect("over the cap");
         assert!(
-            error.to_string().contains("tokenizer.ggml.scores"),
+            poot_runtime_common::error_chain(&error).contains("tokenizer.ggml.scores"),
             "{error}"
         );
     }
@@ -850,7 +856,7 @@ mod tests {
             .err()
             .expect("u8 tokens");
         assert!(
-            error.to_string().contains("tokenizer.ggml.tokens"),
+            poot_runtime_common::error_chain(&error).contains("tokenizer.ggml.tokens"),
             "{error}"
         );
     }

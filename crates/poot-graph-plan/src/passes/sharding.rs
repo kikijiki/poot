@@ -134,10 +134,10 @@ pub enum ShardError {
         written: String,
     },
     /// A validation witness, the output or an export is not the same on every rank.
-    #[error("{what} is split across ranks")]
+    #[error("{part} is split across ranks")]
     SplitResult {
         /// What is split across ranks.
-        what: &'static str,
+        part: &'static str,
     },
     /// The final stage of the lowered program does not hold the graph's output.
     #[error("the output is not computed by the final stage of the rank program")]
@@ -1086,13 +1086,13 @@ impl<'a> Sharder<'a> {
         for declaration in self.g.witnesses() {
             if self.layout[declaration.value] != Layout::Whole {
                 return Err(ShardError::SplitResult {
-                    what: "a validation witness",
+                    part: "a validation witness",
                 });
             }
         }
         for export in self.g.exports() {
             if self.layout[export.value] != Layout::Whole {
-                return Err(ShardError::SplitResult { what: "an export" });
+                return Err(ShardError::SplitResult { part: "an export" });
             }
         }
         let mut graph = self.g.edit();

@@ -3305,7 +3305,10 @@ fn a_failed_abort_is_logged_and_poisons_the_engine() {
     let Err(ExecError::Device(step)) = failed else {
         panic!("the step answers with its own error");
     };
-    assert_eq!(step.to_string(), "fake device: injected replay fault");
+    assert_eq!(
+        std::error::Error::source(&step).map(ToString::to_string),
+        Some("injected replay fault".to_string())
+    );
     let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     assert!(
         logged.contains("injected abort fault"),

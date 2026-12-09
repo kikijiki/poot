@@ -163,7 +163,7 @@ pub enum KernelGenError {
     /// The generated body cannot be turned into a one-thread loop nest: it does something a single thread
     /// running the grid in order would not reproduce (or the launch is not a whole grid). The arguments are
     /// fine and the target could state the request elsewhere; the body's own structure refuses this schedule.
-    #[error("{generator}: the body cannot be serialized: {source}")]
+    #[error("{generator}: the body cannot be serialized")]
     Serialize {
         /// The generator that serialized the body.
         generator: &'static str,

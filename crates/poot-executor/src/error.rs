@@ -110,7 +110,7 @@ pub enum HomeError {
         mechanism: ShareMechanism,
     },
     /// A device failed to export or import a shared home.
-    #[error("device {device:?} did not share the home of state {state}: {source}")]
+    #[error("device {device:?} did not share the home of state {state}")]
     Share {
         /// The state's name.
         state: String,
@@ -503,10 +503,10 @@ pub enum DeviceLoadError {
     TargetMismatch(#[from] TargetMismatch),
     /// The program breaks an invariant [`poot_graph_plan::compile`] establishes: a defect of whatever built
     /// it, never something a caller's model or inputs can cause. See [`PlanInvalid`].
-    #[error("invalid program: {0}")]
+    #[error("invalid program")]
     PlanInvalid(#[from] PlanInvalid),
     /// A valid program asks for something the engine does not implement; see [`UnsupportedProgram`].
-    #[error("unsupported: {0}")]
+    #[error("unsupported")]
     Unsupported(#[from] UnsupportedProgram),
     /// A view's plan binds its root at a byte offset that is not inside it: not a whole number of the root's
     /// elements, or past its end. The planner's split never produces one; the engine checks it where it reads the
@@ -549,7 +549,7 @@ pub enum DeviceLoadError {
     },
     /// The device's region loader refused a region: a toolchain stage, the ABI or limit check, or the artifact
     /// validator, as the loader's own typed cause.
-    #[error("kernel {key}: {source}")]
+    #[error("kernel {key}")]
     Region {
         /// The region.
         key: String,
@@ -592,7 +592,7 @@ pub enum DeviceLoadError {
     },
     /// A weight's bytes could not be read from its checkpoint file: the file was truncated or replaced
     /// after it was mapped.
-    #[error("weight {name}: {source}")]
+    #[error("weight {name}")]
     WeightRead {
         /// The weight's name.
         name: String,
@@ -601,7 +601,7 @@ pub enum DeviceLoadError {
     },
     /// A stored value of a weight failed its payload's content check as the upload read it (ADR-0103
     /// decision 4, amendment of 2026-10-27): the weight is not uploaded or bound.
-    #[error("weight {name}: {source}")]
+    #[error("weight {name}")]
     WeightContent {
         /// The weight's name.
         name: String,
@@ -682,10 +682,10 @@ pub enum DeviceLoadError {
     },
     /// The executable's weight map does not stand against its store, or a rank's share of a weight could
     /// not be cut from it.
-    #[error("weight map: {0}")]
+    #[error("weight map")]
     WeightMap(#[from] poot_weights::WeightMapError),
     /// A kernel could not be compiled for the target.
-    #[error("kernel {key}: {source}")]
+    #[error("kernel {key}")]
     Codegen {
         /// The plan key of the kernel.
         key: String,
@@ -693,7 +693,7 @@ pub enum DeviceLoadError {
         source: poot_codegen::CodegenError,
     },
     /// A compiled artifact was presented for a body it was not compiled from.
-    #[error("kernel {key}: {source}")]
+    #[error("kernel {key}")]
     KernelArtifact {
         /// The plan key of the kernel.
         key: String,
@@ -966,7 +966,7 @@ pub enum BindError {
 
 /// A backend device failure, tagged with the backend that raised it.
 #[derive(Debug, thiserror::Error)]
-#[error("{backend} device: {source}")]
+#[error("{backend} device")]
 pub struct DeviceError {
     /// The backend's name.
     pub backend: &'static str,

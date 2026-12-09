@@ -24,7 +24,7 @@ pub enum WgpuError {
     },
     /// The bound buffers did not meet the compiled kernel's argument schema (card 608, SC-002): a typed
     /// release-build error before any submission.
-    #[error("kernel argument schema violation: {0}")]
+    #[error("kernel argument schema violation")]
     KernelArgs(#[from] poot_codegen::KernelArgError),
     /// A buffer was bound to kernel parameter `param` at a byte offset that is not a multiple of the device's
     /// `min_storage_buffer_offset_alignment`, which wgpu would refuse in validation: a typed error before
@@ -41,13 +41,13 @@ pub enum WgpuError {
         alignment: u64,
     },
     /// wgpu found no adapter it can drive.
-    #[error("no Vulkan adapter: {0}")]
+    #[error("no Vulkan adapter")]
     NoAdapter(#[source] wgpu::RequestAdapterError),
     /// The adapter was found but opening the device (or the queue) on it failed.
-    #[error("device init failed: {0}")]
+    #[error("device init failed")]
     DeviceInit(#[source] wgpu::RequestDeviceError),
     /// Mapping a staging buffer for readback failed; wgpu delivered the error to the map callback.
-    #[error("readback map failed: {0}")]
+    #[error("readback map failed")]
     MapFailed(#[source] wgpu::BufferAsyncError),
     /// A readback's wait returned but a staging map had not completed.
     #[error("a readback map had not completed when the wait returned")]
@@ -69,7 +69,7 @@ pub enum WgpuError {
         allowed: u64,
     },
     /// The adapter's wgpu-hal device could not be opened with the extension shared memory takes.
-    #[error("cannot open the Vulkan device: {0}")]
+    #[error("cannot open the Vulkan device")]
     HalDeviceInit(#[source] wgpu_hal::DeviceError),
     /// A raw Vulkan call over shared memory failed.
     #[error("{call} failed: {result}")]
@@ -84,7 +84,7 @@ pub enum WgpuError {
     #[error("the device cannot import a dma-buf")]
     NoDmaBufImport,
     /// A dma-buf's descriptor could not be duplicated or sized.
-    #[error("cannot use the dma-buf descriptor: {0}")]
+    #[error("cannot use the dma-buf descriptor")]
     DmaBufDescriptor(#[source] std::io::Error),
     /// The dma-buf holds fewer bytes than the buffer imported over it needs.
     #[error("the dma-buf holds {held} bytes and the buffer over it needs {need}")]
@@ -124,7 +124,7 @@ pub enum WgpuError {
     #[error("no memory type of the device is among {0:#x}")]
     NoMemoryType(u32),
     /// Timing the device's links at its open found a wait that did not finish.
-    #[error("the wait while timing the device's links failed: {0}")]
+    #[error("the wait while timing the device's links failed")]
     Calibration(#[source] wgpu::PollError),
     /// A bounded wait for the device found work still unfinished when the configured bound passed, so
     /// the device may be hung. The context is poisoned by this error.
@@ -144,7 +144,7 @@ pub enum WgpuError {
     },
     /// wgpu reported the device lost (a driver error, a reset, or `destroy`). The context is poisoned
     /// by this error; every later call is [`WgpuError::Poisoned`].
-    #[error("the wgpu device was lost: {0}")]
+    #[error("the wgpu device was lost")]
     DeviceLost(#[source] DeviceLoss),
     /// A call was refused because an earlier wait timed out or the device was lost.
     #[error("{op} refused: the wgpu context is poisoned by an earlier device loss or timeout")]
@@ -221,7 +221,7 @@ pub enum WgpuError {
         code: u32,
     },
     /// A buffer refused a typed view (POOT-1450, [`poot_target::BufferStorage::view_elems`]).
-    #[error("view refused: {0}")]
+    #[error("view refused")]
     View(#[from] poot_target::ViewError),
     /// A typed transfer was requested against a differently represented allocation (card 527:
     /// R471-009/R484-001 - checked against the buffer's full storage contract, element kind, logical

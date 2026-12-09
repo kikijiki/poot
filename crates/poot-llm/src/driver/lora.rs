@@ -364,10 +364,10 @@ pub enum AdapterError {
         found: DType,
     },
     /// A stacked adapter tensor could not be built.
-    #[error("a stacked adapter tensor: {0}")]
+    #[error("a stacked adapter tensor")]
     Tensor(#[from] DenseWeightError),
     /// The generation's weight store holds a duplicate key.
-    #[error("the generation's store: {0}")]
+    #[error("the generation's store")]
     Store(#[from] DuplicateWeightKey),
 }
 

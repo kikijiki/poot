@@ -19,6 +19,7 @@ use poot_runtime_common::{RING_SLOTS, RingCursor, UPLOAD_CHUNK_BYTES, chunks};
 use crate::driver::CudaDriver;
 use crate::error::PtxError;
 use crate::owner::PtxOwner;
+use crate::stream::StreamMark;
 
 struct Slot {
     /// Pinned host memory of [`poot_runtime_common::UPLOAD_CHUNK_BYTES`] bytes (`cuMemHostAlloc`).
@@ -27,6 +28,9 @@ struct Slot {
     event: sys::CUevent,
     /// A copy was enqueued from `host` and its event not yet waited for.
     in_flight: bool,
+    /// What the stream had counted when the slot's copy and event were put on it: the host's wait for the event
+    /// proves all of it finished.
+    mark: StreamMark,
 }
 
 /// The ring a context writes through; its slots are allocated by the first write that needs them.
@@ -69,6 +73,7 @@ impl UploadRing {
                 .driver
                 .synchronize_event(slot.event)
                 .map_err(|error| self.owner.observe(error))?;
+            self.owner.stream.finished_through(slot.mark);
             slot.in_flight = false;
         }
         self.cursor.advance();
@@ -91,6 +96,7 @@ impl UploadRing {
             let (done, chunk) = (range.start, range.len());
             // Two commands: the chunk's copy and its slot's event record.
             let stream = self.owner.stream.enqueue(2);
+            let mark = self.owner.stream.mark();
             let driver = Arc::clone(&self.owner.driver);
             let slot = self.next_slot()?;
             // SAFETY: `host` is `UPLOAD_CHUNK_BYTES` bytes of pinned memory this ring owns, `chunk` of
@@ -102,6 +108,7 @@ impl UploadRing {
             unsafe { driver.copy_to_device(dst + done as sys::CUdeviceptr, out, stream) }?;
             driver.record_event(slot.event, stream)?;
             slot.in_flight = true;
+            slot.mark = mark;
         }
         Ok(())
     }
@@ -115,6 +122,7 @@ fn allocate_slot(driver: &dyn CudaDriver) -> Result<Slot, PtxError> {
             host,
             event,
             in_flight: false,
+            mark: StreamMark::default(),
         }),
         Err(error) => {
             // SAFETY: `host` was just allocated and is referenced nowhere else.
@@ -157,6 +165,7 @@ mod tests {
             host: std::ptr::null_mut(),
             event: std::ptr::null_mut(),
             in_flight: false,
+            mark: StreamMark::default(),
         }
     }
 

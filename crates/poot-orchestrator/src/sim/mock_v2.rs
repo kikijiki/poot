@@ -19,7 +19,11 @@ use crate::clock::Clock;
 use crate::runpod::RunPod;
 
 use super::openapi::OpenApiSpec;
-use super::world::{DeleteCause, SimPod, SimPodStatus, SimWorld, WorldFault};
+use super::world::{DeleteCause, SimBench, SimPod, SimPodStatus, SimWorld, WorldFault};
+
+/// The bearer key only the durable-key client (the watchdog's sops-nix `EnvironmentFile` counterpart)
+/// sends: while `key_lost` is in force every other bearer is answered 401 (scenario aa).
+pub(crate) const DURABLE_SIM_KEY: &str = "sim-durable-key";
 
 /// Isolated simulate-mode environment: owns a [`SimWorld`] and its loopback [`MockV2Server`].
 ///
@@ -53,6 +57,17 @@ impl SimEnv {
     /// Never reads `RUNPOD_API_KEY` and refuses non-loopback origins.
     pub(crate) fn client(&self) -> Result<RunPod> {
         RunPod::with_sim_base(self.base_url(), Arc::new(self.world.clock()))
+    }
+
+    /// The client of a process that holds the durable key (design 4.5, Q8): while the environment key is
+    /// lost, only this one still answers (scenario aa's watchdog pass and the harness's own
+    /// end-of-scenario billing reads).
+    pub(crate) fn durable_client(&self) -> Result<RunPod> {
+        RunPod::with_sim_base_key(
+            self.base_url(),
+            Arc::new(self.world.clock()),
+            DURABLE_SIM_KEY.to_string(),
+        )
     }
 }
 
@@ -235,6 +250,17 @@ fn handle_request(world: &Arc<SimWorld>, mut req: tiny_http::Request) {
     let full_url = req.url().to_string();
     let (path, query) = split_url(&full_url);
     let path = path.to_string();
+    let bearer = req
+        .headers()
+        .iter()
+        .find(|h| {
+            h.field
+                .as_str()
+                .as_str()
+                .eq_ignore_ascii_case("authorization")
+        })
+        .and_then(|h| h.value.as_str().strip_prefix("Bearer "))
+        .map(str::to_string);
 
     let mut raw_body = String::new();
     let _ = req.as_reader().read_to_string(&mut raw_body);
@@ -278,7 +304,14 @@ fn handle_request(world: &Arc<SimWorld>, mut req: tiny_http::Request) {
     }
 
     // 2. Dispatch request against SimWorld.
-    let reply = dispatch(world, &method, &path, &query, parsed_body);
+    let reply = dispatch(
+        world,
+        &method,
+        &path,
+        &query,
+        parsed_body,
+        bearer.as_deref(),
+    );
 
     // 3. In-process OpenAPI response validation (SC-010; always enabled).
     validate_and_record_response(world, spec, &method, &path, &reply);
@@ -349,14 +382,16 @@ fn dispatch(
     path: &str,
     query: &[(String, String)],
     body: Option<Value>,
+    bearer: Option<&str>,
 ) -> WireReply {
     let tick = world.clock().monotonic();
     let now = world.clock().now();
     let now_secs = tick.as_secs();
     let mut st = world.state();
 
-    // Check key-lost fault (401 on any route).
-    if st.key_lost {
+    // Check key-lost fault: the environment key is gone after a reboot (401 on any route), while the
+    // watchdog's durable sops-nix key still answers (design 4.5, Q8; scenario aa).
+    if st.key_lost && bearer != Some(DURABLE_SIM_KEY) {
         return WireReply::problem(401, "Unauthorized", "API key revoked or missing", None);
     }
 
@@ -594,7 +629,10 @@ fn dispatch(
                 started_at: None,
                 ssh_publish_tick,
                 visible_after_tick,
-                ssh_host: format!("198.51.100.{}", (seq % 250) + 1),
+                ssh_host: profile
+                    .ssh_host
+                    .clone()
+                    .unwrap_or_else(|| format!("198.51.100.{}", (seq % 250) + 1)),
                 ssh_port: 40000 + (seq as u16 % 10000),
                 deadline_unix,
                 max_age_unix,
@@ -604,6 +642,7 @@ fn dispatch(
                 ghost_after_reads: profile.ghost_after_reads,
                 get_reads: 0,
                 is_ghost: false,
+                bills_balance: true,
                 compute_billed_usd: 0.0,
                 disk_billed_usd: 0.0,
                 compute_billed_ms: 0,
@@ -616,12 +655,15 @@ fn dispatch(
                 cached_uploads: HashMap::new(),
                 sessions: HashMap::new(),
                 completed_sets: Vec::new(),
-                partial_files: HashMap::new(),
                 exec_duration: Duration::from_secs(profile.exec_duration_secs),
                 sweep_duration: Duration::from_secs(profile.sweep_duration_secs),
                 exec_exit_code: 0,
                 exec_stdout: "ok\n".to_string(),
                 has_network_volume,
+                bench: SimBench {
+                    knobs: profile.bench,
+                    ..SimBench::default()
+                },
             };
             let reply_json = pod.to_v2_json(tick, false);
             st.pods.push(pod);

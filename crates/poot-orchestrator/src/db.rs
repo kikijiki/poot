@@ -1,31 +1,43 @@
-//! Durable run-state in SQLite. Every phase transition and per-model flag is committed, so a later
-//! invocation can resume a sweep or reap the pod it recorded.
+//! Durable pool state in SQLite. Every job transition and every attempt is committed, so the scheduler can
+//! restart mid-plan and `status`, the dashboard and `reap` read one consistent picture.
 //!
-//! Tables: `runs` (one row per sweep or exec, its pod, its phase), `model_runs` (per-model progress),
-//! `pods` (worker records), `create_intents`, `ledger`, `pod_holders`, `budgets`, `plan_limits`,
-//! `denied_candidates` and `halts` (the spend side). A create intent is committed before the create call,
-//! so a pod can always be found again by its name.
+//! Tables: `jobs` (the exec/hold/bench jobs of a plan) and `job_attempts` (every attempt: pod, host
+//! identity, timing, repeats gathered, failure cause, charged flag), `pods` (worker records), `leases`,
+//! `operations`, `pod_events`, `gpu_classes`, `backoff`, `create_intents`, `ledger`, `pod_holders`,
+//! `budgets`, `plan_limits`, `denied_candidates`, `halts`, `host_keys` (design 4.6), `scheduler` and
+//! `state_meta`. A create intent is committed before the create call, so a pod can always be found
+//! again by its name.
 //!
 //! Ownership is split by semantic area (ADR 0096): `core` owns the `Db` handle, the schema and the version
-//! gate, `reset` the one way to change schema, `runs` the sweep/exec run lifecycle, `pods` the worker records,
-//! `intents` the create intents and `spend` the ledger and the halts.
+//! gate, `reset` the one way to change schema, `pool` the jobs, leases and pod records, `attempts` the job
+//! attempts and the failure taxonomy, `bench` the bench job's payload and per-pod bench facts, `intents`
+//! the create intents, `spend` the ledger and the halts, `hostkeys` the recorded bad hosts, `views` what
+//! the dashboard reads, and `owner` the local process identity that reap, leadership and `state reset`
+//! reason with.
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::io::ErrorKind;
 
 use crate::clock::now_iso;
 
+pub(crate) mod attempts;
+pub(crate) mod bench;
 mod core;
+pub(crate) mod hostkeys;
 mod intents;
+mod owner;
 mod pods;
 pub(crate) mod pool;
 mod reset;
-pub(crate) mod runs;
 mod spend;
+mod views;
+/// What one pod's guard ledger and the simulator's independent ledger may differ by (SC-018): re-exported so
+/// the scenario harness and the accrual tests read the same number.
+pub(crate) use spend::LEDGER_MATCH_TOLERANCE_USD;
 
 pub(crate) use core::{Db, SchemaFound};
-pub(crate) use intents::{IntentOutcome, NewIntent, OpenIntent};
+pub(crate) use intents::{NewIntent, OpenIntent};
+pub(crate) use owner::{ExecOwner, OwnerLiveness, ReapProtection};
 pub(crate) use pods::Pod;
 pub(crate) use pool::{
     BackoffRow, GpuClassConfig, JobKind, JobState, Lease, LeaseState, OperationKind,
@@ -33,18 +45,15 @@ pub(crate) use pool::{
     SchedulerLeader,
 };
 pub(crate) use reset::{ResetFacts, ResetSource, Unanswered, stored_schema};
-pub(crate) use runs::{
-    ClaimAdmission, ClaimRefused, ExecOwner, ExecReapReport, OnClaimCommitted, PodClaim,
-    ReapProtection, Run,
-};
 pub(crate) use spend::{ClearHaltOutcome, Halt, HaltKind, LedgerPod, PlanBurn, PodStop};
+pub(crate) use views::RunView;
 
 /// Every pod this orchestrator creates is named `poot-orch-<state id>-i<create intent id>`.
 const POD_NAME_PREFIX: &str = "poot-orch-";
 
 /// The schema version this build writes. A database with another version is refused (no migrations):
 /// `state reset` is the only way to change it.
-pub(crate) const SCHEMA_VERSION: i64 = 10;
+pub(crate) const SCHEMA_VERSION: i64 = 12;
 
 /// The name prefix of every pod created against one state database: the only thing `reap` selects by.
 ///
@@ -161,21 +170,6 @@ impl Db {
     /// `reap` can find.
     pub(crate) fn pod_owner_prefix(&self) -> Result<PodOwnerPrefix> {
         Ok(PodOwnerPrefix::of_state_id(&self.state_id()?))
-    }
-
-    /// Read this database's pod owner prefix without writing to `state_meta` (`None` when the database
-    /// never minted a `state_id`). Used on signal teardown paths so a contending writer cannot delay `DELETE`
-    /// by `busy_timeout`.
-    pub(crate) fn existing_pod_owner_prefix(&self) -> Result<Option<PodOwnerPrefix>> {
-        let state_id: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value FROM state_meta WHERE key = 'state_id'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(state_id.as_deref().map(PodOwnerPrefix::of_state_id))
     }
 }
 

@@ -4,7 +4,6 @@
 #    leaves single leader row untouched, and existing pod still terminates via its own dead-man deadline.
 id = "ab-two-schedulers"
 description = "Second scheduler refuses live leader and latches leader-unknown halt on stale Unknown holder"
-mode = "pool_scheduler"
 seed = 1
 balance_usd = 25.0
 billing_mode = "PREPAID"

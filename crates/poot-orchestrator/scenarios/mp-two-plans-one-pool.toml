@@ -1,0 +1,93 @@
+# Several plans at once (stage 4, design 3/5.5): two plans submit to one pool while the scheduler runs,
+# each keeps its own budget: `plan-a` and `plan-b` each hold one `budgets` row of 0.20 USD, plan-a's
+# second pod is refused by ITS OWN budget (its job ends `blocked`-then-`cancelled` by its give-up
+# bound, and no halt is latched for it - a budget is never a halt), while plan-b's legitimate create
+# and lease are admitted and its job completes. The per-tick invariant 4 checks every plan's committed
+# spend against its own budget on every tick.
+id = "mp-two-plans-one-pool"
+description = "Two plans share one pool: separate budgets, a refused budget latches no halt, the other plan runs"
+seed = 126
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 5.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 120
+provision_timeout_s = 900
+idle_ttl_secs = 900
+give_up_after_min = 10
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+# Pod of plan-a's first class: runs five minutes, so plan-a's commitment is the full lease liability
+# when plan-a asks for its second pod.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+exec_duration_secs = 300
+
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+exec_duration_secs = 30
+
+# Plan A, job 1: its own 0.20 USD budget covers one leased pod.
+[[jobs]]
+id = "job-a1"
+plan = "plan-a"
+kind = "exec"
+class_id = "class-a"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo a1"
+job_budget_secs = 1800
+budget_usd = 0.20
+
+# Plan B: submits at the same time on its own class, with its own 0.20 USD budget.
+[[jobs]]
+id = "job-b1"
+plan = "plan-b"
+kind = "exec"
+class_id = "class-b"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo b1"
+job_budget_secs = 1800
+budget_usd = 0.20
+
+# Plan A, job 2: submitted while plan-a's pod is leased, so its create needs plan-a's budget to cover
+# both pods - it does not, and only plan-a is refused.
+[[jobs]]
+id = "job-a2"
+plan = "plan-a"
+kind = "exec"
+class_id = "class-a2"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo a2"
+job_budget_secs = 1800
+budget_usd = 0.20
+submit_at_secs = 120
+
+[expect]
+pods_created_min = 2
+pods_created_max = 2
+expect_no_halt = true
+expect_budgets = { "plan-a" = 0.20, "plan-b" = 0.20 }
+max_tick_virtual_secs = 60
+job_states = { "job-a1" = "done", "job-a2" = "cancelled", "job-b1" = "done" }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {OVERVIEW, PODS, RUNS, STATE} from './fixtures.ts';
-import {bucketRuns, filterRuns, formatAgo, formatDuration, formatUsd, noSetsMessage, podPill, runPill, runTabs, runTitle, shortGpu, tabFor} from './model.ts';
+import {bucketRuns, filterRuns, formatAgo, formatDuration, formatUsd, noSetsMessage, podPill, podRun, runPill, runTabs, runTitle, shortGpu, tabFor} from './model.ts';
 
 const run = (id: string) => RUNS.find((r) => r.id.startsWith(id))!;
 const pod = (id: string) => PODS.find((p) => p.id === id)!;
@@ -36,6 +36,16 @@ test('a run is named by what it ran, not by its id', () => {
   assert.equal(runTitle(run('run-1792799000'), PODS), 'decode-curve · qwen3-8b · RTX 4090');
   assert.match(runTitle(run('exec-1792798000'), PODS), /^exec · bash \/root\/pod\.sh/);
   assert.equal(shortGpu('NVIDIA RTX PRO 6000 Blackwell Server Edition'), 'RTX PRO 6000 Blackwell Server');
+});
+
+test('a pod joins the plan of the job it runs: current_run is a job id, not a plan id', () => {
+  const planId = 'run-1792810000-abc123';
+  const plan = {...run('run-1792800000'), id: planId, pod_id: 'pod-old', job_ids: [`${planId}-old`, `${planId}-qwen3-4b`]};
+  // The pod runs the plan's second job: its own current_run names it, while the plan still reports pod-old.
+  assert.equal(podRun({...pod('pod3090busy'), id: 'pod-new', current_run: `${planId}-qwen3-4b`}, [plan])?.id, planId);
+  assert.equal(podRun({...pod('pod3090busy'), id: 'pod-old', current_run: null}, [plan])?.id, planId);
+  assert.equal(podRun({...pod('podNoKey'), id: 'pod-idle', current_run: null}, [plan]), null);
+  assert.equal(podRun({...pod('pod3090busy'), id: 'pod-new', current_run: planId}, [plan]), null);
 });
 
 test('a pod RunPod does not list is not shown as live, whatever the DB says', () => {

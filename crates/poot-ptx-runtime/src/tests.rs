@@ -8,7 +8,7 @@ use crate::owner::{PtxOwner, construct_owner};
 use crate::stream::CommandStream;
 use crate::upload::UploadRing;
 use cudarc::driver::{DriverError, result, sys};
-use poot_runtime_common::BufferRole;
+use poot_runtime_common::{BufferRole, RING_SLOTS};
 use poot_runtime_common::{checked_copy, checked_layout};
 use poot_target::BufferStorage;
 use poot_target::ElementKind;
@@ -31,8 +31,8 @@ pub(crate) struct MockCleanup {
     launch_error: Mutex<Option<sys::CUresult>>,
     /// Whether `synchronize_stream` fails.
     synchronize_fails: Mutex<bool>,
-    /// The nodes `graph_node_count` reports.
-    graph_nodes: Mutex<usize>,
+    /// The node kinds `graph_node_types` reports.
+    graph_nodes: Mutex<Vec<sys::CUgraphNodeType>>,
     /// The memory `malloc_host` handed out and `free_host` has not taken back.
     host: Mutex<Vec<Vec<u8>>>,
 }
@@ -172,8 +172,11 @@ impl CudaDriver for MockCleanup {
         Ok(())
     }
 
-    fn graph_node_count(&self, _graph: sys::CUgraph) -> Result<usize, DriverError> {
-        Ok(*self.graph_nodes.lock().unwrap())
+    fn graph_node_types(
+        &self,
+        _graph: sys::CUgraph,
+    ) -> Result<Vec<sys::CUgraphNodeType>, DriverError> {
+        Ok(self.graph_nodes.lock().unwrap().clone())
     }
 
     fn malloc(&self, _bytes: usize) -> Result<sys::CUdeviceptr, DriverError> {
@@ -264,7 +267,9 @@ fn fake_graph_exec(value: usize) -> sys::CUgraphExec {
 }
 
 fn injected_error() -> PtxError {
-    PtxError::BadKernel("injected lifecycle failure".to_string())
+    PtxError::InvalidOrdinal {
+        ordinal: usize::MAX,
+    }
 }
 
 pub(crate) fn mock_owner(mock: &Arc<MockCleanup>) -> Arc<PtxOwner> {
@@ -1889,7 +1894,7 @@ fn stream_operations(mock: &MockCleanup) -> Vec<&'static str> {
 }
 
 /// POOT-1707: a context states that its launches have blocked nothing while no more than
-/// [`QUEUED_COMMAND_BOUND`] commands have been queued since the last synchronize, and states nothing past that
+/// [`QUEUED_PLACE_BOUND`] commands have been queued since the last synchronize, and states nothing past that
 /// until the next one. It never synchronizes the stream itself to stay below. Mutations: in
 /// `CommandStream::blocked_time`, compare with `u64::MAX` (a zero where the driver may have held a call), or
 /// with `<` in place of `<=` (the launch that reaches the bound exactly is unstated); have `PtxGraphExec::launch`
@@ -1898,14 +1903,15 @@ fn stream_operations(mock: &MockCleanup) -> Vec<&'static str> {
 fn a_context_states_no_blocked_time_past_the_queue_bound_until_a_synchronize() {
     let mock = Arc::new(MockCleanup::default());
     let context = mock_context(&mock);
-    let half = mock_graph_of(&context.owner, QUEUED_COMMAND_BOUND / 2);
+    let half = mock_graph_of(&context.owner, QUEUED_PLACE_BOUND / 2);
     let one = mock_graph_of(&context.owner, 1);
     half.launch().expect("launch");
     half.launch().expect("launch");
+    one.launch().expect("launch");
     assert_eq!(
         context.blocked_time(),
         Some(Duration::ZERO),
-        "the bound exactly"
+        "the bound exactly, one short of the depth at which the driver holds"
     );
     one.launch().expect("launch");
     assert_eq!(context.blocked_time(), None, "past the bound");
@@ -1913,7 +1919,7 @@ fn a_context_states_no_blocked_time_past_the_queue_bound_until_a_synchronize() {
     assert_eq!(context.blocked_time(), None, "and after it");
     assert_eq!(
         stream_operations(&mock),
-        ["launch", "launch", "launch", "launch"]
+        ["launch", "launch", "launch", "launch", "launch"]
     );
     one.synchronize().expect("synchronize");
     assert_eq!(
@@ -1930,7 +1936,7 @@ fn a_context_states_no_blocked_time_past_the_queue_bound_until_a_synchronize() {
 fn a_failed_synchronize_leaves_a_context_past_the_bound() {
     let mock = Arc::new(MockCleanup::default());
     let context = mock_context(&mock);
-    let past = mock_graph_of(&context.owner, QUEUED_COMMAND_BOUND + 1);
+    let past = mock_graph_of(&context.owner, QUEUED_PLACE_BOUND + 1);
     past.launch().expect("launch");
     *mock.synchronize_fails.lock().unwrap() = true;
     past.synchronize().expect_err("the injected failure");
@@ -1945,7 +1951,7 @@ fn assert_puts_on_the_stream(commands: u64, device_timing: bool, operation: impl
         let mock = Arc::new(MockCleanup::default());
         let mut context = mock_context(&mock);
         context.device_timing = device_timing;
-        mock_graph_of(&context.owner, QUEUED_COMMAND_BOUND - room)
+        mock_graph_of(&context.owner, QUEUED_PLACE_BOUND - room)
             .launch()
             .expect("launch");
         operation(&context);
@@ -1983,6 +1989,37 @@ fn a_zeroed_allocation_counts_its_memset() {
     });
 }
 
+/// POOT-1728: the host's wait for an upload slot's event proves every place counted up to that upload finished, so a
+/// load of many tensors leaves the stream counted at the uploads the ring has not waited for yet, a copy and an event
+/// record for each of its slots, and not at the whole load. A model of a few hundred tensors is past the bound
+/// otherwise, and the first step after its load would state no host cost. Mutation: in `UploadRing::next_slot_with`,
+/// do not call `finished_through` after the wait; the context is past the bound after the load.
+#[test]
+fn a_long_load_leaves_only_the_uploads_the_ring_has_not_waited_for_counted() {
+    let in_flight = 2 * RING_SLOTS as u64;
+    let writes = 2 * usize::try_from(QUEUED_PLACE_BOUND).unwrap();
+    for (room, stated) in [(in_flight, true), (in_flight - 1, false)] {
+        let mock = Arc::new(MockCleanup::default());
+        let context = mock_context(&mock);
+        let buffer = owned_buffer(&context.owner, 0x1000);
+        for _ in 0..writes {
+            context
+                .write_with(&buffer, 0, buffer.byte_capacity(), &mut |_, out| {
+                    out.fill(7)
+                })
+                .expect("write");
+        }
+        mock_graph_of(&context.owner, QUEUED_PLACE_BOUND - room)
+            .launch()
+            .expect("launch");
+        assert_eq!(
+            context.blocked_time().is_some(),
+            stated,
+            "{writes} writes, then a launch that leaves room for {room} more places"
+        );
+    }
+}
+
 /// A sync event's record is a stream command. Mutation: in `PtxContext::record_sync_event`, hand the record
 /// `self.owner.stream.handle()`; the context keeps its figure past the bound.
 #[test]
@@ -2018,7 +2055,7 @@ fn a_timed_replay_counts_its_records_and_adds_no_synchronize() {
     let mock = Arc::new(MockCleanup::default());
     let mut context = mock_context(&mock);
     context.device_timing = true;
-    mock_graph_of(&context.owner, QUEUED_COMMAND_BOUND)
+    mock_graph_of(&context.owner, QUEUED_PLACE_BOUND)
         .launch()
         .expect("launch");
     mock.clear();
@@ -2029,22 +2066,76 @@ fn a_timed_replay_counts_its_records_and_adds_no_synchronize() {
     assert_eq!(context.blocked_time(), None);
 }
 
-/// What a launch of a captured graph counts is the node count the driver gives for it. Mutation: have
-/// `graph_commands` return 1; the context keeps its figure past the bound.
+/// What a launch of a captured graph takes in the queue, as measured on two GPUs ([`QUEUED_PLACE_BOUND`]): a graph
+/// of only kernels and copies takes one place for its launch, and a graph that holds an event record or memory set
+/// node takes one per node that is not a copy. Mutation: have `launch_places` count every node of the graph; the
+/// graphs of kernel and copy nodes take places they do not.
 #[test]
-fn a_captured_graph_counts_the_nodes_the_driver_gives_for_it() {
-    for (nodes, stated) in [
-        (QUEUED_COMMAND_BOUND / 2, true),
-        (QUEUED_COMMAND_BOUND / 2 + 1, false),
-    ] {
+fn a_captured_graph_takes_one_place_unless_a_record_or_set_makes_it_enqueue_per_node() {
+    use sys::CUgraphNodeType::{
+        CU_GRAPH_NODE_TYPE_EMPTY as EMPTY, CU_GRAPH_NODE_TYPE_EVENT_RECORD as RECORD,
+        CU_GRAPH_NODE_TYPE_KERNEL as KERNEL, CU_GRAPH_NODE_TYPE_MEMCPY as COPY,
+        CU_GRAPH_NODE_TYPE_MEMSET as SET,
+    };
+    let kernels = |n| vec![KERNEL; n];
+    let cases: [(&str, Vec<sys::CUgraphNodeType>, u64); 8] = [
+        ("no node", vec![], 1),
+        ("600 kernels", kernels(600), 1),
+        (
+            "a kernel and 300 copies",
+            [kernels(1), vec![COPY; 300]].concat(),
+            1,
+        ),
+        (
+            "a kernel and 3 event records",
+            [kernels(1), vec![RECORD; 3]].concat(),
+            4,
+        ),
+        (
+            "a kernel and 2 memory sets",
+            [kernels(1), vec![SET; 2]].concat(),
+            3,
+        ),
+        (
+            // Nine places, held after 113 launches on both GPUs: the timed captures the device records.
+            "a timed capture of 4 launches: a record at the start and after each",
+            [vec![RECORD], [kernels(1), vec![RECORD]].concat().repeat(4)].concat(),
+            9,
+        ),
+        (
+            // One place more for the copies: measured 18 for 17 non-copy nodes and 8 copies (held at 57 launches).
+            "a timed capture with a commit copy: the copies add one place",
+            [
+                vec![RECORD],
+                [kernels(1), vec![RECORD], vec![COPY]].concat(),
+            ]
+            .concat(),
+            4,
+        ),
+        (
+            "an unmeasured node kind beside a record counts with the rest",
+            [kernels(1), vec![RECORD], vec![EMPTY]].concat(),
+            3,
+        ),
+    ];
+    for (what, nodes, places) in cases {
         let mock = Arc::new(MockCleanup::default());
-        *mock.graph_nodes.lock().unwrap() = usize::try_from(nodes).unwrap();
+        *mock.graph_nodes.lock().unwrap() = nodes;
         let context = mock_context(&mock);
         context.begin_capture().expect("capture");
         let graph = context.end_capture().expect("graph");
+        assert_eq!(graph.places, places, "{what}");
+        // Launched as many times as the bound holds, it states its figure; one launch more and it states none.
+        for _ in 0..QUEUED_PLACE_BOUND / places {
+            graph.launch().expect("launch");
+        }
+        assert_eq!(context.blocked_time(), Some(Duration::ZERO), "{what}");
         graph.launch().expect("launch");
-        graph.launch().expect("launch");
-        assert_eq!(context.blocked_time().is_some(), stated, "{nodes} nodes");
+        assert_eq!(
+            context.blocked_time(),
+            None,
+            "{what}: one launch past the bound"
+        );
     }
 }
 
@@ -2054,7 +2145,7 @@ fn a_captured_graph_counts_the_nodes_the_driver_gives_for_it() {
 fn a_synchronized_stream_has_room_for_the_whole_bound() {
     let mock = Arc::new(MockCleanup::default());
     let context = mock_context(&mock);
-    let whole = mock_graph_of(&context.owner, QUEUED_COMMAND_BOUND);
+    let whole = mock_graph_of(&context.owner, QUEUED_PLACE_BOUND);
     whole.launch().expect("launch");
     whole.synchronize().expect("synchronize");
     whole.launch().expect("launch");

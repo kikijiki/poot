@@ -7,7 +7,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum VulkanGpuError {
     /// The runtime refused or failed a call: a Vulkan failure, a lost submission, a bad binding.
-    #[error("vulkan runtime: {0}")]
+    #[error("vulkan runtime")]
     Runtime(#[source] Box<VulkanError>),
     /// A kernel's `Assert`/`Unreachable` fired during the last replay: a program result, raised at
     /// `synchronize` (the contract's fault point), not a device failure.

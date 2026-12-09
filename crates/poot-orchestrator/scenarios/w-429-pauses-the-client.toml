@@ -1,0 +1,62 @@
+# Scenario w (design 9.5): a 429 with `Retry-After`.
+# The whole client pauses for the given seconds (virtually, inside the tick), no class backoff is written,
+# no attempt cause is recorded, and the job then runs normally (SC-017).
+id = "w-429-pauses-the-client"
+description = "429 pauses the whole client: no backoff, no fault recorded, job completes"
+seed = 117
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 4.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 60
+provision_timeout_s = 900
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+sweep_duration_secs = 60
+
+[[jobs]]
+id = "job-w"
+kind = "exec"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo rate-limited-once"
+job_budget_secs = 300
+submit_at_secs = 10
+
+# One 429 (with Retry-After) on whatever request comes first after t=2.
+[[events]]
+kind = "retry_after"
+at_secs = 2
+seconds = 20
+count = 1
+
+[expect]
+outcome = "completed"
+pods_created_min = 1
+pods_created_max = 1
+max_tick_virtual_secs = 60
+job_states = { "job-w" = "done" }
+no_backoff = true
+absent_causes = [
+    { job = "job-w", cause = "Capacity" },
+    { job = "job-w", cause = "BootFault" },
+    { job = "job-w", cause = "Unhealthy" },
+    { job = "job-w", cause = "Transient" },
+    { job = "job-w", cause = "HostFault" },
+    { job = "job-w", cause = "PodLost" },
+]

@@ -46,11 +46,22 @@ impl Quantity {
 }
 
 /// Why a row kernel has no derived contract.
-pub(crate) const NO_BOUND: &str = "the row kernel has a step the AIE core has no derived error bound for \
+pub(crate) const NO_BOUND_REASON: &str = "the row kernel has a step the AIE core has no derived error bound for \
      (only mul, div, non-cancelling add, sqrt of a positive value, recip, and sum or max reductions)";
 
+/// Why a row kernel has no derived numerical contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NoBound;
+
+impl NoBound {
+    /// The reason the generator reports.
+    pub(crate) const fn reason(self) -> &'static str {
+        NO_BOUND_REASON
+    }
+}
+
 /// The contract of `kernel` on an AIE core, or the reason it has none.
-pub(crate) fn row_contract(kernel: &RowKernel) -> Result<NumericalContract, &'static str> {
+pub(crate) fn row_contract(kernel: &RowKernel) -> Result<NumericalContract, NoBound> {
     let mut steps: Vec<Quantity> = Vec::with_capacity(kernel.steps.len());
     let operand = |input: &FusedInput, steps: &[Quantity]| -> Option<Quantity> {
         match input {
@@ -74,7 +85,7 @@ pub(crate) fn row_contract(kernel: &RowKernel) -> Result<NumericalContract, &'st
                 let q = |i: usize| inputs.get(i).and_then(|input| operand(input, &steps));
                 match (op, inputs.len()) {
                     (FusedScalarOp::Binary(BinOp::Mul), 2) => {
-                        let (a, b) = (q(0).ok_or(NO_BOUND)?, q(1).ok_or(NO_BOUND)?);
+                        let (a, b) = (q(0).ok_or(NoBound)?, q(1).ok_or(NoBound)?);
                         Quantity {
                             rel: a.rel + b.rel + f32::EPSILON,
                             at_least: match (a.at_least, b.at_least) {
@@ -85,44 +96,44 @@ pub(crate) fn row_contract(kernel: &RowKernel) -> Result<NumericalContract, &'st
                         }
                     }
                     (FusedScalarOp::Binary(BinOp::Div), 2) => {
-                        let (a, b) = (q(0).ok_or(NO_BOUND)?, q(1).ok_or(NO_BOUND)?);
+                        let (a, b) = (q(0).ok_or(NoBound)?, q(1).ok_or(NoBound)?);
                         Quantity {
                             rel: a.rel + b.rel + f32::EPSILON,
                             at_least: a.at_least.zip(b.at_least).map(|_| 0.0),
                         }
                     }
                     (FusedScalarOp::Binary(BinOp::Add), 2) => {
-                        let (a, b) = (q(0).ok_or(NO_BOUND)?, q(1).ok_or(NO_BOUND)?);
-                        let (x, y) = a.at_least.zip(b.at_least).ok_or(NO_BOUND)?;
+                        let (a, b) = (q(0).ok_or(NoBound)?, q(1).ok_or(NoBound)?);
+                        let (x, y) = a.at_least.zip(b.at_least).ok_or(NoBound)?;
                         Quantity {
                             rel: a.rel.max(b.rel) + 2.0 * f32::EPSILON,
                             at_least: Some(x + y),
                         }
                     }
                     (FusedScalarOp::Math(MathOp::Sqrt), 1) => {
-                        let a = q(0).ok_or(NO_BOUND)?;
+                        let a = q(0).ok_or(NoBound)?;
                         let floor = a.at_least.filter(|&m| m >= f32::MIN_POSITIVE);
-                        let floor = floor.ok_or(NO_BOUND)?;
+                        let floor = floor.ok_or(NoBound)?;
                         Quantity {
                             rel: a.rel / 2.0 + SQRT_REL,
                             at_least: Some(floor.sqrt()),
                         }
                     }
                     (FusedScalarOp::Recip, 1) => {
-                        let a = q(0).ok_or(NO_BOUND)?;
+                        let a = q(0).ok_or(NoBound)?;
                         Quantity {
                             rel: a.rel + f32::EPSILON,
                             at_least: a.at_least.map(|_| 0.0),
                         }
                     }
-                    _ => return Err(NO_BOUND),
+                    _ => return Err(NoBound),
                 }
             }
             RowOp::Reduce { op, input } => {
-                let a = operand(input, &steps).ok_or(NO_BOUND)?;
+                let a = operand(input, &steps).ok_or(NoBound)?;
                 match op {
                     RowReduce::Sum => {
-                        let floor = a.at_least.ok_or(NO_BOUND)?;
+                        let floor = a.at_least.ok_or(NoBound)?;
                         Quantity {
                             rel: a.rel + 2.0 * f32::EPSILON * kernel.n_cols as f32,
                             at_least: Some(floor * kernel.n_cols as f32),
@@ -130,7 +141,7 @@ pub(crate) fn row_contract(kernel: &RowKernel) -> Result<NumericalContract, &'st
                     }
                     RowReduce::Max => {
                         if a.rel != 0.0 {
-                            return Err(NO_BOUND);
+                            return Err(NoBound);
                         }
                         a
                     }
@@ -140,7 +151,7 @@ pub(crate) fn row_contract(kernel: &RowKernel) -> Result<NumericalContract, &'st
         steps.push(quantity);
     }
     let output = match kernel.output {
-        RowValue::Step(step) => *steps.get(step.index()).ok_or(NO_BOUND)?,
+        RowValue::Step(step) => *steps.get(step.index()).ok_or(NoBound)?,
         RowValue::Leaf(_) => Quantity::EXACT_ANY_SIGN,
     };
     Ok(NumericalContract {

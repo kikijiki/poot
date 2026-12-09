@@ -16,7 +16,7 @@ use std::sync::Arc;
 #[derive(Debug, thiserror::Error)]
 pub enum PlanError {
     /// The planner built dispatches whose bindings are not a valid [`DispatchPlan`].
-    #[error("invalid dispatch plan: {0}")]
+    #[error("invalid dispatch plan")]
     InvalidDispatchPlan(#[from] DispatchPlanError),
     /// The planner cannot lower one equation for the target (ADR-0104 decision 2). Boxed so a `Result`
     /// carrying a `PlanError` stays small.

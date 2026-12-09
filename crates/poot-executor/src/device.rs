@@ -663,8 +663,8 @@ pub trait Device {
     ///
     /// A wait inside a driver call that the driver does not report is no wait the device can count, and a device
     /// adds no wait of its own to forestall it. Where its driver may have held a call on a full queue, the device
-    /// states no figure (PTX: `None` while more than `poot_ptx_runtime::QUEUED_COMMAND_BOUND` commands have been
-    /// queued since the last synchronize).
+    /// states no figure (PTX: `None` while more than `poot_ptx_runtime::QUEUED_PLACE_BOUND` places of the driver's launch
+    /// queue are counted since the last synchronize).
     fn blocked_time(&self) -> Option<Duration> {
         None
     }

@@ -52,6 +52,46 @@ pub fn two_dispatches() -> Result<Fixture, ParityError> {
     })
 }
 
+/// A fixture the size of a real decode step: `layers` layers of `per_layer` matrix products each, every product with a
+/// weight of its own, so the recording holds `layers * per_layer` launches and the load writes as many weights. A dense
+/// model's decode step is 28 to 36 layers of about 18 launches. One contraction does not absorb another, so each
+/// product is one launch.
+pub fn decode_sized(layers: usize, per_layer: usize) -> Result<Fixture, ParityError> {
+    let build = || format!("replay cost: build the {layers}-layer fixture");
+    let b = Builder::new(poot_graph_ir::TraceLimits::for_tests());
+    let x = b
+        .slot_named(Slot::Activation, "x", TensorType::f32(vec![8, 16]))
+        .at(build)?;
+    let mut hidden = x;
+    for layer in 0..layers {
+        for product in 0..per_layer {
+            let weight = b
+                .constant(
+                    &format!("layer{layer}_product{product}"),
+                    TensorType::f32(vec![16, 16]),
+                )
+                .at(build)?;
+            hidden = b.matmul(hidden, weight).at(build)?;
+        }
+    }
+    let graph = b.finish(hidden).at(build)?;
+    let store = store_for(&graph);
+    let key = graph
+        .meta(x.id())
+        .slot_key()
+        .expect("a slot has a key")
+        .clone();
+    Ok(Fixture {
+        name: "decode_sized",
+        graph,
+        store,
+        steps: vec![vec![StepFixture {
+            key,
+            tensor: HostTensor::f32(vec![8, 16], vec![0.5; 128]),
+        }]],
+    })
+}
+
 /// Step `fixture`'s first step [`STEPS`] times on `exec` and return what the engine's profile says the replay
 /// calls cost. The row holds when every replay call of those steps is counted, the device separated its
 /// waits on each, and the host cost per replay is a nonzero figure.

@@ -642,7 +642,7 @@ fn an_f16_overflow_stays_non_finite_on_wgpu() {
     let t = target(&device);
     let mut exec: Box<dyn Executor> = Box::new(Engine::new(device));
     poot_executor_parity::f16_range::run_past_range_declared(exec.as_mut(), t, false)
-        .unwrap_or_else(|e| panic!("{e}"));
+        .unwrap_or_else(|e| panic!("{}", poot_runtime_common::error_chain(&e)));
 }
 
 /// The opt-in range detector on wgpu (`--check-ranges`): past-range blocks fault naming a contraction's
@@ -658,5 +658,5 @@ fn the_range_detector_names_an_f16_overflow_on_wgpu() {
     let t = target(&device);
     let mut exec: Box<dyn Executor> = Box::new(Engine::new(device));
     poot_executor_parity::range_check::run_range_check(exec.as_mut(), t)
-        .unwrap_or_else(|e| panic!("{e}"));
+        .unwrap_or_else(|e| panic!("{}", poot_runtime_common::error_chain(&e)));
 }

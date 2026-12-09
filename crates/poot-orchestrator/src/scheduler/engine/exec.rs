@@ -1,13 +1,13 @@
 //! `Exec` job lease execution (`Setup`, `Running`, cancellation, scratch cleanup, and pod return)
 //! for [`Scheduler`] (ADR-0121 stage 2, design 4.5, 5, 9.2).
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 
 use crate::clock::Timestamp;
+use crate::db::attempts::FailureCause;
 use crate::db::pool::NewOperation;
 use crate::db::{JobState, LeaseState, OperationKind, OperationState, PoolJob, PoolPod};
 use crate::logging::log;
@@ -15,7 +15,7 @@ use crate::runpod::{SpendGuard, SpendPolicy};
 use crate::shell::{Detached, PodError, PodOp, PodReply, SessionState, shell_quote};
 
 use super::super::decide::{DEFAULT_IDLE_TTL_SECS, idle_pod_deadline};
-use super::super::transfers::UploadJob;
+use super::uploads::UploadProgress;
 use super::{SHORT_OP_TIMEOUT, Scheduler};
 
 impl Scheduler<'_> {
@@ -72,6 +72,7 @@ impl Scheduler<'_> {
 
         self.db
             .end_lease(pod_id, token, LeaseState::Released, reason, now_s)?;
+        self.finish_attempt(job_id, token, Some(FailureCause::Cancelled), reason, now_s)?;
         log(format!(
             "scheduler: released cancelled exec lease {token} (job {job_id}) on pod {pod_id}: {reason}"
         ));
@@ -105,114 +106,41 @@ impl Scheduler<'_> {
 
         match job.state {
             JobState::Setup => {
-                // Ensure every upload is tracked in `operations` and enqueued non-blockingly on `TransferPool`.
-                let existing_ops = self.db.operations_for_lease(job_id, token)?;
-                let mut all_done = true;
-                let mut failed_detail: Option<String> = None;
-
-                for up in &payload.uploads {
-                    let matching = existing_ops.iter().find(|op| {
-                        op.kind == OperationKind::Upload
-                            && op.remote_path.as_deref() == Some(up.remote_path.as_str())
-                            && op.sha256.as_deref() == Some(up.sha256.as_str())
-                    });
-                    let (op_id, op_state) = match matching {
-                        Some(op) => (op.id, op.state),
-                        None => {
-                            let op_deadline_s = now_s + job.budget_s.max(1800);
-                            let id = self.db.insert_operation(&NewOperation {
-                                kind: OperationKind::Upload,
-                                pod_id,
-                                job_id,
-                                lease_token: token,
-                                local_path: Some(&up.local_path),
-                                remote_path: Some(&up.remote_path),
-                                sha256: Some(&up.sha256),
-                                session_name: None,
-                                started_at: now_s,
-                                deadline_at: op_deadline_s,
-                                total_bytes: up.bytes,
-                            })?;
-                            (id, OperationState::Queued)
-                        }
-                    };
-                    match op_state {
-                        OperationState::Completed => {}
-                        OperationState::Failed | OperationState::Cancelled => {
-                            failed_detail = matching
-                                .and_then(|o| o.detail.clone())
-                                .or_else(|| Some("upload failed".to_string()));
-                            all_done = false;
-                        }
-                        OperationState::Queued | OperationState::Running => {
-                            if let Some(op) = matching
-                                && now_s >= op.deadline_at
-                            {
-                                self.transfers.cancel(op_id);
-                                self.db.update_operation(
-                                    op_id,
-                                    OperationState::Failed,
-                                    op.transferred_bytes,
-                                    false,
-                                    Some("upload deadline exceeded"),
-                                    now_s,
-                                )?;
-                                failed_detail = Some("upload deadline exceeded".to_string());
-                                all_done = false;
-                            } else {
-                                let rem_s = matching
-                                    .map(|o| (o.deadline_at - now_s) as u64)
-                                    .unwrap_or(job.budget_s.max(1800) as u64);
-                                self.transfers.enqueue_upload(
-                                    UploadJob {
-                                        db_op_id: op_id,
-                                        pod_id: pod_id.to_string(),
-                                        endpoint: self.shells.transfer_endpoint(&pod, &ssh_key),
-                                        local_path: PathBuf::from(&up.local_path),
-                                        remote_path: up.remote_path.clone(),
-                                        sha256: up.sha256.clone(),
-                                        total_bytes: up.bytes,
-                                        deadline: self.clock.deadline(Duration::from_secs(rem_s)),
-                                    },
-                                    self.clock.monotonic(),
-                                );
-                                all_done = false;
-                            }
-                        }
+                match self.drive_uploads(&pod, &job, token, &payload.uploads, &ssh_key, now_s)? {
+                    UploadProgress::Pending => {
+                        // Transfers still running in background; return so the tick stays non-blocking.
+                        return Ok(());
                     }
-                }
-
-                if let Some(detail) = failed_detail {
-                    log(format!(
-                        "scheduler: job {job_id} upload failed on pod {pod_id}: {detail}"
-                    ));
-                    let sibling_ops = self
-                        .db
-                        .cancel_operations_for_lease(job_id, token, &detail, now_s)?;
-                    for op_id in sibling_ops {
-                        self.transfers.cancel(op_id);
+                    UploadProgress::Failed(detail) => {
+                        log(format!(
+                            "scheduler: job {job_id} upload failed on pod {pod_id}: {detail}"
+                        ));
+                        self.db
+                            .end_lease(pod_id, token, LeaseState::Released, &detail, now_s)?;
+                        self.finish_attempt(
+                            job_id,
+                            token,
+                            Some(FailureCause::Transient),
+                            &detail,
+                            now_s,
+                        )?;
+                        self.db.update_job_state(
+                            job_id,
+                            JobState::Failed,
+                            Some(1),
+                            Some(&format!("Transient upload error: {detail}")),
+                            now_s,
+                        )?;
+                        let idle_ttl = self
+                            .db
+                            .gpu_classes()?
+                            .get(&pod.class_id)
+                            .map_or(DEFAULT_IDLE_TTL_SECS, |c| c.idle_ttl_secs);
+                        let idle_dl = idle_pod_deadline(now_s, idle_ttl, pod.max_age_at);
+                        return self
+                            .return_pod_to_idle_or_terminate(&pod, idle_dl, &ssh_key, now_s);
                     }
-                    self.db
-                        .end_lease(pod_id, token, LeaseState::Released, &detail, now_s)?;
-                    self.db.update_job_state(
-                        job_id,
-                        JobState::Failed,
-                        Some(1),
-                        Some(&format!("Transient upload error: {detail}")),
-                        now_s,
-                    )?;
-                    let idle_ttl = self
-                        .db
-                        .gpu_classes()?
-                        .get(&pod.class_id)
-                        .map_or(DEFAULT_IDLE_TTL_SECS, |c| c.idle_ttl_secs);
-                    let idle_dl = idle_pod_deadline(now_s, idle_ttl, pod.max_age_at);
-                    return self.return_pod_to_idle_or_terminate(&pod, idle_dl, &ssh_key, now_s);
-                }
-
-                if !all_done {
-                    // Transfers still running in background; return immediately so tick stays non-blocking!
-                    return Ok(());
+                    UploadProgress::Done => {}
                 }
 
                 // All uploads complete! Bound post-upload setup time, patch any `--bin` uploads,
@@ -443,7 +371,8 @@ impl Scheduler<'_> {
                     Ok(PodReply::SessionStatus(SessionState::Missing)) => {
                         self.handle_terminate_pod(
                             pod_id,
-                            &format!("PodLost: detached session {session_name} disappeared"),
+                            Some(FailureCause::PodLost),
+                            &format!("detached session {session_name} disappeared"),
                             now_s,
                         )?;
                     }
@@ -526,6 +455,13 @@ impl Scheduler<'_> {
             reason.unwrap_or("exec completed"),
             now_s,
         )?;
+        self.finish_attempt(
+            &job.id,
+            token,
+            None,
+            reason.unwrap_or("exec completed"),
+            now_s,
+        )?;
         self.db
             .update_job_state(&job.id, final_state, exit_code, reason, now_s)?;
         log(format!(
@@ -555,10 +491,10 @@ impl Scheduler<'_> {
     ) -> Result<()> {
         match err {
             PodError::HostFault(why) => {
-                self.handle_terminate_pod(pod_id, &format!("HostFault: {why}"), now_s)
+                self.handle_terminate_pod(pod_id, Some(FailureCause::HostFault), &why, now_s)
             }
             PodError::Unreachable(why) => {
-                self.handle_terminate_pod(pod_id, &format!("PodLost: {why}"), now_s)
+                self.handle_terminate_pod(pod_id, Some(FailureCause::PodLost), &why, now_s)
             }
             other => {
                 log(format!(

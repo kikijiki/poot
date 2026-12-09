@@ -1,0 +1,78 @@
+# Scenario v (design 9.5): the pod list fails for 45 minutes.
+# While lists fail nothing changes state from the missing observations (the running job finishes its
+# command over ssh, the idle pod is retired by its own local TTL), creates are blocked once the outage
+# reaches 30 minutes (the second class's job waits, no pod appears during the outage), the outage alarm
+# fires, and every liability stays bounded by the pod deadlines - the independent-ledger match of
+# `run_scenario` proves the ledger never drifted.
+id = "v-list-failing"
+description = "List fails for 45 minutes: no state change from missing observations, creates blocked after 30 minutes"
+seed = 121
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 5.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 60
+provision_timeout_s = 900
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+# Pod 1: runs its command across the start of the outage, then idles into its local TTL.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+exec_duration_secs = 600
+
+# Pod 2: the second class's pod, created only after the outage ends.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+exec_duration_secs = 30
+
+[[jobs]]
+id = "job-v1"
+kind = "exec"
+class_id = "class-a"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo v1"
+job_budget_secs = 1800
+
+# Submitted 100 s after creates were blocked (the outage starts at 200, blocking at 2000): it must not
+# get a pod until the list recovers at 2900.
+[[jobs]]
+id = "job-v2"
+kind = "exec"
+class_id = "class-b"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo v2"
+job_budget_secs = 1800
+submit_at_secs = 2100
+
+[[events]]
+kind = "list_fails_for"
+at_secs = 200
+duration_secs = 2700
+
+[expect]
+outcome = "completed"
+pods_created_min = 2
+pods_created_max = 2
+max_tick_virtual_secs = 60
+job_states = { "job-v1" = "done", "job-v2" = "done" }
+# No observation-driven failure: the running job keeps its lease through the whole outage.
+absent_causes = [{ job = "job-v1", cause = "PodLost" }]

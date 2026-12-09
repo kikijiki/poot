@@ -220,12 +220,12 @@ pub enum EmitError {
     #[error(transparent)]
     InvalidBody(#[from] poot_kernel_ir::VerifyError),
     /// The body uses a construct this target's emitter does not implement.
-    #[error("unsupported in kernel codegen: {0}")]
+    #[error("unsupported in kernel codegen")]
     Unsupported(#[source] EmitRefusal),
     /// Control-flow structurization failed: an irreducible CFG, or a fixpoint that blew its block budget.
     /// Its own class rather than `Unsupported`, so a body the pass cannot structure reads as a structurizer
     /// failure and not as an unimplemented feature (card 461).
-    #[error("control-flow structurization: {0}")]
+    #[error("control-flow structurization")]
     Structurize(#[source] StructurizeError),
     /// A trap terminator reached SPIR-V emission, which has no trap instruction: the pass that rewrites
     /// every trap into a fault bit left one behind (card 531c). A codegen bug, not a property of the body.
@@ -255,7 +255,7 @@ pub enum CodegenError {
     #[error(transparent)]
     Emit(#[from] EmitError),
     /// Reading or writing the temporary or cache files failed.
-    #[error("io: {0}")]
+    #[error("io")]
     Io(#[from] std::io::Error),
     /// The toolchain that produces a loadable object for `target` is not configured. AMDGCN needs the AMD clang:
     /// a bare `llc` object has no HSA load headers, so the loader rejects it after `compile` would have reported
@@ -283,7 +283,7 @@ pub enum CodegenError {
     /// `spirv_postprocess::fix_no_contraction` could not place the `Rvalue::BinaryOpNoContract` markers
     /// (card 628): a malformed module, not a malformed body (that fails at `body.verify()` earlier) - loud
     /// rather than a silently-unprotected compiled kernel.
-    #[error("SPIR-V no-contraction decoration: {0}")]
+    #[error("SPIR-V no-contraction decoration")]
     NoContraction(#[from] spirv_postprocess::NoContractionError),
     /// The compiled artifact is longer than the caller's `max_artifact_bytes`; nothing was loaded or
     /// published.

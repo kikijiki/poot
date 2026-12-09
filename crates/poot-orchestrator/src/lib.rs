@@ -1,16 +1,19 @@
-//! poot-orchestrator: a local, resumable runner for poot benchmark sweeps on rented RunPod GPUs.
+//! poot-orchestrator: benchmark sweeps on rented RunPod GPUs, run as jobs on a single-pod-per-class pool.
 //!
-//! Builds the poot runner from a git ref, provisions a GPU pod (with retry), sets it up (binary,
-//! harness, models, GGUFs), runs the decode-curve sweep per model in tmux, copies the result snapshots
-//! into the results root (`POOT_BENCH_RESULTS`, default benchmarks/results/), and always tears the pod down.
+//! `run` builds the poot runner from a git ref, pins the image, commits one bench job per model and follows
+//! the jobs' logs; `exec` and `hold` submit their own jobs. The `scheduler` service leases pooled pods
+//! (Observe -> Decide -> Act), uploads the runner and harness, downloads models, sweeps in tmux and gathers
+//! every result set back into the results root (`POOT_BENCH_RESULTS`, default benchmarks/results/), and a
+//! pod is always deleted when its work ends or its deadline fires.
 //!
-//! Every phase and per-model flag is committed to a SQLite run-state DB, so a crash resumes. The sweep
-//! runs in tmux on the pod and keeps going while the orchestrator is down; resume reattaches. The pod id
-//! is persisted as soon as the pod is created, and `reap` (run at the start of every `run`, or on demand)
-//! terminates any pod with our name prefix that is not tied to an in-progress run.
+//! Every job transition and every attempt is committed to a SQLite state DB: an attempt records its pod,
+//! host identity, timing, failure cause and whether the failure was charged to the job's budget (design
+//! 6.3). If the scheduler itself dies, the one that takes the leader row over also takes its predecessor's
+//! leases - reattaching to a session still running, or requeueing the job on the same pod - and `reap`
+//! terminates any pod with our name prefix that no job and no open intent records.
 //!
-//! Decision logic (manifest parse, model selection, reap targeting, resume) is in pure, unit-tested
-//! functions; the I/O wrappers (db, runpod, ssh) are thin.
+//! Decision logic (manifest parse, model selection, job admission and backoff, reap targeting) is in pure,
+//! unit-tested functions; the I/O wrappers (db, runpod, ssh) are thin.
 //!
 //! The binary is a thin `main`; the crate is a library so the pod-name types have doctests that prove a
 //! pod cannot be created under a name `reap` does not own.
@@ -24,11 +27,11 @@ mod runpod;
 mod ssh;
 mod web;
 
+mod classify;
 mod cli;
 mod clock;
 mod gather;
 mod hardware;
-mod heal;
 mod hf;
 mod logging;
 mod manifest;
@@ -85,7 +88,6 @@ fn run(cli: Cli) -> Result<()> {
         Command::Watchdog => cmd_watchdog(&db, runpod_api_key().and_then(RunPod::new)),
         Command::Scheduler(a) => scheduler::cmd_scheduler(&db, a),
         Command::Status => {
-            workflow::gc_zombies(&db);
             reconcile_for_status(&db);
             cmd_status(&db, &state_db)
         }
@@ -94,11 +96,8 @@ fn run(cli: Cli) -> Result<()> {
             let stdout = std::io::stdout();
             cmd_reap(&db, &rp, &a, &mut stdout.lock())
         }
-        Command::Run(a) => cmd_run(db, state_db, a),
-        Command::Serve(s) => {
-            workflow::gc_zombies(&db);
-            web::serve(db, &s.addr)
-        }
+        Command::Run(a) => cmd_run(db, a),
+        Command::Serve(s) => web::serve(db, &s.addr),
         Command::Image(a) => cmd_image(&a),
         Command::Logs(a) => cmd_logs(&a),
         Command::Exec(a) => scheduler::cmd_exec_pool(&db, a),
@@ -127,6 +126,18 @@ fn halt_with(
     args: &cli::HaltArgs,
     make_rp: impl FnOnce() -> Result<RunPod>,
     now: i64,
+) -> Result<()> {
+    halt_with_at(db, args, make_rp, now, &clock::SystemClock::start())
+}
+
+/// [`halt_with`] with the clock its `--now` pass waits on: the wall clock in production, the simulator's
+/// virtual clock in the scenario harness (design 9.4).
+fn halt_with_at(
+    db: &Db,
+    args: &cli::HaltArgs,
+    make_rp: impl FnOnce() -> Result<RunPod>,
+    now: i64,
+    halt_clock: &dyn crate::clock::Clock,
 ) -> Result<()> {
     use anyhow::Context as _;
     use db::{ClearHaltOutcome, HaltKind};
@@ -215,7 +226,7 @@ fn halt_with(
     ));
     if args.now {
         let rp = make_rp()?;
-        let n = halt_now(db, &rp, &clock::SystemClock::start())?;
+        let n = halt_now(db, &rp, halt_clock)?;
         log(format!("deleted {n} pod(s)"));
     }
     Ok(())
@@ -230,13 +241,12 @@ mod tests {
     };
     use crate::manifest::{parse_manifest_models, select_models};
     use crate::workflow::{
-        PodState, Resume, build_exec_create_env, finish_status_output, parse_env_pair,
-        reap_targets, resume_decision,
+        build_exec_create_env, finish_status_output, parse_env_pair, reap_targets,
     };
     use std::path::PathBuf;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, UNIX_EPOCH};
 
-    use crate::db::{ExecOwner, ReapProtection, Run};
+    use crate::db::ReapProtection;
     use crate::runpod::{CloudType, CreateSpec, Pod, PodSsh, PodStatus, SshEndpoint};
 
     /// `halt --drain --reason ...` latches in the state database with no network and no API key, a second latch of
@@ -853,450 +863,6 @@ frameworks.transformers = { support = true, precision = "bf16" }
         let mut forced = reap_targets(&pods, &prefix, &protection, true);
         forced.sort();
         assert_eq!(forced, vec!["a".to_string(), "b".to_string()]);
-    }
-
-    /// A cloud-visible pod is protected at every moment from its create on: by its open intent while the
-    /// create has no answer, and by its run once the answer closes the intent (one transaction). Mutations: drop `open_intent_names` from `reap_targets`, or the run attach from
-    /// `intent_created`, and a live run's pod is reaped.
-    #[test]
-    fn reap_protects_a_cloud_visible_pod_before_and_after_its_create_answers() {
-        let db = Db::open(":memory:").unwrap();
-        let run_id = "exec-1788530213-892720615-3077622-0";
-        let exec = provisioning_exec(run_id);
-        db.create_run_with_owner(&exec, Some(&ExecOwner::current().unwrap()))
-            .unwrap();
-        let intent = exec_intent(&db, run_id);
-        let prefix = db.pod_owner_prefix().unwrap();
-        let pods = vec![pod(
-            "4dmn0aykzpftwj",
-            &prefix.intent_name(intent),
-            None,
-            None,
-        )];
-        let targets = |db: &Db| reap_targets(&pods, &prefix, &db.reap_protection().unwrap(), false);
-        assert!(targets(&db).is_empty(), "the open intent names the pod");
-
-        db.intent_created(intent, "4dmn0aykzpftwj", 0.22, 100)
-            .unwrap();
-        assert!(db.open_intents().unwrap().is_empty());
-        assert!(
-            targets(&db).is_empty(),
-            "the closed intent made the pod its run's"
-        );
-    }
-
-    fn provisioning_exec(run_id: &str) -> Run {
-        Run {
-            id: run_id.into(),
-            kind: "exec".into(),
-            git_ref: "abc".into(),
-            scenario: "provisioning regression".into(),
-            repeats: 1,
-            models: vec![],
-            gpu_types: "NVIDIA L40S".into(),
-            image: "img".into(),
-            status: "new".into(),
-            pod_id: None,
-        }
-    }
-
-    fn exec_intent(db: &Db, run_id: &str) -> i64 {
-        db.insert_intent(
-            &db::NewIntent {
-                plan_id: run_id,
-                class: "NVIDIA L40S",
-                gpu: "NVIDIA L40S",
-                cloud: "SECURE",
-                rate: 0.22,
-                expires_at: 90 + 3 * 3600,
-            },
-            90,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn post_cloud_db_snapshot_closes_incident_ordering_race() {
-        let db = Db::open(":memory:").unwrap();
-        let run_id = "exec-1788530213-892720615-3077622-0";
-        let exec = Run {
-            id: run_id.into(),
-            kind: "exec".into(),
-            git_ref: "885c0279".into(),
-            scenario: "card 149 live provisioning".into(),
-            repeats: 1,
-            models: vec![],
-            gpu_types: "NVIDIA L40S".into(),
-            image: "img".into(),
-            status: "new".into(),
-            pod_id: None,
-        };
-        db.create_run_with_owner(&exec, Some(&ExecOwner::current().unwrap()))
-            .unwrap();
-
-        // Stale pre-list snapshot (the old ID-only implementation): the live row exists but the run does not
-        // record its pod yet.
-        let stale = ReapProtection {
-            pod_ids: db.live_pod_ids().unwrap(),
-            ..ReapProtection::default()
-        };
-        let prefix = db.pod_owner_prefix().unwrap();
-        let cloud = vec![pod("4dmn0aykzpftwj", &prefix.intent_name(1), None, None)];
-        assert_eq!(
-            reap_targets(&cloud, &prefix, &stale, false),
-            vec!["4dmn0aykzpftwj".to_string()],
-            "the old ID-only snapshot deterministically reproduces the wrongful target"
-        );
-
-        // The run records its pod after the cloud snapshot; current reap reads protection afterwards.
-        db.set_pod(run_id, "4dmn0aykzpftwj", None, None).unwrap();
-        let current = db.reap_protection().unwrap();
-        assert!(reap_targets(&cloud, &prefix, &current, false).is_empty());
-        assert_eq!(db.run_status(run_id).unwrap().as_deref(), Some("new"));
-    }
-
-    #[test]
-    fn resume_decision_branches() {
-        let mut r = Run {
-            id: "r".into(),
-            kind: "sweep".into(),
-            git_ref: "x".into(),
-            scenario: "s".into(),
-            repeats: 1,
-            models: vec![],
-            gpu_types: "g".into(),
-            image: "i".into(),
-            status: "sweeping".into(),
-            pod_id: Some("p".into()),
-        };
-        assert_eq!(
-            resume_decision(&r, PodState::Ready("h".into(), 22)),
-            Resume::Reattach("h".into(), 22)
-        );
-        assert_eq!(resume_decision(&r, PodState::Gone), Resume::AbortStale);
-        // Booting or unknowable is not gone: a booting pod is waited for.
-        assert_eq!(resume_decision(&r, PodState::Booting), Resume::AwaitBoot);
-        assert_eq!(resume_decision(&r, PodState::Unknown), Resume::Leave);
-        r.pod_id = None;
-        assert_eq!(resume_decision(&r, PodState::Gone), Resume::Reprovision);
-    }
-
-    /// The one resumable run of `run`'s request, as another process would see it once `run`'s owner died.
-    fn resumable(db: &Db, run: &Run) -> Option<Run> {
-        db.set_owner(&run.id, &ExecOwner::current().unwrap())
-            .unwrap();
-        let asker = Run {
-            id: "asker".into(),
-            ..run.clone()
-        };
-        db.resumable_runs(&asker, |_| db::runs::OwnerLiveness::Dead)
-            .unwrap()
-            .into_iter()
-            .map(|(run, _)| run)
-            .next()
-    }
-
-    #[test]
-    fn db_state_machine_roundtrip() {
-        let tmp = std::env::temp_dir().join(format!("pbo-test-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        let db = Db::open(tmp.to_str().unwrap()).unwrap();
-        let run = Run {
-            id: "run-id-column".into(),
-            kind: "sweep".into(),
-            git_ref: "git-ref-column".into(),
-            scenario: "scenario-column".into(),
-            repeats: 1,
-            models: vec!["model-column-a".into(), "model-column-b".into()],
-            gpu_types: "gpu-types-column".into(),
-            image: "image-column".into(),
-            status: "new".into(),
-            pod_id: None,
-        };
-        db.create_run(&run).unwrap();
-        let assert_run_fields = |actual: &Run, pod_id: Option<&str>| {
-            assert_eq!(actual.id, run.id);
-            assert_eq!(actual.git_ref, run.git_ref);
-            assert_eq!(actual.scenario, run.scenario);
-            assert_eq!(actual.models, run.models);
-            assert_eq!(actual.gpu_types, run.gpu_types);
-            assert_eq!(actual.image, run.image);
-            assert_eq!(actual.status, run.status);
-            assert_eq!(actual.pod_id.as_deref(), pod_id);
-            assert_eq!(actual.kind, run.kind);
-        };
-        let active = resumable(&db, &run).unwrap();
-        assert_run_fields(&active, None);
-        // pod recorded -> shows up as a live id
-        db.set_pod(
-            "run-id-column",
-            "pod-id-column",
-            Some("stale-db-host-column"),
-            Some(40000),
-        )
-        .unwrap();
-        assert_run_fields(&resumable(&db, &run).unwrap(), Some("pod-id-column"));
-        assert_eq!(
-            db.live_pod_ids().unwrap(),
-            vec!["pod-id-column".to_string()]
-        );
-        let recent = db.recent_runs(1).unwrap();
-        assert_eq!(recent.len(), 1);
-        assert_run_fields(&recent[0].0, Some("pod-id-column"));
-        assert_eq!(recent[0].1, db.dashboard(1).unwrap()[0].updated_at);
-        // per-model flags roundtrip
-        assert!(
-            !db.model_state("run-id-column", "model-column-b")
-                .unwrap()
-                .setup_done
-        );
-        db.set_model_setup("run-id-column", "model-column-b", true)
-            .unwrap();
-        db.set_model_sweep(
-            "run-id-column",
-            "model-column-b",
-            true,
-            Some("result-dir-column"),
-        )
-        .unwrap();
-        let st = db.model_state("run-id-column", "model-column-b").unwrap();
-        assert!(st.setup_done && st.sweep_done);
-        assert_eq!(st.pod_run_id.as_deref(), Some("result-dir-column"));
-        // terminal status -> no longer active, no longer a live pod id
-        db.set_status("run-id-column", "done").unwrap();
-        assert!(resumable(&db, &run).is_none());
-        assert!(db.live_pod_ids().unwrap().is_empty());
-        let _ = std::fs::remove_file(&tmp);
-    }
-
-    #[test]
-    fn pod_id_for_run_resolves_the_current_pod_for_the_sigterm_handler() {
-        // Card 230: unlike `live_pod_ids`, `pod_id_for_run` must not filter on run status.
-        let tmp = std::env::temp_dir().join(format!("pbo-pidfor-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        let db = Db::open(tmp.to_str().unwrap()).unwrap();
-        let run = Run {
-            id: "run-pid".into(),
-            kind: "sweep".into(),
-            git_ref: "abc".into(),
-            scenario: "decode-128".into(),
-            repeats: 1,
-            models: vec!["qwen2.5-0.5b".into()],
-            gpu_types: "RTX 3090".into(),
-            image: "img".into(),
-            status: "new".into(),
-            pod_id: None,
-        };
-        db.create_run(&run).unwrap();
-        // No pod yet -> None (handler skips teardown).
-        assert_eq!(db.pod_id_for_run("run-pid").unwrap(), None);
-        // After provisioning the pod resolves.
-        db.set_pod("run-pid", "pod-abc", Some("1.2.3.4"), Some(22))
-            .unwrap();
-        assert_eq!(
-            db.pod_id_for_run("run-pid").unwrap(),
-            Some("pod-abc".to_string())
-        );
-        // Still resolvable once the row is terminal (the column is not cleared).
-        db.set_status("run-pid", "done").unwrap();
-        assert_eq!(
-            db.pod_id_for_run("run-pid").unwrap(),
-            Some("pod-abc".to_string())
-        );
-        // Unknown run id -> None, not an error.
-        assert_eq!(db.pod_id_for_run("no-such-run").unwrap(), None);
-        let _ = std::fs::remove_file(&tmp);
-    }
-
-    #[test]
-    fn exec_run_is_tracked_but_never_resumed_as_a_sweep() {
-        let tmp = std::env::temp_dir().join(format!("pbo-exec-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        let db = Db::open(tmp.to_str().unwrap()).unwrap();
-        let exec = Run {
-            id: "exec-123".into(),
-            kind: "exec".into(),
-            git_ref: "abc".into(),
-            scenario: "poot-bench-runner --prefill".into(),
-            repeats: 1,
-            models: vec![],
-            gpu_types: "NVIDIA H100 80GB HBM3".into(),
-            image: "img".into(),
-            status: "running".into(),
-            pod_id: None,
-        };
-        db.create_run(&exec).unwrap();
-        // Tracked: pod recorded and protected from reap while non-terminal, shown on the dashboard.
-        db.set_pod("exec-123", "pod-exec", Some("5.6.7.8"), Some(22))
-            .unwrap();
-        assert_eq!(db.live_pod_ids().unwrap(), vec!["pod-exec".to_string()]);
-        let view = db.dashboard(50).unwrap();
-        assert_eq!(view.len(), 1);
-        assert_eq!(view[0].kind, "exec");
-        // Not eligible for sweep-resume even while non-terminal (kind filter).
-        assert!(resumable(&db, &exec).is_none());
-
-        // A killed exec leaves a non-terminal row; abort_stale_execs finalizes it and frees its pod for
-        // reaping, while a non-terminal sweep is left alone.
-        let sweep = Run {
-            id: "run-keep".into(),
-            kind: "sweep".into(),
-            git_ref: "x".into(),
-            scenario: "decode-128".into(),
-            repeats: 1,
-            models: vec![],
-            gpu_types: "g".into(),
-            image: "i".into(),
-            status: "sweeping".into(),
-            pod_id: None,
-        };
-        db.create_run(&sweep).unwrap();
-        db.set_exec_owner("exec-123", &ExecOwner::current().unwrap())
-            .unwrap();
-        assert_eq!(
-            db.abort_stale_execs_with(false, |_| db::runs::OwnerLiveness::Dead)
-                .unwrap()
-                .aborted,
-            1
-        ); // only the exec row
-        assert_eq!(db.live_pod_ids().unwrap().len(), 0); // exec pod no longer protected
-        assert!(resumable(&db, &sweep).is_some()); // the sweep is still resumable
-        let _ = std::fs::remove_file(&tmp);
-    }
-
-    #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy test generates unique temp db filename with SystemTime"
-    )]
-    fn concurrent_reap_process_protects_live_exec_before_pod_id_callback() {
-        let tmp = std::env::temp_dir().join(format!(
-            "pbo-two-process-reap-{}-{}.db",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_file(&tmp);
-        let db = Db::open(tmp.to_str().unwrap()).unwrap();
-        let exec = Run {
-            id: "exec-1788530213-892720615-3077622-0".into(),
-            kind: "exec".into(),
-            git_ref: "abc".into(),
-            scenario: "provisioning regression".into(),
-            repeats: 1,
-            models: vec![],
-            gpu_types: "NVIDIA L40S".into(),
-            image: "img".into(),
-            status: "new".into(),
-            pod_id: None,
-        };
-        let owner = ExecOwner::current().unwrap();
-        db.create_run_with_owner(&exec, Some(&owner)).unwrap();
-        exec_intent(&db, &exec.id);
-        assert!(
-            db.live_pod_ids().unwrap().is_empty(),
-            "reproduce the interval before the create answered"
-        );
-
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("reap_child_process_helper")
-            .arg("--nocapture")
-            .env("POOT_ORCH_REAP_CHILD_DB", tmp.to_str().unwrap())
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "child reap failed\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let child_pid = stdout
-            .lines()
-            .find_map(|line| line.split_once("child pid: ").map(|(_, pid)| pid.trim()))
-            .and_then(|pid| pid.parse::<u32>().ok())
-            .expect("child helper must print its OS pid");
-        assert_ne!(
-            child_pid,
-            std::process::id(),
-            "the regression must run stale-exec finalization from a separate process"
-        );
-        assert_eq!(
-            db.run_status("exec-1788530213-892720615-3077622-0")
-                .unwrap()
-                .as_deref(),
-            Some("new"),
-            "normal reap from another process must not abort a live exec owner"
-        );
-        assert!(
-            stdout.contains("child targets: []"),
-            "the separate process must protect the cloud-visible pod before its DB id callback:\n{stdout}"
-        );
-        let _ = std::fs::remove_file(&tmp);
-    }
-
-    #[test]
-    fn reap_child_process_helper() {
-        let Some(path) = std::env::var("POOT_ORCH_REAP_CHILD_DB").ok() else {
-            return;
-        };
-        let db = Db::open(&path).unwrap();
-        let report = db.abort_stale_execs(false).unwrap();
-        let prefix = db.pod_owner_prefix().unwrap();
-        let cloud = vec![pod("4dmn0aykzpftwj", &prefix.intent_name(1), None, None)];
-        let protection = db.reap_protection().unwrap();
-        let targets = reap_targets(&cloud, &prefix, &protection, false);
-        println!("child pid: {}", std::process::id());
-        println!(
-            "child report: aborted={} kept_live={} kept_unknown={}",
-            report.aborted, report.kept_live, report.kept_unknown
-        );
-        println!("child targets: {targets:?}");
-    }
-
-    #[test]
-    fn dashboard_view_serializes_with_per_model_progress() {
-        let tmp = std::env::temp_dir().join(format!("pbo-dash-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        let db = Db::open(tmp.to_str().unwrap()).unwrap();
-        let run = Run {
-            id: "run-9".into(),
-            kind: "sweep".into(),
-            git_ref: "deadbeef".into(),
-            scenario: "decode-128".into(),
-            repeats: 1,
-            models: vec!["qwen2.5-0.5b".into()],
-            gpu_types: "NVIDIA GeForce RTX 3090".into(),
-            image: "img:latest".into(),
-            status: "sweeping".into(),
-            pod_id: None,
-        };
-        db.create_run(&run).unwrap();
-        db.set_pod("run-9", "pod-9", Some("9.9.9.9"), Some(8787))
-            .unwrap();
-        db.set_model_setup("run-9", "qwen2.5-0.5b", true).unwrap();
-
-        let view = db.dashboard(50).unwrap();
-        assert_eq!(view.len(), 1);
-        let r = &view[0];
-        assert_eq!(r.id, "run-9");
-        assert_eq!(r.status, "sweeping");
-        assert_eq!(r.pod_id.as_deref(), Some("pod-9"));
-        assert_eq!(r.ssh_host.as_deref(), Some("9.9.9.9"));
-        assert_eq!(r.ssh_port, Some(8787));
-        assert_eq!(r.models.len(), 1);
-        assert!(r.models[0].setup_done && !r.models[0].sweep_done);
-
-        // /api/state serializes this view.
-        let json = serde_json::to_string(&view).unwrap();
-        assert!(json.contains("\"status\":\"sweeping\""));
-        assert!(json.contains("\"ssh_host\":\"9.9.9.9\""));
-        assert!(json.contains("\"ssh_port\":8787"));
-        assert!(json.contains("\"setup_done\":true"));
-        assert!(json.contains("\"model\":\"qwen2.5-0.5b\""));
-        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

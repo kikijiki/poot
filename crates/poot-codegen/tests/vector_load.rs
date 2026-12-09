@@ -192,5 +192,6 @@ fn the_amdgcn_modules_compile() {
 #[test]
 fn the_aie_core_refuses_a_vector_load_by_name() {
     let error = emit_llvm_ir(&u32_vector_load_kernel(), CodegenTarget::AieCore).unwrap_err();
-    assert!(error.to_string().contains("Ty::Vec"), "{error}");
+    let cause = std::error::Error::source(&error).expect("the refusal names its cause");
+    assert!(cause.to_string().contains("Ty::Vec"), "{cause}");
 }

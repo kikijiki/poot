@@ -83,10 +83,10 @@ pub struct TextRequest {
 #[derive(Debug, thiserror::Error)]
 pub enum OneShotError {
     /// The prompt could not be tokenized.
-    #[error("encoding the prompt: {0}")]
+    #[error("encoding the prompt")]
     Encode(#[source] TextError),
     /// The chat template given in place of the model's own failed to render the conversation.
-    #[error("rendering the chat: {0}")]
+    #[error("rendering the chat")]
     Render(#[source] TextError),
     /// A system prompt was given without a chat template to carry it.
     #[error(

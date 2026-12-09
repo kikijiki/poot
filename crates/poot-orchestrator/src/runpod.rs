@@ -22,8 +22,8 @@ pub(crate) mod mock;
 pub(crate) mod spend;
 pub(crate) use intents::{CreateHold, MISS_SPACING_SECS, RESOLVE_AFTER_SECS, resolve_intents};
 pub(crate) use spend::{
-    CandidateDenied, MAX_POD_AGE, SpendGuard, SpendLimits, SpendPolicy, SpendRefusal,
-    TICK_INTERVAL, Ticker, check_account_burn_violation, format_halts,
+    CandidateDenied, MAX_POD_AGE, Reconciliation, SettleError, SpendGuard, SpendLimits,
+    SpendPolicy, SpendRefusal, check_account_burn_violation, format_halts, settle_step,
     verify_reserve_for_payment_clear,
 };
 
@@ -251,20 +251,6 @@ impl CreateError {
     /// going.
     pub(crate) fn is_candidate_denied(&self) -> bool {
         self.status == 403
-    }
-
-    /// Whether waiting could fix this refusal: a rate limit, or the 400 Runpod answers when no machine matches
-    /// (a 400 carries no machine-readable code, only that text). Any other refusal (a rule violation, an
-    /// unknown GPU type, auth, balance) never fixes itself. A 5xx is not a refusal at all.
-    pub(crate) fn is_capacity(&self) -> bool {
-        const NO_CAPACITY: [&str; 2] = [
-            "instances available with the requested specifications",
-            "does not have the resources to deploy your pod",
-        ];
-        let body = self.body.to_lowercase();
-        self.status == 429
-            || (self.refused_for_certain()
-                && NO_CAPACITY.iter().any(|message| body.contains(message)))
     }
 }
 
@@ -576,46 +562,6 @@ pub(crate) struct PodBillingResponse {
 }
 
 /// One SSE `data:` payload from `GET /v2/pods/{id}/logs`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "v2 pod log event shape tested against MockV2Server and held for stage 2 diagnostics"
-    )
-)]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(crate) struct PodLogEvent {
-    pub(crate) source: String,
-    pub(crate) line: String,
-    pub(crate) ts: String,
-}
-
-/// Parse an SSE `text/event-stream` body from `GET /v2/pods/{id}/logs` into typed [`PodLogEvent`] entries.
-/// Non-`data:` lines (`id:`, comments, blank separators) are skipped.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "v2 pod log SSE parser tested against MockV2Server and held for stage 2 diagnostics"
-    )
-)]
-pub(crate) fn parse_pod_log_sse(sse: &str) -> Result<Vec<PodLogEvent>> {
-    let mut events = Vec::new();
-    for raw_line in sse.lines() {
-        let Some(payload) = raw_line.strip_prefix("data:") else {
-            continue;
-        };
-        let payload = payload.trim();
-        if payload.is_empty() {
-            continue;
-        }
-        let event: PodLogEvent = serde_json::from_str(payload)
-            .with_context(|| format!("parse pod log SSE event: {payload}"))?;
-        events.push(event);
-    }
-    Ok(events)
-}
-
 /// Verify that `base` targets a loopback host (`127.0.0.1`, `::1`, or `localhost`). Simulate mode refuses
 /// every non-loopback origin so a simulated run can never touch the live RunPod API (design 9.3).
 pub(crate) fn ensure_loopback_base(base: &str) -> Result<()> {
@@ -745,12 +691,22 @@ impl RunPod {
         base: impl Into<String>,
         clock: Arc<dyn RateClock>,
     ) -> Result<RunPod> {
+        Self::with_sim_base_key(base, clock, "sim-loopback-no-key".to_string())
+    }
+
+    /// The same simulate-mode client with an explicit bearer key, so the mock can tell the environment key
+    /// (lost after a reboot, scenario aa) from the durable watchdog key.
+    pub(crate) fn with_sim_base_key(
+        base: impl Into<String>,
+        clock: Arc<dyn RateClock>,
+        key: String,
+    ) -> Result<RunPod> {
         let base = base.into();
         ensure_loopback_base(&base)?;
         let client = Self::shared_sim_http_client()?;
         Ok(RunPod {
             client,
-            key: "sim-loopback-no-key".to_string(),
+            key,
             base,
             limiter: Arc::new(RateLimiter::new(clock)),
         })
@@ -915,76 +871,6 @@ impl RunPod {
         }
         serde_json::from_str::<PodBillingResponse>(&text)
             .with_context(|| format!("parse pod_billing: {text}"))
-    }
-
-    /// Read container/system log events from `GET /v2/pods/{id}/logs` (SSE stream) up to `max_wait`.
-    /// Because RunPod keeps SSE streams open while a pod runs, lines are collected incrementally and a read
-    /// timeout after receiving headers returns the events collected so far instead of discarding them.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "v2 pod log reader tested against MockV2Server and held for stage 2 diagnostics"
-        )
-    )]
-    pub(crate) fn pod_logs(
-        &self,
-        id: &str,
-        source: Option<&str>,
-        tail: Option<u32>,
-        max_wait: Duration,
-    ) -> Result<Vec<PodLogEvent>> {
-        use std::io::BufRead as _;
-
-        let mut request = self
-            .client
-            .get(format!("{}/pods/{id}/logs", self.base))
-            .timeout(max_wait);
-        if let Some(src) = source {
-            request = request.query(&[("source", src)]);
-        }
-        if let Some(n) = tail {
-            request = request.query(&[("tail", n.to_string())]);
-        }
-        let resp = self.send(request, "pod_logs")?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(PodNotFound(id.to_string()).into());
-        }
-        if !status.is_success() {
-            let text = resp.text().unwrap_or_default();
-            return Err(ApiError {
-                op: format!("pod_logs {id}"),
-                status: status.as_u16(),
-                body: problem_text(&text),
-            }
-            .into());
-        }
-        let mut reader = std::io::BufReader::new(resp);
-        let mut raw = String::new();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => raw.push_str(&line),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    break;
-                }
-                Err(e) => {
-                    if !raw.is_empty() {
-                        break;
-                    }
-                    return Err(e).context(format!("read pod_logs {id}"));
-                }
-            }
-        }
-        parse_pod_log_sse(&raw)
     }
 
     /// Permanently delete a pod. A 404 counts as already gone.
@@ -1396,43 +1282,25 @@ mod tests {
         );
     }
 
-    /// Only a rate limit or Runpod's no-machine 400 can be waited out; a rule violation (also a 400), an
-    /// unknown GPU type (422), a refused balance (402) and a bad key never fix themselves. A 5xx proves
-    /// nothing about the pod, even one that says "no instances": it is neither a refusal nor capacity.
-    /// Mutation: count `status >= 500` as capacity again and the 500 assertions are red.
+    /// A refusal status (400/401/402/403/413/422/429) is definite; a 5xx proves nothing about the pod, even one
+    /// that says "no instances": only a definite refusal may close an intent or latch a halt, and the pool
+    /// treats a create's 400 as a capacity miss by status alone (design 6.1).
     #[test]
-    fn only_no_capacity_answers_are_capacity() {
+    fn only_definite_refusal_statuses_are_certain() {
         let err = |status, body: &str| CreateError {
             status,
             body: body.to_string(),
         };
-        assert!(err(
-            400,
-            "Bad Request: There are no longer any instances available with the requested specifications. Please refresh and try again."
-        )
-        .is_capacity());
         for unknown in [500, 502, 503, 408, 404] {
             let answer = err(
                 unknown,
                 "There are no instances available with the requested specifications",
             );
-            assert!(!answer.is_capacity(), "{unknown}");
             assert!(!answer.refused_for_certain(), "{unknown}");
         }
         for refusal in [400, 401, 402, 403, 413, 422, 429] {
             assert!(err(refusal, "x").refused_for_certain(), "{refusal}");
         }
-        assert!(err(429, "Too Many Requests: slow down").is_capacity());
-        assert!(
-            !err(
-                400,
-                "Bad Request: mounts.persistent and mounts.network are exclusive"
-            )
-            .is_capacity()
-        );
-        assert!(!err(422, "Unprocessable Entity: Unknown GPU type: x").is_capacity());
-        assert!(!err(402, "Payment Required: insufficient balance").is_capacity());
-        assert!(!err(401, "Unauthorized: bad key").is_capacity());
     }
 
     /// `post_pod` POSTs `/v2/pods` with the nested body and parses the 201 pod, price included.
@@ -1457,7 +1325,7 @@ mod tests {
         assert_eq!(sent["image"], "ghcr.io/kikijiki/poot-bench:latest");
     }
 
-    /// A refused create carries the HTTP status and the problem text, and the capacity 400 is recognized.
+    /// A refused create carries the HTTP status and the problem text.
     #[test]
     fn create_pod_refusal_is_a_create_error_with_the_problem_text() {
         let (base, _requests) = serve(vec![(
@@ -1477,7 +1345,6 @@ mod tests {
                 .body
                 .starts_with("Bad Request: There are no longer any instances")
         );
-        assert!(refusal.is_capacity());
     }
 
     /// `get_pod` GETs `/v2/pods/{id}`, parses the direct ssh endpoint, and answers 404 with `PodNotFound`.

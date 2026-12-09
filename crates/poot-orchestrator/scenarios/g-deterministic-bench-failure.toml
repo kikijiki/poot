@@ -1,0 +1,75 @@
+# Scenario g (design 9.5): a deterministic bench failure.
+# The same failure key on two distinct healthy hosts is the work's fault: the job FAILS with
+# BenchDeterministic (charged), its missing cells are recorded as error rows, and the other job of the
+# class still runs on the pod the failed job leaves behind (SC-017). Mutation: drop the two-host rule from
+# `repeat_failed` and this scenario burns pods instead of failing.
+id = "g-deterministic-bench-failure"
+description = "Same failure on two hosts: job FAILED charged, cells recorded, second job still runs"
+seed = 113
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 4.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 60
+provision_timeout_s = 900
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+# Pod 1: every sweep session fails with the same log line.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+sweep_duration_secs = 60
+sweep_exit_code = 1
+sweep_failures = 0
+fail_after_repeats = 0
+sweep_log = "sweep FAILED: tensor core pipeline rejected the shape"
+
+# Pod 2: the second host, failing identically - the two-host rule decides the job is deterministic.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+sweep_duration_secs = 60
+sweep_exit_code = 1
+sweep_failures = 0
+fail_after_repeats = 0
+sweep_log = "sweep FAILED: tensor core pipeline rejected the shape"
+
+[[jobs]]
+id = "job-g1"
+kind = "bench"
+model = "qwen3-0.6b"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+repeats = 2
+job_budget_secs = 1800
+
+# The other job of the class: queued behind job-g1, it runs on the pod job-g1 leaves behind.
+[[jobs]]
+id = "job-g2"
+kind = "exec"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+cmd = "echo other-job-runs"
+job_budget_secs = 300
+
+[expect]
+pods_created_min = 2
+pods_created_max = 2
+max_tick_virtual_secs = 60
+job_states = { "job-g1" = "failed", "job-g2" = "done" }
+causes = [{ job = "job-g1", cause = "BenchDeterministic", charged = true }]

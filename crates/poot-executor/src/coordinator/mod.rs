@@ -108,7 +108,7 @@ pub enum CoordinatorError {
     #[error("the program has {0} host sync point(s); a multi-device program has none")]
     HostSync(usize),
     /// A transfer's planned route cannot be run between its two devices. Nothing is routed another way.
-    #[error("route {from:?} -> {to:?} is not available: {source}")]
+    #[error("route {from:?} -> {to:?} is not available")]
     Route {
         /// The sending device.
         from: DeviceId,

@@ -1077,7 +1077,7 @@ fn dispatch_and_recording_refuse_objects_of_another_context() {
     let kernel = test_kernel(1);
     let result = context.dispatch(&kernel, [64, 1, 1], [4, 1, 1], &[&foreign]);
     assert!(
-        matches!(result, Err(VulkanError::ForeignObject("buffer"))),
+        matches!(result, Err(VulkanError::ForeignObject { object: "buffer" })),
         "got {result:?}"
     );
 
@@ -1098,7 +1098,7 @@ fn dispatch_and_recording_refuse_objects_of_another_context() {
         &args,
     );
     assert!(
-        matches!(result, Err(VulkanError::ForeignObject("graph"))),
+        matches!(result, Err(VulkanError::ForeignObject { object: "graph" })),
         "got {result:?}"
     );
     let mut own_graph = context.begin_graph(GraphTiming::Off).expect("mock graph");
@@ -1112,17 +1112,20 @@ fn dispatch_and_recording_refuse_objects_of_another_context() {
         &args,
     );
     assert!(
-        matches!(result, Err(VulkanError::ForeignObject("pipeline"))),
+        matches!(
+            result,
+            Err(VulkanError::ForeignObject { object: "pipeline" })
+        ),
         "got {result:?}"
     );
     let result = context.record_copy(&mut own_graph, &own, 0, &foreign);
     assert!(
-        matches!(result, Err(VulkanError::ForeignObject("buffer"))),
+        matches!(result, Err(VulkanError::ForeignObject { object: "buffer" })),
         "got {result:?}"
     );
     let result = context.end_graph(foreign_graph);
     assert!(
-        matches!(result, Err(VulkanError::ForeignObject("graph"))),
+        matches!(result, Err(VulkanError::ForeignObject { object: "graph" })),
         "got {:?}",
         result.as_ref().err()
     );

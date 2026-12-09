@@ -7,7 +7,7 @@ use poot_target::BufferStorage;
 #[derive(Debug, thiserror::Error)]
 pub enum PtxError {
     /// The CUDA driver (via `cudarc`) returned an error.
-    #[error("CUDA driver error: {0}")]
+    #[error("CUDA driver error")]
     Driver(#[from] DriverError),
     /// The device faulted (a kernel's illegal access, a launch failure, an unrecoverable ECC error):
     /// CUDA reports these as sticky errors that destroy the context's usefulness. The context is
@@ -26,9 +26,9 @@ pub enum PtxError {
         /// The requested ordinal.
         ordinal: usize,
     },
-    /// The kernel text or entry name could not be loaded as a PTX module; carries the reason.
-    #[error("invalid kernel text or entry name: {0}")]
-    BadKernel(String),
+    /// The kernel text or entry name is not a NUL-terminated C string.
+    #[error("invalid kernel text or entry name")]
+    BadKernel(#[source] std::ffi::NulError),
     /// A dispatch was given a [`poot_codegen::CompiledKernel`] compiled for a different backend
     /// (card 608): this runtime only ever dispatches an `Nvptx`-compiled kernel.
     #[error("PTX dispatch requires an Nvptx-compiled kernel, got one compiled for {actual:?}")]
@@ -38,11 +38,14 @@ pub enum PtxError {
     },
     /// The bound buffers did not meet the compiled kernel's argument schema (card 608, SC-002): a typed
     /// release-build error before any submission.
-    #[error("kernel argument schema violation: {0}")]
+    #[error("kernel argument schema violation")]
     KernelArgs(#[from] poot_codegen::KernelArgError),
     /// The CUDA driver library could not be loaded on this host; carries the loader message.
-    #[error("CUDA library unavailable: {0}")]
-    CudaUnavailable(String),
+    #[error("CUDA library unavailable: {loader}")]
+    CudaUnavailable {
+        /// The loader's own text.
+        loader: String,
+    },
     /// A host transfer's element count differs from the buffer's.
     #[error("{op} size mismatch: buffer has {have} elements, got {got}")]
     SizeMismatch {
@@ -101,7 +104,7 @@ pub enum PtxError {
         element_bytes: usize,
     },
     /// A buffer refused a typed view (POOT-1450, [`poot_target::BufferStorage::view_elems`]).
-    #[error("view refused: {0}")]
+    #[error("view refused")]
     View(#[from] poot_target::ViewError),
     /// The buffer's storage representation is not the one the operation requires.
     #[error("{op} requires {expected} storage, but the buffer stores {actual}")]

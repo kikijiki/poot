@@ -21,9 +21,9 @@ impl CudaVersion {
 
 /// A text that is not a CUDA version.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{text:?} is not a CUDA version (major.minor[.patch], e.g. 13.0)")]
+#[error("{value:?} is not a CUDA version (major.minor[.patch], e.g. 13.0)")]
 pub(crate) struct CudaVersionError {
-    pub(crate) text: String,
+    pub(crate) value: String,
 }
 
 impl FromStr for CudaVersion {
@@ -32,7 +32,7 @@ impl FromStr for CudaVersion {
     /// `major.minor` or `major.minor.patch`, each field decimal digits.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let bad = || CudaVersionError {
-            text: text.to_string(),
+            value: text.to_string(),
         };
         let fields: Vec<u32> = text
             .trim()

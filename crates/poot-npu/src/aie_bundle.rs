@@ -2,7 +2,7 @@
 //! bundle of the xclbin, the instruction stream and the shape ABI, re-validated by [`AieLinkedArtifact::new`]
 //! when it is read back (POOT-664).
 
-use poot_npu_artifacts::{AieArtifactError, AieBinding, AieLinkedArtifact, AieShapeAbi};
+use poot_npu_artifacts::{AieArtifactError, AieBinding, AieLinkedArtifact, AieShapeAbi, Malformed};
 use poot_target::{AieElement, AieTargetId, ArgAccess};
 
 const AIE_BUNDLE_MAGIC: &[u8; 8] = b"POOTAIE2";
@@ -50,35 +50,35 @@ pub fn decode_bundle(
 ) -> Result<AieLinkedArtifact, AieArtifactError> {
     let mut r = Reader(bytes);
     if r.take(AIE_BUNDLE_MAGIC.len())? != AIE_BUNDLE_MAGIC {
-        return Err(AieArtifactError::Malformed("bundle magic"));
+        return Err(AieArtifactError::Malformed(Malformed::BundleMagic));
     }
     let xclbin = r.bytes()?.to_vec();
     let instructions = r.bytes()?.to_vec();
     let entry = std::str::from_utf8(r.bytes()?)
-        .map_err(|_| AieArtifactError::Malformed("entry is not UTF-8"))?
+        .map_err(|_| AieArtifactError::Malformed(Malformed::EntryNotUtf8))?
         .to_owned();
     let toolchain = std::str::from_utf8(r.bytes()?)
-        .map_err(|_| AieArtifactError::Malformed("toolchain is not UTF-8"))?
+        .map_err(|_| AieArtifactError::Malformed(Malformed::ToolchainNotUtf8))?
         .to_owned();
     let revision = r.u64()?;
     let recorded = r.bytes()?;
     if revision != u64::from(target.abi_revision()) || recorded != target.canonical().as_bytes() {
-        return Err(AieArtifactError::Malformed("built for a different target"));
+        return Err(AieArtifactError::Malformed(Malformed::OtherTarget));
     }
     let tile_local_bytes = r.u64()?;
     let count = r.u64()?;
     let mut bindings = Vec::new();
-    for index in
-        0..usize::try_from(count).map_err(|_| AieArtifactError::Malformed("binding count"))?
+    for index in 0..usize::try_from(count)
+        .map_err(|_| AieArtifactError::Malformed(Malformed::BindingCount))?
     {
         let &[element, write] = r.take(2)? else {
-            return Err(AieArtifactError::Malformed("binding header"));
+            return Err(AieArtifactError::Malformed(Malformed::BindingHeader));
         };
         let element = match element {
             0 => AieElement::F32,
             1 => AieElement::I32,
             2 => AieElement::Bf16,
-            _ => return Err(AieArtifactError::Malformed("binding element kind")),
+            _ => return Err(AieArtifactError::Malformed(Malformed::BindingElementKind)),
         };
         let accessed = r.u64()?;
         let rank = r.u64()?;
@@ -86,7 +86,7 @@ pub fn decode_bundle(
         let access = match write {
             0 => ArgAccess::Read,
             1 => ArgAccess::Write,
-            _ => return Err(AieArtifactError::Malformed("binding access")),
+            _ => return Err(AieArtifactError::Malformed(Malformed::BindingAccess)),
         };
         bindings.push(AieBinding::new(
             index,
@@ -97,7 +97,7 @@ pub fn decode_bundle(
         )?);
     }
     if !r.0.is_empty() {
-        return Err(AieArtifactError::Malformed("trailing bytes"));
+        return Err(AieArtifactError::Malformed(Malformed::TrailingBytes));
     }
     AieLinkedArtifact::new(
         xclbin,
@@ -124,7 +124,7 @@ struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], AieArtifactError> {
         if self.0.len() < n {
-            return Err(AieArtifactError::Malformed("truncated"));
+            return Err(AieArtifactError::Malformed(Malformed::Truncated));
         }
         let (head, rest) = self.0.split_at(n);
         self.0 = rest;
@@ -138,7 +138,7 @@ impl<'a> Reader<'a> {
 
     fn bytes(&mut self) -> Result<&'a [u8], AieArtifactError> {
         let len = usize::try_from(self.u64()?)
-            .map_err(|_| AieArtifactError::Malformed("length does not fit"))?;
+            .map_err(|_| AieArtifactError::Malformed(Malformed::LengthOverflow))?;
         self.take(len)
     }
 }

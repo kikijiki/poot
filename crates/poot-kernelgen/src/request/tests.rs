@@ -1280,7 +1280,7 @@ fn the_aie_row_and_gather_schedules_refuse_what_has_no_proved_bound() {
         vec![point(FusedScalarOp::Binary(BinOp::Sub), leaf_pair())],
         RowValue::Step(StepId::new(0)),
     );
-    assert_eq!(unsupported(&sub), crate::aie_row::NO_BOUND);
+    assert_eq!(unsupported(&sub), crate::aie_row::NO_BOUND_REASON);
     // A running sum of values of either sign has no relative bound in a fused kernel.
     let signed_sum = kernel(
         vec![RowOp::Reduce {
@@ -1289,7 +1289,7 @@ fn the_aie_row_and_gather_schedules_refuse_what_has_no_proved_bound() {
         }],
         RowValue::Step(StepId::new(0)),
     );
-    assert_eq!(unsupported(&signed_sum), crate::aie_row::NO_BOUND);
+    assert_eq!(unsupported(&signed_sum), crate::aie_row::NO_BOUND_REASON);
     // sqrt of a value that may be negative or zero.
     let sqrt = kernel(
         vec![point(
@@ -1298,7 +1298,7 @@ fn the_aie_row_and_gather_schedules_refuse_what_has_no_proved_bound() {
         )],
         RowValue::Step(StepId::new(0)),
     );
-    assert_eq!(unsupported(&sqrt), crate::aie_row::NO_BOUND);
+    assert_eq!(unsupported(&sqrt), crate::aie_row::NO_BOUND_REASON);
     // A reduction other than sum and max, and a half-precision row.
     let product = KernelRequest::Row(RowSpec::ReduceLast {
         dt: Ty::F32,

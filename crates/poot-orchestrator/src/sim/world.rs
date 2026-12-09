@@ -61,6 +61,8 @@ pub(crate) struct SimPodProfile {
     pub(crate) running_after_secs: u64,
     /// Virtual seconds from create until `ssh.direct` is published (`None` = SSH never publishes).
     pub(crate) ssh_publish_after_secs: Option<u64>,
+    /// The physical host this pod lands on (`ssh.direct.host`); `None` is one host per pod.
+    pub(crate) ssh_host: Option<String>,
     /// Virtual seconds from create until the pod appears in `GET /v2/pods`.
     pub(crate) listing_lag_secs: u64,
     /// Simulated download/upload speed in MB/s for `SimShell` and `BackgroundOpRunner`.
@@ -73,6 +75,8 @@ pub(crate) struct SimPodProfile {
     pub(crate) sweep_duration_secs: u64,
     /// Simulated hardware identity reported by `ProbeHardware`.
     pub(crate) hardware: Hardware,
+    /// How the pod misbehaves under a bench job.
+    pub(crate) bench: BenchKnobs,
 }
 
 impl Default for SimPodProfile {
@@ -80,6 +84,7 @@ impl Default for SimPodProfile {
         Self {
             running_after_secs: 15,
             ssh_publish_after_secs: Some(30),
+            ssh_host: None,
             listing_lag_secs: 0,
             uplink_mbps: 3.0,
             ghost_after_reads: None,
@@ -90,6 +95,7 @@ impl Default for SimPodProfile {
                 gpu_driver: "570.124".to_string(),
                 cpu: "AMD EPYC 7763 64-Core Processor".to_string(),
             },
+            bench: BenchKnobs::default(),
         }
     }
 }
@@ -124,12 +130,66 @@ pub(crate) enum DeleteCause {
     Ghost,
 }
 
+/// How a simulated pod misbehaves while it runs a bench job (the scenario's pod profile sets these).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BenchKnobs {
+    /// Exit status of the sweep session (0: it succeeds).
+    pub(crate) sweep_exit_code: i32,
+    /// How many sweep sessions on this pod exit with `sweep_exit_code` before later ones succeed
+    /// (0 with a failing exit code: every session fails, the deterministic-failure case).
+    pub(crate) sweep_failures: u32,
+    /// Repeats the sweep finishes before it exits with `sweep_exit_code`.
+    pub(crate) fail_after_repeats: u32,
+    /// Text the sweep log ends with (what a failure's cause is classified from).
+    pub(crate) sweep_log: String,
+    /// When set, every set the sweep finishes holds error rows with this reason instead of a measurement.
+    pub(crate) set_error_reason: Option<String>,
+    /// Seconds after creation at which the GPU dies.
+    pub(crate) gpu_dies_after_secs: Option<u64>,
+    /// How many downloads on this pod finish without writing the model.
+    pub(crate) empty_downloads: u32,
+    /// Exit status and log of a failing download.
+    pub(crate) download_exit_code: i32,
+    pub(crate) download_log: String,
+}
+
+/// The files of one result set as the simulated pod holds them.
+#[derive(Debug, Clone)]
+pub(crate) struct SimSet {
+    pub(crate) env: Hardware,
+    pub(crate) rows: Vec<String>,
+}
+
+/// What a simulated pod holds for bench jobs: remote files, models, installed uploads, logs and result sets.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SimBench {
+    pub(crate) knobs: BenchKnobs,
+    pub(crate) files: HashSet<String>,
+    pub(crate) model_dirs: HashSet<String>,
+    /// Remote path of an upload mapped to the SHA-256 of what it put there.
+    pub(crate) installed: HashMap<String, String>,
+    pub(crate) logs: HashMap<String, String>,
+    pub(crate) sets: HashMap<String, SimSet>,
+    pub(crate) downloads_started: u32,
+    /// Sweep sessions on this pod that already failed under `BenchKnobs::sweep_failures`.
+    pub(crate) sweep_failures_used: u32,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SimSession {
     pub(crate) finishes_at: Tick,
     pub(crate) exit_code: i32,
     pub(crate) stopped: bool,
-    pub(crate) produces_sets: Vec<String>,
+    /// The result sets the session finishes, each at its own tick.
+    pub(crate) produces: Vec<(String, Tick)>,
+    /// Where the session's output goes on the pod, and what it ends with.
+    pub(crate) log_path: Option<String>,
+    pub(crate) final_log: String,
+    pub(crate) finalized: bool,
+    /// A download session that leaves its model's directory behind.
+    pub(crate) creates_dir: Option<String>,
+    /// When the session started.
+    pub(crate) started_at: Tick,
 }
 
 /// One simulated pod inside [`SimWorld`].
@@ -167,6 +227,10 @@ pub(crate) struct SimPod {
     pub(crate) ghost_after_reads: Option<u32>,
     pub(crate) get_reads: u32,
     pub(crate) is_ghost: bool,
+    /// Whether this pod bills this database's account balance. Owned pods always do; a seeded foreign peer does
+    /// only when its scenario says it shares this account (design 9.5 row i), so an invariant-3 row can seed a
+    /// peer without also turning its drain into an outside-spend case.
+    pub(crate) bills_balance: bool,
     /// Independent billing ledger accumulators (USD).
     pub(crate) compute_billed_usd: f64,
     pub(crate) disk_billed_usd: f64,
@@ -181,12 +245,12 @@ pub(crate) struct SimPod {
     pub(crate) cached_uploads: HashMap<String, u64>,
     pub(crate) sessions: HashMap<String, SimSession>,
     pub(crate) completed_sets: Vec<String>,
-    pub(crate) partial_files: HashMap<String, String>,
     pub(crate) exec_duration: Duration,
     pub(crate) sweep_duration: Duration,
     pub(crate) exec_exit_code: i32,
     pub(crate) exec_stdout: String,
     pub(crate) has_network_volume: bool,
+    pub(crate) bench: SimBench,
 }
 
 impl SimPod {
@@ -295,6 +359,19 @@ impl SimPod {
     }
 }
 
+/// One result row as a simulated sweep writes it (`ok` measures, `error` carries a reason).
+fn sim_row(status: &str, reason: Option<&str>) -> String {
+    json!({
+        "framework": "poot",
+        "backend": "ptx",
+        "scenario": "decode-curve",
+        "model": "sim",
+        "status": status,
+        "reason": reason,
+    })
+    .to_string()
+}
+
 /// Provider & world fault events supported by `SimWorld` (design 9.4).
 #[derive(Debug, Clone)]
 pub(crate) enum WorldFault {
@@ -361,6 +438,21 @@ pub(crate) enum WorldFault {
         after_reads: u32,
         applied: bool,
     },
+    /// Uploads neither progress nor fail until `at_secs + duration_secs` (scenario z): the transfer runs
+    /// into its own operation deadline.
+    UploadBlocked {
+        at_secs: u64,
+        duration_secs: u64,
+        applied: bool,
+    },
+    /// This machine fails while a bench attempt polls its sweep during `[at_secs, at_secs + duration_secs)`
+    /// (stage 4 LocalFault hold): `PodOp::SessionStatus` answers `PodError::Local`, the classification a
+    /// local parse/permission failure takes in production.
+    LocalFault {
+        at_secs: u64,
+        duration_secs: u64,
+        applied: bool,
+    },
 }
 
 /// Mutable state inside [`SimWorld`].
@@ -382,6 +474,10 @@ pub(crate) struct WorldState {
     pub(crate) key_lost: bool,
     pub(crate) list_fails_until: Option<Tick>,
     pub(crate) delete_refused_until: Option<Tick>,
+    /// While the tick is before this, uploads neither progress nor fail (scenario z).
+    pub(crate) upload_blocked_until: Option<Tick>,
+    /// While the tick is before this, `PodOp::SessionStatus` fails locally on bench sessions (LocalFault).
+    pub(crate) local_fault_until: Option<Tick>,
     pub(crate) second_scheduler_liveness: Option<String>,
     pub(crate) next_pod_seq: u64,
 }
@@ -413,6 +509,8 @@ impl SimWorld {
             key_lost: false,
             list_fails_until: None,
             delete_refused_until: None,
+            upload_blocked_until: None,
+            local_fault_until: None,
             second_scheduler_liveness: None,
             next_pod_seq: 0,
         }));
@@ -432,16 +530,31 @@ impl SimWorld {
         self.clock.clone()
     }
 
-    pub(crate) fn seed(&self) -> u64 {
-        self.clock.seed()
-    }
-
     pub(crate) fn state(&self) -> std::sync::MutexGuard<'_, WorldState> {
         self.state.lock().unwrap()
     }
 
     pub(crate) fn next_random(&self, upper: u64) -> u64 {
         self.rng.lock().unwrap().gen_range(upper)
+    }
+
+    /// Whether background uploads are blocked at `now`: they neither progress nor fail (scenario z).
+    pub(crate) fn upload_blocked(&self, now: Tick) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .upload_blocked_until
+            .is_some_and(|until| now < until)
+    }
+
+    /// Whether this machine is failing locally at `now` (the `PodError::Local` window of stage 4's
+    /// LocalFault hold).
+    pub(crate) fn local_fault_active(&self, now: Tick) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .local_fault_until
+            .is_some_and(|until| now < until)
     }
 
     /// Synchronize world state (billing, pod lifecycle, fault triggers, dead-man deadlines) to current clock.
@@ -465,7 +578,9 @@ impl SimWorld {
             | WorldFault::KeyLost { at_secs, .. }
             | WorldFault::SecondScheduler { at_secs, .. }
             | WorldFault::CapacityDrought { at_secs, .. }
-            | WorldFault::GhostPod { at_secs, .. } => *at_secs,
+            | WorldFault::GhostPod { at_secs, .. }
+            | WorldFault::UploadBlocked { at_secs, .. }
+            | WorldFault::LocalFault { at_secs, .. } => *at_secs,
         };
         if at_secs > 0 {
             self.clock.schedule_event(Tick::from_secs(at_secs));
@@ -473,8 +588,11 @@ impl SimWorld {
         self.state.lock().unwrap().faults.push(fault);
     }
 
-    /// Seed a pre-existing foreign pod (belonging to another DB / user) to verify invariant 3.
-    pub(crate) fn seed_foreign_pod(&self, id: &str, name: &str) {
+    /// Seed a pre-existing foreign pod (belonging to another DB / user, design 9.5 row i) to verify invariant 3.
+    /// `bills_balance` chooses whether its spend lands on this database's account balance: a live peer on the
+    /// same account bills it, while the invariant-3 rows leave it off unless they are also exercising the drain
+    /// reconcile's outside-spend case.
+    pub(crate) fn seed_foreign_pod(&self, id: &str, name: &str, bills_balance: bool) {
         let now = self.clock.now();
         let tick = self.clock.monotonic();
         let mut st = self.state.lock().unwrap();
@@ -508,6 +626,7 @@ impl SimWorld {
             ghost_after_reads: None,
             get_reads: 0,
             is_ghost: false,
+            bills_balance,
             compute_billed_usd: 0.0,
             disk_billed_usd: 0.0,
             compute_billed_ms: 0,
@@ -520,12 +639,12 @@ impl SimWorld {
             cached_uploads: HashMap::new(),
             sessions: HashMap::new(),
             completed_sets: Vec::new(),
-            partial_files: HashMap::new(),
             exec_duration: Duration::from_secs(1),
             sweep_duration: Duration::from_secs(60),
             exec_exit_code: 0,
             exec_stdout: String::new(),
             has_network_volume: false,
+            bench: SimBench::default(),
         });
     }
 
@@ -563,6 +682,9 @@ impl WorldState {
     fn accrue_billing(&mut self, now: Timestamp) {
         let mut total_delta = 0.0_f64;
         for pod in &mut self.pods {
+            if !pod.bills_balance {
+                continue;
+            }
             let effective_end = pod.deleted_at.map_or(now, |d| d.min(now));
             if effective_end <= pod.last_billed_at {
                 continue;
@@ -599,7 +721,7 @@ impl WorldState {
 
     fn enforce_zero_balance(&mut self, now: Timestamp) {
         for pod in &mut self.pods {
-            if pod.status == SimPodStatus::Terminated {
+            if pod.status == SimPodStatus::Terminated || !pod.bills_balance {
                 continue;
             }
             if pod.has_network_volume {
@@ -689,6 +811,30 @@ impl WorldState {
                     *applied = true;
                     ghosts.push((*pod_index, *after_reads));
                 }
+                WorldFault::UploadBlocked {
+                    at_secs,
+                    duration_secs,
+                    applied,
+                } if !*applied && now_secs >= *at_secs => {
+                    *applied = true;
+                    let until = Tick::from_secs(at_secs.saturating_add(*duration_secs));
+                    self.upload_blocked_until = Some(
+                        self.upload_blocked_until
+                            .map_or(until, |existing| existing.max(until)),
+                    );
+                }
+                WorldFault::LocalFault {
+                    at_secs,
+                    duration_secs,
+                    applied,
+                } if !*applied && now_secs >= *at_secs => {
+                    *applied = true;
+                    let until = Tick::from_secs(at_secs.saturating_add(*duration_secs));
+                    self.local_fault_until = Some(
+                        self.local_fault_until
+                            .map_or(until, |existing| existing.max(until)),
+                    );
+                }
                 _ => {}
             }
         }
@@ -739,6 +885,14 @@ impl WorldState {
                 pod.deleted_by = Some(DeleteCause::PodDeadline);
                 continue;
             }
+            // A stopped pod runs no detached session (design 6.2: `EXITED` is a fault, not a wait):
+            // whatever was still `exec-`/`bench-`-ing died with the stop, so no unleased session can be
+            // left "running" on it (scenario u keeps such a pod listed while its DELETE is refused).
+            if pod.status == SimPodStatus::Exited {
+                for session in pod.sessions.values_mut() {
+                    session.stopped = true;
+                }
+            }
             if matches!(
                 pod.status,
                 SimPodStatus::Provisioning | SimPodStatus::Starting
@@ -752,13 +906,55 @@ impl WorldState {
                     pod.status = SimPodStatus::Starting;
                 }
             }
-            // Complete detached sessions whose finish tick has passed.
+            // The GPU of a pod that is set to die stops working at its time.
+            let created = pod.created_tick;
+            if pod.gpu_healthy
+                && pod
+                    .bench
+                    .knobs
+                    .gpu_dies_after_secs
+                    .is_some_and(|secs| tick >= created.saturating_add(Duration::from_secs(secs)))
+            {
+                pod.gpu_healthy = false;
+            }
+            // Detached sessions finish their sets as time passes; a stopped one finishes no more.
+            let hardware = pod.hardware.clone();
+            let dead = !pod.gpu_healthy;
+            let error_reason = pod.bench.knobs.set_error_reason.clone();
             for session in pod.sessions.values_mut() {
-                if !session.stopped && tick >= session.finishes_at {
-                    for set in &session.produces_sets {
-                        if !pod.completed_sets.contains(set) {
-                            pod.completed_sets.push(set.clone());
-                        }
+                if session.stopped {
+                    continue;
+                }
+                for (set, at) in &session.produces {
+                    if tick >= *at && !pod.completed_sets.contains(set) {
+                        pod.completed_sets.push(set.clone());
+                        let rows = if dead {
+                            vec![sim_row(
+                                "error",
+                                Some("CUDA_ERROR_NO_DEVICE: cuInit failed"),
+                            )]
+                        } else if let Some(reason) = &error_reason {
+                            vec![sim_row("error", Some(reason))]
+                        } else {
+                            vec![sim_row("ok", None)]
+                        };
+                        pod.bench.sets.insert(
+                            set.clone(),
+                            SimSet {
+                                env: hardware.clone(),
+                                rows,
+                            },
+                        );
+                    }
+                }
+                if tick >= session.finishes_at && !session.finalized {
+                    session.finalized = true;
+                    if let Some(path) = &session.log_path {
+                        let log = pod.bench.logs.entry(path.clone()).or_default();
+                        log.push_str(&session.final_log);
+                    }
+                    if let Some(dir) = &session.creates_dir {
+                        pod.bench.model_dirs.insert(dir.clone());
                     }
                 }
             }
@@ -920,8 +1116,10 @@ mod tests {
     #[test]
     fn enforce_zero_balance_stops_volume_pods_and_terminates_ephemeral_pods() {
         let world = SimWorld::new(7, 10.0);
-        world.seed_foreign_pod("pod-ephemeral", "poot-orch-test-i1");
-        world.seed_foreign_pod("pod-volume", "poot-orch-test-i2");
+        // These two stand in for this account's pods (their names carry the state prefix), so they bill this
+        // balance.
+        world.seed_foreign_pod("pod-ephemeral", "poot-orch-test-i1", true);
+        world.seed_foreign_pod("pod-volume", "poot-orch-test-i2", true);
         {
             let mut st = world.state();
             st.pods[0].has_network_volume = false;

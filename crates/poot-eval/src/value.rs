@@ -72,10 +72,10 @@ impl Value {
         match self {
             Value::Host(tensor) => Ok(tensor),
             Value::Packed(_) => Err(EvalError::NotHost {
-                what: "packed component",
+                carrier: "packed component",
             }),
             Value::PackedStack(_) => Err(EvalError::NotHost {
-                what: "packed stack component",
+                carrier: "packed stack component",
             }),
         }
     }

@@ -233,6 +233,14 @@ impl Refused {
             reason: reason.to_string(),
         }
     }
+
+    /// A refusal whose cause chain is named once, in the message.
+    pub(crate) fn invalid_cause(error: &(dyn std::error::Error + 'static)) -> Self {
+        Self {
+            kind: RefusalKind::InvalidRequest,
+            reason: poot_runtime_common::error_chain(error),
+        }
+    }
 }
 
 /// Why a model route produced no response body. Every variant's HTTP status and OpenAI error `type` come
@@ -250,7 +258,7 @@ pub(crate) enum ApiError {
     /// The text services failed on text the server produced.
     #[error(transparent)]
     Text(#[from] TextError),
-    #[error("serializing the response: {0}")]
+    #[error("serializing the response")]
     Serialize(#[from] serde_json::Error),
     #[error("the OS random source failed")]
     RandomSource,
@@ -424,7 +432,7 @@ pub(crate) fn apply_guided(
         response_format,
     } = constraints;
     // A constraint the text services cannot build is the client's: it is built from the request alone.
-    let refuse = |error: TextError| Refused::invalid(error);
+    let refuse = |error: TextError| Refused::invalid_cause(&error);
     // OpenAI `tool_choice` forcing (highest precedence): when the client requires a specific tool (or
     // any tool), the model's tool-call codec constrains the output to exactly one schema-conforming call
     // in its own markup. A model whose codec cannot be forced falls through to the model + template.

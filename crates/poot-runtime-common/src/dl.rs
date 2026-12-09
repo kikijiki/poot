@@ -24,14 +24,27 @@ impl LoadScope {
     }
 }
 
-/// Why a library could not be loaded: the message the OS loader gave (for example
-/// "libhsa-runtime64.so.1: cannot open shared object file: No such file or directory").
+/// Why a library could not be loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DlError(String);
+pub enum DlError {
+    /// The OS loader refused one library; `loader` is its own text (for example
+    /// "libhsa-runtime64.so.1: cannot open shared object file: No such file or directory").
+    Loader {
+        /// The soname the loader tried.
+        soname: String,
+        /// The loader's own message.
+        loader: String,
+    },
+    /// No library name was given at all.
+    NoName,
+}
 
 impl fmt::Display for DlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            DlError::Loader { soname, loader } => write!(f, "cannot load {soname:?}: {loader}"),
+            DlError::NoName => f.write_str("no library name given"),
+        }
     }
 }
 
@@ -61,14 +74,17 @@ impl Library {
             // SAFETY: `dlerror` returns null or a NUL-terminated thread-local string valid until the next
             // `dl*` call on this thread; it is copied out before any.
             let message = unsafe { libc::dlerror() };
-            DlError(if message.is_null() {
-                format!("dlopen({soname:?}) failed")
-            } else {
-                // SAFETY: non-null and NUL-terminated, per `dlerror`.
-                unsafe { CStr::from_ptr(message) }
-                    .to_string_lossy()
-                    .into_owned()
-            })
+            DlError::Loader {
+                soname: soname.to_string_lossy().into_owned(),
+                loader: if message.is_null() {
+                    format!("dlopen({soname:?}) failed")
+                } else {
+                    // SAFETY: non-null and NUL-terminated, per `dlerror`.
+                    unsafe { CStr::from_ptr(message) }
+                        .to_string_lossy()
+                        .into_owned()
+                },
+            }
         })
     }
 
@@ -78,7 +94,7 @@ impl Library {
     ///
     /// As for [`Library::open`], for every name in `sonames`.
     pub unsafe fn open_first(sonames: &[&CStr], scope: LoadScope) -> Result<Self, DlError> {
-        let mut last = DlError("no library name given".to_string());
+        let mut last = DlError::NoName;
         for soname in sonames {
             // SAFETY: the caller vouches for every name in `sonames`.
             match unsafe { Self::open(soname, scope) } {

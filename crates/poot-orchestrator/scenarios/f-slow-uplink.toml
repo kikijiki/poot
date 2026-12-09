@@ -1,0 +1,55 @@
+# Scenario f (design 9.5): a hopelessly slow uplink fails the boot probe before an 80 GB download starts.
+# The pod is deleted as Unhealthy (recorded uncharged for the waiting job) and replaced by a healthy one
+# (SC-017; the stage-2 canary caught exactly this on real RunPod hardware).
+id = "f-slow-uplink"
+description = "Uplink under min_uplink fails the boot probe: Unhealthy recorded, pod replaced, job completes"
+seed = 112
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 4.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+max_pod_age_min = 60
+provision_timeout_s = 900
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+# Pod 1: 0.5 MB/s uplink, below the class's 1.0 MB/s floor.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 0.5
+sweep_duration_secs = 60
+
+# Pod 2: healthy replacement.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+sweep_duration_secs = 60
+
+[[jobs]]
+id = "job-f"
+kind = "bench"
+model = "qwen3-0.6b"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+container_disk_gb = 40
+repeats = 2
+job_budget_secs = 1800
+
+[expect]
+outcome = "completed"
+pods_created_min = 2
+pods_created_max = 2
+max_tick_virtual_secs = 60
+job_states = { "job-f" = "done" }
+causes = [{ job = "job-f", cause = "Unhealthy", charged = false }]

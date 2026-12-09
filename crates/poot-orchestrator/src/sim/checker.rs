@@ -217,10 +217,22 @@ pub(crate) fn check_tick_invariants(
     }
 
     // Invariant 6: commit-before-act: every running detached sweep on a live owned pod must be backed by a
-    // committed active lease, and a pod must never run two concurrent active sweeps.
+    // committed active lease, and a pod must never run two concurrent active sweeps. A pod already
+    // `TERMINATING` (its lease deliberately revoked, its DELETE in flight or refused, no new lease able
+    // to reach it) keeps the sessions it was left with until the delete lands: that is not an unleased
+    // sweep of the kind SC-011 catches.
     if snap.require_lease_for_running_sweeps {
+        let live_pool = db.live_pool_pods().unwrap_or_default();
+        let terminating: HashSet<&str> = live_pool
+            .iter()
+            .filter(|p| p.state == crate::db::PoolPodState::Terminating)
+            .map(|p| p.id.as_str())
+            .collect();
         for pod in &st.pods {
             if !snap.owner.owns(&pod.name) || pod.status == SimPodStatus::Terminated {
+                continue;
+            }
+            if terminating.contains(pod.id.as_str()) {
                 continue;
             }
             let running_sessions: Vec<&String> = pod
@@ -296,7 +308,11 @@ pub(crate) fn check_tick_invariants(
             .map_or(crate::scheduler::DEFAULT_IDLE_TTL_SECS, |c| c.idle_ttl_secs);
         let boot_dl_secs = classes
             .get(&ppod.class_id)
-            .map_or(1200, |c| c.boot_deadline_secs);
+            .map_or(1200, |c| c.boot_deadline_secs)
+            .clamp(
+                crate::scheduler::decide::MIN_BOOT_DEADLINE_SECS,
+                crate::scheduler::decide::MAX_BOOT_DEADLINE_SECS,
+            );
         match ppod.state {
             crate::db::PoolPodState::Booting => {
                 let cap = (ppod.created_at + boot_dl_secs + 5 * 60).min(ppod.max_age_at);
@@ -470,7 +486,7 @@ mod tests {
     use super::*;
     use crate::runpod::{CloudType, CreateSpec, SpendGuard, SpendLimits, SpendPolicy};
     use crate::sim::mock_v2::SimEnv;
-    use crate::workflow::{PodApi, PodCreate};
+    use crate::workflow::PodCreate;
 
     fn empty_snap<'a>(
         owner: &'a PodOwnerPrefix,
@@ -536,7 +552,7 @@ mod tests {
                 min_cuda_version: None,
             })
             .unwrap();
-        guard.delete_pod(&pod.id).unwrap();
+        env.client().unwrap().delete_pod(&pod.id).unwrap();
         db.pod_confirmed_deleted(&pod.id, clock.now().as_secs())
             .unwrap();
         assert!(
@@ -590,7 +606,7 @@ mod tests {
             .unwrap();
         // Trigger ghost transition via get_pod -> 404.
         assert!(env2.client().unwrap().get_pod(&ghost.id).is_err());
-        guard2.delete_pod(&ghost.id).unwrap();
+        env2.client().unwrap().delete_pod(&ghost.id).unwrap();
         db2.pod_confirmed_deleted(&ghost.id, clock2.now().as_secs())
             .unwrap();
         assert!(

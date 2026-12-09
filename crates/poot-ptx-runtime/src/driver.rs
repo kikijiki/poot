@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use cudarc::driver::{DriverError, result, sys};
 
 /// The driver calls behind every PTX handle's cleanup and graph replay, and behind what the count of a stream's
-/// queued commands depends on ([`crate::QUEUED_COMMAND_BOUND`]: a capture and its graph's node count, memsets,
+/// places it counts ([`crate::QUEUED_PLACE_BOUND`]: a capture and the kinds of its graph's nodes, memsets,
 /// uploads, event records and waits), behind a trait so tests can record them with no GPU. Crate contract: each
 /// handle argument is a live handle the calling [`PtxOwner`] or one of its children created and has not yet
 /// destroyed, each destroy runs at most once per handle, and handle-taking calls run with the owning context
@@ -36,8 +36,11 @@ pub(crate) trait CudaDriver: Send + Sync {
         graph: sys::CUgraph,
         exec: &mut sys::CUgraphExec,
     ) -> Result<(), DriverError>;
-    /// The number of nodes `graph` holds.
-    fn graph_node_count(&self, graph: sys::CUgraph) -> Result<usize, DriverError>;
+    /// The kind of each node `graph` holds.
+    fn graph_node_types(
+        &self,
+        graph: sys::CUgraph,
+    ) -> Result<Vec<sys::CUgraphNodeType>, DriverError>;
     /// `bytes` of uninitialized device memory.
     fn malloc(&self, bytes: usize) -> Result<sys::CUdeviceptr, DriverError>;
     /// Zero `bytes` at `ptr`, ordered on `stream`.
@@ -179,11 +182,33 @@ impl CudaDriver for DriverCleanup {
         unsafe { sys::cuGraphInstantiateWithFlags(exec, graph, 0) }.result()
     }
 
-    fn graph_node_count(&self, graph: sys::CUgraph) -> Result<usize, DriverError> {
-        let mut nodes = 0usize;
+    fn graph_node_types(
+        &self,
+        graph: sys::CUgraph,
+    ) -> Result<Vec<sys::CUgraphNodeType>, DriverError> {
+        let mut count = 0usize;
         // SAFETY: `graph` is a live graph (trait contract); a null node array asks for the count alone.
-        unsafe { sys::cuGraphGetNodes(graph, std::ptr::null_mut(), &mut nodes) }.result()?;
-        Ok(nodes)
+        unsafe { sys::cuGraphGetNodes(graph, std::ptr::null_mut(), &mut count) }.result()?;
+        // A graph of no nodes (a probe entry whose capture recorded no dispatch) ends here: handing the driver the
+        // empty array's dangling pointer is CUDA_ERROR_INVALID_VALUE (measured on driver 595.112.07, where it broke
+        // every row that reads a state back through a probe step).
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut nodes = vec![std::ptr::null_mut(); count];
+        // SAFETY: `nodes` has room for the `count` nodes the driver reported, and the graph is not changed between
+        // the two calls (it is not yet instantiated into a replayable graph that anything else holds).
+        unsafe { sys::cuGraphGetNodes(graph, nodes.as_mut_ptr(), &mut count) }.result()?;
+        nodes.truncate(count);
+        nodes
+            .into_iter()
+            .map(|node| {
+                let mut kind = sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
+                // SAFETY: `node` is a node the driver just listed for the live graph.
+                unsafe { sys::cuGraphNodeGetType(node, &mut kind) }.result()?;
+                Ok(kind)
+            })
+            .collect()
     }
 
     fn malloc(&self, bytes: usize) -> Result<sys::CUdeviceptr, DriverError> {

@@ -22,6 +22,7 @@ poot-kernel-ir = { workspace = true, features = ["serde"] }
 poot-codegen.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+poot-runtime-common.workspace = true
 
 # poot-wgpu-runtime dispatches pootc's emitted .spv in the import-and-run tests. The macro test builds
 # poot-kernel-attr itself (see tests/macro_kernel.rs), so it is not a dependency here.

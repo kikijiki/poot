@@ -19,10 +19,10 @@ pub const COMPUTE_DTYPE: &str = "f32";
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {
     /// A dense tensor's bytes could not be read for the digest.
-    #[error("read a weight to digest the checkpoint: {0}")]
+    #[error("read a weight to digest the checkpoint")]
     Read(#[from] ReadError),
     /// A packed tensor's bytes could not be read, or failed their check, for the digest.
-    #[error("read a packed weight to digest the checkpoint: {0}")]
+    #[error("read a packed weight to digest the checkpoint")]
     Packed(#[from] PayloadReadError),
     /// The store holds no weight, so it holds no dtype.
     #[error("the store holds no weight")]

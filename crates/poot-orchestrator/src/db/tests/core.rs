@@ -1,36 +1,6 @@
 use super::*;
 
-/// Faults the spend guard's tests put into a database.
 impl Db {
-    /// Make every ledger insert fail, as a full disk or a lock held past the busy timeout would.
-    pub(crate) fn refuse_ledger_inserts(&self) {
-        self.conn
-            .execute_batch(
-                "CREATE TRIGGER refuse_ledger BEFORE INSERT ON ledger
-                 BEGIN SELECT RAISE(ABORT, 'ledger refused'); END",
-            )
-            .unwrap();
-    }
-
-    /// Make every read of the runs fail, or (`broken` false) work again.
-    pub(crate) fn break_run_reads(&self, broken: bool) {
-        let (from, to) = if broken {
-            ("runs", "runs_away")
-        } else {
-            ("runs_away", "runs")
-        };
-        self.conn
-            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
-            .unwrap();
-    }
-
-    /// Make every read of the create intents fail.
-    pub(crate) fn break_intent_reads(&self) {
-        self.conn
-            .execute_batch("ALTER TABLE create_intents RENAME TO create_intents_away")
-            .unwrap();
-    }
-
     /// Make every read of the spend ledger fail, or (`broken` false) work again.
     pub(crate) fn break_ledger_reads(&self, broken: bool) {
         let (from, to) = if broken {
@@ -43,39 +13,30 @@ impl Db {
             .unwrap();
     }
 
+    /// Test scaffolding: set a pod record's status directly (the pool writes statuses through its own
+    /// transitions; fixtures need an arbitrary starting one).
+    pub(crate) fn set_pod_status(&self, id: &str, status: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pods SET status = ?2 WHERE id = ?1",
+            params![id, status],
+        )?;
+        Ok(())
+    }
+
+    /// Test scaffolding: backdate a pod record's timestamps, as a pod created long ago would be.
+    pub(crate) fn set_pod_times(&self, id: &str, created_at: &str, updated_at: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pods SET created_at = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, created_at, updated_at],
+        )?;
+        Ok(())
+    }
+
     /// Stamp another schema version on the file, as a `state reset` under a running process would.
     pub(crate) fn stamp_schema(&self, version: i64) {
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {version}"))
             .unwrap();
-    }
-
-    /// Overwrite `budget_usd` on an existing `budgets` row so tests can verify `check_budget` reads SQLite.
-    pub(crate) fn overwrite_budget_usd(&self, id: i64, budget_usd: f64) {
-        self.conn
-            .execute(
-                "UPDATE budgets SET budget_usd = ?2 WHERE id = ?1",
-                params![id, budget_usd],
-            )
-            .unwrap();
-    }
-
-    /// Every `budgets` row of `plan_id`, oldest first.
-    pub(crate) fn budgets_of_plan(&self, plan_id: &str) -> Result<Vec<super::spend::BudgetRow>> {
-        let mut statement = self.conn.prepare(
-            "SELECT id, plan_id, budget_usd, max_burn, created_at FROM budgets
-             WHERE plan_id = ?1 ORDER BY id",
-        )?;
-        let rows = statement.query_map(params![plan_id], |row| {
-            Ok(super::spend::BudgetRow {
-                id: row.get(0)?,
-                plan_id: row.get(1)?,
-                budget_usd: row.get(2)?,
-                max_burn: row.get(3)?,
-                created_at: row.get(4)?,
-            })
-        })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 }
 
@@ -165,14 +126,22 @@ fn the_version_gate_refuses_every_other_schema_without_writing_to_it() {
     let made = shape(&fresh);
     assert_eq!(made.0, SCHEMA_VERSION);
     for table in [
+        "backoff",
         "budgets",
         "create_intents",
         "denied_candidates",
+        "gpu_classes",
         "halts",
+        "job_attempts",
+        "jobs",
+        "leases",
         "ledger",
+        "operations",
         "plan_limits",
+        "pod_events",
         "pod_holders",
-        "runs",
+        "pods",
+        "scheduler",
         "state_meta",
     ] {
         assert!(made.1.iter().any(|t| t == table), "{table}: {made:?}");

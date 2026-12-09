@@ -55,23 +55,6 @@ pub(crate) struct AbsentIntent {
     pub(crate) rate: f64,
 }
 
-/// Where an intent stands.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum IntentOutcome {
-    Open,
-    Created {
-        pod_id: String,
-        price_per_hr: f64,
-    },
-    /// The create rented `pod_id` and the ledger already has it as gone: deleted by a halt or its age, or no
-    /// longer listed.
-    Deleted {
-        pod_id: String,
-    },
-    Refused,
-    Absent,
-}
-
 impl Db {
     /// Commit an open intent and return its id. Called by the spend guard inside its check transaction.
     pub(crate) fn insert_intent(&self, new: &NewIntent<'_>, at: i64) -> Result<i64> {
@@ -124,29 +107,6 @@ impl Db {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    pub(crate) fn intent_outcome(&self, intent: i64) -> Result<IntentOutcome> {
-        let (state, pod_id, price, deleted_at): (String, Option<String>, Option<f64>, Option<i64>) =
-            self.conn.query_row(
-                "SELECT i.state, l.pod_id, l.price_per_hr, l.deleted_at FROM create_intents i
-             LEFT JOIN ledger l ON l.intent = i.id WHERE i.id = ?1",
-                params![intent],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?;
-        match (state.as_str(), pod_id, price) {
-            ("open", ..) => Ok(IntentOutcome::Open),
-            ("created", Some(pod_id), Some(price_per_hr)) => Ok(match deleted_at {
-                None => IntentOutcome::Created {
-                    pod_id,
-                    price_per_hr,
-                },
-                Some(_) => IntentOutcome::Deleted { pod_id },
-            }),
-            ("refused", ..) => Ok(IntentOutcome::Refused),
-            ("absent", ..) => Ok(IntentOutcome::Absent),
-            (state, ..) => anyhow::bail!("create intent {intent} is {state} with no ledger row"),
-        }
-    }
-
     /// Runpod definitely refused the create: nothing was rented.
     pub(crate) fn intent_refused(&self, intent: i64, at: i64) -> Result<()> {
         self.conn.execute(
@@ -158,10 +118,9 @@ impl Db {
 
     /// The create rented `pod_id` (its answer said so, or a list showed its name). One transaction closes the
     /// intent, puts the pod and its explicit limit in the ledger, records the creator's holder span from
-    /// `sent_at`, and either attaches the pod to `plan_id` (when `intent` was `open` and `plan_id` is still
-    /// unfinished without a pod and its owner is not provably dead) or marks `pods.status = 'reaping'` so
-    /// `tick`, `reconcile`, `reap`, and `halt --now` delete the un-TTL'd pod instead of leaving it attached to
-    /// a dead or finished run.
+    /// `sent_at`, and either adopts the pod into the pool as `booting` (when `intent` was `open`) or, when the
+    /// intent had already closed `absent`, marks `pods.status = 'reaping'` so `reconcile`, `reap` and `halt --now`
+    /// delete the pod nothing records.
     pub(crate) fn intent_created(
         &self,
         intent: i64,
@@ -205,94 +164,72 @@ impl Db {
                 "INSERT INTO pod_holders (pod_id, run_id, held_from) VALUES (?1, ?2, ?3)",
                 params![pod_id, &plan_id, sent_at],
             )?;
-            match (
-                prev_state.as_str(),
-                self.run_can_take_created_pod(&plan_id, pod_id)?,
-            ) {
-                ("open", Some(true)) => {
-                    self.conn.execute(
-                        "INSERT OR IGNORE INTO pods (id, gpu_type, cloud, cost_per_hr, image, status, created_at, updated_at)
-                         SELECT ?2, i.gpu, i.cloud, ?3, r.image, 'provisioning', ?4, ?5
-                         FROM create_intents i JOIN runs r ON r.id = i.plan_id WHERE i.id = ?1",
-                        params![
-                            intent,
-                            pod_id,
-                            price_per_hr,
-                            iso_from_secs(sent_at),
-                            now_iso()
-                        ],
-                    )?;
-                    self.attach_pod_to_unfinished_run(&plan_id, pod_id)
-                }
-                ("absent", _) | ("open", Some(false)) => {
-                    self.conn.execute(
-                        "INSERT INTO pods (id, gpu_type, cloud, cost_per_hr, image, status, created_at, updated_at)
-                         SELECT ?2, i.gpu, i.cloud, ?3, COALESCE(r.image, ''), 'reaping', ?4, ?5
-                         FROM create_intents i LEFT JOIN runs r ON r.id = i.plan_id WHERE i.id = ?1
-                         ON CONFLICT(id) DO UPDATE SET status = 'reaping', current_run = NULL, updated_at = excluded.updated_at
-                         WHERE pods.status != 'terminated'",
-                        params![
-                            intent,
-                            pod_id,
-                            price_per_hr,
-                            iso_from_secs(sent_at),
-                            now_iso()
-                        ],
-                    )?;
-                    Ok(())
-                }
-                ("open", None) => {
-                    // Pool create (no `runs` row): if `gpu_classes` knows this intent's class, adopt the pod
-                    // directly into the pool in `booting` state in the same transaction that closes the intent
-                    // (invariant 2: never between open intent and `pods` row).
-                    let class_row: Option<(String, String, i64, i64)> = self
-                        .conn
-                        .query_row(
-                            "SELECT i.class, c.image, c.boot_deadline_secs, c.max_age_secs
-                             FROM create_intents i
-                             JOIN gpu_classes c ON c.id = i.class
-                             WHERE i.id = ?1",
-                            params![intent],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                        )
-                        .optional()?;
-                    if let Some((class_id, image, boot_deadline_secs, max_age_secs)) = class_row {
-                        let clamped_max_age =
-                            max_age_secs.min(crate::scheduler::decide::DEFAULT_MAX_AGE_SECS);
-                        let clamped_boot = boot_deadline_secs.clamp(
-                            crate::scheduler::decide::MIN_BOOT_DEADLINE_SECS,
-                            crate::scheduler::decide::MAX_BOOT_DEADLINE_SECS,
-                        );
-                        let max_age_at = sent_at + clamped_max_age;
-                        let boot_deadline_at = (sent_at + clamped_boot).min(max_age_at);
-                        let deadline_at = expires_at.min(max_age_at);
-                        self.conn.execute(
-                            "INSERT OR IGNORE INTO pods (
-                                id, gpu_type, cloud, cost_per_hr, image, status, created_at, updated_at,
-                                managed_by, intent_id, class_id, pool_state, deadline_at, max_age_at, boot_deadline_at
-                             )
-                             SELECT ?2, i.gpu, i.cloud, ?3, ?4, 'provisioning', ?5, ?6,
-                                    'pool', ?1, ?7, 'booting', ?8, ?9, ?10
-                             FROM create_intents i WHERE i.id = ?1",
-                            params![
-                                intent,
-                                pod_id,
-                                price_per_hr,
-                                image,
-                                iso_from_secs(sent_at),
-                                iso_from_secs(at),
-                                &class_id,
-                                deadline_at,
-                                max_age_at,
-                                boot_deadline_at,
-                            ],
-                        )?;
-                        self.ensure_pod_shape_recorded(pod_id, &class_id, at)?;
-                    }
-                    Ok(())
-                }
-                _ => unreachable!("filtered to open or absent above"),
+            if prev_state == "absent" {
+                // The pod appeared after its intent closed `absent`: nothing records it, so it is deleted.
+                self.conn.execute(
+                    "INSERT INTO pods (id, gpu_type, cloud, cost_per_hr, image, status, created_at, updated_at)
+                     SELECT ?2, i.gpu, i.cloud, ?3, '', 'reaping', ?4, ?5
+                     FROM create_intents i WHERE i.id = ?1
+                     ON CONFLICT(id) DO UPDATE SET status = 'reaping', current_run = NULL, updated_at = excluded.updated_at
+                     WHERE pods.status != 'terminated'",
+                    params![
+                        intent,
+                        pod_id,
+                        price_per_hr,
+                        iso_from_secs(sent_at),
+                        now_iso()
+                    ],
+                )?;
+                return Ok(());
             }
+            // A pool create: if `gpu_classes` knows this intent's class, adopt the pod
+            // directly into the pool in `booting` state in the same transaction that closes the intent
+            // (invariant 2: never between open intent and `pods` row).
+            let class_row: Option<(String, String, i64, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT i.class, c.image, c.boot_deadline_secs, c.max_age_secs
+                     FROM create_intents i
+                     JOIN gpu_classes c ON c.id = i.class
+                     WHERE i.id = ?1",
+                    params![intent],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            if let Some((class_id, image, boot_deadline_secs, max_age_secs)) = class_row {
+                let clamped_max_age =
+                    max_age_secs.min(crate::scheduler::decide::DEFAULT_MAX_AGE_SECS);
+                let clamped_boot = boot_deadline_secs.clamp(
+                    crate::scheduler::decide::MIN_BOOT_DEADLINE_SECS,
+                    crate::scheduler::decide::MAX_BOOT_DEADLINE_SECS,
+                );
+                let max_age_at = sent_at + clamped_max_age;
+                let boot_deadline_at = (sent_at + clamped_boot).min(max_age_at);
+                let deadline_at = expires_at.min(max_age_at);
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO pods (
+                        id, gpu_type, cloud, cost_per_hr, image, status, created_at, updated_at,
+                        managed_by, intent_id, class_id, pool_state, deadline_at, max_age_at, boot_deadline_at
+                     )
+                     SELECT ?2, i.gpu, i.cloud, ?3, ?4, 'provisioning', ?5, ?6,
+                            'pool', ?1, ?7, 'booting', ?8, ?9, ?10
+                     FROM create_intents i WHERE i.id = ?1",
+                    params![
+                        intent,
+                        pod_id,
+                        price_per_hr,
+                        image,
+                        iso_from_secs(sent_at),
+                        iso_from_secs(at),
+                        &class_id,
+                        deadline_at,
+                        max_age_at,
+                        boot_deadline_at,
+                    ],
+                )?;
+                self.ensure_pod_shape_recorded(pod_id, &class_id, at)?;
+            }
+            Ok(())
         })
     }
 

@@ -51,6 +51,11 @@ fn a_driver_capacity_refusal_is_answered_from_its_typed_cause() {
 /// otherwise silently lack it. The request beside it completes and the engine serves on. Mutation: take an
 /// empty piece for a failed one (`unwrap_or_default` on `piece` and `decode` in `commit_tokens` and
 /// `flush_text`); the request completes and the row goes red.
+///
+/// The rendered error (what the response body and the log print) keeps the cause once: `GenerationError`
+/// forwards `source()` to the accounted failure, so `error_chain` reaches the detokenizer. Mutation: make
+/// `EngineFailed` a plain `{0}` field with no `#[source]`; the rendered text loses `token 5` and this row
+/// goes red.
 #[test]
 fn a_token_that_cannot_be_detokenized_fails_its_request_alone() {
     for streamed in [false, true] {
@@ -73,7 +78,17 @@ fn a_token_that_cannot_be_detokenized_fails_its_request_alone() {
                         poot_llm::driver::error::FailureClass::Step,
                         "{failure}"
                     );
-                    assert!(failure.to_string().contains("token 5"), "{failure}");
+                    // Render what the response and the log print, not the inner failure.
+                    let error = GenerationError::EngineFailed(failure);
+                    let rendered = poot_runtime_common::error_chain(&error);
+                    assert!(rendered.contains("token 5"), "{rendered}");
+                    assert_eq!(
+                        rendered.matches("token 5").count(),
+                        1,
+                        "the cause is printed once: {rendered}"
+                    );
+                    let body = crate::http::error_body(500, &rendered, "server_error");
+                    assert!(body.contains("token 5"), "{body}");
                     true
                 }
                 GenEvent::Done(completion) => {

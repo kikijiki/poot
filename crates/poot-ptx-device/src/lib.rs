@@ -20,10 +20,10 @@ pub use register_oracle::PtxKernelRegisters;
 #[derive(Debug, thiserror::Error)]
 pub enum PtxGpuError {
     /// The PTX runtime (CUDA driver, buffer or capture layer) failed.
-    #[error("ptx runtime: {0}")]
+    #[error("ptx runtime")]
     Ptx(#[source] Box<poot_ptx_runtime::PtxError>),
     /// Generating or compiling a kernel for the `Nvptx` target failed.
-    #[error("codegen: {0}")]
+    #[error("codegen")]
     Codegen(#[source] Box<poot_codegen::CodegenError>),
 }
 

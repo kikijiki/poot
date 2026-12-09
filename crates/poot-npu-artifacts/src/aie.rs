@@ -70,7 +70,52 @@ pub enum AieArtifactError {
         elements: u64,
     },
     /// The serialized artifact is truncated or malformed.
-    Malformed(&'static str),
+    Malformed(Malformed),
+}
+
+/// Which part of a serialized artifact is malformed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Malformed {
+    /// The bundle does not start with its magic.
+    BundleMagic,
+    /// The entry name is not UTF-8.
+    EntryNotUtf8,
+    /// The toolchain is not UTF-8.
+    ToolchainNotUtf8,
+    /// The bundle was built for a different target.
+    OtherTarget,
+    /// The binding count does not fit in a `usize`.
+    BindingCount,
+    /// A binding header is truncated.
+    BindingHeader,
+    /// A binding names an element kind the bundle does not know.
+    BindingElementKind,
+    /// A binding names an access the bundle does not know.
+    BindingAccess,
+    /// Bytes remain after the last field.
+    TrailingBytes,
+    /// A field is truncated.
+    Truncated,
+    /// A field length does not fit in a `usize`.
+    LengthOverflow,
+}
+
+impl std::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Malformed::BundleMagic => "the bundle does not start with its magic",
+            Malformed::EntryNotUtf8 => "the entry name is not UTF-8",
+            Malformed::ToolchainNotUtf8 => "the toolchain is not UTF-8",
+            Malformed::OtherTarget => "it was built for a different target",
+            Malformed::BindingCount => "the binding count does not fit",
+            Malformed::BindingHeader => "a binding header is truncated",
+            Malformed::BindingElementKind => "a binding names an unknown element kind",
+            Malformed::BindingAccess => "a binding names an unknown access",
+            Malformed::TrailingBytes => "bytes remain after the last field",
+            Malformed::Truncated => "a field is truncated",
+            Malformed::LengthOverflow => "a field length does not fit",
+        })
+    }
 }
 
 impl std::fmt::Display for AieArtifactError {
@@ -124,10 +169,10 @@ impl std::fmt::Display for AieArtifactError {
                 f,
                 "binding {index}: the compiler-proved access of {accessed} elements exceeds the {elements} declared"
             ),
-            AieArtifactError::Malformed(what) => {
+            AieArtifactError::Malformed(reason) => {
                 write!(
                     f,
-                    "the serialized artifact is truncated or malformed: {what}"
+                    "the serialized artifact is truncated or malformed: {reason}"
                 )
             }
         }

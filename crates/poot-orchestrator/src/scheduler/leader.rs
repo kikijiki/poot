@@ -13,7 +13,7 @@
 
 use anyhow::Result;
 
-use crate::db::runs::OwnerLiveness;
+use crate::db::OwnerLiveness;
 use crate::db::{Db, ExecOwner, HaltKind, SchedulerLeader};
 
 /// How old a recorded leader heartbeat must be before an [`OwnerLiveness::Unknown`] holder triggers

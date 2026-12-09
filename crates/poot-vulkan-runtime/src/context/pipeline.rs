@@ -27,7 +27,7 @@ impl VulkanContext {
         let elements: Vec<ElementKind> = args.iter().map(|a| a.buffer.element()).collect();
         poot_codegen::check_element_schema(schema, &elements)?;
         if args.iter().any(|a| !a.buffer.belongs_to(&self.owner)) {
-            return Err(VulkanError::ForeignObject("buffer"));
+            return Err(VulkanError::ForeignObject { object: "buffer" });
         }
         let alignment = self.device_caps.storage_offset_align.get();
         for (arg, bound) in args.iter().enumerate() {

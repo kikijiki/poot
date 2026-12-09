@@ -19,13 +19,13 @@ pub(crate) fn clipped(text: &str, limit: usize) -> String {
 #[derive(Debug, thiserror::Error)]
 pub enum TextError {
     /// A guided-decoding schema or a chat-template value did not parse as JSON.
-    #[error("{0}")]
+    #[error(transparent)]
     Json(#[from] serde_json::Error),
     /// A chat template given in place of the checkpoint's own is unusable.
     #[error(transparent)]
     ChatTemplate(#[from] ChatTemplateError),
     /// A `guided_grammar` source is refused.
-    #[error("guided_grammar: {0}")]
+    #[error("guided_grammar")]
     Grammar(#[from] crate::grammar::GrammarError),
     /// A `guided_json` or tool-call schema is refused.
     #[error(transparent)]
@@ -34,7 +34,7 @@ pub enum TextError {
     #[error("tool_call: no tools to force")]
     NoToolToForce,
     /// The `tokenizers` library failed.
-    #[error("{op}: {source}")]
+    #[error("{op}")]
     Tokenizer {
         /// What it was doing.
         op: TokenizerOp,
@@ -60,7 +60,7 @@ pub enum TextError {
     },
     /// The anchored DFA of a guided regex could not be built: the pattern does not parse, or its
     /// automaton passes the size limits.
-    #[error("compile guided regex {pattern:?}: {source}")]
+    #[error("compile guided regex {pattern:?}")]
     GuidedRegex {
         /// The caller's pattern.
         pattern: String,
@@ -69,13 +69,13 @@ pub enum TextError {
         source: Box<regex_automata::dfa::dense::BuildError>,
     },
     /// A built guided DFA has no start state for an anchored search.
-    #[error("guided regex start state: {0}")]
+    #[error("guided regex start state")]
     GuidedRegexStart(#[source] regex_automata::MatchError),
     /// The checkpoint's `tokenizer_config.json` does not parse.
-    #[error("tokenizer_config.json: {0}")]
+    #[error("tokenizer_config.json")]
     TokenizerConfig(#[source] serde_json::Error),
     /// The checkpoint's `chat_template.jinja` is not UTF-8.
-    #[error("chat_template.jinja: {0}")]
+    #[error("chat_template.jinja")]
     ChatTemplateFile(#[source] std::string::FromUtf8Error),
     /// A chat was asked of a template renderer, and the model ships no chat template.
     #[error("the model ships no chat template")]
@@ -226,7 +226,7 @@ pub enum ChatTemplateError {
         name: String,
     },
     /// The template file could not be read.
-    #[error("chat template file {path}: {source}")]
+    #[error("chat template file {path}")]
     Unreadable {
         /// The template file that could not be read.
         path: std::path::PathBuf,
@@ -235,11 +235,11 @@ pub enum ChatTemplateError {
         source: std::io::Error,
     },
     /// The template does not compile.
-    #[error("the chat template does not compile: {0}")]
+    #[error("the chat template does not compile")]
     Invalid(#[source] minijinja::Error),
     /// The template compiled but failed to render a conversation. An override never falls back to the
     /// family's hardcoded format.
-    #[error("the chat template failed to render the conversation: {0}")]
+    #[error("the chat template failed to render the conversation")]
     Render(#[source] ChatRenderError),
 }
 

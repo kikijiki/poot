@@ -444,11 +444,15 @@ fn a_fragment_load_the_unit_cannot_make_is_refused_by_the_verifier() {
 fn a_fragment_op_needs_the_whole_collective_naming_one_tile() {
     assert_eq!(
         fragment_fault(&tiles_per_run_of_lanes(32, 1), 32),
-        Fault::DivergentCollective("the lanes name different tiles")
+        Fault::DivergentCollective {
+            invariant: "the lanes name different tiles"
+        }
     );
     assert_eq!(
         fragment_fault(&tiles_per_run_of_lanes(16, 16), 1),
-        Fault::DivergentCollective("the workgroup does not hold the whole collective")
+        Fault::DivergentCollective {
+            invariant: "the workgroup does not hold the whole collective"
+        }
     );
 }
 
@@ -475,7 +479,9 @@ fn the_layout_exposing_fragment_statements_are_refused_by_name() {
         matches!(
             err,
             InterpError::Fault {
-                fault: Fault::Unsupported("WmmaElemRead"),
+                fault: Fault::Unsupported {
+                    statement: "WmmaElemRead"
+                },
                 ..
             }
         ),

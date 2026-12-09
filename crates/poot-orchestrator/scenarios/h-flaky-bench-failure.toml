@@ -1,0 +1,60 @@
+# Scenario h (design 9.5): a flaky bench failure.
+# The first sweep session dies, the repeat is retried on the SAME pod (BenchFlaky, charged once) and the
+# job then completes; nothing is replaced (SC-017).
+id = "h-flaky-bench-failure"
+description = "One flaky repeat: charged once, retried on the same pod, job completes on that pod"
+seed = 114
+balance_usd = 20.0
+billing_mode = "PREPAID"
+budget_usd = 4.0
+max_burn_usd_per_hour = 2.0
+spend_rate_limit = 80.0
+# The pod then idles under a 10-minute TTL: the container disk it bills for that whole life (500 GB x
+# 0.00014 USD/GB/h x ~0.3 h ~= 0.021 USD) clears SC-018's one-cent-per-pod match tolerance, so skipping the
+# ledger's disk term (design 5.5) turns this scenario red - without a multi-hour idle tail, which would push
+# the scenario over SC-012's 2 s per-scenario wall on the slower lane machine (R2-F4; the accrual math itself
+# is unit-tested in db/tests/spend.rs).
+max_pod_age_min = 60
+provision_timeout_s = 900
+idle_ttl_secs = 600
+
+[[gpu_catalog]]
+id = "NVIDIA GeForce RTX 3090"
+name = "RTX 3090"
+secure = true
+community = true
+secure_price = 0.46
+community_price = 0.22
+cuda_version = "12.8"
+
+# One pod: only its first sweep session fails.
+[[pod_profiles]]
+running_after_secs = 15
+ssh_publish_after_secs = 30
+uplink_mbps = 3.0
+sweep_duration_secs = 60
+sweep_exit_code = 1
+sweep_failures = 1
+fail_after_repeats = 0
+sweep_log = "worker crashed mid-repeat: connection reset by peer"
+
+[[jobs]]
+id = "job-h"
+kind = "bench"
+model = "qwen3-0.6b"
+gpu_types = "NVIDIA GeForce RTX 3090"
+cloud = "community"
+max_price_per_hour = 0.40
+# A 500 GB container disk (the API's maximum): its billing is what SC-018's match turns on (see above).
+container_disk_gb = 500
+repeats = 2
+# The sweep needs minutes; the pod's life then ends at its idle TTL, which is where the disk accrues.
+job_budget_secs = 1800
+
+[expect]
+outcome = "completed"
+pods_created_min = 1
+pods_created_max = 1
+max_tick_virtual_secs = 60
+job_states = { "job-h" = "done" }
+causes = [{ job = "job-h", cause = "BenchFlaky", charged = true }]
