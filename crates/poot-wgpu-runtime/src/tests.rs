@@ -49,7 +49,11 @@ fn flush_uploads_completes_pending_bytes_without_a_later_submit_gpu() {
         rx.recv_timeout(Duration::from_secs(10))
             .expect("mapping callback deadline")
             .expect("mapping succeeded");
-        let bytes = buffer.slice(..).get_mapped_range().to_vec();
+        let bytes = buffer
+            .slice(..)
+            .get_mapped_range()
+            .expect("the staging buffer is mapped")
+            .to_vec();
         buffer.unmap();
         bytes
     };
@@ -536,6 +540,7 @@ mod profiled_dispatch_tests {
         if ctx.timestamps_available() {
             let timing = ctx
                 .drain_device_timing()
+                .expect("drain_device_timing reports no fault")
                 .expect("timestamps available but drain_device_timing reported nothing");
             assert_eq!(timing.per_dispatch.len(), 1, "one dispatch recorded");
             assert!(timing.sum.as_nanos() > 0, "positive device time");
@@ -1137,13 +1142,18 @@ mod device_timing_tests {
 
         // The detailed context actually collected something (proving the query-set/timestamp path
         // really ran, not just that it was skipped identically to the plain path).
-        let detailed_time = detailed.drain_device_timing();
+        let detailed_time = detailed
+            .drain_device_timing()
+            .expect("drain_device_timing reports no fault");
         assert!(
             detailed_time.is_some(),
             "a detailed context must have collected per-dispatch device time"
         );
         assert!(
-            plain.drain_device_timing().is_none(),
+            plain
+                .drain_device_timing()
+                .expect("drain_device_timing reports no fault")
+                .is_none(),
             "a plain context must never collect device timing"
         );
     }
@@ -1178,6 +1188,7 @@ mod device_timing_tests {
         let (_out2, ..) = run_batch(&ctx, 20.0);
         let second = ctx
             .drain_device_timing()
+            .expect("drain_device_timing reports no fault")
             .expect("step 2 must have collected its own device timing");
         assert_eq!(
             second.per_dispatch.len(),
@@ -1245,6 +1256,7 @@ mod device_timing_tests {
         ctx.poll_wait().unwrap();
         let result = ctx
             .drain_device_timing()
+            .expect("drain_device_timing reports no fault")
             .expect("both submissions' device timing must still be collected");
         assert_eq!(
             result.per_dispatch.len(),

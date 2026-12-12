@@ -978,7 +978,7 @@ pub(crate) fn gguf_tokenizer(g: &GgufVocab) -> Result<Tokenizer> {
         key: "tokenizer.ggml.merges",
     })?;
 
-    let vocab: std::collections::HashMap<String, u32> = tokens
+    let vocab: ahash::AHashMap<String, u32> = tokens
         .iter()
         .enumerate()
         .map(|(i, s)| (s.clone(), i as u32))
@@ -1020,7 +1020,8 @@ pub(crate) fn gguf_tokenizer(g: &GgufVocab) -> Result<Tokenizer> {
     tok.with_pre_tokenizer(Some(pre.pre_tokenizer()?));
     tok.with_decoder(Some(ByteLevel::new(false, true, true)));
     // Register control/user-defined tokens as atomic added-tokens (see `gguf_special_tokens`).
-    tok.add_special_tokens(&gguf_special_tokens(g));
+    tok.add_special_tokens(gguf_special_tokens(g))
+        .map_err(TokenizerOp::AddSpecialTokens.failed())?;
     Ok(tok)
 }
 
@@ -1040,7 +1041,7 @@ fn gguf_tokenizer_spm_decoder(g: &GgufVocab) -> Result<Tokenizer> {
     // U+2581, so decode strips the one leading space it becomes.
     let add_prefix = g.add_space_prefix.unwrap_or(true);
 
-    let vocab: HashMap<String, u32> = g
+    let vocab: ahash::AHashMap<String, u32> = g
         .tokens
         .as_ref()
         .ok_or(TextError::GgufKeyMissing {
@@ -1070,7 +1071,8 @@ fn gguf_tokenizer_spm_decoder(g: &GgufVocab) -> Result<Tokenizer> {
     tok.with_decoder(Some(DecSequence::new(decs)));
     // Control/user-defined tokens stay atomic added tokens (see `gguf_special_tokens`), so a decode of them is
     // their string, not their pieces.
-    tok.add_special_tokens(&gguf_special_tokens(g));
+    tok.add_special_tokens(gguf_special_tokens(g))
+        .map_err(TokenizerOp::AddSpecialTokens.failed())?;
     Ok(tok)
 }
 
@@ -1338,7 +1340,7 @@ mod stream_piece_tests {
         use tokenizers::models::wordlevel::WordLevel;
         use tokenizers::pre_tokenizers::metaspace::{Metaspace, PrependScheme};
 
-        let mut vocab = std::collections::HashMap::new();
+        let mut vocab = ahash::AHashMap::new();
         vocab.insert("<unk>".to_string(), 0u32);
         for (i, token) in tokens.iter().enumerate() {
             vocab.insert(token.to_string(), (i + 1) as u32);
@@ -1590,7 +1592,7 @@ mod double_bos_tests {
     /// `{{ bos_token }}`-leading chat_template like a real Gemma GGUF.
     fn bos_template_codec() -> TextCodec {
         const BOS_ID: u32 = 0;
-        let vocab: std::collections::HashMap<String, u32> = [
+        let vocab: ahash::AHashMap<String, u32> = [
             ("BOS".to_string(), BOS_ID),
             ("user".to_string(), 1u32),
             ("hi".to_string(), 2u32),

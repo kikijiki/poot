@@ -21,7 +21,7 @@
 //! - an include macro imported under another name (`use std::include_str as embed;`);
 //! - what an `include!`d file compiles in, where that file is not a `.rs` file of these trees;
 //! - the target paths of a manifest outside the workspace (`benchmarks/runners/candle`);
-//! - any source outside `crates/` and `benchmarks/`, the generated `.patched/wgpu-hal` among them.
+//! - any source outside `crates/` and `benchmarks/`.
 //!
 //! `CARGO_MANIFEST_DIR` is read at run time, never with `env!`: the compile cache reuses compile-time
 //! values across worktrees.

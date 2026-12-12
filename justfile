@@ -85,7 +85,7 @@ test: test-model-free
 
 # the model-free gate: source layout, argument allows, dead-pub and unused-dependency checks, docs-path references, the inventory and lane self-tests, device-probe
 # self-test, then every model-free test and doctest
-test-model-free: gate-check source-layout argument-allows dead-pub machete docs-paths receipts-guard home-paths-guard variant-coverage mutation-sample-report diagrams-check dashboard-check aie-link-driver npu-build vpu-build crates-stale-names merge-lost-lines-check cargo-freshness wgpu-hal-patch crates-standalone test-ptx-pod-lane test-model-free-inventory test-lane-coverage test-bench-runner test-bench-harness
+test-model-free: gate-check source-layout argument-allows dead-pub machete docs-paths receipts-guard home-paths-guard variant-coverage mutation-sample-report diagrams-check dashboard-check aie-link-driver npu-build vpu-build crates-stale-names merge-lost-lines-check cargo-freshness crates-standalone test-ptx-pod-lane test-model-free-inventory test-lane-coverage test-bench-runner test-bench-harness
     scripts/with-required-backend.sh --self-test
     scripts/test-model-free.sh run
 
@@ -213,12 +213,6 @@ mutation-sample-report:
 cargo-freshness:
     scripts/check-cargo-freshness.sh
 
-# the wgpu-hal the workspace builds is the pinned crates.io crate plus patches/wgpu-hal (POOT-1464): the patched directory
-# is current and cargo resolves wgpu-hal to it
-wgpu-hal-patch:
-    scripts/wgpu-hal-patched.sh
-    scripts/wgpu-hal-patched.sh check
-
 # rustc's dead_code lint skips every item reachable from a library crate root, so an unused `pub` item passes
 # `just check` and `just clippy`. This scan reports it (name based; scripts/dead-pub/dead_pub.py explains the
 # rule). There is no allow-list and no exemption: every dead `pub` item fails.
@@ -285,10 +279,8 @@ merge-lost-lines-check:
     scripts/merge-lost-lines --self-test
 
 # the supply-chain policy of deny.toml over every locked crate: security advisories (the RustSec database is
-# fetched; a fetch that fails fails the recipe), yanked crates, licences, banned crates and registries. Cargo
-# resolves the patched wgpu-hal directory, so it is unpacked first.
+# fetched; a fetch that fails fails the recipe), yanked crates, licences, banned crates and registries.
 deny:
-    scripts/wgpu-hal-patched.sh
     cargo deny --locked --workspace check
 
 # fail on a dependency a manifest declares and its crate never uses

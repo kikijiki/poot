@@ -193,9 +193,6 @@ chmod -R u+w "$work/ex"
 while IFS= read -r f; do patch_elf "$f"; done < <(find "$work/ex/target" -type f \( -perm -u+x -o -name '*.so' \))
 tar -C "$work/ex" -cf - target | zstd -T0 -12 -q -o "$work/archive.tar.zst"
 rm -rf "$work/ex"
-
-# 2b. the patched wgpu-hal the workspace builds against (patches/wgpu-hal/README.md)
-"$(dirname "$0")/wgpu-hal-patched.sh"
 fi
 
 # 3. the bank example
@@ -238,10 +235,8 @@ printf '%s' "$speed_model" > "$work/speed-model"
 printf '%s' "${calibrate:+$calibrate_modes}" > "$work/calibrate-modes"
 printf '%s\n' "${bank_cases[@]+"${bank_cases[@]}"}" | sed '/^$/d' > "$work/bank-cases.txt"
 echo "$passes" > "$work/bank-passes"
-# the source tree plus the untracked patched wgpu-hal (step 2b): the Cargo.toml [patch] path must resolve on the pod
-# too, where `pootc::import_run` runs cargo over the workspace
+# the source tree, which `pootc::import_run` runs cargo over on the pod too
 git archive HEAD --format=tar -o "$work/src.tar"
-[ -n "$need_archive" ] && tar -rf "$work/src.tar" .patched
 gzip -f "$work/src.tar"
 uploads=(--upload "$work/selection.txt:/root/selection.txt"
   --upload "$work/bank-cases.txt:/root/bank-cases.txt" --upload "$work/bank-passes:/root/bank-passes"

@@ -5,7 +5,7 @@
 //! growing past its window, and a recurrent state that does not depend on capacity at all. A planner
 //! that extrapolated from two samples would be wrong on the clamped and the flat variant.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
@@ -190,7 +190,7 @@ fn build_tiny(raw: &RawConfig<'_>) -> Result<ModelParts, ModelError> {
 
 /// The family's tokenizer, a word-level vocabulary over `a`..`k`.
 fn tokenizer() -> Tokenizer {
-    let mut vocab = HashMap::new();
+    let mut vocab = ahash::AHashMap::new();
     vocab.insert("<unk>".to_string(), 0u32);
     for (i, w) in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"]
         .iter()

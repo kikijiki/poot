@@ -10,7 +10,6 @@
 //! `POOT_REQUIRE_ROCM=1` / `POOT_REQUIRE_PTX=1` turn that into a failure). Device rows run serially under
 //! `/tmp/poot-gpu.lock`.
 
-use std::collections::HashMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 use std::sync::Arc;
@@ -66,7 +65,7 @@ fn tokenizer() -> Tokenizer {
     let mut words: Vec<String> = ('a'..='z').map(String::from).collect();
     words.extend(('0'..='9').map(String::from));
     words.extend((0..VOCAB - words.len()).map(|i| format!("p{i}")));
-    let vocab: HashMap<String, u32> = words
+    let vocab: ahash::AHashMap<String, u32> = words
         .into_iter()
         .enumerate()
         .map(|(i, w)| (w, i as u32))

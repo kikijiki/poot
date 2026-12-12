@@ -456,7 +456,7 @@ fn tiny_config(granule: usize, max_positions: usize, variant: Variant) -> serde_
 
 /// The fake family's text services: a word-level tokenizer over `a`..`k` (decode joins with spaces).
 pub(super) fn tiny_text() -> TextCodec {
-    let mut vocab = HashMap::new();
+    let mut vocab = ahash::AHashMap::new();
     vocab.insert("<unk>".to_string(), 0u32);
     for (i, w) in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"]
         .iter()

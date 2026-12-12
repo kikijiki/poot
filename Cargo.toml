@@ -173,7 +173,7 @@ poot-ptx-device = { path = "crates/poot-ptx-device" }
 poot-test-util = { path = "crates/poot-test-util" }
 
 # external (libraries use typed errors + tracing; binaries may use anyhow)
-syn = { version = "2", features = ["full"] }
+syn = { version = "3", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
 thiserror = "2.0"
@@ -183,8 +183,8 @@ memmap2 = "0.9"
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-criterion = "0.5"
-sysinfo = "0.32"
+criterion = "0.8"
+sysinfo = "0.40"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The plan-side kernel-choice digest (card 636): a content hash of the canonical request encoding.
@@ -192,23 +192,27 @@ blake3 = "1"
 # image decoding for vision-language input: png + jpeg only.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # base64 for OpenAI image_url data URLs.
-base64 = "0.22"
+base64 = "0.23"
 # wgpu runtime (the SPIR-V dispatch backend).
-wgpu = { version = "29.0.3", features = ["spirv"] }
-pollster = "0.4"
+wgpu = { version = "31", features = ["spirv"] }
+pollster = "1"
 bytemuck = "1"
 # PTX runtime; dynamic-loading dlopens libcuda, so it builds without a CUDA toolkit.
 cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "dynamic-loading", "cuda-12040"] }
 # ELF parsing in poot-rocm-runtime's load_hsaco: reads the embedded kernel descriptor for the AQL packet's
 # kernel_object handle (the HSA loader APIs only handle V1/V2 code objects; LLVM 22+ emits V4+).
-object = { version = "0.36", default-features = false, features = ["std", "read", "elf"] }
-# HF tokenizer (loads tokenizer.json)
-tokenizers = "0.20"
-# jinja engine for a model's chat_template. `json` enables the `tojson` filter used by HF tool-use templates.
-minijinja = { version = "2", features = ["json"] }
+object = { version = "0.41", default-features = false, features = ["std", "read", "elf"] }
+# HF tokenizer (loads tokenizer.json). Its vocabulary maps are `ahash` maps, matching the same line the
+# crate itself uses, so poot's vocab builders feed them without a conversion.
+tokenizers = "0.23"
+# Only for tokenizers' vocabulary map type; same 0.8 line as the crate itself.
+ahash = "0.8"
+# jinja engine for a model's chat_template. `json` enables the `tojson` filter used by HF tool-use templates;
+# `serde` is `Value::from_serialize` (minijinja 3 stopped implying it through `json`).
+minijinja = { version = "3", features = ["json", "serde"] }
 # HF chat templates call Python dict/str/list methods (`.get`, `.items`, `.strip`, `.startswith`, ...) that
 # minijinja lacks; `pycompat` adds them (wired into the Environment in poot-llm's render_jinja_core).
-minijinja-contrib = { version = "2", features = ["pycompat"] }
+minijinja-contrib = { version = "3", features = ["pycompat"] }
 anyhow = "1"
 ring = "0.17"
 subtle = "2.6"
@@ -218,25 +222,21 @@ libc = "0.2"
 libm = "0.2.16"
 # Row-parallel CPU oracle contractions (poot-eval); the same 1.12 line the tokenizers crate already locks.
 rayon = "1.12"
-# Vulkan device-memory budget query (poot-wgpu-runtime), pinned to the versions wgpu 29 itself uses.
+# Vulkan device-memory budget query (poot-wgpu-runtime), pinned to the version wgpu 31 itself uses.
 ash = "0.38"
-wgpu-hal = { version = "29.0.3", features = ["vulkan"] }
+wgpu-hal = { version = "31", features = ["vulkan"] }
 # Guided decoding: byte-level DFA for regex-constrained generation (same 0.4 line as tokenizers/regex).
 regex-automata = "0.4"
 # poot-text: one-pass scan for the special tokens of a vocabulary.
 aho-corasick = "1"
 # poot-orchestrator: blocking HTTP with rustls (no system OpenSSL) for the RunPod REST API, the bundled
-# SQLite run-state store, its config format, the Ctrl-C handler and the read-only dashboard server.
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
-toml = "0.8"
+# SQLite run-state store, its config format, the Ctrl-C handler and the read-only dashboard server. reqwest 0.13
+# has no `rustls-tls`: `rustls` is rustls with the platform verifier and its own crypto provider, and `query`
+# (the `.query()` builder) is a feature now.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "rustls"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+toml = "1"
 ctrlc = { version = "3", features = ["termination"] }
 tiny_http = "0.12"
 # poot-npu's build script (the optional XRT FFI shim).
 cc = "1"
-
-# wgpu-hal with the pass-begin timestamp at TOP_OF_PIPE (patches/wgpu-hal/README.md, POOT-1464): remove when upstream
-# writes it there. `.patched/wgpu-hal` is built by scripts/wgpu-hal-patched.sh (the devshell runs it on entry); until it
-# has run, cargo fails on the missing path rather than building the unpatched crate.
-[patch.crates-io]
-wgpu-hal = { path = ".patched/wgpu-hal" }

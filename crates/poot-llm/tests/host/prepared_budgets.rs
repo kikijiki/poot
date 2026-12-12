@@ -4,7 +4,7 @@
 //! models would fail. Rows read counters and refusals, never a token's value.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -180,7 +180,7 @@ fn build_tiny(raw: &RawConfig<'_>, log: TraceLog) -> Result<ModelParts, ModelErr
 
 /// The family's tokenizer, a word-level vocabulary over `a`..`k`.
 fn tokenizer() -> Tokenizer {
-    let mut vocab = HashMap::new();
+    let mut vocab = ahash::AHashMap::new();
     vocab.insert("<unk>".to_string(), 0u32);
     for (i, w) in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"]
         .iter()

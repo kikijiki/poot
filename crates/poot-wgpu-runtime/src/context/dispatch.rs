@@ -93,7 +93,10 @@ impl WgpuContext {
     ) -> Result<(), WgpuError> {
         for (label, staging, _) in staged {
             let code = {
-                let data = staging.slice(..).get_mapped_range();
+                let data = staging
+                    .slice(..)
+                    .get_mapped_range()
+                    .map_err(|error| WgpuError::map_range("check_staged_faults", error))?;
                 bytemuck::cast_slice::<u8, u32>(&data)[0]
             };
             if code != 0 {
@@ -310,19 +313,24 @@ impl WgpuContext {
     /// Card 552 review F2/F3: fold whatever is still pending into the running accumulator, return
     /// its total, and reset both for the next step. Never polls itself (the caller - `Engine::step`,
     /// after its own `synchronize()` - must already have made every pending `map_async` resolve).
-    /// `None` only when nothing was ever collected this step (counters-only mode, no `Device`
-    /// capability, or a step whose replay dispatched nothing) - never a fabricated zero.
-    pub fn drain_device_timing(&self) -> Option<DeviceTimingResult> {
+    /// `Ok(None)` only when nothing was ever collected this step (counters-only mode, no `Device`
+    /// capability, or a step whose replay dispatched nothing) - never a fabricated zero. A timing
+    /// range wgpu refuses to view is [`WgpuError::MapRange`], and poisons the context like a
+    /// timed-out wait: wgpu's map bookkeeping can no longer be trusted.
+    pub fn drain_device_timing(&self) -> Result<Option<DeviceTimingResult>, WgpuError> {
         let pending: Vec<PendingDeviceTiming> =
             self.pending_device_timing.borrow_mut().drain(..).collect();
         let period = self.queue.get_timestamp_period() as f64;
         let mut acc = self.drained_device_timing.take();
         for p in &pending {
-            acc.fold(p, period);
+            if let Err(error) = acc.fold(p, period) {
+                self.health.poison();
+                return Err(error);
+            }
         }
         self.next_dispatch_index.set(0);
         if acc.per_dispatch.is_empty() {
-            return None;
+            return Ok(None);
         }
         let span = match (acc.min_start, acc.max_end) {
             (Some(s), Some(e)) => {
@@ -330,11 +338,11 @@ impl WgpuContext {
             }
             _ => Duration::ZERO,
         };
-        Some(DeviceTimingResult {
+        Ok(Some(DeviceTimingResult {
             sum: acc.sum,
             span,
             per_dispatch: acc.per_dispatch,
-        })
+        }))
     }
 
     /// Card 552: enforce the declared in-flight-query bound before registering one more
@@ -356,7 +364,7 @@ impl WgpuContext {
             let period = self.queue.get_timestamp_period() as f64;
             self.drained_device_timing
                 .borrow_mut()
-                .fold(&oldest, period);
+                .fold(&oldest, period)?;
         }
         Ok(())
     }
@@ -461,7 +469,7 @@ impl WgpuContext {
         };
 
         self.native_submits.set(self.native_submits.get() + 1);
-        let submission = QueuedWork::new(self.submit_queue(Some(enc.finish())));
+        let submission = QueuedWork::new(self.submit_queue(Some(enc.finish()))?);
         self.submits.set(self.submits.get() + 1);
 
         if let Some(read) = ts_read {

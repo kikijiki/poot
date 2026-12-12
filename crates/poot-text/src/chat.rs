@@ -103,7 +103,7 @@ impl TextCodec {
         let chat = &self.chat_template;
         let prompt = render_jinja_core(
             template,
-            minijinja::value::Value::from_serialize(messages),
+            minijinja::value::Value::from(minijinja::value::Serde(messages)),
             chat.bos_token.as_deref(),
             chat.eos_token.as_deref(),
             true,
@@ -487,7 +487,7 @@ fn render_jinja(
         .collect();
     render_jinja_core(
         template,
-        minijinja::value::Value::from_serialize(&msgs),
+        minijinja::value::Value::from(minijinja::value::Serde(&msgs)),
         bos_token,
         eos_token,
         add_generation_prompt,
@@ -978,7 +978,9 @@ fn render_jinja_core(
         .map_err(ChatTemplateError::Invalid)?;
     let tmpl = env.get_template("chat").expect("just added");
     // `tools` is undefined when absent so templates take their `{%- if tools %}` no-tools branch.
-    let tools_val = tools.map_or(Value::UNDEFINED, Value::from_serialize);
+    let tools_val = tools.map_or(Value::UNDEFINED, |tools| {
+        Value::from(minijinja::value::Serde(tools))
+    });
     let mut out = CappedWriter {
         buf: Vec::new(),
         max: budget.max_output,
@@ -1178,7 +1180,7 @@ mod jinja_chat_template {
     ) -> Result<String, ChatTemplateError> {
         render_jinja_core(
             template,
-            minijinja::value::Value::from_serialize(messages),
+            minijinja::value::Value::from(minijinja::value::Serde(messages)),
             None,
             None,
             true,
@@ -1418,12 +1420,13 @@ mod jinja_chat_template {
     fn pycompat_dict_items_keys_values_and_str_methods_also_work() {
         // pycompat covers more than `.get`: HF templates also lean on `.items()`/`.keys()`/`.strip()`/
         // `.startswith()` etc. A minimal sweep so a minijinja-contrib bump that drops coverage is caught here rather
-        // than only in a real model's template.
+        // than only in a real model's template. A boolean a pycompat method returns stringifies Python's way
+        // (`True`, what transformers' Jinja2 prints) since minijinja 3; minijinja 2 printed Jinja's `true`.
         let tmpl = "{% for k in ({'a': 1, 'b': 2}).keys() %}{{ k }}{% endfor %}|\
             {{ '  hi  '.strip() }}|{{ 'hello'.startswith('he') }}";
         let out = render_value(tmpl, &serde_json::json!([]), None)
             .expect("pycompat str/dict methods must render");
-        assert_eq!(out, "ab|hi|true");
+        assert_eq!(out, "ab|hi|True");
     }
 }
 
@@ -1599,17 +1602,21 @@ mod template_failure_tests {
                 .build()
                 .expect("build wordlevel model"),
         );
-        tokenizer.add_special_tokens(&[
-            AddedToken::from("<|im_start|>", true),
-            AddedToken::from("<|im_end|>", true),
-            AddedToken::from("<image>", true),
-        ]);
-        tokenizer.add_tokens(&[
-            AddedToken::from("<think>", false),
-            AddedToken::from("</think>", false),
-            AddedToken::from("<tool_response>", false),
-            AddedToken::from("</tool_response>", false),
-        ]);
+        tokenizer
+            .add_special_tokens([
+                AddedToken::from("<|im_start|>", true),
+                AddedToken::from("<|im_end|>", true),
+                AddedToken::from("<image>", true),
+            ])
+            .expect("special tokens register");
+        tokenizer
+            .add_tokens([
+                AddedToken::from("<think>", false),
+                AddedToken::from("</think>", false),
+                AddedToken::from("<tool_response>", false),
+                AddedToken::from("</tool_response>", false),
+            ])
+            .expect("added tokens register");
         TextCodec::new(
             tokenizer,
             None,
@@ -1628,7 +1635,7 @@ mod template_failure_tests {
     fn unmarked(template: &str, messages: &serde_json::Value) -> String {
         render_jinja_core(
             template,
-            minijinja::value::Value::from_serialize(messages),
+            minijinja::value::Value::from(minijinja::value::Serde(messages)),
             None,
             Some("<|im_end|>"),
             true,

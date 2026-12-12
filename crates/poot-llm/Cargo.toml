@@ -63,6 +63,8 @@ poot-blocks = { workspace = true, features = ["test-support"] }
 # A launch of another device's kind (`LaunchKind::Aie`), which the device must refuse.
 poot-npu-artifacts.workspace = true
 poot-text = { workspace = true, features = ["test-support"] }
+# The test tokenizers' vocabulary maps, the same map type tokenizers itself takes.
+ahash.workspace = true
 # The sampler tests check guided masks against a reference regex engine.
 regex-automata.workspace = true
 poot-kernel-ir = { workspace = true, features = ["test-support"] }

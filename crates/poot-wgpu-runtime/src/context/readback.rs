@@ -42,7 +42,7 @@ impl WgpuContext {
         let staged_faults = self.stage_pending_faults(&mut enc);
         // Its own `queue.submit`, not counted by `submits` (only `submit_encoded` bumps it).
         self.native_submits.set(self.native_submits.get() + 1);
-        self.submit_queue(Some(enc.finish()));
+        self.submit_queue(Some(enc.finish()))?;
         self.transfer_ownership(sources(), Ownership::Release)?;
         Ok(staged_faults)
     }
@@ -118,7 +118,10 @@ impl WgpuContext {
         self.waits.set(self.waits.get() + 1);
         self.wait_idle()?;
         maps.check()?;
-        let data = staging.slice(..).get_mapped_range();
+        let data = staging
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|error| WgpuError::map_range("download_f32", error))?;
         let result = bytemuck::cast_slice(&data).to_vec();
         self.check_staged_faults(&staged_faults)?;
         Ok(result)
@@ -173,7 +176,10 @@ impl WgpuContext {
         self.wait_idle()?;
         maps.check()?;
         {
-            let data = staging.slice(..).get_mapped_range();
+            let data = staging
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|error| WgpuError::map_range("read_bytes", error))?;
             out.copy_from_slice(&data[..out.len()]);
         }
         self.check_staged_faults(&staged_faults)?;
@@ -189,7 +195,7 @@ impl WgpuContext {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let staged_faults = self.stage_pending_faults(&mut enc);
         self.native_submits.set(self.native_submits.get() + 1);
-        self.submit_queue(Some(enc.finish()));
+        self.submit_queue(Some(enc.finish()))?;
         let mut maps = MapSet::default();
         for (_, fs, _) in &staged_faults {
             maps.read(fs.slice(..));
@@ -249,7 +255,7 @@ impl WgpuContext {
         // Not a compute submit, so it stays out of `submits` (the launch-tax signal), like the readback and
         // upload submits around it.
         self.native_submits.set(self.native_submits.get() + 1);
-        self.submit_queue(Some(enc.finish()));
+        self.submit_queue(Some(enc.finish()))?;
         Ok(())
     }
 }
@@ -320,7 +326,10 @@ pub(crate) mod test_only {
             self.waits.set(self.waits.get() + 1);
             self.wait_idle()?;
             maps.check()?;
-            let data = staging.slice(..).get_mapped_range();
+            let data = staging
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|error| WgpuError::map_range("download_segments_u32", error))?;
             let result = bytemuck::cast_slice(&data).to_vec();
             self.check_staged_faults(&staged_faults)?;
             Ok(result)

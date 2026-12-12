@@ -220,20 +220,35 @@ impl WgpuContext {
 
     /// Submit `work` to the queue, behind the ownership transfers queued to go ahead of it
     /// ([`Self::transfer_ownership`]), in one `queue.submit`. Every submission of the context goes through
-    /// here.
+    /// here. wgpu 31 returns no submission index when the work never reached the driver (the queue was
+    /// invalidated), which is refused through the same fault path as a lost device.
     pub(crate) fn submit_queue(
         &self,
         work: impl IntoIterator<Item = wgpu::CommandBuffer>,
-    ) -> wgpu::SubmissionIndex {
-        self.queue.submit(self.ahead.take().into_iter().chain(work))
+    ) -> Result<wgpu::SubmissionIndex, WgpuError> {
+        let ahead = self.ahead.take();
+        self.queue
+            .submit(ahead.into_iter().chain(work))
+            .ok_or_else(|| self.queue_invalidated("submit"))
+    }
+
+    /// The typed error for a `queue.submit` that returned no submission index: the queue was
+    /// invalidated, so the work never reached the driver. A device wgpu reported lost is named as such
+    /// ([`WgpuError::DeviceLost`], like [`Self::staging_refused`]), else the invalidation itself.
+    fn queue_invalidated(&self, op: &'static str) -> WgpuError {
+        match self.health.check_not_lost() {
+            Err(lost) => lost,
+            Ok(()) => WgpuError::QueueInvalidated { op },
+        }
     }
 
     /// Submit the ownership transfers queued to go ahead of the next submission, if any, by themselves.
-    pub(crate) fn submit_ahead(&self) {
+    pub(crate) fn submit_ahead(&self) -> Result<(), WgpuError> {
         if !self.ahead.borrow().is_empty() {
             self.native_submits.set(self.native_submits.get() + 1);
-            self.submit_queue(None);
+            self.submit_queue(None)?;
         }
+        Ok(())
     }
 
     /// Block until `submission`, and every submission before it, has completed. A caller that keeps a
@@ -257,7 +272,7 @@ impl WgpuContext {
     /// [`WgpuError::DeviceLost`]. Every later call is refused as [`WgpuError::Poisoned`].
     fn wait(&self, submission: Option<wgpu::SubmissionIndex>) -> Result<(), WgpuError> {
         self.health.check_live("wait")?;
-        self.submit_ahead();
+        self.submit_ahead()?;
         let drains = submission.is_none();
         let started = std::time::Instant::now();
         let polled = self.device.poll(wgpu::PollType::Wait {
@@ -283,6 +298,12 @@ impl WgpuContext {
                     requested,
                     successful,
                 })
+            }
+            // Unreachable on Vulkan, which can always wait; a backend that cannot wait cannot be waited
+            // for at all, so the context is poisoned like a timed-out wait.
+            Err(wgpu::PollError::CantWait) => {
+                self.health.poison();
+                Err(WgpuError::CannotWait)
             }
         }
     }
@@ -361,7 +382,7 @@ impl WgpuContext {
         checked_byte_range("write_with", buf, offset, len)?;
         self.transfer_ownership([buf], Ownership::Acquire)?;
         // wgpu puts queued writes ahead of a submission's command buffers, so the acquire goes by itself.
-        self.submit_ahead();
+        self.submit_ahead()?;
         let written = self.queue_writes(buf, offset, len, fill);
         // The queued writes go ahead of the release, in the submission the wait makes.
         self.transfer_ownership([buf], Ownership::Release)?;
@@ -414,7 +435,7 @@ impl WgpuContext {
             pending += padded;
             if pending >= PENDING_STAGING_BYTES && done < len {
                 // Not a compute submission: it carries no work, so no submit counter moves.
-                self.submit_queue(None);
+                self.submit_queue(None)?;
                 pending = 0;
             }
         }
@@ -537,7 +558,7 @@ pub(crate) mod test_only {
         /// pre-contract executor.
         pub(crate) fn flush_uploads_and_wait(&self) -> Result<(), WgpuError> {
             self.native_submits.set(self.native_submits.get() + 1);
-            self.submit_queue(None);
+            self.submit_queue(None)?;
             self.poll_wait()
         }
     }

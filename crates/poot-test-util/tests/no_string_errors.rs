@@ -351,7 +351,7 @@ impl<'ast> Visit<'ast> for Declarations<'_> {
     }
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-        if let Some((_, path, _)) = &item.trait_
+        if let Some((path, _)) = &item.trait_
             && path
                 .segments
                 .last()
@@ -754,7 +754,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
 
     fn visit_type_param(&mut self, param: &'ast syn::TypeParam) {
         if param.ident == "E"
-            && let Some(default) = &param.default
+            && let Some((_, default)) = &param.default
         {
             if self.names.is_string(default) {
                 let what = "the error parameter defaults to a string";

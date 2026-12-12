@@ -119,6 +119,8 @@ pub enum TokenizerOp {
     BuildSpmVocabulary,
     /// Building the SentencePiece space replacement.
     Replace,
+    /// Registering a GGUF's control/user-defined tokens as atomic added tokens.
+    AddSpecialTokens,
 }
 
 impl TokenizerOp {
@@ -141,6 +143,7 @@ impl std::fmt::Display for TokenizerOp {
             Self::BuildBpe => "build bpe",
             Self::BuildSpmVocabulary => "build spm vocabulary",
             Self::Replace => "replace",
+            Self::AddSpecialTokens => "add special tokens",
         })
     }
 }

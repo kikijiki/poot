@@ -119,7 +119,7 @@ impl StrideRates {
     /// written at a stage that later work does not wait for (`BOTTOM_OF_PIPE` in wgpu-hal, `COMPUTE_SHADER` in the
     /// raw Vulkan runtime) and RADV can complete such a stamp after the dispatch has run, under GPU sharing; the
     /// pair then spans a few ticks and the dispatch's time lands in the next pass. Both runtimes now write the start
-    /// stamp at `TOP_OF_PIPE` (`patches/wgpu-hal/README.md`), and the peak stays a report column only.
+    /// stamp at `TOP_OF_PIPE` (upstream in wgpu 31, PR wgpu#10837), and the peak stays a report column only.
     pub fn peak(&self) -> f64 {
         self.gbps.iter().copied().fold(0.0, f64::max)
     }

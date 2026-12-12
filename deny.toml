@@ -22,7 +22,6 @@ version = 2
 yanked = "deny"
 # Advisories the workspace has read and accepts, each with the reason and what ends the exception.
 ignore = [
-    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys 0.30 bundles the C SQLite poot-orchestrator's run database links (rusqlite 0.32); the orchestrator is a tool that opens only its own database file. Fixed in libsqlite3-sys 0.39, which needs a rusqlite major bump of the orchestrator's queries; ends with that bump." },
     { id = "RUSTSEC-2025-0119", reason = "number_prefix is unmaintained and has no safe upgrade; it is indicatif's formatting helper behind tokenizers' `progressbar` feature, which formats byte counts in a progress bar. Ends when tokenizers or indicatif drops it." },
     { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained and has no safe upgrade; it is a compile-time macro helper with no runtime code in the binaries. Ends when its dependents move to another macro crate." },
 ]
@@ -48,7 +47,7 @@ allow = [
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
-# No crate is banned outright yet. `onig` (a C regex engine, linked through tokenizers 0.20's default features)
+# No crate is banned outright yet. `onig` (a C regex engine, linked through tokenizers 0.23's default features)
 # stays: tokenizers 0.20.4 has no feature that replaces it for a native build (its only alternative, `fancy-regex`,
 # sits behind `unstable_wasm`, which also turns on `getrandom/js`), and a different regex engine could change how a
 # checkpoint's pre-tokenizer splits text.

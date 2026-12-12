@@ -14,7 +14,7 @@
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use std::sync::Arc;
 
-use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use poot_executor::{Device as _, EntryId, ExecutableId, Executor as _, NoSync, StepInputs};
 use poot_graph_ir::builder::Builder;
 use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
@@ -24,6 +24,7 @@ use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_tensor::DType;
 use poot_wgpu_device::device::WgpuDevice;
+use std::hint::black_box;
 
 fn fill(seed: u64, count: usize) -> Vec<f32> {
     let mut s = seed.wrapping_add(0x9E3779B97F4A7C15) | 1;

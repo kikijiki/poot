@@ -22,7 +22,7 @@ fn prometheus_exposition_is_well_formed() {
         slot_capacity: 4,
         backend: "spirv-vulkan".to_string(),
         model: "test-model".into(),
-        sys: Mutex::new(sysinfo::System::new()),
+        sys: Mutex::new(sysinfo::System::new().expect("sysinfo initializes on Linux")),
         // card 051: 4 of 10 blocks used (0.4); 24 of 64 prompt tokens served from cache (0.375).
         cache: CacheMetrics {
             kv_used_blocks: AtomicU64::new(4),

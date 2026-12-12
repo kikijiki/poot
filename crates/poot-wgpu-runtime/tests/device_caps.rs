@@ -16,6 +16,8 @@ async fn raw_adapter() -> Option<wgpu::Adapter> {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
+            // The same option `WgpuContext::new_async` asks with, so the limits compared are unbucketed.
+            apply_limit_buckets: false,
         })
         .await
         .ok()

@@ -15,6 +15,7 @@ test-support = []
 
 [dependencies]
 aho-corasick.workspace = true
+ahash.workspace = true
 tokenizers.workspace = true
 # Guided decoding: byte-level DFA for regex-constrained generation.
 regex-automata.workspace = true

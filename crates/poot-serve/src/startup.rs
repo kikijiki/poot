@@ -443,7 +443,9 @@ pub(crate) fn new_metrics(
         slot_capacity: plan.rows() as u64,
         backend: plan.backend_label(),
         model: model_name,
-        sys: Mutex::new(sysinfo::System::new()),
+        sys: Mutex::new(sysinfo::System::new().expect(
+            "sysinfo cannot fail to construct on Linux; its Result covers other platforms",
+        )),
         cache: CacheMetrics {
             gpu_weight_bytes: AtomicU64::new(live(poot_runtime_common::BufferRole::Weight)),
             gpu_kv_bytes: AtomicU64::new(live(poot_runtime_common::BufferRole::State)),

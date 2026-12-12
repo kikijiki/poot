@@ -657,7 +657,7 @@ pub(crate) fn test_metrics(model: &str) -> Metrics {
         slot_capacity: 1,
         backend: "spirv-vulkan".to_string(),
         model: model.into(),
-        sys: Mutex::new(sysinfo::System::new()),
+        sys: Mutex::new(sysinfo::System::new().expect("sysinfo initializes on Linux")),
         cache: CacheMetrics::default(),
         speculative: SpeculativeMetrics::default(),
         timing: TimingMetrics::new(TelemetryConfig::CountersOnly),

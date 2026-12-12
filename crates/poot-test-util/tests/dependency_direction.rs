@@ -196,95 +196,70 @@ const NPU_MODULE_NAMES: &[&str] = &["aie", "vpu"];
 const DUPLICATE_ALLOW: &[(&str, &str)] = &[
     (
         "base64",
-        "tokenizers 0.20 (spm_precompiled) pins 0.13; poot-serve uses 0.22",
+        "spm_precompiled 0.1 (tokenizers 0.23) pins 0.13; poot-serve, hyper-util and reqwest 0.13 use 0.23",
     ),
     (
         "foldhash",
-        "object 0.36 (hashbrown 0.15) vs wgpu 29 (hashbrown 0.16)",
+        "petgraph's hashbrown 0.15 pins 0.1; hashbrown 0.16 and 0.17 pin 0.2",
     ),
     (
         "getrandom",
-        "ring 0.17 uses 0.2; reqwest 0.12 (quinn) uses 0.3 (poot-orchestrator)",
+        "ring 0.17 pins 0.2; tokenizers 0.23 pins 0.3; rand 0.10's line (ahash, jobserver, quinn-proto) uses 0.4",
     ),
     (
         "hashbrown",
-        "rusqlite 0.32 (hashlink), object 0.36, wgpu 29 and indexmap each pin their own line",
+        "petgraph pins 0.15; gpu-allocator 0.28 pins 0.16; hashlink, indexmap, object 0.41 and wgpu 31 pin 0.17",
     ),
     (
         "itertools",
-        "criterion 0.5 uses 0.10; tokenizers 0.20 uses 0.11 and 0.12",
+        "criterion 0.8 pins 0.13; tokenizers 0.23 and rayon use 0.14",
     ),
     (
         "jni-sys",
-        "wgpu-hal 29's ndk-sys 0.6 uses 0.3; a second dependent uses 0.4 (Android targets only)",
+        "wgpu-hal 31's ndk-sys 0.6 uses 0.3; jni 0.22 uses 0.4 (Android targets only)",
     ),
-    ("libloading", "ash 0.38 uses 0.8; cudarc 0.19 uses 0.9"),
+    (
+        "libloading",
+        "ash 0.38 and wgpu-hal 31 use 0.8; cudarc 0.19 uses 0.9",
+    ),
+    (
+        "miniz_oxide",
+        "png 0.18 (image 0.25) pins 0.8; flate2 uses 0.9",
+    ),
+    (
+        "r-efi",
+        "follows getrandom: 0.3 pins 5.3, 0.4 pins 7.2 (UEFI targets only)",
+    ),
     (
         "rand",
-        "tokenizers 0.20 uses 0.8; reqwest 0.12 (quinn-proto) uses 0.9",
-    ),
-    (
-        "rand_chacha",
-        "follows rand: tokenizers 0.20 uses 0.3; quinn-proto uses 0.9",
+        "tokenizers 0.23 uses 0.9; reqwest 0.13 (quinn-proto) uses 0.10",
     ),
     (
         "rand_core",
-        "follows rand: tokenizers 0.20 uses 0.6; quinn-proto uses 0.9",
+        "follows rand: tokenizers uses 0.9's core; quinn-proto and rand_pcg use 0.10's",
     ),
     (
         "rustc-hash",
-        "wgpu 29's naga uses 1.x; reqwest 0.12 (quinn) uses 2.x",
+        "wgpu 31's naga uses 1.x; reqwest 0.13 (quinn) uses 2.x",
     ),
     (
-        "thiserror",
-        "tokenizers 0.20 uses 1.x; the workspace requirement is 2.0",
+        "syn",
+        "the workspace uses 3.0; darling, derive-builder, jni's macros, monostate, \
+         windows-implement/interface and zerocopy-derive still pin 2.0",
     ),
-    ("thiserror-impl", "follows thiserror"),
-    // The Windows crates compile only for Windows targets but are in the lockfile, so each major line of
-    // the family that two dependents pin differently is listed. sysinfo 0.32 pins windows 0.57, wgpu-hal 29
-    // pins windows 0.62, ring 0.17 pins windows-sys 0.52, tokenizers' indicatif/console 0.59, reqwest's
-    // quinn-udp 0.60 and ctrlc 0.61.
+    // The Windows crates compile only for Windows targets but are in the lockfile, so each line of the
+    // family that two dependents pin differently is listed. ring pins windows-sys 0.52; ctrlc, mio,
+    // quinn-udp, rustls-platform-verifier, socket2 and tokio pin 0.61; anstyle-query and anstyle-wincon
+    // pin 0.101, whose windows-link 0.101 the console crate shares against the 0.2 family.
     (
-        "windows",
-        "sysinfo 0.32 uses 0.57; wgpu-hal 29 uses 0.62 (Windows only)",
+        "windows-link",
+        "console and windows-sys 0.101 use 0.101; libloading, parking_lot_core and the windows 0.62/0.61 \
+         family use 0.2 (Windows only)",
     ),
-    ("windows-core", "follows windows (Windows only)"),
-    ("windows-implement", "follows windows (Windows only)"),
-    ("windows-interface", "follows windows (Windows only)"),
-    ("windows-result", "follows windows (Windows only)"),
     (
         "windows-sys",
-        "ring, console, quinn-udp and ctrlc each pin a different line (Windows only)",
-    ),
-    ("windows-targets", "follows windows-sys (Windows only)"),
-    (
-        "windows_aarch64_gnullvm",
-        "follows windows-targets (Windows only)",
-    ),
-    (
-        "windows_aarch64_msvc",
-        "follows windows-targets (Windows only)",
-    ),
-    ("windows_i686_gnu", "follows windows-targets (Windows only)"),
-    (
-        "windows_i686_gnullvm",
-        "follows windows-targets (Windows only)",
-    ),
-    (
-        "windows_i686_msvc",
-        "follows windows-targets (Windows only)",
-    ),
-    (
-        "windows_x86_64_gnu",
-        "follows windows-targets (Windows only)",
-    ),
-    (
-        "windows_x86_64_gnullvm",
-        "follows windows-targets (Windows only)",
-    ),
-    (
-        "windows_x86_64_msvc",
-        "follows windows-targets (Windows only)",
+        "ring pins 0.52; ctrlc, tokio, quinn-udp, socket2 and rustls-platform-verifier pin 0.61; \
+         anstyle-query and anstyle-wincon pin 0.101 (Windows only)",
     ),
 ];
 

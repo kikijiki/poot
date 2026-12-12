@@ -452,7 +452,6 @@ impl FrontEnd for Qwen25VlFrontEnd {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use poot_text::ChatFormat;
 
@@ -486,7 +485,8 @@ mod tests {
     /// The fixture's 48-word vocabulary: word `t<i>` is token `i` but for `user`, `hello` and the
     /// vision markers, which are control tokens.
     fn codec() -> TextCodec {
-        let mut vocab: HashMap<String, u32> = (0..48u32).map(|id| (format!("t{id}"), id)).collect();
+        let mut vocab: ahash::AHashMap<String, u32> =
+            (0..48u32).map(|id| (format!("t{id}"), id)).collect();
         let markers = [
             ("<|vision_start|>", VISION_START),
             ("<|image_pad|>", IMAGE),

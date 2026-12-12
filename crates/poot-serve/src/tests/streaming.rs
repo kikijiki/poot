@@ -266,7 +266,7 @@ fn streaming_rejects_bad_guided_with_400_before_headers() {
         slot_capacity: 1,
         backend: "spirv-vulkan".to_string(),
         model: "qwen2.5-0.5b".into(),
-        sys: Mutex::new(sysinfo::System::new()),
+        sys: Mutex::new(sysinfo::System::new().expect("sysinfo initializes on Linux")),
         cache: CacheMetrics::default(),
         speculative: SpeculativeMetrics::default(),
         timing: TimingMetrics::new(TelemetryConfig::CountersOnly),

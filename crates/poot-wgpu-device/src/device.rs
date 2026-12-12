@@ -420,10 +420,14 @@ impl Device for WgpuDevice {
     /// `synchronize` in `Engine::step`, so every pending readback this drains is already mapped -
     /// no extra synchronization here). `Unknown` in counters-only mode (`device_timing` off) or
     /// when the step's replay dispatched nothing timed.
+    ///
+    /// A timing range wgpu refuses to view is a [`WgpuError`] the contract has no place to carry
+    /// (`DeviceTime` is not fallible), and `drain_device_timing` has already poisoned the context by
+    /// then: the step reports no timing here, and its next device call reports the fault as `Poisoned`.
     fn device_time(&self) -> DeviceTime {
         match self.ctx.drain_device_timing() {
-            None => DeviceTime::Unknown,
-            Some(result) => DeviceTime::Measured(MeasuredDeviceTime {
+            Ok(None) | Err(_) => DeviceTime::Unknown,
+            Ok(Some(result)) => DeviceTime::Measured(MeasuredDeviceTime {
                 sum_of_dispatch_durations: Some(result.sum),
                 device_span: Some(result.span),
                 dispatches: result

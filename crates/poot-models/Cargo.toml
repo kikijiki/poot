@@ -50,6 +50,8 @@ poot-models = { path = ".", features = ["test-support"] }
 poot-graph-ir = { workspace = true, features = ["test-support"] }
 poot-quant = { workspace = true, features = ["test-support"] }
 poot-weights = { workspace = true, features = ["test-support"] }
+# The test tokenizers' vocabulary maps, the same map type tokenizers itself takes.
+ahash.workspace = true
 # `write_gguf`, the in-memory GGUF writer the family tests build checkpoints with (ADR-0113).
 poot-load = { workspace = true, features = ["test-support"] }
 # `default_caps_for` for the integration tests that trace models through `compile`.

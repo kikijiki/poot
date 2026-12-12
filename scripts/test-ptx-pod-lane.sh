@@ -11,7 +11,7 @@ H=$(mktemp -d "${TMPDIR:-/tmp}/poot-pod-lane-test.XXXXXX")
 trap 'rm -rf "$H"' EXIT
 
 unset RUNPOD_API_KEY
-mkdir -p "$H/stub" "$H/podstub" "$H/home" "$H/xdg-state" "$H/models/m" "$H/xml" "$H/repo/scripts" "$H/repo/.patched/wgpu-hal"
+mkdir -p "$H/stub" "$H/podstub" "$H/home" "$H/xdg-state" "$H/models/m" "$H/xml" "$H/repo/scripts"
 
 # Copy the real scripts under test and symlink read-only gate inputs into a tiny isolated git repo so `git archive HEAD`
 # is instantaneous and `target/` writes stay inside `$H/repo`.
@@ -27,11 +27,7 @@ ln -s "$REPO_ROOT/scripts/ptx-pod-models" "$H/repo/scripts/ptx-pod-models"
 mkdir -p "$H/repo/.config" "$H/repo/benchmarks/performance-bank"
 ln -s "$REPO_ROOT/.config/nextest.toml" "$H/repo/.config/nextest.toml"
 echo '{"cases":[]}' > "$H/repo/benchmarks/performance-bank/cases.json"
-cat > "$H/repo/scripts/wgpu-hal-patched.sh" <<'EOF'
-#!/usr/bin/env bash
-mkdir -p "$(dirname "$0")/../.patched/wgpu-hal"
-EOF
-chmod +x "$H/repo/scripts/ptx-pod-lane" "$H/repo/scripts/ptx-pod-lane-remote.sh" "$H/repo/scripts/calibrate-launch" "$H/repo/scripts/wgpu-hal-patched.sh"
+chmod +x "$H/repo/scripts/ptx-pod-lane" "$H/repo/scripts/ptx-pod-lane-remote.sh" "$H/repo/scripts/calibrate-launch"
 
 (
   cd "$H/repo" || exit 1

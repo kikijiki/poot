@@ -411,7 +411,6 @@ fn round_div_ties_even(value: usize, divisor: usize) -> Result<usize, ClipQwen3V
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use poot_text::ChatFormat;
 
@@ -452,7 +451,8 @@ mod tests {
     }
 
     fn test_codec() -> TextCodec {
-        let mut vocab: HashMap<String, u32> = (0..48u32).map(|id| (format!("t{id}"), id)).collect();
+        let mut vocab: ahash::AHashMap<String, u32> =
+            (0..48u32).map(|id| (format!("t{id}"), id)).collect();
         let markers = [
             ("<|vision_start|>", VISION_START),
             ("<|image_pad|>", IMAGE),

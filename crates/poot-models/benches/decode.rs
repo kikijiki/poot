@@ -13,13 +13,14 @@
 
 use std::collections::HashMap;
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use poot_eval::{EvalOptions, Value};
 use poot_graph_ir::{Graph, Slot, Storage, ValueId};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
 use poot_models::test_support::weight_map::MappedModel;
 use poot_tensor::HostTensor;
+use std::hint::black_box;
 
 use poot_graph_plan as transform;
 

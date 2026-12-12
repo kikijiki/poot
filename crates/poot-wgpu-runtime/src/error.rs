@@ -52,6 +52,23 @@ pub enum WgpuError {
     /// A readback's wait returned but a staging map had not completed.
     #[error("a readback map had not completed when the wait returned")]
     MapNotCompleted,
+    /// A waited staging range could not be viewed for reading, so the readback has no bytes: wgpu
+    /// refused the mapped range (`MapRangeError`), usually because the buffer was never mapped after
+    /// all. `reason` is wgpu's own wording, never matched on.
+    #[error("{op} could not view its mapped staging range: {reason}")]
+    MapRange {
+        /// The entry point that read the staging range, for the message.
+        op: &'static str,
+        /// What wgpu said, from `MapRangeError`'s `Display`.
+        reason: String,
+    },
+    /// `queue.submit` returned no submission index, so the work never reached the driver: wgpu 31
+    /// invalidated the queue (a lost device, or a queue wgpu no longer drives).
+    #[error("{op} submission never reached the driver: the wgpu queue was invalidated")]
+    QueueInvalidated {
+        /// The operation that submitted, for the message.
+        op: &'static str,
+    },
     /// The device was asked for features the adapter does not offer.
     #[error("the adapter does not offer {0:?}")]
     MissingFeatures(wgpu::Features),
@@ -133,6 +150,11 @@ pub enum WgpuError {
         /// The configured bound, in whole seconds.
         secs: u64,
     },
+    /// wgpu's poll refused to wait at all (`PollError::CantWait`): the backend cannot block on the
+    /// device. No Vulkan device reports it, so it is unreachable in production. The context is poisoned
+    /// by this error, like a timed-out wait: nothing can be waited for on it.
+    #[error("the wgpu backend cannot wait for the device; the wgpu context is poisoned")]
+    CannotWait,
     /// A wait named a submission wgpu never returned; unreachable while a [`crate::QueuedWork`] can only
     /// come from this context's own queue.
     #[error("waited on submission {requested}, but the last successful one is {successful}")]
@@ -307,4 +329,16 @@ pub enum WgpuError {
         /// Element count of the write.
         elements: usize,
     },
+}
+
+impl WgpuError {
+    /// The typed error for a staging range wgpu refused to view after its wait: the buffer was not
+    /// mapped, so the readback has no bytes. A caller matches the variant; wgpu's own wording is kept
+    /// in the reason for the message.
+    pub(crate) fn map_range(op: &'static str, error: wgpu::MapRangeError) -> Self {
+        Self::MapRange {
+            op,
+            reason: error.to_string(),
+        }
+    }
 }

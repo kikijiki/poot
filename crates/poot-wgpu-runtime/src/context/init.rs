@@ -157,6 +157,10 @@ impl WgpuContext {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: None,
                 force_fallback_adapter: false,
+                // wgpu 31 can snap an adapter's reported limits down to coarse buckets to make it harder
+                // to fingerprint. That only ever lowers what is reported, so it would plan less than the
+                // silicon offers; this runtime is not a browser and keeps the exact limits, as wgpu 29 gave.
+                apply_limit_buckets: false,
             })
             .await
             .map_err(WgpuError::NoAdapter)?;
@@ -213,6 +217,10 @@ impl WgpuContext {
                 label: Some("poot-wgpu-runtime"),
                 required_features: features,
                 required_limits: limits,
+                // wgpu 31 asks for the default queue in the device descriptor: same name as the device.
+                default_queue: wgpu::QueueDescriptor {
+                    label: Some("poot-wgpu-runtime"),
+                },
                 memory_hints: wgpu::MemoryHints::Performance,
                 experimental_features,
                 trace: wgpu::Trace::Off,
@@ -414,6 +422,15 @@ impl WgpuContext {
             device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
                 label: Some(key),
                 spirv: Some(Cow::Borrowed(words.as_ref())),
+                // wgpu 31's passthrough contract names the module's entry points here; wgpu never parses
+                // the SPIR-V to fill this in, and a module that declares none fails pipeline creation with
+                // "Unable to find entry point main". The emitter hardcodes "main"
+                // (`poot_codegen`'s entry-point symbol), and `workgroup_size` is Metal-only metadata, which
+                // this Vulkan runtime never reads.
+                entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
+                    name: Cow::Borrowed("main"),
+                    workgroup_size: (0, 0, 0),
+                }]),
                 ..Default::default()
             })
         };

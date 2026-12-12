@@ -1,3 +1,4 @@
+use crate::WgpuError;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Process-global monotonic buffer id (card 156 phase 3): a cheap identity tag for a
@@ -71,10 +72,19 @@ impl DeviceTimingAccumulator {
     /// Read `pending`'s now-mapped buffer (the caller must already have polled it ready) and fold
     /// its per-dispatch ticks, converted by `period`, into this accumulator. The one tick-
     /// conversion helper (review F1), shared by the early-capacity drain and the step's own final
-    /// drain.
-    pub(crate) fn fold(&mut self, pending: &PendingDeviceTiming, period: f64) {
+    /// drain. A staging range wgpu refuses to view is a fault of the readback: [`WgpuError::MapRange`],
+    /// like every other mapped-range read.
+    pub(crate) fn fold(
+        &mut self,
+        pending: &PendingDeviceTiming,
+        period: f64,
+    ) -> Result<(), WgpuError> {
         let ticks: Vec<u64> = {
-            let data = pending.read.slice(..).get_mapped_range();
+            let data = pending
+                .read
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|error| WgpuError::map_range("drain_device_timing", error))?;
             bytemuck::cast_slice::<u8, u64>(&data).to_vec()
         };
         for i in 0..pending.count {
@@ -87,6 +97,7 @@ impl DeviceTimingAccumulator {
             self.min_start = Some(self.min_start.map_or(start, |m| m.min(start)));
             self.max_end = Some(self.max_end.map_or(end, |m| m.max(end)));
         }
+        Ok(())
     }
 }
 

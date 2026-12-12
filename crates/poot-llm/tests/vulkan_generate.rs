@@ -10,7 +10,6 @@
 //! in `poot-vulkan-device/src/device.rs`); the second token is computed from a stale input and the
 //! tiny-fixture row goes red.
 
-use std::collections::HashMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 use std::sync::Arc;
@@ -55,7 +54,7 @@ fn fixture_tokenizer() -> Tokenizer {
     let mut words: Vec<String> = ('a'..='z').map(String::from).collect();
     words.extend(('0'..='9').map(String::from));
     words.extend((0..VOCAB - words.len()).map(|i| format!("p{i}")));
-    let vocab: HashMap<String, u32> = words
+    let vocab: ahash::AHashMap<String, u32> = words
         .into_iter()
         .enumerate()
         .map(|(i, w)| (w, i as u32))

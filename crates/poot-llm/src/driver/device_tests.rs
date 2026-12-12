@@ -55,7 +55,7 @@ fn text_of(vocab: usize, chat_template: ChatTemplate) -> TextCodec {
     words.extend(('0'..='9').map(String::from));
     words.extend((0..vocab - words.len()).map(|i| format!("p{i}")));
     assert_eq!(words.len(), vocab);
-    let vocab: HashMap<String, u32> = words
+    let vocab: ahash::AHashMap<String, u32> = words
         .into_iter()
         .enumerate()
         .map(|(i, w)| (w, i as u32))
@@ -6212,7 +6212,7 @@ fn smolvlm_tokenizer() -> Tokenizer {
     words.push("filler".to_string());
     assert_eq!(words.len(), ids::VOCAB);
     assert_eq!(words[ids::IMAGE as usize], "<image>");
-    let vocab: HashMap<String, u32> = words
+    let vocab: ahash::AHashMap<String, u32> = words
         .into_iter()
         .enumerate()
         .map(|(i, w)| (w, i as u32))
@@ -6228,7 +6228,9 @@ fn smolvlm_tokenizer() -> Tokenizer {
         .iter()
         .map(|marker| tokenizers::AddedToken::from(*marker, true))
         .collect();
-    tokenizer.add_special_tokens(&specials);
+    tokenizer
+        .add_special_tokens(specials)
+        .expect("special tokens register");
     tokenizer
 }
 
@@ -7811,7 +7813,7 @@ mod qwen_vl_ids {
 /// A word-level tokenizer: word `t<i>` is token `i` but for `user`, `hello` and the vision markers.
 fn qwen_vl_tokenizer() -> Tokenizer {
     use qwen_vl_ids as ids;
-    let mut vocab: HashMap<String, u32> = (0..ids::VOCAB as u32)
+    let mut vocab: ahash::AHashMap<String, u32> = (0..ids::VOCAB as u32)
         .map(|id| (format!("t{id}"), id))
         .collect();
     let markers = [
@@ -7837,7 +7839,9 @@ fn qwen_vl_tokenizer() -> Tokenizer {
         .iter()
         .map(|&(word, _)| tokenizers::AddedToken::from(word, true))
         .collect();
-    tokenizer.add_special_tokens(&specials);
+    tokenizer
+        .add_special_tokens(specials)
+        .expect("special tokens register");
     tokenizer
 }
 

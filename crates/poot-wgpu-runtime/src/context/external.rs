@@ -434,7 +434,11 @@ pub(super) fn calibrate(
             .cloned()
             .ok_or(WgpuError::MapNotCompleted)?
             .map_err(WgpuError::MapFailed)?;
-        host[..bytes].copy_from_slice(&slice.get_mapped_range());
+        host[..bytes].copy_from_slice(
+            &slice
+                .get_mapped_range()
+                .map_err(|error| WgpuError::map_range("calibrate", error))?,
+        );
         readback.unmap();
         Ok::<_, WgpuError>(())
     })?;
@@ -634,6 +638,8 @@ mod open_device_tests {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
+            // Same exact limits as `WgpuContext::new_async` asks for: no bucketing.
+            apply_limit_buckets: false,
         }))
         .map_err(WgpuError::NoAdapter)
     }
