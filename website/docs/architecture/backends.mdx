@@ -12,14 +12,16 @@ poot has four GPU backends built from one kernel source. The AMD XDNA2 and Intel
 
 <BackendDiagram />
 
-| Backend | Codegen target | Compiler | Artifact | Runtime per token | `Device` |
-| --- | --- | --- | --- | --- | --- |
-| **wgpu** (portable default) | `SpirvVulkan` | `llc` | SPIR-V | Cached command buffer, re-encoded | `WgpuDevice` |
-| **Raw Vulkan** (SPIR-V through `ash`) | `SpirvVulkan` | `llc` | SPIR-V | Command buffers recorded once, replayed | `VulkanDevice` |
-| **ROCm** (AMD, raw HSA) | `AmdGcn(arch)` | `clang` (amdgcn-amd-amdhsa) | HSACO | HSA AQL packet replay | `RocmDevice` |
-| **PTX** (NVIDIA) | `Nvptx` | `llc` (nvptx64, sm_80) | PTX | CUDA graph replay through [cudarc](https://github.com/coreylowman/cudarc) | `PtxDevice` |
+| Backend                               | Codegen target | Compiler                    | Artifact | Runtime per token                                                         | `Device`       |
+| ------------------------------------- | -------------- | --------------------------- | -------- | ------------------------------------------------------------------------- | -------------- |
+| **wgpu** (portable)                   | `SpirvVulkan`  | `llc`                       | SPIR-V   | Cached command buffer, re-encoded                                         | `WgpuDevice`   |
+| **Raw Vulkan** (SPIR-V through `ash`) | `SpirvVulkan`  | `llc`                       | SPIR-V   | Command buffers recorded once, replayed                                   | `VulkanDevice` |
+| **ROCm** (AMD, raw HSA)               | `AmdGcn(arch)` | `clang` (amdgcn-amd-amdhsa) | HSACO    | HSA AQL packet replay                                                     | `RocmDevice`   |
+| **PTX** (NVIDIA)                      | `Nvptx`        | `llc` (nvptx64, sm_80)      | PTX      | CUDA graph replay through [cudarc](https://github.com/coreylowman/cudarc) | `PtxDevice`    |
 
 Everything from model definition through graph IR, fusion and planning is backend-neutral. Backends diverge late: the planner picks a kernel specialization from the caps the device reports (what a target cannot run is a planner refusal, not an executor branch), `poot-codegen` chooses address spaces, intrinsics and atomics per target, and the runtime dispatches differently.
+
+`--backend auto` takes the first device that opens: PTX if a CUDA device opens, else ROCm if an HSA GPU agent opens, else wgpu. It never picks raw Vulkan or an NPU, and it never retries a planner refusal on another device.
 
 All four implement one executor contract: `poot-executor`'s generic `Engine<D>` over a thin `Device` trait, checked by the table-driven `poot-executor-parity` crate. See [Execution](./execution). `AieCore` codegen produces a linked artifact for an NPU region, loaded by `poot-npu`.
 
@@ -62,12 +64,12 @@ On every backend the next token is picked on the device, in a step appended to t
 
 The operand policy is [`--matmul-precision`](../serve/configuration.md); the units and the choice are on [Matrix units and the cost model](./matrix-units.mdx). What a backend can run is decided by planning: a graph runs when `compile` succeeds for that target, and a refusal names the op and the missing capability. [Supported models and formats](../develop/supported-models.md) is generated from those results.
 
-| | wgpu, raw Vulkan | ROCm | PTX |
-| --- | --- | --- | --- |
-| Contraction operands | `narrow` by default: f16 on the matrix unit where one wins, else `exact` | `narrow` by default: f16 where one wins, bf16 otherwise | `narrow` by default: f16 where one wins, bf16 otherwise |
-| Accumulation | f32 | f32 | f32 |
-| Matrix unit | Cooperative matrix (f16), used where the cost model ranks it first | WMMA on gfx11, used where it ranks first | `wmma` on sm_80 and newer, used where it ranks first |
-| Register feasibility | The register model | The register model | The driver JIT: the planner asks whether a tiling spills ([compile feedback](./matrix-units.mdx#compile-feedback)) |
+|                      | wgpu, raw Vulkan                                                         | ROCm                                                    | PTX                                                                                                                |
+| -------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Contraction operands | `narrow` by default: f16 on the matrix unit where one wins, else `exact` | `narrow` by default: f16 where one wins, bf16 otherwise | `narrow` by default: f16 where one wins, bf16 otherwise                                                            |
+| Accumulation         | f32                                                                      | f32                                                     | f32                                                                                                                |
+| Matrix unit          | Cooperative matrix (f16), used where the cost model ranks it first       | WMMA on gfx11, used where it ranks first                | `wmma` on sm_80 and newer, used where it ranks first                                                               |
+| Register feasibility | The register model                                                       | The register model                                      | The driver JIT: the planner asks whether a tiling spills ([compile feedback](./matrix-units.mdx#compile-feedback)) |
 
 ## Correctness
 

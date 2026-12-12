@@ -8,11 +8,11 @@ sidebar_position: 2
 
 This walks through starting `poot-serve` on a checkpoint and calling it. It assumes poot is built inside `nix develop`; see [Build](../develop/build.md) if not.
 
-The server starts on any model whose family the registry knows. An embedding or reranking checkpoint starts the same way and serves only the embeddings and rerank routes; see [Embeddings and reranking](./embeddings-and-reranking.md).
+The server starts on a model whose family the registry knows and whose graph plans for the chosen backend; a refusal names the equation and the missing capability. An embedding or reranking checkpoint starts the same way and serves only the embeddings and rerank routes; see [Embeddings and reranking](./embeddings-and-reranking.md).
 
 ## 1. Get a checkpoint
 
-poot loads a single **GGUF** file, or a **safetensors** model directory (`config.json`, `tokenizer.json`, one or more `*.safetensors` files).
+poot loads a **GGUF** checkpoint (one file or a split shard set), or a **safetensors** model directory (`config.json`, `tokenizer.json`, one or more `*.safetensors` files).
 
 ```bash
 hf download <org>/<small-instruct-model> --local-dir ~/models/<model>
@@ -25,7 +25,7 @@ cargo run -p poot-serve --release -- ~/models/<model>
 ```
 
 - The address defaults to `127.0.0.1:8080`.
-- The model path falls back to a developer-local default, so always pass one.
+- Without a model path, the server loads `qwen2.5-0.5b` under `POOT_MODELS_DIR`; when that variable is unset, startup fails. Pass a path.
 - `--release` keeps loading usable: debug builds are 10-50x slower.
 - `--backend` picks the device; see [Picking a backend](./choosing-a-backend.md).
 
@@ -48,7 +48,8 @@ curl http://localhost:8080/v1/completions \
 
 ## Which models load
 
-- Every family the registry knows loads; [Supported models and formats](../develop/supported-models.md) lists them. An encoder checkpoint serves embeddings and rerank only.
+- Every family the registry knows loads a checkpoint; [Supported models and formats](../develop/supported-models.md) lists them. Serving still needs the family's graph to plan for the chosen backend.
+- An encoder checkpoint serves embeddings and rerank only.
 - A family the registry does not know is refused at startup with the registry's error naming its `model_type`.
 - A family with a vision front end is served with image input ([Multimodal](./multimodal.md)).
 

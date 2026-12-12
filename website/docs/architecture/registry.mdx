@@ -24,7 +24,7 @@ A family implements `poot_models::model::Model`. Its members:
 - `trace_into`: the family's tracer body.
 - `trace`: provided. It checks the step, admits the token count and calls `trace_into`.
 
-A `StepSpec` names the program, the `StepShape` and the carriable inputs. A `StepShape` is the semantic shape of a step: rows, tokens per row, cache capacity, a contiguous or paged KV layout, last-token or all-token logits, and an optional hidden-state carry. Positions are absolute, so a prefill is a step that continues from a position.
+A `StepSpec` names the program, the `StepShape` and the carriable inputs. A `StepShape` is the semantic shape of a step: rows, tokens per row, cache capacity, a contiguous or paged KV layout, the KV dtype, last-token or all-token logits, and an optional hidden-state carry. Positions are absolute, so a prefill is a step that continues from a position.
 
 The graph names consts by the weight map, never by checkpoint tensor name.
 

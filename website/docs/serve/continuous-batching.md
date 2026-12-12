@@ -10,7 +10,7 @@ sidebar_position: 9
 
 Each iteration of the loop:
 
-1. takes the jobs the connection threads queued and tokenizes them;
+1. takes the jobs the connection threads queued (their prompts are already tokenized);
 2. releases every request whose client stopped waiting, streaming or not;
 3. opens waiting requests, oldest first, while a row and KV room remain;
 4. steps the rows that have work: decoding rows, and prefill rows within a per-step token budget so long prompts cannot stall decoding ones;
@@ -20,7 +20,9 @@ Each iteration of the loop:
 
 The driver reserves a request's KV blocks for its whole `max_tokens` when it opens the sequence. A running request is never starved and nothing is preempted; a request that finds no room waits for a running one to finish.
 
-Batch composition changes between steps without compiling anything: every step runs on a prepared entry sized for the engine's row capacity. `/metrics` reports `engine_compiles`, which stays constant once the first request has been served.
+The queue is strict FIFO. A request at the head that finds no KV room waits for a running request to finish and holds the smaller requests behind it. A sequence that cannot fit even an empty pool is refused with the pool's capacity error instead of waiting.
+
+Batch composition changes between steps without compiling anything: every step runs on a prepared entry sized for the engine's row capacity. `/metrics` reports `engine_compiles`, which stays constant once the first request has been served, except when a LoRA load prepares a new adapter generation.
 
 ## Chained decode
 

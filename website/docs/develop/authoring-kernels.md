@@ -18,6 +18,7 @@ There is no cargo integration: you invoke `pootc` on the kernel source yourself,
 
 ```rust
 use poot_kernel_attr::kernel;
+use poot_kernel_intrinsics::thread_index_x;
 
 /// Elementwise add: c = a + b, one GPU thread per element.
 #[kernel]

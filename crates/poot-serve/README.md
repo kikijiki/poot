@@ -2,17 +2,22 @@
 
 An OpenAI-compatible HTTP server.
 
-It loads any registered model as a `ModelHandle`, with request parsing and bounds, metrics and graceful
-shutdown, and serves completions, chat, embeddings, rerank and LoRA administration from one engine thread over
-the driver: generation is one scheduling loop over `step`, and the other routes are `Encode` steps and adapter
-operations the loop runs between requests. See [serving](../../website/docs/serve/index.md) for what each
-endpoint does.
+It loads any registered model as a `ModelHandle` and serves completions, chat, embeddings, rerank and LoRA
+administration from one engine thread over the driver. Request parsing and bounds, metrics and graceful shutdown are
+included.
 
 ## Quick start
 
 ```sh
 cargo run -p poot-serve --release -- /path/to/model 127.0.0.1:8080
 ```
+
+The address is optional and defaults to `127.0.0.1:8080`. Use the release profile for anything beyond a smoke test.
+
+## Model input
+
+Pass a `.gguf` file path or a safetensors directory: an encoder or cross-encoder checkpoint loads as such, and
+anything else loads as a causal decoder through the driver.
 
 ## CLI flags
 
@@ -61,43 +66,13 @@ The list is generated from the flags the server declares (`just serve-readme-reg
 
 <!-- generated:flags:end -->
 
-Every flag is parsed strictly: a value that does not parse, a zero where zero is meaningless, or a value past
-its bound stops startup; nothing falls back to a default. Any other `--` option is refused at startup.
-`GET /health` is `503` (`starting`) until the engine plan is prepared and `200` (`serving`, with `backend`,
-`rows`, `max_seq`) after; `503` `stalled` once the engine has had work for `--stall-timeout-secs` with
-nothing completing (a step, an encode step, a LoRA operation or an entry the driver prepares); `503` `draining`
-during shutdown and `503` `dead` (with `cause` and `reason`) once the engine thread has ended.
+Every flag is parsed strictly: a value that does not parse, a zero where zero is meaningless, or a value past its
+bound stops startup; nothing falls back to a default.
 
-## Environment
+`GET /health` reports `starting`, `serving`, `stalled`, `draining` or `dead`. See [serving](../../website/docs/serve/index.md)
+for what each endpoint does.
 
-- `POOT_MODELS_DIR` - directory that holds the models, used when no `MODEL_DIR` is given. It locates a
-  path and selects no mode.
-- `RUST_LOG` - log verbosity (default `info`)
+## Full documentation
 
-## Endpoints
-
-- `POST /v1/completions`, `POST /v1/chat/completions` - parsed and bounded (`max_tokens` is clamped once at
-  parse time)
-- `GET /v1/models` - list models
-- `GET /v1/models/{id}` - retrieve a model
-- `GET /v1/identity` - build identity (`build_sha`, `build_profile`, `build_features`, `rustc_version`), model `family`, stored weight `precision`, `adapter`, `driver_version`, `checkpoint_digest` and `compute_dtype`
-- `POST /v1/embeddings` - sentence embeddings (an encoder checkpoint, or a decoder whose family has an embedding pass)
-- `POST /v1/rerank` - document reranking (an encoder or cross-encoder checkpoint, or a decoder with an embedding pass)
-- `GET`/`POST`/`DELETE /v1/lora_adapters` - LoRA administration
-- `GET /health` - health check and engine state
-- `GET /metrics` - JSON metrics
-- `GET /metrics/prometheus` - Prometheus exposition format
-
-`src/batch/` holds the scheduling loop (`engine.rs`), the per-step prefill budget, token commit and terminal
-delivery. A request's KV blocks are reserved when it opens, so nothing is preempted: a request that finds no
-room waits.
-
-## Graceful shutdown
-
-SIGINT/SIGTERM triggers a graceful shutdown: the server stops accepting new connections and
-lets in-flight requests finish before exiting.
-
-## Models
-
-Pass a `.gguf` file path or a safetensors directory. An encoder or cross-encoder checkpoint loads as such; anything
-else loads as a causal decoder through the driver.
+Every flag and its default, the endpoint list, batching and the request lifecycle, served families, guided decoding,
+LoRA and multimodal support live in the private project notes: Backstage `projects/poot/docs/crates/poot-serve.md`.

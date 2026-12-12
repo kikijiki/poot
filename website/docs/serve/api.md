@@ -90,7 +90,7 @@ A request invalid on its face is a `400` before the engine is asked:
 
 `ignore_eos: true` (vLLM's field) generates to `max_tokens` whatever the model samples: an end-of-sequence token is an ordinary generated token and a chat's turn-end markers end nothing. Absent or `false` is the default behaviour. A request that ends early at the engine's own position limit still finishes with `length`.
 
-`max_tokens` above 32768, `n`, `logprobs` and more than 16 `stop` strings are clamped, not refused.
+`max_tokens` above 32,768, `logprobs` above 20 and more than 16 `stop` strings are clamped, not refused. `n` is clamped to 128 first, then refused with a `400` when it is still above the engine's rows.
 
 ### Sampling
 

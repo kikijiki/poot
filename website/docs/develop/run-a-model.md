@@ -10,7 +10,7 @@ sidebar_position: 6
 
 ## Checkpoint formats
 
-poot loads **safetensors** (dense plus GPTQ, AWQ, FP8 and MXFP4 layouts) and **GGUF** (single-file or a split `-0000N-of-0000M.gguf` shard set, config and tokenizer embedded) from a local path. See [Models](./models.md).
+poot loads **safetensors** (dense plus GPTQ, AWQ, FP8 and MXFP4 layouts) and **GGUF** (one file or a split `-0000N-of-0000M.gguf` shard set, with config and tokenizer embedded) from a local path. See [Models](./models.md).
 
 ## Example: GGUF generation
 
@@ -25,6 +25,7 @@ Other examples under `crates/poot-llm/examples/`:
 | Example                                          | Covers                           |
 | ------------------------------------------------ | -------------------------------- |
 | `build_and_eval`                                 | CPU-executor building blocks     |
+| `trace_and_fuse`                                 | Fusion passes on a tiny graph    |
 | `sampling`                                       | Sampling                         |
 | `speculation_bench`                              | Speculative policies             |
 
@@ -34,6 +35,8 @@ Encoder embeddings and reranking have a command line, `poot embed`, which opens 
 cargo run --release -p poot-llm --features cli --bin poot -- \
   embed similarity /path/to/embedding-checkpoint "a cat" "a kitten"
 ```
+
+`poot embed` takes `similarity`, `rerank` (bi-encoder cosine) or `cross` (cross-encoder logit). For `rerank` and `cross`, the first text is the query.
 
 ## Command line: poot generate
 
@@ -46,22 +49,23 @@ cargo run -p poot-llm --release --features cli --bin poot -- \
 
 | Flag                                      | Meaning                                                                                                |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `-m`                                      | The checkpoint (a safetensors directory or a `.gguf` file).                                            |
-| `-p`, `-f`                                | The prompt, or a prompt file.                                                                          |
+| `-m`, `--model`                           | The checkpoint (a safetensors directory or a `.gguf` file). Default: `qwen2.5-0.5b` under `POOT_MODELS_DIR`; without either, startup fails. |
+| `-p`, `--prompt`, `-f`, `--file`          | The prompt, or a prompt file.                                                                          |
 | `--system-prompt`                         | A system turn.                                                                                         |
 | `--no-chat-template`                      | Continue the text as written. A model without a chat template does this anyway.                        |
 | `--chat-template JINJA`, `--chat-template-file FILE` | Render through this jinja template instead of the model's own; a base model then answers turns too. |
 | `--conversation`                          | One user turn per line of stdin (`-p`/`-f` is the first turn). K/V is kept between turns. Needs a chat template. |
 | `--single-turn`                           | End after one reply.                                                                                   |
-| `-n`                                      | New tokens. Default -1: run to the end-of-sequence token, a `-r` string or the end of the window.      |
-| `-c`                                      | The context window (default: the model's own). A prompt plus `-n` that does not fit is refused.        |
+| `-n`, `--predict`                         | New tokens. Default -1: run to the end-of-sequence token, a `-r` string or the end of the window.      |
+| `-c`, `--ctx-size`                        | The context window (default: the model's own). A prompt plus `-n` that does not fit is refused.        |
 | `--temp`                                  | Default 0: greedy (`llama-cli` samples at 0.80).                                                       |
-| `--top-k`, `--top-p`, `--min-p`, `-s`     | Apply when `--temp` is above 0.                                                                        |
+| `--top-k`, `--top-p`, `--min-p`           | Apply when `--temp` is above 0.                                                                        |
 | `--repeat-penalty`                        | Applies at any temperature.                                                                            |
-| `-r`                                      | Stop at a string (repeatable).                                                                         |
+| `-s`, `--seed`                            | Sampling seed. Default: a fresh one per run.                                                           |
+| `-r`, `--reverse-prompt`                  | Stop at a string (repeatable).                                                                         |
 | `--ignore-eos`                            | Generate through the end-of-sequence token.                                                            |
-| `--show-timings`                          | On by default: prefill and decode tokens per second on stderr.                                         |
-| `-v`                                      | Log what the run does.                                                                                 |
+| `--show-timings`, `--no-show-timings`     | Prefill and decode tokens per second on stderr. On by default; `--no-show-timings` turns it off.       |
+| `-v`, `--verbose`                         | Log what the run does.                                                                                 |
 
 A model that ships a chat template answers the prompt as a user turn of it and prints the reply.
 

@@ -10,7 +10,7 @@ The default test run needs no GPU and no checkpoint. Device and checkpoint tests
 
 ## Run the test suite
 
-Run the full local gate. It formats, lints with warnings denied, then runs the tests.
+Run the full local gate. It formats, lints with warnings denied, checks the dependency policy, then runs the tests.
 
 ```bash
 just gate
@@ -68,8 +68,8 @@ A checkpoint test finds its model through `POOT_MODELS_DIR`, the directory that 
 The lanes:
 
 - `just test-checkpoint` runs the CPU rows over the small checkpoints.
-- `just test-checkpoint-wgpu` and `just test-checkpoint-rocm` run the device rows.
-- `just test-checkpoint-large` reads 20B+ checkpoints; run it only on a host that holds them.
+- `just test-checkpoint-wgpu`, `just test-checkpoint-rocm`, `just test-checkpoint-ptx` and `just test-checkpoint-vulkan` run the device rows on that backend.
+- `just test-checkpoint-large` reads 20B+ checkpoints; run it only on a host that holds them. The per-backend large lanes are `just test-checkpoint-large-wgpu`, `-rocm` and `-ptx`.
 
 ## The required-case gate
 

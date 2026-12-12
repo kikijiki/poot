@@ -16,11 +16,11 @@ Adapters load and unload while the server runs, through `/v1/lora_adapters`, and
 | `POST /v1/lora_adapters` with `{"name", "path"}` | Loads the PEFT adapter directory at `path` (`adapter_config.json`, `adapter_model.safetensors`) as `name`. |
 | `DELETE /v1/lora_adapters/{name}`                | Unloads `name`.                                                                         |
 
-Operations run on the engine thread with no request in flight. A load makes every loaded adapter plus the new one a new generation of weights. A request already running on the replaced generation finishes on it. Adapter indices are positions in the set, so unloading one shifts the indices after it.
+Operations run on the engine thread between steps, never concurrently with a step. A load makes every loaded adapter plus the new one a new generation of weights. A request already running on the replaced generation finishes on it. Adapter indices are positions in the set, so unloading one shifts the indices after it.
 
 | Status | Cause                                                                                    |
 | ------ | ---------------------------------------------------------------------------------------- |
-| `400`  | A name already loaded, an adapter that does not fit the model, or an unreadable directory |
+| `400`  | A name already loaded, an encoder model, an adapter that does not fit the model, or an unreadable directory |
 | `404`  | An unknown name                                                                          |
 | `409`  | The last adapter cannot be unloaded because running requests hold it (retry later)      |
 | `503`  | The prepared-entry limits cannot take the new generation                                 |

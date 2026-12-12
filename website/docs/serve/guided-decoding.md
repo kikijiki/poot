@@ -32,7 +32,7 @@ Each of these is a `400`:
 | A regex whose automaton needs more working memory                | 256 KiB      |
 | A `guided_json` schema whose compiled regex is larger            | 256 KiB      |
 
-The error names the regex and the limit it hit. A large automaton, such as a counted repetition over an alternation like `(a|b)*a(a|b){17}`, is refused rather than slowly built. Deeply nested arrays or many optional properties can pass the schema bound.
+The error names the input and the limit it hit. A large automaton, such as a counted repetition over an alternation like `(a|b)*a(a|b){17}`, is refused rather than slowly built. Deeply nested arrays or many optional properties can pass the schema bound.
 
 ## The `guided_json` subset
 

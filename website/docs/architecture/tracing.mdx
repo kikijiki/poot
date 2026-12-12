@@ -16,11 +16,11 @@ pattern [^jax].
 brand); its `TensorType` is read through `Builder::aval`. A handle from another builder is a typed `BuilderError`
 (`ForeignHandle`). Every builder call and every `poot_graph_ir::ops` helper returns a `Result`.
 
-| Input | Builder call |
-| --- | --- |
-| Weights and tables | `Builder::constant` |
-| Per-step inputs | `Builder::slot` / `slot_named` |
-| KV cache | `Builder::state_input` |
+| Input              | Builder call                   |
+| ------------------ | ------------------------------ |
+| Weights and tables | `Builder::constant`            |
+| Per-step inputs    | `Builder::slot` / `slot_named` |
+| KV cache           | `Builder::state_input`         |
 
 Helpers in `poot_graph_ir::ops` append primitive eqns; none is an opcode. They are the generic algebra. A block a model
 family composes from them lives in `poot_models::components`, or in `poot-blocks` (MoE, the sampler suffix, ALiBi slopes)
@@ -86,12 +86,12 @@ the graph identical every token, which capture and replay need.
 
 Eqn inputs have four kinds (see [The Graph IR](./graph-ir#storage-classes)):
 
-| Kind | Holds |
-| --- | --- |
-| **Const** (`Storage::Const`) | Weights, embeddings, RoPE tables, declared by name; the loader binds buffers that never move. |
-| **Slot** (`Storage::Slot`) | `Slot::Token`, `Slot::Pos`, and for paged decode the sequence rows and `Slot::WriteMap` (word ranges checked at bind), rewritten in place each step. |
-| **State** (`Storage::State`) | The KV cache, and a paged step's block table (written by the host); each `state_in` pairs with a `state_out` the executor overwrites. |
-| **Device** (`Storage::Device`) | Every activation, at stable addresses fixed at plan time. |
+| Kind                           | Holds                                                                                                                                                |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Const** (`Storage::Const`)   | Weights, embeddings, RoPE tables, declared by name; the loader binds buffers that never move.                                                        |
+| **Slot** (`Storage::Slot`)     | `Slot::Token`, `Slot::Pos`, and for paged decode the sequence rows and `Slot::WriteMap` (word ranges checked at bind), rewritten in place each step. |
+| **State** (`Storage::State`)   | The KV cache, and a paged step's block table (written by the host); each `state_in` pairs with a `state_out` the executor overwrites.                |
+| **Device** (`Storage::Device`) | Every activation, at stable addresses fixed at plan time.                                                                                            |
 
 The attention mask is built in-graph from `Slot::Pos`; no slot carries it.
 

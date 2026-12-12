@@ -31,6 +31,16 @@
       "alt": "A model is a Rust function: the builder records every call into a flat graph IR"
     },
     {
+      "name": "npu-width-split",
+      "file": "npu-width-split.png",
+      "width": 2400,
+      "height": 1240,
+      "sha256": "18ec6551a6970205a923b8e1bb5d334f5428a60393bf1de0278c5e10425d50c5",
+      "source": "website/diagrams/npu-width-split.svg",
+      "sourceSha256": "4468615f6bcb38f692fa03d4a5dace1f3f23cc02bba3bfab89dfb498b59ebde2",
+      "alt": "Width split: prompt pieces of at least --wide-from tokens run on the wide NPU, the last token and every decode step run on the narrow device, and both read shared KV state"
+    },
+    {
       "name": "rust-kernels",
       "file": "rust-kernels.png",
       "width": 2400,

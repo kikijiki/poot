@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="620" viewBox="0 0 1200 620">
+  <title>Width split: prefill wide, decode narrow</title>
+  <desc>Width split: prompt pieces of at least --wide-from tokens run on the wide NPU, the last token and every decode step run on the narrow device, and both read shared KV state</desc>
+  <style>
+    text { font-family: "DejaVu Sans Mono", monospace; fill: #111111; }
+    .bg { fill: #fff6d6; }
+    .box { stroke: #111111; stroke-width: 3; filter: drop-shadow(6px 6px 0 #111111); }
+    .teal { fill: #9be7ff; } .blue { fill: #c4f1a4; } .purple { fill: #d3b8ff; }
+    .amber { fill: #ffe066; } .red { fill: #ffb3c7; } .grey { fill: #ffffff; }
+    .link { stroke: #111111; stroke-width: 3; fill: none; }
+    .head { fill: #111111; }
+    .title { font-size: 24px; font-weight: 700; }
+    .sub { font-size: 14px; fill: #333333; }
+    .h { font-size: 15px; font-weight: 700; text-anchor: middle; }
+    .l { font-size: 15px; font-weight: 700; }
+    .d { font-size: 12px; fill: #222222; text-anchor: middle; }
+    .n { font-size: 12px; fill: #222222; }
+    .m { font-size: 15px; text-anchor: middle; }
+    .code { font-size: 14px; }
+    .tx-teal, .tx-blue, .tx-purple, .tx-amber, .tx-red { fill: #111111; }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.5" markerHeight="4.5" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" class="head"/>
+    </marker>
+  </defs>
+  <rect class="bg" width="1200" height="620"/>
+  <text class="title" x="40" y="52">Width split: prefill wide, decode narrow</text>
+  <text class="sub" x="40" y="82">One model over two devices: long prompt pieces on the wide device, the last token and every decode step on the narrow one</text>
+
+  <text class="n" x="40" y="126">one prompt: 193 tokens</text>
+  <rect class="box grey" x="40" y="140" width="760" height="48" rx="6"/>
+  <rect class="amber" x="42" y="142" width="476" height="44"/>
+  <rect class="amber" x="522" y="142" width="236" height="44"/>
+  <rect class="red" x="762" y="142" width="36" height="44"/>
+  <text class="m" x="280" y="171">128 tokens</text>
+  <text class="m" x="640" y="171">64 tokens</text>
+  <text class="m" x="780" y="171">1</text>
+
+  <g class="link">
+    <path d="M280 190 V236" marker-end="url(#arrow)"/>
+    <path d="M780 190 V236" marker-end="url(#arrow)"/>
+  </g>
+  <text class="n" style="text-anchor:end" x="268" y="214">wide pieces (&gt;= --wide-from)</text>
+  <text class="n" x="792" y="214">last token</text>
+
+  <rect class="box teal" x="40" y="240" width="700" height="132" rx="10"/>
+  <text class="l tx-teal" x="60" y="270">Wide device: an NPU (vpu or xdna)</text>
+  <text class="n" x="60" y="300">runs prompt pieces of at least --wide-from tokens</text>
+  <text class="n" x="60" y="326">prepares only its configured step widths (64, 128)</text>
+  <text class="n" x="60" y="352">never picks a token and runs no sampling head</text>
+
+  <rect class="box purple" x="780" y="240" width="380" height="132" rx="10"/>
+  <text class="l tx-purple" x="800" y="270">Narrow device: --backend</text>
+  <text class="n" x="800" y="300">runs the prompt's last token</text>
+  <text class="n" x="800" y="326">every decode step and verify window</text>
+  <text class="n" x="800" y="352">does all sampling</text>
+
+  <text class="n" x="40" y="406">state written by the wide device, read by the narrow one</text>
+
+  <g class="link">
+    <path d="M620 372 V424" marker-end="url(#arrow)"/>
+    <path d="M650 424 V372" marker-end="url(#arrow)"/>
+    <path d="M880 372 V424" marker-end="url(#arrow)"/>
+    <path d="M910 424 V372" marker-end="url(#arrow)"/>
+  </g>
+
+  <rect class="box blue" x="220" y="428" width="760" height="110" rx="10"/>
+  <text class="l tx-blue" x="240" y="458">KV cache and other carried state</text>
+  <text class="n" x="240" y="486">shared dma-buf home: both devices address one copy, zero copy</text>
+  <text class="n" x="240" y="512">otherwise: a planned handoff copies the rows a step reads through host memory</text>
+
+  <text class="n" x="40" y="578">Generation only: no embedding request, no draft model, no adapter. Experimental.</text>
+</svg>

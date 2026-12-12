@@ -12,16 +12,16 @@ import ContinuousBatchingDiagram from "@site/src/components/architecture/Continu
 
 ## API
 
-| Endpoint | Description |
-| --- | --- |
-| `POST /v1/chat/completions` | Chat completion, streaming (SSE) or buffered JSON |
-| `POST /v1/completions` | Raw text completion |
-| `POST /v1/embeddings`, `POST /v1/rerank` | Vectors and scores (an encoder, or a decoder's embedding pass) |
-| `GET /v1/models`, `GET /v1/models/{id}` | The served model(s) |
-| `GET /v1/identity` | Build identity (`build_sha`, `build_profile`, `build_features`, `rustc_version`), model `family`, stored weight `precision`, `adapter`, `driver_version`, `checkpoint_digest` and `compute_dtype` |
-| `/v1/lora_adapters` | LoRA administration: list, hot-load, unload |
-| `GET /metrics`, `GET /metrics/prometheus` | Server metrics as JSON, or in Prometheus format |
-| `GET /health` | Engine state, and whether the engine is progressing |
+| Endpoint                                  | Description                                                                                                                                                                                       |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /v1/chat/completions`               | Chat completion, streaming (SSE) or buffered JSON                                                                                                                                                 |
+| `POST /v1/completions`                    | Raw text completion                                                                                                                                                                               |
+| `POST /v1/embeddings`, `POST /v1/rerank`  | Vectors and scores (an encoder, or a decoder's embedding pass)                                                                                                                                    |
+| `GET /v1/models`, `GET /v1/models/{id}`   | The served model(s)                                                                                                                                                                               |
+| `GET /v1/identity`                        | Build identity (`build_sha`, `build_profile`, `build_features`, `rustc_version`), model `family`, stored weight `precision`, `adapter`, `driver_version`, `checkpoint_digest` and `compute_dtype` |
+| `/v1/lora_adapters`                       | LoRA administration: list, hot-load, unload                                                                                                                                                       |
+| `GET /metrics`, `GET /metrics/prometheus` | Server metrics as JSON, or in Prometheus format                                                                                                                                                   |
+| `GET /health`                             | Engine state, and whether the engine is progressing                                                                                                                                               |
 
 ## The scheduling loop
 
@@ -45,12 +45,12 @@ The driver reserves a request's paged KV blocks for its whole `max_tokens` when 
 
 **Quantized checkpoints.** The library loads a GGUF checkpoint (one file, or a split `-0000N-of-0000M.gguf` shard set) or a safetensors directory, and packed projections stay packed. Dense contractions and embedding gathers decode as they consume the weight. A packed MoE expert stack is read by one indexed contraction that decodes only the selected experts.
 
-| Format | Packed on GPU |
-| --- | --- |
-| GGUF legacy, K-quants, I-quants and ternary (`TQ1_0`, `TQ2_0`) [^gguf] | Yes, by default |
-| MXFP4 (GGUF and routed MoE experts) | Packed at load, read in place |
-| GPTQ [^gptq], AWQ [^awq] | Packed 4-bit projections by default |
-| FP8 (`compressed-tensors`) | Packed E4M3 per-channel projections |
+| Format                                                                 | Packed on GPU                       |
+| ---------------------------------------------------------------------- | ----------------------------------- |
+| GGUF legacy, K-quants, I-quants and ternary (`TQ1_0`, `TQ2_0`) [^gguf] | Yes, by default                     |
+| MXFP4 (GGUF and routed MoE experts)                                    | Packed at load, read in place       |
+| GPTQ [^gptq], AWQ [^awq]                                               | Packed 4-bit projections by default |
+| FP8 (`compressed-tensors`)                                             | Packed E4M3 per-channel projections |
 
 Mixed quant files such as `Q4_K_M` or `UD-Q6_K_XL` use higher-precision formats for selected tensors while preserving each tensor's stored format. See [Using quantized checkpoints](../serve/quantized-checkpoints.md).
 

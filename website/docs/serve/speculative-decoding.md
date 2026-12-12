@@ -6,7 +6,7 @@ sidebar_position: 10
 
 # Speculative decoding
 
-Speculative decoding is a driver policy (`DriverOptions::draft`). A decode row under a policy returns one to `k + 1` tokens a step instead of one. The tokens are those the request would have without the policy; only the number of steps changes.
+Speculative decoding is a driver policy (`DriverOptions::draft`). A decode row under a policy returns one to `k + 1` tokens a step instead of one. Greedy rows return exactly the tokens they would without the policy; sampled rows draw from the target's distribution, so the policy changes the number of steps, not the distribution.
 
 ## Serving it
 

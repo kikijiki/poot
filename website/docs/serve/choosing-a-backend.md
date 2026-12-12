@@ -24,18 +24,20 @@ The choice is made once, at startup, before the server listens:
 
 - `auto` opens the first device present, in a fixed order: **ptx** if a CUDA device opens, else **rocm** if an HSA GPU agent opens, else **wgpu**. It never picks **vulkan**.
 - A named backend that cannot open, or a model it refuses (an operation the device lacks a capability for), stops startup with the refusal. The server never tries another backend after a refusal.
-- `--placement pipeline:ORD,ORD,...` (or `tensor:...`) runs one model over several GPUs. A backend can only if its devices copy to one another; today that is **ptx**, and a group on another backend is refused at startup.
+- `--placement pipeline:ORD,ORD,...` (or `tensor:...`) runs one model over several GPUs. A backend can run a group only if its devices copy to one another; today that is **ptx**, and a group on another backend is refused at startup.
 - `--backend vulkan` reads the free device memory from `VK_EXT_memory_budget`. A driver without it stops startup with a typed capacity error.
 
-Before it serves, the server fits the workload to the device memory: it computes the exact footprint of each candidate (weights once, every retained arena, state), takes the largest that fits, and checks what the device allocated before `/health` reports `serving`. When none fits, startup stops with a capacity error that counts the refused candidates. A prepared engine over the budget observed later is refused with an over-budget error naming the largest allocations and the shortfall.
+Before it serves, the server fits the workload to the device memory. It computes the exact footprint of each candidate (weights once, every retained arena, state) and tries the requested positions down to 128, then halves the rows and starts the positions again. The first candidate that fits is the one it prepares, and it checks what the device allocated before `/health` reports `serving`. When none fits, startup stops with a capacity error that counts the refused candidates. A prepared engine over the budget observed later is refused with an over-budget error naming the largest allocations and the shortfall.
 
 See also [Supported models and formats](../develop/supported-models.md) (which models and weight formats each backend plans) and [Serving capabilities](./capabilities.md) (what each backend's lane runs).
 
 ## Which backend for which hardware
 
-- **NVIDIA GPU:** ptx, the most mature single-GPU library path and the only backend that serves a model over several GPUs.
-- **AMD GPU:** rocm, the primary backend for single-sequence library decode. wgpu runs on the same GPU as a portable fallback.
-- **Anything else (Intel iGPU or dGPU, other Vulkan hardware):** wgpu. Raw Vulkan is verified on AMD (RADV) only.
+| Hardware | Backend | Why |
+| --- | --- | --- |
+| NVIDIA GPU | `ptx` | The most mature single-GPU library path, and the only backend that serves a model over several GPUs. |
+| AMD GPU | `rocm` | The primary backend for single-sequence library decode. `wgpu` runs on the same GPU as a portable fallback. |
+| Intel iGPU or dGPU, other Vulkan hardware | `wgpu` | Raw Vulkan is verified on AMD (RADV) only. |
 
 ## Checking that the toolchain sees your GPU
 

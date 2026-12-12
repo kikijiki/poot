@@ -17,11 +17,11 @@ fragment multiplies two operands of one narrow dtype and accumulates in f32. On 
 in `bf16` or `f16`. This page covers the GPUs; an NPU core's matrix unit is described on the
 [NPU page](./npu.mdx#matrix-fragments).
 
-| Backend | Source | Dtypes |
-| --- | --- | --- |
-| ROCm | RDNA3 and 3.5 (gfx11) WMMA, 32-lane waves | bf16, f16 |
-| PTX | `wmma` on compute capability 8.0 and newer | bf16, f16 |
-| Raw Vulkan, wgpu | `VK_KHR_cooperative_matrix` configurations the driver reports | f16 |
+| Backend          | Source                                                        | Dtypes    |
+| ---------------- | ------------------------------------------------------------- | --------- |
+| ROCm             | RDNA3 and 3.5 (gfx11) WMMA, 32-lane waves                     | bf16, f16 |
+| PTX              | `wmma` on compute capability 8.0 and newer                    | bf16, f16 |
+| Raw Vulkan, wgpu | `VK_KHR_cooperative_matrix` configurations the driver reports | f16       |
 
 A code that is not recognized (gfx12, CDNA, older NVIDIA) has no matrix unit rather than a guessed one, and its programs run the
 exact schedules. The planner reads only this description, never a device name. Each config also carries the unit's rate against
@@ -38,8 +38,9 @@ it, and stored narrow.
 ## Fragment attention
 
 The [tiled prefill schedule](./attention.mdx#the-tiled-prefill-schedule) has a fragment body too. Both products, `S = Q K^T`
-and `O += P V`, run on fragments, with the query held in registers and the running softmax maximum kept per row in one lane.
-The planner chooses among every feasible micro-tile for the shape and device. An f16 attention runs only over an f16 cache.
+and `O += P V`, run on fragments, with the query staged in workgroup memory or held in registers and the running softmax
+maximum kept per row in one lane. The planner chooses among every feasible micro-tile for the shape and device. A narrowed
+attention is planned only on this tiled schedule; decode and block-selected attention run exact.
 
 ## The contraction cost model
 

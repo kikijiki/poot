@@ -37,7 +37,7 @@ A `Graph` is private; it is read through accessors and changed only through a ch
 | `Device`     | An ordinary intermediate tensor: attention scores, MLP outputs, the residual stream                          |
 | `Const`      | A weight or table, identified by its `WeightRef`, never by a name; weight caches never reuse different bytes |
 | `Slot(Slot)` | A per-step input in a stable device buffer the host rewrites in place                                        |
-| `State`      | A buffer carried across decode steps: the KV cache                                                           |
+| `State`      | A buffer carried across decode steps: KV cache, recurrent state, hidden-state carry, block table             |
 | `Computed`   | A compiler-defined constant, such as a folded `Iota`                                                         |
 
 **Slots.** `Token` and `Pos` carry the step's ids and absolute positions. `WriteMap` carries the paged KV writes, declaring the range of the words it holds, which the bind checks; the paged reads go through a block table, a carried state (`StateRole::BlockTable`) whose host writes are checked against its declared range the same way. Other roles (the adapter index, the expert pool, the sampler inputs) are defined by the pass or feature that declares them. The attention mask is not a slot: it is computed in-graph from `Pos`.
@@ -46,11 +46,11 @@ A `Graph` is private; it is read through accessors and changed only through a ch
 
 ## Primitive operations
 
-Tracers emit the primitives: elementwise, reduce, movement, matmul, gather/scatter and quantization. The optimizer introduces the composites (`Fused`, `FusedRow`, `ContractionEpilogue`, `Attention`, `Rope`, `BlockTopK`, `SelectedAttention`, the packed and dense contraction ops). Each has the semantics of the chain it replaces, and a tracer cannot emit them.
+Tracers emit the primitives: elementwise, reduce, movement, matmul, gather/scatter and quantization. The optimizer introduces the composites: `Fused`, `FusedRow`, `SideOutput`, `ContractionEpilogue`, `Attention`, `Rope`, `BlockTopK`, `StableRank`, `SelectedAttention`, `ExpertGroup`, the collectives, and the packed, dense and grouped dense contraction ops. Each has the semantics of the chain it replaces, and a tracer cannot emit them.
 
 `Scan` is the exception. It states a recurrence, and tracers emit it with a primitive definition the CPU oracle evaluates.
 
-A sparse-attention indexer writes its selection as primitive chains. The selection pass of `compile` forms `BlockTopK` and `SelectedAttention` from them, and a device that cannot plan them refuses the composite.
+A sparse-attention indexer writes its selection as primitive chains. The selection pass of `compile` forms `BlockTopK`, `StableRank` and `SelectedAttention` from them, and a device that cannot plan them refuses the composite.
 
 No op records a kernel choice; which kernel runs an eqn is a property of its plan.
 
@@ -130,7 +130,7 @@ Per-step inputs (`Slot::Token`, `Slot::Pos`) are small buffers the host writes e
 Every op that multiplies two float operands (`MatMul`, the dense, grouped, packed and indexed contractions, and attention) carries an `OperandPrecision`:
 
 - `Exact`: the operands enter the products as the graph declares them.
-- `Narrow(bf16 | f16)`: each operand not already of that dtype is rounded to it (nearest even; an f32 beyond f16's range becomes infinity, never a clamp) before the products, which accumulate in f32. Attention rounds Q, K, V and the probabilities where they enter `P V`.
+- `Narrow(bf16 | f16)`: each operand not already of that dtype is rounded to it (nearest even; an f32 beyond f16's range becomes infinity, never a clamp) before the products, which accumulate in f32. In the tiled prefill schedule, attention rounds Q, K, V and the probabilities where they enter `P V`; decode and block-selected attention stay exact.
 
 The precision is part of the op, so the CPU oracle evaluates exactly what a device must compute. A narrowed op runs on a matrix unit only: the planner has no GEMV, scalar-tile or streaming-attention schedule that rounds its operands, because rounding there costs accuracy and buys no speed. The published numerics class follows the ops: a program with a narrow op compares with the narrow-storage tolerance.
 

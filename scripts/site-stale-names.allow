@@ -40,3 +40,7 @@ poot-ink
 poot-line
 poot-surface
 JetBrains
+
+# `poot embed` modes are clap `ValueEnum` variants spelled `Similarity`, `Rerank`, `Cross` in code; the value a user
+# types is lowercase, so a page must cite the lowercase form the CLI accepts.
+similarity

@@ -10,9 +10,9 @@ A model runs on a backend when compiling its graph for that backend succeeds. A 
 
 The tables below are not written by hand. A test compiles three sets of graphs for every backend and writes the result between the markers:
 
-- the fixture graphs of every registered model family
-- the graphs of reference models at their real dimensions
-- a dense model whose projections are stored in every weight format
+- the fixture graphs of every registered model family;
+- the graphs of reference models at their real dimensions;
+- a dense model whose projections are stored in every weight format.
 
 The same region lists the library and server features the device lanes run, from the lanes' required-case lists.
 
@@ -220,8 +220,8 @@ The AMD XDNA2 NPU is not a column above because it is an experimental width-spli
 - Qwen4-35B-A3B (`qwen4exp`) has synthetic fixtures (including merged shared-input projections, `F16` per-layer convolution weights and `nextn_predict_layers = 1` MTP) that match an independent f64 reference without widening weights to f32.
 - Its real `UD-Q6_K_XL` two-shard GGUF runs on ROCm (gfx1151, 128 GB unified memory) with both greedy decode and built-in MTP speculative decode (`k = 2` matches greedy token for token): 27.8 GiB of device weights with MTP (27.0 GiB plain), while the 20.27 GiB `Q8_0` `per_layer_token_embd.weight` shard is hosted off-device with 0 VRAM.
 - wgpu and Vulkan refuse Qwen4-35B-A3B `UD-Q6_K_XL` at plan time: its `[248320, 2048]` `Q8_0` `output.weight` projection exceeds the 32-bit bit-offset limit of the SPIR-V packed kernels (`PackedSourceAddressing`).
-- For a short prompt on ROCm its logits match llama.cpp's on the same shards within the comparison limits: mean KL 0.011 against a limit of 0.035, with 1.0 top-1 agreement across all scored positions. PTX verification on a 48 GB card and the standing benchmark sweep are pending.
-- Paired with its `mmproj-BF16.gguf` (`clip` 27-block vision encoder + `qwen3vl_merger` spatial-merge=2 projector, 334 tensors, 0.86 GiB on device with BF16 weights kept unwidened), Qwen4-35B-A3B `UD-Q6_K_XL` runs multimodal image captioning on ROCm through `--mmproj` (`poot caption` and `poot-serve`), matching `llama-mtmd-cli` on synthetic four-quadrant visual QA. PTX multimodal verification is pending.
+- For a short prompt on ROCm its logits match llama.cpp's on the same shards within the comparison limits: mean KL 0.011 against a limit of 0.035, with 1.0 top-1 agreement across all scored positions. The `checkpoint-large-ptx` lane requires the same checkpoint's decode receipt; the standing benchmark sweep is pending.
+- Paired with its `mmproj-BF16.gguf` (`clip` 27-block vision encoder + `qwen3vl_merger` spatial-merge=2 projector, 334 tensors, 0.86 GiB on device with BF16 weights kept unwidened), Qwen4-35B-A3B `UD-Q6_K_XL` runs multimodal image captioning on ROCm and PTX through `--mmproj` (`poot caption` and `poot-serve`), matching `llama-mtmd-cli` on synthetic four-quadrant visual QA.
 - DeepSeek-V4, MiniMax-M2 and GLM-5.3-Flash have synthetic fixtures that match an independent f64 reference. No real public checkpoint of them has run.
 - The `bert` family runs on the driver's `encode` step (`poot_llm::encoders`). `poot-serve` runs `encode` steps for a decoder's embeddings and reranking on wgpu and ROCm.
 - `poot-serve` also starts on a BERT checkpoint, for embeddings and cross-encoder rerank. The encode shapes are fitted and prepared before it serves.

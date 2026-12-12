@@ -10,26 +10,27 @@ Which crate owns which layer, and the few constraints that span several pages.
 
 ## Crate map
 
-| Layer | Crates | Role |
-| --- | --- | --- |
-| Foundations | `poot-tensor`, `poot-target` | `DType`, host tensors; `Backend`, `TargetId`, `DeviceCaps` |
-| Graph IR | `poot-graph-ir` | Graph, `Builder`, `ops`, `transform` passes |
-| Shared blocks | `poot-blocks` | MoE, recurrences, causal conv, sampler suffix, ALiBi slopes: blocks used below the models |
-| CPU oracle | `poot-eval` | Test-side reference evaluator |
-| Planning | `poot-graph-plan` | `compile`: passes, plans, storage, slots; typed refusals |
-| Kernel import | `poot-kernel-attr`, `poot-kernel-intrinsics`, `pootc` | `#[kernel]`, intrinsics, the rustc importer |
-| Kernel IR, synth | `poot-kernel-ir`, `poot-kernelgen` | Kernel body IR; synthesized bodies |
-| Codegen | `poot-codegen` | Kernel IR to LLVM IR to SPIR-V, PTX, AMDGCN or AIE: the `CompiledKernel` |
-| Runtimes | `poot-{wgpu,rocm,ptx,vulkan}-runtime`, `poot-runtime-common` | Devices, buffers, transfers |
-| Executor | `poot-executor` | `Engine<D: Device>` and `Coordinator`: the one contract every backend and multi-device placement implements |
-| Devices | `poot-{wgpu,rocm,ptx,vulkan}-device` | Load, bind, capture, replay, read back |
-| NPU | `poot-npu`, `poot-npu-artifacts`, `poot-l0-runtime` | Experimental devices ([NPU Offload](./npu.mdx)) |
-| Models | `poot-models` | `Model`, the registry, family tracers |
-| Loading | `poot-load`, `poot-quant`, `poot-weights` | Safetensors and GGUF readers, packed descriptors, weight roles |
-| Text | `poot-text` | Tokenizer, chat templates, guided decoding; no model or device |
-| Generation | `poot-llm` | `ModelHandle` and the driver |
-| Serving | `poot-serve` | OpenAI-compatible HTTP server |
-| Tooling | `poot-orchestrator`, `poot-profile`, `poot-build-identity`, `poot-test-util` | Pod runs, profiling, the build identity a binary reports, test helpers |
+| Layer                | Crates                                                                              | Role                                                                                                        |
+| -------------------- | ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Foundations          | `poot-tensor`, `poot-target`                                                        | `DType`, host tensors; `Backend`, `TargetId`, `DeviceCaps`                                                  |
+| Graph IR             | `poot-graph-ir`                                                                     | `Graph`, `Builder`, typed values, primitive `ops`                                                           |
+| Shared blocks        | `poot-blocks`                                                                       | MoE, recurrences, causal conv, sampler suffix, ALiBi slopes: blocks used below the models                   |
+| CPU oracle           | `poot-eval`                                                                         | Test-side reference evaluator                                                                               |
+| Planning             | `poot-graph-plan`                                                                   | `compile`: passes, plans, storage, slots; typed refusals                                                    |
+| Kernel import        | `poot-kernel-attr`, `poot-kernel-intrinsics`, `pootc`                               | `#[kernel]`, intrinsics, the rustc importer                                                                 |
+| Kernel IR, synth     | `poot-kernel-ir`, `poot-kernelgen`                                                  | Kernel body IR; synthesized bodies                                                                          |
+| Codegen              | `poot-codegen`                                                                      | Kernel IR to LLVM IR to SPIR-V, PTX, AMDGCN or AIE: the `CompiledKernel`                                    |
+| Runtimes             | `poot-{wgpu,rocm,ptx,vulkan}-runtime`, `poot-runtime-common`                        | Devices, buffers, transfers                                                                                 |
+| Executor             | `poot-executor`                                                                     | `Engine<D: Device>` and `Coordinator`: the one contract every backend and multi-device placement implements |
+| Devices              | `poot-{wgpu,rocm,ptx,vulkan}-device`                                                | Load, bind, capture, replay, read back                                                                      |
+| NPU                  | `poot-npu`, `poot-npu-artifacts`, `poot-l0-runtime`                                 | Experimental devices ([NPU Offload](./npu.mdx))                                                             |
+| Models               | `poot-models`                                                                       | `Model`, the registry, family tracers                                                                       |
+| Loading              | `poot-load`, `poot-quant`, `poot-weights`                                           | Safetensors and GGUF readers, packed descriptors, weight roles                                              |
+| Text                 | `poot-text`                                                                         | Tokenizer, chat templates, guided decoding; no model or device                                              |
+| Generation           | `poot-llm`                                                                          | `ModelHandle` and the driver                                                                                |
+| Serving              | `poot-serve`                                                                        | OpenAI-compatible HTTP server                                                                               |
+| Tooling              | `poot-orchestrator`, `poot-profile`, `poot-build-identity`, `poot-test-util`        | Pod runs, profiling, the build identity a binary reports, test helpers                                      |
+| Test and measurement | `poot-executor-parity`, `poot-model-rows`, `poot-npu-rows`, `poot-performance-bank` | Device parity tables, model-backed executor rows, NPU model rows, performance-bank and calibration tools    |
 
 ## Cross-cutting notes
 

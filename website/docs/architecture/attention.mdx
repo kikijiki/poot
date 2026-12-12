@@ -9,21 +9,21 @@ import KVCacheDiagram from "@site/src/components/architecture/KVCacheDiagram";
 
 # Attention and KV Cache
 
-Naive attention, `softmax(QK^T / sqrtd_k) * V` [^transformer], builds an `[L x L]` score matrix that does not fit in GPU SRAM
-for long contexts. poot handles it in three stages: the tracer records primitive ops, a compiler pass fuses them into one
+Naive attention, `softmax(QK^T / sqrt(d_k)) * V` [^transformer], builds an `[L x L]` score matrix that does not fit in GPU
+SRAM for long contexts. poot handles it in three stages: the tracer records primitive ops, a compiler pass fuses them into one
 flash attention op, and a KV cache stores past keys and values.
 
 ## Attention as primitive ops
 
 `ops::attention_masked` emits about ten primitive eqns, plus the KV write and the GQA repeat. There is no attention opcode.
 
-| Step | Eqns |
-| --- | --- |
-| KV write | `DynamicUpdateSlice` of k and v into the state buffers at `pos` |
-| GQA repeat | `repeat_kv`: `Reshape`, `Broadcast`, `Reshape` (a no-op when `H_q == H_kv`) |
-| Scores | `MatMul(q, Transpose(k))`, `Mul` by scale (usually `1/sqrt(D)`), `Add` of the mask |
-| Softmax | `Reduce(Max)`, `Sub`, `Exp`, `Reduce(Sum)`, `Div` |
-| Output | `MatMul(p, v)` |
+| Step       | Eqns                                                                               |
+| ---------- | ---------------------------------------------------------------------------------- |
+| KV write   | `DynamicUpdateSlice` of k and v into the state buffers at `pos`                    |
+| GQA repeat | `repeat_kv`: `Reshape`, `Broadcast`, `Reshape` (a no-op when `H_q == H_kv`)        |
+| Scores     | `MatMul(q, Transpose(k))`, `Mul` by scale (usually `1/sqrt(D)`), `Add` of the mask |
+| Softmax    | `Reduce(Max)`, `Sub`, `Exp`, `Reduce(Sum)`, `Div`                                  |
+| Output     | `MatMul(p, v)`                                                                     |
 
 The mask is large negative past `pos`; it is a graph computation over `Slot::Pos`. The flash rewrite recognizes this chain.
 
@@ -35,62 +35,69 @@ copy.
 
 ## The attention rewrite pass
 
-Flash attention [^flash1] [^flash2] streams over K/V with a running (max, denominator, accumulator) triple in workgroup memory,
-so the score matrix never exists. In poot it is a **compiler pass**, not an opt-in mode.
+Flash attention [^flash1] [^flash2] streams over K/V with a running (max, denominator, accumulator) state, so the score
+matrix never exists. In poot it is a **compiler pass**, not an opt-in mode.
 
 It runs in `compile` after canonicalization and RoPE recognition, and replaces each supported subgraph with one `Attention`
 eqn. Unsupported patterns keep their primitives. Decode and prefill are the same op:
 
-| Operand | Shape | Notes |
-| --- | --- | --- |
-| `q` | `[B, Hq, Lq, Dk]` | |
-| `k` | `[B, Hkv, Lk, Dk]` | |
-| `v` | `[B, Hkv, Lk, Dv]` | `Dv` is independent of `Dk`. |
-| `mask` | `[B, Hm, Lq, Lk]` | Additive; `Hm` is 1 or `Hq` (ALiBi). |
-| softcap | scalar | Optional. |
+| Operand | Shape              | Notes                                |
+| ------- | ------------------ | ------------------------------------ |
+| `q`     | `[B, Hq, Lq, Dk]`  |                                      |
+| `k`     | `[B, Hkv, Lk, Dk]` |                                      |
+| `v`     | `[B, Hkv, Lk, Dv]` | `Dv` is independent of `Dk`.         |
+| `mask`  | `[B, Hm, Lq, Lk]`  | Additive; `Hm` is 1 or `Hq` (ALiBi). |
+| softcap | scalar             | Optional.                            |
 
 A sparse-attention indexer uses a block-selected form: no mask, the selected block ids and query positions instead. Each row
 visits only the `(K + 1) * ratio` positions of its `K` selected blocks and its own unfinished block. The selection pass forms
-`BlockTopK` and `SelectedAttention` eqns.
+`BlockTopK`, `StableRank` and `SelectedAttention` eqns.
 
 The planner turns the eqn into one generation request (shape, score transform, mask kind, key bound, schedule). One generator
-serves every phase, target and head width. The lane count follows the device's workgroup memory; only a device that cannot hold
-one lane's state gets the typed error `AttentionLds`.
+serves every phase, target and head width. A shape the walk cannot hold gets a typed refusal: `AttentionHeadWidth` for a head
+too wide for the lane run, `AttentionRegisters` for a lane's state over its register file, `AttentionLds` for a combine over
+workgroup memory, and `SubgroupShuffle` where the target has no 32-lane shuffle.
 
 ## The streaming schedule
 
-Decode, and any attention whose rows cannot share key blocks, takes the streaming schedule. One workgroup of `lanes`
-threads runs per (batch row, query head, query row). Each lane strides over the keys with its own
-running state. `lanes` is the widest power of two, at most 64, with `lanes * (dv + 2)` floats fitting workgroup memory.
+Decode, and any attention whose rows cannot share key blocks, takes the streaming schedule. One workgroup runs per (batch
+row, key/value head, query row), serving all `n_rep` query heads of that key/value head.
 
-The online softmax [^onlinesoftmax] keeps three accumulators per lane in LDS:
+- The lanes form clusters of `G`, a power of two at most 32. A cluster walks one key per step, and lane `j` of a cluster owns
+  a contiguous run of `run` key and value channels.
+- Every lane keeps its heads' queries, running maxima `m`, denominators `l` and weighted value sums `o` in registers. A key's
+  score is the lane's partial dot product over its run, then an xor butterfly over the cluster; the online softmax runs
+  redundantly on every lane.
+- One barrier after the key loop separates the walk from the combine. The lanes publish their accumulator runs and their
+  clusters' `(m, l)` into a `[cluster][head][dv + 2]` slab, then merge the clusters and write the output row.
+
+The online softmax [^onlinesoftmax] runs on the lane:
 
 <FlashAttentionDiagram />
 
-```rust
-// Per lane, over its keys:
-let score = softcap_or_identity(dot(q, k[t]) * scale) + mask[t];
-let m_new = max(m, score);
-let rescale = exp(m - m_new);
-let weight = exp(score - m_new);
-l = l * rescale + weight;
-for d in 0..head_dim {
-    o[d] = o[d] * rescale + weight * v[t][d];
-}
-m = m_new;
-// Then one barrier; lanes merge partials weighted by exp(m_i - M).
+```text
+// One key t, in one lane's run:
+score_part = sum over the lane's channels of q[c] * k[t][c]
+score = softcap_or_identity(butterfly_sum(score_part) * scale) + mask[t]
+m_new = max(m, score)
+rescale = exp(m - m_new)
+weight = exp(score - m_new)
+l = l * rescale + weight
+o[c] = o[c] * rescale + weight * v[t][c]
+m = m_new
 ```
 
-- The accumulators live in LDS because private arrays with dynamic indices crash some SPIR-V drivers (RADV).
+- The key loop touches no workgroup memory and no barrier; the combine is one slab.
 - A `-inf` score adds zero weight; a row with no visible key is `0 / 0`, as in the oracle.
-- Peak memory is **O(head_dim)** per workgroup. The same kernel runs on wgpu, raw Vulkan, ROCm and PTX.
+- The workgroup width is a multiple of 32. The planner starts from the device's saturating residency and halves it, in whole
+  subgroups, while the combine slab exceeds workgroup memory.
+- The same kernel runs on wgpu, raw Vulkan, ROCm and PTX.
 
 <details>
-<summary>Bank-conflict swizzle</summary>
+<summary>Bank layout</summary>
 
-When `dv` is a multiple of the 32 workgroup-memory banks, each lane's partial `o` is stored with its channel XORed with
-`lane % 32`. Every lane then uses a different bank, and the footprint stays `lanes * dv` words. A padded stride would also avoid
-conflicts but can cost a resident workgroup per compute unit. The swizzle is in the shared generator, so all schedules use it.
+The tiled schedule pads a fragment tile's rows by 16 bytes and stages tiles in an order that spreads rows over the
+workgroup-memory banks. The streaming schedule keeps its partials in registers, so it has no per-lane bank layout to swizzle.
 
 </details>
 
@@ -101,49 +108,51 @@ share each key load:
 
 - One workgroup serves a block of `br` query positions of one (batch row, key/value head). The `n_rep` query heads
   of the key/value head are packed into the block, so it has `br * n_rep` rows.
-- The block's queries are staged in workgroup memory once. The keys are walked in blocks of `bc` (32 or 16); each
-  block of keys, then of values, is staged once for every row. A two-byte cache (f16 or bf16) is widened to f32 as
-  it is staged.
-- Both products, `S = Q K^T` and `O += P V`, run as per-lane register tiles. The online softmax keeps one running
-  maximum and sum per row; a block that every row sees whole is not masked.
+- The block's queries are staged in workgroup memory once. The keys are walked in blocks of `bc` (the device's
+  calibrated pair, or 16, 32 or 64 for a fragment tiling); each block of keys, then of values, is staged once for
+  every row. A two-byte cache is widened to f32 as it is staged.
+- Both products, `S = Q K^T` and `O += P V`, run as per-lane register tiles, or on the target's matrix fragments
+  when a fragment tiling is chosen. The online softmax keeps one running maximum and sum per row; a block that
+  every row sees whole is not masked.
 - A causal block walks only the keys from its rows' earliest window start to its last row's position, and a live
   length bounds the walk. A key no row of the block sees is never read.
 
 The planner chooses the tiling from the shape and the device:
 
-| Rule | Value |
-| --- | --- |
-| Applies to | More than one query row, dense keys (single, split or paged), any mask but a block selection |
-| Workgroup | The widest of 256, 128 and 64 lanes the device allows; 64 on RADV (Strix Halo), whose wider workgroups lose workgroup-memory writes |
-| Registers | At most the device's accumulator budget per lane across the two tiles (a quarter of the lane's register file; 64 where the device reports none) |
-| Memory | The staged tiles fit the device's workgroup memory |
-| Fill | At least one workgroup per compute unit; otherwise the streaming schedule |
+| Rule       | Value                                                                                                                                                                                    |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Applies to | More than one query row, dense keys (single, split or paged), any mask but a block selection                                                                                             |
+| Workgroup  | Register tilings: whole wave64 widths up to the device's saturating residency (256, 128 or 64 lanes). Fragment tilings: whole 32-lane waves from 512 down to 32                          |
+| Registers  | Register tilings: a quarter of the lane's register file for accumulators (64 where none is reported). Fragment tilings: half for accumulators and held Q; none where no file is reported |
+| Memory     | The staged tiles fit the device's workgroup memory                                                                                                                                       |
+| Fill       | At least one workgroup per compute unit; otherwise the streaming schedule                                                                                                                |
 
-Among the tilings that fit, the widest workgroup wins, then the most rows per block, then the wider key block. The
-numerics are the same online softmax with a different summation order, so results match the oracle within the flash
-tolerance, not bit for bit. Unlike the streaming schedule, a key that one row of a block sees is read by every row of
-it: a non-finite key or value there reaches the rows that cannot see it.
+Among register tilings, the widest workgroup wins, then the most rows per block, then the wider key block, then fewer
+LDS reads. Among fragment tilings, the most rows win, then the narrowest workgroup, then the wider key block, then a
+held Q. A fragment tiling needs a narrowed precision and a device register file; otherwise the exact register tiles
+run. The numerics are the same online softmax with a different summation order, so results match the oracle within the
+flash tolerance, not bit for bit. Unlike the streaming schedule, a key that one row of a block sees is read by every row
+of it: a non-finite key or value there reaches the rows that cannot see it.
 
 ## The block-selected schedule
 
-The selected ids are per query row, so all `n_rep` heads of a key/value head read the same positions. Two schedules exist:
+A sparse-attention indexer supplies, per query row, the ids of the `K` complete blocks it selected and the query
+positions [^nsa]. Query `(b, i)` at position `p` reads the `(K + 1) * ratio` candidates: the keys of its selected
+blocks, then the keys of its own unfinished block. A key counts only when it is at or before `p`. The selected ids are
+per query, not per head, so all `n_rep` heads of a key/value head read the same positions.
 
-| Schedule | When | Shape |
-| --- | --- | --- |
-| **Grouped** | Rows keep the device full (at least two groups per compute unit). | One workgroup per (key/value head, query row), serving all `n_rep` heads. |
-| **Ungrouped** | Decode, or a device whose workgroup memory cannot hold the `n_rep` head lanes. | One workgroup per head, one key per step. |
-
-Grouped loads each selected key and value row once per group [^nsa]. Each step takes one block's keys (up to four), sharing one
-load of `q` and one rescale. The request records the choice (`grouped`). Where a display watchdog bounds a dispatch, a long
-chunk is cut into runs.
+The same clustered walk serves it: one workgroup per (batch row, key/value head, query row), with `(K + 1) * ratio`
+candidates instead of `Lk`. There is no mask operand; the walk reads the selected block ids and the query position. A
+decode row may split its candidates with the split-KV schedule below. Where a display watchdog bounds a dispatch, a long
+run is cut into runs of row groups.
 
 ## Split keys, paged keys and the live length
 
-| Form | Operands | Effect |
-| --- | --- | --- |
-| **Split keys** [^mla] | `k [B, Hkv, Lk, Dk - s]`, `k_shared [B, 1, Lk, s]` | Multi-head latent attention's `concat(k_nope, broadcast(k_pe))` is never built; the shared part is read once per key. |
-| **Paged keys** | Pools `k [S, Hkv, Dk]`, `v [S, Hkv, Dv]`, `I32 read [B, Lk]` | Key `t` of row `b`, head `g` is pool row `read[b, t] * Hkv + g`; no gather or transpose. |
-| **Live length** | `I32 len [B]` | Visits only the first `len[b]` keys, so a step costs the live length, not `cap`. |
+| Form                  | Operands                                                     | Effect                                                                                                                |
+| --------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| **Split keys** [^mla] | `k [B, Hkv, Lk, Dk - s]`, `k_shared [B, 1, Lk, s]`           | Multi-head latent attention's `concat(k_nope, broadcast(k_pe))` is never built; the shared part is read once per key. |
+| **Paged keys**        | Pools `k [S, Hkv, Dk]`, `v [S, Hkv, Dv]`, `I32 read [B, Lk]` | Key `t` of row `b`, head `g` is pool row `read[b, t] * Hkv + g`; no gather or transpose.                              |
+| **Live length**       | `I32 len [B]`                                                | Visits only the first `len[b]` keys, so a step costs the live length, not `cap`.                                      |
 
 **Paged keys** fuse only when the graph proves every word of `read` is a slot of the pool (the map's declared range, enforced at
 bind). Other cached values (latent, indexer, sliding-window) keep the gathered view.
@@ -159,19 +168,19 @@ bind). Other cached values (latent, indexer, sliding-window) keep the gathered v
   witness to be a declared validation output; a declared position slot needs none.
 - Otherwise (score-mask-only graphs, partial guards, unprovable lengths) the capacity form or primitives stay, with unchanged
   results.
-- The generated live kernel is F32 only. A BF16 or F16 chain stays primitives with selects at its own dtype: it runs on ROCm and
-  PTX, and a SPIR-V target refuses the two-byte select with a typed `DtypeLowering`. Generated kernels clamp `len` into
-  `0..=Lk`.
+- The generated live kernel reads the cache through the same f32, f16 or bf16 lane as any attention, and clamps `len` into
+  `0..=Lk` before it bounds the loop.
 
 ## Split-KV decode
 
-Decode launches only `B * n_q_heads` workgroups, which leaves most of a large device idle. The split-KV schedule
-(Flash-Decoding [^flashdecoding]) cuts the keys into at most `splits` shares and runs two launches. The grid is fixed by the
-plan, but the shares are not: each workgroup works out the range its row visits (live length, causal position, window) and cuts
-that range, so a short context in a large cache uses few shares whatever the cache capacity.
+Decode launches one workgroup per (batch row, key/value head), which leaves most of a large device idle when a model has
+few key/value heads. The split-KV schedule (Flash-Decoding [^flashdecoding]) cuts the keys into at most `splits` shares and
+runs two launches. The grid is fixed by the plan, but the shares are not: each workgroup works out the range its row visits
+(live length, causal position, window) and cuts that range, so a short context in a large cache uses few shares whatever the
+cache capacity.
 
 1. **Partials:** one workgroup per (row, split) cuts its row's visited range into `active` balanced shares, at most `splits` and
-   each at least a floor of keys, and a split with a share runs the streaming body over it and writes the unnormalized
+   each at least the share floor, and a split with a share runs the streaming body over it and writes the unnormalized
    `(o[dv], m, l)` to scratch. A split past `active` returns and writes nothing. Split 0 publishes `active` in the row's word
    after the partials, so the scratch needs no initialization.
 2. **Combine:** one workgroup per row merges the `active` partials its row published with the `exp(m_i - M)` weighting and writes
@@ -180,15 +189,16 @@ that range, so a short context in a large cache uses few shares whatever the cac
 The scratch is a plan-local buffer. The buffer plan shares one arena slot across layers, so the arena does not grow with layer
 count. The grid and the share floor are part of the request and the plan key. The planner chooses them as follows:
 
-| Rule | Value |
-| --- | --- |
-| Applies to | Decode (`Lq == 1`) whose rows do not fill the compute units |
-| Grid | At most 16 splits, a cache holding at least 128 keys per split; shares of at least 128 keys |
-| Falls back to streaming | Partial state over the single-buffer limit, or the 2-D fold passing the grid |
+| Rule                    | Value                                                                                                                                                        |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Applies to              | Decode (`Lq == 1`) whose rows do not fill the compute units                                                                                                  |
+| Grid                    | At most the compute units times the launch's resident workgroups, divided over the rows; each share is at least four cluster steps of the row's visited keys |
+| Falls back to streaming | No compute-unit count, fewer than two shares, rows already filling the device, partial state over the single-buffer limit, or the 2-D fold passing the grid  |
 
-A scratch the device cannot allocate is refused with a typed `ScratchBytes`. The combine reassociates float sums, so results
-match the oracle within a tolerance, not bit for bit. The shares depend on the live length alone, so the same live prefix of
-two caches of different capacity produces the same bits whenever both grids hold the shares it needs.
+A scratch over the single-buffer limit falls back to streaming. A plan that reaches validation with one anyway is refused
+with a typed `ScratchBytes`. The combine reassociates float sums, so results match the oracle within a tolerance, not bit for
+bit. The shares depend on the live length alone, so the same live prefix of two caches of different capacity produces the
+same bits whenever both grids hold the shares it needs.
 
 ## KV cache
 
@@ -205,11 +215,11 @@ each layer has one `[pool_slots, kv_heads, head_dim]` pool. Every sequence has a
 `[seqs, cap / 16]` i32 state (`kv.table`) that the device only reads. Each step names the sequence each row continues and
 binds the write map:
 
-| Input | Where | Shape | Meaning |
-| --- | --- | --- | --- |
-| `kv.table` | state, written by the host | `[seqs, cap / 16]` i32 | Logical block to pool block, per sequence. |
-| `state_read` | `Slot::Activation` | `[rows]` i32 | The sequence each row continues. |
-| `write` | `Slot::WriteMap` | `[rows * tokens]` i32 | New token to pool slot, or -1 for padding. |
+| Input        | Where                      | Shape                  | Meaning                                    |
+| ------------ | -------------------------- | ---------------------- | ------------------------------------------ |
+| `kv.table`   | state, written by the host | `[seqs, cap / 16]` i32 | Logical block to pool block, per sequence. |
+| `state_read` | `Slot::Activation`         | `[rows]` i32           | The sequence each row continues.           |
+| `write`      | `Slot::WriteMap`           | `[rows * tokens]` i32  | New token to pool slot, or -1 for padding. |
 
 - The host writes only the table entries a sequence gained since it last wrote its row. A step that crosses no block boundary writes no table byte, and a step's inputs do not grow with the capacity.
 - The table is declared in `[0, pool_blocks)` and the executor checks every word the host writes against it, so a block outside the pool is a typed refusal before any step reads it.
@@ -221,11 +231,11 @@ binds the write map:
 
 The cache stores f16 by default, half the bytes of f32, as llama.cpp does. Attention computes in f32 whatever is stored.
 
-| Dtype | Use |
-| --- | --- |
-| `f16` | The default. |
+| Dtype  | Use                                                                                                                                                         |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `f16`  | The default.                                                                                                                                                |
 | `bf16` | Same size as f16, wider range, fewer mantissa bits. Not on wgpu or Vulkan: SPIR-V has no bf16 type, so the planner refuses it with a typed `DtypeLowering`. |
-| `f32` | The exact reference, twice the bytes. |
+| `f32`  | The exact reference, twice the bytes.                                                                                                                       |
 
 The dtype a driver runs comes from, in order: an explicit option (`DriverOptions::kv_dtype`, `--kv-dtype` on the server and the
 benchmark runner), the model's own preference (`ModelConfig::kv_dtype`), then f16. A family whose cache is read by contractions,
@@ -256,7 +266,7 @@ is unchanged.
 - **Widths.** The value width is independent of the key width, and a split key is a first-class operand layout. The matcher
   declines a chain whose key or value the typing rule cannot type, such as a single key head the matmul merely broadcasts.
 - **Softcap.** Part of the score transform on every phase.
-- **Head width.** No fixed limit: the lane count follows workgroup memory, so a 512-wide head runs everywhere with fewer lanes.
+- **Head width.** No fixed limit: a wider head takes a longer lane run, up to a 32-lane cluster; a head the run cannot cover is refused with `AttentionHeadWidth`.
 
 More in [Crates and implementation details](./implementation).
 

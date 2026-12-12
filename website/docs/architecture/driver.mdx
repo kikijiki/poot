@@ -14,7 +14,7 @@ The `Driver` turns a [`ModelHandle`](./registry.mdx) and an executor into genera
 
 A new driver is `Driver<Unprepared>`. `prepare` takes it by value and returns the `Driver<Serving>`, so `open`, `step`, `commit` and `release` do not exist before it. A refused `prepare` hands the unprepared driver back with the typed error.
 
-- **One executable.** The handle's weights load into the executor once. Each specialization is an entry on it, keyed by `(program, StepShape, EntrySuffix, carried inputs)`.
+- **One executable.** The handle's weights load into the executor once. Each specialization is an entry on it, keyed by model role, program, `StepShape`, `EntrySuffix`, adapter generation, carried inputs and chain position.
 - **No re-specializing.** Token ids, positions, seeds and sampler parameters are bound inputs. Capacity is part of the shape.
 - **One compile path.** `Model::trace` builds the graph, the sampling suffix is appended, and the shared compiler for the executor's target compiles it.
 - **Fixed set.** `prepare` warms every admitted entry, so a serving step compiles nothing. An entry is never replaced, and one over the entry-count or retained-byte limit is a typed refusal.
@@ -37,7 +37,7 @@ A sequence that carries request inputs bypasses the prefix cache, which keys on 
 
 ## What composes
 
-Features of the driver and of a request (draft policy, placement, recurrent state, adapter, request inputs, resuming a sequence, the paged pool) are checked against one compatibility table. A refused pair is one typed `Incompatible` error naming both features and the reason. No other per-pair check exists.
+Features of the driver and of a request are checked against one compatibility table: draft policy (prompt lookup, draft model, MTP), placement (pipeline, tensor parallel, width split), recurrent state in the served model or the draft, explicit verify windows, adapters, request inputs, resuming a sequence, encode steps, the paged pool and chained decode. A refused pair is one typed `Incompatible` error naming both features and the reason. No other per-pair check exists.
 
 The CPU oracle is a test-side reference, not an executor the driver can choose.
 

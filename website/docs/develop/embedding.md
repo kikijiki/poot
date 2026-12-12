@@ -52,7 +52,7 @@ Accessors after load: `handle.config()` (family, vocabulary, positions, end-of-s
 
 ## Generate
 
-`Driver::new` runs one model on one device. `Driver::placed` runs it over a device group (`open_group` for a layer pipeline or tensor-parallel group on a backend whose devices copy to one another, today `ptx`) or a width split (`open_split` for `Placement::ByStepWidth`), each device fitted against its own memory by `capacity::Planner::new(handle, targets, placement)`.
+`Driver::new` runs one model on one device. `Driver::placed` runs it over a device group (`open_group` for a layer pipeline or tensor-parallel group on a backend whose devices copy to one another, today `ptx`) or a width split (`open_split` for `Placement::ByStepWidth`). A `capacity::Planner` fits each device against its own memory.
 
 `open_executor` takes `Wgpu`, `Rocm`, `Ptx`, `Vulkan` (raw Vulkan), `Vpu` or `Xdna` (in builds with those features), or `Auto`: PTX if a CUDA device opens, else ROCm, else wgpu. `Auto` never picks `Vulkan`, `Vpu` or `Xdna`. Then generate:
 

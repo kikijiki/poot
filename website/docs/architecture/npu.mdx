@@ -6,814 +6,322 @@ sidebar_position: 13
 
 # NPU Offload
 
-This page states what the two experimental NPU devices run, with their numerical contracts and refusals.
+poot can run part of a model step on an NPU: AMD XDNA2 or Intel NPU4 (Lunar Lake). Both are experimental and
+correctness-scoped. No model is served on either alone. An NPU runs a narrow set of programs through the ordinary
+pipeline, and the supported serving use is a width split: prefill on the NPU, decode on a GPU.
 
-:::note[Experimental, correctness-scoped]
-AMD's XDNA2 and Intel's NPU4 (Lunar Lake) each run a narrow set of programs through the ordinary pipeline. No model is
-served on either alone. Each is a `Device` in `poot-npu`, which `--backend` names in a build with its feature:
+| Device     | `--backend` | Cargo feature | Dev shell                 | Verified serving path                                    |
+| ---------- | ----------- | ------------- | ------------------------- | -------------------------------------------------------- |
+| AMD XDNA2  | `xdna`      | `xdna`        | `nix develop .#npu`       | Library width split: XDNA2 prefill, ROCm decode          |
+| Intel NPU4 | `vpu`       | `vpu`         | `nix develop .#npu-intel` | Server and library width split: NPU prefill, iGPU decode |
 
-- XDNA2: `--backend xdna`, the `xdna` feature, under `nix develop .#npu`.
-- Intel: `--backend vpu`, the `vpu` feature, under `nix develop .#npu-intel`.
+Both are `Device`s in `poot-npu`. `--backend auto` never selects an NPU. The planner decides per equation, so a
+model with an unsupported op fails at planning with a typed refusal, not at run time. The generated
+[XDNA2 table](../develop/supported-models.md#xdna2-npu) lists the ops the planner admits for `xdna`; the
+[Intel NPU](#intel-npu) section lists them for `vpu`.
 
-Prefill on an NPU with another device decoding from its KV cache is the [width split](#width-split). Over the Intel NPU,
-`poot-serve` and the library driver generate tokens with shared state. Over AMD XDNA2, `--wide-device xdna` opens the
-NPU with configured step widths, `XdnaDevice` runs programs with more than 16 distinct linked regions within the part's
-16 hardware contexts via a bounded 16-slot resident context table with schedule-aware eviction, and the library driver
-runs end-to-end Qwen2.5-0.5B width splits over XDNA2 prefill and ROCm decode over zero-copy shared dma-buf KV homes
-(paged serving over `poot-serve` is not yet verified on XDNA2). The generated
-[XDNA2 table](../develop/supported-models.md#xdna2-npu) lists the ops the planner admits.
+Use a split to run a supported model's prefill on an NPU while a GPU decodes. It is experimental: on Intel it
+accelerated prefill in the measured cases, while XDNA2 prefill is correctness-scoped and much slower than the GPU.
+Decode stays on the GPU, and a split serves generation only.
+
+:::note[Experimental]
+No model is served on either NPU alone. Paged serving over `poot-serve` is not verified on XDNA2; the Intel NPU
+split is verified in both the server and the library.
 :::
+
+The [internals page](./npu-xdna2-internals.mdx) holds the implementation detail: the XDNA2 core ABI, matrix
+fragments, per-op contracts and measurements, and the Intel NPU's narrowing and cache rules.
 
 ## Width split
 
-Experimental. `poot-serve --wide-device DEVICE --wide-from N` splits one model over two devices by step width. The
-wide device, `DEVICE`, runs the earlier pieces of a prompt, those of at least `N` tokens per sequence; `--backend`'s
-device, the narrow one, runs everything else: shorter pieces, each prompt's last token, every decode step and every
-verify window. For an Intel NPU prefill with an iGPU decode:
+`poot-serve --wide-device DEVICE --wide-from N` splits one model over two devices by step width. The library
+equivalent is `open_split` with `Placement::ByStepWidth`.
+
+- The wide device, `DEVICE`, runs the earlier pieces of a prompt: pieces of at least `N` tokens per sequence.
+- The narrow device, `--backend`'s device, runs everything else: shorter pieces, each prompt's last token, every
+  decode step and every verify window.
+- All sampling runs on the narrow device. The wide device never picks a token; the greedy pick its programs carry
+  produces output nothing reads.
 
 ```sh
 poot-serve --backend wgpu --wide-device vpu --wide-from 2 \
     --wide-step-widths 64,128 --wide-blob-cache DIR MODEL
 ```
 
-- **The wide device never picks a token.** The driver keeps a prompt's last token (its last granule, for a model that
-  prefills in granules) out of the wide pieces, and the narrow device runs it and picks the first token: one step of
-  the narrow device's own before that token. All sampling runs on the narrow device, so the wide one needs no sampling
-  head beyond the greedy pick its programs carry, whose output nothing reads. `N` is at least 2.
-- `DEVICE` is `wgpu`, `rocm`, `ptx`, `vulkan`, `vpu` or `xdna` (not `auto`). Both NPUs require `--wide-step-widths`;
-  only the Intel NPU takes `--wide-blob-cache` (XDNA2 uses poot's own kernel cache, and has no F16 so runs over it use
-  BF16 checkpoints).
-- At most one of the two devices may have memory of its own, as a discrete GPU does. Nothing a runtime reports shows
-  two such devices to be two GPUs, and one GPU opened as both would be admitted against its free memory twice. The
-  check relies on the memory a runtime reports: a discrete AMD card that ROCm reports as host memory is not caught.
-- Where one device can export an allocation of the host's memory and the other import it, each carried state whose
-  stored form agrees on both devices has one home that both address: nothing is copied and no handoff runs. Today that
-  covers both the Intel NPU beside an Arc iGPU over wgpu on Lunar Lake and AMD XDNA2 beside a Radeon iGPU over ROCm on
-  Strix Halo ([shared state](#shared-state)).
-- Otherwise each device holds the carried state in a home of its own, and a planned handoff copies the rows a step reads
-  from the other one through host memory.
-- An Intel or AMD NPU prepares only the step widths it is configured with (`--wide-step-widths`), counted as rows times
-  tokens. The driver feeds it those widths alone, and batches rows on it only where the product is one of them.
-- An Intel NPU keeps the graphs its compiler builds in the directory `--wide-blob-cache` names, so a later start loads
-  them instead of compiling ([blob cache](#blob-cache)). The split is refused without one, from the server or the
-  library.
-- The server fits a split like any placement: a candidate shape that planning or admission cannot hold is passed over
-  for a smaller one. It holds the host's memory, less an 8 GiB host reserve and each host-memory device's support
-  reserve, to what the devices in it and the host staging take together.
-- A split serves generation only: no embedding request, no draft model, no `--draft-mtp` and no adapter.
-- A model either device refuses fails startup with the planner's typed refusal. Nothing runs elsewhere instead.
+The driver keeps a prompt's last token, or its last granule for a model that prefills in granules, out of the wide
+pieces. The narrow device runs that token and picks the first output token, so all sampling stays on the narrow
+device. On a prompt a little longer than a wide width, this adds one one-token narrow step before the first token.
 
-A split over two GPU backends serves. It was checked on one AMD iGPU (Strix Halo), with `--wide-device vulkan` beside
-`--backend wgpu`: a greedy completion of a 181-token prompt gave the same 32 tokens as the one-device wgpu server.
+| Setting              | Rule                                                                                                                                                                                                            |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--wide-from N`      | At least 2.                                                                                                                                                                                                     |
+| `DEVICE`             | `wgpu`, `rocm`, `ptx`, `vulkan`, `vpu` or `xdna`; not `auto`.                                                                                                                                                   |
+| `--wide-step-widths` | Required for `vpu` and `xdna`, rejected for every other device. Widths are powers of two and count rows times tokens. An NPU prepares only these widths and batches rows only where the product is one of them. |
+| `--wide-blob-cache`  | Required for `vpu`, rejected for every other device; a missing one is refused by the server and the library. XDNA2 uses poot's own kernel cache.                                                                |
+| Model precision      | XDNA2 has no `F16`; the verified split uses a `BF16` checkpoint.                                                                                                                                                |
+| Own memory           | At most one of the two devices may have memory of its own, as a discrete GPU does.                                                                                                                              |
+| Carried state        | Shared if one device can export host memory and the other import it; otherwise a planned handoff through host memory.                                                                                           |
+| Serving surface      | Generation only: no embedding request, no draft model, no `--draft-mtp` and no adapter.                                                                                                                         |
+| Model refusal        | A model either device refuses fails startup with the planner's typed refusal. Nothing runs elsewhere instead.                                                                                                   |
 
-### Over the Intel NPU
+At most one device may have memory of its own because nothing a runtime reports shows two such devices to be two
+GPUs, and one GPU opened as both would be admitted against its free memory twice. The check relies on the memory a
+runtime reports: a discrete AMD card that ROCm reports as host memory is not caught.
 
-`poot-serve` and the library driver run the split over the Intel NPU and an iGPU. It was checked on one Lunar Lake
-laptop, the NPU as the wide device and the Arc iGPU over wgpu as the narrow one, with Qwen2.5-0.5B (its F16 GGUF), the
-NPU configured for steps of 64 and 128 tokens.
+Where one device can export an allocation of the host's memory and the other import it, each carried state whose
+stored form agrees on both devices has one home both address: nothing is copied and no handoff runs. Today that
+covers the Intel NPU beside an Arc iGPU over wgpu on Lunar Lake and XDNA2 beside a Radeon iGPU over ROCm on Strix
+Halo ([shared state](#shared-state)). Otherwise each device holds its own home and a planned handoff copies the
+rows a step reads through host memory.
 
-- **The server.** `poot-serve --wide-device vpu` answers five completions of 32 tokens with the same text as the
-  all-iGPU server: greedy over a prose and a counting prompt, greedy with logprobs (the same token strings), a seeded
-  nucleus draw, and a seeded draw with presence and frequency penalties. Each prompt runs on the NPU in a piece of 128
-  and a padded piece of 64, and on the iGPU for its last token and every decode step.
-- **The library**, over contiguous KV. Two prompts of 193 tokens, one of prose and one that counts, run on the NPU in
-  pieces of 128 and 64 tokens, the iGPU runs the last token and decodes from the KV cache the NPU wrote with nothing
-  copied, and the 32 greedy tokens equal the all-iGPU run's. On the prose prompt the KV cache the iGPU reads is within
-  2.1e-2 of the iGPU's own prefill, relative to the largest value of each head in each tensor (tested to 4e-2).
-- **Two sequences** prefilling together over a paged pool: configured for 64 alone, each piece runs on the NPU one row
-  at a time; configured for 64 and 128 with two-row buckets, their 128-token pieces run one row at a time and their
-  64-token pieces step together in one 128-wide two-row replay on the NPU, while the iGPU runs both rows' last tokens
-  and decode steps together, with the all-iGPU run's tokens.
+The server fits a split like any placement: a candidate shape that planning or admission cannot hold is passed
+over for a smaller one. It holds the host's memory, less an 8 GiB host reserve and each host-memory device's
+support reserve, to what the devices in it and the host staging take together.
 
-Equal tokens are a result on those prompts, not a promise. Every token is the iGPU's pick, but over a KV cache the NPU
-computed in FP16, so where two logits nearly tie it can differ from the all-iGPU run's.
+A split over two GPU backends serves. It was checked on one AMD iGPU (Strix Halo), with `--wide-device vulkan`
+beside `--backend wgpu`: a greedy completion of a 181-token prompt gave the same 32 tokens as the one-device wgpu
+server.
 
-Time to first token, in a release build, one run on a shared laptop, a cache of 1088 positions, timed before the split
-kept each prompt's last token for the iGPU (so those 128-, 512- and 1024-token prompts ran 1, 4 and 8 NPU pieces of 128
-with no iGPU step before the first token):
-
-| Prompt tokens | All-iGPU, warm | Split, warm | Split, first request |
-| --- | --- | --- | --- |
-| 128 | 227 ms | 54 ms | 599 s, the NPU compiling |
-| 512 | 0.91 s | 0.13 s | 1.3 s, from cached NPU blobs |
-| 1024 | 1.8 s | 0.24 s | 1.4 s, from cached NPU blobs |
-
-- Keeping each prompt's last token for the iGPU adds one one-token iGPU step before the first token on prompts of 129,
-  513 and 1025 tokens (about 23 ms warm, plus preparing that entry on a driver's first request). On a 128-token prompt
-  with widths 64 and 128, the 127 tokens before the last pad to two NPU pieces of 64 over a paged cache, and run as one
-  NPU piece of 64 plus 63 one-token iGPU steps (64 with the last token) over a contiguous cache.
-- The all-iGPU run prefills in batched pieces of 128 tokens. Its first request at each length took 2.0 to 2.9 s.
-- A first start pays the NPU's compiles once. Two starts were timed in that earlier arrangement, each a process of its
-  own that opened the split with the same blob cache directory and ran one 128-token NPU piece, from before the open to
-  the first token, model loading apart. Over an empty directory (and an empty iGPU kernel cache) it took 607 s, nearly
-  all of it in the NPU's compiler. The second start loaded the one blob the first left (23 MB), compiled nothing on the
-  NPU and took 1.3 s.
-- Nothing is copied between the devices. Warm, the second token followed the first by 23 ms at 128 and 512 prompt tokens
-  and 28 to 29 ms at 1024, and the third followed the second by 23 to 25 ms, against about 23 ms on the all-iGPU run.
-
-### Over AMD XDNA2
-
-The library driver (`open_split` and `Driver::placed` with `Placement::ByStepWidth`) runs the contiguous-KV width split
-over AMD XDNA2 and AMD ROCm. It was checked on one Strix Halo workstation, the XDNA2 NPU (`/dev/accel/accel0`) as the
-wide device (`step_widths = [64, 128]`, `wide_from = 2`) and the Radeon 8060S iGPU (`gfx1151`) over ROCm as the narrow
-one, with Qwen2.5-0.5B-Instruct (its `BF16` safetensors checkpoint) over a `BF16` KV cache in zero-copy shared dma-buf
-homes (exported by ROCm, imported by XDNA2). Paged serving over `poot-serve` on XDNA2 is not yet verified.
-
-- **Exact tokens with zero-copy shared KV.** Two prompts of 193 tokens, one of prose and one that counts, run at
-  contiguous capacity `264` (a non-camping head stride on Strix Halo's 16 DRAM channels: `33,792 B`, alias factor 4, and
-  a multiple of 8 for the AIE2p matrix unit). XDNA2 runs the 128- and 64-token pieces directly into the 48 shared KV
-  homes (`0` handoff entries, `0` host staging bytes); ROCm then runs the prompt's last token and 31 one-token decode
-  steps over the same homes, producing the exact 32 greedy tokens of the all-ROCm run on both prompts.
-- **Shared KV parity.** On the prose prompt, every element of ROCm's 48 `BF16` KV states across all 193 prompt
-  positions is finite and within `2.81e-2` (worst head: `kv.l14.v` head 0) of the all-ROCm prefill's KV, relative to
-  the largest value of each head in each tensor (tested to `4e-2`).
-- **DRAM-channel stride interaction.** A contiguous KV capacity whose head stride camps on Strix Halo's 16 DRAM
-  channels (such as `256` or `1088` positions of 64-dim `BF16`) is padded by `+1` position on ROCm while XDNA2 stores
-  only the declared extent, so the planner intentionally falls back to a host-staged handoff on those KV caches while
-  still sharing non-camping states (`sampler.history`). Choosing a non-camping contiguous capacity (`capacity % 16 == 8`
-  for 64-dim `BF16`, such as `264` or `1096`) lets every carried state share one home with zero staging copy.
-
-Equal tokens are a result on those prompts, not a promise. Every token is ROCm's pick from its own logits, over a KV
-cache XDNA2 computed under its `BF16` matrix-unit and AIE pointwise contracts, so where two logits nearly tie it can
-differ from the all-ROCm run's.
-
-Time to first token, in a release build, one uncontended run on Strix Halo, measured over the earlier 1088-position
-host-staged baseline with prompts of 129, 513 and 1025 tokens (1, 4 and 8 XDNA2 pieces of 128 tokens plus one ROCm
-last-token step, against all-ROCm batched 128-token prefill):
-
-| Prompt tokens | All-ROCm, warm | Split, warm | Split, first request (warm cache) |
-| --- | --- | --- | --- |
-| 129 | 15.1 ms | 170.6 s | 173.6 s (188.1 s compiling new 1088-position regions) |
-| 513 | 55.5 ms | 682.3 s | 702.1 s |
-| 1025 | 92.4 ms | 1384.4 s | 1386.1 s |
-
-- All three prompt lengths produced the exact tokens of the all-ROCm run.
-- At capacity 1088 in that staged baseline, the `XDNA2 -> ROCm` handoff moved `15,192,576` bytes (`48` `BF16` KV states
-  plus `sampler.history`) in `869` to `874 ms` warm (`876` to `948 ms` on a driver's first request). With shared dma-buf
-  homes at a non-camping capacity, zero handoff entries are prepared and zero bytes are staged (`~4` to `15 us`
-  calibrated host-wait ordering cost per direction).
-- After prefill, ROCm decoded at its native rate: `6.7` to `7.2 ms` for the last-token pick and `6.3` to `7.0 ms` per
-  decode token, against `6.0` to `7.1 ms` on the all-ROCm run (all-ROCm's first request at each length took `2.1` to
-  `5.0 s`).
-- XDNA2 prefill is correctness-scoped and far slower than ROCm (`~170 s` per 128-token piece at 1088 positions): scalar
-  AIE cores run non-matmul ops, 1,400+ regions cycle through 16 hardware contexts with eviction, and each region copies
-  through host staging arenas.
+![Width split: prompt pieces of at least --wide-from tokens run on the wide NPU, the last token and every decode step run on the narrow device, and both read shared KV state](/img/architecture/npu-width-split.png)
 
 ### Shared state
 
-On both Lunar Lake and Strix Halo, the NPU and the iGPU share one copy of each carried state in unified host memory:
+On both Lunar Lake and Strix Halo, the NPU and the iGPU can share one copy of each carried state in unified host
+memory when its stored form agrees on both devices.
 
-- **Lunar Lake (Intel NPU -> Arc iGPU over wgpu).** The NPU allocates in host memory (`zeMemAllocHost`) and exports a
-  dma-buf, which the iGPU imports through Vulkan external dma-buf memory. Importing the NPU's pointer itself is not
-  possible: it is a mapping of the NPU driver's device file, which the GPU driver cannot pin, and Vulkan loses the
-  device on trying. Every step of the iGPU takes the cache from the foreign queue family and gives it back; the NPU's
-  caches are snooped, so it does nothing. On the test laptop an exchange from the NPU to the iGPU was about `0.1 ms`,
-  and the other way about `0.4 ms`.
-- **Strix Halo (AMD ROCm -> AMD XDNA2).** KFD rejects foreign `amdxdna` dma-buf imports from its kernel ioctl, so
-  sharing runs in the reverse direction: ROCm allocates the home in unified host memory and exports `(fd, offset)` via
-  `hsa_amd_portable_export_dmabuf` (preserving ROCr's backing TTM slab offset), and XDNA2 imports the dma-buf via
-  `xrt::bo(device, fd)` at that byte offset with zero copy. Vulkan (`wgpu`) also imports ROCm's dma-buf exports at both
-  zero and non-zero offsets. Coherency relies on the `HSA_FENCE_SCOPE_SYSTEM` acquire and release fences on ROCm's AQL
-  batch boundaries and coherent host-mapped pages on `amdxdna`, adding zero extra visibility operations
-  (`visibility_ns = 0` on both devices). On the Strix Halo workstation, open-time calibration measured an exchange cost
-  of about `4.3 us` from ROCm to XDNA2 and `7.7` to `15.3 us` from XDNA2 to ROCm.
-- **Ordering, lifetime, and costing.** The two drivers share no event, so the host waits for the writing device before
-  submitting the reading one. Each shared allocation lives until the last buffer or recording over it on either device
-  is dropped, and is charged once, by its exporter. Both devices calibrate their staging bandwidth, visibility cost, and
-  completion-wait latency when they open, and the planner costs both shared exchanges and staged fallback routes from
-  those measurements.
+| Platform   | Direction                       | Mechanism                                                                                                                                                 | Exchange cost                                            |
+| ---------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| Lunar Lake | Intel NPU to Arc iGPU over wgpu | The NPU allocates in host memory (`zeMemAllocHost`) and exports a dma-buf; the iGPU imports it through Vulkan external dma-buf memory.                    | About `0.1 ms` NPU to iGPU, `0.4 ms` the other way       |
+| Strix Halo | AMD ROCm to XDNA2               | ROCm allocates and exports `(fd, offset)` with `hsa_amd_portable_export_dmabuf`; XDNA2 imports with `xrt::bo(device, fd)` at that byte offset, zero copy. | `4.3 us` ROCm to XDNA2, `7.7` to `15.3 us` the other way |
+
+Importing the Intel NPU's pointer itself is not possible: it is a mapping of the NPU driver's device file, which
+the GPU driver cannot pin, and Vulkan loses the device when it tries. Every iGPU step takes the cache from the
+foreign queue family and gives it back; the NPU's caches are snooped, so it does nothing.
+
+On Strix Halo, KFD rejects foreign `amdxdna` dma-buf imports from its kernel ioctl, so sharing runs in the reverse
+direction. The export preserves ROCr's backing TTM slab offset, and Vulkan (`wgpu`) also imports it at zero and
+non-zero offsets. Coherency relies on the `HSA_FENCE_SCOPE_SYSTEM` acquire and release fences on ROCm's AQL batch
+boundaries and coherent host-mapped pages on `amdxdna`, adding zero visibility operations (`visibility_ns = 0` on
+both devices).
+
+The two drivers share no event, so the host waits for the writing device before submitting the reading one. Each
+shared allocation lives until the last buffer or recording over it on either device is dropped, and is charged
+once, by its exporter. Both devices calibrate their staging bandwidth, visibility cost and completion-wait latency
+when they open, and the planner costs both shared exchanges and staged fallback routes from those measurements.
 
 ## AMD XDNA2
 
+XDNA2 programs run through the ordinary pipeline: `poot-codegen` compiles each core with Peano, `poot-npu` links a
+region with IRON into an xclbin and instruction stream, the shared `Engine` loads it, and `XdnaDevice` runs it
+through XRT. There is no second executor and no graph matcher. `poot-npu-artifacts` holds the host side of a
+compiled artifact (XDNA2 and Intel); the planner and engine know no vendor. The tools are pinned to one mlir-aie
+release and one Peano source revision, and a driver from another checkout is a typed refusal before anything runs;
+the [internals page](./npu-xdna2-internals.mdx#toolchain-pin) holds the pin and its refusals.
+
 ### How a program runs
 
-XDNA2 firmware and `amdxdna` enforce a device-global limit of 16 simultaneous `xrt::hw_context` handles. The compiler
-groups planned equations into **regions**, each one linked artifact and one run per step, and `XdnaDevice` serves
-programs with arbitrarily many distinct regions within that 16-context budget:
+XDNA2 firmware and `amdxdna` enforce a device-global limit of 16 simultaneous `xrt::hw_context` handles. The
+compiler groups planned equations into **regions**, each one linked artifact and one run per step, and `XdnaDevice`
+serves programs with arbitrarily many distinct regions within that 16-context budget. Contexts open on demand, and
+past the budget replay evicts one non-wedged context per miss by cyclic Belady next-use over the recording's
+schedule (LRU outside a recording), avoiding the about `74.5 ms` 0-to-1 power-gating cliff.
 
-- **Load-time registration without context slots.** `XdnaDevice::load_kernel` parses the xclbin, checks the kernel entry
-  name and declared argument count, and registers the xclbin with XRT while opening zero hardware contexts. Corrupt or
-  mismatched artifacts fail at load time, never at replay.
-- **Bounded 16-slot resident context table.** Hardware contexts open on demand into a 16-slot table. At record time,
-  dispatches pre-warm contexts and build their `xrt::run` handles while headroom remains, so programs of at most 16
-  distinct regions build zero run handles during replay. When a program exceeds 16 distinct regions, replay evicts one
-  non-wedged resident context per miss using cyclic Belady next-use distance over the recording's static dispatch schedule
-  (LRU outside a recording), dropping every `xrt::run` before destroying the `xrt::hw_context` so the driver releases
-  the hardware-context slot synchronously. Single-victim eviction keeps the remaining contexts open (avoiding the
-  ~74.5 ms 0-to-1 power-gating cliff) and retries eviction if another process holds global slots.
-- **Per-`(recording, kernel)` shared staging arenas.** Because replay is synchronous, every dispatch of the same kernel
-  inside one recording shares one set of host staging arenas and one cached `xrt::run` while resident, cutting staging
-  buffer count and memory on multi-layer models.
-- **Failure isolation.** A timed-out or failed run marks its active slot wedged (never evicted or destroyed), poisons the
-  device, and quarantines its buffers and staging arenas.
-- **Region packaging.** Each equation is a Peano core object on its own compute tile. An equation that has to be cut into
-  several runs on one tile or over several tiles - a [matmul](#verified-matmul), a [greedy pick](#verified-greedy-pick),
-  or an elementwise op, cast, reduction, norm or [movement op](#verified-movement-and-state-writes) whose tensors exceed
-  tile memory or a tile's two input streams - is a region of its own.
-- Values read only inside the region move tile to tile and never reach host memory.
-- A region closes where the next equation would break a measured bound:
-
-| Bound | Limit |
-| --- | --- |
-| Compute tiles | 32 |
-| Host streams | 16 in, 16 out, 2 per tile |
-| Tile-local bytes | 64512 |
-| Core stack | 1024 per tile, 896 of them for a kernel |
-| Host transfer loops | At most 4, and the outermost of 4 (or an outermost zero-stride repeat loop) at most 64 times. A zero stride is accepted only on the outermost loop. Unless the inner loops form one contiguous run: 1023 elements in each loop but the outermost (and in a lone strided loop), strides of 2^20 |
-
-An artifact at a bound links and runs. The compiler splits a program there, or refuses an equation that fits no region with
-a typed limit. Past most bounds the toolchain refuses the artifact itself, but not past two of them, which only poot's own
-checks hold:
-
-- A four-loop transfer whose outermost loop runs 65 times links, runs and delivers wrong elements with no error
-  (measured).
-- A kernel past its stack would overwrite the FIFO buffers above it.
-
-Twenty equations with twenty distinct shapes run in three contexts.
-
-`poot-codegen` compiles each core with Peano, `poot-npu` links a region with IRON into an xclbin and instruction stream, the
-shared `Engine` loads it, and `XdnaDevice` runs it through XRT. There is no second executor and no graph matcher.
-`poot-npu-artifacts` holds the host side of a compiled artifact (XDNA2 and Intel); the planner and engine know no vendor.
-
-The IRON link driver is part of the compiler, but `nix develop .#npu` supplies it from the checkout the shell was entered
-in. The compiler runs only the driver whose source it was built with, and compares their content, not a version number. A
-driver from another checkout, or from a shell entered before the driver changed, is a typed refusal that names both
-revisions, before anything is compiled, linked or served from the cache. To clear it, enter the shell again in the
-checkout that built the program, or rebuild there.
-
-The tools under the driver are pinned too: one mlir-aie release and one Peano source revision, recorded in
-`crates/poot-npu/aie-toolchain.pin`. The pin is compiled into the program, and the shell is built only from packages that
-match it. A driver that states another release or revision is a typed refusal that names it, at the same point. So is a
-`POOT_AIE_LLC` that is not, byte for byte, the `llc` of the driver's Peano.
-
-The pin names versions, not content. A repackaged or rebuilt mlir-aie that reports the same version passes, and so does a
-rebuilt Peano of the same revision. The LLVM libraries that `llc` loads are not compared either.
-
-### Core ABI: element types and rounding
-
-A region's core and host buffers hold `F32`, `I32` or `BF16`, each as stored. Nothing widens a `BF16` buffer on the way
-to a core.
-
-- **Four-byte transfers.** The DMA engines move whole 4-byte units, which is two `BF16` elements. A `BF16` tensor with an odd
-  innermost extent is a typed refusal when its binding is built, before anything is linked. So is a link recipe whose FIFO or
-  host transfer would split a unit.
-- **Host buffers.** Tensors share one host buffer per direction and element type. The device binds at most five. A region
-  that needs more is refused by that limit.
-- **Rounding.** Every core sets its rounding mode to nearest, ties to even, as its first instruction. On a new hardware
-  context the mode is toward minus infinity, and a mode one run sets is still there at the next. A float converted to
-  `BF16` rounds once in that mode. An integer converts through `F32` first, so one above 2^24 rounds twice.
-- **No scalar `BF16` arithmetic.** A core loads, stores, selects and converts `BF16` values, and multiplies them in a
-  [matrix fragment](#matrix-fragments). Every operator on a `BF16` value is a typed refusal, because no numerical contract
-  covers one.
-- **Stack.** Before linking, the compiler reads the frame size of every core object. It refuses an object whose frames,
-  plus the deepest compiler runtime routine it calls, are over 896 bytes (128 bytes are kept for the core's own `main`).
-  It also refuses an object that calls a routine whose stack was not measured.
-
-Verified on hardware, in a core handed to the compiler as a kernel body:
-
-- A cast from `F32` to `BF16` equals the CPU oracle bit for bit. The 2048 inputs cover ties, both signs, overflow to
-  infinity, subnormals (kept, not flushed), infinities and a sweep of other values. `NaN` inputs were not tested.
-- A copy of `BF16` buffers returns all 65536 bit patterns unchanged.
-
-This is the compiler's ABI, not model support. The planner admits `BF16` operands for XDNA2 in a
-[cast to `F32`](#verified-pointwise-f32-ops), a [matmul](#verified-matmul) (as either operand, and as the result of a
-`BF16` matmul under `narrow`), and the [movement and state-write ops](#verified-movement-and-state-writes) (`reshape`,
-`broadcast`, `transpose`, `slice`, `concat`, `gather`, and `dynamic_update_slice` including `F32` updates rounded to
-`BF16` KV state).
+Corrupt or mismatched
+artifacts fail at load, never at replay; a timed-out or failed run marks its slot wedged, poisons the device and
+quarantines its buffers. An equation is a Peano core object on its own compute tile, and a region closes where the
+next equation would break a measured bound. The
+[internals page](./npu-xdna2-internals.mdx#how-a-program-runs) lists those bounds, the region packaging rules and
+the rest of the context budget.
 
 ### Matrix fragments
 
-An XDNA2 core has a matrix unit for one tile, `C[4, 8] += A[4, 8] x B[8, 8]`, with `BF16` operands and `F32` accumulators.
-The compiler lowers it to eight multiply-accumulates, one for each step of the contracted extent, in order.
+An XDNA2 core has a matrix unit for one tile, `C[4, 8] += A[4, 8] x B[8, 8]`, with `BF16` operands and `F32`
+accumulators, lowered to eight multiply-accumulates, one for each step of the contracted extent. A kernel body
+states it with the kernel IR's fragment statements, the ones the GPU matrix units use, and the reference CPU
+interpreter runs them too. Other tile shapes, `F16` operands and fragments staged in workgroup memory are typed
+refusals. The [internals page](./npu-xdna2-internals.mdx#matrix-fragments) covers accumulator loading, element
+addressing, the unit's rounding and what was verified.
 
-- A kernel body states it with the kernel IR's fragment statements, the ones the GPU matrix units use. The reference CPU
-  interpreter runs them too, and equals the CPU oracle bit for bit on data whose sums round.
-- An accumulator can be loaded from an `F32` tile, which is how a running sum held in memory continues. GPU targets
-  refuse that load; they reload an accumulator from workgroup memory.
-- An `A` or `B` fragment can load from a private array of the core, where the core rounds an `F32` operand to `BF16` first.
-- The device reports the unit as one 4x8x8 `BF16` config whose elements cannot be addressed one at a time. Element access
-  is refused by the kernel verifier.
-- Typed refusals: other tile shapes, `F16` operands, and fragments staged in workgroup memory. Every GPU target refuses the
-  4x8x8 tile before any compiler tool runs.
-- The unit's adds are not rounded to nearest: each is within one unit in the last place, and a subnormal result becomes
-  zero. The [matmul](#verified-matmul) contract below states what this costs.
+### Verified matmul
 
-Verified on hardware, in a core handed to the compiler as a kernel body: on small integer data, where every partial sum is
-exact, one tile equals the CPU oracle bit for bit. So do three tiles loaded out of wider operands and added into one
-accumulator. The [matmul](#verified-matmul) the planner puts on the unit is compared on data whose sums round.
+A dense matmul `[..., M, K] x [..., K, N]` (or a folded transposed `[..., M, K] x [N, K]` weight) with an `F32`
+result, or a `BF16 x BF16 -> BF16` matmul under `narrow`, runs on the scalar schedule or the matrix unit, chosen by
+[operand precision](./graph-ir.mdx#operand-precision). Under `narrow` the unit takes every matmul it admits,
+rounding `F32` operands to `BF16`; under `exact` every admitted `F32`-result matmul runs on the scalar schedule and
+nothing is rounded. The [internals page](./npu-xdna2-internals.mdx#verified-matmul) gives both schedules, the cut
+and streaming rules, the numerical contracts, the work limit and the measured run times.
 
-### Verified: pointwise F32 ops
+### Verified and refused
 
-Pointwise ops run as serialized cores: the ordinary kernel body with its thread grid turned into loops. Each contract was
-measured on hardware against the CPU oracle; outside the domain nothing is promised. Activation slots and a carried running-sum
-state replay over changing inputs.
+| Area                      | On XDNA2                                                                                                                                                                                       |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pointwise F32 ops         | Per-op contracts against the CPU oracle: `add` and `sub` within 2 ulps, `mul`, `div`, `neg`, `recip` and `ge` bit for bit. See [detail](./npu-xdna2-internals.mdx#verified-pointwise-f32-ops). |
+| Reductions and norms      | Last-axis `sum` and `max`, and fused RMSNorm; a norm step is admitted only with a derived bound. See [detail](./npu-xdna2-internals.mdx#reductions-norms-and-gather).                          |
+| Movement and state writes | Every model-step movement op and both row writes, bit for bit. See [detail](./npu-xdna2-internals.mdx#verified-movement-and-state-writes).                                                     |
+| Matmul                    | Scalar and matrix-unit schedules, each with a stated error bound. See [detail](./npu-xdna2-internals.mdx#verified-matmul).                                                                     |
+| Greedy pick               | `F32[..., V] -> I32[..., 2]` bit for bit against the CPU oracle. See [detail](./npu-xdna2-internals.mdx#verified-greedy-pick).                                                                 |
+| Everything else           | Refused with a typed capability.                                                                                                                                                               |
 
-- **Operands.** Each operand of an `F32` op is a dense tensor, read at the output element's broadcast position. A binary
-  op's second operand may also be a literal. A literal that is not finite is a typed refusal.
-- **Size.** An equation whose operands and result fit the tile memory twice over (each stream is double buffered) runs
-  whole on one core and may share a region with surrounding equations. Larger elementwise ops and casts cut along their
-  collapsed broadcast dimensions into equal runs on one or more tiles, streaming both inputs and outputs through the tile
-  FIFOs. A broadcast operand that fits in one tile is held across runs; a broadcast operand larger than a tile repeats
-  through the shim DMA's outermost zero-stride loop (up to 64 repeats per tile, splitting across tiles beyond that). Shapes
-  no cut fits within the tile memory, transfer bounds or work-per-run limit are refused with a typed limit.
-
-| Op | Contract | Domain |
-| --- | --- | --- |
-| `add`, `sub` | Within 2 x 2^-23 of the larger operand (the adder is not round-to-nearest-even). | Finite operands, finite normal result |
-| `mul`, `div`, `neg`, `recip`, `ge` | Bit for bit the IEEE result. | Finite operands, finite normal result |
-| `exp` | Absolute 2e-6 plus relative 1e-5; the argument clamps to +-88. | -87 to 88 |
-| `log` | Same bound. | Positive normal numbers |
-| `tanh`, `erf` | Same bound; they saturate exactly. | Every finite input |
-| `sqrt` | Relative 4e-7 (software: bit-halving estimate, four Newton steps). | Positive normal numbers |
-| `max` | The larger operand, exactly. | Operands that are not NaN |
-| cast `BF16` to `F32` | The same value, bit for bit (subnormals kept). | Values that are not NaN |
-| cast `I32` to `F32` | The same integer, bit for bit. | Integers from -2^24 to 2^24, the range a compile proves of every such cast |
-
-Every other cast is refused for its dtypes.
-
-### Verified: reductions, norms and gather
-
-Row reductions and norms run as the ordinary row kernel, one lane per row, with no workgroup memory or barrier.
-`gather` and the other model-step movement ops are detailed in
-[movement and state writes](#verified-movement-and-state-writes) below.
-
-- **Last-axis `sum`:** adds in order, within `2 x cols x 2^-23` of the sum of magnitudes. **`max`:** exact.
-- **Fused RMSNorm** (with or without a weight): bound derived from its steps; 8.5e-6 relative for 64 columns, and the hardware
-  stays under 3 percent of it.
-- **Size.** Reductions and fused RMSNorm cut across outer rows in runs and tiles (holding a per-column norm weight across
-  runs when present; a single row past tile memory is refused).
-
-A norm step is admitted only with a derived bound:
-
-| Step | Admitted when |
-| --- | --- |
-| `mul`, `div` | Always (exact) |
-| `add` | Both operands provably non-negative |
-| `sqrt` | Operand provably a positive normal number |
-| `sum` | Over non-negative terms |
-
-A step with no derived bound (subtraction, `exp` in a row kernel, a signed `sum`) is a typed refusal naming the missing bound,
-so LayerNorm and softmax are refused.
-
-### Verified: movement and state writes
-
-Every movement op needed for a model step runs bit for bit against the CPU oracle over `F32`, `I32` and `BF16` (subject
-to the 4-byte DMA unit rule for `BF16`, so an odd innermost `BF16` extent is refused before linking):
-
-- **`reshape`:** zero-copy alias of its operand's buffer (including scalar `I32[1, 1]` to `I32[]`), emitting no core
-  object and launching no run.
-- **`broadcast`:** pure shape expansion cut across collapsed outer dimensions into runs and tiles, repeating along
-  broadcast axes through the shim DMA.
-- **`slice`:** cuts along outer or row axes when the shim DMA can address the sub-row window directly, including
-  multi-head tensors whose per-head rows exceed tile memory (such as dropping positional KV padding during a handoff);
-  when an odd-element `BF16` offset prevents a 4-byte-aligned sub-row shim window, the DMA streams chunks of full
-  aligned source rows (`[chunk_outer, in_axis * inner]`) and the core slices each row in tile memory.
-- **`concat`:** two-input concats run in one core when chunks fit two input channels, and general N-input concats
-  (`N >= 2`) stream each input straight into its disjoint output window.
-- **`transpose`:** 2D and collapsed higher-rank transposes tile both input and output through 4-loop shim DMA windows
-  across up to 16 compute tiles, including `BF16` weight matrices up to vocabulary size (`[151936, 896]`). Where a
-  transposed weight feeds a dense matmul, the planner folds the transpose into the matmul so the shim DMA reads the
-  `[N, K]` checkpoint weight directly in three loops with no transposed copy.
-- **`gather`:** returns source elements bit for bit along any axis for `F32`, `I32` and `BF16`. Oversized tables cut
-  along the outer, index or inner dimensions; when the gathered axis itself exceeds tile memory (such as a `BF16`
-  embedding table `[151936, 896]` indexed by `I32[1, 64]`), each tile holds the index and its slice of the output,
-  streams table chunks along the axis, and tracks the current chunk offset in a 4-byte tile-local scratch buffer. An
-  index outside the axis is not checked.
-- **Runtime-index `dynamic_update_slice`:** updates carried state (such as `F32` or `BF16` KV caches) at a runtime
-  `I32` scalar offset, including narrowing an `F32` update to `BF16` with round-to-nearest-even. Because a compute tile
-  has two input DMA channels and the update reads three tensors (`base`, `update`, `index`), each tile group runs a
-  three-tile pipeline inside one hardware context: tile 0 masks the base slice to zero inside `[start, start + extent)`,
-  tile 1 places (and narrows when needed) the update inside that window and zeros outside, and tile 2 merges the two
-  on-chip streams bit for bit (bitwise OR for `F32` and `I32`, non-zero lane select for `BF16`). When the updated axis
-  exceeds `shim_loop_elements` (for example, 1088-position KV caches), tile 0 and tile 1 stream chunks along the updated
-  axis using a 1-word `I32` tile-local cursor while holding the update across chunks. Replaying the same compiled
-  executable over changing positions and updates matches the CPU oracle bit for bit.
-- **`scatter_update`:** updates carried state rows addressed by an `I32` slot map (with `-1` skipping padding rows),
-  supporting `F32`, `BF16`, `I32`, and `F32`-to-`BF16` narrowing. Each tile group runs the same three-tile pipeline
-  (mask base, place source, and merge) cut across inner row elements so both handoff directions and row writes fit
-  within two input channels and tile memory, verified bit for bit on hardware against the CPU oracle.
-
-### Verified: matmul
-
-A dense matmul `[..., M, K] x [..., K, N]` (or a folded transposed `[..., M, K] x [N, K]` weight) with an `F32` result,
-or a `BF16 x BF16 -> BF16` matmul under `narrow`, runs on one of two schedules. When `B` is rank-2 or has unit leading
-dimensions, leading dimensions of `A` fold into `M`; when `A` and `B` share matching leading batch dimensions, those
-fold into a batch extent. Non-trivial batch broadcasts are refused.
-
-| Schedule | Operands | When |
-| --- | --- | --- |
-| Scalar | `F32` `A`; `F32` `B` (or folded `[N, K]` `BF16` `B` widened to `F32` on load) | `--matmul-precision exact`, or a shape the matrix unit cannot cut |
-| [Matrix unit](#matrix-fragments) | `F32` or `BF16` `A`; `F32` or `BF16` `B`; `F32` result, or `BF16` result when both operands are `BF16` | The default `narrow` policy, when `M >= 1` and `K` and `N` are multiples of 8, in a cut that fits |
-
-The [operand precision](./graph-ir.mdx#operand-precision) policy decides whether a matmul may use the matrix unit.
-Unlike a GPU, the core has no cost model, so the rule is plain:
-
-- Under `narrow`, an `F32` matmul (or one with `BF16` operands, including a `BF16` result) runs on the matrix unit
-  wherever the unit admits it, rounding `F32` operands to `BF16`.
-- Under `exact`, nothing is rounded: every admitted `F32`-result matmul runs on the scalar schedule, while `BF16` left
-  operands and `BF16` results are refused for their dtype.
-
-The core rounds an `F32` operand to `BF16` on the matrix unit, to nearest with ties to even. A `BF16` operand is bound
-as stored (a folded `[N, K]` `BF16` weight widens to `F32` on load when it runs on the scalar schedule).
-
-**`BF16` results: tile-local `F32` scratch and the `last` step.** A `BF16`-result matmul keeps its running sums in `F32`
-and narrows to `BF16` once (round-to-nearest-even) on store, matching the CPU oracle regardless of how `K` is cut:
-
-- When `K` fits in one step (`k_steps == 1`), the tile narrows each finished `4 x 8` `F32` accumulator directly to
-  `BF16` into its output FIFO and reserves no scratch buffer.
-- When `K` streams across multiple steps (`k_steps > 1`), the tile reserves a tile-local `F32` scratch buffer of
-  `run_m x run_n` elements (an on-core buffer with no host end and no FIFO) and runs up to three step bodies: `first`
-  writes the initial `F32` sums into scratch, `carried` (when `steps > 2`) adds each middle step into scratch, and
-  `last` adds the final step into scratch and narrows the tile once into the held `BF16` output FIFO.
-- The scratch buffer is counted in the 64512-byte tile-local budget before linking, so a cut that fits only without it
-  splits further or is refused as a schedule limit before IRON runs. The recipe refuses any FIFO wired to a scratch
-  slot, a `last` body on a one-step tile, and a `carried` body on a two-step tile that has a `last` body.
-
-A matmul stays on the scalar schedule under `narrow` only when the unit's refusal is about fit (no cut of its shape fits,
-or every cut that fits passes a limit, counting a limit the planner could not measure) and the scalar schedule accepts its
-operands. Any other fault in planning it on the unit refuses the compile, naming that fault.
-A plain `[K, N]` `BF16` weight has no scalar schedule (only a folded `[N, K]` `BF16` weight does):
-
-- Under `exact`, a plain `[K, N]` `BF16` weight is refused for its dtype, whereas a folded `[N, K]` `BF16` weight widens
-  to `F32` on load and runs on the scalar schedule.
-- Under `narrow`, a plain `[K, N]` `BF16` weight whose shape does not fit the unit is refused with the unit's reason: no
-  schedule, or the limit it passes.
-
-**Cost.** Each matrix-unit matmul is its own artifact and its own run, while a scalar matmul that fits one tile can share
-one with the equations around it. A long chain of very small matmuls therefore runs slower, and less accurately, under
-`narrow` than under `exact`. Choose `--matmul-precision exact` for such a program. Measured on one shared XDNA2 machine
-(median of 200 steps, one matmul followed by an add per link):
-
-| Program | `exact` | `narrow` |
-| --- | --- | --- |
-| One matmul, 4x8x8 to 64x64x64, or 8x512x64 | 0.15 to 31 ms | 0.08 to 4.9 ms, 2 to 6 times faster |
-| 12 links of 8x8 | 2.4 ms in 2 artifacts | 5.2 ms in 24 artifacts, 2.2 times slower |
-| 40 links of 8x8 | 7.8 ms in 6 artifacts | 17.5 ms in 80 artifacts, 2.2 times slower |
-| 12 links of 16x16 | 7.6 ms | 6.0 ms, faster |
-| 12 links of 32x32 | 47.8 ms | 13.1 ms, 3.6 times faster |
-
-The compiler cuts a matmul across compute tiles, per-tile runs and sequential chunk invocations no further than the tile
-memory, transfer bounds and per-run work limit require: one invocation first, fewest tiles first, then fewest runs.
-
-- **One tile:** the whole contraction in one run, when both operands and the result fit the tile twice over (each stream is
-  double buffered) and the transfers and the run are within their bounds. A scalar matmul cut this way can share a region
-  with other equations. A matrix-unit matmul never does, because only the host's DMA lays out the operands the unit reads.
-- **2D and 3D tile grids:** within one invocation, a contraction can split across batch, `M` and `N` tiles
-  (`tiles_b x tiles_m x tiles_n <= 16` output streams, `tiles_b x (tiles_m + tiles_n) <= 16` input streams), broadcasting `A`
-  across `N` tiles and `B` across `M` tiles.
-- **Per-tile streaming:** each tile streams along one axis per invocation: along `K` (holding its output and adding each later
-  run into it), along batch (for batched attention matmuls), along `N` (holding `A` and streaming `B` and `C`, for wide
-  single-row outputs such as a 151936-column vocabulary head), or along `M` (holding `B` and streaming `A` and `C`).
-- **Sequential chunk invocations:** when one invocation cannot fit the tile memory, transfer bounds or 12 million per-tile
-  work limit (such as large feed-forward layers, batched attention `probs x V`, or a vocabulary head), the compiler splits
-  batch, `M` or `N` into equal chunks and replays one linked chunk artifact sequentially in one hardware context, reusing
-  unchanged host input slices between chunks.
-
-A shape that no cut fits (such as a non-trivial batch broadcast, `K` or `N` not a multiple of 8 on a plain `BF16` weight, or a
-large prime dimension past tile memory and the invocation cap) is refused at planning, before anything is linked.
-
-**Operand layout.** The scalar schedule reads each run row by row. For the matrix unit, the host's DMA delivers operands as
-blocks:
-
-- **`A`:** blocks of 8 along `K` (`[run_k / 8, run_m, 8]`). Every full 4-row block is a contiguous 4x8 tile; any tail of 1
-  to 3 rows (including `M = 1` for a vocabulary head) is zero-padded in core staging and accumulated through a private
-  output tile.
-- **Untransposed `B`:** 8x8 column blocks (`[run_n / 8, run_k, 8]`), taking four DMA loops when `K` streams with multiple
-  column blocks (bounded to 64 runs per tile) and three loops when `N` streams.
-- **Folded transposed `[N, K]` `B`:** plain row-major `[run_n, run_k]` runs (one contiguous run when `K` is not split,
-  three loops when `K` streams), transposed 8x8 in core staging with no separate transpose copy.
-
-The transfer bounds apply to each loop the host's DMA is given, so a long `K` streams as long as the rows per run and the
-number of runs are each within them: `[8, 2048] x [2048, 2048]` runs on 8 tiles in 128 runs on the scalar schedule.
-
-**Scalar contract.** Every scalar cut adds the products in the same order, so all cuts compute the same bits and share one
-contract: each output is within `(3K + 1) x 2^-23` of the sum of its product magnitudes, for finite operands.
-
-**Matrix-unit contracts** (`bf16-contraction-aie2p-mmul-v1` for `F32` results and `bf16-contraction-aie2p-mmul-bf16-v1`
-for `BF16` results), against the CPU oracle of the same matmul narrowed to `BF16` (both operands rounded, sums
-accumulated in `F32` in order, narrowed once to `BF16` for a `BF16` result):
-
-- Each `F32` output is within `1.5 K x 2^-23` of the sum of its product magnitudes, plus `K x 2^-126`. A `BF16` output
-  adds one `BF16` round-to-nearest-even rounding (`max(|w| / 128, 2^-133)`) for the single final cast from the `F32`
-  accumulator. The unit's adds are within one unit in the last place where the oracle's round to nearest, and it flushes
-  results below `2^-126` to zero. It reads subnormal `BF16` operands exactly (verified on hardware).
-- The bound holds only while every product and every partial sum of the oracle is finite in `F32`. A product of `2^128`
-  or more need not become an infinity on the unit before it is added. So past that range, the unit may give a finite value
-  where the oracle gives an infinity, or an infinity where the oracle gives NaN (verified on hardware). An overflow
-  therefore need not show as a non-finite result.
-- What narrowing costs against the exact `F32` matmul is the policy's [operand precision](./graph-ir.mdx#operand-precision)
-  cost, not part of this contract.
-- Verified on hardware on data of both signs spread over 25 binades, on one tile and several, with `K` streamed up to 128
-  runs, with `F32` and `BF16` operands: the largest `F32`-result error measured was 0.124 of `K x 2^-23` of that sum.
-  For `BF16` results, verified on 2-step and 4-step K-streamed data where per-step `BF16` rounding loses the carry
-  (matching the oracle bit for bit where per-step rounding fails), as well as single-step, multi-tile, tail-row
-  (`M = 1` and `M = 6`), batched, and tile-budget boundary shapes.
-- A core that rounded its `F32` operands toward minus infinity (the mode of a new hardware context) would be far outside
-  this bound: that mutation fails the same row.
-
-**Run length is bounded.** The `amdxdna` driver's timeout detection ends a command after about 2 seconds (measured on
-this part), and an ended run poisons the device.
-
-- The work of one tile in one invocation is `B' x M' x N' x (K + 2 x k_runs)`, for the outputs that tile computes. The limit
-  is 12 million: three quarters of what a tile gets through in 2 seconds at 8 million a second. Both schedules are held to it.
-  It was measured on the scalar core, which takes longer for each multiply-add than the matrix unit does.
-- A device opened with a deadline under 2 seconds gets proportionally less. A longer deadline adds nothing.
-- The compiler splits across more tiles, or into sequential chunk invocations of one artifact, to stay under the limit. When
-  even a single output element's contraction over `K` exceeds it, planning refuses the matmul with the work it needs and the
-  limit.
-
-The margin under the cutoff depends on how fast a tile runs. These are kernel run times alone, on one machine in its
-default power mode:
-
-| Host | Slowest rate measured | A tile at the limit | Margin under 2 s |
-| --- | --- | --- | --- |
-| Idle | 8.9 million a second | 1.35 s | 33 percent |
-| 32 processes copying memory | 8.08 million a second | 1.49 s | 26 percent |
-
-The loaded rate is the worst of two measurements: it came from 15 tiles streaming long runs of `K`, and a second load of
-the same kind did not slow those shapes. Other power modes, GPU memory traffic and a second process using the NPU were
-not measured.
-
-The scalar core is slow. Only the matrix unit's matmul schedule uses the vector hardware.
-
-### Verified: greedy pick
-
-Greedy sampling (`sample_token` with `SampleRule::Greedy`) over `F32[..., V] -> I32[..., 2]` runs bit for bit against the
-CPU oracle (`greedy-pick-f32-exact-v1`):
-
-- **Schedule.** Small shapes whose logits and output fit tile memory run uncut on one core and may share a region with
-  neighboring equations. Multi-row shapes where one row fits tile memory cut across rows. Wide vocabularies past tile
-  memory (including `V = 151936`, streamed in 32 chunks of 4748 logits) hold the tile's `[rows_per_tile, 2]` output and a
-  5-word `I32` tile-local scratch state (`[cur_row, cur_base, best_key, best_idx, bad_idx]`) across steps; step 0 resets
-  the state from scratch so repeated replays over one recording are stateless across invocations.
-- **Exact contract.** Each logit is classified and ordered via IEEE-754 integer bit keys (zero float runtime calls):
-  lowest index wins on ties (including across vocabulary chunk boundaries and `-0.0` vs `+0.0`), and any `NaN`, `+inf` or
-  `-inf` logit forces token `0` with the lowest non-finite index in lane 1 (`-1` when every logit in the row is finite),
-  matching the driver's `SamplerFault::NonFiniteLogit` refusal.
-- **Refusals.** `RandomUniform` and non-greedy rules (`Gumbel`, `GumbelTopK`, `GumbelTopKTopP`) are refused with
-  `Capability::GpuOnly`.
-
-Verified on hardware: the full shared greedy-pick parity suite (ties across chunk boundaries, signed zeros, `f32::MIN`,
-`NaN`, `+inf`, `-inf`, all-`NaN` rows, and `[4, 151936]`) plus multi-step replay of `F32[1, 1, 151936] -> I32[1, 1, 2]`
-over changing inputs.
-
-### Not verified
-
-Every other equation is refused with a typed capability: other unary ops, stochastic sampling (`RandomUniform` and
-non-greedy `sample_token` rules), matmuls with non-trivial batch broadcasts, `F16` operands or results, `exact` `BF16`
-results or left operands, quantized matmuls, fused attention kernels, collectives.
-
-A traced 24-layer Qwen2.5-0.5B wide step (`BF16` weights, 64 or 128 tokens, capacity 256, 264, or 1088, greedy pick)
-compiles, loads, and replays on XDNA2 hardware within the 16-context limit for both `F32` and `BF16` KV caches, and the
-library driver's contiguous-KV width split over XDNA2 prefill and ROCm decode is verified end to end over zero-copy
-shared dma-buf KV homes (see [Over AMD XDNA2](#over-amd-xdna2)). Paged serving over `poot-serve` on XDNA2 is not yet
-verified, and performance is not a goal.
+A traced 24-layer Qwen2.5-0.5B wide step (`BF16` weights, 64 or 128 tokens, capacity 256, 264 or 1088, greedy
+pick) compiles, loads and replays on XDNA2 hardware within the 16-context limit for both `F32` and `BF16` KV
+caches. The library driver's contiguous-KV width split over XDNA2 prefill and ROCm decode is verified end to end
+over zero-copy shared dma-buf KV homes. Paged serving over `poot-serve` on XDNA2 is not verified, and performance
+is not a goal.
 
 ## Intel NPU
 
 Intel NPUs have no public core ISA, so a program's artifact is one **graph** built by the driver's graph compiler.
 
-1. The planner lowers each equation to the OpenVINO opset op with the same semantics. The one exception is two chains that
-   run as one native op of the compiler, see [divides and norms](#divides-and-norms).
-2. `poot-npu` serializes the program as OpenVINO IR; `VpuDevice` has the driver build the blob and runs it through Level Zero.
-3. Values read only inside the graph stay inside it. Arguments (weights, activations, state, results) live in host memory.
-4. A model step has static shapes, so one compile serves one width. The widths a device prepares (powers of two, such as 128)
-   are configured when it is opened; a step of another width is a typed refusal before the vendor compiler runs.
+1. The planner lowers each equation to the OpenVINO opset op with the same semantics. The one exception is two
+   chains that run as one native op of the compiler, see [divides and norms](#divides-and-norms).
+2. `poot-npu` serializes the program as OpenVINO IR; `VpuDevice` has the driver build the blob and runs it through
+   Level Zero.
+3. Values read only inside the graph stay inside it. Arguments (weights, activations, state, results) live in
+   host memory.
+4. A model step has static shapes, so one compile serves one width. The widths a device prepares (powers of two,
+   such as 128) are configured when it is opened; a step of another width is a typed refusal before the vendor
+   compiler runs.
 
 Lowered ops: `add`, `subtract`, `multiply`, `divide` (over [some divisors](#divides-and-norms)), `maximum`,
-`greater-equal`, `exp`, `negative`, `sqrt`, `reduce-sum`, the compiler's `RMS` and `Swish`,
-`reduce-max`, `matmul`, `gather`, `reshape`, `transpose`, `broadcast`, `slice`, `concat`, `convert`,
-`dynamic_update_slice` and `scatter_update` (both row writes), and the [greedy pick](#greedy-pick) of a sampling head. A
-scalar literal becomes a constant. An `iota` range has no NPU op: the compiler folds it into a constant the graph reads like
-a weight.
-
-A `scatter_update` takes a slot map the graph declares inside the rows it writes, because the vendor graph checks no index.
-The vendor's scatter has no index that writes nothing, so padding rows go to a scratch row that is then dropped. A
-`dynamic_update_slice` past axis 0 flattens its leading axes into axis 0 around the scatter so the vendor compiler does not
-transpose across a row slice. An `add` of two tensors where at least one is narrower than the sum expands each narrower
-operand with `Broadcast` and marks the `Add` `auto_broadcast="none"`, so the vendor compiler does not fold a broadcast
-attention mask to the key-head count when decomposing multi-row grouped-query attention; a scalar operand keeps
-`auto_broadcast="numpy"`.
+`greater-equal`, `exp`, `negative`, `sqrt`, `reduce-sum`, the compiler's `RMS` and `Swish`, `reduce-max`, `matmul`,
+`gather`, `reshape`, `transpose`, `broadcast`, `slice`, `concat`, `convert`, `dynamic_update_slice` and
+`scatter_update` (both row writes), and the [greedy pick](#greedy-pick) of a sampling head. A scalar literal
+becomes a constant. An `iota` range has no NPU op: the compiler folds it into a constant the graph reads like a
+weight. Row writes, broadcast handling and the flattening of `dynamic_update_slice` past axis 0 have their own
+rules; the [internals page](./npu-xdna2-internals.mdx#graph-lowering-detail) states them.
 
 ### Memory budget
 
-The NPU's buffers are pages of system memory. The device reports as its memory budget the total the driver's graph memory
-query states for them, which on the verified driver is the system's RAM. It is a limit on what the NPU addresses, not the
-memory that is free: the CPU, the GPU and other processes use the same RAM. If the driver states no total, the budget is
-unknown, and planning a split across the NPU and another device refuses the NPU. If the query itself fails, the device
-does not open.
+The NPU's buffers are pages of system memory. The device reports as its memory budget the total the driver's graph
+memory query states for them, which on the verified driver is the system's RAM. It is a limit on what the NPU
+addresses, not the memory that is free: the CPU, the GPU and other processes use the same RAM. If the driver
+states no total, the budget is unknown, and planning a split across the NPU and another device refuses the NPU.
+If the query itself fails, the device does not open.
 
-What the device could still allocate is read when asked: the lesser of the driver's total less what the device already
-holds, and what the host can still give (`MemAvailable`, within the process's cgroup limits). It is an upper bound, not a
-promise of fit: other processes use the same RAM, `MemAvailable` counts memory the kernel has yet to reclaim, and the
-device's own figure keeps nothing back for the host (admission over several devices keeps the 8 GiB host reserve once
-across the host's memory). Where either figure is unknown, so is the free memory, and a load over several devices that
-puts bytes on the NPU is refused.
+What the device could still allocate is read when asked: the lesser of the driver's total less what the device
+already holds, and what the host can still give (`MemAvailable`, within the process's cgroup limits). It is an
+upper bound, not a promise of fit. The [internals page](./npu-xdna2-internals.mdx#memory-budget) has the rest.
 
 ### FP16 narrowing
 
-The NPU computes in FP16, and a vendor compiler narrows an F32 graph silently. poot makes narrowing an explicit step. When the
-device records a numerical contract (a normwise error bound measured against the F32 CPU oracle), `compile` runs
-`narrow_to_device_precision`. Only the folding of ranges into constants and the merging of equal values run before it.
+The NPU computes in FP16, and a vendor compiler narrows an F32 graph silently. poot makes narrowing an explicit
+step: when the device records a numerical contract, `compile` runs `narrow_to_device_precision`: each F32 argument
+the graph computes on gets a `Cast` to FP16 on entry, arithmetic runs in FP16, and each computed F32 result gets a
+`Cast` back on exit. A value the graph only moves is not narrowed; poot passes such a tensor as 32-bit integer
+words, which the NPU moves unchanged.
 
-1. Each F32 argument the graph computes on gets a `Cast` to FP16 on entry.
-2. All arithmetic runs in FP16.
-3. Each computed F32 result gets a `Cast` back on exit.
-
-A value the graph only moves is not narrowed. The vendor compiler also converts F32 tensors that a graph only moves, so poot
-passes such a tensor through the NPU as 32-bit integer words, which it moves unchanged. This covers a set of F32 values
-linked by moves (gathers, row writes, layout ops) where nothing computes any of them. If the graph computes on one, all
-of them are narrowed, so a copy it also publishes is the rounded one. An `F32` range follows the same rule: moved, it comes
-back exact; computed on, it is converted on entry. Two equal ranges are one value.
-
-The contract bounds the graph as a whole against its F32 evaluation, and the program's numerics class is `NarrowStorage`, the
-loosest tolerance. The FP16 types of the narrowed graph describe the region's interface, not every interior value: the interior
-precision of a narrowed region is the vendor compiler's, at a compiler version the device tests pin, so a vendor bump forces
-those tests to be re-validated rather than silently moving the reference. Two measured figures are recorded: 5e-3 for fragments
-(a block's MLP and attention core) and, for a whole 24-layer Qwen2.5-0.5B step, a worst error of 1.9e-2 against the F32 oracle
-(tested to 4e-2).
-
-| Case | Outcome |
-| --- | --- |
-| F32 arithmetic, no recorded contract | Typed capability error naming the missing contract |
-| An F32 value moved and also computed on, no recorded contract | The same error |
-| BF16 arithmetic | Refused; no contract covers it |
-| Data movement of F16, I32, or F32 the graph only moves | Bit exact |
+The recorded fragment figure is 5e-3 (a block's MLP and attention core;
+measured worst 4.7e-4 and 1.6e-3). For a 24-layer Qwen2.5-0.5B step, the worst measured error was 1.9e-2 over the
+KV states and 6.0e-3 over the logits against the F32 oracle, held to 4e-2. The
+[internals page](./npu-xdna2-internals.mdx#fp16-narrowing) has the full rules and the outcome table.
 
 ### Range checks
 
-The contract holds only for values FP16 can hold, so F32 weights and the F32 values the graph computes on are limited to
-65504, and an F32 value the graph computes must stay below it.
-
-| Value | Checked | On failure |
-| --- | --- | --- |
-| Literal | At planning | `NarrowingRange`, except additive literals (below) |
-| Every F32 weight, even one the graph only moves | Once, at upload | `NarrowingRangeUpload`, naming the element |
-| Other F32 inputs the graph converts | Before each replay | Typed error naming argument and element; nothing runs |
-| Every F32 result the graph computes, which must be below 65504 | After each replay | Typed error naming argument and element |
-| Other F32 inputs, and F32 results, the graph only moves | Not checked | They keep any bit pattern |
-
-A computed value is checked as the graph's result, also when the step only copies it into a carried state afterwards.
-
-A NaN is refused in a weight and in any other input the graph converts. An input of 65504 runs; 65520 (which rounds to
-infinity) is refused.
-
-**A computed result of 65504 or more is refused.** The verified NPU saturates some FP16 overflows to exactly 65504,
-depending on the operation and the tensor shape, and a result of that magnitude cannot be told from one. The refusal also
-covers a true result in (65488, 65520), which FP16 rounds to 65504; a true result of 65488 or less is returned. An
-overflow the NPU returns past the range is refused, and so is the square root of a negative number, which came back as NaN
-at each shape measured.
-
-The check cannot tell a value the graph computed from one it passes through a converting operation, so an input, constant
-or weight of exactly 65504 that the graph returns (`a + 0`, a row written into a carried state, `w * 1`) is refused too.
-
-**An overflow inside the graph is not detected.** The checks see only what crosses the region's boundary. An intermediate
-value that overflows can saturate, and the result then lands anywhere in the range: `(40000 + 40000) - 40000` returned
-25504 on the verified NPU. A divide is held to its own rules, below.
-
-An additive literal (an add or subtract operand) with a recorded contract saturates to +-65504, a mask sentinel acting as
-infinity. Multiplicative use stays refused, except the scale of an attention mask (a factor that comparisons alone fix to
--1, 0 or 1, whose product is 0 or the sentinel). Infinite literals stay infinite, and NaN literals are refused.
+The contract holds only for values FP16 can hold, so F32 weights and the F32 values the graph computes on are
+limited to 65504, and an F32 value the graph computes must stay below it. Literals are checked at planning, every
+F32 weight once at upload, other F32 inputs before each replay, and every computed F32 result after each replay. A
+NaN is refused in a weight and in any other input the graph converts; an input of 65504 runs, while 65520 (which
+rounds to infinity) is refused. A computed result of 65504 or more is refused. The
+[internals page](./npu-xdna2-internals.mdx#range-checks) has the per-value table, the additive-literal rule and the
+overflow caveats.
 
 ### Divides and norms
 
-The vendor compiler clamps a computed FP16 divisor to `[1e-4, 65504]`, or the value under the root where the divisor
-is a square root, and the hardware flushes a divisor's FP16 reciprocal to zero past `16384` (where `1 / d < 2^-14`).
-Handed to it as it stands, a divide by a runtime value of `0`, `0.00003` or `-7` returns 10000 for a numerator of 1, a
-divide like `60000 / 50000` returns 0, and `RMS` over a row of RMS `16384` or more returns zeros, with no range check
-able to tell.
+The vendor compiler clamps a computed FP16 divisor to `[1e-4, 65504]`, or the value under the root where the
+divisor is a square root, and the hardware flushes a divisor's FP16 reciprocal to zero past `16384` (where
+`1 / d < 2^-14`). So two chains of ops run as the compiler's own operators (with per-row pre-scaling for `RMS`),
+proven divisors past `16384` or with a negative sign are pre-scaled before `Divide`, and any other divide is
+refused at planning.
 
-So two chains of ops run as the compiler's own operators (with per-row pre-scaling for `RMS`), proven divisors past
-`16384` or with a negative sign are pre-scaled before `Divide`, and any other divide is refused at planning.
-
-| In the graph | On the NPU |
-| --- | --- |
-| An RMS norm, or the last step of a layer norm: `x / sqrt(sum(x * x) * (1/n) + eps)` over the last axis, at ranks one to four, with `eps` a positive literal finite and nonzero in FP16 and each intermediate value read once | The compiler's `RMS`, pre-scaling rows with `max(\|x\|) > 8192` by `0.125` (and `eps` by `1/64` when large) so `rms` stays at most `8188` |
-| SiLU, `x / (exp(-x) + 1)`, with each intermediate value read once | The compiler's `Swish` |
-| A finite literal divisor whose FP16 reciprocal is finite | `Divide` |
-| A computed divisor proven at planning to lie in `[2^-13, 16384]`, such as a softmax's over at most 16384 entries | `Divide` |
-| A computed divisor proven at planning to lie in `[2^-13, 65504]` (past `16384`, such as a softmax over up to 65504 entries) or `[-65504, -2^-13]` | `Divide` after scaling both operands by `+-0.125` where `\|d\| > 8192` and `+-1.0` otherwise, keeping the hardware divisor in `[2^-13, 8188]` |
-| A square-root divisor whose operand is proven to lie in `[2^-13, 65504]` | `Divide` |
-| Any other divide: by a zero, subnormal-overflowing or infinite literal, by an input or a weight, by a divisor that can cross zero or overflow `+-65504`, by a request's repetition penalty, in the tanh GELU, in a norm whose square root is also read elsewhere | Refused at planning, as `DivisorRange`, or `RadicandRange` for a square-root divisor |
-
-The proof is interval arithmetic over adds, subtracts, multiplies, maxima, comparisons, `exp`, `sqrt`, sums and layout
-ops, from literals and from F32 inputs (which the range checks bound), plus one fact about a value less its maximum
-along an axis: it is at most zero there, and zero somewhere. What it cannot bound is refused. Without a recorded
-narrowing contract no input is bounded.
-
-On the verified NPU `RMS` is within 0.2% of the F32 result, relative to each row's largest value, from a zero row up to
-a row of RMS 65504, for rows whose elements are normal FP16 values (a smaller input flushes to zero); `Swish` is within
-0.3% from `x = -9` up through `65000` and exact zero at large negative inputs. Divides by literals, and by computed
-divisors across `[2^-13, 65504]` and `[-65504, -2^-13]`, are within FP16 precision.
-
-Limits:
-
-- SiLU returns zero below about `x = -9.7`, where the F32 result is no larger than `6e-4`.
-- Rank five norms are refused: the vendor stack ends the process on them.
-- A square root that nothing divides by is not held to a range. The NPU returns zero for an operand below FP16's
-  smallest normal value, `6.1e-5`.
+On the verified NPU, `RMS` is within 0.2% of the F32 result, from a zero row up to a row of
+RMS 65504, and `Swish` is within 0.3%. The
+[internals page](./npu-xdna2-internals.mdx#divides-and-norms) has the table of admitted divides, the interval proof
+and the limits.
 
 ### Greedy pick
 
-A step that picks its token on the device runs the greedy pick in the vendor graph. It picks the lowest index among the
-largest logits, and publishes the pick with a flag naming the lowest index of a logit that is not finite; a flagged row
-picks nothing and faults its request.
-
-- The logits are the ones the NPU computed in FP16. Two logits closer than the narrowing error can order differently
-  than on a device that computes in F32, so the NPU's pick there can differ from an F32 device's.
-- The logits are interior to the graph, so no range check reads them. The pick itself takes a magnitude of 65504 or more
-  as not finite, because the NPU saturates some overflows to it.
-- F32 logits the graph does not compute (a constant or an input) are narrowed to FP16 for the pick, like every other
-  value the graph computes on.
-- Temperature, top-k, top-p and min-p draws are refused.
-- So is a greedy head that does more than pick. With penalties, a logit bias or guided decoding, the head divides the
-  logits by the request's repetition penalty, which nothing bounds (see [divides and norms](#divides-and-norms)), and it
-  counts the picked token, whose conversion from an integer back to a float is refused: the graph declares no range that
-  FP16 holds exactly. Logprobs are refused at `log`.
-
-Verified on the NPU: ties within and across large runs of logits and NaN at a vocabulary of 151936; signed zeros,
-overflows the NPU saturated to exactly 65504 and input logits of 65504 at smaller ones.
+A step that picks its token on the device runs the greedy pick in the vendor graph. It picks the lowest index among
+the largest logits, and publishes the pick with a flag naming the lowest index of a logit that is not finite; a
+flagged row picks nothing and faults its request. The logits are the ones the NPU computed in FP16, so two logits
+closer than the narrowing error can order differently than on an F32 device. Temperature, top-k, top-p and min-p
+draws are refused, as is a greedy head that does more than pick. The
+[internals page](./npu-xdna2-internals.mdx#intel-greedy-pick) covers the flag, the magnitude rule and what was
+verified.
 
 ### Blob cache
 
-The NPU's compiled graphs are cached on disk in a directory the caller names: `--wide-blob-cache` for a server's width
-split, `VpuConfig::cache_dir` in the library. There is no default directory, and a device opened without one compiles on
-every start. An entry is loaded only for the same:
+The NPU's compiled graphs are cached on disk in a directory the caller names: `--wide-blob-cache` for a server's
+width split, `VpuConfig::cache_dir` in the library. There is no default directory, and a device opened without one
+compiles on every start. An entry is loaded only for the same region, device, compiler and driver, and a repeat run
+never invokes the compiler; a damaged, truncated, foreign or driver-refused entry is recompiled and replaced.
 
-- region: the part, the OpenVINO text and constants poot emitted (a build of poot that emits anything else compiles
-  again) and the compiler's options;
-- device: its PCI id, revision and number of compute tiles;
-- compiler and driver: the compiler's interface version, and the contents of the driver, compiler loader and compiler
-  files, which a device with a cache reads as it opens. The interface version alone stays the same across compiler
-  builds.
-
-A repeat run never invokes the compiler. A damaged, truncated, foreign or driver-refused entry is recompiled and
-replaced. The firmware is not part of the key; a blob it no longer loads is compiled again.
-
-Nor is `ZE_INTEL_NPU_COMPILER_EXTRA_BUILD_FLAGS` part of the key. The verified release driver ignores it. A driver
-built with its compile-flag override appends it to every compile, so give such a driver a cache directory per value.
-
-- The directory holds code the device runs, so it must be yours alone. A device creates it with mode `0700` if it is
-  absent. It does not open with one that is a symlink, that another user owns, or that gives anyone else any
-  permission; it changes nothing there.
-- If such a directory of yours was only readable by others, `chmod 700` is enough. If anyone else could write it,
-  delete it and let the device create it.
-- A device keeps using the directory it opened, even if another is put at its path. It loads only a regular file that
-  you own and nobody else can write; any other file under an entry's name is compiled again. A directory removed
-  while a device is open is not made again: loaded graphs keep running, and preparing one that must be compiled fails
-  until the device is reopened.
-- A device does not open with a directory it cannot create a file in, so no compile is made for a cache that cannot
-  keep it.
-- A compiled graph is kept only if it was built by the files the device read as it opened. If the driver or compiler is
-  replaced or renamed under a running process, as by a package upgrade, the graph runs but is not kept, and a warning
-  says why.
-- An entry is removed when a device opens the cache 30 days or more after the entry's last recorded use (a load is
-  recorded at most once a day). After a longer
-  pause the cache is emptied, and the first start compiles again.
+The directory holds code the device runs, so it must be yours alone: a device creates it with mode
+`0700`, refuses a symlink, another user's directory, or one that gives anyone else any permission, and removes an
+entry 30 days or more after its last recorded use. The
+[internals page](./npu-xdna2-internals.mdx#blob-cache) has the full key and the directory's rules.
 
 ### Verified and refused
 
 Verified on an Intel Core Ultra (Lunar Lake) NPU, driver and compiler 1.38.0:
 
-- **F16 programs** over the lowered ops (elementwise, reductions, matmul, gather, layout ops, `dynamic_update_slice`, rank four
-  tensors, an `F32` boundary around FP16 arithmetic, activation slots, carried state, replay over changing inputs) match the
-  CPU oracle bit for bit on integer-valued inputs and within FP16 tolerance for `exp`, `div` and `sqrt`. The sign of a zero is
-  not promised (`neg` of `+0` is `+0`).
-- **Moves are bit exact.** Random F32 bit patterns, NaN, infinity and subnormals among them, come back unchanged through
-  gather, `dynamic_update_slice`, transpose, reshape, slice, concat and broadcast. Reading rows out of an F32 or F16 state
-  and writing rows into one with `scatter_update`, padding included, is bit exact too.
-- **`I32` sums and products are exact** and wrap, on operands up to both ends of the range. They are the block addresses of
-  a paged KV cache: its view reads the blocks its table names, in a pool of 65536 slots.
-- **One compiled graph and one replay per step**, however many equations.
-- **A model's prompt step runs.** Qwen2.5-0.5B (its F16 GGUF, 24 layers) takes two consecutive 128-token chunks of one prompt,
-  the second writing its KV at positions 128 to 255 over what the first wrote. Against the F32 CPU oracle the worst KV state
-  is within 2e-2 and the last position's logits within 1e-2 of the tensor's largest value, and the greedy token agrees. This
-  is a test of the device, not a serving path.
-- **A model's prompt runs split with an iGPU,** see [over the Intel NPU](#over-the-intel-npu).
-- **Arguments are checked** against the program's (names, order, direction, extents, precision) before anything runs.
+| Result                              | Detail                                                                                                                                                                                                                                                                                                                                                                                                |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| F16 programs                        | The lowered ops (elementwise, reductions, matmul, gather, layout ops, `dynamic_update_slice`, rank four tensors, an `F32` boundary around FP16 arithmetic, activation slots, carried state, replay over changing inputs) match the CPU oracle bit for bit on integer-valued inputs and within FP16 tolerance for `exp`, `div` and `sqrt`. The sign of a zero is not promised (`neg` of `+0` is `+0`). |
+| Moves are bit exact                 | Random F32 bit patterns, NaN, infinity and subnormals among them, come back unchanged through gather, `dynamic_update_slice`, transpose, reshape, slice, concat and broadcast. Reading rows out of an F32 or F16 state and writing rows into one with `scatter_update`, padding included, is bit exact too.                                                                                           |
+| I32 arithmetic                      | Sums and products are exact and wrap, on operands up to both ends of the range. They are the block addresses of a paged KV cache: its view reads the blocks its table names, in a pool of 65536 slots.                                                                                                                                                                                                |
+| One graph per step                  | One compiled graph and one replay per step, however many equations.                                                                                                                                                                                                                                                                                                                                   |
+| A model's prompt step               | Qwen2.5-0.5B (its F16 GGUF, 24 layers) takes two consecutive 128-token chunks of one prompt, the second writing its KV at positions 128 to 255 over what the first wrote. Against the F32 CPU oracle the worst KV state is within 2e-2 and the last position's logits within 1e-2 of the tensor's largest value, and the greedy token agrees. This is a test of the device, not a serving path.       |
+| A model's prompt split with an iGPU | See [over the Intel NPU](./npu-xdna2-internals.mdx#over-the-intel-npu).                                                                                                                                                                                                                                                                                                                               |
+| Arguments                           | Checked against the program's (names, order, direction, extents, precision) before anything runs.                                                                                                                                                                                                                                                                                                     |
 
 Refused with a typed capability (performance is not a goal):
 
-- `log`, `recip` and other unary ops.
-- BF16 arithmetic, and F32 arithmetic with no recorded contract.
-- A `scatter_update` whose slot map is not declared inside the rows it writes, and a row write that rounds its values as it
-  stores them (F32 into F16) with no recorded contract.
-- Converts through BF16 or an integer; integer to float is `IntegerToFloat`, since FP16 holds integers exactly only to 2048,
-  unless the graph declares the integer inside that range (a position declared below a short cache is).
-- Softmax, attention and collectives.
-- A divide the [divide rules](#divides-and-norms) do not admit.
-- Sampling heads past the [greedy pick](#greedy-pick): the draws and `ArgTopK`; penalties, logit bias and guided
-  decoding, at the divide by the repetition penalty and the conversion of the picked token from an integer to a float;
-  logprobs, at `log`.
-- `I32` arithmetic other than `add` and `mul`.
-- A layer the vendor compiler rejects, with the compiler's log.
+| Refused                                                                                                                                                                    | Reason                                                                                                                                                            |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `log`, `recip` and other unary ops                                                                                                                                         | No lowering in the table.                                                                                                                                         |
+| BF16 arithmetic, and F32 arithmetic with no recorded contract                                                                                                              | No numerical contract covers them.                                                                                                                                |
+| A `scatter_update` whose slot map is not declared inside the rows it writes; a row write that rounds its values as it stores them (F32 into F16) with no recorded contract | The vendor graph checks no index; the rounding has no contract.                                                                                                   |
+| Converts through BF16 or an integer; integer to float outside a declared range                                                                                             | `IntegerToFloat`: FP16 holds integers exactly only to 2048, unless the graph declares the integer inside that range (a position declared below a short cache is). |
+| Softmax, attention and collectives                                                                                                                                         | No lowering.                                                                                                                                                      |
+| A divide the [divide rules](#divides-and-norms) do not admit                                                                                                               | Divisor or radicand cannot be bounded.                                                                                                                            |
+| Sampling heads past the [greedy pick](#greedy-pick): the draws and `ArgTopK`; penalties, logit bias and guided decoding; logprobs                                          | The repetition-penalty divide is unbounded, the picked token's conversion is refused, and logprobs need `log`.                                                    |
+| `I32` arithmetic other than `add` and `mul`                                                                                                                                | No lowering.                                                                                                                                                      |
+| A layer the vendor compiler rejects                                                                                                                                        | The compiler's log.                                                                                                                                               |
 
-The index of a runtime `dynamic_update_slice` must select a window that fits. The CPU oracle rejects an out-of-range index; the
-NPU does not check it, and its result is undefined.
+The index of a runtime `dynamic_update_slice` must select a window that fits. The CPU oracle rejects an
+out-of-range index; the NPU does not check it, and its result is undefined.
+
+### Width split over the Intel NPU
+
+`poot-serve` and the library driver run the split over the Intel NPU and an iGPU. It was checked on one Lunar Lake
+laptop, the NPU as the wide device and the Arc iGPU over wgpu as the narrow one, with Qwen2.5-0.5B (its F16 GGUF),
+the NPU configured for steps of 64 and 128 tokens.
+
+- **The server.** `poot-serve --wide-device vpu` answers five completions of 32 tokens with the same text as the
+  all-iGPU server: greedy over a prose and a counting prompt, greedy with logprobs (the same token strings), a
+  seeded nucleus draw, and a seeded draw with presence and frequency penalties. Each prompt runs on the NPU in a
+  piece of 128 and a padded piece of 64, and on the iGPU for its last token and every decode step.
+- **The library**, over contiguous KV. Two prompts of 193 tokens, one of prose and one that counts, run on the NPU
+  in pieces of 128 and 64 tokens. The iGPU runs the last token and decodes from the KV cache the NPU wrote with
+  nothing copied, and the 32 greedy tokens equal the all-iGPU run's. On the prose prompt the KV cache the iGPU
+  reads is within 2.1e-2 of the iGPU's own prefill, relative to the largest value of each head in each tensor
+  (tested to 4e-2).
+- **Two sequences** prefilling together over a paged pool. Configured for 64 alone, each piece runs on the NPU one
+  row at a time. Configured for 64 and 128 with two-row buckets, their 128-token pieces run one row at a time and
+  their 64-token pieces step together in one 128-wide two-row replay on the NPU, while the iGPU runs both rows'
+  last tokens and decode steps together, with the all-iGPU run's tokens.
+
+Equal tokens are a result on those prompts, not a promise. Every token is the iGPU's pick, but over a KV cache the
+NPU computed in FP16, so where two logits nearly tie it can differ from the all-iGPU run's.
+
+Warm, the split was faster than the all-iGPU run at every measured prompt length, and a first start paid the NPU's
+compiles once. The [internals page](./npu-xdna2-internals.mdx#over-the-intel-npu) has the time-to-first-token
+table, the last-token bookkeeping and the first-start measurements.
 
 ## Failure behavior
 
-- Dispatch refusals that need no hardware are typed errors before XRT or Level Zero is touched: a grid launch, a buffer that is
-  not the kernel's shape ABI (XDNA2), an invocation of another graph, a buffer that is not the graph's argument (Intel).
-- A run that misses its deadline, or that the driver ends, is a typed error and poisons the device. Its buffers stay
-  allocated until the device drops.
+| Failure                                                                                                                                                                                          | Result                                                                  |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| A dispatch refusal that needs no hardware: a grid launch, a buffer that is not the kernel's shape ABI (XDNA2), an invocation of another graph, a buffer that is not the graph's argument (Intel) | A typed error before XRT or Level Zero is touched                       |
+| A run that misses its deadline, or that the driver ends                                                                                                                                          | A typed error, and the device is poisoned                               |
+| Any use after poisoning                                                                                                                                                                          | Refused; the failed run's buffers stay allocated until the device drops |

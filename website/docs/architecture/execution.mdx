@@ -66,12 +66,12 @@ counts every retained arena.
 
 ## Per backend
 
-| Backend | Capture (once) | Per token |
-| --- | --- | --- |
-| PTX | `cuStreamBeginCapture`, launch every plan, instantiate | Write slots, `cuGraphLaunch`, copy logits, sync. |
-| ROCm | Check every dispatch and encode its AQL packet into one block. | Write slots, copy the packet block into the queue, read back. |
-| Vulkan | Record command buffers (pipeline bind, descriptor bind, dispatch or copy, full barrier). | Write slots, resubmit verbatim with a fence wait each, raise the staged kernel fault at `synchronize`. |
-| wgpu | Build pipelines and bind groups, cache the dispatch list cut into submits. | Write slots, encode from cache, submit, map. |
+| Backend | Capture (once)                                                                           | Per token                                                                                              |
+| ------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| PTX     | `cuStreamBeginCapture`, launch every plan, instantiate                                   | Write slots, `cuGraphLaunch`, copy logits, sync.                                                       |
+| ROCm    | Check every dispatch and encode its AQL packet into one block.                           | Write slots, copy the packet block into the queue, read back.                                          |
+| Vulkan  | Record command buffers (pipeline bind, descriptor bind, dispatch or copy, full barrier). | Write slots, resubmit verbatim with a fence wait each, raise the staged kernel fault at `synchronize`. |
+| wgpu    | Build pipelines and bind groups, cache the dispatch list cut into submits.               | Write slots, encode from cache, submit, map.                                                           |
 
 - **PTX:** the CUDA driver takes a limited number of places in a stream's launch queue (1022 measured: a call that
   would end it at 1022 waits inside the driver without saying so). poot adds no wait of its own to prevent it. It
@@ -84,17 +84,18 @@ counts every retained arena.
     a false zero. A host write (such as a step's slot write) is a copy and an event record.
   - A host wait for the event of an upload proves that upload and everything before it finished, and takes them out
     of the count. A model load is counted as the uploads the loader has not waited for yet.
-  - While no more than 1021 places are counted (one short of the depth, the same on an RTX 2000 Ada, an RTX A4500
-    and an RTX A4000), poot takes a replay to wait on nothing, and the profile states its host cost.
+  - While no more than 1021 places are counted (one short of the depth, the same on an RTX 2000 Ada and an RTX
+    A4000), poot takes a replay to wait on nothing, and the profile states its host cost.
   - Past 1021 a replay's blocked time is unknown, as is that of every replay after it until the stream is
     synchronized. One such replay leaves the whole reported window without a host cost per replay.
   - `--device-timing` adds an event record node at the start of each recording and after every dispatch, and two
     event records around each replay.
   - A decode step states its host cost with and without `--device-timing`. Without it the recording is one place
     however many layers it holds; with it every launch carries a mark, and the first step after the load of a
-    28-layer recording of 17 launches a layer queues 966 places, inside the bound (at 18 launches a layer the same
-    step measured 1022, one over, and stated nothing). A 36-layer timed recording queues past the depth at which
-    the driver holds a launch, and states nothing: no honest figure exists for it.
+    28-layer recording of 17 launches a layer queues 966 places (the graph's 953 plus thirteen around it), inside
+    the bound (at 18 launches a layer the same step measured 1022, one over, and stated nothing). A 36-layer timed
+    recording (1297 graph nodes plus the same thirteen places, 1310) queues past the depth at which the driver holds
+    a launch, and states nothing: no honest figure exists for it.
 - **Vulkan:** descriptor sets are baked at record time. A device with a watchdog budget gets several command buffers per replay,
   cut by the planner's per-dispatch work weight.
 - **wgpu:** the re-encode still encodes per token; a token step is not allocation-free.
@@ -108,10 +109,11 @@ devices of different types, coordinating carried state from one per-executable `
 (zero-copy export and import, such as dma-buf) or `StateExchange::Staged` (planned gather, transfer and scatter handoffs over
 `Route::Peer` or `Route::HostStaged`).
 
-| Item | Members |
-| --- | --- |
-| `Executor` methods | `target_set`, `load_weights`, `add_entry`, `step`, `reset_state`, `remove_entry`, `stats`, `unload` |
-| Devices | `WgpuDevice`, `RocmDevice`, `PtxDevice`, `VulkanDevice`; experimental `XdnaDevice`, `VpuDevice` ([NPU Offload](./npu.mdx)) |
+| Item               | Members                                                                                                                                             |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Executor` methods | `target_set`, `load_weights`, `add_entry`, `step`, `step_chain`, `step_late`, `reset_state`, `write_state_range`, `remove_entry`, `stats`, `unload` |
+| Executor queries   | `device_memory`, `free_memory_bytes`, `host_admission`, `device_options`, `compile_options`, `region_loader`, `device_identity`                     |
+| Devices            | `WgpuDevice`, `RocmDevice`, `PtxDevice`, `VulkanDevice`; experimental `XdnaDevice`, `VpuDevice` ([NPU Offload](./npu.mdx))                          |
 
 `load_weights` binds each weight a graph names by its typed role through a weight map. A const the map does not name stays
 unbound, even if a store key spells its name.
@@ -133,12 +135,12 @@ top-n logprobs. `poot-serve` runs the driver in one scheduling loop ([Continuous
 
 A device fault is a typed error on every backend and never aborts the process.
 
-| Backend | Fault source |
-| --- | --- |
-| ROCm | HSA queue error callback and system event handler |
-| PTX | Sticky CUDA error |
-| wgpu | Device-lost callback |
-| Vulkan | Failed submission or fence wait; the device is poisoned |
+| Backend | Fault source                                            |
+| ------- | ------------------------------------------------------- |
+| ROCm    | HSA queue error callback and system event handler       |
+| PTX     | Sticky CUDA error                                       |
+| wgpu    | Device-lost callback                                    |
+| Vulkan  | Failed submission or fence wait; the device is poisoned |
 
 - The call that sees a fault returns a device-lost error and poisons the context; later calls are refused without touching the
   device.

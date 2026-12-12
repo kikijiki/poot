@@ -10,7 +10,7 @@ The library loads supported GGUF and safetensors weights in their packed format.
 
 ## GGUF
 
-`ModelHandle::load` loads a single GGUF file with weights, metadata and tokenizer. This example generates through the driver on the first device that opens; it is not a benchmark:
+`ModelHandle::load` loads a GGUF checkpoint (one file or a split shard set) with weights, metadata and tokenizer. This example generates through the driver on the first device that opens; it is not a benchmark:
 
 ```bash
 hf download <org>/<model>-GGUF <file>.gguf --local-dir ~/models/<model>-gguf
@@ -40,7 +40,7 @@ A mixed format such as `Q4_K_M` uses a higher bit width for some tensors; the lo
 
 `ModelHandle::load` packs quantized projections directly from their stored tensors, for every dense family the registry knows, with no dense f32 copy.
 
-Supported: GPTQ 4-bit symmetric with `desc_act: false` in the v1 checkpoint format, and AWQ 4-bit GEMM with zero points.
+Supported: GPTQ 4-bit symmetric with `desc_act: false` in the v1 checkpoint format, and AWQ 4-bit GEMM with zero points. The weight-format table on [Supported models and formats](../develop/supported-models.md#weight-formats) includes an act-order payload because the lowering handles those bytes; the loader still refuses a checkpoint whose `quantization_config` sets `desc_act: true`.
 
 Refused by name at load, with the config field and value:
 

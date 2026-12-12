@@ -44,7 +44,7 @@ One path serves every model and backend.
 
 ## Current state
 
-- **Backends.** Tracing, optimization, planning, kernel import, codegen and capture/replay work on wgpu, raw Vulkan, ROCm and PTX, for any family the registry holds.
+- **Backends.** Tracing, optimization, planning, kernel import, codegen and capture/replay work on wgpu, raw Vulkan, ROCm and PTX, for any family the registry holds. The AMD XDNA2 and Intel NPU4 NPU targets are experimental and compile through their own lowering ([NPU Offload](./npu.mdx)).
 - **Compile.** `compile` owns the pass sequence and returns a `Program` with plans, storage, slots and numerics. Runtime `DeviceCaps` and typed planner refusals are implemented.
 - **Executor.** `Engine<D>` runs over a per-backend `Device`, and `Coordinator` runs the same `Executor` contract across multi-device groups and heterogeneous width splits; the first step on an entry records, later steps replay.
 - **Serving.** `poot-serve` serves every registered model through the driver on one engine thread. See [Serving design](./serving-design.mdx).
@@ -54,18 +54,20 @@ Models and features per backend: [Supported models and formats](../develop/suppo
 
 ## Pages in this section
 
-| Page | What it covers |
-| --- | --- |
-| [The Graph IR](./graph-ir.mdx) | The flat SSA primitive graph |
-| [Tracing a Model](./tracing.mdx) | How a model definition becomes a graph |
-| [Models and the Registry](./registry.mdx) | `Model`, the input schema, the family registry |
-| [The Driver](./driver.mdx) | The token loop, entries, sampling, the serving surface |
-| [Kernels from Rust](./kernel-import.mdx) | `#[kernel]` functions, pootc, lowering |
-| [Fusion and Planning](./fusion.mdx) | Optimization passes, imported vs synthesized kernels |
-| [Backends](./backends.mdx) | wgpu, raw Vulkan, ROCm and PTX codegen and dispatch |
-| [Execution](./execution.mdx) | Capture/replay, slot buffers, the CPU oracle |
-| [Attention and KV Cache](./attention.mdx) | Flash attention, paged KV, prefix caching |
-| [Serving design](./serving-design.mdx) | The HTTP server and its scheduling loop |
-| [Crates and implementation details](./implementation.mdx) | Crate map and cross-cutting notes |
-| [NPU Offload](./npu.mdx) | Experimental XDNA2 and Intel NPU4 devices |
-| [Glossary](./glossary.mdx) | Terms used in this section |
+| Page                                                      | What it covers                                         |
+| --------------------------------------------------------- | ------------------------------------------------------ |
+| [The Graph IR](./graph-ir.mdx)                            | The flat SSA primitive graph                           |
+| [Tracing a Model](./tracing.mdx)                          | How a model definition becomes a graph                 |
+| [Models and the Registry](./registry.mdx)                 | `Model`, the input schema, the family registry         |
+| [The Driver](./driver.mdx)                                | The token loop, entries, sampling, the serving surface |
+| [Kernels from Rust](./kernel-import.mdx)                  | `#[kernel]` functions, pootc, lowering                 |
+| [Fusion and Planning](./fusion.mdx)                       | Optimization passes, imported vs synthesized kernels   |
+| [Matrix units and the cost model](./matrix-units.mdx)     | Fragments, schedule selection, compile feedback        |
+| [Backends](./backends.mdx)                                | wgpu, raw Vulkan, ROCm and PTX codegen and dispatch    |
+| [Execution](./execution.mdx)                              | Capture/replay, slot buffers, the CPU oracle           |
+| [Attention and KV Cache](./attention.mdx)                 | Flash attention, paged KV, prefix caching              |
+| [Recurrence Scan](./recurrence-scan.mdx)                  | GDN, KDA and Mamba2 as one `Scan` equation             |
+| [Serving design](./serving-design.mdx)                    | The HTTP server and its scheduling loop                |
+| [Crates and implementation details](./implementation.mdx) | Crate map and cross-cutting notes                      |
+| [NPU Offload](./npu.mdx)                                  | Experimental XDNA2 and Intel NPU4 devices              |
+| [Glossary](./glossary.mdx)                                | Terms used in this section                             |

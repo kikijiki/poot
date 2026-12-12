@@ -6,7 +6,7 @@ sidebar_position: 14
 
 # Serving capabilities by backend
 
-`poot-serve` serves generation (`/v1/completions`, `/v1/chat/completions`) on every [supported backend](./choosing-a-backend.md#supported-backends). Embeddings, reranking and LoRA administration run on the same engine thread. The scheduling loop is backend-neutral; what differs is which paths a backend's device lane requires.
+`poot-serve` serves generation (`/v1/completions`, `/v1/chat/completions`) on every GPU backend (`wgpu`, `rocm`, `ptx` and `vulkan`; see [Picking a backend](./choosing-a-backend.md#supported-backends)). Embeddings, reranking and LoRA administration run on the same engine thread. The scheduling loop is backend-neutral; what differs is which paths a backend's device lane requires.
 
 ## Which paths each backend's lane runs
 

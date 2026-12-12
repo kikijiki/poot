@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="website/static/img/logo-dark.svg">
+    <img src="website/static/img/logo.svg" alt="The poot mascot: a blob with two white eyes and three motion lines" width="112" height="112">
+  </picture>
+</p>
+
 # poot
 
 > _I-I need to, I need to COMPOOOOT_
@@ -74,7 +81,7 @@ podman pull docker.io/nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04
 `poot generate` takes the flags of llama.cpp's `llama-cli` where poot has the capability.
 
 - **Model and prompt.**
-  - `-m` the model: a safetensors directory or a `.gguf` file. Without it the tool reads a default model directory under
+  - `-m` the model: a safetensors directory or a `.gguf` file. Without it the tool reads `qwen2.5-0.5b` under
     `POOT_MODELS_DIR`, and tests that load checkpoints read them from the same directory.
   - `-p` or `-f` the prompt.
   - `--system-prompt` (no `-sys` short form, unlike llama-cli).
@@ -93,9 +100,9 @@ podman pull docker.io/nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04
   turns (`-p`/`-f` is the first turn; `--single-turn` ends after one; no `-cnv`/`-st` short forms).
 - **Device.** `--backend wgpu|rocm|ptx|vulkan|vpu|xdna` (default `auto`). wgpu and vulkan need a Vulkan device, PTX
   an NVIDIA GPU, and ROCm an AMD GPU. `vpu` (Intel NPU) and `xdna` (AMD XDNA2) exist only in builds with that
-  feature, `auto` never picks them, and no server or command runs a whole model on either alone; `poot-serve
---wide-device` splits prompt prefill over an NPU and a GPU (see
-  [NPU offload](https://kikijiki.github.io/poot/docs/architecture/npu)).
+  feature, `auto` never picks them, and no server or command runs a whole model on either alone. `poot-serve` with
+  `--wide-device` splits prompt prefill over an NPU and a GPU; see
+  [NPU offload](https://kikijiki.github.io/poot/docs/architecture/npu).
 
 ### Serving
 
@@ -110,10 +117,10 @@ See [serving your first model](https://kikijiki.github.io/poot/docs/serve/servin
 
 ## Repository layout
 
-- `crates/` - the workspace, one crate per stage above, plus `poot-load`, `poot-quant` and `poot-weights` (checkpoint
-  loading, quantized formats, and the weight roles and map) and `poot-{wgpu,rocm,ptx,vulkan}-runtime`, `poot-l0-runtime`
-  and `poot-runtime-common` (device runtimes).
-- `benchmarks/` - the cross-framework benchmark suite and its recorded results.
-- `crates/poot-orchestrator` - runs the benchmark sweeps on rented RunPod GPUs.
-- `website/` - the documentation site (Docusaurus).
-- `scripts/` - test-gate and tooling scripts.
+| Path                       | What it is                                                                                                                                                                                                                              |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/`                  | The workspace: one crate per stage above, plus the support crates `poot-load`, `poot-quant`, `poot-weights` and `poot-npu`, and a runtime per device (`poot-{wgpu,rocm,ptx,vulkan}-runtime`, `poot-l0-runtime`, `poot-runtime-common`). |
+| `benchmarks/`              | The cross-framework benchmark suite and its recorded results.                                                                                                                                                                           |
+| `crates/poot-orchestrator` | Runs the benchmark sweeps on rented RunPod GPUs.                                                                                                                                                                                        |
+| `website/`                 | The documentation site (Docusaurus).                                                                                                                                                                                                    |
+| `scripts/`                 | Test-gate and tooling scripts.                                                                                                                                                                                                          |

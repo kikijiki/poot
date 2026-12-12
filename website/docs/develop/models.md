@@ -44,7 +44,7 @@ A new family touches only its own code: the driver, planner, executors and serve
 | `tagged.rs`   | Adds a request input the driver has never heard of                      |
 | `vlm.rs`      | A vision-language family, served through `FrontEndSession`              |
 
-A family is a file under `crates/poot-models/src/architectures/` and one row of the `SHIPPED` slice in `registry.rs`; nothing else names it. There is no registration from outside the model crate and no support list to edit: a family runs on a backend when its graph compiles for it, and a refusal is a typed error naming the equation and the missing capability.
+A family is a file under `crates/poot-models/src/architectures/`, one module declaration in `architectures/mod.rs`, and one row of the `SHIPPED` slice in `registry.rs`. There is no registration from outside the model crate and no support list to edit: a family runs on a backend when its graph compiles for it, and a refusal is a typed error naming the equation and the missing capability.
 
 ### A standard decoder
 
