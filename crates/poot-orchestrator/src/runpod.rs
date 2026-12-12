@@ -73,8 +73,8 @@ impl RateClock for SystemRateClock {
     }
 }
 
-/// Client-wide 429 `Retry-After` gate shared across [`RunPod`] clones (e.g. a [`SpendGuard`] and its
-/// background [`Ticker`]).
+/// Client-wide 429 `Retry-After` gate shared across [`RunPod`] clones (e.g. the scheduler's engine and a
+/// [`SpendGuard`] it hands a clone to).
 struct RateLimiter {
     paused_until_ms: Mutex<u64>,
     clock: Arc<dyn RateClock>,

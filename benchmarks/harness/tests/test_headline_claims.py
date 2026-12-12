@@ -12,7 +12,7 @@ sys.path.insert(0, str(HARNESS_DIR))
 import headline_claims as hc  # noqa: E402
 
 PERFORMANCE = json.loads(hc.PERFORMANCE.read_text())
-LIMITATIONS = json.loads(hc.STATUS.read_text())["limitations"]
+LIMITATIONS = hc.limitations_from_page(hc.STATUS.read_text())
 GAPS = hc.load_gaps()
 
 

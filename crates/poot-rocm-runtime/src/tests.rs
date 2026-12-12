@@ -948,7 +948,6 @@ fn a_unified_memory_device_leaves_the_host_its_floor() {
     );
 }
 
-/// Open a context for a device test, or `None` (a logged skip) when ROCm or a GPU is absent.
 /// Open a context for a device test, or `None` (a logged skip) when ROCm or a GPU is absent. The open
 /// installs the test log ([`poot_runtime_common::device_skip::open_or_skip`]), so a fault under the row
 /// leaves its report in the lane log.

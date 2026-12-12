@@ -1,6 +1,6 @@
 [package]
 name = "poot-llm"
-description = "poot LLM driver: load a checkpoint and generate on the wgpu, ROCm and PTX device executors"
+description = "poot LLM driver: load a checkpoint and generate on the wgpu, ROCm, PTX and Vulkan device executors"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

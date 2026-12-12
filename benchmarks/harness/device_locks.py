@@ -24,7 +24,12 @@ def _read_comm(pid, proc_root):
 
 
 def _parse_proc_locks(proc_root="/proc"):
-    """Parse `/proc/locks` into `{(major, minor, inode): [pid, ...]}`; None when unreadable."""
+    """Parse `/proc/locks` into `{(major, minor, inode): [pid, ...]}`; None when unreadable.
+
+    A process queued on a lock (the `-> ` lines the kernel prints for blocked waiters) does not hold
+    it, so it is excluded: a foreign waiter on a lock this run holds is normal, not contention
+    (rv1261 Finding 1).
+    """
     try:
         text = (Path(proc_root) / "locks").read_text()
     except OSError:
@@ -33,6 +38,9 @@ def _parse_proc_locks(proc_root="/proc"):
     for line in text.splitlines():
         parts = line.split()
         # Format: "<id>: <FLOCK|POSIX|OFDLCK> <ADVISORY|MANDATORY> <READ|WRITE> <pid> <maj>:<min>:<ino> <start> <end>"
+        # A blocked waiter is printed as "-> <id>: ..." and holds nothing.
+        if parts and parts[0] == "->":
+            continue
         if len(parts) < 6:
             continue
         try:

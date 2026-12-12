@@ -223,7 +223,9 @@ fn gc_orphan_partials(db: &Db, results: &Path) {
 /// Compare what the balance lost since the plan's first create with what the ledger recorded (design 5.5):
 /// a mismatch beyond the tolerance latches a `mismatch` halt. Best-effort: work is already done, and a next
 /// create re-reads the balance. The settlement is concluded once ([`Db::conclude_spend_settlement`]), so the
-/// scheduler's drain reconcile does not repeat a plan this client settled (POOT-1739).
+/// scheduler's drain reconcile does not repeat a plan this client settled (POOT-1739). It runs when the plan's
+/// last job is terminal, while its pool pod is typically still live: what the pod bills afterwards is not in
+/// these figures and is never reconciled.
 fn settle_plan(db: &Db, plan_id: &str, clock: &SystemClock) {
     if db.spend_settlement_concluded(plan_id).unwrap_or(false) {
         log(format!("spend already settled for {plan_id}"));
@@ -250,7 +252,9 @@ fn settle_plan(db: &Db, plan_id: &str, clock: &SystemClock) {
     match guard {
         Ok(guard) => match guard.settle(plan_id, clock) {
             Ok((delta, ledger)) => log(format!(
-                "spend settled: the balance fell {delta:.2} USD, the ledger accounts for {ledger:.2} USD"
+                "spend settled through job end: the balance fell {delta:.2} USD, the ledger accounts for \
+                 {ledger:.2} USD; the idle pod still bills until its teardown or its next lease, a span these \
+                 figures do not cover"
             )),
             Err(e) => log(format!("spend not settled: {e:#}")),
         },

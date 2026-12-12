@@ -145,8 +145,6 @@ pub(crate) struct WorldSnapshot {
     pub(crate) observed_pods: Option<HashMap<String, ObservedPod>>,
     /// Timestamp when consecutive list failures started (`None` if latest list succeeded).
     pub(crate) list_failing_since: Option<Timestamp>,
-    /// Whether this tick's scheduler leader is alive and not in `Unknown` state.
-    pub(crate) is_leader: bool,
 }
 
 /// Concrete actions produced by [`decide`] and executed by the Act phase (design 5 step 3).
@@ -375,7 +373,6 @@ pub(crate) fn decide(
 ) -> Vec<Action> {
     let now_s = now.as_secs();
     let mut actions = Vec::new();
-    let mut handled_pods: HashSet<&str> = HashSet::new();
 
     // 1. Alarms for prolonged list outage (design 6.1).
     let list_blocked = world
@@ -469,7 +466,6 @@ pub(crate) fn decide(
             actions.push(Action::RetryDeletePod {
                 pod_id: pod.id.clone(),
             });
-            handled_pods.insert(pod.id.as_str());
             continue;
         }
 
@@ -484,7 +480,6 @@ pub(crate) fn decide(
                     "halt gather window elapsed".to_string()
                 },
             });
-            handled_pods.insert(pod.id.as_str());
             continue;
         }
 
@@ -495,7 +490,6 @@ pub(crate) fn decide(
                 cause: None,
                 reason: "maximum pod age reached".to_string(),
             });
-            handled_pods.insert(pod.id.as_str());
             continue;
         }
 
@@ -511,7 +505,6 @@ pub(crate) fn decide(
                             cause: lost_cause(pod.state),
                             reason: "pod no longer listed by RunPod".to_string(),
                         });
-                        handled_pods.insert(pod.id.as_str());
                         continue;
                     }
                 }
@@ -522,7 +515,6 @@ pub(crate) fn decide(
                             cause: lost_cause(pod.state),
                             reason: "RunPod reported pod TERMINATED".to_string(),
                         });
-                        handled_pods.insert(pod.id.as_str());
                         continue;
                     }
                     PodStatus::Exited => {
@@ -536,7 +528,6 @@ pub(crate) fn decide(
                                 "pod EXITED".to_string()
                             },
                         });
-                        handled_pods.insert(pod.id.as_str());
                         continue;
                     }
                     PodStatus::Error => {
@@ -553,7 +544,6 @@ pub(crate) fn decide(
                                 "pod ERROR".to_string()
                             },
                         });
-                        handled_pods.insert(pod.id.as_str());
                         continue;
                     }
                     PodStatus::Provisioning | PodStatus::Starting
@@ -567,7 +557,6 @@ pub(crate) fn decide(
                                 obs.status, pod.state
                             ),
                         });
-                        handled_pods.insert(pod.id.as_str());
                         continue;
                     }
                     PodStatus::Unknown => {
@@ -593,7 +582,6 @@ pub(crate) fn decide(
                         cause: Some(FailureCause::BootFault),
                         reason: "boot deadline exceeded".to_string(),
                     });
-                    handled_pods.insert(pod.id.as_str());
                     continue;
                 }
                 if pod.ssh_fail_count >= MAX_BOOT_SSH_FAILS {
@@ -602,7 +590,6 @@ pub(crate) fn decide(
                         cause: Some(FailureCause::BootFault),
                         reason: format!("SSH did not answer after {} probes", pod.ssh_fail_count),
                     });
-                    handled_pods.insert(pod.id.as_str());
                     continue;
                 }
                 let is_running = world
@@ -640,34 +627,29 @@ pub(crate) fn decide(
                         cause: None,
                         reason: "halt latched: deleting idle pod".to_string(),
                     });
-                    handled_pods.insert(pod.id.as_str());
                 } else if let Some(reason) = shape_mismatch {
                     actions.push(Action::TerminatePod {
                         pod_id: pod.id.clone(),
                         cause: None,
                         reason,
                     });
-                    handled_pods.insert(pod.id.as_str());
                 } else if idle_expired {
                     actions.push(Action::TerminatePod {
                         pod_id: pod.id.clone(),
                         cause: None,
                         reason: format!("idle TTL ({idle_ttl_secs}s) expired with no queued jobs"),
                     });
-                    handled_pods.insert(pod.id.as_str());
                 } else if deadline_passed {
                     actions.push(Action::TerminatePod {
                         pod_id: pod.id.clone(),
                         cause: None,
                         reason: "idle pod deadline reached".to_string(),
                     });
-                    handled_pods.insert(pod.id.as_str());
                 } else if pod.deadline_at > max_idle_dl {
                     actions.push(Action::ReconcileIdleDeadline {
                         pod_id: pod.id.clone(),
                         idle_deadline_at: max_idle_dl,
                     });
-                    handled_pods.insert(pod.id.as_str());
                 } else if !unknown_status
                     && let Some(queue) = queued_by_class.get(pod.class_id.as_str())
                     && !queue.is_empty()
@@ -686,7 +668,6 @@ pub(crate) fn decide(
                             pod_deadline_at: pod_dl,
                             lease_expires_at: lease_exp,
                         });
-                        handled_pods.insert(pod.id.as_str());
                     } else {
                         actions.push(Action::TerminatePod {
                             pod_id: pod.id.clone(),
@@ -698,7 +679,6 @@ pub(crate) fn decide(
                                 "idle pod hourly price exceeds max_price_per_hour".to_string()
                             },
                         });
-                        handled_pods.insert(pod.id.as_str());
                     }
                 }
             }
@@ -710,7 +690,6 @@ pub(crate) fn decide(
                         cause: None,
                         reason: "leased pod has no active lease row".to_string(),
                     });
-                    handled_pods.insert(pod.id.as_str());
                     continue;
                 };
                 match lease.kind {
@@ -793,7 +772,7 @@ pub(crate) fn decide(
 
     // 5. Pool of one creation (design 5.2): for each class with a queued job, no live pod, no open intent,
     //    no halt, list not blocked, and backoff expired, create one pod.
-    if !halted && !list_blocked && world.is_leader {
+    if !halted && !list_blocked {
         let mut class_ids: Vec<&str> = queued_by_class.keys().copied().collect();
         class_ids.sort_unstable();
         for class_id in class_ids {
@@ -833,8 +812,6 @@ pub(crate) fn decide(
         }
     }
 
-    // Silence unused-variable warning on `handled_pods` (kept for clarity as phases extend in Stage 3).
-    let _ = handled_pods;
     let _ = &world.operations;
 
     actions
@@ -1001,7 +978,6 @@ mod tests {
                 },
             )])),
             list_failing_since: None,
-            is_leader: true,
         };
 
         // Bench preempts exec (owner Q6).
@@ -1107,7 +1083,6 @@ mod tests {
             backoffs: HashMap::new(),
             observed_pods: Some(HashMap::new()),
             list_failing_since: None,
-            is_leader: true,
         };
         let drought_actions = decide(
             &drought_world,
@@ -1273,7 +1248,6 @@ mod tests {
                     },
                 )])),
                 list_failing_since: None,
-                is_leader: true,
             };
             decide(
                 &world,
@@ -1414,7 +1388,6 @@ mod tests {
                 },
             )])),
             list_failing_since: None,
-            is_leader: true,
         };
         let terminated = |actions: &[Action]| {
             actions.iter().find_map(|action| match action {

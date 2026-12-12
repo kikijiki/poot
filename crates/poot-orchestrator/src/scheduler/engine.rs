@@ -562,7 +562,6 @@ impl<'a> Scheduler<'a> {
             backoffs: self.db.backoffs()?,
             observed_pods,
             list_failing_since: self.list_failing_since,
-            is_leader: true,
         };
 
         // --- 2. DECIDE ---
@@ -741,9 +740,10 @@ impl<'a> Scheduler<'a> {
     /// Reconcile every drained plan's spend (design 5.5). One plan is settled once: the conclusion is recorded in
     /// `state_meta`, so a second pass (or the scheduler after `run` settled) is a no-op. An overspend latches
     /// `mismatch` at once; a balance that trails the ledger is given [`SpendLimits::settle_window`] of ticks for
-    /// the charges to post, then latches the same halt. A failed balance read is not concluded, so a later tick
-    /// tries again. The pending start is in memory: a scheduler restart restarts that plan's window (the plan
-    /// stays a candidate because it is not concluded), which can defer - never lose - the settlement.
+    /// the charges to post, then latches the same halt. A failed balance read retries inside the window; past the
+    /// window, or on a `401`, the settlement is given up: logged as unsettled and concluded, with no halt. The
+    /// pending start is in memory: a scheduler restart restarts that plan's window (the plan stays a candidate
+    /// while it is not concluded), which can defer the settlement while the window keeps being re-armed.
     fn settle_drained_plans(&mut self, now_s: i64) -> Result<()> {
         let drained = self.db.drained_plans()?;
         let still_drained: HashSet<&str> = drained.iter().map(String::as_str).collect();
@@ -791,10 +791,8 @@ impl<'a> Scheduler<'a> {
                     }
                     continue;
                 }
-                log(format!(
-                    "SPEND HALT ({}): plan {plan}: {reason}",
-                    HaltKind::Mismatch
-                ));
+                let reason = format!("plan {plan}: {reason}");
+                log(format!("SPEND HALT ({}): {reason}", HaltKind::Mismatch));
                 self.db.latch_halt(HaltKind::Mismatch, &reason, now_s)?;
                 self.conclude_settlement(&plan, now_s)?;
                 continue;
@@ -2195,6 +2193,11 @@ mod tests {
             "{}",
             halts[0].reason
         );
+        assert!(
+            halts[0].reason.starts_with("plan run-late: "),
+            "the latched reason names the plan: {}",
+            halts[0].reason
+        );
         assert!(db.spend_settlement_concluded("run-late").unwrap());
 
         scheduler
@@ -2242,5 +2245,46 @@ mod tests {
             .unwrap();
         assert!(db.spend_halts().unwrap().is_empty());
         assert!(db.spend_settlement_concluded("run-flaky").unwrap());
+    }
+
+    /// POOT-1739 (review finding 1): an unreadable balance past `settle_window` is given up: the plan is
+    /// logged as unsettled and concluded, with no halt, and nothing is left to settle.
+    ///
+    /// Mutation shown RED and restored GREEN: drop the `waited >= window` arm of the `Balance` case in
+    /// `settle_drained_plans` -> the plan stays in `scheduler.settling` and the concluded assertion fails.
+    #[test]
+    fn an_unreadable_balance_past_the_settle_window_is_given_up_without_a_halt() {
+        let world = Arc::new(SimWorld::new(1, 10.0));
+        world.add_fault(WorldFault::HttpStatus {
+            at_secs: 0,
+            method: "GET".to_string(),
+            path_prefix: "/v2/billing/balance".to_string(),
+            status: 503,
+            remaining: 5,
+            detail: "billing unavailable".to_string(),
+        });
+        let env = SimEnv::start(Arc::clone(&world)).unwrap();
+        let db = Db::open(":memory:").unwrap();
+        drained_plan(&db, "run-blind");
+        let mut scheduler = scheduler(&db, &world, &env);
+
+        world.state().balance_usd = 9.0;
+        scheduler
+            .settle_drained_plans(world.clock().now().as_secs())
+            .unwrap();
+        assert!(db.spend_halts().unwrap().is_empty());
+        assert!(!db.spend_settlement_concluded("run-blind").unwrap());
+
+        // Past the window the balance is still unreadable: the settlement is given up, not halted.
+        world.clock().advance(Duration::from_secs(61));
+        scheduler
+            .settle_drained_plans(world.clock().now().as_secs())
+            .unwrap();
+        assert!(
+            db.spend_halts().unwrap().is_empty(),
+            "a plan whose balance never became readable is given up, not halted"
+        );
+        assert!(db.spend_settlement_concluded("run-blind").unwrap());
+        assert!(scheduler.settling.is_empty());
     }
 }

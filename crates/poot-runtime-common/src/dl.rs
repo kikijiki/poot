@@ -77,7 +77,7 @@ impl Library {
             DlError::Loader {
                 soname: soname.to_string_lossy().into_owned(),
                 loader: if message.is_null() {
-                    format!("dlopen({soname:?}) failed")
+                    "dlopen failed without a dlerror message".to_string()
                 } else {
                     // SAFETY: non-null and NUL-terminated, per `dlerror`.
                     unsafe { CStr::from_ptr(message) }

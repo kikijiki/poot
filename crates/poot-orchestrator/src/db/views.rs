@@ -1,6 +1,6 @@
 //! What the web dashboard reads of the jobs: a plan (the jobs `run` or `exec` submitted together) as one run row
 //! with per-model progress, and the facts the overview adds (design 8.4). The dashboard JSON keeps the shape its page
-//! and `scripts/status-board` read (`runs[].id/status/models[].model`).
+//! and the external status board read (`runs[].id/status/models[].model`).
 
 use std::collections::HashSet;
 
@@ -54,7 +54,7 @@ pub(crate) struct CapacityWait {
 }
 
 impl Db {
-    /// The most recent plans (by their newest job), newest first, with per-model progress.
+    /// The most recent plans (by when their first job was created), newest first, with per-model progress.
     pub(crate) fn dashboard(&self, limit: usize) -> Result<Vec<RunView>> {
         let mut plans: Vec<String> = Vec::new();
         let mut stmt = self.conn.prepare(

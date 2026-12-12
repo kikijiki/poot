@@ -29,7 +29,7 @@ set -uo pipefail
 duration="${1:-${POOT_STRESS_DURATION:-20m}}"
 [ -n "$duration" ] || { echo "usage: $0 [duration]" >&2; exit 2; }
 
-# The first recorded neighbourhood probe (receipts/1659-rocm-adapter-fault/round3/hunt/combo): the rows
+# The first recorded neighbourhood probe (POOT-1659, round 3's combo hunt): the rows
 # a..b of the driver binary, the recorded one among them.
 fast_rows=(
   a_chain_over_a_hosted_gather_is_refused_at_prepare_rocm

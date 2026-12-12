@@ -81,19 +81,13 @@ Every registered family's fixture graphs, compiled for each target at the fixtur
 
 ### Real dimensions
 
-The graphs of reference models at their real dimensions, from the model's `config.json` or published sizes. They cover decode and prefill over the whole context, and prefill into a full-context cache. Each is compiled for each target's preset device limits. The weights are zeros: the planner reads shapes, types and limits, not values.
+The graphs of reference models at their real dimensions, from the model's `config.json` or published sizes. Each row is a model `benchmarks/manifest.toml` covers. They cover decode and prefill over the whole context, and prefill into a full-context cache. Each is compiled for each target's preset device limits. The weights are zeros: the planner reads shapes, types and limits, not values.
 
 | Model | wgpu | Vulkan | ROCm | PTX |
 | --- | --- | --- | --- | --- |
 | `Qwen2.5-0.5B` | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> |
 | `Qwen3-0.6B` | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> |
 | `Qwen3.8-27B` | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> |
-| `Mixtral-8x7B` | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> |
-| `Mixtral-8x22B` | <span class="matrix-status matrix-status--no" tabindex="0" title="constant w.l0.moe.stack.gate a buffer of 1610612736 bytes (the device's single-buffer limit is 1342177280)">Refused</span> decode<sup><a href="#note-real-1">1</a></sup> | <span class="matrix-status matrix-status--no" tabindex="0" title="constant w.l0.moe.stack.gate a buffer of 1610612736 bytes (the device's single-buffer limit is 1342177280)">Refused</span> decode<sup><a href="#note-real-1">1</a></sup> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> |
-
-<ol>
-<li id="note-real-1"><code>constant w.l0.moe.stack.gate</code> <code>a buffer of 1610612736 bytes (the device's single-buffer limit is 1342177280)</code></li>
-</ol>
 
 ### Refusals
 

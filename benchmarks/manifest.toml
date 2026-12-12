@@ -412,6 +412,22 @@ frameworks.vllm         = { support = false, reason = "dropped from the standing
 frameworks.llamacpp     = { support = true, precision = "mxfp4", caveat = "gpt-oss has native GGUF/mxfp4 in llama.cpp - verify" }
 frameworks.candle       = { support = false, reason = "candle-transformers 0.10.2 has no gpt-oss model" }
 
+# Qwen3.8-27B-FP8 (Qwen3_5ForConditionalGeneration, block-scaled E4M3 projections, ~31 GB): poot and vLLM. The
+# checkpoint needs an 80 GB-class device (an H100 pod) or the Strix Halo's unified memory.
+[[model]]
+id = "qwen3.8-27b-fp8"
+arch = "Qwen3_5ForConditionalGeneration"
+hf_repo = "Qwen/Qwen3.8-27B-FP8"
+local_dir = "qwen3.8-27b-fp8"
+size_class = "xl"
+group = "dense"
+match_precision = "bf16"
+frameworks.poot         = { precision = "e4m3block128", caveat = "the FP8 projections are read as stored (E4M3 payload, 128x128 block scales) and the engine computes in f32; match_precision is the baselines' target" }
+frameworks.candle       = { support = false, reason = "candle-transformers has no Qwen3.5 gated-delta-net architecture" }
+frameworks.transformers = { support = false, reason = "not run on this box (31 GB checkpoint, one GPU shared with the owner's servers)" }
+frameworks.vllm         = { support = false, reason = "dropped from the standing grid (2026-10-24): too hard to run properly, llama.cpp is the reference" }
+frameworks.llamacpp     = { support = false, reason = "GGUF conversions of this model are separate checkpoints; not run here" }
+
 # Qwen4-35B-A3B UD-Q6_K_XL (GGUF arch qwen4exp, 52.20 GB across two shards): shard 1 holds the 911 model and MTP
 # tensors (~28.4 GiB on device) and shard 2 holds the 20.27 GiB Q8_0 per_layer_token_embd.weight, which both poot and
 # llama.cpp host off-device (0 VRAM). poot's precision is the dtype most of the store's bytes are in: Q6_K (50.6 % of

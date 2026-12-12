@@ -4584,6 +4584,7 @@ poot-orchestrator	poot-orchestrator	model-free	scheduler::decide::tests::the_bac
 poot-orchestrator	poot-orchestrator	model-free	scheduler::engine::tests::a_lagging_balance_is_polled_until_it_catches_up_inside_the_window
 poot-orchestrator	poot-orchestrator	model-free	scheduler::engine::tests::a_short_balance_past_the_settle_window_latches_one_mismatch
 poot-orchestrator	poot-orchestrator	model-free	scheduler::engine::tests::an_unreadable_balance_is_retried_and_not_concluded
+poot-orchestrator	poot-orchestrator	model-free	scheduler::engine::tests::an_unreadable_balance_past_the_settle_window_is_given_up_without_a_halt
 poot-orchestrator	poot-orchestrator	model-free	scheduler::leader::tests::leader_election_enforces_live_dead_and_unknown_rules
 poot-orchestrator	poot-orchestrator	model-free	scheduler::transfers::tests::finding3_local_transfer_pool_prunes_finished_and_cancels_pod
 poot-orchestrator	poot-orchestrator	model-free	shell::tests::detached_convert_uses_the_exact_venv_and_creates_the_outfile_dir

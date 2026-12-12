@@ -1,12 +1,63 @@
 ---
 title: Status
 sidebar_position: 7
-hide_table_of_contents: true
+hide_table_from_contents: true
 description: What works in poot today, what is being built now, and what comes next.
 ---
 
-import StatusBoard from "@site/src/components/status/StatusBoard";
-
 # Status
 
-<StatusBoard />
+## Works
+
+- **[OpenAI-compatible serving](/docs/serve/capabilities)** - Chat, completions, embeddings and reranking.
+- **[Serving features](/docs/serve)** - What the server does beyond plain generation. Guided output: JSON
+  schema, regex, GBNF grammar, choice. Speculative: n-gram lookup, draft model, MTP. Also: continuous
+  batching, prefix reuse, LoRA adapters.
+- **[Tensor parallelism](/docs/serve/tensor-parallelism)** (partial) - Served on two NVIDIA GPUs of one
+  node.
+- **[Broad model families](/docs/develop/supported-models)** - Registered families that plan on at least
+  one backend. Dense: Llama, Qwen3, Gemma 3, Gemma 4, Phi-3. MoE: Mixtral, Qwen3 MoE, DeepSeek V4.
+  Hybrid: Qwen4, Qwen3-Next, Nemotron-H. Encoders: BERT, cross-encoder rerank. Vision-language:
+  Idefics3, Qwen2.5-VL.
+- **[GGUF and safetensors](/docs/serve/quantized-checkpoints)** - Quantized weights stay packed in
+  memory. GGUF: K-quants, I-quants, MXFP4. Packed checkpoints: GPTQ, AWQ, FP8, FP4.
+- **[Four GPU backends](/docs/serve/choosing-a-backend)** - Kernels are written in Rust. Any Vulkan
+  GPU: wgpu, Vulkan. AMD: ROCm. NVIDIA: PTX.
+- **[Public benchmarks](/docs/performance)** - Verified runs next to llama.cpp, on two machines and
+  three models.
+
+## Building now
+
+- **[Performance: decode, prefill and memory](/docs/performance)** - Behind llama.cpp on the same
+  backend on decode and GPU memory everywhere; ahead of it on first token on the small qwen3 models;
+  host memory lower everywhere.
+- **[Where the speed work goes](/docs/performance)** - Bandwidth-bound GEMV and tensor-core attention
+  on NVIDIA, then prefill kernels and large-MoE memory.
+- **[Very large MoE](/docs/develop/supported-models)** - Memory footprint and long-context prefill.
+- **[Multi-GPU PTX validation](/docs/serve/tensor-parallelism)** - Real checkpoints on two and four
+  GPUs.
+- **[Wider benchmark coverage](/docs/performance)** - The standing grid is filling in: two machines
+  (Strix Halo and one RTX PRO 6000 cloud GPU), three models measured and Qwen4-35B-A3B pending.
+- **[NPU backends](/docs/architecture/npu)** (experimental) - Intel NPU4 serves width-split prefill
+  with an iGPU; AMD XDNA2 compiles full model steps.
+
+## Next
+
+- **[Serve-throughput benchmarks](/docs/performance)** - Concurrent requests against the server.
+- **[Megakernel decode](/docs/architecture/execution)** - A whole decode step as one persistent GPU
+  launch. Researched; not in the code yet.
+- **[More families and baselines](/docs/develop/supported-models)** - Further model families and
+  comparison engines.
+
+**Later.** Other hardware targets, deeper decode fusion, release packaging and an API stability
+promise.
+
+## Known limitations
+
+- Behind llama.cpp on the same backend on decode in every pair, from 1.04x to 3.6x slower.
+- Behind on first token in 16 of 27 cells, up to 2.7x slower.
+- Ahead of llama.cpp on first token on the small qwen3 rows (RTX PRO 6000 PTX, Strix Halo ROCm); never against a different backend.
+- Holds up to 1.3x the GPU memory of llama.cpp at inference.
+- The benchmark grid is two machines and three models, with llama.cpp as the reference.
+- There is no compatibility guarantee: APIs and formats change without notice.
+- Benchmark cells that fail the noise contract are marked unverified and never counted.

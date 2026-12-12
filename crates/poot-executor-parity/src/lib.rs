@@ -669,7 +669,8 @@ pub fn staged_under(
     target: Target,
     policy: impl Into<Policy>,
 ) -> StagedProgram {
-    try_staged_under(exec, fixture, target, policy).unwrap_or_else(|error| panic!("{error}"))
+    try_staged_under(exec, fixture, target, policy)
+        .unwrap_or_else(|error| panic!("{}", poot_runtime_common::error_chain(&error)))
 }
 
 /// [`staged_under`] returning the compile error, for a row that expects the planner's typed refusal
@@ -693,7 +694,8 @@ pub fn try_staged_under(
 }
 
 fn compile_fixture(fixture: &Fixture, target: Target, options: &CompileOptions) -> StagedProgram {
-    try_compile_fixture(fixture, target, options).unwrap_or_else(|error| panic!("{error}"))
+    try_compile_fixture(fixture, target, options)
+        .unwrap_or_else(|error| panic!("{}", poot_runtime_common::error_chain(&error)))
 }
 
 pub(crate) fn try_compile_fixture(

@@ -490,10 +490,6 @@ fn reconcile_keeps_updated_at() {
     assert_eq!(pod.updated_at, OLD_UPDATED);
 }
 
-/// `reap` reconciles from the list it already read (one list, not two) before its orphan pass.
-/// SC-001: a pod exists in the cloud with no DB record (here the fake creates it and records nothing), and
-/// `reap_targets` still selects it, by the state database's prefix. Selecting by the old `poot-bench-` prefix
-/// (or any prefix the created name does not carry) leaves it running.
 /// SC-004: a pod that carries another state database's prefix is not selected, by `reap_targets` or
 /// by `reap` (forced or not). Matching every `poot-orch-` prefix selects the second database's pod.
 #[test]
@@ -1548,6 +1544,8 @@ fn reap_records_gone_pods_from_its_own_list() {
     assert_eq!(pod_status(&db, "p1"), "terminated");
 }
 
+/// SC-001: a pod exists in the cloud with no DB record (here the fake creates it and records nothing), and
+/// `reap_targets` still selects it, by the state database's prefix. Selecting by the old `poot-bench-` prefix
 /// (or any prefix the created name does not carry) leaves it running.
 #[test]
 fn reap_selects_a_pod_whose_creation_crashed_before_it_was_recorded() {
@@ -1592,6 +1590,7 @@ fn reap_selects_a_pod_whose_creation_crashed_before_it_was_recorded() {
     assert!(cloud.ids().is_empty(), "reap deleted the unrecorded pod");
 }
 
+/// POOT-1638 (a): a failed list marks nothing and is an error. Mutation: treat the failure as an empty list
 /// (`unwrap_or_default()` on the list) and every live pod is recorded terminated.
 #[test]
 fn reconcile_with_a_failed_list_marks_nothing() {
@@ -1604,6 +1603,7 @@ fn reconcile_with_a_failed_list_marks_nothing() {
     assert_eq!(pod_status(&db, "p1"), "busy");
 }
 
+/// POOT-1638 (b): a pod too young to be listed is kept. Mutation: drop the grace check and the young pod is
 /// recorded terminated.
 #[test]
 fn reconcile_keeps_a_pod_too_young_to_be_listed() {
@@ -1617,6 +1617,7 @@ fn reconcile_keeps_a_pod_too_young_to_be_listed() {
     assert_eq!(pod_status(&db, "old"), "terminated");
 }
 
+/// POOT-1638 (c): a pod RunPod still lists, with no warm window over, is never touched.
 /// Mutation: invert the `listed.contains` test and the listed pod is recorded terminated.
 #[test]
 fn reconcile_never_touches_a_pod_runpod_still_lists() {

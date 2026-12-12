@@ -168,8 +168,8 @@ const ANYHOW_EXEMPT: &[AnyhowExemption] = &[AnyhowExemption {
     crate_name: "poot-orchestrator",
     reason: "its library modules and its binary share one target tree; the library uses `anyhow` throughout \
              and converting it is a separate card. The count moved from 206 to 209 with the ADR-0121 \
-             stage-3/4 merges",
-    sites: 209,
+             stage-3/4 merges, and to 211 with the scenario DSL's unknown-job-kind refusal",
+    sites: 211,
     removing_card: "POOT-1743",
 }];
 
@@ -862,7 +862,9 @@ fn parse_crate(src: &Path, files: &mut Vec<(PathBuf, syn::File)>) {
 }
 
 /// Whether a file of `crate_name` may use `anyhow`: a crate on the recorded exemption list, a crate that
-/// builds `src/main.rs`, or a file under `src/bin/`.
+/// builds `src/main.rs` (the rule is per crate: every file under its `src/` is exempt, correct today because
+/// such a crate has no `lib.rs`, and one that grows a `lib.rs` must be reclassified), or a file under
+/// `src/bin/`.
 fn may_use_anyhow(root: &Path, crate_name: &str, path: &Path) -> bool {
     if ANYHOW_EXEMPT
         .iter()

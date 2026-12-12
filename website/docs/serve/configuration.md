@@ -24,7 +24,7 @@ The command-line options of `poot-serve`. Every setting is a flag: no environmen
 | `--draft-lookup NGRAM:K` | off | Speculate by prompt lookup: match the last `NGRAM` tokens against earlier text and propose up to `K`. |
 | `--draft-model PATH:K` | off | Speculate with a draft model loaded from `PATH`, `K` tokens a round. Split at the last colon, so `PATH` may contain colons. |
 | `--draft-mtp K` | off | Speculate with the served model's own multi-token-prediction layer, `K` tokens a round. |
-| `--decode-chain-steps N` | off | Chain up to `N` plain decode steps on the device behind one host wait (`2` to `255`). Runs when every active row is decoding with no guided constraint and no logprobs; shrinks to remaining tokens and falls back to single-token decode automatically. Each chain step adds prepared entries per chainable head (and per LoRA adapter), bounded by the engine's 256-entry cap. |
+| `--decode-chain-steps N` | off | Chain up to `N` plain decode steps on the device behind one host wait (`2` to `255`). Runs when every active row is decoding with no guided constraint and no logprobs; shrinks to remaining tokens and falls back to single-token decode automatically. Each chain step adds prepared entries per chainable head (and per LoRA adapter); a depth whose prepared entries exceed the engine's 256-entry cap is refused at startup. |
 | `--chat-template JINJA` | off | Render chats through this jinja template instead of the model's own. |
 | `--chat-template-file FILE` | off | Read the jinja chat template from `FILE`. |
 | `--rows N` | `4` (decoder), `32` (encoder) | Concurrent sequences of a generative model, or texts per request of an embedding or reranking model. At least 1. |

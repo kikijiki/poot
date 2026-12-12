@@ -358,7 +358,8 @@ fn host_staging_between_local_devices_is_held_against_the_host_memory() {
 ///
 /// Mutations, each red: skip the `on_pci` check (1_121 on `Host` and 1_001 on `Local` admit); sum the budgets at
 /// `pci` instead of taking their `max` (1_121 admits against 1_840); take `min` instead of `max` (1_120 refuses
-/// against 720).
+/// against 720); report a pool total past `u64::MAX` with the first handle's domain and no `pci`, so the message
+/// names a handle's memory instead of the physical device.
 #[test]
 fn two_handles_on_one_pci_device_share_its_pool_ceiling() {
     let igpu = PciAddress {
@@ -418,5 +419,30 @@ fn two_handles_on_one_pci_device_share_its_pool_ceiling() {
             &on_pci([(igpu, 1)]),
         ),
         Err(AccountingError::UnbudgetedSharedDevice { pci: igpu })
+    );
+    let overflow = ByteCategories {
+        state: u64::MAX,
+        reserve: 1,
+        ..Default::default()
+    };
+    let refused = admit_capacity(
+        &rocm_and_vulkan,
+        &held([(DomainKey::Host, 1)]),
+        &addressed([]),
+        &BTreeMap::from([(igpu, overflow)]),
+    );
+    let Err(error) = refused else {
+        panic!("a pool total past u64::MAX is refused");
+    };
+    assert_eq!(
+        error,
+        AccountingError::Overflow {
+            domain: DomainKey::Host,
+            pci: Some(igpu),
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        format!("the bytes held at physical device {igpu} overflowed u64")
     );
 }

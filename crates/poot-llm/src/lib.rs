@@ -1,4 +1,4 @@
-//! poot LLM driver: load a checkpoint and generate on the wgpu, ROCm and PTX device executors.
+//! poot LLM driver: load a checkpoint and generate on the wgpu, ROCm, PTX and Vulkan device executors.
 //!
 //! A checkpoint loads as a [`driver::ModelHandle`] (its family from the registry, its weights as
 //! stored, its text services) and generates through [`driver::Driver`], which also runs `Encode`

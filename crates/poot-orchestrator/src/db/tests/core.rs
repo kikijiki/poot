@@ -132,6 +132,7 @@ fn the_version_gate_refuses_every_other_schema_without_writing_to_it() {
         "denied_candidates",
         "gpu_classes",
         "halts",
+        "host_keys",
         "job_attempts",
         "jobs",
         "leases",

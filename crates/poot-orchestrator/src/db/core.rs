@@ -324,7 +324,7 @@ pub(super) fn create_schema(conn: &Connection) -> Result<()> {
             delete_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (delete_confirmed IN (0, 1))
         );
         -- Who held each ledger pod, and over which span (unix seconds). `intent_created` opens the creator's row
-        -- at `sent_at`; each admitted claim closes the open row at the claim time and opens the claimant's. An
+        -- at `sent_at`; each admitted lease closes the open row at the handover time and opens the leaseholder's. An
         -- open row (`held_until IS NULL`) runs until `ledger.deleted_at` or `now`.
         CREATE TABLE pod_holders (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,

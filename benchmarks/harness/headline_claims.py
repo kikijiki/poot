@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Derive the website's headline numbers from the committed benchmark data, and fail when a stated number drifts.
 
-The claims are the "limitations" lines of `website/src/data/status.json`. The data is
-`website/src/data/performance.json` (what `perf_page.py` derives from the committed result sets). Nothing here
-edits either file.
+The claims are the bullet lines of the status page's "Known limitations" section
+(`website/docs/status.mdx`). The data is `website/src/data/performance.json` (what `perf_page.py` derives from
+the committed result sets). Nothing here edits either file.
 
 THE PAIRING RULE (the one place it is written down; `benchmarks/README.md` repeats it):
 
@@ -43,7 +43,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PERFORMANCE = REPO_ROOT / "website" / "src" / "data" / "performance.json"
-STATUS = REPO_ROOT / "website" / "src" / "data" / "status.json"
+STATUS = REPO_ROOT / "website" / "docs" / "status.mdx"
 GAPS = REPO_ROOT / "benchmarks" / "known-claim-gaps.toml"
 
 # (framework, backend) -> pair key: the page's BACKEND_PAIRS.
@@ -214,6 +214,25 @@ def load_gaps(path=GAPS):
         return {g["claim"]: g for g in tomllib.load(f).get("gap", [])}
 
 
+def limitations_from_page(text):
+    """The bullet lines of the status page's "Known limitations" section, verbatim.
+
+    The section is the one source of the stated headline numbers, so a page that loses it, or a bullet
+    list that stops holding the claims' sentences, fails loudly instead of silently checking nothing.
+    """
+    marker = "## Known limitations"
+    start = text.find(marker)
+    if start < 0:
+        raise SystemExit(f"the status page has no {marker!r} section")
+    rest = text[start + len(marker) :]
+    end = rest.find("\n## ")
+    section = rest if end < 0 else rest[:end]
+    lines = [stripped[2:] for line in section.splitlines() if (stripped := line.strip()).startswith("- ")]
+    if not lines:
+        raise SystemExit(f"the status page's {marker!r} section holds no bullet lines")
+    return lines
+
+
 def run(performance, limitations, gaps):
     """Return `(checks, failures)`. A failure is a string; `checks` holds every derivation for `--list`."""
     cs = cells(performance)
@@ -244,7 +263,7 @@ def run(performance, limitations, gaps):
 
 def main(argv):
     performance = json.loads(PERFORMANCE.read_text())
-    limitations = json.loads(STATUS.read_text())["limitations"]
+    limitations = limitations_from_page(STATUS.read_text())
     checks, failures = run(performance, limitations, load_gaps())
     if "--list" in argv:
         for c in checks:

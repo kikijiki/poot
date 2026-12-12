@@ -1,10 +1,10 @@
 //! Read-only web dashboard over the run-state DB. `serve` binds a blocking tiny_http server and exposes:
 //!   GET  /            the dashboard page (the committed Vite build of `ui/`, inlined into dashboard.html)
 //!   GET  /api/state   JSON: recent runs + per-model progress and pods, what the page polls every few seconds.
-//!                     Fields are only ever added (`scripts/status-board` reads `runs[].id/status/models[].model` and
-//!                     `pods[].id/gpu_type/cloud/status`). A run adds `repeats`, `has_sets`, `sets_done`,
+//!                     Fields are only ever added (the external status board reads `runs[].id/status/models[].model`
+//!                     and `pods[].id/gpu_type/cloud/status`). A run adds `repeats`, `has_sets`, `sets_done`,
 //!                     `sets_total`, `eta_secs` (while it has not ended), `wait` (while it waits for capacity: the
-//!                     last `{pass, waited_min, retry_secs, price_cap}` its log reported), `cost_usd` (accrued in
+//!                     last `{pass, waited_min, retry_secs, price_cap}` its class backoff row holds), `cost_usd` (accrued in
 //!                     the `SpendGuard` ledger across its holder spans and open intents) and `budget_usd` (from
 //!                     `budgets`). A run's `job_ids` are the ids of its plan's jobs: the pool names the job it
 //!                     leases in `pods[].current_run`, so the page joins a pod to its plan through them. A pod adds

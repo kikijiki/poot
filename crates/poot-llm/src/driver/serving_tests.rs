@@ -2722,8 +2722,8 @@ fn driver_caps_reports_prepared_chain_depth_and_rejects_excess_length_before_com
 }
 
 /// POOT-1661: `RowWork::Chain` advances `Cadence::Every` request inputs (`MROPE`) by `+ step`
-/// across every replayed chain entry — both for plain text requests (`Fill::Positions`) and for
-/// requests carrying explicit `MROPE` coordinates with `Fill::Advance` — matching single-step
+/// across every replayed chain entry, both for plain text requests (`Fill::Positions`) and for
+/// requests carrying explicit `MROPE` coordinates with `Fill::Advance`, matching single-step
 /// `Decode`.
 ///
 /// Mutation: drop `+ step` in `Driver::run_chain`'s `RowFeed { start: plan.start + step, .. }`;

@@ -32,6 +32,7 @@ import time
 
 import memory_phases
 from memory_phases import HostMemory
+import host_load
 
 _PROCESS_TERM_GRACE_S = 2.0
 _PROCESS_KILL_WAIT_S = 5.0
@@ -301,15 +302,12 @@ def _make_tree_cpu_sampler(pid):
 
 
 def _mem_available_bytes(proc_root=Path("/proc")):
-    """MemAvailable from /proc/meminfo in bytes, or None when absent/unreadable."""
-    try:
-        with open(Path(proc_root) / "meminfo") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
-    except (OSError, ValueError, IndexError):
-        return None
-    return None
+    """MemAvailable from /proc/meminfo in bytes, or None when absent/unreadable.
+
+    The parser is [`host_load.mem_available_bytes`], so the observer's per-attempt figures and the
+    load meter's whole-attempt figure read the same file the same way.
+    """
+    return host_load.mem_available_bytes(proc_root)
 
 
 def _empty_sample_result(baseline_vram):

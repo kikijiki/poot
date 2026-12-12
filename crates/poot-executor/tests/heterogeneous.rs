@@ -2368,7 +2368,11 @@ fn two_handles_on_one_pci_gpu_are_bounded_by_its_pool_ceiling_and_live_free_byte
                     pci,
                     need,
                     free,
-                } if pci == igpu && need == 2 * home && free == 2 * home - 1
+                    charged,
+                } if pci == igpu
+                    && need == 2 * home
+                    && free == 2 * home - 1
+                    && charged == GIB - (2 * home - 1)
             )
         ),
         "{error:?}"

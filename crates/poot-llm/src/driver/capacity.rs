@@ -1099,11 +1099,16 @@ impl CandidatePlanError {
                         available: free,
                     });
                 }
-                CoordinatorError::SharedDeviceMemory { pci, need, free } => {
+                CoordinatorError::SharedDeviceMemory {
+                    pci,
+                    need,
+                    free,
+                    charged,
+                } => {
                     return Some(CapacityRefusal::OverSharedDevice {
                         pci,
                         required: need,
-                        charged: 0,
+                        charged,
                         available: free,
                     });
                 }
@@ -2836,6 +2841,7 @@ mod tests {
                         pci: igpu,
                         need: 1_150,
                         free: 1_100,
+                        charged: 50,
                     })),
                 ))),
                 _ => Ok(CandidatePlan {

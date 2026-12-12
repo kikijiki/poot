@@ -181,7 +181,7 @@ class BenchmarkResultContractTests(unittest.TestCase):
         self.assertIn("vllm generated 2, expected 3 tokens", row["reason"])
 
     def test_llamacpp_aggregate_rate_labels_percentiles_not_measured(self):
-        # R2-C6-004: llama-bench reports an aggregate tg rate repeated osl-1 times per iteration, not a per-token
+        # llama-bench reports an aggregate tg rate repeated osl-1 times per iteration, not a per-token
         # distribution. With itl_distribution="not-measured", p90 and p99 are omitted rather than equal to p50.
         osl = 25
         scenario = {"id": "decode-curve", "kind": "decode-curve", "isl": [128], "osl": osl, "synthetic": True}

@@ -1,6 +1,6 @@
 # Qwen3.8-27B-FP8 on one NVIDIA pod
 
-A card-scoped benchmark lane: one serial pod session (POOT-ADR-0092) that runs poot PTX against vLLM and llama.cpp
+One serial pod session (POOT-ADR-0092) that runs poot PTX against vLLM and llama.cpp
 on a Qwen3.8-27B-FP8 checkpoint. Nothing here creates a pod on its own; only the orchestrator runs `launch.sh start`,
 after the hourly price has been stated.
 

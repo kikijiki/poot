@@ -40,8 +40,9 @@ container_disk_gb = 40
 cmd = "echo y"
 job_budget_secs = 1800
 
-# While the lease is live, the pod's side deadline is rewritten to grant + 120 s, far short of the
-# 1800 s budget the grant admitted: no admitted job can produce this state, so only the checker can.
+# While the lease is live, the pod's side deadline is rewritten to the event time plus 120 s (t = 270),
+# far short of the 1800 s budget the grant admitted: no admitted job can produce this state, so only the
+# checker can.
 [[events]]
 kind = "short_lease_deadline"
 at_secs = 150

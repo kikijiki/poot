@@ -458,7 +458,7 @@ pub fn assert_select_is_bitwise(exec: &mut dyn Executor, target: Target) {
     let mut failures = Vec::new();
     for fixture in &select_fixtures() {
         let oracle = oracle_for(&fixture.graph, &fixture.store)(&fixture.steps[0]);
-        let said = |error: ParityError| error.to_string();
+        let said = |error: ParityError| poot_runtime_common::error_chain(&error);
         failures.extend(check_lowering(fixture, target).map_err(said).err());
         failures.extend(
             check_bit_exact(fixture, "oracle", &oracle)

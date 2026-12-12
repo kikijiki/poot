@@ -16,8 +16,10 @@ use super::world::{
     BenchKnobs, DEFAULT_DISK_USD_PER_GB_HR, SimGpuOffer, SimPodProfile, WorldFault,
 };
 
-/// Top-level TOML scenario definition (design 9.4).
+/// Top-level TOML scenario definition (design 9.4). Unknown keys are refused, so a renamed field or a typo
+/// fails the parse instead of silently configuring nothing.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Scenario {
     pub(crate) id: String,
     pub(crate) description: String,
@@ -91,6 +93,7 @@ fn default_tick_secs() -> u64 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ForeignPodSpec {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -102,6 +105,7 @@ pub(crate) struct ForeignPodSpec {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct GpuCatalogEntry {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -143,6 +147,7 @@ impl From<&GpuCatalogEntry> for SimGpuOffer {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PodProfileSpec {
     #[serde(default = "default_running_after")]
     pub(crate) running_after_secs: u64,
@@ -247,6 +252,7 @@ impl From<&PodProfileSpec> for SimPodProfile {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ScenarioJob {
     pub(crate) id: String,
     #[serde(default = "default_job_kind")]
@@ -612,6 +618,7 @@ impl ScenarioEvent {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ScenarioExpect {
     /// Expected high-level outcome: `"completed"`, `"gave_up"`, `"halted"`.
     pub(crate) outcome: Option<String>,
@@ -654,6 +661,7 @@ pub(crate) struct ScenarioExpect {
 /// A cause `job_attempts` must hold for a job: at least `count` attempts with it (and with the `charged` flag, when
 /// given).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ExpectedCause {
     pub(crate) job: String,
     pub(crate) cause: String,
@@ -668,7 +676,17 @@ fn default_max_tick_secs() -> u64 {
 
 impl Scenario {
     pub(crate) fn from_toml(text: &str) -> Result<Self> {
-        toml::from_str(text).context("parse scenario TOML")
+        let scenario: Scenario = toml::from_str(text).context("parse scenario TOML")?;
+        for job in &scenario.jobs {
+            if !matches!(job.kind.as_str(), "bench" | "exec" | "hold") {
+                anyhow::bail!(
+                    "job {}: kind `{}` is not one of bench, exec or hold",
+                    job.id,
+                    job.kind
+                );
+            }
+        }
+        Ok(scenario)
     }
 
     pub(crate) fn from_file(path: &Path) -> Result<Self> {

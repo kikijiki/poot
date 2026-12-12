@@ -50,7 +50,7 @@ impl ProbeLowering for LoweredRegisters {
             .key(&probe.body)
             .map_err(|error| FeedbackError::Compile {
                 name: probe.body.name.clone(),
-                reason: error.to_string(),
+                reason: poot_runtime_common::error_chain(&error),
             })?;
         Ok(key.as_str().to_owned())
     }
@@ -70,9 +70,9 @@ impl CompiledRegisters for LoweredRegisters {
         let artifact = self
             .kernels
             .load_or_compile(&probe.body, self.max_artifact_bytes)
-            .map_err(|error| refused(error.to_string()))?;
+            .map_err(|error| refused(poot_runtime_common::error_chain(&error)))?;
         let kernel = poot_codegen::kernel_handle(&probe.body, &artifact)
-            .map_err(|error| refused(error.to_string()))?;
+            .map_err(|error| refused(poot_runtime_common::error_chain(&error)))?;
         self.device.registers(&kernel).map_err(|error| match error {
             KernelRegistersError::Refused(cause) => {
                 refused(poot_runtime_common::error_chain(&*cause))

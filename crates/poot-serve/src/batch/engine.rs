@@ -918,6 +918,10 @@ impl<E: ServeEngine> Scheduler<'_, E> {
         let mut depth = max_chain;
         for &index in order {
             let slot = &self.slots[index];
+            // A row that is not prefilling has always committed one pick: the prefill piece that ends
+            // the prompt picks a token, and a prefix-cache hit still leaves one prompt token to run
+            // (`BlockTable::match_prefix_for` never skips the whole prompt). `generated == 0` is defense
+            // against that invariant breaking, not a reachable case.
             if slot.prefilling()
                 || slot.generated == 0
                 || slot.sampler.adjustment() == poot_blocks::sampling::Adjust::Guided

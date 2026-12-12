@@ -174,7 +174,8 @@ pub(crate) struct LedgerPod {
     /// `None` while the pod is live.
     pub(crate) deleted_at: Option<i64>,
     /// Unix seconds the pod may live to, stored explicitly in `ledger.expires_at`: the create sets it from its
-    /// plan's maximum pod age, and a claim that gives the pod more time raises it ([`Db::spend_claim_pod`]).
+    /// plan's maximum pod age, and an admitted lease or extension that gives the pod more time raises it
+    /// ([`Db::spend_lease_pod`], [`Db::spend_update_pod_deadline`]).
     pub(crate) expires_at: i64,
 }
 
@@ -185,7 +186,6 @@ impl LedgerPod {
     }
 }
 
-/// One span a run held a rented pod for. The creator's span opens at `created_at` (`create_intents.sent_at`);
 /// Container-disk price the ledger models: RunPod bills a pod's container disk while it exists, at this
 /// USD per GB per hour, over and above the compute rate the create reports (design 5.5; measured in the
 /// 1679 canary receipt: 50 GB over 35 m 38 s was $0.0041 of the balance delta, i.e. $0.0001375/GB/h, and
@@ -198,7 +198,8 @@ pub(crate) const DISK_USD_PER_GB_HR: f64 = 0.00014;
 /// harness applies this per owned pod.
 pub(crate) const LEDGER_MATCH_TOLERANCE_USD: f64 = 0.01;
 
-/// each admitted claim closes the open span at the claim time and opens the claimant's. An open span
+/// One span a run held a rented pod for. The creator's span opens at `created_at` (`create_intents.sent_at`);
+/// each admitted lease closes the open span at the handover time and opens the leaseholder's. An open span
 /// (`held_until` `None`) runs until `deleted_at`, or `now` while the pod is live.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PodHold {
@@ -774,7 +775,7 @@ impl Db {
     /// Every plan with at least one live pod in `ledger` (`deleted_at IS NULL`, attributed to its current open
     /// `pod_holders` holder) or open `create_intents` row, paired with its summed live rate and recorded
     /// `plan_limits.max_burn` (`0.0` when unrecorded). Read in one `SELECT` so a concurrent `intent_created` or
-    /// `spend_claim_pod` commit is observed atomically before or after, never halfway.
+    /// `spend_lease_pod` commit is observed atomically before or after, never halfway.
     pub(crate) fn spend_plan_burns(&self) -> Result<Vec<PlanBurn>> {
         let mut statement = self.conn.prepare(
             "SELECT active.plan_id,

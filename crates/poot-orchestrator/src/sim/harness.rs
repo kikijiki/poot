@@ -1295,7 +1295,7 @@ mod tests {
         .join(name)
     }
 
-    /// Scenarios a, b, e, p on today's `provision_pod`/`exec` paths, plus scenario k across 8 seeds with a
+    /// Scenarios a, b, e, p on today's pool `exec` paths, plus scenario k across 8 seeds with a
     /// crash at every action boundary (SC-011, SC-012 timing: `< 60 s` whole suite, `< 2 s` per scenario).
     #[test]
     fn scenarios_a_b_e_p_pass_with_invariants_and_under_two_seconds_each() {
@@ -1846,17 +1846,17 @@ mod tests {
         );
     }
 
-    /// Exercise all provider fault events in the Scenario DSL (`http_status`, `retry_after`,
+    /// Parse every provider fault event in the Scenario DSL (`http_status`, `retry_after`,
     /// `create_500_but_created`, `list_fails_for`, `delete_refused_for`, `external_stop`, `external_delete`,
     /// `balance_zero`, `key_lost`, `second_scheduler`, `crash_at`) and the stage-4 harness events
     /// (`scheduler_stops`, `scheduler_starts`, `halt_now`, `halt_clear`, `halt_latch`,
-    /// `short_lease_deadline`, `upload_blocked`, `local_fault`).
+    /// `short_lease_deadline`, `upload_blocked`, `local_fault`), and run `retry_after` and
+    /// `create_500_but_created` end to end; the rest are exercised by the individual scenario files.
     #[test]
     fn scenario_dsl_parses_and_exercises_every_provider_fault_event() {
         let toml = r#"
 id = "faults-smoke"
 description = "exercises all Section 9.4 provider fault event kinds"
-mode = "provision_exec"
 balance_usd = 25.0
 budget_usd = 5.0
 
@@ -1967,7 +1967,6 @@ boundary = 1
         let t_toml = r#"
 id = "t-ambiguous-500-and-429"
 description = "429 Retry-After followed by 500 that still created a pod adopts the single pod cleanly"
-mode = "action_loop"
 balance_usd = 25.0
 budget_usd = 5.0
 max_pod_age_min = 60
@@ -2019,7 +2018,6 @@ pods_created_max = 1
         let toml = r#"
 id = "403-denied-candidate"
 description = "403 on the only candidate: skipped for 24 h, no second POST, the run gives up without failing"
-mode = "action_loop"
 balance_usd = 25.0
 budget_usd = 5.0
 max_pod_age_min = 60
@@ -3902,7 +3900,6 @@ count = 2
         let cold_boot_toml = r#"
 id = "canary1679-cold-boot"
 description = "15m11s cold image pull (< 25m provision timeout) completes despite 10m capacity give-up"
-mode = "pool_scheduler"
 seed = 1679
 balance_usd = 30.0
 billing_mode = "PREPAID"
@@ -3957,7 +3954,6 @@ max_tick_virtual_secs = 60
         let boot_timeout_toml = r#"
 id = "canary1679-boot-timeout-gives-up"
 description = "Boot failure past give_up_after_min cancels job without creating a second pod"
-mode = "pool_scheduler"
 seed = 1679
 balance_usd = 30.0
 billing_mode = "PREPAID"
@@ -4020,7 +4016,6 @@ max_tick_virtual_secs = 60
         let drought_toml = r#"
 id = "canary1679-pool-drought"
 description = "Pool capacity drought cancels at 10m give_up_after_min with zero spend"
-mode = "pool_scheduler"
 seed = 1679
 balance_usd = 30.0
 billing_mode = "PREPAID"

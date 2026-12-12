@@ -265,7 +265,7 @@ fn format_graphs(format: Option<WeightFormat>) -> Vec<(&'static str, Graph)> {
 struct Pin {
     /// The row heading.
     label: &'static str,
-    /// The real-dimension model (a [`Fixtured::label`] of `real_dims::real_models`) it compiles.
+    /// The real model (a [`Fixtured::label`] of the refusal models) it compiles.
     model: &'static str,
     /// The limit lowered on the backend's preset caps. Applied to every backend alike.
     limit: fn(&mut poot_target::DeviceCaps),
@@ -575,7 +575,7 @@ fn render(
     let sections = [
         families_table(registry, targets),
         real_table(real, targets),
-        refusals_table(real, targets),
+        refusals_table(targets),
         formats_table(targets),
         lanes_table(lanes, targets),
         npu_table(),
@@ -625,7 +625,8 @@ fn real_table(real: &[Fixtured], targets: &[RefTarget]) -> String {
     writeln!(
         out,
         "The graphs of reference models at their real dimensions, from the model's `config.json` or published \
-         sizes. They cover decode and prefill over the whole context, and prefill into a full-context cache. \
+         sizes. Each row is a model `benchmarks/manifest.toml` covers. They cover decode and prefill over the \
+         whole context, and prefill into a full-context cache. \
          Each is compiled for each target's preset device limits. The weights are zeros: the planner reads \
          shapes, types and limits, not values.\n"
     )
@@ -645,7 +646,8 @@ fn real_table(real: &[Fixtured], targets: &[RefTarget]) -> String {
 }
 
 /// One pinned refusal per row, rendered for every backend.
-fn refusals_table(real: &[Fixtured], targets: &[RefTarget]) -> String {
+fn refusals_table(targets: &[RefTarget]) -> String {
+    let real = refusal_models();
     let mut out = String::new();
     writeln!(out, "### Refusals\n").unwrap();
     writeln!(
@@ -660,7 +662,7 @@ fn refusals_table(real: &[Fixtured], targets: &[RefTarget]) -> String {
     for pin in pins() {
         let cells: Vec<String> = targets
             .iter()
-            .map(|t| render_cell(&pin_cell(&pin, real, t), &mut notes))
+            .map(|t| render_cell(&pin_cell(&pin, &real, t), &mut notes))
             .collect();
         writeln!(out, "| {} | {} |", plain(pin.label), cells.join(" | ")).unwrap();
     }
@@ -895,6 +897,12 @@ fn real_models() -> Vec<Fixtured> {
     real_dims::real_models(&workspace_root())
 }
 
+/// The models the Refusals table compiles. They are real models against a lowered device limit, not support
+/// rows, so they are not in `real_models`.
+fn refusal_models() -> Vec<Fixtured> {
+    vec![real_dims::refusal_model()]
+}
+
 fn lane_cases() -> LaneCases {
     LaneCases::read(&workspace_root())
 }
@@ -964,19 +972,20 @@ fn the_raw_vulkan_column_is_rendered_from_its_own_reference_caps() {
     );
 }
 
-/// The ops the XDNA2 table shows as planned are the ops the NPU page lists as verified, and no others.
-/// The page's verified list is the "Verified: pointwise F32 ops" section (before the reductions section). Mutation: add an op to `npu_ops` that plans but that the page does not
-/// name, or delete an op's bullet from the page: the sets differ and this row goes red.
+/// The ops the XDNA2 table shows as planned are the ops the NPU internals page lists as verified, and no
+/// others. The page's verified list is the "Verified pointwise F32 ops" section (before the reductions
+/// section). Mutation: add an op to `npu_ops` that plans but that the page does not
+/// name, or delete an op's row from the page: the sets differ and this row goes red.
 #[test]
 fn the_xdna2_table_agrees_with_the_npu_page() {
-    let path = workspace_root().join("website/docs/architecture/npu.mdx");
+    let path = workspace_root().join("website/docs/architecture/npu-xdna2-internals.mdx");
     let page =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let from = page
-        .find("### Verified: pointwise F32 ops")
-        .expect("the NPU page has a Verified: pointwise F32 ops section");
+        .find("## Verified pointwise F32 ops")
+        .expect("the NPU internals page has a Verified pointwise F32 ops section");
     let to = page[from..]
-        .find("### Verified: reductions, norms and gather")
+        .find("## Reductions, norms and gather")
         .expect("the pointwise section ends where the reductions section starts")
         + from;
     let verified = &page[from..to];
@@ -1082,7 +1091,7 @@ fn real_model<'a>(real: &'a [Fixtured], label: &str) -> &'a Fixtured {
 /// the pin.
 #[test]
 fn every_backend_has_a_pinned_refusal_rendered_from_the_planner() {
-    let real = real_models();
+    let real = refusal_models();
     let targets = reference_targets();
 
     let mixtral = family_graphs(real_model(&real, "Mixtral-8x22B"));
@@ -1114,7 +1123,7 @@ fn every_backend_has_a_pinned_refusal_rendered_from_the_planner() {
         }
     }
 
-    let rendered = refusals_table(&real, &targets);
+    let rendered = refusals_table(&targets);
     assert_eq!(
         rendered.matches("Refused").count(),
         pins().len() * targets.len(),

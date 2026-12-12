@@ -43,9 +43,6 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Refuses a build whose [`CHECKOUT_ROOT_VAR`] does not name the checkout being built: the git toplevel, or for
-/// a source export a directory above the package. Cargo reruns this script for another checkout because that value
-/// differs, so a build where it does not follow the checkout could keep another one's identity.
 /// Why the build identity could not be resolved. The build script panics with this text; the crate keeps no
 /// dependency, because it runs in every binary's build.
 #[derive(Debug)]
@@ -116,6 +113,9 @@ impl std::fmt::Display for BuildIdentityError {
     }
 }
 
+/// Refuses a build whose [`CHECKOUT_ROOT_VAR`] does not name the checkout being built: the git toplevel, or for
+/// a source export a directory above the package. Cargo reruns this script for another checkout because that value
+/// differs, so a build where it does not follow the checkout could keep another one's identity.
 fn require_checkout_root(
     declared: Option<&Path>,
     manifest_dir: &Path,

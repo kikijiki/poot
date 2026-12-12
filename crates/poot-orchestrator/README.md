@@ -13,7 +13,7 @@ One SQLite database holds every plan, job, attempt, lease, pod, spend row and ha
 `$XDG_STATE_HOME/poot-orchestrator/state.db`, else `~/.local/state/poot-orchestrator/state.db`; `--state-db` /
 `PBO_STATE_DB` overrides it, and `status` prints the resolved path, state id and pod prefix. There is one database per
 machine, not per checkout, and it must not be deleted: it holds the owner prefix of every pod, the spend ledger and any
-halt. A binary refuses a database of another schema version, so switching an older one is
+halt. A binary refuses a database of another schema version, so switching an older one to this build's schema is
 
 ```sh
 RUNPOD_API_KEY=... cargo run -p poot-orchestrator --release -- state reset

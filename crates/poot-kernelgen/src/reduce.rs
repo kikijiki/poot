@@ -233,13 +233,7 @@ mod tests {
         let out = dir.join("array_sum_probe_spv.spv");
         let err = compile(&body, CodegenTarget::SpirvVulkan, &out)
             .expect_err("a private array must be rejected on SpirvVulkan");
-        let mut msg = err.to_string();
-        let mut source = std::error::Error::source(&err);
-        while let Some(cause) = source {
-            msg.push_str(": ");
-            msg.push_str(&cause.to_string());
-            source = cause.source();
-        }
+        let msg = poot_runtime_common::error_chain(&err);
         assert!(
             msg.contains("private array") && msg.contains("NVPTX-only"),
             "unexpected rejection message: {msg}"

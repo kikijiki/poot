@@ -651,6 +651,12 @@ UNRECORDED_LEGACY = "unrecorded"
 SINGLE_PROMPT_FIXTURE = "prompt-file"
 
 
+def _identity_pair_key(pair):
+    """Sort key for a per-point identity pair: a missing or non-numeric value sorts first instead of
+    crashing the sort (a hand-edited or truncated row can carry a field on only some points)."""
+    return tuple(value if isinstance(value, (int, float)) else -1 for value in pair)
+
+
 def row_workload_field(row, field):
     """One workload field of a stored row.
 
@@ -670,9 +676,10 @@ def row_workload_field(row, field):
         return WHOLE_PROMPT_PREFILL if chunk is None or (longest is not None and chunk >= longest) else chunk
     if field == "prompt_tokens" and row.get("curve"):
         broken = sorted(
-            [point.get("isl"), point.get("prompt_tokens")]
-            for point in row["curve"]
-            if point.get("prompt_tokens") != point.get("isl")
+            ([point.get("isl"), point.get("prompt_tokens")]
+             for point in row["curve"]
+             if point.get("prompt_tokens") != point.get("isl")),
+            key=_identity_pair_key,
         )
         return broken or CURVE_PROMPT_IS_ISL
     if field == "kv_capacity":
@@ -683,7 +690,12 @@ def row_workload_field(row, field):
             osl = row.get("osl")
             if osl is not None and all(point.get("kv_capacity") == point.get("isl", -1) + osl for point in points):
                 return CURVE_CAPACITY_IS_ISL_PLUS_OSL
-            return sorted([point.get("isl"), point.get("kv_capacity")] for point in points)
+            # A hand-edited or truncated row can carry the field on only some points; a missing value
+            # sorts first rather than crashing the sort. Valid rows state every point.
+            return sorted(
+                ([point.get("isl"), point.get("kv_capacity")] for point in points),
+                key=_identity_pair_key,
+            )
         cap = row.get("kv_capacity")
         return UNRECORDED_LEGACY if cap is None else cap
     if field == "token_fixture":

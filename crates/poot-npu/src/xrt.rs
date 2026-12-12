@@ -588,7 +588,7 @@ mod tests {
     #[test]
     fn an_abandoned_run_is_refused_before_it_starts_again() {
         use std::fs::File;
-        use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+        use std::num::{NonZeroU64, NonZeroUsize};
 
         use poot_codegen::{CodegenTarget, KernelCache, Toolchain};
         use poot_kernelgen::{
@@ -682,8 +682,10 @@ mod tests {
             NonZeroU64::new(1 << 24).unwrap(),
         )
         .unwrap_or_else(|e| panic!("the real Peano and IRON toolchain links the add: {e}"));
-        let _ = NonZeroU32::new((compiled.artifact.instructions().len() / 4) as u32)
-            .expect("a linked artifact has an instruction stream");
+        assert!(
+            compiled.artifact.instructions().len() >= 4,
+            "a linked artifact has an instruction stream"
+        );
 
         let registered = device
             .register_kernel(

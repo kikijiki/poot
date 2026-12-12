@@ -789,7 +789,9 @@ impl RocmContext {
         let in_flight = report.finish();
         // Logged where the report is built, not where the error is returned: a caller may discard the
         // error (the context's own `Drop` does), and then this line is the only record of the loss.
-        // The engine's abort log repeats it when an abort is the first call to see the loss.
+        // The engine's abort log repeats it when an abort is the first call to see the loss. A caller
+        // that retries in a loop repeats this report per call while the context stays poisoned; logging
+        // only the first report per fault is a possible future dedup if a lane ever floods.
         tracing::error!(
             fault = %fault,
             in_flight = %in_flight,

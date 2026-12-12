@@ -260,15 +260,29 @@ impl Coordinator {
                 continue;
             }
             let mut free = 0u64;
+            let mut usable = 0u64;
             for rank in ranks {
                 let device = self.devices[rank];
                 let rank_free = self.parts[rank]
                     .free_memory_bytes()
                     .ok_or(CoordinatorError::UnknownFreeMemory { device })?;
                 free = free.max(rank_free);
+                // The pool's usable budget is the greatest its handles may allocate, as the static ceiling
+                // in `admit_capacity` reads it; `admit_capacity` already refused a pool whose budget is
+                // unknown, so a handle without one leaves `usable` at what the others state.
+                if let MemoryBound::Budget(Some(budget)) = bounds[rank] {
+                    usable = usable.max(budget);
+                }
             }
             if need > free {
-                return Err(CoordinatorError::SharedDeviceMemory { pci, need, free }.into());
+                let charged = usable.saturating_sub(free);
+                return Err(CoordinatorError::SharedDeviceMemory {
+                    pci,
+                    need,
+                    free,
+                    charged,
+                }
+                .into());
             }
         }
         Ok(())

@@ -170,7 +170,7 @@ pub enum CoordinatorError {
     /// What the load would newly put on one physical PCI GPU across two or more handles opened on it (with a
     /// bound on the native objects their recordings create) is more than that physical GPU pool reports free.
     #[error(
-        "physical device {pci}: the load is bounded at {need} new bytes across its handles and only {free} are free"
+        "physical device {pci}: the load is bounded at {need} new bytes across its handles and only {free} are free, with {charged} still charged against its pool"
     )]
     SharedDeviceMemory {
         /// The physical PCI device whose live pool headroom is exceeded.
@@ -179,6 +179,9 @@ pub enum CoordinatorError {
         need: u64,
         /// Free bytes reported for the shared physical GPU pool.
         free: u64,
+        /// Bytes still held against the shared physical GPU pool: its usable budget (the greatest the
+        /// handles at `pci` may allocate) less the bytes they report free.
+        charged: u64,
     },
     /// The coordinator was asked to retain detail over a device that measures no device time.
     #[error(transparent)]

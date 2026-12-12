@@ -983,11 +983,13 @@ impl<'a> SpendGuard<'a> {
     }
 
     /// Latch the `mismatch` halt `step` describes and conclude the settlement: one look per plan, even when it
-    /// finds a halt.
+    /// finds a halt. The latched reason names the plan, so `halt --list` says which one mismatched.
     fn latch_mismatch(&self, plan_id: &str, step: &Reconciliation) -> Result<()> {
-        let reason = step
-            .mismatch_reason()
-            .expect("latch_mismatch is called only for a mismatched reconciliation");
+        let reason = format!(
+            "plan {plan_id}: {}",
+            step.mismatch_reason()
+                .expect("latch_mismatch is called only for a mismatched reconciliation")
+        );
         self.latch(HaltKind::Mismatch, &reason)?;
         self.conclude_settlement(plan_id)
     }
@@ -1743,6 +1745,11 @@ mod tests {
         assert!(
             halt.reason.contains("the balance fell by 3.00 USD"),
             "{}",
+            halt.reason
+        );
+        assert!(
+            halt.reason.starts_with("plan run-2: "),
+            "the latched reason names the plan: {}",
             halt.reason
         );
     }

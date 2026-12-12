@@ -108,7 +108,8 @@ fn built(fixture: &Fixture) -> Arc<dyn Model> {
     Arc::from(parts.model)
 }
 
-/// Every real-dimension reference model, in matrix order. `workspace` is the checkout root.
+/// Every real-dimension reference model, in matrix order. `workspace` is the checkout root. A row is a
+/// model `benchmarks/manifest.toml` covers.
 pub(crate) fn real_models(workspace: &Path) -> Vec<Fixtured> {
     let qwen25_0_5b_context = 32_768;
     let qwen3_0_6b_context = 40_960;
@@ -125,22 +126,6 @@ pub(crate) fn real_models(workspace: &Path) -> Vec<Fixtured> {
         .head_dim(128)
         .max_positions(qwen3_0_6b_context);
     let qwen3_8_27b = qwen3_8_27b(qwen3_8_27b_config(workspace));
-    let mixtral = |label: &str, dense: Dense, context: usize| {
-        let fixture = mixtral_fixture(&dense, 8, 2);
-        Fixtured::at(
-            label.to_string(),
-            fixture.config.clone(),
-            built(&fixture),
-            shapes(context),
-        )
-    };
-    let llama = |hidden, inter, layers, heads, vocab, context| {
-        Dense::new(Family::Llama)
-            .vocab(vocab)
-            .dims(hidden, inter, layers)
-            .heads(heads, 8)
-            .max_positions(context)
-    };
     vec![
         dense_fixture("Qwen2.5-0.5B", qwen25_0_5b, qwen25_0_5b_context),
         dense_fixture("Qwen3-0.6B", qwen3_0_6b, qwen3_0_6b_context),
@@ -150,15 +135,24 @@ pub(crate) fn real_models(workspace: &Path) -> Vec<Fixtured> {
             built(&qwen3_8_27b),
             shapes(QWEN3_8_27B_CONTEXT),
         ),
-        mixtral(
-            "Mixtral-8x7B",
-            llama(4096, 14_336, 32, 32, 32_000, 32_768),
-            32_768,
-        ),
-        mixtral(
-            "Mixtral-8x22B",
-            llama(6144, 16_384, 56, 48, 32_768, 65_536),
-            65_536,
-        ),
     ]
+}
+
+/// The real model the Refusals table pins against a lowered device limit: a Mixtral-8x22B body, whose
+/// stacked expert table is larger than a small device's single-buffer limit. It is not a support row and
+/// not in the benchmark manifest: the refusal shows the limit, not the model.
+pub(crate) fn refusal_model() -> Fixtured {
+    let context = 65_536;
+    let dense = Dense::new(Family::Llama)
+        .vocab(32_768)
+        .dims(6144, 16_384, 56)
+        .heads(48, 8)
+        .max_positions(context);
+    let fixture = mixtral_fixture(&dense, 8, 2);
+    Fixtured::at(
+        "Mixtral-8x22B".to_string(),
+        fixture.config.clone(),
+        built(&fixture),
+        shapes(context),
+    )
 }

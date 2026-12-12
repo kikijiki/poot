@@ -3747,6 +3747,8 @@ mod preparation_tests {
     fn a_disabled_or_refused_kernel_cache_still_records_the_engines_artifact_builds() {
         use std::os::unix::fs::PermissionsExt;
 
+        // Mutates the process environment under `CACHE_ENV_LOCK`: sound under nextest, where each test
+        // is its own process; under a shared-process runner the other rows could observe the mutation.
         let _guard = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_dir = std::env::var_os("POOT_KERNEL_CACHE_DIR");
         let prev_cache = std::env::var_os("POOT_KERNEL_CACHE");

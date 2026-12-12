@@ -216,8 +216,8 @@ pub(crate) struct ServeConfig {
         conflicts_with_all = ["draft_lookup", "draft_model", "draft_mtp", "wide_device"]
     )]
     pub(crate) decode_chain_steps: Option<NonZeroUsize>,
-    /// `--expert-pool ROWS` pages every routed expert table through a pool of ROWS resident rows per
-    /// layer, instead of holding every expert on the device. At least the experts one token selects
+    /// Pages every routed expert table through a pool of ROWS resident rows per layer, instead of
+    /// holding every expert on the device. At least the experts one token selects
     /// and below the model's expert count; a model with no routed experts is refused at startup.
     #[arg(long, value_name = "ROWS", value_parser = parse_expert_pool)]
     pub(crate) expert_pool: Option<NonZeroUsize>,

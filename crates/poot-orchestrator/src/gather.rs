@@ -517,7 +517,7 @@ mod tests {
     }
 
     /// Copy every wanted set that is complete on `pod` into `staging` and settle it with
-    /// [`promote_fetched_set`] — the local half of what a background fetch plus its commit do in production.
+    /// [`promote_fetched_set`], the local half of what a background fetch plus its commit do in production.
     fn pass(
         pod: &FakePod,
         root: &Path,

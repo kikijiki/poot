@@ -225,11 +225,19 @@ fn capacity(
 /// Why a footprint was not admitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AccountingError {
-    /// A domain's categories sum past `u64::MAX`.
-    #[error("the byte categories of {domain:?} overflowed u64")]
+    /// The categories of one memory domain, or of what one device addresses, or of one physical PCI
+    /// device's pool, sum past `u64::MAX`. A pool total carries `pci: Some`, and its message names that
+    /// physical device; every other total carries `pci: None`, and its message names its domain.
+    #[error("{}", match pci {
+        Some(pci) => format!("the bytes held at physical device {pci} overflowed u64"),
+        None => format!("the byte categories of {domain:?} overflowed u64"),
+    })]
     Overflow {
-        /// The domain whose categories overflowed.
+        /// The domain whose categories overflowed. When `pci` is `Some`, this is the domain of the first
+        /// handle at that device in [`DeviceId`] order; it does not bound the pool.
         domain: DomainKey,
+        /// The physical PCI device whose pool total overflowed, `None` for a domain or device total.
+        pci: Option<PciAddress>,
     },
     /// What a memory domain holds is more than its memory.
     #[error("memory domain {domain:?} needs {required} bytes but holds {capacity}")]
@@ -304,13 +312,14 @@ pub enum AccountingError {
 /// iGPU, or CUDA and Vulkan on one discrete GPU), where they allocate from one physical GPU pool whose ceiling
 /// is the largest budget among the handles at that [`PciAddress`]. Every entry of every map is checked: a
 /// domain whose capacity no figure says, and a device or physical PCI device with no budget here, are refused.
-/// No check sums across domains.
+/// No check sums across domains. A category total past `u64::MAX` is refused too; a pool's total names the
+/// physical device it was held at.
 ///
 /// # Errors
 ///
 /// The first domain, in key order, over its memory or of unknown capacity; then the first device, in id order,
 /// over its budget or without one; then the first physical PCI device, in [`PciAddress`] order, over its pool
-/// ceiling or without a budgeted handle.
+/// ceiling, whose pooled total overflows `u64`, or without a budgeted handle.
 pub fn admit_capacity(
     devices: &BTreeMap<DeviceId, AdmittedDevice>,
     held: &BTreeMap<DomainKey, ByteCategories>,
@@ -322,7 +331,7 @@ pub fn admit_capacity(
             .map_err(|reason| AccountingError::UnknownCapacity { domain, reason })?;
         let required = categories
             .checked_total()
-            .ok_or(AccountingError::Overflow { domain })?;
+            .ok_or(AccountingError::Overflow { domain, pci: None })?;
         if required > capacity {
             return Err(AccountingError::CapacityExceeded {
                 domain,
@@ -338,6 +347,7 @@ pub fn admit_capacity(
             .ok_or(AccountingError::UnbudgetedDevice { device })?;
         let required = reached.checked_total().ok_or(AccountingError::Overflow {
             domain: admitted.domain,
+            pci: None,
         })?;
         if required > usable {
             return Err(AccountingError::DeviceCapacityExceeded {
@@ -362,6 +372,7 @@ pub fn admit_capacity(
             .checked_total()
             .ok_or(AccountingError::Overflow {
                 domain: first.domain,
+                pci: Some(pci),
             })?;
         if required > usable {
             return Err(AccountingError::SharedDeviceCapacityExceeded {

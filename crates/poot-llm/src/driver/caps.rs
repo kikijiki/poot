@@ -187,8 +187,9 @@ pub struct DriverCaps {
     pub inputs: InputCaps,
     /// The token-row shapes [`Driver::prepare_encode`] admitted; `None` when none were.
     pub encode: Option<EncodeCaps>,
-    /// The longest chained decode depth prepared across every admitted row count, adapter generation
-    /// and chainable sampling head (at least two); `None` when no decode chain is prepared.
+    /// The deepest chained decode depth prepared for every admitted row count, adapter generation
+    /// and chainable sampling head (the least depth any of them holds, at least two); `None` when no
+    /// decode chain is prepared.
     pub chain: Option<NonZeroUsize>,
 }
 
