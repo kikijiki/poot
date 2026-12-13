@@ -12,7 +12,7 @@ mod dense_gemv;
 
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::{Device, Engine, Executor};
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 

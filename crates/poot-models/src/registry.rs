@@ -8,8 +8,9 @@
 //! there is no global registry.
 
 use crate::architectures::{
-    bloom, deepseek2, deepseek3, deepseek4, deepseek32, gemma2, gemma3, gpt_oss, granite, llama,
-    minimax_m2, mpt, olmo2, olmoe, phi3, qwen3, qwen3moe, qwen38, qwen38_27b, smollm3,
+    bert, bloom, deepseek2, deepseek3, deepseek4, deepseek32, gemma2, gemma3, gemma4, glm53_flash,
+    gpt_oss, granite, llama, minimax_m2, mpt, nemotron_h, olmo2, olmoe, phi3, qwen2, qwen3,
+    qwen3moe, qwen3next, qwen38, qwen38_27b, smollm3,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -404,7 +405,7 @@ pub enum LoadModelError {
 /// rows' family keys and config keys are disjoint, which `Registry::builtin` refuses to build
 /// without and the registry tests check.
 pub(crate) const SHIPPED: &[FamilyEntry] = &[
-    crate::qwen2::model::ENTRY,
+    qwen2::model::ENTRY,
     llama::ENTRY,
     qwen3::ENTRY,
     olmo2::ENTRY,
@@ -418,19 +419,19 @@ pub(crate) const SHIPPED: &[FamilyEntry] = &[
     qwen3moe::ENTRY,
     gpt_oss::ENTRY,
     olmoe::ENTRY,
-    crate::gemma4::ENTRY,
+    gemma4::ENTRY,
     minimax_m2::ENTRY,
     deepseek2::ENTRY,
     deepseek3::ENTRY,
     deepseek32::ENTRY,
-    crate::nemotron_h::ENTRY,
+    nemotron_h::ENTRY,
     deepseek4::ENTRY,
-    crate::bert::ENTRY,
+    bert::ENTRY,
     crate::multimodal::IDEFICS3,
-    crate::qwen3next::ENTRY,
+    qwen3next::ENTRY,
     qwen38_27b::ENTRY,
     qwen38::ENTRY,
-    crate::glm53_flash::ENTRY,
+    glm53_flash::ENTRY,
     crate::multimodal::QWEN_VL,
 ];
 

@@ -59,10 +59,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use poot_graph_ir::Atom;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ValueTable;
-use poot_graph_ir::graph::{BoundaryId, Eqn, Export, Graph, LayerTagError, Slot, ValueMeta};
-use poot_graph_ir::graph::{EditError, GraphEdit, ValueId, WitnessLedger};
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::{BoundaryId, Eqn, Export, Graph, LayerTagError, Slot, ValueMeta};
+use poot_graph_ir::{EditError, GraphEdit, ValueId, WitnessLedger};
 
 /// Where one stage ends and the next begins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,16 +214,16 @@ fn validate_stage_sequence(stage_of_eqn: &[usize]) -> Result<(), StageSplitError
 
 /// One value that crosses a stage boundary, in the order the producing equations appear.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BoundaryDescriptor {
+pub(crate) struct BoundaryDescriptor {
     /// The boundary's name: the value's id in the uncut graph. It names the producer's
     /// [`Graph::exports`] entry and the consumers' [`BoundaryId::slot_key`] input in every stage.
-    pub id: BoundaryId,
+    pub(crate) id: BoundaryId,
     /// The value's dtype and shape, cloned from the producing graph.
-    pub aval: TensorType,
+    pub(crate) aval: TensorType,
     /// Index of the stage that defines the value.
-    pub producing_stage: usize,
+    pub(crate) producing_stage: usize,
     /// Ascending, deduplicated stages that read the value.
-    pub consuming_stages: Vec<usize>,
+    pub(crate) consuming_stages: Vec<usize>,
 }
 
 /// One stage of a split: its graph, which exports the boundary values it produces
@@ -462,11 +462,7 @@ pub(crate) fn split_stages(
         // Roots and witnesses are in the uncut graph's ids; the stage's tables are renumbered, so
         // every output is declared through `new`. Exports keep their uncut-graph boundary id.
         let mut piece = GraphEdit::new();
-        *piece.values_mut() = values;
-        *piece.inputs_mut() = inputs;
-        *piece.consts_mut() = consts;
-        *piece.slots_mut() = slots;
-        *piece.eqns_mut() = eqns;
+        piece.set_piece_tables(values, inputs, consts, slots, eqns);
         piece.set_result(new(output));
         for witness in g.witnesses() {
             if witnesses.contains(&witness.value) {

@@ -21,12 +21,12 @@ use std::sync::Arc;
 use crate::components::standard_family::{StandardFamily, StandardParams, entry};
 
 /// qwen2's [`FamilyKey`].
-pub const FAMILY: FamilyKey = FamilyKey::new("qwen2");
+pub(crate) const FAMILY: FamilyKey = FamilyKey::new("qwen2");
 
 pub(crate) const ENTRY: FamilyEntry = entry::<Qwen2>();
 
 /// The Qwen2.5-VL text tower: the qwen2 body with sectioned RoPE over `Slot::MropePosition`.
-pub const VL_FAMILY: FamilyKey = FamilyKey::new("qwen2_5_vl");
+pub(crate) const VL_FAMILY: FamilyKey = FamilyKey::new("qwen2_5_vl");
 
 /// qwen2's config facts: HF's `Qwen2Config` defaults, and llama.cpp's GGUF defaults (a `1e6` base
 /// when the GGUF omits it). The class declares no `eos_token_id`: a checkpoint names it.
@@ -231,7 +231,7 @@ mod tests {
     use poot_load::gguf::{GgufIndex, GgufValue, read_gguf, write_gguf};
     use poot_quant::SourceRole;
     use poot_quant::StoredBytes;
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_quant::weights::WeightEntry;
     use poot_weights::{WeightId, WeightRole};
     use serde_json::json;

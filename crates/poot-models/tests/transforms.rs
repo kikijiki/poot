@@ -120,21 +120,15 @@ fn qwen2_value_preserving_transforms_keep_validation_bits() {
     ];
     let with_equations = |graph: &Graph| -> poot_graph_ir::GraphEdit {
         let mut draft = poot_graph_ir::GraphEdit::new();
-        *draft.values_mut() = graph.values().clone();
-        *draft.inputs_mut() = graph.inputs().to_vec();
-        *draft.consts_mut() = graph.consts().to_vec();
-        *draft.slots_mut() = graph.slots().to_vec();
-        *draft.eqns_mut() = graph.eqns().to_vec();
+        draft.copy_tables_from(graph);
         draft.set_result(graph.result());
         for (input, next) in graph.state() {
             draft.push_state(input, next);
         }
         for &(op, left, right, out) in &appended {
-            let id = draft
-                .values_mut()
-                .push(ValueMeta::new(h_aval.clone(), Storage::Device, None));
+            let id = draft.push_value(ValueMeta::new(h_aval.clone(), Storage::Device, None));
             assert_eq!(id, out, "the appended ids are consecutive");
-            draft.eqns_mut().push(Eqn {
+            draft.push_eqn(Eqn {
                 op: OpKind::Binary(op),
                 inputs: vec![Atom::Value(left), Atom::Value(right)],
                 out,

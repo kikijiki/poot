@@ -156,7 +156,57 @@ practical_threshold = 0.20
 max_uncertainty = 0.10
 
 # ----------------------------------------------------------------------------------------------
-# Models. size_class picks which pods can run them (small = Arc + cheap pod; xl = RunPod only).
+# GPU classes (ADR-0121 section 8.1): named groups of interchangeable RunPod offerings.
+# Secure cloud is listed first wherever a class allows it, with Community as fallback.
+# No `max_pods` (fixed at 1), no `park`, no `minDownloadMbps` (absent from RunPod REST v2).
+# ----------------------------------------------------------------------------------------------
+[[gpu_class]]
+id = "rtx3090"
+gpu_types = ["NVIDIA GeForce RTX 3090"]
+clouds = ["SECURE", "COMMUNITY"]
+image = "ghcr.io/kikijiki/poot-bench:latest"
+container_disk_gb = 120
+min_cuda = "12.8"
+max_price_per_hour = 0.50
+idle_ttl_min = 15
+max_age_h = 12
+
+[[gpu_class]]
+id = "rtx-pro-6000"
+gpu_types = ["NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"]
+clouds = ["SECURE"]
+image = "ghcr.io/kikijiki/poot-bench:latest"
+container_disk_gb = 180
+min_cuda = "12.8"
+max_price_per_hour = 2.70
+idle_ttl_min = 15
+max_age_h = 12
+
+[[gpu_class]]
+id = "a100-sxm"
+gpu_types = ["NVIDIA A100-SXM4-80GB", "NVIDIA A100 80GB PCIe"]
+clouds = ["SECURE", "COMMUNITY"]
+image = "ghcr.io/kikijiki/poot-bench:latest"
+container_disk_gb = 150
+min_cuda = "12.8"
+max_price_per_hour = 1.80
+idle_ttl_min = 15
+max_age_h = 12
+
+[[gpu_class]]
+id = "h200"
+gpu_types = ["NVIDIA H200"]
+clouds = ["SECURE"]
+image = "ghcr.io/kikijiki/poot-bench:latest"
+container_disk_gb = 200
+min_cuda = "12.8"
+max_price_per_hour = 4.00
+idle_ttl_min = 15
+max_age_h = 12
+
+# ----------------------------------------------------------------------------------------------
+# Models. size_class picks which pods can run them (small = Arc + cheap pod; xl = RunPod only);
+# gpu_classes names the [[gpu_class]] entries that run the model on RunPod.
 # Each [model.frameworks.<fw>] = { precision, caveat? } for poot; { support, precision, reason?, caveat? }
 # for the other frameworks.
 # ----------------------------------------------------------------------------------------------
@@ -169,6 +219,7 @@ arch = "Qwen2ForCausalLM"
 hf_repo = "Qwen/Qwen2.5-0.5B-Instruct"
 local_dir = "qwen2.5-0.5b"
 size_class = "small"
+gpu_classes = ["rtx3090"]
 group = "dense"
 match_precision = "bf16"
 frameworks.poot         = { precision = "bf16", caveat = "poot loads bf16 but computes f32 (engine is f32 end to end)" }
@@ -183,6 +234,7 @@ arch = "Qwen3ForCausalLM"
 hf_repo = "Qwen/Qwen3-0.6B"
 local_dir = "qwen3-0.6b"
 size_class = "small"
+gpu_classes = ["rtx3090", "rtx-pro-6000"]
 group = "dense"
 match_precision = "bf16"   # the target precision all frameworks aim to match
 # Newest Qwen on the PTX cross-framework bench path (standard transformer + QK-norm, spec 090). The
@@ -202,6 +254,7 @@ arch = "Qwen3ForCausalLM"
 hf_repo = "Qwen/Qwen3-4B"
 local_dir = "qwen3-4b"
 size_class = "mid"
+gpu_classes = ["rtx3090", "rtx-pro-6000"]
 group = "dense"
 match_precision = "bf16"
 frameworks.poot         = { precision = "bf16" }
@@ -221,6 +274,7 @@ hf_include = ["Qwen3-4B-Q4_K_M.gguf"]
 local_dir = "qwen3-4b-gguf"
 weights_file = "Qwen3-4B-Q4_K_M.gguf"
 size_class = "mid"
+gpu_classes = ["rtx3090", "rtx-pro-6000"]
 group = "dense"
 match_precision = "q4_k_m"
 frameworks.poot         = { precision = "q4_k", caveat = "Q4_K_M stores Q4_K and Q6_K tensors (Q6_K for half of the attention-V and FFN-down weights); the row's precision is the dominant one" }
@@ -235,6 +289,7 @@ arch = "Qwen3ForCausalLM"
 hf_repo = "Qwen/Qwen3-8B"
 local_dir = "qwen3-8b"
 size_class = "mid"
+gpu_classes = ["rtx3090"]
 group = "dense"
 match_precision = "bf16"
 frameworks.poot         = { precision = "bf16" }
@@ -249,6 +304,7 @@ arch = "Qwen3ForCausalLM"
 hf_repo = "Qwen/Qwen3-14B"
 local_dir = "qwen3-14b"
 size_class = "xl"           # 14B bf16 ~28GB - needs a 48GB GPU (A6000 / A40)
+gpu_classes = ["a100-sxm"]
 group = "dense"
 match_precision = "bf16"
 # xl tier real sweep (RunPod L40S 48GB, 2026-08-20; the snapshot predates the identity contract and is in git history):
@@ -266,6 +322,7 @@ arch = "Phi3ForCausalLM"
 hf_repo = "microsoft/phi-4"
 local_dir = "phi-4"
 size_class = "xl"
+gpu_classes = ["a100-sxm"]
 group = "dense"
 match_precision = "bf16"
 frameworks.poot         = { precision = "bf16" }
@@ -286,6 +343,7 @@ arch = "LlamaForCausalLM"
 hf_repo = "meta-llama/Llama-3.2-1B-Instruct"
 local_dir = "llama-3.2-1b"
 size_class = "small"
+gpu_classes = ["rtx3090"]
 group = "dense"
 match_precision = "bf16"
 frameworks.poot         = { precision = "bf16" }
@@ -302,6 +360,7 @@ arch = "Olmo2ForCausalLM"
 hf_repo = "allenai/OLMo-2-0425-1B-Instruct"
 local_dir = "olmo2-1b"
 size_class = "small"
+gpu_classes = ["rtx3090"]
 group = "dense"
 match_precision = "bf16"
 frameworks.poot         = { precision = "bf16", caveat = "isl 8192+ omitted: OLMo-2-0425-1B-Instruct max_position_embeddings is 4096, so isl past 2048 exceeds the model window (not a poot bug)" }
@@ -318,6 +377,7 @@ arch = "Phi3ForCausalLM"
 hf_repo = "microsoft/Phi-3.5-mini-instruct"
 local_dir = "phi-3.5-mini"
 size_class = "mid"
+gpu_classes = ["rtx3090"]
 group = "dense"
 match_precision = "bf16"
 frameworks.poot         = { precision = "bf16", caveat = "isl 8192+ omitted: CUDA out-of-memory on a 24GB RTX 3090 at that context length for this 3.8B model (not a poot correctness bug)" }
@@ -336,6 +396,7 @@ arch = "SmolLM3ForCausalLM"
 hf_repo = "HuggingFaceTB/SmolLM3-3B"
 local_dir = "smollm3-3b"
 size_class = "mid"
+gpu_classes = ["rtx3090"]
 group = "dense"
 match_precision = "bf16"
 frameworks.poot         = { precision = "bf16", caveat = "isl 2048+ omitted: CUDA out-of-memory on a 24GB RTX 3090 at that context length for this 3B model (not a poot correctness bug, peak VRAM already 23.96 GiB at isl=512); isl 128/512 pass with real decode-curve data (RunPod RTX 3090, 2026-08-20, snapshot 2026-08-20-geforce-rtx-3090-smollm3-3b-d4461ffc: 16.5 / 14.9 tok/s decode)" }
@@ -352,6 +413,7 @@ arch = "Phi3ForCausalLM"
 hf_repo = "microsoft/Phi-4-mini-instruct"
 local_dir = "phi-4-mini"
 size_class = "mid"
+gpu_classes = ["rtx3090"]
 group = "dense"
 match_precision = "bf16"
 frameworks.poot         = { precision = "bf16" }
@@ -374,6 +436,7 @@ arch = "Gemma3ForCausalLM"
 hf_repo = "google/gemma-3-1b-it"
 local_dir = "gemma-3-1b-it"
 size_class = "small"
+gpu_classes = ["rtx3090"]
 group = "dense"
 match_precision = "bf16"
 frameworks.poot         = { precision = "bf16" }
@@ -388,6 +451,7 @@ arch = "OlmoeForCausalLM"
 hf_repo = "allenai/OLMoE-1B-7B-0924-Instruct"
 local_dir = "olmoe-1b-7b"
 size_class = "xl"           # 7B params, ~14GB bf16 - RunPod only
+gpu_classes = ["a100-sxm"]
 group = "moe"
 match_precision = "bf16"
 frameworks.poot         = { precision = "bf16" }
@@ -402,6 +466,7 @@ arch = "GptOssForCausalLM"
 hf_repo = "openai/gpt-oss-20b"
 local_dir = "gpt-oss-20b"   # 13.8 GB; the pod downloads it, the local box holds a copy
 size_class = "xl"           # RunPod only
+gpu_classes = ["a100-sxm"]
 group = "moe"
 match_precision = "mxfp4"
 # The runner loads f32/bf16/f16 checkpoints only. It refuses mxfp4 before reading any weight, so this cell is
@@ -420,6 +485,7 @@ arch = "Qwen3_5ForConditionalGeneration"
 hf_repo = "Qwen/Qwen3.8-27B-FP8"
 local_dir = "qwen3.8-27b-fp8"
 size_class = "xl"
+gpu_classes = ["a100-sxm", "h200"]
 group = "dense"
 match_precision = "bf16"
 frameworks.poot         = { precision = "e4m3block128", caveat = "the FP8 projections are read as stored (E4M3 payload, 128x128 block scales) and the engine computes in f32; match_precision is the baselines' target" }
@@ -444,6 +510,7 @@ hf_revision = "85a51187d937d87d799be9a10fa30732ee31432c"
 local_dir = "Qwen4-35B-A3B-GGUF"
 weights_file = "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
 size_class = "xl"
+gpu_classes = ["rtx-pro-6000", "h200"]
 group = "moe"
 match_precision = "q6_k_xl"
 frameworks.poot         = { precision = "q6_k", caveat = "UD-Q6_K_XL stores Q6_K (50.6%), Q8_0 (49.1%, including the hosted 20.27 GiB per_layer_token_embd.weight), F32, BF16 and F16; the row's precision is the dominant one" }

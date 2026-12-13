@@ -23,13 +23,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use poot_graph_ir::TensorType;
+use poot_graph_ir::ValueMeta;
 use poot_graph_ir::analysis::{NumericsDelta, NumericsProperty};
-use poot_graph_ir::graph::ValueMeta;
-use poot_graph_ir::graph::{
+use poot_graph_ir::{
     Atom, BoundaryId, Eqn, Graph, GraphEdit, Slot, SlotKey, Storage, ValidationId, ValueId,
 };
-use poot_graph_ir::op::{ContractionRows, OpKind};
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::{ContractionRows, OpKind};
 use poot_graph_ir::{
     GuardValues, IndexGuardEmitError, IndexGuardError, OwnedSlot, ShapeError, emit_index_guard,
 };
@@ -37,7 +37,7 @@ use poot_tensor::DType;
 
 use super::GraphBudget;
 use super::routed_experts::routed_expert_sites;
-use crate::ExpansionError;
+use crate::compile::ExpansionError;
 
 const STAGE: &str = "pool_experts";
 
@@ -92,9 +92,9 @@ pub struct PoolSite {
 
 /// What the pool pass did to a graph: its sites in cut order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PoolSpec {
+pub(crate) struct PoolSpec {
     /// The sites, in the order the pass cut them.
-    pub sites: Vec<PoolSite>,
+    pub(crate) sites: Vec<PoolSite>,
 }
 
 /// A graph with its expert tables pooled, and where each site cuts it.
@@ -265,9 +265,7 @@ pub(crate) fn pool_experts(
             TensorType::new(vec![site.experts], DType::I32),
         )?;
         let ids_aval = g.aval(site.ids).clone();
-        let raw = pooled
-            .values_mut()
-            .push(ValueMeta::new(ids_aval, Storage::Device, None));
+        let raw = pooled.push_value(ValueMeta::new(ids_aval, Storage::Device, None));
         let mut chain = vec![Eqn {
             op: OpKind::Gather { axis: 0 },
             inputs: vec![Atom::Value(map), Atom::Value(site.ids)],
@@ -291,7 +289,7 @@ pub(crate) fn pool_experts(
         gathers.push((first, chain));
         let translated = guard.guarded;
         for &e in &site.eqns {
-            let eqn = &mut pooled.eqns_mut()[e];
+            let eqn = pooled.eqn_mut(e);
             let position = match eqn.op {
                 OpKind::IndexedMatMul { .. } => 2,
                 OpKind::PackedContraction {
@@ -358,13 +356,13 @@ pub(crate) fn pool_experts(
             .infer(&inputs)
             .unwrap_or_else(|error| panic!("pool_experts: view of a pooled table: {error}"));
         let out = eqn.out;
-        pooled.values_mut()[out].aval = aval;
+        pooled.retype_value(out, aval);
     }
 
     // Rebuild the equation list: each site's gather opens the stage after its sync, so the views
     // between its tables and its contractions move to just after the gather (they read the pool,
     // which is only resident from the sync on). Cuts are the gathers' positions in the new list.
-    let original = std::mem::take(pooled.eqns_mut());
+    let original = pooled.take_eqns();
     let moved: HashSet<usize> = found.iter().flat_map(|site| site.views.clone()).collect();
     let mut opens: HashMap<usize, usize> = HashMap::new();
     for (ordinal, site) in found.iter().enumerate() {
@@ -384,7 +382,7 @@ pub(crate) fn pool_experts(
             eqns.push(eqn.clone());
         }
     }
-    *pooled.eqns_mut() = eqns;
+    pooled.set_eqns(eqns);
 
     let graph = pooled.commit_adding_witnesses(&added)?;
     Ok(Pooled {
@@ -403,7 +401,7 @@ fn guard_rows(
     chain: &mut Vec<Eqn>,
     raw: ValueId,
     rows: usize,
-    layer: Option<poot_graph_ir::graph::LayerIndex>,
+    layer: Option<poot_graph_ir::LayerIndex>,
 ) -> Result<GuardValues, PoolError> {
     let raw_type = g.aval(raw).clone();
     emit_index_guard(raw, &raw_type, rows, |op: OpKind, inputs: Vec<Atom>| {
@@ -415,9 +413,7 @@ fn guard_rows(
             })
             .collect();
         let aval = op.infer(&types)?;
-        let out = g
-            .values_mut()
-            .push(ValueMeta::new(aval, Storage::Device, None));
+        let out = g.push_value(ValueMeta::new(aval, Storage::Device, None));
         chain.push(Eqn {
             op,
             inputs,

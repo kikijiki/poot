@@ -57,7 +57,7 @@ pub const fn activation_bits(stored: Option<FragmentDtype>) -> u32 {
 
 /// The fragment dtype a weight held in `storage` is stored in: the dtype of a packed 16-bit float weight, `None`
 /// for any other (f32 words, or a packed-quant format decoded to f32).
-pub fn stored_fragment_dtype(storage: poot_target::BufferStorage) -> Option<FragmentDtype> {
+pub(crate) fn stored_fragment_dtype(storage: poot_target::BufferStorage) -> Option<FragmentDtype> {
     if storage == poot_target::BufferStorage::bf16_packed() {
         Some(FragmentDtype::Bf16)
     } else if storage == poot_target::BufferStorage::f16_packed() {

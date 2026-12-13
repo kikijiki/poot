@@ -380,8 +380,8 @@ fn flash_default_cuts_prefill_dispatch_count() {
     // card 030/038: flash also collapses each prefill layer's attention chain to one
     // Attention op, so the prefill (TTFT) dispatch count drops. Validates the
     // driver's prefill graph cost path at a representative seq_len.
+    use poot_graph_ir::OpKind;
     use poot_graph_ir::analysis::dispatch_count;
-    use poot_graph_ir::op::OpKind;
     use poot_graph_plan::{cse, flash_attention, fuse};
     let layers = 4;
     let g = trace(&tiny_qwen2(layers, 64), 1, 16, 16);
@@ -482,7 +482,7 @@ fn flash_attention_pass_fuses_prefill_attention() {
     // card 038: the flash-attention pass pattern-matches the materialized
     // softmax-attention subgraph in a raw prefill trace and rewrites it to Attention, once
     // per layer, without changing the logits. cse -> flash_attention -> dce; tiny config, synthetic weights.
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_graph_plan::{cse, dce, flash_attention};
     let layers = 2;
     let tokens: Vec<i32> = vec![5, 9, 2, 14, 7, 1];
@@ -505,7 +505,7 @@ fn flash_attention_pass_fuses_prefill_attention() {
 fn flash_attention_pass_fuses_batched_decode() {
     // card 038: a batched decode trace (q [B,Hq,1,D], B>1) flashes too: Attention carries the
     // batch (one workgroup per (batch,head)). One op per layer.
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_graph_plan::{cse, flash_attention};
     let layers = 2;
     let g = flash_attention(&cse(&trace(&tiny_qwen2(layers, 16), 3, 1, 5)).unwrap())
@@ -524,7 +524,7 @@ fn flash_attention_pass_fuses_decode_attention() {
     // card 038: the same pass fires on a decode trace (M=1 -> Attention), once per layer,
     // and the rewritten graph evals identically across a carried decode. The decode/prefill split is by
     // q's M dim (1 vs L).
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_graph_plan::{cse, dce, flash_attention};
     let layers = 2;
     let tokens: Vec<i32> = vec![5, 9, 2, 14, 7];

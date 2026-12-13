@@ -114,7 +114,7 @@ impl DisjointSet {
 }
 
 /// If `eqn` is a last-axis, keepdim reduction (the shape the row synthesizer handles), its op.
-fn row_reduce_op(g: &Graph, eqn: &Eqn) -> Option<poot_graph_ir::op::RedOp> {
+fn row_reduce_op(g: &Graph, eqn: &Eqn) -> Option<poot_graph_ir::RedOp> {
     if let OpKind::Reduce { op, axis, keepdim } = &eqn.op {
         let in_rank = match eqn.inputs.first() {
             Some(Atom::Value(v)) => g.aval(*v).rank(),
@@ -1296,7 +1296,7 @@ fn fuse_closed_i32_pointwise(
 mod tests {
     use super::*;
     use poot_graph_ir::Builder;
-    use poot_graph_ir::types::TensorType;
+    use poot_graph_ir::TensorType;
 
     fn single_fused_region(g: &Graph) -> &FusedRegion {
         assert_eq!(

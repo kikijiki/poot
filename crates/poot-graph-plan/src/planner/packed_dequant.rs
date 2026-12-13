@@ -587,7 +587,7 @@ mod tests {
         Schedule, TiledShape, WeightLayout,
     };
     use poot_quant::PackedWeight;
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_target::{Backend, DeviceCaps};
 
     use crate::{Capability, PlanError};
@@ -981,7 +981,7 @@ mod tests {
     fn plan_fp8_prefill_linear(target: &Target, m: usize, k: usize, n: usize) -> Fp8PrefillPlan {
         let descriptor = PackedWeight::try_new(
             WeightFormat::E4m3Block128 {
-                scale: poot_quant::format::ScaleEncoding::Bf16,
+                scale: poot_quant::ScaleEncoding::Bf16,
             },
             [n, k],
         )
@@ -1032,7 +1032,7 @@ mod tests {
         let (m, n, k) = (2048usize, 16_384usize, 512usize);
         let caps = poot_test_util::device_caps::wgpu_rdna3_igpu();
         let format = WeightFormat::E4m3Block128 {
-            scale: poot_quant::format::ScaleEncoding::Bf16,
+            scale: poot_quant::ScaleEncoding::Bf16,
         };
         let shape = TiledShape {
             blocks: 1,

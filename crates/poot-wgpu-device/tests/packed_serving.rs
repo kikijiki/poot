@@ -28,7 +28,7 @@ use poot_graph_ir::{
 };
 use poot_graph_plan::test_support::{gpu_backend, gpu_caps};
 use poot_graph_plan::{CompileOptions, IndexedRows, Target, staged::StagedProgram};
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::test_support::formats::{packed_block_formats, packed_formats};
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_quant::{
@@ -36,7 +36,7 @@ use poot_quant::{
 };
 use poot_runtime_common::DeviceBackend;
 use poot_tensor::{HostTensor, HostView};
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 /// Compile `g` for `target` through the executor contract's one staged program.
 fn staged(g: &Graph, target: Target) -> StagedProgram {
@@ -1322,7 +1322,7 @@ fn packed_loaders_match_the_oracle_on_every_output_on_wgpu() {
 /// second range stay zero.
 #[test]
 fn a_packed_tiled_contraction_over_the_watchdog_budget_matches_the_oracle_on_wgpu() {
-    use poot_quant::format::ScaleEncoding;
+    use poot_quant::ScaleEncoding;
     const M: usize = 2048;
     let fp8 = WeightFormat::E4m3Block128 {
         scale: ScaleEncoding::Bf16,
@@ -1422,7 +1422,7 @@ fn a_packed_tiled_contraction_over_the_watchdog_budget_matches_the_oracle_on_wgp
 /// ordinal, as card 628 first did; the Q4_K row goes red on wgpu while the other formats stay green.
 #[test]
 fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_wgpu() {
-    use poot_graph_ir::op::{ContractionHead, ElementwiseBinOp};
+    use poot_graph_ir::{ContractionHead, ElementwiseBinOp};
     use poot_test_util::assert_close_scaled;
     let Some(device) =
         poot_runtime_common::device_skip::open_or_skip(DeviceBackend::Wgpu, WgpuDevice::new())
@@ -1525,8 +1525,8 @@ fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_wgpu() {
 /// oracle row go red.
 #[test]
 fn a_packed_gemv_epilogue_agrees_with_the_oracle_on_wgpu() {
-    use poot_graph_ir::op::{ContractionHead, ElementwiseBinOp, ElementwiseUnOp};
-    use poot_graph_ir::types::Scalar;
+    use poot_graph_ir::Scalar;
+    use poot_graph_ir::{ContractionHead, ElementwiseBinOp, ElementwiseUnOp};
     use poot_test_util::assert_close_scaled;
     let Some(device) =
         poot_runtime_common::device_skip::open_or_skip(DeviceBackend::Wgpu, WgpuDevice::new())

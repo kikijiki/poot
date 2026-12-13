@@ -19,7 +19,7 @@ fn is_generated_tiled_gemm(choice: &KernelChoice) -> bool {
 fn tiled_gemm_large_n_under_tile_threshold_matches_cpu() {
     // Large-N tiled GEMM (N=174000) with a tile count under the failure threshold (M=16 -> 21750 tiles) is GPU==CPU. Shows the
     // card-095 corruption is driven by tile count (occupancy race above ~30-65k workgroups), not large-N index arithmetic.
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -96,7 +96,7 @@ fn tiled_gemm_tile_count_threshold_gated_and_correct() {
     //  (a) 32767 tiles: one dispatch;
     //  (b) 32768 tiles: two;
     //  both GPU==CPU and deterministic across runs.
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_target::Backend;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -180,7 +180,7 @@ fn tiled_gemm_tile_count_threshold_gated_and_correct() {
 fn large_elementwise_readback_matches_cpu() {
     // A large (~8.4M element, ~33 MB) elementwise op via the eager gpu.run path reads back GPU==CPU. Isolated card 095: large-buffer
     // readback and the eager path are fine, so the tiled-GEMM failure is in the kernel's compute.
-    use poot_graph_ir::op::ElementwiseBinOp as B2;
+    use poot_graph_ir::ElementwiseBinOp as B2;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -212,7 +212,7 @@ fn concat_n_gpu_matches_cpu() {
     // of different axis-1 sizes (2,1,3) concatenated along axis 1 -> [2,6,3] exercise the segment-selection guard chain and
     // per-input strides. Asserts the plan is a Compute kernel (not Host, else GPU==CPU would pass via the host path) and the
     // output equals CPU eval.
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -274,7 +274,7 @@ fn concat_n_rank4_axis2_gpu_matches_cpu() {
     // The GDN chunk-output concat at L>chunk (card 158 follow-up): N=5 tensors [1,4,32,8] concatenated along axis 2 ->
     // [1,4,160,8]. `concat_n_gpu_matches_cpu` covers N=3/rank-3/axis-1; this covers N=5, rank 4, a middle axis, and the deeper
     // segment-guard chain.
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -442,7 +442,7 @@ fn indexed_program(case: &IndexedCase, gate: Option<Vec<f32>>) -> IndexedProgram
         inputs.insert(gate_t.id(), HostTensor::f32(vec![m], gate));
         let column = b.reshape(gate_t, vec![m, 1]).unwrap();
         out = b
-            .binary(poot_graph_ir::op::ElementwiseBinOp::Mul, out, column)
+            .binary(poot_graph_ir::ElementwiseBinOp::Mul, out, column)
             .unwrap();
     }
     IndexedProgram {
@@ -663,7 +663,7 @@ fn routed_gate_weighting_checkpoint_order_equals_the_oracle_bit_for_bit() {
             .unwrap();
         let out = b
             .binary(
-                poot_graph_ir::op::ElementwiseBinOp::Mul,
+                poot_graph_ir::ElementwiseBinOp::Mul,
                 product,
                 b.reshape(gate_t, vec![m, 1]).unwrap(),
             )
@@ -752,7 +752,7 @@ fn indexed_matmul_bf16_experts_match_the_oracle_bit_for_bit() {
                     inputs.insert(gate_t.id(), HostTensor::f32(vec![m], gate));
                     out = b
                         .binary(
-                            poot_graph_ir::op::ElementwiseBinOp::Mul,
+                            poot_graph_ir::ElementwiseBinOp::Mul,
                             out,
                             b.reshape(gate_t, vec![m, 1]).unwrap(),
                         )
@@ -847,7 +847,7 @@ fn tiled_gemm_random_shapes_gpu_matches_cpu() {
     // `gpu.run` == CPU eval. Half the seeds trace a bias linear, whose add `compile` folds into the matmul as its
     // epilogue; every matmul lowers to the generated tiled GEMM (Card 557). Small well-conditioned
     // values keep the f32 dot near-exact.
-    use poot_graph_ir::op::{ContractionHead, OpKind};
+    use poot_graph_ir::{ContractionHead, OpKind};
     use poot_graph_plan::{CompileOptions, compile};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -979,7 +979,7 @@ fn synthesized_tiled_gemm_choice_matches_cpu() {
     // A bare M>1 MatMul compiles to the synthesized element-by-element tiled GEMM (the default): confirm the planner's
     // recorded choice is the generated tiled-GEMM request and the path runs GPU==CPU. The planner's contraction choice
     // owns the tiling decision (Card 557), and the Body is the register-tiled GEMM, not hand-authored.
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -1058,7 +1058,7 @@ fn chunked_large_tiled_gemm_gpu_matches_cpu() {
     // dispatched as several sub-2^15 ranges of one register-tiled body (each its own `tile_offset`) instead of one
     // launch. 16 rows over 70000 column-tiles of the planned tile = 70000 tiles -> 3 ranges of at most 32767. Assert the
     // plan is split and `gpu.run == CPU eval` (the ranges reconstruct the full result).
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_target::Backend;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -1138,7 +1138,7 @@ fn batched_tiled_gemm_random_shapes_gpu_matches_cpu() {
     // cover rank-3 `[E,M,K]@[E,K,N]` and rank-4 `[B,H,M,K]@[B,H,K,N]` with random batch counts and mostly-partial-tile M/K/N
     // (under the 2^15-tile gate). Each asserts the kernel choice is the batched tiled GEMM (so the batched tiled kernel is under
     // test) and `gpu.run == CPU eval`.
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_target::Backend;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -1280,7 +1280,7 @@ fn tiled_gemm_then_bias_add_gpu_matches_cpu() {
         matches!(
             op,
             OpKind::ContractionEpilogue {
-                head: poot_graph_ir::op::ContractionHead::MatMul { .. },
+                head: poot_graph_ir::ContractionHead::MatMul { .. },
                 ..
             }
         )
@@ -1443,7 +1443,7 @@ fn nvptx_prefill_tiled_gemm_plan_selection() {
     // NVPTX as on wgpu. The chunked case (a large GEMM that would trip the RADV 2^15 cap on wgpu) stays a single
     // dispatch on NVPTX: NVPTX has no cap, and the PTX executor `unreachable!`s on split plans.
     // Pure planner test (no GPU).
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_target::Backend;
     let plan_for = |m: usize, n: usize, backend| {
         let b = Builder::for_tests();

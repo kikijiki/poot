@@ -585,7 +585,7 @@ impl Constraint {
     }
 
     /// Build a `guided_grammar` constraint from a compiled grammar, the per-token byte table, and the EOS id.
-    pub fn grammar(
+    pub(crate) fn grammar(
         grammar: std::sync::Arc<grammar::Grammar>,
         bytes: std::sync::Arc<Vec<Vec<u8>>>,
         eos: u32,

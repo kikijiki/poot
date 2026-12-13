@@ -1,10 +1,10 @@
 //! Primitive-op fuzz: reduce, matmul, transpose, broadcast, elementwise, softmax, fused chains/epilogues.
 
 use crate::{EvalOptions, Value, eval};
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::softmax;
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_tensor::HostTensor;
 use std::collections::HashMap;
 

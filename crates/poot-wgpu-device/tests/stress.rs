@@ -10,12 +10,12 @@ use std::sync::Arc;
 use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{Device, Executor, NoSync, StepInputs};
 use poot_tensor::{HostTensor, HostView};
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::test_support::const_weights::ConstWeights;
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::{ForwardSlotMap, Graph, Slot, SlotKey, Storage, ValueId, ValueMeta};
 use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
 use poot_quant::StoredBytes;

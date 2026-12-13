@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use poot_executor::{DeviceTime, Executor, MeasuredDeviceTime, NoSync, StepInputs};
-use poot_graph_ir::op::RedOp;
+use poot_graph_ir::RedOp;
 use poot_graph_ir::{Builder, Graph, Slot, TensorType};
 use poot_graph_plan::Target;
 use poot_target::dram_channels::{CHANNELS, GRANULE_BYTES, alias_factor};

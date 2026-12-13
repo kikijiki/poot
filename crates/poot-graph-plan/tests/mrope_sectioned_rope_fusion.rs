@@ -11,8 +11,8 @@
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::rope_sectioned;
-use poot_graph_ir::types::TensorType;
 use poot_graph_plan::{cse, rope_fusion};
 use poot_tensor::DType;
 use poot_tensor::HostTensor;
@@ -63,7 +63,7 @@ fn rope_fusion_matches_and_is_result_preserving_on_sectioned_rope() {
     let has_rope_op = g2
         .eqns()
         .iter()
-        .any(|e| matches!(e.op, poot_graph_ir::op::OpKind::Rope { .. }));
+        .any(|e| matches!(e.op, poot_graph_ir::OpKind::Rope { .. }));
     assert!(
         has_rope_op,
         "rope_fusion DOES match the sectioned composition's rotate-half chain (contrary to spec 267's \

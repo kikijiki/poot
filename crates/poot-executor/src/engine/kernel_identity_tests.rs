@@ -260,20 +260,28 @@ fn a_native_copy_device_is_never_offered_a_copy_kernel() {
 /// first body's index instead of compiling its own, and the row goes red.
 #[test]
 fn colliding_display_keys_with_different_bodies_never_alias_in_either_order() {
-    let body_a = poot_kernelgen::reduce_last_dt(
-        "shared_key",
-        poot_kernel_ir::Ty::F32,
-        poot_kernel_ir::BinOp::Add,
-        4,
-        0.0,
-    );
-    let body_b = poot_kernelgen::reduce_last_dt(
-        "shared_key",
-        poot_kernel_ir::Ty::F32,
-        poot_kernel_ir::BinOp::Add,
-        8,
-        0.0,
-    );
+    let reduce_body = |cols| {
+        let limits = poot_kernelgen::BodyLimits {
+            max_instructions: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+            max_locals: std::num::NonZeroUsize::new(1 << 12).unwrap(),
+        };
+        poot_kernelgen::generate(
+            &poot_kernelgen::KernelRequest::Row(poot_kernelgen::RowSpec::ReduceLast {
+                dt: poot_kernel_ir::Ty::F32,
+                op: poot_kernel_ir::BinOp::Add,
+                cols,
+                init_bits: 0.0f32.to_bits(),
+                numel: 1,
+                workgroup: poot_kernelgen::Workgroup::Narrow,
+            }),
+            &poot_target::DeviceCaps::ptx_default(),
+            &limits,
+        )
+        .unwrap()
+        .body
+    };
+    let body_a = reduce_body(4);
+    let body_b = reduce_body(8);
     assert_ne!(
         format!("{body_a:?}"),
         format!("{body_b:?}"),
@@ -358,13 +366,24 @@ fn a_shared_table_bound_to_another_backend_is_refused() {
 /// engine loads the oversize artifact and this row goes red.
 #[test]
 fn a_shared_hit_is_checked_against_the_callers_artifact_limit() {
-    let body = poot_kernelgen::reduce_last_dt(
-        "limit",
-        poot_kernel_ir::Ty::F32,
-        poot_kernel_ir::BinOp::Add,
-        4,
-        0.0,
-    );
+    let limits = poot_kernelgen::BodyLimits {
+        max_instructions: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+        max_locals: std::num::NonZeroUsize::new(1 << 12).unwrap(),
+    };
+    let body = poot_kernelgen::generate(
+        &poot_kernelgen::KernelRequest::Row(poot_kernelgen::RowSpec::ReduceLast {
+            dt: poot_kernel_ir::Ty::F32,
+            op: poot_kernel_ir::BinOp::Add,
+            cols: 4,
+            init_bits: 0.0f32.to_bits(),
+            numel: 1,
+            workgroup: poot_kernelgen::Workgroup::Narrow,
+        }),
+        &poot_target::DeviceCaps::ptx_default(),
+        &limits,
+    )
+    .unwrap()
+    .body;
     let table = SharedKernels::new(TargetId::Gpu(Backend::SpirvVulkan));
     let mut first = Engine::new(NoopDevice)
         .with_shared_kernels(table.clone())

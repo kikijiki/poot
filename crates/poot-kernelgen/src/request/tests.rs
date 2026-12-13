@@ -69,7 +69,7 @@ fn display_labels_name_the_family_form_and_dense_gemv_shape() {
         ),
         (
             KernelRequest::Contraction(ContractionSpec::Packed(PackedContraction {
-                format: poot_quant::format::WeightFormat::Q5_K,
+                format: poot_quant::WeightFormat::Q5_K,
                 rows: PackedRows::Blocks,
                 schedule: Schedule::Gemv {
                     width: 128,
@@ -682,7 +682,7 @@ fn a_body_budget_takes_exactly_its_limits_and_refuses_the_next_reservation() {
         })
     );
     assert_eq!(
-        budget.reserved(),
+        budget.reserved,
         BodySize {
             instructions: 8,
             locals: 4

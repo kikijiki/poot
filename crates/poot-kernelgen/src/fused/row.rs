@@ -232,11 +232,11 @@ pub(super) fn local_for_leaf(j: usize) -> Local {
 /// The launch of a parallel row body: the lanes of one row's workgroup, and the workgroups across the 2-D grid the
 /// rows are laid over.
 #[derive(Clone, Copy, Debug)]
-pub struct RowGrid {
+pub(crate) struct RowGrid {
     /// The lanes of one workgroup, `w`.
-    pub width: usize,
+    pub(crate) width: usize,
     /// The workgroups across the grid.
-    pub x_groups: usize,
+    pub(crate) x_groups: usize,
 }
 
 /// The parallel twin of [`fused_row`]: one workgroup of `w` lanes per output row. Each `Reduce` step is an LDS
@@ -257,7 +257,7 @@ pub struct RowGrid {
 /// the written values' shapes: a row value is written at its element of `row_shape`, a per-row scalar at its
 /// row (POOT-1456). Params are the leaves, then one per [`RowKernel::writes`] value. A `Narrow` step rounds as
 /// `conversions` says (the device's, POOT-1458).
-pub fn fused_row_parallel_views(
+pub(crate) fn fused_row_parallel_views(
     name: &str,
     row_shape: &[usize],
     leaf_shapes: &[&[usize]],

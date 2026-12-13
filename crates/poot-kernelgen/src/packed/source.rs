@@ -2,7 +2,7 @@
 //! offset of the expert slab the read starts in; and the alignment a descriptor proves for the bits a piece reads.
 
 use poot_kernel_ir::{BUFFER_PARAM_ALIGN, BinOp, Local, Ty};
-use poot_quant::format::{BlockLayout, Piece};
+use poot_quant::{BlockLayout, Piece};
 
 use crate::emit::{Emit, bin, copy, emit_read_bits, emit_read_narrow, emit_read_run};
 

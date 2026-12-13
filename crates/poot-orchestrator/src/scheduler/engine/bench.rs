@@ -10,8 +10,8 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 
 use crate::classify::{
-    HostFault, IDENTICAL_FAILURES_LIMIT, LocalFault, SetupFault, failure_key, host_fault_in,
-    record_failed_cell, transient_download_failure,
+    HostFault, IDENTICAL_FAILURES_LIMIT, failure_key, host_fault_in, record_failed_cell,
+    transient_download_failure,
 };
 use crate::clock::Timestamp;
 use crate::db::attempts::{AttemptEnd, FailureCause, NewAttempt};
@@ -22,7 +22,7 @@ use crate::db::pool::NewOperation;
 use crate::db::{JobState, Lease, LeaseState, OperationKind, OperationState, PoolJob, PoolPod};
 use crate::gather::{self, POD_RESULTS, Promotion};
 use crate::hardware::Hardware;
-use crate::logging::log;
+use crate::logging::{format_error_chain, log};
 use crate::runpod::{SpendGuard, SpendPolicy};
 use crate::shell::{
     Detached, PREPARE_STALE_EXIT, PodError, PodOp, PodReply, PodShell, SessionState, SweepSpec,
@@ -836,7 +836,9 @@ impl Scheduler<'_> {
         harness: &Path,
         dir: &str,
     ) -> Result<Option<Failure>> {
-        let check = |set: &Path| -> Result<Vec<String>> { (self.cfg.identity_check)(harness, set) };
+        let check = |set: &Path| -> crate::gather::GatherResult<Vec<String>> {
+            (self.cfg.identity_check)(harness, set)
+        };
         match gather::promote_fetched_set(&ctx.results, staging, rejected, dir, &check) {
             Ok(Promotion::Committed { name, failed }) => {
                 let home = if failed {
@@ -872,22 +874,16 @@ impl Scheduler<'_> {
                 "set {dir} was rejected by the identity check: {}",
                 errors.join("; ")
             )))),
-            Err(error) => {
-                if let Some(fault) = error.downcast_ref::<HostFault>() {
-                    Ok(Some(Failure::Pod(
-                        FailureCause::HostFault,
-                        fault.to_string(),
-                    )))
-                } else if let Some(fault) = error.downcast_ref::<SetupFault>() {
-                    Ok(Some(Failure::Setup(fault.to_string())))
-                } else if error.downcast_ref::<LocalFault>().is_some() {
-                    Ok(Some(Failure::Local(format!("{error:#}"))))
-                } else {
-                    Ok(Some(Failure::Local(format!(
-                        "committing set {dir} failed: {error:#}"
-                    ))))
-                }
-            }
+            Err(gather::GatherError::Host(fault)) => Ok(Some(Failure::Pod(
+                FailureCause::HostFault,
+                fault.to_string(),
+            ))),
+            Err(gather::GatherError::Setup(fault)) => Ok(Some(Failure::Setup(fault.to_string()))),
+            Err(gather::GatherError::Local(fault)) => Ok(Some(Failure::Local(fault.to_string()))),
+            Err(error) => Ok(Some(Failure::Local(format!(
+                "committing set {dir} failed: {}",
+                format_error_chain(&error),
+            )))),
         }
     }
 
@@ -904,7 +900,7 @@ impl Scheduler<'_> {
             }
         };
         if let Err(e) = gather::partial::mirror_partials(read, &ctx.results, &ctx.dirs) {
-            log(format!("  live results paused: {e:#}"));
+            log(format!("  live results paused: {}", format_error_chain(&e)));
         }
     }
 
@@ -1017,7 +1013,12 @@ impl Scheduler<'_> {
             target,
             ctx.pod.max_age_at,
         ) {
-            Err(err) => return Some(format!("the extension could not be admitted: {err:#}")),
+            Err(err) => {
+                return Some(format!(
+                    "the extension could not be admitted: {}",
+                    format_error_chain(&err),
+                ));
+            }
             Ok(Err(refusal)) => {
                 return Some(format!(
                     "the plan refuses to hold the pod to the end of the LocalFault hold: {refusal}"
@@ -1045,7 +1046,10 @@ impl Scheduler<'_> {
         {
             Ok(true) => None,
             Ok(false) => Some("the lease deadline could not be extended for the hold".to_string()),
-            Err(err) => Some(format!("extending the lease deadline failed: {err:#}")),
+            Err(err) => Some(format!(
+                "extending the lease deadline failed: {}",
+                format_error_chain(&err),
+            )),
         }
     }
 
@@ -1208,12 +1212,12 @@ impl Scheduler<'_> {
             &format!("SetupFault repeated after redoing the setup: {detail}"),
             ctx.now_s,
         )?;
-        self.db.set_job_retry_wait(
+        Ok(self.db.set_job_retry_wait(
             &ctx.job.id,
             ctx.now_s + SETUP_BACKOFF_SECS,
             &format!("SetupFault: {detail}"),
             ctx.now_s,
-        )
+        )?)
     }
 
     /// A repeat failed: decide whether it is flaky, a bad host or deterministic (design 6.3) and what it costs.
@@ -1288,12 +1292,12 @@ impl Scheduler<'_> {
                 &format!("BenchFlaky: {detail}; verifying on another host"),
                 ctx.now_s,
             )?;
-            return self.db.set_job_retry_wait(
+            return Ok(self.db.set_job_retry_wait(
                 &ctx.job.id,
                 ctx.now_s + FLAKY_BACKOFF_SECS,
                 "BenchFlaky: verifying on another host",
                 ctx.now_s,
-            );
+            )?);
         }
         self.note(
             ctx,

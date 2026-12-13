@@ -51,7 +51,7 @@ fn precision_of(shape: TiledShape) -> OperandPrecision {
 /// a stacked weight). A 16-bit dense weight is staged from bf16 words, a 32-bit one from f32; a 16-bit activation is
 /// stored in the shape's fragment dtype (f16 when it has none). The metadata's values are runtime arguments, not part
 /// of what the compiler allocates.
-pub fn probe_body(
+pub(crate) fn probe_body(
     shape: TiledShape,
     tiling: RegisterTiling,
     conversions: RoundingConversions,

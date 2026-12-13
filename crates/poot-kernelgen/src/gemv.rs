@@ -28,7 +28,13 @@ use poot_kernel_ir::{
 /// guard drops the over-dispatched tail of the last Y row), though `rows*D` never nears the cap in practice.
 /// f32 only (the wgpu decode dtype); the reduction order differs from the naive serial sum by fp rounding,
 /// within the executor-equivalence tolerance.
-pub fn attn_scores_v_gemv_lds(name: &str, cap: usize, d: usize, w: usize, x_groups: usize) -> Body {
+pub(crate) fn attn_scores_v_gemv_lds(
+    name: &str,
+    cap: usize,
+    d: usize,
+    w: usize,
+    x_groups: usize,
+) -> Body {
     // params: _0 ret, _1 probs [rows, cap], _2 v [rows, cap, d], out [rows, d] (LAST).
     let mut al = Alloc::new(vec![
         ld(Ty::Unit, false),

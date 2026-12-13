@@ -27,8 +27,8 @@ use poot_test_util::device_caps::default_caps_for;
 use std::collections::HashMap;
 
 use super::*;
-use poot_graph_ir::op::ElementwiseBinOp;
-use poot_graph_ir::op::ElementwiseUnOp;
+use poot_graph_ir::ElementwiseBinOp;
+use poot_graph_ir::ElementwiseUnOp;
 use poot_kernelgen as kg;
 
 /// The one dispatch of a plan that launches one kernel and binds no metadata buffer.
@@ -522,7 +522,7 @@ fn a_select_with_a_literal_branch_plans_the_literal_inline() {
     let selected = b.select(x, x, y).unwrap();
     let g = b.finish(selected).unwrap();
     let mut edit = g.edit();
-    edit.eqns_mut()[0].inputs[0] = poot_graph_ir::Atom::Lit(poot_graph_ir::Scalar::I32(1));
+    edit.eqn_mut(0).inputs[0] = poot_graph_ir::Atom::Lit(poot_graph_ir::Scalar::I32(1));
     let g = edit.commit().unwrap();
     let refusal = planned_with_choice(&g, &g.eqns()[0], Backend::SpirvVulkan)
         .expect_err("a literal condition has no kernel");
@@ -906,7 +906,7 @@ fn planner_rejects_literal_first_binary_locally_without_panicking() {
         .binary_scalar(ElementwiseBinOp::Sub, x, Scalar::F32(1.0))
         .unwrap();
     let g = derive(&b.finish(output).unwrap(), |draft| {
-        draft.eqns_mut()[0].inputs.swap(0, 1);
+        draft.eqn_mut(0).inputs.swap(0, 1);
     })
     .unwrap();
     let refusal = refusal_of(
@@ -953,7 +953,7 @@ fn planner_refuses_an_unfolded_iota_with_a_typed_refusal() {
 /// instead (`unwrap_or(out_shape)`); the plan succeeds and the row goes red.
 #[test]
 fn planner_refuses_a_row_region_without_a_reduction() {
-    use poot_graph_ir::op::{FusedOp, FusedOperand, LocalId, RowRegion, RowStep};
+    use poot_graph_ir::{FusedOp, FusedOperand, LocalId, RowRegion, RowStep};
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![4, 8])).unwrap();
     let output = b.unary(ElementwiseUnOp::Exp, x).unwrap();
@@ -995,8 +995,8 @@ fn exact_i32_planner_rejects_static_numel_overflow() {
         .unwrap();
     let g = derive(&b.finish(output).unwrap(), |draft| {
         // The operand and the result agree, so the graph is well formed; only the element count overflows.
-        draft.values_mut()[x.id()].aval.shape = vec![usize::MAX, 2];
-        draft.values_mut()[output.id()].aval.shape = vec![usize::MAX, 2];
+        draft.value_meta_mut(x.id()).aval.shape = vec![usize::MAX, 2];
+        draft.value_meta_mut(output.id()).aval.shape = vec![usize::MAX, 2];
     })
     .unwrap();
     // card 525: plan_eqn now derives out_shape/out_numel from this same mutated aval itself (it can no
@@ -1117,7 +1117,7 @@ fn a_biased_matmul_with_mismatched_operand_dtypes_is_not_fused_into_an_epilogue(
 /// `MatMul` over a `Transpose`): the weight keeps its device transpose and this row goes red.
 #[test]
 fn a_biased_checkpoint_orientation_projection_is_one_contraction_with_bias_and_no_transpose() {
-    use poot_graph_ir::op::ContractionHead;
+    use poot_graph_ir::ContractionHead;
 
     for backend in [
         Backend::SpirvVulkan,
@@ -1139,7 +1139,7 @@ fn a_biased_checkpoint_orientation_projection_is_one_contraction_with_bias_and_n
                 .matmul(x, bld.transpose(w, vec![1, 0]).unwrap())
                 .unwrap();
             let out = bld
-                .binary(poot_graph_ir::op::ElementwiseBinOp::Add, projection, bias)
+                .binary(poot_graph_ir::ElementwiseBinOp::Add, projection, bias)
                 .unwrap();
             let g = bld.finish(out).unwrap();
             let program = compile(
@@ -3747,11 +3747,8 @@ fn indexed_lane_edge(backend: Backend, caps: &DeviceCaps, packed: bool) -> usize
     let out = if packed {
         let table = poot_graph_ir::test_support::packed_graphs::PackedExpertStack {
             stack: poot_graph_ir::test_support::packed_graphs::TEST_STACK,
-            descriptor: poot_quant::PackedWeight::try_new(
-                poot_quant::format::WeightFormat::Q8_0,
-                [n, k],
-            )
-            .unwrap(),
+            descriptor: poot_quant::PackedWeight::try_new(poot_quant::WeightFormat::Q8_0, [n, k])
+                .unwrap(),
             experts,
         };
         poot_graph_ir::test_support::packed_graphs::packed_indexed_linear(&b, x, ids, &table)
@@ -5472,7 +5469,7 @@ fn the_split_kv_plan_records_the_exact_resources_of_both_launches() {
 #[test]
 fn is_elementwise_2d_folds_binary_and_unary_for_a_non_f32_dtype() {
     use poot_graph_ir::Eqn;
-    use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp};
+    use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp};
     let bld = Builder::for_tests();
     let over_ceiling = 65_535 * 256 + 256; // one workgroup past the ceiling
     let x = bld
@@ -5786,14 +5783,12 @@ fn card380_bf16_const_stays_narrow_only_for_a_contraction_weight() {
     // A widening `Cast` is a packed reader (Card 1011); a second consumer that is not one disqualifies the
     // const: that consumer would read f32 lanes.
     let shared = derive(&folded, |draft| {
-        let widened = draft
-            .values_mut()
-            .push(poot_graph_ir::graph::ValueMeta::new(
-                TensorType::new(vec![16, 32], GDt::F32),
-                Storage::Device,
-                None,
-            ));
-        draft.eqns_mut().push(poot_graph_ir::Eqn {
+        let widened = draft.push_value(poot_graph_ir::ValueMeta::new(
+            TensorType::new(vec![16, 32], GDt::F32),
+            Storage::Device,
+            None,
+        ));
+        draft.push_eqn(poot_graph_ir::Eqn {
             op: OpKind::Cast { to: GDt::F32 },
             inputs: vec![poot_graph_ir::Atom::Value(weight)],
             out: widened,
@@ -5807,14 +5802,12 @@ fn card380_bf16_const_stays_narrow_only_for_a_contraction_weight() {
         weight
     ));
     let shared = derive(&shared, |draft| {
-        let negated = draft
-            .values_mut()
-            .push(poot_graph_ir::graph::ValueMeta::new(
-                TensorType::new(vec![16, 32], GDt::BF16),
-                Storage::Device,
-                None,
-            ));
-        draft.eqns_mut().push(poot_graph_ir::Eqn {
+        let negated = draft.push_value(poot_graph_ir::ValueMeta::new(
+            TensorType::new(vec![16, 32], GDt::BF16),
+            Storage::Device,
+            None,
+        ));
+        draft.push_eqn(poot_graph_ir::Eqn {
             op: OpKind::Unary(poot_graph_ir::ElementwiseUnOp::Neg),
             inputs: vec![poot_graph_ir::Atom::Value(weight)],
             out: negated,
@@ -5832,15 +5825,11 @@ fn card380_bf16_const_stays_narrow_only_for_a_contraction_weight() {
     // interpret.
     let mut orphan = None;
     let orphaned = derive(&folded, |draft| {
-        let id = draft
-            .values_mut()
-            .push(poot_graph_ir::graph::ValueMeta::new(
-                TensorType::new(vec![4, 4], GDt::BF16),
-                Storage::Const,
-                Some("orphan".into()),
-            ));
-        draft.inputs_mut().push(id);
-        draft.consts_mut().push(id);
+        let id = draft.push_const_input(poot_graph_ir::ValueMeta::new(
+            TensorType::new(vec![4, 4], GDt::BF16),
+            Storage::Const,
+            Some("orphan".into()),
+        ));
         orphan = Some(id);
     })
     .unwrap();
@@ -6164,8 +6153,7 @@ fn a_gemv_reads_activation_vectors_only_where_every_run_is_a_whole_aligned_group
             )
             .unwrap();
         let weight =
-            poot_quant::PackedWeight::try_new(poot_quant::format::WeightFormat::Q4_K, [64, 256])
-                .unwrap();
+            poot_quant::PackedWeight::try_new(poot_quant::WeightFormat::Q4_K, [64, 256]).unwrap();
         let out = poot_graph_ir::test_support::packed_graphs::packed_linear(
             &builder, x, "layer", weight, None, None,
         )
@@ -6216,8 +6204,7 @@ fn the_planner_narrows_index_math_only_where_its_proof_holds_on_a_target_that_lo
             )
             .unwrap();
         let weight =
-            poot_quant::PackedWeight::try_new(poot_quant::format::WeightFormat::Q4_K, [n, k])
-                .unwrap();
+            poot_quant::PackedWeight::try_new(poot_quant::WeightFormat::Q4_K, [n, k]).unwrap();
         let out = poot_graph_ir::test_support::packed_graphs::packed_linear(
             &builder, x, "layer", weight, None, None,
         )
@@ -6728,7 +6715,7 @@ fn finalize_eqn(
         output: crate::planner::OutputBuffer::Fresh,
     };
     let (views, const_lanes) = (
-        Views::default(),
+        crate::predicates::Views::default(),
         crate::passes::dtype_widen::ConstLanes::default(),
     );
     let ctx = crate::planner::PlanCtx::new(g, eqn, &views, &const_lanes, policy);
@@ -6920,7 +6907,7 @@ mod family_dtype_admission {
         let x = b
             .constant("x", TensorType::new(vec![4, 8], GDt::F16))
             .unwrap();
-        let reduced = b.all_reduce(x, poot_graph_ir::op::RedOp::Sum, 0).unwrap();
+        let reduced = b.all_reduce(x, poot_graph_ir::RedOp::Sum, 0).unwrap();
         let g = b.finish(reduced).unwrap();
         assert_eq!(
             missing(
@@ -7047,7 +7034,7 @@ mod family_dtype_admission {
         let mut plan = b.append_plan(0).unwrap();
         let out = plan
             .equation(
-                OpKind::Attention(poot_graph_ir::op::AttentionAttrs::new(1, 0.25, None)),
+                OpKind::Attention(poot_graph_ir::AttentionAttrs::new(1, 0.25, None)),
                 [q, k, v, mask]
                     .map(|operand| poot_graph_ir::Atom::Value(operand.id()))
                     .to_vec(),

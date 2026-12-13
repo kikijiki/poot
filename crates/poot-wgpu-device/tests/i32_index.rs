@@ -13,7 +13,7 @@
 
 use poot_executor::{Device, Engine};
 use poot_runtime_common::DeviceBackend;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 #[test]
 fn gather_with_i32_indices_matches_the_oracle_bit_for_bit_on_wgpu() {

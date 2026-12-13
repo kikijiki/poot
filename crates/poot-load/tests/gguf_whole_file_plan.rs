@@ -14,10 +14,9 @@
 
 use std::path::{Path, PathBuf};
 
-use poot_load::CheckpointLoadError;
 use poot_load::gguf::{GgufIndex, gguf_plan, shard_paths, weight_format_of};
-use poot_load::plan::build_store;
-use poot_quant::format::WeightFormat;
+use poot_load::{CheckpointLoadError, build_store};
+use poot_quant::WeightFormat;
 use poot_quant::weights::WeightEntry;
 use poot_quant::{SourceRole, StoredBytes};
 use poot_tensor::DType;

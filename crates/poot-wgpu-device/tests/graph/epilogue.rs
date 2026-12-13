@@ -5,9 +5,9 @@
 use super::*;
 
 use poot_executor::StepInputs;
+use poot_graph_ir::Scalar;
 use poot_graph_ir::analysis::{Tier2Class, dispatch_count};
-use poot_graph_ir::op::{ContractionHead, ElementwiseBinOp, ElementwiseUnOp};
-use poot_graph_ir::types::Scalar;
+use poot_graph_ir::{ContractionHead, ElementwiseBinOp, ElementwiseUnOp};
 use poot_graph_plan::{CompileOptions, compile};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};

@@ -7,8 +7,8 @@
 //! steps are deterministic IEEE arithmetic run in the identical order, so a sequential CPU loop lands on
 //! the same bits as the device's 64-lane LDS-reduced count/mass.
 
-use poot_graph_ir::op::SampleRule;
-use poot_graph_ir::op::{MASKED_LOGIT, hash32};
+use poot_graph_ir::SampleRule;
+use poot_graph_ir::{MASKED_LOGIT, hash32};
 
 use poot_tensor::HostTensor;
 

@@ -5,7 +5,7 @@ use poot_performance_bank::calibrate;
 
 fn main() -> std::process::ExitCode {
     let device = || {
-        poot_wgpu_device::device::WgpuDevice::new_with_device_timing(
+        poot_wgpu_device::WgpuDevice::new_with_device_timing(
             std::num::NonZeroUsize::new(64).expect("nonzero"),
         )
         .map_err(|e| e.to_string())

@@ -7,17 +7,23 @@ pub mod lora;
 pub mod packed_safetensors;
 
 // New split modules
-pub mod config;
-pub mod dtype;
-pub mod error;
-pub mod plan;
+mod config;
+mod dtype;
+mod error;
+mod plan;
 pub mod safetensors;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
-// Re-export main types from each module for convenience
-pub use config::{QuantConfig, QuantKind, QuantScheme};
-pub use error::{CheckpointLoadError, GgufSplitError};
+pub use config::quant_scheme;
+pub(crate) use config::{QuantKind, QuantScheme};
+pub use error::CheckpointLoadError;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use {
+    error::{ContainerFault, DuplicateScope, GgufFault, GgufSplitError},
+    plan::build_store,
+};
 
 // Re-export helper functions from dtype for internal use
 pub(crate) use dtype::{checked_header_end, parse_dtype, tensor_fault};

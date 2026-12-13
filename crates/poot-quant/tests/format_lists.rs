@@ -65,7 +65,7 @@ fn occurrences(source: &str) -> Vec<Occurrence> {
 
 /// Whether only whitespace and one `,` separate two occurrences.
 fn adjacent(source: &str, left: &Occurrence, right: &Occurrence) -> bool {
-    // The path that leads to the second variant (`poot_quant::format::`) is not code between them.
+    // The path that leads to the second variant (`poot_quant::`) is not code between them.
     let between = source[left.end..right.start].trim_end_matches(|character: char| {
         character.is_alphanumeric() || character == '_' || character == ':'
     });

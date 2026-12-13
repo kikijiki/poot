@@ -3,13 +3,11 @@
 
 use std::num::NonZeroUsize;
 
-use poot_quant::decode::scalar::ScalarError;
-use poot_quant::format::{
-    GroupMap, OperandRole, OperandStorage, PlanarRole, ScaleEncoding, WeightFormat,
-};
 use poot_quant::test_support::formats::{GGUF_FORMATS, packed_block_formats, packed_formats};
 use poot_quant::{
-    LogicalAxis, PackedPayload, PackedWeight, PackedWeightError, SourceRole, StoredBytes,
+    GroupMap, LogicalAxis, OperandRole, OperandStorage, PackedPayload, PackedWeight,
+    PackedWeightError, PlanarRole, ScalarError, ScaleEncoding, SourceRole, StoredBytes,
+    WeightFormat,
 };
 
 fn owner(bytes: &[u8]) -> StoredBytes {
@@ -85,8 +83,8 @@ fn packed_weight_try_new_rejects_a_dense_format() {
 fn packed_weight_try_new_accepts_every_named_scheme() {
     for format in packed_formats() {
         let block_values = match format.descriptor().storage {
-            poot_quant::format::OperandStorage::Blocks(layout) => layout.values,
-            poot_quant::format::OperandStorage::Planar(_) => 1,
+            poot_quant::OperandStorage::Blocks(layout) => layout.values,
+            poot_quant::OperandStorage::Planar(_) => 1,
         };
         let shape = [8, block_values.max(256)];
         assert!(

@@ -4,7 +4,7 @@
 //! on poot-eval, so an integration test here can drive both.
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::OpKind;
+use poot_graph_ir::OpKind;
 use poot_graph_ir::{Graph, Slot, Storage, ValueId};
 use poot_graph_plan::{cse, fuse};
 use poot_models::model::{LogitRows, StepSpec};

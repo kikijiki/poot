@@ -16,10 +16,10 @@
 
 use poot_executor::Device as _;
 use poot_executor_parity::ConstFixture;
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_tensor::HostTensor;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 fn const_row(name: &'static str, shape: Vec<usize>, values: &[f32]) -> ConstFixture {
     ConstFixture {

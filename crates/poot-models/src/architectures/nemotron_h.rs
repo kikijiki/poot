@@ -36,7 +36,7 @@ use crate::registry::{ConfigSource, FamilyEntry, ModelParts, RawConfig};
 use poot_text::{ChatFormat, HermesToolCodec};
 
 /// Nemotron-H's [`FamilyKey`].
-pub const FAMILY: FamilyKey = FamilyKey::new("nemotron_h");
+pub(crate) const FAMILY: FamilyKey = FamilyKey::new("nemotron_h");
 
 pub(crate) const ENTRY: FamilyEntry = FamilyEntry {
     family: FAMILY,
@@ -46,7 +46,7 @@ pub(crate) const ENTRY: FamilyEntry = FamilyEntry {
 
 /// One layer's mixer, decoded from a `hybrid_override_pattern` character.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LayerKind {
+pub(crate) enum LayerKind {
     /// `'M'`: a Mamba2 SSM.
     Mamba,
     /// `'*'`: grouped-query softmax attention with no positional embedding.
@@ -80,7 +80,7 @@ fn parse_pattern(
 
 /// Nemotron-H's typed config: every value checked once, here, so tracing cannot fail on it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct NemotronHConfig {
+pub(crate) struct NemotronHConfig {
     vocab: usize,
     width: usize,
     mlp_inter: usize,
@@ -99,7 +99,7 @@ impl NemotronHConfig {
     /// Reads the typed config from an HF `config.json`, expanding `hybrid_override_pattern` into one
     /// layer kind per layer; an unknown pattern character or a length that is not the layer count is a
     /// typed [`ModelError::Config`].
-    pub fn from_raw(raw: &RawConfig<'_>) -> Result<Self, ModelError> {
+    pub(crate) fn from_raw(raw: &RawConfig<'_>) -> Result<Self, ModelError> {
         let fields = Fields::new(raw, FAMILY);
         let count = |key: &'static str| fields.count(ConfigField::hf(key), None);
         let width = count("hidden_size")?;
@@ -250,7 +250,7 @@ struct Layer {
 /// The built Nemotron-H model: config, name-resolved weights, the stack-level tensors and one
 /// Mamba2 / attention / MLP layer each. Owns its weights; holds no per-request state.
 #[derive(Debug)]
-pub struct NemotronH {
+pub(crate) struct NemotronH {
     params: NemotronHConfig,
     weights: WeightMap,
     stack: StackWeights,

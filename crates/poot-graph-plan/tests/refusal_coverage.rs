@@ -11,12 +11,12 @@
 use std::collections::HashMap;
 
 use poot_graph_ir::ElementwiseUnOp;
-use poot_graph_ir::op::{FusedOp, FusedOperand, FusedRegion, FusedStep, LocalId};
 use poot_graph_ir::test_support::composites;
 use poot_graph_ir::test_support::graph_fixtures::derive;
 use poot_graph_ir::{
     Atom, BlockTopKAttrs, Builder, ElementwiseBinOp, Eqn, Graph, OpKind, Scalar, TensorType,
 };
+use poot_graph_ir::{FusedOp, FusedOperand, FusedRegion, FusedStep, LocalId};
 use poot_graph_plan::test_support::roomy_body_limits;
 use poot_graph_plan::{Capability, FusedStepGap, PlanError, Target, plan_eqn_choice};
 use poot_tensor::DType;
@@ -65,7 +65,7 @@ fn refusal(g: &Graph) -> Capability {
 #[test]
 fn a_standalone_packed_dequant_is_an_imported_kernel_planning_refusal() {
     let descriptor =
-        poot_quant::PackedWeight::try_new(poot_quant::format::WeightFormat::Q8_0, [4, 64]).unwrap();
+        poot_quant::PackedWeight::try_new(poot_quant::WeightFormat::Q8_0, [4, 64]).unwrap();
     let b = Builder::for_tests();
     let sources: Vec<_> = poot_graph_ir::packed_source_constants("table", descriptor)
         .into_iter()
@@ -132,7 +132,7 @@ fn a_negative_literal_update_index_is_an_index_operand_refusal() {
         "the control update at index 1 plans"
     );
     let forged = derive(&g, |draft| {
-        draft.eqns_mut()[0].inputs[2] = Atom::Lit(Scalar::I32(-1));
+        draft.eqn_mut(0).inputs[2] = Atom::Lit(Scalar::I32(-1));
     })
     .expect("the graph check does not read an index literal's value");
     assert_eq!(refusal(&forged), Capability::IndexOperand);
@@ -331,7 +331,7 @@ fn a_float_region_step_the_kernel_cannot_compute_is_a_fused_step_refusal() {
         let sum = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
         let add = b.finish(sum).unwrap();
         derive(&add, |draft| {
-            draft.eqns_mut()[0].op = OpKind::Fused(FusedRegion {
+            draft.eqn_mut(0).op = OpKind::Fused(FusedRegion {
                 n_inputs: 2,
                 steps: vec![
                     FusedStep {

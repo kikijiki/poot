@@ -6,8 +6,8 @@ use super::{
     Capability, ContractionHead, ContractionSpec, DType, Eqn, KernelRequest, OpKind, PlanError,
     Planned, TopKSpec, ValueId, kg, matmul, value_ids,
 };
-use crate::Views;
 use crate::planner::{GraphTables, PlanCtx, StorageDtypes, finalize};
+use crate::predicates::Views;
 use crate::predicates::{
     IndexedRows, LayoutDemand, gemv_wins, indexed_gemv_in, indexed_matmul_lowers, view_source,
 };
@@ -127,7 +127,7 @@ pub(super) fn plan(
 
 /// How the stacked weight `w` sits in its buffer: row-major `[E, K, N]` when it is no view, and the checkpoint's
 /// `[E, N, K]` when it is the view a `Transpose { perm: [0, 2, 1] }` of such a stack became
-/// ([`crate::compute_views`]), which the contraction reads in place. [`LayoutDemand::IndexedWeight`] admits no
+/// ([`crate::predicates::compute_views`]), which the contraction reads in place. [`LayoutDemand::IndexedWeight`] admits no
 /// other view, so none reaches here ([`crate::predicates::check_operand_layouts`] proves it on every compile).
 fn weight_layout(value: ValueId, views: &Views) -> kg::WeightLayout {
     if views.contains_key(&value) {

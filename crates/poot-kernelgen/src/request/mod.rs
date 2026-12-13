@@ -55,7 +55,7 @@ use crate::reduce::reduce_last_dt;
 use crate::scan::{ScanSpec, scan_body};
 use crate::stable_rank::{StableRankSpec, stable_rank_body};
 use poot_graph_ir::{FragmentDtype, OperandPrecision};
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 
 mod aie_tiling;
 mod contract;

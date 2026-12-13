@@ -186,7 +186,7 @@ fn side_output_definition(g: &Graph, eqn: &Eqn) -> Option<Eqn> {
         return None;
     };
     // The region computing only that local: its chain, with that local its one output.
-    let definition = poot_graph_ir::op::RowRegion {
+    let definition = poot_graph_ir::RowRegion {
         output: *region.side_outputs.get(index)?,
         side_outputs: Vec::new(),
         ..region.clone()
@@ -1348,14 +1348,14 @@ fn evaluate_dense(
             let logits = get(&eqn.inputs[0])?;
             let mut rest = eqn.inputs[1..].iter().map(get);
             let (noise, params, top_k) = match rule {
-                poot_graph_ir::op::SampleRule::Greedy => (None, None, None),
-                poot_graph_ir::op::SampleRule::Gumbel => (
+                poot_graph_ir::SampleRule::Greedy => (None, None, None),
+                poot_graph_ir::SampleRule::Gumbel => (
                     Some(rest.next().unwrap()?),
                     Some(rest.next().unwrap()?),
                     None,
                 ),
-                poot_graph_ir::op::SampleRule::GumbelTopK
-                | poot_graph_ir::op::SampleRule::GumbelTopKTopP => (
+                poot_graph_ir::SampleRule::GumbelTopK
+                | poot_graph_ir::SampleRule::GumbelTopKTopP => (
                     Some(rest.next().unwrap()?),
                     Some(rest.next().unwrap()?),
                     Some(rest.next().unwrap()?),

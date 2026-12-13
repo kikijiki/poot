@@ -10,8 +10,8 @@
 //! device rows measure them (`poot-npu`'s `device.rs`), with no device behind them.
 
 use poot_blocks::sampling::{SampleSpec, sample_head};
-use poot_graph_ir::builder::Resumed;
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::Resumed;
+use poot_graph_ir::SampleRule;
 use poot_graph_ir::{Atom, Graph, OpKind};
 use poot_graph_plan::test_support::{EveryRefusal, every_refusal};
 use poot_graph_plan::{
@@ -21,7 +21,7 @@ use poot_graph_plan::{
 use poot_kernelgen::KernelGenError;
 use poot_models::model::{KvDtype, StepShape, StepSpec};
 use poot_models::test_support::dense::{Dense, Family};
-use poot_target::aie::RegionLimits;
+use poot_target::RegionLimits;
 use poot_target::{AieCaps, AieTargetId, Queried, StepWidths};
 use poot_tensor::DType;
 use std::collections::BTreeMap;

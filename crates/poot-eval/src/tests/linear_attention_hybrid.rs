@@ -2,14 +2,14 @@
 
 use crate::{EvalOptions, Value, eval};
 use poot_blocks::conv::causal_conv1d_decode;
-use poot_graph_ir::builder::{Builder, Traced};
-use poot_graph_ir::graph::{Atom, StateRole};
-use poot_graph_ir::op::{ElementwiseBinOp, OpKind};
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::{
     attention, attention_prefill, linear, linear_attention_prefill, repeat_kv, rmsnorm,
 };
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::{Atom, StateRole};
 use poot_graph_ir::{AttentionAttrs, ValueId};
+use poot_graph_ir::{Builder, Traced};
+use poot_graph_ir::{ElementwiseBinOp, OpKind};
 use poot_tensor::HostTensor;
 use std::collections::HashMap;
 
@@ -39,7 +39,7 @@ fn scalar_decay_decode(
             b.binary_scalar(
                 ElementwiseBinOp::Mul,
                 s_in,
-                poot_graph_ir::types::Scalar::F32(decay),
+                poot_graph_ir::Scalar::F32(decay),
             )
             .unwrap(),
             outer,

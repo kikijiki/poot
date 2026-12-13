@@ -6,7 +6,7 @@
 //! Every row drives the production `compile` and reads what the compiled `Program` holds
 //! (the precision each planned op carries, the kernel request behind a plan).
 
-use poot_graph_ir::op::ContractionHead;
+use poot_graph_ir::ContractionHead;
 use poot_graph_ir::{
     Atom, AttentionAttrs, Builder, ElementwiseBinOp, FragmentDtype, Graph, MatmulPrecision, OpKind,
     OperandPrecision, TensorType,

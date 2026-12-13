@@ -26,11 +26,12 @@ benchmarks/
 
 ## Quick start
 
-The `matrix`, `report` and `index` paths are pure stdlib and need no GPU, framework or model:
+The `matrix`, `plan-cells`, `report` and `index` paths are pure stdlib and need no GPU, framework or model:
 
 ```bash
 cd benchmarks
 python3 harness/bench.py matrix                    # every cell; `support = no` only where a tool's gap is known
+python3 harness/bench.py plan-cells --json         # missing or unverified (model, scenario, gpu_class) cells
 python3 harness/bench.py report results/<run-id>   # the report tool's curve for one recorded run
 ```
 

@@ -13,8 +13,8 @@ use poot_kernelgen::Layout;
 use poot_tensor::DType;
 use std::collections::HashMap;
 
-use poot_graph_ir::op::{ContractionHead, OpKind};
 use poot_graph_ir::{Atom, Eqn, Graph, TensorType, ValueId, ValueMeta, ValueTable};
+use poot_graph_ir::{ContractionHead, OpKind};
 use poot_kernelgen as kg;
 use poot_target::{Backend, DeviceCaps, Queried, SubgroupSupport};
 
@@ -139,6 +139,13 @@ impl LayoutDemand {
 /// accepts the value only when `layout` is dense with no offset left ([`LayoutDemand::Dense`]); a reader that can bakes
 /// `layout`, so views at aligned offsets of one root share one kernel.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "ADR-0113: `pub` only so the test-support re-export in lib.rs can name it; no production path leaves the crate"
+    )
+)]
 pub struct ViewBinding {
     /// Byte offset at which the executor binds the view's root. Zero where the root takes no offset binding
     /// ([`root_binds_at_offset`]) or the view starts inside its first alignment block.
@@ -148,7 +155,7 @@ pub struct ViewBinding {
 }
 
 /// Every promoted view of a graph, by value ([`compute_views`]).
-pub type Views = HashMap<ValueId, ViewBinding>;
+pub(crate) type Views = HashMap<ValueId, ViewBinding>;
 
 /// Whether `strides` read `shape` row-major, from the view's first element: every axis of extent other than one steps by the product of the extents
 /// after it (an axis of extent one is never stepped, whatever its stride), and no axis is empty.
@@ -362,6 +369,13 @@ pub(crate) fn view_source_shape(g: GraphTables<'_>, views: &Views, value: ValueI
 /// keeps its own materialized buffer, so a validation packet can copy it row-major from offset 0. A state's next
 /// value that no caller observes is not pinned: the commit copies it onto the state buffer, and it may read it at an
 /// offset ([`commit_reads`]), so a window of a larger value is a view and plans no slice dispatch.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "ADR-0113: `pub` only so the test-support re-export in lib.rs can name it; no production path leaves the crate"
+    )
+)]
 pub fn compute_views(g: &Graph, target: &Target) -> Views {
     // A target that compiles no kernel bodies (a VPU) has no strided-view bodies to read a view through.
     let strided = poot_codegen::CodegenTarget::try_from(target.id())

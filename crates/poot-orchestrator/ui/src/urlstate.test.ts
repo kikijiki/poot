@@ -36,3 +36,11 @@ test('the image log of the images view is kept', () => {
   const view = {...DEFAULT_VIEW, view: 'images', image: 'image-latest.log'} as const;
   assert.deepEqual(parseView(viewToSearch(view)), view);
 });
+
+test('the queue, pool, spend and plan tabs round-trip through the query string', () => {
+  for (const id of ['queue', 'pool', 'spend', 'plan'] as const) {
+    const view = {...DEFAULT_VIEW, view: id};
+    assert.equal(viewToSearch(view), `?view=${id}`);
+    assert.deepEqual(parseView(viewToSearch(view)), view);
+  }
+});

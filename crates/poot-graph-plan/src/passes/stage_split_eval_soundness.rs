@@ -8,13 +8,13 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
+use poot_graph_ir::Builder;
+use poot_graph_ir::ElementwiseBinOp;
 use poot_graph_ir::Graph;
+use poot_graph_ir::Slot;
+use poot_graph_ir::StateRole;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ValueId;
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::graph::Slot;
-use poot_graph_ir::graph::StateRole;
-use poot_graph_ir::op::ElementwiseBinOp;
-use poot_graph_ir::types::TensorType;
 use poot_tensor::HostTensor;
 
 /// A `layers`-block graph in the shape a pipeline partition cuts: one Activation input, one shared

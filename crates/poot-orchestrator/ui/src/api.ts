@@ -90,10 +90,193 @@ export type Pod = {
   accrued_usd?: number | null;
 };
 
-// /api/state returns runs and pods as separate lists.
+export type JobAttempt = {
+  attempt_n: number;
+  pod_id: string | null;
+  lease_token: number | null;
+  started_at: string;
+  ended_at: string | null;
+  repeats_gathered: number;
+  cause: string | null;
+  detail: string | null;
+  charged: boolean;
+};
+
+export type QueueJobState =
+  | 'queued'
+  | 'setup'
+  | 'running'
+  | 'retry_wait'
+  | 'done'
+  | 'failed'
+  | 'cancelled'
+  | 'blocked';
+
+export type QueueJob = {
+  id: string;
+  plan_id: string;
+  kind: 'bench' | 'exec' | 'hold';
+  class_id: string;
+  state: QueueJobState;
+  model: string | null;
+  scenario: string | null;
+  repeats: number;
+  repeats_gathered: number;
+  est_s: number;
+  budget_s: number;
+  elapsed_s: number | null;
+  pod_id: string | null;
+  lease_token: number | null;
+  attempts_charged: number;
+  reason: string | null;
+  created_at: string;
+  started_at: string | null;
+  ended_at: string | null;
+  attempts: JobAttempt[];
+};
+
+export type PoolLease = {
+  token: number;
+  job_id: string;
+  kind: 'bench' | 'exec' | 'hold';
+  state: string;
+  granted_at: string;
+  heartbeat_at: string;
+  expires_at: string;
+  deadline_at: string;
+};
+
+export type PodEvent = {
+  at: string;
+  kind: string;
+  detail: string | null;
+};
+
+export type PoolPodState = 'booting' | 'idle' | 'leased' | 'terminating' | 'terminated';
+
+export type PoolPodView = {
+  id: string;
+  class_id: string;
+  gpu_type: string;
+  cloud: string;
+  data_center: string | null;
+  state: PoolPodState;
+  cost_per_hr: number | null;
+  accrued_usd: number | null;
+  lease: PoolLease | null;
+  deadline_at: string;
+  deadline_left_secs: number;
+  max_age_at: string;
+  models: string[];
+  uplink_mbps: number | null;
+  host_key: string | null;
+  ssh_host: string | null;
+  ssh_port: number | null;
+  verified: Verified;
+  terminated_reason: string | null;
+  events: PodEvent[];
+};
+
+export type PlanSpend = {
+  plan_id: string;
+  budget_usd: number | null;
+  max_burn_usd_per_hour: number | null;
+  billed_usd: number;
+  liability_usd: number;
+  committed_usd: number;
+  active_jobs: number;
+  total_jobs: number;
+};
+
+export type AccountSpend = {
+  balance_usd: number | null;
+  billing_mode: 'PREPAID' | 'POSTPAID' | null;
+  burn_usd_per_hr: number;
+  account_burn_usd_per_hr: number | null;
+  account_burn_limit_usd_per_hr: number | null;
+  reserve_usd: number;
+  total_liability_usd: number;
+  billing_pods: number;
+  checked_secs_ago: number | null;
+  account_error: string | null;
+};
+
+export type HaltEntry = {
+  id: number;
+  kind: string;
+  pod_id: string | null;
+  reason: string;
+  set_at: string;
+  cleared_at: string | null;
+  clear_reason: string | null;
+  active: boolean;
+};
+
+export type SpendView = {
+  plans: PlanSpend[];
+  account: AccountSpend;
+  halts: HaltEntry[];
+};
+
+export type ManifestClassView = {
+  id: string;
+  gpu_types: string[];
+  clouds: string[];
+  image: string;
+  container_disk_gb: number;
+  min_cuda: string | null;
+  max_price_per_hour: number;
+  idle_ttl_min: number;
+  max_age_h: number;
+  models: string[];
+  expected_start_secs: number;
+};
+
+export type SubmittedPlanJob = {
+  id: string;
+  model: string | null;
+  scenario: string | null;
+  kind: 'bench' | 'exec' | 'hold';
+  state: string;
+  repeats_gathered: number;
+  repeats: number;
+  est_s: number;
+};
+
+export type SubmittedPlanClass = {
+  class_id: string;
+  jobs: SubmittedPlanJob[];
+  est_s: number;
+};
+
+export type SubmittedPlan = {
+  plan_id: string;
+  created_at: string;
+  status: string;
+  budget_usd: number | null;
+  billed_usd: number;
+  est_hours: number;
+  jobs_done: number;
+  jobs_total: number;
+  repeats_done: number;
+  repeats_total: number;
+  classes: SubmittedPlanClass[];
+};
+
+export type PlanDashboardView = {
+  manifest_path: string | null;
+  manifest_classes: ManifestClassView[];
+  submitted_plans: SubmittedPlan[];
+};
+
+// /api/state returns runs, pods, and ADR-0121 section 8.4 Queue / Pool / Spend / Plan views.
 export type State = {
   runs: RunView[];
   pods: Pod[];
+  queue?: QueueJob[];
+  pool?: PoolPodView[];
+  spend?: SpendView;
+  plan?: PlanDashboardView;
 };
 
 export type Failure = {

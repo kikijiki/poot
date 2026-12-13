@@ -14,13 +14,13 @@ use poot_graph_ir::test_support::packed_graphs::{
 };
 use poot_graph_ir::{Builder, Slot, TensorType};
 use poot_quant::StoredBytes;
-use poot_quant::format::{
-    FieldEncoding, FloatFormat, GroupMap, OperandRole, OperandStorage, PlanarRole, ScaleEncoding,
-    WeightFormat,
-};
 use poot_quant::test_support::formats::{GGUF_FORMATS, SAFETENSORS_FORMATS};
 use poot_quant::test_support::packed::prescribed_scale_payload;
 use poot_quant::weights::{WeightEntry, WeightStore};
+use poot_quant::{
+    FieldEncoding, FloatFormat, GroupMap, OperandRole, OperandStorage, PlanarRole, ScaleEncoding,
+    WeightFormat,
+};
 use poot_quant::{PackedPayload, PackedWeight, SourceRole};
 use poot_tensor::HostTensor;
 
@@ -391,7 +391,7 @@ pub fn packed_expert_fixtures() -> Vec<Fixture> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use poot_graph_plan::packed_block_float::PACKED_LOWERING;
+    use poot_graph_plan::PACKED_LOWERING;
 
     /// A scheme's format is lowered when a row of `PACKED_LOWERING` admits its descriptor.
     fn is_lowered(format: WeightFormat) -> bool {

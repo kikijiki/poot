@@ -98,9 +98,7 @@ fn without_lm_head(g: poot_graph_ir::Graph) -> poot_graph_ir::Graph {
         .chain(g.state().flat_map(|(a, b)| [a, b]))
         .collect();
     let mut pruned = g.edit();
-    pruned.inputs_mut().retain(|id| referenced.contains(id));
-    pruned.consts_mut().retain(|id| referenced.contains(id));
-    pruned.slots_mut().retain(|(id, _)| referenced.contains(id));
+    pruned.retain_inputs(|id| referenced.contains(&id));
     pruned.commit().unwrap()
 }
 

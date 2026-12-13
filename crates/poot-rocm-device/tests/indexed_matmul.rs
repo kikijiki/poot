@@ -10,9 +10,9 @@ use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{Device, Engine};
-use poot_graph_ir::op::ElementwiseBinOp;
+use poot_graph_ir::ElementwiseBinOp;
 use poot_graph_ir::{Builder, Graph, Storage, TensorType, ValueId};
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_tensor::{DType, HostTensor};

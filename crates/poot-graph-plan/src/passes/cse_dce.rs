@@ -1,6 +1,6 @@
 use std::collections::hash_map::Entry;
 
-use poot_graph_ir::graph::ComputedConst;
+use poot_graph_ir::ComputedConst;
 
 use super::{Atom, EditError, Eqn, Graph, HashMap, OpKind, Storage, ValueId, with_eqns};
 use poot_graph_ir::ValueTable;
@@ -66,9 +66,8 @@ pub fn cse(g: &Graph) -> Result<Graph, EditError> {
 
     let canon = |v: ValueId| remap.get(&v).copied().unwrap_or(v);
     let mut out = g.edit();
-    *out.eqns_mut() = eqns;
-    out.inputs_mut().retain(|id| !remap.contains_key(id));
-    out.consts_mut().retain(|id| !remap.contains_key(id));
+    out.set_eqns(eqns);
+    out.retain_inputs(|id| !remap.contains_key(&id));
     out.remap_results(canon);
     out.commit()
 }

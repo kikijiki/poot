@@ -102,6 +102,11 @@ class Reference:
         scale, floor, codes = self.record(chunk, j)
         return {t: (scale * codes[t] + floor if codes[t] else None) for t in tokens}
 
+    def record_floor(self, chunk, j):
+        """The 16-nat clamp floor of the `j`th scored position of `chunk`."""
+        _, floor, _ = self.record(chunk, j)
+        return floor
+
 
 def load_reference(path):
     with open(path, "rb") as handle:
@@ -125,22 +130,34 @@ def poot_positions(path):
     return positions, report
 
 
+CLAMP_NATS = 16.0
+
+
 def renormalized(logprobs):
-    mass = math.log(sum(math.exp(x) for x in logprobs.values()))
+    top = max(logprobs.values())
+    mass = top + math.log(sum(math.exp(x - top) for x in logprobs.values()))
     return {t: x - mass for t, x in logprobs.items()}
 
 
-def agree_at(ref, cand):
-    """The metrics of one position. `ref` and `cand` are {token: logprob} over each side's top-K; `ref` must
-    hold every token of `cand`'s support (the caller widened it), or the position is dropped from KL."""
-    support = [t for t in cand if t in ref and ref[t] is not None]
-    if not support:
+def agree_at(ref, cand, ref_floor=None):
+    """The metrics of one position. `ref` and `cand` are {token: logprob} over each side's top-K; `ref` holds
+    the reference's top tokens plus the looked-up tokens of `cand` (with None or absent where the reference file
+    held only its 16-nat clamp). Clamped tokens of `cand` stay in the support floored at `min(clamp_floor, cand[t])`
+    instead of being dropped, so a candidate whose top-K mostly misses the reference's unclamped support cannot
+    renormalize down to a single shared token and pass with 0.0 KL."""
+    unclamped = {t: lp for t, lp in ref.items() if lp is not None}
+    if not cand or not unclamped or not any(t in unclamped for t in cand):
         return None
-    r = renormalized({t: ref[t] for t in support})
-    c = renormalized({t: cand[t] for t in support})
-    kl = sum(math.exp(r[t]) * (r[t] - c[t]) for t in support)
-    max_abs = max(abs(ref[t] - cand[t]) for t in support)
-    ref_order = sorted((t for t in ref if ref[t] is not None), key=lambda t: -ref[t])
+    clamp_floor = max(unclamped.values()) - CLAMP_NATS if ref_floor is None else ref_floor
+    ref_on_cand = {
+        t: unclamped[t] if t in unclamped else min(clamp_floor, cand[t])
+        for t in cand
+    }
+    r = renormalized(ref_on_cand)
+    c = renormalized(cand)
+    kl = sum(math.exp(r[t]) * (r[t] - c[t]) for t in cand)
+    max_abs = max(abs(ref_on_cand[t] - cand[t]) for t in cand)
+    ref_order = sorted(unclamped, key=lambda t: -unclamped[t])
     cand_order = sorted(cand, key=lambda t: -cand[t])
     return {
         "kl": kl,
@@ -178,7 +195,7 @@ def reference_vs_reference(ref, other, k):
     for j in range(ref.scored):
         cand = other.top(0, j, k)
         full = ref.lookup(0, j, cand)
-        rows.append((ref.first + j, agree_at(ref_full(ref, j, full), cand)))
+        rows.append((ref.first + j, agree_at(ref_full(ref, j, full), cand, ref_floor=ref.record_floor(0, j))))
     return summarize(rows)
 
 
@@ -189,16 +206,29 @@ def ref_full(ref, j, looked_up):
     return {t: lp for t, lp in merged.items() if lp is not None}
 
 
-def reference_vs_poot(ref, positions, k):
+def reference_vs_poot(ref, positions, k, token_ids):
+    if k < 1:
+        raise Malformed("top k must be positive, got %d" % k)
     tokens = ref.window(0)
+    if not isinstance(token_ids, list) or len(token_ids) != len(tokens):
+        raise Malformed("poot-score scored a different token window than the reference")
+    try:
+        poot_tokens = [int(t) for t in token_ids]
+    except (TypeError, ValueError):
+        raise Malformed("poot-score token ids are not integers")
+    if poot_tokens != tokens:
+        raise Malformed("poot-score scored a different token window than the reference")
     rows = []
     for j in range(ref.scored):
         pos = ref.first + j
         cand = positions.get(pos)
         if cand is None:
             raise Malformed("poot-score has no position %d" % pos)
+        if len(cand) > k:
+            best = heapq.nlargest(k, cand, key=cand.__getitem__)
+            cand = {t: cand[t] for t in best}
         full = ref.lookup(0, j, cand)
-        rows.append((pos, agree_at(ref_full(ref, j, full), cand)))
+        rows.append((pos, agree_at(ref_full(ref, j, full), cand, ref_floor=ref.record_floor(0, j))))
     return summarize(rows)
 
 
@@ -282,10 +312,16 @@ def main(argv=None):
     try:
         cpu, other = load_reference(args.cpu), load_reference(args.other)
         positions, poot = poot_positions(args.poot)
+        poot_ids = poot.get("ids")
+        if "tokens" in poot and poot["tokens"] != len(cpu.window(0)):
+            raise Malformed(
+                "poot-score token count %r does not match reference window length %d"
+                % (poot["tokens"], len(cpu.window(0)))
+            )
         noise = reference_vs_reference(cpu, other, args.top)
         require_spread(noise)
-        subject = reference_vs_poot(cpu, positions, args.top)
-        subject_vs_other = reference_vs_poot(other, positions, args.top)
+        subject = reference_vs_poot(cpu, positions, args.top, poot_ids)
+        subject_vs_other = reference_vs_poot(other, positions, args.top, poot_ids)
     except Malformed as error:
         print("malformed input: %s" % error, file=sys.stderr)
         return 2

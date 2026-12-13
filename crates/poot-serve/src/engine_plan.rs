@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use poot_blocks::sampling::SampleSpec;
 use poot_executor::{DeviceGroup, Executor, SharedKernelsMismatch};
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::SampleRule;
 use poot_graph_plan::multi_device::DeviceSpec;
 use poot_graph_plan::{
     Refusal, ShardRule, multi_device::topology::DeviceId, staged::DevicePlacement,

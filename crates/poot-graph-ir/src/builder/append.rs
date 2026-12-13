@@ -177,15 +177,15 @@ fn refuse<T>(why: AppendError) -> Result<T, BuilderError> {
 
 /// Checked accounting for a prepared transactional append.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BuilderAppendAccounting {
+pub(crate) struct BuilderAppendAccounting {
     /// Values (input binders and equation results) the plan staged.
-    pub staged_values: usize,
+    pub(crate) staged_values: usize,
     /// Equations the plan staged.
-    pub staged_equations: usize,
+    pub(crate) staged_equations: usize,
     /// Packed weight rows the plan's constants carry; checked against the packed-row limit before the append commits.
-    pub packed_rows: usize,
+    pub(crate) packed_rows: usize,
     /// Bytes of staged names whose length was checked and charged.
-    pub checked_name_bytes: usize,
+    pub(crate) checked_name_bytes: usize,
 }
 
 /// A complete graph fragment staged against one builder generation.
@@ -518,9 +518,10 @@ pub struct PreparedBuilderAppend {
     pub(super) plan: Option<BuilderAppendPlan>,
 }
 
+#[cfg(test)]
 impl PreparedBuilderAppend {
     /// The checked counts this append staged, as validated by `prepare`.
-    pub fn accounting(&self) -> BuilderAppendAccounting {
+    pub(crate) fn accounting(&self) -> BuilderAppendAccounting {
         self.accounting
     }
 }

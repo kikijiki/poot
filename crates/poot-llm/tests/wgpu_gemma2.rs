@@ -17,7 +17,7 @@ use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{Device, Executor, NoSync, StepInputs};
 use poot_executor_parity::assert_within_class;
 use poot_graph_ir::analysis::Tier2Class;
-use poot_graph_ir::op::{ElementwiseUnOp, FusedOp, FusedOperand, OpKind};
+use poot_graph_ir::{ElementwiseUnOp, FusedOp, FusedOperand, OpKind};
 use poot_graph_ir::{Graph, Slot, SlotKey, Storage, ValueId};
 use poot_graph_plan::{CompileOptions, KernelChoice, Target, cse, fuse, staged::StagedProgram};
 use poot_kernelgen::{KernelRequest, ScoreTransform};
@@ -27,7 +27,7 @@ use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_tensor::{DType, HostTensor, HostView};
 use poot_test_util::max_abs_error;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 /// Compile `g` for `target` through the executor contract's one staged program.
 fn staged(g: &Graph, target: Target) -> StagedProgram {
@@ -454,7 +454,7 @@ fn run_decode_once(
 /// Does this fused region carry the tanh-approximate GELU (`ops::gelu`) of a GeGLU MLP: its `exp` step and
 /// its `0.044715` cubic coefficient. Both are required, so splitting the chain at `exp` (a region that
 /// keeps only the polynomial half) is not counted.
-fn carries_gelu(region: &poot_graph_ir::op::FusedRegion) -> bool {
+fn carries_gelu(region: &poot_graph_ir::FusedRegion) -> bool {
     let has_exp = region
         .steps
         .iter()

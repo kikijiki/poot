@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use crate::aie_kernel_handle;
 use poot_codegen::{CodegenTarget, KernelCache};
-use poot_graph_ir::op::RedOp;
+use poot_graph_ir::RedOp;
 use poot_graph_ir::{Builder, EditError, Eqn, Graph, TensorType};
 use poot_graph_plan::test_support::roomy_body_limits;
 use poot_graph_plan::{
@@ -19,7 +19,7 @@ use poot_npu_artifacts::{
     AieAbiMismatch, AieArtifactError, AieBindError, AieBound, AieLimitRefusal, RecipeFault,
     check_aie_bindings,
 };
-use poot_target::aie::RegionLimits;
+use poot_target::RegionLimits;
 use poot_target::{AieCaps, AieTargetId, Queried, TargetId, VpuCaps};
 use poot_tensor::DType;
 
@@ -2170,7 +2170,7 @@ fn aie_dense_contraction_folds_transposed_bf16_weight_with_three_loop_dma() {
 /// logits are refused by the AIE ABI.
 #[test]
 fn aie_greedy_pick_plans_whole_row_cut_and_vocab_stream_with_scratch() {
-    use poot_graph_ir::op::SampleRule;
+    use poot_graph_ir::SampleRule;
     use poot_graph_plan::AieSchedule;
     use poot_kernelgen::{AieRunTiling, ErrorBound, GreedyPickCut};
     use poot_target::{ArgAccess, ElementKind};

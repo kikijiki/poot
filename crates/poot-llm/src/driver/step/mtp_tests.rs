@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 
 use poot_blocks::sampling::SampleSpec;
 use poot_executor::{Device, DeviceDispatch, Engine};
-use poot_graph_ir::op::{RedOp, SampleRule};
 use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, Graph, Scalar, Slot, SlotKey};
+use poot_graph_ir::{RedOp, SampleRule};
 use poot_graph_plan::staged::StagedProgram;
 use poot_graph_plan::{CompileLimits, CompileOptions, Target};
 use poot_kernel_ir::Body;

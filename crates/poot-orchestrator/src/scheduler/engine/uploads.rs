@@ -5,10 +5,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Result;
-
 use crate::db::pool::{NewOperation, UploadSpec};
-use crate::db::{OperationKind, OperationState, PoolJob, PoolPod};
+use crate::db::{OperationKind, OperationState, PoolJob, PoolPod, Result};
 
 use super::super::transfers::UploadJob;
 use super::Scheduler;

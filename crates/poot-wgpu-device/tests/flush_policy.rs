@@ -7,7 +7,7 @@ use poot_executor::{Arg, Device, DeviceDispatch};
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_runtime_common::{BufferRole, DeviceBackend};
 use poot_target::{BufferStorage, DeviceCaps};
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 /// What replaying one recording cost, and what it computed.
 struct Replay {

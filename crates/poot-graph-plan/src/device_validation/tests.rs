@@ -1,7 +1,7 @@
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp};
 use poot_graph_ir::{
     Atom, Builder, Eqn, Scalar, Storage, TensorType, Traced, ValidationId, ValueMeta,
 };
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp};
 use poot_tensor::DType;
 
 use super::*;
@@ -210,22 +210,21 @@ fn device_witness_rejects_a_narrow_intermediate() {
     };
     let (x, mid, out) = (ValueId::new(0), ValueId::new(1), ValueId::new(2));
     let mut draft = poot_graph_ir::GraphEdit::new();
-    draft.values_mut().push(ValueMeta::new(
+    let x_pushed = draft.push_const_input(ValueMeta::new(
         TensorType::new(vec![4], DType::BF16),
         Storage::Const,
         Some("x".into()),
     ));
-    draft.values_mut().push(narrow(vec![4]));
-    draft.values_mut().push(narrow(vec![4]));
-    draft.inputs_mut().push(x);
-    draft.consts_mut().push(x);
-    draft.eqns_mut().push(Eqn {
+    assert_eq!(x_pushed, x);
+    draft.push_value(narrow(vec![4]));
+    draft.push_value(narrow(vec![4]));
+    draft.push_eqn(Eqn {
         op: OpKind::Binary(ElementwiseBinOp::Ge),
         inputs: vec![Atom::Value(x), Atom::Lit(Scalar::F32(0.0))],
         out: mid,
         layer: None,
     });
-    draft.eqns_mut().push(Eqn {
+    draft.push_eqn(Eqn {
         op: OpKind::Binary(ElementwiseBinOp::Mul),
         inputs: vec![Atom::Value(mid), Atom::Value(mid)],
         out,

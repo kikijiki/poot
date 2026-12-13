@@ -6,7 +6,7 @@ use crate::bindings::{
 use crate::buffer::{Pool, RocmAlloc};
 use crate::context::{
     Abandoned, Held, HsaShutdownGuard, StagingBuffer, TimeoutLeaks, UploadStrategy,
-    memory_domain_for_pool,
+    memory_domain_for_agent, upload_strategy_for_pool,
 };
 use crate::discovery::{
     GpuPicker, PoolState, agent_isa_name, agent_limits, agent_name, agent_vendor,
@@ -170,11 +170,15 @@ impl RocmContext {
                 &mut fine_pool_flags as *mut _ as *mut c_void,
             ))?;
         }
-        let memory_domain = memory_domain_for_pool(fine_pool_location, fine_pool_flags);
+        // SAFETY: discovery contract (above).
+        let unified_memory = unsafe { amd_agent_is_apu(&hsa.funcs, gpu_agent)? };
+        let upload_strategy = upload_strategy_for_pool(fine_pool_location, fine_pool_flags);
+        let memory_domain = memory_domain_for_agent(unified_memory);
         info!(
+            unified_memory,
             ?memory_domain,
-            upload_strategy = ?UploadStrategy::of(memory_domain),
-            "resolved memory domain for fine_pool"
+            ?upload_strategy,
+            "resolved ROCm memory domain and fine_pool upload strategy"
         );
 
         let mut max_size: u32 = 0;
@@ -263,8 +267,6 @@ impl RocmContext {
 
         // SAFETY: discovery contract (above).
         let vram_total_bytes = unsafe { amd_pool_size(&hsa.funcs, gpu_coarse_pool) }.unwrap_or(0);
-        // SAFETY: discovery contract (above).
-        let unified_memory = unsafe { amd_agent_is_apu(&hsa.funcs, gpu_agent)? };
         // SAFETY: discovery contract (above); the attribute's value is a `uint32_t`.
         let compute_units = unsafe {
             amd_agent_u32_info(&hsa.funcs, gpu_agent, HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT)
@@ -291,6 +293,7 @@ impl RocmContext {
             fine_pool,
             coarse_pool: gpu_coarse_pool,
             memory_domain,
+            upload_strategy,
             pci_address,
             queue,
             vram_total_bytes,
@@ -951,8 +954,9 @@ impl RocmContext {
         }
     }
 
-    /// The memory domain of this context's buffer pool, decided at construction from the pool's location and
-    /// flags: what the device reports through `Device::memory_topology`.
+    /// The memory domain of this context's GPU agent, decided at construction from its APU property:
+    /// `Host` for a unified-memory APU, `Local` for a discrete GPU. Reported through
+    /// `Device::memory_topology`.
     pub fn memory_domain(&self) -> MemoryDomain {
         self.memory_domain
     }
@@ -962,9 +966,10 @@ impl RocmContext {
         self.pci_address
     }
 
-    /// How host<->device transfers reach this context's buffer pool: derived from its [`Self::memory_domain`].
+    /// How host<->device transfers reach this context's fine-grained pool, decided at construction from its
+    /// pool location and global flags.
     pub fn upload_strategy(&self) -> UploadStrategy {
-        UploadStrategy::of(self.memory_domain)
+        self.upload_strategy
     }
 }
 

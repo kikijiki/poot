@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use poot_graph_ir::graph::{Atom, BoundaryId, Export, Graph};
+use poot_graph_ir::{Atom, BoundaryId, Export, Graph};
 
 use super::StagedCompileError;
 use crate::passes::{HostedSite, host_gather_tables};

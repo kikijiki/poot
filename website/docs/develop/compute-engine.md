@@ -13,7 +13,7 @@ sidebar_position: 3
 | Crate                            | Role                                                             |
 | -------------------------------- | ---------------------------------------------------------------- |
 | `poot-graph-ir`                  | `Builder`, `ops::*`, `Graph`                                     |
-| `poot-blocks`                    | Blocks shared below the models: MoE, sampler suffix, ALiBi slopes |
+| `poot-blocks`                    | Blocks shared below the models: causal conv1d, sampler suffix, ALiBi slopes |
 | `poot-eval`                      | CPU oracle: `eval(&graph, &inputs, EvalOptions) -> Evaluation`   |
 | `poot-executor`                  | Executor contract: `Engine<D>` over a per-backend `Device` trait |
 | `poot-wgpu-device`               | wgpu/Vulkan: `WgpuDevice`, the contract's wgpu `Device`          |
@@ -78,7 +78,7 @@ cargo run -p poot-llm --release --example build_and_eval
 ```rust
 use poot_executor::Device;
 use poot_graph_plan::{compile, CompileLimits, CompileOptions, Target};
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 let device = WgpuDevice::new()?;
 // a GPU target: backend plus measured DeviceCaps
@@ -111,7 +111,7 @@ use std::sync::Arc;
 
 use poot_executor::{Device, Engine, Executor, NoSync, StepInputs};
 use poot_tensor::HostView;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 use poot_graph_plan::staged::{
     compile_staged, DeviceId, DevicePlacement, ExpertPlacement, Partition, TargetSet,
 };

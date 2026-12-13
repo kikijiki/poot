@@ -13,7 +13,7 @@ mod lattice;
 
 use poot_kernel_ir::{ConstantTableDecl, Local};
 use poot_quant::families::lattice::Lattice;
-use poot_quant::format::{Field, FieldEncoding, OperandRole, ValueMap};
+use poot_quant::{Field, FieldEncoding, OperandRole, ValueMap};
 use poot_target::RoundingConversions;
 
 use super::float_decode::FloatDecode;

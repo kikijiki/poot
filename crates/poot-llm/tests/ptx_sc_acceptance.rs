@@ -22,9 +22,9 @@ use poot_executor::{
     Device, DeviceDispatch, Engine, EntryId, ExecutableId, Executor, ExecutorStats, NoSync,
     StepInputs,
 };
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{ElementwiseBinOp, RedOp, SampleRule};
+use poot_graph_ir::Builder;
 use poot_graph_ir::test_support::const_weights::ConstWeights;
+use poot_graph_ir::{ElementwiseBinOp, RedOp, SampleRule};
 use poot_graph_ir::{Graph, Slot, SlotKey, Storage, TensorType, ValueId};
 use poot_graph_plan::{CompileOptions, Target};
 use poot_models::model::{LogitRows, StepSpec};

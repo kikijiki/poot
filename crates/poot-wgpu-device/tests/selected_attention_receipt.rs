@@ -14,7 +14,7 @@ use poot_executor_parity::selected_attention::{
 };
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 /// Mutation: none (a receipt); the row goes red if the device reports no timestamps for a step.
 #[test]

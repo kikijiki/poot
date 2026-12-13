@@ -8,7 +8,7 @@
 //! depends on the target's arithmetic width, not on a measurement.
 
 use poot_blocks::sampling::{Adjust, SampleSpec, sample_head};
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::SampleRule;
 use poot_graph_plan::staged::StagedCompileError;
 use poot_graph_plan::{Capability, CompileError, NpuTarget, PlanError, Target};
 use poot_models::model::{KvDtype, KvLayout, StepShape, StepSpec};
@@ -372,7 +372,7 @@ fn wide_step_with_head(spec: SampleSpec) -> poot_graph_ir::Graph {
 
 /// `step` with the suffix of `spec` appended to its logits.
 fn with_head(step: poot_graph_ir::Graph, spec: SampleSpec) -> poot_graph_ir::Graph {
-    use poot_graph_ir::builder::Resumed;
+    use poot_graph_ir::Resumed;
     let Resumed { builder, outputs } =
         poot_graph_ir::Builder::resume(step, poot_graph_ir::TraceLimits::for_tests()).unwrap();
     let pool = (spec.adjust != Adjust::None).then_some(NonZeroUsize::MIN);

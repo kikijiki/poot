@@ -615,7 +615,7 @@ fn softcap_requires_the_exact_reciprocal_literal() {
             let mut changed = 0;
             let perturbed =
                 poot_graph_ir::test_support::graph_fixtures::derive(&original, |draft| {
-                    for eqn in draft.eqns_mut().iter_mut() {
+                    draft.for_each_eqn_mut(|eqn| {
                         if matches!(eqn.op, OpKind::Binary(ElementwiseBinOp::Mul)) {
                             for operand in &mut eqn.inputs {
                                 if matches!(operand, Atom::Lit(Scalar::F32(0.5))) {
@@ -626,7 +626,7 @@ fn softcap_requires_the_exact_reciprocal_literal() {
                                 }
                             }
                         }
-                    }
+                    });
                 })
                 .unwrap();
             assert_eq!(changed, 1, "exactly the reciprocal is perturbed by one ULP");

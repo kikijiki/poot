@@ -5,7 +5,7 @@ fn concat2_plan_selection() {
     // The two-input concat is the one generated movement kernel on every backend and dtype: the request
     // names the inputs' shapes and the axis, and the dispatch binds no metadata buffer. Pure planner test
     // (no GPU).
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_graph_plan::KernelChoice;
     use poot_kernelgen::{MovementOp, MovementSpec};
     use poot_target::Backend;
@@ -63,7 +63,7 @@ fn dyn_update_slice_plan_selection() {
     // index names its own element type in the request (the contiguous KV-cache write stays valid at every
     // position of a capture), a literal index is baked, and no form binds a metadata buffer. Pure planner
     // test (no GPU).
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_graph_plan::KernelChoice;
     use poot_kernelgen::{MovementOp, MovementSpec, UpdateIndex};
     use poot_target::Backend;
@@ -251,7 +251,7 @@ fn dyn_update_slice_dynamic_gpu_matches_static() {
 /// attention row reads `Generated` and goes red. Pure planner test (no GPU).
 #[test]
 fn the_kernel_choice_names_generated_imported_and_no_dispatch_equations() {
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_graph_plan::{CompileOptions, KernelChoice, NoDispatch, Target, compile};
     use poot_kernelgen::{ContractionSpec, KernelRequest, ScoreTransform};
     use poot_target::{AmdArch, Backend};

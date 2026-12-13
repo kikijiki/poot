@@ -12,13 +12,13 @@
 use std::collections::HashMap;
 
 use poot_graph_ir::AttentionAttrs;
-use poot_graph_ir::op::{
-    ContractionHead, FusedOp, FusedOperand, FusedRegion, FusedStep, LaneId, LocalId, RowRegion,
-    RowStep,
-};
 use poot_graph_ir::{
     Atom, Builder, ElementwiseBinOp, ElementwiseUnOp, Graph, OpKind, RedOp, Scalar, TensorType,
     Traced, ValueId, ops,
+};
+use poot_graph_ir::{
+    ContractionHead, FusedOp, FusedOperand, FusedRegion, FusedStep, LaneId, LocalId, RowRegion,
+    RowStep,
 };
 use poot_tensor::{DType, HostTensor};
 

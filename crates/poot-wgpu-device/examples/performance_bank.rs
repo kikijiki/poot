@@ -13,8 +13,8 @@ fn main() -> std::process::ExitCode {
     // Wall time is measured on a device without timestamps and device time on one with them: the
     // per-dispatch timestamp work must not land in the wall numbers.
     let devices = (
-        poot_wgpu_device::device::WgpuDevice::new(),
-        poot_wgpu_device::device::WgpuDevice::new_with_device_timing(
+        poot_wgpu_device::WgpuDevice::new(),
+        poot_wgpu_device::WgpuDevice::new_with_device_timing(
             std::num::NonZeroUsize::new(64).expect("nonzero"),
         ),
     );

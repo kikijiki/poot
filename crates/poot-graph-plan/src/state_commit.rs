@@ -122,7 +122,7 @@ fn update_base(eqn: &poot_graph_ir::Eqn) -> Option<ValueId> {
 /// decision (an update always materializes, so its aliasing is known before it is planned); no equation
 /// is planned twice (spike-546 F7).
 ///
-/// A state output that is a view (an offset-only window of a larger value, [`crate::compute_views`]) is followed to
+/// A state output that is a view (an offset-only window of a larger value, [`crate::predicates::compute_views`]) is followed to
 /// its root like an alias, and its commit copy reads the root from the view's offset ([`crate::Plan::View`]'s
 /// `bound`); a state output that is any other strided view materializes. Planner aliases such as `Reshape` and
 /// same-dtype `Cast` are followed to their storage root. Donation is narrow: only DynamicUpdateSlice
@@ -252,10 +252,10 @@ fn commit_from_roots(
 #[cfg(test)]
 mod tests {
     use crate::{compute_views, plan_eqn_views};
-    use poot_graph_ir::builder::Builder;
-    use poot_graph_ir::graph::StateRole;
-    use poot_graph_ir::op::ElementwiseBinOp;
-    use poot_graph_ir::types::{Scalar, TensorType};
+    use poot_graph_ir::Builder;
+    use poot_graph_ir::ElementwiseBinOp;
+    use poot_graph_ir::StateRole;
+    use poot_graph_ir::{Scalar, TensorType};
     use poot_target::{Backend, DeviceCaps};
     use poot_test_util::device_caps::default_caps_for;
 

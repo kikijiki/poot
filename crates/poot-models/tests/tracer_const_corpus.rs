@@ -70,11 +70,7 @@ fn registered_trace(family: &str, spec: StepSpec) -> Graph {
         .trace(&spec, poot_graph_ir::TraceLimits::for_tests())
         .expect("the fixture traces");
     let mut plain = poot_graph_ir::GraphEdit::new();
-    *plain.values_mut() = traced.values().clone();
-    *plain.inputs_mut() = traced.inputs().to_vec();
-    *plain.consts_mut() = traced.consts().to_vec();
-    *plain.slots_mut() = traced.slots().to_vec();
-    *plain.eqns_mut() = traced.eqns().to_vec();
+    plain.copy_tables_from(&traced);
     plain.set_result(traced.result());
     for (input, next) in traced.state() {
         plain.push_state(input, next);

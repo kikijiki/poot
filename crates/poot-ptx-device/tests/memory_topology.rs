@@ -4,7 +4,7 @@
 //! share mechanism and no measured link cost.
 
 use poot_executor::Device;
-use poot_ptx_device::device::PtxDevice;
+use poot_ptx_device::PtxDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_runtime_common::host_memory::meminfo_bytes;

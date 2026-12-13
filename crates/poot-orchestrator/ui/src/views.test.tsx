@@ -7,11 +7,15 @@ import {PAGES} from './pages.tsx';
 import {VIEWS} from './urlstate.ts';
 import {Async, Empty} from './ui.tsx';
 import Overview from './views/Overview.tsx';
+import Plan from './views/Plan.tsx';
 import Pods from './views/Pods.tsx';
+import Pool from './views/Pool.tsx';
+import Queue from './views/Queue.tsx';
 import {RunDetail} from './views/Runs.tsx';
 import Runs from './views/Runs.tsx';
 import Images from './views/Images.tsx';
 import Compare from './views/Compare.tsx';
+import Spend from './views/Spend.tsx';
 import {filterLines} from './views/LogPane.tsx';
 
 const html = (node: React.ReactElement) => renderToStaticMarkup(node);
@@ -133,4 +137,56 @@ test('the log search keeps the matching lines, case-insensitively', () => {
   assert.deepEqual(filterLines(text, 'error'), ['ERROR boom', 'error again']);
   assert.equal(filterLines(text, '').length, 4);
   assert.deepEqual(filterLines(text, 'nope'), []);
+});
+
+test('Queue renders loading, error, jobs, attempts with typed causes, blocked reasons, and empty state', () => {
+  assert.match(html(<Queue state={{kind: 'loading'}} now={NOW} onOpen={noop} onRetry={noop} />), /Loading the job queue/);
+  const err = html(<Queue state={{kind: 'error', message: 'HTTP 500'}} now={NOW} onOpen={noop} onRetry={noop} />);
+  assert.match(err, /Could not load the job queue/);
+  assert.match(err, /HTTP 500/);
+  const out = html(<Queue state={ready(STATE)} now={NOW} onOpen={noop} onRetry={noop} />);
+  assert.match(out, /qwen3-4b/);
+  assert.match(out, /BootFault/);
+  assert.match(out, /BenchDeterministic/);
+  assert.match(out, /budget insufficient for remaining liability/);
+  const empty = html(<Queue state={ready({runs: [], pods: [], queue: []})} now={NOW} onOpen={noop} onRetry={noop} />);
+  assert.match(empty, /No jobs in queue/);
+});
+
+test('Pool renders live and terminated pool pods with leases, models, uplink, host key, and events', () => {
+  const out = html(<Pool state={ready(STATE)} now={NOW} onRetry={noop} />);
+  assert.match(out, /Live pool pods \(1\)/);
+  assert.match(out, /Terminated pool pods \(1\)/);
+  assert.match(out, /#14 \(bench\)/);
+  assert.match(out, /qwen3-0\.6b, qwen3-4b/);
+  assert.match(out, /48\.2 MB\/s/);
+  assert.match(out, /SHA256:pootFixtureHostKey3090/);
+  assert.match(out, /probe_ok/);
+  const empty = html(<Pool state={ready({runs: [], pods: [], pool: []})} now={NOW} onRetry={noop} />);
+  assert.match(empty, /No live pool pods/);
+});
+
+test('Spend renders account balance, burn, reserve, per-plan ledger spend, and latched halt alert', () => {
+  const out = html(<Spend state={ready(STATE)} now={NOW} onOpen={noop} onRetry={noop} />);
+  assert.match(out, /1 spend halt\(s\) latched/);
+  assert.match(out, /account burn exceeded plan cap/);
+  assert.match(out, /\$42\.5/);
+  assert.match(out, /\$1\.61\/h/);
+  assert.match(out, /LATCHED/);
+  assert.match(out, /rollout complete/);
+  const empty = html(<Spend state={ready({runs: [], pods: []})} now={NOW} onOpen={noop} onRetry={noop} />);
+  assert.match(empty, /No plans recorded/);
+  assert.match(empty, /No halts/);
+});
+
+test('Plan renders manifest GPU classes, assigned models, E[start], submitted plans, and empty state', () => {
+  const out = html(<Plan state={ready(STATE)} now={NOW} onOpen={noop} onRetry={noop} />);
+  assert.match(out, /Manifest GPU classes \(2\)/);
+  assert.match(out, /rtx3090/);
+  assert.match(out, /SECURE -&gt; COMMUNITY/);
+  assert.match(out, /Submitted plans \(1\)/);
+  assert.match(out, /0\.75h/);
+  const empty = html(<Plan state={ready({runs: [], pods: []})} now={NOW} onOpen={noop} onRetry={noop} />);
+  assert.match(empty, /No manifest GPU classes loaded/);
+  assert.match(empty, /No submitted plans yet/);
 });

@@ -2,9 +2,9 @@
 //! hand-computed references. (The qwen2 model-trace rows live in `poot-models/tests/oracle_traces`.)
 
 use crate::{EvalOptions, Value};
-use poot_graph_ir::builder::Builder;
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::{attention, attention_masked, attention_softcap, softcap};
-use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{StateRole, ValueId};
 use poot_tensor::HostTensor;
 use std::collections::HashMap;

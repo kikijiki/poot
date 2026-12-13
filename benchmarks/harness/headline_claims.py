@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Derive the website's headline numbers from the committed benchmark data, and fail when a stated number drifts.
 
-The claims are the bullet lines of the status page's "Known limitations" section
-(`website/docs/status.mdx`). The data is `website/src/data/performance.json` (what `perf_page.py` derives from
-the committed result sets). Nothing here edits either file.
+The claims are the bullet lines of the status page (`website/docs/status.mdx`): both "Known limitations" and
+the benchmark/performance bullets under "Works", "Building now", and "Next". The data is
+`website/src/data/performance.json` (what `perf_page.py` derives from the committed result sets). Nothing here
+edits either file.
 
 THE PAIRING RULE (the one place it is written down; `benchmarks/README.md` repeats it):
 
@@ -69,6 +70,7 @@ class Cell:
     decode_ratio: float
     ttft_ratio: float
     vram_ratio: float | None
+    rss_ratio: float | None
     memory_scope: str
 
 
@@ -93,6 +95,7 @@ def cells(performance):
         if not poot or not llama:
             continue
         pv, lv = _side_value(poot, "peak_vram_bytes"), _side_value(llama, "peak_vram_bytes")
+        pr, lr = _side_value(poot, "peak_rss_bytes"), _side_value(llama, "peak_rss_bytes")
         scopes = {p["memory_scope"] for p in poot + llama}
         out.append(
             Cell(
@@ -105,6 +108,7 @@ def cells(performance):
                 decode_ratio=_side_value(llama, "decode_tok_s") / _side_value(poot, "decode_tok_s"),
                 ttft_ratio=_side_value(poot, "ttft_ms") / _side_value(llama, "ttft_ms"),
                 vram_ratio=(pv / lv) if pv and lv else None,
+                rss_ratio=(pr / lr) if pr and lr else None,
                 memory_scope="/".join(sorted(scopes)),
             )
         )
@@ -191,11 +195,63 @@ def claim_memory(m, cs, performance):
     return [_number("memory-max", m[1], worst.vram_ratio, f"max peak-VRAM ratio over {len(rows)} cells with both recorded: {_name(worst)}")]
 
 
-def claim_grid(m, cs, performance):
+def _grid_counts(prefix, m, performance):
     models = {p["model"] for h in performance["hardware"] for p in h["points"] if PAIRS.get((p["framework"], p["backend"])) and not p.get("concurrency")}
     return [
-        _word_count("grid-machines", m[1], len(performance["hardware"]), "hardware entries"),
-        _word_count("grid-models", m[2], len(models), f"distinct models of poot and llama.cpp points: {sorted(models)}"),
+        _word_count(f"{prefix}-machines", m[1], len(performance["hardware"]), "hardware entries"),
+        _word_count(f"{prefix}-models", m[2], len(models), f"distinct models of poot and llama.cpp points: {sorted(models)}"),
+    ]
+
+
+def claim_grid(m, cs, performance):
+    return _grid_counts("grid", m, performance)
+
+
+def claim_works_grid(m, cs, performance):
+    return _grid_counts("works-grid", m, performance)
+
+
+def claim_building_grid(m, cs, performance):
+    return _grid_counts("building-grid", m, performance)
+
+
+def claim_building_summary(m, cs, performance):
+    low_decode = min(cs, key=lambda c: c.decode_ratio)
+    vram_rows = [c for c in cs if c.vram_ratio is not None and c.memory_scope == "inference"]
+    low_vram = min(vram_rows, key=lambda c: c.vram_ratio)
+    rss_rows = [c for c in cs if c.rss_ratio is not None and c.memory_scope == "inference"]
+    high_rss = max(rss_rows, key=lambda c: c.rss_ratio)
+    ahead = [c for c in cs if c.ttft_ratio < 1]
+    ahead_models = {c.model for c in ahead}
+    return [
+        Check(
+            "building-decode-behind-everywhere",
+            "behind everywhere",
+            "behind everywhere" if low_decode.decode_ratio > 1 else f"{_name(low_decode)} is ahead",
+            low_decode.decode_ratio > 1,
+            f"min decode ratio over {len(cs)} cells: {low_decode.decode_ratio:.4f} ({_name(low_decode)})",
+        ),
+        Check(
+            "building-vram-behind-everywhere",
+            "behind everywhere",
+            "behind everywhere" if low_vram.vram_ratio > 1 else f"{_name(low_vram)} is at {low_vram.vram_ratio:.4f}x",
+            low_vram.vram_ratio > 1,
+            f"min inference VRAM ratio over {len(vram_rows)} cells: {low_vram.vram_ratio:.4f} ({_name(low_vram)})",
+        ),
+        Check(
+            "building-first-token-ahead-small-qwen3",
+            "ahead on small qwen3 models only",
+            f"ahead on models {sorted(ahead_models)}",
+            bool(ahead) and ahead_models <= SMALL_QWEN3,
+            f"{len(ahead)} cells with first-token ratio below 1: models {sorted(ahead_models)}",
+        ),
+        Check(
+            "building-rss-lower-everywhere",
+            "lower everywhere",
+            "lower everywhere" if high_rss.rss_ratio < 1 else f"{_name(high_rss)} is at {high_rss.rss_ratio:.4f}x",
+            high_rss.rss_ratio < 1,
+            f"max inference host-RSS ratio over {len(rss_rows)} cells: {high_rss.rss_ratio:.4f} ({_name(high_rss)})",
+        ),
     ]
 
 
@@ -208,10 +264,65 @@ CLAIMS = [
     (re.compile(r"^The benchmark grid is (\w+) machines and (\w+) models, with llama\.cpp as the reference\.$"), claim_grid),
 ]
 
+# Claims outside `## Known limitations`: per-section (pattern, derivation) pairs.
+SECTION_CLAIMS = {
+    "Works": [
+        (
+            re.compile(r"^\*\*\[Public benchmarks\]\(/docs/performance\)\*\* - Verified runs next to llama\.cpp, on (\w+) machines and (\w+) models\.$"),
+            claim_works_grid,
+        ),
+    ],
+    "Building now": [
+        (
+            re.compile(
+                r"^\*\*\[Performance: decode, prefill and memory\]\(/docs/performance\)\*\* - "
+                r"Behind llama\.cpp on the same backend on decode and GPU memory everywhere; "
+                r"ahead of it on first token on the small qwen3 models; host memory lower everywhere\.$"
+            ),
+            claim_building_summary,
+        ),
+        (
+            re.compile(
+                r"^\*\*\[Wider benchmark coverage\]\(/docs/performance\)\*\* - "
+                r"The standing grid is filling in: (\w+) machines \(Strix Halo and one RTX PRO 6000 cloud GPU\), "
+                r"(\w+) models measured and Qwen4-35B-A3B pending\.$"
+            ),
+            claim_building_grid,
+        ),
+    ],
+    "Next": [],
+}
+
+_PERF_CLAIM_RE = re.compile(
+    r"\d|\b(" + "|".join(NUMBER_WORDS) + r"|behind|ahead|slower|faster|lower|higher)\b",
+    re.IGNORECASE,
+)
+
 
 def load_gaps(path=GAPS):
     with open(path, "rb") as f:
         return {g["claim"]: g for g in tomllib.load(f).get("gap", [])}
+
+
+def section_bullets(text, heading):
+    """The bullet items of `## <heading>`, with wrapped continuation lines collapsed to one space."""
+    marker = f"## {heading}"
+    start = text.find(marker)
+    if start < 0:
+        raise SystemExit(f"the status page has no {marker!r} section")
+    rest = text[start + len(marker) :]
+    end = rest.find("\n## ")
+    section = rest if end < 0 else rest[:end]
+    bullets = []
+    for raw in section.splitlines():
+        stripped = raw.strip()
+        if stripped.startswith("- "):
+            bullets.append(stripped[2:])
+        elif bullets and raw.startswith((" ", "\t")) and stripped:
+            bullets[-1] = f"{bullets[-1]} {stripped}"
+    if not bullets:
+        raise SystemExit(f"the status page's {marker!r} section holds no bullet lines")
+    return bullets
 
 
 def limitations_from_page(text):
@@ -220,28 +331,16 @@ def limitations_from_page(text):
     The section is the one source of the stated headline numbers, so a page that loses it, or a bullet
     list that stops holding the claims' sentences, fails loudly instead of silently checking nothing.
     """
-    marker = "## Known limitations"
-    start = text.find(marker)
-    if start < 0:
-        raise SystemExit(f"the status page has no {marker!r} section")
-    rest = text[start + len(marker) :]
-    end = rest.find("\n## ")
-    section = rest if end < 0 else rest[:end]
-    lines = [stripped[2:] for line in section.splitlines() if (stripped := line.strip()).startswith("- ")]
-    if not lines:
-        raise SystemExit(f"the status page's {marker!r} section holds no bullet lines")
-    return lines
+    return section_bullets(text, "Known limitations")
 
 
-def run(performance, limitations, gaps):
-    """Return `(checks, failures)`. A failure is a string; `checks` holds every derivation for `--list`."""
-    cs = cells(performance)
+def _evaluate_claims(claims, bullets, cs, performance, gaps, label):
     checks, failures, used = [], [], set()
-    for pattern, derive in CLAIMS:
-        lines = [(line, pattern.match(line)) for line in limitations]
+    for pattern, derive in claims:
+        lines = [(line, pattern.match(line)) for line in bullets]
         lines = [(line, m) for line, m in lines if m]
         if len(lines) != 1:
-            failures.append(f"{len(lines)} limitation lines match the claim {pattern.pattern!r}; exactly one must (the prose changed without its derivation)")
+            failures.append(f"{len(lines)} {label} lines match the claim {pattern.pattern!r}; exactly one must (the prose changed without its derivation)")
             continue
         used.add(lines[0][0])
         for c in derive(lines[0][1], cs, performance):
@@ -253,6 +352,13 @@ def run(performance, limitations, gaps):
                 failures.append(f"{c.claim}: the site states {c.stated}, the data give {c.derived} ({c.derivation})")
             elif not c.reproduces and (gap["stated"] != c.stated or gap["derived"] != c.derived):
                 failures.append(f"{c.claim}: the declared gap says stated {gap['stated']} data {gap['derived']}, now stated {c.stated} data {c.derived}; review the entry")
+    return checks, failures, used
+
+
+def run(performance, limitations, gaps):
+    """Return `(checks, failures)` for the Known limitations bullets."""
+    cs = cells(performance)
+    checks, failures, used = _evaluate_claims(CLAIMS, limitations, cs, performance, gaps, "limitation")
     for line in limitations:
         if line not in used and re.search(r"\d|\b(" + "|".join(NUMBER_WORDS) + r")\b", line):
             failures.append(f"a limitation states a number no claim derives: {line!r}")
@@ -261,10 +367,33 @@ def run(performance, limitations, gaps):
     return checks, failures
 
 
+def run_page(performance, page_text, gaps):
+    """Return `(checks, failures)` over the entire status page: `## Known limitations` plus benchmark and
+    performance claims in `## Works`, `## Building now`, and `## Next`."""
+    cs = cells(performance)
+    limitations = limitations_from_page(page_text)
+    checks, failures, used = _evaluate_claims(CLAIMS, limitations, cs, performance, gaps, "limitation")
+    for line in limitations:
+        if line not in used and re.search(r"\d|\b(" + "|".join(NUMBER_WORDS) + r")\b", line):
+            failures.append(f"a limitation states a number no claim derives: {line!r}")
+    for heading, section_claims in SECTION_CLAIMS.items():
+        bullets = section_bullets(page_text, heading)
+        sec_checks, sec_failures, sec_used = _evaluate_claims(
+            section_claims, bullets, cs, performance, gaps, f"{heading!r}"
+        )
+        checks.extend(sec_checks)
+        failures.extend(sec_failures)
+        for line in bullets:
+            if line not in sec_used and "(/docs/performance)" in line and _PERF_CLAIM_RE.search(line):
+                failures.append(f"a {heading!r} performance bullet states a claim no derivation covers: {line!r}")
+    known = {c.claim for c in checks}
+    failures += [f"known-claim-gaps.toml declares {name!r}, which no claim produces" for name in gaps if name not in known]
+    return checks, failures
+
+
 def main(argv):
     performance = json.loads(PERFORMANCE.read_text())
-    limitations = limitations_from_page(STATUS.read_text())
-    checks, failures = run(performance, limitations, load_gaps())
+    checks, failures = run_page(performance, STATUS.read_text(), load_gaps())
     if "--list" in argv:
         for c in checks:
             status = "reproduces" if c.reproduces else "DOES NOT REPRODUCE"

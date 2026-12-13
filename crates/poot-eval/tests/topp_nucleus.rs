@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::SampleRule;
 use poot_graph_ir::{Builder, TensorType, ValueId};
 use poot_tensor::{DType, HostTensor};
 

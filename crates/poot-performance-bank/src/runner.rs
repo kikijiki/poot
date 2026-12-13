@@ -21,7 +21,7 @@ use poot_graph_plan::test_support::compile_single;
 use poot_graph_plan::{CompileOptions, Target};
 use poot_kernelgen::RegisterTiling;
 use poot_load::packed_safetensors::sha256_digest;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_quant::{PackedPayload, StoredBytes};
 use poot_tensor::{HostTensor, HostView};
@@ -674,7 +674,7 @@ pub(crate) fn packed_format(storage: &str) -> Result<WeightFormat, String> {
 /// magnitude: `random_payload`'s codes, each float factor replaced by `2^-8 .. 2^-5` cycling over the blocks. A
 /// random f16 scale spans `2^-24 .. 65504`, which decodes weights past any narrow dtype's range; a checkpoint's do not.
 fn checkpoint_scaled_payload(format: WeightFormat, shape: [usize; 2], seed: u64) -> PackedPayload {
-    use poot_quant::format::{FieldEncoding, FloatFormat, OperandRole, OperandStorage};
+    use poot_quant::{FieldEncoding, FloatFormat, OperandRole, OperandStorage};
     let base = poot_quant::test_support::packed::random_payload(format, shape, seed);
     let OperandStorage::Blocks(layout) = format.descriptor().storage else {
         return base;

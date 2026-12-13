@@ -168,7 +168,7 @@ mod aie_engine {
             host_bindings: Queried::Known(8),
             instruction_bytes: Queried::Known(1 << 20),
             memory_budget_bytes: Queried::Known(1 << 30),
-            region: poot_target::aie::RegionLimits {
+            region: poot_target::RegionLimits {
                 compute_tiles: Queried::Known(32),
                 tile_input_channels: Queried::Known(2),
                 tile_output_channels: Queried::Known(2),

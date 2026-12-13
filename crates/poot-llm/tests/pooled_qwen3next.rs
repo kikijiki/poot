@@ -127,7 +127,7 @@ fn handle(scale: Option<f32>) -> Arc<ModelHandle> {
     let entry = registry
         .entries()
         .iter()
-        .find(|entry| entry.family == poot_models::qwen3next::FAMILY)
+        .find(|entry| entry.family == poot_models::model::FamilyKey::new("qwen3next"))
         .expect("qwen3next is a shipped family");
     let fixture = poot_models::test_support::family_fixtures::base(entry.family);
     let store = match scale {

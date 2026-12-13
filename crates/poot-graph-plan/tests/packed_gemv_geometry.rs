@@ -15,7 +15,7 @@ use poot_kernelgen::{
     packed_gemv_body_cost, packed_run_sharing,
 };
 use poot_quant::PackedWeight;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_target::calibration::Calibrated;
 use poot_target::{AmdArch, Backend, DeviceCaps, Queried};
 

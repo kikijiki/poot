@@ -285,7 +285,7 @@ pub struct Eqn {
 /// entry of it: the primary result, the validation witnesses, the values handed to other stages, and
 /// the next value of each carried-state buffer. There is no second encoding to keep in step.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OutputKind {
+pub(crate) enum OutputKind {
     /// The primary output (the next-token logits). Exactly one per graph.
     Result,
     /// A bounded F32 validation witness, checked before the result or state is published. The value
@@ -308,11 +308,11 @@ pub enum OutputKind {
 
 /// One entry of a graph's output list: what it publishes, and the value it publishes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GraphOutput {
+pub(crate) struct GraphOutput {
     /// What the entry publishes.
-    pub kind: OutputKind,
+    pub(crate) kind: OutputKind,
     /// The published value.
-    pub value: ValueId,
+    pub(crate) value: ValueId,
 }
 
 /// One validation witness, borrowed from the output list it is declared in.

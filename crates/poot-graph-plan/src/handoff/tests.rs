@@ -692,14 +692,14 @@ fn stores_mix_as_f16(graph: &Graph) -> Result<Graph, EditError> {
     let shape = graph.aval(pair.input).shape.clone();
     let mut edit = graph.edit();
     let mut value = |dtype| {
-        edit.values_mut().push(ValueMeta::new(
+        edit.push_value(ValueMeta::new(
             TensorType::new(shape.clone(), dtype),
             Storage::Device,
             None,
         ))
     };
     let (widened, narrowed) = (value(DType::F32), value(DType::F16));
-    edit.values_mut()[pair.input].aval.dtype = DType::F16;
+    edit.set_value_dtype(pair.input, DType::F16);
     let mut eqns = vec![cast(DType::F32, pair.input, widened)];
     for eqn in graph.eqns() {
         let mut eqn = eqn.clone();
@@ -714,7 +714,7 @@ fn stores_mix_as_f16(graph: &Graph) -> Result<Graph, EditError> {
             eqns.push(cast(DType::F16, pair.output, narrowed));
         }
     }
-    *edit.eqns_mut() = eqns;
+    edit.set_eqns(eqns);
     edit.remap_results(|id| if id == pair.output { narrowed } else { id });
     edit.commit()
 }
@@ -732,7 +732,7 @@ fn rounds_gathered_rows(graph: &Graph) -> Result<Graph, EditError> {
             continue;
         }
         let mut value = |dtype| {
-            edit.values_mut().push(ValueMeta::new(
+            edit.push_value(ValueMeta::new(
                 TensorType::new(aval.shape.clone(), dtype),
                 Storage::Device,
                 None,
@@ -743,7 +743,7 @@ fn rounds_gathered_rows(graph: &Graph) -> Result<Graph, EditError> {
         eqns.push(cast(DType::F32, narrow, wide));
         rounded.insert(eqn.out, wide);
     }
-    *edit.eqns_mut() = eqns;
+    edit.set_eqns(eqns);
     edit.remap_results(|id| rounded.get(&id).copied().unwrap_or(id));
     edit.commit()
 }

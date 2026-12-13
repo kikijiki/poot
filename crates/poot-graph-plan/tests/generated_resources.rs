@@ -9,11 +9,10 @@
 //! imported one (a shipped sampler) take the same path and fail with the same typed refusal.
 
 use poot_graph_ir::{Builder, MatmulPrecision, TensorType};
-use poot_graph_plan::device_validation::ResourceRefusal;
 use poot_graph_plan::test_support::{gpu_caps, gpu_caps_mut};
 use poot_graph_plan::{
     Capability, CompileError, CompileLimits, CompileOptions, KernelChoice, Plan, PlanError,
-    Program, Target, compile,
+    Program, ResourceRefusal, Target, compile,
 };
 use poot_kernel_ir::{Body, Ty};
 use poot_kernelgen::{ContractionSpec, KernelRequest};
@@ -143,7 +142,7 @@ fn imported_sampler_graph() -> poot_graph_ir::Graph {
     let params = b.constant("params", TensorType::f32(vec![1, 3])).unwrap();
     let out = b
         .sample_token(
-            poot_graph_ir::op::SampleRule::Gumbel,
+            poot_graph_ir::SampleRule::Gumbel,
             logits,
             Some(noise),
             Some(params),

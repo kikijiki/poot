@@ -206,10 +206,11 @@ fn caps_at(executor: &dyn Executor, rank: usize) -> DeviceCaps {
     }
 }
 
-/// POOT-1281: `open_split` opens the two named devices as ranks of one coordinator and places them as named: the
-/// placement's wide rank holds the wide device and its narrow rank the narrow one. Over raw Vulkan (wide) and wgpu
-/// (narrow) on one GPU, the prompt runs on the wide rank, which hands its row to the narrow one once, and the
-/// tokens are the recorded ones.
+/// POOT-1281 / POOT-1713 (R2): `open_split` opens the two named devices as ranks of one coordinator and places
+/// them as named: the placement's wide rank holds the wide device and its narrow rank the narrow one. Over raw
+/// Vulkan (wide) and wgpu (narrow) on one GPU (unified-memory or discrete, both reporting the same queried
+/// [`poot_target::PciAddress`] so admission budgets them once against that physical GPU's pool), the prompt runs
+/// on the wide rank, which hands its row to the narrow one once, and the tokens are the recorded ones.
 ///
 /// Mutation: place the narrow rank wide in the split opener (`wide: NARROW, narrow: WIDE`); the wide rank holds
 /// the wgpu device.

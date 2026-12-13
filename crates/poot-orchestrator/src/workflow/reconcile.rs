@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 
+use crate::logging::format_error_chain;
+
 use super::{
     Clock, Context, Db, Duration, HaltKind, LISTING_GRACE_SECS, Pod, PodApi, ReapArgs,
     ReapProtection, Result, anyhow, bail, created_within_listing_grace, delete_pod_confirmed,
@@ -131,7 +133,7 @@ pub(crate) fn record_gone_pods<P: PodApi + ?Sized>(db: &Db, rp: &P) -> Result<Ve
     let pods = rp
         .list_pods()
         .inspect_err(|e| {
-            if is_unauthorized(e) {
+            if is_unauthorized(e.as_ref()) {
                 let _ = db.latch_halt(
                     HaltKind::Key,
                     &format!("Runpod answered 401 on list_pods: {e:#}"),
@@ -210,7 +212,7 @@ fn list_foreign_pods<P: PodApi + ?Sized>(
 ) -> Result<()> {
     let owner = db.pod_owner_prefix()?;
     let listing = list_for_reap(rp, now_secs()).inspect_err(|e| {
-        if is_unauthorized(e) {
+        if is_unauthorized(e.as_ref()) {
             let _ = db.latch_halt(
                 HaltKind::Key,
                 &format!("Runpod answered 401 on list_pods: {e:#}"),
@@ -258,7 +260,7 @@ pub(crate) fn reap<P: PodApi + ?Sized>(db: &Db, rp: &P, force: bool) -> Result<u
         db,
         rp,
         &list_for_reap(rp, now_secs()).inspect_err(|e| {
-            if is_unauthorized(e) {
+            if is_unauthorized(e.as_ref()) {
                 let _ = db.latch_halt(
                     HaltKind::Key,
                     &format!("Runpod answered 401 on list_pods: {e:#}"),
@@ -436,7 +438,8 @@ fn delete_known<P: PodApi + ?Sized>(
             deleted.insert(id.clone());
             if let Err(e) = db.pod_confirmed_deleted(id, now) {
                 log(format!(
-                    "  pod {id} is deleted but not recorded so yet: {e:#}"
+                    "  pod {id} is deleted but not recorded so yet: {}",
+                    format_error_chain(&e),
                 ));
                 return true;
             }

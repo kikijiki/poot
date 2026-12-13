@@ -61,8 +61,14 @@ fn nz(n: usize) -> NonZeroUsize {
 // ---------------------------------------------------------------------------------------------
 
 const FAMILIES: [(&str, FamilyKey); 2] = [
-    ("gdn (qwen3next)", poot_models::qwen3next::FAMILY),
-    ("mamba2 (nemotron_h)", poot_models::nemotron_h::FAMILY),
+    (
+        "gdn (qwen3next)",
+        poot_models::model::FamilyKey::new("qwen3next"),
+    ),
+    (
+        "mamba2 (nemotron_h)",
+        poot_models::model::FamilyKey::new("nemotron_h"),
+    ),
 ];
 
 fn entry(family: FamilyKey) -> FamilyEntry {
@@ -855,7 +861,7 @@ fn a_gdn_fixture_speculates_with_prompt_lookup_without_diverging_from_greedy_wgp
     write_checkpoint(
         &dir,
         &poot_models::test_support::family_fixtures::base(
-            entry(poot_models::qwen3next::FAMILY).family,
+            entry(poot_models::model::FamilyKey::new("qwen3next")).family,
         ),
     );
     let handle = Arc::new(

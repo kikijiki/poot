@@ -335,11 +335,12 @@ pub enum InvalidOptions {
     /// A width split names its wide device: `auto` picks by presence and never picks an NPU.
     #[error("a width split names its wide device; auto is not one")]
     WideDeviceUnnamed,
-    /// Both devices of a width split have memory of their own, and nothing shows them to be two GPUs.
+    /// Both devices of a width split have memory of their own, and at least one reports no physical PCI
+    /// address, so admission cannot tell whether they are two GPUs or one GPU opened twice.
     #[error(
-        "the wide device ({wide}) and the narrow device ({narrow}) each have memory of their own, and nothing shows \
-         they are two GPUs: one GPU opened as both would be admitted against all its free memory twice. A width \
-         split takes at most one such device."
+        "the wide device ({wide}) and the narrow device ({narrow}) each have memory of their own, and at least one \
+         reports no physical PCI address: without physical device identity, one GPU opened as both cannot be \
+         distinguished from two GPUs and would be admitted against all its free memory twice"
     )]
     SplitOverTwoOwnMemories {
         /// The wide device's backend, as `--backend` spells it.

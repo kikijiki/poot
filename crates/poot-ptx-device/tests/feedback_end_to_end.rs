@@ -20,7 +20,7 @@ use poot_graph_ir::{Builder, IndexRange, MatmulPrecision, Slot, TensorType};
 use poot_graph_plan::{CompileLimits, RegisterProbe};
 use poot_ptx_device::PtxDevice;
 use poot_quant::PackedPayload;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::weights::{WeightEntry, WeightStore};
 use poot_runtime_common::DeviceBackend;
 use poot_target::KernelCompiler;

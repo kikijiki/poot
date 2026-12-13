@@ -26,7 +26,7 @@ use poot_models::model::Model;
 use poot_models::registry::Registry;
 use poot_models::test_support::weight_map;
 use poot_quant::weights::WeightStore;
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_tensor::HostTensor;

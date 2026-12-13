@@ -459,7 +459,7 @@ pub(super) fn contraction_chunks(
 }
 
 /// The work each tile of `tiling` does in one invocation, in the unit of
-/// [`poot_target::aie::RegionLimits::core_work_per_run`]. Every output element the tile computes in one
+/// [`poot_target::RegionLimits::core_work_per_run`]. Every output element the tile computes in one
 /// invocation costs its `k` multiply-adds plus `2 * k_steps` per-run loop overhead.
 fn core_work(tiling: ContractionTiling) -> u64 {
     let out_per_tile = (tiling.b_per_tile() as u64)

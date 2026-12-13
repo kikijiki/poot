@@ -4,18 +4,9 @@ use super::{
     row_major_strides, slice_dtype,
 };
 
-/// Fused RoPE (rotary position embedding): one dispatch replacing the `slice/slice/neg/concat/mul/mul/add`
-/// (`+slice/concat` for partial) chain traced by `ops::rope_partial`. f32; see [`rope_dt`].
-pub fn rope(
-    name: &str,
-    x_shape: &[usize],
-    cos_shape: &[usize],
-    rot: usize,
-) -> Result<Body, KernelGenError> {
-    rope_dt(name, Ty::F32, x_shape, cos_shape, rot)
-}
-
-/// [`rope`] in storage dtype `dt`. Inputs `[x, cos, sin]`, output shape == `x_shape`. One thread per output
+/// Fused RoPE (rotary position embedding) in storage dtype `dt`: one dispatch replacing the
+/// `slice/slice/neg/concat/mul/mul/add` (`+slice/concat` for partial) chain traced by `ops::rope_partial`.
+/// Inputs `[x, cos, sin]`, output shape == `x_shape`. One thread per output
 /// element `i` (1-D grid, wg=1 like [`concat2_dt`]). Let `j = coord[last]` be the element's position in the
 /// head dim, `half = rot/2`. GPT-NeoX / HF half-split rotate:
 ///   `j >= rot`      : `out[i] = x[i]`                          (passthrough, only when `rot < D`)
@@ -26,7 +17,7 @@ pub fn rope(
 /// matches the un-fused chain to float-reorder tolerance. `x`'s last-axis stride is 1, so the partner
 /// element is at linear index `i +/- half`. Coord unravel uses div/mul/sub, never `urem` (the NVPTX i64
 /// remainder miscompiles for a large dividend; see `emit_view_offset`).
-pub fn rope_dt(
+pub(crate) fn rope_dt(
     name: &str,
     dt: Ty,
     x_shape: &[usize],

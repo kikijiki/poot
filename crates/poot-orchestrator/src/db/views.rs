@@ -4,12 +4,11 @@
 
 use std::collections::HashSet;
 
-use anyhow::Result;
 use rusqlite::params;
 
 use crate::clock::iso_from_secs;
 use crate::db::attempts::FailureCause;
-use crate::db::{Db, JobKind, JobState, PoolJob};
+use crate::db::{Db, JobKind, JobState, PoolJob, PoolPod, Result};
 
 /// A plan as the dashboard shows a run: its jobs summed up.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -51,6 +50,14 @@ pub(crate) struct CapacityWait {
     pub waited_min: u64,
     pub retry_secs: u64,
     pub price_cap: Option<f64>,
+}
+
+/// One timeline event recorded for a pool pod (excluding internal `pod_shape` snapshots).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PodEventRow {
+    pub at: i64,
+    pub kind: String,
+    pub detail: Option<String>,
 }
 
 impl Db {
@@ -199,6 +206,130 @@ impl Db {
     /// Pods replaced after a fault under the plan `plan_id`.
     pub(crate) fn replacements_of_plan(&self, plan_id: &str) -> Result<usize> {
         self.pod_fault_attempts("j.plan_id = ?1", plan_id)
+    }
+
+    /// Historical expected start time `E[S_c]` for `class_id` from `pods` and `pod_events` (design 7), or
+    /// `None` when no pods of this class have been recorded yet.
+    pub(crate) fn class_expected_start_secs(&self, class_id: &str) -> Result<Option<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, p.created_at,
+                    (SELECT MIN(e.at) FROM pod_events e
+                     WHERE e.pod_id = p.id AND e.kind IN ('probe_ok', 'idle')) AS ready_at
+             FROM pods p
+             WHERE p.managed_by = 'pool' AND p.class_id = ?1",
+        )?;
+        let rows: Vec<(String, String, Option<i64>)> = stmt
+            .query_map(params![class_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut boot_ok = Vec::new();
+        let mut reached_idle = 0usize;
+        for (_, created_iso, ready_at) in &rows {
+            if let Some(ready) = ready_at {
+                reached_idle += 1;
+                if let Some(created) = crate::clock::secs_from_iso(created_iso) {
+                    let delta = (*ready - created).max(60);
+                    boot_ok.push(delta);
+                }
+            }
+        }
+        let fallback = self
+            .gpu_classes()?
+            .get(class_id)
+            .map(|c| c.boot_deadline_secs)
+            .unwrap_or(1200);
+        Ok(Some(crate::plan::expected_start_secs_formula(
+            &boot_ok,
+            rows.len(),
+            reached_idle,
+            fallback,
+        )))
+    }
+
+    /// Pool pods (`managed_by = 'pool'`), live first then newest terminated, up to `limit`.
+    pub(crate) fn all_pool_pods(&self, limit: usize) -> Result<Vec<PoolPod>> {
+        self.query_pool_pods(&format!(
+            "WHERE managed_by = 'pool'
+             ORDER BY CASE WHEN pool_state = 'terminated' THEN 1 ELSE 0 END,
+                      created_at DESC, id DESC
+             LIMIT {}",
+            limit as i64
+        ))
+    }
+
+    /// The latest `limit` events recorded for `pod_id` (excluding internal `pod_shape` snapshots),
+    /// returned oldest first.
+    pub(crate) fn pod_events_of(&self, pod_id: &str, limit: usize) -> Result<Vec<PodEventRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT at, kind, detail FROM pod_events
+             WHERE pod_id = ?1 AND kind != 'pod_shape'
+             ORDER BY at DESC, id DESC LIMIT ?2",
+        )?;
+        let mut rows: Vec<PodEventRow> = stmt
+            .query_map(params![pod_id, limit as i64], |row| {
+                Ok(PodEventRow {
+                    at: row.get(0)?,
+                    kind: row.get(1)?,
+                    detail: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Distinct plan ids with spend or job records, newest activity first.
+    pub(crate) fn budget_plan_ids(&self, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT plan_id FROM (
+                 SELECT plan_id, MAX(created_at) AS ts FROM budgets GROUP BY plan_id
+                 UNION ALL
+                 SELECT plan_id, MAX(updated_at) AS ts FROM jobs GROUP BY plan_id
+                 UNION ALL
+                 SELECT run_id AS plan_id, MAX(held_from) AS ts FROM pod_holders GROUP BY run_id
+                 UNION ALL
+                 SELECT plan_id, MAX(sent_at) AS ts FROM create_intents GROUP BY plan_id
+             )
+             GROUP BY plan_id
+             ORDER BY MAX(ts) DESC, plan_id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Remaining USD liability of `plan_id` at `now`: open holder spans on live ledger pods plus open create intents.
+    pub(crate) fn plan_liability(&self, plan_id: &str, now: i64) -> Result<f64> {
+        let holds_liability: f64 = self
+            .spend_holds(Some(plan_id), None)?
+            .iter()
+            .filter(|h| h.held_until.is_none() && h.deleted_at.is_none())
+            .map(|h| h.remaining_commitment(now))
+            .sum();
+        let intents_liability: f64 = self
+            .open_intents()?
+            .iter()
+            .filter(|i| i.plan_id == plan_id)
+            .map(|i| i.liability())
+            .sum();
+        Ok(holds_liability + intents_liability)
+    }
+
+    /// Total remaining USD liability across all live ledger pods and open create intents at `now`.
+    pub(crate) fn total_live_liability(&self, now: i64) -> Result<f64> {
+        let live: f64 = self
+            .spend_live_pods()?
+            .iter()
+            .map(|pod| pod.remaining_commitment(now))
+            .sum();
+        let open: f64 = self.open_intents()?.iter().map(|i| i.liability()).sum();
+        Ok(live + open)
     }
 
     fn pod_fault_attempts(&self, condition: &str, arg: impl rusqlite::ToSql) -> Result<usize> {

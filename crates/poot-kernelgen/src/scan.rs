@@ -81,7 +81,7 @@ impl ScanSpec {
     }
 
     /// Workgroups along the state-column axis per head: the columns divided into workgroup-sized blocks.
-    pub fn col_blocks(&self) -> usize {
+    pub(crate) fn col_blocks(&self) -> usize {
         self.width.div_ceil(self.state_cols())
     }
 

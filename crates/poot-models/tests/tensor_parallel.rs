@@ -12,8 +12,8 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
 use poot_eval::{EvalOptions, Value, eval};
+use poot_graph_ir::Builder;
 use poot_graph_ir::analysis::Tier2Class;
-use poot_graph_ir::builder::Builder;
 use poot_graph_ir::{ComputedConst, Graph, Slot, SlotKey, StateRole, Storage, TensorType, ValueId};
 use poot_graph_ir::{ElementwiseBinOp, MatmulPrecision, RedOp};
 use poot_graph_plan::{
@@ -25,7 +25,7 @@ use poot_graph_plan::{
 use poot_models::model::{KV_BLOCK, LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, paged_step, step};
 use poot_models::test_support::weight_map::MappedModel;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_quant::{PackedPayload, PackedWeight, SourceRole};
 use poot_target::{Backend, TargetId};

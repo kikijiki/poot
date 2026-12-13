@@ -24,9 +24,9 @@ mod scalar;
 mod view;
 
 pub(crate) use integer::*;
-pub use pointwise::*;
+pub(crate) use pointwise::*;
 pub use program::*;
-pub use row::*;
+pub(crate) use row::*;
 pub use scalar::*;
 pub(crate) use view::*;
 

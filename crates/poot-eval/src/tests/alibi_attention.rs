@@ -11,10 +11,10 @@
 use crate::{EvalOptions, Value, eval};
 use poot_graph_ir::Atom;
 use poot_graph_ir::AttentionAttrs;
-use poot_graph_ir::builder::{Builder, Traced};
-use poot_graph_ir::op::OpKind;
+use poot_graph_ir::OpKind;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::attention_masked;
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::{Builder, Traced};
 use poot_tensor::HostTensor;
 use std::collections::HashMap;
 
@@ -611,7 +611,7 @@ fn flash_decode_rejects_bad_mask_head_axis() {
     let mi = mask.id();
     let g = b.finish(out).unwrap();
     let refused = poot_graph_ir::test_support::graph_fixtures::derive(&g, |draft| {
-        draft.values_mut()[mi].aval.shape = vec![1, 2, 1, cap]; // 2 is neither 1 nor Hq=4
+        draft.value_meta_mut(mi).aval.shape = vec![1, 2, 1, cap]; // 2 is neither 1 nor Hq=4
     })
     .unwrap_err();
     assert!(

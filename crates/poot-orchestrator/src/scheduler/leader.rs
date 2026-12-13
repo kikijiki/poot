@@ -11,10 +11,7 @@
 //!   (`now - heartbeat_at > LEADER_STALE_SECS`), latch [`HaltKind::LeaderUnknown`] (refusing creates and
 //!   extensions while leaving existing pods to their deadlines and the watchdog) and refuse to schedule.
 
-use anyhow::Result;
-
-use crate::db::OwnerLiveness;
-use crate::db::{Db, ExecOwner, HaltKind, SchedulerLeader};
+use crate::db::{Db, ExecOwner, HaltKind, OwnerLiveness, Result, SchedulerLeader};
 
 /// How old a recorded leader heartbeat must be before an [`OwnerLiveness::Unknown`] holder triggers
 /// [`HaltKind::LeaderUnknown`] instead of a plain refusal (3 minutes = 6 missed 30 s scheduler ticks).

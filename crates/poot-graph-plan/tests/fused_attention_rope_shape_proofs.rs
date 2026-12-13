@@ -4,11 +4,11 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::analysis::dispatch_count;
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, OpKind};
 use poot_graph_ir::ops::{attention_masked, attention_prefill};
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, OpKind};
 use poot_graph_ir::{Graph, ValueId};
 use poot_graph_plan::test_support::plan_eqn;
 use poot_target::AmdArch;

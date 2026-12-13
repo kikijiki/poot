@@ -105,7 +105,7 @@ pub enum CheckpointLoadError {
         /// The `adapter_config.json` key.
         field: &'static str,
     },
-    /// [`crate::gguf::weight_format_of`] has no [`poot_quant::format::WeightFormat`] for this ggml
+    /// [`crate::gguf::weight_format_of`] has no [`poot_quant::WeightFormat`] for this ggml
     /// type: a removed legacy id, or a real ggml scheme with no packed path (ADR-0103 decision 2).
     #[error("gguf tensor {tensor:?}: unsupported ggml type {ggml_type}")]
     UnsupportedGgufType {

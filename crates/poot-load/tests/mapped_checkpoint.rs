@@ -14,11 +14,11 @@ use std::path::Path;
 
 use poot_load::CheckpointLoadError;
 use poot_load::gguf::{GgufIndex, read_gguf, write_gguf};
-use poot_quant::format::{OperandStorage, WeightFormat};
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_quant::{
     MapError, PackedWeightError, PayloadReadError, ReadError, SourceRole, StoredBytes,
 };
+use poot_quant::{OperandStorage, WeightFormat};
 use poot_tensor::DType;
 
 const GGML_F32: u32 = 0;

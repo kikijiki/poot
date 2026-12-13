@@ -237,11 +237,6 @@ pub struct Ledger {
 
 #[cfg(any(test, feature = "test-support"))]
 impl Ledger {
-    /// What is charged now.
-    pub fn charged(&self) -> Charged {
-        self.meter.charged()
-    }
-
     /// Every reservation and release so far, in order.
     pub fn events(&self) -> Vec<LedgerEvent> {
         self.meter.events()

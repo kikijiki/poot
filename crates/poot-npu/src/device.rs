@@ -47,7 +47,7 @@ use poot_runtime_common::link_calibration::{
 };
 use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters};
 use poot_target::ArgAccess;
-use poot_target::aie::RegionLimits;
+use poot_target::RegionLimits;
 use poot_target::{
     AieCaps, AieElement, AieTargetId, BufferStorage, LinkCalibration, MemoryDomain, MemoryTopology,
     Queried, ShareMechanism, StepWidths, TargetId,

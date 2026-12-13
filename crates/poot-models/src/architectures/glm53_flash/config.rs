@@ -20,7 +20,7 @@ use crate::registry::RawConfig;
 
 /// A layer's token mixer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mixer {
+pub(crate) enum Mixer {
     /// Kimi Delta Attention: a gated delta rule over a carried matrix state (`linear_attention`).
     Kda,
     /// DeepSeek sparse attention over a latent cache with a pooled indexer
@@ -30,7 +30,7 @@ pub enum Mixer {
 
 /// A layer's feed-forward block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ffn {
+pub(crate) enum Ffn {
     /// One gated feed-forward block of `intermediate_size`.
     Dense,
     /// The routed experts and the shared expert.
@@ -39,16 +39,16 @@ pub enum Ffn {
 
 /// One layer's kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LayerKind {
+pub(crate) struct LayerKind {
     /// The layer's token mixer.
-    pub mixer: Mixer,
+    pub(crate) mixer: Mixer,
     /// The layer's feed-forward block.
-    pub ffn: Ffn,
+    pub(crate) ffn: Ffn,
 }
 
 /// GLM-5.3-Flash's config.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Glm53Config {
+pub(crate) struct Glm53Config {
     pub(super) vocab: usize,
     pub(super) width: usize,
     pub(super) max_positions: usize,
@@ -73,15 +73,15 @@ pub struct Glm53Config {
 /// `Glm5NextDecoderLayer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct MtpLayers {
-    pub count: usize,
-    pub ffn: Ffn,
+    pub(crate) count: usize,
+    pub(crate) ffn: Ffn,
 }
 
 /// The dense feed-forward block: its width and gate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct DenseDims {
-    pub inter: usize,
-    pub glu: Glu,
+    pub(crate) inter: usize,
+    pub(crate) glu: Glu,
 }
 
 /// The text tower's config of an HF `glm5_next` config: `text_config`, with the token ids and the
@@ -109,7 +109,7 @@ fn text_config(config: &serde_json::Value) -> Result<serde_json::Value, ModelErr
 impl Glm53Config {
     /// Reads the typed config from an HF `config.json` (the family is HF-only: a GGUF is refused as
     /// `Unsupported`); the per-layer schedule comes from `layer_types` and the dense-layer prefix.
-    pub fn from_raw(raw: &RawConfig<'_>) -> Result<Self, ModelError> {
+    pub(crate) fn from_raw(raw: &RawConfig<'_>) -> Result<Self, ModelError> {
         // The family is HF-only: a GGUF never names it.
         let RawConfig::HfJson {
             config, generation, ..

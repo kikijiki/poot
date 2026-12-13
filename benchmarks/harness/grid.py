@@ -114,7 +114,8 @@ def load_cells(grid, manifest):
 
 
 def verified_isls(performance, hardware, cell, repeats):
-    """The context lengths at which the page data holds a latest, verified point of the cell with enough repeats."""
+    """The context lengths at which the page data holds a latest, verified single-stream point of the cell with
+    enough repeats (serve points carrying `concurrency` never satisfy a decode-curve cell)."""
     for entry in performance["hardware"]:
         if entry["id"] == hardware:
             return {
@@ -122,6 +123,7 @@ def verified_isls(performance, hardware, cell, repeats):
                 for point in entry["points"]
                 if point["latest"]
                 and point["verified"]
+                and point.get("concurrency") is None
                 and point["repeats"] >= repeats
                 and (point["model"], point["framework"], point["backend"]) == (cell.model, cell.framework, cell.backend)
             }

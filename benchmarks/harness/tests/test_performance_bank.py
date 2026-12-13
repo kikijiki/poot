@@ -36,6 +36,7 @@ class BankRoot(unittest.TestCase):
         self.root = Path(self._tmp.name) / "performance-bank"
         shutil.copytree(bank.BANK_ROOT, self.root)
         shutil.copytree(committed_bank(), self.root, dirs_exist_ok=True)
+        shutil.copy(bank.committed_noisy_path(), self.root / bank.NOISY_FILE_NAME)
 
     def cases(self):
         return bank.load_json(self.root / "cases.json")
@@ -390,11 +391,79 @@ class SpreadTests(BankRoot):
 
     def test_a_noisy_baseline_is_flagged_and_a_quiet_one_is_not(self):
         base = bank.load_json(self.root / self.entry("dense-decode-gemv", "wgpu")["receipt"])
-        def with_samples(values):
-            return {**base, "cells": {"kernel": {"repeats": [
-                {"status": "ok", "metrics": {bank.KERNEL_METRIC: v}} for v in values]}}}
-        self.assertTrue(bank.spread_of(with_samples([100, 130, 100, 100, 100]))["exceeds_max_uncertainty"])
-        self.assertFalse(bank.spread_of(with_samples([100, 101, 100, 100, 100]))["exceeds_max_uncertainty"])
+
+        def with_samples(wall_values, dev_values=None):
+            cells = {
+                "kernel": {
+                    "repeats": [{"status": "ok", "metrics": {bank.KERNEL_METRIC: v}} for v in wall_values]
+                }
+            }
+            if dev_values is not None:
+                cells["device"] = {
+                    "repeats": [{"status": "ok", "metrics": {bank.DEVICE_METRIC: v}} for v in dev_values]
+                }
+            return {**base, "cells": cells}
+
+        noisy_wall = bank.spread_of(with_samples([100, 130, 100, 100, 100]))
+        self.assertTrue(noisy_wall["exceeds_max_uncertainty"])
+        self.assertIsNone(noisy_wall["device_spread"])
+        self.assertIsNone(noisy_wall["device_exceeds_max_uncertainty"])
+
+        quiet_wall = bank.spread_of(with_samples([100, 101, 100, 100, 100]))
+        self.assertFalse(quiet_wall["exceeds_max_uncertainty"])
+
+        # Quiet wall time beside noisy device time must still flag device_exceeds_max_uncertainty.
+        noisy_dev = bank.spread_of(with_samples([100, 101, 100, 100, 100], [40, 50, 40, 40, 40]))
+        self.assertFalse(noisy_dev["exceeds_max_uncertainty"])
+        self.assertEqual(noisy_dev["device_spread"], 0.25)
+        self.assertTrue(noisy_dev["device_exceeds_max_uncertainty"])
+
+        quiet_both = bank.spread_of(with_samples([100, 101, 100, 100, 100], [40, 40.5, 40, 40, 40]))
+        self.assertFalse(quiet_both["exceeds_max_uncertainty"])
+        self.assertFalse(quiet_both["device_exceeds_max_uncertainty"])
+
+    def test_an_unlisted_noisy_wall_or_device_baseline_is_refused(self):
+        # Removing the exception list refuses both wall-noisy and device-only-noisy committed baselines.
+        (self.root / bank.NOISY_FILE_NAME).unlink()
+        errors = self.errors()
+        self.assertTrue(
+            any("('dense-decode-gemv', 'wgpu')" in e and "wall spread" in e for e in errors),
+            errors,
+        )
+        # dense-decode-gemv on ptx has quiet wall spread (0.0392) but noisy device spread (0.1954).
+        self.assertTrue(
+            any("('dense-decode-gemv', 'ptx')" in e and "device spread" in e for e in errors),
+            errors,
+        )
+
+    def test_a_stale_noisy_baseline_entry_is_refused(self):
+        # Quiet repeats on a baseline still listed in known-noisy-baselines.toml must fail as stale.
+        quiet_wall = [100.0 + 0.1 * i for i in range(9)]
+        quiet_dev = [40.0 + 0.1 * i for i in range(9)]
+
+        def make_quiet(rec):
+            rec["cells"]["kernel"]["repeats"] = [
+                {"slot": i, "status": "ok", "metrics": {bank.KERNEL_METRIC: v}} for i, v in enumerate(quiet_wall)
+            ]
+            rec["cells"]["device"]["repeats"] = [
+                {"slot": i, "status": "ok", "metrics": {bank.DEVICE_METRIC: v}} for i, v in enumerate(quiet_dev)
+            ]
+
+        self.edit_receipt("dense-decode-gemv", "wgpu", make_quiet)
+        rec = bank.load_json(self.root / self.entry("dense-decode-gemv", "wgpu")["receipt"])
+        case_def = next(c for c in self.cases()["cases"] if c["id"] == "dense-decode-gemv")
+        self.edit_entry("dense-decode-gemv", "wgpu", **bank.derived_of(case_def, rec))
+        errors = self.errors()
+        self.assertTrue(
+            any("('dense-decode-gemv', 'wgpu')" in e and "no longer exceeds max_uncertainty" in e for e in errors),
+            errors,
+        )
+
+    def test_a_claimed_device_spread_mismatch_is_refused(self):
+        self.edit_entry("dense-decode-gemv", "ptx", device_spread=0.001, device_exceeds_max_uncertainty=False)
+        errors = self.errors()
+        self.assertTrue(any("device_spread is 0.001" in e for e in errors), errors)
+        self.assertTrue(any("device_exceeds_max_uncertainty is False" in e for e in errors), errors)
 
 
 class ThroughputTests(BankRoot):
@@ -501,8 +570,9 @@ class ReceiptTests(BankRoot):
         self.assertTrue(any("claimed command is not the checked-in bank command" in e for e in self.errors()))
 
 
-def fake_runner(case, backend, *, observed=None, device_us=None):
+def fake_runner(case, backend, *, observed=None, wall_us=None, device_us=None):
     """What a backend example writes: raw measurement and what it executed, with no identity of its own."""
+    wall_samples = [100.0 + 0.1 * i for i in range(9)] if wall_us is None else list(wall_us)
 
     def run(command, *, cwd, env, check):
         out = Path(cwd) / command[command.index("--out") + 1]
@@ -532,7 +602,7 @@ def fake_runner(case, backend, *, observed=None, device_us=None):
                     "reference": {"provenance": "independent-golden", "agrees": True},
                     "cells": {
                         "kernel": {"repeats": [
-                            {"slot": i, "status": "ok", "metrics": {bank.KERNEL_METRIC: 100.0 + i}} for i in range(9)
+                            {"slot": i, "status": "ok", "metrics": {bank.KERNEL_METRIC: v}} for i, v in enumerate(wall_samples)
                         ]},
                         **({"device": {"repeats": [
                             {"slot": i, "status": "ok", "metrics": {bank.DEVICE_METRIC: v}} for i, v in enumerate(device_us)
@@ -581,19 +651,27 @@ class RecordTests(unittest.TestCase):
         self.assertNotIn("hardware", receipt)
         entry = next(e for e in bank.load_json(self.root / "receipts.json")["entries"]
                      if (e["case"], e["backend"]) == ("dense-decode-gemv", "wgpu"))
-        self.assertEqual(entry["spread"], round(8 / 104, 4))
-        # 2 * 1 * 2048 * 2048 FLOP over the 104 us median repeat.
-        self.assertEqual(entry["tflop_per_s"], round(2 * 2048 * 2048 / 104e-6 / 1e12, 4))
+        self.assertEqual(entry["spread"], round(0.8 / 100.4, 4))
+        # 2 * 1 * 2048 * 2048 FLOP over the 100.4 us median repeat.
+        self.assertEqual(entry["tflop_per_s"], round(2 * 2048 * 2048 / 100.4e-6 / 1e12, 4))
 
-    def test_a_device_cell_derives_its_own_throughput_beside_the_wall_one(self):
-        self.record(run=fake_runner("dense-decode-gemv", "wgpu", device_us=[40.0 + i for i in range(9)]))
+    def test_a_device_cell_derives_its_own_throughput_and_spread_beside_the_wall_one(self):
+        self.record(run=fake_runner("dense-decode-gemv", "wgpu", device_us=[40.0 + 0.1 * i for i in range(9)]))
 
         self.assertEqual(bank.validate_bank(self.root), [])
         entry = next(e for e in bank.load_json(self.root / "receipts.json")["entries"]
                      if (e["case"], e["backend"]) == ("dense-decode-gemv", "wgpu"))
         flop = 2 * 2048 * 2048
-        self.assertEqual(entry["tflop_per_s"], round(flop / 104e-6 / 1e12, 4))
-        self.assertEqual(entry["device_tflop_per_s"], round(flop / 44e-6 / 1e12, 4))
+        self.assertEqual(entry["tflop_per_s"], round(flop / 100.4e-6 / 1e12, 4))
+        self.assertEqual(entry["device_tflop_per_s"], round(flop / 40.4e-6 / 1e12, 4))
+        self.assertEqual(entry["device_spread"], round(0.8 / 40.4, 4))
+        self.assertFalse(entry["device_exceeds_max_uncertainty"])
+
+    def test_a_recorded_noisy_baseline_is_refused_unless_listed(self):
+        # Quiet wall time, noisy device time -> validate_bank refuses unless explicitly listed.
+        self.record(run=fake_runner("dense-decode-gemv", "wgpu", device_us=[40.0 + i for i in range(9)]))
+        errors = bank.validate_bank(self.root)
+        self.assertTrue(any("exceeds max_uncertainty" in e and "device spread" in e for e in errors), errors)
 
     def test_a_receipt_without_a_device_cell_states_no_device_throughput(self):
         self.record()

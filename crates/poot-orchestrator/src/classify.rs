@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use crate::gather::GatherResult;
 
 /// A failure on THIS machine (a name the orchestrator cannot parse, a file it cannot write), not the pod's: the pod
 /// is fine and may hold the only copy of the results. It is never retried or counted toward the identical
@@ -111,7 +111,7 @@ pub(crate) fn record_failed_cell(
     model: &str,
     scenario: &str,
     reason: &str,
-) -> Result<()> {
+) -> GatherResult<()> {
     // Its only row is an error, so it is a failed set (see `gather::failed_dir`).
     let set = crate::gather::failed_dir(results).join(crate::gather::canonical_dir(dir, None)?);
     std::fs::create_dir_all(&set)?;

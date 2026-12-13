@@ -852,8 +852,9 @@ mod tests {
         let err = db.admit_gpu_class(&mutated, now + 5).unwrap_err();
         assert!(
             matches!(
-                err.downcast_ref::<ClassShapeError>(),
-                Some(ClassShapeError::ActiveMismatch { class_id, .. }) if class_id == "shared-named"
+                err,
+                crate::db::DbError::ClassShape(ClassShapeError::ActiveMismatch { ref class_id, .. })
+                    if class_id == "shared-named"
             ),
             "expected ClassShapeError::ActiveMismatch, got {err:#}"
         );

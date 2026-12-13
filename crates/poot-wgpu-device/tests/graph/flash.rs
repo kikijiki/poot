@@ -42,7 +42,7 @@ fn flash_decode_gpu_matches_cpu() {
     // The traced decode attention chain, which `compile` fuses into `Attention` and the planner
     // lowers to the generated attention kernel, matches CPU eval of the same graph (`attention_masked`). GQA with Hq=4/Hkv=2 (n_rep=2), cap=3 with the last position masked
     // out, D=4, scale=0.5.
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -106,7 +106,7 @@ fn attention_decode_matches_cpu() {
     // A traced decode attention compiles to `Attention`, which the planner lowers to the generated attention
     // kernel (online softmax, partials in LDS). Confirm the compiled choice is that kernel and `gpu.run == eval` (== attention_masked) over a couple
     // of head dims, with the last KV position masked out.
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -202,7 +202,7 @@ fn attention_decode_matches_cpu() {
 /// 128-lane tiling: max abs diff 0.149).
 #[test]
 fn attention_over_many_key_tiles_matches_cpu() {
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     // (batch, hq, hkv, prefill, d): a decode row has one query; a prefill row has as many queries as keys.
     let rows: [(usize, usize, usize, bool, usize); 4] = [
         (1, 4, 2, false, 64),
@@ -326,7 +326,7 @@ fn attention_over_many_key_tiles_matches_cpu() {
 /// `Lk` reads the wrong plane offset and goes red.
 #[test]
 fn attention_prefill_into_a_cache_matches_cpu() {
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let (hq, hkv, lq, lk, d) = (4usize, 2usize, 3usize, 8usize, 16usize);
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -407,7 +407,7 @@ fn attention_batched_decode_matches_cpu() {
     // attention, confirm the planner chose the generated kernel, and check `gpu.run == eval`
     // (== attention_masked per batch row) over random shapes. B=1 is covered by
     // `attention_decode_matches_cpu`.
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -527,7 +527,7 @@ fn attention_prefill_matches_cpu() {
     // A traced prefill attention compiles to `Attention`, which the planner lowers to the generated attention
     // kernel (online softmax, partials in LDS, one workgroup per (head, row) on a 2-D grid). Confirm the
     // compiled choice is that kernel and `gpu.run == eval` (== attention_prefill) with a causal mask.
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -615,7 +615,7 @@ fn attention_prefill_d512_matches_cpu() {
     // LDS partials from the device's workgroup memory (a few lanes at D=512), so the planner must choose it
     // for a D=512 prefill (not reject it), and the kernel must be correct (gpu.run == eval). Small L/Hq keeps the run
     // fast; varied random inputs so an indexing bug or near-tie shows in max_abs/max_rel.
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -707,7 +707,7 @@ fn synthesized_production_kernels_random_shapes_match_cpu() {
     // since a synthesized-only shape-dependent bug (partial tiles, ragged KV, a coarsening edge) would slip past the
     // fixed-shape `synthesized_*` tests. gpu.run == eval (== the materialized op definition) for dense tiled
     // GEMM, flash decode and flash prefill over random shapes.
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -932,7 +932,7 @@ fn flash_decode_batched_gpu_matches_cpu() {
     // workgroup per (batch,head)) on the wgpu executor == CPU eval (== attention_masked per batch row). Random
     // shapes, compiled from the traced decomposition. No numeric NVPTX flash receipt exists
     // (the old `--decode-batched-flash-check` CLI mode was retired with the rest of that CLI, card 549).
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -1047,7 +1047,7 @@ fn flash_decode_plan_selection() {
     // 259: the broadcast `[1,1,1,cap]` and the per-head `[1,Hq,1,cap]` (ALiBi) masks are different
     // requests, since a wrong mask stride is a silently wrong mask read on the shared path every non-ALiBi
     // arch uses.
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     use poot_target::Backend;
     let choice_for_mask = |mask_heads: usize, backend| {
         let (hq, hkv, cap, d) = (4usize, 2usize, 3usize, 4usize);
@@ -1106,7 +1106,7 @@ fn flash_decode_gpu_matches_cpu_over_random_shapes() {
     // (== `attention_masked`), varying GQA ratio (n_rep), KV length (cap), head dim (D), the softmax scale
     // (exercising the `f32::from_bits` meta path with values that are not 1/sqrt(D)), and a random causal-style mask
     // (position 0 always kept, so no row is fully masked). Tolerance, not bit-exact: exp/softmax sum order rounds in f32.
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -1210,7 +1210,7 @@ fn flash_prefill_gpu_2d_grid_over_65535_workgroups() {
     // (gi = GroupY*x_groups + GroupX). Hq=512, L=130 -> Hq*L = 66560 (y_groups=2); the planner chooses the
     // generated region prefill (B=1, D=4, no softcap). gpu.run == CPU eval (== attention_prefill). The
     // composite is staged directly; the traced chain through `compile` is the next test.
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -1297,7 +1297,7 @@ fn traced_prefill_attention_over_65535_query_groups_fuses_and_matches_cpu() {
     // The traced prefill attention chain at Hq*L = 66560 > 65535: `compile` fuses it to the flash kernel,
     // which folds its rows onto a 2-D grid (POOT-1308: declining it kept the whole `[Hq, L, capacity]`
     // scores, 3.8 GB at an 8192-token prefill). gpu.run == CPU eval (== attention_prefill).
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -1576,7 +1576,7 @@ fn synthesized_tiled_gemm_matches_cpu_over_partial_tiles() {
 /// without relying on undefined behavior.
 #[test]
 fn flash_per_head_alibi_mask_gpu_matches_cpu() {
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -1878,7 +1878,7 @@ fn device_vs_oracle_inputs(
 /// the decode softcap decline in `match_attention`; the chain stays materialized and the choice assertion fails.
 #[test]
 fn gemma2_softcap_decode_gpu_matches_cpu() {
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -1934,7 +1934,7 @@ fn gemma2_softcap_decode_gpu_matches_cpu() {
 /// `masked_attention` with sinks traces fuses to the generated attention carrying the per-head sink, and the device
 /// matches the CPU oracle within tier 2. Heads are GQA (`Hq = 4`, `Hkv = 2`) so the sink is read per query head.
 fn assert_sink_attention_matches_the_oracle(label: &str, rows: usize, cap: usize) {
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -2018,7 +2018,7 @@ fn assert_causal_attention_matches_the_oracle(
     pos0: i32,
     window: Option<usize>,
 ) {
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -2099,7 +2099,7 @@ fn causal_prefill_into_a_cache_gpu_matches_cpu() {
 /// `peel_key`; the chain stays materialized and the choice assertion fails.
 #[test]
 fn deepseek_v2_mla_split_key_decode_gpu_matches_cpu() {
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -2167,7 +2167,7 @@ fn deepseek_v2_mla_split_key_decode_gpu_matches_cpu() {
 /// (Unsplit, the launch itself loses the device, which can wedge the iGPU, so the launch is not mutated.)
 #[test]
 fn gemma_global_attention_prefill_at_8192_tokens_runs_split_and_matches_a_host_reference() {
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;

@@ -13,8 +13,8 @@ use poot_blocks::sampling::{
     SamplerInput, sample_head,
 };
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::MASKED_LOGIT;
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::MASKED_LOGIT;
+use poot_graph_ir::SampleRule;
 use poot_graph_ir::{Builder, Graph, Outputs, Slot, SlotKey, TensorType, ValueId};
 use poot_tensor::{DType, HostTensor};
 

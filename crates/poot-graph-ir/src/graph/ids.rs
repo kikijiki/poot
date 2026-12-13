@@ -108,7 +108,7 @@ impl<T> ValueTable<T> {
     }
 
     /// [`ValueTable::push`] that hands `entry` back when the `u32` id space is full.
-    pub fn try_push(&mut self, entry: T) -> Result<ValueId, T> {
+    pub(crate) fn try_push(&mut self, entry: T) -> Result<ValueId, T> {
         match self.next_id() {
             Some(id) => {
                 self.entries.push(entry);

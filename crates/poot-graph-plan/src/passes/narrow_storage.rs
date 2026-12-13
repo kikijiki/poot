@@ -16,7 +16,7 @@
 //! same, and under an exact policy no reader narrows, so it changes nothing.
 
 use super::{Atom, DType, EditError, Eqn, FusedRegion, Graph, HashMap, HashSet, OpKind, ValueId};
-use poot_graph_ir::op::{ContractionHead, LocalId};
+use poot_graph_ir::{ContractionHead, LocalId};
 
 /// `g` with every value whose readers all narrow it to one dtype stored in that dtype, where `plans` (whether the
 /// target plans every one of these equations of a graph) admits the rewritten producer and every reader.
@@ -55,8 +55,8 @@ pub(crate) fn store_narrowed_activations(
             continue;
         };
         let mut edit = graph.edit();
-        edit.eqns_mut()[e].op = op;
-        edit.values_mut()[value].aval.dtype = dtype;
+        edit.eqn_mut(e).op = op;
+        edit.set_value_dtype(value, dtype);
         let trial = edit.commit()?;
         let probed: Vec<&Eqn> = std::iter::once(e)
             .chain(readers.iter().map(|&(r, _)| r))

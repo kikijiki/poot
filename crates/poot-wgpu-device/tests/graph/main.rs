@@ -22,15 +22,15 @@ use std::sync::Arc;
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{Device, Engine, Executor};
-use poot_graph_ir::builder::Builder;
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::{attention_masked, rmsnorm};
 use poot_graph_ir::test_support::const_weights::ConstWeights;
-use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{OpKind, Storage};
 use poot_graph_plan::Target;
 use poot_tensor::HostTensor;
 use poot_test_util::{assert_close, max_abs_error};
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 /// The metadata buffer of a plan that launches exactly one kernel (empty when it binds none); `None` for
 /// every other plan.
@@ -265,7 +265,7 @@ fn build_rope_decomposition(
     poot_graph_ir::ValueId,
     poot_graph_ir::ValueId,
 ) {
-    use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp};
+    use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp};
     let b = Builder::for_tests();
     let half = rot / 2;
     let last = 3usize;

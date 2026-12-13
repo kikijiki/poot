@@ -321,13 +321,13 @@ fn card536a_attention_near_misses_decline_with_a_reason() {
         })
         .collect();
     let wrong_axis = poot_graph_ir::test_support::graph_fixtures::derive(&wrong_axis, |draft| {
-        for eqn in draft.eqns_mut().iter_mut() {
+        draft.for_each_eqn_mut(|eqn| {
             if let OpKind::Reduce { axis, .. } = &mut eqn.op {
                 *axis = 0;
             }
-        }
+        });
         for (out, aval) in reduce_input_avals {
-            draft.values_mut()[out].aval = aval;
+            draft.retype_value(out, aval);
         }
     })
     .unwrap();
@@ -360,14 +360,14 @@ fn card536a_attention_near_misses_decline_with_a_reason() {
     let mut rewrote = false;
     let wrong_softcap =
         poot_graph_ir::test_support::graph_fixtures::derive(&wrong_softcap, |draft| {
-            for eqn in draft.eqns_mut().iter_mut() {
+            draft.for_each_eqn_mut(|eqn| {
                 if let OpKind::Binary(ElementwiseBinOp::Mul) = eqn.op
                     && let Some(Atom::Lit(Scalar::F32(0.5))) = eqn.inputs.get(1)
                 {
                     eqn.inputs[1] = Atom::Lit(Scalar::F32(0.6));
                     rewrote = true;
                 }
-            }
+            });
         })
         .unwrap();
     assert!(rewrote, "the softcap reciprocal literal must be present");

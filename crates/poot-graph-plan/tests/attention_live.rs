@@ -105,7 +105,7 @@ fn without_guard(mut graph: LiveAttentionGraph, which: usize) -> LiveAttentionGr
     let index = selects[which];
     let data = graph.graph.eqns()[index].inputs[1];
     graph.graph = poot_graph_ir::test_support::graph_fixtures::derive(&graph.graph, |draft| {
-        let eqn: &mut Eqn = &mut draft.eqns_mut()[index];
+        let eqn: &mut Eqn = draft.eqn_mut(index);
         eqn.op = OpKind::Reshape { shape };
         eqn.inputs = vec![data];
     })
@@ -184,14 +184,14 @@ fn unproved_guards_stay_generic_and_a_score_mask_stays_capacity() {
     );
     off_by_one.graph =
         poot_graph_ir::test_support::graph_fixtures::derive(&off_by_one.graph, |draft| {
-            for eqn in draft.eqns_mut().iter_mut() {
+            draft.for_each_eqn_mut(|eqn| {
                 let key_ends = matches!(eqn.op, OpKind::Binary(ElementwiseBinOp::Add))
                     && matches!(eqn.inputs.first(), Some(Atom::Value(id)) if iotas.contains(id))
                     && matches!(eqn.inputs.get(1), Some(Atom::Lit(Scalar::I32(1))));
                 if key_ends {
                     eqn.inputs[1] = Atom::Lit(Scalar::I32(2));
                 }
-            }
+            });
         })
         .unwrap();
     rows.push(("conditions one key off", off_by_one));

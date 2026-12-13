@@ -272,7 +272,7 @@ mod tests {
     use crate::op::OpKind;
     use crate::packed_source::PackedSourceName;
     use poot_quant::PackedWeight;
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_quant::test_support::formats::packed_formats;
 
     #[test]
@@ -337,7 +337,7 @@ mod tests {
             (WeightFormat::Awq { group_size: nz(32) }, 3),
             (
                 WeightFormat::Gptq {
-                    groups: poot_quant::format::GroupMap::Indexed { groups: nz(8) },
+                    groups: poot_quant::GroupMap::Indexed { groups: nz(8) },
                 },
                 4,
             ),
@@ -402,8 +402,8 @@ mod tests {
             packed_linear(&collision_builder, x, "layer", descriptor, None, None),
             Err(BuilderError::Append(AppendError::NameCollision {
                 name,
-                requested: crate::BuilderValueNamespace::Constant,
-                existing: crate::BuilderValueNamespace::Constant,
+                requested: crate::builder::append::BuilderValueNamespace::Constant,
+                existing: crate::builder::append::BuilderValueNamespace::Constant,
             })) if name == taken.as_str()
         ));
         assert_eq!(collision_builder.generation(), before);

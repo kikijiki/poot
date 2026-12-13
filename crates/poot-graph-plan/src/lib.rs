@@ -22,7 +22,7 @@
 //! crate, which is where a bypass would have to be written.
 
 /// Card 375b device witness admission: the structural classifier behind `plan_device_validation`.
-pub mod device_validation;
+mod device_validation;
 
 /// Card 360: what the multi-device planner knows about devices: their identity, compile target and
 /// usable bytes, and the admission of each device's own share. The values that cross devices are the
@@ -31,10 +31,10 @@ pub mod multi_device;
 
 /// Pure Card 356 contracts for table-driven block-float planning. Kernel import, graph recognition, and
 /// backend upload consume these contracts but remain separate integration layers.
-pub mod packed_block_float;
+mod packed_block_float;
 
 /// Native capture state-dependency analysis and simultaneous commit planning (card 325).
-pub mod state_commit;
+mod state_commit;
 
 /// The staged program an executor loads: one or more [`Program`]s, each on one device (card 546a).
 pub mod staged;
@@ -76,54 +76,51 @@ mod storage_analysis;
 
 pub use buffer_plan::{ArenaSlotId, BufferPlan};
 pub use compile::{
-    AdmissionError, ArtifactGranularity, CastRangeError, CompileError, CompileLimits,
-    CompileOptions, ExpansionError, ExpertIdsError, ExpertIdsGap, GraphResource, LoraPassError,
-    LoraPlan, PassRevert, Program, Region, SlotSchema, Target, compile,
+    CompileError, CompileLimits, CompileOptions, LoraPlan, Program, Region, Target, compile,
 };
+pub use device_options::{DeviceFacts, DeviceOptions};
 pub use entry_arena::EntryArena;
 pub use imported::ImportedKernel;
-#[cfg(any(test, feature = "test-support"))]
-pub use imported::{AssetEntry, MANIFEST, ProbeKernel};
 pub use npu::{AieAbiRefusal, NpuHandle, NpuLowering, NpuRegionRefusal, NpuTarget};
 pub use passes::{
-    AttentionDecline, BoundaryDescriptor, EXPERT_POOL, EXPERT_POOL_MAP, ExpertStackRefusal,
-    FusionDecline, FusionDeclineReason, HOSTED_ROWS, HostedGather, HostedRows, IndexSource,
-    LORA_IDX, LegalizeError, PackedBindError, PackedConst, PackedDequantErrorContext,
-    PackedDequantProductionError, PackedLayout, PoolError, PoolSite, PoolSpec, PooledWeight,
-    RopeDecline, ShardError, ShardRule, ShardedGraph, StageSplitError, WeightFormats,
-    WeightFormatsError, bind_packed_weights, recognize_packed_contractions,
-    recognize_packed_row_gathers, routed_step_demand, shard,
+    EXPERT_POOL, EXPERT_POOL_MAP, HOSTED_ROWS, HostedGather, IndexSource, LORA_IDX,
+    PackedBindError, PoolSite, PooledWeight, ShardRule, WeightFormats, bind_packed_weights,
+    routed_step_demand, shard,
 };
-// Card 626 (SC-001): `compile` alone runs the graph passes in production - `passes` is a private module, so a
-// default build has no way to name or sequence one. Gated here (ADR-0113 point 3: no forwarder, consumers
-// call the real thing through this feature edge) because pass-soundness and plan-shape tests across the
-// workspace drive an individual pass directly.
-pub use device_options::{DeviceFacts, DeviceOptions};
-pub use graph_validation::{ValidationPacketPlan, ValidationPacketSource};
-#[cfg(any(test, feature = "test-support"))]
-pub use passes::{
-    RoutedExpertSite, RowOutputs, canonicalize, collapse_reshape_chains, cse, dce,
-    declare_operand_precision, elide_noop_transposes, flash_attention, fold_iota, fuse, legalize,
-    rope_fusion, routed_expert_sites, slice_of_concat, with_operand_precision,
-};
-pub use planner::{
-    AieContraction, AieRun, AieSchedule, KernelChoice, NoDispatch, Planned, region_member_work,
-};
-#[cfg(any(test, feature = "test-support"))]
-pub use planner::{plan_eqn, plan_eqn_choice, plan_eqn_views};
-pub use predicates::{
-    IndexedRows, PackedGemvPin, ViewBinding, Views, compute_views, is_dense_view, numel, value_ids,
-};
-pub use refusal::{Capability, FusedStepGap, Refusal, RefusalDtypes, StorageGap};
+pub use planner::{AieSchedule, KernelChoice, Planned, region_member_work};
+pub use predicates::{IndexedRows, PackedGemvPin, is_dense_view, numel, value_ids};
+pub use refusal::{Capability, FusedStepGap, Refusal, StorageGap};
 pub use register_feedback::{
     CompiledRegisters, FeedbackError, ProbeLowering, RegisterFeedback, RegisterProbe,
     RegisterVerdict, VerdictCache,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use register_feedback::{FakeCompiledRegisters, FakeVerdict};
+pub use state_commit::StateCommitPlan;
 pub use types::{
-    Binding, Dispatch, DispatchPlan, DispatchPlanError, GraphStorage, Launch, Plan, PlanError,
-    PlanKind, ScratchDecl, ScratchId, Sink, Source, ValueStorage,
+    Binding, Dispatch, Launch, Plan, PlanError, ScratchId, Sink, Source, ValueStorage,
+};
+
+// Card 626 (SC-001): `compile` alone runs the graph passes in production - `passes` is a private module, so a
+// default build has no way to name or sequence one. Gated here (ADR-0113 point 3: no forwarder, consumers
+// call the real thing through this feature edge) because pass-soundness and plan-shape tests across the
+// workspace drive an individual pass directly.
+#[cfg(any(test, feature = "test-support"))]
+pub use {
+    compile::{AdmissionError, ArtifactGranularity, ExpansionError, GraphResource},
+    device_validation::{DeviceWitnessRejection, ResourceRefusal},
+    imported::{AssetEntry, MANIFEST, ProbeKernel},
+    packed_block_float::{PACKED_LOWERING, PackedLoweringRow},
+    passes::{
+        AttentionDecline, FusionDecline, FusionDeclineReason, LegalizeError, PackedConst,
+        PackedLayout, RopeDecline, RoutedExpertSite, RowOutputs, ShardError, ShardedGraph,
+        canonicalize, collapse_reshape_chains, cse, dce, declare_operand_precision,
+        elide_noop_transposes, flash_attention, fold_iota, fuse, legalize,
+        recognize_packed_contractions, recognize_packed_row_gathers, rope_fusion,
+        routed_expert_sites, slice_of_concat, with_operand_precision,
+    },
+    planner::{NoDispatch, plan_eqn, plan_eqn_choice, plan_eqn_views},
+    predicates::{ViewBinding, compute_views},
+    register_feedback::{FakeCompiledRegisters, FakeVerdict},
+    types::{DispatchPlan, PlanKind},
 };
 
 #[cfg(test)]

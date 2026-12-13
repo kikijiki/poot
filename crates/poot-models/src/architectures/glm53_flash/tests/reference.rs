@@ -19,37 +19,37 @@ const TOWER: &str = "model.language_model.";
 /// The dimensions the reference reads from the fixture's `config.json`.
 #[derive(Clone, Debug)]
 pub(super) struct Dims {
-    pub vocab: usize,
-    pub width: usize,
-    pub layers: usize,
+    pub(crate) vocab: usize,
+    pub(crate) width: usize,
+    pub(crate) layers: usize,
     /// Per layer: KDA (`true`) or DSA.
-    pub kda: Vec<bool>,
+    pub(crate) kda: Vec<bool>,
     /// Per layer: dense (`true`) or routed feed-forward.
-    pub dense: Vec<bool>,
-    pub hc: usize,
-    pub sinkhorn: usize,
-    pub hc_eps: f64,
-    pub eps: f64,
-    pub limit: f64,
-    pub kda_heads: usize,
-    pub kda_dim: usize,
-    pub kernel: usize,
-    pub lower_bound: f64,
-    pub heads: usize,
-    pub q_rank: usize,
-    pub kv_rank: usize,
-    pub qk: usize,
-    pub v: usize,
-    pub index_heads: usize,
-    pub index_dim: usize,
-    pub pool: usize,
-    pub pool_topk: usize,
-    pub inter: usize,
-    pub moe_inter: usize,
-    pub experts: usize,
-    pub top_k: usize,
-    pub shared: usize,
-    pub route_scale: f64,
+    pub(crate) dense: Vec<bool>,
+    pub(crate) hc: usize,
+    pub(crate) sinkhorn: usize,
+    pub(crate) hc_eps: f64,
+    pub(crate) eps: f64,
+    pub(crate) limit: f64,
+    pub(crate) kda_heads: usize,
+    pub(crate) kda_dim: usize,
+    pub(crate) kernel: usize,
+    pub(crate) lower_bound: f64,
+    pub(crate) heads: usize,
+    pub(crate) q_rank: usize,
+    pub(crate) kv_rank: usize,
+    pub(crate) qk: usize,
+    pub(crate) v: usize,
+    pub(crate) index_heads: usize,
+    pub(crate) index_dim: usize,
+    pub(crate) pool: usize,
+    pub(crate) pool_topk: usize,
+    pub(crate) inter: usize,
+    pub(crate) moe_inter: usize,
+    pub(crate) experts: usize,
+    pub(crate) top_k: usize,
+    pub(crate) shared: usize,
+    pub(crate) route_scale: f64,
 }
 
 impl Dims {
@@ -122,18 +122,18 @@ impl Dims {
 /// What a run returns: the logits of every position and the carried state at the end, by the name
 /// the traced graph gives it, laid out as the graph carries it with zeros past the last position.
 pub(super) struct Run {
-    pub logits: Vec<Vec<f64>>,
+    pub(crate) logits: Vec<Vec<f64>>,
     /// The closing norm's output at every position: the mean of the streams, normalized, before the
     /// head reads it (what the hidden-state carry holds).
-    pub hidden: Vec<Vec<f64>>,
-    pub state: Vec<(String, Vec<f64>)>,
+    pub(crate) hidden: Vec<Vec<f64>>,
+    pub(crate) state: Vec<(String, Vec<f64>)>,
 }
 
 /// A draft chain of the multi-token-prediction layer: the logits of every draft step and the greedy
 /// token each drew.
 pub(super) struct MtpChain {
-    pub logits: Vec<Vec<f64>>,
-    pub drafts: Vec<usize>,
+    pub(crate) logits: Vec<Vec<f64>>,
+    pub(crate) drafts: Vec<usize>,
 }
 
 pub(super) struct Reference {

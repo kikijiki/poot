@@ -17,7 +17,7 @@ use poot_models::test_support::dense::{Dense, Family};
 use poot_models::test_support::weight_map::{
     CAPACITY, DIMS, MappedModel, Projections, Qwen2Dims, dense_entry, fused, qwen2, random, trace,
 };
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::weights::{WeightEntry, WeightKey, WeightStore};
 use poot_tensor::{DType, HostTensor, HostView};
 use poot_test_util::assert_close_scaled;

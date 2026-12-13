@@ -48,17 +48,71 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-
 use super::intents::CreateHold;
 use super::{
     BillingBalance, BillingMode, CatalogPrice, CloudType, CreateError, CreateSpec, GpuCatalog, Pod,
-    RunPod, SpendRate, is_rate_limited, is_unauthorized, normalize_gpu_type_id,
+    RunPod, RunpodError, SpendRate, is_rate_limited, is_unauthorized, normalize_gpu_type_id,
 };
 use crate::clock::Clock;
-use crate::db::{ClearHaltOutcome, Db, Halt, HaltKind, LedgerPod, NewIntent, OpenIntent, PlanBurn};
-use crate::logging::log;
+use crate::db::{
+    ClearHaltOutcome, Db, DbError, Halt, HaltKind, LedgerPod, NewIntent, OpenIntent, PlanBurn,
+};
+use crate::logging::{format_error_chain, log};
 use crate::workflow::PodCreate;
+
+/// Typed errors for guarded pod creation, spend checks, and reserve verification.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SpendError {
+    #[error(transparent)]
+    Refusal(#[from] SpendRefusal),
+    #[error(transparent)]
+    Hold(#[from] CreateHold),
+    #[error(transparent)]
+    CandidateDenied(#[from] CandidateDenied),
+    #[error(transparent)]
+    Runpod(#[from] RunpodError),
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error("{operation}")]
+    Context {
+        operation: &'static str,
+        #[source]
+        source: RunpodError,
+    },
+    #[error("plan {plan_id} has no recorded row in `budgets`")]
+    MissingPlanBudget { plan_id: String },
+    #[error("pod {pod_id} reported no price and could not be deleted; it may be billing")]
+    DeletePricelessPod {
+        pod_id: String,
+        #[source]
+        source: Box<SpendError>,
+    },
+}
+
+impl SpendError {
+    pub(crate) fn status(&self) -> Option<u16> {
+        match self {
+            Self::Runpod(err) => err.status(),
+            Self::Context { source, .. } => source.status(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn create_error(&self) -> Option<&CreateError> {
+        match self {
+            Self::Runpod(err) => err.create_error(),
+            _ => None,
+        }
+    }
+}
+
+impl From<CreateError> for SpendError {
+    fn from(error: CreateError) -> Self {
+        Self::Runpod(RunpodError::Create(error))
+    }
+}
+
+type Result<T, E = SpendError> = std::result::Result<T, E>;
 
 /// Floating-point slack for hourly USD rate sums so binary representation rounding (e.g. `0.2 + 0.7 < 0.9` in
 /// IEEE-754 `f64`) does not false-trip an exact boundary.
@@ -309,20 +363,19 @@ pub(crate) fn verify_reserve_for_payment_clear(
         Ok(balance) => balance,
         Err(e) => {
             if is_unauthorized(&e) {
-                let why = format!("Runpod answered 401 on balance: {e:#}");
+                let why = format!("Runpod answered 401 on balance: {}", format_error_chain(&e));
                 log(format!("SPEND HALT ({}): {why}", HaltKind::Key));
                 db.latch_halt(HaltKind::Key, &why, now)?;
                 return Err(SpendRefusal::Halted(db.spend_halts()?).into());
             }
-            return Err(SpendRefusal::BalanceUnreadable(format!("{e:#}")).into());
+            return Err(SpendRefusal::BalanceUnreadable(format_error_chain(&e)).into());
         }
     };
-    db.spend_atomically(|| {
+    db.spend_atomically_with(|| {
         let live = db.spend_live_pods()?;
         let open = db.open_intents()?;
-        check_reserve_with_limits(&live, &open, balance, 0.0, 0.0, now, &SpendLimits::STANDARD)
-            .map_err(anyhow::Error::new)?;
-        db.clear_halt_by_id(id, reason, now)
+        check_reserve_with_limits(&live, &open, balance, 0.0, 0.0, now, &SpendLimits::STANDARD)?;
+        Ok(db.clear_halt_by_id(id, reason, now)?)
     })
 }
 
@@ -421,10 +474,10 @@ impl Reconciliation {
 pub(crate) enum SettleError {
     /// The balance read (or the 401 latch's write) failed. The caller's own window decides whether to retry.
     #[error("the balance read after the drain failed")]
-    Balance(#[source] anyhow::Error),
+    Balance(#[source] RunpodError),
     /// A state-database error before or after the balance read: retrying cannot help.
     #[error("the state database failed while settling the drain")]
-    Other(#[source] anyhow::Error),
+    Other(#[source] DbError),
 }
 
 /// One reading of the plan's drain reconciliation (design 5.5): the balance fall since the plan's baseline in
@@ -452,12 +505,12 @@ pub(crate) fn settle_step(
         Ok(last) => last,
         Err(e) => {
             if is_unauthorized(&e) {
-                let reason = format!("Runpod answered 401 on balance: {e:#}");
+                let reason = format!("Runpod answered 401 on balance: {}", format_error_chain(&e));
                 log(format!("SPEND HALT ({}): {reason}", HaltKind::Key));
                 db.latch_halt(HaltKind::Key, &reason, now())
                     .map_err(SettleError::Other)?;
             }
-            return Err(SettleError::Balance(e.context("balance after the drain")));
+            return Err(SettleError::Balance(e));
         }
     };
     let now = now();
@@ -586,16 +639,19 @@ impl<'a> SpendGuard<'a> {
 
     fn latch(&self, kind: HaltKind, reason: &str) -> Result<()> {
         log(format!("SPEND HALT ({kind}): {reason}"));
-        self.db.latch_halt(kind, reason, self.now())
+        Ok(self.db.latch_halt(kind, reason, self.now())?)
     }
 
     /// If `error` is an HTTP 401 from Runpod, latch [`HaltKind::Key`] in the state database and return the
     /// formatted reason.
-    fn latch_if_unauthorized(&self, error: &anyhow::Error, what: &str) -> Result<Option<String>> {
+    fn latch_if_unauthorized(&self, error: &RunpodError, what: &str) -> Result<Option<String>> {
         if !is_unauthorized(error) {
             return Ok(None);
         }
-        let reason = format!("Runpod answered 401 on {what}: {error:#}");
+        let reason = format!(
+            "Runpod answered 401 on {what}: {}",
+            format_error_chain(error)
+        );
         self.latch(HaltKind::Key, &reason)?;
         Ok(Some(reason))
     }
@@ -620,7 +676,10 @@ impl<'a> SpendGuard<'a> {
                 if self.latch_if_unauthorized(&e, "gpu catalog")?.is_some() {
                     return Err(self.halted_refusal()?.into());
                 }
-                return Err(e).context("gpu catalog for the budget");
+                return Err(SpendError::Context {
+                    operation: "gpu catalog for the budget",
+                    source: e,
+                });
             }
         };
         match catalog.price(spec.gpu_type_id, spec.cloud_type, spec.gpu_count) {
@@ -670,9 +729,12 @@ impl<'a> SpendGuard<'a> {
                     return Err(self.halted_refusal()?.into());
                 }
                 if is_rate_limited(&e) {
-                    return Err(e).context("balance for the reserve");
+                    return Err(SpendError::Context {
+                        operation: "balance for the reserve",
+                        source: e,
+                    });
                 }
-                Err(SpendRefusal::BalanceUnreadable(format!("{e:#}")).into())
+                Err(SpendRefusal::BalanceUnreadable(format_error_chain(&e)).into())
             }
         }
     }
@@ -694,7 +756,7 @@ impl<'a> SpendGuard<'a> {
                     });
                     return Err(SpendRefusal::Halted(halts));
                 }
-                Err(SpendRefusal::BalanceUnreadable(format!("{e:#}")))
+                Err(SpendRefusal::BalanceUnreadable(format_error_chain(&e)))
             }
         }
     }
@@ -840,7 +902,9 @@ impl<'a> SpendGuard<'a> {
             self.db
                 .latest_budget(plan)?
                 .map(|row| row.budget_usd)
-                .ok_or_else(|| anyhow::anyhow!("plan {plan} has no recorded row in `budgets`"))?
+                .ok_or_else(|| SpendError::MissingPlanBudget {
+                    plan_id: plan.to_string(),
+                })?
         } else {
             self.policy.budget_usd
         };
@@ -890,9 +954,9 @@ impl<'a> SpendGuard<'a> {
     fn delete_ledger_pod(&self, pod_id: &str) -> Result<()> {
         if let Err(e) = self.rp.delete_pod(pod_id) {
             let _ = self.latch_if_unauthorized(&e, "delete_pod");
-            return Err(e);
+            return Err(e.into());
         }
-        self.db.pod_confirmed_deleted(pod_id, self.now())
+        Ok(self.db.pod_confirmed_deleted(pod_id, self.now())?)
     }
 
     /// After a plan drains, compare what the balance lost with what the ledger says was spent since the plan's
@@ -916,7 +980,7 @@ impl<'a> SpendGuard<'a> {
         loop {
             let step = match settle_step(self.db, &self.rp, plan_id, || self.now(), &self.limits) {
                 Ok(step) => step,
-                Err(SettleError::Other(e)) => return Err(e),
+                Err(SettleError::Other(e)) => return Err(e.into()),
                 Err(SettleError::Balance(e)) => {
                     let waited = clock.elapsed().saturating_sub(started).max(slept);
                     let pause = self
@@ -925,11 +989,15 @@ impl<'a> SpendGuard<'a> {
                         .min(self.limits.settle_window.saturating_sub(waited));
                     if is_unauthorized(&e) || waited >= self.limits.settle_window || pause.is_zero()
                     {
-                        return Err(e);
+                        return Err(SpendError::Context {
+                            operation: "balance after the drain",
+                            source: e,
+                        });
                     }
                     log(format!(
-                        "  balance unreadable after the drain, retrying in {}s: {e:#}",
-                        pause.as_secs()
+                        "  balance unreadable after the drain, retrying in {}s: {}",
+                        pause.as_secs(),
+                        format_error_chain(&e),
                     ));
                     clock.sleep(pause);
                     slept += pause;
@@ -979,7 +1047,7 @@ impl<'a> SpendGuard<'a> {
 
     /// Record `plan_id`'s settlement as concluded (design 5.5).
     fn conclude_settlement(&self, plan_id: &str) -> Result<()> {
-        self.db.conclude_spend_settlement(plan_id, self.now())
+        Ok(self.db.conclude_spend_settlement(plan_id, self.now())?)
     }
 
     /// Latch the `mismatch` halt `step` describes and conclude the settlement: one look per plan, even when it
@@ -1016,7 +1084,7 @@ impl<'a> SpendGuard<'a> {
             Ok(b) => b,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let outcome = self.db.spend_atomically(|| {
+        let outcome = self.db.spend_atomically_with::<_, SpendError>(|| {
             if !self.db.schema_is_current()? {
                 return Ok(Err(SpendRefusal::SchemaChanged));
             }
@@ -1108,13 +1176,15 @@ impl PodCreate for SpendGuard<'_> {
                 if self.latch_if_unauthorized(&e, "account limits")?.is_some() {
                     return Err(self.halted_refusal()?.into());
                 }
-                return Err(e).context("account limits for the burn check");
+                return Err(SpendError::Context {
+                    operation: "account limits for the burn check",
+                    source: e,
+                });
             }
         };
         let (intent, inserted_budget) = self
             .db
-            .spend_atomically(|| self.reserve(spec, price, balance, spend_rate))?
-            .map_err(anyhow::Error::new)?;
+            .spend_atomically_with(|| self.reserve(spec, price, balance, spend_rate))??;
         if inserted_budget {
             self.mark_budget_committed(spec.run_id);
         }
@@ -1122,13 +1192,13 @@ impl PodCreate for SpendGuard<'_> {
             Ok(pod) => pod,
             Err(e) => {
                 let Some(refusal) = e
-                    .downcast_ref::<CreateError>()
+                    .create_error()
                     .filter(|answer| answer.refused_for_certain())
                 else {
                     // Nothing says whether a pod was rented: the intent stays open.
                     return Err(CreateHold::Ambiguous {
                         intent,
-                        cause: format!("{e:#}"),
+                        cause: format_error_chain(&e),
                     }
                     .into());
                 };
@@ -1147,7 +1217,7 @@ impl PodCreate for SpendGuard<'_> {
                         &format!("Runpod answered {}: {}", refusal.status, refusal.body),
                     )?;
                 }
-                return Err(e);
+                return Err(e.into());
             }
         };
         // A pod that cannot be recorded is as unaccounted for as an unanswered create: its intent is still
@@ -1157,7 +1227,11 @@ impl PodCreate for SpendGuard<'_> {
                 .intent_created(intent, &pod.id, price_per_hr, self.now())
                 .map_err(|e| CreateHold::Ambiguous {
                     intent,
-                    cause: format!("pod {} was rented but could not be recorded: {e:#}", pod.id),
+                    cause: format!(
+                        "pod {} was rented but could not be recorded: {}",
+                        pod.id,
+                        format_error_chain(&e),
+                    ),
                 })
         };
         let Some(reported) = pod.cost_per_hr.filter(|cost| *cost > 0.0) else {
@@ -1167,12 +1241,11 @@ impl PodCreate for SpendGuard<'_> {
                 HaltKind::Price,
                 &format!("the created pod {} reported no price", pod.id),
             )?;
-            self.delete_ledger_pod(&pod.id).with_context(|| {
-                format!(
-                    "pod {} reported no price and could not be deleted; it may be billing",
-                    pod.id
-                )
-            })?;
+            self.delete_ledger_pod(&pod.id)
+                .map_err(|source| SpendError::DeletePricelessPod {
+                    pod_id: pod.id.clone(),
+                    source: Box::new(source),
+                })?;
             return Err(SpendRefusal::NoPodPrice { pod_id: pod.id }.into());
         };
         record(reported)?;
@@ -1288,7 +1361,7 @@ mod tests {
         /// guard's own `PodApi` delete did when it existed).
         fn delete_pod(&self, pod_id: &str) -> Result<()> {
             self.rp().delete_pod(pod_id)?;
-            self.db.pod_confirmed_deleted(pod_id, self.clock.get())
+            Ok(self.db.pod_confirmed_deleted(pod_id, self.clock.get())?)
         }
 
         fn open_ids(&self) -> Vec<i64> {
@@ -1342,10 +1415,11 @@ mod tests {
         })
     }
 
-    fn hold(error: &anyhow::Error) -> &CreateHold {
-        error
-            .downcast_ref::<CreateHold>()
-            .unwrap_or_else(|| panic!("not a CreateHold: {error:#}"))
+    fn hold(error: &SpendError) -> &CreateHold {
+        match error {
+            SpendError::Hold(hold) => hold,
+            other => panic!("not a CreateHold: {other:#}"),
+        }
     }
 
     fn problem(status: u16, detail: &str) -> (u16, String) {
@@ -1355,10 +1429,11 @@ mod tests {
         )
     }
 
-    fn refusal(error: &anyhow::Error) -> &SpendRefusal {
-        error
-            .downcast_ref::<SpendRefusal>()
-            .unwrap_or_else(|| panic!("not a SpendRefusal: {error:#}"))
+    fn refusal(error: &SpendError) -> &SpendRefusal {
+        match error {
+            SpendError::Refusal(refusal) => refusal,
+            other => panic!("not a SpendRefusal: {other:#}"),
+        }
     }
 
     /// A create below the reserve is refused before Runpod is asked to create anything; with the balance
@@ -1613,7 +1688,7 @@ mod tests {
             r#"{"title":"Payment Required","status":402,"detail":"insufficient balance"}"#.into(),
         );
         let error = rig.create(&guard, "run-1").unwrap_err();
-        assert_eq!(error.downcast_ref::<CreateError>().unwrap().status, 402);
+        assert_eq!(error.create_error().unwrap().status, 402);
         assert_eq!(
             rig.db.spend_halt().unwrap().unwrap().kind,
             HaltKind::Payment
@@ -1648,7 +1723,7 @@ mod tests {
         );
         for _ in 0..3 {
             let error = rig.create(&guard, "run-1").unwrap_err();
-            assert!(error.downcast_ref::<CreateError>().is_some(), "{error:#}");
+            assert!(error.create_error().is_some(), "{error:#}");
         }
         assert!(rig.db.spend_halt().unwrap().is_none());
     }
@@ -2132,7 +2207,7 @@ mod tests {
 
         let error = rig.create(&guard, "run-1").unwrap_err();
         assert_eq!(
-            error.downcast_ref::<CreateError>().map(|e| e.status),
+            error.create_error().map(|e| e.status),
             Some(403),
             "{error:#}"
         );
@@ -2157,7 +2232,7 @@ mod tests {
         // Inside the window nothing is sent for the denied candidate, and another cloud is still available.
         let error = rig.create(&guard, "run-2").unwrap_err();
         assert!(
-            error.downcast_ref::<CandidateDenied>().is_some(),
+            matches!(error, SpendError::CandidateDenied(_)),
             "expected the local skip, got: {error:#}"
         );
         assert_eq!(
@@ -2173,7 +2248,7 @@ mod tests {
         rig.at(CANDIDATE_DENIED_SECS - 1);
         let error = rig.create(&guard, "run-4").unwrap_err();
         assert!(
-            error.downcast_ref::<CandidateDenied>().is_some(),
+            matches!(error, SpendError::CandidateDenied(_)),
             "still inside the 24 h window: {error:#}"
         );
         assert_eq!(rig.mock.count(POST), 2);

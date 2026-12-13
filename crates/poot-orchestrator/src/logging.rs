@@ -5,9 +5,26 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
-use anyhow::{Context, Result};
-
 use crate::clock::{now_iso, now_local_hms};
+
+/// Failure spawning or waiting on a streamed shell command.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StreamError {
+    #[error("spawn: {command}")]
+    Spawn {
+        command: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("wait for command: {command}")]
+    Wait {
+        command: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("locate own binary")]
+    LocateBinary(#[source] std::io::Error),
+}
 
 /// File that `log()` tees into, so `serve` and `logs` can read a run's or build's progress.
 static LOG_SINK: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
@@ -78,13 +95,16 @@ pub(crate) fn log(msg: impl AsRef<str>) {
 
 /// Run `cmd` via `sh -c`, merging stderr into stdout and streaming each line through `log()`. Returns
 /// the exit code. Used for the podman build/push.
-pub(crate) fn run_streaming(cmd: &str) -> Result<i32> {
+pub(crate) fn run_streaming(cmd: &str) -> Result<i32, StreamError> {
     let mut child = std::process::Command::new("sh")
         .arg("-c")
         .arg(format!("{cmd} 2>&1"))
         .stdout(std::process::Stdio::piped())
         .spawn()
-        .with_context(|| format!("spawn: {cmd}"))?;
+        .map_err(|source| StreamError::Spawn {
+            command: cmd.to_string(),
+            source,
+        })?;
     if let Some(out) = child.stdout.take() {
         for line in BufReader::new(out).lines() {
             match line {
@@ -93,7 +113,11 @@ pub(crate) fn run_streaming(cmd: &str) -> Result<i32> {
             }
         }
     }
-    Ok(child.wait()?.code().unwrap_or(-1))
+    let status = child.wait().map_err(|source| StreamError::Wait {
+        command: cmd.to_string(),
+        source,
+    })?;
+    Ok(status.code().unwrap_or(-1))
 }
 
 /// A log name is safe iff it is a bare filename (no path separators or parent refs), so requests only
@@ -250,8 +274,12 @@ pub(crate) fn log_kind_and_state(name: &str) -> Option<(&'static str, &'static s
 
 /// Spawn a detached image build by re-invoking this binary's `image` subcommand on its own thread.
 /// Logs to `image-<tag>.log` and appends `BUILD_EXIT=<code>`. Returns the log file name.
-pub(crate) fn spawn_image_build(dockerfile: &str, tag: &str, push: bool) -> Result<String> {
-    let exe = std::env::current_exe().context("locate own binary")?;
+pub(crate) fn spawn_image_build(
+    dockerfile: &str,
+    tag: &str,
+    push: bool,
+) -> Result<String, StreamError> {
+    let exe = std::env::current_exe().map_err(StreamError::LocateBinary)?;
     let logname = format!("image-{tag}.log");
     let logpath = logs_dir().join(&logname);
     // Mark the start so a re-trigger does not show a stale prior result.
@@ -288,4 +316,54 @@ pub(crate) fn spawn_image_build(dockerfile: &str, tag: &str, push: bool) -> Resu
         }
     });
     Ok(logname)
+}
+
+/// Format an error and its full `Error::source()` chain separated by `": "`, matching `anyhow::Error`'s
+/// `{:#}` output for typed `thiserror` errors whose `Display` prints only their outermost message.
+pub(crate) fn format_error_chain(err: &dyn std::error::Error) -> String {
+    use std::fmt::Write as _;
+    let mut out = err.to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let _ = write!(out, ": {src}");
+        cur = src.source();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_error_chain;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("{label}")]
+    struct LeafError {
+        label: &'static str,
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("middle")]
+    struct MiddleError {
+        #[source]
+        source: LeafError,
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("outer")]
+    struct OuterError {
+        #[source]
+        source: MiddleError,
+    }
+
+    #[test]
+    fn format_error_chain_walks_nested_thiserror_sources() {
+        let leaf = LeafError { label: "leaf" };
+        assert_eq!(format_error_chain(&leaf), "leaf");
+        let nested = OuterError {
+            source: MiddleError {
+                source: LeafError { label: "root" },
+            },
+        };
+        assert_eq!(format_error_chain(&nested), "outer: middle: root");
+    }
 }

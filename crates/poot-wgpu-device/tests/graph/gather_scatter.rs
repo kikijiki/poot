@@ -72,7 +72,7 @@ fn gather_nonaxis0_gpu_matches_cpu() {
     // is the generated movement kernel. Two cases on a [3,4,5] table: (a) axis=1 with a vector index [2] ->
     // out [3,2,5]; (b) axis=2 with a scalar index -> out [3,4]. Each asserts the plan is the generated kernel (not Host, else
     // GPU==CPU would pass via the host path) and output == CPU eval.
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -213,7 +213,7 @@ fn gather_nonaxis0_plan_selection() {
     // A non-axis-0 gather is the one generated movement kernel on every backend and dtype: the request
     // names the table's storage (an I32 table moves its words as I32) and the gather axis, and the
     // dispatch binds no metadata buffer. No GPU.
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_target::Backend;
     use poot_tensor::DType;
     let plan_for = |dt: DType, backend| {
@@ -267,7 +267,7 @@ fn gather_nonaxis0_gpu_matches_cpu_over_random_shapes() {
     // gather-composition fuzzer does not cover. Random data rank (3-4), gather axis (>=1) and vector-index size and positions
     // stress the in-kernel `inner`/`axis_len`/`idx_numel` derivation and the meta buffer. Gather is a pure copy, so `gpu.run`
     // must equal CPU eval bit-for-bit.
-    use poot_graph_ir::builder::Builder;
+    use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -430,7 +430,7 @@ fn scatter_update_gpu_matches_cpu() {
 fn gather_axis0_plan_selection() {
     // The axis-0 embedding gather is the one generated movement kernel on every backend and dtype, with the
     // table's row width implied by its shape rather than a metadata buffer. Pure planner test (no GPU).
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_target::Backend;
     let plan_for = |dt: TensorType, backend| {
         let b = Builder::for_tests();
@@ -478,7 +478,7 @@ fn gather_axis0_plan_selection() {
 fn scatter_update_plan_selection() {
     // The paged-KV scatter-update is the one generated movement kernel on every backend and dtype: a whole
     // dispatch below the watchdog budget, no metadata buffer. Pure planner test.
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_target::Backend;
     use poot_tensor::DType;
     // base [4,3] pool, src [2,3], slots [2].
@@ -526,23 +526,22 @@ fn index_remap_layout_plan_selection() {
     // Transpose, slice and broadcast are the one generated movement kernel on every backend and dtype:
     // the request names the layout change and the dispatch binds no metadata buffer. Pure planner test
     // (no GPU).
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_target::Backend;
-    let plan_op = |build: &dyn Fn(&Builder) -> poot_graph_ir::builder::Traced,
-                   want: fn(&OpKind) -> bool,
-                   backend| {
-        let b = Builder::for_tests();
-        let out = build(&b);
-        let g = b.finish(out).unwrap();
-        let eqn = g.eqns().iter().find(|e| want(&e.op)).unwrap();
-        plan_eqn_with_choice(
-            &g,
-            eqn,
-            backend,
-            &poot_test_util::device_caps::default_caps_for(backend),
-        )
-        .unwrap()
-    };
+    let plan_op =
+        |build: &dyn Fn(&Builder) -> poot_graph_ir::Traced, want: fn(&OpKind) -> bool, backend| {
+            let b = Builder::for_tests();
+            let out = build(&b);
+            let g = b.finish(out).unwrap();
+            let eqn = g.eqns().iter().find(|e| want(&e.op)).unwrap();
+            plan_eqn_with_choice(
+                &g,
+                eqn,
+                backend,
+                &poot_test_util::device_caps::default_caps_for(backend),
+            )
+            .unwrap()
+        };
     let f32t = |b: &Builder, sh: Vec<usize>| b.constant("x", TensorType::f32(sh)).unwrap();
     let i32t = |b: &Builder, sh: Vec<usize>| {
         b.constant("x", TensorType::new(sh, poot_tensor::DType::I32))
@@ -627,7 +626,7 @@ fn gather_composition_gpu_matches_cpu_over_random_graphs() {
     // exercises the axis-0 gather kernel as a producer feeding fused regions and as a consumer of them (a gather whose `data` is
     // a fused result). `acc` stays rank-2 `[rows, D]` (D fixed, only the row count changes via gather) so every step stays
     // shape-valid.
-    use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
+    use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
     use poot_graph_plan::{cse, fuse};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {

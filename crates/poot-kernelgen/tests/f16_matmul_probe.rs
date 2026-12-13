@@ -65,15 +65,26 @@ fn f16_matmul_compiles_valid_spirv_and_matches_cpu_on_radv() {
     let out_shape = [m, n];
     let a_shape = [m, k];
     let b_shape = [k, n];
-    let body = kg::matmul_batched_dt_grid(
-        "f16mm",
-        Ty::F16,
-        &out_shape,
-        &a_shape,
-        &b_shape,
-        None,
-        poot_target::RoundingConversions::NONE,
-    );
+    let limits = kg::BodyLimits {
+        max_instructions: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+        max_locals: std::num::NonZeroUsize::new(1 << 12).unwrap(),
+    };
+    let body = kg::generate(
+        &kg::KernelRequest::Contraction(kg::ContractionSpec::Serial {
+            dt: Ty::F16,
+            epilogue: None,
+            shapes: kg::MatmulShapes {
+                out_shape: out_shape.to_vec(),
+                a_shape: a_shape.to_vec(),
+                b_shape: b_shape.to_vec(),
+            },
+            fold: kg::Fold::flat(m * n),
+        }),
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        &limits,
+    )
+    .unwrap()
+    .body;
 
     // (1) SC-002 half 1: F16 matmul lowers to valid SPIR-V and passes spirv-val on RADV. Build-time
     // only, no GPU hardware needed - every other kernelgen probe in this crate follows this pattern.

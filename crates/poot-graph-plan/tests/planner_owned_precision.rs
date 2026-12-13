@@ -6,8 +6,8 @@
 //! Every row drives the production `compile` over real dimensions (a 2560-wide block with a 9728-wide feed-forward,
 //! a Q4_0 projection) at a prefill row count and at one decode row.
 
+use poot_graph_ir::ContractionHead;
 use poot_graph_ir::ElementwiseBinOp;
-use poot_graph_ir::op::ContractionHead;
 use poot_graph_ir::{
     Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, OperandPrecision, TensorType,
 };
@@ -17,7 +17,7 @@ use poot_graph_plan::{
 };
 use poot_kernelgen::{ContractionSpec, KernelRequest, Schedule};
 use poot_quant::PackedWeight;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_target::{AmdArch, Backend, DeviceCaps, MatrixUnits, Queried, SubgroupSupport};
 use poot_tensor::DType;
 

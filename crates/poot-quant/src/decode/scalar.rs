@@ -1,6 +1,6 @@
 //! The scalar decoder: it interprets a [`FormatDescriptor`] and holds no per-format code. Block and planar storage
 //! differ only in where an operand's bits are; both feed the same value formula ([`Formula::evaluate`], see
-//! [`crate::format`]). It is test support, the reference the kernels' own decode is checked against: no production
+//! [`crate::FormatDescriptor`]). It is test support, the reference the kernels' own decode is checked against: no production
 //! path decodes a packed value on the host.
 
 use std::fmt;
@@ -241,7 +241,7 @@ struct Terms {
     code: Raw,
 }
 
-/// The value formula of [`crate::format`], evaluated over an operand reader.
+/// The value formula of [`crate::FormatDescriptor`], evaluated over an operand reader.
 struct Formula<'d> {
     descriptor: &'d FormatDescriptor,
 }

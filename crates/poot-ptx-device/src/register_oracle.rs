@@ -12,14 +12,14 @@ use poot_target::KernelCompiler;
 /// The CUDA driver's compiler, asked how many registers a kernel allocates. Usable from any thread: every call binds
 /// the device's context to the calling thread.
 #[derive(Debug)]
-pub struct PtxKernelRegisters {
+pub(crate) struct PtxKernelRegisters {
     compiler: PtxCompilerProbe,
     identity: KernelCompiler,
 }
 
 impl PtxKernelRegisters {
     /// The compiler of the device `ctx` drives.
-    pub fn new(ctx: &PtxContext) -> Result<Self, PtxError> {
+    pub(crate) fn new(ctx: &PtxContext) -> Result<Self, PtxError> {
         let compiler = ctx.compiler_probe()?;
         let identity = KernelCompiler {
             release: compiler.driver_release(),

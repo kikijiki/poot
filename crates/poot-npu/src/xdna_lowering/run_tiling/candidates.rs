@@ -9,7 +9,7 @@ use poot_kernelgen::{
 use crate::aie_recipe::AieLinkRecipe;
 use crate::xdna_lowering::divisors;
 
-/// Estimated work per compute tile in the unit of [`poot_target::aie::RegionLimits::core_work_per_run`].
+/// Estimated work per compute tile in the unit of [`poot_target::RegionLimits::core_work_per_run`].
 pub(super) fn run_core_work(request: &KernelRequest, tiling: &AieRunTiling) -> u64 {
     if let (
         KernelRequest::Movement(spec),

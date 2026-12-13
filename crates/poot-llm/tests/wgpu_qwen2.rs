@@ -27,7 +27,7 @@ use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_tensor::{DType, HostTensor, HostView};
 use poot_test_util::max_abs_error;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 /// Compile `g` for `target` through the executor contract's one staged program.
 fn staged(g: &Graph, target: Target) -> StagedProgram {
@@ -454,7 +454,7 @@ fn flash_attention_pass_prefill_gpu_matches_cpu() {
     // Attention, and the rewritten graph runs on the wgpu executor with the same logits as the
     // un-rewritten prefill on CPU. Pipeline: canonicalize -> cse -> fold_iota -> rope_fusion -> flash_attention -> dce
     // -> GPU (the mask is a graph computation over `Slot::Pos`, so the flash pass needs it folded).
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_graph_plan::{canonicalize, cse, dce, flash_attention, fold_iota, rope_fusion};
     let _gpu_guard = gpu_lock();
     let Some(device) = open_or_skip(DeviceBackend::Wgpu, WgpuDevice::new()) else {
@@ -704,7 +704,7 @@ fn qwen2_decode_gpu_resident_matches_cpu() {
 /// global buffers to registers (~1 ULP rounding difference), so the result is not bit-identical.
 #[test]
 fn fused_decode_matches_unfused_on_gpu() {
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_graph_plan::{cse, fuse};
     let _gpu_guard = gpu_lock();
     let Some(device) = open_or_skip(DeviceBackend::Wgpu, WgpuDevice::new()) else {
@@ -965,12 +965,12 @@ fn fusion_dispatch_reduction_on_real_qwen2_config() {
     let n_fused = fused
         .eqns()
         .iter()
-        .filter(|e| matches!(e.op, poot_graph_ir::op::OpKind::Fused(_)))
+        .filter(|e| matches!(e.op, poot_graph_ir::OpKind::Fused(_)))
         .count();
     let n_row = fused
         .eqns()
         .iter()
-        .filter(|e| matches!(e.op, poot_graph_ir::op::OpKind::FusedRow(_)))
+        .filter(|e| matches!(e.op, poot_graph_ir::OpKind::FusedRow(_)))
         .count();
     eprintln!(
         "real Qwen2.5-0.5B decode dispatches/token: {before} -> {after} after fusion \

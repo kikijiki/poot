@@ -5,8 +5,8 @@
 
 use std::collections::HashSet;
 
-use poot_graph_ir::op::ElementwiseBinOp;
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::ElementwiseBinOp;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::{
     Atom, BoundaryId, Builder, EditError, Graph, GraphValidationError, Outputs, StateRole,
     ValidationId, ValueId, WitnessLedger,
@@ -83,7 +83,7 @@ fn an_invalid_edit_is_a_typed_error() {
     // A dangling operand: the first equation now reads a value no one defines.
     let mut edit = traced.edit();
     let missing = ValueId::from_index(traced.values().len() + 5).unwrap();
-    edit.eqns_mut()[0].inputs[0] = Atom::Value(missing);
+    edit.eqn_mut(0).inputs[0] = Atom::Value(missing);
     match edit.commit() {
         Err(EditError::Invalid(GraphValidationError::EquationOperandNotDefined {
             equation: 0,
@@ -101,7 +101,7 @@ fn an_invalid_edit_is_a_typed_error() {
     let mut edit = traced.edit();
     let mut retyped = edit.values()[intermediate].aval.clone();
     retyped.shape.push(3);
-    edit.values_mut()[intermediate].aval = retyped.clone();
+    edit.retype_value(intermediate, retyped.clone());
     match edit.commit() {
         Err(EditError::Invalid(GraphValidationError::EquationOutputTypeMismatch {
             stored,
@@ -118,7 +118,7 @@ fn an_invalid_edit_is_a_typed_error() {
     let mut edit = traced.edit();
     let mut wider = edit.values()[result].aval.clone();
     wider.shape.push(2);
-    edit.values_mut()[result].aval = wider;
+    edit.retype_value(result, wider);
     assert!(
         edit.commit().is_err(),
         "a rewrite may not change the type of the result"

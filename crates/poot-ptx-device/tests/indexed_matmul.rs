@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{Device, Engine};
-use poot_graph_ir::op::ElementwiseBinOp;
+use poot_graph_ir::ElementwiseBinOp;
 use poot_graph_ir::{Builder, Graph, Storage, TensorType, ValueId};
 use poot_ptx_device::PtxDevice;
 use poot_runtime_common::DeviceBackend;

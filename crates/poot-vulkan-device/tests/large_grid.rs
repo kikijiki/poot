@@ -14,8 +14,8 @@
 use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{Device, Engine, Executor};
 use poot_executor_parity::{ConstFixture, run_once};
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::{AttentionAttrs, OpKind};
 use poot_graph_plan::{CompileLimits, CompileOptions, compile};
 use poot_runtime_common::DeviceBackend;

@@ -4,7 +4,7 @@ use poot_kernel_ir::{
     BasicBlock, BinOp, BlockId, Body, Constant, Local, LocalDecl, Operand, Place, ProjectionElem,
     Rvalue, Statement, SwitchTargets, Terminator, Ty,
 };
-use poot_quant::format::FloatFormat;
+use poot_quant::FloatFormat;
 use poot_target::{BufferStorage, RoundingConversions};
 
 use crate::KernelGenError;
@@ -216,11 +216,11 @@ pub struct BodyLimits {
 
 /// A body's size in the units [`BodyLimits`] caps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BodySize {
+pub(crate) struct BodySize {
     /// Statements plus block terminators.
-    pub instructions: usize,
+    pub(crate) instructions: usize,
     /// Locals, parameters included.
-    pub locals: usize,
+    pub(crate) locals: usize,
 }
 
 impl BodySize {
@@ -257,27 +257,22 @@ impl BodySize {
 /// fits both caps and is recorded, or is refused with nothing recorded, so a refusal leaves the budget
 /// exactly where it was.
 #[derive(Debug)]
-pub struct BodyBudget {
+pub(crate) struct BodyBudget {
     limits: BodyLimits,
-    reserved: BodySize,
+    pub(crate) reserved: BodySize,
 }
 
 impl BodyBudget {
     /// A fresh budget over `limits` with nothing reserved.
-    pub fn new(limits: BodyLimits) -> Self {
+    pub(crate) fn new(limits: BodyLimits) -> Self {
         Self {
             limits,
             reserved: BodySize::default(),
         }
     }
 
-    /// What has been reserved so far.
-    pub fn reserved(&self) -> BodySize {
-        self.reserved
-    }
-
     /// Reserve `size` more at `stage`, or refuse naming the first cap it would pass.
-    pub fn reserve(
+    pub(crate) fn reserve(
         &mut self,
         generator: &'static str,
         stage: BodyStage,
@@ -402,7 +397,7 @@ impl Layout {
     /// One past the last element of the source buffer a value of `shape` reads through this layout: the bound
     /// every reader checks against its source's element count. A broadcast axis (stride 0) and a unit axis add
     /// nothing.
-    pub fn extent_end(&self, shape: &[usize]) -> usize {
+    pub(crate) fn extent_end(&self, shape: &[usize]) -> usize {
         let last: usize = shape
             .iter()
             .zip(&self.strides)
@@ -420,7 +415,7 @@ impl Layout {
 /// `Layout::contiguous(operand_shape)`: same right-alignment for a lower-rank operand, and the same zero-stride
 /// override wherever `operand_shape[d] == 1`. A broadcast dim must never be read past its single element
 /// whatever `layout.strides[d]` holds; the override depends on the logical shape, so it is re-applied here.
-pub fn view_eff_strides(
+pub(crate) fn view_eff_strides(
     out_shape: &[usize],
     operand_shape: &[usize],
     layout: &Layout,

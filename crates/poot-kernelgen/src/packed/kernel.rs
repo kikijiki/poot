@@ -7,7 +7,7 @@ use poot_kernel_ir::{
     BasicBlock, BinOp, BlockId, Body, IndexAxis, Local, Operand, Place, Rvalue, Statement,
     Terminator, Ty,
 };
-use poot_quant::format::{OperandStorage, WeightFormat};
+use poot_quant::{OperandStorage, WeightFormat};
 
 use super::decode_plan::DecodePlan;
 use super::indexed::ExpertRows;
@@ -47,7 +47,7 @@ pub enum PackedKernelOp {
 const META_K: usize = 0;
 
 /// The body of the packed kernel `spec` names, named `name`. A descriptor the decode emitter cannot state is a typed [`KernelGenError`].
-pub fn packed_kernel(name: &str, spec: PackedKernelSpec) -> Result<Body, KernelGenError> {
+pub(crate) fn packed_kernel(name: &str, spec: PackedKernelSpec) -> Result<Body, KernelGenError> {
     match spec.op {
         PackedKernelOp::RowGather => row_gather(name, spec.format),
     }
@@ -89,13 +89,13 @@ pub fn packed_run_sharing(format: WeightFormat) -> Result<PackedRunSharing, Kern
 
 /// The bits one value of `format` occupies in global memory, rounded up ([`crate::StagedWeight::bits`]): a
 /// block format's block bits over its values, a planar one's code width.
-pub fn packed_value_bits(format: WeightFormat) -> u32 {
+pub(crate) fn packed_value_bits(format: WeightFormat) -> u32 {
     match format.descriptor().storage {
         OperandStorage::Blocks(layout) => (layout.bytes * 8).div_ceil(layout.values.max(1)) as u32,
         OperandStorage::Planar(layout) => layout
             .operands
             .iter()
-            .find(|operand| operand.role == poot_quant::format::PlanarRole::Codes)
+            .find(|operand| operand.role == poot_quant::PlanarRole::Codes)
             .map_or(32, |operand| operand.bits),
     }
 }

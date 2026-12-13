@@ -1106,12 +1106,28 @@ fn a_foreign_op_or_operand_is_a_typed_refusal_from_every_fused_generator() {
     let geu = region(LeafTy::F32, FusedScalarOp::GeU, vec![leaf, leaf]);
     foreign(
         "an I32 op over f32 leaves",
-        fused("k", shape, &[shape], &geu),
+        fused_views(
+            "k",
+            shape,
+            &[shape],
+            &layout,
+            &geu,
+            None,
+            RoundingConversions::NONE,
+        ),
     );
     let packed = region(LeafTy::F32, FusedScalarOp::Unary(UnOp::Neg), vec![lane]);
     foreign(
         "a packed lane in a float region",
-        fused("k", shape, &[shape], &packed),
+        fused_views(
+            "k",
+            shape,
+            &[shape],
+            &layout,
+            &packed,
+            None,
+            RoundingConversions::NONE,
+        ),
     );
     let float_over_i32 = region(LeafTy::I32, FusedScalarOp::Recip, vec![leaf]);
     foreign(

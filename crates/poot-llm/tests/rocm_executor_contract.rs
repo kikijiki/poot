@@ -26,7 +26,7 @@ use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_rocm_runtime::RocmBuffer;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_runtime_common::{BufferRole, DeviceBackend, MemoryCounterSnapshot};
@@ -449,10 +449,8 @@ fn memory_counters_charge_the_roles_a_decode_entry_actually_allocates() {
         "a KV-cache decode entry must charge the State role: {memory:?}"
     );
 
-    let Some(wgpu_device) = open_or_skip(
-        DeviceBackend::Wgpu,
-        poot_wgpu_device::device::WgpuDevice::new(),
-    ) else {
+    let Some(wgpu_device) = open_or_skip(DeviceBackend::Wgpu, poot_wgpu_device::WgpuDevice::new())
+    else {
         return;
     };
     let wgpu_target = wgpu_device.target();

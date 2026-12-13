@@ -9,9 +9,9 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::builder::Builder;
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::{geglu, gelu, gelu_erf, sigmoid, silu, softcap, softplus, swiglu};
-use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{BuilderError, Graph, Traced, ValueId};
 
 /// A unary activation as the ops module exports it.

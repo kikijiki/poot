@@ -23,16 +23,16 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
-use poot_graph_ir::builder::Resumed;
-use poot_graph_ir::graph::{Atom, Eqn, Graph, Storage, ValueId, ValueMeta};
-use poot_graph_ir::op::{ElementwiseBinOp, OpKind};
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::Resumed;
+use poot_graph_ir::TensorType;
+use poot_graph_ir::{Atom, Eqn, Graph, Storage, ValueId, ValueMeta};
 use poot_graph_ir::{Builder, IndexRange, OwnedSlot, Slot, ValueTable, WeightRef};
+use poot_graph_ir::{ElementwiseBinOp, OpKind};
 use poot_tensor::DType;
 use poot_weights::{LoraRole, LoraTarget, WeightId, WeightRole};
 
 use super::GraphBudget;
-use crate::ExpansionError;
+use crate::compile::ExpansionError;
 
 /// The stage name an expansion refusal reports.
 const STAGE: &str = "apply_lora";
@@ -220,10 +220,10 @@ pub(crate) fn apply_lora(
     // carry every state pair again.
     let declared = builder.finish(outputs)?;
     let mut edit = declared.edit();
-    let originals = std::mem::take(edit.eqns_mut());
+    let originals = edit.take_eqns();
 
     let mut emitter = Emitter {
-        values: edit.values_mut(),
+        edit: &mut edit,
         eqns: Vec::with_capacity(originals.len() + sites.len() * 11),
         budget,
         layer: None,
@@ -253,7 +253,7 @@ pub(crate) fn apply_lora(
         emitter.layer = layer;
         // The contraction keeps its operands but writes a fresh value; the corrected result takes the
         // original id, so every reader (and the graph's output, state and witnesses) is untouched.
-        let base_meta = emitter.values[y].clone();
+        let base_meta = emitter.edit.meta(y).clone();
         let base = emitter.push_value(ValueMeta::new(
             base_meta.aval.clone(),
             Storage::Device,
@@ -327,12 +327,12 @@ pub(crate) fn apply_lora(
         )?;
     }
     let eqns = emitter.eqns;
-    *edit.eqns_mut() = eqns;
+    edit.set_eqns(eqns);
     Ok(edit.commit()?)
 }
 
 fn declared_shape(emitter: &Emitter<'_>, value: ValueId) -> Vec<usize> {
-    emitter.values[value].aval.shape.clone()
+    emitter.edit.aval(value).shape.clone()
 }
 
 /// The contractions of `g` whose weight is a targeted projection, in equation order.
@@ -410,21 +410,21 @@ fn weight_id(
 /// Appends values and equations to the graph under rewrite, each through the budget, with each
 /// output type computed by [`OpKind::infer`] rather than written down.
 struct Emitter<'a> {
-    values: &'a mut ValueTable<ValueMeta>,
+    edit: &'a mut poot_graph_ir::GraphEdit,
     eqns: Vec<Eqn>,
     budget: &'a GraphBudget,
-    layer: Option<poot_graph_ir::graph::LayerIndex>,
+    layer: Option<poot_graph_ir::LayerIndex>,
 }
 
 impl Emitter<'_> {
     fn push_value(&mut self, meta: ValueMeta) -> Result<ValueId, ExpansionError> {
-        self.budget.push_value(STAGE, self.values, meta)
+        self.budget.push_edit_value(STAGE, self.edit, meta)
     }
 
     fn val(&mut self, op: OpKind, inputs: Vec<ValueId>) -> Result<ValueId, ExpansionError> {
         let types: Vec<TensorType> = inputs
             .iter()
-            .map(|&input| self.values[input].aval.clone())
+            .map(|&input| self.edit.aval(input).clone())
             .collect();
         let aval = op
             .infer(&types)

@@ -558,7 +558,7 @@ pub(crate) mod tests {
     };
     use crate::types::{DType, Scalar};
     use poot_quant::PackedWeight;
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
 
     fn f32(shape: &[usize]) -> TensorType {
         TensorType::f32(shape.to_vec())

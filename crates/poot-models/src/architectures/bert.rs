@@ -28,8 +28,8 @@ use crate::components::linear::{Weight, WeightError, linear};
 use crate::components::norm::{NormKind, NormParams, NormWeights, norm_with};
 use crate::components::standard::{LayerNorms, Step};
 use crate::io::{
-    Fill, InputId, ModelSchema, PadValue, Per, PositionLayout, Presence as RequestPresence,
-    ProgramId, ProgramSpec, REAL_TOKENS_TAG, RequestForm, RequestInput,
+    Fill, ModelSchema, PadValue, Per, PositionLayout, Presence as RequestPresence, ProgramId,
+    ProgramSpec, REAL_TOKENS_TAG, RequestForm, RequestInput, TOKEN_TYPE,
 };
 use crate::model::{
     ConfigReason, FamilyKey, Model, ModelConfig, ModelError, ModelOutput, ShapeReason, StepSpec,
@@ -40,11 +40,8 @@ use crate::registry::{ConfigSource, FamilyEntry, ModelParts, RawConfig};
 use poot_text::ChatFormat;
 
 /// BERT's [`FamilyKey`]: the name its errors and receipts carry.
-pub const FAMILY: FamilyKey = FamilyKey::new("bert");
+pub(crate) const FAMILY: FamilyKey = FamilyKey::new("bert");
 
-/// The request input holding every token's segment id (0 for the first sentence, 1 for a
-/// cross-encoder's second): dense I32, defaulted to zeros.
-pub const TOKEN_TYPE: InputId = InputId::new("token_type");
 /// The `Slot::Activation` tag of [`TOKEN_TYPE`], `[rows, tokens]` I32.
 const TOKEN_TYPE_TAG: &str = "token_type";
 
@@ -235,7 +232,7 @@ enum BertHead {
 
 /// bert's typed config: every value checked once, here, so tracing cannot fail on it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct BertParams {
+pub(crate) struct BertParams {
     vocab: usize,
     width: usize,
     heads: usize,
@@ -265,7 +262,7 @@ impl BertParams {
     /// Reads the typed config from an HF `config.json` (BERT has no GGUF form: a GGUF is refused as
     /// `Unsupported`); a width the head count does not divide, an unknown activation or a missing
     /// count is a typed [`ModelError::Config`].
-    pub fn from_raw(raw: &RawConfig<'_>) -> Result<Self, ModelError> {
+    pub(crate) fn from_raw(raw: &RawConfig<'_>) -> Result<Self, ModelError> {
         let RawConfig::HfJson { config, .. } = raw else {
             return Err(ModelError::Config {
                 family: FAMILY,
@@ -400,7 +397,7 @@ struct Classifier {
 /// The built BERT encoder: its config, the name-resolved weights and the per-layer projections,
 /// ready to trace its `encode` program. Owns its weights; holds no per-request state.
 #[derive(Debug)]
-pub struct Bert {
+pub(crate) struct Bert {
     params: BertParams,
     weights: WeightMap,
     word: Embedding,

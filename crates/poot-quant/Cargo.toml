@@ -12,7 +12,7 @@ publish = false
 [features]
 # ADR-0113: `test_support` holds the packed-payload and safetensors fixtures no production code calls
 # (card 671). Enabled only from `[dev-dependencies]` edges.
-test-support = []
+test-support = ["poot-tensor/test-support"]
 
 [dependencies]
 libc.workspace = true

@@ -15,7 +15,7 @@ use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, IndexRange, WeightRef};
 use poot_graph_plan::{
     CompileOptions, WeightFormats, bind_packed_weights, staged::ExpertPlacement,
 };
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightKey};
 use poot_quant::{PackedPayload, SourceRole, StoredBytes};
 use poot_runtime_common::MemoryCounters;

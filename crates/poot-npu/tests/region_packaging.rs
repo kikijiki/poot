@@ -16,7 +16,7 @@ use poot_graph_plan::{
 };
 use poot_npu::{VpuRegionLoader, npu_lowering, region_link};
 use poot_npu_artifacts::AieLimitRefusal;
-use poot_target::aie::RegionLimits;
+use poot_target::RegionLimits;
 use poot_target::{AieCaps, AieTargetId, Queried};
 
 /// SYNTHETIC limits, roomy unless a row narrows one: not a device measurement (the NPU rows pin the

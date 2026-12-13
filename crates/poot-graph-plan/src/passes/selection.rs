@@ -24,13 +24,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use poot_graph_ir::graph::{Atom, EditError, Eqn, Graph, Storage, ValueId};
-use poot_graph_ir::op::{
+use poot_graph_ir::{Atom, EditError, Eqn, Graph, Storage, ValueId};
+use poot_graph_ir::{
     AttentionAttrs, BlockTopKAttrs, ElementwiseBinOp, KeyLayout, KvBound, MaskOperand, OpKind,
     RedOp, SelectedAttentionAttrs, SinkOperand, StableRankAttrs,
 };
-use poot_graph_ir::types::{Scalar, TensorType};
 use poot_graph_ir::{BuilderError, Outputs, TraceLimits, Traced, ops};
+use poot_graph_ir::{Scalar, TensorType};
 use poot_tensor::DType;
 
 use super::guard_witness::producer_map;
@@ -616,11 +616,8 @@ mod tests {
         };
         let mut edit = traced.edit();
         let at = producers[&keep];
-        assert_eq!(
-            edit.eqns_mut()[at].op,
-            OpKind::Binary(ElementwiseBinOp::Mul)
-        );
-        edit.eqns_mut()[at].op = OpKind::Binary(ElementwiseBinOp::Add);
+        assert_eq!(edit.eqn_mut(at).op, OpKind::Binary(ElementwiseBinOp::Mul));
+        edit.eqn_mut(at).op = OpKind::Binary(ElementwiseBinOp::Add);
         let near_miss = edit.commit().unwrap();
         // The near-miss chain casts F32 to I32, which no target lowers, so this row reads the pass itself.
         let formed = form_selection(&near_miss).unwrap();
@@ -755,12 +752,12 @@ mod tests {
         let case = cases().remove(0);
         let (traced, _) = attention_graph(&case);
         let mut edit = traced.edit();
-        let max = edit
-            .eqns_mut()
-            .iter_mut()
-            .find(|eqn| eqn.op == OpKind::Binary(ElementwiseBinOp::Max))
+        let max_idx = edit
+            .eqns()
+            .iter()
+            .position(|eqn| eqn.op == OpKind::Binary(ElementwiseBinOp::Max))
             .expect("the mask takes the larger of the selected and the tail blocks");
-        max.op = OpKind::Binary(ElementwiseBinOp::Add);
+        edit.eqn_mut(max_idx).op = OpKind::Binary(ElementwiseBinOp::Add);
         let near_miss = edit.commit().unwrap();
         let formed = compiled(&near_miss).unwrap();
         assert_eq!(
@@ -878,20 +875,19 @@ mod tests {
     fn a_near_miss_rank_is_left_alone() {
         let (traced, _) = rank_graph(false);
         let mut flip_tie_rule = traced.edit();
-        let tie = flip_tie_rule
-            .eqns_mut()
-            .iter_mut()
-            .rev()
-            .find(|eqn| eqn.op == OpKind::Binary(ElementwiseBinOp::Ge))
+        let tie_idx = flip_tie_rule
+            .eqns()
+            .iter()
+            .rposition(|eqn| eqn.op == OpKind::Binary(ElementwiseBinOp::Ge))
             .expect("the index comparison is the last Ge");
-        tie.inputs.swap(0, 1);
+        flip_tie_rule.eqn_mut(tie_idx).inputs.swap(0, 1);
         let mut drop_canonicalization = traced.edit();
-        let max = drop_canonicalization
-            .eqns_mut()
-            .iter_mut()
-            .find(|eqn| eqn.op == OpKind::Binary(ElementwiseBinOp::Max))
+        let max_idx = drop_canonicalization
+            .eqns()
+            .iter()
+            .position(|eqn| eqn.op == OpKind::Binary(ElementwiseBinOp::Max))
             .expect("the scores are canonicalized by Max");
-        max.op = OpKind::Binary(ElementwiseBinOp::Add);
+        drop_canonicalization.eqn_mut(max_idx).op = OpKind::Binary(ElementwiseBinOp::Add);
         for (what, edit) in [
             ("tie rule", flip_tie_rule),
             ("canonicalization", drop_canonicalization),

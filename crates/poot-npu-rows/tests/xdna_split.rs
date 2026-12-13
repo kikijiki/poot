@@ -42,7 +42,7 @@ use poot_llm::driver::{
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::model::KvDtype;
 use poot_npu::{XdnaConfig, XdnaDevice};
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::{fail_if_required, open_or_skip};
 use poot_target::StepWidths;

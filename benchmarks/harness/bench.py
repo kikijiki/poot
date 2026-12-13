@@ -3,6 +3,8 @@
 
 Subcommands:
   matrix   Print the (model x framework x scenario) cells the manifest enumerates (no run).
+  plan-cells
+           Print missing or unverified (gpu_class x model x scenario x framework) cells against a results root (`--json` for poot-orchestrator plan).
   run      Run the matrix (or a filtered subset), wrap each runner with the external observer,
            write env.json + results.jsonl + report.md under a timestamped run directory.
   report   Render a committed run directory to a markdown comparison table (pure stdlib, no GPU).
@@ -146,6 +148,294 @@ def cells(manifest):
                         # The scenario states why this engine has no server to measure: its refusal, not a manifest hole.
                         fw_cfg = {**fw_cfg, "support": False, "reason": scen["unsupported"][fw]}
                     yield model, scen, fw, fw_cfg
+
+
+GPU_CLASS_REQUIRED_FIELDS = {"id", "gpu_types", "clouds", "image", "container_disk_gb", "max_price_per_hour"}
+GPU_CLASS_ALLOWED_FIELDS = GPU_CLASS_REQUIRED_FIELDS | {
+    "min_cuda",
+    "idle_ttl_min",
+    "max_age_h",
+    "gpu_count",
+    "data_centers",
+    "boot_deadline_min",
+}
+VALID_CLOUDS = {"SECURE", "COMMUNITY"}
+_CUDA_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
+_DC_RE = re.compile(r"^[A-Z0-9-]+$")
+
+
+def _is_pos_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def validate_gpu_classes(manifest):
+    """Validate `[[gpu_class]]` and per-model `gpu_classes` in `manifest`, returning `{id: class_dict}`.
+
+    Rejects unknown fields (including legacy v1/cut fields `max_pods`, `park`, `minDownloadMbps`), duplicate ids,
+    invalid clouds or CUDA floors, non-positive limits, and models referencing undeclared classes (ADR-0121 8.1).
+    """
+    classes = {}
+    for entry in manifest.get("gpu_class", []):
+        cid = entry.get("id")
+        where = f"manifest [[gpu_class]] {cid!r}"
+        unknown = sorted(set(entry) - GPU_CLASS_ALLOWED_FIELDS)
+        if unknown:
+            raise ValueError(f"{where}: unknown field(s) {unknown}")
+        missing = sorted(GPU_CLASS_REQUIRED_FIELDS - set(entry))
+        if missing:
+            raise ValueError(f"{where}: missing required field(s) {missing}")
+        if not isinstance(cid, str) or not cid.strip():
+            raise ValueError(f"{where}: id must be a non-empty string")
+        if cid in classes:
+            raise ValueError(f"{where}: duplicate gpu_class id")
+        gpu_types = entry["gpu_types"]
+        if not isinstance(gpu_types, list) or not gpu_types or not all(isinstance(g, str) and g.strip() for g in gpu_types):
+            raise ValueError(f"{where}: gpu_types must be a non-empty list of GPU type names")
+        clouds = entry["clouds"]
+        if not isinstance(clouds, list) or not clouds or not all(isinstance(c, str) and c in VALID_CLOUDS for c in clouds):
+            raise ValueError(f"{where}: clouds must be a non-empty list of {sorted(VALID_CLOUDS)}")
+        if len(set(clouds)) != len(clouds):
+            raise ValueError(f"{where}: duplicate cloud entry in {clouds}")
+        image = entry["image"]
+        if not isinstance(image, str) or not image.strip():
+            raise ValueError(f"{where}: image must be a non-empty string")
+        disk = entry["container_disk_gb"]
+        if not _is_pos_int(disk):
+            raise ValueError(f"{where}: container_disk_gb must be a positive integer")
+        price = entry["max_price_per_hour"]
+        if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
+            raise ValueError(f"{where}: max_price_per_hour must be a positive finite number")
+        idle_ttl = entry.get("idle_ttl_min", 15)
+        if not _is_pos_int(idle_ttl):
+            raise ValueError(f"{where}: idle_ttl_min must be a positive integer")
+        max_age = entry.get("max_age_h", 12)
+        if not _is_pos_int(max_age):
+            raise ValueError(f"{where}: max_age_h must be a positive integer")
+        gpu_count = entry.get("gpu_count", 1)
+        if not _is_pos_int(gpu_count):
+            raise ValueError(f"{where}: gpu_count must be a positive integer")
+        min_cuda = entry.get("min_cuda")
+        if min_cuda is not None and (not isinstance(min_cuda, str) or not _CUDA_RE.match(min_cuda)):
+            raise ValueError(f"{where}: min_cuda {min_cuda!r} must be major.minor[.patch]")
+        boot_deadline = entry.get("boot_deadline_min")
+        if boot_deadline is not None and (not _is_pos_int(boot_deadline) or not (15 <= boot_deadline <= 60)):
+            raise ValueError(f"{where}: boot_deadline_min must be an integer between 15 and 60")
+        data_centers = entry.get("data_centers", [])
+        if not isinstance(data_centers, list) or not all(isinstance(d, str) and _DC_RE.match(d) for d in data_centers):
+            raise ValueError(f"{where}: data_centers must be uppercase datacenter ids (e.g. EU-RO-1)")
+        classes[cid] = {
+            "id": cid,
+            "gpu_types": list(gpu_types),
+            "clouds": list(clouds),
+            "image": image,
+            "container_disk_gb": disk,
+            "gpu_count": gpu_count,
+            "min_cuda": min_cuda,
+            "max_price_per_hour": float(price),
+            "idle_ttl_min": idle_ttl,
+            "max_age_h": max_age,
+            "boot_deadline_min": boot_deadline,
+            "data_centers": list(data_centers),
+        }
+
+    for model in manifest.get("model", []):
+        model_classes = model.get("gpu_classes")
+        if classes:
+            if not isinstance(model_classes, list) or not model_classes:
+                raise ValueError(f"manifest model {model['id']!r}: missing non-empty gpu_classes")
+        elif model_classes is None:
+            continue
+        if not isinstance(model_classes, list) or not all(isinstance(c, str) and c in classes for c in model_classes):
+            unknown_classes = [c for c in (model_classes or []) if c not in classes]
+            raise ValueError(f"manifest model {model['id']!r}: unknown gpu_classes {unknown_classes}")
+        if len(set(model_classes)) != len(model_classes):
+            raise ValueError(f"manifest model {model['id']!r}: duplicate entries in gpu_classes {model_classes}")
+    return classes
+
+
+def _device_matches_class(device, gpu_class):
+    if not device:
+        return False
+    norm = device.strip().lower()
+    return any(g.strip().lower() == norm for g in gpu_class["gpu_types"])
+
+
+def _covered_curve_isls(rows):
+    ok = [r for r in rows if r.get("status") == "ok" and r.get("curve")]
+    if not ok:
+        return set()
+    return set.intersection(*({p["isl"] for p in r["curve"] if "isl" in p} for r in ok))
+
+
+def plan_cells(manifest, manifest_path, results_dir=None, repeats=None,
+               scenario_filter=None, model_filter=None, gpu_class_filter=None):
+    """Compute missing or unverified (gpu_class x model x scenario x framework) cells for `poot-orchestrator plan`.
+
+    Pure stdlib, GPU-free. An empty or non-existent `results_dir` yields every required cell of the manifest
+    as `missing` (ADR-0121 section 8.2, SC-020).
+    """
+    gpu_classes = validate_gpu_classes(manifest)
+    if not gpu_classes:
+        raise ValueError("manifest declares no [[gpu_class]] entries")
+    policy = receipts.load_policy(manifest_path) if manifest.get("performance") else receipts.POLICY
+    needed_repeats = policy["min_trials"] if repeats is None else repeats
+    if not _is_pos_int(needed_repeats):
+        raise ValueError(f"repeats must be a positive integer, got {needed_repeats!r}")
+
+    if results_dir is not None:
+        resolved_results = Path(results_dir)
+    else:
+        try:
+            resolved_results = results_lookup.committed_root()
+        except results_lookup.ResultsRootMissing:
+            resolved_results = None
+
+    baseline_rows = []
+    if resolved_results is not None and resolved_results.is_dir():
+        _, baseline_rows = last_committed_set(resolved_results)
+
+    compared = compare_cells(baseline_rows, baseline_rows, policy) if baseline_rows else []
+    rows_by_key = _rows_by_cell(baseline_rows) if baseline_rows else {}
+
+    model_set = {m.strip() for m in model_filter.split(",") if m.strip()} if isinstance(model_filter, str) else (
+        set(model_filter) if model_filter else None
+    )
+    if gpu_class_filter and gpu_class_filter not in gpu_classes:
+        raise ValueError(f"unknown gpu_class {gpu_class_filter!r}; declared: {sorted(gpu_classes)}")
+
+    total_required = verified = missing = unverified = 0
+    planned = []
+    for model, scen, fw, fw_cfg in cells(manifest):
+        if not is_supported(fw_cfg):
+            continue
+        if scenario_filter and scen["id"] != scenario_filter:
+            continue
+        if model_set and model["id"] not in model_set:
+            continue
+        concurrency = scen.get("concurrency")
+        wanted_isls = set(scen.get("isl") or ())
+        for class_id in model.get("gpu_classes", []):
+            if gpu_class_filter and class_id != gpu_class_filter:
+                continue
+            gclass = gpu_classes[class_id]
+            total_required += 1
+
+            matches = [
+                entry for entry in compared
+                if entry["key"][0] == model["id"]
+                and entry["key"][1] == scen["id"]
+                and entry["key"][2] == fw
+                and entry["key"][7] == concurrency
+                and _device_matches_class(entry["key"][4], gclass)
+            ]
+
+            satisfied = False
+            best_unverified = None
+            for entry in matches:
+                entry_rows = rows_by_key.get(entry["key"], [])
+                missing_isls = sorted(wanted_isls - _covered_curve_isls(entry_rows)) if wanted_isls else []
+                if (
+                    entry["verdict"] in receipts.COMPARED_VERDICTS
+                    and entry["n_a"] >= needed_repeats
+                    and not missing_isls
+                ):
+                    satisfied = True
+                    break
+                if entry["n_a"] > 0 or entry["verdict"] != receipts.NO_BASELINE:
+                    reason = (
+                        f"missing context length(s) {missing_isls}"
+                        if missing_isls
+                        else (
+                            f"only {entry['n_a']} of {needed_repeats} repeats"
+                            if entry["verdict"] in receipts.COMPARED_VERDICTS and entry["n_a"] < needed_repeats
+                            else f"{entry['verdict']}{': ' + entry['note'] if entry['note'] else ''}"
+                        )
+                    )
+                    short_only = entry["verdict"] in receipts.COMPARED_VERDICTS and not missing_isls and entry["n_a"] < needed_repeats
+                    candidate = (entry["n_a"], short_only, reason)
+                    if best_unverified is None or candidate[0] > best_unverified[0]:
+                        best_unverified = candidate
+
+            if satisfied:
+                verified += 1
+                continue
+
+            if best_unverified is not None:
+                n_have, short_only, reason = best_unverified
+                unverified += 1
+                planned.append({
+                    "gpu_class": class_id,
+                    "model": model["id"],
+                    "scenario": scen["id"],
+                    "framework": fw,
+                    "concurrency": concurrency,
+                    "precision": fw_cfg.get("precision", model.get("match_precision", "")),
+                    "status": "unverified",
+                    "reason": reason,
+                    "repeats_have": n_have,
+                    "repeats_needed": max(needed_repeats - n_have, 1) if short_only else needed_repeats,
+                })
+            else:
+                missing += 1
+                planned.append({
+                    "gpu_class": class_id,
+                    "model": model["id"],
+                    "scenario": scen["id"],
+                    "framework": fw,
+                    "concurrency": concurrency,
+                    "precision": fw_cfg.get("precision", model.get("match_precision", "")),
+                    "status": "missing",
+                    "reason": "no committed results",
+                    "repeats_have": 0,
+                    "repeats_needed": needed_repeats,
+                })
+
+    return {
+        "schema_version": 1,
+        "manifest": repo_relative(manifest_path),
+        "results_dir": str(resolved_results) if resolved_results is not None else None,
+        "repeats": needed_repeats,
+        "gpu_classes": [gpu_classes[cid] for cid in gpu_classes if not gpu_class_filter or cid == gpu_class_filter],
+        "summary": {
+            "total_required": total_required,
+            "verified": verified,
+            "missing": missing,
+            "unverified": unverified,
+        },
+        "cells": planned,
+    }
+
+
+def cmd_plan_cells(args):
+    manifest = load_toml(args.manifest)
+    try:
+        plan = plan_cells(
+            manifest,
+            args.manifest,
+            results_dir=args.results_dir,
+            repeats=args.repeats,
+            scenario_filter=args.scenario,
+            model_filter=args.model,
+            gpu_class_filter=args.gpu_class,
+        )
+    except ValueError as exc:
+        sys.exit(f"bench plan-cells: {exc}")
+    if args.json:
+        print(json.dumps(plan, indent=2))
+        return 0
+    s = plan["summary"]
+    print(f"{'gpu_class':14} {'model':20} {'scenario':18} {'framework':14} {'status':12} {'repeats':8} reason")
+    for cell in plan["cells"]:
+        scen = f"{cell['scenario']} x{cell['concurrency']}" if cell["concurrency"] is not None else cell["scenario"]
+        print(
+            f"{cell['gpu_class']:14} {cell['model']:20} {scen:18} {cell['framework']:14} "
+            f"{cell['status']:12} {cell['repeats_have']}/{cell['repeats_needed']:<6} {cell['reason']}"
+        )
+    print(
+        f"\n{s['total_required']} required cell(s): {s['verified']} verified, "
+        f"{s['missing']} missing, {s['unverified']} unverified."
+    )
+    return 0
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1407,6 +1697,15 @@ def main():
     m.add_argument("--model")
     m.add_argument("--framework", choices=FRAMEWORKS)
     m.set_defaults(func=cmd_matrix)
+
+    pc = sub.add_parser("plan-cells", help="list missing or unverified (gpu_class x model x scenario x framework) cells")
+    pc.add_argument("--results-dir", help="results directory to check (empty or absent means every required cell is missing)")
+    pc.add_argument("--repeats", type=int, metavar="N", help=f"verified repeats required per cell (default: manifest min_trials = {NOISE_REPEATS})")
+    pc.add_argument("--scenario", help="filter to one scenario id")
+    pc.add_argument("--model", help="filter to comma-separated model id(s)")
+    pc.add_argument("--gpu-class", help="filter to one [[gpu_class]] id")
+    pc.add_argument("--json", action="store_true", help="emit machine-readable JSON for `poot-orchestrator plan`")
+    pc.set_defaults(func=cmd_plan_cells)
 
     r = sub.add_parser("run", help="run the matrix and write a result snapshot")
     r.add_argument("--model")

@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::db::PodOwnerPrefix;
@@ -20,10 +19,10 @@ mod intents;
 #[cfg(test)]
 pub(crate) mod mock;
 pub(crate) mod spend;
-pub(crate) use intents::{CreateHold, MISS_SPACING_SECS, RESOLVE_AFTER_SECS, resolve_intents};
+pub(crate) use intents::{MISS_SPACING_SECS, RESOLVE_AFTER_SECS, resolve_intents};
 pub(crate) use spend::{
-    CandidateDenied, MAX_POD_AGE, Reconciliation, SettleError, SpendGuard, SpendLimits,
-    SpendPolicy, SpendRefusal, check_account_burn_violation, format_halts, settle_step,
+    MAX_POD_AGE, Reconciliation, SettleError, SpendError, SpendGuard, SpendLimits, SpendPolicy,
+    SpendRefusal, check_account_burn_violation, format_halts, settle_step,
     verify_reserve_for_payment_clear,
 };
 
@@ -263,26 +262,104 @@ pub(crate) struct ApiError {
     pub(crate) body: String,
 }
 
-/// Extract the HTTP status code from a [`CreateError`] or [`ApiError`] anywhere in `error`'s causal chain.
-pub(crate) fn api_status(error: &anyhow::Error) -> Option<u16> {
-    for cause in error.chain() {
+/// Typed errors for the RunPod REST v2 client.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RunpodError {
+    #[error(transparent)]
+    Create(#[from] CreateError),
+    #[error(transparent)]
+    Api(#[from] ApiError),
+    #[error(transparent)]
+    NotFound(#[from] PodNotFound),
+    #[error("build RunPod HTTP client")]
+    BuildClient(#[source] reqwest::Error),
+    #[error("{op} request")]
+    Request {
+        op: &'static str,
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("parse {op}: {body}")]
+    ParseResponse {
+        op: &'static str,
+        body: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("parse balance: non-finite balanceAmount in {body}")]
+    NonFiniteBalance { body: String },
+    #[error("parse balance: unsupported billingMode {mode:?} in {body}")]
+    UnsupportedBillingMode { mode: String, body: String },
+    #[error("parse balance: missing billingMode in {body}")]
+    MissingBillingMode { body: String },
+    #[error("invalid simulate base URL {base:?}")]
+    InvalidSimulateBaseUrl {
+        base: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("simulate base URL must use http or https, got {base:?}")]
+    InvalidSimulateScheme { base: String },
+    #[error("simulate mode refuses non-loopback base URL {base:?}")]
+    NonLoopbackSimulateBase { base: String },
+    #[error("list_pods: a next page without a cursor: {body}")]
+    MissingNextPageCursor { body: String },
+}
+
+impl RunpodError {
+    pub(crate) fn status(&self) -> Option<u16> {
+        match self {
+            Self::Api(err) => Some(err.status),
+            Self::Create(err) => Some(err.status),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn create_error(&self) -> Option<&CreateError> {
+        match self {
+            Self::Create(err) => Some(err),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_not_found(&self) -> bool {
+        matches!(self, Self::NotFound(_))
+    }
+}
+
+/// Extract the HTTP status code from a [`CreateError`], [`ApiError`], [`RunpodError`], or [`SpendError`]
+/// anywhere in `error`'s causal chain.
+pub(crate) fn api_status(error: &(dyn std::error::Error + 'static)) -> Option<u16> {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(cause) = current {
+        if let Some(err) = cause.downcast_ref::<RunpodError>()
+            && let Some(status) = err.status()
+        {
+            return Some(status);
+        }
+        if let Some(err) = cause.downcast_ref::<SpendError>()
+            && let Some(status) = err.status()
+        {
+            return Some(status);
+        }
         if let Some(err) = cause.downcast_ref::<ApiError>() {
             return Some(err.status);
         }
         if let Some(err) = cause.downcast_ref::<CreateError>() {
             return Some(err.status);
         }
+        current = cause.source();
     }
     None
 }
 
 /// Whether Runpod answered 401 (`Unauthorized`) on this call.
-pub(crate) fn is_unauthorized(error: &anyhow::Error) -> bool {
+pub(crate) fn is_unauthorized(error: &(dyn std::error::Error + 'static)) -> bool {
     api_status(error) == Some(401)
 }
 
 /// Whether Runpod answered 429 (`Too Many Requests`) on this call.
-pub(crate) fn is_rate_limited(error: &anyhow::Error) -> bool {
+pub(crate) fn is_rate_limited(error: &(dyn std::error::Error + 'static)) -> bool {
     api_status(error) == Some(429)
 }
 
@@ -507,17 +584,32 @@ struct RawBalance {
     mode: Option<String>,
 }
 
-fn parse_billing_balance(text: &str) -> Result<BillingBalance> {
+fn parse_billing_balance(text: &str) -> Result<BillingBalance, RunpodError> {
     let raw: RawBalance =
-        serde_json::from_str(text).with_context(|| format!("parse balance: {text}"))?;
+        serde_json::from_str(text).map_err(|source| RunpodError::ParseResponse {
+            op: "balance",
+            body: text.to_string(),
+            source,
+        })?;
     if !raw.amount.is_finite() {
-        bail!("parse balance: non-finite balanceAmount in {text}");
+        return Err(RunpodError::NonFiniteBalance {
+            body: text.to_string(),
+        });
     }
     let mode = match raw.mode.as_deref() {
         Some("PREPAID") => BillingMode::Prepaid,
         Some("POSTPAID") => BillingMode::Postpaid,
-        Some(other) => bail!("parse balance: unsupported billingMode {other:?} in {text}"),
-        None => bail!("parse balance: missing billingMode in {text}"),
+        Some(other) => {
+            return Err(RunpodError::UnsupportedBillingMode {
+                mode: other.to_string(),
+                body: text.to_string(),
+            });
+        }
+        None => {
+            return Err(RunpodError::MissingBillingMode {
+                body: text.to_string(),
+            });
+        }
     };
     Ok(BillingBalance {
         amount: raw.amount,
@@ -564,11 +656,15 @@ pub(crate) struct PodBillingResponse {
 /// One SSE `data:` payload from `GET /v2/pods/{id}/logs`.
 /// Verify that `base` targets a loopback host (`127.0.0.1`, `::1`, or `localhost`). Simulate mode refuses
 /// every non-loopback origin so a simulated run can never touch the live RunPod API (design 9.3).
-pub(crate) fn ensure_loopback_base(base: &str) -> Result<()> {
-    let url =
-        reqwest::Url::parse(base).with_context(|| format!("invalid simulate base URL {base:?}"))?;
+pub(crate) fn ensure_loopback_base(base: &str) -> Result<(), RunpodError> {
+    let url = reqwest::Url::parse(base).map_err(|source| RunpodError::InvalidSimulateBaseUrl {
+        base: base.to_string(),
+        source: Box::new(source),
+    })?;
     if !matches!(url.scheme(), "http" | "https") {
-        bail!("simulate base URL must use http or https, got {base:?}");
+        return Err(RunpodError::InvalidSimulateScheme {
+            base: base.to_string(),
+        });
     }
     let host_ok = match url.host_str() {
         Some("localhost") => true,
@@ -579,7 +675,9 @@ pub(crate) fn ensure_loopback_base(base: &str) -> Result<()> {
         None => false,
     };
     if !host_ok {
-        bail!("simulate mode refuses non-loopback base URL {base:?}");
+        return Err(RunpodError::NonLoopbackSimulateBase {
+            base: base.to_string(),
+        });
     }
     Ok(())
 }
@@ -626,29 +724,37 @@ fn problem_text(body: &str) -> String {
 }
 
 /// Parse the `GET /v2/catalog/gpus` answer.
-pub(crate) fn parse_gpu_catalog(text: &str) -> Result<GpuCatalog> {
+pub(crate) fn parse_gpu_catalog(text: &str) -> Result<GpuCatalog, RunpodError> {
     #[derive(Deserialize)]
     struct Answer {
         gpus: Vec<GpuPrice>,
     }
     serde_json::from_str::<Answer>(text)
         .map(|answer| GpuCatalog { gpus: answer.gpus })
-        .with_context(|| format!("parse gpu catalog: {text}"))
+        .map_err(|source| RunpodError::ParseResponse {
+            op: "gpu catalog",
+            body: text.to_string(),
+            source,
+        })
 }
 
 /// Parse one `GET /v2/pods` page.
-fn parse_pod_page(text: &str) -> Result<PodPage> {
-    serde_json::from_str(text).with_context(|| format!("parse list_pods: {text}"))
+fn parse_pod_page(text: &str) -> Result<PodPage, RunpodError> {
+    serde_json::from_str(text).map_err(|source| RunpodError::ParseResponse {
+        op: "list_pods",
+        body: text.to_string(),
+        source,
+    })
 }
 
 impl RunPod {
-    pub(crate) fn new(key: String) -> Result<RunPod> {
+    pub(crate) fn new(key: String) -> Result<RunPod, RunpodError> {
         Self::with_base(key, BASE)
     }
 
     /// Build a client against an alternate v2 origin (scheme, host and the `/v2` prefix). Host tests use this
     /// to serve loopback responses; production callers use [`RunPod::new`].
-    pub(crate) fn with_base(key: String, base: impl Into<String>) -> Result<RunPod> {
+    pub(crate) fn with_base(key: String, base: impl Into<String>) -> Result<RunPod, RunpodError> {
         Self::with_base_and_clock(key, base, Arc::new(SystemRateClock::new()))
     }
 
@@ -657,10 +763,11 @@ impl RunPod {
         key: String,
         base: impl Into<String>,
         clock: Arc<dyn RateClock>,
-    ) -> Result<RunPod> {
+    ) -> Result<RunPod, RunpodError> {
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
-            .build()?;
+            .build()
+            .map_err(RunpodError::BuildClient)?;
         Ok(RunPod {
             client,
             key,
@@ -671,7 +778,7 @@ impl RunPod {
 
     /// Shared blocking HTTP client for loopback simulate-mode requests. Built once with `.no_proxy()` and
     /// cloned via its internal `Arc` so crash-matrix runs do not spin up hundreds of TLS/tokio runtimes.
-    fn shared_sim_http_client() -> Result<reqwest::blocking::Client> {
+    fn shared_sim_http_client() -> Result<reqwest::blocking::Client, RunpodError> {
         static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
         if let Some(client) = CLIENT.get() {
             return Ok(client.clone());
@@ -681,7 +788,8 @@ impl RunPod {
             .tcp_nodelay(true)
             .pool_max_idle_per_host(0)
             .timeout(std::time::Duration::from_secs(60))
-            .build()?;
+            .build()
+            .map_err(RunpodError::BuildClient)?;
         Ok(CLIENT.get_or_init(|| built).clone())
     }
 
@@ -690,7 +798,7 @@ impl RunPod {
     pub(crate) fn with_sim_base(
         base: impl Into<String>,
         clock: Arc<dyn RateClock>,
-    ) -> Result<RunPod> {
+    ) -> Result<RunPod, RunpodError> {
         Self::with_sim_base_key(base, clock, "sim-loopback-no-key".to_string())
     }
 
@@ -700,7 +808,7 @@ impl RunPod {
         base: impl Into<String>,
         clock: Arc<dyn RateClock>,
         key: String,
-    ) -> Result<RunPod> {
+    ) -> Result<RunPod, RunpodError> {
         let base = base.into();
         ensure_loopback_base(&base)?;
         let client = Self::shared_sim_http_client()?;
@@ -717,13 +825,13 @@ impl RunPod {
     fn send(
         &self,
         rb: reqwest::blocking::RequestBuilder,
-        what: &str,
-    ) -> Result<reqwest::blocking::Response> {
+        what: &'static str,
+    ) -> Result<reqwest::blocking::Response, RunpodError> {
         self.limiter.wait_if_paused();
         let resp = rb
             .bearer_auth(&self.key)
             .send()
-            .with_context(|| format!("{what} request"))?;
+            .map_err(|source| RunpodError::Request { op: what, source })?;
         if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             self.limiter.pause_on_429(resp.headers());
         }
@@ -732,7 +840,7 @@ impl RunPod {
 
     /// `POST /v2/pods`: rent a pod named `name`. Private, so only this module and its children can call it: the
     /// one production caller is [`spend::SpendGuard`], and no create can bypass the spend checks.
-    fn post_pod(&self, spec: &CreateSpec, name: &str) -> Result<Pod> {
+    fn post_pod(&self, spec: &CreateSpec, name: &str) -> Result<Pod, RunpodError> {
         let body = create_pod_body(spec, name);
         let resp = self.send(
             self.client.post(format!("{}/pods", self.base)).json(&body),
@@ -747,28 +855,35 @@ impl RunPod {
             }
             .into());
         }
-        serde_json::from_str::<Pod>(&text)
-            .with_context(|| format!("parse create_pod response: {text}"))
+        serde_json::from_str::<Pod>(&text).map_err(|source| RunpodError::ParseResponse {
+            op: "create_pod response",
+            body: text,
+            source,
+        })
     }
 
     /// The account balance and billing mode (`GET /v2/billing/balance`).
-    pub(crate) fn balance(&self) -> Result<BillingBalance> {
+    pub(crate) fn balance(&self) -> Result<BillingBalance, RunpodError> {
         let text = self.get_text("billing/balance", "balance")?;
         parse_billing_balance(&text)
     }
 
     /// The account's current spend rate and spend-rate ceiling in USD per hour (`GET /v2/account/limits`).
     /// `current` counts storage and pods created outside this orchestrator, which no local ledger can see.
-    pub(crate) fn spend_rate(&self) -> Result<SpendRate> {
+    pub(crate) fn spend_rate(&self) -> Result<SpendRate, RunpodError> {
         let text = self.get_text("account/limits", "account limits")?;
         serde_json::from_str::<AccountLimits>(&text)
             .map(|limits| limits.spend_rate)
-            .with_context(|| format!("parse account limits: {text}"))
+            .map_err(|source| RunpodError::ParseResponse {
+                op: "account limits",
+                body: text,
+                source,
+            })
     }
 
     /// GET a v2 path and return its body; a non-2xx answer is a typed [`ApiError`] carrying the status and
     /// problem text.
-    fn get_text(&self, path: &str, what: &str) -> Result<String> {
+    fn get_text(&self, path: &str, what: &'static str) -> Result<String, RunpodError> {
         let resp = self.send(self.client.get(format!("{}/{path}", self.base)), what)?;
         let status = resp.status();
         let text = resp.text().unwrap_or_default();
@@ -784,13 +899,13 @@ impl RunPod {
     }
 
     /// The GPU catalog with each cloud's hourly price per GPU.
-    pub(crate) fn gpu_catalog(&self) -> Result<GpuCatalog> {
+    pub(crate) fn gpu_catalog(&self) -> Result<GpuCatalog, RunpodError> {
         let text = self.get_text("catalog/gpus", "gpu catalog")?;
         parse_gpu_catalog(&text)
     }
 
     /// Read one pod by id: the only read that carries the live ssh mapping.
-    pub(crate) fn get_pod(&self, id: &str) -> Result<Pod> {
+    pub(crate) fn get_pod(&self, id: &str) -> Result<Pod, RunpodError> {
         let resp = self.send(
             self.client.get(format!("{}/pods/{id}", self.base)),
             "get_pod",
@@ -808,12 +923,16 @@ impl RunPod {
             }
             .into());
         }
-        serde_json::from_str::<Pod>(&text).with_context(|| format!("parse get_pod: {text}"))
+        serde_json::from_str::<Pod>(&text).map_err(|source| RunpodError::ParseResponse {
+            op: "get_pod",
+            body: text,
+            source,
+        })
     }
 
     /// Every pod of the account, following the pagination cursor to the last page. List entries carry no ssh
     /// mapping; callers needing one read the pod by id.
-    pub(crate) fn list_pods(&self) -> Result<Vec<Pod>> {
+    pub(crate) fn list_pods(&self) -> Result<Vec<Pod>, RunpodError> {
         let mut pods = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
@@ -838,7 +957,7 @@ impl RunPod {
                 (false, _) => return Ok(pods),
                 (true, Some(next)) => cursor = Some(next),
                 (true, None) => {
-                    return Err(anyhow!("list_pods: a next page without a cursor: {text}"));
+                    return Err(RunpodError::MissingNextPageCursor { body: text });
                 }
             }
         }
@@ -850,7 +969,7 @@ impl RunPod {
         &self,
         pod_id: Option<&str>,
         bucket_size: Option<&str>,
-    ) -> Result<PodBillingResponse> {
+    ) -> Result<PodBillingResponse, RunpodError> {
         let mut request = self.client.get(format!("{}/billing/pods", self.base));
         if let Some(id) = pod_id {
             request = request.query(&[("podId", id)]);
@@ -869,12 +988,17 @@ impl RunPod {
             }
             .into());
         }
-        serde_json::from_str::<PodBillingResponse>(&text)
-            .with_context(|| format!("parse pod_billing: {text}"))
+        serde_json::from_str::<PodBillingResponse>(&text).map_err(|source| {
+            RunpodError::ParseResponse {
+                op: "pod_billing",
+                body: text,
+                source,
+            }
+        })
     }
 
     /// Permanently delete a pod. A 404 counts as already gone.
-    pub(crate) fn delete_pod(&self, id: &str) -> Result<()> {
+    pub(crate) fn delete_pod(&self, id: &str) -> Result<(), RunpodError> {
         let resp = self.send(
             self.client.delete(format!("{}/pods/{id}", self.base)),
             "delete_pod",
@@ -1338,7 +1462,7 @@ mod tests {
         let err = rp
             .post_pod(&spec(&owner, &env, "NVIDIA GeForce RTX 4090"), "n")
             .unwrap_err();
-        let refusal = err.downcast_ref::<CreateError>().expect("a CreateError");
+        let refusal = err.create_error().expect("a CreateError");
         assert_eq!(refusal.status, 400);
         assert!(
             refusal
@@ -1365,7 +1489,7 @@ mod tests {
             "GET /v2/pods/abc123 HTTP/1.1"
         );
         let err = rp.get_pod("gone").unwrap_err();
-        assert!(err.downcast_ref::<PodNotFound>().is_some(), "{err:#}");
+        assert!(err.is_not_found(), "{err:#}");
         assert_eq!(
             requests.recv().unwrap().lines().next().unwrap(),
             "GET /v2/pods/gone HTTP/1.1"

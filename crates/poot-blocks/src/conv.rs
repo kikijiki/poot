@@ -1,6 +1,6 @@
 //! The causal depthwise conv1d: one body over a carried window, and the zero-window and one-token forms.
 
-use poot_graph_ir::error::Requirement;
+use poot_graph_ir::Requirement;
 #[cfg(any(test, feature = "test-support"))]
 use poot_graph_ir::ops::last_axis;
 use poot_graph_ir::{Builder, BuilderError, ElementwiseBinOp, Traced};
@@ -24,16 +24,12 @@ pub fn causal_conv1d_decode(
     k: usize,
 ) -> Result<(Traced, Traced), BuilderError> {
     let x_shape = b.aval(x)?.shape;
-    let batch = x_shape[0];
     let c = last_axis("causal_conv1d", &x_shape)?;
     let window = b.concat(1, &[cache, x])?; // [B, K, C] = last K-1 inputs ++ current
-    // sum the length-K window per channel. Reduce over the LAST axis (move K there): a non-last-axis reduce
-    // is unreliable, so transpose [B,K,C] -> [B,C,K], multiply by the (transposed) kernel, reduce axis 2.
-    let window_t = b.transpose(window, vec![0, 2, 1])?; // [B, C, K]
-    let wk = b.transpose(b.reshape(w, vec![1, k, c])?, vec![0, 2, 1])?; // [1, C, K], broadcasts over B
-    let weighted = b.binary(ElementwiseBinOp::Mul, wk, window_t)?; // [B, C, K]
-    let summed = b.reduce(RedOp::Sum, weighted, 2, true)?; // [B, C, 1]
-    let out = b.reshape(summed, vec![batch, 1, c])?; // [B, 1, C]
+    // Sum the length-K window per channel directly on axis 1.
+    let wk = b.reshape(w, vec![1, k, c])?; // [1, K, C], broadcasts over B
+    let weighted = b.binary(ElementwiseBinOp::Mul, wk, window)?; // [B, K, C]
+    let out = b.reduce(RedOp::Sum, weighted, 1, true)?; // [B, 1, C]
     let new_cache = b.slice(window, 1, 1, k)?; // drop the oldest -> [B,K-1,C]
     Ok((out, new_cache))
 }

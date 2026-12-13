@@ -3,7 +3,7 @@
 //! that change a value's representation.
 
 use poot_kernel_ir::{BinOp, Body, Fp8Format, Operand, Place, Rvalue, Ty};
-use poot_quant::format::FloatFormat;
+use poot_quant::FloatFormat;
 
 use crate::KernelGenError;
 use crate::data_movement::{Buf, Cfg, LaneStorage, read_lane, write_packed_word};
@@ -31,7 +31,10 @@ fn nonempty_row(generator: &'static str, logical_row_len: usize) -> Result<(), K
 /// logical output element, extracts its packed byte, and decodes it with the one E4M3FN decoder every
 /// packed body uses. That decoder is exact on the finite codes; the two NaN codes (`0x7f`, `0xff`) it does
 /// not state decode to the canonical NaN here, so this cast accepts every byte a payload can hold.
-pub fn e4m3fn_packed_to_f32(name: &str, logical_row_len: usize) -> Result<Body, KernelGenError> {
+pub(crate) fn e4m3fn_packed_to_f32(
+    name: &str,
+    logical_row_len: usize,
+) -> Result<Body, KernelGenError> {
     nonempty_row("e4m3fn_packed_to_f32", logical_row_len)?;
     let mut cfg = Cfg::new(vec![
         ld(Ty::Unit, false),
@@ -77,7 +80,10 @@ pub fn e4m3fn_packed_to_f32(name: &str, logical_row_len: usize) -> Result<Body, 
 /// Encode contiguous f32 values directly into the normative row-padded u32 representation. One thread
 /// owns one output word, so lane insertion has no cross-thread read/modify/write race and tail lanes stay
 /// zero by construction.
-pub fn f32_to_e4m3fn_packed(name: &str, logical_row_len: usize) -> Result<Body, KernelGenError> {
+pub(crate) fn f32_to_e4m3fn_packed(
+    name: &str,
+    logical_row_len: usize,
+) -> Result<Body, KernelGenError> {
     nonempty_row("f32_to_e4m3fn_packed", logical_row_len)?;
     let mut cfg = Cfg::new(vec![
         ld(Ty::Unit, false),

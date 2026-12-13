@@ -12,7 +12,7 @@ use poot_graph_ir::{
 };
 use poot_tensor::DType;
 
-use crate::StageSplitError;
+use crate::passes::StageSplitError;
 use crate::passes::stage_split::StageSplit;
 
 /// Cut `g` before each listed equation.

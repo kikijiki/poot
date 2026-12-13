@@ -2,19 +2,19 @@ use super::dtype::transpose_is_noop;
 use super::*;
 use crate::passes::cse_dce::dce_with_roots;
 use poot_graph_ir::Builder;
+use poot_graph_ir::StateRole;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::analysis::{
     NumericsDelta, NumericsProperty, Tier2Class, dispatch_count, implied_numerics,
     peak_transient_bytes,
 };
-use poot_graph_ir::graph::StateRole;
-use poot_graph_ir::op::{ElementwiseBinOp, RedOp};
 use poot_graph_ir::ops::{MaskedAttention, attention_masked, masked_attention};
 use poot_graph_ir::test_support::graph_fixtures::derive;
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::{ElementwiseBinOp, RedOp};
 use poot_graph_ir::{KeyLayout, KvBound, value_ranges};
 use poot_graph_ir::{LayerIndex, LayerTagError};
 use poot_quant::PackedWeight;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 
 /// A new program derived from `graph` with `change` applied to its draft: the fixture shape for a
 /// near miss whose operands the matcher must decline (well formed, so the edit check accepts it).
@@ -54,8 +54,8 @@ fn packed_graph_with_second_matmul() -> Result<Graph, poot_graph_ir::BuilderErro
     let dequant = base.eqns()[0].out;
     let first_output = base.result();
     let transpose_meta = base.values()[base.eqns()[1].out].clone();
-    let transpose2 = graph.values_mut().push(transpose_meta);
-    graph.eqns_mut().push(Eqn {
+    let transpose2 = graph.push_value(transpose_meta);
+    graph.push_eqn(Eqn {
         op: OpKind::Transpose { perm: vec![1, 0] },
         inputs: vec![Atom::Value(dequant)],
         out: transpose2,
@@ -65,15 +65,15 @@ fn packed_graph_with_second_matmul() -> Result<Graph, poot_graph_ir::BuilderErro
         Atom::Value(value) => value,
         Atom::Lit(_) => unreachable!(),
     };
-    let second_output = graph.values_mut().push(base.values()[first_output].clone());
-    graph.eqns_mut().push(Eqn {
+    let second_output = graph.push_value(base.values()[first_output].clone());
+    graph.push_eqn(Eqn {
         op: OpKind::matmul(),
         inputs: vec![Atom::Value(activation), Atom::Value(transpose2)],
         out: second_output,
         layer: None,
     });
-    let combined = graph.values_mut().push(base.values()[first_output].clone());
-    graph.eqns_mut().push(Eqn {
+    let combined = graph.push_value(base.values()[first_output].clone());
+    graph.push_eqn(Eqn {
         op: OpKind::Binary(ElementwiseBinOp::Add),
         inputs: vec![Atom::Value(first_output), Atom::Value(second_output)],
         out: combined,
@@ -90,12 +90,12 @@ fn packed_graph_with_non_contraction_reader() -> Result<Graph, poot_graph_ir::Bu
     let mut graph = base.edit();
     let dequant = base.eqns()[0].out;
     let original_output = base.result();
-    let reduced = graph.values_mut().push(poot_graph_ir::ValueMeta::new(
+    let reduced = graph.push_value(poot_graph_ir::ValueMeta::new(
         TensorType::f32(vec![3]),
         Storage::Device,
         None,
     ));
-    graph.eqns_mut().push(Eqn {
+    graph.push_eqn(Eqn {
         op: OpKind::Reduce {
             op: RedOp::Sum,
             axis: 1,
@@ -105,23 +105,23 @@ fn packed_graph_with_non_contraction_reader() -> Result<Graph, poot_graph_ir::Bu
         out: reduced,
         layer: None,
     });
-    let broadcast = graph.values_mut().push(poot_graph_ir::ValueMeta::new(
+    let broadcast = graph.push_value(poot_graph_ir::ValueMeta::new(
         TensorType::f32(vec![2, 3]),
         Storage::Device,
         None,
     ));
-    graph.eqns_mut().push(Eqn {
+    graph.push_eqn(Eqn {
         op: OpKind::Broadcast { shape: vec![2, 3] },
         inputs: vec![Atom::Value(reduced)],
         out: broadcast,
         layer: None,
     });
-    let combined = graph.values_mut().push(poot_graph_ir::ValueMeta::new(
+    let combined = graph.push_value(poot_graph_ir::ValueMeta::new(
         TensorType::f32(vec![2, 3]),
         Storage::Device,
         None,
     ));
-    graph.eqns_mut().push(Eqn {
+    graph.push_eqn(Eqn {
         op: OpKind::Binary(ElementwiseBinOp::Add),
         inputs: vec![Atom::Value(original_output), Atom::Value(broadcast)],
         out: combined,
@@ -139,23 +139,23 @@ fn packed_graph_with_extra_carrier_consumer() -> Result<Graph, poot_graph_ir::Bu
         Atom::Lit(_) => unreachable!(),
     };
     let original_output = base.result();
-    let cast = graph.values_mut().push(poot_graph_ir::ValueMeta::new(
+    let cast = graph.push_value(poot_graph_ir::ValueMeta::new(
         TensorType::f32(vec![3, 18]),
         Storage::Device,
         None,
     ));
-    graph.eqns_mut().push(Eqn {
+    graph.push_eqn(Eqn {
         op: OpKind::Cast { to: DType::F32 },
         inputs: vec![Atom::Value(weight)],
         out: cast,
         layer: None,
     });
-    let reduced = graph.values_mut().push(poot_graph_ir::ValueMeta::new(
+    let reduced = graph.push_value(poot_graph_ir::ValueMeta::new(
         TensorType::f32(vec![3]),
         Storage::Device,
         None,
     ));
-    graph.eqns_mut().push(Eqn {
+    graph.push_eqn(Eqn {
         op: OpKind::Reduce {
             op: RedOp::Sum,
             axis: 1,
@@ -165,23 +165,23 @@ fn packed_graph_with_extra_carrier_consumer() -> Result<Graph, poot_graph_ir::Bu
         out: reduced,
         layer: None,
     });
-    let broadcast = graph.values_mut().push(poot_graph_ir::ValueMeta::new(
+    let broadcast = graph.push_value(poot_graph_ir::ValueMeta::new(
         TensorType::f32(vec![2, 3]),
         Storage::Device,
         None,
     ));
-    graph.eqns_mut().push(Eqn {
+    graph.push_eqn(Eqn {
         op: OpKind::Broadcast { shape: vec![2, 3] },
         inputs: vec![Atom::Value(reduced)],
         out: broadcast,
         layer: None,
     });
-    let combined = graph.values_mut().push(poot_graph_ir::ValueMeta::new(
+    let combined = graph.push_value(poot_graph_ir::ValueMeta::new(
         TensorType::f32(vec![2, 3]),
         Storage::Device,
         None,
     ));
-    graph.eqns_mut().push(Eqn {
+    graph.push_eqn(Eqn {
         op: OpKind::Binary(ElementwiseBinOp::Add),
         inputs: vec![Atom::Value(original_output), Atom::Value(broadcast)],
         out: combined,
@@ -209,10 +209,10 @@ fn wrong_permutation(g: &Graph) -> Graph {
     };
     let (transpose_out, matmul_out) = (g.eqns()[transpose].out, g.eqns()[matmul].out);
     derive(g, |draft| {
-        draft.eqns_mut()[transpose].op = OpKind::Transpose { perm: vec![0, 1] };
-        draft.values_mut()[transpose_out].aval = TensorType::f32(vec![3, 35]);
-        draft.values_mut()[activation].aval = TensorType::f32(vec![2, 3]);
-        draft.values_mut()[matmul_out].aval = TensorType::f32(vec![2, 35]);
+        draft.eqn_mut(transpose).op = OpKind::Transpose { perm: vec![0, 1] };
+        draft.retype_value(transpose_out, TensorType::f32(vec![3, 35]));
+        draft.retype_value(activation, TensorType::f32(vec![2, 3]));
+        draft.retype_value(matmul_out, TensorType::f32(vec![2, 35]));
     })
     .unwrap()
 }
@@ -319,19 +319,15 @@ fn packed_block_diagonal_graph_with_second_branch() -> Result<Graph, poot_graph_
     let dequant = base.eqns()[0].out;
     let first_output = base.result();
 
-    let reshape2 = graph
-        .values_mut()
-        .push(base.values()[base.eqns()[1].out].clone());
-    graph.eqns_mut().push(Eqn {
+    let reshape2 = graph.push_value(base.values()[base.eqns()[1].out].clone());
+    graph.push_eqn(Eqn {
         op: base.eqns()[1].op.clone(),
         inputs: vec![Atom::Value(dequant)],
         out: reshape2,
         layer: None,
     });
-    let transpose2 = graph
-        .values_mut()
-        .push(base.values()[base.eqns()[2].out].clone());
-    graph.eqns_mut().push(Eqn {
+    let transpose2 = graph.push_value(base.values()[base.eqns()[2].out].clone());
+    graph.push_eqn(Eqn {
         op: base.eqns()[2].op.clone(),
         inputs: vec![Atom::Value(reshape2)],
         out: transpose2,
@@ -341,15 +337,15 @@ fn packed_block_diagonal_graph_with_second_branch() -> Result<Graph, poot_graph_
         Atom::Value(value) => value,
         Atom::Lit(_) => unreachable!(),
     };
-    let second_output = graph.values_mut().push(base.values()[first_output].clone());
-    graph.eqns_mut().push(Eqn {
+    let second_output = graph.push_value(base.values()[first_output].clone());
+    graph.push_eqn(Eqn {
         op: OpKind::matmul(),
         inputs: vec![Atom::Value(activation), Atom::Value(transpose2)],
         out: second_output,
         layer: None,
     });
-    let combined = graph.values_mut().push(base.values()[first_output].clone());
-    graph.eqns_mut().push(Eqn {
+    let combined = graph.push_value(base.values()[first_output].clone());
+    graph.push_eqn(Eqn {
         op: OpKind::Binary(ElementwiseBinOp::Add),
         inputs: vec![Atom::Value(first_output), Atom::Value(second_output)],
         out: combined,
@@ -424,11 +420,7 @@ fn packed_recognition_keeps_validation_observed_members() -> Result<(), poot_gra
     let base = packed_graph()?;
     let dequant = base.eqns()[0].out;
     let graph = derive(&base, |draft| {
-        draft.push_witness(
-            poot_graph_ir::graph::ValidationId(7),
-            "observes-dequant",
-            dequant,
-        );
+        draft.push_witness(poot_graph_ir::ValidationId(7), "observes-dequant", dequant);
     })
     .unwrap();
 
@@ -482,7 +474,7 @@ fn production_rejects_packed_dequant_escape_table() -> Result<(), poot_graph_ir:
                 .map(std::borrow::Cow::into_owned),
             poot_graph_ir::StateRole::Recurrent,
         );
-        draft.values_mut()[value] = meta;
+        *draft.value_meta_mut(value) = meta;
     };
     let state_carrier = derive(&base, |draft| as_state(draft, weight)).unwrap();
     cases.push(("state carrier", state_carrier, |error| {
@@ -497,13 +489,11 @@ fn production_rejects_packed_dequant_escape_table() -> Result<(), poot_graph_ir:
 
     for (label, state_out) in [("dequant state", dequant), ("transpose state", transpose)] {
         let graph = derive(&base, |draft| {
-            let state_in = draft.values_mut().push(poot_graph_ir::ValueMeta::new_state(
+            let state_in = draft.push_const_input(poot_graph_ir::ValueMeta::new_state(
                 base.aval(state_out).clone(),
                 Some(format!("{label}.state")),
                 poot_graph_ir::StateRole::Recurrent,
             ));
-            draft.inputs_mut().push(state_in);
-            draft.consts_mut().push(state_in);
             draft.push_state(state_in, state_out);
         })
         .unwrap();
@@ -518,9 +508,7 @@ fn production_rejects_packed_dequant_escape_table() -> Result<(), poot_graph_ir:
             Some("candidate.state".into()),
             poot_graph_ir::StateRole::Recurrent,
         );
-        let state_in = draft.values_mut().push(state_meta);
-        draft.inputs_mut().push(state_in);
-        draft.consts_mut().push(state_in);
+        let state_in = draft.push_const_input(state_meta);
         draft.push_state(state_in, base.result());
     })
     .unwrap();
@@ -537,11 +525,11 @@ fn production_rejects_packed_dequant_escape_table() -> Result<(), poot_graph_ir:
     }));
 
     let unmatched = derive(&base, |draft| {
-        draft.eqns_mut().remove(1);
-        draft.eqns_mut().remove(1);
+        draft.remove_eqn(1);
+        draft.remove_eqn(1);
         draft.set_result(dequant);
-        let output = draft.values_mut().push(base.values()[dequant].clone());
-        draft.eqns_mut().push(Eqn {
+        let output = draft.push_value(base.values()[dequant].clone());
+        draft.push_eqn(Eqn {
             op: OpKind::Reshape { shape: vec![3, 35] },
             inputs: vec![Atom::Value(dequant)],
             out: output,
@@ -984,13 +972,13 @@ fn validate_rejects_flash_ops_with_inconsistent_kv_or_mask() {
                 actual[2] = 1;
             }
             let bad = derive(&dense, |draft| {
-                draft.values_mut()[id].aval.shape = actual.clone();
+                draft.value_meta_mut(id).aval.shape = actual.clone();
             });
             match bad {
                 Err(poot_graph_ir::EditError::Invalid(
                     poot_graph_ir::GraphValidationError::EquationInference {
                         source:
-                            poot_graph_ir::error::ShapeError::AttentionOperand {
+                            poot_graph_ir::ShapeError::AttentionOperand {
                                 operand: got,
                                 expected: want,
                                 actual: seen,
@@ -1012,7 +1000,7 @@ fn validate_rejects_flash_ops_with_inconsistent_kv_or_mask() {
 
 /// Hand-built `ops::rope_partial` rotate-half chain with free x and cos/sin shapes (full rotary).
 fn rope_chain(x_shape: Vec<usize>, table_shape: Vec<usize>) -> Graph {
-    use poot_graph_ir::op::ElementwiseUnOp;
+    use poot_graph_ir::ElementwiseUnOp;
     let b = Builder::for_tests();
     let last = x_shape.len() - 1;
     let d = x_shape[last];
@@ -1066,7 +1054,7 @@ fn rope_infer_rejects_a_table_that_grows_x() {
     );
     assert_eq!(
         rope.infer(&[f(&[1, 1, 3, 8]), f(&[1, 4, 3, 8]), f(&[1, 1, 3, 8])]),
-        Err(poot_graph_ir::error::ShapeError::RopeTable {
+        Err(poot_graph_ir::ShapeError::RopeTable {
             operand: "cos",
             rotated: vec![1, 1, 3, 8],
             actual: vec![1, 4, 3, 8],
@@ -1074,7 +1062,7 @@ fn rope_infer_rejects_a_table_that_grows_x() {
     );
     assert_eq!(
         OpKind::Rope { rot: 4 }.infer(&[f(&[1, 1, 3, 8]), f(&[3, 4]), f(&[2, 3, 4])]),
-        Err(poot_graph_ir::error::ShapeError::RopeTable {
+        Err(poot_graph_ir::ShapeError::RopeTable {
             operand: "sin",
             rotated: vec![1, 1, 3, 4],
             actual: vec![2, 3, 4],
@@ -1105,11 +1093,9 @@ fn peak_transient_bytes_counts_the_live_working_set() {
     let n = 100usize;
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![n])).unwrap();
-    let a = b.unary(poot_graph_ir::op::ElementwiseUnOp::Neg, x).unwrap();
-    let bb = b.unary(poot_graph_ir::op::ElementwiseUnOp::Neg, a).unwrap();
-    let c = b
-        .unary(poot_graph_ir::op::ElementwiseUnOp::Neg, bb)
-        .unwrap();
+    let a = b.unary(poot_graph_ir::ElementwiseUnOp::Neg, x).unwrap();
+    let bb = b.unary(poot_graph_ir::ElementwiseUnOp::Neg, a).unwrap();
+    let c = b.unary(poot_graph_ir::ElementwiseUnOp::Neg, bb).unwrap();
     let g = b.finish(c).unwrap();
     // a born (live={a}=N), b born (live={a,b}=2N) then a freed, c born (live={b,c}=2N) then b freed.
     assert_eq!(peak_transient_bytes(&g), 2 * n * 4);
@@ -1240,7 +1226,7 @@ fn cse_merges_computed_constants_of_one_payload_and_drops_the_duplicate_binder()
     assert_eq!(c.inputs().len(), g.inputs().len() - 1);
 }
 
-fn f(b: &Builder, shape: &[usize]) -> poot_graph_ir::builder::Traced {
+fn f(b: &Builder, shape: &[usize]) -> poot_graph_ir::Traced {
     b.constant("x", TensorType::f32(shape.to_vec())).unwrap()
 }
 
@@ -1313,11 +1299,7 @@ fn fuse_collapses_exact_i32_pointwise_chain() {
     let y = b.constant("y", ty).unwrap();
     let sum = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
     let out = b
-        .binary_scalar(
-            ElementwiseBinOp::GeU,
-            sum,
-            poot_graph_ir::types::Scalar::I32(-1),
-        )
+        .binary_scalar(ElementwiseBinOp::GeU, sum, poot_graph_ir::Scalar::I32(-1))
         .unwrap();
     let g = b.finish(out).unwrap();
     let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
@@ -1666,8 +1648,8 @@ fn fuse_forms_a_reduced_output_row_region_over_the_full_row() {
 /// `dce_with_roots`; the projection goes with its reader and `dce` fails with `NotProjected`.
 #[test]
 fn dce_keeps_the_projections_of_a_live_row_region() {
+    use poot_graph_ir::ElementwiseUnOp;
     use poot_graph_ir::Scalar;
-    use poot_graph_ir::op::ElementwiseUnOp;
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![4, 8])).unwrap();
     let w = b.constant("w", TensorType::f32(vec![8, 3])).unwrap();
@@ -1843,8 +1825,8 @@ fn fuse_collapses_the_reshape_after_eliding_a_noop_transpose() {
 
 #[test]
 fn rope_fusion_full_collapses_the_rotate_half_chain() {
-    use poot_graph_ir::graph::Slot;
-    use poot_graph_ir::op::ElementwiseUnOp;
+    use poot_graph_ir::ElementwiseUnOp;
+    use poot_graph_ir::Slot;
     use poot_tensor::DType;
     // full rotary (rot == D): the whole slice/slice/neg/concat/mul/mul/add chain -> one Rope op.
     let b = Builder::for_tests();
@@ -1893,8 +1875,8 @@ fn rope_fusion_full_collapses_the_rotate_half_chain() {
 
 #[test]
 fn rope_fusion_partial_absorbs_passthrough() {
-    use poot_graph_ir::graph::Slot;
-    use poot_graph_ir::op::ElementwiseUnOp;
+    use poot_graph_ir::ElementwiseUnOp;
+    use poot_graph_ir::Slot;
     use poot_tensor::DType;
     // partial rotary (rot < D): the outer slice/concat passthrough is absorbed too - Rope over the FULL x.
     let b = Builder::for_tests();
@@ -1946,8 +1928,8 @@ fn rope_fusion_partial_absorbs_passthrough() {
 /// Mutation observed red: dropping `rope_fusion` from this chain.
 #[test]
 fn optimize_fuses_the_rope_chain_into_one_rope_op() {
-    use poot_graph_ir::graph::Slot;
-    use poot_graph_ir::op::ElementwiseUnOp;
+    use poot_graph_ir::ElementwiseUnOp;
+    use poot_graph_ir::Slot;
     use poot_tensor::DType;
     let b = Builder::for_tests();
     let (d, max_pos) = (8usize, 16usize);
@@ -2101,10 +2083,7 @@ fn movement_cleanup_preserves_validation_only_root() {
 fn stage_split_layered_graph(layers: usize) -> Graph {
     let b = Builder::for_tests();
     let x = b
-        .slot(
-            poot_graph_ir::graph::Slot::Activation,
-            TensorType::f32(vec![4]),
-        )
+        .slot(poot_graph_ir::Slot::Activation, TensorType::f32(vec![4]))
         .unwrap();
     let w = b.constant("w", TensorType::f32(vec![4])).unwrap();
     let mut hidden = x;
@@ -2218,14 +2197,14 @@ fn adr0099_s2_stage_graphs_partition_every_equation_and_validate() {
                     });
                 assert_eq!(
                     stage.values()[input].storage,
-                    Storage::Slot(poot_graph_ir::graph::Slot::Activation),
+                    Storage::Slot(poot_graph_ir::Slot::Activation),
                     "{:?} is bound as an activation input of stage {consumer}",
                     boundary.id
                 );
                 assert!(
                     stage
                         .slots()
-                        .contains(&(input, poot_graph_ir::graph::Slot::Activation)),
+                        .contains(&(input, poot_graph_ir::Slot::Activation)),
                     "{:?} has a slot binding in stage {consumer}",
                     boundary.id
                 );
@@ -2243,10 +2222,7 @@ fn adr0099_s2_stage_graphs_partition_every_equation_and_validate() {
 fn adr0099_s2_boundary_descriptors_carry_dtype_and_shape() {
     let b = Builder::for_tests();
     let x = b
-        .slot(
-            poot_graph_ir::graph::Slot::Activation,
-            TensorType::f32(vec![3, 4]),
-        )
+        .slot(poot_graph_ir::Slot::Activation, TensorType::f32(vec![3, 4]))
         .unwrap();
     let dense = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
     let bf16 = b.cast(dense, DType::BF16).unwrap();
@@ -2299,10 +2275,7 @@ fn adr0099_s2_boundary_descriptors_carry_dtype_and_shape() {
 fn adr0099_s2_state_pair_split_across_stages_is_rejected() {
     let b = Builder::for_tests();
     let x = b
-        .slot(
-            poot_graph_ir::graph::Slot::Activation,
-            TensorType::f32(vec![4]),
-        )
+        .slot(poot_graph_ir::Slot::Activation, TensorType::f32(vec![4]))
         .unwrap();
     let k_in = b
         .state_input("k", TensorType::f32(vec![4]), StateRole::Recurrent)
@@ -2332,10 +2305,7 @@ fn adr0099_s2_state_pair_split_across_stages_is_rejected() {
 fn four_eqn_graph() -> Graph {
     let b = Builder::for_tests();
     let x = b
-        .slot(
-            poot_graph_ir::graph::Slot::Activation,
-            TensorType::f32(vec![4]),
-        )
+        .slot(poot_graph_ir::Slot::Activation, TensorType::f32(vec![4]))
         .unwrap();
     let mut hidden = x;
     for _ in 0..4 {
@@ -2419,10 +2389,7 @@ fn adr0099_s2_assignment_must_be_contiguous_and_cover_the_graph() {
 fn adr0099_s2_a_stage_that_hands_off_nothing_is_rejected() {
     let b = Builder::for_tests();
     let x = b
-        .slot(
-            poot_graph_ir::graph::Slot::Activation,
-            TensorType::f32(vec![4]),
-        )
+        .slot(poot_graph_ir::Slot::Activation, TensorType::f32(vec![4]))
         .unwrap();
     let t0 = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
     let _d1 = b.binary(ElementwiseBinOp::Mul, t0, t0).unwrap();
@@ -2442,10 +2409,7 @@ fn adr0099_s2_a_stage_that_hands_off_nothing_is_rejected() {
 fn adr0099_s2_a_final_stage_that_never_sees_the_output_is_rejected() {
     let b = Builder::for_tests();
     let x = b
-        .slot(
-            poot_graph_ir::graph::Slot::Activation,
-            TensorType::f32(vec![4]),
-        )
+        .slot(poot_graph_ir::Slot::Activation, TensorType::f32(vec![4]))
         .unwrap();
     let t0 = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
     let t1 = b.binary(ElementwiseBinOp::Mul, t0, t0).unwrap();
@@ -2470,10 +2434,7 @@ fn adr0099_s2_each_stage_keeps_only_the_witnesses_it_defines() {
 
     let b = Builder::for_tests();
     let x = b
-        .slot(
-            poot_graph_ir::graph::Slot::Activation,
-            TensorType::f32(vec![4]),
-        )
+        .slot(poot_graph_ir::Slot::Activation, TensorType::f32(vec![4]))
         .unwrap();
     let t0 = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
     let w0 = b.binary(ElementwiseBinOp::Mul, x, x).unwrap();
@@ -2556,10 +2517,7 @@ fn adr0099_s2_each_stage_keeps_only_the_witnesses_it_defines() {
 fn layer_scoped_graph() -> Graph {
     let b = Builder::for_tests();
     let x = b
-        .slot(
-            poot_graph_ir::graph::Slot::Activation,
-            TensorType::f32(vec![4]),
-        )
+        .slot(poot_graph_ir::Slot::Activation, TensorType::f32(vec![4]))
         .unwrap();
     let w = b.constant("w", TensorType::f32(vec![4])).unwrap();
     let _preamble = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
@@ -2665,10 +2623,7 @@ fn adr0099_s2_layer_cut_errors_are_typed() {
     // An untagged equation between two tagged layers: which side would a cut give it?
     let b = Builder::for_tests();
     let x = b
-        .slot(
-            poot_graph_ir::graph::Slot::Activation,
-            TensorType::f32(vec![4]),
-        )
+        .slot(poot_graph_ir::Slot::Activation, TensorType::f32(vec![4]))
         .unwrap();
     let in_layer_zero = {
         let _layer_scope = b.layer_scope(0);
@@ -2691,10 +2646,7 @@ fn adr0099_s2_layer_cut_errors_are_typed() {
     // A skipped layer id: layer 2 appears where layer 1 should start.
     let b = Builder::for_tests();
     let x = b
-        .slot(
-            poot_graph_ir::graph::Slot::Activation,
-            TensorType::f32(vec![4]),
-        )
+        .slot(poot_graph_ir::Slot::Activation, TensorType::f32(vec![4]))
         .unwrap();
     {
         let _layer_scope = b.layer_scope(0);
@@ -2717,10 +2669,7 @@ fn adr0099_s2_layer_cut_errors_are_typed() {
     // A graph whose first tagged equation is not layer 0 never had a layer 0.
     let b = Builder::for_tests();
     let x = b
-        .slot(
-            poot_graph_ir::graph::Slot::Activation,
-            TensorType::f32(vec![4]),
-        )
+        .slot(poot_graph_ir::Slot::Activation, TensorType::f32(vec![4]))
         .unwrap();
     let started_at_one = {
         let _layer_scope = b.layer_scope(1);
@@ -2746,10 +2695,7 @@ fn adr0099_s2_layer_cut_errors_are_typed() {
     );
     let b = Builder::for_tests();
     let x = b
-        .slot(
-            poot_graph_ir::graph::Slot::Activation,
-            TensorType::f32(vec![4]),
-        )
+        .slot(poot_graph_ir::Slot::Activation, TensorType::f32(vec![4]))
         .unwrap();
     let untagged_value = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
     let untagged = b.finish(untagged_value).unwrap();
@@ -3007,11 +2953,11 @@ fn card536a_attention_near_misses_decline_with_a_reason() {
         b.finish(out).unwrap()
     };
     let wrong_axis = mutated(&wrong_axis, |draft| {
-        for eqn in draft.eqns_mut().iter_mut() {
+        draft.for_each_eqn_mut(|eqn| {
             if let OpKind::Reduce { axis, .. } = &mut eqn.op {
                 *axis = 0;
             }
-        }
+        });
     });
     cases.push(("wrong reduce axis", wrong_axis, AttentionDecline::Denom));
 
@@ -3041,14 +2987,14 @@ fn card536a_attention_near_misses_decline_with_a_reason() {
     };
     let mut rewrote = false;
     let wrong_softcap = mutated(&wrong_softcap, |draft| {
-        for eqn in draft.eqns_mut().iter_mut() {
+        draft.for_each_eqn_mut(|eqn| {
             if let OpKind::Binary(ElementwiseBinOp::Mul) = eqn.op
                 && let Some(Atom::Lit(poot_graph_ir::Scalar::F32(0.5))) = eqn.inputs.get(1)
             {
                 eqn.inputs[1] = Atom::Lit(poot_graph_ir::Scalar::F32(0.6));
                 rewrote = true;
             }
-        }
+        });
     });
     assert!(rewrote, "the softcap reciprocal literal must be present");
     cases.push((
@@ -3084,12 +3030,12 @@ fn card536a_attention_near_misses_decline_with_a_reason() {
     };
     let mut swapped = 0;
     let not_tanh = mutated(&not_tanh, |draft| {
-        for eqn in draft.eqns_mut().iter_mut() {
+        draft.for_each_eqn_mut(|eqn| {
             if matches!(eqn.op, OpKind::Unary(poot_graph_ir::ElementwiseUnOp::Tanh)) {
                 eqn.op = OpKind::Unary(poot_graph_ir::ElementwiseUnOp::Neg);
                 swapped += 1;
             }
-        }
+        });
     });
     assert_eq!(swapped, 1, "exactly the softcap tanh is replaced");
     cases.push((
@@ -3140,21 +3086,17 @@ fn card536a_rope_near_misses_decline_with_a_reason() {
     let wrong_source = mutated(
         &hand_rope(vec![1, 4, 3, 8], vec![1, 1, 3, 8], false),
         |draft| {
-            let other = draft
-                .values_mut()
-                .push(poot_graph_ir::graph::ValueMeta::new(
-                    TensorType::f32(vec![1, 4, 3, 8]),
-                    Storage::Const,
-                    Some("other".into()),
-                ));
-            draft.inputs_mut().push(other);
-            draft.consts_mut().push(other);
-            for eqn in draft.eqns_mut().iter_mut() {
+            let other = draft.push_const_input(poot_graph_ir::ValueMeta::new(
+                TensorType::f32(vec![1, 4, 3, 8]),
+                Storage::Const,
+                Some("other".into()),
+            ));
+            draft.for_each_eqn_mut(|eqn| {
                 let keep_slice = matches!(&eqn.op, OpKind::Slice { start: 0, .. });
                 if keep_slice && let Some(Atom::Value(value)) = eqn.inputs.first_mut() {
                     *value = other;
                 }
-            }
+            });
         },
     );
     cases.push((
@@ -3610,7 +3552,7 @@ fn remove_guard(graph: &poot_graph_ir::Graph, index: usize) -> poot_graph_ir::Gr
     let data = graph.eqns()[index].inputs[1];
     let shape = graph.aval(graph.eqns()[index].out).shape.clone();
     mutated(graph, |draft| {
-        let eqn = &mut draft.eqns_mut()[index];
+        let eqn = draft.eqn_mut(index);
         eqn.op = OpKind::Reshape { shape };
         eqn.inputs = vec![data];
     })
@@ -3694,7 +3636,7 @@ fn live_near_misses_decline_with_a_reason() {
         .collect();
     let mut changed = 0;
     let off_by_one = mutated(&off_by_one, |draft| {
-        for eqn in draft.eqns_mut().iter_mut() {
+        draft.for_each_eqn_mut(|eqn| {
             if matches!(eqn.op, OpKind::Binary(B::Add))
                 && matches!(eqn.inputs.first(), Some(Atom::Value(id)) if iotas.contains(id))
                 && matches!(eqn.inputs.get(1), Some(Atom::Lit(Scalar::I32(1))))
@@ -3702,7 +3644,7 @@ fn live_near_misses_decline_with_a_reason() {
                 eqn.inputs[1] = Atom::Lit(Scalar::I32(2));
                 changed += 1;
             }
-        }
+        });
     });
     assert_eq!(changed, 1, "exactly the key-position offset is rewritten");
     cases.push((
@@ -3721,23 +3663,17 @@ fn live_near_misses_decline_with_a_reason() {
         })
         .expect("the key-row condition");
     let other_len = mutated(&base, |draft| {
-        let other = draft
-            .values_mut()
-            .push(poot_graph_ir::graph::ValueMeta::new(
-                TensorType::new(vec![2], poot_tensor::DType::I32),
-                Storage::Const,
-                Some("other_len".into()),
-            ));
-        draft.consts_mut().push(other);
-        draft.inputs_mut().push(other);
-        let view = draft
-            .values_mut()
-            .push(poot_graph_ir::graph::ValueMeta::new(
-                TensorType::new(vec![2, 1, 1, 1], poot_tensor::DType::I32),
-                Storage::Device,
-                None,
-            ));
-        draft.eqns_mut().insert(
+        let other = draft.push_const_input(poot_graph_ir::ValueMeta::new(
+            TensorType::new(vec![2], poot_tensor::DType::I32),
+            Storage::Const,
+            Some("other_len".into()),
+        ));
+        let view = draft.push_value(poot_graph_ir::ValueMeta::new(
+            TensorType::new(vec![2, 1, 1, 1], poot_tensor::DType::I32),
+            Storage::Device,
+            None,
+        ));
+        draft.insert_eqn(
             rows,
             Eqn {
                 op: OpKind::Reshape {
@@ -3748,7 +3684,7 @@ fn live_near_misses_decline_with_a_reason() {
                 layer: None,
             },
         );
-        draft.eqns_mut()[rows + 1].inputs[0] = Atom::Value(view);
+        draft.eqn_mut(rows + 1).inputs[0] = Atom::Value(view);
     });
     cases.push((
         "K/V select by another length",
@@ -3758,11 +3694,11 @@ fn live_near_misses_decline_with_a_reason() {
 
     // A guard bounding the length by one more than the capacity, and no witness at all.
     let wrong_bound = mutated(&live_attention_graph(false, true), |draft| {
-        for eqn in draft.eqns_mut().iter_mut() {
+        draft.for_each_eqn_mut(|eqn| {
             if matches!(eqn.op, OpKind::Binary(B::GeU)) {
                 eqn.inputs[1] = Atom::Lit(Scalar::I32(7));
             }
-        }
+        });
     });
     cases.push((
         "length bounded by capacity + 1",

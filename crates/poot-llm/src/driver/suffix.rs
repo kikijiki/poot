@@ -14,8 +14,8 @@
 //! caller that asked for the full logits.
 
 use poot_blocks::sampling::{Adjust, LogprobRecord, SampleSpec, sample_head};
-use poot_graph_ir::builder::Resumed;
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::Resumed;
+use poot_graph_ir::SampleRule;
 use poot_graph_ir::{BoundaryId, Builder, BuilderError, Graph, Outputs, TraceLimits};
 use poot_models::model::{KvLayout, StepShape};
 use std::num::NonZeroUsize;

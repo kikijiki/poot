@@ -9,7 +9,7 @@
 //! `package` makes no support decision and does no semantic interpretation: every equation it groups was
 //! already planned, and was admitted or refused per equation by the planner. It walks the planned equations
 //! in program order and closes a region when the next equation would break one of the target's declared
-//! bounds ([`poot_target::aie::RegionLimits`] and the tile and host-buffer limits of
+//! bounds ([`poot_target::RegionLimits`] and the tile and host-buffer limits of
 //! [`poot_target::AieCaps`]). The bounds are checked on the link recipe the region would be linked with,
 //! the recipe the engine links, so there is one definition of "fits" and the engine never meets a region
 //! the target cannot hold. An equation that does not fit a region of its own is refused with a typed
@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use poot_graph_ir::{Graph, ValueId};
-use poot_target::aie::RegionLimits;
+use poot_target::RegionLimits;
 
 use crate::npu::{NpuLowering, NpuTarget};
 use crate::predicates::GraphTables;

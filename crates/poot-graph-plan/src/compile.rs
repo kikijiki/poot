@@ -30,13 +30,14 @@ use crate::predicates::GraphTables;
 use crate::refusal::{Pins, refusal_at};
 use crate::state_commit::{StateCommitPlan, check_state_homes};
 use crate::storage_analysis::admit_value_dtypes;
-#[cfg(feature = "test-support")]
-use crate::types::{DispatchPlanError, ScratchDecl};
 use crate::types::{GraphStorage, ValueStorage};
-#[cfg(feature = "test-support")]
-use crate::{Binding, DispatchPlan};
 use std::collections::{HashMap, HashSet};
 use std::num::{NonZeroU64, NonZeroUsize};
+#[cfg(feature = "test-support")]
+use {
+    crate::types::{DispatchPlanError, ScratchDecl},
+    crate::{Binding, DispatchPlan},
+};
 
 use poot_graph_ir::analysis::{
     NumericalRewriteDecline, NumericsDelta, NumericsError, NumericsProperty, Tier2Class,
@@ -49,18 +50,21 @@ use poot_graph_ir::{
 use poot_target::{Backend, DeviceCaps, Queried, StepWidths, TargetId};
 use poot_tensor::DType;
 
+pub use crate::passes::LoraPlan;
 use crate::passes::{
-    self as transform, FragmentUnits, FusionDecline, GraphBudget, LegalizeError,
+    self as transform, FragmentUnits, FusionDecline, GraphBudget, LegalizeError, LoraPassError,
     PackedDequantProductionError,
 };
-pub use crate::passes::{LoraPassError, LoraPlan};
-use crate::{
-    BufferPlan, KernelChoice, Plan, PlanError, Refusal, compute_views, device_validation, planner,
-};
+use crate::predicates::compute_views;
+use crate::{BufferPlan, KernelChoice, Plan, PlanError, Refusal, device_validation, planner};
 
 pub(crate) mod package;
+#[cfg(any(test, feature = "test-support"))]
+pub use package::ArtifactGranularity;
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) use package::ArtifactGranularity;
+pub use package::Region;
 use package::package;
-pub use package::{ArtifactGranularity, Region};
 mod state_forms;
 pub(crate) use state_forms::state_forms;
 
@@ -801,6 +805,10 @@ pub struct Program {
     /// Attention and rope candidates the fusion matchers left alone on a near-miss chain.
     declines: Vec<FusionDecline>,
     /// Every rewrite root the target could not plan, which pass produced it, and why.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by compile unit tests via Program::reverts")
+    )]
     reverts: Vec<PassRevert>,
     /// The target this program was compiled for (Card 546a): the contract's `add_entry` refuses a
     /// program compiled for a different target with a typed `DeviceLoadError::TargetMismatch`.
@@ -904,7 +912,7 @@ impl Program {
 
     /// The input binder of the compiled graph that consumes boundary `id` (the keyed slot
     /// [`BoundaryId::slot_key`] names), if this program has one.
-    pub fn boundary_input(&self, id: BoundaryId) -> Option<ValueId> {
+    pub(crate) fn boundary_input(&self, id: BoundaryId) -> Option<ValueId> {
         let key = id.slot_key();
         self.graph
             .inputs()
@@ -995,15 +1003,6 @@ impl Program {
     /// first check that failed, referring to the traced value ids. Compilation keeps the decomposition.
     pub fn declines(&self) -> &[FusionDecline] {
         &self.declines
-    }
-
-    /// Every rewrite root a pass produced that the target refused to plan, in the order the passes ran: the
-    /// pass, the value its root defines in the graph that pass produced, and the typed [`Refusal`] the
-    /// planner gave it. The compiled graph holds the decomposition the pass would have replaced for that root
-    /// (its closure, or the whole pass when the pass cannot be taken apart), so a refused rewrite is read here
-    /// rather than inferred from a missing pass in [`Self::passes`].
-    pub fn reverts(&self) -> &[PassRevert] {
-        &self.reverts
     }
 
     /// The tier-2 comparison class this program publishes (ADR-0101 decision 2): the strongest of the
@@ -1657,15 +1656,15 @@ pub(crate) struct PassOutcome {
 /// not plan, for `refusal`, and the program kept the decomposition instead. `root` is a value of the graph
 /// `pass` produced, which is the traced graph's own id for every value the pass kept.
 #[derive(Clone, Debug, PartialEq)]
-pub struct PassRevert {
+pub(crate) struct PassRevert {
     #[cfg(any(test, feature = "test-support"))]
     /// The pass whose rewrite was reverted.
-    pub pass: &'static str,
+    pub(crate) pass: &'static str,
     /// The value the refused root defines.
-    pub root: ValueId,
+    pub(crate) root: ValueId,
     #[cfg(any(test, feature = "test-support"))]
     /// The planner's typed refusal of that root.
-    pub refusal: Refusal,
+    pub(crate) refusal: Refusal,
 }
 
 /// The most a pass can add to a graph, from a bound its caller derived from the graph alone.
@@ -2005,9 +2004,9 @@ fn revert_unplannable_rewrites(
     }
     let mut edit = after.edit();
     for value in restored.keys() {
-        edit.values_mut()[*value].aval = before.aval(*value).clone();
+        edit.retype_value(*value, before.aval(*value).clone());
     }
-    *edit.eqns_mut() = eqns;
+    edit.set_eqns(eqns);
     Ok(Reverted {
         graph: edit.commit()?,
         restored,
@@ -2057,6 +2056,13 @@ mod tests {
 
     use super::*;
     use poot_graph_ir::WeightRef;
+
+    impl Program {
+        /// Every rewrite root a pass produced that the target refused to plan, in the order the passes ran.
+        fn reverts(&self) -> &[PassRevert] {
+            &self.reverts
+        }
+    }
 
     /// The embedding table and the head of the oversized-weight graphs below.
     const EMBED: WeightId = WeightId::model(WeightRole::Embed);
@@ -2330,7 +2336,7 @@ mod tests {
     /// (POOT-1179).
     ///
     /// Mutation: skip restoring a reverted value's type in `revert_unplannable_rewrites` (the
-    /// `edit.values_mut()[*value].aval = ..` line); `compile` returns the untyped
+    /// `edit.retype_value(*value, aval)` line); `compile` returns the untyped
     /// `Edit(Invalid(EquationOutputTypeMismatch { operation: "reshape [1, 4096]", stored: I32, inferred: F32 }))`.
     #[test]
     fn compile_reverts_a_retyped_view_with_its_readers_when_the_target_refuses_its_region() {
@@ -2433,7 +2439,7 @@ mod tests {
                 host_bindings: Queried::Unknown,
                 instruction_bytes: Queried::Unknown,
                 memory_budget_bytes: Queried::Unknown,
-                region: poot_target::aie::RegionLimits {
+                region: poot_target::RegionLimits {
                     compute_tiles: Queried::Unknown,
                     tile_input_channels: Queried::Unknown,
                     tile_output_channels: Queried::Unknown,
@@ -2603,14 +2609,14 @@ mod tests {
             .position(|eqn| eqn.out == plain.id())
             .expect("the exp survives fusion");
         let after = poot_graph_ir::test_support::graph_fixtures::derive(&fused, |draft| {
-            let negated = draft.values_mut().push(poot_graph_ir::ValueMeta::new(
+            let negated = draft.push_value(poot_graph_ir::ValueMeta::new(
                 TensorType::f32(vec![4, 8]),
                 poot_graph_ir::Storage::Device,
                 None,
             ));
-            draft.eqns_mut()[plain_at].op = OpKind::Unary(ElementwiseUnOp::Tanh);
-            draft.eqns_mut()[plain_at].inputs = vec![Atom::Value(negated)];
-            draft.eqns_mut().insert(
+            draft.eqn_mut(plain_at).op = OpKind::Unary(ElementwiseUnOp::Tanh);
+            draft.eqn_mut(plain_at).inputs = vec![Atom::Value(negated)];
+            draft.insert_eqn(
                 plain_at,
                 Eqn {
                     op: OpKind::Unary(ElementwiseUnOp::Neg),
@@ -3029,7 +3035,7 @@ mod tests {
     // Card 642: the packed-contraction claim and Card 355's escape gate run inside
     // `compile`'s own pipeline, driven through `compile` itself.
 
-    fn packed_linear_graph(format: poot_quant::format::WeightFormat, m: usize) -> Graph {
+    fn packed_linear_graph(format: poot_quant::WeightFormat, m: usize) -> Graph {
         let descriptor = poot_quant::PackedWeight::try_new(format, [8, 256]).unwrap();
         let b = Builder::for_tests();
         let x = b
@@ -3123,8 +3129,7 @@ mod tests {
     #[test]
     fn compile_refuses_an_unclaimed_packed_dequant() {
         let descriptor =
-            poot_quant::PackedWeight::try_new(poot_quant::format::WeightFormat::Q8_0, [8, 64])
-                .unwrap();
+            poot_quant::PackedWeight::try_new(poot_quant::WeightFormat::Q8_0, [8, 64]).unwrap();
         let b = Builder::for_tests();
         let sources: Vec<poot_graph_ir::Traced> =
             poot_graph_ir::packed_source_constants("layer", descriptor)
@@ -3149,8 +3154,7 @@ mod tests {
     const STACK_K: usize = 256;
 
     fn moe_descriptor() -> poot_quant::PackedWeight {
-        poot_quant::PackedWeight::try_new(poot_quant::format::WeightFormat::Q8_0, [MOE_OUT, MOE_K])
-            .unwrap()
+        poot_quant::PackedWeight::try_new(poot_quant::WeightFormat::Q8_0, [MOE_OUT, MOE_K]).unwrap()
     }
 
     /// One expert's staged `PackedDequant`, as the builders stage it.
@@ -3164,16 +3168,16 @@ mod tests {
     }
 
     /// Every packed layout the engine serves a routed projection in: the packed formats of the shared list.
-    fn moe_formats() -> Vec<poot_quant::format::WeightFormat> {
+    fn moe_formats() -> Vec<poot_quant::WeightFormat> {
         poot_quant::test_support::formats::packed_formats()
     }
 
-    fn stack_descriptor(format: poot_quant::format::WeightFormat) -> poot_quant::PackedWeight {
+    fn stack_descriptor(format: poot_quant::WeightFormat) -> poot_quant::PackedWeight {
         poot_quant::PackedWeight::try_new(format, [MOE_OUT, STACK_K]).unwrap()
     }
 
     /// `packed_indexed_linear` over `MOE_EXPERTS` stacked experts of `format`.
-    fn packed_moe_graph(format: poot_quant::format::WeightFormat) -> Graph {
+    fn packed_moe_graph(format: poot_quant::WeightFormat) -> Graph {
         let b = Builder::for_tests();
         let x = b
             .slot_named(Slot::Activation, "moe-x", TensorType::f32(vec![3, STACK_K]))
@@ -4087,7 +4091,7 @@ mod tests {
                 .unwrap();
                 let table = poot_graph_ir::test_support::packed_graphs::PackedExpertStack {
                     stack: poot_graph_ir::test_support::packed_graphs::TEST_STACK,
-                    descriptor: stack_descriptor(poot_quant::format::WeightFormat::Q8_0),
+                    descriptor: stack_descriptor(poot_quant::WeightFormat::Q8_0),
                     experts: MOE_EXPERTS,
                 };
                 let out = poot_graph_ir::test_support::packed_graphs::packed_indexed_linear(
@@ -4564,11 +4568,9 @@ mod tests {
     /// unclaimed and be refused as `Unmatched`, never compiled as a contraction.
     #[test]
     fn compile_refuses_a_square_packed_chain_under_a_non_matmul() {
-        let square = poot_quant::PackedWeight::try_new(
-            poot_quant::format::WeightFormat::Q8_0,
-            [MOE_K, MOE_K],
-        )
-        .unwrap();
+        let square =
+            poot_quant::PackedWeight::try_new(poot_quant::WeightFormat::Q8_0, [MOE_K, MOE_K])
+                .unwrap();
         for transposed in [false, true] {
             let b = Builder::for_tests();
             let x = b
@@ -4728,8 +4730,7 @@ mod tests {
     // Card 545a: the packed row-gather claim (quantized token embeddings).
 
     fn embedding_descriptor() -> poot_quant::PackedWeight {
-        poot_quant::PackedWeight::try_new(poot_quant::format::WeightFormat::Q6_K, [16, 256])
-            .unwrap()
+        poot_quant::PackedWeight::try_new(poot_quant::WeightFormat::Q6_K, [16, 256]).unwrap()
     }
 
     /// A packed embedding lookup over `ids_shape` row ids (`[]` is the decode token, `[L]` a
@@ -4830,7 +4831,7 @@ mod tests {
     /// format: E2m1Row32, op: RowGather }`.
     #[test]
     fn compile_refuses_a_row_gather_the_lowering_table_does_not_admit_with_the_typed_capability() {
-        let format = poot_quant::format::WeightFormat::E2m1Row32;
+        let format = poot_quant::WeightFormat::E2m1Row32;
         let descriptor = poot_quant::PackedWeight::try_new(format, [16, 64]).unwrap();
         let b = Builder::for_tests();
         let ids = b
@@ -4872,7 +4873,7 @@ mod tests {
     /// gather and the first assertion goes red.
     #[test]
     fn compile_refuses_a_packed_source_past_the_backends_index_width() {
-        let format = poot_quant::format::WeightFormat::Iq4_Nl;
+        let format = poot_quant::WeightFormat::Iq4_Nl;
         let graph = |rows: usize| {
             let descriptor = poot_quant::PackedWeight::try_new(format, [rows, 160]).unwrap();
             let b = Builder::for_tests();
@@ -4964,11 +4965,11 @@ mod tests {
         );
 
         let near_miss = derive(&attention, |draft| {
-            for eqn in draft.eqns_mut().iter_mut() {
+            draft.for_each_eqn_mut(|eqn| {
                 if let OpKind::Reduce { axis, .. } = &mut eqn.op {
                     *axis = 0;
                 }
-            }
+            });
             reinfer(draft);
         })
         .unwrap();
@@ -5125,8 +5126,7 @@ mod tests {
     fn decode_stack_graph(experts: usize, out: usize, k: usize) -> Graph {
         use poot_graph_ir::test_support::packed_graphs::PackedExpertStack;
         let descriptor =
-            poot_quant::PackedWeight::try_new(poot_quant::format::WeightFormat::Q8_0, [out, k])
-                .unwrap();
+            poot_quant::PackedWeight::try_new(poot_quant::WeightFormat::Q8_0, [out, k]).unwrap();
         let table = PackedExpertStack {
             stack: poot_graph_ir::test_support::packed_graphs::TEST_STACK,
             descriptor,
@@ -5227,7 +5227,7 @@ mod tests {
         /// fault. Such a graph is for the legalize and oracle rows, which never compile it.
         fn with_ids(declared: bool) -> Self {
             use poot_graph_ir::test_support::packed_graphs::PackedExpertStack;
-            let format = poot_quant::format::WeightFormat::Q8_0;
+            let format = poot_quant::WeightFormat::Q8_0;
             let descriptor = poot_quant::PackedWeight::try_new(format, [4, 64]).unwrap();
             let table = PackedExpertStack {
                 stack: poot_graph_ir::test_support::packed_graphs::TEST_STACK,
@@ -5338,7 +5338,7 @@ mod tests {
             }
             let graph = poot_graph_ir::test_support::graph_fixtures::derive(split, |draft| {
                 for (id, name) in &renames {
-                    draft.values_mut()[*id].spell_as(name.clone());
+                    draft.spell_value_as(*id, name.clone());
                 }
             })
             .unwrap();

@@ -6,7 +6,7 @@ use poot_model_rows::weight_map_rows as fixture;
 use poot_eval::test_support::weight_map_oracle::eval_mapped;
 use poot_executor::{Device, Engine, Executor};
 use poot_models::test_support::weight_map::Projections;
-use poot_ptx_device::device::PtxDevice;
+use poot_ptx_device::PtxDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 

@@ -45,7 +45,7 @@ impl FusedOp {
 /// lane (a coordinate along a pack axis): each is a `usize` somewhere else, and none can stand for another.
 ///
 /// ```compile_fail,E0308
-/// use poot_graph_ir::op::FusedOperand;
+/// use poot_graph_ir::FusedOperand;
 ///
 /// let _ = FusedOperand::Local(3usize);
 /// ```
@@ -81,7 +81,7 @@ impl fmt::Display for LocalId {
 /// elsewhere, and none can stand for another.
 ///
 /// ```compile_fail,E0308
-/// use poot_graph_ir::op::{FusedOperand, LocalId};
+/// use poot_graph_ir::{FusedOperand, LocalId};
 ///
 /// let _ = FusedOperand::PackLane { input: LocalId::new(0), lane: 1usize };
 /// ```
@@ -160,7 +160,7 @@ pub struct FusedRegion {
 
 impl FusedRegion {
     /// Whether external input `input` is read: by a step, or as the region's output.
-    pub fn reads_input(&self, input: LocalId) -> bool {
+    pub(crate) fn reads_input(&self, input: LocalId) -> bool {
         self.output == input
             || self.steps.iter().any(|step| {
                 step.inputs

@@ -24,9 +24,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::packed::packed_consumer_map;
 use super::{Atom, EditError, Eqn, Graph, OpKind, Storage, ValueId, ValueMeta};
-use poot_graph_ir::packed_source::{packed_source_type, packed_stack_source_type};
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::{ContractionRows, ValueTable};
+use poot_graph_ir::{packed_source_type, packed_stack_source_type};
 use poot_tensor::DType;
 use poot_weights::{HandleFormat, WeightId, WeightMap, WeightView};
 
@@ -165,7 +165,7 @@ pub enum PackedBindError {
         /// Name of the constant.
         name: String,
         /// The format the constant is stored in.
-        format: poot_quant::format::WeightFormat,
+        format: poot_quant::WeightFormat,
         /// The dtype the graph declares.
         dtype: DType,
     },
@@ -177,7 +177,7 @@ pub enum PackedBindError {
         /// Name of the constant.
         name: String,
         /// The format the constant is stored in.
-        format: poot_quant::format::WeightFormat,
+        format: poot_quant::WeightFormat,
         /// The shape the graph declares.
         declared: Vec<usize>,
         /// The shape the stored format decodes to.
@@ -294,12 +294,10 @@ pub fn bind_packed_weights(g: &Graph, formats: &WeightFormats) -> Result<Graph, 
             let (transpose, indexed) = expert_stack_use(g, id, &consumers).map_err(refuse)?;
             let mut inputs = vec![g.eqns()[indexed].inputs[0], g.eqns()[indexed].inputs[2]];
             for role in packed.weight.sources() {
-                let carrier = out.values_mut().push(ValueMeta::weight_const(
+                let carrier = out.push_const_input(ValueMeta::weight_const(
                     packed_stack_source_type(packed.weight, experts, role),
                     weight.with_source(role),
                 ));
-                out.inputs_mut().push(carrier);
-                out.consts_mut().push(carrier);
                 inputs.push(Atom::Value(carrier));
             }
             removed.insert(transpose);
@@ -322,19 +320,17 @@ pub fn bind_packed_weights(g: &Graph, formats: &WeightFormats) -> Result<Graph, 
         }
         let mut carriers = Vec::new();
         for role in packed.weight.sources() {
-            let carrier = out.values_mut().push(ValueMeta::weight_const(
+            let carrier = out.push_const_input(ValueMeta::weight_const(
                 packed_source_type(packed.weight, role),
                 weight.with_source(role),
             ));
-            out.inputs_mut().push(carrier);
-            out.consts_mut().push(carrier);
             carriers.push(Atom::Value(carrier));
         }
         // The decoded owner, then (projection) its transpose; the last step writes the declared value id
         // itself.
         let dequant_out = match packed.layout {
             PackedLayout::Rows => id,
-            PackedLayout::Columns => out.values_mut().push(ValueMeta::new(
+            PackedLayout::Columns => out.push_value(ValueMeta::new(
                 TensorType::f32(vec![rows, k]),
                 Storage::Device,
                 None,
@@ -361,17 +357,16 @@ pub fn bind_packed_weights(g: &Graph, formats: &WeightFormats) -> Result<Graph, 
                 layer,
             });
         }
-        out.values_mut()[id].decode_in_place();
+        out.decode_value_in_place(id);
         bound.push(id);
         last_name = Some(name);
     }
     if bound.is_empty() {
         return Ok(g.clone());
     }
-    out.inputs_mut().retain(|id| !bound.contains(id));
-    out.consts_mut().retain(|id| !bound.contains(id));
+    out.retain_inputs(|id| !bound.contains(&id));
     let mut ordered = Vec::new();
-    for (index, eqn) in std::mem::take(out.eqns_mut()).into_iter().enumerate() {
+    for (index, eqn) in out.take_eqns().into_iter().enumerate() {
         // A decode anchored on a removed equation runs before the next one kept.
         while let Some(entry) = decode.first_entry().filter(|entry| *entry.key() <= index) {
             ordered.extend(entry.remove());
@@ -381,7 +376,7 @@ pub fn bind_packed_weights(g: &Graph, formats: &WeightFormats) -> Result<Graph, 
         }
     }
     ordered.extend(decode.into_values().flatten());
-    *out.eqns_mut() = ordered;
+    out.set_eqns(ordered);
     out.commit().map_err(|source| PackedBindError::Graph {
         name: last_name.unwrap_or_default(),
         source: Box::new(source),
@@ -434,12 +429,12 @@ mod tests {
     use crate::passes::ElementwiseBinOp;
     use crate::passes::reject_packed_dequant_escapes;
     use crate::{recognize_packed_contractions, recognize_packed_row_gathers};
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_quant::{PackedWeight, SourceRole};
     use poot_weights::{FfnRole, WeightRole};
 
     use super::*;
-    use poot_graph_ir::types::TensorType;
+    use poot_graph_ir::TensorType;
     use poot_graph_ir::{Builder, RedOp, Traced, WeightRef};
 
     fn q8(out: usize, k: usize) -> PackedWeight {
@@ -642,7 +637,7 @@ mod tests {
     fn a_packed_weight_read_outside_a_contraction_is_left_for_the_gate() {
         let b = Builder::for_tests();
         let w = declare(&b, LAYER, vec![64, 8]);
-        let y = b.unary(poot_graph_ir::op::ElementwiseUnOp::Exp, w).unwrap();
+        let y = b.unary(poot_graph_ir::ElementwiseUnOp::Exp, w).unwrap();
         let g = b.finish(y).unwrap();
         let bound = bind_packed_weights(&g, &formats(&[(LAYER, column(8, 64))])).unwrap();
         let claimed =
@@ -915,7 +910,7 @@ mod tests {
         let g = b.finish(y).unwrap();
         let mut edit = g.edit();
         assert_eq!(
-            edit.values_mut()[w.id()].rename("renamed.by.a.pass"),
+            edit.value_meta_mut(w.id()).rename("renamed.by.a.pass"),
             Err(poot_graph_ir::RenameError { kind: "weight" })
         );
         let g = edit.commit().unwrap();

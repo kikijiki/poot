@@ -2,10 +2,10 @@
 
 use crate::{EvalError, EvalOptions, Value};
 use poot_blocks::recurrence::{delta_rule_step, ssd_step};
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::graph::StateRole;
+use poot_graph_ir::Builder;
+use poot_graph_ir::StateRole;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::{DeltaRuleInputs, SsdInputs, delta_rule_chunked};
-use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{ValueId, ValueTable};
 use poot_tensor::HostTensor;
 use std::collections::HashMap;
@@ -21,9 +21,9 @@ use poot_test_util::{assert_close_rel, max_abs_error};
 #[test]
 fn gdn_core_on_realistic_frontend_inputs_per_head_real_dims() {
     use poot_blocks::conv::causal_conv1d_prefill;
-    use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
+    use poot_graph_ir::Scalar;
     use poot_graph_ir::ops::{linear, sigmoid, softplus};
-    use poot_graph_ir::types::Scalar;
+    use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 
     let (h, hk, hv, d, ck, l) = (2048usize, 16usize, 32usize, 128usize, 4usize, 115usize);
     let key_dim = hk * d;

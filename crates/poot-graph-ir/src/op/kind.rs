@@ -155,7 +155,7 @@ pub enum OpKind {
     /// the type system:
     ///
     /// ```compile_fail,E0599
-    /// use poot_graph_ir::builder::Builder;
+    /// use poot_graph_ir::Builder;
     ///
     /// let b = Builder::new();
     /// let _ = b.dense_contraction();
@@ -204,7 +204,7 @@ pub enum OpKind {
     /// the type system:
     ///
     /// ```compile_fail,E0599
-    /// use poot_graph_ir::builder::Builder;
+    /// use poot_graph_ir::Builder;
     ///
     /// let b = Builder::new();
     /// let _ = b.dense_row_gather();

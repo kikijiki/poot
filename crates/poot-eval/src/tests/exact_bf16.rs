@@ -20,7 +20,7 @@ fn as_dense_contraction(g: Graph, x: ValueId, weight: ValueId) -> Graph {
     let dtype = g.aval(weight).dtype;
     let out = g.result();
     poot_graph_ir::test_support::graph_fixtures::derive(&g, |draft| {
-        *draft.eqns_mut() = vec![poot_graph_ir::Eqn {
+        draft.set_eqns(vec![poot_graph_ir::Eqn {
             op: OpKind::DenseContraction {
                 weight: dtype,
                 precision: poot_graph_ir::OperandPrecision::Exact,
@@ -31,7 +31,7 @@ fn as_dense_contraction(g: Graph, x: ValueId, weight: ValueId) -> Graph {
             ],
             out,
             layer: None,
-        }];
+        }]);
     })
     .unwrap()
 }
@@ -43,7 +43,7 @@ fn as_dense_row_gather(g: Graph, table: ValueId, index: ValueId) -> Graph {
     let dtype = g.aval(table).dtype;
     let out = g.result();
     poot_graph_ir::test_support::graph_fixtures::derive(&g, |draft| {
-        *draft.eqns_mut() = vec![poot_graph_ir::Eqn {
+        draft.set_eqns(vec![poot_graph_ir::Eqn {
             op: OpKind::DenseRowGather { source: dtype },
             inputs: vec![
                 poot_graph_ir::Atom::Value(table),
@@ -51,7 +51,7 @@ fn as_dense_row_gather(g: Graph, table: ValueId, index: ValueId) -> Graph {
             ],
             out,
             layer: None,
-        }];
+        }]);
     })
     .unwrap()
 }
@@ -373,14 +373,12 @@ fn dense_row_gather_matches_gather_then_widen() {
     // writes the ungathered `[3, 2]` F32 rows at a fresh id, and the same reshape, rebuilt over F32,
     // reads it and writes `widened.id`.
     let graph = poot_graph_ir::test_support::graph_fixtures::derive(&traced, |draft| {
-        let gathered_f32 = draft
-            .values_mut()
-            .push(poot_graph_ir::graph::ValueMeta::new(
-                TensorType::f32(vec![3, 2]),
-                poot_graph_ir::graph::Storage::Device,
-                None,
-            ));
-        *draft.eqns_mut() = vec![
+        let gathered_f32 = draft.push_value(poot_graph_ir::ValueMeta::new(
+            TensorType::f32(vec![3, 2]),
+            poot_graph_ir::Storage::Device,
+            None,
+        ));
+        draft.set_eqns(vec![
             poot_graph_ir::Eqn {
                 op: OpKind::DenseRowGather {
                     source: DType::BF16,
@@ -400,7 +398,7 @@ fn dense_row_gather_matches_gather_then_widen() {
                 out: widened.id(),
                 layer: None,
             },
-        ];
+        ]);
     })
     .unwrap();
     let output = eval(

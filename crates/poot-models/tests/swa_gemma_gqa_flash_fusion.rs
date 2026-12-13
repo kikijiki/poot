@@ -7,7 +7,7 @@
 //! on poot-eval, so an integration test here can drive both (though this particular test needs no
 //! poot-eval API at all).
 
-use poot_graph_ir::op::OpKind;
+use poot_graph_ir::OpKind;
 use poot_graph_plan::{cse, dce, flash_attention};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};

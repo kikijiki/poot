@@ -1302,3 +1302,5 @@ fn write_host_bytes(buffer: &VulkanBuffer, offset: usize, bytes: &[u8]) -> Resul
         out.copy_from_slice(&bytes[range.start - offset..range.end - offset]);
     })
 }
+
+mod barrier_device_tests;

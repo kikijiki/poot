@@ -12,8 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use poot_executor::Executor;
-use poot_models::bert::TOKEN_TYPE;
-use poot_models::io::{InputValue, RequestInputs, TokenValues};
+use poot_models::io::{InputValue, RequestInputs, TOKEN_TYPE, TokenValues};
 use poot_models::registry::Registry;
 use poot_tensor::HostTensor;
 

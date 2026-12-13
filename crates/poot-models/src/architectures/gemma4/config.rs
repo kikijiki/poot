@@ -32,7 +32,7 @@ const DEFAULT_GLOBAL_THETA: f32 = 1_000_000.0;
 
 /// Gemma 4's config facts.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Gemma4Params {
+pub(crate) struct Gemma4Params {
     pub(super) vocab: usize,
     pub(super) width: usize,
     pub(super) inter: usize,
@@ -179,7 +179,7 @@ impl Gemma4Params {
 
     /// Reads the typed config from an HF multimodal wrapper (the `text_config` tower) or a GGUF index;
     /// a field the family cannot serve is a typed [`ModelError::Config`] naming it.
-    pub fn from_raw(raw: &RawConfig<'_>) -> Result<Self, ModelError> {
+    pub(crate) fn from_raw(raw: &RawConfig<'_>) -> Result<Self, ModelError> {
         match raw {
             RawConfig::HfJson {
                 config, generation, ..

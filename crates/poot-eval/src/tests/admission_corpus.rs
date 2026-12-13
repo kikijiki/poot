@@ -30,10 +30,10 @@ use poot_tensor::DType;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 
-use poot_graph_ir::op::{ContractionHead, FusedOp, FusedOperand, FusedRegion, FusedStep, LocalId};
 use poot_graph_ir::{
     Atom, Builder, ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp, StateRole, TensorType,
 };
+use poot_graph_ir::{ContractionHead, FusedOp, FusedOperand, FusedRegion, FusedStep, LocalId};
 
 use crate::observer::EvalObserver;
 use crate::ops;
@@ -589,13 +589,7 @@ fn random_uniform_and_sample_token_evaluate() {
     let b = Builder::for_tests();
     let logits = b.constant("logits", TensorType::f32(vec![2, 5])).unwrap();
     let out = b
-        .sample_token(
-            poot_graph_ir::op::SampleRule::Greedy,
-            logits,
-            None,
-            None,
-            None,
-        )
+        .sample_token(poot_graph_ir::SampleRule::Greedy, logits, None, None, None)
         .unwrap();
     let g = b.finish(out).unwrap();
     let inputs = dense_inputs([(
@@ -611,9 +605,9 @@ fn random_uniform_and_sample_token_evaluate() {
     assert_eq!(data.as_i32(), Some([2i32, -1, 0, -1].as_slice()));
 
     for (rule, cols) in [
-        (poot_graph_ir::op::SampleRule::Gumbel, 3),
-        (poot_graph_ir::op::SampleRule::GumbelTopK, 3),
-        (poot_graph_ir::op::SampleRule::GumbelTopKTopP, 4),
+        (poot_graph_ir::SampleRule::Gumbel, 3),
+        (poot_graph_ir::SampleRule::GumbelTopK, 3),
+        (poot_graph_ir::SampleRule::GumbelTopKTopP, 4),
     ] {
         let b = Builder::for_tests();
         let logits = b.constant("logits", TensorType::f32(vec![1, 4])).unwrap();
@@ -623,8 +617,7 @@ fn random_uniform_and_sample_token_evaluate() {
             .unwrap();
         let top_k = if matches!(
             rule,
-            poot_graph_ir::op::SampleRule::GumbelTopK
-                | poot_graph_ir::op::SampleRule::GumbelTopKTopP
+            poot_graph_ir::SampleRule::GumbelTopK | poot_graph_ir::SampleRule::GumbelTopKTopP
         ) {
             Some(graph_fixtures::i32_constant(&b, "top_k", vec![1]).unwrap())
         } else {
@@ -686,7 +679,7 @@ fn resume_appends_a_greedy_sample_head_and_keeps_state_unchanged() {
     let head = poot_blocks::sampling::sample_head(
         &resumed.builder,
         resumed.outputs.result,
-        poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy),
+        poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::SampleRule::Greedy),
         None,
     )
     .unwrap();

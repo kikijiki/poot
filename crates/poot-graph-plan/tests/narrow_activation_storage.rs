@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::ElementwiseBinOp;
+use poot_graph_ir::ElementwiseBinOp;
 use poot_graph_ir::ops::rmsnorm;
 use poot_graph_ir::ops::silu;
 use poot_graph_ir::{Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, TensorType, ValueId};

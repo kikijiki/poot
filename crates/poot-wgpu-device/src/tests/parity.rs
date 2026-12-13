@@ -201,8 +201,8 @@ fn bf16_grouped_projection_matches_the_oracle_on_wgpu() {
 fn run_once_matches_a_hand_computed_elementwise_add() {
     use poot_eval::test_support::StepFixture;
     use poot_executor_parity::ConstFixture;
-    use poot_graph_ir::builder::Builder;
-    use poot_graph_ir::op::ElementwiseBinOp;
+    use poot_graph_ir::Builder;
+    use poot_graph_ir::ElementwiseBinOp;
     use poot_graph_ir::{Slot, TensorType};
 
     let Some(device) = wgpu() else {

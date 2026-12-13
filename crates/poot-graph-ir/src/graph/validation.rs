@@ -36,6 +36,13 @@ pub struct Export {
 }
 
 /// The most bytes one validation packet may occupy: the budget the packet layout is checked against.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "re-exported at the crate root only under test-support"
+    )
+)]
 pub const MAX_VALIDATION_PACKET_BYTES: usize = 4096;
 
 /// Where one validation witness sits in the packet a program returns: its lanes are the f32 words

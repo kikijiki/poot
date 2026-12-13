@@ -35,7 +35,7 @@
 //! record-once/replay-many primitive, the Vulkan analogue of CUDA graphs / ROCm AQL replay (see
 //! [`VulkanContext::begin_graph`], [`VulkanContext::record_dispatch`], [`VulkanContext::record_copy`] and
 //! [`VulkanContext::end_graph`]). `VkCommandBuffer`s are recorded once (each command's pipeline bind, descriptor
-//! bind, and a conservative full memory barrier between consecutive commands) and re-`vkQueueSubmit`-ted
+//! bind, and exact RAW/WAR/WAW memory barriers where buffer spans overlap or across segment cuts) and re-`vkQueueSubmit`-ted
 //! verbatim per replay, one fence wait after each. [`VulkanContext::cut_graph`] splits a long recording into
 //! several command buffers so no single submission outlives the display watchdog. Each dispatch's length
 //! block (and error word, for a kernel that can trap) lives in a few large host-visible buffers the graph
@@ -70,6 +70,7 @@ mod driver;
 mod error;
 mod features;
 mod graph;
+mod hazards;
 mod kernel;
 mod owner;
 mod resources;

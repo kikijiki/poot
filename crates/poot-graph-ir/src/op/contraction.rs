@@ -56,7 +56,7 @@ impl ExpertRows {
     ///
     /// # Errors
     /// [`ShapeError::ExpertGroup`] for a zero block.
-    pub fn operand_len(self, rows: usize, experts: usize) -> Result<usize, ShapeError> {
+    pub(crate) fn operand_len(self, rows: usize, experts: usize) -> Result<usize, ShapeError> {
         match self {
             Self::PerRow => Ok(rows),
             Self::Grouped { block: 0 } => Err(ShapeError::ExpertGroup {
@@ -323,7 +323,7 @@ impl ContractionHead {
 
     /// The head reading its operands as `precision` says.
     #[must_use]
-    pub const fn with_precision(self, precision: OperandPrecision) -> Self {
+    pub(crate) const fn with_precision(self, precision: OperandPrecision) -> Self {
         match self {
             Self::MatMul { .. } => Self::MatMul { precision },
             Self::Dense { weight, .. } => Self::Dense { weight, precision },

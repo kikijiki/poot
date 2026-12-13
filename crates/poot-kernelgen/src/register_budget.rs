@@ -956,7 +956,7 @@ fn the_budget_keeps_sm_80_at_its_8_by_8_tile_without_a_spill() {
 /// The grouped shape of a routed projection of `m` rows over a packed `[n, k]` expert stack of `format` (512 experts),
 /// narrowed to f16 as the planner narrows it on gfx1151, its tiles `block` rows.
 fn packed_expert_shape(
-    format: poot_quant::format::WeightFormat,
+    format: poot_quant::WeightFormat,
     (m, n, k): (usize, usize, usize),
     block: usize,
 ) -> TiledShape {
@@ -976,7 +976,7 @@ fn packed_expert_shape(
 /// The narrowed indexed packed contraction body of `tiling` over `format` with `n` columns of `k`.
 fn packed_expert_body(
     name: &str,
-    format: poot_quant::format::WeightFormat,
+    format: poot_quant::WeightFormat,
     tiling: RegisterTiling,
     (n, k): (usize, usize),
 ) -> poot_kernel_ir::Body {
@@ -996,9 +996,9 @@ fn packed_expert_body(
 
 /// The expert projections of Flash-Next: the IQ2_XS up projection (N 640, K 2560) and the IQ4_NL down projection
 /// (N 2560, K 640).
-const PACKED_EXPERTS: [(poot_quant::format::WeightFormat, usize, usize); 2] = [
-    (poot_quant::format::WeightFormat::Iq2_Xs, 640, 2560),
-    (poot_quant::format::WeightFormat::Iq4_Nl, 2560, 640),
+const PACKED_EXPERTS: [(poot_quant::WeightFormat, usize, usize); 2] = [
+    (poot_quant::WeightFormat::Iq2_Xs, 640, 2560),
+    (poot_quant::WeightFormat::Iq4_Nl, 2560, 640),
 ];
 
 /// POOT-1505: a tiling the planner counts within the held share of the lane's registers across its `K` loop
@@ -1142,8 +1142,7 @@ fn the_gemv_geometries_within_the_register_budget_spill_no_register() {
         .filter(|format| {
             matches!(
                 format.descriptor().storage,
-                poot_quant::format::OperandStorage::Blocks(_)
-                    | poot_quant::format::OperandStorage::Planar(_)
+                poot_quant::OperandStorage::Blocks(_) | poot_quant::OperandStorage::Planar(_)
             )
         })
     {

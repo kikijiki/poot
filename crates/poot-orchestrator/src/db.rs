@@ -15,10 +15,28 @@
 //! the dashboard reads, and `owner` the local process identity that reap, leadership and `state reset`
 //! reason with.
 
-use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::clock::now_iso;
+
+/// Typed errors for the SQLite state database and local process ownership checks.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DbError {
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Schema(#[from] core::SchemaMismatch),
+    #[error(transparent)]
+    ClassShape(#[from] pool::ClassShapeError),
+    #[error(transparent)]
+    Owner(#[from] owner::OwnerError),
+}
+
+pub(crate) type Result<T> = std::result::Result<T, DbError>;
 
 pub(crate) mod attempts;
 pub(crate) mod bench;

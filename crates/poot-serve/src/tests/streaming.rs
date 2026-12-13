@@ -204,7 +204,7 @@ fn sampler_of_applies_adjusters_on_both_greedy_and_temperature_paths() {
     // (temperature<=0) and temperature bases. The adjusted device head applies them, so a request with one
     // asks for it, whatever its draw.
     use poot_blocks::sampling::Adjust;
-    use poot_graph_ir::op::SampleRule;
+    use poot_graph_ir::SampleRule;
     let greedy_penalty: CompletionReq =
         request_of(r#"{"prompt":"x","temperature":0.0,"repetition_penalty":1.2}"#);
     let s = sampler_of(&greedy_penalty.sampling);

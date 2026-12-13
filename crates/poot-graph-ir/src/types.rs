@@ -219,7 +219,7 @@ impl<'a> Operands<'a> {
     }
 
     /// Whether operand `index` is an inline literal.
-    pub fn is_literal(&self, index: usize) -> bool {
+    pub(crate) fn is_literal(&self, index: usize) -> bool {
         (self.is_literal)(index)
     }
 }
@@ -244,7 +244,7 @@ impl<'a, const N: usize> From<&'a [TensorType; N]> for Operands<'a> {
 
 /// numpy broadcast of two shapes (right-aligned, leading-1 padding). The shared rule behind binary ops
 /// and matmul batch dims.
-pub fn broadcast_shapes(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
+pub(crate) fn broadcast_shapes(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
     let n = a.len().max(b.len());
     let mut out = vec![0usize; n];
     for i in 0..n {

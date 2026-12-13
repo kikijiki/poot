@@ -77,7 +77,7 @@ fn moe_handle() -> Arc<ModelHandle> {
     let entry = registry
         .entries()
         .iter()
-        .find(|entry| entry.family == poot_models::gemma4::FAMILY)
+        .find(|entry| entry.family == poot_models::model::FamilyKey::new("gemma4"))
         .expect("gemma4 is a shipped family");
     let fixture = poot_models::test_support::family_fixtures::variant(entry.family, "moe");
     let dir = poot_test_util::unique_temp_path("pooled_gemma4");

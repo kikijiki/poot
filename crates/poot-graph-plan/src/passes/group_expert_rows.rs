@@ -15,8 +15,8 @@
 //! its contractions by name.
 
 use super::{Atom, EditError, Eqn, Graph, HashMap, OpKind, Storage, ValueId, ValueMeta};
-use poot_graph_ir::op::{ContractionRows, ExpertGrouping, ExpertRows};
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::TensorType;
+use poot_graph_ir::{ContractionRows, ExpertGrouping, ExpertRows};
 use poot_kernelgen::{TiledRows, TiledShape};
 use poot_tensor::DType;
 
@@ -99,14 +99,14 @@ pub(crate) fn group_expert_rows(
             experts,
             block,
         };
-        let group = edit.values_mut().push(ValueMeta::new(
+        let group = edit.push_value(ValueMeta::new(
             TensorType::new(vec![layout.len()], DType::I32),
             Storage::Device,
             None,
         ));
         let first = members[0].0;
         for &(e, _) in &members {
-            let eqn = &mut edit.eqns_mut()[e];
+            let eqn = edit.eqn_mut(e);
             let position =
                 ids_position(&eqn.op).expect("a member is a per-row indexed contraction");
             eqn.op = grouped(&eqn.op, block);
@@ -124,7 +124,7 @@ pub(crate) fn group_expert_rows(
     }
     groupings.sort_by_key(|&(first, _)| std::cmp::Reverse(first));
     for (first, eqn) in groupings {
-        edit.eqns_mut().insert(first, eqn);
+        edit.insert_eqn(first, eqn);
     }
     edit.commit()
 }

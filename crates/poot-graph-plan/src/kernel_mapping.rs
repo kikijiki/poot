@@ -15,13 +15,13 @@ use poot_target::{AieCaps, AieTargetId, Backend, BufferStorage, DeviceCaps};
 use crate::device_validation::validate_kernel_resources;
 use crate::npu::NpuLowering;
 use crate::{Capability, KernelChoice, Plan, PlanError, Source, value_ids};
+use poot_graph_ir::ElementwiseBinOp;
+use poot_graph_ir::ElementwiseUnOp;
 use poot_graph_ir::Eqn;
+use poot_graph_ir::FusedOp;
+use poot_graph_ir::FusedOperand;
+use poot_graph_ir::LocalId;
 use poot_graph_ir::Scalar;
-use poot_graph_ir::op::ElementwiseBinOp;
-use poot_graph_ir::op::ElementwiseUnOp;
-use poot_graph_ir::op::FusedOp;
-use poot_graph_ir::op::FusedOperand;
-use poot_graph_ir::op::LocalId;
 use poot_kernel_ir::BinOp;
 use poot_kernel_ir::MathOp;
 use poot_kernel_ir::UnOp;
@@ -635,7 +635,7 @@ mod tests {
             host_bindings: poot_target::Queried::Unknown,
             instruction_bytes: poot_target::Queried::Unknown,
             memory_budget_bytes: poot_target::Queried::Unknown,
-            region: poot_target::aie::RegionLimits {
+            region: poot_target::RegionLimits {
                 compute_tiles: poot_target::Queried::Unknown,
                 tile_input_channels: poot_target::Queried::Unknown,
                 tile_output_channels: poot_target::Queried::Unknown,

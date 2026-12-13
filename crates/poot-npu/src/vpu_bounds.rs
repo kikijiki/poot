@@ -25,8 +25,8 @@
 //! lane has a finite maximum (a lane whose every score is `-inf` is outside the proof).
 
 use crate::VpuOp;
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::{Atom, Eqn, Graph, OpKind, Scalar, ValueId, ValueTable};
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_plan::Capability;
 use poot_target::VpuCaps;
 use poot_tensor::DType;

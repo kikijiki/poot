@@ -11,7 +11,7 @@ use poot_model_rows::pipeline::{
     Counting, assert_export_fixture_matches_single_stage, assert_pipeline_waits_once,
     assert_qwen2_pipeline_matches_single_stage,
 };
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
 
 #[test]

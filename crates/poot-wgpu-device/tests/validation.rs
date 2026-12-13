@@ -15,13 +15,13 @@ use poot_graph_ir::{
     SlotKey, StateRole, TensorType, Traced, ValidationId, ValidationPacketError, ValueId,
 };
 use poot_graph_plan::{
-    CompileError, CompileOptions, PlanError, Target, device_validation::DeviceWitnessRejection,
+    CompileError, CompileOptions, DeviceWitnessRejection, PlanError, Target,
     staged::StagedCompileError, staged::StagedProgram,
 };
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_tensor::{DType, HostTensor, HostView};
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
     static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());

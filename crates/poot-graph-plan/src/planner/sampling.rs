@@ -20,7 +20,7 @@ use super::{
 use crate::planner::{GraphTables, PlanCtx, StorageDtypes};
 use crate::refusal::refusal_at;
 use crate::types::{Binding, ScratchDecl, ScratchId, Sink, Source};
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::SampleRule;
 use poot_kernelgen::GreedyPickSpec;
 use poot_target::{Backend, BufferStorage, DeviceCaps};
 

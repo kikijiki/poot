@@ -17,16 +17,16 @@ use poot_tensor::DType;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::weights::{WeightKey, WeightStore};
 use poot_quant::{PackedWeight, SourceRole, StoredBytes};
 
-use crate::error::GgufFault;
+use crate::CheckpointLoadError;
+use crate::error::{GgufFault, GgufSplitError};
 use crate::plan::{Container, JobKind, LoadPlan, TensorJob, build_store};
-use crate::{CheckpointLoadError, GgufSplitError};
 
 /// The [`DType`] of a dense (non-quantized) [`WeightFormat`]. Only called once
-/// [`poot_quant::format::FormatDescriptor::has_scale`] is known `false`, which holds only for the
+/// [`poot_quant::FormatDescriptor::has_scale`] is known `false`, which holds only for the
 /// three plain float formats (`format.rs` module docs), so every other variant is unreachable here.
 fn dense_stored_dtype(format: WeightFormat) -> DType {
     match format {
@@ -214,7 +214,7 @@ pub fn read_gguf(index: &GgufIndex) -> Result<WeightStore, CheckpointLoadError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use poot_quant::format::OperandStorage;
+    use poot_quant::OperandStorage;
     use poot_quant::weights::WeightEntry;
     use poot_tensor::float::f32_to_f16;
     use poot_tensor::float::{bf16_to_f32, f16_to_f32};
@@ -981,7 +981,7 @@ mod tests {
     /// that length off `format`'s own descriptor rather than a restated literal, per format.rs's
     /// module docs ("the layout of a format is written once, here, and nowhere else").
     fn block_bytes_and_values(format: WeightFormat) -> (usize, usize) {
-        let poot_quant::format::OperandStorage::Blocks(layout) = format.descriptor().storage else {
+        let poot_quant::OperandStorage::Blocks(layout) = format.descriptor().storage else {
             panic!("{format:?} is not a block format");
         };
         (layout.bytes, layout.values)

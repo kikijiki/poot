@@ -75,6 +75,149 @@ class ManifestTests(unittest.TestCase):
                 if fw_cfg.get("support") is False:
                     self.assertTrue(fw_cfg.get("reason"), f"{model['id']}/{fw}: a known gap needs its reason")
 
+    def test_gpu_classes_and_model_assignments_are_valid(self):
+        m = manifest()
+        classes = bench.validate_gpu_classes(m)
+        self.assertTrue(classes, "manifest must declare at least one [[gpu_class]]")
+        referenced = set()
+        for model in m["model"]:
+            with self.subTest(model=model["id"]):
+                assigned = model.get("gpu_classes")
+                self.assertTrue(assigned, f"{model['id']}: must declare non-empty gpu_classes")
+                for cid in assigned:
+                    self.assertIn(cid, classes)
+                    referenced.add(cid)
+        self.assertEqual(set(classes), referenced, "every declared [[gpu_class]] must be referenced by a model")
+        for cid, cfg in classes.items():
+            # Owner Q11: Secure first wherever a class allows it.
+            if "SECURE" in cfg["clouds"]:
+                self.assertEqual(cfg["clouds"][0], "SECURE", f"{cid}: SECURE must come before COMMUNITY")
+
+    def test_gpu_class_validator_rejects_v1_and_cut_fields(self):
+        base = {
+            "gpu_class": [
+                {
+                    "id": "rtx3090",
+                    "gpu_types": ["NVIDIA GeForce RTX 3090"],
+                    "clouds": ["SECURE", "COMMUNITY"],
+                    "image": "ghcr.io/kikijiki/poot-bench:latest",
+                    "container_disk_gb": 120,
+                    "min_cuda": "12.8",
+                    "max_price_per_hour": 0.50,
+                    "idle_ttl_min": 15,
+                    "max_age_h": 12,
+                }
+            ],
+            "model": [{"id": "qwen3-0.6b", "gpu_classes": ["rtx3090"]}],
+        }
+        self.assertIn("rtx3090", bench.validate_gpu_classes(base))
+        for forbidden in ({"max_pods": 2}, {"park": True}, {"minDownloadMbps": 500}):
+            bad = {
+                "gpu_class": [{**base["gpu_class"][0], **forbidden}],
+                "model": base["model"],
+            }
+            with self.subTest(forbidden=forbidden):
+                with self.assertRaisesRegex(ValueError, "unknown field"):
+                    bench.validate_gpu_classes(bad)
+        unknown_ref = {
+            "gpu_class": base["gpu_class"],
+            "model": [{"id": "qwen3-0.6b", "gpu_classes": ["nonexistent"]}],
+        }
+        with self.assertRaisesRegex(ValueError, "unknown gpu_classes"):
+            bench.validate_gpu_classes(unknown_ref)
+
+    def test_plan_cells_from_empty_results_lists_every_required_cell_and_tracks_verified(self):
+        m = manifest()
+        manifest_path = bench.BENCH_ROOT / "manifest.toml"
+        with tempfile.TemporaryDirectory() as empty_dir:
+            plan = bench.plan_cells(m, manifest_path, results_dir=empty_dir, repeats=5)
+            expected_count = sum(
+                len(model["gpu_classes"])
+                for model, _scen, _fw, fw_cfg in bench.cells(m)
+                if bench.is_supported(fw_cfg)
+            )
+            self.assertEqual(plan["summary"]["total_required"], expected_count)
+            self.assertEqual(plan["summary"]["missing"], expected_count)
+            self.assertEqual(plan["summary"]["verified"], 0)
+            self.assertEqual(plan["summary"]["unverified"], 0)
+            self.assertEqual(len(plan["cells"]), expected_count)
+            self.assertTrue(all(c["status"] == "missing" and c["repeats_needed"] == 5 for c in plan["cells"]))
+
+        # A populated results root with 5 tight repeats marks that cell verified and drops it from planned cells,
+        # while a cell with only 2 repeats is reported as unverified with repeats_have=2, repeats_needed=5.
+        with tempfile.TemporaryDirectory() as results_dir:
+            root = Path(results_dir)
+            for r in range(1, 6):
+                d = root / f"2026-12-01-rtx3090-qwen2-5-0-5b-000000-r{r}"
+                d.mkdir()
+                (d / "env.json").write_text(json.dumps({
+                    "captured_at_utc": "2026-12-01T00:00:00+00:00",
+                    "gpu_name": "NVIDIA GeForce RTX 3090",
+                    "gpu_driver": "570.124",
+                    "cpu": "AMD EPYC 7763",
+                    "image_digest": "sha256:abc",
+                }))
+                row = {
+                    **valid_single(),
+                    "status": "ok",
+                    "binary_sha256": "a" * 64,
+                    "model": "qwen2.5-0.5b",
+                    "scenario": "decode-128",
+                    "framework": "poot",
+                    "backend": "ptx",
+                    "device": "NVIDIA GeForce RTX 3090",
+                    "precision": "bf16",
+                    "decode_tok_s": 100.0 + r * 0.2,
+                    "ttft_ms": 10.0 + r * 0.05,
+                    "tpot_ms": 10.0 - r * 0.02,
+                    "e2e_ms": 1290.0,
+                    "page_cache": {"warm": True, "major_faults": 0},
+                }
+                (d / "results.jsonl").write_text(json.dumps(row) + "\n")
+            for r in range(1, 3):
+                d = root / f"2026-12-01-rtx3090-qwen3-0-6b-000000-r{r}"
+                d.mkdir()
+                (d / "env.json").write_text(json.dumps({
+                    "captured_at_utc": "2026-12-01T00:00:00+00:00",
+                    "gpu_name": "NVIDIA GeForce RTX 3090",
+                    "gpu_driver": "570.124",
+                    "cpu": "AMD EPYC 7763",
+                    "image_digest": "sha256:abc",
+                }))
+                row = {
+                    **valid_single(),
+                    "status": "ok",
+                    "binary_sha256": "a" * 64,
+                    "model": "qwen3-0.6b",
+                    "scenario": "decode-128",
+                    "framework": "poot",
+                    "backend": "ptx",
+                    "device": "NVIDIA GeForce RTX 3090",
+                    "precision": "bf16",
+                    "decode_tok_s": 90.0 + r * 0.1,
+                    "ttft_ms": 11.0,
+                    "tpot_ms": 11.0,
+                    "e2e_ms": 1419.0,
+                    "page_cache": {"warm": True, "major_faults": 0},
+                }
+                (d / "results.jsonl").write_text(json.dumps(row) + "\n")
+
+            filtered = bench.plan_cells(
+                m,
+                manifest_path,
+                results_dir=results_dir,
+                repeats=5,
+                scenario_filter="decode-128",
+                gpu_class_filter="rtx3090",
+            )
+            by_key = {(c["model"], c["framework"]): c for c in filtered["cells"]}
+            self.assertNotIn(("qwen2.5-0.5b", "poot"), by_key, "5 verified repeats must drop cell from plan")
+            self.assertEqual(filtered["summary"]["verified"], 1)
+            q3 = by_key[("qwen3-0.6b", "poot")]
+            self.assertEqual(q3["status"], "unverified")
+            self.assertEqual(q3["repeats_have"], 2)
+            self.assertEqual(q3["repeats_needed"], 5)
+
 
 def refusing_runner(directory, payload):
     """A runner that reports `payload` as its result line and exits 0, as the poot runner does on a refusal."""

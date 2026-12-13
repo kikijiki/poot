@@ -8,17 +8,17 @@ use std::sync::Arc;
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{Device, Engine, Executor, NoSync, StepInputs};
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::analysis::Tier2Class;
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::ops::{attention_masked, attention_prefill};
 use poot_graph_ir::test_support::const_weights::ConstWeights;
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::{Graph, Storage, ValueId};
 use poot_graph_plan::Target;
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_tensor::{DType, HostTensor};
 
 fn try_rocm() -> Option<(Target, Engine<RocmDevice>)> {
@@ -1147,13 +1147,7 @@ fn sample_token_greedy_rocm_matches_cpu() {
         .constant("logits", TensorType::f32(vec![rows, vocab]))
         .unwrap();
     let out = b
-        .sample_token(
-            poot_graph_ir::op::SampleRule::Greedy,
-            logits,
-            None,
-            None,
-            None,
-        )
+        .sample_token(poot_graph_ir::SampleRule::Greedy, logits, None, None, None)
         .unwrap();
     let li = logits.id();
     let g = b.finish(out).unwrap();
@@ -1392,7 +1386,7 @@ fn sample_token_gumbel_rocm_matches_cpu() {
         .unwrap();
     let out = b
         .sample_token(
-            poot_graph_ir::op::SampleRule::Gumbel,
+            poot_graph_ir::SampleRule::Gumbel,
             logits,
             Some(noise),
             Some(params),
@@ -1486,7 +1480,7 @@ fn sample_token_gumbel_topk_rocm_matches_cpu() {
     };
     let out = b
         .sample_token(
-            poot_graph_ir::op::SampleRule::GumbelTopK,
+            poot_graph_ir::SampleRule::GumbelTopK,
             logits,
             Some(noise),
             Some(params),
@@ -1595,7 +1589,7 @@ fn sample_token_topp_nucleus_rocm_matches_cpu() {
         };
         let out = b
             .sample_token(
-                poot_graph_ir::op::SampleRule::GumbelTopKTopP,
+                poot_graph_ir::SampleRule::GumbelTopKTopP,
                 logits,
                 Some(noise),
                 Some(params),
@@ -1707,7 +1701,7 @@ fn sample_token_gumbel_topk_topp_rocm_matches_cpu() {
     };
     let out = b
         .sample_token(
-            poot_graph_ir::op::SampleRule::GumbelTopKTopP,
+            poot_graph_ir::SampleRule::GumbelTopKTopP,
             logits,
             Some(noise),
             Some(params),
@@ -1803,7 +1797,7 @@ fn sample_token_gumbel_topp_only_excludes_untruncated_winner_rocm_matches_cpu() 
     };
     let out = b
         .sample_token(
-            poot_graph_ir::op::SampleRule::GumbelTopKTopP,
+            poot_graph_ir::SampleRule::GumbelTopKTopP,
             logits,
             Some(noise),
             Some(params),
@@ -1944,7 +1938,7 @@ fn run_under(
 fn assert_fuses_into_one_epilogue(
     g: &Graph,
     target: &Target,
-    head: poot_graph_ir::op::ContractionHead,
+    head: poot_graph_ir::ContractionHead,
 ) {
     let fused = poot_graph_plan::compile(
         g,
@@ -2012,7 +2006,7 @@ fn epilogue_chain(
         .binary_scalar(
             ElementwiseBinOp::Mul,
             activated,
-            poot_graph_ir::types::Scalar::F32(0.5),
+            poot_graph_ir::Scalar::F32(0.5),
         )
         .unwrap();
     b.binary(ElementwiseBinOp::Add, scaled, residual).unwrap()
@@ -2047,7 +2041,7 @@ fn a_dense_gemv_epilogue_matches_the_oracle_on_rocm() {
     assert_fuses_into_one_epilogue(
         &g,
         &target,
-        poot_graph_ir::op::ContractionHead::Dense {
+        poot_graph_ir::ContractionHead::Dense {
             weight: DType::F32,
             precision: poot_graph_ir::OperandPrecision::Exact,
         },
@@ -2097,7 +2091,7 @@ fn a_dense_tiled_epilogue_matches_the_oracle_on_rocm() {
             assert_fuses_into_one_epilogue(
                 &g,
                 &target,
-                poot_graph_ir::op::ContractionHead::Dense {
+                poot_graph_ir::ContractionHead::Dense {
                     weight: weight_dtype,
                     precision: poot_graph_ir::OperandPrecision::Exact,
                 },
@@ -2142,7 +2136,7 @@ fn a_serial_matmul_epilogue_matches_the_oracle_on_rocm() {
     assert_fuses_into_one_epilogue(
         &g,
         &target,
-        poot_graph_ir::op::ContractionHead::MatMul {
+        poot_graph_ir::ContractionHead::MatMul {
             precision: poot_graph_ir::OperandPrecision::Exact,
         },
     );
@@ -2178,7 +2172,7 @@ fn a_tiled_matmul_epilogue_matches_the_oracle_on_rocm() {
         assert_fuses_into_one_epilogue(
             &g,
             &target,
-            poot_graph_ir::op::ContractionHead::MatMul {
+            poot_graph_ir::ContractionHead::MatMul {
                 precision: poot_graph_ir::OperandPrecision::Exact,
             },
         );
@@ -2232,7 +2226,7 @@ fn a_narrow_head_rounds_before_its_residual_on_rocm() {
         assert_fuses_into_one_epilogue(
             &g,
             &target,
-            poot_graph_ir::op::ContractionHead::MatMul {
+            poot_graph_ir::ContractionHead::MatMul {
                 precision: poot_graph_ir::OperandPrecision::Exact,
             },
         );
@@ -2290,7 +2284,7 @@ fn every_step_of_a_narrow_epilogue_rounds_through_its_dtype_on_rocm() {
     assert_fuses_into_one_epilogue(
         &g,
         &target,
-        poot_graph_ir::op::ContractionHead::MatMul {
+        poot_graph_ir::ContractionHead::MatMul {
             precision: poot_graph_ir::OperandPrecision::Exact,
         },
     );

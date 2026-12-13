@@ -24,12 +24,12 @@ pub(crate) struct Whoami {
 }
 
 impl Whoami {
-    pub(crate) fn new() -> anyhow::Result<Self> {
+    pub(crate) fn new() -> Result<Self, reqwest::Error> {
         Self::with_base(BASE)
     }
 
     /// Build a client against an alternate origin. Host tests serve loopback responses with it.
-    pub(crate) fn with_base(base: impl Into<String>) -> anyhow::Result<Self> {
+    pub(crate) fn with_base(base: impl Into<String>) -> Result<Self, reqwest::Error> {
         Ok(Self {
             client: reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(20))

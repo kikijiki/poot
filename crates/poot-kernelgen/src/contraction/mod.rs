@@ -21,27 +21,30 @@ mod tiled;
 
 pub use aie::{
     AieContractionSchedule, AieMultiply, ContractionTiling, FRAGMENT, FragmentBlocks,
-    FragmentOperand, aie_contraction_schedule, contraction_contract, fragment_contraction_contract,
+    FragmentOperand, aie_contraction_schedule,
 };
 pub(crate) use aie::{
-    fragment_contraction_bf16_contract, fragment_tile_program, scalar_transposed_tile_program,
+    contraction_contract, fragment_contraction_bf16_contract, fragment_contraction_contract,
+    fragment_tile_program, scalar_transposed_tile_program,
 };
 use cost::ContractionCost;
-pub use cost::CostTerms;
 pub use cost::GemvShape;
 pub use dense::DenseTiledWeight;
 pub(crate) use dense::{TiledRead, dense_contraction, dense_tiled_contraction};
 pub(crate) use epilogue::{BoundEpilogue, emit_epilogue};
 pub use epilogue::{Epilogue, EpilogueInput, EpilogueLeaf, EpilogueStep};
-#[cfg(any(test, feature = "test-support"))]
-pub use fit::{CostFit, fit_cost_ratios};
 pub(crate) use gemv::{GemvLaunch, GemvParams, Phased, RunAt, gemv_body};
 pub use gemv_cost::{GemvBodyCost, WarpLaneMap};
 pub(crate) use indexed::{
     META_EXPERTS, META_N, META_PACKED_SLAB_WORDS, RowExpert, emit_poison, emit_row_expert,
     indexed_contraction,
 };
-pub use probe::{Feasibility, SpillCheck, probe_body};
+pub use probe::{Feasibility, SpillCheck};
+#[cfg(any(test, feature = "test-support"))]
+pub use {
+    cost::CostTerms,
+    fit::{CostFit, fit_cost_ratios},
+};
 
 pub(crate) use tiled::{
     GroupedRows, TiledBody, TiledExtents, TiledLaunch, TiledWeight, held_registers,
@@ -416,8 +419,8 @@ pub enum StagedWeight {
         /// The bits one element occupies.
         bits: u32,
     },
-    /// A packed weight of this format, decoded as it is staged ([`crate::packed_value_bits`] bits per value).
-    Packed(poot_quant::format::WeightFormat),
+    /// A packed weight of this format, decoded as it is staged ([`crate::packed::packed_value_bits`] bits per value).
+    Packed(poot_quant::WeightFormat),
 }
 
 impl StagedWeight {
@@ -425,17 +428,17 @@ impl StagedWeight {
     pub fn bits(self) -> u32 {
         match self {
             Self::Dense { bits } => bits,
-            Self::Packed(format) => crate::packed_value_bits(format),
+            Self::Packed(format) => crate::packed::packed_value_bits(format),
         }
     }
 
     /// The 32-bit registers one run of `run` weight values holds once loaded, before it is decoded: a dense run its
-    /// bits; a packed run the reads its decode issues ahead of a multiply ([`crate::packed_run_held_registers`]).
+    /// bits; a packed run the reads its decode issues ahead of a multiply ([`crate::packed::packed_run_held_registers`]).
     /// `None` for a format the decode emitter cannot state.
     fn held_run(self, run: usize) -> Option<u32> {
         match self {
             Self::Dense { bits } => Some((run as u32 * bits).div_ceil(32)),
-            Self::Packed(format) => crate::packed_run_held_registers(format, run).ok(),
+            Self::Packed(format) => crate::packed::packed_run_held_registers(format, run).ok(),
         }
     }
 
@@ -451,7 +454,7 @@ impl StagedWeight {
             Self::Packed(format)
                 if matches!(
                     format.descriptor().storage,
-                    poot_quant::format::OperandStorage::Planar(_)
+                    poot_quant::OperandStorage::Planar(_)
                 ) && !matches!(
                     crate::packed_run_sharing(format),
                     Ok(crate::PackedRunSharing::Elementwise) | Err(_)
@@ -477,7 +480,7 @@ impl StagedWeight {
     /// bits; a packed run the reads its decode issues ahead of the round's multiply ([`Self::held_run`]) and the
     /// `run` f32 values the decode then computes from them, which stay live until the round's staged write. `None`
     /// for a format the decode emitter cannot state.
-    pub fn run_registers(self, run: usize) -> Option<u32> {
+    pub(crate) fn run_registers(self, run: usize) -> Option<u32> {
         let held = self.held_run(run)?;
         Some(match self {
             Self::Dense { .. } => held,
@@ -710,7 +713,7 @@ impl RegisterTiling {
         match feasibility {
             Feasibility::Model => ranked.into_iter().next(),
             Feasibility::Compiled(check) => ranked.into_iter().find(|&(_, tiling)| {
-                probe_body(shape, tiling, caps.rounding_conversions)
+                probe::probe_body(shape, tiling, caps.rounding_conversions)
                     .is_ok_and(|body| check.holds(&body))
             }),
         }
@@ -1183,6 +1186,7 @@ impl std::fmt::Debug for TileSize {
 
 #[cfg(test)]
 mod tests {
+    use super::probe::probe_body;
     use super::*;
     use poot_target::FragmentConfig;
 
@@ -1677,7 +1681,7 @@ mod tests {
                 block: 16,
             },
             narrowed: precision.fragment_dtype(),
-            weight: StagedWeight::Packed(poot_quant::format::WeightFormat::Iq2_Xs),
+            weight: StagedWeight::Packed(poot_quant::WeightFormat::Iq2_Xs),
             activation_bits: 32,
         };
         let (layout, _) = RegisterTiling::fragment_config(FragmentDtype::F16, &caps)
@@ -1717,7 +1721,7 @@ mod tests {
     /// tiling and reads `None`.
     #[test]
     fn a_shape_no_whole_round_holds_stages_one_fragment_step() {
-        use poot_quant::format::{GroupMap, WeightFormat};
+        use poot_quant::{GroupMap, WeightFormat};
         let caps = poot_test_util::device_caps::default_caps_for(poot_target::Backend::SpirvVulkan);
         let linear = |format| TiledShape {
             blocks: 1,
@@ -1773,7 +1777,7 @@ mod tests {
             layout: WeightLayout::Nk,
             rows: TiledRows::Grouped { groups: 513, block },
             narrowed: Some(FragmentDtype::F16),
-            weight: StagedWeight::Packed(poot_quant::format::WeightFormat::Iq2_Xs),
+            weight: StagedWeight::Packed(poot_quant::WeightFormat::Iq2_Xs),
             activation_bits: 32,
         };
         let Some(Selection::Narrowed(tiling)) =
@@ -1891,7 +1895,7 @@ mod tests {
                 block: 16,
             },
             narrowed: Some(FragmentDtype::F16),
-            weight: StagedWeight::Packed(poot_quant::format::WeightFormat::Iq2_Xs),
+            weight: StagedWeight::Packed(poot_quant::WeightFormat::Iq2_Xs),
             activation_bits: 32,
         };
         let layout = caps
@@ -1937,7 +1941,7 @@ mod tests {
             ..shape
         };
         let packed = TiledShape {
-            weight: StagedWeight::Packed(poot_quant::format::WeightFormat::Q4_K),
+            weight: StagedWeight::Packed(poot_quant::WeightFormat::Q4_K),
             ..shape(512, 2560, 768)
         };
         for shape in [

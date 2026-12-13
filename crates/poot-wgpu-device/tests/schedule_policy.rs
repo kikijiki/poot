@@ -5,7 +5,7 @@ use poot_executor_parity::scan_schedule::check_schedule_regimes;
 use poot_graph_plan::Target;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 fn open() -> Option<(Box<dyn Executor>, Target)> {
     let device = open_or_skip(DeviceBackend::Wgpu, WgpuDevice::new())?;

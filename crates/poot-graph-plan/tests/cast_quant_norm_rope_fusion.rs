@@ -4,10 +4,10 @@
 //! on poot-eval, so an integration test here can drive both.
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp};
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::rope;
-use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{Builder, Slot, ValueId};
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp};
 use poot_graph_plan::{cse, fuse};
 use poot_tensor::DType;
 use poot_tensor::HostTensor;
@@ -221,7 +221,7 @@ fn fused_equals_unfused_over_random_reduction_graphs() {
     // FusedRow analogue of the pointwise fuzzer: graphs that interleave reduce-along-the-last-axis (+
     // broadcast back) with pointwise ops (the rmsnorm/softmax shape). Fused and un-fused agree within a
     // tight f32 tolerance (summation order differs, so close, not bit-exact).
-    use poot_graph_ir::op::RedOp;
+    use poot_graph_ir::RedOp;
 
     // Shape varies per seed (row counts + partial widths 7/33) and one leaf is a row-broadcast input
     // ([..,1]), exercising eval's FusedRow handler over broadcast strides and non-`[1,4,8]` widths.
@@ -393,7 +393,7 @@ fn rope_fusion_eval_matches_unfused_full() {
         fused
             .eqns()
             .iter()
-            .any(|e| matches!(e.op, poot_graph_ir::op::OpKind::Rope { .. })),
+            .any(|e| matches!(e.op, poot_graph_ir::OpKind::Rope { .. })),
         "rope_fusion should fire on the full-rotary chain"
     );
     let got_unfused = eval(&g, &inputs, EvalOptions::default())
@@ -421,11 +421,11 @@ fn rope_fusion_eval_matches_unfused_partial() {
     let rope_eqn = fused
         .eqns()
         .iter()
-        .find(|e| matches!(e.op, poot_graph_ir::op::OpKind::Rope { .. }))
+        .find(|e| matches!(e.op, poot_graph_ir::OpKind::Rope { .. }))
         .expect("rope_fusion should fire on the partial chain");
     assert!(matches!(
         rope_eqn.op,
-        poot_graph_ir::op::OpKind::Rope { rot: 4 }
+        poot_graph_ir::OpKind::Rope { rot: 4 }
     ));
     let got_unfused = eval(&g, &inputs, EvalOptions::default())
         .unwrap()

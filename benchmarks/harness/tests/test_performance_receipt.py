@@ -504,5 +504,22 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(report["errors"], ["preparation layer 'graph_instantiations' must be an object; got None"])
 
 
+class WorstVerdictTests(unittest.TestCase):
+    def test_stale_exception_is_never_downgraded_to_unverified(self):
+        self.assertEqual(pr.worst_verdict([pr.STALE_EXCEPTION]), pr.STALE_EXCEPTION)
+        self.assertEqual(pr.worst_verdict([pr.STALE_EXCEPTION, pr.WITHIN_NOISE]), pr.STALE_EXCEPTION)
+        self.assertEqual(pr.worst_verdict([pr.STALE_EXCEPTION, pr.UNVERIFIED]), pr.STALE_EXCEPTION)
+
+    def test_known_unverified_ranks_between_unverified_and_within_noise(self):
+        self.assertEqual(pr.worst_verdict([pr.KNOWN_UNVERIFIED]), pr.KNOWN_UNVERIFIED)
+        self.assertEqual(pr.worst_verdict([pr.KNOWN_UNVERIFIED, pr.WITHIN_NOISE]), pr.KNOWN_UNVERIFIED)
+        self.assertEqual(pr.worst_verdict([pr.UNVERIFIED, pr.KNOWN_UNVERIFIED]), pr.UNVERIFIED)
+
+    def test_every_failing_verdict_outranks_unverified_and_within_noise(self):
+        for verdict in pr.FAILING_VERDICTS:
+            with self.subTest(verdict=verdict):
+                self.assertEqual(pr.worst_verdict([verdict, pr.UNVERIFIED, pr.WITHIN_NOISE]), verdict)
+
+
 if __name__ == "__main__":
     unittest.main()

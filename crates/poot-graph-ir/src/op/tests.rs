@@ -1,6 +1,6 @@
 use super::*;
 use crate::types::DType;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::test_support::formats::two_source_formats;
 use poot_quant::{PackedWeight, PlanarRole, SourceRole};
 
@@ -545,7 +545,7 @@ fn packed_dequant_inference_uses_two_source_packed_formats() {
 /// `Blocks` source shape differs from any planar `Codes` shape it could be confused with).
 #[test]
 fn packed_dequant_inference_has_no_positional_slots() {
-    use poot_quant::format::{GroupMap, WeightFormat};
+    use poot_quant::{GroupMap, WeightFormat};
 
     fn nonzero(value: usize) -> std::num::NonZeroUsize {
         std::num::NonZeroUsize::new(value).unwrap()

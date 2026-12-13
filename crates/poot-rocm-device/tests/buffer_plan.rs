@@ -12,14 +12,14 @@
 use std::sync::Arc;
 
 use poot_executor::{Arg, Device, DeviceDispatch, Engine, Executor, NoSync, StepInputs};
-use poot_graph_ir::op::RedOp;
+use poot_graph_ir::RedOp;
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{Builder, TensorType};
 use poot_graph_plan::test_support::gpu_backend;
 use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_runtime_common::{BufferRole, DeviceBackend};
 use poot_target::BufferStorage;
@@ -43,16 +43,16 @@ fn fixture() -> (Graph, Vec<f32>, Vec<f32>, f32) {
     let ta = builder.constant("a", TensorType::f32(vec![K])).unwrap();
     let tb = builder.constant("b", TensorType::f32(vec![K])).unwrap();
     let v1 = builder
-        .binary(poot_graph_ir::op::ElementwiseBinOp::Add, ta, tb)
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, ta, tb)
         .unwrap();
     let s1 = builder.reduce(RedOp::Sum, v1, 0, true).unwrap();
     let tc = builder.constant("c", TensorType::f32(vec![1])).unwrap();
     let v2 = builder
-        .binary(poot_graph_ir::op::ElementwiseBinOp::Add, tc, tc)
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, tc, tc)
         .unwrap();
     let s2 = builder.reduce(RedOp::Max, v2, 0, true).unwrap();
     let out = builder
-        .binary(poot_graph_ir::op::ElementwiseBinOp::Add, s1, s2)
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, s1, s2)
         .unwrap();
     (builder.finish(out).unwrap(), a, b, c)
 }

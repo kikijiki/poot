@@ -149,7 +149,7 @@ fn fused_gpu_matches_cpu_over_random_graphs() {
     // shape varies per seed (row counts and widths, including partial widths like 7/33 that stress the strided reduce loop) and
     // one leaf is a row-broadcast input ([..,1]), exercising the fused kernel's broadcast-stride path. Each seed is one
     // (shape, structure), so the unique-kernel count (hence disk-cached llc compiles) stays about one per seed.
-    use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
+    use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
     use poot_graph_plan::{cse, fuse};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -299,7 +299,7 @@ fn movement_gpu_matches_cpu_over_random_graphs() {
     // the fusion boundaries. Random graphs interleave movement ops with pointwise, then `gpu.run(fuse(cse(g)))` must match the
     // CPU eager eval within a tight tolerance (pointwise on the GPU may contract to FMA, so not bit-exact). Small shapes and
     // short chains bound the unique-kernel count. Runs only existing kernels, no new SPIR-V.
-    use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp};
+    use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp};
     use poot_graph_plan::{cse, fuse};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -330,7 +330,7 @@ fn movement_gpu_matches_cpu_over_random_graphs() {
         };
         let b = Builder::for_tests();
         // 2-3 small leaves (rank 2-3, dims 2-4), at least one with a size-1 axis (enables broadcast).
-        let mut pool: Vec<(poot_graph_ir::builder::Traced, Vec<usize>)> = Vec::new();
+        let mut pool: Vec<(poot_graph_ir::Traced, Vec<usize>)> = Vec::new();
         let mut inputs = HashMap::new();
         let n_leaves = 2 + (rng() % 2) as usize;
         for k in 0..n_leaves {

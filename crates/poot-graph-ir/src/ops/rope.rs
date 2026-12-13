@@ -27,6 +27,13 @@ pub fn rope(
 /// The one rope definition (Card 556): [`rope`], [`rope_batched`], [`rope_prefill`] and, through
 /// [`rope_sectioned_partial`], the sectioned variants all end here, and it is the decomposition of
 /// `OpKind::Rope { rot }` (`crate::decompose`), so the half-split pairing is stated once.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "ADR-0113: rope_partial is re-exported under test-support while rope calls it internally"
+    )
+)]
 pub fn rope_partial(
     b: &Builder,
     x: Traced,
@@ -199,7 +206,7 @@ pub struct SectionedRope<'a> {
 /// If every `cos_secs[j]` is the same row (all position ids equal), the slices partition `[0, half)`
 /// and `[half, rot)` exactly once with no arithmetic, so the row is reconstructed bit-exactly and the
 /// result matches [`rope`]/[`rope_prefill`].
-pub fn rope_sectioned_partial(
+pub(super) fn rope_sectioned_partial(
     b: &Builder,
     x: Traced,
     rows: SectionRows<'_>,

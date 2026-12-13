@@ -37,7 +37,7 @@ use poot_runtime_common::{BufferRole, DeviceBackend};
 use poot_target::{BufferStorage, MemoryTopology, Queried, ShareMechanism};
 use poot_tensor::{DType, HostTensor};
 use poot_weights::WeightMap;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 /// The NPU's id in every split: the exporter.
 const NPU: DeviceId = DeviceId(0);

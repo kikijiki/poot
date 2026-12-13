@@ -4,8 +4,8 @@
 //!
 //! Every row drives the production `compile` for each backend and reads what `Program::planned()` holds.
 
-use poot_graph_ir::op::{ContractionHead, ElementwiseBinOp, RedOp};
 use poot_graph_ir::{Builder, Graph, MatmulPrecision, OpKind, TensorType};
+use poot_graph_ir::{ContractionHead, ElementwiseBinOp, RedOp};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, IndexedRows, KernelChoice, Plan, Program, Target, compile,
 };

@@ -9,7 +9,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use poot_blocks::sampling::SampleSpec;
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::SampleRule;
 use poot_graph_plan::CompileOptions;
 use poot_models::model::KvDtype;
 use poot_models::registry::{RawConfig, Registry};
@@ -455,7 +455,7 @@ per_backend!(
 /// whose preset equals RADV's safe figure, so the preset alone is inert there).
 fn attached_device_limit_refuses_an_oversized_constant(choice: BackendChoice) {
     use poot_graph_ir::Builder;
-    use poot_graph_ir::types::TensorType;
+    use poot_graph_ir::TensorType;
     use poot_graph_plan::{LegalizeError, Target, compile};
 
     let Some(executor) = open(choice) else {
@@ -1830,9 +1830,9 @@ fn a_finetune_like_qwen35_checkpoint_loads_through_model_handle_load() {
 /// refused as an unknown `quant_method` and the row goes red.
 #[test]
 fn a_block_fp8_qwen35_checkpoint_loads_packed_through_model_handle_load() {
-    use poot_quant::format::{ScaleEncoding, WeightFormat};
     use poot_quant::weights::WeightEntry;
     use poot_quant::{PlanarRole, SourceRole};
+    use poot_quant::{ScaleEncoding, WeightFormat};
     use poot_weights::HandleFormat;
     let registry = Registry::builtin().unwrap();
     let entry = registry
@@ -2047,7 +2047,7 @@ fn gpt_oss_mxfp4_pair() -> GptOssPair {
 /// the stack's shape check fails (`[E, K, out]` against `[E, out, K]` owners).
 #[test]
 fn a_gpt_oss_mxfp4_checkpoint_loads_packed_and_equals_its_dense_dequantization() {
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_quant::{PlanarRole, SourceRole};
     use poot_weights::HandleFormat;
     let registry = Registry::builtin().unwrap();
@@ -2293,7 +2293,7 @@ struct PackedGguf {
 
 fn packed_gguf(
     arch: &str,
-    format: poot_quant::format::WeightFormat,
+    format: poot_quant::WeightFormat,
     ggml_type: u32,
     width: usize,
     packed_embedding: bool,
@@ -2460,7 +2460,7 @@ fn packed_bytes(store: &WeightStore, name: &str, role: poot_quant::SourceRole) -
 /// `model_type == "qwen2"` gate on packing quantized linears in `ModelHandle::load`; the llama load
 /// is refused and the row goes red.
 fn packed_checkpoints_load_as_stored_through_the_registry(choice: BackendChoice) {
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_quant::{PlanarRole, SourceRole};
     let registry = Registry::builtin().unwrap();
     let base = {
@@ -2633,7 +2633,7 @@ per_backend!(
 /// and with that assertion off the packed logprobs and tokens leave the twin's).
 fn packed_gguf_generates_like_its_dense_twin(
     choice: BackendChoice,
-    format: poot_quant::format::WeightFormat,
+    format: poot_quant::WeightFormat,
     ggml_type: u32,
 ) {
     use poot_quant::SourceRole;
@@ -2742,11 +2742,7 @@ fn packed_gguf_generates_like_its_dense_twin(
     }
 }
 fn packed_q8_0_gguf_generates_like_its_dense_twin(choice: BackendChoice) {
-    packed_gguf_generates_like_its_dense_twin(
-        choice,
-        poot_quant::format::WeightFormat::Q8_0,
-        GGML_Q8_0,
-    );
+    packed_gguf_generates_like_its_dense_twin(choice, poot_quant::WeightFormat::Q8_0, GGML_Q8_0);
 }
 per_backend!(
     BackendChoice,
@@ -2756,11 +2752,7 @@ per_backend!(
     packed_q8_0_gguf_generates_like_its_dense_twin_ptx
 );
 fn packed_q5_0_gguf_generates_like_its_dense_twin(choice: BackendChoice) {
-    packed_gguf_generates_like_its_dense_twin(
-        choice,
-        poot_quant::format::WeightFormat::Q5_0,
-        GGML_Q5_0,
-    );
+    packed_gguf_generates_like_its_dense_twin(choice, poot_quant::WeightFormat::Q5_0, GGML_Q5_0);
 }
 per_backend!(
     BackendChoice,
@@ -3482,7 +3474,7 @@ mod checkpoint {
             assert_eq!(
                 refusal.missing,
                 poot_graph_plan::Capability::PackedSourceAddressing {
-                    format: poot_quant::format::WeightFormat::Q8_0,
+                    format: poot_quant::WeightFormat::Q8_0,
                     source_bits: 4_322_754_592,
                     max_bits: 4_294_967_295,
                 },
@@ -3841,10 +3833,7 @@ mod checkpoint {
             }
             match mapped.format {
                 poot_weights::HandleFormat::Packed(weight) => assert!(
-                    matches!(
-                        weight.format(),
-                        poot_quant::format::WeightFormat::Gptq { .. }
-                    ),
+                    matches!(weight.format(), poot_quant::WeightFormat::Gptq { .. }),
                     "{key}: {:?}",
                     weight.format()
                 ),

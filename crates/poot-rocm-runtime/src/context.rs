@@ -33,21 +33,37 @@ pub enum UploadStrategy {
     Dma,
 }
 
-/// The [`MemoryDomain`] of the HSA pool a context allocates from, read from its
+/// Card 125 (spec 120 FR-004/SC-004): whether `fine_pool` can take a raw host pointer write
+/// ([`UploadStrategy::HostWrite`]) or needs an HSA DMA transfer ([`UploadStrategy::Dma`]), read from its
 /// `HSA_AMD_MEMORY_POOL_INFO_LOCATION` and `HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS`. Pure function of the two
-/// u32s, so it is unit-checkable without an HSA context (see `tests::memory_domain_*`).
+/// u32s, so it is unit-checkable without an HSA context (see `tests::upload_strategy_*`).
 ///
-/// A pool is [`MemoryDomain::Host`] (memory the host addresses, safe for a raw CPU pointer write) iff it is
-/// CPU-located or carries `EXTENDED_SCOPE_FINE_GRAINED`, AMD's signal that a GPU-local pool's fine-grained
-/// coherency extends to host scope (the aliased view of Strix Halo's unified-memory carveout; see
-/// `RocmContext::new`'s doc on the coarse/fine-alias pair). Plain `FINE_GRAINED` on a GPU-located pool only
-/// guarantees device coherency and does not imply the pointer is valid in the host address space: CDNA's
-/// coherent multi-GPU fabric can mark VRAM `FINE_GRAINED` without it being host-mappable, so it is
-/// [`MemoryDomain::Local`].
-pub(crate) fn memory_domain_for_pool(location: u32, flags: u32) -> MemoryDomain {
+/// A pool is host-writable iff it is CPU-located or carries `EXTENDED_SCOPE_FINE_GRAINED`, AMD's signal that
+/// a GPU-local pool's fine-grained coherency extends to host scope. Plain `FINE_GRAINED` on a GPU-located
+/// pool only guarantees device coherency and does not imply the pointer is valid in the host address space:
+/// CDNA's coherent multi-GPU fabric can mark VRAM `FINE_GRAINED` without it being host-mappable, so it
+/// resolves to [`UploadStrategy::Dma`].
+///
+/// This is distinct from [`memory_domain_for_agent`]: a discrete GPU (such as MI300X) can expose a
+/// host-writable `fine_pool` while its coarse VRAM pool is device-local ([`MemoryDomain::Local`]).
+pub(crate) fn upload_strategy_for_pool(location: u32, flags: u32) -> UploadStrategy {
     let host_visible = location == HSA_AMD_MEMORY_POOL_LOCATION_CPU
         || flags & HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_EXTENDED_SCOPE_FINE_GRAINED != 0;
     if host_visible {
+        UploadStrategy::HostWrite
+    } else {
+        UploadStrategy::Dma
+    }
+}
+
+/// The [`MemoryDomain`] of a ROCm GPU agent, read from `HSA_AMD_MEMORY_PROPERTY_AGENT_IS_APU`
+/// (`unified_memory`).
+///
+/// An APU allocates from unified host RAM ([`MemoryDomain::Host`]); a discrete GPU allocates its coarse
+/// weight/activation/state pool from its own VRAM ([`MemoryDomain::Local`]), even when its `fine_pool` is
+/// host-writable ([`UploadStrategy::HostWrite`], as observed on MI300X).
+pub(crate) fn memory_domain_for_agent(unified_memory: bool) -> MemoryDomain {
+    if unified_memory {
         MemoryDomain::Host
     } else {
         MemoryDomain::Local
@@ -64,17 +80,6 @@ pub(crate) fn pci_address_from_hsa(domain: u32, bdfid: u32) -> Option<poot_targe
         device: ((bdf >> 3) & 0x1f) as u8,
         function: (bdf & 0x7) as u8,
     })
-}
-
-impl UploadStrategy {
-    /// How a transfer reaches a pool in `domain`: a host write into host memory, a DMA copy into a device's
-    /// own memory.
-    pub(crate) fn of(domain: MemoryDomain) -> Self {
-        match domain {
-            MemoryDomain::Host => UploadStrategy::HostWrite,
-            MemoryDomain::Local => UploadStrategy::Dma,
-        }
-    }
 }
 
 /// A HSA runtime context: the loaded library, the picked GPU agent, one user-mode queue, and the
@@ -99,6 +104,12 @@ impl UploadStrategy {
 /// ```compile_fail,E0616
 /// fn forge(ctx: &mut poot_rocm_runtime::RocmContext) {
 ///     ctx.memory_domain = poot_target::MemoryDomain::Host;
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn forge(ctx: &mut poot_rocm_runtime::RocmContext) {
+///     ctx.upload_strategy = poot_rocm_runtime::UploadStrategy::HostWrite;
 /// }
 /// ```
 ///
@@ -141,8 +152,8 @@ pub struct RocmContext {
     pub(crate) wavefront: u32,
     /// The GPU agent's fine-grained pool (`EXTENDED_SCOPE_FINE_GRAINED` on gfx1151, not a CPU
     /// agent's system pool; `FINE_GRAINED` on other GPUs). Holds kernargs and `Input`/`Output`/
-    /// `Meta`/`Staging` buffers; host-visible when `memory_domain == MemoryDomain::Host`, otherwise
-    /// reached through `hsa_amd_memory_async_copy`.
+    /// `Meta`/`Staging` buffers; host-visible when `upload_strategy == UploadStrategy::HostWrite`,
+    /// otherwise reached through `hsa_amd_memory_async_copy`.
     pub(crate) fine_pool: hsa_amd_memory_pool_t,
     /// Coarse-grained GPU device pool (Card 547a): `Weight`/`Activation`/`State` allocate here.
     /// Discovered at construction alongside `fine_pool` but previously discarded after its one-time
@@ -152,11 +163,13 @@ pub struct RocmContext {
     /// [`RocmContext::download_bytes_role_aware`]), never a raw host pointer write, regardless of what
     /// this pool's own location/flags report (the gfx1151 host-mappability risk the card names).
     pub(crate) coarse_pool: hsa_amd_memory_pool_t,
-    /// The [`MemoryDomain`] of `fine_pool`, decided once at construction from its location + flags
-    /// ([`memory_domain_for_pool`]). It is the device's reported memory domain, and [`UploadStrategy::of`] it
-    /// gates every host<->device transfer (`allocate_f32`'s zero-init, `upload_f32`/`upload_i32`/
-    /// `upload_bytes_batch`, `download_f32`) between a raw pointer write and `hsa_amd_memory_async_copy` DMA.
+    /// The [`MemoryDomain`] of `gpu_agent`, decided once at construction from its APU property
+    /// ([`memory_domain_for_agent`]): `Host` for a unified-memory APU, `Local` for a discrete GPU.
     pub(crate) memory_domain: MemoryDomain,
+    /// How host<->device transfers reach `fine_pool`, decided once at construction from its location and
+    /// global flags ([`upload_strategy_for_pool`]): gates raw pointer writes vs `hsa_amd_memory_async_copy`
+    /// DMA independently of [`Self::memory_domain`].
+    pub(crate) upload_strategy: UploadStrategy,
     /// The PCI location of `gpu_agent` (`HSA_AMD_AGENT_INFO_DOMAIN` and `HSA_AMD_AGENT_INFO_BDFID`), read once
     /// at construction.
     pub(crate) pci_address: poot_target::Queried<poot_target::PciAddress>,
@@ -701,7 +714,7 @@ impl RocmContext {
         })
     }
 
-    /// This device's memory topology: the pool's domain, host memory size, PCI location, dma-buf export
+    /// This device's memory topology: the agent's memory domain, host memory size, PCI location, dma-buf export
     /// capability on unified-memory (`Host`) devices, and the link costs measured at open.
     pub fn memory_topology(&self) -> poot_target::MemoryTopology {
         let mut topology = poot_runtime_common::host_memory::memory_topology(self.memory_domain)

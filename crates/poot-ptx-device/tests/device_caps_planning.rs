@@ -5,7 +5,7 @@
 
 use poot_executor::Device;
 use poot_graph_plan::test_support::{gpu_backend, gpu_caps};
-use poot_ptx_device::device::PtxDevice;
+use poot_ptx_device::PtxDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_target::{Backend, FragmentDtype, FragmentLayout, Queried, SubgroupSupport};

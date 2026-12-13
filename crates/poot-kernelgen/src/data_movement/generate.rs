@@ -19,7 +19,7 @@ pub(crate) struct Buf {
 
 /// Build the kernel `spec` names. The launch is [`MovementSpec::threads`] threads; `x_groups` is the fold
 /// the launch uses past the device's x-grid cap ([`crate::Fold`]), `None` for a flat launch.
-pub fn movement_body(
+pub(crate) fn movement_body(
     name: &str,
     spec: &MovementSpec,
     x_groups: Option<usize>,

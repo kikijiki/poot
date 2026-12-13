@@ -498,14 +498,14 @@ fn experts_of(
     let hidden = glu(b, gate, up, &p.glu)?;
     let out = w.down.project(b, hidden, ids)?;
 
-    // Weight each row, then sum each token's `k` rows (the executors reduce the last axis only).
+    // Weight each row, then sum each token's `k` rows on the slot axis.
     let weighted = b.binary(
         ElementwiseBinOp::Mul,
         out,
         b.reshape(routes.weights, vec![rows, 1])?,
     )?;
-    let per_token = b.transpose(b.reshape(weighted, vec![tokens, k, width])?, vec![0, 2, 1])?;
-    let y = b.reshape(b.reduce(RedOp::Sum, per_token, 2, false)?, shape.clone())?;
+    let per_token = b.reshape(weighted, vec![tokens, k, width])?;
+    let y = b.reshape(b.reduce(RedOp::Sum, per_token, 1, false)?, shape.clone())?;
     match &w.shared {
         Some(shared) => {
             let gate = linear(b, x, &shared.gate, None)?;
@@ -528,7 +528,7 @@ fn experts_of(
 #[cfg(test)]
 mod tests {
     use poot_graph_ir::{Slot, TensorType};
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
 
     use super::*;
     use crate::components::standard::oracle::{self, Fx};
@@ -653,8 +653,8 @@ mod tests {
     /// prefill row finds a grouping where it expects none.
     #[test]
     fn the_block_traces_indexed_contractions_over_the_routed_rows_in_row_order() {
-        use poot_graph_ir::graph::Atom;
-        use poot_graph_ir::op::OpKind;
+        use poot_graph_ir::Atom;
+        use poot_graph_ir::OpKind;
         let fx = fixture(Storage::Stack3);
         for tokens in [1, TOKENS] {
             let g = traced(&fx, tokens);
@@ -1361,5 +1361,122 @@ mod layout_tests {
                 other => panic!("{field}: expected a config error, got {other:?}"),
             }
         }
+    }
+
+    /// `experts` sums each token's `k` routed rows directly on axis 1 of `[tokens, k, width]` without
+    /// transposing to the last axis, and evaluates bit-identically to the 1-slot sequential sum.
+    #[test]
+    fn experts_sum_routed_slots_on_axis_one_without_transpose() {
+        use poot_graph_ir::OpKind;
+
+        let c = Case {
+            orientation: Orientation::InOut,
+            ..BASE
+        };
+        let fx = fixture(c);
+        let p = params(c);
+        let w = MoeWeights::new(&fx.map(), LAYER, &p).unwrap();
+
+        let b = Builder::for_tests();
+        let x = b
+            .constant("x", TensorType::f32(vec![1, TOKENS, WIDTH]))
+            .unwrap();
+        let ids = b
+            .slot_ranged(
+                Slot::Token,
+                TensorType::new(vec![TOKENS, TOP_K], poot_tensor::DType::I32),
+                poot_graph_ir::IndexRange::below(EXPERTS).unwrap(),
+            )
+            .unwrap();
+        let weights = b
+            .constant("weights", TensorType::f32(vec![TOKENS, TOP_K]))
+            .unwrap();
+        let y = experts(&b, x, Routes { ids, weights }, &w, &p).unwrap();
+        let g = b.finish(y).unwrap();
+
+        assert!(
+            !g.eqns()
+                .iter()
+                .any(|eqn| matches!(eqn.op, OpKind::Transpose { .. })),
+            "experts over StackInOut weights must trace zero Transpose equations, got: {:?}",
+            g.eqns().iter().map(|eqn| &eqn.op).collect::<Vec<_>>()
+        );
+        assert!(
+            g.eqns().iter().any(|eqn| matches!(
+                eqn.op,
+                OpKind::Reduce {
+                    op: RedOp::Sum,
+                    axis: 1,
+                    keepdim: false
+                }
+            )),
+            "experts must emit a natural axis-1 Sum reduction over [tokens, k, width]"
+        );
+
+        let x_data: Vec<f32> = (0..TOKENS * WIDTH)
+            .map(|i| ((i as f32) * 0.13).sin())
+            .collect();
+        let id_data = vec![0i32, 2, 1, 3, 2, 0];
+        let weight_data = vec![0.7f32, 0.3, 0.4, 0.6, 0.25, 0.75];
+        let got = fx
+            .eval(
+                &g,
+                &[("x", &x_data), ("weights", &weight_data)],
+                &[(Slot::Token, &id_data)],
+                &[],
+            )
+            .0;
+        assert_eq!(got.len(), TOKENS * WIDTH);
+
+        // Compare bit-for-bit against routing each slot as its own 1-slot call and summing in 0..TOP_K order.
+        let mut want = vec![0.0f32; TOKENS * WIDTH];
+        let p1 = MoeParams::new(FAMILY, WIDTH, INTER, EXPERTS, 1, c.kind)
+            .unwrap()
+            .with_orientation(c.orientation);
+        let w1 = MoeWeights::new(&fx.map(), LAYER, &p1).unwrap();
+        for slot in 0..TOP_K {
+            let b1 = Builder::for_tests();
+            let x1 = b1
+                .constant("x", TensorType::f32(vec![1, TOKENS, WIDTH]))
+                .unwrap();
+            let ids1 = b1
+                .slot_ranged(
+                    Slot::Token,
+                    TensorType::new(vec![TOKENS, 1], poot_tensor::DType::I32),
+                    poot_graph_ir::IndexRange::below(EXPERTS).unwrap(),
+                )
+                .unwrap();
+            let weights1 = b1
+                .constant("weights", TensorType::f32(vec![TOKENS, 1]))
+                .unwrap();
+            let y1 = experts(
+                &b1,
+                x1,
+                Routes {
+                    ids: ids1,
+                    weights: weights1,
+                },
+                &w1,
+                &p1,
+            )
+            .unwrap();
+            let g1 = b1.finish(y1).unwrap();
+            let slot_ids: Vec<i32> = (0..TOKENS).map(|t| id_data[t * TOP_K + slot]).collect();
+            let slot_w: Vec<f32> = (0..TOKENS).map(|t| weight_data[t * TOP_K + slot]).collect();
+            let part = fx
+                .eval(
+                    &g1,
+                    &[("x", &x_data), ("weights", &slot_w)],
+                    &[(Slot::Token, &slot_ids)],
+                    &[],
+                )
+                .0;
+            for (acc, v) in want.iter_mut().zip(part) {
+                *acc += v;
+            }
+        }
+        let got_bits: Vec<u32> = got.into_iter().map(f32::to_bits).collect();
+        let want_bits: Vec<u32> = want.into_iter().map(f32::to_bits).collect();
+        assert_eq!(got_bits, want_bits);
     }
 }

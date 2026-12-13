@@ -92,5 +92,67 @@ class ChangedDataTests(unittest.TestCase):
         self.assertNotIn("vulkan", {c.pair for c in hc.cells(data)})
 
 
+class PageSectionTests(unittest.TestCase):
+    STATUS_TEXT = hc.STATUS.read_text()
+
+    def test_the_full_status_page_reproduces_with_no_declared_gap(self):
+        checks, fails = hc.run_page(PERFORMANCE, self.STATUS_TEXT, GAPS)
+        self.assertEqual(fails, [])
+        self.assertEqual([c.claim for c in checks if not c.reproduces], [])
+        names = {c.claim for c in checks}
+        self.assertTrue(
+            {
+                "works-grid-machines",
+                "works-grid-models",
+                "building-decode-behind-everywhere",
+                "building-vram-behind-everywhere",
+                "building-first-token-ahead-small-qwen3",
+                "building-rss-lower-everywhere",
+                "building-grid-machines",
+                "building-grid-models",
+            }
+            <= names,
+            names,
+        )
+
+    def test_works_and_building_grid_drift_fails(self):
+        drifted_works = self.STATUS_TEXT.replace("on two machines and\n  three models.", "on four machines and\n  three models.")
+        _, fails = hc.run_page(PERFORMANCE, drifted_works, GAPS)
+        self.assertTrue(any(f.startswith("works-grid-machines:") for f in fails), fails)
+
+        drifted_building = self.STATUS_TEXT.replace("three models measured", "four models measured")
+        _, fails = hc.run_page(PERFORMANCE, drifted_building, GAPS)
+        self.assertTrue(any(f.startswith("building-grid-models:") for f in fails), fails)
+
+    def test_building_directional_vram_and_rss_claims_fail_when_data_flips(self):
+        data_vram = copy.deepcopy(PERFORMANCE)
+        for h in data_vram["hardware"]:
+            for p in h["points"]:
+                if p["framework"] == "poot" and "peak_vram_bytes" in p["metrics"]:
+                    p["metrics"]["peak_vram_bytes"]["median"] *= 0.1
+        _, fails_vram = hc.run_page(data_vram, self.STATUS_TEXT, GAPS)
+        self.assertTrue(any(f.startswith("building-vram-behind-everywhere:") for f in fails_vram), fails_vram)
+
+        data_rss = copy.deepcopy(PERFORMANCE)
+        for h in data_rss["hardware"]:
+            for p in h["points"]:
+                if p["framework"] == "poot" and "peak_rss_bytes" in p["metrics"]:
+                    p["metrics"]["peak_rss_bytes"]["median"] *= 10.0
+        _, fails_rss = hc.run_page(data_rss, self.STATUS_TEXT, GAPS)
+        self.assertTrue(any(f.startswith("building-rss-lower-everywhere:") for f in fails_rss), fails_rss)
+
+    def test_uncovered_performance_claim_outside_known_limitations_fails(self):
+        extra = self.STATUS_TEXT.replace(
+            "## Next\n",
+            "- **[Extra perf](/docs/performance)** - 2x faster than llama.cpp.\n\n## Next\n",
+        )
+        _, fails = hc.run_page(PERFORMANCE, extra, GAPS)
+        self.assertTrue(any("no derivation covers" in f for f in fails), fails)
+
+    def test_no_stale_status_json_reference(self):
+        self.assertNotIn("status.json", hc.GAPS.read_text())
+        self.assertNotIn("status.json", Path(hc.__file__).read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

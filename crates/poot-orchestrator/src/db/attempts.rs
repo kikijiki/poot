@@ -4,12 +4,11 @@
 //! (a boot fault, a failed probe, a capacity pass). Every attempt records its pod, host identity, start, end,
 //! repeats gathered, the cause it ended with and whether it counts against the job's budget.
 
-use anyhow::Result;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use crate::db::pool::JobKind;
-use crate::db::{Db, JobState, LeaseState, PoolJob};
+use crate::db::{Db, JobState, LeaseState, PoolJob, Result};
 use crate::hardware::Hardware;
 
 /// Failures charged to a job: at most this many per repeat (design 6.3).

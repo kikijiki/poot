@@ -124,6 +124,13 @@ impl TensorJob {
 /// Entries are inserted in plan order. After the last job, each file is checked once
 /// (`StoredBytes::check_unchanged`, ADR-0103 amendment boundary 1). On failure the error of the first
 /// failing job is returned.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "plan::build_store is exported only under test-support"
+    )
+)]
 pub fn build_store(plan: LoadPlan) -> Result<WeightStore, CheckpointLoadError> {
     let LoadPlan {
         container,

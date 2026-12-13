@@ -2,7 +2,7 @@
 // forward buttons and a shared link keep it. Pure functions: parse never throws, an unknown value falls back to
 // the default.
 
-export const VIEWS = ['overview', 'runs', 'pods', 'compare', 'images', 'serve'] as const;
+export const VIEWS = ['overview', 'queue', 'pool', 'spend', 'plan', 'runs', 'pods', 'compare', 'images', 'serve'] as const;
 export const RUN_TABS = ['summary', 'log', 'results', 'pod'] as const;
 export const RESULT_SUBS = ['table', 'charts', 'failures'] as const;
 

@@ -1,3 +1,4 @@
+use crate::hazards::HazardTracker;
 use crate::owner::QueueGuard;
 use crate::{DeviceOwner, Pipeline, VulkanBuffer, VulkanError};
 use ash::vk;
@@ -248,10 +249,14 @@ pub(crate) struct GraphCore {
     pub(crate) traps: Vec<TrapSlot>,
     /// Number of dispatches recorded; constant across replays.
     pub(crate) dispatch_count: usize,
-    /// Commands recorded into the open segment: a barrier precedes every command but the graph's first
-    /// (a segment's first command is ordered after the earlier segments by that barrier, since their
-    /// submissions may still be running).
+    /// Commands recorded into the open segment: the first command of segment >= 2 carries a full
+    /// cross-segment barrier because earlier submissions may still be running (`IN_FLIGHT_SUBMITS`).
     pub(crate) commands_in_segment: usize,
+    /// Pending read/write byte ranges in the open segment for exact RAW/WAR/WAW barrier emission;
+    /// cleared on `cut_graph` and when the graph finishes recording.
+    pub(crate) hazards: HazardTracker,
+    /// Number of `vkCmdPipelineBarrier` calls recorded across all segments; constant across replays.
+    pub(crate) barrier_count: usize,
     pub(crate) timestamps: Option<Timestamps>,
     /// Last so graph children, held buffers, and retained pipelines drop before the device owner.
     pub(crate) owner: Arc<DeviceOwner>,
@@ -283,7 +288,8 @@ pub struct VulkanGraph {
 
 impl VulkanGraph {
     /// The finished form of a graph whose last command buffer `vkEndCommandBuffer` just closed.
-    pub(crate) fn finished(recording: RecordingGraph) -> Self {
+    pub(crate) fn finished(mut recording: RecordingGraph) -> Self {
+        recording.core.hazards.clear();
         VulkanGraph {
             core: recording.core,
             replaying: Mutex::new(()),
@@ -293,12 +299,6 @@ impl VulkanGraph {
     /// Number of dispatches in the graph; constant across replays.
     pub fn dispatch_count(&self) -> usize {
         self.core.dispatch_count
-    }
-
-    /// Number of command buffers a replay submits, [`IN_FLIGHT_SUBMITS`] of them in flight at once.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn segment_count(&self) -> usize {
-        self.core.segments.len()
     }
 
     /// Re-submit the recorded command buffers in order, keeping at most [`IN_FLIGHT_SUBMITS`] pending
@@ -347,6 +347,19 @@ impl VulkanGraph {
             time_lost: core.timestamps.as_ref().is_some_and(|ts| ts.overflowed),
             blocked,
         })
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl VulkanGraph {
+    /// Number of command buffers a replay submits, [`IN_FLIGHT_SUBMITS`] of them in flight at once.
+    pub fn segment_count(&self) -> usize {
+        self.core.segments.len()
+    }
+
+    /// Number of pipeline barriers recorded into this graph's command buffers.
+    pub fn barrier_count(&self) -> usize {
+        self.core.barrier_count
     }
 }
 

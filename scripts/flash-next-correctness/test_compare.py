@@ -39,13 +39,20 @@ def logits_file(shift=0.0):
     return bytes(out)
 
 
-def poot_report(shift=0.0, top=5):
+def poot_report(shift=0.0, top=5, ids=None):
     positions = []
     for position in range(N_CTX // 2, N_CTX - 1):
         lp = distribution(position, shift)
         best = sorted(range(VOCAB), key=lambda t: -lp[t])[:top]
         positions.append({"pos": position, "top": [[t, lp[t]] for t in best]})
-    return {"positions": positions, "greedy": {"ids": [1, 2, 3], "text": "abc"}, "adapter": "test"}
+    window = list(range(100, 100 + N_CTX)) if ids is None else list(ids)
+    return {
+        "tokens": len(window),
+        "ids": window,
+        "positions": positions,
+        "greedy": {"ids": [1, 2, 3], "text": "abc"},
+        "adapter": "test",
+    }
 
 
 class Compare(unittest.TestCase):
@@ -174,6 +181,57 @@ class Compare(unittest.TestCase):
         self.assertIsNone(compare.first_divergence([1, 2], [1, 2]))
         self.assertEqual(compare.first_divergence([1, 2, 3], [1, 2, 4]), 2)
         self.assertEqual(compare.first_divergence([1, 2], [1, 2, 3]), 2)
+
+    def test_mismatched_poot_token_window_is_malformed(self):
+        cpu = self.write("cpu.bin", logits_file())
+        other = self.write("other.bin", logits_file(0.05))
+        wrong_ids = list(range(100, 100 + N_CTX))
+        wrong_ids[-1] = 999
+        for name, report in (
+            ("wrong-id", poot_report(ids=wrong_ids)),
+            ("missing-ids", {k: v for k, v in poot_report().items() if k != "ids"}),
+            ("wrong-count", {**poot_report(), "tokens": N_CTX + 1}),
+        ):
+            with self.subTest(name=name):
+                path = self.write(f"poot-{name}.json", json.dumps(report), "w")
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    status = compare.main(["--cpu", cpu, "--other", other, "--poot", path, "--top", "5"])
+                self.assertEqual(status, 2, err.getvalue())
+
+    def test_reference_vs_poot_trims_cand_to_top_k(self):
+        ref = compare.Reference(logits_file())
+        poot = poot_report(top=VOCAB)
+        # Corrupt only the tail tokens beyond rank k=3: trimming to top 3 must exclude them.
+        for entry in poot["positions"]:
+            for item in entry["top"][3:]:
+                item[1] -= 20.0
+        positions = {e["pos"]: {int(t): float(lp) for t, lp in e["top"]} for e in poot["positions"]}
+        trimmed = compare.reference_vs_poot(ref, positions, 3, poot["ids"])
+        full = compare.reference_vs_poot(ref, positions, VOCAB, poot["ids"])
+        self.assertLess(trimmed["max_abs"], 1e-2)
+        self.assertGreater(full["max_abs"], 10.0)
+
+    def test_clamped_ref_tokens_do_not_yield_zero_kl_false_pass(self):
+        # 19/20 candidate top-K tokens are below the reference's 16-nat clamp (None/absent) and only 1 token
+        # overlaps with identical logprob: previously support collapsed to [0] and KL evaluated to 0.0.
+        ref = {0: -3.0, 100: -0.05}
+        cand = {0: -3.0, **{t: -3.0 for t in range(1, 20)}}
+        metrics = compare.agree_at(ref, cand)
+        self.assertIsNotNone(metrics)
+        self.assertGreater(metrics["kl"], 2.0)
+        self.assertGreater(metrics["max_abs"], 10.0)
+        self.assertFalse(metrics["top1"])
+
+    def test_sharp_distribution_with_clamped_tail_still_passes(self):
+        # Legitimately sharp distribution where top-1 holds ~1.0 mass and tail tokens sit below the -16 clamp.
+        ref = {0: -1e-6}
+        cand = {0: -1e-6, **{t: -18.0 for t in range(1, 20)}}
+        metrics = compare.agree_at(ref, cand)
+        self.assertIsNotNone(metrics)
+        self.assertLess(metrics["kl"], 1e-6)
+        self.assertLess(metrics["max_abs"], 1e-6)
+        self.assertTrue(metrics["top1"])
 
 
 if __name__ == "__main__":

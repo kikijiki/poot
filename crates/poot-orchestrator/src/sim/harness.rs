@@ -93,6 +93,22 @@ pub(crate) struct PoolMetrics {
     pub(crate) halt_reasons: Vec<String>,
 }
 
+/// One job's realized placement and timing in a simulated run (`plan --simulate`, design 8.2 / SC-020).
+#[derive(Debug, Clone)]
+pub(crate) struct SimulatedJobSlot {
+    pub(crate) job_id: String,
+    pub(crate) class_id: String,
+    pub(crate) model: Option<String>,
+    pub(crate) scenario: Option<String>,
+    pub(crate) state: String,
+    pub(crate) pod_id: Option<String>,
+    pub(crate) started_at_rel_s: Option<i64>,
+    pub(crate) ended_at_rel_s: Option<i64>,
+    pub(crate) repeats: u32,
+    pub(crate) repeats_gathered: u32,
+    pub(crate) attempts: usize,
+}
+
 /// Result of running one scenario to completion.
 #[derive(Debug, Clone)]
 pub(crate) struct ScenarioReport {
@@ -106,6 +122,7 @@ pub(crate) struct ScenarioReport {
     pub(crate) guard_ledger_usd: f64,
     pub(crate) mock_ledger_usd: f64,
     pub(crate) pool: PoolMetrics,
+    pub(crate) schedule: Vec<SimulatedJobSlot>,
 }
 
 /// Result of running the crash-at-every-boundary matrix across multiple seeds (SC-011).
@@ -236,6 +253,7 @@ fn run_scenario_in_env(
                     guard_ledger_usd: 0.0,
                     mock_ledger_usd: 0.0,
                     pool: PoolMetrics::default(),
+                    schedule: Vec::new(),
                 });
             }
         };
@@ -325,6 +343,37 @@ fn run_scenario_in_env(
         );
     }
 
+    let origin_s = world.clock().now().as_secs() - world.clock().monotonic().as_secs() as i64;
+    let mut schedule = Vec::new();
+    for job in db.all_jobs()? {
+        let attempts = db.job_attempts(&job.id)?;
+        let pod_id = job
+            .pod_id
+            .clone()
+            .or_else(|| attempts.iter().rev().find_map(|a| a.pod_id.clone()));
+        let scenario_name = job.bench_payload().ok().map(|p| p.scenario);
+        schedule.push(SimulatedJobSlot {
+            job_id: job.id,
+            class_id: job.class_id,
+            model: job.model,
+            scenario: scenario_name,
+            state: job.state.as_str().to_string(),
+            pod_id,
+            started_at_rel_s: job.started_at.map(|t| (t - origin_s).max(0)),
+            ended_at_rel_s: job.ended_at.map(|t| (t - origin_s).max(0)),
+            repeats: job.repeats,
+            repeats_gathered: job.repeats_gathered,
+            attempts: attempts.len(),
+        });
+    }
+    schedule.sort_by_key(|s| {
+        (
+            s.class_id.clone(),
+            s.started_at_rel_s.unwrap_or(i64::MAX),
+            s.job_id.clone(),
+        )
+    });
+
     Ok(ScenarioReport {
         id: scenario.id.clone(),
         seed,
@@ -336,6 +385,7 @@ fn run_scenario_in_env(
         guard_ledger_usd,
         mock_ledger_usd,
         pool,
+        schedule,
     })
 }
 
@@ -616,12 +666,15 @@ fn submit_scenario_job(
         .filter(|s| !s.is_empty())
         .map(|s| normalize_gpu_type_id(s).to_string())
         .collect();
-    let clouds: Vec<String> = sjob
-        .cloud_choice()
-        .tiers()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+    let clouds: Vec<String> = if sjob.clouds.is_empty() {
+        sjob.cloud_choice()
+            .tiers()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    } else {
+        sjob.clouds.clone()
+    };
     let class_cfg = GpuClassConfig {
         id: class_id.clone(),
         gpu_types,
@@ -629,15 +682,20 @@ fn submit_scenario_job(
         image: sjob.image.clone(),
         container_disk_gb: sjob.container_disk_gb,
         gpu_count: 1,
-        min_cuda: None,
+        min_cuda: sjob.min_cuda.clone(),
         max_price_per_hour: sjob.max_price_per_hour,
-        idle_ttl_secs: scenario.idle_ttl_secs,
-        boot_deadline_secs: (scenario.provision_timeout_s as i64).clamp(
-            crate::scheduler::decide::MIN_BOOT_DEADLINE_SECS,
-            crate::scheduler::decide::MAX_BOOT_DEADLINE_SECS,
-        ),
-        max_age_secs: (scenario.max_pod_age_min * 60) as i64,
-        data_centers: Vec::new(),
+        idle_ttl_secs: sjob.idle_ttl_secs.unwrap_or(scenario.idle_ttl_secs),
+        boot_deadline_secs: sjob
+            .boot_deadline_secs
+            .unwrap_or(scenario.provision_timeout_s as i64)
+            .clamp(
+                crate::scheduler::decide::MIN_BOOT_DEADLINE_SECS,
+                crate::scheduler::decide::MAX_BOOT_DEADLINE_SECS,
+            ),
+        max_age_secs: sjob
+            .max_age_secs
+            .unwrap_or((scenario.max_pod_age_min * 60) as i64),
+        data_centers: sjob.data_centers.clone(),
         env: HashMap::new(),
         min_uplink_mbps: 1.0,
     };
@@ -672,7 +730,7 @@ fn submit_scenario_job(
         budget_usd,
         max_burn_usd_per_hour: max_burn,
         max_price_per_hour: None,
-        est_s: sjob.job_budget_secs as i64,
+        est_s: sjob.est_s.unwrap_or(sjob.job_budget_secs as i64),
         budget_s: sjob.job_budget_secs as i64,
         give_up_at: scenario.give_up_after_min.map(|m| now_s + (m as i64) * 60),
         payload_json: String::new(),
@@ -705,7 +763,12 @@ fn submit_scenario_job(
             })?
         }
         "bench" => {
-            let stem = format!("run-{now_s}-{}-{}", std::process::id(), sjob.model);
+            let stem = format!(
+                "run-{now_s}-{}-{}-{}",
+                std::process::id(),
+                sjob.id,
+                sjob.model
+            );
             let runner_sha = "ab".repeat(32);
             let mut uploads = vec![
                 UploadSpec {
@@ -734,7 +797,10 @@ fn submit_scenario_job(
                 model_dir: format!("/root/models/{}", sjob.model),
                 weights_marker: "model.safetensors".to_string(),
                 needs_gguf: sjob.needs_gguf,
-                scenario: "decode-curve".to_string(),
+                scenario: sjob
+                    .scenario_name
+                    .clone()
+                    .unwrap_or_else(|| "decode-curve".to_string()),
                 git_ref: "HEAD=sim".to_string(),
                 image_digest: "sha256:sim".to_string(),
                 models_root: "/root/models".to_string(),
@@ -757,7 +823,7 @@ fn submit_scenario_job(
             image_digest: "sha256:sim".to_string(),
         })?,
     };
-    db.insert_job(&job)
+    Ok(db.insert_job(&job)?)
 }
 
 fn run_pool_scheduler(
@@ -963,7 +1029,7 @@ fn run_pool_scheduler(
                         list: false,
                         reason: Some("scenario ac: halt --now".to_string()),
                     };
-                    crate::halt_with_at(&db, &args, || env.client(), now_s, &clock)?;
+                    crate::halt_with_at(&db, &args, || Ok(env.client()?), now_s, &clock)?;
                     metrics.halt_now_live_after = count_live();
                     boundaries.push("halt:now".to_string());
                 }
@@ -983,7 +1049,7 @@ fn run_pool_scheduler(
                         list: false,
                         reason: Some("scenario ac: latch lifted".to_string()),
                     };
-                    crate::halt_with_at(&db, &args, || env.client(), now_s, &clock)?;
+                    crate::halt_with_at(&db, &args, || Ok(env.client()?), now_s, &clock)?;
                     let remaining = db.spend_halts()?;
                     if !remaining.is_empty() {
                         bail!(

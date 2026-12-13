@@ -8,7 +8,7 @@
 
 use poot_kernel_ir::{BinOp, ConstantTableDecl, Local, Rvalue, Ty};
 use poot_quant::families::lattice::{Lattice, LatticeLaneMap, SignRule};
-use poot_quant::format::{FieldEncoding, OperandRole};
+use poot_quant::{FieldEncoding, OperandRole};
 
 use super::Position;
 use crate::emit::{Emit, bin, c32, copy, cu};

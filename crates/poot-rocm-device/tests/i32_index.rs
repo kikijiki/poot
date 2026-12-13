@@ -6,7 +6,7 @@
 //! (`poot-kernelgen/src/data_movement/generate.rs`, `reads_index` param type). Every case goes red.
 
 use poot_executor::{Device, Engine};
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
 
 #[test]

@@ -3,13 +3,13 @@
 use crate::{EvalOptions, Value, eval};
 use poot_blocks::conv::{causal_conv1d_decode, causal_conv1d_prefill};
 use poot_blocks::recurrence::{delta_rule_step, gated_linear_attention_step};
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::graph::StateRole;
+use poot_graph_ir::Builder;
+use poot_graph_ir::StateRole;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::{
     DeltaRuleInputs, attention, delta_rule_chunked, linear_attention_prefill,
     unit_lower_triangular_inverse,
 };
-use poot_graph_ir::types::TensorType;
 use poot_tensor::HostTensor;
 use std::collections::HashMap;
 
@@ -1963,7 +1963,7 @@ fn linear_attention_prefill_per_head_gate_matches_recurrence() {
 fn reduce_over_non_last_axis_keepdim_is_correct() {
     // regression: a keepdim reduce over a non-last axis used a skip-axis counter to index the out index, mis-reading
     // every dim after the axis (collapsed to index 0). [2,3,4] summed over axis 1 (keepdim) must equal the hand per-(i,k) sum.
-    use poot_graph_ir::op::RedOp;
+    use poot_graph_ir::RedOp;
     let (a, b_, c) = (2usize, 3usize, 4usize);
     let xd: Vec<f32> = (0..a * b_ * c).map(|i| i as f32 * 0.5 - 3.0).collect();
     let bld = Builder::for_tests();

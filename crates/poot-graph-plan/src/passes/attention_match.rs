@@ -160,7 +160,7 @@ pub(crate) fn canonicalize_with_declines(
     let consumers = consumer_map(g);
     let mut out = g.edit();
     let mut declines = Vec::new();
-    for eqn in out.eqns_mut() {
+    out.for_each_eqn_mut(|eqn| {
         if matches!(eqn.op, OpKind::Binary(ElementwiseBinOp::Mul))
             && two_values(&eqn.inputs).is_some()
             && eqn.inputs.iter().any(|operand| {
@@ -178,7 +178,7 @@ pub(crate) fn canonicalize_with_declines(
             });
         }
         if !matches!(eqn.op, OpKind::MatMul { .. }) {
-            continue;
+            return;
         }
         for operand in &mut eqn.inputs {
             let Atom::Value(side) = operand else {
@@ -211,7 +211,7 @@ pub(crate) fn canonicalize_with_declines(
                 });
             }
         }
-    }
+    });
     Ok((out.commit()?, declines))
 }
 /// A matched materialized softmax-attention subgraph (the operands of the fused op it collapses to).

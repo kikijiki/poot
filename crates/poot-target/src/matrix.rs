@@ -8,10 +8,11 @@
 //! [`MatrixUnits`] stores them by dtype: it stays `Copy` like [`crate::DeviceCaps`] and a lookup cannot hit two
 //! configs.
 
+use crate::Queried;
+use crate::aie::AieIsa;
 use crate::calibration::{
     GEFORCE_MATRIX_FMA_RATE, GFX11_MATRIX_FMA_RATE, SM80_MATRIX_FMA_RATE, SM90_MATRIX_FMA_RATE,
 };
-use crate::{AieIsa, Queried};
 
 /// The operand dtype of a matrix fragment. The accumulator is f32 on every config.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -262,7 +263,7 @@ impl MatrixUnits {
     /// One core holds the whole fragment (a subgroup of one lane, one per kernel) in vector registers a kernel
     /// cannot address by lane, so the layout is `Opaque`. Nobody sourced the unit's rate over the core's
     /// scalar FMA rate, so it is `Unknown`.
-    pub fn aie(isa: AieIsa) -> Self {
+    pub(crate) fn aie(isa: AieIsa) -> Self {
         match isa {
             AieIsa::Aie2p => Self::of([FragmentConfig {
                 dtype: FragmentDtype::Bf16,

@@ -112,7 +112,7 @@ fn layers(norm_scales: [f32; 2]) -> (Graph, HashMap<ValueId, Value>) {
         let h = rmsnorm(&b, x, norm, 1e-6).unwrap();
         x = b
             .binary(
-                poot_graph_ir::op::ElementwiseBinOp::Add,
+                poot_graph_ir::ElementwiseBinOp::Add,
                 x,
                 b.matmul(h, w).unwrap(),
             )

@@ -11,12 +11,24 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use anyhow::Result;
 use serde_json::{Value, json};
 use tiny_http::{Header, Response, Server};
 
 use crate::clock::Clock;
-use crate::runpod::RunPod;
+use crate::runpod::{RunPod, RunpodError};
+
+/// Typed errors starting or connecting to the in-process RunPod REST v2 mock server.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum MockServerError {
+    #[error("bind mock v2 HTTP server")]
+    Bind(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("mock v2 server has no TCP address")]
+    NoTcpAddress,
+    #[error("spawn mock v2 HTTP server thread")]
+    SpawnThread(#[source] std::io::Error),
+    #[error(transparent)]
+    Client(#[from] RunpodError),
+}
 
 use super::openapi::OpenApiSpec;
 use super::world::{DeleteCause, SimBench, SimPod, SimPodStatus, SimWorld, WorldFault};
@@ -34,7 +46,7 @@ pub(crate) struct SimEnv {
 }
 
 impl SimEnv {
-    pub(crate) fn start(world: Arc<SimWorld>) -> Result<Self> {
+    pub(crate) fn start(world: Arc<SimWorld>) -> Result<Self, MockServerError> {
         let server = MockV2Server::start(Arc::clone(&world))?;
         Ok(Self { world, server })
     }
@@ -55,14 +67,14 @@ impl SimEnv {
 
     /// Build a real [`RunPod`] client pointed at this loopback mock and wired to `SimClock` for 429 pacing.
     /// Never reads `RUNPOD_API_KEY` and refuses non-loopback origins.
-    pub(crate) fn client(&self) -> Result<RunPod> {
+    pub(crate) fn client(&self) -> Result<RunPod, RunpodError> {
         RunPod::with_sim_base(self.base_url(), Arc::new(self.world.clock()))
     }
 
     /// The client of a process that holds the durable key (design 4.5, Q8): while the environment key is
     /// lost, only this one still answers (scenario aa's watchdog pass and the harness's own
     /// end-of-scenario billing reads).
-    pub(crate) fn durable_client(&self) -> Result<RunPod> {
+    pub(crate) fn durable_client(&self) -> Result<RunPod, RunpodError> {
         RunPod::with_sim_base_key(
             self.base_url(),
             Arc::new(self.world.clock()),
@@ -81,15 +93,12 @@ pub(crate) struct MockV2Server {
 }
 
 impl MockV2Server {
-    pub(crate) fn start(world: Arc<SimWorld>) -> Result<Self> {
-        let server = Arc::new(
-            Server::http("127.0.0.1:0")
-                .map_err(|e| anyhow::anyhow!("bind mock v2 HTTP server: {e}"))?,
-        );
+    pub(crate) fn start(world: Arc<SimWorld>) -> Result<Self, MockServerError> {
+        let server = Arc::new(Server::http("127.0.0.1:0").map_err(MockServerError::Bind)?);
         let addr = server
             .server_addr()
             .to_ip()
-            .ok_or_else(|| anyhow::anyhow!("mock v2 server has no TCP address"))?;
+            .ok_or(MockServerError::NoTcpAddress)?;
         let base_url = format!("http://{addr}/v2");
         let world_slot = Arc::new(RwLock::new(world));
         let stop = Arc::new(AtomicBool::new(false));
@@ -112,7 +121,8 @@ impl MockV2Server {
                     let current_world = Arc::clone(&world_thread.read().unwrap());
                     handle_request(&current_world, req);
                 }
-            })?;
+            })
+            .map_err(MockServerError::SpawnThread)?;
 
         Ok(Self {
             base_url,

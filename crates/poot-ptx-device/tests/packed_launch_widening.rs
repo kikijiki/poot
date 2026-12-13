@@ -21,7 +21,7 @@ use poot_graph_ir::{Builder, Graph, PackedSourceName, Slot, TensorType, ValueId}
 use poot_graph_plan::test_support::gpu_caps;
 use poot_graph_plan::{CompileOptions, Target, compile};
 use poot_ptx_device::PtxDevice;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::{PackedComponentRef, PackedPayload, PackedStack, PackedStackComponentRef};
 use poot_runtime_common::DeviceBackend;
 use poot_target::Backend;

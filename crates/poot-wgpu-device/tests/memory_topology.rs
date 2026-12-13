@@ -8,7 +8,7 @@ use poot_runtime_common::device_skip::open_or_skip;
 use poot_runtime_common::host_memory::meminfo_bytes;
 use poot_target::dram_channels::DramChannels;
 use poot_target::{MemoryDomain, Queried, ShareMechanism};
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 /// POOT-1276 SC-005: the device exports exactly the mechanisms its topology declares for export, and
 /// answers `Unsupported` for every other. It declares none: it imports.

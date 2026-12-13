@@ -35,6 +35,7 @@ mod hardware;
 mod hf;
 mod logging;
 mod manifest;
+mod plan;
 mod scheduler;
 mod shell;
 mod sim;
@@ -65,11 +66,15 @@ fn run(cli: Cli) -> Result<()> {
     let state_db = cli
         .state_db
         .unwrap_or_else(|| state_dir().join("state.db").to_string_lossy().into_owned());
+    // `plan` never reads `RUNPOD_API_KEY`, and `plan --simulate` never opens or creates the host state DB.
+    if let Command::Plan(a) = &cli.command {
+        return Ok(plan::cmd_plan(a, &state_db)?);
+    }
     // `dev` utilities (`openapi-drift`, `sim`) never open the host state database or read `RUNPOD_API_KEY`.
     if let Command::Dev(a) = &cli.command {
         return match &a.command {
             cli::DevCommand::OpenapiDrift(drift) => {
-                sim::cmd_openapi_drift(&drift.url, drift.file.as_deref())
+                Ok(sim::cmd_openapi_drift(&drift.url, drift.file.as_deref())?)
             }
             cli::DevCommand::Sim(sim_args) => {
                 sim::cmd_dev_sim(&sim_args.scenario, sim_args.seed, sim_args.crash_matrix)
@@ -84,8 +89,12 @@ fn run(cli: Cli) -> Result<()> {
     }
     let db = Db::open(&state_db)?;
     match cli.command {
-        Command::Reconcile => cmd_reconcile(&db, runpod_api_key().and_then(RunPod::new)),
-        Command::Watchdog => cmd_watchdog(&db, runpod_api_key().and_then(RunPod::new)),
+        Command::Reconcile => {
+            cmd_reconcile(&db, runpod_api_key().and_then(|key| Ok(RunPod::new(key)?)))
+        }
+        Command::Watchdog => {
+            cmd_watchdog(&db, runpod_api_key().and_then(|key| Ok(RunPod::new(key)?)))
+        }
         Command::Scheduler(a) => scheduler::cmd_scheduler(&db, a),
         Command::Status => {
             reconcile_for_status(&db);
@@ -97,7 +106,7 @@ fn run(cli: Cli) -> Result<()> {
             cmd_reap(&db, &rp, &a, &mut stdout.lock())
         }
         Command::Run(a) => cmd_run(db, a),
-        Command::Serve(s) => web::serve(db, &s.addr),
+        Command::Serve(s) => Ok(web::serve(db, &s.addr)?),
         Command::Image(a) => cmd_image(&a),
         Command::Logs(a) => cmd_logs(&a),
         Command::Exec(a) => scheduler::cmd_exec_pool(&db, a),
@@ -106,6 +115,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Halt(a) => halt(&db, &a),
         Command::State(_) => unreachable!("`state` is dispatched before the database is opened"),
         Command::Dev(_) => unreachable!("`dev` is dispatched before the database is opened"),
+        Command::Plan(_) => unreachable!("`plan` is dispatched before the database is opened"),
     }
 }
 
@@ -116,7 +126,7 @@ fn halt(db: &Db, args: &cli::HaltArgs) -> Result<()> {
     halt_with(
         db,
         args,
-        || runpod_api_key().and_then(RunPod::new),
+        || runpod_api_key().and_then(|key| Ok(RunPod::new(key)?)),
         clock::now_secs(),
     )
 }
@@ -239,7 +249,7 @@ mod tests {
     use crate::logging::{
         LogKind, LogState, classify_log_kind, classify_log_state, safe_log_name, state_dir_from,
     };
-    use crate::manifest::{parse_manifest_models, select_models};
+    use crate::manifest::{parse_manifest, select_models};
     use crate::workflow::{
         build_exec_create_env, finish_status_output, parse_env_pair, reap_targets,
     };
@@ -386,7 +396,7 @@ mod tests {
                 _ => panic!("halt parses to Command::Halt"),
             }
         };
-        let make_rp = || RunPod::with_base("key".into(), mock.base.clone());
+        let make_rp = || Ok(RunPod::with_base("key".into(), mock.base.clone())?);
         let policy = SpendPolicy {
             budget_usd: 10.0,
             max_burn_usd_per_hour: 3.0,
@@ -439,7 +449,7 @@ mod tests {
             halt_with(
                 &db,
                 &args(&["--drain", "--reason", "hold creates"]),
-                || RunPod::with_base("key".into(), now_mock.base.clone()),
+                || Ok(RunPod::with_base("key".into(), now_mock.base.clone())?),
                 1_000_001,
             )
             .unwrap();
@@ -477,8 +487,10 @@ mod tests {
         .unwrap_err();
         assert!(
             matches!(
-                unreadable.downcast_ref::<SpendRefusal>(),
-                Some(SpendRefusal::BalanceUnreadable(_))
+                unreadable.downcast_ref::<crate::runpod::SpendError>(),
+                Some(crate::runpod::SpendError::Refusal(
+                    SpendRefusal::BalanceUnreadable(_)
+                ))
             ),
             "{unreadable:#}"
         );
@@ -498,8 +510,10 @@ mod tests {
         .unwrap_err();
         assert!(
             matches!(
-                below.downcast_ref::<SpendRefusal>(),
-                Some(SpendRefusal::BelowReserve { .. })
+                below.downcast_ref::<crate::runpod::SpendError>(),
+                Some(crate::runpod::SpendError::Refusal(
+                    SpendRefusal::BelowReserve { .. }
+                ))
             ),
             "{below:#}"
         );
@@ -741,7 +755,7 @@ frameworks.transformers = { support = true, precision = "bf16" }
 
     #[test]
     fn parse_manifest_picks_models_and_support() {
-        let ms = parse_manifest_models(MANIFEST).unwrap();
+        let ms = parse_manifest(MANIFEST).unwrap().models;
         assert_eq!(ms.len(), 3);
         let q = ms.iter().find(|m| m.id == "qwen2.5-0.5b").unwrap();
         assert!(q.poot_supported);
@@ -761,7 +775,7 @@ frameworks.transformers = { support = true, precision = "bf16" }
 
     #[test]
     fn select_models_default_is_supported_only() {
-        let ms = parse_manifest_models(MANIFEST).unwrap();
+        let ms = parse_manifest(MANIFEST).unwrap().models;
         let sel = select_models(&ms, None).unwrap();
         assert_eq!(
             sel.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
@@ -771,7 +785,7 @@ frameworks.transformers = { support = true, precision = "bf16" }
 
     #[test]
     fn select_models_rejects_unknown_and_unsupported() {
-        let ms = parse_manifest_models(MANIFEST).unwrap();
+        let ms = parse_manifest(MANIFEST).unwrap().models;
         assert!(select_models(&ms, Some("nope")).is_err());
         // deepseek-v2 has no supporting framework, so it is rejected.
         assert!(select_models(&ms, Some("deepseek-v2")).is_err());
@@ -782,7 +796,7 @@ frameworks.transformers = { support = true, precision = "bf16" }
     fn select_models_accepts_explicit_poot_unsupported_model_with_other_framework_support() {
         // phi-4: poot support = false but transformers = true. An explicit --models request succeeds;
         // only the default selection is poot-supported-only.
-        let ms = parse_manifest_models(MANIFEST).unwrap();
+        let ms = parse_manifest(MANIFEST).unwrap().models;
         let sel = select_models(&ms, Some("phi-4")).unwrap();
         assert_eq!(
             sel.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),

@@ -9,7 +9,7 @@
 //! g.aval(m.q).shape[3] <= 16 => ...` ahead of the fusing arm. The global layers
 //! (32-wide heads) fall back, the fused count drops to the local layers' and each row fails.
 
-use poot_graph_ir::op::OpKind;
+use poot_graph_ir::OpKind;
 use poot_graph_plan::{CompileOptions, Plan, Target, compile};
 use poot_models::model::{Model, StepShape, StepSpec};
 use poot_models::registry::Registry;

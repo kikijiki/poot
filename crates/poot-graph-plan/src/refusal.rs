@@ -9,8 +9,8 @@ use poot_kernelgen::BodyLimits;
 use poot_target::TargetId;
 
 use crate::PlanError;
-use poot_graph_ir::op::{FusedOp, OpKind};
 use poot_graph_ir::{Atom, Eqn, ValueId};
+use poot_graph_ir::{FusedOp, OpKind};
 use poot_tensor::DType;
 
 /// One equation the planner cannot lower for one target.
@@ -310,7 +310,7 @@ pub enum Capability {
     /// formats are 542b/542c; a schedule a test table omits is the same gap).
     PackedLowering {
         /// The packed format with no admitting row.
-        format: poot_quant::format::WeightFormat,
+        format: poot_quant::WeightFormat,
         /// The packed op with no admitting row.
         op: crate::packed_block_float::PackedKernelOpKind,
     },
@@ -320,7 +320,7 @@ pub enum Capability {
     /// (POOT-1317). A 64-bit backend (PTX, ROCm) has no such limit; the refusal is scoped to the one that does.
     PackedSourceAddressing {
         /// The packed format.
-        format: poot_quant::format::WeightFormat,
+        format: poot_quant::WeightFormat,
         /// The uploaded source's size in bits, guard word included.
         source_bits: u64,
         /// The most bits this backend's kernels address.

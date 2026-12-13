@@ -3,7 +3,7 @@
 use poot_executor::{Device, Engine, Executor};
 use poot_executor_parity::scan::{check_delta_rule_cases, check_long_scans, check_ssd_cases};
 use poot_graph_plan::Target;
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 

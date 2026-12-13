@@ -14,7 +14,7 @@ use std::sync::Arc;
 use poot_graph_ir::{
     Atom, Builder, Graph, OpKind, Slot, Storage, TensorType, ValueId, packed_source_constants,
 };
-use poot_quant::format::{GroupMap, ScaleEncoding, WeightFormat};
+use poot_quant::{GroupMap, ScaleEncoding, WeightFormat};
 use poot_quant::{
     OperandRole, PackedComponentRef, PackedPayload, PackedWeight, PlanarRole, SourceRole,
     StoredBytes,
@@ -476,7 +476,7 @@ fn evaluate(graph: &Graph, inputs: &HashMap<ValueId, Value>) -> Result<Vec<u32>,
 /// A GGUF block-format payload of `shape` with deterministic pseudo-random blocks whose f16 factors are all
 /// finite (Q8_0 `d`; Q4_K `d`, `dmin`: the top exponent bit cleared).
 fn gguf_case(label: &'static str, format: WeightFormat, shape: [usize; 2]) -> Case {
-    let poot_quant::format::OperandStorage::Blocks(layout) = format.descriptor().storage else {
+    let poot_quant::OperandStorage::Blocks(layout) = format.descriptor().storage else {
         unreachable!("GGUF formats are block formats")
     };
     let descriptor = PackedWeight::try_new(format, shape).unwrap();

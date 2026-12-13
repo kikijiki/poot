@@ -73,7 +73,7 @@ pub struct RocmDevice {
     ctx: RocmContext,
     arch: AmdArch,
     /// The open step's recording so far; `Some` between `begin` and `finish` (mirrors
-    /// `poot_wgpu_device::device::WgpuDevice`).
+    /// `poot_wgpu_device::WgpuDevice`).
     open: Option<OpenRecording>,
     /// The engine's copy kernel and its compiled workgroup shape (see the module doc), once
     /// the engine has loaded it ([`Device::copy_mechanism`]): `Device::copy` takes no kernel or launch shape, so this

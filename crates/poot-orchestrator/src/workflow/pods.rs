@@ -20,15 +20,18 @@ pub(crate) trait PodApi {
 pub(crate) trait PodCreate {
     /// Rent a pod. A [`CreateHold`](crate::runpod::CreateHold) error is a wait: an open create intent, this
     /// call's own or an earlier one of its GPU class, stands in the way.
-    fn create_pod(&self, spec: &CreateSpec<'_>) -> Result<Pod>;
+    fn create_pod(
+        &self,
+        spec: &CreateSpec<'_>,
+    ) -> std::result::Result<Pod, crate::runpod::SpendError>;
 }
 
 impl PodApi for RunPod {
     fn list_pods(&self) -> Result<Vec<Pod>> {
-        RunPod::list_pods(self)
+        Ok(RunPod::list_pods(self)?)
     }
     fn delete_pod(&self, id: &str) -> Result<()> {
-        RunPod::delete_pod(self, id)
+        Ok(RunPod::delete_pod(self, id)?)
     }
 }
 

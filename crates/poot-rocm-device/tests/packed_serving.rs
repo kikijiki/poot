@@ -26,11 +26,11 @@ use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{Builder, Graph, PackedSourceName, Slot, SlotKey, StateRole, TensorType};
 use poot_graph_plan::test_support::{gpu_backend, gpu_caps};
 use poot_graph_plan::{CompileOptions, IndexedRows, Target};
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::test_support::formats::{packed_block_formats, packed_formats};
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_quant::{PackedPayload, StoredBytes};
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_tensor::DType;
@@ -318,7 +318,7 @@ fn packed_e4m3_per_channel_decode_through_the_contract_is_bit_exact() {
     let target = device.target();
     let mut engine = Engine::new(device);
     let format = WeightFormat::E4m3PerChannel {
-        scale: poot_quant::format::ScaleEncoding::F32,
+        scale: poot_quant::ScaleEncoding::F32,
     };
     let owner = Arc::new(poot_quant::test_support::packed::prescribed_scale_payload(
         format,
@@ -1242,7 +1242,7 @@ fn packed_loaders_match_the_oracle_on_every_output_on_rocm() {
 /// ordinal, as card 628 first did; the Q4_K row goes red on wgpu while the other formats stay green.
 #[test]
 fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_rocm() {
-    use poot_graph_ir::op::{ContractionHead, ElementwiseBinOp};
+    use poot_graph_ir::{ContractionHead, ElementwiseBinOp};
     use poot_test_util::assert_close_scaled;
     let Some(device) = open_or_skip(DeviceBackend::Rocm, RocmDevice::new()) else {
         return;
@@ -1354,8 +1354,8 @@ fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_rocm() {
 /// chain row go red.
 #[test]
 fn a_packed_gemv_epilogue_agrees_with_the_standalone_head_chain_on_rocm() {
-    use poot_graph_ir::op::{ContractionHead, ElementwiseBinOp, ElementwiseUnOp};
-    use poot_graph_ir::types::Scalar;
+    use poot_graph_ir::Scalar;
+    use poot_graph_ir::{ContractionHead, ElementwiseBinOp, ElementwiseUnOp};
     use poot_test_util::assert_close_scaled;
     let Some(device) = open_or_skip(DeviceBackend::Rocm, RocmDevice::new()) else {
         return;

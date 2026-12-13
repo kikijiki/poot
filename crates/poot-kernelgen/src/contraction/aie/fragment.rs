@@ -90,7 +90,7 @@ impl FragmentBlocks {
     }
 
     /// Residual rows in the final partial row block (`rows % 4`, in `0..4`).
-    pub const fn tail_rows(&self) -> usize {
+    pub(crate) const fn tail_rows(&self) -> usize {
         self.rows % FRAGMENT.m as usize
     }
 
@@ -100,7 +100,7 @@ impl FragmentBlocks {
     }
 
     /// The elements of one `A` fragment and of one `B` fragment.
-    pub const fn fragment_elements() -> (usize, usize) {
+    pub(crate) const fn fragment_elements() -> (usize, usize) {
         let (m, n, k) = (
             FRAGMENT.m as usize,
             FRAGMENT.n as usize,
@@ -121,7 +121,7 @@ impl FragmentBlocks {
 
     /// The element of a transposed row-major `[run_n, run_k]` `B` run its fragment `(k_block, column_block)`
     /// starts at: row `column_block * 8`, column `k_block * 8`.
-    pub const fn b_fragment_transposed(&self, k_block: usize, column_block: usize) -> usize {
+    pub(crate) const fn b_fragment_transposed(&self, k_block: usize, column_block: usize) -> usize {
         column_block * (FRAGMENT.n as usize * self.run_k()) + k_block * FRAGMENT.k as usize
     }
 }

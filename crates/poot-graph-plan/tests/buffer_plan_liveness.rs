@@ -16,8 +16,8 @@
 
 use std::collections::HashMap;
 
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::{Builder, Graph, Slot, TensorType, ValueId};
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_plan::{CompileOptions, Plan, Program, ScratchId, Target, compile, value_ids};
 use poot_target::{AmdArch, Backend};
 use poot_test_util::device_caps::default_caps_for;

@@ -1,13 +1,13 @@
 use std::time::{Duration, Instant};
 
-use super::{Connection, Result, SCHEMA_VERSION};
+use super::{Connection, DbError, Result, SCHEMA_VERSION};
 
 const OPEN_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn is_sqlite_busy(error: &anyhow::Error) -> bool {
+fn is_sqlite_busy(error: &DbError) -> bool {
     matches!(
-        error.downcast_ref::<rusqlite::Error>(),
-        Some(rusqlite::Error::SqliteFailure(ffi, _))
+        error,
+        DbError::Sqlite(rusqlite::Error::SqliteFailure(ffi, _))
             if matches!(
                 ffi.code,
                 rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
@@ -419,7 +419,7 @@ impl Db {
         if synchronous_off {
             conn.execute_batch("PRAGMA synchronous=OFF")?;
         }
-        let refuse = |found: i64| -> anyhow::Error {
+        let refuse = |found: i64| -> DbError {
             let path = path.to_string();
             if found > SCHEMA_VERSION {
                 SchemaMismatch::Newer { path, found }.into()

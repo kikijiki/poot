@@ -1,9 +1,9 @@
 //! Drafting and committing graph edits, and the interface a rewrite conserves.
 
 use super::{
-    BoundaryId, Eqn, Export, Graph, GraphOutput, GraphValidationError, Identity, OutputKind, Slot,
-    SlotKey, SlotTypeError, Storage, TensorType, ValidationId, ValueBound, ValueId, ValueMeta,
-    ValueTable, Witness,
+    BoundaryId, ComputedConst, DType, Eqn, Export, Graph, GraphOutput, GraphValidationError,
+    Identity, OutputKind, Slot, SlotKey, SlotTypeError, Storage, TensorType, ValidationId,
+    ValueBound, ValueId, ValueMeta, ValueTable,
 };
 
 /// Why an edit was refused. The graph the edit was opened from is untouched; no refused draft
@@ -120,10 +120,24 @@ pub(super) struct Interface {
 /// use poot_graph_ir::{Builder, TensorType};
 ///
 /// let b = Builder::new();
-/// let out = b.constant("out", TensorType::f32([1]));
+/// let out = b.constant("out", TensorType::f32([1])).unwrap();
 /// let graph = b.finish(out).unwrap();
 /// let edit = graph.edit();
 /// let _ = edit.draft;
+/// ```
+///
+/// ```compile_fail,E0624
+/// use poot_graph_ir::GraphEdit;
+///
+/// let mut edit = GraphEdit::new();
+/// let _ = edit.values_mut();
+/// ```
+///
+/// ```compile_fail,E0624
+/// use poot_graph_ir::GraphEdit;
+///
+/// let mut edit = GraphEdit::new();
+/// let _ = edit.eqns_mut();
 /// ```
 #[derive(Clone, Debug)]
 pub struct GraphEdit {
@@ -162,36 +176,168 @@ impl GraphEdit {
     }
 
     /// The draft's value table, to push new values or retype existing ones.
-    pub fn values_mut(&mut self) -> &mut ValueTable<ValueMeta> {
+    pub(crate) fn values_mut(&mut self) -> &mut ValueTable<ValueMeta> {
         &mut self.draft.values
     }
 
     /// The draft's equation list, in SSA order.
-    pub fn eqns_mut(&mut self) -> &mut Vec<Eqn> {
+    pub(crate) fn eqns_mut(&mut self) -> &mut Vec<Eqn> {
         &mut self.draft.eqns
     }
 
     /// The draft's input binder list, in declaration order.
-    pub fn inputs_mut(&mut self) -> &mut Vec<ValueId> {
+    pub(crate) fn inputs_mut(&mut self) -> &mut Vec<ValueId> {
         &mut self.draft.inputs
     }
 
     /// The draft's constant binder list, the subset of the inputs that are weights or tables.
-    pub fn consts_mut(&mut self) -> &mut Vec<ValueId> {
+    pub(crate) fn consts_mut(&mut self) -> &mut Vec<ValueId> {
         &mut self.draft.consts
     }
 
     /// The draft's slot binder list, each input with its [`Slot`] kind.
-    pub fn slots_mut(&mut self) -> &mut Vec<(ValueId, Slot)> {
+    pub(crate) fn slots_mut(&mut self) -> &mut Vec<(ValueId, Slot)> {
         &mut self.draft.slots
     }
 
     /// Reserve room for `additional` output declarations (result, witnesses, exports, state pairs).
-    pub fn try_reserve_outputs(
+    pub(crate) fn try_reserve_outputs(
         &mut self,
         additional: usize,
     ) -> Result<(), std::collections::TryReserveError> {
         self.draft.outputs.try_reserve(additional)
+    }
+
+    /// Declare a new local or intermediate value in the draft and return its id.
+    pub fn push_value(&mut self, meta: ValueMeta) -> ValueId {
+        self.draft.values.push(meta)
+    }
+
+    /// Declare a new constant (or carried-state) input value, registering it in `values`, `inputs` and `consts`.
+    pub fn push_const_input(&mut self, meta: ValueMeta) -> ValueId {
+        let id = self.draft.values.push(meta);
+        self.draft.inputs.push(id);
+        self.draft.consts.push(id);
+        id
+    }
+
+    /// Register `ids` (already present in the value table) as constant inputs in `inputs` and `consts`.
+    pub fn register_const_inputs(&mut self, ids: &[ValueId]) {
+        self.draft.inputs.extend_from_slice(ids);
+        self.draft.consts.extend_from_slice(ids);
+    }
+
+    /// Promote `value` to a [`ComputedConst`] input, registering it in `inputs` and `consts`.
+    pub fn make_computed_const(&mut self, value: ValueId, constant: ComputedConst) {
+        self.draft.values[value].storage = Storage::Computed(constant);
+        self.draft.inputs.push(value);
+        self.draft.consts.push(value);
+    }
+
+    /// Replace a computed value `value` with a slot input of `(aval, key)`, registering it in `inputs` and `slots`.
+    ///
+    /// # Errors
+    ///
+    /// [`EditError::SlotType`] when `aval` is not a type `key` admits.
+    pub fn replace_value_with_slot(
+        &mut self,
+        value: ValueId,
+        aval: TensorType,
+        key: SlotKey,
+    ) -> Result<(), EditError> {
+        let slot = key.role();
+        self.draft.values[value] = ValueMeta::slot_input(aval, key)?;
+        self.draft.inputs.push(value);
+        self.draft.slots.push((value, slot));
+        Ok(())
+    }
+
+    /// Retain only the input binders for which `keep` holds across `inputs`, `consts` and `slots`.
+    pub fn retain_inputs(&mut self, mut keep: impl FnMut(ValueId) -> bool) {
+        let kept: std::collections::HashSet<ValueId> = self
+            .draft
+            .inputs
+            .iter()
+            .copied()
+            .filter(|&id| keep(id))
+            .collect();
+        self.draft.inputs.retain(|id| kept.contains(id));
+        self.draft.consts.retain(|id| kept.contains(id));
+        self.draft.slots.retain(|(id, _)| kept.contains(id));
+    }
+
+    /// Retype `value` to `aval`.
+    pub fn retype_value(&mut self, value: ValueId, aval: TensorType) {
+        self.draft.values[value].aval = aval;
+    }
+
+    /// Set the element dtype of `value` to `dtype`, preserving its shape.
+    pub fn set_value_dtype(&mut self, value: ValueId, dtype: DType) {
+        self.draft.values[value].aval.dtype = dtype;
+    }
+
+    /// Mark `value` for in-place packed decode (`ValueMeta::decode_in_place`).
+    pub fn decode_value_in_place(&mut self, value: ValueId) {
+        self.draft.values[value].decode_in_place();
+    }
+
+    /// Roll back tentative values appended past `len`.
+    pub fn truncate_values(&mut self, len: usize) {
+        self.draft.values.truncate(len);
+    }
+
+    /// Replace the draft's equation sequence in SSA order.
+    pub fn set_eqns(&mut self, eqns: Vec<Eqn>) {
+        self.draft.eqns = eqns;
+    }
+
+    /// Take the draft's current equation sequence, leaving it empty while a pass rebuilds it.
+    pub fn take_eqns(&mut self) -> Vec<Eqn> {
+        std::mem::take(&mut self.draft.eqns)
+    }
+
+    /// Append `eqn` to the draft's equation sequence.
+    pub fn push_eqn(&mut self, eqn: Eqn) {
+        self.draft.eqns.push(eqn);
+    }
+
+    /// Insert `eqn` at `index` in the draft's equation sequence.
+    pub fn insert_eqn(&mut self, index: usize, eqn: Eqn) {
+        self.draft.eqns.insert(index, eqn);
+    }
+
+    /// Borrow the equation at `index` mutably.
+    pub fn eqn_mut(&mut self, index: usize) -> &mut Eqn {
+        &mut self.draft.eqns[index]
+    }
+
+    /// Mutate every equation of the draft in SSA order.
+    pub fn for_each_eqn_mut(&mut self, mut f: impl FnMut(&mut Eqn)) {
+        for eqn in &mut self.draft.eqns {
+            f(eqn);
+        }
+    }
+
+    /// Replace both the value table and the equation sequence of the draft.
+    pub fn replace_values_and_eqns(&mut self, values: ValueTable<ValueMeta>, eqns: Vec<Eqn>) {
+        self.draft.values = values;
+        self.draft.eqns = eqns;
+    }
+
+    /// Populate all value, binder and equation tables of a freshly split or unrolled stage piece.
+    pub fn set_piece_tables(
+        &mut self,
+        values: ValueTable<ValueMeta>,
+        inputs: Vec<ValueId>,
+        consts: Vec<ValueId>,
+        slots: Vec<(ValueId, Slot)>,
+        eqns: Vec<Eqn>,
+    ) {
+        self.draft.values = values;
+        self.draft.inputs = inputs;
+        self.draft.consts = consts;
+        self.draft.slots = slots;
+        self.draft.eqns = eqns;
     }
 
     /// Declare the primary result, replacing the previous one.
@@ -282,21 +428,6 @@ impl GraphEdit {
         for output in &mut self.draft.outputs {
             output.value = remap(output.value);
         }
-    }
-
-    /// Drop the witnesses the predicate rejects, keeping the survivors in declaration order. A
-    /// rewrite that drops a witness is refused at [`GraphEdit::commit`]; a split accounts the
-    /// dropped ones through a [`WitnessLedger`].
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn retain_witnesses(&mut self, mut keep: impl FnMut(Witness<'_>) -> bool) {
-        self.draft.outputs.retain(|output| match &output.kind {
-            OutputKind::Witness { id, name } => keep(Witness {
-                id: *id,
-                name,
-                value: output.value,
-            }),
-            _ => true,
-        });
     }
 
     /// Remove the carried-state pairs the predicate rejects (`(input, output)`), keeping the
@@ -550,5 +681,67 @@ impl WitnessLedger {
             Some((id, name)) => Err(EditError::WitnessDropped { id, name }),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl GraphEdit {
+    /// Declare a new slot input value, registering it in `values`, `inputs` and `slots`.
+    pub fn push_slot_input(&mut self, slot: Slot, meta: ValueMeta) -> ValueId {
+        let id = self.draft.values.push(meta);
+        self.draft.inputs.push(id);
+        self.draft.slots.push((id, slot));
+        id
+    }
+
+    /// Remove and return the equation at `index`.
+    pub fn remove_eqn(&mut self, index: usize) -> Eqn {
+        self.draft.eqns.remove(index)
+    }
+
+    /// Truncate the draft's equation sequence to `len` equations.
+    pub fn truncate_eqns(&mut self, len: usize) {
+        self.draft.eqns.truncate(len);
+    }
+
+    /// Copy the value, binder and equation tables of `source` into this draft.
+    pub fn copy_tables_from(&mut self, source: &Graph) {
+        self.draft.values = source.values().clone();
+        self.draft.inputs = source.inputs().to_vec();
+        self.draft.consts = source.consts().to_vec();
+        self.draft.slots = source.slots().to_vec();
+        self.draft.eqns = source.eqns().to_vec();
+    }
+
+    /// Override the display spelling of `value` (`ValueMeta::spell_as`).
+    pub fn spell_value_as(&mut self, value: ValueId, name: impl Into<String>) {
+        self.draft.values[value].spell_as(name);
+    }
+
+    /// Mutate one value's metadata directly (for negative tests verifying `Graph::check` and `EditError`).
+    pub fn value_meta_mut(&mut self, value: ValueId) -> &mut ValueMeta {
+        &mut self.draft.values[value]
+    }
+
+    /// Mutate every value's metadata in place (for negative tests verifying `Graph::check` and `EditError`).
+    pub fn for_each_value_mut(&mut self, mut f: impl FnMut(ValueId, &mut ValueMeta)) {
+        for (index, meta) in self.draft.values.iter_mut().enumerate() {
+            let id = ValueId::from_index(index).expect("value table index fits in ValueId");
+            f(id, meta);
+        }
+    }
+
+    /// Drop the witnesses the predicate rejects, keeping the survivors in declaration order. A
+    /// rewrite that drops a witness is refused at [`GraphEdit::commit`]; a split accounts the
+    /// dropped ones through a [`WitnessLedger`].
+    pub fn retain_witnesses(&mut self, mut keep: impl FnMut(super::Witness<'_>) -> bool) {
+        self.draft.outputs.retain(|output| match &output.kind {
+            OutputKind::Witness { id, name } => keep(super::Witness {
+                id: *id,
+                name,
+                value: output.value,
+            }),
+            _ => true,
+        });
     }
 }

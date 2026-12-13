@@ -1,5 +1,5 @@
 //! The descriptor-driven packed decode emitter (cards 542a/542b, dquant.md D1-D3, D9):
-//! `poot-kernelgen` reads a `poot_quant::format::FormatDescriptor` at generation time and emits one
+//! `poot-kernelgen` reads a `poot_quant::FormatDescriptor` at generation time and emits one
 //! KIR decode per `(format, op)`. No kernel source here names a scheme; every per-format fact comes
 //! from the descriptor's own constants. 542a covers the block-32 formats and `Schedule::Gemv`; 542b
 //! adds the K-quant super-blocks' packed `SubScale`/`SubMin` sub-factors and `Schedule::RegisterTiled` for
@@ -18,13 +18,11 @@ mod source;
 #[cfg(test)]
 mod identity_tests;
 
-pub(crate) use indexed::packed_run_carried_registers;
-pub use indexed::packed_run_held_registers;
-pub(crate) use kernel::packed_contraction;
+pub(crate) use indexed::{packed_run_carried_registers, packed_run_held_registers};
 pub use kernel::{
-    PackedKernelOp, PackedKernelSpec, PackedRunSharing, packed_gemv_body_cost, packed_kernel,
-    packed_run_sharing, packed_value_bits,
+    PackedKernelOp, PackedKernelSpec, PackedRunSharing, packed_gemv_body_cost, packed_run_sharing,
 };
+pub(crate) use kernel::{packed_contraction, packed_kernel, packed_value_bits};
 
 #[cfg(test)]
 mod float_decode_tests {
@@ -36,7 +34,7 @@ mod float_decode_tests {
     use poot_kernel_ir::interp::{Buffer, run};
     use poot_kernel_ir::test_support::workgroups_covering;
     use poot_kernel_ir::{BasicBlock, Body, Operand, Rvalue, Terminator, Ty};
-    use poot_quant::format::FloatFormat;
+    use poot_quant::FloatFormat;
     use poot_quant::scalar::float_to_f32;
 
     use super::float_decode::emit_float_decode;
@@ -141,7 +139,7 @@ mod float_shift_tests {
     use poot_kernel_ir::{
         BasicBlock, Body, Local, Operand, Place, Rvalue, Statement, Terminator, Ty,
     };
-    use poot_quant::format::{
+    use poot_quant::{
         FieldEncoding, OperandRole, OperandStorage, PlanarRole, ScaleEncoding, ValueMap,
         WeightFormat,
     };
@@ -611,8 +609,8 @@ mod float_shift_tests {
 /// implementation so every op's test compares against the identical oracle input shape.
 #[cfg(test)]
 mod fixtures {
-    use poot_quant::format::{BlockLayout, OperandRole, OperandStorage, ValueMap, WeightFormat};
     use poot_quant::test_support::formats::GGUF_FORMATS;
+    use poot_quant::{BlockLayout, OperandRole, OperandStorage, ValueMap, WeightFormat};
 
     use crate::contraction::{RunLength, Schedule, TileSize};
     use crate::microtile::{LaneRows, MicroCols};
@@ -1065,10 +1063,10 @@ mod fixtures {
 mod planar_fixtures {
     use std::num::NonZeroUsize;
 
-    use poot_quant::format::{
+    use poot_quant::test_support::formats::SAFETENSORS_FORMATS;
+    use poot_quant::{
         FieldEncoding, FloatFormat, GroupMap, PlanarRole, ScaleEncoding, WeightFormat,
     };
-    use poot_quant::test_support::formats::SAFETENSORS_FORMATS;
     use poot_quant::{PackedWeight, SourceRole};
 
     use crate::contraction::{RegisterTiling, Schedule};
@@ -1361,7 +1359,7 @@ mod row_gather_tests {
     #[test]
     fn row_gather_addresses_a_block_past_u32_bits_at_its_true_word() {
         let spec = PackedKernelSpec {
-            format: poot_quant::format::WeightFormat::Iq4_Nl,
+            format: poot_quant::WeightFormat::Iq4_Nl,
             op: PackedKernelOp::RowGather,
         };
         let body = packed_kernel("row_gather_wide", spec).unwrap();
@@ -1705,7 +1703,7 @@ mod contraction_tests {
     use crate::contraction::{RegisterTiling, Schedule};
 
     fn run_case(
-        format: poot_quant::format::WeightFormat,
+        format: poot_quant::WeightFormat,
         schedule: Schedule,
         blocks: usize,
         m_per_block: usize,
@@ -1723,7 +1721,7 @@ mod contraction_tests {
     /// `packed_contraction`'s body for `schedule` run on the interpreter over [`contraction_fixture`]: the output
     /// and the plain f32 reference.
     fn interpret(
-        format: poot_quant::format::WeightFormat,
+        format: poot_quant::WeightFormat,
         schedule: Schedule,
         blocks: usize,
         m_per_block: usize,
@@ -1893,7 +1891,7 @@ mod contraction_tests {
             ] {
                 let error = packed_contraction(
                     "narrowed_gemv",
-                    poot_quant::format::WeightFormat::Q8_0,
+                    poot_quant::WeightFormat::Q8_0,
                     GEMV_SCHEDULES[1],
                     &[64, 8, 4, 0, 0],
                     None,
@@ -1973,7 +1971,7 @@ mod contraction_tests {
         };
         let refused = packed_contraction(
             "contraction_vec4_unroll6",
-            poot_quant::format::WeightFormat::Q8_0,
+            poot_quant::WeightFormat::Q8_0,
             schedule,
             &[],
             None,
@@ -2145,7 +2143,7 @@ mod contraction_tests {
     /// The weight reads of one run of 16 elements of `format` (`DecodePlan::emit_run`, the statements a Gemv trip
     /// emits for it): the lane counts of its vector loads of the packed words, its scalar loads of them, and the
     /// `min` clamps in the run.
-    fn weight_reads(format: poot_quant::format::WeightFormat) -> (Vec<u32>, usize, usize) {
+    fn weight_reads(format: poot_quant::WeightFormat) -> (Vec<u32>, usize, usize) {
         use poot_kernel_ir::{BinOp, Operand, Rvalue, Statement, Ty};
 
         use super::decode_plan::DecodePlan;
@@ -2192,7 +2190,7 @@ mod contraction_tests {
     /// unaligned reader loads); the vector load is a `u32x4` and a scalar, and the row is red.
     #[test]
     fn an_aligned_run_reads_exactly_its_span() {
-        let (vectors, scalars, clamps) = weight_reads(poot_quant::format::WeightFormat::Q4_K);
+        let (vectors, scalars, clamps) = weight_reads(poot_quant::WeightFormat::Q4_K);
         assert_eq!(
             (vectors.as_slice(), scalars, clamps),
             (&[4][..], 6, 0),
@@ -2208,7 +2206,7 @@ mod contraction_tests {
     /// load count and SC-a's bits are red.
     #[test]
     fn a_two_byte_aligned_run_reads_its_span_plus_one_word() {
-        let (vectors, scalars, clamps) = weight_reads(poot_quant::format::WeightFormat::Q6_K);
+        let (vectors, scalars, clamps) = weight_reads(poot_quant::WeightFormat::Q6_K);
         assert_eq!(
             (vectors.as_slice(), scalars, clamps),
             (&[][..], 12, 0),
@@ -2282,8 +2280,8 @@ mod contraction_tests {
         let bias: Vec<f32> = (0..out_per_block).map(|i| 0.3 - i as f32 * 0.07).collect();
         let residual: Vec<f32> = (0..out_per_block).map(|i| i as f32 * 0.11 - 0.5).collect();
         for format in [
-            poot_quant::format::WeightFormat::Q8_0,
-            poot_quant::format::WeightFormat::Q4_K,
+            poot_quant::WeightFormat::Q8_0,
+            poot_quant::WeightFormat::Q4_K,
         ] {
             let (k, bytes, activation, head) = contraction_fixture(format, 1, 1, out_per_block);
             // The head sums are O(10); scale them so tanh does not saturate every column.
@@ -2347,8 +2345,8 @@ mod contraction_tests {
             .map(|i| i as f32 * 0.011 - 0.5)
             .collect();
         for format in [
-            poot_quant::format::WeightFormat::Q8_0,
-            poot_quant::format::WeightFormat::Q4_K,
+            poot_quant::WeightFormat::Q8_0,
+            poot_quant::WeightFormat::Q4_K,
         ] {
             let (k, bytes, activation, head) =
                 contraction_fixture(format, blocks, m_per_block, out_per_block);
@@ -2613,7 +2611,7 @@ mod contraction_tests {
     /// 1 and 2) is within tier-2 tolerance of the reference on the local wgpu (SPIR-V/RADV) device.
     fn run_wgpu_case(
         ctx: &poot_wgpu_runtime::WgpuContext,
-        format: poot_quant::format::WeightFormat,
+        format: poot_quant::WeightFormat,
         schedule: Schedule,
         blocks: usize,
         m_per_block: usize,
@@ -2921,7 +2919,7 @@ mod planar_contraction_tests {
     }
 
     fn run_case(
-        format: poot_quant::format::WeightFormat,
+        format: poot_quant::WeightFormat,
         k: usize,
         out_rows: usize,
         m: usize,
@@ -3325,7 +3323,7 @@ mod rocm_tests {
 
     fn run_contraction_case(
         ctx: &RocmContext,
-        format: poot_quant::format::WeightFormat,
+        format: poot_quant::WeightFormat,
         schedule: Schedule,
         blocks: usize,
         m_per_block: usize,
@@ -3351,7 +3349,7 @@ mod rocm_tests {
     /// [`contraction_fixture`] on the device.
     fn contraction_on_rocm(
         ctx: &RocmContext,
-        format: poot_quant::format::WeightFormat,
+        format: poot_quant::WeightFormat,
         schedule: Schedule,
         precision: poot_graph_ir::OperandPrecision,
         (blocks, m_per_block, out_per_block): (usize, usize, usize),
@@ -3625,8 +3623,8 @@ mod rocm_tests {
             .map(|i| i as f32 * 0.011 - 0.5)
             .collect();
         for format in [
-            poot_quant::format::WeightFormat::Q8_0,
-            poot_quant::format::WeightFormat::Q4_K,
+            poot_quant::WeightFormat::Q8_0,
+            poot_quant::WeightFormat::Q4_K,
         ] {
             let (k, bytes, activation, head) =
                 contraction_fixture(format, blocks, m_per_block, out_per_block);
@@ -4026,7 +4024,7 @@ mod ptx_tests {
 
     fn run_contraction_case(
         ctx: &PtxContext,
-        format: poot_quant::format::WeightFormat,
+        format: poot_quant::WeightFormat,
         schedule: Schedule,
         blocks: usize,
         m_per_block: usize,
@@ -4288,7 +4286,7 @@ mod planar_ptx_tests {
 
     fn run_case(
         ctx: &PtxContext,
-        format: poot_quant::format::WeightFormat,
+        format: poot_quant::WeightFormat,
         k: usize,
         out_rows: usize,
         schedule: Schedule,
@@ -4396,7 +4394,7 @@ mod planar_ptx_tests {
 #[cfg(test)]
 mod row_gather_index_width_tests {
     use poot_codegen::{CodegenTarget, emit_llvm_ir};
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_target::AmdArch;
 
     use super::kernel::{PackedKernelOp, PackedKernelSpec, packed_kernel};

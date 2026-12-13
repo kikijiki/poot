@@ -7,7 +7,7 @@
 mod chat;
 mod chat_format;
 mod error;
-pub mod grammar;
+mod grammar;
 mod guided;
 mod tokenize;
 mod tool_call;

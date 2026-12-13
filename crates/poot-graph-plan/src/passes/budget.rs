@@ -10,9 +10,10 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 
 use poot_graph_ir::TraceLimits;
-use poot_graph_ir::graph::{Eqn, Graph, ValueId, ValueMeta};
+use poot_graph_ir::{Eqn, Graph, ValueId, ValueMeta};
 
-use crate::{CompileLimits, ExpansionError, GraphResource};
+use crate::CompileLimits;
+use crate::compile::{ExpansionError, GraphResource};
 use poot_graph_ir::ValueTable;
 
 /// The value and equation caps of one compile, as the passes spend them.
@@ -115,5 +116,16 @@ impl GraphBudget {
     ) -> Result<ValueId, ExpansionError> {
         self.check(stage, GraphResource::Values, values.len(), 1)?;
         Ok(values.push(meta))
+    }
+
+    /// Append `meta` to `edit` and return its id, or refuse without appending.
+    pub(crate) fn push_edit_value(
+        &self,
+        stage: &'static str,
+        edit: &mut poot_graph_ir::GraphEdit,
+        meta: ValueMeta,
+    ) -> Result<ValueId, ExpansionError> {
+        self.check(stage, GraphResource::Values, edit.values().len(), 1)?;
+        Ok(edit.push_value(meta))
     }
 }

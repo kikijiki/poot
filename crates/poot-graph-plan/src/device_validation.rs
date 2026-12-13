@@ -11,8 +11,8 @@
 //! classified.
 
 use crate::graph_validation::{ValidationPacketPlan, ValidationPacketSource};
-use poot_graph_ir::op::{ElementwiseBinOp, OpKind, RedOp};
 use poot_graph_ir::{Atom, Eqn, Graph, Scalar, ValidationPacketLayout, ValueId, ValueTable};
+use poot_graph_ir::{ElementwiseBinOp, OpKind, RedOp};
 use poot_kernel_ir::{Body, COLLECTIVE_LANES, WmmaDtype};
 use poot_kernelgen::{BodyUse, FragmentUse, KernelRequirements, UnmeasurableLds};
 use poot_target::{
@@ -23,7 +23,7 @@ use poot_tensor::DType;
 use crate::PlanError;
 
 /// The largest lane magnitude a witness head may reach. Every integer up to 2^24 is exact in f32.
-pub const DEVICE_WITNESS_MAGNITUDE_BOUND: u64 = 1 << 24;
+pub(crate) const DEVICE_WITNESS_MAGNITUDE_BOUND: u64 = 1 << 24;
 
 /// Why a validation value is not a canonical device witness.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]

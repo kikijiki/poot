@@ -4,13 +4,13 @@
 //!
 //! Every row drives the production `compile` for each backend and reads what `Program::planned()` holds.
 
-use poot_graph_ir::op::ContractionHead;
+use poot_graph_ir::ContractionHead;
 use poot_graph_ir::test_support::packed_graphs::packed_linear;
 use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, MatmulPrecision, OpKind, TensorType};
 use poot_graph_plan::{CompileLimits, CompileOptions, KernelChoice, Program, Target, compile};
 use poot_kernelgen::{ContractionSpec, KernelRequest, PackedContraction, PackedRows, Schedule};
 use poot_quant::PackedWeight;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_target::{AmdArch, Backend, DeviceCaps};
 
 fn backends() -> [Backend; 3] {

@@ -1,7 +1,7 @@
 //! The Qwen2.5-VL family: one registry entry keyed by the checkpoint's own `model_type` (`qwen2_5_vl`)
 //! that builds the whole container (ADR-0117 d6).
 //!
-//! The served model is the qwen2 body with sectioned RoPE (`crate::qwen2`); when the checkpoint
+//! The served model is the qwen2 body with sectioned RoPE (`crate::architectures::qwen2`); when the checkpoint
 //! carries a `vision_config` the container also holds the vision tower ([`tower`]: the 3-D patch
 //! embedding, windowed blocks and the patch merger) and the [`front`] end that preprocesses images and
 //! videos ([`processor`]), runs the tower and assembles the prompt with its sectioned positions

@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use poot_blocks::sampling::{Adjust, SampleSpec};
 use poot_executor::{EntryId, ExecutableId, NoSync, StepInputs};
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::SampleRule;
 use poot_graph_plan::handoff::{HandoffCapacity, HandoffIndex, HandoffRows, compile_handoff};
 use poot_graph_plan::multi_device::{
     DeviceId, ExchangeReason, ResidencyPlan, Route, plan_residency,

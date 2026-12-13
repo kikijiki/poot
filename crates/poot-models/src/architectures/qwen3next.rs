@@ -40,7 +40,7 @@ use crate::registry::{ConfigSource, FamilyEntry, ModelParts, RawConfig};
 use poot_text::{ChatFormat, HermesToolCodec};
 
 /// Qwen3-Next's [`FamilyKey`].
-pub const FAMILY: FamilyKey = FamilyKey::new("qwen3next");
+pub(crate) const FAMILY: FamilyKey = FamilyKey::new("qwen3next");
 
 pub(crate) const ENTRY: FamilyEntry = FamilyEntry {
     family: FAMILY,
@@ -94,7 +94,7 @@ const NEXTN_LAYERS: ConfigField = nextn_field!("qwen35moe");
 
 /// One layer's mixer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LayerKind {
+pub(crate) enum LayerKind {
     /// Gated DeltaNet linear attention.
     LinearAttention,
     /// Gated full attention.
@@ -103,7 +103,7 @@ pub enum LayerKind {
 
 /// Qwen3-Next's typed config: every value checked once, here, so tracing cannot fail on it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Qwen3NextParams {
+pub(crate) struct Qwen3NextParams {
     vocab: usize,
     width: usize,
     max_positions: usize,
@@ -121,7 +121,7 @@ pub struct Qwen3NextParams {
 impl Qwen3NextParams {
     /// Reads the typed config from an HF `config.json` or a GGUF index (`qwen35moe`); a field the family
     /// cannot serve is a typed [`ModelError::Config`] naming it.
-    pub fn from_raw(raw: &RawConfig<'_>) -> Result<Self, ModelError> {
+    pub(crate) fn from_raw(raw: &RawConfig<'_>) -> Result<Self, ModelError> {
         let fields = Fields::new(raw, FAMILY);
         let dims = DenseDims::read_with_inter(&fields, &SPEC, EXPERT_INTER)?;
         let layers = trunk_layers(&fields, NEXTN_LAYERS, dims.layers)?;
@@ -467,7 +467,7 @@ struct Layer {
 /// The built Qwen3-Next model: config, name-resolved weights and the hybrid GDN / full-attention
 /// layer stack with its routed experts. Owns its weights; holds no per-request state.
 #[derive(Debug)]
-pub struct Qwen3Next {
+pub(crate) struct Qwen3Next {
     params: Qwen3NextParams,
     weights: WeightMap,
     stack: StackWeights,

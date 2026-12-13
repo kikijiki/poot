@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use poot_blocks::sampling::{Adjust, HISTORY_CHANNELS, HistoryChannel};
-use poot_graph_ir::op::MASKED_LOGIT;
-use poot_graph_ir::op::{SampleRule, gumbel_noise, random_uniform_at};
+use poot_graph_ir::MASKED_LOGIT;
+use poot_graph_ir::{SampleRule, gumbel_noise, random_uniform_at};
 use poot_text::Constraint;
 
 /// The index of the largest logit (the first on a tie). A [`SamplerFault`] when `v` holds a NaN or `+inf`, or no
@@ -667,7 +667,7 @@ mod sampler_tests {
     use std::collections::HashMap;
 
     use poot_blocks::sampling::Adjust;
-    use poot_graph_ir::op::SampleRule;
+    use poot_graph_ir::SampleRule;
 
     use super::argmax;
     use super::test_only::id_choices;

@@ -139,7 +139,7 @@ enum Element {
 /// A compiled GBNF grammar: a flat list of rules plus the index of the `root` rule. Immutable and shareable;
 /// wrap in `Arc` and derive many `GrammarState`s from it.
 #[derive(Clone, Debug)]
-pub struct Grammar {
+pub(crate) struct Grammar {
     rules: Vec<Vec<Element>>,
     root: usize,
 }
@@ -153,7 +153,7 @@ type Stack = Vec<Pos>;
 impl Grammar {
     /// Parse GBNF source into a compiled grammar, or the [`GrammarError`] that refuses it: a syntax error, an
     /// undefined rule reference, a missing `root` rule or a grammar past a size bound.
-    pub fn parse(src: &str) -> Result<Grammar, GrammarError> {
+    pub(crate) fn parse(src: &str) -> Result<Grammar, GrammarError> {
         Parser::new(src).parse()
     }
 
@@ -238,7 +238,7 @@ impl Grammar {
     }
 
     /// Build a fresh incremental state at the start of this grammar.
-    pub fn start_state(self: &Arc<Self>) -> GrammarState {
+    pub(crate) fn start_state(self: &Arc<Self>) -> GrammarState {
         GrammarState {
             grammar: self.clone(),
             stacks: self.start_stacks(),
@@ -270,7 +270,7 @@ pub struct GrammarState {
 impl GrammarState {
     /// Try to consume one character. Returns false (leaving the state unchanged) if no reachable parse can
     /// accept it; otherwise advances the state and returns true.
-    pub fn accept_char(&mut self, ch: char) -> bool {
+    pub(crate) fn accept_char(&mut self, ch: char) -> bool {
         let c = ch as u32;
         let mut next: Vec<Stack> = Vec::new();
         for stack in &self.stacks {
@@ -298,7 +298,7 @@ impl GrammarState {
 
     /// True when the output so far is a complete sentence of the grammar (some parse stack is empty), so EOS
     /// may be emitted here.
-    pub fn is_complete(&self) -> bool {
+    pub(crate) fn is_complete(&self) -> bool {
         self.stacks.iter().any(|s| s.is_empty())
     }
 }
@@ -1196,14 +1196,6 @@ mod tests {
                 any_member,
                 "no member found for {src:?} - test alphabet too small"
             );
-        }
-    }
-
-    impl GrammarState {
-        /// True when no parse can continue and none is complete (dead state). Tests/diagnostics only; the
-        /// sampler relies on `accept_char` returning false per candidate.
-        pub fn is_dead(&self) -> bool {
-            self.stacks.is_empty()
         }
     }
 }

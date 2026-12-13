@@ -18,12 +18,12 @@
 //! An error's message must not repeat a cause it also gives as `source()`: a `#[source]` or `#[from]` field
 //! (or one named `source`) interpolated into its `#[error("..")]` text prints the cause twice in a chain.
 //!
-//! Library code uses typed errors; a binary may use `anyhow`. A file of a crate that builds `src/main.rs`, and
-//! a file under `src/bin/`, is binary code; every other checked file is library code, where `anyhow` in a path
-//! or a macro is a string error. Two kinds of exception are recorded rather than implied: [`VARIANT_EXEMPTIONS`]
-//! names each one-string variant still outside the rule, and [`ANYHOW_EXEMPT`] names a crate read as binary
-//! code with the count of hidden sites and the card that removes it. Every recorded entry is checked against a
-//! finding, so a stale entry fails.
+//! Library code uses typed errors; a binary may use `anyhow`. A file reachable only from `src/main.rs` or
+//! `src/bin/` (never from `src/lib.rs`) is binary code; every file reachable from `src/lib.rs` is library code,
+//! where `anyhow` in a path or a macro is a string error. Two kinds of exception are recorded rather than
+//! implied: [`VARIANT_EXEMPTIONS`] names each one-string variant still outside the rule, and [`ANYHOW_EXEMPT`]
+//! names each library file still allowed to use `anyhow` with its exact site count and reason. Every recorded
+//! entry is checked against a finding, so a stale or drifting entry fails.
 //!
 //! The check parses each crate's module tree from its roots and reads every type written in it, so a
 //! signature split over lines and a `Fn() -> Result<_, String>` bound are seen. A macro body is read as
@@ -155,23 +155,125 @@ const VARIANT_EXEMPTIONS: &[VariantExemption] = &[
     },
 ];
 
-/// A crate read as binary code for the `anyhow` rule. The exemption is recorded with the number of sites it
-/// hides and the card that removes it, because the rule being vacuous for a crate is a recorded gap.
+/// A library file allowed to use `anyhow`, recorded with its exact site count so the exemption cannot hide
+/// another file or silently grow.
 struct AnyhowExemption {
     crate_name: &'static str,
+    /// Path relative to `crates/<crate_name>/src/`.
+    file: &'static str,
     reason: &'static str,
     sites: usize,
-    removing_card: &'static str,
+    removing: &'static str,
 }
 
-const ANYHOW_EXEMPT: &[AnyhowExemption] = &[AnyhowExemption {
-    crate_name: "poot-orchestrator",
-    reason: "its library modules and its binary share one target tree; the library uses `anyhow` throughout \
-             and converting it is a separate card. The count moved from 206 to 209 with the ADR-0121 \
-             stage-3/4 merges, and to 211 with the scenario DSL's unknown-job-kind refusal",
-    sites: 211,
-    removing_card: "POOT-1743",
-}];
+const ANYHOW_EXEMPT: &[AnyhowExemption] = &[
+    AnyhowExemption {
+        crate_name: "poot-orchestrator",
+        file: "lib.rs",
+        reason: "CLI dispatch entry point (`run_from_args`, `run`, `halt`); lives in `lib.rs` only so \
+                 doctests on `PodOwnerPrefix`/`CreateSpec` and unit tests can reach crate internals while \
+                 `src/main.rs` is a one-line wrapper",
+        sites: 10,
+        removing: "permanent binary entry boundary (unless CLI dispatch moves under src/main.rs)",
+    },
+    AnyhowExemption {
+        crate_name: "poot-orchestrator",
+        file: "scheduler/client.rs",
+        reason: "CLI subcommand handlers (`scheduler`, `exec`, `hold`, `release`) formatting terminal \
+                 refusals and command status for the binary",
+        sites: 16,
+        removing: "permanent binary CLI handler (or split into binary target)",
+    },
+    AnyhowExemption {
+        crate_name: "poot-orchestrator",
+        file: "scheduler/engine.rs",
+        reason: "pool scheduler tick loop (`PodShellFactory`, leader-loss bail, ssh endpoint checks); \
+                 left for the scheduler typed-error follow-up alongside VARIANT_EXEMPTIONS",
+        sites: 10,
+        removing: "a scheduler typed-error follow-up",
+    },
+    AnyhowExemption {
+        crate_name: "poot-orchestrator",
+        file: "scheduler/engine/bench.rs",
+        reason: "bench job lease engine (`mirror` reply checks and job payload invariants); left for \
+                 the scheduler typed-error follow-up alongside VARIANT_EXEMPTIONS",
+        sites: 10,
+        removing: "a scheduler typed-error follow-up",
+    },
+    AnyhowExemption {
+        crate_name: "poot-orchestrator",
+        file: "scheduler/engine/exec.rs",
+        reason: "exec job lease engine propagating `PodShellFactory::shell_for` (`anyhow::Result`); \
+                 left for the scheduler typed-error follow-up alongside VARIANT_EXEMPTIONS",
+        sites: 1,
+        removing: "a scheduler typed-error follow-up",
+    },
+    AnyhowExemption {
+        crate_name: "poot-orchestrator",
+        file: "sim/harness.rs",
+        reason: "`dev sim` CLI handler and deterministic scenario assertion runner (`bail!` on \
+                 scenario expectation mismatches)",
+        sites: 33,
+        removing: "permanent dev-CLI scenario assertion harness",
+    },
+    AnyhowExemption {
+        crate_name: "poot-orchestrator",
+        file: "workflow/mod.rs",
+        reason: "shared subprocess helper (`sh`) and re-exports for CLI workflow subcommand handlers",
+        sites: 2,
+        removing: "permanent binary CLI workflow layer (or split into binary target)",
+    },
+    AnyhowExemption {
+        crate_name: "poot-orchestrator",
+        file: "workflow/build.rs",
+        reason: "`run` CLI workflow helper driving git checkout, `cargo build`, and `patchelf`",
+        sites: 6,
+        removing: "permanent binary CLI workflow layer (or split into binary target)",
+    },
+    AnyhowExemption {
+        crate_name: "poot-orchestrator",
+        file: "workflow/commands.rs",
+        reason: "CLI subcommand handlers (`image`, `logs`, `status`) and `RUNPOD_API_KEY` env lookup",
+        sites: 8,
+        removing: "permanent binary CLI workflow layer (or split into binary target)",
+    },
+    AnyhowExemption {
+        crate_name: "poot-orchestrator",
+        file: "workflow/pods.rs",
+        reason: "`PodApi` workflow trait and CLI `--env` / `repo_root` subprocess helpers",
+        sites: 6,
+        removing: "permanent binary CLI workflow layer (or split into binary target)",
+    },
+    AnyhowExemption {
+        crate_name: "poot-orchestrator",
+        file: "workflow/reconcile.rs",
+        reason: "CLI subcommand handlers (`reconcile`, `reap`, `halt --now`)",
+        sites: 5,
+        removing: "permanent binary CLI workflow layer (or split into binary target)",
+    },
+    AnyhowExemption {
+        crate_name: "poot-orchestrator",
+        file: "workflow/run.rs",
+        reason: "`run` CLI subcommand handler orchestrating preflight, build, submission, and log follow",
+        sites: 14,
+        removing: "permanent binary CLI workflow layer (or split into binary target)",
+    },
+    AnyhowExemption {
+        crate_name: "poot-orchestrator",
+        file: "workflow/state_reset.rs",
+        reason: "`state reset` CLI subcommand handler (`systemctl --user` service control and binary \
+                 install; its 7 `ResetRefusal` variants are tracked separately in VARIANT_EXEMPTIONS)",
+        sites: 5,
+        removing: "permanent binary CLI workflow layer (or split into binary target)",
+    },
+    AnyhowExemption {
+        crate_name: "poot-orchestrator",
+        file: "workflow/watchdog.rs",
+        reason: "`watchdog` CLI subcommand handler (`cmd_watchdog`)",
+        sites: 3,
+        removing: "permanent binary CLI workflow layer (or split into binary target)",
+    },
+];
 
 /// Field names that say the string is a message about the failure, not a datum of it.
 const MESSAGE_FIELDS: &[&str] = &[
@@ -296,12 +398,12 @@ impl Names {
     }
 
     /// Read the aliases and error implementations of every file, until an alias of an alias adds nothing.
-    fn of(files: &[(PathBuf, syn::File)]) -> Self {
+    fn of(files: &[ParsedFile]) -> Self {
         let mut names = Self::default();
         loop {
             let before = names.strings.len() + names.results.len() + names.newtypes.len();
-            for (_, file) in files {
-                Declarations { names: &mut names }.visit_file(file);
+            for parsed in files {
+                Declarations { names: &mut names }.visit_file(&parsed.file);
             }
             if names.strings.len() + names.results.len() + names.newtypes.len() == before {
                 return names;
@@ -823,60 +925,87 @@ fn scan<'n>(file: &syn::File, names: &'n Names, may_use_anyhow: bool) -> Scan<'n
     scan
 }
 
+/// One parsed source file and whether it belongs solely to a binary target (`src/main.rs` or `src/bin/**`).
+struct ParsedFile {
+    path: PathBuf,
+    file: syn::File,
+    is_binary: bool,
+}
+
 /// Parse `file` and every module file it declares outside `#[cfg(test)]`. `children` is the directory its
 /// `mod name;` lines resolve in.
-fn parse_tree(file: &Path, children: &Path, files: &mut Vec<(PathBuf, syn::File)>) {
+fn parse_tree(
+    file: &Path,
+    children: &Path,
+    is_binary: bool,
+    seen: &mut HashSet<PathBuf>,
+    files: &mut Vec<ParsedFile>,
+) {
+    let canonical = file.to_path_buf();
+    if !seen.insert(canonical.clone()) {
+        return;
+    }
     let source =
         fs::read_to_string(file).unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
     let parsed = parse(&source, file);
     let modules = scan(&parsed, &Names::default(), true).modules;
-    files.push((file.to_path_buf(), parsed));
+    files.push(ParsedFile {
+        path: canonical,
+        file: parsed,
+        is_binary,
+    });
     for module in modules {
         let flat = children.join(format!("{module}.rs"));
         let nested = children.join(&module).join("mod.rs");
         let path = if flat.is_file() { flat } else { nested };
-        parse_tree(&path, &children.join(&module), files);
+        parse_tree(&path, &children.join(&module), is_binary, seen, files);
     }
 }
 
-/// The library root and every binary root of a crate, parsed with their module trees.
-fn parse_crate(src: &Path, files: &mut Vec<(PathBuf, syn::File)>) {
+/// The library root and every binary root of a crate, parsed with their module trees. Files reached from
+/// `src/lib.rs` are marked library code (`is_binary = false`) first so a file also declared by `src/main.rs`
+/// stays checked as library code; files reached only from `src/main.rs` or `src/bin/` are binary code.
+fn parse_crate(src: &Path, files: &mut Vec<ParsedFile>) {
     let before = files.len();
-    for root in ["lib.rs", "main.rs"] {
-        let root = src.join(root);
-        if root.is_file() {
-            parse_tree(&root, src, files);
-        }
+    let mut seen = HashSet::new();
+    let lib = src.join("lib.rs");
+    if lib.is_file() {
+        parse_tree(&lib, src, false, &mut seen, files);
+    }
+    let main = src.join("main.rs");
+    if main.is_file() {
+        parse_tree(&main, src, true, &mut seen, files);
     }
     if let Ok(binaries) = fs::read_dir(src.join("bin")) {
-        for entry in binaries {
-            let path = entry.expect("a readable src/bin entry").path();
+        let mut entries: Vec<PathBuf> = binaries
+            .map(|entry| entry.expect("a readable src/bin entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
             if path.is_dir() {
-                parse_tree(&path.join("main.rs"), &path, files);
+                parse_tree(&path.join("main.rs"), &path, true, &mut seen, files);
             } else {
-                parse_tree(&path, &path.with_extension(""), files);
+                parse_tree(&path, &path.with_extension(""), true, &mut seen, files);
             }
         }
     }
     assert!(files.len() > before, "{} has no crate root", src.display());
 }
 
-/// Whether a file of `crate_name` may use `anyhow`: a crate on the recorded exemption list, a crate that
-/// builds `src/main.rs` (the rule is per crate: every file under its `src/` is exempt, correct today because
-/// such a crate has no `lib.rs`, and one that grows a `lib.rs` must be reclassified), or a file under
-/// `src/bin/`.
-fn may_use_anyhow(root: &Path, crate_name: &str, path: &Path) -> bool {
-    if ANYHOW_EXEMPT
-        .iter()
-        .any(|exempt| exempt.crate_name == crate_name)
-    {
+/// Whether `parsed` (a file under `src` of `crate_name`) may use `anyhow`: binary-only files (reached only
+/// from `src/main.rs` or `src/bin/`, never from `src/lib.rs`) may, and library files explicitly listed in
+/// [`ANYHOW_EXEMPT`] may.
+fn may_use_anyhow(src: &Path, crate_name: &str, parsed: &ParsedFile) -> bool {
+    if parsed.is_binary {
         return true;
     }
-    let src = root.join("crates").join(crate_name).join("src");
-    let relative = path
-        .strip_prefix(&src)
+    let relative = parsed
+        .path
+        .strip_prefix(src)
         .expect("a file under the crate's src");
-    src.join("main.rs").is_file() || relative.starts_with("bin")
+    ANYHOW_EXEMPT
+        .iter()
+        .any(|exempt| exempt.crate_name == crate_name && relative == Path::new(exempt.file))
 }
 
 /// Whether a file is a test-only fixture module: `test_support.rs` or anything under `test_support/`.
@@ -934,12 +1063,13 @@ fn the_checked_crates_have_no_string_errors() {
     let mut found = Vec::new();
     let mut exempted = HashSet::new();
     for (name, range) in crates {
-        for (path, file) in &files[range] {
-            if is_test_support(path) {
+        let src = root.join("crates").join(name).join("src");
+        for parsed in &files[range] {
+            if is_test_support(&parsed.path) {
                 continue;
             }
-            let binary = may_use_anyhow(&root, name, path);
-            for finding in scan(file, &names, binary).found {
+            let binary = may_use_anyhow(&src, name, parsed);
+            for finding in scan(&parsed.file, &names, binary).found {
                 if finding.rule == Rule::Variant
                     && let Some(key) = exemption_of(name, &finding.what)
                 {
@@ -948,7 +1078,7 @@ fn the_checked_crates_have_no_string_errors() {
                 }
                 found.push(format!(
                     "{}:{}: {}",
-                    path.display(),
+                    parsed.path.display(),
                     finding.line,
                     finding.what
                 ));
@@ -978,28 +1108,56 @@ fn the_checked_crates_have_no_string_errors() {
     );
 }
 
-/// The recorded `anyhow` exemption must state the count the rule would report, so it cannot silently hide a
-/// different number of sites. This scans the crate as library code, the way the rule would read it.
+/// Each recorded per-file `anyhow` exemption must name a real library file (not binary or test-support code)
+/// and state the exact count the rule reports in that file, so it cannot go stale or silently grow.
 #[test]
 fn the_anyhow_exemption_records_the_hidden_site_count() {
     let root = workspace_root();
+    let mut seen = HashSet::new();
     for exempt in ANYHOW_EXEMPT {
-        let mut files = Vec::new();
-        parse_crate(
-            &root.join("crates").join(exempt.crate_name).join("src"),
-            &mut files,
+        assert!(
+            seen.insert((exempt.crate_name, exempt.file)),
+            "duplicate ANYHOW_EXEMPT entry for {}::{}",
+            exempt.crate_name,
+            exempt.file
         );
+        assert!(
+            exempt.sites > 0,
+            "ANYHOW_EXEMPT entry for {}::{} records 0 sites; remove it",
+            exempt.crate_name,
+            exempt.file
+        );
+        let src = root.join("crates").join(exempt.crate_name).join("src");
+        let mut files = Vec::new();
+        parse_crate(&src, &mut files);
         let names = Names::of(&files);
-        let sites = files
+        let target = src.join(exempt.file);
+        let parsed = files
             .iter()
-            .filter(|(path, _)| !is_test_support(path))
-            .flat_map(|(_, file)| scan(file, &names, false).found)
+            .find(|parsed| parsed.path == target)
+            .unwrap_or_else(|| {
+                panic!(
+                    "ANYHOW_EXEMPT entry {}::{} does not match any parsed file ({})",
+                    exempt.crate_name,
+                    exempt.file,
+                    target.display()
+                )
+            });
+        assert!(
+            !parsed.is_binary && !is_test_support(&parsed.path),
+            "ANYHOW_EXEMPT entry {}::{} is already binary or test-support code; remove it",
+            exempt.crate_name,
+            exempt.file
+        );
+        let sites = scan(&parsed.file, &names, false)
+            .found
+            .into_iter()
             .filter(|finding| finding.what.contains("anyhow"))
             .count();
         assert_eq!(
             sites, exempt.sites,
-            "{} records {} hidden `anyhow` sites ({}) but the rule reports {sites}; removing: {}",
-            exempt.crate_name, exempt.sites, exempt.reason, exempt.removing_card
+            "{}::{} records {} `anyhow` sites ({}) but the rule reports {sites}; removing: {}",
+            exempt.crate_name, exempt.file, exempt.sites, exempt.reason, exempt.removing
         );
     }
 }
@@ -1011,12 +1169,13 @@ fn lines_found(source: &str) -> (Vec<usize>, Vec<String>) {
 
 /// The lines the scan reports in binary or library `source`.
 fn lines_found_with(source: &str, may_use_anyhow: bool) -> (Vec<usize>, Vec<String>) {
-    let files = [(
-        PathBuf::from("fixture.rs"),
-        parse(source, Path::new("fixture.rs")),
-    )];
+    let files = [ParsedFile {
+        path: PathBuf::from("fixture.rs"),
+        file: parse(source, Path::new("fixture.rs")),
+        is_binary: may_use_anyhow,
+    }];
     let names = Names::of(&files);
-    let scan = scan(&files[0].1, &names, may_use_anyhow);
+    let scan = scan(&files[0].file, &names, may_use_anyhow);
     let mut lines: Vec<usize> = scan.found.iter().map(|finding| finding.line).collect();
     lines.sort_unstable();
     lines.dedup();
@@ -1210,6 +1369,72 @@ fn the_scan_sees_anyhow_in_library_code_only() {
     "#;
     assert_eq!(lines_found(source).0, marked_lines(source));
     assert_eq!(lines_found_with(source, true).0, Vec::<usize>::new());
+}
+
+/// Having `src/main.rs` or `src/bin/` exempts only binary-only files (reached only from
+/// `src/main.rs` or `src/bin/`), never library modules reached from `src/lib.rs` (including a module
+/// declared by both `lib.rs` and `main.rs`). Mutation: restore the crate-wide exemption in
+/// `may_use_anyhow` (`src.join("main.rs").is_file() || relative.starts_with("bin")`) -> this test goes red.
+#[test]
+fn main_rs_does_not_exempt_library_modules_from_anyhow() {
+    let root = std::env::temp_dir().join(format!(
+        "poot-no-string-errors-anyhow-scope-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let src = root.join("crates/fixture-crate/src");
+    fs::create_dir_all(src.join("bin")).unwrap();
+    fs::write(
+        src.join("lib.rs"),
+        "mod lib_only;\nmod shared;\npub fn lib_api() -> anyhow::Result<()> { Ok(()) }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("lib_only.rs"),
+        "pub fn helper() -> anyhow::Result<()> { anyhow::bail!(\"bad\") }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("shared.rs"),
+        "pub fn both() -> anyhow::Result<()> { Ok(()) }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("main.rs"),
+        "mod bin_only;\nmod shared;\nfn main() -> anyhow::Result<()> { bin_only::cli() }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("bin_only.rs"),
+        "pub fn cli() -> anyhow::Result<()> { anyhow::bail!(\"cli\") }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("bin/extra.rs"),
+        "fn main() -> anyhow::Result<()> { anyhow::bail!(\"bin\") }\n",
+    )
+    .unwrap();
+
+    let mut files = Vec::new();
+    parse_crate(&src, &mut files);
+    let names = Names::of(&files);
+    let mut flagged: Vec<String> = Vec::new();
+    for parsed in &files {
+        let allowed = may_use_anyhow(&src, "fixture-crate", parsed);
+        let findings = scan(&parsed.file, &names, allowed).found;
+        if !findings.is_empty() {
+            let rel = parsed
+                .path
+                .strip_prefix(&src)
+                .unwrap()
+                .display()
+                .to_string();
+            flagged.push(rel);
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+    flagged.sort();
+    assert_eq!(flagged, ["lib.rs", "lib_only.rs", "shared.rs"]);
 }
 
 /// An error whose message repeats the cause it also gives as `source()` prints it twice in a chain.

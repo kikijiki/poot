@@ -5,12 +5,12 @@
 //! that builds a [`Plan`] and its choice together, so a plan's key, body and launch are always the ones
 //! its choice names. The executor never reads the choice.
 
-use crate::DispatchPlanError;
-use crate::ViewBinding;
 use crate::npu::NpuLowering;
 use crate::planner::Lowering;
 use crate::planner::kg::Layout;
+use crate::predicates::ViewBinding;
 use crate::refusal::Site;
+use crate::types::{DispatchPlan, DispatchPlanError};
 use crate::types::{Launch, ScratchDecl};
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -18,9 +18,7 @@ use std::hash::{Hash, Hasher};
 use poot_kernelgen::{KernelRequest, Workgroup, generate};
 use poot_target::{AieCaps, AieTargetId, Backend, DeviceCaps};
 
-use crate::{
-    AieAbiRefusal, Binding, Capability, Dispatch, DispatchPlan, ImportedKernel, Plan, PlanError,
-};
+use crate::{AieAbiRefusal, Binding, Capability, Dispatch, ImportedKernel, Plan, PlanError};
 use poot_graph_ir::ValueId;
 use poot_kernel_ir::{Body, IndexWidth};
 use poot_tensor::DType;
@@ -995,7 +993,7 @@ mod tests {
             RopeKernelSpec, RowKernel, RowOp, RowSpec, RowValue, ScalarStep, ScanKernel, ScanSpec,
             Schedule, StepId, TopKSpec, ViewOperand,
         };
-        use poot_quant::format::WeightFormat;
+        use poot_quant::WeightFormat;
 
         let fold = |numel| Fold {
             numel,

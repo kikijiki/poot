@@ -6,8 +6,6 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
-
 /// An SSH connection to a pod: public host, the mapped 22/tcp port, the private key path, and the
 /// run's known-hosts file.
 #[derive(Debug, Clone)]

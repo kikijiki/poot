@@ -10,7 +10,7 @@
 use poot_eval::test_support::StepFixture;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::Executor;
-use poot_graph_ir::op::FusedOp;
+use poot_graph_ir::FusedOp;
 use poot_graph_ir::{Builder, ElementwiseUnOp, IndexRange, OpKind, Slot, TensorType, Traced};
 use poot_graph_plan::Target;
 use poot_quant::StoredBytes;

@@ -337,7 +337,7 @@ impl Binding {
 
     /// [`Binding::eqn`] for a multi-output region (POOT-1456): every operand in order, then each of its
     /// `side_writes` side outputs, then the equation's output.
-    pub fn eqn_with_side_writes(arity: usize, side_writes: usize) -> Self {
+    pub(crate) fn eqn_with_side_writes(arity: usize, side_writes: usize) -> Self {
         Self {
             side_writes,
             ..Self::eqn(arity)

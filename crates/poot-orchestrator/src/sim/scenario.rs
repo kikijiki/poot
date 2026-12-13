@@ -4,13 +4,33 @@
 //! pod boot profiles, jobs, provider fault events, and expected outcomes. Every scenario runs the real pool
 //! scheduler against the simulated world.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::cli::CloudChoice;
 use crate::hardware::Hardware;
+
+/// Typed errors reading or validating a TOML simulation scenario.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ScenarioError {
+    #[error("read scenario file {path}")]
+    ReadFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("parse scenario TOML")]
+    ParseToml(#[from] toml::de::Error),
+    #[error("parse {path}")]
+    ParseFile {
+        path: PathBuf,
+        #[source]
+        source: Box<ScenarioError>,
+    },
+    #[error("job {job_id}: kind `{kind}` is not one of bench, exec or hold")]
+    UnknownJobKind { job_id: String, kind: String },
+}
 
 use super::world::{
     BenchKnobs, DEFAULT_DISK_USD_PER_GB_HR, SimGpuOffer, SimPodProfile, WorldFault,
@@ -303,6 +323,30 @@ pub(crate) struct ScenarioJob {
     /// (design 3, stage 4: several plans share one pool).
     #[serde(default)]
     pub(crate) plan: Option<String>,
+    /// Explicit ordered clouds (e.g. `["SECURE", "COMMUNITY"]`); when empty, derived from `cloud`.
+    #[serde(default)]
+    pub(crate) clouds: Vec<String>,
+    /// Optional host CUDA floor (`gpu.minCudaVersion`) for this job's class.
+    #[serde(default)]
+    pub(crate) min_cuda: Option<String>,
+    /// Optional benchmark scenario name for `kind = "bench"` (default: `"decode-curve"`).
+    #[serde(default)]
+    pub(crate) scenario_name: Option<String>,
+    /// Optional estimated runtime in seconds for scheduler LPT ordering (default: `job_budget_secs`).
+    #[serde(default)]
+    pub(crate) est_s: Option<i64>,
+    /// Optional per-class idle TTL override in seconds (defaults to `scenario.idle_ttl_secs`).
+    #[serde(default)]
+    pub(crate) idle_ttl_secs: Option<i64>,
+    /// Optional per-class maximum pod age override in seconds (defaults to `scenario.max_pod_age_min * 60`).
+    #[serde(default)]
+    pub(crate) max_age_secs: Option<i64>,
+    /// Optional per-class boot deadline override in seconds (defaults to `scenario.provision_timeout_s`).
+    #[serde(default)]
+    pub(crate) boot_deadline_secs: Option<i64>,
+    /// Optional datacenter pins for this job's class.
+    #[serde(default)]
+    pub(crate) data_centers: Vec<String>,
 }
 
 fn default_model() -> String {
@@ -675,24 +719,28 @@ fn default_max_tick_secs() -> u64 {
 }
 
 impl Scenario {
-    pub(crate) fn from_toml(text: &str) -> Result<Self> {
-        let scenario: Scenario = toml::from_str(text).context("parse scenario TOML")?;
+    pub(crate) fn from_toml(text: &str) -> Result<Self, ScenarioError> {
+        let scenario: Scenario = toml::from_str(text)?;
         for job in &scenario.jobs {
             if !matches!(job.kind.as_str(), "bench" | "exec" | "hold") {
-                anyhow::bail!(
-                    "job {}: kind `{}` is not one of bench, exec or hold",
-                    job.id,
-                    job.kind
-                );
+                return Err(ScenarioError::UnknownJobKind {
+                    job_id: job.id.clone(),
+                    kind: job.kind.clone(),
+                });
             }
         }
         Ok(scenario)
     }
 
-    pub(crate) fn from_file(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("read scenario file {}", path.display()))?;
-        Self::from_toml(&text).with_context(|| format!("parse {}", path.display()))
+    pub(crate) fn from_file(path: &Path) -> Result<Self, ScenarioError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ScenarioError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_toml(&text).map_err(|source| ScenarioError::ParseFile {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        })
     }
 
     pub(crate) fn crash_boundary(&self) -> Option<usize> {

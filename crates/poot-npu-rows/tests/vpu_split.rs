@@ -57,7 +57,7 @@ use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_target::StepWidths;
 use poot_tensor::float::f16_to_f32;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 /// The prompt's tokens: a piece of 128 and one of 64 on the NPU, and the last on the iGPU.
 const PROMPT: usize = 193;

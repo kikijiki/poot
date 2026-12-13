@@ -40,10 +40,8 @@ impl VulkanContext {
             }
             // The window is the buffer from its offset on: the kernel is told no more than it holds.
             let width = bound.buffer.element().byte_width() as u64;
-            let capacity = bound
-                .buffer
-                .native_elems()
-                .saturating_sub((bound.offset / width) as usize);
+            let capacity =
+                ((bound.buffer.byte_len() as u64).saturating_sub(bound.offset) / width) as usize;
             if bound.elems > capacity {
                 return Err(VulkanError::ArgExceedsBuffer {
                     arg,

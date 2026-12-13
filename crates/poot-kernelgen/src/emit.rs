@@ -122,7 +122,7 @@ pub(crate) fn select_u32(e: &mut Emit, cond: Local, if_true: Local, if_false: Lo
 /// word loads, a double shift and a mask, exact whether or not the field crosses a word boundary.
 /// `words` is a `&[u32]` slice (one zero guard word past the last real word, D9), `bit` a runtime
 /// bit offset from the start of `words` and `width` a compile-time constant (the field's own
-/// [`poot_quant::format::Piece::width`]).
+/// [`poot_quant::Piece::width`]).
 ///
 /// No branch and no shift by 32 (undefined for a 32-bit operand): the high word's shift amount is
 /// reduced mod 32 first, and its contribution is masked to zero, not skipped, whenever the field

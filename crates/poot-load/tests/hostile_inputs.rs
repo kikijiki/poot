@@ -17,10 +17,9 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use poot_load::error::{ContainerFault, DuplicateScope};
 use poot_load::gguf::{GgufIndex, GgufValue, read_gguf, write_gguf};
 use poot_load::safetensors::load_mapped_weight_store;
-use poot_load::{CheckpointLoadError, GgufSplitError};
+use poot_load::{CheckpointLoadError, ContainerFault, DuplicateScope, GgufSplitError};
 use poot_quant::StoredBytes;
 
 const GGML_F32: u32 = 0;

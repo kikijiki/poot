@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use poot_eval::Value;
 use poot_executor::{Device, Engine, Executor, NoSync, StepInputs};
-use poot_graph_ir::op::ContractionHead;
+use poot_graph_ir::ContractionHead;
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{
     Builder, ElementwiseBinOp, Graph, OpKind, PackedSourceName, Slot, StateRole, TensorType,
@@ -36,7 +36,7 @@ use poot_graph_ir::{
 use poot_graph_plan::test_support::{gpu_backend, gpu_caps};
 use poot_graph_plan::{CompileOptions, IndexedRows, Target, compile};
 use poot_ptx_device::PtxDevice;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::test_support::formats::{packed_block_formats, packed_formats};
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_quant::{PackedComponentRef, PackedPayload, StoredBytes};
@@ -979,7 +979,7 @@ fn packed_loaders_match_the_oracle_on_every_output_on_ptx() {
 /// ordinal, as card 628 first did; the Q4_K row goes red on wgpu while the other formats stay green.
 #[test]
 fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_ptx() {
-    use poot_graph_ir::op::ElementwiseBinOp;
+    use poot_graph_ir::ElementwiseBinOp;
     use poot_test_util::assert_close_scaled;
     let Some(mut ptx) = open_or_skip(DeviceBackend::Ptx, PtxDevice::new()) else {
         return;
@@ -1076,8 +1076,8 @@ fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_ptx() {
 /// oracle row go red. Runs on the PTX pod.
 #[test]
 fn a_packed_gemv_epilogue_agrees_with_the_oracle_on_ptx() {
-    use poot_graph_ir::op::ElementwiseUnOp;
-    use poot_graph_ir::types::Scalar;
+    use poot_graph_ir::ElementwiseUnOp;
+    use poot_graph_ir::Scalar;
     use poot_test_util::assert_close_scaled;
     let Some(mut ptx) = open_or_skip(DeviceBackend::Ptx, PtxDevice::new()) else {
         return;

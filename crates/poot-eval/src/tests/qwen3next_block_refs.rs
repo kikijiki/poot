@@ -2,8 +2,8 @@
 
 use crate::{EvalError, EvalOptions, Value};
 use poot_blocks::recurrence::delta_rule_step;
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::{StateRole, ValueId};
 use poot_tensor::HostTensor;
 use std::collections::HashMap;

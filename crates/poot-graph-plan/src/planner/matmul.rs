@@ -6,12 +6,12 @@ use super::{
     WeightLayout, fty_ty, kg, out_numel_saturating, value_ids,
 };
 use crate::Target;
-use crate::Views;
 use crate::kernel_mapping::{
     check_widening_step, float_region_leaf_storage, map_fused_op, narrowing_store_op,
 };
 use crate::npu::NpuLowering;
 use crate::planner::{GraphTables, OutputBuffer, PlanCtx, StorageDtypes};
+use crate::predicates::Views;
 use crate::predicates::{
     is_batched_tileable_matmul_in, is_decode_attn_gemv_in, is_tileable_matmul_in, lds_gemv_width,
     serial_matmul_fold,

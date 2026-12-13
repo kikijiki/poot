@@ -31,6 +31,13 @@ use crate::helpers::{copy, elem, ld, slice_f32};
 use crate::order_key::order_key;
 
 /// The most lanes a workgroup of this kernel has.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "ADR-0113: re-exported under test-support for the stable_rank integration test"
+    )
+)]
 pub const STABLE_RANK_MAX_LANES: usize = 256;
 
 const GENERATOR: &str = "stable_rank_body";

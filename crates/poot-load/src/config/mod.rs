@@ -4,12 +4,13 @@
 
 use super::CheckpointLoadError;
 use crate::error::QuantConfigFault;
-pub mod quant;
-pub use quant::{QuantConfig, QuantKind, QuantScheme};
+mod quant;
+pub(crate) use quant::{QuantConfig, QuantKind, QuantScheme};
+
 impl QuantConfig {
     /// The quantization scheme this block names: GPTQ 4-bit sym/no act-order, AWQ 4-bit GEMM (specs
     /// 019-020) or compressed-tensors float-quantized FP8. Errors on unsupported variants.
-    pub fn scheme(&self) -> Result<QuantScheme, CheckpointLoadError> {
+    pub(crate) fn scheme(&self) -> Result<QuantScheme, CheckpointLoadError> {
         let group_size = self.group_size.unwrap_or(128);
         match self.quant_method.as_str() {
             "gptq" => {

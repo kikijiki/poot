@@ -46,7 +46,24 @@ fn check(d: usize, rot: usize) {
     let x = fill(hq * d, 1);
     let cos = fill(rot, 2);
     let sin = fill(rot, 3);
-    let body = kg::rope("rope", &x_shape, &cos_shape, rot).expect("rope precondition");
+    let limits = kg::BodyLimits {
+        max_instructions: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+        max_locals: std::num::NonZeroUsize::new(1 << 12).unwrap(),
+    };
+    let body = kg::generate(
+        &kg::KernelRequest::Rope(kg::RopeKernelSpec {
+            dt: poot_kernel_ir::Ty::F32,
+            x_shape,
+            cos_shape,
+            rot,
+            numel: hq * d,
+            workgroup: kg::Workgroup::Narrow,
+        }),
+        &poot_target::DeviceCaps::ptx_default(),
+        &limits,
+    )
+    .expect("rope precondition")
+    .body;
     // params: 1=x, 2=cos, 3=sin, 4=out.
     let mut buffers = [
         Buffer::from_f32s(&x),

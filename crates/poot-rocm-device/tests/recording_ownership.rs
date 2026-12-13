@@ -2,7 +2,7 @@
 //! handles cannot free memory a replay still reads.
 
 use poot_executor::Device;
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_runtime_common::{BufferRole, DeviceBackend};
 use poot_target::BufferStorage;

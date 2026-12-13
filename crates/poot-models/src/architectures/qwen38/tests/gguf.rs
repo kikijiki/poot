@@ -26,8 +26,8 @@
 use crate::registry::Fixture;
 use std::collections::{BTreeMap, BTreeSet};
 
+use poot_load::build_store;
 use poot_load::gguf::{GgufIndex, GgufTensorInfo, GgufValue, gguf_plan, write_gguf};
-use poot_load::plan::build_store;
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_tensor::DType;
@@ -1256,7 +1256,7 @@ fn a_gguf_config_the_family_cannot_configure_is_refused_typed() {
 
 /// Encode `data` (`[rows, cols]` f32, `cols` a multiple of 32) as packed `Q8_0` blocks.
 fn pack_q8_0(shape: [usize; 2], data: &[f32]) -> poot_quant::PackedPayload {
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_quant::{PackedPayload, PackedWeight, SourceRole};
     use poot_tensor::float::f32_to_f16;
 
@@ -1410,7 +1410,7 @@ fn merged_shared_input_projections_and_f16_ple_conv_match_hf_without_f32_widenin
         assert!(
             matches!(
                 packed_model.weights().handle(id).unwrap().format,
-                HandleFormat::Packed(pw) if pw.format() == poot_quant::format::WeightFormat::Q8_0
+                HandleFormat::Packed(pw) if pw.format() == poot_quant::WeightFormat::Q8_0
             ),
             "{id} stays Packed(Q8_0)"
         );

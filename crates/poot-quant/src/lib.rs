@@ -1,7 +1,7 @@
 //! Dependency-neutral ownership, layout and decoding of weight storage formats.
 //!
-//! Every weight storage format has one descriptor ([`format::WeightFormat::descriptor`]) and one
-//! scalar decoder ([`decode`]) that interprets it; [`format`] holds the design. Packed-weight
+//! Every weight storage format has one descriptor ([`WeightFormat::descriptor`]) and one
+//! scalar decoder that interprets it; [`FormatDescriptor`] holds the design. Packed-weight
 //! payloads preserve checkpoint-order source bytes. The crate does not parse checkpoints, define
 //! graph values or derive backend transport layouts; it decodes values only when a caller asks.
 //!
@@ -12,12 +12,15 @@
 mod binding;
 mod blocks;
 mod content;
-pub mod decode;
+mod decode;
 pub mod families;
-pub mod format;
+mod format;
 mod grids;
 mod planar;
+#[cfg(any(test, feature = "test-support"))]
 pub mod scalar;
+#[cfg(not(any(test, feature = "test-support")))]
+mod scalar;
 mod stored;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -29,14 +32,19 @@ use std::fmt;
 
 use content::{BlockContentCheck, ContentCheck};
 use decode::DecodeError;
-use format::{Axis, GroupMap, OperandStorage, WeightFormat};
+
+pub use format::{
+    Axis, BitLayout, BlockLayout, Extent, Field, FieldEncoding, FloatFormat, FormatDescriptor,
+    GroupMap, HalfEmbedding, LaneOrder, Major, MinSign, OperandRole, OperandStorage, Piece,
+    PlanarOperand, PlanarRole, ScaleEncoding, Segment, ValueMap, WeightFormat,
+};
+pub use stored::{MapError, ReadError, SliceError, SourceChanged, StoredBytes, read_split};
 
 #[cfg(any(test, feature = "test-support"))]
-pub use binding::{PackedComponentRef, PackedStack, PackedStackComponentRef, packed_source_words};
-pub use format::{OperandRole, PlanarRole};
-pub use stored::{
-    FileIdentity, MapError, ReadError, SliceError, SourceChanged, StoredBytes, StoredReader,
-    read_split,
+pub use {
+    binding::{PackedComponentRef, PackedStack, PackedStackComponentRef, packed_source_words},
+    decode::scalar::ScalarError,
+    format::{Digit, NonFinite},
 };
 
 /// A logical shape axis rejected by descriptor construction.
@@ -53,9 +61,9 @@ pub enum LogicalAxis {
 /// descriptor's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SourceRole {
-    /// The one buffer of a block format ([`format::OperandStorage::Blocks`]).
+    /// The one buffer of a block format ([`OperandStorage::Blocks`]).
     Blocks,
-    /// One safetensors tensor of a planar format ([`format::OperandStorage::Planar`]).
+    /// One safetensors tensor of a planar format ([`OperandStorage::Planar`]).
     Planar(PlanarRole),
 }
 
@@ -270,7 +278,7 @@ impl std::error::Error for PackedWeightError {}
 
 /// One logical `[out, K]` packed weight: which format, which shape. Every source fact - which
 /// tensors it needs ([`Self::sources`]), their shapes and byte lengths ([`Self::source_shape`],
-/// [`Self::source_bytes`]) - is derived from `format`'s [`format::FormatDescriptor`], never
+/// [`Self::source_bytes`]) - is derived from `format`'s [`FormatDescriptor`], never
 /// restated here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PackedWeight {

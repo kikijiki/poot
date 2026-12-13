@@ -19,11 +19,11 @@ use poot_executor::{Device, Executor, NoSync, StepInputs};
 use poot_graph_ir::{Builder, Graph, Slot, TensorType};
 use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
 use poot_quant::PackedPayload;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::weights::{WeightEntry, WeightStore};
 use poot_runtime_common::DeviceBackend;
 use poot_tensor::{DType, HostView};
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 /// Compile `g` for `target`, single-stage, single-device.
 fn staged(g: &Graph, target: Target) -> StagedProgram {

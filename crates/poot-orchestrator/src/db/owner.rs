@@ -3,10 +3,32 @@
 
 use std::io::ErrorKind;
 
-use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension, params};
 
-use super::{Db, now_iso};
+use super::{Db, Result, now_iso};
+
+/// Typed errors reading local process ownership identity from `/proc`.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum OwnerError {
+    #[error("read local boot id")]
+    ReadBootId(#[source] std::io::Error),
+    #[error("read local pid namespace")]
+    ReadPidNs(#[source] std::io::Error),
+    #[error("read /proc/{pid}/stat")]
+    ReadProcStat {
+        pid: i64,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("invalid pid {pid}")]
+    InvalidPid { pid: i64 },
+    #[error("malformed /proc/{pid}/stat")]
+    MalformedProcStat { pid: i64 },
+    #[error("missing starttime in /proc/{pid}/stat")]
+    MissingStartTime { pid: i64 },
+    #[error("current process {pid} disappeared while reading start ticks")]
+    CurrentProcessDisappeared { pid: i64 },
+}
 
 /// Identity of a local process (used for singleton scheduler leadership and active lease holders). A PID can be
 /// reused, so the process start tick and boot id must also match before the owner counts as live. `/proc/<pid>`
@@ -42,16 +64,15 @@ pub(crate) struct ReapProtection {
 }
 
 impl ExecOwner {
-    pub(crate) fn current() -> Result<Self> {
+    pub(crate) fn current() -> std::result::Result<Self, OwnerError> {
         let pid = std::process::id() as i64;
         Ok(Self {
             hostname: local_hostname(),
             pid,
-            boot_id: local_boot_id().context("read local boot id")?,
-            start_ticks: process_start_ticks(pid)
-                .context("read current process start ticks")?
-                .context("current process disappeared while reading start ticks")?,
-            pid_ns: local_pid_ns().context("read local pid namespace")?,
+            boot_id: local_boot_id()?,
+            start_ticks: process_start_ticks(pid)?
+                .ok_or(OwnerError::CurrentProcessDisappeared { pid })?,
+            pid_ns: local_pid_ns()?,
         })
     }
 
@@ -77,8 +98,9 @@ impl ExecOwner {
     }
 }
 
-fn local_pid_ns() -> Result<String> {
-    Ok(std::fs::read_link("/proc/self/ns/pid")?
+fn local_pid_ns() -> std::result::Result<String, OwnerError> {
+    Ok(std::fs::read_link("/proc/self/ns/pid")
+        .map_err(OwnerError::ReadPidNs)?
         .to_string_lossy()
         .into_owned())
 }
@@ -92,32 +114,33 @@ fn local_hostname() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn local_boot_id() -> Result<String> {
-    Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+fn local_boot_id() -> std::result::Result<String, OwnerError> {
+    Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map_err(OwnerError::ReadBootId)?
         .trim()
         .to_string())
 }
 
-fn process_start_ticks(pid: i64) -> Result<Option<String>> {
+fn process_start_ticks(pid: i64) -> std::result::Result<Option<String>, OwnerError> {
     if pid <= 0 {
-        bail!("invalid pid {pid}");
+        return Err(OwnerError::InvalidPid { pid });
     }
     let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        Err(source) => return Err(OwnerError::ReadProcStat { pid, source }),
     };
     let (_, rest) = stat
         .rsplit_once(") ")
-        .ok_or_else(|| anyhow::anyhow!("malformed /proc/{pid}/stat"))?;
+        .ok_or(OwnerError::MalformedProcStat { pid })?;
     let Some(start) = rest.split_whitespace().nth(19) else {
-        bail!("missing starttime in /proc/{pid}/stat");
+        return Err(OwnerError::MissingStartTime { pid });
     };
     Ok(Some(start.to_string()))
 }
 
 pub(crate) fn process_start_liveness(
-    observed: Result<Option<String>>,
+    observed: std::result::Result<Option<String>, OwnerError>,
     expected_start_ticks: &str,
 ) -> OwnerLiveness {
     match observed {
@@ -282,7 +305,7 @@ mod tests {
             "a missing /proc/<pid>/stat is definitive"
         );
         assert_eq!(
-            process_start_liveness(Err(anyhow::anyhow!("malformed stat")), "10"),
+            process_start_liveness(Err(OwnerError::MalformedProcStat { pid: 10 }), "10"),
             OwnerLiveness::Unknown,
             "permission, I/O, and parse failures must not release pod protection"
         );

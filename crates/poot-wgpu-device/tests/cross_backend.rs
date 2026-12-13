@@ -10,16 +10,16 @@ use std::sync::Arc;
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{Device, Executor, NoSync, StepInputs};
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::{attention_masked, rmsnorm, silu};
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::{Graph, SlotKey, Storage, ValueId};
 use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_tensor::{DType, HostTensor, HostView};
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
     static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -908,13 +908,7 @@ fn sample_token_greedy_cross_backend() {
         .constant("logits", TensorType::f32(vec![rows, vocab]))
         .unwrap();
     let out = b
-        .sample_token(
-            poot_graph_ir::op::SampleRule::Greedy,
-            logits,
-            None,
-            None,
-            None,
-        )
+        .sample_token(poot_graph_ir::SampleRule::Greedy, logits, None, None, None)
         .unwrap();
     let li = logits.id();
     let g = b.finish(out).unwrap();
@@ -1105,7 +1099,7 @@ fn sample_token_gumbel_cross_backend() {
         .unwrap();
     let out = b
         .sample_token(
-            poot_graph_ir::op::SampleRule::Gumbel,
+            poot_graph_ir::SampleRule::Gumbel,
             logits,
             Some(noise),
             Some(params),
@@ -1201,7 +1195,7 @@ fn sample_token_gumbel_topk_cross_backend() {
     };
     let out = b
         .sample_token(
-            poot_graph_ir::op::SampleRule::GumbelTopK,
+            poot_graph_ir::SampleRule::GumbelTopK,
             logits,
             Some(noise),
             Some(params),
@@ -1310,7 +1304,7 @@ fn sample_token_topp_nucleus_matches_cpu_cross_backend() {
         };
         let out = b
             .sample_token(
-                poot_graph_ir::op::SampleRule::GumbelTopKTopP,
+                poot_graph_ir::SampleRule::GumbelTopKTopP,
                 logits,
                 Some(noise),
                 Some(params),
@@ -1427,7 +1421,7 @@ fn sample_token_gumbel_topk_topp_cross_backend() {
     };
     let out = b
         .sample_token(
-            poot_graph_ir::op::SampleRule::GumbelTopKTopP,
+            poot_graph_ir::SampleRule::GumbelTopKTopP,
             logits,
             Some(noise),
             Some(params),
@@ -1532,7 +1526,7 @@ fn sample_token_gumbel_topp_only_excludes_untruncated_winner_cross_backend() {
     };
     let out = b
         .sample_token(
-            poot_graph_ir::op::SampleRule::GumbelTopKTopP,
+            poot_graph_ir::SampleRule::GumbelTopKTopP,
             logits,
             Some(noise),
             Some(params),

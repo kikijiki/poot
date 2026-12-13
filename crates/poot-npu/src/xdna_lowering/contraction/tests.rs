@@ -4,7 +4,7 @@
 use poot_graph_ir::{Builder, MatmulPrecision, OperandPrecision, Slot, TensorType};
 use poot_graph_plan::{CompileLimits, CompileOptions, NpuTarget, Target, compile};
 use poot_kernelgen::{AieMultiply, ContractionTiling, FragmentOperand};
-use poot_target::aie::RegionLimits;
+use poot_target::RegionLimits;
 use poot_target::{AieCaps, AieTargetId, Queried};
 use poot_tensor::DType;
 

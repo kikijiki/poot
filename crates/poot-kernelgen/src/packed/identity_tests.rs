@@ -72,7 +72,7 @@
 //! changed, so every other format and schedule emits the kernel it did.
 
 use poot_graph_ir::{FragmentDtype, OperandPrecision};
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::test_support::formats::{GGUF_FORMATS, SAFETENSORS_FORMATS};
 use poot_target::{FragmentLayout, LaneMap, RoundingConversions};
 

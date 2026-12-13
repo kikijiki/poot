@@ -43,24 +43,21 @@ fn build_graph(
     let mut g = GraphEdit::new();
 
     let table_shape = vec![rows, row_width];
-    let table_id = g.values_mut().push(ValueMeta::new(
+    let table_id = g.push_const_input(ValueMeta::new(
         TensorType::new(table_shape.clone(), DType::E4M3FN),
         Storage::Const,
         Some("table".to_string()),
     ));
-    g.inputs_mut().push(table_id);
-    g.consts_mut().push(table_id);
 
     let index_shape = vec![index_len];
-    let index_id = g.values_mut().push(
+    let index_id = g.push_slot_input(
+        Slot::Token,
         ValueMeta::slot_input(
             TensorType::new(index_shape.clone(), DType::I32),
             SlotKey::new(Slot::Token, None),
         )
         .expect("a token slot admits an I32 tensor"),
     );
-    g.inputs_mut().push(index_id);
-    g.slots_mut().push((index_id, Slot::Token));
 
     let gather_op = OpKind::DenseRowGather {
         source: DType::E4M3FN,
@@ -71,10 +68,8 @@ fn build_graph(
             TensorType::new(index_shape, DType::I32),
         ])
         .expect("E4M3FN is an admitted DenseRowGather source (Card 405); operands are well-formed");
-    let gather_id = g
-        .values_mut()
-        .push(ValueMeta::new(gather_type.clone(), Storage::Device, None));
-    g.eqns_mut().push(Eqn {
+    let gather_id = g.push_value(ValueMeta::new(gather_type.clone(), Storage::Device, None));
+    g.push_eqn(Eqn {
         op: gather_op,
         inputs: vec![Atom::Value(table_id), Atom::Value(index_id)],
         out: gather_id,
@@ -88,10 +83,8 @@ fn build_graph(
             let mul_type = mul_op
                 .infer(&[gather_type, Scalar::F32(scale).ty()])
                 .expect("F32 gather output times an F32 scalar literal broadcasts");
-            let mul_id = g
-                .values_mut()
-                .push(ValueMeta::new(mul_type, Storage::Device, None));
-            g.eqns_mut().push(Eqn {
+            let mul_id = g.push_value(ValueMeta::new(mul_type, Storage::Device, None));
+            g.push_eqn(Eqn {
                 op: mul_op,
                 inputs: vec![Atom::Value(gather_id), Atom::Lit(Scalar::F32(scale))],
                 out: mul_id,

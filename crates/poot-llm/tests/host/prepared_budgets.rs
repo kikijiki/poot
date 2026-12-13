@@ -1046,7 +1046,7 @@ fn qwen2_rig(trace: poot_graph_ir::TraceLimits) -> Qwen2Rig {
     let entry = registry
         .entries()
         .iter()
-        .find(|entry| entry.family == poot_models::qwen2::model::FAMILY)
+        .find(|entry| entry.family == poot_models::model::FamilyKey::new("qwen2"))
         .copied()
         .expect("qwen2 is a shipped family");
     let fixture = poot_models::test_support::family_fixtures::base(entry.family);

@@ -26,10 +26,7 @@ fn memory_counters_charge_the_roles_a_decode_entry_allocates_as_wgpu_does() {
     let Some(device) = vulkan() else {
         return;
     };
-    let Some(wgpu) = open_or_skip(
-        DeviceBackend::Wgpu,
-        poot_wgpu_device::device::WgpuDevice::new(),
-    ) else {
+    let Some(wgpu) = open_or_skip(DeviceBackend::Wgpu, poot_wgpu_device::WgpuDevice::new()) else {
         return;
     };
     let fixture = parity_fixtures::qwen2_decode_fixture(8);
@@ -102,10 +99,7 @@ fn the_same_gpu_plans_the_same_attention_lanes_on_wgpu_and_raw_vulkan() {
     let Some(vulkan) = vulkan() else {
         return;
     };
-    let Some(wgpu) = open_or_skip(
-        DeviceBackend::Wgpu,
-        poot_wgpu_device::device::WgpuDevice::new(),
-    ) else {
+    let Some(wgpu) = open_or_skip(DeviceBackend::Wgpu, poot_wgpu_device::WgpuDevice::new()) else {
         return;
     };
     let (vulkan_target, wgpu_target) = (vulkan.target(), wgpu.target());

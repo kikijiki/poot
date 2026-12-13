@@ -10,11 +10,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use poot_graph_ir::op::{
+use poot_graph_ir::{Atom, EditError, Eqn, Graph, LocalId, OpKind, Scalar, ValueId};
+use poot_graph_ir::{
     ElementwiseBinOp, ElementwiseUnOp, FusedOp, FusedOperand, FusedRegion, FusedStep, RedOp,
     RowRegion, RowStep,
 };
-use poot_graph_ir::{Atom, EditError, Eqn, Graph, LocalId, OpKind, Scalar, ValueId};
 use poot_tensor::DType;
 
 /// A native op of the vendor compiler a composite equation is lowered to.
@@ -287,7 +287,7 @@ pub(crate) fn form_native_ops(graph: &Graph) -> Result<Graph, EditError> {
             None => eqn.clone(),
         })
         .collect();
-    *edit.eqns_mut() = eqns;
+    edit.set_eqns(eqns);
     edit.commit()
 }
 

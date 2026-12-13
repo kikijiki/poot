@@ -10,7 +10,7 @@ use poot_graph_ir::{
     packed_source_type,
 };
 use poot_quant::PackedWeight;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_target::{AmdArch, Backend};
 use poot_tensor::{DType, HostTensor};
 use poot_test_util::device_caps::default_caps_for;

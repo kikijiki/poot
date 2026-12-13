@@ -1,4 +1,4 @@
 # Website claims the committed data do not reproduce (harness/headline_claims.py, POOT-1630).
 # A claim listed here passes the check only while the data still give the number below; a listed claim that
 # reproduces again FAILS, so delete the entry in the commit that fixes the prose. The prose is the owner's to change:
-# nothing here edits website/src/data/status.json or performance.json.
+# nothing here edits website/docs/status.mdx or website/src/data/performance.json.

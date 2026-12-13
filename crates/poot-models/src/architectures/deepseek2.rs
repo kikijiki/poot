@@ -76,9 +76,9 @@ pub(crate) enum Scoring {
 /// whether it carries the sparse-attention indexer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Kind {
-    pub family: FamilyKey,
-    pub scoring: Scoring,
-    pub dsa: bool,
+    pub(crate) family: FamilyKey,
+    pub(crate) scoring: Scoring,
+    pub(crate) dsa: bool,
 }
 
 const V2: Kind = Kind {
@@ -91,11 +91,11 @@ const V2: Kind = Kind {
 /// scale on the selected weights.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Routing {
-    pub scoring: Scoring,
-    pub groups: usize,
-    pub group_top: usize,
-    pub scale: f32,
-    pub renormalize: bool,
+    pub(crate) scoring: Scoring,
+    pub(crate) groups: usize,
+    pub(crate) group_top: usize,
+    pub(crate) scale: f32,
+    pub(crate) renormalize: bool,
 }
 
 /// `moe` with the group limit and the routed scale `routing` names. A single group (V2-Lite's greedy
@@ -125,24 +125,24 @@ fn with_routing(
 /// fail on it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DeepseekConfig {
-    pub vocab: usize,
-    pub width: usize,
-    pub layers: usize,
-    pub max_positions: usize,
-    pub mla: MlaParams,
-    pub layer: LayerParams,
-    pub stack: StackParams,
-    pub dense_inter: usize,
+    pub(crate) vocab: usize,
+    pub(crate) width: usize,
+    pub(crate) layers: usize,
+    pub(crate) max_positions: usize,
+    pub(crate) mla: MlaParams,
+    pub(crate) layer: LayerParams,
+    pub(crate) stack: StackParams,
+    pub(crate) dense_inter: usize,
     /// Layers below this index use the dense feed-forward, the rest route.
-    pub first_routed: usize,
-    pub moe: MoeParams,
-    pub routing: Routing,
-    pub dsa: Option<DsaParams>,
-    pub head_required: bool,
-    pub eos: BTreeSet<u32>,
-    pub bos: Option<u32>,
-    pub kv: KvForm,
-    pub shared: bool,
+    pub(crate) first_routed: usize,
+    pub(crate) moe: MoeParams,
+    pub(crate) routing: Routing,
+    pub(crate) dsa: Option<DsaParams>,
+    pub(crate) head_required: bool,
+    pub(crate) eos: BTreeSet<u32>,
+    pub(crate) bos: Option<u32>,
+    pub(crate) kv: KvForm,
+    pub(crate) shared: bool,
 }
 
 const fn field(hf: &'static str, gguf: &'static str) -> ConfigField {

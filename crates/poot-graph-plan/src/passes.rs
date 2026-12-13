@@ -15,12 +15,12 @@
 use std::collections::{HashMap, HashSet};
 
 use poot_graph_ir::analysis::{NumericalRewriteDecline, NumericalRewriteReason};
-use poot_graph_ir::graph::{Atom, EditError, Eqn, Graph, Storage, ValueId, ValueMeta};
-use poot_graph_ir::op::{
+use poot_graph_ir::{Atom, EditError, Eqn, Graph, Storage, ValueId, ValueMeta};
+use poot_graph_ir::{
     ContractionHead, ElementwiseBinOp, ElementwiseUnOp, FusedOp, FusedOperand, FusedRegion,
     FusedStep, OpKind, RedOp, RowRegion, RowStep,
 };
-use poot_graph_ir::types::{Scalar, TensorType};
+use poot_graph_ir::{Scalar, TensorType};
 use poot_tensor::DType;
 
 mod attention_match;
@@ -52,85 +52,67 @@ mod widen;
 /// only rewrites equations produces its graph.
 pub(crate) fn with_eqns(g: &Graph, eqns: Vec<Eqn>) -> Result<Graph, EditError> {
     let mut edit = g.edit();
-    *edit.eqns_mut() = eqns;
+    edit.set_eqns(eqns);
     edit.commit()
 }
 
-pub(crate) use budget::GraphBudget;
-pub(crate) use legalize::refuse_oversized_constants;
-pub(crate) use legalize::{KvExtent, kv_extents, kv_storage, pad_kv_extents};
-pub use legalize::{LegalizeError, legalize};
-pub(crate) use lora::apply_lora;
-pub use lora::{LORA_IDX, LoraPassError, LoraPlan};
-
-#[cfg(any(test, feature = "test-support"))]
-pub use attention_match::canonicalize;
 pub(crate) use attention_match::canonicalize_with_declines;
-pub use attention_match::{AttentionDecline, FusionDecline, FusionDeclineReason, RopeDecline};
-#[cfg(any(test, feature = "test-support"))]
-pub use attention_match::{flash_attention, rope_fusion};
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) use attention_match::{flash_attention, rope_fusion};
-#[cfg(any(test, feature = "test-support"))]
-pub use cse_dce::cse;
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) use cse_dce::cse;
-#[cfg(any(test, feature = "test-support"))]
-pub use cse_dce::dce;
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) use cse_dce::dce;
-#[cfg(any(test, feature = "test-support"))]
-pub use dtype::collapse_reshape_chains;
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) use dtype::collapse_reshape_chains;
-#[cfg(any(test, feature = "test-support"))]
-pub use dtype::elide_noop_transposes;
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) use dtype::elide_noop_transposes;
+pub(crate) use budget::GraphBudget;
 pub(crate) use fuse::fuse_contraction_epilogues;
-#[cfg(any(test, feature = "test-support"))]
-pub use fuse::{RowOutputs, fuse};
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) use fuse::{RowOutputs, fuse};
 pub(crate) use group_expert_rows::group_expert_rows;
 pub(crate) use guard_witness::first_unobserved_clamp;
-pub use hosted_gather::{HOSTED_ROWS, HostedGather, HostedRows, IndexSource};
+pub use hosted_gather::{HOSTED_ROWS, HostedGather, IndexSource};
 pub(crate) use hosted_gather::{HostedSite, host_gather_tables};
-#[cfg(any(test, feature = "test-support"))]
-pub use iota::fold_iota;
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) use iota::fold_iota;
+pub(crate) use legalize::{
+    KvExtent, kv_extents, kv_storage, pad_kv_extents, refuse_oversized_constants,
+};
+pub use lora::{LORA_IDX, LoraPlan};
+pub(crate) use lora::{LoraPassError, apply_lora};
 pub(crate) use narrow_storage::store_narrowed_activations;
 pub(crate) use operand_precision::{FragmentUnits, select_operand_precision};
-#[cfg(any(test, feature = "test-support"))]
-pub use operand_precision::{declare_operand_precision, with_operand_precision};
-pub use packed::PackedDequantErrorContext;
-pub use packed::PackedDequantProductionError;
-pub use packed::recognize_packed_contractions;
-pub use packed::recognize_packed_row_gathers;
-pub(crate) use packed::reject_packed_dequant_escapes;
-pub use packed_bind::{
-    ExpertStackRefusal, PackedBindError, PackedConst, PackedLayout, WeightFormats,
-    WeightFormatsError, bind_packed_weights,
-};
-pub(crate) use pool::pool_experts;
-pub use pool::{
-    EXPERT_POOL, EXPERT_POOL_MAP, PoolError, PoolSite, PoolSpec, PooledWeight, routed_step_demand,
-};
+pub(crate) use packed::{PackedDequantProductionError, reject_packed_dequant_escapes};
+pub use packed_bind::{PackedBindError, WeightFormats, bind_packed_weights};
+pub use pool::{EXPERT_POOL, EXPERT_POOL_MAP, PoolSite, PooledWeight, routed_step_demand};
+pub(crate) use pool::{PoolError, pool_experts};
 pub(crate) use range_check::check_f16_ranges;
-#[cfg(any(test, feature = "test-support"))]
-pub use routed_experts::{RoutedExpertSite, routed_expert_sites};
 pub(crate) use selection::form_selection;
 pub(crate) use sharding::expand_ranks;
-pub use sharding::{ShardError, ShardRule, ShardedGraph, shard};
-#[cfg(any(test, feature = "test-support"))]
-pub use slice_concat::slice_of_concat;
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) use slice_concat::slice_of_concat;
-pub use stage_split::BoundaryDescriptor;
-pub use stage_split::StageSplitError;
-pub(crate) use stage_split::{CutSite, StageAssignment, StageSplit, split_stages};
+pub use sharding::{ShardRule, shard};
+pub(crate) use stage_split::{
+    BoundaryDescriptor, CutSite, StageAssignment, StageSplit, StageSplitError, split_stages,
+};
 pub(crate) use widen::{fuse_index_casts, fuse_widening_casts};
+
+#[cfg(any(test, feature = "test-support"))]
+pub use {
+    attention_match::{
+        AttentionDecline, FusionDecline, FusionDeclineReason, RopeDecline, canonicalize,
+        flash_attention, rope_fusion,
+    },
+    cse_dce::{cse, dce},
+    dtype::{collapse_reshape_chains, elide_noop_transposes},
+    fuse::{RowOutputs, fuse},
+    iota::fold_iota,
+    legalize::{LegalizeError, legalize},
+    operand_precision::{declare_operand_precision, with_operand_precision},
+    packed::{recognize_packed_contractions, recognize_packed_row_gathers},
+    packed_bind::{PackedConst, PackedLayout},
+    routed_experts::{RoutedExpertSite, routed_expert_sites},
+    sharding::{ShardError, ShardedGraph},
+    slice_concat::slice_of_concat,
+};
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) use {
+    attention_match::{FusionDecline, flash_attention, rope_fusion},
+    cse_dce::{cse, dce},
+    dtype::{collapse_reshape_chains, elide_noop_transposes},
+    fuse::{RowOutputs, fuse},
+    iota::fold_iota,
+    legalize::{LegalizeError, legalize},
+    packed::{recognize_packed_contractions, recognize_packed_row_gathers},
+    sharding::ShardError,
+    slice_concat::slice_of_concat,
+};
 
 #[cfg(test)]
 mod packed_dequant_eval_soundness;

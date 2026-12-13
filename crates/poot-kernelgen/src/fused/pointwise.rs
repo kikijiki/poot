@@ -8,29 +8,6 @@ use super::{
     local, row_major_strides, slice_dtype, view_eff_strides,
 };
 
-/// Synthesize one elementwise kernel for a fused region: a 1-D grid covers the output; each thread reads
-/// every leaf (with its broadcast strides), evaluates the straight-line recipe in registers and writes one
-/// output element. One dispatch, no intermediate buffers. Generalizes `binary_broadcast` to N leaves and a
-/// DAG of scalar steps. `leaf_shapes[j]` is leaf `j`'s shape (for its broadcast-effective strides into `out_shape`).
-/// A `Narrow` step rounds in integer arithmetic, the form every target keeps.
-pub fn fused(
-    name: &str,
-    out_shape: &[usize],
-    leaf_shapes: &[&[usize]],
-    k: &FusedKernel,
-) -> Result<Body, KernelGenError> {
-    let layouts: Vec<Layout> = leaf_shapes.iter().map(|s| Layout::contiguous(s)).collect();
-    fused_views(
-        name,
-        out_shape,
-        leaf_shapes,
-        &layouts,
-        k,
-        None,
-        RoundingConversions::NONE,
-    )
-}
-
 /// The element types of a float region: each step's result type and the output's.
 pub(super) struct FloatRegionTys {
     steps: Vec<Ty>,
@@ -163,7 +140,7 @@ pub(super) fn check_float_region_tys(
 /// is `Layout::contiguous` and `x_groups` is `None`. `Some(xg)` folds the 1-D element index onto a 2-D grid like
 /// [`fused_i32_views_grid`], past the target's X grid cap: it must match the launch's `x_groups`
 /// (`fold_groups`), and the caller must bake `workgroup_size[0] = ELEMENTWISE_2D_WORKGROUP_SIZE`.
-pub fn fused_views(
+pub(crate) fn fused_views(
     name: &str,
     out_shape: &[usize],
     leaf_shapes: &[&[usize]],
@@ -363,7 +340,7 @@ pub fn fused_views(
 /// `ThreadIndexCall(X)` body; `Some(xg)` must match
 /// the launch's `x_groups` (`kg::fold_groups`), and the caller must bake `workgroup_size[0] =
 /// ELEMENTWISE_2D_WORKGROUP_SIZE`).
-pub fn fused_i32_views_grid(
+pub(crate) fn fused_i32_views_grid(
     name: &str,
     out_shape: &[usize],
     leaf_shapes: &[&[usize]],
@@ -376,7 +353,7 @@ pub fn fused_i32_views_grid(
 
 /// [`fused_i32_views_grid`] with a last-axis packed store. `pack` locals are written as consecutive
 /// lanes of `out_shape`'s last axis. The launch covers the prefix numel, not the packed numel.
-pub fn fused_i32_views_grid_pack(
+pub(crate) fn fused_i32_views_grid_pack(
     name: &str,
     out_shape: &[usize],
     leaf_shapes: &[&[usize]],

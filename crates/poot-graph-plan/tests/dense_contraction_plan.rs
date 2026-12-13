@@ -363,11 +363,12 @@ fn a_packed_f16_weight_with_a_native_reader_is_a_typed_refusal() {
     // The contraction the fold would make of the projection, written into the graph directly: the fold itself
     // never makes this one, because `w` has a second reader. (The transpose stays, now unread.)
     let g = poot_graph_ir::test_support::graph_fixtures::derive(&traced, |draft| {
-        let matmul = draft
-            .eqns_mut()
-            .iter_mut()
-            .find(|eqn| matches!(eqn.op, OpKind::MatMul { .. }))
+        let matmul_idx = draft
+            .eqns()
+            .iter()
+            .position(|eqn| matches!(eqn.op, OpKind::MatMul { .. }))
             .expect("the traced graph multiplies");
+        let matmul = draft.eqn_mut(matmul_idx);
         matmul.op = OpKind::DenseContraction {
             weight: DType::F16,
             precision: poot_graph_ir::OperandPrecision::Exact,
@@ -435,7 +436,7 @@ fn a_biased_residual_dense_head_is_one_epilogue_contraction_at_every_m() {
                     matches!(
                         op,
                         OpKind::ContractionEpilogue {
-                            head: poot_graph_ir::op::ContractionHead::Dense { weight: stored, .. },
+                            head: poot_graph_ir::ContractionHead::Dense { weight: stored, .. },
                             ..
                         } if *stored == weight
                     )
@@ -493,7 +494,7 @@ fn a_biased_residual_tiled_matmul_head_is_one_epilogue_contraction() {
                 matches!(
                     op,
                     OpKind::ContractionEpilogue {
-                        head: poot_graph_ir::op::ContractionHead::MatMul { .. },
+                        head: poot_graph_ir::ContractionHead::MatMul { .. },
                         ..
                     }
                 )
@@ -920,12 +921,12 @@ fn a_grouped_contraction_over_a_weight_without_grouped_rows_is_a_typed_refusal()
             .position(|eqn| matches!(eqn.op, OpKind::MatMul { .. }))
             .expect("the projection has one matmul");
         let g = poot_graph_ir::test_support::graph_fixtures::derive(&traced, |draft| {
-            draft.eqns_mut()[matmul].op = OpKind::GroupedDenseContraction {
+            draft.eqn_mut(matmul).op = OpKind::GroupedDenseContraction {
                 weight,
                 groups: GROUPS,
                 precision: poot_graph_ir::OperandPrecision::Exact,
             };
-            draft.eqns_mut()[matmul].inputs = vec![Atom::Value(x.id()), Atom::Value(w.id())];
+            draft.eqn_mut(matmul).inputs = vec![Atom::Value(x.id()), Atom::Value(w.id())];
         })
         .expect("a grouped contraction over an arithmetic float weight is well typed");
         let options = exact_options();

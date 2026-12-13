@@ -5,9 +5,9 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, FusedOp, OpKind};
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::{Atom, Builder, Eqn, Graph, Slot, ValueId};
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, FusedOp, OpKind};
 use poot_tensor::{DType, HostTensor};
 
 /// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.

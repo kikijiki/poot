@@ -820,7 +820,7 @@ fn check_columns(
             id,
             key: key.clone(),
         };
-        let poot_quant::format::OperandStorage::Blocks(layout) =
+        let poot_quant::OperandStorage::Blocks(layout) =
             payload.weight().format().descriptor().storage
         else {
             return Err(planar());
@@ -866,8 +866,8 @@ fn column_cut(
     let shape = entry.shape();
     let layout = match entry {
         WeightEntry::Packed(payload) => match payload.weight().format().descriptor().storage {
-            poot_quant::format::OperandStorage::Blocks(layout) => Some(layout),
-            poot_quant::format::OperandStorage::Planar(_) => None,
+            poot_quant::OperandStorage::Blocks(layout) => Some(layout),
+            poot_quant::OperandStorage::Planar(_) => None,
         },
         WeightEntry::Dense(_) => None,
     };
@@ -1182,7 +1182,7 @@ fn not_an_index_table(id: WeightId, key: &WeightKey, entry: &WeightEntry) -> Wei
 mod tests {
     use super::*;
     use crate::role::*;
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_quant::{PackedWeight, SourceRole};
     use poot_tensor::DType;
 

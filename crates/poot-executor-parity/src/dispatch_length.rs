@@ -18,9 +18,9 @@ use poot_executor::{
     Arg, Device, DeviceDispatch, DeviceTime, DispatchError, Engine, ExecError, Executor, NoSync,
     StepInputs, WeightUpload,
 };
-use poot_graph_ir::op::{ElementwiseBinOp, RedOp};
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{Builder, TensorType};
+use poot_graph_ir::{ElementwiseBinOp, RedOp};
 use poot_graph_plan::{CompileOptions, Target};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};

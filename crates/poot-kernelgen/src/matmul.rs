@@ -25,7 +25,7 @@ use poot_target::RoundingConversions;
 /// card 095), a much lower bar than the `65535*256` wg-bump ceiling on output elements. Example:
 /// Qwen2.5-0.5B batched prefill at ISL=2048 computes `q[1,14,2048,64] @ kt[1,14,64,2048] -> [1,14,2048,2048]`
 /// (58,720,256 elements), `GridCap([229376,1,1])`. `x_groups: None` is the plain (non-folded) grid.
-pub fn matmul_batched_dt_grid(
+pub(crate) fn matmul_batched_dt_grid(
     name: &str,
     dt: Ty,
     out_shape: &[usize],
@@ -53,7 +53,7 @@ pub fn matmul_batched_dt_grid(
 /// store: `C = epilogue(A@B)`. The epilogue's leaves are extra input buffers (a bias, a residual) between `b`
 /// and the output; its dtype is `dt`, and the head result rounds through `dt` before the first step reads it
 /// (see [`Epilogue`]).
-pub fn matmul_batched_epilogue_dt_grid(
+pub(crate) fn matmul_batched_epilogue_dt_grid(
     name: &str,
     dt: Ty,
     shapes: &MatmulShapes,

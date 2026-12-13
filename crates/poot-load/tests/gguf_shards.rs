@@ -218,7 +218,7 @@ fn sh9_a_metadata_only_first_shard_ends_at_its_header() {
     assert!(matches!(
         parse(&with_tensor[..header_end - 1]),
         Err(CheckpointLoadError::Gguf(
-            poot_load::error::GgufFault::DataStartPastEnd
+            poot_load::GgufFault::DataStartPastEnd
         ))
     ));
 }

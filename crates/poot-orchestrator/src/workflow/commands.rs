@@ -132,7 +132,7 @@ pub(crate) fn runpod_api_key() -> Result<String> {
 /// failed list).
 pub(crate) fn reconcile_for_status(db: &Db) {
     let outcome = runpod_api_key()
-        .and_then(RunPod::new)
+        .and_then(|key| Ok(RunPod::new(key)?))
         .and_then(|rp| record_gone_pods(db, &rp));
     if let Err(e) = outcome {
         log(format!("status shows the DB unreconciled: {e:#}"));

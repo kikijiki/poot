@@ -22,7 +22,7 @@ use poot_graph_plan::{
 use poot_kernelgen::{RegisterTiling, StagedWeight, TiledRows, TiledShape, WeightLayout};
 use poot_ptx_device::PtxDevice;
 use poot_ptx_runtime::ProbeError;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_runtime_common::DeviceBackend;
 use poot_target::calibration::Calibrated;
 use poot_target::{Backend, DeviceCaps, KernelCompiler, MatrixUnits, Queried, RegisterFile};

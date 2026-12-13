@@ -1,12 +1,13 @@
 use super::{Identity, RenameError};
 use crate::builder::Builder;
+use crate::graph::LayerOrderError;
 use crate::op::{ElementwiseBinOp, OpKind};
 use crate::types::{Scalar, TensorType};
 use crate::{
     Atom, EditError, GraphEdit, GraphValidationError, OwnedSlot, Slot, StateRole, Storage,
     ValidationId, ValidationPacketError, ValidationPacketLayout, ValueId, ValueMeta,
 };
-use crate::{BuilderError, ComputedConst, LayerIndex, LayerOrderError};
+use crate::{BuilderError, ComputedConst, LayerIndex};
 use poot_tensor::DType;
 use std::num::NonZeroU32;
 

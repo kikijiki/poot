@@ -21,7 +21,7 @@ use crate::helpers::row_major_strides;
 
 /// If `MovementOp::Copy { source, from }` over `out_shape` is a pure broadcast (or identity copy) with zero
 /// offset, return the right-aligned input shape of length `out_shape.len()` (with `1` on broadcast axes).
-pub fn pure_broadcast_shape(
+pub(crate) fn pure_broadcast_shape(
     source: &[usize],
     out_shape: &[usize],
     from: &Layout,
@@ -598,7 +598,10 @@ impl AieRunTiling {
     }
 
     /// The per-run tile [`KernelRequest`] that generates one run's core body for uniform single-body tilings.
-    pub fn tile_request(&self, whole: &KernelRequest) -> Result<KernelRequest, KernelGenError> {
+    pub(crate) fn tile_request(
+        &self,
+        whole: &KernelRequest,
+    ) -> Result<KernelRequest, KernelGenError> {
         const GENERATOR: &str = "aie_run_tiling";
         let mismatch = || unsupported(GENERATOR, "AIE run tiling does not match the request");
         match self {

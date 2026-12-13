@@ -21,7 +21,7 @@ use poot_eval::test_support::StepFixture;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::Device;
 use poot_executor_parity::Fixture;
-use poot_graph_ir::op::OpKind;
+use poot_graph_ir::OpKind;
 use poot_graph_ir::{Builder, Eqn, RedOp, Slot, TensorType};
 use poot_graph_plan::{CompileLimits, CompileOptions, KernelChoice, Target, compile};
 use poot_kernelgen::{ErrorBound, NumericalContract};

@@ -3,7 +3,7 @@
 //! models through `Model::trace`, so they sit above poot-graph-plan (POOT-1130); its own unit tests plan
 //! hand-built graphs.
 
-use poot_graph_ir::op::OpKind;
+use poot_graph_ir::OpKind;
 use poot_graph_ir::test_support::graph_fixtures::derive;
 use poot_graph_ir::{Atom, Graph, Storage, ValueId};
 use poot_graph_plan::{
@@ -347,11 +347,11 @@ fn a_decode_steps_kv_appends_launch_independently_of_the_cache_capacity() {
 /// name to vary: their spelling is their identity.
 fn rename_values(g: &Graph, rename: impl Fn(usize, &str) -> String) -> Graph {
     derive(g, |draft| {
-        for (index, value) in draft.values_mut().iter_mut().enumerate() {
+        draft.for_each_value_mut(|id, value| {
             if let Some(name) = value.name().map(std::borrow::Cow::into_owned) {
-                let _typed_identity_keeps_its_spelling = value.rename(rename(index, &name));
+                let _typed_identity_keeps_its_spelling = value.rename(rename(id.index(), &name));
             }
-        }
+        });
     })
     .unwrap()
 }

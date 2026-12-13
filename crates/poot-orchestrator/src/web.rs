@@ -27,16 +27,36 @@
 //! The build endpoint runs an external process, so serve binds 127.0.0.1 by default. Do not bind a
 //! public address with it enabled.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use anyhow::{Result, anyhow};
 use tiny_http::{Header, Method, Response, Server};
 
-use crate::clock::{now_secs, secs_from_iso};
-use crate::db::{Db, Pod};
+use crate::clock::{iso_from_secs, now_secs, secs_from_iso};
+use crate::db::{Db, DbError, JobKind, Pod, PoolJob};
 use crate::logging::{list_logs, log, log_kind_and_state, read_log_tail, spawn_image_build};
+use crate::runpod::{BillingMode, SpendLimits};
 
 mod derive;
+
+/// Typed errors for the read-only web dashboard server and JSON endpoints.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WebError {
+    #[error("bind {addr}")]
+    Bind {
+        addr: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+type Result<T> = std::result::Result<T, WebError>;
 
 const INDEX_HTML: &str = include_str!("dashboard.html");
 
@@ -55,11 +75,18 @@ fn query_param(q: &str, key: &str) -> Option<String> {
 pub(crate) fn serve(db: Db, addr: &str) -> Result<()> {
     // Single-threaded request loop, so the non-Send Connection in `db` is fine. Only the image build
     // (POST /api/build) runs detached.
-    let server = Server::http(addr).map_err(|e| anyhow!("bind {addr}: {e}"))?;
+    let server = Server::http(addr).map_err(|source| WebError::Bind {
+        addr: addr.to_string(),
+        source,
+    })?;
     log(format!("dashboard on http://{addr}  (Ctrl-C to stop)"));
 
     // The results root of the checkout `serve` runs from; the run process writes the sets and their mirrors there.
     let results_dir = crate::workflow::results_dir().ok();
+    let manifest_path = crate::workflow::repo_root()
+        .ok()
+        .map(|root| root.join("benchmarks/manifest.toml"))
+        .filter(|path| path.is_file());
     let verifier = derive::spawn_verifier();
     let mut log_cache = derive::LogCache::default();
     for mut req in server.incoming_requests() {
@@ -74,7 +101,13 @@ pub(crate) fn serve(db: Db, addr: &str) -> Result<()> {
             // Runs and pods are distinct entities; return both lists.
             (false, "/api/state") => {
                 let view = verifier.lock().ok().and_then(|v| v.clone());
-                match state_json(&db, results_dir.as_deref(), view.as_ref(), now_secs()) {
+                match state_json_with_manifest(
+                    &db,
+                    results_dir.as_deref(),
+                    manifest_path.as_deref(),
+                    view.as_ref(),
+                    now_secs(),
+                ) {
                     Ok(json) => (200, "application/json", json),
                     Err(e) => (
                         500,
@@ -340,11 +373,11 @@ fn pods_with_checks<'a>(
         .collect()
 }
 
-/// `/api/state`: recent runs and pods, each with what the dashboard derives (see the module doc); a run that has
-/// not ended carries the harness's latest progress line.
-fn state_json(
+/// `/api/state`: recent runs and pods plus ADR-0121 section 8.4 Queue, Pool, Spend, and Plan views.
+fn state_json_with_manifest(
     db: &crate::db::Db,
     results: Option<&Path>,
+    manifest_path: Option<&Path>,
     runpod: Option<&derive::RunpodView>,
     now: i64,
 ) -> Result<String> {
@@ -405,7 +438,359 @@ fn state_json(
             Ok(v)
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(serde_json::json!({ "runs": runs, "pods": pods }).to_string())
+    let all_jobs = db.all_jobs()?;
+    let queue = queue_json(db, &all_jobs, now)?;
+    let pool = pool_json(db, runpod, now)?;
+    let spend = spend_json(db, &all_jobs, runpod, now)?;
+    let plan = plan_json(db, &views, &all_jobs, manifest_path, now)?;
+    Ok(serde_json::json!({
+        "runs": runs,
+        "pods": pods,
+        "queue": queue,
+        "pool": pool,
+        "spend": spend,
+        "plan": plan,
+    })
+    .to_string())
+}
+
+fn job_scenario(job: &PoolJob) -> Option<String> {
+    match job.kind {
+        JobKind::Bench => job.bench_payload().ok().map(|p| p.scenario),
+        JobKind::Exec => job.exec_payload().ok().map(|p| p.cmd),
+        JobKind::Hold => None,
+    }
+}
+
+/// Queue tab payload (design 8.4): all jobs active-first then newest, with attempts and typed causes.
+fn queue_json(db: &Db, all_jobs: &[PoolJob], now: i64) -> Result<Vec<serde_json::Value>> {
+    let mut ordered: Vec<&PoolJob> = all_jobs.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.state
+            .is_terminal()
+            .cmp(&b.state.is_terminal())
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    ordered.truncate(200);
+    let mut out = Vec::with_capacity(ordered.len());
+    for job in ordered {
+        let attempts: Vec<serde_json::Value> = db
+            .job_attempts(&job.id)?
+            .into_iter()
+            .map(|a| {
+                serde_json::json!({
+                    "attempt_n": a.attempt_n,
+                    "pod_id": a.pod_id,
+                    "lease_token": a.lease_token,
+                    "started_at": iso_from_secs(a.started_at),
+                    "ended_at": a.ended_at.map(iso_from_secs),
+                    "repeats_gathered": a.repeats_gathered,
+                    "cause": a.cause.map(|c| c.as_str()),
+                    "detail": a.detail,
+                    "charged": a.charged,
+                })
+            })
+            .collect();
+        let elapsed_s = job
+            .started_at
+            .map(|start| (job.ended_at.unwrap_or(now) - start).max(0));
+        out.push(serde_json::json!({
+            "id": job.id,
+            "plan_id": job.plan_id,
+            "kind": job.kind.as_str(),
+            "class_id": job.class_id,
+            "state": job.state.as_str(),
+            "model": job.model,
+            "scenario": job_scenario(job),
+            "repeats": job.repeats,
+            "repeats_gathered": job.repeats_gathered,
+            "est_s": job.est_s,
+            "budget_s": job.budget_s,
+            "elapsed_s": elapsed_s,
+            "pod_id": job.pod_id,
+            "lease_token": job.lease_token,
+            "attempts_charged": job.attempts_charged,
+            "reason": job.reason,
+            "created_at": iso_from_secs(job.created_at),
+            "started_at": job.started_at.map(iso_from_secs),
+            "ended_at": job.ended_at.map(iso_from_secs),
+            "attempts": attempts,
+        }));
+    }
+    Ok(out)
+}
+
+/// Pool tab payload (design 8.4): live + terminated pool pods with leases, deadlines, ledger cost,
+/// cached models, measured uplink, host key, RunPod verification, and pod event history.
+fn pool_json(
+    db: &Db,
+    runpod: Option<&derive::RunpodView>,
+    now: i64,
+) -> Result<Vec<serde_json::Value>> {
+    let pods = db.all_pool_pods(100)?;
+    let leases: HashMap<String, crate::db::Lease> = db
+        .active_leases()?
+        .into_iter()
+        .map(|l| (l.pod_id.clone(), l))
+        .collect();
+    let mut out = Vec::with_capacity(pods.len());
+    for pod in pods {
+        let verified = derive::verify_pool_pod(&pod, runpod, now);
+        let accrued_usd = db.pod_ledger_meter(&pod.id, now)?.map(|(_, usd)| usd);
+        let models = db.pod_models(&pod.id)?;
+        let events: Vec<serde_json::Value> = db
+            .pod_events_of(&pod.id, 30)?
+            .into_iter()
+            .map(|e| {
+                serde_json::json!({
+                    "at": iso_from_secs(e.at),
+                    "kind": e.kind,
+                    "detail": e.detail,
+                })
+            })
+            .collect();
+        let lease = leases.get(&pod.id).map(|l| {
+            serde_json::json!({
+                "token": l.token,
+                "job_id": l.job_id,
+                "kind": l.kind.as_str(),
+                "state": l.state.as_str(),
+                "granted_at": iso_from_secs(l.granted_at),
+                "heartbeat_at": iso_from_secs(l.heartbeat_at),
+                "expires_at": iso_from_secs(l.expires_at),
+                "deadline_at": iso_from_secs(l.deadline_at),
+            })
+        });
+        out.push(serde_json::json!({
+            "id": pod.id,
+            "class_id": pod.class_id,
+            "gpu_type": pod.gpu_type,
+            "cloud": pod.cloud,
+            "data_center": pod.data_center,
+            "state": pod.state,
+            "cost_per_hr": pod.cost_per_hr,
+            "accrued_usd": accrued_usd,
+            "lease": lease,
+            "deadline_at": iso_from_secs(pod.deadline_at),
+            "deadline_left_secs": (pod.deadline_at - now).max(0),
+            "max_age_at": iso_from_secs(pod.max_age_at),
+            "models": models,
+            "uplink_mbps": pod.uplink_mbps,
+            "host_key": pod.host_key,
+            "ssh_host": pod.ssh_host,
+            "ssh_port": pod.ssh_port,
+            "verified": verified,
+            "terminated_reason": pod.terminated_reason,
+            "events": events,
+        }));
+    }
+    Ok(out)
+}
+
+/// Spend tab payload (design 8.4): per-plan budget/billed/liability from the SpendGuard ledger,
+/// account balance/burn/reserve, and active + historical halts.
+fn spend_json(
+    db: &Db,
+    all_jobs: &[PoolJob],
+    runpod: Option<&derive::RunpodView>,
+    now: i64,
+) -> Result<serde_json::Value> {
+    let plan_ids = db.budget_plan_ids(50)?;
+    let mut plans = Vec::with_capacity(plan_ids.len());
+    for plan_id in plan_ids {
+        let budget = db.latest_budget(&plan_id)?;
+        let billed_usd = db.plan_ledger_spend(&plan_id, now)?.unwrap_or(0.0);
+        let liability_usd = db.plan_liability(&plan_id, now)?;
+        let committed_usd = billed_usd + liability_usd;
+        let total_jobs = all_jobs.iter().filter(|j| j.plan_id == plan_id).count();
+        let active_jobs = all_jobs
+            .iter()
+            .filter(|j| j.plan_id == plan_id && !j.state.is_terminal())
+            .count();
+        plans.push(serde_json::json!({
+            "plan_id": plan_id,
+            "budget_usd": budget.as_ref().map(|b| b.budget_usd),
+            "max_burn_usd_per_hour": budget.as_ref().map(|b| b.max_burn),
+            "billed_usd": billed_usd,
+            "liability_usd": liability_usd,
+            "committed_usd": committed_usd,
+            "active_jobs": active_jobs,
+            "total_jobs": total_jobs,
+        }));
+    }
+    let (burn_usd_per_hr, billing_pods) = db.ledger_burn_and_pods()?;
+    let total_liability_usd = db.total_live_liability(now)?;
+    let limits = SpendLimits::STANDARD;
+    let reserve_usd =
+        limits.reserve_margin_usd + burn_usd_per_hr * (limits.gather_window.as_secs_f64() / 3600.0);
+    let balance_usd = runpod.and_then(|v| v.balance).map(|b| b.amount);
+    let billing_mode = runpod.and_then(|v| v.balance).map(|b| match b.mode {
+        BillingMode::Prepaid => "PREPAID",
+        BillingMode::Postpaid => "POSTPAID",
+    });
+    let account_burn_usd_per_hr = runpod.and_then(|v| v.spend_rate).map(|s| s.current);
+    let account_burn_limit_usd_per_hr = runpod.and_then(|v| v.spend_rate).and_then(|s| s.limit);
+    let checked_secs_ago = runpod.map(|v| (now - v.checked_at).max(0));
+    let account_error = runpod.and_then(|v| v.account_error.clone());
+
+    let mut halts = db.halt_history()?;
+    halts.sort_by(|a, b| {
+        a.cleared_at
+            .is_some()
+            .cmp(&b.cleared_at.is_some())
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    let halts_json: Vec<serde_json::Value> = halts
+        .into_iter()
+        .map(|h| {
+            serde_json::json!({
+                "id": h.id,
+                "kind": h.halt.kind.as_str(),
+                "pod_id": h.halt.pod_id,
+                "reason": h.halt.reason,
+                "set_at": iso_from_secs(h.halt.at),
+                "cleared_at": h.cleared_at.map(iso_from_secs),
+                "clear_reason": h.clear_reason,
+                "active": h.cleared_at.is_none(),
+            })
+        })
+        .collect();
+
+    Ok(serde_json::json!({
+        "plans": plans,
+        "account": {
+            "balance_usd": balance_usd,
+            "billing_mode": billing_mode,
+            "burn_usd_per_hr": burn_usd_per_hr,
+            "account_burn_usd_per_hr": account_burn_usd_per_hr,
+            "account_burn_limit_usd_per_hr": account_burn_limit_usd_per_hr,
+            "reserve_usd": reserve_usd,
+            "total_liability_usd": total_liability_usd,
+            "billing_pods": billing_pods,
+            "checked_secs_ago": checked_secs_ago,
+            "account_error": account_error,
+        },
+        "halts": halts_json,
+    }))
+}
+
+/// Plan tab payload (design 8.4): manifest GPU classes with assigned models and `E[start]`, plus
+/// submitted plans grouped per class with job order, estimated hours, and progress.
+fn plan_json(
+    db: &Db,
+    views: &[crate::db::RunView],
+    all_jobs: &[PoolJob],
+    manifest_path: Option<&Path>,
+    now: i64,
+) -> Result<serde_json::Value> {
+    let mut manifest_label: Option<String> = None;
+    let mut manifest_classes = Vec::new();
+    if let Some(path) = manifest_path
+        && let Ok(toml_src) = std::fs::read_to_string(path)
+        && let Ok(manifest) = crate::manifest::parse_manifest(&toml_src)
+    {
+        manifest_label = Some(
+            path.file_name()
+                .map(|n| format!("benchmarks/{}", n.to_string_lossy()))
+                .unwrap_or_else(|| path.display().to_string()),
+        );
+        for class in &manifest.gpu_classes {
+            let models: Vec<String> = manifest
+                .models
+                .iter()
+                .filter(|m| m.gpu_classes.iter().any(|c| c == &class.id))
+                .map(|m| m.id.clone())
+                .collect();
+            let fallback = class.boot_deadline_min.unwrap_or(20) as i64 * 60;
+            let expected_start_secs = db
+                .class_expected_start_secs(&class.id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| crate::plan::expected_start_secs_formula(&[], 0, 0, fallback));
+            manifest_classes.push(serde_json::json!({
+                "id": class.id,
+                "gpu_types": class.gpu_types,
+                "clouds": class.clouds,
+                "image": class.image,
+                "container_disk_gb": class.container_disk_gb,
+                "min_cuda": class.min_cuda,
+                "max_price_per_hour": class.max_price_per_hour,
+                "idle_ttl_min": class.idle_ttl_min,
+                "max_age_h": class.max_age_h,
+                "models": models,
+                "expected_start_secs": expected_start_secs,
+            }));
+        }
+    }
+
+    let mut submitted_plans = Vec::with_capacity(views.len());
+    for view in views {
+        let jobs: Vec<&PoolJob> = all_jobs.iter().filter(|j| j.plan_id == view.id).collect();
+        if jobs.is_empty() {
+            continue;
+        }
+        let budget_usd = db.latest_budget(&view.id)?.map(|b| b.budget_usd);
+        let billed_usd = db.plan_ledger_spend(&view.id, now)?.unwrap_or(0.0);
+        let est_total_s: i64 = jobs.iter().map(|j| j.est_s).sum();
+        let jobs_done = jobs
+            .iter()
+            .filter(|j| j.state == crate::db::JobState::Done)
+            .count();
+        let repeats_done: u32 = jobs.iter().map(|j| j.repeats_gathered).sum();
+        let repeats_total: u32 = jobs.iter().map(|j| j.repeats).sum();
+
+        let mut by_class: BTreeMap<String, Vec<&PoolJob>> = BTreeMap::new();
+        for job in &jobs {
+            by_class.entry(job.class_id.clone()).or_default().push(*job);
+        }
+        let classes_json: Vec<serde_json::Value> = by_class
+            .into_iter()
+            .map(|(class_id, cjobs)| {
+                let class_est_s: i64 = cjobs.iter().map(|j| j.est_s).sum();
+                let jobs_arr: Vec<serde_json::Value> = cjobs
+                    .into_iter()
+                    .map(|j| {
+                        serde_json::json!({
+                            "id": j.id,
+                            "model": j.model,
+                            "scenario": job_scenario(j),
+                            "kind": j.kind.as_str(),
+                            "state": j.state.as_str(),
+                            "repeats_gathered": j.repeats_gathered,
+                            "repeats": j.repeats,
+                            "est_s": j.est_s,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "class_id": class_id,
+                    "jobs": jobs_arr,
+                    "est_s": class_est_s,
+                })
+            })
+            .collect();
+
+        submitted_plans.push(serde_json::json!({
+            "plan_id": view.id,
+            "created_at": view.created_at,
+            "status": view.status,
+            "budget_usd": budget_usd,
+            "billed_usd": billed_usd,
+            "est_hours": est_total_s as f64 / 3600.0,
+            "jobs_done": jobs_done,
+            "jobs_total": jobs.len(),
+            "repeats_done": repeats_done,
+            "repeats_total": repeats_total,
+            "classes": classes_json,
+        }));
+    }
+
+    Ok(serde_json::json!({
+        "manifest_path": manifest_label,
+        "manifest_classes": manifest_classes,
+        "submitted_plans": submitted_plans,
+    }))
 }
 
 /// The run logs of the state directory.
@@ -673,6 +1058,19 @@ mod tests {
             .clone()
     }
 
+    fn state_json(
+        db: &crate::db::Db,
+        results: Option<&Path>,
+        runpod: Option<&derive::RunpodView>,
+        now: i64,
+    ) -> Result<String> {
+        let manifest_path = crate::workflow::repo_root()
+            .ok()
+            .map(|root| root.join("benchmarks/manifest.toml"))
+            .filter(|path| path.is_file());
+        state_json_with_manifest(db, results, manifest_path.as_deref(), runpod, now)
+    }
+
     fn state_of(db: &Db, results: &Path) -> serde_json::Value {
         serde_json::from_str(&state_json(db, Some(results), None, now_secs()).unwrap()).unwrap()
     }
@@ -882,6 +1280,9 @@ mod tests {
                 "pod-a".to_string(),
                 "RUNNING".to_string(),
             )])),
+            balance: None,
+            spend_rate: None,
+            account_error: None,
         };
         let state: serde_json::Value =
             serde_json::from_str(&state_json(&db, Some(&results), Some(&listed), now).unwrap())
@@ -909,6 +1310,9 @@ mod tests {
         let empty = derive::RunpodView {
             checked_at: now,
             pods: Ok(Default::default()),
+            balance: None,
+            spend_rate: None,
+            account_error: None,
         };
         let state: serde_json::Value =
             serde_json::from_str(&state_json(&db, Some(&results), Some(&empty), now).unwrap())
@@ -954,6 +1358,9 @@ mod tests {
                 "pod-a".to_string(),
                 "RUNNING".to_string(),
             )])),
+            balance: None,
+            spend_rate: None,
+            account_error: None,
         };
         let logs = FakeLogs::new(&[]);
         let v: serde_json::Value = serde_json::from_str(
@@ -1121,5 +1528,240 @@ mod tests {
         let body = serve_metrics_json("http://x:80");
         let v: serde_json::Value = serde_json::from_str(&body).expect("valid json");
         assert!(v.get("error").is_some());
+    }
+
+    /// `/api/state` exposes the ADR-0121 section 8.4 Queue, Pool, Spend, and Plan tab payloads:
+    /// - Queue: active-first jobs with attempts, typed causes, and blocked reasons.
+    /// - Pool: live & terminated pool pods with active lease, deadline, ledger cost, cached models,
+    ///   measured uplink, host key, RunPod verification, and pod event history (excluding internal `pod_shape`).
+    /// - Spend: per-plan budget/billed/liability from the SpendGuard ledger, account balance/burn/reserve,
+    ///   and active + cleared halts.
+    /// - Plan: manifest GPU classes with assigned models and `E[start]`, plus submitted plans per class.
+    #[test]
+    fn state_json_exposes_queue_pool_spend_and_plan_tabs() {
+        use crate::db::attempts::FailureCause;
+        use crate::db::pool::{NewLease, NewPoolPod};
+        use crate::db::{GpuClassConfig, HaltKind, JobState, NewIntent, PoolJob};
+        use crate::runpod::{BillingBalance, BillingMode, SpendRate};
+        use std::collections::HashMap;
+
+        let db = Db::open(":memory:").unwrap();
+        let now = 1_800_000_000i64;
+        let plan_id = "plan-stage5";
+        let job_id = "plan-stage5-1";
+
+        db.admit_gpu_class(
+            &GpuClassConfig {
+                id: "rtx3090".into(),
+                gpu_types: vec!["NVIDIA GeForce RTX 3090".into()],
+                clouds: vec!["SECURE".into(), "COMMUNITY".into()],
+                image: "ghcr.io/kikijiki/poot-bench@sha256:abc".into(),
+                container_disk_gb: 50,
+                gpu_count: 1,
+                min_cuda: Some("12.8".into()),
+                max_price_per_hour: Some(0.50),
+                idle_ttl_secs: 900,
+                boot_deadline_secs: 1200,
+                max_age_secs: 43_200,
+                data_centers: vec![],
+                env: HashMap::new(),
+                min_uplink_mbps: 1.0,
+            },
+            now - 1000,
+        )
+        .unwrap();
+
+        db.insert_budget(plan_id, 10.0, 2.0, now - 900, None)
+            .unwrap();
+        let payload = crate::db::bench::BenchJobPayload {
+            model: "qwen3-4b".into(),
+            scenario: "decode-curve".into(),
+            ..crate::db::bench::BenchJobPayload::default()
+        };
+        db.insert_job(&PoolJob {
+            id: job_id.into(),
+            plan_id: plan_id.into(),
+            kind: JobKind::Bench,
+            class_id: "rtx3090".into(),
+            state: JobState::Queued,
+            budget_usd: 10.0,
+            max_burn_usd_per_hour: 2.0,
+            max_price_per_hour: Some(0.50),
+            est_s: 1200,
+            budget_s: 1800,
+            give_up_at: None,
+            payload_json: serde_json::to_string(&payload).unwrap(),
+            pod_id: None,
+            lease_token: None,
+            exit_code: None,
+            reason: None,
+            created_at: now - 900,
+            updated_at: now - 900,
+            started_at: None,
+            ended_at: None,
+            model: Some("qwen3-4b".into()),
+            set_id: Some("plan-stage5-qwen3-4b".into()),
+            host_identity: None,
+            repeats: 3,
+            repeats_gathered: 1,
+            attempts_charged: 0,
+            retry_after: None,
+        })
+        .unwrap();
+        db.record_instant_attempt(
+            job_id,
+            Some("pod-old"),
+            now - 850,
+            FailureCause::BootFault,
+            "ssh never answered",
+        )
+        .unwrap();
+
+        let intent_id = db
+            .insert_intent(
+                &NewIntent {
+                    plan_id,
+                    class: "rtx3090",
+                    gpu: "NVIDIA GeForce RTX 3090",
+                    cloud: "SECURE",
+                    rate: 0.40,
+                    expires_at: now + 3600,
+                },
+                now - 900,
+            )
+            .unwrap();
+        db.intent_created(intent_id, "pod-live", 0.40, now - 890)
+            .unwrap();
+        db.insert_pool_pod(
+            &NewPoolPod {
+                id: "pod-live",
+                intent_id: Some(intent_id),
+                class_id: "rtx3090",
+                gpu_type: "NVIDIA GeForce RTX 3090",
+                cloud: "SECURE",
+                data_center: Some("US-TX-3"),
+                cost_per_hr: Some(0.40),
+                image: "ghcr.io/kikijiki/poot-bench@sha256:abc",
+                created_at: now - 900,
+                deadline_at: now + 3600,
+                max_age_at: now + 42_300,
+                boot_deadline_at: now + 300,
+                for_job: Some(job_id),
+            },
+            now - 900,
+        )
+        .unwrap();
+        db.set_pool_pod_endpoint("pod-live", "10.0.0.1", 22022, Some("US-TX-3"), now - 800)
+            .unwrap();
+        db.transition_pool_pod_idle(
+            "pod-live",
+            now + 900,
+            None,
+            Some("SHA256:hostkey123"),
+            Some(42.5),
+            now - 780,
+        )
+        .unwrap();
+        db.set_pod_model_present("pod-live", "qwen3-4b", true)
+            .unwrap();
+        db.record_pod_event("pod-live", now - 780, "probe_ok", Some("uplink=42.5MB/s"))
+            .unwrap();
+        let token = db
+            .grant_lease(&NewLease {
+                pod_id: "pod-live",
+                job_id,
+                kind: JobKind::Bench,
+                holder: None,
+                granted_at: now - 700,
+                lease_expires_at: now + 200,
+                pod_deadline_at: now + 3600,
+            })
+            .unwrap()
+            .expect("lease granted");
+        db.spend_lease_pod("pod-live", plan_id, now - 700, now + 3600)
+            .unwrap();
+        db.update_job_state(job_id, JobState::Running, None, None, now - 600)
+            .unwrap();
+
+        db.latch_halt(HaltKind::Burn, "account burn exceeded cap", now - 60)
+            .unwrap();
+
+        let view = derive::RunpodView {
+            checked_at: now - 10,
+            pods: Ok([("pod-live".to_string(), "RUNNING".to_string())]
+                .into_iter()
+                .collect()),
+            balance: Some(BillingBalance {
+                amount: 25.0,
+                mode: BillingMode::Prepaid,
+            }),
+            spend_rate: Some(SpendRate {
+                current: 0.40,
+                limit: Some(10.0),
+            }),
+            account_error: None,
+        };
+        let manifest_path = std::path::PathBuf::from(
+            std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"),
+        )
+        .join("../../benchmarks/manifest.toml");
+
+        let body =
+            state_json_with_manifest(&db, None, Some(&manifest_path), Some(&view), now).unwrap();
+        let state: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+        // Queue tab
+        let queue = state["queue"].as_array().expect("queue array");
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0]["id"], job_id);
+        assert_eq!(queue[0]["state"], "running");
+        assert_eq!(queue[0]["model"], "qwen3-4b");
+        assert_eq!(queue[0]["scenario"], "decode-curve");
+        assert_eq!(queue[0]["pod_id"], "pod-live");
+        assert_eq!(queue[0]["lease_token"], token);
+        assert_eq!(queue[0]["attempts"].as_array().unwrap().len(), 1);
+        assert_eq!(queue[0]["attempts"][0]["cause"], "BootFault");
+
+        // Pool tab
+        let pool = state["pool"].as_array().expect("pool array");
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0]["id"], "pod-live");
+        assert_eq!(pool[0]["state"], "leased");
+        assert_eq!(pool[0]["lease"]["token"], token);
+        assert_eq!(pool[0]["models"], serde_json::json!(["qwen3-4b"]));
+        assert_eq!(pool[0]["uplink_mbps"], 42.5);
+        assert_eq!(pool[0]["host_key"], "SHA256:hostkey123");
+        assert_eq!(pool[0]["verified"]["state"], "confirmed");
+        let events = pool[0]["events"].as_array().unwrap();
+        assert!(events.iter().any(|e| e["kind"] == "probe_ok"));
+        assert!(
+            !events.iter().any(|e| e["kind"] == "pod_shape"),
+            "internal pod_shape snapshots must not clutter the pod event timeline"
+        );
+
+        // Spend tab
+        let spend = &state["spend"];
+        assert_eq!(spend["account"]["balance_usd"], 25.0);
+        assert_eq!(spend["account"]["billing_mode"], "PREPAID");
+        assert_eq!(spend["account"]["billing_pods"], 1);
+        assert!(spend["account"]["total_liability_usd"].as_f64().unwrap() > 0.39);
+        assert_eq!(spend["plans"][0]["plan_id"], plan_id);
+        assert_eq!(spend["plans"][0]["budget_usd"], 10.0);
+        assert!(spend["plans"][0]["billed_usd"].as_f64().unwrap() > 0.09);
+        assert!(spend["plans"][0]["liability_usd"].as_f64().unwrap() > 0.39);
+        assert_eq!(spend["halts"].as_array().unwrap().len(), 1);
+        assert_eq!(spend["halts"][0]["kind"], "burn");
+        assert_eq!(spend["halts"][0]["active"], true);
+
+        // Plan tab
+        let plan = &state["plan"];
+        assert_eq!(plan["manifest_path"], "benchmarks/manifest.toml");
+        let classes = plan["manifest_classes"].as_array().unwrap();
+        assert_eq!(classes.len(), 4);
+        assert!(classes.iter().any(|c| c["id"] == "rtx3090"));
+        let submitted = plan["submitted_plans"].as_array().unwrap();
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(submitted[0]["plan_id"], plan_id);
+        assert_eq!(submitted[0]["classes"][0]["class_id"], "rtx3090");
     }
 }

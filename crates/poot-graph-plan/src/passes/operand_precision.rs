@@ -17,8 +17,8 @@
 //! A weight keeps its checkpoint dtype in every program (POOT-1535): a narrowed contraction rounds the staged weight
 //! in its fragment staging, a priced term of the same argmin that chose the schedule.
 
-use poot_graph_ir::graph::{Atom, EditError, Eqn, Graph, Storage, ValueId};
-use poot_graph_ir::op::{ContractionHead, OpKind};
+use poot_graph_ir::{Atom, EditError, Eqn, Graph, Storage, ValueId};
+use poot_graph_ir::{ContractionHead, OpKind};
 use poot_graph_ir::{FragmentDtype, KeyLayout, MatmulPrecision, OperandPrecision, ValueBound};
 use poot_target::{AieCaps, DeviceCaps, FragmentShape, MatrixUnits};
 
@@ -182,7 +182,7 @@ pub(crate) fn select_operand_precision<E: From<EditError>>(
         }
         eqns.push(eqn);
     }
-    *edit.eqns_mut() = eqns;
+    edit.set_eqns(eqns);
     for weight in finite_in_f16 {
         edit.declare_bound(weight, ValueBound::FiniteIn(FragmentDtype::F16))?;
     }

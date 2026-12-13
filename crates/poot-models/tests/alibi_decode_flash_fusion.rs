@@ -8,7 +8,7 @@
 //! dev-depends on poot-eval, so an integration test here can drive both.
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::OpKind;
+use poot_graph_ir::OpKind;
 use poot_graph_ir::{Graph, Slot, Storage};
 use poot_graph_plan::{cse, dce, flash_attention};
 use poot_models::model::{LogitRows, StepSpec};
@@ -151,9 +151,9 @@ fn slopes_as_input(g: &Graph) -> Graph {
     poot_graph_ir::test_support::graph_fixtures::derive(g, |draft| {
         for &id in g.inputs() {
             if matches!(g.values()[id].storage, Storage::Computed(_)) {
-                draft.values_mut()[id].storage = Storage::Const;
-                draft.values_mut()[id]
-                    .rename(SLOPES)
+                let meta = draft.value_meta_mut(id);
+                meta.storage = Storage::Const;
+                meta.rename(SLOPES)
                     .expect("a computed constant is anonymous");
             }
         }

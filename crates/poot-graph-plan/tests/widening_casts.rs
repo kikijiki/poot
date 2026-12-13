@@ -5,10 +5,10 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, FusedOp, LocalId, OpKind, RowStep};
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::rmsnorm;
-use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{Builder, Graph, ValueId};
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, FusedOp, LocalId, OpKind, RowStep};
 use poot_tensor::{DType, HostTensor};
 
 /// `g` as `compile` prepares it for the AMD target, which stores the narrow dtypes these rows cast from: the graph

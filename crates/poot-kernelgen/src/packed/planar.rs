@@ -12,7 +12,7 @@
 //! (`format.rs` module docs' operand table), so [`Factors::min`] is always `None` here.
 
 use poot_kernel_ir::{BinOp, Local, Rvalue, Ty};
-use poot_quant::format::{
+use poot_quant::{
     Axis, Extent, FieldEncoding, FormatDescriptor, GroupMap, LaneOrder, Major, OperandStorage,
     PlanarOperand, PlanarRole, ValueMap, WeightFormat,
 };
@@ -529,7 +529,7 @@ impl PlanarPlan {
     }
 }
 
-/// `poot_quant::format::Axis` as a `[out, k]` array index.
+/// `poot_quant::Axis` as a `[out, k]` array index.
 const fn axis_index(axis: Axis) -> usize {
     match axis {
         Axis::Out => 0,
@@ -578,7 +578,7 @@ fn emit_extent_element(
     }
 }
 
-/// `poot_quant::format::LaneOrder::lane`, emitted, for a runtime `value` (0 below the packing's
+/// `poot_quant::LaneOrder::lane`, emitted, for a runtime `value` (0 below the packing's
 /// `values_per_word`). `Awq`'s permutation `[0, 4, 1, 5, 2, 6, 3, 7]` is a right rotation by one bit
 /// of `value`'s low three bits (`AWQ_OPERANDS` is always `int4x8`, eight lanes): `value / 2 + (value
 /// % 2) * 4`, checked against every entry of the table (0->0, 1->4, ..., 7->7). Plain arithmetic

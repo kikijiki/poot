@@ -12,7 +12,7 @@ use poot_test_util::repo_root;
 
 /// Lines under `crates/*/src` that name the `test-support` feature. It was 545 when this row landed. Lower it
 /// when a gate goes away; a new gate has to replace one.
-const GATE_CEILING: usize = 346;
+const GATE_CEILING: usize = 345;
 
 /// Built from two pieces so this file is not a match of its own rows.
 const GATE: &str = concat!("feature = \"test-", "support\"");

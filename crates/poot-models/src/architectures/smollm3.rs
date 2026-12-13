@@ -24,7 +24,7 @@
 //! `model.norm.weight`, tied `lm_head.weight`, one shared `rope.cos`/`rope.sin`). This tracer uses the same names,
 //! so `crates/poot-llm/src/smollm3_load.rs` only parses `no_rope_layers`/`no_rope_layer_interval`.
 //!
-//! Structural template: `crate::qwen2::trace_prefill_impl`/`trace_decode_kv_masked_impl`, except for the NoPE
+//! Structural template: `crate::architectures::qwen2::trace_prefill_impl`/`trace_decode_kv_masked_impl`, except for the NoPE
 //! branch. Every op is an existing `poot_graph_ir::ops` composition.
 
 use poot_quant::weights::WeightStore;
@@ -161,23 +161,23 @@ impl StandardFamily for Smollm3 {
 /// A SmolLM3 decoder config; field names/values match `HuggingFaceTB/SmolLM3-3B`'s `config.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Smollm3Config {
-    pub vocab: usize,
-    pub hidden: usize,
+    pub(crate) vocab: usize,
+    pub(crate) hidden: usize,
     /// MLP intermediate width (`intermediate_size`; `11008` on the 3B checkpoint, not `4*hidden`).
-    pub inter: usize,
-    pub layers: usize,
+    pub(crate) inter: usize,
+    pub(crate) layers: usize,
     /// Query head count (`num_attention_heads`; 16 on the 3B checkpoint).
-    pub n_heads: usize,
+    pub(crate) n_heads: usize,
     /// KV head count (`num_key_value_heads`; 4 on the 3B checkpoint; `n_rep = n_heads/n_kv_heads`).
-    pub n_kv_heads: usize,
+    pub(crate) n_kv_heads: usize,
     /// RMSNorm epsilon (`rms_norm_eps`; `1e-6` on the 3B checkpoint).
-    pub eps: f32,
+    pub(crate) eps: f32,
     /// RoPE table length (`max_position_embeddings`; `65536` on the 3B checkpoint). The rope base (`rope_theta`,
     /// `5000000.0` on the 3B checkpoint) is a loader concern: it only affects the values of `rope.cos`/`rope.sin`.
-    pub max_pos: usize,
+    pub(crate) max_pos: usize,
     /// Per-layer RoPE gate (`no_rope_layers`: `1` = apply RoPE -> `true`, `0` = NoPE -> `false`). Length must
     /// equal `layers`.
-    pub use_rope: Vec<bool>,
+    pub(crate) use_rope: Vec<bool>,
 }
 
 impl Smollm3Config {

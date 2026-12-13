@@ -6,10 +6,33 @@
 use std::fmt;
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow};
-
 use crate::gather;
 use crate::manifest::Model;
+
+/// Typed errors reading or parsing hardware identity from `env.json` or a pod probe.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum HardwareError {
+    #[error("env.json is not JSON")]
+    InvalidEnvJson(#[from] serde_json::Error),
+    #[error("env.json has no {field}")]
+    MissingEnvField { field: &'static str },
+    #[error("nvidia-smi printed no `name, driver` line: {stdout:?}")]
+    InvalidNvidiaSmi { stdout: String },
+    #[error("/proc/cpuinfo printed no model name: {stdout:?}")]
+    MissingCpuModel { stdout: String },
+    #[error("read {set_dir}/env.json")]
+    ReadEnvFile {
+        set_dir: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("the set {set_dir} cannot be compared")]
+    SetEnv {
+        set_dir: String,
+        #[source]
+        source: Box<HardwareError>,
+    },
+}
 
 /// Prints the GPU name and driver (as `nvidia-smi` reports them, which is what the harness records in
 /// `env.json`) on the first line and the host CPU model on the second.
@@ -37,14 +60,14 @@ impl fmt::Display for Hardware {
 impl Hardware {
     /// The hardware a set's `env.json` names. Every field must be there: a set that does not say where it ran
     /// cannot be extended safely.
-    pub(crate) fn of_env(text: &str) -> Result<Self> {
-        let env: serde_json::Value = serde_json::from_str(text).context("env.json is not JSON")?;
-        let field = |name: &str| {
+    pub(crate) fn of_env(text: &str) -> Result<Self, HardwareError> {
+        let env: serde_json::Value = serde_json::from_str(text)?;
+        let field = |name: &'static str| {
             env.get(name)
                 .and_then(|v| v.as_str())
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| anyhow!("env.json has no {name}"))
+                .ok_or(HardwareError::MissingEnvField { field: name })
         };
         Ok(Self {
             gpu_name: field("gpu_name")?,
@@ -53,15 +76,19 @@ impl Hardware {
         })
     }
 
-    pub(crate) fn of_probe(stdout: &str) -> Result<Self> {
+    pub(crate) fn of_probe(stdout: &str) -> Result<Self, HardwareError> {
         let mut lines = stdout.lines();
         let smi = lines.next().unwrap_or_default();
-        let (gpu_name, gpu_driver) = smi
-            .split_once(',')
-            .ok_or_else(|| anyhow!("nvidia-smi printed no `name, driver` line: {stdout:?}"))?;
+        let (gpu_name, gpu_driver) =
+            smi.split_once(',')
+                .ok_or_else(|| HardwareError::InvalidNvidiaSmi {
+                    stdout: stdout.to_string(),
+                })?;
         let cpu = lines.next().unwrap_or_default().trim();
         if cpu.is_empty() {
-            return Err(anyhow!("/proc/cpuinfo printed no model name: {stdout:?}"));
+            return Err(HardwareError::MissingCpuModel {
+                stdout: stdout.to_string(),
+            });
         }
         Ok(Self {
             gpu_name: gpu_name.trim().to_string(),
@@ -76,7 +103,7 @@ pub(crate) fn extended_sets(
     results: &Path,
     set: &str,
     models: &[Model],
-) -> Result<Vec<(String, Hardware)>> {
+) -> Result<Vec<(String, Hardware)>, HardwareError> {
     let mut found = Vec::new();
     for model in models {
         // A run of one repeat names its set without the `-r<N>` suffix.
@@ -87,10 +114,17 @@ pub(crate) fn extended_sets(
             let Some(dir) = gather::local_set(results, &name) else {
                 continue;
             };
-            let text = std::fs::read_to_string(results.join(&dir).join("env.json"))
-                .with_context(|| format!("read {dir}/env.json"))?;
-            let hardware = Hardware::of_env(&text)
-                .with_context(|| format!("the set {dir} cannot be compared"))?;
+            let text =
+                std::fs::read_to_string(results.join(&dir).join("env.json")).map_err(|source| {
+                    HardwareError::ReadEnvFile {
+                        set_dir: dir.clone(),
+                        source,
+                    }
+                })?;
+            let hardware = Hardware::of_env(&text).map_err(|source| HardwareError::SetEnv {
+                set_dir: dir.clone(),
+                source: Box::new(source),
+            })?;
             found.push((dir, hardware));
         }
     }

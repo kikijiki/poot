@@ -5,9 +5,9 @@
 //! dev-depends on poot-eval, so an integration test here can drive both.
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp};
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp};
 use poot_graph_plan::{collapse_reshape_chains, cse, fuse};
 use poot_tensor::HostTensor;
 use std::collections::HashMap;
@@ -112,7 +112,7 @@ fn fused_equals_unfused_over_random_movement_graphs() {
     // reshape/transpose/broadcast/slice/concat). Each random graph is evaluated raw and after each value-preserving
     // transform (cse, elide_noop_transposes, collapse_reshape_chains, fuse(cse)); outputs must be bit-identical.
     // Deterministic, no rng dependency.
-    use poot_graph_ir::builder::Traced;
+    use poot_graph_ir::Traced;
     use poot_graph_plan::{collapse_reshape_chains, cse, elide_noop_transposes};
 
     struct Rng(u64);
@@ -430,7 +430,7 @@ fn compile_chooses_the_generated_tiled_gemm_for_m_over_one_only() {
     // register-tiled GEMM for a bare M>1 / rank-2-[K,N]-weight F32
     // matmul, and records it as the plan's kernel choice (the graph keeps a plain `MatMul`). A decode
     // GEMV (M==1) does not take it.
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_graph_plan::{CompileOptions, KernelChoice, Target, compile};
     use poot_kernelgen::{ContractionSpec, KernelRequest};
     use poot_target::{AmdArch, Backend};

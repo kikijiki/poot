@@ -24,7 +24,7 @@ use poot_executor_parity::Fixture;
 use poot_graph_ir::Storage;
 use poot_graph_plan::Target;
 use poot_kernel_ir::Body;
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_tensor::HostTensor;

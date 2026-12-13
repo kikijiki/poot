@@ -277,7 +277,7 @@ impl ModelHandle {
         pins.check_weights(dir, None, &files)?;
         // A GPTQ, AWQ or FP8 checkpoint's quantized linears are packed straight from their stored
         // bytes, never decoded: the family maps the packed entries like any other weight.
-        let scheme = poot_load::config::quant_scheme(&config).map_err(ModelLoadError::from)?;
+        let scheme = poot_load::quant_scheme(&config).map_err(ModelLoadError::from)?;
         let store = poot_load::safetensors::load_mapped_weight_store(&files)
             .map_err(ModelLoadError::from)?;
         let store = match scheme {

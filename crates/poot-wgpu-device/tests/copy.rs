@@ -6,7 +6,7 @@
 use poot_executor_parity::copy_probe;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 /// SC-001. Mutation: make `WgpuContext::copy_bytes` return `elem_count * width` unrounded; wgpu rejects the 6-byte `copy_buffer_to_buffer`.
 #[test]

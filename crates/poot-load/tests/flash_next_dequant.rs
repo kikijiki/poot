@@ -26,8 +26,8 @@
 //! POOT-1540: DQ-6 `iq2xxs_grid[0]` and DQ-7 `iq2s_grid[0]` are changed (red on the type 16 and 22 rows).
 
 use poot_load::gguf::{GgufIndex, read_gguf, write_gguf};
+use poot_quant::OperandStorage;
 use poot_quant::StoredBytes;
-use poot_quant::format::OperandStorage;
 use poot_quant::weights::WeightEntry;
 
 use poot_load::gguf::weight_format_of;

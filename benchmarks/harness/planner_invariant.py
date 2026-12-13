@@ -40,6 +40,19 @@ LOSS_FIELDS = ("case", "backend", "follow_up", "median_narrow_us", "median_exact
 FOLLOW_UP = re.compile(r"POOT-\d+")
 # The verdict line of a regression that `known-losses.toml` declares.
 DECLARED_LOSS = "DECLARED LOSS"
+# The verdict line of an unverified pair that `known-losses.toml` declares.
+DECLARED_UNVERIFIED = "DECLARED UNVERIFIED"
+
+# Failing verdicts that are never allowed to pass silently (always an invariant error, never declarable).
+ALWAYS_FAILING_VERDICTS = frozenset(
+    {
+        receipts.INVALID,
+        receipts.REPEAT_FAILED,
+        receipts.CANDIDATE_FAILED,
+        receipts.INCOMPARABLE,
+        receipts.NO_BASELINE,
+    }
+)
 
 # The verdict of a pair whose twins realized one plan: the invariant holds by identity.
 SAME_PLAN = "same plan"
@@ -55,15 +68,15 @@ def committed_losses_path():
     return Path(__file__).resolve().parent.parent / FILE_NAME
 
 
-def load_losses(path):
-    """The declared losses as `{(case, backend): entry}`, checked for completeness; no path or an absent file declares none."""
+def _load_table(path, table):
+    """Read `[[<table>]]` entries from `path` as `{(case, backend): entry}`, checked for completeness."""
     if path is None or not Path(path).exists():
         return {}
     with open(path, "rb") as f:
-        entries = tomllib.load(f).get("loss", [])
+        entries = tomllib.load(f).get(table, [])
     errors, found = [], {}
     for i, entry in enumerate(entries, 1):
-        where = f"[[loss]] #{i}"
+        where = f"[[{table}]] #{i}"
         missing = [field for field in LOSS_FIELDS if entry.get(field) in (None, "")]
         if missing:
             errors.append(f"{where} lacks {', '.join(missing)}")
@@ -80,6 +93,16 @@ def load_losses(path):
     if errors:
         raise ValueError(f"{path}: " + "; ".join(errors))
     return found
+
+
+def load_losses(path):
+    """The declared losses as `{(case, backend): entry}`, checked for completeness; no path or an absent file declares none."""
+    return _load_table(path, "loss")
+
+
+def load_unverified(path):
+    """The declared unverified pairs as `{(case, backend): entry}`, checked for completeness; absent file declares none."""
+    return _load_table(path, "unverified")
 
 
 def _without_precision(numerics):
@@ -119,10 +142,10 @@ def pair_errors(definitions):
 
 
 def device_policy(policy=receipts.POLICY):
-    """The comparator's policy with the device-clock metric judged by the tolerances of the step metric."""
-    metrics = dict(policy["metrics"])
-    metrics[bank.DEVICE_METRIC] = metrics[bank.KERNEL_METRIC]
-    return {**policy, "metrics": metrics}
+    """The comparator's policy for the device-clock metric, reading `[performance.metrics.device_us]` directly."""
+    if bank.DEVICE_METRIC not in policy.get("metrics", {}):
+        raise KeyError(f"policy lacks [performance.metrics.{bank.DEVICE_METRIC}]")
+    return policy
 
 
 def _claim(manifest, case, backend):
@@ -177,7 +200,18 @@ def pair_verdicts(definitions, manifest, root, policy=None):
                 # their times is the session's drift, not the planner's choice.
                 rows.append({**row, "verdict": SAME_PLAN, "note": "the planner chose the exact schedule"})
                 continue
-            (a, failed_a, _), (b, failed_b, _) = exact_samples, narrow_samples
+            (a, failed_a, perturbed_a), (b, failed_b, perturbed_b) = exact_samples, narrow_samples
+            if perturbed_a or perturbed_b:
+                rows.append(
+                    {
+                        **row,
+                        "verdict": receipts.INVALID,
+                        "note": f"{perturbed_a + perturbed_b} perturbed diagnostic repeats cannot supply {bank.DEVICE_METRIC}",
+                        "median_exact": None,
+                        "median_narrow": None,
+                    }
+                )
+                continue
             result = receipts.metric_verdict(a, b, policy, bank.DEVICE_METRIC, failed_a=failed_a, failed_b=failed_b)
             rows.append(
                 {
@@ -195,42 +229,66 @@ def _is_loss(row):
     return row["verdict"] == receipts.REGRESSION
 
 
-def declared_label(row, declared):
-    """`DECLARED LOSS` with the follow-up when `row` is a regression that `declared` lists, else the row's verdict."""
-    entry = declared.get((row["pair"], row["backend"]))
+def declared_label(row, declared, declared_unverified=None):
+    """`DECLARED LOSS` / `DECLARED UNVERIFIED` with follow-up when `row` is declared, else the row's verdict."""
+    key = (row["pair"], row["backend"])
+    entry = declared.get(key)
     if _is_loss(row) and entry:
         return f"{DECLARED_LOSS} ({entry['follow_up']})"
+    unv_entry = (declared_unverified or {}).get(key)
+    if row["verdict"] == receipts.UNVERIFIED and unv_entry:
+        return f"{DECLARED_UNVERIFIED} ({unv_entry['follow_up']})"
     return row["verdict"]
 
 
-def invariant_errors_of(rows, declared=None):
-    """The violations among `pair_verdicts` rows: each pair whose chosen schedule measures slower than exact beyond
-    the comparator's band and is not declared, and each declaration whose pair no longer loses (a stale entry)."""
+def invariant_errors_of(rows, declared=None, declared_unverified=None):
+    """The violations among `pair_verdicts` rows: each undeclared regression, each invalid/failed-repeat/
+    candidate-failed/incomparable/no-baseline outcome, each undeclared unverified outcome, and each stale
+    declaration whose pair no longer matches its declared verdict."""
     declared = declared or {}
-    errors = [
-        f"{row['pair']} on {row['backend']}: the chosen schedule loses to exact "
-        f"({row['median_narrow']:.1f} us against {row['median_exact']:.1f} us of {row['exact']})"
-        for row in rows
-        if _is_loss(row) and (row["pair"], row["backend"]) not in declared
-    ]
+    declared_unverified = declared_unverified or {}
+    errors = []
+    for row in rows:
+        key = (row["pair"], row["backend"])
+        verdict = row["verdict"]
+        note = f": {row['note']}" if row.get("note") else ""
+        if _is_loss(row) and key not in declared:
+            errors.append(
+                f"{row['pair']} on {row['backend']}: the chosen schedule loses to exact "
+                f"({row['median_narrow']:.1f} us against {row['median_exact']:.1f} us of {row['exact']})"
+            )
+        elif verdict in ALWAYS_FAILING_VERDICTS:
+            errors.append(f"{row['pair']} on {row['backend']}: verdict is {verdict}{note}")
+        elif verdict == receipts.UNVERIFIED and key not in declared_unverified:
+            errors.append(f"{row['pair']} on {row['backend']}: verdict is {verdict} (not declared in {FILE_NAME}){note}")
     losing = {(row["pair"], row["backend"]) for row in rows if _is_loss(row)}
     errors += [
         f"{case} on {backend}: declared in {FILE_NAME} ({entry['follow_up']}) but no longer loses: remove the entry"
         for (case, backend), entry in declared.items()
         if (case, backend) not in losing
     ]
+    unverified_pairs = {(row["pair"], row["backend"]) for row in rows if row["verdict"] == receipts.UNVERIFIED}
+    errors += [
+        f"{case} on {backend}: declared unverified in {FILE_NAME} ({entry['follow_up']}) but is no longer unverified: remove the entry"
+        for (case, backend), entry in declared_unverified.items()
+        if (case, backend) not in unverified_pairs
+    ]
     return errors
 
 
 def invariant_errors(root=None, losses_path=None):
     """Every violation of the invariant in the bank at `root` (default: the checkout's definitions and the results
-    setting's receipts): a narrow case without an exact twin, each pair whose chosen schedule loses without a
-    declaration in `losses_path` (default: the checkout's `known-losses.toml`), and each stale declaration."""
+    setting's receipts): a narrow case without an exact twin, each undeclared loss or unverified pair, each
+    invalid/failed outcome, and each stale declaration."""
     definitions_root, root = bank._roots(root, results_root.committed_bank_root)
     definitions = bank.load_json(definitions_root / "cases.json")
     manifest = bank.load_json(root / "receipts.json")
-    declared = load_losses(losses_path or committed_losses_path())
-    return pair_errors(definitions) + invariant_errors_of(pair_verdicts(definitions, manifest, root), declared)
+    path = losses_path or committed_losses_path()
+    declared = load_losses(path)
+    declared_unverified = load_unverified(path)
+    return pair_errors(definitions) + invariant_errors_of(
+        pair_verdicts(definitions, manifest, root), declared, declared_unverified
+    )
 
 
 def main(argv=None):
@@ -243,7 +301,9 @@ def main(argv=None):
     definitions_root, root = bank._roots(args.root, results_root.committed_bank_root)
     definitions = bank.load_json(definitions_root / "cases.json")
     manifest = bank.load_json(root / "receipts.json")
-    declared = load_losses(args.losses or committed_losses_path())
+    path = args.losses or committed_losses_path()
+    declared = load_losses(path)
+    declared_unverified = load_unverified(path)
     rows = pair_verdicts(definitions, manifest, root)
     for row in rows:
         medians = (
@@ -251,12 +311,18 @@ def main(argv=None):
             if row.get("median_narrow") is not None
             else ""
         )
-        print(f"{declared_label(row, declared):>10}  {row['pair']} on {row['backend']}{medians}{('  ' + row['note']) if row['note'] else ''}")
+        print(
+            f"{declared_label(row, declared, declared_unverified):>10}  {row['pair']} on {row['backend']}"
+            f"{medians}{('  ' + row['note']) if row['note'] else ''}"
+        )
     for row in rows:
         if _is_loss(row) and (row["pair"], row["backend"]) in declared:
             entry = declared[(row["pair"], row["backend"])]
             print(f"{DECLARED_LOSS}: {row['pair']} on {row['backend']}, follow-up {entry['follow_up']}: {entry['reason']}")
-    errors = pair_errors(definitions) + invariant_errors_of(rows, declared)
+        elif row["verdict"] == receipts.UNVERIFIED and (row["pair"], row["backend"]) in declared_unverified:
+            entry = declared_unverified[(row["pair"], row["backend"])]
+            print(f"{DECLARED_UNVERIFIED}: {row['pair']} on {row['backend']}, follow-up {entry['follow_up']}: {entry['reason']}")
+    errors = pair_errors(definitions) + invariant_errors_of(rows, declared, declared_unverified)
     for error in errors:
         print(f"error: {error}")
     return 1 if errors else 0

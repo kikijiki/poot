@@ -5,7 +5,44 @@
 //! removes the early return) so the test observably goes red, then the fix is restored so it is green.
 
 use poot_kernel_ir::Ty;
-use poot_kernelgen::KernelGenError;
+use poot_kernelgen::{
+    BodyLimits, Fold, KernelGenError, KernelRequest, Layout, MovementSpec, PointwiseForm,
+    PointwiseSpec, RopeKernelSpec, RowSpec, ViewOperand, Workgroup, generate,
+};
+
+fn try_gen(req: KernelRequest) -> Result<poot_kernel_ir::Body, KernelGenError> {
+    let mut caps = poot_target::DeviceCaps::ptx_default();
+    caps.rounding_conversions = poot_target::RoundingConversions::NONE;
+    let limits = BodyLimits {
+        max_instructions: std::num::NonZeroUsize::new(1 << 20).unwrap(),
+        max_locals: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+    };
+    Ok(generate(&req, &caps, &limits)?.body)
+}
+
+fn try_float_pointwise(
+    out_shape: &[usize],
+    leaf_shapes: &[&[usize]],
+    kernel: poot_kernelgen::FusedKernel,
+) -> Result<poot_kernel_ir::Body, KernelGenError> {
+    let numel: usize = out_shape.iter().product();
+    let leaves = leaf_shapes
+        .iter()
+        .map(|s| ViewOperand {
+            shape: s.to_vec(),
+            layout: Layout::contiguous(s),
+        })
+        .collect();
+    try_gen(KernelRequest::Pointwise(PointwiseSpec {
+        out_shape: out_shape.to_vec(),
+        numel,
+        leaves,
+        kernel,
+        form: PointwiseForm::Float {
+            fold: Fold::flat(numel),
+        },
+    }))
+}
 
 #[test]
 fn fused_family_rejects_leaf_count_mismatch_and_zero_width() {
@@ -15,17 +52,8 @@ fn fused_family_rejects_leaf_count_mismatch_and_zero_width() {
         steps: vec![],
         output: poot_kernelgen::FusedInput::Leaf(poot_kernelgen::LeafId::new(0)),
     };
-    let layouts = vec![poot_kernelgen::Layout::contiguous(&[4])];
-    let err = poot_kernelgen::fused_views(
-        "t",
-        &[4],
-        &[&[4]],
-        &layouts,
-        &kfk,
-        None,
-        poot_target::RoundingConversions::NONE,
-    )
-    .expect_err("1 leaf shape given, kernel wants 2");
+    let err =
+        try_float_pointwise(&[4], &[&[4]], kfk).expect_err("1 leaf shape given, kernel wants 2");
     assert_eq!(
         err,
         KernelGenError::CountMismatch {
@@ -44,19 +72,16 @@ fn fused_family_rejects_leaf_count_mismatch_and_zero_width() {
         output: poot_kernelgen::RowValue::Leaf(poot_kernelgen::LeafId::new(0)),
         side_outputs: Vec::new(),
     };
-    let layouts = vec![poot_kernelgen::Layout::contiguous(&[4])];
-    let err = poot_kernelgen::fused_row_parallel_views(
-        "t",
-        &[4],
-        &[&[4]],
-        &layouts,
-        &krk,
-        poot_kernelgen::RowGrid {
-            width: 0,
-            x_groups: 1,
-        },
-        poot_target::RoundingConversions::NONE,
-    )
+    let err = try_gen(KernelRequest::Row(RowSpec::Fused {
+        row_shape: vec![4],
+        numel: 4,
+        leaves: vec![ViewOperand {
+            shape: vec![4],
+            layout: Layout::contiguous(&[4]),
+        }],
+        kernel: krk,
+        width: 0,
+    }))
     .expect_err("workgroup width 0 is invalid");
     assert_eq!(
         err,
@@ -72,22 +97,18 @@ fn fused_family_rejects_leaf_count_mismatch_and_zero_width() {
 #[test]
 fn movement_family_rejects_rank_and_count_mismatches() {
     // Mutation target: the layout stride-count check in `MovementRead::validate`.
-    let spec = poot_kernelgen::MovementSpec::new;
-    let err = poot_kernelgen::movement_body(
-        "t",
-        &spec(
-            poot_kernelgen::LaneStorage::Elements { carrier: Ty::F32 },
-            vec![2, 3],
-            poot_kernelgen::MovementOp::Copy {
-                source: vec![3, 2, 1],
-                from: poot_kernelgen::Layout {
-                    strides: vec![1, 3, 1],
-                    offset: 0,
-                },
+    let spec = MovementSpec::new;
+    let err = try_gen(KernelRequest::Movement(spec(
+        poot_kernelgen::LaneStorage::Elements { carrier: Ty::F32 },
+        vec![2, 3],
+        poot_kernelgen::MovementOp::Copy {
+            source: vec![3, 2, 1],
+            from: Layout {
+                strides: vec![1, 3, 1],
+                offset: 0,
             },
-        ),
-        None,
-    )
+        },
+    )))
     .expect_err("out_shape rank 2 != layout rank 3");
     assert_eq!(
         err,
@@ -99,18 +120,14 @@ fn movement_family_rejects_rank_and_count_mismatches() {
         }
     );
     // Same family, concat's extent-sum contract (a different KernelGenError variant).
-    let err = poot_kernelgen::movement_body(
-        "t",
-        &spec(
-            poot_kernelgen::LaneStorage::BYTE_LANES,
-            vec![2, 4],
-            poot_kernelgen::MovementOp::Concat {
-                axis: 1,
-                inputs: vec![poot_kernelgen::MovementRead::contiguous(vec![2, 3])],
-            },
-        ),
-        None,
-    )
+    let err = try_gen(KernelRequest::Movement(spec(
+        poot_kernelgen::LaneStorage::BYTE_LANES,
+        vec![2, 4],
+        poot_kernelgen::MovementOp::Concat {
+            axis: 1,
+            inputs: vec![poot_kernelgen::MovementRead::contiguous(vec![2, 3])],
+        },
+    )))
     .expect_err("one input of extent 3 does not fill an axis of 4");
     assert_eq!(
         err,
@@ -131,19 +148,15 @@ fn movement_family_rejects_rank_and_count_mismatches() {
 #[test]
 fn a_layout_past_its_source_is_refused() {
     let storage = poot_kernelgen::LaneStorage::Elements { carrier: Ty::F32 };
-    let past = || poot_kernelgen::Layout::contiguous(&[2, 5]).sliced(1, 4);
-    let err = poot_kernelgen::movement_body(
-        "t",
-        &poot_kernelgen::MovementSpec::new(
-            storage.clone(),
-            vec![2, 3],
-            poot_kernelgen::MovementOp::Copy {
-                source: vec![2, 5],
-                from: past(),
-            },
-        ),
-        None,
-    )
+    let past = || Layout::contiguous(&[2, 5]).sliced(1, 4);
+    let err = try_gen(KernelRequest::Movement(MovementSpec::new(
+        storage.clone(),
+        vec![2, 3],
+        poot_kernelgen::MovementOp::Copy {
+            source: vec![2, 5],
+            from: past(),
+        },
+    )))
     .expect_err("columns 4..7 of a 5-wide source");
     assert_eq!(
         err,
@@ -154,22 +167,18 @@ fn a_layout_past_its_source_is_refused() {
             bound: 10,
         }
     );
-    let err = poot_kernelgen::movement_body(
-        "t",
-        &poot_kernelgen::MovementSpec::new(
-            storage,
-            vec![2, 3],
-            poot_kernelgen::MovementOp::Concat {
-                axis: 1,
-                inputs: vec![poot_kernelgen::MovementRead {
-                    shape: vec![2, 3],
-                    source: vec![2, 5],
-                    from: past(),
-                }],
-            },
-        ),
-        None,
-    )
+    let err = try_gen(KernelRequest::Movement(MovementSpec::new(
+        storage,
+        vec![2, 3],
+        poot_kernelgen::MovementOp::Concat {
+            axis: 1,
+            inputs: vec![poot_kernelgen::MovementRead {
+                shape: vec![2, 3],
+                source: vec![2, 5],
+                from: past(),
+            }],
+        },
+    )))
     .expect_err("the part reads past its source too");
     assert_eq!(
         err,
@@ -185,8 +194,15 @@ fn a_layout_past_its_source_is_refused() {
 #[test]
 fn rope_family_rejects_zero_rank_and_odd_rot() {
     // Mutation target: rope_dt's `r >= 1` rank check.
-    let err = poot_kernelgen::rope_dt("t", Ty::F32, &[], &[8], 8)
-        .expect_err("x_shape rank 0 has no last (head) dim");
+    let err = try_gen(KernelRequest::Rope(RopeKernelSpec {
+        dt: Ty::F32,
+        x_shape: vec![],
+        cos_shape: vec![8],
+        rot: 8,
+        numel: 1,
+        workgroup: Workgroup::Narrow,
+    }))
+    .expect_err("x_shape rank 0 has no last (head) dim");
     assert_eq!(
         err,
         KernelGenError::BelowMinimum {
@@ -197,7 +213,15 @@ fn rope_family_rejects_zero_rank_and_odd_rot() {
         }
     );
     // Same family, rot's evenness contract (a different KernelGenError variant).
-    let err = poot_kernelgen::rope_dt("t", Ty::F32, &[1, 4, 8], &[8], 7).expect_err("rot=7 is odd");
+    let err = try_gen(KernelRequest::Rope(RopeKernelSpec {
+        dt: Ty::F32,
+        x_shape: vec![1, 4, 8],
+        cos_shape: vec![8],
+        rot: 7,
+        numel: 32,
+        workgroup: Workgroup::Narrow,
+    }))
+    .expect_err("rot=7 is odd");
     assert_eq!(
         err,
         KernelGenError::NotDivisible {
@@ -212,18 +236,14 @@ fn rope_family_rejects_zero_rank_and_odd_rot() {
 #[test]
 fn concat_family_rejects_zero_inputs() {
     // Mutation target: the `inputs.is_empty()` check in `MovementSpec::validate`.
-    let err = poot_kernelgen::movement_body(
-        "t",
-        &poot_kernelgen::MovementSpec::new(
-            poot_kernelgen::LaneStorage::Elements { carrier: Ty::F32 },
-            vec![1],
-            poot_kernelgen::MovementOp::Concat {
-                axis: 0,
-                inputs: vec![],
-            },
-        ),
-        None,
-    )
+    let err = try_gen(KernelRequest::Movement(MovementSpec::new(
+        poot_kernelgen::LaneStorage::Elements { carrier: Ty::F32 },
+        vec![1],
+        poot_kernelgen::MovementOp::Concat {
+            axis: 0,
+            inputs: vec![],
+        },
+    )))
     .expect_err("concat needs at least one input");
     assert_eq!(
         err,
@@ -256,17 +276,8 @@ fn float_region_rejects_an_i32_leaf_outside_a_select_condition() {
         }],
         output: FusedInput::Step(StepId::new(0)),
     };
-    let layouts = vec![poot_kernelgen::Layout::contiguous(&[4]); 2];
-    let err = poot_kernelgen::fused_views(
-        "t",
-        &[4],
-        &[&[4], &[4]],
-        &layouts,
-        &read_as_float,
-        None,
-        poot_target::RoundingConversions::NONE,
-    )
-    .expect_err("an I32 leaf feeds a float Add");
+    let err = try_float_pointwise(&[4], &[&[4], &[4]], read_as_float)
+        .expect_err("an I32 leaf feeds a float Add");
     assert!(
         matches!(err, KernelGenError::IndexLeafOperand { leaf, .. } if leaf.index() == 0),
         "{err:?}"
@@ -285,17 +296,8 @@ fn float_region_rejects_an_i32_leaf_outside_a_select_condition() {
         }],
         output: FusedInput::Step(StepId::new(0)),
     };
-    let layouts = vec![poot_kernelgen::Layout::contiguous(&[4]); 3];
-    poot_kernelgen::fused_views(
-        "t",
-        &[4],
-        &[&[4], &[4], &[4]],
-        &layouts,
-        &as_condition,
-        None,
-        poot_target::RoundingConversions::NONE,
-    )
-    .expect("an I32 condition leaf beside two float branches");
+    try_float_pointwise(&[4], &[&[4], &[4], &[4]], as_condition)
+        .expect("an I32 condition leaf beside two float branches");
 
     // And a float leaf has no place in an exact-I32 region.
     let float_leaf = FusedKernel {
@@ -303,9 +305,19 @@ fn float_region_rejects_an_i32_leaf_outside_a_select_condition() {
         steps: vec![],
         output: FusedInput::Leaf(LeafId::new(0)),
     };
-    let layouts = vec![poot_kernelgen::Layout::contiguous(&[4])];
-    let err = poot_kernelgen::fused_i32_views_grid("t", &[4], &[&[4]], &layouts, &float_leaf, None)
-        .expect_err("an F32 leaf in an exact-I32 region");
+    let err = try_gen(KernelRequest::Pointwise(PointwiseSpec {
+        out_shape: vec![4],
+        numel: 4,
+        leaves: vec![ViewOperand {
+            shape: vec![4],
+            layout: Layout::contiguous(&[4]),
+        }],
+        kernel: float_leaf,
+        form: PointwiseForm::ExactI32 {
+            fold: Fold::flat(4),
+        },
+    }))
+    .expect_err("an F32 leaf in an exact-I32 region");
     assert!(
         matches!(
             err,
@@ -328,7 +340,6 @@ fn a_two_byte_float_is_only_ever_a_select_branch() {
     use poot_kernelgen::{
         FusedInput, FusedKernel, FusedScalarOp, LeafId, LeafTy, ScalarStep, StepId,
     };
-    let layouts = vec![poot_kernelgen::Layout::contiguous(&[4]); 3];
     let shapes: [&[usize]; 3] = [&[4], &[4], &[4]];
     let select = |leaf_tys: Vec<LeafTy>| FusedKernel {
         leaf_tys,
@@ -343,43 +354,18 @@ fn a_two_byte_float_is_only_ever_a_select_branch() {
         output: FusedInput::Step(StepId::new(0)),
     };
     for leaf in [LeafTy::BF16, LeafTy::F16] {
-        poot_kernelgen::fused_views(
-            "t",
-            &[4],
-            &shapes,
-            &layouts,
-            &select(vec![LeafTy::I32, leaf, leaf]),
-            None,
-            poot_target::RoundingConversions::NONE,
-        )
-        .expect("a select moves two-byte branches");
+        try_float_pointwise(&[4], &shapes, select(vec![LeafTy::I32, leaf, leaf]))
+            .expect("a select moves two-byte branches");
     }
     let mixed = select(vec![LeafTy::I32, LeafTy::BF16, LeafTy::F16]);
-    let err = poot_kernelgen::fused_views(
-        "t",
-        &[4],
-        &shapes,
-        &layouts,
-        &mixed,
-        None,
-        poot_target::RoundingConversions::NONE,
-    )
-    .expect_err("branches of two types");
+    let err = try_float_pointwise(&[4], &shapes, mixed).expect_err("branches of two types");
     assert!(
         matches!(err, KernelGenError::NarrowOperand { .. }),
         "{err:?}"
     );
     let float_and_narrow = select(vec![LeafTy::I32, LeafTy::BF16, LeafTy::F32]);
-    let err = poot_kernelgen::fused_views(
-        "t",
-        &[4],
-        &shapes,
-        &layouts,
-        &float_and_narrow,
-        None,
-        poot_target::RoundingConversions::NONE,
-    )
-    .expect_err("a two-byte and an F32 branch");
+    let err = try_float_pointwise(&[4], &shapes, float_and_narrow)
+        .expect_err("a two-byte and an F32 branch");
     assert!(
         matches!(err, KernelGenError::NarrowOperand { .. }),
         "{err:?}"
@@ -395,16 +381,8 @@ fn a_two_byte_float_is_only_ever_a_select_branch() {
         }],
         output: FusedInput::Step(StepId::new(0)),
     };
-    let err = poot_kernelgen::fused_views(
-        "t",
-        &[4],
-        &shapes[..2],
-        &layouts[..2],
-        &arithmetic,
-        None,
-        poot_target::RoundingConversions::NONE,
-    )
-    .expect_err("a two-byte leaf feeds an Add");
+    let err = try_float_pointwise(&[4], &shapes[..2], arithmetic)
+        .expect_err("a two-byte leaf feeds an Add");
     assert!(
         matches!(err, KernelGenError::NarrowOperand { .. }),
         "{err:?}"
@@ -420,7 +398,6 @@ fn float_region_rejects_a_cast_of_a_float_operand_and_mixed_arithmetic() {
     use poot_kernelgen::{
         FusedInput, FusedKernel, FusedScalarOp, LeafId, LeafTy, ScalarStep, StepId,
     };
-    let layouts = vec![poot_kernelgen::Layout::contiguous(&[4]); 2];
     let cast_of_float = FusedKernel {
         leaf_tys: vec![LeafTy::F32],
         steps: vec![ScalarStep {
@@ -429,16 +406,8 @@ fn float_region_rejects_a_cast_of_a_float_operand_and_mixed_arithmetic() {
         }],
         output: FusedInput::Step(StepId::new(0)),
     };
-    let err = poot_kernelgen::fused_views(
-        "t",
-        &[4],
-        &[&[4]],
-        &layouts[..1],
-        &cast_of_float,
-        None,
-        poot_target::RoundingConversions::NONE,
-    )
-    .expect_err("a cast of an f32 leaf has no meaning");
+    let err = try_float_pointwise(&[4], &[&[4]], cast_of_float)
+        .expect_err("a cast of an f32 leaf has no meaning");
     assert!(
         matches!(err, KernelGenError::IndexCastOperand { step: 0, .. }),
         "{err:?}"
@@ -466,17 +435,8 @@ fn float_region_rejects_a_cast_of_a_float_operand_and_mixed_arithmetic() {
         ],
         output: FusedInput::Step(StepId::new(1)),
     };
-    let layouts = vec![poot_kernelgen::Layout::contiguous(&[4]); 3];
-    let err = poot_kernelgen::fused_views(
-        "t",
-        &[4],
-        &[&[4], &[4], &[4]],
-        &layouts,
-        &mixed,
-        None,
-        poot_target::RoundingConversions::NONE,
-    )
-    .expect_err("an I32 step feeds a float Add");
+    let err = try_float_pointwise(&[4], &[&[4], &[4], &[4]], mixed)
+        .expect_err("an I32 step feeds a float Add");
     assert!(
         matches!(err, KernelGenError::NarrowOperand { .. }),
         "{err:?}"

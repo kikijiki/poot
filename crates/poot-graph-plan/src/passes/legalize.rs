@@ -39,10 +39,10 @@ use std::collections::{HashMap, HashSet};
 use poot_target::dram_channels::DramChannels;
 use poot_target::{Backend, DeviceCaps, TargetId};
 
-use poot_graph_ir::graph::{Atom, EditError, Eqn, Graph, LayerIndex, Storage, ValueId, ValueMeta};
-use poot_graph_ir::op::OpKind;
+use poot_graph_ir::OpKind;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::MASK_HIDDEN;
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::{Atom, EditError, Eqn, Graph, LayerIndex, Storage, ValueId, ValueMeta};
 use poot_graph_ir::{
     ComputedConst, ContractionRows, ElementwiseBinOp, KeyLayout, MaskOperand, OperandPrecision,
     Scalar, StateRole, WeightRef,
@@ -51,9 +51,10 @@ use poot_quant::PackedWeight;
 use poot_tensor::DType;
 
 use super::GraphBudget;
+use crate::compile::ExpansionError;
 use crate::multi_device::residency::StageHomes;
 use crate::state_commit::state_storage_refusal;
-use crate::{CompileError, CompileLimits, ExpansionError, PlanError};
+use crate::{CompileError, CompileLimits, PlanError};
 use poot_graph_ir::ValueTable;
 
 /// The stage name an expansion refusal reports.
@@ -130,18 +131,15 @@ fn staged_split(
     new_consts: &[ValueId],
 ) -> Result<Graph, EditError> {
     let mut staged = g.edit();
-    *staged.values_mut() = values;
-    *staged.eqns_mut() = eqns;
-    staged.inputs_mut().extend_from_slice(new_consts);
-    staged.consts_mut().extend_from_slice(new_consts);
+    staged.replace_values_and_eqns(values, eqns);
+    staged.register_const_inputs(new_consts);
     super::dce(&staged.commit()?)
 }
 
 /// `split` with the constants in `dropped` no longer declared as inputs or constants.
 fn without_consts(split: &Graph, dropped: &HashSet<ValueId>) -> Result<Graph, EditError> {
     let mut out = split.edit();
-    out.inputs_mut().retain(|id| !dropped.contains(id));
-    out.consts_mut().retain(|id| !dropped.contains(id));
+    out.retain_inputs(|id| !dropped.contains(&id));
     out.commit()
 }
 
@@ -1157,10 +1155,8 @@ pub(crate) fn pad_kv_extents(
         budget.push_eqn(STAGE, &mut eqns, eqn)?;
     }
     let mut edit = g.edit();
-    *edit.values_mut() = values;
-    *edit.eqns_mut() = eqns;
-    edit.inputs_mut().extend_from_slice(&new_consts);
-    edit.consts_mut().extend_from_slice(&new_consts);
+    edit.replace_values_and_eqns(values, eqns);
+    edit.register_const_inputs(&new_consts);
     Ok(edit.commit().map_err(LegalizeError::from)?)
 }
 
@@ -1248,8 +1244,8 @@ mod tests {
     use super::*;
 
     use poot_graph_ir::Builder;
-    use poot_graph_ir::graph::Slot;
-    use poot_graph_ir::types::TensorType;
+    use poot_graph_ir::Slot;
+    use poot_graph_ir::TensorType;
     use poot_tensor::DType;
     use poot_weights::{WeightId, WeightRole};
 
@@ -1491,10 +1487,8 @@ mod tests {
             let out = b.matmul(x, wt).unwrap();
             // a second reader of the same transpose that is not a matmul keeps it live.
             let out = if share {
-                let s = b
-                    .reduce(poot_graph_ir::op::RedOp::Sum, wt, 0, true)
-                    .unwrap();
-                b.binary(poot_graph_ir::op::ElementwiseBinOp::Add, out, s)
+                let s = b.reduce(poot_graph_ir::RedOp::Sum, wt, 0, true).unwrap();
+                b.binary(poot_graph_ir::ElementwiseBinOp::Add, out, s)
                     .unwrap()
             } else {
                 out
@@ -1644,13 +1638,11 @@ mod tests {
         // A dead oversized const: declared in `values`/`inputs`/`consts`, referenced by no eqn, no
         // output, no state - exactly what `dce` leaves behind (it never touches these tables).
         let mut edit = traced.edit();
-        let dead = edit.values_mut().push(ValueMeta::new(
+        edit.push_const_input(ValueMeta::new(
             TensorType::f32(vec![4096, 200_000]), // ~3.05 GB, unreachable
             Storage::Const,
             Some("dead.weight".to_string()),
         ));
-        edit.inputs_mut().push(dead);
-        edit.consts_mut().push(dead);
         let g = edit.commit().unwrap();
 
         let caps = caps_with_limit(2_147_483_647);

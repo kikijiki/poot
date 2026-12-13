@@ -80,26 +80,9 @@ fn live_length(g: &Graph, len: ValueId) -> i32 {
         "the live length derives from the position input alone"
     );
     let mut draft = GraphEdit::new();
-    *draft.values_mut() = g.values().clone();
-    *draft.eqns_mut() = keep;
-    *draft.inputs_mut() = g
-        .inputs()
-        .iter()
-        .copied()
-        .filter(|id| needed.contains(id))
-        .collect();
-    *draft.slots_mut() = g
-        .slots()
-        .iter()
-        .copied()
-        .filter(|(id, _)| needed.contains(id))
-        .collect();
-    *draft.consts_mut() = g
-        .consts()
-        .iter()
-        .copied()
-        .filter(|id| needed.contains(id))
-        .collect();
+    draft.copy_tables_from(g);
+    draft.set_eqns(keep);
+    draft.retain_inputs(|id| needed.contains(&id));
     draft.set_result(len);
     let pruned = draft.commit().expect("the length slice is a graph");
     let inputs = HashMap::from([(*pos, Value::from(HostTensor::i32(vec![1, 1], vec![POS])))]);

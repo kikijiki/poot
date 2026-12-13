@@ -13,7 +13,7 @@
 //! ([`poot_quant::PackedWeight::slab_words`], the per-expert word padding of the uploaded table).
 
 use poot_kernel_ir::{BinOp, Body, Local, Ty};
-use poot_quant::format::OperandStorage;
+use poot_quant::OperandStorage;
 
 use super::decode_plan::DecodePlan;
 use super::planar::{PlanarPlan, PlanarRow};
@@ -115,7 +115,7 @@ impl Decode {
 /// decoding weight row `n` of that slab.
 pub(super) fn indexed_register_tiled(
     name: &str,
-    format: poot_quant::format::WeightFormat,
+    format: poot_quant::WeightFormat,
     launch: TiledLaunch,
     epilogue: Option<&Epilogue>,
     read: ProductRead,
@@ -217,8 +217,8 @@ pub(super) fn indexed_register_tiled(
 /// multiply (POOT-1505): the run [`indexed_register_tiled`] stages, emitted alone and counted by
 /// [`crate::contraction::held_registers`] (the reads the round issues ahead of the multiply that its decode reads
 /// after it). A descriptor the decode emitter cannot state is its typed [`KernelGenError`].
-pub fn packed_run_held_registers(
-    format: poot_quant::format::WeightFormat,
+pub(crate) fn packed_run_held_registers(
+    format: poot_quant::WeightFormat,
     run: usize,
 ) -> Result<u32, KernelGenError> {
     let stub = emit_stub_run(format, run, false)?;
@@ -233,7 +233,7 @@ pub fn packed_run_held_registers(
 /// live from its issue until its decode and a deeper pipeline multiplies by its depth. A run that reads each
 /// element where it decodes it carries only the factors it shares.
 pub(crate) fn packed_run_carried_registers(
-    format: poot_quant::format::WeightFormat,
+    format: poot_quant::WeightFormat,
     run: usize,
 ) -> Result<u32, KernelGenError> {
     let stub = emit_stub_run(format, run, true)?;
@@ -253,7 +253,7 @@ struct StubRun {
 /// One run of `format` emitted alone over stub parameters: its statements, the locals they declare and, when
 /// `loads_only`, the locals the run's loads return (otherwise the whole run is emitted and none are).
 fn emit_stub_run(
-    format: poot_quant::format::WeightFormat,
+    format: poot_quant::WeightFormat,
     run: usize,
     loads_only: bool,
 ) -> Result<StubRun, KernelGenError> {
@@ -334,7 +334,7 @@ mod tests {
     use std::sync::Arc;
 
     use poot_kernel_ir::interp::{Buffer, run};
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_quant::test_support::formats::packed_formats;
     use poot_quant::{PackedPayload, PackedStack, packed_source_words};
 

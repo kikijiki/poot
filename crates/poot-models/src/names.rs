@@ -15,7 +15,7 @@ pub(crate) mod gguf;
 
 /// Where a role's tensor sits in the checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TensorSource {
+pub(crate) enum TensorSource {
     /// A model-level tensor, by its checkpoint name.
     Tensor(&'static str),
     /// A model-level linear projection with stem `s`: stored dense as `{s}.weight`, or packed under
@@ -55,7 +55,7 @@ pub enum TensorSource {
 
 /// Which rows of a fused projection a role reads, in the fused tensor's row order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FusedPart {
+pub(crate) enum FusedPart {
     /// `q | k | v` along the rows: the query, key or value rows.
     Q,
     /// The key rows.
@@ -70,20 +70,20 @@ pub enum FusedPart {
 
 /// The row counts the fused parts of a config split into (see [`FusedPart`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FusedDims {
+pub(crate) struct FusedDims {
     /// Query rows: `heads * head_dim`.
-    pub q: usize,
+    pub(crate) q: usize,
     /// Key (and value) rows: `kv_heads * head_dim`.
-    pub kv: usize,
+    pub(crate) kv: usize,
     /// Rows of the gate (and of the up) projection.
-    pub inter: usize,
+    pub(crate) inter: usize,
     /// Rows per attention head, for the rows a [`TensorSource::PairedHeads`] reads.
-    pub head_dim: usize,
+    pub(crate) head_dim: usize,
 }
 
 impl FusedDims {
     /// A family with no fused projection.
-    pub const NONE: Self = Self {
+    pub(crate) const NONE: Self = Self {
         q: 0,
         kv: 0,
         inter: 0,
@@ -104,7 +104,7 @@ impl FusedDims {
 /// Whether a checkpoint must carry a row's tensor. An optional row that is absent is left out of
 /// the map (a bias a family does not have); the family decides what an absent role means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Presence {
+pub(crate) enum Presence {
     /// The checkpoint must carry the tensor; its absence is a typed missing-weight error.
     Required,
     /// The tensor may be absent (a bias a family does not have).
@@ -117,13 +117,13 @@ pub enum Presence {
 
 /// One role of a family's name table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NameRow {
+pub(crate) struct NameRow {
     /// The typed role this row maps.
-    pub role: WeightRole,
+    pub(crate) role: WeightRole,
     /// Where the role's tensor sits in the checkpoint.
-    pub source: TensorSource,
+    pub(crate) source: TensorSource,
     /// Whether the checkpoint must carry it.
-    pub presence: Presence,
+    pub(crate) presence: Presence,
 }
 
 impl NameRow {
@@ -481,46 +481,46 @@ fn check_head(
 /// Where the routed layers of a model keep their weights.
 #[derive(Clone, Copy)]
 pub(crate) struct MoeLayers<'a> {
-    pub names: &'a MoeNames,
+    pub(crate) names: &'a MoeNames,
     /// Per layer: routed (router and experts) or dense (the plain gated feed-forward).
-    pub sparse: &'a [bool],
-    pub experts: usize,
+    pub(crate) sparse: &'a [bool],
+    pub(crate) experts: usize,
 }
 
 /// A routed layer's checkpoint names, each relative to `prefix` and the layer index.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MoeNames {
-    pub prefix: &'static str,
+    pub(crate) prefix: &'static str,
     /// The router's linear stem (`.mlp.gate`).
-    pub router: &'static str,
+    pub(crate) router: &'static str,
     /// The router's bias tensor, when the family has one.
-    pub router_bias: Option<&'static str>,
+    pub(crate) router_bias: Option<&'static str>,
     /// The always-active shared expert's three linear stems, when the family has one.
-    pub shared: Option<SharedNames>,
-    pub experts: &'static [ExpertNames],
+    pub(crate) shared: Option<SharedNames>,
+    pub(crate) experts: &'static [ExpertNames],
 }
 
 /// A shared expert's gate, up and down linear stems, relative to `prefix` and the layer index, and
 /// the stem of its scalar gate (`[1, width]` or `[width]`) when the family gates it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SharedNames {
-    pub gate: &'static str,
-    pub up: &'static str,
-    pub down: &'static str,
-    pub scalar_gate: Option<&'static str>,
+    pub(crate) gate: &'static str,
+    pub(crate) up: &'static str,
+    pub(crate) down: &'static str,
+    pub(crate) scalar_gate: Option<&'static str>,
 }
 
 /// One expert projection's checkpoint names.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ExpertNames {
-    pub proj: ExpertProj,
+    pub(crate) proj: ExpertProj,
     /// One tensor holding every expert (`.ffn_gate_exps.weight`), or the per-expert owners a
     /// packed reader makes of it (`{stack}.{e}`).
-    pub stack: Option<&'static str>,
+    pub(crate) stack: Option<&'static str>,
     /// One tensor per expert, named `{before}{e}{after}` (`.mlp.experts.` and `.gate_proj.weight`).
-    pub each: Option<(&'static str, &'static str)>,
+    pub(crate) each: Option<(&'static str, &'static str)>,
     /// The bias stack `[experts, out]`, when the family has one.
-    pub bias: Option<&'static str>,
+    pub(crate) bias: Option<&'static str>,
 }
 
 /// Where one expert projection of one layer was found in the store.
@@ -898,7 +898,7 @@ impl<'s> TensorRows<'s> {
 mod tests {
     use std::sync::Arc;
 
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_quant::weights::{DenseWeight, WeightEntry};
     use poot_quant::{PackedPayload, PackedWeight, SourceRole};
     use poot_tensor::DType;

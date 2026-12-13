@@ -1,3 +1,10 @@
+#![cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "ADR-0113: recognize_packed_* are re-exported only under test-support; production runs through compile"
+    )
+)]
 use super::{Atom, EditError, Eqn, Graph, HashMap, HashSet, OpKind, Storage, ValueId, with_eqns};
 use poot_graph_ir::{ContractionRows, Slot, ValueTable};
 /// Names the packed equation a [`PackedDequantProductionError`] is about, for its message.
@@ -6,7 +13,7 @@ pub struct PackedDequantErrorContext {
     /// The equation's output value.
     pub value: ValueId,
     /// The packed weight format of the equation's descriptor.
-    pub format: poot_quant::format::WeightFormat,
+    pub format: poot_quant::WeightFormat,
     /// The dense `[out, k]` shape the descriptor stands for.
     pub logical_shape: [usize; 2],
 }
@@ -487,7 +494,7 @@ fn claim_through(
         rows: ContractionRows::Blocks(blocks),
         precision: poot_graph_ir::OperandPrecision::Exact,
     };
-    let inputs: Vec<poot_graph_ir::types::TensorType> = std::iter::once(g.aval(activation).clone())
+    let inputs: Vec<poot_graph_ir::TensorType> = std::iter::once(g.aval(activation).clone())
         .chain(sources.iter().map(|&source| g.aval(source).clone()))
         .collect();
     if op.infer(&inputs).ok().as_ref() != Some(g.aval(g.eqns()[root].out)) {
@@ -707,7 +714,7 @@ pub fn recognize_packed_row_gathers(g: &Graph) -> Result<Graph, EditError> {
             continue;
         };
         let op = OpKind::PackedRowGather { descriptor };
-        let inputs: Vec<poot_graph_ir::types::TensorType> = sources
+        let inputs: Vec<poot_graph_ir::TensorType> = sources
             .iter()
             .chain(std::iter::once(&ids))
             .map(|&value| g.aval(value).clone())
@@ -836,9 +843,9 @@ mod tests {
     use crate::passes::DType;
     use crate::passes::ValueMeta;
     use poot_graph_ir::Builder;
-    use poot_graph_ir::types::TensorType;
+    use poot_graph_ir::TensorType;
     use poot_quant::PackedWeight;
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
 
     fn descriptor() -> PackedWeight {
         PackedWeight::try_new(WeightFormat::E2m1Row32, [3, 64]).unwrap()
@@ -877,30 +884,30 @@ mod tests {
 
         let y = canonical.result();
         poot_graph_ir::test_support::graph_fixtures::derive(&canonical, |g| {
-            let xt = g.values_mut().push(ValueMeta::new(
+            let xt = g.push_value(ValueMeta::new(
                 TensorType::f32(vec![activation_shape[1], activation_shape[0]]),
                 Storage::Device,
                 None,
             ));
-            let wx = g.values_mut().push(ValueMeta::new(
+            let wx = g.push_value(ValueMeta::new(
                 TensorType::f32(vec![dequant_shape[0], activation_shape[0]]),
                 Storage::Device,
                 None,
             ));
-            g.eqns_mut().truncate(1);
-            g.eqns_mut().push(Eqn {
+            g.truncate_eqns(1);
+            g.push_eqn(Eqn {
                 op: OpKind::Transpose { perm: vec![1, 0] },
                 inputs: vec![Atom::Value(activation)],
                 out: xt,
                 layer: None,
             });
-            g.eqns_mut().push(Eqn {
+            g.push_eqn(Eqn {
                 op: OpKind::matmul(),
                 inputs: vec![Atom::Value(dequant), Atom::Value(xt)],
                 out: wx,
                 layer: None,
             });
-            g.eqns_mut().push(Eqn {
+            g.push_eqn(Eqn {
                 op: OpKind::Transpose { perm: vec![1, 0] },
                 inputs: vec![Atom::Value(wx)],
                 out: y,
@@ -965,11 +972,11 @@ mod tests {
             "fixture has no named value, so clearing names would prove nothing"
         );
         let g = poot_graph_ir::test_support::graph_fixtures::derive(&named, |draft| {
-            for value in draft.values_mut().iter_mut() {
+            draft.for_each_value_mut(|_, value| {
                 value
                     .clear_name()
                     .expect("the fixture's values are plain named ones");
-            }
+            });
         })
         .unwrap();
         let recognized = prepare_packed_dequant_production(&g).unwrap();
@@ -1003,8 +1010,7 @@ mod tests {
     /// declines and production leaves the dequant unrecognized). Restored.
     #[test]
     fn canonical_chain_is_recognized_for_a_one_source_block_format() {
-        let descriptor =
-            PackedWeight::try_new(poot_quant::format::WeightFormat::Q4_0, [3, 64]).unwrap();
+        let descriptor = PackedWeight::try_new(poot_quant::WeightFormat::Q4_0, [3, 64]).unwrap();
         assert_eq!(descriptor.sources(), vec![poot_quant::SourceRole::Blocks]);
 
         let b = Builder::for_tests();

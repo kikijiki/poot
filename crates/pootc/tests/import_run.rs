@@ -1205,8 +1205,24 @@ fn imported_kernel_matches_kernelgen_reduce_last() {
         let rows = x.len() / cols;
 
         // kernelgen's per-shape reduce_last -> SPIR-V.
-        let body =
-            poot_kernelgen::reduce_last_dt("rl", poot_kernel_ir::Ty::F32, BinOp::Add, cols, 0.0);
+        let limits = poot_kernelgen::BodyLimits {
+            max_instructions: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+            max_locals: std::num::NonZeroUsize::new(1 << 12).unwrap(),
+        };
+        let body = poot_kernelgen::generate(
+            &poot_kernelgen::KernelRequest::Row(poot_kernelgen::RowSpec::ReduceLast {
+                dt: poot_kernel_ir::Ty::F32,
+                op: BinOp::Add,
+                cols,
+                init_bits: 0.0f32.to_bits(),
+                numel: rows,
+                workgroup: poot_kernelgen::Workgroup::Narrow,
+            }),
+            &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+            &limits,
+        )
+        .unwrap()
+        .body;
         let kg_path = std::env::temp_dir().join(format!("pootc_kg_rl_{cols}.spv"));
         let kg_artifact =
             poot_codegen::compile_kernel(&body, poot_target::Backend::SpirvVulkan, &kg_path)

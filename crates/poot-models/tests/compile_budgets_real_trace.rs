@@ -39,7 +39,7 @@ fn a_real_model_trace_under_explicit_limits_reaches_compile_and_each_budget_refu
     let entry = registry
         .entries()
         .iter()
-        .find(|entry| entry.family == poot_models::qwen2::model::FAMILY)
+        .find(|entry| entry.family == poot_models::model::FamilyKey::new("qwen2"))
         .copied()
         .expect("qwen2 is shipped");
     let fixture = poot_models::test_support::family_fixtures::base(entry.family);

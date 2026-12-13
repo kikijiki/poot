@@ -8,8 +8,8 @@
 //! lineage: jaxpr / DynamicJaxprTrace.
 
 pub mod analysis;
-pub mod budget;
-pub mod builder;
+mod budget;
+mod builder;
 #[cfg(test)]
 mod builder_budget_tests;
 /// A constant table defined outside the IR, as a graph names it.
@@ -17,64 +17,56 @@ mod computed_table;
 /// Composite ops defined by their decomposition into primitives (Card 556, ADR-0101 tier 1).
 #[cfg(any(test, feature = "test-support"))]
 pub mod decompose;
-pub mod error;
-pub mod graph;
+mod error;
+mod graph;
 /// The canonical in-graph index-bounds guard and its validation witness (card 372c).
-pub mod index_guard;
-pub mod op;
+mod index_guard;
+mod op;
 #[cfg(test)]
 mod operand_dtype_tests;
 pub mod ops;
 /// Graph constant names and source types of a packed linear: the `{linear_id}.packed_weight_source` /
 /// `{linear_id}.packed_scale_source` spelling and the scale byte width each carrier is shaped by.
-pub mod packed_source;
+mod packed_source;
 /// The declared narrowing of the ops that multiply two float operands, and the driver policy that selects it.
-pub mod precision;
+mod precision;
 /// The interval analysis of I32 values and the declared slot ranges it starts from (POOT-726).
-pub mod range;
+mod range;
 /// The checked forward write map of an in-place row write.
 mod slot_map;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
-pub mod types;
-pub mod weight_ref;
+mod types;
+mod weight_ref;
 
 pub use budget::{AllocationSite, Attempted, BudgetResource, TraceBudgetExceeded, TraceLimits};
-#[cfg(any(test, feature = "test-support"))]
-pub use budget::{Charged, Ledger, LedgerEvent, Reservation};
-#[cfg(any(test, feature = "test-support"))]
-pub use builder::append::{
-    AppendError, BuilderAppendAccounting, BuilderAppendPlan, BuilderValueNamespace,
-    PreparedBuilderAppend, StagedSite,
-};
-pub use builder::{Builder, LayerScope, Outputs, ScanResult, Traced, WitnessDeclaration};
+pub use builder::{Builder, Outputs, Resumed, ScanResult, Traced};
 pub use computed_table::{ConstTable, TableConst};
-pub use error::{
-    BuilderCollection, BuilderError, FusedOperandReason, GraphValidationError, Requirement,
-    ScanReason, ShapeError, SideOutputReason,
-};
+pub use error::{BuilderError, GraphValidationError, Requirement, ShapeError};
 pub use graph::{
-    Atom, BoundaryId, ComputedConst, EditError, Eqn, ExecutionValidationFailure, Export, Graph,
-    GraphEdit, GraphOutput, LayerIndex, LayerOrderError, LayerRuns, LayerTagError,
-    MAX_VALIDATION_PACKET_BYTES, OutputKind, OwnedSlot, RenameError, Slot, SlotKey, StatePair,
-    StatePolicy, StateRole, StateRows, Storage, ValidationId, ValidationPacketEntry,
-    ValidationPacketError, ValidationPacketLayout, ValueId, ValueMeta, ValueTable, Witness,
+    Atom, BoundaryId, ComputedConst, EditError, Eqn, Export, Graph, GraphEdit, LayerIndex,
+    LayerTagError, OwnedSlot, Slot, SlotKey, StatePolicy, StateRole, StateRows, Storage,
+    ValidationId, ValidationPacketError, ValidationPacketLayout, ValueId, ValueMeta, ValueTable,
     WitnessLedger,
 };
-pub use index_guard::{
-    GuardValues, GuardedIndex, IndexGuardEmitError, IndexGuardError, emit_index_guard,
-};
+pub use index_guard::{GuardValues, IndexGuardEmitError, IndexGuardError, emit_index_guard};
 pub use op::{
-    AttentionAttrs, BlockTopKAttrs, BlockTopKLayout, ContractionRows, ElementwiseBinOp,
-    ElementwiseUnOp, ExpertGrouping, ExpertRows, KeyLayout, KvBound, LaneId, LocalId, MaskOperand,
-    OpClass, OpKind, RedOp, ScanAttrs, ScanFamily, ScanLayout, SelectedAttentionAttrs,
-    SelectedAttentionLayout, SinkOperand, StableRankAttrs,
+    AttentionAttrs, BlockTopKAttrs, ContractionHead, ContractionRows, ElementwiseBinOp,
+    ElementwiseUnOp, ExpertGrouping, ExpertRows, FusedOp, FusedOperand, FusedRegion, FusedStep,
+    KeyLayout, KvBound, LaneId, LocalId, MASKED_LOGIT, MaskOperand, OpClass, OpKind, RedOp,
+    RowRegion, RowStep, SampleRule, ScanAttrs, ScanFamily, ScanLayout, SelectedAttentionAttrs,
+    SinkOperand, StableRankAttrs, gumbel_noise, random_uniform_at,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use packed_source::packed_source_constants;
 pub use packed_source::{PackedSourceName, packed_source_type, packed_stack_source_type};
 pub use precision::{FragmentDtype, MatmulPrecision, OperandPrecision};
 pub use range::{IndexRange, RangeFacts, ValueBound, value_ranges};
 pub use slot_map::{ForwardSlotMap, SlotMapError};
-pub use types::{Operands, Scalar, TensorType};
+pub use types::{DTypeClass, DTypeClassExt, Operands, Scalar, TensorType};
 pub use weight_ref::WeightRef;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use {
+    graph::{ExecutionValidationFailure, MAX_VALIDATION_PACKET_BYTES, RenameError},
+    op::{BlockTopKLayout, SelectedAttentionLayout, hash32},
+    packed_source::packed_source_constants,
+};

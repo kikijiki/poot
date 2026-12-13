@@ -2,10 +2,10 @@
 
 use crate::{EvalOptions, Value, eval};
 use poot_blocks::moe::top_k_gate;
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ValueId;
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{ElementwiseBinOp, RedOp};
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::{ElementwiseBinOp, RedOp};
 use poot_tensor::DType;
 use poot_tensor::HostTensor;
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ use poot_test_util::assert_close_rel;
 fn arg_top_k_matches_per_row_rank_inversion() {
     // spec 136 P1: ArgTopK batches the inverted rank `[0..k]` (`moe_sparse`) over leading dims. E=32 and k=4 with a batch
     // of L=6 rows, so leading-dim batching is exercised.
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     let (l, e, k) = (6usize, 32usize, 4usize);
 
     // This ArgTopK inversion fixture uses distinct per-row logits. Stable tied routing is covered by
@@ -40,18 +40,10 @@ fn arg_top_k_matches_per_row_rank_inversion() {
     let q = br.broadcast(qsrc, vec![l, e, e]).unwrap();
     let ge = br.binary(ElementwiseBinOp::Ge, p, q).unwrap();
     let gt = br
-        .binary_scalar(
-            ElementwiseBinOp::Mul,
-            ge,
-            poot_graph_ir::types::Scalar::F32(-1.0),
-        )
+        .binary_scalar(ElementwiseBinOp::Mul, ge, poot_graph_ir::Scalar::F32(-1.0))
         .unwrap();
     let gt = br
-        .binary_scalar(
-            ElementwiseBinOp::Add,
-            gt,
-            poot_graph_ir::types::Scalar::F32(1.0),
-        )
+        .binary_scalar(ElementwiseBinOp::Add, gt, poot_graph_ir::Scalar::F32(1.0))
         .unwrap();
     let rank = br.reduce(RedOp::Sum, gt, 2, false).unwrap(); // [L, E]
     let lgi = lg.id();
@@ -422,7 +414,7 @@ fn moe_grouped_matches_dense() {
     // batching (rank[L,E], ArgTopK[L,k], gate-selection one-hot, flatten to M=L*k). Distinct router logits; the
     // deterministic table below covers tied routes.
     use poot_blocks::moe::{MoeDims, MoeTensors, moe_dense, moe_grouped};
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     let (l, e, k, h, i) = (4usize, 8usize, 2usize, 4usize, 3usize);
 
     // shared weights, bound by const name into both graphs (same convention as moe_sparse_matches_dense).

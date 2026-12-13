@@ -7,7 +7,7 @@
 //! `(r * 16 + nibble) % modulus` with `r < modulus`, so intermediates stay below `16 * modulus`. A
 //! modulus under 2^28 therefore never overflows a u32 lane (checked by `u64_rem_u32`).
 
-use poot_graph_ir::error::Requirement;
+use poot_graph_ir::Requirement;
 use poot_graph_ir::{Builder, BuilderError, ElementwiseBinOp, Scalar, TensorType, Traced};
 use poot_tensor::DType;
 

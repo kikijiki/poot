@@ -8,8 +8,8 @@
 //!
 //! Value-preserving: every consumer of the folded value reads the same elements it read before.
 
-use poot_graph_ir::graph::{ComputedConst, EditError, Graph, Storage, ValueId};
-use poot_graph_ir::op::OpKind;
+use poot_graph_ir::OpKind;
+use poot_graph_ir::{ComputedConst, EditError, Eqn, Graph, ValueId};
 
 /// Rewrite every `OpKind::Iota { len, dtype }` into a [`Storage::Computed`] graph constant and drop its
 /// equation. The folded value stays the same [`ValueId`](poot_graph_ir::ValueId), so consumers need no rewiring.
@@ -41,23 +41,22 @@ pub fn fold_iota(g: &Graph) -> Result<Graph, EditError> {
     }
     let mut edit = g.edit();
     for &(value, constant) in &folded {
-        edit.values_mut()[value].storage = Storage::Computed(constant);
+        edit.make_computed_const(value, constant);
     }
-    edit.eqns_mut()
-        .retain(|eqn| !matches!(eqn.op, OpKind::Iota { .. }));
-    for &(value, _) in &folded {
-        edit.inputs_mut().push(value);
-        edit.consts_mut().push(value);
-    }
+    let retained: Vec<Eqn> = edit
+        .eqns()
+        .iter()
+        .filter(|eqn| !matches!(eqn.op, OpKind::Iota { .. }))
+        .cloned()
+        .collect();
+    edit.set_eqns(retained);
     edit.commit()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use poot_graph_ir::Builder;
-    use poot_graph_ir::graph::Atom;
-    use poot_graph_ir::op::ElementwiseBinOp;
+    use poot_graph_ir::{Atom, Builder, ElementwiseBinOp, Storage};
 
     fn iota_count(g: &Graph, len: usize) -> usize {
         g.eqns()

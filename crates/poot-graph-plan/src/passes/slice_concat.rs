@@ -14,8 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use poot_graph_ir::graph::{Atom, EditError, Eqn, Graph, ValueId};
-use poot_graph_ir::op::OpKind;
+use poot_graph_ir::OpKind;
+use poot_graph_ir::{Atom, EditError, Eqn, Graph, ValueId};
 
 use super::with_eqns;
 

@@ -66,5 +66,6 @@ just perf-page-regen
 
 `just bench-record <backend> <model> <workload>` takes `decode-128`, `prefill-1k` and `decode-curve`.
 `just bench-compare` judges a new set of repeats against the committed one with the harness's noise-aware comparator.
+`python3 benchmarks/harness/bench.py plan-cells --json` lists missing or unverified matrix cells per manifest GPU class, and `poot-orchestrator plan --simulate` dry-runs the cloud pod schedule locally without contacting RunPod.
 
 </details>

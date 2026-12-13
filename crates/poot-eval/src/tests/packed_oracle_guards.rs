@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use poot_graph_ir::{Builder, PackedSourceName, TensorType, packed_source_constants};
-use poot_quant::format::{ScaleEncoding, WeightFormat};
 use poot_quant::{PackedComponentRef, PackedPayload, PackedWeight, PlanarRole, SourceRole};
+use poot_quant::{ScaleEncoding, WeightFormat};
 
 use crate::{EvalError, PackedEvalError, Value};
 use poot_graph_ir::{ValueId, ValueTable};

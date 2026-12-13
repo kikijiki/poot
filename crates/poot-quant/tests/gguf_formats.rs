@@ -4,9 +4,9 @@
 
 use std::collections::BTreeSet;
 
-use poot_quant::format::{FieldEncoding, OperandRole, OperandStorage, WeightFormat};
 use poot_quant::test_support::formats::GGUF_FORMATS;
 use poot_quant::test_support::packed::every_field_blocks;
+use poot_quant::{FieldEncoding, OperandRole, OperandStorage, WeightFormat};
 
 /// The quantized GGUF formats: every listed block format with a `Scale` operand (the dense dtypes have none).
 fn quantized_formats() -> impl Iterator<Item = WeightFormat> {
@@ -42,7 +42,7 @@ fn unhex(hex: &str) -> Vec<u8> {
 }
 
 /// The raw bits of a field at in-block element `index`, read here bit by bit (not through the writer).
-fn read_field(block: &[u8], field: &poot_quant::format::Field, index: u32) -> u32 {
+fn read_field(block: &[u8], field: &poot_quant::Field, index: u32) -> u32 {
     let mut value = 0u32;
     let mut at = 0;
     for piece in field.pieces {
@@ -106,7 +106,7 @@ fn the_fixture_reaches_every_value_of_every_field() {
 /// llama.cpp's output; the blocks must be exactly [`every_field_blocks`], so the reference covers every value of
 /// every field. Further rows are extra evidence (real checkpoint blocks) decoded the same way. A row may carry
 /// a third column, the positions where poot decodes `-0.0` and ggml's int8 table gives `+0.0` (MXFP4's E2M1
-/// code `0b1000`, see `poot_quant::format`); the decode differs at exactly those positions and only there.
+/// code `0b1000`, see `poot_quant`); the decode differs at exactly those positions and only there.
 /// Mutation: flip one byte of a grid or codebook (`KVALUES_IQ4NL`, an `iq*_grid` entry) and the format's row
 /// goes red naming the value; or change the MXFP4 negative-zero positions in `mxfp4.tsv`.
 #[test]

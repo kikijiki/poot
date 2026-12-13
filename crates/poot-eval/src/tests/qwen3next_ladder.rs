@@ -2,9 +2,9 @@
 //! file used to carry were deleted with the quant-producer tracers, card 545a).
 
 use crate::{EvalOptions, Value, eval};
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{ElementwiseBinOp, RedOp};
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
+use poot_graph_ir::{ElementwiseBinOp, RedOp};
 use poot_tensor::HostTensor;
 use std::collections::HashMap;
 
@@ -35,18 +35,10 @@ fn card158_arg_top_k_ties_stay_in_range() {
             .unwrap();
         let ge = br.binary(ElementwiseBinOp::Ge, p, q).unwrap();
         let gt = br
-            .binary_scalar(
-                ElementwiseBinOp::Mul,
-                ge,
-                poot_graph_ir::types::Scalar::F32(-1.0),
-            )
+            .binary_scalar(ElementwiseBinOp::Mul, ge, poot_graph_ir::Scalar::F32(-1.0))
             .unwrap();
         let gt = br
-            .binary_scalar(
-                ElementwiseBinOp::Add,
-                gt,
-                poot_graph_ir::types::Scalar::F32(1.0),
-            )
+            .binary_scalar(ElementwiseBinOp::Add, gt, poot_graph_ir::Scalar::F32(1.0))
             .unwrap();
         let rank = br.reduce(RedOp::Sum, gt, 2, false).unwrap();
         let lgi = lg.id();

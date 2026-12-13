@@ -11,6 +11,7 @@
 //! See `poot-codegen` for the data-model rationale and the per-backend lowering constraints.
 
 pub mod fixtures;
+#[cfg(any(test, feature = "test-support"))]
 pub mod interp;
 pub mod naming;
 pub mod serialize;

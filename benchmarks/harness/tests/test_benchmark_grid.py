@@ -59,6 +59,11 @@ class JudgeTests(unittest.TestCase):
                 report = grid.judge(declared(WGPU), MANIFEST, performance(point(128), point(8192, **bad)))
                 self.assertEqual(len(report.failures), 1)
 
+    def test_serve_concurrency_points_do_not_satisfy_decode_curve_cells(self):
+        report = grid.judge(declared(WGPU), MANIFEST, performance(point(128, concurrency=1), point(8192)))
+        self.assertEqual(len(report.failures), 1)
+        self.assertIn("[128]", report.failures[0])
+
     def test_another_backend_framework_or_machine_does_not_satisfy_the_cell(self):
         for other in (point(8192, backend="rocm"), point(8192, framework="llamacpp")):
             with self.subTest(other=other):

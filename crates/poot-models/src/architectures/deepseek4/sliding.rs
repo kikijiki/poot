@@ -65,15 +65,15 @@ impl LocalWeights {
 /// the layer's rotation rows.
 pub(super) struct Local {
     /// `[rows, heads, tokens, head_dim]`.
-    pub q: Traced,
+    pub(crate) q: Traced,
     /// `[rows, tokens, q_lora]`.
-    pub q_res: Traced,
+    pub(crate) q_res: Traced,
     /// `[rows, 1, capacity, head_dim]`: the cache after this step's keys are written.
-    pub cache: Traced,
-    pub rows: RopeRows,
+    pub(crate) cache: Traced,
+    pub(crate) rows: RopeRows,
     /// Where each row of the step starts writing (contiguous layouts), shared by every cache of the
     /// layer.
-    pub write_at: Vec<Traced>,
+    pub(crate) write_at: Vec<Traced>,
 }
 
 /// Rotate the trailing `rotary` dims of `x` (`[rows, heads, tokens, dim]`) with `rows`: the leading
@@ -147,8 +147,8 @@ pub(super) fn local(
 /// (read as values too) and the additive `[rows, 1, tokens, windows]` mask of the windows each query
 /// token may read.
 pub(super) struct Compressed {
-    pub entries: Traced,
-    pub mask: Traced,
+    pub(crate) entries: Traced,
+    pub(crate) mask: Traced,
 }
 
 /// Attend `local.q` over the layer's cache and, when the layer has any, its compressed entries, then

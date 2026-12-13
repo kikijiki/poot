@@ -2,12 +2,11 @@
 //! `jobs.payload_json`, and the per-pod facts a bench job reads and records (models present, runner build).
 //! ADR-0121 stage 3, design 4.2, 5.4, 6.3.
 
-use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::db::pool::UploadSpec;
-use crate::db::{Db, PoolJob};
+use crate::db::{Db, PoolJob, Result};
 use crate::hardware::Hardware;
 
 /// Where a leased `bench` job is: setup runs `Upload`, `Download` and `Convert` (job state `setup`), the sweep and
@@ -238,7 +237,7 @@ impl Db {
         Ok(())
     }
 
-    fn pod_models(&self, pod_id: &str) -> Result<Vec<String>> {
+    pub(crate) fn pod_models(&self, pod_id: &str) -> Result<Vec<String>> {
         let json: Option<String> = self
             .conn
             .query_row(

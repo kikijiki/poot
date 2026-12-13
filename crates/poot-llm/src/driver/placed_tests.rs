@@ -26,7 +26,7 @@ use poot_executor::{
     MeasuredDeviceTime, NativeCounters, RegionLoader, ShareError, SharedMemory, SupportBound,
     TimingOptions,
 };
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::SampleRule;
 use poot_graph_ir::{ElementwiseBinOp, Graph};
 use poot_graph_plan::Capability;
 use poot_graph_plan::test_support::gpu_caps_mut;
@@ -54,7 +54,8 @@ use poot_quant::weights::{DenseWeight, WeightEntry, WeightKey, WeightStore};
 use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters};
 use poot_target::{
     AieCaps, AieTargetId, Backend, BufferStorage, DeviceCaps, MemoryDomain, MemoryTopology,
-    NarrowingContract, Queried, ShareMechanism, StepWidths, VendorCompilerId, VpuCaps, VpuTargetId,
+    NarrowingContract, PciAddress, Queried, ShareMechanism, StepWidths, VendorCompilerId, VpuCaps,
+    VpuTargetId,
 };
 use poot_tensor::DType;
 use poot_text::{ChatFormat, HermesToolCodec};
@@ -662,6 +663,8 @@ struct Interp<const SIDE: u8 = 0> {
     shares: bool,
     /// Whether the device has memory of its own, as a discrete GPU does, rather than allocating from the host's.
     local: bool,
+    /// The physical PCI location reported in [`Device::memory_topology`]; `Unknown` unless a row sets it.
+    pci_address: Queried<PciAddress>,
     /// The target the device declares in place of the interpreter's own, for a row that needs a device kind
     /// the planner treats differently.
     declared: Option<Target>,
@@ -700,6 +703,7 @@ impl<const SIDE: u8> Interp<SIDE> {
             index,
             shares: false,
             local: false,
+            pci_address: Queried::Unknown,
             declared: None,
             loads_before_refusing: None,
             loaded: 0,
@@ -796,7 +800,8 @@ impl<const SIDE: u8> Device for Interp<SIDE> {
             MemoryDomain::Host
         };
         let topology = poot_target::MemoryTopology::unmeasured(domain)
-            .on_host_of(poot_target::Queried::Known(1 << 40));
+            .on_host_of(poot_target::Queried::Known(1 << 40))
+            .at_pci(self.pci_address);
         match self.shares {
             true => poot_target::MemoryTopology {
                 share: poot_target::ShareMechanisms {
@@ -2745,7 +2750,7 @@ fn xdna_declaring(widths: &[usize]) -> Target {
             host_bindings: Queried::Known(16),
             instruction_bytes: Queried::Known(1 << 20),
             memory_budget_bytes: Queried::Known(1 << 30),
-            region: poot_target::aie::RegionLimits {
+            region: poot_target::RegionLimits {
                 compute_tiles: Queried::Known(32),
                 tile_input_channels: Queried::Known(2),
                 tile_output_channels: Queried::Known(2),
@@ -3884,51 +3889,272 @@ fn a_discrete_devices_own_bytes_are_not_held_to_the_hosts_memory() {
     );
 }
 
-/// POOT-1281: the opener refuses a split whose two devices each have memory of their own, which nothing shows to
-/// be two GPUs, naming both; with one of them in the host's memory the split is assembled.
+/// POOT-1281 / POOT-1713: the opener refuses a split whose two devices each have memory of their own when at
+/// least one reports no physical PCI address (both unknown, wide known / narrow unknown, or wide unknown /
+/// narrow known), naming both; with one of them in the host's memory the split is assembled even without PCI.
 ///
-/// Mutation: assemble whatever the devices' memories are; the two-discrete split opens.
+/// Mutation: assemble two `Local` devices without requiring known `pci_address` on both; the unknown-identity
+/// splits open and this row goes red.
 #[test]
 fn a_split_over_two_devices_with_memory_of_their_own_is_refused_by_name() {
-    let assembled = |wide_local: bool| {
-        let world = Rc::new(World::default());
-        let wide = Interp {
-            local: wide_local,
-            ..interp(&world, 0)
-        };
-        let narrow = Interp {
-            local: true,
-            ..other_interp(&world, 1, false)
-        };
-        assemble_split(
-            &WidthSplit {
-                wide: BackendChoice::Ptx,
-                wide_step_widths: StepWidths::NONE,
-                wide_blob_cache: None,
-                narrow: BackendChoice::Vulkan,
-                wide_from: nz(2),
-            },
-            [
-                CoordinatorDevice::new(DeviceId(0), wide),
-                CoordinatorDevice::new(DeviceId(1), narrow),
-            ],
-            TimingOptions::CountersOnly,
-        )
-        .map(|(_, placement)| placement)
+    let gpu = PciAddress {
+        domain: 0,
+        bus: 0x01,
+        device: 0,
+        function: 0,
     };
-    match assembled(true) {
-        Err(DriverError::InvalidOptions(refused)) => assert_eq!(
-            refused,
-            InvalidOptions::SplitOverTwoOwnMemories {
-                wide: "ptx",
-                narrow: "vulkan",
-            }
-        ),
-        other => panic!("expected the split refused, got {other:?}"),
+    let assembled =
+        |wide_local: bool, wide_pci: Queried<PciAddress>, narrow_pci: Queried<PciAddress>| {
+            let world = Rc::new(World::default());
+            let wide = Interp {
+                local: wide_local,
+                pci_address: wide_pci,
+                ..interp(&world, 0)
+            };
+            let narrow = Interp {
+                local: true,
+                pci_address: narrow_pci,
+                ..other_interp(&world, 1, false)
+            };
+            assemble_split(
+                &WidthSplit {
+                    wide: BackendChoice::Ptx,
+                    wide_step_widths: StepWidths::NONE,
+                    wide_blob_cache: None,
+                    narrow: BackendChoice::Vulkan,
+                    wide_from: nz(2),
+                },
+                [
+                    CoordinatorDevice::new(DeviceId(0), wide),
+                    CoordinatorDevice::new(DeviceId(1), narrow),
+                ],
+                TimingOptions::CountersOnly,
+            )
+            .map(|(_, placement)| placement)
+        };
+    for (wide_pci, narrow_pci) in [
+        (Queried::Unknown, Queried::Unknown),
+        (Queried::Known(gpu), Queried::Unknown),
+        (Queried::Unknown, Queried::Known(gpu)),
+    ] {
+        match assembled(true, wide_pci, narrow_pci) {
+            Err(DriverError::InvalidOptions(refused)) => assert_eq!(
+                refused,
+                InvalidOptions::SplitOverTwoOwnMemories {
+                    wide: "ptx",
+                    narrow: "vulkan",
+                }
+            ),
+            other => panic!(
+                "expected the split refused for ({wide_pci:?}, {narrow_pci:?}), got {other:?}"
+            ),
+        }
     }
     assert_eq!(
-        assembled(false).expect("one device in the host's memory"),
+        assembled(false, Queried::Unknown, Queried::Unknown)
+            .expect("one device in the host's memory"),
         split()
+    );
+}
+
+/// POOT-1713: a width split over two discrete GPUs (`MemoryDomain::Local`) whose reported `PciAddress`es
+/// differ is admitted by `assemble_split`, budgeted independently against each GPU's own VRAM pool (never
+/// capped to one GPU or charged to host RAM), and runs prompt prefill on the wide GPU with one handoff to
+/// decode on the narrow GPU.
+///
+/// Mutation: refuse every two-`Local` split regardless of `pci_address` (pre-POOT-1713 behavior); `assemble_split`
+/// returns `SplitOverTwoOwnMemories` and this row goes red.
+#[test]
+fn a_split_over_two_distinct_discrete_gpus_is_admitted_and_budgeted_independently() {
+    let gpu_a = PciAddress {
+        domain: 0,
+        bus: 0x01,
+        device: 0,
+        function: 0,
+    };
+    let gpu_b = PciAddress {
+        domain: 0,
+        bus: 0x41,
+        device: 0,
+        function: 0,
+    };
+    let handle = by_token_handle();
+    let world = Rc::new(World::default());
+    let wide = Interp {
+        local: true,
+        pci_address: Queried::Known(gpu_a),
+        ..interp(&world, 0)
+    };
+    let narrow = Interp {
+        local: true,
+        pci_address: Queried::Known(gpu_b),
+        ..other_interp(&world, 1, false)
+    };
+    let (group, placement) = assemble_split(
+        &WidthSplit {
+            wide: BackendChoice::Ptx,
+            wide_step_widths: StepWidths::NONE,
+            wide_blob_cache: None,
+            narrow: BackendChoice::Vulkan,
+            wide_from: nz(2),
+        },
+        [
+            CoordinatorDevice::new(DeviceId(0), wide),
+            CoordinatorDevice::new(DeviceId(1), narrow),
+        ],
+        TimingOptions::CountersOnly,
+    )
+    .expect("two discrete GPUs with distinct PCI addresses must be admitted");
+    assert_eq!(placement, split());
+
+    let planned = Planner::for_executor(
+        Arc::clone(&handle),
+        &*group,
+        placement.clone(),
+        poot_graph_plan::CompileLimits::STANDARD,
+    )
+    .expect("a split planner")
+    .plan(split_options(), &serving(), &[])
+    .expect("the two-discrete split plans");
+    let d0_bytes = planned
+        .footprint
+        .device_bytes(DeviceId(0))
+        .expect("d0 bytes");
+    let d1_bytes = planned
+        .footprint
+        .device_bytes(DeviceId(1))
+        .expect("d1 bytes");
+    assert!(
+        d0_bytes > 0 && d1_bytes > 0,
+        "both discrete GPUs hold bytes"
+    );
+
+    // Each discrete GPU gets its own independent VRAM budget: sizing each GPU's free VRAM to `max(d0, d1)`
+    // leaves `combined = d0 + d1 > max(d0, d1)`, which admits only because the two PCI addresses differ.
+    // Host free memory covers only host staging plus its 8 GiB reserve, never either discrete GPU's VRAM.
+    let per_gpu = d0_bytes.max(d1_bytes);
+    let mut observed = Observation::of(&*group);
+    for dev in &mut observed.devices {
+        dev.free_bytes = Some(per_gpu);
+    }
+    observed.host.as_mut().expect("a coordinator").free_bytes =
+        Some((8 << 30) + planned.footprint.host_staging());
+    let budget = Budget::observed(&observed, 0);
+    assert_eq!(
+        budget.together(&[DeviceId(0), DeviceId(1)]),
+        Some(2 * per_gpu),
+        "distinct PCI discrete GPUs must sum their independent VRAM budgets"
+    );
+    assert_eq!(budget.admit(&planned.footprint, &Ledger::default()), Ok(()));
+
+    let mut driver = Driver::placed(handle, group, split_options(), placement)
+        .expect("placed driver over two distinct discrete GPUs")
+        .serve(AdmittedKvLayout::Contiguous);
+    let _ = run(&mut driver, vec![1, 2, 3, 4], 3);
+    assert_eq!(
+        driver.handoff_stats().runs,
+        1,
+        "prefill ran on the wide GPU and handed off once to the narrow GPU"
+    );
+}
+
+/// POOT-1713: a width split naming the same physical discrete GPU twice (`MemoryDomain::Local`, identical
+/// `PciAddress`) is admitted by `assemble_split` and budgeted once against that single physical GPU's VRAM
+/// pool: `Budget::together` caps to one pool rather than doubling it, and `Budget::admit` refuses when the
+/// combined footprint across both handles exceeds that single pool by even one byte (`OverSharedDevice`) while
+/// each handle individually fits.
+///
+/// Mutation: omit `shared_devices` from `Budget::observed` (or leave `pci_address` unknown); either the split
+/// is refused before budgeting, or `together` doubles the pool and `admit` passes at `combined - 1`.
+#[test]
+fn a_split_naming_one_discrete_gpu_twice_is_budgeted_once_against_its_vram_pool() {
+    let gpu = PciAddress {
+        domain: 0,
+        bus: 0x01,
+        device: 0,
+        function: 0,
+    };
+    let handle = by_token_handle();
+    let world = Rc::new(World::default());
+    let wide = Interp {
+        local: true,
+        pci_address: Queried::Known(gpu),
+        ..interp(&world, 0)
+    };
+    let narrow = Interp {
+        local: true,
+        pci_address: Queried::Known(gpu),
+        ..other_interp(&world, 1, false)
+    };
+    let (group, placement) = assemble_split(
+        &WidthSplit {
+            wide: BackendChoice::Vulkan,
+            wide_step_widths: StepWidths::NONE,
+            wide_blob_cache: None,
+            narrow: BackendChoice::Wgpu,
+            wide_from: nz(2),
+        },
+        [
+            CoordinatorDevice::new(DeviceId(0), wide),
+            CoordinatorDevice::new(DeviceId(1), narrow),
+        ],
+        TimingOptions::CountersOnly,
+    )
+    .expect("two handles on one discrete GPU with known PCI identity are admitted and pooled");
+    assert_eq!(placement, split());
+
+    let planned = Planner::for_executor(
+        Arc::clone(&handle),
+        &*group,
+        placement,
+        poot_graph_plan::CompileLimits::STANDARD,
+    )
+    .expect("a split planner")
+    .plan(split_options(), &serving(), &[])
+    .expect("the same-GPU split plans");
+    let d0_bytes = planned
+        .footprint
+        .device_bytes(DeviceId(0))
+        .expect("d0 bytes");
+    let d1_bytes = planned
+        .footprint
+        .device_bytes(DeviceId(1))
+        .expect("d1 bytes");
+    let combined = d0_bytes + d1_bytes;
+    assert!(d0_bytes > 0 && d1_bytes > 0);
+    assert!(combined > d0_bytes && combined > d1_bytes);
+
+    let budget_at = |free_vram: u64| {
+        let mut observed = Observation::of(&*group);
+        for dev in &mut observed.devices {
+            dev.free_bytes = Some(free_vram);
+        }
+        observed.host.as_mut().expect("a coordinator").free_bytes =
+            Some((8 << 30) + planned.footprint.host_staging());
+        Budget::observed(&observed, 0)
+    };
+
+    let exact = budget_at(combined);
+    assert_eq!(
+        exact.together(&[DeviceId(0), DeviceId(1)]),
+        Some(combined),
+        "two handles on one discrete GPU must not double its VRAM budget"
+    );
+    assert_eq!(exact.admit(&planned.footprint, &Ledger::default()), Ok(()));
+
+    let short = budget_at(combined - 1);
+    assert_eq!(
+        short.together(&[DeviceId(0), DeviceId(1)]),
+        Some(combined - 1)
+    );
+    assert_eq!(
+        short.admit(&planned.footprint, &Ledger::default()),
+        Err(CapacityRefusal::OverSharedDevice {
+            pci: gpu,
+            required: combined,
+            charged: 0,
+            available: combined - 1,
+        })
     );
 }
 

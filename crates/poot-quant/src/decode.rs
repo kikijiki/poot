@@ -9,7 +9,7 @@ use crate::format::{
 };
 
 #[cfg(any(test, feature = "test-support"))]
-pub mod scalar;
+pub(crate) mod scalar;
 
 /// Why a format's layout or content refused.
 #[derive(Clone, Debug, PartialEq, Eq)]

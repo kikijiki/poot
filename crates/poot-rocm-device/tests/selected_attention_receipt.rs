@@ -6,7 +6,7 @@ use poot_executor::{Device, Engine};
 use poot_executor_parity::selected_attention::{
     print_attention_receipt, print_prefill_receipt, print_top_k_receipt,
 };
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 

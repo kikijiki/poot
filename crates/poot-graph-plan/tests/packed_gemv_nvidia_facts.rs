@@ -8,7 +8,7 @@ use poot_graph_ir::{Builder, Graph, MatmulPrecision, TensorType};
 use poot_graph_plan::{CompileLimits, CompileOptions, KernelChoice, Target, compile};
 use poot_kernelgen::{ContractionSpec, KernelRequest, Schedule};
 use poot_quant::PackedWeight;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_target::calibration::Calibrated;
 use poot_target::{Backend, DeviceCaps, Queried};
 

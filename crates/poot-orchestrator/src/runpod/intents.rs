@@ -5,11 +5,9 @@
 //! adopted; two such lists, [`MISS_SPACING_SECS`] apart, without it close the intent `absent`. A list that
 //! fails says nothing.
 
-use anyhow::Result;
-
 use super::Pod;
 use crate::clock::LISTING_GRACE_SECS;
-use crate::db::{Db, OpenIntent};
+use crate::db::{Db, OpenIntent, Result};
 use crate::logging::log;
 
 /// How long after its POST an intent is first judged: twice the listing grace (the create call itself times

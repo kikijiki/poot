@@ -24,42 +24,39 @@ use poot_tensor::HostTensor;
 fn build_graph() -> (Graph, ValueId, ValueId) {
     let mut g = GraphEdit::new();
 
-    let e4m3_id = g.values_mut().push(ValueMeta::new(
+    let e4m3_id = g.push_const_input(ValueMeta::new(
         TensorType::new(vec![1], DType::E4M3FN),
         Storage::Const,
         Some("i32_binary_test.e4m3_dummy".to_string()),
     ));
-    g.inputs_mut().push(e4m3_id);
-    g.consts_mut().push(e4m3_id);
 
-    let id_val = g.values_mut().push(
+    let id_val = g.push_slot_input(
+        Slot::Token,
         ValueMeta::slot_input(
             TensorType::scalar(DType::I32),
             SlotKey::new(Slot::Token, None),
         )
         .expect("a token slot admits an I32 tensor"),
     );
-    g.inputs_mut().push(id_val);
-    g.slots_mut().push((id_val, Slot::Token));
 
-    let local_row = g.values_mut().push(ValueMeta::new(
+    let local_row = g.push_value(ValueMeta::new(
         TensorType::scalar(DType::I32),
         Storage::Device,
         None,
     ));
-    g.eqns_mut().push(Eqn {
+    g.push_eqn(Eqn {
         op: OpKind::Binary(ElementwiseBinOp::Sub),
         inputs: vec![Atom::Value(id_val), Atom::Lit(Scalar::I32(3))],
         out: local_row,
         layer: None,
     });
 
-    let squared = g.values_mut().push(ValueMeta::new(
+    let squared = g.push_value(ValueMeta::new(
         TensorType::scalar(DType::I32),
         Storage::Device,
         None,
     ));
-    g.eqns_mut().push(Eqn {
+    g.push_eqn(Eqn {
         op: OpKind::Binary(ElementwiseBinOp::Mul),
         inputs: vec![Atom::Value(local_row), Atom::Value(local_row)],
         out: squared,

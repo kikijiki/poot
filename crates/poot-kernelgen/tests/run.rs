@@ -18,25 +18,82 @@ use poot_wgpu_runtime::{KernelBuffer, WgpuContext};
 #[path = "support/attention.rs"]
 mod attention;
 
+/// Generate `request` through the one generation seam on a wgpu-class device.
+fn generate_body(request: &kg::KernelRequest) -> Body {
+    generate_body_for(request, &poot_test_util::device_caps::wgpu_rdna3_igpu())
+}
+
+/// Generate `request` through the one generation seam on `caps`.
+fn generate_body_for(request: &kg::KernelRequest, caps: &poot_target::DeviceCaps) -> Body {
+    let limits = kg::BodyLimits {
+        max_instructions: std::num::NonZeroUsize::new(1 << 22).unwrap(),
+        max_locals: std::num::NonZeroUsize::new(1 << 18).unwrap(),
+    };
+    kg::generate(request, caps, &limits)
+        .expect("a valid kernel request")
+        .body
+}
+
 /// The f32-element movement `op` into `out_shape`.
-fn movement(name: &str, out_shape: Vec<usize>, op: kg::MovementOp) -> Body {
-    kg::movement_body(
-        name,
-        &kg::MovementSpec::new(
-            kg::LaneStorage::Elements { carrier: Ty::F32 },
-            out_shape,
-            op,
-        ),
-        None,
+fn movement(_name: &str, out_shape: Vec<usize>, op: kg::MovementOp) -> Body {
+    generate_body(&kg::KernelRequest::Movement(kg::MovementSpec::new(
+        kg::LaneStorage::Elements { carrier: Ty::F32 },
+        out_shape,
+        op,
+    )))
+}
+
+/// A float pointwise region of `kernel` over contiguous `leaf_shapes` into `out_shape`.
+fn pointwise_float(out_shape: &[usize], leaf_shapes: &[&[usize]], kernel: kg::FusedKernel) -> Body {
+    let numel = out_shape.iter().product::<usize>();
+    let leaves = leaf_shapes
+        .iter()
+        .map(|s| kg::ViewOperand {
+            shape: s.to_vec(),
+            layout: kg::Layout::contiguous(s),
+        })
+        .collect();
+    generate_body(&kg::KernelRequest::Pointwise(kg::PointwiseSpec {
+        out_shape: out_shape.to_vec(),
+        numel,
+        leaves,
+        kernel,
+        form: kg::PointwiseForm::Float {
+            fold: kg::Fold::flat(numel),
+        },
+    }))
+}
+
+/// The one-thread-per-output serial batched matmul over `dt`, with optional `epilogue`.
+fn serial_matmul(
+    dt: Ty,
+    out_shape: &[usize],
+    a_shape: &[usize],
+    b_shape: &[usize],
+    epilogue: Option<kg::Epilogue>,
+    caps: &poot_target::DeviceCaps,
+) -> Body {
+    let numel = out_shape.iter().product::<usize>();
+    generate_body_for(
+        &kg::KernelRequest::Contraction(kg::ContractionSpec::Serial {
+            dt,
+            epilogue,
+            shapes: kg::MatmulShapes {
+                out_shape: out_shape.to_vec(),
+                a_shape: a_shape.to_vec(),
+                b_shape: b_shape.to_vec(),
+            },
+            fold: kg::Fold::flat(numel),
+        }),
+        caps,
     )
-    .expect("a valid movement request")
 }
 
 /// The pointwise region of one f32 `op` step over contiguous leaves of `leaf_shapes`, each broadcast into
 /// `out_shape`, with `lit` as the last operand when given: what every f32 unary, binary and scalar-literal
 /// equation lowers to.
 fn one_step(
-    name: &str,
+    _name: &str,
     op: kg::FusedScalarOp,
     out_shape: &[usize],
     leaf_shapes: &[&[usize]],
@@ -46,17 +103,15 @@ fn one_step(
         .map(|leaf| kg::FusedInput::Leaf(kg::LeafId::new(leaf)))
         .collect();
     inputs.extend(lit.map(kg::FusedInput::Lit));
-    kg::fused(
-        name,
+    pointwise_float(
         out_shape,
         leaf_shapes,
-        &kg::FusedKernel {
+        kg::FusedKernel {
             leaf_tys: vec![kg::LeafTy::F32; leaf_shapes.len()],
             steps: vec![kg::ScalarStep { op, inputs }],
             output: kg::FusedInput::Step(kg::StepId::new(0)),
         },
     )
-    .expect("a one-step f32 region generates")
 }
 
 /// The f32 numpy-broadcasting elementwise `c = a op b` over contiguous operands.
@@ -213,7 +268,14 @@ fn synthesized_kernels_compile_to_valid_ptx() {
         ),
         (
             "attn_scores_v_gemv_lds",
-            kg::attn_scores_v_gemv_lds("asvg", 300, n, 128, n),
+            generate_body(&kg::KernelRequest::Contraction(
+                kg::ContractionSpec::AttnScoresVGemv {
+                    cap: 300,
+                    d: n,
+                    width: 128,
+                    numel: n,
+                },
+            )),
         ),
     ];
     if !which("llc") {
@@ -512,7 +574,7 @@ fn dyn_update_slice_writes_slot() {
 
 /// A one-step fused kernel `y = op(x)` over `n` elements: the single synthesizer both standalone and fused
 /// transcendentals go through.
-fn fused_unary(name: &str, op: kg::FusedScalarOp, n: usize) -> Body {
+fn fused_unary(_name: &str, op: kg::FusedScalarOp, n: usize) -> Body {
     let k = kg::FusedKernel {
         leaf_tys: vec![kg::LeafTy::F32; 1],
         steps: vec![kg::ScalarStep {
@@ -521,7 +583,7 @@ fn fused_unary(name: &str, op: kg::FusedScalarOp, n: usize) -> Body {
         }],
         output: kg::FusedInput::Step(kg::StepId::new(0)),
     };
-    kg::fused(name, &[n], &[&[n]], &k).expect("fused precondition")
+    pointwise_float(&[n], &[&[n]], k)
 }
 
 fn run_unary(body: &Body, name: &str, ctx: &WgpuContext, x: &[f32]) -> Vec<f32> {
@@ -611,16 +673,9 @@ fn matmul_gemv_and_batched() {
     // gemv: A[1,1,4] @ B[4,3] -> [1,1,3]
     let a: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
     let bm: Vec<f32> = (0..12).map(|i| i as f32).collect();
+    let caps = poot_test_util::device_caps::wgpu_rdna3_igpu();
     let s = spv(
-        &kg::matmul_batched_dt_grid(
-            "mm",
-            Ty::F32,
-            &[1, 1, 3],
-            &[1, 1, 4],
-            &[4, 3],
-            None,
-            poot_target::RoundingConversions::NONE,
-        ),
+        &serial_matmul(Ty::F32, &[1, 1, 3], &[1, 1, 4], &[4, 3], None, &caps),
         "mm",
     );
     let mut bufs = [
@@ -642,14 +697,13 @@ fn matmul_gemv_and_batched() {
     let a2: Vec<f32> = (0..8).map(|i| i as f32).collect();
     let b2: Vec<f32> = (0..24).map(|i| (i as f32) * 0.5).collect();
     let s = spv(
-        &kg::matmul_batched_dt_grid(
-            "mmb",
+        &serial_matmul(
             Ty::F32,
             &[1, 2, 1, 3],
             &[1, 2, 1, 4],
             &[1, 2, 4, 3],
             None,
-            poot_target::RoundingConversions::NONE,
+            &caps,
         ),
         "mmb",
     );
@@ -699,20 +753,16 @@ fn matmul_bias_epilogue() {
     let a: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
     let bm: Vec<f32> = (0..12).map(|i| i as f32).collect();
     let bias: Vec<f32> = vec![100.0, 200.0, 300.0];
+    let caps = poot_test_util::device_caps::wgpu_rdna3_igpu();
     let s = spv(
-        &kg::matmul_batched_epilogue_dt_grid(
-            "mmbias",
+        &serial_matmul(
             poot_kernel_ir::Ty::F32,
-            &kg::MatmulShapes {
-                out_shape: vec![1, 1, 3],
-                a_shape: vec![1, 1, 4],
-                b_shape: vec![4, 3],
-            },
-            &bias_epilogue(&[1, 1, 3], &[3]),
-            None,
-            poot_target::RoundingConversions::NONE,
-        )
-        .expect("the epilogue's leaf storage is valid"),
+            &[1, 1, 3],
+            &[1, 1, 4],
+            &[4, 3],
+            Some(bias_epilogue(&[1, 1, 3], &[3])),
+            &caps,
+        ),
         "mmbias",
     );
     let mut bufs = [
@@ -1067,7 +1117,14 @@ fn reduce_sum_and_max() {
     let x = [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0]; // 2 rows x 4 cols
     // sum
     let s = spv(
-        &kg::reduce_last_dt("rsum", Ty::F32, BinOp::Add, 4, 0.0),
+        &generate_body(&kg::KernelRequest::Row(kg::RowSpec::ReduceLast {
+            dt: Ty::F32,
+            op: BinOp::Add,
+            cols: 4,
+            init_bits: 0.0f32.to_bits(),
+            numel: 2,
+            workgroup: kg::Workgroup::Narrow,
+        })),
         "rsum",
     );
     let mut bufs = [KernelBuffer::read_only_f32(&x), KernelBuffer::write_f32(2)];
@@ -1076,7 +1133,14 @@ fn reduce_sum_and_max() {
     assert_eq!(bufs[1].as_f32(), &[10.0, 100.0]);
     // max
     let s = spv(
-        &kg::reduce_last_dt("rmax", Ty::F32, BinOp::Max, 4, -1e30),
+        &generate_body(&kg::KernelRequest::Row(kg::RowSpec::ReduceLast {
+            dt: Ty::F32,
+            op: BinOp::Max,
+            cols: 4,
+            init_bits: (-1e30f32).to_bits(),
+            numel: 2,
+            workgroup: kg::Workgroup::Narrow,
+        })),
         "rmax",
     );
     let mut bufs = [KernelBuffer::read_only_f32(&x), KernelBuffer::write_f32(2)];
@@ -1117,7 +1181,7 @@ fn fused_chain_with_broadcast_and_literal() {
         ],
         output: kg::FusedInput::Step(kg::StepId::new(2)),
     };
-    let body = kg::fused("fchain", &[4], &[&[4], &[4], &[1]], &k).expect("fused precondition");
+    let body = pointwise_float(&[4], &[&[4], &[4], &[1]], k);
     let s = spv(&body, "fchain");
     let a = [1.0f32, 2.0, 3.0, 4.0];
     let b = [1.0f32, 1.0, 1.0, 1.0];
@@ -1160,7 +1224,7 @@ fn fused_swiglu_chain() {
         ],
         output: Step(kg::StepId::new(4)),
     };
-    let body = kg::fused("swiglu", &[4], &[&[4], &[4]], &k).expect("fused precondition");
+    let body = pointwise_float(&[4], &[&[4], &[4]], k);
     let s = spv(&body, "swiglu");
     let gate = [-2.0f32, -0.5, 0.5, 2.0];
     let up = [1.0f32, 2.0, 3.0, 4.0];
@@ -1658,7 +1722,16 @@ fn attn_scores_v_gemv_lds_matches_naive_batched_matmul() {
     let (w, hq, cap, d) = (128usize, 12usize, 300usize, 64usize);
     let rows = hq; // batch = 1
     let x_groups = rows * d; // rows*d well under 65535, so a single-row (y=1) 2-D grid: col == GroupX.
-    let body = kg::attn_scores_v_gemv_lds("attn_scores_v", cap, d, w, x_groups);
+    let caps = poot_test_util::device_caps::wgpu_rdna3_igpu();
+    let body = generate_body_for(
+        &kg::KernelRequest::Contraction(kg::ContractionSpec::AttnScoresVGemv {
+            cap,
+            d,
+            width: w,
+            numel: x_groups,
+        }),
+        &caps,
+    );
     let spv_bytes = spv(&body, "attn_scores_v");
 
     let dir = std::env::temp_dir()
@@ -1715,15 +1788,7 @@ fn attn_scores_v_gemv_lds_matches_naive_batched_matmul() {
     let out_shape = [1, hq, 1, d];
     let a_shape = [1, hq, 1, cap];
     let b_shape = [1, hq, cap, d];
-    let naive_body = kg::matmul_batched_dt_grid(
-        "attn_naive",
-        Ty::F32,
-        &out_shape,
-        &a_shape,
-        &b_shape,
-        None,
-        poot_target::RoundingConversions::NONE,
-    );
+    let naive_body = serial_matmul(Ty::F32, &out_shape, &a_shape, &b_shape, None, &caps);
     let naive_bytes = spv(&naive_body, "attn_scores_v_naive");
     let out_numel = rows * d;
     let mut naive_bufs = [
@@ -1831,54 +1896,71 @@ fn every_hot_synthesized_kernel_validates_as_spirv() {
     let (n, w) = (24usize, 128usize);
     let eps = 1e-6f32;
 
+    let caps = poot_test_util::device_caps::wgpu_rdna3_igpu();
+    let ptx_caps = poot_target::DeviceCaps::ptx_default();
     // bf16 casts: the Arc has no SPIR-V bf16 support by design; assert the rejection stays intact rather than
     // spirv-val PASS.
     let nvptx_only_kernels: Vec<(&str, Body)> = vec![
         (
             "cast_f32_to_bf16",
-            kg::cast_f32_to_bf16("cast_f32_bf16_gate"),
+            generate_body_for(
+                &kg::KernelRequest::Cast(
+                    kg::CastSpec::F32ToBf16 { numel: 64 },
+                    kg::Workgroup::Narrow,
+                ),
+                &ptx_caps,
+            ),
         ),
         (
             "cast_bf16_to_f32",
-            kg::cast_bf16_to_f32("cast_bf16_f32_gate"),
+            generate_body_for(
+                &kg::KernelRequest::Cast(
+                    kg::CastSpec::Bf16ToF32 { numel: 64 },
+                    kg::Workgroup::Narrow,
+                ),
+                &ptx_caps,
+            ),
         ),
     ];
 
     let kernels: Vec<(&str, Body)> = vec![
         (
             "fused_row_parallel (rmsnorm)",
-            kg::fused_row_parallel_views(
-                "frp_rms_gate",
-                &[3, 8],
-                &[&[3usize, 8][..], &[8usize][..]],
-                &[
-                    kg::Layout::contiguous(&[3usize, 8]),
-                    kg::Layout::contiguous(&[8usize]),
-                ],
-                &rmsnorm_kernel(8, eps),
-                kg::RowGrid {
+            generate_body_for(
+                &kg::KernelRequest::Row(kg::RowSpec::Fused {
+                    row_shape: vec![3, 8],
+                    numel: 24,
+                    leaves: vec![
+                        kg::ViewOperand {
+                            shape: vec![3, 8],
+                            layout: kg::Layout::contiguous(&[3, 8]),
+                        },
+                        kg::ViewOperand {
+                            shape: vec![8],
+                            layout: kg::Layout::contiguous(&[8]),
+                        },
+                    ],
+                    kernel: rmsnorm_kernel(8, eps),
                     width: 4,
-                    x_groups: 1,
-                },
-                poot_target::RoundingConversions::NONE,
-            )
-            .expect("fused_row_parallel precondition"),
+                }),
+                &caps,
+            ),
         ),
         (
             "fused_row_parallel (softmax)",
-            kg::fused_row_parallel_views(
-                "frp_sm_gate",
-                &[2, 10],
-                &[&[2usize, 10][..]],
-                &[kg::Layout::contiguous(&[2usize, 10])],
-                &softmax_kernel(10),
-                kg::RowGrid {
+            generate_body_for(
+                &kg::KernelRequest::Row(kg::RowSpec::Fused {
+                    row_shape: vec![2, 10],
+                    numel: 20,
+                    leaves: vec![kg::ViewOperand {
+                        shape: vec![2, 10],
+                        layout: kg::Layout::contiguous(&[2, 10]),
+                    }],
+                    kernel: softmax_kernel(10),
                     width: 4,
-                    x_groups: 1,
-                },
-                poot_target::RoundingConversions::NONE,
-            )
-            .expect("fused_row_parallel precondition"),
+                }),
+                &caps,
+            ),
         ),
         (
             "attention",
@@ -1896,39 +1978,70 @@ fn every_hot_synthesized_kernel_validates_as_spirv() {
         ),
         (
             "attn_scores_v_gemv_lds",
-            kg::attn_scores_v_gemv_lds("asvg_gate", 300, n, w, n),
+            generate_body_for(
+                &kg::KernelRequest::Contraction(kg::ContractionSpec::AttnScoresVGemv {
+                    cap: 300,
+                    d: n,
+                    width: w,
+                    numel: n,
+                }),
+                &caps,
+            ),
         ),
         (
             "rope_dt",
-            kg::rope_dt("rope_gate", Ty::F32, &[1, 4, 8], &[8], 8).expect("rope_dt precondition"),
+            generate_body_for(
+                &kg::KernelRequest::Rope(kg::RopeKernelSpec {
+                    dt: Ty::F32,
+                    x_shape: vec![1, 4, 8],
+                    cos_shape: vec![8],
+                    rot: 8,
+                    numel: 32,
+                    workgroup: kg::Workgroup::Narrow,
+                }),
+                &caps,
+            ),
         ),
-        ("arg_top_k_dt", kg::arg_top_k_dt("argtopk_gate", 8, 4)),
+        (
+            "arg_top_k_dt",
+            generate_body_for(
+                &kg::KernelRequest::TopK(kg::TopKSpec {
+                    e: 8,
+                    k: 4,
+                    numel: 4,
+                    workgroup: kg::Workgroup::Narrow,
+                }),
+                &caps,
+            ),
+        ),
         (
             "matmul_batched_dt (F32)",
-            kg::matmul_batched_dt_grid(
-                "mmbdt_f32_gate",
-                Ty::F32,
-                &[4, 6],
-                &[4, 8],
-                &[8, 6],
-                None,
-                poot_target::RoundingConversions::NONE,
-            ),
+            serial_matmul(Ty::F32, &[4, 6], &[4, 8], &[8, 6], None, &caps),
         ),
         (
             "matmul_batched_dt (F16)",
-            kg::matmul_batched_dt_grid(
-                "mmbdt_f16_gate",
-                Ty::F16,
-                &[4, 6],
-                &[4, 8],
-                &[8, 6],
-                None,
-                poot_target::RoundingConversions::NONE,
+            serial_matmul(Ty::F16, &[4, 6], &[4, 8], &[8, 6], None, &caps),
+        ),
+        (
+            "cast_f32_to_f16",
+            generate_body_for(
+                &kg::KernelRequest::Cast(
+                    kg::CastSpec::F32ToF16 { numel: 64 },
+                    kg::Workgroup::Narrow,
+                ),
+                &caps,
             ),
         ),
-        ("cast_f32_to_f16", kg::cast_f32_to_f16("cast_f32_f16_gate")),
-        ("cast_f16_to_f32", kg::cast_f16_to_f32("cast_f16_f32_gate")),
+        (
+            "cast_f16_to_f32",
+            generate_body_for(
+                &kg::KernelRequest::Cast(
+                    kg::CastSpec::F16ToF32 { numel: 64 },
+                    kg::Workgroup::Narrow,
+                ),
+                &caps,
+            ),
+        ),
     ];
 
     let dir = std::env::temp_dir()
@@ -2056,19 +2169,15 @@ fn matmul_epilogue_chain_matches_cpu() {
     let bias: Vec<f32> = vec![0.1, -0.2, 0.3, -0.4, 0.5];
     let residual: Vec<f32> = (0..30).map(|i| ((i % 11) as f32) * 0.05 - 0.2).collect();
     let out_shape = [1usize, 2, 3, 5];
-    let body = kg::matmul_batched_epilogue_dt_grid(
-        "mm_epilogue",
+    let caps = poot_test_util::device_caps::wgpu_rdna3_igpu();
+    let body = serial_matmul(
         Ty::F32,
-        &kg::MatmulShapes {
-            out_shape: out_shape.to_vec(),
-            a_shape: vec![1, 2, 3, 4],
-            b_shape: vec![1, 1, 4, 5],
-        },
-        &chain_epilogue(Ty::F32, &out_shape),
-        None,
-        poot_target::RoundingConversions::NONE,
-    )
-    .expect("the epilogue's leaf storage is valid");
+        &out_shape,
+        &[1, 2, 3, 4],
+        &[1, 1, 4, 5],
+        Some(chain_epilogue(Ty::F32, &out_shape)),
+        &caps,
+    );
     let s = spv(&body, "mm_epilogue");
     let mut bufs = [
         KernelBuffer::read_only_f32(&a),
@@ -2238,20 +2347,16 @@ fn epilogue_bodies_compile_to_valid_spirv_and_nvptx() {
     // The narrow-head bodies hold a BF16 or F16 buffer, which SPIR-V has no scalar type for: NVPTX only here (ROCm
     // compiles and runs them in `poot-rocm-device`'s cross_backend rows).
     if which("llc") {
+        let ptx_caps = DeviceCaps::ptx_default();
         for dt in [Ty::BF16, Ty::F16] {
-            let body = kg::matmul_batched_epilogue_dt_grid(
-                "epilogue_serial_narrow",
+            let body = serial_matmul(
                 dt.clone(),
-                &kg::MatmulShapes {
-                    out_shape: vec![2, 3, 5],
-                    a_shape: vec![2, 3, 4],
-                    b_shape: vec![2, 4, 5],
-                },
-                &chain_epilogue(dt.clone(), &[2, 3, 5]),
-                None,
-                poot_target::RoundingConversions::NONE,
-            )
-            .expect("the epilogue's leaf storage is valid");
+                &[2, 3, 5],
+                &[2, 3, 4],
+                &[2, 4, 5],
+                Some(chain_epilogue(dt.clone(), &[2, 3, 5])),
+                &ptx_caps,
+            );
             let asm = ptx(&body, &format!("epilogue_serial_{dt:?}"));
             assert!(
                 !asm.contains(".extern .func"),

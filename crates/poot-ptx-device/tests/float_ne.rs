@@ -5,7 +5,7 @@
 //! `NaN` lanes read back 0.0 and this row goes red.
 
 use poot_executor::Device;
-use poot_ptx_device::device::PtxDevice;
+use poot_ptx_device::PtxDevice;
 use poot_runtime_common::DeviceBackend;
 
 #[test]

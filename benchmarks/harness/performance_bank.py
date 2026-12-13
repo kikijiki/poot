@@ -15,9 +15,11 @@ come from the checkout and the measured output from the results setting.
 import hashlib
 import json
 import os
+import re
 import shlex
 import statistics
 import subprocess
+import tomllib
 from pathlib import Path
 
 try:
@@ -49,8 +51,48 @@ DEVICE_CELL = "device"
 KERNEL_METRIC = "step_us"
 DEVICE_METRIC = "device_us"
 BASELINE_ROLE = "baseline"
+NOISY_FILE_NAME = "known-noisy-baselines.toml"
+NOISY_REQUIRED = ("case", "backend", "follow_up", "reason")
+FOLLOW_UP = re.compile(r"POOT-\d+")
 
 _SHA256_HEX = set("0123456789abcdef")
+
+
+def committed_noisy_path():
+    """The committed exception list for noisy verified baselines: `benchmarks/known-noisy-baselines.toml`."""
+    return Path(__file__).resolve().parent.parent / NOISY_FILE_NAME
+
+
+def load_noisy_baselines(path):
+    """The explicitly listed noisy verified baselines as `{(case, backend): entry}`; absent file lists none."""
+    if path is None or not Path(path).exists():
+        return {}
+    with open(path, "rb") as f:
+        entries = tomllib.load(f).get("baseline", [])
+    errors, found = [], {}
+    for i, entry in enumerate(entries, 1):
+        where = f"[[baseline]] #{i}"
+        missing = [field for field in NOISY_REQUIRED if entry.get(field) in (None, "")]
+        if missing:
+            errors.append(f"{where} lacks {', '.join(missing)}")
+            continue
+        if not FOLLOW_UP.fullmatch(entry["follow_up"]):
+            errors.append(f"{where} follow_up must be a card id like POOT-1234")
+        has_spread = False
+        for field in ("spread", "device_spread"):
+            if field in entry:
+                has_spread = True
+                if not (isinstance(entry[field], (int, float)) and not isinstance(entry[field], bool) and entry[field] > 0):
+                    errors.append(f"{where} {field} must be a positive number")
+        if not has_spread:
+            errors.append(f"{where} must state spread and/or device_spread")
+        key = (entry["case"], entry["backend"])
+        if key in found:
+            errors.append(f"{where} lists {key} twice")
+        found[key] = entry
+    if errors:
+        raise ValueError(f"{path}: " + "; ".join(errors))
+    return found
 
 
 def _sha(text):
@@ -290,9 +332,10 @@ def device_cell_errors(receipt, wall_repeats):
     return errors
 
 
-def manifest_errors(bank, manifest, root=BANK_ROOT):
+def manifest_errors(bank, manifest, root=BANK_ROOT, noisy=None):
     """Why the claims in `receipts.json` are not backed by `root`'s receipt files; empty when they are."""
     errors = []
+    noisy = noisy or {}
     claims = {}
     for entry in manifest["entries"]:
         key = (entry.get("case"), entry.get("backend"))
@@ -307,6 +350,7 @@ def manifest_errors(bank, manifest, root=BANK_ROOT):
         elif key[1] not in cases[key[0]].get("backends", []):
             errors.append(f"{key}: the case does not claim this backend")
 
+    verified_keys = set()
     for case in bank["cases"]:
         for backend in case.get("backends", []):
             key = (case["id"], backend)
@@ -325,18 +369,39 @@ def manifest_errors(bank, manifest, root=BANK_ROOT):
             elif case["status"] != RUNNABLE:
                 errors.append(f"{key}: a {case['status']} case cannot be verified")
             else:
-                errors.extend(f"{key}: {e}" for e in _verified_errors(bank, case, backend, entry, root))
+                verified_keys.add(key)
+                errors.extend(f"{key}: {e}" for e in _verified_errors(bank, case, backend, entry, root, noisy))
+    for key, item in sorted(noisy.items()):
+        if key not in verified_keys:
+            errors.append(
+                f"{key}: listed in {NOISY_FILE_NAME} ({item['follow_up']}) but is not a verified baseline: delete the entry"
+            )
     return errors
 
 
 def spread_of(receipt, policy=receipts.POLICY):
-    """`{"spread", "exceeds_max_uncertainty"}` of a receipt's repeats: (max - min) / median against the metric's
-    tolerated uncertainty. A baseline noisier than the tolerance makes any later comparison of the cell
-    unverified until it is tightened."""
+    """`{"spread", "exceeds_max_uncertainty", "device_spread", "device_exceeds_max_uncertainty"}` of a receipt's
+    repeats: (max - min) / median against each metric's tolerated uncertainty. `device_*` are `None` when the
+    receipt has no `device` cell. A baseline noisier than the tolerance on wall or device time makes comparisons
+    unverified until tightened or explicitly listed."""
     samples = [r["metrics"][KERNEL_METRIC] for r in receipt["cells"]["kernel"]["repeats"]]
     median = statistics.median(samples)
     spread = round((max(samples) - min(samples)) / median, 4)
-    return {"spread": spread, "exceeds_max_uncertainty": 2 * spread > policy["metrics"][KERNEL_METRIC]["max_uncertainty"]}
+    exceeds = 2 * spread > policy["metrics"][KERNEL_METRIC]["max_uncertainty"]
+    device_cell = receipt["cells"].get(DEVICE_CELL)
+    if device_cell is None:
+        device_spread, device_exceeds = None, None
+    else:
+        dev_samples = [r["metrics"][DEVICE_METRIC] for r in device_cell["repeats"]]
+        dev_median = statistics.median(dev_samples)
+        device_spread = round((max(dev_samples) - min(dev_samples)) / dev_median, 4)
+        device_exceeds = 2 * device_spread > policy["metrics"][DEVICE_METRIC]["max_uncertainty"]
+    return {
+        "spread": spread,
+        "exceeds_max_uncertainty": exceeds,
+        "device_spread": device_spread,
+        "device_exceeds_max_uncertainty": device_exceeds,
+    }
 
 
 def work_flop(case):
@@ -385,7 +450,7 @@ def derived_of(case, receipt):
     return {**spread_of(receipt), **throughput_of(case, receipt)}
 
 
-def _verified_errors(bank, case, backend, entry, root):
+def _verified_errors(bank, case, backend, entry, root, noisy=None):
     path = Path(root) / entry.get("receipt", "")
     if not entry.get("receipt") or not path.is_file():
         return [f"verified but its receipt {entry.get('receipt')!r} is not a file under the bank"]
@@ -396,9 +461,48 @@ def _verified_errors(bank, case, backend, entry, root):
         return ["the claimed command is not the checked-in bank command for this case and backend"]
     receipt = json.loads(data)
     errors = receipt_errors(bank, case, backend, receipt)
-    for field, value in derived_of(case, receipt).items():
+    if errors:
+        return errors
+    derived = derived_of(case, receipt)
+    for field, value in derived.items():
+        if field in ("device_spread", "device_exceeds_max_uncertainty") and value is not None and field not in entry:
+            # Older committed receipts.json entries predate recording device_spread; the receipt's recomputed
+            # device_exceeds_max_uncertainty is still strictly enforced below.
+            continue
         if entry.get(field) != value:
             errors.append(f"{field} is {entry.get(field)!r} but the receipt's repeats give {value!r}")
+    wall_noisy = derived["exceeds_max_uncertainty"]
+    dev_noisy = bool(derived["device_exceeds_max_uncertainty"])
+    listed = (noisy or {}).get((case["id"], backend))
+    if wall_noisy or dev_noisy:
+        if listed is None:
+            parts = []
+            if wall_noisy:
+                parts.append(f"wall spread {derived['spread']} exceeds max_uncertainty")
+            if dev_noisy:
+                parts.append(f"device spread {derived['device_spread']} exceeds max_uncertainty")
+            errors.append(
+                f"verified baseline exceeds max_uncertainty ({', '.join(parts)}) and is not listed in {NOISY_FILE_NAME}"
+            )
+        else:
+            mismatches = []
+            if wall_noisy and listed.get("spread") != derived["spread"]:
+                mismatches.append(f"spread {listed.get('spread')!r} != {derived['spread']!r}")
+            if not wall_noisy and "spread" in listed:
+                mismatches.append(f"wall spread no longer exceeds max_uncertainty (listed {listed['spread']!r})")
+            if dev_noisy and listed.get("device_spread") != derived["device_spread"]:
+                mismatches.append(f"device_spread {listed.get('device_spread')!r} != {derived['device_spread']!r}")
+            if not dev_noisy and "device_spread" in listed:
+                mismatches.append(f"device spread no longer exceeds max_uncertainty (listed {listed['device_spread']!r})")
+            if mismatches:
+                errors.append(
+                    f"listed in {NOISY_FILE_NAME} ({listed['follow_up']}) but measurement changed "
+                    f"({'; '.join(mismatches)}): re-review or delete the entry"
+                )
+    elif listed is not None:
+        errors.append(
+            f"listed in {NOISY_FILE_NAME} ({listed['follow_up']}) but no longer exceeds max_uncertainty: delete the entry"
+        )
     return errors
 
 
@@ -545,15 +649,21 @@ def compare_kernel_receipts(baseline, candidate, policy=receipts.POLICY):
     return receipts.compare_receipts(baseline, candidate, {"cells": {DEVICE_CELL: [DEVICE_METRIC]}}, policy)
 
 
-def validate_bank(root=None):
+def validate_bank(root=None, noisy_path=None):
     """Every error in the bank and its receipt claims, case definitions first. Without `root` the receipts are read
     from the committed bank of `results_root.py`, and fail loudly when it is missing."""
-    cases_root, root = _roots(root, results_root.committed_bank_root)
+    cases_root, resolved_root = _roots(root, results_root.committed_bank_root)
     bank = load_json(cases_root / "cases.json")
     errors = bank_errors(bank)
     if errors:
         return errors
-    return manifest_errors(bank, load_json(root / "receipts.json"), root)
+    if noisy_path is not None:
+        noisy = load_noisy_baselines(noisy_path)
+    elif root is None:
+        noisy = load_noisy_baselines(committed_noisy_path())
+    else:
+        noisy = load_noisy_baselines(resolved_root / NOISY_FILE_NAME)
+    return manifest_errors(bank, load_json(resolved_root / "receipts.json"), resolved_root, noisy)
 
 
 def coverage(root=None):
@@ -571,6 +681,7 @@ def main(argv=None):
 
     parser = argparse.ArgumentParser(description="validate the performance bank and its receipt claims")
     parser.add_argument("--root", help="a self-contained bank directory; default: the checkout's cases and the results setting's receipts")
+    parser.add_argument("--noisy", help=f"the noisy-baseline exception list; default: the checkout's {NOISY_FILE_NAME}")
     parser.add_argument("--stamp", action="store_true", help="rewrite the case identities after an intended edit")
     parser.add_argument("--record", nargs=2, metavar=("CASE", "BACKEND"), help="measure a case and register its receipt")
     parser.add_argument("--compare", nargs=2, metavar=("BASELINE", "CANDIDATE"), help="compare two bank kernel receipts on device_us")
@@ -584,7 +695,7 @@ def main(argv=None):
         stamp_bank(args.root)
     if args.record:
         record(*args.record, wrap=shlex.split(args.wrap), root=args.root)
-    errors = validate_bank(args.root)
+    errors = validate_bank(args.root, args.noisy)
     for error in errors:
         print(f"error: {error}")
     for status, pairs in coverage(args.root).items():

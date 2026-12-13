@@ -51,10 +51,10 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use poot_graph_ir::analysis::NumericsProperty;
-use poot_graph_ir::graph::{Atom, Eqn, Graph, LayerIndex, StateRole, Storage, ValueId};
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp};
+use poot_graph_ir::{Atom, Eqn, Graph, LayerIndex, StateRole, Storage, ValueId};
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp};
 use poot_graph_ir::{PackedSourceName, TensorType, ValueMeta, ValueTable, packed_source_type};
-use poot_quant::format::OperandStorage;
+use poot_quant::OperandStorage;
 use poot_quant::{PackedWeight, SourceRole};
 use poot_weights::{AttnRole, FfnRole, HandleFormat, WeightId, WeightMap, WeightRole};
 
@@ -108,7 +108,7 @@ pub enum ShardError {
         /// The weight being split.
         weight: WeightId,
         /// The weight's packed format.
-        format: poot_quant::format::WeightFormat,
+        format: poot_quant::WeightFormat,
         /// The weight's logical `[out, in]` shape.
         shape: [usize; 2],
         /// The axis the rule splits.
@@ -1096,8 +1096,7 @@ impl<'a> Sharder<'a> {
             }
         }
         let mut graph = self.g.edit();
-        *graph.values_mut() = self.values;
-        *graph.eqns_mut() = self.eqns;
+        graph.replace_values_and_eqns(self.values, self.eqns);
         graph.set_result(new_output);
         for (input, next) in state {
             graph.set_state_next(input, next);
@@ -1314,10 +1313,8 @@ pub(crate) fn expand_ranks(sharded: &ShardedGraph) -> Result<RankProgram, ShardE
         ));
     }
     let mut graph = g.edit();
-    *graph.values_mut() = values;
-    *graph.inputs_mut() = inputs;
-    *graph.consts_mut() = consts;
-    *graph.eqns_mut() = eqns;
+    let slots = g.slots().to_vec();
+    graph.set_piece_tables(values, inputs, consts, slots, eqns);
     graph.retain_state(|_, _| false);
     for (input, next) in state {
         graph.push_state(input, next);

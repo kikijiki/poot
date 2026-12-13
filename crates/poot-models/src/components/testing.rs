@@ -11,7 +11,7 @@ use poot_graph_plan::{WeightFormats, bind_packed_weights};
 use poot_load::gguf::{GgufIndex, GgufValue, read_gguf, write_gguf};
 use poot_quant::SourceRole;
 use poot_quant::StoredBytes;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_tensor::DType;
 use poot_weights::{AttnRole, FfnRole, HandleFormat, WeightRole};

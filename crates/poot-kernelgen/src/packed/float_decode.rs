@@ -11,7 +11,7 @@
 //! design replaces, `dequant_mxfp4.rs`'s ggml half-scale E8M0 form).
 
 use poot_kernel_ir::{BinOp, Constant, Local, Operand, Rvalue, Ty};
-use poot_quant::format::{FloatFormat, HalfEmbedding};
+use poot_quant::{FloatFormat, HalfEmbedding};
 use poot_target::{FragmentDtype, RoundingConversions};
 
 use crate::emit::{Emit, bin, c32, copy, select_u32};

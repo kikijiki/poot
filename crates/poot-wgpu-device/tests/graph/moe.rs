@@ -214,7 +214,7 @@ fn moe_grouped_gpu_matches_cpu() {
     // `moe_sparse_gpu_matches_dense` covers). Executor equivalence; the CPU-only decomposition check is
     // `moe_grouped_matches_dense` in poot-eval.
     use poot_blocks::moe::{MoeDims, MoeTensors, moe_grouped};
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;

@@ -267,17 +267,17 @@ fn narrowed_block_fixture(name: &'static str, m: usize) -> Fixture {
     let up = b.matmul(h, weight("wu", F, K)).unwrap();
     let act = b
         .binary(
-            poot_graph_ir::op::ElementwiseBinOp::Mul,
+            poot_graph_ir::ElementwiseBinOp::Mul,
             poot_graph_ir::ops::silu(&b, gate).unwrap(),
             up,
         )
         .unwrap();
     let down = b.matmul(act, weight("wd", K, F)).unwrap();
     let residual = b
-        .binary(poot_graph_ir::op::ElementwiseBinOp::Add, x, q)
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, x, q)
         .unwrap();
     let out = b
-        .binary(poot_graph_ir::op::ElementwiseBinOp::Add, residual, down)
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, residual, down)
         .unwrap();
     let graph = b.finish(out).unwrap();
     let key = graph.meta(x.id()).slot_key().unwrap().clone();
@@ -330,7 +330,7 @@ pub fn narrowed_bf16_weight_fixture() -> Fixture {
     let scale = b.constant("scale", TensorType::f32(vec![N])).unwrap();
     let product = b.matmul(x, b.transpose(w, vec![1, 0]).unwrap()).unwrap();
     let out = b
-        .binary(poot_graph_ir::op::ElementwiseBinOp::Mul, product, scale)
+        .binary(poot_graph_ir::ElementwiseBinOp::Mul, product, scale)
         .unwrap();
     let graph = b.finish(out).unwrap();
     let key = graph.meta(x.id()).slot_key().unwrap().clone();
@@ -485,7 +485,7 @@ pub fn narrowed_rounding_fixture() -> Fixture {
     let w = b
         .constant("w", TensorType::new(vec![N, K], DType::BF16))
         .unwrap();
-    let mul = poot_graph_ir::op::ElementwiseBinOp::Mul;
+    let mul = poot_graph_ir::ElementwiseBinOp::Mul;
     let scaled = b
         .binary(mul, b.binary(mul, x, ones).unwrap(), ones)
         .unwrap();

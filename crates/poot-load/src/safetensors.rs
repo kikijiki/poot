@@ -364,7 +364,7 @@ pub fn pack_quantized_linears(
     store: &WeightStore,
     scheme: QuantScheme,
 ) -> Result<WeightStore, CheckpointLoadError> {
-    use poot_quant::format::{GroupMap, PlanarRole, ScaleEncoding, WeightFormat};
+    use poot_quant::{GroupMap, PlanarRole, ScaleEncoding, WeightFormat};
     use poot_quant::{PackedPayload, PackedWeight, SourceRole};
 
     // Every layout refusal names the checkpoint tensor it is about (SC-008).
@@ -692,8 +692,8 @@ pub fn pack_quantized_linears(
 /// slices of the checkpoint tensors, the per-expert keys a packed expert stack is read from. Nothing is
 /// decoded here. Every other entry passes through unchanged.
 fn pack_mxfp4_experts(store: &WeightStore) -> Result<WeightStore, CheckpointLoadError> {
-    use poot_quant::format::{PlanarRole, WeightFormat};
     use poot_quant::{PackedPayload, PackedWeight, SourceRole};
+    use poot_quant::{PlanarRole, WeightFormat};
 
     const BLOCKS: &str = "_blocks";
     const SCALES: &str = "_scales";

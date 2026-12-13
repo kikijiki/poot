@@ -12,11 +12,21 @@ use poot_target::AmdArch;
 /// bits. The interpreter knows only the handful of integer ops the lowering uses and panics on any other,
 /// so a changed lowering fails loudly instead of being skipped.
 fn amdgcn_f32_to_bf16(x: f32) -> u16 {
-    let ir = emit_llvm_ir(
-        &poot_kernelgen::cast_f32_to_bf16("cast_f32_bf16_nan"),
-        CodegenTarget::AmdGcn(AmdArch::gfx1151()),
+    let limits = poot_kernelgen::BodyLimits {
+        max_instructions: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+        max_locals: std::num::NonZeroUsize::new(1 << 12).unwrap(),
+    };
+    let body = poot_kernelgen::generate(
+        &poot_kernelgen::KernelRequest::Cast(
+            poot_kernelgen::CastSpec::F32ToBf16 { numel: 1 },
+            poot_kernelgen::Workgroup::Narrow,
+        ),
+        &poot_target::DeviceCaps::rocm_default(),
+        &limits,
     )
-    .unwrap();
+    .unwrap()
+    .body;
+    let ir = emit_llvm_ir(&body, CodegenTarget::AmdGcn(AmdArch::gfx1151())).unwrap();
     let lines: Vec<&str> = ir.lines().map(str::trim).collect();
     let start = lines
         .iter()

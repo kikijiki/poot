@@ -100,13 +100,13 @@ pub enum KernelGenError {
         /// The second shape.
         b: Vec<usize>,
     },
-    /// A [`poot_quant::format::FormatDescriptor`] shape the packed decode emitter (`crate::packed`)
+    /// A [`poot_quant::FormatDescriptor`] shape the packed decode emitter (`crate::packed`)
     /// cannot state: a field of more than two pieces, or a lowering the current staging does not
     /// admit yet (dquant.md D4; 542a covers block storage without sub-block factors).
     #[error("packed_kernel: {format:?}: {reason}")]
     UnsupportedDescriptor {
         /// The weight format whose descriptor could not be lowered.
-        format: poot_quant::format::WeightFormat,
+        format: poot_quant::WeightFormat,
         /// What the generator or target cannot state.
         reason: &'static str,
     },

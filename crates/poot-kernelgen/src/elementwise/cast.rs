@@ -6,7 +6,7 @@ use super::{
 /// Card 045: cast an f32 slice to bf16 elementwise (`out[i] = bf16(in[i])`), one thread per element, with
 /// the same round-to-nearest `Rvalue::Cast` every bf16-narrowing kernel uses. Feeds bf16 activations into
 /// the tensor-core matmul.
-pub fn cast_f32_to_bf16(name: &str) -> Body {
+pub(crate) fn cast_f32_to_bf16(name: &str) -> Body {
     let locals = vec![
         ld(Ty::Unit, false),         // 0 ret
         ld(slice_f32(false), false), // 1 a (f32 in)
@@ -57,7 +57,7 @@ pub fn cast_f32_to_bf16(name: &str) -> Body {
 
 /// Card 045: widen a bf16 slice to f32 elementwise (`out[i] = f32(in[i])`). Inverse of
 /// [`cast_f32_to_bf16`]; lossless. One thread per element, masked.
-pub fn cast_bf16_to_f32(name: &str) -> Body {
+pub(crate) fn cast_bf16_to_f32(name: &str) -> Body {
     let locals = vec![
         ld(Ty::Unit, false),          // 0 ret
         ld(slice_bf16(false), false), // 1 a (bf16 in)
@@ -108,7 +108,7 @@ pub fn cast_bf16_to_f32(name: &str) -> Body {
 
 /// Spec 135: cast an f32 slice to f16 elementwise (`out[i] = f16(in[i])`). The f16 analog of
 /// [`cast_f32_to_bf16`].
-pub fn cast_f32_to_f16(name: &str) -> Body {
+pub(crate) fn cast_f32_to_f16(name: &str) -> Body {
     let locals = vec![
         ld(Ty::Unit, false),                  // 0 ret
         ld(slice_f32(false), false),          // 1 a (f32 in)
@@ -159,7 +159,7 @@ pub fn cast_f32_to_f16(name: &str) -> Body {
 
 /// Spec 135: widen an f16 slice to f32 elementwise (`out[i] = f32(in[i])`). Inverse of
 /// [`cast_f32_to_f16`]; lossless. One thread per element, masked.
-pub fn cast_f16_to_f32(name: &str) -> Body {
+pub(crate) fn cast_f16_to_f32(name: &str) -> Body {
     let locals = vec![
         ld(Ty::Unit, false),                    // 0 ret
         ld(slice_dtype(Ty::F16, false), false), // 1 a (f16 in)

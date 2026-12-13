@@ -4,8 +4,8 @@
 
 use std::num::NonZeroU64;
 
-use poot_graph_ir::graph::StateRole;
-use poot_graph_ir::op::ElementwiseUnOp;
+use poot_graph_ir::ElementwiseUnOp;
+use poot_graph_ir::StateRole;
 use poot_graph_ir::{Builder, Graph, Outputs, Slot, TensorType, ValueId};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Plan, Target, compile, compute_views, plan_eqn_views,

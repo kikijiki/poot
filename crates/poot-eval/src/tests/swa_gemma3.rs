@@ -2,10 +2,10 @@
 //! config-wiring rows trace a model and live in `poot-models/tests/oracle_traces/swa_gemma3.rs`.
 
 use crate::{EvalError, EvalOptions, Value};
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ValueId;
-use poot_graph_ir::builder::Builder;
 use poot_graph_ir::ops::attention_prefill;
-use poot_graph_ir::types::TensorType;
 use poot_tensor::HostTensor;
 use std::collections::HashMap;
 

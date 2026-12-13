@@ -54,6 +54,20 @@ fn add_lowers_to_spirv_and_ptx() {
     }
 }
 
+fn gen_test_body(name: &str, req: poot_kernelgen::KernelRequest) -> poot_kernel_ir::Body {
+    let mut caps = poot_target::DeviceCaps::ptx_default();
+    caps.rounding_conversions = poot_target::RoundingConversions::NONE;
+    let limits = poot_kernelgen::BodyLimits {
+        max_instructions: std::num::NonZeroUsize::new(1 << 20).unwrap(),
+        max_locals: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+    };
+    let mut body = poot_kernelgen::generate(&req, &caps, &limits)
+        .expect("the request generates")
+        .body;
+    body.name = name.to_string();
+    body
+}
+
 /// The exact-I32 body of one `op` step over a `[4]` leaf, with the literal as its second operand when given.
 fn one_step_i32(
     name: &str,
@@ -64,19 +78,25 @@ fn one_step_i32(
         poot_kernelgen::LeafId::new(0),
     )];
     inputs.extend(lit.map(poot_kernelgen::FusedInput::LitI32));
-    poot_kernelgen::fused_i32_views_grid(
+    gen_test_body(
         name,
-        &[4],
-        &[&[4]],
-        &[poot_kernelgen::Layout::contiguous(&[4])],
-        &poot_kernelgen::FusedKernel {
-            leaf_tys: vec![poot_kernelgen::LeafTy::I32],
-            steps: vec![poot_kernelgen::ScalarStep { op, inputs }],
-            output: poot_kernelgen::FusedInput::Step(poot_kernelgen::StepId::new(0)),
-        },
-        None,
+        poot_kernelgen::KernelRequest::Pointwise(poot_kernelgen::PointwiseSpec {
+            out_shape: vec![4],
+            numel: 4,
+            leaves: vec![poot_kernelgen::ViewOperand {
+                shape: vec![4],
+                layout: poot_kernelgen::Layout::contiguous(&[4]),
+            }],
+            kernel: poot_kernelgen::FusedKernel {
+                leaf_tys: vec![poot_kernelgen::LeafTy::I32],
+                steps: vec![poot_kernelgen::ScalarStep { op, inputs }],
+                output: poot_kernelgen::FusedInput::Step(poot_kernelgen::StepId::new(0)),
+            },
+            form: poot_kernelgen::PointwiseForm::ExactI32 {
+                fold: poot_kernelgen::Fold::flat(4),
+            },
+        }),
     )
-    .expect("an exact-I32 step generates")
 }
 
 #[test]
@@ -142,38 +162,46 @@ fn exact_i32_arithmetic_lowers_without_float_conversion() {
             "xor i32",
         ),
         (
-            poot_kernelgen::fused_i32_views_grid(
+            gen_test_body(
                 "exact_i32_fused_not",
-                &[2],
-                &[&[2], &[2]],
-                &[
-                    poot_kernelgen::Layout::contiguous(&[2]),
-                    poot_kernelgen::Layout::contiguous(&[2]),
-                ],
-                &poot_kernelgen::FusedKernel {
-                    leaf_tys: vec![poot_kernelgen::LeafTy::I32; 2],
-                    steps: vec![
-                        poot_kernelgen::ScalarStep {
-                            op: poot_kernelgen::FusedScalarOp::Binary(
-                                poot_kernel_ir::BinOp::BitAnd,
-                            ),
-                            inputs: vec![
-                                poot_kernelgen::FusedInput::Leaf(poot_kernelgen::LeafId::new(0)),
-                                poot_kernelgen::FusedInput::LitI32(-1),
-                            ],
-                        },
-                        poot_kernelgen::ScalarStep {
-                            op: poot_kernelgen::FusedScalarOp::Unary(poot_kernel_ir::UnOp::Not),
-                            inputs: vec![poot_kernelgen::FusedInput::Step(
-                                poot_kernelgen::StepId::new(0),
-                            )],
-                        },
+                poot_kernelgen::KernelRequest::Pointwise(poot_kernelgen::PointwiseSpec {
+                    out_shape: vec![2],
+                    numel: 2,
+                    leaves: vec![
+                        poot_kernelgen::ViewOperand {
+                            shape: vec![2],
+                            layout: poot_kernelgen::Layout::contiguous(&[2]),
+                        };
+                        2
                     ],
-                    output: poot_kernelgen::FusedInput::Step(poot_kernelgen::StepId::new(1)),
-                },
-                None,
-            )
-            .expect("fused_i32_views precondition"),
+                    kernel: poot_kernelgen::FusedKernel {
+                        leaf_tys: vec![poot_kernelgen::LeafTy::I32; 2],
+                        steps: vec![
+                            poot_kernelgen::ScalarStep {
+                                op: poot_kernelgen::FusedScalarOp::Binary(
+                                    poot_kernel_ir::BinOp::BitAnd,
+                                ),
+                                inputs: vec![
+                                    poot_kernelgen::FusedInput::Leaf(poot_kernelgen::LeafId::new(
+                                        0,
+                                    )),
+                                    poot_kernelgen::FusedInput::LitI32(-1),
+                                ],
+                            },
+                            poot_kernelgen::ScalarStep {
+                                op: poot_kernelgen::FusedScalarOp::Unary(poot_kernel_ir::UnOp::Not),
+                                inputs: vec![poot_kernelgen::FusedInput::Step(
+                                    poot_kernelgen::StepId::new(0),
+                                )],
+                            },
+                        ],
+                        output: poot_kernelgen::FusedInput::Step(poot_kernelgen::StepId::new(1)),
+                    },
+                    form: poot_kernelgen::PointwiseForm::ExactI32 {
+                        fold: poot_kernelgen::Fold::flat(2),
+                    },
+                }),
+            ),
             "fused-not",
             "xor i32",
         ),
@@ -209,12 +237,14 @@ fn exact_i32_arithmetic_lowers_without_float_conversion() {
 
 /// The packed E4M3FN movement `op` into `out_shape`, as one generated body.
 fn packed_movement(name: &str, out_shape: Vec<usize>, op: MovementOp) -> poot_kernel_ir::Body {
-    poot_kernelgen::movement_body(
+    gen_test_body(
         name,
-        &MovementSpec::new(LaneStorage::BYTE_LANES, out_shape, op),
-        None,
+        poot_kernelgen::KernelRequest::Movement(MovementSpec::new(
+            LaneStorage::BYTE_LANES,
+            out_shape,
+            op,
+        )),
     )
-    .expect("a valid packed movement")
 }
 
 /// Spec 149 Stage 1 SC-004 (CPU-safe compile gate): both format-aware conversion directions and every
@@ -230,13 +260,29 @@ fn e4m3fn_software_conversion_lowers_on_all_gpu_targets() {
     for (body, name) in [
         (e4m3fn_encode_kernel(), "e4m3fn_encode"),
         (
-            poot_kernelgen::f32_to_e4m3fn_packed("e4m3fn_pack", 5)
-                .expect("f32_to_e4m3fn_packed precondition"),
+            gen_test_body(
+                "e4m3fn_pack",
+                poot_kernelgen::KernelRequest::Cast(
+                    poot_kernelgen::CastSpec::F32ToE4m3 {
+                        out_shape: vec![5],
+                        row_len: 5,
+                    },
+                    poot_kernelgen::Workgroup::Narrow,
+                ),
+            ),
             "e4m3fn_pack",
         ),
         (
-            poot_kernelgen::e4m3fn_packed_to_f32("e4m3fn_unpack", 5)
-                .expect("e4m3fn_packed_to_f32 precondition"),
+            gen_test_body(
+                "e4m3fn_unpack",
+                poot_kernelgen::KernelRequest::Cast(
+                    poot_kernelgen::CastSpec::E4m3ToF32 {
+                        row_len: 5,
+                        numel: 5,
+                    },
+                    poot_kernelgen::Workgroup::Narrow,
+                ),
+            ),
             "e4m3fn_unpack",
         ),
         (
@@ -687,9 +733,9 @@ fn generated_pointwise_and_batched_tiled_bodies_lower_on_every_gpu_target() {
         return;
     }
     use poot_kernelgen::{
-        ContractionSpec, DenseTiledContraction, DenseTiledWeight, FusedInput, FusedKernel,
-        FusedScalarOp, KernelRequest, Layout, LeafId, LeafTy, RegisterTiling, TiledShape,
-        WeightLayout, fused_views,
+        ContractionSpec, DenseTiledContraction, DenseTiledWeight, Fold, FusedInput, FusedKernel,
+        FusedScalarOp, KernelRequest, Layout, LeafId, LeafTy, PointwiseForm, PointwiseSpec,
+        RegisterTiling, TiledShape, ViewOperand, WeightLayout,
     };
     let leaf = |index| FusedInput::Leaf(LeafId::new(index));
     let (a_shape, b_shape, out_shape) = ([2usize, 1, 4], [3usize, 1], [2usize, 3, 4]);
@@ -697,16 +743,27 @@ fn generated_pointwise_and_batched_tiled_bodies_lower_on_every_gpu_target() {
         let mut inputs = vec![leaf(0), leaf(1)];
         inputs.extend(lit.map(FusedInput::Lit));
         let kernel = FusedKernel::one_step(op, tys, inputs);
-        fused_views(
+        gen_test_body(
             "k",
-            &out_shape,
-            &[&a_shape, &b_shape],
-            &[Layout::contiguous(&a_shape), Layout::contiguous(&b_shape)],
-            &kernel,
-            None,
-            poot_target::RoundingConversions::NONE,
+            KernelRequest::Pointwise(PointwiseSpec {
+                out_shape: out_shape.to_vec(),
+                numel: 24,
+                leaves: vec![
+                    ViewOperand {
+                        shape: a_shape.to_vec(),
+                        layout: Layout::contiguous(&a_shape),
+                    },
+                    ViewOperand {
+                        shape: b_shape.to_vec(),
+                        layout: Layout::contiguous(&b_shape),
+                    },
+                ],
+                kernel,
+                form: PointwiseForm::Float {
+                    fold: Fold::flat(24),
+                },
+            }),
         )
-        .expect("a broadcast binary generates")
     };
     let add = FusedScalarOp::Binary(poot_kernel_ir::BinOp::Add);
     // Three `[17, 24] x [24, 21]` products, one `[K, N]` weight slab each: the register-tiled GEMM's blocks.

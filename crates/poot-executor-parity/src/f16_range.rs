@@ -10,7 +10,7 @@
 //! The weights are positive after the gate and up (negative) signs, so no sum cancels to a finite value by
 //! accident: the infinity of an overflowed activation survives to the output.
 
-use poot_graph_ir::op::ElementwiseBinOp;
+use poot_graph_ir::ElementwiseBinOp;
 use poot_graph_ir::{
     Builder, FragmentDtype, MatmulPrecision, OpKind, OperandPrecision, TensorType, Traced,
 };

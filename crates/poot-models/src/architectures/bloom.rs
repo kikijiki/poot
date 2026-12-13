@@ -6,7 +6,7 @@
 //! (`word_embeddings_layernorm`) applied once before layer 0, a non-gated GELU MLP
 //! (`down(gelu(up(x)))`), a fused QKV projection in the checkpoint, and no RoPE (ALiBi is always the
 //! only positional signal). So it gets its own config and prefill/decode tracer pair, like
-//! `crate::gemma4`.
+//! `crate::architectures::gemma4`.
 //!
 //! Blocks compose existing primitives ([`layernorm`], [`linear`], [`attention_masked`],
 //! [`attention_prefill`] from `poot_graph_ir::ops`); no new graph-IR op or hand-fused kernel.

@@ -15,7 +15,7 @@ use poot_model_rows::pipeline::{
 use poot_ptx_device::PtxDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 /// Mutation: discard the device timing in `WgpuDevice::replay`, as before the step hook; only the
 /// last stage's records survive and the pipeline's per-kind dispatch counts fall short.

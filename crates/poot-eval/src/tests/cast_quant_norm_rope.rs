@@ -1,10 +1,10 @@
 //! Cast, i8 pack/quant round trips, layernorm/rmsnorm, fused pointwise/reduction fuzz, swiglu, rope.
 
 use crate::{EvalOptions, Value, eval};
+use poot_graph_ir::Builder;
 use poot_graph_ir::Slot;
-use poot_graph_ir::builder::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::{rmsnorm, rope, swiglu};
-use poot_graph_ir::types::TensorType;
 use poot_tensor::DType;
 use poot_tensor::HostTensor;
 use std::collections::HashMap;

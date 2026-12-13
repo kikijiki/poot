@@ -25,13 +25,13 @@ use poot_graph_plan::test_support::{gpu_caps, gpu_caps_mut};
 use poot_graph_plan::{CompileOptions, Target};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
-use poot_quant::format::{GroupMap, WeightFormat};
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
+use poot_quant::{GroupMap, WeightFormat};
 use poot_quant::{PackedComponentRef, StoredBytes};
 use poot_tensor::{DType, HostTensor, HostView};
 use poot_test_util::assert_close_rel;
 use poot_weights::WeightMap;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 const CAP: usize = 8;
 

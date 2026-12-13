@@ -27,12 +27,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use poot_graph_ir::graph::{
+use poot_graph_ir::OpKind;
+use poot_graph_ir::{
     Atom, BoundaryId, EditError, Eqn, Graph, Slot, SlotKey, Storage, ValueId, ValueMeta,
 };
-use poot_graph_ir::op::OpKind;
-use poot_graph_ir::types::{DTypeClass, DTypeClassExt, TensorType};
 use poot_graph_ir::{ComputedConst, OwnedSlot, WeightRef, packed_source_type};
+use poot_graph_ir::{DTypeClass, DTypeClassExt, TensorType};
 use poot_quant::PackedWeight;
 use poot_tensor::DType;
 
@@ -289,11 +289,7 @@ pub(crate) fn host_gather_tables(
                 let aval = g.aval(candidate.out).clone();
                 let source = candidate.weight.name();
                 let key = SlotKey::new(Slot::Owned(HOSTED_ROWS), Some(&source));
-                edit.values_mut()[candidate.out] =
-                    ValueMeta::slot_input(aval.clone(), key.clone()).map_err(EditError::from)?;
-                edit.inputs_mut().push(candidate.out);
-                edit.slots_mut()
-                    .push((candidate.out, Slot::Owned(HOSTED_ROWS)));
+                edit.replace_value_with_slot(candidate.out, aval.clone(), key.clone())?;
                 dropped_eqns.insert(candidate.eqn);
                 dropped_values.insert(*table);
                 sites.push(HostedSite {
@@ -342,7 +338,7 @@ pub(crate) fn host_gather_tables(
                 }
                 // The decode of the gathered rows is a row gather over their own `[n, ..]` block, in order,
                 // placed where the table's gather was: after the index, never before it.
-                let iota = edit.values_mut().push(ValueMeta::new(
+                let iota = edit.push_const_input(ValueMeta::new(
                     TensorType::new(vec![n], DType::I32),
                     Storage::Computed(ComputedConst::Iota {
                         len: n,
@@ -350,9 +346,7 @@ pub(crate) fn host_gather_tables(
                     }),
                     None,
                 ));
-                edit.inputs_mut().push(iota);
-                edit.consts_mut().push(iota);
-                let decoded = edit.values_mut().push(ValueMeta::new(
+                let decoded = edit.push_value(ValueMeta::new(
                     TensorType::new(vec![n, k], DType::F32),
                     Storage::Device,
                     None,
@@ -404,12 +398,9 @@ pub(crate) fn host_gather_tables(
             eqns.push(eqn.clone());
         }
     }
-    *edit.eqns_mut() = eqns;
+    edit.set_eqns(eqns);
     // The dense table's constant leaves the graph; the token slot too, once nothing reads it.
-    edit.inputs_mut().retain(|id| !dropped_values.contains(id));
-    edit.consts_mut().retain(|id| !dropped_values.contains(id));
-    edit.slots_mut()
-        .retain(|(id, _)| !dropped_values.contains(id));
+    edit.retain_inputs(|id| !dropped_values.contains(&id));
     let graph = edit.commit()?;
     let graph = drop_unread_inputs(&graph, candidates.iter().map(|c| c.index))?;
     Ok(Hosted { graph, sites })
@@ -434,8 +425,7 @@ fn drop_unread_inputs(
         return Ok(g.clone());
     }
     let mut edit = g.edit();
-    edit.inputs_mut().retain(|id| !unread.contains(id));
-    edit.slots_mut().retain(|(id, _)| !unread.contains(id));
+    edit.retain_inputs(|id| !unread.contains(&id));
     edit.commit()
 }
 
@@ -444,7 +434,7 @@ mod tests {
     use super::*;
 
     use poot_graph_ir::{Builder, ElementwiseBinOp, Scalar, Traced};
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_weights::{WeightId, WeightRole};
 
     const EMBED: WeightId = WeightId::model(WeightRole::Embed);

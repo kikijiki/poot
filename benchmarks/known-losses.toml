@@ -1,5 +1,14 @@
-# Planner-invariant losses that stay while their root-cause card is open (harness/planner_invariant.py, POOT-1548).
-# A narrow case whose chosen schedule measures slower than its exact twin fails the invariant; listing the pair here
-# reports it as DECLARED LOSS with the follow-up and lets the gate pass. The entry is temporary: a listed pair that no
-# longer loses FAILS, so delete the entry in the commit that fixes the loss. `median_*_us` are the device-clock medians
-# of the committed receipts the entry was reviewed at.
+# Planner-invariant losses and unverified pairs that stay while their root-cause card is open (harness/planner_invariant.py, POOT-1548).
+# A narrow case whose chosen schedule measures slower than its exact twin fails the invariant; listing the pair under
+# `[[loss]]` reports it as DECLARED LOSS with the follow-up and lets the gate pass. An unverified pair fails the
+# invariant unless listed under `[[unverified]]` (reported as DECLARED UNVERIFIED). Every entry is temporary: a listed
+# pair that no longer matches its declared verdict FAILS, so delete the entry in the commit that resolves it.
+# `median_*_us` are the device-clock medians of the committed receipts the entry was reviewed at.
+
+[[unverified]]
+case = "prefill-dense-bf16-nk-narrow"
+backend = "rocm"
+median_narrow_us = 882.493
+median_exact_us = 1665.359
+reason = "bimodal device-clock repeats on Strix Halo ROCm (band 114.49% > 10.00% max_uncertainty); narrow is faster on every repeat (567-1342 us vs 1565-2309 us) pending quiet re-measurement"
+follow_up = "POOT-1751"

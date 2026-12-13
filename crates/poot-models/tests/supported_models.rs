@@ -24,9 +24,9 @@ use poot_graph_ir::{Builder, ElementwiseBinOp, ElementwiseUnOp, Graph, TensorTyp
 use poot_graph_plan::{CompileError, CompileOptions, LegalizeError, NpuTarget, Target};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::registry::Registry;
-use poot_quant::format::{GroupMap, ScaleEncoding, WeightFormat};
 use poot_quant::weights::{WeightEntry, WeightStore};
-use poot_target::aie::RegionLimits;
+use poot_quant::{GroupMap, ScaleEncoding, WeightFormat};
+use poot_target::RegionLimits;
 use poot_target::{AieCaps, AieTargetId, Queried};
 
 #[path = "support/corpus.rs"]

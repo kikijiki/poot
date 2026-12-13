@@ -7,24 +7,33 @@ use poot_codegen::{CodegenTarget, compile};
 use poot_kernel_ir::test_support::{matmul_kernel, square_kernel, wg_sum};
 use poot_kernel_ir::{BinOp, Ty, fixtures};
 use poot_kernelgen as kg;
-use poot_kernelgen::reduce_last_dt;
 
 #[path = "support/gather.rs"]
 mod gather;
 use gather::gather_axis0_dt;
 
+fn gen_body(name: &str, req: kg::KernelRequest) -> poot_kernel_ir::Body {
+    let limits = kg::BodyLimits {
+        max_instructions: std::num::NonZeroUsize::new(1 << 22).unwrap(),
+        max_locals: std::num::NonZeroUsize::new(1 << 18).unwrap(),
+    };
+    let mut body = kg::generate(&req, &poot_target::DeviceCaps::ptx_default(), &limits)
+        .expect("the request generates")
+        .body;
+    body.name = name.to_string();
+    body
+}
+
 /// The f32-element movement `op` into `out_shape`.
 fn movement(name: &str, out_shape: Vec<usize>, op: kg::MovementOp) -> poot_kernel_ir::Body {
-    kg::movement_body(
+    gen_body(
         name,
-        &kg::MovementSpec::new(
+        kg::KernelRequest::Movement(kg::MovementSpec::new(
             kg::LaneStorage::Elements { carrier: Ty::F32 },
             out_shape,
             op,
-        ),
-        None,
+        )),
     )
-    .expect("a valid movement request")
 }
 
 /// The attention generator's decode body through the one generation seam, on a PTX device.
@@ -83,47 +92,79 @@ fn emit_nvptx_kernel_set() {
     std::fs::create_dir_all(&dir).unwrap();
     // a pointwise fused region and the two row-wise (reduction-rooted) kernels, whose multi-block control flow is
     // the NVPTX-lowering risk.
-    let fused_pointwise = kg::fused(
+    let fused_pointwise = gen_body(
         "fused_pw",
-        &[4],
-        &[&[4], &[4]],
-        &kg::FusedKernel {
-            leaf_tys: vec![kg::LeafTy::F32; 2],
-            steps: vec![kg::ScalarStep {
-                op: kg::FusedScalarOp::Binary(BinOp::Add),
-                inputs: vec![
-                    kg::FusedInput::Leaf(kg::LeafId::new(0)),
-                    kg::FusedInput::Leaf(kg::LeafId::new(1)),
-                ],
-            }],
-            output: kg::FusedInput::Step(kg::StepId::new(0)),
-        },
-    )
-    .expect("fused precondition");
+        kg::KernelRequest::Pointwise(kg::PointwiseSpec {
+            out_shape: vec![4],
+            numel: 4,
+            leaves: vec![
+                kg::ViewOperand {
+                    shape: vec![4],
+                    layout: kg::Layout::contiguous(&[4]),
+                },
+                kg::ViewOperand {
+                    shape: vec![4],
+                    layout: kg::Layout::contiguous(&[4]),
+                },
+            ],
+            kernel: kg::FusedKernel {
+                leaf_tys: vec![kg::LeafTy::F32; 2],
+                steps: vec![kg::ScalarStep {
+                    op: kg::FusedScalarOp::Binary(BinOp::Add),
+                    inputs: vec![
+                        kg::FusedInput::Leaf(kg::LeafId::new(0)),
+                        kg::FusedInput::Leaf(kg::LeafId::new(1)),
+                    ],
+                }],
+                output: kg::FusedInput::Step(kg::StepId::new(0)),
+            },
+            form: kg::PointwiseForm::Float {
+                fold: kg::Fold::flat(4),
+            },
+        }),
+    );
     // `fused_row`/`fused_row_parallel_views` (rmsnorm+softmax row kernels), `reduce_last_lds` and
     // `array_sum_probe` are this crate's own `#[cfg(test)]`-only kernels (card
     // 622: no cross-crate caller), so their NVPTX staging to this same drop point
     // lives in their own in-crate unit tests (`unit_helpers::stage_nvptx`) instead of here.
     let fused_unary = |name: &str, op| {
-        kg::fused(
+        gen_body(
             name,
-            &[4],
-            &[&[4]],
-            &kg::FusedKernel {
-                leaf_tys: vec![kg::LeafTy::F32; 1],
-                steps: vec![kg::ScalarStep {
-                    op,
-                    inputs: vec![kg::FusedInput::Leaf(kg::LeafId::new(0))],
+            kg::KernelRequest::Pointwise(kg::PointwiseSpec {
+                out_shape: vec![4],
+                numel: 4,
+                leaves: vec![kg::ViewOperand {
+                    shape: vec![4],
+                    layout: kg::Layout::contiguous(&[4]),
                 }],
-                output: kg::FusedInput::Step(kg::StepId::new(0)),
-            },
+                kernel: kg::FusedKernel {
+                    leaf_tys: vec![kg::LeafTy::F32; 1],
+                    steps: vec![kg::ScalarStep {
+                        op,
+                        inputs: vec![kg::FusedInput::Leaf(kg::LeafId::new(0))],
+                    }],
+                    output: kg::FusedInput::Step(kg::StepId::new(0)),
+                },
+                form: kg::PointwiseForm::Float {
+                    fold: kg::Fold::flat(4),
+                },
+            }),
         )
-        .expect("fused precondition")
     };
     let bodies = [
         fused_unary("tanh", kg::FusedScalarOp::Tanh),
         fused_unary("erf", kg::FusedScalarOp::Erf),
-        reduce_last_dt("reduce", Ty::F32, BinOp::Add, 4, 0.0),
+        gen_body(
+            "reduce",
+            kg::KernelRequest::Row(kg::RowSpec::ReduceLast {
+                dt: Ty::F32,
+                op: BinOp::Add,
+                cols: 4,
+                init_bits: 0.0f32.to_bits(),
+                numel: 1,
+                workgroup: kg::Workgroup::Narrow,
+            }),
+        ),
         movement(
             "bcast",
             vec![2, 3],

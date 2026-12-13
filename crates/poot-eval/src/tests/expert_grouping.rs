@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 
 use crate::{EvalError, EvalOptions, GroupingFault, IndexFault, Value, eval};
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::{ExpertGrouping, Graph, ValueId};
 use poot_tensor::{DType, HostTensor};
 

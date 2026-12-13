@@ -9,11 +9,11 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::ops::rmsnorm;
 use poot_graph_ir::{
     Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, Scalar, TensorType, Traced, ValueId,
 };
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_plan::{CompileLimits, CompileOptions, Program, Target, compile, fuse};
 use poot_target::{AmdArch, Backend, DeviceCaps, MatrixUnits, Queried, SubgroupSupport};
 use poot_tensor::{DType, HostTensor};

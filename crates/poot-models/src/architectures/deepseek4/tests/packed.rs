@@ -2,8 +2,8 @@
 //! written from the two format definitions, not from the production decode: comparing a model or a
 //! projection against it compares two independent implementations.
 
-use poot_quant::format::{ScaleEncoding, WeightFormat};
 use poot_quant::{PackedPayload, PackedWeight, PlanarRole, SourceRole, StoredBytes};
+use poot_quant::{ScaleEncoding, WeightFormat};
 
 /// The routed experts: adjacent-K E2M1 codes with one E8M0 scale per row per 32 values of K.
 pub(super) const FP4: WeightFormat = WeightFormat::E2m1Row32;

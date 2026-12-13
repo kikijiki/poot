@@ -13,24 +13,24 @@
 //! planner entry point (card 522); a caller with no measured device yet (a test, or the
 //! plan-summary corpus) uses a documented fixture default instead.
 //!
-//! [`storage`]: a device buffer's storage contract (element kind, logical dtype, layout), shared by
+//! [`BufferStorage`]: a device buffer's storage contract (element kind, logical dtype, layout), shared by
 //! every runtime's buffer handle and by the planner's per-value storage record (card 527).
 
 mod access;
-pub mod aie;
+mod aie;
 pub mod calibration;
 pub mod dram_channels;
 mod kernel_compiler;
 mod matrix;
-pub mod memory;
+mod memory;
 mod register_file;
 mod step_widths;
-pub mod storage;
-pub mod vpu;
+mod storage;
+mod vpu;
 use std::num::NonZeroU64;
 
 pub use access::ArgAccess;
-pub use aie::{AIE_TRANSFER_BYTES, AieCaps, AieElement, AieIsa, AiePlatform, AieTargetId};
+pub use aie::{AIE_TRANSFER_BYTES, AieCaps, AieElement, AieTargetId, RegionLimits};
 pub use kernel_compiler::KernelCompiler;
 pub use matrix::{
     CooperativeMatrixConfig, FragmentConfig, FragmentDtype, FragmentLayout, FragmentShape, LaneMap,

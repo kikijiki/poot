@@ -20,7 +20,7 @@ use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::Device;
 use poot_executor_parity::sample_token::{assert_greedy_pick_is_exact, greedy_pair};
 use poot_executor_parity::{Fixture, run_outputs};
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::SampleRule;
 use poot_graph_ir::{Builder, Slot, TensorType};
 use poot_graph_plan::{
     AieSchedule, Capability, CompileError, CompileLimits, CompileOptions, KernelChoice, PlanError,

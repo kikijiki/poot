@@ -241,11 +241,26 @@ fn launch(kind: Kind, spec: &MovementSpec, inputs: &[Tensor], index: Option<&[i3
     }
 }
 
+fn gen_movement(name: &str, spec: &MovementSpec) -> Result<poot_kernel_ir::Body, KernelGenError> {
+    let limits = poot_kernelgen::BodyLimits {
+        max_instructions: std::num::NonZeroUsize::new(1 << 20).unwrap(),
+        max_locals: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+    };
+    let mut body = poot_kernelgen::generate(
+        &poot_kernelgen::KernelRequest::Movement(spec.clone()),
+        &poot_target::DeviceCaps::ptx_default(),
+        &limits,
+    )?
+    .body;
+    body.name = name.to_string();
+    Ok(body)
+}
+
 /// The KIR interpreter as a [`Device`]: the word-level contract the real backends implement.
 fn interpret(launch: &Launch) -> Vec<u32> {
     let spec = &launch.spec;
     let kind = Kind::of(&spec.storage);
-    let body = poot_kernelgen::movement_body("movement", spec, None).expect("a valid request");
+    let body = gen_movement("movement", spec).expect("a valid request");
     body.verify().expect("the generated body verifies");
     let mut buffers: Vec<Buffer> = launch.data.iter().map(|w| kind.interp_buffer(w)).collect();
     if let Some(words) = &launch.index {
@@ -842,7 +857,7 @@ fn a_windowed_scatter_composes_to_the_whole_output() {
 fn malformed_requests_are_typed_refusals() {
     let element = LaneStorage::Elements { carrier: Ty::F32 };
     let refuse = |storage: LaneStorage, out_shape: Vec<usize>, op: MovementOp| {
-        poot_kernelgen::movement_body("m", &MovementSpec::new(storage, out_shape, op), None)
+        gen_movement("m", &MovementSpec::new(storage, out_shape, op))
             .expect_err("the request is malformed")
     };
     assert!(matches!(
@@ -955,7 +970,7 @@ fn the_movement_bank_matches_the_reference_on_wgpu() {
     device_bank(&mut |launch| {
         count += 1;
         let name = format!("movement_{count}");
-        let body = poot_kernelgen::movement_body(&name, &launch.spec, None).unwrap();
+        let body = gen_movement(&name, &launch.spec).unwrap();
         let path = artifact_path(&dir, &name, CodegenTarget::SpirvVulkan);
         let artifact = compile_kernel(&body, poot_target::Backend::SpirvVulkan, &path)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1014,7 +1029,7 @@ fn the_movement_bank_matches_the_reference_on_rocm() {
     device_bank(&mut |launch| {
         count += 1;
         let name = format!("movement_{count}");
-        let body = poot_kernelgen::movement_body(&name, &launch.spec, None).unwrap();
+        let body = gen_movement(&name, &launch.spec).unwrap();
         let path = poot_codegen::artifact_path(&dir, &name, target);
         let artifact =
             poot_codegen::compile_kernel(&body, poot_target::Backend::AmdGcn(arch), &path)
@@ -1079,7 +1094,7 @@ fn the_movement_bank_matches_the_reference_on_ptx() {
     device_bank(&mut |launch| {
         count += 1;
         let name = format!("movement_{count}");
-        let body = poot_kernelgen::movement_body(&name, &launch.spec, None).unwrap();
+        let body = gen_movement(&name, &launch.spec).unwrap();
         let path = artifact_path(&dir, &name, CodegenTarget::Nvptx);
         let artifact = compile_kernel(&body, poot_target::Backend::Nvptx, &path)
             .unwrap_or_else(|e| panic!("{name}: {e}"));

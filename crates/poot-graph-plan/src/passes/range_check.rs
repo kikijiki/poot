@@ -19,10 +19,8 @@
 
 use std::collections::HashSet;
 
-use poot_graph_ir::graph::{
-    Atom, EditError, Eqn, Graph, GraphEdit, LayerIndex, Storage, ValueMeta,
-};
-use poot_graph_ir::op::{ContractionHead, ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp};
+use poot_graph_ir::{Atom, EditError, Eqn, Graph, GraphEdit, LayerIndex, Storage, ValueMeta};
+use poot_graph_ir::{ContractionHead, ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp};
 use poot_graph_ir::{FragmentDtype, KeyLayout, Scalar, TensorType, ValidationId, ValueId};
 use poot_tensor::DType;
 
@@ -68,7 +66,7 @@ pub(crate) fn check_f16_ranges(g: &Graph) -> Result<Graph, EditError> {
     if added.is_empty() {
         return Ok(g.clone());
     }
-    *edit.eqns_mut() = eqns;
+    edit.set_eqns(eqns);
     edit.commit_adding_witnesses(&added)
 }
 
@@ -169,9 +167,7 @@ fn emit_range_count(
         let aval = op
             .infer(&types)
             .unwrap_or_else(|error| panic!("check_f16_ranges: {op:?} over {types:?}: {error}"));
-        let out = edit
-            .values_mut()
-            .push(ValueMeta::new(aval, Storage::Device, None));
+        let out = edit.push_value(ValueMeta::new(aval, Storage::Device, None));
         eqns.push(Eqn {
             op,
             inputs,

@@ -286,7 +286,7 @@ impl Graph {
     }
 
     /// Open this graph for editing, consuming it. See [`Graph::edit`].
-    pub fn into_edit(self) -> GraphEdit {
+    pub(crate) fn into_edit(self) -> GraphEdit {
         let interface = Interface {
             result: self.aval(self.result()).clone(),
             witnesses: self

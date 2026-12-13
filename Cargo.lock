@@ -2174,6 +2174,7 @@ dependencies = [
  "poot-eval",
  "poot-graph-ir",
  "poot-kernel-ir",
+ "poot-kernelgen",
  "poot-npu-artifacts",
  "poot-ptx-runtime",
  "poot-quant",

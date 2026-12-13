@@ -23,7 +23,7 @@
 //! registers fill the file) is not modelled.
 
 use poot_kernelgen::{GemvRows, LoadDepth, PackedRunSharing, WarpLaneMap};
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_target::calibration::GemvDevice;
 use poot_target::{Backend, DeviceCaps, Queried, SubgroupSupport};
 

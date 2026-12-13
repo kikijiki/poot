@@ -8,11 +8,11 @@ use poot_graph_ir::test_support::const_weights::ConstWeights;
 use std::sync::Arc;
 
 use poot_executor::{Device, Engine, Executor, NoSync, StepInputs};
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::{Graph, OpKind, Slot};
 use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::weights::{WeightEntry, WeightStore};
 use poot_runtime_common::DeviceBackend;
 use poot_tensor::{DType, HostView};

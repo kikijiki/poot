@@ -45,21 +45,58 @@ fn softmax_kernel(n_cols: usize) -> kg::RowKernel {
     }
 }
 
+fn gen_row(
+    row_shape: &[usize],
+    leaf_shapes: &[&[usize]],
+    leaf_layouts: &[kg::Layout],
+    kernel: &kg::RowKernel,
+    width: usize,
+    x_groups: usize,
+) -> poot_kernel_ir::Body {
+    let numel: usize = row_shape.iter().product();
+    let leaves = leaf_shapes
+        .iter()
+        .zip(leaf_layouts)
+        .map(|(s, l)| kg::ViewOperand {
+            shape: s.to_vec(),
+            layout: l.clone(),
+        })
+        .collect();
+    let mut caps = poot_target::DeviceCaps::ptx_default();
+    caps.rounding_conversions = poot_target::RoundingConversions::NONE;
+    caps.max_grid[0] = x_groups as u32;
+    let limits = kg::BodyLimits {
+        max_instructions: std::num::NonZeroUsize::new(1 << 20).unwrap(),
+        max_locals: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+    };
+    kg::generate(
+        &kg::KernelRequest::Row(kg::RowSpec::Fused {
+            row_shape: row_shape.to_vec(),
+            numel,
+            leaves,
+            kernel: kernel.clone(),
+            width,
+        }),
+        &caps,
+        &limits,
+    )
+    .expect("fused_row_parallel precondition")
+    .body
+}
+
 #[test]
 fn fused_row_parallel_folded_grid_covers_every_row() {
     // 7 rows over a 3-wide X grid fold to [3, 3, 1] (9 workgroups, two of them padding): every row is
     // computed exactly once, the padding workgroups write nothing.
     let (num_rows, n_cols, width, x_groups, y_groups) = (7usize, 10usize, 4usize, 3usize, 3u32);
-    let body = kg::fused_row_parallel_views(
-        "frp_folded",
+    let body = gen_row(
         &[num_rows, n_cols],
         &[&[num_rows, n_cols][..]],
         &[kg::Layout::contiguous(&[num_rows, n_cols])],
         &softmax_kernel(n_cols),
-        kg::RowGrid { width, x_groups },
-        poot_target::RoundingConversions::NONE,
-    )
-    .expect("fused_row_parallel precondition");
+        width,
+        x_groups,
+    );
     let scores: Vec<f32> = (0..num_rows * n_cols)
         .map(|i| (i as f32 * 0.7).cos() * 3.0)
         .collect();
@@ -151,8 +188,7 @@ fn fused_row_reads_a_packed_bf16_leaf_as_its_widened_values() {
         .chunks(2)
         .map(|pair| u32::from(pair[0]) | (u32::from(pair.get(1).copied().unwrap_or(0)) << 16))
         .collect();
-    let body = kg::fused_row_parallel_views(
-        "frp_packed_scale",
+    let body = gen_row(
         &[num_rows, n_cols],
         &[&[num_rows, n_cols][..], &[n_cols][..]],
         &[
@@ -160,13 +196,9 @@ fn fused_row_reads_a_packed_bf16_leaf_as_its_widened_values() {
             kg::Layout::contiguous(&[n_cols]),
         ],
         &rmsnorm_with_packed_scale(n_cols, eps),
-        kg::RowGrid {
-            width,
-            x_groups: num_rows,
-        },
-        poot_target::RoundingConversions::NONE,
-    )
-    .expect("a packed leaf is a stated lane");
+        width,
+        num_rows,
+    );
     let mut buffers = [
         Buffer::from_f32s(&x),
         Buffer::from_u32s(&words),
@@ -259,19 +291,14 @@ fn a_row_kernel_writes_a_per_row_scale_and_two_rows_in_one_pass() {
         "the fixture scales a row"
     );
     for width in [1usize, 4] {
-        let body = kg::fused_row_parallel_views(
-            "frp_row_scale",
+        let body = gen_row(
             &[num_rows, n_cols],
             &[&[num_rows, n_cols][..]],
             &[kg::Layout::contiguous(&[num_rows, n_cols])],
             &norm_with_row_scale(n_cols, eps),
-            kg::RowGrid {
-                width,
-                x_groups: num_rows,
-            },
-            poot_target::RoundingConversions::NONE,
-        )
-        .expect("a multi-output row kernel");
+            width,
+            num_rows,
+        );
         let mut buffers = [
             Buffer::from_f32s(&x),
             Buffer::from_f32s(&vec![f32::NAN; num_rows]),
@@ -325,19 +352,14 @@ fn a_row_kernel_whose_result_is_a_per_row_scalar_reduces_the_full_row() {
         .map(|row| row.iter().fold(f32::NEG_INFINITY, |m, v| m.max(v.abs())) * (1.0 / 127.0))
         .collect();
     for width in [1usize, 8] {
-        let body = kg::fused_row_parallel_views(
-            "frp_row_scalar",
+        let body = gen_row(
             &[num_rows, n_cols],
             &[&[num_rows, n_cols][..]],
             &[kg::Layout::contiguous(&[num_rows, n_cols])],
             &kernel,
-            kg::RowGrid {
-                width,
-                x_groups: num_rows,
-            },
-            poot_target::RoundingConversions::NONE,
-        )
-        .expect("a per-row scalar result");
+            width,
+            num_rows,
+        );
         let mut buffers = [
             Buffer::from_f32s(&x),
             Buffer::from_f32s(&vec![f32::NAN; num_rows]),

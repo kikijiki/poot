@@ -443,8 +443,8 @@ fn gptq_linear_packs_its_checkpoint_bytes_and_decodes_to_the_reference() {
     assert_eq!(payload.weight().shape(), [out, in_dim]);
     assert!(matches!(
         payload.weight().format(),
-        poot_quant::format::WeightFormat::Gptq {
-            groups: poot_quant::format::GroupMap::Contiguous { .. }
+        poot_quant::WeightFormat::Gptq {
+            groups: poot_quant::GroupMap::Contiguous { .. }
         }
     ));
     for i in 0..in_dim {
@@ -715,8 +715,8 @@ fn block_fp8_linear_packs_and_refuses_a_nan_e8m0_scale() {
     let payload = packed_linear(&packed, "l");
     assert!(matches!(
         payload.weight().format(),
-        poot_quant::format::WeightFormat::E4m3Block128 {
-            scale: poot_quant::format::ScaleEncoding::E8m0
+        poot_quant::WeightFormat::E4m3Block128 {
+            scale: poot_quant::ScaleEncoding::E8m0
         }
     ));
     for (index, &code) in codes.iter().enumerate() {
@@ -922,7 +922,7 @@ fn an_mxfp4_expert_stack_packs_per_expert_and_decodes_as_hf_does() {
         };
         assert_eq!(
             payload.weight().format(),
-            poot_quant::format::WeightFormat::E2m1Row32
+            poot_quant::WeightFormat::E2m1Row32
         );
         assert_eq!(payload.weight().shape(), [out, k]);
         for row in 0..out {

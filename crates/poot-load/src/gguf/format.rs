@@ -3,10 +3,10 @@
 use std::collections::{HashMap, HashSet};
 
 use poot_quant::StoredBytes;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 
-use crate::error::{DuplicateScope, GgufFault};
-use crate::{CheckpointLoadError, GgufSplitError};
+use crate::CheckpointLoadError;
+use crate::error::{DuplicateScope, GgufFault, GgufSplitError};
 
 /// A GGUF metadata value (the 13 GGUF value types; `Array` holds a homogeneous list, read only for the
 /// tables and short per-layer lists, see `GgufIndex::metadata`).

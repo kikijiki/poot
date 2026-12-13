@@ -10,7 +10,7 @@ use poot_executor_parity::commit_labels::run_dispatch_labels_survive_the_stage_c
 use poot_executor_parity::replay_cost::{run_replay_host_cost_is_reported, two_dispatches};
 use poot_executor_parity::scan::{device_time_of_step, timed_step};
 use poot_graph_ir::test_support::scan::ScanFixture;
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 

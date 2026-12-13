@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::SampleRule;
 use poot_graph_ir::{
     Builder, ElementwiseBinOp, ElementwiseUnOp, Graph, MatmulPrecision, OpKind, RedOp, TensorType,
     WeightRef,

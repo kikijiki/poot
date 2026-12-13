@@ -160,6 +160,13 @@ impl SampleRule {
 /// state. A pure `fn` (not a graph composition - `OpKind::RandomUniform` is one primitive, not built
 /// from smaller ops), so this is the one place the formula is written; the oracle's counterpart in
 /// `poot-eval` calls it by value.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "shared with random_uniform_at and re-exported at root under test-support for poot-eval"
+    )
+)]
 pub const fn hash32(seed: u32, idx: u32) -> u32 {
     let mut x = seed ^ idx.wrapping_mul(0x9E3779B9);
     x ^= x >> 16;

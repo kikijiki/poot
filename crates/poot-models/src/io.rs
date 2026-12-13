@@ -39,6 +39,10 @@ pub const STATE_WRITE_TAG: &str = "state_write";
 /// The most request inputs a schema declares: a step's carried set is a 64-bit mask.
 pub const MAX_REQUEST_INPUTS: usize = 64;
 
+/// The request input holding every token's segment id (0 for the first sentence, 1 for a
+/// cross-encoder's second): dense I32, defaulted to zeros.
+pub const TOKEN_TYPE: InputId = InputId::new("token_type");
+
 /// A family's own name for one of its traced programs. Opaque to the driver, which reads the
 /// programs through [`ModelSchema::step`], [`ModelSchema::encode`] and [`ModelSchema::draft`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

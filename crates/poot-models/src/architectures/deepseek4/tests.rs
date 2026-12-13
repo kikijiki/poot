@@ -589,7 +589,7 @@ fn the_driver_literals_are_the_references_greedy_decode() {
 /// Which packed format a tensor of the fixture takes in a checkpoint stored as the release is: the
 /// routed experts E2M1, every projection the attention and the shared experts read E4M3, and
 /// nothing else packed. `None` for a tensor that stays dense.
-fn packed_format_of(key: &str) -> Option<poot_quant::format::WeightFormat> {
+fn packed_format_of(key: &str) -> Option<poot_quant::WeightFormat> {
     let linear = |suffix: &str| key.ends_with(suffix);
     if key.contains(".ffn.experts.") && linear(".weight") {
         Some(FP4)
@@ -1040,4 +1040,98 @@ fn a_real_dims_layer_fixture_compiles_for_every_backend_real_dims() {
             );
         }
     }
+}
+
+/// `hca::softmax_pool` reduces directly on the window-positions axis (axis 2) with zero `Transpose`
+/// equations and matches the transposed trailing-axis `ops::softmax` pooling bit-for-bit on the oracle.
+#[test]
+fn softmax_pool_reduces_on_window_axis_without_transpose() {
+    use std::collections::HashMap;
+
+    use poot_graph_ir::{Builder, ElementwiseBinOp, OpKind, RedOp, TensorType, ops};
+
+    let shape = vec![2, 3, 4, 5];
+    let n: usize = shape.iter().product();
+    let kv_vals: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.37).cos()).collect();
+    let gate_vals: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.53).sin() * 2.5).collect();
+
+    let b = Builder::for_tests();
+    let kv = b.constant("kv", TensorType::f32(shape.clone())).unwrap();
+    let gate = b.constant("gate", TensorType::f32(shape.clone())).unwrap();
+    let out = super::hca::softmax_pool(&b, kv, gate).unwrap();
+    let g = b.finish(out).unwrap();
+
+    assert!(
+        !g.eqns()
+            .iter()
+            .any(|eqn| matches!(eqn.op, OpKind::Transpose { .. })),
+        "softmax_pool must trace zero Transpose equations, got: {:?}",
+        g.eqns().iter().map(|eqn| &eqn.op).collect::<Vec<_>>()
+    );
+    let axes: Vec<(RedOp, usize, bool)> = g
+        .eqns()
+        .iter()
+        .filter_map(|eqn| match eqn.op {
+            OpKind::Reduce { op, axis, keepdim } => Some((op, axis, keepdim)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        axes,
+        vec![
+            (RedOp::Max, 2, true),
+            (RedOp::Sum, 2, true),
+            (RedOp::Sum, 2, false),
+        ]
+    );
+
+    let b_ref = Builder::for_tests();
+    let kv_ref = b_ref
+        .constant("kv", TensorType::f32(shape.clone()))
+        .unwrap();
+    let gate_ref = b_ref
+        .constant("gate", TensorType::f32(shape.clone()))
+        .unwrap();
+    let by_channel = b_ref.transpose(gate_ref, vec![0, 1, 3, 2]).unwrap();
+    let weights = b_ref
+        .transpose(ops::softmax(&b_ref, by_channel).unwrap(), vec![0, 1, 3, 2])
+        .unwrap();
+    let out_ref = b_ref
+        .reduce(
+            RedOp::Sum,
+            b_ref
+                .binary(ElementwiseBinOp::Mul, kv_ref, weights)
+                .unwrap(),
+            2,
+            false,
+        )
+        .unwrap();
+    let g_ref = b_ref.finish(out_ref).unwrap();
+
+    let eval = |graph: &poot_graph_ir::Graph| -> Vec<u32> {
+        let mut env = HashMap::new();
+        for &id in graph.consts() {
+            let name = graph.meta(id).name().unwrap();
+            let data = match name.as_ref() {
+                "kv" => kv_vals.clone(),
+                "gate" => gate_vals.clone(),
+                other => panic!("unexpected const {other}"),
+            };
+            env.insert(
+                id,
+                poot_eval::Value::from(poot_tensor::HostTensor::f32(shape.clone(), data)),
+            );
+        }
+        poot_eval::eval(graph, &env, poot_eval::EvalOptions::default())
+            .unwrap()
+            .output
+            .into_host()
+            .unwrap()
+            .as_f32()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect()
+    };
+    assert_eq!(eval(&g), eval(&g_ref));
 }

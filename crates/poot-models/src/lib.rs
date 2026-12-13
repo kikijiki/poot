@@ -14,10 +14,8 @@ pub mod components;
 pub mod io;
 pub mod model;
 pub mod multimodal;
-pub mod names;
+pub(crate) mod names;
 pub mod registry;
-
-pub use architectures::{bert, gemma4, glm53_flash, nemotron_h, qwen2, qwen3next};
 
 #[cfg(feature = "test-support")]
 pub mod test_support;

@@ -3,9 +3,9 @@
 //! must reduce bit-exact to plain `rope`/`rope_prefill`).
 
 use crate::{EvalOptions, Value, eval};
-use poot_graph_ir::builder::Builder;
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::{rope, rope_prefill, rope_sectioned, rope_sectioned_batched};
-use poot_graph_ir::types::TensorType;
 use poot_tensor::DType;
 use poot_tensor::HostTensor;
 use std::collections::HashMap;

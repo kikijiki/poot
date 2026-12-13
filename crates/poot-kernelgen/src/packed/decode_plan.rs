@@ -8,7 +8,7 @@
 //! comes straight from the descriptor's `Field`/`BitLayout`/`Piece` data.
 
 use poot_kernel_ir::{BinOp, ConstantTableDecl, Local, Rvalue, Ty};
-use poot_quant::format::{
+use poot_quant::{
     BitLayout, BlockLayout, Field, FieldEncoding, FormatDescriptor, MinSign, OperandRole,
     OperandStorage, Piece, Segment, WeightFormat,
 };
@@ -1091,7 +1091,7 @@ mod tests {
     use poot_kernel_ir::interp::{Buffer, run};
     use poot_kernel_ir::test_support::workgroups_covering;
     use poot_kernel_ir::{BasicBlock, Body, Terminator};
-    use poot_quant::format::{Digit, Piece, Segment};
+    use poot_quant::{Digit, Piece, Segment};
 
     use super::*;
     use crate::helpers::{Alloc, elem, ld, local, slice_dtype, slice_f32};
@@ -1228,7 +1228,7 @@ mod tests {
         first: usize,
         count: usize,
     ) -> Vec<u32> {
-        let plan = DecodePlan::of(&poot_quant::format::WeightFormat::Q8_0.descriptor()).unwrap();
+        let plan = DecodePlan::of(&poot_quant::WeightFormat::Q8_0.descriptor()).unwrap();
         let mut al = Alloc::new(vec![
             ld(Ty::Unit, false),
             ld(slice_dtype(Ty::U32, false), false),

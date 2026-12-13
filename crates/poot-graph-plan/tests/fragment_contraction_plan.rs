@@ -5,14 +5,14 @@
 //! choice reads the policy (through the operand precision `select_operand_precision` writes), the target's matrix
 //! units and the shapes, and nothing else.
 
-use poot_graph_ir::op::ContractionHead;
+use poot_graph_ir::ContractionHead;
 use poot_graph_ir::{
     Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, OperandPrecision, TensorType,
 };
 use poot_graph_plan::{CompileLimits, CompileOptions, KernelChoice, Program, Target, compile};
 use poot_kernelgen::{ContractionSpec, KernelRequest, Schedule};
 use poot_quant::PackedWeight;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_target::{
     AmdArch, Backend, DeviceCaps, FragmentLayout, LaneMap, MatrixUnits, Queried, SubgroupSupport,
 };

@@ -10,11 +10,11 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ValueId;
-use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::ops::{attention_masked, attention_prefill};
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_plan::test_support::gpu_caps;
 use poot_ptx_device::PtxDevice;
 use poot_tensor::HostTensor;
@@ -969,13 +969,7 @@ fn sample_token_greedy_ptx_matches_cpu() {
         .constant("logits", TensorType::f32(vec![rows, vocab]))
         .unwrap();
     let out = b
-        .sample_token(
-            poot_graph_ir::op::SampleRule::Greedy,
-            logits,
-            None,
-            None,
-            None,
-        )
+        .sample_token(poot_graph_ir::SampleRule::Greedy, logits, None, None, None)
         .unwrap();
     let li = logits.id();
     let g = b.finish(out).unwrap();
@@ -1102,7 +1096,7 @@ fn sample_token_topp_nucleus_ptx_matches_cpu() {
         };
         let out = b
             .sample_token(
-                poot_graph_ir::op::SampleRule::GumbelTopKTopP,
+                poot_graph_ir::SampleRule::GumbelTopKTopP,
                 logits,
                 Some(noise),
                 Some(params),
@@ -1209,7 +1203,7 @@ fn sample_token_gumbel_topp_only_excludes_untruncated_winner_ptx_matches_cpu() {
         .unwrap();
     let out = b
         .sample_token(
-            poot_graph_ir::op::SampleRule::GumbelTopKTopP,
+            poot_graph_ir::SampleRule::GumbelTopKTopP,
             logits,
             Some(noise),
             Some(params),
@@ -1349,7 +1343,7 @@ fn a_dense_tiled_epilogue_matches_the_oracle_on_ptx() {
                 .collect();
             assert_eq!(
                 heads,
-                [poot_graph_ir::op::ContractionHead::Dense {
+                [poot_graph_ir::ContractionHead::Dense {
                     weight: weight_dtype,
                     precision: poot_graph_ir::OperandPrecision::Exact
                 }],
@@ -1430,7 +1424,7 @@ fn a_tiled_matmul_epilogue_matches_the_oracle_on_ptx() {
             .collect();
         assert_eq!(
             heads,
-            [poot_graph_ir::op::ContractionHead::MatMul {
+            [poot_graph_ir::ContractionHead::MatMul {
                 precision: poot_graph_ir::OperandPrecision::Exact
             }],
             "{label}: one fused matmul contraction"

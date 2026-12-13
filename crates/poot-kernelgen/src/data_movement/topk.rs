@@ -8,7 +8,7 @@ use super::{
 /// `idx = l*k + r`: `l = idx/k`, `r = idx%k`. Scans the row's `e` entries with a fixed serial loop and no
 /// early exit. `rank` is F32 and `out` holds `I32` expert ids (no `dt` parameter). See bb4 for the
 /// accumulation rule.
-pub fn arg_top_k_dt(name: &str, e: usize, k: usize) -> Body {
+pub(crate) fn arg_top_k_dt(name: &str, e: usize, k: usize) -> Body {
     // _1 rank [rows*e], _2 out [rows*k]
     let mut al = Alloc::new(vec![
         ld(Ty::Unit, false),

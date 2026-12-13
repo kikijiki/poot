@@ -10,10 +10,10 @@
 //! dev-depends on poot-eval, so an integration test here can drive both.
 
 use poot_eval::{EvalOptions, Value, eval};
+use poot_graph_ir::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ValueId;
-use poot_graph_ir::builder::Builder;
 use poot_graph_ir::ops::attention_prefill_softcap;
-use poot_graph_ir::types::TensorType;
 use poot_tensor::HostTensor;
 use poot_test_util::{max_abs_error, max_abs_error_f64};
 use std::collections::HashMap;
@@ -70,38 +70,37 @@ fn flash_prefill_softcap_matches_attention_prefill_softcap_and_f64_reference() {
     // `autofused(softcap_opt)` runs the same decomposition through `compiled` above, the pass pipeline
     // every real tracer goes through (fusion is always automatic, per AGENTS.md), exercising
     // `match_attention` on the softcap chain and the fused op's eval numerics end to end.
-    let trace =
-        |softcap_opt: Option<f32>| -> (poot_graph_ir::graph::Graph, HashMap<ValueId, Value>) {
-            let b = Builder::for_tests();
-            let q = b.constant("q", TensorType::f32(vec![1, hq, l, d])).unwrap();
-            let k = b
-                .constant("k", TensorType::f32(vec![1, hkv, l, d]))
-                .unwrap();
-            let v = b
-                .constant("v", TensorType::f32(vec![1, hkv, l, d]))
-                .unwrap();
-            let m = b.constant("m", TensorType::f32(vec![1, 1, l, l])).unwrap();
-            let o = attention_prefill_softcap(&b, q, k, v, n_rep, scale, m, softcap_opt).unwrap();
-            let g = b.finish(o).unwrap();
-            let mut inp = HashMap::new();
-            inp.insert(
-                q.id(),
-                Value::from(HostTensor::f32(vec![1, hq, l, d], qd.clone())),
-            );
-            inp.insert(
-                k.id(),
-                Value::from(HostTensor::f32(vec![1, hkv, l, d], kd.clone())),
-            );
-            inp.insert(
-                v.id(),
-                Value::from(HostTensor::f32(vec![1, hkv, l, d], vd.clone())),
-            );
-            inp.insert(
-                m.id(),
-                Value::from(HostTensor::f32(vec![1, 1, l, l], mask.clone())),
-            );
-            (g, inp)
-        };
+    let trace = |softcap_opt: Option<f32>| -> (poot_graph_ir::Graph, HashMap<ValueId, Value>) {
+        let b = Builder::for_tests();
+        let q = b.constant("q", TensorType::f32(vec![1, hq, l, d])).unwrap();
+        let k = b
+            .constant("k", TensorType::f32(vec![1, hkv, l, d]))
+            .unwrap();
+        let v = b
+            .constant("v", TensorType::f32(vec![1, hkv, l, d]))
+            .unwrap();
+        let m = b.constant("m", TensorType::f32(vec![1, 1, l, l])).unwrap();
+        let o = attention_prefill_softcap(&b, q, k, v, n_rep, scale, m, softcap_opt).unwrap();
+        let g = b.finish(o).unwrap();
+        let mut inp = HashMap::new();
+        inp.insert(
+            q.id(),
+            Value::from(HostTensor::f32(vec![1, hq, l, d], qd.clone())),
+        );
+        inp.insert(
+            k.id(),
+            Value::from(HostTensor::f32(vec![1, hkv, l, d], kd.clone())),
+        );
+        inp.insert(
+            v.id(),
+            Value::from(HostTensor::f32(vec![1, hkv, l, d], vd.clone())),
+        );
+        inp.insert(
+            m.id(),
+            Value::from(HostTensor::f32(vec![1, 1, l, l], mask.clone())),
+        );
+        (g, inp)
+    };
     let materialized = |softcap_opt: Option<f32>| -> HostTensor {
         let (g, inp) = trace(softcap_opt);
         eval(&g, &inp, EvalOptions::default())
@@ -114,11 +113,11 @@ fn flash_prefill_softcap_matches_attention_prefill_softcap_and_f64_reference() {
         let (g, inp) = trace(softcap_opt);
         let opt = compiled(&g).unwrap();
         // Structural check that fusion fired: exactly one flash-prefill op, carrying the same softcap passed in.
-        let flash_ops: Vec<&poot_graph_ir::op::OpKind> = opt
+        let flash_ops: Vec<&poot_graph_ir::OpKind> = opt
             .eqns()
             .iter()
             .map(|e| &e.op)
-            .filter(|op| matches!(op, poot_graph_ir::op::OpKind::Attention(_)))
+            .filter(|op| matches!(op, poot_graph_ir::OpKind::Attention(_)))
             .collect();
         assert_eq!(
             flash_ops.len(),
@@ -126,7 +125,7 @@ fn flash_prefill_softcap_matches_attention_prefill_softcap_and_f64_reference() {
             "expected compile to fuse this attention_prefill_softcap chain into exactly one flash op"
         );
         let got_softcap = match flash_ops[0] {
-            poot_graph_ir::op::OpKind::Attention(attrs) => attrs.softcap,
+            poot_graph_ir::OpKind::Attention(attrs) => attrs.softcap,
             _ => unreachable!(),
         };
         assert_eq!(

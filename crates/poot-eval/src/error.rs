@@ -99,7 +99,7 @@ pub enum GroupingFault {
 pub enum EvalError {
     /// An iota or computed constant of the graph has no exact value.
     #[error("computed constant")]
-    ComputedConstant(#[from] poot_graph_ir::error::ShapeError),
+    ComputedConstant(#[from] poot_graph_ir::ShapeError),
     /// The execution-validation packet failed; the failure is carried through unchanged.
     #[error(transparent)]
     Validation(#[from] ExecutionValidationFailure),

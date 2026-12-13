@@ -254,7 +254,7 @@ mod tests {
     fn linear_over_a_packed_handle_is_the_dense_spelling_bound_by_the_transform() {
         use poot_graph_ir::OpKind;
         use poot_graph_plan::{WeightFormats, bind_packed_weights};
-        use poot_quant::format::WeightFormat;
+        use poot_quant::WeightFormat;
 
         let (m, k, n) = (2, 64, 8);
         let id = WeightId::layer(0, WeightRole::Ffn(poot_weights::FfnRole::Up));

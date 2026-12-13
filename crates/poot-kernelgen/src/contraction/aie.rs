@@ -429,7 +429,7 @@ impl AieMultiply {
 /// ([`crate::AieOp`]'s add), and no partial sum exceeds the sum of the product magnitudes; `3k + 1` units of that
 /// sum cover both, with the reference's own rounding. It does not depend on the tiling: every tiling adds the
 /// products in the same order.
-pub fn contraction_contract(k: usize) -> NumericalContract {
+pub(crate) fn contraction_contract(k: usize) -> NumericalContract {
     NumericalContract {
         id: "f32-contraction-sequential-v1",
         bound: ErrorBound::TermsUlps(
@@ -458,7 +458,7 @@ pub fn contraction_contract(k: usize) -> NumericalContract {
 /// semantics need not show as a non-finite result. [`NumericalContract::domain`], a range of operands, cannot
 /// state this, since finite operands inside it do it. `poot-npu`'s
 /// `past_the_f32_range_the_matrix_unit_need_not_match_the_oracle` pins it on XDNA2.
-pub fn fragment_contraction_contract(k: usize) -> NumericalContract {
+pub(crate) fn fragment_contraction_contract(k: usize) -> NumericalContract {
     let k = u32::try_from(k).unwrap_or(u32::MAX);
     NumericalContract {
         id: "bf16-contraction-aie2p-mmul-v1",

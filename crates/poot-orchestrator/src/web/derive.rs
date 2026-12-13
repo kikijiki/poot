@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::clock::{created_within_listing_grace, now_secs, secs_from_iso};
-use crate::db::Pod;
+use crate::clock::{created_within_listing_grace, iso_from_secs, now_secs, secs_from_iso};
+use crate::db::{Pod, PoolPod, PoolPodState};
+use crate::logging::format_error_chain;
 
 /// How long RunPod may take to list a pod it just created: a pod created less than this before the list was read
 /// is not "gone" for being missing from it.
@@ -37,11 +38,24 @@ pub(super) fn eta_secs(elapsed_secs: i64, done: usize, total: usize) -> Option<u
     Some(elapsed_secs as u64 * remaining / done as u64)
 }
 
-/// The pods RunPod listed at one moment (id -> its `status`), or why it could not be asked.
+/// Why RunPod's live pod list could not be read for the dashboard verifier.
+#[derive(Debug, Clone, thiserror::Error)]
+pub(super) enum PodListError {
+    #[error("RUNPOD_API_KEY is not set")]
+    MissingApiKey,
+    #[error(transparent)]
+    Runpod(#[from] Arc<crate::runpod::RunpodError>),
+}
+
+/// The pods RunPod listed at one moment (id -> its `status`), plus the account balance and spend rate
+/// fetched alongside it on the same background pass.
 #[derive(Debug, Clone)]
 pub(super) struct RunpodView {
     pub checked_at: i64,
-    pub pods: Result<HashMap<String, String>, Arc<anyhow::Error>>,
+    pub pods: Result<HashMap<String, String>, PodListError>,
+    pub balance: Option<crate::runpod::BillingBalance>,
+    pub spend_rate: Option<crate::runpod::SpendRate>,
+    pub account_error: Option<String>,
 }
 
 /// Whether RunPod agrees with the DB about a pod.
@@ -62,7 +76,33 @@ pub(super) enum Verified {
 }
 
 pub(super) fn verify(pod: &Pod, view: Option<&RunpodView>, now: i64) -> Verified {
-    if pod.status == "terminated" {
+    verify_pod_fields(
+        &pod.id,
+        pod.status == "terminated",
+        &pod.created_at,
+        view,
+        now,
+    )
+}
+
+pub(super) fn verify_pool_pod(pod: &PoolPod, view: Option<&RunpodView>, now: i64) -> Verified {
+    verify_pod_fields(
+        &pod.id,
+        pod.state == PoolPodState::Terminated,
+        &iso_from_secs(pod.created_at),
+        view,
+        now,
+    )
+}
+
+fn verify_pod_fields(
+    pod_id: &str,
+    terminated: bool,
+    created_at: &str,
+    view: Option<&RunpodView>,
+    now: i64,
+) -> Verified {
+    if terminated {
         return Verified::Terminated;
     }
     let Some(view) = view else {
@@ -73,14 +113,14 @@ pub(super) fn verify(pod: &Pod, view: Option<&RunpodView>, now: i64) -> Verified
     let checked_secs_ago = (now - view.checked_at).max(0);
     match &view.pods {
         Err(error) => Verified::Unverified {
-            reason: format!("{error:#}"),
+            reason: format_error_chain(error),
         },
-        Ok(listed) => match listed.get(&pod.id) {
+        Ok(listed) => match listed.get(pod_id) {
             Some(runpod_status) => Verified::Confirmed {
                 runpod_status: runpod_status.clone(),
                 checked_secs_ago,
             },
-            None if created_within_listing_grace(&pod.created_at, view.checked_at) => {
+            None if created_within_listing_grace(created_at, view.checked_at) => {
                 Verified::Unverified {
                     reason: "created moments before RunPod's list was read".into(),
                 }
@@ -149,27 +189,60 @@ impl LogCache {
 
 pub(super) type SharedView = Arc<Mutex<Option<RunpodView>>>;
 
-/// Ask RunPod for its pod list every [`VERIFY_EVERY`] on a background thread, so a request never waits on the
-/// network. Read-only: the check lists pods and nothing else.
+/// Ask RunPod for its pod list, billing balance, and account limits every [`VERIFY_EVERY`] on a background
+/// thread, so a request never waits on the network. Read-only: lists pods and billing status and nothing else.
 pub(super) fn spawn_verifier() -> SharedView {
     let shared: SharedView = Arc::default();
     let out = Arc::clone(&shared);
     std::thread::spawn(move || {
         loop {
-            let pods = crate::workflow::runpod_api_key()
-                .and_then(crate::runpod::RunPod::new)
-                .and_then(|rp| rp.list_pods())
-                .map(|listed| {
-                    listed
-                        .into_iter()
-                        .map(|p| (p.id, p.status.to_string()))
-                        .collect()
-                })
-                .map_err(Arc::new);
+            let rp = match crate::workflow::runpod_api_key() {
+                Ok(key) => {
+                    crate::runpod::RunPod::new(key).map_err(|e| PodListError::Runpod(Arc::new(e)))
+                }
+                Err(_) => Err(PodListError::MissingApiKey),
+            };
+            let (pods, balance, spend_rate, account_error) = match rp {
+                Ok(rp) => {
+                    let pods = rp
+                        .list_pods()
+                        .map(|listed| {
+                            listed
+                                .into_iter()
+                                .map(|p| (p.id, p.status.to_string()))
+                                .collect()
+                        })
+                        .map_err(|e| PodListError::Runpod(Arc::new(e)));
+                    let mut errs = Vec::new();
+                    let balance = match rp.balance() {
+                        Ok(b) => Some(b),
+                        Err(e) => {
+                            errs.push(format!("balance: {}", format_error_chain(&e)));
+                            None
+                        }
+                    };
+                    let spend_rate = match rp.spend_rate() {
+                        Ok(sr) => Some(sr),
+                        Err(e) => {
+                            errs.push(format!("limits: {}", format_error_chain(&e)));
+                            None
+                        }
+                    };
+                    let account_error = (!errs.is_empty()).then(|| errs.join("; "));
+                    (pods, balance, spend_rate, account_error)
+                }
+                Err(e) => {
+                    let msg = format_error_chain(&e);
+                    (Err(e), None, None, Some(msg))
+                }
+            };
             if let Ok(mut slot) = out.lock() {
                 *slot = Some(RunpodView {
                     checked_at: now_secs(),
                     pods,
+                    balance,
+                    spend_rate,
+                    account_error,
                 });
             }
             #[expect(
@@ -222,16 +295,17 @@ mod tests {
         assert_eq!(eta_secs(600, 8, 8), None);
     }
 
-    fn view(checked_at: i64, pods: Result<&[(&str, &str)], &str>) -> RunpodView {
+    fn view(checked_at: i64, pods: Result<&[(&str, &str)], PodListError>) -> RunpodView {
         RunpodView {
             checked_at,
-            pods: pods
-                .map(|p| {
-                    p.iter()
-                        .map(|(id, s)| ((*id).into(), (*s).into()))
-                        .collect()
-                })
-                .map_err(|why| Arc::new(anyhow::anyhow!(why.to_string()))),
+            pods: pods.map(|p| {
+                p.iter()
+                    .map(|(id, s)| ((*id).into(), (*s).into()))
+                    .collect()
+            }),
+            balance: None,
+            spend_rate: None,
+            account_error: None,
         }
     }
 
@@ -262,7 +336,7 @@ mod tests {
                 checked_secs_ago: 20
             }
         );
-        let failed = view(now - 20, Err("RUNPOD_API_KEY is not set"));
+        let failed = view(now - 20, Err(PodListError::MissingApiKey));
         assert_eq!(
             verify(&live, Some(&failed), now),
             Verified::Unverified {

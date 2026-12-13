@@ -13,6 +13,7 @@ use std::time::Duration;
 use crate::clock::{Clock, Deadline, Timestamp};
 use crate::gather::POD_RESULTS;
 use crate::hardware::{Hardware, PROBE_COMMAND};
+use crate::logging::format_error_chain;
 use crate::ssh::{self, DeadlineError, SSH_UNREACHABLE};
 
 /// Where the pod-side dead-man watcher reads its updated deadline (design 4.5).
@@ -824,7 +825,7 @@ pub(crate) fn parse_ssh_reply(op: &PodOp<'_>, stdout: &str) -> Result<PodReply, 
         }
         PodOp::ProbeHardware => Hardware::of_probe(stdout)
             .map(PodReply::Hardware)
-            .map_err(|e| PodError::Parse(format!("{e:#}"))),
+            .map_err(|e| PodError::Parse(format_error_chain(&e))),
         PodOp::MeasureUplink => {
             let bytes_per_sec: f64 = stdout
                 .trim()

@@ -41,10 +41,10 @@ mod stack;
 #[cfg(test)]
 mod tests;
 
-pub use config::{Ffn, Glm53Config, LayerKind, Mixer};
+use config::Glm53Config;
 
 /// GLM-5.3-Flash's [`FamilyKey`].
-pub const FAMILY: FamilyKey = FamilyKey::new("glm53_flash");
+pub(crate) const FAMILY: FamilyKey = FamilyKey::new("glm53_flash");
 
 pub(crate) const ENTRY: FamilyEntry = FamilyEntry {
     family: FAMILY,
@@ -55,7 +55,7 @@ pub(crate) const ENTRY: FamilyEntry = FamilyEntry {
 /// The built GLM-5.3-Flash model: config, name-resolved weights, the layer tower and the routed
 /// experts. Owns its weights; holds no per-request state.
 #[derive(Debug)]
-pub struct Glm53Flash {
+pub(crate) struct Glm53Flash {
     params: Glm53Config,
     weights: WeightMap,
     tower: stack::Tower,

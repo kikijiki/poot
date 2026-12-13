@@ -51,6 +51,13 @@ pub fn attention(
 /// [`attention`] with optional Gemma2/Grok attention-logit softcapping. `attn_logit_softcap = Some(c)`
 /// applies `c * tanh(scores / c)` to the scaled `Q K^T` scores before softmax ([`softcap`]); `None` is
 /// byte-identical to [`attention`]. One definition.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "ADR-0113: attention_softcap is re-exported under test-support while attention calls it internally"
+    )
+)]
 pub fn attention_softcap(
     b: &Builder,
     q: Traced,

@@ -601,12 +601,20 @@ impl Db {
     /// never by an error, what to keep: the transaction always commits unless `f` fails, so a latch `f` wrote
     /// while refusing is kept.
     pub(crate) fn spend_atomically<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.spend_atomically_with(f)
+    }
+
+    pub(crate) fn spend_atomically_with<T, E: From<super::DbError>>(
+        &self,
+        f: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
-        )?;
+        )
+        .map_err(super::DbError::from)?;
         let value = f()?;
-        tx.commit()?;
+        tx.commit().map_err(super::DbError::from)?;
         Ok(value)
     }
 

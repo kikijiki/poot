@@ -21,11 +21,11 @@ use poot_executor::{
 use poot_graph_plan::Capability;
 use poot_graph_plan::multi_device::DomainKey;
 use poot_graph_plan::multi_device::topology::DeviceId;
-use poot_ptx_device::device::PtxDevice;
-use poot_rocm_device::device::RocmDevice;
+use poot_ptx_device::PtxDevice;
+use poot_rocm_device::RocmDevice;
 use poot_target::StepWidths;
 use poot_vulkan_device::VulkanDevice;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 use crate::driver::error::{DriverError, InvalidOptions, Unsupported};
 use crate::driver::placement::Placement;
@@ -398,8 +398,8 @@ pub struct WidthSplit {
 /// [`WidthSplit::wide_blob_cache`], before any device opens; step widths for a device that is not an NPU
 /// ([`InvalidOptions::StepWidthsNotConfigurable`]) or a blob cache for a device other than the Intel NPU
 /// ([`InvalidOptions::BlobCacheNotConfigurable`]); a device that fails to open, or is not in this build
-/// ([`InvalidOptions::BackendNotBuilt`]); two devices that each have memory of their own
-/// ([`InvalidOptions::SplitOverTwoOwnMemories`]).
+/// ([`InvalidOptions::BackendNotBuilt`]); two devices that each have memory of their own when at least one
+/// reports no physical PCI address ([`InvalidOptions::SplitOverTwoOwnMemories`]).
 pub fn open_split(split: &WidthSplit) -> Result<(Box<dyn DeviceGroup>, Placement), DriverError> {
     coordinate(split, Timing::Counters)
 }
@@ -447,11 +447,16 @@ fn coordinate(
 
 /// The coordinator over the opened devices of `split`, `[wide, narrow]`, and the placement over it.
 ///
+/// Two devices that each have memory of their own (`MemoryDomain::Local`) are admitted when both report a
+/// physical PCI address (`MemoryTopology::pci_address`): distinct addresses are budgeted against their own
+/// VRAM pools, and matching addresses are budgeted once against that single physical GPU's pool across
+/// residency planning, coordinator admission and capacity budgeting.
+///
 /// # Errors
 ///
-/// [`InvalidOptions::SplitOverTwoOwnMemories`] where both devices have memory of their own. Nothing a runtime
-/// reports shows two such devices to be two GPUs, and one GPU opened as both would have each rank admitted
-/// against all of its free memory.
+/// [`InvalidOptions::SplitOverTwoOwnMemories`] where both devices have memory of their own and at least one
+/// reports no physical PCI address, so admission cannot tell whether they are two GPUs or one GPU opened
+/// twice.
 pub(super) fn assemble_split(
     split: &WidthSplit,
     devices: [CoordinatorDevice; 2],
@@ -460,11 +465,16 @@ pub(super) fn assemble_split(
     let group = Coordinator::with_timing(devices.into(), options)
         .map_err(|e| DriverError::Device(ExecError::from(e)))?;
     let targets = group.target_set();
-    if targets
+    let both_own_memory = targets
         .devices()
         .iter()
-        .all(|&(id, _)| targets.domain_key(id) == Some(DomainKey::Device(id)))
-    {
+        .all(|&(id, _)| targets.domain_key(id) == Some(DomainKey::Device(id)));
+    let all_known_pci = targets.devices().iter().all(|&(id, _)| {
+        targets
+            .topology(id)
+            .is_some_and(|topology| topology.pci_address.known().is_some())
+    });
+    if both_own_memory && !all_known_pci {
         return Err(InvalidOptions::SplitOverTwoOwnMemories {
             wide: split.wide.name(),
             narrow: split.narrow.name(),

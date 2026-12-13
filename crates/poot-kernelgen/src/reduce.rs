@@ -9,7 +9,7 @@ use poot_kernel_ir::{
 /// accumulator, the result narrows to `dt` on store (byte-identical for `dt = Ty::F32`). `op` is the reduce op (`Add` for sum, `Max`). `init` seeds the accumulator (0.0 for sum,
 /// a large negative for max). The output length (rows) comes from `Len(out)`; `cols` is baked in (the
 /// reduced extent).
-pub fn reduce_last_dt(name: &str, dt: Ty, op: BinOp, cols: usize, init: f32) -> Body {
+pub(crate) fn reduce_last_dt(name: &str, dt: Ty, op: BinOp, cols: usize, init: f32) -> Body {
     // _0 ret, _1 x, _2 out, _3 r(row), _4 rows, _5 r_ok, _6 acc, _7 j, _8 j_lt, _9 base, _10 pos,
     // _11 v, _12 acc_new, _13 j_new
     let bf16 = dt != Ty::F32;

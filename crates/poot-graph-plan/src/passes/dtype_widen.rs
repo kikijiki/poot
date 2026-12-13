@@ -11,11 +11,11 @@
 //! the weight on upload.
 
 use crate::Target;
-use crate::Views;
-use poot_graph_ir::graph::{Storage, ValueMeta};
-use poot_graph_ir::op::{ContractionHead, LocalId, OpKind};
-use poot_graph_ir::types::{DTypeClass, DTypeClassExt, TensorType};
+use crate::predicates::Views;
 use poot_graph_ir::{Atom, EditError, Eqn, Graph, ValueId, ValueTable};
+use poot_graph_ir::{ContractionHead, LocalId, OpKind};
+use poot_graph_ir::{DTypeClass, DTypeClassExt, TensorType};
+use poot_graph_ir::{Storage, ValueMeta};
 use poot_tensor::DType;
 
 use std::collections::{HashMap, HashSet};
@@ -487,9 +487,7 @@ pub(crate) fn fold_dense_bf16_row_gathers(g: &Graph) -> Result<Graph, EditError>
                 agreed = false;
                 break;
             }
-            let value = out
-                .values_mut()
-                .push(ValueMeta::new(current_type, Storage::Device, None));
+            let value = out.push_value(ValueMeta::new(current_type, Storage::Device, None));
             rebuilt.push(Eqn {
                 op: current_op,
                 inputs,
@@ -503,7 +501,7 @@ pub(crate) fn fold_dense_bf16_row_gathers(g: &Graph) -> Result<Graph, EditError>
         if !agreed || &current_type != g.aval(cast.out) {
             // Nothing is committed until every check passes: drop this candidate's appended values, and
             // leave every equation of its chain exactly as it was.
-            out.values_mut().truncate(values_before);
+            out.truncate_values(values_before);
             continue;
         }
         rebuilt.push(Eqn {
@@ -517,18 +515,19 @@ pub(crate) fn fold_dense_bf16_row_gathers(g: &Graph) -> Result<Graph, EditError>
         replacements.insert(cast_index, rebuilt);
     }
 
-    *out.eqns_mut() = g
-        .eqns()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, eqn)| {
-            replacements
-                .get(&index)
-                .cloned()
-                .or_else(|| (!removed.contains(&index)).then(|| vec![eqn.clone()]))
-        })
-        .flatten()
-        .collect();
+    out.set_eqns(
+        g.eqns()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, eqn)| {
+                replacements
+                    .get(&index)
+                    .cloned()
+                    .or_else(|| (!removed.contains(&index)).then(|| vec![eqn.clone()]))
+            })
+            .flatten()
+            .collect(),
+    );
     out.commit()
 }
 
@@ -608,9 +607,7 @@ pub(crate) fn lower_nonlast_reduces(g: &Graph) -> Result<Graph, EditError> {
         // Nothing is committed until every check passes: the fresh intermediates are appended to
         // a scratch prefix and dropped again on any disagreement.
         let committed_before = out.values().len();
-        let transposed_id =
-            out.values_mut()
-                .push(ValueMeta::new(transposed_aval, Storage::Device, None));
+        let transposed_id = out.push_value(ValueMeta::new(transposed_aval, Storage::Device, None));
 
         let mut rebuilt = Vec::with_capacity(3);
         rebuilt.push(Eqn {
@@ -636,9 +633,7 @@ pub(crate) fn lower_nonlast_reduces(g: &Graph) -> Result<Graph, EditError> {
             true
         } else if reduced_aval.numel() == out_aval.numel() {
             // keepdim=true: the size-1 axis sits where the reduced axis was, not at the end.
-            let reduced_id =
-                out.values_mut()
-                    .push(ValueMeta::new(reduced_aval, Storage::Device, None));
+            let reduced_id = out.push_value(ValueMeta::new(reduced_aval, Storage::Device, None));
             rebuilt.push(Eqn {
                 op: OpKind::Reduce {
                     op,
@@ -663,23 +658,24 @@ pub(crate) fn lower_nonlast_reduces(g: &Graph) -> Result<Graph, EditError> {
         };
 
         if !agreed {
-            out.values_mut().truncate(committed_before);
+            out.truncate_values(committed_before);
             continue;
         }
         replacements.insert(index, rebuilt);
     }
 
-    *out.eqns_mut() = g
-        .eqns()
-        .iter()
-        .enumerate()
-        .flat_map(|(index, eqn)| {
-            replacements
-                .get(&index)
-                .cloned()
-                .unwrap_or_else(|| vec![eqn.clone()])
-        })
-        .collect();
+    out.set_eqns(
+        g.eqns()
+            .iter()
+            .enumerate()
+            .flat_map(|(index, eqn)| {
+                replacements
+                    .get(&index)
+                    .cloned()
+                    .unwrap_or_else(|| vec![eqn.clone()])
+            })
+            .collect(),
+    );
     out.commit()
 }
 
@@ -840,8 +836,8 @@ mod compile_preparation_tests {
 /// (`poot-graph-ir` can no longer see them either).
 #[cfg(test)]
 mod fold_dense_bf16_tests {
-    use poot_graph_ir::graph::{Atom, Eqn, Storage, ValueMeta};
     use poot_graph_ir::test_support::graph_fixtures::derive;
+    use poot_graph_ir::{Atom, Eqn, Storage, ValueMeta};
     use poot_graph_ir::{Builder, Graph, OpKind, Slot, TensorType, ValueId};
     use poot_tensor::DType;
 
@@ -1111,12 +1107,12 @@ mod fold_dense_bf16_tests {
             .expect("the traced graph transposes")
             .out;
         let graph = derive(&traced, |draft| {
-            let widened = draft.values_mut().push(ValueMeta::new(
+            let widened = draft.push_value(ValueMeta::new(
                 TensorType::f32(vec![5, 7]),
                 Storage::Device,
                 None,
             ));
-            draft.eqns_mut().push(Eqn {
+            draft.push_eqn(Eqn {
                 op: OpKind::Cast { to: DType::F32 },
                 inputs: vec![Atom::Value(transposed)],
                 out: widened,
@@ -1255,12 +1251,12 @@ mod fold_dense_bf16_tests {
         let rows =
             traced.eqns()[eqn_index(&traced, |eqn| matches!(eqn.op, OpKind::Gather { .. }))].out;
         let graph = derive(&traced, |draft| {
-            let second = draft.values_mut().push(ValueMeta::new(
+            let second = draft.push_value(ValueMeta::new(
                 TensorType::f32(vec![3, 5]),
                 Storage::Device,
                 None,
             ));
-            draft.eqns_mut().push(Eqn {
+            draft.push_eqn(Eqn {
                 op: OpKind::Cast { to: DType::F32 },
                 inputs: vec![Atom::Value(rows)],
                 out: second,
@@ -1320,7 +1316,7 @@ mod fold_dense_bf16_tests {
 /// `pub(crate)` here now, so its own unit test moved with it.
 #[cfg(test)]
 mod lower_nonlast_reduces_tests {
-    use poot_graph_ir::graph::Atom;
+    use poot_graph_ir::Atom;
     use poot_graph_ir::{Builder, OpKind, RedOp, TensorType};
 
     use super::lower_nonlast_reduces;

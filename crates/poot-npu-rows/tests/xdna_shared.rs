@@ -47,13 +47,13 @@ use poot_graph_plan::staged::TargetSet;
 use poot_graph_plan::test_support::compile_homed;
 use poot_npu::XdnaDevice;
 use poot_quant::weights::WeightStore;
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::device_skip::{fail_if_required, open_or_skip};
 use poot_runtime_common::{BufferRole, DeviceBackend};
 use poot_target::{BufferStorage, MemoryTopology, Queried, ShareMechanism, ShareMechanisms};
 use poot_tensor::HostTensor;
 use poot_weights::WeightMap;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 /// XDNA2's device id: the importer.
 const XDNA: DeviceId = DeviceId(0);

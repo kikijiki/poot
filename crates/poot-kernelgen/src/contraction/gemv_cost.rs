@@ -189,7 +189,7 @@ mod tests {
     use super::*;
     use crate::packed_gemv_body_cost;
     use crate::{GemvActivation, GemvRows, LoadDepth, Schedule};
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_target::{AmdArch, Backend};
 
     fn schedule(run: u32, rows: u32, depth: u32) -> Schedule {

@@ -18,7 +18,7 @@ use poot_eval::test_support::StepFixture;
 use poot_executor::Device;
 use poot_executor_parity::sample_token::{GreedyCase, greedy_cases, greedy_pair};
 use poot_executor_parity::{Fixture, run_outputs};
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::SampleRule;
 use poot_graph_ir::{Builder, ElementwiseUnOp, Slot, TensorType};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};

@@ -19,12 +19,11 @@ use crate::db::{
     PoolPod, PoolPodState,
 };
 use crate::hardware::Hardware;
-use crate::logging::log;
+use crate::logging::{format_error_chain, log};
 use crate::runpod::{
-    CandidateDenied, CatalogPrice, CreateError, CreateHold, CreateSpec, PodNotFound, PodStatus,
-    Reconciliation, RunPod, SettleError, SpendGuard, SpendLimits, SpendPolicy, SpendRefusal,
-    check_account_burn_violation, is_rate_limited, is_unauthorized, normalize_gpu_type_id,
-    resolve_intents, settle_step,
+    CatalogPrice, CreateSpec, PodStatus, Reconciliation, RunPod, SettleError, SpendGuard,
+    SpendLimits, SpendPolicy, SpendRefusal, check_account_burn_violation, is_rate_limited,
+    is_unauthorized, normalize_gpu_type_id, resolve_intents, settle_step,
 };
 use crate::shell::{PodError, PodOp, PodReply, PodShell, SessionState, SshShell};
 use crate::ssh;
@@ -139,7 +138,8 @@ pub(crate) struct TickOutcome {
 }
 
 /// A function checking a copied result set against the harness's identity rule.
-pub(crate) type IdentityCheckFn = fn(&std::path::Path, &std::path::Path) -> Result<Vec<String>>;
+pub(crate) type IdentityCheckFn =
+    fn(&std::path::Path, &std::path::Path) -> crate::gather::GatherResult<Vec<String>>;
 
 /// A host's key (design 4.6): `(data center, ssh direct host, probed GPU name + driver + host CPU)`.
 /// A probe failure or a host fault records it for 24 hours; a new pod that lands on a recorded key is
@@ -415,6 +415,14 @@ impl<'a> Scheduler<'a> {
         ((self.rng_state >> 11) as f64) / ((1u64 << 53) as f64)
     }
 
+    fn latch_401(&self, what: &str, detail: &str, now_s: i64) {
+        let _ = self.db.latch_halt(
+            HaltKind::Key,
+            &format!("RunPod answered 401 {what}: {detail}"),
+            now_s,
+        );
+    }
+
     /// Execute one Observe -> Decide -> Act tick.
     pub(crate) fn tick(&mut self) -> Result<TickOutcome> {
         let tick_start = self.clock.monotonic();
@@ -447,16 +455,13 @@ impl<'a> Scheduler<'a> {
                 Some(map)
             }
             Err(e) => {
+                let msg = format_error_chain(&e);
                 if !self.cfg.shadow && is_unauthorized(&e) {
-                    let _ = self.db.latch_halt(
-                        HaltKind::Key,
-                        &format!("RunPod answered 401 on list_pods during scheduler tick: {e:#}"),
-                        now_s,
-                    );
+                    self.latch_401("on list_pods during scheduler tick", &msg, now_s);
                 }
                 self.list_failing_since.get_or_insert(now);
                 log(format!(
-                    "scheduler: list_pods failed (observing nothing): {e:#}"
+                    "scheduler: list_pods failed (observing nothing): {msg}"
                 ));
                 None
             }
@@ -479,17 +484,12 @@ impl<'a> Scheduler<'a> {
                 }
             }
             Err(e) => {
+                let msg = format_error_chain(&e);
                 if !self.cfg.shadow && is_unauthorized(&e) {
-                    let _ = self.db.latch_halt(
-                        HaltKind::Key,
-                        &format!(
-                            "RunPod answered 401 on account/limits during scheduler tick: {e:#}"
-                        ),
-                        now_s,
-                    );
+                    self.latch_401("on account/limits during scheduler tick", &msg, now_s);
                 }
                 log(format!(
-                    "scheduler: account/limits unreadable this tick: {e:#}"
+                    "scheduler: account/limits unreadable this tick: {msg}"
                 ));
             }
         }
@@ -501,7 +501,10 @@ impl<'a> Scheduler<'a> {
                     "shadow: balance={:.4} USD mode={:?}",
                     bal.amount, bal.mode
                 )),
-                Err(e) => log(format!("shadow: balance read failed: {e:#}")),
+                Err(e) => log(format!(
+                    "shadow: balance read failed: {}",
+                    format_error_chain(&e)
+                )),
             }
         }
 
@@ -765,10 +768,11 @@ impl<'a> Scheduler<'a> {
                 &self.cfg.spend_limits,
             ) {
                 Ok(step) => step,
-                Err(SettleError::Other(e)) => return Err(e),
+                Err(SettleError::Other(e)) => return Err(e.into()),
                 Err(SettleError::Balance(e)) => {
                     if is_unauthorized(&e) || waited >= window {
-                        log(format!("plan {plan} spend not settled: {e:#}"));
+                        let msg = format_error_chain(&e);
+                        log(format!("plan {plan} spend not settled: {msg}"));
                         self.conclude_settlement(&plan, now_s)?;
                     }
                     continue;
@@ -935,13 +939,9 @@ impl<'a> Scheduler<'a> {
                     .record_pod_event(pod_id, now_s, "terminated", Some(reason))?;
             }
             Err(e) => {
-                if is_unauthorized(&e) {
-                    let _ = self.db.latch_halt(
-                        HaltKind::Key,
-                        &format!("RunPod answered 401 deleting pod {pod_id}: {e:#}"),
-                        now_s,
-                    );
-                } else if crate::runpod::api_status(&e) == Some(409) {
+                if is_unauthorized(e.as_ref()) {
+                    self.latch_401(&format!("deleting pod {pod_id}"), &format!("{e:#}"), now_s);
+                } else if crate::runpod::api_status(e.as_ref()) == Some(409) {
                     log(format!(
                         "ALARM: DELETE /v2/pods/{pod_id} answered 409 (cluster member); marking terminated without retry"
                     ));
@@ -1019,7 +1019,7 @@ impl<'a> Scheduler<'a> {
                     }
                 }
             },
-            Err(e) if e.downcast_ref::<PodNotFound>().is_some() => {
+            Err(e) if e.is_not_found() => {
                 // Ghost pod: 404 on first read -> mark gone cleanly (no double DELETE!).
                 self.handle_pod_gone(
                     pod_id,
@@ -1029,14 +1029,11 @@ impl<'a> Scheduler<'a> {
                 )?;
             }
             Err(e) => {
+                let msg = format_error_chain(&e);
                 if is_unauthorized(&e) {
-                    let _ = self.db.latch_halt(
-                        HaltKind::Key,
-                        &format!("RunPod answered 401 on get_pod {pod_id}: {e:#}"),
-                        now_s,
-                    );
+                    self.latch_401(&format!("on get_pod {pod_id}"), &msg, now_s);
                 } else {
-                    log(format!("scheduler: get_pod {pod_id} failed: {e:#}"));
+                    log(format!("scheduler: get_pod {pod_id} failed: {msg}"));
                 }
             }
         }
@@ -1803,15 +1800,17 @@ impl<'a> Scheduler<'a> {
                         ));
                         return Ok(());
                     }
-                    Err(e) if e.downcast_ref::<CreateHold>().is_some() => {
+                    Err(e @ crate::runpod::SpendError::Hold(_)) => {
+                        let msg = format_error_chain(&e);
                         log(format!(
-                            "scheduler: class {class_id} held on ambiguous create: {e:#}"
+                            "scheduler: class {class_id} held on ambiguous create: {msg}"
                         ));
                         return Ok(());
                     }
-                    Err(e) if e.downcast_ref::<CandidateDenied>().is_some() => {
+                    Err(e @ crate::runpod::SpendError::CandidateDenied(_)) => {
+                        let msg = format_error_chain(&e);
                         log(format!(
-                            "scheduler: skipping denied candidate ({gpu_id}, {cloud_str}): {e:#}"
+                            "scheduler: skipping denied candidate ({gpu_id}, {cloud_str}): {msg}"
                         ));
                         continue;
                     }
@@ -1819,8 +1818,7 @@ impl<'a> Scheduler<'a> {
                         // Design 6.1: 429 paused the whole client; no class backoff recorded.
                         return Ok(());
                     }
-                    Err(e) if e.downcast_ref::<SpendRefusal>().is_some() => {
-                        let refusal = e.downcast_ref::<SpendRefusal>().unwrap();
+                    Err(crate::runpod::SpendError::Refusal(refusal)) => {
                         match refusal {
                             SpendRefusal::NoCatalogPrice { .. } => {
                                 capacity_clouds.push(cloud_str.clone());
@@ -1859,15 +1857,16 @@ impl<'a> Scheduler<'a> {
                         }
                     }
                     Err(e) => {
-                        if let Some(ce) = e.downcast_ref::<CreateError>()
+                        if let Some(ce) = e.create_error()
                             && ce.status == 400
                         {
                             last_400_detail = Some(ce.body.clone());
                             capacity_clouds.push(cloud_str.clone());
                             continue;
                         }
+                        let msg = format_error_chain(&e);
                         log(format!(
-                            "scheduler: create failed for class {class_id} ({gpu_id}, {cloud_str}): {e:#}"
+                            "scheduler: create failed for class {class_id} ({gpu_id}, {cloud_str}): {msg}"
                         ));
                         capacity_clouds.push(cloud_str.clone());
                     }

@@ -7,7 +7,7 @@ use std::process::Command;
 use poot_codegen::{CodegenTarget, EmitError, EmitRefusal, emit_llvm_ir};
 use poot_kernel_ir::{IndexBound, IndexWidth};
 use poot_kernelgen as kg;
-use poot_quant::format::{GroupMap, WeightFormat};
+use poot_quant::{GroupMap, WeightFormat};
 use poot_target::{AmdArch, BufferStorage, DeviceCaps};
 
 fn gemv() -> kg::Schedule {

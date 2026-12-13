@@ -10,7 +10,7 @@ use poot_graph_plan::{CompileLimits, CompileOptions, KernelChoice, Target, compi
 use poot_kernelgen::{ContractionSpec, KernelRequest, Schedule};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_tensor::{DType, HostTensor};

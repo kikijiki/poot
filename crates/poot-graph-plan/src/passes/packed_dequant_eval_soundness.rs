@@ -13,12 +13,12 @@ use poot_graph_ir::{
     packed_source_constants,
 };
 use poot_quant::StoredBytes;
-use poot_quant::format::{OperandStorage, ScaleEncoding, WeightFormat};
 use poot_quant::test_support::formats::two_source_formats;
 use poot_quant::{
     OperandRole, PackedComponentRef, PackedPayload, PackedStack, PackedStackComponentRef,
     PackedWeight, PlanarRole, SourceRole,
 };
+use poot_quant::{OperandStorage, ScaleEncoding, WeightFormat};
 
 use poot_eval::{EvalError, EvalOptions, PackedEvalError, Value, eval};
 use poot_tensor::{DType, HostTensor};
@@ -573,9 +573,9 @@ fn a_narrowed_packed_indexed_contraction_reads_its_operands_as_declared() {
     // choice to narrow (a three-row contraction does not run on a matrix unit, `select_operand_precision`).
     let run = |precision: OperandPrecision| {
         let mut edit = graph.edit();
-        for eqn in edit.eqns_mut() {
+        edit.for_each_eqn_mut(|eqn| {
             eqn.op = eqn.op.clone().with_operand_precision(precision);
-        }
+        });
         let declared = edit.commit().unwrap();
         let Value::Host(got) = eval(&declared, &inputs, EvalOptions::default())
             .map(|r| r.output)
@@ -990,7 +990,7 @@ fn contract_through_the_oracle(
 /// own `decode_blocks` values.
 #[test]
 fn packed_dequant_oracle_matches_decode_blocks_per_row() -> Result<(), BuilderError> {
-    use poot_quant::format::OperandStorage;
+    use poot_quant::OperandStorage;
 
     const D: [u16; 3] = [0x3c00, 0x4000, 0xb800];
     for (format, [out, k]) in [
@@ -1072,7 +1072,7 @@ fn packed_dequant_oracle_matches_decode_blocks_per_row() -> Result<(), BuilderEr
 #[test]
 fn packed_dequant_oracle_matches_the_539a_literal_reference_for_every_scheme()
 -> Result<(), BuilderError> {
-    use poot_quant::format::{GroupMap, ScaleEncoding, WeightFormat};
+    use poot_quant::{GroupMap, ScaleEncoding, WeightFormat};
 
     fn nonzero(value: usize) -> std::num::NonZeroUsize {
         std::num::NonZeroUsize::new(value).unwrap()

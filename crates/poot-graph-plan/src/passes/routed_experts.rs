@@ -11,8 +11,8 @@
 
 use std::collections::HashMap;
 
-use poot_graph_ir::graph::{Atom, Graph, ValueId};
-use poot_graph_ir::op::{ContractionRows, OpKind};
+use poot_graph_ir::{Atom, Graph, ValueId};
+use poot_graph_ir::{ContractionRows, OpKind};
 
 /// One routed-expert site, as equation indices into the graph's `eqns`.
 #[derive(Clone, Debug, PartialEq, Eq)]

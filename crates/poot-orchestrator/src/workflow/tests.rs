@@ -5,7 +5,8 @@ use crate::db::bench::BenchJobPayload;
 use crate::db::{GpuClassConfig, JobKind, JobState, NewIntent, PoolJob};
 use crate::gather;
 use crate::image_resolve::{DigestResolver, ImageResolveError, pinned_digest};
-use crate::manifest::{Model, parse_manifest_models};
+use crate::manifest::{ManifestGpuClass, Model, parse_manifest};
+use crate::plan::{PlanFile, PlannedJob};
 use crate::runpod::{CloudType, CreateError, PodSsh, PodStatus, SshEndpoint};
 use clap::Parser as _;
 use std::cell::{Cell, RefCell};
@@ -107,7 +108,10 @@ impl PodApi for FakePods {
 }
 
 impl PodCreate for FakePods {
-    fn create_pod(&self, spec: &CreateSpec<'_>) -> Result<Pod> {
+    fn create_pod(
+        &self,
+        spec: &CreateSpec<'_>,
+    ) -> std::result::Result<Pod, crate::runpod::SpendError> {
         let n = self.created.get() + 1;
         self.created.set(n);
         let name = spec.owner.intent_name(i64::from(n));
@@ -802,8 +806,9 @@ frameworks.llamacpp = { support = true, precision = "f16" }
 "#;
 
 fn manifest_model(id: &str) -> Model {
-    parse_manifest_models(GGUF_MANIFEST)
+    parse_manifest(GGUF_MANIFEST)
         .unwrap()
+        .models
         .into_iter()
         .find(|m| m.id == id)
         .unwrap()
@@ -1619,6 +1624,139 @@ fn reconcile_keeps_a_pod_too_young_to_be_listed() {
 
 /// POOT-1638 (c): a pod RunPod still lists, with no warm window over, is never touched.
 /// Mutation: invert the `listed.contains` test and the listed pod is recorded terminated.
+#[test]
+fn plan_file_unfinished_refusal_blocks_active_multi_class_plan_unless_opted_out() {
+    let db = Db::open(":memory:").unwrap();
+    let req_a = SameRequest {
+        models: vec!["qwen3-0.6b".to_string()],
+        repeats: 5,
+        class_id: "rtx3090".to_string(),
+        max_price_per_hour: Some(0.5),
+        scenario: "decode-curve".to_string(),
+        git_ref: "HEAD=deadbee".to_string(),
+        results_dir: "/tmp/results".to_string(),
+        models_root: "/workspace/models".to_string(),
+        extend_set: None,
+        sweep_timeout_s: 3600,
+    };
+    let mut req_b = req_a.clone();
+    req_b.class_id = "a100-sxm".to_string();
+    req_b.max_price_per_hour = Some(1.5);
+    req_b.models = vec!["qwen3-4b".to_string()];
+
+    db.insert_job(&run_job(
+        "run-100-0",
+        "run-100",
+        "qwen3-0.6b",
+        &req_a,
+        JobState::Done,
+    ))
+    .unwrap();
+    db.insert_job(&run_job(
+        "run-100-1",
+        "run-100",
+        "qwen3-4b",
+        &req_b,
+        JobState::Running,
+    ))
+    .unwrap();
+
+    let plan = PlanFile {
+        schema_version: 1,
+        manifest: "benchmarks/manifest.toml".to_string(),
+        manifest_sha256: "0".repeat(64),
+        results_dir: None,
+        repeats: 5,
+        total_required_cells: 2,
+        verified_cells: 0,
+        missing_cells: 2,
+        unverified_cells: 0,
+        total_hours: 1.0,
+        total_est_usd: 1.0,
+        recommended_budget_usd: 2.0,
+        gpu_classes: vec![
+            ManifestGpuClass {
+                id: "rtx3090".to_string(),
+                gpu_types: vec!["NVIDIA GeForce RTX 3090".to_string()],
+                clouds: vec!["SECURE".to_string()],
+                image: "ghcr.io/kikijiki/poot-bench:latest".to_string(),
+                container_disk_gb: 120,
+                gpu_count: 1,
+                min_cuda: None,
+                max_price_per_hour: 0.5,
+                idle_ttl_min: 15,
+                max_age_h: 12,
+                boot_deadline_min: None,
+                data_centers: vec![],
+            },
+            ManifestGpuClass {
+                id: "a100-sxm".to_string(),
+                gpu_types: vec!["NVIDIA A100-SXM4-80GB".to_string()],
+                clouds: vec!["SECURE".to_string()],
+                image: "ghcr.io/kikijiki/poot-bench:latest".to_string(),
+                container_disk_gb: 120,
+                gpu_count: 1,
+                min_cuda: None,
+                max_price_per_hour: 1.5,
+                idle_ttl_min: 15,
+                max_age_h: 12,
+                boot_deadline_min: None,
+                data_centers: vec![],
+            },
+        ],
+        classes: vec![],
+        jobs: vec![
+            PlannedJob {
+                id: "job-0".to_string(),
+                class_id: "rtx3090".to_string(),
+                model: "qwen3-0.6b".to_string(),
+                scenario: "decode-curve".to_string(),
+                repeats: 5,
+                per_repeat_est_s: 60,
+                est_s: 300,
+                budget_s: 900,
+                est_usd: 0.1,
+                cells: vec![],
+            },
+            PlannedJob {
+                id: "job-1".to_string(),
+                class_id: "a100-sxm".to_string(),
+                model: "qwen3-4b".to_string(),
+                scenario: "decode-curve".to_string(),
+                repeats: 5,
+                per_repeat_est_s: 120,
+                est_s: 600,
+                budget_s: 1800,
+                est_usd: 0.3,
+                cells: vec![],
+            },
+        ],
+    };
+
+    let ctx = PlanRefusalContext {
+        recorded_git_ref: "HEAD=deadbee",
+        results_dir: Path::new("/tmp/results"),
+        models_root: "/workspace/models",
+        sweep_timeout_s: 3600,
+    };
+    let refusal = plan_file_unfinished_refusal(&db, &plan, &ctx, false, false)
+        .unwrap()
+        .expect("unfinished multi-class plan must be refused");
+    assert!(refusal.contains("run-100"), "{refusal}");
+    assert!(
+        plan_file_unfinished_refusal(&db, &plan, &ctx, true, false)
+            .unwrap()
+            .is_none(),
+        "--dry-run must bypass the unfinished-plan refusal"
+    );
+    assert!(
+        plan_file_unfinished_refusal(&db, &plan, &ctx, false, true)
+            .unwrap()
+            .is_none(),
+        "--allow-unfinished-plan must bypass the unfinished-plan refusal"
+    );
+}
+
 #[test]
 fn reconcile_never_touches_a_pod_runpod_still_lists() {
     let db = Db::open(":memory:").unwrap();

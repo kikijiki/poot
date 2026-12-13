@@ -48,23 +48,39 @@ fn exact_i32_step(
         .map(|leaf| poot_kernelgen::FusedInput::Leaf(poot_kernelgen::LeafId::new(leaf)))
         .collect();
     inputs.extend(lit.map(poot_kernelgen::FusedInput::LitI32));
-    let layouts: Vec<_> = leaf_shapes
+    let numel: usize = out_shape.iter().product();
+    let leaves: Vec<_> = leaf_shapes
         .iter()
-        .map(|shape| poot_kernelgen::Layout::contiguous(shape))
+        .map(|shape| poot_kernelgen::ViewOperand {
+            shape: shape.to_vec(),
+            layout: poot_kernelgen::Layout::contiguous(shape),
+        })
         .collect();
-    poot_kernelgen::fused_i32_views_grid(
-        name,
-        out_shape,
-        leaf_shapes,
-        &layouts,
-        &poot_kernelgen::FusedKernel {
-            leaf_tys: vec![poot_kernelgen::LeafTy::I32; leaf_shapes.len()],
-            steps: vec![poot_kernelgen::ScalarStep { op, inputs }],
-            output: poot_kernelgen::FusedInput::Step(poot_kernelgen::StepId::new(0)),
-        },
-        None,
+    let limits = poot_kernelgen::BodyLimits {
+        max_instructions: std::num::NonZeroUsize::new(1 << 20).unwrap(),
+        max_locals: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+    };
+    let mut body = poot_kernelgen::generate(
+        &poot_kernelgen::KernelRequest::Pointwise(poot_kernelgen::PointwiseSpec {
+            out_shape: out_shape.to_vec(),
+            numel,
+            leaves,
+            kernel: poot_kernelgen::FusedKernel {
+                leaf_tys: vec![poot_kernelgen::LeafTy::I32; leaf_shapes.len()],
+                steps: vec![poot_kernelgen::ScalarStep { op, inputs }],
+                output: poot_kernelgen::FusedInput::Step(poot_kernelgen::StepId::new(0)),
+            },
+            form: poot_kernelgen::PointwiseForm::ExactI32 {
+                fold: poot_kernelgen::Fold::flat(numel),
+            },
+        }),
+        &poot_target::DeviceCaps::ptx_default(),
+        &limits,
     )
     .expect("an exact-I32 step generates")
+    .body;
+    body.name = name.to_string();
+    body
 }
 
 #[test]
@@ -900,31 +916,45 @@ fn compile_rejects_a_malformed_body_before_running_a_tool() {
 fn a_two_byte_select_is_one_llvm_select_over_the_stored_type() {
     use poot_kernelgen as kg;
     for (leaf, llvm_ty) in [(kg::LeafTy::BF16, "bfloat"), (kg::LeafTy::F16, "half")] {
-        let body = kg::fused_views(
-            "narrow_select",
-            &[4],
-            &[&[4], &[4], &[4]],
-            &[
-                kg::Layout::contiguous(&[4]),
-                kg::Layout::contiguous(&[4]),
-                kg::Layout::contiguous(&[4]),
-            ],
-            &kg::FusedKernel {
-                leaf_tys: vec![kg::LeafTy::I32, leaf, leaf],
-                steps: vec![kg::ScalarStep {
-                    op: kg::FusedScalarOp::Select,
-                    inputs: vec![
-                        kg::FusedInput::Leaf(kg::LeafId::new(0)),
-                        kg::FusedInput::Leaf(kg::LeafId::new(1)),
-                        kg::FusedInput::Leaf(kg::LeafId::new(2)),
-                    ],
-                }],
-                output: kg::FusedInput::Step(kg::StepId::new(0)),
-            },
-            None,
-            poot_target::RoundingConversions::NONE,
+        let mut caps = poot_target::DeviceCaps::ptx_default();
+        caps.rounding_conversions = poot_target::RoundingConversions::NONE;
+        let limits = kg::BodyLimits {
+            max_instructions: std::num::NonZeroUsize::new(1 << 20).unwrap(),
+            max_locals: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+        };
+        let mut body = kg::generate(
+            &kg::KernelRequest::Pointwise(kg::PointwiseSpec {
+                out_shape: vec![4],
+                numel: 4,
+                leaves: vec![
+                    kg::ViewOperand {
+                        shape: vec![4],
+                        layout: kg::Layout::contiguous(&[4]),
+                    };
+                    3
+                ],
+                kernel: kg::FusedKernel {
+                    leaf_tys: vec![kg::LeafTy::I32, leaf, leaf],
+                    steps: vec![kg::ScalarStep {
+                        op: kg::FusedScalarOp::Select,
+                        inputs: vec![
+                            kg::FusedInput::Leaf(kg::LeafId::new(0)),
+                            kg::FusedInput::Leaf(kg::LeafId::new(1)),
+                            kg::FusedInput::Leaf(kg::LeafId::new(2)),
+                        ],
+                    }],
+                    output: kg::FusedInput::Step(kg::StepId::new(0)),
+                },
+                form: kg::PointwiseForm::Float {
+                    fold: kg::Fold::flat(4),
+                },
+            }),
+            &caps,
+            &limits,
         )
-        .expect("a narrow select region generates");
+        .expect("a narrow select region generates")
+        .body;
+        body.name = "narrow_select".to_string();
         for target in [
             CodegenTarget::Nvptx,
             CodegenTarget::AmdGcn(AmdArch::gfx1151()),

@@ -6,8 +6,8 @@
 //! the planned bodies on the kernel-IR interpreter against the CPU oracle (`poot_eval::apply_movement`).
 
 use poot_eval::apply_movement;
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp};
 use poot_graph_ir::{Builder, Graph, OpKind, TensorType, ValueId};
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Dispatch, KernelChoice, Plan, Planned, Program, Target, compile,
     compute_views, plan_eqn_choice,
@@ -22,7 +22,7 @@ fn plan_with_views(
     g: &Graph,
     eqn: &poot_graph_ir::Eqn,
     backend: Backend,
-    views: &poot_graph_plan::Views,
+    views: &std::collections::HashMap<ValueId, poot_graph_plan::ViewBinding>,
 ) -> Planned {
     plan_eqn_choice(
         g,

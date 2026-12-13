@@ -11,7 +11,7 @@
 //! last (partial) chunk, and the whole production vocabulary.
 
 use poot_executor::Executor;
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::SampleRule;
 use poot_graph_ir::{Builder, TensorType};
 use poot_graph_plan::Target;
 use poot_tensor::HostTensor;

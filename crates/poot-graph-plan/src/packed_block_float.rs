@@ -1,5 +1,12 @@
 //! Card 542a's descriptor-driven packed kernel lowering table: which generated op a packed weight's
 //! format admits, on which backend.
+#![cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "ADR-0113: PACKED_LOWERING and PackedLoweringRow are inspected outside poot-graph-plan only under test-support"
+    )
+)]
 
 use poot_quant::PackedWeight;
 use poot_target::DeviceCaps;
@@ -26,7 +33,7 @@ pub struct PackedLoweringRow {
     /// Whether the row lowers on a device. A predicate over the device's caps, never a list of backend names.
     pub devices: fn(&DeviceCaps) -> bool,
     /// The descriptor predicate a format must satisfy for the row to admit it.
-    pub admits: fn(&poot_quant::format::FormatDescriptor) -> bool,
+    pub admits: fn(&poot_quant::FormatDescriptor) -> bool,
 }
 
 /// Every block-storage descriptor (dquant.md D3's staging predicates): card 542a's block-32 formats
@@ -34,11 +41,8 @@ pub struct PackedLoweringRow {
 /// K-quant super-blocks (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, packed `SubScale`/`SubMin`
 /// sub-factors): `DecodePlan` (`poot-kernelgen`) reads both shapes off the same descriptor fields, so
 /// admission never distinguishes them.
-fn admits_blocks(descriptor: &poot_quant::format::FormatDescriptor) -> bool {
-    matches!(
-        descriptor.storage,
-        poot_quant::format::OperandStorage::Blocks(_)
-    )
+fn admits_blocks(descriptor: &poot_quant::FormatDescriptor) -> bool {
+    matches!(descriptor.storage, poot_quant::OperandStorage::Blocks(_))
 }
 
 /// Every planar-storage descriptor (card 542c, dquant.md D3/D4's staging predicate): the six E4M3
@@ -46,18 +50,15 @@ fn admits_blocks(descriptor: &poot_quant::format::FormatDescriptor) -> bool {
 /// `poot-kernelgen`'s `PlanarPlan` reads the same descriptor fields for every one of them, so
 /// admission is the storage shape, never a format list (`admits_blocks`'s doc, restated for the
 /// other front end).
-fn admits_planar(descriptor: &poot_quant::format::FormatDescriptor) -> bool {
-    matches!(
-        descriptor.storage,
-        poot_quant::format::OperandStorage::Planar(_)
-    )
+fn admits_planar(descriptor: &poot_quant::FormatDescriptor) -> bool {
+    matches!(descriptor.storage, poot_quant::OperandStorage::Planar(_))
 }
 
 /// `admits_blocks(d) || admits_planar(d)`: every descriptor `poot-kernelgen`'s two front ends cover
 /// (dquant.md D4, "two addressing front ends... come from `OperandStorage`"). `Contraction` admits both storages; `RowGather` stays block-only (`admits_blocks`) - its one
 /// production consumer is GGUF token-embedding gather, and no planar format's row is gathered today
 /// (`poot_kernelgen::packed::row_gather`'s explicit refusal for `OperandStorage::Planar`).
-fn admits_blocks_or_planar(descriptor: &poot_quant::format::FormatDescriptor) -> bool {
+fn admits_blocks_or_planar(descriptor: &poot_quant::FormatDescriptor) -> bool {
     admits_blocks(descriptor) || admits_planar(descriptor)
 }
 
@@ -87,12 +88,12 @@ pub const PACKED_LOWERING: &[PackedLoweringRow] = &[
 /// Whether `table` has a row admitting `weight`'s descriptor for `kind` on the device `caps` describes: the weight's format when
 /// it does, else the equation is refused by name (`Capability::PackedLowering`) at claim time, never a panic
 /// (dquant.md section 5, SC-006).
-pub fn admit_packed(
+pub(crate) fn admit_packed(
     table: &[PackedLoweringRow],
     weight: PackedWeight,
     kind: PackedKernelOpKind,
     caps: &DeviceCaps,
-) -> Result<poot_quant::format::WeightFormat, crate::refusal::Capability> {
+) -> Result<poot_quant::WeightFormat, crate::refusal::Capability> {
     let format = weight.format();
     let descriptor = format.descriptor();
     let admitted = table
@@ -110,7 +111,7 @@ pub fn admit_packed(
 /// and silently read the wrong rows. The bound is the backend's own: a 64-bit backend admits every size its
 /// device holds (`max_buffer_bytes` bounds that). The source is the uploaded word transport, guard word
 /// included ([`PackedWeight::slab_words`] plus one).
-pub fn check_source_addressable(
+pub(crate) fn check_source_addressable(
     weight: PackedWeight,
     backend: poot_target::Backend,
 ) -> Result<(), crate::refusal::Capability> {
@@ -130,7 +131,7 @@ pub fn check_source_addressable(
 
 #[cfg(test)]
 mod packed_lowering_tests {
-    use poot_quant::format::{GroupMap, ScaleEncoding, WeightFormat};
+    use poot_quant::{GroupMap, ScaleEncoding, WeightFormat};
 
     use super::*;
     use crate::refusal::Capability;

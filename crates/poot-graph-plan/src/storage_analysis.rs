@@ -1,6 +1,5 @@
 //! Whole-graph storage representation: every value's physical storage, read from one plan per equation.
 
-use crate::Views;
 use crate::predicates::GraphTables;
 use crate::refusal::refusal_at;
 use crate::types::{DeviceDType, GraphStorage, StorageKind, ValueStorage};
@@ -12,11 +11,9 @@ use poot_target::TargetId;
 
 use crate::passes::dtype_widen::{Bf16ConstLane, bf16_const_lane};
 use crate::passes::{KvExtent, kv_extents};
-use crate::{
-    Capability, Plan, PlanError, ScratchId, Sink, Source, StorageGap, Target, compute_views,
-    value_ids,
-};
-use poot_graph_ir::op::OpKind;
+use crate::predicates::{Views, compute_views};
+use crate::{Capability, Plan, PlanError, ScratchId, Sink, Source, StorageGap, Target, value_ids};
+use poot_graph_ir::OpKind;
 use poot_graph_ir::{Atom, Eqn, Graph, ValueId, ValueTable};
 use poot_kernel_ir::Ty;
 
@@ -589,8 +586,8 @@ mod value_storage_tests {
         poot_graph_ir::ValueId,
         poot_graph_ir::ValueId,
     ) {
+        use poot_graph_ir::ElementwiseBinOp;
         use poot_graph_ir::Slot;
-        use poot_graph_ir::op::ElementwiseBinOp;
         let b = Builder::for_tests();
 
         let (rows, cols) = (8usize, 3usize);
@@ -703,8 +700,8 @@ mod value_storage_tests {
     /// and this row goes red.
     #[test]
     fn an_i32_value_read_through_a_slice_f32_param_is_a_typed_plan_error() {
+        use poot_graph_ir::ElementwiseBinOp;
         use poot_graph_ir::Scalar;
-        use poot_graph_ir::op::ElementwiseBinOp;
 
         let build = |dtype: DType| {
             let b = Builder::for_tests();
@@ -749,8 +746,8 @@ mod value_storage_tests {
     /// buffer is accepted and this row goes red.
     #[test]
     fn an_f32_write_into_a_two_byte_buffer_is_refused() {
+        use poot_graph_ir::ElementwiseBinOp;
         use poot_graph_ir::Scalar;
-        use poot_graph_ir::op::ElementwiseBinOp;
 
         let b = Builder::for_tests();
         let x = b.constant("x", TensorType::f32(vec![4])).unwrap();

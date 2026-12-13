@@ -3,11 +3,12 @@ use crate::graph::{
     TIMESTAMP_CAPACITY, Timestamps, TrapSlot, VulkanGraph, allocate_and_begin,
     create_graph_resources,
 };
+use crate::hazards::{BufferRange, HazardTracker};
 use crate::{Pipeline, VulkanBuffer, VulkanContext, VulkanError};
 use ash::vk;
 use poot_codegen::CompiledKernel;
 use poot_runtime_common::BufferRole;
-use poot_target::{BufferStorage, ElementKind, LogicalDType};
+use poot_target::{ArgAccess, BufferStorage, ElementKind, LogicalDType};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -66,6 +67,8 @@ impl VulkanContext {
             traps: Vec::new(),
             dispatch_count: 0,
             commands_in_segment: 0,
+            hazards: HazardTracker::default(),
+            barrier_count: 0,
             timestamps: None,
             owner: Arc::clone(&self.owner),
         };
@@ -131,9 +134,9 @@ impl VulkanContext {
     /// module's `LocalSize`.
     ///
     /// Allocates the dispatch's descriptor set (from the graph's pools, kept for the graph's lifetime
-    /// since the command buffers are replayed) and its length block, inserts a conservative full memory
-    /// barrier if this is not the segment's first command (RAW/WAR/WAW between consecutive commands, as
-    /// CUDA graphs assume), and records the pipeline bind, descriptor bind and `vkCmdDispatch`. Never
+    /// since the command buffers are replayed) and its length block, inserts a pipeline barrier only when
+    /// a bound byte range has a RAW/WAR/WAW hazard against pending commands or at the start of segment >= 2,
+    /// and records the pipeline bind, descriptor bind and `vkCmdDispatch`. Never
     /// submits. Every bound buffer and the pipeline are retained by the graph. `key` names the kernel
     /// in a [`KernelFault`].
     ///
@@ -186,10 +189,17 @@ impl VulkanContext {
         let mut buffer_infos: Vec<vk::DescriptorBufferInfo> = args
             .iter()
             .map(|a| {
+                let raw_bytes =
+                    (a.elems as u64).saturating_mul(a.buffer.element().byte_width() as u64);
+                let range = if raw_bytes > 0 {
+                    raw_bytes
+                } else {
+                    vk::WHOLE_SIZE
+                };
                 vk::DescriptorBufferInfo::default()
                     .buffer(a.buffer.vk_buffer())
                     .offset(a.offset)
-                    .range(vk::WHOLE_SIZE)
+                    .range(range)
             })
             .collect();
         buffer_infos.push(
@@ -225,9 +235,34 @@ impl VulkanContext {
         // `desc_set` and every bound buffer (`check_bindings` checked their owner); no copies.
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
 
+        let mut arg_reads = Vec::with_capacity(n);
+        let mut arg_writes = Vec::with_capacity(n);
+        for ((arg, info), schema) in args
+            .iter()
+            .zip(&buffer_infos[..n])
+            .zip(pipeline.shape.args.iter())
+        {
+            let span = BufferRange::from_descriptor(
+                info.buffer,
+                arg.buffer.byte_len() as u64,
+                info.offset,
+                info.range,
+            );
+            match schema.access() {
+                ArgAccess::Read => arg_reads.push(span),
+                ArgAccess::Write => arg_writes.push(span),
+            }
+        }
+
         let core = &mut graph.core;
         let command_buffer = *core.segments.last().expect("a graph has a segment");
-        core.barrier_before_command(self, command_buffer);
+        core.barrier_before_command(
+            self,
+            command_buffer,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            &arg_reads,
+            &arg_writes,
+        );
         let timed = core.timestamp_before(self, command_buffer);
         // SAFETY: `command_buffer` is recording: a `RecordingGraph` exists only between `begin_graph`
         // and the `end_graph` that consumes it, and it belongs to this device. `pipeline.pipeline`,
@@ -269,8 +304,8 @@ impl VulkanContext {
     }
 
     /// Record a copy that fills all of `dst` from `src` starting `src_offset` bytes in (`vkCmdCopyBuffer`),
-    /// ordered after every earlier command of the graph and before every later one. Both buffers must belong
-    /// to this device and the window must end inside `src` ([`VulkanError::CopyWindow`]).
+    /// ordered against earlier and later commands by exact byte-range hazard tracking (and cross-segment barriers).
+    /// Both buffers must belong to this device and the window must end inside `src` ([`VulkanError::CopyWindow`]).
     pub fn record_copy(
         &self,
         graph: &mut RecordingGraph,
@@ -298,7 +333,16 @@ impl VulkanContext {
         }
         let core = &mut graph.core;
         let command_buffer = *core.segments.last().expect("a graph has a segment");
-        core.barrier_before_command(self, command_buffer);
+        let copy_bytes = dst.byte_len() as u64;
+        let reads = [BufferRange::new(src.vk_buffer(), src_offset, copy_bytes)];
+        let writes = [BufferRange::new(dst.vk_buffer(), 0, copy_bytes)];
+        core.barrier_before_command(
+            self,
+            command_buffer,
+            vk::PipelineStageFlags::TRANSFER,
+            &reads,
+            &writes,
+        );
         let region = vk::BufferCopy::default()
             .src_offset(src_offset)
             .dst_offset(0)
@@ -344,6 +388,7 @@ impl VulkanContext {
         let next = allocate_and_begin(&self.owner, core.command_pool)?;
         core.segments.push(next);
         core.commands_in_segment = 0;
+        core.hazards.clear();
         Ok(())
     }
 
@@ -430,34 +475,46 @@ impl GraphCore {
         Ok(unsafe { ctx.device.allocate_descriptor_sets(&info)? }[0])
     }
 
-    /// Order this command after every earlier one of the graph: a conservative full barrier (every
-    /// prior shader or transfer write visible to every later shader or transfer access).
-    fn barrier_before_command(&self, ctx: &VulkanContext, command_buffer: vk::CommandBuffer) {
-        // A later segment's first command needs it too: the submission before it may still be running
-        // (see `IN_FLIGHT_SUBMITS`), and submission order alone orders nothing. The barrier's first scope
-        // covers every earlier command of the queue.
-        if self.commands_in_segment == 0 && self.segments.len() == 1 {
+    /// Emit a pipeline barrier before an incoming command only when its byte ranges conflict
+    /// (RAW/WAR/WAW) with unsynchronized pending accesses, or when it is the first command of
+    /// segment >= 2 (`IN_FLIGHT_SUBMITS = 2`, since earlier submissions may still be running).
+    fn barrier_before_command(
+        &mut self,
+        ctx: &VulkanContext,
+        command_buffer: vk::CommandBuffer,
+        dst_stage: vk::PipelineStageFlags,
+        reads: &[BufferRange],
+        writes: &[BufferRange],
+    ) {
+        let segment_boundary = self.commands_in_segment == 0 && self.segments.len() > 1;
+        let Some(planned) =
+            self.hazards
+                .prepare_command(dst_stage, reads, writes, segment_boundary)
+        else {
             return;
-        }
-        let writes = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
-        let accesses = writes | vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ;
-        let barrier = vk::MemoryBarrier::default()
-            .src_access_mask(writes)
-            .dst_access_mask(accesses);
-        let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+        };
+        let memory_barrier = vk::MemoryBarrier::default()
+            .src_access_mask(planned.src_access)
+            .dst_access_mask(planned.dst_access);
+        let memory_barriers = if planned.src_access.is_empty() && planned.dst_access.is_empty() {
+            &[][..]
+        } else {
+            std::slice::from_ref(&memory_barrier)
+        };
         // SAFETY: `command_buffer` is recording (a `RecordingGraph` exists only between `begin_graph`
         // and the `end_graph` that consumes it) and belongs to this device.
         unsafe {
             ctx.device.cmd_pipeline_barrier(
                 command_buffer,
-                stages,
-                stages,
+                planned.src_stage,
+                planned.dst_stage,
                 vk::DependencyFlags::empty(),
-                &[barrier],
+                memory_barriers,
                 &[],
                 &[],
             );
         }
+        self.barrier_count += 1;
     }
 
     /// Write the start timestamp of a dispatch about to be recorded, returning its query index; `None`

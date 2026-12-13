@@ -14,17 +14,17 @@
 use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{Device, Engine, Executor};
 use poot_executor_parity::{ConstFixture, run_once};
+use poot_graph_ir::Builder;
 use poot_graph_ir::OpKind;
-use poot_graph_ir::builder::Builder;
+use poot_graph_ir::TensorType;
 use poot_graph_ir::ops::attention_prefill_softcap;
-use poot_graph_ir::types::TensorType;
 use poot_graph_plan::{CompileLimits, CompileOptions, KernelChoice, compile};
 use poot_kernelgen as kg;
 use poot_kernelgen::KernelRequest;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_tensor::HostTensor;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 use std::collections::HashMap;
 
 fn fill(seed: u64, n: usize) -> Vec<f32> {

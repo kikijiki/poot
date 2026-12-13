@@ -2,11 +2,10 @@
 //! as a gap, made to fire through its production entry. Model-free, in-memory or temp-dir fixtures.
 //!
 
-use poot_load::CheckpointLoadError;
-use poot_load::config::QuantConfig;
 use poot_load::gguf::{GgufIndex, read_gguf, write_gguf};
 use poot_load::lora::LoraAdapter;
 use poot_load::safetensors::map_weight_files;
+use poot_load::{CheckpointLoadError, quant_scheme};
 use poot_quant::StoredBytes;
 
 const GGML_F32: u32 = 0;
@@ -91,11 +90,11 @@ fn a_lora_tensor_of_a_non_float_dtype_is_refused() {
 /// `gptq_v2: expected a refusal, the load succeeded`.
 #[test]
 fn a_gptq_checkpoint_format_other_than_gptq_is_an_unsupported_quant_config() {
-    let config: QuantConfig = serde_json::from_str(
-        r#"{"quant_method":"gptq","bits":4,"sym":true,"desc_act":false,"checkpoint_format":"gptq_v2"}"#,
+    let config: serde_json::Value = serde_json::from_str(
+        r#"{"quantization_config":{"quant_method":"gptq","bits":4,"sym":true,"desc_act":false,"checkpoint_format":"gptq_v2"}}"#,
     )
     .unwrap();
-    let error = refusal(config.scheme(), "gptq_v2");
+    let error = refusal(quant_scheme(&config), "gptq_v2");
     assert!(
         matches!(
             &error,

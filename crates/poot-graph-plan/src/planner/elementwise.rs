@@ -14,7 +14,7 @@ use crate::planner::{GraphTables, Layout, PlanCtx, StorageDtypes};
 use crate::predicates::{LayoutDemand, elementwise_fold, row_parallel_width};
 use crate::refusal::Site;
 use poot_graph_ir::LocalId;
-use poot_graph_ir::op::{FusedOp, FusedOperand};
+use poot_graph_ir::{FusedOp, FusedOperand};
 
 /// Whether this family lowers `op` over these storage dtypes. A packed E4M3FN payload is never an
 /// elementwise operand; a 2-byte float output is wired for the pointwise and reduce bodies but not for the

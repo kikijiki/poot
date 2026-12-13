@@ -499,7 +499,7 @@ fn aie_scalar_transposed_schedule(
     let (m, k, n) = (m as u64, k as u64, n as u64);
     Ok(SerializedGenerated {
         body,
-        contract: crate::contraction_contract(k as usize),
+        contract: crate::contraction::contraction_contract(k as usize),
         accesses: vec![
             read(ElementKind::F32, m * k),
             read(b.element(), n * k),
@@ -547,7 +547,7 @@ fn aie_fragment_schedule(
     let contract = if spec.step.is_bf16_output() {
         crate::contraction::fragment_contraction_bf16_contract(k as usize)
     } else {
-        crate::fragment_contraction_contract(k as usize)
+        crate::contraction::fragment_contraction_contract(k as usize)
     };
     Ok(SerializedGenerated {
         body,
@@ -622,7 +622,7 @@ pub(super) fn serialized_contraction(spec: &ContractionSpec) -> Result<Scheduled
             body,
             launch: KernelLaunch::grid([threads, 1, 1]),
         },
-        contract: crate::contraction_contract(k),
+        contract: crate::contraction::contraction_contract(k),
         accesses: vec![
             read_f32(m as u64 * k as u64),
             read_f32(k as u64 * n as u64),

@@ -1,9 +1,9 @@
 //! On a unified-memory box (Strix Halo) the ROCm device reports the `Host` memory domain through
-//! `Device::memory_topology`, derived from the HSA pool its buffers live in, declares `DmaBuf` export, and
+//! `Device::memory_topology`, derived from the HSA agent APU property, declares `DmaBuf` export, and
 //! calibrates its staging, visibility and completion-wait costs at open (POOT-1280).
 
 use poot_executor::Device;
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_runtime_common::host_memory::meminfo_bytes;
@@ -26,7 +26,7 @@ fn the_rocm_device_exports_exactly_the_mechanisms_it_declares() {
 /// `DmaBuf` export, and calibrated link costs (finite positive staging bandwidth, zero extra visibility
 /// cost, positive completion wait).
 ///
-/// Mutation: make `memory_domain_for_pool` ignore the pool and return `Local`, or skip `calibrate` at
+/// Mutation: make `memory_domain_for_agent` ignore `unified_memory` and return `Local`, or skip `calibrate` at
 /// open; this row goes red on Strix Halo.
 #[test]
 fn the_apu_reports_the_host_domain_on_rocm() {

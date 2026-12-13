@@ -1,0 +1,457 @@
+# Performance-bank verified baselines whose repeat spread exceeds [performance.metrics].max_uncertainty
+# (harness/performance_bank.py, POOT-1751).
+# A verified baseline whose wall `step_us` or device `device_us` spread exceeds max_uncertainty fails
+# `performance_bank.py` validation unless listed here with its measured spread(s). Every entry is
+# temporary: a listed baseline that is re-measured quietly, whose spread changes, or that is no longer
+# verified FAILS as stale, so delete or re-review the entry.
+
+[[baseline]]
+case = "attention-low-head-decode"
+backend = "rocm"
+spread = 0.2736
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "attention-low-head-decode"
+backend = "wgpu"
+spread = 0.3316
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "attention-low-head-decode-live-full"
+backend = "rocm"
+spread = 0.1815
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "attention-low-head-decode-live-full"
+backend = "wgpu"
+spread = 0.2099
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "attention-low-head-decode-live-short"
+backend = "rocm"
+spread = 0.0922
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "attention-low-head-decode-live-short"
+backend = "wgpu"
+spread = 0.2467
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "batched-decode-gemm"
+backend = "rocm"
+spread = 0.5979
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "batched-decode-gemm"
+backend = "wgpu"
+spread = 0.3482
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "dense-decode-gemv"
+backend = "ptx"
+device_spread = 0.1954
+reason = "pre-existing committed baseline with noisy device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "dense-decode-gemv"
+backend = "rocm"
+spread = 0.1849
+device_spread = 0.1564
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "dense-decode-gemv"
+backend = "wgpu"
+spread = 0.1572
+device_spread = 0.1234
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "dense-decode-head-bf16"
+backend = "wgpu"
+spread = 0.0889
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "dense-decode-head-bf16-narrow"
+backend = "rocm"
+spread = 0.0887
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "dense-decode-head-bf16-narrow"
+backend = "wgpu"
+spread = 0.0748
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "expert-prefill-packed-iq2xs-up"
+backend = "rocm"
+spread = 0.0532
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "expert-prefill-packed-iq2xs-up"
+backend = "wgpu"
+spread = 0.2274
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "expert-prefill-packed-iq2xs-up-narrow"
+backend = "rocm"
+spread = 0.0555
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "expert-prefill-packed-iq2xs-up-narrow"
+backend = "wgpu"
+spread = 0.0768
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "expert-prefill-qwen3moe-up"
+backend = "ptx"
+spread = 0.0552
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "expert-prefill-qwen3moe-up"
+backend = "rocm"
+spread = 0.2134
+device_spread = 0.2618
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "expert-prefill-qwen3moe-up"
+backend = "wgpu"
+spread = 0.0867
+device_spread = 0.0596
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "expert-prefill-qwen3moe-up-narrow"
+backend = "rocm"
+spread = 0.2933
+device_spread = 0.1034
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "expert-prefill-qwen3moe-up-narrow"
+backend = "wgpu"
+spread = 0.1174
+device_spread = 0.1992
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "long-recurrence-scan"
+backend = "rocm"
+spread = 0.1778
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "long-recurrence-scan"
+backend = "wgpu"
+spread = 0.084
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-attention-2048"
+backend = "rocm"
+spread = 0.369
+device_spread = 0.0611
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-attention-2048"
+backend = "wgpu"
+spread = 0.1235
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-attention-2048-kvf16"
+backend = "rocm"
+spread = 0.1143
+device_spread = 0.2794
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-attention-2048-kvf16-narrow"
+backend = "rocm"
+spread = 0.2696
+device_spread = 0.8391
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-attention-2048-narrow"
+backend = "rocm"
+spread = 0.685
+device_spread = 0.0658
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-attention-8192"
+backend = "rocm"
+spread = 0.0909
+device_spread = 0.0576
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-attention-8192"
+backend = "wgpu"
+spread = 0.0805
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-attention-8192-kvf16"
+backend = "rocm"
+spread = 0.0656
+device_spread = 0.0564
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-attention-8192-kvf16-narrow"
+backend = "rocm"
+spread = 0.0904
+device_spread = 0.096
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-attention-8192-narrow"
+backend = "rocm"
+spread = 0.0672
+device_spread = 0.0582
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-dense-bf16-nk"
+backend = "rocm"
+spread = 0.2152
+device_spread = 0.4466
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-dense-bf16-nk"
+backend = "wgpu"
+spread = 0.1866
+device_spread = 0.3481
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-dense-bf16-nk-down-k9728"
+backend = "rocm"
+spread = 0.1379
+device_spread = 0.1951
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-dense-bf16-nk-down-k9728"
+backend = "wgpu"
+spread = 0.1444
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-dense-bf16-nk-down-k9728-narrow"
+backend = "rocm"
+spread = 0.3256
+device_spread = 0.2904
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-dense-bf16-nk-down-k9728-narrow"
+backend = "wgpu"
+spread = 0.129
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-dense-bf16-nk-narrow"
+backend = "rocm"
+spread = 0.1903
+device_spread = 0.8788
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-dense-bf16-nk-narrow"
+backend = "wgpu"
+spread = 0.2615
+device_spread = 0.2916
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-long-gemm"
+backend = "rocm"
+spread = 0.296
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-long-gemm"
+backend = "wgpu"
+spread = 0.6302
+device_spread = 0.0729
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-long-gemm-narrow"
+backend = "rocm"
+spread = 0.0919
+device_spread = 0.1449
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-long-gemm-narrow"
+backend = "wgpu"
+spread = 0.0681
+device_spread = 0.0636
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-short-gemm"
+backend = "rocm"
+spread = 0.3128
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "prefill-short-gemm"
+backend = "wgpu"
+spread = 0.2186
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "recurrence-scan-many-heads"
+backend = "rocm"
+spread = 0.0756
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "recurrence-scan-many-heads"
+backend = "wgpu"
+spread = 0.4942
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "recurrence-scan-narrow-state"
+backend = "rocm"
+spread = 0.695
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "recurrence-scan-narrow-state"
+backend = "wgpu"
+spread = 0.5326
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "recurrence-scan-short"
+backend = "wgpu"
+spread = 0.5421
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "router-rank-prefill"
+backend = "rocm"
+spread = 0.1508
+device_spread = 3.6115
+reason = "pre-existing committed baseline with noisy wall and device repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "ssd-long-recurrence-scan"
+backend = "rocm"
+spread = 0.1107
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "ssd-long-recurrence-scan"
+backend = "wgpu"
+spread = 0.0703
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "ssd-recurrence-scan-boundary"
+backend = "rocm"
+spread = 0.4221
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "ssd-recurrence-scan-boundary"
+backend = "wgpu"
+spread = 0.4068
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "ssd-recurrence-scan-many-heads"
+backend = "wgpu"
+spread = 0.1977
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"
+
+[[baseline]]
+case = "ssd-recurrence-scan-short"
+backend = "wgpu"
+spread = 0.1631
+reason = "pre-existing committed baseline with noisy wall repeats pending quiet re-measurement"
+follow_up = "POOT-1751"

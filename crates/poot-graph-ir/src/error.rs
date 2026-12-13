@@ -202,6 +202,7 @@ pub enum Requirement {
         experts: usize,
     },
     /// The composition is the single-token decode path and was given more than one token.
+    #[cfg(any(test, feature = "test-support"))]
     #[error("is the decode (one token) path, got {tokens} tokens")]
     DecodeTokens {
         /// The token count supplied.

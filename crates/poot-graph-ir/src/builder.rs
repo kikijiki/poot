@@ -24,7 +24,7 @@ use crate::weight_ref::WeightRef;
 use poot_quant::PackedWeight;
 
 #[cfg(any(test, feature = "test-support"))]
-pub mod append;
+pub(crate) mod append;
 
 /// The identity of one [`Builder`] (or [`BuilderAppendPlan`] staged against it): a process-unique
 /// token every handle it mints carries, so a handle used with another builder is recognized.
@@ -249,7 +249,7 @@ fn infer_equation(
 /// primitives left.
 ///
 /// ```compile_fail,E0599
-/// use poot_graph_ir::builder::Builder;
+/// use poot_graph_ir::Builder;
 /// # use poot_graph_ir::TraceLimits;
 /// # use std::num::{NonZeroU64, NonZeroUsize};
 /// # let n = NonZeroUsize::MIN;
@@ -260,7 +260,7 @@ fn infer_equation(
 /// ```
 ///
 /// ```compile_fail,E0599
-/// use poot_graph_ir::builder::Builder;
+/// use poot_graph_ir::Builder;
 /// # use poot_graph_ir::TraceLimits;
 /// # use std::num::{NonZeroU64, NonZeroUsize};
 /// # let n = NonZeroUsize::MIN;

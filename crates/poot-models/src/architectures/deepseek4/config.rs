@@ -34,16 +34,16 @@ pub(crate) enum LayerKind {
 /// The attention dimensions every layer shares.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct AttentionDims {
-    pub heads: usize,
-    pub head_dim: usize,
+    pub(crate) heads: usize,
+    pub(crate) head_dim: usize,
     /// The trailing `rope_dim` of each head rotate (interleaved pairs).
-    pub rope_dim: usize,
-    pub q_lora: usize,
-    pub o_groups: usize,
-    pub o_lora: usize,
-    pub window: usize,
+    pub(crate) rope_dim: usize,
+    pub(crate) q_lora: usize,
+    pub(crate) o_groups: usize,
+    pub(crate) o_lora: usize,
+    pub(crate) window: usize,
     /// `head_dim ** -0.5`.
-    pub scale: f32,
+    pub(crate) scale: f32,
 }
 
 impl AttentionDims {
@@ -56,9 +56,9 @@ impl AttentionDims {
 /// The lightning indexer's dimensions, present when any layer is [`LayerKind::Csa`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct IndexerDims {
-    pub heads: usize,
-    pub head_dim: usize,
-    pub topk: usize,
+    pub(crate) heads: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) topk: usize,
 }
 
 /// DeepSeek-V4's config.

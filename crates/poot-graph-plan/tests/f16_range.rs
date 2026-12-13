@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::ElementwiseBinOp;
+use poot_graph_ir::ElementwiseBinOp;
 use poot_graph_ir::ops::{rmsnorm, silu};
 use poot_graph_ir::{
     Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, OperandPrecision, TensorType, Traced,
@@ -215,7 +215,7 @@ fn a_product_of_two_runtime_values_narrows_to_f16() {
 #[test]
 fn the_oracle_graph_and_the_program_narrow_the_same_contractions() {
     use poot_quant::PackedWeight;
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     let projection = |packed: bool| {
         let b = Builder::for_tests();
         let x = b

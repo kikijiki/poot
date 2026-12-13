@@ -1,7 +1,7 @@
 //! The mixture-of-experts MLP: top-k routing over a router's scores and the expert contractions it
 //! selects, gather-free.
 
-use poot_graph_ir::error::Requirement;
+use poot_graph_ir::Requirement;
 #[cfg(any(test, feature = "test-support"))]
 use poot_graph_ir::ops::last_axis;
 use poot_graph_ir::ops::{
@@ -147,13 +147,10 @@ pub fn moe_dense(
     let act = swiglu(b, g_part, u_part)?; // [E, L, I]
     let out = b.matmul(act, w_out)?; // [E, L, H]
 
-    // weight each expert's output by its gate value and sum over the expert axis. Experts move to the
-    // LAST axis first ([E,L,H] -> [L,H,E]) because the GPU executor only reduces the last axis; the
-    // result equals an axis-0 reduce.
+    // weight each expert's output by its gate value and sum over the expert axis (axis 0).
     let gate_w = b.reshape(b.transpose(gate, vec![1, 0])?, vec![n_experts, l, 1])?; // [E, L, 1]
     let weighted = b.binary(ElementwiseBinOp::Mul, out, gate_w)?; // [E, L, H]
-    let weighted_t = b.transpose(weighted, vec![1, 2, 0])?; // [L, H, E]
-    let y = b.reduce(RedOp::Sum, weighted_t, 2, false)?; // [L, H]
+    let y = b.reduce(RedOp::Sum, weighted, 0, false)?; // [L, H]
     b.reshape(y, vec![1, l, h])
 }
 
@@ -200,11 +197,10 @@ pub fn moe_sparse(
     let act = swiglu(b, g_part, u_part)?; // [k, I]
     let out = b.indexed_matmul(act, w_out, idx_k)?; // [k, H]: row t = act[t] @ w_out[idx_k[t]]
 
-    // weight by the selected gate values and sum over the k experts (move k to the last axis for the reduce).
+    // weight by the selected gate values and sum over the k experts (axis 0).
     let gate_kw = b.reshape(gate_k, vec![k, 1])?; // [k, 1]
     let weighted = b.binary(ElementwiseBinOp::Mul, out, gate_kw)?; // [k, H]
-    let weighted_t = b.transpose(weighted, vec![1, 0])?; // [H, k]
-    let y = b.reduce(RedOp::Sum, weighted_t, 1, false)?; // [H]
+    let y = b.reduce(RedOp::Sum, weighted, 0, false)?; // [H]
     b.reshape(y, vec![1, 1, h])
 }
 
@@ -284,8 +280,7 @@ pub fn moe_grouped_prep(
 /// Routing + flatten (steps 1-5) are [`moe_grouped_prep`]. This adds:
 /// 6. The two existing indexed matmuls + swiglu, exactly as `moe_sparse`'s per-token FFN, but over all `M`
 ///    rows at once: `gu = indexed_matmul(x_flat,w_in,idx_flat)` -> swiglu -> `indexed_matmul(_,w_out,idx_flat)`.
-/// 7. Gate-weight, reshape to `[L,k,H]`, and reduce over `k` via TRANSPOSE-TO-LAST-AXIS (S3, since the GPU
-///    executor only reduces the last axis): `[L,k,H] -> transpose [L,H,k] -> reduce(Sum,axis=2) -> [L,H]`.
+/// 7. Gate-weight, reshape to `[L,k,H]`, and reduce over `k` on axis 1: `[L,k,H] -> reduce(Sum,axis=1) -> [L,H]`.
 pub fn moe_grouped(
     b: &Builder,
     x: Traced,
@@ -315,13 +310,11 @@ pub fn moe_grouped(
     let act = swiglu(b, g_part, u_part)?; // [M, I]
     let out = b.indexed_matmul(act, w_out, idx_flat)?; // [M, H]: row m = act[m] @ w_out[idx_flat[m]]
 
-    // 7. weight by the selected gate, reshape to [L,k,H], and reduce over k via transpose-to-last-axis (S3)
-    //    since the GPU executor only reduces the last axis.
+    // 7. weight by the selected gate, reshape to [L,k,H], and reduce over k on axis 1.
     let m_rows = l * k;
     let gate_w = b.reshape(gate_flat, vec![m_rows, 1])?; // [M, 1]
     let weighted = b.binary(ElementwiseBinOp::Mul, out, gate_w)?; // [M, H]
     let weighted3 = b.reshape(weighted, vec![l, k, h])?; // [L, k, H]
-    let weighted_t = b.transpose(weighted3, vec![0, 2, 1])?; // [L, H, k]
-    let y = b.reduce(RedOp::Sum, weighted_t, 2, false)?; // [L, H]
+    let y = b.reduce(RedOp::Sum, weighted3, 1, false)?; // [L, H]
     b.reshape(y, vec![1, l, h])
 }

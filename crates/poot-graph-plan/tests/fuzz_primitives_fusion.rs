@@ -5,8 +5,8 @@
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::Builder;
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, OpKind};
-use poot_graph_ir::types::TensorType;
+use poot_graph_ir::TensorType;
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, OpKind};
 use poot_graph_plan::{cse, fuse};
 use poot_tensor::HostTensor;
 use std::collections::HashMap;

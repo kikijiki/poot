@@ -25,7 +25,7 @@ use std::sync::Arc;
 use poot_executor::{
     Arg, Device, DeviceDispatch, DispatchError, Engine, ExecError, Executor, NoSync, StepInputs,
 };
-use poot_graph_ir::op::RedOp;
+use poot_graph_ir::RedOp;
 use poot_graph_ir::{Builder, ElementwiseBinOp, TensorType};
 use poot_graph_plan::{
     CompileOptions, Target, multi_device::topology::DeviceId, staged::DevicePlacement,

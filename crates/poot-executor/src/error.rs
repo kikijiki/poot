@@ -319,7 +319,7 @@ pub enum PlanInvalid {
     /// A computed constant of the program has no exact value: typing refuses such a constant before a graph
     /// holds it.
     #[error("computed constant: {0}")]
-    ComputedConstant(poot_graph_ir::error::ShapeError),
+    ComputedConstant(poot_graph_ir::ShapeError),
     /// A value needs a buffer of a storage with no element lane
     /// ([`poot_target::BufferStorage::device_elems`]): compile refuses such a value.
     #[error("a buffer of storage {storage} has no element lane")]

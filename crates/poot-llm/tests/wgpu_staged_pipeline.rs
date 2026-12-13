@@ -10,7 +10,7 @@ use poot_model_rows::pipeline::{
     Counting, assert_export_fixture_matches_single_stage, assert_pipeline_waits_once,
     assert_qwen2_pipeline_matches_single_stage,
 };
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
     static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());

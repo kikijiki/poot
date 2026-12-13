@@ -7,13 +7,49 @@
 //! responses missing required fields fail immediately instead of being silently accepted by a hand-written mock.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
 use regex_automata::meta::Regex;
 use serde_json::Value;
+
+/// Typed errors parsing, fetching, or diffing a RunPod v2 OpenAPI specification.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum OpenApiError {
+    #[error("parse OpenAPI JSON")]
+    ParseJson(#[from] serde_json::Error),
+    #[error("OpenAPI document missing `paths` object")]
+    MissingPathsObject,
+    #[error("read OpenAPI file {path}")]
+    ReadFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("build HTTP client")]
+    BuildClient(#[source] reqwest::Error),
+    #[error("GET {url}")]
+    Fetch {
+        url: String,
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("read OpenAPI response body from {url}")]
+    ReadBody {
+        url: String,
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("GET {url} failed with HTTP {status}: {body}")]
+    HttpStatus {
+        url: String,
+        status: u16,
+        body: String,
+    },
+    #[error("RunPod v2 OpenAPI drifted on {count} item(s) in the used surface")]
+    DriftDetected { count: usize },
+}
 
 /// Production URL of RunPod's public REST v2 OpenAPI document (no API key required).
 pub(crate) const OPENAPI_SNAPSHOT_URL: &str = "https://api.runpod.io/v2/openapi.json";
@@ -127,12 +163,12 @@ impl OpenApiSpec {
     }
 
     /// Parse an OpenAPI JSON document and index its path templates.
-    pub(crate) fn from_json(text: &str) -> Result<Self> {
-        let root: Value = serde_json::from_str(text).context("parse OpenAPI JSON")?;
+    pub(crate) fn from_json(text: &str) -> Result<Self, OpenApiError> {
+        let root: Value = serde_json::from_str(text)?;
         let paths = root
             .get("paths")
             .and_then(Value::as_object)
-            .ok_or_else(|| anyhow!("OpenAPI document missing `paths` object"))?;
+            .ok_or(OpenApiError::MissingPathsObject)?;
         let mut path_templates = Vec::with_capacity(paths.len());
         for template in paths.keys() {
             let segments = template
@@ -1222,24 +1258,36 @@ fn diff_values(prefix: &str, base: &Value, live: &Value, diffs: &mut Vec<String>
 ///
 /// Read-only: fetches `url` (or reads `--file` when given), compares the 8 operations and reachable schemas
 /// against the committed snapshot, prints the report, and exits non-zero when structural drift is found.
-pub(crate) fn cmd_openapi_drift(url: &str, file: Option<&Path>) -> Result<()> {
+pub(crate) fn cmd_openapi_drift(url: &str, file: Option<&Path>) -> Result<(), OpenApiError> {
     let baseline = OpenApiSpec::bundled();
     let live_text = match file {
-        Some(path) => std::fs::read_to_string(path)
-            .with_context(|| format!("read OpenAPI file {}", path.display()))?,
+        Some(path) => std::fs::read_to_string(path).map_err(|source| OpenApiError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?,
         None => {
             let client = reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(30))
                 .build()
-                .context("build HTTP client")?;
+                .map_err(OpenApiError::BuildClient)?;
             let resp = client
                 .get(url)
                 .send()
-                .with_context(|| format!("GET {url}"))?;
+                .map_err(|source| OpenApiError::Fetch {
+                    url: url.to_string(),
+                    source,
+                })?;
             let status = resp.status();
-            let text = resp.text().context("read OpenAPI response body")?;
+            let text = resp.text().map_err(|source| OpenApiError::ReadBody {
+                url: url.to_string(),
+                source,
+            })?;
             if !status.is_success() {
-                bail!("GET {url} failed with HTTP {status}: {text}");
+                return Err(OpenApiError::HttpStatus {
+                    url: url.to_string(),
+                    status: status.as_u16(),
+                    body: text,
+                });
             }
             text
         }
@@ -1262,10 +1310,7 @@ pub(crate) fn cmd_openapi_drift(url: &str, file: Option<&Path>) -> Result<()> {
         for diff in &diffs {
             println!("  - {diff}");
         }
-        bail!(
-            "RunPod v2 OpenAPI drifted on {} item(s) in the used surface",
-            diffs.len()
-        );
+        Err(OpenApiError::DriftDetected { count: diffs.len() })
     }
 }
 

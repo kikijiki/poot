@@ -6,7 +6,7 @@
 
 use poot_executor::Device;
 use poot_graph_plan::test_support::gpu_backend;
-use poot_rocm_device::device::RocmDevice;
+use poot_rocm_device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
 
 #[test]

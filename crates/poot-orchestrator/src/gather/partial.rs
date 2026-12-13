@@ -7,9 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-
-use super::{PodSet, canonical_dir, recorded_gpu};
+use super::{GatherError, GatherResult, PodSet, canonical_dir, recorded_gpu};
 
 /// The suffix of the directory a set's in-progress rows are mirrored into.
 pub(crate) const PARTIAL_SUFFIX: &str = ".partial";
@@ -90,17 +88,20 @@ fn parse_frames(stdout: &str) -> Vec<PodPartial> {
 }
 
 /// `<results>/<committed name>.partial` of the set the pod calls `pod_dir`, for a set whose env recorded `gpu`.
-fn partial_dir(results: &Path, pod_dir: &str, gpu: Option<&str>) -> Result<PathBuf> {
+fn partial_dir(results: &Path, pod_dir: &str, gpu: Option<&str>) -> GatherResult<PathBuf> {
     Ok(results.join(format!("{}{PARTIAL_SUFFIX}", canonical_dir(pod_dir, gpu)?)))
 }
 
 /// Remove the mirror of the set the pod calls `pod_dir`, whichever GPU name it was mirrored under (a mirror made
 /// before the pod wrote `env.json` is named `nogpu`).
-pub(crate) fn clear_partial(results: &Path, pod_dir: &str, gpu: Option<&str>) -> Result<()> {
+pub(crate) fn clear_partial(results: &Path, pod_dir: &str, gpu: Option<&str>) -> GatherResult<()> {
     for gpu in [gpu, None] {
         let dir = partial_dir(results, pod_dir, gpu)?;
         if dir.exists() {
-            std::fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+            std::fs::remove_dir_all(&dir).map_err(|source| GatherError::RemovePath {
+                path: dir.clone(),
+                source,
+            })?;
         }
     }
     Ok(())
@@ -109,11 +110,14 @@ pub(crate) fn clear_partial(results: &Path, pod_dir: &str, gpu: Option<&str>) ->
 /// Mirror the rows so far of every one of `dirs` that is not complete locally into its `.partial` directory,
 /// replacing the earlier copy, and drop the mirror of a set that is complete here. `read_frames` asks the pod for
 /// the frames of the sets still open ([`mirror_command`]'s output). Returns the sets mirrored.
-pub(crate) fn mirror_partials(
-    read_frames: impl FnOnce(&[String]) -> Result<String>,
+pub(crate) fn mirror_partials<E>(
+    read_frames: impl FnOnce(&[String]) -> std::result::Result<String, E>,
     results: &Path,
     dirs: &[String],
-) -> Result<Vec<String>> {
+) -> GatherResult<Vec<String>>
+where
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let mut open = Vec::new();
     for dir in dirs {
         let gathered = super::local_set(results, dir)
@@ -134,7 +138,8 @@ pub(crate) fn mirror_partials(
     if open.is_empty() {
         return Ok(Vec::new());
     }
-    let frames = read_frames(&open).context("read the rows so far on the pod")?;
+    let frames =
+        read_frames(&open).map_err(|error| GatherError::ReadPartialFrames(error.into()))?;
     let mut mirrored = Vec::new();
     for set in parse_frames(&frames) {
         if !open.contains(&set.dir) || set.rows.is_empty() {
@@ -162,7 +167,7 @@ pub(crate) fn mirror_partials(
 pub(crate) fn remove_orphan_partials(
     results: &Path,
     active_pod_dirs: &[String],
-) -> Result<Vec<String>> {
+) -> GatherResult<Vec<String>> {
     let live: Vec<String> = active_pod_dirs
         .iter()
         .filter_map(|dir| local_partial(results, dir))
@@ -177,8 +182,9 @@ pub(crate) fn remove_orphan_partials(
             continue;
         };
         if name.ends_with(PARTIAL_SUFFIX) && !live.contains(&name) && entry.path().is_dir() {
-            std::fs::remove_dir_all(entry.path())
-                .with_context(|| format!("remove {}", entry.path().display()))?;
+            let path = entry.path();
+            std::fs::remove_dir_all(&path)
+                .map_err(|source| GatherError::RemovePath { path, source })?;
             removed.push(name);
         }
     }
@@ -186,9 +192,9 @@ pub(crate) fn remove_orphan_partials(
 }
 
 /// Write `set`'s files into `dir` so a reader sees the old copy or the new one, never a torn file.
-fn write_replacing(dir: &Path, set: &PodPartial) -> Result<()> {
+fn write_replacing(dir: &Path, set: &PodPartial) -> GatherResult<()> {
     std::fs::create_dir_all(dir)?;
-    let write = |name: &str, body: &str| -> Result<()> {
+    let write = |name: &str, body: &str| -> GatherResult<()> {
         let tmp = dir.join(format!(".{name}.tmp"));
         std::fs::write(&tmp, body)?;
         std::fs::rename(&tmp, dir.join(name))?;
@@ -224,7 +230,7 @@ pub(crate) fn progress_file(results: &Path, run_id: &str) -> PathBuf {
 }
 
 /// Record the harness's latest progress line (`isl N done (k/4) ... ETA`) for the dashboard.
-pub(crate) fn write_progress(results: &Path, run_id: &str, line: &str) -> Result<()> {
+pub(crate) fn write_progress(results: &Path, run_id: &str, line: &str) -> GatherResult<()> {
     let file = progress_file(results, run_id);
     std::fs::create_dir_all(file.parent().expect("a progress file has a directory"))?;
     std::fs::write(&file, line)?;

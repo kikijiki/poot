@@ -10,12 +10,12 @@
 //! `OpKind` variant fails to compile until it is assigned a family and that family handles it. A
 //! refusal is a typed [`Refusal`], built by `Site::refuse`.
 
-use crate::Views;
 use crate::compile::SlotSchema;
 use crate::kernel_mapping::{finalize, finalize_aie};
 use crate::npu::{NpuLowering, NpuTarget};
 use crate::planner::kg::Layout;
 use crate::predicates::GraphTables;
+use crate::predicates::Views;
 use crate::refusal::{Pins, Site, refusal_at};
 use crate::state_commit::{StateCommitPlan, state_commit_from_aliases};
 use crate::storage_analysis::{check_kv_head_strides, value_storage_of_plans};
@@ -24,24 +24,24 @@ use poot_kernelgen::BodyLimits;
 use poot_target::{AieCaps, AieTargetId, Backend, DeviceCaps};
 
 use crate::passes::dtype_widen::ConstLanes;
-use crate::predicates::{LayoutDemand, check_operand_layouts};
+use crate::predicates::{LayoutDemand, check_operand_layouts, compute_views};
 use crate::{
     Binding, Capability, CompileError, ImportedKernel, Plan, PlanError, ScratchId, Sink, Source,
-    Target, compute_views, numel, value_ids,
+    Target, numel, value_ids,
 };
 use poot_graph_ir::Atom;
+use poot_graph_ir::ContractionHead;
+use poot_graph_ir::ElementwiseBinOp;
+use poot_graph_ir::ElementwiseUnOp;
 use poot_graph_ir::Eqn;
+use poot_graph_ir::FusedOperand;
+use poot_graph_ir::FusedRegion;
 use poot_graph_ir::Graph;
+use poot_graph_ir::OpKind;
+use poot_graph_ir::RedOp;
+use poot_graph_ir::RowStep;
 use poot_graph_ir::Scalar;
 use poot_graph_ir::ValueId;
-use poot_graph_ir::op::ContractionHead;
-use poot_graph_ir::op::ElementwiseBinOp;
-use poot_graph_ir::op::ElementwiseUnOp;
-use poot_graph_ir::op::FusedOperand;
-use poot_graph_ir::op::FusedRegion;
-use poot_graph_ir::op::OpKind;
-use poot_graph_ir::op::RedOp;
-use poot_graph_ir::op::RowStep;
 use poot_graph_ir::{ContractionRows, ExpertRows};
 use poot_kernel_ir::BinOp;
 use poot_kernel_ir::Ty;
@@ -240,9 +240,10 @@ mod sampling;
 mod scan;
 mod stable_rank;
 
-pub use choice::Planned;
+#[cfg(any(test, feature = "test-support"))]
+pub use choice::NoDispatch;
 pub(crate) use choice::PlannedDispatch;
-pub use choice::{AieContraction, AieRun, AieSchedule, KernelChoice, NoDispatch};
+pub use choice::{AieSchedule, KernelChoice, Planned};
 pub(crate) use matmul::epilogue_head_lowers;
 pub(crate) use moe::grouping_candidate;
 pub(crate) use packed_dequant::packed_grouping_candidate;

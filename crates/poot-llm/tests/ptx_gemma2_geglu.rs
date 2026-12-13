@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::Device;
-use poot_graph_ir::op::{ElementwiseUnOp, FusedOp, FusedOperand, OpKind};
+use poot_graph_ir::{ElementwiseUnOp, FusedOp, FusedOperand, OpKind};
 use poot_graph_ir::{Slot, Storage, ValueId};
 use poot_graph_plan::test_support::gpu_caps;
 use poot_graph_plan::{CompileOptions, Target, compile};
@@ -51,7 +51,7 @@ fn fill(n: usize, seed: u64) -> Vec<f32> {
 /// Does this fused region carry the tanh-approximate GELU (`ops::gelu`) of a GeGLU MLP: its `exp` step and
 /// its `0.044715` cubic coefficient. Both are required, so splitting the chain at `exp` (a region that
 /// keeps only the polynomial half) is not counted.
-fn carries_gelu(region: &poot_graph_ir::op::FusedRegion) -> bool {
+fn carries_gelu(region: &poot_graph_ir::FusedRegion) -> bool {
     let has_exp = region
         .steps
         .iter()

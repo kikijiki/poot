@@ -207,8 +207,8 @@ fn with_one_more_launch_per_layer(graph: &Graph) -> Graph {
         let last = graph.eqns()[run.end - 1].clone();
         let source = last.out;
         let meta = edit.values()[source].clone();
-        let negated = edit.values_mut().push(meta);
-        edit.eqns_mut().insert(
+        let negated = edit.push_value(meta);
+        edit.insert_eqn(
             run.end,
             Eqn {
                 op: OpKind::Unary(ElementwiseUnOp::Neg),

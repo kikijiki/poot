@@ -60,7 +60,7 @@ pub(super) fn materialized(
 pub(super) struct OutLocArgs<'a> {
     pub(super) out: ValueId,
     pub(super) storage: BufferStorage,
-    pub(super) commit_plan: &'a poot_graph_plan::state_commit::StateCommitPlan,
+    pub(super) commit_plan: &'a poot_graph_plan::StateCommitPlan,
     pub(super) buffer_plan: &'a poot_graph_plan::BufferPlan,
 }
 

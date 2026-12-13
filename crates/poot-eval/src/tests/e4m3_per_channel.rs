@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use poot_graph_ir::{Atom, Builder, OpKind, Slot, TensorType, packed_source_constants};
-use poot_quant::format::{ScaleEncoding, WeightFormat};
 use poot_quant::{PackedComponentRef, PackedPayload, PackedWeight, PlanarRole, SourceRole};
+use poot_quant::{ScaleEncoding, WeightFormat};
 
 use crate::{EvalOptions, Value, eval};
 use poot_tensor::HostTensor;

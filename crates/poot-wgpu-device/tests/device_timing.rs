@@ -11,7 +11,7 @@ use poot_executor_parity::scan::device_time_of_step;
 use poot_graph_ir::test_support::scan::ScanFixture;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 fn scan() -> ScanFixture {
     ScanFixture {

@@ -139,7 +139,7 @@ def _device_gtt_bytes(handle):
     return handle.gtt_used_bytes() if isinstance(handle, AmdgpuDevice) else None
 
 
-def _device_used_bytes(handle):
+def _device_used_bytes(handle, gpu_index=0):
     """Total bytes in use on the GPU right now, or None if no GPU/tooling."""
     if isinstance(handle, AmdgpuDevice):
         return handle.used_bytes()
@@ -152,7 +152,7 @@ def _device_used_bytes(handle):
     # nvidia-smi fallback.
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits", "-i", "0"],
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits", "-i", str(gpu_index)],
             stderr=subprocess.DEVNULL,
             timeout=5,
         )
@@ -217,7 +217,7 @@ def _tree_memory(root_pid, proc_root=Path("/proc")):
     return total
 
 
-def _device_util_pct(handle):
+def _device_util_pct(handle, gpu_index=0):
     """GPU compute utilization 0-100 right now (% of the last sample period the SMs were busy), or None."""
     if isinstance(handle, AmdgpuDevice):
         return handle.util_pct()
@@ -229,7 +229,7 @@ def _device_util_pct(handle):
             return None
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits", "-i", "0"],
+            ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits", "-i", str(gpu_index)],
             stderr=subprocess.DEVNULL,
             timeout=5,
         )
@@ -238,7 +238,7 @@ def _device_util_pct(handle):
         return None
 
 
-def _device_power_w(handle):
+def _device_power_w(handle, gpu_index=0):
     """Instantaneous GPU board power draw in watts, or None if no GPU/tooling.
 
     nvmlDeviceGetPowerUsage returns milliwatts; nvidia-smi's power.draw is already watts (e.g. "123.45").
@@ -253,7 +253,7 @@ def _device_power_w(handle):
             return None
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits", "-i", "0"],
+            ["nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits", "-i", str(gpu_index)],
             stderr=subprocess.DEVNULL,
             timeout=5,
         )
@@ -351,7 +351,7 @@ def _sampler_worker(device, gpu_index, interval_s, stop, result_conn):
     signal.signal(signal.SIGTERM, interrupt_blocking_tool)
     try:
         handle = _gpu_handle(device, gpu_index)
-        baseline_vram = _device_used_bytes(handle)
+        baseline_vram = _device_used_bytes(handle, gpu_index)
         result_conn.send(("ready", baseline_vram))
         command = result_conn.recv()
         if command[0] == "abort":
@@ -371,7 +371,7 @@ def _sampler_worker(device, gpu_index, interval_s, stop, result_conn):
         last_series_t = 0.0
         cpu_meter = _make_tree_cpu_sampler(pid)
         while not stop.is_set() and observer_process.is_alive():
-            v = _device_used_bytes(handle)
+            v = _device_used_bytes(handle, gpu_index)
             if v is not None and v > peak["vram"]:
                 peak["vram"] = v
             gtt = _device_gtt_bytes(handle)
@@ -389,7 +389,7 @@ def _sampler_worker(device, gpu_index, interval_s, stop, result_conn):
             if stop.is_set():
                 break
 
-            g = _device_util_pct(handle)
+            g = _device_util_pct(handle, gpu_index)
             if g is not None:
                 gpu_acc["sum"] += g
                 gpu_acc["n"] += 1
@@ -407,7 +407,7 @@ def _sampler_worker(device, gpu_index, interval_s, stop, result_conn):
             if stop.is_set():
                 break
 
-            w = _device_power_w(handle)
+            w = _device_power_w(handle, gpu_index)
             now_p = time.time()
             if w is not None:
                 if w > peak["power_w"]:

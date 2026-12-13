@@ -75,8 +75,14 @@ fn nz(n: usize) -> NonZeroUsize {
 
 /// The hybrid families under test: Qwen3-Next (gated delta rule) and Nemotron-H (Mamba2).
 const FAMILIES: [(&str, FamilyKey); 2] = [
-    ("gdn (qwen3next)", poot_models::qwen3next::FAMILY),
-    ("mamba2 (nemotron_h)", poot_models::nemotron_h::FAMILY),
+    (
+        "gdn (qwen3next)",
+        poot_models::model::FamilyKey::new("qwen3next"),
+    ),
+    (
+        "mamba2 (nemotron_h)",
+        poot_models::model::FamilyKey::new("nemotron_h"),
+    ),
 ];
 
 fn entry(family: FamilyKey) -> FamilyEntry {
@@ -1632,7 +1638,7 @@ fn assert_sampled_lookup_matches_the_host_replay(
     );
     let mut sampler = Sampler::new(1.0, 0, 1.0, SEED);
     let heads = [EntrySuffix::Sample(
-        poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Gumbel),
+        poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::SampleRule::Gumbel),
     )];
     let served = serve(
         &mut driver,
@@ -1923,7 +1929,7 @@ fn carry_after(
     extra: &[u32],
 ) -> Vec<f32> {
     let reference = probing_driver(
-        poot_models::glm53_flash::FAMILY,
+        poot_models::model::FamilyKey::new("glm53_flash"),
         handle,
         choice,
         backend,
@@ -1977,7 +1983,7 @@ fn prepare_admitted(probing: Probing) -> Probing<Serving> {
 /// too (filter `!= Positional`); the restore puts the pre-window carry back and the rows past the
 /// accepted ones differ from the window's.
 fn assert_a_restore_leaves_the_hidden_carry_alone(choice: BackendChoice, backend: DeviceBackend) {
-    let family = poot_models::glm53_flash::FAMILY;
+    let family = poot_models::model::FamilyKey::new("glm53_flash");
     let (handle, _dir) = fixture_handle(family);
     let Some(speculating) = probing_driver(
         family,

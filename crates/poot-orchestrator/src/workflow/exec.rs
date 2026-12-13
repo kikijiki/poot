@@ -4,9 +4,20 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
-
 use super::log;
+
+/// Typed errors creating a per-run scratch directory.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ScratchError {
+    #[error("system clock before UNIX epoch")]
+    Clock(#[from] std::time::SystemTimeError),
+    #[error("create {path}")]
+    CreateDir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
 
 /// The remote command that points an uploaded binary at the pod's glibc loader and makes it executable.
 /// Each step runs only if the one before succeeded, and none hides its errors: a binary that was not
@@ -29,11 +40,14 @@ impl Scratch {
         clippy::disallowed_methods,
         reason = "scratch directory uniqueness needs a wall clock outside the pool scheduler's Clock"
     )]
-    pub(super) fn new(tag: &str) -> Result<Scratch> {
+    pub(super) fn new(tag: &str) -> Result<Scratch, ScratchError> {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let dir =
             std::env::temp_dir().join(format!("poot-orch-{tag}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
+        std::fs::create_dir(&dir).map_err(|source| ScratchError::CreateDir {
+            path: dir.clone(),
+            source,
+        })?;
         Ok(Scratch(dir))
     }
 

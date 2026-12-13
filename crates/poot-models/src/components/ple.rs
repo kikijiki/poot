@@ -1381,11 +1381,7 @@ mod tests {
     /// validation, so a test that reads a witness reads it as the result.
     fn unvalidated(g: Graph, output: Option<poot_graph_ir::ValueId>) -> Graph {
         let mut draft = poot_graph_ir::GraphEdit::new();
-        *draft.values_mut() = g.values().clone();
-        *draft.inputs_mut() = g.inputs().to_vec();
-        *draft.consts_mut() = g.consts().to_vec();
-        *draft.slots_mut() = g.slots().to_vec();
-        *draft.eqns_mut() = g.eqns().to_vec();
+        draft.copy_tables_from(&g);
         draft.set_result(output.unwrap_or(g.result()));
         for (input, next) in g.state() {
             draft.push_state(input, next);

@@ -9,7 +9,7 @@ use poot_executor::{Device, Engine, Executor};
 use poot_models::test_support::weight_map::Projections;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 fn engine() -> Option<(Box<dyn Executor>, poot_graph_plan::Target)> {
     let device = open_or_skip(DeviceBackend::Wgpu, WgpuDevice::new())?;

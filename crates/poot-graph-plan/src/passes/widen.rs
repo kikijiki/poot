@@ -1,12 +1,12 @@
-use poot_graph_ir::op::{FusedOp, FusedOperand, FusedStep, LocalId};
+use poot_graph_ir::{FusedOp, FusedOperand, FusedStep, LocalId};
 
 use super::fuse::{is_i32_pointwise, lone_pointwise_region};
 use super::{
     Atom, DType, EditError, Eqn, FusedRegion, Graph, HashMap, HashSet, OpKind, RowRegion, RowStep,
     Storage, ValueId, with_eqns,
 };
+use poot_graph_ir::GraphEdit;
 use poot_graph_ir::ValueTable;
-use poot_graph_ir::graph::GraphEdit;
 
 /// Fold the widening `Cast` of a narrow weight into the fused region that reads it.
 ///
@@ -299,7 +299,7 @@ fn fold_into_producer(
         eqns.remove(index);
     }
     let mut folded = g.edit();
-    *folded.eqns_mut() = eqns;
+    folded.set_eqns(eqns);
     Some(folded)
 }
 
@@ -451,7 +451,7 @@ fn fold_into_consumers(
     }
     let mut folded = g.edit();
     for &view in &views {
-        folded.values_mut()[g.eqns()[view].out].aval.dtype = DType::I32;
+        folded.set_value_dtype(g.eqns()[view].out, DType::I32);
     }
     // The cast result is the I32 source from here on.
     let uncast = |operand: &Atom| match operand {
@@ -488,13 +488,14 @@ fn fold_into_consumers(
             },
         );
     }
-    *folded.eqns_mut() = g
-        .eqns()
-        .iter()
-        .enumerate()
-        .filter(|(e, _)| *e != cast)
-        .map(|(e, eqn)| rewritten.remove(&e).unwrap_or_else(|| eqn.clone()))
-        .collect();
+    folded.set_eqns(
+        g.eqns()
+            .iter()
+            .enumerate()
+            .filter(|(e, _)| *e != cast)
+            .map(|(e, eqn)| rewritten.remove(&e).unwrap_or_else(|| eqn.clone()))
+            .collect(),
+    );
     Some(folded)
 }
 

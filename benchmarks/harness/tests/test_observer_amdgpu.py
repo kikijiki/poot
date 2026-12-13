@@ -115,6 +115,76 @@ class SamplerSelectionTests(unittest.TestCase):
             self.assertEqual(observer._mem_available_bytes(root), 32768 * 1024)
             self.assertIsNone(observer._mem_available_bytes(root / "missing"))
 
+    def test_nvidia_smi_fallback_passes_gpu_index(self):
+        calls = []
+
+        def fake_check_output(cmd, **kwargs):
+            calls.append(cmd)
+            if "memory.used" in cmd[1]:
+                return b"512\n"
+            if "utilization.gpu" in cmd[1]:
+                return b"42\n"
+            return b"123.5\n"
+
+        with unittest.mock.patch.object(observer.subprocess, "check_output", side_effect=fake_check_output):
+            self.assertEqual(observer._device_used_bytes(None, gpu_index=2), 512 * 1024 * 1024)
+            self.assertEqual(observer._device_util_pct(None, gpu_index=2), 42)
+            self.assertEqual(observer._device_power_w(None, gpu_index=2), 123.5)
+
+        self.assertEqual(len(calls), 3)
+        for cmd in calls:
+            self.assertEqual(cmd[-2:], ["-i", "2"], cmd)
+
+    def test_sampler_worker_forwards_gpu_index_to_nvidia_smi_fallback(self):
+        import os
+        import threading
+
+        calls = []
+
+        def fake_check_output(cmd, **kwargs):
+            calls.append(cmd)
+            if "memory.used" in cmd[1]:
+                return b"512\n"
+            if "utilization.gpu" in cmd[1]:
+                return b"42\n"
+            return b"123.5\n"
+
+        stop = threading.Event()
+
+        class FakeConn:
+            def __init__(self):
+                self.sent = []
+
+            def send(self, msg):
+                self.sent.append(msg)
+
+            def recv(self):
+                return ("start", os.getpid())
+
+            def close(self):
+                pass
+
+        class FakeParent:
+            def is_alive(self):
+                return True
+
+        def fake_wait(_timeout):
+            stop.set()
+            return True
+
+        stop.wait = fake_wait
+        conn = FakeConn()
+        with unittest.mock.patch.object(observer.os, "setsid"), \
+                unittest.mock.patch.object(observer.signal, "signal"), \
+                unittest.mock.patch.object(observer.multiprocessing, "parent_process", return_value=FakeParent()), \
+                unittest.mock.patch.object(observer, "_nvml_handle", return_value=None), \
+                unittest.mock.patch.object(observer.subprocess, "check_output", side_effect=fake_check_output):
+            observer._sampler_worker("NVIDIA H200", 2, 0.01, stop, conn)
+
+        self.assertGreaterEqual(len(calls), 4)
+        for cmd in calls:
+            self.assertEqual(cmd[-2:], ["-i", "2"], cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

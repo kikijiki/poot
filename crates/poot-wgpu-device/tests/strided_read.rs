@@ -41,7 +41,7 @@ use poot_executor_parity::strided_read::{
 };
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
-use poot_wgpu_device::device::WgpuDevice;
+use poot_wgpu_device::WgpuDevice;
 
 /// Row count of the probe: 98304 rows x 256 B = 24 MiB read per step. The widest stride (12288 B) makes the
 /// activation slot 1.2 GB, which stays under the device's declared single-buffer limit (the executor refuses

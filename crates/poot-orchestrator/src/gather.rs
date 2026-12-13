@@ -7,8 +7,6 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
-
 pub(crate) mod partial;
 pub(crate) use partial::{
     clear_partial, local_partial, read_progress, remove_orphan_partials, write_progress,
@@ -17,6 +15,42 @@ pub(crate) use partial::{
 use crate::classify::{HostFault, LocalFault, SetupFault, host_fault_in, setup_fault_in};
 use crate::clock::iso_from_secs;
 use crate::logging::log;
+
+/// Typed errors for result-set gathering, promotion, mirroring, and identity checking.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum GatherError {
+    #[error(transparent)]
+    Local(#[from] LocalFault),
+    #[error(transparent)]
+    Host(#[from] HostFault),
+    #[error(transparent)]
+    Setup(#[from] SetupFault),
+    #[error("set {set_dir} copied incompletely; not promoted")]
+    IncompleteCopy { set_dir: String },
+    #[error("move set {set_name} to {destination}")]
+    MoveSet {
+        set_name: String,
+        destination: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("remove {path}")]
+    RemovePath {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("spawn python3 for the identity check")]
+    SpawnIdentityCheck(#[source] std::io::Error),
+    #[error("identity check failed to run (exit {code:?}): {stderr}")]
+    IdentityCheckFailed { code: Option<i32>, stderr: String },
+    #[error("read the rows so far on the pod")]
+    ReadPartialFrames(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+pub(crate) type GatherResult<T> = std::result::Result<T, GatherError>;
 
 /// The files that make a result set complete (the harness writes `report.md` after the last row).
 const SET_FILES: [&str; 3] = ["env.json", "results.jsonl", "report.md"];
@@ -29,7 +63,7 @@ pub(crate) const MAX_EXTENDED_REPEATS: u32 = 15;
 pub(crate) const POD_RESULTS: &str = "/opt/benchmarks/results";
 
 /// Why a copied set is not committed: the harness's rules for a committed row, one message per violation.
-pub(crate) type IdentityCheck<'a> = &'a dyn Fn(&Path) -> Result<Vec<String>>;
+pub(crate) type IdentityCheck<'a> = &'a dyn Fn(&Path) -> GatherResult<Vec<String>>;
 
 /// Does `dir` hold all the files of a complete set?
 fn files_complete(dir: &Path) -> bool {
@@ -65,7 +99,7 @@ impl PodSet {
     /// `run-<epoch>-<pid>-<model>-r<N>`, or `run-<epoch>-<pid>-<model>` for a run of one repeat, which the harness
     /// names without a repeat suffix (that set is repeat 1). An unparseable name is a [`LocalFault`]: the set is on
     /// the pod, this side cannot place it.
-    fn parse(dir: &str) -> Result<Self> {
+    fn parse(dir: &str) -> GatherResult<Self> {
         let parsed = (|| {
             let (epoch, rest) = dir.strip_prefix("run-")?.split_once('-')?;
             // The set id is `run-<epoch>-<pid>`; a bare `run-<epoch>` has no pid to skip.
@@ -134,7 +168,7 @@ fn gpu_slug(gpu_name: Option<&str>) -> String {
 }
 
 /// The directory a set that the pod calls `pod_dir` is committed under, given the GPU its env recorded.
-pub(crate) fn canonical_dir(pod_dir: &str, gpu_name: Option<&str>) -> Result<String> {
+pub(crate) fn canonical_dir(pod_dir: &str, gpu_name: Option<&str>) -> GatherResult<String> {
     Ok(PodSet::parse(pod_dir)?.canonical(gpu_name))
 }
 
@@ -236,10 +270,12 @@ pub(crate) fn promote_fetched_set(
     rejected: &Path,
     dir: &str,
     check: IdentityCheck<'_>,
-) -> Result<Promotion> {
+) -> GatherResult<Promotion> {
     let fresh = staging.join(dir);
     if !files_complete(&fresh) {
-        bail!("set {dir} copied incompletely; not promoted");
+        return Err(GatherError::IncompleteCopy {
+            set_dir: dir.to_string(),
+        });
     }
     if let Some(fault) = host_fault_of(&fresh) {
         let kept = quarantine(&fresh, rejected, dir)?;
@@ -300,7 +336,7 @@ pub(crate) fn promote_fetched_set(
 }
 
 /// Move the copied set `fresh` into `rejected/<dir>`, replacing an earlier copy; returns where it is kept.
-fn quarantine(fresh: &Path, rejected: &Path, dir: &str) -> Result<PathBuf> {
+fn quarantine(fresh: &Path, rejected: &Path, dir: &str) -> GatherResult<PathBuf> {
     std::fs::create_dir_all(rejected)?;
     let kept = rejected.join(dir);
     if kept.exists() {
@@ -327,7 +363,7 @@ pub(crate) fn orphan_sets(
     stem: &str,
     dirs: &[String],
     why: &str,
-) -> Result<Vec<String>> {
+) -> GatherResult<Vec<String>> {
     let home = orphan_dir(results).join(stem);
     let mut moved = Vec::new();
     for dir in dirs {
@@ -337,8 +373,13 @@ pub(crate) fn orphan_sets(
         ] {
             let Some(name) = name else { continue };
             std::fs::create_dir_all(&home)?;
-            std::fs::rename(root.join(&name), home.join(&name))
-                .with_context(|| format!("move set {name} to {}", home.display()))?;
+            std::fs::rename(root.join(&name), home.join(&name)).map_err(|source| {
+                GatherError::MoveSet {
+                    set_name: name.clone(),
+                    destination: home.clone(),
+                    source,
+                }
+            })?;
             moved.push(name);
         }
         if let Some(partial) = local_partial(results, dir) {
@@ -373,7 +414,7 @@ pub(crate) fn side_dirs(results: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// The harness's rule for a committed row (`result_contract.committed_row_errors`) over every row of a set.
-pub(crate) fn harness_identity_errors(harness_dir: &Path, set: &Path) -> Result<Vec<String>> {
+pub(crate) fn harness_identity_errors(harness_dir: &Path, set: &Path) -> GatherResult<Vec<String>> {
     const SCRIPT: &str = r#"
 import json, sys
 sys.path.insert(0, sys.argv[1])
@@ -389,12 +430,12 @@ for line in open(sys.argv[2] + "/results.jsonl"):
         .arg(harness_dir)
         .arg(set)
         .output()
-        .context("spawn python3 for the identity check")?;
+        .map_err(GatherError::SpawnIdentityCheck)?;
     if !out.status.success() {
-        bail!(
-            "identity check failed to run: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        return Err(GatherError::IdentityCheckFailed {
+            code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
     }
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -480,7 +521,7 @@ mod tests {
             self.write(dir, &SET_FILES);
         }
         /// What the pod's [`mirror_command`] would print for `dirs`: each set's rows and env, framed.
-        fn frames(&self, dirs: &[String]) -> Result<String> {
+        fn frames(&self, dirs: &[String]) -> GatherResult<String> {
             let sets: Vec<(String, Vec<String>, Option<String>)> = dirs
                 .iter()
                 .filter_map(|dir| {
@@ -507,7 +548,7 @@ mod tests {
     }
 
     /// The identity check of the fake harness: every row passes.
-    fn accept(_: &Path) -> Result<Vec<String>> {
+    fn accept(_: &Path) -> GatherResult<Vec<String>> {
         Ok(Vec::new())
     }
 
@@ -522,8 +563,8 @@ mod tests {
         pod: &FakePod,
         root: &Path,
         wanted: &[&str],
-        check: &dyn Fn(&Path) -> Result<Vec<String>>,
-    ) -> Result<Gathered> {
+        check: &dyn Fn(&Path) -> GatherResult<Vec<String>>,
+    ) -> GatherResult<Gathered> {
         let results = root.join("results");
         let (staging, rejected) = side_dirs(&results);
         let mut got = Gathered::default();
@@ -558,7 +599,7 @@ mod tests {
     }
 
     /// The read half of [`mirror_partials`] over a [`FakePod`]: what the pod would answer.
-    fn frames_for<'a>(pod: &'a FakePod) -> impl FnOnce(&[String]) -> Result<String> + 'a {
+    fn frames_for<'a>(pod: &'a FakePod) -> impl FnOnce(&[String]) -> GatherResult<String> + 'a {
         move |dirs| pod.frames(dirs)
     }
 

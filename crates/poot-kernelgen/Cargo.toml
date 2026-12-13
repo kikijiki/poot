@@ -28,6 +28,8 @@ poot-graph-ir.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# Turns the feature on for this crate's own integration tests (ADR-0113).
+poot-kernelgen = { path = ".", features = ["test-support"] }
 # The recorded narrowing bound the fragment rows hold a body to.
 poot-target = { workspace = true, features = ["test-support"] }
 poot-graph-ir = { workspace = true, features = ["test-support"] }

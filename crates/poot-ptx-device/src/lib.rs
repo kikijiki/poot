@@ -1,18 +1,17 @@
-//! NVIDIA/PTX execution (Card 549): [`device::PtxDevice`] implements the
+//! NVIDIA/PTX execution (Card 549): [`PtxDevice`] implements the
 //! shared [`poot_executor::Device`] contract over CUDA graph record/replay
 //! ([`poot_ptx_runtime::PtxContext::begin_capture`]/`end_capture`), exactly as `poot_wgpu_device`'s
 //! `WgpuDevice` does for wgpu. The one generic [`poot_executor::Engine`] owns planning, binding, state
 //! sharing and the two-phase state commit; this crate contributes only the backend mechanism (kernel
 //! loading/dispatch, a native recorded buffer copy, device-timed replay) plus what a device adds to join a
-//! multi-device program ([`multi_device`]: `Collectives` over capture-scoped sync events, peer copies
+//! multi-device program (`Collectives` over capture-scoped sync events, peer copies
 //! and a recorded add, driven by [`poot_executor::Coordinator`]).
 
-pub mod device;
-pub mod multi_device;
-pub mod register_oracle;
+mod device;
+mod multi_device;
+mod register_oracle;
 
-pub use device::{PtxDevice, PtxKernel, PtxRecording};
-pub use register_oracle::PtxKernelRegisters;
+pub use device::PtxDevice;
 
 /// An error enum never carries another poot error enum by value (spec 384). Every cause below is boxed, so
 /// this type's size does not depend on the cause-chain depth. `thiserror` cannot box a `#[from]` field, so each boxed cause has a hand-written `From`

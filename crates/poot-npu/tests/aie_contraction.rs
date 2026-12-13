@@ -24,7 +24,7 @@ use poot_eval::test_support::StepFixture;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::Device;
 use poot_executor_parity::Fixture;
-use poot_graph_ir::op::OpKind;
+use poot_graph_ir::OpKind;
 use poot_graph_ir::{Builder, FragmentDtype, MatmulPrecision, OperandPrecision, Slot, TensorType};
 use poot_graph_plan::{
     AieSchedule, Capability, CompileLimits, CompileOptions, KernelChoice, Program, Target, compile,

@@ -13,7 +13,7 @@
 //! the (finite) garbage of an unwritten window never reaches the output.
 
 use poot_graph_ir::ops::MASK_HIDDEN;
-use poot_graph_ir::{Builder, ElementwiseBinOp, RedOp, Scalar, Traced, ops};
+use poot_graph_ir::{Builder, ElementwiseBinOp, ElementwiseUnOp, RedOp, Scalar, Traced};
 use poot_weights::{CompressRole, WeightId, WeightMap, WeightRole};
 
 use super::config::{DeepseekV4Config, LayerKind};
@@ -186,11 +186,18 @@ pub(super) fn entries(
 }
 
 /// The softmax over the window axis (per channel) of `gate`, the weighted sum of `kv` over it:
-/// `[rows, windows, positions, channels]` to `[rows, windows, channels]`. The softmax runs on the
-/// trailing axis, so the window axis is moved there and back around it.
+/// `[rows, windows, positions, channels]` to `[rows, windows, channels]`.
 pub(super) fn softmax_pool(b: &Builder, kv: Traced, gate: Traced) -> Result<Traced, TraceError> {
-    let by_channel = b.transpose(gate, vec![0, 1, 3, 2])?;
-    let weights = b.transpose(ops::softmax(b, by_channel)?, vec![0, 1, 3, 2])?;
+    let max = b.reduce(RedOp::Max, gate, 2, true)?;
+    let exp = b.unary(
+        ElementwiseUnOp::Exp,
+        b.binary(ElementwiseBinOp::Sub, gate, max)?,
+    )?;
+    let weights = b.binary(
+        ElementwiseBinOp::Div,
+        exp,
+        b.reduce(RedOp::Sum, exp, 2, true)?,
+    )?;
     Ok(b.reduce(
         RedOp::Sum,
         b.binary(ElementwiseBinOp::Mul, kv, weights)?,

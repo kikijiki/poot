@@ -452,7 +452,7 @@ fn the_policy_compiles_one_window_entry_per_head_and_off_compiles_none() {
         .prepare(&contiguous(&[
             EntrySuffix::GREEDY,
             EntrySuffix::Sample(poot_blocks::sampling::SampleSpec::draw(
-                poot_graph_ir::op::SampleRule::Gumbel,
+                poot_graph_ir::SampleRule::Gumbel,
             )),
         ]))
         .unwrap();
@@ -463,7 +463,7 @@ fn the_policy_compiles_one_window_entry_per_head_and_off_compiles_none() {
             .prepare(&contiguous(&[
                 EntrySuffix::GREEDY,
                 EntrySuffix::Sample(poot_blocks::sampling::SampleSpec::draw(
-                    poot_graph_ir::op::SampleRule::Gumbel,
+                    poot_graph_ir::SampleRule::Gumbel,
                 )),
             ]))
             .unwrap();
@@ -1082,7 +1082,7 @@ fn assert_sampled_speculation_matches_the_host_replay(
         device_driver(target, executor, draft_model(draft)).serve(AdmittedKvLayout::Contiguous);
     let mut sampler = Sampler::new(1.0, 0, 1.0, SEED);
     let heads = [EntrySuffix::Sample(
-        poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Gumbel),
+        poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::SampleRule::Gumbel),
     )];
     let (served, rounds) = serve(&mut driver, &PROMPT, NEW_TOKENS, &mut sampler, &heads);
     assert_eq!(
@@ -1132,7 +1132,7 @@ fn assert_rows_report_why_they_did_not_speculate(choice: BackendChoice, backend:
             heads: &[
                 EntrySuffix::GREEDY,
                 EntrySuffix::Sample(
-                    poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy)
+                    poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::SampleRule::Greedy)
                         .adjusted(),
                 ),
                 EntrySuffix::Logits,
@@ -1443,7 +1443,7 @@ fn assert_sampled_prompt_lookup_matches_the_host_replay(
     let mut driver = device_driver(target, executor, policy).serve(AdmittedKvLayout::Contiguous);
     let mut sampler = Sampler::new(COLD, 0, 1.0, SEED);
     let heads = [EntrySuffix::Sample(
-        poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Gumbel),
+        poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::SampleRule::Gumbel),
     )];
     let (served, rounds) = serve(&mut driver, &prompt, NEW_TOKENS, &mut sampler, &heads);
     assert_eq!(
@@ -1687,7 +1687,7 @@ fn assert_paged_mixed_draft_rows_match(choice: BackendChoice, backend: DeviceBac
     let heads = [
         EntrySuffix::GREEDY,
         EntrySuffix::Sample(poot_blocks::sampling::SampleSpec::draw(
-            poot_graph_ir::op::SampleRule::Gumbel,
+            poot_graph_ir::SampleRule::Gumbel,
         )),
         EntrySuffix::Logits,
     ];

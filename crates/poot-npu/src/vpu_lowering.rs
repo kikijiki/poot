@@ -50,11 +50,11 @@ use std::collections::{HashMap, HashSet};
 use crate::vpu_bounds::admit_divisor;
 use crate::vpu_native::{NativeOp, native_op};
 use crate::{VpuElem, VpuInput, VpuNode, VpuOp, VpuRegion, VpuScalar, VpuTensor, VpuValue};
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp, SampleRule};
 use poot_graph_ir::{
     Atom, EditError, Eqn, ForwardSlotMap, Graph, GraphEdit, IndexRange, LayerIndex, OpKind, Scalar,
     Storage, TensorType, ValueId, ValueMeta,
 };
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, RedOp, SampleRule};
 use poot_graph_plan::{Capability, NpuRegionRefusal, Region, StorageGap};
 use poot_target::{VpuCaps, VpuTargetId};
 use poot_tensor::DType;
@@ -831,7 +831,7 @@ pub(crate) fn narrow_to_device_precision(
                     }
                 }
             }
-            edit.values_mut()[eqn.out].aval.dtype = narrower;
+            edit.set_value_dtype(eqn.out, narrower);
             if let OpKind::Cast { to } = &mut eqn.op
                 && *to == DType::F32
             {
@@ -845,7 +845,7 @@ pub(crate) fn narrow_to_device_precision(
             exits.insert(out, widened);
         }
     }
-    *edit.eqns_mut() = eqns;
+    edit.set_eqns(eqns);
     edit.remap_results(|value| exits.get(&value).copied().unwrap_or(value));
     edit.commit()
 }
@@ -861,7 +861,7 @@ fn cast(
     to: DType,
     layer: Option<LayerIndex>,
 ) -> ValueId {
-    let out = edit.values_mut().push(ValueMeta::new(
+    let out = edit.push_value(ValueMeta::new(
         TensorType::new(graph.aval(of).shape.clone(), to),
         Storage::Device,
         None,

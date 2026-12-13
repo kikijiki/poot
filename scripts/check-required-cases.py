@@ -382,7 +382,10 @@ def check(
         for identity, (status, detail) in sorted(results.items()):
             if identity in required:
                 continue
-            if status == "skipped":
+            if status == "failed":
+                kind = "unlisted" if identity in unlisted else ("parked" if identity in parked else "unclassified")
+                problems.append(f"{kind} case failed: {identity[0]} {identity[1]}: {detail}")
+            elif status == "skipped":
                 problems.append(f"unlisted case skipped: {identity[0]} {identity[1]}: {detail}")
             elif identity in parked and status == "passed":
                 problems.append(
@@ -736,6 +739,27 @@ def self_test() -> int:
         only_alpha,
         skipped_beta,
         beta_unlisted,
+    ):
+        return 1
+    failed_beta = FIXTURE_GREEN.replace(
+        '<testcase name="beta_case" classname="poot-wgpu-device::fixture" time="0.001"/>',
+        '<testcase name="beta_case" classname="poot-wgpu-device::fixture" time="0.001">'
+        '<failure type="test failure">assertion left == right failed\n</failure></testcase>',
+    )
+    if not expect_rejection(
+        "unlisted row that failed",
+        "unlisted case failed: poot-wgpu-device::fixture beta_case: assertion left == right failed",
+        only_alpha,
+        failed_beta,
+        beta_unlisted,
+    ):
+        return 1
+    if not expect_rejection(
+        "unclassified row that failed",
+        "unclassified case failed: poot-wgpu-device::fixture beta_case: assertion left == right failed",
+        only_alpha,
+        failed_beta,
+        "",
     ):
         return 1
     if not expect_rejection(

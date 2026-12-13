@@ -10,8 +10,8 @@
 //! below the activation, so every row's scale divides (an f16 limit of 65504 would leave `s = 1` on this data and
 //! the divide and the multiply identities).
 
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::{Builder, OpKind, Scalar, TensorType, Traced};
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_tensor::{DType, HostTensor};
 
 use crate::Fixture;

@@ -1,5 +1,5 @@
 //! `PtxDevice`: the PTX implementation of the executor contract's [`poot_executor::Device`] (Card
-//! 549, mirroring `poot_wgpu_device::device::WgpuDevice`, ADR-0003).
+//! 549, mirroring `poot_wgpu_device::WgpuDevice`, ADR-0003).
 //!
 //! A recording is a CUDA graph (G3c): `begin` opens a stream capture
 //! ([`PtxContext::begin_capture`]), `dispatch`/`copy` enqueue onto the capturing stream (recorded,

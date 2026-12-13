@@ -5,12 +5,11 @@
 
 use std::collections::HashMap;
 
-use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::iso_from_secs;
-use crate::db::{Db, ExecOwner};
+use crate::db::{Db, ExecOwner, Result};
 use crate::hardware::Hardware;
 use crate::runpod::CloudType;
 
@@ -1002,7 +1001,7 @@ impl Db {
         Ok(rows.next().transpose()?)
     }
 
-    fn query_pool_pods(&self, where_clause: &str) -> Result<Vec<PoolPod>> {
+    pub(super) fn query_pool_pods(&self, where_clause: &str) -> Result<Vec<PoolPod>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT id, intent_id, class_id, gpu_type, cloud, data_center, cost_per_hr, image,
                     pool_state, ssh_host, ssh_port, created_at, deadline_at, max_age_at,

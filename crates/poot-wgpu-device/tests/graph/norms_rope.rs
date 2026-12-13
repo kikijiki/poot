@@ -45,7 +45,7 @@ fn rmsnorm_gpu_matches_cpu() {
 
 #[test]
 fn rope_fused_gpu_matches_cpu_decomposition() {
-    use poot_graph_ir::op::OpKind;
+    use poot_graph_ir::OpKind;
     use poot_graph_plan::{cse, fold_iota, rope_fusion};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -341,7 +341,7 @@ fn gelu_erf_gpu_matches_true_erf_cpu() {
 fn log_and_softplus_gpu_matches_cpu() {
     // The Log primitive (SPIR-V llvm.log.f32; NVPTX lg2*ln2) + softplus = ln(1+exp(x)) (Mamba's Delta): GPU == CPU == the host
     // reference. NVPTX parity is a pod check; this is the wgpu receipt.
-    use poot_graph_ir::op::ElementwiseUnOp;
+    use poot_graph_ir::ElementwiseUnOp;
     use poot_graph_ir::ops::softplus;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -356,7 +356,7 @@ fn log_and_softplus_gpu_matches_cpu() {
     let sp = softplus(&b, xp).unwrap();
     let lg = b.unary(ElementwiseUnOp::Log, pp).unwrap();
     let out = b
-        .binary(poot_graph_ir::op::ElementwiseBinOp::Add, sp, lg)
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, sp, lg)
         .unwrap(); // one graph exercising both
     let (xi, pi) = (xp.id(), pp.id());
     let g = b.finish(out).unwrap();

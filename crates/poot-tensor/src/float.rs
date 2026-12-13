@@ -92,6 +92,7 @@ pub fn f32_to_f16(v: f32) -> u16 {
 /// NaN keeps its sign: a quiet NaN stays quiet with its high payload bits, and a signaling NaN is
 /// quieted (bf16 has no signaling NaN). Infinities, the sign, and the exponent range carry through;
 /// values above bf16's max finite round to infinity.
+#[cfg(any(test, feature = "test-support"))]
 pub fn f32_to_bf16(x: f32) -> u16 {
     let bits = x.to_bits();
     if x.is_nan() {
@@ -104,6 +105,7 @@ pub fn f32_to_bf16(x: f32) -> u16 {
 
 /// f32 -> OCP E4M3FN byte, round to nearest with ties to even, saturating at the largest finite value (an
 /// infinity too). A NaN of either sign is the one canonical byte `0x7f`.
+#[cfg(any(test, feature = "test-support"))]
 pub fn f32_to_e4m3fn(value: f32) -> u8 {
     if value.is_nan() {
         return 0x7f;
@@ -131,11 +133,13 @@ pub fn f32_to_e4m3fn(value: f32) -> u8 {
 }
 
 /// The value of `x` rounded to f16 ([`f32_to_f16`]), widened back.
+#[cfg(any(test, feature = "test-support"))]
 pub fn round_to_f16(x: f32) -> f32 {
     f16_to_f32(f32_to_f16(x))
 }
 
 /// The value of `x` rounded to bf16 ([`f32_to_bf16`]), widened back.
+#[cfg(any(test, feature = "test-support"))]
 pub fn round_to_bf16(x: f32) -> f32 {
     bf16_to_f32(f32_to_bf16(x))
 }

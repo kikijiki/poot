@@ -5,8 +5,81 @@
 use poot_kernel_ir::interp::{Buffer, run};
 use poot_kernel_ir::{BinOp, Body, Constant, MathOp, Operand, Rvalue, Statement, Ty, UnOp};
 use poot_kernelgen::{
-    FusedInput, FusedKernel, FusedScalarOp, Layout, LeafId, LeafTy, fused, fused_views,
+    BodyLimits, Fold, FusedInput, FusedKernel, FusedScalarOp, KernelGenError, KernelRequest,
+    Layout, LeafId, LeafTy, PointwiseForm, PointwiseSpec, ViewOperand, generate,
 };
+
+fn test_limits() -> BodyLimits {
+    BodyLimits {
+        max_instructions: std::num::NonZeroUsize::new(1 << 20).unwrap(),
+        max_locals: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+    }
+}
+
+fn fused_views(
+    name: &str,
+    out_shape: &[usize],
+    leaf_shapes: &[&[usize]],
+    leaf_layouts: &[Layout],
+    k: &FusedKernel,
+    x_groups: Option<usize>,
+    rounding_conversions: poot_target::RoundingConversions,
+) -> Result<Body, KernelGenError> {
+    let numel: usize = out_shape.iter().product();
+    let fold = match x_groups {
+        Some(_) => Fold {
+            numel,
+            two_d: true,
+            width: 256,
+        },
+        None => Fold::flat(numel),
+    };
+    let mut caps = poot_target::DeviceCaps::ptx_default();
+    caps.rounding_conversions = rounding_conversions;
+    if let Some(xg) = x_groups {
+        caps.max_grid[0] = xg as u32;
+    }
+    let leaves = leaf_shapes
+        .iter()
+        .zip(leaf_layouts)
+        .map(|(s, l)| ViewOperand {
+            shape: s.to_vec(),
+            layout: l.clone(),
+        })
+        .collect();
+    let mut body = generate(
+        &KernelRequest::Pointwise(PointwiseSpec {
+            out_shape: out_shape.to_vec(),
+            numel,
+            leaves,
+            kernel: k.clone(),
+            form: PointwiseForm::Float { fold },
+        }),
+        &caps,
+        &test_limits(),
+    )?
+    .body;
+    body.name = name.to_string();
+    Ok(body)
+}
+
+fn fused(
+    name: &str,
+    out_shape: &[usize],
+    leaf_shapes: &[&[usize]],
+    k: &FusedKernel,
+) -> Result<Body, KernelGenError> {
+    let layouts: Vec<Layout> = leaf_shapes.iter().map(|s| Layout::contiguous(s)).collect();
+    fused_views(
+        name,
+        out_shape,
+        leaf_shapes,
+        &layouts,
+        k,
+        None,
+        poot_target::RoundingConversions::NONE,
+    )
+}
 
 fn leaves(count: usize) -> Vec<FusedInput> {
     (0..count)

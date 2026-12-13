@@ -9,13 +9,13 @@
 
 use std::num::NonZeroUsize;
 
-use poot_graph_ir::error::Requirement;
-use poot_graph_ir::op::{MASKED_LOGIT, SampleRule};
+use poot_graph_ir::Requirement;
 use poot_graph_ir::ops::last_axis;
 use poot_graph_ir::{
     Builder, BuilderError, ElementwiseBinOp, ElementwiseUnOp, IndexRange, OwnedSlot, RedOp, Scalar,
     Slot, SlotKey, StateRole, TensorType, Traced,
 };
+use poot_graph_ir::{MASKED_LOGIT, SampleRule};
 use poot_tensor::DType;
 
 /// Standard Gumbel(0,1) noise from a uniform `u` in `(0, 1)` (deval.md section 8.1): `-log(-log(u))`,

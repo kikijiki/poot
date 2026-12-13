@@ -70,7 +70,7 @@ pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
             ..
         })) if matches!(
             format.descriptor().storage,
-            poot_quant::format::OperandStorage::Blocks(_)
+            poot_quant::OperandStorage::Blocks(_)
         ) =>
         {
             Some(poot_kernel_ir::IndexBound {

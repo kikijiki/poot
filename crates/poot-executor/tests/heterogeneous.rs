@@ -2379,3 +2379,106 @@ fn two_handles_on_one_pci_gpu_are_bounded_by_its_pool_ceiling_and_live_free_byte
     );
     assert_eq!(allocations, 0);
 }
+
+/// POOT-1713: two `MemoryDomain::Local` handles on the same discrete physical GPU (`PciAddress`) are bounded
+/// once against that single GPU's VRAM ceiling (`SharedDeviceCapacityExceeded`) and live free VRAM
+/// (`SharedDeviceMemory`), while two `MemoryDomain::Local` handles at distinct `PciAddress`es are admitted
+/// independently against each GPU's own VRAM.
+///
+/// Mutations, each red: omit `on_pci` or `ranks_by_pci` in `Coordinator::admit_memory` (the same-PCI discrete
+/// cases allocate past the single GPU's VRAM).
+#[test]
+fn discrete_gpu_handles_share_vram_when_pci_matches_and_stay_independent_when_pci_differs() {
+    let (graph, store, map) = step_graph();
+    let home = (ROWS * WIDTH * 4) as u64;
+    let gpu_a = poot_target::PciAddress {
+        domain: 0,
+        bus: 0x01,
+        device: 0,
+        function: 0,
+    };
+    let gpu_b = poot_target::PciAddress {
+        domain: 0,
+        bus: 0x41,
+        device: 0,
+        function: 0,
+    };
+    let plan_set = {
+        let specs = [
+            Spec::ample(MemoryDomain::Local),
+            Spec::ample(MemoryDomain::Local),
+        ];
+        coordinator(&Arc::new(Log::default()), specs).target_set()
+    };
+    let plan = planned(&graph, &plan_set);
+
+    let load = |pcis: [poot_target::PciAddress; 2], budgets: [u64; 2], frees: [u64; 2]| {
+        let mut specs = [
+            Spec::ample(MemoryDomain::Local),
+            Spec::ample(MemoryDomain::Local),
+        ];
+        for i in 0..2 {
+            specs[i].target = nvidia(budgets[i]);
+            specs[i].free = Some(frees[i]);
+            specs[i].topology = specs[i].topology.at_pci(Queried::Known(pcis[i]));
+        }
+        let log = Arc::new(Log::default());
+        let mut coord = coordinator(&log, specs);
+        let result = coord
+            .load_weights(
+                Arc::clone(&store),
+                Arc::clone(&map),
+                Some(Arc::clone(&plan)),
+            )
+            .map(drop);
+        (result, log.allocations())
+    };
+
+    // Distinct discrete GPUs: each has VRAM for `home` only (sum `2 * home > home`), admitted!
+    let (distinct, allocations) = load([gpu_a, gpu_b], [home, home], [home, home]);
+    distinct.expect("two distinct discrete GPUs each hold their own home independently");
+    assert_eq!(allocations, 2);
+
+    // Same discrete GPU, static ceiling 1 byte short of `2 * home`: refused with zero allocations.
+    let (same_ceiling, allocations) =
+        load([gpu_a, gpu_a], [2 * home - 1, home], [2 * home, 2 * home]);
+    let error = same_ceiling.expect_err("one discrete GPU named twice exceeds its VRAM ceiling");
+    assert!(
+        matches!(
+            &error,
+            ExecError::Coordinator(refused) if matches!(
+                **refused,
+                CoordinatorError::Capacity(AccountingError::SharedDeviceCapacityExceeded {
+                    pci,
+                    required,
+                    usable,
+                }) if pci == gpu_a && required == 2 * home && usable == 2 * home - 1
+            )
+        ),
+        "{error:?}"
+    );
+    assert_eq!(allocations, 0);
+
+    // Same discrete GPU, live free VRAM 1 byte short of `2 * home`: refused with zero allocations.
+    let (same_live, allocations) = load([gpu_a, gpu_a], [GIB, GIB], [2 * home - 1, home]);
+    let error = same_live.expect_err("one discrete GPU named twice exceeds its live free VRAM");
+    assert!(
+        matches!(
+            &error,
+            ExecError::Coordinator(refused) if matches!(
+                **refused,
+                CoordinatorError::SharedDeviceMemory {
+                    pci,
+                    need,
+                    free,
+                    charged,
+                } if pci == gpu_a
+                    && need == 2 * home
+                    && free == 2 * home - 1
+                    && charged == GIB - (2 * home - 1)
+            )
+        ),
+        "{error:?}"
+    );
+    assert_eq!(allocations, 0);
+}

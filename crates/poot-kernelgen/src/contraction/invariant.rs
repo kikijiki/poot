@@ -18,14 +18,15 @@
 //! A violation is a failing row that names the shape, the device and the schedule.
 
 use poot_graph_ir::FragmentDtype;
-use poot_quant::format::WeightFormat;
+use poot_quant::WeightFormat;
 use poot_quant::test_support::formats::packed_block_formats;
 use poot_target::{Backend, DeviceCaps};
 
 use super::cost::ContractionCost;
+use super::probe::probe_body;
 use super::{
     Feasibility, GemvShape, RegisterTiling, Selection, SpillCheck, StagedWeight, TiledRows,
-    TiledShape, probe_body,
+    TiledShape,
 };
 use crate::helpers::WeightLayout;
 

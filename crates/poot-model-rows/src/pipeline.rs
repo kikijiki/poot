@@ -446,11 +446,7 @@ fn export_fixture() -> (Graph, Graph) {
         .expect("the export fixture is well formed");
     // The same graph without its witness: a second finish over the same tables.
     let mut plain = poot_graph_ir::GraphEdit::new();
-    *plain.values_mut() = validated.values().clone();
-    *plain.inputs_mut() = validated.inputs().to_vec();
-    *plain.consts_mut() = validated.consts().to_vec();
-    *plain.slots_mut() = validated.slots().to_vec();
-    *plain.eqns_mut() = validated.eqns().to_vec();
+    plain.copy_tables_from(&validated);
     plain.set_result(validated.result());
     for (input, next) in validated.state() {
         plain.push_state(input, next);

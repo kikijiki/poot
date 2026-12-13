@@ -33,7 +33,7 @@ use poot_executor::{
     Device, DeviceDispatch, Engine, EntryId, ExecError, ExecutableId, Executor, ExecutorStats,
     HostSync, StateScope, StepInputs, StepOutputs,
 };
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::SampleRule;
 use poot_graph_ir::{Slot, SlotKey};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Target, WeightFormats, bind_packed_weights, compile,

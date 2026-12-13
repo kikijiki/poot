@@ -8,8 +8,9 @@ use poot_kernel_ir::{
 
 mod cast;
 
-pub(crate) use cast::cast_i32_to_f32;
-pub use cast::{cast_bf16_to_f32, cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16};
+pub(crate) use cast::{
+    cast_bf16_to_f32, cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16, cast_i32_to_f32,
+};
 
 /// Workgroup width of a pointwise kernel on the 2-D grid fold, and of the wide flat launch: always 256 (the
 /// portable Vulkan maximum). A folded body derives its global index from this width, and the request's

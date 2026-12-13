@@ -18,33 +18,33 @@ use crate::components::testing::values;
 /// The dimensions the reference reads from the fixture's `config.json`.
 #[derive(Clone, Debug)]
 pub(super) struct Dims {
-    pub vocab: usize,
-    pub width: usize,
-    pub layers: usize,
-    pub heads: usize,
-    pub head_dim: usize,
-    pub rope_dim: usize,
-    pub q_lora: usize,
-    pub groups: usize,
-    pub o_lora: usize,
-    pub window: usize,
-    pub hc: usize,
-    pub sinkhorn: usize,
-    pub hc_eps: f64,
-    pub eps: f64,
-    pub theta: f64,
-    pub compress_theta: f64,
-    pub csa_rate: usize,
-    pub hca_rate: usize,
-    pub ratios: Vec<usize>,
-    pub index_heads: usize,
-    pub index_dim: usize,
-    pub index_topk: usize,
-    pub experts: usize,
-    pub top_k: usize,
-    pub inter: usize,
-    pub route_scale: f64,
-    pub limit: f64,
+    pub(crate) vocab: usize,
+    pub(crate) width: usize,
+    pub(crate) layers: usize,
+    pub(crate) heads: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) rope_dim: usize,
+    pub(crate) q_lora: usize,
+    pub(crate) groups: usize,
+    pub(crate) o_lora: usize,
+    pub(crate) window: usize,
+    pub(crate) hc: usize,
+    pub(crate) sinkhorn: usize,
+    pub(crate) hc_eps: f64,
+    pub(crate) eps: f64,
+    pub(crate) theta: f64,
+    pub(crate) compress_theta: f64,
+    pub(crate) csa_rate: usize,
+    pub(crate) hca_rate: usize,
+    pub(crate) ratios: Vec<usize>,
+    pub(crate) index_heads: usize,
+    pub(crate) index_dim: usize,
+    pub(crate) index_topk: usize,
+    pub(crate) experts: usize,
+    pub(crate) top_k: usize,
+    pub(crate) inter: usize,
+    pub(crate) route_scale: f64,
+    pub(crate) limit: f64,
 }
 
 impl Dims {
@@ -116,8 +116,8 @@ enum Kind {
 /// What a run returns: the logits of every position and the carried state at the end, by the name
 /// the traced graph gives it, laid out `[capacity, width]` with zeros past the last position.
 pub(super) struct Run {
-    pub logits: Vec<Vec<f64>>,
-    pub state: Vec<(String, Vec<f64>)>,
+    pub(crate) logits: Vec<Vec<f64>>,
+    pub(crate) state: Vec<(String, Vec<f64>)>,
 }
 
 pub(super) struct Reference {

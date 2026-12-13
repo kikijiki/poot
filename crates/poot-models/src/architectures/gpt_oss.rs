@@ -212,7 +212,7 @@ mod family_tests {
     use std::sync::Arc;
 
     use poot_quant::SourceRole;
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_quant::weights::WeightStoreBuilder;
     use poot_weights::HandleFormat;
     use serde_json::json;

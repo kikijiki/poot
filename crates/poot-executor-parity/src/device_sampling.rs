@@ -16,8 +16,8 @@ use poot_blocks::sampling::{
 use poot_eval::test_support::StepFixture;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::Executor;
-use poot_graph_ir::op::MASKED_LOGIT;
-use poot_graph_ir::op::SampleRule;
+use poot_graph_ir::MASKED_LOGIT;
+use poot_graph_ir::SampleRule;
 use poot_graph_ir::{Builder, Outputs, Slot, SlotKey, TensorType};
 use poot_graph_plan::Target;
 use poot_quant::weights::WeightStore;

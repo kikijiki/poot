@@ -514,7 +514,7 @@ mod moe_tests {
     use std::sync::Arc;
 
     use poot_load::gguf::GgufValue;
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_quant::weights::{WeightEntry, WeightKey};
     use poot_weights::{MoeRole, WeightMapError, WeightRole};
     use serde_json::json;

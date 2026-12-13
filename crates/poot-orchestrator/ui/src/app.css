@@ -965,6 +965,30 @@ details.ended summary {
   font-size: 0.85rem;
 }
 
+.inline-details summary {
+  cursor: pointer;
+}
+
+.attempt-list {
+  list-style: none;
+  margin: 0.35rem 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.attempt-list li {
+  padding: 0.25rem 0.4rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--panel-2);
+}
+
+.tone-fail {
+  color: var(--fail);
+}
+
 /* Narrow screens: a table row becomes a card, each cell labelled by its column. */
 @media (max-width: 640px) {
   .stack thead {

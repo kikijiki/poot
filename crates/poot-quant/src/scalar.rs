@@ -5,12 +5,19 @@
 //! Each function is a total conversion of the stored bits to the f32 with the same value: NaN
 //! encodings decode to NaN (callers that must refuse NaN check [`f32::is_nan`]), and signed zeros
 //! keep their sign.
+#![cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "scalar codecs are exposed outside poot-quant only under test-support"
+    )
+)]
 
 use crate::format::FloatFormat;
 use poot_tensor::float::{bf16_to_f32, e4m3fn_to_f32, f16_to_f32};
 
 /// OCP E2M1 (FP4) to f32 from the low four bits of `code`: bias 1, one mantissa bit, no
-/// infinities or NaN. Code `0b1000` is `-0.0` (see the MXFP4 note in [`crate::format`]).
+/// infinities or NaN. Code `0b1000` is `-0.0` (see the MXFP4 note in [`crate::FormatDescriptor`]).
 pub const fn e2m1_to_f32(code: u8) -> f32 {
     let sign = ((code & 0x08) as u32) << 28;
     let exponent = ((code >> 1) & 0x03) as u32;

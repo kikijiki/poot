@@ -103,7 +103,7 @@ pub(crate) fn watchdog_at<P: PodApi + ?Sized>(
     let listed = rp
         .list_pods()
         .inspect_err(|e| {
-            if is_unauthorized(e) {
+            if is_unauthorized(e.as_ref()) {
                 let _ = db.latch_halt(
                     HaltKind::Key,
                     &format!("Runpod answered 401 on list_pods during watchdog: {e:#}"),
@@ -197,7 +197,7 @@ pub(crate) fn watchdog_at<P: PodApi + ?Sized>(
                 deleted.push((pod.id.clone(), reason));
             }
             Err(e) => {
-                if is_unauthorized(&e) {
+                if is_unauthorized(e.as_ref()) {
                     let _ = db.latch_halt(
                         HaltKind::Key,
                         &format!(
@@ -561,7 +561,10 @@ mod tests {
         );
         let err = watchdog_at(&db, &lost, now, |_| OwnerLiveness::Dead)
             .expect_err("a watchdog pass with the lost key must change nothing");
-        assert!(is_unauthorized(&err), "expected a 401 error, got {err:#}");
+        assert!(
+            is_unauthorized(err.as_ref()),
+            "expected a 401 error, got {err:#}"
+        );
         assert!(
             db.spend_halts()
                 .unwrap()

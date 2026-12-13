@@ -2,8 +2,8 @@
 //! call to see what the device did to them, so its error is what that drain found.
 
 use poot_executor::{Arg, Device, DeviceDispatch, LaunchKind};
+use poot_rocm_device::RocmDevice;
 use poot_rocm_device::RocmGpuError;
-use poot_rocm_device::device::RocmDevice;
 use poot_rocm_runtime::{RocmContext, RocmContextOptions, RocmError};
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_runtime_common::{BufferRole, DeviceBackend};

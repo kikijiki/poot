@@ -10,8 +10,8 @@ use crate::bindings::{
 };
 use crate::buffer::{Pool, RocmAlloc};
 use crate::context::{
-    DevicePoison, Held, StagingBuffer, TimeoutLeaks, UploadStrategy, memory_domain_for_pool,
-    pci_address_from_hsa, ticks_to_duration,
+    DevicePoison, Held, StagingBuffer, TimeoutLeaks, UploadStrategy, memory_domain_for_agent,
+    pci_address_from_hsa, ticks_to_duration, upload_strategy_for_pool,
 };
 use crate::discovery::agent_isa_name;
 use crate::error::{check, describe};
@@ -798,81 +798,117 @@ fn hsa_bdfid_decodes_domain_bus_device_and_function() {
     assert_eq!(pci_address_from_hsa(0, 1 << 16), None);
 }
 
-// Card 125 (spec 120 FR-004/SC-004): `memory_domain_for_pool` is a pure function of (location,
+// Card 125 (spec 120 FR-004/SC-004): `upload_strategy_for_pool` is a pure function of (location,
 // flags), so it is unit-checkable with no HSA context. The DMA transfer itself and the second-target
 // run are the hardware gate (card 125).
 
 #[test]
-fn memory_domain_cpu_pool_is_host() {
+fn upload_strategy_cpu_pool_is_host_write() {
     // A CPU-located pool is always host-visible regardless of its coherency flags.
     assert_eq!(
-        memory_domain_for_pool(HSA_AMD_MEMORY_POOL_LOCATION_CPU, 0),
-        MemoryDomain::Host
+        upload_strategy_for_pool(HSA_AMD_MEMORY_POOL_LOCATION_CPU, 0),
+        UploadStrategy::HostWrite
     );
     assert_eq!(
-        memory_domain_for_pool(
+        upload_strategy_for_pool(
             HSA_AMD_MEMORY_POOL_LOCATION_CPU,
             HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED
         ),
-        MemoryDomain::Host
+        UploadStrategy::HostWrite
     );
 }
 
 #[test]
-fn memory_domain_gpu_extended_scope_fine_is_host() {
-    // Strix Halo's aliased unified-memory view: GPU-located, EXTENDED_SCOPE_FINE_GRAINED.
+fn upload_strategy_gpu_extended_scope_fine_is_host_write() {
+    // Strix Halo's aliased unified-memory view and MI300X's host-visible fine pool: GPU-located,
+    // EXTENDED_SCOPE_FINE_GRAINED.
     assert_eq!(
-        memory_domain_for_pool(
+        upload_strategy_for_pool(
             HSA_AMD_MEMORY_POOL_LOCATION_GPU,
             HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_EXTENDED_SCOPE_FINE_GRAINED
         ),
-        MemoryDomain::Host
+        UploadStrategy::HostWrite
     );
     // KERNARG_INIT alongside EXTENDED_SCOPE_FINE_GRAINED (the realistic combination) still counts.
     assert_eq!(
-        memory_domain_for_pool(
+        upload_strategy_for_pool(
             HSA_AMD_MEMORY_POOL_LOCATION_GPU,
             HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_EXTENDED_SCOPE_FINE_GRAINED
                 | HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_KERNARG_INIT
         ),
-        MemoryDomain::Host
+        UploadStrategy::HostWrite
     );
 }
 
 #[test]
-fn memory_domain_gpu_coarse_grained_is_local() {
+fn upload_strategy_gpu_coarse_grained_is_dma() {
     // A discrete GPU's plain VRAM pool: GPU-located, COARSE_GRAINED only.
     assert_eq!(
-        memory_domain_for_pool(
+        upload_strategy_for_pool(
             HSA_AMD_MEMORY_POOL_LOCATION_GPU,
             HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED
         ),
-        MemoryDomain::Local
+        UploadStrategy::Dma
     );
 }
 
 #[test]
-fn memory_domain_gpu_plain_fine_grained_is_local() {
+fn upload_strategy_gpu_plain_fine_grained_is_dma() {
     // FR-004: a GPU-located pool that is FINE_GRAINED (device-coherent) but not
     // EXTENDED_SCOPE_FINE_GRAINED guarantees device coherency, not host-mappability (e.g. a
     // coherent-fabric multi-GPU VRAM pool on CDNA without an APU-style host-mapped alias). It must
-    // resolve to Local.
+    // resolve to Dma.
     assert_eq!(
-        memory_domain_for_pool(
+        upload_strategy_for_pool(
             HSA_AMD_MEMORY_POOL_LOCATION_GPU,
             HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED
         ),
-        MemoryDomain::Local
+        UploadStrategy::Dma
     );
 }
 
+/// POOT-1713 (R1): a discrete AMD GPU (`unified_memory == false`, such as MI300X) reports
+/// `MemoryDomain::Local` (and advertises no host-memory `DmaBuf` export) even when its `fine_pool`
+/// carries `EXTENDED_SCOPE_FINE_GRAINED` and selects `UploadStrategy::HostWrite`, while an APU
+/// (`unified_memory == true`) reports `MemoryDomain::Host` and exports `DmaBuf`.
+///
+/// Mutation: derive `memory_domain` from `fine_pool`'s `(location, flags)` instead of `unified_memory`
+/// (the pre-POOT-1713 bug); the discrete MI300X descriptor resolves to `MemoryDomain::Host` and exports
+/// `DmaBuf`, turning this row red.
 #[test]
-fn a_transfer_into_a_pool_is_a_host_write_exactly_when_the_pool_is_host_memory() {
-    assert_eq!(
-        UploadStrategy::of(MemoryDomain::Host),
-        UploadStrategy::HostWrite
+fn discrete_rocm_agent_with_host_visible_fine_pool_reports_local_domain_and_host_write_strategy() {
+    let fine_strategy = upload_strategy_for_pool(
+        HSA_AMD_MEMORY_POOL_LOCATION_GPU,
+        HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_EXTENDED_SCOPE_FINE_GRAINED
+            | HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_KERNARG_INIT,
     );
-    assert_eq!(UploadStrategy::of(MemoryDomain::Local), UploadStrategy::Dma);
+    assert_eq!(fine_strategy, UploadStrategy::HostWrite);
+    assert_eq!(memory_domain_for_agent(false), MemoryDomain::Local);
+    assert_eq!(memory_domain_for_agent(true), MemoryDomain::Host);
+
+    let session = fake_hsa::FakeSession::start(fake_hsa::CopyPlan::Deferred { polls: 0 }, []);
+    let discrete = session.context_with(false, fine_strategy);
+    assert_eq!(discrete.memory_domain(), MemoryDomain::Local);
+    assert_eq!(discrete.upload_strategy(), UploadStrategy::HostWrite);
+    assert!(discrete.is_host_addressable(Pool::Fine));
+    assert!(!discrete.is_host_addressable(Pool::Coarse));
+    let discrete_topology = discrete.memory_topology();
+    assert_eq!(discrete_topology.domain, MemoryDomain::Local);
+    assert!(
+        discrete_topology.share.export.is_empty(),
+        "a discrete ROCm GPU must not advertise Host dma-buf export: {discrete_topology:?}"
+    );
+    drop(discrete);
+
+    let apu = session.context_with(true, fine_strategy);
+    assert_eq!(apu.memory_domain(), MemoryDomain::Host);
+    assert_eq!(apu.upload_strategy(), UploadStrategy::HostWrite);
+    let apu_topology = apu.memory_topology();
+    assert_eq!(apu_topology.domain, MemoryDomain::Host);
+    assert_eq!(
+        apu_topology.share.export,
+        &[poot_target::ShareMechanism::DmaBuf]
+    );
 }
 
 /// M0 acceptance: build a context, assert the agent picker found a GPU and the ISA name is
@@ -3796,6 +3832,18 @@ mod fake_hsa {
         }
 
         pub(super) fn context(&self, memory_domain: MemoryDomain) -> RocmContext {
+            let upload_strategy = match memory_domain {
+                MemoryDomain::Host => UploadStrategy::HostWrite,
+                MemoryDomain::Local => UploadStrategy::Dma,
+            };
+            self.context_with(memory_domain == MemoryDomain::Host, upload_strategy)
+        }
+
+        pub(super) fn context_with(
+            &self,
+            unified_memory: bool,
+            upload_strategy: UploadStrategy,
+        ) -> RocmContext {
             let queue_ptr =
                 (&raw const FAKE_QUEUE_STORAGE as *const bindings::hsa_queue_t).cast_mut();
             RocmContext {
@@ -3809,11 +3857,12 @@ mod fake_hsa {
                 wavefront: 32,
                 fine_pool: bindings::hsa_amd_memory_pool_t { handle: 1 },
                 coarse_pool: bindings::hsa_amd_memory_pool_t { handle: 2 },
-                memory_domain,
+                memory_domain: memory_domain_for_agent(unified_memory),
+                upload_strategy,
                 pci_address: poot_target::Queried::Unknown,
                 queue: queue_ptr,
                 vram_total_bytes: 1 << 30,
-                unified_memory: memory_domain == MemoryDomain::Host,
+                unified_memory,
                 compute_units: Some(40),
                 limits: AgentLimits {
                     workgroup_max_dim: [1024, 1024, 1024],

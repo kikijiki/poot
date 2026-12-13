@@ -5,6 +5,19 @@
 //! Conventions: a 1-D grid covers the output; the output length comes from `Len(out)` (so a kernel works for
 //! any length, not a baked-in size); the naive reductions loop serially over the reduced dim (no LDS). The
 //! standard skeleton is `i = tid.x; if i < out.len() { ... }`.
+//!
+//! # One generation seam
+//!
+//! [`generate`] and [`serialized_schedule`] over [`KernelRequest`] are the only kernel-synthesis entry points;
+//! per-family generator functions stay crate-private:
+//!
+//! ```compile_fail,E0425
+//! let _ = poot_kernelgen::movement_body;
+//! ```
+//!
+//! ```compile_fail,E0425
+//! let _ = poot_kernelgen::reduce_last_dt;
+//! ```
 
 mod aie_row;
 mod attention;
@@ -57,58 +70,37 @@ pub use request::{
     PackedRequest, PackedRows, PointwiseForm, PointwiseSpec, RopeKernelSpec, RowSpec,
     SerializedAccess, SerializedBinding, SerializedGenerated, SliceCut, SliceGeom, TopKSpec,
     Transpose2dGeom, TransposeTileAxis, UnmeasurableLds, ViewOperand, Workgroup, fold_groups,
-    generate, index_bound, packed_threads, pure_broadcast_shape, serialized_schedule,
+    generate, index_bound, packed_threads, serialized_schedule,
 };
 pub use scan::{ScanKernel, ScanSpec};
-pub use stable_rank::{STABLE_RANK_MAX_LANES, StableRankSpec};
+pub use stable_rank::StableRankSpec;
 
-// The types a request carries (the planner builds them), and `view_eff_strides`, the planner's strided-view
-// legality predicate shares with the generators.
-#[cfg(any(test, feature = "test-support"))]
-pub use contraction::{CostFit, fit_cost_ratios};
+// The types a request carries (the planner builds them).
 pub use contraction::{
-    CostTerms, DenseTiledWeight, Epilogue, EpilogueInput, EpilogueLeaf, EpilogueStep, Feasibility,
-    GemvActivation, GemvBodyCost, GemvRows, GemvShape, LoadDepth, RegisterTiling, RunLength,
-    Schedule, Selection, SpillCheck, StagedWeight, TileSize, TiledRows, TiledShape, WarpLaneMap,
-    probe_body,
+    AieContractionSchedule, AieMultiply, ContractionTiling, DenseTiledWeight, Epilogue,
+    EpilogueInput, EpilogueLeaf, EpilogueStep, FRAGMENT, Feasibility, FragmentBlocks,
+    FragmentOperand, GemvActivation, GemvBodyCost, GemvRows, GemvShape, LoadDepth, RegisterTiling,
+    RunLength, Schedule, Selection, SpillCheck, StagedWeight, TileSize, TiledRows, TiledShape,
+    WarpLaneMap, aie_contraction_schedule,
+};
+pub use data_movement::{
+    LaneStorage, MovementOp, MovementRead, MovementSpec, UnitWindow, UpdateIndex,
 };
 pub use fused::{
     FloatOp, FusedInput, FusedKernel, FusedScalarOp, LaneId, LeafId, LeafTy, RowKernel, RowOp,
     RowReduce, RowValue, ScalarStep, StepId,
 };
-pub use helpers::{BodyBudget, BodyLimits, BodySize, Layout, WeightLayout, view_eff_strides};
+pub use helpers::{BodyLimits, Layout, WeightLayout};
 pub use microtile::{FragmentTile, LaneRows, MicroCols};
-pub use packed::{PackedKernelOp, PackedKernelSpec};
-pub use precision::{activation_bits, dense_value_bits, stored_fragment_dtype};
-
-// Generators still called by name outside `generate`, each for a recorded reason (card 636 census, at
-// dispatch the planner calls none of them):
-//
-// - `poot-codegen`'s emitter, probe and parity tests; `pootc`'s import
-//   equivalence tests; `test_support`; `poot-wgpu-device`, `poot-rocm-device` and `poot-graph-ir`
-//   tests; this crate's own `tests/`: they build one generator's body directly to compile, run or compare
-//   it, which is the generator under test rather than planning. None is a dispatch path.
-pub use contraction::{
-    AieContractionSchedule, AieMultiply, ContractionTiling, FRAGMENT, FragmentBlocks,
-    FragmentOperand, aie_contraction_schedule, contraction_contract, fragment_contraction_contract,
-};
-pub use data_movement::{
-    LaneStorage, MovementOp, MovementRead, MovementSpec, UnitWindow, UpdateIndex, arg_top_k_dt,
-    movement_body, rope, rope_dt,
-};
-pub use elementwise::{cast_bf16_to_f32, cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16};
-pub use fp8::{e4m3fn_packed_to_f32, f32_to_e4m3fn_packed};
-pub use fused::{
-    RowGrid, fused, fused_i32_views_grid, fused_i32_views_grid_pack, fused_row_parallel_views,
-    fused_views,
-};
-pub use gemv::attn_scores_v_gemv_lds;
-pub use matmul::{matmul_batched_dt_grid, matmul_batched_epilogue_dt_grid};
 pub use packed::{
-    PackedRunSharing, packed_gemv_body_cost, packed_kernel, packed_run_held_registers,
-    packed_run_sharing, packed_value_bits,
+    PackedKernelOp, PackedKernelSpec, PackedRunSharing, packed_gemv_body_cost, packed_run_sharing,
 };
-pub use reduce::reduce_last_dt;
+pub use precision::{activation_bits, dense_value_bits};
+#[cfg(any(test, feature = "test-support"))]
+pub use {
+    contraction::{CostFit, CostTerms, fit_cost_ratios},
+    stable_rank::STABLE_RANK_MAX_LANES,
+};
 
 /// Shared compile-and-check helpers for this crate's own unit tests (card 622): the crate's `pub(crate)`
 /// kernel builders have no cross-crate caller, so their coverage lives here rather than in `tests/`, which

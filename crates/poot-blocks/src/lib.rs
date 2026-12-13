@@ -15,6 +15,7 @@
 
 pub mod alibi;
 pub mod conv;
+#[cfg(any(test, feature = "test-support"))]
 pub mod moe;
 #[cfg(any(test, feature = "test-support"))]
 pub mod recurrence;

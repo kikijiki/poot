@@ -20,8 +20,8 @@ use poot_graph_ir::{Builder, Slot, TensorType};
 use poot_graph_plan::Target;
 use poot_load::test_support::FLASH_NEXT_DEQUANT_SAMPLES;
 use poot_quant::StoredBytes;
-use poot_quant::format::{OperandStorage, WeightFormat};
 use poot_quant::weights::{WeightEntry, WeightStore};
+use poot_quant::{OperandStorage, WeightFormat};
 use poot_quant::{PackedPayload, PackedWeight, SourceRole};
 use poot_tensor::HostTensor;
 

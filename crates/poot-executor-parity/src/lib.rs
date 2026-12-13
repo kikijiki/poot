@@ -815,7 +815,7 @@ pub struct ConstFixture {
 ///                                  // Slot rows mixed together by ValueId.
 ///
 /// // after (the executor contract, via this crate):
-/// let device = poot_wgpu_device::device::WgpuDevice::new()?;
+/// let device = poot_wgpu_device::WgpuDevice::new()?;
 /// let target = device.target();
 /// let mut exec: Box<dyn poot_executor::Executor> = Box::new(poot_executor::Engine::new(device));
 /// let got = poot_executor_parity::run_once(&mut *exec, target, &g, &consts, &slots)?;

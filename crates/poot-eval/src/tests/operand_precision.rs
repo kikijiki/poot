@@ -6,10 +6,10 @@
 //! `GroupedDenseContraction`, a `PackedContraction`, a `ContractionEpilogue`, `Attention`): a composite
 //! reads its operands as its attribute says.
 
-use poot_graph_ir::op::{ContractionHead, FusedOp, FusedOperand, FusedRegion, FusedStep, LocalId};
 use poot_graph_ir::{
     AttentionAttrs, ElementwiseBinOp, FragmentDtype, OpKind, OperandPrecision, ops,
 };
+use poot_graph_ir::{ContractionHead, FusedOp, FusedOperand, FusedRegion, FusedStep, LocalId};
 use poot_tensor::{DType, HostTensor};
 
 use super::composites::{data, evaluate, graph_over, one_equation};

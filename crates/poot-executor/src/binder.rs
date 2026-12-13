@@ -866,7 +866,7 @@ impl WeightBinder {
                 }
                 (WeightEntry::Packed(payload), Some(SourceRole::Blocks)) => {
                     let weight = payload.weight();
-                    let poot_quant::format::OperandStorage::Blocks(layout) =
+                    let poot_quant::OperandStorage::Blocks(layout) =
                         weight.format().descriptor().storage
                     else {
                         return Err(planar_cut(name, SourceCut::ColumnRange));
@@ -1325,7 +1325,7 @@ impl WeightBinder {
 
 #[cfg(test)]
 mod tests {
-    use poot_quant::format::WeightFormat;
+    use poot_quant::WeightFormat;
     use poot_quant::weights::{WeightEntry, WeightStore};
     use poot_quant::{PackedPayload, PackedWeight, SourceRole};
     use poot_weights::{MoeRole, WeightMap, WeightRole, WeightView};

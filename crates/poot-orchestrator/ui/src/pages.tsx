@@ -9,9 +9,13 @@ import {isActive, isLivePod} from './model';
 import Compare from './views/Compare';
 import Images from './views/Images';
 import Overview from './views/Overview';
+import Plan from './views/Plan';
 import Pods from './views/Pods';
+import Pool from './views/Pool';
+import Queue, {isActiveJob} from './views/Queue';
 import Runs from './views/Runs';
 import Serve from './views/Serve';
+import Spend from './views/Spend';
 import type {View, ViewId} from './urlstate';
 import {Async} from './ui';
 
@@ -41,6 +45,57 @@ export const PAGES: Page[] = [
       <Overview
         state={data.state}
         overview={data.overview}
+        now={now}
+        onRetry={data.reload}
+        onOpen={(run) => go({view: 'runs', run, tab: 'summary'})}
+      />
+    ),
+  },
+  {
+    id: 'queue',
+    label: 'Queue',
+    count: (d) => ready(d.state)?.queue?.filter(isActiveJob).length ?? null,
+    render: ({data, now, go}) => (
+      <Queue
+        state={data.state}
+        now={now}
+        onRetry={data.reload}
+        onOpen={(run) => go({view: 'runs', run, tab: 'summary'})}
+      />
+    ),
+  },
+  {
+    id: 'pool',
+    label: 'Pool',
+    count: (d) => ready(d.state)?.pool?.filter((p) => p.state !== 'terminated').length ?? null,
+    render: ({data, now}) => <Pool state={data.state} now={now} onRetry={data.reload} />,
+  },
+  {
+    id: 'spend',
+    label: 'Spend',
+    count: (d) => {
+      const activeHalts = ready(d.state)?.spend?.halts.filter((h) => h.active).length ?? 0;
+      return activeHalts > 0 ? activeHalts : null;
+    },
+    render: ({data, now, go}) => (
+      <Spend
+        state={data.state}
+        now={now}
+        onRetry={data.reload}
+        onOpen={(run) => go({view: 'runs', run, tab: 'summary'})}
+      />
+    ),
+  },
+  {
+    id: 'plan',
+    label: 'Plan',
+    count: (d) => {
+      const n = ready(d.state)?.plan?.manifest_classes.length ?? 0;
+      return n > 0 ? n : null;
+    },
+    render: ({data, now, go}) => (
+      <Plan
+        state={data.state}
         now={now}
         onRetry={data.reload}
         onOpen={(run) => go({view: 'runs', run, tab: 'summary'})}
