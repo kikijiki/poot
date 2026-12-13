@@ -180,6 +180,7 @@ fn fragment_spec((br, bc, lanes, score, out, q): FragmentTiling) -> AttentionSpe
     };
     let mut spec = tiled_spec(br, bc, (1, 1), (1, 1));
     spec.precision = poot_graph_ir::OperandPrecision::Narrow(poot_graph_ir::FragmentDtype::F16);
+    let dk = spec.dk;
     spec.schedule = AttentionSchedule::Tiled {
         br,
         bc,
@@ -190,6 +191,8 @@ fn fragment_spec((br, bc, lanes, score, out, q): FragmentTiling) -> AttentionSpe
             score: wave(score),
             out: wave(out),
             q,
+            k_chunk: dk,
+            v_chunk: bc,
         },
     };
     spec
@@ -284,6 +287,82 @@ fn a_held_query_the_planner_refuses_spills() {
         spilled > 0,
         "the refused tiling fits ({vgprs} VGPRs): the held-register rule refuses what the file holds"
     );
+}
+
+/// POOT-1353: the Flash-Next block-selected fragment tiling (`hq = 24, n_rep = 12` query heads padded to 16 M rows,
+/// `dk = 256, dv = 256`, `ratio = 4, k = 512`, `br = 1, bc = 64, lanes = 128`) spills no register on gfx1151 in
+/// either its unchunked 64 KiB staging `(256, 64)` or its chunked 48 KiB staging `(128, 16)`, and lowers both products
+/// to `v_wmma_f32_16x16x16_f16` with zero `ds_load_u16`.
+#[test]
+fn the_fragment_selected_attention_at_flash_next_shape_spills_no_register() {
+    let wave = |(waves_m, waves_n, rows, cols)| WaveTile {
+        waves_m,
+        waves_n,
+        rows,
+        cols,
+    };
+    for (label, k_chunk, v_chunk) in [("unchunked", 256usize, 64usize), ("chunked", 128, 16)] {
+        let spec = AttentionSpec {
+            kv: crate::KvLane::F16,
+            precision: poot_graph_ir::OperandPrecision::Narrow(poot_graph_ir::FragmentDtype::F16),
+            batch: 1,
+            hq: 24,
+            n_rep: 12,
+            lq: 1024,
+            lk: 8192,
+            dk: 256,
+            dv: 256,
+            key: poot_graph_ir::KeyLayout::Single,
+            score: crate::ScoreTransform::Scale {
+                scale_bits: 0.0625f32.to_bits(),
+            },
+            mask: MaskKind::Blocks { ratio: 4, k: 512 },
+            bound: KeyBound::Static,
+            sink: AttentionSink::Absent,
+            schedule: AttentionSchedule::Tiled {
+                br: 1,
+                bc: 64,
+                lanes: 128,
+                micro: AttentionMicro::Fragment {
+                    dtype: poot_target::FragmentDtype::F16,
+                    layout: poot_target::FragmentLayout::Declared(poot_target::LaneMap::Rdna3),
+                    score: wave((1, 4, 1, 1)),
+                    out: wave((1, 4, 1, 4)),
+                    q: QOperand::Staged,
+                    k_chunk,
+                    v_chunk,
+                },
+            },
+        };
+        let name = format!("budget_fragment_selected_attention_{label}");
+        let body = attention_body(&name, &spec, 0..spec.workgroups(), 1, ROCM_ROUNDING).unwrap();
+        let Some((vgprs, spilled)) = compiled_registers(&body) else {
+            return;
+        };
+        eprintln!("{name}: {vgprs} VGPRs, {spilled} spilled");
+        assert_eq!(
+            spilled, 0,
+            "{name}: spilled {spilled} VGPRs of {vgprs} on gfx1151"
+        );
+        let Some(hsaco) = compiled_code_object(&body) else {
+            return;
+        };
+        if let Some(listing) = disassembly(&hsaco) {
+            let wmma = listing
+                .lines()
+                .filter(|line| line.trim_start().starts_with("v_wmma_f32_16x16x16_f16"))
+                .count();
+            let narrow_loads = listing
+                .lines()
+                .filter(|line| line.trim_start().starts_with("ds_load_u16"))
+                .count();
+            assert!(wmma > 0, "{name}: expected v_wmma_f32_16x16x16_f16");
+            assert_eq!(
+                narrow_loads, 0,
+                "{name}: operand fragments load 16 bytes wide"
+            );
+        }
+    }
 }
 
 /// V is staged `[channel][key]` from `[key][channel]` rows: each lane stages a run of 16 keys of one channel as two

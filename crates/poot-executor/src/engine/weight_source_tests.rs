@@ -22,6 +22,9 @@ use poot_runtime_common::MemoryCounters;
 use poot_weights::{AttnRole, WeightId, WeightMap, WeightMapError, WeightRole, WeightView};
 use std::ops::Range;
 
+/// Shared log of `(src, dst)` device copies replayed through [`Recorder`].
+type CopyLog = Arc<std::sync::Mutex<Vec<(usize, usize)>>>;
+
 /// Records every allocation (role, storage, native elements) and every write by buffer index,
 /// and charges each allocation to the runtime memory counters `Engine::stats` reads. `cap`, when
 /// set, is the target's single-buffer limit, so `compile`'s legalize sees it.
@@ -43,12 +46,16 @@ struct Recorder {
     /// What every read of a device buffer returns (a device-computed value the test scripts); a read of
     /// another length is zeros.
     read_bytes: Option<Vec<u8>>,
+    /// Device copies recorded between `begin()` and `finish()`.
+    pending_copies: Vec<(usize, usize)>,
+    /// When set, every `(src, dst)` copy replayed through `Device::replay` is appended.
+    replayed_copies: Option<CopyLog>,
 }
 
 impl Device for Recorder {
     type Buffer = usize;
     type Kernel = ();
-    type Recording = ();
+    type Recording = Vec<(usize, usize)>;
     type Error = std::convert::Infallible;
 
     fn memory_topology(&self) -> poot_target::MemoryTopology {
@@ -109,6 +116,7 @@ impl Device for Recorder {
         Ok(())
     }
     fn begin(&mut self) -> Result<(), std::convert::Infallible> {
+        self.pending_copies.clear();
         Ok(())
     }
     fn dispatch(&mut self, _d: DeviceDispatch<'_, Self>) -> Result<(), std::convert::Infallible> {
@@ -116,18 +124,22 @@ impl Device for Recorder {
     }
     fn copy(
         &mut self,
-        _src: &usize,
+        src: &usize,
         _src_offset: u64,
-        _dst: &usize,
+        dst: &usize,
     ) -> Result<(), std::convert::Infallible> {
+        self.pending_copies.push((*src, *dst));
         Ok(())
     }
-    fn finish(&mut self) -> Result<(), std::convert::Infallible> {
-        Ok(())
+    fn finish(&mut self) -> Result<Vec<(usize, usize)>, std::convert::Infallible> {
+        Ok(std::mem::take(&mut self.pending_copies))
     }
-    fn replay(&mut self, _recording: &()) -> Result<(), std::convert::Infallible> {
+    fn replay(&mut self, recording: &Vec<(usize, usize)>) -> Result<(), std::convert::Infallible> {
         if let Some(log) = &self.log {
             log.lock().unwrap().push("replay");
+        }
+        if let Some(copies) = &self.replayed_copies {
+            copies.lock().unwrap().extend_from_slice(recording);
         }
         Ok(())
     }
@@ -2259,6 +2271,300 @@ fn a_chain_enqueues_every_step_and_waits_once() {
         refused(&mut engine, &steps, &unexported),
         crate::ChainError::NoFeed { .. }
     ));
+}
+
+/// POOT-1749 (P2-04): `run_chain` validates each adjacent pair `steps[j].picked` against
+/// `steps[j + 1].slot` rather than checking each entry against itself, while keeping the
+/// `RepeatedEntry` self-loop check. Two entries that are each internally self-consistent but differ
+/// in element count or buffer storage are refused with `ChainError::FeedLanes` before any device
+/// work.
+///
+/// Mutation: restore the self-step check (`slot` vs `picked` on the same step) in `run_chain`; both
+/// incompatible pairs are admitted and this row goes red.
+#[test]
+fn a_chain_validates_adjacent_picked_against_next_slot() {
+    use poot_graph_ir::{ElementwiseBinOp, Outputs, Scalar};
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut engine = Engine::new(Recorder {
+        log: Some(Arc::clone(&log)),
+        ..Recorder::default()
+    });
+    let picked_id = BoundaryId(ValueId::new(1));
+    let build_entry = |engine: &Engine<Recorder>, slot: Slot, shape: Vec<usize>, dtype: DType| {
+        let b = Builder::for_tests();
+        let tok = b
+            .slot_named(slot, "tok", TensorType::new(shape, dtype))
+            .unwrap();
+        let next = match dtype {
+            DType::I32 => b
+                .binary_scalar(ElementwiseBinOp::Add, tok, Scalar::I32(1))
+                .unwrap(),
+            DType::F32 => b
+                .binary_scalar(ElementwiseBinOp::Add, tok, Scalar::F32(1.0))
+                .unwrap(),
+            DType::F16 => {
+                let f = b.cast(tok, DType::F32).unwrap();
+                let inc = b
+                    .binary_scalar(ElementwiseBinOp::Add, f, Scalar::F32(1.0))
+                    .unwrap();
+                b.cast(inc, DType::F16).unwrap()
+            }
+            other => panic!("unexpected dtype {other:?}"),
+        };
+        let graph = b
+            .finish(Outputs::new(next).with_export(picked_id, next))
+            .unwrap();
+        compile(engine, &graph)
+    };
+    let p_i32_2 = build_entry(&engine, Slot::Token, vec![2, 1], DType::I32);
+    let p_i32_4 = build_entry(&engine, Slot::Token, vec![4, 1], DType::I32);
+    let p_f32_2 = build_entry(&engine, Slot::Activation, vec![2, 1], DType::F32);
+    let p_f16_2 = build_entry(&engine, Slot::Activation, vec![2, 1], DType::F16);
+    let weights = store(vec![]);
+    let exe = engine
+        .load_weights(Arc::clone(&weights), map(&weights, vec![]), None)
+        .unwrap();
+    let e_i32_2 = engine.add_entry(exe, &p_i32_2).unwrap();
+    let e_i32_4 = engine.add_entry(exe, &p_i32_4).unwrap();
+    let e_f32_2 = engine.add_entry(exe, &p_f32_2).unwrap();
+    let e_f16_2 = engine.add_entry(exe, &p_f16_2).unwrap();
+    let tok_feed = crate::ChainFeed {
+        picked: picked_id,
+        slot: SlotKey::new(Slot::Token, Some("tok")),
+    };
+    let act_feed = crate::ChainFeed {
+        picked: picked_id,
+        slot: SlotKey::new(Slot::Activation, Some("tok")),
+    };
+    let tokens: Vec<u8> = [4i32, 9].iter().flat_map(|t| t.to_le_bytes()).collect();
+    let f32s: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let shape = [2usize, 1];
+    let mut first_tok = StepInputs::new();
+    first_tok.push(
+        tok_feed.slot.clone(),
+        &shape,
+        poot_tensor::HostView::new(DType::I32, 2, &tokens).unwrap(),
+    );
+    let mut first_act = StepInputs::new();
+    first_act.push(
+        act_feed.slot.clone(),
+        &shape,
+        poot_tensor::HostView::new(DType::F32, 2, &f32s).unwrap(),
+    );
+    let second = StepInputs::new();
+    let refused = |engine: &mut Engine<Recorder>,
+                   a: EntryId,
+                   b: EntryId,
+                   first: &StepInputs<'_>,
+                   feed: &crate::ChainFeed| {
+        let before = log.lock().unwrap().len();
+        let steps = [
+            crate::ChainStep {
+                entry: a,
+                inputs: first,
+            },
+            crate::ChainStep {
+                entry: b,
+                inputs: &second,
+            },
+        ];
+        let error = match engine.step_chain(exe, &steps, feed, &mut NoSync) {
+            Err(ExecError::Chain(error)) => *error,
+            Err(other) => panic!("expected a chain refusal, got {other}"),
+            Ok(_) => panic!("incompatible chain ({a:?} -> {b:?}) was admitted"),
+        };
+        assert_eq!(log.lock().unwrap().len(), before, "refusal did no work");
+        error
+    };
+    assert!(matches!(
+        refused(&mut engine, e_i32_2, e_i32_4, &first_tok, &tok_feed),
+        ChainError::FeedLanes {
+            entry,
+            picked: (picked_storage, 2),
+            slot: (slot_storage, 4),
+        } if entry == e_i32_4
+            && picked_storage == BufferStorage::i32()
+            && slot_storage == BufferStorage::i32()
+    ));
+    assert!(matches!(
+        refused(&mut engine, e_f32_2, e_f16_2, &first_act, &act_feed),
+        ChainError::FeedLanes {
+            entry,
+            picked: (picked_storage, 2),
+            slot: (slot_storage, 2),
+        } if entry == e_f16_2
+            && picked_storage == BufferStorage::f32()
+            && slot_storage != BufferStorage::f32()
+    ));
+    assert!(matches!(
+        refused(&mut engine, e_i32_2, e_i32_2, &first_tok, &tok_feed),
+        ChainError::RepeatedEntry(entry) if entry == e_i32_2
+    ));
+}
+
+/// POOT-1749 (P2-12): cached chain copy links are keyed by `(from, to, feed)` rather than
+/// `(from, to)` alone, so re-chaining the same entry pair with a different `ChainFeed` records and
+/// replays the new copy link instead of silently replaying the stale one.
+///
+/// Mutation: ignore `feed` when looking up cached links in `ensure_link`/`replay_link`; the second
+/// chain replays the first feed's `(src, dst)` buffers and this row goes red.
+#[test]
+fn re_chaining_entries_with_a_different_feed_records_a_distinct_copy_link() {
+    use poot_graph_ir::{ElementwiseBinOp, Outputs, Scalar};
+    let copies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut engine = Engine::new(Recorder {
+        replayed_copies: Some(Arc::clone(&copies)),
+        ..Recorder::default()
+    });
+    let slot_a = SlotKey::new(Slot::Token, Some("tok_a"));
+    let slot_b = SlotKey::new(Slot::Token, Some("tok_b"));
+    let picked_a = BoundaryId(ValueId::new(10));
+    let picked_b = BoundaryId(ValueId::new(11));
+
+    // Entry 0 exports two distinct buffers (`picked_a` and `picked_b`).
+    let b0 = Builder::for_tests();
+    let t0 = b0
+        .slot_named(
+            Slot::Token,
+            "tok_a",
+            TensorType::new(vec![2, 1], DType::I32),
+        )
+        .unwrap();
+    let out_a = b0
+        .binary_scalar(ElementwiseBinOp::Add, t0, Scalar::I32(1))
+        .unwrap();
+    let out_b = b0
+        .binary_scalar(ElementwiseBinOp::Add, t0, Scalar::I32(2))
+        .unwrap();
+    let g0 = b0
+        .finish(
+            Outputs::new(out_a)
+                .with_export(picked_a, out_a)
+                .with_export(picked_b, out_b),
+        )
+        .unwrap();
+    let p0 = compile(&engine, &g0);
+
+    // Entry 1 accepts two distinct token slots (`tok_a` and `tok_b`).
+    let b1 = Builder::for_tests();
+    let in_a = b1
+        .slot_named(
+            Slot::Token,
+            "tok_a",
+            TensorType::new(vec![2, 1], DType::I32),
+        )
+        .unwrap();
+    let in_b = b1
+        .slot_named(
+            Slot::Token,
+            "tok_b",
+            TensorType::new(vec![2, 1], DType::I32),
+        )
+        .unwrap();
+    let sum = b1.binary(ElementwiseBinOp::Add, in_a, in_b).unwrap();
+    let g1 = b1.finish(Outputs::new(sum)).unwrap();
+    let p1 = compile(&engine, &g1);
+
+    let weights = store(vec![]);
+    let exe = engine
+        .load_weights(Arc::clone(&weights), map(&weights, vec![]), None)
+        .unwrap();
+    let e0 = engine.add_entry(exe, &p0).unwrap();
+    let e1 = engine.add_entry(exe, &p1).unwrap();
+
+    let feed_a = crate::ChainFeed {
+        picked: picked_a,
+        slot: slot_a.clone(),
+    };
+    let feed_b = crate::ChainFeed {
+        picked: picked_b,
+        slot: slot_b.clone(),
+    };
+    let bytes: Vec<u8> = [3i32, 7].iter().flat_map(|t| t.to_le_bytes()).collect();
+    let shape = [2usize, 1];
+    let make_inputs = |key: &SlotKey| {
+        let mut inputs = StepInputs::new();
+        inputs.push(
+            key.clone(),
+            &shape,
+            poot_tensor::HostView::new(DType::I32, 2, &bytes).unwrap(),
+        );
+        inputs
+    };
+    let step0_in = make_inputs(&slot_a);
+    let step1_in_for_feed_a = make_inputs(&slot_b);
+    let step1_in_for_feed_b = make_inputs(&slot_a);
+
+    copies.lock().unwrap().clear();
+    engine
+        .step_chain(
+            exe,
+            &[
+                crate::ChainStep {
+                    entry: e0,
+                    inputs: &step0_in,
+                },
+                crate::ChainStep {
+                    entry: e1,
+                    inputs: &step1_in_for_feed_a,
+                },
+            ],
+            &feed_a,
+            &mut NoSync,
+        )
+        .unwrap();
+    let copy_a = copies.lock().unwrap().clone();
+    assert_eq!(copy_a.len(), 1, "feed_a must replay one copy link");
+
+    copies.lock().unwrap().clear();
+    engine
+        .step_chain(
+            exe,
+            &[
+                crate::ChainStep {
+                    entry: e0,
+                    inputs: &step0_in,
+                },
+                crate::ChainStep {
+                    entry: e1,
+                    inputs: &step1_in_for_feed_b,
+                },
+            ],
+            &feed_b,
+            &mut NoSync,
+        )
+        .unwrap();
+    let copy_b = copies.lock().unwrap().clone();
+    assert_eq!(copy_b.len(), 1, "feed_b must replay one copy link");
+    assert_ne!(
+        copy_a[0].0, copy_b[0].0,
+        "feed_b must copy from picked_b, not stale picked_a"
+    );
+    assert_ne!(
+        copy_a[0].1, copy_b[0].1,
+        "feed_b must copy into tok_b, not stale tok_a"
+    );
+
+    // Re-running feed_a replays its cached link.
+    copies.lock().unwrap().clear();
+    engine
+        .step_chain(
+            exe,
+            &[
+                crate::ChainStep {
+                    entry: e0,
+                    inputs: &step0_in,
+                },
+                crate::ChainStep {
+                    entry: e1,
+                    inputs: &step1_in_for_feed_a,
+                },
+            ],
+            &feed_a,
+            &mut NoSync,
+        )
+        .unwrap();
+    assert_eq!(*copies.lock().unwrap(), copy_a);
 }
 
 /// POOT-1149: the paged attention kernel reads its pools through the block table without a bound check, so a

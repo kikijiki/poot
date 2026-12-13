@@ -427,8 +427,9 @@ impl GraphInner {
             })?;
             self.arguments.push(argument_of(&argument));
         }
-        match properties.init_stage_required {
-            ZE_GRAPH_STAGE_COMMAND_LIST_INITIALIZE => {
+        match GraphInitStage::from_raw(properties.init_stage_required)? {
+            GraphInitStage::None => {}
+            GraphInitStage::CommandListInitialize => {
                 let append = table
                     .append_graph_initialize
                     .ok_or(L0Error::MissingSymbol {
@@ -443,24 +444,47 @@ impl GraphInner {
                 let recording = recording.finish()?;
                 context.execute(&recording, Duration::from_secs(30))?;
             }
-            ZE_GRAPH_STAGE_INITIALIZE => {
+            GraphInitStage::GraphInitialize => {
                 let initialize = table.graph_initialize.ok_or(L0Error::MissingSymbol {
                     symbol: "pfnGraphInitialize",
                 })?;
                 // SAFETY: the graph is live.
                 check("zeGraphInitialize", unsafe { initialize(self.handle) })?;
             }
-            _ => {}
         }
         Ok(())
     }
 }
 
+/// Decoded `ze_graph_properties_2_t::init_stage_required` bitmask: `0` means no initialization
+/// stage is required; any unrecognized bit fails explicitly instead of being silently ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphInitStage {
+    None,
+    CommandListInitialize,
+    GraphInitialize,
+}
+
+impl GraphInitStage {
+    fn from_raw(stage: u32) -> Result<Self, L0Error> {
+        match stage {
+            0 => Ok(Self::None),
+            ZE_GRAPH_STAGE_COMMAND_LIST_INITIALIZE => Ok(Self::CommandListInitialize),
+            ZE_GRAPH_STAGE_INITIALIZE => Ok(Self::GraphInitialize),
+            other => Err(L0Error::UnsupportedInitStage { stage: other }),
+        }
+    }
+}
+
 fn argument_of(raw: &GraphArgumentProperties) -> GraphArgument {
-    // SAFETY: the driver writes a NUL-terminated name into the fixed array it was handed.
-    let name = unsafe { CStr::from_ptr(raw.name.as_ptr()) }
-        .to_string_lossy()
-        .into_owned();
+    // Bounded scan of the fixed 256-byte `name` array: if a driver fills all 256 bytes without a
+    // trailing NUL, we never over-read past the end of `raw.name`.
+    let raw_bytes: [u8; crate::ffi::GRAPH_ARGUMENT_NAME_LEN] = raw.name.map(|c| c as u8);
+    let name_bytes = match CStr::from_bytes_until_nul(&raw_bytes) {
+        Ok(cstr) => cstr.to_bytes(),
+        Err(_) => &raw_bytes[..],
+    };
+    let name = String::from_utf8_lossy(name_bytes).into_owned();
     // The driver pads `dims` to five entries with ones; the leading entries before the real rank are the
     // padding, which this crate does not interpret: callers compare the trailing product and the name.
     GraphArgument {
@@ -619,3 +643,59 @@ struct RecordingInner {
 /// A closed command list of graph executions and copies. Cloning shares it; it replays any number of times.
 #[derive(Clone)]
 pub struct L0Recording(Rc<RecordingInner>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// POOT-1748 (P2-27): `argument_of` scans `raw.name` bounded by its 256-byte array via
+    /// `CStr::from_bytes_until_nul` instead of assuming NUL termination, so an unterminated
+    /// 256-byte name followed by non-zero struct fields never over-reads past `raw.name`.
+    ///
+    /// Mutation: restore `unsafe { CStr::from_ptr(raw.name.as_ptr()) }`; with `kind = 0x0101_0101`
+    /// right after `raw.name` in `#[repr(C)] GraphArgumentProperties`, `CStr::from_ptr` reads into
+    /// `kind` and returns length > 256 (red).
+    #[test]
+    fn argument_name_scan_is_bounded_without_nul_terminator() {
+        let mut terminated = GraphArgumentProperties::new();
+        for (slot, &b) in terminated.name.iter_mut().zip(b"input_0\0") {
+            *slot = b as c_char;
+        }
+        assert_eq!(argument_of(&terminated).name, "input_0");
+
+        let mut unterminated = GraphArgumentProperties::new();
+        unterminated.name = [b'x' as c_char; crate::ffi::GRAPH_ARGUMENT_NAME_LEN];
+        // Non-zero bytes immediately following `raw.name` in `#[repr(C)] GraphArgumentProperties`
+        // make an unbounded `CStr::from_ptr` over-read visibly fail the length assertion.
+        unterminated.kind = 0x4141_4141;
+        let parsed = argument_of(&unterminated);
+        assert_eq!(parsed.name.len(), crate::ffi::GRAPH_ARGUMENT_NAME_LEN);
+        assert!(parsed.name.bytes().all(|b| b == b'x'));
+    }
+
+    /// POOT-1748 (P2-27): `GraphInitStage::from_raw` explicitly matches `0`,
+    /// `ZE_GRAPH_STAGE_COMMAND_LIST_INITIALIZE`, and `ZE_GRAPH_STAGE_INITIALIZE`, and refuses any
+    /// unrecognized value with `L0Error::UnsupportedInitStage`.
+    ///
+    /// Mutation: map unknown stages to `Ok(GraphInitStage::None)` (matching the old `_ => {}`);
+    /// unknown values return `Ok` and this row goes red.
+    #[test]
+    fn graph_init_stage_matches_zero_explicitly_and_refuses_unknown_stages() {
+        assert_eq!(GraphInitStage::from_raw(0).unwrap(), GraphInitStage::None);
+        assert_eq!(
+            GraphInitStage::from_raw(ZE_GRAPH_STAGE_COMMAND_LIST_INITIALIZE).unwrap(),
+            GraphInitStage::CommandListInitialize
+        );
+        assert_eq!(
+            GraphInitStage::from_raw(ZE_GRAPH_STAGE_INITIALIZE).unwrap(),
+            GraphInitStage::GraphInitialize
+        );
+        for unknown in [3, 4, 0x10, u32::MAX] {
+            let err = GraphInitStage::from_raw(unknown);
+            assert!(
+                matches!(err, Err(L0Error::UnsupportedInitStage { stage }) if stage == unknown),
+                "stage={unknown:#x}: got {err:?}"
+            );
+        }
+    }
+}

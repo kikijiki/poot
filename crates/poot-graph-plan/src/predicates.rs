@@ -1040,7 +1040,7 @@ fn attention_held_wave_tile(
 /// wave grid per product its weighing picks.
 fn attention_micros(
     fragment: Option<poot_target::FragmentConfig>,
-    (rows, bc, dv, dk): (usize, usize, usize, usize),
+    (rows, bc, dv, dk, shared_dim): (usize, usize, usize, usize, usize),
     lanes: usize,
     q: poot_kernelgen::QOperand,
 ) -> Vec<(poot_kernelgen::AttentionMicro, usize)> {
@@ -1063,7 +1063,11 @@ fn attention_micros(
         Some(config) => {
             let lane_count = config.subgroup as usize;
             let waves = lanes / lane_count;
-            if !lanes.is_multiple_of(lane_count) || waves > config.waves as usize {
+            if lanes == 0
+                || !lanes.is_multiple_of(lane_count)
+                || waves > config.waves as usize
+                || !(rows * dk).is_multiple_of(lanes)
+            {
                 return Vec::new();
             }
             let score = match q {
@@ -1084,16 +1088,46 @@ fn attention_micros(
                         * config.operand_registers() as usize
                 }
             };
-            vec![(
-                poot_kernelgen::AttentionMicro::Fragment {
-                    dtype: config.dtype,
-                    layout: config.layout,
-                    score,
-                    out,
-                    q,
-                },
-                accumulators + held_q,
-            )]
+            let edge = config.shape.k as usize;
+            let head_dim = dk - shared_dim;
+            let k_chunks: Vec<usize> = (1..=dk / edge)
+                .rev()
+                .map(|steps| steps * edge)
+                .filter(|&k_chunk| {
+                    dk.is_multiple_of(k_chunk)
+                        && if k_chunk == dk {
+                            (bc * head_dim).is_multiple_of(lanes)
+                                && (bc * shared_dim).is_multiple_of(lanes)
+                        } else {
+                            head_dim.is_multiple_of(k_chunk) && (bc * k_chunk).is_multiple_of(lanes)
+                        }
+                })
+                .collect();
+            let v_chunks: Vec<usize> = (1..=bc / edge)
+                .rev()
+                .map(|steps| steps * edge)
+                .filter(|&v_chunk| {
+                    bc.is_multiple_of(v_chunk) && (v_chunk * dv).is_multiple_of(lanes)
+                })
+                .collect();
+            let mut out_micros = Vec::with_capacity(k_chunks.len() * v_chunks.len());
+            for &k_chunk in &k_chunks {
+                for &v_chunk in &v_chunks {
+                    out_micros.push((
+                        poot_kernelgen::AttentionMicro::Fragment {
+                            dtype: config.dtype,
+                            layout: config.layout,
+                            score,
+                            out,
+                            q,
+                            k_chunk,
+                            v_chunk,
+                        },
+                        accumulators + held_q,
+                    ));
+                }
+            }
+            out_micros
         }
     }
 }
@@ -1132,17 +1166,35 @@ fn attention_micros(
 /// 25.2 over 512, POOT-1440; 128 rows with Q held over 256 lanes 17.5 ms, over 512 lanes 25.0 at the same 32-key
 /// block and 20.5 at a 64-key one, POOT-1447). The block sets how many barriers and softmax combines a key costs.
 /// A held Q drops the Q fragment loads of every key block (at equal tiling 17.5 against 18.2 ms) and frees its
-/// workgroup memory. A block-selected attention and a single-row (decode) one are not tiled: their rows share no
-/// key blocks.
+/// workgroup memory. A single-row (decode) attention is not tiled; a block-selected prefill (`MaskKind::Blocks`,
+/// POOT-1353) tiles at `br == 1` on a multi-wave matrix unit, packing the `n_rep` query heads of a key/value head
+/// into the M dimension of the fragment tile.
 pub(crate) fn attention_tiling(
     spec: &poot_kernelgen::AttentionSpec,
     caps: &DeviceCaps,
 ) -> Option<poot_kernelgen::AttentionSchedule> {
-    if spec.lq < 2 || matches!(spec.mask, poot_kernelgen::MaskKind::Blocks { .. }) {
+    if spec.lq < 2 {
         return None;
     }
-    let fragment = attention_fragment_config(spec, caps)
-        .filter(|config| spec.dk.is_multiple_of(config.shape.k as usize));
+    let selected = matches!(spec.mask, poot_kernelgen::MaskKind::Blocks { .. });
+    let fragment = attention_fragment_config(spec, caps).filter(|config| {
+        spec.dk.is_multiple_of(config.shape.k as usize)
+            && spec.dv.is_multiple_of(config.shape.n as usize)
+    });
+    if selected {
+        let config = fragment?;
+        let subgroup = config.subgroup as usize;
+        let launch = caps.gemm_launch();
+        let saturating = (launch.saturating_lanes / launch.fill_workgroups_per_unit) as usize;
+        let tile_rows = spec.n_rep.next_multiple_of(config.shape.m as usize);
+        let max_score_waves = (tile_rows / config.shape.m as usize)
+            * (FRAGMENT_KEY_BLOCKS[0] / config.shape.n as usize);
+        let max_out_waves =
+            (tile_rows / config.shape.m as usize) * (spec.dv / config.shape.n as usize);
+        let tile_cap_lanes = max_score_waves.min(max_out_waves) * subgroup;
+        let min_lanes = saturating.min(tile_cap_lanes).max(2 * subgroup);
+        return attention_tiling_of(spec, caps, Some(config), min_lanes);
+    }
     let registers = attention_tiling_of(spec, caps, None, 0);
     // A workgroup's lanes are all the latency hiding a compute unit has (one is resident per unit), so a fragment
     // tiling must run at least as many as the register tiles it replaces. wgpu cannot widen its subgroups, so its
@@ -1170,8 +1222,21 @@ fn attention_tiling_of(
     let launch = caps.gemm_launch();
     let lanes_limit =
         (caps.max_workgroup_size[0] as usize).min(caps.max_workgroup_invocations as usize);
-    let positions = std::iter::successors(Some(1usize), |br| Some(br * 2))
-        .take_while(|br| br * spec.n_rep <= TILED_MAX_ROWS && *br < 2 * spec.lq);
+    let selected = matches!(spec.mask, poot_kernelgen::MaskKind::Blocks { .. });
+    let shared_dim = match spec.key {
+        poot_graph_ir::KeyLayout::Split { shared_dim } => shared_dim,
+        poot_graph_ir::KeyLayout::Single | poot_graph_ir::KeyLayout::Paged { .. } => 0,
+    };
+    let positions: Vec<usize> = if selected {
+        (spec.n_rep <= TILED_MAX_ROWS)
+            .then_some(1)
+            .into_iter()
+            .collect()
+    } else {
+        std::iter::successors(Some(1usize), |br| Some(br * 2))
+            .take_while(|br| br * spec.n_rep <= TILED_MAX_ROWS && *br < 2 * spec.lq)
+            .collect()
+    };
     // A fragment workgroup is whole waves, down to the one wave a runtime that cannot widen its subgroups allows.
     let register_lanes: Vec<usize> = launch.tiled_lanes().collect();
     let (widths, key_blocks, operands): (&[usize], &[usize], &[QOperand]) = match fragment {
@@ -1197,7 +1262,7 @@ fn attention_tiling_of(
             Some(_) => launch.register_budget.held(lanes).map(|held| held as usize),
         }
     };
-    let candidates = positions.flat_map(|br| {
+    let candidates = positions.into_iter().flat_map(|br| {
         widths
             .iter()
             .copied()
@@ -1210,8 +1275,17 @@ fn attention_tiling_of(
     });
     candidates
         .flat_map(|(br, lanes, bc, q)| {
-            let rows = br * spec.n_rep;
-            let micros = attention_micros(fragment, (rows, bc, spec.dv, spec.dk), lanes, q);
+            let logical_rows = br * spec.n_rep;
+            let tile_rows = match (selected, fragment) {
+                (true, Some(config)) => logical_rows.next_multiple_of(config.shape.m as usize),
+                _ => logical_rows,
+            };
+            let micros = attention_micros(
+                fragment,
+                (tile_rows, bc, spec.dv, spec.dk, shared_dim),
+                lanes,
+                q,
+            );
             micros
                 .into_iter()
                 .map(move |(micro, held)| (br, lanes, bc, q, micro, held))
@@ -1237,23 +1311,38 @@ fn attention_tiling_of(
                 .compute_units
                 .known()
                 .is_some_and(|units| tiled.row_groups() >= units as usize);
-            // Larger ranks first; a fragment tiling's width counts down (the narrowest wins). Among the
+            let (unchunked, chunk_passes, k_chunk_rank) = match micro {
+                poot_kernelgen::AttentionMicro::Fragment {
+                    k_chunk, v_chunk, ..
+                } => (
+                    usize::from(k_chunk == spec.dk && v_chunk == bc),
+                    spec.dk / k_chunk + bc / v_chunk,
+                    k_chunk,
+                ),
+                poot_kernelgen::AttentionMicro::Scalar { .. } => (1, 2, spec.dk),
+            };
+            // Larger ranks first; a fragment tiling's width counts down (the narrowest wins), unchunked staging
+            // wins ahead of chunked staging, and among chunked stagings the fewest passes win. Among the
             // micro-tiles of one register tiling the fewest LDS reads per lane and key block win, then the
             // narrower tiles: the pairs the workgroup memory rejects are not candidates.
             let rank = match fragment {
                 Some(_) => (
                     rows,
                     usize::MAX - lanes,
+                    unchunked,
                     bc,
                     usize::from(q == QOperand::Held),
-                    0,
+                    usize::MAX - chunk_passes,
+                    k_chunk_rank,
                 ),
                 None => (
                     lanes,
                     rows,
+                    1,
                     bc,
                     0,
                     usize::MAX - attention_lds_reads(micro, spec, bc),
+                    0,
                 ),
             };
             (lds <= caps.lds_bytes as usize && fills).then_some((rank, schedule))

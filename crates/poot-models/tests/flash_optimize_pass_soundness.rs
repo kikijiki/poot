@@ -372,8 +372,8 @@ fn dispatch_count_regression_on_real_qwen2_decode_configs() {
 
 /// Dispatch counts of the real-config decode graphs at capacity 64, F32 weights, as `compile` prepares them for the
 /// representative GPU target (its dense contraction fold and KV-stride legalization included).
-const PIN_QWEN2: usize = 367;
-const PIN_QWEN3: usize = 483;
+const PIN_QWEN2: usize = 343;
+const PIN_QWEN3: usize = 455;
 
 #[test]
 fn flash_default_cuts_prefill_dispatch_count() {

@@ -223,6 +223,20 @@ pub struct RocmContext {
     /// Link costs measured at open (`calibrate` in `external.rs`); `None` only before calibration finishes
     /// or in unit-test fake contexts.
     pub(crate) links: Option<poot_target::LinkCalibration>,
+    /// Count of host-mapped `write_with` closures currently holding `&mut [u8]` on this context:
+    /// nonzero refuses re-entrant queue submissions that could race with the active host slice.
+    pub(crate) active_host_writes: std::cell::Cell<usize>,
+}
+
+/// RAII counter for active host-mapped `write_with` closures on a [`RocmContext`].
+pub(crate) struct ContextHostWriteGuard<'a> {
+    active: &'a std::cell::Cell<usize>,
+}
+
+impl Drop for ContextHostWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.active.set(self.active.get().saturating_sub(1));
+    }
 }
 
 /// Construction-time options for [`RocmContext::new_with_options`] (Card 548): the
@@ -664,6 +678,21 @@ impl RocmContext {
     /// allocations are not host-addressable and use DMA transfers.
     pub(crate) fn is_host_addressable(&self, pool: Pool) -> bool {
         pool == Pool::Fine && self.upload_strategy() == UploadStrategy::HostWrite
+    }
+
+    pub(crate) fn enter_host_write(&self) -> ContextHostWriteGuard<'_> {
+        self.active_host_writes
+            .set(self.active_host_writes.get() + 1);
+        ContextHostWriteGuard {
+            active: &self.active_host_writes,
+        }
+    }
+
+    pub(crate) fn ensure_no_active_host_write(&self, op: &'static str) -> Result<(), RocmError> {
+        if self.active_host_writes.get() != 0 {
+            return Err(RocmError::ReentrantBufferAccess { op });
+        }
+        Ok(())
     }
 
     /// The native HSA pool handle `pool` names (Card 547a scope).

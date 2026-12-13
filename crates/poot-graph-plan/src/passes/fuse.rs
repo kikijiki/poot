@@ -736,36 +736,38 @@ pub fn fuse(g: &Graph, rows: RowOutputs) -> Result<Graph, EditError> {
     with_eqns(g, eqns)
 }
 
-/// The contraction epilogue fuse rule: a dense contraction head whose result is read only by a chain of float
-/// pointwise steps becomes one [`OpKind::ContractionEpilogue`] at the chain's last equation, so a bias, a
-/// residual add or an activation rides in the contraction kernel's store instead of costing a dispatch and a
-/// round trip through memory. This is the only producer of the op: tracers state the contraction and the
-/// chain (`ops::linear`, the residual add), never the fused form.
+/// The contraction epilogue fuse rule: a contraction head whose result feeds a closed DAG of float pointwise
+/// steps becomes one [`OpKind::ContractionEpilogue`] at the DAG's unique exit equation, so a bias, a residual
+/// add or a multi-use activation diamond (`silu`, `gelu`, `relu^2`, clamped or scaled activations) rides in the
+/// contraction kernel's store instead of costing a dispatch and a round trip through memory. This is the only
+/// producer of the op: tracers state the contraction and the pointwise ops, never the fused form.
 ///
-/// A chain extends while the current value has exactly one use, is not pinned (a graph output or state
-/// value), and that use is a pointwise step ([`is_fusable`], float dtype) whose output has the head's shape.
-/// Each step's other operands become the epilogue region's extra inputs, read at their broadcast position of
-/// the output element (a bias `[N]`, a residual `[.., M, N]`, a per-row scale `[M, 1]`) or inline literals.
-/// A single-use `Broadcast` feeding a step is folded into its leaf. The rule never reads a value defined after the
-/// chain's last equation, because the fused equation sits where that equation was. Two heads never share a step: a
-/// step is claimed by the first chain that reaches it.
+/// Starting from a contraction head, the rule grows a closed DAG over [`is_epilogue_step`] equations whose
+/// internal values are unpinned and have every reader inside the DAG; once a closed single-exit DAG is reached
+/// it is recorded and growth tries to extend past that exit, stopping before any external reader, pinned value,
+/// or binary step whose other operand is another contraction head reading the same activation (keeping sibling
+/// projections like `q/k/v` and `gate/up` independent for barrier elision and horizontal fusion). Steps keep
+/// their topological program order inside the [`FusedRegion`], and every external operand (including a folded
+/// single-use `Broadcast`) is defined strictly before the DAG exit equation where the fused equation sits.
 ///
-/// Near misses stay as they were: a head with two consumers, a reducing or reshaping consumer, a step that
-/// changes the shape or the dtype, and a head `head_lowers` refuses (the planner's schedule for it takes no
-/// epilogue).
+/// Near misses stay as they were: a head with an escaping consumer, a reducing or reshaping consumer, a step
+/// that changes the shape or the dtype, and a head `head_lowers` refuses (the planner's schedule for it takes
+/// no epilogue).
 pub(crate) fn fuse_contraction_epilogues(
     g: &Graph,
     head_lowers: impl Fn(&Graph, &Eqn) -> bool,
 ) -> Result<Graph, EditError> {
     let mut producer: ValueTable<Option<usize>> = ValueTable::filled(g.values().len(), None);
     let mut uses: ValueTable<usize> = ValueTable::filled(g.values().len(), 0);
-    let mut consumer: ValueTable<Option<usize>> = ValueTable::filled(g.values().len(), None);
+    let mut readers: ValueTable<Vec<usize>> = ValueTable::filled(g.values().len(), Vec::new());
     for (e, eqn) in g.eqns().iter().enumerate() {
         producer[eqn.out] = Some(e);
         for operand in &eqn.inputs {
             if let Atom::Value(v) = operand {
                 uses[*v] += 1;
-                consumer[*v].get_or_insert(e);
+                if readers[*v].last() != Some(&e) {
+                    readers[*v].push(e);
+                }
             }
         }
     }
@@ -781,36 +783,119 @@ pub(crate) fn fuse_contraction_epilogues(
             continue;
         };
         let head_ty = g.aval(head.out);
-        let mut chain: Vec<usize> = Vec::new();
-        let mut current = head.out;
-        while single_use(current) {
-            let Some(next) = consumer[current] else {
-                break;
-            };
-            let step = &g.eqns()[next];
-            if absorbed.contains(&next)
-                || fused_at.contains_key(&next)
-                || !is_epilogue_step(g, step, head_ty)
+        let can_absorb = |step_idx: usize| -> bool {
+            if absorbed.contains(&step_idx) || fused_at.contains_key(&step_idx) {
+                return false;
+            }
+            let step = &g.eqns()[step_idx];
+            if !is_epilogue_step(g, step, head_ty) {
+                return false;
+            }
+            // Do not absorb a binary step whose other operand is a later contraction head reading the same
+            // activation: this prevents dragging an earlier sibling head (`gate`, `y0`) past a later sibling
+            // (`up`, `y1`) so the earlier head keeps its own epilogue without depending on the later one,
+            // while still letting the later head absorb the binary step without adding a dispatch.
+            if matches!(step.op, OpKind::Binary(_))
+                && let Some(Atom::Value(head_act)) = head.inputs.first()
             {
+                let reads_later_sibling_head = step.inputs.iter().any(|operand| {
+                    let Atom::Value(v) = operand else {
+                        return false;
+                    };
+                    if *v == head.out {
+                        return false;
+                    }
+                    let Some(p) = producer[*v] else {
+                        return false;
+                    };
+                    if p <= h {
+                        return false;
+                    }
+                    let other = &g.eqns()[p];
+                    epilogue_head(g, other).is_some()
+                        && matches!(other.inputs.first(), Some(Atom::Value(a)) if a == head_act)
+                });
+                if reads_later_sibling_head {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let mut best: Option<Vec<usize>> = None;
+        let mut current: HashSet<usize> = HashSet::new();
+        let mut exit_val = head.out;
+        'grow: loop {
+            if pinned.contains(&exit_val) || readers[exit_val].is_empty() {
                 break;
             }
-            chain.push(next);
-            current = step.out;
+            let mut candidate = current.clone();
+            for &r in &readers[exit_val] {
+                if !can_absorb(r) {
+                    break 'grow;
+                }
+                candidate.insert(r);
+            }
+            let mut max_idx = candidate
+                .iter()
+                .copied()
+                .max()
+                .expect("readers[exit_val] is non-empty");
+            let mut closed: HashSet<usize> = current.clone();
+            loop {
+                let mut to_close: Vec<usize> = candidate
+                    .iter()
+                    .copied()
+                    .filter(|&e| e < max_idx && !closed.contains(&e))
+                    .collect();
+                if to_close.is_empty() {
+                    break;
+                }
+                to_close.sort_unstable();
+                for e in to_close {
+                    let out = g.eqns()[e].out;
+                    if pinned.contains(&out) || readers[out].is_empty() {
+                        break 'grow;
+                    }
+                    for &r in &readers[out] {
+                        if !candidate.contains(&r) {
+                            if !can_absorb(r) {
+                                break 'grow;
+                            }
+                            candidate.insert(r);
+                            if r > max_idx {
+                                max_idx = r;
+                            }
+                        }
+                    }
+                    closed.insert(e);
+                }
+            }
+            current = candidate;
+            let mut ordered: Vec<usize> = current.iter().copied().collect();
+            ordered.sort_unstable();
+            best = Some(ordered);
+            exit_val = g.eqns()[max_idx].out;
         }
+        let Some(chain) = best else {
+            continue;
+        };
         let Some(&root) = chain.last() else {
             continue;
         };
-        // Asked only of a head with a chain to fuse: the answer plans the head.
+        // Asked only of a head with an epilogue to fuse: the answer plans the head.
         if !head_lowers(g, head) {
             continue;
         }
-        // The region's inputs: the head result (local 0), then every other value the chain reads, in order. A
-        // single-use `Broadcast` of a value is read through: the leaf is its source, which the epilogue reads
-        // at the output element's broadcast position, so the expanded copy (or a view of it) is never made.
+        // The region's inputs: the head result (local 0), then every other value the DAG reads, in step
+        // order. A single-use `Broadcast` of a value is read through: the leaf is its source, which the
+        // epilogue reads at the output element's broadcast position, so the expanded copy (or a view of it)
+        // is never made.
         let chain_values: HashSet<ValueId> = chain.iter().map(|&c| g.eqns()[c].out).collect();
         let mut extras: Vec<ValueId> = Vec::new();
         let mut leaf_of: HashMap<ValueId, usize> = HashMap::new();
         let mut folded: Vec<usize> = Vec::new();
+        let mut available = true;
         for &c in &chain {
             for operand in &g.eqns()[c].inputs {
                 let Atom::Value(v) = operand else {
@@ -824,6 +909,7 @@ pub(crate) fn fuse_contraction_epilogues(
                         if matches!(broadcast.op, OpKind::Broadcast { .. })
                             && single_use(*v)
                             && !absorbed.contains(&b)
+                            && !fused_at.contains_key(&b)
                             && matches!(
                                 broadcast.inputs.as_slice(),
                                 [Atom::Value(s)] if g.aval(*s).dtype == g.aval(*v).dtype
@@ -837,12 +923,22 @@ pub(crate) fn fuse_contraction_epilogues(
                     }
                     _ => *v,
                 };
+                if producer[source].is_some_and(|p| p >= root) {
+                    available = false;
+                    break;
+                }
                 let position = extras.iter().position(|e| *e == source).unwrap_or_else(|| {
                     extras.push(source);
                     extras.len() - 1
                 });
                 leaf_of.insert(*v, position);
             }
+            if !available {
+                break;
+            }
+        }
+        if !available {
+            continue;
         }
         let n_inputs = 1 + extras.len();
         let local_of = |v: ValueId| -> LocalId {
@@ -886,7 +982,7 @@ pub(crate) fn fuse_contraction_epilogues(
                 Atom::Lit(scalar) => scalar.ty(),
             })
             .collect();
-        // The fused equation must type exactly as the chain's last equation did.
+        // The fused equation must type exactly as the DAG's exit equation did.
         if op.infer(&operand_types).as_ref() != Ok(g.aval(g.eqns()[root].out)) {
             continue;
         }
@@ -916,18 +1012,18 @@ pub(crate) fn fuse_contraction_epilogues(
 /// The [`ContractionHead`] of `eqn` when it is a contraction an epilogue can follow: a `MatMul` whose operands
 /// and result share one float dtype (a mixed-dtype matmul is the tensor-core and decode-GEMV arms' contract), an
 /// `IndexedMatMul` of one float dtype (the routed expert matmul, whose gate weighting is the epilogue), a
-/// `DenseContraction`, or a plain (`Blocks(1)`) or indexed `PackedContraction`.
+/// `DenseContraction`, or a block-diagonal (`Blocks(b >= 1)`) or indexed `PackedContraction`.
 fn epilogue_head(g: &Graph, eqn: &Eqn) -> Option<ContractionHead> {
     match &eqn.op {
         OpKind::DenseContraction { weight, precision } => Some(ContractionHead::Dense {
             weight: *weight,
             precision: *precision,
         }),
-        // A plain or indexed contraction: both packed schedules carry an epilogue (`epilogue_head_lowers` asks the
-        // planned request).
+        // Any block-diagonal (`Blocks(b >= 1)`) or indexed packed contraction: both packed schedules (Gemv and
+        // RegisterTiled) carry an epilogue (`epilogue_head_lowers` asks the planned request).
         OpKind::PackedContraction {
             descriptor,
-            rows: rows @ (ContractionRows::Blocks(1) | ContractionRows::Indexed { .. }),
+            rows: rows @ (ContractionRows::Blocks(1..) | ContractionRows::Indexed { .. }),
             precision,
         } => Some(ContractionHead::Packed {
             descriptor: *descriptor,

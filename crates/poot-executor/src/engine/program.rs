@@ -5,7 +5,7 @@ use crate::device::{Device, LaunchKind};
 use crate::engine::residency::ResidentWeight;
 use crate::error::ExecError;
 use crate::handle::Table;
-use crate::{EntryId, SiteIdentity, TableIdentity};
+use crate::{ChainFeed, EntryId, SiteIdentity, TableIdentity};
 use poot_graph_ir::{BoundaryId, SlotKey, StateRole, TensorType};
 use poot_graph_plan::IndexSource;
 use poot_graph_plan::multi_device::ResidencyPlan;
@@ -33,10 +33,11 @@ pub(super) enum Loc {
 }
 
 /// The device copy that carries the token one chained step picked into the next step's token slot,
-/// recorded once per pair of entries.
+/// recorded once per `(from, to, feed)` tuple.
 pub(super) struct ChainLink<D: Device> {
     pub(super) from: EntryId,
     pub(super) to: EntryId,
+    pub(super) feed: ChainFeed,
     pub(super) recording: D::Recording,
 }
 

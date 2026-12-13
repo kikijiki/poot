@@ -67,6 +67,18 @@ pub enum L0Error {
         /// The wait that expired, in milliseconds.
         millis: u64,
     },
+    /// A host allocation must hold at least one byte.
+    #[error("a Level Zero host allocation must hold at least one byte")]
+    ZeroSizeAllocation,
+    /// `zeMemAllocHost` reported success but returned a null pointer.
+    #[error("zeMemAllocHost returned a null pointer")]
+    NullAllocation,
+    /// The driver reported a graph initialization stage this runtime does not recognize.
+    #[error("unsupported Level Zero graph initialization stage 0x{stage:x}")]
+    UnsupportedInitStage {
+        /// The raw `ze_graph_init_stage_t` bitmask the driver reported.
+        stage: u32,
+    },
     /// A byte range outside a host buffer.
     #[error("range {start}..{end} is outside a {len}-byte host buffer")]
     HostRange {

@@ -9,7 +9,6 @@
 //! XRT's objects are reference-counted: a hardware context keeps the device it was opened on alive, so no
 //! drop order between these wrappers can leave a dangling reference.
 
-#[cfg(any(test, feature = "test-support"))]
 use std::cell::Cell;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, BorrowedFd};
@@ -164,8 +163,7 @@ impl XrtDevice {
         match NonNull::new(map) {
             Some(map) => Ok(XrtBo {
                 handle,
-                map,
-                len: bytes,
+                map: HostMap::new(map, bytes),
             }),
             None => {
                 // SAFETY: `handle` was just allocated and is not used again.
@@ -203,8 +201,7 @@ impl XrtDevice {
         match NonNull::new(map) {
             Some(map) => Ok(XrtBo {
                 handle,
-                map,
-                len: bytes,
+                map: HostMap::new(map, bytes),
             }),
             None => {
                 // SAFETY: `handle` was just created and is not used again.
@@ -281,61 +278,144 @@ impl Drop for XrtDevice {
     }
 }
 
-/// One host-mapped buffer object. The mapping is the buffer's host view: the device reads and writes the same
-/// pages, and [`XrtBo::sync_to_device`] / [`XrtBo::sync_from_device`] make each side's writes visible to the
-/// other.
-pub(crate) struct XrtBo {
-    handle: NonNull<c_void>,
-    map: NonNull<u8>,
+/// Borrow-guarded host view of an [`XrtBo`]'s mapped bytes (`!Send`, `!Sync`). Enforces at
+/// runtime that no re-entrant `write`, `read`, or copy overlaps an active `&mut [u8]` slice handed
+/// to a `write` closure, even when [`XrtBo`] is shared through `Rc` (`XdnaBuffer`).
+struct HostMap {
+    ptr: NonNull<u8>,
     len: usize,
+    writing: Cell<bool>,
 }
 
-impl XrtBo {
-    /// The buffer's logical length in bytes (what `allocate` was asked for).
-    pub(crate) fn len(&self) -> usize {
+struct HostMapWriteLock<'a>(&'a Cell<bool>);
+
+impl Drop for HostMapWriteLock<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+impl HostMap {
+    fn new(ptr: NonNull<u8>, len: usize) -> Self {
+        Self {
+            ptr,
+            len,
+            writing: Cell::new(false),
+        }
+    }
+
+    fn len(&self) -> usize {
         self.len
     }
 
-    /// Hand `fill` the mapping's `range` to write. The caller syncs the range to the device afterwards.
-    /// `range` must lie inside the buffer.
-    pub(crate) fn write(&self, range: std::ops::Range<usize>, fill: impl FnOnce(&mut [u8])) {
+    fn write(&self, range: std::ops::Range<usize>, fill: impl FnOnce(&mut [u8])) {
         assert!(
             range.start <= range.end && range.end <= self.len,
             "range outside the buffer"
         );
-        // SAFETY: the range is inside the mapping, which holds at least `len` bytes and lives as long as
-        // `self`. The handles are not `Sync`, so this is the only thread that can reach the mapping, and no
-        // slice of it is alive across this call: every accessor here creates one for its own duration.
+        assert!(
+            !self.writing.replace(true),
+            "re-entrant write to XrtBo host mapping"
+        );
+        let _lock = HostMapWriteLock(&self.writing);
+        // SAFETY: the range is inside the mapping, which holds at least `len` bytes and lives as
+        // long as `self`. `HostMap` is `!Send + !Sync`, so this is the only thread that can reach
+        // the mapping, and `writing` + `_lock` prevent any re-entrant `write`, `read`, or copy
+        // from aliasing this `&mut [u8]` while `fill` runs.
         let bytes = unsafe {
-            std::slice::from_raw_parts_mut(self.map.as_ptr().add(range.start), range.len())
+            std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(range.start), range.len())
         };
         fill(bytes);
     }
 
-    /// Copy the mapping's `offset..offset + out.len()` into `out`. The range must lie inside the buffer.
-    pub(crate) fn read(&self, offset: usize, out: &mut [u8]) {
+    fn read(&self, offset: usize, out: &mut [u8]) {
+        assert!(
+            !self.writing.get(),
+            "re-entrant read of XrtBo host mapping while a write is active"
+        );
         assert!(
             offset <= self.len && out.len() <= self.len - offset,
             "range outside the buffer"
         );
-        // SAFETY: as for `write`; `out` is a distinct host allocation, so the ranges cannot overlap.
+        // SAFETY: `writing` is false so no `&mut [u8]` into `self.ptr` exists; `out` is a distinct
+        // host allocation, so the ranges cannot overlap.
         unsafe {
             std::ptr::copy_nonoverlapping(
-                self.map.as_ptr().add(offset),
+                self.ptr.as_ptr().add(offset),
                 out.as_mut_ptr(),
                 out.len(),
             );
         }
     }
 
-    /// Copy the whole of `src` over this buffer's mapping. Both are `len` bytes long.
-    pub(crate) fn copy_from(&self, src: &XrtBo) {
+    fn copy_from(&self, src: &HostMap) {
+        assert!(
+            !self.writing.get() && !src.writing.get(),
+            "re-entrant copy on XrtBo host mapping while a write is active"
+        );
         assert_eq!(
             self.len, src.len,
             "copy between buffers of different lengths"
         );
-        // SAFETY: both mappings hold `len` bytes; `copy` handles `src` and `self` being the same buffer.
-        unsafe { std::ptr::copy(src.map.as_ptr(), self.map.as_ptr(), self.len) };
+        // SAFETY: neither mapping has an active `&mut [u8]` borrow; both hold `len` bytes; `copy`
+        // handles `src` and `self` being the same buffer.
+        unsafe { std::ptr::copy(src.ptr.as_ptr(), self.ptr.as_ptr(), self.len) };
+    }
+
+    fn copy_range_from(&self, offset: usize, src: &HostMap, src_offset: usize, len: usize) {
+        assert!(
+            !self.writing.get() && !src.writing.get(),
+            "re-entrant range copy on XrtBo host mapping while a write is active"
+        );
+        assert!(
+            offset <= self.len && len <= self.len - offset,
+            "destination range outside the buffer"
+        );
+        assert!(
+            src_offset <= src.len && len <= src.len - src_offset,
+            "source range outside the buffer"
+        );
+        // SAFETY: neither mapping has an active `&mut [u8]` borrow; both ranges are inside their
+        // live mappings; `copy` handles overlap.
+        unsafe {
+            std::ptr::copy(
+                src.ptr.as_ptr().add(src_offset),
+                self.ptr.as_ptr().add(offset),
+                len,
+            );
+        }
+    }
+}
+
+/// One host-mapped buffer object. The mapping is the buffer's host view: the device reads and writes the same
+/// pages, and [`XrtBo::sync_to_device`] / [`XrtBo::sync_from_device`] make each side's writes visible to the
+/// other.
+pub(crate) struct XrtBo {
+    handle: NonNull<c_void>,
+    map: HostMap,
+}
+
+impl XrtBo {
+    /// The buffer's logical length in bytes (what `allocate` was asked for).
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Hand `fill` the mapping's `range` to write. The caller syncs the range to the device afterwards.
+    /// `range` must lie inside the buffer, and `fill` must not re-entrantly access this buffer's
+    /// mapping (enforced at runtime by [`HostMap`]'s borrow lock).
+    pub(crate) fn write(&self, range: std::ops::Range<usize>, fill: impl FnOnce(&mut [u8])) {
+        self.map.write(range, fill);
+    }
+
+    /// Copy the mapping's `offset..offset + out.len()` into `out`. The range must lie inside the buffer.
+    pub(crate) fn read(&self, offset: usize, out: &mut [u8]) {
+        self.map.read(offset, out);
+    }
+
+    /// Copy the whole of `src` over this buffer's mapping. Both are `len` bytes long.
+    pub(crate) fn copy_from(&self, src: &XrtBo) {
+        self.map.copy_from(&src.map);
     }
 
     /// Copy `len` bytes of `src`'s mapping, from `src_offset`, over this buffer's mapping from `offset`.
@@ -348,23 +428,7 @@ impl XrtBo {
         src_offset: usize,
         len: usize,
     ) {
-        assert!(
-            offset <= self.len && len <= self.len - offset,
-            "destination range outside the buffer"
-        );
-        assert!(
-            src_offset <= src.len && len <= src.len - src_offset,
-            "source range outside the buffer"
-        );
-        // SAFETY: both ranges are inside their mappings, which live as long as the buffers; `copy` handles
-        // overlap, so `src` and `self` being the same buffer is sound.
-        unsafe {
-            std::ptr::copy(
-                src.map.as_ptr().add(src_offset),
-                self.map.as_ptr().add(offset),
-                len,
-            );
-        }
+        self.map.copy_range_from(offset, &src.map, src_offset, len);
     }
 
     /// Make the host's writes to `offset..offset + size` visible to the device.
@@ -562,6 +626,23 @@ impl Drop for XrtRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    unsafe extern "C" {
+        fn poot_xrt_test_zero_mapped_bo(
+            map: *mut c_void,
+            size: usize,
+            err: *mut c_char,
+            err_len: usize,
+        ) -> i32;
+        fn poot_xrt_test_check_timeout_us(timeout_us: u64, err: *mut c_char, err_len: usize)
+        -> i32;
+        fn poot_xrt_test_check_u32_len(
+            len: usize,
+            out: *mut u32,
+            err: *mut c_char,
+            err_len: usize,
+        ) -> i32;
+    }
 
     /// A failing XRT call hands its message back through the buffer the call was given, bounded by the length it was
     /// passed: opening a device index no NPU has reports the shim's `device open:` text.
@@ -776,5 +857,205 @@ mod tests {
             .collect();
         let want: Vec<f32> = (0..N).map(|i| 11.0 * (i + 1) as f32).collect();
         assert_eq!(got, want);
+    }
+
+    /// POOT-1748 (P2-02, SC-001): `XrtBo`'s host mapping borrow lock refuses re-entrant `write`,
+    /// `read`, and `copy_from` while a `write` closure holds `&mut [u8]`, and releases the lock on
+    /// panic unwind so later writes succeed.
+    ///
+    /// Mutation: remove the `self.writing.replace(true)` check in `HostMap::write`; re-entrant
+    /// `map.write` succeeds without panicking (aliasing `&mut [u8]`) and this row goes red.
+    #[test]
+    fn xrt_bo_host_map_refuses_reentrant_aliasing_and_recovers_after_panic() {
+        let mut backing = [0u8; 16];
+        let map = HostMap::new(NonNull::new(backing.as_mut_ptr()).unwrap(), backing.len());
+
+        let mut other_backing = [0x5Au8; 16];
+        let other = HostMap::new(
+            NonNull::new(other_backing.as_mut_ptr()).unwrap(),
+            other_backing.len(),
+        );
+
+        let mut reentrant_write_panicked = false;
+        let mut reentrant_read_panicked = false;
+        let mut reentrant_copy_panicked = false;
+
+        map.write(0..16, |dst| {
+            reentrant_write_panicked =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    map.write(0..16, |inner| inner.fill(0x11));
+                }))
+                .is_err();
+            reentrant_read_panicked =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut tmp = [0u8; 4];
+                    map.read(0, &mut tmp);
+                }))
+                .is_err();
+            reentrant_copy_panicked =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    map.copy_from(&other);
+                }))
+                .is_err();
+            dst.fill(0x33);
+        });
+
+        assert!(
+            reentrant_write_panicked,
+            "re-entrant write must be refused by the borrow lock"
+        );
+        assert!(
+            reentrant_read_panicked,
+            "re-entrant read during write must be refused by the borrow lock"
+        );
+        assert!(
+            reentrant_copy_panicked,
+            "re-entrant copy_from during write must be refused by the borrow lock"
+        );
+
+        let mut read_back = [0u8; 16];
+        map.read(0, &mut read_back);
+        assert_eq!(read_back, [0x33; 16]);
+
+        // Unwinding from `fill` must reset the borrow lock so subsequent writes succeed.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            map.write(0..16, |_| panic!("simulated fill panic"));
+        }));
+        assert!(unwound.is_err());
+
+        map.write(0..16, |dst| dst.fill(0x77));
+        map.read(0, &mut read_back);
+        assert_eq!(read_back, [0x77; 16]);
+    }
+
+    /// POOT-1748 (P2-03, SC-002): `poot_xrt_bo_alloc`'s `zero_mapped_bo` checks `map == nullptr`
+    /// and returns a typed error before `std::memset`, while zeroing valid buffers normally.
+    ///
+    /// Mutation: remove `if (map == nullptr)` in `zero_mapped_bo` (`xrt_shim.cpp`); passing null
+    /// with size 1 dereferences null inside `std::memset` (SIGSEGV) and this row goes red.
+    #[test]
+    fn poot_xrt_bo_alloc_null_map_is_rejected_before_memset() {
+        let mut err = [0u8; ERR_LEN];
+        // SAFETY: `err` is writable for `ERR_LEN` bytes; testing explicit null-map rejection.
+        let status = unsafe {
+            poot_xrt_test_zero_mapped_bo(
+                std::ptr::null_mut(),
+                1,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        assert_ne!(status, 0, "null map must be rejected before memset");
+        let msg = XrtError::from_buffer(&err).to_string();
+        assert!(
+            msg.contains("no host mapping"),
+            "expected null-map message, got {msg:?}"
+        );
+
+        // Positive control: a non-null buffer is zeroed cleanly.
+        let mut buf = [0xAAu8; 8];
+        // SAFETY: `buf` is writable for `buf.len()` bytes and `err` for `ERR_LEN` bytes.
+        let status = unsafe {
+            poot_xrt_test_zero_mapped_bo(
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        assert_eq!(status, 0);
+        assert_eq!(buf, [0u8; 8]);
+    }
+
+    /// POOT-1748 (P2-10, SC-002): `xrt_shim.cpp` bounds-checks `timeout_us > INT64_MAX`, `u32`
+    /// length narrowing (`arg_count` / `instruction_bytes`), and `int` run argument count before
+    /// any narrowing `static_cast`.
+    ///
+    /// Mutation: remove the `timeout_us > max_us` / `len > UINT32_MAX` / `n > max_int - 3` checks
+    /// in `xrt_shim.cpp`; overflow inputs are accepted (returning 0 or wrapping) and this row goes red.
+    #[test]
+    fn xrt_shim_rejects_timeout_and_length_narrowing_overflows() {
+        let mut err = [0u8; ERR_LEN];
+        let max_signed = i64::MAX as u64;
+
+        // 1. Timeout bounds: INT64_MAX accepted, INT64_MAX + 1 and u64::MAX rejected.
+        // SAFETY: `err` is writable for `ERR_LEN` bytes.
+        let ok = unsafe {
+            poot_xrt_test_check_timeout_us(max_signed, err.as_mut_ptr().cast(), err.len())
+        };
+        assert_eq!(ok, 0, "INT64_MAX timeout_us must be accepted");
+
+        for bad_timeout in [max_signed + 1, u64::MAX] {
+            let mut waited_ns = 123u64;
+            // SAFETY: `checked_timeout_us` runs before dereferencing `active`/`run`, and `waited_ns`
+            // / `err` are valid writable buffers.
+            let status = unsafe {
+                poot_xrt_run_start_and_wait(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    bad_timeout,
+                    &mut waited_ns,
+                    err.as_mut_ptr().cast(),
+                    err.len(),
+                )
+            };
+            assert_ne!(status, 0, "timeout_us={bad_timeout} must be rejected");
+            assert_eq!(waited_ns, 0);
+            let msg = XrtError::from_buffer(&err).to_string();
+            assert!(
+                msg.contains("INT64_MAX"),
+                "timeout_us={bad_timeout}: unexpected error {msg:?}"
+            );
+        }
+
+        // 2. u32 vector-length narrowing (`arg_count` / `instruction_bytes`).
+        let mut out = 0u32;
+        // SAFETY: `out` and `err` are valid writable buffers for this test call.
+        let ok = unsafe {
+            poot_xrt_test_check_u32_len(
+                u32::MAX as usize,
+                &mut out,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        assert_eq!(ok, 0);
+        assert_eq!(out, u32::MAX);
+
+        if usize::BITS > 32 {
+            let over = (u32::MAX as usize) + 1;
+            // SAFETY: `out` and `err` are valid writable buffers for this test call.
+            let bad = unsafe {
+                poot_xrt_test_check_u32_len(over, &mut out, err.as_mut_ptr().cast(), err.len())
+            };
+            assert_ne!(bad, 0, "length {over} > u32::MAX must be rejected");
+            let msg = XrtError::from_buffer(&err).to_string();
+            assert!(
+                msg.contains("UINT32_MAX"),
+                "unexpected u32 overflow message: {msg:?}"
+            );
+        }
+
+        // 3. `poot_xrt_run_new` argument index overflow (`3 + i` narrowing to `int`).
+        let over_args = (i32::MAX as usize) - 2;
+        // SAFETY: `checked_run_arg_count` runs before dereferencing `active`/`bos`; `err` is valid.
+        let handle = unsafe {
+            poot_xrt_run_new(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                over_args,
+                err.as_mut_ptr().cast(),
+                err.len(),
+            )
+        };
+        assert!(
+            handle.is_null(),
+            "run buffer count {over_args} overflowing int must be rejected"
+        );
+        let msg = XrtError::from_buffer(&err).to_string();
+        assert!(
+            msg.contains("overflows int argument index"),
+            "unexpected run arg overflow message: {msg:?}"
+        );
     }
 }

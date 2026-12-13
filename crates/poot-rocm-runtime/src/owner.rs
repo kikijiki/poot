@@ -11,7 +11,9 @@ use std::ffi::c_void;
 /// Crate contract: each argument is a live handle this runtime created, released exactly once, by the
 /// resource that owns it, after no queued packet can still use it.
 pub(crate) trait ResourceOwner: Send + Sync {
-    fn free_memory(&self, ptr: *mut c_void);
+    /// Free a live pool allocation, returning `true` when freed and `false` when intentionally
+    /// leaked (for example because an in-flight upload could not be proven complete).
+    fn free_memory(&self, ptr: *mut c_void) -> bool;
     fn destroy_reader(&self, reader: bindings::hsa_code_object_reader_t);
     fn destroy_executable(&self, executable: bindings::hsa_executable_t);
 }
@@ -42,16 +44,17 @@ impl std::ops::Deref for HsaRuntimeOwner {
 }
 
 impl ResourceOwner for HsaRuntimeOwner {
-    fn free_memory(&self, ptr: *mut c_void) {
+    fn free_memory(&self, ptr: *mut c_void) -> bool {
         // A copy still in flight into this allocation would land in freed (or reallocated) memory: wait for
         // it. One that cannot be proven complete leaves the allocation leaked, as a timed-out dispatch does.
         if !self.await_uploads() {
-            return;
+            return false;
         }
         // SAFETY: `ptr` is a live pool allocation of this runtime, freed once (trait contract).
         unsafe {
             let _ = (self.hsa.funcs.hsa_amd_memory_pool_free)(ptr);
         }
+        true
     }
 
     fn destroy_reader(&self, reader: bindings::hsa_code_object_reader_t) {

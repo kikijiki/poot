@@ -38,10 +38,19 @@ impl VulkanContext {
                     alignment,
                 });
             }
+            // VUID-VkDescriptorBufferInfo-offset-00340 requires `offset < buffer.size`, even when
+            // `elems == 0` (which binds `vk::WHOLE_SIZE`).
+            let byte_len = bound.buffer.byte_len() as u64;
+            if bound.offset >= byte_len {
+                return Err(VulkanError::BindingOffsetOutOfBounds {
+                    arg,
+                    offset: bound.offset,
+                    byte_len: bound.buffer.byte_len(),
+                });
+            }
             // The window is the buffer from its offset on: the kernel is told no more than it holds.
             let width = bound.buffer.element().byte_width() as u64;
-            let capacity =
-                ((bound.buffer.byte_len() as u64).saturating_sub(bound.offset) / width) as usize;
+            let capacity = ((byte_len - bound.offset) / width) as usize;
             if bound.elems > capacity {
                 return Err(VulkanError::ArgExceedsBuffer {
                     arg,

@@ -78,6 +78,20 @@ pub enum VulkanError {
         /// The device's binding alignment, bytes.
         alignment: u64,
     },
+    /// A dispatch argument was bound at a byte offset at or past the end of its buffer
+    /// (VUID-VkDescriptorBufferInfo-offset-00340 requires `offset < buffer.size`, even for
+    /// zero-element `WHOLE_SIZE` bindings).
+    #[error(
+        "dispatch argument {arg} is bound at byte offset {offset}, at or past the buffer's {byte_len}-byte size"
+    )]
+    BindingOffsetOutOfBounds {
+        /// Position of the argument in the dispatch.
+        arg: usize,
+        /// The offending byte offset.
+        offset: u64,
+        /// The buffer's total size, bytes.
+        byte_len: usize,
+    },
     /// A pipeline key was reused for a different kernel: other SPIR-V, argument schema or trap shape.
     #[error("pipeline key {key:?} is cached for a different kernel")]
     PipelineKeyConflict {

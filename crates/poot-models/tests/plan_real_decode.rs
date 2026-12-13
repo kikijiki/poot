@@ -110,9 +110,10 @@ fn real_decode_graph(dense: poot_models::test_support::dense::Dense, cap: usize)
 /// POOT-1238: -1 on both, the mask region's launch: the attention states its causal mask by the position, so no
 /// mask is built, and -3 more with channel data, the pad column of that mask is not needed either.
 /// POOT-1572: -1 on both, the `[rows]` prefix of the position slot is a view the executor binds at the slot's start.
+/// POOT-1754: -24 on both (-1/layer), closed-diamond contraction epilogues fold `silu` into each layer's gate projection.
 const QWEN2_0_5B_DISPATCHES: Dispatches = Dispatches {
-    with_channels: 366,
-    without: 366,
+    with_channels: 342,
+    without: 342,
 };
 
 /// Dispatches per token of the 28-layer Qwen3-0.6B real-config decode graph (the legacy tracer planned 539).
@@ -120,9 +121,10 @@ const QWEN2_0_5B_DISPATCHES: Dispatches = Dispatches {
 /// pad column as above. POOT-1209: 487, the `[rows]` view of the position as above. POOT-1229: 484 on a target
 /// without channel data, as above. POOT-1238: 483 on both, the mask launch and the pad column gone as above.
 /// POOT-1572: 482 on both, the position prefix is a view as for Qwen2.5 above.
+/// POOT-1754: 454 on both (-28 = -1/layer), closed-diamond contraction epilogues fold `silu` into each layer's gate projection.
 const QWEN3_0_6B_DISPATCHES: Dispatches = Dispatches {
-    with_channels: 482,
-    without: 482,
+    with_channels: 454,
+    without: 454,
 };
 
 /// The dispatch pin of a decode graph by whether the target carries DRAM channel data (the legalizer pads the
@@ -145,7 +147,7 @@ impl Dispatches {
 /// minus the one the in-place write does not need, plus the one gather of the step's rows of the block table
 /// (shared by every layer's attention). Before attention read the pools in place this was 96 more (one gather and
 /// one transpose per layer and per K and V).
-const QWEN2_0_5B_PAGED_DISPATCHES: usize = 367;
+const QWEN2_0_5B_PAGED_DISPATCHES: usize = 343;
 
 /// Dispatches `program` runs per step: every planned equation but the free ones (an alias or a strided view).
 fn dispatches(program: &Program) -> usize {

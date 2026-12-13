@@ -189,6 +189,10 @@ impl VulkanContext {
         let mut buffer_infos: Vec<vk::DescriptorBufferInfo> = args
             .iter()
             .map(|a| {
+                debug_assert!(
+                    a.offset < a.buffer.byte_len() as u64,
+                    "check_bindings guarantees offset < buffer byte_len (VUID-VkDescriptorBufferInfo-offset-00340)"
+                );
                 let raw_bytes =
                     (a.elems as u64).saturating_mul(a.buffer.element().byte_width() as u64);
                 let range = if raw_bytes > 0 {

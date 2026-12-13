@@ -81,10 +81,10 @@ A stream ends with a usage chunk (`usage`, plus a `timing` extension, with empty
 A request invalid on its face is a `400` before the engine is asked:
 
 - malformed JSON, a duplicate key, a value of the wrong type, an unsupported field or value, an unknown `lora_adapter`;
-- an invalid guided-decoding constraint, or image input the served model cannot take;
-- `n` above the engine's rows, or `logprobs` on a stream;
-- more than 10,000 `logit_bias` entries;
-- a sampling float (`temperature`, `top_p`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty` or a `logit_bias` value) outside finite `f32` range;
+- an invalid guided-decoding constraint, malformed `tools` entries or `tool_choice` values, or image input the served model cannot take;
+- `n` above the engine's rows, `logprobs` on a stream, or `top_logprobs` without `logprobs: true`;
+- more than 10,000 `logit_bias` entries, or a `logit_bias` key that is not a valid token id within the served model's vocabulary;
+- a sampling float (`temperature`, `top_p`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty` or a `logit_bias` value) outside finite `f32` range, or out-of-range sampling bounds (`temperature < 0`, `top_p` or `min_p` outside `[0, 1]`, `repetition_penalty <= 0`);
 - a `stop` string over 1,024 bytes, or `stop` strings totalling over 4,096 bytes;
 - `ignore_eos` together with `stop`, a guided-decoding field, a `response_format` that constrains the output, `tools` or `tool_choice`.
 

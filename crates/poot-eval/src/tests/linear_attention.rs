@@ -1138,14 +1138,19 @@ fn gdn_prefill_chunked_decay_magnitude_sweep_real_dims() {
 /// The chunked-vs-sequential output ceiling of the real-dims sweep, relative to the output's magnitude.
 const CHUNKED_VS_SEQUENTIAL_RELATIVE_CEILING: f32 = 1e-5;
 
+/// Post-prefill recurrent state ceiling relative to `max(state_magnitude, v_scale)`. At extreme decay
+/// (`g_mean = -40, v_scale = 50`) measured state divergence is ~6.4e-4 (~1.3e-5 * v_scale); 10x the
+/// output relative ceiling (`1e-4`) bounds it tightly while leaving headroom for extreme decay.
+const POST_PREFILL_STATE_RELATIVE_CEILING: f32 = 10.0 * CHUNKED_VS_SEQUENTIAL_RELATIVE_CEILING;
+
 /// Follow-up to `gdn_prefill_chunked_decay_magnitude_sweep_real_dims`: after prefill, does the (tiny, ~1e-6..1e-8)
 /// chunked-vs-sequential state divergence grow over further decode steps, or shrink/stay flat?
 ///
 /// Real dims (H_v=32, D=128, C=64, L=115) across the same decay/value levels (g_mean=-0.5 through -40). Builds the
 /// two post-prefill states, feeds both the same 10 real-magnitude decode inputs (already GQA-repeated to H_v), and
 /// tracks max-abs-err per step. `exp(g) in (0,1)` contracts the recurrent state, so the perturbation should decay
-/// geometrically. Diagnostic-first (prints every step), with one soft guard per level: the error at step 10 must not
-/// exceed 5x the step-1 error.
+/// geometrically. Asserts explicit upper bounds on both the initial post-prefill state error (`state_err0`) and
+/// step-0 decode output error (`first`), plus that step 10 does not exceed 5x step 1.
 #[test]
 fn gdn_decode_continuation_error_shrinks_after_chunked_prefill_real_dims() {
     let (h_v, d, chunk, l) = (32usize, 128usize, 64usize, 115usize);
@@ -1395,12 +1400,25 @@ fn gdn_decode_continuation_one_level(
     }
 
     let state_err0 = max_abs_error(state_chunked.as_f32().unwrap(), state_seq.as_f32().unwrap());
+    let state_scale = state_seq
+        .as_f32()
+        .unwrap()
+        .iter()
+        .fold(v_scale.max(1.0f32), |m, v| m.max(v.abs()));
+    let state_ceiling = POST_PREFILL_STATE_RELATIVE_CEILING * state_scale;
     eprintln!(
-        "gdn_decode_continuation g_mean={g_mean:>6} v_scale={v_scale:>5}: post-prefill state max_abs_err={state_err0:.3e}"
+        "gdn_decode_continuation g_mean={g_mean:>6} v_scale={v_scale:>5}: post-prefill state max_abs_err={state_err0:.3e} (ceiling={state_ceiling:.3e})"
+    );
+    assert!(
+        state_err0 <= state_ceiling,
+        "g_mean={g_mean} v_scale={v_scale}: post-prefill state diverges: \
+         state_err0={state_err0:.3e} exceeds ceiling {state_ceiling:.3e} \
+         ({POST_PREFILL_STATE_RELATIVE_CEILING:e} x scale {state_scale:.3e})"
     );
 
     // 10 further decode steps, SAME inputs fed to both trajectories.
     let mut first_step_err = None;
+    let mut first_out_scale = 1.0f32;
     let mut last_step_err = 0.0f32;
     for t in 0..10usize {
         let mut qt = fill(h_v * d, 800 + t as u64);
@@ -1435,6 +1453,11 @@ fn gdn_decode_continuation_one_level(
         );
         if first_step_err.is_none() {
             first_step_err = Some(out_err.max(1e-12));
+            first_out_scale = out_seq
+                .as_f32()
+                .unwrap()
+                .iter()
+                .fold(1.0f32, |m, v| m.max(v.abs()));
         }
         last_step_err = out_err;
 
@@ -1443,9 +1466,16 @@ fn gdn_decode_continuation_one_level(
     }
 
     let first = first_step_err.unwrap();
+    let first_ceiling = CHUNKED_VS_SEQUENTIAL_RELATIVE_CEILING * first_out_scale;
     eprintln!(
-        "gdn_decode_continuation: step0_err={first:.3e} step9_err={last_step_err:.3e} ratio={:.3}",
+        "gdn_decode_continuation: step0_err={first:.3e} (ceiling={first_ceiling:.3e}) step9_err={last_step_err:.3e} ratio={:.3}",
         last_step_err / first
+    );
+    assert!(
+        first <= first_ceiling,
+        "g_mean={g_mean} v_scale={v_scale}: first decode step diverges from sequential reference: \
+         step0={first:.3e} exceeds ceiling {first_ceiling:.3e} \
+         ({CHUNKED_VS_SEQUENTIAL_RELATIVE_CEILING:e} x output magnitude {first_out_scale:.3e})"
     );
     assert!(
         last_step_err <= first * 5.0 + 1e-9,

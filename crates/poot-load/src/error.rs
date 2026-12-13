@@ -410,6 +410,12 @@ pub enum GgufFault {
     /// A string length does not fit `usize`.
     #[error("string length overflows usize")]
     StringLengthOverflow,
+    /// The declared tensor count does not fit `usize`.
+    #[error("tensor count overflows usize")]
+    TensorCountOverflow,
+    /// The declared metadata KV count does not fit `usize`.
+    #[error("metadata count overflows usize")]
+    MetadataCountOverflow,
     /// A value type id GGUF does not define.
     #[error("unknown GGUF value type {0}")]
     UnknownValueType(u32),

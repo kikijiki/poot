@@ -278,14 +278,13 @@ impl<'a> Emitter<'a> {
         if self.body.workgroup_locals.is_empty() {
             return Ok(());
         }
-        if self.target == CodegenTarget::AieCore {
-            return Err(AieCoreGap::WorkgroupMemory.into());
-        }
-        // AMDGPU LLVM rejects `zeroinitializer` for addrspace(3) (LDS) globals ("unsupported initializer for address
-        // space"), so use `undef` there; SPIR-V and NVPTX accept zeroinitializer.
+        // GPU workgroup memory (LDS / .shared / Workgroup) is uninitialized at kernel launch across every
+        // target, and AMDGPU LLVM rejects `zeroinitializer` for addrspace(3) globals ("unsupported initializer
+        // for address space"). Emit `undef` uniformly across AMDGCN, NVPTX and SPIR-V so NVPTX/Vulkan do not
+        // zero-initialize LDS or mask uninitialized-LDS bugs.
         let init = match self.target {
-            CodegenTarget::AmdGcn(_) => "undef",
-            _ => "zeroinitializer",
+            CodegenTarget::AieCore => return Err(AieCoreGap::WorkgroupMemory.into()),
+            CodegenTarget::AmdGcn(_) | CodegenTarget::Nvptx | CodegenTarget::SpirvVulkan => "undef",
         };
         for (i, decl) in self.body.workgroup_locals.iter().enumerate() {
             let elem = self.scalar_llty(&decl.elem_ty)?;
@@ -814,14 +813,14 @@ impl<'a> Emitter<'a> {
                     // deterministic on the q6k race repro and the capture/tiled-GEMM LDS fuzzers).
                     //
                     // Scoped (card 176): the release waitcnt is pointless with no cross-wave LDS to protect, so emit it only when
-                    // the kernel uses LDS (`workgroup_locals`) and the workgroup spans more than one wave (>32 threads on
-                    // wave32). Otherwise a bare barrier is correct and fastest.
-                    CodegenTarget::AmdGcn(_) => {
+                    // the kernel uses LDS (`workgroup_locals`) and the workgroup spans more than one wave (`threads > arch.wave`).
+                    // Otherwise a bare barrier is correct and fastest.
+                    CodegenTarget::AmdGcn(arch) => {
                         self.declares
                             .insert("declare void @llvm.amdgcn.s.barrier()".into());
                         let threads: u32 = self.body.workgroup_size.iter().product();
                         let needs_lds_fence =
-                            !self.body.workgroup_locals.is_empty() && threads > 32;
+                            !self.body.workgroup_locals.is_empty() && threads > arch.wave;
                         if needs_lds_fence {
                             let _ = writeln!(w, "  fence syncscope(\"workgroup\") release");
                             let _ = writeln!(w, "  call void @llvm.amdgcn.s.barrier()");
@@ -882,6 +881,59 @@ mod usize_width_tests {
                 other => panic!("{backend:?}: usize lowers to {other}"),
             };
             assert_eq!(backend.index_bits(), emitted, "{backend:?}");
+        }
+    }
+
+    /// POOT-1749 (P2-19): AMDGCN barrier elision compares workgroup thread count against
+    /// `arch.wave`, not a literal 32, so a single-wave workgroup elides the release fence on both
+    /// wave32 (<= 32 threads) and wave64 (<= 64 threads) parts, while multi-wave workgroups emit it.
+    ///
+    /// Mutation: replace `arch.wave` with literal `32` in the `Barrier` terminator arm; wave64 at
+    /// 64 threads emits an unnecessary release fence and this row goes red.
+    #[test]
+    fn amdgcn_barrier_elision_uses_arch_wave() {
+        let wave32 = CodegenTarget::AmdGcn(AmdArch::new("gfx1151", 32));
+        let wave64 = CodegenTarget::AmdGcn(AmdArch::new("gfx942", 64));
+        let fence = "fence syncscope(\"workgroup\") release";
+
+        for (target, threads, expect_fence) in [
+            (wave32, 32usize, false),
+            (wave32, 64, true),
+            (wave64, 64, false),
+            (wave64, 128, true),
+        ] {
+            let body = poot_kernel_ir::test_support::wg_sum("barrier_wave_probe", threads);
+            let ir = crate::emit_llvm_ir(&body, target)
+                .unwrap_or_else(|e| panic!("{target:?} threads={threads}: {e}"));
+            assert_eq!(
+                ir.contains(fence),
+                expect_fence,
+                "{target:?} threads={threads} expect_fence={expect_fence}:\n{ir}"
+            );
+            assert!(ir.contains("call void @llvm.amdgcn.s.barrier()"), "{ir}");
+        }
+    }
+
+    /// POOT-1749 (P2-19): LDS (`addrspace(3)`) globals are emitted with `undef` uniformly across
+    /// AMDGCN, NVPTX, and SPIR-V so no target masks uninitialized-LDS bugs with `zeroinitializer`.
+    #[test]
+    fn lds_globals_emit_undef_across_all_gpu_targets() {
+        let body = poot_kernel_ir::test_support::wg_sum("lds_init_probe", 64);
+        for target in [
+            CodegenTarget::AmdGcn(AmdArch::gfx1151()),
+            CodegenTarget::Nvptx,
+            CodegenTarget::SpirvVulkan,
+        ] {
+            let ir =
+                crate::emit_llvm_ir(&body, target).unwrap_or_else(|e| panic!("{target:?}: {e}"));
+            assert!(
+                ir.contains("@lds_init_probe_lds0 = internal addrspace(3) global [64 x float] undef, align 16"),
+                "{target:?}:\n{ir}"
+            );
+            assert!(
+                !ir.contains("addrspace(3) global [64 x float] zeroinitializer"),
+                "{target:?} must not zero-initialize LDS:\n{ir}"
+            );
         }
     }
 }

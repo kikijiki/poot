@@ -236,24 +236,47 @@ fn completion(body: serde_json::Value) -> CompletionReq {
     request_of(body)
 }
 
-/// SC-003. 10,001 `logit_bias` entries are a 400. Mutation: delete the entries check in
-/// `SamplingParams::check`; the request is admitted and the row goes red.
+/// SC-003. 10,001 `logit_bias` entries are a 400 before deserializing values or parsing keys.
+/// Mutation: delete the entries check in `SamplingParams::read` (or run it only after per-entry
+/// deserialization/key parsing); oversized maps with invalid keys/values fail with a parse error
+/// instead of the entry limit (and `SamplingParams::read` admits the map).
 #[test]
 fn a_logit_bias_over_the_entry_cap_is_a_400() {
-    let (served, queue) = served_over(tiny_model(), 1);
+    let limit = format!("the limit is {MAX_LOGIT_BIAS_ENTRIES}");
     let bias: serde_json::Map<String, serde_json::Value> = (0..=MAX_LOGIT_BIAS_ENTRIES)
         .map(|id| (id.to_string(), serde_json::json!(1.0)))
         .collect();
-    let req = completion(serde_json::json!({ "prompt": "a", "logit_bias": bias }));
-    let error = handle_completion(
+    let body = serde_json::json!({ "prompt": "a", "logit_bias": bias }).to_string();
+    let Err(refused) = parse_request::<CompletionReq>(&body) else {
+        panic!("10,001 entries are refused");
+    };
+    assert!(refused.to_string().contains("logit_bias"), "{refused}");
+    assert!(refused.to_string().contains(&limit), "{refused}");
+
+    let mut bad_bias: serde_json::Map<String, serde_json::Value> = (1..=MAX_LOGIT_BIAS_ENTRIES)
+        .map(|id| (id.to_string(), serde_json::json!(1.0)))
+        .collect();
+    bad_bias.insert("not_a_token".to_string(), serde_json::json!("not_a_number"));
+    assert_eq!(bad_bias.len(), MAX_LOGIT_BIAS_ENTRIES + 1);
+    let bad_body = serde_json::json!({ "prompt": "a", "logit_bias": bad_bias }).to_string();
+    let Err(cap_refused) = parse_request::<CompletionReq>(&bad_body) else {
+        panic!("cap must run before entry parsing");
+    };
+    assert!(cap_refused.to_string().contains(&limit), "{cap_refused}");
+
+    let (served, queue) = served_over(tiny_model(), 1);
+    let response = lifecycle::roundtrip(
         &served,
         &test_metrics("caps"),
-        &req,
-        &gives_up_after_half_a_minute(),
-    )
-    .expect_err("10,001 entries are refused");
-    assert!(refusal(&error).contains("logit_bias"), "{error:#}");
-    assert_eq!(error.status_and_type().0, 400);
+        "POST",
+        "/v1/completions",
+        &body,
+    );
+    assert!(
+        response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "{response}"
+    );
+    assert!(response.contains(&limit), "{response}");
     assert_nothing_reached(&queue);
 }
 

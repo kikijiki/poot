@@ -3958,10 +3958,10 @@ fn eval_bits(g: &Graph) -> Vec<u32> {
         .collect()
 }
 
-/// Contraction epilogue near misses (the fuse rule's legality): a head with a second consumer, a reducing
-/// consumer, a step that changes the shape, a pinned head output and a step over another dtype each stay
-/// exactly as traced, and every fused fixture evaluates bit for bit like its unfused graph. Mutation: drop the
-/// single-use check in `fuse_contraction_epilogues` (`single_use`): the two-consumer graph fuses and its second
+/// Contraction epilogue near misses (the fuse rule's legality): a head with an escaping second consumer, a
+/// reducing consumer, a step that changes the shape, a pinned head output and a step over another dtype each
+/// stay exactly as traced, and every fused fixture evaluates bit for bit like its unfused graph. Mutation: drop
+/// the escaping-reader check in `fuse_contraction_epilogues`; the escaping-consumer graph fuses and its second
 /// consumer then reads the epilogue's result instead of the contraction's, so this row goes red.
 #[test]
 fn contraction_epilogue_near_misses_stay_unfused() {
@@ -3990,14 +3990,20 @@ fn contraction_epilogue_near_misses_stay_unfused() {
     assert_eq!(fused.eqns().len(), 1, "head and both adds are one equation");
     assert_eq!(eval_bits(&fused), eval_bits(&fused_case), "fused fixture");
 
-    // A head read twice: the add and a second consumer.
+    // A head with an escaping second consumer: an add plus a reshape consumer that cannot join the epilogue.
     let b = Builder::for_tests();
     let (head, bias) = linear(&b);
+    let added = b
+        .reshape(
+            b.binary(ElementwiseBinOp::Add, head, bias).unwrap(),
+            vec![m * n],
+        )
+        .unwrap();
     let out = b
         .binary(
             ElementwiseBinOp::Mul,
-            b.binary(ElementwiseBinOp::Add, head, bias).unwrap(),
-            head,
+            added,
+            b.reshape(head, vec![m * n]).unwrap(),
         )
         .unwrap();
     let two_consumers = b.finish(out).unwrap();
@@ -4113,4 +4119,315 @@ fn float_select_is_exact_not_float_arithmetic() {
     assert!(matches!(graph.eqns(), [eqn] if matches!(eqn.op, OpKind::Select)));
     assert_eq!(implied_numerics(&graph), NumericsProperty::Exact);
     assert_eq!(implied_numerics(&graph).tier2_class(), Tier2Class::BitExact);
+}
+
+/// Closed-diamond activation epilogues (SC-001): `linear -> silu`, `linear -> gelu`, `linear -> relu^2`,
+/// `linear -> ClampedSilu`, and `hc_down -> /4 -> silu` each fuse into 1 `OpKind::ContractionEpilogue` with
+/// 0 leftover standalone `OpKind::Fused` activation regions, bit-exact on `poot-eval` (Tier 1). Sibling heads
+/// reading the same activation (`gate/up`) keep `silu(gate)` on `gate` without absorbing a direct binary op
+/// over two sibling heads (`gate * up` stays unfused).
+///
+/// Mutation: revert closed-DAG growth in `fuse_contraction_epilogues` back to linear `while single_use(current)`:
+/// `linear -> silu` leaves a separate standalone `Fused` eqn and this test fails.
+#[test]
+fn closed_diamond_activations_fuse_into_contraction_epilogue() {
+    use poot_graph_ir::{ElementwiseUnOp, Scalar, ops};
+
+    let (m, k, n) = (3usize, 5usize, 4usize);
+    let build_head = |b: &Builder| {
+        let x = b.constant("x", TensorType::f32(vec![m, k])).unwrap();
+        let w = b.constant("w", TensorType::f32(vec![k, n])).unwrap();
+        b.matmul(x, w).unwrap()
+    };
+    let check_single_epilogue = |name: &str, traced: &Graph| {
+        let after_epilogue = fuse_contraction_epilogues(traced, |_, _| true).unwrap();
+        let after_fuse = fuse(&after_epilogue, crate::RowOutputs::Multiple).unwrap();
+        let epilogues = epilogues_of(&after_fuse);
+        let standalone_fused = after_fuse
+            .eqns()
+            .iter()
+            .filter(|eqn| matches!(eqn.op, OpKind::Fused(_)))
+            .count();
+        assert_eq!(
+            epilogues.len(),
+            1,
+            "{name}: expected 1 ContractionEpilogue, got {:?}",
+            after_fuse.eqns()
+        );
+        assert_eq!(
+            standalone_fused,
+            0,
+            "{name}: expected 0 standalone Fused regions, got {:?}",
+            after_fuse.eqns()
+        );
+        assert_eq!(
+            after_fuse.eqns().len(),
+            1,
+            "{name}: expected 1 total equation, got {:?}",
+            after_fuse.eqns()
+        );
+        assert_eq!(
+            eval_bits(&after_fuse),
+            eval_bits(traced),
+            "{name}: bit-exact parity on poot-eval"
+        );
+    };
+
+    // linear -> silu
+    let b = Builder::for_tests();
+    let head = build_head(&b);
+    let out = ops::silu(&b, head).unwrap();
+    check_single_epilogue("linear -> silu", &b.finish(out).unwrap());
+
+    // linear -> gelu
+    let b = Builder::for_tests();
+    let head = build_head(&b);
+    let out = ops::gelu(&b, head).unwrap();
+    check_single_epilogue("linear -> gelu", &b.finish(out).unwrap());
+
+    // linear -> relu^2
+    let b = Builder::for_tests();
+    let head = build_head(&b);
+    let relu = ops::relu(&b, head).unwrap();
+    let out = b.binary(ElementwiseBinOp::Mul, relu, relu).unwrap();
+    check_single_epilogue("linear -> relu^2", &b.finish(out).unwrap());
+
+    // linear -> ClampedSilu: silu(min(head, limit)) where min(x, limit) = -max(-x, -limit)
+    let b = Builder::for_tests();
+    let head = build_head(&b);
+    let neg = b.unary(ElementwiseUnOp::Neg, head).unwrap();
+    let capped = b
+        .binary_scalar(ElementwiseBinOp::Max, neg, Scalar::F32(-7.0))
+        .unwrap();
+    let clamped = b.unary(ElementwiseUnOp::Neg, capped).unwrap();
+    let out = ops::silu(&b, clamped).unwrap();
+    check_single_epilogue("linear -> ClampedSilu", &b.finish(out).unwrap());
+
+    // hc_down -> /4 -> silu
+    let b = Builder::for_tests();
+    let head = build_head(&b);
+    let scaled = b
+        .binary_scalar(ElementwiseBinOp::Mul, head, Scalar::F32(0.25))
+        .unwrap();
+    let out = ops::silu(&b, scaled).unwrap();
+    check_single_epilogue("hc_down -> /4 -> silu", &b.finish(out).unwrap());
+
+    // Sibling heads: gate -> silu, up -> mul(silu(gate), up) -> 2 ContractionEpilogues, 0 Fused,
+    // and gate's epilogue does not absorb the binary mul against sibling head `up`.
+    let b = Builder::for_tests();
+    let x = b.constant("x", TensorType::f32(vec![m, k])).unwrap();
+    let wg = b.constant("wg", TensorType::f32(vec![k, n])).unwrap();
+    let wu = b.constant("wu", TensorType::f32(vec![k, n])).unwrap();
+    let gate = b.matmul(x, wg).unwrap();
+    let up = b.matmul(x, wu).unwrap();
+    let out = ops::swiglu(&b, gate, up).unwrap();
+    let swiglu_graph = b.finish(out).unwrap();
+    let after_epilogue = fuse_contraction_epilogues(&swiglu_graph, |_, _| true).unwrap();
+    let after_fuse = fuse(&after_epilogue, crate::RowOutputs::Multiple).unwrap();
+    let epilogues = epilogues_of(&after_fuse);
+    assert_eq!(
+        epilogues.len(),
+        2,
+        "gate+silu and up*s: {:?}",
+        after_fuse.eqns()
+    );
+    assert_eq!(
+        after_fuse
+            .eqns()
+            .iter()
+            .filter(|eqn| matches!(eqn.op, OpKind::Fused(_)))
+            .count(),
+        0,
+        "zero standalone Fused regions: {:?}",
+        after_fuse.eqns()
+    );
+    assert_eq!(
+        epilogues[0].inputs.len(),
+        2,
+        "gate+silu takes only (x, wg) with no dependency on sibling up: {:?}",
+        epilogues[0]
+    );
+    assert_eq!(eval_bits(&after_fuse), eval_bits(&swiglu_graph));
+
+    // Direct binary on two sibling heads reading the same activation: the earlier head (`gate`) refuses to
+    // absorb across the later sibling (`up`), so `gate` stays a plain MatMul and `up` absorbs the binary step
+    // (2 equations total, no standalone binary dispatch added).
+    let b = Builder::for_tests();
+    let x = b.constant("x", TensorType::f32(vec![m, k])).unwrap();
+    let wg = b.constant("wg", TensorType::f32(vec![k, n])).unwrap();
+    let wu = b.constant("wu", TensorType::f32(vec![k, n])).unwrap();
+    let gate = b.matmul(x, wg).unwrap();
+    let up = b.matmul(x, wu).unwrap();
+    let out = b.binary(ElementwiseBinOp::Mul, gate, up).unwrap();
+    let direct_sibling = b.finish(out).unwrap();
+    let after = fuse_contraction_epilogues(&direct_sibling, |_, _| true).unwrap();
+    assert_eq!(after.eqns().len(), 2, "{:?}", after.eqns());
+    assert!(
+        matches!(after.eqns()[0].op, OpKind::MatMul { .. })
+            && after.eqns()[0].inputs == vec![Atom::Value(x.id()), Atom::Value(wg.id())],
+        "earlier sibling head stays plain and independent of later sibling: {:?}",
+        after.eqns()
+    );
+    assert_eq!(epilogues_of(&after).len(), 1, "{:?}", after.eqns());
+    assert_eq!(eval_bits(&after), eval_bits(&direct_sibling));
+}
+
+/// Metamorphic commuted-operand and near-miss external-reader refusal proofs for closed-diamond contraction
+/// epilogues (SC-001): commuting binary operands inside or around a diamond fuses identically and evaluates
+/// bit-exact, while an external reader on any internal diamond value (either the head or an intermediate step)
+/// prevents absorbing the escaping branch.
+#[test]
+fn closed_diamond_epilogue_metamorphic_commuted_and_near_miss_refusal() {
+    use poot_graph_ir::{ElementwiseUnOp, Scalar, ops};
+
+    let (m, k, n) = (3usize, 5usize, 4usize);
+
+    // Commuted silu: (1 / (1 + exp(-x))) * x vs x * (1 / (exp(-x) + 1)) with commuted bias add.
+    for commute in [false, true] {
+        let b = Builder::for_tests();
+        let x = b.constant("x", TensorType::f32(vec![m, k])).unwrap();
+        let w = b.constant("w", TensorType::f32(vec![k, n])).unwrap();
+        let bias = b.constant("bias", TensorType::f32(vec![n])).unwrap();
+        let head = b.matmul(x, w).unwrap();
+        let biased = if commute {
+            b.binary(ElementwiseBinOp::Add, bias, head).unwrap()
+        } else {
+            b.binary(ElementwiseBinOp::Add, head, bias).unwrap()
+        };
+        let e = b
+            .unary(
+                ElementwiseUnOp::Exp,
+                b.unary(ElementwiseUnOp::Neg, biased).unwrap(),
+            )
+            .unwrap();
+        let den = b
+            .binary_scalar(ElementwiseBinOp::Add, e, Scalar::F32(1.0))
+            .unwrap();
+        let inv = b.unary(ElementwiseUnOp::Recip, den).unwrap();
+        let out = if commute {
+            b.binary(ElementwiseBinOp::Mul, inv, biased).unwrap()
+        } else {
+            b.binary(ElementwiseBinOp::Mul, biased, inv).unwrap()
+        };
+        let traced = b.finish(out).unwrap();
+        let fused = fuse(
+            &fuse_contraction_epilogues(&traced, |_, _| true).unwrap(),
+            crate::RowOutputs::Multiple,
+        )
+        .unwrap();
+        assert_eq!(
+            epilogues_of(&fused).len(),
+            1,
+            "commute={commute}: {:?}",
+            fused.eqns()
+        );
+        assert_eq!(
+            fused.eqns().len(),
+            1,
+            "commute={commute}: {:?}",
+            fused.eqns()
+        );
+        assert_eq!(eval_bits(&fused), eval_bits(&traced), "commute={commute}");
+    }
+
+    // Commuted SwiGLU operand order: Mul(up, silu(gate)) vs Mul(silu(gate), up).
+    for commute in [false, true] {
+        let b = Builder::for_tests();
+        let x = b.constant("x", TensorType::f32(vec![m, k])).unwrap();
+        let wg = b.constant("wg", TensorType::f32(vec![k, n])).unwrap();
+        let wu = b.constant("wu", TensorType::f32(vec![k, n])).unwrap();
+        let gate = b.matmul(x, wg).unwrap();
+        let up = b.matmul(x, wu).unwrap();
+        let s = ops::silu(&b, gate).unwrap();
+        let out = if commute {
+            b.binary(ElementwiseBinOp::Mul, up, s).unwrap()
+        } else {
+            b.binary(ElementwiseBinOp::Mul, s, up).unwrap()
+        };
+        let traced = b.finish(out).unwrap();
+        let fused = fuse(
+            &fuse_contraction_epilogues(&traced, |_, _| true).unwrap(),
+            crate::RowOutputs::Multiple,
+        )
+        .unwrap();
+        assert_eq!(
+            epilogues_of(&fused).len(),
+            2,
+            "swiglu commute={commute}: {:?}",
+            fused.eqns()
+        );
+        assert_eq!(
+            fused.eqns().len(),
+            2,
+            "swiglu commute={commute}: {:?}",
+            fused.eqns()
+        );
+        assert_eq!(
+            eval_bits(&fused),
+            eval_bits(&traced),
+            "swiglu commute={commute}"
+        );
+    }
+
+    // Near miss 1: external reader on an internal value of silu (`neg = Neg(head)` escapes to a Reshape).
+    let b = Builder::for_tests();
+    let x = b.constant("x", TensorType::f32(vec![m, k])).unwrap();
+    let w = b.constant("w", TensorType::f32(vec![k, n])).unwrap();
+    let head = b.matmul(x, w).unwrap();
+    let neg = b.unary(ElementwiseUnOp::Neg, head).unwrap();
+    let e = b.unary(ElementwiseUnOp::Exp, neg).unwrap();
+    let den = b
+        .binary_scalar(ElementwiseBinOp::Add, e, Scalar::F32(1.0))
+        .unwrap();
+    let s = b.binary(ElementwiseBinOp::Div, head, den).unwrap();
+    let out = b
+        .binary(
+            ElementwiseBinOp::Add,
+            b.reshape(s, vec![m * n]).unwrap(),
+            b.reshape(neg, vec![m * n]).unwrap(),
+        )
+        .unwrap();
+    let escaped_internal = b.finish(out).unwrap();
+    let after = fuse_contraction_epilogues(&escaped_internal, |_, _| true).unwrap();
+    assert!(
+        epilogues_of(&after).is_empty(),
+        "an internal diamond value read externally must refuse epilogue fusion: {:?}",
+        after.eqns()
+    );
+    assert_eq!(eval_bits(&after), eval_bits(&escaped_internal));
+
+    // Near miss 2: silu closes cleanly, then its exit `s` has an external reader alongside another step:
+    // `silu` fuses into the contraction while the post-exit fork stays outside.
+    let b = Builder::for_tests();
+    let x = b.constant("x", TensorType::f32(vec![m, k])).unwrap();
+    let w = b.constant("w", TensorType::f32(vec![k, n])).unwrap();
+    let bias = b.constant("bias", TensorType::f32(vec![n])).unwrap();
+    let head = b.matmul(x, w).unwrap();
+    let s = ops::silu(&b, head).unwrap();
+    let biased = b.binary(ElementwiseBinOp::Add, s, bias).unwrap();
+    let out = b
+        .binary(
+            ElementwiseBinOp::Add,
+            b.reshape(biased, vec![m * n]).unwrap(),
+            b.reshape(s, vec![m * n]).unwrap(),
+        )
+        .unwrap();
+    let escaped_post_exit = b.finish(out).unwrap();
+    let after = fuse_contraction_epilogues(&escaped_post_exit, |_, _| true).unwrap();
+    let epilogues = epilogues_of(&after);
+    assert_eq!(
+        epilogues.len(),
+        1,
+        "closed silu prefix still fuses before escaping post-exit fork: {:?}",
+        after.eqns()
+    );
+    let OpKind::ContractionEpilogue { region, .. } = &epilogues[0].op else {
+        unreachable!()
+    };
+    assert_eq!(
+        region.steps.len(),
+        4,
+        "only the 4 silu steps fuse: {region:?}"
+    );
+    assert_eq!(eval_bits(&after), eval_bits(&escaped_post_exit));
 }

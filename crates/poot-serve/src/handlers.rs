@@ -157,7 +157,7 @@ fn shape_completion(served: &Served, req: &CompletionReq) -> Result<Shaped, ApiE
         )
         .into());
     }
-    req.sampling.check()?;
+    req.sampling.check(served.model.config().vocab)?;
     let ignore_eos = req.ignores_eos()?;
     let stops = Stop::list(&req.stop)?;
     let seed = req.sampling.resolve_seed()?;
@@ -208,7 +208,7 @@ fn shape_chat(
         )
         .into());
     }
-    req.sampling.check()?;
+    req.sampling.check(served.model.config().vocab)?;
     let ignore_eos = req.ignores_eos()?;
     let user_stops = Stop::list(&req.stop)?;
     let seed = req.sampling.resolve_seed()?;

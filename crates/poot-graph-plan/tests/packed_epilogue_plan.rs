@@ -163,3 +163,137 @@ fn an_attention_scores_v_head_keeps_its_chain_apart() {
         );
     }
 }
+
+/// SC-002 (POOT-1754): a block-diagonal `PackedContraction { rows: Blocks(4) }` followed by `silu` fuses into
+/// one `OpKind::ContractionEpilogue` on every GPU backend at both `M = 1` (Gemv) and `M > 1` (RegisterTiled),
+/// leaving 0 standalone `Fused` regions, and matches the unfused graph bit-exact on `poot-eval`.
+///
+/// Mutation: restore the `Blocks(1)`-only match arm in `epilogue_head` (`crates/poot-graph-plan/src/passes/fuse.rs`);
+/// `Blocks(4)` stays unfused into 2 dispatches (`packed_contraction` + `fused`) and this test fails.
+#[test]
+fn packed_blocks_gt1_silu_fuses_into_contraction_epilogue_at_gemv_and_tiled() {
+    use poot_eval::{EvalOptions, Value, eval};
+    use poot_graph_ir::test_support::packed_graphs::packed_block_diagonal_linear;
+    use poot_graph_ir::{ContractionRows, ops};
+    use poot_quant::{PackedComponentRef, PackedPayload, SourceRole, StoredBytes};
+    use poot_tensor::HostTensor;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    const BLOCKS: usize = 4;
+    const K: usize = 64;
+    const OUT_PER_BLOCK: usize = 12;
+    let descriptor =
+        PackedWeight::try_new(WeightFormat::Q8_0, [BLOCKS * OUT_PER_BLOCK, K]).unwrap();
+    // Deterministic Q8_0 blocks: 2-byte f16 scale (0x2c00 = 0.0625) + 32 i8 quants per 32-element block.
+    let n_blocks = BLOCKS * OUT_PER_BLOCK * (K / 32);
+    let mut raw_bytes = Vec::with_capacity(n_blocks * 34);
+    for blk in 0..n_blocks {
+        raw_bytes.extend_from_slice(&0x2c00u16.to_le_bytes());
+        for j in 0..32usize {
+            let q = (((blk * 17 + j * 11 + 5) % 41) as i8) - 20;
+            raw_bytes.push(q as u8);
+        }
+    }
+    let payload = Arc::new(
+        PackedPayload::try_new(
+            descriptor,
+            [(SourceRole::Blocks, StoredBytes::from(raw_bytes))],
+        )
+        .unwrap(),
+    );
+
+    for m in [1usize, 5] {
+        let b = Builder::for_tests();
+        let x = b
+            .constant("x", TensorType::f32(vec![BLOCKS, m, K]))
+            .unwrap();
+        let head = packed_block_diagonal_linear(&b, x, "layer", descriptor, BLOCKS, None).unwrap();
+        let out = ops::silu(&b, head).unwrap();
+        let traced = b.finish(out).unwrap();
+
+        let x_data: Vec<f32> = (0..BLOCKS * m * K)
+            .map(|i| ((i as f32 + 3.0) * 0.19).cos() * 0.3)
+            .collect();
+        let mut inputs: HashMap<_, Value> = HashMap::new();
+        inputs.insert(
+            x.id(),
+            Value::from(HostTensor::f32(vec![BLOCKS, m, K], x_data)),
+        );
+        for &id in traced.inputs() {
+            if id != x.id() {
+                inputs.insert(
+                    id,
+                    Value::Packed(PackedComponentRef::new(
+                        Arc::clone(&payload),
+                        SourceRole::Blocks,
+                    )),
+                );
+            }
+        }
+        let eval_bits = |g: &Graph| -> Vec<u32> {
+            eval(g, &inputs, EvalOptions::default())
+                .expect("the graph evaluates")
+                .output
+                .into_host()
+                .expect("dense output")
+                .as_f32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
+        };
+        let want_bits = eval_bits(&traced);
+
+        for backend in backends() {
+            let compiled = program(&traced, backend);
+            let label = format!(
+                "{backend:?} Blocks({BLOCKS}) M={m}: {:?}",
+                op_names(&compiled)
+            );
+            assert_eq!(compiled.planned().count(), 1, "{label}");
+            let (eqn, _) = compiled.planned().next().unwrap();
+            assert!(
+                matches!(
+                    eqn.op,
+                    OpKind::ContractionEpilogue {
+                        head: ContractionHead::Packed {
+                            rows: ContractionRows::Blocks(BLOCKS),
+                            ..
+                        },
+                        ..
+                    }
+                ),
+                "{label}"
+            );
+            let KernelChoice::Generated(KernelRequest::Contraction(ContractionSpec::Packed(
+                PackedContraction {
+                    rows: PackedRows::Blocks,
+                    schedule,
+                    epilogue: Some(epilogue),
+                    ..
+                },
+            ))) = compiled.kernel_choice(eqn)
+            else {
+                panic!("{label}: not a packed contraction with an epilogue");
+            };
+            assert_eq!(epilogue.steps.len(), 4, "{label}: 4 silu steps");
+            assert_eq!(epilogue.leaves.len(), 0, "{label}: no extra leaves");
+            assert_eq!(
+                epilogue.out_shape,
+                vec![BLOCKS, m, OUT_PER_BLOCK],
+                "{label}"
+            );
+            match (m, schedule) {
+                (1, Schedule::Gemv { .. }) => {}
+                (m, Schedule::RegisterTiled { .. } | Schedule::FragmentTiled { .. }) if m > 1 => {}
+                (_, schedule) => panic!("{label}: unexpected schedule {schedule:?}"),
+            }
+            assert_eq!(
+                eval_bits(compiled.graph()),
+                want_bits,
+                "{label}: CPU oracle bits"
+            );
+        }
+    }
+}

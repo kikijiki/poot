@@ -90,8 +90,8 @@ fn budget(target: &str) -> LayerCost {
     // The seven BF16 projections of a layer are 31.46 MB of it; the rest are activations and the live keys
     // and values.
     let (dispatches, bytes_read) = match target {
-        "spirv_vulkan" | "vulkan" | "amd_gcn" => (18, 31_801_168),
-        "nvptx" => (18, 31_942_608),
+        "spirv_vulkan" | "vulkan" | "amd_gcn" => (17, 31_788_880),
+        "nvptx" => (17, 31_930_320),
         other => panic!("no decode budget for the reference target {other}"),
     };
     LayerCost {

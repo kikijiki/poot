@@ -655,6 +655,7 @@ impl RocmContext {
     /// never published, so it leaks the completion signal like a timed-out completion wait and poisons the
     /// context.
     fn enqueue(&self, block: &PacketBlock, tag: &'static str) -> Result<usize, RocmError> {
+        self.ensure_no_active_host_write(tag)?;
         self.ensure_not_poisoned(tag)?;
         // The packets read what upload copies wrote: every copy in flight lands before any is published.
         self.drain_uploads(tag)?;
@@ -1123,7 +1124,9 @@ pub(crate) mod test_only {
     struct NoopOwner;
 
     impl ResourceOwner for NoopOwner {
-        fn free_memory(&self, _ptr: *mut c_void) {}
+        fn free_memory(&self, _ptr: *mut c_void) -> bool {
+            true
+        }
         fn destroy_reader(&self, _reader: bindings::hsa_code_object_reader_t) {}
         fn destroy_executable(&self, _executable: bindings::hsa_executable_t) {}
     }

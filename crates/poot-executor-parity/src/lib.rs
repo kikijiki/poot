@@ -1105,6 +1105,16 @@ pub fn run_device_times(
     fixture: &Fixture,
     repeats: usize,
 ) -> Result<Vec<std::time::Duration>, ParityError> {
+    run_device_times_under(exec, target, fixture, MatmulPrecision::Exact, repeats)
+}
+
+pub(crate) fn run_device_times_under(
+    exec: &mut dyn Executor,
+    target: Target,
+    fixture: &Fixture,
+    policy: impl Into<Policy>,
+    repeats: usize,
+) -> Result<Vec<std::time::Duration>, ParityError> {
     let call = |what: &'static str| move || format!("{}: {what}", fixture.name);
     let exe = exec
         .load_weights(
@@ -1114,7 +1124,7 @@ pub fn run_device_times(
         )
         .at(call("load_weights"))?;
     let entry = exec
-        .add_entry(exe, &staged_on(exec, fixture, target))
+        .add_entry(exe, &staged_under(exec, fixture, target, policy))
         .at(call("add_entry"))?;
     let step = fixture
         .steps
@@ -1149,15 +1159,34 @@ pub fn receipt(
     rounds: usize,
     repeats: usize,
 ) -> Result<Vec<Vec<std::time::Duration>>, ParityError> {
-    let mut samples = vec![Vec::new(); fixtures.len()];
+    let entries: Vec<(&Fixture, Policy)> = fixtures
+        .iter()
+        .map(|&fixture| (fixture, Policy::from(MatmulPrecision::Exact)))
+        .collect();
+    receipt_under(exec, target, &entries, rounds, repeats)
+}
+
+pub(crate) fn receipt_under(
+    exec: &mut dyn Executor,
+    target: Target,
+    entries: &[(&Fixture, Policy)],
+    rounds: usize,
+    repeats: usize,
+) -> Result<Vec<Vec<std::time::Duration>>, ParityError> {
+    let mut samples = vec![Vec::new(); entries.len()];
     for round in 0..rounds {
         let order: Vec<usize> = if round % 2 == 0 {
-            (0..fixtures.len()).collect()
+            (0..entries.len()).collect()
         } else {
-            (0..fixtures.len()).rev().collect()
+            (0..entries.len()).rev().collect()
         };
         for i in order {
-            let times = run_device_times(exec, target, fixtures[i], repeats + 1)?;
+            let (fixture, policy) = entries[i];
+            let times = if policy == Policy::from(MatmulPrecision::Exact) {
+                run_device_times(exec, target, fixture, repeats + 1)?
+            } else {
+                run_device_times_under(exec, target, fixture, policy, repeats + 1)?
+            };
             samples[i].extend(times.into_iter().skip(1));
         }
     }

@@ -52,7 +52,7 @@ fn request_parses_richer_sampling_params() {
     let req: CompletionReq = request_of(body);
     assert_eq!(req.sampling.repetition_penalty, 1.3);
     assert_eq!(req.sampling.presence_penalty, 0.5);
-    assert_eq!(req.sampling.logit_bias.get("42"), Some(&-5.0));
+    assert_eq!(req.sampling.logit_bias.get(&42), Some(&-5.0));
     let s = sampler_of(&req.sampling);
     assert!(
         !s.is_greedy(),

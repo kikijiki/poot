@@ -1288,6 +1288,14 @@ pub(crate) fn run_passes(
             )
         })?;
     }
+    // Turn decode t=1 data-no-op transposes into reshapes and collapse reshape chains before
+    // `fuse_contraction_epilogues` as well as inside `fuse`, so decode t=1 no-op transposes do not block
+    // epilogue fusion.
+    pipeline.run("elide_noop_transposes", transform::elide_noop_transposes)?;
+    pipeline.run(
+        "collapse_reshape_chains",
+        transform::collapse_reshape_chains,
+    )?;
     // The contraction epilogue rule runs on the typed, dtype-prepared graph, right before `fuse` would claim
     // the same pointwise chains for a standalone region: a head fuses only where its planned request's generator
     // carries an epilogue (`epilogue_head_lowers`), so no head trades a faster schedule for it. Like `fuse`.

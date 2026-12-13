@@ -134,6 +134,21 @@ pub(crate) struct RocmAlloc {
     /// Set once this allocation has been exported as a dma-buf: host writes through `write_with` drain the
     /// upload ring before returning so another device of the same memory sees them from its next acquire.
     pub(crate) exported: std::sync::atomic::AtomicBool,
+    /// Set while a host-mapped `write_with` closure holds `&mut [u8]` into this allocation, so
+    /// re-entrant calls (even through cloned handles or typed views) cannot alias `&mut [u8]`.
+    pub(crate) host_write_active: std::sync::atomic::AtomicBool,
+}
+
+/// RAII guard resetting [`RocmAlloc::host_write_active`] on scope exit (including panic unwind).
+pub(crate) struct HostWriteGuard<'a> {
+    active: &'a std::sync::atomic::AtomicBool,
+}
+
+impl Drop for HostWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.active
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl RocmAlloc {
@@ -148,6 +163,35 @@ impl RocmAlloc {
 
     pub(crate) fn is_exported(&self) -> bool {
         self.exported.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Exclusively lock this allocation for a host-mapped `write_with` closure, refusing re-entry.
+    pub(crate) fn try_lock_host_write(
+        &self,
+        op: &'static str,
+    ) -> Result<HostWriteGuard<'_>, RocmError> {
+        self.host_write_active
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::Acquire,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .map(|_| HostWriteGuard {
+                active: &self.host_write_active,
+            })
+            .map_err(|_| RocmError::ReentrantBufferAccess { op })
+    }
+
+    /// Refuse `op` while a host-mapped `write_with` closure holds `&mut [u8]` into this allocation.
+    pub(crate) fn ensure_no_host_write(&self, op: &'static str) -> Result<(), RocmError> {
+        if self
+            .host_write_active
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(RocmError::ReentrantBufferAccess { op });
+        }
+        Ok(())
     }
 }
 
@@ -222,11 +266,13 @@ impl Drop for RocmAlloc {
             // live - never run the guard's Drop, so the role's live bytes never decrement.
             return;
         }
-        if self.ptr != 0 {
-            self.owner.free_memory(self.as_ptr());
+        if self.ptr != 0 && !self.owner.free_memory(self.as_ptr()) {
+            // `free_memory` intentionally leaked this allocation because an upload copy could not
+            // be proven complete: keep the leaked VRAM charged in `MemoryCounters`.
+            return;
         }
-        // SAFETY: this is the only place `guard` is dropped, and only once, only on the
-        // non-poisoned path above.
+        // SAFETY: this is the only place `guard` is dropped, and only once, only when the
+        // allocation was actually freed (or null).
         unsafe {
             std::mem::ManuallyDrop::drop(&mut self.guard);
         }

@@ -178,12 +178,12 @@ pub fn packed_gemv_body_cost(
 }
 
 /// The packed operand load of a [`crate::ContractionSpec`]: `format`'s descriptor-driven decode served to
-/// `schedule`'s loop nest, with `epilogue` applied to each column's sum before its store. The Gemv carries an
-/// epilogue (its leaves ride between the weight sources and the metadata); the block-diagonal tiled schedule has
-/// none yet, so an epilogue on it is a typed refusal. `rows` says how output rows meet weight rows: an
+/// `schedule`'s loop nest, with `epilogue` applied to each output element's sum before its store. Both the
+/// Gemv and the block-diagonal register-tiled schedule carry an epilogue (its leaves ride between the weight
+/// sources and the metadata) for any block count (`b >= 1`). `rows` says how output rows meet weight rows: an
 /// [`PackedRows::Indexed`] table is a Gemv (decode, per-row ids) or the register-tiled schedule over the rows
-/// grouped by expert (prefill), both with an epilogue. `meta` is the request's metadata; a tiled body reads its extents from it
-/// ([`TiledExtents::of_meta`]).
+/// grouped by expert (prefill), both with an epilogue. `meta` is the request's metadata; a tiled body reads its
+/// extents from it ([`TiledExtents::of_meta`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the format, schedule, rows and epilogue of one body, and how it rounds"
@@ -742,5 +742,136 @@ mod tile_size_tests {
             Err(KernelGenError::BelowMinimum { .. })
         ));
         assert_eq!(format!("{:?}", TileSize(8)), "8");
+    }
+
+    /// SC-002 (POOT-1754): `Blocks(b > 1)` packed contractions with a closed-diamond `silu` epilogue
+    /// execute cleanly and match the CPU oracle on both `M = 1` (`Schedule::Gemv`) and `M > 1`
+    /// (`Schedule::RegisterTiled`), for both block-32 (`Q8_0`) and K-quant (`Q4_K`) formats.
+    #[test]
+    fn packed_blocks_gt1_silu_epilogue_matches_cpu_oracle_on_gemv_and_tiled() {
+        use poot_kernel_ir::interp::{Buffer, run};
+        use poot_kernel_ir::test_support::workgroups_covering;
+        use poot_kernel_ir::{BinOp, MathOp, UnOp};
+
+        use crate::contraction::{Epilogue, EpilogueInput as In, EpilogueStep as Step};
+        use crate::fused::FusedScalarOp as Op;
+        use crate::packed::fixtures::{
+            GEMV_SCHEDULES, assert_close, contraction_fixture, pack_words, register_tiled,
+        };
+        use crate::{FloatOp, PackedRows};
+
+        let silu_epilogue = |out_shape: Vec<usize>| Epilogue {
+            dt: Ty::F32,
+            out_shape,
+            leaves: Vec::new(),
+            steps: vec![
+                Step {
+                    op: FloatOp::new(Op::Unary(UnOp::Neg)).unwrap(),
+                    inputs: vec![In::Head],
+                },
+                Step {
+                    op: FloatOp::new(Op::Math(MathOp::Exp)).unwrap(),
+                    inputs: vec![In::Step(0)],
+                },
+                Step {
+                    op: FloatOp::new(Op::Binary(BinOp::Add)).unwrap(),
+                    inputs: vec![In::Step(1), In::Lit(1.0)],
+                },
+                Step {
+                    op: FloatOp::new(Op::Binary(BinOp::Div)).unwrap(),
+                    inputs: vec![In::Head, In::Step(2)],
+                },
+            ],
+            output: In::Step(3),
+        };
+        let silu = |x: f32| x / (1.0 + (-x).exp());
+        let blocks = 4usize;
+        let out_per_block = 12usize;
+
+        for format in [WeightFormat::Q8_0, WeightFormat::Q4_K] {
+            // M = 1 (Gemv) with Blocks(4) + silu epilogue across every Gemv schedule.
+            let (k, bytes, activation, head) =
+                contraction_fixture(format, blocks, 1, out_per_block);
+            let activation: Vec<f32> = activation.iter().map(|v| v * 0.02).collect();
+            let expected: Vec<f32> = head.iter().map(|v| silu(v * 0.02)).collect();
+            let epilogue = silu_epilogue(vec![blocks, 1, out_per_block]);
+            let words = pack_words(&bytes);
+            for (index, schedule) in GEMV_SCHEDULES.into_iter().enumerate() {
+                let body = packed_contraction(
+                    &format!("blocks4_gemv_silu_{format:?}_{index}"),
+                    format,
+                    schedule,
+                    &[],
+                    Some(&epilogue),
+                    PackedRows::Blocks,
+                    OperandPrecision::Exact,
+                    RoundingConversions::NONE,
+                )
+                .unwrap_or_else(|e| panic!("{format:?} gemv {index}: {e}"));
+                body.verify().expect("gemv blocks>1 silu body verifies");
+                let mut buffers = [
+                    Buffer::from_f32s(&activation),
+                    Buffer::from_u32s(&words),
+                    Buffer::from_u32s(&[k as u32, out_per_block as u32]),
+                    Buffer::from_f32s(&vec![0.0; blocks * out_per_block]),
+                ];
+                run(
+                    &body,
+                    workgroups_covering(&body, schedule.grid_threads(blocks, 1, out_per_block)),
+                    &mut buffers,
+                )
+                .unwrap_or_else(|e| panic!("{format:?} gemv interp: {e}"));
+                assert_close(
+                    format,
+                    "blocks=4 gemv silu",
+                    &buffers[3].to_f32s().unwrap(),
+                    &expected,
+                );
+            }
+
+            // M > 1 (RegisterTiled) with Blocks(4) + silu epilogue.
+            let m_per_block = 5usize;
+            let (k, bytes, activation, head) =
+                contraction_fixture(format, blocks, m_per_block, out_per_block);
+            let activation: Vec<f32> = activation.iter().map(|v| v * 0.02).collect();
+            let expected: Vec<f32> = head.iter().map(|v| silu(v * 0.02)).collect();
+            let epilogue = silu_epilogue(vec![blocks, m_per_block, out_per_block]);
+            let schedule = register_tiled(2, 32);
+            let meta = [k as u32, out_per_block as u32, m_per_block as u32, 0, 0];
+            let body = packed_contraction(
+                &format!("blocks4_tiled_silu_{format:?}"),
+                format,
+                schedule,
+                &meta[..2],
+                Some(&epilogue),
+                PackedRows::Blocks,
+                OperandPrecision::Exact,
+                RoundingConversions::NONE,
+            )
+            .unwrap_or_else(|e| panic!("{format:?} tiled: {e}"));
+            body.verify().expect("tiled blocks>1 silu body verifies");
+            let words = pack_words(&bytes);
+            let mut buffers = [
+                Buffer::from_f32s(&activation),
+                Buffer::from_u32s(&words),
+                Buffer::from_u32s(&meta),
+                Buffer::from_f32s(&vec![0.0; blocks * m_per_block * out_per_block]),
+            ];
+            run(
+                &body,
+                workgroups_covering(
+                    &body,
+                    schedule.grid_threads(blocks, m_per_block, out_per_block),
+                ),
+                &mut buffers,
+            )
+            .unwrap_or_else(|e| panic!("{format:?} tiled interp: {e}"));
+            assert_close(
+                format,
+                "blocks=4 tiled silu",
+                &buffers[3].to_f32s().unwrap(),
+                &expected,
+            );
+        }
     }
 }

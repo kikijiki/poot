@@ -18,6 +18,7 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <limits>
 #include <memory>
 #include <string>
 #include <sys/ioctl.h>
@@ -136,6 +137,60 @@ struct Run {
     bool abandoned = false;
 };
 
+// Zero a newly allocated host-mapped buffer object, throwing before `std::memset` if the driver
+// returned a null mapping.
+void zero_mapped_bo(void* map, std::size_t size) {
+    if (map == nullptr) {
+        throw std::runtime_error("allocated bo has no host mapping");
+    }
+    std::memset(map, 0, size);
+}
+
+// Bounds-check `timeout_us` before converting from unsigned `uint64_t` to signed
+// `std::chrono::microseconds::rep` (`int64_t`), preventing overflow to a negative duration.
+std::chrono::microseconds checked_timeout_us(std::uint64_t timeout_us) {
+    constexpr std::uint64_t max_us =
+        static_cast<std::uint64_t>(std::numeric_limits<std::chrono::microseconds::rep>::max());
+    if (timeout_us > max_us) {
+        throw std::runtime_error("timeout_us " + std::to_string(timeout_us) +
+                                 " exceeds INT64_MAX");
+    }
+    return std::chrono::microseconds(static_cast<std::chrono::microseconds::rep>(timeout_us));
+}
+
+// Compute `started + timeout` without overflowing `steady_clock::time_point`.
+std::chrono::steady_clock::time_point checked_deadline(
+    std::chrono::steady_clock::time_point started,
+    std::chrono::microseconds timeout) {
+    const auto remaining = std::chrono::steady_clock::time_point::max() - started;
+    const auto remaining_us = std::chrono::duration_cast<std::chrono::microseconds>(remaining);
+    if (timeout >= remaining_us) {
+        return std::chrono::steady_clock::time_point::max();
+    }
+    return started + timeout;
+}
+
+// Bounds-check a vector length before narrowing `std::size_t` to `std::uint32_t`.
+std::uint32_t checked_u32_len(std::size_t len, const char* what) {
+    if (len > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
+        throw std::runtime_error(std::string(what) + " " + std::to_string(len) +
+                                 " exceeds UINT32_MAX");
+    }
+    return static_cast<std::uint32_t>(len);
+}
+
+// Bounds-check the buffer count `n` for `poot_xrt_run_new` so every argument index `3 + i`
+// (`0 <= i < n`) fits in a non-negative `int` without overflow or narrowing.
+void checked_run_arg_count(std::size_t n) {
+    constexpr std::size_t leading_args = 3;
+    constexpr std::size_t max_int =
+        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (n > max_int - leading_args) {
+        throw std::runtime_error("run buffer count " + std::to_string(n) +
+                                 " overflows int argument index");
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -162,7 +217,7 @@ void* poot_xrt_bo_alloc(void* device, std::size_t bytes, char* err, std::size_t 
         const std::size_t size = bytes == 0 ? 1 : bytes;
         xrt::ext::bo bo(dev->device, size);
         void* map = bo.map();
-        std::memset(map, 0, size);
+        zero_mapped_bo(map, size);
         bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         return new Bo{std::move(bo), map, size, 0};
     } catch (const std::exception& e) {
@@ -394,7 +449,8 @@ void* poot_xrt_kernel_register(void* device, const std::uint8_t* xclbin, std::si
         if (!k) {
             throw std::runtime_error("kernel not found in xclbin: " + kernel_name);
         }
-        *arg_count = static_cast<std::uint32_t>(k.get_args().size());
+        *arg_count = checked_u32_len(k.get_args().size(), "kernel argument count");
+        checked_u32_len(instruction_bytes, "instruction byte length");
         dev->device.register_xclbin(xclb);
         std::vector<std::uint8_t> insts(instructions, instructions + instruction_bytes);
         return new RegisteredKernel{
@@ -418,13 +474,15 @@ void* poot_xrt_active_open(void* device, void* registered_kernel, char* err, std
         auto* reg = static_cast<RegisteredKernel*>(registered_kernel);
         xrt::hw_context context(dev->device, reg->xclbin.get_uuid());
         xrt::kernel kernel(context, reg->name);
+        const std::uint32_t inst_bytes =
+            checked_u32_len(reg->instructions.size(), "instruction byte length");
         // Argument 1 is the instruction buffer's bank (mlir-aie hostruntime: `kernel.group_id(1)`).
         xrt::bo insts(dev->device, reg->instructions.size(), XRT_BO_FLAGS_CACHEABLE,
                       static_cast<xrt::memory_group>(kernel.group_id(1)));
         insts.write(reg->instructions.data(), reg->instructions.size(), 0);
         insts.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         return new ActiveContext{std::move(context), std::move(kernel), std::move(insts),
-                                 static_cast<std::uint32_t>(reg->instructions.size()), false};
+                                 inst_bytes, false};
     } catch (const std::exception& e) {
         set_err(err, err_len, std::string("hw_context open: ") + e.what());
     } catch (...) {
@@ -446,6 +504,7 @@ void poot_xrt_active_free(void* handle) {
 void* poot_xrt_run_new(void* active, void* const* bos, std::size_t n, char* err, std::size_t err_len) {
     if (err && err_len > 0) err[0] = '\0';
     try {
+        checked_run_arg_count(n);
         auto* a = static_cast<ActiveContext*>(active);
         auto built = std::make_unique<Run>(Run{xrt::run(a->kernel), {}, false});
         built->run.set_arg(0, static_cast<std::uint64_t>(3));
@@ -486,6 +545,7 @@ int poot_xrt_run_start_and_wait(void* active, void* run_handle, std::uint64_t ti
     if (err && err_len > 0) err[0] = '\0';
     *waited_ns = 0;
     try {
+        const auto timeout = checked_timeout_us(timeout_us);
         auto* a = static_cast<ActiveContext*>(active);
         auto* r = static_cast<Run*>(run_handle);
         if (r->abandoned) {
@@ -521,7 +581,7 @@ int poot_xrt_run_start_and_wait(void* active, void* run_handle, std::uint64_t ti
             return "kernel run: timed out after " + std::to_string(timeout_us) + " us";
         };
         try {
-            const auto deadline = started + std::chrono::microseconds(timeout_us);
+            const auto deadline = checked_deadline(started, timeout);
             for (;;) {
                 const ert_cmd_state state = run.state();
                 // Read after the state: a state accepted as in time was reached in time.
@@ -555,6 +615,52 @@ int poot_xrt_run_start_and_wait(void* active, void* run_handle, std::uint64_t ti
         set_err(err, err_len, std::string("kernel run: ") + e.what());
     } catch (...) {
         set_err(err, err_len, "kernel run: unknown C++ exception");
+    }
+    return -1;
+}
+
+// Test-only entry points invoking the exact production null/bounds helpers above without needing
+// an open XRT device.
+int poot_xrt_test_zero_mapped_bo(void* map, std::size_t size, char* err, std::size_t err_len) {
+    if (err && err_len > 0) err[0] = '\0';
+    try {
+        zero_mapped_bo(map, size);
+        return 0;
+    } catch (const std::exception& e) {
+        set_err(err, err_len, std::string("bo alloc: ") + e.what());
+    } catch (...) {
+        set_err(err, err_len, "bo alloc: unknown C++ exception");
+    }
+    return -1;
+}
+
+int poot_xrt_test_check_timeout_us(std::uint64_t timeout_us, char* err, std::size_t err_len) {
+    if (err && err_len > 0) err[0] = '\0';
+    try {
+        const auto timeout = checked_timeout_us(timeout_us);
+        const auto started = std::chrono::steady_clock::now();
+        const auto deadline = checked_deadline(started, timeout);
+        if (deadline < started) {
+            throw std::runtime_error("deadline wrapped before start");
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        set_err(err, err_len, std::string("kernel run: ") + e.what());
+    } catch (...) {
+        set_err(err, err_len, "kernel run: unknown C++ exception");
+    }
+    return -1;
+}
+
+int poot_xrt_test_check_u32_len(std::size_t len, std::uint32_t* out, char* err, std::size_t err_len) {
+    if (err && err_len > 0) err[0] = '\0';
+    try {
+        *out = checked_u32_len(len, "length");
+        return 0;
+    } catch (const std::exception& e) {
+        set_err(err, err_len, std::string("length check: ") + e.what());
+    } catch (...) {
+        set_err(err, err_len, "length check: unknown C++ exception");
     }
     return -1;
 }

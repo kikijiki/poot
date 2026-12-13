@@ -20,6 +20,38 @@ const JOB_COLUMNS: &str =
     exit_code, reason, created_at, updated_at, started_at, ended_at,
     model, set_id, host_identity, repeats, repeats_gathered, attempts_charged, retry_after";
 
+/// Which SQLite enum column held an unrecognized string value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoredEnumKind {
+    PoolPodState,
+    JobKind,
+    JobState,
+    LeaseState,
+    OperationKind,
+    OperationState,
+}
+
+impl std::fmt::Display for StoredEnumKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::PoolPodState => "pool pod state",
+            Self::JobKind => "job kind",
+            Self::JobState => "job state",
+            Self::LeaseState => "lease state",
+            Self::OperationKind => "operation kind",
+            Self::OperationState => "operation state",
+        })
+    }
+}
+
+/// An unrecognized enum string was read back from SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown stored {kind}: {value:?}")]
+pub(crate) struct InvalidStoredEnum {
+    pub(crate) kind: StoredEnumKind,
+    pub(crate) value: String,
+}
+
 /// Pool pod lifecycle state (design 4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,13 +64,17 @@ pub(crate) enum PoolPodState {
 }
 
 impl PoolPodState {
-    pub(crate) fn from_stored(s: &str) -> Self {
+    pub(crate) fn from_stored(s: &str) -> std::result::Result<Self, InvalidStoredEnum> {
         match s {
-            "booting" => Self::Booting,
-            "idle" => Self::Idle,
-            "leased" => Self::Leased,
-            "terminating" => Self::Terminating,
-            _ => Self::Terminated,
+            "booting" => Ok(Self::Booting),
+            "idle" => Ok(Self::Idle),
+            "leased" => Ok(Self::Leased),
+            "terminating" => Ok(Self::Terminating),
+            "terminated" => Ok(Self::Terminated),
+            other => Err(InvalidStoredEnum {
+                kind: StoredEnumKind::PoolPodState,
+                value: other.to_string(),
+            }),
         }
     }
 }
@@ -61,11 +97,15 @@ impl JobKind {
         }
     }
 
-    pub(crate) fn from_stored(s: &str) -> Self {
+    pub(crate) fn from_stored(s: &str) -> std::result::Result<Self, InvalidStoredEnum> {
         match s {
-            "hold" => Self::Hold,
-            "bench" => Self::Bench,
-            _ => Self::Exec,
+            "exec" => Ok(Self::Exec),
+            "hold" => Ok(Self::Hold),
+            "bench" => Ok(Self::Bench),
+            other => Err(InvalidStoredEnum {
+                kind: StoredEnumKind::JobKind,
+                value: other.to_string(),
+            }),
         }
     }
 }
@@ -98,16 +138,20 @@ impl JobState {
         }
     }
 
-    pub(crate) fn from_stored(s: &str) -> Self {
+    pub(crate) fn from_stored(s: &str) -> std::result::Result<Self, InvalidStoredEnum> {
         match s {
-            "queued" => Self::Queued,
-            "setup" => Self::Setup,
-            "running" => Self::Running,
-            "retry_wait" => Self::RetryWait,
-            "done" => Self::Done,
-            "failed" => Self::Failed,
-            "cancelled" => Self::Cancelled,
-            _ => Self::Blocked,
+            "queued" => Ok(Self::Queued),
+            "setup" => Ok(Self::Setup),
+            "running" => Ok(Self::Running),
+            "retry_wait" => Ok(Self::RetryWait),
+            "done" => Ok(Self::Done),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            "blocked" => Ok(Self::Blocked),
+            other => Err(InvalidStoredEnum {
+                kind: StoredEnumKind::JobState,
+                value: other.to_string(),
+            }),
         }
     }
 
@@ -138,13 +182,17 @@ impl LeaseState {
         }
     }
 
-    pub(crate) fn from_stored(s: &str) -> Self {
+    pub(crate) fn from_stored(s: &str) -> std::result::Result<Self, InvalidStoredEnum> {
         match s {
-            "granted" => Self::Granted,
-            "active" => Self::Active,
-            "released" => Self::Released,
-            "revoked" => Self::Revoked,
-            _ => Self::Expired,
+            "granted" => Ok(Self::Granted),
+            "active" => Ok(Self::Active),
+            "released" => Ok(Self::Released),
+            "revoked" => Ok(Self::Revoked),
+            "expired" => Ok(Self::Expired),
+            other => Err(InvalidStoredEnum {
+                kind: StoredEnumKind::LeaseState,
+                value: other.to_string(),
+            }),
         }
     }
 
@@ -173,12 +221,16 @@ impl OperationKind {
         }
     }
 
-    pub(crate) fn from_stored(s: &str) -> Self {
+    pub(crate) fn from_stored(s: &str) -> std::result::Result<Self, InvalidStoredEnum> {
         match s {
-            "fetch" => Self::Fetch,
-            "mirror" => Self::Mirror,
-            "detached" => Self::Detached,
-            _ => Self::Upload,
+            "upload" => Ok(Self::Upload),
+            "fetch" => Ok(Self::Fetch),
+            "mirror" => Ok(Self::Mirror),
+            "detached" => Ok(Self::Detached),
+            other => Err(InvalidStoredEnum {
+                kind: StoredEnumKind::OperationKind,
+                value: other.to_string(),
+            }),
         }
     }
 }
@@ -205,13 +257,17 @@ impl OperationState {
         }
     }
 
-    pub(crate) fn from_stored(s: &str) -> Self {
+    pub(crate) fn from_stored(s: &str) -> std::result::Result<Self, InvalidStoredEnum> {
         match s {
-            "queued" => Self::Queued,
-            "running" => Self::Running,
-            "completed" => Self::Completed,
-            "failed" => Self::Failed,
-            _ => Self::Cancelled,
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(InvalidStoredEnum {
+                kind: StoredEnumKind::OperationState,
+                value: other.to_string(),
+            }),
         }
     }
 }
@@ -997,8 +1053,8 @@ impl Db {
                     created_for_job
              FROM pods WHERE id = ?1 AND managed_by = 'pool'",
         )?;
-        let mut rows = stmt.query_map(params![pod_id], Self::row_to_pool_pod)?;
-        Ok(rows.next().transpose()?)
+        let mut rows = stmt.query_and_then(params![pod_id], Self::row_to_pool_pod)?;
+        rows.next().transpose()
     }
 
     pub(super) fn query_pool_pods(&self, where_clause: &str) -> Result<Vec<PoolPod>> {
@@ -1012,12 +1068,12 @@ impl Db {
              FROM pods {where_clause}"
         ))?;
         let rows = stmt
-            .query_map([], Self::row_to_pool_pod)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .query_and_then([], Self::row_to_pool_pod)?
+            .collect::<Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    fn row_to_pool_pod(row: &rusqlite::Row) -> rusqlite::Result<PoolPod> {
+    fn row_to_pool_pod(row: &rusqlite::Row) -> Result<PoolPod> {
         let created_iso: String = row.get(11)?;
         let created_at = crate::clock::secs_from_iso(&created_iso).unwrap_or(0);
         let hardware_json: Option<String> = row.get(18)?;
@@ -1025,6 +1081,16 @@ impl Db {
             .as_deref()
             .and_then(|s| serde_json::from_str::<Hardware>(s).ok());
         let state_str: Option<String> = row.get(8)?;
+        let state = match state_str.as_deref() {
+            Some(s) => PoolPodState::from_stored(s)?,
+            None => {
+                return Err(InvalidStoredEnum {
+                    kind: StoredEnumKind::PoolPodState,
+                    value: "<null>".to_string(),
+                }
+                .into());
+            }
+        };
         let deadline_at: Option<i64> = row.get(12)?;
         let max_age_at: Option<i64> = row.get(13)?;
         let boot_deadline_at: Option<i64> = row.get(15)?;
@@ -1041,7 +1107,7 @@ impl Db {
             data_center: row.get(5)?,
             cost_per_hr: row.get(6)?,
             image: row.get(7)?,
-            state: PoolPodState::from_stored(state_str.as_deref().unwrap_or("terminated")),
+            state,
             ssh_host: row.get(9)?,
             ssh_port: row.get::<_, Option<i64>>(10)?.map(|p| p as u16),
             created_at,
@@ -1251,8 +1317,8 @@ impl Db {
         let mut stmt = self
             .conn
             .prepare(&format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1"))?;
-        let mut rows = stmt.query_map(params![job_id], Self::row_to_job)?;
-        Ok(rows.next().transpose()?)
+        let mut rows = stmt.query_and_then(params![job_id], Self::row_to_job)?;
+        rows.next().transpose()
     }
 
     pub(crate) fn active_jobs(&self) -> Result<Vec<PoolJob>> {
@@ -1262,8 +1328,8 @@ impl Db {
              ORDER BY created_at, id"
         ))?;
         let rows = stmt
-            .query_map([], Self::row_to_job)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .query_and_then([], Self::row_to_job)?
+            .collect::<Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -1272,8 +1338,8 @@ impl Db {
             "SELECT {JOB_COLUMNS} FROM jobs ORDER BY created_at, id"
         ))?;
         let rows = stmt
-            .query_map([], Self::row_to_job)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .query_and_then([], Self::row_to_job)?
+            .collect::<Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -1286,16 +1352,16 @@ impl Db {
         Ok(count.max(0) as usize)
     }
 
-    fn row_to_job(row: &rusqlite::Row) -> rusqlite::Result<PoolJob> {
+    fn row_to_job(row: &rusqlite::Row) -> Result<PoolJob> {
         let kind: String = row.get(2)?;
         let state: String = row.get(4)?;
         let host_json: Option<String> = row.get(22)?;
         Ok(PoolJob {
             id: row.get(0)?,
             plan_id: row.get(1)?,
-            kind: JobKind::from_stored(&kind),
+            kind: JobKind::from_stored(&kind)?,
             class_id: row.get(3)?,
-            state: JobState::from_stored(&state),
+            state: JobState::from_stored(&state)?,
             budget_usd: row.get(5)?,
             max_burn_usd_per_hour: row.get(6)?,
             max_price_per_hour: row.get(7)?,
@@ -1458,8 +1524,8 @@ impl Db {
              ORDER BY token",
         )?;
         let rows = stmt
-            .query_map([], Self::row_to_lease)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .query_and_then([], Self::row_to_lease)?
+            .collect::<Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -1470,11 +1536,11 @@ impl Db {
                     state, granted_at, heartbeat_at, expires_at, deadline_at, extended, ended_at, end_reason
              FROM leases WHERE token = ?1",
         )?;
-        let mut rows = stmt.query_map(params![token], Self::row_to_lease)?;
-        Ok(rows.next().transpose()?)
+        let mut rows = stmt.query_and_then(params![token], Self::row_to_lease)?;
+        rows.next().transpose()
     }
 
-    fn row_to_lease(row: &rusqlite::Row) -> rusqlite::Result<Lease> {
+    fn row_to_lease(row: &rusqlite::Row) -> Result<Lease> {
         let kind: String = row.get(3)?;
         let holder = match (
             row.get::<_, Option<String>>(4)?,
@@ -1499,9 +1565,9 @@ impl Db {
             token: row.get(0)?,
             pod_id: row.get(1)?,
             job_id: row.get(2)?,
-            kind: JobKind::from_stored(&kind),
+            kind: JobKind::from_stored(&kind)?,
             holder,
-            state: LeaseState::from_stored(&state),
+            state: LeaseState::from_stored(&state)?,
             granted_at: row.get(10)?,
             heartbeat_at: row.get(11)?,
             expires_at: row.get(12)?,
@@ -1662,8 +1728,8 @@ impl Db {
              ORDER BY id",
         )?;
         let rows = stmt
-            .query_map(params![job_id, lease_token], Self::row_to_operation)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .query_and_then(params![job_id, lease_token], Self::row_to_operation)?
+            .collect::<Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -1676,8 +1742,8 @@ impl Db {
              ORDER BY id",
         )?;
         let rows = stmt
-            .query_map([], Self::row_to_operation)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .query_and_then([], Self::row_to_operation)?
+            .collect::<Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -1710,12 +1776,12 @@ impl Db {
         Ok(ids)
     }
 
-    fn row_to_operation(row: &rusqlite::Row) -> rusqlite::Result<PoolOperation> {
+    fn row_to_operation(row: &rusqlite::Row) -> Result<PoolOperation> {
         let kind: String = row.get(1)?;
         let state: String = row.get(14)?;
         Ok(PoolOperation {
             id: row.get(0)?,
-            kind: OperationKind::from_stored(&kind),
+            kind: OperationKind::from_stored(&kind)?,
             pod_id: row.get(2)?,
             job_id: row.get(3)?,
             lease_token: row.get(4)?,
@@ -1728,7 +1794,7 @@ impl Db {
             total_bytes: row.get::<_, i64>(11)?.max(0) as u64,
             transferred_bytes: row.get::<_, i64>(12)?.max(0) as u64,
             cached: row.get::<_, i64>(13)? != 0,
-            state: OperationState::from_stored(&state),
+            state: OperationState::from_stored(&state)?,
             detail: row.get(15)?,
             updated_at: row.get(16)?,
         })
@@ -1894,6 +1960,297 @@ mod tests {
         assert_eq!(
             pod.shape_mismatch(Some(&cls)).as_deref(),
             Some("pod create-time env != class env")
+        );
+    }
+
+    /// Every valid stored literal for all six pool enums decodes to its variant, and unknown
+    /// strings return a typed `InvalidStoredEnum` error instead of silently coercing.
+    #[test]
+    fn stored_enum_decoders_reject_unknown_values_and_round_trip_valid_ones() {
+        for (raw, want) in [
+            ("booting", PoolPodState::Booting),
+            ("idle", PoolPodState::Idle),
+            ("leased", PoolPodState::Leased),
+            ("terminating", PoolPodState::Terminating),
+            ("terminated", PoolPodState::Terminated),
+        ] {
+            assert_eq!(PoolPodState::from_stored(raw).unwrap(), want);
+        }
+        assert_eq!(
+            PoolPodState::from_stored("unknown_pod_state").unwrap_err(),
+            InvalidStoredEnum {
+                kind: StoredEnumKind::PoolPodState,
+                value: "unknown_pod_state".to_string(),
+            }
+        );
+
+        for want in [JobKind::Exec, JobKind::Hold, JobKind::Bench] {
+            assert_eq!(JobKind::from_stored(want.as_str()).unwrap(), want);
+        }
+        assert_eq!(
+            JobKind::from_stored("unknown_job_kind").unwrap_err(),
+            InvalidStoredEnum {
+                kind: StoredEnumKind::JobKind,
+                value: "unknown_job_kind".to_string(),
+            }
+        );
+
+        for want in [
+            JobState::Queued,
+            JobState::Setup,
+            JobState::Running,
+            JobState::RetryWait,
+            JobState::Done,
+            JobState::Failed,
+            JobState::Cancelled,
+            JobState::Blocked,
+        ] {
+            assert_eq!(JobState::from_stored(want.as_str()).unwrap(), want);
+        }
+        assert_eq!(
+            JobState::from_stored("unknown_job_state").unwrap_err(),
+            InvalidStoredEnum {
+                kind: StoredEnumKind::JobState,
+                value: "unknown_job_state".to_string(),
+            }
+        );
+
+        for want in [
+            LeaseState::Granted,
+            LeaseState::Active,
+            LeaseState::Released,
+            LeaseState::Revoked,
+            LeaseState::Expired,
+        ] {
+            assert_eq!(LeaseState::from_stored(want.as_str()).unwrap(), want);
+        }
+        assert_eq!(
+            LeaseState::from_stored("unknown_lease_state").unwrap_err(),
+            InvalidStoredEnum {
+                kind: StoredEnumKind::LeaseState,
+                value: "unknown_lease_state".to_string(),
+            }
+        );
+
+        for want in [
+            OperationKind::Upload,
+            OperationKind::Fetch,
+            OperationKind::Mirror,
+            OperationKind::Detached,
+        ] {
+            assert_eq!(OperationKind::from_stored(want.as_str()).unwrap(), want);
+        }
+        assert_eq!(
+            OperationKind::from_stored("unknown_op_kind").unwrap_err(),
+            InvalidStoredEnum {
+                kind: StoredEnumKind::OperationKind,
+                value: "unknown_op_kind".to_string(),
+            }
+        );
+
+        for want in [
+            OperationState::Queued,
+            OperationState::Running,
+            OperationState::Completed,
+            OperationState::Failed,
+            OperationState::Cancelled,
+        ] {
+            assert_eq!(OperationState::from_stored(want.as_str()).unwrap(), want);
+        }
+        assert_eq!(
+            OperationState::from_stored("unknown_op_state").unwrap_err(),
+            InvalidStoredEnum {
+                kind: StoredEnumKind::OperationState,
+                value: "unknown_op_state".to_string(),
+            }
+        );
+    }
+
+    /// Corrupted enum strings read from SQLite surface as `DbError::InvalidEnum` across pod, job,
+    /// lease, and operation queries instead of silently decoding to fallback variants.
+    #[test]
+    fn sqlite_queries_return_typed_error_on_unknown_stored_enum_values() {
+        use crate::db::DbError;
+
+        let db = Db::open(":memory:").unwrap();
+        let now = 1_800_000_000;
+        db.conn
+            .execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
+
+        // PoolPodState
+        db.insert_pool_pod(
+            &NewPoolPod {
+                id: "pod-bad-enum",
+                intent_id: None,
+                class_id: "cls",
+                gpu_type: "NVIDIA L40S",
+                cloud: "SECURE",
+                data_center: None,
+                cost_per_hr: None,
+                image: "img@sha256:1",
+                created_at: now,
+                deadline_at: now + 600,
+                max_age_at: now + 3600,
+                boot_deadline_at: now + 600,
+                for_job: None,
+            },
+            now,
+        )
+        .unwrap();
+        db.conn
+            .execute(
+                "UPDATE pods SET pool_state = 'corrupted_pod_state' WHERE id = 'pod-bad-enum'",
+                [],
+            )
+            .unwrap();
+        let err = db.pool_pod("pod-bad-enum").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DbError::InvalidEnum(InvalidStoredEnum {
+                    kind: StoredEnumKind::PoolPodState,
+                    ref value,
+                }) if value == "corrupted_pod_state"
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // JobKind and JobState
+        let job = PoolJob {
+            id: "job-bad-enum".to_string(),
+            plan_id: "plan-1".to_string(),
+            kind: JobKind::Exec,
+            class_id: "cls".to_string(),
+            state: JobState::Queued,
+            budget_usd: 1.0,
+            max_burn_usd_per_hour: 1.0,
+            max_price_per_hour: None,
+            est_s: 60,
+            budget_s: 120,
+            give_up_at: None,
+            payload_json: "{}".to_string(),
+            pod_id: None,
+            lease_token: None,
+            exit_code: None,
+            reason: None,
+            created_at: now,
+            updated_at: now,
+            started_at: None,
+            ended_at: None,
+            model: None,
+            set_id: None,
+            host_identity: None,
+            repeats: 1,
+            repeats_gathered: 0,
+            attempts_charged: 0,
+            retry_after: None,
+        };
+        db.insert_job(&job).unwrap();
+        db.conn
+            .execute(
+                "UPDATE jobs SET kind = 'corrupted_job_kind' WHERE id = 'job-bad-enum'",
+                [],
+            )
+            .unwrap();
+        let err = db.job("job-bad-enum").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DbError::InvalidEnum(InvalidStoredEnum {
+                    kind: StoredEnumKind::JobKind,
+                    ref value,
+                }) if value == "corrupted_job_kind"
+            ),
+            "unexpected error: {err:?}"
+        );
+        db.conn
+            .execute(
+                "UPDATE jobs SET kind = 'exec', state = 'corrupted_job_state' WHERE id = 'job-bad-enum'",
+                [],
+            )
+            .unwrap();
+        let err = db.job("job-bad-enum").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DbError::InvalidEnum(InvalidStoredEnum {
+                    kind: StoredEnumKind::JobState,
+                    ref value,
+                }) if value == "corrupted_job_state"
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // LeaseState
+        db.conn
+            .execute(
+                "INSERT INTO leases (token, pod_id, job_id, kind, state, granted_at, heartbeat_at, expires_at, deadline_at)
+                 VALUES (42, 'pod-bad-enum', 'job-bad-enum', 'exec', 'corrupted_lease_state', ?1, ?1, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+        let err = db.lease_by_token(42).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DbError::InvalidEnum(InvalidStoredEnum {
+                    kind: StoredEnumKind::LeaseState,
+                    ref value,
+                }) if value == "corrupted_lease_state"
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // OperationKind and OperationState
+        let op_id = db
+            .insert_operation(&NewOperation {
+                kind: OperationKind::Upload,
+                pod_id: "pod-bad-enum",
+                job_id: "job-bad-enum",
+                lease_token: 42,
+                local_path: None,
+                remote_path: None,
+                sha256: None,
+                session_name: None,
+                started_at: now,
+                deadline_at: now + 60,
+                total_bytes: 0,
+            })
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE operations SET kind = 'corrupted_op_kind' WHERE id = ?1",
+                params![op_id],
+            )
+            .unwrap();
+        let err = db.operations_for_lease("job-bad-enum", 42).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DbError::InvalidEnum(InvalidStoredEnum {
+                    kind: StoredEnumKind::OperationKind,
+                    ref value,
+                }) if value == "corrupted_op_kind"
+            ),
+            "unexpected error: {err:?}"
+        );
+        db.conn
+            .execute(
+                "UPDATE operations SET kind = 'upload', state = 'corrupted_op_state' WHERE id = ?1",
+                params![op_id],
+            )
+            .unwrap();
+        let err = db.operations_for_lease("job-bad-enum", 42).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DbError::InvalidEnum(InvalidStoredEnum {
+                    kind: StoredEnumKind::OperationState,
+                    ref value,
+                }) if value == "corrupted_op_state"
+            ),
+            "unexpected error: {err:?}"
         );
     }
 }

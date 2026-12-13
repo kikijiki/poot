@@ -197,6 +197,13 @@ pub enum RocmError {
         /// The kernel's kernarg segment size, in bytes.
         segment: usize,
     },
+    /// A host-mapped write closure re-entered a transfer or submission on an allocation that is
+    /// already exclusively borrowed as `&mut [u8]`.
+    #[error("{op} refused: allocation is already exclusively borrowed by an active host write")]
+    ReentrantBufferAccess {
+        /// The runtime entry point that refused.
+        op: &'static str,
+    },
 }
 
 /// A pool or region the runtime needs from an agent and did not find.

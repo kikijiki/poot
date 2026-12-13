@@ -179,15 +179,7 @@ fn plan_selected(
         &[operand_types[1].dtype, operand_types[2].dtype],
         caps,
     )?;
-    let (lanes, walk) = attention_key_walk(
-        (layout.dk, layout.dv, 0),
-        attrs.n_rep,
-        kv.bytes(),
-        backend,
-        caps,
-    )
-    .map_err(|missing| site.refuse(missing))?;
-    let spec = AttentionSpec {
+    let probe = AttentionSpec {
         kv,
         batch: layout.batch,
         hq: layout.hq,
@@ -204,10 +196,31 @@ fn plan_selected(
         },
         bound: KeyBound::Static,
         sink: AttentionSink::Absent,
-        schedule: AttentionSchedule::Streaming { lanes, walk },
+        schedule: AttentionSchedule::Streaming {
+            lanes: poot_kernel_ir::COLLECTIVE_LANES as usize,
+            walk: poot_kernelgen::KeyWalk {
+                cluster: poot_kernel_ir::COLLECTIVE_LANES as usize,
+                run: 1,
+            },
+        },
         precision: attrs.precision,
     };
+    if let Some(schedule) = attention_tiling(&probe, caps) {
+        return row_runs(site, AttentionSpec { schedule, ..probe }, backend, caps);
+    }
     super::matmul::refuse_unless_exact(site, attrs.precision)?;
+    let (lanes, walk) = attention_key_walk(
+        (layout.dk, layout.dv, 0),
+        attrs.n_rep,
+        kv.bytes(),
+        backend,
+        caps,
+    )
+    .map_err(|missing| site.refuse(missing))?;
+    let spec = AttentionSpec {
+        schedule: AttentionSchedule::Streaming { lanes, walk },
+        ..probe
+    };
     // A decode row considers `(K + 1) * ratio` positions however deep the cache is, but a few heads still leave a
     // many-CU device idle: the same split-KV rule divides the candidates.
     match attention_splits(&spec, caps) {

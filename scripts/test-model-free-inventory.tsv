@@ -103,7 +103,12 @@ poot-codegen	poot-codegen	model-free	debranch::tests::assert_guard_becomes_branc
 poot-codegen	poot-codegen	model-free	debranch::tests::expected_false_shape_is_handled_symmetrically
 poot-codegen	poot-codegen	model-free	debranch::tests::no_trap_is_a_no_op
 poot-codegen	poot-codegen	model-free	debranch::tests::two_asserts_in_one_thread_both_contribute_distinct_bits
+poot-codegen	poot-codegen	model-free	emit::core::usize_width_tests::amdgcn_barrier_elision_uses_arch_wave
+poot-codegen	poot-codegen	model-free	emit::core::usize_width_tests::lds_globals_emit_undef_across_all_gpu_targets
 poot-codegen	poot-codegen	model-free	emit::core::usize_width_tests::the_planners_index_width_is_the_emitters_usize_width
+poot-codegen	poot-codegen	model-free	emit::value::overload_tests::emit_binop_no_contract_uses_intrinsic_overload_for_non_f32_types
+poot-codegen	poot-codegen	model-free	emit::value::overload_tests::emit_mathunary_uses_intrinsic_overload_for_non_f32_types
+poot-codegen	poot-codegen	model-free	emit::value::overload_tests::emit_mul_add_uses_intrinsic_overload_for_non_f32_types
 poot-codegen	poot-codegen	model-free	handle::tests::add_kernel_schema_is_two_reads_and_one_write_of_f32
 poot-codegen	poot-codegen	model-free	handle::tests::an_artifact_of_another_body_or_target_builds_no_handle
 poot-codegen	poot-codegen	model-free	handle::tests::ptx_and_rocm_entry_points_are_the_body_name_not_main
@@ -174,6 +179,8 @@ poot-codegen	poot-codegen::subgroup_shuffle	model-free	nvptx_ptx_holds_shfl_sync
 poot-codegen	poot-codegen::subgroup_shuffle	model-free	the_amdgcn_hsaco_assembles
 poot-codegen	poot-codegen::subgroup_shuffle	model-free	the_gpu_targets_declare_the_shuffle_and_the_aie_core_does_not
 poot-codegen	poot-codegen::subgroup_shuffle	model-free	the_spirv_module_validates_with_the_shuffle_capability_and_one_shuffle_per_mask
+poot-codegen	poot-codegen::vector_load	model-free	amdgcn_vector_store_emits_addrspace_1_gep_and_compiles
+poot-codegen	poot-codegen::vector_load	model-free	lds_undef_lowers_cleanly_on_amdgcn_nvptx_and_spirv
 poot-codegen	poot-codegen::vector_load	model-free	nvptx_and_amdgcn_load_the_vector_through_the_params_pointer_at_the_proven_alignment
 poot-codegen	poot-codegen::vector_load	model-free	nvptx_issues_one_vector_instruction_per_aligned_vector_load
 poot-codegen	poot-codegen::vector_load	model-free	spirv_binds_a_vector_only_param_as_a_vector_resource_and_reads_any_other_as_scalars
@@ -473,6 +480,7 @@ poot-executor	poot-executor	model-free	engine::kernel_identity_tests::the_engine
 poot-executor	poot-executor	model-free	engine::weight_source_tests::a_cast_of_a_gathered_ranged_table_compiles_and_an_undeclared_one_is_refused
 poot-executor	poot-executor	model-free	engine::weight_source_tests::a_chain_enqueues_every_step_and_waits_once
 poot-executor	poot-executor	model-free	engine::weight_source_tests::a_chain_over_a_hosted_gather_is_refused_before_any_work
+poot-executor	poot-executor	model-free	engine::weight_source_tests::a_chain_validates_adjacent_picked_against_next_slot
 poot-executor	poot-executor	model-free	engine::weight_source_tests::a_chunk_set_with_a_missing_index_is_refused
 poot-executor	poot-executor	model-free	engine::weight_source_tests::a_const_with_no_store_entry_and_no_step_value_is_unbound
 poot-executor	poot-executor	model-free	engine::weight_source_tests::a_device_indexed_gather_copies_the_rows_the_exported_ids_name_at_the_sync
@@ -515,6 +523,7 @@ poot-executor	poot-executor	model-free	engine::weight_source_tests::load_weights
 poot-executor	poot-executor	model-free	engine::weight_source_tests::load_weights_refuses_a_store_entry_smaller_than_the_mapped_shape
 poot-executor	poot-executor	model-free	engine::weight_source_tests::load_weights_refuses_a_store_missing_a_key_the_map_reads
 poot-executor	poot-executor	model-free	engine::weight_source_tests::packed_row_views_upload_whole_block_rows
+poot-executor	poot-executor	model-free	engine::weight_source_tests::re_chaining_entries_with_a_different_feed_records_a_distinct_copy_link
 poot-executor	poot-executor	model-free	engine::weight_source_tests::replacing_one_adapter_changes_neither_the_retained_entry_nor_its_resources
 poot-executor	poot-executor	model-free	engine::weight_source_tests::shared_base_uploads_count_once_and_each_generation_stays_distinct_and_live
 poot-executor	poot-executor	model-free	engine::weight_source_tests::the_host_seeds_one_row_of_a_carried_state
@@ -673,6 +682,7 @@ poot-executor-parity	poot-executor-parity	model-free	strided_read::tests::a_stri
 poot-executor-parity	poot-executor-parity	model-free	strided_read::tests::one_outlier_run_does_not_decide_the_order
 poot-graph-ir	poot-graph-ir	model-free	analysis::numerics::operand_precision_tests::a_dump_and_a_hash_tell_the_precisions_apart
 poot-graph-ir	poot-graph-ir	model-free	analysis::numerics::operand_precision_tests::a_head_carries_the_precision_of_its_op
+poot-graph-ir	poot-graph-ir	model-free	analysis::numerics::operand_precision_tests::all_reduce_and_sample_token_are_classified_non_exact
 poot-graph-ir	poot-graph-ir	model-free	analysis::numerics::operand_precision_tests::the_published_class_follows_the_declared_precision
 poot-graph-ir	poot-graph-ir	model-free	budget::tests::a_held_charge_is_given_back_on_drop_unless_kept
 poot-graph-ir	poot-graph-ir	model-free	budget::tests::a_refused_request_changes_no_resource
@@ -1088,6 +1098,8 @@ poot-graph-plan	poot-graph-plan	model-free	passes::tests::card536a_attention_nea
 poot-graph-plan	poot-graph-plan	model-free	passes::tests::card536a_guards_have_killing_reasons
 poot-graph-plan	poot-graph-plan	model-free	passes::tests::card536a_rope_near_misses_decline_with_a_reason
 poot-graph-plan	poot-graph-plan	model-free	passes::tests::card536a_scale_as_a_runtime_value_declines
+poot-graph-plan	poot-graph-plan	model-free	passes::tests::closed_diamond_activations_fuse_into_contraction_epilogue
+poot-graph-plan	poot-graph-plan	model-free	passes::tests::closed_diamond_epilogue_metamorphic_commuted_and_near_miss_refusal
 poot-graph-plan	poot-graph-plan	model-free	passes::tests::collapse_keeps_a_still_used_intermediate
 poot-graph-plan	poot-graph-plan	model-free	passes::tests::collapse_reshape_chains_merges_a_chain
 poot-graph-plan	poot-graph-plan	model-free	passes::tests::contraction_epilogue_near_misses_stay_unfused
@@ -1461,6 +1473,8 @@ poot-graph-plan	poot-graph-plan::fragment_attention_plan	model-free	a_narrowed_p
 poot-graph-plan	poot-graph-plan::fragment_attention_plan	model-free	a_narrowed_prefill_attention_plans_opaque_f16_fragments_on_raw_vulkan
 poot-graph-plan	poot-graph-plan::fragment_attention_plan	model-free	a_one_wave_fragment_workgroup_is_not_planned_where_register_tiles_run_wider
 poot-graph-plan	poot-graph-plan::fragment_attention_plan	model-free	a_prefill_that_fills_the_device_narrows_its_attention_on_every_nvidia_part
+poot-graph-plan	poot-graph-plan::fragment_attention_plan	model-free	a_selected_attention_stays_exact_on_decode_one_wave_wgpu_or_without_a_matrix_unit
+poot-graph-plan	poot-graph-plan::fragment_attention_plan	model-free	a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia_part
 poot-graph-plan	poot-graph-plan::fragment_attention_plan	model-free	a_workgroup_too_wide_for_its_share_of_the_register_file_is_not_planned
 poot-graph-plan	poot-graph-plan::fragment_attention_plan	model-free	an_unknown_register_file_plans_no_fragments
 poot-graph-plan	poot-graph-plan::fragment_attention_plan	model-free	attention_keeps_register_tiles_without_a_matrix_unit_for_its_dtype_or_when_exact
@@ -1553,6 +1567,7 @@ poot-graph-plan	poot-graph-plan::operand_precision	model-free	rocm_caps_give_f16
 poot-graph-plan	poot-graph-plan::operand_precision	model-free	the_kernel_request_carries_the_declared_precision
 poot-graph-plan	poot-graph-plan::packed_epilogue_plan	model-free	a_packed_prefill_contraction_fuses_its_bias_and_residual_into_the_tiled_store
 poot-graph-plan	poot-graph-plan::packed_epilogue_plan	model-free	an_attention_scores_v_head_keeps_its_chain_apart
+poot-graph-plan	poot-graph-plan::packed_epilogue_plan	model-free	packed_blocks_gt1_silu_fuses_into_contraction_epilogue_at_gemv_and_tiled
 poot-graph-plan	poot-graph-plan::packed_gemv_geometry	model-free	a_pinned_packed_gemv_geometry_is_the_geometry_planned
 poot-graph-plan	poot-graph-plan::packed_gemv_geometry	model-free	the_corpus_body_facts_are_the_generators
 poot-graph-plan	poot-graph-plan::packed_gemv_geometry	model-free	the_gemv_geometry_is_the_cost_model_minimum
@@ -1884,6 +1899,7 @@ poot-kernelgen	poot-kernelgen	model-free	packed::indexed::tests::extreme_e8m0_sc
 poot-kernelgen	poot-kernelgen	model-free	packed::indexed::tests::one_hot_rows_equal_the_selected_experts_decoded_column
 poot-kernelgen	poot-kernelgen	model-free	packed::indexed::tests::the_gate_weighting_epilogue_scales_each_rows_completed_sum
 poot-kernelgen	poot-kernelgen	model-free	packed::kernel::tile_size_tests::a_tiled_schedule_refuses_only_a_zero_tile
+poot-kernelgen	poot-kernelgen	model-free	packed::kernel::tile_size_tests::packed_blocks_gt1_silu_epilogue_matches_cpu_oracle_on_gemv_and_tiled
 poot-kernelgen	poot-kernelgen	model-free	packed::planar_contraction_tests::contraction_gemv_matches_reference_for_every_planar_format
 poot-kernelgen	poot-kernelgen	model-free	packed::planar_contraction_tests::contraction_tiled_matches_reference_at_the_planned_geometries
 poot-kernelgen	poot-kernelgen	model-free	packed::planar_contraction_tests::contraction_tiled_matches_reference_block_diagonal_ragged_for_every_planar_format
@@ -1912,6 +1928,7 @@ poot-kernelgen	poot-kernelgen	model-free	register_budget::the_fragment_attention
 poot-kernelgen	poot-kernelgen	model-free	register_budget::the_fragment_attention_stages_v_in_wide_stores
 poot-kernelgen	poot-kernelgen	model-free	register_budget::the_fragment_contraction_over_a_kn_weight_loads_every_operand_fragment_wide
 poot-kernelgen	poot-kernelgen	model-free	register_budget::the_fragment_dense_contraction_spills_no_register
+poot-kernelgen	poot-kernelgen	model-free	register_budget::the_fragment_selected_attention_at_flash_next_shape_spills_no_register
 poot-kernelgen	poot-kernelgen	model-free	register_budget::the_gemv_geometries_within_the_register_budget_spill_no_register
 poot-kernelgen	poot-kernelgen	model-free	register_budget::the_pipelined_fragment_contraction_loads_ahead_of_its_multiplies
 poot-kernelgen	poot-kernelgen	model-free	register_budget::the_planned_packed_expert_tilings_spill_no_register
@@ -2151,6 +2168,8 @@ poot-kernelgen	poot-kernelgen::selected_attention	model-free	a_padded_cache_and_
 poot-kernelgen	poot-kernelgen::selected_attention	model-free	a_step_of_clusters_may_cross_a_block
 poot-kernelgen	poot-kernelgen::selected_attention	model-free	a_wide_head_equals_the_reference
 poot-kernelgen	poot-kernelgen::selected_attention	model-free	an_id_naming_a_future_block_reads_no_key_after_the_query
+poot-kernelgen	poot-kernelgen::selected_attention	model-free	the_fragment_selected_attention_lowers_to_wmma_ptx_and_coopmat_spirv
+poot-kernelgen	poot-kernelgen::selected_attention	model-free	the_fragment_selected_attention_validates_preconditions_and_verifies_ir
 poot-kernelgen	poot-kernelgen::selected_attention	model-free	the_kernel_attends_over_exactly_the_selected_blocks
 poot-kernelgen	poot-kernelgen::selected_attention	model-free	the_kernel_lowers_to_spirv_and_ptx
 poot-kernelgen	poot-kernelgen::selected_attention	model-free	the_walk_serves_every_group_size_and_head_width
@@ -2160,9 +2179,12 @@ poot-kernelgen	poot-kernelgen::stable_rank	model-free	the_kernel_lowers_to_spirv
 poot-kernelgen	poot-kernelgen::stable_rank	model-free	the_kernel_ranks_what_the_definition_ranks
 poot-kernelgen	poot-kernelgen::stable_rank	model-free	the_masked_kernel_ranks_what_the_definition_ranks
 poot-kernelgen	poot-kernelgen::stable_rank	model-free	the_spec_names_its_lanes_and_workgroup_memory
+poot-l0-runtime	poot-l0-runtime	model-free	context::tests::alloc_host_rejects_zero_length_and_null_driver_pointers
 poot-l0-runtime	poot-l0-runtime	model-free	ffi::tests::a_library_without_the_entry_points_names_the_first_missing_symbol
 poot-l0-runtime	poot-l0-runtime	model-free	ffi::tests::a_missing_loader_is_a_typed_library_error
 poot-l0-runtime	poot-l0-runtime	model-free	ffi::tests::descriptor_layouts_match_ze_api_h
+poot-l0-runtime	poot-l0-runtime	model-free	graph::tests::argument_name_scan_is_bounded_without_nul_terminator
+poot-l0-runtime	poot-l0-runtime	model-free	graph::tests::graph_init_stage_matches_zero_explicitly_and_refuses_unknown_stages
 poot-l0-runtime	poot-l0-runtime	model-free	user_mode::tests::a_compile_is_named_only_while_the_compiler_beside_the_loader_is_the_loaded_one
 poot-l0-runtime	poot-l0-runtime	model-free	user_mode::tests::a_compiler_mapped_from_elsewhere_is_part_of_the_stack_too
 poot-l0-runtime	poot-l0-runtime	model-free	user_mode::tests::a_library_replaced_after_it_was_loaded_is_refused
@@ -3363,6 +3385,7 @@ poot-load	poot-load	model-free	gguf::format::tests::a_long_unread_array_is_skipp
 poot-load	poot-load	model-free	gguf::format::tests::a_tokenizer_table_beyond_the_cap_is_refused
 poot-load	poot-load	model-free	gguf::format::tests::alignment_must_be_a_nonzero_power_of_two
 poot-load	poot-load	model-free	gguf::format::tests::array_length_beyond_the_file_is_refused
+poot-load	poot-load	model-free	gguf::format::tests::overflowing_gguf_lengths_counts_and_dims_are_refused
 poot-load	poot-load	model-free	gguf::format::tests::repeated_tensor_names_and_metadata_keys_are_refused
 poot-load	poot-load	model-free	gguf::format::tests::short_arrays_share_one_element_budget
 poot-load	poot-load	model-free	gguf::format::tests::tokenizer_tables_are_stored_with_their_element_type
@@ -4496,6 +4519,8 @@ poot-orchestrator	poot-orchestrator	model-free	db::owner::tests::local_process_i
 poot-orchestrator	poot-orchestrator	model-free	db::owner::tests::pid_reuse_identity_mismatch_is_reclaimable
 poot-orchestrator	poot-orchestrator	model-free	db::owner::tests::process_start_tick_failures_are_conservative_except_missing_process
 poot-orchestrator	poot-orchestrator	model-free	db::pool::tests::pod_shape_event_and_debug_never_persist_plaintext_env_secrets
+poot-orchestrator	poot-orchestrator	model-free	db::pool::tests::sqlite_queries_return_typed_error_on_unknown_stored_enum_values
+poot-orchestrator	poot-orchestrator	model-free	db::pool::tests::stored_enum_decoders_reject_unknown_values_and_round_trip_valid_ones
 poot-orchestrator	poot-orchestrator	model-free	db::tests::core::concurrent_opens_of_a_brand_new_uninitialized_file_all_succeed
 poot-orchestrator	poot-orchestrator	model-free	db::tests::core::concurrent_opens_of_a_fresh_file_all_succeed
 poot-orchestrator	poot-orchestrator	model-free	db::tests::core::open_sets_busy_timeout_and_wal
@@ -5273,6 +5298,7 @@ poot-rocm-runtime	poot-rocm-runtime	model-free	publication::tests::admitted_359_
 poot-rocm-runtime	poot-rocm-runtime	model-free	publication::tests::each_chunk_writes_bodies_then_reverse_headers_then_rings
 poot-rocm-runtime	poot-rocm-runtime	model-free	publication::tests::empty_replay_has_no_reservation_or_publication
 poot-rocm-runtime	poot-rocm-runtime	model-free	queue::tests::a_failed_first_registration_is_reported_and_retried
+poot-rocm-runtime	poot-rocm-runtime	model-free	queue::tests::hsa_callbacks_ignore_null_pointers_safely
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::a_failing_async_copy_fails_ring_write_and_dma_download_without_freeing_memory
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::a_launch_with_the_device_memory_ring_variable_is_refused
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::a_lost_device_is_logged_with_its_report_even_when_the_error_is_dropped
@@ -5288,12 +5314,15 @@ poot-rocm-runtime	poot-rocm-runtime	model-free	tests::completion_wait_policy_sto
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::completion_wait_policy_times_out_on_a_signal_that_never_drops
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::discrete_rocm_agent_with_host_visible_fine_pool_reports_local_domain_and_host_write_strategy
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::dispatch_geometry_table_refuses_each_malformed_shape_with_its_own_violation
+poot-rocm-runtime	poot-rocm-runtime	model-free	tests::early_init_error_destroys_queue_before_releasing_callback_state
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::fnv1a_known_value
+poot-rocm-runtime	poot-rocm-runtime	model-free	tests::host_mapped_write_with_synchronizes_and_refuses_reentrant_aliasing
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::hsa_bdfid_decodes_domain_bus_device_and_function
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::hsa_queue_constants_match_the_public_abi
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::hsa_status_describe_known_codes
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::immutable_metadata_and_valid_copy_share_one_allocation_contract
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::kernel_symbol_matching_is_exact_except_for_amdhsa_descriptor_suffix
+poot-rocm-runtime	poot-rocm-runtime	model-free	tests::leaked_free_memory_keeps_alloc_guard_charged_as_live
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::narrow_buffer_rejected_by_f32_operation_before_copy
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::non_host_addressable_allocation_waits_for_late_zero_copy_before_first_use
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::one_queue_reference_is_destroyed_once
@@ -5602,9 +5631,13 @@ poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::completi
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::every_reply_has_its_own_id_and_creation_time_on_every_chunk
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::every_tool_call_of_a_reply_is_returned
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::guided_choice_over_the_count_limit_is_a_400_and_at_the_limit_succeeds
+poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::invalid_logit_bias_keys_are_refused_with_400
+poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::malformed_tools_and_tool_choice_are_refused_with_400
+poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::out_of_range_sampling_bounds_are_refused_with_400
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::refusals_clip_long_values_across_every_route
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::served_guided_choice_refuses_trailing_replacement_and_spells_eos_text
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::the_server_does_what_each_accepted_value_asks_for
+poot-serve	poot-serve::bin/poot-serve	model-free	tests::openai_surface::top_logprobs_without_logprobs_is_refused_with_400
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::other::a_constraint_that_does_not_compile_is_a_400_and_a_server_text_failure_a_500
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::other::a_driver_with_only_token_inputs_refuses_an_image_audio_video_or_unknown_part_with_a_typed_error
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::other::a_text_only_part_array_is_accepted
@@ -6150,6 +6183,7 @@ poot-vulkan-runtime	poot-vulkan-runtime	model-free	tests::a_grid_over_the_device
 poot-vulkan-runtime	poot-vulkan-runtime	model-free	tests::a_refused_submit_retires_the_pending_ones_first
 poot-vulkan-runtime	poot-vulkan-runtime	model-free	tests::a_replay_inside_the_window_waits_once_at_the_end
 poot-vulkan-runtime	poot-vulkan-runtime	model-free	tests::a_write_at_an_offset_leaves_its_neighbours_intact_and_bad_ranges_are_typed
+poot-vulkan-runtime	poot-vulkan-runtime	model-free	tests::a_zero_element_binding_at_or_past_buffer_end_is_refused
 poot-vulkan-runtime	poot-vulkan-runtime	model-free	tests::bf16_packed_word_rejected_by_dense_i32_bind
 poot-vulkan-runtime	poot-vulkan-runtime	model-free	tests::buffer_and_clone_outlive_context_and_readback_does_not_alias_writes
 poot-vulkan-runtime	poot-vulkan-runtime	model-free	tests::buffer_partial_failures_clean_up_exactly_acquired_resources
@@ -6164,6 +6198,7 @@ poot-vulkan-runtime	poot-vulkan-runtime	model-free	tests::recorded_graph_retains
 poot-vulkan-runtime	poot-vulkan-runtime	model-free	tests::submit_lost_to_device_loss_poisons
 poot-vulkan-runtime	poot-vulkan-runtime	model-free	tests::submit_refused_for_memory_is_retired_not_poisoned
 poot-vulkan-runtime	poot-vulkan-runtime	model-free	tests::zero_size_buffer_is_refused_before_the_driver_call
+poot-vulkan-runtime	poot-vulkan-runtime	model-free	validation::tests::validation_user_data_provenance_and_callback_safety
 poot-vulkan-runtime	poot-vulkan-runtime::device_caps	device	device_caps_is_plausible_on_the_real_device
 poot-vulkan-runtime	poot-vulkan-runtime::device_caps	device	raw_vulkan_reports_exactly_an_opaque_f16_fragment_on_this_box
 poot-vulkan-runtime	poot-vulkan-runtime::device_caps	device	the_reference_caps_of_the_raw_vulkan_column_are_what_the_radv_device_reports

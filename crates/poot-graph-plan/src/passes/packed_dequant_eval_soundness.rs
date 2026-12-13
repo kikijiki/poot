@@ -319,7 +319,61 @@ fn packed_dequant_fused_and_unfused_compositions_match() -> Result<(), BuilderEr
             .unwrap();
         let output = packed_linear(&b, activation, "layer", descriptor, None, None)?;
         let graph = b.finish(output).unwrap();
+        assert_eq!(
+            graph
+                .eqns()
+                .iter()
+                .filter(|eqn| matches!(eqn.op, OpKind::PackedDequant { .. }))
+                .count(),
+            1,
+            "unfused graph must contain one PackedDequant: {graph:?}"
+        );
+        assert_eq!(
+            graph
+                .eqns()
+                .iter()
+                .filter(|eqn| matches!(eqn.op, OpKind::MatMul { .. }))
+                .count(),
+            1,
+            "unfused graph must contain one MatMul: {graph:?}"
+        );
+        assert_eq!(
+            graph
+                .eqns()
+                .iter()
+                .filter(|eqn| matches!(eqn.op, OpKind::PackedContraction { .. }))
+                .count(),
+            0,
+            "unfused graph must contain no PackedContraction before preparation: {graph:?}"
+        );
         let fused = prepare_packed_dequant_production(&graph).unwrap();
+        assert_eq!(
+            fused
+                .eqns()
+                .iter()
+                .filter(|eqn| matches!(eqn.op, OpKind::PackedContraction { .. }))
+                .count(),
+            1,
+            "prepare_packed_dequant_production must fuse into one PackedContraction: {fused:?}"
+        );
+        assert_eq!(
+            fused
+                .eqns()
+                .iter()
+                .filter(|eqn| matches!(eqn.op, OpKind::PackedDequant { .. }))
+                .count(),
+            0,
+            "prepare_packed_dequant_production must leave zero PackedDequant ops: {fused:?}"
+        );
+        assert_eq!(
+            fused
+                .eqns()
+                .iter()
+                .filter(|eqn| matches!(eqn.op, OpKind::MatMul { .. }))
+                .count(),
+            0,
+            "prepare_packed_dequant_production must leave zero unfused MatMul ops: {fused:?}"
+        );
         let mut inputs = HashMap::new();
         inputs.insert(
             activation.id(),

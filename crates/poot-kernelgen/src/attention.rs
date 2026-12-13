@@ -344,7 +344,9 @@ pub enum MaskKind {
     /// only the keys of its selected blocks of `ratio` positions and its own unfinished block, `(K + 1) *
     /// ratio` candidates in all, instead of the `lk` positions; the scores need no mask. The `n_rep` query
     /// heads of a key/value head select the same blocks (the ids are per query, not per head), so the
-    /// workgroup loads each candidate once for all of them. Dense keys and the static bound only; the split
+    /// workgroup loads each candidate once for all of them - walking candidates in clusters or, on a matrix
+    /// unit (`br == 1`, POOT-1353), packing the `n_rep` heads into the M dimension of a fragment tile and
+    /// staging candidate K/V blocks into workgroup memory. Dense keys and the static bound only; the split
     /// schedule divides the candidates.
     Blocks {
         /// Positions per block.
@@ -470,19 +472,25 @@ pub enum AttentionMicro {
         out: LaneTile,
     },
     /// Each wave of 32 lanes accumulates matrix fragments of 16x16 outputs from `dtype` operands staged in
-    /// workgroup memory (POOT-1437). The waves of a tile form a `waves_m x waves_n` grid, and both grids hold
-    /// the workgroup's `lanes / 32` waves. The schedule's operand precision must narrow to `dtype`.
+    /// workgroup memory (POOT-1437, POOT-1353). The waves of a tile form a `waves_m x waves_n` grid, and both
+    /// grids hold the workgroup's `lanes / 32` waves; where `br * n_rep` is not a multiple of 16 (such as the
+    /// 12 heads of a KV group at `br == 1`), the tile's M dimension is padded to the next multiple of 16 and
+    /// the padded rows are discarded on store. The schedule's operand precision must narrow to `dtype`.
     Fragment {
         /// The operand dtype of Q, K, P and V; the accumulators are f32.
         dtype: poot_target::FragmentDtype,
         /// Whether the accumulators' elements are addressable in place.
         layout: poot_target::FragmentLayout,
-        /// The waves and fragments of the `(br * n_rep) x bc` score tile.
+        /// The waves and fragments of the score tile.
         score: WaveTile,
-        /// The waves and fragments of the `(br * n_rep) x dv` output accumulator.
+        /// The waves and fragments of the output accumulator.
         out: WaveTile,
         /// Where the score product's Q operand lives during the key loop.
         q: QOperand,
+        /// Key channels staged into workgroup memory per pass of `Q K^T` (a multiple of 16 dividing `dk`).
+        k_chunk: usize,
+        /// Keys of `V` staged into workgroup memory per pass of `P V` (a multiple of 16 dividing `bc`).
+        v_chunk: usize,
     },
 }
 

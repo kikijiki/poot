@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::ptr::NonNull;
 use std::rc::Rc;
 
 use crate::context::L0Context;
@@ -20,12 +21,12 @@ pub(crate) type HostLease = Rc<HostAllocation>;
 
 pub(crate) struct HostAllocation {
     context: L0Context,
-    ptr: *mut c_void,
+    ptr: NonNull<c_void>,
     len: usize,
 }
 
 impl L0HostBuffer {
-    pub(crate) fn new(context: L0Context, ptr: *mut c_void, len: usize) -> Self {
+    pub(crate) fn new(context: L0Context, ptr: NonNull<c_void>, len: usize) -> Self {
         L0HostBuffer(Rc::new(HostAllocation { context, ptr, len }))
     }
 
@@ -46,7 +47,7 @@ impl L0HostBuffer {
 
     /// The address the device is handed for this buffer.
     pub(crate) fn address(&self) -> *const c_void {
-        self.0.ptr
+        self.0.ptr.as_ptr()
     }
 
     /// A new descriptor of a dma-buf of the whole allocation, which another driver imports
@@ -62,7 +63,7 @@ impl L0HostBuffer {
         let result = unsafe {
             (allocation.context.funcs().mem_get_alloc_properties)(
                 allocation.context.handle(),
-                allocation.ptr,
+                allocation.ptr.as_ptr(),
                 &mut properties,
                 &mut device,
             )
@@ -104,7 +105,10 @@ impl L0HostBuffer {
         // `fill` runs (leases never dereference it, and the device is idle between executions, which wait for
         // the queue).
         let bytes = unsafe {
-            std::slice::from_raw_parts_mut(self.0.ptr.cast::<u8>().add(range.start), range.len())
+            std::slice::from_raw_parts_mut(
+                self.0.ptr.as_ptr().cast::<u8>().add(range.start),
+                range.len(),
+            )
         };
         fill(bytes);
         Ok(())
@@ -114,9 +118,12 @@ impl L0HostBuffer {
     pub fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), L0Error> {
         let range = offset..offset.saturating_add(out.len());
         self.check_range(&range)?;
-        // SAFETY: as in `write`: a live allocation, `range` inside it, no concurrent writer.
+        // SAFETY: as in `write`: a live, non-null allocation, `range` inside it, no concurrent writer.
         let bytes = unsafe {
-            std::slice::from_raw_parts(self.0.ptr.cast::<u8>().add(range.start), range.len())
+            std::slice::from_raw_parts(
+                self.0.ptr.as_ptr().cast::<u8>().add(range.start),
+                range.len(),
+            )
         };
         out.copy_from_slice(bytes);
         Ok(())
@@ -139,7 +146,8 @@ impl Drop for HostAllocation {
     fn drop(&mut self) {
         // SAFETY: `ptr` came from `zeMemAllocHost` on this context and is freed exactly once, here; the owned
         // context handle keeps the context alive until now.
-        let result = unsafe { (self.context.funcs().mem_free)(self.context.handle(), self.ptr) };
+        let result =
+            unsafe { (self.context.funcs().mem_free)(self.context.handle(), self.ptr.as_ptr()) };
         if let Err(error) = check("zeMemFree", result) {
             tracing::warn!(%error, "leaking a Level Zero host allocation");
         }

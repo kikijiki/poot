@@ -132,15 +132,21 @@ impl L0Context {
     /// Allocate `len` bytes of host memory the device can address (`zeMemAllocHost`), zero-initialized by the
     /// driver's page allocator. Every allocation can be exported ([`L0HostBuffer::export_dma_buf`]): the
     /// driver exports only one allocated so.
+    ///
+    /// # Errors
+    ///
+    /// - [`L0Error::ZeroSizeAllocation`] when `len == 0`.
+    /// - [`L0Error::NullAllocation`] if the driver reports success with a null pointer.
+    /// - [`L0Error::Driver`] when `zeMemAllocHost` returns a non-success status.
     pub fn alloc_host(&self, len: usize) -> Result<L0HostBuffer, L0Error> {
         let export = ExternalMemoryExportDesc::dma_buf();
         let desc = HostMemAllocDesc::exportable(&export);
-        let mut ptr: *mut c_void = null_mut();
-        // SAFETY: the context is live, and `desc` and the `export` it chains outlive the call.
-        let result = unsafe {
-            (self.funcs().mem_alloc_host)(self.0.context, &desc, len, ALLOC_ALIGNMENT, &mut ptr)
-        };
-        check("zeMemAllocHost", result)?;
+        let ptr = alloc_host_raw(len, |bytes, out| {
+            // SAFETY: the context is live, and `desc` and the `export` it chains outlive the call.
+            unsafe {
+                (self.funcs().mem_alloc_host)(self.0.context, &desc, bytes, ALLOC_ALIGNMENT, out)
+            }
+        })?;
         Ok(L0HostBuffer::new(self.clone(), ptr, len))
     }
 
@@ -253,4 +259,76 @@ fn graph_table(funcs: &Funcs, driver: Handle) -> Result<NonNull<GraphTable>, L0E
     NonNull::new(table.cast()).ok_or(L0Error::MissingExtension {
         extension: "ZE_extension_graph",
     })
+}
+
+/// Validate `len` and `zeMemAllocHost`'s returned pointer so [`L0HostBuffer`] always holds a
+/// non-null pointer and never passes null to `slice::from_raw_parts(_mut)`.
+fn alloc_host_raw(
+    len: usize,
+    alloc: impl FnOnce(usize, &mut *mut c_void) -> u32,
+) -> Result<NonNull<c_void>, L0Error> {
+    if len == 0 {
+        return Err(L0Error::ZeroSizeAllocation);
+    }
+    let mut ptr: *mut c_void = null_mut();
+    let result = alloc(len, &mut ptr);
+    check("zeMemAllocHost", result)?;
+    NonNull::new(ptr).ok_or(L0Error::NullAllocation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffi::ZE_RESULT_SUCCESS;
+
+    /// POOT-1748 (P2-09, SC-002): `alloc_host(0)` is rejected before touching `zeMemAllocHost`,
+    /// and a driver returning `ZE_RESULT_SUCCESS` with a null pointer is rejected with
+    /// `L0Error::NullAllocation` instead of constructing a null `L0HostBuffer`.
+    ///
+    /// Mutation 1: remove `if len == 0` in `alloc_host_raw`; `alloc_host_raw(0, ..)` invokes the
+    /// FFI closure and fails the `called == 0` / `ZeroSizeAllocation` assertions.
+    /// Mutation 2: accept null pointers without `NonNull::new`; the null-pointer row fails.
+    #[test]
+    fn alloc_host_rejects_zero_length_and_null_driver_pointers() {
+        let mut called = 0usize;
+        let zero = alloc_host_raw(0, |_len, out| {
+            called += 1;
+            *out = NonNull::<u8>::dangling().as_ptr().cast();
+            ZE_RESULT_SUCCESS
+        });
+        assert!(
+            matches!(zero, Err(L0Error::ZeroSizeAllocation)),
+            "expected ZeroSizeAllocation, got {zero:?}"
+        );
+        assert_eq!(called, 0, "len == 0 must be refused before zeMemAllocHost");
+
+        let null_ptr = alloc_host_raw(64, |_len, out| {
+            *out = null_mut();
+            ZE_RESULT_SUCCESS
+        });
+        assert!(
+            matches!(null_ptr, Err(L0Error::NullAllocation)),
+            "expected NullAllocation, got {null_ptr:?}"
+        );
+
+        let driver_err = alloc_host_raw(64, |_len, _out| 0x7800_0001);
+        assert!(
+            matches!(
+                driver_err,
+                Err(L0Error::Driver {
+                    call: "zeMemAllocHost",
+                    result: 0x7800_0001
+                })
+            ),
+            "expected Driver error, got {driver_err:?}"
+        );
+
+        let mut backing = [0u8; 64];
+        let valid = alloc_host_raw(backing.len(), |_len, out| {
+            *out = backing.as_mut_ptr().cast();
+            ZE_RESULT_SUCCESS
+        })
+        .expect("non-zero allocation returning non-null pointer succeeds");
+        assert_eq!(valid.as_ptr(), backing.as_mut_ptr().cast());
+    }
 }

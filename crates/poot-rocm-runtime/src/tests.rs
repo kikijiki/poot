@@ -140,11 +140,12 @@ struct RecordingOwner {
 }
 
 impl ResourceOwner for RecordingOwner {
-    fn free_memory(&self, ptr: *mut c_void) {
+    fn free_memory(&self, ptr: *mut c_void) -> bool {
         self.events.lock().unwrap().push(CleanupEvent::Free {
             runtime: self.runtime,
             ptr: ptr as usize,
         });
+        true
     }
 
     fn destroy_reader(&self, reader: bindings::hsa_code_object_reader_t) {
@@ -214,6 +215,7 @@ fn mock_buffer_sharing_with(
             guard: std::mem::ManuallyDrop::new(memory.record_alloc(BufferRole::Activation, 4)),
             poison,
             exported: std::sync::atomic::AtomicBool::new(false),
+            host_write_active: std::sync::atomic::AtomicBool::new(false),
         }),
         elem_count: 1,
         byte_capacity: 4,
@@ -498,6 +500,7 @@ fn test_buffer(elements: usize, storage: BufferStorage) -> RocmBuffer {
             ),
             poison: DevicePoison::default(),
             exported: std::sync::atomic::AtomicBool::new(false),
+            host_write_active: std::sync::atomic::AtomicBool::new(false),
         }),
         elem_count: elements,
         byte_capacity,
@@ -3775,6 +3778,7 @@ mod fake_hsa {
         copy_plans: VecDeque<CopyPlan>,
         default_plan: CopyPlan,
         pub(super) copy_calls: usize,
+        pub(super) queue_read_polls: usize,
     }
 
     impl FakeState {
@@ -3792,6 +3796,7 @@ mod fake_hsa {
                 copy_plans: VecDeque::new(),
                 default_plan,
                 copy_calls: 0,
+                queue_read_polls: 0,
             }
         }
 
@@ -3880,6 +3885,7 @@ mod fake_hsa {
                 wait_timeout: std::time::Duration::from_secs(2),
                 device_timing: None,
                 links: None,
+                active_host_writes: std::cell::Cell::new(0),
             }
         }
     }
@@ -4103,6 +4109,12 @@ mod fake_hsa {
     }
 
     unsafe extern "C" fn fake_queue_load_read_index(_queue: *const bindings::hsa_queue_t) -> u64 {
+        let mut guard = STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.as_mut() {
+            state.queue_read_polls += 1;
+        }
         0
     }
 
@@ -4721,4 +4733,179 @@ fn a_coarse_allocation_failing_zero_copy_preserves_cause_and_never_recycles_memo
         256,
         "failed coarse allocation must remain quarantined (live) and not be freed back to the pool"
     );
+}
+
+/// POOT-1748 (P2-01, SC-001): `RocmContext::write_with` on a host-mapped fine-pool allocation
+/// synchronizes the queue before invoking `fill` and refuses re-entrant writes/reads on the same
+/// allocation (including via cloned handles) with `RocmError::ReentrantBufferAccess`. A panic
+/// inside `fill` releases the borrow guard cleanly so later writes succeed.
+///
+/// Mutation 1: remove `self.synchronize()?` from `write_with`'s host-mapped branch -> `queue_read_polls`
+/// is 0 when `fill` runs and the sync assertion goes red.
+/// Mutation 2: remove `try_lock_host_write` -> re-entrant `write_with` succeeds (creating aliasing
+/// `&mut [u8]`) instead of returning `Err(ReentrantBufferAccess)` and the guard assertion goes red.
+#[test]
+fn host_mapped_write_with_synchronizes_and_refuses_reentrant_aliasing() {
+    let session = fake_hsa::FakeSession::start(fake_hsa::CopyPlan::Deferred { polls: 0 }, []);
+    let ctx = session.context(MemoryDomain::Host);
+    assert_eq!(ctx.upload_strategy(), UploadStrategy::HostWrite);
+    let buf = ctx
+        .allocate(BufferRole::Input, BufferStorage::f32(), 4)
+        .expect("allocate fine-pool buffer");
+    let cloned = buf.clone();
+
+    let mut observed_polls_before_fill = 0usize;
+    let mut reentrant_same = None;
+    let mut reentrant_clone = None;
+    let mut reentrant_read = None;
+
+    ctx.write_with(&buf, 0, 16, &mut |_range, out| {
+        observed_polls_before_fill = session.with_state(|state| state.queue_read_polls);
+        reentrant_same = Some(ctx.write_with(&buf, 0, 16, &mut |_, inner| inner.fill(0xAA)));
+        reentrant_clone = Some(ctx.write_with(&cloned, 0, 16, &mut |_, inner| inner.fill(0xBB)));
+        let mut scratch = [0u8; 16];
+        reentrant_read = Some(ctx.read_bytes(&buf, &mut scratch));
+        out.fill(0x42);
+    })
+    .expect("outer host-mapped write_with succeeds");
+
+    assert!(
+        observed_polls_before_fill >= 1,
+        "host-mapped write_with must synchronize the queue before calling fill"
+    );
+    assert!(
+        matches!(
+            reentrant_same,
+            Some(Err(RocmError::ReentrantBufferAccess { op: "write_with" }))
+        ),
+        "re-entrant write_with on the same handle must be refused: {reentrant_same:?}"
+    );
+    assert!(
+        matches!(
+            reentrant_clone,
+            Some(Err(RocmError::ReentrantBufferAccess { op: "write_with" }))
+        ),
+        "re-entrant write_with on a cloned handle must be refused: {reentrant_clone:?}"
+    );
+    assert!(
+        matches!(
+            reentrant_read,
+            Some(Err(RocmError::ReentrantBufferAccess { op: "read_bytes" }))
+        ),
+        "re-entrant read_bytes during active write_with must be refused: {reentrant_read:?}"
+    );
+
+    let mut read_back = [0u8; 16];
+    ctx.read_bytes(&buf, &mut read_back)
+        .expect("read_bytes after write_with");
+    assert_eq!(read_back, [0x42; 16]);
+
+    // A panic inside `fill` must release the RAII write guard so a subsequent write succeeds.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = ctx.write_with(&buf, 0, 16, &mut |_, _| {
+            panic!("simulated fill failure");
+        });
+    }));
+    assert!(panicked.is_err());
+
+    ctx.write_with(&buf, 0, 16, &mut |_, out| out.fill(0x99))
+        .expect("guard must be released after panic unwind");
+    ctx.read_bytes(&buf, &mut read_back)
+        .expect("read_bytes after recovery");
+    assert_eq!(read_back, [0x99; 16]);
+}
+
+/// POOT-1748 (P2-06, SC-003): an early `?` return after `hsa_queue_create` (such as a failing
+/// `agent_limits` query) must destroy the live queue BEFORE `TimeoutLeaks::drop` releases
+/// `callback_data`'s `Arc<PoisonState>`, so the queue can never hold a dangling callback pointer.
+///
+/// Mutation: omit `QueueInitGuard` in `run_with_guarded_queue` (or disarm it before `after_create`);
+/// the early error skips `destroy_queue` while `PoisonState` drops to strong count 0 and this row
+/// goes red.
+#[test]
+fn early_init_error_destroys_queue_before_releasing_callback_state() {
+    let timeouts = TimeoutLeaks::default();
+    let weak_poison = timeouts.device_poison().downgrade();
+    let sentinel = std::ptr::NonNull::<hsa_queue_t>::dangling().as_ptr();
+    let destroyed = std::cell::Cell::new(0usize);
+    let strong_during_destroy = std::cell::Cell::new(0usize);
+
+    let err = crate::transfer::run_with_guarded_queue(
+        timeouts,
+        |_callback_data| Ok(sentinel),
+        |queue| {
+            assert_eq!(queue, sentinel);
+            strong_during_destroy.set(weak_poison.strong_count());
+            destroyed.set(destroyed.get() + 1);
+        },
+        |_queue| -> Result<(), RocmError> {
+            Err(RocmError::AgentEnum(
+                MissingAgentResource::GroupSegmentRegion,
+            ))
+        },
+    )
+    .err()
+    .expect("failing post-create step must return an error");
+
+    assert!(matches!(
+        err,
+        RocmError::AgentEnum(MissingAgentResource::GroupSegmentRegion)
+    ));
+    assert_eq!(
+        destroyed.get(),
+        1,
+        "early error after queue creation must destroy the queue exactly once"
+    );
+    assert!(
+        strong_during_destroy.get() >= 1,
+        "PoisonState must stay alive while the queue is destroyed (observed strong_count={})",
+        strong_during_destroy.get()
+    );
+    assert_eq!(
+        weak_poison.strong_count(),
+        0,
+        "TimeoutLeaks must release callback_data once the queue is destroyed"
+    );
+}
+
+/// POOT-1748 (P2-26, SC-003): when `ResourceOwner::free_memory` intentionally leaks an allocation
+/// (returning `false` because `await_uploads()` failed), `RocmAlloc::drop` must NOT drop its
+/// `AllocGuard`, keeping leaked VRAM charged in `MemoryCounters`.
+///
+/// Mutation: ignore the `bool` returned by `free_memory` in `RocmAlloc::drop` and unconditionally
+/// drop `self.guard`; `live_bytes` drops to 0 on the leaked allocation and this row goes red.
+#[test]
+fn leaked_free_memory_keeps_alloc_guard_charged_as_live() {
+    struct ConfigurableOwner {
+        free_succeeds: bool,
+        free_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ResourceOwner for ConfigurableOwner {
+        fn free_memory(&self, _ptr: *mut c_void) -> bool {
+            self.free_calls.fetch_add(1, Ordering::Relaxed);
+            self.free_succeeds
+        }
+        fn destroy_reader(&self, _reader: bindings::hsa_code_object_reader_t) {}
+        fn destroy_executable(&self, _executable: bindings::hsa_executable_t) {}
+    }
+
+    for free_succeeds in [false, true] {
+        let free_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let owner: Arc<dyn ResourceOwner> = Arc::new(ConfigurableOwner {
+            free_succeeds,
+            free_calls: Arc::clone(&free_calls),
+        });
+        let memory = MemoryCounters::new();
+        let buffer = mock_buffer_sharing_with(0x1234, owner, DevicePoison::default(), &memory);
+        assert_eq!(memory.snapshot(BufferRole::Activation).live_bytes, 4);
+        drop(buffer);
+        assert_eq!(free_calls.load(Ordering::Relaxed), 1);
+        let expected_live = if free_succeeds { 0 } else { 4 };
+        assert_eq!(
+            memory.snapshot(BufferRole::Activation).live_bytes,
+            expected_live,
+            "free_succeeds={free_succeeds}"
+        );
+    }
 }

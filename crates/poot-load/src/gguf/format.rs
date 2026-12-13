@@ -162,7 +162,7 @@ impl<'a> Cursor<'a> {
     }
     /// A GGUF string: u64 length + UTF-8 bytes.
     pub(crate) fn gstr(&mut self) -> Result<String, CheckpointLoadError> {
-        let n = self.u64()? as usize;
+        let n = usize::try_from(self.u64()?).map_err(|_| GgufFault::StringLengthOverflow)?;
         let raw = self.take(n)?;
         Ok(String::from_utf8(raw.to_vec()).map_err(|_| GgufFault::NonUtf8String)?)
     }
@@ -375,8 +375,8 @@ fn parse_header(bytes: &[u8], in_set: bool) -> Result<ParsedHeader, CheckpointLo
     if version != 2 && version != 3 {
         return Err(GgufFault::UnsupportedVersion(version).into());
     }
-    let tensor_count = c.u64()? as usize;
-    let kv_count = c.u64()? as usize;
+    let tensor_count = usize::try_from(c.u64()?).map_err(|_| GgufFault::TensorCountOverflow)?;
+    let kv_count = usize::try_from(c.u64()?).map_err(|_| GgufFault::MetadataCountOverflow)?;
 
     let mut metadata = HashMap::new();
     let mut seen_keys = HashSet::new();
@@ -399,7 +399,7 @@ fn parse_header(bytes: &[u8], in_set: bool) -> Result<ParsedHeader, CheckpointLo
     let mut tensors = HashMap::new();
     for _ in 0..tensor_count {
         let name = c.gstr()?;
-        let n_dims = c.u32()? as usize;
+        let n_dims = usize::try_from(c.u32()?).map_err(|_| GgufFault::TensorRank)?;
         // A malformed GGUF can declare a rank up to u32::MAX, and `Vec::with_capacity(n_dims)`
         // would allocate multiple GB before the cursor bounds check catches the truncation.
         if n_dims > MAX_TENSOR_DIMS {
@@ -414,7 +414,9 @@ fn parse_header(bytes: &[u8], in_set: bool) -> Result<ParsedHeader, CheckpointLo
         // numel]` or wraps a byte-length computation past a length guard.
         let numel = dims
             .iter()
-            .try_fold(1usize, |acc, &d| acc.checked_mul(d as usize))
+            .try_fold(1usize, |acc, &d| {
+                usize::try_from(d).ok().and_then(|d| acc.checked_mul(d))
+            })
             .ok_or(GgufFault::ElementCountOverflow)?;
         if numel > MAX_TENSOR_ELEMS {
             return Err(GgufFault::ElementCountTooLarge.into());
@@ -859,5 +861,77 @@ mod tests {
             poot_runtime_common::error_chain(&error).contains("tokenizer.ggml.tokens"),
             "{error}"
         );
+    }
+
+    /// Overflowing GGUF `u64` lengths, counts, and dimension products are rejected with typed
+    /// `GgufFault` errors rather than silently truncating via `as usize`.
+    #[test]
+    fn overflowing_gguf_lengths_counts_and_dims_are_refused() {
+        // 1. Tensor dims whose product overflows `usize` (and would wrap on 32-bit `as usize`).
+        let mut bad_dims = Vec::new();
+        bad_dims.extend_from_slice(b"GGUF");
+        bad_dims.extend(3u32.to_le_bytes());
+        bad_dims.extend(1u64.to_le_bytes()); // tensor_count = 1
+        bad_dims.extend(0u64.to_le_bytes()); // kv_count = 0
+        bad_dims.extend(gguf_gstr_bytes("w"));
+        bad_dims.extend(2u32.to_le_bytes()); // n_dims = 2
+        bad_dims.extend(u64::MAX.to_le_bytes());
+        bad_dims.extend(2u64.to_le_bytes());
+        bad_dims.extend(0u32.to_le_bytes()); // F32
+        bad_dims.extend(0u64.to_le_bytes()); // offset
+        let err = GgufIndex::parse(&StoredBytes::from(bad_dims))
+            .err()
+            .expect("overflowing dims must fail");
+        assert!(
+            matches!(
+                err,
+                CheckpointLoadError::Gguf(GgufFault::ElementCountOverflow)
+            ),
+            "expected ElementCountOverflow, got {err:?}"
+        );
+
+        // 2. String length `u64::MAX` in `gstr` returns a typed GGUF error without panic/alloc.
+        let mut bad_str = Vec::new();
+        bad_str.extend_from_slice(b"GGUF");
+        bad_str.extend(3u32.to_le_bytes());
+        bad_str.extend(0u64.to_le_bytes()); // tensor_count = 0
+        bad_str.extend(1u64.to_le_bytes()); // kv_count = 1
+        bad_str.extend(u64::MAX.to_le_bytes()); // key length = u64::MAX
+        let err = GgufIndex::parse(&StoredBytes::from(bad_str))
+            .err()
+            .expect("huge gstr length must fail");
+        assert!(
+            matches!(
+                err,
+                CheckpointLoadError::Gguf(
+                    GgufFault::StringLengthOverflow | GgufFault::OffsetOverflow
+                )
+            ),
+            "expected StringLengthOverflow or OffsetOverflow, got {err:?}"
+        );
+
+        // 3. Header `tensor_count = u64::MAX` and `kv_count = u64::MAX` fail cleanly with typed
+        // `GgufFault` without panicking or allocating.
+        for (tensor_count, kv_count) in [(u64::MAX, 0u64), (0u64, u64::MAX)] {
+            let mut bad_counts = Vec::new();
+            bad_counts.extend_from_slice(b"GGUF");
+            bad_counts.extend(3u32.to_le_bytes());
+            bad_counts.extend(tensor_count.to_le_bytes());
+            bad_counts.extend(kv_count.to_le_bytes());
+            let err = GgufIndex::parse(&StoredBytes::from(bad_counts))
+                .err()
+                .expect("huge header count must fail");
+            assert!(
+                matches!(
+                    err,
+                    CheckpointLoadError::Gguf(
+                        GgufFault::TensorCountOverflow
+                            | GgufFault::MetadataCountOverflow
+                            | GgufFault::UnexpectedEnd
+                    )
+                ),
+                "expected typed count/EOF GgufFault, got {err:?}"
+            );
+        }
     }
 }

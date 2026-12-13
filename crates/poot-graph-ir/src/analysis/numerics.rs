@@ -26,6 +26,7 @@ use std::collections::HashMap;
 
 use super::{Graph, OpKind, ValueId};
 use crate::graph::Eqn;
+use crate::op::RedOp;
 use crate::precision::OperandPrecision;
 use crate::types::{DType, DTypeClass, DTypeClassExt};
 
@@ -116,6 +117,11 @@ fn op_baseline_numerics(op: &OpKind, out_dtype: DType) -> NumericsProperty {
         | OpKind::Rope { .. }
         | OpKind::Scan(_)
         | OpKind::SelectedAttention(_) => NumericsProperty::Reassociating,
+        // Cross-replica `AllReduce(Sum)` combines partial sums across ranks in rank order, reassociating
+        // float summation relative to a single-device contraction (matches `ShardedGraph::numerics`).
+        // `AllReduce(Max)` is a cross-replica reduction on the unfused hardware baseline.
+        OpKind::AllReduce { op: RedOp::Sum, .. } => NumericsProperty::Reassociating,
+        OpKind::AllReduce { op: RedOp::Max, .. } => NumericsProperty::Unfused,
         OpKind::PackedDequant { .. }
         | OpKind::PackedContraction { .. }
         | OpKind::PackedRowGather { .. }
@@ -124,28 +130,48 @@ fn op_baseline_numerics(op: &OpKind, out_dtype: DType) -> NumericsProperty {
         | OpKind::DenseRowGather { .. }
         | OpKind::IndexedMatMul { .. } => NumericsProperty::Narrowing,
         OpKind::Cast { to }
-            if matches!(to.class(), DTypeClass::StorageOnly | DTypeClass::Packed) =>
+            if matches!(to.class(), DTypeClass::StorageOnly | DTypeClass::Packed)
+                || *to == DType::F16
+                || *to == DType::BF16 =>
         {
             NumericsProperty::Narrowing
         }
-        OpKind::Cast { to } if *to == DType::F16 || *to == DType::BF16 => {
-            NumericsProperty::Narrowing
-        }
-        // The unfused hardware baseline. A contraction or reduction sums in a device-defined order, and
-        // a float elementwise chain is another device-executed arithmetic path, so none of them is
-        // bit-exact against the CPU oracle.
-        OpKind::MatMul { .. } | OpKind::ContractionEpilogue { .. } | OpKind::Reduce { .. } => {
-            NumericsProperty::Unfused
-        }
+        OpKind::Cast { .. } => NumericsProperty::Exact,
+        // The unfused hardware baseline. A contraction, reduction, or token sampler operates over device
+        // floats in a device-defined order, and a float elementwise chain is another device-executed
+        // arithmetic path, so none of them is bit-exact against the CPU oracle.
+        OpKind::MatMul { .. }
+        | OpKind::ContractionEpilogue { .. }
+        | OpKind::Reduce { .. }
+        | OpKind::SampleToken { .. } => NumericsProperty::Unfused,
         OpKind::Binary(_) | OpKind::Unary(_)
             if matches!(out_dtype.class(), DTypeClass::Arithmetic) =>
         {
             NumericsProperty::Unfused
         }
         // `Select` is a select, not arithmetic: it moves a branch's bits, so it stays exact at any dtype.
-        // Movement, I32/quantized elementwise and every other op preserve their operand bits: the
-        // exact-integer and exact-I32 paths are the only ones that stay bit-exact on a device.
-        _ => NumericsProperty::Exact,
+        // Movement, I32/quantized elementwise, exact integer index ops, and exact counter-based uniform
+        // noise preserve their operand bits: the exact-integer and exact-I32 paths are the only ones
+        // that stay bit-exact on a device.
+        OpKind::Binary(_)
+        | OpKind::Unary(_)
+        | OpKind::Select
+        | OpKind::Broadcast { .. }
+        | OpKind::Reshape { .. }
+        | OpKind::Transpose { .. }
+        | OpKind::Slice { .. }
+        | OpKind::Concat { .. }
+        | OpKind::Iota { .. }
+        | OpKind::Gather { .. }
+        | OpKind::ScatterUpdate
+        | OpKind::ArgTopK { .. }
+        | OpKind::ExpertGroup { .. }
+        | OpKind::DynamicUpdateSlice { .. }
+        | OpKind::SideOutput { .. }
+        | OpKind::BlockTopK(_)
+        | OpKind::StableRank(_)
+        | OpKind::AllGather { .. }
+        | OpKind::RandomUniform { .. } => NumericsProperty::Exact,
     }
 }
 
@@ -297,5 +323,84 @@ mod operand_precision_tests {
         }
         assert_eq!(OpKind::Select.operand_precision(), None);
         assert_eq!(OpKind::Select.with_operand_precision(BF16), OpKind::Select);
+    }
+
+    /// POOT-1749 (P2-13): `op_baseline_numerics` exhaustively matches `OpKind` and reports
+    /// `AllReduce` and `SampleToken` as non-exact (`AllReduce(Sum)` as `Reassociating`,
+    /// `AllReduce(Max)` and every `SampleToken` rule as `Unfused`), while preserving `Exact` for
+    /// pure movement/collective-gather/exact-noise ops.
+    ///
+    /// Mutation: classify `AllReduce` or `SampleToken` as `NumericsProperty::Exact`; the
+    /// assertions below go red.
+    #[test]
+    fn all_reduce_and_sample_token_are_classified_non_exact() {
+        use crate::op::{RedOp, SampleRule};
+
+        assert_eq!(
+            op_baseline_numerics(
+                &OpKind::AllReduce {
+                    op: RedOp::Sum,
+                    axis: 0,
+                },
+                DType::F32,
+            ),
+            NumericsProperty::Reassociating
+        );
+        assert_eq!(
+            op_baseline_numerics(
+                &OpKind::AllReduce {
+                    op: RedOp::Max,
+                    axis: 0,
+                },
+                DType::F32,
+            ),
+            NumericsProperty::Unfused
+        );
+        for rule in [
+            SampleRule::Greedy,
+            SampleRule::Gumbel,
+            SampleRule::GumbelTopK,
+            SampleRule::GumbelTopKTopP,
+        ] {
+            let prop = op_baseline_numerics(&OpKind::SampleToken { rule }, DType::I32);
+            assert_ne!(
+                prop,
+                NumericsProperty::Exact,
+                "SampleToken({rule:?}) must not be Exact"
+            );
+            assert_eq!(prop, NumericsProperty::Unfused);
+        }
+        assert_eq!(
+            op_baseline_numerics(
+                &OpKind::AllGather {
+                    axis: 1,
+                    world: std::num::NonZeroU32::new(2).unwrap(),
+                },
+                DType::F32,
+            ),
+            NumericsProperty::Exact
+        );
+        assert_eq!(
+            op_baseline_numerics(&OpKind::RandomUniform { cols: 8 }, DType::F32),
+            NumericsProperty::Exact
+        );
+
+        // Also check through `implied_numerics` on real graphs.
+        let b = Builder::for_tests();
+        let x = b.constant("x", TensorType::f32(vec![2, 4])).unwrap();
+        let reduced = b.all_reduce(x, RedOp::Sum, 1).unwrap();
+        let reduced_graph = b.finish(reduced).unwrap();
+        assert_eq!(
+            implied_numerics(&reduced_graph),
+            NumericsProperty::Reassociating
+        );
+
+        let b = Builder::for_tests();
+        let logits = b.constant("logits", TensorType::f32(vec![1, 8])).unwrap();
+        let sampled = b
+            .sample_token(SampleRule::Greedy, logits, None, None, None)
+            .unwrap();
+        let sampled_graph = b.finish(sampled).unwrap();
+        assert_eq!(implied_numerics(&sampled_graph), NumericsProperty::Unfused);
     }
 }

@@ -1296,6 +1296,57 @@ fn a_write_at_an_offset_leaves_its_neighbours_intact_and_bad_ranges_are_typed() 
     assert_eq!(read_f32_bytes(&buffer).unwrap(), [1.0, 9.0, 9.0, 4.0]);
 }
 
+/// POOT-1748 (P2-07, SC-003): `check_bindings` refuses `offset >= buffer.byte_len()` even when
+/// `elems == 0` (which binds `vk::WHOLE_SIZE` and would otherwise violate
+/// `VUID-VkDescriptorBufferInfo-offset-00340`), while accepting `elems == 0` at aligned offsets
+/// strictly below `byte_len`.
+///
+/// Mutation: remove the `bound.offset >= byte_len` check in `VulkanContext::check_bindings`;
+/// binding `offset == byte_len` with `elems == 0` returns `Ok` and this row goes red.
+#[test]
+fn a_zero_element_binding_at_or_past_buffer_end_is_refused() {
+    use poot_codegen::ArgSchema;
+    use poot_target::{ArgAccess, ElementKind};
+
+    let (context, _mock) = mock_context(None);
+    let align = context.device_caps.storage_offset_align.get();
+    let byte_len = (align * 2) as usize;
+    let buffer = mock_buffer(&context, byte_len).expect("mock allocation");
+    let schema = [ArgSchema::new(ElementKind::F32, ArgAccess::Read)];
+    let check = |offset: u64, elems: usize| {
+        context.check_bindings(
+            &schema,
+            [64, 1, 1],
+            [4, 1, 1],
+            &[VulkanKernelArg {
+                buffer: &buffer,
+                offset,
+                elems,
+            }],
+        )
+    };
+
+    // Valid zero-element bindings strictly inside the buffer.
+    assert!(check(0, 0).is_ok());
+    assert!(check(align, 0).is_ok());
+
+    // Invalid zero-element bindings at or past the buffer end (VUID-VkDescriptorBufferInfo-offset-00340).
+    for bad_offset in [byte_len as u64, byte_len as u64 + align] {
+        let result = check(bad_offset, 0);
+        assert!(
+            matches!(
+                result,
+                Err(VulkanError::BindingOffsetOutOfBounds {
+                    arg: 0,
+                    offset,
+                    byte_len: len,
+                }) if offset == bad_offset && len == byte_len
+            ),
+            "offset={bad_offset}: expected BindingOffsetOutOfBounds, got {result:?}"
+        );
+    }
+}
+
 /// Write `bytes` at `offset` of `buffer` through `VulkanBuffer::write_with` (a test helper).
 fn write_host_bytes(buffer: &VulkanBuffer, offset: usize, bytes: &[u8]) -> Result<(), VulkanError> {
     buffer.write_with(offset, bytes.len(), &mut |range, out| {

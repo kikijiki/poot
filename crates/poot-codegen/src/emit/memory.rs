@@ -246,11 +246,11 @@ impl<'a> Emitter<'a> {
 
     /// Address a `Ty::Vec` store `(*place.local)[i]` at vector-group index `i` (spec 134 P1,
     /// `Statement::VectorStore`): elements `[i*lanes, i*lanes+lanes)` of the underlying scalar buffer, reinterpreted
-    /// as one `vec_ty` value. On NVPTX it is a GEP over `<lanes x elem>` into the param's own pointer. On SpirvVulkan
-    /// the resource for this access is declared with the `<lanes x elem>` element type (FR-004, the A1 probe fixture),
-    /// which differs from the scalar-typed resource `element_ptr`/`param_bind_ty` would pick, so a body must not mix
-    /// scalar and vector access to one param there (FR-004b's two-binding fallback is not wired). Other targets
-    /// refuse `Ty::Vec` in `scalar_llty`.
+    /// as one `vec_ty` value. On NVPTX and AMDGCN it is a GEP over `<lanes x elem>` into the param's own
+    /// `addrspace(1)` pointer. On SpirvVulkan the resource for this access is declared with the `<lanes x elem>`
+    /// element type (FR-004, the A1 probe fixture), which differs from the scalar-typed resource
+    /// `element_ptr`/`param_bind_ty` would pick, so a body must not mix scalar and vector access to one param
+    /// there (FR-004b's two-binding fallback is not wired). Other targets refuse `Ty::Vec` in `scalar_llty`.
     pub(super) fn vector_element_ptr(
         &mut self,
         place: &Place,
@@ -261,18 +261,24 @@ impl<'a> Emitter<'a> {
         // `scalar_llty` refuses `Ty::Vec` on a target without vector codegen.
         let elem_llty = self.scalar_llty(vec_ty)?;
         let (idx_val, idx_llty) = self.load_place(&Place::local(idx_local), w)?;
-        if self.target == CodegenTarget::Nvptx {
-            // The group index steps over `<lanes x elem>`: group `i` starts at element `i * lanes` of the param's
-            // `ptr addrspace(1)`, which the same param's scalar reads also index (NVPTX has no typed resource).
-            let p = self.fresh();
-            let _ = writeln!(
-                w,
-                "  {p} = getelementptr inbounds {elem_llty}, ptr addrspace(1) %p{}, {idx_llty} {idx_val}",
-                place.local.index
-            );
-            return Ok((p, elem_llty, 1));
+        match self.target {
+            CodegenTarget::Nvptx | CodegenTarget::AmdGcn(_) => {
+                // The group index steps over `<lanes x elem>`: group `i` starts at element `i * lanes` of the
+                // param's `ptr addrspace(1)`, which the same param's scalar reads also index (neither NVPTX nor
+                // AMDGCN has a typed resource).
+                let p = self.fresh();
+                let _ = writeln!(
+                    w,
+                    "  {p} = getelementptr inbounds {elem_llty}, ptr addrspace(1) %p{}, {idx_llty} {idx_val}",
+                    place.local.index
+                );
+                Ok((p, elem_llty, 1))
+            }
+            CodegenTarget::SpirvVulkan => {
+                self.spirv_vector_group_ptr(place.local, vec_ty, &idx_val, w)
+            }
+            CodegenTarget::AieCore => Err(EmitRefusal::ScalarType { ty: vec_ty.clone() }.into()),
         }
-        self.spirv_vector_group_ptr(place.local, vec_ty, &idx_val, w)
     }
 
     /// The pointer to group `group` of the vector resource of param `param` (declared by `param_bind_ty`).

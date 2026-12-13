@@ -513,3 +513,278 @@ fn a_prefill_that_fills_the_device_narrows_its_attention_on_every_nvidia_part() 
         );
     }
 }
+
+/// Build a `SelectedAttention` graph (`hq` query heads over `hkv` key/value heads of width `d`, `lq` queries over
+/// `lk` stored f16 keys, `k` blocks of `ratio` selected) declaring `precision`.
+fn selected_attention_graph(
+    precision: OperandPrecision,
+    (hq, hkv, d): (usize, usize, usize),
+    (lq, lk): (usize, usize),
+    (ratio, k): (usize, usize),
+) -> Graph {
+    let b = Builder::for_tests();
+    let q = b
+        .constant("q", TensorType::f32(vec![1, hq, lq, d]))
+        .unwrap();
+    let kv = TensorType::new(vec![1, hkv, lk, d], DType::F16);
+    let key = b.constant("k", kv.clone()).unwrap();
+    let val = b.constant("v", kv).unwrap();
+    let ids = b
+        .constant("ids", TensorType::new(vec![1, 1, lq, k], DType::I32))
+        .unwrap();
+    let pos = b
+        .constant("pos", TensorType::new(vec![1, lq], DType::I32))
+        .unwrap();
+    let mut plan = b.append_plan(0).unwrap();
+    let out = plan
+        .equation(
+            OpKind::SelectedAttention(poot_graph_ir::SelectedAttentionAttrs {
+                n_rep: hq / hkv,
+                scale: 1.0 / (d as f32).sqrt(),
+                softcap: None,
+                ratio,
+                k,
+                precision,
+            }),
+            [q, key, val, ids, pos]
+                .map(|t| Atom::Value(t.id()))
+                .to_vec(),
+        )
+        .expect("the selected attention types");
+    plan.declare_result(out).unwrap();
+    let mut prepared = b.preflight_append(plan).unwrap();
+    let out = b.commit_append(&mut prepared).unwrap();
+    b.finish(out).unwrap()
+}
+
+fn selected_precision_of(g: &Graph, target: &Target) -> (OperandPrecision, AttentionSpec) {
+    let options =
+        CompileOptions::new(CompileLimits::STANDARD).with_matmul_precision(MatmulPrecision::Narrow);
+    let program = compile(g, target, &options).expect("the graph compiles");
+    let (eqn, _) = program
+        .planned()
+        .find(|(eqn, _)| matches!(eqn.op, OpKind::SelectedAttention(_)))
+        .expect("the selected attention equation is planned");
+    let OpKind::SelectedAttention(attrs) = &eqn.op else {
+        unreachable!()
+    };
+    let spec = match program.kernel_choice(eqn) {
+        KernelChoice::Generated(KernelRequest::Attention(spec)) => spec.clone(),
+        KernelChoice::Generated(KernelRequest::AttentionRows(rows)) => rows.spec.clone(),
+        other => panic!("expected a generated selected attention, got {other:?}"),
+    };
+    (attrs.precision, spec)
+}
+
+/// POOT-1353: a Flash-Next block-selected prefill chunk (`1024` queries, `24` query heads over `2` key/value heads of
+/// width `256`, `512` blocks of `4` selected out of `32768` f16 keys) narrows under `MatmulPrecision::Narrow` to the
+/// 4-wave (`128`-lane) `br == 1, bc == 64` fragment tiling on ROCm (64 KiB LDS, unchunked `(256, 64)`), Raw Vulkan
+/// (64 KiB LDS, opaque scratch, `(256, 32)`), and every rented NVIDIA GPU (48 KiB static `.shared`, opaque scratch,
+/// `(128, 16)` = `49_152` bytes). Also checks a graph traced through `ops::selected_attention` (formed by
+/// `form_selection` before `select_operand_precision`).
+#[test]
+fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia_part() {
+    let flash_next = selected_attention_graph(
+        OperandPrecision::Exact,
+        (24, 2, 256),
+        (1024, 32_768),
+        (4, 512),
+    );
+
+    // ROCm gfx1151: Declared(LaneMap::Rdna3), 64 KiB LDS -> unchunked (256, 64).
+    let (prec, rocm_spec) = selected_precision_of(&flash_next, &rocm_wmma());
+    assert_eq!(prec, OperandPrecision::Narrow(FragmentDtype::F16));
+    assert!(
+        matches!(
+            rocm_spec.schedule,
+            AttentionSchedule::Tiled {
+                br: 1,
+                bc: 64,
+                lanes: 128,
+                micro: AttentionMicro::Fragment {
+                    dtype: FragmentDtype::F16,
+                    layout: FragmentLayout::Declared(LaneMap::Rdna3),
+                    k_chunk: 256,
+                    v_chunk: 64,
+                    ..
+                },
+            }
+        ),
+        "ROCm schedule: {:?}",
+        rocm_spec.schedule
+    );
+    assert!(rocm_spec.tiled_lds_bytes().unwrap().unwrap() <= 65_536);
+
+    // Raw Vulkan over RADV: Opaque, 64 KiB LDS -> (256, 32).
+    let (prec, vk_spec) = selected_precision_of(&flash_next, &vulkan());
+    assert_eq!(prec, OperandPrecision::Narrow(FragmentDtype::F16));
+    assert!(
+        matches!(
+            vk_spec.schedule,
+            AttentionSchedule::Tiled {
+                br: 1,
+                bc: 64,
+                lanes: 128,
+                micro: AttentionMicro::Fragment {
+                    dtype: FragmentDtype::F16,
+                    layout: FragmentLayout::Opaque,
+                    k_chunk: 256,
+                    v_chunk: 32,
+                    ..
+                },
+            }
+        ),
+        "Vulkan schedule: {:?}",
+        vk_spec.schedule
+    );
+    assert_eq!(vk_spec.tiled_lds_bytes().unwrap().unwrap(), 65_536);
+
+    // Every NVIDIA architecture (48 KiB = 49_152 B static shared memory): Opaque -> (128, 16) = 49_152 B.
+    for (name, cc, sms) in [
+        ("A100", (8, 0), 108),
+        ("RTX 3090", (8, 6), 82),
+        ("RTX 4090", (8, 9), 128),
+        ("H100", (9, 0), 132),
+        ("RTX 5090", (12, 0), 170),
+        ("RTX PRO 6000 Blackwell", (12, 0), 188),
+    ] {
+        let mut caps = DeviceCaps::ptx_default();
+        caps.matrix_units = Queried::Known(MatrixUnits::nvidia(cc));
+        caps.compute_units = Queried::Known(sms);
+        let target = Target::Gpu {
+            backend: Backend::Nvptx,
+            caps,
+        };
+        let (prec, ptx_spec) = selected_precision_of(&flash_next, &target);
+        assert_eq!(prec, OperandPrecision::Narrow(FragmentDtype::F16), "{name}");
+        assert!(
+            matches!(
+                ptx_spec.schedule,
+                AttentionSchedule::Tiled {
+                    br: 1,
+                    bc: 64,
+                    lanes: 128,
+                    micro: AttentionMicro::Fragment {
+                        dtype: FragmentDtype::F16,
+                        layout: FragmentLayout::Opaque,
+                        k_chunk: 128,
+                        v_chunk: 16,
+                        ..
+                    },
+                }
+            ),
+            "{name} schedule: {:?}",
+            ptx_spec.schedule
+        );
+        assert_eq!(
+            ptx_spec.tiled_lds_bytes().unwrap().unwrap(),
+            49_152,
+            "{name} static .shared bytes"
+        );
+    }
+
+    // Traced composition via `ops::selected_attention`: `form_selection` forms `OpKind::SelectedAttention` and
+    // `select_operand_precision` narrows it on the matrix unit.
+    let b = Builder::for_tests();
+    let q = b
+        .constant("q", TensorType::f32(vec![1, 24, 128, 64]))
+        .unwrap();
+    let k_in = b
+        .constant("k", TensorType::new(vec![1, 2, 256, 64], DType::F16))
+        .unwrap();
+    let v_in = b
+        .constant("v", TensorType::new(vec![1, 2, 256, 64], DType::F16))
+        .unwrap();
+    let ids = b
+        .slot_named_ranged(
+            poot_graph_ir::Slot::Token,
+            "ids",
+            TensorType::new(vec![1, 1, 128, 16], DType::I32),
+            poot_graph_ir::IndexRange::new(-1, 64).unwrap(),
+        )
+        .unwrap();
+    let pos = b
+        .slot_ranged(
+            poot_graph_ir::Slot::Pos,
+            TensorType::new(vec![1, 128], DType::I32),
+            poot_graph_ir::IndexRange::below(256).unwrap(),
+        )
+        .unwrap();
+    let out = poot_graph_ir::ops::selected_attention(
+        &b,
+        poot_graph_ir::ops::BlockSelectedAttention {
+            q,
+            k: k_in,
+            v: v_in,
+            ids,
+            pos,
+            n_rep: 12,
+            scale: 0.125,
+            softcap: None,
+            ratio: 4,
+            precision: OperandPrecision::Exact,
+        },
+    )
+    .unwrap();
+    let traced = b.finish(poot_graph_ir::Outputs::new(out)).unwrap();
+    let (prec, traced_spec) = selected_precision_of(&traced, &rocm_wmma());
+    assert_eq!(prec, OperandPrecision::Narrow(FragmentDtype::F16));
+    assert!(fragment_of(&traced_spec).is_some());
+}
+
+/// POOT-1353: decode (`lq == 1`), single-wave `wgpu` (`config.waves == 1`), a device without matrix units, and a
+/// head width off the fragment depth keep `SelectedAttention` `Exact` under `MatmulPrecision::Narrow` (running
+/// `SplitKv` or `Streaming`) and refuse a declared `Narrow` precision with `Capability::NoMatrixUnitSchedule` -
+/// never falling back silently to a slow path.
+#[test]
+fn a_selected_attention_stays_exact_on_decode_one_wave_wgpu_or_without_a_matrix_unit() {
+    // 1. Decode (`lq == 1`) keeps SplitKv under Narrow, refuses declared Narrow.
+    let decode_exact =
+        selected_attention_graph(OperandPrecision::Exact, (24, 2, 256), (1, 32_768), (4, 512));
+    let (prec, decode_spec) = selected_precision_of(&decode_exact, &rocm_wmma());
+    assert!(prec.is_exact());
+    assert!(
+        matches!(decode_spec.schedule, AttentionSchedule::SplitKv { .. }),
+        "decode keeps SplitKv: {:?}",
+        decode_spec.schedule
+    );
+    let decode_narrow = selected_attention_graph(
+        OperandPrecision::Narrow(FragmentDtype::F16),
+        (24, 2, 256),
+        (1, 32_768),
+        (4, 512),
+    );
+    assert_eq!(
+        refused(&decode_narrow, &rocm_wmma()),
+        Capability::NoMatrixUnitSchedule
+    );
+
+    // 2. Single-wave wgpu (both d=64 and d=256), no matrix units, and unaligned head width (d = 72).
+    for (label, target, d) in [
+        ("one-wave wgpu d64", wgpu(), 64usize),
+        ("one-wave wgpu d256", wgpu(), 256),
+        ("no matrix unit", rocm_without_units(), 256),
+        ("unaligned dk/dv 72", rocm_wmma(), 72),
+    ] {
+        let exact =
+            selected_attention_graph(OperandPrecision::Exact, (24, 2, d), (1024, 4096), (4, 64));
+        let (prec, spec) = selected_precision_of(&exact, &target);
+        assert!(prec.is_exact(), "{label}");
+        assert!(
+            matches!(spec.schedule, AttentionSchedule::Streaming { .. }),
+            "{label}: {:?}",
+            spec.schedule
+        );
+        let declared = selected_attention_graph(
+            OperandPrecision::Narrow(FragmentDtype::F16),
+            (24, 2, d),
+            (1024, 4096),
+            (4, 64),
+        );
+        assert_eq!(
+            refused(&declared, &target),
+            Capability::NoMatrixUnitSchedule,
+            "{label}"
+        );
+    }
+}

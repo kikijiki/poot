@@ -178,6 +178,17 @@ impl RocmContext {
         self.drain_ring(&mut ring, None, tag)
     }
 
+    /// Wait for every upload copy in flight whose destination overlaps `range`, leaving disjoint
+    /// pipelined uploads in flight.
+    pub(crate) fn drain_uploads_overlapping(
+        &self,
+        range: Range<usize>,
+        tag: &'static str,
+    ) -> Result<(), RocmError> {
+        let mut ring = self.lock_ring();
+        self.drain_ring(&mut ring, Some(range), tag)
+    }
+
     /// Write `len` bytes at device address `dst` (a coarse-pool allocation) through the ring:
     /// `fill(range, out)` gets consecutive ranges `0..len` of at most [`poot_runtime_common::UPLOAD_CHUNK_BYTES`] and writes
     /// every byte of `out`, the pinned slot the copy reads. Returns with the last copies in flight.

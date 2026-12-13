@@ -102,9 +102,14 @@ fn block_candidate(
         ubin(c, BinOp::Add, row, slot_read)
     };
     let id = c.let_(Ty::I32, Rvalue::Use(copy(elem(ids, id_at))));
-    let id_real = c.bin(Ty::Bool, BinOp::Ge, local_op(id), i32c(0));
+    let max_blocks = lk.div_ceil(ratio);
+    let id_nonneg = c.bin(Ty::Bool, BinOp::Ge, local_op(id), i32c(0));
     let id_clamped = c.bin(Ty::I32, BinOp::Max, local_op(id), i32c(0));
-    let block = widen(c, id_clamped);
+    let block_raw = widen(c, id_clamped);
+    let block_in_range = c.bin(Ty::Bool, BinOp::Lt, local_op(block_raw), cu(max_blocks));
+    let id_real = c.both(id_nonneg, block_in_range);
+    let block =
+        crate::block_top_k::select(c, Ty::Usize, block_in_range, local_op(block_raw), cu(0));
     let block_start = uc(c, BinOp::Mul, block, ratio);
     let selected_key = ubin(c, BinOp::Add, block_start, offset);
     let tail_key = ubin(c, BinOp::Add, tail_start, offset);
@@ -1215,6 +1220,18 @@ fn emit_merge(c: &mut Cfg, walk: &Walk<'_>) {
             }
         };
         let result = match split {
+            None if matches!(spec.mask, MaskKind::Blocks { .. }) => {
+                let has_mass = c.bin(Ty::Bool, BinOp::Gt, local_op(denominator), f32c(0.0));
+                let safe_l = crate::block_top_k::select(
+                    c,
+                    Ty::F32,
+                    has_mass,
+                    local_op(denominator),
+                    f32c(1.0),
+                );
+                let quotient = fbin(c, BinOp::Div, acc, safe_l);
+                crate::block_top_k::select(c, Ty::F32, has_mass, local_op(quotient), f32c(0.0))
+            }
             None => fbin(c, BinOp::Div, acc, denominator),
             Some(_) => acc,
         };

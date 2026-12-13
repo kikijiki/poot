@@ -195,3 +195,175 @@ fn the_aie_core_refuses_a_vector_load_by_name() {
     let cause = std::error::Error::source(&error).expect("the refusal names its cause");
     assert!(cause.to_string().contains("Ty::Vec"), "{cause}");
 }
+
+/// A minimal verified `Statement::VectorStore` body: splats `input[i]` into a `<4 x f32>` vector and
+/// writes vector group `i` of `output`.
+fn f32_vector_store_kernel() -> Body {
+    use poot_kernel_ir::{
+        BasicBlock, BlockId, IndexAxis, Local, LocalDecl, Operand, Place, ProjectionElem,
+        Terminator, Ty,
+    };
+    let slice = |mutable: bool| Ty::Ref {
+        mutable,
+        pointee: Box::new(Ty::Slice(Box::new(Ty::F32))),
+    };
+    let vec4 = Ty::Vec {
+        elem: Box::new(Ty::F32),
+        lanes: 4,
+    };
+    let locals = vec![
+        LocalDecl {
+            ty: Ty::Unit,
+            mutable: false,
+        },
+        LocalDecl {
+            ty: slice(false),
+            mutable: false,
+        }, // 1: input
+        LocalDecl {
+            ty: slice(true),
+            mutable: true,
+        }, // 2: output
+        LocalDecl {
+            ty: Ty::Usize,
+            mutable: false,
+        }, // 3: idx
+        LocalDecl {
+            ty: Ty::F32,
+            mutable: false,
+        }, // 4: scalar
+        LocalDecl {
+            ty: vec4,
+            mutable: false,
+        }, // 5: vec
+    ];
+    let elem = |p: u32, idx: u32| Place {
+        local: Local { index: p },
+        projection: vec![
+            ProjectionElem::Deref,
+            ProjectionElem::Index(Local { index: idx }),
+        ],
+    };
+    let bb0 = BasicBlock {
+        statements: vec![],
+        terminator: Terminator::ThreadIndexCall {
+            destination: Place::local(Local { index: 3 }),
+            dim: IndexAxis::X,
+            target: BlockId { index: 1 },
+        },
+    };
+    let bb1 = BasicBlock {
+        statements: vec![
+            Statement::Assign(
+                Place::local(Local { index: 4 }),
+                Rvalue::Use(Operand::Copy(elem(1, 3))),
+            ),
+            Statement::Assign(
+                Place::local(Local { index: 5 }),
+                Rvalue::VectorSplat(Operand::Copy(Place::local(Local { index: 4 }))),
+            ),
+            Statement::VectorStore {
+                place: elem(2, 3),
+                value: Operand::Copy(Place::local(Local { index: 5 })),
+            },
+        ],
+        terminator: Terminator::Return,
+    };
+    Body::new("f32_vector_store", 2, locals, vec![bb0, bb1])
+}
+
+/// POOT-1749 (P2-05): `vector_element_ptr` matches `CodegenTarget` exhaustively and emits an
+/// `addrspace(1)` GEP for `AmdGcn` instead of falling through to `spirv_vector_group_ptr`.
+///
+/// Mutation: branch only on `CodegenTarget::Nvptx` in `vector_element_ptr` and fall through to
+/// `spirv_vector_group_ptr`; `AmdGcn` emits `@llvm.spv.resource.getpointer` and this row goes red.
+#[test]
+fn amdgcn_vector_store_emits_addrspace_1_gep_and_compiles() {
+    require_amd_clang();
+    require_tools(&["llc", "spirv-val"]);
+    let body = f32_vector_store_kernel();
+
+    let amd_ir = ir(&body, amd());
+    assert!(
+        amd_ir.contains("getelementptr inbounds <4 x float>, ptr addrspace(1) %p2, i64"),
+        "AMDGCN VectorStore must emit an addrspace(1) GEP\n{amd_ir}"
+    );
+    assert!(
+        amd_ir.contains("store <4 x float>") && amd_ir.contains("ptr addrspace(1)"),
+        "{amd_ir}"
+    );
+    assert!(
+        !amd_ir.contains("@llvm.spv.resource.getpointer"),
+        "AMDGCN must never emit SPIR-V intrinsics\n{amd_ir}"
+    );
+
+    let dir = out_dir("vector-store-amdgcn");
+    let hsaco = poot_codegen::artifact_path(&dir, "f32_vector_store", amd());
+    compile(&body, amd(), &hsaco).expect("AMDGCN VectorStore compiles to HSACO");
+    assert!(std::fs::metadata(&hsaco).unwrap().len() > 0);
+
+    let nvptx_ir = ir(&body, CodegenTarget::Nvptx);
+    assert!(
+        nvptx_ir.contains("getelementptr inbounds <4 x float>, ptr addrspace(1) %p2, i64"),
+        "{nvptx_ir}"
+    );
+
+    let spv = poot_codegen::artifact_path(&dir, "f32_vector_store", CodegenTarget::SpirvVulkan);
+    compile(&body, CodegenTarget::SpirvVulkan, &spv).expect("SPIR-V VectorStore compiles");
+    let val = Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3"])
+        .arg(&spv)
+        .output()
+        .unwrap();
+    assert!(
+        val.status.success(),
+        "spirv-val failed:\n{}",
+        String::from_utf8_lossy(&val.stderr)
+    );
+}
+
+/// POOT-1749 (P2-19): LDS (`addrspace(3)`) globals initialized with `undef` compile cleanly on
+/// AMDGCN (`amd-clang`), NVPTX (`llc`), and SPIR-V (`llc` + `spirv-val` + `spirv-dis` with no
+/// Workgroup initializer operand).
+#[test]
+fn lds_undef_lowers_cleanly_on_amdgcn_nvptx_and_spirv() {
+    require_amd_clang();
+    require_tools(&["llc", "spirv-val", "spirv-dis"]);
+    let body = poot_kernel_ir::test_support::wg_sum("lds_undef_probe", 64);
+    let dir = out_dir("lds-undef");
+
+    let amd_out = poot_codegen::artifact_path(&dir, "lds_undef_probe", amd());
+    compile(&body, amd(), &amd_out).expect("AMDGCN LDS undef compiles");
+    assert!(std::fs::metadata(&amd_out).unwrap().len() > 0);
+
+    let ptx_out = poot_codegen::artifact_path(&dir, "lds_undef_probe", CodegenTarget::Nvptx);
+    compile(&body, CodegenTarget::Nvptx, &ptx_out).expect("NVPTX LDS undef compiles");
+    let ptx = std::fs::read_to_string(&ptx_out).unwrap();
+    assert!(ptx.contains(".shared"), "{ptx}");
+
+    let spv_out = poot_codegen::artifact_path(&dir, "lds_undef_probe", CodegenTarget::SpirvVulkan);
+    compile(&body, CodegenTarget::SpirvVulkan, &spv_out).expect("SPIR-V LDS undef compiles");
+    let val = Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3"])
+        .arg(&spv_out)
+        .output()
+        .unwrap();
+    assert!(
+        val.status.success(),
+        "spirv-val failed:\n{}",
+        String::from_utf8_lossy(&val.stderr)
+    );
+    let dis = Command::new("spirv-dis").arg(&spv_out).output().unwrap();
+    assert!(dis.status.success());
+    let text = String::from_utf8_lossy(&dis.stdout);
+    let wg_vars: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("OpVariable") && line.contains("Workgroup"))
+        .collect();
+    assert_eq!(wg_vars.len(), 1, "expected one Workgroup variable\n{text}");
+    assert!(
+        wg_vars[0].trim_end().ends_with("Workgroup"),
+        "Workgroup OpVariable must carry no initializer operand: {}",
+        wg_vars[0]
+    );
+}

@@ -7182,8 +7182,8 @@ fn one_key_naming_two_bodies_is_a_typed_planner_error() {
     let w = bld
         .constant("w", TensorType::new(vec![64, 64], dt))
         .unwrap();
-    let h = bld.matmul(x, w).unwrap();
-    let y = bld.binary(ElementwiseBinOp::Add, h, h).unwrap();
+    let a = bld.binary(ElementwiseBinOp::Add, x, x).unwrap();
+    let y = bld.matmul(a, w).unwrap();
     let g = bld.finish(y).unwrap();
     let program = compiled(&g, Backend::SpirvVulkan);
     let mut launches: Vec<(ValueId, Dispatch)> = program

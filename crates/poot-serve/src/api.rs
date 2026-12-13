@@ -32,39 +32,103 @@ pub(crate) struct SamplingParams {
     pub(crate) repetition_penalty: f32,
     pub(crate) presence_penalty: f32,
     pub(crate) frequency_penalty: f32,
-    /// OpenAI `logit_bias`: token id (as a JSON string key, per the OpenAI API) -> additive bias.
-    pub(crate) logit_bias: std::collections::HashMap<String, f32>,
+    /// OpenAI `logit_bias`: token id (decoded from JSON string keys, per the OpenAI API) -> additive bias.
+    pub(crate) logit_bias: std::collections::HashMap<u32, f32>,
 }
 
 /// Most `logit_bias` entries a request may carry: the bias is applied to the logits at every token on
 /// the engine thread, so its size is paid per token.
 pub(crate) const MAX_LOGIT_BIAS_ENTRIES: usize = 10_000;
 
+/// Parse an OpenAI `logit_bias` key as an unsigned decimal `u32` token id (ASCII digits only).
+fn parse_logit_bias_key(key: &str) -> Option<u32> {
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    key.parse::<u32>().ok()
+}
+
 impl SamplingParams {
     fn read(fields: &mut Fields) -> Result<Self, Refused> {
-        let logit_bias = fields
-            .optional::<std::collections::HashMap<String, FiniteF32>>("logit_bias")?
-            .map(|bias| bias.into_iter().map(|(k, FiniteF32(v))| (k, v)).collect())
-            .unwrap_or_default();
+        let mut logit_bias = std::collections::HashMap::new();
+        if let Some(raw_bias) = fields.take("logit_bias") {
+            let serde_json::Value::Object(map) = raw_bias else {
+                return Err(fields.wrong("logit_bias", "expected a map"));
+            };
+            let entries = map.len();
+            if entries > MAX_LOGIT_BIAS_ENTRIES {
+                return Err(Refused::invalid(format!(
+                    "`logit_bias` has {entries} entries: the limit is {MAX_LOGIT_BIAS_ENTRIES}"
+                )));
+            }
+            logit_bias.reserve(entries);
+            for (key, value) in map {
+                let id = parse_logit_bias_key(&key).ok_or_else(|| {
+                    Refused::invalid(format!(
+                        "`logit_bias` key {:?} is not a valid token id",
+                        clipped(&key, NAME_CHARS)
+                    ))
+                })?;
+                let FiniteF32(bias) =
+                    serde_json::from_value(value).map_err(|e| fields.wrong("logit_bias", e))?;
+                if logit_bias.insert(id, bias).is_some() {
+                    return Err(Refused::invalid(format!(
+                        "`logit_bias` has duplicate token id {id}"
+                    )));
+                }
+            }
+        }
+        let temperature = fields.optional_f32("temperature")?.unwrap_or(0.0);
+        if temperature < 0.0 {
+            return Err(Refused::invalid(format!(
+                "`temperature`: must be >= 0 (got {temperature})"
+            )));
+        }
+        let top_k = fields.optional("top_k")?.unwrap_or(0);
+        let top_p = fields.optional_f32("top_p")?.unwrap_or(1.0);
+        if !(0.0..=1.0).contains(&top_p) {
+            return Err(Refused::invalid(format!(
+                "`top_p`: must be in [0, 1] (got {top_p})"
+            )));
+        }
+        let seed = fields.optional("seed")?;
+        let min_p = fields.optional_f32("min_p")?.unwrap_or(0.0);
+        if !(0.0..=1.0).contains(&min_p) {
+            return Err(Refused::invalid(format!(
+                "`min_p`: must be in [0, 1] (got {min_p})"
+            )));
+        }
+        let repetition_penalty = fields.optional_f32("repetition_penalty")?.unwrap_or(1.0);
+        if repetition_penalty <= 0.0 {
+            return Err(Refused::invalid(format!(
+                "`repetition_penalty`: must be > 0 (got {repetition_penalty})"
+            )));
+        }
         Ok(Self {
-            temperature: fields.optional_f32("temperature")?.unwrap_or(0.0),
-            top_k: fields.optional("top_k")?.unwrap_or(0),
-            top_p: fields.optional_f32("top_p")?.unwrap_or(1.0),
-            seed: fields.optional("seed")?,
-            min_p: fields.optional_f32("min_p")?.unwrap_or(0.0),
-            repetition_penalty: fields.optional_f32("repetition_penalty")?.unwrap_or(1.0),
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            min_p,
+            repetition_penalty,
             presence_penalty: fields.optional_f32("presence_penalty")?.unwrap_or(0.0),
             frequency_penalty: fields.optional_f32("frequency_penalty")?.unwrap_or(0.0),
             logit_bias,
         })
     }
 
-    /// Refuse a request whose sampling knobs cost more per token than the cap allows.
-    pub(crate) fn check(&self) -> Result<(), Refused> {
+    /// Refuse a request whose sampling knobs exceed per-token caps or reference out-of-range
+    /// vocabulary token ids.
+    pub(crate) fn check(&self, vocab: usize) -> Result<(), Refused> {
         let entries = self.logit_bias.len();
         if entries > MAX_LOGIT_BIAS_ENTRIES {
             return Err(Refused::invalid(format!(
                 "`logit_bias` has {entries} entries: the limit is {MAX_LOGIT_BIAS_ENTRIES}"
+            )));
+        }
+        if let Some(&id) = self.logit_bias.keys().find(|&&id| id as usize >= vocab) {
+            return Err(Refused::invalid(format!(
+                "`logit_bias` token id {id} is out of range for vocabulary size {vocab}"
             )));
         }
         Ok(())
@@ -98,19 +162,13 @@ pub(crate) fn sampler_of(p: &SamplingParams) -> Sampler {
     } else {
         Sampler::new(p.temperature, p.top_k, p.top_p, 0)
     };
-    // OpenAI sends logit_bias keys as token-id strings; parse them to ids and drop any non-numeric key.
-    let bias = p
-        .logit_bias
-        .iter()
-        .filter_map(|(k, &v)| k.parse::<u32>().ok().map(|id| (id, v)))
-        .collect();
     base.with_penalties(
         p.repetition_penalty,
         p.presence_penalty,
         p.frequency_penalty,
     )
     .with_min_p(p.min_p)
-    .with_logit_bias(bias)
+    .with_logit_bias(p.logit_bias.clone())
 }
 
 /// Resolve a request's `lora_adapter` extension field (see [`CompletionReq::lora_adapter`]/
@@ -534,64 +592,189 @@ impl ResponseFormat {
     }
 }
 
+/// Parsed OpenAI `tool_choice` mode.
+enum ToolChoice<'a> {
+    Unforced,
+    Required,
+    Named(&'a str),
+}
+
+/// Validate an OpenAI `tool_choice` value (`"auto"`, `"none"`, `"required"`, or
+/// `{"type":"function","function":{"name":...}}`).
+fn parse_tool_choice(choice: &serde_json::Value) -> Result<ToolChoice<'_>, Refused> {
+    match choice {
+        serde_json::Value::String(s) => match s.as_str() {
+            "required" => Ok(ToolChoice::Required),
+            "auto" | "none" => Ok(ToolChoice::Unforced),
+            other => {
+                let shown = clipped(other, NAME_CHARS);
+                Err(Refused::invalid(format!("unknown tool_choice {shown:?}")))
+            }
+        },
+        serde_json::Value::Object(obj) => {
+            for (key, value) in obj {
+                if !value.is_null() && key != "type" && key != "function" {
+                    return Err(Refused::invalid(format!(
+                        "unsupported field `tool_choice.{}`",
+                        clipped(key, NAME_CHARS)
+                    )));
+                }
+            }
+            match obj.get("type") {
+                Some(serde_json::Value::String(kind)) if kind == "function" => {}
+                Some(serde_json::Value::String(other)) => {
+                    return Err(Refused::invalid(format!(
+                        "unsupported `tool_choice.type` {:?}: expected \"function\"",
+                        clipped(other, NAME_CHARS)
+                    )));
+                }
+                Some(_) => {
+                    return Err(Refused::invalid("`tool_choice.type` must be \"function\""));
+                }
+                None => {
+                    return Err(Refused::invalid(
+                        "tool_choice object needs `type: \"function\"`",
+                    ));
+                }
+            }
+            let func = obj
+                .get("function")
+                .and_then(|f| f.as_object())
+                .ok_or_else(|| Refused::invalid("tool_choice object needs a `function` object"))?;
+            for (key, value) in func {
+                if !value.is_null() && key != "name" {
+                    return Err(Refused::invalid(format!(
+                        "unsupported field `tool_choice.function.{}`",
+                        clipped(key, NAME_CHARS)
+                    )));
+                }
+            }
+            let name = func
+                .get("name")
+                .and_then(|n| n.as_str())
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| {
+                    Refused::invalid("tool_choice object needs a non-empty string `function.name`")
+                })?;
+            Ok(ToolChoice::Named(name))
+        }
+        _ => Err(Refused::invalid(
+            "tool_choice must be a string or a function object",
+        )),
+    }
+}
+
+/// Validate one entry of the OpenAI `tools` array and return its `(name, parameters)` pair.
+/// Accepts the wrapped `{"type":"function","function":{"name":..,"parameters":..}}` shape and
+/// the bare `{"name":..,"parameters":..}` shape.
+fn parse_tool_entry(
+    index: usize,
+    entry: &serde_json::Value,
+) -> Result<(&str, serde_json::Value), Refused> {
+    let obj = entry
+        .as_object()
+        .ok_or_else(|| Refused::invalid(format!("`tools[{index}]`: must be a JSON object")))?;
+    let has_type = match obj.get("type") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(kind)) if kind == "function" => true,
+        Some(serde_json::Value::String(other)) => {
+            return Err(Refused::invalid(format!(
+                "`tools[{index}].type`: unsupported tool type {:?} (expected \"function\")",
+                clipped(other, NAME_CHARS)
+            )));
+        }
+        Some(_) => {
+            return Err(Refused::invalid(format!(
+                "`tools[{index}].type`: must be \"function\""
+            )));
+        }
+    };
+    let func = match obj.get("function") {
+        Some(value) => value.as_object().ok_or_else(|| {
+            Refused::invalid(format!("`tools[{index}].function`: must be a JSON object"))
+        })?,
+        None if has_type => {
+            return Err(Refused::invalid(format!(
+                "`tools[{index}]`: missing field `function`"
+            )));
+        }
+        None => obj,
+    };
+    let name = func
+        .get("name")
+        .and_then(|n| n.as_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            Refused::invalid(format!(
+                "`tools[{index}]`: tool function needs a non-empty string `name`"
+            ))
+        })?;
+    if let Some(description) = func.get("description")
+        && !description.is_null()
+        && !description.is_string()
+    {
+        return Err(Refused::invalid(format!(
+            "`tools[{index}]`: `description` must be a string"
+        )));
+    }
+    let params = match func.get("parameters") {
+        None | Some(serde_json::Value::Null) => {
+            serde_json::json!({ "type": "object", "properties": {} })
+        }
+        Some(value) if value.is_object() => value.clone(),
+        Some(_) => {
+            return Err(Refused::invalid(format!(
+                "`tools[{index}]`: `parameters` must be a JSON object"
+            )));
+        }
+    };
+    Ok((name, params))
+}
+
 /// Resolve OpenAI `tool_choice` + `tools` into the `(name, parameter-schema)` list the reply is
 /// forced to call, or `None` when no forcing applies (`"auto"`/`"none"`/absent). `"required"` forces
 /// any one of the tools; `{"type":"function","function":{"name":X}}` forces that named tool. Errors
-/// (client-side) when forcing is requested but no matching tool is provided. A `tools` entry is
+/// (client-side) when forcing is requested but no matching tool is provided, or when any `tools`
+/// entry or `tool_choice` value is malformed. A `tools` entry is
 /// `{"type":"function","function":{"name":..,"parameters":..}}`; a bare
 /// `{"name":..,"parameters":..}` is also accepted.
 pub(crate) fn resolve_forced_tools(
     tools: &Option<serde_json::Value>,
     tool_choice: &Option<serde_json::Value>,
 ) -> Result<Option<Vec<(String, serde_json::Value)>>, Refused> {
+    let parsed_tools = match tools {
+        Some(serde_json::Value::Array(arr)) => Some(
+            arr.iter()
+                .enumerate()
+                .map(|(index, entry)| parse_tool_entry(index, entry))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Some(_) => {
+            return Err(Refused::invalid("`tools` must be an array of tool objects"));
+        }
+        None => None,
+    };
     let Some(choice) = tool_choice else {
         return Ok(None);
     };
     // Forcing mode: all tools (`"required"`) or one named function.
-    let named: Option<&str> = match choice {
-        serde_json::Value::String(s) => match s.as_str() {
-            "required" => None,
-            "auto" | "none" => return Ok(None),
-            other => {
-                let shown = clipped(other, NAME_CHARS);
-                return Err(Refused::invalid(format!("unknown tool_choice {shown:?}")));
-            }
-        },
-        serde_json::Value::Object(_) => Some(
-            choice
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(|n| n.as_str())
-                .ok_or_else(|| Refused::invalid("tool_choice object needs a `function.name`"))?,
-        ),
-        _ => {
-            return Err(Refused::invalid(
-                "tool_choice must be a string or a function object",
-            ));
-        }
+    let named: Option<&str> = match parse_tool_choice(choice)? {
+        ToolChoice::Unforced => return Ok(None),
+        ToolChoice::Required => None,
+        ToolChoice::Named(name) => Some(name),
     };
-    let arr = tools
-        .as_ref()
-        .and_then(|t| t.as_array())
-        .filter(|a| !a.is_empty())
+    let entries = parsed_tools
+        .filter(|entries| !entries.is_empty())
         .ok_or_else(|| {
             Refused::invalid("tool_choice forces a tool call but no tools were provided")
         })?;
     let mut out = Vec::new();
-    for t in arr {
-        let f = t.get("function").unwrap_or(t); // accept the wrapped or a bare function object
-        let Some(name) = f.get("name").and_then(|n| n.as_str()) else {
-            continue;
-        };
+    for (name, params) in entries {
         if let Some(want) = named
             && name != want
         {
             continue;
         }
-        let params = f
-            .get("parameters")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }));
         out.push((name.to_string(), params));
     }
     if out.is_empty() {
@@ -803,6 +986,26 @@ impl RequestBody for ChatReq {
             .enumerate()
             .map(|(index, message)| ChatMsg::read(&format!("messages[{index}]"), message))
             .collect::<Result<_, _>>()?;
+        let logprobs = fields.optional("logprobs")?.unwrap_or(false);
+        let top_logprobs = fields.optional("top_logprobs")?;
+        if top_logprobs.is_some() && !logprobs {
+            return Err(Refused::invalid("`top_logprobs` requires `logprobs: true`"));
+        }
+        let constraints = Constraints::read(fields)?;
+        let n = fields.optional("n")?.unwrap_or(1);
+        let tools = fields
+            .optional::<Vec<serde_json::Value>>("tools")?
+            .map(|entries| -> Result<serde_json::Value, Refused> {
+                for (index, entry) in entries.iter().enumerate() {
+                    parse_tool_entry(index, entry)?;
+                }
+                Ok(serde_json::Value::Array(entries))
+            })
+            .transpose()?;
+        let tool_choice: Option<serde_json::Value> = fields.optional("tool_choice")?;
+        if let Some(choice) = tool_choice.as_ref() {
+            parse_tool_choice(choice)?;
+        }
         Ok(Self {
             messages,
             max_tokens: fields.optional("max_tokens")?.unwrap_or_else(default_max),
@@ -812,14 +1015,12 @@ impl RequestBody for ChatReq {
             sampling: SamplingParams::read(fields)?,
             stop: fields.optional("stop")?,
             ignore_eos: fields.optional("ignore_eos")?.unwrap_or(false),
-            logprobs: fields.optional("logprobs")?.unwrap_or(false),
-            top_logprobs: fields.optional("top_logprobs")?,
-            constraints: Constraints::read(fields)?,
-            n: fields.optional("n")?.unwrap_or(1),
-            tools: fields
-                .optional::<Vec<serde_json::Value>>("tools")?
-                .map(serde_json::Value::Array),
-            tool_choice: fields.optional("tool_choice")?,
+            logprobs,
+            top_logprobs,
+            constraints,
+            n,
+            tools,
+            tool_choice,
             lora_adapter: fields.optional("lora_adapter")?,
         })
     }

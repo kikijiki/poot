@@ -292,7 +292,7 @@ impl Db {
             if let Some(job) = self.job(&job_id)?
                 && !job.state.is_terminal()
             {
-                match JobKind::from_stored(&kind) {
+                match JobKind::from_stored(&kind)? {
                     JobKind::Hold => self.update_job_state(
                         &job.id,
                         JobState::Failed,

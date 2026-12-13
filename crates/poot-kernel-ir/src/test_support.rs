@@ -1116,7 +1116,36 @@ pub fn workgroup_fence_spin_wait(name: &str, threads: u32) -> Body {
         ],
         terminator: guard(isp, 3, 2),
     };
+    // GPU LDS is uninitialized (`undef`) at workgroup launch: thread 0 zeroes `data[0]` and
+    // `flag[0]` before a workgroup barrier so the spin-wait never reads stale LDS garbage.
     let bb2 = BasicBlock {
+        statements: vec![
+            Statement::WorkgroupLocalWrite {
+                idx: Operand::Const(Constant::Usize(0)),
+                value: cf(0.0),
+                array: 0,
+            },
+            Statement::WorkgroupLocalWrite {
+                idx: Operand::Const(Constant::Usize(0)),
+                value: cf(0.0),
+                array: 1,
+            },
+        ],
+        terminator: Terminator::Goto {
+            target: BlockId { index: 3 },
+        },
+    };
+    let bb3 = BasicBlock {
+        statements: vec![],
+        terminator: Terminator::Barrier {
+            target: BlockId { index: 4 },
+        },
+    };
+    let bb4 = BasicBlock {
+        statements: vec![],
+        terminator: guard(isp, 6, 5),
+    };
+    let bb5 = BasicBlock {
         statements: vec![
             Statement::WorkgroupLocalWrite {
                 idx: Operand::Const(Constant::Usize(0)),
@@ -1139,7 +1168,7 @@ pub fn workgroup_fence_spin_wait(name: &str, threads: u32) -> Body {
         ],
         terminator: Terminator::Return,
     };
-    let bb3 = BasicBlock {
+    let bb6 = BasicBlock {
         statements: vec![
             assign(
                 fval,
@@ -1155,9 +1184,9 @@ pub fn workgroup_fence_spin_wait(name: &str, threads: u32) -> Body {
                 Rvalue::BinaryOp(BinOp::Lt, copy(Place::local(fval)), cf(1.0)),
             ),
         ],
-        terminator: guard(notready, 4, 3),
+        terminator: guard(notready, 7, 6),
     };
-    let bb4 = BasicBlock {
+    let bb7 = BasicBlock {
         statements: vec![
             Statement::Fence {
                 scope: MemoryScope::Workgroup,
@@ -1174,7 +1203,12 @@ pub fn workgroup_fence_spin_wait(name: &str, threads: u32) -> Body {
         ],
         terminator: Terminator::Return,
     };
-    let mut body = Body::new(name, 1, locals, vec![bb0, bb1, bb2, bb3, bb4]);
+    let mut body = Body::new(
+        name,
+        1,
+        locals,
+        vec![bb0, bb1, bb2, bb3, bb4, bb5, bb6, bb7],
+    );
     body.workgroup_size = [threads, 1, 1];
     body.workgroup_locals = vec![
         WorkgroupLocalDecl {

@@ -777,6 +777,82 @@ impl MicroTile {
         }
     }
 
+    /// [`Self::step_at`] when the two staged tiles sit at separate run-time depths `(ka, kb)` (a chunked `K` or `V`
+    /// staged into a smaller array while `Q` or `P` holds the full depth).
+    pub(crate) fn step_at_pair(
+        self,
+        e: &mut Emit,
+        g: &Geometry,
+        acc: &mut Acc,
+        (a, ka): (Staged, Local),
+        (b, kb): (Staged, Local),
+    ) {
+        match self {
+            Self::Scalar { .. } => {
+                let base = |e: &mut Emit, operand: Staged, depth: Local| {
+                    bin(e, Ty::Usize, BinOp::Mul, copy(depth), cu(operand.stride))
+                };
+                let (a_base, b_base) = (base(e, a, ka), base(e, b, kb));
+                let read = |e: &mut Emit, operand: Staged, base: Local, at: Local| {
+                    let idx = bin(e, Ty::Usize, BinOp::Add, copy(base), copy(at));
+                    e.read_lds(Ty::F32, operand.array, copy(idx))
+                };
+                let a_vals: Vec<Local> =
+                    g.rows.iter().map(|&row| read(e, a, a_base, row)).collect();
+                let b_vals: Vec<Local> =
+                    g.cols.iter().map(|&col| read(e, b, b_base, col)).collect();
+                for (i, &a_val) in a_vals.iter().enumerate() {
+                    for (j, &b_val) in b_vals.iter().enumerate() {
+                        let cell = acc.cells[i * b_vals.len() + j];
+                        e.assign(
+                            Place::local(cell),
+                            Rvalue::MulAdd(copy(a_val), copy(b_val), copy(cell)),
+                        );
+                    }
+                }
+            }
+            Self::Fragment(tile) => tile.step_pair(e, g, acc, (a, copy(ka)), (b, copy(kb))),
+        }
+    }
+
+    /// [`Self::step`] when the two staged tiles sit at separate compile-time depths `(ka, kb)`.
+    pub(crate) fn step_pair(
+        self,
+        e: &mut Emit,
+        g: &Geometry,
+        acc: &mut Acc,
+        (a, ka): (Staged, usize),
+        (b, kb): (Staged, usize),
+    ) {
+        match self {
+            Self::Scalar { .. } => {
+                let read = |e: &mut Emit, operand: Staged, depth: usize, at: Local| {
+                    debug_assert_eq!(operand.major, StagedMajor::K, "a scalar tile reads K-major");
+                    let idx = bin(
+                        e,
+                        Ty::Usize,
+                        BinOp::Add,
+                        cu(depth * operand.stride),
+                        copy(at),
+                    );
+                    e.read_lds(Ty::F32, operand.array, copy(idx))
+                };
+                let a_vals: Vec<Local> = g.rows.iter().map(|&row| read(e, a, ka, row)).collect();
+                let b_vals: Vec<Local> = g.cols.iter().map(|&col| read(e, b, kb, col)).collect();
+                for (i, &a_val) in a_vals.iter().enumerate() {
+                    for (j, &b_val) in b_vals.iter().enumerate() {
+                        let cell = acc.cells[i * b_vals.len() + j];
+                        e.assign(
+                            Place::local(cell),
+                            Rvalue::MulAdd(copy(a_val), copy(b_val), copy(cell)),
+                        );
+                    }
+                }
+            }
+            Self::Fragment(tile) => tile.step_pair(e, g, acc, (a, cu(ka)), (b, cu(kb))),
+        }
+    }
+
     /// `acc[r, :] *= factor[r]` for every row the lane owns: the online-softmax rescale of a live accumulator.
     ///
     /// An `Opaque` fragment has no element access to rescale in place. Its rescale is [`Self::spill`], a
@@ -861,9 +937,21 @@ impl FragmentTile {
     /// `acc[i][j] += A[i] * B[j]` for the fragments of staged depth `k` (a multiple of 16): `rows` operand fragments
     /// of A and `cols` of B loaded from workgroup memory at the wave's origins, then one multiply per accumulator.
     fn step(self, e: &mut Emit, g: &Geometry, acc: &mut Acc, a: Staged, b: Staged, k: Operand) {
+        self.step_pair(e, g, acc, (a, k.clone()), (b, k));
+    }
+
+    /// [`Self::step`] with independent staged depths `(ka, kb)` for `a` and `b`.
+    fn step_pair(
+        self,
+        e: &mut Emit,
+        g: &Geometry,
+        acc: &mut Acc,
+        (a, ka): (Staged, Operand),
+        (b, kb): (Staged, Operand),
+    ) {
         let wave = g.wave.as_ref().expect("a fragment geometry has a wave");
-        let a_frags = self.load(e, WmmaMat::A, a, wave.row_origin, k.clone());
-        let b_frags = self.load(e, WmmaMat::B, b, wave.col_origin, k);
+        let a_frags = self.load(e, WmmaMat::A, a, wave.row_origin, ka);
+        let b_frags = self.load(e, WmmaMat::B, b, wave.col_origin, kb);
         self.multiply(e, acc, &a_frags, &b_frags);
     }
 

@@ -701,6 +701,10 @@ fn selected_attention_reads_exactly_the_selected_blocks_on_vulkan() {
             assert_matches_oracle(exec.as_mut(), target, &case.fixture);
         }
     }
+    poot_executor_parity::selected_attention::assert_narrow_selected_attention_on_device(
+        exec.as_mut(),
+        target,
+    );
 }
 
 /// Prefill MoE rows are grouped by expert, block-aligned, for the tiled indexed contraction (POOT-1451). The

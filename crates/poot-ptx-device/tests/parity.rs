@@ -304,6 +304,10 @@ fn selected_attention_reads_exactly_the_selected_blocks_on_ptx() {
                 .unwrap_or_else(|e| panic!("{e}"));
         }
     }
+    poot_executor_parity::selected_attention::assert_narrow_selected_attention_on_device(
+        exec.as_mut(),
+        t,
+    );
 }
 
 /// Prefill MoE rows are grouped by expert, block-aligned, for the tiled indexed contraction (POOT-1451). The

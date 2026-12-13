@@ -34,6 +34,8 @@ pub(crate) enum DbError {
     ClassShape(#[from] pool::ClassShapeError),
     #[error(transparent)]
     Owner(#[from] owner::OwnerError),
+    #[error(transparent)]
+    InvalidEnum(#[from] pool::InvalidStoredEnum),
 }
 
 pub(crate) type Result<T> = std::result::Result<T, DbError>;

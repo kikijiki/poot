@@ -610,18 +610,20 @@ impl<'a> Emitter<'a> {
         if op == MathOp::Sqrt && self.target == CodegenTarget::AieCore {
             return self.emit_sqrt_software(&va, &ty, w);
         }
-        let intrin = match op {
-            MathOp::Sqrt => "llvm.sqrt.f32",
-            MathOp::Abs => "llvm.fabs.f32",
-            MathOp::Floor => "llvm.floor.f32",
-            MathOp::Ceil => "llvm.ceil.f32",
-            MathOp::Trunc => "llvm.trunc.f32",
-            MathOp::Round => "llvm.round.f32",
+        let stem = match op {
+            MathOp::Sqrt => "sqrt",
+            MathOp::Abs => "fabs",
+            MathOp::Floor => "floor",
+            MathOp::Ceil => "ceil",
+            MathOp::Trunc => "trunc",
+            MathOp::Round => "round",
             MathOp::Exp | MathOp::Log => unreachable!(),
             MathOp::Sin | MathOp::Cos => {
                 return Err(EmitRefusal::Transcendental { op }.into());
             }
         };
+        let overload = intrinsic_overload(&ty)?;
+        let intrin = format!("llvm.{stem}.{overload}");
         self.declares
             .insert(format!("declare {ty} @{intrin}({ty})"));
         let t = self.fresh();
@@ -640,6 +642,12 @@ impl<'a> Emitter<'a> {
         ty: &str,
         w: &mut String,
     ) -> Result<(String, String), EmitError> {
+        if ty != "float" {
+            return Err(EmitRefusal::IntrinsicOverload {
+                llty: ty.to_string(),
+            }
+            .into());
+        }
         let c = |v: f32| format!("0x{:016X}", (v as f64).to_bits());
         let xi = self.fresh();
         let _ = writeln!(w, "  {xi} = bitcast {ty} {va} to i32");
@@ -671,13 +679,21 @@ impl<'a> Emitter<'a> {
     ) -> Result<(String, String), EmitError> {
         match self.target {
             CodegenTarget::SpirvVulkan => {
+                let overload = intrinsic_overload(ty)?;
+                let intrin = format!("llvm.exp.{overload}");
                 self.declares
-                    .insert(format!("declare {ty} @llvm.exp.f32({ty})"));
+                    .insert(format!("declare {ty} @{intrin}({ty})"));
                 let t = self.fresh();
-                let _ = writeln!(w, "  {t} = tail call {ty} @llvm.exp.f32({ty} {va})");
+                let _ = writeln!(w, "  {t} = tail call {ty} @{intrin}({ty} {va})");
                 Ok((t, ty.to_string()))
             }
             CodegenTarget::Nvptx => {
+                if ty != "float" {
+                    return Err(EmitRefusal::IntrinsicOverload {
+                        llty: ty.to_string(),
+                    }
+                    .into());
+                }
                 let log2e = format!("0x{:016X}", (std::f32::consts::LOG2_E as f64).to_bits());
                 let scaled = self.fresh();
                 let _ = writeln!(w, "  {scaled} = fmul {ty} {va}, {log2e}");
@@ -707,6 +723,12 @@ impl<'a> Emitter<'a> {
             //
             // Accuracy: max_rel_err < 1e-5 for x in [-88, 88]; max_abs_err < 1e-6 for silu inputs in [-5, 5].
             CodegenTarget::AieCore => {
+                if ty != "float" {
+                    return Err(EmitRefusal::IntrinsicOverload {
+                        llty: ty.to_string(),
+                    }
+                    .into());
+                }
                 // Encode an f32 constant as the double-hex literal LLVM IR requires.
                 let c = |v: f32| format!("0x{:016X}", (v as f64).to_bits());
                 // Clamp x to [-88, 88].
@@ -772,13 +794,15 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(w, "  {t} = fmul {ty} {poly}, {scale}");
                 Ok((t, ty.to_string()))
             }
-            // AMDGPU: clang + --rocm-device-lib-path links ocml, which resolves llvm.exp.f32 to __ocml_exp_f32 (same
+            // AMDGPU: clang + --rocm-device-lib-path links ocml, which resolves llvm.exp.* (same
             // intrinsic as SPIR-V).
             CodegenTarget::AmdGcn(_) => {
+                let overload = intrinsic_overload(ty)?;
+                let intrin = format!("llvm.exp.{overload}");
                 self.declares
-                    .insert(format!("declare {ty} @llvm.exp.f32({ty})"));
+                    .insert(format!("declare {ty} @{intrin}({ty})"));
                 let t = self.fresh();
-                let _ = writeln!(w, "  {t} = tail call {ty} @llvm.exp.f32({ty} {va})");
+                let _ = writeln!(w, "  {t} = tail call {ty} @{intrin}({ty} {va})");
                 Ok((t, ty.to_string()))
             }
         }
@@ -795,13 +819,21 @@ impl<'a> Emitter<'a> {
     ) -> Result<(String, String), EmitError> {
         match self.target {
             CodegenTarget::SpirvVulkan => {
+                let overload = intrinsic_overload(ty)?;
+                let intrin = format!("llvm.log.{overload}");
                 self.declares
-                    .insert(format!("declare {ty} @llvm.log.f32({ty})"));
+                    .insert(format!("declare {ty} @{intrin}({ty})"));
                 let t = self.fresh();
-                let _ = writeln!(w, "  {t} = tail call {ty} @llvm.log.f32({ty} {va})");
+                let _ = writeln!(w, "  {t} = tail call {ty} @{intrin}({ty} {va})");
                 Ok((t, ty.to_string()))
             }
             CodegenTarget::Nvptx => {
+                if ty != "float" {
+                    return Err(EmitRefusal::IntrinsicOverload {
+                        llty: ty.to_string(),
+                    }
+                    .into());
+                }
                 // NOTE: the single-precision lg2 intrinsic is `.f`, not `.f32` (unlike ex2.approx.f32); LLVM's NVVM naming is
                 // inconsistent. With `.f32` llc emits an extern call instead of the hardware `lg2.approx`, and the driver
                 // rejects the PTX (CUDA_ERROR_INVALID_PTX).
@@ -830,6 +862,12 @@ impl<'a> Emitter<'a> {
             // Accuracy: max_rel_err < 1e-4 for x in (0, inf); better away from x~=1, where |ln(x)| is tiny and relative
             // error magnifies.
             CodegenTarget::AieCore => {
+                if ty != "float" {
+                    return Err(EmitRefusal::IntrinsicOverload {
+                        llty: ty.to_string(),
+                    }
+                    .into());
+                }
                 let c = |v: f32| format!("0x{:016X}", (v as f64).to_bits());
                 // Extract exponent bits: e_field = (bits >> 23) & 0xFF; n = e_field - 127.
                 let xi = self.fresh();
@@ -890,12 +928,14 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(w, "  {t_final} = fadd {ty} {n_ln2}, {ln_m}");
                 Ok((t_final, ty.to_string()))
             }
-            // AMDGPU: clang + ocml resolves llvm.log.f32 to __ocml_log_f32. Same as SPIR-V.
+            // AMDGPU: clang + ocml resolves llvm.log.* (same as SPIR-V).
             CodegenTarget::AmdGcn(_) => {
+                let overload = intrinsic_overload(ty)?;
+                let intrin = format!("llvm.log.{overload}");
                 self.declares
-                    .insert(format!("declare {ty} @llvm.log.f32({ty})"));
+                    .insert(format!("declare {ty} @{intrin}({ty})"));
                 let t = self.fresh();
-                let _ = writeln!(w, "  {t} = tail call {ty} @llvm.log.f32({ty} {va})");
+                let _ = writeln!(w, "  {t} = tail call {ty} @{intrin}({ty} {va})");
                 Ok((t, ty.to_string()))
             }
         }
@@ -1033,7 +1073,8 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(w, "  {t} = call {tya} @{marker}({tya} {unmarked})");
             return Ok((t, tya));
         } else {
-            let intrin = format!("llvm.experimental.constrained.{inst}.f32");
+            let overload = intrinsic_overload(&tya)?;
+            let intrin = format!("llvm.experimental.constrained.{inst}.{overload}");
             self.declares.insert(format!(
                 "declare {tya} @{intrin}({tya}, {tya}, metadata, metadata)"
             ));
@@ -1047,7 +1088,7 @@ impl<'a> Emitter<'a> {
         Ok((t, tya))
     }
 
-    /// Emit a fused multiply-add `a * b + c` ([`Rvalue::MulAdd`]): `llvm.fma.f32`, one rounding, on every GPU
+    /// Emit a fused multiply-add `a * b + c` ([`Rvalue::MulAdd`]): `llvm.fma.<overload>`, one rounding, on every GPU
     /// target (`v_fma_f32`/`v_fmac_f32` on AMDGCN, `fma.rn.f32` on NVPTX, `OpExtInst Fma` on SPIR-V).
     fn emit_mul_add(
         &mut self,
@@ -1062,13 +1103,297 @@ impl<'a> Emitter<'a> {
         let (va, ty) = self.operand(a, w)?;
         let (vb, _) = self.operand(b, w)?;
         let (vc, _) = self.operand(c, w)?;
+        let overload = intrinsic_overload(&ty)?;
+        let intrin = format!("llvm.fma.{overload}");
         self.declares
-            .insert(format!("declare {ty} @llvm.fma.f32({ty}, {ty}, {ty})"));
+            .insert(format!("declare {ty} @{intrin}({ty}, {ty}, {ty})"));
         let t = self.fresh();
         let _ = writeln!(
             w,
-            "  {t} = call {ty} @llvm.fma.f32({ty} {va}, {ty} {vb}, {ty} {vc})"
+            "  {t} = call {ty} @{intrin}({ty} {va}, {ty} {vb}, {ty} {vc})"
         );
         Ok((t, ty))
+    }
+}
+
+#[cfg(test)]
+mod overload_tests {
+    use super::*;
+    use crate::emit_llvm_ir;
+    use poot_kernel_ir::{
+        BasicBlock, BlockId, Body, IndexAxis, Local, LocalDecl, MathOp, Place, ProjectionElem,
+        Statement, Terminator,
+    };
+    use poot_target::AmdArch;
+
+    fn slice_ty(elem: Ty, mutable: bool) -> Ty {
+        Ty::Ref {
+            mutable,
+            pointee: Box::new(Ty::Slice(Box::new(elem))),
+        }
+    }
+
+    fn elem_place(param: u32, idx: u32) -> Place {
+        Place {
+            local: Local { index: param },
+            projection: vec![
+                ProjectionElem::Deref,
+                ProjectionElem::Index(Local { index: idx }),
+            ],
+        }
+    }
+
+    fn math_unary_body(ty: Ty, op: MathOp) -> Body {
+        let locals = vec![
+            LocalDecl {
+                ty: Ty::Unit,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: slice_ty(ty.clone(), false),
+                mutable: false,
+            }, // 1: a
+            LocalDecl {
+                ty: slice_ty(ty.clone(), true),
+                mutable: true,
+            }, // 2: out
+            LocalDecl {
+                ty: Ty::Usize,
+                mutable: false,
+            }, // 3: i
+            LocalDecl { ty, mutable: false }, // 4: y
+        ];
+        let bb0 = BasicBlock {
+            statements: vec![],
+            terminator: Terminator::ThreadIndexCall {
+                destination: Place::local(Local { index: 3 }),
+                dim: IndexAxis::X,
+                target: BlockId { index: 1 },
+            },
+        };
+        let bb1 = BasicBlock {
+            statements: vec![
+                Statement::Assign(
+                    Place::local(Local { index: 4 }),
+                    Rvalue::MathUnary(op, Operand::Copy(elem_place(1, 3))),
+                ),
+                Statement::Assign(
+                    elem_place(2, 3),
+                    Rvalue::Use(Operand::Copy(Place::local(Local { index: 4 }))),
+                ),
+            ],
+            terminator: Terminator::Return,
+        };
+        Body::new("math_unary", 2, locals, vec![bb0, bb1])
+    }
+
+    fn no_contract_body(ty: Ty, op: BinOp) -> Body {
+        let locals = vec![
+            LocalDecl {
+                ty: Ty::Unit,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: slice_ty(ty.clone(), false),
+                mutable: false,
+            }, // 1: a
+            LocalDecl {
+                ty: slice_ty(ty.clone(), false),
+                mutable: false,
+            }, // 2: b
+            LocalDecl {
+                ty: slice_ty(ty.clone(), true),
+                mutable: true,
+            }, // 3: out
+            LocalDecl {
+                ty: Ty::Usize,
+                mutable: false,
+            }, // 4: i
+            LocalDecl { ty, mutable: false }, // 5: y
+        ];
+        let bb0 = BasicBlock {
+            statements: vec![],
+            terminator: Terminator::ThreadIndexCall {
+                destination: Place::local(Local { index: 4 }),
+                dim: IndexAxis::X,
+                target: BlockId { index: 1 },
+            },
+        };
+        let bb1 = BasicBlock {
+            statements: vec![
+                Statement::Assign(
+                    Place::local(Local { index: 5 }),
+                    Rvalue::BinaryOpNoContract(
+                        op,
+                        Operand::Copy(elem_place(1, 4)),
+                        Operand::Copy(elem_place(2, 4)),
+                    ),
+                ),
+                Statement::Assign(
+                    elem_place(3, 4),
+                    Rvalue::Use(Operand::Copy(Place::local(Local { index: 5 }))),
+                ),
+            ],
+            terminator: Terminator::Return,
+        };
+        Body::new("no_contract", 3, locals, vec![bb0, bb1])
+    }
+
+    /// POOT-1749 (P2-18): `emit_mathunary` derives the intrinsic suffix via `intrinsic_overload`
+    /// instead of hard-coding `.f32`, so `Ty::F64` and `Ty::F16` emit matching LLVM intrinsic
+    /// declarations and calls (and f32-only sequences reject non-f32 cleanly).
+    ///
+    /// Mutation: hard-code `.f32` in `emit_mathunary`; non-f32 math ops emit `.f32` and this row
+    /// goes red.
+    #[test]
+    fn emit_mathunary_uses_intrinsic_overload_for_non_f32_types() {
+        let amd = CodegenTarget::AmdGcn(AmdArch::gfx1151());
+        for (ty, llty, suffix) in [(Ty::F64, "double", "f64"), (Ty::F16, "half", "f16")] {
+            for (op, stem) in [
+                (MathOp::Sqrt, "sqrt"),
+                (MathOp::Abs, "fabs"),
+                (MathOp::Floor, "floor"),
+                (MathOp::Ceil, "ceil"),
+                (MathOp::Trunc, "trunc"),
+                (MathOp::Round, "round"),
+            ] {
+                let body = math_unary_body(ty.clone(), op);
+                for target in [CodegenTarget::Nvptx, amd, CodegenTarget::SpirvVulkan] {
+                    let ir = emit_llvm_ir(&body, target)
+                        .unwrap_or_else(|e| panic!("{target:?} {ty:?} {op:?}: {e}"));
+                    let expected_call = format!("tail call {llty} @llvm.{stem}.{suffix}({llty}");
+                    let expected_decl = format!("declare {llty} @llvm.{stem}.{suffix}({llty})");
+                    assert!(
+                        ir.contains(&expected_call) && ir.contains(&expected_decl),
+                        "{target:?} {ty:?} {op:?}:\n{ir}"
+                    );
+                    assert!(
+                        !ir.contains(&format!("@llvm.{stem}.f32")),
+                        "{target:?} {ty:?} {op:?} emitted stale .f32:\n{ir}"
+                    );
+                }
+            }
+            for (op, stem) in [(MathOp::Exp, "exp"), (MathOp::Log, "log")] {
+                let body = math_unary_body(ty.clone(), op);
+                for target in [amd, CodegenTarget::SpirvVulkan] {
+                    let ir = emit_llvm_ir(&body, target)
+                        .unwrap_or_else(|e| panic!("{target:?} {ty:?} {op:?}: {e}"));
+                    assert!(
+                        ir.contains(&format!("@llvm.{stem}.{suffix}({llty}")),
+                        "{target:?} {ty:?} {op:?}:\n{ir}"
+                    );
+                    assert!(!ir.contains(&format!("@llvm.{stem}.f32")), "{ir}");
+                }
+                for target in [CodegenTarget::Nvptx, CodegenTarget::AieCore] {
+                    // Use an index-0 body for AieCore (which rejects ThreadIndexCall before reaching math ops).
+                    let test_body = if target == CodegenTarget::AieCore {
+                        let mut b = body.clone();
+                        b.blocks[0] = BasicBlock {
+                            statements: vec![Statement::Assign(
+                                Place::local(Local { index: 3 }),
+                                Rvalue::Use(Operand::Const(poot_kernel_ir::Constant::Usize(0))),
+                            )],
+                            terminator: Terminator::Goto {
+                                target: BlockId { index: 1 },
+                            },
+                        };
+                        b
+                    } else {
+                        body.clone()
+                    };
+                    let err = emit_llvm_ir(&test_body, target).unwrap_err();
+                    assert!(
+                        matches!(
+                            err,
+                            EmitError::Unsupported(EmitRefusal::IntrinsicOverload { .. })
+                        ),
+                        "{target:?} {ty:?} {op:?} should refuse cleanly, got {err:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// POOT-1749 (P2-18): `emit_binop_no_contract` derives the constrained intrinsic suffix via
+    /// `intrinsic_overload` instead of hard-coding `.f32`.
+    ///
+    /// Mutation: hard-code `.f32` in `emit_binop_no_contract`; `F64`/`F16` emit `.f32` and this
+    /// row goes red.
+    #[test]
+    fn emit_binop_no_contract_uses_intrinsic_overload_for_non_f32_types() {
+        let amd = CodegenTarget::AmdGcn(AmdArch::gfx1151());
+        for (ty, llty, suffix) in [(Ty::F64, "double", "f64"), (Ty::F16, "half", "f16")] {
+            for (op, inst) in [
+                (BinOp::Add, "fadd"),
+                (BinOp::Sub, "fsub"),
+                (BinOp::Mul, "fmul"),
+            ] {
+                let body = no_contract_body(ty.clone(), op);
+                for target in [CodegenTarget::Nvptx, amd] {
+                    let ir = emit_llvm_ir(&body, target)
+                        .unwrap_or_else(|e| panic!("{target:?} {ty:?} {op:?}: {e}"));
+                    let expected = format!("@llvm.experimental.constrained.{inst}.{suffix}({llty}");
+                    assert!(ir.contains(&expected), "{target:?} {ty:?} {op:?}:\n{ir}");
+                    assert!(
+                        !ir.contains(&format!("@llvm.experimental.constrained.{inst}.f32")),
+                        "{target:?} {ty:?} {op:?} emitted stale .f32:\n{ir}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// POOT-1749 (P2-18): `emit_mul_add` derives the `llvm.fma` intrinsic suffix via
+    /// `intrinsic_overload` instead of hard-coding `.f32`.
+    ///
+    /// Mutation: hard-code `@llvm.fma.f32` in `emit_mul_add`; `F64`/`F16` emit `.f32` and this row
+    /// goes red.
+    #[test]
+    fn emit_mul_add_uses_intrinsic_overload_for_non_f32_types() {
+        let amd = CodegenTarget::AmdGcn(AmdArch::gfx1151());
+        for (ty, llty, suffix) in [(Ty::F64, "double", "f64"), (Ty::F16, "half", "f16")] {
+            let locals = vec![
+                LocalDecl {
+                    ty: Ty::Unit,
+                    mutable: false,
+                },
+                LocalDecl {
+                    ty: ty.clone(),
+                    mutable: false,
+                }, // 1: a
+                LocalDecl {
+                    ty: ty.clone(),
+                    mutable: false,
+                }, // 2: b
+                LocalDecl {
+                    ty: ty.clone(),
+                    mutable: false,
+                }, // 3: c
+            ];
+            let body = Body::new("mul_add_overload", 0, locals, vec![]);
+            for target in [CodegenTarget::Nvptx, amd, CodegenTarget::SpirvVulkan] {
+                let mut emitter = Emitter::new(&body, target, None);
+                let mut w = String::new();
+                let (_, res_ty) = emitter
+                    .emit_mul_add(
+                        &Operand::Copy(Place::local(Local { index: 1 })),
+                        &Operand::Copy(Place::local(Local { index: 2 })),
+                        &Operand::Copy(Place::local(Local { index: 3 })),
+                        &mut w,
+                    )
+                    .unwrap_or_else(|e| panic!("{target:?} {ty:?}: {e}"));
+                assert_eq!(res_ty, llty);
+                let expected_call = format!("call {llty} @llvm.fma.{suffix}({llty}");
+                let expected_decl =
+                    format!("declare {llty} @llvm.fma.{suffix}({llty}, {llty}, {llty})");
+                assert!(w.contains(&expected_call), "{target:?} {ty:?}:\n{w}");
+                assert!(
+                    emitter.declares.contains(&expected_decl),
+                    "{target:?} {ty:?}: {:?}",
+                    emitter.declares
+                );
+                assert!(!w.contains("@llvm.fma.f32"), "{target:?} {ty:?}:\n{w}");
+            }
+        }
     }
 }

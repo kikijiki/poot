@@ -108,6 +108,45 @@ pub(crate) fn destroy_queue_reference<R>(
     take_queue_reference(queue).map(destroy)
 }
 
+/// RAII guard destroying a newly created HSA queue on any early return before ownership transfers
+/// to [`crate::RocmContext`].
+///
+/// Declare this guard AFTER [`crate::context::TimeoutLeaks`] in `new_with_options`: Rust drops
+/// locals in reverse declaration order, so an early `?` destroys the live queue BEFORE
+/// `TimeoutLeaks::drop` releases `callback_data`'s `Arc<PoisonState>`.
+pub(crate) struct QueueInitGuard<F: FnOnce(*mut hsa_queue_t)> {
+    queue: *mut hsa_queue_t,
+    destroy: Option<F>,
+}
+
+impl<F: FnOnce(*mut hsa_queue_t)> QueueInitGuard<F> {
+    pub(crate) fn new(queue: *mut hsa_queue_t, destroy: F) -> Self {
+        Self {
+            queue,
+            destroy: Some(destroy),
+        }
+    }
+
+    /// The guarded queue pointer.
+    pub(crate) fn as_ptr(&self) -> *mut hsa_queue_t {
+        self.queue
+    }
+
+    /// Disarm the guard and transfer ownership of the queue pointer to the caller.
+    pub(crate) fn into_raw(mut self) -> *mut hsa_queue_t {
+        self.destroy = None;
+        take_queue_reference(&mut self.queue).unwrap_or(std::ptr::null_mut())
+    }
+}
+
+impl<F: FnOnce(*mut hsa_queue_t)> Drop for QueueInitGuard<F> {
+    fn drop(&mut self) {
+        if let Some(destroy) = self.destroy.take() {
+            let _ = destroy_queue_reference(&mut self.queue, destroy);
+        }
+    }
+}
+
 /// The `hsa_queue_create` error callback: ROCr inactivates the queue after an asynchronous error and
 /// calls this instead of its default handler, which prints and aborts the process. `data` is the
 /// queue's [`DevicePoison::queue_callback_data`].
@@ -116,10 +155,16 @@ pub(crate) unsafe extern "C" fn queue_error_callback(
     _queue: *mut hsa_queue_t,
     data: *mut c_void,
 ) {
-    // SAFETY: `data` is the pointer `queue_callback_data` produced for this queue; the context keeps
-    // it alive for as long as the queue can still call back (see `TimeoutLeaks`).
-    let state = unsafe { PoisonState::from_callback_data(data) };
-    state.lose(DeviceFault::QueueError(HsaStatus { code: status }));
+    if data.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `data` is non-null and is the pointer `queue_callback_data` produced for this
+        // queue; the context keeps it alive for as long as the queue can still call back (see
+        // `TimeoutLeaks`).
+        let state = unsafe { PoisonState::from_callback_data(data) };
+        state.lose(DeviceFault::QueueError(HsaStatus { code: status }));
+    }));
 }
 
 /// The contexts a system event can concern: each live context's GPU agent and its poison state.
@@ -184,53 +229,59 @@ unsafe extern "C" fn system_event_handler(
     event: *const hsa_amd_event_t,
     _data: *mut c_void,
 ) -> hsa_status_t {
-    // SAFETY: HSA passes a valid event that lives for the duration of the call.
-    let event = unsafe { &*event };
-    // SAFETY: the union member read is the one `event_type` selects.
-    let (agent, fault) = unsafe {
-        match event.event_type {
-            HSA_AMD_GPU_MEMORY_FAULT_EVENT => {
-                let info = event.payload.memory_fault;
-                (
-                    info.agent.handle,
-                    DeviceFault::MemoryFault {
-                        address: info.virtual_address,
-                        reason_mask: info.fault_reason_mask,
-                    },
-                )
-            }
-            HSA_AMD_GPU_HW_EXCEPTION_EVENT => {
-                let info = event.payload.hw_exception;
-                (
-                    info.agent.handle,
-                    DeviceFault::HardwareException {
-                        reset_cause: info.reset_cause,
-                    },
-                )
-            }
-            HSA_AMD_GPU_MEMORY_ERROR_EVENT => {
-                let info = event.payload.memory_error;
-                (
-                    info.agent.handle,
-                    DeviceFault::MemoryError {
-                        address: info.virtual_address,
-                        reason_mask: info.error_reason_mask,
-                    },
-                )
-            }
-            _ => return HSA_STATUS_SUCCESS,
-        }
-    };
-    let live = LIVE_CONTEXTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (watched, state) in live.iter() {
-        if *watched == agent
-            && let Some(state) = state.upgrade()
-        {
-            state.lose(fault);
-        }
+    if event.is_null() {
+        return HSA_STATUS_SUCCESS;
     }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `event` is non-null; HSA passes a valid event that lives for the duration of the
+        // call.
+        let event = unsafe { &*event };
+        // SAFETY: the union member read is the one `event_type` selects.
+        let (agent, fault) = unsafe {
+            match event.event_type {
+                HSA_AMD_GPU_MEMORY_FAULT_EVENT => {
+                    let info = event.payload.memory_fault;
+                    (
+                        info.agent.handle,
+                        DeviceFault::MemoryFault {
+                            address: info.virtual_address,
+                            reason_mask: info.fault_reason_mask,
+                        },
+                    )
+                }
+                HSA_AMD_GPU_HW_EXCEPTION_EVENT => {
+                    let info = event.payload.hw_exception;
+                    (
+                        info.agent.handle,
+                        DeviceFault::HardwareException {
+                            reset_cause: info.reset_cause,
+                        },
+                    )
+                }
+                HSA_AMD_GPU_MEMORY_ERROR_EVENT => {
+                    let info = event.payload.memory_error;
+                    (
+                        info.agent.handle,
+                        DeviceFault::MemoryError {
+                            address: info.virtual_address,
+                            reason_mask: info.error_reason_mask,
+                        },
+                    )
+                }
+                _ => return,
+            }
+        };
+        let live = LIVE_CONTEXTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (watched, state) in live.iter() {
+            if *watched == agent
+                && let Some(state) = state.upgrade()
+            {
+                state.lose(fault);
+            }
+        }
+    }));
     HSA_STATUS_SUCCESS
 }
 
@@ -258,5 +309,22 @@ mod tests {
         assert!(install_once(&installed, || register(HSA_STATUS_SUCCESS)).is_ok());
         assert!(install_once(&installed, || register(0x1000)).is_ok());
         assert_eq!(calls, 2, "no registration after the first success");
+    }
+
+    /// POOT-1748 (P2-26): the HSA C callbacks guard against null pointers instead of dereferencing
+    /// them across the FFI boundary.
+    ///
+    /// Mutation: remove the `if data.is_null()` / `if event.is_null()` checks; dereferencing null
+    /// crashes this test with SIGSEGV.
+    #[test]
+    fn hsa_callbacks_ignore_null_pointers_safely() {
+        // SAFETY: testing the explicit null-pointer defensive paths in both callbacks.
+        unsafe {
+            queue_error_callback(0x1000, std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(
+                system_event_handler(std::ptr::null(), std::ptr::null_mut()),
+                HSA_STATUS_SUCCESS
+            );
+        }
     }
 }

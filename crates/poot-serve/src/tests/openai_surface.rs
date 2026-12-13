@@ -1545,3 +1545,266 @@ fn guided_choice_over_the_count_limit_is_a_400_and_at_the_limit_succeeds() {
     );
     assert!(!events.is_empty());
 }
+
+/// Out-of-range sampling bounds (`temperature < 0`, `top_p`/`min_p` outside `[0, 1]`,
+/// `repetition_penalty <= 0`) are refused with HTTP 400 on both generation routes (streamed and not)
+/// instead of being silently clamped by the sampler.
+#[test]
+fn out_of_range_sampling_bounds_are_refused_with_400() {
+    let invalid = [
+        ("temperature", -0.01f64, "`temperature`"),
+        ("temperature", -2.0, "`temperature`"),
+        ("top_p", -0.1, "`top_p`"),
+        ("top_p", 1.01, "`top_p`"),
+        ("min_p", -0.1, "`min_p`"),
+        ("min_p", 1.01, "`min_p`"),
+        ("repetition_penalty", 0.0, "`repetition_penalty`"),
+        ("repetition_penalty", -1.5, "`repetition_penalty`"),
+    ];
+    for (field, value, needle) in invalid {
+        for (path, base) in [(COMPLETIONS, completion()), (CHAT, chat())] {
+            for stream in [false, true] {
+                let body = with(
+                    base.clone(),
+                    serde_json::json!({ "stream": stream, field: value }),
+                );
+                assert_refused(&[(path, body.to_string(), &[needle])]);
+            }
+        }
+    }
+    // Boundary controls: valid endpoints succeed.
+    for extra in [
+        serde_json::json!({ "max_tokens": 1, "temperature": 0.0, "top_p": 0.0, "min_p": 0.0, "repetition_penalty": 0.5 }),
+        serde_json::json!({ "max_tokens": 1, "temperature": 0.8, "top_p": 1.0, "min_p": 1.0, "repetition_penalty": 1.0, "seed": 7 }),
+    ] {
+        let (responses, events) = exchange(&[(COMPLETIONS, with(completion(), extra))]);
+        assert_eq!(
+            status_line(&responses[0]),
+            "HTTP/1.1 200 OK",
+            "{}",
+            responses[0]
+        );
+        assert!(!events.is_empty());
+    }
+}
+
+/// Unparseable, overflowing, duplicate-id, and out-of-vocab `logit_bias` keys are refused with
+/// HTTP 400 on both generation routes instead of being silently dropped.
+#[test]
+fn invalid_logit_bias_keys_are_refused_with_400() {
+    let bad_keys = ["", "abc", "-1", "+1", "1.5", " 1", "4294967296", "4"];
+    for key in bad_keys {
+        for (path, base) in [(COMPLETIONS, completion()), (CHAT, chat())] {
+            for stream in [false, true] {
+                let mut bias = serde_json::Map::new();
+                bias.insert(key.to_string(), serde_json::json!(1.0));
+                let body = with(
+                    base.clone(),
+                    serde_json::json!({ "stream": stream, "logit_bias": bias }),
+                );
+                assert_refused(&[(path, body.to_string(), &["`logit_bias`"])]);
+            }
+        }
+    }
+    // Distinct JSON strings that parse to the same token id are refused rather than silently colliding.
+    let dup = with(
+        completion(),
+        serde_json::json!({ "logit_bias": { "0": 1.0, "00": -1.0 } }),
+    );
+    assert_refused(&[(COMPLETIONS, dup.to_string(), &["`logit_bias`", "duplicate"])]);
+
+    // Long unparseable key is clipped in the refusal message.
+    let long = "v".repeat(1 << 20);
+    let mut long_bias = serde_json::Map::new();
+    long_bias.insert(long, serde_json::json!(1.0));
+    let long_body = with(completion(), serde_json::json!({ "logit_bias": long_bias }));
+    let (responses, events) = exchange(&[(COMPLETIONS, long_body)]);
+    assert_eq!(status_line(&responses[0]), "HTTP/1.1 400 Bad Request");
+    let msg = json_body(&responses[0])["error"]["message"]
+        .as_str()
+        .expect("a message")
+        .to_string();
+    assert!(
+        msg.contains("`logit_bias`") && msg.contains("vvv..."),
+        "{msg}"
+    );
+    assert!(msg.len() < 1024, "echoed {} bytes", msg.len());
+    assert!(events.is_empty());
+
+    // Control: in-range token id for `tiny_model` (vocab 4) succeeds.
+    let ok = with(
+        completion(),
+        serde_json::json!({ "max_tokens": 1, "logit_bias": { "3": 1.0 } }),
+    );
+    let (responses, events) = exchange(&[(COMPLETIONS, ok)]);
+    assert_eq!(
+        status_line(&responses[0]),
+        "HTTP/1.1 200 OK",
+        "{}",
+        responses[0]
+    );
+    assert!(!events.is_empty());
+}
+
+/// Sending `top_logprobs` without `logprobs: true` is refused with HTTP 400 instead of silently
+/// dropping `top_logprobs`.
+#[test]
+fn top_logprobs_without_logprobs_is_refused_with_400() {
+    for extra in [
+        serde_json::json!({ "top_logprobs": 2 }),
+        serde_json::json!({ "logprobs": false, "top_logprobs": 2 }),
+        serde_json::json!({ "logprobs": null, "top_logprobs": 2 }),
+        serde_json::json!({ "logprobs": false, "top_logprobs": 0 }),
+    ] {
+        for stream in [false, true] {
+            let body = with(
+                with(chat(), extra.clone()),
+                serde_json::json!({ "stream": stream }),
+            );
+            assert_refused(&[(
+                CHAT,
+                body.to_string(),
+                &["`top_logprobs`", "`logprobs: true`"],
+            )]);
+        }
+    }
+    // Control: `logprobs: true` with `top_logprobs` succeeds.
+    let ok = with(
+        chat(),
+        serde_json::json!({ "max_tokens": 1, "logprobs": true, "top_logprobs": 2 }),
+    );
+    let (responses, events) = exchange(&[(CHAT, ok)]);
+    assert_eq!(
+        status_line(&responses[0]),
+        "HTTP/1.1 200 OK",
+        "{}",
+        responses[0]
+    );
+    assert!(!events.is_empty());
+}
+
+/// Malformed `tools` entries and malformed `tool_choice` values are refused with HTTP 400
+/// regardless of whether `tool_choice` forces a call.
+#[test]
+fn malformed_tools_and_tool_choice_are_refused_with_400() {
+    let valid_tool = serde_json::json!({
+        "type": "function",
+        "function": { "name": "ok", "parameters": { "type": "object", "properties": {} } }
+    });
+    let bad_tools: Vec<(&str, serde_json::Value, &str)> = vec![
+        ("non-object entry", serde_json::json!([123]), "`tools[0]`"),
+        (
+            "unsupported type",
+            serde_json::json!([{ "type": "code_interpreter", "function": { "name": "f" } }]),
+            "`tools[0].type`",
+        ),
+        (
+            "type without function",
+            serde_json::json!([{ "type": "function" }]),
+            "`tools[0]`",
+        ),
+        (
+            "non-object function",
+            serde_json::json!([{ "type": "function", "function": "f" }]),
+            "`tools[0].function`",
+        ),
+        (
+            "missing name",
+            serde_json::json!([{ "type": "function", "function": {} }]),
+            "`tools[0]`",
+        ),
+        (
+            "empty name",
+            serde_json::json!([{ "type": "function", "function": { "name": "" } }]),
+            "`tools[0]`",
+        ),
+        (
+            "non-string name",
+            serde_json::json!([{ "type": "function", "function": { "name": 42 } }]),
+            "`tools[0]`",
+        ),
+        (
+            "non-object parameters",
+            serde_json::json!([{ "type": "function", "function": { "name": "f", "parameters": "bad" } }]),
+            "`tools[0]`",
+        ),
+        (
+            "non-string description",
+            serde_json::json!([{ "type": "function", "function": { "name": "f", "description": 5 } }]),
+            "`tools[0]`",
+        ),
+        (
+            "malformed second entry after valid first",
+            serde_json::json!([valid_tool.clone(), { "type": "function", "function": {} }]),
+            "`tools[1]`",
+        ),
+    ];
+    for (label, tools, needle) in &bad_tools {
+        for choice in [
+            None,
+            Some(serde_json::json!("auto")),
+            Some(serde_json::json!("none")),
+            Some(serde_json::json!("required")),
+        ] {
+            let mut extra = serde_json::json!({ "tools": tools });
+            if let Some(choice) = choice {
+                extra["tool_choice"] = choice;
+            }
+            let body = with(chat(), extra);
+            assert_refused(&[(CHAT, body.to_string(), &[needle])]);
+            let _ = label;
+        }
+    }
+
+    let bad_choices: Vec<(serde_json::Value, &str)> = vec![
+        (serde_json::json!(123), "tool_choice"),
+        (
+            serde_json::json!({ "type": "bogus", "function": { "name": "ok" } }),
+            "tool_choice.type",
+        ),
+        (
+            serde_json::json!({ "function": { "name": "ok" } }),
+            "tool_choice",
+        ),
+        (
+            serde_json::json!({ "type": "function", "function": { "name": "" } }),
+            "function.name",
+        ),
+        (
+            serde_json::json!({ "type": "function", "function": { "name": "ok" }, "extra": 1 }),
+            "tool_choice.extra",
+        ),
+        (
+            serde_json::json!({ "type": "function", "function": { "name": "ok", "extra": 1 } }),
+            "tool_choice.function.extra",
+        ),
+    ];
+    for (choice, needle) in bad_choices {
+        let body = with(
+            chat(),
+            serde_json::json!({ "tools": [valid_tool.clone()], "tool_choice": choice }),
+        );
+        assert_refused(&[(CHAT, body.to_string(), &[needle])]);
+    }
+
+    // Control: valid wrapped and bare tool entries with `tool_choice: "auto"` succeed.
+    let ok = with(
+        chat(),
+        serde_json::json!({
+            "max_tokens": 1,
+            "tools": [
+                valid_tool,
+                { "name": "bare_fn", "parameters": { "type": "object", "properties": {} } }
+            ],
+            "tool_choice": "auto"
+        }),
+    );
+    let (responses, events) = exchange(&[(CHAT, ok)]);
+    assert_eq!(
+        status_line(&responses[0]),
+        "HTTP/1.1 200 OK",
+        "{}",
+        responses[0]
+    );
+    assert!(!events.is_empty());
+}

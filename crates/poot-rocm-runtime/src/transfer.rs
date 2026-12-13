@@ -19,8 +19,8 @@ use crate::ffi::Hsa;
 use crate::host_memory::{host_available_bytes, unified_free_bytes};
 use crate::owner::{HsaRuntimeOwner, ResourceOwner};
 use crate::queue::{
-    QueueLayout, QueueProperties, destroy_queue_reference, queue_error_callback, queue_request,
-    refuse_device_memory_ring, validate_created_queue, watch_agent_faults,
+    QueueInitGuard, QueueLayout, QueueProperties, destroy_queue_reference, queue_error_callback,
+    queue_request, refuse_device_memory_ring, validate_created_queue, watch_agent_faults,
 };
 use crate::{
     HsaStatus, MissingAgentResource, QueueViolation, RocmBuffer, RocmContext, RocmContextOptions,
@@ -46,6 +46,27 @@ pub(crate) enum CopyBeginError {
         error: RocmError,
         signal: bindings::hsa_signal_t,
     },
+}
+
+/// Create an HSA queue and run `after_create` under a [`QueueInitGuard`] declared after `timeouts`,
+/// so any early `?` destroys the live queue BEFORE `TimeoutLeaks::drop` releases `callback_data`'s
+/// `Arc<PoisonState>`. On success, disarms the guard and hands ownership to the caller.
+pub(crate) fn run_with_guarded_queue<T>(
+    mut timeouts: TimeoutLeaks,
+    create_queue: impl FnOnce(*mut c_void) -> Result<*mut hsa_queue_t, RocmError>,
+    destroy_queue: impl FnOnce(*mut hsa_queue_t),
+    after_create: impl FnOnce(*mut hsa_queue_t) -> Result<T, RocmError>,
+) -> Result<(*mut hsa_queue_t, TimeoutLeaks, T), RocmError> {
+    let callback_data = timeouts.arm_queue_callback();
+    let queue = create_queue(callback_data)?;
+    // Declared AFTER `timeouts` so reverse drop order destroys `queue` before `timeouts` releases
+    // `callback_data`'s `Arc<PoisonState>`.
+    let queue_guard = QueueInitGuard::new(queue, destroy_queue);
+    if queue_guard.as_ptr().is_null() {
+        return Err(RocmError::QueueContract(QueueViolation::Null));
+    }
+    let output = after_create(queue_guard.as_ptr())?;
+    Ok((queue_guard.into_raw(), timeouts, output))
 }
 
 impl RocmContext {
@@ -192,90 +213,97 @@ impl RocmContext {
         }
 
         let request = queue_request(max_size);
-        let mut queue: *mut hsa_queue_t = std::ptr::null_mut();
         // Faults reach the context two ways. The queue error callback sees a queue ROCr inactivated
         // (an invalid packet); its default handler prints `Queue at .. inactivated due to async error`
         // and aborts the process (four sightings, POOT-1039). A kernel's GPU memory fault is a system
         // event instead, which also aborts unless a handler is registered. Both record the fault and
         // poison the context. A COOPERATIVE queue would bypass the callback: ROCr serves it from the
         // agent's internal GWS queue, created with the default handler (measured, POOT-1039).
-        let mut timeouts = TimeoutLeaks::default();
+        let timeouts = TimeoutLeaks::default();
         watch_agent_faults(&hsa.funcs, gpu_agent, &timeouts.device_poison())?;
-        let callback_data = timeouts.arm_queue_callback();
-        // SAFETY: `gpu_agent` belongs to the initialized runtime; the callback matches the type and its
-        // data is a reference `timeouts` keeps alive while the queue can call back; `queue` is a valid
-        // out-pointer.
-        let create_status = unsafe {
-            (hsa.funcs.hsa_queue_create)(
-                gpu_agent,
-                request.size,
-                request.queue_type,
-                Some(queue_error_callback),
-                callback_data,
-                0,
-                0,
-                &mut queue,
-            )
-        };
-        if create_status != bindings::HSA_STATUS_SUCCESS {
-            // SAFETY: `acquired` is a non-null queue the failed create still returned, destroyed once.
-            let _ = destroy_queue_reference(&mut queue, |acquired| unsafe {
-                (hsa.funcs.hsa_queue_destroy)(acquired)
-            });
-            check(create_status)?;
-        }
-        if queue.is_null() {
-            return Err(RocmError::QueueContract(QueueViolation::Null));
-        }
-        // SAFETY: `queue` is the non-null queue just created; `QueueLayout` mirrors `hsa_queue_t`, whose
-        // fields the runtime does not write after creation.
-        let q_layout = unsafe { &*(queue as *const QueueLayout) };
-        let actual = QueueProperties::from(q_layout);
-        if let Err(error) = validate_created_queue(request, actual) {
-            // SAFETY: the queue was just created and never used, so it is destroyed once with no
-            // packet in flight.
-            let _ = destroy_queue_reference(&mut queue, |acquired| unsafe {
-                (hsa.funcs.hsa_queue_destroy)(acquired)
-            });
-            return Err(error);
-        }
-        let device_timing = if options.device_timing {
-            // SAFETY: `queue` is the queue just created and validated, with nothing enqueued.
-            match unsafe { enable_device_timing(&hsa.funcs, queue) } {
-                Ok(timing) => Some(timing),
-                Err(error) => {
-                    // SAFETY: the queue was just created and never used, so it is destroyed once with
-                    // no packet in flight.
+        let (
+            queue,
+            timeouts,
+            (device_timing, vram_total_bytes, compute_units, pci_address, limits),
+        ) = run_with_guarded_queue(
+            timeouts,
+            |callback_data| {
+                let mut queue: *mut hsa_queue_t = std::ptr::null_mut();
+                // SAFETY: `gpu_agent` belongs to the initialized runtime; the callback matches
+                // the type and its data is a reference `timeouts` keeps alive while the queue
+                // can call back; `queue` is a valid out-pointer.
+                let create_status = unsafe {
+                    (hsa.funcs.hsa_queue_create)(
+                        gpu_agent,
+                        request.size,
+                        request.queue_type,
+                        Some(queue_error_callback),
+                        callback_data,
+                        0,
+                        0,
+                        &mut queue,
+                    )
+                };
+                if create_status != bindings::HSA_STATUS_SUCCESS {
+                    // SAFETY: `acquired` is a non-null queue the failed create still returned,
+                    // destroyed once.
                     let _ = destroy_queue_reference(&mut queue, |acquired| unsafe {
                         (hsa.funcs.hsa_queue_destroy)(acquired)
                     });
-                    return Err(error);
+                    check(create_status)?;
                 }
-            }
-        } else {
-            None
-        };
-        info!(
-            requested_type = request.queue_type,
-            requested_size = request.size,
-            returned_type = actual.queue_type,
-            returned_features = actual.features,
-            returned_size = actual.size,
-            replay_batch_capacity = publication::chunk_capacity(u64::from(actual.size)),
-            "created HSA queue"
-        );
+                Ok(queue)
+            },
+            |acquired| {
+                // SAFETY: the queue was just created and never used, so it is destroyed once
+                // with no packet in flight before `TimeoutLeaks` releases `callback_data`.
+                unsafe {
+                    let _ = (hsa.funcs.hsa_queue_destroy)(acquired);
+                }
+            },
+            |queue| {
+                // SAFETY: `queue` is the non-null queue just created; `QueueLayout` mirrors
+                // `hsa_queue_t`, whose fields the runtime does not write after creation.
+                let q_layout = unsafe { &*(queue as *const QueueLayout) };
+                let actual = QueueProperties::from(q_layout);
+                validate_created_queue(request, actual)?;
+                let device_timing = if options.device_timing {
+                    // SAFETY: `queue` is the queue just created and validated, with nothing
+                    // enqueued.
+                    Some(unsafe { enable_device_timing(&hsa.funcs, queue) }?)
+                } else {
+                    None
+                };
+                info!(
+                    requested_type = request.queue_type,
+                    requested_size = request.size,
+                    returned_type = actual.queue_type,
+                    returned_features = actual.features,
+                    returned_size = actual.size,
+                    replay_batch_capacity = publication::chunk_capacity(u64::from(actual.size)),
+                    "created HSA queue"
+                );
 
-        // SAFETY: discovery contract (above).
-        let vram_total_bytes = unsafe { amd_pool_size(&hsa.funcs, gpu_coarse_pool) }.unwrap_or(0);
-        // SAFETY: discovery contract (above); the attribute's value is a `uint32_t`.
-        let compute_units = unsafe {
-            amd_agent_u32_info(&hsa.funcs, gpu_agent, HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT)
-        };
-        // SAFETY: discovery contract (above).
-        let pci_address = unsafe { amd_agent_pci_address(&hsa.funcs, gpu_agent) };
-
-        // SAFETY: discovery contract (above).
-        let limits = unsafe { agent_limits(&hsa.funcs, gpu_agent) }?;
+                // SAFETY: discovery contract (above).
+                let vram_total_bytes =
+                    unsafe { amd_pool_size(&hsa.funcs, gpu_coarse_pool) }.unwrap_or(0);
+                // SAFETY: discovery contract (above); the attribute's value is a `uint32_t`.
+                let compute_units = unsafe {
+                    amd_agent_u32_info(&hsa.funcs, gpu_agent, HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT)
+                };
+                // SAFETY: discovery contract (above).
+                let pci_address = unsafe { amd_agent_pci_address(&hsa.funcs, gpu_agent) };
+                // SAFETY: discovery contract (above).
+                let limits = unsafe { agent_limits(&hsa.funcs, gpu_agent) }?;
+                Ok((
+                    device_timing,
+                    vram_total_bytes,
+                    compute_units,
+                    pci_address,
+                    limits,
+                ))
+            },
+        )?;
 
         // From here the shared runtime owner's `Drop` owns `hsa_shut_down`; disarm the guard so it does
         // not also fire.
@@ -310,6 +338,7 @@ impl RocmContext {
             wait_timeout: options.wait_timeout,
             device_timing,
             links: None,
+            active_host_writes: std::cell::Cell::new(0),
         };
         ctx.links = Some(crate::external::calibrate(&ctx)?);
         Ok(ctx)
@@ -756,6 +785,7 @@ impl RocmContext {
         byte_offset: usize,
         data: &[u8],
     ) -> Result<(), RocmError> {
+        buf.alloc.ensure_no_host_write("write_raw_bytes")?;
         let range = checked_copy(
             buf,
             "write_raw_bytes",
@@ -781,6 +811,7 @@ impl RocmContext {
     /// whichever pool `buf` was allocated from (Card 547a). Synchronizes first so any queued kernel
     /// that wrote the buffer has completed.
     pub fn download_f32(&self, buf: &RocmBuffer, out: &mut [f32]) -> Result<(), RocmError> {
+        buf.alloc.ensure_no_host_write("download_f32")?;
         let range = checked_copy(
             buf,
             "download_f32",
@@ -817,6 +848,7 @@ impl RocmContext {
         len: usize,
         fill: &mut dyn FnMut(std::ops::Range<usize>, &mut [u8]),
     ) -> Result<(), RocmError> {
+        let _write_guard = buf.alloc.try_lock_host_write("write_with")?;
         let range = checked_byte_range("write_with", buf, offset, len)?;
         if len == 0 {
             return Ok(());
@@ -825,8 +857,18 @@ impl RocmContext {
         let dst = unsafe { buf.alloc.as_ptr().byte_add(range.byte_offset) };
         match (buf.pool(), self.upload_strategy()) {
             (Pool::Fine, UploadStrategy::HostWrite) => {
-                // SAFETY: `HostWrite` means the fine pool is host-visible, so `dst` is a host address for
-                // `len` bytes of the live allocation; nothing else references it while `fill` runs.
+                // Synchronize the compute queue and any overlapping upload-ring copy before
+                // writing host-mapped memory, without draining unrelated pipelined coarse uploads.
+                let base = dst as usize;
+                self.drain_uploads_overlapping(base..base + len, "write_with")?;
+                self.synchronize_queue("write_with")?;
+                let _ctx_guard = self.enter_host_write();
+                // SAFETY: `HostWrite` means the fine pool is host-visible, so `dst` is a host
+                // address for `len` bytes of the live allocation; `synchronize_queue` and
+                // `drain_uploads_overlapping` drained any GPU work that could touch this range,
+                // `_write_guard` excludes re-entrant host access to `buf.alloc` (even via
+                // clones/views), and `_ctx_guard` blocks re-entrant queue submissions while `fill`
+                // holds `&mut [u8]`.
                 let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), len) };
                 fill(offset..offset + len, out);
                 Ok(())
@@ -852,6 +894,7 @@ impl RocmContext {
     /// Read the first `out.len()` bytes of `buf` into `out`, through whichever pool it was allocated
     /// from (Card 547a). Synchronizes first so any queued kernel that wrote the buffer has completed.
     pub fn read_bytes(&self, buf: &RocmBuffer, out: &mut [u8]) -> Result<(), RocmError> {
+        buf.alloc.ensure_no_host_write("read_bytes")?;
         let range = checked_byte_range("read_bytes", buf, 0, out.len())?;
         self.synchronize()?;
         // SAFETY: `range` proved `out.len()` lies inside `buf`'s live allocation, and the queue is
@@ -873,8 +916,15 @@ impl RocmContext {
         self.ensure_not_poisoned("synchronize")?;
         // Upload copies in flight land first: the step that follows reads what they wrote.
         self.drain_uploads("synchronize")?;
+        self.synchronize_queue("synchronize")
+    }
+
+    /// Wait for every enqueued AQL submission and spin on the queue's read index until it catches
+    /// up with the write index, without draining unrelated upload-ring DMA copies.
+    pub(crate) fn synchronize_queue(&self, tag: &'static str) -> Result<(), RocmError> {
+        self.ensure_not_poisoned(tag)?;
         // The one host wait for everything enqueued since the last synchronize.
-        self.complete_pending("synchronize")?;
+        self.complete_pending(tag)?;
         // Typed construction-time bound (Card 548), matching `wait_completion_bounded`.
         let timeout = self.wait_timeout.as_secs();
         // SAFETY: `queue` is the context's live queue (a `RocmContext` invariant); the index calls only
@@ -901,7 +951,7 @@ impl RocmContext {
                 if spins & 0xF_FFFF == 0 && start.elapsed().as_secs() >= timeout {
                     // The queued packets may still run, so no later submission may reuse the queue.
                     self.timeouts.poison();
-                    return Err(RocmError::QueueWaitTimeout(timeout, "synchronize"));
+                    return Err(RocmError::QueueWaitTimeout(timeout, tag));
                 }
                 std::hint::spin_loop();
             }
@@ -947,6 +997,7 @@ impl RocmContext {
                 guard: std::mem::ManuallyDrop::new(self.tag_alloc(role, byte_capacity)),
                 poison: self.timeouts.device_poison(),
                 exported: std::sync::atomic::AtomicBool::new(false),
+                host_write_active: std::sync::atomic::AtomicBool::new(false),
             }),
             elem_count,
             byte_capacity,
@@ -1010,6 +1061,7 @@ pub(crate) mod test_only {
         /// Download packed i32/u32 words without changing their bit representation. Through whichever
         /// pool `buf` was allocated from (Card 547a).
         pub fn download_i32(&self, buf: &RocmBuffer, out: &mut [i32]) -> Result<(), RocmError> {
+            buf.alloc.ensure_no_host_write("download_i32")?;
             let range = checked_copy(
                 buf,
                 "download_i32",

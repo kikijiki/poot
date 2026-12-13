@@ -36,26 +36,30 @@ impl<D: Device> Engine<D> {
             if !e.syncs.is_empty() || e.late_after.is_some() || !e.hosted.is_empty() {
                 return Err(ChainError::NeedsHost(step.entry).into());
             }
-            let picked = e
+        }
+        for pair in steps.windows(2) {
+            let from = self.executables.entry(exe, pair[0].entry)?;
+            let picked = from
                 .exports
                 .iter()
                 .find(|export| export.id == feed.picked)
                 .ok_or(ChainError::NoFeed {
-                    entry: step.entry,
+                    entry: pair[0].entry,
                     what: "export of the picked token",
                 })?;
+            let to = self.executables.entry(exe, pair[1].entry)?;
             let slot =
-                e.slots
+                to.slots
                     .iter()
                     .find(|slot| slot.key == feed.slot)
                     .ok_or(ChainError::NoFeed {
-                        entry: step.entry,
+                        entry: pair[1].entry,
                         what: "slot for the fed token",
                     })?;
             let slot_elems = slot.storage.device_elems(&slot.aval.shape);
             if slot.storage != picked.storage || slot_elems != Some(picked.elems) {
                 return Err(ChainError::FeedLanes {
-                    entry: step.entry,
+                    entry: pair[1].entry,
                     picked: (picked.storage, picked.elems),
                     slot: (slot.storage, slot_elems.unwrap_or(0)),
                 }
@@ -106,6 +110,7 @@ impl<D: Device> Engine<D> {
                     exe,
                     step.entry,
                     next.entry,
+                    feed,
                 )?);
             }
             replays.push(replayed);

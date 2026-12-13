@@ -4,7 +4,7 @@
 
 use poot_executor::{Device, Engine};
 use poot_executor_parity::selected_attention::{
-    print_attention_receipt, print_prefill_receipt, print_top_k_receipt,
+    print_attention_receipt, print_prefill_comparison_receipt, print_top_k_receipt,
 };
 use poot_rocm_device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
@@ -22,8 +22,9 @@ fn block_top_k_and_selected_attention_device_times() {
     let mut lines = print_top_k_receipt(&mut engine, target, "rocm");
     lines += print_attention_receipt(&mut engine, target, "rocm", 32_768, true);
     lines += print_attention_receipt(&mut engine, target, "rocm", 131_072, true);
-    // POOT-1338: the chunk of a long prompt, at the 8K of the benchmark and at 32K, where it is flat.
-    lines += print_prefill_receipt(&mut engine, target, "rocm", 8_192);
-    lines += print_prefill_receipt(&mut engine, target, "rocm", 32_768);
-    assert_eq!(lines, 9);
+    // POOT-1338 vs POOT-1353: the 1024-token chunk of a long prompt (exact clustered baseline vs narrow fragment
+    // over F32 KV and production F16 KV), at 8K and at 32K, where it is flat.
+    lines += print_prefill_comparison_receipt(&mut engine, target, "rocm", 8_192);
+    lines += print_prefill_comparison_receipt(&mut engine, target, "rocm", 32_768);
+    assert_eq!(lines, 13);
 }

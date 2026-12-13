@@ -166,7 +166,7 @@ impl<D: Device> Execution<D> {
             .get(exe)?
             .links
             .iter()
-            .any(|link| link.from == from && link.to == to)
+            .any(|link| link.from == from && link.to == to && link.feed == *feed)
         {
             return Ok(());
         }
@@ -210,6 +210,7 @@ impl<D: Device> Execution<D> {
                 executables.get_mut(exe)?.links.push(ChainLink {
                     from,
                     to,
+                    feed: feed.clone(),
                     recording,
                 });
                 Ok(())
@@ -221,13 +222,14 @@ impl<D: Device> Execution<D> {
         }
     }
 
-    /// Enqueue the recorded copy from `from` into `to`.
+    /// Enqueue the recorded copy from `from` into `to` for `feed`.
     pub(in crate::engine) fn replay_link(
         &mut self,
         executables: &mut Executables<D>,
         exe: ExecutableId,
         from: EntryId,
         to: EntryId,
+        feed: &ChainFeed,
     ) -> Result<ReplayTiming, ExecError> {
         let error = device_error(self.device.backend_name());
         let replayed = {
@@ -235,7 +237,7 @@ impl<D: Device> Execution<D> {
             let link = loaded
                 .links
                 .iter()
-                .find(|link| link.from == from && link.to == to)
+                .find(|link| link.from == from && link.to == to && link.feed == *feed)
                 .expect("recorded before replay");
             timed_replay(&mut self.device, &link.recording)
         };
