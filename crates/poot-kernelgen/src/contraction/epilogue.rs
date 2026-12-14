@@ -61,8 +61,10 @@ impl BoundEpilogue<'_> {
 /// An operand of an epilogue step.
 #[derive(Clone, Copy, Debug)]
 pub enum EpilogueInput {
-    /// The head's result, after the head's rounding.
+    /// Sibling 0's result (or a single head's result), after the head's rounding.
     Head,
+    /// Sibling `s`'s result (`0..siblings`), after the head's rounding, in a combined sibling epilogue.
+    Sibling(usize),
     /// Extra input `j` (the request's `leaves`), read at the output element's broadcast position.
     Leaf(usize),
     /// An earlier step's result.
@@ -78,6 +80,7 @@ impl std::hash::Hash for EpilogueInput {
         std::mem::discriminant(self).hash(state);
         match self {
             Self::Head => {}
+            Self::Sibling(sibling) => sibling.hash(state),
             Self::Leaf(leaf) => leaf.hash(state),
             Self::Step(step) => step.hash(state),
             Self::Lit(value) => value.to_bits().hash(state),
@@ -146,7 +149,37 @@ impl Epilogue {
     pub(crate) fn store(&self) -> Option<FragmentDtype> {
         match self.output {
             EpilogueInput::Step(step) => narrow_store(self.steps[step].op.get()),
-            EpilogueInput::Head | EpilogueInput::Leaf(_) | EpilogueInput::Lit(_) => None,
+            EpilogueInput::Head
+            | EpilogueInput::Sibling(_)
+            | EpilogueInput::Leaf(_)
+            | EpilogueInput::Lit(_) => None,
+        }
+    }
+
+    /// Refuses an epilogue that references a sibling index outside `0..siblings`.
+    pub(crate) fn check_siblings(
+        &self,
+        siblings: usize,
+        generator: &'static str,
+    ) -> Result<(), KernelGenError> {
+        let valid = |input: EpilogueInput| match input {
+            EpilogueInput::Head => siblings >= 1,
+            EpilogueInput::Sibling(s) => s < siblings,
+            EpilogueInput::Leaf(_) | EpilogueInput::Step(_) | EpilogueInput::Lit(_) => true,
+        };
+        let all_valid = valid(self.output)
+            && self
+                .steps
+                .iter()
+                .flat_map(|step| step.inputs.iter().copied())
+                .all(valid);
+        if all_valid {
+            Ok(())
+        } else {
+            Err(KernelGenError::Unsupported {
+                request: generator,
+                reason: "epilogue references a sibling accumulator past the contraction's sibling count",
+            })
         }
     }
 
@@ -231,9 +264,26 @@ pub(crate) fn emit_epilogue(
     lanes: &[Option<WeightLane>],
     acc: Local,
 ) -> Local {
+    emit_combined_epilogue(e, epilogue, conversions, out_index, leaves, lanes, &[acc])
+}
+
+/// Emit `epilogue` over one or more sibling f32 accumulators `accs` (`Head` / `Sibling(0)` -> `accs[0]`,
+/// `Sibling(s)` -> `accs[s]`) of output element `out_index`, reading leaf `j` from buffer `leaves[j]`.
+pub(crate) fn emit_combined_epilogue(
+    e: &mut Emit,
+    epilogue: &Epilogue,
+    conversions: RoundingConversions,
+    out_index: Local,
+    leaves: &[Local],
+    lanes: &[Option<WeightLane>],
+    accs: &[Local],
+) -> Local {
     debug_assert_eq!(leaves.len(), epilogue.leaves.len());
     debug_assert_eq!(lanes.len(), epilogue.leaves.len());
-    let head = round_through(e, &epilogue.dt, acc);
+    let heads: Vec<Local> = accs
+        .iter()
+        .map(|&acc| round_through(e, &epilogue.dt, acc))
+        .collect();
     let out_shape = epilogue.out_shape.as_slice();
     let out_strides = row_major_strides(out_shape);
     let mut leaf_values: Vec<Option<Local>> = vec![None; leaves.len()];
@@ -242,7 +292,8 @@ pub(crate) fn emit_epilogue(
         let mut operands = Vec::with_capacity(step.inputs.len());
         for input in &step.inputs {
             operands.push(match *input {
-                EpilogueInput::Head => copy(head),
+                EpilogueInput::Head => copy(heads[0]),
+                EpilogueInput::Sibling(s) => copy(heads[s]),
                 EpilogueInput::Step(s) => copy(steps[s]),
                 EpilogueInput::Lit(value) => Operand::Const(Constant::F32(value)),
                 EpilogueInput::Leaf(j) => {
@@ -275,7 +326,8 @@ pub(crate) fn emit_epilogue(
         steps.push(round_through(e, &epilogue.dt, result));
     }
     match epilogue.output {
-        EpilogueInput::Head => head,
+        EpilogueInput::Head => heads[0],
+        EpilogueInput::Sibling(s) => heads[s],
         EpilogueInput::Step(s) => steps[s],
         EpilogueInput::Leaf(j) => *leaf_values[j].get_or_insert_with(|| {
             read_leaf(

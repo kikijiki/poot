@@ -5,7 +5,7 @@
 # (`budgets`) with the ledger and latches `mismatch`. Mutation: skip the drain-side settle in
 # `Scheduler::tick` -> no halt is ever latched and the expectation below goes red.
 id = "sd-settle-on-drain"
-description = "A clientless plan drains: the scheduler settles it against its persisted baseline and latches ledger"
+description = "A clientless plan drains: the scheduler settles it against its persisted baseline and latches mismatch"
 seed = 1739
 balance_usd = 25.0
 billing_mode = "PREPAID"

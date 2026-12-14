@@ -354,11 +354,13 @@ impl Graph {
         Ok(())
     }
 
-    /// POOT-1456: every side output of a multi-output row region is named by exactly one
-    /// [`OpKind::SideOutput`] of its local's type, and every projection names one. Runs after the equation
-    /// walk, so every operand is defined and every region's inference holds.
+    /// POOT-1456, POOT-1756: every side output of a multi-output producer ([`OpKind::FusedRow`] or
+    /// [`OpKind::SiblingContraction`]) is named by exactly one [`OpKind::SideOutput`] of its declared type, and every
+    /// projection names one. Runs after the equation walk, so every operand is defined and every producer's inference
+    /// holds.
     fn check_side_outputs(&self) -> Result<(), GraphValidationError> {
         use crate::error::SideOutputReason;
+        use crate::op::sibling_output_types;
         let mut region_at: ValueTable<Option<usize>> = ValueTable::filled(self.values.len(), None);
         let mut projected: Vec<Vec<bool>> = vec![Vec::new(); self.eqns.len()];
         let operand_types = |eqn: &Eqn| -> Vec<TensorType> {
@@ -381,22 +383,47 @@ impl Graph {
                     region_at[eqn.out] = Some(i);
                     projected[i] = vec![false; region.side_outputs.len()];
                 }
+                OpKind::SiblingContraction { output, .. } => {
+                    region_at[eqn.out] = Some(i);
+                    projected[i] = vec![false; output.side_output_count()];
+                }
                 OpKind::SideOutput { index, ty } => {
                     let producer = match eqn.inputs.as_slice() {
                         [Atom::Value(v)] => region_at[*v],
                         _ => None,
                     }
                     .ok_or_else(|| fail(SideOutputReason::NotARegionResult))?;
-                    let OpKind::FusedRow(region) = &self.eqns[producer].op else {
-                        return Err(fail(SideOutputReason::NotARegionResult));
-                    };
-                    let types = region
-                        .side_output_types(&operand_types(&self.eqns[producer]))
-                        .map_err(|source| GraphValidationError::EquationInference {
+                    let types = match &self.eqns[producer].op {
+                        OpKind::FusedRow(region) => {
+                            region.side_output_types(&operand_types(&self.eqns[producer]))
+                        }
+                        OpKind::SiblingContraction {
+                            kind,
+                            output,
+                            precision,
+                        } => sibling_output_types(
+                            &operand_types(&self.eqns[producer]),
+                            kind,
+                            output,
+                            precision,
+                        )
+                        .map(|mut outs| {
+                            if outs.is_empty() {
+                                outs
+                            } else {
+                                outs.drain(..1);
+                                outs
+                            }
+                        }),
+                        _ => return Err(fail(SideOutputReason::NotARegionResult)),
+                    }
+                    .map_err(|source| {
+                        GraphValidationError::EquationInference {
                             equation: producer,
                             operation: self.eqns[producer].op.name(),
                             source,
-                        })?;
+                        }
+                    })?;
                     let local = types.get(*index).ok_or_else(|| {
                         fail(SideOutputReason::NoSuchSideOutput {
                             index: *index,

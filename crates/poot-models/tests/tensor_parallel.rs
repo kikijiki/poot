@@ -601,12 +601,17 @@ fn a_sharded_program_publishes_reassociating() {
         .constant(&down.const_name(), TensorType::f32(vec![6, 8]))
         .unwrap();
     // Elementwise products and reductions, not matmuls: a contraction against a weight is folded into a
-    // narrowed-storage op, which would hide what the shard declares.
+    // narrowed-storage op, which would hide what the shard declares. A free Reshape alias between each
+    // product and its reduction keeps the reduction serial (`ReduceLast`, not a parallel `FusedRow`) so
+    // the stages alone stay below `Reassociating` and only the shard's `AllReduce` raises the class.
     let x4 = b.reshape(x, vec![1, 1, 1, 6]).unwrap();
     let up_products = b.binary(ElementwiseBinOp::Mul, x4, w_up).unwrap();
-    let hidden = b.reduce(RedOp::Sum, up_products, 3, false).unwrap();
-    let down_products = b.binary(ElementwiseBinOp::Mul, hidden, w_down).unwrap();
-    let out = b.reduce(RedOp::Sum, down_products, 2, false).unwrap();
+    let up_r = b.reshape(up_products, vec![1, 8, 6]).unwrap();
+    let hidden = b.reduce(RedOp::Sum, up_r, 2, false).unwrap();
+    let hidden_r = b.reshape(hidden, vec![1, 1, 8]).unwrap();
+    let down_products = b.binary(ElementwiseBinOp::Mul, hidden_r, w_down).unwrap();
+    let down_r = b.reshape(down_products, vec![1, 6, 8]).unwrap();
+    let out = b.reduce(RedOp::Sum, down_r, 2, false).unwrap();
     let graph = b.finish(out).unwrap();
     let world = NonZeroU32::new(WORLD).unwrap();
     let sharded = shard(&graph, &map, ShardRule::Megatron, world).expect("an up/down pair shards");

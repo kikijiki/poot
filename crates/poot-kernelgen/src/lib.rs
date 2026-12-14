@@ -67,7 +67,7 @@ pub use request::{
     DenseTiledContraction, ErrorBound, ExpertGroupSpec, Fold, FragmentUse, GatherCut, Generated,
     GreedyPickCut, GreedyPickSpec, IndexedContraction, KernelLaunch, KernelRequest,
     KernelRequirements, LaunchOwnership, MatmulShapes, NumericalContract, PackedContraction,
-    PackedRequest, PackedRows, PointwiseForm, PointwiseSpec, RopeKernelSpec, RowSpec,
+    PackedRequest, PackedRows, PointwiseForm, PointwiseSpec, RopeKernelSpec, RowSchedule, RowSpec,
     SerializedAccess, SerializedBinding, SerializedGenerated, SliceCut, SliceGeom, TopKSpec,
     Transpose2dGeom, TransposeTileAxis, UnmeasurableLds, ViewOperand, Workgroup, fold_groups,
     generate, index_bound, packed_threads, serialized_schedule,
@@ -80,8 +80,9 @@ pub use contraction::{
     AieContractionSchedule, AieMultiply, ContractionTiling, DenseTiledWeight, Epilogue,
     EpilogueInput, EpilogueLeaf, EpilogueStep, FRAGMENT, Feasibility, FragmentBlocks,
     FragmentOperand, GemvActivation, GemvBodyCost, GemvRows, GemvShape, LoadDepth, RegisterTiling,
-    RunLength, Schedule, Selection, SpillCheck, StagedWeight, TileSize, TiledRows, TiledShape,
-    WarpLaneMap, aie_contraction_schedule,
+    RunLength, Schedule, Selection, SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights,
+    SpillCheck, StagedWeight, TileSize, TiledRows, TiledShape, WarpLaneMap,
+    aie_contraction_schedule,
 };
 pub use data_movement::{
     LaneStorage, MovementOp, MovementRead, MovementSpec, UnitWindow, UpdateIndex,

@@ -124,6 +124,17 @@ pub(crate) fn epilogue_head_lowers(
 /// (`const_lanes.packed(position)`, the storage plan's choice); anything else is a typed refusal. A region whose last
 /// step narrows its f32 result (POOT-1448) is an f32 epilogue with a narrow store, which `stores_narrow` says the
 /// body that runs it has; without it the step is refused.
+/// Epilogue slice parameters for [`epilogue_of_slice`]: `n_heads` leading region locals (`0` -> `Head`,
+/// `1..n_heads` -> `Sibling(s)`), explicit output shape/dtype, and the operand range in `eqn.inputs` supplying the
+/// region's extra leaves (`n_heads..n_inputs`).
+pub(super) struct EpilogueSlice<'a> {
+    pub(super) n_heads: usize,
+    pub(super) out_shape: &'a [usize],
+    pub(super) odt: DType,
+    pub(super) leaf_range: std::ops::Range<usize>,
+    pub(super) stores_narrow: bool,
+}
+
 pub(super) fn epilogue_of(
     site: Site<'_>,
     ctx: &PlanCtx<'_>,
@@ -131,14 +142,39 @@ pub(super) fn epilogue_of(
     region: &FusedRegion,
     stores_narrow: bool,
 ) -> Result<kg::Epilogue, PlanError> {
+    epilogue_of_slice(
+        site,
+        ctx,
+        region,
+        EpilogueSlice {
+            n_heads: 1,
+            out_shape: ctx.out_shape,
+            odt: ctx.odt,
+            leaf_range: head_operands..ctx.eqn.inputs.len(),
+            stores_narrow,
+        },
+    )
+}
+
+pub(super) fn epilogue_of_slice(
+    site: Site<'_>,
+    ctx: &PlanCtx<'_>,
+    region: &FusedRegion,
+    slice: EpilogueSlice<'_>,
+) -> Result<kg::Epilogue, PlanError> {
     let PlanCtx {
         g,
         eqn,
-        out_shape,
-        odt,
         const_lanes,
         ..
     } = *ctx;
+    let EpilogueSlice {
+        n_heads,
+        out_shape,
+        odt,
+        leaf_range,
+        stores_narrow,
+    } = slice;
     // A region whose last step narrows its f32 result (POOT-1448) computes in f32 and stores the narrow dtype.
     let narrowed = region.narrowed_output();
     let odt = if narrowed.is_some() { DType::F32 } else { odt };
@@ -148,9 +184,9 @@ pub(super) fn epilogue_of(
     }
     .ok_or_else(|| site.refuse(Capability::DtypeLowering))?;
     let last_step = region.steps.len().checked_sub(1);
-    let mut leaves = Vec::new();
-    for (position, operand) in eqn.inputs.iter().enumerate().skip(head_operands) {
-        let Atom::Value(value) = operand else {
+    let mut leaves = Vec::with_capacity(leaf_range.len());
+    for position in leaf_range {
+        let Some(Atom::Value(value)) = eqn.inputs.get(position) else {
             return Err(site.refuse(Capability::DtypeLowering));
         };
         let leaf_dtype = g.aval(*value).dtype;
@@ -170,7 +206,8 @@ pub(super) fn epilogue_of(
     let n_inputs = region.n_inputs;
     let local = |id: LocalId| match id.index() {
         0 => kg::EpilogueInput::Head,
-        id if id < n_inputs => kg::EpilogueInput::Leaf(id - 1),
+        s if s < n_heads => kg::EpilogueInput::Sibling(s),
+        id if id < n_inputs => kg::EpilogueInput::Leaf(id - n_heads),
         id => kg::EpilogueInput::Step(id - n_inputs),
     };
     let steps = region
@@ -182,7 +219,7 @@ pub(super) fn epilogue_of(
                 Some(to) if Some(j) == last_step => narrowing_store_op(site, to, stores_narrow)?,
                 _ => {
                     check_widening_step(site, step.op, &step.inputs, |id| {
-                        (1..n_inputs).contains(&id.index())
+                        (n_heads..n_inputs).contains(&id.index())
                     })?;
                     map_fused_op(site, step.op)?
                 }
@@ -622,6 +659,7 @@ pub(super) fn plan(
         imported_ops!()
         | side_output_ops!()
         | packed_ops!()
+        | sibling_ops!()
         | moe_ops!()
         | elementwise_ops!()
         | attention_ops!()

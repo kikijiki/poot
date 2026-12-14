@@ -10,13 +10,15 @@ use crate::helpers::{
     slice_dtype, view_eff_strides,
 };
 use crate::precision::{fragment_ty, round_to_fragment, store_value, stored_ty};
+use crate::request::RowSchedule;
 
 use poot_kernel_ir::{
-    BasicBlock, BinOp, BlockId, Body, Constant, IndexAxis, Local, MathOp, Operand, Place, Rvalue,
-    Statement, Terminator, Ty, UnOp, WorkgroupLocalDecl,
+    BasicBlock, BinOp, BlockId, Body, COLLECTIVE_LANES, Constant, IndexAxis, Local, MathOp,
+    Operand, Place, Rvalue, Statement, Terminator, Ty, UnOp, WorkgroupLocalDecl,
 };
 
 mod integer;
+mod multi_row;
 mod pointwise;
 mod program;
 mod row;

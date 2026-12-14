@@ -1067,8 +1067,11 @@ fn packed_expert_body(
         &meta,
         None,
         crate::PackedRows::Indexed,
-        poot_graph_ir::OperandPrecision::Narrow(poot_graph_ir::FragmentDtype::F16),
-        ROCM_ROUNDING,
+        crate::contraction::TiledRead {
+            precision: poot_graph_ir::OperandPrecision::Narrow(poot_graph_ir::FragmentDtype::F16),
+            activation_stored: None,
+            conversions: ROCM_ROUNDING,
+        },
     )
     .unwrap()
 }
@@ -1244,6 +1247,7 @@ fn the_gemv_geometries_within_the_register_budget_spill_no_register() {
                         grid: [schedule.grid_threads(1, 1, n as usize) as u32, 1, 1],
                         meta: vec![k, n],
                         precision: poot_graph_ir::OperandPrecision::Exact,
+                        activation_stored: None,
                     })),
                 ));
             }
@@ -1312,5 +1316,180 @@ fn the_gemv_geometries_within_the_register_budget_spill_no_register() {
     assert!(
         admitted >= 200 && refused >= 20,
         "the bound admits {admitted} and refuses {refused} geometries"
+    );
+}
+
+/// Every `SiblingGemv` (`Separate` and `Combined`, dense `BF16` and packed `Q4_K`/`Q8_0`) geometry admitted by
+/// `require_sibling_gemv_registers` at real Qwen3-0.6B (`1024 -> [2048, 1024, 1024]` and `3072`) and Qwen3-4B
+/// (`2560 -> [4096, 1024, 1024]` and `9728`) dimensions compiles for `gfx1151` with `.vgpr_spill_count == 0`,
+/// while over-budget `Combined` geometries (`Q4_K` with `rows = 4, depth = 3`) are refused as `ExceedsBound`.
+#[test]
+fn the_sibling_gemv_schedules_at_real_qwen_dimensions_spill_no_register() {
+    use poot_kernel_ir::{BinOp, MathOp, Ty, UnOp};
+    use poot_quant::WeightFormat;
+
+    use crate::contraction::{
+        Epilogue, EpilogueInput as In, EpilogueStep as Step, GemvActivation, SiblingGemvMode,
+        SiblingGemvSpec, SiblingGemvWeights,
+    };
+    use crate::fused::{FloatOp, FusedScalarOp as Op};
+    use crate::{BodyLimits, ContractionSpec, KernelRequest, StagedWeight};
+
+    let caps = gfx1151_caps();
+    let budget = caps.gemm_launch().register_budget.loop_registers(256);
+    let limits = BodyLimits {
+        max_instructions: std::num::NonZeroUsize::new(1 << 20).unwrap(),
+        max_locals: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+    };
+    let schedule = |unroll: u32, rows: u32, depth: u32| crate::Schedule::Gemv {
+        width: 256,
+        cols: 4,
+        unroll,
+        activation: GemvActivation::Vec4,
+        rows: crate::GemvRows::new(rows).unwrap(),
+        depth: crate::LoadDepth::new(depth).unwrap(),
+    };
+    let swiglu = |n: usize| Epilogue {
+        dt: Ty::F32,
+        out_shape: vec![1, n],
+        leaves: Vec::new(),
+        steps: vec![
+            Step {
+                op: FloatOp::new(Op::Unary(UnOp::Neg)).unwrap(),
+                inputs: vec![In::Head],
+            },
+            Step {
+                op: FloatOp::new(Op::Math(MathOp::Exp)).unwrap(),
+                inputs: vec![In::Step(0)],
+            },
+            Step {
+                op: FloatOp::new(Op::Binary(BinOp::Add)).unwrap(),
+                inputs: vec![In::Step(1), In::Lit(1.0)],
+            },
+            Step {
+                op: FloatOp::new(Op::Binary(BinOp::Div)).unwrap(),
+                inputs: vec![In::Head, In::Step(2)],
+            },
+            Step {
+                op: FloatOp::new(Op::Binary(BinOp::Mul)).unwrap(),
+                inputs: vec![In::Step(3), In::Sibling(1)],
+            },
+        ],
+        output: In::Step(4),
+    };
+
+    let mut cases: Vec<(String, StagedWeight, usize, SiblingGemvSpec)> = Vec::new();
+    // Qwen3-0.6B BF16 Separate (q/k/v) and Combined (gate/up) across candidate rows & depths.
+    for (rows, depth) in [(1u32, 1u32), (2, 2), (4, 2)] {
+        cases.push((
+            format!("qwen3_0_6b_bf16_qkv_r{rows}_d{depth}"),
+            StagedWeight::Dense { bits: 16 },
+            1,
+            SiblingGemvSpec {
+                weights: SiblingGemvWeights::Dense(BufferStorage::bf16_packed()),
+                schedule: schedule(4, rows, depth),
+                k: 1024,
+                mode: SiblingGemvMode::Separate {
+                    ns: vec![2048, 1024, 1024],
+                    epilogues: vec![None, None, None],
+                },
+            },
+        ));
+        cases.push((
+            format!("qwen3_0_6b_bf16_swiglu_r{rows}_d{depth}"),
+            StagedWeight::Dense { bits: 16 },
+            2,
+            SiblingGemvSpec {
+                weights: SiblingGemvWeights::Dense(BufferStorage::bf16_packed()),
+                schedule: schedule(4, rows, depth),
+                k: 1024,
+                mode: SiblingGemvMode::Combined {
+                    siblings: 2,
+                    n: 3072,
+                    epilogue: swiglu(3072),
+                },
+            },
+        ));
+    }
+    // Qwen3-4B Q4_K and Q8_0 Separate (q/k/v) and Combined (gate/up), including over-budget Combined geometries.
+    for format in [WeightFormat::Q4_K, WeightFormat::Q8_0] {
+        for (unroll, rows, depth) in [(16u32, 1u32, 1u32), (16, 2, 1), (16, 2, 2), (32, 4, 3)] {
+            cases.push((
+                format!("qwen3_4b_{format:?}_qkv_u{unroll}_r{rows}_d{depth}"),
+                StagedWeight::Packed(format),
+                1,
+                SiblingGemvSpec {
+                    weights: SiblingGemvWeights::Packed(format),
+                    schedule: schedule(unroll, rows, depth),
+                    k: 2560,
+                    mode: SiblingGemvMode::Separate {
+                        ns: vec![4096, 1024, 1024],
+                        epilogues: vec![None, None, None],
+                    },
+                },
+            ));
+            cases.push((
+                format!("qwen3_4b_{format:?}_swiglu_u{unroll}_r{rows}_d{depth}"),
+                StagedWeight::Packed(format),
+                2,
+                SiblingGemvSpec {
+                    weights: SiblingGemvWeights::Packed(format),
+                    schedule: schedule(unroll, rows, depth),
+                    k: 2560,
+                    mode: SiblingGemvMode::Combined {
+                        siblings: 2,
+                        n: 9728,
+                        epilogue: swiglu(9728),
+                    },
+                },
+            ));
+        }
+    }
+
+    let (mut admitted, mut refused) = (0usize, 0usize);
+    for (raw_name, staged_weight, active_siblings, spec) in cases {
+        let held = spec
+            .schedule
+            .sibling_gemv_loop_registers(staged_weight, active_siblings)
+            .unwrap();
+        let name: String = format!("budget_sibling_{raw_name}")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let req = KernelRequest::Contraction(ContractionSpec::SiblingGemv(spec));
+        match crate::generate(&req, &caps, &limits) {
+            Err(crate::KernelGenError::ExceedsBound { value, bound, .. }) => {
+                assert!(
+                    held > budget && value == held as usize && bound == budget as usize,
+                    "{name}: refused at {value} of {bound}, model says {held} of {budget}"
+                );
+                refused += 1;
+            }
+            Err(err) => panic!("{name}: unexpected error {err}"),
+            Ok(generated) => {
+                assert!(held <= budget, "{name}: {held} of {budget} was admitted");
+                let mut body = generated.body;
+                body.name = name.clone();
+                let Some((vgprs, spilled)) = compiled_registers(&body) else {
+                    return;
+                };
+                eprintln!("{name}: model {held} of {budget}, {vgprs} VGPRs, {spilled} spilled");
+                assert_eq!(
+                    spilled, 0,
+                    "{name}: model {held} of {budget}, compiled to {vgprs} VGPRs, {spilled} spilled"
+                );
+                admitted += 1;
+            }
+        }
+    }
+    assert!(
+        admitted >= 10 && refused >= 1,
+        "expected both admitted ({admitted}) and over-budget refused ({refused}) sibling Gemv schedules"
     );
 }

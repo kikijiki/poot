@@ -183,6 +183,7 @@ fn witness_op(op: &OpKind) -> WitnessOp {
         | OpKind::GroupedDenseContraction { .. }
         | OpKind::DenseRowGather { .. }
         | OpKind::ContractionEpilogue { .. }
+        | OpKind::SiblingContraction { .. }
         | OpKind::ArgTopK { .. }
         | OpKind::ExpertGroup { .. }
         | OpKind::IndexedMatMul { .. }

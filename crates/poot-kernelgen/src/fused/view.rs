@@ -2,7 +2,8 @@
 
 use super::{
     Alloc, BinOp, BodySize, BufferStorage, Constant, FusedInput, FusedKernel, LeafTy, Local,
-    Operand, Place, RowKernel, RowOp, Rvalue, Statement, Ty, copy, lds_tree_block_count,
+    Operand, Place, RowKernel, RowOp, RowSchedule, Rvalue, Statement, Ty, copy,
+    lds_tree_block_count,
 };
 
 /// What reading one leaf at its broadcast offset adds, over `rank` output axes: the offset init, five
@@ -181,9 +182,10 @@ pub(crate) fn pointwise_size(k: &FusedKernel, rank: usize, pack_lanes: usize) ->
 }
 
 /// A checked upper bound on the body [`fused_row_parallel_views`](crate::fused_row_parallel_views) builds for `k` over an output of
-/// `rank` axes at workgroup width `w`: the straight-line scalar steps once, and per reduction (plus the
-/// output pass) one recomputation of the whole pointwise chain, a strided loop and an LDS tree.
-pub(crate) fn row_size(k: &RowKernel, rank: usize, w: usize) -> BodySize {
+/// `rank` axes at workgroup width `w` and `schedule`: the hoisted row-base prologue, straight-line
+/// scalar steps, per-reduction combine (subgroup butterfly or LDS tree), and unrolled/vectorized
+/// element evaluations across every pass.
+pub(crate) fn row_size(k: &RowKernel, rank: usize, w: usize, schedule: RowSchedule) -> BodySize {
     const FIXED: BodySize = BodySize {
         instructions: 40,
         locals: 24,
@@ -205,35 +207,105 @@ pub(crate) fn row_size(k: &RowKernel, rank: usize, w: usize) -> BodySize {
         .iter()
         .filter(|&&storage| storage != BufferStorage::f32())
         .count();
-    let evaluation = leaf_read_size(rank)
-        .times(k.n_leaves)
-        .plus(PACKED_LANE_READ.times(packed_leaves))
-        .plus(chain)
-        .plus(BodySize {
-            instructions: 8,
-            locals: 1,
-        });
-    let reduction = BodySize {
-        instructions: lds_tree_block_count(w)
-            .max(1)
-            .saturating_mul(6)
-            .saturating_add(8) as usize,
-        locals: 5,
+    let vec_width = if schedule.multi_row {
+        1
+    } else {
+        schedule.vec_width.max(1)
     };
-    // FIXED holds the one row-width store; each other written value adds its store (and a narrowing), and a
-    // per-row scalar the lane-0 branch around it.
+    let has_vec4 = vec_width == RowSchedule::VEC4_WIDTH && k.n_cols >= RowSchedule::VEC4_WIDTH;
+    let n_groups = if has_vec4 {
+        k.n_cols / RowSchedule::VEC4_WIDTH
+    } else {
+        k.n_cols
+    };
+    let iters = n_groups.div_ceil(w.max(1));
+    let unrolled_groups = if !schedule.multi_row
+        && schedule.cache_max_iters > 0
+        && reductions >= 1
+        && iters > 0
+        && iters <= schedule.cache_max_iters
+    {
+        iters
+    } else {
+        1
+    };
+    let tail_elems = if has_vec4 && !k.n_cols.is_multiple_of(RowSchedule::VEC4_WIDTH) {
+        (k.n_cols % RowSchedule::VEC4_WIDTH).div_ceil(w.max(1))
+    } else {
+        0
+    };
+    let elems_per_pass = unrolled_groups
+        .saturating_mul(if has_vec4 { RowSchedule::VEC4_WIDTH } else { 1 })
+        .saturating_add(tail_elems);
+    // Prologue hoists one row-base computation per leaf (at most 7 instructions and 5 locals per
+    // outer axis) plus optional cache register pre-initialization.
+    let prologue = BodySize {
+        instructions: rank.saturating_mul(7).saturating_add(4),
+        locals: rank.saturating_mul(5).saturating_add(2),
+    }
+    .times(k.n_leaves)
+    .plus(BodySize {
+        instructions: k.n_leaves.saturating_mul(elems_per_pass),
+        locals: k.n_leaves.saturating_mul(elems_per_pass),
+    });
+    // Per evaluated element: leaf read (scalar or vector lane extract + optional cache write),
+    // packed decode, pointwise chain, and per-element accumulation/store bookkeeping.
+    let per_elem = BodySize {
+        instructions: 6,
+        locals: 5,
+    }
+    .times(k.n_leaves)
+    .plus(PACKED_LANE_READ.times(packed_leaves))
+    .plus(chain)
+    .plus(BodySize {
+        instructions: 10,
+        locals: 6,
+    });
+    let pass = per_elem.times(elems_per_pass).plus(BodySize {
+        instructions: unrolled_groups
+            .saturating_add(tail_elems)
+            .saturating_mul(8)
+            .saturating_add(10),
+        locals: unrolled_groups
+            .saturating_add(tail_elems)
+            .saturating_mul(4)
+            .saturating_add(4),
+    });
+    let reduction = if schedule.multi_row {
+        BodySize {
+            instructions: 4,
+            locals: 2,
+        }
+    } else if schedule.subgroup_reduce {
+        // Up to 5 level-1 + 5 level-2 butterfly shuffles (3 stmts, 2 locals each) plus leader
+        // LDS write/read and index bit ops.
+        BodySize {
+            instructions: 44,
+            locals: 30,
+        }
+    } else {
+        BodySize {
+            instructions: lds_tree_block_count(w)
+                .max(1)
+                .saturating_mul(6)
+                .saturating_add(8) as usize,
+            locals: 5,
+        }
+    };
     let write = BodySize {
         instructions: 12,
         locals: 4,
     };
-    let extra_writes = k.side_outputs.len() + usize::from(k.writes_per_row_scalar(k.output));
+    let extra_writes = k.side_outputs.len().saturating_mul(elems_per_pass)
+        + usize::from(k.writes_per_row_scalar(k.output));
     FIXED
         .plus(BodySize {
             instructions: 0,
             locals: k.n_leaves.saturating_add(k.steps.len()),
         })
+        .plus(prologue)
         .plus(chain)
-        .plus(evaluation.times(reductions.saturating_add(1)))
+        .plus(pass.times(reductions.saturating_add(1)))
         .plus(reduction.times(reductions))
         .plus(write.times(extra_writes))
 }

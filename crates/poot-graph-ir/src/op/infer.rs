@@ -8,9 +8,10 @@ use std::ops::Range;
 use super::{
     ContractionHead, ContractionRows, DType, DTypeClass, DTypeClassExt, ElementwiseBinOp,
     ElementwiseUnOp, ExpertGrouping, ExpertRows, FusedOp, FusedOperand, FusedRegion, FusedStep,
-    LocalId, NonZeroU32, OpClass, OpKind, OperandPrecision, Operands, PackedWeight, RowStep,
-    SampleRule, ScanAttrs, ShapeError, TensorType, broadcast_shapes, infer_attention,
-    infer_block_top_k, infer_selected_attention, infer_stable_rank, reject_i32_region,
+    LocalId, MAX_SIBLINGS, MIN_SIBLINGS, NonZeroU32, OpClass, OpKind, OperandPrecision, Operands,
+    PackedWeight, RowStep, SampleRule, ScanAttrs, ShapeError, SiblingKind, SiblingOutput,
+    TensorType, broadcast_shapes, infer_attention, infer_block_top_k, infer_selected_attention,
+    infer_stable_rank, reject_i32_region,
 };
 
 /// Card 529 (R466-011): reject a `DTypeClass::StorageOnly` or `DTypeClass::Packed` operand of an
@@ -35,9 +36,9 @@ pub(super) fn narrowing_cast(op: FusedOp) -> Option<DType> {
     }
 }
 
-/// Whether a dense contraction read at `precision` takes an activation of `dtype`: f32, or the fragment dtype of a
-/// narrowed read (POOT-1448: [`OperandPrecision::stored_activation`], a value the planner stores narrow because every
-/// reader narrows it).
+/// Whether a contraction read at `precision` takes an activation of `dtype`: f32, or the fragment dtype of a
+/// narrowed read (POOT-1448, POOT-1339: [`OperandPrecision::stored_activation`], a value the planner stores narrow
+/// because every reader narrows it).
 pub(super) fn admits_activation(precision: OperandPrecision, dtype: DType) -> bool {
     dtype == DType::F32 || precision.stored_activation() == Some(dtype)
 }
@@ -140,8 +141,10 @@ impl OpKind {
             OpKind::MatMul { .. } => infer_matmul(ins),
             OpKind::PackedDequant { descriptor } => infer_packed_dequant(ins, descriptor),
             OpKind::PackedContraction {
-                descriptor, rows, ..
-            } => infer_packed_contraction(ins, descriptor, rows),
+                descriptor,
+                rows,
+                precision,
+            } => infer_packed_contraction(ins, descriptor, rows, precision),
             OpKind::PackedRowGather { descriptor } => infer_packed_row_gather(ins, descriptor),
             OpKind::DenseContraction { weight, precision } => {
                 infer_dense_contraction(ins, weight, precision)
@@ -155,6 +158,11 @@ impl OpKind {
             OpKind::ContractionEpilogue { head, region } => {
                 infer_contraction_epilogue(ins, head, region)
             }
+            OpKind::SiblingContraction {
+                kind,
+                output,
+                precision,
+            } => infer_sibling_contraction(ins, kind, output, precision),
             OpKind::IndexedMatMul { rows, .. } => infer_indexed_matmul(ins, rows),
             OpKind::DynamicUpdateSlice { axis } => infer_dynamic_update_slice(ins, axis),
             OpKind::Fused(region) => region.infer(ins),
@@ -664,11 +672,13 @@ fn infer_packed_dequant(
     Ok(TensorType::f32(descriptor.shape().to_vec()))
 }
 
-/// [`OpKind::PackedContraction`]: an F32 activation against a packed weight, by blocks or by expert.
+/// [`OpKind::PackedContraction`]: an activation (F32, or the fragment dtype of a narrowed read) against a packed
+/// weight, by blocks or by expert.
 fn infer_packed_contraction(
     ins: &[TensorType],
     descriptor: &PackedWeight,
     rows: &ContractionRows,
+    precision: &OperandPrecision,
 ) -> Result<TensorType, ShapeError> {
     let lead = rows.leading_operands();
     arity(ins, lead + descriptor.sources().len())?;
@@ -685,7 +695,7 @@ fn infer_packed_contraction(
         }
     }
     let activation = &ins[0];
-    if activation.dtype != DType::F32 {
+    if !admits_activation(*precision, activation.dtype) {
         return Err(ShapeError::PackedContractionDtype {
             operand: "activation",
             actual: activation.dtype,
@@ -937,6 +947,180 @@ fn infer_contraction_epilogue(
     Ok(out)
 }
 
+/// Infer all output types of a [`OpKind::SiblingContraction`]: `[out_0, out_1, .., out_{S-1}]` for
+/// [`SiblingOutput::Separate`] and `[out]` for [`SiblingOutput::Combined`].
+pub(crate) fn sibling_output_types(
+    ins: &[TensorType],
+    kind: &SiblingKind,
+    output: &SiblingOutput,
+    precision: &OperandPrecision,
+) -> Result<Vec<TensorType>, ShapeError> {
+    if !precision.is_exact() {
+        return Err(ShapeError::SiblingContractionPrecision { actual: *precision });
+    }
+    let siblings = output.siblings();
+    if !(MIN_SIBLINGS..=MAX_SIBLINGS).contains(&siblings) {
+        return Err(ShapeError::SiblingContractionCount { siblings });
+    }
+    if let SiblingKind::Packed { descriptors } = kind {
+        if descriptors.len() != siblings {
+            return Err(ShapeError::SiblingContractionDescriptors {
+                expected: siblings,
+                actual: descriptors.len(),
+            });
+        }
+        let first_format = descriptors[0].format();
+        let first_k = descriptors[0].shape()[1];
+        for desc in &descriptors[1..] {
+            if desc.format() != first_format || desc.shape()[1] != first_k {
+                return Err(ShapeError::SiblingContractionFormat {
+                    expected_format: first_format,
+                    expected_k: first_k,
+                    actual_format: desc.format(),
+                    actual_k: desc.shape()[1],
+                });
+            }
+        }
+    }
+    match output {
+        SiblingOutput::Separate { epilogues } => {
+            for region in epilogues.iter().flatten() {
+                if region.n_inputs == 0
+                    || !region.pack.is_empty()
+                    || !region.reads_input(LocalId::new(0))
+                {
+                    return Err(ShapeError::SiblingContractionRegion {
+                        packed: !region.pack.is_empty(),
+                    });
+                }
+            }
+        }
+        SiblingOutput::Combined { siblings, region } => {
+            if region.n_inputs < *siblings
+                || !region.pack.is_empty()
+                || !(0..*siblings).all(|s| region.reads_input(LocalId::new(s)))
+            {
+                return Err(ShapeError::SiblingContractionRegion {
+                    packed: !region.pack.is_empty(),
+                });
+            }
+        }
+    }
+    let weight_ops = kind.weight_operands(siblings);
+    let extra_ops = output.extra_operands();
+    arity(ins, 1 + weight_ops + extra_ops)?;
+
+    let mut head_tys = Vec::with_capacity(siblings);
+    for s in 0..siblings {
+        let range = kind
+            .sibling_weight_range(siblings, s)
+            .ok_or(ShapeError::SiblingContractionCount { siblings })?;
+        let head_ty = match kind {
+            SiblingKind::Dense { weight } => {
+                let pair = [ins[0].clone(), ins[range.start].clone()];
+                infer_dense_contraction(&pair, weight, precision)?
+            }
+            SiblingKind::Packed { descriptors } => {
+                let mut sub = Vec::with_capacity(1 + range.len());
+                sub.push(ins[0].clone());
+                sub.extend_from_slice(&ins[range]);
+                infer_packed_contraction(
+                    &sub,
+                    &descriptors[s],
+                    &ContractionRows::Blocks(1),
+                    precision,
+                )?
+            }
+        };
+        let leading: usize = head_ty.shape[..head_ty.shape.len().saturating_sub(1)]
+            .iter()
+            .product();
+        if leading != 1 {
+            let mut expected = vec![1; head_ty.shape.len().saturating_sub(1)];
+            if let Some(&n) = head_ty.shape.last() {
+                expected.push(n);
+            }
+            return Err(ShapeError::SiblingContractionShape {
+                expected,
+                actual: head_ty.shape,
+            });
+        }
+        head_tys.push(head_ty);
+    }
+
+    match output {
+        SiblingOutput::Separate { epilogues } => {
+            let mut outs = Vec::with_capacity(siblings);
+            for (s, (head_ty, epilogue)) in head_tys.into_iter().zip(epilogues).enumerate() {
+                let out_ty = match epilogue {
+                    None => head_ty,
+                    Some(region) => {
+                        let extra_range =
+                            output.separate_extra_range(weight_ops, s).unwrap_or(0..0);
+                        let mut region_ins = Vec::with_capacity(1 + extra_range.len());
+                        region_ins.push(head_ty.clone());
+                        region_ins.extend_from_slice(&ins[extra_range]);
+                        let out = region.infer(&region_ins)?;
+                        if out.shape != head_ty.shape {
+                            return Err(ShapeError::EpilogueShape {
+                                head: head_ty.shape,
+                                region: out.shape,
+                            });
+                        }
+                        if out.dtype != DType::F32 {
+                            return Err(ShapeError::DtypeOp {
+                                op: "SiblingContraction",
+                                dtype: out.dtype,
+                            });
+                        }
+                        out
+                    }
+                };
+                outs.push(out_ty);
+            }
+            Ok(outs)
+        }
+        SiblingOutput::Combined { region, .. } => {
+            let first_shape = head_tys[0].shape.clone();
+            for head_ty in &head_tys[1..] {
+                if head_ty.shape != first_shape {
+                    return Err(ShapeError::SiblingContractionShape {
+                        expected: first_shape,
+                        actual: head_ty.shape.clone(),
+                    });
+                }
+            }
+            let mut region_ins = head_tys;
+            region_ins.extend_from_slice(&ins[(1 + weight_ops)..]);
+            let out = region.infer(&region_ins)?;
+            if out.shape != first_shape {
+                return Err(ShapeError::EpilogueShape {
+                    head: first_shape,
+                    region: out.shape,
+                });
+            }
+            if out.dtype != DType::F32 {
+                return Err(ShapeError::DtypeOp {
+                    op: "SiblingContraction",
+                    dtype: out.dtype,
+                });
+            }
+            Ok(vec![out])
+        }
+    }
+}
+
+/// [`OpKind::SiblingContraction`]: primary output type (`out_0` for `Separate`, combined output for `Combined`).
+fn infer_sibling_contraction(
+    ins: &[TensorType],
+    kind: &SiblingKind,
+    output: &SiblingOutput,
+    precision: &OperandPrecision,
+) -> Result<TensorType, ShapeError> {
+    let mut outs = sibling_output_types(ins, kind, output, precision)?;
+    Ok(outs.swap_remove(0))
+}
+
 /// [`OpKind::IndexedMatMul`]: each row of `x` against its expert's slab of `w`.
 fn infer_indexed_matmul(ins: &[TensorType], rows: &ExpertRows) -> Result<TensorType, ShapeError> {
     // x[M,K], W[E,K,N], idx[M] -> [M,N]. Each row m contracts x[m] against expert W[idx[m]] (or, grouped,
@@ -1143,6 +1327,7 @@ impl OpKind {
             | Self::StableRank(_)
             | Self::SelectedAttention(_)
             | Self::ContractionEpilogue { .. }
+            | Self::SiblingContraction { .. }
             | Self::Fused(_)
             | Self::FusedRow(_) => OpClass::Composite,
         }
@@ -1193,6 +1378,7 @@ impl OpKind {
             Self::GroupedDenseContraction { .. } => "grouped_dense_contraction",
             Self::DenseRowGather { .. } => "dense_row_gather",
             Self::ContractionEpilogue { .. } => "contraction_epilogue",
+            Self::SiblingContraction { .. } => "sibling_contraction",
             Self::ArgTopK { .. } => "arg_top_k",
             Self::ExpertGroup { .. } => "expert_group",
             Self::IndexedMatMul { .. } => "indexed_matmul",
@@ -1241,6 +1427,26 @@ impl OpKind {
             OpKind::SideOutput { ty, .. } => (ty.shape.len() as u64).checked_mul(WORD),
             OpKind::Fused(region) => fused(region),
             OpKind::ContractionEpilogue { region, .. } => fused(region),
+            OpKind::SiblingContraction { kind, output, .. } => {
+                let kind_bytes = match kind {
+                    SiblingKind::Dense { .. } => 0,
+                    SiblingKind::Packed { descriptors } => {
+                        list(descriptors.len(), std::mem::size_of::<PackedWeight>())?
+                    }
+                };
+                let output_bytes = match output {
+                    SiblingOutput::Separate { epilogues } => {
+                        let mut total =
+                            list(epilogues.len(), std::mem::size_of::<Option<FusedRegion>>())?;
+                        for region in epilogues.iter().flatten() {
+                            total = total.checked_add(fused(region)?)?;
+                        }
+                        total
+                    }
+                    SiblingOutput::Combined { region, .. } => fused(region)?,
+                };
+                kind_bytes.checked_add(output_bytes)
+            }
             OpKind::FusedRow(region) => {
                 let mut total = list(region.steps.len(), std::mem::size_of::<RowStep>())?
                     .checked_add(list(
@@ -1364,6 +1570,29 @@ impl OpKind {
                 region.n_inputs,
                 region.steps.len()
             ),
+            OpKind::SiblingContraction { kind, output, .. } => {
+                let kind_tag = match kind {
+                    SiblingKind::Dense { weight } => format!("{weight:?}").to_lowercase(),
+                    SiblingKind::Packed { descriptors } => match descriptors.first() {
+                        Some(first) => format!("{:?}", first.format()).to_lowercase(),
+                        None => "packed".to_string(),
+                    },
+                };
+                match output {
+                    SiblingOutput::Separate { epilogues } => {
+                        let steps: usize = epilogues.iter().flatten().map(|r| r.steps.len()).sum();
+                        format!(
+                            "sibling_contraction {kind_tag} separate s={} steps={steps}",
+                            epilogues.len()
+                        )
+                    }
+                    SiblingOutput::Combined { siblings, region } => format!(
+                        "sibling_contraction {kind_tag} combined s={siblings} n_in={} steps={}",
+                        region.n_inputs,
+                        region.steps.len()
+                    ),
+                }
+            }
             OpKind::IndexedMatMul { rows, .. } => format!("indexed_matmul{}", rows.label()),
             OpKind::DynamicUpdateSlice { axis } => format!("dyn_update_slice ax={axis}"),
             OpKind::Fused(r) => format!("fused n_in={} steps={}", r.n_inputs, r.steps.len()),

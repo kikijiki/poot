@@ -24,8 +24,8 @@ use crate::contraction::{
     TiledLaunch, TiledWeight, emit_poison, emit_row_expert, tiled_body,
 };
 use crate::emit::{Emit, bin, copy, cu, emit_read_meta};
-use crate::helpers::{ld, local, slice_dtype, slice_f32};
-use crate::precision::ProductRead;
+use crate::helpers::{ld, local, slice_dtype};
+use crate::precision::{ProductRead, stored_ty};
 
 /// The row selection of an indexed packed Gemv: the `ids` buffer and the `metadata` buffer to read it from.
 #[derive(Clone, Copy)]
@@ -132,15 +132,13 @@ pub(super) fn indexed_register_tiled(
     };
     let leaf_count = epilogue.map_or(0, Epilogue::leaf_count);
     let lanes = match epilogue {
-        Some(epilogue) => {
-            epilogue.refuse_narrow_store("packed_contraction")?;
-            epilogue.lanes("packed_contraction")?
-        }
+        Some(epilogue) => epilogue.lanes("packed_contraction")?,
         None => Vec::new(),
     };
+    let store = epilogue.and_then(Epilogue::store);
     let mut params = vec![
         ld(Ty::Unit, false),
-        ld(slice_f32(false), false),
+        ld(slice_dtype(stored_ty(read.activation_stored), false), false),
         ld(slice_dtype(Ty::I32, false), false),
     ];
     params.extend((0..sources).map(|_| ld(slice_dtype(Ty::U32, false), false)));
@@ -148,7 +146,7 @@ pub(super) fn indexed_register_tiled(
         params.extend(lanes.iter().map(|&lane| epilogue.leaf_param(lane)));
     }
     params.push(ld(slice_dtype(Ty::U32, false), false));
-    params.push(ld(slice_f32(true), true));
+    params.push(ld(slice_dtype(stored_ty(store), true), true));
     let words: Vec<Local> = (0..sources as u32).map(|index| local(3 + index)).collect();
     let leaves: Vec<Local> = (0..leaf_count)
         .map(|j| local(3 + (sources + j) as u32))
@@ -496,8 +494,11 @@ mod tests {
             &[depth as u32, out as u32],
             epilogue.map(|(epilogue, _)| epilogue),
             PackedRows::Indexed,
-            poot_graph_ir::OperandPrecision::Exact,
-            poot_target::RoundingConversions::NONE,
+            crate::contraction::TiledRead {
+                precision: poot_graph_ir::OperandPrecision::Exact,
+                activation_stored: None,
+                conversions: poot_target::RoundingConversions::NONE,
+            },
         )
         .unwrap_or_else(|error| panic!("{format:?}: {error}"));
         // The Gemv reads the ids; a tiled schedule reads their grouping in tiles of its rows, over the grouping's
@@ -844,5 +845,355 @@ mod tests {
             unfolded.iter().all(|&v| v != f32::MIN),
             "every output is stored"
         );
+    }
+
+    /// POOT-1339 Option A (KIR interpreter, model-free): `PackedContraction { rows: Indexed }` (`Q8_0` and `Q4_K`)
+    /// with narrowed `f16`/`bf16` activations and a narrow-storing epilogue matches the CPU oracle and the wide
+    /// f32-activation narrowed body across `RegisterTiled` and `FragmentTiled` schedules, including invalid expert ID
+    /// NaN propagation; `M == 1` Gemv refuses narrowed activations and narrow stores.
+    #[test]
+    fn packed_indexed_narrow_activation_and_store_match_cpu_oracle() {
+        use poot_graph_ir::{FragmentDtype, OperandPrecision};
+        use poot_kernel_ir::Ty;
+        use poot_target::{
+            DeviceCaps, FragmentConfig, FragmentLayout, LaneMap, MatrixUnits, Queried,
+            SubgroupSupport,
+        };
+
+        use crate::contraction::{
+            Epilogue, EpilogueInput, EpilogueStep, RegisterTiling, TiledRead, TiledShape,
+        };
+        use crate::fused::FusedScalarOp;
+        use crate::{FloatOp, StagedWeight, TiledRows, WeightLayout};
+
+        let mut caps = DeviceCaps::rocm_default();
+        caps.matrix_units = Queried::Known(MatrixUnits::of([
+            FragmentConfig::m16n16k16(
+                FragmentDtype::F16,
+                FragmentLayout::Declared(LaneMap::Rdna3),
+                32,
+                FragmentConfig::ANY_WAVES,
+                Queried::Known(poot_target::calibration::GFX11_MATRIX_FMA_RATE),
+            ),
+            FragmentConfig::m16n16k16(
+                FragmentDtype::Bf16,
+                FragmentLayout::Declared(LaneMap::Rdna3),
+                32,
+                FragmentConfig::ANY_WAVES,
+                Queried::Known(poot_target::calibration::GFX11_MATRIX_FMA_RATE),
+            ),
+        ]));
+        caps.subgroup = Queried::Known(SubgroupSupport::Present {
+            min_size: 32,
+            max_size: 32,
+        });
+
+        let narrow_epilogue = |dtype: FragmentDtype, rows: usize, out: usize| Epilogue {
+            dt: Ty::F32,
+            out_shape: vec![rows, out],
+            leaves: Vec::new(),
+            steps: vec![EpilogueStep {
+                op: FloatOp::new(FusedScalarOp::Narrow(dtype))
+                    .expect("a narrowing has an f32 form"),
+                inputs: vec![EpilogueInput::Head],
+            }],
+            output: EpilogueInput::Step(0),
+        };
+
+        // M == 1 indexed Gemv refuses narrowed activation storage.
+        for dtype in [FragmentDtype::F16, FragmentDtype::Bf16] {
+            let err = packed_contraction(
+                "indexed_gemv_narrow_act",
+                WeightFormat::Q8_0,
+                GEMV_SCHEDULES[0],
+                &[64, 8, 1, 0, 0, EXPERTS as u32, 32],
+                None,
+                PackedRows::Indexed,
+                TiledRead {
+                    precision: OperandPrecision::Exact,
+                    activation_stored: Some(dtype),
+                    conversions: poot_target::RoundingConversions::NONE,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::KernelGenError::Unsupported {
+                        request: "packed_contraction",
+                        ..
+                    }
+                ),
+                "indexed Gemv must refuse narrow activation {dtype:?}: {err}"
+            );
+        }
+
+        // Exact M == 1 indexed Gemv parity against CPU oracle.
+        for format in [WeightFormat::Q8_0, WeightFormat::Q4_K] {
+            let (out, k) = (8, 256);
+            let case = case(format, out, k);
+            let ids = [1i32];
+            let x: Vec<f32> = (0..k)
+                .map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.05)
+                .collect();
+            let got = launch(
+                &case,
+                GEMV_SCHEDULES[1],
+                (&x, &ids),
+                "indexed_m1_exact",
+                format,
+            );
+            let mut row = vec![0.0f32; k];
+            for (n, &got_n) in got.iter().enumerate().take(out) {
+                case.stack.decode_row(1, n, &mut row).unwrap();
+                let want: f32 = (0..k).map(|c| x[c] * row[c]).sum();
+                assert!(
+                    (got_n - want).abs() <= 1e-3 * want.abs().max(1.0),
+                    "{format:?} M=1 col {n}: {got_n} vs {want}",
+                );
+            }
+        }
+
+        // M > 1 indexed RegisterTiled & FragmentTiled with narrowed f16/bf16 activation and narrow store.
+        let (out, k) = (19, 256);
+        let ids = [
+            0,
+            2,
+            1,
+            -1,
+            0,
+            1,
+            2,
+            0,
+            1,
+            2,
+            EXPERTS as i32,
+            0,
+            2,
+            1,
+            0,
+            2,
+            1,
+            2,
+            0,
+        ];
+        let m = ids.len();
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 11 % 29) as f32 - 14.0) * 0.02 + (i % 7) as f32 * 1.13e-3)
+            .collect();
+
+        for format in [WeightFormat::Q8_0, WeightFormat::Q4_K] {
+            let case = case(format, out, k);
+            for dtype in [FragmentDtype::F16, FragmentDtype::Bf16] {
+                let precision = OperandPrecision::Narrow(dtype);
+                let half_ty = match dtype {
+                    FragmentDtype::F16 => Ty::F16,
+                    FragmentDtype::Bf16 => Ty::BF16,
+                };
+                let epilogue = narrow_epilogue(dtype, m, out);
+                let shape = TiledShape {
+                    blocks: 1,
+                    m_per_block: m,
+                    out_per_block: out,
+                    k,
+                    layout: WeightLayout::Nk,
+                    rows: TiledRows::Grouped {
+                        groups: EXPERTS + 1,
+                        block: 16,
+                    },
+                    narrowed: Some(dtype),
+                    weight: StagedWeight::Packed(format),
+                    activation_bits: crate::activation_bits(Some(dtype)),
+                };
+                let frag = RegisterTiling::choose(shape, &caps).schedule();
+                assert!(
+                    matches!(frag, Schedule::FragmentTiled { .. }),
+                    "{format:?} {dtype:?}: expected FragmentTiled, got {frag:?}"
+                );
+
+                // Verify FragmentTiled body IR: narrowed param/out types, valid KIR, and activation rounding eliminated.
+                let wide_frag = packed_contraction(
+                    "indexed_wide_frag",
+                    format,
+                    frag,
+                    &[k as u32, out as u32],
+                    None,
+                    PackedRows::Indexed,
+                    TiledRead {
+                        precision,
+                        activation_stored: None,
+                        conversions: caps.rounding_conversions,
+                    },
+                )
+                .unwrap();
+                let narrow_frag = packed_contraction(
+                    "indexed_narrow_frag",
+                    format,
+                    frag,
+                    &[k as u32, out as u32],
+                    Some(&epilogue),
+                    PackedRows::Indexed,
+                    TiledRead {
+                        precision,
+                        activation_stored: Some(dtype),
+                        conversions: caps.rounding_conversions,
+                    },
+                )
+                .unwrap();
+                narrow_frag
+                    .verify()
+                    .expect("narrow indexed FragmentTiled verifies");
+                assert_eq!(
+                    narrow_frag.local_ty(crate::helpers::local(1)),
+                    &crate::helpers::slice_dtype(half_ty.clone(), false),
+                    "{format:?} {dtype:?}: indexed FragmentTiled activation param must be {half_ty:?}"
+                );
+                assert_eq!(
+                    narrow_frag.local_ty(crate::helpers::local(narrow_frag.param_count)),
+                    &crate::helpers::slice_dtype(half_ty.clone(), true),
+                    "{format:?} {dtype:?}: indexed FragmentTiled out param must be {half_ty:?}"
+                );
+                let narrow_frag_no_ep = packed_contraction(
+                    "indexed_narrow_frag_no_ep",
+                    format,
+                    frag,
+                    &[k as u32, out as u32],
+                    None,
+                    PackedRows::Indexed,
+                    TiledRead {
+                        precision,
+                        activation_stored: Some(dtype),
+                        conversions: caps.rounding_conversions,
+                    },
+                )
+                .unwrap();
+                let stmt_count = |b: &poot_kernel_ir::Body| -> usize {
+                    b.blocks.iter().map(|bb| bb.statements.len()).sum()
+                };
+                assert!(
+                    stmt_count(&narrow_frag_no_ep) < stmt_count(&wide_frag),
+                    "{format:?} {dtype:?}: narrow indexed activation should eliminate per-element activation rounding ({} vs {})",
+                    stmt_count(&narrow_frag_no_ep),
+                    stmt_count(&wide_frag),
+                );
+
+                // Compute CPU oracle with narrowed operands.
+                let mut oracle = vec![0.0f32; m * out];
+                let mut w_row = vec![0.0f32; k];
+                for (r, &id) in ids.iter().enumerate() {
+                    if !(0..EXPERTS as i32).contains(&id) {
+                        for n in 0..out {
+                            oracle[r * out + n] = f32::NAN;
+                        }
+                        continue;
+                    }
+                    for n in 0..out {
+                        case.stack.decode_row(id as usize, n, &mut w_row).unwrap();
+                        let dot: f32 = (0..k)
+                            .map(|c| {
+                                poot_eval::round_to_fragment(dtype, x[r * k + c])
+                                    * poot_eval::round_to_fragment(dtype, w_row[c])
+                            })
+                            .sum();
+                        oracle[r * out + n] = poot_eval::round_to_fragment(dtype, dot);
+                    }
+                }
+
+                // Execute RegisterTiled in the KIR interpreter against wide body and CPU oracle.
+                let schedule = tiled(2);
+                {
+                    let (tile_rows, tile_cols) = schedule.output_tile().unwrap();
+                    let positions = poot_graph_ir::ExpertGrouping {
+                        rows: m,
+                        experts: EXPERTS,
+                        block: tile_rows,
+                    }
+                    .positions();
+                    let tiles = positions.div_ceil(tile_rows) * out.div_ceil(tile_cols);
+                    let experts = grouping(&ids, tile_rows);
+                    let meta = case.metadata(positions, tiles);
+
+                    let wide = packed_contraction(
+                        "indexed_wide",
+                        format,
+                        schedule,
+                        &[k as u32, out as u32],
+                        None,
+                        PackedRows::Indexed,
+                        TiledRead {
+                            precision,
+                            activation_stored: None,
+                            conversions: caps.rounding_conversions,
+                        },
+                    )
+                    .unwrap();
+                    let narrow = packed_contraction(
+                        "indexed_narrow",
+                        format,
+                        schedule,
+                        &[k as u32, out as u32],
+                        Some(&epilogue),
+                        PackedRows::Indexed,
+                        TiledRead {
+                            precision,
+                            activation_stored: Some(dtype),
+                            conversions: caps.rounding_conversions,
+                        },
+                    )
+                    .unwrap();
+                    narrow.verify().expect("narrow indexed body verifies");
+
+                    let run_body = |body: &poot_kernel_ir::Body, act: Buffer, out_buf: Buffer| {
+                        let mut bufs = vec![act, Buffer::from_i32s(&experts)];
+                        bufs.extend(case.sources.iter().map(|words| Buffer::from_u32s(words)));
+                        bufs.push(Buffer::from_u32s(&meta));
+                        bufs.push(out_buf);
+                        run(body, [tiles as u32, 1, 1], &mut bufs).unwrap();
+                        bufs.pop().unwrap()
+                    };
+
+                    let wide_out = run_body(
+                        &wide,
+                        Buffer::from_f32s(&x),
+                        Buffer::from_f32s(&vec![0.0; m * out]),
+                    )
+                    .to_f32s()
+                    .unwrap();
+                    let narrow_out = run_body(
+                        &narrow,
+                        Buffer::from_halves(half_ty.clone(), &x),
+                        Buffer::from_halves(half_ty.clone(), &vec![0.0; m * out]),
+                    )
+                    .to_halves()
+                    .unwrap();
+
+                    for (idx, ((&g, &w_wide), &w_oracle)) in
+                        narrow_out.iter().zip(&wide_out).zip(&oracle).enumerate()
+                    {
+                        let want_wide = poot_eval::round_to_fragment(dtype, w_wide);
+                        if w_oracle.is_nan() {
+                            assert!(
+                                g.is_nan(),
+                                "{format:?} {dtype:?} {schedule:?} out[{idx}]: expected NaN, got {g}"
+                            );
+                        } else {
+                            assert_eq!(
+                                g.to_bits(),
+                                want_wide.to_bits(),
+                                "{format:?} {dtype:?} {schedule:?} out[{idx}]: narrow {g} vs rounded(wide {w_wide})"
+                            );
+                            let tol = match dtype {
+                                FragmentDtype::F16 => 2e-2,
+                                FragmentDtype::Bf16 => 5e-2,
+                            };
+                            assert!(
+                                (g - w_oracle).abs() <= tol * w_oracle.abs().max(1.0),
+                                "{format:?} {dtype:?} {schedule:?} out[{idx}]: {g} vs oracle {w_oracle}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

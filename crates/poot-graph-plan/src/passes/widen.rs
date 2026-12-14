@@ -62,19 +62,31 @@ pub(crate) fn fuse_widening_casts(g: &Graph) -> Result<Graph, EditError> {
             };
             // The region's local that operand `position` is: a row region's inputs are its operands, an
             // epilogue's local `n >= 1` is the operand after the head's two, and its local 0 is the head.
-            let local = LocalId::new(match &eqn.op {
-                OpKind::FusedRow(_) => position,
+            let target_region = match &eqn.op {
+                OpKind::FusedRow(_) => Some((0usize, LocalId::new(position))),
                 OpKind::ContractionEpilogue { head, .. } if position >= head.operands() => {
-                    position - head.operands() + 1
+                    Some((0usize, LocalId::new(position - head.operands() + 1)))
                 }
-                _ => continue,
-            });
+                OpKind::SiblingContraction { kind, output, .. } => output
+                    .extra_input_at(kind.weight_operands(output.siblings()), position)
+                    .map(|(region_idx, _, local)| (region_idx, local)),
+                _ => None,
+            };
+            let Some((region_idx, local)) = target_region else {
+                continue;
+            };
             let Some((cast, source)) = widened_const(value) else {
                 continue;
             };
             match &mut rewritten.op {
                 OpKind::FusedRow(region) => widen_row_input(region, local, DType::F32),
                 OpKind::ContractionEpilogue { region, .. } => {
+                    widen_region_input(region, local, DType::F32);
+                }
+                OpKind::SiblingContraction { output, .. } => {
+                    let Some(region) = output.region_mut(region_idx) else {
+                        continue;
+                    };
                     widen_region_input(region, local, DType::F32);
                 }
                 _ => unreachable!("only region ops reach the rewrite"),

@@ -513,6 +513,7 @@ fn unsupported(op: &OpKind) -> Capability {
         | OpKind::PackedContraction { .. }
         | OpKind::PackedRowGather { .. }
         | OpKind::ContractionEpilogue { .. }
+        | OpKind::SiblingContraction { .. }
         | OpKind::DenseContraction { .. }
         | OpKind::GroupedDenseContraction { .. }
         | OpKind::DenseRowGather { .. }

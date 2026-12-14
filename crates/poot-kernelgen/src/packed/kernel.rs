@@ -16,14 +16,14 @@ use super::source::Source;
 use crate::KernelGenError;
 use crate::PackedRows;
 use crate::contraction::{
-    BoundEpilogue, Epilogue, GemvActivation, GemvBodyCost, GemvLaunch, GemvParams, GemvRows,
-    LoadDepth, Phased, RunAt, Schedule, StagedWeight, TiledBody, TiledExtents, TiledLaunch,
-    TiledWeight, gemv_body, tiled_body,
+    BoundEpilogue, Epilogue, EpilogueInput, GemvActivation, GemvBodyCost, GemvLaunch, GemvParams,
+    GemvRows, LoadDepth, Phased, RunAt, RunRead, Schedule, SiblingGemvMode, SiblingGemvSpec,
+    SiblingGemvWeights, StagedWeight, TiledBody, TiledExtents, TiledLaunch, TiledRead, TiledWeight,
+    gemv_body, sibling_contraction, tiled_body,
 };
 use crate::emit::{Emit, bin, copy, cu, emit_read_meta};
 use crate::helpers::{Alloc, WeightLayout, elem, guard, ld, local, slice_dtype, slice_f32};
-use crate::precision::{ProductRead, require_exact};
-use poot_graph_ir::OperandPrecision;
+use crate::precision::{ProductRead, require_exact, stored_ty};
 use poot_target::RoundingConversions;
 
 /// What one generated packed kernel computes (dquant.md 3.2).
@@ -177,6 +177,209 @@ pub fn packed_gemv_body_cost(
     cost
 }
 
+/// The cost of one trip of a co-located `Combined` sibling Gemv `schedule` over `siblings` equal-`N` `format`
+/// weights, read off the body it generates ([`GemvBodyCost`]). Checks the combined register budget and workgroup
+/// LDS limit so the planner scores only non-spilling, feasible geometries.
+pub(crate) fn packed_sibling_gemv_body_cost(
+    format: WeightFormat,
+    siblings: usize,
+    schedule: Schedule,
+    caps: &poot_target::DeviceCaps,
+) -> Result<GemvBodyCost, KernelGenError> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    const GENERATOR: &str = "packed_sibling_gemv_body_cost";
+    let Schedule::Gemv {
+        width,
+        unroll,
+        activation,
+        rows,
+        depth,
+        ..
+    } = schedule
+    else {
+        return Err(KernelGenError::Unsupported {
+            request: GENERATOR,
+            reason: "only a Gemv has a trip cost",
+        });
+    };
+    type Key = (
+        WeightFormat,
+        usize,
+        (u32, u32),
+        (GemvActivation, GemvRows, LoadDepth),
+        RoundingConversions,
+        u32,
+        u32,
+    );
+    thread_local! {
+        static COSTS: RefCell<HashMap<Key, Result<GemvBodyCost, KernelGenError>>> = RefCell::new(HashMap::new());
+    }
+    let budget = caps.gemm_launch().register_budget.loop_registers(width);
+    let key = (
+        format,
+        siblings,
+        (width, unroll),
+        (activation, rows, depth),
+        caps.rounding_conversions,
+        budget,
+        caps.lds_bytes,
+    );
+    if let Some(cost) = COSTS.with(|costs| costs.borrow().get(&key).cloned()) {
+        return cost;
+    }
+    let cost = (|| {
+        schedule.require_sibling_gemv_registers(
+            StagedWeight::Packed(format),
+            siblings,
+            caps,
+            GENERATOR,
+        )?;
+        let lds_bytes = (siblings as u64)
+            .saturating_mul(u64::from(rows.get()))
+            .saturating_mul(u64::from(width))
+            .saturating_mul(size_of::<f32>() as u64);
+        if lds_bytes > u64::from(caps.lds_bytes) {
+            return Err(KernelGenError::ExceedsBound {
+                generator: GENERATOR,
+                what: "workgroup LDS bytes for combined sibling Gemv".to_string(),
+                value: lds_bytes as usize,
+                bound: caps.lds_bytes as usize,
+            });
+        }
+        let dummy_epilogue = Epilogue {
+            dt: Ty::F32,
+            out_shape: vec![1, 1],
+            leaves: Vec::new(),
+            steps: Vec::new(),
+            output: EpilogueInput::Head,
+        };
+        let one_lane = Schedule::Gemv {
+            width: 1,
+            cols: 1,
+            unroll,
+            activation,
+            rows,
+            depth,
+        };
+        let body = sibling_contraction(
+            GENERATOR,
+            &SiblingGemvSpec {
+                weights: SiblingGemvWeights::Packed(format),
+                mode: SiblingGemvMode::Combined {
+                    siblings,
+                    n: rows.get() as usize,
+                    epilogue: dummy_epilogue,
+                },
+                schedule: one_lane,
+                k: unroll as usize,
+            },
+            caps,
+        )?;
+        let weight_stride = f64::from(unroll) * f64::from(packed_value_bits(format)) / 8.0;
+        let activation_stride = f64::from(unroll) * size_of::<f32>() as f64;
+        GemvBodyCost::of_trip(&body, weight_stride, activation_stride).ok_or(
+            KernelGenError::Unsupported {
+                request: GENERATOR,
+                reason: "the generated combined sibling Gemv has no K loop",
+            },
+        )
+    })();
+    COSTS.with(|costs| costs.borrow_mut().insert(key, cost.clone()));
+    cost
+}
+
+/// Shared descriptor-driven decode plan for a packed [`SiblingGemvSpec`], serving one [`RunRead`] per sibling weight.
+pub(crate) enum PackedSiblingPlan {
+    Blocks(DecodePlan),
+    Planar(PlanarPlan),
+}
+
+impl PackedSiblingPlan {
+    pub(crate) fn of(
+        format: WeightFormat,
+        conversions: RoundingConversions,
+    ) -> Result<Self, KernelGenError> {
+        let descriptor = format.descriptor();
+        Ok(match descriptor.storage {
+            OperandStorage::Planar(_) => Self::Planar(PlanarPlan::of(&descriptor)?.on(conversions)),
+            OperandStorage::Blocks(_) => Self::Blocks(DecodePlan::of(&descriptor)?.on(conversions)),
+        })
+    }
+
+    pub(crate) fn sources_per_sibling(&self) -> usize {
+        match self {
+            Self::Blocks(_) => 1,
+            Self::Planar(plan) => plan.source_count(),
+        }
+    }
+
+    pub(crate) fn constant_tables(&self) -> Vec<poot_kernel_ir::ConstantTableDecl> {
+        match self {
+            Self::Blocks(plan) => plan.constant_tables(),
+            Self::Planar(_) => Vec::new(),
+        }
+    }
+
+    pub(crate) fn reader(&self, first_param: u32) -> PackedSiblingReader<'_> {
+        let sources: Vec<Source> = (0..self.sources_per_sibling() as u32)
+            .map(|offset| Source::plain(local(first_param + offset)))
+            .collect();
+        PackedSiblingReader {
+            plan: self,
+            sources,
+        }
+    }
+}
+
+/// Per-sibling [`RunRead`] over one packed weight's source buffer parameter(s).
+pub(crate) struct PackedSiblingReader<'a> {
+    plan: &'a PackedSiblingPlan,
+    sources: Vec<Source>,
+}
+
+impl RunRead for PackedSiblingReader<'_> {
+    fn load(&mut self, e: &mut Emit, at: RunAt) -> Vec<Local> {
+        match self.plan {
+            PackedSiblingPlan::Blocks(plan) => {
+                plan.emit_run_load(e, self.sources[0], at.row, at.k0, at.count, at.k)
+            }
+            PackedSiblingPlan::Planar(plan) => plan.emit_run_load(
+                e,
+                PlanarRow {
+                    src: &self.sources,
+                    o: at.row,
+                    k_total: at.k,
+                    out_total: at.out_total,
+                },
+                at.k0,
+                at.count,
+            ),
+        }
+    }
+
+    fn decode(&mut self, e: &mut Emit, at: RunAt, loaded: &[Local]) -> Vec<Local> {
+        match self.plan {
+            PackedSiblingPlan::Blocks(plan) => {
+                plan.emit_run_decode(e, self.sources[0], (at.row, at.k0), at.count, at.k, loaded)
+            }
+            PackedSiblingPlan::Planar(plan) => plan.emit_run_decode(
+                e,
+                PlanarRow {
+                    src: &self.sources,
+                    o: at.row,
+                    k_total: at.k,
+                    out_total: at.out_total,
+                },
+                at.k0,
+                at.count,
+                loaded,
+            ),
+        }
+    }
+}
+
 /// The packed operand load of a [`crate::ContractionSpec`]: `format`'s descriptor-driven decode served to
 /// `schedule`'s loop nest, with `epilogue` applied to each output element's sum before its store. Both the
 /// Gemv and the block-diagonal register-tiled schedule carry an epilogue (its leaves ride between the weight
@@ -184,10 +387,6 @@ pub fn packed_gemv_body_cost(
 /// [`PackedRows::Indexed`] table is a Gemv (decode, per-row ids) or the register-tiled schedule over the rows
 /// grouped by expert (prefill), both with an epilogue. `meta` is the request's metadata; a tiled body reads its
 /// extents from it ([`TiledExtents::of_meta`]).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the format, schedule, rows and epilogue of one body, and how it rounds"
-)]
 pub(crate) fn packed_contraction(
     name: &str,
     format: WeightFormat,
@@ -195,17 +394,23 @@ pub(crate) fn packed_contraction(
     meta: &[u32],
     epilogue: Option<&Epilogue>,
     rows: PackedRows,
-    precision: OperandPrecision,
-    conversions: RoundingConversions,
+    read: TiledRead,
 ) -> Result<Body, KernelGenError> {
+    let TiledRead {
+        precision,
+        activation_stored,
+        conversions,
+    } = read;
     const GENERATOR: &str = "packed_contraction";
     if let Some(epilogue) = epilogue {
-        epilogue.require_f32("packed_contraction")?;
-        epilogue.refuse_narrow_store("packed_contraction")?;
+        epilogue.require_f32(GENERATOR)?;
     }
     // A packed weight is decoded to f32 inside the nest, so a narrowed precision rounds it: decoded
     // directly to the fragment dtype through the device's rounding (POOT-1458).
-    let read = ProductRead::decoded(precision, conversions);
+    let read = ProductRead {
+        activation_stored,
+        ..ProductRead::decoded(precision, conversions)
+    };
     match schedule {
         Schedule::Gemv {
             width,
@@ -216,6 +421,15 @@ pub(crate) fn packed_contraction(
             depth,
         } => {
             require_exact(precision, GENERATOR)?;
+            if activation_stored.is_some() {
+                return Err(KernelGenError::Unsupported {
+                    request: GENERATOR,
+                    reason: "a packed Gemv reads an f32 activation",
+                });
+            }
+            if let Some(epilogue) = epilogue {
+                epilogue.refuse_narrow_store(GENERATOR)?;
+            }
             contraction_gemv(
                 name,
                 format,
@@ -658,13 +872,14 @@ fn contraction_register_tiled(
     };
     let leaf_count = epilogue.map_or(0, Epilogue::leaf_count);
     let lanes = match epilogue {
-        Some(epilogue) => {
-            epilogue.refuse_narrow_store("packed_contraction")?;
-            epilogue.lanes("packed_contraction")?
-        }
+        Some(epilogue) => epilogue.lanes("packed_contraction")?,
         None => Vec::new(),
     };
-    let mut params = vec![ld(Ty::Unit, false), ld(slice_f32(false), false)];
+    let store = epilogue.and_then(Epilogue::store);
+    let mut params = vec![
+        ld(Ty::Unit, false),
+        ld(slice_dtype(stored_ty(read.activation_stored), false), false),
+    ];
     for _ in 0..source_count {
         params.push(ld(slice_dtype(Ty::U32, false), false));
     }
@@ -672,7 +887,7 @@ fn contraction_register_tiled(
         params.extend(lanes.iter().map(|&lane| epilogue.leaf_param(lane)));
     }
     params.push(ld(slice_dtype(Ty::U32, false), false));
-    params.push(ld(slice_f32(true), true));
+    params.push(ld(slice_dtype(stored_ty(store), true), true));
     let sources: Vec<Source> = (0..source_count as u32)
         .map(|idx| Source::plain(local(2 + idx)))
         .collect();
@@ -804,8 +1019,11 @@ mod tile_size_tests {
                     &[],
                     Some(&epilogue),
                     PackedRows::Blocks,
-                    OperandPrecision::Exact,
-                    RoundingConversions::NONE,
+                    TiledRead {
+                        precision: poot_graph_ir::OperandPrecision::Exact,
+                        activation_stored: None,
+                        conversions: RoundingConversions::NONE,
+                    },
                 )
                 .unwrap_or_else(|e| panic!("{format:?} gemv {index}: {e}"));
                 body.verify().expect("gemv blocks>1 silu body verifies");
@@ -845,8 +1063,11 @@ mod tile_size_tests {
                 &meta[..2],
                 Some(&epilogue),
                 PackedRows::Blocks,
-                OperandPrecision::Exact,
-                RoundingConversions::NONE,
+                TiledRead {
+                    precision: poot_graph_ir::OperandPrecision::Exact,
+                    activation_stored: None,
+                    conversions: RoundingConversions::NONE,
+                },
             )
             .unwrap_or_else(|e| panic!("{format:?} tiled: {e}"));
             body.verify().expect("tiled blocks>1 silu body verifies");
@@ -872,6 +1093,344 @@ mod tile_size_tests {
                 &buffers[3].to_f32s().unwrap(),
                 &expected,
             );
+        }
+    }
+
+    /// POOT-1339 Option A (KIR interpreter, model-free): `PackedContraction { rows: Blocks }` (`blocks = 1` and
+    /// `blocks = 2`, `Q8_0` and `Q4_K`) reading narrowed `f16`/`bf16` activations and storing through a narrow
+    /// epilogue matches the CPU oracle and the wide f32-activation narrowed body on both `FragmentTiled` and
+    /// `RegisterTiled` schedules; `M == 1` (`Schedule::Gemv`) refuses narrowed activations and narrow stores while
+    /// exact `M == 1` Gemv matches the CPU oracle.
+    #[test]
+    fn packed_blocks_narrow_activation_and_store_match_cpu_oracle() {
+        use poot_graph_ir::{FragmentDtype, OperandPrecision};
+        use poot_kernel_ir::interp::{Buffer, run};
+        use poot_kernel_ir::test_support::workgroups_covering;
+        use poot_target::{
+            DeviceCaps, FragmentConfig, FragmentLayout, LaneMap, MatrixUnits, Queried,
+            SubgroupSupport,
+        };
+
+        use crate::contraction::{
+            Epilogue, EpilogueInput, EpilogueStep, RegisterTiling, TiledShape,
+        };
+        use crate::fused::FusedScalarOp;
+        use crate::packed::fixtures::{
+            GEMV_SCHEDULES, assert_close, contraction_fixture, pack_words, register_tiled,
+        };
+        use crate::{FloatOp, PackedRows};
+
+        let mut caps = DeviceCaps::rocm_default();
+        caps.matrix_units = Queried::Known(MatrixUnits::of([
+            FragmentConfig::m16n16k16(
+                FragmentDtype::F16,
+                FragmentLayout::Declared(LaneMap::Rdna3),
+                32,
+                FragmentConfig::ANY_WAVES,
+                Queried::Known(poot_target::calibration::GFX11_MATRIX_FMA_RATE),
+            ),
+            FragmentConfig::m16n16k16(
+                FragmentDtype::Bf16,
+                FragmentLayout::Declared(LaneMap::Rdna3),
+                32,
+                FragmentConfig::ANY_WAVES,
+                Queried::Known(poot_target::calibration::GFX11_MATRIX_FMA_RATE),
+            ),
+        ]));
+        caps.subgroup = Queried::Known(SubgroupSupport::Present {
+            min_size: 32,
+            max_size: 32,
+        });
+
+        let narrow_epilogue = |dtype: FragmentDtype, out_shape: Vec<usize>| Epilogue {
+            dt: Ty::F32,
+            out_shape,
+            leaves: Vec::new(),
+            steps: vec![EpilogueStep {
+                op: FloatOp::new(FusedScalarOp::Narrow(dtype))
+                    .expect("a narrowing has an f32 form"),
+                inputs: vec![EpilogueInput::Head],
+            }],
+            output: EpilogueInput::Step(0),
+        };
+
+        // M == 1 Gemv refuses narrowed activation storage and narrow epilogue store, while exact M == 1 matches oracle.
+        for dtype in [FragmentDtype::F16, FragmentDtype::Bf16] {
+            let err_act = packed_contraction(
+                "gemv_narrow_act",
+                WeightFormat::Q8_0,
+                GEMV_SCHEDULES[0],
+                &[64, 8],
+                None,
+                PackedRows::Blocks,
+                TiledRead {
+                    precision: OperandPrecision::Exact,
+                    activation_stored: Some(dtype),
+                    conversions: RoundingConversions::NONE,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err_act,
+                    KernelGenError::Unsupported {
+                        request: "packed_contraction",
+                        ..
+                    }
+                ),
+                "Gemv must refuse narrow activation {dtype:?}: {err_act}"
+            );
+            let ep = narrow_epilogue(dtype, vec![1, 8]);
+            let err_store = packed_contraction(
+                "gemv_narrow_store",
+                WeightFormat::Q8_0,
+                GEMV_SCHEDULES[0],
+                &[64, 8],
+                Some(&ep),
+                PackedRows::Blocks,
+                TiledRead {
+                    precision: OperandPrecision::Exact,
+                    activation_stored: None,
+                    conversions: RoundingConversions::NONE,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err_store,
+                    KernelGenError::Unsupported {
+                        request: "packed_contraction",
+                        ..
+                    }
+                ),
+                "Gemv must refuse narrow store {dtype:?}: {err_store}"
+            );
+        }
+
+        // Exact M == 1 Gemv parity against CPU oracle.
+        for format in [WeightFormat::Q8_0, WeightFormat::Q4_K] {
+            let (k, bytes, activation, expected) = contraction_fixture(format, 2, 1, 12);
+            let words = pack_words(&bytes);
+            let schedule = GEMV_SCHEDULES[1];
+            let body = packed_contraction(
+                &format!("exact_m1_{format:?}"),
+                format,
+                schedule,
+                &[k as u32, 12],
+                None,
+                PackedRows::Blocks,
+                TiledRead {
+                    precision: OperandPrecision::Exact,
+                    activation_stored: None,
+                    conversions: RoundingConversions::NONE,
+                },
+            )
+            .unwrap();
+            let mut buffers = [
+                Buffer::from_f32s(&activation),
+                Buffer::from_u32s(&words),
+                Buffer::from_u32s(&[k as u32, 12]),
+                Buffer::from_f32s(&[0.0; 24]),
+            ];
+            run(
+                &body,
+                workgroups_covering(&body, schedule.grid_threads(2, 1, 12)),
+                &mut buffers,
+            )
+            .unwrap();
+            assert_close(
+                format,
+                "exact m=1 gemv",
+                &buffers[3].to_f32s().unwrap(),
+                &expected,
+            );
+        }
+
+        // M > 1 narrowed activation + narrow store on both RegisterTiled and FragmentTiled, blocks = 1 and 2.
+        for format in [WeightFormat::Q8_0, WeightFormat::Q4_K] {
+            for blocks in [1usize, 2] {
+                let (m_per_block, out_per_block) = (17usize, 19usize);
+                let (k, bytes, raw_act, _) =
+                    contraction_fixture(format, blocks, m_per_block, out_per_block);
+                // Perturb activations so they are not already exact in f16/bf16.
+                let activation: Vec<f32> = raw_act
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| v * 0.1 + (i % 11) as f32 * 1.13e-3)
+                    .collect();
+                let words = pack_words(&bytes);
+                let out_shape = if blocks == 1 {
+                    vec![m_per_block, out_per_block]
+                } else {
+                    vec![blocks, m_per_block, out_per_block]
+                };
+
+                for dtype in [FragmentDtype::F16, FragmentDtype::Bf16] {
+                    let precision = OperandPrecision::Narrow(dtype);
+                    let half_ty = match dtype {
+                        FragmentDtype::F16 => Ty::F16,
+                        FragmentDtype::Bf16 => Ty::BF16,
+                    };
+                    let epilogue = narrow_epilogue(dtype, out_shape.clone());
+                    let shape = TiledShape {
+                        blocks,
+                        m_per_block,
+                        out_per_block,
+                        k,
+                        layout: WeightLayout::Nk,
+                        rows: crate::TiledRows::Dense,
+                        narrowed: Some(dtype),
+                        weight: StagedWeight::Packed(format),
+                        activation_bits: crate::activation_bits(Some(dtype)),
+                    };
+                    let fragment_schedule = RegisterTiling::choose(shape, &caps).schedule();
+                    assert!(
+                        matches!(fragment_schedule, Schedule::FragmentTiled { .. }),
+                        "{format:?} {dtype:?}: expected FragmentTiled, got {fragment_schedule:?}"
+                    );
+
+                    // Verify FragmentTiled body IR: narrowed param/out types, valid KIR, and strictly fewer
+                    // statements than the f32-activation body (activation rounding eliminated).
+                    let wide_frag = packed_contraction(
+                        "wide_frag",
+                        format,
+                        fragment_schedule,
+                        &[k as u32, out_per_block as u32],
+                        None,
+                        PackedRows::Blocks,
+                        TiledRead {
+                            precision,
+                            activation_stored: None,
+                            conversions: caps.rounding_conversions,
+                        },
+                    )
+                    .unwrap();
+                    let narrow_frag = packed_contraction(
+                        "narrow_frag",
+                        format,
+                        fragment_schedule,
+                        &[k as u32, out_per_block as u32],
+                        Some(&epilogue),
+                        PackedRows::Blocks,
+                        TiledRead {
+                            precision,
+                            activation_stored: Some(dtype),
+                            conversions: caps.rounding_conversions,
+                        },
+                    )
+                    .unwrap();
+                    narrow_frag
+                        .verify()
+                        .expect("narrow FragmentTiled body verifies");
+                    assert_eq!(
+                        narrow_frag.local_ty(local(1)),
+                        &slice_dtype(half_ty.clone(), false),
+                        "{format:?} {dtype:?}: FragmentTiled activation param must be {half_ty:?}"
+                    );
+                    assert_eq!(
+                        narrow_frag.local_ty(local(narrow_frag.param_count)),
+                        &slice_dtype(half_ty.clone(), true),
+                        "{format:?} {dtype:?}: FragmentTiled out param must be {half_ty:?}"
+                    );
+                    let stmt_count =
+                        |b: &Body| -> usize { b.blocks.iter().map(|bb| bb.statements.len()).sum() };
+                    // Compare without epilogue so only the activation staging path differs.
+                    let narrow_frag_no_ep = packed_contraction(
+                        "narrow_frag_no_ep",
+                        format,
+                        fragment_schedule,
+                        &[k as u32, out_per_block as u32],
+                        None,
+                        PackedRows::Blocks,
+                        TiledRead {
+                            precision,
+                            activation_stored: Some(dtype),
+                            conversions: caps.rounding_conversions,
+                        },
+                    )
+                    .unwrap();
+                    narrow_frag_no_ep
+                        .verify()
+                        .expect("narrow FragmentTiled (no epilogue) verifies");
+                    assert!(
+                        stmt_count(&narrow_frag_no_ep) < stmt_count(&wide_frag),
+                        "{format:?} {dtype:?}: narrow activation should eliminate per-element activation rounding ({} vs {})",
+                        stmt_count(&narrow_frag_no_ep),
+                        stmt_count(&wide_frag),
+                    );
+
+                    // Execute RegisterTiled in the KIR interpreter against the wide body and CPU oracle.
+                    let schedule = register_tiled(2, k);
+                    let wide = packed_contraction(
+                        "wide",
+                        format,
+                        schedule,
+                        &[k as u32, out_per_block as u32],
+                        None,
+                        PackedRows::Blocks,
+                        TiledRead {
+                            precision,
+                            activation_stored: None,
+                            conversions: caps.rounding_conversions,
+                        },
+                    )
+                    .unwrap();
+                    let narrow = packed_contraction(
+                        "narrow",
+                        format,
+                        schedule,
+                        &[k as u32, out_per_block as u32],
+                        Some(&epilogue),
+                        PackedRows::Blocks,
+                        TiledRead {
+                            precision,
+                            activation_stored: Some(dtype),
+                            conversions: caps.rounding_conversions,
+                        },
+                    )
+                    .unwrap();
+                    narrow.verify().expect("narrow packed blocks body verifies");
+
+                    let (tile_rows, tile_cols) = schedule.output_tile().unwrap();
+                    let tiles = blocks
+                        * m_per_block.div_ceil(tile_rows)
+                        * out_per_block.div_ceil(tile_cols);
+                    let meta = [
+                        k as u32,
+                        out_per_block as u32,
+                        m_per_block as u32,
+                        tiles as u32,
+                        0,
+                    ];
+                    let total_out = blocks * m_per_block * out_per_block;
+
+                    let mut wide_bufs = [
+                        Buffer::from_f32s(&activation),
+                        Buffer::from_u32s(&words),
+                        Buffer::from_u32s(&meta),
+                        Buffer::from_f32s(&vec![0.0; total_out]),
+                    ];
+                    run(&wide, [tiles as u32, 1, 1], &mut wide_bufs).unwrap();
+                    let want = wide_bufs[3].to_f32s().unwrap();
+
+                    let mut narrow_bufs = [
+                        Buffer::from_halves(half_ty.clone(), &activation),
+                        Buffer::from_u32s(&words),
+                        Buffer::from_u32s(&meta),
+                        Buffer::from_halves(half_ty.clone(), &vec![0.0; total_out]),
+                    ];
+                    run(&narrow, [tiles as u32, 1, 1], &mut narrow_bufs).unwrap();
+                    let got = narrow_bufs[3].to_halves().unwrap();
+
+                    for (idx, (g, w)) in got.iter().zip(&want).enumerate() {
+                        assert_eq!(
+                            g.to_bits(),
+                            poot_eval::round_to_fragment(dtype, *w).to_bits(),
+                            "{format:?} blocks={blocks} {dtype:?} {schedule:?} out[{idx}]: {g} vs rounded({w})"
+                        );
+                    }
+                }
+            }
         }
     }
 }

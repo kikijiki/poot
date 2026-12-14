@@ -123,6 +123,15 @@ fn packed_bf16_reader(op: &OpKind, position: usize) -> bool {
             OpKind::ContractionEpilogue { head, region } => position
                 .checked_sub(head.operands() - 1)
                 .is_some_and(|local| local >= 1 && region.widens_input(LocalId::new(local))),
+            OpKind::SiblingContraction { kind, output, .. } => {
+                let siblings = output.siblings();
+                let weight_ops = kind.weight_operands(siblings);
+                (matches!(kind, poot_graph_ir::SiblingKind::Dense { .. })
+                    && (1..=siblings).contains(&position))
+                    || output
+                        .extra_input_at(weight_ops, position)
+                        .is_some_and(|(_, region, local)| region.widens_input(local))
+            }
             _ => false,
         }
 }
@@ -569,9 +578,117 @@ pub(crate) fn fold_dense_bf16_row_gathers(g: &Graph) -> Result<Graph, EditError>
 /// let g = poot_graph_ir::Graph::default();
 /// let _ = poot_graph_plan::lower_nonlast_reduces(&g);
 /// ```
+/// Whether `input` of a non-last-axis `Reduce` (of `rank` dims) is produced by a single-use,
+/// unpinned F32 pointwise equation that `lower_nonlast_reduces` can push its `Transpose` above so
+/// `fuse` sees `Pointwise(View, View) -> Reduce(last)`.
+fn pushable_pointwise_feed(
+    g: &Graph,
+    producer: &ValueTable<Option<usize>>,
+    uses: &ValueTable<usize>,
+    pinned: &HashSet<ValueId>,
+    input: ValueId,
+    rank: usize,
+) -> Option<usize> {
+    let feed_idx = producer[input]?;
+    if uses[input] != 1 || pinned.contains(&input) {
+        return None;
+    }
+    let feed = &g.eqns()[feed_idx];
+    if g.aval(feed.out).dtype != DType::F32 {
+        return None;
+    }
+    let fusable_pointwise = matches!(feed.op, OpKind::Binary(_))
+        || matches!(
+            feed.op,
+            OpKind::Unary(u) if super::fuse::FUSABLE_FLOAT_UNARY_OPS.contains(&u)
+        );
+    if !fusable_pointwise {
+        return None;
+    }
+    let operands_ok = feed.inputs.iter().all(|operand| match operand {
+        Atom::Value(v) => g.aval(*v).dtype == DType::F32 && g.aval(*v).shape.len() <= rank,
+        Atom::Lit(_) => true,
+    });
+    operands_ok.then_some(feed_idx)
+}
+
+/// Exact upper bound on `(values_added, eqns_added)` by [`lower_nonlast_reduces`] on `g`, sharing
+/// the same [`pushable_pointwise_feed`] predicate so `compile`'s pre-pass budget reservation never
+/// disagrees with the pass.
+pub(crate) fn lower_nonlast_growth_counts(g: &Graph) -> (usize, usize) {
+    let n_vals = g.values().len();
+    let mut producer: ValueTable<Option<usize>> = ValueTable::filled(n_vals, None);
+    let mut uses: ValueTable<usize> = ValueTable::filled(n_vals, 0);
+    for (idx, eqn) in g.eqns().iter().enumerate() {
+        producer[eqn.out] = Some(idx);
+        for operand in &eqn.inputs {
+            if let Atom::Value(v) = operand {
+                uses[*v] += 1;
+            }
+        }
+    }
+    let pinned: HashSet<ValueId> = g.pinned_values().collect();
+    let mut values_added = 0usize;
+    let mut eqns_added = 0usize;
+    for eqn in g.eqns() {
+        let OpKind::Reduce { axis, keepdim, .. } = eqn.op else {
+            continue;
+        };
+        let Some(Atom::Value(input)) = eqn.inputs.first().copied() else {
+            continue;
+        };
+        let rank = g.aval(input).shape.len();
+        if axis + 1 >= rank {
+            continue;
+        }
+        let keepdim_extra = usize::from(keepdim);
+        if let Some(feed_idx) = pushable_pointwise_feed(g, &producer, &uses, &pinned, input, rank) {
+            let mut seen: HashSet<ValueId> = HashSet::new();
+            let mut input_ops = 0usize;
+            for operand in &g.eqns()[feed_idx].inputs {
+                if let Atom::Value(v) = operand
+                    && seen.insert(*v)
+                {
+                    let v_rank = g.aval(*v).shape.len();
+                    if v_rank == rank {
+                        input_ops += 1;
+                    } else if v_rank > 0 {
+                        input_ops += 2;
+                    }
+                }
+            }
+            // Replaces 2 eqns (feed + reduce) with `input_ops` + feed_t + reduce (+ optional reshape),
+            // and adds `input_ops` + 1 (feed_t) (+ optional reduced_id) values.
+            let added_v = input_ops.saturating_add(1).saturating_add(keepdim_extra);
+            let added_e = input_ops.saturating_add(keepdim_extra);
+            values_added = values_added.saturating_add(added_v);
+            eqns_added = eqns_added.saturating_add(added_e);
+        } else {
+            let added = 1usize.saturating_add(keepdim_extra);
+            values_added = values_added.saturating_add(added);
+            eqns_added = eqns_added.saturating_add(added);
+        }
+    }
+    (values_added, eqns_added)
+}
+
 pub(crate) fn lower_nonlast_reduces(g: &Graph) -> Result<Graph, EditError> {
+    let n_vals = g.values().len();
+    let mut producer: ValueTable<Option<usize>> = ValueTable::filled(n_vals, None);
+    let mut uses: ValueTable<usize> = ValueTable::filled(n_vals, 0);
+    for (idx, eqn) in g.eqns().iter().enumerate() {
+        producer[eqn.out] = Some(idx);
+        for operand in &eqn.inputs {
+            if let Atom::Value(v) = operand {
+                uses[*v] += 1;
+            }
+        }
+    }
+    let pinned: HashSet<ValueId> = g.pinned_values().collect();
+
     let mut out = g.edit();
     let mut replacements: HashMap<usize, Vec<Eqn>> = HashMap::new();
+    let mut removed: HashSet<usize> = HashSet::new();
 
     for (index, eqn) in g.eqns().iter().enumerate() {
         let OpKind::Reduce { op, axis, keepdim } = eqn.op else {
@@ -607,15 +724,114 @@ pub(crate) fn lower_nonlast_reduces(g: &Graph) -> Result<Graph, EditError> {
         // Nothing is committed until every check passes: the fresh intermediates are appended to
         // a scratch prefix and dropped again on any disagreement.
         let committed_before = out.values().len();
-        let transposed_id = out.push_value(ValueMeta::new(transposed_aval, Storage::Device, None));
+        let mut rebuilt = Vec::with_capacity(6);
+        let mut pushed_feed: Option<usize> = None;
 
-        let mut rebuilt = Vec::with_capacity(3);
-        rebuilt.push(Eqn {
-            op: OpKind::Transpose { perm },
-            inputs: vec![Atom::Value(input)],
-            out: transposed_id,
-            layer: eqn.layer,
-        });
+        // Push `Transpose` above a single-use unpinned F32 pointwise feed (e.g. `Mul(gate, normed)`
+        // in `mean_streams` or `Mul(out, gate_w)` in MoE combine) so `fuse` sees
+        // `Pointwise(View, View) -> Reduce(last)`.
+        let reduce_input_id = if let Some(feed_idx) =
+            pushable_pointwise_feed(g, &producer, &uses, &pinned, input, rank)
+        {
+            let feed = &g.eqns()[feed_idx];
+            let mut transposed_map: HashMap<ValueId, ValueId> = HashMap::new();
+            let mut feed_t_inputs = Vec::with_capacity(feed.inputs.len());
+            let mut feed_t_types = Vec::with_capacity(feed.inputs.len());
+            let mut push_ok = true;
+            for operand in &feed.inputs {
+                match operand {
+                    Atom::Lit(s) => {
+                        feed_t_inputs.push(Atom::Lit(*s));
+                        feed_t_types.push(s.ty());
+                    }
+                    Atom::Value(v) => {
+                        let v_aval = g.aval(*v);
+                        if v_aval.shape.is_empty() {
+                            feed_t_inputs.push(Atom::Value(*v));
+                            feed_t_types.push(v_aval.clone());
+                            continue;
+                        }
+                        if let Some(&t_id) = transposed_map.get(v) {
+                            let t_aval = out.values()[t_id].aval.clone();
+                            feed_t_inputs.push(Atom::Value(t_id));
+                            feed_t_types.push(t_aval);
+                            continue;
+                        }
+                        let (src_id, src_shape) = if v_aval.shape.len() < rank {
+                            let mut aligned = vec![1usize; rank - v_aval.shape.len()];
+                            aligned.extend_from_slice(&v_aval.shape);
+                            let aligned_aval = TensorType::new(aligned.clone(), v_aval.dtype);
+                            let aligned_id =
+                                out.push_value(ValueMeta::new(aligned_aval, Storage::Device, None));
+                            rebuilt.push(Eqn {
+                                op: OpKind::Reshape {
+                                    shape: aligned.clone(),
+                                },
+                                inputs: vec![Atom::Value(*v)],
+                                out: aligned_id,
+                                layer: feed.layer,
+                            });
+                            (aligned_id, aligned)
+                        } else {
+                            (*v, v_aval.shape.clone())
+                        };
+                        let t_shape: Vec<usize> = perm.iter().map(|&p| src_shape[p]).collect();
+                        let t_aval = TensorType::new(t_shape, v_aval.dtype);
+                        let t_id =
+                            out.push_value(ValueMeta::new(t_aval.clone(), Storage::Device, None));
+                        rebuilt.push(Eqn {
+                            op: OpKind::Transpose { perm: perm.clone() },
+                            inputs: vec![Atom::Value(src_id)],
+                            out: t_id,
+                            layer: feed.layer,
+                        });
+                        transposed_map.insert(*v, t_id);
+                        feed_t_inputs.push(Atom::Value(t_id));
+                        feed_t_types.push(t_aval);
+                    }
+                }
+            }
+            if feed.op.infer(&feed_t_types).as_ref() != Ok(&transposed_aval) {
+                push_ok = false;
+            }
+            if push_ok {
+                let feed_t_id = out.push_value(ValueMeta::new(
+                    transposed_aval.clone(),
+                    Storage::Device,
+                    None,
+                ));
+                rebuilt.push(Eqn {
+                    op: feed.op.clone(),
+                    inputs: feed_t_inputs,
+                    out: feed_t_id,
+                    layer: feed.layer,
+                });
+                pushed_feed = Some(feed_idx);
+                feed_t_id
+            } else {
+                rebuilt.clear();
+                out.truncate_values(committed_before);
+                let transposed_id =
+                    out.push_value(ValueMeta::new(transposed_aval, Storage::Device, None));
+                rebuilt.push(Eqn {
+                    op: OpKind::Transpose { perm },
+                    inputs: vec![Atom::Value(input)],
+                    out: transposed_id,
+                    layer: eqn.layer,
+                });
+                transposed_id
+            }
+        } else {
+            let transposed_id =
+                out.push_value(ValueMeta::new(transposed_aval, Storage::Device, None));
+            rebuilt.push(Eqn {
+                op: OpKind::Transpose { perm },
+                inputs: vec![Atom::Value(input)],
+                out: transposed_id,
+                layer: eqn.layer,
+            });
+            transposed_id
+        };
 
         let agreed = if reduced_aval == *out_aval {
             // keepdim=false: dropping the moved axis leaves the original shape, so the reduce
@@ -626,7 +842,7 @@ pub(crate) fn lower_nonlast_reduces(g: &Graph) -> Result<Graph, EditError> {
                     axis: rank - 1,
                     keepdim,
                 },
-                inputs: vec![Atom::Value(transposed_id)],
+                inputs: vec![Atom::Value(reduce_input_id)],
                 out: eqn.out,
                 layer: eqn.layer,
             });
@@ -640,7 +856,7 @@ pub(crate) fn lower_nonlast_reduces(g: &Graph) -> Result<Graph, EditError> {
                     axis: rank - 1,
                     keepdim,
                 },
-                inputs: vec![Atom::Value(transposed_id)],
+                inputs: vec![Atom::Value(reduce_input_id)],
                 out: reduced_id,
                 layer: eqn.layer,
             });
@@ -661,6 +877,9 @@ pub(crate) fn lower_nonlast_reduces(g: &Graph) -> Result<Graph, EditError> {
             out.truncate_values(committed_before);
             continue;
         }
+        if let Some(feed_idx) = pushed_feed {
+            removed.insert(feed_idx);
+        }
         replacements.insert(index, rebuilt);
     }
 
@@ -668,12 +887,13 @@ pub(crate) fn lower_nonlast_reduces(g: &Graph) -> Result<Graph, EditError> {
         g.eqns()
             .iter()
             .enumerate()
-            .flat_map(|(index, eqn)| {
+            .filter_map(|(index, eqn)| {
                 replacements
                     .get(&index)
                     .cloned()
-                    .unwrap_or_else(|| vec![eqn.clone()])
+                    .or_else(|| (!removed.contains(&index)).then(|| vec![eqn.clone()]))
             })
+            .flatten()
             .collect(),
     );
     out.commit()

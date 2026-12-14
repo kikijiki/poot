@@ -129,8 +129,11 @@ fn rows() -> Vec<String> {
             &meta,
             None,
             rows,
-            precision,
-            conversions,
+            crate::contraction::TiledRead {
+                precision,
+                activation_stored: None,
+                conversions,
+            },
         )
     };
     let exact = OperandPrecision::Exact;

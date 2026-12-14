@@ -1213,6 +1213,10 @@ fn imported_kernel_matches_kernelgen_reduce_last() {
             &poot_kernelgen::KernelRequest::Row(poot_kernelgen::RowSpec::ReduceLast {
                 dt: poot_kernel_ir::Ty::F32,
                 op: BinOp::Add,
+                input: poot_kernelgen::ViewOperand {
+                    shape: vec![rows, cols],
+                    layout: poot_kernelgen::Layout::contiguous(&[rows, cols]),
+                },
                 cols,
                 init_bits: 0.0f32.to_bits(),
                 numel: rows,

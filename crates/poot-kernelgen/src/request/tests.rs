@@ -83,6 +83,7 @@ fn display_labels_name_the_family_form_and_dense_gemv_shape() {
                 grid: [64, 1, 1],
                 meta: vec![5120, 17408],
                 precision: poot_graph_ir::OperandPrecision::Exact,
+                activation_stored: None,
             })),
             "contraction:packed:Q5_K:Blocks:w128c2u1:5120x17408".to_string(),
         ),
@@ -1058,6 +1059,7 @@ fn rmsnorm_request(rows: usize, cols: usize, width: usize) -> KernelRequest {
             side_outputs: Vec::new(),
         },
         width,
+        schedule: RowSchedule::SCALAR,
     })
 }
 
@@ -1136,6 +1138,10 @@ fn the_aie_reduction_and_gather_schedules_compute_what_the_grid_bodies_compute()
         KernelRequest::Row(RowSpec::ReduceLast {
             dt: Ty::F32,
             op,
+            input: ViewOperand {
+                shape: vec![rows, cols],
+                layout: Layout::contiguous(&[rows, cols]),
+            },
             cols,
             init_bits: if op == BinOp::Max {
                 f32::NEG_INFINITY.to_bits()
@@ -1266,6 +1272,7 @@ fn the_aie_row_and_gather_schedules_refuse_what_has_no_proved_bound() {
                 side_outputs: Vec::new(),
             },
             width: 1,
+            schedule: RowSchedule::SCALAR,
         })
     };
     let leaf_pair = || {
@@ -1303,6 +1310,10 @@ fn the_aie_row_and_gather_schedules_refuse_what_has_no_proved_bound() {
     let product = KernelRequest::Row(RowSpec::ReduceLast {
         dt: Ty::F32,
         op: BinOp::Mul,
+        input: ViewOperand {
+            shape: vec![3, 4],
+            layout: Layout::contiguous(&[3, 4]),
+        },
         cols: 4,
         init_bits: 1.0f32.to_bits(),
         numel: 3,
@@ -1312,6 +1323,10 @@ fn the_aie_row_and_gather_schedules_refuse_what_has_no_proved_bound() {
     let half = KernelRequest::Row(RowSpec::ReduceLast {
         dt: Ty::BF16,
         op: BinOp::Add,
+        input: ViewOperand {
+            shape: vec![3, 4],
+            layout: Layout::contiguous(&[3, 4]),
+        },
         cols: 4,
         init_bits: 0,
         numel: 3,

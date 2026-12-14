@@ -63,12 +63,22 @@ fn carries_gelu(region: &poot_graph_ir::FusedRegion) -> bool {
     has_exp && has_coeff
 }
 
-/// Count `Fused` regions in `g` that carry the GeGLU GELU.
+/// Count `Fused`, `ContractionEpilogue`, or `SiblingContraction` regions in `g` that carry the GeGLU GELU.
 fn geglu_region_count(g: &poot_graph_ir::Graph) -> usize {
+    use poot_graph_ir::SiblingOutput;
     g.eqns()
         .iter()
         .filter(|e| match &e.op {
-            OpKind::Fused(region) => carries_gelu(region),
+            OpKind::Fused(region)
+            | OpKind::ContractionEpilogue { region, .. }
+            | OpKind::SiblingContraction {
+                output: SiblingOutput::Combined { region, .. },
+                ..
+            } => carries_gelu(region),
+            OpKind::SiblingContraction {
+                output: SiblingOutput::Separate { epilogues },
+                ..
+            } => epilogues.iter().flatten().any(carries_gelu),
             _ => false,
         })
         .count()
@@ -152,7 +162,7 @@ fn gemma2_geglu_fused_decode_matches_the_cpu_oracle_ptx() {
     assert_eq!(
         fused_geglu_count,
         layers,
-        "expected one Fused region carrying the GeGLU Gelu step per layer: {} eqns {:?}",
+        "expected one Fused, ContractionEpilogue, or SiblingContraction region carrying the GeGLU Gelu step per layer: {} eqns {:?}",
         fused.graph().eqns().len(),
         fused
             .graph()

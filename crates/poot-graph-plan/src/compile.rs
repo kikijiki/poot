@@ -179,6 +179,8 @@ pub(crate) enum Rewrite {
     GroupExpertRows,
     /// `fuse_contraction_epilogues`: fold a pointwise tail into the contraction head the generator carries.
     FuseContractionEpilogues,
+    /// `fuse_sibling_contractions`: fuse sibling decode GEMVs sharing one activation into one launch.
+    FuseSiblingContractions,
     /// `fuse_index_casts`: fold an index cast into the kernel step that reads or writes the word.
     FuseIndexCasts,
     /// `store_narrowed_activations`: store a narrow-read value narrow, rounded by the region that computes it.
@@ -205,6 +207,7 @@ impl Target {
                 Rewrite::FitToLimits
                 | Rewrite::GroupExpertRows
                 | Rewrite::FuseContractionEpilogues
+                | Rewrite::FuseSiblingContractions
                 | Rewrite::FuseIndexCasts
                 | Rewrite::StoreNarrowedActivations
                 | Rewrite::RecheckConstants,
@@ -220,6 +223,7 @@ impl Target {
                 Rewrite::FitToLimits
                 | Rewrite::GroupExpertRows
                 | Rewrite::FuseContractionEpilogues
+                | Rewrite::FuseSiblingContractions
                 | Rewrite::FuseIndexCasts
                 | Rewrite::StoreNarrowedActivations
                 | Rewrite::RecheckConstants,
@@ -1310,6 +1314,11 @@ pub(crate) fn run_passes(
             })
         })?;
     }
+    if let Some((backend, caps)) = lowers(Rewrite::FuseSiblingContractions) {
+        pipeline.run("fuse_sibling_contractions", |g| {
+            transform::fuse_sibling_contractions(g, backend, caps)
+        })?;
+    }
     // A target whose row kernels write one row-width value fuses without side outputs or per-row scalar results
     // (POOT-1456): an AIE core binds one output.
     pipeline.run("fuse", |g| transform::fuse(g, target.row_outputs()))?;
@@ -1682,24 +1691,11 @@ struct Growth {
     eqns: usize,
 }
 
-/// What `lower_nonlast_reduces` can add: a non-last-axis `Reduce` becomes a transpose and a reduce, and a
-/// `keepdim` one also a reshape, so one equation and one value more, or two and two.
+/// What `lower_nonlast_reduces` can add: a non-last-axis `Reduce` becomes a transpose (pushed above
+/// a single-use F32 pointwise feed when present) and a last-axis reduce, plus a reshape for `keepdim`.
 fn lower_nonlast_growth(g: &Graph) -> Growth {
-    let added = g
-        .eqns()
-        .iter()
-        .fold(0usize, |added, eqn| match (&eqn.op, eqn.inputs.first()) {
-            (OpKind::Reduce { axis, keepdim, .. }, Some(Atom::Value(input)))
-                if axis + 1 < g.aval(*input).shape.len() =>
-            {
-                added.saturating_add(if *keepdim { 2 } else { 1 })
-            }
-            _ => added,
-        });
-    Growth {
-        values: added,
-        eqns: added,
-    }
+    let (values, eqns) = crate::passes::dtype_widen::lower_nonlast_growth_counts(g);
+    Growth { values, eqns }
 }
 
 /// Whether a pass changed the graph: an equation added, removed, retyped or rewired, or a value added.
@@ -2227,8 +2223,10 @@ mod tests {
     #[test]
     fn compile_folds_a_row_parallel_softmax_past_the_target_x_grid() {
         let b = Builder::for_tests();
+        // 128 rows of 32 columns: above `RowSchedule::MULTI_ROW_MAX_COLS`, so the row-parallel
+        // softmax schedules one workgroup per row (128 workgroups total).
         let x = b
-            .constant("x", TensorType::f32(vec![1, 8, 16, 16]))
+            .constant("x", TensorType::f32(vec![1, 8, 16, 32]))
             .unwrap();
         let out = poot_graph_ir::ops::softmax(&b, x).unwrap();
         let g = b.finish(out).unwrap();
@@ -2494,11 +2492,12 @@ mod tests {
     }
 
     /// Every [`Rewrite`]. The exhaustive `match` fails to compile when a rewrite is added without a row here.
-    fn every_rewrite() -> [Rewrite; 6] {
+    fn every_rewrite() -> [Rewrite; 7] {
         let all = [
             Rewrite::FitToLimits,
             Rewrite::GroupExpertRows,
             Rewrite::FuseContractionEpilogues,
+            Rewrite::FuseSiblingContractions,
             Rewrite::FuseIndexCasts,
             Rewrite::StoreNarrowedActivations,
             Rewrite::RecheckConstants,
@@ -2508,6 +2507,7 @@ mod tests {
                 Rewrite::FitToLimits
                 | Rewrite::GroupExpertRows
                 | Rewrite::FuseContractionEpilogues
+                | Rewrite::FuseSiblingContractions
                 | Rewrite::FuseIndexCasts
                 | Rewrite::StoreNarrowedActivations
                 | Rewrite::RecheckConstants => {}

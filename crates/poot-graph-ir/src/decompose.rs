@@ -14,7 +14,7 @@ use crate::error::BuilderError;
 use crate::graph::{Atom, Graph, ValueId};
 use crate::op::{
     ContractionHead, ContractionRows, FusedOperand, FusedRegion, KeyLayout, KvBound, MaskOperand,
-    OpKind, RowRegion, RowStep, ScanFamily, SinkOperand,
+    OpKind, RowRegion, RowStep, ScanFamily, SiblingKind, SiblingOutput, SinkOperand,
 };
 use crate::ops;
 use crate::packed_source::packed_source_constants;
@@ -68,23 +68,51 @@ pub fn decompose(
     };
     let b = Builder::new(limits);
     // A packed carrier is bound by its role-carrying source name, which the evaluator checks.
-    let carrier_names: Vec<String> = match op {
-        OpKind::PackedContraction { descriptor, .. } => {
-            packed_source_constants("operand", *descriptor)
+    let carrier_names: Vec<Option<String>> = match op {
+        OpKind::PackedContraction {
+            descriptor, rows, ..
+        }
+        | OpKind::ContractionEpilogue {
+            head: ContractionHead::Packed {
+                descriptor, rows, ..
+            },
+            ..
+        } => {
+            let start = rows.leading_operands();
+            let names: Vec<String> = packed_source_constants("operand", *descriptor)
                 .into_iter()
                 .map(|(name, _)| name.as_str().to_owned())
+                .collect();
+            (0..operands.len())
+                .map(|pos| pos.checked_sub(start).and_then(|i| names.get(i)).cloned())
                 .collect()
         }
-        _ => Vec::new(),
+        OpKind::SiblingContraction {
+            kind: SiblingKind::Packed { descriptors },
+            ..
+        } => {
+            let mut names = vec![None; operands.len()];
+            let mut cursor = 1usize;
+            for (s, descriptor) in descriptors.iter().enumerate() {
+                for (name, _) in packed_source_constants(&format!("operand.s{s}"), *descriptor) {
+                    if let Some(slot) = names.get_mut(cursor) {
+                        *slot = Some(name.as_str().to_owned());
+                    }
+                    cursor += 1;
+                }
+            }
+            names
+        }
+        _ => vec![None; operands.len()],
     };
     let inputs: Vec<Traced> = operands
         .iter()
         .enumerate()
         .map(|(position, ty)| {
-            let name = match position.checked_sub(1).and_then(|i| carrier_names.get(i)) {
-                Some(carrier) => carrier.clone(),
-                None => format!("operand.{position}"),
-            };
+            let name = carrier_names
+                .get(position)
+                .and_then(|entry| entry.clone())
+                .unwrap_or_else(|| format!("operand.{position}"));
             b.constant(&name, ty.clone())
         })
         .collect::<Result<_, _>>()?;
@@ -244,6 +272,17 @@ pub fn decompose(
                 None => return Ok(None),
             }
         }
+        OpKind::SiblingContraction {
+            kind,
+            output,
+            precision,
+        } => {
+            let staged = sibling_contraction(&b, kind, output, *precision, &inputs);
+            match ill_typed_is_none(staged)? {
+                Some(result) => result,
+                None => return Ok(None),
+            }
+        }
         OpKind::Fused(region) => match ill_typed_is_none(fused(&b, region, &inputs))? {
             Some(result) => result,
             None => return Ok(None),
@@ -389,6 +428,7 @@ fn packed_contraction(
         let grouped = b.reshape(weight, vec![blocks, out / blocks, k])?;
         b.transpose(grouped, vec![0, 2, 1])?
     };
+    let activation = widened_activation(b, activation)?;
     b.matmul_as(activation, weight, precision)
 }
 
@@ -516,6 +556,88 @@ fn contraction_epilogue(
     Ok(Some(b.commit_append(&mut prepared)?))
 }
 
+/// Decompose one [`OpKind::SiblingContraction`] into primitive equations:
+/// - `Separate`: sibling `0`'s primitive contraction chain, plus `epilogues[0]` if present.
+/// - `Combined`: all `S` siblings' primitive contraction chains, then `region` over `[head_0..head_{S-1}, extras..]`.
+fn sibling_contraction(
+    b: &Builder,
+    kind: &SiblingKind,
+    output: &SiblingOutput,
+    precision: OperandPrecision,
+    inputs: &[Traced],
+) -> Result<Option<Traced>, BuilderError> {
+    let Some(&activation) = inputs.first() else {
+        return Ok(None);
+    };
+    let siblings = output.siblings();
+    let weight_ops = kind.weight_operands(siblings);
+    let stage_head = |s: usize| -> Result<Option<Traced>, BuilderError> {
+        let Some(range) = kind.sibling_weight_range(siblings, s) else {
+            return Ok(None);
+        };
+        let Some(weights) = inputs.get(range) else {
+            return Ok(None);
+        };
+        match kind {
+            SiblingKind::Dense { .. } => {
+                let &[weight] = weights else {
+                    return Ok(None);
+                };
+                let act = widened_activation(b, activation)?;
+                Ok(Some(b.matmul_as(
+                    act,
+                    b.transpose(weight, vec![1, 0])?,
+                    precision,
+                )?))
+            }
+            SiblingKind::Packed { descriptors } => {
+                let Some(&descriptor) = descriptors.get(s) else {
+                    return Ok(None);
+                };
+                Ok(Some(packed_contraction(
+                    b, descriptor, 1, activation, weights, precision,
+                )?))
+            }
+        }
+    };
+    match output {
+        SiblingOutput::Separate { epilogues } => {
+            let Some(head_0) = stage_head(0)? else {
+                return Ok(None);
+            };
+            match epilogues.first().and_then(Option::as_ref) {
+                None => Ok(Some(head_0)),
+                Some(region) => {
+                    let Some(extra_range) = output.separate_extra_range(weight_ops, 0) else {
+                        return Ok(None);
+                    };
+                    let Some(extras) = inputs.get(extra_range) else {
+                        return Ok(None);
+                    };
+                    let mut region_inputs = Vec::with_capacity(1 + extras.len());
+                    region_inputs.push(head_0);
+                    region_inputs.extend_from_slice(extras);
+                    fused(b, region, &region_inputs)
+                }
+            }
+        }
+        SiblingOutput::Combined { siblings, region } => {
+            let mut region_inputs = Vec::with_capacity(region.n_inputs);
+            for s in 0..*siblings {
+                let Some(head) = stage_head(s)? else {
+                    return Ok(None);
+                };
+                region_inputs.push(head);
+            }
+            let Some(extras) = inputs.get((1 + weight_ops)..) else {
+                return Ok(None);
+            };
+            region_inputs.extend_from_slice(extras);
+            fused(b, region, &region_inputs)
+        }
+    }
+}
+
 /// A row region's steps as equations: pointwise steps in place, each reduction a keepdim `Reduce` over
 /// the region's row axis.
 fn fused_row(
@@ -610,10 +732,11 @@ pub(crate) mod tests {
             OpKind::ExpertGroup { .. } => 35,
             OpKind::SideOutput { .. } => 36,
             OpKind::StableRank(_) => 37,
+            OpKind::SiblingContraction { .. } => 38,
         }
     }
 
-    pub(crate) const VARIANTS: usize = 38;
+    pub(crate) const VARIANTS: usize = 39;
 
     /// The epilogue region `(head + bias) + residual`: local 0 the head result, 1 the bias, 2 the residual.
     fn bias_residual_region() -> FusedRegion {
@@ -854,6 +977,52 @@ pub(crate) mod tests {
                     region: bias_residual_region(),
                 },
                 vec![f32(&[2, 3]), f32(&[3, 4]), f32(&[4]), f32(&[2, 4])],
+            ),
+            (
+                OpKind::SiblingContraction {
+                    kind: SiblingKind::Dense {
+                        weight: DType::BF16,
+                    },
+                    output: SiblingOutput::Separate {
+                        epilogues: vec![
+                            Some(FusedRegion {
+                                n_inputs: 2,
+                                steps: vec![step(
+                                    FusedOp::Binary(ElementwiseBinOp::Add),
+                                    vec![local(0), local(1)],
+                                )],
+                                output: LocalId::new(2),
+                                pack: Vec::new(),
+                            }),
+                            None,
+                        ],
+                    },
+                    precision: crate::precision::OperandPrecision::Exact,
+                },
+                vec![
+                    f32(&[1, 4]),
+                    typed(&[3, 4], DType::BF16),
+                    typed(&[5, 4], DType::BF16),
+                    f32(&[3]),
+                ],
+            ),
+            (
+                OpKind::SiblingContraction {
+                    kind: SiblingKind::Packed {
+                        descriptors: vec![packed, packed],
+                    },
+                    output: SiblingOutput::Combined {
+                        siblings: 2,
+                        region: f32_region.clone(),
+                    },
+                    precision: crate::precision::OperandPrecision::Exact,
+                },
+                {
+                    let mut ops = vec![f32(&[1, 32])];
+                    ops.extend(sources.iter().cloned());
+                    ops.extend(sources.iter().cloned());
+                    ops
+                },
             ),
             (OpKind::ArgTopK { k: 2 }, vec![f32(&[2, 5])]),
             (

@@ -1632,6 +1632,11 @@ mod tests {
     ///
     /// Mutation shown RED and restored GREEN on POOT-1739: set `bills_balance = false` for scenario fp's peer ->
     /// `scenario fp failed: scenario fp-peer-spend [seed=1740]: expected outcome "halted", got "completed"`.
+    /// Mutation shown RED and restored GREEN on POOT-1744: drop the figures in `Reconciliation::mismatch_reason`
+    /// -> `expected a halt reason containing "the balance fell by 0.36 USD but the ledger accounts for 0.18
+    /// (tolerance 0.10)", active halts=[Halt { kind: Mismatch, pod_id: None, reason: "plan job-fp: balance
+    /// mismatch", ... }]`; changing a pinned figure (`0.36` -> `0.37`) fails with the same mismatch against the
+    /// live `0.36 USD` reason.
     #[test]
     fn fp_a_same_account_peer_spend_is_caught_at_the_plan_drain() {
         let scenario = Scenario::from_file(&scenario_path("fp-peer-spend.toml")).unwrap();

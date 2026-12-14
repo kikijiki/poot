@@ -836,21 +836,22 @@ fn a_launch_grid_one_workgroup_short_is_caught() {
 }
 
 /// Launch counts, written out. A digest changes whenever anything about a plan does; these numbers are
-/// the ones a reviewer can hold the planner to. One decode step of the two-layer dense qwen2 launches 37
-/// kernels (a token gather, two layers of norm, Q/K/V projections, two rotaries, two cache updates,
-/// attention, output projection, norm and the gate/up/down feed-forward, then the final norm and the
-/// head; the attention states its causal mask by the position, so no launch builds one), and qwen3 adds one
-/// query-norm and one key-norm launch per layer: 37 + 2 * 2 = 41. The counts
+/// the ones a reviewer can hold the planner to. One decode step of the two-layer dense qwen2 launches 28
+/// kernels (a token gather, two layers of norm, fused Q/K/V sibling projection, two rotaries, two cache updates,
+/// attention, output projection, norm, fused gate/up sibling projection and down projection, then the final norm
+/// and the head; the attention states its causal mask by the position, so no launch builds one), and qwen3 adds one
+/// query-norm and one key-norm launch per layer: 28 + 2 * 2 = 32. The counts
 /// are the same on every target because no target here lacks a fusion another has. The same graph takes
 /// far fewer launches than it has equations. Mutation: disable a fusion pass (for example
-/// `fuse_contraction_epilogues`): the launch count rises and the row names the graph and the target.
+/// `fuse_contraction_epilogues` or `fuse_sibling_contractions`): the launch count rises and the row names the graph
+/// and the target.
 #[test]
 fn literal_launch_counts() {
     let registry = registry();
     let corpus = corpus(&registry);
     for (name, launches) in [
-        ("parity.qwen2.decode", 34usize),
-        ("parity.qwen3.decode", 38),
+        ("parity.qwen2.decode", 28usize),
+        ("parity.qwen3.decode", 32),
     ] {
         let graph = corpus
             .iter()

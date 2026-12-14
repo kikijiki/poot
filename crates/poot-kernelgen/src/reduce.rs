@@ -1,40 +1,77 @@
-use crate::helpers::{copy, elem, guard, ld, local, slice_dtype};
+use crate::KernelGenError;
+use crate::fused::{LeafView, OutputSpace, emit_leaf_row_base};
+use crate::helpers::{
+    Alloc, copy, elem, guard, ld, local, row_major_strides, slice_dtype, view_eff_strides,
+};
+use crate::request::ViewOperand;
 use poot_kernel_ir::{
     BasicBlock, BinOp, BlockId, Body, Constant, IndexAxis, Operand, Place, Rvalue, Statement,
     Terminator, Ty,
 };
 
-/// Serial reduce over the last axis: `out[r] = reduce_j x[r*cols + j]` for `cols` columns, storage dtype
-/// `dt`, accumulating in f32 (spec 024): each bf16 element widens to f32, the reduce runs in an f32
-/// accumulator, the result narrows to `dt` on store (byte-identical for `dt = Ty::F32`). `op` is the reduce op (`Add` for sum, `Max`). `init` seeds the accumulator (0.0 for sum,
+/// Serial reduce over the last axis: `out[r] = reduce_j x[row_base(r) + j * col_stride]` for `cols`
+/// columns, reading `input` through its physical [`crate::Layout`] (contiguous or strided view),
+/// storage dtype `dt`, accumulating in f32 (spec 024): each bf16 element widens to f32, the reduce
+/// runs in an f32 accumulator, the result narrows to `dt` on store (byte-identical for `dt = Ty::F32`).
+/// `op` is the reduce op (`Add` for sum, `Max`). `init` seeds the accumulator (0.0 for sum,
 /// a large negative for max). The output length (rows) comes from `Len(out)`; `cols` is baked in (the
 /// reduced extent).
-pub(crate) fn reduce_last_dt(name: &str, dt: Ty, op: BinOp, cols: usize, init: f32) -> Body {
-    // _0 ret, _1 x, _2 out, _3 r(row), _4 rows, _5 r_ok, _6 acc, _7 j, _8 j_lt, _9 base, _10 pos,
-    // _11 v, _12 acc_new, _13 j_new
+pub(crate) fn reduce_last_dt(
+    name: &str,
+    dt: Ty,
+    op: BinOp,
+    input: &ViewOperand,
+    cols: usize,
+    init: f32,
+) -> Result<Body, KernelGenError> {
+    if input.shape.is_empty() {
+        return Err(KernelGenError::BelowMinimum {
+            generator: "reduce_last_dt",
+            what: "input rank".to_string(),
+            value: 0,
+            min: 1,
+        });
+    }
+    if input.layout.strides.len() != input.shape.len() {
+        return Err(KernelGenError::CountMismatch {
+            generator: "reduce_last_dt",
+            what: "input layout stride count".to_string(),
+            expected: input.shape.len(),
+            actual: input.layout.strides.len(),
+        });
+    }
+    let last = input.shape.len() - 1;
+    if input.shape[last] != cols {
+        return Err(KernelGenError::CountMismatch {
+            generator: "reduce_last_dt",
+            what: "input last-axis extent".to_string(),
+            expected: cols,
+            actual: input.shape[last],
+        });
+    }
+
     let bf16 = dt != Ty::F32;
-    let locals = vec![
+    let out_strides = row_major_strides(&input.shape);
+    let (eff, base) = view_eff_strides(&input.shape, &input.shape, &input.layout);
+    let col_stride = if cols <= 1 { 0 } else { eff[last] };
+
+    let mut al = Alloc::new(vec![
         ld(Ty::Unit, false),
         ld(slice_dtype(dt.clone(), false), false),
         ld(slice_dtype(dt.clone(), true), true),
-        ld(Ty::Usize, false),
-        ld(Ty::Usize, false),
-        ld(Ty::Bool, false),
-        ld(Ty::F32, true),
-        ld(Ty::Usize, true),
-        ld(Ty::Bool, false),
-        ld(Ty::Usize, false),
-        ld(Ty::Usize, false),
-        ld(Ty::F32, false),
-        ld(Ty::F32, false),
-        ld(Ty::Usize, false),
-    ];
+    ]);
     let x = local(1);
     let out = local(2);
-    let (row, rows, r_ok, acc, j, j_lt) =
-        (local(3), local(4), local(5), local(6), local(7), local(8));
-    let (base, pos, v, acc_new, j_new) = (local(9), local(10), local(11), local(12), local(13));
-    let cu = |x: usize| Operand::Const(Constant::Usize(x as u64));
+    let row = al.add(Ty::Usize, false);
+    let rows = al.add(Ty::Usize, false);
+    let r_ok = al.add(Ty::Bool, false);
+    let acc = al.add(Ty::F32, true);
+    let j = al.add(Ty::Usize, true);
+    let j_lt = al.add(Ty::Bool, false);
+    let v = al.add(Ty::F32, false);
+    let acc_new = al.add(Ty::F32, false);
+    let j_new = al.add(Ty::Usize, false);
+    let cu = |n: usize| Operand::Const(Constant::Usize(n as u64));
 
     let bb0 = BasicBlock {
         statements: vec![],
@@ -54,15 +91,26 @@ pub(crate) fn reduce_last_dt(name: &str, dt: Ty, op: BinOp, cols: usize, init: f
         ],
         terminator: guard(r_ok, 6, 2), // out-of-bounds row -> bare return (bb6), not the store (bb5)
     };
-    // bb2: acc=init; j=0 -> bb3
+    // bb2: hoist row_base(row) once outside the column loop; acc=init; j=0 -> bb3
+    let mut bb2_stmts = Vec::new();
+    let row_base = emit_leaf_row_base(
+        row,
+        OutputSpace {
+            strides: &out_strides,
+            shape: &input.shape,
+        },
+        cols,
+        LeafView { eff: &eff, base },
+        &mut al,
+        &mut bb2_stmts,
+    );
+    bb2_stmts.push(Statement::Assign(
+        Place::local(acc),
+        Rvalue::Use(Operand::Const(Constant::F32(init))),
+    ));
+    bb2_stmts.push(Statement::Assign(Place::local(j), Rvalue::Use(cu(0))));
     let bb2 = BasicBlock {
-        statements: vec![
-            Statement::Assign(
-                Place::local(acc),
-                Rvalue::Use(Operand::Const(Constant::F32(init))),
-            ),
-            Statement::Assign(Place::local(j), Rvalue::Use(cu(0))),
-        ],
+        statements: bb2_stmts,
         terminator: Terminator::Goto {
             target: BlockId { index: 3 },
         },
@@ -75,40 +123,39 @@ pub(crate) fn reduce_last_dt(name: &str, dt: Ty, op: BinOp, cols: usize, init: f
         )],
         terminator: guard(j_lt, 5, 4),
     };
-    // bb4 (body): base=row*cols; pos=base+j; v=x[pos]; acc=acc op v; j=j+1 -> bb3
+    // bb4 (body): pos = row_base + j * col_stride; v = x[pos]; acc = acc op v; j = j + 1 -> bb3
+    let mut bb4_stmts = Vec::new();
+    let pos = row_base.offset_at_col(j, col_stride, &mut al, &mut bb4_stmts);
+    // widen the (possibly bf16) element to f32 for the f32 accumulate; a no-op for f32.
+    bb4_stmts.push(Statement::Assign(
+        Place::local(v),
+        if bf16 {
+            Rvalue::Cast {
+                to: Ty::F32,
+                operand: copy(elem(x, pos)),
+            }
+        } else {
+            Rvalue::Use(copy(elem(x, pos)))
+        },
+    ));
+    bb4_stmts.push(Statement::Assign(
+        Place::local(acc_new),
+        Rvalue::BinaryOp(op, copy(Place::local(acc)), copy(Place::local(v))),
+    ));
+    bb4_stmts.push(Statement::Assign(
+        Place::local(acc),
+        Rvalue::Use(copy(Place::local(acc_new))),
+    ));
+    bb4_stmts.push(Statement::Assign(
+        Place::local(j_new),
+        Rvalue::BinaryOp(BinOp::Add, copy(Place::local(j)), cu(1)),
+    ));
+    bb4_stmts.push(Statement::Assign(
+        Place::local(j),
+        Rvalue::Use(copy(Place::local(j_new))),
+    ));
     let bb4 = BasicBlock {
-        statements: vec![
-            Statement::Assign(
-                Place::local(base),
-                Rvalue::BinaryOp(BinOp::Mul, copy(Place::local(row)), cu(cols)),
-            ),
-            Statement::Assign(
-                Place::local(pos),
-                Rvalue::BinaryOp(BinOp::Add, copy(Place::local(base)), copy(Place::local(j))),
-            ),
-            // widen the (possibly bf16) element to f32 for the f32 accumulate; a no-op for f32.
-            Statement::Assign(
-                Place::local(v),
-                if bf16 {
-                    Rvalue::Cast {
-                        to: Ty::F32,
-                        operand: copy(elem(x, pos)),
-                    }
-                } else {
-                    Rvalue::Use(copy(elem(x, pos)))
-                },
-            ),
-            Statement::Assign(
-                Place::local(acc_new),
-                Rvalue::BinaryOp(op, copy(Place::local(acc)), copy(Place::local(v))),
-            ),
-            Statement::Assign(Place::local(acc), Rvalue::Use(copy(Place::local(acc_new)))),
-            Statement::Assign(
-                Place::local(j_new),
-                Rvalue::BinaryOp(BinOp::Add, copy(Place::local(j)), cu(1)),
-            ),
-            Statement::Assign(Place::local(j), Rvalue::Use(copy(Place::local(j_new)))),
-        ],
+        statements: bb4_stmts,
         terminator: Terminator::Goto {
             target: BlockId { index: 3 },
         },
@@ -132,7 +179,12 @@ pub(crate) fn reduce_last_dt(name: &str, dt: Ty, op: BinOp, cols: usize, init: f
         statements: vec![],
         terminator: Terminator::Return,
     };
-    Body::new(name, 2, locals, vec![bb0, bb1, bb2, bb3, bb4, bb5, bb6])
+    Ok(Body::new(
+        name,
+        2,
+        al.locals,
+        vec![bb0, bb1, bb2, bb3, bb4, bb5, bb6],
+    ))
 }
 
 #[cfg(test)]

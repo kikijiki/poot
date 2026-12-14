@@ -17,6 +17,7 @@ mod indexed;
 #[cfg(test)]
 mod invariant;
 mod probe;
+mod sibling;
 mod tiled;
 
 pub use aie::{
@@ -30,16 +31,20 @@ pub(crate) use aie::{
 use cost::ContractionCost;
 pub use cost::GemvShape;
 pub use dense::DenseTiledWeight;
-pub(crate) use dense::{TiledRead, dense_contraction, dense_tiled_contraction};
+pub(crate) use dense::{
+    TiledRead, dense_contraction, dense_gemv_body_cost, dense_tiled_contraction,
+};
 pub(crate) use epilogue::{BoundEpilogue, emit_epilogue};
 pub use epilogue::{Epilogue, EpilogueInput, EpilogueLeaf, EpilogueStep};
-pub(crate) use gemv::{GemvLaunch, GemvParams, Phased, RunAt, gemv_body};
+pub(crate) use gemv::{GemvLaunch, GemvParams, Phased, RunAt, RunRead, gemv_body};
 pub use gemv_cost::{GemvBodyCost, WarpLaneMap};
 pub(crate) use indexed::{
     META_EXPERTS, META_N, META_PACKED_SLAB_WORDS, RowExpert, emit_poison, emit_row_expert,
     indexed_contraction,
 };
 pub use probe::{Feasibility, SpillCheck};
+pub(crate) use sibling::sibling_contraction;
+pub use sibling::{SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights};
 #[cfg(any(test, feature = "test-support"))]
 pub use {
     cost::CostTerms,
@@ -448,7 +453,7 @@ impl StagedWeight {
     /// counts one register per element beside what its loads carry, where `held_run` counts the word pair its
     /// reads of an element's code address (gfx1151: 124 to 125 VGPRs at run 32, `held_run` 66 of them per row). `None`
     /// for a format the decode emitter cannot state.
-    fn in_flight_run(self, run: usize) -> Option<u32> {
+    pub(super) fn in_flight_run(self, run: usize) -> Option<u32> {
         let held = self.held_run(run)?;
         match self {
             Self::Packed(format)
@@ -469,7 +474,7 @@ impl StagedWeight {
     /// The 32-bit registers one run of `run` weight values carries from its loads to its decode in a Gemv trip, which a
     /// pipeline of depth `d` keeps `d` of: a dense run its bits; a packed run what its loads return
     /// ([`crate::packed_run_carried_registers`]). `None` for a format the decode emitter cannot state.
-    fn carried_run(self, run: usize) -> Option<u32> {
+    pub(super) fn carried_run(self, run: usize) -> Option<u32> {
         match self {
             Self::Dense { bits } => Some((run as u32 * bits).div_ceil(32)),
             Self::Packed(format) => crate::packed::packed_run_carried_registers(format, run).ok(),

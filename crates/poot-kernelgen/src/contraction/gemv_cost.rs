@@ -50,6 +50,26 @@ pub struct GemvBodyCost {
 }
 
 impl GemvBodyCost {
+    /// The cost of one trip of a dense decode Gemv `schedule` over `weight`, enforcing the loop register budget.
+    pub fn of_dense(
+        weight: poot_target::BufferStorage,
+        schedule: super::Schedule,
+        caps: &poot_target::DeviceCaps,
+    ) -> Result<Self, crate::KernelGenError> {
+        super::dense_gemv_body_cost(weight, schedule, caps)
+    }
+
+    /// The cost of one trip of a co-located `Combined` packed sibling Gemv `schedule` over `siblings` equal-`N`
+    /// `format` weights, enforcing the combined register budget and workgroup LDS limit.
+    pub fn of_packed_sibling(
+        format: poot_quant::WeightFormat,
+        siblings: usize,
+        schedule: super::Schedule,
+        caps: &poot_target::DeviceCaps,
+    ) -> Result<Self, crate::KernelGenError> {
+        crate::packed::packed_sibling_gemv_body_cost(format, siblings, schedule, caps)
+    }
+
     /// The cost of the `K` loop of `body`, a Gemv (parameters `(unit, activation, sources.., metadata, out)`): its first
     /// back edge closes the loop, and the blocks from its head to that edge are one trip (the guard, the prefetch of a
     /// deeper pipeline, the decode and the sums). The element-by-element tail loop that follows is not a trip.

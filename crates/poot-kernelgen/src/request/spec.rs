@@ -5,8 +5,8 @@ use super::{
     DenseTiledWeight, DeviceCaps, ELEMENTWISE_2D_WORKGROUP_SIZE, ElementKind, Epilogue,
     FragmentDtype, FragmentOperand, FusedInput, FusedKernel, GemvActivation, KernelGenError,
     LaneStorage, Layout, MovementSpec, OperandPrecision, PackedKernelSpec, RowKernel, Rvalue,
-    ScanSpec, Schedule, StableRankSpec, Statement, Ty, WeightFormat, WeightLayout, WmmaDtype,
-    WmmaShape, with,
+    ScanSpec, Schedule, SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights, StableRankSpec,
+    Statement, Ty, WeightFormat, WeightLayout, WmmaDtype, WmmaShape, with,
 };
 
 /// A launch: the total thread grid `[x, y, z]` and the optional read-only `u32` metadata buffer a body
@@ -414,6 +414,41 @@ impl KernelRequest {
                     schedule_label(&packed.schedule)
                 )
             }
+            Self::Contraction(ContractionSpec::SiblingGemv(spec)) => {
+                let weight = match spec.weights {
+                    SiblingGemvWeights::Dense(storage) => format!("{storage}"),
+                    SiblingGemvWeights::Packed(format) => format!("{format:?}"),
+                };
+                let launch = schedule_label(&spec.schedule);
+                match &spec.mode {
+                    SiblingGemvMode::Separate { ns, epilogues } => {
+                        let ns_label = ns
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("+");
+                        let steps: usize = epilogues.iter().flatten().map(|e| e.steps.len()).sum();
+                        let epilogue = if steps > 0 {
+                            format!(":epilogue{steps}")
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "contraction:sibling_gemv:separate:{weight}:{launch}:{}x({ns_label}){epilogue}",
+                            spec.k
+                        )
+                    }
+                    SiblingGemvMode::Combined {
+                        siblings,
+                        n,
+                        epilogue,
+                    } => format!(
+                        "contraction:sibling_gemv:combined{siblings}:{weight}:{launch}:{}x{n}:epilogue{}",
+                        spec.k,
+                        epilogue.steps.len()
+                    ),
+                }
+            }
             Self::Contraction(spec) => format!("contraction:{}", spec.form()),
             other => other.family().to_string(),
         }
@@ -456,6 +491,10 @@ impl KernelRequest {
     pub fn side_writes(&self) -> usize {
         match self {
             Self::Row(RowSpec::Fused { kernel, .. }) => kernel.side_outputs.len(),
+            Self::Contraction(ContractionSpec::SiblingGemv(spec)) => match &spec.mode {
+                SiblingGemvMode::Separate { ns, .. } => ns.len().saturating_sub(1),
+                SiblingGemvMode::Combined { .. } => 0,
+            },
             _ => 0,
         }
     }
@@ -637,6 +676,72 @@ pub struct PointwiseSpec {
     pub form: PointwiseForm,
 }
 
+/// Fast-path schedule knobs for [`RowSpec::Fused`]: whether reductions use a two-level subgroup
+/// shuffle + small LDS combine, whether aligned contiguous `f32` leaves are read in 4-element
+/// vectors, the per-lane iteration ceiling for register-caching reused input leaves across
+/// reduce -> output passes, and whether narrow rows pack multiple independent rows per workgroup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RowSchedule {
+    /// Reduce within each 32-lane subgroup via `Rvalue::SubgroupShuffleXor` and combine across
+    /// subgroups through small LDS (`<= 2` barriers per reduction) instead of a full `log2(width)`
+    /// LDS tree. Requires `width` to be a power of two in `32..=1024`.
+    pub subgroup_reduce: bool,
+    /// Vector width for aligned contiguous `f32` leaves (`1` = scalar, `4` = `Vec4`).
+    pub vec_width: usize,
+    /// Maximum iterations per lane for which reused input leaves are register-cached across the
+    /// first reduction pass and subsequent passes (`0` disables caching).
+    pub cache_max_iters: usize,
+    /// Multi-row-per-workgroup schedule: each lane of the `width`-thread workgroup owns one whole
+    /// row (`row = (gy * x_groups + gx) * width + lane`), executing reductions serially in
+    /// registers with zero LDS and zero barriers. Used for narrow reductions across many rows
+    /// (`n_cols <= MULTI_ROW_MAX_COLS`, `num_rows >= MULTI_ROW_MIN_ROWS`).
+    pub multi_row: bool,
+}
+
+impl RowSchedule {
+    /// Baseline scalar schedule with LDS tree reduction and no register caching (AIE `width = 1`
+    /// and conservative fallback paths).
+    pub const SCALAR: Self = Self {
+        subgroup_reduce: false,
+        vec_width: 1,
+        cache_max_iters: 0,
+        multi_row: false,
+    };
+
+    /// Maximum reduction extent (`n_cols`) eligible for multi-row-per-workgroup scheduling.
+    pub const MULTI_ROW_MAX_COLS: usize = 16;
+
+    /// Minimum row count (`num_rows`) required for multi-row-per-workgroup scheduling.
+    pub const MULTI_ROW_MIN_ROWS: usize = 64;
+
+    /// Workgroup width (rows per workgroup) for multi-row-per-workgroup scheduling.
+    pub const MULTI_ROW_WG_SIZE: usize = 64;
+
+    /// Default per-lane iteration ceiling for register-caching reused input leaves.
+    pub const DEFAULT_CACHE_MAX_ITERS: usize = 8;
+
+    /// Vector group width for `Vec4` row loads (four `f32` elements = 16 bytes).
+    pub const VEC4_WIDTH: usize = 4;
+
+    /// Whether a leaf with `leaf_shape`/`leaf_layout` and `storage` read against `row_shape` is
+    /// guaranteed contiguous along the last axis and 16-byte (`4`-element) aligned at every row
+    /// start for `Vec4` row loads.
+    pub fn leaf_vec4_aligned(
+        row_shape: &[usize],
+        leaf_shape: &[usize],
+        leaf_layout: &Layout,
+        storage: BufferStorage,
+    ) -> bool {
+        crate::fused::row_leaf_vec4_aligned(row_shape, leaf_shape, leaf_layout, storage)
+    }
+}
+
+impl Default for RowSchedule {
+    fn default() -> Self {
+        Self::SCALAR
+    }
+}
+
 /// A row-wise fused region or a last-axis reduction.
 #[derive(Clone, Debug, Hash)]
 pub enum RowSpec {
@@ -653,6 +758,8 @@ pub enum RowSpec {
         kernel: RowKernel,
         /// Lanes per workgroup, one workgroup per row.
         width: usize,
+        /// Fast-path schedule knobs (subgroup reduction, vector read width, register cache ceiling).
+        schedule: RowSchedule,
     },
     /// A last-axis reduction over `cols`, one thread per output element.
     ReduceLast {
@@ -660,6 +767,8 @@ pub enum RowSpec {
         dt: Ty,
         /// The reduction operator.
         op: BinOp,
+        /// The input tensor's logical shape and physical layout (strided view or contiguous).
+        input: ViewOperand,
         /// The last-axis extent reduced per output element.
         cols: usize,
         /// The `f32` bit pattern of the reduction's initial value.
@@ -779,6 +888,9 @@ pub enum ContractionSpec {
     /// A contraction over a stacked `[E, K, N]` weight whose output row `m` reads expert slab `ids[m]`
     /// ([`IndexedContraction`]).
     Indexed(IndexedContraction),
+    /// Horizontal sibling decode GEMV (`M == 1`) over `S` (`2..=8`) separate resident weights sharing one activation
+    /// vector ([`SiblingGemvSpec`], POOT-1756).
+    SiblingGemv(SiblingGemvSpec),
     /// `C += A @ B` over F32, one thread per output element: one run of `K` of a contraction cut along `K`, adding
     /// to the partial sums `C` holds (an AIE core's streamed tile program, [`crate::aie_contraction_schedule`]).
     Accumulate {
@@ -890,6 +1002,7 @@ impl ContractionSpec {
             | Self::Packed(_)
             | Self::Indexed(_) => true,
             Self::AttnScoresVGemv { .. }
+            | Self::SiblingGemv(_)
             | Self::Accumulate { .. }
             | Self::AieScalarTransposed { .. }
             | Self::AieFragment(_) => false,
@@ -905,6 +1018,7 @@ impl ContractionSpec {
             Self::DenseTiled(_) => "dense_tiled",
             Self::Packed(_) => "packed",
             Self::Indexed(_) => "indexed",
+            Self::SiblingGemv(_) => "sibling_gemv",
             Self::Accumulate { .. } => "accumulate",
             Self::AieScalarTransposed { .. } => "aie_scalar_transposed",
             Self::AieFragment(_) => "aie_fragment",
@@ -956,6 +1070,9 @@ pub struct PackedContraction {
     pub meta: Vec<u32>,
     /// How the activation and the decoded weight are read.
     pub precision: OperandPrecision,
+    /// The fragment dtype the activation buffer holds its values in, when the planner stored the activation narrow
+    /// because every reader narrows it to that dtype (POOT-1448, POOT-1339); `None` for an f32 activation.
+    pub activation_stored: Option<FragmentDtype>,
 }
 
 /// How a [`PackedContraction`]'s output rows meet the packed weight's rows.

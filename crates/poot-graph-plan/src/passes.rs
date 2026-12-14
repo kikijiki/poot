@@ -44,6 +44,7 @@ mod range_check;
 mod routed_experts;
 mod selection;
 mod sharding;
+mod sibling;
 mod slice_concat;
 pub(crate) mod stage_split;
 mod widen;
@@ -78,6 +79,7 @@ pub(crate) use range_check::check_f16_ranges;
 pub(crate) use selection::form_selection;
 pub(crate) use sharding::expand_ranks;
 pub use sharding::{ShardRule, shard};
+pub(crate) use sibling::fuse_sibling_contractions;
 pub(crate) use stage_split::{
     BoundaryDescriptor, CutSite, StageAssignment, StageSplit, StageSplitError, split_stages,
 };

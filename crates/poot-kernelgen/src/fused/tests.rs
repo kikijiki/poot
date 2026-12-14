@@ -35,6 +35,7 @@ fn a_narrowed_row_output_is_stored_rounded_once() {
             RowGrid {
                 width: w,
                 x_groups: 1,
+                schedule: RowSchedule::SCALAR,
             },
             RoundingConversions::NONE,
         )
@@ -162,6 +163,7 @@ fn fused_row_kernels_emit_valid_nvptx() {
         RowGrid {
             width: 4,
             x_groups: 1,
+            schedule: RowSchedule::SCALAR,
         },
         RoundingConversions::F16,
     )
@@ -343,6 +345,7 @@ fn fused_row_parallel_matches_serial_rmsnorm() {
         RowGrid {
             width: w,
             x_groups: 1,
+            schedule: RowSchedule::SCALAR,
         },
         RoundingConversions::NONE,
     )
@@ -415,6 +418,7 @@ fn fused_row_parallel_matches_serial_softmax() {
         RowGrid {
             width: w,
             x_groups: 1,
+            schedule: RowSchedule::SCALAR,
         },
         RoundingConversions::NONE,
     )
@@ -704,27 +708,147 @@ fn row_size_bounds_the_generated_row_bodies() {
             .collect();
         let leaves: Vec<&[usize]> = leaf_shapes.iter().map(Vec::as_slice).collect();
         let layouts: Vec<Layout> = leaves.iter().map(|s| Layout::contiguous(s)).collect();
-        for w in [1usize, 2, 7, 64, 128, 256] {
-            let body = fused_row_parallel_views(
-                "k",
-                &out_shape,
-                &leaves,
-                &layouts,
-                &k,
-                RowGrid {
-                    width: w,
-                    x_groups: 1,
-                },
-                RoundingConversions::NONE,
-            )
-            .unwrap();
-            let (built, bound) = (BodySize::of(&body), row_size(&k, 2, w));
-            assert!(
-                built.instructions <= bound.instructions && built.locals <= bound.locals,
-                "{name} w={w}: bound {bound:?} is under the built body {built:?}"
-            );
+        for w in [1usize, 2, 7, 32, 64, 128, 256, 512, 1024] {
+            let schedules = if w >= 32 && w.is_power_of_two() {
+                vec![
+                    RowSchedule::SCALAR,
+                    RowSchedule {
+                        subgroup_reduce: true,
+                        vec_width: 1,
+                        cache_max_iters: RowSchedule::DEFAULT_CACHE_MAX_ITERS,
+                        multi_row: false,
+                    },
+                    RowSchedule {
+                        subgroup_reduce: true,
+                        vec_width: RowSchedule::VEC4_WIDTH,
+                        cache_max_iters: RowSchedule::DEFAULT_CACHE_MAX_ITERS,
+                        multi_row: false,
+                    },
+                    RowSchedule {
+                        subgroup_reduce: false,
+                        vec_width: 1,
+                        cache_max_iters: 0,
+                        multi_row: true,
+                    },
+                ]
+            } else {
+                vec![RowSchedule::SCALAR]
+            };
+            for schedule in schedules {
+                let body = fused_row_parallel_views(
+                    "k",
+                    &out_shape,
+                    &leaves,
+                    &layouts,
+                    &k,
+                    RowGrid {
+                        width: w,
+                        x_groups: 1,
+                        schedule,
+                    },
+                    RoundingConversions::NONE,
+                )
+                .unwrap();
+                let (built, bound) = (BodySize::of(&body), row_size(&k, 2, w, schedule));
+                assert!(
+                    built.instructions <= bound.instructions && built.locals <= bound.locals,
+                    "{name} w={w} schedule={schedule:?}: bound {bound:?} is under the built body {built:?}"
+                );
+            }
         }
     }
+}
+
+/// Static context for the serial test-only row emitter [`fused_row_views`].
+struct RowCtx<'a> {
+    k: &'a RowKernel,
+    kind: &'a [RowKind],
+    leaf_eff: &'a [Vec<usize>],
+    leaf_base: &'a [usize],
+    lanes: &'a [WeightLane],
+    out_strides: &'a [usize],
+    out_shape: &'a [usize],
+    scalar_reg: &'a [Option<Local>],
+    conversions: RoundingConversions,
+}
+
+fn emit_row_value(
+    ctx: &RowCtx<'_>,
+    local: usize,
+    i_local: Local,
+    al: &mut Alloc,
+    stmts: &mut Vec<Statement>,
+    memo: &mut HashMap<usize, Local>,
+) -> Result<Local, KernelGenError> {
+    if let Some(&l) = memo.get(&local) {
+        return Ok(l);
+    }
+    let n = ctx.k.n_leaves;
+    let res = if local < n {
+        let off = al.add(Ty::Usize, true);
+        emit_leaf_offset(
+            LeafView {
+                eff: &ctx.leaf_eff[local],
+                base: ctx.leaf_base[local],
+            },
+            OutputSpace {
+                strides: ctx.out_strides,
+                shape: ctx.out_shape,
+            },
+            OffsetLocals {
+                index: i_local,
+                offset: off,
+            },
+            al,
+            stmts,
+        );
+        let v = al.add(Ty::F32, false);
+        stmts.extend(ctx.lanes[local].read(al, ctx.conversions, local_for_leaf(local), off, v));
+        v
+    } else if ctx.kind[local] == RowKind::Scalar {
+        ctx.scalar_reg[local].expect("scalar value computed before use")
+    } else {
+        let RowOp::Pointwise { op, inputs } = &ctx.k.steps[local - n] else {
+            unreachable!("a Row-kind step must be Pointwise");
+        };
+        let mut operands = Vec::with_capacity(inputs.len());
+        for inp in inputs {
+            operands.push(match inp {
+                FusedInput::Leaf(j) => copy(Place::local(emit_row_value(
+                    ctx,
+                    j.index(),
+                    i_local,
+                    al,
+                    stmts,
+                    memo,
+                )?)),
+                FusedInput::Step(s) => copy(Place::local(emit_row_value(
+                    ctx,
+                    n + s.index(),
+                    i_local,
+                    al,
+                    stmts,
+                    memo,
+                )?)),
+                FusedInput::Lit(c) => Operand::Const(Constant::F32(*c)),
+                FusedInput::LitI32(_) | FusedInput::LeafLane { .. } => {
+                    return Err(foreign_row_operand(inp));
+                }
+            });
+        }
+        let out = al.add(Ty::F32, false);
+        emit_scalar_op(
+            out,
+            FloatOp::new(*op)?,
+            &operands,
+            ctx.conversions,
+            al,
+            stmts,
+        );
+        out
+    };
+    memo.insert(local, res);
+    Ok(res)
 }
 
 /// Synthesize one row-wise kernel for a reduction-rooted region: one thread per row computes each last-axis
@@ -1162,6 +1286,7 @@ fn a_foreign_op_or_operand_is_a_typed_refusal_from_every_fused_generator() {
             RowGrid {
                 width: 64,
                 x_groups: 1,
+                schedule: RowSchedule::SCALAR,
             },
             RoundingConversions::NONE,
         )

@@ -72,6 +72,6 @@ pub fn peak_transient_bytes(g: &Graph) -> usize {
 pub fn dispatch_count(g: &Graph) -> usize {
     g.eqns()
         .iter()
-        .filter(|e| !matches!(e.op, OpKind::Reshape { .. }))
+        .filter(|e| !matches!(e.op, OpKind::Reshape { .. } | OpKind::SideOutput { .. }))
         .count()
 }

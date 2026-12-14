@@ -49,9 +49,12 @@ fn fixture() -> (Graph, Arc<WeightStore>, Arc<poot_weights::WeightMap>) {
     let ta = b.constant("a", TensorType::f32(vec![K])).unwrap();
     let tb = b.constant("b", TensorType::f32(vec![K])).unwrap();
     let v1 = b.binary(ElementwiseBinOp::Add, ta, tb).unwrap();
-    // The reductions drop their axis: a row region takes in only a keepdim reduction (and, since POOT-1456, the
-    // pointwise feeding it), so each equation here stays its own dispatch.
-    let s1 = b.reduce(RedOp::Sum, v1, 0, false).unwrap();
+    // A free Reshape alias separates the pointwise producer from the reduction so `fuse` keeps
+    // each equation its own dispatch and `v1` allocates a real `[K]` arena slot.
+    let v1_r = b.reshape(v1, vec![1, K]).unwrap();
+    let s1 = b
+        .reshape(b.reduce(RedOp::Sum, v1_r, 1, false).unwrap(), vec![])
+        .unwrap();
     let tc = b.constant("c", TensorType::f32(vec![1])).unwrap();
     let s2 = b.reduce(RedOp::Sum, tc, 0, false).unwrap();
     let out = b.binary(ElementwiseBinOp::Add, s1, s2).unwrap();
@@ -364,7 +367,10 @@ fn staged_entries_allocate_one_arena_for_the_values_their_stages_share() {
     {
         let _layer = b.layer_scope(0);
         let v1 = b.binary(ElementwiseBinOp::Add, ta, tb).unwrap();
-        s = b.reduce(RedOp::Sum, v1, 0, false).unwrap();
+        let v1_r = b.reshape(v1, vec![1, K]).unwrap();
+        s = b
+            .reshape(b.reduce(RedOp::Sum, v1_r, 1, false).unwrap(), vec![])
+            .unwrap();
     }
     let out;
     {
@@ -372,7 +378,10 @@ fn staged_entries_allocate_one_arena_for_the_values_their_stages_share() {
         let wide = b.broadcast(s, vec![K]).unwrap();
         let m1 = b.binary(ElementwiseBinOp::Add, wide, ta).unwrap();
         let m2 = b.binary(ElementwiseBinOp::Mul, m1, tb).unwrap();
-        out = b.reduce(RedOp::Sum, m2, 0, false).unwrap();
+        let m2_r = b.reshape(m2, vec![1, K]).unwrap();
+        out = b
+            .reshape(b.reduce(RedOp::Sum, m2_r, 1, false).unwrap(), vec![])
+            .unwrap();
     }
     let g = b.finish(out).unwrap();
     let mut names = poot_graph_ir::test_support::const_weights::ConstWeights::new(&store);

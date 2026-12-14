@@ -22,7 +22,10 @@ pub(crate) use indexed::{packed_run_carried_registers, packed_run_held_registers
 pub use kernel::{
     PackedKernelOp, PackedKernelSpec, PackedRunSharing, packed_gemv_body_cost, packed_run_sharing,
 };
-pub(crate) use kernel::{packed_contraction, packed_kernel, packed_value_bits};
+pub(crate) use kernel::{
+    PackedSiblingPlan, PackedSiblingReader, packed_contraction, packed_kernel,
+    packed_sibling_gemv_body_cost, packed_value_bits,
+};
 
 #[cfg(test)]
 mod float_decode_tests {
@@ -436,8 +439,11 @@ mod float_shift_tests {
             &[512, 4],
             None,
             crate::PackedRows::Blocks,
-            poot_graph_ir::OperandPrecision::Exact,
-            conversions,
+            crate::contraction::TiledRead {
+                precision: poot_graph_ir::OperandPrecision::Exact,
+                activation_stored: None,
+                conversions,
+            },
         )
         .unwrap()
     }
@@ -513,8 +519,11 @@ mod float_shift_tests {
             &[k as u32, out_rows as u32],
             None,
             crate::PackedRows::Blocks,
-            poot_graph_ir::OperandPrecision::Exact,
-            conversions,
+            crate::contraction::TiledRead {
+                precision: poot_graph_ir::OperandPrecision::Exact,
+                activation_stored: None,
+                conversions,
+            },
         )
         .unwrap();
         let metadata = [k as u32, out_rows as u32, 1, 0, 0];
@@ -1738,8 +1747,11 @@ mod contraction_tests {
             &[k as u32, out_per_block as u32],
             None,
             crate::PackedRows::Blocks,
-            poot_graph_ir::OperandPrecision::Exact,
-            poot_target::RoundingConversions::NONE,
+            crate::contraction::TiledRead {
+                precision: poot_graph_ir::OperandPrecision::Exact,
+                activation_stored: None,
+                conversions: poot_target::RoundingConversions::NONE,
+            },
         )
         .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
 
@@ -1842,8 +1854,11 @@ mod contraction_tests {
                         &[k as u32, out_per_block as u32],
                         None,
                         crate::PackedRows::Blocks,
-                        precision,
-                        conversions,
+                        crate::contraction::TiledRead {
+                            precision,
+                            activation_stored: None,
+                            conversions,
+                        },
                     )
                     .unwrap();
                     let metadata = [k as u32, out_per_block as u32, m as u32, 0, 0];
@@ -1896,8 +1911,11 @@ mod contraction_tests {
                     &[64, 8, 4, 0, 0],
                     None,
                     rows,
-                    precision,
-                    poot_target::RoundingConversions::NONE,
+                    crate::contraction::TiledRead {
+                        precision,
+                        activation_stored: None,
+                        conversions: poot_target::RoundingConversions::NONE,
+                    },
                 )
                 .unwrap_err();
                 assert!(
@@ -1976,8 +1994,11 @@ mod contraction_tests {
             &[],
             None,
             crate::PackedRows::Blocks,
-            poot_graph_ir::OperandPrecision::Exact,
-            poot_target::RoundingConversions::NONE,
+            crate::contraction::TiledRead {
+                precision: poot_graph_ir::OperandPrecision::Exact,
+                activation_stored: None,
+                conversions: poot_target::RoundingConversions::NONE,
+            },
         );
         assert!(
             matches!(
@@ -2299,8 +2320,11 @@ mod contraction_tests {
                     &[],
                     Some(&epilogue),
                     crate::PackedRows::Blocks,
-                    poot_graph_ir::OperandPrecision::Exact,
-                    poot_target::RoundingConversions::NONE,
+                    crate::contraction::TiledRead {
+                        precision: poot_graph_ir::OperandPrecision::Exact,
+                        activation_stored: None,
+                        conversions: poot_target::RoundingConversions::NONE,
+                    },
                 )
                 .unwrap_or_else(|error| panic!("{format:?}: {error}"));
                 body.verify().expect("the epilogue body verifies");
@@ -2367,8 +2391,11 @@ mod contraction_tests {
                 &[k as u32, out_per_block as u32],
                 Some(&epilogue),
                 crate::PackedRows::Blocks,
-                poot_graph_ir::OperandPrecision::Exact,
-                poot_target::RoundingConversions::NONE,
+                crate::contraction::TiledRead {
+                    precision: poot_graph_ir::OperandPrecision::Exact,
+                    activation_stored: None,
+                    conversions: poot_target::RoundingConversions::NONE,
+                },
             )
             .unwrap_or_else(|error| panic!("{format:?}: {error}"));
             body.verify().expect("the epilogue body verifies");
@@ -2480,8 +2507,11 @@ mod contraction_tests {
                 &[k as u32, out_per_block as u32],
                 None,
                 crate::PackedRows::Blocks,
-                poot_graph_ir::OperandPrecision::Exact,
-                poot_target::RoundingConversions::NONE,
+                crate::contraction::TiledRead {
+                    precision: poot_graph_ir::OperandPrecision::Exact,
+                    activation_stored: None,
+                    conversions: poot_target::RoundingConversions::NONE,
+                },
             )
             .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
 
@@ -2533,8 +2563,11 @@ mod contraction_tests {
                     &[],
                     None,
                     crate::PackedRows::Blocks,
-                    poot_graph_ir::OperandPrecision::Exact,
-                    poot_target::RoundingConversions::NONE,
+                    crate::contraction::TiledRead {
+                        precision: poot_graph_ir::OperandPrecision::Exact,
+                        activation_stored: None,
+                        conversions: poot_target::RoundingConversions::NONE,
+                    },
                 )
                 .unwrap();
                 let _ = crate::unit_helpers::spv(&body, &format!("{name}_spv"));
@@ -2568,8 +2601,11 @@ mod contraction_tests {
                     &[],
                     None,
                     crate::PackedRows::Blocks,
-                    poot_graph_ir::OperandPrecision::Exact,
-                    poot_target::RoundingConversions::NONE,
+                    crate::contraction::TiledRead {
+                        precision: poot_graph_ir::OperandPrecision::Exact,
+                        activation_stored: None,
+                        conversions: poot_target::RoundingConversions::NONE,
+                    },
                 )
                 .unwrap();
                 let _ = crate::unit_helpers::spv(&body, &format!("{name}_spv"));
@@ -2592,8 +2628,11 @@ mod contraction_tests {
                 &[32, 32],
                 None,
                 crate::PackedRows::Blocks,
-                poot_graph_ir::OperandPrecision::Exact,
-                poot_target::RoundingConversions::NONE,
+                crate::contraction::TiledRead {
+                    precision: poot_graph_ir::OperandPrecision::Exact,
+                    activation_stored: None,
+                    conversions: poot_target::RoundingConversions::NONE,
+                },
             )
             .unwrap();
             let _ = crate::unit_helpers::spv(&body, &format!("{name}_spv"));
@@ -2634,8 +2673,11 @@ mod contraction_tests {
             &[k as u32, out_per_block as u32],
             None,
             crate::PackedRows::Blocks,
-            poot_graph_ir::OperandPrecision::Exact,
-            poot_target::RoundingConversions::NONE,
+            crate::contraction::TiledRead {
+                precision: poot_graph_ir::OperandPrecision::Exact,
+                activation_stored: None,
+                conversions: poot_target::RoundingConversions::NONE,
+            },
         )
         .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
         let dir = std::env::temp_dir()
@@ -2829,8 +2871,11 @@ mod contraction_tests {
                 &[k as u32, out_per_block as u32],
                 None,
                 crate::PackedRows::Blocks,
-                poot_graph_ir::OperandPrecision::Exact,
-                poot_target::RoundingConversions::NONE,
+                crate::contraction::TiledRead {
+                    precision: poot_graph_ir::OperandPrecision::Exact,
+                    activation_stored: None,
+                    conversions: poot_target::RoundingConversions::NONE,
+                },
             )
             .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
             let dir = std::env::temp_dir()
@@ -2948,8 +2993,11 @@ mod planar_contraction_tests {
             &[k as u32, out_rows as u32],
             None,
             crate::PackedRows::Blocks,
-            poot_graph_ir::OperandPrecision::Exact,
-            poot_target::RoundingConversions::NONE,
+            crate::contraction::TiledRead {
+                precision: poot_graph_ir::OperandPrecision::Exact,
+                activation_stored: None,
+                conversions: poot_target::RoundingConversions::NONE,
+            },
         )
         .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
 
@@ -3076,8 +3124,11 @@ mod planar_contraction_tests {
                 &[k as u32, out_per_block as u32],
                 None,
                 crate::PackedRows::Blocks,
-                poot_graph_ir::OperandPrecision::Exact,
-                poot_target::RoundingConversions::NONE,
+                crate::contraction::TiledRead {
+                    precision: poot_graph_ir::OperandPrecision::Exact,
+                    activation_stored: None,
+                    conversions: poot_target::RoundingConversions::NONE,
+                },
             )
             .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
 
@@ -3371,8 +3422,11 @@ mod rocm_tests {
             &[k as u32, out_per_block as u32],
             None,
             crate::PackedRows::Blocks,
-            precision,
-            poot_target::RoundingConversions::NONE,
+            crate::contraction::TiledRead {
+                precision,
+                activation_stored: None,
+                conversions: poot_target::RoundingConversions::NONE,
+            },
         )
         .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
         let words = pack_words(&bytes);
@@ -3650,8 +3704,11 @@ mod rocm_tests {
                 &[k as u32, out_per_block as u32],
                 Some(&epilogue),
                 crate::PackedRows::Blocks,
-                poot_graph_ir::OperandPrecision::Exact,
-                poot_target::RoundingConversions::NONE,
+                crate::contraction::TiledRead {
+                    precision: poot_graph_ir::OperandPrecision::Exact,
+                    activation_stored: None,
+                    conversions: poot_target::RoundingConversions::NONE,
+                },
             )
             .unwrap_or_else(|error| panic!("{format:?}: {error}"));
             let words = pack_words(&bytes);
@@ -3741,8 +3798,11 @@ mod rocm_tests {
                         &[k as u32, out_rows as u32],
                         None,
                         crate::PackedRows::Blocks,
-                        poot_graph_ir::OperandPrecision::Exact,
-                        conversions,
+                        crate::contraction::TiledRead {
+                            precision: poot_graph_ir::OperandPrecision::Exact,
+                            activation_stored: None,
+                            conversions,
+                        },
                     )
                     .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
                     let metadata = [k as u32, out_rows as u32, m as u32, 0, 0]; // [3] x_groups unused (unfolded), [4] tile_offset 0
@@ -3793,8 +3853,11 @@ mod rocm_tests {
                 &[k as u32, case.out_rows as u32],
                 None,
                 crate::PackedRows::Blocks,
-                poot_graph_ir::OperandPrecision::Exact,
-                poot_target::RoundingConversions::NONE,
+                crate::contraction::TiledRead {
+                    precision: poot_graph_ir::OperandPrecision::Exact,
+                    activation_stored: None,
+                    conversions: poot_target::RoundingConversions::NONE,
+                },
             )
             .unwrap_or_else(|error| panic!("{:?}: packed_kernel: {error}", case.format));
             let metadata = [k as u32, case.out_rows as u32, case.m as u32, 0, 0]; // [3] x_groups unused (unfolded), [4] tile_offset 0
@@ -3853,8 +3916,11 @@ mod planar_wgpu_tests {
                 &[k as u32, case.out_rows as u32],
                 None,
                 crate::PackedRows::Blocks,
-                poot_graph_ir::OperandPrecision::Exact,
-                poot_target::RoundingConversions::NONE,
+                crate::contraction::TiledRead {
+                    precision: poot_graph_ir::OperandPrecision::Exact,
+                    activation_stored: None,
+                    conversions: poot_target::RoundingConversions::NONE,
+                },
             )
             .unwrap_or_else(|error| panic!("{:?}: packed_kernel: {error}", case.format));
             assert_eq!(body.workgroup_size[0], lanes, "the case's lane grid");
@@ -4044,8 +4110,11 @@ mod ptx_tests {
             &[k as u32, out_per_block as u32],
             None,
             crate::PackedRows::Blocks,
-            poot_graph_ir::OperandPrecision::Exact,
-            poot_target::RoundingConversions::NONE,
+            crate::contraction::TiledRead {
+                precision: poot_graph_ir::OperandPrecision::Exact,
+                activation_stored: None,
+                conversions: poot_target::RoundingConversions::NONE,
+            },
         )
         .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
         let kernel = compile_and_load(&name, &body);
@@ -4320,8 +4389,11 @@ mod planar_ptx_tests {
             &[k as u32, out_rows as u32],
             None,
             crate::PackedRows::Blocks,
-            poot_graph_ir::OperandPrecision::Exact,
-            poot_target::RoundingConversions::NONE,
+            crate::contraction::TiledRead {
+                precision: poot_graph_ir::OperandPrecision::Exact,
+                activation_stored: None,
+                conversions: poot_target::RoundingConversions::NONE,
+            },
         )
         .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
         let kernel = compile_and_load(&name, &body);

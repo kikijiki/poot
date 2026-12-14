@@ -81,6 +81,7 @@ fn fused_family_rejects_leaf_count_mismatch_and_zero_width() {
         }],
         kernel: krk,
         width: 0,
+        schedule: poot_kernelgen::RowSchedule::SCALAR,
     }))
     .expect_err("workgroup width 0 is invalid");
     assert_eq!(

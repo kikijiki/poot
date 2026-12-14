@@ -6,10 +6,11 @@ use super::{
     FragmentBlocks, FragmentOperand, FusedInput, FusedScalarOp, Generated, GreedyPickSpec, Grid,
     KernelGenError, KernelLaunch, KernelRequest, LaneStorage, Layout, LeafTy, MatmulShapes,
     MovementOp, MovementSpec, NumericalContract, PointwiseForm, PointwiseSpec, RoundingConversions,
-    RowGrid, RowSpec, Ty, UpdateIndex, cast_bf16_to_f32, cast_i32_to_f32, fragment_tile_program,
-    fused_row_parallel_views, fused_views, greedy_pick_whole_body, leaf_layouts, leaf_shapes,
-    matmul_batched_accumulate_grid, matmul_batched_dt_grid, movement_body, product, reduce_last_dt,
-    row_contract, scalar_transposed_tile_program, serialize_grid, unsupported, with,
+    RowGrid, RowSchedule, RowSpec, Ty, UpdateIndex, cast_bf16_to_f32, cast_i32_to_f32,
+    fragment_tile_program, fused_row_parallel_views, fused_views, greedy_pick_whole_body,
+    leaf_layouts, leaf_shapes, matmul_batched_accumulate_grid, matmul_batched_dt_grid,
+    movement_body, product, reduce_last_dt, row_contract, scalar_transposed_tile_program,
+    serialize_grid, unsupported, with,
 };
 
 /// The AIE schedule of an ordinary request (POOT-1161, POOT-1174): the request the GPU planner builds,
@@ -280,11 +281,18 @@ pub(super) fn serialized_row(spec: &RowSpec) -> Result<Scheduled, KernelGenError
         RowSpec::ReduceLast {
             dt: Ty::F32,
             op,
+            input,
             cols,
             init_bits,
             numel,
             workgroup: _,
         } => {
+            if input.layout != Layout::contiguous(&input.shape) {
+                return Err(unsupported(
+                    GENERATOR,
+                    "a reduce input is a strided view; the AIE shape ABI binds dense row-major buffers",
+                ));
+            }
             let contract = match op {
                 // A running sum: `cols` additions in order (the first against the zero accumulator), each
                 // faithful to within two units of the larger operand, and no operand exceeds the sum of
@@ -307,7 +315,14 @@ pub(super) fn serialized_row(spec: &RowSpec) -> Result<Scheduled, KernelGenError
                     ));
                 }
             };
-            let body = reduce_last_dt(ENTRY, Ty::F32, *op, *cols, f32::from_bits(*init_bits));
+            let body = reduce_last_dt(
+                ENTRY,
+                Ty::F32,
+                *op,
+                input,
+                *cols,
+                f32::from_bits(*init_bits),
+            )?;
             let rows = *numel as u64;
             Ok(Scheduled {
                 generated: Generated {
@@ -330,11 +345,18 @@ pub(super) fn serialized_row(spec: &RowSpec) -> Result<Scheduled, KernelGenError
             leaves,
             kernel,
             width,
+            schedule,
         } => {
             if *width != 1 {
                 return Err(unsupported(
                     GENERATOR,
                     "a row kernel of several lanes cooperates through workgroup memory; the AIE schedule is the one-lane form",
+                ));
+            }
+            if schedule.subgroup_reduce || schedule.vec_width != 1 || schedule.multi_row {
+                return Err(unsupported(
+                    GENERATOR,
+                    "a row kernel with subgroup shuffles, vector loads, or multi-row packing; the AIE schedule is the scalar one-lane form",
                 ));
             }
             if kernel
@@ -380,6 +402,7 @@ pub(super) fn serialized_row(spec: &RowSpec) -> Result<Scheduled, KernelGenError
                 RowGrid {
                     width: 1,
                     x_groups: rows,
+                    schedule: RowSchedule::SCALAR,
                 },
                 // An AIE core rounds in integer arithmetic, the form every target keeps.
                 RoundingConversions::NONE,

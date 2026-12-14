@@ -1,7 +1,7 @@
 use super::{
     Atom, ContractionHead, DType, EditError, ElementwiseUnOp, Eqn, FusedOp, FusedOperand,
-    FusedRegion, FusedStep, Graph, HashMap, HashSet, OpKind, RowRegion, RowStep, TensorType,
-    ValueId, collapse_reshape_chains, elide_noop_transposes, with_eqns,
+    FusedRegion, FusedStep, Graph, HashMap, HashSet, OpKind, RowRegion, RowStep, Storage,
+    TensorType, ValueId, ValueMeta, collapse_reshape_chains, elide_noop_transposes, with_eqns,
 };
 use poot_graph_ir::{ContractionRows, LaneId, LocalId, ValueTable};
 /// The `f32` unaries the pointwise-fusion phase admits into a region. [`kernel_mapping::map_fused_op`]
@@ -440,6 +440,184 @@ fn to_i32_region_operand(o: &Atom, operand_of: &HashMap<ValueId, FusedOperand>) 
     }
 }
 
+/// Whether `consumer` is a trailing scalar pointwise op over `value` only (and inline literals):
+/// hoisting `Reshape(L, v: L ++ [1])` below `consumer` keeps `consumer` a `RowKind::Scalar` step
+/// inside `FusedRow` with zero external row leaves.
+fn is_trailing_scalar_pointwise(g: &Graph, consumer: &Eqn, value: ValueId) -> bool {
+    if !is_fusable(g, consumer)
+        || matches!(consumer.op, OpKind::Select)
+        || g.aval(consumer.out).dtype != DType::F32
+        || g.aval(consumer.out).shape != g.aval(value).shape
+    {
+        return false;
+    }
+    consumer.inputs.iter().all(|operand| match operand {
+        Atom::Value(v) => *v == value,
+        Atom::Lit(_) => true,
+    })
+}
+
+/// Canonicalize fusable last-axis F32 `Reduce { keepdim: false }` into
+/// `Reshape(L, Reduce { keepdim: true })`, and hoist the trailing `Reshape` below any single-use
+/// unpinned trailing scalar pointwise chain (e.g. `* 0.25` in `mean_streams`), so `fuse` admits
+/// `mean_streams`, `router::by_slot`, `group_eligible`, `hash_routes`, and MoE combine into
+/// `OpKind::FusedRow` with zero IR changes. Standalone `Reduce` equations with neither a fusable
+/// producer nor a fusable trailing scalar consumer are left untouched.
+fn canonicalize_keepdim_false_reduces(g: &Graph) -> Result<Graph, EditError> {
+    let n_vals = g.values().len();
+    let mut producer: ValueTable<Option<usize>> = ValueTable::filled(n_vals, None);
+    let mut uses: ValueTable<usize> = ValueTable::filled(n_vals, 0);
+    let mut readers: ValueTable<Vec<usize>> = ValueTable::filled(n_vals, Vec::new());
+    for (e, eqn) in g.eqns().iter().enumerate() {
+        producer[eqn.out] = Some(e);
+        for o in &eqn.inputs {
+            if let Atom::Value(v) = o {
+                uses[*v] += 1;
+                if readers[*v].last() != Some(&e) {
+                    readers[*v].push(e);
+                }
+            }
+        }
+    }
+    let pinned: HashSet<ValueId> = g.pinned_values().collect();
+    let mut out = g.edit();
+    let mut replacements: HashMap<usize, Vec<Eqn>> = HashMap::new();
+
+    for (idx, eqn) in g.eqns().iter().enumerate() {
+        let OpKind::Reduce {
+            op,
+            axis,
+            keepdim: false,
+        } = eqn.op
+        else {
+            continue;
+        };
+        let Some(Atom::Value(input)) = eqn.inputs.first().copied() else {
+            continue;
+        };
+        let input_aval = g.aval(input);
+        if input_aval.dtype != DType::F32
+            || g.aval(eqn.out).dtype != DType::F32
+            || axis + 1 != input_aval.shape.len()
+        {
+            continue;
+        }
+        let has_producer = producer[input]
+            .is_some_and(|pe| !pinned.contains(&input) && is_row_candidate(g, &g.eqns()[pe]));
+        let has_consumer = uses[eqn.out] == 1
+            && !pinned.contains(&eqn.out)
+            && readers[eqn.out]
+                .first()
+                .is_some_and(|&c| is_trailing_scalar_pointwise(g, &g.eqns()[c], eqn.out));
+        if !has_producer && !has_consumer {
+            continue;
+        }
+        let Ok(kd_aval) = OpKind::Reduce {
+            op,
+            axis,
+            keepdim: true,
+        }
+        .infer(std::slice::from_ref(input_aval)) else {
+            continue;
+        };
+
+        let committed_before = out.values().len();
+        let reduce_kd_id = out.push_value(ValueMeta::new(kd_aval.clone(), Storage::Device, None));
+        let reduce_kd_eqn = Eqn {
+            op: OpKind::Reduce {
+                op,
+                axis,
+                keepdim: true,
+            },
+            inputs: eqn.inputs.clone(),
+            out: reduce_kd_id,
+            layer: eqn.layer,
+        };
+        let mut chain: Vec<(usize, Eqn)> = vec![(idx, reduce_kd_eqn)];
+        let mut cur_orig_out = eqn.out;
+        let mut cur_kd_id = reduce_kd_id;
+        while uses[cur_orig_out] == 1 && !pinned.contains(&cur_orig_out) {
+            let Some(&c_idx) = readers[cur_orig_out].first() else {
+                break;
+            };
+            let c_eqn = &g.eqns()[c_idx];
+            if !is_trailing_scalar_pointwise(g, c_eqn, cur_orig_out) {
+                break;
+            }
+            let new_inputs: Vec<Atom> = c_eqn
+                .inputs
+                .iter()
+                .map(|a| match a {
+                    Atom::Value(_) => Atom::Value(cur_kd_id),
+                    Atom::Lit(s) => Atom::Lit(*s),
+                })
+                .collect();
+            let op_types: Vec<TensorType> = new_inputs
+                .iter()
+                .map(|a| match a {
+                    Atom::Value(_) => kd_aval.clone(),
+                    Atom::Lit(s) => s.ty(),
+                })
+                .collect();
+            if c_eqn.op.infer(&op_types).as_ref() != Ok(&kd_aval) {
+                break;
+            }
+            let next_kd = out.push_value(ValueMeta::new(kd_aval.clone(), Storage::Device, None));
+            chain.push((
+                c_idx,
+                Eqn {
+                    op: c_eqn.op.clone(),
+                    inputs: new_inputs,
+                    out: next_kd,
+                    layer: c_eqn.layer,
+                },
+            ));
+            cur_orig_out = c_eqn.out;
+            cur_kd_id = next_kd;
+        }
+
+        let target_aval = g.aval(cur_orig_out);
+        let reshape_op = OpKind::Reshape {
+            shape: target_aval.shape.clone(),
+        };
+        if reshape_op.infer(std::slice::from_ref(&kd_aval)).as_ref() != Ok(target_aval) {
+            out.truncate_values(committed_before);
+            continue;
+        }
+        let last_pos = chain.len() - 1;
+        let last_layer = g.eqns()[chain[last_pos].0].layer;
+        for (pos, (e_idx, rewritten)) in chain.into_iter().enumerate() {
+            let mut eqns = vec![rewritten];
+            if pos == last_pos {
+                eqns.push(Eqn {
+                    op: reshape_op.clone(),
+                    inputs: vec![Atom::Value(cur_kd_id)],
+                    out: cur_orig_out,
+                    layer: last_layer,
+                });
+            }
+            replacements.insert(e_idx, eqns);
+        }
+    }
+
+    if replacements.is_empty() {
+        return Ok(g.clone());
+    }
+    out.set_eqns(
+        g.eqns()
+            .iter()
+            .enumerate()
+            .flat_map(|(e_idx, eqn)| {
+                replacements
+                    .get(&e_idx)
+                    .cloned()
+                    .unwrap_or_else(|| vec![eqn.clone()])
+            })
+            .collect(),
+    );
+    out.commit()
+}
+
 /// Automatic fusion (G5): group connected eqns into regions and replace each region (>= 2
 /// eqns) with one fused eqn carrying the recipe, so the executor synthesizes a single kernel instead of
 /// one kernel + a global round-trip per primitive. Two region kinds: reduction-rooted [`OpKind::FusedRow`]
@@ -473,7 +651,12 @@ pub fn fuse(g: &Graph, rows: RowOutputs) -> Result<Graph, EditError> {
     // First turn data-no-op transposes into (free) reshapes so they cost no dispatch on the launch-bound
     // decode; the fusion grouping below treats both as movement boundaries, so this only removes launches.
     // Then collapse the reshape chains that elision exposes (seq-1 attention q/k/v), shrinking the graph.
-    let g = &collapse_reshape_chains(&elide_noop_transposes(g)?)?;
+    let pre = collapse_reshape_chains(&elide_noop_transposes(g)?)?;
+    let g = &if rows == RowOutputs::Multiple {
+        collapse_reshape_chains(&canonicalize_keepdim_false_reduces(&pre)?)?
+    } else {
+        pre
+    };
     let n_vals = g.values().len();
     let n_eqns = g.eqns().len();
 

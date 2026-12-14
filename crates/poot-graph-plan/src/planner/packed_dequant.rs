@@ -23,7 +23,7 @@ use super::{
 use crate::planner::{GraphTables, PlanCtx, finalize};
 use crate::predicates::{IndexedRows, gemv_wins, packed_contraction_m_per_block};
 use crate::refusal::{Pins, Site};
-use poot_graph_ir::{ContractionRows, ExpertRows, OperandPrecision};
+use poot_graph_ir::{ContractionRows, ExpertRows, FragmentDtype, OperandPrecision};
 use poot_kernelgen::{
     PackedContraction, PackedKernelOp, PackedKernelSpec, PackedRows, Schedule, TiledRows,
     TiledShape, WeightLayout,
@@ -186,6 +186,23 @@ fn try_plan_contraction(
     }
     let k = descriptor.shape()[1];
     let out = descriptor.shape()[0];
+    let ids = value_ids(eqn);
+    // The fragment dtype the activation is stored in, when the planner stored it narrow (POOT-1448, POOT-1339):
+    // read as stored by the tiled body, which needs native two-byte elements for it.
+    let activation_stored = match ids.first() {
+        Some(&activation) => match g.aval(activation).dtype {
+            DType::BF16 | DType::F16 if !caps.native_two_byte_floats => {
+                return Err(site.refuse(Capability::DtypeLowering));
+            }
+            DType::BF16 => Some(FragmentDtype::Bf16),
+            DType::F16 => Some(FragmentDtype::F16),
+            _ => None,
+        },
+        None => None,
+    };
+    if activation_stored.is_some() && precision.fragment_dtype() != activation_stored {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
     let (schedule, launches) = match rows {
         ContractionRows::Blocks(blocks) => {
             let out_per_block = out / blocks;
@@ -196,6 +213,7 @@ fn try_plan_contraction(
                 blocks,
                 (m_per_block, k, out_per_block),
                 precision,
+                activation_stored,
             );
             // A decode row takes the Gemv unless the read is narrowed: that runs on a matrix unit or is refused.
             let gemv = if m_per_block == 1 && precision.is_exact() {
@@ -213,6 +231,9 @@ fn try_plan_contraction(
                 None
             };
             if let Some(schedule) = gemv {
+                if activation_stored.is_some() {
+                    return Err(site.refuse(Capability::DtypeLowering));
+                }
                 let grid = [
                     schedule.grid_threads(blocks, m_per_block, out_per_block) as u32,
                     1,
@@ -232,13 +253,21 @@ fn try_plan_contraction(
                 (tiling.schedule(), launches)
             }
         }
-        ContractionRows::Indexed { experts, rows } => {
-            plan_indexed(site, g, eqn, descriptor, (experts, rows), backend, caps)?
-        }
+        ContractionRows::Indexed { experts, rows } => plan_indexed(
+            site,
+            g,
+            eqn,
+            descriptor,
+            (experts, rows),
+            activation_stored,
+            backend,
+            caps,
+        )?,
     };
     let epilogue = match epilogue {
         // Both schedules carry the epilogue (the Gemv in its column store, the tiled body in the shared tiled
-        // epilogue), so the fuse rule forms one over every packed head (`epilogue_head_lowers`).
+        // epilogue), so the fuse rule forms one over every packed head (`epilogue_head_lowers`). Only the tiled
+        // body stores a narrowed output, into a buffer of native two-byte elements.
         Some(region) => Some(matmul::epilogue_of(
             site,
             ctx,
@@ -249,8 +278,7 @@ fn try_plan_contraction(
             }
             .operands(),
             region,
-            // Only the dense tiled body stores a narrowed output (POOT-1448).
-            false,
+            !matches!(schedule, Schedule::Gemv { .. }) && caps.native_two_byte_floats,
         )?),
         None => None,
     };
@@ -266,6 +294,7 @@ fn try_plan_contraction(
             grid,
             meta,
             precision,
+            activation_stored,
         }))
     };
     // The longest binding a dispatch makes: each weight source at its uploaded word count (the guard word
@@ -326,6 +355,7 @@ fn packed_indexed_shape(
     descriptor: poot_quant::PackedWeight,
     m: usize,
     precision: OperandPrecision,
+    activation_stored: Option<FragmentDtype>,
     rows: TiledRows,
 ) -> TiledShape {
     let [out, k] = descriptor.shape();
@@ -338,7 +368,7 @@ fn packed_indexed_shape(
         rows,
         narrowed: precision.fragment_dtype(),
         weight: poot_kernelgen::StagedWeight::Packed(descriptor.format()),
-        activation_bits: poot_kernelgen::activation_bits(None),
+        activation_bits: poot_kernelgen::activation_bits(activation_stored),
     }
 }
 
@@ -380,6 +410,7 @@ pub(crate) fn packed_grouping_candidate(
             descriptor,
             m,
             precision,
+            None,
             TiledRows::Grouped {
                 groups: experts + 1,
                 block: 0,
@@ -399,12 +430,17 @@ pub(crate) fn packed_grouping_candidate(
 /// in words ([`poot_quant::PackedWeight::slab_words`]).
 ///
 /// The decode/prefill boundary is the dense indexed contraction's: one cost comparison ([`gemv_wins`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "indexed packed launch planning takes the site, graph tables, equation, weight, rows, activation storage, backend, and caps"
+)]
 fn plan_indexed(
     site: Site<'_>,
     g: GraphTables<'_>,
     eqn: &Eqn,
     descriptor: poot_quant::PackedWeight,
     (experts, rows): (usize, ExpertRows),
+    activation_stored: Option<FragmentDtype>,
     backend: Backend,
     caps: &DeviceCaps,
 ) -> Result<(Schedule, Vec<PackedLaunch>), PlanError> {
@@ -436,6 +472,9 @@ fn plan_indexed(
                 return Err(site.refuse(Capability::UngroupedExpertRows));
             };
             matmul::refuse_unless_exact(site, precision)?;
+            if activation_stored.is_some() {
+                return Err(site.refuse(Capability::DtypeLowering));
+            }
             let threads = word(schedule.grid_threads(1, m, out))?;
             let mut meta = vec![word(k)?, word(out)?, word(m)?, 0, 0];
             meta.extend(&tail);
@@ -454,6 +493,7 @@ fn plan_indexed(
                     descriptor,
                     m,
                     precision,
+                    activation_stored,
                     TiledRows::Grouped {
                         groups: experts + 1,
                         block,
@@ -479,6 +519,7 @@ fn packed_blocks_shape(
     blocks: usize,
     (m_per_block, k, out_per_block): (usize, usize, usize),
     precision: OperandPrecision,
+    activation_stored: Option<FragmentDtype>,
 ) -> TiledShape {
     TiledShape {
         blocks,
@@ -489,7 +530,7 @@ fn packed_blocks_shape(
         rows: poot_kernelgen::TiledRows::Dense,
         narrowed: precision.fragment_dtype(),
         weight: poot_kernelgen::StagedWeight::Packed(descriptor.format()),
-        activation_bits: poot_kernelgen::activation_bits(None),
+        activation_bits: poot_kernelgen::activation_bits(activation_stored),
     }
 }
 
@@ -518,6 +559,7 @@ pub(super) fn packed_cost_shapes(
         blocks,
         (m_per_block, k, out_per_block),
         precision,
+        None,
     );
     let gemv = (m_per_block == 1)
         .then(|| {
@@ -567,6 +609,7 @@ fn packed_indexed_gemv(
         descriptor,
         m,
         precision,
+        None,
         TiledRows::Grouped {
             groups: experts + 1,
             block: 0,

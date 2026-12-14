@@ -44,6 +44,7 @@ pub mod echo;
 mod error;
 pub mod f16_range;
 pub mod float_ne;
+pub mod fused_row;
 pub mod gdn;
 pub mod i32_gather;
 pub mod launch;

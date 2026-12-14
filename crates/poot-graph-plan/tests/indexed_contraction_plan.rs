@@ -238,8 +238,8 @@ fn an_f32_id_operand_is_refused_by_inference() {
 }
 
 /// The checkpoint-order spelling: `indexed_matmul(x, transpose(w_enk, [0, 2, 1]), ids)` with `w_enk` `[E, N, K]`.
-/// With `second_consumer`, the transposed value is also summed to a scalar (last-axis `Reduce`s, which no kernel
-/// reads strided) and that scalar is added to the product.
+/// With `second_consumer`, the transposed value is also read by a `Gather` (a `LayoutDemand::Dense` consumer that
+/// cannot read a strided view) and its sum is added to the product.
 fn checkpoint_order(m: usize, second_consumer: bool) -> Graph {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![m, K])).unwrap();
@@ -256,9 +256,10 @@ fn checkpoint_order(m: usize, second_consumer: bool) -> Graph {
     let w_ekn = b.transpose(w, vec![0, 2, 1]).unwrap();
     let out = b.indexed_matmul(x, w_ekn, ids).unwrap();
     if second_consumer {
+        let gathered = b.gather(w_ekn, 0, ids).unwrap();
         let sum = |t, axis, keepdim| b.reduce(RedOp::Sum, t, axis, keepdim).unwrap();
-        let per_expert = sum(sum(w_ekn, 2, false), 1, false);
-        let total = b.reshape(sum(per_expert, 0, true), vec![1, 1]).unwrap();
+        let per_row = sum(sum(gathered, 2, false), 1, false);
+        let total = b.reshape(sum(per_row, 0, true), vec![1, 1]).unwrap();
         let joined = b.binary(ElementwiseBinOp::Add, out, total).unwrap();
         return b.finish(joined).unwrap();
     }
@@ -297,11 +298,11 @@ fn checkpoint_order_experts_plan_one_contraction_and_no_transpose() {
     }
 }
 
-/// POOT-646 guard: a transposed weight another consumer also reads is a real value, so the `Transpose` stays
-/// materialized and the contraction reads the plain `[E, K, N]` result of it.
+/// POOT-646 guard: a transposed weight another `LayoutDemand::Dense` consumer also reads is a real value, so the
+/// `Transpose` stays materialized and the contraction reads the plain `[E, K, N]` result of it.
 ///
 /// Mutation: in `compute_views`, promote when `any` reader's demand is not `Dense` instead of `all`; the `Transpose`
-/// becomes a view the `Reduce` then reads as a plain buffer, the `Transpose` dispatch disappears and this row
+/// becomes a view the `Gather` then reads as a plain buffer, the `Transpose` dispatch disappears and this row
 /// goes red.
 #[test]
 fn a_transposed_weight_with_a_second_consumer_keeps_its_transpose() {

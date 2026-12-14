@@ -111,6 +111,7 @@ pub(super) fn plan(
         imported_ops!()
         | side_output_ops!()
         | packed_ops!()
+        | sibling_ops!()
         | elementwise_ops!()
         | matmul_ops!()
         | attention_ops!()

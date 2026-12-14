@@ -2,7 +2,8 @@
 //! any device sees the dispatch, on whichever real `Device` the caller opens.
 //!
 //! The fixture is the arena program (`a + b` reduced, then added to a reduced `c`; four dispatches, the first
-//! writing a 64-element activation: the reductions drop their axis, which no row region takes in). [`ShortActivations`] wraps the caller's device and
+//! writing a 64-element activation: a free Reshape alias separates `a + b` from the reduction so `v1` stays
+//! its own 64-element arena buffer). [`ShortActivations`] wraps the caller's device and
 //! allocates every multi-element activation buffer one element short of what the plan asks (an untyped arena
 //! slot one word short), as a device whose allocation disagrees with the plan would; the length a dispatch then
 //! asserts for it is one element more than its buffer holds. The device is real, so its `buffer_elems` reports the real (short)
@@ -189,7 +190,10 @@ fn fixture() -> (
     let ta = b.constant("a", TensorType::f32(vec![K])).unwrap();
     let tb = b.constant("b", TensorType::f32(vec![K])).unwrap();
     let v1 = b.binary(ElementwiseBinOp::Add, ta, tb).unwrap();
-    let s1 = b.reduce(RedOp::Sum, v1, 0, false).unwrap();
+    let v1_r = b.reshape(v1, vec![1, K]).unwrap();
+    let s1 = b
+        .reshape(b.reduce(RedOp::Sum, v1_r, 1, false).unwrap(), vec![])
+        .unwrap();
     let tc = b.constant("c", TensorType::f32(vec![1])).unwrap();
     let s2 = b.reduce(RedOp::Sum, tc, 0, false).unwrap();
     let out = b.binary(ElementwiseBinOp::Add, s1, s2).unwrap();

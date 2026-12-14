@@ -127,6 +127,7 @@ fn op_baseline_numerics(op: &OpKind, out_dtype: DType) -> NumericsProperty {
         | OpKind::PackedRowGather { .. }
         | OpKind::DenseContraction { .. }
         | OpKind::GroupedDenseContraction { .. }
+        | OpKind::SiblingContraction { .. }
         | OpKind::DenseRowGather { .. }
         | OpKind::IndexedMatMul { .. } => NumericsProperty::Narrowing,
         OpKind::Cast { to }

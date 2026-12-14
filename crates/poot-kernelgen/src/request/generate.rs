@@ -5,15 +5,16 @@ use super::{
     BodyStage, CastSpec, ContractionSpec, DenseTiledContraction, DeviceCaps, ENTRY, Generated,
     IndexedContraction, KernelGenError, KernelLaunch, KernelRequest, Layout, MovementSpec,
     PackedContraction, PackedRows, PointwiseForm, PointwiseSpec, RowGrid, RowSpec, ScanSpec,
-    Schedule, StableRankSpec, StagedWeight, TiledExtents, TiledRead, ViewOperand, Workgroup,
-    arg_top_k_dt, attention_body, attention_combine_body, attn_scores_v_gemv_lds, block_top_k_body,
-    cast_bf16_to_f32, cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16, cast_i32_to_f32,
-    dense_contraction, dense_tiled_contraction, e4m3fn_packed_to_f32, expert_group,
-    expert_group_lanes, f32_to_e4m3fn_packed, fold_groups, fused_i32_views_grid,
-    fused_i32_views_grid_pack, fused_row_parallel_views, fused_views, indexed_contraction,
-    matmul_batched_accumulate_grid, matmul_batched_dt_grid, matmul_batched_epilogue_dt_grid,
-    movement_body, packed_contraction, packed_kernel, pointwise_size, reduce_last_dt, rope_dt,
-    row_size, scan_body, stable_rank_body,
+    Schedule, SiblingGemvMode, SiblingGemvWeights, StableRankSpec, StagedWeight, TiledExtents,
+    TiledRead, ViewOperand, Workgroup, arg_top_k_dt, attention_body, attention_combine_body,
+    attn_scores_v_gemv_lds, block_top_k_body, cast_bf16_to_f32, cast_f16_to_f32, cast_f32_to_bf16,
+    cast_f32_to_f16, cast_i32_to_f32, dense_contraction, dense_tiled_contraction,
+    e4m3fn_packed_to_f32, expert_group, expert_group_lanes, f32_to_e4m3fn_packed, fold_groups,
+    fused_i32_views_grid, fused_i32_views_grid_pack, fused_row_parallel_views, fused_views,
+    indexed_contraction, matmul_batched_accumulate_grid, matmul_batched_dt_grid,
+    matmul_batched_epilogue_dt_grid, movement_body, packed_contraction, packed_kernel,
+    pointwise_size, reduce_last_dt, rope_dt, row_size, scan_body, sibling_contraction,
+    stable_rank_body,
 };
 
 pub(super) fn leaf_shapes(leaves: &[ViewOperand]) -> Vec<&[usize]> {
@@ -78,6 +79,35 @@ pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
                 slack: gemv_slack(*width, *unroll)?,
             })
         }
+        KernelRequest::Contraction(ContractionSpec::SiblingGemv(spec)) => {
+            let Schedule::Gemv { width, unroll, .. } = spec.schedule else {
+                return None;
+            };
+            let scale = match spec.weights {
+                SiblingGemvWeights::Dense(weight) => {
+                    crate::helpers::WeightLane::of("index_bound", weight)
+                        .ok()?
+                        .per_word() as u32
+                }
+                SiblingGemvWeights::Packed(format)
+                    if matches!(
+                        format.descriptor().storage,
+                        poot_quant::OperandStorage::Blocks(_)
+                    ) =>
+                {
+                    32
+                }
+                SiblingGemvWeights::Packed(_) => return None,
+            };
+            let wg_slack = match &spec.mode {
+                SiblingGemvMode::Separate { .. } => u32::try_from(spec.workgroups()?).ok()?,
+                SiblingGemvMode::Combined { .. } => 0,
+            };
+            Some(poot_kernel_ir::IndexBound {
+                scale,
+                slack: gemv_slack(width, unroll)?.checked_add(wg_slack)?,
+            })
+        }
         _ => None,
     }
 }
@@ -127,8 +157,9 @@ pub(super) fn recipe_size(req: &KernelRequest) -> Option<BodySize> {
             row_shape,
             kernel,
             width,
+            schedule,
             ..
-        }) => Some(row_size(kernel, row_shape.len(), *width)),
+        }) => Some(row_size(kernel, row_shape.len(), *width, *schedule)),
         _ => None,
     }
 }
@@ -259,10 +290,17 @@ pub(super) fn row(spec: &RowSpec, caps: &DeviceCaps) -> Result<Generated, Kernel
             leaves,
             kernel,
             width,
+            schedule,
         } => {
-            // One workgroup of `width` lanes per row, the rows folded onto a 2-D grid past the X cap.
+            // One workgroup of `width` lanes per row, or `width` independent rows per workgroup
+            // when `schedule.multi_row` is set; workgroups fold onto a 2-D grid past the X cap.
             let rows = (numel / kernel.n_cols.max(1)).max(1);
-            let (x, y) = fold_groups(rows, caps.max_grid[0]);
+            let workgroups = if schedule.multi_row {
+                rows.div_ceil((*width).max(1)).max(1)
+            } else {
+                rows
+            };
+            let (x, y) = fold_groups(workgroups, caps.max_grid[0]);
             let body = fused_row_parallel_views(
                 ENTRY,
                 row_shape,
@@ -272,6 +310,7 @@ pub(super) fn row(spec: &RowSpec, caps: &DeviceCaps) -> Result<Generated, Kernel
                 RowGrid {
                     width: *width,
                     x_groups: x,
+                    schedule: *schedule,
                 },
                 caps.rounding_conversions,
             )?;
@@ -280,6 +319,7 @@ pub(super) fn row(spec: &RowSpec, caps: &DeviceCaps) -> Result<Generated, Kernel
         RowSpec::ReduceLast {
             dt,
             op,
+            input,
             cols,
             init_bits,
             numel,
@@ -289,9 +329,10 @@ pub(super) fn row(spec: &RowSpec, caps: &DeviceCaps) -> Result<Generated, Kernel
                 ENTRY,
                 dt.clone(),
                 *op,
+                input,
                 *cols,
                 f32::from_bits(*init_bits),
-            )),
+            )?),
             KernelLaunch::flat(*numel),
         ),
     }
@@ -384,6 +425,7 @@ pub(super) fn contraction(
             grid,
             meta,
             precision,
+            activation_stored,
         }) => {
             schedule.require_gemv_registers(
                 StagedWeight::Packed(*format),
@@ -397,8 +439,11 @@ pub(super) fn contraction(
                 meta,
                 epilogue.as_ref(),
                 *rows,
-                *precision,
-                caps.rounding_conversions,
+                TiledRead {
+                    precision: *precision,
+                    activation_stored: *activation_stored,
+                    conversions: caps.rounding_conversions,
+                },
             )?;
             with(
                 body,
@@ -479,6 +524,25 @@ pub(super) fn contraction(
                 KernelLaunch {
                     grid: *grid,
                     meta: Some(meta.clone()),
+                },
+            )
+        }
+        ContractionSpec::SiblingGemv(spec) => {
+            let body = sibling_contraction(ENTRY, spec, caps)?;
+            let threads = spec
+                .grid_threads()
+                .and_then(|t| u32::try_from(t).ok())
+                .ok_or_else(|| KernelGenError::ExceedsBound {
+                    generator: "sibling_gemv",
+                    what: "total launch threads".to_string(),
+                    value: usize::MAX,
+                    bound: u32::MAX as usize,
+                })?;
+            with(
+                body,
+                KernelLaunch {
+                    grid: [threads, 1, 1],
+                    meta: Some(spec.metadata()),
                 },
             )
         }

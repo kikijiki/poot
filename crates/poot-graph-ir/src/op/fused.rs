@@ -160,7 +160,7 @@ pub struct FusedRegion {
 
 impl FusedRegion {
     /// Whether external input `input` is read: by a step, or as the region's output.
-    pub(crate) fn reads_input(&self, input: LocalId) -> bool {
+    pub fn reads_input(&self, input: LocalId) -> bool {
         self.output == input
             || self.steps.iter().any(|step| {
                 step.inputs

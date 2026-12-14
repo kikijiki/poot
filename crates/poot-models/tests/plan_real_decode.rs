@@ -111,9 +111,10 @@ fn real_decode_graph(dense: poot_models::test_support::dense::Dense, cap: usize)
 /// mask is built, and -3 more with channel data, the pad column of that mask is not needed either.
 /// POOT-1572: -1 on both, the `[rows]` prefix of the position slot is a view the executor binds at the slot's start.
 /// POOT-1754: -24 on both (-1/layer), closed-diamond contraction epilogues fold `silu` into each layer's gate projection.
+/// POOT-1756: -72 on both (-3/layer: `q/k/v` -2/layer, `gate/up` -1/layer), horizontal sibling contraction fusion.
 const QWEN2_0_5B_DISPATCHES: Dispatches = Dispatches {
-    with_channels: 342,
-    without: 342,
+    with_channels: 270,
+    without: 270,
 };
 
 /// Dispatches per token of the 28-layer Qwen3-0.6B real-config decode graph (the legacy tracer planned 539).
@@ -122,9 +123,10 @@ const QWEN2_0_5B_DISPATCHES: Dispatches = Dispatches {
 /// without channel data, as above. POOT-1238: 483 on both, the mask launch and the pad column gone as above.
 /// POOT-1572: 482 on both, the position prefix is a view as for Qwen2.5 above.
 /// POOT-1754: 454 on both (-28 = -1/layer), closed-diamond contraction epilogues fold `silu` into each layer's gate projection.
+/// POOT-1756: 370 on both (-84 = -3/layer: `q/k/v` -2/layer, `gate/up` -1/layer), horizontal sibling contraction fusion.
 const QWEN3_0_6B_DISPATCHES: Dispatches = Dispatches {
-    with_channels: 454,
-    without: 454,
+    with_channels: 370,
+    without: 370,
 };
 
 /// The dispatch pin of a decode graph by whether the target carries DRAM channel data (the legalizer pads the
@@ -147,13 +149,18 @@ impl Dispatches {
 /// minus the one the in-place write does not need, plus the one gather of the step's rows of the block table
 /// (shared by every layer's attention). Before attention read the pools in place this was 96 more (one gather and
 /// one transpose per layer and per K and V).
-const QWEN2_0_5B_PAGED_DISPATCHES: usize = 343;
+const QWEN2_0_5B_PAGED_DISPATCHES: usize = 271;
 
-/// Dispatches `program` runs per step: every planned equation but the free ones (an alias or a strided view).
+/// Dispatches `program` runs per step: every planned equation but the free ones (an alias, a strided view, or a side-output projection).
 fn dispatches(program: &Program) -> usize {
     program
         .planned()
-        .filter(|(_, plan)| !matches!(plan, Plan::Alias(_) | Plan::View { .. }))
+        .filter(|(_, plan)| {
+            !matches!(
+                plan,
+                Plan::Alias(_) | Plan::View { .. } | Plan::SideOutput { .. }
+            )
+        })
         .count()
 }
 

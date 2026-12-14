@@ -1120,6 +1120,10 @@ fn reduce_sum_and_max() {
         &generate_body(&kg::KernelRequest::Row(kg::RowSpec::ReduceLast {
             dt: Ty::F32,
             op: BinOp::Add,
+            input: kg::ViewOperand {
+                shape: vec![2, 4],
+                layout: kg::Layout::contiguous(&[2, 4]),
+            },
             cols: 4,
             init_bits: 0.0f32.to_bits(),
             numel: 2,
@@ -1136,6 +1140,10 @@ fn reduce_sum_and_max() {
         &generate_body(&kg::KernelRequest::Row(kg::RowSpec::ReduceLast {
             dt: Ty::F32,
             op: BinOp::Max,
+            input: kg::ViewOperand {
+                shape: vec![2, 4],
+                layout: kg::Layout::contiguous(&[2, 4]),
+            },
             cols: 4,
             init_bits: (-1e30f32).to_bits(),
             numel: 2,
@@ -1942,6 +1950,7 @@ fn every_hot_synthesized_kernel_validates_as_spirv() {
                     ],
                     kernel: rmsnorm_kernel(8, eps),
                     width: 4,
+                    schedule: kg::RowSchedule::SCALAR,
                 }),
                 &caps,
             ),
@@ -1958,6 +1967,7 @@ fn every_hot_synthesized_kernel_validates_as_spirv() {
                     }],
                     kernel: softmax_kernel(10),
                     width: 4,
+                    schedule: kg::RowSchedule::SCALAR,
                 }),
                 &caps,
             ),

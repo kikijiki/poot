@@ -170,10 +170,13 @@ pub(crate) fn releases_after_each_equation(g: &Graph) -> Vec<Vec<ValueId>> {
     releases
 }
 
-/// The definition of a side output (POOT-1456): the region that produces it, computing only that local, over
-/// the region's own operands, as one equation defining the projection's value. The oracle evaluates it like any
-/// row region, so a side output is exactly the value the region's chain computes for that local. `None` for any
-/// other equation, and for a projection the graph check would refuse.
+/// The definition of a side output (POOT-1456, POOT-1756):
+/// - for [`OpKind::FusedRow`], the region computing only that local over the region's own operands;
+/// - for [`OpKind::SiblingContraction`] (`Separate`), sibling `index + 1` projected into its single-sibling
+///   contraction or contraction epilogue over `[activation, W_{index+1}_sources.., extras_{index+1}..]`.
+///
+/// The oracle evaluates the definition via `evaluate_composite`. `None` for any other equation, and for a
+/// projection the graph check would refuse.
 fn side_output_definition(g: &Graph, eqn: &Eqn) -> Option<Eqn> {
     let OpKind::SideOutput { index, .. } = eqn.op else {
         return None;
@@ -182,21 +185,76 @@ fn side_output_definition(g: &Graph, eqn: &Eqn) -> Option<Eqn> {
         return None;
     };
     let producer = g.eqns().iter().find(|candidate| candidate.out == *result)?;
-    let OpKind::FusedRow(region) = &producer.op else {
-        return None;
-    };
-    // The region computing only that local: its chain, with that local its one output.
-    let definition = poot_graph_ir::RowRegion {
-        output: *region.side_outputs.get(index)?,
-        side_outputs: Vec::new(),
-        ..region.clone()
-    };
-    Some(Eqn {
-        op: OpKind::FusedRow(definition),
-        inputs: producer.inputs.clone(),
-        out: eqn.out,
-        layer: eqn.layer,
-    })
+    match &producer.op {
+        OpKind::FusedRow(region) => {
+            // The region computing only that local: its chain, with that local its one output.
+            let definition = poot_graph_ir::RowRegion {
+                output: *region.side_outputs.get(index)?,
+                side_outputs: Vec::new(),
+                ..region.clone()
+            };
+            Some(Eqn {
+                op: OpKind::FusedRow(definition),
+                inputs: producer.inputs.clone(),
+                out: eqn.out,
+                layer: eqn.layer,
+            })
+        }
+        OpKind::SiblingContraction {
+            kind,
+            output: output @ poot_graph_ir::SiblingOutput::Separate { epilogues },
+            precision,
+        } => {
+            let sibling = index.checked_add(1)?;
+            let siblings = output.siblings();
+            let weight_ops = kind.weight_operands(siblings);
+            let weight_range = kind.sibling_weight_range(siblings, sibling)?;
+            let extra_range = output.separate_extra_range(weight_ops, sibling)?;
+            let mut inputs = Vec::with_capacity(1 + weight_range.len() + extra_range.len());
+            inputs.push(*producer.inputs.first()?);
+            inputs.extend_from_slice(producer.inputs.get(weight_range)?);
+            inputs.extend_from_slice(producer.inputs.get(extra_range)?);
+            let op = match (kind, epilogues.get(sibling)?.as_ref()) {
+                (poot_graph_ir::SiblingKind::Dense { weight }, None) => OpKind::DenseContraction {
+                    weight: *weight,
+                    precision: *precision,
+                },
+                (poot_graph_ir::SiblingKind::Dense { weight }, Some(region)) => {
+                    OpKind::ContractionEpilogue {
+                        head: poot_graph_ir::ContractionHead::Dense {
+                            weight: *weight,
+                            precision: *precision,
+                        },
+                        region: region.clone(),
+                    }
+                }
+                (poot_graph_ir::SiblingKind::Packed { descriptors }, None) => {
+                    OpKind::PackedContraction {
+                        descriptor: *descriptors.get(sibling)?,
+                        rows: poot_graph_ir::ContractionRows::Blocks(1),
+                        precision: *precision,
+                    }
+                }
+                (poot_graph_ir::SiblingKind::Packed { descriptors }, Some(region)) => {
+                    OpKind::ContractionEpilogue {
+                        head: poot_graph_ir::ContractionHead::Packed {
+                            descriptor: *descriptors.get(sibling)?,
+                            rows: poot_graph_ir::ContractionRows::Blocks(1),
+                            precision: *precision,
+                        },
+                        region: region.clone(),
+                    }
+                }
+            };
+            Some(Eqn {
+                op,
+                inputs,
+                out: eqn.out,
+                layer: eqn.layer,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Tell the caller's observer, if any, what the walk is about to copy out.
@@ -436,7 +494,9 @@ fn evaluate_equation(
         let definition = side_output_definition(g, eqn).ok_or_else(|| EvalError::Unsupported {
             eqn: eqn.out,
             op: resolve::op_label(&eqn.op),
-            detail: "the operand is not the result of a row region with this side output".into(),
+            detail:
+                "the operand is not the result of a multi-output producer with this side output"
+                    .into(),
         })?;
         return evaluate_composite(g, &definition, env, idx, opts, decompositions);
     }
@@ -459,7 +519,7 @@ fn evaluate_equation(
                 Atom::Lit(_) => unreachable!("infer admits value operands only"),
             });
             let (x, ids) = (
-                env_tensor(env, x, DType::F32)?,
+                env_tensor(env, x, g.aval(x).dtype)?,
                 env_tensor(env, ids, DType::I32)?,
             );
             let stack = ops::packed_stack_components(g, eqn, env, descriptor, experts)?;
@@ -1388,6 +1448,7 @@ fn evaluate_dense(
         | OpKind::GroupedDenseContraction { .. }
         | OpKind::DenseRowGather { .. }
         | OpKind::ContractionEpilogue { .. }
+        | OpKind::SiblingContraction { .. }
         | OpKind::Fused(_)
         | OpKind::FusedRow(_)
         | OpKind::Attention(_)

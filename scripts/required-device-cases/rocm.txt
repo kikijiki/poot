@@ -299,6 +299,7 @@ poot-rocm-device::packed_serving	a_stack_past_512_mib_runs_whole_and_bit_exact
 poot-rocm-device::packed_serving	a_swapped_packed_role_is_refused_before_upload
 poot-rocm-device::packed_serving	an_unaligned_expert_slab_table_runs_bit_exact
 poot-rocm-device::packed_serving	dense_e4m3_row_gather_is_bit_exact
+poot-rocm-device::packed_serving	narrowed_packed_blocks_and_indexed_match_cpu_oracle_on_rocm
 poot-rocm-device::packed_serving	packed_decode_through_the_contract_is_bit_exact
 poot-rocm-device::packed_serving	packed_e4m3_per_channel_decode_through_the_contract_is_bit_exact
 poot-rocm-device::packed_serving	packed_embedding_row_gather_is_bit_exact
@@ -319,6 +320,7 @@ poot-rocm-device::parity	checkpoint_orientation_projection_matches_the_oracle_on
 poot-rocm-device::parity	declared_attention_precision_matches_the_oracle_on_rocm
 poot-rocm-device::parity	dense_gemv::the_dense_gemv_meets_tier_2_in_every_lane_and_launch_on_rocm
 poot-rocm-device::parity	f16_checkpoint_orientation_projection_matches_the_oracle_on_rocm
+poot-rocm-device::parity	fused_row_rmsnorm_fast_schedule_matches_eval_on_rocm
 poot-rocm-device::parity	gqa_decode_matches_the_oracle_on_rocm
 poot-rocm-device::parity	greedy_sample_token_is_exact_on_rocm
 poot-rocm-device::parity	narrow_stored_activations_match_the_declared_oracle_on_rocm

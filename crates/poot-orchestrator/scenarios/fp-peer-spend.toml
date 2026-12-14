@@ -50,6 +50,9 @@ job_budget_secs = 1800
 [expect]
 outcome = "halted"
 expect_halt = "mismatch"
+# Pin the mismatch halt figures (POOT-1744). Mutation: dropping the figures in `Reconciliation::mismatch_reason` or
+# changing a pinned figure (e.g. `0.36` -> `0.37`) fails `fp_a_same_account_peer_spend_is_caught_at_the_plan_drain`.
+halt_reason_contains = "the balance fell by 0.36 USD but the ledger accounts for 0.18 (tolerance 0.10)"
 pods_created_min = 1
 pods_created_max = 1
 max_tick_virtual_secs = 60

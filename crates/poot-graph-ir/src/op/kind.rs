@@ -3,7 +3,8 @@
 use super::{
     AttentionAttrs, BlockTopKAttrs, ContractionHead, ContractionRows, DType, ElementwiseBinOp,
     ElementwiseUnOp, ExpertRows, FusedRegion, NonZeroU32, OperandPrecision, PackedWeight, RedOp,
-    RowRegion, SampleRule, ScanAttrs, SelectedAttentionAttrs, StableRankAttrs, TensorType,
+    RowRegion, SampleRule, ScanAttrs, SelectedAttentionAttrs, SiblingKind, SiblingOutput,
+    StableRankAttrs, TensorType,
 };
 
 /// Orthogonal tensor algebra. The whole transformer composes from these (graph-architecture.md 3.2).
@@ -230,6 +231,33 @@ pub enum OpKind {
         /// The pointwise chain applied to the head's result.
         region: FusedRegion,
     },
+    /// Compiler-only horizontal fusion of `S` (`2..=8`) decode contractions sharing one exact F32 activation vector
+    /// and one weight family ([`SiblingKind`]), with every weight remaining in its own resident buffer (ADR-0103).
+    ///
+    /// Operands are `[activation, W_0_sources.., ..., W_{S-1}_sources.., epilogue_extras..]`:
+    /// - Under [`SiblingOutput::Separate`], sibling `0`'s F32 `[.., 1, N_0]` output is the equation's primary result
+    ///   (`eqn.out`), and siblings `1..S` are projected via [`OpKind::SideOutput`] (`index = i - 1`), each over its
+    ///   own `N_i` and optional pointwise epilogue.
+    /// - Under [`SiblingOutput::Combined`], `S` equal-`N` siblings are contracted in the same workgroup and combined
+    ///   in registers by `region` (locals `0..S` bound to the sibling sums, locals `S..` bound to extra broadcastable
+    ///   leaves) into one F32 `[.., 1, N]` output (`0` [`OpKind::SideOutput`]s).
+    ///
+    /// A tracer cannot build one: `Builder` exposes no method for it, enforced by the type system:
+    ///
+    /// ```compile_fail,E0599
+    /// use poot_graph_ir::Builder;
+    ///
+    /// let b = Builder::for_tests();
+    /// let _ = b.sibling_contraction();
+    /// ```
+    SiblingContraction {
+        /// The shared dense dtype or per-sibling packed descriptors.
+        kind: SiblingKind,
+        /// Whether the siblings publish separate outputs (`SideOutput`) or combine in registers.
+        output: SiblingOutput,
+        /// How the activation and weights are read (exact only for decode GEMV).
+        precision: OperandPrecision,
+    },
     /// Batched argtop-k index extraction (spec 136, grouped-MoE prefill routing): `rank [..,E] -> [..,k]` expert
     /// ids. `out[..,r]` is the index `i` along the last axis with `rank[..,i] == r`, for `r` in `0..k`. One shared
     /// `[..,E]` stable rank tensor feeds this directly, with no per-row host loop. The ids are `I32`, the one
@@ -283,11 +311,11 @@ pub enum OpKind {
     /// A row-wise (reduction-rooted) fused region (G5b): last-axis reductions + their pointwise feed and
     /// epilogue, lowered to one row-at-a-time kernel; see [`RowRegion`].
     FusedRow(RowRegion),
-    /// Side output `index` of the multi-output [`OpKind::FusedRow`] that defines its one operand (POOT-1456): a
-    /// value the region's kernel writes besides its result, of type `ty` (the type of the region's local
-    /// [`RowRegion::side_outputs`]`[index]`). It names a value; it computes nothing, and it plans no dispatch.
-    /// The graph check holds the pairing: the operand is a `FusedRow` result, `index` is one of its side
-    /// outputs, `ty` is that local's type, and each side output has exactly one projection.
+    /// Side output `index` of the multi-output [`OpKind::FusedRow`] or [`OpKind::SiblingContraction`] that defines its
+    /// one operand (POOT-1456, POOT-1756): a value the producer's kernel writes besides its primary result, of type
+    /// `ty`. It names a value; it computes nothing, and it plans no dispatch. The graph check holds the pairing: the
+    /// operand is a multi-output producer result, `index` is one of its side outputs, `ty` is that output's type, and
+    /// each side output has exactly one projection.
     SideOutput {
         /// Which of the region's side outputs this is.
         index: usize,

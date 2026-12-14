@@ -37,6 +37,7 @@ pub(crate) fn op_label(op: &OpKind) -> &'static str {
         OpKind::GroupedDenseContraction { .. } => "grouped_dense_contraction",
         OpKind::DenseRowGather { .. } => "dense_row_gather",
         OpKind::ContractionEpilogue { .. } => "contraction_epilogue",
+        OpKind::SiblingContraction { .. } => "sibling_contraction",
         OpKind::ArgTopK { .. } => "arg_top_k",
         OpKind::ExpertGroup { .. } => "expert_group",
         OpKind::IndexedMatMul { .. } => "indexed_matmul",

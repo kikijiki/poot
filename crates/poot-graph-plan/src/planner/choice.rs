@@ -1038,6 +1038,7 @@ mod tests {
                     side_outputs: Vec::new(),
                 },
                 width,
+                schedule: poot_kernelgen::RowSchedule::SCALAR,
             })
         };
         let serial = |b_cols: usize| {
@@ -1106,6 +1107,7 @@ mod tests {
                 grid: [64, 1, 1],
                 meta: vec![32, 4],
                 precision: poot_graph_ir::OperandPrecision::Exact,
+                activation_stored: None,
             }))
         };
         // The register tilings of a short and a long contraction: two lane grids and register tiles.

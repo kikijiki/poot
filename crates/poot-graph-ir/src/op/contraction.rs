@@ -1,6 +1,8 @@
 //! Contraction rows, expert grouping, op classes and contraction heads.
 
-use super::{DType, OpKind, OperandPrecision, PackedWeight, ShapeError};
+use std::ops::Range;
+
+use super::{DType, FusedRegion, LocalId, OpKind, OperandPrecision, PackedWeight, ShapeError};
 
 /// Whether an [`OpKind`] is defined directly or by its decomposition into primitives (see
 /// [`OpKind::class`]).
@@ -216,6 +218,7 @@ impl OpKind {
             | OpKind::PackedContraction { precision, .. }
             | OpKind::DenseContraction { precision, .. }
             | OpKind::GroupedDenseContraction { precision, .. }
+            | OpKind::SiblingContraction { precision, .. }
             | OpKind::IndexedMatMul { precision, .. } => Some(*precision),
             OpKind::ContractionEpilogue { head, .. } => Some(head.precision()),
             OpKind::Attention(attrs) => Some(attrs.precision),
@@ -233,6 +236,7 @@ impl OpKind {
             | OpKind::PackedContraction { precision: p, .. }
             | OpKind::DenseContraction { precision: p, .. }
             | OpKind::GroupedDenseContraction { precision: p, .. }
+            | OpKind::SiblingContraction { precision: p, .. }
             | OpKind::IndexedMatMul { precision: p, .. } => *p = precision,
             OpKind::ContractionEpilogue { head, .. } => *head = head.with_precision(precision),
             OpKind::Attention(attrs) => attrs.precision = precision,
@@ -336,5 +340,488 @@ impl ContractionHead {
             },
             Self::Indexed { rows, .. } => Self::Indexed { rows, precision },
         }
+    }
+}
+
+/// The least siblings an [`OpKind::SiblingContraction`] contracts at once.
+pub const MIN_SIBLINGS: usize = 2;
+
+/// The most siblings an [`OpKind::SiblingContraction`] contracts at once.
+pub const MAX_SIBLINGS: usize = 8;
+
+/// The weight family shared by every sibling of an [`OpKind::SiblingContraction`].
+///
+/// Every sibling keeps its own resident weight buffer(s); no weights are concatenated.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum SiblingKind {
+    /// Each sibling has one rank-2 `[N_i, K]` weight of arithmetic float dtype `weight` (`F32`, `F16` or `BF16`).
+    Dense {
+        /// The shared storage dtype of every sibling's weight.
+        weight: DType,
+    },
+    /// Each sibling has its own [`PackedWeight`] descriptor and `descriptor.sources()` I8 byte carriers, all sharing
+    /// one [`poot_quant::WeightFormat`], one contracting extent `K`, and [`ContractionRows::Blocks`]`(1)`.
+    Packed {
+        /// One descriptor per sibling, in sibling order `0..S`.
+        descriptors: Vec<PackedWeight>,
+    },
+}
+
+impl SiblingKind {
+    /// Total weight source operands across `siblings` siblings.
+    pub fn weight_operands(&self, siblings: usize) -> usize {
+        match self {
+            Self::Dense { .. } => siblings,
+            Self::Packed { descriptors } => descriptors.iter().map(|d| d.sources().len()).sum(),
+        }
+    }
+
+    /// Equation operand range (`1..` after `activation` at `0`) holding sibling `sibling`'s weight source(s).
+    pub fn sibling_weight_range(&self, siblings: usize, sibling: usize) -> Option<Range<usize>> {
+        match self {
+            Self::Dense { .. } => (sibling < siblings).then_some((1 + sibling)..(2 + sibling)),
+            Self::Packed { descriptors } => {
+                if descriptors.len() != siblings || sibling >= siblings {
+                    return None;
+                }
+                let start = 1 + descriptors[..sibling]
+                    .iter()
+                    .map(|d| d.sources().len())
+                    .sum::<usize>();
+                let len = descriptors[sibling].sources().len();
+                Some(start..(start + len))
+            }
+        }
+    }
+}
+
+/// How an [`OpKind::SiblingContraction`] publishes or combines its `S` sibling contractions.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum SiblingOutput {
+    /// `S` independent outputs of arbitrary `N_i`: sibling `0` is the equation's primary output (`eqn.out`), and
+    /// siblings `1..S` are projected via [`OpKind::SideOutput`] (`index = i - 1`). Each sibling `i` optionally runs
+    /// its own pointwise epilogue over `(sum_i, extras_i..)`.
+    Separate {
+        /// One optional pointwise epilogue per sibling, in sibling order `0..S`.
+        epilogues: Vec<Option<FusedRegion>>,
+    },
+    /// `S` equal-`N` siblings computed in the same workgroup and combined in registers by `region` (locals `0..S`
+    /// bound to the `S` sibling sums, locals `S..` bound to extra broadcastable leaves) into one F32 output (`0`
+    /// [`OpKind::SideOutput`]s).
+    Combined {
+        /// Number of co-located equal-`N` siblings (`2..=8`).
+        siblings: usize,
+        /// Closed pointwise region combining locals `0..siblings` and any extra leaves `siblings..n_inputs`.
+        region: FusedRegion,
+    },
+}
+
+impl SiblingOutput {
+    /// Number of sibling contractions `S`.
+    pub fn siblings(&self) -> usize {
+        match self {
+            Self::Separate { epilogues } => epilogues.len(),
+            Self::Combined { siblings, .. } => *siblings,
+        }
+    }
+
+    /// Number of [`OpKind::SideOutput`] projections paired with this equation (`S - 1` for `Separate`, `0` for
+    /// `Combined`).
+    pub fn side_output_count(&self) -> usize {
+        match self {
+            Self::Separate { epilogues } => epilogues.len().saturating_sub(1),
+            Self::Combined { .. } => 0,
+        }
+    }
+
+    /// Number of trailing epilogue extra operands after `[activation, W_0.., ..., W_{S-1}..]`.
+    pub fn extra_operands(&self) -> usize {
+        match self {
+            Self::Separate { epilogues } => epilogues
+                .iter()
+                .flatten()
+                .map(|r| r.n_inputs.saturating_sub(1))
+                .sum(),
+            Self::Combined { siblings, region } => region.n_inputs.saturating_sub(*siblings),
+        }
+    }
+
+    /// For `Separate`, the equation operand range of sibling `sibling`'s epilogue extras (`empty` when `None`).
+    pub fn separate_extra_range(
+        &self,
+        weight_operands: usize,
+        sibling: usize,
+    ) -> Option<Range<usize>> {
+        let Self::Separate { epilogues } = self else {
+            return None;
+        };
+        if sibling >= epilogues.len() {
+            return None;
+        }
+        let mut start = 1 + weight_operands;
+        for region in epilogues[..sibling].iter().flatten() {
+            start += region.n_inputs.saturating_sub(1);
+        }
+        let len = epilogues[sibling]
+            .as_ref()
+            .map_or(0, |region| region.n_inputs.saturating_sub(1));
+        Some(start..(start + len))
+    }
+
+    /// Locate which epilogue region and region local an equation operand at `operand_index` feeds.
+    ///
+    /// For `Separate`, returns `(sibling_index, region, LocalId(1 + offset))`; for `Combined`, returns
+    /// `(0, region, LocalId(siblings + offset))`. Returns `None` for the activation and weight operands.
+    pub fn extra_input_at(
+        &self,
+        weight_operands: usize,
+        operand_index: usize,
+    ) -> Option<(usize, &FusedRegion, LocalId)> {
+        let base = 1 + weight_operands;
+        if operand_index < base {
+            return None;
+        }
+        match self {
+            Self::Separate { epilogues } => {
+                let mut cursor = base;
+                for (sibling, epilogue) in epilogues.iter().enumerate() {
+                    let Some(region) = epilogue.as_ref() else {
+                        continue;
+                    };
+                    let count = region.n_inputs.saturating_sub(1);
+                    if operand_index < cursor + count {
+                        return Some((sibling, region, LocalId::new(1 + (operand_index - cursor))));
+                    }
+                    cursor += count;
+                }
+                None
+            }
+            Self::Combined { siblings, region } => {
+                let count = region.n_inputs.saturating_sub(*siblings);
+                let offset = operand_index - base;
+                (offset < count).then(|| (0, region, LocalId::new(*siblings + offset)))
+            }
+        }
+    }
+
+    /// Mutably borrow the epilogue region at `region_index` (`sibling_index` for `Separate`, `0` for `Combined`).
+    pub fn region_mut(&mut self, region_index: usize) -> Option<&mut FusedRegion> {
+        match self {
+            Self::Separate { epilogues } => epilogues.get_mut(region_index)?.as_mut(),
+            Self::Combined { region, .. } => (region_index == 0).then_some(region),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use poot_quant::{PackedWeight, WeightFormat};
+    use poot_tensor::DType;
+
+    use super::{MAX_SIBLINGS, OperandPrecision, SiblingKind, SiblingOutput};
+    use crate::error::SideOutputReason;
+    use crate::{
+        Atom, Builder, EditError, ElementwiseBinOp, Eqn, FragmentDtype, FusedOp, FusedOperand,
+        FusedRegion, FusedStep, GraphValidationError, LocalId, OpKind, ShapeError, TensorType,
+        packed_source_constants,
+    };
+
+    fn combined_mul_region(siblings: usize) -> FusedRegion {
+        FusedRegion {
+            n_inputs: siblings,
+            steps: vec![FusedStep {
+                op: FusedOp::Binary(ElementwiseBinOp::Mul),
+                inputs: vec![
+                    FusedOperand::Local(LocalId::new(0)),
+                    FusedOperand::Local(LocalId::new(1)),
+                ],
+            }],
+            output: LocalId::new(siblings),
+            pack: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sibling_contraction_infer_checks_precision_count_format_shape_and_region() {
+        let act = TensorType::f32(vec![1, 256]);
+        let w0 = TensorType::new(vec![64, 256], DType::BF16);
+        let w1 = TensorType::new(vec![32, 256], DType::BF16);
+
+        // Exact precision is required for decode GEMV sibling contractions.
+        let narrowed = OpKind::SiblingContraction {
+            kind: SiblingKind::Dense {
+                weight: DType::BF16,
+            },
+            output: SiblingOutput::Separate {
+                epilogues: vec![None, None],
+            },
+            precision: OperandPrecision::Narrow(FragmentDtype::Bf16),
+        };
+        assert!(matches!(
+            narrowed.infer(&[act.clone(), w0.clone(), w1.clone()]),
+            Err(ShapeError::SiblingContractionPrecision { .. })
+        ));
+
+        // Sibling count must lie in 2..=8.
+        for bad_count in [1usize, MAX_SIBLINGS + 1] {
+            let op = OpKind::SiblingContraction {
+                kind: SiblingKind::Dense {
+                    weight: DType::BF16,
+                },
+                output: SiblingOutput::Separate {
+                    epilogues: vec![None; bad_count],
+                },
+                precision: OperandPrecision::Exact,
+            };
+            let mut ins = vec![act.clone()];
+            ins.extend((0..bad_count).map(|_| w0.clone()));
+            assert!(matches!(
+                op.infer(&ins),
+                Err(ShapeError::SiblingContractionCount { siblings }) if siblings == bad_count
+            ));
+        }
+
+        // Packed descriptor count must match sibling count, and formats must match.
+        let q4 = PackedWeight::try_new(WeightFormat::Q4_K, [64, 256]).unwrap();
+        let q6 = PackedWeight::try_new(WeightFormat::Q6_K, [64, 256]).unwrap();
+        let mismatch_desc = OpKind::SiblingContraction {
+            kind: SiblingKind::Packed {
+                descriptors: vec![q4],
+            },
+            output: SiblingOutput::Separate {
+                epilogues: vec![None, None],
+            },
+            precision: OperandPrecision::Exact,
+        };
+        assert!(matches!(
+            mismatch_desc.infer(std::slice::from_ref(&act)),
+            Err(ShapeError::SiblingContractionDescriptors {
+                expected: 2,
+                actual: 1
+            })
+        ));
+
+        let mismatch_fmt = OpKind::SiblingContraction {
+            kind: SiblingKind::Packed {
+                descriptors: vec![q4, q6],
+            },
+            output: SiblingOutput::Separate {
+                epilogues: vec![None, None],
+            },
+            precision: OperandPrecision::Exact,
+        };
+        let mut packed_ins = vec![act.clone()];
+        for (i, d) in [q4, q6].into_iter().enumerate() {
+            for (_, ty) in packed_source_constants(&format!("s{i}"), d) {
+                packed_ins.push(ty);
+            }
+        }
+        assert!(matches!(
+            mismatch_fmt.infer(&packed_ins),
+            Err(ShapeError::SiblingContractionFormat {
+                expected_format: WeightFormat::Q4_K,
+                actual_format: WeightFormat::Q6_K,
+                ..
+            })
+        ));
+
+        // M != 1 and unequal N in Combined mode both fail SiblingContractionShape.
+        let prefill_act = TensorType::f32(vec![2, 256]);
+        let valid_sep = OpKind::SiblingContraction {
+            kind: SiblingKind::Dense {
+                weight: DType::BF16,
+            },
+            output: SiblingOutput::Separate {
+                epilogues: vec![None, None],
+            },
+            precision: OperandPrecision::Exact,
+        };
+        assert!(matches!(
+            valid_sep.infer(&[prefill_act, w0.clone(), w1.clone()]),
+            Err(ShapeError::SiblingContractionShape { .. })
+        ));
+
+        let combined_op = OpKind::SiblingContraction {
+            kind: SiblingKind::Dense {
+                weight: DType::BF16,
+            },
+            output: SiblingOutput::Combined {
+                siblings: 2,
+                region: combined_mul_region(2),
+            },
+            precision: OperandPrecision::Exact,
+        };
+        assert!(matches!(
+            combined_op.infer(&[act.clone(), w0.clone(), w1.clone()]),
+            Err(ShapeError::SiblingContractionShape { .. })
+        ));
+
+        // Combined region must declare at least `siblings` inputs.
+        let short_region = OpKind::SiblingContraction {
+            kind: SiblingKind::Dense {
+                weight: DType::BF16,
+            },
+            output: SiblingOutput::Combined {
+                siblings: 2,
+                region: FusedRegion {
+                    n_inputs: 1,
+                    steps: Vec::new(),
+                    output: LocalId::new(0),
+                    pack: Vec::new(),
+                },
+            },
+            precision: OperandPrecision::Exact,
+        };
+        assert!(matches!(
+            short_region.infer(&[act, w0.clone(), w0]),
+            Err(ShapeError::SiblingContractionRegion { packed: false })
+        ));
+    }
+
+    #[test]
+    fn check_side_outputs_pairs_separate_siblings_and_refuses_combined_or_mismatched_sides() {
+        let b = Builder::for_tests();
+        let x = b.constant("x", TensorType::f32(vec![1, 16])).unwrap();
+        let w0 = b
+            .constant("w0", TensorType::new(vec![32, 16], DType::BF16))
+            .unwrap();
+        let w1 = b
+            .constant("w1", TensorType::new(vec![8, 16], DType::BF16))
+            .unwrap();
+        let mut plan = b.append_plan(0).unwrap();
+        let s0 = plan
+            .equation(
+                OpKind::SiblingContraction {
+                    kind: SiblingKind::Dense {
+                        weight: DType::BF16,
+                    },
+                    output: SiblingOutput::Separate {
+                        epilogues: vec![None, None],
+                    },
+                    precision: OperandPrecision::Exact,
+                },
+                vec![
+                    Atom::Value(x.id()),
+                    Atom::Value(w0.id()),
+                    Atom::Value(w1.id()),
+                ],
+            )
+            .unwrap();
+        let s1 = plan
+            .equation(
+                OpKind::SideOutput {
+                    index: 0,
+                    ty: TensorType::f32(vec![1, 8]),
+                },
+                vec![Atom::Value(s0.id())],
+            )
+            .unwrap();
+        let sum = plan
+            .equation(
+                OpKind::Reduce {
+                    op: crate::RedOp::Sum,
+                    axis: 1,
+                    keepdim: false,
+                },
+                vec![Atom::Value(s0.id())],
+            )
+            .unwrap();
+        let sum1 = plan
+            .equation(
+                OpKind::Reduce {
+                    op: crate::RedOp::Sum,
+                    axis: 1,
+                    keepdim: false,
+                },
+                vec![Atom::Value(s1.id())],
+            )
+            .unwrap();
+        let total = plan
+            .equation(
+                OpKind::Binary(ElementwiseBinOp::Add),
+                vec![Atom::Value(sum.id()), Atom::Value(sum1.id())],
+            )
+            .unwrap();
+        plan.declare_result(total).unwrap();
+        let mut prepared = b.preflight_append(plan).unwrap();
+        let out = b.commit_append(&mut prepared).unwrap();
+        let g = b.finish(out).unwrap();
+
+        // Out-of-range side index on Separate (only 1 side output exists for 2 siblings).
+        let mut edit = g.edit();
+        edit.eqn_mut(1).op = OpKind::SideOutput {
+            index: 1,
+            ty: TensorType::f32(vec![1, 8]),
+        };
+        assert!(matches!(
+            edit.commit(),
+            Err(EditError::Invalid(
+                GraphValidationError::SideOutputPairing {
+                    reason: SideOutputReason::NoSuchSideOutput { index: 1, sides: 1 },
+                    ..
+                }
+            ))
+        ));
+
+        // Combined mode exposes 0 side outputs.
+        let b2 = Builder::for_tests();
+        let x2 = b2.constant("x", TensorType::f32(vec![1, 16])).unwrap();
+        let wa = b2
+            .constant("wa", TensorType::new(vec![16, 16], DType::BF16))
+            .unwrap();
+        let wb = b2
+            .constant("wb", TensorType::new(vec![16, 16], DType::BF16))
+            .unwrap();
+        let mut plan2 = b2.append_plan(0).unwrap();
+        let comb = plan2
+            .equation(
+                OpKind::SiblingContraction {
+                    kind: SiblingKind::Dense {
+                        weight: DType::BF16,
+                    },
+                    output: SiblingOutput::Combined {
+                        siblings: 2,
+                        region: combined_mul_region(2),
+                    },
+                    precision: OperandPrecision::Exact,
+                },
+                vec![
+                    Atom::Value(x2.id()),
+                    Atom::Value(wa.id()),
+                    Atom::Value(wb.id()),
+                ],
+            )
+            .unwrap();
+        plan2.declare_result(comb).unwrap();
+        let mut prep2 = b2.preflight_append(plan2).unwrap();
+        let out2 = b2.commit_append(&mut prep2).unwrap();
+        let g2 = b2.finish(out2).unwrap();
+
+        let comb_id = g2.eqns()[0].out;
+        let comb_layer = g2.eqns()[0].layer;
+        let mut edit2 = g2.edit();
+        let side_meta = edit2.values()[comb_id].clone();
+        let side_val = edit2.push_value(side_meta);
+        edit2.insert_eqn(
+            1,
+            Eqn {
+                op: OpKind::SideOutput {
+                    index: 0,
+                    ty: TensorType::f32(vec![1, 16]),
+                },
+                inputs: vec![Atom::Value(comb_id)],
+                out: side_val,
+                layer: comb_layer,
+            },
+        );
+        assert!(matches!(
+            edit2.commit(),
+            Err(EditError::Invalid(
+                GraphValidationError::SideOutputPairing {
+                    reason: SideOutputReason::NoSuchSideOutput { index: 0, sides: 0 },
+                    ..
+                }
+            ))
+        ));
     }
 }

@@ -306,20 +306,32 @@ pub(crate) fn dense_contraction_weight_storage(dtype: DType) -> Option<StorageKi
     }
 }
 
-/// The value an equation reads as a dense weight or embedding table whose planned storage differs from its
-/// dtype's dense default (a packed F16 weight, Card 1007), with the
-/// operand position it reads it at and that storage.
-fn packed_weight_read(eqn: &Eqn) -> Option<(ValueId, usize, StorageKind)> {
-    let (dtype, position) = match &eqn.op {
-        OpKind::DenseRowGather { source } => (*source, 0),
-        op => (op.dense_weight()?, 1),
+/// Every `(value, operand_position, storage_kind)` an equation reads as a dense weight or embedding table whose
+/// planned storage differs from its dtype's dense default (a packed F16 weight, Card 1007).
+fn packed_weight_reads(eqn: &Eqn) -> Vec<(ValueId, usize, StorageKind)> {
+    let candidates: Vec<(DType, usize)> = match &eqn.op {
+        OpKind::DenseRowGather { source } => vec![(*source, 0)],
+        OpKind::SiblingContraction {
+            kind: poot_graph_ir::SiblingKind::Dense { weight },
+            output,
+            ..
+        } => (0..output.siblings()).map(|s| (*weight, 1 + s)).collect(),
+        op => match op.dense_weight() {
+            Some(dtype) => vec![(dtype, 1)],
+            None => Vec::new(),
+        },
     };
-    let Some(Atom::Value(value)) = eqn.inputs.get(position) else {
-        return None;
-    };
-    dense_contraction_weight_storage(dtype)
-        .filter(|&kind| DeviceDType::of(dtype).map(StorageKind::Dense) != Some(kind))
-        .map(|kind| (*value, position, kind))
+    candidates
+        .into_iter()
+        .filter_map(|(dtype, position)| {
+            let Some(Atom::Value(value)) = eqn.inputs.get(position) else {
+                return None;
+            };
+            dense_contraction_weight_storage(dtype)
+                .filter(|&kind| DeviceDType::of(dtype).map(StorageKind::Dense) != Some(kind))
+                .map(|kind| (*value, position, kind))
+        })
+        .collect()
 }
 
 /// Every dense-contraction weight and row-gather table whose planned storage differs from its dtype's dense
@@ -335,14 +347,15 @@ fn dense_contraction_weight_storages(
     let weights: HashMap<ValueId, StorageKind> = g
         .eqns()
         .iter()
-        .filter_map(packed_weight_read)
+        .flat_map(packed_weight_reads)
         .map(|(value, _, kind)| (value, kind))
         .collect();
     for (&value, &kind) in &weights {
         let sole_reader = g.eqns().iter().all(|eqn| {
+            let reads = packed_weight_reads(eqn);
             eqn.inputs.iter().enumerate().all(|(position, operand)| {
                 !matches!(operand, Atom::Value(read) if *read == value)
-                    || packed_weight_read(eqn) == Some((value, position, kind))
+                    || reads.contains(&(value, position, kind))
             })
         });
         if g.meta(value).storage != Storage::Const

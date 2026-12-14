@@ -123,6 +123,8 @@ fn expectations() -> Vec<(&'static str, Vec<Admits>)> {
             "contraction_epilogue",
             vec![Nothing, OtherFloats, Nothing, Nothing],
         ),
+        ("sibling_contraction bf16 separate", rigid(4)),
+        ("sibling_contraction e2m1row32 combined", rigid(5)),
         ("arg_top_k", vec![OtherFloats]),
         ("expert_group", rigid(1)),
         ("indexed_matmul", vec![Nothing, OtherFloats, Nothing]),

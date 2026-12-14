@@ -188,6 +188,13 @@ macro_rules! stable_rank_ops {
     };
 }
 
+/// Ops planned by `planner::sibling` (POOT-1756).
+macro_rules! sibling_ops {
+    () => {
+        OpKind::SiblingContraction { .. }
+    };
+}
+
 /// The side output projection (POOT-1456): planned here, as no dispatch, because its region's dispatch writes it.
 macro_rules! side_output_ops {
     () => {
@@ -238,12 +245,17 @@ mod packed;
 mod packed_dequant;
 mod sampling;
 mod scan;
+mod sibling;
 mod stable_rank;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use choice::NoDispatch;
 pub(crate) use choice::PlannedDispatch;
 pub use choice::{AieSchedule, KernelChoice, Planned};
+pub(crate) use gemv_geometry::{
+    dense_sibling_combined_launch, dense_sibling_separate_launch, packed_sibling_combined_geometry,
+    packed_sibling_separate_geometry,
+};
 pub(crate) use matmul::epilogue_head_lowers;
 pub(crate) use moe::grouping_candidate;
 pub(crate) use packed_dequant::packed_grouping_candidate;
@@ -590,7 +602,10 @@ fn narrows(
 fn reads_narrow_operands(op: &OpKind) -> bool {
     matches!(
         op,
-        OpKind::Cast { .. } | OpKind::FusedRow(_) | OpKind::ContractionEpilogue { .. }
+        OpKind::Cast { .. }
+            | OpKind::FusedRow(_)
+            | OpKind::ContractionEpilogue { .. }
+            | OpKind::SiblingContraction { .. }
     )
 }
 
@@ -785,6 +800,7 @@ fn plan_aie_eqn(
         | moe_ops!()
         | attention_ops!()
         | scan_ops!()
+        | sibling_ops!()
         | block_top_k_ops!()
         | stable_rank_ops!() => {
             // Any other op's lowering reads GPU capabilities.
@@ -848,6 +864,7 @@ fn admit_dtypes(op: &OpKind, dtypes: StorageDtypes, caps: &DeviceCaps) -> Result
         matmul_ops!() => matmul::admits_dtypes(dtypes),
         attention_ops!() => attention::admits_dtypes(dtypes),
         scan_ops!() => scan::admits_dtypes(dtypes),
+        sibling_ops!() => sibling::admits_dtypes(dtypes),
         block_top_k_ops!() => block_top_k::admits_dtypes(dtypes),
         stable_rank_ops!() => stable_rank::admits_dtypes(dtypes),
         sampling_ops!() => sampling::admits_dtypes(dtypes),
@@ -880,6 +897,7 @@ pub(crate) fn operand_demand(g: GraphTables<'_>, eqn: &Eqn, position: usize) -> 
         | matmul_ops!()
         | attention_ops!()
         | scan_ops!()
+        | sibling_ops!()
         | block_top_k_ops!()
         | stable_rank_ops!()
         | cast_ops!()
@@ -947,6 +965,7 @@ fn plan_gpu_eqn(
         matmul_ops!() => matmul::plan(ctx, backend, caps)?,
         attention_ops!() => attention::plan(g, eqn, backend, caps, limits)?,
         scan_ops!() => scan::plan(g, eqn, backend, caps, limits)?,
+        sibling_ops!() => sibling::plan(ctx, backend, caps)?,
         block_top_k_ops!() => block_top_k::plan(g, eqn, backend, caps, limits)?,
         stable_rank_ops!() => stable_rank::plan(g, eqn, backend, caps, limits)?,
         cast_ops!() => cast::plan(ctx, backend, caps)?,

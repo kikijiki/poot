@@ -20,12 +20,12 @@ use poot_target::RoundingConversions;
 /// read only over runs of whole groups.
 #[derive(Clone, Copy)]
 pub(crate) struct GemvLaunch {
-    width: usize,
-    cols: usize,
-    unroll: usize,
-    activation: GemvActivation,
-    rows: usize,
-    depth: usize,
+    pub(super) width: usize,
+    pub(super) cols: usize,
+    pub(super) unroll: usize,
+    pub(super) activation: GemvActivation,
+    pub(super) rows: usize,
+    pub(super) depth: usize,
 }
 
 /// The lanes of one [`GemvActivation::Vec4`] group read.
@@ -84,7 +84,7 @@ impl GemvLaunch {
     }
 
     /// Lanes that share one output column.
-    fn lanes_per_col(self) -> usize {
+    pub(super) fn lanes_per_col(self) -> usize {
         self.width / self.cols
     }
 }
@@ -162,7 +162,7 @@ pub(crate) struct GemvParams {
 
 /// The zero a carried local starts as: the loop reads every slot of the rotation, so none may be unassigned when a
 /// short row never loads it.
-fn zero(ty: &Ty) -> Constant {
+pub(super) fn zero(ty: &Ty) -> Constant {
     match ty {
         Ty::Usize => Constant::Usize(0),
         Ty::U32 => Constant::U32(0),
@@ -590,7 +590,7 @@ impl<'a> RunLoop<'a> {
 }
 
 /// The `count` activation values from element `act_base`, read as vector groups of [`ACTIVATION_GROUP`].
-fn emit_activation_groups(
+pub(super) fn emit_activation_groups(
     e: &mut Emit,
     activation: Local,
     act_base: Local,
@@ -1016,7 +1016,7 @@ fn emit_column_stores(
 }
 
 /// Output column `column * rows + r`: row `r` of group-column `column`, as a local.
-fn row_of(e: &mut Emit, column: Local, rows: usize, r: usize) -> Local {
+pub(super) fn row_of(e: &mut Emit, column: Local, rows: usize, r: usize) -> Local {
     if rows == 1 {
         return column;
     }
@@ -1031,7 +1031,7 @@ fn row_of(e: &mut Emit, column: Local, rows: usize, r: usize) -> Local {
 /// The `(half, thresh)` rounds of a ceil-halving tree over `live` partials: round `i` folds
 /// partial `p + half` into partial `p` for every `p < thresh`, leaving `half` live, until one is
 /// left. Exact for any `live`, not just a power of two (the unpaired partial rides forward).
-fn column_tree_rounds(live: usize) -> Vec<(usize, usize)> {
+pub(super) fn column_tree_rounds(live: usize) -> Vec<(usize, usize)> {
     let mut rounds = Vec::new();
     let mut live = live;
     while live > 1 {

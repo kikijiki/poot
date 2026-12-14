@@ -11,7 +11,7 @@ use crate::kernel_mapping::{
     map_row_value, map_unary, narrowing_store_op,
 };
 use crate::planner::{GraphTables, Layout, PlanCtx, StorageDtypes};
-use crate::predicates::{LayoutDemand, elementwise_fold, row_parallel_width};
+use crate::predicates::{LayoutDemand, elementwise_fold, row_parallel_schedule};
 use crate::refusal::Site;
 use poot_graph_ir::LocalId;
 use poot_graph_ir::{FusedOp, FusedOperand};
@@ -37,14 +37,17 @@ pub(super) fn admits_dtypes(op: &OpKind, dtypes: StorageDtypes) -> Result<(), Ca
 
 /// What this family needs of the layout it reads operand `position` (the value `value`) through. Every pointwise
 /// op reads its leaves through their layouts (the pointwise synthesizer, `fused_views`): an elementwise `Binary`,
-/// a `Unary`, a `Fused` region of f32 or exact-I32 leaves, a `FusedRow` of f32 leaves. A two-byte leaf, a
-/// `Select` and a `Rope` read flat, and so does a reduction.
+/// a `Unary`, a `Fused` region of f32 or exact-I32 leaves, a `FusedRow` of f32 leaves, and an F32 `Reduce`
+/// through [`LayoutDemand::RowCoalesced`] (so transposed non-last reduces promote to zero-copy views while
+/// non-dense row-strided column slices materialize a coalesced copy). A two-byte leaf, a `Select` and a `Rope`
+/// read flat.
 pub(super) fn layout_demand(g: GraphTables<'_>, eqn: &Eqn, value: ValueId) -> LayoutDemand {
     let dtype = g.aval(value).dtype;
     let words = matches!(dtype, DType::F32 | DType::I32);
     match &eqn.op {
         OpKind::Binary(_) | OpKind::Unary(_) | OpKind::Fused(_) if words => LayoutDemand::Any,
         OpKind::FusedRow(_) if dtype == DType::F32 => LayoutDemand::Any,
+        OpKind::Reduce { .. } if dtype == DType::F32 => LayoutDemand::RowCoalesced,
         _ => LayoutDemand::Dense,
     }
 }
@@ -297,10 +300,15 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
                 RedOp::Sum => (BinOp::Add, 0.0f32),
                 RedOp::Max => (BinOp::Max, f32::NEG_INFINITY),
             };
+            let cols = a[*axis];
             generate(KernelRequest::Row(RowSpec::ReduceLast {
                 dt: fty(odt)?,
                 op: kb,
-                cols: a[*axis],
+                input: ViewOperand {
+                    layout: layout_of(ids[0]),
+                    shape: a,
+                },
+                cols,
                 init_bits: init.to_bits(),
                 numel: out_numel,
                 workgroup: lowering.workgroup(out_numel),
@@ -470,17 +478,30 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
                     .map(|&side| map_row_value(side, region.n_inputs))
                     .collect(),
             };
+            let numel = row_shape.iter().product::<usize>().max(1);
+            let num_rows = (numel / n_cols.max(1)).max(1);
+            let leaf_operands = leaves(&ids);
+            // One workgroup of `width` lanes per row (spec 013); an AIE core is one lane, the form of
+            // the generator without workgroup memory.
+            let (width, schedule) = match lowering {
+                Lowering::Gpu { backend, caps } => row_parallel_schedule(
+                    backend,
+                    caps,
+                    &row_shape,
+                    num_rows,
+                    n_cols,
+                    &leaf_operands,
+                    &kernel.leaf_storage,
+                ),
+                Lowering::Aie { .. } => (1, kg::RowSchedule::SCALAR),
+            };
             generate(KernelRequest::Row(RowSpec::Fused {
-                numel: row_shape.iter().product::<usize>().max(1),
+                numel,
                 row_shape,
-                leaves: leaves(&ids),
+                leaves: leaf_operands,
                 kernel,
-                // One workgroup of `width` lanes per row (spec 013); an AIE core is one lane, the form of
-                // the generator without workgroup memory.
-                width: match lowering {
-                    Lowering::Gpu { .. } => row_parallel_width(n_cols),
-                    Lowering::Aie { .. } => 1,
-                },
+                width,
+                schedule,
             }))?
         }
         OpKind::Iota { .. } => {
@@ -489,6 +510,7 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
         imported_ops!()
         | side_output_ops!()
         | packed_ops!()
+        | sibling_ops!()
         | moe_ops!()
         | matmul_ops!()
         | attention_ops!()

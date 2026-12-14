@@ -415,6 +415,9 @@ poot-eval	poot-eval	model-free	tests::selected_attention::selecting_every_block_
 poot-eval	poot-eval	model-free	tests::selected_attention::the_definition_attends_over_exactly_the_selected_keys
 poot-eval	poot-eval	model-free	tests::selected_attention::the_oracle_refuses_a_selection_it_cannot_expand
 poot-eval	poot-eval	model-free	tests::selected_attention::the_typing_rule_refuses_what_it_cannot_read
+poot-eval	poot-eval	model-free	tests::sibling_contraction::combined_dense_and_packed_glu_and_3way_match_primitive_chains_to_bits
+poot-eval	poot-eval	model-free	tests::sibling_contraction::separate_dense_2_3_4_way_sibling_contractions_match_primitive_chains_to_bits
+poot-eval	poot-eval	model-free	tests::sibling_contraction::separate_packed_2_3_4_way_sibling_contractions_match_single_siblings_to_bits
 poot-eval	poot-eval	model-free	tests::stable_rank::eligibility_is_the_class_eligible_at_least_one
 poot-eval	poot-eval	model-free	tests::stable_rank::the_definition_ranks_what_the_plain_sort_ranks
 poot-eval	poot-eval	model-free	tests::stable_rank::the_masked_definition_ranks_the_eligible_class_first
@@ -759,6 +762,8 @@ poot-graph-ir	poot-graph-ir	model-free	index_guard::tests::guard_helper_emits_th
 poot-graph-ir	poot-graph-ir	model-free	index_guard::tests::guard_helper_rejects_a_selector_it_cannot_guard
 poot-graph-ir	poot-graph-ir	model-free	index_guard::tests::the_declared_witness_is_proven_to_observe_the_invalid_flag_and_only_that_one
 poot-graph-ir	poot-graph-ir	model-free	index_guard::tests::the_emitter_orders_its_equations_and_surfaces_a_refusing_sink
+poot-graph-ir	poot-graph-ir	model-free	op::contraction::tests::check_side_outputs_pairs_separate_siblings_and_refuses_combined_or_mismatched_sides
+poot-graph-ir	poot-graph-ir	model-free	op::contraction::tests::sibling_contraction_infer_checks_precision_count_format_shape_and_region
 poot-graph-ir	poot-graph-ir	model-free	op::tests::a_causal_attention_types_over_query_positions_and_refuses_each_disagreement
 poot-graph-ir	poot-graph-ir	model-free	op::tests::a_matmul_stores_its_first_operands_dtype
 poot-graph-ir	poot-graph-ir	model-free	op::tests::a_paged_attention_types_over_pools_and_a_block_table_and_refuses_each_disagreement
@@ -1485,6 +1490,8 @@ poot-graph-plan	poot-graph-plan::fragment_contraction_plan	model-free	radv_keeps
 poot-graph-plan	poot-graph-plan::fused_attention_rope_shape_proofs	model-free	broadcast_kv_attention_stays_decomposed_and_matches_the_oracle
 poot-graph-plan	poot-graph-plan::fused_attention_rope_shape_proofs	model-free	optimize_preserves_attention_over_head_layouts
 poot-graph-plan	poot-graph-plan::fused_attention_rope_shape_proofs	model-free	rope_chain_that_broadcasts_x_up_optimizes_to_a_plannable_graph
+poot-graph-plan	poot-graph-plan::fused_row_schedule	model-free	fused_row_decode_schedule_on_ptx_and_rocm_caps
+poot-graph-plan	poot-graph-plan::fused_row_schedule	model-free	fused_row_schedule_respects_vulkan_wgpu_caps_and_lds_fallback
 poot-graph-plan	poot-graph-plan::fusion_soundness	model-free	recip_tanh_erf_fused_region_matches_the_oracle
 poot-graph-plan	poot-graph-plan::fuzz_primitives_fusion	model-free	fused_equals_unfused_elementwise_chain_all_fusable
 poot-graph-plan	poot-graph-plan::fuzz_primitives_fusion	model-free	fused_equals_unfused_matmul_epilogue
@@ -1535,6 +1542,10 @@ poot-graph-plan	poot-graph-plan::narrow_activation_storage	model-free	a_value_ev
 poot-graph-plan	poot-graph-plan::narrow_activation_storage	model-free	a_value_stored_narrow_shares_its_arena_slot_with_f32_values
 poot-graph-plan	poot-graph-plan::narrow_activation_storage	model-free	an_exact_program_stores_nothing_narrow
 poot-graph-plan	poot-graph-plan::narrow_activation_storage	model-free	an_f16_activation_is_stored_f16_by_the_region_that_computes_it
+poot-graph-plan	poot-graph-plan::narrow_activation_storage	model-free	packed_blocks_activations_are_stored_narrow_when_native_two_byte_floats
+poot-graph-plan	poot-graph-plan::narrow_activation_storage	model-free	packed_decode_gemv_stays_f32_even_when_native_two_byte_floats
+poot-graph-plan	poot-graph-plan::narrow_activation_storage	model-free	packed_indexed_activations_are_stored_narrow_when_native_two_byte_floats
+poot-graph-plan	poot-graph-plan::narrow_activation_storage	model-free	plain_packed_contraction_narrows_its_output_for_narrowed_packed_reader
 poot-graph-plan	poot-graph-plan::narrow_activation_storage	model-free	the_narrowed_program_evaluates_bit_for_bit_as_the_declared_one
 poot-graph-plan	poot-graph-plan::numerical_legality	model-free	explicit_narrow_casts_remain_between_contraction_and_epilogue
 poot-graph-plan	poot-graph-plan::numerical_legality	model-free	finite_scaled_contraction_survives_compile
@@ -1603,8 +1614,15 @@ poot-graph-plan	poot-graph-plan::row_scale_fusion	model-free	a_row_scale_between
 poot-graph-plan	poot-graph-plan::row_scale_fusion	model-free	a_side_output_read_before_the_region_ends_falls_back_to_single_use_fusion
 poot-graph-plan	poot-graph-plan::row_scale_fusion	model-free	the_fused_row_scale_evaluates_bit_for_bit_as_the_declared_block
 poot-graph-plan	poot-graph-plan::row_scale_fusion	model-free	the_kv_quant_scale_and_its_divide_are_one_row_region
+poot-graph-plan	poot-graph-plan::sibling_contraction_plan	model-free	metamorphic_sibling_permutations_fuse_to_identical_dispatches_and_bits
+poot-graph-plan	poot-graph-plan::sibling_contraction_plan	model-free	near_misses_refuse_cleanly_without_cycles_or_drift
+poot-graph-plan	poot-graph-plan::sibling_contraction_plan	model-free	qkv_and_glu_fuse_with_oracle_parity_and_conserve_weight_residency_bytes
 poot-graph-plan	poot-graph-plan::slice_of_concat	model-free	a_pinned_whole_part_slice_keeps_its_equation
 poot-graph-plan	poot-graph-plan::slice_of_concat	model-free	slice_of_concat_simplifies_exactly
+poot-graph-plan	poot-graph-plan::strided_nonkeepdim_reduce	model-free	column_sliced_reduce_materializes_coalesced_copy_instead_of_uncoalesced_strided_read
+poot-graph-plan	poot-graph-plan::strided_nonkeepdim_reduce	model-free	sc001_mean_streams_compiles_to_one_multi_row_fused_row_and_is_bit_exact
+poot-graph-plan	poot-graph-plan::strided_nonkeepdim_reduce	model-free	sc002_router_by_slot_compiles_to_one_parallel_fused_row
+poot-graph-plan	poot-graph-plan::strided_nonkeepdim_reduce	model-free	sc003_moe_combine_has_zero_materialized_transposes_and_is_bit_exact
 poot-graph-plan	poot-graph-plan::tiling_pin	model-free	a_pin_the_device_cannot_run_is_refused_by_name
 poot-graph-plan	poot-graph-plan::tiling_pin	model-free	a_pinned_tiling_is_the_tiling_planned
 poot-graph-plan	poot-graph-plan::tiling_pin	model-free	an_unpinned_plan_is_the_cost_models_choice_and_equals_the_plan_pinned_to_it
@@ -1810,6 +1828,10 @@ poot-kernelgen	poot-kernelgen	model-free	contraction::invariant::a_compiled_choi
 poot-kernelgen	poot-kernelgen	model-free	contraction::invariant::the_chosen_schedule_never_loses_to_exact
 poot-kernelgen	poot-kernelgen	model-free	contraction::invariant::the_packed_sweep_covers_the_formats_the_grouped_rows_name
 poot-kernelgen	poot-kernelgen	model-free	contraction::invariant::the_sweep_reaches_both_sides_of_the_choice
+poot-kernelgen	poot-kernelgen	model-free	contraction::sibling::tests::combined_dense_and_packed_sibling_gemv_matches_single_gemvs_to_bits
+poot-kernelgen	poot-kernelgen	model-free	contraction::sibling::tests::separate_dense_sibling_gemv_matches_single_gemv_to_bits
+poot-kernelgen	poot-kernelgen	model-free	contraction::sibling::tests::separate_packed_sibling_gemv_matches_single_packed_gemv_to_bits
+poot-kernelgen	poot-kernelgen	model-free	contraction::sibling::tests::sibling_gemv_compiles_to_valid_spirv_and_narrowed_nvptx_at_real_qwen_dimensions
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::a_compiled_selection_takes_the_cheapest_candidate_that_holds
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::a_contraction_below_the_device_takes_the_cheapest_lane_step
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::a_fragment_round_stages_whole_requests_of_every_operand_row
@@ -1897,9 +1919,11 @@ poot-kernelgen	poot-kernelgen	model-free	packed::indexed::tests::an_invalid_expe
 poot-kernelgen	poot-kernelgen	model-free	packed::indexed::tests::dense_rows_match_the_per_row_expert_product
 poot-kernelgen	poot-kernelgen	model-free	packed::indexed::tests::extreme_e8m0_scales_propagate_like_the_oracle
 poot-kernelgen	poot-kernelgen	model-free	packed::indexed::tests::one_hot_rows_equal_the_selected_experts_decoded_column
+poot-kernelgen	poot-kernelgen	model-free	packed::indexed::tests::packed_indexed_narrow_activation_and_store_match_cpu_oracle
 poot-kernelgen	poot-kernelgen	model-free	packed::indexed::tests::the_gate_weighting_epilogue_scales_each_rows_completed_sum
 poot-kernelgen	poot-kernelgen	model-free	packed::kernel::tile_size_tests::a_tiled_schedule_refuses_only_a_zero_tile
 poot-kernelgen	poot-kernelgen	model-free	packed::kernel::tile_size_tests::packed_blocks_gt1_silu_epilogue_matches_cpu_oracle_on_gemv_and_tiled
+poot-kernelgen	poot-kernelgen	model-free	packed::kernel::tile_size_tests::packed_blocks_narrow_activation_and_store_match_cpu_oracle
 poot-kernelgen	poot-kernelgen	model-free	packed::planar_contraction_tests::contraction_gemv_matches_reference_for_every_planar_format
 poot-kernelgen	poot-kernelgen	model-free	packed::planar_contraction_tests::contraction_tiled_matches_reference_at_the_planned_geometries
 poot-kernelgen	poot-kernelgen	model-free	packed::planar_contraction_tests::contraction_tiled_matches_reference_block_diagonal_ragged_for_every_planar_format
@@ -1932,6 +1956,7 @@ poot-kernelgen	poot-kernelgen	model-free	register_budget::the_fragment_selected_
 poot-kernelgen	poot-kernelgen	model-free	register_budget::the_gemv_geometries_within_the_register_budget_spill_no_register
 poot-kernelgen	poot-kernelgen	model-free	register_budget::the_pipelined_fragment_contraction_loads_ahead_of_its_multiplies
 poot-kernelgen	poot-kernelgen	model-free	register_budget::the_planned_packed_expert_tilings_spill_no_register
+poot-kernelgen	poot-kernelgen	model-free	register_budget::the_sibling_gemv_schedules_at_real_qwen_dimensions_spill_no_register
 poot-kernelgen	poot-kernelgen	model-free	register_budget::the_tiled_attention_at_its_planned_tilings_spills_no_register
 poot-kernelgen	poot-kernelgen	model-free	request::tests::a_body_budget_takes_exactly_its_limits_and_refuses_the_next_reservation
 poot-kernelgen	poot-kernelgen	model-free	request::tests::a_body_over_the_limits_is_refused_after_generation_when_its_request_cannot_be_sized
@@ -2063,8 +2088,11 @@ poot-kernelgen	poot-kernelgen::fragment_lds_probe	model-free	spirv_probes_valida
 poot-kernelgen	poot-kernelgen::fragment_lds_probe	model-free	spirv_refuses_bf16_and_declared_element_access
 poot-kernelgen	poot-kernelgen::fused_row_interp	model-free	a_row_kernel_whose_result_is_a_per_row_scalar_reduces_the_full_row
 poot-kernelgen	poot-kernelgen::fused_row_interp	model-free	a_row_kernel_writes_a_per_row_scale_and_two_rows_in_one_pass
+poot-kernelgen	poot-kernelgen::fused_row_interp	model-free	fast_fused_row_bodies_compile_on_all_gpu_codegen_targets
 poot-kernelgen	poot-kernelgen::fused_row_interp	model-free	fused_row_parallel_folded_grid_covers_every_row
 poot-kernelgen	poot-kernelgen::fused_row_interp	model-free	fused_row_reads_a_packed_bf16_leaf_as_its_widened_values
+poot-kernelgen	poot-kernelgen::fused_row_interp	model-free	multi_row_and_strided_reduce_last_compile_and_match_reference
+poot-kernelgen	poot-kernelgen::fused_row_interp	model-free	register_cached_rmsnorm_reads_leaf_zero_once_and_matches_eval
 poot-kernelgen	poot-kernelgen::gemv_index_width	model-free	a_narrowed_body_runs_32_bit_index_math_on_nvptx
 poot-kernelgen	poot-kernelgen::gemv_index_width	model-free	amdgpu_refuses_a_narrowed_body_by_name
 poot-kernelgen	poot-kernelgen::gemv_index_width	model-free	the_gemv_states_its_index_bound_only_where_it_forms_every_index_itself
@@ -5204,6 +5232,7 @@ poot-rocm-device	poot-rocm-device::packed_serving	device	a_stack_past_512_mib_ru
 poot-rocm-device	poot-rocm-device::packed_serving	device	a_swapped_packed_role_is_refused_before_upload
 poot-rocm-device	poot-rocm-device::packed_serving	device	an_unaligned_expert_slab_table_runs_bit_exact
 poot-rocm-device	poot-rocm-device::packed_serving	device	dense_e4m3_row_gather_is_bit_exact
+poot-rocm-device	poot-rocm-device::packed_serving	device	narrowed_packed_blocks_and_indexed_match_cpu_oracle_on_rocm
 poot-rocm-device	poot-rocm-device::packed_serving	device	packed_decode_through_the_contract_is_bit_exact
 poot-rocm-device	poot-rocm-device::packed_serving	device	packed_e4m3_per_channel_decode_through_the_contract_is_bit_exact
 poot-rocm-device	poot-rocm-device::packed_serving	device	packed_embedding_row_gather_is_bit_exact
@@ -5224,6 +5253,7 @@ poot-rocm-device	poot-rocm-device::parity	device	checkpoint_orientation_projecti
 poot-rocm-device	poot-rocm-device::parity	device	declared_attention_precision_matches_the_oracle_on_rocm
 poot-rocm-device	poot-rocm-device::parity	device	dense_gemv::the_dense_gemv_meets_tier_2_in_every_lane_and_launch_on_rocm
 poot-rocm-device	poot-rocm-device::parity	device	f16_checkpoint_orientation_projection_matches_the_oracle_on_rocm
+poot-rocm-device	poot-rocm-device::parity	device	fused_row_rmsnorm_fast_schedule_matches_eval_on_rocm
 poot-rocm-device	poot-rocm-device::parity	device	gqa_decode_matches_the_oracle_on_rocm
 poot-rocm-device	poot-rocm-device::parity	device	greedy_sample_token_is_exact_on_rocm
 poot-rocm-device	poot-rocm-device::parity	device	narrow_stored_activations_match_the_declared_oracle_on_rocm

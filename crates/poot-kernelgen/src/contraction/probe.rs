@@ -87,8 +87,12 @@ pub(crate) fn probe_body(
                 } else {
                     crate::PackedRows::Blocks
                 },
-                precision,
-                conversions,
+                super::TiledRead {
+                    precision,
+                    activation_stored: (shape.activation_bits == 16)
+                        .then(|| shape.narrowed.unwrap_or(FragmentDtype::F16)),
+                    conversions,
+                },
             )
         }
         StagedWeight::Dense { bits } => {

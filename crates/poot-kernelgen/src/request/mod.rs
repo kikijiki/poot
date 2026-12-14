@@ -24,8 +24,9 @@ use crate::attention::{
 use crate::block_top_k::{BlockTopKSpec, block_top_k_body};
 use crate::contraction::{
     DenseTiledWeight, Epilogue, FragmentBlocks, FragmentOperand, GemvActivation, Schedule,
-    StagedWeight, TiledExtents, TiledRead, dense_contraction, dense_tiled_contraction,
-    fragment_tile_program, indexed_contraction, scalar_transposed_tile_program,
+    SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights, StagedWeight, TiledExtents, TiledRead,
+    dense_contraction, dense_tiled_contraction, fragment_tile_program, indexed_contraction,
+    scalar_transposed_tile_program, sibling_contraction,
 };
 use crate::data_movement::{
     LaneStorage, MovementOp, MovementRead, MovementSpec, UpdateIndex, UpdateSliceAxisChunk,

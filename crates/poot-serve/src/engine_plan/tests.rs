@@ -987,6 +987,9 @@ fn every_candidates_planned_bytes_equal_a_real_preparation_without_reading_weigh
 /// POOT-1257 splits the sampler history's counts into a prompt channel and a generated channel (the presence and
 /// frequency penalties read generated tokens only): `[sequences, 3, vocabulary]`, so `State` grew by 64, 32 and 16
 /// bytes at four, two and one rows.
+/// POOT-1755 promotes non-last reduction transposes to zero-copy views and fuses `keepdim=false` reductions into
+/// `FusedRow`, removing materialized reduction intermediates from the arena: `Activation` 972180 -> 910740,
+/// 486244 -> 455524 and 243648 -> 228288 at four, two and one rows.
 ///
 /// Mutation: size a dense weight from `shape[..1]` in `WeightResidency::upload`'s size-only path; `Weight`
 /// is no longer 5216 and this row goes red.
@@ -1005,17 +1008,17 @@ fn the_planned_footprints_match_the_numbers_the_full_load_pass_produced() {
         (
             4,
             64,
-            "Activation=972180 Input=156060 Meta=16884 State=12544 Weight=5216",
+            "Activation=910740 Input=156060 Meta=16884 State=12544 Weight=5216",
         ),
         (
             2,
             64,
-            "Activation=486244 Input=102348 Meta=16884 State=6272 Weight=5216",
+            "Activation=455524 Input=102348 Meta=16884 State=6272 Weight=5216",
         ),
         (
             1,
             64,
-            "Activation=243648 Input=75492 Meta=15564 State=3136 Weight=5216",
+            "Activation=228288 Input=75492 Meta=15364 State=3136 Weight=5216",
         ),
     ];
     let domain = candidates(&handle, &args);

@@ -568,3 +568,17 @@ fn the_range_detector_names_an_f16_overflow_on_rocm() {
     poot_executor_parity::range_check::run_range_check(exec.as_mut(), t)
         .unwrap_or_else(|e| panic!("{e}"));
 }
+
+/// POOT-1753 SC-002 (ROCm): fast single-block register-cached FusedRow RMSNorm matches poot-eval
+/// within Tier-2 tolerance across n_cols in {64, 128, 255, 2048, 5120, 8192}, non-multiple-of-4
+/// tails, and strided views.
+#[test]
+fn fused_row_rmsnorm_fast_schedule_matches_eval_on_rocm() {
+    let Some(device) = open_or_skip(DeviceBackend::Rocm, RocmDevice::new()) else {
+        return;
+    };
+    let t = device.target();
+    let mut exec: Box<dyn Executor> = Box::new(Engine::new(device));
+    poot_executor_parity::fused_row::run_fused_row_parity(exec.as_mut(), t)
+        .unwrap_or_else(|e| panic!("{e}"));
+}

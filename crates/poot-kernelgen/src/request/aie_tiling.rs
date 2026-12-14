@@ -683,7 +683,12 @@ impl AieRunTiling {
                             },
                         )))
                     }
-                    KernelRequest::Row(RowSpec::Fused { kernel, width, .. }) => {
+                    KernelRequest::Row(RowSpec::Fused {
+                        kernel,
+                        width,
+                        schedule,
+                        ..
+                    }) => {
                         let mut tile_row_shape = Vec::with_capacity(2 + suffix.len());
                         tile_row_shape.push(*chunk);
                         tile_row_shape.extend_from_slice(suffix);
@@ -710,6 +715,7 @@ impl AieRunTiling {
                             leaves: tile_leaves,
                             kernel: kernel.clone(),
                             width: *width,
+                            schedule: *schedule,
                         }))
                     }
                     _ => Err(mismatch()),
@@ -719,6 +725,7 @@ impl AieRunTiling {
                 let KernelRequest::Row(RowSpec::ReduceLast {
                     dt,
                     op,
+                    input,
                     cols,
                     init_bits,
                     numel,
@@ -727,12 +734,22 @@ impl AieRunTiling {
                 else {
                     return Err(mismatch());
                 };
-                if *chunk_rows == 0 || *chunk_rows >= *numel || !numel.is_multiple_of(*chunk_rows) {
+                if input.layout != Layout::contiguous(&input.shape)
+                    || *chunk_rows == 0
+                    || *chunk_rows >= *numel
+                    || !numel.is_multiple_of(*chunk_rows)
+                {
                     return Err(mismatch());
                 }
+                let tile_shape = vec![*chunk_rows, *cols];
+                let tile_layout = Layout::contiguous(&tile_shape);
                 Ok(KernelRequest::Row(RowSpec::ReduceLast {
                     dt: dt.clone(),
                     op: *op,
+                    input: ViewOperand {
+                        shape: tile_shape,
+                        layout: tile_layout,
+                    },
                     cols: *cols,
                     init_bits: *init_bits,
                     numel: *chunk_rows,

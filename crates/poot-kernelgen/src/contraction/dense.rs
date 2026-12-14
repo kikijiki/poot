@@ -194,7 +194,7 @@ pub(crate) struct TiledRead {
 }
 
 /// The element index of value `k0` of weight row `row` in a row-major `[_, k]` weight.
-fn row_run_start(e: &mut Emit, row: Local, k0: Local, k: Local) -> Local {
+pub(super) fn row_run_start(e: &mut Emit, row: Local, k0: Local, k: Local) -> Local {
     let row_base = bin(e, Ty::Usize, BinOp::Mul, copy(row), copy(k));
     bin(e, Ty::Usize, BinOp::Add, copy(row_base), copy(k0))
 }
@@ -268,6 +268,84 @@ fn dense_gemv(
         epilogue,
         read,
     ))
+}
+
+/// The cost of one trip of a dense decode Gemv `schedule` over a `weight` buffer, read off the body it generates
+/// ([`super::GemvBodyCost`]), enforcing the device's loop register budget.
+pub(crate) fn dense_gemv_body_cost(
+    weight: BufferStorage,
+    schedule: Schedule,
+    caps: &poot_target::DeviceCaps,
+) -> Result<super::GemvBodyCost, KernelGenError> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    const GENERATOR: &str = "dense_gemv_body_cost";
+    let Schedule::Gemv {
+        width,
+        unroll,
+        activation,
+        rows,
+        depth,
+        ..
+    } = schedule
+    else {
+        return Err(KernelGenError::Unsupported {
+            request: GENERATOR,
+            reason: "only a Gemv has a trip cost",
+        });
+    };
+    type Key = (
+        BufferStorage,
+        (u32, u32),
+        (super::GemvActivation, super::GemvRows, super::LoadDepth),
+        RoundingConversions,
+        u32,
+    );
+    thread_local! {
+        static COSTS: RefCell<HashMap<Key, Result<super::GemvBodyCost, KernelGenError>>> = RefCell::new(HashMap::new());
+    }
+    let budget = caps.gemm_launch().register_budget.loop_registers(width);
+    let key = (
+        weight,
+        (width, unroll),
+        (activation, rows, depth),
+        caps.rounding_conversions,
+        budget,
+    );
+    if let Some(cost) = COSTS.with(|costs| costs.borrow().get(&key).cloned()) {
+        return cost;
+    }
+    let cost = (|| {
+        let bits = crate::dense_value_bits(weight);
+        schedule.require_gemv_registers(super::StagedWeight::Dense { bits }, caps, GENERATOR)?;
+        let one_lane = Schedule::Gemv {
+            width: 1,
+            cols: 1,
+            unroll,
+            activation,
+            rows,
+            depth,
+        };
+        let body = dense_contraction(
+            GENERATOR,
+            weight,
+            one_lane,
+            unroll as usize,
+            None,
+            caps.rounding_conversions,
+        )?;
+        let weight_stride = f64::from(unroll) * f64::from(bits) / 8.0;
+        let activation_stride = f64::from(unroll) * size_of::<f32>() as f64;
+        super::GemvBodyCost::of_trip(&body, weight_stride, activation_stride).ok_or(
+            KernelGenError::Unsupported {
+                request: GENERATOR,
+                reason: "the generated dense Gemv has no K loop",
+            },
+        )
+    })();
+    COSTS.with(|costs| costs.borrow_mut().insert(key, cost.clone()));
+    cost
 }
 
 #[cfg(test)]

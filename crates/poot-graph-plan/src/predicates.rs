@@ -102,6 +102,12 @@ pub(crate) enum LayoutDemand {
     /// Any layout inside the source: the reader indexes every element through its layout (a pointwise leaf, a
     /// movement's data, a concat part).
     Any,
+    /// Dense along every row, or coalesced across adjacent rows: a serial 1-thread-per-row last-axis
+    /// reduction (`ReduceLast`) reads one column per row from consecutive threads. Admits a dense layout or a
+    /// strided view whose innermost non-trivial row axis (`d < last && shape[d] > 1`) has stride `<= 1`
+    /// (such as a transposed non-last reduce `[..., R, C]` with strides `[..., 1, R]`), while refusing
+    /// row-strided column slices (`row_stride > 1`) that scatter across distant rows and thrash L0/L1.
+    RowCoalesced,
     /// Row-major from the base it is bound at: the consumer reads the buffer flat (a contraction, a gather, an
     /// attention, a packed payload). A value read this way is a view only when it is dense and the executor binds
     /// its root at exactly its first element (its [`ViewBinding`] has no residual offset): the consumer's kernel is
@@ -118,6 +124,19 @@ impl LayoutDemand {
         let layout = &view.layout;
         match self {
             LayoutDemand::Any => true,
+            LayoutDemand::RowCoalesced => {
+                is_dense_view(&layout.strides, shape)
+                    || shape
+                        .get(..shape.len().saturating_sub(1))
+                        .and_then(|rows| {
+                            rows.iter()
+                                .enumerate()
+                                .rev()
+                                .find(|&(_, &dim)| dim > 1)
+                                .map(|(d, _)| layout.strides.get(d).copied().unwrap_or(0) <= 1)
+                        })
+                        .unwrap_or(true)
+            }
             LayoutDemand::Dense => layout.offset == 0 && is_dense_view(&layout.strides, shape),
             // The stacked weight is a const read from its base: no bound, no residual.
             LayoutDemand::IndexedWeight => {
@@ -1736,14 +1755,120 @@ pub(crate) fn elementwise_fold(
     )
 }
 
-/// The most lanes one row of the parallel [`OpKind::FusedRow`] kernel uses.
+/// The most lanes one row of the parallel [`OpKind::FusedRow`] kernel uses when the grid already
+/// saturates the device (or when the target has no subgroup shuffle).
 const FUSED_ROW_MAX_WIDTH: usize = 128;
 
-/// Workgroup width (lanes per row) for the parallel [`OpKind::FusedRow`] kernel: at most
-/// [`FUSED_ROW_MAX_WIDTH`], and no more than the row width. Shared by `plan_eqn` and the `FusedRow` launch grid
-/// it bakes alongside it.
-pub(crate) fn row_parallel_width(n_cols: usize) -> usize {
-    n_cols.clamp(1, FUSED_ROW_MAX_WIDTH)
+/// Workgroup width (lanes per row) and fast-path [`kg::RowSchedule`] for the parallel
+/// [`OpKind::FusedRow`] kernel. Shared by `plan_eqn` and the `FusedRow` launch grid `generate`
+/// bakes alongside it.
+///
+/// When `num_rows` does not fill the device (`num_rows <= 1` or `num_rows < compute_units`) and
+/// the target supports subgroup shuffles, width scales up to
+/// `caps.max_workgroup_size[0].min(caps.max_workgroup_invocations)` (bounded by `32 * 32 = 1024`
+/// for the two-level subgroup butterfly and by LDS capacity), in power-of-two subgroup multiples.
+/// Large grids and subgroup-less devices stay bounded by [`FUSED_ROW_MAX_WIDTH`] and `caps`.
+pub(crate) fn row_parallel_schedule(
+    backend: Backend,
+    caps: &DeviceCaps,
+    row_shape: &[usize],
+    num_rows: usize,
+    n_cols: usize,
+    leaves: &[kg::ViewOperand],
+    leaf_storage: &[poot_target::BufferStorage],
+) -> (usize, kg::RowSchedule) {
+    let support = codegen_capability(backend.into());
+    let collective = poot_kernel_ir::COLLECTIVE_LANES as usize;
+    let wg_limit = (caps.max_workgroup_size[0] as usize)
+        .min(caps.max_workgroup_invocations as usize)
+        .max(1);
+    if n_cols <= kg::RowSchedule::MULTI_ROW_MAX_COLS
+        && num_rows >= kg::RowSchedule::MULTI_ROW_MIN_ROWS
+        && wg_limit >= kg::RowSchedule::MULTI_ROW_WG_SIZE
+    {
+        return (
+            kg::RowSchedule::MULTI_ROW_WG_SIZE,
+            kg::RowSchedule {
+                subgroup_reduce: false,
+                vec_width: 1,
+                cache_max_iters: 0,
+                multi_row: true,
+            },
+        );
+    }
+    let lds_words = (caps.lds_bytes as usize / 4).max(1);
+    let subgroup_floor = match caps.subgroup {
+        Queried::Known(SubgroupSupport::Present { min_size, max_size })
+            if support.subgroup_shuffle
+                && min_size >= poot_kernel_ir::COLLECTIVE_LANES
+                && (max_size as usize).is_power_of_two() =>
+        {
+            Some((max_size as usize).max(collective))
+        }
+        _ => None,
+    };
+
+    let vec4_eligible = support.mixed_vector_reads
+        && n_cols >= kg::RowSchedule::VEC4_WIDTH
+        && leaves.iter().zip(leaf_storage).any(|(leaf, &storage)| {
+            kg::RowSchedule::leaf_vec4_aligned(row_shape, &leaf.shape, &leaf.layout, storage)
+        });
+    let vec_width = if vec4_eligible {
+        kg::RowSchedule::VEC4_WIDTH
+    } else {
+        1
+    };
+
+    let small_rows = num_rows <= 1
+        || caps
+            .compute_units
+            .known()
+            .is_some_and(|cu| num_rows < cu as usize);
+    let max_subgroup_width = collective * collective;
+    let lds_subgroup_cap = if lds_words >= 2 {
+        lds_words.min(collective) * collective
+    } else {
+        collective
+    };
+
+    if let Some(sg_floor) = subgroup_floor
+        && n_cols >= sg_floor
+        && wg_limit >= sg_floor
+        && lds_subgroup_cap >= sg_floor
+    {
+        let base_cap = if small_rows {
+            wg_limit
+        } else {
+            wg_limit.min(FUSED_ROW_MAX_WIDTH)
+        };
+        let cap = base_cap.min(max_subgroup_width).min(lds_subgroup_cap);
+        if cap >= sg_floor {
+            let work_items = n_cols.div_ceil(vec_width).max(1);
+            let clamped = work_items.min(cap).max(sg_floor);
+            let width = 1usize << (usize::BITS - 1 - clamped.leading_zeros());
+            return (
+                width,
+                kg::RowSchedule {
+                    subgroup_reduce: true,
+                    vec_width,
+                    cache_max_iters: kg::RowSchedule::DEFAULT_CACHE_MAX_ITERS,
+                    multi_row: false,
+                },
+            );
+        }
+    }
+    let work_items = n_cols.div_ceil(vec_width).max(1);
+    let cap = wg_limit.min(lds_words).clamp(1, FUSED_ROW_MAX_WIDTH);
+    let width = work_items.clamp(1, cap);
+    (
+        width,
+        kg::RowSchedule {
+            subgroup_reduce: false,
+            vec_width,
+            cache_max_iters: kg::RowSchedule::DEFAULT_CACHE_MAX_ITERS,
+            multi_row: false,
+        },
+    )
 }
 
 #[cfg(test)]

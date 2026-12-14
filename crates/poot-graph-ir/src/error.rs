@@ -4,8 +4,9 @@ use std::num::NonZeroU32;
 
 use crate::graph::{LayerOrderError, Slot, SlotTypeError, Storage, ValueId};
 use crate::op::{LaneId, LocalId};
+use crate::precision::OperandPrecision;
 use crate::types::{DType, TensorType};
-use poot_quant::SourceRole;
+use poot_quant::{SourceRole, WeightFormat};
 
 /// A graph collection whose checked growth or reservation failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1233,6 +1234,67 @@ pub enum ShapeError {
         expected: Vec<usize>,
         /// The operand's shape.
         actual: Vec<usize>,
+    },
+
+    /// A sibling contraction was given a narrowed operand precision instead of exact decode GEMV precision.
+    #[error("sibling contraction requires exact operand precision, got {actual}")]
+    SiblingContractionPrecision {
+        /// The refused precision.
+        actual: OperandPrecision,
+    },
+
+    /// A sibling contraction's sibling count is outside `2..=8`.
+    #[error("sibling contraction needs 2..=8 siblings, got {siblings}")]
+    SiblingContractionCount {
+        /// The refused sibling count.
+        siblings: usize,
+    },
+
+    /// A packed sibling contraction's descriptor list length disagrees with its output sibling count.
+    #[error(
+        "sibling contraction packed descriptors ({actual}) must match sibling count ({expected})"
+    )]
+    SiblingContractionDescriptors {
+        /// The output sibling count.
+        expected: usize,
+        /// The descriptor count supplied.
+        actual: usize,
+    },
+
+    /// Two packed sibling weights disagree on `WeightFormat` or contracting dimension `K`.
+    #[error(
+        "sibling contraction packed weights must share format {expected_format:?} and K={expected_k}, \
+         got {actual_format:?} and K={actual_k}"
+    )]
+    SiblingContractionFormat {
+        /// Sibling 0's format.
+        expected_format: WeightFormat,
+        /// Sibling 0's contracting extent.
+        expected_k: usize,
+        /// The disagreeing sibling's format.
+        actual_format: WeightFormat,
+        /// The disagreeing sibling's contracting extent.
+        actual_k: usize,
+    },
+
+    /// A combined sibling contraction's siblings do not share one output shape (equal `N`).
+    #[error(
+        "combined sibling contraction shapes must match: expected {expected:?}, got {actual:?}"
+    )]
+    SiblingContractionShape {
+        /// Sibling 0's output shape.
+        expected: Vec<usize>,
+        /// The disagreeing sibling's output shape.
+        actual: Vec<usize>,
+    },
+
+    /// A sibling contraction epilogue region does not read its head result(s) or carries a pack.
+    #[error(
+        "sibling contraction region must read every head result and carry no pack (packed: {packed})"
+    )]
+    SiblingContractionRegion {
+        /// Whether the region carries a non-empty pack.
+        packed: bool,
     },
 }
 

@@ -30,6 +30,7 @@ fn packed(format: WeightFormat, rows: kg::PackedRows) -> kg::KernelRequest {
         grid: [4096, 1, 1],
         meta: vec![256, 256],
         precision: poot_graph_ir::OperandPrecision::Exact,
+        activation_stored: None,
     }))
 }
 

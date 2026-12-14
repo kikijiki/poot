@@ -361,3 +361,533 @@ fn a_value_stored_narrow_shares_its_arena_slot_with_f32_values() {
         }
     }
 }
+
+/// PTX sm_80 target with native two-byte elements and BF16 + F16 matrix units, as the PTX runtime reports it.
+fn ptx_sm80() -> Target {
+    let mut caps = poot_test_util::device_caps::default_caps_for(Backend::Nvptx);
+    caps.matrix_units = Queried::Known(MatrixUnits::nvidia((8, 0)));
+    caps.compute_units = Queried::Known(108);
+    Target::Gpu {
+        backend: Backend::Nvptx,
+        caps,
+    }
+}
+
+/// PTX sm_80 target whose matrix unit offers f16 fragments alone.
+fn ptx_f16() -> Target {
+    let Target::Gpu { backend, mut caps } = ptx_sm80() else {
+        unreachable!("a GPU target")
+    };
+    caps.matrix_units = Queried::Known(MatrixUnits::of([FragmentConfig::m16n16k16(
+        FragmentDtype::F16,
+        FragmentLayout::Opaque,
+        32,
+        FragmentConfig::ANY_WAVES,
+        Queried::Known(poot_target::calibration::GFX11_MATRIX_FMA_RATE),
+    )]));
+    Target::Gpu { backend, caps }
+}
+
+/// ROCm target whose matrix unit offers f16 fragments alone.
+fn rocm_f16() -> Target {
+    let Target::Gpu { backend, mut caps } = rocm_wmma() else {
+        unreachable!("a GPU target")
+    };
+    caps.matrix_units = Queried::Known(MatrixUnits::of([FragmentConfig::m16n16k16(
+        FragmentDtype::F16,
+        FragmentLayout::Declared(LaneMap::Rdna3),
+        32,
+        FragmentConfig::ANY_WAVES,
+        Queried::Known(poot_target::calibration::GFX11_MATRIX_FMA_RATE),
+    )]));
+    Target::Gpu { backend, caps }
+}
+
+/// PTX sm_80 target whose matrix unit offers bf16 fragments alone.
+fn ptx_bf16() -> Target {
+    let Target::Gpu { backend, mut caps } = ptx_sm80() else {
+        unreachable!("a GPU target")
+    };
+    caps.matrix_units = Queried::Known(MatrixUnits::of([FragmentConfig::m16n16k16(
+        FragmentDtype::Bf16,
+        FragmentLayout::Opaque,
+        32,
+        FragmentConfig::ANY_WAVES,
+        Queried::Known(poot_target::calibration::GFX11_MATRIX_FMA_RATE),
+    )]));
+    Target::Gpu { backend, caps }
+}
+
+/// Every planned `PackedContraction` in `program`, as `(rows, activation_stored, is_fragment)`.
+fn packed_contraction_plans(
+    program: &Program,
+) -> Vec<(poot_kernelgen::PackedRows, Option<FragmentDtype>, bool)> {
+    use poot_graph_plan::KernelChoice;
+    use poot_kernelgen::{ContractionSpec, KernelRequest, PackedContraction, Schedule};
+    program
+        .planned()
+        .filter_map(|(eqn, _)| match program.kernel_choice(eqn) {
+            KernelChoice::Generated(KernelRequest::Contraction(ContractionSpec::Packed(
+                PackedContraction {
+                    rows,
+                    schedule,
+                    activation_stored,
+                    ..
+                },
+            ))) => Some((
+                *rows,
+                *activation_stored,
+                matches!(schedule, Schedule::FragmentTiled { .. }),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Build a packed `Blocks(1)` transformer block (`M` rows, `K = 256`, `F = 128`) over `format` weights:
+/// `h = rmsnorm(x)`, `out = x + h Wq^T + (silu(h Wg^T) * h Wu^T) Wd^T`.
+/// When `extra_reader` is true, also adds `h` directly to `out` (an f32 reader of `h`).
+fn packed_blocks_graph(
+    format: poot_quant::WeightFormat,
+    m: usize,
+    extra_reader: bool,
+) -> (Graph, HashMap<ValueId, Value>) {
+    use std::sync::Arc;
+    const PK: usize = 256;
+    const PF: usize = 256;
+
+    let b = Builder::for_tests();
+    let mut inputs = HashMap::new();
+    let x = b.constant("x", TensorType::f32(vec![m, PK])).unwrap();
+    inputs.insert(
+        x.id(),
+        Value::Host(HostTensor::f32(vec![m, PK], values(m * PK, 11))),
+    );
+    let norm = b.constant("norm", TensorType::f32(vec![PK])).unwrap();
+    inputs.insert(
+        norm.id(),
+        Value::Host(HostTensor::f32(vec![PK], values(PK, 12))),
+    );
+    let mut add_packed = |id: &str, out_dim: usize, in_dim: usize, seed: u64| {
+        let payload = Arc::new(poot_quant::test_support::packed::prescribed_scale_payload(
+            format,
+            [out_dim, in_dim],
+            seed,
+        ));
+        let descriptor = payload.weight();
+        let carriers: Vec<_> = descriptor
+            .sources()
+            .into_iter()
+            .map(|role| {
+                let name = poot_graph_ir::PackedSourceName::new(id, role).to_string();
+                let ty = TensorType::new(descriptor.source_shape(role).to_vec(), DType::I8);
+                let carrier = b.constant(&name, ty).unwrap();
+                inputs.insert(
+                    carrier.id(),
+                    Value::Packed(poot_quant::PackedComponentRef::new(
+                        Arc::clone(&payload),
+                        role,
+                    )),
+                );
+                carrier
+            })
+            .collect();
+        let w = b.packed_dequant(&carriers, descriptor).unwrap();
+        b.transpose(w, vec![1, 0]).unwrap()
+    };
+    let wq = add_packed("wq", PK, PK, 21);
+    let wg = add_packed("wg", PF, PK, 22);
+    let wu = add_packed("wu", PF, PK, 23);
+    let wd = add_packed("wd", PK, PF, 24);
+
+    let h = rmsnorm(&b, x, norm, 1e-6).unwrap();
+    let q = b.matmul(h, wq).unwrap();
+    let gate = silu(&b, b.matmul(h, wg).unwrap()).unwrap();
+    let act = b
+        .binary(ElementwiseBinOp::Mul, gate, b.matmul(h, wu).unwrap())
+        .unwrap();
+    let down = b.matmul(act, wd).unwrap();
+    let mut out = b
+        .binary(
+            ElementwiseBinOp::Add,
+            b.binary(ElementwiseBinOp::Add, x, q).unwrap(),
+            down,
+        )
+        .unwrap();
+    if extra_reader {
+        out = b.binary(ElementwiseBinOp::Add, out, h).unwrap();
+    }
+    (b.finish(out).unwrap(), inputs)
+}
+
+/// Build a packed `Indexed` MoE gated MLP (`M` rows, `K = 256`, `F = 128`, `experts = 4`) over `format` stacks:
+/// `h = rmsnorm(x)`, `gate = indexed(h, wg, ids)`, `up = indexed(h, wu, ids)`,
+/// `act = silu(gate) * up`, `out = indexed(act, wd, ids)`.
+fn packed_indexed_graph(
+    format: poot_quant::WeightFormat,
+    m: usize,
+) -> (Graph, HashMap<ValueId, Value>) {
+    use std::sync::Arc;
+    const PK: usize = 256;
+    const PF: usize = 256;
+    const EXPERTS: usize = 4;
+
+    let b = Builder::for_tests();
+    let mut inputs = HashMap::new();
+    let x = b.constant("x", TensorType::f32(vec![m, PK])).unwrap();
+    inputs.insert(
+        x.id(),
+        Value::Host(HostTensor::f32(vec![m, PK], values(m * PK, 31))),
+    );
+    let norm = b.constant("norm", TensorType::f32(vec![PK])).unwrap();
+    inputs.insert(
+        norm.id(),
+        Value::Host(HostTensor::f32(vec![PK], values(PK, 32))),
+    );
+    let ids_data: Vec<i32> = (0..m).map(|r| ((r * 3 + 1) % EXPERTS) as i32).collect();
+    let ids = b
+        .constant_ranged(
+            "ids",
+            TensorType::new(vec![m], DType::I32),
+            poot_graph_ir::IndexRange::below(EXPERTS).unwrap(),
+        )
+        .unwrap();
+    inputs.insert(ids.id(), Value::Host(HostTensor::i32(vec![m], ids_data)));
+
+    let mut indexed_proj =
+        |id: &str, act: poot_graph_ir::Traced, out_dim: usize, in_dim: usize, seed: u64| {
+            let owners: Vec<Arc<poot_quant::PackedPayload>> = (0..EXPERTS)
+                .map(|e| {
+                    Arc::new(poot_quant::test_support::packed::prescribed_scale_payload(
+                        format,
+                        [out_dim, in_dim],
+                        seed + e as u64 * 13,
+                    ))
+                })
+                .collect();
+            let stack = Arc::new(poot_quant::PackedStack::try_new(owners).unwrap());
+            let descriptor = stack.weight();
+            let carriers: Vec<_> = descriptor
+                .sources()
+                .into_iter()
+                .map(|role| {
+                    let name = poot_graph_ir::PackedSourceName::new(id, role).to_string();
+                    let shape = vec![EXPERTS, descriptor.slab_bytes(role)];
+                    let carrier = b
+                        .constant(&name, TensorType::new(shape, DType::I8))
+                        .unwrap();
+                    inputs.insert(
+                        carrier.id(),
+                        Value::PackedStack(poot_quant::PackedStackComponentRef::new(
+                            Arc::clone(&stack),
+                            role,
+                        )),
+                    );
+                    carrier
+                })
+                .collect();
+            let mut plan = b.append_plan(0).unwrap();
+            let mut operands = vec![
+                poot_graph_ir::Atom::Value(act.id()),
+                poot_graph_ir::Atom::Value(ids.id()),
+            ];
+            operands.extend(carriers.iter().map(|c| poot_graph_ir::Atom::Value(c.id())));
+            let result = plan
+                .equation(
+                    OpKind::packed_contraction(
+                        descriptor,
+                        poot_graph_ir::ContractionRows::Indexed {
+                            experts: EXPERTS,
+                            rows: poot_graph_ir::ExpertRows::PerRow,
+                        },
+                    ),
+                    operands,
+                )
+                .unwrap();
+            plan.declare_result(result).unwrap();
+            let mut prepared = b.preflight_append(plan).unwrap();
+            b.commit_append(&mut prepared).unwrap()
+        };
+
+    let h = rmsnorm(&b, x, norm, 1e-6).unwrap();
+    let gate = silu(&b, indexed_proj("wg", h, PF, PK, 41)).unwrap();
+    let up = indexed_proj("wu", h, PF, PK, 51);
+    let act = b.binary(ElementwiseBinOp::Mul, gate, up).unwrap();
+    let out = indexed_proj("wd", act, PK, PF, 61);
+    (b.finish(out).unwrap(), inputs)
+}
+
+/// POOT-1339 Option A: `store_narrowed_activations` narrows activation inputs for `PackedContraction { rows: Blocks }`
+/// (both `FusedRow` RMSNorm and packed `ContractionEpilogue` gated MLP intermediates) on ROCm and PTX targets where
+/// `caps.native_two_byte_floats == true`, sets `activation_stored: Some(dtype)` on every reading `PackedContraction`,
+/// leaves `caps.native_two_byte_floats == false` and `MatmulPrecision::Exact` and values with an f32 reader untouched,
+/// and evaluates bit-for-bit identically to the declared un-narrowed program.
+#[test]
+fn packed_blocks_activations_are_stored_narrow_when_native_two_byte_floats() {
+    use poot_kernelgen::PackedRows;
+    use poot_quant::WeightFormat;
+
+    for format in [WeightFormat::Q8_0, WeightFormat::Q4_K] {
+        let (g, inputs) = packed_blocks_graph(format, M, false);
+        for (label, target, expected_dtype, expected_frag) in [
+            ("rocm-bf16", rocm_bf16(), DType::BF16, FragmentDtype::Bf16),
+            ("rocm-f16", rocm_f16(), DType::F16, FragmentDtype::F16),
+            ("ptx-bf16", ptx_bf16(), DType::BF16, FragmentDtype::Bf16),
+            ("ptx-f16", ptx_f16(), DType::F16, FragmentDtype::F16),
+        ] {
+            let narrowed = compiled(&g, &target, MatmulPrecision::Narrow);
+            assert_eq!(
+                narrow_values(&narrowed),
+                vec![
+                    ("fused_row".to_string(), expected_dtype),
+                    ("contraction_epilogue".to_string(), expected_dtype),
+                ],
+                "{format:?} {label}: norm and packed gated epilogue are stored narrow"
+            );
+            assert!(
+                narrowed
+                    .passes()
+                    .any(|pass| pass == "store_narrowed_activations"),
+                "{format:?} {label}: store_narrowed_activations ran"
+            );
+            let plans = packed_contraction_plans(&narrowed);
+            assert_eq!(plans.len(), 4, "{format:?} {label}: 4 packed projections");
+            for (rows, stored, is_fragment) in &plans {
+                assert_eq!(*rows, PackedRows::Blocks, "{format:?} {label}");
+                assert_eq!(*stored, Some(expected_frag), "{format:?} {label}");
+                assert!(*is_fragment, "{format:?} {label}: FragmentTiled schedule");
+            }
+
+            // Target with native_two_byte_floats == false must NOT narrow.
+            let no_half_target = without_two_byte_elements(target);
+            let unnarrowed = compiled(&g, &no_half_target, MatmulPrecision::Narrow);
+            assert_eq!(
+                narrow_values(&unnarrowed),
+                Vec::new(),
+                "{format:?} {label}: native_two_byte_floats=false must not narrow"
+            );
+            for (_, stored, _) in packed_contraction_plans(&unnarrowed) {
+                assert_eq!(
+                    stored, None,
+                    "{format:?} {label}: activation_stored must be None"
+                );
+            }
+            assert_eq!(
+                (narrowed.graph().eqns().len(), dispatches(&narrowed)),
+                (unnarrowed.graph().eqns().len(), dispatches(&unnarrowed)),
+                "{format:?} {label}: no extra equation or dispatch"
+            );
+
+            // Bit-for-bit oracle parity against the un-narrowed declared graph.
+            let declared =
+                poot_graph_plan::with_operand_precision(&g, &target, MatmulPrecision::Narrow, None)
+                    .unwrap();
+            assert_eq!(
+                output_bits(narrowed.graph(), &inputs),
+                output_bits(&declared, &inputs),
+                "{format:?} {label}: bit-for-bit oracle parity"
+            );
+        }
+
+        // Exact policy stores nothing narrow.
+        let exact = compiled(&g, &rocm_wmma(), MatmulPrecision::Exact);
+        assert_eq!(
+            narrow_values(&exact),
+            Vec::new(),
+            "{format:?}: exact stays f32"
+        );
+        assert!(
+            !exact
+                .passes()
+                .any(|pass| pass == "store_narrowed_activations"),
+            "{format:?}: exact skips pass"
+        );
+
+        // An extra f32 reader keeps `h` (fused_row) f32 while `act` (packed epilogue) still narrows.
+        let (g_extra, _) = packed_blocks_graph(format, M, true);
+        let extra = compiled(&g_extra, &rocm_bf16(), MatmulPrecision::Narrow);
+        assert_eq!(
+            narrow_values(&extra),
+            vec![("contraction_epilogue".to_string(), DType::BF16)],
+            "{format:?}: f32 reader keeps norm f32 while packed epilogue narrows"
+        );
+    }
+}
+
+/// POOT-1339 Option A: a plain `PackedContraction` (no fused epilogue) whose output is read only by a narrowed
+/// `PackedContraction` becomes a narrow-storing `ContractionEpilogue` when `caps.native_two_byte_floats == true`,
+/// stays f32 when `false`, and evaluates bit-for-bit identically to the declared graph.
+#[test]
+fn plain_packed_contraction_narrows_its_output_for_narrowed_packed_reader() {
+    use poot_quant::WeightFormat;
+    use std::sync::Arc;
+
+    const PK: usize = 256;
+    let b = Builder::for_tests();
+    let mut inputs = HashMap::new();
+    let x = b.constant("x", TensorType::f32(vec![M, PK])).unwrap();
+    inputs.insert(
+        x.id(),
+        Value::Host(HostTensor::f32(vec![M, PK], values(M * PK, 71))),
+    );
+    let mut add_packed = |id: &str, seed: u64| {
+        let payload = Arc::new(poot_quant::test_support::packed::prescribed_scale_payload(
+            WeightFormat::Q8_0,
+            [PK, PK],
+            seed,
+        ));
+        let descriptor = payload.weight();
+        let carriers: Vec<_> = descriptor
+            .sources()
+            .into_iter()
+            .map(|role| {
+                let name = poot_graph_ir::PackedSourceName::new(id, role).to_string();
+                let ty = TensorType::new(descriptor.source_shape(role).to_vec(), DType::I8);
+                let carrier = b.constant(&name, ty).unwrap();
+                inputs.insert(
+                    carrier.id(),
+                    Value::Packed(poot_quant::PackedComponentRef::new(
+                        Arc::clone(&payload),
+                        role,
+                    )),
+                );
+                carrier
+            })
+            .collect();
+        let w = b.packed_dequant(&carriers, descriptor).unwrap();
+        b.transpose(w, vec![1, 0]).unwrap()
+    };
+    let w1 = add_packed("w1", 72);
+    let w2 = add_packed("w2", 73);
+    let mid = b.matmul(x, w1).unwrap();
+    let out = b.matmul(mid, w2).unwrap();
+    let g = b.finish(out).unwrap();
+
+    for target in [rocm_bf16(), ptx_bf16()] {
+        let narrowed = compiled(&g, &target, MatmulPrecision::Narrow);
+        assert_eq!(
+            narrow_values(&narrowed),
+            vec![("contraction_epilogue".to_string(), DType::BF16)],
+            "producer PackedContraction becomes narrow-storing ContractionEpilogue"
+        );
+        let plans = packed_contraction_plans(&narrowed);
+        assert_eq!(plans.len(), 2);
+        // First contraction reads f32 graph input; second reads narrowed BF16 intermediate.
+        assert_eq!(plans[0].1, None);
+        assert_eq!(plans[1].1, Some(FragmentDtype::Bf16));
+
+        let unnarrowed = compiled(
+            &g,
+            &without_two_byte_elements(target),
+            MatmulPrecision::Narrow,
+        );
+        assert_eq!(narrow_values(&unnarrowed), Vec::new());
+        assert!(
+            packed_contraction_plans(&unnarrowed)
+                .iter()
+                .all(|p| p.1.is_none())
+        );
+
+        let declared =
+            poot_graph_plan::with_operand_precision(&g, &target, MatmulPrecision::Narrow, None)
+                .unwrap();
+        assert_eq!(
+            output_bits(narrowed.graph(), &inputs),
+            output_bits(&declared, &inputs)
+        );
+    }
+}
+
+/// POOT-1339 Option A: `store_narrowed_activations` narrows activation inputs for `PackedContraction { rows: Indexed }`
+/// (both the `FusedRow` norm feeding `gate`/`up` and the indexed packed `ContractionEpilogue` feeding `down`) on ROCm
+/// and PTX where `caps.native_two_byte_floats == true`, keeps `native_two_byte_floats == false` f32, and matches the
+/// declared un-narrowed graph bit for bit.
+#[test]
+fn packed_indexed_activations_are_stored_narrow_when_native_two_byte_floats() {
+    use poot_kernelgen::PackedRows;
+    use poot_quant::WeightFormat;
+
+    for format in [WeightFormat::Q8_0, WeightFormat::Q4_K] {
+        let (g, inputs) = packed_indexed_graph(format, M);
+        for (label, target, expected_dtype, expected_frag) in [
+            ("rocm-bf16", rocm_bf16(), DType::BF16, FragmentDtype::Bf16),
+            ("rocm-f16", rocm_f16(), DType::F16, FragmentDtype::F16),
+            ("ptx-bf16", ptx_bf16(), DType::BF16, FragmentDtype::Bf16),
+            ("ptx-f16", ptx_f16(), DType::F16, FragmentDtype::F16),
+        ] {
+            let narrowed = compiled(&g, &target, MatmulPrecision::Narrow);
+            assert_eq!(
+                narrow_values(&narrowed),
+                vec![
+                    ("fused_row".to_string(), expected_dtype),
+                    ("contraction_epilogue".to_string(), expected_dtype),
+                ],
+                "{format:?} {label}: norm and indexed packed epilogue are stored narrow"
+            );
+            let plans = packed_contraction_plans(&narrowed);
+            assert_eq!(
+                plans.len(),
+                3,
+                "{format:?} {label}: gate, up, down indexed projections"
+            );
+            for (rows, stored, is_fragment) in &plans {
+                assert_eq!(*rows, PackedRows::Indexed, "{format:?} {label}");
+                assert_eq!(*stored, Some(expected_frag), "{format:?} {label}");
+                assert!(
+                    *is_fragment,
+                    "{format:?} {label}: grouped FragmentTiled schedule"
+                );
+            }
+
+            let no_half_target = without_two_byte_elements(target);
+            let unnarrowed = compiled(&g, &no_half_target, MatmulPrecision::Narrow);
+            assert_eq!(
+                narrow_values(&unnarrowed),
+                Vec::new(),
+                "{format:?} {label}: native_two_byte_floats=false must not narrow"
+            );
+            for (_, stored, _) in packed_contraction_plans(&unnarrowed) {
+                assert_eq!(stored, None, "{format:?} {label}");
+            }
+
+            let declared =
+                poot_graph_plan::with_operand_precision(&g, &target, MatmulPrecision::Narrow, None)
+                    .unwrap();
+            assert_eq!(
+                output_bits(narrowed.graph(), &inputs),
+                output_bits(&declared, &inputs),
+                "{format:?} {label}: bit-for-bit oracle parity"
+            );
+        }
+    }
+}
+
+/// POOT-1339 Option A: `M == 1` decode packed contractions stay `Schedule::Gemv` (exact) and never store activations
+/// narrow even when `caps.native_two_byte_floats == true`.
+#[test]
+fn packed_decode_gemv_stays_f32_even_when_native_two_byte_floats() {
+    use poot_quant::WeightFormat;
+
+    for (label, g) in [
+        (
+            "blocks",
+            packed_blocks_graph(WeightFormat::Q8_0, 1, false).0,
+        ),
+        ("indexed", packed_indexed_graph(WeightFormat::Q8_0, 1).0),
+    ] {
+        for target in [rocm_wmma(), ptx_sm80()] {
+            let program = compiled(&g, &target, MatmulPrecision::Narrow);
+            assert_eq!(
+                narrow_values(&program),
+                Vec::new(),
+                "{label}: M=1 decode must not narrow"
+            );
+            let plans = packed_contraction_plans(&program);
+            assert!(!plans.is_empty());
+            for (_, stored, is_fragment) in plans {
+                assert_eq!(stored, None, "{label}: M=1 activation_stored must be None");
+                assert!(!is_fragment, "{label}: M=1 stays Gemv");
+            }
+        }
+    }
+}

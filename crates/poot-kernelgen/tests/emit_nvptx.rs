@@ -159,9 +159,13 @@ fn emit_nvptx_kernel_set() {
             kg::KernelRequest::Row(kg::RowSpec::ReduceLast {
                 dt: Ty::F32,
                 op: BinOp::Add,
+                input: kg::ViewOperand {
+                    shape: vec![2, 4],
+                    layout: kg::Layout::contiguous(&[2, 4]),
+                },
                 cols: 4,
                 init_bits: 0.0f32.to_bits(),
-                numel: 1,
+                numel: 2,
                 workgroup: kg::Workgroup::Narrow,
             }),
         ),

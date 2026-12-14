@@ -374,6 +374,7 @@ pub(super) fn plan(
         }
         imported_ops!()
         | side_output_ops!()
+        | sibling_ops!()
         | moe_ops!()
         | elementwise_ops!()
         | matmul_ops!()

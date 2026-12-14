@@ -269,6 +269,10 @@ fn colliding_display_keys_with_different_bodies_never_alias_in_either_order() {
             &poot_kernelgen::KernelRequest::Row(poot_kernelgen::RowSpec::ReduceLast {
                 dt: poot_kernel_ir::Ty::F32,
                 op: poot_kernel_ir::BinOp::Add,
+                input: poot_kernelgen::ViewOperand {
+                    shape: vec![1, cols],
+                    layout: poot_kernelgen::Layout::contiguous(&[1, cols]),
+                },
                 cols,
                 init_bits: 0.0f32.to_bits(),
                 numel: 1,
@@ -374,6 +378,10 @@ fn a_shared_hit_is_checked_against_the_callers_artifact_limit() {
         &poot_kernelgen::KernelRequest::Row(poot_kernelgen::RowSpec::ReduceLast {
             dt: poot_kernel_ir::Ty::F32,
             op: poot_kernel_ir::BinOp::Add,
+            input: poot_kernelgen::ViewOperand {
+                shape: vec![1, 4],
+                layout: poot_kernelgen::Layout::contiguous(&[1, 4]),
+            },
             cols: 4,
             init_bits: 0.0f32.to_bits(),
             numel: 1,
