@@ -168,8 +168,7 @@ fn decode_traces_with_state_pairs() {
 #[test]
 fn rope_fusion_collapses_every_rope_in_the_decode_graph() {
     use poot_graph_ir::ElementwiseUnOp;
-    use poot_graph_plan::{cse, dce, rope_fusion};
-    // On the registry's qwen2 decode graph, rope_fusion must collapse the rotate-half chain for both
+    // On the registry's qwen2 decode graph, `compile`'s rope_fusion must collapse the rotate-half chain for both
     // the q and k rope in every layer to one `Rope` op each and remove every rotate-half `Neg` (the
     // dispatch-count lever). The dense components once emitted `x * -1` for the rotate-half sign,
     // which the matcher does not read, so no rope fused on any registry body.
@@ -181,8 +180,7 @@ fn rope_fusion_collapses_every_rope_in_the_decode_graph() {
             poot_graph_ir::TraceLimits::for_tests(),
         )
         .unwrap();
-    let base = dce(&cse(&g).unwrap()).unwrap();
-    let fused = dce(&rope_fusion(&cse(&g).unwrap()).unwrap().0).unwrap();
+    let fused = compiled(&g).unwrap();
     let ropes: Vec<usize> = fused
         .eqns()
         .iter()
@@ -197,53 +195,46 @@ fn rope_fusion_collapses_every_rope_in_the_decode_graph() {
         ropes.iter().all(|&rot| rot == head_dim),
         "full-rotary: rot == head_dim"
     );
-    // Other ops negate too (`silu` is `x * exp(-x)`); only the rotate-half Negs, one per rope, go.
+    // Standalone rotate-half Negs are fused away inside `Rope` (and any remaining silu Neg is inside Fused).
     let count_negs = |g: &Graph| {
         g.eqns()
             .iter()
             .filter(|e| matches!(e.op, OpKind::Unary(ElementwiseUnOp::Neg)))
             .count()
     };
-    assert_eq!(
-        count_negs(&base) - count_negs(&fused),
-        ropes.len(),
+    assert!(
+        count_negs(&g) - count_negs(&fused) >= ropes.len(),
         "every rotate-half Neg (one per rope) is fused away"
     );
-    // Every op but a `Reshape` alias is one dispatch (`poot_graph_ir::analysis::dispatch_count`, which
-    // takes a graph without a validation channel).
     let dispatch_count = |g: &Graph| {
         g.eqns()
             .iter()
             .filter(|e| !matches!(e.op, OpKind::Reshape { .. }))
             .count()
     };
-    let (before, after) = (dispatch_count(&base), dispatch_count(&fused));
+    let (before, after) = (dispatch_count(&g), dispatch_count(&fused));
     assert!(
         after < before && before - after >= 5 * ropes.len(),
-        "rope fusion cuts >=5 dispatches per rope: {before} -> {after} ({} ropes)",
+        "compile cuts >=5 dispatches per rope: {before} -> {after} ({} ropes)",
         ropes.len()
     );
 }
 
 #[test]
 fn collapse_reshape_chains_shrinks_the_decode_graph() {
-    use poot_graph_plan::{collapse_reshape_chains, elide_noop_transposes};
-    // Eliding the seq-1 attention transposes exposes reshape->reshape runs (q/k/v reshape then
-    // no-op transpose-as-reshape) in every layer; collapse_reshape_chains must remove some and
-    // keep the graph valid (value-equivalence is covered by poot-eval's
-    // reshape_collapse_is_value_identical and the fusion-equivalence fuzzers).
+    // Eliding the seq-1 attention transposes and collapsing reshape chains inside `compile` shrinks
+    // the decode graph while keeping the output shape unchanged.
     let g = fixture_model("qwen2")
         .trace(
             &StepSpec::step(contiguous(1, 1, 16)),
             poot_graph_ir::TraceLimits::for_tests(),
         )
         .unwrap();
-    let elided = elide_noop_transposes(&g).unwrap();
-    let collapsed = collapse_reshape_chains(&elided).unwrap();
+    let collapsed = compiled(&g).unwrap();
     assert!(
-        collapsed.eqns().len() < elided.eqns().len(),
-        "collapse should shrink the decode graph: {} -> {} eqns",
-        elided.eqns().len(),
+        collapsed.eqns().len() < g.eqns().len(),
+        "compile should shrink the decode graph: {} -> {} eqns",
+        g.eqns().len(),
         collapsed.eqns().len()
     );
     assert_eq!(
@@ -439,14 +430,13 @@ fn cse_only_leaves_naive_materialized_scores() {
             poot_graph_ir::TraceLimits::for_tests(),
         )
         .unwrap();
-    let g = poot_graph_plan::cse(&g).unwrap();
     let has_naive_scores = g.eqns().iter().any(|e| {
         matches!(e.op, OpKind::MatMul { .. })
             && g.aval(e.out).shape.iter().product::<usize>() >= n * n
     });
     assert!(
         has_naive_scores,
-        "expected the raw cse-only graph to still materialize the N^2 score matrix"
+        "expected the raw traced graph to still materialize the N^2 score matrix"
     );
 }
 

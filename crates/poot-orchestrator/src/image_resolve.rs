@@ -24,6 +24,11 @@ pub(crate) const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+jso
      application/vnd.docker.distribution.manifest.v2+json";
 
 /// Resolve a mutable image tag reference to an immutable `sha256:<64-hex>` digest.
+///
+/// Architectural cost note (R2-C3-010): one production impl ([`RegistryV2Resolver`]) and one test
+/// double (`MockRegistry` in `workflow::tests`). Dispatched statically via `<R: DigestResolver + ?Sized>`
+/// on the cold CLI startup path (zero runtime indirection), kept so tag-pinning and failure paths are
+/// tested offline without hitting a live registry.
 pub(crate) trait DigestResolver {
     fn resolve_digest(&self, image_tag: &str) -> Result<String, ImageResolveError>;
 }
@@ -288,8 +293,8 @@ fn api_host(registry: &str) -> &str {
 }
 
 /// Resolve `image` (a tag reference) to the digest reference the pod is created from.
-pub(crate) fn pin_image(
-    resolver: &dyn DigestResolver,
+pub(crate) fn pin_image<R: DigestResolver + ?Sized>(
+    resolver: &R,
     image: &str,
 ) -> Result<String, ImageResolveError> {
     let digest = resolver.resolve_digest(image)?;

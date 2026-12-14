@@ -64,13 +64,13 @@ pub use greedy_pick::GREEDY_PICK_SCRATCH_WORDS;
 pub use request::{
     AieFragmentContraction, AieFragmentStep, AieOp, AieRunPrograms, AieRunTiling, BodyUse,
     CastSpec, CollapsedBroadcast, ConcatCut, ConcatInputCut, ContractionSpec,
-    DenseTiledContraction, ErrorBound, ExpertGroupSpec, Fold, FragmentUse, GatherCut, Generated,
-    GreedyPickCut, GreedyPickSpec, IndexedContraction, KernelLaunch, KernelRequest,
-    KernelRequirements, LaunchOwnership, MatmulShapes, NumericalContract, PackedContraction,
-    PackedRequest, PackedRows, PointwiseForm, PointwiseSpec, RopeKernelSpec, RowSchedule, RowSpec,
-    SerializedAccess, SerializedBinding, SerializedGenerated, SliceCut, SliceGeom, TopKSpec,
-    Transpose2dGeom, TransposeTileAxis, UnmeasurableLds, ViewOperand, Workgroup, fold_groups,
-    generate, index_bound, packed_threads, serialized_schedule,
+    DenseTiledContraction, ErrorBound, ExpertGroupSpec, ExpertGroupStage, Fold, FragmentUse,
+    GatherCut, Generated, GreedyPickCut, GreedyPickSpec, IndexedContraction, KernelLaunch,
+    KernelRequest, KernelRequirements, LaunchOwnership, MatmulShapes, NumericalContract,
+    PackedContraction, PackedRequest, PackedRows, PointwiseForm, PointwiseSpec, RopeKernelSpec,
+    RowSchedule, RowSpec, SerializedAccess, SerializedBinding, SerializedGenerated, SliceCut,
+    SliceGeom, TopKSpec, Transpose2dGeom, TransposeTileAxis, UnmeasurableLds, ViewOperand,
+    Workgroup, fold_groups, generate, index_bound, packed_threads, serialized_schedule,
 };
 pub use scan::{ScanKernel, ScanSpec};
 pub use stable_rank::StableRankSpec;
@@ -85,7 +85,8 @@ pub use contraction::{
     aie_contraction_schedule,
 };
 pub use data_movement::{
-    LaneStorage, MovementOp, MovementRead, MovementSpec, UnitWindow, UpdateIndex,
+    EXPERT_GROUP_PARALLEL_MIN_ROWS, EXPERT_GROUP_TILE_ROWS, LaneStorage, MovementOp, MovementRead,
+    MovementSpec, UnitWindow, UpdateIndex,
 };
 pub use fused::{
     FloatOp, FusedInput, FusedKernel, FusedScalarOp, LaneId, LeafId, LeafTy, RowKernel, RowOp,

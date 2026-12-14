@@ -31,7 +31,9 @@
 
 mod fragment;
 
-use poot_tensor::float::{f16_to_f32, f32_to_e4m3fn, round_to_bf16, round_to_f16};
+use poot_tensor::float::{
+    f16_to_f32, f32_to_bf16, f32_to_e4m3fn, f32_to_f16, round_to_bf16, round_to_f16,
+};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod buffer_access;
@@ -941,6 +943,11 @@ impl Workgroup<'_> {
                 };
                 from_low_bits(to, word).map(Value::Scalar)
             }
+            Rvalue::PackHalves { low, high } => {
+                let lo = self.scalar_operand(lane, low)?;
+                let hi = self.scalar_operand(lane, high)?;
+                pack_halves(lo, hi).map(Value::Scalar)
+            }
             Rvalue::Bitcast { to, operand } => {
                 let a = self.scalar_operand(lane, operand)?;
                 bitcast(to, a).map(Value::Scalar)
@@ -1532,6 +1539,22 @@ fn from_low_bits(to: &Ty, word: u32) -> Result<Scalar, Fault> {
         Ty::F16 => Ok(Scalar::F16(f16_to_f32(word as u16))),
         _ => Err(Fault::IllTyped {
             invariant: "a low-bits reinterpretation targets f16 or bf16",
+        }),
+    }
+}
+
+/// Pack two two-byte floats of one type (`F16` or `BF16`) into one `U32` word (`low` in bits `0..16`, `high`
+/// in bits `16..32`).
+fn pack_halves(low: Scalar, high: Scalar) -> Result<Scalar, Fault> {
+    match (low, high) {
+        (Scalar::F16(a), Scalar::F16(b)) => Ok(Scalar::U32(
+            u32::from(f32_to_f16(a)) | (u32::from(f32_to_f16(b)) << 16),
+        )),
+        (Scalar::BF16(a), Scalar::BF16(b)) => Ok(Scalar::U32(
+            u32::from(f32_to_bf16(a)) | (u32::from(f32_to_bf16(b)) << 16),
+        )),
+        _ => Err(Fault::IllTyped {
+            invariant: "pack halves takes two F16 or two BF16 scalars",
         }),
     }
 }

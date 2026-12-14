@@ -58,6 +58,14 @@ fn wgpu() -> Target {
     }
 }
 
+/// Raw Vulkan over RADV: an opaque f16 cooperative matrix, multi-wave workgroups.
+fn vulkan() -> Target {
+    Target::Gpu {
+        backend: Backend::SpirvVulkan,
+        caps: poot_test_util::device_caps::vulkan_rdna3_igpu(),
+    }
+}
+
 fn options(policy: MatmulPrecision) -> CompileOptions {
     CompileOptions::new(CompileLimits::STANDARD).with_matmul_precision(policy)
 }
@@ -208,13 +216,44 @@ fn a_narrowed_op_runs_on_a_matrix_unit_and_a_decode_gemv_stays_exact() {
     }
 }
 
-/// The wgpu fragment workgroup is one wave, which the cost model finds dearer than the exact tiling at the prefill
-/// rows too: nothing narrows there, with no refusal. Mutation: drop the `narrowing` term from `ContractionCost::tiled`;
-/// the prefill narrows on wgpu and the row goes red.
+/// The wgpu fragment workgroup is one wave (`COOPMAT_WORKGROUP_SUBGROUPS == 1`), so it stays on the exact
+/// scalar tiling even under `MatmulPrecision::Narrow` (`receipts/1436, 1439`). On multi-wave raw Vulkan
+/// (`vulkan()`), direct hardware `F16` LDS cast + aliased `Opaque` scratch LDS unlock `128x128` `FragmentTiled`
+/// for prefill while keeping 1-row dense decode on the exact GEMV; on a device with no matrix units, nothing
+/// narrows with no refusal.
 #[test]
-fn nothing_narrows_on_a_one_wave_device() {
+fn one_wave_radv_narrows_prefill_and_keeps_decode_exact() {
     for graph in [block(PREFILL), block(1), packed(PREFILL)] {
         let program = compiled(&graph, &wgpu(), MatmulPrecision::Narrow);
+        assert!(
+            schedules(&program).iter().all(|(p, _)| p.is_exact()),
+            "1-wave wgpu stays exact: {:?}",
+            schedules(&program)
+        );
+    }
+    for (name, graph, narrows) in [
+        ("vulkan dense prefill", block(PREFILL), true),
+        ("vulkan dense decode", block(1), false),
+        ("vulkan packed prefill", packed(PREFILL), true),
+    ] {
+        let program = compiled(&graph, &vulkan(), MatmulPrecision::Narrow);
+        let planned = schedules(&program);
+        assert!(!planned.is_empty(), "{name}");
+        for (precision, runs) in &planned {
+            assert_eq!(
+                !precision.is_exact(),
+                *runs == Runs::Matrix,
+                "{name}: {precision} runs {runs:?}"
+            );
+        }
+        assert_eq!(
+            planned.iter().all(|(p, _)| *p == F16),
+            narrows,
+            "{name}: {planned:?}"
+        );
+    }
+    for graph in [block(PREFILL), block(1), packed(PREFILL)] {
+        let program = compiled(&graph, &rocm_without_units(), MatmulPrecision::Narrow);
         assert!(
             schedules(&program).iter().all(|(p, _)| p.is_exact()),
             "{:?}",

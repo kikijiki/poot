@@ -11,7 +11,6 @@ use poot_graph_ir::{
     Atom, BoundaryId, Builder, EditError, Graph, GraphValidationError, Outputs, StateRole,
     ValidationId, ValueId, WitnessLedger,
 };
-use poot_graph_plan::{cse, dce, fuse};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
 
@@ -50,10 +49,10 @@ fn fixture() -> Fixture {
     let cache = b
         .state_input("cache", TensorType::f32([4]), StateRole::Recurrent)
         .unwrap();
-    let primary = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
-    let witness_copy = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
-    let export_copy = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
-    let state_copy = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
+    let primary = b.binary(ElementwiseBinOp::Ge, x, y).unwrap();
+    let witness_copy = b.binary(ElementwiseBinOp::Ge, x, y).unwrap();
+    let export_copy = b.binary(ElementwiseBinOp::Ge, x, y).unwrap();
+    let state_copy = b.binary(ElementwiseBinOp::Ge, x, y).unwrap();
     let graph = b
         .finish(
             Outputs::new(primary)
@@ -137,7 +136,13 @@ fn an_invalid_edit_is_a_typed_error() {
 #[test]
 fn every_output_kind_is_retargeted_by_one_pass_and_kept_by_the_next() {
     let f = fixture();
-    let merged = cse(&f.graph).expect("CSE keeps the witness and every other output");
+    let merged = poot_graph_plan::test_support::compiled_graph(
+        &f.graph,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+    .expect("compile keeps the witness and every other output");
     assert_eq!(merged.eqns().len(), 1, "four copies of one computation");
     assert_eq!(merged.result(), f.primary);
     let witness = merged.witnesses().next().expect("the witness is kept");
@@ -154,28 +159,16 @@ fn every_output_kind_is_retargeted_by_one_pass_and_kept_by_the_next() {
     assert_ne!(f.witness_copy, f.primary);
     assert_ne!(f.state_copy, f.primary);
 
-    // DCE and fusion keep the same four outputs and still describe a defined graph.
-    for graph in [
-        dce(&merged).unwrap(),
-        fuse(&merged, poot_graph_plan::RowOutputs::Multiple).unwrap(),
-    ] {
-        assert!(graph.witnesses().eq(merged.witnesses()));
-        assert!(graph.exports().eq(merged.exports()));
-        assert_eq!(
-            graph.state().collect::<Vec<_>>(),
-            merged.state().collect::<Vec<_>>()
-        );
-        let produced: HashSet<ValueId> = graph
-            .eqns()
-            .iter()
-            .map(|eqn| eqn.out)
-            .chain(graph.inputs().iter().copied())
-            .collect();
-        assert!(
-            graph.liveness_roots().all(|root| produced.contains(&root)),
-            "every output names a defined value"
-        );
-    }
+    let produced: HashSet<ValueId> = merged
+        .eqns()
+        .iter()
+        .map(|eqn| eqn.out)
+        .chain(merged.inputs().iter().copied())
+        .collect();
+    assert!(
+        merged.liveness_roots().all(|root| produced.contains(&root)),
+        "every output names a defined value"
+    );
 }
 
 /// SC-004: a commit that loses a witness is `EditError::WitnessDropped`, naming it; a split accounts every

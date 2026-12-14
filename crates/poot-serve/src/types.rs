@@ -1,7 +1,8 @@
 //! Shared job, event, and engine-view types used across the server modules.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicBool;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SendError, Sender};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -98,7 +99,7 @@ pub(crate) struct EncodeRow {
 /// when polled, and is accounted in `poot_inflight_requests` and `poot_requests_total`.
 pub(crate) struct EncodeJob {
     pub(crate) rows: Vec<EncodeRow>,
-    pub(crate) reply: Sender<EncodeReply>,
+    pub(crate) reply: ReplySender<EncodeReply>,
     pub(crate) cancel: Arc<AtomicBool>,
 }
 
@@ -300,12 +301,34 @@ pub(crate) struct Served {
     pub(crate) max_queue_wait: Duration,
 }
 
+/// A finished generation whose terminal outcome count has been published through [`deliver_terminal`].
+/// The private inner field ensures production code cannot construct [`GenEvent::Done`] directly and
+/// bypass [`GenEvent::deliver_done`].
+#[derive(Debug)]
+pub(crate) struct AccountedCompletion {
+    completion: Completion,
+}
+
+impl AccountedCompletion {
+    pub(crate) fn into_completion(self) -> Completion {
+        self.completion
+    }
+}
+
+impl Deref for AccountedCompletion {
+    type Target = Completion;
+
+    fn deref(&self) -> &Self::Target {
+        &self.completion
+    }
+}
+
 /// What the engine sends back per job: token pieces (streaming), then a terminal `Done` or `Failed`.
 pub(crate) enum GenEvent {
     /// A generated token piece plus engine-produced per-token timing/state data. A piece the stop
     /// scanner holds back, or that completes a stop string, is not sent.
     Token(String, PerTokenInfo),
-    Done(Completion),
+    Done(AccountedCompletion),
     Failed(AccountedGenerationFailure),
 }
 
@@ -324,17 +347,12 @@ impl GenEvent {
         reply: &ChoiceReply,
         completion: Completion,
     ) -> bool {
-        deliver_terminal(metrics, reply, GenEvent::Done(completion))
+        deliver_terminal(
+            metrics,
+            reply,
+            GenEvent::Done(AccountedCompletion { completion }),
+        )
     }
-}
-
-thread_local! {
-    /// Told the metrics at the instant a terminal's count is published and its event not yet sent.
-    /// Installed by a test on its own thread; none in a served build.
-    static DELIVERY_RECORDER: std::cell::Cell<Option<fn(&Metrics)>> = const { std::cell::Cell::new(None) };
-    /// Told the metrics at the instant a producer failure is counted and before its event is sent.
-    /// Installed by a test on its own thread; none in a served build.
-    static FAILURE_RECORDER: std::cell::Cell<Option<fn(&Metrics)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Publish a terminal `Done`'s outcome count, then deliver it: the order [`GenEvent::failed`] uses for
@@ -352,9 +370,7 @@ pub(crate) fn deliver_terminal<T>(
 ) -> bool {
     let predicted = !reply.is_closed();
     metrics.record_terminal(predicted);
-    if let Some(record) = DELIVERY_RECORDER.get() {
-        record(metrics);
-    }
+    terminal_delivery_probe::on_delivery(metrics);
     let delivered = reply.deliver(event);
     if predicted != delivered {
         tracing::debug!(
@@ -371,9 +387,69 @@ pub(crate) trait TerminalSink<T> {
     fn deliver(&self, event: T) -> bool;
 }
 
-impl<T> TerminalSink<T> for Sender<T> {
+/// Sending half of a reply channel that tracks receiver liveness on stable Rust. Dropping the paired
+/// [`ReplyReceiver`] flips `closed` with release ordering so [`TerminalSink::is_closed`] observes
+/// disconnection without `#![feature(mpsc_is_disconnected)]`.
+pub(crate) struct ReplySender<T> {
+    tx: Sender<T>,
+    closed: Arc<AtomicBool>,
+}
+
+impl<T> Clone for ReplySender<T> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            closed: Arc::clone(&self.closed),
+        }
+    }
+}
+
+impl<T> ReplySender<T> {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn send(&self, value: T) -> Result<(), SendError<T>> {
+        self.tx.send(value)
+    }
+}
+
+/// Receiving half of a reply channel; dropping it marks its paired [`ReplySender`]s closed.
+pub(crate) struct ReplyReceiver<T> {
+    rx: Receiver<T>,
+    closed: Arc<AtomicBool>,
+}
+
+impl<T> Drop for ReplyReceiver<T> {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+impl<T> Deref for ReplyReceiver<T> {
+    type Target = Receiver<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rx
+    }
+}
+
+/// Create a reply channel whose sender can query receiver liveness on stable Rust.
+pub(crate) fn reply_channel<T>() -> (ReplySender<T>, ReplyReceiver<T>) {
+    let (tx, rx) = mpsc::channel();
+    let closed = Arc::new(AtomicBool::new(false));
+    (
+        ReplySender {
+            tx,
+            closed: Arc::clone(&closed),
+        },
+        ReplyReceiver { rx, closed },
+    )
+}
+
+impl<T> TerminalSink<T> for ReplySender<T> {
     fn is_closed(&self) -> bool {
-        self.is_disconnected()
+        ReplySender::is_closed(self)
     }
 
     fn deliver(&self, event: T) -> bool {
@@ -383,7 +459,7 @@ impl<T> TerminalSink<T> for Sender<T> {
 
 impl TerminalSink<GenEvent> for ChoiceReply {
     fn is_closed(&self) -> bool {
-        self.replies.is_disconnected()
+        self.replies.is_closed()
     }
 
     fn deliver(&self, event: GenEvent) -> bool {
@@ -393,19 +469,19 @@ impl TerminalSink<GenEvent> for ChoiceReply {
 
 /// The events of one request's choices, each tagged with its choice index: the one channel a handler
 /// thread waits on, however many choices (`n`) the request has.
-pub(crate) type ChoiceEvents = Receiver<(usize, GenEvent)>;
+pub(crate) type ChoiceEvents = ReplyReceiver<(usize, GenEvent)>;
 
 /// One choice's sending end of its request's [`ChoiceEvents`].
 #[derive(Clone)]
 pub(crate) struct ChoiceReply {
     index: usize,
-    replies: Sender<(usize, GenEvent)>,
+    replies: ReplySender<(usize, GenEvent)>,
 }
 
 impl ChoiceReply {
     /// A channel for `choices` choices: the receiver, and the sending end of each choice in order.
     pub(crate) fn channel(choices: usize) -> (Vec<ChoiceReply>, ChoiceEvents) {
-        let (replies, events) = mpsc::channel();
+        let (replies, events) = reply_channel();
         let senders = (0..choices)
             .map(|index| ChoiceReply {
                 index,
@@ -473,9 +549,7 @@ impl AccountedGenerationFailure {
     /// Count the failure, then build it: the count exists before the failure can be observed.
     pub(crate) fn new(metrics: &Metrics, cause: Failure) -> Self {
         metrics.record_terminal_failure();
-        if let Some(record) = FAILURE_RECORDER.get() {
-            record(metrics);
-        }
+        terminal_delivery_probe::on_failure(metrics);
         Self { cause }
     }
 
@@ -556,6 +630,18 @@ impl GenerationError {
     }
 }
 
+/// Zero-cost no-op probe in non-test builds: no thread-local hooks exist in served binaries.
+#[cfg(not(test))]
+mod terminal_delivery_probe {
+    use crate::metrics::Metrics;
+
+    #[inline(always)]
+    pub(super) fn on_delivery(_metrics: &Metrics) {}
+
+    #[inline(always)]
+    pub(super) fn on_failure(_metrics: &Metrics) {}
+}
+
 /// Test-only record of what `/metrics` would report at the instant [`deliver_terminal`] publishes a
 /// terminal outcome and sends its event. A consumer that reads the event and then scrapes `/metrics`
 /// sees exactly this snapshot, so a test can assert the count was already published at delivery
@@ -566,6 +652,7 @@ pub(crate) mod terminal_delivery_probe {
     use std::cell::{Cell, RefCell};
     use std::sync::atomic::Ordering;
 
+    use super::{AccountedCompletion, Completion, GenEvent};
     use crate::metrics::Metrics;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -579,11 +666,12 @@ pub(crate) mod terminal_delivery_probe {
     }
 
     thread_local! {
+        static RECORDING: Cell<bool> = const { Cell::new(false) };
         static LAST: Cell<Option<Snapshot>> = const { Cell::new(None) };
         static FAILURES: RefCell<Vec<Snapshot>> = const { RefCell::new(Vec::new()) };
     }
 
-    fn snapshot_of(metrics: &Metrics) -> Snapshot {
+    pub(crate) fn snapshot_of(metrics: &Metrics) -> Snapshot {
         Snapshot {
             completed: metrics.requests_completed.load(Ordering::Relaxed),
             cancelled: metrics.requests_cancelled.load(Ordering::Relaxed),
@@ -594,28 +682,36 @@ pub(crate) mod terminal_delivery_probe {
         }
     }
 
-    fn record(metrics: &Metrics) {
-        LAST.with(|last| last.set(Some(snapshot_of(metrics))));
+    pub(super) fn on_delivery(metrics: &Metrics) {
+        if RECORDING.with(Cell::get) {
+            LAST.with(|last| last.set(Some(snapshot_of(metrics))));
+        }
     }
 
-    fn record_failure(metrics: &Metrics) {
-        let snapshot = snapshot_of(metrics);
-        FAILURES.with(|failures| failures.borrow_mut().push(snapshot));
+    pub(super) fn on_failure(metrics: &Metrics) {
+        if RECORDING.with(Cell::get) {
+            let snapshot = snapshot_of(metrics);
+            FAILURES.with(|failures| failures.borrow_mut().push(snapshot));
+        }
+    }
+
+    /// Construct a `GenEvent::Done` directly in mock-engine tests that do not run `run_engine`.
+    pub(crate) fn done_for_test(completion: Completion) -> GenEvent {
+        GenEvent::Done(AccountedCompletion { completion })
     }
 
     /// Record the outcome counters and queue depth at each terminal delivery the calling thread makes
     /// from now on, and drop any earlier snapshots, so a path that bypasses `deliver_terminal` yields
     /// `None` from [`at_delivery`] instead of a stale pass.
     pub(crate) fn reset() {
-        super::DELIVERY_RECORDER.set(Some(record));
-        super::FAILURE_RECORDER.set(Some(record_failure));
+        RECORDING.with(|recording| recording.set(true));
         LAST.with(|last| last.set(None));
         FAILURES.with(|failures| failures.borrow_mut().clear());
     }
 
     /// The most recent snapshot the calling thread recorded at a terminal delivery.
     pub(crate) fn at_delivery() -> Option<Snapshot> {
-        LAST.with(|last| last.get())
+        LAST.with(Cell::get)
     }
 
     /// Snapshots recorded in order at each [`super::AccountedGenerationFailure::new`] on this thread

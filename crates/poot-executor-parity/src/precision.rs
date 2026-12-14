@@ -1,7 +1,7 @@
 //! POOT-1430: attention fixtures that declare their operand precision on the op.
 //!
 //! A contraction picks its precision from the driver's policy (the parity rows compile the projection fixtures
-//! under each policy and hold the device to the oracle of `poot_graph_plan::with_operand_precision`). An attention
+//! under each policy and hold the device to the oracle of the compiled program's graph). An attention
 //! fixture instead states the precision on its `Attention` equation, so the oracle evaluates exactly the graph the
 //! device compiles: the flash attention recognizer, the attention schedules and the scalar rounding of Q, K, V and
 //! the probabilities are what the row runs.
@@ -9,7 +9,6 @@
 use poot_graph_ir::{
     Atom, AttentionAttrs, Builder, MatmulPrecision, OpKind, OperandPrecision, TensorType,
 };
-use poot_graph_plan::CompileError;
 use poot_tensor::{DType, HostTensor};
 
 use crate::error::CallContext;
@@ -129,8 +128,8 @@ pub(crate) fn attention_fixture(
 }
 
 /// Run every fixture on `exec` compiled under the operand-precision policy `policy`, each against the CPU oracle of
-/// the semantics the policy declares for `target` ([`poot_graph_plan::with_operand_precision`]): the device must
-/// compute the declared rounding, whatever schedule the planner picked, to within the program's published class.
+/// the compiled graph's declared semantics: the device must compute the declared rounding, whatever schedule the
+/// planner picked, to within the program's published class.
 ///
 /// The row must show it narrowed: every fixture's compiled program holds at least one equation that reads its
 /// operands under a non-exact precision, or the call fails. A device whose caps report no matrix unit compiles
@@ -143,52 +142,29 @@ pub fn run_parity_declared(
 ) -> Result<(), ParityError> {
     let policy = policy.into();
     for fixture in fixtures {
-        let narrowed = crate::staged_under(exec, fixture, target, policy)
-            .stages()
-            .flat_map(|(_, _, program)| {
-                program
-                    .planned()
-                    .filter_map(|(eqn, _)| eqn.op.operand_precision())
-                    .collect::<Vec<_>>()
-            })
+        let options = poot_graph_plan::CompileOptions {
+            fragment_only: policy.fragment_only,
+            declare_precision: policy.declared,
+            indexed_rows_pin: policy.indexed_rows,
+            ..exec
+                .compile_options(poot_graph_plan::CompileLimits::STANDARD)
+                .with_matmul_precision(policy.precision)
+        };
+        let program = poot_graph_plan::compile(&fixture.graph, &target, &options)
+            .map_err(poot_graph_plan::staged::StagedCompileError::Compile)
+            .at(|| format!("{}: compile under precision policy", fixture.name))?;
+        let narrowed = program
+            .planned()
+            .filter_map(|(eqn, _)| eqn.op.operand_precision())
             .any(|precision| !precision.is_exact());
         if !narrowed {
             return Err(RowCheck::NothingNarrowed { policy }.at(fixture.name));
         }
-        run_against_declared(exec, target, fixture, policy)?;
+        let mut oracle =
+            poot_eval::test_support::weight_map_oracle::oracle_for(program.graph(), &fixture.store);
+        crate::run_parity_under(exec, target, fixture, policy, &mut oracle)?;
     }
     Ok(())
-}
-
-/// `fixture` run on `exec` under `policy` against the CPU oracle of the graph the policy declares for `target`.
-fn run_against_declared(
-    exec: &mut dyn poot_executor::Executor,
-    target: poot_graph_plan::Target,
-    fixture: &Fixture,
-    policy: crate::Policy,
-) -> Result<(), ParityError> {
-    use poot_eval::test_support::weight_map_oracle::oracle_for;
-    let declared = if policy.declared {
-        poot_graph_plan::declare_operand_precision(
-            &fixture.graph,
-            &policy.declaring_target(target),
-            policy.precision,
-        )
-        .map_err(CompileError::from)
-    } else {
-        poot_graph_plan::with_operand_precision(
-            &fixture.graph,
-            &policy.declaring_target(target),
-            policy.precision,
-            exec.compile_options(poot_graph_plan::CompileLimits::STANDARD)
-                .npu
-                .as_ref(),
-        )
-    }
-    .map_err(poot_graph_plan::staged::StagedCompileError::Compile)
-    .at(|| format!("{}: declare the precision", fixture.name))?;
-    let mut oracle = oracle_for(&declared, &fixture.store);
-    crate::run_parity_under(exec, target, fixture, policy, &mut oracle)
 }
 
 /// The fragment micro-tile the planner picks for the `attention_prefill_fragment` fixture of `precision` on the device

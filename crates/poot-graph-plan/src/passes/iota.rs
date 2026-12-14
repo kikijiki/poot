@@ -16,14 +16,7 @@ use poot_graph_ir::{ComputedConst, EditError, Eqn, Graph, ValueId};
 ///
 /// A graph with no `Iota` is returned unchanged (a clone-cost no-op callers still pay; the pass is
 /// written for the pipeline's simple `Graph -> Graph` shape).
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        unreachable_pub,
-        reason = "ADR-0113: `pub` only so the test-support re-export in lib.rs can name it; no production path leaves the crate"
-    )
-)]
-pub fn fold_iota(g: &Graph) -> Result<Graph, EditError> {
+pub(crate) fn fold_iota(g: &Graph) -> Result<Graph, EditError> {
     let mut folded: Vec<(ValueId, ComputedConst)> = Vec::new();
     for eqn in g.eqns() {
         if let OpKind::Iota { len, dtype } = &eqn.op {

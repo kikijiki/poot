@@ -422,7 +422,9 @@ fn record_terminal_from_dropped_receiver_send() {
         logprobs: vec![],
         finish: FinishReason::Eos,
     };
-    let send_ok = tx.send(GenEvent::Done(completion)).is_ok();
+    let send_ok = tx
+        .send(terminal_delivery_probe::done_for_test(completion))
+        .is_ok();
     assert!(!send_ok);
 
     let m = test_metrics("test-model");
@@ -900,7 +902,7 @@ fn lora_admin_trust_boundary_keeps_ordinary_inference_usable() {
             panic!("a completions request sends a generation job");
         };
         job.reply
-            .send(GenEvent::Done(Completion {
+            .send(terminal_delivery_probe::done_for_test(Completion {
                 prompt_tokens: 1,
                 tokens: vec![1],
                 text: "a".into(),

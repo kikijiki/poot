@@ -11,7 +11,9 @@ use crate::kernel_mapping::{
     map_row_value, map_unary, narrowing_store_op,
 };
 use crate::planner::{GraphTables, Layout, PlanCtx, StorageDtypes};
-use crate::predicates::{LayoutDemand, elementwise_fold, row_parallel_schedule};
+use crate::predicates::{
+    ELEMENTWISE_2D_WIDTH, LayoutDemand, elementwise_fold, row_parallel_schedule,
+};
 use crate::refusal::Site;
 use poot_graph_ir::LocalId;
 use poot_graph_ir::{FusedOp, FusedOperand};
@@ -107,6 +109,19 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
         // A sequential loop has no grid to fold onto.
         Lowering::Aie { .. } => kg::Fold::flat(out_numel),
     };
+    let float_form = |leaf_operands: &[ViewOperand], kernel: &kg::FusedKernel| match lowering {
+        Lowering::Gpu { caps, .. }
+            if out_numel >= kg::Workgroup::LARGE_LAUNCH_THREADS
+                && kg::PointwiseSpec::supports_vec4(out_shape, leaf_operands, kernel) =>
+        {
+            let groups = out_numel / 4;
+            let two_d = groups > caps.max_grid[0] as usize * ELEMENTWISE_2D_WIDTH;
+            PointwiseForm::FloatVec4 {
+                fold: kg::Fold::new_for_elements(out_numel, groups, two_d, caps),
+            }
+        }
+        _ => PointwiseForm::Float { fold },
+    };
     let generate = |request: KernelRequest| Planned::lowered(site, request, lowering);
     let planned = match &eqn.op {
         OpKind::Binary(bop) => {
@@ -156,20 +171,23 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
             // Layout safety (spec 132): each operand's strides and offset are baked into the generated body,
             // so they are part of the request: two equations with the same shapes but a different source
             // layout (one a plain buffer, one a view) are different kernels.
+            let leaf_operands = leaves(&ids[..leaf_count]);
+            let kernel = kg::FusedKernel::one_step(
+                op,
+                vec![leaf_ty; leaf_count],
+                vec![kg::FusedInput::Leaf(kg::LeafId::new(0)), second],
+            );
+            let form = if exact_i32 {
+                PointwiseForm::ExactI32 { fold }
+            } else {
+                float_form(&leaf_operands, &kernel)
+            };
             generate(KernelRequest::Pointwise(PointwiseSpec {
                 out_shape: out_shape.to_vec(),
                 numel: out_numel,
-                leaves: leaves(&ids[..leaf_count]),
-                kernel: kg::FusedKernel::one_step(
-                    op,
-                    vec![leaf_ty; leaf_count],
-                    vec![kg::FusedInput::Leaf(kg::LeafId::new(0)), second],
-                ),
-                form: if exact_i32 {
-                    PointwiseForm::ExactI32 { fold }
-                } else {
-                    PointwiseForm::Float { fold }
-                },
+                leaves: leaf_operands,
+                kernel,
+                form,
             }))?
         }
         OpKind::Select => {
@@ -262,20 +280,23 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
                 map_unary(site, *uop)?
             };
             // A unary op never broadcasts: its operand has the output's shape, read through its layout.
+            let leaf_operands = leaves(&ids[..1]);
+            let kernel = kg::FusedKernel::one_step(
+                op,
+                vec![leaf_ty_of(site, odt)?],
+                vec![kg::FusedInput::Leaf(kg::LeafId::new(0))],
+            );
+            let form = if odt == DType::I32 {
+                PointwiseForm::ExactI32 { fold }
+            } else {
+                float_form(&leaf_operands, &kernel)
+            };
             generate(KernelRequest::Pointwise(PointwiseSpec {
                 out_shape: out_shape.to_vec(),
                 numel: out_numel,
-                leaves: leaves(&ids[..1]),
-                kernel: kg::FusedKernel::one_step(
-                    op,
-                    vec![leaf_ty_of(site, odt)?],
-                    vec![kg::FusedInput::Leaf(kg::LeafId::new(0))],
-                ),
-                form: if odt == DType::I32 {
-                    PointwiseForm::ExactI32 { fold }
-                } else {
-                    PointwiseForm::Float { fold }
-                },
+                leaves: leaf_operands,
+                kernel,
+                form,
             }))?
         }
         OpKind::Rope { rot } => {
@@ -374,6 +395,7 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
                 steps,
                 output: map_fused_local(region.output, region.n_inputs),
             };
+            let leaf_operands = leaves(&ids);
             // Card 159's row-fold pack (`region.pack`) launches one thread per packed lane.
             let form = if exact_region {
                 let packed_threads = kg::packed_threads(out_numel, region.pack.len());
@@ -386,12 +408,12 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
                     workgroup: lowering.workgroup(packed_threads),
                 }
             } else {
-                PointwiseForm::Float { fold }
+                float_form(&leaf_operands, &kernel)
             };
             generate(KernelRequest::Pointwise(PointwiseSpec {
                 out_shape: out_shape.to_vec(),
                 numel: out_numel,
-                leaves: leaves(&ids),
+                leaves: leaf_operands,
                 kernel,
                 form,
             }))?

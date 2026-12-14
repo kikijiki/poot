@@ -1,7 +1,6 @@
 //! POOT-664: the AIE sequential schedule is a choice inside the ordinary planner; what the NPU lowering adds is
 //! the shape ABI and the limit checks. Model-free.
 
-use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 
@@ -9,10 +8,10 @@ use crate::aie_kernel_handle;
 use poot_codegen::{CodegenTarget, KernelCache};
 use poot_graph_ir::RedOp;
 use poot_graph_ir::{Builder, EditError, Eqn, Graph, TensorType};
-use poot_graph_plan::test_support::roomy_body_limits;
 use poot_graph_plan::{
-    AieAbiRefusal, AieSchedule, Capability, KernelChoice, NpuHandle, NpuLowering, NpuRegionRefusal,
-    NpuTarget, Plan, PlanError, Planned, Region, Target, plan_eqn_choice,
+    AieAbiRefusal, AieSchedule, Capability, CompileError, CompileLimits, CompileOptions,
+    KernelChoice, NpuHandle, NpuLowering, NpuRegionRefusal, NpuTarget, Plan, PlanError, Program,
+    Region, Target, compile,
 };
 use poot_kernelgen::{AieMultiply, ContractionTiling};
 use poot_npu_artifacts::{
@@ -78,10 +77,6 @@ fn unmeasured_caps() -> AieCaps {
     }
 }
 
-fn limits() -> poot_kernelgen::BodyLimits {
-    roomy_body_limits()
-}
-
 fn graph_of(build: impl FnOnce(&Builder) -> poot_graph_ir::Traced) -> Graph {
     let b = Builder::for_tests();
     let out = build(&b);
@@ -101,24 +96,50 @@ fn last_eqn(g: &Graph) -> &poot_graph_ir::Eqn {
     g.eqns().last().expect("the graph has an equation")
 }
 
-/// The ordinary planner entry for an AIE target carrying `caps`.
-fn plan_aie_with(g: &Graph, caps: AieCaps) -> Result<Planned, PlanError> {
+#[derive(Debug)]
+struct PlannedEqn {
+    program: Program,
+    choice: KernelChoice,
+}
+
+impl PlannedEqn {
+    fn plan(&self) -> &Plan {
+        self.program
+            .planned()
+            .last()
+            .expect("the compiled graph has an equation")
+            .1
+    }
+}
+
+/// The ordinary planner entry for an AIE target carrying `caps`, routed through `compile`.
+fn plan_aie_with(g: &Graph, caps: AieCaps) -> Result<PlannedEqn, PlanError> {
     let target = Target::Npu(NpuTarget::Aie {
         target: AieTargetId::Xdna2,
         caps,
     });
-    let npu = npu_lowering();
-    plan_eqn_choice(
-        g,
-        last_eqn(g),
-        &target,
-        &HashMap::new(),
-        &limits(),
-        Some(npu.lowering()),
-    )
+    let options = CompileOptions {
+        npu: Some(npu_lowering()),
+        ..CompileOptions::new(CompileLimits::STANDARD)
+            .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact)
+    };
+    match compile(g, &target, &options) {
+        Ok(program) => {
+            let choice = {
+                let (eqn, _) = program
+                    .planned()
+                    .last()
+                    .expect("the compiled graph has an equation");
+                program.kernel_choice(eqn).clone()
+            };
+            Ok(PlannedEqn { program, choice })
+        }
+        Err(CompileError::Plan(err)) => Err(*err),
+        Err(other) => panic!("expected a plan result from compile, got {other:?}"),
+    }
 }
 
-fn plan_aie(g: &Graph) -> Result<Planned, PlanError> {
+fn plan_aie(g: &Graph) -> Result<PlannedEqn, PlanError> {
     plan_aie_with(g, aie_caps())
 }
 
@@ -151,7 +172,7 @@ fn scratch(name: &str) -> PathBuf {
 fn plan_eqn_plans_an_f32_add_under_the_aie_serialized_schedule_and_it_links() {
     let g = add_graph(vec![2, 3], vec![2, 3], DType::F32);
     let planned = plan_aie(&g).unwrap();
-    let dispatch = planned.plan.single().expect("one dispatch");
+    let dispatch = planned.plan().single().expect("one dispatch");
     assert_eq!(dispatch.body().workgroup_size, [1, 1, 1]);
     assert_eq!(dispatch.launch().grid, [1, 1, 1]);
     assert!(dispatch.launch().meta.is_empty());
@@ -233,7 +254,7 @@ fn plan_eqn_plans_a_unary_f32_under_its_numerical_contract() {
                 .iter()
                 .all(|b| b.dims == [3, 4] && b.accessed == 12)
         );
-        let dispatch = planned.plan.single().expect("one dispatch");
+        let dispatch = planned.plan().single().expect("one dispatch");
         assert_eq!(dispatch.body().workgroup_size, [1, 1, 1]);
         assert_eq!(
             aie_shape_abi(&planned.choice).unwrap().core_lengths(),
@@ -319,7 +340,7 @@ fn plan_eqn_plans_a_row_reduction_and_a_gather_with_the_graphs_dimensions() {
 #[test]
 fn plan_eqn_plans_broadcast_and_literal_operands_at_their_own_dimensions() {
     use poot_graph_ir::{ElementwiseBinOp, Scalar};
-    let bound = |planned: &Planned| {
+    let bound = |planned: &PlannedEqn| {
         let KernelChoice::Serialized {
             contract, bindings, ..
         } = &planned.choice
@@ -382,9 +403,9 @@ fn plan_eqn_plans_broadcast_and_literal_operands_at_their_own_dimensions() {
         [12, 12]
     );
     let quarter = plan_aie(&scaled(0.25)).unwrap();
-    let key = |planned: &Planned| {
+    let key = |planned: &PlannedEqn| {
         planned
-            .plan
+            .plan()
             .single()
             .expect("one dispatch")
             .key()
@@ -408,7 +429,16 @@ fn plan_eqn_plans_the_casts_to_f32_under_exact_contracts() {
         (DType::I32, ElementKind::I32, "i32-to-f32-exact-v1"),
     ] {
         let g = graph_of(|b| {
-            let x = b.constant("x", TensorType::new(vec![3, 4], from)).unwrap();
+            let x = if from == DType::I32 {
+                b.slot_ranged(
+                    poot_graph_ir::Slot::Activation,
+                    TensorType::new(vec![3, 4], from),
+                    poot_graph_ir::IndexRange::below(1024).unwrap(),
+                )
+                .unwrap()
+            } else {
+                b.constant("x", TensorType::new(vec![3, 4], from)).unwrap()
+            };
             b.cast(x, DType::F32).unwrap()
         });
         let planned = plan_aie(&g).unwrap();
@@ -433,7 +463,7 @@ fn plan_eqn_plans_the_casts_to_f32_under_exact_contracts() {
         );
         assert_eq!(
             planned
-                .plan
+                .plan()
                 .single()
                 .expect("one dispatch")
                 .body()
@@ -488,14 +518,15 @@ fn plan_eqn_refuses_for_aie_what_has_no_serialized_schedule() {
     }
     let ints = add_graph(vec![2, 3], vec![2, 3], DType::I32);
     assert_eq!(kernel_gen(aie_refusal(&ints)).0, "serialized_schedule");
-    // A reduction over a leading axis has no row to loop over.
+    // A reduction over a leading axis is lowered by `compile` (`lower_nonlast_reduces`) into a
+    // transpose + last-axis reduce, which AIE plans cleanly.
     let leading = graph_of(|b| {
         let x = b.constant("x", TensorType::f32(vec![2, 3])).unwrap();
         b.reduce(RedOp::Sum, x, 0, false).unwrap()
     });
-    assert_eq!(
-        aie_refusal(&leading),
-        Capability::NonLastAxisReduce { axis: 0 }
+    assert!(
+        plan_aie(&leading).is_ok(),
+        "compile lowers non-last-axis reduce for AIE"
     );
     // A half-precision reduction is not a row of F32 words.
     let bf16_rows = graph_of(|b| {
@@ -1549,7 +1580,7 @@ fn the_planner_refuses_a_shape_abi_the_target_cannot_bind() {
 fn a_linked_artifact_is_refused_against_unknown_and_exceeded_target_limits() {
     let add = add_graph(vec![2, 3], vec![2, 3], DType::F32);
     let planned = plan_aie(&add).unwrap();
-    let body = planned.plan.single().unwrap().body().clone();
+    let body = planned.plan().single().unwrap().body().clone();
     let abi = aie_shape_abi(&planned.choice).unwrap();
     let dir = scratch("limits");
     let compiled = compile_aie(
@@ -1614,7 +1645,7 @@ fn a_linked_artifact_is_refused_against_unknown_and_exceeded_target_limits() {
 fn a_planned_aie_kernel_without_the_iron_driver_is_a_typed_compile_error() {
     let add = add_graph(vec![2, 3], vec![2, 3], DType::F32);
     let planned = plan_aie(&add).unwrap();
-    let body = planned.plan.single().unwrap().body().clone();
+    let body = planned.plan().single().unwrap().body().clone();
     let abi = aie_shape_abi(&planned.choice).unwrap();
     let dir = scratch("no-iron");
     let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
@@ -1890,7 +1921,7 @@ fn aie_movement_ops_plan_and_tile_within_xdna2_limits() {
         b.reshape(x, vec![]).unwrap()
     });
     let planned = plan_aie_with(&reshape_g, caps).unwrap();
-    assert!(matches!(planned.plan, Plan::Alias(_)));
+    assert!(matches!(planned.plan(), Plan::Alias(_)));
 
     // Broadcast `[1, 2, 1, 256, 64] -> [1, 2, 7, 256, 64]` -> Prefix tiling with outer stride-0 repeat.
     let bcast_g = graph_of(|b| {

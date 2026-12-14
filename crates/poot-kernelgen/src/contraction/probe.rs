@@ -5,7 +5,7 @@
 
 use poot_graph_ir::{FragmentDtype, OperandPrecision};
 use poot_kernel_ir::Body;
-use poot_target::{BufferStorage, RoundingConversions};
+use poot_target::BufferStorage;
 
 use super::{DenseTiledWeight, RegisterTiling, StagedWeight, TiledExtents, TiledRows, TiledShape};
 use crate::KernelGenError;
@@ -54,8 +54,10 @@ fn precision_of(shape: TiledShape) -> OperandPrecision {
 pub(crate) fn probe_body(
     shape: TiledShape,
     tiling: RegisterTiling,
-    conversions: RoundingConversions,
+    caps: &poot_target::DeviceCaps,
 ) -> Result<Body, KernelGenError> {
+    let conversions = caps.rounding_conversions;
+    let lds_bytes = caps.lds_bytes;
     let precision = precision_of(shape);
     let schedule = tiling.schedule();
     let (k, n) = (shape.k as u32, shape.out_per_block as u32);
@@ -93,6 +95,7 @@ pub(crate) fn probe_body(
                         .then(|| shape.narrowed.unwrap_or(FragmentDtype::F16)),
                     conversions,
                 },
+                lds_bytes,
             )
         }
         StagedWeight::Dense { bits } => {
@@ -111,6 +114,7 @@ pub(crate) fn probe_body(
                     None,
                     precision,
                     conversions,
+                    lds_bytes,
                 )
             } else {
                 let weight = match shape.layout {
@@ -132,6 +136,7 @@ pub(crate) fn probe_body(
                             .then(|| shape.narrowed.unwrap_or(FragmentDtype::F16)),
                         conversions,
                     },
+                    lds_bytes,
                 )
             }
         }

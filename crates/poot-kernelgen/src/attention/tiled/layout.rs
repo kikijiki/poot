@@ -9,9 +9,7 @@ use super::{
 };
 use crate::KernelGenError;
 use crate::emit::Emit;
-use crate::microtile::{
-    FragmentTile, Geometry, LaneRows, MicroCols, MicroTile, Staged, StagedMajor,
-};
+use crate::microtile::{FragmentTile, Geometry, LaneRows, MicroCols, MicroTile, Staged};
 
 /// `K^T` (element `(d, key j)` at `d * (bc + 1) + j`) for the score product, then `V` (element `(j, channel c)`
 /// at `j * dv + c`) for the value product: one region, staged in turn. A fragment tile has `K` as `[key][d]` and `V`
@@ -423,11 +421,7 @@ impl TiledLayout {
         let Self {
             rows, bc, score, ..
         } = *self;
-        let x_major = |array, stride| Staged {
-            array,
-            stride,
-            major: StagedMajor::X,
-        };
+        let x_major = Staged::x_major;
         let kv_len = self.kv_len(dk, dv);
         match score.micro {
             MicroTile::Scalar { .. } => StagedTiles {

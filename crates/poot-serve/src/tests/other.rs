@@ -150,7 +150,7 @@ fn completions_handlers_submit_bounded_max_new() {
                 };
                 let max_new = job.max_new;
                 job.reply
-                    .send(GenEvent::Done(Completion {
+                    .send(terminal_delivery_probe::done_for_test(Completion {
                         prompt_tokens: 1,
                         tokens: vec![1, 2, 3],
                         text: "abc".into(),

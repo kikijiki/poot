@@ -413,7 +413,7 @@ fn rewrite_slice_reads(blocks: &mut [kir::BasicBlock], loopvar: kir::Local, slic
             | kir::Rvalue::Fp8Encode { operand: op, .. }
             | kir::Rvalue::Narrow { operand: op, .. }
             | kir::Rvalue::FromLowBits { operand: op, .. } => fix_operand(op, loopvar, slice),
-            kir::Rvalue::BinaryOp(_, a, b) => {
+            kir::Rvalue::BinaryOp(_, a, b) | kir::Rvalue::PackHalves { low: a, high: b } => {
                 fix_operand(a, loopvar, slice);
                 fix_operand(b, loopvar, slice);
             }

@@ -94,15 +94,16 @@ fn gather_nonaxis0_gpu_matches_cpu() {
             .iter()
             .find(|e| matches!(e.op, OpKind::Gather { .. }))
             .unwrap();
-        let (plan, choice) = plan_eqn_with_choice(
+        let __compiled = plan_eqn_with_choice(
             &g,
             eqn,
             poot_target::Backend::SpirvVulkan,
             &poot_test_util::device_caps::default_caps_for(poot_target::Backend::SpirvVulkan),
         )
         .unwrap();
+        let (plan, choice) = __compiled.plan_and_choice();
         // The gather is the generated movement kernel, not a host fallback.
-        let spec = movement_of(&plan, &choice);
+        let spec = movement_of(plan, choice);
         assert!(
             matches!(
                 spec.op,
@@ -158,15 +159,16 @@ fn gather_nonaxis0_gpu_matches_cpu() {
             .iter()
             .find(|e| matches!(e.op, OpKind::Gather { .. }))
             .unwrap();
-        let (plan, choice) = plan_eqn_with_choice(
+        let __compiled = plan_eqn_with_choice(
             &g,
             eqn,
             poot_target::Backend::SpirvVulkan,
             &poot_test_util::device_caps::default_caps_for(poot_target::Backend::SpirvVulkan),
         )
         .unwrap();
+        let (plan, choice) = __compiled.plan_and_choice();
         // The scalar-index gather over the last axis is the generated movement kernel too.
-        let spec = movement_of(&plan, &choice);
+        let spec = movement_of(plan, choice);
         assert!(
             matches!(
                 spec.op,
@@ -244,8 +246,9 @@ fn gather_nonaxis0_plan_selection() {
         (DType::F32, Backend::Nvptx, poot_kernel_ir::Ty::F32),
         (DType::I32, Backend::SpirvVulkan, poot_kernel_ir::Ty::I32),
     ] {
-        let (plan_, choice_) = plan_for(dt, backend);
-        let spec = movement_of(&plan_, &choice_);
+        let compiled = plan_for(dt, backend);
+        let (plan_, choice_) = compiled.plan_and_choice();
+        let spec = movement_of(plan_, choice_);
         assert_eq!(
             spec.storage,
             poot_kernelgen::LaneStorage::Elements { carrier },
@@ -462,8 +465,9 @@ fn gather_axis0_plan_selection() {
             Backend::SpirvVulkan,
         ),
     ] {
-        let (plan_, choice_) = plan_for(table, backend);
-        let spec = movement_of(&plan_, &choice_);
+        let compiled = plan_for(table, backend);
+        let (plan_, choice_) = compiled.plan_and_choice();
+        let spec = movement_of(plan_, choice_);
         assert!(
             matches!(
                 &spec.op,
@@ -484,13 +488,21 @@ fn scatter_update_plan_selection() {
     // base [4,3] pool, src [2,3], slots [2].
     let plan_for = |dt: DType, backend| {
         let b = Builder::for_tests();
-        let base = b.constant("base", TensorType::new(vec![4, 3], dt)).unwrap();
+        let base = b
+            .state_input(
+                "base",
+                TensorType::new(vec![4, 3], dt),
+                poot_graph_ir::StateRole::Recurrent,
+            )
+            .unwrap();
         let src = b.constant("src", TensorType::new(vec![2, 3], dt)).unwrap();
         let slots = b
             .constant("slots", TensorType::new(vec![2], poot_tensor::DType::I32))
             .unwrap();
         let out = b.scatter_update(base, src, slots).unwrap();
-        let g = b.finish(out).unwrap();
+        let g = b
+            .finish(poot_graph_ir::Outputs::new(src).with_state(&[(base, out)]))
+            .unwrap();
         let eqn = g
             .eqns()
             .iter()
@@ -509,8 +521,9 @@ fn scatter_update_plan_selection() {
         (DType::F32, Backend::Nvptx),
         (DType::I32, Backend::SpirvVulkan),
     ] {
-        let (plan_, choice_) = plan_for(dt, backend);
-        let spec = movement_of(&plan_, &choice_);
+        let compiled = plan_for(dt, backend);
+        let (plan_, choice_) = compiled.plan_and_choice();
+        let spec = movement_of(plan_, choice_);
         assert!(
             matches!(
                 &spec.op,
@@ -553,12 +566,13 @@ fn index_remap_layout_plan_selection() {
 
     for backend in [Backend::SpirvVulkan, Backend::Nvptx] {
         // TRANSPOSE [2,3,4] perm [2,0,1] -> [4,2,3].
-        let (plan_, choice_) = plan_op(
+        let compiled = plan_op(
             &|b| b.transpose(f32t(b, vec![2, 3, 4]), vec![2, 0, 1]).unwrap(),
             is_t,
             backend,
         );
-        let spec = movement_of(&plan_, &choice_);
+        let (plan_, choice_) = compiled.plan_and_choice();
+        let spec = movement_of(plan_, choice_);
         assert!(
             matches!(
                 &spec.op,
@@ -571,12 +585,13 @@ fn index_remap_layout_plan_selection() {
         assert_eq!(spec.out_shape, [4, 2, 3]);
 
         // SLICE [4,5] axis 1 start 1 end 4 -> [4,3].
-        let (plan_, choice_) = plan_op(
+        let compiled = plan_op(
             &|b| b.slice(f32t(b, vec![4, 5]), 1, 1, 4).unwrap(),
             is_s,
             backend,
         );
-        let spec = movement_of(&plan_, &choice_);
+        let (plan_, choice_) = compiled.plan_and_choice();
+        let spec = movement_of(plan_, choice_);
         assert!(
             matches!(
                 &spec.op,
@@ -588,12 +603,13 @@ fn index_remap_layout_plan_selection() {
         );
 
         // BROADCAST [3,1] -> [3,4].
-        let (plan_, choice_) = plan_op(
+        let compiled = plan_op(
             &|b| b.broadcast(f32t(b, vec![3, 1]), vec![3, 4]).unwrap(),
             is_b,
             backend,
         );
-        let spec = movement_of(&plan_, &choice_);
+        let (plan_, choice_) = compiled.plan_and_choice();
+        let spec = movement_of(plan_, choice_);
         assert!(
             matches!(
                 &spec.op,
@@ -606,13 +622,14 @@ fn index_remap_layout_plan_selection() {
     }
     // An I32 value moves as I32 words: a transpose of a constant I32 value is an I32 carrier whatever
     // reads it (there is no f32 lane for an I32 value).
-    let (plan_, choice_) = plan_op(
+    let compiled = plan_op(
         &|b| b.transpose(i32t(b, vec![2, 3, 4]), vec![2, 0, 1]).unwrap(),
         is_t,
         Backend::SpirvVulkan,
     );
+    let (plan_, choice_) = compiled.plan_and_choice();
     assert_eq!(
-        movement_of(&plan_, &choice_).storage,
+        movement_of(plan_, choice_).storage,
         poot_kernelgen::LaneStorage::Elements {
             carrier: poot_kernel_ir::Ty::I32
         }
@@ -627,7 +644,7 @@ fn gather_composition_gpu_matches_cpu_over_random_graphs() {
     // a fused result). `acc` stays rank-2 `[rows, D]` (D fixed, only the row count changes via gather) so every step stays
     // shape-valid.
     use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
-    use poot_graph_plan::{cse, fuse};
+    use poot_graph_plan::{CompileLimits, CompileOptions, compile};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -741,8 +758,14 @@ fn gather_composition_gpu_matches_cpu_over_random_graphs() {
             chained_gathers += 1;
         }
         let g = b.finish(acc).unwrap();
-        let fg = fuse(&cse(&g).unwrap(), poot_graph_plan::RowOutputs::Multiple).unwrap();
-        if fg.eqns().len() < g.eqns().len() {
+        let fg = compile(
+            &g,
+            &target,
+            &CompileOptions::new(CompileLimits::STANDARD)
+                .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
+        )
+        .unwrap();
+        if fg.graph().eqns().len() < g.eqns().len() {
             fused_total += 1;
         }
         let eval_inputs: HashMap<_, Value> = inputs
@@ -754,7 +777,7 @@ fn gather_composition_gpu_matches_cpu_over_random_graphs() {
             .output
             .into_host()
             .unwrap();
-        let got = run_via_contract(&mut gpu, target, &fg, &inputs);
+        let got = run_via_contract(&mut gpu, target, &g, &inputs);
         assert_eq!(got.shape(), cpu.shape(), "seed {seed}: shape");
         for (i, (a, c)) in got
             .as_f32()
@@ -768,7 +791,7 @@ fn gather_composition_gpu_matches_cpu_over_random_graphs() {
                 (a - c).abs() <= tol,
                 "seed {seed} elem {i}: fused-gpu {a} vs cpu {c} ({} -> {} eqns)",
                 g.eqns().len(),
-                fg.eqns().len()
+                fg.graph().eqns().len()
             );
         }
     }
@@ -786,7 +809,7 @@ fn gather_composition_gpu_matches_cpu_over_random_graphs() {
 }
 
 /// Spike 562 F-9 (card 643): an I32 `Slot::Pos` that is a Gather index and also a Cast source, a
-/// DynamicUpdateSlice start, or both ([`poot_eval::test_support::i32_slot_gather`]), driven through `compile` (the
+/// DynamicUpdateSlice start, or both ([`poot_executor_parity::i32_slot_gather`]), driven through `compile` (the
 /// production graph-to-program entry) and the resident executor, bit for bit against the CPU oracle.
 ///
 /// POOT-725: no I32 value has a second lane, so the Gather index, the Cast source and the DUS start read the
@@ -798,8 +821,8 @@ fn gather_composition_gpu_matches_cpu_over_random_graphs() {
 /// (the write misses its offset).
 #[test]
 fn i32_slot_gather_variants_compiled_match_cpu_bit_exact() {
-    use poot_eval::test_support::i32_slot_gather::run_all;
     use poot_executor::StepInputs;
+    use poot_executor_parity::i32_slot_gather::run_all;
     use poot_graph_ir::StateRole;
     use poot_graph_ir::test_support::const_weights::ConstWeights;
     use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};

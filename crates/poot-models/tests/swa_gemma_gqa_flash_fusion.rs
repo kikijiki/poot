@@ -8,7 +8,6 @@
 //! poot-eval API at all).
 
 use poot_graph_ir::OpKind;
-use poot_graph_plan::{cse, dce, flash_attention};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
 
@@ -31,7 +30,13 @@ fn swa_gqa_prefill_reaches_the_grouped_flash_path() {
             poot_graph_ir::TraceLimits::for_tests(),
         )
         .unwrap();
-    let fused = dce(&flash_attention(&cse(&g).unwrap()).unwrap().0).unwrap();
+    let fused = poot_graph_plan::test_support::compiled_graph(
+        &g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+    .unwrap();
     let reps: Vec<usize> = fused
         .eqns()
         .iter()

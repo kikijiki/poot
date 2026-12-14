@@ -69,9 +69,8 @@ use crate::data_movement::Cfg;
 use crate::emit::{Emit, bin, cu};
 use crate::helpers::{elem, ld, slice_dtype, slice_f32};
 use crate::microtile::{
-    Acc, Coord, Elements, Geometry, HeldA, MicroTile, RowValues, Staged, StagedMajor,
+    Acc, Coord, Elements, Geometry, HeldA, MicroTile, RowValues, ScratchLds, Staged, StagedMajor,
 };
-use crate::precision::narrowed;
 use poot_target::RoundingConversions;
 
 /// Depth steps one trip of a scalar product's run-time loop unrolls.
@@ -354,7 +353,7 @@ pub(super) fn tiled_body(
     } = *spec;
     // One staged tile per operand: a narrowed operand is rounded as it is staged (Q, K, V and P).
     let tiles = layout.tiles(dk, dv);
-    let scratch = layout.scratch_array();
+    let scratch = layout.scratch_array().map(ScratchLds::f32);
     let hkv = hq / n_rep;
     let blocks_per_head = lq.div_ceil(br);
     let shared_dim = match key {
@@ -449,15 +448,14 @@ pub(super) fn tiled_body(
             (tile, kv_head)
         });
 
-        // Channel `d` of tile row `r`'s query, rounded to the operand precision.
+        // Channel `d` of tile row `r`'s query.
         let load_q = |e: &mut Emit, r: Local, d: Local| {
             let h = tile.head(e, r);
             let i = tile.clamped_query(e, r);
             let row = tile.flat(e, h, i);
             let base = un(e, BinOp::Mul, row, dk);
             let at = uu(e, BinOp::Add, base, d);
-            let raw = e.let_(Ty::F32, Rvalue::Use(crate::helpers::copy(elem(q, at))));
-            narrowed(e, precision, None, conversions, raw)
+            e.let_(Ty::F32, Rvalue::Use(crate::helpers::copy(elem(q, at))))
         };
         // Stage Q once, adjacent lanes on adjacent channels of a query row, into its own array for the whole loop. A
         // held Q is staged after the geometry below.
@@ -471,7 +469,10 @@ pub(super) fn tiled_body(
                 load_q,
                 |e, r, d, value| {
                     let slot = staged_word(e, staged, d, r);
-                    let value = score_grid.micro.stage_value(e, value);
+                    let value =
+                        score_grid
+                            .micro
+                            .stage_operand(e, precision, None, conversions, value);
                     e.write_lds(staged.array, op(slot), op(value));
                 },
             );
@@ -521,7 +522,13 @@ pub(super) fn tiled_body(
                         },
                         |e, r, d, value| {
                             let slot = staged_word(e, through, d, r);
-                            let value = score_grid.micro.stage_value(e, value);
+                            let value = score_grid.micro.stage_operand(
+                                e,
+                                precision,
+                                None,
+                                conversions,
+                                value,
+                            );
                             e.write_lds(through.array, op(slot), op(value));
                         },
                     );
@@ -874,7 +881,7 @@ struct BlockWalk<'a> {
     layout: TiledLayout,
     tiles: &'a StagedTiles,
     /// The array an opaque fragment spills to.
-    scratch: Option<u8>,
+    scratch: Option<ScratchLds>,
     conversions: RoundingConversions,
     tile: TileRows,
     lane: Local,
@@ -978,8 +985,13 @@ fn emit_stage_and_score_keys(
             |e, t| addresses.rows(e, t).0,
             |e, j, d, value| {
                 let slot = staged_word(e, tiles.k, d, j);
-                let value = narrowed(e, precision, kv.fragment(), *conversions, value);
-                let value = score_grid.micro.stage_value(e, value);
+                let value = score_grid.micro.stage_operand(
+                    e,
+                    precision,
+                    kv.fragment(),
+                    *conversions,
+                    value,
+                );
                 e.write_lds(KV_ARRAY, op(slot), op(value));
             },
         );
@@ -992,8 +1004,13 @@ fn emit_stage_and_score_keys(
                 |e, j, d, value| {
                     let channel = un(e, BinOp::Add, d, head_dim);
                     let slot = staged_word(e, tiles.k, channel, j);
-                    let value = narrowed(e, precision, kv.fragment(), *conversions, value);
-                    let value = score_grid.micro.stage_value(e, value);
+                    let value = score_grid.micro.stage_operand(
+                        e,
+                        precision,
+                        kv.fragment(),
+                        *conversions,
+                        value,
+                    );
                     e.write_lds(KV_ARRAY, op(slot), op(value));
                 },
             );
@@ -1036,8 +1053,13 @@ fn emit_stage_and_score_keys(
                     |e, t| addresses.rows(e, t).0,
                     |e, j, d, value| {
                         let slot = staged_word(e, tiles.k, d, j);
-                        let value = narrowed(e, precision, kv.fragment(), *conversions, value);
-                        let value = score_grid.micro.stage_value(e, value);
+                        let value = score_grid.micro.stage_operand(
+                            e,
+                            precision,
+                            kv.fragment(),
+                            *conversions,
+                            value,
+                        );
                         e.write_lds(KV_ARRAY, op(slot), op(value));
                     },
                 );
@@ -1050,8 +1072,13 @@ fn emit_stage_and_score_keys(
                     |e, t| addresses.rows(e, t).1,
                     |e, j, d, value| {
                         let slot = staged_word(e, tiles.k, d, j);
-                        let value = narrowed(e, precision, kv.fragment(), *conversions, value);
-                        let value = score_grid.micro.stage_value(e, value);
+                        let value = score_grid.micro.stage_operand(
+                            e,
+                            precision,
+                            kv.fragment(),
+                            *conversions,
+                            value,
+                        );
                         e.write_lds(KV_ARRAY, op(slot), op(value));
                     },
                 );
@@ -1190,8 +1217,10 @@ fn emit_stage_value_chunk(c: &mut Cfg, walk: &BlockWalk<'_>, stage: &StageKeys) 
         |e, t| addresses.rows(e, t).0,
         |e, j, d, value| {
             let slot = staged_word(e, tiles.v, j, d);
-            let value = narrowed(e, precision, kv.fragment(), conversions, value);
-            let value = out_grid.micro.stage_value(e, value);
+            let value =
+                out_grid
+                    .micro
+                    .stage_operand(e, precision, kv.fragment(), conversions, value);
             e.write_lds(KV_ARRAY, op(slot), op(value));
         },
     );
@@ -1234,8 +1263,9 @@ fn emit_weigh_and_stage_values(
         let maxima = gs.row_values(e, |e, row| e.read_lds(Ty::F32, NEW_M_ARRAY, op(row)));
         s.map_rows(e, &maxima, |e, _, m, value| weight(e, value, m));
         s.stage(e, tiles.p, |e, p| {
-            let rounded = narrowed(e, precision, None, conversions, p);
-            out_grid.micro.stage_value(e, rounded)
+            out_grid
+                .micro
+                .stage_operand(e, precision, None, conversions, p)
         });
         s.row_reduce(e, BinOp::Add).publish(e, gs, RED_ARRAY);
         go.row_values(e, |e, row| e.read_lds(Ty::F32, ALPHA_ARRAY, op(row)))

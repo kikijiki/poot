@@ -4,8 +4,10 @@
 //! `deliver_terminal` records no snapshot, and the reset before each case stops the previous case's
 //! snapshot from standing in.
 
+use std::cell::Cell;
+
 use super::*;
-use crate::types::deliver_terminal;
+use crate::types::{ReplySender, TerminalSink, deliver_terminal};
 
 /// Which terminal branch of the loop to drive: EOS ends generation before the token is pushed, `max_new`
 /// ends it after.
@@ -69,24 +71,47 @@ fn the_loops_terminal_done_publishes_its_count_before_the_event_is_delivered() {
     }
 }
 
+/// A recording `TerminalSink` that snapshots `/metrics` inside `deliver`, proving `deliver_terminal`
+/// publishes the outcome count before calling `deliver` without any global or thread-local hook.
+struct RecordingSink<'a, T> {
+    metrics: &'a Metrics,
+    inner: ReplySender<T>,
+    at_delivery: Cell<Option<terminal_delivery_probe::Snapshot>>,
+}
+
+impl<T> TerminalSink<T> for RecordingSink<'_, T> {
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    fn deliver(&self, event: T) -> bool {
+        self.at_delivery
+            .set(Some(terminal_delivery_probe::snapshot_of(self.metrics)));
+        self.inner.deliver(event)
+    }
+}
+
 /// Drive both outcomes of [`deliver_terminal`] - the one delivery every terminal `Done` in the server
-/// goes through - and require the delivery-time snapshot to show the count already published: a live
-/// receiver is a completion, a dropped one a cancellation.
+/// goes through - and require the recording [`TerminalSink`] to observe the count already published
+/// when `deliver` is called: a live receiver is a completion, a dropped one a cancellation.
 #[test]
 fn deliver_terminal_publishes_the_outcome_before_the_event_is_delivered() {
     for (label, receiver_alive, expected) in [
         ("Done delivered", true, (1u64, 0u64, 0u64)),
         ("Done undelivered", false, (0, 1, 0)),
     ] {
-        terminal_delivery_probe::reset();
         let metrics = test_metrics(label);
-        let (reply, rx) = mpsc::channel::<&'static str>();
+        let (reply, rx) = reply_channel::<&'static str>();
         let rx = receiver_alive.then_some(rx);
-        let delivered = deliver_terminal(&metrics, &reply, "terminal");
-        let at_delivery = terminal_delivery_probe::at_delivery().unwrap_or_else(|| {
+        let sink = RecordingSink {
+            metrics: &metrics,
+            inner: reply,
+            at_delivery: Cell::new(None),
+        };
+        let delivered = deliver_terminal(&metrics, &sink, "terminal");
+        let at_delivery = sink.at_delivery.get().unwrap_or_else(|| {
             panic!(
-                "{label}: the terminal must go through deliver_terminal, which publishes the count \
-                 before the event exists"
+                "{label}: deliver_terminal must call TerminalSink::deliver after publishing the count"
             )
         });
         assert_eq!(

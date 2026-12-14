@@ -176,11 +176,20 @@ impl ContractionCost {
                 )
             }
         };
-        // A staged value of a narrowed operand also takes its rounding (and, into a fragment tile, the narrowing cast).
-        let rounding = rounding_ops(shape.narrowed, caps.rounding_conversions) as f64
-            + f64::from(u8::from(
-                matches!(tiling.micro, MicroTile::Fragment(_)) && shape.narrowed.is_some(),
-            ));
+        // Direct hardware `Cast { to: Ty::F16 }` staging into physical 16-bit LDS avoids the 47-statement
+        // software rounding loop when `conversions` does not keep F16 (Vulkan); all other cases charge their
+        // `rounding_ops`.
+        let rounding = match (tiling.micro, shape.narrowed) {
+            (MicroTile::Fragment(tile), Some(poot_graph_ir::FragmentDtype::F16))
+                if !caps
+                    .rounding_conversions
+                    .keeps(poot_graph_ir::FragmentDtype::F16)
+                    && tile.dtype == poot_graph_ir::FragmentDtype::F16 =>
+            {
+                1.0
+            }
+            _ => rounding_ops(shape.narrowed, caps.rounding_conversions) as f64,
+        };
         let tiles = shape.blocks
             * shape.working_row_tiles(tile_rows)
             * shape.out_per_block.div_ceil(tile_cols);

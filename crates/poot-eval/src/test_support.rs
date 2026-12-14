@@ -1,11 +1,10 @@
 //! CPU-oracle fixtures with no production caller, for the executor, planner and device tests above this crate
-//! (card 643, card 671: dead under the strict dead-pub rule, a test reference is never a use): the I32 gather
-//! graphs and their oracle, the live-attention graph, and the oracle for a graph whose weights bind through a
-//! `WeightMap`.
+//! (card 643, card 671: dead under the strict dead-pub rule, a test reference is never a use): the live-attention
+//! graph, staged-chain evaluator, and the oracle for a graph whose weights bind through a `WeightMap`.
+//!
+//! Pure-public I32 gather fixtures moved to dev-only `poot-executor-parity`. The modules kept here are shared by
+//! lower-rank crates (`poot-graph-plan`, `poot-models`) that cannot depend on `poot-executor-parity`.
 
-pub mod i32_gather;
-pub mod i32_slot_gather;
-pub mod i32_table_gather;
 pub mod live_attention;
 pub mod stage_chain;
 pub mod weight_map_oracle;

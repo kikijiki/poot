@@ -7,6 +7,8 @@ use super::{
     copy, elem, emit_scalar_op, emit_scalar_op_i32, emit_view_offset, fragment_ty, guard, ld,
     local, row_major_strides, slice_dtype, view_eff_strides,
 };
+use crate::data_movement::{Vec4ReadMode, layout_vec4_mode};
+use crate::request::ViewOperand;
 
 /// The element types of a float region: each step's result type and the output's.
 pub(super) struct FloatRegionTys {
@@ -325,6 +327,278 @@ pub(crate) fn fused_views(
         (n + 1) as u32,
         al,
         i,
+        PointwiseBlocks {
+            check: bb1,
+            work: bb2,
+            exit: bb3,
+        },
+        x_groups,
+    ))
+}
+
+/// Whether `op` lowers cleanly lanewise on `Ty::Vec { elem: Ty::F32, lanes: 4 }` across every GPU
+/// backend (SPIR-V, NVPTX, AMDGCN) and the kernel-IR interpreter.
+fn is_vec4_f32_op(op: FusedScalarOp) -> bool {
+    matches!(
+        op,
+        FusedScalarOp::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+            | FusedScalarOp::Unary(UnOp::Neg)
+            | FusedScalarOp::Recip
+    )
+}
+
+/// Whether a float pointwise kernel over `out_shape` and `leaves` has a proven-aligned 4-lane vector
+/// lowering (`fused_views_vec4`).
+pub(crate) fn pointwise_supports_vec4(
+    out_shape: &[usize],
+    leaves: &[ViewOperand],
+    k: &FusedKernel,
+) -> bool {
+    if leaves.len() != k.n_leaves() {
+        return false;
+    }
+    let out_numel: usize = out_shape.iter().product();
+    if out_numel < 4 || !out_numel.is_multiple_of(4) {
+        return false;
+    }
+    if !k.leaf_tys.iter().all(|&ty| ty == LeafTy::F32) {
+        return false;
+    }
+    let is_f32_input = |inp: &FusedInput| {
+        matches!(
+            inp,
+            FusedInput::Leaf(_) | FusedInput::Step(_) | FusedInput::Lit(_)
+        )
+    };
+    if !is_f32_input(&k.output) {
+        return false;
+    }
+    if !k
+        .steps
+        .iter()
+        .all(|step| is_vec4_f32_op(step.op) && step.inputs.iter().all(is_f32_input))
+    {
+        return false;
+    }
+    leaves.iter().all(|leaf| {
+        let (eff, base) = view_eff_strides(out_shape, &leaf.shape, &leaf.layout);
+        layout_vec4_mode(
+            out_shape,
+            &Layout {
+                strides: eff,
+                offset: base,
+            },
+        )
+        .is_some()
+    })
+}
+
+/// 4-element vectorized float pointwise synthesizer (`PointwiseForm::FloatVec4`): each thread computes
+/// 4 contiguous aligned `f32` output elements via 128-bit `VectorLoad`/`VectorStore` (and scalar load +
+/// `VectorSplat` for inner-axis broadcast leaves or inline float literals).
+pub(crate) fn fused_views_vec4(
+    name: &str,
+    out_shape: &[usize],
+    leaf_shapes: &[&[usize]],
+    leaf_layouts: &[Layout],
+    k: &FusedKernel,
+    x_groups: Option<usize>,
+) -> Result<Body, KernelGenError> {
+    if leaf_shapes.len() != k.n_leaves() {
+        return Err(KernelGenError::CountMismatch {
+            generator: "fused_views_vec4",
+            what: "leaf shape count".to_string(),
+            expected: k.n_leaves(),
+            actual: leaf_shapes.len(),
+        });
+    }
+    if leaf_layouts.len() != k.n_leaves() {
+        return Err(KernelGenError::CountMismatch {
+            generator: "fused_views_vec4",
+            what: "leaf layout count".to_string(),
+            expected: k.n_leaves(),
+            actual: leaf_layouts.len(),
+        });
+    }
+    let out_numel: usize = out_shape.iter().product();
+    if out_numel < 4 || !out_numel.is_multiple_of(4) {
+        return Err(KernelGenError::Unsupported {
+            request: "fused_views_vec4",
+            reason: "output element count must be a non-zero multiple of 4",
+        });
+    }
+    if !k.leaf_tys.iter().all(|&ty| ty == LeafTy::F32) {
+        return Err(KernelGenError::Unsupported {
+            request: "fused_views_vec4",
+            reason: "vec4 pointwise requires F32 leaves",
+        });
+    }
+    let mut leaf_modes = Vec::with_capacity(k.n_leaves());
+    for (li, lshape) in leaf_shapes.iter().enumerate() {
+        let (eff, base) = view_eff_strides(out_shape, lshape, &leaf_layouts[li]);
+        let mode = layout_vec4_mode(
+            out_shape,
+            &Layout {
+                strides: eff.clone(),
+                offset: base,
+            },
+        )
+        .ok_or(KernelGenError::Unsupported {
+            request: "fused_views_vec4",
+            reason: "leaf layout is not 4-element vector-aligned or inner-broadcast",
+        })?;
+        leaf_modes.push((eff, base, mode));
+    }
+    for step in &k.steps {
+        if !is_vec4_f32_op(step.op) {
+            return Err(KernelGenError::Unsupported {
+                request: "fused_views_vec4",
+                reason: "step op has no lanewise vec4 f32 lowering",
+            });
+        }
+    }
+
+    let out_strides = row_major_strides(out_shape);
+    let n = k.n_leaves();
+    let vec4_ty = Ty::Vec {
+        elem: Box::new(Ty::F32),
+        lanes: 4,
+    };
+
+    let mut locals = vec![ld(Ty::Unit, false)];
+    for _ in 0..n {
+        locals.push(ld(slice_dtype(Ty::F32, false), false));
+    }
+    locals.push(ld(slice_dtype(Ty::F32, true), true));
+    let mut al = Alloc::new(locals);
+    let out_local = local((n + 1) as u32);
+
+    let g = al.add(Ty::Usize, false);
+    let cmp = al.add(Ty::Bool, false);
+    let flat = al.add(Ty::Usize, false);
+    let scratch = OffsetScratch::new(&mut al);
+    let leaf_off: Vec<Local> = (0..n).map(|_| al.add(Ty::Usize, true)).collect();
+    let leaf_val: Vec<Local> = (0..n).map(|_| al.add(vec4_ty.clone(), false)).collect();
+    let step_reg: Vec<Local> = (0..k.steps.len())
+        .map(|_| al.add(vec4_ty.clone(), false))
+        .collect();
+
+    let mut body: Vec<Statement> = Vec::new();
+    body.push(Statement::Assign(
+        Place::local(flat),
+        Rvalue::BinaryOp(
+            BinOp::Mul,
+            copy(Place::local(g)),
+            Operand::Const(Constant::Usize(4)),
+        ),
+    ));
+
+    for (li, (eff, base, mode)) in leaf_modes.iter().enumerate() {
+        let off = leaf_off[li];
+        emit_view_offset(&scratch, &out_strides, eff, *base, flat, off, &mut body);
+        let param = local((li + 1) as u32);
+        match mode {
+            Vec4ReadMode::VectorLoad => {
+                body.push(Statement::Assign(
+                    Place::local(leaf_val[li]),
+                    Rvalue::VectorLoad {
+                        place: elem(param, off),
+                        align_bytes: 16,
+                    },
+                ));
+            }
+            Vec4ReadMode::Splat => {
+                let scalar = al.add(Ty::F32, false);
+                body.push(Statement::Assign(
+                    Place::local(scalar),
+                    Rvalue::Use(copy(elem(param, off))),
+                ));
+                body.push(Statement::Assign(
+                    Place::local(leaf_val[li]),
+                    Rvalue::VectorSplat(copy(Place::local(scalar))),
+                ));
+            }
+        }
+    }
+
+    let resolve = |inp: &FusedInput,
+                   al: &mut Alloc,
+                   body: &mut Vec<Statement>|
+     -> Result<Operand, KernelGenError> {
+        Ok(match inp {
+            FusedInput::Leaf(j) => copy(Place::local(leaf_val[j.index()])),
+            FusedInput::Step(s) => copy(Place::local(step_reg[s.index()])),
+            FusedInput::Lit(c) => {
+                let splat = al.add(vec4_ty.clone(), false);
+                body.push(Statement::Assign(
+                    Place::local(splat),
+                    Rvalue::VectorSplat(Operand::Const(Constant::F32(*c))),
+                ));
+                copy(Place::local(splat))
+            }
+            FusedInput::LitI32(_) | FusedInput::LeafLane { .. } => {
+                return Err(KernelGenError::ForeignToRegion {
+                    generator: "fused_views_vec4",
+                    what: format!("non-f32 input {inp:?} in vec4 float region"),
+                });
+            }
+        })
+    };
+
+    for (s, step) in k.steps.iter().enumerate() {
+        let mut operands = Vec::with_capacity(step.inputs.len());
+        for inp in &step.inputs {
+            operands.push(resolve(inp, &mut al, &mut body)?);
+        }
+        let rv = match step.op {
+            FusedScalarOp::Binary(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)) => {
+                Rvalue::BinaryOp(op, operands[0].clone(), operands[1].clone())
+            }
+            FusedScalarOp::Unary(UnOp::Neg) => Rvalue::UnaryOp(UnOp::Neg, operands[0].clone()),
+            FusedScalarOp::Recip => {
+                let one = al.add(vec4_ty.clone(), false);
+                body.push(Statement::Assign(
+                    Place::local(one),
+                    Rvalue::VectorSplat(Operand::Const(Constant::F32(1.0))),
+                ));
+                Rvalue::BinaryOp(BinOp::Div, copy(Place::local(one)), operands[0].clone())
+            }
+            _ => unreachable!("checked by is_vec4_f32_op"),
+        };
+        body.push(Statement::Assign(Place::local(step_reg[s]), rv));
+    }
+
+    let out_val = resolve(&k.output, &mut al, &mut body)?;
+    body.push(Statement::VectorStore {
+        place: elem(out_local, g),
+        value: out_val,
+    });
+
+    let groups = out_numel / 4;
+    let bb1 = BasicBlock {
+        statements: vec![Statement::Assign(
+            Place::local(cmp),
+            Rvalue::BinaryOp(
+                BinOp::Lt,
+                copy(Place::local(g)),
+                Operand::Const(Constant::Usize(groups as u64)),
+            ),
+        )],
+        terminator: guard(cmp, 3, 2),
+    };
+    let bb2 = BasicBlock {
+        statements: body,
+        terminator: Terminator::Return,
+    };
+    let bb3 = BasicBlock {
+        statements: vec![],
+        terminator: Terminator::Return,
+    };
+    Ok(pointwise_body(
+        name,
+        (n + 1) as u32,
+        al,
+        g,
         PointwiseBlocks {
             check: bb1,
             work: bb2,

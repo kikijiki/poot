@@ -4,7 +4,7 @@
 //! the dense parity checkpoints). A root is a softmax-weighted matmul: a contraction whose left operand is a
 //! `Div` of an `Exp`, however the family spelled the rest of the chain. After `compile`, each root is either
 //! an [`OpKind::Attention`] (or the block-selected composite a pass forms from one) or a recorded attention
-//! [`FusionDecline`](poot_graph_plan::FusionDecline), so a family whose attention stops fusing is a failing
+//! [`AttentionDecline`] (via [`FusionDeclineReason::Attention`]), so a family whose attention stops fusing is a failing
 //! row naming the check that failed, not a silent cliff of one dispatch chain per layer.
 //!
 //! The families that decline today are listed with the reason; every other family fuses all its roots on

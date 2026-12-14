@@ -397,24 +397,6 @@ fn observe_plan(compiled: bool) {
     }
 }
 
-/// Plan one equation. `caps` is the device's measured [`DeviceCaps`] (a runtime's `device_caps()`,
-/// card 522): every device rule (display-watchdog chunk budgets, the RADV tiled-GEMM ceiling, tensor-core
-/// support) reads it, never a `Backend`-keyed default. A caller with no measured device yet (a test, the
-/// plan-summary corpus) passes a documented fixture.
-///
-/// A collective (`AllReduce`/`AllGather`) is refused with [`Capability::CollectiveInStage`]: it is a cut
-/// between stage programs, never an equation one plans.
-#[cfg(any(test, feature = "test-support"))]
-pub fn plan_eqn(
-    g: &Graph,
-    eqn: &Eqn,
-    backend: Backend,
-    caps: &DeviceCaps,
-    limits: &BodyLimits,
-) -> Result<Plan, PlanError> {
-    plan_eqn_views(g, eqn, backend, &Views::new(), caps, limits)
-}
-
 /// spec 024: map an output storage dtype to the kernel element `Ty`. bf16/f16 bridge to their own
 /// 2-byte kernel type (arithmetic still accumulates in f32); I32 is its own element type (POOT-725: no
 /// I32 value is computed or stored through f32); everything else runs the plain f32 kernel body. A free
@@ -445,54 +427,6 @@ pub(crate) fn fty_ty(d: DType) -> Option<Ty> {
 /// cost ([`crate::Dispatch::work`], [`crate::DispatchPlan::apportion_work`]).
 pub fn region_member_work(g: &Graph, eqn: &Eqn) -> u64 {
     numel(&g.aval(eqn.out).shape) as u64
-}
-
-/// [`plan_eqn`] generalized to a strided-views map (spec 132 phase 1, `compute_views`). A `views`
-/// entry for a Transpose/Slice/Broadcast output routes that eqn to [`Plan::View`] (no dispatch) instead
-/// of a materialize copy; a `views` entry for a Binary/Fused/FusedRow operand routes that leaf's
-/// kernelgen read through the operand's [`Layout`] instead of assuming a plain row-major buffer. An
-/// empty map is a no-op: every arm falls through to the all-copy lowering, byte-identical to
-/// [`plan_eqn`]. Reads every device rule
-/// (display-watchdog chunk budgets, the RADV tiled-GEMM ceiling) from the caller's `caps`, never a
-/// `Backend`-keyed default (card 522: Card 532's `compile` entry point threads a real
-/// per-device `DeviceCaps` to every call site; until a caller has one, it passes a documented fixture,
-/// e.g. `poot_test_util::device_caps::default_caps_for`). `out_shape`/`out_numel` are graph-derived, not
-/// caller-supplied (card 525 R469-019).
-#[cfg(any(test, feature = "test-support"))]
-pub fn plan_eqn_views(
-    g: &Graph,
-    eqn: &Eqn,
-    backend: Backend,
-    views: &Views,
-    caps: &DeviceCaps,
-    limits: &BodyLimits,
-) -> Result<Plan, PlanError> {
-    let target = Target::Gpu {
-        backend,
-        caps: *caps,
-    };
-    plan_eqn_choice(g, eqn, &target, views, limits, None).map(|planned| planned.plan)
-}
-
-/// [`plan_eqn_views`] for any [`Target`], keeping the [`KernelChoice`] the plan was built from: the one
-/// per-equation planner entry. A GPU target plans a thread grid, an AIE target the same requests under its
-/// sequential one-core schedule; an equation whose lowering reads GPU capabilities is refused for an AIE
-/// target with [`Capability::GpuOnly`]. A planner test that asserts on the choice calls it directly.
-#[cfg(any(test, feature = "test-support"))]
-pub fn plan_eqn_choice(
-    g: &Graph,
-    eqn: &Eqn,
-    target: &Target,
-    views: &Views,
-    limits: &BodyLimits,
-    npu: Option<&dyn NpuLowering>,
-) -> Result<Planned, PlanError> {
-    let policy = PlanPolicy {
-        limits: *limits,
-        pins: Pins::default(),
-        output: OutputBuffer::Fresh,
-    };
-    plan_eqn_policy(g, eqn, target, views, policy, npu, false)
 }
 
 /// The single-device per-equation plan [`crate::compile`] makes, in [`plan_graph`] and in its rewrite
@@ -1010,7 +944,7 @@ pub(crate) mod test_only {
     /// equation again (`storage_analysis`'s test-only `fixture_value_storage`, `state_commit`'s test-only
     /// `commit_for_test`), raises it.
     ///
-    /// Card 546b: narrowed from `pub` (gated `any(test, feature = "test-support")`) to `pub(crate)` -
+    /// Card 546b: narrowed from pub to `pub(crate)` -
     /// its one cross-crate reader, `poot-wgpu-device`'s own `src/tests/decode_cache_warmth.rs`, moved off
     /// `GpuExecutor::run_resident_kv_cached` and was deleted with it, leaving the `pub` accessor with no
     /// caller outside this crate's own tests (dead-pub has no exemption for an `any(test, ...)` gate); the
@@ -1025,5 +959,49 @@ pub(crate) mod test_only {
     pub(crate) fn per_eqn_plans_inside_compile() -> u64 {
         observing();
         PLANS_INSIDE_COMPILE.with(Cell::get)
+    }
+
+    /// Plan one equation on a GPU target without strided views.
+    pub(crate) fn plan_eqn(
+        g: &Graph,
+        eqn: &Eqn,
+        backend: Backend,
+        caps: &DeviceCaps,
+        limits: &BodyLimits,
+    ) -> Result<Plan, PlanError> {
+        plan_eqn_views(g, eqn, backend, &Views::new(), caps, limits)
+    }
+
+    /// [`plan_eqn`] generalized to a strided-views map (`compute_views`).
+    pub(crate) fn plan_eqn_views(
+        g: &Graph,
+        eqn: &Eqn,
+        backend: Backend,
+        views: &Views,
+        caps: &DeviceCaps,
+        limits: &BodyLimits,
+    ) -> Result<Plan, PlanError> {
+        let target = Target::Gpu {
+            backend,
+            caps: *caps,
+        };
+        plan_eqn_choice(g, eqn, &target, views, limits, None).map(|planned| planned.plan)
+    }
+
+    /// [`plan_eqn_views`] for any [`Target`], keeping the [`KernelChoice`] the plan was built from.
+    pub(crate) fn plan_eqn_choice(
+        g: &Graph,
+        eqn: &Eqn,
+        target: &Target,
+        views: &Views,
+        limits: &BodyLimits,
+        npu: Option<&dyn NpuLowering>,
+    ) -> Result<Planned, PlanError> {
+        let policy = PlanPolicy {
+            limits: *limits,
+            pins: Pins::default(),
+            output: OutputBuffer::Fresh,
+        };
+        plan_eqn_policy(g, eqn, target, views, policy, npu, false)
     }
 }

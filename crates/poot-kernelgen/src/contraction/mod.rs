@@ -718,8 +718,7 @@ impl RegisterTiling {
         match feasibility {
             Feasibility::Model => ranked.into_iter().next(),
             Feasibility::Compiled(check) => ranked.into_iter().find(|&(_, tiling)| {
-                probe::probe_body(shape, tiling, caps.rounding_conversions)
-                    .is_ok_and(|body| check.holds(&body))
+                probe::probe_body(shape, tiling, caps).is_ok_and(|body| check.holds(&body))
             }),
         }
     }
@@ -954,7 +953,13 @@ impl RegisterTiling {
         let tiled = Self::cheapest_grouping(exact, caps, feasibility)
             .map(|(cost, tiling)| (cost, Selection::Exact(tiling)));
         let gemv = gemv.map(|gemv| (ContractionCost::gemv(gemv, caps), Selection::Gemv));
-        let narrowed = shape.narrowed.and_then(|_| {
+        let narrowed = shape.narrowed.and_then(|dtype| {
+            // Auto-narrowing requires multi-wave fragment support: a 1-wave cooperative-matrix
+            // workgroup (wgpu's COOPMAT_WORKGROUP_SUBGROUPS == 1) loses to multi-wave scalar
+            // register tiles on device clock (receipts/1436, 1439: 0.22x-0.61x of exact). A
+            // declared narrowing on such a device still runs via `tiling_of`.
+            let (_, max_waves) = Self::fragment_config(dtype, caps)?;
+            (max_waves > 1).then_some(())?;
             Self::cheapest_grouping(shape, caps, feasibility)
                 .map(|(cost, tiling)| (cost, Selection::Narrowed(tiling)))
         });
@@ -1110,6 +1115,7 @@ impl RegisterTiling {
     ) -> bool {
         let lane_count = self.workgroup_lanes();
         let budget = caps.gemm_launch().register_budget;
+        let launch = self.launch_shape(caps.lds_bytes as usize);
         u32::try_from(lane_count).is_ok_and(|lanes| match bound {
             Bound::HeldShare => {
                 self.accumulator_registers() <= budget.accumulators(lanes)
@@ -1118,9 +1124,9 @@ impl RegisterTiling {
             Bound::Lane => self.loop_registers(runs) <= budget.lane_registers(lanes),
         }) && lane_count <= caps.max_workgroup_invocations as usize
             && lane_count <= caps.max_workgroup_size[0] as usize
-            && tiled::lds_bytes(self.launch_shape()) <= caps.lds_bytes as usize
+            && tiled::lds_bytes(launch) <= caps.lds_bytes as usize
             && tiled::stages_evenly(
-                self.launch_shape(),
+                launch,
                 self.run.get() as usize,
                 shape.layout,
                 shape.out_per_block,
@@ -1131,11 +1137,13 @@ impl RegisterTiling {
         self.run
     }
 
-    fn launch_shape(self) -> tiled::LaunchShape {
+    fn launch_shape(self, lds_bytes: usize) -> tiled::LaunchShape {
+        let owners = (self.owners_m.get() as usize, self.owners_n.get() as usize);
         tiled::LaunchShape {
-            owners: (self.owners_m.get() as usize, self.owners_n.get() as usize),
+            owners,
             micro: self.micro,
             depth: self.depth,
+            alias_scratch: tiled::aliases_scratch(owners, self.micro, lds_bytes),
         }
     }
 
@@ -1448,12 +1456,11 @@ mod tests {
         );
     }
 
-    /// A narrowed contraction on a device whose fragment workgroup is one wave (wgpu: the runtime cannot make the
-    /// pipeline's subgroups 32 lanes wide) does not win on a matrix unit, and the same device with several waves per
-    /// workgroup does: a one-wave tile is small, so it stages many values per multiply, and each is rounded to the
-    /// narrow dtype. The planner's hold still has a fragment tiling for the one-wave device (a declared narrowing runs
-    /// there), and it is not a scalar one. Mutation: drop the `narrowing` term from `ContractionCost::tiled`; the
-    /// one-wave device wins on a matrix unit and this row goes red.
+    /// A narrowed contraction on a device whose fragment workgroup is one wave (`wgpu`:
+    /// `COOPMAT_WORKGROUP_SUBGROUPS == 1`) stays on the exact scalar tiling, while raw Vulkan (`ANY_WAVES`,
+    /// multi-wave) narrows onto `128 x 128` `FragmentTiled` within `65,536` B LDS (`rounding = 1.0`).
+    /// Mutation: disable scratch LDS aliasing (`staged + scratch` in `tiled::lds_bytes`); the `128 x 128` tile
+    /// exceeds `65,536` B and this row goes red.
     #[test]
     fn a_fragment_tile_of_one_wave_loses_to_the_exact_tiling() {
         use poot_target::{CooperativeMatrixConfig, FragmentShape, MatrixUnits, Queried};
@@ -1474,18 +1481,29 @@ mod tests {
             narrowed: Some(FragmentDtype::F16),
             ..shape(2048, 1024, 3072)
         };
-        assert!(!narrows(narrow, None, &device(1)));
-        let held = RegisterTiling::tiling_of(narrow, &device(1), Feasibility::Model)
+        let wgpu_caps = device(1);
+        assert!(!narrows(narrow, None, &wgpu_caps));
+        let held = RegisterTiling::tiling_of(narrow, &wgpu_caps, Feasibility::Model)
             .expect("a declared narrowing runs");
         assert!(matches!(held.micro, MicroTile::Fragment(_)), "{held:?}");
+
         let many_waves = FragmentConfig::ANY_WAVES;
-        let tiling = RegisterTiling::tiling_of(narrow, &device(many_waves), Feasibility::Model)
-            .expect("fragments");
+        let vulkan_caps = device(many_waves);
+        assert!(narrows(narrow, None, &vulkan_caps));
+        let tiling =
+            RegisterTiling::tiling_of(narrow, &vulkan_caps, Feasibility::Model).expect("fragments");
         assert!(
             matches!(tiling.micro, MicroTile::Fragment(_))
                 && tiling.workgroup_lanes() > FRAGMENT_LANES,
             "{tiling:?}"
         );
+        assert_eq!(tiling.output_tile(), (128, 128), "{tiling:?}");
+        assert!(
+            tiled::lds_bytes(tiling.launch_shape(vulkan_caps.lds_bytes as usize)) <= 65_536,
+            "128x128 Opaque FragmentTiled must fit 64 KiB LDS, got {} B",
+            tiled::lds_bytes(tiling.launch_shape(vulkan_caps.lds_bytes as usize))
+        );
+        assert_eq!(tiling.cost_terms(narrow, &vulkan_caps).rounding, 1.0);
     }
 
     /// The matrix unit is the cheapest schedule of a prefill contraction on gfx1151, and the per-row Gemv is the
@@ -1655,7 +1673,7 @@ mod tests {
         assert!(!offered.is_empty());
         for tiling in offered {
             assert!(
-                tiled::lds_bytes(tiling.launch_shape()) <= 8 * 1024,
+                tiled::lds_bytes(tiling.launch_shape(small_lds.lds_bytes as usize)) <= 8 * 1024,
                 "{tiling:?}"
             );
         }
@@ -1859,9 +1877,7 @@ mod tests {
             first_cost, least,
             "the first compile is the cheapest candidate"
         );
-        let name = probe_body(shape, first, caps.rounding_conversions)
-            .unwrap()
-            .name;
+        let name = probe_body(shape, first, &caps).unwrap().name;
         let spills_first = Counted {
             refused: Some(name),
             asked: Default::default(),
@@ -1958,7 +1974,7 @@ mod tests {
             let tiling = RegisterTiling::tiling_of(shape, &caps, Feasibility::Model)
                 .expect("the model tiles it");
             assert!(
-                probe_body(shape, tiling, caps.rounding_conversions).is_ok(),
+                probe_body(shape, tiling, &caps).is_ok(),
                 "{shape:?} under {:?}",
                 tiling.schedule()
             );

@@ -387,7 +387,7 @@ fn encode_and_admin_jobs_alternate_when_both_wait() {
     // The guards cancel their jobs on drop: they live until the loop has run.
     let mut guards = Vec::new();
     for index in 0..3 {
-        let (reply, answer) = mpsc::channel();
+        let (reply, answer) = reply_channel();
         let (guard, cancel) = crate::lifecycle::JobGuard::new();
         tx.send(EngineMsg::Encode(crate::types::EncodeJob {
             rows: vec![crate::types::EncodeRow {

@@ -551,8 +551,8 @@ fn pointwise_size_bounds_every_ops_generated_body() {
             let (built, bound) = (
                 (build(&empty), build(&full)),
                 (
-                    pointwise_size(&empty, rank, 0),
-                    pointwise_size(&full, rank, 0),
+                    pointwise_size(&empty, rank, 0, false),
+                    pointwise_size(&full, rank, 0, false),
                 ),
             );
             assert!(
@@ -609,8 +609,8 @@ fn pointwise_size_bounds_every_ops_generated_body() {
                 let (built, bound) = (
                     (build(&empty), build(&full)),
                     (
-                        pointwise_size(&empty, rank, 0),
-                        pointwise_size(&full, rank, 0),
+                        pointwise_size(&empty, rank, 0, false),
+                        pointwise_size(&full, rank, 0, false),
                     ),
                 );
                 assert!(
@@ -634,8 +634,8 @@ fn pointwise_size_bounds_every_ops_generated_body() {
                 let (built, bound) = (
                     (build(&empty), build(&full)),
                     (
-                        pointwise_size(&empty, rank, 0),
-                        pointwise_size(&full, rank, 0),
+                        pointwise_size(&empty, rank, 0, false),
+                        pointwise_size(&full, rank, 0, false),
                     ),
                 );
                 assert!(
@@ -643,6 +643,87 @@ fn pointwise_size_bounds_every_ops_generated_body() {
                     "i32 {op:?} rank {rank} grid {x_groups:?}: bound grows {bound:?}, the built body {built:?}"
                 );
             }
+        }
+    }
+
+    // Also cover `fused_views_vec4` growth across every vec4 op, literal splats, and Splat broadcast reads.
+    let vec4_ops = [
+        (FusedScalarOp::Binary(BinOp::Add), 2),
+        (FusedScalarOp::Binary(BinOp::Sub), 2),
+        (FusedScalarOp::Binary(BinOp::Mul), 2),
+        (FusedScalarOp::Binary(BinOp::Div), 2),
+        (FusedScalarOp::Unary(UnOp::Neg), 1),
+        (FusedScalarOp::Recip, 1),
+    ];
+    for rank in [1usize, 2, 4] {
+        let out_shape = vec![4usize; rank];
+        let mut bcast_shape = out_shape.clone();
+        *bcast_shape.last_mut().unwrap() = 1;
+        let leaves: [&[usize]; 2] = [&out_shape, &bcast_shape];
+        let layouts = [
+            Layout::contiguous(&out_shape),
+            Layout::contiguous(&bcast_shape),
+        ];
+        for x_groups in [None, Some(4)] {
+            for (op, arity) in vec4_ops {
+                let (empty, full) = (
+                    chain(op, arity, 0, LeafTy::F32),
+                    chain(op, arity, 8, LeafTy::F32),
+                );
+                let build = |k: &FusedKernel| {
+                    BodySize::of(
+                        &fused_views_vec4("k", &out_shape, &leaves, &layouts, k, x_groups).unwrap(),
+                    )
+                };
+                let (built, bound) = (
+                    (build(&empty), build(&full)),
+                    (
+                        pointwise_size(&empty, rank, 0, true),
+                        pointwise_size(&full, rank, 0, true),
+                    ),
+                );
+                assert!(
+                    grew(built, bound),
+                    "vec4 {op:?} rank {rank} grid {x_groups:?}: bound grows {bound:?}, the built body {built:?}"
+                );
+                assert!(
+                    built.1.instructions <= bound.1.instructions
+                        && built.1.locals <= bound.1.locals,
+                    "vec4 {op:?} rank {rank} grid {x_groups:?}: bound {:?} is under built body {:?}",
+                    bound.1,
+                    built.1
+                );
+            }
+            // Worst-case `Lit` splat operands + `Recip` steps + `Vec4ReadMode::Splat` leaves.
+            let splat_k = FusedKernel {
+                leaf_tys: vec![LeafTy::F32; 2],
+                steps: vec![
+                    ScalarStep {
+                        op: FusedScalarOp::Binary(BinOp::Mul),
+                        inputs: vec![FusedInput::Leaf(LeafId::new(0)), FusedInput::Lit(2.5)],
+                    },
+                    ScalarStep {
+                        op: FusedScalarOp::Recip,
+                        inputs: vec![FusedInput::Step(StepId::new(0))],
+                    },
+                    ScalarStep {
+                        op: FusedScalarOp::Binary(BinOp::Add),
+                        inputs: vec![
+                            FusedInput::Step(StepId::new(1)),
+                            FusedInput::Leaf(LeafId::new(1)),
+                        ],
+                    },
+                ],
+                output: FusedInput::Step(StepId::new(2)),
+            };
+            let built = BodySize::of(
+                &fused_views_vec4("k", &out_shape, &leaves, &layouts, &splat_k, x_groups).unwrap(),
+            );
+            let bound = pointwise_size(&splat_k, rank, 0, true);
+            assert!(
+                built.instructions <= bound.instructions && built.locals <= bound.locals,
+                "vec4 lit+recip+splat rank {rank} grid {x_groups:?}: bound {bound:?} is under built {built:?}"
+            );
         }
     }
 }
@@ -686,7 +767,10 @@ fn pointwise_size_bounds_a_packed_lane_region() {
         &pack,
     )
     .unwrap();
-    let (built, bound) = (BodySize::of(&body), pointwise_size(&k, 2, pack.len()));
+    let (built, bound) = (
+        BodySize::of(&body),
+        pointwise_size(&k, 2, pack.len(), false),
+    );
     assert!(
         built.instructions <= bound.instructions && built.locals <= bound.locals,
         "packed bound {bound:?} is under the built body {built:?}"

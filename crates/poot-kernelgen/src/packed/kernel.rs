@@ -387,6 +387,10 @@ impl RunRead for PackedSiblingReader<'_> {
 /// [`PackedRows::Indexed`] table is a Gemv (decode, per-row ids) or the register-tiled schedule over the rows
 /// grouped by expert (prefill), both with an epilogue. `meta` is the request's metadata; a tiled body reads its
 /// extents from it ([`TiledExtents::of_meta`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "contraction recipe, schedule, epilogue, read contract, and hardware LDS cap"
+)]
 pub(crate) fn packed_contraction(
     name: &str,
     format: WeightFormat,
@@ -395,6 +399,7 @@ pub(crate) fn packed_contraction(
     epilogue: Option<&Epilogue>,
     rows: PackedRows,
     read: TiledRead,
+    lds_bytes: u32,
 ) -> Result<Body, KernelGenError> {
     let TiledRead {
         precision,
@@ -450,6 +455,7 @@ pub(crate) fn packed_contraction(
                     WeightLayout::Nk,
                     precision,
                     TiledExtents::of_meta(GENERATOR, meta)?,
+                    lds_bytes,
                 )?,
                 epilogue,
                 read,
@@ -465,6 +471,7 @@ pub(crate) fn packed_contraction(
                     WeightLayout::Nk,
                     precision,
                     TiledExtents::of_meta(GENERATOR, meta)?,
+                    lds_bytes,
                 )?,
                 epilogue,
                 read,
@@ -1024,6 +1031,7 @@ mod tile_size_tests {
                         activation_stored: None,
                         conversions: RoundingConversions::NONE,
                     },
+                    65_536,
                 )
                 .unwrap_or_else(|e| panic!("{format:?} gemv {index}: {e}"));
                 body.verify().expect("gemv blocks>1 silu body verifies");
@@ -1068,6 +1076,7 @@ mod tile_size_tests {
                     activation_stored: None,
                     conversions: RoundingConversions::NONE,
                 },
+                65_536,
             )
             .unwrap_or_else(|e| panic!("{format:?} tiled: {e}"));
             body.verify().expect("tiled blocks>1 silu body verifies");
@@ -1168,6 +1177,7 @@ mod tile_size_tests {
                     activation_stored: Some(dtype),
                     conversions: RoundingConversions::NONE,
                 },
+                caps.lds_bytes,
             )
             .unwrap_err();
             assert!(
@@ -1193,6 +1203,7 @@ mod tile_size_tests {
                     activation_stored: None,
                     conversions: RoundingConversions::NONE,
                 },
+                caps.lds_bytes,
             )
             .unwrap_err();
             assert!(
@@ -1224,6 +1235,7 @@ mod tile_size_tests {
                     activation_stored: None,
                     conversions: RoundingConversions::NONE,
                 },
+                caps.lds_bytes,
             )
             .unwrap();
             let mut buffers = [
@@ -1303,6 +1315,7 @@ mod tile_size_tests {
                             activation_stored: None,
                             conversions: caps.rounding_conversions,
                         },
+                        caps.lds_bytes,
                     )
                     .unwrap();
                     let narrow_frag = packed_contraction(
@@ -1317,6 +1330,7 @@ mod tile_size_tests {
                             activation_stored: Some(dtype),
                             conversions: caps.rounding_conversions,
                         },
+                        caps.lds_bytes,
                     )
                     .unwrap();
                     narrow_frag
@@ -1347,6 +1361,7 @@ mod tile_size_tests {
                             activation_stored: Some(dtype),
                             conversions: caps.rounding_conversions,
                         },
+                        caps.lds_bytes,
                     )
                     .unwrap();
                     narrow_frag_no_ep
@@ -1373,6 +1388,7 @@ mod tile_size_tests {
                             activation_stored: None,
                             conversions: caps.rounding_conversions,
                         },
+                        caps.lds_bytes,
                     )
                     .unwrap();
                     let narrow = packed_contraction(
@@ -1387,6 +1403,7 @@ mod tile_size_tests {
                             activation_stored: Some(dtype),
                             conversions: caps.rounding_conversions,
                         },
+                        caps.lds_bytes,
                     )
                     .unwrap();
                     narrow.verify().expect("narrow packed blocks body verifies");

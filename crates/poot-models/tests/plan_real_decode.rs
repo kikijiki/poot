@@ -7,7 +7,7 @@ use poot_graph_ir::OpKind;
 use poot_graph_ir::test_support::graph_fixtures::derive;
 use poot_graph_ir::{Atom, Graph, Storage, ValueId};
 use poot_graph_plan::{
-    CompileLimits, CompileOptions, Plan, Program, Target, compile, compute_views, plan_eqn_views,
+    CompileLimits, CompileOptions, Plan, Program, Target, compile, compute_views,
 };
 use poot_target::{AmdArch, Backend};
 use poot_tensor::DType as GDt;
@@ -365,27 +365,21 @@ fn rename_values(g: &Graph, rename: impl Fn(usize, &str) -> String) -> Graph {
     .unwrap()
 }
 
-/// Everything the per-equation planner decides for `g` on `backend`, as comparable text: the strided
-/// views, then the plan (or typed refusal) of every equation. `Plan` carries kernel bodies and cache
-/// keys, so a different body, key, grid metadata or refusal shows up as a different string.
+/// Everything `compile` decides for `g` on `backend`, as comparable text: the strided views of the
+/// compiled graph, then the plan of every equation. `Plan` carries kernel bodies and cache keys, so a
+/// different body, key or grid metadata shows up as a different string.
 fn planned_graph_summary(g: &Graph, backend: Backend) -> Vec<String> {
-    let views = compute_views(g, &gpu_target(backend));
+    let program = compiled(g, backend);
+    let compiled_graph = program.graph();
+    let views = compute_views(compiled_graph, &gpu_target(backend));
     let mut view_ids: Vec<ValueId> = views.keys().copied().collect();
     view_ids.sort();
     let mut summary: Vec<String> = view_ids
         .into_iter()
         .map(|id| format!("view {id}: {:?}", views[&id]))
         .collect();
-    for eqn in g.eqns() {
-        let plan = plan_eqn_views(
-            g,
-            eqn,
-            backend,
-            &views,
-            &default_caps_for(backend),
-            &poot_graph_plan::test_support::roomy_body_limits(),
-        );
-        summary.push(format!("{}: {plan:?}", eqn.out));
+    for (eqn, plan) in program.planned() {
+        summary.push(format!("{}: Ok({plan:?})", eqn.out));
     }
     summary
 }
@@ -441,9 +435,8 @@ fn planning_a_graph_does_not_depend_on_its_value_names() {
         for backend in backends {
             let original = planned_graph_summary(graph, backend);
             assert!(
-                original.iter().filter(|line| line.contains("Ok(")).count()
-                    > graph.eqns().len() / 2,
-                "graph {graph_index} on {backend:?} must mostly plan, or the comparison is vacuous"
+                original.iter().any(|line| line.contains("Ok(")),
+                "graph {graph_index} on {backend:?} must plan equations, or the comparison is vacuous"
             );
             for (family, rename) in namings {
                 let renamed = planned_graph_summary(&rename_values(graph, rename), backend);

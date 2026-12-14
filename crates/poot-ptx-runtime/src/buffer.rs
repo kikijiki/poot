@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use cudarc::driver::sys;
 
+#[cfg(not(test))]
+use super::driver::CudaDriver;
 use super::error::PtxError;
 use super::owner::PtxOwner;
 

@@ -1,8 +1,8 @@
 //! Leaf view offsets and the body-size estimates of the fused synthesizers.
 
 use super::{
-    Alloc, BinOp, BodySize, BufferStorage, Constant, FusedInput, FusedKernel, LeafTy, Local,
-    Operand, Place, RowKernel, RowOp, RowSchedule, Rvalue, Statement, Ty, copy,
+    Alloc, BinOp, BodySize, BufferStorage, Constant, FusedInput, FusedKernel, FusedScalarOp,
+    LeafTy, Local, Operand, Place, RowKernel, RowOp, RowSchedule, Rvalue, Statement, Ty, copy,
     lds_tree_block_count,
 };
 
@@ -130,11 +130,17 @@ pub(super) fn emit_view_offset(
     }
 }
 
-/// A checked upper bound on the body [`fused_views`](crate::fused_views), [`fused_i32_views_grid_pack`](crate::fused_i32_views_grid_pack) build for `k` over
-/// an output of `rank` axes and a `pack_lanes`-wide packed store. Computed from the recipe alone, so a
-/// caller can refuse a region before any statement is built; `fused_size_bounds_the_generated_bodies`
-/// holds it at or above what the generators emit.
-pub(crate) fn pointwise_size(k: &FusedKernel, rank: usize, pack_lanes: usize) -> BodySize {
+/// A checked upper bound on the body [`fused_views`](crate::fused_views), [`fused_views_vec4`](crate::fused_views_vec4),
+/// and [`fused_i32_views_grid_pack`](crate::fused_i32_views_grid_pack) build for `k` over an output of
+/// `rank` axes and a `pack_lanes`-wide packed store (or 4-element `vec4` form). Computed from the
+/// recipe alone, so a caller can refuse a region before any statement is built;
+/// `pointwise_size_bounds_every_ops_generated_body` holds it at or above what the generators emit.
+pub(crate) fn pointwise_size(
+    k: &FusedKernel,
+    rank: usize,
+    pack_lanes: usize,
+    vec4: bool,
+) -> BodySize {
     const FIXED: BodySize = BodySize {
         instructions: 32,
         // The thread index, length, guard and index scratch, the packed store offset and the 2-D grid
@@ -171,10 +177,36 @@ pub(crate) fn pointwise_size(k: &FusedKernel, rank: usize, pack_lanes: usize) ->
         };
         sum.plus(step.op.step_size()).plus(widening)
     });
+    // `fused_views_vec4` splats each `Lit` operand, each `Recip` constant `1.0`, and worst-case
+    // inner-broadcast leaves (`Vec4ReadMode::Splat` adds a scalar load + `VectorSplat`).
+    let vec4_extra = if vec4 {
+        let lit_splats = k
+            .steps
+            .iter()
+            .flat_map(|step| &step.inputs)
+            .chain(std::iter::once(&k.output))
+            .filter(|input| matches!(input, FusedInput::Lit(_)))
+            .count();
+        let recip_splats = k
+            .steps
+            .iter()
+            .filter(|step| matches!(step.op, FusedScalarOp::Recip))
+            .count();
+        let extra = lit_splats
+            .saturating_add(recip_splats)
+            .saturating_add(k.n_leaves());
+        BodySize {
+            instructions: extra,
+            locals: extra,
+        }
+    } else {
+        BodySize::default()
+    };
     FIXED
         .plus(params)
         .plus(read.times(k.n_leaves().saturating_add(lane_refs)))
         .plus(steps)
+        .plus(vec4_extra)
         .plus(BodySize {
             instructions: pack_lanes.saturating_mul(3),
             locals: 0,

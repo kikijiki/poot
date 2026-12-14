@@ -16,7 +16,9 @@ use std::sync::Arc;
 use cudarc::driver::sys;
 use poot_runtime_common::{RING_SLOTS, RingCursor, UPLOAD_CHUNK_BYTES, chunks};
 
+#[cfg(not(test))]
 use crate::driver::CudaDriver;
+use crate::driver::driver_handle;
 use crate::error::PtxError;
 use crate::owner::PtxOwner;
 use crate::stream::StreamMark;
@@ -53,8 +55,8 @@ impl UploadRing {
     /// copy proven complete. The cursor moves past the slot only once it is ready, so a failed allocation
     /// or wait leaves the ring where it was and the next write retries the same slot.
     fn next_slot(&mut self) -> Result<&mut Slot, PtxError> {
-        let driver = Arc::clone(&self.owner.driver);
-        self.next_slot_with(|| allocate_slot(driver.as_ref()))
+        let driver = self.owner.driver.clone();
+        self.next_slot_with(|| allocate_slot(driver_handle::as_driver(&driver)))
     }
 
     /// [`Self::next_slot`] with the slot allocator supplied (the driver in production).
@@ -97,7 +99,7 @@ impl UploadRing {
             // Two commands: the chunk's copy and its slot's event record.
             let stream = self.owner.stream.enqueue(2);
             let mark = self.owner.stream.mark();
-            let driver = Arc::clone(&self.owner.driver);
+            let driver = self.owner.driver.clone();
             let slot = self.next_slot()?;
             // SAFETY: `host` is `UPLOAD_CHUNK_BYTES` bytes of pinned memory this ring owns, `chunk` of
             // them are written here, and no copy reads the slot (its event completed above).
@@ -115,7 +117,7 @@ impl UploadRing {
 }
 
 /// A new slot: pinned host memory of a fixed size and its event, freed once, in the ring's `Drop`.
-fn allocate_slot(driver: &dyn CudaDriver) -> Result<Slot, PtxError> {
+fn allocate_slot(driver: driver_handle::DriverRef<'_>) -> Result<Slot, PtxError> {
     let host = driver.malloc_host(UPLOAD_CHUNK_BYTES)?;
     match driver.create_event(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING) {
         Ok(event) => Ok(Slot {

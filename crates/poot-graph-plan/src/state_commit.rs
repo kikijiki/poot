@@ -251,7 +251,8 @@ fn commit_from_roots(
 
 #[cfg(test)]
 mod tests {
-    use crate::{compute_views, plan_eqn_views};
+    use crate::compute_views;
+    use crate::planner::test_only::plan_eqn_views;
     use poot_graph_ir::Builder;
     use poot_graph_ir::ElementwiseBinOp;
     use poot_graph_ir::StateRole;

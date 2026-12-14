@@ -1,5 +1,7 @@
 use crate::VulkanError;
+#[cfg(not(test))]
 use crate::driver::ResourceDispatch;
+use crate::driver::dispatch_handle;
 use crate::validation::Validation;
 use ash::vk;
 use std::mem::ManuallyDrop;
@@ -25,7 +27,7 @@ pub(crate) struct DeviceOwner {
     /// Dropped after `DeviceOwner::drop` (and never, once poisoned), so all loaded functions remain
     /// callable through teardown.
     entry: ManuallyDrop<ash::Entry>,
-    pub(crate) dispatch: Arc<dyn ResourceDispatch>,
+    pub(crate) dispatch: dispatch_handle::Handle,
     /// The one queue every submission goes through. Vulkan requires external synchronization of a
     /// queue, so a submit holds this lock, and a buffer or graph moved to another thread cannot race
     /// the owning context's submits. The same lock excludes the host from the mapped memory a submission
@@ -61,7 +63,7 @@ impl DeviceOwner {
         instance: ash::Instance,
         entry: ash::Entry,
         queue: vk::Queue,
-        dispatch: Arc<dyn ResourceDispatch>,
+        dispatch: dispatch_handle::Handle,
         validation: Option<Validation>,
         wait_timeout: Duration,
     ) -> Self {

@@ -828,14 +828,14 @@ fn gather_axis0_cross_backend() {
     assert_close(&got, cpu.as_f32().unwrap(), "gather", 1e-6);
 }
 
-/// A `Gather` over an I32 const table whose words need all 32 bits ([`poot_eval::test_support::i32_table_gather`])
+/// A `Gather` over an I32 const table whose words need all 32 bits ([`poot_executor_parity::i32_table_gather`])
 /// returns the table's words exactly: the table is stored as raw I32, not as its F32 mirror.
 ///
 /// Mutation: store an I32 table through F32 (map `fty_ty`'s I32 arm to `Ty::F32`); the output is the table
 /// rounded through F32 and this row goes red.
 #[test]
 fn i32_table_gather_is_exact_beyond_f32_cross_backend() {
-    use poot_eval::test_support::i32_table_gather as fixture;
+    use poot_executor_parity::i32_table_gather as fixture;
 
     let _g = gpu_lock();
     let Some((mut exec, target)) = try_gpu() else {

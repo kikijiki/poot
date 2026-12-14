@@ -234,28 +234,28 @@ fn rocm_caps_give_f16_contractions_and_f16_attention() {
     );
 }
 
-/// RADV exposes f16 fragments only (Mesa disables bf16 on gfx11), so an attention that narrows there reads f16 and the
-/// planner never sees a bf16 fragment request. A contraction does not narrow on RADV at all: the cost model finds the
-/// exact register tiling cheaper than the cooperative-matrix one, whose operands are rounded in integer arithmetic
-/// (POOT-1474 measured narrowed wgpu prefill slower than exact). Mutation: report bf16 fragments on the
+/// RADV exposes f16 fragments only (Mesa disables bf16 on gfx11), so both prefill contractions and attention
+/// narrow to f16 on raw Vulkan under POOT-1757 (direct hardware F16 LDS staging + aliased Opaque scratch LDS)
+/// and the planner never sees a bf16 fragment request. Mutation: report bf16 fragments on the
 /// cooperative-matrix lowering (`FragmentUnits::of_gpu`); the attention row picks bf16 and goes red.
 #[test]
-fn radv_caps_give_f16_attention_and_exact_contractions() {
+fn radv_caps_give_f16_attention_and_f16_contractions() {
     let dense = compiled(&projection(), &radv(), MatmulPrecision::Narrow);
-    assert!(precision_of(&dense, is_dense).is_exact());
+    assert_eq!(precision_of(&dense, is_dense), F16);
     let attention = compiled(&attention(DType::F16), &radv(), MatmulPrecision::Narrow);
     assert_eq!(precision_of(&attention, is_attention), F16);
 }
 
 /// An op the matrix unit does not win stays `Exact` under the `narrow` policy (POOT-1476): a decode projection is a
-/// GEMV, and a wgpu workgroup of one wave is slower than the register tiles for attention. The planner then plans
-/// the exact schedule, with no refusal. Mutation: in `select_operand_precision` skip the planner's answer (narrow
-/// every op the dtype rule admits); the decode and one-wave rows compile to a refusal and go red.
+/// GEMV, and a wgpu workgroup of one wave stays exact for both prefill contractions and attention. The planner then
+/// plans the exact schedule, with no refusal. Mutation: in `select_operand_precision` skip the planner's answer
+/// (narrow every op the dtype rule admits); the decode and one-wave rows compile to a refusal and go red.
 #[test]
 fn an_op_a_matrix_unit_does_not_win_stays_exact() {
     for (label, target, graph) in [
         ("decode on rocm", rocm_wmma(), projection_of(1)),
         ("decode on radv", radv(), projection_of(1)),
+        ("contraction, one wave", wgpu_one_wave(), projection()),
         (
             "attention, one wave",
             wgpu_one_wave(),

@@ -11,7 +11,9 @@ use poot_runtime_common::{BufferRole, fnv1a};
 use poot_target::{ElementKind, MemoryDomain};
 
 use super::buffer::{PtxBuffer, allocate_owned};
-use super::driver::{CudaDriver, DriverCleanup};
+#[cfg(not(test))]
+use super::driver::CudaDriver;
+use super::driver::driver_handle;
 use super::error::PtxError;
 use super::graph::{
     CaptureRetention, ModuleConstruction, PtxEvent, PtxGraphExec, PtxSpan, PtxSyncEvent,
@@ -256,7 +258,7 @@ impl PtxContext {
         let cuda_ordinal =
             i32::try_from(ordinal).map_err(|_| PtxError::InvalidOrdinal { ordinal })?;
         let device = result::device::get(cuda_ordinal)?;
-        let driver: Arc<dyn CudaDriver> = Arc::new(DriverCleanup);
+        let driver = driver_handle::native();
         // NonBlocking is required for CUDA graph capture (a legacy-default-synchronizing stream cannot be captured).
         // The cross-stream hazard (a NULL-stream zeroing in `alloc_f32` racing a compute kernel on this stream,
         // spec 023: a varying block-aligned zero tail) is avoided by zeroing via a device memset on this stream.
@@ -302,7 +304,7 @@ impl PtxContext {
         self.bind()?;
         self.owner
             .stream
-            .synchronize(self.owner.driver.as_ref())
+            .synchronize(driver_handle::as_driver(&self.owner.driver))
             .map_err(|error| self.owner.observe(error))
     }
 
@@ -600,7 +602,7 @@ impl PtxContext {
         let graph = self.owner.driver.end_capture(self.owner.stream.handle())?;
         let mut exec = instantiate_graph(Arc::clone(&self.owner), graph, captured, |exec| {
             self.owner.driver.instantiate_graph(graph, exec)?;
-            graph_places(self.owner.driver.as_ref(), graph)
+            graph_places(driver_handle::as_driver(&self.owner.driver), graph)
         })?;
         exec.marks = marks;
         Ok(exec)
@@ -1156,7 +1158,10 @@ fn check_ptx_args(
 }
 
 /// What one launch of `graph` takes in a stream's queue ([`crate::QUEUED_PLACE_BOUND`]): [`launch_places`] of its nodes.
-fn graph_places(driver: &dyn CudaDriver, graph: sys::CUgraph) -> Result<u64, PtxError> {
+fn graph_places(
+    driver: driver_handle::DriverRef<'_>,
+    graph: sys::CUgraph,
+) -> Result<u64, PtxError> {
     Ok(launch_places(&driver.graph_node_types(graph)?))
 }
 

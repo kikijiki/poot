@@ -804,7 +804,6 @@ fn rmsnorm_non_power_of_2_gpu_matches_cpu() {
 
 #[test]
 fn deep_fused_chain_gpu_matches_cpu() {
-    use poot_graph_plan::{cse, fuse};
     let _g = gpu_lock();
     let Some((mut exec, target)) = try_gpu() else {
         return;
@@ -820,11 +819,7 @@ fn deep_fused_chain_gpu_matches_cpu() {
     let x = b.binary(ElementwiseBinOp::Add, x, c).unwrap();
     let x = b.binary(ElementwiseBinOp::Mul, x, x).unwrap();
     let (ai, ci) = (a.id(), c.id());
-    let g = fuse(
-        &cse(&b.finish(x).unwrap()).unwrap(),
-        poot_graph_plan::RowOutputs::Multiple,
-    )
-    .unwrap();
+    let g = b.finish(x).unwrap();
 
     let mut inputs = HashMap::new();
     inputs.insert(ai, HostTensor::f32(vec![n], fill(13001, n)));
@@ -974,7 +969,6 @@ fn wgpu_dyn_update_slice_grid_over_65535_workgroups() {
         .dynamic_update_slice_dyn(cache, update, idx_val, 0)
         .unwrap();
     let g = b.finish(out).unwrap();
-    let g = poot_graph_plan::cse(&g).unwrap();
 
     let cache_data = fill(3, cap * d);
     let update_data = fill(4, d);
@@ -1070,7 +1064,6 @@ fn wgpu_scatter_shared_pool_chained_dus_grid_over_65535_workgroups() {
             .unwrap();
     }
     let g = b.finish(pool).unwrap();
-    let g = poot_graph_plan::cse(&g).unwrap();
 
     let pool_data = fill(1, out_numel);
     let update_data = fill(2, batch * hkv * d);
@@ -1153,7 +1146,6 @@ fn wgpu_binary_broadcast_grid_over_65535_workgroups() {
         .unwrap();
     let out = b.binary(ElementwiseBinOp::Add, scores, mask).unwrap();
     let g = b.finish(out).unwrap();
-    let g = poot_graph_plan::cse(&g).unwrap();
 
     let scores_data = fill(3, hq * cap);
     let mask_data = fill(4, cap);
@@ -1242,7 +1234,6 @@ fn wgpu_transpose_grid_over_65535_workgroups_feeding_matmul() {
     let kt = b.transpose(k, vec![0, 1, 3, 2]).unwrap(); // [1,hq,d,cap]
     let out = b.matmul(q, kt).unwrap(); // [1,hq,1,cap]
     let g = b.finish(out).unwrap();
-    let g = poot_graph_plan::cse(&g).unwrap();
 
     let k_data = fill(5, k_numel);
     let q_data = fill(6, hq * d);
@@ -1326,7 +1317,6 @@ fn wgpu_concat2_grid_over_65535_workgroups() {
         .unwrap();
     let out = b.concat(0, &[row0, row1]).unwrap(); // [2,hkv,cap,d]
     let g = b.finish(out).unwrap();
-    let g = poot_graph_plan::cse(&g).unwrap();
 
     let row0_data = fill(7, row_numel);
     let row1_data = fill(8, row_numel);

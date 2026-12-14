@@ -159,6 +159,11 @@ pub(crate) struct OpenRequest<'a> {
 }
 
 /// The driver's serving surface as the loop uses it, plus the text services a request needs.
+///
+/// Architectural cost note (R2-C3-010): one production impl ([`DriverEngine`]) and test doubles
+/// (`RecordingEngine`, `Mismatch`) that exercise scheduling, cancellation, fault propagation, and
+/// watchdog stall detection deterministically without a GPU. Every caller (`Scheduler<E>`, `run_engine<E>`,
+/// `run_engine_thread<E>`, `commit_tokens<E>`) is statically monomorphized (zero `dyn` overhead).
 pub(crate) trait ServeEngine {
     /// A sequence the engine has opened.
     type Seq: Copy + Eq + std::fmt::Debug;

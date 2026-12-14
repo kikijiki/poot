@@ -6,8 +6,7 @@
 //!
 //! Builds the graph with `Model::trace` of the qwen2 family (a paged decode step over a checkpoint of zeros) and classifies the fused equations of the graph `compile` plans.
 
-use poot_graph_plan::test_support::plan_eqn;
-use poot_graph_plan::{Plan, test_support::compiled_graph};
+use poot_graph_plan::{CompileLimits, CompileOptions, Plan, Target, compile};
 use poot_llm::driver::block_table::BLOCK_SIZE;
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, paged_step};
@@ -58,28 +57,21 @@ fn rocm_batched_decode_plan_classify_qwen2_n_slots_2() {
         )
         .unwrap();
     let backend = Backend::AmdGcn(AmdArch::gfx1151());
-    // The graph `compile` plans: the equations classified are the fused ones.
-    let g = compiled_graph(
-        &g,
+    let target = Target::Gpu {
         backend,
-        &poot_test_util::device_caps::default_caps_for(backend),
-        poot_graph_ir::MatmulPrecision::Exact,
-    )
-    .unwrap();
+        caps: poot_test_util::device_caps::default_caps_for(backend),
+    };
+    let options = CompileOptions::new(CompileLimits::STANDARD)
+        .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact);
+    let program = compile(&g, &target, &options)
+        .unwrap_or_else(|e| panic!("compile failed on batched paged decode: {e}"));
     let mut tally: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for eqn in g.eqns() {
-        let plan = plan_eqn(
-            &g,
-            eqn,
-            backend,
-            &poot_test_util::device_caps::default_caps_for(backend),
-        )
-        .unwrap_or_else(|e| panic!("plan_eqn failed on eqn op={}: {e}", eqn.op.name()));
-        *tally.entry(plan_tag(&plan)).or_insert(0) += 1;
+    for (_, plan) in program.planned() {
+        *tally.entry(plan_tag(plan)).or_insert(0) += 1;
     }
 
     eprintln!(
         "rocm_batched_decode_plan_classify: n_slots={n_slots} total_eqns={} tally={tally:?}",
-        g.eqns().len()
+        program.graph().eqns().len()
     );
 }

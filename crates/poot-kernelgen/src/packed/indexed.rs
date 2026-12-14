@@ -499,6 +499,7 @@ mod tests {
                 activation_stored: None,
                 conversions: poot_target::RoundingConversions::NONE,
             },
+            65_536,
         )
         .unwrap_or_else(|error| panic!("{format:?}: {error}"));
         // The Gemv reads the ids; a tiled schedule reads their grouping in tiles of its rows, over the grouping's
@@ -914,6 +915,7 @@ mod tests {
                     activation_stored: Some(dtype),
                     conversions: poot_target::RoundingConversions::NONE,
                 },
+                caps.lds_bytes,
             )
             .unwrap_err();
             assert!(
@@ -1024,6 +1026,7 @@ mod tests {
                         activation_stored: None,
                         conversions: caps.rounding_conversions,
                     },
+                    caps.lds_bytes,
                 )
                 .unwrap();
                 let narrow_frag = packed_contraction(
@@ -1038,6 +1041,7 @@ mod tests {
                         activation_stored: Some(dtype),
                         conversions: caps.rounding_conversions,
                     },
+                    caps.lds_bytes,
                 )
                 .unwrap();
                 narrow_frag
@@ -1065,6 +1069,7 @@ mod tests {
                         activation_stored: Some(dtype),
                         conversions: caps.rounding_conversions,
                     },
+                    caps.lds_bytes,
                 )
                 .unwrap();
                 let stmt_count = |b: &poot_kernel_ir::Body| -> usize {
@@ -1125,6 +1130,7 @@ mod tests {
                             activation_stored: None,
                             conversions: caps.rounding_conversions,
                         },
+                        caps.lds_bytes,
                     )
                     .unwrap();
                     let narrow = packed_contraction(
@@ -1139,6 +1145,7 @@ mod tests {
                             activation_stored: Some(dtype),
                             conversions: caps.rounding_conversions,
                         },
+                        caps.lds_bytes,
                     )
                     .unwrap();
                     narrow.verify().expect("narrow indexed body verifies");

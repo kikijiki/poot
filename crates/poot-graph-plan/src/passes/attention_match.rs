@@ -143,14 +143,6 @@ fn two_values(inputs: &[Atom]) -> Option<(ValueId, ValueId)> {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-/// Canonicalize only proved identities. A scalar can be removed from a contraction operand when it
-/// is exactly F32 +1 and the multiplication is F32. No general factoring or reciprocal-to-division
-/// rewrite is valid without a range and rounding proof. Matchers detect operand roles separately.
-pub fn canonicalize(g: &Graph) -> Result<Graph, EditError> {
-    Ok(canonicalize_with_declines(g)?.0)
-}
-
 /// The canonical graph and typed explanations of numerical rewrites that were withheld. Value ids
 /// identify the original candidate's result; a declined optimization does not refuse compilation.
 pub(crate) fn canonicalize_with_declines(
@@ -1093,14 +1085,7 @@ impl AttnMatch {
 ///
 /// Also returns the near-miss candidates it left alone, each with its first failing check. A candidate that is
 /// not the softmax-normalized matmul shape at all (an ordinary matmul) is no near-miss and is not reported.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        unreachable_pub,
-        reason = "ADR-0113: `pub` only so the test-support re-export in lib.rs can name it; no production path leaves the crate"
-    )
-)]
-pub fn flash_attention(g: &Graph) -> Result<(Graph, Vec<FusionDecline>), EditError> {
+pub(crate) fn flash_attention(g: &Graph) -> Result<(Graph, Vec<FusionDecline>), EditError> {
     let mut prod: HashMap<ValueId, usize> = HashMap::new();
     for (i, e) in g.eqns().iter().enumerate() {
         prod.insert(e.out, i);
@@ -1343,14 +1328,7 @@ fn rope_types_as(
 ///
 /// Also returns the near-miss `Add`s it left alone, each with its first failing check. An `Add` that is not two
 /// `Mul`s around a rotate-half `Concat` is no near-miss and is not reported.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        unreachable_pub,
-        reason = "ADR-0113: `pub` only so the test-support re-export in lib.rs can name it; no production path leaves the crate"
-    )
-)]
-pub fn rope_fusion(g: &Graph) -> Result<(Graph, Vec<FusionDecline>), EditError> {
+pub(crate) fn rope_fusion(g: &Graph) -> Result<(Graph, Vec<FusionDecline>), EditError> {
     let mut prod: HashMap<ValueId, usize> = HashMap::new();
     for (i, e) in g.eqns().iter().enumerate() {
         prod.insert(e.out, i);

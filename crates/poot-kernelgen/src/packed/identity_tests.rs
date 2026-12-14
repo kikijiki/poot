@@ -134,6 +134,7 @@ fn rows() -> Vec<String> {
                 activation_stored: None,
                 conversions,
             },
+            poot_target::DeviceCaps::rocm_default().lds_bytes,
         )
     };
     let exact = OperandPrecision::Exact;

@@ -37,6 +37,7 @@ tracing-subscriber.workspace = true
 poot-build-identity.workspace = true
 
 [dev-dependencies]
+poot-model-rows.workspace = true
 poot-models = { workspace = true, features = ["test-support"] }
 poot-graph-plan.workspace = true
 poot-quant = { workspace = true, features = ["test-support"] }

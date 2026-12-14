@@ -72,36 +72,24 @@ use poot_tensor::DType;
 pub fn vpu_refusals(
     graph: &Graph,
     caps: &VpuCaps,
-) -> Result<Vec<poot_graph_plan::Refusal>, poot_graph_plan::PlanError> {
-    use poot_graph_plan::{NpuTarget, PlanError, Target, plan_eqn_choice};
+) -> Result<Vec<poot_graph_plan::Refusal>, poot_graph_plan::CompileError> {
+    use poot_graph_plan::{CompileLimits, CompileOptions, NpuTarget, Target};
 
-    let narrowed = poot_graph_plan::fold_iota(graph)
-        .and_then(|folded| poot_graph_plan::cse(&folded))
-        .and_then(|merged| narrow_to_device_precision(&merged, caps))
-        .and_then(|narrowed| crate::vpu_native::form_native_ops(&narrowed))
-        .expect("preparing a valid graph is a valid graph");
-    let graph = &narrowed;
     let target = Target::Npu(NpuTarget::Vpu {
         target: caps.target,
         caps: *caps,
     });
-    let npu = crate::npu_lowering();
-    let mut refused = Vec::new();
-    for eqn in graph.eqns() {
-        match plan_eqn_choice(
-            graph,
-            eqn,
-            &target,
-            &HashMap::new(),
-            &poot_graph_plan::test_support::roomy_body_limits(),
-            Some(npu.lowering()),
-        ) {
-            Ok(_) => {}
-            Err(PlanError::Refused(refusal)) => refused.push(*refusal),
-            Err(other) => return Err(other),
-        }
-    }
-    Ok(refused)
+    let options = CompileOptions::new(CompileLimits::STANDARD).with_device(
+        poot_graph_plan::DeviceOptions::single(
+            poot_graph_plan::multi_device::DeviceId(0),
+            poot_graph_plan::DeviceFacts {
+                npu: Some(crate::npu_lowering()),
+                ..Default::default()
+            },
+        ),
+    );
+    poot_graph_plan::test_support::every_refusal(graph, &target, &options)
+        .map(|refusals| refusals.planning)
 }
 
 /// The float width a VPU part computes in natively. An equation in a wider float is a narrowing of its

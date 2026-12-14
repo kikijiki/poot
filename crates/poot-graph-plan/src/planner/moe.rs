@@ -12,6 +12,7 @@ use crate::predicates::{
     IndexedRows, LayoutDemand, gemv_wins, indexed_gemv_in, indexed_matmul_lowers, view_source,
 };
 use crate::refusal::Site;
+use crate::types::{Binding, ScratchDecl, ScratchId, Sink, Source};
 use poot_graph_ir::ExpertRows;
 use poot_target::{Backend, BufferStorage, DeviceCaps};
 
@@ -96,15 +97,10 @@ pub(super) fn plan(
                 caps,
             )?
         }
-        OpKind::ExpertGroup { experts, block } => Planned::generated(
-            site,
-            KernelRequest::ExpertGroup(kg::ExpertGroupSpec {
-                experts: *experts,
-                block: *block,
-            }),
-            backend,
-            caps,
-        )?,
+        OpKind::ExpertGroup { experts, block } => {
+            let rows = g.aval(ids[0]).shape.first().copied().unwrap_or(0);
+            plan_expert_group(site, rows, *experts, *block, backend, caps)?
+        }
         OpKind::Iota { .. } => {
             unreachable!("plan_eqn refuses an unfolded Iota before dispatching to a family")
         }
@@ -124,6 +120,118 @@ pub(super) fn plan(
     };
     finalize(&mut planned, ctx, backend, caps)?;
     Ok(planned)
+}
+
+/// Plan `OpKind::ExpertGroup` for `rows` input rows over `experts` experts in tiles of `block`.
+///
+/// Small row counts (`rows < EXPERT_GROUP_PARALLEL_MIN_ROWS`) keep the single-workgroup kernel
+/// (`grid = (1, 1)`) so decode and short prompts incur zero extra dispatch overhead. Larger row
+/// counts lower to the 3-dispatch deterministic parallel pipeline (Histogram -> Prefix -> Scatter)
+/// over two `i32` scratch buffers whenever the grid, scratch buffers, and LDS fit `caps`.
+fn plan_expert_group(
+    site: Site<'_>,
+    rows: usize,
+    experts: usize,
+    block: usize,
+    backend: Backend,
+    caps: &DeviceCaps,
+) -> Result<Planned, PlanError> {
+    if rows >= kg::EXPERT_GROUP_PARALLEL_MIN_ROWS {
+        let buckets = experts.checked_add(1);
+        let groups = rows.div_ceil(kg::EXPERT_GROUP_TILE_ROWS);
+        let total_lanes = groups.checked_mul(kg::EXPERT_GROUP_TILE_ROWS);
+        let counts_elems = buckets.and_then(|b| groups.checked_mul(b));
+        let offsets_elems = buckets.and_then(|b| {
+            groups
+                .checked_add(1)
+                .and_then(|g1| g1.checked_mul(b))
+                .and_then(|n| n.checked_add(1))
+        });
+        if let (Some(buckets), Some(total_lanes), Some(counts_elems), Some(offsets_elems)) =
+            (buckets, total_lanes, counts_elems, offsets_elems)
+        {
+            let fits_indices = i32::try_from(rows).is_ok()
+                && i32::try_from(experts).is_ok()
+                && u32::try_from(buckets).is_ok()
+                && u32::try_from(total_lanes).is_ok()
+                && u32::try_from(
+                    poot_graph_ir::ExpertGrouping {
+                        rows,
+                        experts,
+                        block,
+                    }
+                    .positions(),
+                )
+                .is_ok();
+            let counts_decl = ScratchDecl::new(BufferStorage::i32(), counts_elems);
+            let offsets_decl = ScratchDecl::new(BufferStorage::i32(), offsets_elems);
+            let fits_grid = groups <= caps.max_grid[0] as usize;
+            let fits_scratch = counts_decl.bytes() <= caps.max_buffer_bytes
+                && offsets_decl.bytes() <= caps.max_buffer_bytes;
+            let fits_lds =
+                kg::ExpertGroupSpec::prefix_lds_bytes(experts) <= u64::from(caps.lds_bytes);
+            if fits_indices && fits_grid && fits_scratch && fits_lds {
+                let scratch_counts = ScratchId::new(0);
+                let scratch_offsets = ScratchId::new(1);
+                let hist = Planned::generated_dispatch(
+                    site,
+                    KernelRequest::ExpertGroup(kg::ExpertGroupSpec {
+                        experts,
+                        block,
+                        stage: kg::ExpertGroupStage::Histogram { groups },
+                    }),
+                    backend,
+                    caps,
+                )?
+                .bound(Binding::new(
+                    vec![Source::Operand(0)],
+                    Sink::Scratch(scratch_counts),
+                ));
+                let prefix = Planned::generated_dispatch(
+                    site,
+                    KernelRequest::ExpertGroup(kg::ExpertGroupSpec {
+                        experts,
+                        block,
+                        stage: kg::ExpertGroupStage::Prefix,
+                    }),
+                    backend,
+                    caps,
+                )?
+                .bound(Binding::new(
+                    vec![Source::Scratch(scratch_counts)],
+                    Sink::Scratch(scratch_offsets),
+                ));
+                let scatter = Planned::generated_dispatch(
+                    site,
+                    KernelRequest::ExpertGroup(kg::ExpertGroupSpec {
+                        experts,
+                        block,
+                        stage: kg::ExpertGroupStage::Scatter { groups },
+                    }),
+                    backend,
+                    caps,
+                )?
+                .bound(Binding::new(
+                    vec![Source::Operand(0), Source::Scratch(scratch_offsets)],
+                    Sink::Out,
+                ));
+                return Planned::pipeline(
+                    vec![hist, prefix, scatter],
+                    vec![counts_decl, offsets_decl],
+                );
+            }
+        }
+    }
+    Planned::generated(
+        site,
+        KernelRequest::ExpertGroup(kg::ExpertGroupSpec {
+            experts,
+            block,
+            stage: kg::ExpertGroupStage::Single,
+        }),
+        backend,
+        caps,
+    )
 }
 
 /// How the stacked weight `w` sits in its buffer: row-major `[E, K, N]` when it is no view, and the checkpoint's

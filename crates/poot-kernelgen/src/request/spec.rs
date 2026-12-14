@@ -194,14 +194,30 @@ impl Workgroup {
     /// The lanes of the narrow workgroup.
     pub const NARROW_LANES: usize = 64;
 
-    /// The narrowest workgroup whose flat grid of `threads` clears `caps.max_grid[0]`. Past what the wide
-    /// workgroup clears, the launch must fold ([`Fold`]).
-    pub fn for_threads(threads: usize, caps: &DeviceCaps) -> Self {
-        if threads.div_ceil(Self::NARROW_LANES) > caps.max_grid[0] as usize {
+    /// Logical element/thread count at and above which flat elementwise and movement launches widen to
+    /// [`Self::Wide`] (`256` lanes) when the device supports it, avoiding small 64-lane CTAs on large
+    /// prefill tensors.
+    pub const LARGE_LAUNCH_THREADS: usize = 1_000_000;
+
+    /// The workgroup width for a flat launch of `threads` threads covering `elements` logical elements
+    /// on `caps`: [`Self::Wide`] when the narrow width would exceed `caps.max_grid[0]` or when
+    /// `elements >= Self::LARGE_LAUNCH_THREADS` and `caps` supports `ELEMENTWISE_2D_WORKGROUP_SIZE`
+    /// lanes per workgroup.
+    pub fn for_elements(elements: usize, threads: usize, caps: &DeviceCaps) -> Self {
+        let exceeds_narrow_grid = threads.div_ceil(Self::NARROW_LANES) > caps.max_grid[0] as usize;
+        let fits_wide_wg = caps.max_workgroup_size[0] as usize >= ELEMENTWISE_2D_WORKGROUP_SIZE
+            && caps.max_workgroup_invocations as usize >= ELEMENTWISE_2D_WORKGROUP_SIZE;
+        if exceeds_narrow_grid || (elements >= Self::LARGE_LAUNCH_THREADS && fits_wide_wg) {
             Self::Wide
         } else {
             Self::Narrow
         }
+    }
+
+    /// The workgroup width for a flat launch of `threads` threads on `caps`. Past what the wide
+    /// workgroup clears, the launch must fold ([`Fold`]).
+    pub fn for_threads(threads: usize, caps: &DeviceCaps) -> Self {
+        Self::for_elements(threads, threads, caps)
     }
 
     /// Lanes per workgroup.
@@ -249,19 +265,30 @@ pub struct Fold {
 }
 
 impl Fold {
-    /// `numel` threads on the narrowest workgroup that clears `caps.max_grid[0]`, or folded onto a 2-D
-    /// grid of wide workgroups when `two_d`.
-    pub fn new(numel: usize, two_d: bool, caps: &DeviceCaps) -> Self {
+    /// `threads` threads covering `elements` logical elements on the workgroup width chosen by
+    /// [`Workgroup::for_elements`], or folded onto a 2-D grid of wide workgroups when `two_d`.
+    pub fn new_for_elements(
+        elements: usize,
+        threads: usize,
+        two_d: bool,
+        caps: &DeviceCaps,
+    ) -> Self {
         let workgroup = if two_d {
             Workgroup::Wide
         } else {
-            Workgroup::for_threads(numel, caps)
+            Workgroup::for_elements(elements, threads, caps)
         };
         Self {
-            numel,
+            numel: threads,
             two_d,
             width: workgroup.lanes(),
         }
+    }
+
+    /// `numel` threads on the workgroup width chosen by [`Workgroup::for_threads`], or folded onto a
+    /// 2-D grid of wide workgroups when `two_d`.
+    pub fn new(numel: usize, two_d: bool, caps: &DeviceCaps) -> Self {
+        Self::new_for_elements(numel, numel, two_d, caps)
     }
 
     /// `numel` threads on the narrow workgroup, launched flat: a launch with no grid cap to clear.
@@ -463,9 +490,9 @@ impl KernelRequest {
         match self {
             Self::Cast(_, workgroup) => elementwise(workgroup.lanes()),
             Self::Pointwise(spec) => match &spec.form {
-                PointwiseForm::Float { fold } | PointwiseForm::ExactI32 { fold } => {
-                    elementwise(fold.width)
-                }
+                PointwiseForm::Float { fold }
+                | PointwiseForm::FloatVec4 { fold }
+                | PointwiseForm::ExactI32 { fold } => elementwise(fold.width),
                 PointwiseForm::ExactI32Packed { workgroup, .. } => elementwise(workgroup.lanes()),
             },
             Self::Row(RowSpec::ReduceLast { workgroup, .. }) => elementwise(workgroup.lanes()),
@@ -646,6 +673,13 @@ pub enum PointwiseForm {
         /// How the launch folds past the device's x-grid cap.
         fold: Fold,
     },
+    /// Vectorized 4-lane F32 float arithmetic (`fused_views_vec4`): one thread per 4 aligned output
+    /// elements via 128-bit `VectorLoad`/`VectorStore` (and `VectorSplat` for literals or inner
+    /// broadcasts). `fold.numel` is `numel / 4` (vector groups).
+    FloatVec4 {
+        /// How the launch of `numel / 4` vector groups folds past the device's x-grid cap.
+        fold: Fold,
+    },
     /// A single exact-I32 step on the elementwise 2-D fold (the `Select` equation).
     ExactI32 {
         /// How the launch folds past the device's x-grid cap.
@@ -674,6 +708,18 @@ pub struct PointwiseSpec {
     pub kernel: FusedKernel,
     /// Which element form the region computes in.
     pub form: PointwiseForm,
+}
+
+impl PointwiseSpec {
+    /// Whether a pointwise `F32` region with `out_shape`, `leaves`, and `kernel` can run through
+    /// [`PointwiseForm::FloatVec4`] (16-byte aligned 4-element vector loads/stores).
+    pub fn supports_vec4(
+        out_shape: &[usize],
+        leaves: &[ViewOperand],
+        kernel: &FusedKernel,
+    ) -> bool {
+        crate::fused::pointwise_supports_vec4(out_shape, leaves, kernel)
+    }
 }
 
 /// Fast-path schedule knobs for [`RowSpec::Fused`]: whether reductions use a two-level subgroup
@@ -1167,14 +1213,45 @@ pub struct TopKSpec {
     pub workgroup: Workgroup,
 }
 
+/// Which dispatch of an expert-grouping plan a request generates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExpertGroupStage {
+    /// Single-workgroup grouping for small row counts (`M < 512`).
+    Single,
+    /// Multi-workgroup stage 1: count each tile's rows per bucket into `tile_counts[groups * buckets]`.
+    Histogram {
+        /// Number of row tiles (`ceil(M / EXPERT_GROUP_TILE_ROWS)`).
+        groups: usize,
+    },
+    /// Multi-workgroup stage 2: exclusive prefix sum over buckets and tiles into
+    /// `offsets[(groups + 1) * buckets + 1]`.
+    Prefix,
+    /// Multi-workgroup stage 3: parallel scatter of each tile's rows, per-bucket padding, tile buckets,
+    /// and trailing empty tail fill.
+    Scatter {
+        /// Number of row tiles (`ceil(M / EXPERT_GROUP_TILE_ROWS)`).
+        groups: usize,
+    },
+}
+
 /// The block-aligned grouping of MoE rows by expert (POOT-1451): `ids [M]` to the
-/// [`poot_graph_ir::ExpertGrouping`] layout, one workgroup.
+/// [`poot_graph_ir::ExpertGrouping`] layout, either in one workgroup (`Single`) or as a 3-stage
+/// multi-workgroup parallel plan (`Histogram`, `Prefix`, `Scatter`).
 #[derive(Clone, Debug, Hash)]
 pub struct ExpertGroupSpec {
     /// The expert count; ids in `0..experts` are valid.
     pub experts: usize,
     /// Positions per tile.
     pub block: usize,
+    /// Which dispatch of the grouping plan this request builds.
+    pub stage: ExpertGroupStage,
+}
+
+impl ExpertGroupSpec {
+    /// Workgroup-memory bytes required by [`ExpertGroupStage::Prefix`] for `experts` experts.
+    pub const fn prefix_lds_bytes(experts: usize) -> u64 {
+        crate::data_movement::expert_group_prefix_lds_bytes(experts)
+    }
 }
 
 /// Greedy token pick (`SampleRule::Greedy`) over `[rows, vocab]` F32 logits to `[rows, 2]` I32 pairs

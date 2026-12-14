@@ -159,6 +159,7 @@ pub(crate) fn indexed_contraction(
     epilogue: Option<&Epilogue>,
     precision: OperandPrecision,
     conversions: RoundingConversions,
+    lds_bytes: u32,
 ) -> Result<Body, KernelGenError> {
     let lane = match WeightLane::of("indexed_contraction", weight)? {
         WeightLane::F16Packed => {
@@ -196,7 +197,7 @@ pub(crate) fn indexed_contraction(
             let extents = TiledExtents::of_meta("indexed_contraction", meta)?;
             indexed_register_tiled(
                 name,
-                TiledLaunch::of(schedule, layout, precision, extents)?,
+                TiledLaunch::of(schedule, layout, precision, extents, lds_bytes)?,
                 layout,
                 lane,
                 extents.k,

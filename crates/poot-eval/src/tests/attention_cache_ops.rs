@@ -4,7 +4,7 @@
 use crate::{EvalOptions, Value};
 use poot_graph_ir::Builder;
 use poot_graph_ir::TensorType;
-use poot_graph_ir::ops::{attention, attention_masked, attention_softcap, softcap};
+use poot_graph_ir::ops::{MaskedAttention, attention, attention_masked, masked_attention, softcap};
 use poot_graph_ir::{StateRole, ValueId};
 use poot_tensor::HostTensor;
 use std::collections::HashMap;
@@ -176,13 +176,19 @@ fn attention_softcap_matches_reference_and_differs_from_uncapped() {
         let v = b
             .constant("v", TensorType::f32(vec![1, hkv, s, d]))
             .unwrap();
-        let out = attention_softcap(&b, q, k, v, n_rep, scale, softcap_c).unwrap();
-        let (qi, ki, vi) = (q.id(), k.id(), v.id());
+        let mask = b
+            .constant("mask", TensorType::f32(vec![1, 1, 1, s]))
+            .unwrap();
+        let mut attn = MaskedAttention::new(q, k, v, n_rep, scale, mask);
+        attn.attn_logit_softcap = softcap_c;
+        let out = masked_attention(&b, attn).unwrap();
+        let (qi, ki, vi, mi) = (q.id(), k.id(), v.id(), mask.id());
         let g = b.finish(out).unwrap();
         let mut inputs = HashMap::new();
         inputs.insert(qi, HostTensor::f32(vec![1, hq, 1, d], qd.clone()));
         inputs.insert(ki, HostTensor::f32(vec![1, hkv, s, d], kd.clone()));
         inputs.insert(vi, HostTensor::f32(vec![1, hkv, s, d], vd.clone()));
+        inputs.insert(mi, HostTensor::f32(vec![1, 1, 1, s], vec![0.0; s]));
         {
             let values: HashMap<ValueId, Value> = inputs
                 .iter()

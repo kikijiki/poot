@@ -822,7 +822,7 @@ fn an_encode_job_runs_with_no_sequence_open_and_after_the_running_ones() {
         tx.send(EngineMsg::Generate(Box::new(job))).unwrap();
         requests.push(submitted);
     }
-    let (reply, encoded) = mpsc::channel();
+    let (reply, encoded) = reply_channel();
     let (_guard, cancel) = crate::lifecycle::JobGuard::new();
     let (late, late_submitted) = JobSpec::new("ef", 1).build();
     let mut arriving = Some((tx.clone(), reply, cancel, late));
@@ -1367,7 +1367,7 @@ fn an_oversized_max_tokens_reaches_the_engine_clamped_on_every_generation_route(
                     };
                     let max_new = job.max_new;
                     job.reply
-                        .send(GenEvent::Done(Completion {
+                        .send(terminal_delivery_probe::done_for_test(Completion {
                             prompt_tokens: 1,
                             tokens: vec![1, 2, 3],
                             text: "abc".into(),
@@ -1400,13 +1400,15 @@ fn an_oversized_max_tokens_reaches_the_engine_clamped_on_every_generation_route(
                 panic!("a chat route sends a generation job");
             };
             let max_new = job.max_new;
-            let _ = job.reply.send(GenEvent::Done(Completion {
-                prompt_tokens: 1,
-                tokens: vec![1],
-                text: "a".into(),
-                logprobs: vec![],
-                finish: FinishReason::Eos,
-            }));
+            let _ = job
+                .reply
+                .send(terminal_delivery_probe::done_for_test(Completion {
+                    prompt_tokens: 1,
+                    tokens: vec![1],
+                    text: "a".into(),
+                    logprobs: vec![],
+                    finish: FinishReason::Eos,
+                }));
             max_new
         });
         roundtrip(&served, &metrics, "POST", "/v1/chat/completions", body);

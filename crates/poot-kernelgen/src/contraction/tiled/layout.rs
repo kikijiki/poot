@@ -1,0 +1,315 @@
+//! Launch shape, staged-tile geometry, and LDS layout sizing for [`super::tiled_body`].
+
+use poot_graph_ir::OperandPrecision;
+use poot_kernel_ir::{Ty, WorkgroupLocalDecl};
+
+use super::super::{RegisterTiling, Schedule};
+use crate::KernelGenError;
+use crate::helpers::WeightLayout;
+use crate::microtile::{MicroTile, StagedMajor};
+
+/// The workgroup an owner grid of `owners` makes out of `micro` tiles, staging `depth` values of `K` per round: what
+/// decides the output tile, the staged tiles and how they are staged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) struct LaunchShape {
+    /// Owners along the output rows and columns (lanes for a scalar tile, waves for a fragment one).
+    pub(in super::super) owners: (usize, usize),
+    pub(in super::super) micro: MicroTile,
+    /// The `K` values one barrier round stages: a whole number of `micro`'s steps.
+    pub(in super::super) depth: usize,
+    /// Whether `Opaque` fragment scratch aliases the dead operand tiles via one packed `Ty::U32` pool
+    /// (enabled only when even the shallowest `kappa` depth overflows the device's LDS budget unaliased).
+    pub(in super::super) alias_scratch: bool,
+}
+
+impl LaunchShape {
+    pub(super) const fn lane_count(self) -> usize {
+        self.owners.0 * self.owners.1 * self.micro.owner_lanes()
+    }
+
+    /// The `(activation, weight)` staged tiles: the output tile rows and columns, and the stride, major and
+    /// element count of each. Both are staged in the micro-tile's major, whatever the weight's global order.
+    pub(super) const fn tiles(self) -> [StagedTile; 2] {
+        let (tile_rows, tile_cols) = self.micro.output_tile(self.owners.0, self.owners.1);
+        [
+            StagedTile::of(self, tile_rows),
+            StagedTile::of(self, tile_cols),
+        ]
+    }
+}
+
+/// One operand's staged tile: `edge` output rows (activation) or columns (weight) by the round's depth.
+#[derive(Clone, Copy)]
+pub(super) struct StagedTile {
+    pub(super) major: StagedMajor,
+    pub(super) stride: usize,
+    /// Elements of one part's array.
+    pub(super) len: usize,
+}
+
+impl StagedTile {
+    const fn of(shape: LaunchShape, edge: usize) -> Self {
+        let major = shape.micro.staged_major();
+        let stride = shape.micro.staged_stride(major, edge, shape.depth);
+        let rows = match major {
+            StagedMajor::K => shape.depth,
+            StagedMajor::X => edge,
+        };
+        Self {
+            major,
+            stride,
+            len: rows * stride,
+        }
+    }
+}
+
+/// Unaliased workgroup-local bytes (`staged + scratch`) for `(owners, micro, depth)`.
+const fn unaliased_lds_bytes(owners: (usize, usize), micro: MicroTile, depth: usize) -> usize {
+    let (tile_rows, tile_cols) = micro.output_tile(owners.0, owners.1);
+    let major = micro.staged_major();
+    let a_stride = micro.staged_stride(major, tile_rows, depth);
+    let b_stride = micro.staged_stride(major, tile_cols, depth);
+    let (a_rows, b_rows) = match major {
+        StagedMajor::K => (depth, depth),
+        StagedMajor::X => (tile_rows, tile_cols),
+    };
+    let staged = (a_rows * a_stride + b_rows * b_stride) * micro.staged_elem_bytes();
+    let scratch = micro.scratch_words(owners.0 * owners.1) * std::mem::size_of::<f32>();
+    staged + scratch
+}
+
+/// Whether `Opaque` fragment scratch must alias dead operand tiles on a device with `device_lds_bytes`:
+/// enabled only when even minimum step depth (`micro.kappa()`) overflows `device_lds_bytes` unaliased (so
+/// existing NVPTX / smaller-tile layouts and kernels remain unchanged while `128x128` fits 64 KiB Vulkan LDS).
+pub(in super::super) const fn aliases_scratch(
+    owners: (usize, usize),
+    micro: MicroTile,
+    device_lds_bytes: usize,
+) -> bool {
+    micro.needs_spill() && unaliased_lds_bytes(owners, micro, micro.kappa()) > device_lds_bytes
+}
+
+/// The workgroup-local bytes one workgroup of `shape` needs: when `shape.alias_scratch` is set, the scratch
+/// aliases over the dead operand tiles after the `K`-loop exits (`max(staged, scratch)`), backed by one shared
+/// `Ty::U32` word pool; otherwise the two operand tiles and optional `Opaque` scratch sit side by side.
+pub(in super::super) const fn lds_bytes(shape: LaunchShape) -> usize {
+    let [a, b] = shape.tiles();
+    let staged = (a.len + b.len) * shape.micro.staged_elem_bytes();
+    let scratch =
+        shape.micro.scratch_words(shape.owners.0 * shape.owners.1) * std::mem::size_of::<f32>();
+    if shape.alias_scratch {
+        if staged > scratch { staged } else { scratch }
+    } else {
+        staged + scratch
+    }
+}
+
+/// The `K` values one staged run slot covers: `run`, raised to `2` when `shape.alias_scratch` uses a packed
+/// `Ty::U32` word pool and `run == 1` (odd `K`) so one lane owns both halves of every packed word.
+const fn staged_run_len(shape: LaunchShape, run: usize) -> usize {
+    if shape.alias_scratch && run == 1 {
+        2
+    } else {
+        run
+    }
+}
+
+/// Whether a workgroup of `shape` stages both tiles in whole slots: every lane stages the same number of runs of
+/// the activation tile and of an `[N, K]` weight tile (runs of `stage_run` values), or of [`ColumnBlock`]s of a
+/// `[K, N]` one whose blocks are `out_per_block` wide.
+pub(in super::super) const fn stages_evenly(
+    shape: LaunchShape,
+    run: usize,
+    layout: WeightLayout,
+    out_per_block: usize,
+) -> bool {
+    let (tile_rows, tile_cols) = shape.micro.output_tile(shape.owners.0, shape.owners.1);
+    let depth = shape.depth;
+    let lane_count = shape.lane_count();
+    let stage_run = staged_run_len(shape, run);
+    let weight_slots = match layout {
+        WeightLayout::Nk => tile_cols * (depth / stage_run),
+        WeightLayout::Kn => {
+            let block = ColumnBlock::of(shape, out_per_block);
+            (tile_cols / block.cols) * (depth / block.deep)
+        }
+    };
+    depth.is_multiple_of(stage_run)
+        && (tile_rows * (depth / stage_run)).is_multiple_of(lane_count)
+        && weight_slots.is_multiple_of(lane_count)
+}
+
+/// How one slot of a `[K, N]` weight tile is staged: `cols` adjacent columns (one vector read of a `K` row; adjacent
+/// lanes adjacent in `N`, the weight's coalesced direction) by `deep` consecutive `K` values (one vector write of
+/// a column's `X`-major row). A fragment tile transposes the weight as it stages it, so a fragment lane loads its
+/// column's 16 depth values in two reads; four columns when the block's `out_per_block` columns are a multiple of
+/// four (an edge block is then wholly in range or wholly past it), else one. A scalar tile stages `K`-major, one
+/// value per slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) struct ColumnBlock {
+    pub(super) cols: usize,
+    pub(super) deep: usize,
+}
+
+impl ColumnBlock {
+    /// The vector width of a `[K, N]` block read and of an `X`-major column write: four 4-byte values, one
+    /// 16-byte read, and four 2-byte staged values, one 8-byte write.
+    const VECTOR: usize = 4;
+
+    pub(in super::super) const fn of(shape: LaunchShape, out_per_block: usize) -> Self {
+        match shape.micro.staged_major() {
+            StagedMajor::K => Self { cols: 1, deep: 1 },
+            StagedMajor::X => Self {
+                cols: if out_per_block.is_multiple_of(Self::VECTOR) {
+                    Self::VECTOR
+                } else {
+                    1
+                },
+                deep: Self::VECTOR,
+            },
+        }
+    }
+}
+
+/// The extents a tiled body's request fixes when it is generated: the contraction depth `K` and the outputs per
+/// block, the first two words of its metadata ([`super::META_K`], [`super::META_OUT_PER_BLOCK`]). The body still
+/// reads both from the metadata; these decide only what it emits (whole rounds, the `[K, N]` block width), and
+/// the request that carries them is the kernel's key.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TiledExtents {
+    pub(crate) k: usize,
+    pub(crate) out_per_block: usize,
+}
+
+impl TiledExtents {
+    /// The extents a tiled request's metadata names.
+    pub(crate) fn of_meta(generator: &'static str, meta: &[u32]) -> Result<Self, KernelGenError> {
+        match meta {
+            [k, out_per_block, ..] => Ok(Self {
+                k: *k as usize,
+                out_per_block: *out_per_block as usize,
+            }),
+            _ => Err(KernelGenError::Unsupported {
+                request: generator,
+                reason: "the tiled metadata starts with K and the outputs per block",
+            }),
+        }
+    }
+}
+
+/// A tiled schedule's launch shape, checked once before emission ([`stages_evenly`]).
+#[derive(Clone, Copy)]
+pub(crate) struct TiledLaunch {
+    pub(super) shape: LaunchShape,
+    pub(super) run: usize,
+    pub(super) layout: WeightLayout,
+    /// How a `[K, N]` weight tile is staged per slot.
+    pub(super) columns: ColumnBlock,
+    /// Whether `K` is a whole number of rounds: then no run, element or round of the loop reaches past `K` but the
+    /// one past the last that the pipeline issues and never uses, and the body emits no tail mask or clamp.
+    pub(super) whole_rounds: bool,
+}
+
+impl TiledLaunch {
+    /// The launch of a tiled `schedule` over a weight stored in `layout` whose operands are read at `precision`,
+    /// for a request of `extents`. A fragment schedule multiplies operands narrowed to its dtype, so the precision
+    /// must say that dtype.
+    pub(crate) fn of(
+        schedule: Schedule,
+        layout: WeightLayout,
+        precision: OperandPrecision,
+        extents: TiledExtents,
+        lds_bytes: u32,
+    ) -> Result<Self, KernelGenError> {
+        const GENERATOR: &str = "contraction_register_tiled";
+        let Some(tiling) = RegisterTiling::of(schedule) else {
+            return Err(KernelGenError::Unsupported {
+                request: GENERATOR,
+                reason: "an M > 1 contraction runs a tiled schedule",
+            });
+        };
+        let (shape, run) = (tiling.launch_shape(lds_bytes as usize), tiling.run());
+        if let MicroTile::Fragment(tile) = shape.micro
+            && precision.fragment_dtype() != Some(tile.dtype)
+        {
+            return Err(KernelGenError::Unsupported {
+                request: GENERATOR,
+                reason: "a fragment schedule needs operands narrowed to its dtype",
+            });
+        }
+        let run = run.get() as usize;
+        if !stages_evenly(shape, run, layout, extents.out_per_block) {
+            let (tile_rows, tile_cols) = shape.micro.output_tile(shape.owners.0, shape.owners.1);
+            return Err(KernelGenError::NotDivisible {
+                generator: GENERATOR,
+                dim: format!("staged slots of a {tile_rows}x{tile_cols} tile in runs of {run}"),
+                value: (tile_rows + tile_cols) * shape.depth,
+                divisor: shape.lane_count(),
+            });
+        }
+        Ok(Self {
+            shape,
+            run,
+            layout,
+            columns: ColumnBlock::of(shape, extents.out_per_block),
+            whole_rounds: extents.k.is_multiple_of(shape.depth),
+        })
+    }
+
+    /// The consecutive `K` values a lane stages at a time.
+    pub(crate) fn run(self) -> usize {
+        self.run
+    }
+
+    /// Whether operands and `Opaque` accumulator scratch share one packed `Ty::U32` LDS word pool.
+    pub(super) const fn alias_pool(self) -> bool {
+        self.shape.alias_scratch
+    }
+
+    /// Consecutive `K` values covered by one staged run slot (always even under `alias_pool`).
+    pub(super) const fn stage_run(self) -> usize {
+        staged_run_len(self.shape, self.run)
+    }
+
+    /// Runs per row of a staged run tile: a row's depth is `depth / stage_run` runs.
+    pub(super) fn runs_per_row(self) -> usize {
+        self.shape.depth / self.stage_run()
+    }
+
+    /// Runs of a staged run tile of `edge` rows each lane loads per round.
+    pub(super) fn slots(self, edge: usize) -> usize {
+        edge * self.runs_per_row() / self.shape.lane_count()
+    }
+}
+
+/// The LDS arrays: when `shape.alias_scratch`, one `Ty::U32` word pool of
+/// `max((a_tile.len + b_tile.len) / 2, scratch_words)` words; otherwise `[activation, weight]` of `staged_ty`
+/// followed by an `f32` scratch array when `spills` (`Opaque` fragment).
+pub(super) fn workgroup_locals(shape: LaunchShape, spills: bool) -> Vec<WorkgroupLocalDecl> {
+    let micro = shape.micro;
+    let [a_tile, b_tile] = shape.tiles();
+    if shape.alias_scratch {
+        debug_assert_eq!(a_tile.len % 2, 0, "fragment tile length is even");
+        debug_assert_eq!(b_tile.len % 2, 0, "fragment tile length is even");
+        let staged_words = (a_tile.len + b_tile.len) / 2;
+        let scratch_words = micro.scratch_words(shape.owners.0 * shape.owners.1);
+        return vec![WorkgroupLocalDecl {
+            elem_ty: Ty::U32,
+            len: staged_words.max(scratch_words) as u32,
+        }];
+    }
+    let mut locals: Vec<WorkgroupLocalDecl> = [a_tile.len, b_tile.len]
+        .into_iter()
+        .map(|len| WorkgroupLocalDecl {
+            elem_ty: micro.staged_ty(),
+            len: len as u32,
+        })
+        .collect();
+    if spills {
+        locals.push(WorkgroupLocalDecl {
+            elem_ty: Ty::F32,
+            len: micro.scratch_words(shape.owners.0 * shape.owners.1) as u32,
+        });
+    }
+    locals
+}

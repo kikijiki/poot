@@ -444,6 +444,7 @@ mod float_shift_tests {
                 activation_stored: None,
                 conversions,
             },
+            65_536,
         )
         .unwrap()
     }
@@ -524,6 +525,7 @@ mod float_shift_tests {
                 activation_stored: None,
                 conversions,
             },
+            65_536,
         )
         .unwrap();
         let metadata = [k as u32, out_rows as u32, 1, 0, 0];
@@ -1752,6 +1754,7 @@ mod contraction_tests {
                 activation_stored: None,
                 conversions: poot_target::RoundingConversions::NONE,
             },
+            65_536,
         )
         .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
 
@@ -1859,6 +1862,7 @@ mod contraction_tests {
                             activation_stored: None,
                             conversions,
                         },
+                        65_536,
                     )
                     .unwrap();
                     let metadata = [k as u32, out_per_block as u32, m as u32, 0, 0];
@@ -1916,6 +1920,7 @@ mod contraction_tests {
                         activation_stored: None,
                         conversions: poot_target::RoundingConversions::NONE,
                     },
+                    65_536,
                 )
                 .unwrap_err();
                 assert!(
@@ -1999,6 +2004,7 @@ mod contraction_tests {
                 activation_stored: None,
                 conversions: poot_target::RoundingConversions::NONE,
             },
+            65_536,
         );
         assert!(
             matches!(
@@ -2325,6 +2331,7 @@ mod contraction_tests {
                         activation_stored: None,
                         conversions: poot_target::RoundingConversions::NONE,
                     },
+                    65_536,
                 )
                 .unwrap_or_else(|error| panic!("{format:?}: {error}"));
                 body.verify().expect("the epilogue body verifies");
@@ -2396,6 +2403,7 @@ mod contraction_tests {
                     activation_stored: None,
                     conversions: poot_target::RoundingConversions::NONE,
                 },
+                65_536,
             )
             .unwrap_or_else(|error| panic!("{format:?}: {error}"));
             body.verify().expect("the epilogue body verifies");
@@ -2512,6 +2520,7 @@ mod contraction_tests {
                     activation_stored: None,
                     conversions: poot_target::RoundingConversions::NONE,
                 },
+                65_536,
             )
             .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
 
@@ -2568,6 +2577,7 @@ mod contraction_tests {
                         activation_stored: None,
                         conversions: poot_target::RoundingConversions::NONE,
                     },
+                    65_536,
                 )
                 .unwrap();
                 let _ = crate::unit_helpers::spv(&body, &format!("{name}_spv"));
@@ -2606,6 +2616,7 @@ mod contraction_tests {
                         activation_stored: None,
                         conversions: poot_target::RoundingConversions::NONE,
                     },
+                    65_536,
                 )
                 .unwrap();
                 let _ = crate::unit_helpers::spv(&body, &format!("{name}_spv"));
@@ -2633,6 +2644,7 @@ mod contraction_tests {
                     activation_stored: None,
                     conversions: poot_target::RoundingConversions::NONE,
                 },
+                65_536,
             )
             .unwrap();
             let _ = crate::unit_helpers::spv(&body, &format!("{name}_spv"));
@@ -2678,6 +2690,7 @@ mod contraction_tests {
                 activation_stored: None,
                 conversions: poot_target::RoundingConversions::NONE,
             },
+            65_536,
         )
         .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
         let dir = std::env::temp_dir()
@@ -2876,6 +2889,7 @@ mod contraction_tests {
                     activation_stored: None,
                     conversions: poot_target::RoundingConversions::NONE,
                 },
+                65_536,
             )
             .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
             let dir = std::env::temp_dir()
@@ -2998,6 +3012,7 @@ mod planar_contraction_tests {
                 activation_stored: None,
                 conversions: poot_target::RoundingConversions::NONE,
             },
+            65_536,
         )
         .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
 
@@ -3129,6 +3144,7 @@ mod planar_contraction_tests {
                     activation_stored: None,
                     conversions: poot_target::RoundingConversions::NONE,
                 },
+                65_536,
             )
             .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
 
@@ -3427,6 +3443,7 @@ mod rocm_tests {
                 activation_stored: None,
                 conversions: poot_target::RoundingConversions::NONE,
             },
+            65_536,
         )
         .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
         let words = pack_words(&bytes);
@@ -3709,6 +3726,7 @@ mod rocm_tests {
                     activation_stored: None,
                     conversions: poot_target::RoundingConversions::NONE,
                 },
+                65_536,
             )
             .unwrap_or_else(|error| panic!("{format:?}: {error}"));
             let words = pack_words(&bytes);
@@ -3803,6 +3821,7 @@ mod rocm_tests {
                             activation_stored: None,
                             conversions,
                         },
+                        65_536,
                     )
                     .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
                     let metadata = [k as u32, out_rows as u32, m as u32, 0, 0]; // [3] x_groups unused (unfolded), [4] tile_offset 0
@@ -3858,6 +3877,7 @@ mod rocm_tests {
                     activation_stored: None,
                     conversions: poot_target::RoundingConversions::NONE,
                 },
+                65_536,
             )
             .unwrap_or_else(|error| panic!("{:?}: packed_kernel: {error}", case.format));
             let metadata = [k as u32, case.out_rows as u32, case.m as u32, 0, 0]; // [3] x_groups unused (unfolded), [4] tile_offset 0
@@ -3921,6 +3941,7 @@ mod planar_wgpu_tests {
                     activation_stored: None,
                     conversions: poot_target::RoundingConversions::NONE,
                 },
+                65_536,
             )
             .unwrap_or_else(|error| panic!("{:?}: packed_kernel: {error}", case.format));
             assert_eq!(body.workgroup_size[0], lanes, "the case's lane grid");
@@ -4115,6 +4136,7 @@ mod ptx_tests {
                 activation_stored: None,
                 conversions: poot_target::RoundingConversions::NONE,
             },
+            65_536,
         )
         .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
         let kernel = compile_and_load(&name, &body);
@@ -4394,6 +4416,7 @@ mod planar_ptx_tests {
                 activation_stored: None,
                 conversions: poot_target::RoundingConversions::NONE,
             },
+            65_536,
         )
         .unwrap_or_else(|error| panic!("{format:?}: packed_kernel: {error}"));
         let kernel = compile_and_load(&name, &body);

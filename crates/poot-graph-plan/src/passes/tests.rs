@@ -1,4 +1,5 @@
 use super::dtype::transpose_is_noop;
+use super::test_only::canonicalize;
 use super::*;
 use crate::passes::cse_dce::dce_with_roots;
 use poot_graph_ir::Builder;
@@ -1239,7 +1240,7 @@ fn fuse_collapses_pointwise_chain() {
     let out = b.binary(ElementwiseBinOp::Mul, t, d).unwrap();
     let g = b.finish(out).unwrap();
     assert_eq!(g.eqns().len(), 2);
-    let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
+    let fg = fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
     assert_eq!(
         fg.eqns().len(),
         1,
@@ -1274,7 +1275,7 @@ fn fuse_fuses_a_multi_use_value_read_only_inside_the_region() {
     let v = b.binary(ElementwiseBinOp::Sub, t, d).unwrap();
     let out = b.binary(ElementwiseBinOp::Add, u, v).unwrap();
     let g = b.finish(out).unwrap();
-    let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
+    let fg = fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
     assert_eq!(fg.eqns().len(), 1, "t joins the region that reads it twice");
     assert!(matches!(&fg.eqns()[0].op, OpKind::Fused(r) if r.steps.len() == 4));
 }
@@ -1286,7 +1287,7 @@ fn fuse_does_not_wrap_a_singleton() {
     let (a, c) = (f(&b, &[3]), f(&b, &[3]));
     let out = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
     let g = b.finish(out).unwrap();
-    let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
+    let fg = fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
     assert_eq!(fg.eqns().len(), 1);
     assert!(matches!(fg.eqns()[0].op, OpKind::Binary(_)));
 }
@@ -1302,7 +1303,7 @@ fn fuse_collapses_exact_i32_pointwise_chain() {
         .binary_scalar(ElementwiseBinOp::GeU, sum, poot_graph_ir::Scalar::I32(-1))
         .unwrap();
     let g = b.finish(out).unwrap();
-    let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
+    let fg = fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
     assert_eq!(fg.eqns().len(), 1, "same-shape I32 Add+GeU should fuse");
     match &fg.eqns()[0].op {
         OpKind::Fused(region) => assert_eq!(region.steps.len(), 2),
@@ -1322,7 +1323,7 @@ fn fuse_i32_closed_dag_absorbs_non_escaping_multi_use() {
     let v = b.unary(ElementwiseUnOp::Not, t).unwrap();
     let out = b.select(u, v, t).unwrap();
     let g = b.finish(out).unwrap();
-    let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
+    let fg = fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
     assert_eq!(fg.eqns().len(), 1);
     match &fg.eqns()[0].op {
         OpKind::Fused(region) => {
@@ -1351,7 +1352,7 @@ fn fuse_float_select_is_a_step_of_a_float_region_with_the_condition_as_a_leaf() 
     let selected = b.select(cond, if_true, if_false).unwrap();
     let out = b.unary(ElementwiseUnOp::Neg, selected).unwrap();
     let g = b.finish(out).unwrap();
-    let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
+    let fg = fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
     assert_eq!(fg.eqns().len(), 1);
     let OpKind::Fused(region) = &fg.eqns()[0].op else {
         panic!("expected Fused, got {}", fg.eqns()[0].op.name());
@@ -1399,7 +1400,7 @@ fn fuse_keeps_a_float_select_out_of_row_regions() {
     let sum = b.reduce(RedOp::Sum, exp, 1, true).unwrap();
     let out = b.binary(ElementwiseBinOp::Div, exp, sum).unwrap();
     let g = b.finish(out).unwrap();
-    let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
+    let fg = fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
     let mut selects = 0;
     for eqn in fg.eqns() {
         match &eqn.op {
@@ -1438,7 +1439,7 @@ fn fuse_i32_pack_concat_keeps_shared_operands_in_one_region() {
     let high = b.binary(ElementwiseBinOp::Xor, shared, y).unwrap();
     let packed = b.concat(0, &[low, high]).unwrap();
     let g = b.finish(packed).unwrap();
-    let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
+    let fg = fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
     assert_eq!(fg.eqns().len(), 1);
     match &fg.eqns()[0].op {
         OpKind::Fused(region) => {
@@ -1463,7 +1464,7 @@ fn fuse_i32_pack_concat_absorbs_unit_last_axis_unpack_slices() {
     let masked = b.binary(ElementwiseBinOp::And, left, right).unwrap();
     let out = b.binary(ElementwiseBinOp::Or, masked, left).unwrap();
     let g = b.finish(out).unwrap();
-    let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
+    let fg = fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
     assert!(
         !fg.eqns()
             .iter()
@@ -1503,7 +1504,7 @@ fn fuse_i32_pack_concat_keeps_a_pinned_unpack_slice() {
     let masked = b.binary(ElementwiseBinOp::And, left, right).unwrap();
     let _keep = b.binary(ElementwiseBinOp::Or, masked, left).unwrap();
     let g = b.finish(left).unwrap();
-    let fg = fuse(&g, crate::RowOutputs::Multiple)
+    let fg = fuse(&g, crate::passes::RowOutputs::Multiple)
         .expect("pinned unpack slice must remain a produced graph output");
     assert_eq!(fg.result(), left.id());
     assert!(
@@ -1523,7 +1524,7 @@ fn fuse_does_not_cross_a_matmul_boundary() {
     let e = f(&b, &[1, 4]);
     let out = b.binary(ElementwiseBinOp::Add, m, e).unwrap();
     let g = b.finish(out).unwrap();
-    let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
+    let fg = fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
     // matmul stays; neither add fuses with anything (each is a singleton across the boundary).
     assert!(
         fg.eqns()
@@ -1544,7 +1545,7 @@ fn fuse_forms_a_rmsnorm_row_region() {
     let w = b.constant("w", TensorType::f32(vec![n])).unwrap();
     let out = rmsnorm(&b, x, w, 1e-6).unwrap();
     let g = b.finish(out).unwrap();
-    let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
+    let fg = fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
     let rows = fg
         .eqns()
         .iter()
@@ -1578,7 +1579,8 @@ fn fuse_forms_a_rmsnorm_row_region() {
 /// width rows go red with 1 column.
 #[test]
 fn fuse_forms_a_reduced_output_row_region_over_the_full_row() {
-    use crate::planner::{KernelChoice, Planned, plan_eqn_choice};
+    use crate::planner::test_only::plan_eqn_choice;
+    use crate::planner::{KernelChoice, Planned};
     use poot_graph_ir::Scalar;
     use poot_kernelgen::{KernelRequest, RowSpec};
     use poot_test_util::device_caps::default_caps_for;
@@ -1589,7 +1591,7 @@ fn fuse_forms_a_reduced_output_row_region_over_the_full_row() {
         caps: default_caps_for(backend),
     };
     let check = |name: &str, g: Graph| {
-        let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
+        let fg = fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
         assert_eq!(fg.eqns().len(), 1, "{name}: one region: {fg:?}");
         let eqn = &fg.eqns()[0];
         let OpKind::FusedRow(region) = &eqn.op else {
@@ -1670,7 +1672,7 @@ fn dce_keeps_the_projections_of_a_live_row_region() {
     let quantized = b.binary(ElementwiseBinOp::Div, x, scale).unwrap();
     let product = b.matmul(quantized, w).unwrap();
     let out = b.binary(ElementwiseBinOp::Mul, product, scale).unwrap();
-    let fused = fuse(&b.finish(out).unwrap(), crate::RowOutputs::Multiple).unwrap();
+    let fused = fuse(&b.finish(out).unwrap(), crate::passes::RowOutputs::Multiple).unwrap();
     let projections = |g: &Graph| {
         g.eqns()
             .iter()
@@ -1704,8 +1706,8 @@ fn fuse_is_idempotent() {
     let t = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
     let out = b.binary(ElementwiseBinOp::Mul, t, d).unwrap();
     let g = b.finish(out).unwrap();
-    let f1 = fuse(&g, crate::RowOutputs::Multiple).unwrap();
-    let f2 = fuse(&f1, crate::RowOutputs::Multiple).unwrap();
+    let f1 = fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
+    let f2 = fuse(&f1, crate::passes::RowOutputs::Multiple).unwrap();
     assert_eq!(f1.eqns().len(), f2.eqns().len());
 }
 
@@ -1805,7 +1807,7 @@ fn fuse_collapses_the_reshape_after_eliding_a_noop_transpose() {
     let t = b.transpose(r1, vec![0, 2, 1, 3]).unwrap(); // [1,4,1,8] - no-op at seq 1
     let out = b.reshape(t, vec![1, 4, 8]).unwrap();
     let g = b.finish(out).unwrap();
-    let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
+    let fg = fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
     assert!(
         !fg.eqns()
             .iter()
@@ -2042,7 +2044,7 @@ fn fusion_pins_validation_packet_values() {
     )
     .unwrap();
 
-    let transformed = fuse(&graph, crate::RowOutputs::Multiple).unwrap();
+    let transformed = fuse(&graph, crate::passes::RowOutputs::Multiple).unwrap();
     assert!(
         transformed.eqns().iter().any(|eqn| eqn.out == witness.id()),
         "the validation root must not be absorbed into its consumer"
@@ -2799,7 +2801,7 @@ fn card533_optimize_passes_keep_witness_outputs() {
         ("fuse_contraction_epilogues", |g| {
             fuse_contraction_epilogues(g, |_, _| true)
         }),
-        ("fuse", |g| fuse(g, crate::RowOutputs::Multiple)),
+        ("fuse", |g| fuse(g, crate::passes::RowOutputs::Multiple)),
     ];
     for (name, pass) in passes {
         let transformed = pass(&graph).unwrap();
@@ -2831,7 +2833,7 @@ fn card533_pass_numerics_are_read_off_the_produced_ops() {
     let sum = b.binary(ElementwiseBinOp::Add, product, y).unwrap();
     let graph = b.finish(sum).unwrap();
 
-    let fused = fuse(&graph, crate::RowOutputs::Multiple).unwrap();
+    let fused = fuse(&graph, crate::passes::RowOutputs::Multiple).unwrap();
     assert!(
         fused
             .eqns()
@@ -2889,9 +2891,7 @@ fn card533_unfused_decode_matmul_is_not_bit_exact() {
 // oracle-unchanged half of the near-miss/head-dim checks) lives in the integration test
 // `crates/poot-graph-ir/tests/transform_soundness.rs`, which cannot see these `pub(super)` items
 // (it's a separate crate - see that file's header for why it has to be one).
-use super::attention_match::{
-    AttentionDecline, RopeDecline, canonicalize, match_attention, match_rope_core,
-};
+use super::attention_match::{AttentionDecline, RopeDecline, match_attention, match_rope_core};
 use super::guard_witness::producer_map;
 
 fn output_eqn(g: &Graph) -> &Eqn {
@@ -4141,7 +4141,7 @@ fn closed_diamond_activations_fuse_into_contraction_epilogue() {
     };
     let check_single_epilogue = |name: &str, traced: &Graph| {
         let after_epilogue = fuse_contraction_epilogues(traced, |_, _| true).unwrap();
-        let after_fuse = fuse(&after_epilogue, crate::RowOutputs::Multiple).unwrap();
+        let after_fuse = fuse(&after_epilogue, crate::passes::RowOutputs::Multiple).unwrap();
         let epilogues = epilogues_of(&after_fuse);
         let standalone_fused = after_fuse
             .eqns()
@@ -4223,7 +4223,7 @@ fn closed_diamond_activations_fuse_into_contraction_epilogue() {
     let out = ops::swiglu(&b, gate, up).unwrap();
     let swiglu_graph = b.finish(out).unwrap();
     let after_epilogue = fuse_contraction_epilogues(&swiglu_graph, |_, _| true).unwrap();
-    let after_fuse = fuse(&after_epilogue, crate::RowOutputs::Multiple).unwrap();
+    let after_fuse = fuse(&after_epilogue, crate::passes::RowOutputs::Multiple).unwrap();
     let epilogues = epilogues_of(&after_fuse);
     assert_eq!(
         epilogues.len(),
@@ -4312,7 +4312,7 @@ fn closed_diamond_epilogue_metamorphic_commuted_and_near_miss_refusal() {
         let traced = b.finish(out).unwrap();
         let fused = fuse(
             &fuse_contraction_epilogues(&traced, |_, _| true).unwrap(),
-            crate::RowOutputs::Multiple,
+            crate::passes::RowOutputs::Multiple,
         )
         .unwrap();
         assert_eq!(
@@ -4347,7 +4347,7 @@ fn closed_diamond_epilogue_metamorphic_commuted_and_near_miss_refusal() {
         let traced = b.finish(out).unwrap();
         let fused = fuse(
             &fuse_contraction_epilogues(&traced, |_, _| true).unwrap(),
-            crate::RowOutputs::Multiple,
+            crate::passes::RowOutputs::Multiple,
         )
         .unwrap();
         assert_eq!(

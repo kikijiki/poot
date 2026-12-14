@@ -7,6 +7,8 @@
 
 pub mod parity_fixtures;
 pub mod pipeline;
+pub mod qwen4_35b_a3b;
+pub mod routed_prefill_unguarded;
 pub mod weight_map_rows;
 
 /// The options the rows compile with unless a row states its own: exact matmuls under the standard limits.

@@ -99,27 +99,21 @@ pub use types::{
     Binding, Dispatch, Launch, Plan, PlanError, ScratchId, Sink, Source, ValueStorage,
 };
 
-// Card 626 (SC-001): `compile` alone runs the graph passes in production - `passes` is a private module, so a
-// default build has no way to name or sequence one. Gated here (ADR-0113 point 3: no forwarder, consumers
-// call the real thing through this feature edge) because pass-soundness and plan-shape tests across the
-// workspace drive an individual pass directly.
+// Card 626 / R2-A2-004: `compile` alone runs the graph passes in production and in cross-crate tests;
+// `passes` and the per-equation planner entries (`plan_eqn*`) stay crate-private. Only the error, decline
+// and inspection types external tests match on sit behind `test-support`.
 #[cfg(any(test, feature = "test-support"))]
 pub use {
-    compile::{AdmissionError, ArtifactGranularity, ExpansionError, GraphResource},
-    device_validation::{DeviceWitnessRejection, ResourceRefusal},
+    compile::{AdmissionError, ArtifactGranularity},
+    device_validation::DeviceWitnessRejection,
     imported::{AssetEntry, MANIFEST, ProbeKernel},
-    packed_block_float::{PACKED_LOWERING, PackedLoweringRow},
+    packed_block_float::PACKED_LOWERING,
     passes::{
-        AttentionDecline, FusionDecline, FusionDeclineReason, LegalizeError, PackedConst,
-        PackedLayout, RopeDecline, RoutedExpertSite, RowOutputs, ShardError, ShardedGraph,
-        canonicalize, collapse_reshape_chains, cse, dce, declare_operand_precision,
-        elide_noop_transposes, flash_attention, fold_iota, fuse, legalize,
-        recognize_packed_contractions, recognize_packed_row_gathers, rope_fusion,
-        routed_expert_sites, slice_of_concat, with_operand_precision,
+        AttentionDecline, FusionDeclineReason, LegalizeError, PackedConst, PackedLayout, ShardError,
     },
-    planner::{NoDispatch, plan_eqn, plan_eqn_choice, plan_eqn_views},
+    planner::NoDispatch,
     predicates::{ViewBinding, compute_views},
-    register_feedback::{FakeCompiledRegisters, FakeVerdict},
+    test_support::FakeCompiledRegisters,
     types::{DispatchPlan, PlanKind},
 };
 
@@ -134,3 +128,5 @@ mod tests_contraction_parity;
 pub mod test_support;
 #[cfg(test)]
 mod unit_helpers;
+#[cfg(test)]
+mod unit_tests;

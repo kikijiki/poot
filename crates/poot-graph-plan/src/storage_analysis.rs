@@ -457,7 +457,7 @@ mod value_storage_tests {
     use poot_tensor::DType;
 
     use super::{GraphStorage, Plan};
-    use crate::planner::plan_eqn;
+    use crate::planner::test_only::plan_eqn;
     use poot_target::ElementKind;
 
     /// The public `plan_value_storage` entry point was deleted (Card 626; its only callers were the

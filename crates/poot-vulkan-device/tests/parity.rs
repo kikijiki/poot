@@ -792,3 +792,244 @@ fn fused_row_rmsnorm_fast_schedule_matches_eval_on_vulkan() {
     poot_executor_parity::fused_row::run_fused_row_parity(exec.as_mut(), t)
         .unwrap_or_else(|e| panic!("{e}"));
 }
+
+/// POOT-1758 SC-001 (Vulkan): multi-workgroup parallel `ExpertGroup` at `(M = 10,240, E = 512,
+/// block = 32)` (40 workgroups), plus `(M = 512, E = 8)` and `(M = 1,024, E = 64)` with empty
+/// buckets and out-of-range ids, matches the CPU reference bit-identically under Vulkan validation.
+#[test]
+fn parallel_expert_group_10240x512_matches_cpu_reference_on_vulkan() {
+    use poot_eval::test_support::StepFixture;
+    use poot_graph_ir::{Builder, ExpertGrouping, Slot, TensorType};
+    use poot_tensor::DType;
+
+    let Some((mut exec, target)) = vulkan() else {
+        return;
+    };
+    let cpu_reference = |ids: &[i32], experts: usize, block: usize| -> Vec<i32> {
+        let layout = ExpertGrouping {
+            rows: ids.len(),
+            experts,
+            block,
+        };
+        let bucket = |id: i32| {
+            usize::try_from(id)
+                .ok()
+                .filter(|&e| e < experts)
+                .unwrap_or(experts)
+        };
+        let (mut order, mut tiles) = (Vec::new(), Vec::new());
+        for b in 0..=experts {
+            let rows: Vec<i32> = (0..ids.len())
+                .filter(|&r| bucket(ids[r]) == b)
+                .map(|r| r as i32)
+                .collect();
+            for chunk in rows.chunks(block) {
+                order.extend_from_slice(chunk);
+                order.resize(order.len() + block - chunk.len(), ids.len() as i32);
+                tiles.push(b as i32);
+            }
+        }
+        order.resize(layout.positions(), ids.len() as i32);
+        tiles.resize(layout.tiles(), experts as i32);
+        order.extend(tiles);
+        order
+    };
+
+    for (rows, experts, block) in [(512, 8, 4), (1024, 64, 16), (10_240, 512, 32)] {
+        let ids: Vec<i32> = (0..rows)
+            .map(|r| match r {
+                0 => -1,
+                19 => experts as i32,
+                300 => i32::MIN,
+                511 => i32::MAX,
+                _ => {
+                    let raw: usize = (r * 13 + 7) % experts;
+                    let adjusted = if raw.is_multiple_of(5) {
+                        (raw + 1) % experts
+                    } else {
+                        raw
+                    };
+                    adjusted as i32
+                }
+            })
+            .collect();
+        let b = Builder::for_tests();
+        let ids_in = b
+            .slot_named(
+                Slot::Activation,
+                "ids",
+                TensorType::new(vec![rows], DType::I32),
+            )
+            .unwrap();
+        let out = b.expert_group(ids_in, experts, block).unwrap();
+        let graph = b.finish(out).unwrap();
+        let key = graph.meta(ids_in.id()).slot_key().unwrap().clone();
+        let step = || {
+            vec![StepFixture {
+                key: key.clone(),
+                tensor: HostTensor::i32(vec![rows], ids.clone()),
+            }]
+        };
+        let fixture = Fixture {
+            name: "parallel_expert_group",
+            graph,
+            store: poot_quant::weights::WeightStoreBuilder::new().build(),
+            steps: vec![step(), step()],
+        };
+        let staged = poot_executor_parity::staged(&fixture, target);
+        let eg_dispatches = staged
+            .stages()
+            .flat_map(|(_, _, p)| p.planned())
+            .find_map(|(eqn, plan)| match (&eqn.op, plan) {
+                (
+                    poot_graph_ir::OpKind::ExpertGroup { .. },
+                    poot_graph_plan::Plan::Dispatches(d),
+                ) => Some(d.len()),
+                _ => None,
+            })
+            .expect("ExpertGroup dispatches");
+        assert_eq!(eg_dispatches, 3, "M={rows} E={experts} must use 3 stages");
+
+        let expected = cpu_reference(&ids, experts, block);
+        let outputs = poot_executor_parity::run_outputs(exec.as_mut(), target, &fixture)
+            .unwrap_or_else(|e| panic!("M={rows} E={experts}: {e}"));
+        for (step_idx, got) in outputs.iter().enumerate() {
+            assert_eq!(
+                got.as_i32().expect("ExpertGroup output is I32"),
+                expected.as_slice(),
+                "Vulkan parallel ExpertGroup mismatch for M={rows}, E={experts}, block={block}, step={step_idx}"
+            );
+        }
+    }
+}
+
+/// POOT-1758 (Vulkan): wide (`workgroup_x = 256`) 4-element vectorized (`VectorLoad`/`VectorStore`)
+/// elementwise (`Binary(Mul)` with inner broadcast) and data movement (`Transpose`, `Gather`) over
+/// `>= 1M` elements execute cleanly under Vulkan validation and match CPU bit-for-bit.
+#[test]
+fn wide_vectorized_movement_and_elementwise_match_cpu_on_vulkan() {
+    use poot_eval::test_support::StepFixture;
+    use poot_graph_ir::{Builder, ElementwiseBinOp, Slot, TensorType};
+    use poot_tensor::DType;
+
+    let Some((mut exec, target)) = vulkan() else {
+        return;
+    };
+
+    // 1. [1024, 1024] * [1024, 1] -> FloatVec4 with workgroup_x = 256.
+    let rows = 1024usize;
+    let cols = 1024usize;
+    let n = rows * cols;
+    let a: Vec<f32> = (0..n).map(|i| ((i % 97) as f32) * 0.25 - 12.0).collect();
+    let w: Vec<f32> = (0..rows).map(|r| ((r % 13) as f32) * 0.5 + 0.5).collect();
+    let b = Builder::for_tests();
+    let a_in = b
+        .slot_named(Slot::Activation, "a", TensorType::f32(vec![rows, cols]))
+        .unwrap();
+    let w_in = b
+        .slot_named(Slot::Activation, "w", TensorType::f32(vec![rows, 1]))
+        .unwrap();
+    let y = b.binary(ElementwiseBinOp::Mul, a_in, w_in).unwrap();
+    let g = b.finish(y).unwrap();
+    let a_key = g.meta(a_in.id()).slot_key().unwrap().clone();
+    let w_key = g.meta(w_in.id()).slot_key().unwrap().clone();
+    let fixture = Fixture {
+        name: "vec4_mul_1m",
+        graph: g,
+        store: poot_quant::weights::WeightStoreBuilder::new().build(),
+        steps: vec![vec![
+            StepFixture {
+                key: a_key,
+                tensor: HostTensor::f32(vec![rows, cols], a.clone()),
+            },
+            StepFixture {
+                key: w_key,
+                tensor: HostTensor::f32(vec![rows, 1], w.clone()),
+            },
+        ]],
+    };
+    let bodies = dispatched_bodies(&fixture, target);
+    assert_eq!(bodies[0].0.workgroup_size[0], 256);
+    assert_eq!(bodies[0].1[0], (n / 4) as u32);
+    let outputs = poot_executor_parity::run_outputs(exec.as_mut(), target, &fixture).unwrap();
+    let got = outputs[0].as_f32().unwrap();
+    for (r, &wr) in w.iter().enumerate() {
+        for c in 0..cols {
+            let idx = r * cols + c;
+            assert_eq!(got[idx], a[idx] * wr, "vec4 mul at [{r},{c}]");
+        }
+    }
+
+    // 2. Outer transpose [256, 4, 1024] -> [4, 256, 1024] (1,048,576 elements) via vec4 Copy.
+    let b = Builder::for_tests();
+    let x_in = b
+        .slot_named(Slot::Activation, "x", TensorType::f32(vec![256, 4, 1024]))
+        .unwrap();
+    let y = b.transpose(x_in, vec![1, 0, 2]).unwrap();
+    let g = b.finish(y).unwrap();
+    let x_key = g.meta(x_in.id()).slot_key().unwrap().clone();
+    let fixture = Fixture {
+        name: "vec4_transpose_1m",
+        graph: g,
+        store: poot_quant::weights::WeightStoreBuilder::new().build(),
+        steps: vec![vec![StepFixture {
+            key: x_key,
+            tensor: HostTensor::f32(vec![256, 4, 1024], a.clone()),
+        }]],
+    };
+    let bodies = dispatched_bodies(&fixture, target);
+    assert_eq!(bodies[0].0.workgroup_size[0], 256);
+    assert_eq!(bodies[0].1[0], (n / 4) as u32);
+    let outputs = poot_executor_parity::run_outputs(exec.as_mut(), target, &fixture).unwrap();
+    let got = outputs[0].as_f32().unwrap();
+    for i in 0..4 {
+        for j in 0..256 {
+            let dst_off = (i * 256 + j) * 1024;
+            let src_off = (j * 4 + i) * 1024;
+            assert_eq!(&got[dst_off..dst_off + 1024], &a[src_off..src_off + 1024]);
+        }
+    }
+
+    // 3. Large Gather [1024, 1024] indexed by [1024] rows via vec4 Gather.
+    let idx_data: Vec<i32> = (0..1024i32).map(|r| (r * 37 + 11) % 1024).collect();
+    let b = Builder::for_tests();
+    let src_in = b
+        .slot_named(Slot::Activation, "src", TensorType::f32(vec![1024, 1024]))
+        .unwrap();
+    let idx_in = b
+        .slot_named(
+            Slot::Activation,
+            "idx",
+            TensorType::new(vec![1024], DType::I32),
+        )
+        .unwrap();
+    let y = b.gather(src_in, 0, idx_in).unwrap();
+    let g = b.finish(y).unwrap();
+    let src_key = g.meta(src_in.id()).slot_key().unwrap().clone();
+    let idx_key = g.meta(idx_in.id()).slot_key().unwrap().clone();
+    let fixture = Fixture {
+        name: "vec4_gather_1m",
+        graph: g,
+        store: poot_quant::weights::WeightStoreBuilder::new().build(),
+        steps: vec![vec![
+            StepFixture {
+                key: src_key,
+                tensor: HostTensor::f32(vec![1024, 1024], a.clone()),
+            },
+            StepFixture {
+                key: idx_key,
+                tensor: HostTensor::i32(vec![1024], idx_data.clone()),
+            },
+        ]],
+    };
+    let bodies = dispatched_bodies(&fixture, target);
+    assert_eq!(bodies[0].0.workgroup_size[0], 256);
+    assert_eq!(bodies[0].1[0], (n / 4) as u32);
+    let outputs = poot_executor_parity::run_outputs(exec.as_mut(), target, &fixture).unwrap();
+    let got = outputs[0].as_f32().unwrap();
+    for (row, &src_row) in idx_data.iter().enumerate() {
+        let src_off = src_row as usize * 1024;
+        let dst_off = row * 1024;
+        assert_eq!(&got[dst_off..dst_off + 1024], &a[src_off..src_off + 1024]);
+    }
+}

@@ -713,14 +713,14 @@ fn gather_axis0_rocm_matches_cpu() {
     );
 }
 
-/// A `Gather` over an I32 const table whose words need all 32 bits ([`poot_eval::test_support::i32_table_gather`])
+/// A `Gather` over an I32 const table whose words need all 32 bits ([`poot_executor_parity::i32_table_gather`])
 /// returns the table's words exactly on ROCm: the table is stored as raw I32.
 ///
 /// Mutation: type the I32 table through `Ty::F32` in `movement_storage`; the output is the table rounded
 /// through F32 and this row goes red.
 #[test]
 fn i32_table_gather_is_exact_beyond_f32_rocm() {
-    use poot_eval::test_support::i32_table_gather as fixture;
+    use poot_executor_parity::i32_table_gather as fixture;
 
     let Some((target, mut rocm)) = try_rocm() else {
         return;

@@ -30,10 +30,10 @@ use crate::contraction::{
 };
 use crate::data_movement::{
     LaneStorage, MovementOp, MovementRead, MovementSpec, UpdateIndex, UpdateSliceAxisChunk,
-    arg_top_k_dt, expert_group, expert_group_lanes, gather_axis_chunk_body, movement_body, rope_dt,
-    scatter_update_mask_body, scatter_update_place_body, update_slice_axis_mask_body,
-    update_slice_axis_place_body, update_slice_mask_body, update_slice_merge_body,
-    update_slice_place_body,
+    arg_top_k_dt, expert_group, expert_group_histogram, expert_group_lanes, expert_group_prefix,
+    expert_group_scatter, gather_axis_chunk_body, movement_body, rope_dt, scatter_update_mask_body,
+    scatter_update_place_body, update_slice_axis_mask_body, update_slice_axis_place_body,
+    update_slice_mask_body, update_slice_merge_body, update_slice_place_body,
 };
 use crate::elementwise::{
     ELEMENTWISE_2D_WORKGROUP_SIZE, cast_bf16_to_f32, cast_f16_to_f32, cast_f32_to_bf16,
@@ -43,7 +43,8 @@ use crate::error::BodyStage;
 use crate::fp8::{e4m3fn_packed_to_f32, f32_to_e4m3fn_packed};
 use crate::fused::{
     FusedInput, FusedKernel, FusedScalarOp, LeafTy, RowGrid, RowKernel, fused_i32_views_grid,
-    fused_i32_views_grid_pack, fused_row_parallel_views, fused_views, pointwise_size, row_size,
+    fused_i32_views_grid_pack, fused_row_parallel_views, fused_views, fused_views_vec4,
+    pointwise_size, row_size,
 };
 use crate::gemv::attn_scores_v_gemv_lds;
 use crate::greedy_pick::{greedy_pick_chunk_body, greedy_pick_whole_body};

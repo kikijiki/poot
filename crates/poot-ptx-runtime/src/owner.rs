@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use cudarc::driver::{DriverError, sys};
 
+#[cfg(not(test))]
 use super::driver::CudaDriver;
+use super::driver::driver_handle;
 use super::error::PtxError;
 use super::stream::CommandStream;
 
@@ -23,13 +25,13 @@ fn current_before_owner_release(
 /// significant: CUDA reports success when no context is current, and restoration must pass a null context to
 /// unbind the temporary owner.
 pub(crate) struct CurrentContextGuard {
-    driver: Arc<dyn CudaDriver>,
+    driver: driver_handle::Handle,
     prior: Option<Option<sys::CUcontext>>,
 }
 
 impl CurrentContextGuard {
     pub(crate) fn activate(
-        driver: &Arc<dyn CudaDriver>,
+        driver: &driver_handle::Handle,
         owner: sys::CUcontext,
     ) -> Result<Self, ContextActivationError> {
         let prior = driver
@@ -46,7 +48,7 @@ impl CurrentContextGuard {
             });
         }
         Ok(Self {
-            driver: Arc::clone(driver),
+            driver: driver.clone(),
             prior: Some(prior),
         })
     }
@@ -78,7 +80,11 @@ impl CurrentContextGuard {
 }
 
 impl ContextActivationError {
-    fn prepare_owner_release(&self, driver: &dyn CudaDriver, owner: sys::CUcontext) -> bool {
+    fn prepare_owner_release(
+        &self,
+        driver: driver_handle::DriverRef<'_>,
+        owner: sys::CUcontext,
+    ) -> bool {
         let Some(prior) = self.restored_prior else {
             return false;
         };
@@ -142,7 +148,7 @@ impl OwnerCounters {
 }
 
 pub(crate) struct PtxOwner {
-    pub(crate) driver: Arc<dyn CudaDriver>,
+    pub(crate) driver: driver_handle::Handle,
     pub(crate) device: sys::CUdevice,
     pub(crate) ctx: sys::CUcontext,
     pub(crate) stream: CommandStream,
@@ -216,11 +222,11 @@ impl PtxOwner {
 
     pub(crate) fn with_current<T>(
         &self,
-        operation: impl FnOnce(&dyn CudaDriver) -> Result<T, DriverError>,
+        operation: impl FnOnce(driver_handle::DriverRef<'_>) -> Result<T, DriverError>,
     ) -> Result<T, PtxError> {
         self.ensure_healthy()?;
         let guard = self.current_guard()?;
-        let result = operation(self.driver.as_ref());
+        let result = operation(driver_handle::as_driver(&self.driver));
         guard.restore()?;
         result.map_err(|error| self.observe(error))
     }
@@ -250,7 +256,7 @@ impl Drop for PtxOwner {
 }
 
 pub(crate) fn construct_owner(
-    driver: Arc<dyn CudaDriver>,
+    driver: driver_handle::Handle,
     device: sys::CUdevice,
     retain: impl FnOnce() -> Result<sys::CUcontext, PtxError>,
     create_stream: impl FnOnce() -> Result<sys::CUstream, PtxError>,
@@ -259,7 +265,7 @@ pub(crate) fn construct_owner(
     let guard = match CurrentContextGuard::activate(&driver, ctx) {
         Ok(guard) => guard,
         Err(error) => {
-            if error.prepare_owner_release(driver.as_ref(), ctx) {
+            if error.prepare_owner_release(driver_handle::as_driver(&driver), ctx) {
                 driver.release_primary(device);
             }
             return Err(PtxError::Driver(error.source));

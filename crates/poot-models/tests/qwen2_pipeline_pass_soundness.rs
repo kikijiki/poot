@@ -6,7 +6,6 @@
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::OpKind;
 use poot_graph_ir::{Graph, Slot, Storage, ValueId};
-use poot_graph_plan::{cse, fuse};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
 use poot_tensor::HostTensor;
@@ -75,12 +74,22 @@ fn bind_decode(g: &Graph, token: i32, pos: i32) -> HashMap<ValueId, HostTensor> 
     inputs
 }
 
+fn compiled(g: &Graph) -> Graph {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+    .expect("compile qwen2 decode graph")
+}
+
 #[test]
 fn cse_preserves_results() {
-    // CSE only removes redundant identical computations, so eval(cse(g)) is bit-identical to eval(g).
+    // Full compile pipeline (including CSE) preserves results bit-identically under MatmulPrecision::Exact.
     let pos = 3usize;
     let g = decode_graph(&tiny_qwen2(), 8);
-    let c = cse(&g).unwrap();
+    let c = compiled(&g);
     assert!(c.eqns().len() < g.eqns().len());
 
     let inputs = bind_decode(&g, 5, pos as i32);
@@ -115,12 +124,12 @@ fn cse_preserves_results() {
 
 #[test]
 fn fuse_preserves_qwen2_results_and_shrinks() {
-    // G5 executor-equivalence oracle on a real decomposition: eval(fuse(g)) is bit-identical to eval(g) on the tiny qwen2
-    // decode graph, with fewer eqns, and both fusion kinds fired: pointwise Fused regions (rope / residual chains) and
+    // G5 executor-equivalence oracle on a real decomposition: eval(compile(g)) is bit-identical to eval(g) on the tiny qwen2
+    // decode graph, with fewer eqns, and both fusion kinds fired: pointwise Fused regions and
     // reduction-rooted FusedRow regions (each layer's RMSNorm + softmax).
     let pos = 3usize;
     let g = decode_graph(&tiny_qwen2(), 8);
-    let fg = fuse(&g, poot_graph_plan::RowOutputs::Multiple).unwrap();
+    let fg = compiled(&g);
     assert!(
         fg.eqns().len() < g.eqns().len(),
         "fusion should drop eqns: {} -> {}",

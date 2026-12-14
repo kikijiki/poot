@@ -4,10 +4,9 @@
 //! failures are what the scripts prove, not machine code. No Peano or IRON driver is installed on the dev
 //! box, and a script is not a driver. A test that needs numerical execution or hardware is a device row, not
 //! one that uses this.
-
-mod judge;
-
-pub use judge::worst_against;
+//!
+//! Retained in `poot-npu` because `stack_pin`/`aie_pin`/scripted-driver builders read private
+//! `crate::aie_compile` and `crate::aie_recipe` types and package-local `.pin` files.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

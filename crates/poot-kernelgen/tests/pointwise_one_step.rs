@@ -365,3 +365,296 @@ fn mixed_width_operands_are_refused() {
     );
     assert!(refused.is_err(), "{refused:?}");
 }
+
+/// POOT-1758: 4-element vectorized `PointwiseForm::FloatVec4` and `MovementSpec::vectorized()`
+/// kernels match scalar references bit-for-bit on the kernel-IR interpreter, pass `spirv-val`, and
+/// emit 128-bit `ld.global.v4` / `st.global.v4` on NVPTX; unaligned layouts are rejected cleanly.
+#[test]
+fn vec4_pointwise_and_movement_match_scalar_and_validate_spirv_and_ptx() {
+    use poot_kernelgen::{
+        Fold, FusedKernel, KernelRequest, LaneStorage, MovementOp, MovementRead, MovementSpec,
+        PointwiseForm, PointwiseSpec, ScalarStep, StepId, ViewOperand,
+    };
+
+    let caps = poot_test_util::device_caps::wgpu_rdna3_igpu();
+    let limits = poot_kernelgen::BodyLimits {
+        max_instructions: std::num::NonZeroUsize::new(1 << 20).unwrap(),
+        max_locals: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+    };
+    let dir = std::env::temp_dir().join("poot-kernelgen-vec4-movement-pointwise");
+    std::fs::create_dir_all(&dir).unwrap();
+    poot_test_util::toolchain::require_tools(&["llc"]);
+    if std::env::var_os("POOT_REQUIRE_PTX").is_none() {
+        poot_test_util::toolchain::require_tools(&["spirv-val"]);
+    }
+    let has_spirv_val = std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok();
+    if !has_spirv_val {
+        poot_test_util::skip_report("poot-kernelgen", &"spirv-val not on PATH");
+    }
+
+    let check_codegen = |name: &str, body: &Body| {
+        body.verify()
+            .unwrap_or_else(|e| panic!("{name} failed kernel-ir verify: {e}"));
+        let spv_path =
+            poot_codegen::artifact_path(&dir, name, poot_codegen::CodegenTarget::SpirvVulkan);
+        poot_codegen::compile(body, poot_codegen::CodegenTarget::SpirvVulkan, &spv_path)
+            .unwrap_or_else(|e| panic!("{name} SPIR-V compile failed: {e}"));
+        if has_spirv_val {
+            for args in [
+                ["--target-env", "vulkan1.2", "--relax-block-layout"].as_slice(),
+                ["--target-env", "vulkan1.3"].as_slice(),
+            ] {
+                let v = std::process::Command::new("spirv-val")
+                    .args(args)
+                    .arg(&spv_path)
+                    .output()
+                    .unwrap();
+                assert!(
+                    v.status.success(),
+                    "{name} spirv-val ({args:?}) failed:\n{}",
+                    String::from_utf8_lossy(&v.stderr)
+                );
+            }
+        }
+        let ptx_path = poot_codegen::artifact_path(&dir, name, poot_codegen::CodegenTarget::Nvptx);
+        poot_codegen::compile(body, poot_codegen::CodegenTarget::Nvptx, &ptx_path)
+            .unwrap_or_else(|e| panic!("{name} NVPTX compile failed: {e}"));
+        let ptx = std::fs::read_to_string(&ptx_path).unwrap();
+        assert!(
+            ptx.contains("st.global.v4"),
+            "{name} NVPTX should emit 128-bit vector store:\n{ptx}"
+        );
+    };
+
+    // 1. Fused vec4 pointwise: `-(a * w_bcast + 1.5)` over [2, 3, 8] with inner-broadcast w [2, 3, 1].
+    let out_shape = vec![2, 3, 8];
+    let out_numel = 48usize;
+    let leaves = vec![
+        ViewOperand {
+            shape: out_shape.clone(),
+            layout: Layout::contiguous(&out_shape),
+        },
+        ViewOperand {
+            shape: vec![2, 3, 1],
+            layout: Layout::contiguous(&[2, 3, 1]),
+        },
+    ];
+    let fused_k = FusedKernel {
+        leaf_tys: vec![LeafTy::F32, LeafTy::F32],
+        steps: vec![
+            ScalarStep {
+                op: FusedScalarOp::Binary(BinOp::Mul),
+                inputs: vec![
+                    FusedInput::Leaf(LeafId::new(0)),
+                    FusedInput::Leaf(LeafId::new(1)),
+                ],
+            },
+            ScalarStep {
+                op: FusedScalarOp::Binary(BinOp::Add),
+                inputs: vec![FusedInput::Step(StepId::new(0)), FusedInput::Lit(1.5)],
+            },
+            ScalarStep {
+                op: FusedScalarOp::Unary(UnOp::Neg),
+                inputs: vec![FusedInput::Step(StepId::new(1))],
+            },
+        ],
+        output: FusedInput::Step(StepId::new(2)),
+    };
+    assert!(PointwiseSpec::supports_vec4(&out_shape, &leaves, &fused_k));
+    let pw_gen = poot_kernelgen::generate(
+        &KernelRequest::Pointwise(PointwiseSpec {
+            out_shape: out_shape.clone(),
+            numel: out_numel,
+            leaves: leaves.clone(),
+            kernel: fused_k,
+            form: PointwiseForm::FloatVec4 {
+                fold: Fold::new_for_elements(out_numel, out_numel / 4, false, &caps),
+            },
+        }),
+        &caps,
+        &limits,
+    )
+    .unwrap();
+    check_codegen("pw_vec4", &pw_gen.body);
+    let a: Vec<f32> = (0..out_numel).map(|i| (i as f32) * 0.25 - 3.0).collect();
+    let w: Vec<f32> = (0..6).map(|i| (i as f32) + 0.5).collect();
+    let got = run_f32(
+        &pw_gen.body,
+        groups_for(&pw_gen.body, out_numel / 4),
+        &[&a, &w],
+        out_numel,
+    );
+    let want: Vec<f32> = (0..out_numel).map(|i| -(a[i] * w[i / 8] + 1.5)).collect();
+    assert_eq!(got, want, "vec4 fused pointwise with inner broadcast");
+
+    // 2. Movement Copy (outer transpose [3, 2, 8] -> [2, 3, 8]) via VectorLoad + VectorStore.
+    let trans_spec = MovementSpec::new(
+        LaneStorage::Elements { carrier: Ty::F32 },
+        vec![2, 3, 8],
+        MovementOp::Copy {
+            source: vec![3, 2, 8],
+            from: Layout {
+                strides: vec![8, 16, 1],
+                offset: 0,
+            },
+        },
+    );
+    assert!(trans_spec.supports_vec4());
+    let trans_gen = poot_kernelgen::generate(
+        &KernelRequest::Movement(trans_spec.vectorized().launched(false, &caps)),
+        &caps,
+        &limits,
+    )
+    .unwrap();
+    check_codegen("mov_trans_vec4", &trans_gen.body);
+    let got = run_f32(
+        &trans_gen.body,
+        groups_for(&trans_gen.body, out_numel / 4),
+        &[&a],
+        out_numel,
+    );
+    for i in 0..2 {
+        for j in 0..3 {
+            for k in 0..8 {
+                assert_eq!(got[(i * 3 + j) * 8 + k], a[(j * 2 + i) * 8 + k]);
+            }
+        }
+    }
+
+    // 3. Movement Copy (inner broadcast [2, 3, 1] -> [2, 3, 8]) via Splat + VectorStore.
+    let bcast_spec = MovementSpec::new(
+        LaneStorage::Elements { carrier: Ty::F32 },
+        vec![2, 3, 8],
+        MovementOp::Copy {
+            source: vec![2, 3, 1],
+            from: Layout {
+                strides: vec![3, 1, 0],
+                offset: 0,
+            },
+        },
+    );
+    assert!(bcast_spec.supports_vec4());
+    let bcast_gen = poot_kernelgen::generate(
+        &KernelRequest::Movement(bcast_spec.vectorized().launched(false, &caps)),
+        &caps,
+        &limits,
+    )
+    .unwrap();
+    check_codegen("mov_bcast_vec4", &bcast_gen.body);
+    let got = run_f32(
+        &bcast_gen.body,
+        groups_for(&bcast_gen.body, out_numel / 4),
+        &[&w],
+        out_numel,
+    );
+    for i in 0..out_numel {
+        assert_eq!(got[i], w[i / 8], "inner broadcast at {i}");
+    }
+
+    // 4. Movement Gather (inner = 8 % 4 == 0) via VectorLoad + VectorStore.
+    let gather_spec = MovementSpec::new(
+        LaneStorage::Elements { carrier: Ty::F32 },
+        vec![4, 8],
+        MovementOp::Gather {
+            in_shape: vec![6, 8],
+            axis: 0,
+            index_numel: 4,
+        },
+    );
+    assert!(gather_spec.supports_vec4());
+    let gather_gen = poot_kernelgen::generate(
+        &KernelRequest::Movement(gather_spec.vectorized().launched(false, &caps)),
+        &caps,
+        &limits,
+    )
+    .unwrap();
+    check_codegen("mov_gather_vec4", &gather_gen.body);
+    let idx = [5i32, 0, 3, 2];
+    let mut bufs = vec![
+        Buffer::from_f32s(&a),
+        Buffer::from_i32s(&idx),
+        Buffer::from_f32s(&[0.0; 32]),
+    ];
+    poot_kernel_ir::interp::run(
+        &gather_gen.body,
+        groups_for(&gather_gen.body, 32 / 4),
+        &mut bufs,
+    )
+    .unwrap();
+    let got = bufs[2].to_f32s().unwrap();
+    for (row, &src_row) in idx.iter().enumerate() {
+        assert_eq!(
+            &got[row * 8..(row + 1) * 8],
+            &a[src_row as usize * 8..(src_row as usize + 1) * 8]
+        );
+    }
+
+    // 5. Movement Concat (aligned along last axis: [2, 4] ++ [2, 8] -> [2, 12]).
+    let concat_spec = MovementSpec::new(
+        LaneStorage::Elements { carrier: Ty::F32 },
+        vec![2, 12],
+        MovementOp::Concat {
+            axis: 1,
+            inputs: vec![
+                MovementRead::contiguous(vec![2, 4]),
+                MovementRead::contiguous(vec![2, 8]),
+            ],
+        },
+    );
+    assert!(concat_spec.supports_vec4());
+    let concat_gen = poot_kernelgen::generate(
+        &KernelRequest::Movement(concat_spec.vectorized().launched(false, &caps)),
+        &caps,
+        &limits,
+    )
+    .unwrap();
+    check_codegen("mov_concat_vec4", &concat_gen.body);
+    let c0: Vec<f32> = (0..8).map(|i| i as f32).collect();
+    let c1: Vec<f32> = (100..116).map(|i| i as f32).collect();
+    let got = run_f32(
+        &concat_gen.body,
+        groups_for(&concat_gen.body, 24 / 4),
+        &[&c0, &c1],
+        24,
+    );
+    let want: Vec<f32> = [&c0[0..4], &c1[0..8], &c0[4..8], &c1[8..16]].concat();
+    assert_eq!(got, want, "vec4 concat");
+
+    // 6. Unaligned shapes/offsets are cleanly refused by supports_vec4.
+    let unaligned_offset = MovementSpec::new(
+        LaneStorage::Elements { carrier: Ty::F32 },
+        vec![16],
+        MovementOp::Copy {
+            source: vec![20],
+            from: Layout {
+                strides: vec![1],
+                offset: 1,
+            },
+        },
+    );
+    assert!(!unaligned_offset.supports_vec4());
+    let unaligned_transpose = MovementSpec::new(
+        LaneStorage::Elements { carrier: Ty::F32 },
+        vec![4, 4],
+        MovementOp::Copy {
+            source: vec![4, 4],
+            from: Layout {
+                strides: vec![1, 4],
+                offset: 0,
+            },
+        },
+    );
+    assert!(!unaligned_transpose.supports_vec4());
+    let exp_kernel = kernel(FusedScalarOp::Math(MathOp::Exp), vec![LeafTy::F32], None);
+    assert!(!PointwiseSpec::supports_vec4(
+        &[16],
+        &[ViewOperand {
+            shape: vec![16],
+            layout: Layout::contiguous(&[16]),
+        }],
+        &exp_kernel
+    ));
+}

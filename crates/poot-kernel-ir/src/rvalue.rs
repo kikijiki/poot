@@ -64,6 +64,17 @@ ir_node! {
             /// The `U32` word whose low half is reinterpreted.
             operand: Operand,
         },
+        /// Pack two two-byte floats of one type (`F16` or `BF16`) into one `U32` word (`low` in bits `0..16`,
+        /// `high` in bits `16..32`), with no value conversion in codegen (the `f32`-backed reference interpreter
+        /// re-encodes via `f32_to_f16` / `f32_to_bf16`, quieting signaling NaNs). Used to stage pairs of narrow
+        /// operands into a shared `U32` workgroup-local array so an `Opaque` fragment's `F32` scratch can alias
+        /// the dead operand storage after the `K` loop without pointer bitcasts or `Int16` capability on SPIR-V.
+        PackHalves {
+            /// The two-byte float placed in bits `0..16`.
+            low: Operand,
+            /// The two-byte float placed in bits `16..32`.
+            high: Operand,
+        },
         /// Bit reinterpret (`f32::from_bits`), no value conversion.
         Bitcast {
             /// The type reinterpreted as.
@@ -177,7 +188,6 @@ ir_node! {
             align_bytes: u32,
         },
         /// Broadcast a scalar operand to every lane of the destination's declared `Ty::Vec` type.
-        // dead-pub: awaits POOT-144: scalar-to-vector broadcast awaits a production vector consumer (spec POOT-134 P1)
         VectorSplat(Operand),
         /// Lane `lane` of a `Ty::Vec` operand, a scalar of its element type (spec 134 FR-002: the lane is a
         /// constant, below the vector's lane count).

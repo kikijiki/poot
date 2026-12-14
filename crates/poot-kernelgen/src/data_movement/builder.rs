@@ -57,6 +57,10 @@ impl Cfg {
         self.cur.push(Statement::Assign(place, rvalue));
     }
 
+    pub(crate) fn push(&mut self, statement: Statement) {
+        self.cur.push(statement);
+    }
+
     pub(crate) fn usize_const(&mut self, value: usize) -> Local {
         self.let_(Ty::Usize, Rvalue::Use(cu(value)))
     }

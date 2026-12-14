@@ -112,6 +112,7 @@ pub(crate) fn dense_tiled_contraction(
     extents: TiledExtents,
     epilogue: Option<&Epilogue>,
     read: TiledRead,
+    lds_bytes: u32,
 ) -> Result<Body, KernelGenError> {
     let TiledRead {
         precision,
@@ -120,7 +121,7 @@ pub(crate) fn dense_tiled_contraction(
     } = read;
     const GENERATOR: &str = "dense_tiled_contraction";
     let lane = weight.lane(GENERATOR)?;
-    let launch = TiledLaunch::of(schedule, weight.layout(), precision, extents)?;
+    let launch = TiledLaunch::of(schedule, weight.layout(), precision, extents, lds_bytes)?;
     let k = extents.k;
     let leaf_count = epilogue.map_or(0, Epilogue::leaf_count);
     let leaf_lanes = match epilogue {
@@ -455,6 +456,7 @@ mod tests {
                             activation_stored: None,
                             conversions: caps.rounding_conversions,
                         },
+                        caps.lds_bytes,
                     )
                     .expect("a planned tiling generates");
                     let (tile_rows, tile_cols) = tiling.output_tile();
@@ -557,6 +559,7 @@ mod tests {
                         activation_stored: None,
                         conversions: caps.rounding_conversions,
                     },
+                    caps.lds_bytes,
                 )
                 .expect("a planned tiling generates");
                 let narrow = dense_tiled_contraction(
@@ -570,6 +573,7 @@ mod tests {
                         activation_stored: Some(FragmentDtype::Bf16),
                         conversions: caps.rounding_conversions,
                     },
+                    caps.lds_bytes,
                 )
                 .expect("a planned tiling generates");
                 let want = interpret(

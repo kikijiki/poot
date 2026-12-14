@@ -33,6 +33,7 @@ impl<'a> Emitter<'a> {
             Rvalue::Cast { to, operand } => self.emit_cast(to, operand, w),
             Rvalue::Narrow { to, operand } => self.emit_narrow(to, operand, w),
             Rvalue::FromLowBits { to, operand } => self.emit_from_low_bits(to, operand, w),
+            Rvalue::PackHalves { low, high } => self.emit_pack_halves(low, high, w),
             Rvalue::Bitcast { to, operand } => self.emit_bitcast(to, operand, w),
             Rvalue::Select {
                 condition,
@@ -471,6 +472,33 @@ impl<'a> Emitter<'a> {
         let res = self.fresh();
         let _ = writeln!(w, "  {res} = bitcast i16 {half} to {to_llty}");
         Ok((res, to_llty))
+    }
+
+    /// [`Rvalue::PackHalves`]: pack two two-byte floats (`half` or `bfloat`) into one `i32` (`low` in bits
+    /// `0..16`, `high` in bits `16..32`) via `<2 x elem>` + `bitcast`. Uses no `i16` type, so SPIR-V emits
+    /// `OpCompositeInsert` + `OpBitcast` without the `Int16` capability.
+    pub(super) fn emit_pack_halves(
+        &mut self,
+        low: &Operand,
+        high: &Operand,
+        w: &mut String,
+    ) -> Result<(String, String), EmitError> {
+        let (lo, elem_llty) = self.operand(low, w)?;
+        let (hi, _) = self.operand(high, w)?;
+        let vec_ty = format!("<2 x {elem_llty}>");
+        let v0 = self.fresh();
+        let _ = writeln!(
+            w,
+            "  {v0} = insertelement {vec_ty} poison, {elem_llty} {lo}, i32 0"
+        );
+        let v1 = self.fresh();
+        let _ = writeln!(
+            w,
+            "  {v1} = insertelement {vec_ty} {v0}, {elem_llty} {hi}, i32 1"
+        );
+        let res = self.fresh();
+        let _ = writeln!(w, "  {res} = bitcast {vec_ty} {v1} to i32");
+        Ok((res, "i32".into()))
     }
 
     pub(super) fn emit_fp8_encode(

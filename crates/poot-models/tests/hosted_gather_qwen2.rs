@@ -80,10 +80,18 @@ fn without_lm_head(g: poot_graph_ir::Graph) -> poot_graph_ir::Graph {
     let Atom::Value(hidden) = out_eqn.inputs[0] else {
         panic!("lm_head MatMul's first operand must be a value")
     };
-    let g =
-        poot_graph_ir::test_support::graph_fixtures::derive(&g, |draft| draft.set_result(hidden))
-            .unwrap();
-    let g = poot_graph_plan::dce(&g).unwrap();
+    let lm_head_out = out_eqn.out;
+    let g = poot_graph_ir::test_support::graph_fixtures::derive(&g, |draft| {
+        draft.set_result(hidden);
+        let kept = draft
+            .eqns()
+            .iter()
+            .filter(|e| e.out != lm_head_out)
+            .cloned()
+            .collect();
+        draft.set_eqns(kept);
+    })
+    .unwrap();
 
     let referenced: std::collections::HashSet<_> = g
         .eqns()

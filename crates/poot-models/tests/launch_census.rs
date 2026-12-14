@@ -169,3 +169,87 @@ fn the_launch_census_matches_the_checked_in_file() {
         diff(&expected, &actual)
     );
 }
+
+/// POOT-1757 (SC-001): on Strix Halo raw Vulkan (`vulkan_rdna3_igpu`, 65,536 B LDS, `ANY_WAVES` F16 cooperative
+/// matrix), a full 36-layer Qwen3-4B BF16 prefill (`M = 512`) compiled under the default narrow policy schedules
+/// every contraction onto `Schedule::FragmentTiled` (including 128x128 tiles) with zero `Schedule::RegisterTiled`.
+#[test]
+fn strix_halo_vulkan_qwen3_4b_prefill_selects_fragment_tiled() {
+    use poot_graph_plan::{CompileLimits, CompileOptions};
+    use poot_kernelgen::{ContractionSpec, Schedule};
+    use poot_models::io::ProgramId;
+    use poot_models::test_support::dense::{Dense, Family};
+
+    let qwen3_4b = Dense::new(Family::Qwen3)
+        .vocab(151_936)
+        .dims(2560, 9728, 36)
+        .heads(32, 8)
+        .head_dim(128)
+        .max_positions(40_960);
+    let shape = corpus::Shape {
+        name: "prefill",
+        program: ProgramId::STEP,
+        tokens: 512,
+        capacity: 512,
+    };
+    let fixture = corpus::Fixtured::at(
+        "Qwen3-4B".to_string(),
+        qwen3_4b.config(),
+        std::sync::Arc::from(qwen3_4b.zeroed_model(poot_tensor::DType::BF16).model),
+        vec![shape],
+    );
+    let graph = fixture.trace(shape);
+    let vulkan = targets::vulkan_target();
+    let options = CompileOptions::new(CompileLimits::STANDARD);
+    let program = targets::compile_production(&graph, &vulkan.target, &options)
+        .expect("Qwen3-4B BF16 prefill compiles for Strix Halo Vulkan");
+
+    let mut fragment_tiled = 0usize;
+    let mut fragment_128x128 = 0usize;
+    let mut register_tiled = 0usize;
+    let mut gemv = 0usize;
+    for (_, _, stage) in program.stages() {
+        for (eqn, _) in stage.planned() {
+            let Some(KernelRequest::Contraction(spec)) = scheduled(stage.kernel_choice(eqn)) else {
+                continue;
+            };
+            let schedule = match spec {
+                ContractionSpec::DenseTiled(s) => s.schedule,
+                ContractionSpec::Packed(s) => s.schedule,
+                ContractionSpec::Indexed(s) => s.schedule,
+                _ => {
+                    gemv += 1;
+                    continue;
+                }
+            };
+            match schedule {
+                Schedule::FragmentTiled { .. } => {
+                    fragment_tiled += 1;
+                    if schedule.output_tile() == Some((128, 128)) {
+                        fragment_128x128 += 1;
+                    }
+                }
+                Schedule::RegisterTiled { .. } => register_tiled += 1,
+                Schedule::Gemv { .. } => gemv += 1,
+            }
+        }
+    }
+    assert_eq!(
+        register_tiled, 0,
+        "expected 0 RegisterTiled contractions on Strix Halo Vulkan Qwen3-4B prefill, got {register_tiled} \
+         (fragment_tiled={fragment_tiled}, fragment_128x128={fragment_128x128}, gemv={gemv})"
+    );
+    assert_eq!(
+        fragment_tiled,
+        36 * 7,
+        "expected all 252 Qwen3-4B trunk projections (36 layers x 7) on FragmentTiled, got {fragment_tiled} \
+         (fragment_128x128={fragment_128x128}, gemv={gemv})"
+    );
+    assert_eq!(
+        fragment_128x128,
+        36 * 5,
+        "expected all 180 large Qwen3-4B projections (36 layers x 5) on 128x128 FragmentTiled tiles within 65,536 B LDS, \
+         got {fragment_128x128} of {fragment_tiled}"
+    );
+    assert_eq!(gemv, 1, "expected only the 1-row lm_head on Gemv");
+}

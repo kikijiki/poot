@@ -1,20 +1,14 @@
 //! Planner and GPU-target fixtures with no production caller, for the planner, executor and device tests
 //! across the workspace (card 671: dead under the strict dead-pub rule, a test reference is never a use).
 //!
-//! [`plan_eqn`] is [`crate::plan_eqn`] under [`roomy_body_limits`].
-//!
 //! ADR-0113: test-only predicates (the old `is_tiled_gemm`) had no production caller at all (production
-//! routes through this crate's private `_in` twins) and were deleted; their cross-crate callers assert on the
-//! `Plan` [`plan_eqn`] returns instead of calling a test-only predicate.
-//! `per_eqn_plans_outside_compile` reads this crate's private state (a crate-private thread-local
-//! counter) and stays beside it under
-//! `#[cfg(any(test, feature = "test-support"))]` (ADR-0113 point 2); their consumers call them directly
-//! through that feature, not through a forwarder here (a forwarder whose only purpose is to be a non-test
-//! reference is laundering, ADR-0113's Context).
+//! routes through this crate's private `_in` twins) and were deleted. `per_eqn_plans_outside_compile`
+//! reads this crate's private state (a crate-private thread-local counter) and stays beside it (ADR-0113
+//! point 2).
 
 use std::sync::Arc;
 
-use poot_graph_ir::{Eqn, Graph, MatmulPrecision};
+use poot_graph_ir::{Graph, MatmulPrecision};
 use poot_target::{Backend, DeviceCaps};
 
 use crate::compile::{package, run_passes};
@@ -102,17 +96,6 @@ pub fn roomy_body_limits() -> poot_kernelgen::BodyLimits {
         max_instructions: std::num::NonZeroUsize::new(1 << 22).unwrap(),
         max_locals: std::num::NonZeroUsize::new(1 << 18).unwrap(),
     }
-}
-
-/// Choose how to execute an eqn at `world_size = 1`: `poot-graph-plan`'s `plan_eqn` under
-/// [`roomy_body_limits`].
-pub fn plan_eqn(
-    g: &Graph,
-    eqn: &Eqn,
-    backend: Backend,
-    caps: &DeviceCaps,
-) -> Result<Plan, PlanError> {
-    crate::plan_eqn(g, eqn, backend, caps, &roomy_body_limits())
 }
 
 // --- GPU-target accessors for tests --------------------------------------------------------------------------
@@ -234,4 +217,51 @@ pub fn compiled_graph(
     let options =
         crate::CompileOptions::new(crate::CompileLimits::STANDARD).with_matmul_precision(policy);
     Ok(crate::compile(g, &target, &options)?.graph().clone())
+}
+
+/// How a [`FakeCompiledRegisters`] answers a probe.
+pub type FakeVerdict = Box<
+    dyn Fn(&crate::RegisterProbe) -> Result<crate::RegisterVerdict, crate::FeedbackError>
+        + Send
+        + Sync,
+>;
+
+/// A compiler for tests: it reports `verdict(probe)` for every probe and counts the probes it was asked.
+pub struct FakeCompiledRegisters {
+    /// The identity it reports.
+    pub compiler: poot_target::KernelCompiler,
+    /// The verdict of a probe.
+    pub verdict: FakeVerdict,
+    /// How many probes it compiled.
+    pub compiles: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Debug for FakeCompiledRegisters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeCompiledRegisters")
+            .field("compiler", &self.compiler)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A fake has no emitter: what it is given for a probe is the probe's body.
+impl crate::ProbeLowering for FakeCompiledRegisters {
+    fn lowering(&self, probe: &crate::RegisterProbe) -> Result<String, crate::FeedbackError> {
+        Ok(probe.digest().to_hex().to_string())
+    }
+}
+
+impl crate::CompiledRegisters for FakeCompiledRegisters {
+    fn compiler(&self) -> poot_target::KernelCompiler {
+        self.compiler
+    }
+
+    fn compile(
+        &self,
+        probe: &crate::RegisterProbe,
+    ) -> Result<crate::RegisterVerdict, crate::FeedbackError> {
+        self.compiles
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (self.verdict)(probe)
+    }
 }

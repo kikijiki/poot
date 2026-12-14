@@ -22,14 +22,6 @@ use poot_graph_ir::{ContractionHead, OpKind};
 use poot_graph_ir::{FragmentDtype, KeyLayout, MatmulPrecision, OperandPrecision, ValueBound};
 use poot_target::{AieCaps, DeviceCaps, FragmentShape, MatrixUnits};
 
-#[cfg(any(test, feature = "test-support"))]
-use crate::compile::{CompileError, CompileLimits};
-#[cfg(any(test, feature = "test-support"))]
-use crate::passes::dtype_widen::{fold_dense_bf16_row_gathers, fold_dense_contractions};
-#[cfg(any(test, feature = "test-support"))]
-use crate::predicates::compute_views;
-#[cfg(any(test, feature = "test-support"))]
-use crate::{NpuHandle, NpuTarget, Target};
 use poot_tensor::DType;
 
 /// The matrix units a target reports, as the pass reads them: it takes a fragment dtype when the target has a
@@ -72,75 +64,6 @@ impl FragmentUnits {
             .config(dtype)
             .is_some_and(|config| config.shape == self.lowered)
     }
-}
-
-/// `g` with every contraction and attention equation reading its operands as `policy` says on `target`: the
-/// graph `compile` hands the planner with the precision selected, before the passes that fuse it. It is the
-/// graph a CPU oracle evaluates to hold a device that compiled `g` under `policy` to the declared semantics (a
-/// program narrowed by the planner is compared with the oracle of the narrowed ops, not of the exact ones). A
-/// target with no matrix unit, or the policy `Exact`, returns `g` unchanged. `npu` is the lowering an NPU
-/// target's planner answers with (`CompileOptions::npu`); a GPU target takes none.
-///
-/// # Errors
-///
-/// What `compile`'s precision selection refuses the graph with.
-#[cfg(any(test, feature = "test-support"))]
-pub fn with_operand_precision(
-    g: &Graph,
-    target: &Target,
-    policy: MatmulPrecision,
-    npu: Option<&NpuHandle>,
-) -> Result<Graph, CompileError> {
-    let Some(units) = target.fragment_units() else {
-        return Ok(g.clone());
-    };
-    // The planner's answer is a property of the folded graph (`compile` selects the precision after the
-    // folds expose the dense readers), so a GPU's oracle graph folds them the same way first. An AIE target
-    // plans none of the folded forms, so `compile` keeps its graph as traced.
-    let graph = match target {
-        Target::Gpu { .. } => exposed_readers(g)?,
-        Target::Npu(_) => g.clone(),
-    };
-    let limits = CompileLimits::STANDARD.body();
-    let views = compute_views(&graph, target);
-    let npu = npu.map(NpuHandle::lowering);
-    select_operand_precision(&graph, policy, units, |graph, eqn| {
-        crate::planner::runs_on_matrix_unit(graph, eqn, target, &views, &limits, npu, None)
-            .map_err(CompileError::from)
-    })
-}
-
-/// `g` with the readers `compile` exposes before it selects a precision: the packed contractions and row gathers its
-/// recognizers form, and the dense contractions and bf16 row gathers its folds form. The ids of the values that
-/// survive are `g`'s, so a CPU oracle keeps binding the fixture's inputs.
-#[cfg(any(test, feature = "test-support"))]
-fn exposed_readers(g: &Graph) -> Result<Graph, EditError> {
-    let packed = crate::passes::recognize_packed_row_gathers(
-        &crate::passes::recognize_packed_contractions(g)?,
-    )?;
-    fold_dense_bf16_row_gathers(&fold_dense_contractions(&packed)?)
-}
-
-/// [`with_operand_precision`] for a program compiled with `CompileOptions::declare_precision` (POOT-1476): the
-/// graph that declares the precision `policy` gives every contraction and attention the dtype rule admits, whether
-/// or not a matrix unit wins, over the same exposed readers `compile` selects on. The oracle of such a program
-/// evaluates it.
-#[cfg(any(test, feature = "test-support"))]
-pub fn declare_operand_precision(
-    g: &Graph,
-    target: &Target,
-    policy: MatmulPrecision,
-) -> Result<Graph, EditError> {
-    let Some(units) = target.fragment_units() else {
-        return Ok(g.clone());
-    };
-    // The folds that expose the dense readers run first, as in `compile`: a declared precision on a raw
-    // matmul over a transposed checkpoint weight would keep the fold from forming the dense contraction.
-    let graph = match target {
-        Target::Gpu { .. } => exposed_readers(g)?,
-        Target::Npu(NpuTarget::Aie { .. } | NpuTarget::Vpu { .. }) => g.clone(),
-    };
-    select_operand_precision(&graph, policy, units, |_, _| Ok(true))
 }
 
 /// `g` with every contraction and attention equation reading its operands as `policy` says, where `units` admit it

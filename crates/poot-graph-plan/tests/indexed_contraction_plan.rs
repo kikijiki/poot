@@ -695,3 +695,176 @@ fn an_f16_expert_stack_is_refused() {
         );
     }
 }
+
+/// POOT-1758 SC-001 (plan half): for `M = 10,240, E = 512, block = 32`, `OpKind::ExpertGroup`
+/// lowers to a 3-dispatch multi-workgroup pipeline (`Histogram` -> `Prefix` -> `Scatter`) with
+/// `grid.x >= 10` workgroups (`40` workgroups of `256` lanes) and two `i32` scratch buffers
+/// (`40 * 513` counts + `41 * 513 + 1` offsets). For `M = 256 < 512`, it stays on the single-WG path.
+#[test]
+fn sc001_expert_group_plans_multi_workgroup_for_large_m_and_single_for_small_m() {
+    for backend in backends() {
+        // Large M = 10,240, E = 512, block = 32 -> 3-dispatch parallel plan with 40 workgroups.
+        let b = Builder::for_tests();
+        let ids = b
+            .constant("ids", TensorType::new(vec![10_240], DType::I32))
+            .unwrap();
+        let out = b.expert_group(ids, 512, 32).unwrap();
+        let g = b.finish(out).unwrap();
+        let compiled = compile(&g, &target(backend), &options()).unwrap();
+        let (_, plan) = compiled
+            .planned()
+            .find(|(eqn, _)| matches!(eqn.op, OpKind::ExpertGroup { .. }))
+            .expect("ExpertGroup equation");
+        let Plan::Dispatches(dispatches) = plan else {
+            panic!("{backend:?}: expected Dispatches plan");
+        };
+        assert_eq!(dispatches.len(), 3, "{backend:?}: 3-stage pipeline");
+        assert_eq!(dispatches.scratch().len(), 2, "{backend:?}: 2 scratch bufs");
+        assert_eq!(dispatches.scratch()[0].elems(), 40 * 513);
+        assert_eq!(dispatches.scratch()[1].elems(), 41 * 513 + 1);
+        let hist_wg = dispatches[0].body().workgroup_size[0];
+        let hist_groups = dispatches[0].launch().grid[0] / hist_wg;
+        let scatter_wg = dispatches[2].body().workgroup_size[0];
+        let scatter_groups = dispatches[2].launch().grid[0] / scatter_wg;
+        assert_eq!(hist_wg, 256);
+        assert_eq!(scatter_wg, 256);
+        assert!(
+            hist_groups >= 10 && hist_groups == 40,
+            "{backend:?}: expected 40 hist groups >= 10, got {hist_groups}"
+        );
+        assert_eq!(scatter_groups, 40, "{backend:?}: scatter groups");
+
+        // Small M = 256 < 512 -> single-workgroup plan with zero scratch.
+        let b_small = Builder::for_tests();
+        let ids_small = b_small
+            .constant("ids", TensorType::new(vec![256], DType::I32))
+            .unwrap();
+        let out_small = b_small.expert_group(ids_small, 512, 32).unwrap();
+        let g_small = b_small.finish(out_small).unwrap();
+        let compiled_small = compile(&g_small, &target(backend), &options()).unwrap();
+        let (_, small_plan) = compiled_small
+            .planned()
+            .find(|(eqn, _)| matches!(eqn.op, OpKind::ExpertGroup { .. }))
+            .expect("small ExpertGroup equation");
+        let Plan::Dispatches(small_dispatches) = small_plan else {
+            panic!("{backend:?}: expected small Dispatches plan");
+        };
+        assert_eq!(small_dispatches.len(), 1, "{backend:?}: single dispatch");
+        assert!(small_dispatches.scratch().is_empty());
+        assert_eq!(
+            small_dispatches[0].launch().grid[0] / small_dispatches[0].body().workgroup_size[0],
+            1
+        );
+    }
+}
+
+/// POOT-1758: large (`>= 1M` elements) elementwise and movement ops widen from `workgroup_x = 64`
+/// to `256` (within `caps.max_workgroup_size[0]` / `max_workgroup_invocations`), and proven-aligned
+/// 32-bit contiguous/broadcast/transpose/gather ops lower to 4-element `VectorLoad`/`VectorStore`.
+#[test]
+fn large_elementwise_and_movement_widen_to_256_and_vectorize_when_aligned() {
+    use poot_kernel_ir::{Rvalue, Statement};
+
+    let has_vec_ops = |body: &poot_kernel_ir::Body| {
+        let mut load = false;
+        let mut store = false;
+        for stmt in body.blocks.iter().flat_map(|b| &b.statements) {
+            if matches!(stmt, Statement::Assign(_, Rvalue::VectorLoad { .. })) {
+                load = true;
+            }
+            if matches!(stmt, Statement::VectorStore { .. }) {
+                store = true;
+            }
+        }
+        (load, store)
+    };
+
+    for backend in backends() {
+        // 1. Large aligned Binary(Mul) with inner broadcast [1024, 1024] * [1024, 1].
+        let b = Builder::for_tests();
+        let x = b.constant("x", TensorType::f32(vec![1024, 1024])).unwrap();
+        let w = b.constant("w", TensorType::f32(vec![1024, 1])).unwrap();
+        let y = b.binary(ElementwiseBinOp::Mul, x, w).unwrap();
+        let g = b.finish(y).unwrap();
+        let compiled = compile(&g, &target(backend), &options()).unwrap();
+        let (_, plan) = compiled.planned().last().unwrap();
+        let Plan::Dispatches(d) = plan else { panic!() };
+        assert_eq!(d[0].body().workgroup_size[0], 256, "{backend:?} mul wg");
+        assert_eq!(
+            d[0].launch().grid[0],
+            1024 * 1024 / 4,
+            "{backend:?} mul vec4 grid"
+        );
+        assert_eq!(
+            has_vec_ops(d[0].body()),
+            (true, true),
+            "{backend:?} mul vec4 ops"
+        );
+
+        // 2. Large non-vec4 Unary(Exp) over [1024, 1024]: scalar, still widened to workgroup_x = 256.
+        let b = Builder::for_tests();
+        let x = b.constant("x", TensorType::f32(vec![1024, 1024])).unwrap();
+        let y = b.unary(poot_graph_ir::ElementwiseUnOp::Exp, x).unwrap();
+        let g = b.finish(y).unwrap();
+        let compiled = compile(&g, &target(backend), &options()).unwrap();
+        let (_, plan) = compiled.planned().last().unwrap();
+        let Plan::Dispatches(d) = plan else { panic!() };
+        assert_eq!(d[0].body().workgroup_size[0], 256, "{backend:?} exp wg");
+        assert_eq!(
+            d[0].launch().grid[0],
+            1024 * 1024,
+            "{backend:?} exp scalar grid"
+        );
+        assert_eq!(has_vec_ops(d[0].body()), (false, false));
+
+        // 3. Large aligned Transpose [256, 4, 1024] -> [4, 256, 1024] (pinned output materializes).
+        let b = Builder::for_tests();
+        let x = b
+            .constant("x", TensorType::f32(vec![256, 4, 1024]))
+            .unwrap();
+        let y = b.transpose(x, vec![1, 0, 2]).unwrap();
+        let g = b.finish(y).unwrap();
+        let compiled = compile(&g, &target(backend), &options()).unwrap();
+        let (_, plan) = compiled.planned().last().unwrap();
+        let Plan::Dispatches(d) = plan else { panic!() };
+        assert_eq!(
+            d[0].body().workgroup_size[0],
+            256,
+            "{backend:?} transpose wg"
+        );
+        assert_eq!(d[0].launch().grid[0], 256 * 4 * 1024 / 4);
+        assert_eq!(has_vec_ops(d[0].body()), (true, true));
+
+        // 4. Small tensor [4, 256] stays scalar workgroup_x = 64.
+        let b = Builder::for_tests();
+        let x = b.constant("x", TensorType::f32(vec![4, 256])).unwrap();
+        let y = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
+        let g = b.finish(y).unwrap();
+        let compiled = compile(&g, &target(backend), &options()).unwrap();
+        let (_, plan) = compiled.planned().last().unwrap();
+        let Plan::Dispatches(d) = plan else { panic!() };
+        assert_eq!(
+            d[0].body().workgroup_size[0],
+            64,
+            "{backend:?} small stays 64"
+        );
+        assert_eq!(has_vec_ops(d[0].body()), (false, false));
+    }
+
+    // 5. Device with max_workgroup_size[0] = 64 never exceeds its workgroup cap.
+    let mut narrow_caps = poot_test_util::device_caps::default_caps_for(Backend::Nvptx);
+    narrow_caps.max_workgroup_size[0] = 64;
+    narrow_caps.max_workgroup_invocations = 64;
+    let narrow_target = Target::Gpu {
+        backend: Backend::Nvptx,
+        caps: narrow_caps,
+    };
+    let b = Builder::for_tests();
+    let x = b.constant("x", TensorType::f32(vec![1024, 1024])).unwrap();
+    let y = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
+    let g = b.finish(y).unwrap();
+    let compiled = compile(&g, &narrow_target, &options()).unwrap();
+    let (_, plan) = compiled.planned().last().unwrap();
+    let Plan::Dispatches(d) = plan else { panic!() };
+    assert_eq!(d[0].body().workgroup_size[0], 64);
+}

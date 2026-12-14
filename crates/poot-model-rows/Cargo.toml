@@ -19,6 +19,8 @@ poot-executor.workspace = true
 poot-executor-parity.workspace = true
 poot-graph-ir = { workspace = true, features = ["test-support"] }
 poot-graph-plan = { workspace = true, features = ["test-support"] }
+poot-kernelgen.workspace = true
+poot-load.workspace = true
 poot-models = { workspace = true, features = ["test-support"] }
 poot-profile.workspace = true
 poot-quant = { workspace = true, features = ["test-support"] }

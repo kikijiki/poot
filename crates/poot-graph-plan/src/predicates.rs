@@ -162,7 +162,7 @@ impl LayoutDemand {
     not(any(test, feature = "test-support")),
     expect(
         unreachable_pub,
-        reason = "ADR-0113: `pub` only so the test-support re-export in lib.rs can name it; no production path leaves the crate"
+        reason = "ADR-0113: `pub` only so the test-support re-export of `compute_views` can return it; no production path leaves the crate"
     )
 )]
 pub struct ViewBinding {

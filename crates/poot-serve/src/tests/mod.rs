@@ -33,8 +33,7 @@ use crate::batch::slot::{Slot, reject_job};
 use crate::config::TelemetryConfig;
 use crate::engine_plan::EngineHealth;
 use crate::handlers::{
-    account_generation_error, handle_chat, sse_write_probe, stream_chat, stream_completion,
-    stream_receipt,
+    SseSink, account_generation_error, handle_chat, stream_chat, stream_completion, stream_receipt,
 };
 use crate::http::test_only::{read_request, read_request_from};
 use crate::http::{
@@ -51,7 +50,7 @@ use crate::metrics::{
 };
 use crate::types::{
     Completion, EngineMsg, EngineView, Failure, FinishReason, GenEvent, GenerationError, Job,
-    PerTokenInfo, PromptInput, SHUTDOWN, Served, terminal_delivery_probe,
+    PerTokenInfo, PromptInput, SHUTDOWN, Served, reply_channel, terminal_delivery_probe,
 };
 use poot_llm::driver::stops::StopScanner;
 
@@ -947,7 +946,7 @@ fn run_write_deadline_stream_case(case: WriteDeadlineClientCase) {
                     finish: FinishReason::Eos,
                 };
                 job.reply
-                    .send(GenEvent::Done(done))
+                    .send(terminal_delivery_probe::done_for_test(done))
                     .expect("send healthy terminal event");
                 engine_done_tx
                     .send(WriteDeadlineEngineOutcome::Completed)

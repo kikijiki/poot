@@ -117,9 +117,14 @@ impl ProductRead {
         }
     }
 
-    /// An activation value as the products read it.
-    pub(crate) fn activation(self, e: &mut Emit, x: Local) -> Local {
-        narrowed(
+    /// Stage an activation value into `micro`'s staged tile element type.
+    pub(crate) fn stage_activation(
+        self,
+        e: &mut Emit,
+        micro: crate::microtile::MicroTile,
+        x: Local,
+    ) -> Local {
+        micro.stage_operand(
             e,
             self.precision,
             self.activation_stored,
@@ -128,9 +133,14 @@ impl ProductRead {
         )
     }
 
-    /// A decoded weight value as the products read it.
-    pub(crate) fn weight(self, e: &mut Emit, x: Local) -> Local {
-        narrowed(e, self.precision, self.weight_stored, self.conversions, x)
+    /// Stage a decoded weight value into `micro`'s staged tile element type.
+    pub(crate) fn stage_weight(
+        self,
+        e: &mut Emit,
+        micro: crate::microtile::MicroTile,
+        x: Local,
+    ) -> Local {
+        micro.stage_operand(e, self.precision, self.weight_stored, self.conversions, x)
     }
 }
 
@@ -410,14 +420,13 @@ mod tests {
         let lane = al.add(Ty::Usize, false);
         let mut e = Emit::new(&mut al);
         let x = e.let_(Ty::F32, Rvalue::Use(Operand::Copy(elem(input, lane))));
-        let rounded = narrowed(
+        let staged = micro.stage_operand(
             &mut e,
             OperandPrecision::Narrow(dtype),
             None,
             conversions,
             x,
         );
-        let staged = micro.stage_value(&mut e, rounded);
         e.assign(elem(out, lane), Rvalue::Use(copy(staged)));
         let blocks = vec![
             BasicBlock {
@@ -679,6 +688,90 @@ mod tests {
                 "base {base:#010x}: {} mismatches, e.g. {:#010x}",
                 out[0], out[1]
             );
+        }
+    }
+
+    /// POOT-1757 (SC-002): staging directly into a physical `Ty::F16` fragment tile emits exactly 1 IR statement
+    /// (`Rvalue::Cast { to: Ty::F16 }`) even when `RoundingConversions::NONE` (Vulkan), and the interpreter's
+    /// `Cast` matches IEEE-754 round-to-nearest-even (`poot_eval::round_to_fragment`) across normals, subnormals,
+    /// ties-to-even, overflow, signed zeros, infinities, and NaN payloads.
+    #[test]
+    fn direct_f16_lds_cast_matches_ieee754_rne_in_one_statement() {
+        let micro = MicroTile::Fragment(FragmentTile {
+            dtype: FragmentDtype::F16,
+            layout: FragmentLayout::Opaque,
+            rows: 1,
+            cols: 1,
+        });
+        let mut al = Alloc::new(Vec::new());
+        let mut e = Emit::new(&mut al);
+        let x = e.fresh(Ty::F32, false);
+        let _staged = micro.stage_operand(
+            &mut e,
+            OperandPrecision::Narrow(FragmentDtype::F16),
+            None,
+            RoundingConversions::NONE,
+            x,
+        );
+        let stmts = e.take();
+        assert_eq!(
+            stmts.len(),
+            1,
+            "direct F16 LDS staging must emit 1 Cast statement, got {}",
+            stmts.len()
+        );
+        assert!(
+            matches!(
+                stmts[0],
+                poot_kernel_ir::Statement::Assign(_, Rvalue::Cast { to: Ty::F16, .. })
+            ),
+            "expected direct Rvalue::Cast to Ty::F16, got {:?}",
+            stmts[0]
+        );
+
+        let ulp_1 = 2.0f32.powi(-10);
+        let inputs = [
+            0.0f32,
+            -0.0f32,
+            1.0,
+            1.0 + 0.5 * ulp_1,           // tie below even -> stays 1.0
+            1.0 + 1.5 * ulp_1,           // tie above odd -> rounds up
+            1.0 + 0.75 * ulp_1,          // above tie -> rounds up
+            2.0f32.powi(-25),            // subnormal tie to 0 (even)
+            f32::from_bits(0x3300_0001), // just above subnormal tie -> min subnormal 2^-24
+            2.0f32.powi(-24),            // min subnormal
+            2.0f32.powi(-14),            // min normal
+            65504.0,                     // max finite f16
+            65519.0,                     // below overflow midpoint -> 65504
+            65520.0,                     // overflow midpoint -> +inf
+            -65520.0,                    // negative overflow midpoint -> -inf
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7f80_0001), // signaling NaN with payload in dropped low bits
+            f32::from_bits(0xffc0_1234), // negative quiet NaN
+        ];
+        let body = staging_body(
+            FragmentDtype::F16,
+            RoundingConversions::NONE,
+            inputs.len() as u32,
+        );
+        let mut buffers = [
+            Buffer::from_f32s(&inputs),
+            Buffer::from_halves(Ty::F16, &vec![0.0; inputs.len()]),
+        ];
+        run(&body, [1, 1, 1], &mut buffers).expect("interpreter runs direct F16 staging cast");
+        for (&v, got) in inputs.iter().zip(buffers[1].to_halves().unwrap()) {
+            let want = poot_eval::round_to_fragment(FragmentDtype::F16, v);
+            if want.is_nan() {
+                assert!(got.is_nan(), "NaN {:#010x} became {got:e}", v.to_bits());
+            } else {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "direct F16 cast mismatch for {v:e} ({:#010x})",
+                    v.to_bits()
+                );
+            }
         }
     }
 }

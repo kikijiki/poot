@@ -286,13 +286,22 @@ pub(super) fn plan(
     // A promoted movement is a view of its root (`compute_views`); a packed payload is never one: its rows are
     // padded to a word, so no layout strides over them.
     let view = views.get(&eqn.out).filter(|_| !packed);
-    // One thread per output buffer unit, folded onto a 2-D grid past the device's x-grid cap.
+    // One thread per output buffer unit (or 4-element vector group for large proven-aligned movements),
+    // widened to 256 lanes for large tensors and folded onto a 2-D grid past the device's x-grid cap.
     let generate = |op: MovementOp| {
-        let spec = with_written(MovementSpec::new(storage.clone(), out_shape.to_vec(), op));
-        let two_d = is_elementwise_2d_in(g, eqn, out_shape, out_numel, caps);
+        let mut spec = with_written(MovementSpec::new(storage.clone(), out_shape.to_vec(), op));
+        let units = spec.threads();
+        if units >= poot_kernelgen::Workgroup::LARGE_LAUNCH_THREADS && spec.supports_vec4() {
+            spec = spec.vectorized();
+        }
+        let two_d = if spec.vec4 {
+            spec.threads() > caps.max_grid[0] as usize * ELEMENTWISE_2D_WIDTH
+        } else {
+            is_elementwise_2d_in(g, eqn, out_shape, out_numel, caps)
+        };
         Planned::generated(
             site,
-            KernelRequest::Movement(spec.launched(two_d, caps)),
+            KernelRequest::Movement(spec.launched_for_elements(units, two_d, caps)),
             backend,
             caps,
         )

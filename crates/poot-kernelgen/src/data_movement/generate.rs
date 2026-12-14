@@ -3,10 +3,13 @@
 //! storage decides how a lane is read and written; the op decides which element a lane copies. An in-place
 //! write (a row scatter, a donated update's window) owns only the units it writes.
 
-use poot_kernel_ir::{BinOp, Body, Local, LocalDecl, Operand, Place, Rvalue, Ty};
+use poot_kernel_ir::{BinOp, Body, Local, LocalDecl, Operand, Place, Rvalue, Statement, Ty};
 
 use super::builder::Cfg;
-use super::spec::{LaneStorage, MovementOp, MovementRead, MovementSpec, UpdateIndex, rows_of};
+use super::spec::{
+    LaneStorage, MovementOp, MovementRead, MovementSpec, UpdateIndex, Vec4ReadMode,
+    layout_vec4_mode, rows_of,
+};
 use crate::KernelGenError;
 use crate::emit::{c32, copy, cu};
 use crate::helpers::{elem, ld, local, row_major_strides, slice_dtype};
@@ -166,6 +169,28 @@ pub(crate) fn movement_body(
                 } else {
                     window.write_unit(cfg, thread, start);
                 }
+            });
+        }
+        _ if spec.vec4 => {
+            let groups = storage.units(&spec.out_shape) / 4;
+            let vec_ty = Ty::Vec {
+                elem: Box::new(unit_ty.clone()),
+                lanes: 4,
+            };
+            let g = thread;
+            let in_bounds = cfg.bin(Ty::Bool, BinOp::Lt, copy(g), cu(groups));
+            cfg.if_then(in_bounds, |cfg| {
+                let flat = cfg.bin(Ty::Usize, BinOp::Mul, copy(g), cu(4));
+                let source = Source {
+                    spec,
+                    inputs: &inputs,
+                    index,
+                };
+                let value = source.value_vec4(cfg, flat, &vec_ty);
+                cfg.push(Statement::VectorStore {
+                    place: elem(out.param, g),
+                    value: copy(value),
+                });
             });
         }
         _ => {
@@ -414,6 +439,110 @@ impl Source<'_> {
                     "an in-place write is planned by the units it writes, not by output lane"
                 )
             }
+        }
+    }
+
+    /// 4-element vectorized read for output elements `[flat .. flat + 4)` (where `flat = 4 * g`).
+    /// Preconditions are enforced by [`MovementSpec::validate`] + [`MovementSpec::supports_vec4`].
+    fn value_vec4(&self, cfg: &mut Cfg, flat: Local, vec_ty: &Ty) -> Local {
+        let storage = &self.spec.storage;
+        let out_shape = &self.spec.out_shape;
+        match &self.spec.op {
+            MovementOp::Copy { from, .. } => {
+                let src = remap_index(cfg, out_shape, &from.strides, from.offset, flat);
+                match layout_vec4_mode(out_shape, from)
+                    .expect("validated vec4 Copy has a proven read mode")
+                {
+                    Vec4ReadMode::VectorLoad => cfg.let_(
+                        vec_ty.clone(),
+                        Rvalue::VectorLoad {
+                            place: elem(self.inputs[0].param, src),
+                            align_bytes: 16,
+                        },
+                    ),
+                    Vec4ReadMode::Splat => {
+                        let scalar = read_lane(cfg, storage, &self.inputs[0], src);
+                        cfg.let_(vec_ty.clone(), Rvalue::VectorSplat(copy(scalar)))
+                    }
+                }
+            }
+            MovementOp::Gather {
+                in_shape,
+                axis,
+                index_numel,
+            } => {
+                let index = self.index.expect("a gather reads an index buffer");
+                let inner: usize = in_shape[axis + 1..].iter().product();
+                let outer_extent: usize = in_shape[..*axis].iter().product();
+                let axis_len = in_shape[*axis];
+                let mid = cfg.bin(Ty::Usize, BinOp::Div, copy(flat), cu(inner));
+                let position = if outer_extent == 1 {
+                    mid
+                } else {
+                    cfg.bin(Ty::Usize, BinOp::Rem, copy(mid), cu(*index_numel))
+                };
+                let picked = read_index(cfg, index, position);
+                let mut src = cfg.bin(Ty::Usize, BinOp::Mul, copy(picked), cu(inner));
+                if outer_extent != 1 {
+                    let outer = cfg.bin(Ty::Usize, BinOp::Div, copy(mid), cu(*index_numel));
+                    let outer_base =
+                        cfg.bin(Ty::Usize, BinOp::Mul, copy(outer), cu(axis_len * inner));
+                    src = cfg.bin(Ty::Usize, BinOp::Add, copy(outer_base), copy(src));
+                }
+                let inner_i = cfg.bin(Ty::Usize, BinOp::Rem, copy(flat), cu(inner));
+                src = cfg.bin(Ty::Usize, BinOp::Add, copy(src), copy(inner_i));
+                cfg.let_(
+                    vec_ty.clone(),
+                    Rvalue::VectorLoad {
+                        place: elem(self.inputs[0].param, src),
+                        align_bytes: 16,
+                    },
+                )
+            }
+            MovementOp::Concat { axis, inputs } => {
+                let axis_split = AxisSplit::of(out_shape, *axis);
+                let (outer, a, inner_i) = axis_split.coords(cfg, flat);
+                let first_extent = inputs[0].shape[*axis];
+                let max_first = if axis_split.inner == 1 {
+                    first_extent - 4
+                } else {
+                    first_extent - 1
+                };
+                let clamped = cfg.bin(Ty::Usize, BinOp::Min, copy(a), cu(max_first));
+                let first_src = axis_split.source(cfg, outer, clamped, inner_i, first_extent);
+                let first_src = inputs[0].index(cfg, first_src);
+                let first = cfg.let_(
+                    vec_ty.clone(),
+                    Rvalue::VectorLoad {
+                        place: elem(self.inputs[0].param, first_src),
+                        align_bytes: 16,
+                    },
+                );
+                let value = cfg.var(vec_ty.clone(), Rvalue::Use(copy(first)));
+                let mut start = first_extent;
+                for (k, input) in inputs.iter().enumerate().skip(1) {
+                    let extent = input.shape[*axis];
+                    let at_least = cfg.bin(Ty::Bool, BinOp::Ge, copy(a), cu(start));
+                    let below = cfg.bin(Ty::Bool, BinOp::Lt, copy(a), cu(start + extent));
+                    let owns = cfg.both(at_least, below);
+                    cfg.if_then(owns, |cfg| {
+                        let within = cfg.bin(Ty::Usize, BinOp::Sub, copy(a), cu(start));
+                        let src = axis_split.source(cfg, outer, within, inner_i, extent);
+                        let src = input.index(cfg, src);
+                        let moved = cfg.let_(
+                            vec_ty.clone(),
+                            Rvalue::VectorLoad {
+                                place: elem(self.inputs[k].param, src),
+                                align_bytes: 16,
+                            },
+                        );
+                        cfg.assign(Place::local(value), Rvalue::Use(copy(moved)));
+                    });
+                    start += extent;
+                }
+                value
+            }
+            _ => unreachable!("only validated Copy, Gather, and Concat lower via value_vec4"),
         }
     }
 }

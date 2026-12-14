@@ -385,7 +385,9 @@ fn rewrite_rvalue(rv: &mut Rvalue, aliases: &HashMap<u32, Place>) {
         | Rvalue::FromLowBits { operand: op, .. } => rewrite_operand(op, aliases),
         // Card 628: hand-built in kernelgen (like the vector ops below), never produced by MIR lowering;
         // rewritten for completeness.
-        Rvalue::BinaryOp(_, a, b) | Rvalue::BinaryOpNoContract(_, a, b) => {
+        Rvalue::BinaryOp(_, a, b)
+        | Rvalue::BinaryOpNoContract(_, a, b)
+        | Rvalue::PackHalves { low: a, high: b } => {
             rewrite_operand(a, aliases);
             rewrite_operand(b, aliases);
         }

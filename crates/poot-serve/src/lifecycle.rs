@@ -15,6 +15,7 @@ use crate::metrics::Metrics;
 use crate::types::{
     AdminError, AdminJob, AdminReply, AdminRequest, ChoiceReply, Completion, EncodeJob,
     EncodeReply, EncodeRow, EngineMsg, GenEvent, GenerationError, Job, PerTokenInfo, PromptInput,
+    reply_channel,
 };
 
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -402,7 +403,7 @@ impl ChoiceInFlight {
             }
             GenEvent::Done(completion) => {
                 metrics.record_request(self.started.elapsed().as_secs_f64() * 1000.0, self.ttft_ms);
-                self.completion = Some(completion);
+                self.completion = Some(completion.into_completion());
             }
             GenEvent::Failed(failure) => return Err(GenerationError::EngineFailed(failure)),
         }
@@ -507,7 +508,7 @@ pub(crate) fn submit_encode(
     client_gone: ClientGone<'_>,
 ) -> std::result::Result<Encoded, GenerationError> {
     let tokens: usize = rows.iter().map(|row| row.ids.len()).sum();
-    let (reply, rx) = mpsc::channel::<EncodeReply>();
+    let (reply, rx) = reply_channel::<EncodeReply>();
     let (_guard, cancel) = JobGuard::new();
     let start = Instant::now();
     tx.send(EngineMsg::Encode(EncodeJob {

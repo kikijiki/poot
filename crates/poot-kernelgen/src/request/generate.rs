@@ -9,9 +9,10 @@ use super::{
     TiledRead, ViewOperand, Workgroup, arg_top_k_dt, attention_body, attention_combine_body,
     attn_scores_v_gemv_lds, block_top_k_body, cast_bf16_to_f32, cast_f16_to_f32, cast_f32_to_bf16,
     cast_f32_to_f16, cast_i32_to_f32, dense_contraction, dense_tiled_contraction,
-    e4m3fn_packed_to_f32, expert_group, expert_group_lanes, f32_to_e4m3fn_packed, fold_groups,
+    e4m3fn_packed_to_f32, expert_group, expert_group_histogram, expert_group_lanes,
+    expert_group_prefix, expert_group_scatter, f32_to_e4m3fn_packed, fold_groups,
     fused_i32_views_grid, fused_i32_views_grid_pack, fused_row_parallel_views, fused_views,
-    indexed_contraction, matmul_batched_accumulate_grid, matmul_batched_dt_grid,
+    fused_views_vec4, indexed_contraction, matmul_batched_accumulate_grid, matmul_batched_dt_grid,
     matmul_batched_epilogue_dt_grid, movement_body, packed_contraction, packed_kernel,
     pointwise_size, reduce_last_dt, rope_dt, row_size, scan_body, sibling_contraction,
     stable_rank_body,
@@ -145,12 +146,16 @@ pub(super) fn recipe_size(req: &KernelRequest) -> Option<BodySize> {
         KernelRequest::Pointwise(spec) => {
             let pack_lanes = match &spec.form {
                 PointwiseForm::ExactI32Packed { pack, .. } => pack.len(),
-                PointwiseForm::Float { .. } | PointwiseForm::ExactI32 { .. } => 0,
+                PointwiseForm::Float { .. }
+                | PointwiseForm::FloatVec4 { .. }
+                | PointwiseForm::ExactI32 { .. } => 0,
             };
+            let vec4 = matches!(spec.form, PointwiseForm::FloatVec4 { .. });
             Some(pointwise_size(
                 &spec.kernel,
                 spec.out_shape.len(),
                 pack_lanes,
+                vec4,
             ))
         }
         KernelRequest::Row(RowSpec::Fused {
@@ -205,10 +210,30 @@ pub(super) fn build(req: &KernelRequest, caps: &DeviceCaps) -> Result<Generated,
             spec.workgroup.shape(arg_top_k_dt(ENTRY, spec.e, spec.k)),
             KernelLaunch::flat(spec.numel),
         ),
-        KernelRequest::ExpertGroup(spec) => with(
-            expert_group(ENTRY, spec.experts, spec.block),
-            KernelLaunch::flat(expert_group_lanes()),
-        ),
+        KernelRequest::ExpertGroup(spec) => match spec.stage {
+            super::ExpertGroupStage::Single => with(
+                expert_group(ENTRY, spec.experts, spec.block),
+                KernelLaunch::flat(expert_group_lanes()),
+            ),
+            super::ExpertGroupStage::Histogram { groups } => {
+                let threads = groups.saturating_mul(expert_group_lanes());
+                with(
+                    expert_group_histogram(ENTRY, spec.experts),
+                    KernelLaunch::flat(threads),
+                )
+            }
+            super::ExpertGroupStage::Prefix => with(
+                expert_group_prefix(ENTRY, spec.experts, spec.block),
+                KernelLaunch::flat(expert_group_lanes()),
+            ),
+            super::ExpertGroupStage::Scatter { groups } => {
+                let threads = groups.saturating_mul(expert_group_lanes());
+                with(
+                    expert_group_scatter(ENTRY, spec.experts, spec.block),
+                    KernelLaunch::flat(threads),
+                )
+            }
+        },
         KernelRequest::GreedyPick(_) => Err(unsupported(
             "greedy_pick",
             "greedy pick is an AIE serialized schedule; GPU targets use the imported argmax kernels",
@@ -245,6 +270,17 @@ pub(super) fn pointwise(
                 &spec.kernel,
                 fold.x_groups(caps),
                 caps.rounding_conversions,
+            )?),
+            fold.launch(caps),
+        ),
+        PointwiseForm::FloatVec4 { fold } => with(
+            fold.shape(fused_views_vec4(
+                ENTRY,
+                &spec.out_shape,
+                &shapes,
+                &layouts,
+                &spec.kernel,
+                fold.x_groups(caps),
             )?),
             fold.launch(caps),
         ),
@@ -444,6 +480,7 @@ pub(super) fn contraction(
                     activation_stored: *activation_stored,
                     conversions: caps.rounding_conversions,
                 },
+                caps.lds_bytes,
             )?;
             with(
                 body,
@@ -487,6 +524,7 @@ pub(super) fn contraction(
                         activation_stored: *activation_stored,
                         conversions: caps.rounding_conversions,
                     },
+                    caps.lds_bytes,
                 )?,
                 KernelLaunch {
                     grid: *grid,
@@ -520,6 +558,7 @@ pub(super) fn contraction(
                     epilogue.as_ref(),
                     *precision,
                     caps.rounding_conversions,
+                    caps.lds_bytes,
                 )?,
                 KernelLaunch {
                     grid: *grid,

@@ -76,7 +76,10 @@ pub(super) fn extension_set(results: &Path, set: &str, models: &[Model]) -> Resu
 
 /// `a` with its image tag resolved to the digest reference the pods are created from and the sweep records, so a
 /// tag that moves mid-run cannot change the image.
-pub(super) fn pin_run_image(resolver: &dyn DigestResolver, mut a: RunArgs) -> Result<RunArgs> {
+pub(super) fn pin_run_image<R: DigestResolver + ?Sized>(
+    resolver: &R,
+    mut a: RunArgs,
+) -> Result<RunArgs> {
     let image = crate::image_resolve::pin_image(resolver, &a.image)
         .with_context(|| format!("pin image {} to a digest", a.image))?;
     log(format!("image {} pinned to {image}", a.image));

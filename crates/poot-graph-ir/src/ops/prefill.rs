@@ -1,32 +1,11 @@
-#[cfg(any(test, feature = "test-support"))]
-use super::repeat_kv;
 use super::{
     Builder, BuilderError, DType, ElementwiseBinOp, ElementwiseUnOp, RedOp, Requirement, Scalar,
     Traced,
 };
 #[cfg(any(test, feature = "test-support"))]
-use super::{rope_partial, softcap};
+use super::{repeat_kv, softcap};
 
-// --- prefill variants (process the whole prompt in one forward; causal mask + per-position RoPE) ---
-
-/// RoPE for a full sequence `x[.., L, D]` at positions `0..L`. cos/sin are `[max_pos, D]`; rows `0..L`
-/// are sliced and broadcast over the head/batch axes.
-#[cfg(any(test, feature = "test-support"))]
-pub fn rope_prefill(
-    b: &Builder,
-    x: Traced,
-    cos_table: Traced,
-    sin_table: Traced,
-    seq_len: usize,
-) -> Result<Traced, BuilderError> {
-    let shape = b.aval(x)?.shape;
-    let d = super::last_axis("rope", &shape)?;
-    let last = shape.len() - 1;
-    let rot = super::last_axis("rope", &b.aval(cos_table)?.shape)?;
-    let cos = b.slice(cos_table, 0, 0, seq_len)?; // [L, rot]
-    let sin = b.slice(sin_table, 0, 0, seq_len)?;
-    rope_partial(b, x, cos, sin, d, rot, last)
-}
+// --- prefill variants (process the whole prompt in one forward; causal mask) ---
 
 /// Prefill attention over a full sequence: `q[1,Hq,L,D]`, `k`/`v[1,Hkv,L,D]`, additive causal `mask`
 /// (`[1,1,L,L]`, 0 on/below the diagonal, large-negative above) added before softmax. Returns

@@ -13,14 +13,11 @@
 
 use crate::{
     BasicBlock, BinOp, BlockId, Body, COLLECTIVE_LANES, Constant, Fp8Format, FragmentHolder,
-    FragmentMajor, FragmentRole, FragmentTy, IndexAxis, Local, LocalDecl, Operand, Place,
-    ProjectionElem, Rvalue, Statement, SwitchTargets, Terminator, Ty, WmmaDtype, WmmaMat,
-    WmmaShape, WorkgroupLocalDecl, accumulator_map,
+    FragmentRole, FragmentTy, IndexAxis, Local, LocalDecl, Operand, Place, ProjectionElem, Rvalue,
+    Statement, SwitchTargets, Terminator, Ty, WmmaDtype, WmmaMat, WmmaShape, WorkgroupLocalDecl,
 };
 
 pub mod dispatch;
-mod fragment_probe;
-pub use fragment_probe::{AccInit, FragmentProbe, Readout};
 mod subgroup_shuffle;
 pub use subgroup_shuffle::{
     SHUFFLE_F32_SCALE, SHUFFLE_MASKS, SHUFFLE_U32_MARK, subgroup_shuffle_xor_expected,

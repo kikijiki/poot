@@ -5,7 +5,7 @@
 use crate::{EvalOptions, Value, eval};
 use poot_graph_ir::Builder;
 use poot_graph_ir::TensorType;
-use poot_graph_ir::ops::{rope, rope_prefill, rope_sectioned, rope_sectioned_batched};
+use poot_graph_ir::ops::{rope, rope_partial, rope_sectioned};
 use poot_tensor::DType;
 use poot_tensor::HostTensor;
 use std::collections::HashMap;
@@ -137,8 +137,11 @@ fn mrope_batched_matches_independent_per_row_reference() {
     let pos_w = b
         .constant("pos_w", TensorType::new(vec![batch], DType::I32))
         .unwrap();
-    let out =
-        rope_sectioned_batched(&b, x, cos, sin, &[pos_t, pos_h, pos_w], &sections, batch).unwrap();
+    let batched_pos: Vec<_> = [pos_t, pos_h, pos_w]
+        .into_iter()
+        .map(|p| b.reshape(p, vec![batch, 1, 1]).unwrap())
+        .collect();
+    let out = rope_sectioned(&b, x, cos, sin, &batched_pos, &sections).unwrap();
     let (xi, ci, si, pti, phi, pwi) = (
         x.id(),
         cos.id(),
@@ -376,7 +379,9 @@ fn mrope_matches_rope_prefill_bit_exact_when_section_positions_equal_whole_seque
         let sin = b
             .constant("sin", TensorType::f32(vec![max_pos, d]))
             .unwrap();
-        let out = rope_prefill(&b, x, cos, sin, l).unwrap();
+        let cos_slice = b.slice(cos, 0, 0, l).unwrap();
+        let sin_slice = b.slice(sin, 0, 0, l).unwrap();
+        let out = rope_partial(&b, x, cos_slice, sin_slice, d, d, 3).unwrap();
         let (xi, ci, si) = (x.id(), cos.id(), sin.id());
         let g = b.finish(out).unwrap();
         let mut inputs = HashMap::new();

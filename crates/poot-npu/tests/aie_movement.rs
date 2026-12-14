@@ -12,6 +12,7 @@
 
 mod common;
 
+use common::judge::worst_against;
 use poot_eval::test_support::StepFixture;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::Device;
@@ -25,7 +26,6 @@ use poot_graph_plan::{
     compile,
 };
 use poot_kernelgen::{AieRunTiling, ConcatCut, ErrorBound, GatherCut, SliceCut};
-use poot_npu::test_support::worst_against;
 use poot_tensor::{DType, HostTensor};
 
 use common::{constant, constant_bf16, constant_bf16_words, npu, slot_key, store};

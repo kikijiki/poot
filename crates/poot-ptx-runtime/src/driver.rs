@@ -9,6 +9,13 @@ use cudarc::driver::{DriverError, result, sys};
 /// destroyed, each destroy runs at most once per handle, and handle-taking calls run with the owning context
 /// current.
 ///
+/// Architectural cost note (R2-C3-010): this trait has one production impl ([`DriverCleanup`]) and one test
+/// double (`MockCleanup` in `tests.rs`) that exercises CUDA context-activation restoration, device-fault
+/// poisoning, stream queue accounting, and teardown without an NVIDIA GPU. In non-test builds,
+/// [`driver_handle::Handle`] aliases the zero-sized [`DriverCleanup`] and [`driver_handle::DriverRef`]
+/// aliases `&DriverCleanup`, eliminating `Arc` and `dyn` dispatch completely; `Arc<dyn CudaDriver>` exists
+/// only under `#[cfg(test)]`.
+///
 /// [`PtxOwner`]: crate::owner::PtxOwner
 pub(crate) trait CudaDriver: Send + Sync {
     fn get_current(&self) -> Result<Option<sys::CUcontext>, DriverError>;
@@ -80,6 +87,7 @@ pub(crate) trait CudaDriver: Send + Sync {
     fn synchronize_event(&self, event: sys::CUevent) -> Result<(), DriverError>;
 }
 
+#[derive(Clone)]
 pub(crate) struct DriverCleanup;
 
 impl CudaDriver for DriverCleanup {
@@ -270,5 +278,35 @@ impl CudaDriver for DriverCleanup {
     fn synchronize_event(&self, event: sys::CUevent) -> Result<(), DriverError> {
         // SAFETY: `event` is a live handle (trait contract).
         unsafe { result::event::synchronize(event) }
+    }
+}
+
+#[cfg(not(test))]
+pub(crate) mod driver_handle {
+    pub(crate) type Handle = super::DriverCleanup;
+    pub(crate) type DriverRef<'a> = &'a super::DriverCleanup;
+
+    pub(crate) fn native() -> Handle {
+        super::DriverCleanup
+    }
+
+    pub(crate) fn as_driver(handle: &Handle) -> DriverRef<'_> {
+        handle
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod driver_handle {
+    use std::sync::Arc;
+
+    pub(crate) type Handle = Arc<dyn super::CudaDriver>;
+    pub(crate) type DriverRef<'a> = &'a dyn super::CudaDriver;
+
+    pub(crate) fn native() -> Handle {
+        Arc::new(super::DriverCleanup)
+    }
+
+    pub(crate) fn as_driver(handle: &Handle) -> DriverRef<'_> {
+        handle.as_ref()
     }
 }

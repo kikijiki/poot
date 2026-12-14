@@ -6,6 +6,7 @@
     reason = "compiled once per test binary, each using a different subset"
 )]
 
+pub(crate) mod judge;
 pub(crate) mod linked;
 
 use std::fs::File;

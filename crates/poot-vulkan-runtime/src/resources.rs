@@ -1,3 +1,5 @@
+#[cfg(not(test))]
+use crate::driver::ResourceDispatch;
 use crate::{DeviceOwner, VulkanError};
 use ash::vk;
 

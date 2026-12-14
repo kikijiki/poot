@@ -150,7 +150,7 @@ fn fused_gpu_matches_cpu_over_random_graphs() {
     // one leaf is a row-broadcast input ([..,1]), exercising the fused kernel's broadcast-stride path. Each seed is one
     // (shape, structure), so the unique-kernel count (hence disk-cached llc compiles) stays about one per seed.
     use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
-    use poot_graph_plan::{cse, fuse};
+    use poot_graph_plan::{CompileLimits, CompileOptions, compile};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -254,8 +254,14 @@ fn fused_gpu_matches_cpu_over_random_graphs() {
             bcast.id(),
             HostTensor::f32(bshape.clone(), fill(seed * 7 + 101, bnumel)),
         );
-        let fg = fuse(&cse(&g).unwrap(), poot_graph_plan::RowOutputs::Multiple).unwrap();
-        if fg.eqns().len() < g.eqns().len() {
+        let fg = compile(
+            &g,
+            &target,
+            &CompileOptions::new(CompileLimits::STANDARD)
+                .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
+        )
+        .unwrap();
+        if fg.graph().eqns().len() < g.eqns().len() {
             fused_total += 1;
         }
         let eval_inputs: HashMap<_, Value> = inputs
@@ -267,7 +273,7 @@ fn fused_gpu_matches_cpu_over_random_graphs() {
             .output
             .into_host()
             .unwrap();
-        let got = run_via_contract(&mut gpu, target, &fg, &inputs);
+        let got = run_via_contract(&mut gpu, target, &g, &inputs);
         assert_eq!(got.shape(), cpu.shape(), "seed {seed}: shape");
         for (i, (a, c)) in got
             .as_f32()
@@ -281,7 +287,7 @@ fn fused_gpu_matches_cpu_over_random_graphs() {
                 (a - c).abs() <= tol,
                 "seed {seed} elem {i}: fused-gpu {a} vs cpu {c} ({} -> {} eqns)",
                 g.eqns().len(),
-                fg.eqns().len()
+                fg.graph().eqns().len()
             );
         }
     }
@@ -300,7 +306,6 @@ fn movement_gpu_matches_cpu_over_random_graphs() {
     // CPU eager eval within a tight tolerance (pointwise on the GPU may contract to FMA, so not bit-exact). Small shapes and
     // short chains bound the unique-kernel count. Runs only existing kernels, no new SPIR-V.
     use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp};
-    use poot_graph_plan::{cse, fuse};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -441,12 +446,7 @@ fn movement_gpu_matches_cpu_over_random_graphs() {
             .output
             .into_host()
             .unwrap();
-        let got = run_via_contract(
-            &mut gpu,
-            target,
-            &fuse(&cse(&g).unwrap(), poot_graph_plan::RowOutputs::Multiple).unwrap(),
-            &inputs,
-        );
+        let got = run_via_contract(&mut gpu, target, &g, &inputs);
         assert_eq!(
             got.shape(),
             cpu.shape(),

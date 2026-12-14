@@ -428,7 +428,7 @@ fn expert_stack_use(
 mod tests {
     use crate::passes::ElementwiseBinOp;
     use crate::passes::reject_packed_dequant_escapes;
-    use crate::{recognize_packed_contractions, recognize_packed_row_gathers};
+    use crate::passes::{recognize_packed_contractions, recognize_packed_row_gathers};
     use poot_quant::WeightFormat;
     use poot_quant::{PackedWeight, SourceRole};
     use poot_weights::{FfnRole, WeightRole};

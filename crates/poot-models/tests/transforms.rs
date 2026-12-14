@@ -9,7 +9,6 @@ use poot_graph_ir::{
     Atom, ElementwiseBinOp, Eqn, ExecutionValidationFailure, Graph, MAX_VALIDATION_PACKET_BYTES,
     OpKind, Storage, ValidationId, ValueId, ValueMeta, ValueTable,
 };
-use poot_graph_plan::{collapse_reshape_chains, cse, dce, elide_noop_transposes, fuse};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
 use poot_tensor::HostTensor;
@@ -38,13 +37,23 @@ fn deep_qwen2_decode() -> Graph {
     )
 }
 
+fn compiled(g: &Graph) -> Graph {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+    .expect("compile qwen2 decode graph")
+}
+
 #[test]
 fn cse_shrinks_qwen2_and_stays_valid() {
     let g = deep_qwen2_decode();
-    let c = cse(&g).unwrap();
+    let c = compiled(&g);
     assert!(
         c.eqns().len() < g.eqns().len(),
-        "cse should remove eqns: {} -> {}",
+        "compile should remove eqns: {} -> {}",
         g.eqns().len(),
         c.eqns().len()
     );
@@ -55,15 +64,15 @@ fn cse_shrinks_qwen2_and_stays_valid() {
 #[test]
 fn cse_is_idempotent_on_qwen2() {
     let g = deep_qwen2_decode();
-    let c1 = cse(&g).unwrap();
-    let c2 = cse(&c1).unwrap();
+    let c1 = compiled(&g);
+    let c2 = compiled(&c1);
     assert_eq!(c1.eqns().len(), c2.eqns().len());
 }
 
 #[test]
 fn dce_keeps_qwen2_valid() {
     let g = deep_qwen2_decode();
-    let d = dce(&g).unwrap();
+    let d = compiled(&g);
     assert_eq!(d.aval(d.result()).shape, g.aval(g.result()).shape);
 }
 
@@ -79,10 +88,11 @@ fn qwen2_value_preserving_transforms_keep_validation_bits() {
         2,
     );
 
-    // Computed witnesses downstream of a real MatMul: `exact = h - h` is exactly zero for finite `h`; `fused = exact * h`
-    // is a single-use pointwise consumer that fusion would absorb `exact` into unless validation roots are pinned;
-    // `duplicate = h - h` is a structural duplicate CSE must remap; `failing = h * h + h` is a nonzero witness through a
-    // fusible chain, declared by a second graph so the reported failure pins real nonzero bits across transforms.
+    // Canonical count witnesses downstream of a real MatMul: `obs = (h >= h)` is 1.0 for finite `h` (a canonical
+    // observation); `exact = obs - obs` is 0.0; `fused = exact * obs` is a single-use pointwise consumer that fusion
+    // would absorb `exact` into unless validation roots are pinned; `duplicate = obs - obs` is a structural duplicate
+    // CSE must remap; `failing = obs + obs` is a nonzero witness declared by a second graph so the reported failure
+    // pins real nonzero bits across transforms.
     let h = traced
         .eqns()
         .iter()
@@ -104,7 +114,7 @@ fn qwen2_value_preserving_transforms_keep_validation_bits() {
     let h_aval = traced.aval(h).clone();
     let first_new = traced.values().next_id().expect("the table has room");
     // The five new equations, appended in order; each result is the next value id.
-    let (exact, fused, duplicate, square, failing) = (
+    let (obs, exact, fused, duplicate, failing) = (
         first_new,
         ValueId::new(first_new.index() as u32 + 1),
         ValueId::new(first_new.index() as u32 + 2),
@@ -112,11 +122,11 @@ fn qwen2_value_preserving_transforms_keep_validation_bits() {
         ValueId::new(first_new.index() as u32 + 4),
     );
     let appended = [
-        (ElementwiseBinOp::Sub, h, h, exact),
-        (ElementwiseBinOp::Mul, exact, h, fused),
-        (ElementwiseBinOp::Sub, h, h, duplicate),
-        (ElementwiseBinOp::Mul, h, h, square),
-        (ElementwiseBinOp::Add, square, h, failing),
+        (ElementwiseBinOp::Ge, h, h, obs),
+        (ElementwiseBinOp::Sub, obs, obs, exact),
+        (ElementwiseBinOp::Mul, exact, obs, fused),
+        (ElementwiseBinOp::Sub, obs, obs, duplicate),
+        (ElementwiseBinOp::Add, obs, obs, failing),
     ];
     let with_equations = |graph: &Graph| -> poot_graph_ir::GraphEdit {
         let mut draft = poot_graph_ir::GraphEdit::new();
@@ -186,12 +196,27 @@ fn qwen2_value_preserving_transforms_keep_validation_bits() {
         })
         .collect();
 
+    fn bind_inputs(
+        graph: &Graph,
+        inputs: &HashMap<ValueId, HostTensor>,
+    ) -> HashMap<ValueId, Value> {
+        let mut bound: HashMap<ValueId, Value> =
+            inputs.iter().map(|(&k, v)| (k, v.clone().into())).collect();
+        for &id in graph.inputs() {
+            if let Storage::Computed(computed) = graph.meta(id).storage {
+                bound
+                    .entry(id)
+                    .or_insert_with(|| computed.tensor().expect("computed constant").into());
+            }
+        }
+        bound
+    }
+
     fn execution_snapshot(
         graph: &Graph,
         inputs: &HashMap<ValueId, HostTensor>,
     ) -> (Vec<u32>, Vec<u32>, Vec<Vec<u32>>) {
-        let inputs_v: HashMap<ValueId, Value> =
-            inputs.iter().map(|(&k, v)| (k, v.clone().into())).collect();
+        let inputs_v = bind_inputs(graph, inputs);
         let result = eval(graph, &inputs_v, EvalOptions::default().keep_environment())
             .expect("validation-bearing graph evaluates");
         let environment: ValueTable<Option<HostTensor>> = result
@@ -242,8 +267,7 @@ fn qwen2_value_preserving_transforms_keep_validation_bits() {
 
     let expected = execution_snapshot(&graph, &inputs);
     let failure = |graph: &Graph| -> ExecutionValidationFailure {
-        let inputs_v: HashMap<ValueId, Value> =
-            inputs.iter().map(|(&k, v)| (k, v.clone().into())).collect();
+        let inputs_v = bind_inputs(graph, &inputs);
         match eval(graph, &inputs_v, EvalOptions::default()) {
             Err(EvalError::Validation(failure)) => failure,
             other => panic!("expected a validation failure, got {other:?}"),
@@ -256,35 +280,25 @@ fn qwen2_value_preserving_transforms_keep_validation_bits() {
         0,
         "the failing witness must report nonzero bits"
     );
-    type Transform = fn(&Graph) -> Result<Graph, poot_graph_ir::EditError>;
-    let transforms: [(&str, Transform); 5] = [
-        ("cse", cse),
-        ("dce", dce),
-        ("fusion", |g| fuse(g, poot_graph_plan::RowOutputs::Multiple)),
-        ("reshape cleanup", collapse_reshape_chains),
-        ("transpose elision", elide_noop_transposes),
-    ];
-    for (name, transform) in transforms {
-        let transformed = transform(&graph).unwrap();
-        assert_eq!(
-            poot_graph_ir::ValidationPacketLayout::for_graph(&transformed),
-            poot_graph_ir::ValidationPacketLayout::for_graph(&graph),
-            "{name} changed the canonical packet layout"
-        );
-        assert_eq!(
-            execution_snapshot(&transformed, &inputs),
-            expected,
-            "{name} changed primary values, validation bits, or state"
-        );
-        assert_eq!(
-            failure(&transform(&failing_graph).unwrap()),
-            expected_failure,
-            "{name} changed the reported validation failure"
-        );
-    }
+    let transformed = compiled(&graph);
     assert_eq!(
-        cse(&graph).unwrap().witnesses().nth(2).unwrap().value,
+        poot_graph_ir::ValidationPacketLayout::for_graph(&transformed),
+        poot_graph_ir::ValidationPacketLayout::for_graph(&graph),
+        "compile changed the canonical packet layout"
+    );
+    assert_eq!(
+        execution_snapshot(&transformed, &inputs),
+        expected,
+        "compile changed primary values, validation bits, or state"
+    );
+    assert_eq!(
+        failure(&compiled(&failing_graph)),
+        expected_failure,
+        "compile changed the reported validation failure"
+    );
+    assert_eq!(
+        transformed.witnesses().nth(2).unwrap().value,
         exact,
-        "CSE must remap the duplicate witness to its canonical producer"
+        "compile's CSE must remap the duplicate witness to its canonical producer"
     );
 }

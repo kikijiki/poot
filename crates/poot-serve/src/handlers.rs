@@ -38,18 +38,40 @@ pub(crate) fn account_generation_error(metrics: &Metrics, error: &GenerationErro
     }
 }
 
-/// Answer a request that failed validation, before any header is written: the status and OpenAI error
-/// type its cause decides ([`ApiError::status_and_type`]).
-fn respond_shaping_error(stream: &mut TcpStream, error: &ApiError) -> Result<()> {
-    let (status, type_) = error.status_and_type();
-    respond_error(stream, status, error_chain(error), type_)
+/// Transport sink for SSE streaming handlers: monomorphized statically on `TcpStream` in production
+/// (zero overhead, no thread-local hooks) and wrapped by a counting sink in tests to observe frame
+/// attempts and write-deadline blocking time directly.
+pub(crate) trait SseSink {
+    fn write_raw(&mut self, bytes: &[u8]) -> std::io::Result<()>;
+    fn write_frame(&mut self, bytes: &[u8]) -> std::io::Result<()>;
+    fn respond_shaping_error(&mut self, error: &ApiError) -> Result<()>;
+    fn peer_probe(&self) -> Option<TcpStream>;
+}
+
+impl SseSink for TcpStream {
+    fn write_raw(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        write_all_within(self, bytes)
+    }
+
+    fn write_frame(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        write_all_within(self, bytes)
+    }
+
+    fn respond_shaping_error(&mut self, error: &ApiError) -> Result<()> {
+        let (status, type_) = error.status_and_type();
+        respond_error(self, status, error_chain(error), type_)
+    }
+
+    fn peer_probe(&self) -> Option<TcpStream> {
+        self.try_clone().ok()
+    }
 }
 
 /// Emit the terminal response after SSE headers when generation did not reach `Done`: an OpenAI-shaped
 /// error object as a data event (the status is already 200). No finish chunk, usage receipt, or `[DONE]`,
 /// since those signal success. Cancellation writes nothing; the client transport is already gone.
 pub(crate) fn stream_generation_error(
-    stream: &mut TcpStream,
+    stream: &mut impl SseSink,
     metrics: &Metrics,
     error: &GenerationError,
 ) -> Result<()> {
@@ -75,38 +97,19 @@ pub(crate) fn stream_generation_error(
     Ok(())
 }
 
-/// A recorder around one frame write: runs `write` and returns its result. A test installs one on its
-/// handler thread to count attempts and time them; none is installed in a served build.
-type FrameRecorder = fn(&mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<()>;
-
-thread_local! {
-    static FRAME_RECORDER: std::cell::Cell<Option<FrameRecorder>> = const { std::cell::Cell::new(None) };
-}
-
 /// Write and flush one SSE data event as a single fallible operation, so a timeout or error returns
-/// immediately and no later finalization frame is attempted. One call is one write-deadline window; a
-/// recorder installed on the thread sees each call, so "no later frame is attempted" is counted rather
-/// than inferred from wall time.
+/// immediately and no later finalization frame is attempted. One call is one write-deadline window.
 pub(crate) fn write_sse_data(
-    stream: &mut TcpStream,
+    stream: &mut impl SseSink,
     data: &impl std::fmt::Display,
 ) -> std::io::Result<()> {
-    match FRAME_RECORDER.get() {
-        Some(record) => record(&mut || write_sse_frame(stream, data)),
-        None => write_sse_frame(stream, data),
-    }
-}
-
-/// The one blocking socket write behind [`write_sse_data`]: the frame bytes, within the write deadline
-/// as a whole. Split out so a recorder can wrap the whole operation.
-fn write_sse_frame(stream: &mut TcpStream, data: &impl std::fmt::Display) -> std::io::Result<()> {
-    write_all_within(stream, format!("data: {data}\n\n").as_bytes())
+    stream.write_frame(format!("data: {data}\n\n").as_bytes())
 }
 
 /// An SSE comment sent while tool output is buffered. It carries no model output, but its write/flush
 /// detects disconnect and backpressure at each generated token.
-pub(crate) fn write_tool_stream_heartbeat(stream: &mut TcpStream) -> std::io::Result<()> {
-    write_all_within(stream, b": poot-tool-buffering\n\n")
+pub(crate) fn write_tool_stream_heartbeat(stream: &mut impl SseSink) -> std::io::Result<()> {
+    stream.write_raw(b": poot-tool-buffering\n\n")
 }
 
 const SSE_HEADERS: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -325,7 +328,7 @@ fn completion_tokens(model: &ModelHandle, completion: &Completion) -> Result<usi
 /// emits an SSE error event and closes without success metadata. The usage chunk reports
 /// time-to-first-token, total time, and decode tok/s.
 pub(crate) fn stream_completion(
-    stream: &mut TcpStream,
+    stream: &mut impl SseSink,
     served: &Served,
     metrics: &Metrics,
     req: &CompletionReq,
@@ -340,13 +343,13 @@ pub(crate) fn stream_completion(
     });
     let (shaped, choices, reply) = match prepared {
         Ok(prepared) => prepared,
-        Err(e) => return respond_shaping_error(stream, &e),
+        Err(e) => return stream.respond_shaping_error(&e),
     };
-    write_all_within(stream, SSE_HEADERS)?;
+    stream.write_raw(SSE_HEADERS)?;
     let start = Instant::now();
     let mut ttft: Option<Duration> = None;
     // A second handle on the socket, for the hang-up probe: the token closure owns the writes.
-    let probe = stream.try_clone().ok();
+    let probe = stream.peer_probe();
     let gone = || probe.as_ref().is_some_and(peer_closed);
     let submitted = submit(
         &served.engine,
@@ -577,7 +580,7 @@ pub(crate) fn handle_chat(
 /// choice's `finish_reason` chunk, the usage chunk when asked for, and `[DONE]`. Headers are sent before
 /// generation, so a mid-stream failure emits an error event and no success metadata.
 pub(crate) fn stream_chat(
-    stream: &mut TcpStream,
+    stream: &mut impl SseSink,
     served: &Served,
     metrics: &Metrics,
     req: &ChatReq,
@@ -585,7 +588,7 @@ pub(crate) fn stream_chat(
     let _inflight = InFlight::enter(metrics);
     // A second handle on the socket, for the hang-up probe: the shaping of a request with images waits on
     // the vision thread, and the token closure owns the writes.
-    let probe = stream.try_clone().ok();
+    let probe = stream.peer_probe();
     let gone = || probe.as_ref().is_some_and(peer_closed);
     // Validate before sending the 200 + SSE headers (as in stream_completion).
     let prepared = shape_chat(served, req, &gone).and_then(|shaped| -> Result<_, ApiError> {
@@ -595,9 +598,9 @@ pub(crate) fn stream_chat(
     });
     let (shaped, choices, reply) = match prepared {
         Ok(prepared) => prepared,
-        Err(e) => return respond_shaping_error(stream, &e),
+        Err(e) => return stream.respond_shaping_error(&e),
     };
-    write_all_within(stream, SSE_HEADERS)?;
+    stream.write_raw(SSE_HEADERS)?;
     // When the request offers `tools`, the output is buffered instead of streamed as content deltas,
     // since a tool call's markup must not reach the client as content. At choice end: parsed calls become
     // a `delta.tool_calls` chunk; otherwise the text is flushed as one content delta.
@@ -974,40 +977,4 @@ pub(crate) fn stream_receipt(
         "tokens_per_second": round2(tps),
     });
     chunk.to_string()
-}
-
-/// Test-only count of response-frame write attempts, so a test can assert how many frames a handler
-/// tried after a write deadline fired instead of inferring it from wall time (which also carries work
-/// the deadline does not govern). Installed on the handler's own thread, so tests that share a process
-/// never see each other's attempts. Declared last so `clippy::items_after_test_module` stays quiet.
-#[cfg(test)]
-pub(crate) mod sse_write_probe {
-    use std::cell::Cell;
-    use std::time::{Duration, Instant};
-
-    thread_local! {
-        /// `(attempts, blocked)`: frame writes on this thread and the time inside them; a saturated
-        /// attempt costs one write deadline.
-        static RECORD: Cell<(usize, Duration)> = const { Cell::new((0, Duration::ZERO)) };
-    }
-
-    fn attempt(write: &mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
-        let started = Instant::now();
-        let result = write();
-        RECORD.with(|record| {
-            let (attempts, blocked) = record.get();
-            record.set((attempts + 1, blocked + started.elapsed()));
-        });
-        result
-    }
-
-    /// Record the frame writes the calling thread makes from now on.
-    pub(crate) fn install() {
-        super::FRAME_RECORDER.set(Some(attempt));
-    }
-
-    /// `(attempts, blocked)` recorded so far on the calling thread.
-    pub(crate) fn summary() -> (usize, Duration) {
-        RECORD.with(|record| record.get())
-    }
 }

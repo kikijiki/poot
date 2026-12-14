@@ -845,7 +845,9 @@ mod tests {
     /// register only one of the two (skip the head); red.
     #[test]
     fn a_q8_0_embedding_with_a_tied_head_claims_a_row_gather_and_a_contraction() {
-        use poot_graph_plan::{recognize_packed_contractions, recognize_packed_row_gathers};
+        use poot_graph_ir::ContractionHead;
+        use poot_graph_plan::{CompileLimits, CompileOptions, Target, compile};
+        use poot_target::{Backend, DeviceCaps};
 
         let (bytes, reference_store) = gguf_fixture(true);
         let file = StoredBytes::from(bytes);
@@ -877,8 +879,14 @@ mod tests {
             .unwrap();
         let bound =
             bind_packed_weights(&g, &WeightFormats::from_weight_map(model.weights())).unwrap();
-        let claimed =
-            recognize_packed_row_gathers(&recognize_packed_contractions(&bound).unwrap()).unwrap();
+        let target = Target::Gpu {
+            backend: Backend::Nvptx,
+            caps: DeviceCaps::ptx_default(),
+        };
+        let options = CompileOptions::new(CompileLimits::STANDARD)
+            .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact);
+        let program = compile(&bound, &target, &options).unwrap();
+        let claimed = program.graph();
         let count = |f: fn(&OpKind) -> bool| claimed.eqns().iter().filter(|e| f(&e.op)).count();
         assert_eq!(
             count(|op| matches!(op, OpKind::PackedRowGather { .. })),
@@ -886,7 +894,14 @@ mod tests {
             "the embedding"
         );
         assert_eq!(
-            count(|op| matches!(op, OpKind::PackedContraction { .. })),
+            count(|op| matches!(
+                op,
+                OpKind::PackedContraction { .. }
+                    | OpKind::ContractionEpilogue {
+                        head: ContractionHead::Packed { .. },
+                        ..
+                    }
+            )),
             15,
             "14 projections and the head"
         );
@@ -898,7 +913,7 @@ mod tests {
             .collect();
         let zeros: Vec<&[f32]> = zeros.iter().map(Vec::as_slice).collect();
         let (got, state) = oracle::eval(
-            &claimed,
+            claimed,
             &store,
             model.weights(),
             &[],

@@ -368,7 +368,7 @@ fn n_128_runs_as_128_jobs_from_one_handler_thread() {
     );
     for job in &jobs {
         job.reply
-            .send(GenEvent::Done(Completion {
+            .send(terminal_delivery_probe::done_for_test(Completion {
                 prompt_tokens: 1,
                 tokens: vec![1],
                 text: "x".into(),

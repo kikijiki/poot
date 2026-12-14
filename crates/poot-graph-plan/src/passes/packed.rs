@@ -1,10 +1,3 @@
-#![cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        unreachable_pub,
-        reason = "ADR-0113: recognize_packed_* are re-exported only under test-support; production runs through compile"
-    )
-)]
 use super::{Atom, EditError, Eqn, Graph, HashMap, HashSet, OpKind, Storage, ValueId, with_eqns};
 use poot_graph_ir::{ContractionRows, Slot, ValueTable};
 /// Names the packed equation a [`PackedDequantProductionError`] is about, for its message.
@@ -608,7 +601,7 @@ fn find_packed_claims(
 ///
 /// Generic over the validation channel: a validation value is a liveness root, so a member that a witness
 /// observes is a graph escape and its claim is left unrecognized.
-pub fn recognize_packed_contractions(g: &Graph) -> Result<Graph, EditError> {
+pub(crate) fn recognize_packed_contractions(g: &Graph) -> Result<Graph, EditError> {
     let consumers = packed_consumer_map(g);
     let mut producer = HashMap::new();
     for (index, eqn) in g.eqns().iter().enumerate() {
@@ -680,7 +673,7 @@ pub fn recognize_packed_contractions(g: &Graph) -> Result<Graph, EditError> {
 /// token-embedding lookup - as one `PackedRowGather(carriers.., ids)`, so only the gathered rows are
 /// decoded and no `[out, K]` table is materialized. The dequant must have the gather as its only
 /// consumer and not escape; its carriers must pass the same structural check as every claim.
-pub fn recognize_packed_row_gathers(g: &Graph) -> Result<Graph, EditError> {
+pub(crate) fn recognize_packed_row_gathers(g: &Graph) -> Result<Graph, EditError> {
     let consumers = packed_consumer_map(g);
     let mut producer = HashMap::new();
     for (index, eqn) in g.eqns().iter().enumerate() {

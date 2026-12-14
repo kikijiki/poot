@@ -17,7 +17,11 @@ fn limits() -> kg::BodyLimits {
 /// The grouping the kernel computes for `ids` over `experts` experts in tiles of `block`.
 fn run_group(ids: &[i32], experts: usize, block: usize) -> Vec<i32> {
     let generated = kg::generate(
-        &kg::KernelRequest::ExpertGroup(kg::ExpertGroupSpec { experts, block }),
+        &kg::KernelRequest::ExpertGroup(kg::ExpertGroupSpec {
+            experts,
+            block,
+            stage: kg::ExpertGroupStage::Single,
+        }),
         &poot_test_util::device_caps::wgpu_rdna3_igpu(),
         &limits(),
     )
@@ -199,6 +203,237 @@ fn run_grouped(x: &[f32], ids: &[i32]) -> Vec<f32> {
     )
     .unwrap();
     buffers[4].to_f32s().unwrap()
+}
+
+/// The grouping the multi-workgroup 3-stage pipeline computes for `ids` over `experts` experts in
+/// tiles of `block`.
+fn run_group_parallel(ids: &[i32], experts: usize, block: usize) -> Vec<i32> {
+    let caps = poot_test_util::device_caps::wgpu_rdna3_igpu();
+    let buckets = experts + 1;
+    let groups = ids.len().div_ceil(kg::EXPERT_GROUP_TILE_ROWS);
+    let hist = kg::generate(
+        &kg::KernelRequest::ExpertGroup(kg::ExpertGroupSpec {
+            experts,
+            block,
+            stage: kg::ExpertGroupStage::Histogram { groups },
+        }),
+        &caps,
+        &limits(),
+    )
+    .unwrap();
+    let prefix = kg::generate(
+        &kg::KernelRequest::ExpertGroup(kg::ExpertGroupSpec {
+            experts,
+            block,
+            stage: kg::ExpertGroupStage::Prefix,
+        }),
+        &caps,
+        &limits(),
+    )
+    .unwrap();
+    let scatter = kg::generate(
+        &kg::KernelRequest::ExpertGroup(kg::ExpertGroupSpec {
+            experts,
+            block,
+            stage: kg::ExpertGroupStage::Scatter { groups },
+        }),
+        &caps,
+        &limits(),
+    )
+    .unwrap();
+
+    for (label, generated) in [("hist", &hist), ("prefix", &prefix), ("scatter", &scatter)] {
+        generated
+            .body
+            .verify()
+            .unwrap_or_else(|e| panic!("{label} failed kernel-ir verify: {e}"));
+    }
+
+    let mut counts_buf = Buffer::from_u32s(&vec![0xdead_beef; groups * buckets]);
+    let mut offsets_buf = Buffer::from_u32s(&vec![0xbaad_f00d; (groups + 1) * buckets + 1]);
+    let words = ExpertGrouping {
+        rows: ids.len(),
+        experts,
+        block,
+    }
+    .len();
+    let mut out_buf = Buffer::from_i32s(&vec![-7; words]);
+    let ids_buf = Buffer::from_i32s(ids);
+
+    // Stage 1: Histogram
+    let mut bufs1 = [ids_buf.clone(), counts_buf];
+    let wg1 = hist.body.workgroup_size[0];
+    run(
+        &hist.body,
+        [hist.launch.grid[0].div_ceil(wg1), 1, 1],
+        &mut bufs1,
+    )
+    .unwrap_or_else(|e| panic!("hist failed: {e}"));
+    counts_buf = bufs1.into_iter().nth(1).unwrap();
+
+    // Stage 2: Prefix
+    let mut bufs2 = [counts_buf, offsets_buf];
+    let wg2 = prefix.body.workgroup_size[0];
+    run(
+        &prefix.body,
+        [prefix.launch.grid[0].div_ceil(wg2), 1, 1],
+        &mut bufs2,
+    )
+    .unwrap_or_else(|e| panic!("prefix failed: {e}"));
+    offsets_buf = bufs2.into_iter().nth(1).unwrap();
+
+    // Stage 3: Scatter
+    let mut bufs3 = [ids_buf, offsets_buf, out_buf];
+    let wg3 = scatter.body.workgroup_size[0];
+    run(
+        &scatter.body,
+        [scatter.launch.grid[0].div_ceil(wg3), 1, 1],
+        &mut bufs3,
+    )
+    .unwrap_or_else(|e| panic!("scatter failed: {e}"));
+    out_buf = bufs3.into_iter().nth(2).unwrap();
+    out_buf.to_i32s().unwrap()
+}
+
+/// SC-001 (POOT-1758): the multi-workgroup parallel `ExpertGroup` pipeline matches the CPU
+/// `ExpertGrouping` reference bit-identically across sizes (`M in {512, 1024}` plus non-multiples
+/// of the tile size) and expert counts (`E in {8, 64, 512}`), including empty buckets, single-expert
+/// concentration, partial tiles, and out-of-range ids (`< 0`, `>= E`, `i32::MIN`, `i32::MAX`).
+///
+/// Mutation (observed red): perturb the per-tile exclusive offset in `expert_group_prefix` by adding
+/// `+1` to `next_cur`; rows land shifted by one per tile and this test fails immediately.
+#[test]
+fn parallel_expert_group_matches_cpu_reference_across_edge_cases() {
+    let make_ids = |rows: usize, experts: usize| -> Vec<i32> {
+        (0..rows)
+            .map(|r| match r {
+                0 => -1,
+                17 => experts as i32,
+                129 => i32::MIN,
+                257 => i32::MAX,
+                // Leave every third expert empty so empty buckets are always exercised.
+                _ => {
+                    let raw = (r * 7 + 3) % experts;
+                    let adjusted = if experts >= 3 && raw.is_multiple_of(3) {
+                        (raw + 1) % experts
+                    } else {
+                        raw
+                    };
+                    adjusted as i32
+                }
+            })
+            .collect()
+    };
+
+    for (rows, experts, block) in [
+        (512, 8, 4),
+        (512, 64, 16),
+        (512, 255, 16),
+        (512, 256, 16),
+        (513, 8, 3),
+        (700, 300, 16),
+        (1024, 64, 32),
+        (512, 511, 32),
+        (512, 512, 32),
+        (520, 8, 16),
+    ] {
+        let ids = make_ids(rows, experts);
+        assert_eq!(
+            run_group_parallel(&ids, experts, block),
+            reference(&ids, experts, block),
+            "parallel expert_group mismatch for M={rows}, E={experts}, block={block}"
+        );
+    }
+
+    // All rows on one expert (concentrated bucket spanning multiple tiles).
+    let single_expert = vec![3i32; 520];
+    assert_eq!(
+        run_group_parallel(&single_expert, 8, 16),
+        reference(&single_expert, 8, 16),
+        "single-expert concentration"
+    );
+
+    // Every id out of range.
+    let all_bad: Vec<i32> = (0..520i32)
+        .map(|r| if r % 2 == 0 { -(r + 1) } else { 8 + r })
+        .collect();
+    assert_eq!(
+        run_group_parallel(&all_bad, 8, 16),
+        reference(&all_bad, 8, 16),
+        "all out-of-range ids"
+    );
+}
+
+/// Parallel `ExpertGroup` at `(M = 10,240, E = 512, block = 32)` compiles cleanly to valid SPIR-V
+/// (`spirv-val` for `vulkan1.2 --relax-block-layout` and `vulkan1.3`) and NVPTX PTX for all 3 stages.
+#[test]
+fn parallel_expert_group_compiles_for_spirv_and_nvptx() {
+    poot_test_util::toolchain::require_tools(&["llc"]);
+    if std::env::var_os("POOT_REQUIRE_PTX").is_none() {
+        poot_test_util::toolchain::require_tools(&["spirv-val"]);
+    }
+    let has_spirv_val = std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok();
+    if !has_spirv_val {
+        poot_test_util::skip_report("poot-kernelgen", &"spirv-val not on PATH");
+    }
+    let caps = poot_test_util::device_caps::wgpu_rdna3_igpu();
+    let groups = 10_240usize.div_ceil(kg::EXPERT_GROUP_TILE_ROWS);
+    assert!(groups >= 10, "expected >= 10 workgroups, got {groups}");
+    let stages = [
+        ("hist", kg::ExpertGroupStage::Histogram { groups }),
+        ("prefix", kg::ExpertGroupStage::Prefix),
+        ("scatter", kg::ExpertGroupStage::Scatter { groups }),
+    ];
+    let dir = std::env::temp_dir().join("poot-kernelgen-expert-group-parallel");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, stage) in stages {
+        let generated = kg::generate(
+            &kg::KernelRequest::ExpertGroup(kg::ExpertGroupSpec {
+                experts: 512,
+                block: 32,
+                stage,
+            }),
+            &caps,
+            &limits(),
+        )
+        .unwrap();
+        generated.body.verify().unwrap();
+        let spv_path =
+            poot_codegen::artifact_path(&dir, name, poot_codegen::CodegenTarget::SpirvVulkan);
+        poot_codegen::compile(
+            &generated.body,
+            poot_codegen::CodegenTarget::SpirvVulkan,
+            &spv_path,
+        )
+        .unwrap_or_else(|e| panic!("{name} SPIR-V compile failed: {e}"));
+        if has_spirv_val {
+            for args in [
+                ["--target-env", "vulkan1.2", "--relax-block-layout"].as_slice(),
+                ["--target-env", "vulkan1.3"].as_slice(),
+            ] {
+                let v = std::process::Command::new("spirv-val")
+                    .args(args)
+                    .arg(&spv_path)
+                    .output()
+                    .unwrap();
+                assert!(
+                    v.status.success(),
+                    "{name} spirv-val ({args:?}) failed:\n{}",
+                    String::from_utf8_lossy(&v.stderr)
+                );
+            }
+        }
+        let ptx_path = poot_codegen::artifact_path(&dir, name, poot_codegen::CodegenTarget::Nvptx);
+        poot_codegen::compile(
+            &generated.body,
+            poot_codegen::CodegenTarget::Nvptx,
+            &ptx_path,
+        )
+        .unwrap_or_else(|e| panic!("{name} NVPTX compile failed: {e}"));
+    }
 }
 
 /// Every row of the grouped contraction is its own expert's product, written in row order, and a row with an

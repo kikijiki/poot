@@ -37,8 +37,8 @@ use poot_tensor::DType;
 use poot_tensor::HostTensor;
 use poot_tensor::float::{bf16_to_f32, f32_to_bf16};
 
+use common::judge::worst_against;
 use common::{Const, Stream, constant, constant_bf16, npu, refusal_of, slot_key, store};
-use poot_npu::test_support::worst_against;
 
 /// A matmul of constants `a [m, k]` and `b [k, n]`, with the magnitude sum `|a| |b|` of every output, which
 /// the contract's bound is relative to.
@@ -640,13 +640,7 @@ fn run_narrowed(case: &Narrowed) -> Option<NarrowRun> {
         case.name
     );
     assert_eq!(program.regions().len(), 1, "{}: one artifact", case.name);
-    let declared = poot_graph_plan::with_operand_precision(
-        &fixture.graph,
-        &target,
-        MatmulPrecision::DEFAULT,
-        Some(&poot_npu::npu_lowering()),
-    )
-    .unwrap();
+    let declared = program.graph();
     let outputs = poot_executor_parity::run_outputs_under(
         &mut npu.engine,
         target,
@@ -660,7 +654,7 @@ fn run_narrowed(case: &Narrowed) -> Option<NarrowRun> {
         "{}: the whole contraction is one invocation",
         case.name
     );
-    let want = oracle_for(&declared, &fixture.store)(&fixture.steps[0]);
+    let want = oracle_for(declared, &fixture.store)(&fixture.steps[0]);
     let [m, _, n] = case.extents;
     assert_eq!(outputs[0].shape(), [m, n], "{}: shape", case.name);
     Some(NarrowRun {
@@ -1089,13 +1083,7 @@ fn run_model_bf16_projection(
     let plan = planned(&program, name);
     assert_eq!(program.regions().len(), 1, "{name}: one artifact");
     let narrow = plan.precision != OperandPrecision::Exact;
-    let declared = poot_graph_plan::with_operand_precision(
-        &fixture.graph,
-        &target,
-        policy,
-        Some(&poot_npu::npu_lowering()),
-    )
-    .unwrap();
+    let declared = program.graph();
     let outputs =
         poot_executor_parity::run_outputs_under(&mut npu.engine, target, &fixture, policy)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1104,7 +1092,7 @@ fn run_model_bf16_projection(
         1,
         "{name}: must load into one hardware context"
     );
-    let want = oracle_for(&declared, &fixture.store)(&fixture.steps[0]);
+    let want = oracle_for(declared, &fixture.store)(&fixture.steps[0]);
     assert_eq!(outputs[0].shape(), [1, m, n], "{name}: output shape");
     let (got, want) = (outputs[0].to_f32().unwrap(), want.to_f32().unwrap());
     let terms = batched_magnitude_sums(&a, &b, [1, m, k, n], transposed_weight, narrow);
@@ -1281,13 +1269,7 @@ fn run_batched_runtime_f32(
     let plan = planned(&program, name);
     assert_eq!(program.regions().len(), 1, "{name}: one artifact");
     let narrow = plan.precision != OperandPrecision::Exact;
-    let declared = poot_graph_plan::with_operand_precision(
-        &fixture.graph,
-        &target,
-        policy,
-        Some(&poot_npu::npu_lowering()),
-    )
-    .unwrap();
+    let declared = program.graph();
     let outputs =
         poot_executor_parity::run_outputs_under(&mut npu.engine, target, &fixture, policy)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1296,7 +1278,7 @@ fn run_batched_runtime_f32(
         1,
         "{name}: one hardware context across both replay steps"
     );
-    let mut oracle = oracle_for(&declared, &fixture.store);
+    let mut oracle = oracle_for(declared, &fixture.store);
     for (step_idx, ((a, b), got_tensor)) in step_data.iter().zip(&outputs).enumerate() {
         let want = oracle(&fixture.steps[step_idx]);
         assert_eq!(
@@ -1446,13 +1428,7 @@ fn model_shape_m_splitting_and_tail_rows_run_on_the_npu() {
         };
         let program = compiled(&fixture, &target, MatmulPrecision::DEFAULT);
         let plan = planned(&program, fixture.name);
-        let declared = poot_graph_plan::with_operand_precision(
-            &fixture.graph,
-            &target,
-            MatmulPrecision::DEFAULT,
-            Some(&poot_npu::npu_lowering()),
-        )
-        .unwrap();
+        let declared = program.graph();
         let outputs = poot_executor_parity::run_outputs_under(
             &mut npu.engine,
             target,
@@ -1465,7 +1441,7 @@ fn model_shape_m_splitting_and_tail_rows_run_on_the_npu() {
             "32x2048x2048 should split across multiple sequential invocations"
         );
         assert_eq!(npu.engine.device().kernels_loaded(), 1);
-        let want = oracle_for(&declared, &fixture.store)(&fixture.steps[0]);
+        let want = oracle_for(declared, &fixture.store)(&fixture.steps[0]);
         let (got, want) = (outputs[0].to_f32().unwrap(), want.to_f32().unwrap());
         let terms = batched_magnitude_sums(&a, &b, [1, 32, 2048, 2048], false, true);
         let (worst, at) = worst_against(&plan.contract, &[], &terms, &got, &want);
@@ -1543,13 +1519,7 @@ fn run_bf16_result_matmul(
         "{name}: BF16-result contract id"
     );
     assert_eq!(program.regions().len(), 1, "{name}: one artifact");
-    let declared = poot_graph_plan::with_operand_precision(
-        &fixture.graph,
-        &target,
-        MatmulPrecision::DEFAULT,
-        Some(&poot_npu::npu_lowering()),
-    )
-    .unwrap();
+    let declared = program.graph();
     let outputs = poot_executor_parity::run_outputs_under(
         &mut npu.engine,
         target,
@@ -1564,7 +1534,7 @@ fn run_bf16_result_matmul(
         "{name}: one hardware context"
     );
     assert_eq!(outputs[0].dtype(), DType::BF16, "{name}: BF16 output dtype");
-    let want = oracle_for(&declared, &fixture.store)(&fixture.steps[0]);
+    let want = oracle_for(declared, &fixture.store)(&fixture.steps[0]);
     assert_eq!(want.dtype(), DType::BF16, "{name}: oracle BF16 dtype");
     assert_eq!(outputs[0].shape(), want.shape(), "{name}: output shape");
 

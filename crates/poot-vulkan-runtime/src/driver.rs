@@ -4,6 +4,13 @@ use std::ffi::c_void;
 /// The native calls whose ordering is part of the ownership contract. Production forwards to ash; tests
 /// substitute a dispatch table so failure and destruction paths need no Vulkan device.
 ///
+/// Architectural cost note (R2-L07A-018 / R2-C3-010): this trait has one production impl
+/// ([`AshResourceDispatch`]) and one test double (`MockDispatch` in `tests.rs`) that exercises device-loss
+/// poisoning, leak-on-loss teardown, and error paths without GPU hardware. In non-test builds,
+/// [`dispatch_handle::Handle`] aliases the zero-sized [`AshResourceDispatch`] directly so every call
+/// statically monomorphizes and inlines into `ash::Device` with zero `Arc` or `dyn` vtable overhead;
+/// `Arc<dyn ResourceDispatch>` exists only under `#[cfg(test)]`.
+///
 /// # Safety
 ///
 /// Each method has the contract of the `ash` call of the same name: the caller upholds that call's
@@ -105,6 +112,7 @@ pub(crate) trait ResourceDispatch: Send + Sync {
     fn release_loader(&self) {}
 }
 
+#[derive(Clone)]
 pub(crate) struct AshResourceDispatch;
 
 impl ResourceDispatch for AshResourceDispatch {
@@ -271,5 +279,25 @@ impl ResourceDispatch for AshResourceDispatch {
     unsafe fn destroy_instance(&self, instance: &ash::Instance) {
         // SAFETY: a pure forward: the caller upholds this trait method's contract, which is ash's.
         unsafe { instance.destroy_instance(None) }
+    }
+}
+
+#[cfg(not(test))]
+pub(crate) mod dispatch_handle {
+    pub(crate) type Handle = super::AshResourceDispatch;
+
+    pub(crate) fn ash() -> Handle {
+        super::AshResourceDispatch
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod dispatch_handle {
+    use std::sync::Arc;
+
+    pub(crate) type Handle = Arc<dyn super::ResourceDispatch>;
+
+    pub(crate) fn ash() -> Handle {
+        Arc::new(super::AshResourceDispatch)
     }
 }

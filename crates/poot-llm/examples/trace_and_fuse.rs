@@ -6,9 +6,10 @@
 //! Run: `cargo run -p poot-llm --example trace_and_fuse` (CPU only, no GPU or weights needed).
 
 use poot_graph_ir::OpKind;
-use poot_graph_plan as transform;
+use poot_graph_plan::{CompileLimits, CompileOptions, Target, compile};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
+use poot_target::Backend;
 
 fn main() {
     // Tiny dims, same structure as Qwen2.5.
@@ -36,12 +37,20 @@ fn main() {
         g.state().count()
     );
 
-    // the standard pipeline: cse to drop redundancy, then G5 automatic fusion.
-    let fused = transform::fuse(
-        &transform::cse(&g).unwrap(),
-        poot_graph_plan::RowOutputs::Multiple,
+    // Run the production compile pipeline (CSE, RoPE/flash recognition, DCE, automatic fusion, planning).
+    let target = Target::Gpu {
+        backend: Backend::SpirvVulkan,
+        caps: poot_test_util::device_caps::default_caps_for(Backend::SpirvVulkan),
+    };
+    let program = compile(
+        &g,
+        &target,
+        &CompileOptions::new(CompileLimits::STANDARD)
+            .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact)
+            .with_device(poot_graph_plan::DeviceOptions::EMPTY),
     )
-    .unwrap();
+    .expect("compile the decode step");
+    let fused = program.graph();
     let mut pointwise = 0usize;
     let mut row = 0usize;
     for e in fused.eqns() {

@@ -51,14 +51,45 @@ fn write_deadline_bounds_normal_http_response_to_never_reading_client() {
     drop(client);
 }
 
+/// Test-only SSE sink that wraps a real `TcpStream` to count frame write attempts and measure the
+/// time blocked inside them, without any global or thread-local hook in `handlers.rs`.
+#[cfg(unix)]
+struct CountingSseSink {
+    stream: TcpStream,
+    attempts: usize,
+    blocked: Duration,
+}
+
+#[cfg(unix)]
+impl SseSink for CountingSseSink {
+    fn write_raw(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.stream.write_raw(bytes)
+    }
+
+    fn write_frame(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let started = Instant::now();
+        let result = self.stream.write_frame(bytes);
+        self.attempts += 1;
+        self.blocked += started.elapsed();
+        result
+    }
+
+    fn respond_shaping_error(&mut self, error: &ApiError) -> Result<()> {
+        self.stream.respond_shaping_error(error)
+    }
+
+    fn peer_probe(&self) -> Option<TcpStream> {
+        self.stream.peer_probe()
+    }
+}
+
 /// The claim is one write deadline, not a wall-clock budget: after a streamed piece's write saturates,
 /// the handler gives up on the FIRST timeout instead of retrying later frames (an error event, finish
-/// chunks, the receipt), each of which would cost another `write_timeout`. So the assertion counts the
-/// frame writes `write_sse_data` recorded on the handler thread ([`sse_write_probe`]) and checks that
-/// the single attempt actually blocked on the deadline. Elapsed time from handler start also carries
-/// work the deadline does not govern (encoding, serializing the piece), which is what made a
-/// start-to-exit budget fail on a loaded box. A client that cannot be written to is cancelled, which
-/// writes nothing more.
+/// chunks, the receipt), each of which would cost another `write_timeout`. So the assertion wraps the
+/// socket in [`CountingSseSink`] to count frame writes and measure how long the attempt blocked.
+/// Elapsed time from handler start also carries work the deadline does not govern (encoding,
+/// serializing the piece), which is what made a start-to-exit budget fail on a loaded box. A client
+/// that cannot be written to is cancelled, which writes nothing more.
 #[cfg(unix)]
 #[test]
 fn write_deadline_bounds_production_stream_after_a_piece_saturates() {
@@ -93,16 +124,17 @@ fn write_deadline_bounds_production_stream_after_a_piece_saturates() {
     let (served, job_rx) = served_over(runner, 1);
     let (done_tx, done_rx) = mpsc::channel();
     let handler = std::thread::spawn(move || {
-        sse_write_probe::install();
+        let mut sink = CountingSseSink {
+            stream: server,
+            attempts: 0,
+            blocked: Duration::ZERO,
+        };
         let result = {
             let _guard = ConnGuard(handler_connections);
-            let mut server = server;
-            stream_completion(&mut server, &served, &handler_metrics, &req)
+            stream_completion(&mut sink, &served, &handler_metrics, &req)
         };
-        // The probe is thread-local, so it is read here: this thread recorded the writes.
-        let (attempts, blocked) = sse_write_probe::summary();
         done_tx
-            .send((result, attempts, blocked))
+            .send((result, sink.attempts, sink.blocked))
             .expect("report finalization result");
     });
 
@@ -116,13 +148,15 @@ fn write_deadline_bounds_production_stream_after_a_piece_saturates() {
         .send(GenEvent::Token(piece, terminal_token_info()))
         .expect("send the piece");
     // The handler gives up on the piece and drops its subscription: later sends may find no receiver.
-    let _ = job.reply.send(GenEvent::Done(Completion {
-        prompt_tokens: 1,
-        tokens: vec![1],
-        text: String::new(),
-        logprobs: vec![],
-        finish: FinishReason::Length,
-    }));
+    let _ = job
+        .reply
+        .send(terminal_delivery_probe::done_for_test(Completion {
+            prompt_tokens: 1,
+            tokens: vec![1],
+            text: String::new(),
+            logprobs: vec![],
+            finish: FinishReason::Length,
+        }));
 
     let (result, attempts, blocked) = done_rx
         .recv_timeout(hang_guard)

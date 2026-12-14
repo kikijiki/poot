@@ -20,14 +20,7 @@ use poot_graph_ir::{Atom, EditError, Eqn, Graph, ValueId};
 use super::with_eqns;
 
 /// Rewrite every `Slice` of a `Concat` whose range lies in one part into a read of that part.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        unreachable_pub,
-        reason = "ADR-0113: `pub` only so the test-support re-export in lib.rs can name it; no production path leaves the crate"
-    )
-)]
-pub fn slice_of_concat(g: &Graph) -> Result<Graph, EditError> {
+pub(crate) fn slice_of_concat(g: &Graph) -> Result<Graph, EditError> {
     let pinned: HashSet<ValueId> = g.pinned_values().collect();
     let concats: HashMap<ValueId, &Eqn> = g
         .eqns()

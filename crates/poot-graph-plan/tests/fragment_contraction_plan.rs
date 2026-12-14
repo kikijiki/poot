@@ -249,23 +249,37 @@ fn an_exact_policy_or_a_device_without_units_plans_the_scalar_tiling() {
     }
 }
 
-/// RADV has an opaque f16 unit, and a prefill projection does not narrow on it under the `narrow` policy: its staged
-/// values are rounded in integer arithmetic (SPIR-V keeps the integer form, POOT-1458), and the cost
-/// model finds the exact register tiling cheaper (bank `prefill-dense-bf16-nk-narrow`: the fragment tiling measured
-/// 0.61x of f32 on device time through wgpu, whose workgroup is one wave). An op that DECLARES the narrowing is still
-/// held to a matrix unit: raw Vulkan, whose workgroup is several waves, plans opaque f16 fragments for it and never
-/// the narrowed register tiling. Mutation: let `register_tiled_launch` fall back to `RegisterTiling::choose` for a
-/// narrowed shape; the declared row plans a narrowed register tiling and goes red.
+/// POOT-1757: RADV has an opaque f16 cooperative-matrix unit; with aliased `Opaque` scratch LDS (fitting
+/// `128 x 128` in `<= 65,536` B) and direct hardware `F16` LDS staging (`OpFConvert`), prefill projections
+/// narrow onto `Schedule::FragmentTiled` under the `narrow` policy on multi-wave raw Vulkan (`128 x 128`),
+/// while one-wave `wgpu` stays on exact scalar `RegisterTiled`. A declared narrowing under `MatmulPrecision::Exact`
+/// also plans opaque f16 fragments.
+/// Mutation: let `register_tiled_launch` fall back to `RegisterTiling::choose` for a narrowed shape; the
+/// declared row plans a narrowed register tiling and goes red.
 #[test]
-fn radv_keeps_the_exact_tiling_and_plans_a_declared_narrowing_on_fragments() {
-    for target in [wgpu(), vulkan()] {
-        let program = compiled(&dense_bf16(), &target, MatmulPrecision::Narrow);
-        let schedule = schedule_of(&program, is_dense);
-        assert!(
-            matches!(schedule, Schedule::RegisterTiled { .. }),
-            "the narrow policy leaves RADV exact: {schedule:?}"
-        );
-    }
+fn radv_vulkan_narrows_to_128x128_fragments_while_one_wave_wgpu_stays_exact() {
+    let program = compiled(&dense_bf16(), &vulkan(), MatmulPrecision::Narrow);
+    let schedule = schedule_of(&program, is_dense);
+    let (dtype, layout, waves) = fragment(schedule);
+    assert_eq!(
+        (dtype, layout),
+        (FragmentDtype::F16, FragmentLayout::Opaque),
+        "raw Vulkan narrows prefill projections onto opaque f16 fragments: {schedule:?}"
+    );
+    assert!(waves > 1, "raw Vulkan runs several subgroups: {waves}");
+    assert_eq!(
+        schedule.output_tile(),
+        Some((128, 128)),
+        "aliased scratch unlocks 128x128 tiles within 64 KiB LDS: {schedule:?}"
+    );
+
+    let wgpu_program = compiled(&dense_bf16(), &wgpu(), MatmulPrecision::Narrow);
+    let wgpu_schedule = schedule_of(&wgpu_program, is_dense);
+    assert!(
+        matches!(wgpu_schedule, Schedule::RegisterTiled { .. }),
+        "1-wave wgpu stays exact RegisterTiled under Narrow: {wgpu_schedule:?}"
+    );
+
     let declared = {
         let b = Builder::for_tests();
         let x = b.constant("x", TensorType::f32(vec![M, K])).unwrap();
@@ -304,4 +318,113 @@ fn an_indexed_prefill_runs_the_fragment_tiling_over_its_grouped_rows_under_a_nar
         })
         .expect("the rows are grouped");
     assert_eq!(schedule.output_tile().map(|(rows, _)| rows), Some(block));
+}
+
+/// POOT-1757 (SC-001): on Strix Halo Vulkan (`vulkan_rdna3_igpu` caps) under `MatmulPrecision::Narrow`, every
+/// `Qwen3-4B` (`Q4_K_M` and `BF16`) trunk projection at `M >= 128` plans onto `Schedule::FragmentTiled` (zero
+/// `RegisterTiled` fallbacks), `128 x 128` tiles fit within `65,536` B LDS, and `M = 1` `lm_head` stays on
+/// `Schedule::Gemv`. Mutation: disable scratch LDS aliasing (`staged + scratch` in `contraction/tiled.rs`);
+/// `128 x 128` exceeds `65,536` B LDS and this test fails.
+#[test]
+fn strix_halo_vulkan_plans_qwen3_4b_prefill_projections_onto_fragment_tiled() {
+    let target = vulkan();
+    let projections = [
+        ("q_proj", 2560usize, 4096usize),
+        ("kv_proj", 2560, 1024),
+        ("o_proj", 4096, 2560),
+        ("gate_up_proj", 2560, 9728),
+        ("down_proj", 9728, 2560),
+    ];
+    let mut saw_128x128 = 0usize;
+    let mut fragment_count = 0usize;
+    for m in [128usize, 512, 2048] {
+        for &(label, k, n) in &projections {
+            // BF16 dense trunk projection
+            let bf16_graph = {
+                let b = Builder::for_tests();
+                let x = b.constant("x", TensorType::f32(vec![m, k])).unwrap();
+                let w = b
+                    .constant("w", TensorType::new(vec![n, k], DType::BF16))
+                    .unwrap();
+                let out = b.matmul(x, b.transpose(w, vec![1, 0]).unwrap()).unwrap();
+                b.finish(out).unwrap()
+            };
+            // Q4_K packed trunk projection
+            let q4k_graph = {
+                let descriptor = PackedWeight::try_new(WeightFormat::Q4_K, [n, k]).unwrap();
+                let b = Builder::for_tests();
+                let x = b.constant("x", TensorType::f32(vec![m, k])).unwrap();
+                let out = poot_graph_ir::test_support::packed_graphs::packed_linear(
+                    &b, x, "layer", descriptor, None, None,
+                )
+                .unwrap();
+                b.finish(out).unwrap()
+            };
+            for (kind, graph, want) in [
+                ("BF16", bf16_graph, is_dense as fn(&OpKind) -> bool),
+                ("Q4_K", q4k_graph, is_packed as fn(&OpKind) -> bool),
+            ] {
+                let program = compiled(&graph, &target, MatmulPrecision::Narrow);
+                let schedule = schedule_of(&program, want);
+                match schedule {
+                    Schedule::FragmentTiled { tile, .. } => {
+                        fragment_count += 1;
+                        assert_eq!(tile.dtype, FragmentDtype::F16, "{label} {kind} M={m}");
+                        assert_eq!(tile.layout, FragmentLayout::Opaque, "{label} {kind} M={m}");
+                        if schedule.output_tile() == Some((128, 128)) {
+                            saw_128x128 += 1;
+                        }
+                    }
+                    Schedule::RegisterTiled { .. } => {
+                        panic!(
+                            "{label} {kind} M={m} fell back to RegisterTiled on Strix Halo Vulkan: {schedule:?}"
+                        );
+                    }
+                    other => panic!("{label} {kind} M={m}: unexpected schedule {other:?}"),
+                }
+                for (_, plan) in program.planned() {
+                    if let Some(dispatch) = plan.single() {
+                        let used = poot_kernelgen::BodyUse::measure(dispatch.body())
+                            .expect("measurable LDS");
+                        assert!(
+                            used.lds_bytes <= 65_536,
+                            "{label} {kind} M={m}: LDS {} B > 65,536 B",
+                            used.lds_bytes
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(fragment_count, 3 * projections.len() * 2);
+    assert!(
+        saw_128x128 > 0,
+        "large Qwen3-4B prefill projections must unlock 128x128 FragmentTiled tiles within 65,536 B LDS"
+    );
+
+    // Decode lm_head (M = 1, K = 2560, N = 151936) stays on Schedule::Gemv.
+    let lm_head = {
+        let b = Builder::for_tests();
+        let x = b.constant("x", TensorType::f32(vec![1, 2560])).unwrap();
+        let w = b
+            .constant("w", TensorType::new(vec![151_936, 2560], DType::BF16))
+            .unwrap();
+        let out = b.matmul(x, b.transpose(w, vec![1, 0]).unwrap()).unwrap();
+        b.finish(out).unwrap()
+    };
+    let program = compiled(&lm_head, &target, MatmulPrecision::Narrow);
+    let (eqn, _) = program
+        .planned()
+        .find(|(eqn, _)| is_dense(&eqn.op))
+        .expect("lm_head is planned");
+    assert!(
+        matches!(
+            program.kernel_choice(eqn),
+            KernelChoice::Generated(KernelRequest::Contraction(
+                ContractionSpec::DenseGemv { .. }
+            ))
+        ),
+        "M=1 lm_head must stay on DenseGemv, got {:?}",
+        program.kernel_choice(eqn)
+    );
 }

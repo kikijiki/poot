@@ -1,3 +1,5 @@
+#[cfg(not(test))]
+use crate::driver::ResourceDispatch;
 use crate::hazards::HazardTracker;
 use crate::owner::QueueGuard;
 use crate::{DeviceOwner, Pipeline, VulkanBuffer, VulkanError};

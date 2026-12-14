@@ -72,6 +72,7 @@ pub(crate) use lora::{LoraPassError, apply_lora};
 pub(crate) use narrow_storage::store_narrowed_activations;
 pub(crate) use operand_precision::{FragmentUnits, select_operand_precision};
 pub(crate) use packed::{PackedDequantProductionError, reject_packed_dequant_escapes};
+pub(crate) use packed::{recognize_packed_contractions, recognize_packed_row_gathers};
 pub use packed_bind::{PackedBindError, WeightFormats, bind_packed_weights};
 pub use pool::{EXPERT_POOL, EXPERT_POOL_MAP, PoolSite, PooledWeight, routed_step_demand};
 pub(crate) use pool::{PoolError, pool_experts};
@@ -85,36 +86,72 @@ pub(crate) use stage_split::{
 };
 pub(crate) use widen::{fuse_index_casts, fuse_widening_casts};
 
-#[cfg(any(test, feature = "test-support"))]
-pub use {
-    attention_match::{
-        AttentionDecline, FusionDecline, FusionDeclineReason, RopeDecline, canonicalize,
-        flash_attention, rope_fusion,
-    },
-    cse_dce::{cse, dce},
-    dtype::{collapse_reshape_chains, elide_noop_transposes},
-    fuse::{RowOutputs, fuse},
-    iota::fold_iota,
-    legalize::{LegalizeError, legalize},
-    operand_precision::{declare_operand_precision, with_operand_precision},
-    packed::{recognize_packed_contractions, recognize_packed_row_gathers},
-    packed_bind::{PackedConst, PackedLayout},
-    routed_experts::{RoutedExpertSite, routed_expert_sites},
-    sharding::{ShardError, ShardedGraph},
-    slice_concat::slice_of_concat,
-};
-#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) use {
     attention_match::{FusionDecline, flash_attention, rope_fusion},
     cse_dce::{cse, dce},
     dtype::{collapse_reshape_chains, elide_noop_transposes},
     fuse::{RowOutputs, fuse},
     iota::fold_iota,
-    legalize::{LegalizeError, legalize},
-    packed::{recognize_packed_contractions, recognize_packed_row_gathers},
-    sharding::ShardError,
+    legalize::legalize,
     slice_concat::slice_of_concat,
 };
+
+#[cfg(test)]
+pub(crate) mod test_only {
+    use poot_graph_ir::{EditError, Graph, MatmulPrecision};
+
+    use crate::compile::{CompileError, CompileLimits};
+    use crate::passes::attention_match::canonicalize_with_declines;
+    use crate::passes::dtype_widen::{fold_dense_bf16_row_gathers, fold_dense_contractions};
+    use crate::passes::operand_precision::select_operand_precision;
+    use crate::predicates::compute_views;
+    use crate::{NpuHandle, Target};
+
+    /// Canonicalize only proved identities.
+    pub(crate) fn canonicalize(g: &Graph) -> Result<Graph, EditError> {
+        Ok(canonicalize_with_declines(g)?.0)
+    }
+
+    /// `g` with every contraction and attention equation reading its operands as `policy` says on `target`.
+    pub(crate) fn with_operand_precision(
+        g: &Graph,
+        target: &Target,
+        policy: MatmulPrecision,
+        npu: Option<&NpuHandle>,
+    ) -> Result<Graph, CompileError> {
+        let Some(units) = target.fragment_units() else {
+            return Ok(g.clone());
+        };
+        let graph = match target {
+            Target::Gpu { .. } => exposed_readers(g)?,
+            Target::Npu(_) => g.clone(),
+        };
+        let limits = CompileLimits::STANDARD.body();
+        let views = compute_views(&graph, target);
+        let npu = npu.map(NpuHandle::lowering);
+        select_operand_precision(&graph, policy, units, |graph, eqn| {
+            crate::planner::runs_on_matrix_unit(graph, eqn, target, &views, &limits, npu, None)
+                .map_err(CompileError::from)
+        })
+    }
+
+    fn exposed_readers(g: &Graph) -> Result<Graph, EditError> {
+        let packed = crate::passes::recognize_packed_row_gathers(
+            &crate::passes::recognize_packed_contractions(g)?,
+        )?;
+        fold_dense_bf16_row_gathers(&fold_dense_contractions(&packed)?)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub use {
+    attention_match::{AttentionDecline, FusionDeclineReason},
+    legalize::LegalizeError,
+    packed_bind::{PackedConst, PackedLayout},
+    sharding::ShardError,
+};
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) use {legalize::LegalizeError, sharding::ShardError};
 
 #[cfg(test)]
 mod packed_dequant_eval_soundness;

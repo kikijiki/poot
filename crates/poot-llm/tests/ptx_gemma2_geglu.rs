@@ -4,48 +4,220 @@
 //! `Mul`) instead of one. Real device regression: compile the decode graph against the real PTX device
 //! caps, confirm the compile actually carries a `Fused` region with the `Gelu` step per layer (so this
 //! row proves the fix, not merely "fusion happens somewhere"), then run the compiled graph on PTX/NVIDIA
-//! through the executor contract's resident path (`tests/ptx_common::run_resident`, real carried KV cache,
-//! zero seeded) and compare dense-decode logits against the CPU oracle, within tier 2. PTX twin of
-//! `poot-llm/tests/wgpu_gemma2.rs`'s `gemma2_geglu_fused_decode_matches_unfused_and_cpu_on_gpu` and
-//! `poot-rocm-device/src/tests/decode.rs`'s `gemma2_geglu_fused_decode_matches_unfused_and_cpu_oracle_rocm`.
+//! through `Driver` (`open_executor(BackendChoice::Ptx)` + `Driver::new` + `Driver::prepare` +
+//! `Driver::generate`, real carried KV cache) and compare full-vocabulary log-probabilities against the
+//! CPU oracle within tier 2. PTX twin of `poot-llm/tests/wgpu_gemma2.rs`'s
+//! `gemma2_geglu_fused_decode_matches_unfused_and_cpu_on_gpu`.
 //!
 //! Skips cleanly with no NVIDIA GPU; `POOT_REQUIRE_PTX=1` (this crate's require/skip convention, see
-//! `poot_runtime_common::DeviceBackend::open_or_skip`) turns that skip into a failure instead.
+//! `poot_runtime_common::device_skip::open_or_skip`) turns that skip into a failure instead.
 //!
 //! Mutation (recorded in the card's landing note, never left in the tree): drop `Exp` from
 //! `poot_graph_plan::FUSABLE_FLOAT_UNARY_OPS` (`fuse.rs`) - the GeGLU region assertion on the
 //! full compile below fails immediately (the GELU chain splits at its `exp`, so no
 //! `Fused` region carries the whole GELU any more), before the device even runs.
 
-use std::collections::HashMap;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
 
-use poot_eval::{EvalOptions, Value, eval};
-use poot_executor::Device;
-use poot_graph_ir::{ElementwiseUnOp, FusedOp, FusedOperand, OpKind};
-use poot_graph_ir::{Slot, Storage, ValueId};
-use poot_graph_plan::test_support::gpu_caps;
-use poot_graph_plan::{CompileOptions, Target, compile};
+use poot_eval::test_support::weight_map_oracle::eval_mapped;
+use poot_graph_ir::{ElementwiseUnOp, FusedOp, FusedOperand, OpKind, Slot, SlotKey};
+use poot_graph_plan::{CompileLimits, CompileOptions, compile};
+use poot_llm::driver::{
+    AdmittedKvLayout, BackendChoice, Driver, DriverOptions, EntrySuffix, GenerateRequest,
+    LoadOptions, ModelHandle, PreparedSetLimits, Serving, ServingShapes, Warm, open_executor,
+    program_retention,
+};
+use poot_llm::{GenerationControl, Sampler, TokenLogprob};
 use poot_models::model::{LogitRows, StepSpec};
+use poot_models::registry::Registry;
 use poot_models::test_support::dense::{Dense, Family, step};
-use poot_ptx_device::PtxDevice;
+use poot_models::test_support::weight_map::MappedModel;
+use poot_quant::weights::{WeightEntry, WeightStore};
 use poot_runtime_common::DeviceBackend;
-use poot_tensor::HostTensor;
-use poot_test_util::{assert_close_rel, max_abs_error, seed_of};
+use poot_runtime_common::device_skip::open_or_skip;
+use poot_tensor::{DType, HostTensor};
+use tokenizers::Tokenizer;
+use tokenizers::models::wordlevel::WordLevel;
+use tokenizers::pre_tokenizers::whitespace::WhitespaceSplit;
 
-mod ptx_common;
+fn nz(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).unwrap()
+}
 
-/// Deterministic pseudo-random fill in `[-0.1, 0.1)`. Local copy of the wgpu/ROCm twins' `fill`
-/// (integration-test crates cannot reach `poot-eval`'s `pub(super)` helper).
-fn fill(n: usize, seed: u64) -> Vec<f32> {
-    let mut s = seed.wrapping_add(0x9E3779B97F4A7C15);
-    (0..n)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            (((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * 0.1
-        })
+fn write_checkpoint(tag: &str, cfg: &Dense, store: &WeightStore) -> poot_test_util::UniqueTempPath {
+    let dir = poot_test_util::unique_temp_path(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config = cfg.config();
+    config["eos_token_id"] = serde_json::json!(cfg.vocab + 10);
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    for (key, weight) in store.iter() {
+        let WeightEntry::Dense(dense) = weight else {
+            panic!("dense fixture");
+        };
+        let dtype_str = match dense.dtype() {
+            DType::F32 => "F32",
+            DType::BF16 => "BF16",
+            DType::F16 => "F16",
+            other => panic!("unexpected dtype {other:?}"),
+        };
+        let start = data.len();
+        data.extend_from_slice(dense.bytes().as_slice());
+        header.insert(
+            key.as_str().to_string(),
+            serde_json::json!({
+                "dtype": dtype_str,
+                "shape": dense.shape(),
+                "data_offsets": [start, data.len()],
+            }),
+        );
+    }
+    let header = serde_json::to_vec(&header).unwrap();
+    let mut archive = (header.len() as u64).to_le_bytes().to_vec();
+    archive.extend_from_slice(&header);
+    archive.extend_from_slice(&data);
+    std::fs::write(dir.join("model.safetensors"), archive).unwrap();
+
+    let vocab_map: ahash::AHashMap<String, u32> = (0..cfg.vocab)
+        .map(|i| (format!("t{i}"), i as u32))
+        .collect();
+    let model = WordLevel::builder()
+        .vocab(vocab_map)
+        .unk_token("t0".to_string())
+        .build()
+        .unwrap();
+    let mut tokenizer = Tokenizer::new(model);
+    tokenizer.with_pre_tokenizer(Some(WhitespaceSplit));
+    tokenizer.save(dir.join("tokenizer.json"), false).unwrap();
+    dir
+}
+
+fn driver_options(capacity: usize, prefill_chunk: usize) -> DriverOptions {
+    let compile = CompileOptions::new(CompileLimits::STANDARD);
+    DriverOptions {
+        kv_dtype: None,
+        prefill: compile.clone(),
+        decode: compile,
+        capacity: nz(capacity),
+        prefill_chunk: nz(prefill_chunk),
+        trace: poot_graph_ir::TraceLimits::for_tests_with_tokens(nz(capacity.max(64))),
+        prepared: PreparedSetLimits {
+            max_entries: nz(64),
+            max_retained_bytes: NonZeroU64::new(1 << 32).unwrap(),
+        },
+        charge: program_retention,
+        draft: poot_llm::driver::DraftPolicy::Off,
+        hidden_window: None,
+        matmul_precision: Some(poot_llm::driver::MatmulPrecision::Exact),
+    }
+}
+
+fn prepare_driver(
+    handle: &Arc<ModelHandle>,
+    executor: Box<dyn poot_executor::Executor>,
+    capacity: usize,
+    prefill_chunk: usize,
+    vocab: usize,
+) -> Driver<Serving> {
+    let head = EntrySuffix::serving(&Sampler::greedy().with_logprobs(vocab));
+    let heads = [head];
+    let rows = [nz(1)];
+    let shapes = ServingShapes {
+        layout: AdmittedKvLayout::Contiguous,
+        rows: &rows,
+        heads: &heads,
+        warm: Warm::Admitted,
+        windows: &[],
+        adapters: &[],
+        chain: None,
+    };
+    Driver::new(
+        Arc::clone(handle),
+        executor,
+        driver_options(capacity, prefill_chunk),
+    )
+    .unwrap()
+    .prepare(&shapes)
+    .unwrap_or_else(|refused| panic!("Driver::prepare refused gemma2 on PTX: {}", refused.error))
+}
+
+fn log_softmax(logits: &[f32]) -> Vec<f32> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum: f64 = logits.iter().map(|&v| f64::from(v - max).exp()).sum();
+    let lse = f64::from(max) + sum.ln();
+    logits
+        .iter()
+        .map(|&v| (f64::from(v) - lse) as f32)
         .collect()
+}
+
+fn assert_logprobs_match_logits(got: &TokenLogprob, cpu_logits: &[f32], tol: f32, label: &str) {
+    let want = log_softmax(cpu_logits);
+    assert_eq!(
+        got.top.len(),
+        want.len(),
+        "{label}: full vocab logprobs recorded"
+    );
+    let mut worst = 0.0f32;
+    for &(token, lp) in &got.top {
+        assert!(
+            lp.is_finite(),
+            "{label}: token {token} logprob non-finite: {lp}"
+        );
+        let expected = want[token as usize];
+        let diff = (lp - expected).abs();
+        worst = worst.max(diff);
+        assert!(
+            diff <= tol,
+            "{label}: token {token} logprob {lp} vs oracle {expected} (diff {diff:.2e}, tol {tol:.2e})"
+        );
+    }
+    eprintln!(
+        "{label}: max logprob diff = {worst:.2e} over {} tokens",
+        want.len()
+    );
+}
+
+fn oracle_step_logits(
+    mapped: &MappedModel,
+    cap: usize,
+    tokens: &[u32],
+    start_pos: usize,
+    state: &[HostTensor],
+) -> (Vec<f32>, Vec<HostTensor>) {
+    let n = tokens.len();
+    let g = mapped
+        .model
+        .trace(
+            &StepSpec::step(step(1, n, cap, LogitRows::Last)),
+            poot_graph_ir::TraceLimits::for_tests(),
+        )
+        .unwrap();
+    let init_state: Vec<HostTensor> = if state.is_empty() {
+        g.state()
+            .map(|(si, _)| HostTensor::zeros_of(g.aval(si).dtype, g.aval(si).shape.clone()))
+            .collect()
+    } else {
+        state.to_vec()
+    };
+    let slots = [
+        (
+            SlotKey::new(Slot::Token, None),
+            HostTensor::i32(vec![1, n], tokens.iter().map(|&t| t as i32).collect()),
+        ),
+        (
+            SlotKey::new(Slot::Pos, None),
+            HostTensor::i32(
+                vec![1, n],
+                (start_pos as i32..(start_pos + n) as i32).collect(),
+            ),
+        ),
+    ];
+    let (out, next) = eval_mapped(&g, &mapped.store, &mapped.map, &slots, &init_state);
+    (out.as_f32().unwrap().to_vec(), next)
 }
 
 /// Does this fused region carry the tanh-approximate GELU (`ops::gelu`) of a GeGLU MLP: its `exp` step and
@@ -86,18 +258,16 @@ fn geglu_region_count(g: &poot_graph_ir::Graph) -> usize {
 
 #[test]
 fn gemma2_geglu_fused_decode_matches_the_cpu_oracle_ptx() {
-    let Some(mut ptx) =
-        poot_runtime_common::device_skip::open_or_skip(DeviceBackend::Ptx, PtxDevice::new())
-    else {
+    let Some(executor) = open_or_skip(DeviceBackend::Ptx, open_executor(BackendChoice::Ptx)) else {
         return;
     };
+    let target = executor.target_set().devices()[0].1;
 
     // A tiny Gemma 2 (4 layers, GeGLU, both logit softcaps, a 4-key window) traced for one decode
     // token over 8 cached positions by the registry's family.
     let layers = 4usize;
-    let pos = 3usize;
     let cap = 8usize;
-    let m = Dense::new(Family::Gemma2)
+    let cfg = Dense::new(Family::Gemma2)
         .vocab(64)
         .dims(64, 128, layers)
         .heads(4, 2)
@@ -106,113 +276,94 @@ fn gemma2_geglu_fused_decode_matches_the_cpu_oracle_ptx() {
         .with("sliding_window", 4)
         .with("attn_logit_softcapping", 50.0)
         .with("final_logit_softcapping", 30.0)
-        .with("query_pre_attn_scalar", serde_json::Value::Null)
-        .f32_model();
-    let g = m
+        .with("query_pre_attn_scalar", serde_json::Value::Null);
+
+    let mapped = cfg.f32_model();
+    let dir = write_checkpoint("poot_ptx_gemma2_geglu", &cfg, &mapped.store);
+    let handle = Arc::new(
+        ModelHandle::load(&dir, &Registry::builtin().unwrap(), &LoadOptions::default()).unwrap(),
+    );
+
+    // Card 522: compile against the real, measured PTX device target, never a default target.
+    let g = mapped
         .model
         .trace(
             &StepSpec::step(step(1, 1, cap, LogitRows::Last)),
             poot_graph_ir::TraceLimits::for_tests(),
         )
         .unwrap();
-
-    // Bind the slots and Const inputs against the raw traced graph; `compile` preserves `g`'s
-    // input/const identity (card 535b), so this bind stays valid for both compiled graphs below.
-    // `Storage::State` (the KV cache) is zero at first declaration (Z5) and bound by the contract.
-    let mut inputs: HashMap<ValueId, Value> = HashMap::new();
-    for (i, &id) in g.inputs().iter().enumerate() {
-        let m = g.meta(id);
-        match m.storage {
-            Storage::State | Storage::Computed(_) => continue,
-            Storage::Slot(slot) => {
-                let v = match slot {
-                    Slot::Token => 5,
-                    Slot::Pos => pos as i32,
-                    other => panic!("unexpected slot {other:?} on gemma2 decode"),
-                };
-                inputs.insert(id, HostTensor::i32(m.aval.shape.clone(), vec![v]).into());
-            }
-            _ => {
-                let seed = seed_of(m.name().as_deref().unwrap_or("")).wrapping_add(100 + i as u64);
-                inputs.insert(
-                    id,
-                    HostTensor::f32(m.aval.shape.clone(), fill(m.aval.numel(), seed)).into(),
-                );
-            }
-        }
-    }
-
-    // Card 522: compile against the real, measured PTX device, never a default target.
-    let target = Target::Gpu {
-        backend: poot_target::Backend::Nvptx,
-        caps: gpu_caps(&Device::target(&ptx)),
-    };
-    let fused = compile(
+    let compiled = compile(
         &g,
         &target,
-        &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
+        &CompileOptions::new(CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )
     .expect("compile the gemma2 GeGLU decode graph, full pipeline");
     assert!(
-        fused.passes().any(|p| p == "fuse"),
+        compiled.passes().any(|p| p == "fuse"),
         "the full pipeline must run fuse"
     );
-    let fused_geglu_count = geglu_region_count(fused.graph());
+    let fg = compiled.graph();
+    let fused_geglu_count = geglu_region_count(fg);
     assert_eq!(
         fused_geglu_count,
         layers,
         "expected one Fused, ContractionEpilogue, or SiblingContraction region carrying the GeGLU Gelu step per layer: {} eqns {:?}",
-        fused.graph().eqns().len(),
-        fused
-            .graph()
-            .eqns()
-            .iter()
-            .map(|e| e.op.name())
-            .collect::<Vec<_>>()
+        fg.eqns().len(),
+        fg.eqns().iter().map(|e| e.op.name()).collect::<Vec<_>>()
+    );
+    assert!(
+        fg.eqns().len() < g.eqns().len(),
+        "fewer dispatches after compile: {} -> {}",
+        g.eqns().len(),
+        fg.eqns().len()
     );
 
-    // `compile`'s own `Program` is only needed for the structural assertions above; the device run
-    // goes through the executor contract's own staging (Card 549), from the raw traced graph.
-    drop(fused);
+    let mut driver = prepare_driver(&handle, executor, cap, 1, cfg.vocab);
 
-    // Real carried KV cache, zero-seeded (this is the graph's first decode step in isolation - `pos`
-    // names where in the RoPE table/valid-prefix slice the step reads, not how many prior steps ran).
-    // The executor contract's own state buffers are always zero at first declaration (Z5), so this
-    // matches `ptx_common::run_resident`'s state exactly with no seeding of its own.
-    let zero_state: Vec<HostTensor> = g
-        .state()
-        .map(|(si, _)| HostTensor::zeros_of(g.aval(si).dtype, g.aval(si).shape.clone()))
-        .collect();
+    // Run a 4-token prompt + 2 decode steps through Driver (real carried KV cache, GeGLU fused on PTX)
+    // and compare every generated position's full-vocab logprobs against the CPU oracle.
+    let prompt = vec![5u32, 11, 2, 17];
+    let generated = driver
+        .generate(
+            GenerateRequest {
+                prompt: prompt.clone(),
+                max_new: 2,
+                sampler: Sampler::greedy().with_logprobs(cfg.vocab),
+                stops: Vec::new(),
+                ignore_eos: false,
+            },
+            &mut |_: u32, _: &str| GenerationControl::Continue(()),
+        )
+        .unwrap();
+    assert_eq!(generated.tokens.len(), 2);
+    assert_eq!(generated.logprobs.len(), 2);
 
-    let mut cpu_inputs = inputs.clone();
-    for &id in g.inputs() {
-        if let Storage::Computed(computed) = g.meta(id).storage {
-            cpu_inputs.insert(
-                id,
-                computed.tensor().expect("a typed constant is exact").into(),
-            );
-        }
+    // Step the CPU oracle over the exact same sequence token by token.
+    let mut cpu_state = Vec::new();
+    let mut last_logits = Vec::new();
+    for (pos, &tok) in prompt.iter().enumerate() {
+        let (logits, next) = oracle_step_logits(&mapped, cap, &[tok], pos, &cpu_state);
+        cpu_state = next;
+        last_logits = logits;
     }
-    for (i, (si, _)) in g.state().enumerate() {
-        cpu_inputs.insert(si, zero_state[i].clone().into());
-    }
-    let cpu_eval =
-        eval(&g, &cpu_inputs, EvalOptions::default()).expect("cpu oracle eval_with_state");
-    let cpu = cpu_eval.output.into_host().expect("dense output");
-    let _cpu_new_state: Vec<HostTensor> = cpu_eval
-        .state
-        .into_iter()
-        .map(Value::into_host)
-        .collect::<Result<Vec<_>, _>>()
-        .expect("dense state");
-    let fused_ptx = ptx_common::run_resident(&mut ptx, &g, &inputs);
-
-    assert_eq!(fused_ptx.shape(), cpu.shape());
-    // GPU vs CPU is the ordinary tier-2 gap.
-    assert_close_rel(fused_ptx.as_f32().unwrap(), cpu.as_f32().unwrap(), 5e-3);
-    eprintln!(
-        "gemma2_geglu_fused_decode_matches_the_cpu_oracle_ptx: fused/cpu max_abs={:.3e}",
-        max_abs_error(fused_ptx.as_f32().unwrap(), cpu.as_f32().unwrap())
+    assert_logprobs_match_logits(
+        &generated.logprobs[0],
+        &last_logits,
+        1e-2,
+        "gemma2_geglu_fused_decode_matches_the_cpu_oracle_ptx step 0 PTX vs CPU",
+    );
+    let (step1_logits, _) = oracle_step_logits(
+        &mapped,
+        cap,
+        &[generated.tokens[0]],
+        prompt.len(),
+        &cpu_state,
+    );
+    assert_logprobs_match_logits(
+        &generated.logprobs[1],
+        &step1_logits,
+        1e-2,
+        "gemma2_geglu_fused_decode_matches_the_cpu_oracle_ptx step 1 PTX vs CPU",
     );
 }

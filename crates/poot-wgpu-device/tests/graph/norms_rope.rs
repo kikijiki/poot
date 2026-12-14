@@ -46,7 +46,7 @@ fn rmsnorm_gpu_matches_cpu() {
 #[test]
 fn rope_fused_gpu_matches_cpu_decomposition() {
     use poot_graph_ir::OpKind;
-    use poot_graph_plan::{cse, fold_iota, rope_fusion};
+    use poot_graph_plan::{CompileLimits, CompileOptions, compile};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -55,14 +55,20 @@ fn rope_fused_gpu_matches_cpu_decomposition() {
     // rotate-half decomposition run on the CPU oracle, bit-approximately (float-reorder tolerance).
     for (hq, d, rot) in [(3usize, 8usize, 8usize), (3, 8, 4)] {
         let (g, xi, ci, si) = build_rope_decomposition(hq, d, rot);
-        let opt = rope_fusion(&fold_iota(&cse(&g).unwrap()).unwrap())
-            .unwrap()
-            .0;
+        let program = compile(
+            &g,
+            &target,
+            &CompileOptions::new(CompileLimits::STANDARD)
+                .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
+        )
+        .unwrap();
         assert!(
-            opt.eqns()
+            program
+                .graph()
+                .eqns()
                 .iter()
                 .any(|e| matches!(e.op, OpKind::Rope { .. })),
-            "cse, fold_iota then rope_fusion must fuse the rope chain (hq={hq} d={d} rot={rot})"
+            "compile must fuse the rope chain (hq={hq} d={d} rot={rot})"
         );
         let xd: Vec<f32> = (0..hq * d).map(|i| (i as f32) * 0.03 - 0.5).collect();
         let cd: Vec<f32> = (0..rot).map(|i| 0.2 + (i as f32) * 0.05).collect();
@@ -81,7 +87,7 @@ fn rope_fused_gpu_matches_cpu_decomposition() {
             .output
             .into_host()
             .unwrap(); // the un-fused decomposition = reference
-        let got = run_via_contract(&mut gpu, target, &opt, &inputs); // the fused Rope kernel
+        let got = run_via_contract(&mut gpu, target, &g, &inputs); // compiles and runs the fused Rope kernel
         assert_eq!(got.shape(), cpu.shape(), "rope shape (d={d} rot={rot})");
         for (i, (a, b)) in got
             .as_f32()
@@ -104,7 +110,6 @@ fn ge_comparison_gpu_matches_cpu() {
     // `Ge` (a >= b -> 1.0 else 0.0) lowers on the GPU and matches CPU, both standalone (broadcast binary) and inside a fused
     // pointwise chain (`ge(a,b) * c`), where the i1->f32 cast matters.
     use poot_graph_ir::ElementwiseBinOp;
-    use poot_graph_plan::{cse, fuse};
 
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -167,11 +172,7 @@ fn ge_comparison_gpu_matches_cpu() {
         )
         .unwrap();
     let (a2i, b2i, c2i) = (a2.id(), b2b.id(), c2.id());
-    let g2 = fuse(
-        &cse(&b2.finish(masked).unwrap()).unwrap(),
-        poot_graph_plan::RowOutputs::Multiple,
-    )
-    .unwrap();
+    let g2 = b2.finish(masked).unwrap();
 
     let mut in2 = HashMap::new();
     in2.insert(a2i, HostTensor::f32(vec![1, 1, n], ad));

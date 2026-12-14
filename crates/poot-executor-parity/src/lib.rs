@@ -47,12 +47,16 @@ pub mod float_ne;
 pub mod fused_row;
 pub mod gdn;
 pub mod i32_gather;
+mod i32_gather_cases;
+pub mod i32_slot_gather;
+pub mod i32_table_gather;
 pub mod launch;
 pub mod launch_queue;
 pub mod live_attention;
 pub mod lora;
 pub mod offset_binding;
 pub mod packed;
+pub mod packed_serving;
 pub mod precision;
 pub mod range_check;
 pub mod reference_blocks;
@@ -76,7 +80,7 @@ use std::sync::Arc;
 
 use error::CallContext;
 pub use error::{CallError, ParityError, RowCheck, StepDifference};
-use poot_eval::test_support::StepFixture;
+pub use poot_eval::test_support::StepFixture;
 use poot_executor::{Executor, NoSync, StateScope, StepInputs};
 use poot_graph_ir::analysis::Tier2Class;
 use poot_graph_ir::test_support::const_weights::ConstWeights;
@@ -642,24 +646,6 @@ impl Policy {
             ..precision.into()
         }
     }
-
-    /// `target` as the precision pass sees it under this policy: its matrix units cut down to `fragment_only`. What
-    /// the oracle of the declared semantics reads ([`poot_graph_plan::with_operand_precision`]), so it declares the
-    /// precision the compiled program narrows to.
-    pub fn declaring_target(self, target: Target) -> Target {
-        match (self.fragment_only, target) {
-            (Some(only), Target::Gpu { backend, mut caps }) => {
-                let config = caps
-                    .matrix_units
-                    .known()
-                    .and_then(|units| units.config(only).copied());
-                caps.matrix_units =
-                    poot_target::Queried::Known(poot_target::MatrixUnits::of(config));
-                Target::Gpu { backend, caps }
-            }
-            (_, target) => target,
-        }
-    }
 }
 
 /// [`staged_on`] under the operand-precision policy `policy` (POOT-1430): the program a driver with that policy
@@ -971,9 +957,9 @@ pub fn run_parity(
 }
 
 /// [`run_parity`] with the fixture compiled under the operand-precision policy `policy`. The oracle must evaluate
-/// the semantics the policy declares: the graph `poot_graph_plan::with_operand_precision(&fixture.graph, &target,
-/// policy)` returns, not the fixture's exact one. The program's published class (`NarrowStorage` for a narrowed
-/// program) sets the tolerance, as it does for every parity row.
+/// the semantics the policy declares: the compiled program's graph, so the oracle evaluates the same narrowed ops,
+/// not the fixture's exact one. The program's published class (`NarrowStorage` for a narrowed program) sets the
+/// tolerance, as it does for every parity row.
 pub fn run_parity_under(
     exec: &mut dyn Executor,
     target: Target,

@@ -583,14 +583,23 @@ fn every_rope_entry_point_agrees_bit_for_bit() {
 
         let batched = evaluate(&graph_over(
             &[x.clone(), cos.clone(), sin.clone(), pos.clone()],
-            |b, t| ops::rope_batched(b, t[0], t[1], t[2], t[3], batch).unwrap(),
+            |b, t| {
+                let cos = b
+                    .reshape(b.gather(t[1], 0, t[3]).unwrap(), vec![batch, 1, 1, rot])
+                    .unwrap();
+                let sin = b
+                    .reshape(b.gather(t[2], 0, t[3]).unwrap(), vec![batch, 1, 1, rot])
+                    .unwrap();
+                ops::rope_partial(b, t[0], cos, sin, d, rot, 3).unwrap()
+            },
         ))
         .unwrap();
         let sectioned_batched = evaluate(&graph_over(
             &[x.clone(), cos.clone(), sin.clone(), pos.clone()],
             |b, t| {
-                let pos = vec![t[3]; sections.len()];
-                ops::rope_sectioned_batched(b, t[0], t[1], t[2], &pos, sections, batch).unwrap()
+                let p = b.reshape(t[3], vec![batch, 1, 1]).unwrap();
+                let pos = vec![p; sections.len()];
+                ops::rope_sectioned(b, t[0], t[1], t[2], &pos, sections).unwrap()
             },
         ))
         .unwrap();

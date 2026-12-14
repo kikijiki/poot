@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use cudarc::driver::{DriverError, sys};
 
+#[cfg(not(test))]
 use super::driver::CudaDriver;
+use super::driver::driver_handle;
 
 /// The most places counted on a stream at which no call is taken to have waited inside the driver: one short of the
 /// depth at which the next call waits.
@@ -141,7 +143,10 @@ impl CommandStream {
 
     /// Wait for everything on the stream, and take what it held out of the count. The stream's context must be
     /// current.
-    pub(crate) fn synchronize(&self, driver: &dyn CudaDriver) -> Result<(), DriverError> {
+    pub(crate) fn synchronize(
+        &self,
+        driver: driver_handle::DriverRef<'_>,
+    ) -> Result<(), DriverError> {
         let held = self.mark();
         driver.synchronize_stream(self.handle)?;
         self.finished_through(held);

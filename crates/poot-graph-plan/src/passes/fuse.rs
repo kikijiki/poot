@@ -147,15 +147,8 @@ fn row_fits(shape: &[usize], l: &[usize], n: usize) -> bool {
 /// one kernel writing several values, or one value per row; a target whose row kernels bind one row-width output
 /// (an AIE core's shape ABI) is fused without them, so its planner is never handed a region the single-output
 /// grouping would have planned and the pass revert would then take apart whole.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        unreachable_pub,
-        reason = "ADR-0113: `pub` only so the test-support re-export in lib.rs can name it; no production path leaves the crate"
-    )
-)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum RowOutputs {
+pub(crate) enum RowOutputs {
     /// Side outputs and per-row scalar results: a GPU target's row kernel writes any number of either.
     Multiple,
     /// One row-width output per region, from single-use values only.
@@ -640,14 +633,7 @@ fn canonicalize_keepdim_false_reduces(g: &Graph) -> Result<Graph, EditError> {
 /// `rows` says which row regions form (POOT-1456): under [`RowOutputs::Multiple`] a region takes in a value read
 /// outside it too (a side output, named by an [`OpKind::SideOutput`] after the region) and may end in a per-row
 /// scalar; under [`RowOutputs::Single`] it takes in single-use values only and ends in a row-width value.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        unreachable_pub,
-        reason = "ADR-0113: `pub` only so the test-support re-export in lib.rs can name it; no production path leaves the crate"
-    )
-)]
-pub fn fuse(g: &Graph, rows: RowOutputs) -> Result<Graph, EditError> {
+pub(crate) fn fuse(g: &Graph, rows: RowOutputs) -> Result<Graph, EditError> {
     // First turn data-no-op transposes into (free) reshapes so they cost no dispatch on the launch-bound
     // decode; the fusion grouping below treats both as movement boundaries, so this only removes launches.
     // Then collapse the reshape chains that elision exposes (seq-1 attention q/k/v), shrinking the graph.
@@ -1601,7 +1587,7 @@ mod tests {
         let r = b.unary(ElementwiseUnOp::Recip, e).unwrap();
         let graph = b.finish(r).unwrap();
 
-        let fused = fuse(&graph, crate::RowOutputs::Multiple).unwrap();
+        let fused = fuse(&graph, crate::passes::RowOutputs::Multiple).unwrap();
         let region = single_fused_region(&fused);
         assert_eq!(
             region.steps.len(),
@@ -1645,7 +1631,7 @@ mod tests {
         let out = poot_graph_ir::ops::silu(&b, sum).unwrap();
         let graph = b.finish(out).unwrap();
 
-        let fused = fuse(&graph, crate::RowOutputs::Multiple).unwrap();
+        let fused = fuse(&graph, crate::passes::RowOutputs::Multiple).unwrap();
         let region = single_fused_region(&fused);
         assert_eq!(
             region.steps.len(),
@@ -1677,7 +1663,7 @@ mod tests {
             .unwrap();
         let graph = b.finish(out).unwrap();
 
-        let fused = fuse(&graph, crate::RowOutputs::Multiple).unwrap();
+        let fused = fuse(&graph, crate::passes::RowOutputs::Multiple).unwrap();
         let plain_adds = fused
             .eqns()
             .iter()

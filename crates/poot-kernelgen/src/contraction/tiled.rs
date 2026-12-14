@@ -18,19 +18,24 @@
 
 use poot_kernel_ir::{
     BasicBlock, BinOp, BlockId, Body, IndexAxis, Local, LocalDecl, Operand, Place, Rvalue,
-    Statement, Terminator, Ty, WorkgroupLocalDecl,
+    Statement, Terminator, Ty,
 };
 
-use poot_graph_ir::{FragmentDtype, OperandPrecision};
+use poot_graph_ir::FragmentDtype;
 
 use super::epilogue::BoundEpilogue;
 use super::indexed::{RowExpert, emit_poison, emit_row_expert};
-use super::{RegisterTiling, Schedule};
-use crate::KernelGenError;
 use crate::emit::{Emit, bin, copy, cu, emit_read_meta};
 use crate::helpers::{Alloc, WeightLane, WeightLayout, elem, guard};
-use crate::microtile::{Acc, Elements, Geometry, MicroTile, Staged, StagedMajor, StoreAt};
+use crate::microtile::{
+    Acc, Elements, Geometry, MicroTile, ScratchLds, Staged, StagedMajor, StoreAt,
+};
 use crate::precision::{ProductRead, store_value, stored_ty};
+
+mod layout;
+pub(super) use layout::{ColumnBlock, LaunchShape, aliases_scratch, lds_bytes, stages_evenly};
+use layout::{StagedTile, workgroup_locals};
+pub(crate) use layout::{TiledExtents, TiledLaunch};
 
 /// The CFG [`tiled_body`] builds: the `GroupX`, `GroupY` and `LocalX` reads, the setup block, the pipelined `K`
 /// loop (its prologue and first multiply, then per round: use, write, issue, multiply), the drain (an `Opaque`
@@ -44,228 +49,16 @@ const USE: u32 = 6;
 const WRITE: u32 = 7;
 const ISSUE: u32 = 8;
 const MULTIPLY: u32 = 9;
-const DRAIN: u32 = 10;
-const FINISH: u32 = 11;
-/// The first block of the store chain ([`crate::microtile::Elements::store`]): one guard block and one store
-/// block per owned accumulator element.
-const STORES: u32 = 12;
-
-/// The workgroup an owner grid of `owners` makes out of `micro` tiles, staging `depth` values of `K` per round: what
-/// decides the output tile, the staged tiles and how they are staged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct LaunchShape {
-    /// Owners along the output rows and columns (lanes for a scalar tile, waves for a fragment one).
-    pub(super) owners: (usize, usize),
-    pub(super) micro: MicroTile,
-    /// The `K` values one barrier round stages: a whole number of `micro`'s steps.
-    pub(super) depth: usize,
-}
-
-impl LaunchShape {
-    const fn lane_count(self) -> usize {
-        self.owners.0 * self.owners.1 * self.micro.owner_lanes()
-    }
-
-    /// The `(activation, weight)` staged tiles: the output tile rows and columns, and the stride, major and
-    /// element count of each. Both are staged in the micro-tile's major, whatever the weight's global order.
-    const fn tiles(self) -> [StagedTile; 2] {
-        let (tile_rows, tile_cols) = self.micro.output_tile(self.owners.0, self.owners.1);
-        [
-            StagedTile::of(self, tile_rows),
-            StagedTile::of(self, tile_cols),
-        ]
-    }
-}
-
-/// One operand's staged tile: `edge` output rows (activation) or columns (weight) by the round's depth.
-#[derive(Clone, Copy)]
-struct StagedTile {
-    major: StagedMajor,
-    stride: usize,
-    /// Elements of one part's array.
-    len: usize,
-}
-
-impl StagedTile {
-    const fn of(shape: LaunchShape, edge: usize) -> Self {
-        let major = shape.micro.staged_major();
-        let stride = shape.micro.staged_stride(major, edge, shape.depth);
-        let rows = match major {
-            StagedMajor::K => shape.depth,
-            StagedMajor::X => edge,
-        };
-        Self {
-            major,
-            stride,
-            len: rows * stride,
-        }
-    }
-}
-
-/// The workgroup-local bytes one workgroup of `shape` stages its two tiles in (and spills an `Opaque` fragment
-/// accumulator to).
-pub(super) const fn lds_bytes(shape: LaunchShape) -> usize {
-    let [a, b] = shape.tiles();
-    let staged = a.len + b.len;
-    staged * shape.micro.staged_elem_bytes()
-        + shape.micro.scratch_words(shape.owners.0 * shape.owners.1) * std::mem::size_of::<f32>()
-}
-
-/// Whether a workgroup of `shape` stages both tiles in whole slots: every lane stages the same number of runs of
-/// the activation tile and of an `[N, K]` weight tile (runs of `run` values), or of [`ColumnBlock`]s of a `[K, N]`
-/// one whose blocks are `out_per_block` wide.
-pub(super) const fn stages_evenly(
-    shape: LaunchShape,
-    run: usize,
-    layout: WeightLayout,
-    out_per_block: usize,
-) -> bool {
-    let (tile_rows, tile_cols) = shape.micro.output_tile(shape.owners.0, shape.owners.1);
-    let depth = shape.depth;
-    let lane_count = shape.lane_count();
-    let weight_slots = match layout {
-        WeightLayout::Nk => tile_cols * (depth / run),
-        WeightLayout::Kn => {
-            let block = ColumnBlock::of(shape, out_per_block);
-            (tile_cols / block.cols) * (depth / block.deep)
-        }
-    };
-    depth.is_multiple_of(run)
-        && (tile_rows * (depth / run)).is_multiple_of(lane_count)
-        && weight_slots.is_multiple_of(lane_count)
-}
-
-/// How one slot of a `[K, N]` weight tile is staged: `cols` adjacent columns (one vector read of a `K` row; adjacent
-/// lanes adjacent in `N`, the weight's coalesced direction) by `deep` consecutive `K` values (one vector write of
-/// a column's `X`-major row). A fragment tile transposes the weight as it stages it, so a fragment lane loads its
-/// column's 16 depth values in two reads; four columns when the block's `out_per_block` columns are a multiple of
-/// four (an edge block is then wholly in range or wholly past it), else one. A scalar tile stages `K`-major, one
-/// value per slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ColumnBlock {
-    cols: usize,
-    deep: usize,
-}
-
-impl ColumnBlock {
-    /// The vector width of a `[K, N]` block read and of an `X`-major column write: four 4-byte values, one
-    /// 16-byte read, and four 2-byte staged values, one 8-byte write.
-    const VECTOR: usize = 4;
-
-    pub(super) const fn of(shape: LaunchShape, out_per_block: usize) -> Self {
-        match shape.micro.staged_major() {
-            StagedMajor::K => Self { cols: 1, deep: 1 },
-            StagedMajor::X => Self {
-                cols: if out_per_block.is_multiple_of(Self::VECTOR) {
-                    Self::VECTOR
-                } else {
-                    1
-                },
-                deep: Self::VECTOR,
-            },
-        }
-    }
-}
-
-/// The extents a tiled body's request fixes when it is generated: the contraction depth `K` and the outputs per
-/// block, the first two words of its metadata ([`META_K`], [`META_OUT_PER_BLOCK`]). The body still reads both from
-/// the metadata; these decide only what it emits (whole rounds, the `[K, N]` block width), and the request that
-/// carries them is the kernel's key.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct TiledExtents {
-    pub(crate) k: usize,
-    pub(crate) out_per_block: usize,
-}
-
-impl TiledExtents {
-    /// The extents a tiled request's metadata names.
-    pub(crate) fn of_meta(generator: &'static str, meta: &[u32]) -> Result<Self, KernelGenError> {
-        match meta {
-            [k, out_per_block, ..] => Ok(Self {
-                k: *k as usize,
-                out_per_block: *out_per_block as usize,
-            }),
-            _ => Err(KernelGenError::Unsupported {
-                request: generator,
-                reason: "the tiled metadata starts with K and the outputs per block",
-            }),
-        }
-    }
-}
-
-/// A tiled schedule's launch shape, checked once before emission ([`stages_evenly`]).
-#[derive(Clone, Copy)]
-pub(crate) struct TiledLaunch {
-    shape: LaunchShape,
-    run: usize,
-    layout: WeightLayout,
-    /// How a `[K, N]` weight tile is staged per slot.
-    columns: ColumnBlock,
-    /// Whether `K` is a whole number of rounds: then no run, element or round of the loop reaches past `K` but the
-    /// one past the last that the pipeline issues and never uses, and the body emits no tail mask or clamp.
-    whole_rounds: bool,
-}
-
-impl TiledLaunch {
-    /// The launch of a tiled `schedule` over a weight stored in `layout` whose operands are read at `precision`,
-    /// for a request of `extents`. A fragment schedule multiplies operands narrowed to its dtype, so the precision
-    /// must say that dtype.
-    pub(crate) fn of(
-        schedule: Schedule,
-        layout: WeightLayout,
-        precision: OperandPrecision,
-        extents: TiledExtents,
-    ) -> Result<Self, KernelGenError> {
-        const GENERATOR: &str = "contraction_register_tiled";
-        let Some(tiling) = RegisterTiling::of(schedule) else {
-            return Err(KernelGenError::Unsupported {
-                request: GENERATOR,
-                reason: "an M > 1 contraction runs a tiled schedule",
-            });
-        };
-        let (shape, run) = (tiling.launch_shape(), tiling.run());
-        if let MicroTile::Fragment(tile) = shape.micro
-            && precision.fragment_dtype() != Some(tile.dtype)
-        {
-            return Err(KernelGenError::Unsupported {
-                request: GENERATOR,
-                reason: "a fragment schedule needs operands narrowed to its dtype",
-            });
-        }
-        let run = run.get() as usize;
-        if !stages_evenly(shape, run, layout, extents.out_per_block) {
-            let (tile_rows, tile_cols) = shape.micro.output_tile(shape.owners.0, shape.owners.1);
-            return Err(KernelGenError::NotDivisible {
-                generator: GENERATOR,
-                dim: format!("staged slots of a {tile_rows}x{tile_cols} tile in runs of {run}"),
-                value: (tile_rows + tile_cols) * shape.depth,
-                divisor: shape.lane_count(),
-            });
-        }
-        Ok(Self {
-            shape,
-            run,
-            layout,
-            columns: ColumnBlock::of(shape, extents.out_per_block),
-            whole_rounds: extents.k.is_multiple_of(shape.depth),
-        })
-    }
-
-    /// The consecutive `K` values a lane stages at a time.
-    pub(crate) fn run(self) -> usize {
-        self.run
-    }
-
-    /// Runs per row of a staged run tile: a row's depth is `depth / run` runs.
-    fn runs_per_row(self) -> usize {
-        self.shape.depth / self.run
-    }
-
-    /// Runs of a staged run tile of `edge` rows each lane loads per round.
-    fn slots(self, edge: usize) -> usize {
-        edge * self.runs_per_row() / self.shape.lane_count()
-    }
-}
+/// First block after the `K`-loop exits: when `alias_scratch` is active this is `PRE_DRAIN` (a workgroup
+/// barrier separating final operand reads from `DRAIN`'s scratch writes into the aliased `Ty::U32` LDS pool),
+/// followed by `DRAIN` (+1), `FINISH` (+2), and `STORES` (+3); otherwise it is `DRAIN` directly, followed by
+/// `FINISH` (+1) and `STORES` (+2).
+const POST_LOOP: u32 = 10;
+const DRAIN_ALIAS: u32 = POST_LOOP + 1;
+const FINISH_ALIAS: u32 = POST_LOOP + 2;
+const STORES_ALIAS: u32 = POST_LOOP + 3;
+const FINISH_UNALIASED: u32 = POST_LOOP + 1;
+const STORES_UNALIASED: u32 = POST_LOOP + 2;
 
 /// The metadata words every [`tiled_body`] reads, in order. A grouped body ([`GroupedRows`]) reads its expert count
 /// from a word of its own past these.
@@ -413,10 +206,21 @@ pub(crate) fn tiled_body(
     // fragment lane reading its row) spread over the banks.
     let [a_tile, b_tile] = shape.tiles();
     let lane_count = shape.lane_count();
-    // The block past the store chain: its return, where an empty grouped tile also goes.
-    let ret = STORES + 2 * micro.accumulators() as u32;
+    // The first store block and the return block past the store chain, where an empty grouped tile also goes.
+    let stores_start = if launch.alias_pool() {
+        STORES_ALIAS
+    } else {
+        STORES_UNALIASED
+    };
+    let ret = stores_start + 2 * micro.accumulators() as u32;
     let n_inputs = (params.len() - 1) as u32;
-    let scratch = micro.needs_spill().then_some(SCRATCH_ARRAY);
+    let scratch = if launch.alias_pool() {
+        Some(ScratchLds::u32(SHARED_POOL_ARRAY))
+    } else if micro.needs_spill() {
+        Some(ScratchLds::f32(SCRATCH_ARRAY))
+    } else {
+        None
+    };
     let mut al = Alloc::new(params);
     let gx = al.add(Ty::Usize, false);
     let gy = al.add(Ty::Usize, false);
@@ -452,10 +256,16 @@ pub(crate) fn tiled_body(
 
     let lanes = LaneSlots { l, launch, b_slab };
     let (edge_m, edge_n) = micro.output_tile(owners.0, owners.1);
+    let b_word_offset = if launch.alias_pool() {
+        a_tile.len / 2
+    } else {
+        0
+    };
     let a_runs = emit_run_slots(
         &mut setup,
         lanes,
         a_tile,
+        0,
         RunSource {
             edge: edge_m,
             base: tile.row_base,
@@ -470,6 +280,7 @@ pub(crate) fn tiled_body(
             &mut setup,
             lanes,
             b_tile,
+            b_word_offset,
             RunSource {
                 edge: edge_n,
                 base: tile.col_base,
@@ -479,7 +290,9 @@ pub(crate) fn tiled_body(
                 row_map: None,
             },
         ),
-        TiledWeight::Columns { .. } => emit_column_slots(&mut setup, lanes, &tile, b_tile),
+        TiledWeight::Columns { .. } => {
+            emit_column_slots(&mut setup, lanes, &tile, b_tile, b_word_offset)
+        }
     };
 
     // A grouped tile's expert: its weight state, the `[K, N]` slab it reads, and the poison its stores add.
@@ -524,23 +337,26 @@ pub(crate) fn tiled_body(
     };
     let pipeline = emit_pipeline(&mut al, &rounds, &mut weight, &mut dot, kt);
 
-    // --- drain and finish: an `Opaque` fragment accumulator spills to workgroup memory and, once every wave has,
-    // is read back element by element; any other accumulator is read in place ---
+    // --- post-loop drain and finish: when an `Opaque` fragment aliases its scratch over the dead operand
+    // tiles, `PRE_DRAIN` synchronizes the final `K`-loop operand reads before `DRAIN` writes scratch, then
+    // `DRAIN` spills and synchronizes before `FINISH` reads elements back; non-spilling tiles omit `PRE_DRAIN` ---
     let mut drain = Emit::new(&mut al);
     micro.spill(&mut drain, &geometry, &acc, scratch);
     let drain = BasicBlock {
         statements: drain.take(),
-        terminator: if micro.needs_spill() {
-            barrier(FINISH)
+        terminator: if launch.alias_pool() {
+            barrier(FINISH_ALIAS)
+        } else if micro.needs_spill() {
+            barrier(FINISH_UNALIASED)
         } else {
-            goto(FINISH)
+            goto(FINISH_UNALIASED)
         },
     };
     let mut finish = Emit::new(&mut al);
     let elements = micro.elements(&mut finish, &geometry, acc, scratch);
     let finish = BasicBlock {
         statements: finish.take(),
-        terminator: goto(STORES),
+        terminator: goto(stores_start),
     };
 
     let mut blocks_out = vec![
@@ -550,10 +366,17 @@ pub(crate) fn tiled_body(
         setup_block,
     ];
     blocks_out.extend(pipeline);
+    if launch.alias_pool() {
+        blocks_out.push(BasicBlock {
+            statements: vec![],
+            terminator: barrier(DRAIN_ALIAS),
+        });
+    }
     blocks_out.extend([drain, finish]);
-    debug_assert_eq!(blocks_out.len() as u32, STORES);
+    debug_assert_eq!(blocks_out.len() as u32, stores_start);
     let stores = emit_stores(
         &mut al,
+        stores_start,
         elements,
         OutputStores {
             out,
@@ -601,34 +424,15 @@ fn barrier(target: u32) -> Terminator {
     }
 }
 
-/// The LDS array of the staged activation tile.
+/// The LDS array of the staged activation tile (when not aliased into [`SHARED_POOL_ARRAY`]).
 const ACTIVATION_ARRAY: u8 = 0;
-/// The LDS array of the staged weight tile.
+/// The LDS array of the staged weight tile (when not aliased into [`SHARED_POOL_ARRAY`]).
 const WEIGHT_ARRAY: u8 = 1;
-/// The LDS array of the f32 scratch of an `Opaque` fragment (`spills`), after the two tiles.
+/// The dedicated f32 accumulator spill scratch array when `Opaque` fragments fit unaliased.
 const SCRATCH_ARRAY: u8 = 2;
-
-/// The LDS arrays, in array order: the activation, the weight, then the f32 scratch of an `Opaque` fragment
-/// (`spills`).
-fn workgroup_locals(shape: LaunchShape, spills: bool) -> Vec<WorkgroupLocalDecl> {
-    let micro = shape.micro;
-    let [a_tile, b_tile] = shape.tiles();
-    let mut locals: Vec<WorkgroupLocalDecl> = [a_tile.len, b_tile.len]
-        .into_iter()
-        .map(|len| WorkgroupLocalDecl {
-            elem_ty: micro.staged_ty(),
-            len: len as u32,
-        })
-        .collect();
-    let scratch_words = micro.scratch_words(shape.owners.0 * shape.owners.1);
-    if spills {
-        locals.push(WorkgroupLocalDecl {
-            elem_ty: Ty::F32,
-            len: scratch_words as u32,
-        });
-    }
-    locals
-}
+/// The single shared `Ty::U32` LDS word pool used when `shape.alias_scratch` aliases `Opaque` scratch over
+/// the dead `[activation, weight]` operand storage after the `K` loop exits.
+const SHARED_POOL_ARRAY: u8 = 0;
 
 /// Where the grid tile's coordinates come from.
 #[derive(Clone, Copy)]
@@ -912,6 +716,7 @@ fn emit_run_slots(
     setup: &mut Emit,
     lanes: LaneSlots,
     staged: StagedTile,
+    word_offset: usize,
     from: RunSource,
 ) -> Vec<StagedSlot> {
     let LaneSlots { l, launch, .. } = lanes;
@@ -924,15 +729,35 @@ fn emit_run_slots(
         row_map,
     } = from;
     let StagedTile { major, stride, .. } = staged;
-    let (run, lane_count) = (launch.run, launch.shape.lane_count());
+    let (stage_run, lane_count) = (launch.stage_run(), launch.shape.lane_count());
     let runs_per_row = launch.runs_per_row();
+    let alias_pool = launch.alias_pool();
     (0..launch.slots(edge))
         .map(|q| {
             let r = bin(setup, Ty::Usize, BinOp::Add, copy(l), cu(q * lane_count));
             let k_chunk = bin(setup, Ty::Usize, BinOp::Rem, copy(r), cu(runs_per_row));
-            let k_offset = bin(setup, Ty::Usize, BinOp::Mul, copy(k_chunk), cu(run));
+            let k_offset = bin(setup, Ty::Usize, BinOp::Mul, copy(k_chunk), cu(stage_run));
             let tile_idx = bin(setup, Ty::Usize, BinOp::Div, copy(r), cu(runs_per_row));
-            let lds_idx = staged_word(setup, major, stride, k_offset, tile_idx);
+            let lds_idx = if alias_pool {
+                debug_assert_eq!(major, StagedMajor::X);
+                debug_assert_eq!(stride % 2, 0);
+                debug_assert_eq!(stage_run % 2, 0);
+                let k_word = bin(
+                    setup,
+                    Ty::Usize,
+                    BinOp::Mul,
+                    copy(k_chunk),
+                    cu(stage_run / 2),
+                );
+                let within = staged_word(setup, major, stride / 2, k_word, tile_idx);
+                if word_offset == 0 {
+                    within
+                } else {
+                    bin(setup, Ty::Usize, BinOp::Add, copy(within), cu(word_offset))
+                }
+            } else {
+                staged_word(setup, major, stride, k_offset, tile_idx)
+            };
 
             let in_block = bin(setup, Ty::Usize, BinOp::Add, copy(base), copy(tile_idx));
             let row = bin(
@@ -982,6 +807,7 @@ fn emit_column_slots(
     lanes: LaneSlots,
     tile: &GridTile,
     b_tile: StagedTile,
+    word_offset: usize,
 ) -> Vec<StagedSlot> {
     let LaneSlots { l, launch, b_slab } = lanes;
     let GridTile {
@@ -1000,6 +826,7 @@ fn emit_column_slots(
     let ColumnBlock { cols, deep } = launch.columns;
     let max_col = bin(setup, Ty::Usize, BinOp::Sub, copy(out_per_block), cu(cols));
     let groups = edge_n / cols;
+    let alias_pool = launch.alias_pool();
     (0..groups * (depth / deep) / lane_count)
         .map(|q| {
             let setup = &mut *setup;
@@ -1008,7 +835,20 @@ fn emit_column_slots(
             let col = bin(setup, Ty::Usize, BinOp::Mul, copy(group), cu(cols));
             let k_group = bin(setup, Ty::Usize, BinOp::Div, copy(r), cu(groups));
             let k_offset = bin(setup, Ty::Usize, BinOp::Mul, copy(k_group), cu(deep));
-            let lds_idx = staged_word(setup, b_tile.major, b_tile.stride, k_offset, col);
+            let lds_idx = if alias_pool {
+                debug_assert_eq!(b_tile.major, StagedMajor::X);
+                debug_assert_eq!(b_tile.stride % 2, 0);
+                debug_assert_eq!(deep % 2, 0);
+                let k_word = bin(setup, Ty::Usize, BinOp::Mul, copy(k_group), cu(deep / 2));
+                let within = staged_word(setup, b_tile.major, b_tile.stride / 2, k_word, col);
+                if word_offset == 0 {
+                    within
+                } else {
+                    bin(setup, Ty::Usize, BinOp::Add, copy(within), cu(word_offset))
+                }
+            } else {
+                staged_word(setup, b_tile.major, b_tile.stride, k_offset, col)
+            };
             let col = bin(setup, Ty::Usize, BinOp::Add, copy(col_base), copy(col));
             let source = bin(setup, Ty::Usize, BinOp::Min, copy(col), copy(max_col));
             StagedSlot {
@@ -1075,6 +915,27 @@ impl Rounds {
         })
     }
 
+    /// Mask and convert one decoded f32 weight value into the micro-tile's staged element type.
+    fn stage_weight_scalar(&self, load: &mut Emit, value: Local, mask: Option<Local>) -> Local {
+        let micro = self.launch.shape.micro;
+        match micro {
+            MicroTile::Scalar { .. } => {
+                let part = self.read.stage_weight(load, micro, value);
+                match mask {
+                    Some(mask) => bin(load, Ty::F32, BinOp::Mul, copy(part), copy(mask)),
+                    None => part,
+                }
+            }
+            MicroTile::Fragment(_) => {
+                let masked = match mask {
+                    Some(mask) => bin(load, Ty::F32, BinOp::Mul, copy(value), copy(mask)),
+                    None => value,
+                };
+                self.read.stage_weight(load, micro, masked)
+            }
+        }
+    }
+
     /// The staged value of one weight value, masked and narrowed to the micro-tile's staged type, written at
     /// `slot` of the weight array.
     fn stage_weight_value(
@@ -1085,12 +946,7 @@ impl Rounds {
         slot: Local,
         writes: &mut Vec<StagedWrite>,
     ) {
-        let part = self.read.weight(load, value);
-        let value = match mask {
-            Some(mask) => bin(load, Ty::F32, BinOp::Mul, copy(part), copy(mask)),
-            None => part,
-        };
-        let value = self.launch.shape.micro.stage_value(load, value);
+        let value = self.stage_weight_scalar(load, value, mask);
         writes.push((WEIGHT_ARRAY, slot, value));
     }
 }
@@ -1137,10 +993,66 @@ fn stage_activation(
     kt_base: Local,
     writes: &mut Vec<StagedWrite>,
 ) {
-    let (run, micro) = (rounds.launch.run, rounds.launch.shape.micro);
-    let [a_tile, _] = rounds.launch.shape.tiles();
+    let launch = rounds.launch;
+    let (run, stage_run, micro) = (launch.run, launch.stage_run(), launch.shape.micro);
+    let [a_tile, _] = launch.shape.tiles();
     let (read, activation) = (rounds.read, rounds.activation);
+    let alias_pool = launch.alias_pool();
     for staged in &rounds.a_runs {
+        if alias_pool {
+            let mut vals = Vec::with_capacity(stage_run);
+            if run == 1 {
+                for j in 0..stage_run {
+                    let k_off = if j == 0 {
+                        staged.k_offset
+                    } else {
+                        bin(load, Ty::Usize, BinOp::Add, copy(staged.k_offset), cu(j))
+                    };
+                    let (_, start) = rounds.run_start(load, kt_base, k_off);
+                    let idx = bin(
+                        load,
+                        Ty::Usize,
+                        BinOp::Add,
+                        copy(staged.source),
+                        copy(start),
+                    );
+                    vals.push(read_and_stage_activation(
+                        load, read, micro, activation, idx,
+                    ));
+                }
+            } else {
+                let (_, start) = rounds.run_start(load, kt_base, staged.k_offset);
+                let first = bin(
+                    load,
+                    Ty::Usize,
+                    BinOp::Add,
+                    copy(staged.source),
+                    copy(start),
+                );
+                for j in 0..stage_run {
+                    let idx = bin(load, Ty::Usize, BinOp::Add, copy(first), cu(j));
+                    vals.push(read_and_stage_activation(
+                        load, read, micro, activation, idx,
+                    ));
+                }
+            }
+            for (p, &[low, high]) in vals.as_chunks::<2>().0.iter().enumerate() {
+                let word = load.let_(
+                    Ty::U32,
+                    Rvalue::PackHalves {
+                        low: copy(low),
+                        high: copy(high),
+                    },
+                );
+                let slot = if p == 0 {
+                    staged.lds_idx
+                } else {
+                    bin(load, Ty::Usize, BinOp::Add, copy(staged.lds_idx), cu(p))
+                };
+                writes.push((SHARED_POOL_ARRAY, slot, word));
+            }
+            continue;
+        }
         let (_, start) = rounds.run_start(load, kt_base, staged.k_offset);
         let first = bin(
             load,
@@ -1151,17 +1063,34 @@ fn stage_activation(
         );
         for j in 0..run {
             let idx = bin(load, Ty::Usize, BinOp::Add, copy(first), cu(j));
-            let value = read_activation(load, read.activation_stored, activation, idx);
-            let slot = bin(
-                load,
-                Ty::Usize,
-                BinOp::Add,
-                copy(staged.lds_idx),
-                cu(j * a_tile.major.k_step(a_tile.stride)),
-            );
-            let part = read.activation(load, value);
-            let part = micro.stage_value(load, part);
-            writes.push((ACTIVATION_ARRAY, slot, part));
+            if matches!(
+                micro,
+                MicroTile::Fragment(tile) if read.activation_stored == Some(tile.dtype)
+            ) {
+                let part = load.let_(
+                    stored_ty(read.activation_stored),
+                    Rvalue::Use(Operand::Copy(elem(activation, idx))),
+                );
+                let slot = bin(
+                    load,
+                    Ty::Usize,
+                    BinOp::Add,
+                    copy(staged.lds_idx),
+                    cu(j * a_tile.major.k_step(a_tile.stride)),
+                );
+                writes.push((ACTIVATION_ARRAY, slot, part));
+            } else {
+                let value = read_activation(load, read.activation_stored, activation, idx);
+                let slot = bin(
+                    load,
+                    Ty::Usize,
+                    BinOp::Add,
+                    copy(staged.lds_idx),
+                    cu(j * a_tile.major.k_step(a_tile.stride)),
+                );
+                let part = read.stage_activation(load, micro, value);
+                writes.push((ACTIVATION_ARRAY, slot, part));
+            }
         }
     }
 }
@@ -1174,10 +1103,67 @@ fn stage_row_weight(
     kt_base: Local,
     writes: &mut Vec<StagedWrite>,
 ) {
-    let run = rounds.launch.run;
-    let [_, b_tile] = rounds.launch.shape.tiles();
+    let launch = rounds.launch;
+    let (run, stage_run) = (launch.run, launch.stage_run());
+    let [_, b_tile] = launch.shape.tiles();
     let GridTile { k, weight_rows, .. } = rounds.tile;
+    let alias_pool = launch.alias_pool();
     for staged in &rounds.b_slots {
+        if alias_pool {
+            let mut vals = Vec::with_capacity(stage_run);
+            if run == 1 {
+                for j in 0..stage_run {
+                    let k_off = if j == 0 {
+                        staged.k_offset
+                    } else {
+                        bin(load, Ty::Usize, BinOp::Add, copy(staged.k_offset), cu(j))
+                    };
+                    let (unclamped, start) = rounds.run_start(load, kt_base, k_off);
+                    let mask = rounds.k_mask(load, unclamped);
+                    let values = weight_run(
+                        load,
+                        &rounds.step_state,
+                        staged.source,
+                        start,
+                        1,
+                        k,
+                        weight_rows,
+                    );
+                    vals.push(rounds.stage_weight_scalar(load, values[0], mask));
+                }
+            } else {
+                let (unclamped, start) = rounds.run_start(load, kt_base, staged.k_offset);
+                let mask = rounds.k_mask(load, unclamped);
+                let values = weight_run(
+                    load,
+                    &rounds.step_state,
+                    staged.source,
+                    start,
+                    run,
+                    k,
+                    weight_rows,
+                );
+                for &decoded in &values {
+                    vals.push(rounds.stage_weight_scalar(load, decoded, mask));
+                }
+            }
+            for (p, &[low, high]) in vals.as_chunks::<2>().0.iter().enumerate() {
+                let word = load.let_(
+                    Ty::U32,
+                    Rvalue::PackHalves {
+                        low: copy(low),
+                        high: copy(high),
+                    },
+                );
+                let slot = if p == 0 {
+                    staged.lds_idx
+                } else {
+                    bin(load, Ty::Usize, BinOp::Add, copy(staged.lds_idx), cu(p))
+                };
+                writes.push((SHARED_POOL_ARRAY, slot, word));
+            }
+            continue;
+        }
         let (unclamped, start) = rounds.run_start(load, kt_base, staged.k_offset);
         let mask = rounds.k_mask(load, unclamped);
         let values = weight_run(
@@ -1222,10 +1208,63 @@ fn stage_column_weight(
     } = rounds.tile;
     let (read, b_slab) = (rounds.read, rounds.b_slab);
     let ColumnBlock { cols, deep } = rounds.launch.columns;
+    let alias_pool = rounds.launch.alias_pool();
     let max_k = last_run
         .is_some()
         .then(|| bin(load, Ty::Usize, BinOp::Sub, copy(k), cu(1)));
     for staged in &rounds.b_slots {
+        if alias_pool {
+            let mut per_col: Vec<Vec<Local>> =
+                (0..cols).map(|_| Vec::with_capacity(deep)).collect();
+            for kk in 0..deep {
+                let k_at = bin(
+                    load,
+                    Ty::Usize,
+                    BinOp::Add,
+                    copy(kt_base),
+                    copy(staged.k_offset),
+                );
+                let k_at = bin(load, Ty::Usize, BinOp::Add, copy(k_at), cu(kk));
+                let mask = rounds.k_mask(load, k_at);
+                let k_read = match max_k {
+                    Some(max_k) => bin(load, Ty::Usize, BinOp::Min, copy(k_at), copy(max_k)),
+                    None => k_at,
+                };
+                let row = bin(
+                    load,
+                    Ty::Usize,
+                    BinOp::Mul,
+                    copy(k_read),
+                    copy(out_per_block),
+                );
+                let in_slab = bin(load, Ty::Usize, BinOp::Add, copy(row), copy(staged.source));
+                let first = bin(load, Ty::Usize, BinOp::Add, copy(b_slab), copy(in_slab));
+                for (c, col_vals) in per_col.iter_mut().enumerate() {
+                    let idx = bin(load, Ty::Usize, BinOp::Add, copy(first), cu(c));
+                    let raw = lane.emit_elem(load, read.conversions, weight, idx);
+                    col_vals.push(rounds.stage_weight_scalar(load, raw, mask));
+                }
+            }
+            for (c, col_vals) in per_col.iter().enumerate() {
+                for (p, &[low, high]) in col_vals.as_chunks::<2>().0.iter().enumerate() {
+                    let word = load.let_(
+                        Ty::U32,
+                        Rvalue::PackHalves {
+                            low: copy(low),
+                            high: copy(high),
+                        },
+                    );
+                    let at = c * (stride_b / 2) + p;
+                    let slot = if at == 0 {
+                        staged.lds_idx
+                    } else {
+                        bin(load, Ty::Usize, BinOp::Add, copy(staged.lds_idx), cu(at))
+                    };
+                    writes.push((SHARED_POOL_ARRAY, slot, word));
+                }
+            }
+            continue;
+        }
         for kk in 0..deep {
             let k_at = bin(
                 load,
@@ -1278,15 +1317,28 @@ impl Dot<'_> {
     fn emit(&mut self, dot: &mut Emit) {
         let micro = self.shape.micro;
         let [a_tile, b_tile] = self.shape.tiles();
-        let staged_a = Staged {
-            array: ACTIVATION_ARRAY,
-            stride: a_tile.stride,
-            major: a_tile.major,
-        };
-        let staged_b = Staged {
-            array: WEIGHT_ARRAY,
-            stride: b_tile.stride,
-            major: b_tile.major,
+        let (staged_a, staged_b) = if self.shape.alias_scratch {
+            (
+                Staged::x_major_packed_u32(SHARED_POOL_ARRAY, 0, a_tile.stride),
+                Staged::x_major_packed_u32(SHARED_POOL_ARRAY, a_tile.len / 2, b_tile.stride),
+            )
+        } else {
+            (
+                Staged {
+                    array: ACTIVATION_ARRAY,
+                    offset: 0,
+                    stride: a_tile.stride,
+                    major: a_tile.major,
+                    packed_u32: false,
+                },
+                Staged {
+                    array: WEIGHT_ARRAY,
+                    offset: 0,
+                    stride: b_tile.stride,
+                    major: b_tile.major,
+                    packed_u32: false,
+                },
+            )
         };
         for k in (0..self.shape.depth).step_by(micro.kappa()) {
             micro.step(dot, self.geometry, self.acc, staged_a, staged_b, k);
@@ -1318,7 +1370,7 @@ fn emit_pipeline(
     kt: Local,
 ) -> [BasicBlock; 6] {
     let kt_count = rounds.tile.kt_count;
-    let loop_done = DRAIN;
+    let loop_done = POST_LOOP;
     // The round whose loads are in flight: `kt + 1`, set where they are issued.
     let ahead = al.add(Ty::Usize, true);
     let mut staged_e = Emit::new(al);
@@ -1393,7 +1445,12 @@ struct OutputStores<'a> {
 /// The store chain: one guarded store per accumulator element, through the row's poison under a walk and the
 /// epilogue if any. A row or column past the block, or a block past the last (a folded grid's padding
 /// workgroups), stores nothing.
-fn emit_stores(al: &mut Alloc, elements: Elements, stores: OutputStores<'_>) -> Vec<BasicBlock> {
+fn emit_stores(
+    al: &mut Alloc,
+    stores_start: u32,
+    elements: Elements,
+    stores: OutputStores<'_>,
+) -> Vec<BasicBlock> {
     let OutputStores {
         out,
         tile,
@@ -1413,7 +1470,7 @@ fn emit_stores(al: &mut Alloc, elements: Elements, stores: OutputStores<'_>) -> 
     } = tile;
     elements.store(
         al,
-        STORES,
+        stores_start,
         out,
         out_per_block,
         |cond, at| {
@@ -1607,6 +1664,28 @@ fn staged_word(e: &mut Emit, major: StagedMajor, stride: usize, k: Local, x: Loc
     bin(e, Ty::Usize, BinOp::Add, copy(row), copy(inner))
 }
 
+/// Read and stage activation element `idx` for `micro`: when `micro` is a fragment tile and the activation is
+/// already stored in that exact fragment dtype, copy the 16-bit element straight into LDS with zero widen/narrow
+/// round-trip; otherwise widen (if narrow) and stage via [`ProductRead::stage_activation`].
+fn read_and_stage_activation(
+    e: &mut Emit,
+    read: ProductRead,
+    micro: MicroTile,
+    activation: Local,
+    idx: Local,
+) -> Local {
+    if let MicroTile::Fragment(tile) = micro
+        && read.activation_stored == Some(tile.dtype)
+    {
+        return e.let_(
+            stored_ty(read.activation_stored),
+            Rvalue::Use(Operand::Copy(elem(activation, idx))),
+        );
+    }
+    let value = read_activation(e, read.activation_stored, activation, idx);
+    read.stage_activation(e, micro, value)
+}
+
 /// Activation element `idx` as the f32 value the products read: the f32 element, or the element of the fragment
 /// dtype the planner stored the activation in (POOT-1448), widened exactly.
 fn read_activation(
@@ -1633,7 +1712,9 @@ fn read_activation(
 
 #[cfg(test)]
 mod tests {
+    use super::super::Schedule;
     use super::*;
+    use poot_graph_ir::OperandPrecision;
     use poot_kernel_ir::{AtomicOp, Constant, ProjectionElem};
 
     fn l(index: u32) -> Local {
@@ -1732,5 +1813,212 @@ mod tests {
             set(17, add(16, one.clone())),     // decode of the vector
         ];
         assert_eq!(held_registers(statements, &locals), 1 + 4 + 1);
+    }
+
+    /// POOT-1757 (SC-001 & SC-002): an `Opaque` `128 x 128` `d32` `F16` `FragmentTiled` body aliases its `f32`
+    /// scratch over the dead operand tiles in one `Ty::U32` LDS pool (`65,536` B <= RADV's `65,536` B limit, down
+    /// from `86,016` B), separates the final `K`-loop operand reads (`FIRST_MULTIPLY` / `MULTIPLY`) from `DRAIN`'s
+    /// scratch writes with an explicit `PRE_DRAIN` workgroup barrier, and stages `F32 -> F16` with a direct
+    /// `Rvalue::Cast` (no 47-statement software `round_f16_magnitude` bit-manipulation under
+    /// `RoundingConversions::NONE`).
+    ///
+    /// Mutations:
+    /// 1. Disable scratch LDS aliasing (`staged + scratch` in `lds_bytes` / separate arrays): LDS grows to
+    ///    `86,016` B and the `<= 65,536` B assertions fail.
+    /// 2. Drop the `PRE_DRAIN` barrier (`goto(DRAIN)` instead of `barrier(DRAIN)`): the barrier soundness
+    ///    assertion fails.
+    #[test]
+    fn opaque_fragment_aliases_scratch_lds_and_inserts_pre_drain_barrier() {
+        use crate::contraction::{RunLength, TileSize};
+        use crate::microtile::FragmentTile;
+        use poot_target::{FragmentLayout, RoundingConversions};
+
+        let micro = MicroTile::Fragment(FragmentTile {
+            dtype: FragmentDtype::F16,
+            layout: FragmentLayout::Opaque,
+            rows: 2,
+            cols: 4,
+        });
+        assert!(
+            aliases_scratch((4, 2), micro, 65_536),
+            "128x128 Opaque F16 overflows 65,536 B unaliased and must alias"
+        );
+        // Smaller tiles (`64x128` on 49,152 B NVPTX LDS) fit at kappa unaliased and keep separate arrays.
+        assert!(
+            !aliases_scratch(
+                (2, 2),
+                MicroTile::Fragment(FragmentTile {
+                    dtype: FragmentDtype::F16,
+                    layout: FragmentLayout::Opaque,
+                    rows: 2,
+                    cols: 4,
+                }),
+                49_152,
+            ),
+            "64x128 on 49,152 B fits unaliased at kappa and must not alias"
+        );
+        let shape = LaunchShape {
+            owners: (4, 2),
+            micro,
+            depth: 32,
+            alias_scratch: aliases_scratch((4, 2), micro, 65_536),
+        };
+        assert_eq!(shape.micro.output_tile(4, 2), (128, 128));
+        assert_eq!(
+            lds_bytes(shape),
+            65_536,
+            "128x128 d32 Opaque F16 FragmentTiled must alias to 65,536 B (was 86,016 B)"
+        );
+        let d64 = LaunchShape { depth: 64, ..shape };
+        assert_eq!(
+            lds_bytes(d64),
+            65_536,
+            "128x128 d64 Opaque F16 FragmentTiled must alias to 65,536 B (was 102,400 B)"
+        );
+
+        let schedule = Schedule::FragmentTiled {
+            waves_m: TileSize::new(4).unwrap(),
+            waves_n: TileSize::new(2).unwrap(),
+            tile: FragmentTile {
+                dtype: FragmentDtype::F16,
+                layout: FragmentLayout::Opaque,
+                rows: 2,
+                cols: 4,
+            },
+            run: RunLength::dividing(2560),
+            depth: 32,
+        };
+        let launch = TiledLaunch::of(
+            schedule,
+            WeightLayout::Nk,
+            OperandPrecision::Narrow(FragmentDtype::F16),
+            TiledExtents {
+                k: 2560,
+                out_per_block: 4096,
+            },
+            65_536,
+        )
+        .expect("128x128 d32 launch");
+        let params = vec![
+            crate::helpers::ld(Ty::Unit, false),
+            crate::helpers::ld(crate::helpers::slice_f32(false), false),
+            crate::helpers::ld(crate::helpers::slice_f32(false), false),
+            crate::helpers::ld(crate::helpers::slice_dtype(Ty::U32, false), false),
+            crate::helpers::ld(crate::helpers::slice_f32(true), true),
+        ];
+        let weight_param = Local { index: 2 };
+        let mut weight_run = |e: &mut Emit,
+                              _step: &[Local],
+                              row: Local,
+                              k0: Local,
+                              count: usize,
+                              k: Local,
+                              _rows: Local| {
+            let base = bin(e, Ty::Usize, BinOp::Mul, copy(row), copy(k));
+            let start = bin(e, Ty::Usize, BinOp::Add, copy(base), copy(k0));
+            (0..count)
+                .map(|j| {
+                    let idx = bin(e, Ty::Usize, BinOp::Add, copy(start), cu(j));
+                    e.let_(Ty::F32, Rvalue::Use(Operand::Copy(elem(weight_param, idx))))
+                })
+                .collect()
+        };
+        let body = tiled_body(
+            TiledBody {
+                name: "opaque_128x128_probe",
+                params,
+                activation: Local { index: 1 },
+                metadata: Local { index: 3 },
+                out: Local { index: 4 },
+                epilogue: None,
+                grouped: None,
+                read: ProductRead::decoded(
+                    OperandPrecision::Narrow(FragmentDtype::F16),
+                    RoundingConversions::NONE,
+                ),
+            },
+            launch,
+            TiledWeight::Rows(&mut weight_run),
+        );
+        body.verify().expect("body verifies");
+
+        // Single aliased U32 pool of 16,384 words = 65,536 B.
+        assert_eq!(body.workgroup_locals.len(), 1);
+        assert_eq!(body.workgroup_locals[0].elem_ty, Ty::U32);
+        assert_eq!(body.workgroup_locals[0].len, 16_384);
+        let measured = crate::BodyUse::measure(&body).expect("measurable LDS");
+        assert_eq!(measured.lds_bytes, 65_536);
+
+        // Post-K-loop barrier soundness: both K-loop exits go to PRE_DRAIN, PRE_DRAIN is a workgroup barrier
+        // targeting DRAIN, and DRAIN spills into array 0 followed by a barrier targeting FINISH.
+        for exit_block in [FIRST_MULTIPLY, MULTIPLY] {
+            let Terminator::SwitchInt { targets, .. } =
+                &body.blocks[exit_block as usize].terminator
+            else {
+                panic!("block {exit_block} must branch on loop continuation");
+            };
+            assert!(
+                targets.branches.iter().any(|(_, b)| b.index == POST_LOOP),
+                "K-loop exit block {exit_block} must target POST_LOOP (PRE_DRAIN)"
+            );
+        }
+        assert_eq!(
+            body.blocks[POST_LOOP as usize].terminator,
+            Terminator::Barrier {
+                target: BlockId { index: DRAIN_ALIAS },
+            },
+            "PRE_DRAIN must synchronize all waves before DRAIN overwrites the aliased LDS pool"
+        );
+        assert!(
+            body.blocks[DRAIN_ALIAS as usize]
+                .statements
+                .iter()
+                .any(|s| matches!(
+                    s,
+                    Statement::WmmaStoreLds {
+                        array: SHARED_POOL_ARRAY,
+                        ..
+                    }
+                )),
+            "DRAIN must spill accumulators into the shared LDS pool"
+        );
+        assert_eq!(
+            body.blocks[DRAIN_ALIAS as usize].terminator,
+            Terminator::Barrier {
+                target: BlockId {
+                    index: FINISH_ALIAS
+                },
+            }
+        );
+
+        // Direct F16 staging cast (no 47-op software round_f16_magnitude bit-manipulation in PROLOGUE/USE).
+        for block_idx in [PROLOGUE, USE] {
+            let stmts = &body.blocks[block_idx as usize].statements;
+            let direct_casts = stmts
+                .iter()
+                .filter(|s| matches!(s, Statement::Assign(_, Rvalue::Cast { to: Ty::F16, .. })))
+                .count();
+            let software_round_selects = stmts
+                .iter()
+                .filter(|s| matches!(s, Statement::Assign(_, Rvalue::Select { .. })))
+                .count();
+            let packs = stmts
+                .iter()
+                .filter(|s| matches!(s, Statement::Assign(_, Rvalue::PackHalves { .. })))
+                .count();
+            assert!(
+                direct_casts > 0,
+                "block {block_idx} must emit direct F32 -> F16 casts"
+            );
+            assert_eq!(
+                software_round_selects, 0,
+                "block {block_idx} must not emit software round_f16_magnitude selects"
+            );
+            assert_eq!(
+                packs * 2,
+                direct_casts,
+                "every pair of direct F16 casts packs into one U32 LDS word"
+            );
+        }
     }
 }

@@ -35,9 +35,10 @@ fn concat2_plan_selection() {
         (DType::F32, Backend::Nvptx),
         (DType::I32, Backend::SpirvVulkan),
     ] {
-        let (plan_, choice_) = plan_for(dt, backend);
+        let compiled = plan_for(dt, backend);
+        let (plan_, choice_) = compiled.plan_and_choice();
         assert!(
-            matches!(single_meta(&plan_), Some([])),
+            matches!(single_meta(plan_), Some([])),
             "{dt:?} {backend:?}: one dispatch, no metadata buffer"
         );
         let KernelChoice::Generated(poot_kernelgen::KernelRequest::Movement(MovementSpec {
@@ -48,12 +49,12 @@ fn concat2_plan_selection() {
         else {
             panic!("{dt:?} {backend:?}: expected the generated concat");
         };
-        assert_eq!(axis, 1);
+        assert_eq!(*axis, 1);
         assert_eq!(
-            inputs,
+            *inputs,
             [vec![2, 3], vec![2, 5]].map(poot_kernelgen::MovementRead::contiguous)
         );
-        assert_eq!(out_shape, [2, 8]);
+        assert_eq!(*out_shape, [2, 8]);
     }
 }
 
@@ -96,7 +97,7 @@ fn dyn_update_slice_plan_selection() {
         )
         .unwrap()
     };
-    let update_index = |plan_: &poot_graph_plan::Plan, choice_: KernelChoice| {
+    let update_index = |plan_: &poot_graph_plan::Plan, choice_: &KernelChoice| {
         assert!(
             matches!(single_meta(plan_), Some([])),
             "one dispatch, no metadata buffer"
@@ -111,8 +112,8 @@ fn dyn_update_slice_plan_selection() {
                     },
                 ..
             })) => {
-                assert_eq!((update_shape.as_slice(), axis), (&[4, 2][..], 1));
-                index
+                assert_eq!((update_shape.as_slice(), *axis), (&[4, 2][..], 1));
+                index.clone()
             }
             other => panic!("expected the generated update-slice: {other:?}"),
         }
@@ -125,9 +126,10 @@ fn dyn_update_slice_plan_selection() {
             Backend::SpirvVulkan,
         ),
     ] {
-        let (plan_, choice_) = plan_dyn(table, backend);
+        let compiled = plan_dyn(table, backend);
+        let (plan_, choice_) = compiled.plan_and_choice();
         assert_eq!(
-            update_index(&plan_, choice_),
+            update_index(plan_, choice_),
             UpdateIndex::Runtime,
             "{backend:?}"
         );
@@ -144,14 +146,15 @@ fn dyn_update_slice_plan_selection() {
             .iter()
             .find(|e| matches!(e.op, OpKind::DynamicUpdateSlice { .. }))
             .unwrap();
-        let (plan_, choice_) = plan_eqn_with_choice(
+        let __compiled = plan_eqn_with_choice(
             &g,
             eqn,
             Backend::SpirvVulkan,
             &poot_test_util::device_caps::default_caps_for(Backend::SpirvVulkan),
         )
         .unwrap();
-        assert_eq!(update_index(&plan_, choice_), UpdateIndex::Static(1));
+        let (plan_, choice_) = __compiled.plan_and_choice();
+        assert_eq!(update_index(plan_, choice_), UpdateIndex::Static(1));
     }
 }
 

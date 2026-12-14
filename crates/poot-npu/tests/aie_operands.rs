@@ -18,6 +18,7 @@
 
 mod common;
 
+use common::judge::worst_against;
 use poot_eval::test_support::StepFixture;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::Device;
@@ -25,7 +26,6 @@ use poot_executor_parity::Fixture;
 use poot_graph_ir::{Builder, ElementwiseBinOp, IndexRange, Scalar, Slot, TensorType};
 use poot_graph_plan::{CompileLimits, CompileOptions, KernelChoice, Target, compile};
 use poot_kernelgen::NumericalContract;
-use poot_npu::test_support::worst_against;
 use poot_tensor::{DType, HostTensor};
 
 use common::{Npu, Stream, constant, constant_bf16_words, npu, slot_key, store};

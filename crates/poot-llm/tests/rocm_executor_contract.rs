@@ -937,7 +937,7 @@ fn an_ordinary_unload_with_completion_proven_releases_its_allocations() {
 
 /// Card 548 SC-009: the I32-index capability (spike 562 F-9: a `Slot::Pos` that
 /// is both a `Gather` index and feeds another use) does exist on ROCm - `poot-graph-plan`'s planner
-/// has no backend-specific admission for it, and `poot_eval::test_support::i32_slot_gather`'s shared harness
+/// has no backend-specific admission for it, and `poot_executor_parity::i32_slot_gather`'s shared harness
 /// is backend-generic (wgpu's own row, `poot-wgpu-device/tests/graph/gather_scatter.rs`, drives the same
 /// three variants through the executor contract). The two state-carrying variants (v1/v2) need a
 /// non-zero initial cache; the executor contract has no explicit "seed state" entry point (state
@@ -953,147 +953,151 @@ fn i32_slot_gather_variants_compiled_match_cpu_oracle_on_rocm() {
     };
     let target = device.target();
     let mut engine = Engine::new(device);
-    poot_eval::test_support::i32_slot_gather::run_all("rocm", |variant| {
-        let base_inputs = variant.inputs(&variant.graph);
-        let mut builder = WeightStore::builder();
-        for &id in variant.graph.inputs() {
-            let meta = variant.graph.meta(id);
-            if meta.storage != poot_graph_ir::Storage::Const {
-                continue;
+    poot_executor_parity::i32_slot_gather::run_all(
+        "rocm",
+        |variant| -> Result<HostTensor, String> {
+            let base_inputs = variant.inputs(&variant.graph);
+            let mut builder = WeightStore::builder();
+            for &id in variant.graph.inputs() {
+                let meta = variant.graph.meta(id);
+                if meta.storage != poot_graph_ir::Storage::Const {
+                    continue;
+                }
+                let name = meta.name().unwrap().to_string();
+                let tensor = base_inputs[&id]
+                    .clone()
+                    .into_host()
+                    .map_err(|e| format!("{name}: {e}"))?;
+                let bytes: Vec<u8> = tensor
+                    .as_f32()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                builder
+                    .insert(
+                        name.as_str(),
+                        WeightEntry::Dense(
+                            DenseWeight::try_new(
+                                DType::F32,
+                                tensor.shape().to_vec(),
+                                StoredBytes::from(bytes),
+                            )
+                            .map_err(|e| format!("{name}: {e:?}"))?,
+                        ),
+                    )
+                    .map_err(|e| format!("{name}: {e:?}"))?;
             }
-            let name = meta.name().unwrap().to_string();
-            let tensor = base_inputs[&id]
-                .clone()
-                .into_host()
-                .map_err(|e| format!("{name}: {e}"))?;
-            let bytes: Vec<u8> = tensor
-                .as_f32()
-                .unwrap()
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
-            builder
-                .insert(
-                    name.as_str(),
-                    WeightEntry::Dense(
-                        DenseWeight::try_new(
-                            DType::F32,
-                            tensor.shape().to_vec(),
-                            StoredBytes::from(bytes),
-                        )
-                        .map_err(|e| format!("{name}: {e:?}"))?,
-                    ),
-                )
-                .map_err(|e| format!("{name}: {e:?}"))?;
-        }
-        let state_seeds = variant.state();
-        for (i, seed) in state_seeds.iter().enumerate() {
-            let (si, _) = variant.graph.state().nth(i).unwrap();
-            let shape = variant.graph.meta(si).aval.shape.clone();
-            let bytes: Vec<u8> = seed.iter().flat_map(|v| v.to_le_bytes()).collect();
-            builder
-                .insert(
-                    format!("seed_{i}").as_str(),
-                    WeightEntry::Dense(
-                        DenseWeight::try_new(DType::F32, shape, StoredBytes::from(bytes))
-                            .map_err(|e| format!("seed_{i}: {e:?}"))?,
-                    ),
-                )
-                .map_err(|e| format!("seed_{i}: {e:?}"))?;
-        }
-        let store = Arc::new(builder.build());
-        let mut weights = ConstWeights::new(&store);
-        let real_graph = weights.graph(&variant.graph);
-        let mut seed_graphs = Vec::new();
-        for (i, (si, _)) in variant.graph.state().enumerate() {
-            let meta = variant.graph.meta(si);
-            let name = meta.name().unwrap().to_string();
-            let shape = meta.aval.shape.clone();
-            let b = Builder::for_tests();
-            let role = variant
-                .graph
-                .state_role(si)
-                .expect("a state input has a role");
-            let state_in = b
-                .state_input(&name, TensorType::f32(shape.clone()), role)
-                .unwrap();
-            let seed_const = b
-                .constant(&format!("seed_{i}"), TensorType::f32(shape))
-                .unwrap();
-            let seed_g = b
-                .finish(
-                    poot_graph_ir::Outputs::new(seed_const).with_state(&[(state_in, seed_const)]),
-                )
-                .unwrap();
-            seed_graphs.push((name, weights.graph(&seed_g)));
-        }
-        let exe = engine
-            .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
-            .map_err(|e| format!("load_weights: {e}"))?;
+            let state_seeds = variant.state();
+            for (i, seed) in state_seeds.iter().enumerate() {
+                let (si, _) = variant.graph.state().nth(i).unwrap();
+                let shape = variant.graph.meta(si).aval.shape.clone();
+                let bytes: Vec<u8> = seed.iter().flat_map(|v| v.to_le_bytes()).collect();
+                builder
+                    .insert(
+                        format!("seed_{i}").as_str(),
+                        WeightEntry::Dense(
+                            DenseWeight::try_new(DType::F32, shape, StoredBytes::from(bytes))
+                                .map_err(|e| format!("seed_{i}: {e:?}"))?,
+                        ),
+                    )
+                    .map_err(|e| format!("seed_{i}: {e:?}"))?;
+            }
+            let store = Arc::new(builder.build());
+            let mut weights = ConstWeights::new(&store);
+            let real_graph = weights.graph(&variant.graph);
+            let mut seed_graphs = Vec::new();
+            for (i, (si, _)) in variant.graph.state().enumerate() {
+                let meta = variant.graph.meta(si);
+                let name = meta.name().unwrap().to_string();
+                let shape = meta.aval.shape.clone();
+                let b = Builder::for_tests();
+                let role = variant
+                    .graph
+                    .state_role(si)
+                    .expect("a state input has a role");
+                let state_in = b
+                    .state_input(&name, TensorType::f32(shape.clone()), role)
+                    .unwrap();
+                let seed_const = b
+                    .constant(&format!("seed_{i}"), TensorType::f32(shape))
+                    .unwrap();
+                let seed_g = b
+                    .finish(
+                        poot_graph_ir::Outputs::new(seed_const)
+                            .with_state(&[(state_in, seed_const)]),
+                    )
+                    .unwrap();
+                seed_graphs.push((name, weights.graph(&seed_g)));
+            }
+            let exe = engine
+                .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
+                .map_err(|e| format!("load_weights: {e}"))?;
 
-        for (name, seed_g) in &seed_graphs {
-            let seed_entry = engine
-                .add_entry(exe, &decode_staged(seed_g, target))
-                .map_err(|e| format!("seed {name}: add_entry: {e}"))?;
-            engine
-                .step(exe, seed_entry, &StepInputs::new(), &mut NoSync)
-                .map_err(|e| format!("seed {name}: step: {e}"))?
+            for (name, seed_g) in &seed_graphs {
+                let seed_entry = engine
+                    .add_entry(exe, &decode_staged(seed_g, target))
+                    .map_err(|e| format!("seed {name}: add_entry: {e}"))?;
+                engine
+                    .step(exe, seed_entry, &StepInputs::new(), &mut NoSync)
+                    .map_err(|e| format!("seed {name}: step: {e}"))?
+                    .read()
+                    .map_err(|e| format!("seed {name}: read: {e}"))?;
+                engine
+                    .remove_entry(exe, seed_entry)
+                    .map_err(|e| format!("seed {name}: remove_entry: {e}"))?;
+            }
+
+            let mut slot_inputs = StepInputs::new();
+            for &id in variant.graph.inputs() {
+                let meta = variant.graph.meta(id);
+                if !matches!(meta.storage, poot_graph_ir::Storage::Slot(_)) {
+                    continue;
+                }
+                let key = meta.slot_key().unwrap().clone();
+                let shape: &'static [usize] = Box::leak(meta.aval.shape.clone().into_boxed_slice());
+                let tensor = base_inputs[&id]
+                    .clone()
+                    .into_host()
+                    .map_err(|e| format!("slot {key:?}: {e}"))?;
+                let bytes: &'static [u8] = match meta.aval.dtype {
+                    DType::I32 => Box::leak(
+                        tensor
+                            .as_i32()
+                            .expect("I32-declared slot carries I32 words")
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<u8>>()
+                            .into_boxed_slice(),
+                    ),
+                    _ => Box::leak(
+                        tensor
+                            .as_f32()
+                            .unwrap()
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<u8>>()
+                            .into_boxed_slice(),
+                    ),
+                };
+                let elems = shape.iter().product();
+                let view = poot_tensor::HostView::new(meta.aval.dtype, elems, bytes).unwrap();
+                slot_inputs.push(key, shape, view);
+            }
+
+            let real_entry = engine
+                .add_entry(exe, &decode_staged(&real_graph, target))
+                .map_err(|e| format!("add_entry: {e}"))?;
+            let bytes = engine
+                .step(exe, real_entry, &slot_inputs, &mut NoSync)
+                .map_err(|e| format!("step: {e}"))?
                 .read()
-                .map_err(|e| format!("seed {name}: read: {e}"))?;
-            engine
-                .remove_entry(exe, seed_entry)
-                .map_err(|e| format!("seed {name}: remove_entry: {e}"))?;
-        }
-
-        let mut slot_inputs = StepInputs::new();
-        for &id in variant.graph.inputs() {
-            let meta = variant.graph.meta(id);
-            if !matches!(meta.storage, poot_graph_ir::Storage::Slot(_)) {
-                continue;
-            }
-            let key = meta.slot_key().unwrap().clone();
-            let shape: &'static [usize] = Box::leak(meta.aval.shape.clone().into_boxed_slice());
-            let tensor = base_inputs[&id]
-                .clone()
-                .into_host()
-                .map_err(|e| format!("slot {key:?}: {e}"))?;
-            let bytes: &'static [u8] = match meta.aval.dtype {
-                DType::I32 => Box::leak(
-                    tensor
-                        .as_i32()
-                        .expect("I32-declared slot carries I32 words")
-                        .iter()
-                        .flat_map(|v| v.to_le_bytes())
-                        .collect::<Vec<u8>>()
-                        .into_boxed_slice(),
-                ),
-                _ => Box::leak(
-                    tensor
-                        .as_f32()
-                        .unwrap()
-                        .iter()
-                        .flat_map(|v| v.to_le_bytes())
-                        .collect::<Vec<u8>>()
-                        .into_boxed_slice(),
-                ),
-            };
-            let elems = shape.iter().product();
-            let view = poot_tensor::HostView::new(meta.aval.dtype, elems, bytes).unwrap();
-            slot_inputs.push(key, shape, view);
-        }
-
-        let real_entry = engine
-            .add_entry(exe, &decode_staged(&real_graph, target))
-            .map_err(|e| format!("add_entry: {e}"))?;
-        let bytes = engine
-            .step(exe, real_entry, &slot_inputs, &mut NoSync)
-            .map_err(|e| format!("step: {e}"))?
-            .read()
-            .map_err(|e| format!("read: {e}"))?;
-        let out_shape = variant.graph.aval(variant.graph.result()).shape.clone();
-        engine.unload(exe).map_err(|e| format!("unload: {e}"))?;
-        Ok(HostTensor::f32(out_shape, bytemuck_f32(&bytes)))
-    });
+                .map_err(|e| format!("read: {e}"))?;
+            let out_shape = variant.graph.aval(variant.graph.result()).shape.clone();
+            engine.unload(exe).map_err(|e| format!("unload: {e}"))?;
+            Ok(HostTensor::f32(out_shape, bytemuck_f32(&bytes)))
+        },
+    );
 }
 
 /// Card 550 SC-003: the wgpu-side `sliding_window_mask_from_pos_gpu_matches_cpu`

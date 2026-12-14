@@ -10,7 +10,8 @@ use poot_kernel_ir::interp::{self, Buffer};
 use poot_kernelgen::{ContractionSpec, DenseTiledContraction, DenseTiledWeight, KernelRequest};
 use poot_target::{Backend, DeviceCaps};
 
-use crate::test_support::plan_eqn;
+use crate::planner::test_only::plan_eqn;
+use crate::test_support::roomy_body_limits;
 use crate::{KernelChoice, Plan};
 
 fn fill(seed: u64, count: usize) -> Vec<f32> {
@@ -32,7 +33,7 @@ fn matmul_plan(a: &[usize], b: &[usize], backend: Backend, caps: &DeviceCaps) ->
     let w = bld.constant("w", TensorType::f32(b.to_vec())).unwrap();
     let y = bld.matmul(x, w).unwrap();
     let g: Graph = bld.finish(y).unwrap();
-    plan_eqn(&g, &g.eqns()[0], backend, caps).unwrap()
+    plan_eqn(&g, &g.eqns()[0], backend, caps, &roomy_body_limits()).unwrap()
 }
 
 /// Run every dispatch of `plan` over `[x, w, meta] -> out` on the interpreter, in plan order, into one output

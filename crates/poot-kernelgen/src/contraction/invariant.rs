@@ -4,8 +4,11 @@
 //! Three statements make the invariant, each checked against a brute-force walk of the candidates and not against the
 //! selection's own answer:
 //!
-//! 1. The choice is the argmin of the one cost model over the exact tilings, the exact Gemv and the narrowed tilings,
-//!    and a tie goes to the exact schedule (a narrowing rounds, so it must win).
+//! 1. The choice is the argmin of the one cost model over the exact tilings, the exact Gemv and (when the device's
+//!    matrix unit supports multi-wave workgroups, `config.waves > 1`) the narrowed tilings, with a tie going to
+//!    the exact schedule (a narrowing rounds, so it must win). Devices capped to one fragment wave (`config.waves <= 1`,
+//!    such as `wgpu`'s `COOPMAT_WORKGROUP_SUBGROUPS == 1`) are ineligible for auto-narrowing (declared narrowings
+//!    still run via `tiling_of`).
 //! 2. A narrowed choice holds its registers: the tiling's accumulators and the registers it keeps across the `K`
 //!    loop fit the lane's budget (`caps.gemm_launch().register_budget`). The cost model has no spill term; a
 //!    schedule that spills loses to exact by an order of magnitude (POOT-1505: 720 VGPRs spilled, POOT-1509: 13 ms
@@ -249,8 +252,9 @@ fn compiles(
 ) -> bool {
     match feasibility {
         Feasibility::Model => true,
-        Feasibility::Compiled(check) => probe_body(shape, tiling, caps.rounding_conversions)
-            .is_ok_and(|body| check.holds(&body)),
+        Feasibility::Compiled(check) => {
+            probe_body(shape, tiling, caps).is_ok_and(|body| check.holds(&body))
+        }
     }
 }
 
@@ -313,7 +317,14 @@ fn violation(case: &Case, caps: &DeviceCaps, feasibility: Feasibility<'_>) -> Op
         .into_iter()
         .flatten()
         .reduce(f64::min);
-    let narrow_floor = cheapest_tiling(narrowed, caps, feasibility);
+    let multi_wave_unit = narrowed.narrowed.is_some_and(|dtype| {
+        caps.matrix_units
+            .known()
+            .is_some_and(|units| units.config(dtype).is_some_and(|config| config.waves > 1))
+    });
+    let narrow_floor = multi_wave_unit
+        .then(|| cheapest_tiling(narrowed, caps, feasibility))
+        .flatten();
 
     // 1. The argmin, a tie going to exact.
     let floor = [exact_floor, narrow_floor]
@@ -331,6 +342,9 @@ fn violation(case: &Case, caps: &DeviceCaps, feasibility: Feasibility<'_>) -> Op
         ));
     }
     if let Selection::Narrowed(tiling) = chosen {
+        if !multi_wave_unit {
+            return Some(format!("a one-wave matrix unit auto-narrowed: {tiling:?}"));
+        }
         if exact_floor.is_some_and(|exact| chosen_cost >= exact) {
             return Some(format!(
                 "narrowed {tiling:?} costs {chosen_cost:.3} and the exact floor is {:.3}: a tie or a loss goes to exact",
@@ -434,8 +448,17 @@ fn the_sweep_reaches_both_sides_of_the_choice() {
             cases.len()
         );
         assert!(exact > 0, "{}: the sweep keeps nothing exact", device.name);
-        if device.name.starts_with("rocm") || device.name.starts_with("ptx") {
+        if device.name.starts_with("rocm")
+            || device.name.starts_with("ptx")
+            || device.name.starts_with("vulkan")
+        {
             assert!(narrowed > 0, "{}: the sweep narrows nothing", device.name);
+        } else if device.name.starts_with("wgpu") {
+            assert_eq!(
+                narrowed, 0,
+                "{}: one-wave wgpu must not auto-narrow",
+                device.name
+            );
         }
     }
 }

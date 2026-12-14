@@ -22,7 +22,15 @@ use poot_models::test_support::weight_map::MappedModel;
 use poot_tensor::HostTensor;
 use std::hint::black_box;
 
-use poot_graph_plan as transform;
+fn compiled(g: &Graph) -> Graph {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+    .expect("compile the traced graph")
+}
 
 /// The small qwen2 (through the registry): 4 layers, hidden 64, GQA 8:4, head_dim 8.
 fn model() -> MappedModel {
@@ -131,15 +139,7 @@ fn prefill_benches(c: &mut Criterion) {
         b.iter(|| trace(black_box(&model_b), black_box(64), black_box(64)))
     });
     let gb = trace(&model_b, 64, 64);
-    c.bench_function("prefill_cse+fuse", |b| {
-        b.iter(|| {
-            transform::fuse(
-                &transform::cse(black_box(&gb)).unwrap(),
-                poot_graph_plan::RowOutputs::Multiple,
-            )
-            .unwrap()
-        })
-    });
+    c.bench_function("prefill_compile", |b| b.iter(|| compiled(black_box(&gb))));
 
     // Eager prefill forward, un-fused vs fused, on the small config at two prompt lengths; each pair is the
     // prefill analogue of `eval_decode_step` / `_fused`.
@@ -147,11 +147,7 @@ fn prefill_benches(c: &mut Criterion) {
     for n in [16usize, 64usize] {
         let g = trace(&model, n, n);
         let inputs = bind(&g);
-        let gf = transform::fuse(
-            &transform::cse(&g).unwrap(),
-            poot_graph_plan::RowOutputs::Multiple,
-        )
-        .unwrap();
+        let gf = compiled(&g);
         c.bench_function(&format!("eval_prefill_{n}"), |b| {
             b.iter(|| {
                 poot_eval::eval(black_box(&g), black_box(&inputs), EvalOptions::default())
@@ -192,15 +188,7 @@ fn decode_benches(c: &mut Criterion) {
     });
 
     let g = trace(&model, 1, cap);
-    c.bench_function("cse+fuse", |b| {
-        b.iter(|| {
-            transform::fuse(
-                &transform::cse(black_box(&g)).unwrap(),
-                poot_graph_plan::RowOutputs::Multiple,
-            )
-            .unwrap()
-        })
-    });
+    c.bench_function("compile", |b| b.iter(|| compiled(black_box(&g))));
 
     // Un-fused vs fused eager decode step on the same graph and inputs: fusion collapses the
     // pointwise/rmsnorm chains into Fused/FusedRow eqns, so eval walks fewer ops. A local proxy for the G5
@@ -220,11 +208,7 @@ fn decode_benches(c: &mut Criterion) {
                 .unwrap()
         })
     });
-    let gf = transform::fuse(
-        &transform::cse(&g).unwrap(),
-        poot_graph_plan::RowOutputs::Multiple,
-    )
-    .unwrap();
+    let gf = compiled(&g);
     c.bench_function("eval_decode_step_fused", |b| {
         b.iter(|| {
             poot_eval::eval(black_box(&gf), black_box(&inputs), EvalOptions::default())
@@ -245,11 +229,7 @@ fn decode_benches(c: &mut Criterion) {
     let cap_b = 64;
     let gb = trace(&model_b, 1, cap_b);
     let inputs_b = bind(&gb);
-    let gbf = transform::fuse(
-        &transform::cse(&gb).unwrap(),
-        poot_graph_plan::RowOutputs::Multiple,
-    )
-    .unwrap();
+    let gbf = compiled(&gb);
     c.bench_function("eval_decode_step_big", |b| {
         b.iter(|| {
             poot_eval::eval(black_box(&gb), black_box(&inputs_b), EvalOptions::default())

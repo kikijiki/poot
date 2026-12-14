@@ -1608,12 +1608,10 @@ impl<'t> PassPipeline<'t> {
             self.npu,
         )?;
         self.reverts
-            .extend(refused.into_iter().map(|(root, _refusal)| PassRevert {
-                #[cfg(any(test, feature = "test-support"))]
+            .extend(refused.into_iter().map(|(root, refusal)| PassRevert {
                 pass,
                 root,
-                #[cfg(any(test, feature = "test-support"))]
-                refusal: _refusal,
+                refusal,
             }));
         self.record(pass, out);
         Ok(restored)
@@ -1674,12 +1672,10 @@ pub(crate) struct PassOutcome {
 /// `pass` produced, which is the traced graph's own id for every value the pass kept.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PassRevert {
-    #[cfg(any(test, feature = "test-support"))]
     /// The pass whose rewrite was reverted.
     pub(crate) pass: &'static str,
     /// The value the refused root defines.
     pub(crate) root: ValueId,
-    #[cfg(any(test, feature = "test-support"))]
     /// The planner's typed refusal of that root.
     pub(crate) refusal: Refusal,
 }
@@ -2045,9 +2041,11 @@ fn npu_region_error(
 
 #[cfg(test)]
 mod tests {
-    use crate::planner::test_only::{per_eqn_plans_inside_compile, per_eqn_plans_outside_compile};
+    use crate::planner::test_only::{
+        per_eqn_plans_inside_compile, per_eqn_plans_outside_compile, plan_eqn,
+    };
     use crate::test_support::{gpu_backend, gpu_caps, gpu_caps_mut};
-    use crate::{Capability, Dispatch, plan_eqn};
+    use crate::{Capability, Dispatch};
     use poot_graph_ir::analysis::Tier2Class;
     use poot_graph_ir::{
         Builder, ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp, Scalar, Slot, StateRole,
@@ -2304,7 +2302,7 @@ mod tests {
         let out = b.binary(ElementwiseBinOp::Add, e, bias).unwrap();
         let g = b.finish(out).unwrap();
 
-        let optimized = transform::fuse(&g, crate::RowOutputs::Multiple).unwrap();
+        let optimized = transform::fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
         let fused = optimized
             .eqns()
             .iter()
@@ -2603,7 +2601,7 @@ mod tests {
             .unwrap();
         let before = b.finish(out).unwrap();
 
-        let fused = transform::fuse(&before, crate::RowOutputs::Multiple).unwrap();
+        let fused = transform::fuse(&before, crate::passes::RowOutputs::Multiple).unwrap();
         assert!(
             fused
                 .eqns()
@@ -4944,7 +4942,8 @@ mod tests {
     /// `left: []` against the one `Denom` decline.
     #[test]
     fn program_declines_name_the_first_failing_check_of_a_near_miss_attention_chain() {
-        use crate::{AttentionDecline, FusionDecline, FusionDeclineReason};
+        use crate::passes::FusionDecline;
+        use crate::{AttentionDecline, FusionDeclineReason};
         use poot_graph_ir::test_support::graph_fixtures::{derive, reinfer};
 
         let (hq, cap, d) = (4usize, 6usize, 16usize);

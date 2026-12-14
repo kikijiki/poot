@@ -596,11 +596,42 @@ impl Body {
                 array,
                 base,
                 major,
+                stride,
                 dst,
-                ..
             } => {
                 self.check_wmma_shape(*shape)?;
-                self.workgroup_array(*array)?;
+                let lds_ty = self.workgroup_array(*array)?.elem_ty.clone();
+                match role {
+                    FragmentRole::Matrix(_) => {
+                        let want = match dtype {
+                            WmmaDtype::F16 => Ty::F16,
+                            WmmaDtype::Bf16 => Ty::BF16,
+                        };
+                        if lds_ty == Ty::U32 {
+                            if stride % 2 != 0 {
+                                return Err(VerifyErrorKind::InvalidOperandType {
+                                    what: "packed U32 fragment LDS load requires an even stride",
+                                    found: Ty::U32,
+                                });
+                            }
+                        } else if lds_ty != want {
+                            return Err(VerifyErrorKind::TypeMismatch {
+                                what: "fragment matrix LDS array element",
+                                expected: want,
+                                found: lds_ty,
+                            });
+                        }
+                    }
+                    FragmentRole::Accumulator => {
+                        if lds_ty != Ty::F32 && lds_ty != Ty::U32 {
+                            return Err(VerifyErrorKind::TypeMismatch {
+                                what: "fragment accumulator LDS array element",
+                                expected: Ty::F32,
+                                found: lds_ty,
+                            });
+                        }
+                    }
+                }
                 expect_ty("fragment tile base", &Ty::Usize, &self.operand_ty(base)?)?;
                 let expected = match role {
                     FragmentRole::Matrix(which) => {
@@ -619,7 +650,14 @@ impl Body {
                 ..
             } => {
                 self.check_wmma_shape(*shape)?;
-                self.workgroup_array(*array)?;
+                let lds_ty = self.workgroup_array(*array)?.elem_ty.clone();
+                if lds_ty != Ty::F32 && lds_ty != Ty::U32 {
+                    return Err(VerifyErrorKind::TypeMismatch {
+                        what: "fragment accumulator LDS array element",
+                        expected: Ty::F32,
+                        found: lds_ty,
+                    });
+                }
                 expect_ty("fragment tile base", &Ty::Usize, &self.operand_ty(base)?)?;
                 self.expect_fragment(*src, FragmentTy::accumulator(*dtype, *shape))
             }
@@ -842,6 +880,17 @@ impl Body {
                         found: to.clone(),
                     })
                 }
+            }
+            Rvalue::PackHalves { low, high } => {
+                let low_ty = self.operand_ty(low)?;
+                if !matches!(low_ty, Ty::F16 | Ty::BF16) {
+                    return Err(VerifyErrorKind::InvalidOperandType {
+                        what: "pack-halves operand",
+                        found: low_ty,
+                    });
+                }
+                expect_ty("pack-halves high", &low_ty, &self.operand_ty(high)?)?;
+                Ok(Ty::U32)
             }
             Rvalue::Bitcast { to, operand } => {
                 self.scalar_operand_ty("bitcast operand", operand)?;
@@ -1531,6 +1580,9 @@ fn rvalue_class(rvalue: &Rvalue, flow: &FlowState) -> LaneClass {
         | Rvalue::FromLowBits { operand, .. }
         | Rvalue::Bitcast { operand, .. }
         | Rvalue::Fp8Encode { operand, .. } => operand_class(operand, flow).opaque(),
+        Rvalue::PackHalves { low, high } => operand_class(low, flow)
+            .opaque()
+            .join(operand_class(high, flow).opaque()),
         Rvalue::Select {
             condition,
             if_true,
@@ -1690,7 +1742,9 @@ fn rvalue_reads(rvalue: &Rvalue, f: &mut dyn FnMut(Local)) {
         | Rvalue::FromLowBits { operand, .. }
         | Rvalue::Bitcast { operand, .. }
         | Rvalue::Fp8Encode { operand, .. } => operand_reads(operand, f),
-        Rvalue::BinaryOp(_, a, b) | Rvalue::BinaryOpNoContract(_, a, b) => {
+        Rvalue::BinaryOp(_, a, b)
+        | Rvalue::BinaryOpNoContract(_, a, b)
+        | Rvalue::PackHalves { low: a, high: b } => {
             operand_reads(a, f);
             operand_reads(b, f);
         }

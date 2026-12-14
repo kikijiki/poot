@@ -45,55 +45,22 @@ fn assert_matches_oracle(exec: &mut dyn Executor, target: Target, fixture: &Fixt
 
 #[test]
 fn parity_table_matches_the_oracle_on_vulkan() {
-    let Some(device) = open_or_skip(DeviceBackend::Vulkan, VulkanDevice::new()) else {
+    let Some((mut exec, target)) = vulkan_executor() else {
         return;
     };
-    let t = device.target();
-    let mut exec: Box<dyn Executor> = Box::new(Engine::new(device));
-
-    let fixtures = [
-        parity_fixtures::qwen2_decode_fixture(8),
-        parity_fixtures::qwen2_prefill_fixture(3, 8),
-    ];
-    for fixture in &fixtures {
-        let mut oracle = oracle_for(&fixture.graph, &fixture.store);
-        poot_executor_parity::run_parity(exec.as_mut(), t, fixture, &mut oracle)
-            .unwrap_or_else(|e| panic!("{e}"));
-    }
+    parity_fixtures::assert_qwen2_parity_table(exec.as_mut(), target, |f, run| {
+        run(&mut oracle_for(&f.graph, &f.store));
+    });
 }
 
-/// Card 557 SC-004 (dkernel K1): a qwen2-class decode and prefill traced with
-/// `attn_logit_softcap = Some(50.0)` and compiled for raw Vulkan match `eval(g)` of that same softcapped
-/// trace within the parity tolerance, at every replayed step. The fixtures' scores reach the softcap
-/// regime: the softcapped oracle differs from the uncapped trace's by far more than that tolerance, so
-/// the device output cannot match it without applying the softcap. Reproduction: the pre-card flash
-/// tracer arms (`trace_*_flash`) dropped the softcap. Mutation: make the qwen2 tracers call attention
-/// without `cfg.attn_logit_softcap`; the softcapped and uncapped traces coincide and this row goes red.
 #[test]
 fn softcapped_qwen2_matches_the_oracle_on_vulkan() {
-    let Some(device) = open_or_skip(DeviceBackend::Vulkan, VulkanDevice::new()) else {
+    let Some((mut exec, target)) = vulkan_executor() else {
         return;
     };
-    let t = device.target();
-    let mut exec: Box<dyn Executor> = Box::new(Engine::new(device));
-
-    let softcap = Some(parity_fixtures::ATTN_LOGIT_SOFTCAP);
-    let pairs = [
-        (
-            parity_fixtures::qwen2_softcap_decode_fixture(8, softcap),
-            parity_fixtures::qwen2_softcap_decode_fixture(8, None),
-        ),
-        (
-            parity_fixtures::qwen2_softcap_prefill_fixture(3, 8, softcap),
-            parity_fixtures::qwen2_softcap_prefill_fixture(3, 8, None),
-        ),
-    ];
-    for (softcapped, uncapped) in &pairs {
-        let mut oracle = oracle_for(&softcapped.graph, &softcapped.store);
-        poot_executor_parity::run_parity(exec.as_mut(), t, softcapped, &mut oracle)
-            .unwrap_or_else(|e| panic!("{e}"));
-        poot_executor_parity::assert_softcap_is_visible(softcapped, uncapped);
-    }
+    parity_fixtures::assert_softcapped_qwen2_parity(exec.as_mut(), target, |f, run| {
+        run(&mut oracle_for(&f.graph, &f.store));
+    });
 }
 
 /// A qwen2 decode over the multi-head (`2 x 2`) and multi-query (`2 x 1`) query/key-value head layouts matches

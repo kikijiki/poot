@@ -101,14 +101,7 @@ impl From<poot_graph_ir::EditError> for LegalizeError {
 /// chunks that each fit, joined by a `Concat`) and the expert-stack split. Anything still over the limit after
 /// the rewrites is a typed refusal, before any device allocation (SC-002). `compile` runs the stored KV extent
 /// (`pad_kv_extents`) in the same pass, on this function's output.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        unreachable_pub,
-        reason = "ADR-0113: `pub` only so the test-support re-export in lib.rs can name it; no production path leaves the crate"
-    )
-)]
-pub fn legalize(
+pub(crate) fn legalize(
     g: &Graph,
     backend: Backend,
     caps: &DeviceCaps,

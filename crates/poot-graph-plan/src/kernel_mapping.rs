@@ -467,14 +467,14 @@ fn check_e4m3_dispatch_ceiling(
 
 #[cfg(test)]
 mod tests {
-    use crate::fuse;
-    use crate::fuse::FUSABLE_FLOAT_UNARY_OPS;
+    use crate::passes::fuse;
+    use crate::passes::fuse::FUSABLE_FLOAT_UNARY_OPS;
     use poot_graph_ir::{Builder, ElementwiseUnOp, Eqn, Graph, OpKind, TensorType};
     use poot_target::{AieCaps, AieTargetId, AmdArch, Backend};
     use poot_test_util::device_caps::default_caps_for;
 
     use super::*;
-    use crate::plan_eqn;
+    use crate::planner::test_only::plan_eqn;
 
     /// Card 536b: every unary `fuse::is_fusable` admits into an f32 pointwise region has a
     /// real planner lowering here, on every compute backend, or fusion legality and the kernel table
@@ -500,7 +500,7 @@ mod tests {
             let n = b.unary(ElementwiseUnOp::Neg, x).unwrap();
             let y = b.unary(op, n).unwrap();
             let graph = b.finish(y).unwrap();
-            let fused = fuse(&graph, crate::RowOutputs::Multiple).unwrap();
+            let fused = fuse(&graph, crate::passes::RowOutputs::Multiple).unwrap();
             let eqn = fused
                 .eqns()
                 .iter()
@@ -619,7 +619,7 @@ mod tests {
             backend: Backend::SpirvVulkan,
             caps: poot_test_util::device_caps::wgpu_rdna3_igpu(),
         };
-        let grid = crate::plan_eqn_choice(
+        let grid = crate::planner::test_only::plan_eqn_choice(
             &add,
             eqn,
             &gpu,

@@ -8,6 +8,10 @@ use super::{
 /// The RunPod operations that never spend: reads and deletes. Production is [`RunPod`]; tests fake it.
 /// (Reading one pod by id and the price catalog are read by the pool scheduler through [`RunPod`]
 /// itself; no generic workflow path needs them since `run` moved onto the pool.)
+///
+/// Architectural cost note (R2-C3-010): one production impl ([`RunPod`]) and six test doubles covering
+/// watchdog, reap protection, lagging cloud listings, and state-reset races without hitting live RunPod
+/// billing APIs. Every production caller is generic over `<P: PodApi>` (zero `dyn` overhead).
 pub(crate) trait PodApi {
     fn list_pods(&self) -> Result<Vec<Pod>>;
     /// A pod that is already gone counts as deleted.

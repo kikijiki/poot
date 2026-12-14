@@ -109,25 +109,29 @@ impl<'a> Emitter<'a> {
     }
 
     /// [`Self::check_wmma_dtype_matches`] for a workgroup-local (LDS) array (`WmmaLoadLds`'s `array`): an
-    /// A/B operand tile holds `dtype`, an accumulator tile holds f32.
+    /// A/B operand tile holds `dtype` (or packed pairs of `dtype` in a `Ty::U32` word pool when `stride` is
+    /// even), and an accumulator tile holds `Ty::F32` (or `Ty::U32` word storage).
     pub(super) fn check_wmma_load_lds_dtype(
         &self,
         array: u8,
         role: FragmentRole,
         dtype: poot_kernel_ir::WmmaDtype,
+        stride: u32,
     ) -> Result<(), EmitError> {
         let elem_ty = self.body.workgroup_locals[array as usize].elem_ty.clone();
         match role {
+            FragmentRole::Matrix(_) if elem_ty == Ty::U32 && stride.is_multiple_of(2) => Ok(()),
             FragmentRole::Matrix(_) => self.check_wmma_dtype_matches(&elem_ty, dtype),
             FragmentRole::Accumulator => self.check_wmma_lds_accumulator_array(array),
         }
     }
 
     /// An accumulator tile staged in LDS is f32 (`WmmaStoreLds` writes it, an accumulator `WmmaLoadLds`
-    /// reads it): any other element type would convert silently or reinterpret bits.
+    /// reads it) or raw 32-bit words (`Ty::U32`) in an aliased scratch pool: any other element type would
+    /// convert silently or reinterpret bits.
     pub(super) fn check_wmma_lds_accumulator_array(&self, array: u8) -> Result<(), EmitError> {
         let elem_ty = &self.body.workgroup_locals[array as usize].elem_ty;
-        if *elem_ty == Ty::F32 {
+        if matches!(*elem_ty, Ty::F32 | Ty::U32) {
             Ok(())
         } else {
             Err(EmitRefusal::AccumulatorArray {
@@ -433,13 +437,22 @@ impl<'a> Emitter<'a> {
         };
         let (ptr, _) = self.lds_tile_ptr(array, base, w)?;
         let layout = Self::coopmat_layout(major);
+        // SPIR-V's Stride operand is in units of the Pointer's pointee type: a `Ty::U32` pool holds two
+        // 16-bit matrix elements per 32-bit word (or one 32-bit accumulator float per word).
+        let coopmat_stride = if matches!(role, FragmentRole::Matrix(_))
+            && self.body.workgroup_locals[array as usize].elem_ty == Ty::U32
+        {
+            stride / 2
+        } else {
+            stride
+        };
         self.declares.insert(format!(
             "declare dso_local spir_func {ty} @{mangled}(ptr addrspace(3), i32, i64, i32)"
         ));
         let d = self.fresh();
         let _ = writeln!(
             w,
-            "  {d} = tail call spir_func {ty} @{mangled}(ptr addrspace(3) {ptr}, i32 {layout}, i64 {stride}, i32 0)"
+            "  {d} = tail call spir_func {ty} @{mangled}(ptr addrspace(3) {ptr}, i32 {layout}, i64 {coopmat_stride}, i32 0)"
         );
         self.store_place(&Place::local(dst), &d, &ty, w)
     }
@@ -569,7 +582,7 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(), EmitError> {
         self.wmma_check_target(dtype, shape)?;
-        self.check_wmma_load_lds_dtype(array, role, dtype)?;
+        self.check_wmma_load_lds_dtype(array, role, dtype, stride)?;
         match self.target {
             CodegenTarget::AieCore => Err(AieCoreGap::WorkgroupMemory.into()),
             CodegenTarget::SpirvVulkan => {
@@ -578,22 +591,36 @@ impl<'a> Emitter<'a> {
             CodegenTarget::AmdGcn(_) => {
                 let (ptr, elem) = self.lds_tile_ptr(array, base, w)?;
                 self.require_amd_wmma()?;
+                let elem_ty = &self.body.workgroup_locals[array as usize].elem_ty;
                 match role {
-                    FragmentRole::Matrix(which) => self.emit_wmma_load_ab_amdgcn(
-                        which,
-                        major,
-                        stride,
-                        AmdTilePtr::lds(&ptr, &elem),
-                        dst,
-                        w,
-                    ),
-                    FragmentRole::Accumulator => self.emit_wmma_load_acc_amdgcn(
-                        major,
-                        stride,
-                        AmdTilePtr::lds(&ptr, &elem),
-                        dst,
-                        w,
-                    ),
+                    FragmentRole::Matrix(which) => {
+                        let mat_elem = if *elem_ty == Ty::U32 {
+                            match dtype {
+                                poot_kernel_ir::WmmaDtype::F16 => "half",
+                                poot_kernel_ir::WmmaDtype::Bf16 => "bfloat",
+                            }
+                        } else {
+                            &elem
+                        };
+                        self.emit_wmma_load_ab_amdgcn(
+                            which,
+                            major,
+                            stride,
+                            AmdTilePtr::lds(&ptr, mat_elem),
+                            dst,
+                            w,
+                        )
+                    }
+                    FragmentRole::Accumulator => {
+                        let acc_elem = if *elem_ty == Ty::U32 { "float" } else { &elem };
+                        self.emit_wmma_load_acc_amdgcn(
+                            major,
+                            stride,
+                            AmdTilePtr::lds(&ptr, acc_elem),
+                            dst,
+                            w,
+                        )
+                    }
                 }
             }
             CodegenTarget::Nvptx => {
@@ -1223,7 +1250,18 @@ impl<'a> Emitter<'a> {
             CodegenTarget::AmdGcn(_) => {
                 let (ptr, elem) = self.lds_tile_ptr(array, base, w)?;
                 self.require_amd_wmma()?;
-                self.emit_wmma_store_acc_amdgcn(major, stride, AmdTilePtr::lds(&ptr, &elem), src, w)
+                let acc_elem = if self.body.workgroup_locals[array as usize].elem_ty == Ty::U32 {
+                    "float"
+                } else {
+                    &elem
+                };
+                self.emit_wmma_store_acc_amdgcn(
+                    major,
+                    stride,
+                    AmdTilePtr::lds(&ptr, acc_elem),
+                    src,
+                    w,
+                )
             }
             CodegenTarget::Nvptx => {
                 let (ptr, _) = self.lds_tile_ptr(array, base, w)?;

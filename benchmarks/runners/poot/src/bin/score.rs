@@ -323,9 +323,9 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use poot_model_rows::qwen4_35b_a3b::SparseSet;
     use poot_models::model::{LogitRows, StepShape, StepSpec};
     use poot_models::test_support::families::qwen38::finetune_fixture;
-    use poot_models::test_support::qwen4_35b_a3b::SparseSet;
 
     /// POOT-1736: `qwen4exp` sets `prefill_granule = 1` while `index_blocks` carries
     /// `StateRole::Blocked { ratio: 4 }`, so `(tokens + greedy) % 4 != 0` must round `capacity` up

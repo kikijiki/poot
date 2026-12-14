@@ -1150,7 +1150,7 @@ mod tests {
     /// `compile` itself, since `compile`'s pipeline reverts a rewrite the target cannot plan (treating
     /// an over-cap `PackedContraction` like any other unplannable rewrite)
     /// and re-reports it as an unrelated "escaped dequant" error, burying the refusal this test wants
-    /// to observe. [`crate::plan_eqn`], the still-production entry point every wgpu executor
+    /// to observe. [`crate::planner::test_only::plan_eqn`], the still-production entry point every wgpu executor
     /// call site and test now uses, drives `try_plan_contraction` directly off the already-recognized
     /// eqn instead, the real entry point one level below the rewrite pipeline.
     /// The index (not a clone) of the one `PackedContraction` eqn: `plan_eqn`'s `ensure_eqn`
@@ -1178,7 +1178,8 @@ mod tests {
         )
         .unwrap();
         let graph =
-            crate::recognize_packed_contractions(&builder.finish(out_value).unwrap()).unwrap();
+            crate::passes::recognize_packed_contractions(&builder.finish(out_value).unwrap())
+                .unwrap();
         let index = graph
             .eqns()
             .iter()
@@ -1230,7 +1231,7 @@ mod tests {
         );
         let (graph, index) = over_cap_tiled_eqn(1, m, out);
         let eqn = &graph.eqns()[index];
-        let plan = crate::plan_eqn(
+        let plan = crate::planner::test_only::plan_eqn(
             &graph,
             eqn,
             Backend::SpirvVulkan,
@@ -1273,7 +1274,7 @@ mod tests {
     fn over_cap_tiled_contraction_refuses_when_even_the_fold_cannot_address_every_tile() {
         let (graph, index) = over_cap_tiled_eqn(1, 3200, 8);
         let eqn = &graph.eqns()[index];
-        let error = crate::plan_eqn(
+        let error = crate::planner::test_only::plan_eqn(
             &graph,
             eqn,
             Backend::SpirvVulkan,
@@ -1420,7 +1421,7 @@ mod tests {
             .iter()
             .find(|eqn| eqn.out == out)
             .expect("the contraction keeps its value");
-        crate::plan_eqn(&grouped, eqn, backend, caps, &limits)
+        crate::planner::test_only::plan_eqn(&grouped, eqn, backend, caps, &limits)
     }
 
     /// A decode-sized indexed packed contraction (few enough rows that the cost model picks the per-row Gemv) is the Gemv. Its metadata is `[K,
@@ -1521,7 +1522,7 @@ mod tests {
         );
         let (graph, index) = over_cap_tiled_eqn(blocks, m_per_block, out_per_block);
         let eqn = &graph.eqns()[index];
-        let plan = crate::plan_eqn(
+        let plan = crate::planner::test_only::plan_eqn(
             &graph,
             eqn,
             Backend::SpirvVulkan,

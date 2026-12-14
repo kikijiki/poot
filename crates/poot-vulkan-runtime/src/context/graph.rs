@@ -1,3 +1,5 @@
+#[cfg(not(test))]
+use crate::driver::ResourceDispatch;
 use crate::graph::{
     GraphCore, GraphTiming, META_CHUNK_BYTES, MetaArena, MetaBlock, RecordingGraph,
     TIMESTAMP_CAPACITY, Timestamps, TrapSlot, VulkanGraph, allocate_and_begin,

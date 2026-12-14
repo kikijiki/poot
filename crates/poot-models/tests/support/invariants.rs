@@ -7,31 +7,41 @@ use poot_graph_plan::{Dispatch, KernelChoice, Plan, Program, test_support::gpu_c
 use poot_kernelgen::{BodyUse, KernelRequest, PointwiseForm};
 use poot_target::DeviceCaps;
 
+/// Output elements written per launched thread when a kernel maps threads directly to output
+/// elements (`Some(1)` for scalar, `Some(4)` for 4-element `f32x4` vectorized pointwise/movement).
+/// A row or attention kernel strides its lanes over a row or a head, a contraction, a packed
+/// pointwise region and a scan give a thread several outputs (a register tile, a vector pair, a
+/// state row) or a workgroup one (a lane tree per column), and an imported template is a shipped
+/// body of its own contract; their coverage is the kernel's, and the rest of these invariants still
+/// bind them.
+fn elements_per_thread(dispatch: &Dispatch) -> Option<u64> {
+    match dispatch.choice() {
+        KernelChoice::Generated(KernelRequest::Pointwise(spec)) => match spec.form {
+            PointwiseForm::ExactI32Packed { .. } => None,
+            PointwiseForm::FloatVec4 { .. } => Some(4),
+            _ => Some(1),
+        },
+        KernelChoice::Generated(KernelRequest::Movement(spec)) => {
+            Some(if spec.vec4 { 4 } else { 1 })
+        }
+        KernelChoice::Generated(
+            KernelRequest::Cast(..)
+            | KernelRequest::Rope(_)
+            | KernelRequest::TopK(_)
+            | KernelRequest::BlockTopK(_),
+        ) => Some(1),
+        _ => None,
+    }
+}
+
 /// Whether one thread of `dispatch` writes at most one output element, so that the launched threads
-/// must number at least the output's elements. A row or attention kernel strides its lanes over a row or a head, a
-/// contraction, a packed pointwise region and a scan give a thread several outputs (a register tile, a
-/// vector pair, a state row) or a workgroup one (a lane tree per column), and an imported template is
-/// a shipped body of its own contract; their coverage is the kernel's, and the rest of these
-/// invariants still bind them.
+/// must number at least the output's elements.
 ///
 /// An in-place movement (a donated update's window, a paged row scatter) writes one element of its update
 /// per thread into an output that already holds the rest, so it must cover its update, not its output
 /// ([`coverage`]).
 pub(crate) fn writes_one_element_per_thread(dispatch: &Dispatch) -> bool {
-    match dispatch.choice() {
-        // A packed exact-I32 region launches one thread per packed word.
-        KernelChoice::Generated(KernelRequest::Pointwise(spec)) => {
-            !matches!(spec.form, PointwiseForm::ExactI32Packed { .. })
-        }
-        KernelChoice::Generated(
-            KernelRequest::Cast(..)
-            | KernelRequest::Movement(_)
-            | KernelRequest::Rope(_)
-            | KernelRequest::TopK(_)
-            | KernelRequest::BlockTopK(_),
-        ) => true,
-        _ => false,
-    }
+    elements_per_thread(dispatch) == Some(1)
 }
 
 /// Whether `dispatch` writes in place into an output that already holds its base: one thread per element of
@@ -80,18 +90,26 @@ pub(crate) fn violations(program: &Program) -> Vec<String> {
         };
         let at = |launch: usize| format!("eqn {index} ({}) launch {launch}", eqn.op.name());
         let mut threads = 0u64;
+        let mut covered = 0u64;
+        let mut all_direct = true;
         for (launch, dispatch) in dispatches.iter().enumerate() {
             launch_violations(&at(launch), dispatch, &caps, &mut found);
-            threads += dispatch
+            let launch_threads = dispatch
                 .launch()
                 .grid
                 .iter()
                 .map(|&x| u64::from(x))
                 .product::<u64>();
+            threads += launch_threads;
+            if let Some(ept) = elements_per_thread(dispatch) {
+                covered += launch_threads * ept;
+            } else {
+                all_direct = false;
+            }
         }
-        if dispatches.iter().all(writes_one_element_per_thread) {
+        if all_direct {
             let elements = coverage(program, eqn, dispatches);
-            if threads < elements {
+            if covered < elements {
                 found.push(format!(
                     "{}: {threads} threads launched for an output of {elements} elements",
                     at(0)

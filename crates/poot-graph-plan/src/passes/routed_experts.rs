@@ -16,14 +16,7 @@ use poot_graph_ir::{ContractionRows, OpKind};
 
 /// One routed-expert site, as equation indices into the graph's `eqns`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        unreachable_pub,
-        reason = "ADR-0113: `pub` only so the test-support re-export in lib.rs can name it; no production path leaves the crate"
-    )
-)]
-pub struct RoutedExpertSite {
+pub(crate) struct RoutedExpertSite {
     /// The router-logits contraction (`MatMul`).
     pub router: usize,
     /// The `ArgTopK` selecting each row's experts from the router's scores.
@@ -41,14 +34,7 @@ fn value_inputs(inputs: &[Atom]) -> impl Iterator<Item = ValueId> + '_ {
 }
 
 /// Every routed-expert site of `g`.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        unreachable_pub,
-        reason = "ADR-0113: `pub` only so the test-support re-export in lib.rs can name it; no production path leaves the crate"
-    )
-)]
-pub fn routed_expert_sites(g: &Graph) -> Vec<RoutedExpertSite> {
+pub(crate) fn routed_expert_sites(g: &Graph) -> Vec<RoutedExpertSite> {
     let producer: HashMap<ValueId, usize> = g
         .eqns()
         .iter()

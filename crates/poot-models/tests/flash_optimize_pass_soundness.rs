@@ -382,47 +382,50 @@ fn flash_default_cuts_prefill_dispatch_count() {
     // driver's prefill graph cost path at a representative seq_len.
     use poot_graph_ir::OpKind;
     use poot_graph_ir::analysis::dispatch_count;
-    use poot_graph_plan::{cse, flash_attention, fuse};
     let layers = 4;
     let g = trace(&tiny_qwen2(layers, 64), 1, 16, 16);
-    let n_flash = flash_attention(&cse(&g).unwrap())
-        .unwrap()
-        .0
+    let opt = compiled(&g).unwrap();
+    let n_flash = opt
         .eqns()
         .iter()
         .filter(|e| matches!(e.op, OpKind::Attention(_)))
         .count();
     assert_eq!(n_flash, layers, "one Attention per layer");
-    let no_flash =
-        dispatch_count(&fuse(&cse(&g).unwrap(), poot_graph_plan::RowOutputs::Multiple).unwrap());
-    let with_flash = dispatch_count(&compiled(&g).unwrap());
+    let raw_dispatches = dispatch_count(&g);
+    let with_flash = dispatch_count(&opt);
     assert!(
-        with_flash < no_flash,
-        "flash reduces prefill dispatches: {no_flash} -> {with_flash}"
+        with_flash < raw_dispatches,
+        "compile with flash reduces prefill dispatches: {raw_dispatches} -> {with_flash}"
     );
 }
 
 #[test]
 fn flash_default_cuts_decode_dispatch_count() {
-    // card 038: flash collapses each layer's ~10-op softmax-attention chain (transpose, QKᵀ, scale,
-    // mask-add, max/sub/exp/sum/div, PV) into one Attention dispatch. Compare
-    // dispatch_count for the optimized decode graph without flash (fuse(cse)) and with
-    // (optimize = cse->flash->dce->fuse) and assert a per-layer reduction. No GPU.
+    // card 038: flash collapses each layer's ~10-op softmax-attention chain (transpose, QK^T, scale,
+    // mask-add, max/sub/exp/sum/div, PV) into one Attention dispatch.
+    use poot_graph_ir::OpKind;
     use poot_graph_ir::analysis::dispatch_count;
-    use poot_graph_plan::{cse, fuse};
     let layers = 4;
     let cap = 8;
     let g = trace(&tiny_qwen2(layers, 16), 1, 1, cap);
-    let no_flash =
-        dispatch_count(&fuse(&cse(&g).unwrap(), poot_graph_plan::RowOutputs::Multiple).unwrap());
-    let with_flash = dispatch_count(&compiled(&g).unwrap());
-    let saved = no_flash - with_flash;
+    let opt = compiled(&g).unwrap();
+    let n_flash = opt
+        .eqns()
+        .iter()
+        .filter(|e| matches!(e.op, OpKind::Attention(_)))
+        .count();
+    assert_eq!(n_flash, layers, "one Attention per layer");
+    let raw_dispatches = dispatch_count(&g);
+    let with_flash = dispatch_count(&opt);
+    let saved = raw_dispatches - with_flash;
     eprintln!(
-        "decode dispatch count: no-flash={no_flash}, flash={with_flash} (saved {saved} over {layers} layers, {} per layer)",
+        "decode dispatch count: raw={raw_dispatches}, compiled={with_flash} (saved {saved} over {layers} layers, {} per layer)",
         saved / layers
     );
-    assert!(with_flash < no_flash, "flash must reduce dispatches");
-    // each layer's attention collapses to one op, saving several dispatches per layer.
+    assert!(
+        with_flash < raw_dispatches,
+        "compile must reduce dispatches"
+    );
     assert!(
         saved >= 4 * layers,
         "expected several dispatches saved per layer, saved {saved}"
@@ -432,17 +435,15 @@ fn flash_default_cuts_decode_dispatch_count() {
 #[test]
 fn flash_attention_shrinks_prefill_peak_memory_quadratically() {
     // card 038: the materialized attention_prefill holds the [1,Hq,L,L] scores (O(L^2) transient
-    // bytes); the flash_attention pass removes them (O(L*D)). Measure peak_transient_bytes for both
+    // bytes); `compile`'s flash_attention removes them (O(L*D)). Measure peak_transient_bytes for both
     // at growing L: materialized grows ~quadratically, flash ~linearly, so the win ratio widens with
     // context length. No GPU.
     use poot_graph_ir::analysis::peak_transient_bytes;
-    use poot_graph_plan::{cse, dce, flash_attention};
     let m = tiny_qwen2(2, 256);
     let measure = |l: usize| -> (usize, usize) {
         let g = trace(&m, 1, l, l);
         let mat = peak_transient_bytes(&g);
-        let flash =
-            peak_transient_bytes(&dce(&flash_attention(&cse(&g).unwrap()).unwrap().0).unwrap());
+        let flash = peak_transient_bytes(&compiled(&g).unwrap());
         (mat, flash)
     };
     let (m16, f16) = measure(16);
@@ -479,16 +480,15 @@ fn flash_attention_shrinks_prefill_peak_memory_quadratically() {
 
 #[test]
 fn flash_attention_pass_fuses_prefill_attention() {
-    // card 038: the flash-attention pass pattern-matches the materialized
+    // card 038: `compile`'s flash-attention pass pattern-matches the materialized
     // softmax-attention subgraph in a raw prefill trace and rewrites it to Attention, once
-    // per layer, without changing the logits. cse -> flash_attention -> dce; tiny config, synthetic weights.
+    // per layer, without changing the logits.
     use poot_graph_ir::OpKind;
-    use poot_graph_plan::{cse, dce, flash_attention};
     let layers = 2;
     let tokens: Vec<i32> = vec![5, 9, 2, 14, 7, 1];
     let l = tokens.len();
     let g = trace(&tiny_qwen2(layers, 16), 1, l, l);
-    let fused = dce(&flash_attention(&cse(&g).unwrap()).unwrap().0).unwrap();
+    let fused = compiled(&g).unwrap();
     let n_flash = fused
         .eqns()
         .iter()
@@ -506,11 +506,8 @@ fn flash_attention_pass_fuses_batched_decode() {
     // card 038: a batched decode trace (q [B,Hq,1,D], B>1) flashes too: Attention carries the
     // batch (one workgroup per (batch,head)). One op per layer.
     use poot_graph_ir::OpKind;
-    use poot_graph_plan::{cse, flash_attention};
     let layers = 2;
-    let g = flash_attention(&cse(&trace(&tiny_qwen2(layers, 16), 3, 1, 5)).unwrap())
-        .unwrap()
-        .0;
+    let g = compiled(&trace(&tiny_qwen2(layers, 16), 3, 1, 5)).unwrap();
     let n_dec = g
         .eqns()
         .iter()
@@ -525,12 +522,11 @@ fn flash_attention_pass_fuses_decode_attention() {
     // and the rewritten graph evals identically across a carried decode. The decode/prefill split is by
     // q's M dim (1 vs L).
     use poot_graph_ir::OpKind;
-    use poot_graph_plan::{cse, dce, flash_attention};
     let layers = 2;
     let tokens: Vec<i32> = vec![5, 9, 2, 14, 7];
     let cap = tokens.len();
     let g = trace(&tiny_qwen2(layers, 16), 1, 1, cap);
-    let fused = dce(&flash_attention(&cse(&g).unwrap()).unwrap().0).unwrap();
+    let fused = compiled(&g).unwrap();
     let n_flash = fused
         .eqns()
         .iter()

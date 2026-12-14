@@ -35,15 +35,16 @@ fn tiled_gemm_large_n_under_tile_threshold_matches_cpu() {
         .iter()
         .find(|e| matches!(e.op, OpKind::MatMul { .. }))
         .unwrap();
-    let (plan, choice) = plan_eqn_with_choice(
+    let __compiled = plan_eqn_with_choice(
         &g,
         eqn,
         poot_target::Backend::SpirvVulkan,
         &poot_test_util::device_caps::default_caps_for(poot_target::Backend::SpirvVulkan),
     )
     .unwrap();
+    let (plan, choice) = __compiled.plan_and_choice();
     assert!(
-        is_generated_tiled_gemm(&choice),
+        is_generated_tiled_gemm(choice),
         "expected tiled path, got {plan:?} / {choice:?}"
     );
     let r = |s: usize, num: usize| -> Vec<f32> {
@@ -128,15 +129,16 @@ fn tiled_gemm_tile_count_threshold_gated_and_correct() {
             .find(|e| matches!(e.op, OpKind::MatMul { .. }))
             .unwrap();
         // both take the tiled path; the plan is one dispatch or several.
-        let (plan, choice) = plan_eqn_with_choice(
+        let __compiled = plan_eqn_with_choice(
             &g,
             eqn,
             Backend::SpirvVulkan,
             &poot_test_util::device_caps::default_caps_for(Backend::SpirvVulkan),
         )
         .unwrap();
+        let (plan, choice) = __compiled.plan_and_choice();
         assert!(
-            is_generated_tiled_gemm(&choice),
+            is_generated_tiled_gemm(choice),
             "m={m} n={n}: should take the tiled path, got {plan:?} / {choice:?}"
         );
         let chunked = plan.dispatches().len() > 1;
@@ -229,13 +231,14 @@ fn concat_n_gpu_matches_cpu() {
         .iter()
         .find(|e| matches!(e.op, OpKind::Concat { .. }))
         .unwrap();
-    let (plan, _) = plan_eqn_with_choice(
+    let __compiled = plan_eqn_with_choice(
         &g,
         eqn,
         poot_target::Backend::SpirvVulkan,
         &poot_test_util::device_caps::default_caps_for(poot_target::Backend::SpirvVulkan),
     )
     .unwrap();
+    let (plan, _) = __compiled.plan_and_choice();
     assert!(
         plan.single()
             .is_some_and(|dispatch| dispatch.launch().meta.is_empty()),
@@ -295,13 +298,14 @@ fn concat_n_rank4_axis2_gpu_matches_cpu() {
         .iter()
         .find(|e| matches!(e.op, OpKind::Concat { .. }))
         .unwrap();
-    let (plan, _) = plan_eqn_with_choice(
+    let __compiled = plan_eqn_with_choice(
         &g,
         eqn,
         poot_target::Backend::SpirvVulkan,
         &poot_test_util::device_caps::default_caps_for(poot_target::Backend::SpirvVulkan),
     )
     .unwrap();
+    let (plan, _) = __compiled.plan_and_choice();
     assert!(
         plan.single()
             .is_some_and(|dispatch| dispatch.launch().meta.is_empty()),
@@ -1077,13 +1081,14 @@ fn chunked_large_tiled_gemm_gpu_matches_cpu() {
         .iter()
         .find(|e| matches!(e.op, OpKind::MatMul { .. }))
         .unwrap();
-    let (plan, _) = plan_eqn_with_choice(
+    let __compiled = plan_eqn_with_choice(
         &g,
         eqn,
         Backend::SpirvVulkan,
         &poot_test_util::device_caps::default_caps_for(Backend::SpirvVulkan),
     )
     .unwrap();
+    let (plan, _) = __compiled.plan_and_choice();
     let n_chunks = plan.dispatches().len();
     assert_eq!(
         n_chunks,
@@ -1201,15 +1206,16 @@ fn batched_tiled_gemm_random_shapes_gpu_matches_cpu() {
             .unwrap();
         // the batched-weight tiled GEMM is the register-tiled body with a `[K, N]` weight slab per block, its shape
         // in its metadata buffer.
-        let (plan, choice) = plan_eqn_with_choice(
+        let __compiled = plan_eqn_with_choice(
             &g,
             eqn,
             Backend::SpirvVulkan,
             &poot_test_util::device_caps::default_caps_for(Backend::SpirvVulkan),
         )
         .unwrap();
+        let (plan, choice) = __compiled.plan_and_choice();
         assert!(
-            single_meta(&plan).is_some_and(|meta| !meta.is_empty()),
+            single_meta(plan).is_some_and(|meta| !meta.is_empty()),
             "seed {seed}: batched tiled GEMM should be one metadata dispatch"
         );
         assert!(
@@ -1473,20 +1479,24 @@ fn nvptx_prefill_tiled_gemm_plan_selection() {
     };
     let one_dispatch =
         |plan: &poot_graph_plan::Plan| single_meta(plan).is_some_and(|meta| !meta.is_empty());
+    let c = plan_for(8, 8, Backend::Nvptx);
     assert!(
-        matches!(plan_for(8, 8, Backend::Nvptx), (plan_, choice) if one_dispatch(&plan_) && is_tiled(&choice))
+        matches!(c.plan_and_choice(), (plan_, choice) if one_dispatch(plan_) && is_tiled(choice))
     );
+    let c = plan_for(8, 8, Backend::SpirvVulkan);
     assert!(
-        matches!(plan_for(8, 8, Backend::SpirvVulkan), (plan_, choice) if one_dispatch(&plan_) && is_tiled(&choice))
+        matches!(c.plan_and_choice(), (plan_, choice) if one_dispatch(plan_) && is_tiled(choice))
     );
     // A GEMM large enough to chunk on wgpu: split on SpirvVulkan, but a single dispatch on NVPTX. No tile the
     // planner weighs is wider than 128 columns, so `N = 128 * 40000` is at least 40000 tiles, past 2^15.
     let big_n = 128 * 40_000;
+    let c = plan_for(8, big_n, Backend::SpirvVulkan);
     assert!(matches!(
-        plan_for(8, big_n, Backend::SpirvVulkan),
-        (plan, choice) if plan.dispatches().len() > 1 && is_tiled(&choice)
+        c.plan_and_choice(),
+        (plan, choice) if plan.dispatches().len() > 1 && is_tiled(choice)
     ));
+    let c = plan_for(8, big_n, Backend::Nvptx);
     assert!(
-        matches!(plan_for(8, big_n, Backend::Nvptx), (plan_, choice) if one_dispatch(&plan_) && is_tiled(&choice))
+        matches!(c.plan_and_choice(), (plan_, choice) if one_dispatch(plan_) && is_tiled(choice))
     );
 }

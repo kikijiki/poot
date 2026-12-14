@@ -64,50 +64,6 @@ pub fn rope_partial(
     }
 }
 
-/// Batched-decode RoPE: like [`rope`] but `pos` is a `[B]` vector (one position per batch row) and `x` is
-/// `[B, H, 1, D]`. The cos/sin gather by a `[B]` index yields `[B, D]`, reshaped to `[B, 1, 1, D]` to
-/// broadcast over the head and query axes. Same primitives as [`rope`].
-#[cfg(any(test, feature = "test-support"))]
-pub fn rope_batched(
-    b: &Builder,
-    x: Traced,
-    cos_table: Traced,
-    sin_table: Traced,
-    pos: Traced,
-    batch: usize,
-) -> Result<Traced, BuilderError> {
-    let shape = b.aval(x)?.shape;
-    let d = super::last_axis("rope", &shape)?;
-    let last = shape.len() - 1;
-    let rot = super::last_axis("rope", &b.aval(cos_table)?.shape)?;
-    let cos = b.gather(cos_table, 0, pos)?; // [B, rot]
-    let sin = b.gather(sin_table, 0, pos)?; // [B, rot]
-    let cos = b.reshape(cos, vec![batch, 1, 1, rot])?;
-    let sin = b.reshape(sin, vec![batch, 1, 1, rot])?;
-    rope_partial(b, x, cos, sin, d, rot, last)
-}
-
-/// Batched-decode sectioned ("mRoPE") RoPE: the `[B,H,1,D]` counterpart to [`rope_sectioned`].
-/// Each entry in `pos` is one section's `[B]` position vector, reshaped to `[B,1,1]` so the shared
-/// composition's gathers produce `[B,1,1,rot]` rows that broadcast over the head axis. The section
-/// math stays in [`rope_sectioned`].
-#[cfg(any(test, feature = "test-support"))]
-pub fn rope_sectioned_batched(
-    b: &Builder,
-    x: Traced,
-    cos_table: Traced,
-    sin_table: Traced,
-    pos: &[Traced],
-    sections: &[usize],
-    batch: usize,
-) -> Result<Traced, BuilderError> {
-    let pos = pos
-        .iter()
-        .map(|&position| b.reshape(position, vec![batch, 1, 1]))
-        .collect::<Result<Vec<Traced>, _>>()?;
-    rope_sectioned(b, x, cos_table, sin_table, &pos, sections)
-}
-
 /// Sectioned ("mRoPE") RoPE on a per-head tensor `x[.., D]`, generalizing [`rope`] from one shared
 /// position id to `sections.len()` independent ones (Qwen2-VL/2.5-VL temporal/height/width position
 /// ids; spec 267). `cos_table`/`sin_table` are the same `[max_pos, rot]` tables `rope` uses (one

@@ -177,7 +177,7 @@ fn an_encode_step_publishes_the_executor_timing() {
     engine.timing = Some(snapshot(0, 6, DeviceCoverage::Unknown));
     let metrics = test_metrics("encode-timing");
     let (tx, rx) = mpsc::channel();
-    let (reply, answer) = mpsc::channel();
+    let (reply, answer) = reply_channel();
     tx.send(EngineMsg::Encode(crate::types::EncodeJob {
         rows: vec![crate::types::EncodeRow {
             ids: vec![1, 2],

@@ -2228,3 +2228,262 @@ fn a_mul_add_reads_three_f32_operands() {
         "{kind:?}"
     );
 }
+
+#[test]
+fn pack_halves_verifies_operand_types_and_packs_bits_in_interpreter() {
+    use crate::interp::{Buffer, run};
+    use crate::{FragmentMajor, FragmentRole, WmmaDtype, WmmaShape};
+
+    let slice_f32_ro = Ty::Ref {
+        mutable: false,
+        pointee: Box::new(Ty::Slice(Box::new(Ty::F32))),
+    };
+    let slice_u32_rw = Ty::Ref {
+        mutable: true,
+        pointee: Box::new(Ty::Slice(Box::new(Ty::U32))),
+    };
+
+    for (half_ty, enc_low, enc_high, vals) in [
+        (
+            Ty::F16,
+            poot_tensor::float::f32_to_f16(1.5),
+            poot_tensor::float::f32_to_f16(-2.25),
+            [1.5f32, -2.25f32],
+        ),
+        (
+            Ty::BF16,
+            poot_tensor::float::f32_to_bf16(3.5),
+            poot_tensor::float::f32_to_bf16(-0.5),
+            [3.5f32, -0.5f32],
+        ),
+    ] {
+        let body = Body::new(
+            "pack_halves_probe",
+            2,
+            vec![
+                LocalDecl {
+                    ty: Ty::Unit,
+                    mutable: false,
+                },
+                LocalDecl {
+                    ty: slice_f32_ro.clone(),
+                    mutable: false,
+                },
+                LocalDecl {
+                    ty: slice_u32_rw.clone(),
+                    mutable: true,
+                },
+                LocalDecl {
+                    ty: Ty::F32,
+                    mutable: false,
+                },
+                LocalDecl {
+                    ty: Ty::F32,
+                    mutable: false,
+                },
+                LocalDecl {
+                    ty: half_ty.clone(),
+                    mutable: false,
+                },
+                LocalDecl {
+                    ty: half_ty.clone(),
+                    mutable: false,
+                },
+                LocalDecl {
+                    ty: Ty::U32,
+                    mutable: false,
+                },
+                LocalDecl {
+                    ty: Ty::Usize,
+                    mutable: false,
+                },
+                LocalDecl {
+                    ty: Ty::Usize,
+                    mutable: false,
+                },
+            ],
+            vec![block(
+                vec![
+                    Statement::Assign(
+                        Place::local(l(8)),
+                        Rvalue::Use(Operand::Const(Constant::Usize(0))),
+                    ),
+                    Statement::Assign(
+                        Place::local(l(9)),
+                        Rvalue::Use(Operand::Const(Constant::Usize(1))),
+                    ),
+                    Statement::Assign(
+                        Place::local(l(3)),
+                        Rvalue::Use(Operand::Copy(Place {
+                            local: l(1),
+                            projection: vec![ProjectionElem::Deref, ProjectionElem::Index(l(8))],
+                        })),
+                    ),
+                    Statement::Assign(
+                        Place::local(l(4)),
+                        Rvalue::Use(Operand::Copy(Place {
+                            local: l(1),
+                            projection: vec![ProjectionElem::Deref, ProjectionElem::Index(l(9))],
+                        })),
+                    ),
+                    Statement::Assign(
+                        Place::local(l(5)),
+                        Rvalue::Cast {
+                            to: half_ty.clone(),
+                            operand: copy(3),
+                        },
+                    ),
+                    Statement::Assign(
+                        Place::local(l(6)),
+                        Rvalue::Cast {
+                            to: half_ty.clone(),
+                            operand: copy(4),
+                        },
+                    ),
+                    Statement::Assign(
+                        Place::local(l(7)),
+                        Rvalue::PackHalves {
+                            low: copy(5),
+                            high: copy(6),
+                        },
+                    ),
+                    Statement::Assign(
+                        Place {
+                            local: l(2),
+                            projection: vec![ProjectionElem::Deref, ProjectionElem::Index(l(8))],
+                        },
+                        Rvalue::Use(copy(7)),
+                    ),
+                ],
+                Terminator::Return,
+            )],
+        );
+        body.verify().expect("valid PackHalves body");
+        let mut buffers = [Buffer::from_f32s(&vals), Buffer::from_u32s(&[0u32])];
+        run(&body, [1, 1, 1], &mut buffers).expect("interpreter runs PackHalves");
+        let got = buffers[1].to_u32s().unwrap()[0];
+        let want = u32::from(enc_low) | (u32::from(enc_high) << 16);
+        assert_eq!(got, want, "{half_ty:?}: bits {got:#010x} vs {want:#010x}");
+
+        // Reject F32 operand to PackHalves.
+        let mut bad_low = body.clone();
+        bad_low.blocks[0].statements[6] = Statement::Assign(
+            Place::local(l(7)),
+            Rvalue::PackHalves {
+                low: copy(3),
+                high: copy(6),
+            },
+        );
+        assert!(matches!(
+            rejection(&bad_low).1,
+            VerifyErrorKind::InvalidOperandType {
+                what: "pack-halves operand",
+                ..
+            }
+        ));
+
+        // Reject mismatched high operand type (`low: F16|BF16`, `high: opposite` or `F32`).
+        let mut bad_high = body.clone();
+        bad_high.blocks[0].statements[6] = Statement::Assign(
+            Place::local(l(7)),
+            Rvalue::PackHalves {
+                low: copy(5),
+                high: copy(3),
+            },
+        );
+        assert!(matches!(
+            rejection(&bad_high).1,
+            VerifyErrorKind::TypeMismatch {
+                what: "pack-halves high",
+                ..
+            }
+        ));
+    }
+
+    // Verify `WmmaLoadLds` and `WmmaStoreLds` reject incompatible LDS element types and odd U32 strides.
+    let mut bad_load_ty = straight_line(
+        vec![Ty::Fragment(FragmentTy::matrix(
+            crate::WmmaMat::A,
+            WmmaDtype::F16,
+            WmmaShape::M16N16K16,
+        ))],
+        vec![Statement::WmmaLoadLds {
+            role: FragmentRole::Matrix(crate::WmmaMat::A),
+            dtype: WmmaDtype::F16,
+            shape: WmmaShape::M16N16K16,
+            array: 0,
+            base: Operand::Const(Constant::Usize(0)),
+            major: FragmentMajor::Row,
+            stride: 24,
+            dst: l(2),
+        }],
+    );
+    bad_load_ty.workgroup_size = [32, 1, 1];
+    bad_load_ty.workgroup_locals.push(WorkgroupLocalDecl {
+        elem_ty: Ty::F32,
+        len: 512,
+    });
+    assert_eq!(
+        rejection(&bad_load_ty).1,
+        VerifyErrorKind::TypeMismatch {
+            what: "fragment matrix LDS array element",
+            expected: Ty::F16,
+            found: Ty::F32,
+        }
+    );
+
+    let mut odd_u32_stride = bad_load_ty.clone();
+    odd_u32_stride.workgroup_locals[0].elem_ty = Ty::U32;
+    if let Statement::WmmaLoadLds { stride, .. } = &mut odd_u32_stride.blocks[0].statements[0] {
+        *stride = 25;
+    }
+    assert_eq!(
+        rejection(&odd_u32_stride).1,
+        VerifyErrorKind::InvalidOperandType {
+            what: "packed U32 fragment LDS load requires an even stride",
+            found: Ty::U32,
+        }
+    );
+
+    // Even stride with Ty::U32 verifies cleanly.
+    if let Statement::WmmaLoadLds { stride, .. } = &mut odd_u32_stride.blocks[0].statements[0] {
+        *stride = 24;
+    }
+    odd_u32_stride
+        .verify()
+        .expect("even stride on U32 pool verifies");
+
+    let acc_frag = FragmentTy::accumulator(WmmaDtype::F16, WmmaShape::M16N16K16);
+    let mut bad_store_ty = straight_line(
+        vec![Ty::Fragment(acc_frag)],
+        vec![
+            Statement::WmmaZero {
+                dtype: WmmaDtype::F16,
+                shape: WmmaShape::M16N16K16,
+                dst: l(2),
+            },
+            Statement::WmmaStoreLds {
+                dtype: WmmaDtype::F16,
+                shape: WmmaShape::M16N16K16,
+                array: 0,
+                base: Operand::Const(Constant::Usize(0)),
+                major: FragmentMajor::Row,
+                stride: 16,
+                src: l(2),
+            },
+        ],
+    );
+    bad_store_ty.workgroup_size = [32, 1, 1];
+    bad_store_ty.workgroup_locals.push(WorkgroupLocalDecl {
+        elem_ty: Ty::F16,
+        len: 256,
+    });
+    assert_eq!(
+        rejection(&bad_store_ty).1,
+        VerifyErrorKind::TypeMismatch {
+            what: "fragment accumulator LDS array element",
+            expected: Ty::F32,
+            found: Ty::F16,
+        }
+    );
+}

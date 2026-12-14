@@ -23,10 +23,6 @@
 //! key file, in which case every `/v1/lora_adapters` request needs `Authorization: Bearer <key>`. A request naming a
 //! `lora_adapter` that no loaded adapter has is a 400. Ordinary inference endpoints are not authenticated.
 
-// `deliver_terminal` publishes the request-outcome count before it sends the terminal event, so it has
-// to know whether that event will reach a live receiver first; stable `mpsc::Sender` offers no
-// liveness query. The workspace toolchain is the pinned nightly (`rust-toolchain.toml`).
-#![feature(mpsc_is_disconnected)]
 // `Metrics::json` is one `json!` literal of every gauge; its expansion recurses once per key.
 #![recursion_limit = "256"]
 #![expect(

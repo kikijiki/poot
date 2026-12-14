@@ -108,6 +108,7 @@ fn display_labels_name_the_family_form_and_dense_gemv_shape() {
             KernelRequest::ExpertGroup(ExpertGroupSpec {
                 experts: 8,
                 block: 16,
+                stage: ExpertGroupStage::Single,
             }),
             "expert_group".to_string(),
         ),
@@ -1525,6 +1526,7 @@ fn a_request_the_aie_abi_cannot_bind_is_refused() {
         KernelRequest::ExpertGroup(ExpertGroupSpec {
             experts: 8,
             block: 16,
+            stage: ExpertGroupStage::Single,
         }),
         "no AIE schedule",
     );

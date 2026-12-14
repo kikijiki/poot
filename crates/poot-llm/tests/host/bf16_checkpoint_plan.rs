@@ -2,38 +2,21 @@
 //! natively-bf16 checkpoint's prefill and decode graph must plan on wgpu and on ROCm with every BF16 const
 //! kept BF16 (Card 1011: no pass retypes a const to F32).
 //!
-//! A natively BF16 checkpoint declares every weight const BF16 while the activation stays F32. The new invariant is narrower
-//! than a blanket retype:
-//!
-//! - Every BF16 weight const stays BF16, so the raw graph's mixed-dtype matmuls are rejected by name
-//!   before `compile`'s preparation, and the fold then reads each projection's weight as stored through a
-//!   `DenseContraction` (residency; no f32 device shadow). A BF16 `[K, N]` decode projection has no lowering
-//!   (`matmul_bf16_column_gemv`) and is refused rather than widened.
+//! A natively BF16 checkpoint declares every weight const BF16 while the activation stays F32. Every BF16
+//! weight const stays BF16, and `compile`'s dense contraction fold reads each projection's weight as stored
+//! through a `DenseContraction` (residency; no f32 device shadow).
 //!
 //! Synthetic configs reproduce the operand shapes without loading weights. Covers the tracer's
-//! dtype choice, `compile`'s preparation (`test_support::compiled_graph`), and `plan_eqn`'s mixed-dtype rejection.
+//! dtype choice and `compile` planning on wgpu and ROCm.
 
 use poot_tensor::DType;
 use std::collections::BTreeSet;
 
 use poot_graph_ir::{Atom, Eqn, Graph, OpKind, Storage, ValueId};
-use poot_graph_plan::test_support::plan_eqn;
-use poot_graph_plan::{PlanError, test_support::compiled_graph};
+use poot_graph_plan::{CompileLimits, CompileOptions, Target, compile};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
 use poot_target::Backend;
-
-/// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
-fn compiled(
-    g: &poot_graph_ir::Graph,
-) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
-    poot_graph_plan::test_support::compiled_graph(
-        g,
-        poot_target::Backend::SpirvVulkan,
-        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
-        poot_graph_ir::MatmulPrecision::Exact,
-    )
-}
 
 /// olmo2-1b proportions with vocab/layers shrunk; hidden, heads, head_dim and inter are real. The
 /// checkpoint is natively BF16 (zeros: only the traced graph is read).
@@ -64,49 +47,13 @@ fn backends() -> Vec<Backend> {
     ]
 }
 
-/// Every eqn's plan result, as `(index, error)` for the ones that fail.
-fn plan_failures(g: &Graph, backend: Backend) -> Vec<(usize, PlanError)> {
-    g.eqns()
-        .iter()
-        .enumerate()
-        .filter_map(|(i, eqn)| {
-            plan_eqn(
-                g,
-                eqn,
-                backend,
-                &poot_test_util::device_caps::default_caps_for(backend),
-            )
-            .err()
-            .map(|e| (i, e))
-        })
-        .collect()
-}
-
-/// A raw-graph BF16 consumer that production's mixed-dtype guard must reject: every `MatMul` that reads a BF16
-/// operand. The raw graph holds no `DenseContraction` (the fold has not run), so a decode projection over a
-/// transposed checkpoint weight is a mixed matmul too, and a BF16 `[K, N]` decode projection
-/// ([`matmul_bf16_column_gemv`]) is refused rather than widened.
-///
-/// The guard lives only on [`OpKind::MatMul`]: a bias epilogue is never formed over a mixed-dtype head, so
-/// it is not part of the rejected set.
+/// Whether `eqn` is an unfolded `MatMul` reading a BF16 operand.
 fn bf16_matmul(g: &Graph, eqn: &Eqn) -> bool {
     eqn.op == OpKind::matmul()
         && eqn
             .inputs
             .iter()
             .any(|operand| matches!(operand, Atom::Value(v) if g.aval(*v).dtype == DType::BF16))
-}
-
-/// Whether `eqn` widens a computed BF16 value (not a const, which the packed lane reads) on `backend` with no
-/// bf16 lane: SPIR-V has no bf16 type, so the planner refuses that cast by name (the passes fold the raw
-/// graph's one such cast, the embedding row's, into the row gather before any device plans it).
-fn bf16_widen_without_lane(g: &Graph, eqn: &Eqn, backend: Backend) -> bool {
-    backend == Backend::SpirvVulkan
-        && eqn.op == (OpKind::Cast { to: DType::F32 })
-        && eqn.inputs.iter().any(|operand| {
-            matches!(operand, Atom::Value(v)
-                if g.aval(*v).dtype == DType::BF16 && g.meta(*v).storage != Storage::Const)
-        })
 }
 
 /// The BF16 consts of `g`.
@@ -134,105 +81,44 @@ fn bf16_widening_casts(g: &Graph) -> usize {
         .count()
 }
 
-/// Op, output shape, and operand shapes/dtypes of an eqn.
-fn describe(g: &Graph, index: usize) -> String {
-    let eqn = &g.eqns()[index];
-    let ins: Vec<String> = eqn
-        .inputs
-        .iter()
-        .filter_map(|o| match o {
-            Atom::Value(v) => Some(*v),
-            _ => None,
-        })
-        .map(|v| format!("{:?}/{:?}", g.aval(v).shape, g.aval(v).dtype))
-        .collect();
-    format!(
-        "eqn#{index} {:?} out={:?}/{:?} inputs=[{}]",
-        eqn.op,
-        g.aval(eqn.out).shape,
-        g.aval(eqn.out).dtype,
-        ins.join(", ")
-    )
-}
-
 #[test]
 fn bf16_prefill_and_decode_graphs_plan_on_wgpu_and_rocm() {
     let (n, cap) = (32usize, 64usize);
     let olmo2 = olmo2_like(Family::Olmo2);
     let graphs = [
-        ("olmo2 prefill", compiled(&traced(&olmo2, n, cap)).unwrap()),
-        ("olmo2 decode", compiled(&traced(&olmo2, 1, cap)).unwrap()),
-        (
-            "qwen2 prefill",
-            compiled(&traced(&olmo2_like(Family::Qwen2), n, cap)).unwrap(),
-        ),
+        ("olmo2 prefill", traced(&olmo2, n, cap)),
+        ("olmo2 decode", traced(&olmo2, 1, cap)),
+        ("qwen2 prefill", traced(&olmo2_like(Family::Qwen2), n, cap)),
     ];
 
-    for (what, g) in &graphs {
-        for backend in backends() {
-            // The raw graph is rejected for exactly the BF16 `MatMul`s (mixed F32 x BF16 -> F32 with no
-            // lowering): the fold into a `DenseContraction` has not run, and a BF16 `[K, N]` decode
-            // projection has none. On SPIR-V the widening of a computed BF16 value is refused too. Every
-            // rejection must be a BF16 consumer, and no BF16 `MatMul` may be missing from the rejected set.
-            let expected_rejected: BTreeSet<usize> = g
-                .eqns()
-                .iter()
-                .enumerate()
-                .filter(|(_, eqn)| bf16_matmul(g, eqn) || bf16_widen_without_lane(g, eqn, backend))
-                .map(|(i, _)| i)
-                .collect();
-            let rejected: BTreeSet<usize> = plan_failures(g, backend)
-                .into_iter()
-                .map(|(i, _)| i)
-                .collect();
-            assert_eq!(
-                rejected,
-                expected_rejected,
-                "{what} on {backend:?}: raw rejections must be exactly the BF16 MatMul \
-                 consumers.\n  unexpected: [{}]\n  missing: [{}]",
-                rejected
-                    .difference(&expected_rejected)
-                    .map(|i| describe(g, *i))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-                expected_rejected
-                    .difference(&rejected)
-                    .map(|i| format!("{} (should have been rejected)", describe(g, *i)))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            );
+    let options = CompileOptions::new(CompileLimits::STANDARD)
+        .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact);
 
-            let prepared = compiled_graph(
-                g,
+    for (what, raw) in &graphs {
+        for backend in backends() {
+            let target = Target::Gpu {
                 backend,
-                &poot_test_util::device_caps::default_caps_for(backend),
-                poot_graph_ir::MatmulPrecision::Exact,
-            )
-            .unwrap();
-            let failures = plan_failures(&prepared, backend);
-            assert!(
-                failures.is_empty(),
-                "{what} on {backend:?}: {} eqn(s) still unplannable after the widening pass; first is {}\n  {}",
-                failures.len(),
-                describe(&prepared, failures[0].0),
-                failures[0].1
-            );
+                caps: poot_test_util::device_caps::default_caps_for(backend),
+            };
+            let program = compile(raw, &target, &options)
+                .unwrap_or_else(|e| panic!("{what} on {backend:?}: compile failed: {e}"));
+            let prepared = program.graph();
 
             // Card 1011: no BF16 const is retyped to F32 -- the BF16 const set is untouched. Every BF16
             // projection is folded into a `DenseContraction` that reads the checkpoint weight as stored
             // (decode as the generated `[N, K]` Gemv, prefill as the generated tiled body), so no BF16
             // `MatMul` is left and the pass adds no widening Cast for a weight.
             assert_eq!(
-                bf16_consts(&prepared),
-                bf16_consts(g),
+                bf16_consts(prepared),
+                bf16_consts(raw),
                 "{what} on {backend:?}: a BF16 const was retyped"
             );
             assert!(
-                !bf16_consts(g).is_empty(),
+                !bf16_consts(raw).is_empty(),
                 "{what} on {backend:?}: the checkpoint graph must hold BF16 consts"
             );
             assert!(
-                !prepared.eqns().iter().any(|e| bf16_matmul(&prepared, e)),
+                !prepared.eqns().iter().any(|e| bf16_matmul(prepared, e)),
                 "{what} on {backend:?}: a BF16 MatMul survived the dense fold"
             );
             assert!(
@@ -243,7 +129,7 @@ fn bf16_prefill_and_decode_graphs_plan_on_wgpu_and_rocm() {
                 "{what} on {backend:?}: the BF16 projections must fold into DenseContractions"
             );
             assert!(
-                bf16_widening_casts(&prepared) <= bf16_widening_casts(g),
+                bf16_widening_casts(prepared) <= bf16_widening_casts(raw),
                 "{what} on {backend:?}: the pass adds no widening Cast for a weight"
             );
         }

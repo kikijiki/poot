@@ -453,8 +453,13 @@ fn an_aie_target_fuses_its_row_regions_without_side_outputs() {
         )
         .unwrap();
     let g = b.finish(out).unwrap();
-    let side_outputs = poot_graph_plan::fuse(&g, poot_graph_plan::RowOutputs::Multiple)
-        .unwrap()
+    let gpu = Target::Gpu {
+        backend: poot_target::Backend::SpirvVulkan,
+        caps: poot_test_util::device_caps::default_caps_for(poot_target::Backend::SpirvVulkan),
+    };
+    let side_outputs = compile(&g, &gpu, &CompileOptions::new(CompileLimits::STANDARD))
+        .expect("the GPU program compiles")
+        .graph()
         .eqns()
         .iter()
         .filter(|eqn| matches!(eqn.op, OpKind::SideOutput { .. }))

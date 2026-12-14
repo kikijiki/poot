@@ -479,6 +479,7 @@ fn the_dense_register_tiled_contraction_spills_no_register() {
                 activation_stored: None,
                 conversions: caps.rounding_conversions,
             },
+            caps.lds_bytes,
         )
         .unwrap();
         let Some((vgprs, spilled)) = compiled_registers(&body) else {
@@ -559,6 +560,7 @@ fn planned_fragment_contraction(
             activation_stored: None,
             conversions: caps.rounding_conversions,
         },
+        caps.lds_bytes,
     )
     .unwrap()
 }
@@ -748,6 +750,7 @@ fn the_pipelined_fragment_contraction_loads_ahead_of_its_multiplies() {
                 activation_stored: None,
                 conversions: caps.rounding_conversions,
             },
+            caps.lds_bytes,
         )
         .unwrap();
         let Some(k_loop) = compiled_k_loop(&body) else {
@@ -822,6 +825,7 @@ fn bf16_nk_body(
             activation_stored: None,
             conversions: caps.rounding_conversions,
         },
+        caps.lds_bytes,
     )
     .unwrap()
 }
@@ -1072,6 +1076,7 @@ fn packed_expert_body(
             activation_stored: None,
             conversions: ROCM_ROUNDING,
         },
+        gfx1151_caps().lds_bytes,
     )
     .unwrap()
 }

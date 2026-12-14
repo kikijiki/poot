@@ -32,7 +32,7 @@ pub fn qwen2_decode_fixture(cap: usize) -> Fixture {
 }
 
 /// A decode fixture of `dense` over `cap` positions: `cap` one-token steps, the store from `store`.
-pub fn decode_fixture(
+fn decode_fixture(
     name: &'static str,
     dense: &Dense,
     cap: usize,
@@ -114,7 +114,7 @@ pub fn qwen2_prefill_fixture(n: usize, cap: usize) -> Fixture {
 }
 
 /// The Gemma2/Grok attention-logit softcap the softcap fixtures trace (Card 557 SC-004).
-pub const ATTN_LOGIT_SOFTCAP: f32 = 50.0;
+const ATTN_LOGIT_SOFTCAP: f32 = 50.0;
 
 /// The dimensions of the softcap fixtures: a Gemma 2 whose window no position reaches and whose
 /// final logits are not capped, so the attention-logit softcap is the only cap in the graph.
@@ -149,7 +149,7 @@ fn softcap_weights(name: &str, data: &mut [f32]) {
 /// Card 557 SC-004: [`qwen2_decode_fixture`] over a Gemma 2 body traced with `softcap` as its
 /// attention-logit softcap. A softcapped decode stays the attention decomposition (the matcher does not
 /// fuse a softcapped decode yet), with the softcap in the graph.
-pub fn qwen2_softcap_decode_fixture(cap: usize, softcap: Option<f32>) -> Fixture {
+fn qwen2_softcap_decode_fixture(cap: usize, softcap: Option<f32>) -> Fixture {
     decode_fixture("qwen2_softcap_decode", &softcap_dense(softcap), cap, |g| {
         store_with(g, softcap_weights)
     })
@@ -158,7 +158,7 @@ pub fn qwen2_softcap_decode_fixture(cap: usize, softcap: Option<f32>) -> Fixture
 /// Card 557 SC-004: [`qwen2_prefill_fixture`] over a Gemma 2 body traced with `softcap`. `compile`
 /// fuses a softcapped prefill into `Attention { softcap }`, which the planner lowers to the generated
 /// attention kernel with its softcap score transform.
-pub fn qwen2_softcap_prefill_fixture(n: usize, cap: usize, softcap: Option<f32>) -> Fixture {
+fn qwen2_softcap_prefill_fixture(n: usize, cap: usize, softcap: Option<f32>) -> Fixture {
     prefill_fixture(
         "qwen2_softcap_prefill",
         &softcap_dense(softcap),
@@ -187,4 +187,55 @@ pub fn head_layout_decode_fixtures(cap: usize) -> Vec<Fixture> {
         decode_fixture(name, &dense, cap, store_for)
     })
     .collect()
+}
+
+/// Run the standard qwen2 decode and prefill parity fixtures on `exec` against the caller's CPU oracle.
+pub fn assert_qwen2_parity_table(
+    exec: &mut dyn poot_executor::Executor,
+    target: poot_graph_plan::Target,
+    mut with_oracle: impl FnMut(
+        &Fixture,
+        &mut dyn FnMut(
+            &mut dyn FnMut(&[poot_executor_parity::StepFixture]) -> poot_tensor::HostTensor,
+        ),
+    ),
+) {
+    let fixtures = [qwen2_decode_fixture(8), qwen2_prefill_fixture(3, 8)];
+    for fixture in &fixtures {
+        with_oracle(fixture, &mut |oracle| {
+            poot_executor_parity::run_parity(exec, target, fixture, oracle)
+                .unwrap_or_else(|e| panic!("{e}"));
+        });
+    }
+}
+
+/// Run the softcapped qwen2 decode and prefill parity fixtures on `exec` and verify the softcap is visible.
+pub fn assert_softcapped_qwen2_parity(
+    exec: &mut dyn poot_executor::Executor,
+    target: poot_graph_plan::Target,
+    mut with_oracle: impl FnMut(
+        &Fixture,
+        &mut dyn FnMut(
+            &mut dyn FnMut(&[poot_executor_parity::StepFixture]) -> poot_tensor::HostTensor,
+        ),
+    ),
+) {
+    let softcap = Some(ATTN_LOGIT_SOFTCAP);
+    let pairs = [
+        (
+            qwen2_softcap_decode_fixture(8, softcap),
+            qwen2_softcap_decode_fixture(8, None),
+        ),
+        (
+            qwen2_softcap_prefill_fixture(3, 8, softcap),
+            qwen2_softcap_prefill_fixture(3, 8, None),
+        ),
+    ];
+    for (softcapped, uncapped) in &pairs {
+        with_oracle(softcapped, &mut |oracle| {
+            poot_executor_parity::run_parity(exec, target, softcapped, oracle)
+                .unwrap_or_else(|e| panic!("{e}"));
+        });
+        poot_executor_parity::assert_softcap_is_visible(softcapped, uncapped);
+    }
 }

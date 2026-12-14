@@ -453,7 +453,7 @@ fn lds_bytes(body: &Body) -> u64 {
         .iter()
         .map(|decl| {
             let width = match decl.elem_ty {
-                poot_kernel_ir::Ty::F32 => 4,
+                poot_kernel_ir::Ty::F32 | poot_kernel_ir::Ty::U32 => 4,
                 poot_kernel_ir::Ty::F16 | poot_kernel_ir::Ty::BF16 => 2,
                 ref other => panic!("an LDS array of {other:?}"),
             };
@@ -835,6 +835,12 @@ fn fragment_contraction_spirv_validates_for_every_vulkan_environment() {
             let name = format!("spv_{kind:?}_{i}");
             let (body, _) = generate(&device.caps, &name, shape, kind, schedule, precision)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(
+                lds_bytes(&body) <= u64::from(device.caps.lds_bytes),
+                "{name} {schedule:?}: LDS {} B exceeds RADV limit {} B",
+                lds_bytes(&body),
+                device.caps.lds_bytes
+            );
             let out = artifact_path(&dir, &name, CodegenTarget::SpirvVulkan);
             compile(&body, CodegenTarget::SpirvVulkan, &out)
                 .unwrap_or_else(|e| panic!("{name} {schedule:?}: {e}"));

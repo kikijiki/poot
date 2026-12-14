@@ -159,7 +159,7 @@ fn two_requests_over_one_prompt(recurrent: bool) -> (RecordingEngine, Arc<Metric
     let tokens: Vec<Vec<u32>> = submitted
         .iter()
         .map(|request| match outcome(request).1 {
-            GenEvent::Done(completion) => completion.tokens,
+            GenEvent::Done(completion) => completion.into_completion().tokens,
             GenEvent::Failed(failure) => panic!("the request failed: {failure}"),
             GenEvent::Token(..) => unreachable!("outcome stops at the terminal"),
         })
@@ -627,7 +627,7 @@ fn an_encode_step_failing_with_the_engine_intact_fails_only_its_request() {
     let metrics = Arc::new(test_metrics("encode-step"));
     let (before, before_events) = JobSpec::new("ab", 2).build();
     tx.send(EngineMsg::Generate(Box::new(before))).unwrap();
-    let (reply, encode_reply) = mpsc::channel();
+    let (reply, encode_reply) = reply_channel();
     tx.send(EngineMsg::Encode(crate::types::EncodeJob {
         rows: vec![EncodeRow {
             ids: vec![1, 2],
@@ -731,7 +731,7 @@ fn an_encode_step_and_an_administration_operation_restart_the_stall_wait() {
         Box::new(move || note(&health, &calls, "admin"))
     };
     let (tx, rx) = mpsc::channel::<EngineMsg>();
-    let (encode_reply, _encode_answer) = mpsc::channel();
+    let (encode_reply, _encode_answer) = reply_channel();
     tx.send(EngineMsg::Encode(crate::types::EncodeJob {
         rows: vec![EncodeRow {
             ids: vec![1],

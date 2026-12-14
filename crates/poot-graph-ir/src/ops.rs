@@ -49,14 +49,13 @@ pub use selected_attention::{BlockSelectedAttention, selected_attention, selecte
 
 #[cfg(any(test, feature = "test-support"))]
 pub use {
-    activation::{decay_mask_from_cumlog, decay_mask_from_gates},
-    attention::attention_softcap,
-    prefill::{attention_prefill, attention_prefill_softcap, rope_prefill},
-    rope::{rope_batched, rope_partial, rope_sectioned_batched},
+    prefill::{attention_prefill, attention_prefill_softcap},
+    rope::rope_partial,
     scan::{
-        DeltaRuleInputs, SsdInputs, cumulative_log_decay_scan, delta_rule_chunked,
-        linear_attention_prefill, lower_triangle, scan_delta_rule_packed, scan_kda_packed,
-        scan_ssd_packed, ssd_chunk, unit_lower_triangular_inverse,
+        DeltaRuleInputs, SsdInputs, cumulative_log_decay_scan, decay_mask_from_cumlog,
+        decay_mask_from_gates, delta_rule_chunked, linear_attention_prefill, lower_triangle,
+        scan_delta_rule_packed, scan_kda_packed, scan_ssd_packed, ssd_chunk,
+        unit_lower_triangular_inverse,
     },
 };
 

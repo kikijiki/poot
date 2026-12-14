@@ -24,8 +24,13 @@ pub(crate) use aie::{
     update_slice_mask_body, update_slice_merge_body, update_slice_place_body,
 };
 pub(crate) use builder::Cfg;
-pub(crate) use expert_group::{expert_group, expert_group_lanes, expert_group_scan_steps};
+pub use expert_group::{EXPERT_GROUP_PARALLEL_MIN_ROWS, EXPERT_GROUP_TILE_ROWS};
+pub(crate) use expert_group::{
+    expert_group, expert_group_histogram, expert_group_lanes, expert_group_prefix,
+    expert_group_prefix_lds_bytes, expert_group_scan_steps, expert_group_scatter,
+};
 pub(crate) use generate::{Buf, movement_body, read_lane, write_packed_word};
 pub(crate) use rope::rope_dt;
 pub use spec::{LaneStorage, MovementOp, MovementRead, MovementSpec, UnitWindow, UpdateIndex};
+pub(crate) use spec::{Vec4ReadMode, layout_vec4_mode};
 pub(crate) use topk::arg_top_k_dt;

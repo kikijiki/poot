@@ -245,6 +245,68 @@ impl MovementOp {
     }
 }
 
+/// How a 4-lane vectorized thread reads 4 consecutive output elements `[4g .. 4g + 4)` from a source
+/// buffer through a [`Layout`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Vec4ReadMode {
+    /// Source indices are `[s, s + 1, s + 2, s + 3]` with `s % 4 == 0`: one 16-byte `VectorLoad`.
+    VectorLoad,
+    /// All 4 lanes read the same source element `s` (inner-axis broadcast): one scalar load + `VectorSplat`.
+    Splat,
+}
+
+/// Prove whether reading `out_shape` through `from` can safely execute 4 elements per thread.
+///
+/// Soundness:
+/// - `VectorLoad`: finds the maximal contiguous unit-stride inner suffix `inner_prod` (ignoring unit
+///   axes). When `inner_prod % 4 == 0`, `from.offset % 4 == 0`, and every outer non-unit axis stride is
+///   a multiple of 4, any `4g` starts on a 4-element boundary inside that inner block, so `4g + 0..4`
+///   map to `s + 0..4` with `s % 4 == 0` (16-byte aligned for 4-byte elements).
+/// - `Splat`: finds the maximal trailing product `bcast_prod` of axes with unit extent or zero stride.
+///   When `bcast_prod % 4 == 0`, `4g + 0..4` share identical coordinates on every non-zero-stride axis
+///   and therefore read the same source element `s`.
+pub(crate) fn layout_vec4_mode(out_shape: &[usize], from: &Layout) -> Option<Vec4ReadMode> {
+    if from.strides.len() != out_shape.len() {
+        return None;
+    }
+    let out_numel: usize = out_shape.iter().product();
+    if out_numel < 4 || !out_numel.is_multiple_of(4) {
+        return None;
+    }
+    // Check contiguous inner suffix for aligned VectorLoad.
+    let mut inner_prod = 1usize;
+    let mut split = out_shape.len();
+    for d in (0..out_shape.len()).rev() {
+        if out_shape[d] == 1 {
+            split = d;
+            continue;
+        }
+        if from.strides[d] == inner_prod {
+            inner_prod *= out_shape[d];
+            split = d;
+        } else {
+            break;
+        }
+    }
+    let outer_aligned = (0..split).all(|d| out_shape[d] == 1 || from.strides[d].is_multiple_of(4));
+    if inner_prod.is_multiple_of(4) && from.offset.is_multiple_of(4) && outer_aligned {
+        return Some(Vec4ReadMode::VectorLoad);
+    }
+    // Check inner zero-stride broadcast suffix for scalar load + VectorSplat.
+    let mut bcast_prod = 1usize;
+    for d in (0..out_shape.len()).rev() {
+        if out_shape[d] == 1 || from.strides[d] == 0 {
+            bcast_prod *= out_shape[d];
+        } else {
+            break;
+        }
+    }
+    if bcast_prod.is_multiple_of(4) {
+        return Some(Vec4ReadMode::Splat);
+    }
+    None
+}
+
 /// A data-movement kernel: the storage its tensors share, the output shape, the index mapping and how the
 /// launch folds past the device's x-grid cap. `fold.numel` is [`MovementSpec::threads`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -261,20 +323,77 @@ pub struct MovementSpec {
     /// carrier: f32 values a two-byte buffer stores narrowed on the write (a narrow KV cache's new entries,
     /// POOT-1395). `None` when the written values are stored as they are.
     pub written: Option<Ty>,
+    /// When true, each thread moves 4 contiguous aligned 32-bit elements via 128-bit `VectorLoad`/
+    /// `VectorStore` (or scalar load + `VectorSplat` + `VectorStore` for an inner broadcast), and
+    /// [`Self::threads`] is `units / 4`.
+    pub vec4: bool,
 }
 
 impl MovementSpec {
-    /// A request launched flat; [`Self::folded`] folds it onto a 2-D grid.
+    /// A request launched flat; [`Self::launched`] folds it onto a 2-D grid.
     pub fn new(storage: LaneStorage, out_shape: Vec<usize>, op: MovementOp) -> Self {
         let mut spec = Self {
             storage,
             out_shape,
             op,
             written: None,
+            vec4: false,
             fold: Fold::flat(0),
         };
         spec.fold = Fold::flat(spec.threads());
         spec
+    }
+
+    /// Whether this movement has a proven-aligned 4-element vector lowering (`vec4`).
+    pub fn supports_vec4(&self) -> bool {
+        if self.written.is_some() {
+            return false;
+        }
+        if !matches!(
+            self.storage,
+            LaneStorage::Elements {
+                carrier: Ty::F32 | Ty::I32
+            }
+        ) {
+            return false;
+        }
+        let units = self.storage.units(&self.out_shape);
+        if units < 4 || !units.is_multiple_of(4) {
+            return false;
+        }
+        match &self.op {
+            MovementOp::Copy { from, .. } => layout_vec4_mode(&self.out_shape, from).is_some(),
+            MovementOp::Gather { in_shape, axis, .. } => {
+                *axis < in_shape.len()
+                    && in_shape[*axis + 1..]
+                        .iter()
+                        .product::<usize>()
+                        .is_multiple_of(4)
+            }
+            MovementOp::Concat { axis, inputs } => {
+                if *axis >= self.out_shape.len() || inputs.is_empty() {
+                    return false;
+                }
+                let inner: usize = self.out_shape[*axis + 1..].iter().product();
+                let split_aligned = inner.is_multiple_of(4)
+                    || (inner == 1 && inputs.iter().all(|inp| inp.shape[*axis].is_multiple_of(4)));
+                split_aligned
+                    && inputs.iter().all(|inp| {
+                        layout_vec4_mode(&inp.shape, &inp.from) == Some(Vec4ReadMode::VectorLoad)
+                    })
+            }
+            MovementOp::UpdateSlice { .. }
+            | MovementOp::WriteSlice { .. }
+            | MovementOp::ScatterUpdate { .. }
+            | MovementOp::ScatterRows { .. } => false,
+        }
+    }
+
+    /// Enable 4-element vectorization (`vec4`), updating `fold.numel` to the vector-group thread count.
+    pub fn vectorized(mut self) -> Self {
+        self.vec4 = true;
+        self.fold = Fold::flat(self.threads());
+        self
     }
 
     /// This request writing values of `written` that it stores converted to the output's carrier (an update or a
@@ -284,18 +403,31 @@ impl MovementSpec {
         self
     }
 
-    /// This request launched for `caps`: on a 2-D grid of wide workgroups when `two_d`, else flat on the
-    /// narrowest workgroup whose grid clears the target's X cap ([`Fold::new`]).
-    pub fn launched(mut self, two_d: bool, caps: &DeviceCaps) -> Self {
-        self.fold = Fold::new(self.fold.numel, two_d, caps);
+    /// This request launched for `caps` covering `elements` logical elements: on a 2-D grid of wide
+    /// workgroups when `two_d`, else flat on the workgroup width chosen by [`Fold::new_for_elements`].
+    pub fn launched_for_elements(
+        mut self,
+        elements: usize,
+        two_d: bool,
+        caps: &DeviceCaps,
+    ) -> Self {
+        self.fold = Fold::new_for_elements(elements, self.threads(), two_d, caps);
         self
     }
 
-    /// Threads the dispatch launches: one per output buffer unit (one per source unit for
-    /// [`MovementOp::ScatterRows`], one per window thread for a windowed
-    /// scatter, one per unit of the written window for [`MovementOp::WriteSlice`]).
+    /// This request launched for `caps`: on a 2-D grid of wide workgroups when `two_d`, else flat on the
+    /// workgroup width chosen by [`Fold::new`].
+    pub fn launched(mut self, two_d: bool, caps: &DeviceCaps) -> Self {
+        let elements = self.storage.units(&self.out_shape);
+        self.fold = Fold::new_for_elements(elements, self.threads(), two_d, caps);
+        self
+    }
+
+    /// Threads the dispatch launches: one per output buffer unit (or one per 4-element vector group when
+    /// `vec4` is set; one per source unit for [`MovementOp::ScatterRows`], one per window thread for a
+    /// windowed scatter, one per unit of the written window for [`MovementOp::WriteSlice`]).
     pub fn threads(&self) -> usize {
-        match &self.op {
+        let units = match &self.op {
             MovementOp::ScatterRows {
                 window: Some(window),
                 ..
@@ -308,7 +440,8 @@ impl MovementSpec {
                 update_shape, axis, ..
             } => self.write_window_units(update_shape, *axis),
             _ => self.storage.units(&self.out_shape),
-        }
+        };
+        if self.vec4 { units / 4 } else { units }
     }
 
     /// The output units an in-place update of `update_shape` along `axis` covers. Off the row axis of
@@ -373,6 +506,12 @@ impl MovementSpec {
                              two-byte element buffer",
                 });
             }
+        }
+        if self.vec4 && !self.supports_vec4() {
+            return Err(KernelGenError::Unsupported {
+                request: G,
+                reason: "vec4 movement requires 32-bit element storage, no conversion, and a 4-element aligned layout",
+            });
         }
         if self.fold.numel != self.threads() {
             return Err(KernelGenError::NotEqualTo {

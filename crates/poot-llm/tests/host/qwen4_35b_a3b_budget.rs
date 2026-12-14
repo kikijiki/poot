@@ -28,9 +28,9 @@ use poot_llm::driver::{
     AdmittedKvLayout, DraftPolicy, DriverOptions, EntrySuffix, LoadOptions, ModelHandle,
     PreparedSetLimits, ServingShapes, Warm,
 };
+use poot_model_rows::qwen4_35b_a3b::SparseSet;
 use poot_models::model::{StepShape, StepSpec};
 use poot_models::registry::{RawConfig, Registry};
-use poot_models::test_support::qwen4_35b_a3b::SparseSet;
 use poot_quant::SourceRole;
 use poot_quant::WeightFormat;
 use poot_quant::weights::WeightEntry;

@@ -10,7 +10,6 @@
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::OpKind;
 use poot_graph_ir::{Graph, Slot, Storage};
-use poot_graph_plan::{cse, dce, flash_attention};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::registry::Registry;
 use poot_models::test_support::dense::step;
@@ -150,7 +149,10 @@ const SLOPES: &str = "alibi.slopes";
 fn slopes_as_input(g: &Graph) -> Graph {
     poot_graph_ir::test_support::graph_fixtures::derive(g, |draft| {
         for &id in g.inputs() {
-            if matches!(g.values()[id].storage, Storage::Computed(_)) {
+            if matches!(
+                g.values()[id].storage,
+                Storage::Computed(poot_graph_ir::ComputedConst::Table(_))
+            ) {
                 let meta = draft.value_meta_mut(id);
                 meta.storage = Storage::Const;
                 meta.rename(SLOPES)
@@ -178,11 +180,21 @@ fn count(g: &Graph, is: fn(&OpKind) -> bool) -> usize {
     g.eqns().iter().filter(|e| is(&e.op)).count()
 }
 
+fn compiled(g: &Graph) -> Graph {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+    .expect("compile ALiBi graph")
+}
+
 #[test]
 fn alibi_decode_chain_fuses_to_flash_without_changing_logits() {
     let (pos, cap) = (3usize, 8usize);
     let g = mpt_graph(1, cap);
-    let fused = dce(&flash_attention(&cse(&g).unwrap()).unwrap().0).unwrap();
+    let fused = compiled(&g);
     let n_flash = count(&fused, |op| matches!(op, OpKind::Attention(_)));
     assert_eq!(
         n_flash, LAYERS,
@@ -215,7 +227,7 @@ fn alibi_decode_chain_fuses_to_flash_without_changing_logits() {
 fn alibi_prefill_chain_fuses_to_flash_without_changing_logits() {
     let l = 5usize;
     let g = mpt_graph(l, l);
-    let fused = dce(&flash_attention(&cse(&g).unwrap()).unwrap().0).unwrap();
+    let fused = compiled(&g);
     let n_flash = count(&fused, |op| matches!(op, OpKind::Attention(_)));
     assert_eq!(
         n_flash, LAYERS,

@@ -3,6 +3,7 @@
 
 use crate::graph_validation::ValidationPacketSource;
 use crate::passes::dtype_widen::bf16_const_feeds_only_packed_readers;
+use crate::planner::test_only::{plan_eqn, plan_eqn_choice, plan_eqn_views};
 use crate::planner::{Planned, fty_ty};
 use crate::predicates::{
     ELEMENTWISE_2D_WIDTH, GemvLaunch, dense_decode_gemv_in, gemv_launch, is_elementwise_2d_in,
@@ -354,7 +355,7 @@ fn exact_i32_bit_select_and_closed_fusion_plan_as_i32() {
         }
     }
 
-    let fused = crate::fuse(&g, crate::RowOutputs::Multiple).unwrap();
+    let fused = crate::passes::fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
     assert_eq!(fused.eqns().len(), 1);
     let eqn = &fused.eqns()[0];
     let (planned_plan, choice) = planned_with_choice(&fused, eqn, Backend::Nvptx).unwrap();
@@ -569,7 +570,11 @@ fn float_select_past_the_grid_ceiling_emits_a_2d_fold() {
             b.select(cond, if_true, if_false).unwrap(),
         )
         .unwrap();
-    let fused = crate::fuse(&b.finish(negated).unwrap(), crate::RowOutputs::Multiple).unwrap();
+    let fused = crate::passes::fuse(
+        &b.finish(negated).unwrap(),
+        crate::passes::RowOutputs::Multiple,
+    )
+    .unwrap();
     assert!(matches!(fused.eqns()[..], [ref eqn] if matches!(eqn.op, OpKind::Fused(_))));
     for (what, g) in [("standalone", &standalone), ("fused", &fused)] {
         let eqn = g.eqns().last().unwrap();
@@ -4802,9 +4807,13 @@ fn predicates_and_planner_do_not_compare_backend_variants() {
     rust_files(&poot_test_util::manifest_dir().join("src"), &mut files);
     // Test sources build backends to plan for; the rules are the subject.
     files.retain(|f| {
-        !f.components().any(|c| c.as_os_str() == "tests")
+        !f.components()
+            .any(|c| c.as_os_str() == "tests" || c.as_os_str() == "unit_tests")
             && !f.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n == "test_support.rs" || n == "tests.rs" || n.starts_with("tests_")
+                n == "test_support.rs"
+                    || n == "tests.rs"
+                    || n == "unit_tests.rs"
+                    || n.starts_with("tests_")
             })
     });
     assert!(
@@ -6942,7 +6951,7 @@ mod family_dtype_admission {
             planned_with_choice_caps(&g, plain, Backend::SpirvVulkan, &caps).is_ok(),
             "a BF16 Binary is wired"
         );
-        let fused = crate::passes::fuse(&g, crate::RowOutputs::Multiple).unwrap();
+        let fused = crate::passes::fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
         let region = fused
             .eqns()
             .iter()

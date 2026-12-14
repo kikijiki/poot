@@ -252,55 +252,10 @@ impl<O: ProbeLowering> CompiledRegisters for VerdictCache<O> {
     }
 }
 
-/// How a [`FakeCompiledRegisters`] answers a probe.
-#[cfg(any(test, feature = "test-support"))]
-pub type FakeVerdict =
-    Box<dyn Fn(&RegisterProbe) -> Result<RegisterVerdict, FeedbackError> + Send + Sync>;
-
-/// A compiler for tests: it reports `verdict(probe)` for every probe and counts the probes it was asked.
-#[cfg(any(test, feature = "test-support"))]
-pub struct FakeCompiledRegisters {
-    /// The identity it reports.
-    pub compiler: KernelCompiler,
-    /// The verdict of a probe.
-    pub verdict: FakeVerdict,
-    /// How many probes it compiled.
-    pub compiles: std::sync::atomic::AtomicUsize,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl std::fmt::Debug for FakeCompiledRegisters {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FakeCompiledRegisters")
-            .field("compiler", &self.compiler)
-            .finish_non_exhaustive()
-    }
-}
-
-/// A fake has no emitter: what it is given for a probe is the probe's body.
-#[cfg(any(test, feature = "test-support"))]
-impl ProbeLowering for FakeCompiledRegisters {
-    fn lowering(&self, probe: &RegisterProbe) -> Result<String, FeedbackError> {
-        Ok(probe.digest().to_hex().to_string())
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl CompiledRegisters for FakeCompiledRegisters {
-    fn compiler(&self) -> KernelCompiler {
-        self.compiler
-    }
-
-    fn compile(&self, probe: &RegisterProbe) -> Result<RegisterVerdict, FeedbackError> {
-        self.compiles
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        (self.verdict)(probe)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::FakeCompiledRegisters;
 
     fn probe(name: &str) -> RegisterProbe {
         RegisterProbe {

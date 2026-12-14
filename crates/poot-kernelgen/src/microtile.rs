@@ -201,8 +201,14 @@ pub(crate) struct RowValues {
 #[derive(Clone, Copy)]
 pub(crate) struct Staged {
     pub(crate) array: u8,
+    /// Element offset within `array` (in `array`'s declared element type: elements of `staged_ty`, or `u32` words
+    /// when `packed_u32` is true).
+    pub(crate) offset: usize,
     pub(crate) stride: usize,
     pub(crate) major: StagedMajor,
+    /// Whether `array` is a `Ty::U32` word pool holding pairs of 2-byte staged elements (`X`-major, even `stride`
+    /// and even depth step).
+    pub(crate) packed_u32: bool,
 }
 
 impl Staged {
@@ -210,8 +216,60 @@ impl Staged {
     pub(crate) const fn k_major(array: u8, stride: usize) -> Self {
         Self {
             array,
+            offset: 0,
             stride,
             major: StagedMajor::K,
+            packed_u32: false,
+        }
+    }
+
+    /// An `X`-major tile: word `x * stride + k`, a row's depth values contiguous.
+    pub(crate) const fn x_major(array: u8, stride: usize) -> Self {
+        Self {
+            array,
+            offset: 0,
+            stride,
+            major: StagedMajor::X,
+            packed_u32: false,
+        }
+    }
+
+    /// An `X`-major tile of 2-byte elements packed two per `Ty::U32` word starting at word `word_offset`, with
+    /// even element `stride`.
+    pub(crate) const fn x_major_packed_u32(array: u8, word_offset: usize, stride: usize) -> Self {
+        Self {
+            array,
+            offset: word_offset,
+            stride,
+            major: StagedMajor::X,
+            packed_u32: true,
+        }
+    }
+}
+
+/// The workgroup-local scratch array an `Opaque` fragment spills its f32 accumulators into: its array index, and
+/// whether that array holds raw 32-bit words (`Ty::U32`, aliased over a packed operand pool) rather than `Ty::F32`
+/// elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScratchLds {
+    pub(crate) array: u8,
+    pub(crate) as_u32: bool,
+}
+
+impl ScratchLds {
+    /// A dedicated `Ty::F32` scratch array.
+    pub(crate) const fn f32(array: u8) -> Self {
+        Self {
+            array,
+            as_u32: false,
+        }
+    }
+
+    /// A shared `Ty::U32` word-pool scratch array (bits reinterpreted via `Bitcast`).
+    pub(crate) const fn u32(array: u8) -> Self {
+        Self {
+            array,
+            as_u32: true,
         }
     }
 }
@@ -311,21 +369,59 @@ impl MicroTile {
         }
     }
 
-    /// The value `x` (an f32 already rounded to the operand's declared precision) as a staged tile stores it: as is
-    /// for an f32 tile, narrowed to the fragment dtype for a narrow one. The narrowing is exact
-    /// ([`Rvalue::Narrow`]), because the rounding was done before it, on the integer bits ([`crate::precision`]):
-    /// it must not round again (a second rounding costs a rounding sequence on a target with no native
-    /// conversion), and must not be the rounding, which a driver compiler may drop from a narrow-and-widen pair.
-    pub(crate) fn stage_value(self, e: &mut Emit, x: Local) -> Local {
+    /// Turn a loaded `f32` operand `x` (already stored in `stored`, if any) into the staged element `self` writes
+    /// into workgroup memory under `precision`.
+    ///
+    /// For [`Self::Fragment`], the staged value lands in physical 16-bit storage (a `Ty::F16`/`Ty::BF16` LDS array
+    /// or packed two-half `Ty::U32` words), so a driver compiler cannot fold a direct `f32 -> f16` cast away
+    /// as an in-register round-trip:
+    /// - When `stored == Some(tile.dtype)`, `x` is already an exact `tile.dtype` value widened to `f32`, so emit
+    ///   [`Rvalue::Narrow`] (zero rounding; avoids AMDGCN's software `bf16` rounding sequence on `Cast`).
+    /// - When `tile.dtype == FragmentDtype::F16 && !conversions.keeps(FragmentDtype::F16)` (SPIR-V/Vulkan), emit a
+    ///   direct [`Rvalue::Cast`] to `Ty::F16` (one hardware `OpFConvert` instead of the 47-statement software
+    ///   `round_f16_magnitude` + `Narrow` round-trip).
+    /// - Otherwise (`Bf16`, or targets with `RoundingConversions::F16`) keep [`crate::precision::narrowed`] +
+    ///   [`Rvalue::Narrow`], preserving exact bit-identical `Bf16` and `RoundingConversions::F16` bodies.
+    pub(crate) fn stage_operand(
+        self,
+        e: &mut Emit,
+        precision: poot_graph_ir::OperandPrecision,
+        stored: Option<FragmentDtype>,
+        conversions: poot_target::RoundingConversions,
+        x: Local,
+    ) -> Local {
         match self {
-            Self::Scalar { .. } => x,
-            Self::Fragment(_) => e.let_(
-                self.staged_ty(),
-                Rvalue::Narrow {
-                    to: self.staged_ty(),
-                    operand: copy(x),
-                },
-            ),
+            Self::Scalar { .. } => crate::precision::narrowed(e, precision, stored, conversions, x),
+            Self::Fragment(tile) => {
+                let target = crate::precision::fragment_ty(tile.dtype);
+                if stored == Some(tile.dtype) {
+                    e.let_(
+                        target.clone(),
+                        Rvalue::Narrow {
+                            to: target,
+                            operand: copy(x),
+                        },
+                    )
+                } else if tile.dtype == FragmentDtype::F16 && !conversions.keeps(FragmentDtype::F16)
+                {
+                    e.let_(
+                        target.clone(),
+                        Rvalue::Cast {
+                            to: target,
+                            operand: copy(x),
+                        },
+                    )
+                } else {
+                    let rounded = crate::precision::narrowed(e, precision, stored, conversions, x);
+                    e.let_(
+                        target.clone(),
+                        Rvalue::Narrow {
+                            to: target,
+                            operand: copy(rounded),
+                        },
+                    )
+                }
+            }
         }
     }
 
@@ -592,7 +688,7 @@ impl MicroTile {
         e: &mut Emit,
         g: &Geometry,
         acc: Acc,
-        scratch: Option<u8>,
+        scratch: Option<ScratchLds>,
     ) -> Elements {
         let coords = || {
             g.rows
@@ -623,18 +719,29 @@ impl MicroTile {
                                     value
                                 }
                                 FragmentLayout::Opaque => {
-                                    let array = scratch.expect(
+                                    let scratch = scratch.expect(
                                         "an opaque fragment reads back from a scratch array",
                                     );
                                     let idx = tile.scratch_index(e, wave, fi, fj, ev);
                                     let value = e.fresh(Ty::F32, true);
-                                    e.assign(
-                                        Place::local(value),
-                                        Rvalue::WorkgroupLocalRead {
-                                            idx: copy(idx),
-                                            array,
-                                        },
-                                    );
+                                    if scratch.as_u32 {
+                                        let word = e.read_lds(Ty::U32, scratch.array, copy(idx));
+                                        e.assign(
+                                            Place::local(value),
+                                            Rvalue::Bitcast {
+                                                to: Ty::F32,
+                                                operand: copy(word),
+                                            },
+                                        );
+                                    } else {
+                                        e.assign(
+                                            Place::local(value),
+                                            Rvalue::WorkgroupLocalRead {
+                                                idx: copy(idx),
+                                                array: scratch.array,
+                                            },
+                                        );
+                                    }
                                     value
                                 }
                             });
@@ -649,10 +756,10 @@ impl MicroTile {
         }
     }
 
-    /// Store every fragment of an `Opaque` accumulator to its tile of the f32 workgroup `scratch` array
+    /// Store every fragment of an `Opaque` accumulator to its tile of the workgroup `scratch` array
     /// ([`Self::scratch_words`]): the wave's fragments at `((wave * rows + i) * cols + j) * 256`, row-major. The
     /// schedule runs a barrier before [`Self::elements`] reads them back. Nothing for any other micro-tile.
-    pub(crate) fn spill(self, e: &mut Emit, g: &Geometry, acc: &Acc, scratch: Option<u8>) {
+    pub(crate) fn spill(self, e: &mut Emit, g: &Geometry, acc: &Acc, scratch: Option<ScratchLds>) {
         let Self::Fragment(tile) = self else {
             return;
         };
@@ -660,14 +767,14 @@ impl MicroTile {
             return;
         }
         let wave = g.wave.as_ref().expect("a fragment geometry has a wave");
-        let array = scratch.expect("an opaque fragment spills to a scratch array");
+        let scratch = scratch.expect("an opaque fragment spills to a scratch array");
         for fi in 0..tile.rows as usize {
             for fj in 0..tile.cols as usize {
                 let base = tile.scratch_base(e, wave, fi, fj);
                 e.push(Statement::WmmaStoreLds {
                     dtype: tile.wmma_dtype(),
                     shape: FragmentTile::shape(),
-                    array,
+                    array: scratch.array,
                     base: copy(base),
                     major: FragmentMajor::Row,
                     stride: FRAGMENT_EDGE as u32,
@@ -685,19 +792,30 @@ impl MicroTile {
         e: &mut Emit,
         g: &Geometry,
         factor: &RowValues,
-        scratch: Option<u8>,
+        scratch: Option<ScratchLds>,
     ) {
         let Self::Fragment(tile) = self else {
             unreachable!("only a fragment tile is spilled");
         };
         assert!(self.needs_spill(), "a declared fragment scales in place");
         let wave = g.wave.as_ref().expect("a fragment geometry has a wave");
-        let array = scratch.expect("an opaque fragment spills to a scratch array");
+        let scratch = scratch.expect("an opaque fragment spills to a scratch array");
         for fi in 0..tile.rows as usize {
             for fj in 0..tile.cols as usize {
                 for ev in 0..FragmentTile::ELEMENTS {
                     let idx = tile.scratch_index(e, wave, fi, fj, ev);
-                    let value = e.read_lds(Ty::F32, array, copy(idx));
+                    let value = if scratch.as_u32 {
+                        let word = e.read_lds(Ty::U32, scratch.array, copy(idx));
+                        e.let_(
+                            Ty::F32,
+                            Rvalue::Bitcast {
+                                to: Ty::F32,
+                                operand: copy(word),
+                            },
+                        )
+                    } else {
+                        e.read_lds(Ty::F32, scratch.array, copy(idx))
+                    };
                     let scaled = bin(
                         e,
                         Ty::F32,
@@ -705,7 +823,18 @@ impl MicroTile {
                         copy(value),
                         copy(factor.values[fi * FragmentTile::ELEMENTS + ev]),
                     );
-                    e.write_lds(array, copy(idx), copy(scaled));
+                    let stored = if scratch.as_u32 {
+                        e.let_(
+                            Ty::U32,
+                            Rvalue::Bitcast {
+                                to: Ty::U32,
+                                operand: copy(scaled),
+                            },
+                        )
+                    } else {
+                        scaled
+                    };
+                    e.write_lds(scratch.array, copy(idx), copy(stored));
                 }
             }
         }
@@ -714,13 +843,19 @@ impl MicroTile {
     /// Load every fragment of an `Opaque` accumulator back from the `scratch` array [`Self::spill`] filled (and
     /// [`Self::scale_spilled`] scaled), after the schedule's barrier: the accumulator is live again for the next
     /// [`Self::step`].
-    pub(crate) fn reload(self, e: &mut Emit, g: &Geometry, acc: &mut Acc, scratch: Option<u8>) {
+    pub(crate) fn reload(
+        self,
+        e: &mut Emit,
+        g: &Geometry,
+        acc: &mut Acc,
+        scratch: Option<ScratchLds>,
+    ) {
         let Self::Fragment(tile) = self else {
             unreachable!("only a fragment tile is spilled");
         };
         assert!(self.needs_spill(), "a declared fragment is never reloaded");
         let wave = g.wave.as_ref().expect("a fragment geometry has a wave");
-        let array = scratch.expect("an opaque fragment spills to a scratch array");
+        let scratch = scratch.expect("an opaque fragment spills to a scratch array");
         for fi in 0..tile.rows as usize {
             for fj in 0..tile.cols as usize {
                 let base = tile.scratch_base(e, wave, fi, fj);
@@ -728,7 +863,7 @@ impl MicroTile {
                     role: FragmentRole::Accumulator,
                     dtype: tile.wmma_dtype(),
                     shape: FragmentTile::shape(),
-                    array,
+                    array: scratch.array,
                     base: copy(base),
                     major: FragmentMajor::Row,
                     stride: FRAGMENT_EDGE as u32,
@@ -984,14 +1119,42 @@ impl FragmentTile {
                     copy(origin),
                     cu(f * FRAGMENT_EDGE),
                 );
-                let base = match operand.major {
-                    StagedMajor::X => {
-                        let by_x = bin(e, Ty::Usize, BinOp::Mul, copy(x), cu(operand.stride));
-                        bin(e, Ty::Usize, BinOp::Add, copy(by_x), k.clone())
+                let base = if operand.packed_u32 {
+                    debug_assert_eq!(operand.major, StagedMajor::X);
+                    debug_assert_eq!(operand.stride % 2, 0);
+                    let word_stride = operand.stride / 2;
+                    let by_x = bin(e, Ty::Usize, BinOp::Mul, copy(x), cu(word_stride));
+                    let k_words = match &k {
+                        Operand::Const(Constant::Usize(v)) => {
+                            debug_assert_eq!(v % 2, 0);
+                            cu(*v as usize / 2)
+                        }
+                        _ => {
+                            let half_k = bin(e, Ty::Usize, BinOp::Div, k.clone(), cu(2));
+                            copy(half_k)
+                        }
+                    };
+                    let within = bin(e, Ty::Usize, BinOp::Add, copy(by_x), k_words);
+                    if operand.offset == 0 {
+                        within
+                    } else {
+                        bin(e, Ty::Usize, BinOp::Add, copy(within), cu(operand.offset))
                     }
-                    StagedMajor::K => {
-                        let by_k = bin(e, Ty::Usize, BinOp::Mul, k.clone(), cu(operand.stride));
-                        bin(e, Ty::Usize, BinOp::Add, copy(by_k), copy(x))
+                } else {
+                    let within = match operand.major {
+                        StagedMajor::X => {
+                            let by_x = bin(e, Ty::Usize, BinOp::Mul, copy(x), cu(operand.stride));
+                            bin(e, Ty::Usize, BinOp::Add, copy(by_x), k.clone())
+                        }
+                        StagedMajor::K => {
+                            let by_k = bin(e, Ty::Usize, BinOp::Mul, k.clone(), cu(operand.stride));
+                            bin(e, Ty::Usize, BinOp::Add, copy(by_k), copy(x))
+                        }
+                    };
+                    if operand.offset == 0 {
+                        within
+                    } else {
+                        bin(e, Ty::Usize, BinOp::Add, copy(within), cu(operand.offset))
                     }
                 };
                 let fragment = e.fresh(

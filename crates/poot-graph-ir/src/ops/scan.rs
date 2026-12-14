@@ -3,8 +3,38 @@
 
 use super::{
     Builder, BuilderError, ElementwiseBinOp, ElementwiseUnOp, Requirement, Scalar, Traced,
-    decay_mask_from_cumlog, repeat_kv, repeat_kv_tiled,
+    repeat_kv, repeat_kv_tiled,
 };
+
+/// Build a data-dependent decay-causal mask for gated linear attention from per-step gates.
+pub fn decay_mask_from_gates(
+    b: &Builder,
+    gates: Traced,
+    tril: Traced,
+    h: usize,
+    l: usize,
+) -> Result<Traced, BuilderError> {
+    let lg = b.unary(ElementwiseUnOp::Log, gates)?;
+    let lg_col = b.reshape(lg, vec![1, h, l, 1])?;
+    let cumlog = b.matmul(tril, lg_col)?;
+    decay_mask_from_cumlog(b, cumlog, tril, h, l)
+}
+
+/// The decay mask of a prefix sum of log gates already formed: `exp(cumlog[t] - cumlog[j])` on and
+/// below the diagonal and `0` above.
+pub fn decay_mask_from_cumlog(
+    b: &Builder,
+    cumlog: Traced,
+    tril: Traced,
+    h: usize,
+    l: usize,
+) -> Result<Traced, BuilderError> {
+    let cum_row = b.reshape(cumlog, vec![1, h, 1, l])?;
+    let diff = b.binary(ElementwiseBinOp::Sub, cumlog, cum_row)?;
+    let diff = b.binary(ElementwiseBinOp::Mul, diff, tril)?;
+    let prod = b.unary(ElementwiseUnOp::Exp, diff)?;
+    b.binary(ElementwiseBinOp::Mul, prod, tril)
+}
 
 /// Prefill (whole-prompt) linear attention (card 038), the parallel quadratic form of the decode
 /// recurrence `poot_blocks::recurrence::gated_linear_attention_step`. The recurrence `o_t = q_t @ sum_{j<=t} decay^(t-j) k_j^T v_j`

@@ -16,14 +16,7 @@ use poot_graph_ir::ValueTable;
 ///
 /// The rest of the value table is preserved (dead entries are harmless); the eqn list shrinks and the
 /// output is remapped to its canonical value.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        unreachable_pub,
-        reason = "ADR-0113: `pub` only so the test-support re-export in lib.rs can name it; no production path leaves the crate"
-    )
-)]
-pub fn cse(g: &Graph) -> Result<Graph, EditError> {
+pub(crate) fn cse(g: &Graph) -> Result<Graph, EditError> {
     let mut remap: HashMap<ValueId, ValueId> = HashMap::new(); // old value id -> canonical id
     let mut computed: HashMap<ComputedConst, ValueId> = HashMap::new();
     for (id, value) in g.values().iter_enumerated() {
@@ -74,14 +67,7 @@ pub fn cse(g: &Graph) -> Result<Graph, EditError> {
 
 /// Dead-code elimination: drop eqns whose output is never (transitively) used by the graph output.
 /// Eqns are topologically ordered, so a single reverse liveness sweep suffices.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        unreachable_pub,
-        reason = "ADR-0113: `pub` only so the test-support re-export in lib.rs can name it; no production path leaves the crate"
-    )
-)]
-pub fn dce(g: &Graph) -> Result<Graph, EditError> {
+pub(crate) fn dce(g: &Graph) -> Result<Graph, EditError> {
     dce_with_roots(g, &[])
 }
 

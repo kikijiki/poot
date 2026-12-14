@@ -1,5 +1,5 @@
 use super::select::{DeviceFacts, pick_device};
-use crate::driver::AshResourceDispatch;
+use crate::driver::dispatch_handle;
 use crate::features::DeviceFeatures;
 use crate::util::c_char_text;
 use crate::validation::Validation;
@@ -231,7 +231,7 @@ impl VulkanContext {
             instance,
             entry,
             queue,
-            Arc::new(AshResourceDispatch),
+            dispatch_handle::ash(),
             validation,
             options.wait_timeout,
         ));

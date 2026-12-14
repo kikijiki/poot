@@ -6,7 +6,7 @@
 use poot_graph_ir::OpKind;
 use poot_graph_plan::test_support::compile_single;
 use poot_graph_plan::{
-    CompileLimits, CompileOptions, KernelChoice, Program, Target, compile, routed_expert_sites,
+    CompileLimits, CompileOptions, KernelChoice, Program, Target, compile, routed_step_demand,
 };
 use poot_kernelgen::{ContractionSpec, KernelRequest};
 use poot_models::model::StepSpec;
@@ -146,11 +146,11 @@ fn routed_expert_prefill_runs_the_full_pipeline_on_every_preset() {
     let (prefill, map, store) = granitemoe_step_and_weights(4);
     let decode = granitemoe_step(1);
     assert!(
-        !routed_expert_sites(&prefill).is_empty(),
+        routed_step_demand(&prefill).unwrap() > 0,
         "prefill has a site"
     );
     assert!(
-        !routed_expert_sites(&decode).is_empty(),
+        routed_step_demand(&decode).unwrap() > 0,
         "a decode step's router is a site as well: the pool pages it"
     );
 
@@ -208,8 +208,9 @@ fn every_moe_family_prefill_has_routed_expert_sites_and_runs_every_pass_on_rocm(
     };
     for (family, variant) in MOE_FAMILIES {
         let prefill = registered_step_and_weights(family, variant, 4).0;
+        let has_routed_site = !matches!(routed_step_demand(&prefill), Ok(0));
         assert!(
-            !routed_expert_sites(&prefill).is_empty(),
+            has_routed_site,
             "{family}: the prefill finds no routed-expert site"
         );
         let staged = compile_single(&prefill, rocm, &REPLAY)
@@ -267,7 +268,7 @@ fn qwen3next_prefill_tiles_its_routers_and_runs_every_pass_on_every_preset() {
     ];
     let (prefill, map, store) = registered_step_and_weights("qwen3next", None, TOKENS);
     assert!(
-        !routed_expert_sites(&prefill).is_empty(),
+        routed_step_demand(&prefill).unwrap() > 0,
         "the prefill's routers contract several rows"
     );
     let decode = registered_step_and_weights("qwen3next", None, 1).0;

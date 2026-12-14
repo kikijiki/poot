@@ -545,25 +545,44 @@ fn spirv_fixture_target() -> Target {
     }
 }
 
-/// One equation's plan and the kernel choice behind it, planned for a single device with no strided views
-/// (the planner entry point `compile` itself drives per equation). Planner-selection tests assert on the
-/// choice, never on the plan's opaque key.
+#[derive(Debug)]
+struct CompiledEqn {
+    program: poot_graph_plan::Program,
+    out: poot_graph_ir::ValueId,
+}
+
+impl CompiledEqn {
+    fn plan_and_choice(&self) -> (&poot_graph_plan::Plan, &poot_graph_plan::KernelChoice) {
+        let (eqn, plan) = self
+            .program
+            .planned()
+            .find(|(e, _)| e.out == self.out)
+            .or_else(|| self.program.planned().last())
+            .expect("the compiled graph has a planned equation");
+        (plan, self.program.kernel_choice(eqn))
+    }
+}
+
+/// One equation's plan and the kernel choice behind it, routed through `compile`. Planner-selection
+/// tests assert on the choice, never on the plan's opaque key.
 fn plan_eqn_with_choice(
     g: &poot_graph_ir::Graph,
     eqn: &poot_graph_ir::Eqn,
     backend: poot_target::Backend,
     caps: &poot_target::DeviceCaps,
-) -> Result<(poot_graph_plan::Plan, poot_graph_plan::KernelChoice), poot_graph_plan::PlanError> {
-    poot_graph_plan::plan_eqn_choice(
-        g,
-        eqn,
-        &Target::Gpu {
-            backend,
-            caps: *caps,
-        },
-        &std::collections::HashMap::new(),
-        &poot_graph_plan::test_support::roomy_body_limits(),
-        None,
-    )
-    .map(|planned| (planned.plan, planned.choice))
+) -> Result<CompiledEqn, poot_graph_plan::PlanError> {
+    let target = Target::Gpu {
+        backend,
+        caps: *caps,
+    };
+    let options = poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
+        .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact);
+    match poot_graph_plan::compile(g, &target, &options) {
+        Ok(program) => Ok(CompiledEqn {
+            program,
+            out: eqn.out,
+        }),
+        Err(poot_graph_plan::CompileError::Plan(err)) => Err(*err),
+        Err(other) => panic!("expected a plan result from compile, got {other:?}"),
+    }
 }

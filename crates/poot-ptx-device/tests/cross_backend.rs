@@ -1244,14 +1244,14 @@ fn sample_token_gumbel_topp_only_excludes_untruncated_winner_ptx_matches_cpu() {
     assert_eq!(got, vec![3, -1]);
 }
 
-/// A `Gather` over an I32 const table whose words need all 32 bits ([`poot_eval::test_support::i32_table_gather`])
+/// A `Gather` over an I32 const table whose words need all 32 bits ([`poot_executor_parity::i32_table_gather`])
 /// returns the table's words exactly on PTX: the table is stored as raw I32.
 ///
 /// Mutation: type the I32 table through `Ty::F32` in `movement_storage`; the output is the table rounded
 /// through F32 and this row goes red.
 #[test]
 fn i32_table_gather_is_exact_beyond_f32_ptx() {
-    use poot_eval::test_support::i32_table_gather as fixture;
+    use poot_executor_parity::i32_table_gather as fixture;
 
     let Some(mut ptx) = try_ptx() else {
         return;
@@ -1268,7 +1268,7 @@ fn i32_table_gather_is_exact_beyond_f32_ptx() {
 // (Z5), and the only way to make it non-zero is to run a real donating/committing step first. Building
 // a generic priming entry for that is more than this card's scope. The bug class itself (an I32
 // `Slot::Pos` value that is both a Gather index and feeds another use) is still covered cross-backend by
-// `i32_slot_gather_variants_compiled_match_cpu_bit_exact` on wgpu/ROCm (`poot_eval::test_support::
+// `i32_slot_gather_variants_compiled_match_cpu_bit_exact` on wgpu/ROCm (`poot_executor_parity::
 // i32_slot_gather`, shared ground truth); only PTX's own row is missing until the contract gains a
 // seeding primitive or a priming-step pattern.
 
