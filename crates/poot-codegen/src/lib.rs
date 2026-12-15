@@ -16,7 +16,8 @@
 //! # The process environment
 //!
 //! `environment.rs` is the one file of this crate that reads the process environment: the compiler's tools
-//! (`POOT_LLC`, `POOT_AIE_LLC`, `POOT_AIE_IRON`, `POOT_AMD_CLANG`, `POOT_ROCM_DEVICE_LIBS`) and the cache location
+//! (`POOT_LLC`, `POOT_OPT`, `POOT_AIE_LLC`, `POOT_AIE_IRON`, `POOT_AMD_CLANG`, `POOT_ROCM_DEVICE_LIBS`) and the
+//! cache location
 //! (`POOT_KERNEL_CACHE`, `POOT_KERNEL_CACHE_DIR`, `XDG_CACHE_HOME`, `HOME`). They resolve a tool's path or the
 //! cache's place on the machine, never what a kernel computes: `epoch` folds the resolved tool and its version
 //! into every cache key, so a different tool never serves another tool's artifact. Everything else takes them as
@@ -48,7 +49,7 @@ pub use cache::{
     ArtifactTooLarge, CacheEnv, CachedArtifact, KernelCache, KernelId, KernelKey, WorkDir,
     epoch as kernel_cache_epoch, record_entry_use, verdict_compiler_dir, verdict_entry_name,
 };
-pub use emit::{AIE_CORE_PROLOGUE, emit_llvm_ir};
+pub use emit::{AIE_CORE_PROLOGUE, emit_llvm_ir, nvptx_dynamic_shared_bytes};
 pub use handle::{
     ArtifactMismatch, CompiledArtifact, NoBodyTarget, NotAByteTarget, compile_kernel,
     kernel_handle, try_arg_schema,
@@ -202,6 +203,37 @@ impl CodegenTarget {
             ],
         }
     }
+    /// The `opt` middle-end pass arguments run ahead of `llc` for this target, or `None` when the
+    /// target invokes its own middle-end optimizer (`AmdGcn` uses `clang -O2`) or lowers directly (`AieCore`).
+    ///
+    /// `Nvptx` runs the full `default<O2>` pipeline. `SpirvVulkan` runs the CFG-preserving scalar/loop
+    /// middle-end subset (`mem2reg`, `reassociate`, `bdce`, `dse`, `adce`, and `loop-mssa(licm)`), omitting:
+    /// - `instcombine` / `sroa`: LLVM 22's `instcombine` rewrites `bitcast i32 -> float` + `store float` into
+    ///   type-punned `store i32` on `[0 x float]` `spirv.VulkanBuffer` pointers, causing LLVM's
+    ///   `SPIRVLegalizePointerCast::storeArrayFromVector` to SIGSEGV (`subgroup_shuffle_xor_f32`);
+    /// - `instsimplify` / `loop-instsimplify` / `early-cse` / `sccp` / `gvn`: LLVM 22's `InstructionSimplify`
+    ///   folds zero-index GEPs (`getelementptr [N x T], ptr addrspace(3) @lds, 0, 0`) back to the `[N x T]`
+    ///   array pointer, which violates SPIR-V `OpCooperativeMatrixLoadKHR`'s scalar/vector pointer requirement,
+    ///   crashes LLVM 22's `SPIRV legalize bitcast pass` inside `FunctionType::get` on bitcast/fence kernels,
+    ///   and causes `gvn`/`early-cse` to miscompile cooperative-matrix loads across workgroup barriers;
+    /// - `indvars`: narrows induction-variable expressions to `i8`, causing LLVM 22's SPIR-V backend to emit
+    ///   width-mismatched `OpShiftLeftLogical %uchar %uint %uchar_4` (`qwen3_4b_q4k_gate_up_comb` `spirv-val`);
+    /// - `slp-vectorizer` / `vector-combine`: vectorizing accesses on scalar `[0 x T]` `spirv.VulkanBuffer`
+    ///   pointers hits the same `SPIRVLegalizePointerCast` crash;
+    /// - `simplifycfg` / `jump-threading` / `loop-rotate` / `loop-deletion`: CFG-mutating passes break
+    ///   `structurize.rs`'s structured SPIR-V CFG and convergent barrier placement (`loop-deletion` triggers
+    ///   `Selection must be structured` under `POOT_VULKAN_VALIDATION=1` in `expert_grouping_is_block_aligned`).
+    pub fn opt_args(&self) -> Option<Vec<String>> {
+        match self {
+            CodegenTarget::Nvptx => Some(vec!["-passes=default<O2>".into()]),
+            CodegenTarget::SpirvVulkan => Some(vec![
+                "-passes=function(mem2reg,reassociate,bdce,dse,adce,loop-mssa(licm),dse,adce)"
+                    .into(),
+            ]),
+            CodegenTarget::AieCore | CodegenTarget::AmdGcn(_) => None,
+        }
+    }
+
     fn output_ext(&self) -> &'static str {
         match self {
             CodegenTarget::Nvptx => "ptx",
@@ -270,6 +302,16 @@ pub enum CodegenError {
         /// Name of the environment variable that should name the tool.
         variable: &'static str,
     },
+    /// `opt` ran and exited unsuccessfully.
+    #[error("opt failed for {target:?} (status {status}):\n{stderr}")]
+    Opt {
+        /// The target `opt` was optimizing for.
+        target: CodegenTarget,
+        /// `opt`'s exit status as the process library renders it.
+        status: String,
+        /// `opt`'s captured standard error.
+        stderr: String,
+    },
     /// `llc` ran and exited unsuccessfully.
     #[error("llc failed for {target:?} (status {status}):\n{stderr}")]
     Llc {
@@ -311,6 +353,9 @@ pub fn compile(
 pub struct Toolchain {
     /// `$POOT_LLC` or `llc` on PATH: lowers SPIR-V and PTX.
     llc: String,
+    /// `$POOT_OPT`, sibling `opt` beside `$POOT_LLC`, or `opt` on PATH: runs middle-end `-O2` passes
+    /// ahead of `llc` for NVPTX and SPIR-V.
+    opt: String,
     /// `$POOT_AIE_LLC`: Peano, a separate llc fork from the system LLVM. There is no fallback: the system
     /// llc cannot lower `aie2p`, so an unset variable is a typed missing-toolchain error.
     aie_llc: Option<String>,
@@ -335,13 +380,33 @@ impl Toolchain {
     /// without mutating the process's.
     pub fn from_env_with(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let llc = lookup("POOT_LLC").unwrap_or_else(|| "llc".to_string());
+        let opt = lookup("POOT_OPT")
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let llc_path = Path::new(&llc);
+                let parent = llc_path.parent()?;
+                if parent.as_os_str().is_empty() {
+                    return None;
+                }
+                let sibling = llc_path.with_file_name("opt");
+                sibling
+                    .is_file()
+                    .then(|| sibling.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "opt".to_string());
         Toolchain {
             aie_llc: lookup("POOT_AIE_LLC"),
             aie_iron: lookup("POOT_AIE_IRON"),
             llc,
+            opt,
             amd_clang: lookup("POOT_AMD_CLANG"),
             rocm_device_libs: lookup("POOT_ROCM_DEVICE_LIBS"),
         }
+    }
+
+    /// The `opt` binary for middle-end optimization passes.
+    pub(crate) fn opt_binary(&self) -> &str {
+        &self.opt
     }
 
     /// `$POOT_AIE_LLC`, the Peano `llc`, when set.
@@ -414,11 +479,28 @@ fn lower(
     let (ll_path, tmp_out) = compile_scratch_paths(out, std::process::id(), nonce);
 
     // Resolve the tool before writing anything, so a missing toolchain leaves no scratch behind.
-    let tool = tool_command(target, toolchain, &ll_path, &tmp_out)?;
+    let opt_args = target.opt_args();
+    let opt_path = opt_args.as_ref().map(|_| ll_path.with_extension("opt.bc"));
+    let llc_input = opt_path.as_deref().unwrap_or(&ll_path);
+    let tool = tool_command(target, toolchain, llc_input, &tmp_out)?;
     std::fs::write(&ll_path, ir)?;
+    if let (Some(opt_args), Some(opt_out)) = (opt_args, opt_path.as_deref()) {
+        let mut opt_cmd = Command::new(toolchain.opt_binary());
+        opt_cmd.args(opt_args).arg(&ll_path).arg("-o").arg(opt_out);
+        let opt_res = run_opt(opt_cmd, target);
+        let _ = std::fs::remove_file(&ll_path);
+        if let Err(e) = opt_res {
+            let _ = std::fs::remove_file(opt_out);
+            let _ = std::fs::remove_file(&tmp_out);
+            return Err(e);
+        }
+    }
     let llc_res = run_tool(tool, target);
-    // Always drop the .ll scratch so it does not accumulate.
+    // Always drop scratch files so they do not accumulate.
     let _ = std::fs::remove_file(&ll_path);
+    if let Some(opt_out) = opt_path.as_deref() {
+        let _ = std::fs::remove_file(opt_out);
+    }
     if let Err(e) = llc_res {
         let _ = std::fs::remove_file(&tmp_out);
         return Err(e);
@@ -505,6 +587,18 @@ fn tool_command(
     }
     cmd.arg(ll).arg("-o").arg(out);
     Ok(cmd)
+}
+
+fn run_opt(mut tool: Command, target: CodegenTarget) -> Result<(), CodegenError> {
+    let output = tool.output()?;
+    if !output.status.success() {
+        return Err(CodegenError::Opt {
+            target,
+            status: output.status.to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn run_tool(mut tool: Command, target: CodegenTarget) -> Result<(), CodegenError> {

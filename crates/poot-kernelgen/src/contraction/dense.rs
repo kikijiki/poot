@@ -163,13 +163,48 @@ pub(crate) fn dense_tiled_contraction(
     };
     let rows_aligned = k.is_multiple_of(lane.per_word());
     let word_aligned = rows_aligned && launch.run().is_multiple_of(lane.per_word());
+    let word_align = if word_aligned {
+        let k_words = k / lane.per_word();
+        let run_words = launch.run() / lane.per_word();
+        let k_pow = 1usize << k_words.trailing_zeros().min(2);
+        let run_pow = 1usize << run_words.trailing_zeros().min(2);
+        k_pow.min(run_pow)
+    } else {
+        1
+    };
+    let direct_packed_words = launch.packed_lds()
+        && launch.whole_rounds()
+        && word_aligned
+        && lane.per_word() == 2
+        && matches!(
+            launch.micro(),
+            crate::microtile::MicroTile::Fragment(tile) if spec.read.weight_stored == Some(tile.dtype)
+        );
     Ok(match weight {
+        DenseTiledWeight::Nk(_) if direct_packed_words => tiled_body(
+            spec,
+            launch,
+            TiledWeight::PackedWords {
+                weight: weight_buffer,
+                word_align,
+            },
+        ),
         DenseTiledWeight::Nk(_) => tiled_body(
             spec,
             launch,
             TiledWeight::Rows(&mut |e, _step, row, k0, count, k, _weight_rows| {
                 let first = row_run_start(e, row, k0, k);
-                lane.emit_run(e, conversions, weight_buffer, first, count, word_aligned)
+                lane.emit_run_aligned(
+                    e,
+                    conversions,
+                    weight_buffer,
+                    first,
+                    count,
+                    crate::helpers::RunAlign {
+                        word_aligned,
+                        word_align,
+                    },
+                )
             }),
         ),
         DenseTiledWeight::KnF32 => tiled_body(

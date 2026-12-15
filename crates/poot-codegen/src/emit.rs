@@ -15,6 +15,49 @@ use poot_kernel_ir::{
 
 use crate::{AieCoreGap, CodegenTarget, EmitError, EmitRefusal, PlaceAccess};
 
+/// Static `.shared` byte ceiling per CUDA block (48 KiB). NVPTX kernels whose 16-byte-aligned
+/// `workgroup_locals` footprint exceeds this emit `@__poot_dyn_lds` (`.extern .shared .align 16 .b8`)
+/// and request opt-in dynamic shared memory at launch.
+pub(crate) const NVPTX_STATIC_SHARED_LIMIT: u32 = 49_152;
+
+fn lds_elem_bytes(ty: &Ty) -> u64 {
+    match ty {
+        Ty::Bool => 1,
+        Ty::F16 | Ty::BF16 => 2,
+        Ty::I32 | Ty::U32 | Ty::F32 => 4,
+        Ty::F64 | Ty::Usize => 8,
+        Ty::Vec { elem, lanes } => lds_elem_bytes(elem).saturating_mul(u64::from(*lanes)),
+        Ty::Unit | Ty::Ref { .. } | Ty::Slice(_) | Ty::Array { .. } | Ty::Fragment(_) => 4,
+    }
+}
+
+/// Deterministic 16-byte-aligned byte offsets for each `workgroup_locals` declaration of `body`, and the
+/// total 16-byte-aligned byte size.
+pub(crate) fn nvptx_lds_layout(body: &Body) -> (Vec<u64>, u64) {
+    let mut offsets = Vec::with_capacity(body.workgroup_locals.len());
+    let mut cursor = 0u64;
+    for decl in &body.workgroup_locals {
+        cursor = cursor.next_multiple_of(16);
+        offsets.push(cursor);
+        let bytes = lds_elem_bytes(&decl.elem_ty).saturating_mul(u64::from(decl.len));
+        cursor = cursor.saturating_add(bytes);
+    }
+    let total = cursor.next_multiple_of(16);
+    (offsets, total)
+}
+
+/// Dynamic shared-memory bytes required by `body` on NVPTX: `0` when the 16-byte-aligned sum of
+/// `workgroup_locals` fits within the 48 KiB (`49_152` B) static `.shared` limit, otherwise the total
+/// 16-byte-aligned byte size matching `@__poot_dyn_lds`.
+pub fn nvptx_dynamic_shared_bytes(body: &Body) -> u32 {
+    let (_, total) = nvptx_lds_layout(body);
+    if total <= u64::from(NVPTX_STATIC_SHARED_LIMIT) {
+        0
+    } else {
+        u32::try_from(total).expect("NVPTX dynamic shared-memory footprint fits u32")
+    }
+}
+
 /// Body -> target-shaped textual LLVM IR. A `Rvalue::BinaryOpNoContract` is marked in the IR itself, per
 /// target (see `Emitter::emit_binop_no_contract`), so the text alone carries every marker `compile_with`'s
 /// post-processing needs.

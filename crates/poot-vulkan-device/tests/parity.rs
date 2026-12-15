@@ -1033,3 +1033,15 @@ fn wide_vectorized_movement_and_elementwise_match_cpu_on_vulkan() {
         assert_eq!(&got[dst_off..dst_off + 1024], &a[src_off..src_off + 1024]);
     }
 }
+
+/// POOT-1761 SC-001 (Vulkan): chunkwise `C = 64` UT/WY `FragmentTiled` `OpKind::Scan(DeltaRule)`
+/// prefill at `L in {64, 100, 512, 1024, 2048}` (`D = 128, H_k = 16, H_v = 48` and small dims,
+/// including padded tails and 2-step carried state) matches token-by-token `delta_rule_step` and
+/// streaming `ScanKernel::DeltaRule` within `1e-4` abs/rel under Vulkan validation.
+#[test]
+fn chunkwise_delta_rule_scan_matches_reference_on_vulkan() {
+    let Some((mut exec, target)) = vulkan() else {
+        return;
+    };
+    poot_executor_parity::scan::check_delta_rule_chunked_sc001(exec.as_mut(), target);
+}

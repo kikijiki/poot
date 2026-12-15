@@ -52,6 +52,7 @@
 //!         args: Vec::new().into(),
 //!         has_trap: false,
 //!         index_width: poot_kernel_ir::IndexWidth::Native,
+//!         dynamic_shared_bytes: 0,
 //!     }
 //! }
 //! ```

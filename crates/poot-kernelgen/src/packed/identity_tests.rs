@@ -70,6 +70,11 @@
 //! Re-recorded for POOT-1706 (the `split` matmul precision is gone): the 35 `fragment_tiled_split_bf16` rows are replaced
 //! by `fragment_tiled_narrow_bf16` rows, the fragment-tiled body at the precision that remains, and no other row
 //! changed, so every other format and schedule emits the kernel it did.
+//!
+//! Re-recorded for POOT-1759 (128-bit `VectorLoad` activation staging + packed `Ty::U32` fragment LDS): the 140 tiled
+//! rows (`register_tiled`, `register_tiled_indexed`, `register_tiled_narrow_f16`, and `fragment_tiled_narrow_bf16`
+//! across all 35 formats) now load aligned activation runs via `Rvalue::VectorLoad` and pack even-run fragment tiles
+//! into `Ty::U32` LDS words. Every Gemv, `row_gather`, and `run_sharing` row (315 of 455) is byte-identical.
 
 use poot_graph_ir::{FragmentDtype, OperandPrecision};
 use poot_quant::WeightFormat;

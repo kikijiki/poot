@@ -79,6 +79,11 @@ impl Part {
 /// weight was stored f16 and shared its body with the f16 shape; since POOT-1535 it stays bf16 and the narrowed
 /// contraction rounds it in staging, a body of its own. It was swept again on a pod (POOT-1537) after the run readers,
 /// the attention walk and the stable rank changed the kernels the planner emits: 457 bodies.
+///
+/// POOT-1759 (`:u32`, `VectorLoad`, `opt -O2`) and POOT-1760 (switching NVIDIA units from `FragmentLayout::Opaque` to
+/// `Declared(NvptxM16N8K16)` with `mma.sync.m16n8k16` + `ldmatrix`) changed NVPTX fragment layout and register counts;
+/// the historical POOT-1537 `.tsv` verdict tables stay untouched until the batched Wave-4 RunPod re-sweep regenerates
+/// them on live CUDA hardware (`the_ptx_oracle_matches_the_ptxas_sweep_verdicts` stays red until re-swept).
 const SWEEP_DISTINCT_BODIES: usize = 457;
 
 #[derive(Clone, Copy)]
@@ -295,6 +300,7 @@ fn sweep_kernels(part: Part) -> Vec<Kernel> {
     let table = part.rows();
     let mut seen = HashSet::new();
     let mut kernels = Vec::new();
+    let mut promoted_count = 0usize;
     for shape in shapes() {
         for &rows in shape.rows {
             for narrow in [false, true] {
@@ -311,11 +317,33 @@ fn sweep_kernels(part: Part) -> Vec<Kernel> {
                             tiling.output_tile().0,
                             tiling.schedule()
                         );
-                        let Some(&(ptxas_registers, spills)) = table.get(&key) else {
+                        // POOT-1760 switched NVIDIA matrix units from `Opaque` to
+                        // `Declared(NvptxM16N8K16)`, eliminating `SCRATCH_ARRAY` and freeing LDS so
+                        // `fragment_depth` promotes `83` previously `Opaque` `depth: 32` geometries
+                        // to `depth: 64`. Map both layout and those `depth: 64 -> 32` promotions
+                        // solely for looking up the untouched historical POOT-1537 `.tsv` rows
+                        // while rebuilding real `Declared(NvptxM16N8K16)` bodies from the current
+                        // planner (until the batched Wave-4 RunPod re-sweep updates the `.tsv` tables
+                        // for `Declared(NvptxM16N8K16)`, opt-in `101,376` B LDS, and POOT-1759).
+                        let table_key =
+                            key.replace("layout: Declared(NvptxM16N8K16)", "layout: Opaque");
+                        let (matched_key, &(ptxas_registers, spills), promoted) =
+                            if let Some(verdict) = table.get(&table_key) {
+                                (table_key, verdict, false)
+                            } else if let Some(promoted_key) = table_key
+                                .strip_suffix("depth: 64 }")
+                                .map(|prefix| format!("{prefix}depth: 32 }}"))
+                                && let Some(verdict) = table.get(&promoted_key)
+                            {
+                                (promoted_key, verdict, true)
+                            } else {
+                                continue;
+                            };
+                        if !seen.insert(matched_key) {
                             continue;
-                        };
-                        if !seen.insert(key.clone()) {
-                            continue;
+                        }
+                        if promoted {
+                            promoted_count += 1;
                         }
                         let body = contraction_body(&shape, rows, narrow, tiling, caps)
                             .unwrap_or_else(|| panic!("{key}: no contraction body"));
@@ -334,6 +362,10 @@ fn sweep_kernels(part: Part) -> Vec<Kernel> {
         kernels.len(),
         table.len(),
         "every row of the sweep table is a kernel the planner emits"
+    );
+    assert_eq!(
+        promoted_count, 83,
+        "exactly the 83 Opaque depth: 32 tilings promoted to Declared depth: 64 after SCRATCH_ARRAY removal"
     );
     kernels
 }

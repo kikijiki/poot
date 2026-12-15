@@ -1133,7 +1133,7 @@ impl RegisterTiling {
             )
     }
 
-    fn run(self) -> RunLength {
+    pub(crate) fn run(self) -> RunLength {
         self.run
     }
 

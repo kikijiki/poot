@@ -8,10 +8,10 @@ use poot_graph_plan::test_support::{gpu_backend, gpu_caps};
 use poot_ptx_device::PtxDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
-use poot_target::{Backend, FragmentDtype, FragmentLayout, Queried, SubgroupSupport};
+use poot_target::{Backend, FragmentDtype, FragmentLayout, LaneMap, Queried, SubgroupSupport};
 
 /// A live device reports positive workgroup limits, a fixed 32-lane warp, and the matrix units of its compute
-/// capability (never `Unknown`): on an sm_80+ part opaque bf16 and f16 fragments across 32 lanes.
+/// capability (never `Unknown`): on an sm_80+ part declared `NvptxM16N8K16` bf16 and f16 fragments across 32 lanes.
 ///
 /// Mutation: report `Queried::Unknown` from `caps_from_attributes`; the matrix-unit assertion goes red.
 /// Owed on a pod (POOT-1431): this box has no NVIDIA device.
@@ -43,10 +43,10 @@ fn a_live_ptx_device_reports_its_workgroup_subgroup_and_matrix_caps() {
         "sm_80+ has bf16 and f16 wmma fragments"
     );
     assert!(
-        units
-            .iter()
-            .all(|c| c.layout == FragmentLayout::Opaque && c.subgroup == 32),
-        "the wmma API's fragment layout is opaque, held across a 32-lane warp: {units:?}"
+        units.iter().all(|c| {
+            c.layout == FragmentLayout::Declared(LaneMap::NvptxM16N8K16) && c.subgroup == 32
+        }),
+        "sm_80+ uses declared paired m16n8k16 fragments across a 32-lane warp: {units:?}"
     );
 }
 

@@ -477,6 +477,13 @@ pub enum WeightLayout {
 /// planned `poot_target::BufferStorage` (Card 1007). A request names the storage, and [`WeightLane::of`] is the
 /// one place that storage becomes a parameter type and a read, so a body can never read a weight in a storage the
 /// plan did not choose.
+/// Proven alignment of a contiguous run read by [`WeightLane::emit_run_aligned`].
+#[derive(Clone, Copy)]
+pub(crate) struct RunAlign {
+    pub(crate) word_aligned: bool,
+    pub(crate) word_align: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WeightLane {
     /// One f32 per element ([`BufferStorage::f32`]).
@@ -595,8 +602,39 @@ impl WeightLane {
         count: usize,
         word_aligned: bool,
     ) -> Vec<Local> {
-        let loaded = self.emit_run_load(e, weight, first, count, word_aligned);
-        self.emit_run_decode(e, conversions, weight, count, word_aligned, &loaded)
+        self.emit_run_aligned(
+            e,
+            conversions,
+            weight,
+            first,
+            count,
+            RunAlign {
+                word_aligned,
+                word_align: 1,
+            },
+        )
+    }
+
+    /// [`Self::emit_run`] when the caller also proves `first / per_word` is a multiple of `align.word_align` words
+    /// (a power of two), enabling 64-bit or 128-bit [`Rvalue::VectorLoad`] reads.
+    pub(crate) fn emit_run_aligned(
+        self,
+        e: &mut Emit,
+        conversions: RoundingConversions,
+        weight: Local,
+        first: Local,
+        count: usize,
+        align: RunAlign,
+    ) -> Vec<Local> {
+        let loaded = self.emit_run_load_aligned(
+            e,
+            weight,
+            first,
+            count,
+            align.word_aligned,
+            align.word_align,
+        );
+        self.emit_run_decode(e, conversions, weight, count, align.word_aligned, &loaded)
     }
 
     /// The loads of [`Self::emit_run`]'s run, apart from its decode: the f32 elements of an f32 lane, the words of
@@ -611,14 +649,22 @@ impl WeightLane {
         count: usize,
         word_aligned: bool,
     ) -> Vec<Local> {
+        self.emit_run_load_aligned(e, weight, first, count, word_aligned, 1)
+    }
+
+    /// [`Self::emit_run_load`] using widest proven [`Rvalue::VectorLoad`] up to `word_align` words (power of two).
+    pub(crate) fn emit_run_load_aligned(
+        self,
+        e: &mut Emit,
+        weight: Local,
+        first: Local,
+        count: usize,
+        word_aligned: bool,
+        word_align: usize,
+    ) -> Vec<Local> {
         let per_word = self.per_word();
         if per_word == 1 {
-            return (0..count)
-                .map(|j| {
-                    let idx = emit::bin(e, Ty::Usize, BinOp::Add, emit::copy(first), emit::cu(j));
-                    e.let_(Ty::F32, Rvalue::Use(copy(elem(weight, idx))))
-                })
-                .collect();
+            return emit_aligned_vec_loads(e, weight, first, count, Ty::F32, word_align);
         }
         if !word_aligned {
             return vec![first];
@@ -631,18 +677,7 @@ impl WeightLane {
             emit::copy(first),
             emit::cu(per_word),
         );
-        (0..count / per_word)
-            .map(|w| {
-                let idx = emit::bin(
-                    e,
-                    Ty::Usize,
-                    BinOp::Add,
-                    emit::copy(first_word),
-                    emit::cu(w),
-                );
-                e.let_(Ty::U32, Rvalue::Use(copy(elem(weight, idx))))
-            })
-            .collect()
+        emit_aligned_vec_loads(e, weight, first_word, count / per_word, Ty::U32, word_align)
     }
 
     /// The `count` f32 values of the run [`Self::emit_run_load`] loaded as `loaded`: both halves of each word, or
@@ -730,6 +765,65 @@ impl WeightLane {
             }
         }
     }
+}
+
+/// Load `count` contiguous elements of `elem_ty` from `buf` starting at `first`, where `first` is proven to be a
+/// multiple of `elem_align` elements (a power of two). Emits widest aligned [`Rvalue::VectorLoad`] (up to 4 lanes
+/// and [`poot_kernel_ir::BUFFER_PARAM_ALIGN`] bytes) and extracts each scalar lane in order; falls back to scalar
+/// loads when `elem_align == 1` or for trailing elements.
+pub(crate) fn emit_aligned_vec_loads(
+    e: &mut Emit,
+    buf: Local,
+    first: Local,
+    count: usize,
+    elem_ty: Ty,
+    elem_align: usize,
+) -> Vec<Local> {
+    let elem_bytes = elem_ty
+        .buffer_element_bytes()
+        .expect("emit_aligned_vec_loads requires a buffer element type")
+        as usize;
+    let max_lanes = (poot_kernel_ir::BUFFER_PARAM_ALIGN as usize / elem_bytes).min(4);
+    let mut out = Vec::with_capacity(count);
+    while out.len() < count {
+        let at = out.len();
+        let left = count - at;
+        let lanes = [4usize, 2, 1]
+            .into_iter()
+            .find(|&l| {
+                l <= max_lanes && left >= l && elem_align.is_multiple_of(l) && at.is_multiple_of(l)
+            })
+            .expect("scalar lane 1 always fits");
+        let index = if at == 0 {
+            first
+        } else {
+            emit::bin(e, Ty::Usize, BinOp::Add, emit::copy(first), emit::cu(at))
+        };
+        if lanes == 1 {
+            out.push(e.let_(elem_ty.clone(), Rvalue::Use(copy(elem(buf, index)))));
+            continue;
+        }
+        let vec_local = e.let_(
+            Ty::Vec {
+                elem: Box::new(elem_ty.clone()),
+                lanes: lanes as u32,
+            },
+            Rvalue::VectorLoad {
+                place: elem(buf, index),
+                align_bytes: (lanes * elem_bytes) as u32,
+            },
+        );
+        for lane in 0..lanes as u32 {
+            out.push(e.let_(
+                elem_ty.clone(),
+                Rvalue::VectorExtract {
+                    vector: emit::copy(vec_local),
+                    lane,
+                },
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

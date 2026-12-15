@@ -109,3 +109,16 @@ pub fn vulkan_rdna3_igpu() -> DeviceCaps {
         ..wgpu_rdna3_igpu()
     }
 }
+
+/// An RTX PRO 6000 Blackwell (`sm_120`) PTX device with opt-in dynamic shared memory (`101,376` B = 99 KiB),
+/// declared `NvptxM16N8K16` Tensor Core units, `188` SMs, and `Calibrated::SM_120`.
+pub fn ptx_sm120() -> DeviceCaps {
+    DeviceCaps {
+        lds_bytes: 101_376,
+        matrix_units: Queried::Known(MatrixUnits::nvidia((12, 0))),
+        register_file: RegisterFile::nvidia(12).map_or(Queried::Unknown, Queried::Known),
+        compute_units: Queried::Known(188),
+        perf_calibration: Calibrated::SM_120,
+        ..DeviceCaps::ptx_default()
+    }
+}

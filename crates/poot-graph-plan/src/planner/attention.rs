@@ -127,6 +127,17 @@ pub(super) fn plan(
         schedule: AttentionSchedule::Streaming { lanes, walk },
         precision: *precision,
     };
+    let longest: u64 = ids
+        .iter()
+        .map(|&id| {
+            g.aval(id)
+                .shape
+                .iter()
+                .fold(1u64, |acc, &d| acc.saturating_mul(d as u64))
+        })
+        .chain([streaming.rows().saturating_mul(dv) as u64])
+        .max()
+        .unwrap_or(0);
     // This is the GPU planner: an AIE target never reaches it (an NPU target plans through its own schedule).
     // A multi-row attention whose rows can share staged key blocks takes the tiled schedule; a decode row may
     // split its keys instead.
@@ -135,13 +146,13 @@ pub(super) fn plan(
             schedule,
             ..streaming
         };
-        return row_runs(site, tiled, backend, caps);
+        return row_runs(site, tiled, longest, backend, caps);
     }
     // The streaming and split-KV schedules are exact: a narrowed read with no matrix-unit tiling is refused.
     super::matmul::refuse_unless_exact(site, *precision)?;
     match attention_splits(&streaming, caps) {
-        None => row_runs(site, streaming, backend, caps),
-        Some(schedule) => split_kv(site, streaming, schedule, ids.len(), backend, caps),
+        None => row_runs(site, streaming, longest, backend, caps),
+        Some(schedule) => split_kv(site, streaming, schedule, ids.len(), longest, backend, caps),
     }
 }
 
@@ -205,8 +216,24 @@ fn plan_selected(
         },
         precision: attrs.precision,
     };
+    let longest: u64 = operand_types
+        .iter()
+        .map(|aval| {
+            aval.shape
+                .iter()
+                .fold(1u64, |acc, &d| acc.saturating_mul(d as u64))
+        })
+        .chain([probe.rows().saturating_mul(layout.dv) as u64])
+        .max()
+        .unwrap_or(0);
     if let Some(schedule) = attention_tiling(&probe, caps) {
-        return row_runs(site, AttentionSpec { schedule, ..probe }, backend, caps);
+        return row_runs(
+            site,
+            AttentionSpec { schedule, ..probe },
+            longest,
+            backend,
+            caps,
+        );
     }
     super::matmul::refuse_unless_exact(site, attrs.precision)?;
     let (lanes, walk) = attention_key_walk(
@@ -224,8 +251,16 @@ fn plan_selected(
     // A decode row considers `(K + 1) * ratio` positions however deep the cache is, but a few heads still leave a
     // many-CU device idle: the same split-KV rule divides the candidates.
     match attention_splits(&spec, caps) {
-        None => row_runs(site, spec, backend, caps),
-        Some(schedule) => split_kv(site, spec, schedule, operand_types.len(), backend, caps),
+        None => row_runs(site, spec, longest, backend, caps),
+        Some(schedule) => split_kv(
+            site,
+            spec,
+            schedule,
+            operand_types.len(),
+            longest,
+            backend,
+            caps,
+        ),
     }
 }
 
@@ -254,11 +289,18 @@ fn kv_lane(site: &Site<'_>, dtypes: &[DType], caps: &DeviceCaps) -> Result<KvLan
 fn row_runs(
     site: Site<'_>,
     spec: AttentionSpec,
+    longest: u64,
     backend: Backend,
     caps: &DeviceCaps,
 ) -> Result<Planned, PlanError> {
     let Some(per_dispatch) = attention_rows_per_dispatch(&spec, caps) else {
-        return Planned::generated(site, KernelRequest::Attention(spec), backend, caps);
+        return Planned::generated_bounded(
+            site,
+            KernelRequest::Attention(spec),
+            backend,
+            caps,
+            longest,
+        );
     };
     let groups = spec.row_groups();
     let runs = (0..groups.div_ceil(per_dispatch))
@@ -270,7 +312,7 @@ fn row_runs(
                 first,
                 count,
             });
-            Planned::generated_dispatch(site, request, backend, caps)
+            Planned::generated_dispatch_bounded(site, request, backend, caps, longest)
         })
         .collect::<Result<Vec<_>, _>>()?;
     Planned::split(runs)
@@ -285,6 +327,7 @@ fn split_kv(
     streaming: AttentionSpec,
     schedule: AttentionSchedule,
     operands: usize,
+    longest: u64,
     backend: Backend,
     caps: &DeviceCaps,
 ) -> Result<Planned, PlanError> {
@@ -297,18 +340,26 @@ fn split_kv(
     let elems = partials
         .partial_elems()
         .expect("a split schedule has a partial state");
+    let stage_one_longest = longest.max(elems as u64);
+    let combine_longest = (elems as u64).max(partials.rows().saturating_mul(partials.dv) as u64);
     let scratch = ScratchId::new(0);
-    let stage_one =
-        Planned::generated_dispatch(site, KernelRequest::Attention(partials), backend, caps)?;
+    let stage_one = Planned::generated_dispatch_bounded(
+        site,
+        KernelRequest::Attention(partials),
+        backend,
+        caps,
+        stage_one_longest,
+    )?;
     // Stage one reads the equation's operands in order, as the streaming kernel does, and writes the
     // scratch; its default binding names the output, so it is rebound with the scratch as the sink.
     let reads = (0..operands).map(Source::Operand).collect();
     let partials = stage_one.bound(Binding::new(reads, Sink::Scratch(scratch)));
-    let combine = Planned::generated_dispatch(
+    let combine = Planned::generated_dispatch_bounded(
         site,
         KernelRequest::AttentionCombine(combine),
         backend,
         caps,
+        combine_longest,
     )?
     .bound(Binding::new(vec![Source::Scratch(scratch)], Sink::Out));
     Planned::pipeline(

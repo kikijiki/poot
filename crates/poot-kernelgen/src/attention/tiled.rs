@@ -56,8 +56,8 @@ use poot_kernel_ir::{
 
 pub(super) use self::layout::lds_bytes;
 use self::layout::{
-    ALPHA_ARRAY, KV_ARRAY, L_ARRAY, M_ARRAY, NEW_M_ARRAY, QTile, RED_ARRAY, StagedTiles,
-    TiledLayout,
+    ALPHA_ARRAY, L_ARRAY, M_ARRAY, NEW_M_ARRAY, QTile, RED_ARRAY, StagedTiles, TiledLayout,
+    vec_lanes_for,
 };
 use super::{
     AttentionMicro, AttentionSchedule, AttentionSink, AttentionSpec, GENERATOR, KeyBound,
@@ -333,6 +333,8 @@ pub(super) fn tiled_body(
         k_chunk: _,
         v_chunk: _,
         selected: _,
+        packed_q: _,
+        packed_kv: _,
     } = layout;
     let AttentionSpec {
         batch: _,
@@ -448,32 +450,38 @@ pub(super) fn tiled_body(
             (tile, kv_head)
         });
 
-        // Channel `d` of tile row `r`'s query.
-        let load_q = |e: &mut Emit, r: Local, d: Local| {
+        let load_q_vec = |e: &mut Emit, r: Local, d0: Local, vec_lanes: usize| {
             let h = tile.head(e, r);
             let i = tile.clamped_query(e, r);
             let row = tile.flat(e, h, i);
             let base = un(e, BinOp::Mul, row, dk);
-            let at = uu(e, BinOp::Add, base, d);
-            e.let_(Ty::F32, Rvalue::Use(crate::helpers::copy(elem(q, at))))
+            let at = uu(e, BinOp::Add, base, d0);
+            crate::helpers::emit_aligned_vec_loads(e, q, at, vec_lanes, Ty::F32, vec_lanes)
         };
         // Stage Q once, adjacent lanes on adjacent channels of a query row, into its own array for the whole loop. A
         // held Q is staged after the geometry below.
         if let QTile::Staged(staged) = tiles.q {
-            stage_strided(
+            stage_strided_tile(
                 c,
                 (lane, lanes),
-                (tile_rows, dk),
-                std::mem::size_of::<f32>(),
-                StageOrder::AlongColumns,
-                load_q,
-                |e, r, d, value| {
-                    let slot = staged_word(e, staged, d, r);
-                    let value =
-                        score_grid
-                            .micro
-                            .stage_operand(e, precision, None, conversions, value);
-                    e.write_lds(staged.array, op(slot), op(value));
+                StageWindow {
+                    rows: tile_rows,
+                    width: dk,
+                    col_offset: 0,
+                    row_stride: dk,
+                    elem_bytes: std::mem::size_of::<f32>(),
+                },
+                StageDest {
+                    order: StageOrder::AlongColumns,
+                    axes: LdsAxes::DepthIsCol,
+                    tile: staged,
+                    lds_col_offset: 0,
+                },
+                load_q_vec,
+                |e, value| {
+                    score_grid
+                        .micro
+                        .stage_operand(e, precision, None, conversions, value)
                 },
             );
         }
@@ -510,26 +518,34 @@ pub(super) fn tiled_body(
                 let kappa = score_grid.micro.kappa();
                 let mut held = Vec::with_capacity(dk / kappa);
                 for d0 in (0..dk).step_by(chunk) {
-                    stage_strided(
+                    stage_strided_tile(
                         c,
                         (lane, lanes),
-                        (tile_rows, chunk),
-                        std::mem::size_of::<f32>(),
-                        StageOrder::AlongColumns,
-                        |e, r, d| {
-                            let channel = un(e, BinOp::Add, d, d0);
-                            load_q(e, r, channel)
+                        StageWindow {
+                            rows: tile_rows,
+                            width: chunk,
+                            col_offset: d0,
+                            row_stride: dk,
+                            elem_bytes: std::mem::size_of::<f32>(),
                         },
-                        |e, r, d, value| {
-                            let slot = staged_word(e, through, d, r);
-                            let value = score_grid.micro.stage_operand(
-                                e,
-                                precision,
-                                None,
-                                conversions,
-                                value,
-                            );
-                            e.write_lds(through.array, op(slot), op(value));
+                        StageDest {
+                            order: StageOrder::AlongColumns,
+                            axes: LdsAxes::DepthIsCol,
+                            tile: through,
+                            lds_col_offset: 0,
+                        },
+                        |e, r, d_local, vec_lanes| {
+                            let channel = if d0 == 0 {
+                                d_local
+                            } else {
+                                un(e, BinOp::Add, d_local, d0)
+                            };
+                            load_q_vec(e, r, channel, vec_lanes)
+                        },
+                        |e, value| {
+                            score_grid
+                                .micro
+                                .stage_operand(e, precision, None, conversions, value)
                         },
                     );
                     c.barrier();
@@ -978,40 +994,37 @@ fn emit_stage_and_score_keys(
     };
 
     let mut acc_s = if k_chunk == dk {
-        stage.run(
+        stage.run_tile(
             c,
             (k, head_dim, 0, head_dim),
-            StageOrder::AlongColumns,
+            StageDest {
+                order: StageOrder::AlongColumns,
+                axes: LdsAxes::DepthIsCol,
+                tile: tiles.k,
+                lds_col_offset: 0,
+            },
             |e, t| addresses.rows(e, t).0,
-            |e, j, d, value| {
-                let slot = staged_word(e, tiles.k, d, j);
-                let value = score_grid.micro.stage_operand(
-                    e,
-                    precision,
-                    kv.fragment(),
-                    *conversions,
-                    value,
-                );
-                e.write_lds(KV_ARRAY, op(slot), op(value));
+            |e, value| {
+                score_grid
+                    .micro
+                    .stage_operand(e, precision, kv.fragment(), *conversions, value)
             },
         );
         if let Some(k_shared) = k_shared {
-            stage.run(
+            stage.run_tile(
                 c,
                 (k_shared, shared_dim, 0, shared_dim),
-                StageOrder::AlongColumns,
+                StageDest {
+                    order: StageOrder::AlongColumns,
+                    axes: LdsAxes::DepthIsCol,
+                    tile: tiles.k,
+                    lds_col_offset: head_dim,
+                },
                 |e, t| addresses.rows(e, t).1,
-                |e, j, d, value| {
-                    let channel = un(e, BinOp::Add, d, head_dim);
-                    let slot = staged_word(e, tiles.k, channel, j);
-                    let value = score_grid.micro.stage_operand(
-                        e,
-                        precision,
-                        kv.fragment(),
-                        *conversions,
-                        value,
-                    );
-                    e.write_lds(KV_ARRAY, op(slot), op(value));
+                |e, value| {
+                    score_grid
+                        .micro
+                        .stage_operand(e, precision, kv.fragment(), *conversions, value)
                 },
             );
         }
@@ -1046,40 +1059,46 @@ fn emit_stage_and_score_keys(
         let kappa = score_grid.micro.kappa();
         for d0 in (0..dk).step_by(k_chunk) {
             if d0 < head_dim {
-                stage.run(
+                stage.run_tile(
                     c,
                     (k, k_chunk, d0, head_dim),
-                    StageOrder::AlongColumns,
+                    StageDest {
+                        order: StageOrder::AlongColumns,
+                        axes: LdsAxes::DepthIsCol,
+                        tile: tiles.k,
+                        lds_col_offset: 0,
+                    },
                     |e, t| addresses.rows(e, t).0,
-                    |e, j, d, value| {
-                        let slot = staged_word(e, tiles.k, d, j);
-                        let value = score_grid.micro.stage_operand(
+                    |e, value| {
+                        score_grid.micro.stage_operand(
                             e,
                             precision,
                             kv.fragment(),
                             *conversions,
                             value,
-                        );
-                        e.write_lds(KV_ARRAY, op(slot), op(value));
+                        )
                     },
                 );
             } else {
                 let k_shared = k_shared.expect("channels past head_dim belong to k_shared");
-                stage.run(
+                stage.run_tile(
                     c,
                     (k_shared, k_chunk, d0 - head_dim, shared_dim),
-                    StageOrder::AlongColumns,
+                    StageDest {
+                        order: StageOrder::AlongColumns,
+                        axes: LdsAxes::DepthIsCol,
+                        tile: tiles.k,
+                        lds_col_offset: 0,
+                    },
                     |e, t| addresses.rows(e, t).1,
-                    |e, j, d, value| {
-                        let slot = staged_word(e, tiles.k, d, j);
-                        let value = score_grid.micro.stage_operand(
+                    |e, value| {
+                        score_grid.micro.stage_operand(
                             e,
                             precision,
                             kv.fragment(),
                             *conversions,
                             value,
-                        );
-                        e.write_lds(KV_ARRAY, op(slot), op(value));
+                        )
                     },
                 );
             }
@@ -1206,22 +1225,24 @@ fn emit_stage_value_chunk(c: &mut Cfg, walk: &BlockWalk<'_>, stage: &StageKeys) 
     let out_grid = walk.layout.out;
     let (tiles, conversions, addresses) = (walk.tiles, walk.conversions, walk.addresses);
     let v = walk.operands.v;
-    stage.run(
+    stage.run_tile(
         c,
         (v, dv, 0, dv),
-        // A fragment tile stores V transposed, `[channel][key]`.
-        match tiles.v.major {
-            StagedMajor::X => StageOrder::AlongRows,
-            StagedMajor::K => StageOrder::AlongColumns,
+        StageDest {
+            // A fragment tile stores V transposed, `[channel][key]`.
+            order: match tiles.v.major {
+                StagedMajor::X => StageOrder::AlongRows,
+                StagedMajor::K => StageOrder::AlongColumns,
+            },
+            axes: LdsAxes::DepthIsRow,
+            tile: tiles.v,
+            lds_col_offset: 0,
         },
         |e, t| addresses.rows(e, t).0,
-        |e, j, d, value| {
-            let slot = staged_word(e, tiles.v, j, d);
-            let value =
-                out_grid
-                    .micro
-                    .stage_operand(e, precision, kv.fragment(), conversions, value);
-            e.write_lds(KV_ARRAY, op(slot), op(value));
+        |e, value| {
+            out_grid
+                .micro
+                .stage_operand(e, precision, kv.fragment(), conversions, value)
         },
     );
 }
@@ -1422,24 +1443,29 @@ struct StageKeys {
 
 impl StageKeys {
     /// Stage `width` channels (at `col_offset` in a `row_stride`-wide row) of `self.rows` keys from `part`, whose
-    /// row of key `t` is `row_of(t)`: `write(e, j, d, value)` places channel `d` of chunk key `j`. A key at or
-    /// past the walk's end (or a negative candidate slot) is zero and reads a safe fallback row, so the loads carry
-    /// no branch and a batch of them is in flight at once ([`stage_strided`]).
-    fn run(
+    /// row of key `t` is `row_of(t)`, into `tile` (at channel offset `lds_col_offset`). Uses widest aligned
+    /// [`Rvalue::VectorLoad`] along the contiguous channel axis and packs pairs into `Ty::U32` words when
+    /// `tile.packed_u32` holds.
+    fn run_tile(
         self,
         c: &mut Cfg,
         (part, width, col_offset, row_stride): (Local, usize, usize, usize),
-        order: StageOrder,
+        dest: StageDest,
         row_of: impl Fn(&mut Emit, Local) -> Local,
-        write: impl Fn(&mut Emit, Local, Local, Local),
+        stage_val: impl Fn(&mut Emit, Local) -> Local,
     ) {
-        stage_strided(
+        stage_strided_tile(
             c,
             (self.lane, self.lanes),
-            (self.rows, width),
-            self.kv.bytes(),
-            order,
-            |e, j, d| {
+            StageWindow {
+                rows: self.rows,
+                width,
+                col_offset,
+                row_stride,
+                elem_bytes: self.kv.bytes(),
+            },
+            dest,
+            |e, j, d0, vec_lanes| {
                 let j_block = if self.key_offset == 0 {
                     j
                 } else {
@@ -1470,15 +1496,18 @@ impl StageKeys {
                 let row = row_of(e, safe);
                 let base = un(e, BinOp::Mul, row, row_stride);
                 let col = if col_offset == 0 {
-                    d
+                    d0
                 } else {
-                    un(e, BinOp::Add, d, col_offset)
+                    un(e, BinOp::Add, d0, col_offset)
                 };
                 let at = uu(e, BinOp::Add, base, col);
-                let loaded = self.kv.read(e, part, at);
-                select(e, Ty::F32, real, op(loaded), f32c(0.0))
+                self.kv
+                    .read_vec(e, part, at, vec_lanes)
+                    .into_iter()
+                    .map(|loaded| select(e, Ty::F32, real, op(loaded), f32c(0.0)))
+                    .collect()
             },
-            write,
+            stage_val,
         );
     }
 }
@@ -1610,34 +1639,194 @@ impl Strided {
     }
 }
 
-/// Stage a `rows x width` tile cooperatively over `lanes` lanes ([`Strided`]), in batches of up to
-/// [`STAGE_BYTES`] bytes of `elem_bytes`-byte elements whose loads are all emitted before their stores, so their
-/// latencies overlap.
-/// `load(e, row, col)` must be safe for every element (no branch guards it); `store(e, row, col, value)` places it.
-/// The tile is a multiple of `lanes` elements ([`TiledLayout::of`] checks it), so every lane stages the same
-/// count and no element needs a guard.
-fn stage_strided(
+/// Stage a `rows x width` tile cooperatively over `lanes` lanes into `tile` using aligned vector loads of
+/// `vec_lanes` contiguous columns per slot (`vec_lanes` in `{4, 2, 1}`), and packing pairs of 16-bit fragment
+/// elements into `Ty::U32` LDS words when `tile.packed_u32` holds.
+///
+/// For `StageOrder::AlongColumns`, LDS is contiguous along columns (`Q`, `K`, `K_shared`, and scalar `V`):
+/// `tile.major == X` puts `(row, col)` at `row * stride + (lds_col_offset + col)`, while `tile.major == K`
+/// puts scalar `Q`/`K` at `col * stride + row` and scalar `V` (`rows` keys x `width` channels, `k = row, x = col`)
+/// at `row * stride + col` (handled by `lds_k_is_row`).
+/// For `StageOrder::AlongRows` (fragment `V`, `[channel][key]`), each lane stages `batch` consecutive keys per
+/// column-group (`batch` even when `tile.packed_u32`), packing consecutive key pairs into `Ty::U32` words.
+/// Which logical staging axis (`row` vs `col`) corresponds to the product's reduction depth `k` in `staged_word`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LdsAxes {
+    /// Columns are the contraction depth (`Q`, `K`, `K_shared`: `k = col`, `x = row`).
+    DepthIsCol,
+    /// Rows are the contraction depth (`V`: `k = row`, `x = col`).
+    DepthIsRow,
+}
+
+/// Source slice geometry for [`stage_strided_tile`].
+#[derive(Clone, Copy)]
+struct StageWindow {
+    rows: usize,
+    width: usize,
+    col_offset: usize,
+    row_stride: usize,
+    elem_bytes: usize,
+}
+
+/// Destination LDS tile layout for [`stage_strided_tile`].
+#[derive(Clone, Copy)]
+struct StageDest {
+    order: StageOrder,
+    axes: LdsAxes,
+    tile: Staged,
+    lds_col_offset: usize,
+}
+
+fn stage_strided_tile(
     c: &mut Cfg,
     (lane, lanes): (Local, usize),
-    (rows, width): (usize, usize),
-    elem_bytes: usize,
-    order: StageOrder,
-    load: impl Fn(&mut Emit, Local, Local) -> Local,
-    store: impl Fn(&mut Emit, Local, Local, Local),
+    window: StageWindow,
+    dest: StageDest,
+    load_vec: impl Fn(&mut Emit, Local, Local, usize) -> Vec<Local>,
+    stage_val: impl Fn(&mut Emit, Local) -> Local,
 ) {
-    let per_lane = rows * width / lanes;
-    let batch = (1..=(STAGE_BYTES / elem_bytes).min(per_lane))
-        .rev()
-        .find(|b| per_lane.is_multiple_of(*b))
-        .expect("1 divides every count");
-    let strided = c.emit(|e| Strided::new(e, (lane, lanes), width, (order, batch)));
+    let StageWindow {
+        rows,
+        width,
+        col_offset,
+        row_stride,
+        elem_bytes,
+    } = window;
+    let StageDest {
+        order,
+        axes,
+        tile,
+        lds_col_offset,
+    } = dest;
+    // Transposed V staging (`AlongRows`) keeps `vec_lanes = 1` so adjacent lanes still coalesce across
+    // channels in global memory while each lane stages a contiguous run of keys along one LDS row (merging
+    // into 16-byte `ds_store_b128` stores on AMDGCN and packed `u32` stores everywhere).
+    let vec_lanes = if order == StageOrder::AlongRows {
+        1
+    } else {
+        vec_lanes_for(rows, width, col_offset, row_stride, lanes, elem_bytes)
+    };
+    let width_groups = width / vec_lanes;
+    let per_lane = rows * width_groups / lanes;
+    let group_bytes = vec_lanes * elem_bytes;
+    let max_batch = (STAGE_BYTES / group_bytes).max(1).min(per_lane);
+    let need_even_batch = order == StageOrder::AlongRows && tile.packed_u32;
+    let batch = if need_even_batch {
+        (2..=max_batch.max(2))
+            .rev()
+            .find(|b| b.is_multiple_of(2) && per_lane.is_multiple_of(*b))
+            .expect("packed AlongRows staging requires an even per_lane")
+    } else {
+        (1..=max_batch)
+            .rev()
+            .find(|b| per_lane.is_multiple_of(*b))
+            .expect("1 divides every count")
+    };
+    let strided = c.emit(|e| Strided::new(e, (lane, lanes), width_groups, (order, batch)));
     let emit_batch = |e: &mut Emit, first: Option<Local>| {
         let places: Vec<(Local, Local)> = (0..batch)
-            .map(|u| strided.at(e, (lanes, width), first, u))
+            .map(|u| strided.at(e, (lanes, width_groups), first, u))
             .collect();
-        let values: Vec<Local> = places.iter().map(|&(r, col)| load(e, r, col)).collect();
-        for (&(r, col), &value) in places.iter().zip(&values) {
-            store(e, r, col, value);
+        let d0s: Vec<Local> = places
+            .iter()
+            .map(|&(_, g)| {
+                if vec_lanes == 1 {
+                    g
+                } else {
+                    un(e, BinOp::Mul, g, vec_lanes)
+                }
+            })
+            .collect();
+        let loaded: Vec<Vec<Local>> = places
+            .iter()
+            .zip(&d0s)
+            .map(|(&(r, _), &d0)| load_vec(e, r, d0, vec_lanes))
+            .collect();
+        if tile.packed_u32 {
+            debug_assert_eq!(tile.major, StagedMajor::X);
+            debug_assert_eq!(tile.stride % 2, 0);
+            let word_stride = tile.stride / 2;
+            match order {
+                StageOrder::AlongColumns => {
+                    debug_assert_eq!(vec_lanes % 2, 0);
+                    debug_assert_eq!(lds_col_offset % 2, 0);
+                    for ((&(r, g), vals), _) in places.iter().zip(&loaded).zip(&d0s) {
+                        let staged: Vec<Local> = vals.iter().map(|&v| stage_val(e, v)).collect();
+                        let row_base = un(e, BinOp::Mul, r, word_stride);
+                        let col_word = if vec_lanes == 2 {
+                            g
+                        } else {
+                            un(e, BinOp::Mul, g, vec_lanes / 2)
+                        };
+                        let col_word = if lds_col_offset == 0 {
+                            col_word
+                        } else {
+                            un(e, BinOp::Add, col_word, lds_col_offset / 2)
+                        };
+                        let base_slot = uu(e, BinOp::Add, row_base, col_word);
+                        for (p, &[low, high]) in staged.as_chunks::<2>().0.iter().enumerate() {
+                            let word = e.let_(
+                                Ty::U32,
+                                Rvalue::PackHalves {
+                                    low: op(low),
+                                    high: op(high),
+                                },
+                            );
+                            let slot = if p == 0 {
+                                base_slot
+                            } else {
+                                un(e, BinOp::Add, base_slot, p)
+                            };
+                            e.write_lds(tile.array, op(slot), op(word));
+                        }
+                    }
+                }
+                StageOrder::AlongRows => {
+                    // `places` are consecutive keys `[r0, r0 + 1, ...]` at the same column group `d0`.
+                    let r0 = places[0].0;
+                    let d0 = d0s[0];
+                    let j_word0 = un(e, BinOp::Div, r0, 2);
+                    for c in 0..vec_lanes {
+                        let chan = if c == 0 { d0 } else { un(e, BinOp::Add, d0, c) };
+                        let chan_base = un(e, BinOp::Mul, chan, word_stride);
+                        let base_slot = uu(e, BinOp::Add, chan_base, j_word0);
+                        for p in 0..(batch / 2) {
+                            let low = stage_val(e, loaded[2 * p][c]);
+                            let high = stage_val(e, loaded[2 * p + 1][c]);
+                            let word = e.let_(
+                                Ty::U32,
+                                Rvalue::PackHalves {
+                                    low: op(low),
+                                    high: op(high),
+                                },
+                            );
+                            let slot = if p == 0 {
+                                base_slot
+                            } else {
+                                un(e, BinOp::Add, base_slot, p)
+                            };
+                            e.write_lds(tile.array, op(slot), op(word));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        for ((&(r, _), &d0), vals) in places.iter().zip(&d0s).zip(&loaded) {
+            for (c, &v) in vals.iter().enumerate() {
+                let d_local = if c == 0 { d0 } else { un(e, BinOp::Add, d0, c) };
+                let col = if lds_col_offset == 0 {
+                    d_local
+                } else {
+                    un(e, BinOp::Add, d_local, lds_col_offset)
+                };
+                let slot = match axes {
+                    LdsAxes::DepthIsRow => staged_word(e, tile, r, col),
+                    LdsAxes::DepthIsCol => staged_word(e, tile, col, r),
+                };
+                let staged = stage_val(e, v);
+                e.write_lds(tile.array, op(slot), op(staged));
+            }
         }
     };
     if per_lane == batch {
@@ -1673,7 +1862,10 @@ fn key_range(
             live_end,
         };
     };
-    let lowest = c.var(Ty::Usize, Rvalue::Use(cu(usize::MAX)));
+    // Every causal query position comes from `non_negative_index` (an `I32` clamped to `>= 0`), so
+    // `position <= i32::MAX`. Seeding `lowest` with `i32::MAX` keeps the constant inside `IndexBound::U32_LIMIT`
+    // under 32-bit index narrowing (`IndexWidth::U32`) and 32-bit targets while staying >= every position.
+    let lowest = c.var(Ty::Usize, Rvalue::Use(cu(i32::MAX as usize)));
     let highest = c.var(Ty::Usize, Rvalue::Use(cu(0)));
     count(c, cu(0), tile.br, 1, |c, u| {
         let (i, real) = c.emit(|e| {

@@ -779,6 +779,14 @@ impl RocmContext {
         Err(self.refusal(op))
     }
 
+    /// Synchronize the context queue for a step abort and check for any device fault that poisoned
+    /// the context during or before the drain (CR30). A fault can arrive as the read index catches
+    /// up so `synchronize` itself succeeds; checking poison afterward ensures callers learn of it.
+    pub fn abort_drain(&self) -> Result<(), RocmError> {
+        self.synchronize()?;
+        self.ensure_not_poisoned("abort")
+    }
+
     /// Why this poisoned context refuses `op`: [`RocmError::DeviceLost`] whenever the device reported a
     /// fault, whichever call asks and however many asked before, and [`RocmError::ContextPoisoned`] for a
     /// poison without one (a timed-out wait). A fault arrives on an HSA thread at any moment, with or
@@ -812,14 +820,17 @@ impl RocmContext {
                     signal_value,
                 },
             },
-            WaitFailure::TimedOut => RocmError::QueueWaitTimeout(self.wait_timeout.as_secs(), tag),
+            WaitFailure::TimedOut => match self.timeouts.fault() {
+                Some(fault) => self.device_lost(fault),
+                None => RocmError::QueueWaitTimeout(self.wait_timeout.as_secs(), tag),
+            },
         }
     }
 
-    /// The error of a device lost to `fault`, the one constructor of [`RocmError::DeviceLost`]: every
-    /// pending batch moves to the leak list, and the report covers every dispatch abandoned there. The
-    /// list only grows, so each later report covers at least what an earlier one did.
-    pub(crate) fn device_lost(&self, fault: DeviceFault) -> RocmError {
+    /// Build an [`InFlightReport`](crate::InFlightReport) over every pending or already-abandoned
+    /// batch of this context. Moving any remaining pending batches onto the leak list ensures the
+    /// report covers every dispatch not proven complete.
+    pub(crate) fn in_flight_report(&self, fault: Option<DeviceFault>) -> crate::InFlightReport {
         let pending = std::mem::take(&mut *self.lock_pending());
         for batch in pending {
             self.timeouts.abandon(batch.into());
@@ -828,7 +839,14 @@ impl RocmContext {
         self.timeouts.for_each_abandoned_dispatch(|kernel, bound| {
             report.record(self, fault, kernel, bound);
         });
-        let in_flight = report.finish();
+        report.finish()
+    }
+
+    /// The error of a device lost to `fault`, the one constructor of [`RocmError::DeviceLost`]: every
+    /// pending batch moves to the leak list, and the report covers every dispatch abandoned there. The
+    /// list only grows, so each later report covers at least what an earlier one did.
+    pub(crate) fn device_lost(&self, fault: DeviceFault) -> RocmError {
+        let in_flight = self.in_flight_report(Some(fault));
         // Logged where the report is built, not where the error is returned: a caller may discard the
         // error (the context's own `Drop` does), and then this line is the only record of the loss.
         // The engine's abort log repeats it when an abort is the first call to see the loss. A caller
@@ -842,6 +860,33 @@ impl RocmContext {
         RocmError::DeviceLost {
             fault,
             in_flight: Box::new(in_flight),
+        }
+    }
+
+    /// Log a drop-time failure with its in-flight report so a timeout or async signal error seen
+    /// during [`Drop`] is never discarded silently (`DeviceLost` is already logged in
+    /// [`Self::device_lost`]).
+    fn log_drop_failure(&self, stage: &'static str, error: &RocmError) {
+        if matches!(error, RocmError::DeviceLost { .. }) {
+            return;
+        }
+        let fault = self.timeouts.fault();
+        let in_flight = self.in_flight_report(fault);
+        if let Some(fault) = fault {
+            tracing::error!(
+                stage,
+                error = %error,
+                fault = %fault,
+                in_flight = %in_flight,
+                "ROCm context drop did not prove work complete"
+            );
+        } else {
+            tracing::error!(
+                stage,
+                error = %error,
+                in_flight = %in_flight,
+                "ROCm context drop did not prove work complete"
+            );
         }
     }
 
@@ -910,10 +955,13 @@ impl Drop for RocmContext {
     fn drop(&mut self) {
         // Enqueued work still reads the context's buffers: complete it before the queue goes. A
         // failure poisons the context, which keeps the queue below.
-        let _ = self.complete_pending("drop");
+        if let Err(error) = self.complete_pending("drop") {
+            self.log_drop_failure("complete_pending", &error);
+        }
         // Upload copies in flight read pinned staging memory the ring owns: prove them complete, or leak
         // that memory with the context (a copy that cannot be proven complete may still be reading it).
-        if self.drain_uploads("drop").is_err() {
+        if let Err(error) = self.drain_uploads("drop") {
+            self.log_drop_failure("drain_uploads", &error);
             self.lock_ring().forget_in_flight();
         }
         // Queue use is confined to the context. A poisoned queue may still run a packet, so it moves to

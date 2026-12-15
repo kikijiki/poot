@@ -108,11 +108,14 @@ impl InFlightBuilder {
         self.report
     }
 
-    /// Add one dispatch of a batch of `ctx` not proven complete, for a device lost to `fault`.
+    /// Add one dispatch of a batch of `ctx` not proven complete. When `fault` carries a memory
+    /// address, also record every bound buffer covering the faulting page; when `fault` is `None`
+    /// (for example a timeout seen at context drop), `bound_fault_page` stays empty while dispatch
+    /// counts, kernels and readable kernarg diffs are still collected.
     pub(crate) fn record(
         &mut self,
         ctx: &RocmContext,
-        fault: DeviceFault,
+        fault: Option<DeviceFault>,
         kernel: &KernelHandle,
         bound: &BoundKernarg,
     ) {
@@ -144,8 +147,9 @@ impl InFlightBuilder {
         } else {
             self.report.unread_kernargs += 1;
         }
-        let (DeviceFault::MemoryFault { address, .. } | DeviceFault::MemoryError { address, .. }) =
-            fault
+        let Some(
+            DeviceFault::MemoryFault { address, .. } | DeviceFault::MemoryError { address, .. },
+        ) = fault
         else {
             return;
         };

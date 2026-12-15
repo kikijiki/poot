@@ -27,8 +27,8 @@ use poot_runtime_common::{checked_byte_range, checked_copy};
 /// A CUDA context + stream, reusable across dispatches. Caches loaded modules/functions by kernel text.
 pub struct PtxContext {
     pub(crate) owner: Arc<PtxOwner>,
-    /// Cached `CUfunction` by "ptx-hash:entry".
-    pub(crate) funcs: RefCell<HashMap<String, sys::CUfunction>>,
+    /// Cached `(CUfunction, configured_max_dynamic_shared_bytes)` by "ptx-hash:entry".
+    pub(crate) funcs: RefCell<HashMap<String, (sys::CUfunction, u32)>>,
     /// The buffers the open capture (if any) has recorded; see [`PtxContext::begin_capture`].
     pub(crate) capture: CaptureRetention,
     /// The device-capability descriptor, measured once at construction (card 522 review M1):
@@ -80,6 +80,9 @@ fn measure_device_caps(dev: sys::CUdevice) -> Result<poot_target::DeviceCaps, Pt
         total as u64,
         &CudaAttributes {
             shared_memory_per_block: attr(Attr::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?,
+            shared_memory_per_block_optin: attr(
+                Attr::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+            )?,
             max_grid: [
                 attr(Attr::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X)?,
                 attr(Attr::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y)?,
@@ -159,6 +162,7 @@ fn measure_pci_address(dev: sys::CUdevice) -> poot_target::Queried<poot_target::
 /// through, since no real device reports them.
 struct CudaAttributes {
     shared_memory_per_block: u32,
+    shared_memory_per_block_optin: u32,
     max_grid: [u32; 3],
     max_block: [u32; 3],
     max_threads_per_block: u32,
@@ -171,7 +175,9 @@ struct CudaAttributes {
 fn caps_from_attributes(total_memory: u64, attrs: &CudaAttributes) -> poot_target::DeviceCaps {
     poot_target::DeviceCaps {
         max_buffer_bytes: total_memory,
-        lds_bytes: attrs.shared_memory_per_block,
+        lds_bytes: attrs
+            .shared_memory_per_block
+            .max(attrs.shared_memory_per_block_optin),
         max_workgroup_size: attrs.max_block,
         max_workgroup_invocations: attrs.max_threads_per_block,
         subgroup: poot_target::Queried::Known(poot_target::SubgroupSupport::Present {
@@ -1076,7 +1082,8 @@ impl PtxContext {
         self.bind()?;
         check_ptx_args(kernel, ins, out.buffer)?;
         let (ptx, entry) = ptx_text_and_entry(kernel)?;
-        let func = self.function(ptx, entry)?;
+        let dynamic_shared_bytes = kernel.dynamic_shared_bytes();
+        let func = self.function(ptx, entry, dynamic_shared_bytes)?;
 
         let args = KernelArgs::pack(&self.capture, kernel.index_width(), ins, out)?;
         let mut params = args.params();
@@ -1101,7 +1108,7 @@ impl PtxContext {
             } else {
                 self.owner.stream.enqueue(1)
             };
-            result::launch_kernel(func, grid, block, 0, stream, &mut params)
+            result::launch_kernel(func, grid, block, dynamic_shared_bytes, stream, &mut params)
                 .map_err(|error| self.owner.observe(error))?;
         }
         if self.capture.is_open() {
@@ -1110,11 +1117,23 @@ impl PtxContext {
         Ok(())
     }
 
-    /// Load (cached) the `CUfunction` for `entry` from the `ptx` module text.
-    fn function(&self, ptx: &str, entry: &str) -> Result<sys::CUfunction, PtxError> {
+    /// Load (cached) the `CUfunction` for `entry` from the `ptx` module text, configuring
+    /// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` when `dynamic_shared_bytes > 0`.
+    fn function(
+        &self,
+        ptx: &str,
+        entry: &str,
+        dynamic_shared_bytes: u32,
+    ) -> Result<sys::CUfunction, PtxError> {
         let key = format!("{:016x}:{entry}", fnv1a(ptx));
-        if let Some(f) = self.funcs.borrow().get(&key) {
-            return Ok(*f);
+        if let Some(&(func, configured)) = self.funcs.borrow().get(&key) {
+            if dynamic_shared_bytes > configured {
+                set_func_max_dynamic_shared_bytes(func, dynamic_shared_bytes)?;
+                self.funcs
+                    .borrow_mut()
+                    .insert(key, (func, dynamic_shared_bytes));
+            }
+            return Ok(func);
         }
         let entry_c = CString::new(entry).map_err(PtxError::BadKernel)?;
         let ptx_c = CString::new(ptx).map_err(PtxError::BadKernel)?;
@@ -1123,10 +1142,35 @@ impl PtxContext {
         let guard = ModuleConstruction::new(module, Arc::clone(&self.owner));
         // SAFETY: `module` was just loaded and is unloaded only by `guard` or the owner.
         let func = unsafe { result::module::get_function(module, entry_c) }?;
+        if dynamic_shared_bytes > 0 {
+            set_func_max_dynamic_shared_bytes(func, dynamic_shared_bytes)?;
+        }
         guard.finish();
-        self.funcs.borrow_mut().insert(key, func);
+        self.funcs
+            .borrow_mut()
+            .insert(key, (func, dynamic_shared_bytes));
         Ok(func)
     }
+}
+
+/// Configure `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` for a kernel launching with opt-in dynamic
+/// shared memory (`> 48 KiB`).
+fn set_func_max_dynamic_shared_bytes(func: sys::CUfunction, bytes: u32) -> Result<(), PtxError> {
+    let bytes_i32 = i32::try_from(bytes).map_err(|_| {
+        PtxError::Driver(cudarc::driver::DriverError(
+            sys::CUresult::CUDA_ERROR_INVALID_VALUE,
+        ))
+    })?;
+    // SAFETY: `func` is a live `CUfunction` from a loaded module on this current CUDA context.
+    unsafe {
+        sys::cuFuncSetAttribute(
+            func,
+            sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            bytes_i32,
+        )
+    }
+    .result()
+    .map_err(PtxError::Driver)
 }
 
 /// The PTX text and entry-point name of a compiler-produced `kernel` (card 608), or a typed error if it
@@ -1279,11 +1323,14 @@ impl KernelArgs {
 #[cfg(test)]
 mod caps_tests {
     use super::*;
-    use poot_target::{FragmentDtype, FragmentLayout, MatrixUnits, Queried, SubgroupSupport};
+    use poot_target::{
+        FragmentDtype, FragmentLayout, LaneMap, MatrixUnits, Queried, SubgroupSupport,
+    };
 
     fn sentinel(compute_capability_major: u32) -> CudaAttributes {
         CudaAttributes {
             shared_memory_per_block: 11_111,
+            shared_memory_per_block_optin: 11_110,
             max_grid: [22, 33, 44],
             max_block: [55, 66, 77],
             max_threads_per_block: 88,
@@ -1334,11 +1381,32 @@ mod caps_tests {
             units.iter().map(|c| c.dtype).collect::<Vec<_>>(),
             [FragmentDtype::Bf16, FragmentDtype::F16]
         );
-        assert!(
-            units
-                .iter()
-                .all(|c| c.layout == FragmentLayout::Opaque && c.subgroup == 32)
-        );
+        assert!(units.iter().all(|c| {
+            c.layout == FragmentLayout::Declared(LaneMap::NvptxM16N8K16) && c.subgroup == 32
+        }));
+    }
+
+    /// POOT-1760 (SC-002): `caps_from_attributes` reports `max(shared_memory_per_block,
+    /// shared_memory_per_block_optin)` as `lds_bytes`, unlocking `101,376` B on `sm_120` while keeping the
+    /// static floor when opt-in is smaller or zero. Mutation: drop `shared_memory_per_block_optin` from
+    /// `caps_from_attributes`; the `sm_120` row drops to `49_152` and fails.
+    #[test]
+    fn optin_shared_memory_raises_lds_bytes_on_sm120() {
+        let sm120 = CudaAttributes {
+            shared_memory_per_block: 49_152,
+            shared_memory_per_block_optin: 101_376,
+            compute_capability_major: 12,
+            compute_capability_minor: 0,
+            ..sentinel(12)
+        };
+        assert_eq!(caps_from_attributes(1, &sm120).lds_bytes, 101_376);
+
+        let no_optin = CudaAttributes {
+            shared_memory_per_block: 49_152,
+            shared_memory_per_block_optin: 0,
+            ..sm120
+        };
+        assert_eq!(caps_from_attributes(1, &no_optin).lds_bytes, 49_152);
     }
 
     /// POOT-1486: a device's performance figures follow its compute capability: the one measured part (sm_120)

@@ -307,6 +307,7 @@ poot-ptx-device::register_oracle	a_probe_the_jit_refuses_is_a_compile_error
 poot-ptx-device::register_oracle	a_ptx_verdict_is_compiled_once
 poot-ptx-device::register_oracle	the_ptx_oracle_matches_the_ptxas_sweep_verdicts
 poot-ptx-device::sample_gumbel_no_contract	gumbel_select_nvptx_fma_sensitive_fixture_matches_cpu_oracle
+poot-ptx-device::scan_contract	chunkwise_delta_rule_scan_matches_reference_on_ptx
 poot-ptx-device::scan_contract	delta_rule_scan_matches_the_oracle_on_ptx
 poot-ptx-device::scan_contract	long_scan_agrees_with_the_oracle_and_with_stepped_pieces_on_ptx
 poot-ptx-device::scan_contract	ssd_scan_matches_the_oracle_on_ptx

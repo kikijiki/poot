@@ -283,6 +283,7 @@ pub struct Planned {
 }
 
 /// One dispatch of a split plan. The choice that built it travels inside the [`Dispatch`].
+#[derive(Clone)]
 pub(crate) struct PlannedDispatch {
     dispatch: Dispatch,
 }
@@ -293,6 +294,13 @@ impl PlannedDispatch {
     pub(crate) fn bound(self, binding: Binding) -> Self {
         Self {
             dispatch: self.dispatch.with_binding(binding),
+        }
+    }
+
+    /// Rebind this dispatch's 1-word runtime chunk index (`meta = [chunk]`), sharing its `Arc<Body>`.
+    pub(crate) fn with_delta_chunk_meta(self, chunk: u32) -> Self {
+        Self {
+            dispatch: self.dispatch.with_delta_chunk_meta(chunk),
         }
     }
 }

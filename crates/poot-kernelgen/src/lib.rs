@@ -72,7 +72,10 @@ pub use request::{
     SliceGeom, TopKSpec, Transpose2dGeom, TransposeTileAxis, UnmeasurableLds, ViewOperand,
     Workgroup, fold_groups, generate, index_bound, packed_threads, serialized_schedule,
 };
-pub use scan::{ScanKernel, ScanSpec};
+pub use scan::{
+    DELTA_CHUNK_MIN_LDS_BYTES, DELTA_CHUNK_MIN_WORKGROUP, DELTA_CHUNK_SIZE, DeltaChunkSpec,
+    DeltaChunkStage, ScanKernel, ScanSpec, TriMask,
+};
 pub use stable_rank::StableRankSpec;
 
 // The types a request carries (the planner builds them).

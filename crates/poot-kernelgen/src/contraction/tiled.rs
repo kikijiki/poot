@@ -21,8 +21,6 @@ use poot_kernel_ir::{
     Statement, Terminator, Ty,
 };
 
-use poot_graph_ir::FragmentDtype;
-
 use super::epilogue::BoundEpilogue;
 use super::indexed::{RowExpert, emit_poison, emit_row_expert};
 use crate::emit::{Emit, bin, copy, cu, emit_read_meta};
@@ -30,12 +28,14 @@ use crate::helpers::{Alloc, WeightLane, WeightLayout, elem, guard};
 use crate::microtile::{
     Acc, Elements, Geometry, MicroTile, ScratchLds, Staged, StagedMajor, StoreAt,
 };
-use crate::precision::{ProductRead, store_value, stored_ty};
+use crate::precision::{ProductRead, store_value};
 
 mod layout;
+mod staging;
 pub(super) use layout::{ColumnBlock, LaunchShape, aliases_scratch, lds_bytes, stages_evenly};
 use layout::{StagedTile, workgroup_locals};
 pub(crate) use layout::{TiledExtents, TiledLaunch};
+use staging::{StagedWrite, stage_round, write_staged};
 
 /// The CFG [`tiled_body`] builds: the `GroupX`, `GroupY` and `LocalX` reads, the setup block, the pipelined `K`
 /// loop (its prologue and first multiply, then per round: use, write, issue, multiply), the drain (an `Opaque`
@@ -81,6 +81,9 @@ pub(crate) enum TiledWeight<'f> {
     /// for the tile's expert (empty without a grouping), and `weight_row` is then a row of that expert's `[N, K]`
     /// slab.
     Rows(&'f mut WeightRun<'f>),
+    /// An `[N, K]` weight stored in two-halves-per-`u32` format (`Bf16Packed` / `F16Packed`) matching the fragment
+    /// dtype, staged with whole rounds and packed `Ty::U32` LDS directly via aligned `u32` vector loads.
+    PackedWords { weight: Local, word_align: usize },
     /// A `[K, N]` weight in `weight`, read through `lane`: block `b`'s `[K, out_per_block]` slab starts at element
     /// `b * K * out_per_block`, and under a [`GroupedRows`] the tile's expert's does.
     Columns { weight: Local, lane: WeightLane },
@@ -276,7 +279,7 @@ pub(crate) fn tiled_body(
         },
     );
     let b_slots = match weight {
-        TiledWeight::Rows(_) => emit_run_slots(
+        TiledWeight::Rows(_) | TiledWeight::PackedWords { .. } => emit_run_slots(
             &mut setup,
             lanes,
             b_tile,
@@ -332,6 +335,7 @@ pub(crate) fn tiled_body(
     };
     let mut dot = Dot {
         shape,
+        packed_lds: launch.packed_lds(),
         geometry: &geometry,
         acc: &mut acc,
     };
@@ -396,7 +400,7 @@ pub(crate) fn tiled_body(
 
     let mut body = Body::new(name, n_inputs, al.locals, blocks_out);
     body.workgroup_size = [lane_count as u32, 1, 1];
-    body.workgroup_locals = workgroup_locals(shape, scratch.is_some());
+    body.workgroup_locals = workgroup_locals(shape, launch.packed_lds(), scratch.is_some());
     body
 }
 
@@ -731,14 +735,14 @@ fn emit_run_slots(
     let StagedTile { major, stride, .. } = staged;
     let (stage_run, lane_count) = (launch.stage_run(), launch.shape.lane_count());
     let runs_per_row = launch.runs_per_row();
-    let alias_pool = launch.alias_pool();
+    let packed_lds = launch.packed_lds();
     (0..launch.slots(edge))
         .map(|q| {
             let r = bin(setup, Ty::Usize, BinOp::Add, copy(l), cu(q * lane_count));
             let k_chunk = bin(setup, Ty::Usize, BinOp::Rem, copy(r), cu(runs_per_row));
             let k_offset = bin(setup, Ty::Usize, BinOp::Mul, copy(k_chunk), cu(stage_run));
             let tile_idx = bin(setup, Ty::Usize, BinOp::Div, copy(r), cu(runs_per_row));
-            let lds_idx = if alias_pool {
+            let lds_idx = if packed_lds {
                 debug_assert_eq!(major, StagedMajor::X);
                 debug_assert_eq!(stride % 2, 0);
                 debug_assert_eq!(stage_run % 2, 0);
@@ -826,7 +830,7 @@ fn emit_column_slots(
     let ColumnBlock { cols, deep } = launch.columns;
     let max_col = bin(setup, Ty::Usize, BinOp::Sub, copy(out_per_block), cu(cols));
     let groups = edge_n / cols;
-    let alias_pool = launch.alias_pool();
+    let packed_lds = launch.packed_lds();
     (0..groups * (depth / deep) / lane_count)
         .map(|q| {
             let setup = &mut *setup;
@@ -835,7 +839,7 @@ fn emit_column_slots(
             let col = bin(setup, Ty::Usize, BinOp::Mul, copy(group), cu(cols));
             let k_group = bin(setup, Ty::Usize, BinOp::Div, copy(r), cu(groups));
             let k_offset = bin(setup, Ty::Usize, BinOp::Mul, copy(k_group), cu(deep));
-            let lds_idx = if alias_pool {
+            let lds_idx = if packed_lds {
                 debug_assert_eq!(b_tile.major, StagedMajor::X);
                 debug_assert_eq!(b_tile.stride % 2, 0);
                 debug_assert_eq!(deep % 2, 0);
@@ -951,364 +955,10 @@ impl Rounds {
     }
 }
 
-/// Stage round `round`: every lane loads its activation runs and reads or decodes its weight slots. The values and
-/// the LDS slots they are written to come back, so a pipelined round writes them after its dot.
-fn stage_round(
-    rounds: &Rounds,
-    weight: &mut TiledWeight<'_>,
-    load: &mut Emit,
-    round: Local,
-) -> Vec<StagedWrite> {
-    let mut writes = Vec::new();
-    let read_round = bin(
-        load,
-        Ty::Usize,
-        BinOp::Min,
-        copy(round),
-        copy(rounds.tile.last_round),
-    );
-    let kt_base = bin(
-        load,
-        Ty::Usize,
-        BinOp::Mul,
-        copy(read_round),
-        cu(rounds.launch.shape.depth),
-    );
-    stage_activation(rounds, load, kt_base, &mut writes);
-    match weight {
-        TiledWeight::Rows(weight_run) => {
-            stage_row_weight(rounds, &mut **weight_run, load, kt_base, &mut writes);
-        }
-        TiledWeight::Columns { weight, lane } => {
-            stage_column_weight(rounds, (*weight, *lane), load, kt_base, &mut writes);
-        }
-    }
-    writes
-}
-
-/// The activation runs of the round starting at `kt_base`.
-fn stage_activation(
-    rounds: &Rounds,
-    load: &mut Emit,
-    kt_base: Local,
-    writes: &mut Vec<StagedWrite>,
-) {
-    let launch = rounds.launch;
-    let (run, stage_run, micro) = (launch.run, launch.stage_run(), launch.shape.micro);
-    let [a_tile, _] = launch.shape.tiles();
-    let (read, activation) = (rounds.read, rounds.activation);
-    let alias_pool = launch.alias_pool();
-    for staged in &rounds.a_runs {
-        if alias_pool {
-            let mut vals = Vec::with_capacity(stage_run);
-            if run == 1 {
-                for j in 0..stage_run {
-                    let k_off = if j == 0 {
-                        staged.k_offset
-                    } else {
-                        bin(load, Ty::Usize, BinOp::Add, copy(staged.k_offset), cu(j))
-                    };
-                    let (_, start) = rounds.run_start(load, kt_base, k_off);
-                    let idx = bin(
-                        load,
-                        Ty::Usize,
-                        BinOp::Add,
-                        copy(staged.source),
-                        copy(start),
-                    );
-                    vals.push(read_and_stage_activation(
-                        load, read, micro, activation, idx,
-                    ));
-                }
-            } else {
-                let (_, start) = rounds.run_start(load, kt_base, staged.k_offset);
-                let first = bin(
-                    load,
-                    Ty::Usize,
-                    BinOp::Add,
-                    copy(staged.source),
-                    copy(start),
-                );
-                for j in 0..stage_run {
-                    let idx = bin(load, Ty::Usize, BinOp::Add, copy(first), cu(j));
-                    vals.push(read_and_stage_activation(
-                        load, read, micro, activation, idx,
-                    ));
-                }
-            }
-            for (p, &[low, high]) in vals.as_chunks::<2>().0.iter().enumerate() {
-                let word = load.let_(
-                    Ty::U32,
-                    Rvalue::PackHalves {
-                        low: copy(low),
-                        high: copy(high),
-                    },
-                );
-                let slot = if p == 0 {
-                    staged.lds_idx
-                } else {
-                    bin(load, Ty::Usize, BinOp::Add, copy(staged.lds_idx), cu(p))
-                };
-                writes.push((SHARED_POOL_ARRAY, slot, word));
-            }
-            continue;
-        }
-        let (_, start) = rounds.run_start(load, kt_base, staged.k_offset);
-        let first = bin(
-            load,
-            Ty::Usize,
-            BinOp::Add,
-            copy(staged.source),
-            copy(start),
-        );
-        for j in 0..run {
-            let idx = bin(load, Ty::Usize, BinOp::Add, copy(first), cu(j));
-            if matches!(
-                micro,
-                MicroTile::Fragment(tile) if read.activation_stored == Some(tile.dtype)
-            ) {
-                let part = load.let_(
-                    stored_ty(read.activation_stored),
-                    Rvalue::Use(Operand::Copy(elem(activation, idx))),
-                );
-                let slot = bin(
-                    load,
-                    Ty::Usize,
-                    BinOp::Add,
-                    copy(staged.lds_idx),
-                    cu(j * a_tile.major.k_step(a_tile.stride)),
-                );
-                writes.push((ACTIVATION_ARRAY, slot, part));
-            } else {
-                let value = read_activation(load, read.activation_stored, activation, idx);
-                let slot = bin(
-                    load,
-                    Ty::Usize,
-                    BinOp::Add,
-                    copy(staged.lds_idx),
-                    cu(j * a_tile.major.k_step(a_tile.stride)),
-                );
-                let part = read.stage_activation(load, micro, value);
-                writes.push((ACTIVATION_ARRAY, slot, part));
-            }
-        }
-    }
-}
-
-/// The weight runs of an `[N, K]` weight in the round starting at `kt_base`, each read by `weight_run`.
-fn stage_row_weight(
-    rounds: &Rounds,
-    weight_run: &mut WeightRun<'_>,
-    load: &mut Emit,
-    kt_base: Local,
-    writes: &mut Vec<StagedWrite>,
-) {
-    let launch = rounds.launch;
-    let (run, stage_run) = (launch.run, launch.stage_run());
-    let [_, b_tile] = launch.shape.tiles();
-    let GridTile { k, weight_rows, .. } = rounds.tile;
-    let alias_pool = launch.alias_pool();
-    for staged in &rounds.b_slots {
-        if alias_pool {
-            let mut vals = Vec::with_capacity(stage_run);
-            if run == 1 {
-                for j in 0..stage_run {
-                    let k_off = if j == 0 {
-                        staged.k_offset
-                    } else {
-                        bin(load, Ty::Usize, BinOp::Add, copy(staged.k_offset), cu(j))
-                    };
-                    let (unclamped, start) = rounds.run_start(load, kt_base, k_off);
-                    let mask = rounds.k_mask(load, unclamped);
-                    let values = weight_run(
-                        load,
-                        &rounds.step_state,
-                        staged.source,
-                        start,
-                        1,
-                        k,
-                        weight_rows,
-                    );
-                    vals.push(rounds.stage_weight_scalar(load, values[0], mask));
-                }
-            } else {
-                let (unclamped, start) = rounds.run_start(load, kt_base, staged.k_offset);
-                let mask = rounds.k_mask(load, unclamped);
-                let values = weight_run(
-                    load,
-                    &rounds.step_state,
-                    staged.source,
-                    start,
-                    run,
-                    k,
-                    weight_rows,
-                );
-                for &decoded in &values {
-                    vals.push(rounds.stage_weight_scalar(load, decoded, mask));
-                }
-            }
-            for (p, &[low, high]) in vals.as_chunks::<2>().0.iter().enumerate() {
-                let word = load.let_(
-                    Ty::U32,
-                    Rvalue::PackHalves {
-                        low: copy(low),
-                        high: copy(high),
-                    },
-                );
-                let slot = if p == 0 {
-                    staged.lds_idx
-                } else {
-                    bin(load, Ty::Usize, BinOp::Add, copy(staged.lds_idx), cu(p))
-                };
-                writes.push((SHARED_POOL_ARRAY, slot, word));
-            }
-            continue;
-        }
-        let (unclamped, start) = rounds.run_start(load, kt_base, staged.k_offset);
-        let mask = rounds.k_mask(load, unclamped);
-        let values = weight_run(
-            load,
-            &rounds.step_state,
-            staged.source,
-            start,
-            run,
-            k,
-            weight_rows,
-        );
-        for (j, &decoded) in values.iter().enumerate() {
-            let slot = bin(
-                load,
-                Ty::Usize,
-                BinOp::Add,
-                copy(staged.lds_idx),
-                cu(j * b_tile.major.k_step(b_tile.stride)),
-            );
-            rounds.stage_weight_value(load, decoded, mask, slot, writes);
-        }
-    }
-}
-
-/// The column blocks of a `[K, N]` weight in the round starting at `kt_base`: each block's `deep` rows of `K`,
-/// each a read of its `cols` adjacent columns; value `(kk, c)` lands at `K` offset `k_offset + kk` of column
-/// `col + c` of the staged tile.
-fn stage_column_weight(
-    rounds: &Rounds,
-    (weight, lane): (Local, WeightLane),
-    load: &mut Emit,
-    kt_base: Local,
-    writes: &mut Vec<StagedWrite>,
-) {
-    let [_, b_tile] = rounds.launch.shape.tiles();
-    let stride_b = b_tile.stride;
-    let GridTile {
-        k,
-        out_per_block,
-        last_run,
-        ..
-    } = rounds.tile;
-    let (read, b_slab) = (rounds.read, rounds.b_slab);
-    let ColumnBlock { cols, deep } = rounds.launch.columns;
-    let alias_pool = rounds.launch.alias_pool();
-    let max_k = last_run
-        .is_some()
-        .then(|| bin(load, Ty::Usize, BinOp::Sub, copy(k), cu(1)));
-    for staged in &rounds.b_slots {
-        if alias_pool {
-            let mut per_col: Vec<Vec<Local>> =
-                (0..cols).map(|_| Vec::with_capacity(deep)).collect();
-            for kk in 0..deep {
-                let k_at = bin(
-                    load,
-                    Ty::Usize,
-                    BinOp::Add,
-                    copy(kt_base),
-                    copy(staged.k_offset),
-                );
-                let k_at = bin(load, Ty::Usize, BinOp::Add, copy(k_at), cu(kk));
-                let mask = rounds.k_mask(load, k_at);
-                let k_read = match max_k {
-                    Some(max_k) => bin(load, Ty::Usize, BinOp::Min, copy(k_at), copy(max_k)),
-                    None => k_at,
-                };
-                let row = bin(
-                    load,
-                    Ty::Usize,
-                    BinOp::Mul,
-                    copy(k_read),
-                    copy(out_per_block),
-                );
-                let in_slab = bin(load, Ty::Usize, BinOp::Add, copy(row), copy(staged.source));
-                let first = bin(load, Ty::Usize, BinOp::Add, copy(b_slab), copy(in_slab));
-                for (c, col_vals) in per_col.iter_mut().enumerate() {
-                    let idx = bin(load, Ty::Usize, BinOp::Add, copy(first), cu(c));
-                    let raw = lane.emit_elem(load, read.conversions, weight, idx);
-                    col_vals.push(rounds.stage_weight_scalar(load, raw, mask));
-                }
-            }
-            for (c, col_vals) in per_col.iter().enumerate() {
-                for (p, &[low, high]) in col_vals.as_chunks::<2>().0.iter().enumerate() {
-                    let word = load.let_(
-                        Ty::U32,
-                        Rvalue::PackHalves {
-                            low: copy(low),
-                            high: copy(high),
-                        },
-                    );
-                    let at = c * (stride_b / 2) + p;
-                    let slot = if at == 0 {
-                        staged.lds_idx
-                    } else {
-                        bin(load, Ty::Usize, BinOp::Add, copy(staged.lds_idx), cu(at))
-                    };
-                    writes.push((SHARED_POOL_ARRAY, slot, word));
-                }
-            }
-            continue;
-        }
-        for kk in 0..deep {
-            let k_at = bin(
-                load,
-                Ty::Usize,
-                BinOp::Add,
-                copy(kt_base),
-                copy(staged.k_offset),
-            );
-            let k_at = bin(load, Ty::Usize, BinOp::Add, copy(k_at), cu(kk));
-            let mask = rounds.k_mask(load, k_at);
-            let k_read = match max_k {
-                Some(max_k) => bin(load, Ty::Usize, BinOp::Min, copy(k_at), copy(max_k)),
-                None => k_at,
-            };
-            let row = bin(
-                load,
-                Ty::Usize,
-                BinOp::Mul,
-                copy(k_read),
-                copy(out_per_block),
-            );
-            let in_slab = bin(load, Ty::Usize, BinOp::Add, copy(row), copy(staged.source));
-            let first = bin(load, Ty::Usize, BinOp::Add, copy(b_slab), copy(in_slab));
-            for c in 0..cols {
-                let idx = bin(load, Ty::Usize, BinOp::Add, copy(first), cu(c));
-                let raw = lane.emit_elem(load, read.conversions, weight, idx);
-                let at = kk * b_tile.major.k_step(stride_b) + c * b_tile.major.x_step(stride_b);
-                let slot = bin(load, Ty::Usize, BinOp::Add, copy(staged.lds_idx), cu(at));
-                rounds.stage_weight_value(load, raw, mask, slot, writes);
-            }
-        }
-    }
-}
-
-/// Write one round's staged values into workgroup memory.
-fn write_staged(e: &mut Emit, writes: &[StagedWrite]) {
-    for &(array, slot, value) in writes {
-        e.write_lds(array, copy(slot), copy(value));
-    }
-}
-
 /// A round's dot: the unrolled micro-tile steps over the two staged tiles into the lane's accumulator.
 struct Dot<'a> {
     shape: LaunchShape,
+    packed_lds: bool,
     geometry: &'a Geometry,
     acc: &'a mut Acc,
 }
@@ -1321,6 +971,11 @@ impl Dot<'_> {
             (
                 Staged::x_major_packed_u32(SHARED_POOL_ARRAY, 0, a_tile.stride),
                 Staged::x_major_packed_u32(SHARED_POOL_ARRAY, a_tile.len / 2, b_tile.stride),
+            )
+        } else if self.packed_lds {
+            (
+                Staged::x_major_packed_u32(ACTIVATION_ARRAY, 0, a_tile.stride),
+                Staged::x_major_packed_u32(WEIGHT_ARRAY, 0, b_tile.stride),
             )
         } else {
             (
@@ -1534,9 +1189,6 @@ fn emit_stores(
     )
 }
 
-/// One value a round stages: the LDS array, the slot in it and the value written there.
-type StagedWrite = (u8, Local, Local);
-
 /// `statements` (one straight-line run) split into the part that issues its memory reads and the part that uses
 /// what they read, each in its original order: the first holds every statement that reads no loaded value (the
 /// address arithmetic and the reads themselves), the second everything that does (decode, rounding,
@@ -1664,57 +1316,11 @@ fn staged_word(e: &mut Emit, major: StagedMajor, stride: usize, k: Local, x: Loc
     bin(e, Ty::Usize, BinOp::Add, copy(row), copy(inner))
 }
 
-/// Read and stage activation element `idx` for `micro`: when `micro` is a fragment tile and the activation is
-/// already stored in that exact fragment dtype, copy the 16-bit element straight into LDS with zero widen/narrow
-/// round-trip; otherwise widen (if narrow) and stage via [`ProductRead::stage_activation`].
-fn read_and_stage_activation(
-    e: &mut Emit,
-    read: ProductRead,
-    micro: MicroTile,
-    activation: Local,
-    idx: Local,
-) -> Local {
-    if let MicroTile::Fragment(tile) = micro
-        && read.activation_stored == Some(tile.dtype)
-    {
-        return e.let_(
-            stored_ty(read.activation_stored),
-            Rvalue::Use(Operand::Copy(elem(activation, idx))),
-        );
-    }
-    let value = read_activation(e, read.activation_stored, activation, idx);
-    read.stage_activation(e, micro, value)
-}
-
-/// Activation element `idx` as the f32 value the products read: the f32 element, or the element of the fragment
-/// dtype the planner stored the activation in (POOT-1448), widened exactly.
-fn read_activation(
-    e: &mut Emit,
-    stored: Option<FragmentDtype>,
-    activation: Local,
-    idx: Local,
-) -> Local {
-    let raw = e.let_(
-        stored_ty(stored),
-        Rvalue::Use(Operand::Copy(elem(activation, idx))),
-    );
-    match stored {
-        None => raw,
-        Some(_) => e.let_(
-            Ty::F32,
-            Rvalue::Cast {
-                to: Ty::F32,
-                operand: copy(raw),
-            },
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::Schedule;
     use super::*;
-    use poot_graph_ir::OperandPrecision;
+    use poot_graph_ir::{FragmentDtype, OperandPrecision};
     use poot_kernel_ir::{AtomicOp, Constant, ProjectionElem};
 
     fn l(index: u32) -> Local {

@@ -699,10 +699,13 @@ fn core_object(
             status,
             stderr,
         },
-        CodegenError::NoContraction(_)
+        CodegenError::Opt { .. }
+        | CodegenError::NoContraction(_)
         | CodegenError::ArtifactTooLarge(_)
         | CodegenError::NotAByteTarget(_) => {
-            unreachable!("only SPIR-V post-processing and the byte-kernel cache raise this")
+            unreachable!(
+                "only GPU opt, SPIR-V post-processing, and the byte-kernel cache raise this"
+            )
         }
     })?;
     let bytes = std::fs::read(&out)?;

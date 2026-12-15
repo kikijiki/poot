@@ -481,6 +481,9 @@ pub(crate) struct Pins<'a> {
     /// The device compiler a tiling's register feasibility is asked of ([`crate::CompileOptions::register_feedback`]);
     /// `None` leaves it to the register model.
     pub(crate) feedback: Option<&'a crate::RegisterFeedback>,
+    /// The compile's operand-precision policy ([`crate::CompileOptions::matmul_precision`]): gates
+    /// matrix-unit schedules that narrow operands (such as chunkwise `FragmentTiled` delta-rule scans).
+    pub(crate) matmul_precision: poot_graph_ir::MatmulPrecision,
 }
 
 impl<'a> Site<'a> {
@@ -527,6 +530,11 @@ impl<'a> Site<'a> {
     /// The geometry a packed decode Gemv at this site must run, if the compile pinned one.
     pub(crate) fn packed_gemv_pin(&self) -> Option<crate::PackedGemvPin> {
         self.pins.packed_gemv
+    }
+
+    /// The compile's operand-precision policy.
+    pub(crate) fn matmul_precision(&self) -> poot_graph_ir::MatmulPrecision {
+        self.pins.matmul_precision
     }
 
     /// The body limits a kernel generated at this site is held to.

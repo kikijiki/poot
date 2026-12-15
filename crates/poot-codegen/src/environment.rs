@@ -1,6 +1,7 @@
 //! The process boundary of the kernel compiler: the one place in this crate that reads the process environment.
 //!
-//! The compiler's tools (`POOT_LLC`, `POOT_AIE_LLC`, `POOT_AIE_IRON`, `POOT_AMD_CLANG`, `POOT_ROCM_DEVICE_LIBS`)
+//! The compiler's tools (`POOT_LLC`, `POOT_OPT`, `POOT_AIE_LLC`, `POOT_AIE_IRON`, `POOT_AMD_CLANG`,
+//! `POOT_ROCM_DEVICE_LIBS`)
 //! and the cache location (`POOT_KERNEL_CACHE`, `POOT_KERNEL_CACHE_DIR`, `XDG_CACHE_HOME`, `HOME`) are properties
 //! of the machine the process runs on, not choices of a caller: a nix devshell exports the tools, and the cache
 //! is shared by every process of the user. Neither changes what a kernel computes (`epoch` folds the resolved

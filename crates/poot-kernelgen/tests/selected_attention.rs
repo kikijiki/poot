@@ -829,8 +829,16 @@ fn the_fragment_selected_attention_lowers_to_wmma_ptx_and_coopmat_spirv() {
         .unwrap_or_else(|e| panic!("Nvptx: {e}"));
     let ptx = std::fs::read_to_string(&ptx_out).unwrap();
     assert!(
-        ptx.contains("wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32"),
-        "expected tensor-core wmma.mma.sync in PTX"
+        ptx.contains("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"),
+        "expected tensor-core mma.sync.aligned.m16n8k16 in PTX"
+    );
+    assert!(
+        ptx.contains("ldmatrix.sync.aligned.m8n8.x4.shared.b16"),
+        "expected ldmatrix.sync.aligned.m8n8.x4.shared.b16 in PTX"
+    );
+    assert!(
+        !ptx.contains("wmma."),
+        "expected zero legacy wmma.* instructions in PTX"
     );
     let shared_bytes: usize = ptx
         .lines()

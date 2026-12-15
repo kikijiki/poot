@@ -108,6 +108,7 @@ pub struct CompiledKernel {
     args: Box<[ArgSchema]>,
     has_trap: bool,
     index_width: poot_kernel_ir::IndexWidth,
+    dynamic_shared_bytes: u32,
 }
 
 impl CompiledKernel {
@@ -139,6 +140,7 @@ impl CompiledKernel {
             args: args.into(),
             has_trap,
             index_width: poot_kernel_ir::IndexWidth::Native,
+            dynamic_shared_bytes: 0,
         }
     }
 
@@ -151,6 +153,20 @@ impl CompiledKernel {
     /// math cannot reach.
     pub unsafe fn with_index_width(mut self, index_width: poot_kernel_ir::IndexWidth) -> Self {
         self.index_width = index_width;
+        self
+    }
+
+    /// This kernel with the dynamic shared-memory byte count its compiled code expects at launch
+    /// (`0` for static `.shared` / non-NVPTX targets, or the 16-byte-aligned `@__poot_dyn_lds` size when
+    /// NVPTX exceeds the 48 KiB static shared-memory ceiling).
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must match the dynamic shared-memory size `code` was compiled to index (`nvptx_dynamic_shared_bytes`
+    /// of the body `code` came from): passing a smaller count would make the kernel index past its dynamic shared
+    /// allocation on the device.
+    pub unsafe fn with_dynamic_shared_bytes(mut self, bytes: u32) -> Self {
+        self.dynamic_shared_bytes = bytes;
         self
     }
 
@@ -184,6 +200,12 @@ impl CompiledKernel {
     /// only to lengths its [`poot_kernel_ir::IndexBound`] keeps within [`poot_kernel_ir::IndexBound::U32_LIMIT`].
     pub fn index_width(&self) -> poot_kernel_ir::IndexWidth {
         self.index_width
+    }
+
+    /// Dynamic shared-memory bytes the runtime must pass to launch this kernel (`0` when static `.shared` or a
+    /// non-NVPTX target is used; `> 49_152` on NVPTX when opt-in dynamic shared memory is required).
+    pub fn dynamic_shared_bytes(&self) -> u32 {
+        self.dynamic_shared_bytes
     }
 }
 

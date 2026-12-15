@@ -525,7 +525,10 @@ fn wmma_tile_is_one_body_lowered_on_every_target() {
             CodegenTarget::AmdGcn(AmdArch::gfx1151()),
             "llvm.amdgcn.wmma.f32.16x16x16.f16",
         ),
-        (CodegenTarget::Nvptx, "llvm.nvvm.wmma.m16n16k16.mma.row.row"),
+        (
+            CodegenTarget::Nvptx,
+            "llvm.nvvm.mma.m16n8k16.row.col.f32.f32",
+        ),
     ] {
         let ir = emit_llvm_ir(&body, target)
             .unwrap_or_else(|e| panic!("wmma_tile must lower on {target:?}: {e}"));
@@ -552,16 +555,43 @@ fn wmma_tile_is_one_body_lowered_on_every_target() {
         "SPIR-V B fragment must be Use=1 (MatrixB): {spirv_ir}"
     );
 
-    // NVPTX: the `load.a`/`load.b` intrinsic names are which the NVVM WMMA fragment table keys A vs
-    // B on, both with the F16 dtype token.
+    // NVPTX: uses paired `mma.sync.aligned.m16n8k16` (zero legacy `llvm.nvvm.wmma.*`). For a row-major A
+    // load (`m * stride + k`), `group = lane / 4` (`lshr i32`) is multiplied by `stride` (`16`) while
+    // `tid2 = (lane % 4) * 2` (`shl i32`) is the column offset; for a row-major B load (`k * stride + n`),
+    // `tid2` is multiplied by `stride` while `group` is the column offset.
     let nvptx_ir = emit_llvm_ir(&body, CodegenTarget::Nvptx).unwrap();
     assert!(
-        nvptx_ir.contains("llvm.nvvm.wmma.m16n16k16.load.a.row.stride.f16.p0"),
-        "NVPTX A fragment must load via load.a: {nvptx_ir}"
+        !nvptx_ir.contains("llvm.nvvm.wmma"),
+        "NVPTX must emit zero legacy llvm.nvvm.wmma intrinsics: {nvptx_ir}"
+    );
+    let nvptx_lane_call = "tail call i32 @llvm.nvvm.read.ptx.sreg.laneid()";
+    let mut nvptx_parts = nvptx_ir.splitn(4, nvptx_lane_call);
+    let _before = nvptx_parts.next().expect("text before NVPTX A lane call");
+    let nvptx_a = nvptx_parts.next().expect("NVPTX A load block");
+    let nvptx_b = nvptx_parts.next().expect("NVPTX B load block");
+    let first_mul_lhs = |block: &str| {
+        block
+            .lines()
+            .find_map(|line| {
+                let rhs = line.split_once("= mul i32 ")?.1;
+                Some(rhs.split_once(", ")?.0.trim().to_string())
+            })
+            .expect("mul i32 in NVPTX load block")
+    };
+    let def_op = |block: &str, reg: &str| {
+        block
+            .lines()
+            .find(|line| line.trim_start().starts_with(&format!("{reg} = ")))
+            .expect("register definition in NVPTX load block")
+            .to_string()
+    };
+    assert!(
+        def_op(nvptx_a, &first_mul_lhs(nvptx_a)).contains("= lshr i32 "),
+        "NVPTX row-major A must multiply group (lshr) by stride: {nvptx_a}"
     );
     assert!(
-        nvptx_ir.contains("llvm.nvvm.wmma.m16n16k16.load.b.row.stride.f16.p0"),
-        "NVPTX B fragment must load via load.b: {nvptx_ir}"
+        def_op(nvptx_b, &first_mul_lhs(nvptx_b)).contains("= shl i32 "),
+        "NVPTX row-major B must multiply 2*tid (shl) by stride: {nvptx_b}"
     );
 
     // AMDGCN: `emit_wmma_load_ab_amdgcn`'s per-lane offset arithmetic differs between a row-major A and a

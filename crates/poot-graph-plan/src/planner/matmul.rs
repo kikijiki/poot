@@ -857,11 +857,34 @@ pub(super) fn dense_tiled_plan(
         activation_stored,
     } = body;
     let (tiling, dispatches) = register_tiled_launch(site, shape, caps)?;
-    planned_dispatches(
+    // Longest element count bound to any parameter of the dispatch: activation, output, packed/unpacked weight,
+    // epilogue leaves (at most `out_elems` by broadcast), or metadata (5 words).
+    let blocks = shape.blocks as u64;
+    let act_elems = blocks
+        .saturating_mul(shape.m_per_block as u64)
+        .saturating_mul(shape.k as u64);
+    let out_elems = blocks
+        .saturating_mul(shape.m_per_block as u64)
+        .saturating_mul(shape.out_per_block as u64);
+    let weight_elems = blocks
+        .saturating_mul(shape.out_per_block as u64)
+        .saturating_mul(shape.k as u64);
+    let weight_binding = match weight {
+        kg::DenseTiledWeight::Nk(storage)
+            if storage == poot_target::BufferStorage::bf16_packed()
+                || storage == poot_target::BufferStorage::f16_packed() =>
+        {
+            weight_elems.div_ceil(2)
+        }
+        _ => weight_elems,
+    };
+    let longest = act_elems.max(out_elems).max(weight_binding).max(5);
+    planned_dispatches_bounded(
         site,
         backend,
         caps,
         dispatches,
+        longest,
         |TiledDispatch { grid, meta }| {
             KernelRequest::Contraction(ContractionSpec::DenseTiled(kg::DenseTiledContraction {
                 weight,
@@ -890,6 +913,36 @@ pub(super) fn planned_dispatches(
             dispatches
                 .into_iter()
                 .map(|dispatch| Planned::generated_dispatch(site, request(dispatch), backend, caps))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+    }
+}
+
+/// [`planned_dispatches`] with the longest bound element count `longest` so `build` can narrow index math.
+fn planned_dispatches_bounded(
+    site: Site<'_>,
+    backend: Backend,
+    caps: &DeviceCaps,
+    dispatches: Vec<TiledDispatch>,
+    longest: u64,
+    request: impl Fn(TiledDispatch) -> KernelRequest,
+) -> Result<Planned, PlanError> {
+    match <[TiledDispatch; 1]>::try_from(dispatches) {
+        Ok([dispatch]) => {
+            Planned::generated_bounded(site, request(dispatch), backend, caps, longest)
+        }
+        Err(dispatches) => Planned::split(
+            dispatches
+                .into_iter()
+                .map(|dispatch| {
+                    Planned::generated_dispatch_bounded(
+                        site,
+                        request(dispatch),
+                        backend,
+                        caps,
+                        longest,
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()?,
         ),
     }

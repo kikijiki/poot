@@ -208,6 +208,10 @@ pub(crate) struct TiledLaunch {
     /// Whether `K` is a whole number of rounds: then no run, element or round of the loop reaches past `K` but the
     /// one past the last that the pipeline issues and never uses, and the body emits no tail mask or clamp.
     pub(super) whole_rounds: bool,
+    /// Power-of-two element alignment guaranteed to divide `K` (capped at 8).
+    pub(super) k_align: usize,
+    /// Power-of-two element alignment guaranteed to divide `out_per_block` (capped at 8).
+    pub(super) out_align: usize,
 }
 
 impl TiledLaunch {
@@ -247,12 +251,21 @@ impl TiledLaunch {
                 divisor: shape.lane_count(),
             });
         }
+        let align_of = |extent: usize| {
+            if extent == 0 {
+                1
+            } else {
+                1usize << extent.trailing_zeros().min(3)
+            }
+        };
         Ok(Self {
             shape,
             run,
             layout,
             columns: ColumnBlock::of(shape, extents.out_per_block),
             whole_rounds: extents.k.is_multiple_of(shape.depth),
+            k_align: align_of(extents.k),
+            out_align: align_of(extents.out_per_block),
         })
     }
 
@@ -261,12 +274,29 @@ impl TiledLaunch {
         self.run
     }
 
+    /// Whether `K` is a whole number of rounds (no tail masking needed).
+    pub(crate) const fn whole_rounds(self) -> bool {
+        self.whole_rounds
+    }
+
+    /// The micro-tile of this launch.
+    pub(crate) const fn micro(self) -> MicroTile {
+        self.shape.micro
+    }
+
     /// Whether operands and `Opaque` accumulator scratch share one packed `Ty::U32` LDS word pool.
     pub(super) const fn alias_pool(self) -> bool {
         self.shape.alias_scratch
     }
 
-    /// Consecutive `K` values covered by one staged run slot (always even under `alias_pool`).
+    /// Whether staged fragment operand tiles pack two 16-bit elements per `Ty::U32` LDS word (`st.shared.u32`
+    /// instead of 16-bit `st.shared.b16`), either in the aliased pool or in dedicated `[A, B]` `Ty::U32` arrays.
+    pub(crate) const fn packed_lds(self) -> bool {
+        self.alias_pool()
+            || (matches!(self.shape.micro, MicroTile::Fragment(_)) && self.run.is_multiple_of(2))
+    }
+
+    /// Consecutive `K` values covered by one staged run slot (always even under `packed_lds`).
     pub(super) const fn stage_run(self) -> usize {
         staged_run_len(self.shape, self.run)
     }
@@ -282,10 +312,15 @@ impl TiledLaunch {
     }
 }
 
-/// The LDS arrays: when `shape.alias_scratch`, one `Ty::U32` word pool of
-/// `max((a_tile.len + b_tile.len) / 2, scratch_words)` words; otherwise `[activation, weight]` of `staged_ty`
-/// followed by an `f32` scratch array when `spills` (`Opaque` fragment).
-pub(super) fn workgroup_locals(shape: LaunchShape, spills: bool) -> Vec<WorkgroupLocalDecl> {
+/// The LDS arrays:
+/// - when `shape.alias_scratch`, one `Ty::U32` word pool of `max((a_tile.len + b_tile.len) / 2, scratch_words)` words;
+/// - else when `packed_lds`, `[activation, weight]` of `Ty::U32` (`len / 2` words each) plus optional `Ty::F32` scratch;
+/// - else `[activation, weight]` of `staged_ty` followed by an `f32` scratch array when `spills` (`Opaque` fragment).
+pub(super) fn workgroup_locals(
+    shape: LaunchShape,
+    packed_lds: bool,
+    spills: bool,
+) -> Vec<WorkgroupLocalDecl> {
     let micro = shape.micro;
     let [a_tile, b_tile] = shape.tiles();
     if shape.alias_scratch {
@@ -298,13 +333,25 @@ pub(super) fn workgroup_locals(shape: LaunchShape, spills: bool) -> Vec<Workgrou
             len: staged_words.max(scratch_words) as u32,
         }];
     }
-    let mut locals: Vec<WorkgroupLocalDecl> = [a_tile.len, b_tile.len]
-        .into_iter()
-        .map(|len| WorkgroupLocalDecl {
-            elem_ty: micro.staged_ty(),
-            len: len as u32,
-        })
-        .collect();
+    let mut locals: Vec<WorkgroupLocalDecl> = if packed_lds {
+        debug_assert_eq!(a_tile.len % 2, 0, "fragment tile length is even");
+        debug_assert_eq!(b_tile.len % 2, 0, "fragment tile length is even");
+        [a_tile.len / 2, b_tile.len / 2]
+            .into_iter()
+            .map(|len| WorkgroupLocalDecl {
+                elem_ty: Ty::U32,
+                len: len as u32,
+            })
+            .collect()
+    } else {
+        [a_tile.len, b_tile.len]
+            .into_iter()
+            .map(|len| WorkgroupLocalDecl {
+                elem_ty: micro.staged_ty(),
+                len: len as u32,
+            })
+            .collect()
+    };
     if spills {
         locals.push(WorkgroupLocalDecl {
             elem_ty: Ty::F32,

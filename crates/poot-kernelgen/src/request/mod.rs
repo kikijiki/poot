@@ -54,7 +54,7 @@ use crate::matmul::{
 };
 use crate::packed::{PackedKernelSpec, packed_contraction, packed_kernel};
 use crate::reduce::reduce_last_dt;
-use crate::scan::{ScanSpec, scan_body};
+use crate::scan::{DeltaChunkSpec, ScanSpec, delta_chunk_body, scan_body};
 use crate::stable_rank::{StableRankSpec, stable_rank_body};
 use poot_graph_ir::{FragmentDtype, OperandPrecision};
 use poot_quant::WeightFormat;

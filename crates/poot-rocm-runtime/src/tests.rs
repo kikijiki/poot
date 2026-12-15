@@ -10,13 +10,15 @@ use crate::bindings::{
 };
 use crate::buffer::{Pool, RocmAlloc};
 use crate::context::{
-    DevicePoison, Held, StagingBuffer, TimeoutLeaks, UploadStrategy, memory_domain_for_agent,
-    pci_address_from_hsa, ticks_to_duration, upload_strategy_for_pool,
+    DevicePoison, Held, PendingSubmission, StagingBuffer, TimeoutLeaks, UploadStrategy,
+    memory_domain_for_agent, pci_address_from_hsa, ticks_to_duration, upload_strategy_for_pool,
 };
 use crate::discovery::agent_isa_name;
 use crate::error::{check, describe};
+use crate::fake_hsa;
 use crate::hsaco::KernargSlot;
 use crate::hsaco::{ModuleConstruction, kernel_symbol_matches};
+use crate::in_flight::InFlightBuilder;
 use crate::owner::ResourceOwner;
 use crate::queue::{
     QueueProperties, destroy_queue_reference, queue_request, refuse_device_memory_ring,
@@ -3721,627 +3723,6 @@ fn ring_writer_sets_system_scope_fences_at_batch_boundaries() {
     );
 }
 
-/// Deterministic model-free fake HSA runtime for POOT-1673: exercises the real `RocmContext`
-/// allocation, zeroing, upload ring, DMA download and quarantine/poison paths without requiring a
-/// GPU or `libhsa-runtime64.so.1`, and without sleeps or timing races.
-mod fake_hsa {
-    use super::*;
-    use crate::discovery::AgentLimits;
-    use crate::ffi::{Funcs, Hsa};
-    use crate::owner::HsaRuntimeOwner;
-    use std::collections::{HashMap, HashSet, VecDeque};
-
-    static SERIALIZE: Mutex<()> = Mutex::new(());
-    static STATE: Mutex<Option<FakeState>> = Mutex::new(None);
-
-    #[derive(Clone, Copy, Debug)]
-    pub(super) enum CopyPlan {
-        /// Defer copying `src -> dst` and decrementing the signal to `0` until the signal has been
-        /// polled `polls` times.
-        Deferred { polls: usize },
-        /// Return `HSA_STATUS_SUCCESS` synchronously, then set the completion signal to the
-        /// negative `signal_value` on poll `polls` without completing the copy.
-        AsyncError { polls: usize, signal_value: i64 },
-        /// Return `status != HSA_STATUS_SUCCESS` synchronously from `hsa_amd_memory_async_copy`.
-        SyncError { status: bindings::hsa_status_t },
-    }
-
-    struct PendingCopy {
-        dst: usize,
-        src: usize,
-        size: usize,
-        signal: u64,
-        polls_remaining: usize,
-        /// `None` => copy bytes and set signal to `0`; `Some(v)` => set signal to `v` (negative error).
-        async_error: Option<i64>,
-    }
-
-    struct FakeSignal {
-        value: i64,
-    }
-
-    /// Static 64-byte dummy backing for fake `hsa_queue_t` pointers so `&*ctx.queue` is always
-    /// aligned and valid without touching hardware.
-    static FAKE_QUEUE_STORAGE: [u64; 8] = [0; 8];
-
-    pub(super) struct FakeState {
-        next_signal: u64,
-        signals: HashMap<u64, FakeSignal>,
-        pub(super) destroyed_signals: Vec<u64>,
-        /// Pool allocations backed by owned `Vec<u8>` initialized dirty (`0xA5`).
-        allocations: HashMap<usize, Vec<u8>>,
-        pub(super) allocated_ptrs: Vec<usize>,
-        pub(super) freed_ptrs: Vec<usize>,
-        locked_ptrs: HashSet<usize>,
-        pub(super) unlocked_ptrs: Vec<usize>,
-        pending_copies: Vec<PendingCopy>,
-        copy_plans: VecDeque<CopyPlan>,
-        default_plan: CopyPlan,
-        pub(super) copy_calls: usize,
-        pub(super) queue_read_polls: usize,
-    }
-
-    impl FakeState {
-        fn new(default_plan: CopyPlan) -> Self {
-            Self {
-                next_signal: 1,
-                signals: HashMap::new(),
-                destroyed_signals: Vec::new(),
-                allocations: HashMap::new(),
-                allocated_ptrs: Vec::new(),
-                freed_ptrs: Vec::new(),
-                locked_ptrs: HashSet::new(),
-                unlocked_ptrs: Vec::new(),
-                pending_copies: Vec::new(),
-                copy_plans: VecDeque::new(),
-                default_plan,
-                copy_calls: 0,
-                queue_read_polls: 0,
-            }
-        }
-
-        pub(super) fn pending_copy_count(&self) -> usize {
-            self.pending_copies.len()
-        }
-
-        pub(super) fn allocation_bytes(&self, ptr: usize) -> Option<&[u8]> {
-            self.allocations.get(&ptr).map(Vec::as_slice)
-        }
-    }
-
-    pub(super) struct FakeSession {
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl FakeSession {
-        pub(super) fn start(
-            default_plan: CopyPlan,
-            plans: impl IntoIterator<Item = CopyPlan>,
-        ) -> Self {
-            let lock = SERIALIZE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut state = FakeState::new(default_plan);
-            state.copy_plans.extend(plans);
-            *STATE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
-            Self { _lock: lock }
-        }
-
-        pub(super) fn with_state<R>(&self, f: impl FnOnce(&mut FakeState) -> R) -> R {
-            let mut guard = STATE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            f(guard.as_mut().expect("fake HSA session is active"))
-        }
-
-        pub(super) fn context(&self, memory_domain: MemoryDomain) -> RocmContext {
-            let upload_strategy = match memory_domain {
-                MemoryDomain::Host => UploadStrategy::HostWrite,
-                MemoryDomain::Local => UploadStrategy::Dma,
-            };
-            self.context_with(memory_domain == MemoryDomain::Host, upload_strategy)
-        }
-
-        pub(super) fn context_with(
-            &self,
-            unified_memory: bool,
-            upload_strategy: UploadStrategy,
-        ) -> RocmContext {
-            let queue_ptr =
-                (&raw const FAKE_QUEUE_STORAGE as *const bindings::hsa_queue_t).cast_mut();
-            RocmContext {
-                hsa: Arc::new(HsaRuntimeOwner {
-                    hsa: Hsa::from_fake_funcs(fake_funcs()),
-                    memory: MemoryCounters::new(),
-                    uploads_in_flight: Mutex::default(),
-                }),
-                gpu_agent: bindings::hsa_agent_t { handle: 1 },
-                isa_name: "amdgcn-amd-amdhsa--gfx1151".to_string(),
-                wavefront: 32,
-                fine_pool: bindings::hsa_amd_memory_pool_t { handle: 1 },
-                coarse_pool: bindings::hsa_amd_memory_pool_t { handle: 2 },
-                memory_domain: memory_domain_for_agent(unified_memory),
-                upload_strategy,
-                pci_address: poot_target::Queried::Unknown,
-                queue: queue_ptr,
-                vram_total_bytes: 1 << 30,
-                unified_memory,
-                compute_units: Some(40),
-                limits: AgentLimits {
-                    workgroup_max_dim: [1024, 1024, 1024],
-                    workgroup_max_size: 1024,
-                    grid_max_dim: [u32::MAX, u32::MAX, u32::MAX],
-                    group_segment_bytes: 65_536,
-                },
-                timeouts: TimeoutLeaks::default(),
-                pending: Mutex::default(),
-                upload_ring: Mutex::default(),
-                zero_source: Mutex::default(),
-                batch_waits: Arc::default(),
-                dispatch_checks: std::sync::atomic::AtomicU64::new(0),
-                blocked_nanos: std::sync::atomic::AtomicU64::new(0),
-                wait_timeout: std::time::Duration::from_secs(2),
-                device_timing: None,
-                links: None,
-                active_host_writes: std::cell::Cell::new(0),
-            }
-        }
-    }
-
-    impl Drop for FakeSession {
-        fn drop(&mut self) {
-            *STATE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        }
-    }
-
-    fn poll_signal(signal: bindings::hsa_signal_t) -> i64 {
-        let mut guard = STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(state) = guard.as_mut() else {
-            return 0;
-        };
-        let mut completed = Vec::new();
-        for (idx, copy) in state.pending_copies.iter_mut().enumerate() {
-            if copy.signal == signal.handle {
-                if copy.polls_remaining > 0 {
-                    copy.polls_remaining -= 1;
-                }
-                if copy.polls_remaining == 0 {
-                    completed.push(idx);
-                }
-            }
-        }
-        for idx in completed.into_iter().rev() {
-            let copy = state.pending_copies.remove(idx);
-            if let Some(err_val) = copy.async_error {
-                if let Some(sig) = state.signals.get_mut(&copy.signal) {
-                    sig.value = err_val;
-                }
-            } else {
-                // SAFETY: `copy.src` and `copy.dst` come from live fake pool / staging allocations
-                // of at least `copy.size` bytes and do not overlap.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        copy.src as *const u8,
-                        copy.dst as *mut u8,
-                        copy.size,
-                    );
-                }
-                if let Some(sig) = state.signals.get_mut(&copy.signal) {
-                    sig.value -= 1;
-                }
-            }
-        }
-        state.signals.get(&signal.handle).map_or(0, |s| s.value)
-    }
-
-    unsafe extern "C" fn fake_shut_down() -> bindings::hsa_status_t {
-        bindings::HSA_STATUS_SUCCESS
-    }
-
-    unsafe extern "C" fn fake_signal_create(
-        initial_value: bindings::hsa_signal_value_t,
-        _num_consumers: u32,
-        _consumers: *const bindings::hsa_agent_t,
-        signal: *mut bindings::hsa_signal_t,
-    ) -> bindings::hsa_status_t {
-        let mut guard = STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = guard.as_mut().expect("fake HSA session active");
-        let handle = state.next_signal;
-        state.next_signal += 1;
-        state.signals.insert(
-            handle,
-            FakeSignal {
-                value: initial_value,
-            },
-        );
-        // SAFETY: `signal` is a valid out-pointer from `dma_copy_begin`.
-        unsafe { *signal = bindings::hsa_signal_t { handle } };
-        bindings::HSA_STATUS_SUCCESS
-    }
-
-    unsafe extern "C" fn fake_signal_destroy(
-        signal: bindings::hsa_signal_t,
-    ) -> bindings::hsa_status_t {
-        let mut guard = STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(state) = guard.as_mut() {
-            state.destroyed_signals.push(signal.handle);
-            state.signals.remove(&signal.handle);
-        }
-        bindings::HSA_STATUS_SUCCESS
-    }
-
-    unsafe extern "C" fn fake_signal_load_relaxed(
-        signal: bindings::hsa_signal_t,
-    ) -> bindings::hsa_signal_value_t {
-        poll_signal(signal)
-    }
-
-    unsafe extern "C" fn fake_signal_wait_scacquire(
-        signal: bindings::hsa_signal_t,
-        _condition: u32,
-        _compare_value: bindings::hsa_signal_value_t,
-        _timeout_hint: u64,
-        _wait_state_hint: u32,
-    ) -> bindings::hsa_signal_value_t {
-        poll_signal(signal)
-    }
-
-    unsafe extern "C" fn fake_pool_allocate(
-        _pool: bindings::hsa_amd_memory_pool_t,
-        size: usize,
-        _flags: u32,
-        ptr: *mut *mut c_void,
-    ) -> bindings::hsa_status_t {
-        let mut guard = STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = guard.as_mut().expect("fake HSA session active");
-        // Fill with non-zero bytes so an incomplete or skipped zero-fill is immediately visible.
-        let mut buf = vec![0xA5u8; size.max(4)];
-        let raw = buf.as_mut_ptr() as usize;
-        state.allocations.insert(raw, buf);
-        state.allocated_ptrs.push(raw);
-        // SAFETY: `ptr` is a valid out-pointer from `pool_alloc`.
-        unsafe { *ptr = raw as *mut c_void };
-        bindings::HSA_STATUS_SUCCESS
-    }
-
-    unsafe extern "C" fn fake_pool_free(ptr: *mut c_void) -> bindings::hsa_status_t {
-        let mut guard = STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(state) = guard.as_mut() {
-            let raw = ptr as usize;
-            state.freed_ptrs.push(raw);
-            state.allocations.remove(&raw);
-        }
-        bindings::HSA_STATUS_SUCCESS
-    }
-
-    unsafe extern "C" fn fake_memory_lock(
-        host_ptr: *mut c_void,
-        _size: usize,
-        _agents: *mut bindings::hsa_agent_t,
-        _num_agent: std::ffi::c_int,
-        agent_ptr: *mut *mut c_void,
-    ) -> bindings::hsa_status_t {
-        let mut guard = STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = guard.as_mut().expect("fake HSA session active");
-        state.locked_ptrs.insert(host_ptr as usize);
-        // SAFETY: `agent_ptr` is a valid out-pointer from `dma_staging`.
-        unsafe { *agent_ptr = host_ptr };
-        bindings::HSA_STATUS_SUCCESS
-    }
-
-    unsafe extern "C" fn fake_memory_unlock(host_ptr: *mut c_void) -> bindings::hsa_status_t {
-        let mut guard = STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(state) = guard.as_mut() {
-            state.unlocked_ptrs.push(host_ptr as usize);
-            state.locked_ptrs.remove(&(host_ptr as usize));
-        }
-        bindings::HSA_STATUS_SUCCESS
-    }
-
-    unsafe extern "C" fn fake_async_copy(
-        dst: *mut c_void,
-        _dst_agent: bindings::hsa_agent_t,
-        src: *const c_void,
-        _src_agent: bindings::hsa_agent_t,
-        size: usize,
-        _num_dep_signals: u32,
-        _dep_signals: *const bindings::hsa_signal_t,
-        completion_signal: bindings::hsa_signal_t,
-    ) -> bindings::hsa_status_t {
-        let mut guard = STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = guard.as_mut().expect("fake HSA session active");
-        state.copy_calls += 1;
-        let plan = state.copy_plans.pop_front().unwrap_or(state.default_plan);
-        match plan {
-            CopyPlan::SyncError { status } => status,
-            CopyPlan::Deferred { polls } => {
-                state.pending_copies.push(PendingCopy {
-                    dst: dst as usize,
-                    src: src as usize,
-                    size,
-                    signal: completion_signal.handle,
-                    polls_remaining: polls,
-                    async_error: None,
-                });
-                bindings::HSA_STATUS_SUCCESS
-            }
-            CopyPlan::AsyncError {
-                polls,
-                signal_value,
-            } => {
-                state.pending_copies.push(PendingCopy {
-                    dst: dst as usize,
-                    src: src as usize,
-                    size,
-                    signal: completion_signal.handle,
-                    polls_remaining: polls,
-                    async_error: Some(signal_value),
-                });
-                bindings::HSA_STATUS_SUCCESS
-            }
-        }
-    }
-
-    unsafe extern "C" fn fake_queue_destroy(
-        _queue: *mut bindings::hsa_queue_t,
-    ) -> bindings::hsa_status_t {
-        bindings::HSA_STATUS_SUCCESS
-    }
-
-    unsafe extern "C" fn fake_queue_load_read_index(_queue: *const bindings::hsa_queue_t) -> u64 {
-        let mut guard = STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(state) = guard.as_mut() {
-            state.queue_read_polls += 1;
-        }
-        0
-    }
-
-    unsafe extern "C" fn fake_queue_add_write_index(
-        _queue: *const bindings::hsa_queue_t,
-        _value: u64,
-    ) -> u64 {
-        0
-    }
-
-    unsafe extern "C" fn fake_signal_store_release(
-        _signal: bindings::hsa_signal_t,
-        _value: bindings::hsa_signal_value_t,
-    ) {
-        unreachable!("unexpected fake_signal_store_release")
-    }
-
-    macro_rules! unused_fn {
-        ($name:ident, $ret:ty $(, $arg:ident : $ty:ty)*) => {
-            unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
-                unreachable!(concat!("unexpected fake HSA call: ", stringify!($name)))
-            }
-        };
-    }
-
-    unused_fn!(unused_init, bindings::hsa_status_t);
-    unused_fn!(
-        unused_iterate_agents,
-        bindings::hsa_status_t,
-        _cb: Option<unsafe extern "C" fn(bindings::hsa_agent_t, *mut c_void) -> bindings::hsa_status_t>,
-        _data: *mut c_void
-    );
-    unused_fn!(
-        unused_agent_get_info,
-        bindings::hsa_status_t,
-        _a: bindings::hsa_agent_t,
-        _attr: u32,
-        _val: *mut c_void
-    );
-    unused_fn!(
-        unused_agent_iterate_regions,
-        bindings::hsa_status_t,
-        _a: bindings::hsa_agent_t,
-        _cb: Option<bindings::HsaRegionIterateCb>,
-        _data: *mut c_void
-    );
-    unused_fn!(
-        unused_region_get_info,
-        bindings::hsa_status_t,
-        _r: bindings::hsa_region_t,
-        _attr: u32,
-        _val: *mut c_void
-    );
-    unused_fn!(
-        unused_isa_get_info_alt,
-        bindings::hsa_status_t,
-        _isa: bindings::hsa_isa_t,
-        _attr: u32,
-        _val: *mut c_void
-    );
-    unused_fn!(
-        unused_system_get_info,
-        bindings::hsa_status_t,
-        _attr: u32,
-        _val: *mut c_void
-    );
-    unused_fn!(
-        unused_profiling_set,
-        bindings::hsa_status_t,
-        _q: *mut bindings::hsa_queue_t,
-        _en: std::ffi::c_int
-    );
-    unused_fn!(
-        unused_profiling_get,
-        bindings::hsa_status_t,
-        _a: bindings::hsa_agent_t,
-        _s: bindings::hsa_signal_t,
-        _t: *mut bindings::hsa_amd_profiling_dispatch_time_t
-    );
-    unused_fn!(
-        unused_queue_create,
-        bindings::hsa_status_t,
-        _a: bindings::hsa_agent_t,
-        _sz: u32,
-        _ty: bindings::hsa_queue_type32_t,
-        _cb: Option<unsafe extern "C" fn(bindings::hsa_status_t, *mut bindings::hsa_queue_t, *mut c_void)>,
-        _data: *mut c_void,
-        _priv_sz: u32,
-        _grp_sz: u32,
-        _out: *mut *mut bindings::hsa_queue_t
-    );
-    unused_fn!(
-        unused_iterate_pools,
-        bindings::hsa_status_t,
-        _a: bindings::hsa_agent_t,
-        _cb: Option<unsafe extern "C" fn(bindings::hsa_amd_memory_pool_t, *mut c_void) -> bindings::hsa_status_t>,
-        _data: *mut c_void
-    );
-    unused_fn!(
-        unused_pool_get_info,
-        bindings::hsa_status_t,
-        _p: bindings::hsa_amd_memory_pool_t,
-        _attr: u32,
-        _val: *mut c_void
-    );
-    unused_fn!(
-        unused_reg_sys_event,
-        bindings::hsa_status_t,
-        _cb: bindings::HsaAmdSystemEventCb,
-        _data: *mut c_void
-    );
-    unused_fn!(
-        unused_reader_create,
-        bindings::hsa_status_t,
-        _p: *const c_void,
-        _sz: usize,
-        _out: *mut bindings::hsa_code_object_reader_t
-    );
-    unused_fn!(
-        unused_reader_destroy,
-        bindings::hsa_status_t,
-        _r: bindings::hsa_code_object_reader_t
-    );
-    unused_fn!(
-        unused_exec_create,
-        bindings::hsa_status_t,
-        _prof: bindings::hsa_profile_t,
-        _rm: bindings::hsa_default_float_rounding_mode_t,
-        _opt: *const std::ffi::c_char,
-        _out: *mut bindings::hsa_executable_t
-    );
-    unused_fn!(
-        unused_exec_load,
-        bindings::hsa_status_t,
-        _e: bindings::hsa_executable_t,
-        _a: bindings::hsa_agent_t,
-        _r: bindings::hsa_code_object_reader_t,
-        _opt: *const std::ffi::c_char,
-        _out: *mut bindings::hsa_loaded_code_object_t
-    );
-    unused_fn!(
-        unused_exec_freeze,
-        bindings::hsa_status_t,
-        _e: bindings::hsa_executable_t,
-        _opt: *const std::ffi::c_char
-    );
-    unused_fn!(
-        unused_exec_destroy,
-        bindings::hsa_status_t,
-        _e: bindings::hsa_executable_t
-    );
-    unused_fn!(
-        unused_exec_get_sym,
-        bindings::hsa_status_t,
-        _e: bindings::hsa_executable_t,
-        _name: *const std::ffi::c_char,
-        _a: *const bindings::hsa_agent_t,
-        _out: *mut bindings::hsa_executable_symbol_t
-    );
-    unused_fn!(
-        unused_sym_get_info,
-        bindings::hsa_status_t,
-        _s: bindings::hsa_executable_symbol_t,
-        _attr: u32,
-        _val: *mut c_void
-    );
-    unused_fn!(
-        unused_exec_iter_syms,
-        bindings::hsa_status_t,
-        _e: bindings::hsa_executable_t,
-        _cb: bindings::hsa_executable_iterate_symbols_cb_t,
-        _data: *mut c_void
-    );
-    unused_fn!(
-        unused_export_dmabuf,
-        bindings::hsa_status_t,
-        _ptr: *const c_void,
-        _size: usize,
-        _dmabuf: *mut std::ffi::c_int,
-        _offset: *mut u64
-    );
-
-    fn fake_funcs() -> Funcs {
-        Funcs {
-            hsa_init: unused_init,
-            hsa_shut_down: fake_shut_down,
-            hsa_iterate_agents: unused_iterate_agents,
-            hsa_agent_get_info: unused_agent_get_info,
-            hsa_agent_iterate_regions: unused_agent_iterate_regions,
-            hsa_region_get_info: unused_region_get_info,
-            hsa_isa_get_info_alt: unused_isa_get_info_alt,
-            hsa_system_get_info: unused_system_get_info,
-            hsa_amd_profiling_set_profiler_enabled: unused_profiling_set,
-            hsa_amd_profiling_get_dispatch_time: unused_profiling_get,
-            hsa_signal_create: fake_signal_create,
-            hsa_signal_destroy: fake_signal_destroy,
-            hsa_signal_store_release: fake_signal_store_release,
-            hsa_signal_load_relaxed: fake_signal_load_relaxed,
-            hsa_signal_wait_scacquire: fake_signal_wait_scacquire,
-            hsa_queue_create: unused_queue_create,
-            hsa_queue_destroy: fake_queue_destroy,
-            hsa_queue_load_read_index_scacquire: fake_queue_load_read_index,
-            hsa_queue_load_read_index_relaxed: fake_queue_load_read_index,
-            hsa_queue_add_write_index_relaxed: fake_queue_add_write_index,
-            hsa_queue_add_write_index_acq_rel: fake_queue_add_write_index,
-            hsa_amd_agent_iterate_memory_pools: unused_iterate_pools,
-            hsa_amd_memory_pool_get_info: unused_pool_get_info,
-            hsa_amd_memory_pool_allocate: fake_pool_allocate,
-            hsa_amd_memory_pool_free: fake_pool_free,
-            hsa_amd_memory_async_copy: fake_async_copy,
-            hsa_amd_memory_lock: fake_memory_lock,
-            hsa_amd_memory_unlock: fake_memory_unlock,
-            hsa_amd_portable_export_dmabuf: unused_export_dmabuf,
-            hsa_amd_register_system_event_handler: unused_reg_sys_event,
-            hsa_code_object_reader_create_from_memory: unused_reader_create,
-            hsa_code_object_reader_destroy: unused_reader_destroy,
-            hsa_executable_create_alt: unused_exec_create,
-            hsa_executable_load_agent_code_object: unused_exec_load,
-            hsa_executable_freeze: unused_exec_freeze,
-            hsa_executable_destroy: unused_exec_destroy,
-            hsa_executable_get_symbol_by_name: unused_exec_get_sym,
-            hsa_executable_symbol_get_info: unused_sym_get_info,
-            hsa_executable_iterate_symbols: unused_exec_iter_syms,
-        }
-    }
-}
-
 /// POOT-1673 Acceptance 1 (model-free): for allocations the host cannot address (both `Pool::Coarse`
 /// and `Pool::Fine` under `UploadStrategy::Dma`, e.g. a discrete GPU's kernarg pool), a zero-fill
 /// copy that completes late (after several signal polls) MUST be proven complete before `allocate`
@@ -4908,4 +4289,469 @@ fn leaked_free_memory_keeps_alloc_guard_charged_as_live() {
             "free_succeeds={free_succeeds}"
         );
     }
+}
+
+/// POOT-1659 (model-free): a timeout observed during `RocmContext::drop` (either in
+/// `complete_pending("drop")` or in `drain_uploads("drop")`) must emit an `ERROR` tracing line
+/// carrying the in-flight diagnostic report (dispatches not proven complete, kernels, changed
+/// kernargs) instead of being discarded silently. A drop-time `DeviceFault` logs once (not
+/// duplicated by `log_drop_failure`), and a healthy drop logs no error.
+///
+/// Mutation: remove `self.log_drop_failure(...)` from `Drop for RocmContext`; the drop-timeout
+/// assertions capture zero error lines and go red.
+#[test]
+fn a_timeout_at_context_drop_logs_the_in_flight_report() {
+    // 1. Pending kernel batch with a mutated kernarg timing out in `complete_pending("drop")`.
+    {
+        let session = fake_hsa::FakeSession::start(fake_hsa::CopyPlan::Deferred { polls: 0 }, []);
+        let mut ctx = session.context(MemoryDomain::Host);
+        ctx.wait_timeout = std::time::Duration::ZERO;
+
+        let kernel = KernelHandle::for_test(0, 32, 0, 0, &[]);
+        let a = ctx
+            .allocate_f32(4, BufferRole::Input)
+            .expect("allocate fine input a");
+        let b = ctx
+            .allocate_f32(4, BufferRole::Input)
+            .expect("allocate fine input b");
+        let kernarg = ctx
+            .bind_kernarg(
+                &kernel,
+                &[KernargSlot::at_base(&a, 4), KernargSlot::at_base(&b, 4)],
+            )
+            .expect("bind kernarg");
+        let expected_bound = format!("{:#x}", a.device_ptr());
+        ctx.write_raw_bytes(kernarg.kernarg(), 0, &0u64.to_le_bytes())
+            .expect("overwrite first pointer with zero");
+
+        let packet = prepared(&ctx, &kernel, &kernarg, &[], (1, 1, 1), (1, 1, 1));
+        let signal = session.with_state(|state| state.create_signal(1));
+        ctx.lock_pending().push(PendingSubmission {
+            signal,
+            held: Held {
+                block: Some(PacketBlock::new([packet.clone(), packet])),
+                ..Held::default()
+            },
+        });
+
+        let capture = EventCapture::default();
+        let captured = Arc::clone(&capture.0);
+        tracing::subscriber::with_default(capture, || {
+            drop(ctx);
+        });
+
+        let lines = captured.lock().unwrap();
+        assert_eq!(lines.len(), 1, "expected one drop-timeout log: {lines:?}");
+        let line = &lines[0];
+        assert!(
+            line.starts_with("ERROR")
+                && line.contains("stage=\"complete_pending\"")
+                && line.contains("GPU queue wait timed out")
+                && line.contains("(drop)")
+                && line.contains("2 dispatches not proven complete")
+                && line.contains("kernel.kd")
+                && line.contains(&format!(
+                    "differs at byte 0: bound {expected_bound}, holds 0x0"
+                )),
+            "drop timeout report missing diagnostic details: {line}"
+        );
+        drop((kernarg, a, b));
+        session.with_state(|state| {
+            assert!(
+                state.destroyed_queues.is_empty(),
+                "timed-out drop must leak the queue"
+            );
+            assert!(
+                state.destroyed_signals.is_empty(),
+                "timed-out batch signal must not be destroyed"
+            );
+            assert!(
+                state.freed_ptrs.is_empty(),
+                "allocations of a timed-out context must stay leaked"
+            );
+        });
+    }
+
+    // 2. In-flight DMA upload timing out in `drain_uploads("drop")`.
+    {
+        let session = fake_hsa::FakeSession::start(
+            fake_hsa::CopyPlan::NeverCompletes,
+            [
+                fake_hsa::CopyPlan::Deferred { polls: 0 }, // allocate zero_fill
+                fake_hsa::CopyPlan::NeverCompletes,        // ring_write upload
+            ],
+        );
+        let mut ctx = session.context(MemoryDomain::Local);
+        ctx.wait_timeout = std::time::Duration::ZERO;
+        let buf = ctx
+            .allocate(BufferRole::Weight, BufferStorage::i32(), 16)
+            .expect("allocate coarse buffer");
+        write_host_bytes(&ctx, &buf, 0, &[7u8; 64]).expect("ring_write enqueues upload");
+
+        let capture = EventCapture::default();
+        let captured = Arc::clone(&capture.0);
+        tracing::subscriber::with_default(capture, || {
+            drop(ctx);
+        });
+
+        let lines = captured.lock().unwrap();
+        assert_eq!(
+            lines.len(),
+            1,
+            "expected one drop-timeout log for drain_uploads: {lines:?}"
+        );
+        let line = &lines[0];
+        assert!(
+            line.starts_with("ERROR")
+                && line.contains("stage=\"drain_uploads\"")
+                && line.contains("GPU queue wait timed out")
+                && line.contains("(drop)")
+                && line.contains("0 dispatches not proven complete"),
+            "upload drop timeout report missing expected fields: {line}"
+        );
+        drop(buf);
+        session.with_state(|state| {
+            assert!(
+                state.destroyed_queues.is_empty(),
+                "timed-out upload drop must leak the queue"
+            );
+            assert_eq!(
+                state.locked_count(),
+                1,
+                "timed-out upload drop must keep the in-flight upload staging buffer locked"
+            );
+            assert!(
+                state.freed_ptrs.is_empty(),
+                "timed-out upload drop must not free destination buffer"
+            );
+        });
+    }
+
+    // 3. A `DeviceFault` seen during `complete_pending("drop")` logs once via `device_lost`
+    //    and is not duplicated by `log_drop_failure`.
+    {
+        let session = fake_hsa::FakeSession::start(fake_hsa::CopyPlan::Deferred { polls: 0 }, []);
+        let mut ctx = session.context(MemoryDomain::Host);
+        ctx.wait_timeout = std::time::Duration::ZERO;
+        let callback_data = ctx.timeouts.arm_queue_callback();
+        let kernel = KernelHandle::for_test(0, 16, 0, 0, &[]);
+        let a = ctx
+            .allocate_f32(4, BufferRole::Input)
+            .expect("allocate input");
+        let kernarg = ctx
+            .bind_kernarg(&kernel, &[KernargSlot::at_base(&a, 4)])
+            .expect("bind kernarg");
+        let packet = prepared(&ctx, &kernel, &kernarg, &[], (1, 1, 1), (1, 1, 1));
+        let signal = session.with_state(|state| {
+            state.inject_queue_fault_on_signal_poll(QUEUE_FAULT, callback_data);
+            state.create_signal(1)
+        });
+        ctx.lock_pending().push(PendingSubmission {
+            signal,
+            held: Held {
+                block: Some(PacketBlock::new([packet])),
+                ..Held::default()
+            },
+        });
+
+        let capture = EventCapture::default();
+        let captured = Arc::clone(&capture.0);
+        tracing::subscriber::with_default(capture, || {
+            drop(ctx);
+        });
+
+        let lines = captured.lock().unwrap();
+        assert_eq!(
+            lines.len(),
+            1,
+            "DeviceLost at drop must log once, not twice: {lines:?}"
+        );
+        assert!(
+            lines[0].starts_with("ERROR")
+                && lines[0].contains("the GPU device was lost")
+                && lines[0].contains("1 dispatches not proven complete"),
+            "unexpected drop fault log: {lines:?}"
+        );
+        drop((kernarg, a));
+    }
+
+    // 4. Healthy drop (completed batch signal == 0) logs zero errors and destroys queue + signal.
+    {
+        let session = fake_hsa::FakeSession::start(fake_hsa::CopyPlan::Deferred { polls: 0 }, []);
+        let ctx = session.context(MemoryDomain::Host);
+        let signal = session.with_state(|state| state.create_signal(0));
+        ctx.lock_pending().push(PendingSubmission {
+            signal,
+            held: Held::default(),
+        });
+
+        let capture = EventCapture::default();
+        let captured = Arc::clone(&capture.0);
+        tracing::subscriber::with_default(capture, || {
+            drop(ctx);
+        });
+
+        let lines = captured.lock().unwrap();
+        assert!(
+            lines.is_empty(),
+            "healthy drop must not emit error logs: {lines:?}"
+        );
+        session.with_state(|state| {
+            assert_eq!(state.destroyed_queues.len(), 1);
+            assert_eq!(state.destroyed_signals, vec![signal.handle]);
+        });
+    }
+}
+
+/// POOT-1659 item B (model-free): `InFlightBuilder` keeps its dedup sets out of the public
+/// `InFlightReport`, deduplicates repeated changed kernargs and fault-page bindings, caps each
+/// list at `LISTED` (8) with accurate unlisted counts, and keeps `Debug` output bounded and free
+/// of builder dedup state or unlisted segment addresses.
+///
+/// Mutation: move `changed_seen` or `fault_page_seen` onto `InFlightReport`; the `Debug` output
+/// prints the set name and the ninth unlisted segment's address and this row goes red.
+#[test]
+fn in_flight_report_deduplicates_caps_and_omits_dedup_sets_from_debug() {
+    let session = fake_hsa::FakeSession::start(fake_hsa::CopyPlan::Deferred { polls: 0 }, []);
+    let ctx = session.context(MemoryDomain::Host);
+    let kernel = KernelHandle::for_test(0, 9 * 16, 0, 0, &[]);
+    // Distinct 4 KiB pages so only `out` covers the faulting page regardless of allocator layout.
+    let (owner, _events) = recording_owner(1);
+    let a = mock_buffer(0x10_0000, Arc::clone(&owner));
+    let out = mock_buffer(0x20_0000, owner);
+
+    let kernargs: Vec<BoundKernarg> = (0..9)
+        .map(|_| {
+            let bound = ctx
+                .bind_kernarg(
+                    &kernel,
+                    &[KernargSlot::at_base(&a, 4), KernargSlot::at_base(&out, 4)],
+                )
+                .expect("bind kernarg");
+            ctx.write_raw_bytes(bound.kernarg(), 0, &0u64.to_le_bytes())
+                .expect("corrupt slot 0 pointer");
+            bound
+        })
+        .collect();
+    let unlisted_segment = kernargs[8].kernarg().device_ptr().to_string();
+    let wide = ctx
+        .bind_kernarg(&kernel, &[KernargSlot::at_base(&out, 4); 9])
+        .expect("bind 9-slot kernarg on fault page");
+
+    let fault = Some(DeviceFault::MemoryFault {
+        address: out.device_ptr(),
+        reason_mask: 0x3,
+    });
+    let mut builder = InFlightBuilder::default();
+    // Replay all 9 changed segments twice to exercise changed_seen deduplication.
+    for _ in 0..2 {
+        for bound in &kernargs {
+            builder.record(&ctx, fault, &kernel, bound);
+        }
+    }
+    // Record the 9-slot binding twice to exercise fault_page_seen deduplication.
+    builder.record(&ctx, fault, &kernel, &wide);
+    builder.record(&ctx, fault, &kernel, &wide);
+
+    let report = builder.finish();
+    assert_eq!(report.dispatches, 20, "{report}");
+    assert_eq!(report.unread_kernargs, 0, "{report}");
+    assert_eq!(report.changed_kernargs.len(), 8, "{report}");
+    assert_eq!(report.unlisted_changed_kernargs, 1, "{report}");
+    assert_eq!(report.bound_fault_page.len(), 8, "{report}");
+    assert_eq!(report.unlisted_fault_page_bindings, 1, "{report}");
+
+    let display = report.to_string();
+    assert!(
+        display.contains("; 1 more differing kernarg segments not listed"),
+        "{display}"
+    );
+    assert!(
+        display.contains("; 1 more bindings of the fault page not listed"),
+        "{display}"
+    );
+
+    let debug = format!("{report:?}");
+    for forbidden in ["changed_seen", "fault_page_seen", unlisted_segment.as_str()] {
+        assert!(
+            !debug.contains(forbidden),
+            "forbidden token {forbidden:?} leaked into InFlightReport Debug: {debug}"
+        );
+    }
+}
+
+/// POOT-1659 item C (model-free): once a ring upload slot transitions to `SlotState::Abandoned`,
+/// settling that slot refuses via `RocmContext::refusal(tag)` - returning `ContextPoisoned` when
+/// abandoned by a timeout and `DeviceLost` (with a logged report) when abandoned by a device
+/// fault - without allocating or pinning fresh staging memory.
+///
+/// Mutation: return `Err(RocmError::ContextPoisoned { op: tag })` unconditionally in
+/// `settled_slot`'s `SlotState::Abandoned` arm; the device-fault branch gets `ContextPoisoned`
+/// instead of `DeviceLost` and goes red.
+#[test]
+fn an_abandoned_upload_slot_refuses_with_device_lost_or_context_poisoned() {
+    // 1. Timeout abandons slot 0 -> settling slot 0 refuses with `ContextPoisoned`.
+    {
+        let session = fake_hsa::FakeSession::start(
+            fake_hsa::CopyPlan::NeverCompletes,
+            [
+                fake_hsa::CopyPlan::Deferred { polls: 0 }, // allocate zero_fill
+                fake_hsa::CopyPlan::NeverCompletes,        // ring_write into slot 0
+            ],
+        );
+        let mut ctx = session.context(MemoryDomain::Local);
+        ctx.wait_timeout = std::time::Duration::ZERO;
+        let buf = ctx
+            .allocate(BufferRole::Weight, BufferStorage::i32(), 16)
+            .expect("allocate coarse buffer");
+        write_host_bytes(&ctx, &buf, 0, &[3u8; 64]).expect("ring_write submits into slot 0");
+
+        let drained = ctx
+            .drain_uploads("timeout_drain")
+            .expect_err("stuck upload must time out");
+        assert!(matches!(
+            drained,
+            RocmError::QueueWaitTimeout(0, "timeout_drain")
+        ));
+        assert!(ctx.lock_ring().is_abandoned(0));
+
+        let locks_before = session.with_state(|state| state.lock_calls);
+        let refused = ctx
+            .settle_upload_slot_for_test(0, 64, "abandoned_slot_timeout")
+            .expect_err("abandoned slot must refuse");
+        assert!(
+            matches!(
+                refused,
+                RocmError::ContextPoisoned {
+                    op: "abandoned_slot_timeout"
+                }
+            ),
+            "expected ContextPoisoned, got {refused:?}"
+        );
+        assert!(ctx.lock_ring().is_abandoned(0));
+        assert_eq!(
+            session.with_state(|state| state.lock_calls),
+            locks_before,
+            "refusing an abandoned slot must not pin new staging memory"
+        );
+        let ring_refused = write_host_bytes(&ctx, &buf, 0, &[4u8; 64])
+            .expect_err("later ring_write on timeout-poisoned context must refuse");
+        assert!(matches!(
+            ring_refused,
+            RocmError::ContextPoisoned { op: "ring_write" }
+        ));
+        drop((buf, ctx));
+    }
+
+    // 2. Device fault abandons slot 0 -> settling slot 0 refuses with `DeviceLost` (and logs).
+    {
+        let session = fake_hsa::FakeSession::start(
+            fake_hsa::CopyPlan::NeverCompletes,
+            [
+                fake_hsa::CopyPlan::Deferred { polls: 0 }, // allocate zero_fill
+                fake_hsa::CopyPlan::NeverCompletes,        // ring_write into slot 0
+            ],
+        );
+        let mut ctx = session.context(MemoryDomain::Local);
+        ctx.wait_timeout = std::time::Duration::from_secs(2);
+        let callback_data = ctx.timeouts.arm_queue_callback();
+        let buf = ctx
+            .allocate(BufferRole::Weight, BufferStorage::i32(), 16)
+            .expect("allocate coarse buffer");
+        write_host_bytes(&ctx, &buf, 0, &[5u8; 64]).expect("ring_write submits into slot 0");
+
+        session.with_state(|state| {
+            state.inject_queue_fault_on_signal_poll(QUEUE_FAULT, callback_data);
+        });
+        let drained = ctx
+            .drain_uploads("fault_drain")
+            .expect_err("fault during upload wait must return DeviceLost");
+        assert!(matches!(
+            drained,
+            RocmError::DeviceLost {
+                fault: DeviceFault::QueueError(HsaStatus { code: QUEUE_FAULT }),
+                ..
+            }
+        ));
+        assert!(ctx.lock_ring().is_abandoned(0));
+
+        let locks_before = session.with_state(|state| state.lock_calls);
+        let capture = EventCapture::default();
+        let captured = Arc::clone(&capture.0);
+        let refused = tracing::subscriber::with_default(capture, || {
+            ctx.settle_upload_slot_for_test(0, 64, "abandoned_slot_fault")
+        })
+        .expect_err("abandoned slot on a faulted context must refuse with DeviceLost");
+        assert!(
+            matches!(
+                refused,
+                RocmError::DeviceLost {
+                    fault: DeviceFault::QueueError(HsaStatus { code: QUEUE_FAULT }),
+                    ..
+                }
+            ),
+            "expected DeviceLost on abandoned slot after fault, got {refused:?}"
+        );
+        assert!(ctx.lock_ring().is_abandoned(0));
+        assert_eq!(
+            session.with_state(|state| state.lock_calls),
+            locks_before,
+            "refusing an abandoned slot must not pin new staging memory"
+        );
+        let lines = captured.lock().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("ERROR") && line.contains("the GPU device was lost")),
+            "abandoned-slot DeviceLost refusal was not logged: {lines:?}"
+        );
+        drop((buf, ctx));
+    }
+}
+
+/// POOT-1659 item C (model-free): when a device fault lands during `synchronize`'s read-index poll
+/// right as `read >= write_at_submit`, `synchronize()` succeeds (`Ok(())`), `is_poisoned()` is
+/// `true`, and `abort_drain()` (the runtime entry `RocmDevice::abort` calls) surfaces
+/// `RocmError::DeviceLost` (never `Ok(())` or `ContextPoisoned`) and logs the diagnostic report.
+///
+/// Mutation: drop `self.ensure_not_poisoned("abort")` from `RocmContext::abort_drain` (or return
+/// `ContextPoisoned` from `RocmContext::refusal` whenever no batch is pending); `abort_drain()`
+/// returns `Ok(())` / loses the `DeviceFault` and goes red.
+#[test]
+fn a_fault_during_a_successful_synchronize_drain_is_reported_by_ensure_not_poisoned() {
+    let session = fake_hsa::FakeSession::start(fake_hsa::CopyPlan::Deferred { polls: 0 }, []);
+    let mut ctx = session.context(MemoryDomain::Host);
+    let callback_data = ctx.timeouts.arm_queue_callback();
+    let signal = session.with_state(|state| {
+        state.inject_queue_fault_on_read_poll(QUEUE_FAULT, callback_data);
+        state.create_signal(0)
+    });
+    ctx.lock_pending().push(PendingSubmission {
+        signal,
+        held: Held::default(),
+    });
+
+    let capture = EventCapture::default();
+    let captured = Arc::clone(&capture.0);
+    let refused = tracing::subscriber::with_default(capture, || ctx.abort_drain());
+    assert_eq!(
+        session.with_state(|state| state.queue_read_polls),
+        1,
+        "abort_drain must run the synchronize drain before checking post-drain poison"
+    );
+    assert!(
+        ctx.is_poisoned(),
+        "fault injected during read-index poll must poison the context"
+    );
+
+    let in_flight = queue_loss(refused);
+    assert_eq!(in_flight.dispatches, 0, "{in_flight}");
+    let lines = captured.lock().unwrap();
+    assert!(
+        lines.iter().any(|line| line.starts_with("ERROR")
+            && line.contains("the GPU device was lost")
+            && line.contains("queue error")),
+        "post-drain DeviceLost report was not logged: {lines:?}"
+    );
+    drop(ctx);
 }

@@ -228,6 +228,21 @@ impl Dispatch {
         Self { binding, ..self }
     }
 
+    /// Rebind this dispatch's 1-word runtime chunk metadata (`DeltaChunkSpec::chunk_meta`) while
+    /// sharing its `Arc<Body>` and cache key (the body reads `meta[0]` dynamically and is identical
+    /// across chunk indices).
+    pub(crate) fn with_delta_chunk_meta(mut self, chunk: u32) -> Self {
+        debug_assert_eq!(self.launch.meta.len(), 1);
+        self.launch.meta[0] = chunk;
+        if let KernelChoice::Generated(poot_kernelgen::KernelRequest::DeltaChunk(spec)) =
+            &mut self.choice
+        {
+            debug_assert!(spec.chunk_meta.is_some());
+            spec.chunk_meta = Some(chunk);
+        }
+        self
+    }
+
     /// Which buffers this dispatch reads and writes.
     pub fn binding(&self) -> &Binding {
         &self.binding
@@ -528,7 +543,7 @@ impl SharedBodies {
     pub(crate) fn share(&mut self, dispatch: &mut Dispatch, eqn: ValueId) -> Result<(), PlanError> {
         match self.0.get(&dispatch.key) {
             Some((shared, first)) => {
-                if **shared != *dispatch.body {
+                if !Arc::ptr_eq(shared, &dispatch.body) && **shared != *dispatch.body {
                     return Err(PlanError::KernelKeyCollision {
                         key: dispatch.key.clone(),
                         first: *first,

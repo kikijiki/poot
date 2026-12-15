@@ -53,6 +53,33 @@ pub(crate) struct TiledLayout {
     pub(super) k_chunk: usize,
     pub(super) v_chunk: usize,
     pub(super) selected: bool,
+    /// Whether `Q_ARRAY` packs two 16-bit fragment elements per `Ty::U32` LDS word.
+    pub(super) packed_q: bool,
+    /// Whether `KV_ARRAY` packs two 16-bit fragment elements per `Ty::U32` LDS word.
+    pub(super) packed_kv: bool,
+}
+
+/// Widest aligned vector-load lane count (`4`, `2`, or `1`) for cooperatively staging a `rows x width` slice
+/// at `col_offset` of a `row_stride`-wide row of `elem_bytes`-byte elements across `lanes` threads.
+pub(super) fn vec_lanes_for(
+    rows: usize,
+    width: usize,
+    col_offset: usize,
+    row_stride: usize,
+    lanes: usize,
+    elem_bytes: usize,
+) -> usize {
+    let max_lanes = (poot_kernel_ir::BUFFER_PARAM_ALIGN as usize / elem_bytes).min(4);
+    [4usize, 2, 1]
+        .into_iter()
+        .find(|&l| {
+            l <= max_lanes
+                && width.is_multiple_of(l)
+                && col_offset.is_multiple_of(l)
+                && row_stride.is_multiple_of(l)
+                && (rows * (width / l)).is_multiple_of(lanes)
+        })
+        .unwrap_or(1)
 }
 
 /// One product's register tile and its `lanes_m x lanes_n` lane grid.
@@ -335,7 +362,7 @@ impl TiledLayout {
                 });
             }
         }
-        let layout = Self {
+        let mut layout = Self {
             rows,
             logical_rows,
             br,
@@ -347,14 +374,41 @@ impl TiledLayout {
             k_chunk,
             v_chunk,
             selected,
+            packed_q: false,
+            packed_kv: false,
         };
-        if q == QOperand::Held && layout.q_chunk(spec.dk, spec.dv).is_none() {
+        let q_chunk = layout.q_chunk(spec.dk, spec.dv);
+        if q == QOperand::Held && q_chunk.is_none() {
             return Err(KernelGenError::NotDivisible {
                 generator: GENERATOR,
                 dim: "a held query's depth chunks through the key/value array".into(),
                 value: spec.dk,
                 divisor: micro_edge(),
             });
+        }
+        if matches!(score.micro, MicroTile::Fragment(_)) {
+            let kv_bytes = spec.kv.bytes();
+            let head_dim = spec.dk - shared_dim;
+            layout.packed_q =
+                q == QOperand::Staged && vec_lanes_for(rows, spec.dk, 0, spec.dk, lanes, 4) >= 2;
+            let held_ok = match q_chunk {
+                None => true,
+                Some(chunk) => vec_lanes_for(rows, chunk, 0, spec.dk, lanes, 4) >= 2,
+            };
+            let k_ok = if k_chunk == spec.dk {
+                vec_lanes_for(bc, head_dim, 0, head_dim, lanes, kv_bytes) >= 2
+                    && (shared_dim == 0
+                        || (head_dim.is_multiple_of(2)
+                            && vec_lanes_for(bc, shared_dim, 0, shared_dim, lanes, kv_bytes) >= 2))
+            } else {
+                vec_lanes_for(bc, k_chunk, 0, head_dim, lanes, kv_bytes) >= 2
+                    && (shared_dim == 0
+                        || vec_lanes_for(bc, k_chunk, 0, shared_dim, lanes, kv_bytes) >= 2)
+            };
+            let v_ok = lanes.is_multiple_of(spec.dv)
+                && v_chunk.is_multiple_of(lanes / spec.dv)
+                && (v_chunk / (lanes / spec.dv)).is_multiple_of(2);
+            layout.packed_kv = held_ok && k_ok && v_ok;
         }
         Ok(layout)
     }
@@ -433,21 +487,34 @@ impl TiledLayout {
                 kv_len,
                 p_len: bc * (rows + 1),
             },
-            MicroTile::Fragment(_) => StagedTiles {
-                q: match self.q_chunk(dk, dv) {
-                    None => QTile::Staged(x_major(FIXED_ARRAYS, dk + FRAGMENT_PAD)),
-                    Some(chunk) => QTile::Held {
-                        through: x_major(KV_ARRAY, chunk + FRAGMENT_PAD),
-                        chunk,
+            MicroTile::Fragment(_) => {
+                let staged_tile = |array: u8, stride: usize, packed: bool| {
+                    if packed {
+                        Staged::x_major_packed_u32(array, 0, stride)
+                    } else {
+                        x_major(array, stride)
+                    }
+                };
+                StagedTiles {
+                    q: match self.q_chunk(dk, dv) {
+                        None => QTile::Staged(staged_tile(
+                            FIXED_ARRAYS,
+                            dk + FRAGMENT_PAD,
+                            self.packed_q,
+                        )),
+                        Some(chunk) => QTile::Held {
+                            through: staged_tile(KV_ARRAY, chunk + FRAGMENT_PAD, self.packed_kv),
+                            chunk,
+                        },
                     },
-                },
-                k: x_major(KV_ARRAY, self.k_chunk + FRAGMENT_PAD),
-                p: x_major(P_ARRAY, bc + FRAGMENT_PAD),
-                v: x_major(KV_ARRAY, self.v_chunk + FRAGMENT_PAD),
-                q_len: rows * (dk + FRAGMENT_PAD),
-                kv_len,
-                p_len: rows * (bc + FRAGMENT_PAD),
-            },
+                    k: staged_tile(KV_ARRAY, self.k_chunk + FRAGMENT_PAD, self.packed_kv),
+                    p: x_major(P_ARRAY, bc + FRAGMENT_PAD),
+                    v: staged_tile(KV_ARRAY, self.v_chunk + FRAGMENT_PAD, self.packed_kv),
+                    q_len: rows * (dk + FRAGMENT_PAD),
+                    kv_len,
+                    p_len: rows * (bc + FRAGMENT_PAD),
+                }
+            }
         }
     }
 
@@ -457,13 +524,23 @@ impl TiledLayout {
             rows, score, out, ..
         } = *self;
         let tiles = self.tiles(dk, dv);
-        let staged = |len: usize| WorkgroupLocalDecl {
-            elem_ty: score.micro.staged_ty(),
-            len: len as u32,
+        let staged = |len: usize, packed: bool| {
+            if packed {
+                debug_assert_eq!(len % 2, 0, "packed fragment LDS length is even");
+                WorkgroupLocalDecl {
+                    elem_ty: Ty::U32,
+                    len: (len / 2) as u32,
+                }
+            } else {
+                WorkgroupLocalDecl {
+                    elem_ty: score.micro.staged_ty(),
+                    len: len as u32,
+                }
+            }
         };
         let mut locals = vec![
-            staged(tiles.kv_len),
-            staged(tiles.p_len),
+            staged(tiles.kv_len, self.packed_kv),
+            staged(tiles.p_len, false),
             f32_array(rows * score.row_owners()),
             f32_array(rows),
             f32_array(rows),
@@ -471,7 +548,7 @@ impl TiledLayout {
             f32_array(rows),
         ];
         if self.q_array().is_some() {
-            locals.push(staged(tiles.q_len));
+            locals.push(staged(tiles.q_len, self.packed_q));
         }
         if self.scratch_array().is_some() {
             locals.push(f32_array(score.scratch_words().max(out.scratch_words())));
@@ -496,9 +573,11 @@ pub(crate) fn lds_bytes(spec: &AttentionSpec) -> Result<usize, KernelGenError> {
         .map(|local| {
             local.len as usize
                 * match local.elem_ty {
-                    Ty::F32 | Ty::I32 => 4,
+                    Ty::F32 | Ty::I32 | Ty::U32 => 4,
                     Ty::F16 | Ty::BF16 => 2,
-                    _ => unreachable!("the body declares only f32, i32 and 16-bit float arrays"),
+                    _ => {
+                        unreachable!("the body declares only f32, i32, u32 and 16-bit float arrays")
+                    }
                 }
         })
         .sum())

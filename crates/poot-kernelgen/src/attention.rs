@@ -148,6 +148,15 @@ impl KvLane {
         ld(slice_dtype(elem, false), false)
     }
 
+    /// The buffer element type this lane reads.
+    pub(crate) const fn elem_ty(self) -> Ty {
+        match self {
+            KvLane::F32 => Ty::F32,
+            KvLane::F16 => Ty::F16,
+            KvLane::Bf16 => Ty::BF16,
+        }
+    }
+
     /// Element `idx` of `buffer`, as an f32 local.
     fn read(
         self,
@@ -164,6 +173,36 @@ impl KvLane {
                     operand: copy(elem(buffer, idx)),
                 },
             ),
+        }
+    }
+
+    /// `lanes` contiguous elements of `buffer` starting at `first` (proven `lanes`-aligned), widened to f32.
+    pub(crate) fn read_vec(
+        self,
+        e: &mut crate::emit::Emit,
+        buffer: poot_kernel_ir::Local,
+        first: poot_kernel_ir::Local,
+        lanes: usize,
+    ) -> Vec<poot_kernel_ir::Local> {
+        if lanes == 1 {
+            return vec![self.read(e, buffer, first)];
+        }
+        let raw =
+            crate::helpers::emit_aligned_vec_loads(e, buffer, first, lanes, self.elem_ty(), lanes);
+        match self {
+            KvLane::F32 => raw,
+            KvLane::F16 | KvLane::Bf16 => raw
+                .into_iter()
+                .map(|val| {
+                    e.let_(
+                        Ty::F32,
+                        Rvalue::Cast {
+                            to: Ty::F32,
+                            operand: copy_local(val),
+                        },
+                    )
+                })
+                .collect(),
         }
     }
 }

@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use super::{
     AIE_CORE_PROLOGUE, AIE_CORE_PROLOGUE_DECL, AieCoreGap, BTreeSet, BlockId, Body, CodegenTarget,
     EmitError, EmitRefusal, Emitter, Local, MemoryOrdering, MemoryScope, Operand, Place, Statement,
-    Terminator, Ty, align_of, wmma::MmaOperands,
+    Terminator, Ty, align_of, nvptx_dynamic_shared_bytes, nvptx_lds_layout, wmma::MmaOperands,
 };
 
 /// The LLVM integer type of `usize` on `target`: `i32` on SPIR-V for Vulkan and the AIE core, `i64` on NVPTX,
@@ -271,9 +271,57 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Module-scope workgroup-local (LDS) arrays, one `addrspace(3)` global per declaration. The LLVM SPIR-V
-    /// backend lowers `addrspace(3)` to an `OpVariable ... Workgroup`; NVPTX lowers it to `.shared`. Emitted before
-    /// `define` so the kernel body can `getelementptr` into them.
+    /// Whether this body uses opt-in NVPTX dynamic shared memory (`@__poot_dyn_lds`) because its aligned
+    /// `workgroup_locals` footprint exceeds the 48 KiB static `.shared` ceiling.
+    pub(super) fn uses_nvptx_dynamic_lds(&self) -> bool {
+        self.target == CodegenTarget::Nvptx && nvptx_dynamic_shared_bytes(self.body) > 0
+    }
+
+    /// Element pointer in workgroup-local (`addrspace(3)`) array `array` at element index `idx_val`, and the
+    /// array's scalar LLVM element type. Indexes `@__poot_dyn_lds` at the array's 16-byte-aligned byte offset
+    /// when NVPTX dynamic shared memory is active, or the static `@{name}_lds{array}` global otherwise.
+    pub(super) fn lds_elem_ptr(
+        &mut self,
+        array: u8,
+        idx_val: &str,
+        w: &mut String,
+    ) -> Result<(String, String), EmitError> {
+        let decl = &self.body.workgroup_locals[array as usize];
+        let (n, elem) = (decl.len, self.scalar_llty(&decl.elem_ty)?);
+        let us = self.usize_llty();
+        let p = self.fresh();
+        if self.uses_nvptx_dynamic_lds() {
+            let (offsets, _) = nvptx_lds_layout(self.body);
+            let byte_off = offsets[array as usize];
+            let base = if byte_off == 0 {
+                "@__poot_dyn_lds".to_string()
+            } else {
+                let b = self.fresh();
+                let _ = writeln!(
+                    w,
+                    "  {b} = getelementptr i8, ptr addrspace(3) @__poot_dyn_lds, {us} {byte_off}"
+                );
+                b
+            };
+            let _ = writeln!(
+                w,
+                "  {p} = getelementptr {elem}, ptr addrspace(3) {base}, {us} {idx_val}"
+            );
+        } else {
+            let name = self.body.name.clone();
+            let _ = writeln!(
+                w,
+                "  {p} = getelementptr [{n} x {elem}], ptr addrspace(3) @{name}_lds{array}, {us} 0, {us} {idx_val}"
+            );
+        }
+        Ok((p, elem))
+    }
+
+    /// Module-scope workgroup-local (LDS) arrays, one `addrspace(3)` global per declaration (or one
+    /// `@__poot_dyn_lds` external dynamic shared-memory symbol on NVPTX when total aligned size exceeds
+    /// 48 KiB). The LLVM SPIR-V backend lowers `addrspace(3)` to an `OpVariable ... Workgroup`; NVPTX lowers
+    /// it to `.shared` (or `.extern .shared`). Emitted before `define` so the kernel body can `getelementptr`
+    /// into them.
     pub(super) fn emit_lds_globals(&mut self) -> Result<(), EmitError> {
         if self.body.workgroup_locals.is_empty() {
             return Ok(());
@@ -286,6 +334,14 @@ impl<'a> Emitter<'a> {
             CodegenTarget::AieCore => return Err(AieCoreGap::WorkgroupMemory.into()),
             CodegenTarget::AmdGcn(_) | CodegenTarget::Nvptx | CodegenTarget::SpirvVulkan => "undef",
         };
+        if self.uses_nvptx_dynamic_lds() {
+            for decl in &self.body.workgroup_locals {
+                let _ = self.scalar_llty(&decl.elem_ty)?;
+            }
+            self.out
+                .push_str("@__poot_dyn_lds = external addrspace(3) global [0 x i8], align 16\n\n");
+            return Ok(());
+        }
         for (i, decl) in self.body.workgroup_locals.iter().enumerate() {
             let elem = self.scalar_llty(&decl.elem_ty)?;
             let _ = writeln!(
@@ -580,15 +636,7 @@ impl<'a> Emitter<'a> {
             Statement::WorkgroupLocalWrite { idx, value, array } => {
                 let (i, _) = self.operand(idx, w)?;
                 let (v, _) = self.operand(value, w)?;
-                let decl = &self.body.workgroup_locals[*array as usize];
-                let (n, elem) = (decl.len, self.scalar_llty(&decl.elem_ty)?);
-                let us = self.usize_llty();
-                let name = self.body.name.clone();
-                let p = self.fresh();
-                let _ = writeln!(
-                    w,
-                    "  {p} = getelementptr [{n} x {elem}], ptr addrspace(3) @{name}_lds{array}, {us} 0, {us} {i}"
-                );
+                let (p, elem) = self.lds_elem_ptr(*array, &i, w)?;
                 // card 045: a hardcoded `align 4` on 2-byte-elem (bf16) storage is UB and made the AMDGPU backend miscompile
                 // bf16 scalar accesses to 0. The atomic LDS paths already use align_of(); this plain write/read pair was the
                 // last place hardcoding it.
@@ -935,5 +983,208 @@ mod usize_width_tests {
                 "{target:?} must not zero-initialize LDS:\n{ir}"
             );
         }
+    }
+
+    /// POOT-1760 (SC-002): `nvptx_dynamic_shared_bytes` is `0` up to the 48 KiB (`49,152` B) static `.shared`
+    /// ceiling (emitting static `@{name}_lds{i}`) and switches to `@__poot_dyn_lds` (`.extern .shared .align 16
+    /// .b8 __poot_dyn_lds[];`) above `49,152` B with 16-byte-aligned array offsets. Mutation: return `0`
+    /// unconditionally from `nvptx_dynamic_shared_bytes`; the `> 48 KiB` assertions go red.
+    #[test]
+    fn nvptx_dynamic_shared_bytes_boundary_and_extern_shared_emission() {
+        use poot_kernel_ir::{Ty, WorkgroupLocalDecl};
+
+        let mut at_limit = poot_kernel_ir::test_support::wg_sum("lds_at_48k", 64);
+        at_limit.workgroup_locals = vec![WorkgroupLocalDecl {
+            elem_ty: Ty::F32,
+            len: 12_288, // 49_152 B exact
+        }];
+        assert_eq!(crate::nvptx_dynamic_shared_bytes(&at_limit), 0);
+        let ir_static = crate::emit_llvm_ir(&at_limit, CodegenTarget::Nvptx).unwrap();
+        assert!(
+            ir_static.contains("@lds_at_48k_lds0 = internal addrspace(3) global [12288 x float]")
+        );
+        assert!(!ir_static.contains("@__poot_dyn_lds"));
+
+        let mut over_limit = poot_kernel_ir::test_support::wg_sum("lds_over_48k", 64);
+        over_limit.workgroup_locals = vec![
+            WorkgroupLocalDecl {
+                elem_ty: Ty::F32,
+                len: 12_289, // 49_156 B -> rounds to 49_168 B for next array
+            },
+            WorkgroupLocalDecl {
+                elem_ty: Ty::F16,
+                len: 3, // 6 B -> total aligned = 49_184 B
+            },
+        ];
+        assert_eq!(crate::nvptx_dynamic_shared_bytes(&over_limit), 49_184);
+        let ir_dyn = crate::emit_llvm_ir(&over_limit, CodegenTarget::Nvptx).unwrap();
+        assert!(
+            ir_dyn.contains("@__poot_dyn_lds = external addrspace(3) global [0 x i8], align 16"),
+            "{ir_dyn}"
+        );
+        assert!(
+            !ir_dyn.contains("@lds_over_48k_lds"),
+            "dynamic shared mode must not emit static LDS globals:\n{ir_dyn}"
+        );
+        // Non-NVPTX targets keep static LDS globals even above 48 KiB.
+        let ir_amd =
+            crate::emit_llvm_ir(&over_limit, CodegenTarget::AmdGcn(AmdArch::gfx1151())).unwrap();
+        assert!(ir_amd.contains("@lds_over_48k_lds0 = internal addrspace(3)"));
+        assert!(!ir_amd.contains("@__poot_dyn_lds"));
+
+        // Verify `compile_kernel` + `kernel_handle` threads `dynamic_shared_bytes` and lowers to `.extern .shared`.
+        if std::process::Command::new("llc")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            let dir =
+                std::env::temp_dir().join(format!("poot-nvptx-dyn-lds-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let out_static = dir.join("static.ptx");
+            let art_static = crate::compile_kernel(&at_limit, Backend::Nvptx, &out_static).unwrap();
+            let k_static = crate::kernel_handle(&at_limit, &art_static).unwrap();
+            assert_eq!(k_static.dynamic_shared_bytes(), 0);
+            let ptx_static = std::fs::read_to_string(&out_static).unwrap();
+            assert!(!ptx_static.contains(".extern .shared"));
+
+            let out_dyn = dir.join("dyn.ptx");
+            let art_dyn = crate::compile_kernel(&over_limit, Backend::Nvptx, &out_dyn).unwrap();
+            let k_dyn = crate::kernel_handle(&over_limit, &art_dyn).unwrap();
+            assert_eq!(k_dyn.dynamic_shared_bytes(), 49_184);
+            let ptx_dyn = std::fs::read_to_string(&out_dyn).unwrap();
+            assert!(
+                ptx_dyn.contains(".extern .shared .align 16 .b8 __poot_dyn_lds[];"),
+                "{ptx_dyn}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// POOT-1760: a `WmmaLoadLds` with an unaligned stride (`!stride.is_multiple_of(8)`) falls back safely
+    /// to per-lane scalar packing instead of emitting a misaligned `ldmatrix`, while still lowering `WmmaMma`
+    /// to `mma.sync.aligned.m16n8k16`.
+    #[test]
+    fn nvptx_wmma_load_lds_misaligned_stride_falls_back_from_ldmatrix() {
+        use poot_kernel_ir::{
+            BasicBlock, Body, Constant, FragmentMajor, FragmentRole, FragmentTy, Local, LocalDecl,
+            Operand, Place, ProjectionElem, Rvalue, Statement, Terminator, Ty, WmmaDtype, WmmaMat,
+            WmmaShape, WorkgroupLocalDecl,
+        };
+
+        let slice_f32 = Ty::Ref {
+            mutable: true,
+            pointee: Box::new(Ty::Slice(Box::new(Ty::F32))),
+        };
+        let shape = WmmaShape::M16N16K16;
+        let locals = vec![
+            LocalDecl {
+                ty: Ty::Unit,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: slice_f32,
+                mutable: true,
+            },
+            LocalDecl {
+                ty: Ty::Usize,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: Ty::Fragment(FragmentTy::matrix_major(
+                    WmmaMat::A,
+                    WmmaDtype::F16,
+                    shape,
+                    FragmentMajor::Row,
+                )),
+                mutable: false,
+            },
+            LocalDecl {
+                ty: Ty::Fragment(FragmentTy::matrix_major(
+                    WmmaMat::B,
+                    WmmaDtype::F16,
+                    shape,
+                    FragmentMajor::Col,
+                )),
+                mutable: false,
+            },
+            LocalDecl {
+                ty: Ty::Fragment(FragmentTy::accumulator(WmmaDtype::F16, shape)),
+                mutable: false,
+            },
+        ];
+        let zero = Operand::Const(Constant::Usize(0));
+        let mut body = Body::new(
+            "misaligned_lds_probe",
+            1,
+            locals,
+            vec![BasicBlock {
+                statements: vec![
+                    Statement::Assign(Place::local(Local { index: 2 }), Rvalue::Use(zero.clone())),
+                    Statement::WmmaZero {
+                        dtype: WmmaDtype::F16,
+                        shape,
+                        dst: Local { index: 5 },
+                    },
+                    Statement::WmmaLoadLds {
+                        role: FragmentRole::Matrix(WmmaMat::A),
+                        dtype: WmmaDtype::F16,
+                        shape,
+                        array: 0,
+                        base: zero.clone(),
+                        major: FragmentMajor::Row,
+                        stride: 17,
+                        dst: Local { index: 3 },
+                    },
+                    Statement::WmmaLoadLds {
+                        role: FragmentRole::Matrix(WmmaMat::B),
+                        dtype: WmmaDtype::F16,
+                        shape,
+                        array: 0,
+                        base: zero,
+                        major: FragmentMajor::Col,
+                        stride: 17,
+                        dst: Local { index: 4 },
+                    },
+                    Statement::WmmaMma {
+                        dtype: WmmaDtype::F16,
+                        shape,
+                        a: Local { index: 3 },
+                        b: Local { index: 4 },
+                        c: Local { index: 5 },
+                        dst: Local { index: 5 },
+                    },
+                    Statement::WmmaStore {
+                        dtype: WmmaDtype::F16,
+                        shape,
+                        tile: Place {
+                            local: Local { index: 1 },
+                            projection: vec![
+                                ProjectionElem::Deref,
+                                ProjectionElem::Index(Local { index: 2 }),
+                            ],
+                        },
+                        stride: 16,
+                        src: Local { index: 5 },
+                    },
+                ],
+                terminator: Terminator::Return,
+            }],
+        );
+        body.workgroup_size = [32, 1, 1];
+        body.workgroup_locals = vec![WorkgroupLocalDecl {
+            elem_ty: Ty::F16,
+            len: 512,
+        }];
+        let ir = crate::emit_llvm_ir(&body, CodegenTarget::Nvptx).unwrap();
+        assert!(
+            !ir.contains("ldmatrix"),
+            "stride 17 must not emit ldmatrix:\n{ir}"
+        );
+        assert!(
+            ir.contains("llvm.nvvm.mma.m16n8k16.row.col.f32.f32"),
+            "{ir}"
+        );
+        assert!(!ir.contains("llvm.nvvm.wmma"), "{ir}");
     }
 }

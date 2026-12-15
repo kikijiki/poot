@@ -60,15 +60,7 @@ impl<'a> Emitter<'a> {
             }
             Rvalue::WorkgroupLocalRead { idx, array } => {
                 let (i, _) = self.operand(idx, w)?;
-                let decl = &self.body.workgroup_locals[*array as usize];
-                let (n, elem) = (decl.len, self.scalar_llty(&decl.elem_ty)?);
-                let us = self.usize_llty();
-                let name = self.body.name.clone();
-                let p = self.fresh();
-                let _ = writeln!(
-                    w,
-                    "  {p} = getelementptr [{n} x {elem}], ptr addrspace(3) @{name}_lds{array}, {us} 0, {us} {i}"
-                );
+                let (p, elem) = self.lds_elem_ptr(*array, &i, w)?;
                 let t = self.fresh();
                 let align = align_of(&elem);
                 let _ = writeln!(
@@ -90,8 +82,7 @@ impl<'a> Emitter<'a> {
             } => {
                 let (i, _) = self.operand(idx, w)?;
                 let (v, _) = self.operand(value, w)?;
-                let decl = &self.body.workgroup_locals[*array as usize];
-                let (n, elem) = (decl.len, self.scalar_llty(&decl.elem_ty)?);
+                let (p, elem) = self.lds_elem_ptr(*array, &i, w)?;
                 // Matching only "float" (f32) would emit an integer atomicrmw mnemonic (`add`, not `fadd`) on a float-typed
                 // pointer for f16/f64/bf16, which the LLVM verifier rejects with an opaque error instead of this crate's named
                 // Unsupported diagnostic (no producer emits these today).
@@ -100,13 +91,6 @@ impl<'a> Emitter<'a> {
                     (AtomicOp::Add, true) => "fadd",
                     (AtomicOp::Add, false) => "add",
                 };
-                let us = self.usize_llty();
-                let name = self.body.name.clone();
-                let p = self.fresh();
-                let _ = writeln!(
-                    w,
-                    "  {p} = getelementptr [{n} x {elem}], ptr addrspace(3) @{name}_lds{array}, {us} 0, {us} {i}"
-                );
                 let t = self.fresh();
                 let align = align_of(&elem);
                 let scope = self.workgroup_atomic_syncscope();
@@ -175,8 +159,7 @@ impl<'a> Emitter<'a> {
                 if self.target == CodegenTarget::SpirvVulkan {
                     return Err(EmitRefusal::CompareExchangeOnSpirv.into());
                 }
-                let decl = &self.body.workgroup_locals[*array as usize];
-                let (n, elem) = (decl.len, decl.elem_ty.clone());
+                let elem = self.body.workgroup_locals[*array as usize].elem_ty.clone();
                 if elem.is_float() {
                     return Err(EmitRefusal::FloatCompareExchange {
                         workgroup: true,
@@ -184,17 +167,10 @@ impl<'a> Emitter<'a> {
                     }
                     .into());
                 }
-                let elem_llty = self.scalar_llty(&elem)?;
                 let (i, _) = self.operand(idx, w)?;
                 let (e, _) = self.operand(expected, w)?;
                 let (d, _) = self.operand(desired, w)?;
-                let us = self.usize_llty();
-                let name = self.body.name.clone();
-                let p = self.fresh();
-                let _ = writeln!(
-                    w,
-                    "  {p} = getelementptr [{n} x {elem_llty}], ptr addrspace(3) @{name}_lds{array}, {us} 0, {us} {i}"
-                );
+                let (p, elem_llty) = self.lds_elem_ptr(*array, &i, w)?;
                 let agg = self.fresh();
                 let align = align_of(&elem_llty);
                 let _ = writeln!(

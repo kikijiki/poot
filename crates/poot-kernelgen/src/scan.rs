@@ -30,6 +30,13 @@ use crate::data_movement::Cfg;
 use crate::emit::cu;
 use crate::helpers::{copy, elem, ld, slice_f32};
 
+mod delta_chunk;
+pub(crate) use delta_chunk::delta_chunk_body;
+pub use delta_chunk::{
+    DELTA_CHUNK_MIN_LDS_BYTES, DELTA_CHUNK_MIN_WORKGROUP, DELTA_CHUNK_SIZE, DeltaChunkSpec,
+    DeltaChunkStage, TriMask,
+};
+
 /// Which recurrence a scan kernel runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScanKernel {

@@ -146,10 +146,19 @@ fn epoch_text(
 ) -> String {
     let device_libs = toolchain.rocm_device_libs.as_deref().unwrap_or_default();
     let flags = target.llc_args().join(" ");
+    let opt_line = match target.opt_args() {
+        Some(opt_args) => {
+            let opt_tool = toolchain.opt_binary();
+            let opt_ver = self::tool_version(opt_tool);
+            let opt_flags = opt_args.join(" ");
+            format!("\nopt={opt_tool}\nopt_version={opt_ver}\nopt_flags={opt_flags}")
+        }
+        None => String::new(),
+    };
     // v2: an entry is also named by the IR it emits, and the version report is the build's, not its first line
     // (POOT-1692). Entries of the old layout are never read; this tag records that the epoch text changed.
     format!(
-        "poot-kernel-cache-v2\ncodegen_src={}\ntool={tool}\ntool_version={tool_version}\ndevice_libs={device_libs}\nflags={flags}",
+        "poot-kernel-cache-v2\ncodegen_src={}\ntool={tool}\ntool_version={tool_version}\ndevice_libs={device_libs}\nflags={flags}{opt_line}",
         codegen_source_hash()
     )
 }
@@ -1585,6 +1594,18 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&llc, std::fs::Permissions::from_mode(0o755)).unwrap();
         set_llc_version(&llc, version);
+        // Place a pass-through `opt` sibling beside the scripted `llc` so `Toolchain` discovers it and hands
+        // `scripted_llc` the emitted IR unchanged during cache unit tests.
+        let opt = dir.join("opt");
+        std::fs::write(
+            &opt,
+            "#!/bin/sh\n\
+             if [ \"$1\" = --version ]; then cat \"$(dirname \"$0\")/llc.version\"; exit 0; fi\n\
+             for arg do ll=$p2; p2=$p1; p1=$arg; out=$arg; done\n\
+             cp \"$ll\" \"$out\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&opt, std::fs::Permissions::from_mode(0o755)).unwrap();
         llc
     }
 

@@ -1010,9 +1010,13 @@ fn the_budget_keeps_sm_80_at_its_8_by_8_tile_without_a_spill() {
             registers.spilled_bytes, registers.used
         );
     }
-    // The other side: the 16-fragment tile a lane of twice the registers would be offered spills on sm_80.
+    // The other side: under declared `mma.sync.m16n8k16` + `ldmatrix` (4 operand regs/fragment and zero
+    // scratch spill), a 128-accumulator (16-fragment) tile at depth 32 drops to 238 registers, whereas
+    // at depth 64 (offered under opt-in shared memory if a lane had twice the registers) it still spills
+    // on sm_80.
     let precision = poot_graph_ir::OperandPrecision::Narrow(poot_graph_ir::FragmentDtype::Bf16);
     let wide = DeviceCaps {
+        lds_bytes: 101_376,
         register_file: Queried::Known(RegisterFile {
             per_lane: 510,
             per_workgroup: 2 * caps.register_file.known().unwrap().per_workgroup,
@@ -1021,7 +1025,7 @@ fn the_budget_keeps_sm_80_at_its_8_by_8_tile_without_a_spill() {
     };
     let over = RegisterTiling::choose(bf16_nk_shape(precision, (m, n, k)), &wide);
     assert_eq!(over.accumulator_registers(), 128, "{:?}", over.schedule());
-    let body = bf16_nk_body("budget_sm80_over", over, precision, (n, k), &caps);
+    let body = bf16_nk_body("budget_sm80_over", over, precision, (n, k), &wide);
     let Some(registers) = ptxas_registers(&body) else {
         return;
     };

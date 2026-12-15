@@ -639,7 +639,8 @@ fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia
     );
     assert_eq!(vk_spec.tiled_lds_bytes().unwrap().unwrap(), 65_536);
 
-    // Every NVIDIA architecture (48 KiB = 49_152 B static shared memory): Opaque -> (128, 16) = 49_152 B.
+    // Every NVIDIA architecture (48 KiB = 49_152 B static shared memory): Declared(NvptxM16N8K16) drops
+    // SCRATCH_ARRAY and shrinks RED_ARRAY to 4 owners/wave -> unchunked (256, 64) = 49_152 B!
     for (name, cc, sms) in [
         ("A100", (8, 0), 108),
         ("RTX 3090", (8, 6), 82),
@@ -666,9 +667,9 @@ fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia
                     lanes: 128,
                     micro: AttentionMicro::Fragment {
                         dtype: FragmentDtype::F16,
-                        layout: FragmentLayout::Opaque,
-                        k_chunk: 128,
-                        v_chunk: 16,
+                        layout: FragmentLayout::Declared(LaneMap::NvptxM16N8K16),
+                        k_chunk: 256,
+                        v_chunk: 64,
                         ..
                     },
                 }

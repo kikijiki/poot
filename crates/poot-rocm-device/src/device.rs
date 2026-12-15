@@ -477,13 +477,10 @@ impl Device for RocmDevice {
         self.open = None;
         self.replayed_copies.clear();
         self.ctx.clear_dispatch_spans();
-        // The drain's error is the answer: this may be the first call to see a lost device or a timed-out
-        // wait, and the error says what happened.
-        self.ctx.synchronize()?;
-        // CR30: a poisoned `RocmContext` (Card 602's `TimeoutLeaks`) runs no later submission. A fault can
-        // land after a drain that succeeded, and failing the abort is what makes `Engine` set its own
-        // `poisoned` flag and refuse every later call at once.
-        Ok(self.ctx.ensure_not_poisoned("abort")?)
+        // The drain's error or post-drain poison check is the answer: a fault can land right as a
+        // drain catches up, and failing the abort makes `Engine` set its own `poisoned` flag and
+        // refuse every later call at once (CR30).
+        Ok(self.ctx.abort_drain()?)
     }
 }
 

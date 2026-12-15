@@ -2,20 +2,20 @@
 
 use super::{
     AttentionCombineSpec, AttentionSpec, BlockTopKSpec, Body, BodyBudget, BodyLimits, BodySize,
-    BodyStage, CastSpec, ContractionSpec, DenseTiledContraction, DeviceCaps, ENTRY, Generated,
-    IndexedContraction, KernelGenError, KernelLaunch, KernelRequest, Layout, MovementSpec,
-    PackedContraction, PackedRows, PointwiseForm, PointwiseSpec, RowGrid, RowSpec, ScanSpec,
-    Schedule, SiblingGemvMode, SiblingGemvWeights, StableRankSpec, StagedWeight, TiledExtents,
-    TiledRead, ViewOperand, Workgroup, arg_top_k_dt, attention_body, attention_combine_body,
-    attn_scores_v_gemv_lds, block_top_k_body, cast_bf16_to_f32, cast_f16_to_f32, cast_f32_to_bf16,
-    cast_f32_to_f16, cast_i32_to_f32, dense_contraction, dense_tiled_contraction,
-    e4m3fn_packed_to_f32, expert_group, expert_group_histogram, expert_group_lanes,
-    expert_group_prefix, expert_group_scatter, f32_to_e4m3fn_packed, fold_groups,
-    fused_i32_views_grid, fused_i32_views_grid_pack, fused_row_parallel_views, fused_views,
-    fused_views_vec4, indexed_contraction, matmul_batched_accumulate_grid, matmul_batched_dt_grid,
-    matmul_batched_epilogue_dt_grid, movement_body, packed_contraction, packed_kernel,
-    pointwise_size, reduce_last_dt, rope_dt, row_size, scan_body, sibling_contraction,
-    stable_rank_body,
+    BodyStage, CastSpec, ContractionSpec, DeltaChunkSpec, DenseTiledContraction, DeviceCaps, ENTRY,
+    Generated, IndexedContraction, KernelGenError, KernelLaunch, KernelRequest, Layout,
+    MovementSpec, PackedContraction, PackedRows, PointwiseForm, PointwiseSpec, RowGrid, RowSpec,
+    ScanSpec, Schedule, SiblingGemvMode, SiblingGemvWeights, StableRankSpec, StagedWeight,
+    TiledExtents, TiledRead, ViewOperand, Workgroup, arg_top_k_dt, attention_body,
+    attention_combine_body, attn_scores_v_gemv_lds, block_top_k_body, cast_bf16_to_f32,
+    cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16, cast_i32_to_f32, delta_chunk_body,
+    dense_contraction, dense_tiled_contraction, e4m3fn_packed_to_f32, expert_group,
+    expert_group_histogram, expert_group_lanes, expert_group_prefix, expert_group_scatter,
+    f32_to_e4m3fn_packed, fold_groups, fused_i32_views_grid, fused_i32_views_grid_pack,
+    fused_row_parallel_views, fused_views, fused_views_vec4, indexed_contraction,
+    matmul_batched_accumulate_grid, matmul_batched_dt_grid, matmul_batched_epilogue_dt_grid,
+    movement_body, packed_contraction, packed_kernel, pointwise_size, reduce_last_dt, rope_dt,
+    row_size, scan_body, sibling_contraction, stable_rank_body,
 };
 
 pub(super) fn leaf_shapes(leaves: &[ViewOperand]) -> Vec<&[usize]> {
@@ -35,17 +35,22 @@ pub(super) fn with(body: Body, launch: KernelLaunch) -> Result<Generated, Kernel
 }
 
 /// The bound every [`poot_kernel_ir::Ty::Usize`] value of `req`'s generated body stays under, as a function of the
-/// longest element count bound to any of its params (POOT-1405), or `None` for a body that forms an index from a
-/// value it reads out of a buffer, or whose index structure no generator here vouches for. The planner narrows a
-/// dispatch's index math to 32 bits only under such a bound ([`poot_kernel_ir::IndexWidth::U32`]).
+/// longest element count bound to any of its params (POOT-1405, POOT-1759), or `None` for a body that forms an
+/// unbounded index from a value it reads out of a buffer, or whose index structure no generator here vouches for.
+/// The planner narrows a dispatch's index math to 32 bits only under such a bound
+/// ([`poot_kernel_ir::IndexWidth::U32`]).
 ///
-/// The decode Gemv over a dense weight or a block-format packed one (`PackedRows::Blocks`) forms every index from
-/// its launch, its metadata (`K`, the outputs per block) and its buffers' lengths: an element of the activation,
-/// the output or an epilogue leaf, a weight element (`per_word` of them in a dense weight's word) or a packed word's
-/// bit (32 per word). Past `scale * n` it overshoots by at most a run that starts beyond `K` (`k0 + unroll` with
-/// `k0` below `K + width * unroll`), the last workgroup's columns past the output (below `width`) and a 32-bit
-/// window read past the last word's bit (64). A planar packed format (GPTQ act-order reads its group ids from a
-/// buffer) and a row-selected (`PackedRows::Indexed`) contraction (it reads expert ids) make no claim.
+/// Covered families:
+/// - Decode Gemv (`DenseGemv`, `Packed` `Blocks` + `OperandStorage::Blocks`, `SiblingGemv`): indices are formed
+///   from launch, metadata, and buffer lengths; `scale` is `per_word` (dense) or `32` (packed bits), plus run,
+///   column, and 64-bit window slack.
+/// - Tiled contractions (`DenseTiled`, `Packed` `Blocks` + `OperandStorage::Blocks` `RegisterTiled`/`FragmentTiled`):
+///   all tile/block/round coordinates and buffer indices are formed from launch, metadata, and `out.len()`; when
+///   `grid[1] > 1` (2-D grid fold), padding workgroups can form unclamped `row` up to `3 * n + 2 * edge` before
+///   clamping, so `scale` is at least `3` when `grid[1] > 1`. Planar formats and `PackedRows::Indexed` return `None`.
+/// - Dense/split-key `Attention`, `AttentionRows`, and `AttentionCombine`: all buffer indices stay within their
+///   bound lengths (`KeyLayout::Paged` reads unclamped block ids from a buffer and returns `None`).
+/// - `Scan`: all sequence, state, and LDS indices stay within `out` (`scale = 2` for 2-D grid fold).
 pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
     let gemv_slack = |width: u32, unroll: u32| {
         width
@@ -53,6 +58,60 @@ pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
             .checked_add(unroll)?
             .checked_add(width)?
             .checked_add(64)
+    };
+    let tiled_slack = |schedule: Schedule| -> Option<u32> {
+        let tiling = crate::RegisterTiling::of(schedule)?;
+        let (edge_m, edge_n) = tiling.output_tile();
+        let depth = tiling.depth();
+        let run = tiling.run().get() as usize;
+        let lds_elems = edge_m
+            .checked_add(edge_n)?
+            .checked_mul(depth.checked_add(16)?)?;
+        let slack = edge_m
+            .max(edge_n)
+            .checked_mul(2)?
+            .checked_add(depth.checked_mul(2)?)?
+            .checked_add(run)?
+            .checked_add(lds_elems)?
+            .checked_add(64)?;
+        u32::try_from(slack).ok()
+    };
+    let attention_bound = |spec: &AttentionSpec| -> Option<poot_kernel_ir::IndexBound> {
+        if matches!(spec.key, poot_graph_ir::KeyLayout::Paged { .. }) {
+            return None;
+        }
+        let mask_slack: usize = match spec.mask {
+            crate::MaskKind::Broadcast | crate::MaskKind::PerHead => 0,
+            crate::MaskKind::Causal { window } => window.unwrap_or(0),
+            crate::MaskKind::Blocks { ratio, k } => k.checked_add(2)?.checked_mul(ratio)?,
+        };
+        let sched_slack: usize = match spec.schedule {
+            crate::AttentionSchedule::Tiled { br, bc, .. } => {
+                let lds_elems = spec
+                    .tiled_lds_bytes()
+                    .and_then(Result::ok)
+                    .map_or(0, |bytes| bytes / 2);
+                br.checked_add(bc)?.checked_add(lds_elems)?
+            }
+            crate::AttentionSchedule::Streaming { lanes, walk } => spec
+                .dk
+                .checked_add(spec.dv)?
+                .checked_add(lanes)?
+                .checked_add(walk.cluster)?
+                .checked_add(walk.run)?
+                .checked_add(256)?,
+            crate::AttentionSchedule::SplitKv { lanes, splits, .. } => spec
+                .dk
+                .checked_add(spec.dv)?
+                .checked_add(lanes)?
+                .checked_add(splits)?
+                .checked_add(256)?,
+        };
+        let slack = mask_slack.checked_add(sched_slack)?.checked_add(64)?;
+        Some(poot_kernel_ir::IndexBound {
+            scale: 2,
+            slack: u32::try_from(slack).ok()?,
+        })
     };
     match req {
         KernelRequest::Contraction(ContractionSpec::DenseGemv {
@@ -65,6 +124,30 @@ pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
                 .per_word() as u32,
             slack: gemv_slack(*width, *unroll)?,
         }),
+        KernelRequest::Contraction(ContractionSpec::DenseTiled(DenseTiledContraction {
+            weight,
+            schedule,
+            grid,
+            ..
+        })) => {
+            let per_word = match weight {
+                crate::DenseTiledWeight::Nk(storage) => {
+                    crate::helpers::WeightLane::of("index_bound", *storage)
+                        .ok()?
+                        .per_word() as u32
+                }
+                crate::DenseTiledWeight::KnF32 => 1,
+            };
+            let scale = if grid[1] > 1 {
+                per_word.max(3)
+            } else {
+                per_word
+            };
+            Some(poot_kernel_ir::IndexBound {
+                scale,
+                slack: tiled_slack(*schedule)?,
+            })
+        }
         KernelRequest::Contraction(ContractionSpec::Packed(PackedContraction {
             format,
             rows: PackedRows::Blocks,
@@ -78,6 +161,21 @@ pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
             Some(poot_kernel_ir::IndexBound {
                 scale: 32,
                 slack: gemv_slack(*width, *unroll)?,
+            })
+        }
+        KernelRequest::Contraction(ContractionSpec::Packed(PackedContraction {
+            format,
+            rows: PackedRows::Blocks,
+            schedule: schedule @ (Schedule::RegisterTiled { .. } | Schedule::FragmentTiled { .. }),
+            ..
+        })) if matches!(
+            format.descriptor().storage,
+            poot_quant::OperandStorage::Blocks(_)
+        ) =>
+        {
+            Some(poot_kernel_ir::IndexBound {
+                scale: 32,
+                slack: tiled_slack(*schedule)?,
             })
         }
         KernelRequest::Contraction(ContractionSpec::SiblingGemv(spec)) => {
@@ -107,6 +205,32 @@ pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
             Some(poot_kernel_ir::IndexBound {
                 scale,
                 slack: gemv_slack(width, unroll)?.checked_add(wg_slack)?,
+            })
+        }
+        KernelRequest::Attention(spec) => attention_bound(spec),
+        KernelRequest::AttentionRows(run) => attention_bound(&run.spec),
+        KernelRequest::AttentionCombine(spec) => {
+            let slack = spec.dv.checked_add(spec.lanes)?.checked_add(64)?;
+            Some(poot_kernel_ir::IndexBound {
+                scale: 2,
+                slack: u32::try_from(slack).ok()?,
+            })
+        }
+        KernelRequest::Scan(spec) => {
+            let state_cols = spec.state_cols();
+            let lds_elems = spec.rows.checked_mul(state_cols)?.checked_add(
+                2usize
+                    .checked_mul(spec.row_split)?
+                    .checked_mul(state_cols)?,
+            )?;
+            let slack = lds_elems
+                .checked_add(state_cols)?
+                .checked_add(spec.width)?
+                .checked_add(spec.rows)?
+                .checked_add(64)?;
+            Some(poot_kernel_ir::IndexBound {
+                scale: 2,
+                slack: u32::try_from(slack).ok()?,
             })
         }
         _ => None,
@@ -183,6 +307,7 @@ pub(super) fn build(req: &KernelRequest, caps: &DeviceCaps) -> Result<Generated,
         ),
         KernelRequest::AttentionCombine(spec) => attention_combine(spec, caps),
         KernelRequest::Scan(spec) => scan(spec, caps),
+        KernelRequest::DeltaChunk(spec) => delta_chunk(spec, caps),
         KernelRequest::BlockTopK(spec) => block_top_k(spec, caps),
         KernelRequest::StableRank(spec) => stable_rank(spec, caps),
         KernelRequest::Movement(spec) => movement(spec, caps),
@@ -639,6 +764,53 @@ pub(super) fn scan(spec: &ScanSpec, caps: &DeviceCaps) -> Result<Generated, Kern
         scan_body(ENTRY, spec, x)?,
         KernelLaunch::grid([(x * spec.cols) as u32, y as u32, 1]),
     )
+}
+
+pub(super) fn delta_chunk(
+    spec: &DeltaChunkSpec,
+    caps: &DeviceCaps,
+) -> Result<Generated, KernelGenError> {
+    let body = delta_chunk_body(ENTRY, spec)?;
+    let lanes = spec.stage.lanes();
+    if spec.x_groups > caps.max_grid[0] as usize {
+        return Err(KernelGenError::ExceedsBound {
+            generator: "delta_chunk_body",
+            what: "workgroup columns".to_string(),
+            value: spec.x_groups,
+            bound: caps.max_grid[0] as usize,
+        });
+    }
+    let workgroups = spec.workgroups().max(1);
+    let y = workgroups.div_ceil(spec.x_groups);
+    if y > caps.max_grid[1] as usize {
+        return Err(KernelGenError::ExceedsBound {
+            generator: "delta_chunk_body",
+            what: "workgroup rows".to_string(),
+            value: y,
+            bound: caps.max_grid[1] as usize,
+        });
+    }
+    let x_threads = spec
+        .x_groups
+        .checked_mul(lanes)
+        .and_then(|t| u32::try_from(t).ok())
+        .ok_or_else(|| KernelGenError::ExceedsBound {
+            generator: "delta_chunk_body",
+            what: "grid x threads".to_string(),
+            value: spec.x_groups.saturating_mul(lanes),
+            bound: u32::MAX as usize,
+        })?;
+    let y_u32 = u32::try_from(y).map_err(|_| KernelGenError::ExceedsBound {
+        generator: "delta_chunk_body",
+        what: "workgroup rows".to_string(),
+        value: y,
+        bound: caps.max_grid[1] as usize,
+    })?;
+    let launch = KernelLaunch {
+        grid: [x_threads, y_u32, 1],
+        meta: spec.chunk_meta.map(|chunk| vec![chunk]),
+    };
+    with(body, launch)
 }
 
 pub(super) fn block_top_k(

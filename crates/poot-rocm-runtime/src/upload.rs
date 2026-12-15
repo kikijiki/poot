@@ -520,5 +520,25 @@ pub(crate) mod test_only {
                 })
                 .sum()
         }
+
+        /// Whether slot `index` is currently abandoned.
+        pub(crate) fn is_abandoned(&self, index: usize) -> bool {
+            matches!(self.slots[index], SlotState::Abandoned)
+        }
+    }
+
+    impl RocmContext {
+        /// Exercise [`Self::settled_slot`] directly for an abandoned-slot refusal test.
+        pub(crate) fn settle_upload_slot_for_test(
+            &self,
+            index: usize,
+            need: usize,
+            tag: &'static str,
+        ) -> Result<(), RocmError> {
+            let mut ring = self.lock_ring();
+            let staging = self.settled_slot(&mut ring, index, need, tag)?;
+            ring.slots[index] = SlotState::Ready(staging);
+            Ok(())
+        }
     }
 }

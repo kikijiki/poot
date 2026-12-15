@@ -27,10 +27,24 @@ mod tests {
         let _ = compile(&body, CodegenTarget::Nvptx, &out)
             .unwrap_or_else(|e| panic!("wmma_loadlds compile failed: {e}"));
         let ptx = std::fs::read_to_string(&out).unwrap();
-        let n_load = ptx.matches("wmma.load").count();
-        let shared = ptx.contains(".shared") || ptx.contains("shared");
-        eprintln!("wmma_loadlds PTX: load={n_load} shared={shared}");
-        assert!(n_load >= 2, "expected 2 wmma.load (A+B from LDS):\n{ptx}");
+        let n_load = ptx.matches("ldmatrix.sync.aligned.m8n8.x4").count();
+        let n_mma = ptx
+            .matches("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
+            .count();
+        let shared = ptx.contains(".shared");
+        eprintln!("wmma_loadlds PTX: ldmatrix={n_load} mma={n_mma} shared={shared}");
+        assert!(
+            n_load >= 2,
+            "expected 2 ldmatrix.sync.aligned.m8n8.x4 (A+B from LDS):\n{ptx}"
+        );
+        assert!(
+            n_mma >= 2,
+            "expected 2 paired mma.sync.aligned.m16n8k16:\n{ptx}"
+        );
+        assert!(
+            !ptx.contains("wmma."),
+            "expected zero legacy wmma.* instructions:\n{ptx}"
+        );
         assert!(shared, "expected the fragment load to read .shared (LDS)");
         assert!(compile(&body, CodegenTarget::SpirvVulkan, &dir.join("x.spv")).is_err());
     }

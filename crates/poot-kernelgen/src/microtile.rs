@@ -16,10 +16,11 @@
 //! second ([`MicroTile::owner_lanes`]), so a grid of `owners_m x owners_n` is a grid of lanes or of waves.
 //!
 //! A fragment accumulator's elements are reached one of two ways ([`poot_target::FragmentLayout`]). A `Declared`
-//! layout (AMDGCN gfx11) names which lane holds which element, so [`MicroTile::elements`] reads the registers in
-//! place. An `Opaque` one (SPIR-V cooperative matrix, NVPTX `wmma`) does not, so [`MicroTile::spill`] stores each
-//! fragment to a workgroup scratch array, the schedule runs a barrier, and [`MicroTile::elements`] reads the
-//! elements back under the owner map this module chooses. Both present the same [`Elements`].
+//! layout (AMDGCN gfx11 `Rdna3`, NVPTX sm_80+ `NvptxM16N8K16`) names which lane holds which element, so
+//! [`MicroTile::elements`] reads the registers in place. An `Opaque` one (SPIR-V cooperative matrix) does not,
+//! so [`MicroTile::spill`] stores each fragment to a workgroup scratch array, the schedule runs a barrier, and
+//! [`MicroTile::elements`] reads the elements back under the owner map this module chooses. Both present the
+//! same [`Elements`].
 //!
 //! The tiled attention schedule (POOT-1402) adds the per-row operations an online softmax needs, over these same
 //! types: [`RowValues`] (one value per accumulator row a lane owns), [`MicroTile::scale_rows`] (the rescale of a
@@ -33,7 +34,7 @@ use poot_kernel_ir::{
     FragmentTy, Local, Operand, Place, Rvalue, Statement, Terminator, Ty, WmmaDtype, WmmaMat,
     WmmaShape, accumulator_map,
 };
-use poot_target::{FragmentDtype, FragmentLayout};
+use poot_target::{FragmentDtype, FragmentLayout, LaneMap};
 
 use crate::emit::{Emit, bin, copy, cu};
 use crate::helpers::{Alloc, elem, guard};
@@ -42,6 +43,12 @@ use crate::helpers::{Alloc, elem, guard};
 pub(crate) const FRAGMENT_LANES: usize = COLLECTIVE_LANES as usize;
 /// The edge of a fragment: every config lowers 16x16x16.
 const FRAGMENT_EDGE: usize = 16;
+/// Lanes per row in one 16x16 fragment under [`LaneMap::NvptxM16N8K16`] (`tid = in_wave % 4`).
+const NVPTX_LANES_PER_ROW: usize = 4;
+/// Rows one lane owns per 16x16 fragment under [`LaneMap::NvptxM16N8K16`] (`group`, `group + 8`).
+const NVPTX_ROWS_PER_FRAGMENT: usize = 2;
+/// Columns one lane owns per 16x16 fragment under [`LaneMap::NvptxM16N8K16`] (`2*tid + {0, 1, 8, 9}`).
+const NVPTX_COLS_PER_FRAGMENT: usize = 4;
 
 /// The inner product step a tiled schedule runs, one implementation per kind of arithmetic unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,10 +321,15 @@ impl MicroTile {
     }
 
     /// The lanes that own elements of one tile row in a grid of `owners_n` owner columns: one per column for a
-    /// lane-owned tile, a fragment's 16 lanes of a row per wave column ([`accumulator_map`]).
+    /// lane-owned tile, 4 lanes per wave column for [`LaneMap::NvptxM16N8K16`], and 16 lanes per wave column
+    /// for [`LaneMap::Rdna3`] and [`FragmentLayout::Opaque`] ([`accumulator_map`]).
     pub(crate) const fn row_owners(self, owners_n: usize) -> usize {
         match self {
             Self::Scalar { .. } => owners_n,
+            Self::Fragment(FragmentTile {
+                layout: FragmentLayout::Declared(LaneMap::NvptxM16N8K16),
+                ..
+            }) => owners_n * NVPTX_LANES_PER_ROW,
             Self::Fragment(_) => owners_n * accumulator_map::LANES_PER_ROW_SET as usize,
         }
     }
@@ -517,74 +529,151 @@ impl MicroTile {
                 let in_wave = bin(e, Ty::Usize, BinOp::Rem, copy(lane), cu(FRAGMENT_LANES));
                 let wave_row = bin(e, Ty::Usize, BinOp::Div, copy(wave), cu(owners_n));
                 let wave_col = bin(e, Ty::Usize, BinOp::Rem, copy(wave), cu(owners_n));
-                let half = bin(
-                    e,
-                    Ty::Usize,
-                    BinOp::Div,
-                    copy(in_wave),
-                    cu(accumulator_map::LANES_PER_ROW_SET as usize),
-                );
-                let column = bin(
-                    e,
-                    Ty::Usize,
-                    BinOp::Rem,
-                    copy(in_wave),
-                    cu(accumulator_map::LANES_PER_ROW_SET as usize),
-                );
-                let row_origin = bin(
-                    e,
-                    Ty::Usize,
-                    BinOp::Mul,
-                    copy(wave_row),
-                    cu(tile.rows as usize * FRAGMENT_EDGE),
-                );
-                let col_origin = bin(
-                    e,
-                    Ty::Usize,
-                    BinOp::Mul,
-                    copy(wave_col),
-                    cu(tile.cols as usize * FRAGMENT_EDGE),
-                );
-                let row_base = bin(e, Ty::Usize, BinOp::Add, copy(row_origin), copy(half));
-                let col_base = bin(e, Ty::Usize, BinOp::Add, copy(col_origin), copy(column));
-                let rows = (0..tile.rows as usize)
-                    .flat_map(|fi| (0..FragmentTile::ELEMENTS).map(move |ev| (fi, ev)))
-                    .map(|(fi, ev)| {
-                        let at = fi * FRAGMENT_EDGE + 2 * ev;
-                        bin(e, Ty::Usize, BinOp::Add, copy(row_base), cu(at))
-                    })
-                    .collect();
-                let cols = (0..tile.cols as usize)
-                    .map(|fj| {
-                        bin(
+                match tile.layout {
+                    FragmentLayout::Declared(LaneMap::NvptxM16N8K16) => {
+                        let group = bin(
                             e,
                             Ty::Usize,
-                            BinOp::Add,
-                            copy(col_base),
-                            cu(fj * FRAGMENT_EDGE),
-                        )
-                    })
-                    .collect();
-                let owner_col = bin(
-                    e,
-                    Ty::Usize,
-                    BinOp::Mul,
-                    copy(wave_col),
-                    cu(accumulator_map::LANES_PER_ROW_SET as usize),
-                );
-                let lane_col = bin(e, Ty::Usize, BinOp::Add, copy(owner_col), copy(column));
-                Geometry {
-                    rows,
-                    cols,
-                    lane_col,
-                    row_owners: self.row_owners(owners_n),
-                    wave: Some(WavePlace {
-                        index: wave,
-                        row_origin,
-                        col_origin,
-                        half,
-                        column,
-                    }),
+                            BinOp::Div,
+                            copy(in_wave),
+                            cu(NVPTX_LANES_PER_ROW),
+                        );
+                        let tid = bin(
+                            e,
+                            Ty::Usize,
+                            BinOp::Rem,
+                            copy(in_wave),
+                            cu(NVPTX_LANES_PER_ROW),
+                        );
+                        let row_origin = bin(
+                            e,
+                            Ty::Usize,
+                            BinOp::Mul,
+                            copy(wave_row),
+                            cu(tile.rows as usize * FRAGMENT_EDGE),
+                        );
+                        let col_origin = bin(
+                            e,
+                            Ty::Usize,
+                            BinOp::Mul,
+                            copy(wave_col),
+                            cu(tile.cols as usize * FRAGMENT_EDGE),
+                        );
+                        let tid2 = bin(e, Ty::Usize, BinOp::Mul, copy(tid), cu(2));
+                        let row_base = bin(e, Ty::Usize, BinOp::Add, copy(row_origin), copy(group));
+                        let col_base = bin(e, Ty::Usize, BinOp::Add, copy(col_origin), copy(tid2));
+                        let rows = (0..tile.rows as usize)
+                            .flat_map(|fi| {
+                                (0..NVPTX_ROWS_PER_FRAGMENT).map(move |r_idx| (fi, r_idx))
+                            })
+                            .map(|(fi, r_idx)| {
+                                let at = fi * FRAGMENT_EDGE + r_idx * 8;
+                                bin(e, Ty::Usize, BinOp::Add, copy(row_base), cu(at))
+                            })
+                            .collect();
+                        let cols = (0..tile.cols as usize)
+                            .flat_map(|fj| {
+                                (0..NVPTX_COLS_PER_FRAGMENT).map(move |c_idx| (fj, c_idx))
+                            })
+                            .map(|(fj, c_idx)| {
+                                let at = fj * FRAGMENT_EDGE + (c_idx / 2) * 8 + (c_idx % 2);
+                                bin(e, Ty::Usize, BinOp::Add, copy(col_base), cu(at))
+                            })
+                            .collect();
+                        let owner_col = bin(
+                            e,
+                            Ty::Usize,
+                            BinOp::Mul,
+                            copy(wave_col),
+                            cu(NVPTX_LANES_PER_ROW),
+                        );
+                        let lane_col = bin(e, Ty::Usize, BinOp::Add, copy(owner_col), copy(tid));
+                        Geometry {
+                            rows,
+                            cols,
+                            lane_col,
+                            row_owners: self.row_owners(owners_n),
+                            wave: Some(WavePlace {
+                                index: wave,
+                                row_origin,
+                                col_origin,
+                                half: group,
+                                column: tid,
+                            }),
+                        }
+                    }
+                    FragmentLayout::Declared(LaneMap::Rdna3) | FragmentLayout::Opaque => {
+                        let half = bin(
+                            e,
+                            Ty::Usize,
+                            BinOp::Div,
+                            copy(in_wave),
+                            cu(accumulator_map::LANES_PER_ROW_SET as usize),
+                        );
+                        let column = bin(
+                            e,
+                            Ty::Usize,
+                            BinOp::Rem,
+                            copy(in_wave),
+                            cu(accumulator_map::LANES_PER_ROW_SET as usize),
+                        );
+                        let row_origin = bin(
+                            e,
+                            Ty::Usize,
+                            BinOp::Mul,
+                            copy(wave_row),
+                            cu(tile.rows as usize * FRAGMENT_EDGE),
+                        );
+                        let col_origin = bin(
+                            e,
+                            Ty::Usize,
+                            BinOp::Mul,
+                            copy(wave_col),
+                            cu(tile.cols as usize * FRAGMENT_EDGE),
+                        );
+                        let row_base = bin(e, Ty::Usize, BinOp::Add, copy(row_origin), copy(half));
+                        let col_base =
+                            bin(e, Ty::Usize, BinOp::Add, copy(col_origin), copy(column));
+                        let rows = (0..tile.rows as usize)
+                            .flat_map(|fi| (0..FragmentTile::ELEMENTS).map(move |ev| (fi, ev)))
+                            .map(|(fi, ev)| {
+                                let at = fi * FRAGMENT_EDGE + 2 * ev;
+                                bin(e, Ty::Usize, BinOp::Add, copy(row_base), cu(at))
+                            })
+                            .collect();
+                        let cols = (0..tile.cols as usize)
+                            .map(|fj| {
+                                bin(
+                                    e,
+                                    Ty::Usize,
+                                    BinOp::Add,
+                                    copy(col_base),
+                                    cu(fj * FRAGMENT_EDGE),
+                                )
+                            })
+                            .collect();
+                        let owner_col = bin(
+                            e,
+                            Ty::Usize,
+                            BinOp::Mul,
+                            copy(wave_col),
+                            cu(accumulator_map::LANES_PER_ROW_SET as usize),
+                        );
+                        let lane_col = bin(e, Ty::Usize, BinOp::Add, copy(owner_col), copy(column));
+                        Geometry {
+                            rows,
+                            cols,
+                            lane_col,
+                            row_owners: self.row_owners(owners_n),
+                            wave: Some(WavePlace {
+                                index: wave,
+                                row_origin,
+                                col_origin,
+                                half,
+                                column,
+                            }),
+                        }
+                    }
                 }
             }
         }
@@ -704,47 +793,71 @@ impl MicroTile {
             Self::Fragment(tile) => {
                 let wave = g.wave.as_ref().expect("a fragment geometry has a wave");
                 let mut values = Vec::with_capacity(tile.fragments() * FragmentTile::ELEMENTS);
-                for fi in 0..tile.rows as usize {
-                    for ev in 0..FragmentTile::ELEMENTS {
-                        for fj in 0..tile.cols as usize {
-                            let fragment = acc.cells[fi * tile.cols as usize + fj];
-                            values.push(match tile.layout {
-                                FragmentLayout::Declared(_) => {
-                                    let value = e.fresh(Ty::F32, true);
-                                    e.push(Statement::WmmaElemRead {
-                                        src: fragment,
-                                        idx: ev as u8,
-                                        dst: value,
-                                    });
-                                    value
-                                }
-                                FragmentLayout::Opaque => {
-                                    let scratch = scratch.expect(
-                                        "an opaque fragment reads back from a scratch array",
-                                    );
-                                    let idx = tile.scratch_index(e, wave, fi, fj, ev);
-                                    let value = e.fresh(Ty::F32, true);
-                                    if scratch.as_u32 {
-                                        let word = e.read_lds(Ty::U32, scratch.array, copy(idx));
-                                        e.assign(
-                                            Place::local(value),
-                                            Rvalue::Bitcast {
-                                                to: Ty::F32,
-                                                operand: copy(word),
-                                            },
-                                        );
-                                    } else {
-                                        e.assign(
-                                            Place::local(value),
-                                            Rvalue::WorkgroupLocalRead {
-                                                idx: copy(idx),
-                                                array: scratch.array,
-                                            },
-                                        );
+                match tile.layout {
+                    FragmentLayout::Declared(LaneMap::NvptxM16N8K16) => {
+                        for fi in 0..tile.rows as usize {
+                            for r_idx in 0..NVPTX_ROWS_PER_FRAGMENT {
+                                for fj in 0..tile.cols as usize {
+                                    let fragment = acc.cells[fi * tile.cols as usize + fj];
+                                    for c_idx in 0..NVPTX_COLS_PER_FRAGMENT {
+                                        let ev = (c_idx / 2) * 4 + r_idx * 2 + (c_idx % 2);
+                                        let value = e.fresh(Ty::F32, true);
+                                        e.push(Statement::WmmaElemRead {
+                                            src: fragment,
+                                            idx: ev as u8,
+                                            dst: value,
+                                        });
+                                        values.push(value);
                                     }
-                                    value
                                 }
-                            });
+                            }
+                        }
+                    }
+                    FragmentLayout::Declared(LaneMap::Rdna3) | FragmentLayout::Opaque => {
+                        for fi in 0..tile.rows as usize {
+                            for ev in 0..FragmentTile::ELEMENTS {
+                                for fj in 0..tile.cols as usize {
+                                    let fragment = acc.cells[fi * tile.cols as usize + fj];
+                                    values.push(match tile.layout {
+                                        FragmentLayout::Declared(_) => {
+                                            let value = e.fresh(Ty::F32, true);
+                                            e.push(Statement::WmmaElemRead {
+                                                src: fragment,
+                                                idx: ev as u8,
+                                                dst: value,
+                                            });
+                                            value
+                                        }
+                                        FragmentLayout::Opaque => {
+                                            let scratch = scratch.expect(
+                                                "an opaque fragment reads back from a scratch array",
+                                            );
+                                            let idx = tile.scratch_index(e, wave, fi, fj, ev);
+                                            let value = e.fresh(Ty::F32, true);
+                                            if scratch.as_u32 {
+                                                let word =
+                                                    e.read_lds(Ty::U32, scratch.array, copy(idx));
+                                                e.assign(
+                                                    Place::local(value),
+                                                    Rvalue::Bitcast {
+                                                        to: Ty::F32,
+                                                        operand: copy(word),
+                                                    },
+                                                );
+                                            } else {
+                                                e.assign(
+                                                    Place::local(value),
+                                                    Rvalue::WorkgroupLocalRead {
+                                                        idx: copy(idx),
+                                                        array: scratch.array,
+                                                    },
+                                                );
+                                            }
+                                            value
+                                        }
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -1008,37 +1121,64 @@ impl MicroTile {
                     e.assign(Place::local(cell), Rvalue::Use(copy(scaled)));
                 }
             }
-            Self::Fragment(tile) => {
-                assert!(
-                    matches!(tile.layout, FragmentLayout::Declared(_)),
-                    "an opaque fragment has no in-place rescale"
-                );
-                for fi in 0..tile.rows as usize {
-                    for fj in 0..tile.cols as usize {
-                        let fragment = acc.cells[fi * tile.cols as usize + fj];
-                        for ev in 0..FragmentTile::ELEMENTS {
-                            let value = e.fresh(Ty::F32, false);
-                            e.push(Statement::WmmaElemRead {
-                                src: fragment,
-                                idx: ev as u8,
-                                dst: value,
-                            });
-                            let scaled = bin(
-                                e,
-                                Ty::F32,
-                                BinOp::Mul,
-                                copy(value),
-                                copy(factor.values[fi * FragmentTile::ELEMENTS + ev]),
-                            );
-                            e.push(Statement::WmmaElemWrite {
-                                dst: fragment,
-                                idx: ev as u8,
-                                value: copy(scaled),
-                            });
+            Self::Fragment(tile) => match tile.layout {
+                FragmentLayout::Declared(LaneMap::NvptxM16N8K16) => {
+                    for fi in 0..tile.rows as usize {
+                        for fj in 0..tile.cols as usize {
+                            let fragment = acc.cells[fi * tile.cols as usize + fj];
+                            for r_idx in 0..NVPTX_ROWS_PER_FRAGMENT {
+                                let scale = factor.values[fi * NVPTX_ROWS_PER_FRAGMENT + r_idx];
+                                for c_idx in 0..NVPTX_COLS_PER_FRAGMENT {
+                                    let ev = (c_idx / 2) * 4 + r_idx * 2 + (c_idx % 2);
+                                    let value = e.fresh(Ty::F32, false);
+                                    e.push(Statement::WmmaElemRead {
+                                        src: fragment,
+                                        idx: ev as u8,
+                                        dst: value,
+                                    });
+                                    let scaled =
+                                        bin(e, Ty::F32, BinOp::Mul, copy(value), copy(scale));
+                                    e.push(Statement::WmmaElemWrite {
+                                        dst: fragment,
+                                        idx: ev as u8,
+                                        value: copy(scaled),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
-            }
+                FragmentLayout::Declared(LaneMap::Rdna3) => {
+                    for fi in 0..tile.rows as usize {
+                        for fj in 0..tile.cols as usize {
+                            let fragment = acc.cells[fi * tile.cols as usize + fj];
+                            for ev in 0..FragmentTile::ELEMENTS {
+                                let value = e.fresh(Ty::F32, false);
+                                e.push(Statement::WmmaElemRead {
+                                    src: fragment,
+                                    idx: ev as u8,
+                                    dst: value,
+                                });
+                                let scaled = bin(
+                                    e,
+                                    Ty::F32,
+                                    BinOp::Mul,
+                                    copy(value),
+                                    copy(factor.values[fi * FragmentTile::ELEMENTS + ev]),
+                                );
+                                e.push(Statement::WmmaElemWrite {
+                                    dst: fragment,
+                                    idx: ev as u8,
+                                    value: copy(scaled),
+                                });
+                            }
+                        }
+                    }
+                }
+                FragmentLayout::Opaque => {
+                    panic!("an opaque fragment has no in-place rescale");
+                }
+            },
         }
     }
 }
@@ -1387,5 +1527,39 @@ impl Elements {
             });
         }
         blocks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// POOT-1760 (SC-001): `MicroTile::Fragment` with `LaneMap::NvptxM16N8K16` needs no accumulator spill,
+    /// allocates `0` B scratch, and uses 4 row owners per wave column (vs 16 for `Rdna3`/`Opaque`).
+    /// Mutation: force `FragmentLayout::Opaque`; `needs_spill()` becomes `true` and `scratch_words` nonzero.
+    #[test]
+    fn nvptx_m16n8k16_needs_no_spill_and_uses_four_row_owners_per_wave() {
+        let tile = |layout| {
+            MicroTile::Fragment(FragmentTile {
+                dtype: FragmentDtype::F16,
+                layout,
+                rows: 2,
+                cols: 4,
+            })
+        };
+        let nvptx = tile(FragmentLayout::Declared(LaneMap::NvptxM16N8K16));
+        assert!(!nvptx.needs_spill());
+        assert_eq!(nvptx.scratch_words(4), 0);
+        assert_eq!(nvptx.row_owners(2), 8);
+
+        let rdna3 = tile(FragmentLayout::Declared(LaneMap::Rdna3));
+        assert!(!rdna3.needs_spill());
+        assert_eq!(rdna3.scratch_words(4), 0);
+        assert_eq!(rdna3.row_owners(2), 32);
+
+        let opaque = tile(FragmentLayout::Opaque);
+        assert!(opaque.needs_spill());
+        assert_eq!(opaque.scratch_words(4), 4 * 2 * 4 * 16 * 16);
+        assert_eq!(opaque.row_owners(2), 32);
     }
 }

@@ -245,64 +245,54 @@ fn spirv_refuses_bf16_and_declared_element_access() {
     );
 }
 
-/// NVPTX: the opaque layout refuses element access (typed) and lowers the layouts to the matching `wmma`
-/// forms: a column operand loads with `.col` and the multiply is specialised on both layouts.
+/// NVPTX: the declared `NvptxM16N8K16` layout accepts `WmmaElemRead`/`WmmaElemWrite` and lowers every
+/// portable and declared probe across `F16` and `Bf16` to `mma.sync.aligned.m16n8k16` +
+/// `ldmatrix.sync.aligned.m8n8.x4{.trans}.shared.b16`, with zero legacy `wmma.*` instructions.
 #[test]
-fn nvptx_probes_lower_layouts_and_refuse_element_access() {
+fn nvptx_probes_lower_layouts_and_accept_element_access() {
     if !have("llc") {
         poot_test_util::skip_report("poot-kernelgen", &"llc not on PATH");
         return;
     }
     let dir = work_dir("poot-fragment-probe-nvptx");
-    let element = declared_probes(WmmaDtype::F16).remove(0).body("refused");
-    let error = compile(&element, CodegenTarget::Nvptx, &dir.join("refused.ptx")).unwrap_err();
-    let error = poot_runtime_common::error_chain(&error);
-    assert!(
-        error.contains("WmmaElemRead needs a declared accumulator layout"),
-        "{error}"
-    );
     for dtype in [WmmaDtype::F16, WmmaDtype::Bf16] {
-        for (i, spec) in portable_probes(dtype).iter().enumerate() {
-            let out = artifact_path(&dir, &kernel_name(i), CodegenTarget::Nvptx);
-            compile(&spec.body(&kernel_name(i)), CodegenTarget::Nvptx, &out)
+        let mma_opcode = match dtype {
+            WmmaDtype::F16 => "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32",
+            WmmaDtype::Bf16 => "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32",
+        };
+        for (i, spec) in portable_probes(dtype)
+            .iter()
+            .chain(&declared_probes(dtype))
+            .enumerate()
+        {
+            let name = format!("nvptx_{dtype:?}_{i}").to_lowercase();
+            let out = artifact_path(&dir, &name, CodegenTarget::Nvptx);
+            compile(&spec.body(&name), CodegenTarget::Nvptx, &out)
                 .unwrap_or_else(|e| panic!("{}: {e}", label(spec)));
             let ptx = std::fs::read_to_string(&out).unwrap();
-            let layout = |m: FragmentMajor| if m == Col { "col" } else { "row" };
-            let (a, b) = (layout(spec.a_major), layout(spec.b_major));
-            // LDS operands reach the generic-address `wmma` forms through `cvta.shared`.
             assert!(
-                ptx.contains("cvta.shared"),
-                "{}: LDS tile pointer",
+                !ptx.contains("wmma."),
+                "{}: expected zero legacy wmma.* instructions:\n{ptx}",
                 label(spec)
             );
             assert!(
-                ptx.contains(&format!("wmma.load.a.sync.aligned.{a}.m16n16k16")),
-                "{}: A load .{a} from shared:\n{ptx}",
+                ptx.contains(mma_opcode),
+                "{}: expected {mma_opcode}:\n{ptx}",
                 label(spec)
             );
-            assert!(
-                ptx.contains(&format!("wmma.load.b.sync.aligned.{b}.m16n16k16")),
-                "{}: B load .{b} from shared",
-                label(spec)
-            );
-            assert!(
-                ptx.contains(&format!("wmma.mma.sync.aligned.{a}.{b}.m16n16k16")),
-                "{}: multiply .{a}.{b}",
-                label(spec)
-            );
-            if let AccInit::LoadLds(major) = spec.acc_init {
-                let c = layout(major);
+            let a_trans = spec.a_major == Col;
+            let b_trans = spec.b_major == Row;
+            if !a_trans || !b_trans {
                 assert!(
-                    ptx.contains(&format!("wmma.load.c.sync.aligned.{c}.m16n16k16")),
-                    "{}: accumulator load .{c}",
+                    ptx.contains("ldmatrix.sync.aligned.m8n8.x4.shared.b16"),
+                    "{}: expected non-transposed ldmatrix.m8n8.x4:\n{ptx}",
                     label(spec)
                 );
             }
-            if let Readout::StoreLds(major) = spec.readout {
-                let d = layout(major);
+            if a_trans || b_trans {
                 assert!(
-                    ptx.contains(&format!("wmma.store.d.sync.aligned.{d}.m16n16k16")),
-                    "{}: accumulator store .{d}",
+                    ptx.contains("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16"),
+                    "{}: expected transposed ldmatrix.m8n8.x4.trans:\n{ptx}",
                     label(spec)
                 );
             }

@@ -3,13 +3,16 @@
 //! `y` and `s_out`, and `s_out` published as state. No device.
 
 use poot_graph_ir::test_support::scan::ScanFixture;
-use poot_graph_ir::{Graph, OpKind};
+use poot_graph_ir::{Graph, MatmulPrecision, OpKind};
 use poot_graph_plan::test_support::{gpu_caps, gpu_caps_mut};
 use poot_graph_plan::{
     Capability, CompileError, CompileLimits, CompileOptions, KernelChoice, Plan, PlanError,
     Program, Target, compile,
 };
-use poot_kernelgen::{KernelRequest, ScanKernel, ScanSpec};
+use poot_kernelgen::{
+    ContractionSpec, DELTA_CHUNK_SIZE, DeltaChunkSpec, DeltaChunkStage, KernelRequest, ScanKernel,
+    ScanSpec, Schedule, TriMask,
+};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::registry::Registry;
 use poot_models::test_support::dense::step;
@@ -38,6 +41,14 @@ fn targets() -> [(&'static str, Target); 3] {
 
 fn compiled(graph: &Graph, target: &Target) -> Result<Program, CompileError> {
     compile(graph, target, &CompileOptions::new(CompileLimits::STANDARD))
+}
+
+fn compiled_exact(graph: &Graph, target: &Target) -> Result<Program, CompileError> {
+    compile(
+        graph,
+        target,
+        &CompileOptions::new(CompileLimits::STANDARD).with_matmul_precision(MatmulPrecision::Exact),
+    )
 }
 
 fn families(len: usize) -> [ScanFixture; 2] {
@@ -241,7 +252,7 @@ fn per_head_states_stay_within_the_declared_resources() {
                     ScanFixture::ssd(heads(8), len, 8, rows, 8),
                 ] {
                     let label = format!("{regime} {:?} rows={rows} on {name}", fixture.family);
-                    let program = compiled(&fixture.graph().graph, &target)
+                    let program = compiled_exact(&fixture.graph().graph, &target)
                         .unwrap_or_else(|e| panic!("{label}: {e:?}"));
                     let (spec, _) = scan_plan(&program);
                     let (_, plan) = program
@@ -521,9 +532,9 @@ fn a_model_prefill_scan_gets_the_schedule_of_its_layout() {
     }
 }
 
-/// The row split of the one scan `fixture` plans on `target`.
+/// The row split of the one streaming scan `fixture` plans on `target` under `MatmulPrecision::Exact`.
 fn planned_row_split(fixture: &ScanFixture, target: &Target) -> usize {
-    scan_plan(&compiled(&fixture.graph().graph, target).unwrap())
+    scan_plan(&compiled_exact(&fixture.graph().graph, target).unwrap())
         .0
         .row_split
 }
@@ -558,4 +569,268 @@ fn the_sequence_gate_sits_at_512_steps() {
         assert_eq!(at(511), 1, "{name}: 511 steps");
         assert!(at(512) > 1, "{name}: 512 steps share the rows");
     }
+}
+
+/// POOT-1761: on multi-wave matrix-unit GPU targets (raw Vulkan, ROCm, NVPTX) under default
+/// `MatmulPrecision::Narrow`, `OpKind::Scan(DeltaRule)` at `len >= 64` and `D >= 32` lowers to
+/// the chunkwise `C = 64` UT/WY pipeline with batched `Schedule::FragmentTiled` contractions
+/// (`>= 75%` of GDN FLOPs), `TriMask::Strict` on `UtSolve` and `TriMask::Inclusive` on
+/// `MaskScores`, and constant unique compiled kernel count across sequence lengths. For `len < 64`,
+/// `MatmulPrecision::Exact`, or non-matrix-unit targets, it retains `ScanKernel::DeltaRule`.
+#[test]
+fn chunkwise_delta_rule_plans_fragment_tiled_and_respects_gates() {
+    use std::collections::HashSet;
+
+    let matrix_targets = [
+        (
+            "vulkan",
+            Target::Gpu {
+                backend: Backend::SpirvVulkan,
+                caps: poot_test_util::device_caps::vulkan_rdna3_igpu(),
+            },
+        ),
+        (
+            "rocm",
+            Target::Gpu {
+                backend: Backend::AmdGcn(AmdArch::gfx1151()),
+                caps: poot_test_util::device_caps::default_caps_for(Backend::AmdGcn(
+                    AmdArch::gfx1151(),
+                )),
+            },
+        ),
+        (
+            "nvptx",
+            Target::Gpu {
+                backend: Backend::Nvptx,
+                caps: poot_test_util::device_caps::default_caps_for(Backend::Nvptx),
+            },
+        ),
+    ];
+
+    for (name, target) in &matrix_targets {
+        let mut unique_keys_by_len = Vec::new();
+        for (heads, len, dim) in [
+            (4, 64, 32),
+            (4, 100, 32),
+            (48, 64, 128),
+            (48, 100, 128),
+            (48, 512, 128),
+            (48, 1024, 128),
+            (48, 2048, 128),
+        ] {
+            let fixture = ScanFixture::delta_rule(heads, len, dim, DELTA_CHUNK_SIZE);
+            let program = compiled(&fixture.graph().graph, target)
+                .unwrap_or_else(|e| panic!("{name} H={heads} L={len} D={dim}: {e:?}"));
+            let (eqn, plan) = program
+                .planned()
+                .find(|(eqn, _)| matches!(eqn.op, OpKind::Scan(_)))
+                .expect("compiled program keeps OpKind::Scan");
+            assert!(
+                matches!(
+                    program.kernel_choice(eqn),
+                    KernelChoice::Generated(KernelRequest::DeltaChunk(_))
+                ),
+                "{name} H={heads} L={len} D={dim}: expected DeltaChunk pipeline, got {:?}",
+                program.kernel_choice(eqn)
+            );
+            let Plan::Dispatches(dispatches) = plan else {
+                panic!("{name}: expected dispatches");
+            };
+            let mut fragment_tiled_dispatches = 0usize;
+            let mut register_tiled_dispatches = 0usize;
+            let mut has_strict_solve = false;
+            let mut has_inclusive_mask = false;
+            let mut fragment_flops: u128 = 0;
+            let mut unique_keys: HashSet<&str> = HashSet::new();
+            for dispatch in dispatches.iter() {
+                unique_keys.insert(dispatch.key());
+                match dispatch.choice() {
+                    KernelChoice::Generated(KernelRequest::Contraction(
+                        ContractionSpec::DenseTiled(spec),
+                    )) => match spec.schedule {
+                        Schedule::FragmentTiled { .. } => {
+                            fragment_tiled_dispatches += 1;
+                            // meta = [K, out_per_block, m_per_block, x_groups, tile_offset]
+                            let k = spec.meta[0] as u128;
+                            let n = spec.meta[1] as u128;
+                            let m = spec.meta[2] as u128;
+                            // Estimate blocks from output scratch size for single-range dispatches.
+                            if let poot_graph_plan::Sink::Scratch(id) = dispatch.binding().write() {
+                                let out_elems =
+                                    dispatches.scratch()[id.index() as usize].elems() as u128;
+                                let blocks = out_elems / (m * n);
+                                // Only count once when a watchdog splits one matmul into tile ranges.
+                                if spec.meta[4] == 0 {
+                                    fragment_flops += 2 * blocks * m * n * k;
+                                }
+                            }
+                        }
+                        Schedule::RegisterTiled { .. } => register_tiled_dispatches += 1,
+                        Schedule::Gemv { .. } => {}
+                    },
+                    KernelChoice::Generated(KernelRequest::DeltaChunk(spec)) => {
+                        if matches!(
+                            spec.stage,
+                            DeltaChunkStage::UtSolve {
+                                mask: TriMask::Strict
+                            }
+                        ) {
+                            has_strict_solve = true;
+                        }
+                        if matches!(
+                            spec.stage,
+                            DeltaChunkStage::MaskScores {
+                                mask: TriMask::Inclusive
+                            }
+                        ) {
+                            has_inclusive_mask = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                register_tiled_dispatches, 0,
+                "{name} L={len} D={dim}: chunked scan must not fall back to RegisterTiled"
+            );
+            assert!(
+                fragment_tiled_dispatches >= 6,
+                "{name} L={len} D={dim}: expected >= 6 FragmentTiled matmuls, got {fragment_tiled_dispatches}"
+            );
+            assert!(
+                has_strict_solve && has_inclusive_mask,
+                "{name} L={len} D={dim}: missing Strict UtSolve or Inclusive MaskScores"
+            );
+            // Total GDN matmul + solve + state-update FLOPs per chunk:
+            // 5*(2*C*C*D) + 3*(2*C*D*D) + C^3/3.
+            let nc = len.div_ceil(DELTA_CHUNK_SIZE) as u128;
+            let c = DELTA_CHUNK_SIZE as u128;
+            let h_u = heads as u128;
+            let d_u = dim as u128;
+            let total_flops =
+                h_u * nc * (5 * 2 * c * c * d_u + 3 * 2 * c * d_u * d_u + c * c * c / 3);
+            let frac = fragment_flops as f64 / total_flops as f64;
+            assert!(
+                frac >= 0.75,
+                "{name} H={heads} L={len} D={dim}: FragmentTiled FLOP share {frac:.3} < 0.75 \
+                 (fragment_flops={fragment_flops}, total_flops={total_flops})"
+            );
+            if heads == 48 && dim == 128 && len % DELTA_CHUNK_SIZE == 0 {
+                unique_keys_by_len.push((len, unique_keys.len()));
+            }
+        }
+        // Unique compiled kernel count stays bounded and does not grow with n_chunks across L=512, 1024, 2048.
+        let long_counts: Vec<usize> = unique_keys_by_len
+            .iter()
+            .filter(|&&(l, _)| l >= 512)
+            .map(|&(_, k)| k)
+            .collect();
+        assert!(
+            long_counts.iter().all(|&k| k <= 20),
+            "{name}: unique kernel count grew unexpectedly: {unique_keys_by_len:?}"
+        );
+
+        // Gate 1: len < 64 keeps ScanKernel::DeltaRule.
+        for short_len in [1usize, 16, 63] {
+            let short = ScanFixture::delta_rule(4, short_len, 128, DELTA_CHUNK_SIZE);
+            let (spec, launches) = scan_plan(&compiled(&short.graph().graph, target).unwrap());
+            assert_eq!(spec.kernel, ScanKernel::DeltaRule);
+            assert_eq!(launches.len(), 1);
+        }
+
+        // Gate 2: MatmulPrecision::Exact keeps ScanKernel::DeltaRule even at L = 1024, D = 128.
+        let exact_fx = ScanFixture::delta_rule(4, 1024, 128, DELTA_CHUNK_SIZE);
+        let (spec, launches) = scan_plan(&compiled_exact(&exact_fx.graph().graph, target).unwrap());
+        assert_eq!(spec.kernel, ScanKernel::DeltaRule);
+        assert_eq!(launches.len(), 1);
+
+        // Gate 3: non-matrix-unit target keeps ScanKernel::DeltaRule even at L = 1024, D = 128.
+        let mut no_matrix = *target;
+        gpu_caps_mut(&mut no_matrix).matrix_units =
+            poot_target::Queried::Known(poot_target::MatrixUnits::NONE);
+        let (spec, launches) = scan_plan(&compiled(&exact_fx.graph().graph, &no_matrix).unwrap());
+        assert_eq!(spec.kernel, ScanKernel::DeltaRule);
+        assert_eq!(launches.len(), 1);
+    }
+}
+
+#[test]
+fn chunkwise_delta_rule_falls_back_on_subgroup_and_budget_limits_and_keys_x_groups() {
+    use poot_target::{Queried, SubgroupSupport};
+
+    let fx = ScanFixture::delta_rule(48, 1024, 128, DELTA_CHUNK_SIZE);
+    let base_target = Target::Gpu {
+        backend: Backend::SpirvVulkan,
+        caps: poot_test_util::device_caps::vulkan_rdna3_igpu(),
+    };
+
+    // Incompatible or unknown subgroup caps fall back cleanly to ScanKernel::DeltaRule.
+    for subgroup in [
+        Queried::Unknown,
+        Queried::Known(SubgroupSupport::Absent),
+        Queried::Known(SubgroupSupport::Present {
+            min_size: 64,
+            max_size: 64,
+        }),
+    ] {
+        let mut t = base_target;
+        gpu_caps_mut(&mut t).subgroup = subgroup;
+        let (spec, _) = scan_plan(&compiled(&fx.graph().graph, &t).unwrap());
+        assert_eq!(spec.kernel, ScanKernel::DeltaRule);
+    }
+
+    // Tight grid Y cap (1) or body instruction budget that refuses chunked dispatches falls back cleanly.
+    let long_fx = ScanFixture::delta_rule(48, 4096, 128, DELTA_CHUNK_SIZE);
+    let mut y1 = base_target;
+    gpu_caps_mut(&mut y1).max_grid = [65_535, 1, 1];
+    let (spec, _) = scan_plan(&compiled(&long_fx.graph().graph, &y1).unwrap());
+    assert_eq!(spec.kernel, ScanKernel::DeltaRule);
+
+    let tight_limits = CompileLimits {
+        max_body_instructions: std::num::NonZeroUsize::new(500).unwrap(),
+        ..CompileLimits::STANDARD
+    };
+    let tight_program = compile(
+        &fx.graph().graph,
+        &base_target,
+        &CompileOptions::new(tight_limits),
+    )
+    .expect("streaming ScanKernel::DeltaRule fits 500-instruction budget");
+    let (spec, _) = scan_plan(&tight_program);
+    assert_eq!(spec.kernel, ScanKernel::DeltaRule);
+
+    // Targets differing only in max_grid[0] produce distinct DeltaChunk kernel keys when folded.
+    let mut wide = base_target;
+    gpu_caps_mut(&mut wide).max_grid[0] = u32::MAX;
+    let mut narrow = base_target;
+    gpu_caps_mut(&mut narrow).max_grid[0] = 65_535;
+    let key_of = |program: &Program| {
+        let (_, plan) = program
+            .planned()
+            .find(|(eqn, _)| matches!(eqn.op, OpKind::Scan(_)))
+            .unwrap();
+        let Plan::Dispatches(dispatches) = plan else {
+            panic!("expected dispatches");
+        };
+        dispatches
+            .iter()
+            .find(|d| {
+                matches!(
+                    d.choice(),
+                    KernelChoice::Generated(KernelRequest::DeltaChunk(DeltaChunkSpec {
+                        stage: DeltaChunkStage::ScaleBetaV,
+                        ..
+                    }))
+                )
+            })
+            .expect("ScaleBetaV dispatch")
+            .key()
+            .to_string()
+    };
+    let key_wide = key_of(&compiled(&long_fx.graph().graph, &wide).unwrap());
+    let key_narrow = key_of(&compiled(&long_fx.graph().graph, &narrow).unwrap());
+    assert_ne!(
+        key_wide, key_narrow,
+        "folded x_groups must isolate DeltaChunk dispatch keys across max_grid[0]"
+    );
 }

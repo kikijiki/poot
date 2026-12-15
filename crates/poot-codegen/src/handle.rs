@@ -278,14 +278,20 @@ pub fn kernel_handle(
     let args = arg_schema(body);
     let has_trap = body.has_trap();
     let code = kernel_code(gpu, &artifact.bytes);
+    let dynamic_shared_bytes = match gpu {
+        Backend::Nvptx => crate::nvptx_dynamic_shared_bytes(body),
+        Backend::SpirvVulkan | Backend::AmdGcn(_) => 0,
+    };
     // SAFETY: `artifact` is only constructible inside this crate, from the compiler's output for a body and
     // target or from a cache entry whose recorded id matched, and it carries the id of that body and
     // target; the id was just checked equal to `body`'s on that target, so `code` is the artifact compiled
-    // from this exact `body`. `entry_point`, `args`, `has_trap` and the index width are read straight
-    // from that same `body`, so they describe the compiled code exactly, not a caller-guessed shape.
+    // from this exact `body`. `entry_point`, `args`, `has_trap`, `index_width` and `dynamic_shared_bytes`
+    // are read straight from that same `body`, so they describe the compiled code exactly, not a
+    // caller-guessed shape.
     Ok(unsafe {
         CompiledKernel::new(TargetId::Gpu(gpu), entry_point, code, args, has_trap)
             .with_index_width(body.index_width)
+            .with_dynamic_shared_bytes(dynamic_shared_bytes)
     })
 }
 

@@ -65,6 +65,11 @@ pub enum LaneMap {
     /// replicate, and accumulator element `i` of lane `l` is row `2 i + l / 16`, column `l % 16`
     /// (`measure/wmma_probe.hip`, hardware-verified on gfx1151).
     Rdna3,
+    /// NVPTX (sm_80+) paired `mma.sync.aligned.m16n8k16.row.col` forming one 16x16x16 tile across a 32-lane
+    /// warp (`group = l / 4` in `0..8`, `tid = l % 4` in `0..4`): each lane holds 2 rows (`group`, `group + 8`)
+    /// by 4 columns (`2 * tid`, `2 * tid + 1`, `2 * tid + 8`, `2 * tid + 9`), with the left half (`cols 0..8`)
+    /// in accumulator elements `0..4` and the right half (`cols 8..16`) in `4..8`.
+    NvptxM16N8K16,
 }
 
 /// Whether a kernel can address the elements of a fragment.
@@ -73,9 +78,9 @@ pub enum FragmentLayout {
     /// The element-to-lane map is fixed by the hardware and known: a kernel reads and writes accumulator
     /// elements in place.
     Declared(LaneMap),
-    /// No map a kernel can use: the map is implementation-defined (`VK_KHR_cooperative_matrix`, the NVPTX
-    /// `wmma` API), or one core holds the fragment in vector registers and has no lanes (the AIE2p core).
-    /// Elements go through one store of the fragment and a reload.
+    /// No map a kernel can use: the map is implementation-defined (`VK_KHR_cooperative_matrix`), or one core
+    /// holds the fragment in vector registers and has no lanes (the AIE2p core). Elements go through one store
+    /// of the fragment and a reload.
     Opaque,
 }
 
@@ -296,11 +301,12 @@ impl MatrixUnits {
         }))
     }
 
-    /// An NVIDIA GPU by CUDA compute capability: sm_80 and newer have `wmma` 16x16x16 in bf16 and f16, 32-lane
-    /// warps. The `wmma` API's fragment layout is opaque. The unit's rate is the datasheet's Tensor Core peak over
-    /// its FP32 peak, sourced for the A100 (sm_80) and the H100 (sm_90), the GeForce floor for sm_86, sm_89 and sm_120 (a capability
-    /// there spans half-rate and full-rate parts) and `Unknown` for every other capability:
-    /// the cost model gives such a unit no speed credit rather than another part's.
+    /// An NVIDIA GPU by CUDA compute capability: sm_80 and newer have paired `mma.sync.aligned.m16n8k16`
+    /// 16x16x16 fragments in bf16 and f16 across 32-lane warps with the declared [`LaneMap::NvptxM16N8K16`]
+    /// register map. The unit's rate is the datasheet's Tensor Core peak over its FP32 peak, sourced for the
+    /// A100 (sm_80) and the H100 (sm_90), the GeForce floor for sm_86, sm_89 and sm_120 (a capability there
+    /// spans half-rate and full-rate parts) and `Unknown` for every other capability: the cost model gives such
+    /// a unit no speed credit rather than another part's.
     pub fn nvidia(compute_capability: (u32, u32)) -> Self {
         if compute_capability.0 < 8 {
             return MatrixUnits::NONE;
@@ -314,7 +320,7 @@ impl MatrixUnits {
         Self::of(FragmentDtype::ALL.map(|dtype| {
             FragmentConfig::m16n16k16(
                 dtype,
-                FragmentLayout::Opaque,
+                FragmentLayout::Declared(LaneMap::NvptxM16N8K16),
                 32,
                 FragmentConfig::ANY_WAVES,
                 fma_rate,
@@ -414,13 +420,15 @@ mod tests {
         assert!(MatrixUnits::cooperative_matrix([], 32, 1, Queried::Unknown).is_empty());
     }
 
-    /// sm_80 and newer have opaque bf16 and f16; older has none. Mutation: change the threshold to 9.
+    /// sm_80 and newer have declared NvptxM16N8K16 bf16 and f16; older has none. Mutation: change the threshold
+    /// to 9, or revert `MatrixUnits::nvidia` to `FragmentLayout::Opaque`.
     #[test]
-    fn nvidia_sm80_and_newer_have_opaque_bf16_and_f16() {
-        assert_eq!(
-            dtypes(&MatrixUnits::nvidia((8, 0))),
-            [FragmentDtype::Bf16, FragmentDtype::F16]
-        );
+    fn nvidia_sm80_and_newer_have_declared_bf16_and_f16() {
+        let units = MatrixUnits::nvidia((8, 0));
+        assert_eq!(dtypes(&units), [FragmentDtype::Bf16, FragmentDtype::F16]);
+        assert!(units.iter().all(|c| {
+            c.layout == FragmentLayout::Declared(LaneMap::NvptxM16N8K16) && c.subgroup == 32
+        }));
         assert!(MatrixUnits::nvidia((7, 5)).is_empty());
     }
 

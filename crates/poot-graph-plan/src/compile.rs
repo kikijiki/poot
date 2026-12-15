@@ -1414,6 +1414,7 @@ pub(crate) fn compile_in_homes(
             gemv_cols: options.gemv_cols_pin,
             packed_gemv: options.packed_gemv_pin,
             feedback: options.register_feedback.as_ref(),
+            matmul_precision: options.matmul_precision,
         },
         npu,
     )?;

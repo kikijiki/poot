@@ -2,11 +2,11 @@
 
 use super::{
     AttentionCombineSpec, AttentionRows, AttentionSpec, BinOp, BlockTopKSpec, Body, BufferStorage,
-    DenseTiledWeight, DeviceCaps, ELEMENTWISE_2D_WORKGROUP_SIZE, ElementKind, Epilogue,
-    FragmentDtype, FragmentOperand, FusedInput, FusedKernel, GemvActivation, KernelGenError,
-    LaneStorage, Layout, MovementSpec, OperandPrecision, PackedKernelSpec, RowKernel, Rvalue,
-    ScanSpec, Schedule, SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights, StableRankSpec,
-    Statement, Ty, WeightFormat, WeightLayout, WmmaDtype, WmmaShape, with,
+    DeltaChunkSpec, DenseTiledWeight, DeviceCaps, ELEMENTWISE_2D_WORKGROUP_SIZE, ElementKind,
+    Epilogue, FragmentDtype, FragmentOperand, FusedInput, FusedKernel, GemvActivation,
+    KernelGenError, LaneStorage, Layout, MovementSpec, OperandPrecision, PackedKernelSpec,
+    RowKernel, Rvalue, ScanSpec, Schedule, SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights,
+    StableRankSpec, Statement, Ty, WeightFormat, WeightLayout, WmmaDtype, WmmaShape, with,
 };
 
 /// A launch: the total thread grid `[x, y, z]` and the optional read-only `u32` metadata buffer a body
@@ -381,6 +381,8 @@ pub enum KernelRequest {
     /// Greedy token pick (`SampleRule::Greedy`) over `[rows, vocab] F32 -> [rows, 2] I32`:
     /// `(token_id, non_finite_index)` per row (AIE serialized schedule).
     GreedyPick(GreedyPickSpec),
+    /// One stage of the chunkwise `C = 64` UT/WY delta-rule scan pipeline.
+    DeltaChunk(DeltaChunkSpec),
 }
 
 impl KernelRequest {
@@ -505,6 +507,7 @@ impl KernelRequest {
             | Self::AttentionRows(_)
             | Self::AttentionCombine(_)
             | Self::Scan(_)
+            | Self::DeltaChunk(_)
             | Self::Packed(_)
             | Self::ExpertGroup(_)
             | Self::BlockTopK(_)
@@ -536,6 +539,7 @@ impl KernelRequest {
             Self::Attention(_) | Self::AttentionRows(_) => "attention",
             Self::AttentionCombine(_) => "attention_combine",
             Self::Scan(_) => "scan",
+            Self::DeltaChunk(_) => "delta_chunk",
             Self::Movement(_) => "movement",
             Self::Packed(_) => "packed",
             Self::Rope(_) => "rope",

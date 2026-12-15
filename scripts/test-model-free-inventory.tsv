@@ -105,6 +105,8 @@ poot-codegen	poot-codegen	model-free	debranch::tests::no_trap_is_a_no_op
 poot-codegen	poot-codegen	model-free	debranch::tests::two_asserts_in_one_thread_both_contribute_distinct_bits
 poot-codegen	poot-codegen	model-free	emit::core::usize_width_tests::amdgcn_barrier_elision_uses_arch_wave
 poot-codegen	poot-codegen	model-free	emit::core::usize_width_tests::lds_globals_emit_undef_across_all_gpu_targets
+poot-codegen	poot-codegen	model-free	emit::core::usize_width_tests::nvptx_dynamic_shared_bytes_boundary_and_extern_shared_emission
+poot-codegen	poot-codegen	model-free	emit::core::usize_width_tests::nvptx_wmma_load_lds_misaligned_stride_falls_back_from_ldmatrix
 poot-codegen	poot-codegen	model-free	emit::core::usize_width_tests::the_planners_index_width_is_the_emitters_usize_width
 poot-codegen	poot-codegen	model-free	emit::value::overload_tests::emit_binop_no_contract_uses_intrinsic_overload_for_non_f32_types
 poot-codegen	poot-codegen	model-free	emit::value::overload_tests::emit_mathunary_uses_intrinsic_overload_for_non_f32_types
@@ -1587,6 +1589,12 @@ poot-graph-plan	poot-graph-plan::indexed_rows_choice	model-free	a_pin_names_the_
 poot-graph-plan	poot-graph-plan::indexed_rows_choice	model-free	the_cost_model_decides_where_an_indexed_contraction_stops_being_a_gemv
 poot-graph-plan	poot-graph-plan::indexed_rows_choice	model-free	the_direct_value_of_the_device_moves_the_gemv_boundary
 poot-graph-plan	poot-graph-plan::indexed_rows_choice	model-free	the_two_backends_of_gfx1151_plan_with_their_own_ratios
+poot-graph-plan	poot-graph-plan::nvptx_prefill_codegen	model-free	default_narrow_preserves_f16_and_matching_packed_words_stage_directly
+poot-graph-plan	poot-graph-plan::nvptx_prefill_codegen	model-free	nvptx_declared_attention_eliminates_scratch_and_barriers
+poot-graph-plan	poot-graph-plan::nvptx_prefill_codegen	model-free	nvptx_index_width_narrows_attention_and_scan_and_preserves_safety_for_large_or_unbounded
+poot-graph-plan	poot-graph-plan::nvptx_prefill_codegen	model-free	qwen3_4b_bf16_dense_tiled_nvptx_codegen
+poot-graph-plan	poot-graph-plan::nvptx_prefill_codegen	model-free	qwen3_4b_q4k_packed_fragment_tiled_nvptx_codegen
+poot-graph-plan	poot-graph-plan::nvptx_prefill_codegen	model-free	sm120_optin_shared_memory_unlocks_128x128_contractions_and_dynamic_shared_ptx
 poot-graph-plan	poot-graph-plan::operand_precision	model-free	a_declared_precision_stands_under_any_policy
 poot-graph-plan	poot-graph-plan::operand_precision	model-free	a_decode_attention_stays_exact_under_the_narrow_policy
 poot-graph-plan	poot-graph-plan::operand_precision	model-free	an_exact_policy_never_narrows
@@ -1884,6 +1892,7 @@ poot-kernelgen	poot-kernelgen	model-free	helpers::stride_tests::broadcast_eff_st
 poot-kernelgen	poot-kernelgen	model-free	helpers::stride_tests::row_major_strides_contiguous
 poot-kernelgen	poot-kernelgen	model-free	helpers::stride_tests::view_eff_strides_contiguous_matches_broadcast_eff_strides
 poot-kernelgen	poot-kernelgen	model-free	helpers::stride_tests::view_eff_strides_transposed_layout_is_not_row_major
+poot-kernelgen	poot-kernelgen	model-free	microtile::tests::nvptx_m16n8k16_needs_no_spill_and_uses_four_row_owners_per_wave
 poot-kernelgen	poot-kernelgen	model-free	packed::contraction_tests::a_gemv_refuses_a_narrowed_precision
 poot-kernelgen	poot-kernelgen	model-free	packed::contraction_tests::a_launch_whose_rows_straddle_a_block_computes_nan
 poot-kernelgen	poot-kernelgen	model-free	packed::contraction_tests::a_narrowed_packed_contraction_rounds_the_decoded_weight_and_the_activation
@@ -2093,7 +2102,7 @@ poot-kernelgen	poot-kernelgen::fragment_lds_probe	device	fragment_probes_match_t
 poot-kernelgen	poot-kernelgen::fragment_lds_probe	device	fragment_probes_match_the_host_reference_on_wgpu
 poot-kernelgen	poot-kernelgen::fragment_lds_probe	model-free	amdgcn_probes_compile
 poot-kernelgen	poot-kernelgen::fragment_lds_probe	model-free	every_probe_verifies
-poot-kernelgen	poot-kernelgen::fragment_lds_probe	model-free	nvptx_probes_lower_layouts_and_refuse_element_access
+poot-kernelgen	poot-kernelgen::fragment_lds_probe	model-free	nvptx_probes_lower_layouts_and_accept_element_access
 poot-kernelgen	poot-kernelgen::fragment_lds_probe	model-free	spirv_probes_validate
 poot-kernelgen	poot-kernelgen::fragment_lds_probe	model-free	spirv_refuses_bf16_and_declared_element_access
 poot-kernelgen	poot-kernelgen::fused_row_interp	model-free	a_row_kernel_whose_result_is_a_per_row_scalar_reduces_the_full_row
@@ -2198,6 +2207,9 @@ poot-kernelgen	poot-kernelgen::run	model-free	indexed_bodies_compile_to_valid_sp
 poot-kernelgen	poot-kernelgen::run	model-free	synthesized_kernels_compile_to_valid_ptx
 poot-kernelgen	poot-kernelgen::run	model-free	workgroup_fence_spin_wait_compiles_to_ptx
 poot-kernelgen	poot-kernelgen::scan	model-free	a_split_adds_its_barriers_and_an_unsplit_launch_has_none
+poot-kernelgen	poot-kernelgen::scan	model-free	delta_chunk_folds_x_groups_without_u32_thread_wrap
+poot-kernelgen	poot-kernelgen::scan	model-free	delta_chunk_handles_steep_decay_and_padded_ut_solve_guard
+poot-kernelgen	poot-kernelgen::scan	model-free	delta_chunk_pipeline_matches_reference_and_rejects_swapped_masks
 poot-kernelgen	poot-kernelgen::scan	model-free	one_launch_matches_the_reference
 poot-kernelgen	poot-kernelgen::scan	model-free	the_body_does_not_grow_with_the_sequence_and_obeys_its_limit
 poot-kernelgen	poot-kernelgen::select_interp	model-free	a_folded_float_select_covers_every_element_once
@@ -4310,6 +4322,8 @@ poot-models	poot-models::scan_contract	model-free	a_kda_prefill_graph_does_not_g
 poot-models	poot-models::scan_contract	model-free	a_model_prefill_scan_gets_the_schedule_of_its_layout
 poot-models	poot-models::scan_contract	model-free	a_scan_is_one_launch_over_the_whole_sequence
 poot-models	poot-models::scan_contract	model-free	a_state_column_that_cannot_fit_is_refused_before_dispatch
+poot-models	poot-models::scan_contract	model-free	chunkwise_delta_rule_falls_back_on_subgroup_and_budget_limits_and_keys_x_groups
+poot-models	poot-models::scan_contract	model-free	chunkwise_delta_rule_plans_fragment_tiled_and_respects_gates
 poot-models	poot-models::scan_contract	model-free	graph_and_body_do_not_grow_with_the_chunk_count
 poot-models	poot-models::scan_contract	model-free	per_head_states_stay_within_the_declared_resources
 poot-models	poot-models::scan_contract	model-free	recurrent_decode_and_prefill_plan_the_one_scan_kernel
@@ -5000,6 +5014,7 @@ poot-ptx-device	poot-ptx-device::register_oracle	device	the_ptx_oracle_matches_t
 poot-ptx-device	poot-ptx-device::register_oracle	model-free	every_parts_table_names_the_sweeps_kernels
 poot-ptx-device	poot-ptx-device::register_oracle	model-free	the_sweep_table_is_the_planners_kernels
 poot-ptx-device	poot-ptx-device::sample_gumbel_no_contract	device	gumbel_select_nvptx_fma_sensitive_fixture_matches_cpu_oracle
+poot-ptx-device	poot-ptx-device::scan_contract	device	chunkwise_delta_rule_scan_matches_reference_on_ptx
 poot-ptx-device	poot-ptx-device::scan_contract	device	delta_rule_scan_matches_the_oracle_on_ptx
 poot-ptx-device	poot-ptx-device::scan_contract	device	long_scan_agrees_with_the_oracle_and_with_stepped_pieces_on_ptx
 poot-ptx-device	poot-ptx-device::scan_contract	device	ssd_scan_matches_the_oracle_on_ptx
@@ -5021,6 +5036,7 @@ poot-ptx-runtime	poot-ptx-runtime	device	tests::subgroup_shuffle_xor_matches_the
 poot-ptx-runtime	poot-ptx-runtime	device	tests::u32x4_vector_load_matches_scalar_loads_on_ptx
 poot-ptx-runtime	poot-ptx-runtime	model-free	context::caps_tests::a_pre_ampere_device_has_no_matrix_hardware_for_poots_kernels
 poot-ptx-runtime	poot-ptx-runtime	model-free	context::caps_tests::every_attribute_lands_in_its_own_caps_field
+poot-ptx-runtime	poot-ptx-runtime	model-free	context::caps_tests::optin_shared_memory_raises_lds_bytes_on_sm120
 poot-ptx-runtime	poot-ptx-runtime	model-free	context::caps_tests::performance_figures_follow_the_compute_capability
 poot-ptx-runtime	poot-ptx-runtime	model-free	context::caps_tests::the_integrated_attribute_decides_the_memory_domain
 poot-ptx-runtime	poot-ptx-runtime	model-free	tests::a_captured_graph_takes_one_place_unless_a_record_or_set_makes_it_enqueue_per_node
@@ -5279,6 +5295,7 @@ poot-rocm-device	poot-rocm-device::parity	device	state_pool_rows_reset_independe
 poot-rocm-device	poot-rocm-device::parity	device	the_range_detector_names_an_f16_overflow_on_rocm
 poot-rocm-device	poot-rocm-device::parity	device	two_byte_select_is_bitwise_on_rocm
 poot-rocm-device	poot-rocm-device::recording_ownership	device	dropping_a_bound_buffer_keeps_its_allocation_until_the_recording_drops
+poot-rocm-device	poot-rocm-device::scan_contract	device	chunkwise_delta_rule_scan_matches_reference_on_rocm
 poot-rocm-device	poot-rocm-device::scan_contract	device	delta_rule_scan_matches_the_oracle_on_rocm
 poot-rocm-device	poot-rocm-device::scan_contract	device	long_scan_agrees_with_the_oracle_and_with_stepped_pieces_on_rocm
 poot-rocm-device	poot-rocm-device::scan_contract	device	ssd_scan_matches_the_oracle_on_rocm
@@ -5342,12 +5359,15 @@ poot-rocm-runtime	poot-rocm-runtime	model-free	publication::tests::empty_replay_
 poot-rocm-runtime	poot-rocm-runtime	model-free	queue::tests::a_failed_first_registration_is_reported_and_retried
 poot-rocm-runtime	poot-rocm-runtime	model-free	queue::tests::hsa_callbacks_ignore_null_pointers_safely
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::a_failing_async_copy_fails_ring_write_and_dma_download_without_freeing_memory
+poot-rocm-runtime	poot-rocm-runtime	model-free	tests::a_fault_during_a_successful_synchronize_drain_is_reported_by_ensure_not_poisoned
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::a_launch_with_the_device_memory_ring_variable_is_refused
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::a_lost_device_is_logged_with_its_report_even_when_the_error_is_dropped
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::a_prepared_packet_carries_its_launch_with_no_header_and_no_signal
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::a_synchronous_zero_copy_error_fails_allocation_with_cause_and_quarantines_memory
+poot-rocm-runtime	poot-rocm-runtime	model-free	tests::a_timeout_at_context_drop_logs_the_in_flight_report
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::allocation_arithmetic_is_checked_before_native_allocation
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::allocation_layout_accepts_an_element_count_past_u32
+poot-rocm-runtime	poot-rocm-runtime	model-free	tests::an_abandoned_upload_slot_refuses_with_device_lost_or_context_poisoned
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::an_asynchronous_negative_signal_fails_allocation_with_cause_and_quarantines_memory
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::bf16_packed_word_rejected_by_dense_i32_bind
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::completion_wait_policy_reports_negative_signal_as_error
@@ -5363,6 +5383,7 @@ poot-rocm-runtime	poot-rocm-runtime	model-free	tests::hsa_bdfid_decodes_domain_b
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::hsa_queue_constants_match_the_public_abi
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::hsa_status_describe_known_codes
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::immutable_metadata_and_valid_copy_share_one_allocation_contract
+poot-rocm-runtime	poot-rocm-runtime	model-free	tests::in_flight_report_deduplicates_caps_and_omits_dedup_sets_from_debug
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::kernel_symbol_matching_is_exact_except_for_amdhsa_descriptor_suffix
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::leaked_free_memory_keeps_alloc_guard_charged_as_live
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::narrow_buffer_rejected_by_f32_operation_before_copy
@@ -5927,7 +5948,7 @@ poot-target	poot-target	model-free	dram_channels::tests::alias_factor_is_gcd_of_
 poot-target	poot-target	model-free	dram_channels::tests::only_a_measured_amd_part_has_a_channel_map
 poot-target	poot-target	model-free	matrix::tests::a_cooperative_matrix_list_yields_an_opaque_f16_unit_for_the_one_lowered_config
 poot-target	poot-target	model-free	matrix::tests::amd_gfx11_has_declared_bf16_and_f16_and_nothing_else_has_a_unit
-poot-target	poot-target	model-free	matrix::tests::nvidia_sm80_and_newer_have_opaque_bf16_and_f16
+poot-target	poot-target	model-free	matrix::tests::nvidia_sm80_and_newer_have_declared_bf16_and_f16
 poot-target	poot-target	model-free	matrix::tests::the_contract_range_is_the_dtypes_largest_finite_value
 poot-target	poot-target	model-free	memory::tests::an_unmeasured_topology_shares_nothing_and_knows_no_cost
 poot-target	poot-target	model-free	memory::tests::pci_address_formats_domain_bus_device_and_function

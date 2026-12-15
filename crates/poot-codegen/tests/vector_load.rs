@@ -94,7 +94,7 @@ fn nvptx_and_amdgcn_load_the_vector_through_the_params_pointer_at_the_proven_ali
 /// splits the vector into scalar loads and the `ld.global.v4` / `v2` counts go to zero.
 #[test]
 fn nvptx_issues_one_vector_instruction_per_aligned_vector_load() {
-    require_tools(&["llc"]);
+    require_tools(&["llc", "opt"]);
     let dir = out_dir("vector-load-nvptx");
     let ptx = |body: &Body, name: &str| {
         let out = poot_codegen::artifact_path(&dir, name, CodegenTarget::Nvptx);
@@ -103,9 +103,41 @@ fn nvptx_issues_one_vector_instruction_per_aligned_vector_load() {
     };
     let wide = ptx(&u32_vector_load_kernel(), "u32_vector_load");
     assert_eq!(count(&wide, "ld.global.v4.b32"), 1, "{wide}");
+    // In `u32_vector_load_mixed_kernel`, the `v2` (`base + 2`) and scalar (`base + 1`) reads fall inside the
+    // `v4` (`base`) read, so `opt -O2` GVN folds them into the single `ld.global.v4.b32`; a standalone 2-lane
+    // aligned load (non-overlapping) proves `align 8` emits `ld.global.v2.b32`.
     let mixed = ptx(&u32_vector_load_mixed_kernel(), "u32_vector_load_mixed");
     assert_eq!(count(&mixed, "ld.global.v4.b32"), 1, "{mixed}");
-    assert_eq!(count(&mixed, "ld.global.v2.b32"), 1, "{mixed}");
+    let mut v2_body = u32_vector_load_kernel();
+    for local in &mut v2_body.locals {
+        if let poot_kernel_ir::Ty::Vec { lanes, .. } = &mut local.ty {
+            *lanes = 2;
+        }
+    }
+    for block in &mut v2_body.blocks {
+        block.statements.retain(|stmt| {
+            !matches!(
+                stmt,
+                Statement::Assign(_, Rvalue::VectorExtract { lane, .. }) if *lane >= 2
+            )
+        });
+        for stmt in &mut block.statements {
+            if let Statement::Assign(_, Rvalue::VectorLoad { align_bytes, .. }) = stmt {
+                *align_bytes = 8;
+            }
+        }
+    }
+    // Keep only the first two output stores in the 2-lane variant (the retained statements still write lanes 0..2).
+    let mut kept_stores = 0usize;
+    v2_body.blocks[1].statements.retain(|stmt| {
+        if matches!(stmt, Statement::Assign(p, _) if !p.projection.is_empty()) {
+            kept_stores += 1;
+            return kept_stores <= 2;
+        }
+        true
+    });
+    let narrow = ptx(&v2_body, "u32_vector_load_v2");
+    assert_eq!(count(&narrow, "ld.global.v2.b32"), 1, "{narrow}");
     // A weaker proof cannot become a vector instruction: the same body claiming the lane alignment loads scalars.
     let scalar = ptx(
         &claiming(u32_vector_load_kernel(), 4),
@@ -149,7 +181,7 @@ fn spirv_binds_a_vector_only_param_as_a_vector_resource_and_reads_any_other_as_s
 
 #[test]
 fn the_vulkan_modules_validate() {
-    require_tools(&["llc", "spirv-val"]);
+    require_tools(&["llc", "opt", "spirv-val"]);
     let dir = out_dir("vector-load-spirv");
     for (body, name) in [
         (u32_vector_load_kernel(), "u32_vector_load"),
@@ -280,7 +312,7 @@ fn f32_vector_store_kernel() -> Body {
 #[test]
 fn amdgcn_vector_store_emits_addrspace_1_gep_and_compiles() {
     require_amd_clang();
-    require_tools(&["llc", "spirv-val"]);
+    require_tools(&["llc", "opt", "spirv-val"]);
     let body = f32_vector_store_kernel();
 
     let amd_ir = ir(&body, amd());
@@ -328,7 +360,7 @@ fn amdgcn_vector_store_emits_addrspace_1_gep_and_compiles() {
 #[test]
 fn lds_undef_lowers_cleanly_on_amdgcn_nvptx_and_spirv() {
     require_amd_clang();
-    require_tools(&["llc", "spirv-val", "spirv-dis"]);
+    require_tools(&["llc", "opt", "spirv-val", "spirv-dis"]);
     let body = poot_kernel_ir::test_support::wg_sum("lds_undef_probe", 64);
     let dir = out_dir("lds-undef");
 

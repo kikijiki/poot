@@ -898,7 +898,7 @@ fn plan_gpu_eqn(
         elementwise_ops!() => elementwise::plan(ctx, Lowering::Gpu { backend, caps })?,
         matmul_ops!() => matmul::plan(ctx, backend, caps)?,
         attention_ops!() => attention::plan(g, eqn, backend, caps, limits)?,
-        scan_ops!() => scan::plan(g, eqn, backend, caps, limits)?,
+        scan_ops!() => scan::plan(ctx, backend, caps)?,
         sibling_ops!() => sibling::plan(ctx, backend, caps)?,
         block_top_k_ops!() => block_top_k::plan(g, eqn, backend, caps, limits)?,
         stable_rank_ops!() => stable_rank::plan(g, eqn, backend, caps, limits)?,

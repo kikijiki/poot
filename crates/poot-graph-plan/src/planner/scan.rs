@@ -6,12 +6,13 @@
 //! launch leaves the device under-filled, each column's rows shared between `split` lanes so the per-token
 //! serial chain is `rows / split` rows long. The rule reads the layout and the device's limits, nothing else.
 
-use super::{BodyLimits, Capability, Eqn, KernelRequest, OpKind, PlanError, Planned, value_ids};
-use crate::planner::{GraphTables, StorageDtypes};
-use crate::refusal::Site;
+use super::{Capability, KernelRequest, OpKind, PlanError, Planned, value_ids};
+use crate::planner::{PlanCtx, StorageDtypes};
 use poot_graph_ir::{ScanFamily, ScanLayout};
 use poot_kernelgen::{ScanKernel, ScanSpec};
 use poot_target::{Backend, DeviceCaps};
+
+mod chunked;
 
 /// The most state columns one workgroup owns.
 const MAX_COLS: usize = 64;
@@ -97,16 +98,15 @@ pub(super) fn admits_dtypes(dtypes: StorageDtypes) -> Result<(), Capability> {
 }
 
 pub(super) fn plan(
-    g: GraphTables<'_>,
-    eqn: &Eqn,
+    ctx: &PlanCtx<'_>,
     backend: Backend,
     caps: &DeviceCaps,
-    limits: BodyLimits,
 ) -> Result<Planned, PlanError> {
+    let PlanCtx { g, eqn, .. } = *ctx;
     let OpKind::Scan(attrs) = &eqn.op else {
         unreachable!("plan_eqn routes only scan ops here")
     };
-    let site = Site::new(g, eqn, backend, limits);
+    let site = ctx.site(backend);
     let operand_types: Vec<_> = value_ids(eqn)
         .iter()
         .map(|&id| g.aval(id).clone())
@@ -114,6 +114,11 @@ pub(super) fn plan(
     let layout = attrs
         .layout(&operand_types)
         .map_err(|e| site.refuse(Capability::OpLayout(e)))?;
+    if attrs.family == ScanFamily::DeltaRule
+        && let Some(chunked_plan) = chunked::try_plan(site, &layout, backend, caps)?
+    {
+        return Ok(chunked_plan);
+    }
     let rows = layout.state_rows;
     let ScanGeometry { state_cols, split } = scan_geometry(&layout, caps).ok_or_else(|| {
         site.refuse(Capability::ScanLds {
@@ -134,7 +139,20 @@ pub(super) fn plan(
         cols: state_cols.min(layout.width) * split,
         row_split: split,
     };
-    Planned::generated(site, KernelRequest::Scan(spec), backend, caps)
+    let out_elems = (layout.heads as u64)
+        .saturating_mul((layout.len as u64).saturating_add(rows as u64))
+        .saturating_mul(layout.width as u64);
+    let longest = operand_types
+        .iter()
+        .map(|aval| {
+            aval.shape
+                .iter()
+                .fold(1u64, |acc, &d| acc.saturating_mul(d as u64))
+        })
+        .chain([out_elems])
+        .max()
+        .unwrap_or(0);
+    Planned::generated_bounded(site, KernelRequest::Scan(spec), backend, caps, longest)
 }
 
 #[cfg(test)]
