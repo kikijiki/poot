@@ -64,9 +64,14 @@ pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
         let (edge_m, edge_n) = tiling.output_tile();
         let depth = tiling.depth();
         let run = tiling.run().get() as usize;
+        let stages = match tiling.pipeline() {
+            crate::StagePipeline::Single => 1,
+            crate::StagePipeline::DoubleAsync => 2,
+        };
         let lds_elems = edge_m
             .checked_add(edge_n)?
-            .checked_mul(depth.checked_add(16)?)?;
+            .checked_mul(depth.checked_add(16)?)?
+            .checked_mul(stages)?;
         let slack = edge_m
             .max(edge_n)
             .checked_mul(2)?
@@ -503,6 +508,23 @@ pub(super) fn contraction(
     spec: &ContractionSpec,
     caps: &DeviceCaps,
 ) -> Result<Generated, KernelGenError> {
+    let require_async_support = |schedule: Schedule, request: &'static str| {
+        if matches!(
+            schedule,
+            Schedule::FragmentTiled {
+                pipeline: crate::StagePipeline::DoubleAsync,
+                ..
+            }
+        ) && !caps.async_global_to_lds
+        {
+            Err(unsupported(
+                request,
+                "device does not support async global-to-LDS copy",
+            ))
+        } else {
+            Ok(())
+        }
+    };
     match spec {
         ContractionSpec::Serial {
             dt,
@@ -588,6 +610,7 @@ pub(super) fn contraction(
             precision,
             activation_stored,
         }) => {
+            require_async_support(*schedule, "packed_contraction")?;
             schedule.require_gemv_registers(
                 StagedWeight::Packed(*format),
                 caps,
@@ -636,7 +659,8 @@ pub(super) fn contraction(
             precision,
             activation_stored,
         }) => {
-            let extents = TiledExtents::of_meta("dense_tiled_contraction", meta)?;
+            require_async_support(*schedule, "dense_tiled_contraction")?;
+            let extents = TiledExtents::of_meta_split_k("dense_tiled_contraction", meta)?;
             with(
                 dense_tiled_contraction(
                     "dense_tiled",
@@ -666,6 +690,7 @@ pub(super) fn contraction(
             meta,
             precision,
         }) => {
+            require_async_support(*schedule, "indexed_contraction")?;
             schedule.require_gemv_registers(
                 StagedWeight::Dense {
                     bits: crate::dense_value_bits(*weight),
@@ -737,6 +762,22 @@ pub(super) fn attention(
     rows: std::ops::Range<usize>,
     caps: &DeviceCaps,
 ) -> Result<Generated, KernelGenError> {
+    if matches!(
+        spec.schedule,
+        crate::AttentionSchedule::Tiled {
+            micro: crate::AttentionMicro::Fragment {
+                pipeline: crate::StagePipeline::DoubleAsync,
+                ..
+            },
+            ..
+        }
+    ) && !caps.async_global_to_lds
+    {
+        return Err(unsupported(
+            "attention_body",
+            "device does not support async global-to-LDS copy",
+        ));
+    }
     let lanes = spec.schedule.lanes();
     // One workgroup of `lanes` threads per (batch, head, row[, split]) of the run, folded onto a 2-D grid past
     // the X cap.

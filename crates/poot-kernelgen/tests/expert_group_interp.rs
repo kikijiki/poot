@@ -158,7 +158,7 @@ fn run_grouped(x: &[f32], ids: &[i32]) -> Vec<f32> {
         },
         narrowed: None,
         weight: kg::StagedWeight::Dense { bits: 32 },
-        activation_bits: 32,
+        activation_stored: None,
     };
     let block = kg::RegisterTiling::grouped_block(&[shape(0)], &caps).expect("a block");
     let tiling = kg::RegisterTiling::choose(shape(block), &caps);

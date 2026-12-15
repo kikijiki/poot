@@ -478,6 +478,20 @@ fn rewrite_statement(s: &mut Statement, aliases: &HashMap<u32, Place>) {
         Statement::Fence { .. } => {}
         // A scheduling boundary has no operand either; kernelgen's pipelined schedules place it.
         Statement::SchedulingBoundary => {}
+        // Async global-to-LDS copy statements are built by kernelgen; rewrite places/operands for completeness.
+        Statement::AsyncCopyGlobalToLds {
+            dst_idx,
+            src,
+            predicate,
+            ..
+        } => {
+            rewrite_operand(dst_idx, aliases);
+            rewrite_place(src, aliases);
+            if let Some(pred) = predicate {
+                rewrite_operand(pred, aliases);
+            }
+        }
+        Statement::AsyncCommitGroup | Statement::AsyncWaitGroup { .. } => {}
     }
 }
 

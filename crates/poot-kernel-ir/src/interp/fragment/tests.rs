@@ -3,9 +3,9 @@
 use crate::interp::{Buffer, Fault, InterpError, run};
 use crate::test_support::wmma_tile_of;
 use crate::{
-    BasicBlock, BinOp, BlockId, Body, Constant, FragmentRole, IndexAxis, Local, LocalDecl, Operand,
-    Place, ProjectionElem, Rvalue, Statement, Terminator, Ty, VerifyErrorKind, WmmaDtype, WmmaMat,
-    WmmaShape,
+    BasicBlock, BinOp, BlockId, Body, Constant, FragmentMajor, FragmentRole, IndexAxis, Local,
+    LocalDecl, Operand, Place, ProjectionElem, Rvalue, Statement, Terminator, Ty, VerifyErrorKind,
+    WmmaDtype, WmmaMat, WmmaShape, WorkgroupLocalDecl,
 };
 
 /// `len` distinct-looking integers in `-128 ..= 127`, so every one is exact in bf16 and f16, every product is
@@ -459,22 +459,24 @@ fn a_fragment_op_needs_the_whole_collective_naming_one_tile() {
 /// The statements that expose a fragment's layout, which is per target, stay refused by name.
 #[test]
 fn the_layout_exposing_fragment_statements_are_refused_by_name() {
-    let mut body = wmma_tile_of("element", WmmaDtype::F16, WmmaShape::M16N16K16);
-    body.locals.push(LocalDecl {
+    let mut read_body = wmma_tile_of("element_read", WmmaDtype::F16, WmmaShape::M16N16K16);
+    read_body.locals.push(LocalDecl {
         ty: Ty::F32,
         mutable: true,
     });
-    body.blocks[0].statements.push(Statement::WmmaElemRead {
-        src: local(7),
-        idx: 0,
-        dst: local(8),
-    });
+    read_body.blocks[0]
+        .statements
+        .push(Statement::WmmaElemRead {
+            src: local(7),
+            idx: 0,
+            dst: local(8),
+        });
     let mut buffers = [
         Buffer::from_halves(Ty::F16, &integers(256, 7)),
         Buffer::from_halves(Ty::F16, &integers(256, 8)),
         Buffer::from_f32s(&[0.0; 256]),
     ];
-    let err = run(&body, [1, 1, 1], &mut buffers).unwrap_err();
+    let err = run(&read_body, [1, 1, 1], &mut buffers).unwrap_err();
     assert!(
         matches!(
             err,
@@ -486,5 +488,75 @@ fn the_layout_exposing_fragment_statements_are_refused_by_name() {
             }
         ),
         "{err}"
+    );
+
+    let mut write_body = wmma_tile_of("element_write", WmmaDtype::F16, WmmaShape::M16N16K16);
+    write_body.blocks[0]
+        .statements
+        .push(Statement::WmmaElemWrite {
+            dst: local(7),
+            idx: 0,
+            value: Operand::Const(Constant::F32(1.0)),
+        });
+    let err = run(&write_body, [1, 1, 1], &mut buffers).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            InterpError::Fault {
+                fault: Fault::Unsupported {
+                    statement: "WmmaElemWrite"
+                },
+                ..
+            }
+        ),
+        "{err}"
+    );
+}
+
+/// A subgroup `WmmaLoadLds` requires every lane in the collective to name the same LDS `(array, base)`;
+/// lanes passing divergent `base` indices fault with `Fault::DivergentCollective`.
+///
+/// Mutation: drop the `WmmaLoadLds` base-agreement check in `fragment_run`; lane 0 loads from base `0`
+/// and broadcasts to all lanes without faulting.
+#[test]
+fn wmma_load_lds_with_divergent_base_faults_as_divergent_collective() {
+    let mut body = wmma_tile_of("lds_divergent_base", WmmaDtype::F16, WmmaShape::M16N16K16);
+    body.workgroup_locals.push(WorkgroupLocalDecl {
+        elem_ty: Ty::F16,
+        len: 512,
+    });
+    // Local 8 holds `LocalX`, so each lane names a distinct LDS base `0..32`.
+    body.locals.push(LocalDecl {
+        ty: Ty::Usize,
+        mutable: false,
+    });
+    body.blocks = vec![
+        BasicBlock {
+            statements: Vec::new(),
+            terminator: Terminator::ThreadIndexCall {
+                destination: Place::local(local(8)),
+                dim: IndexAxis::LocalX,
+                target: BlockId { index: 1 },
+            },
+        },
+        BasicBlock {
+            statements: vec![Statement::WmmaLoadLds {
+                role: FragmentRole::Matrix(WmmaMat::A),
+                dtype: WmmaDtype::F16,
+                shape: WmmaShape::M16N16K16,
+                array: 0,
+                base: Operand::Copy(Place::local(local(8))),
+                major: FragmentMajor::Row,
+                stride: 16,
+                dst: local(5),
+            }],
+            terminator: Terminator::Return,
+        },
+    ];
+    assert_eq!(
+        fragment_fault(&body, 1),
+        Fault::DivergentCollective {
+            invariant: "the lanes name different tiles"
+        }
     );
 }

@@ -1062,6 +1062,7 @@ fn attention_micros(
     (rows, bc, dv, dk, shared_dim): (usize, usize, usize, usize, usize),
     lanes: usize,
     q: poot_kernelgen::QOperand,
+    async_eligible: bool,
 ) -> Vec<(poot_kernelgen::AttentionMicro, usize)> {
     match fragment {
         None => {
@@ -1129,7 +1130,7 @@ fn attention_micros(
                     bc.is_multiple_of(v_chunk) && (v_chunk * dv).is_multiple_of(lanes)
                 })
                 .collect();
-            let mut out_micros = Vec::with_capacity(k_chunks.len() * v_chunks.len());
+            let mut out_micros = Vec::with_capacity(k_chunks.len() * v_chunks.len() * 2);
             for &k_chunk in &k_chunks {
                 for &v_chunk in &v_chunks {
                     out_micros.push((
@@ -1141,9 +1142,25 @@ fn attention_micros(
                             q,
                             k_chunk,
                             v_chunk,
+                            pipeline: poot_kernelgen::StagePipeline::Single,
                         },
                         accumulators + held_q,
                     ));
+                    if async_eligible && k_chunk == dk && v_chunk == bc {
+                        out_micros.push((
+                            poot_kernelgen::AttentionMicro::Fragment {
+                                dtype: config.dtype,
+                                layout: config.layout,
+                                score,
+                                out,
+                                q,
+                                k_chunk,
+                                v_chunk,
+                                pipeline: poot_kernelgen::StagePipeline::DoubleAsync,
+                            },
+                            accumulators + held_q,
+                        ));
+                    }
                 }
             }
             out_micros
@@ -1299,11 +1316,22 @@ fn attention_tiling_of(
                 (true, Some(config)) => logical_rows.next_multiple_of(config.shape.m as usize),
                 _ => logical_rows,
             };
+            let async_eligible = caps.async_global_to_lds
+                && fragment.is_some_and(|config| {
+                    spec.kv
+                        == match config.dtype {
+                            poot_target::FragmentDtype::F16 => poot_kernelgen::KvLane::F16,
+                            poot_target::FragmentDtype::Bf16 => poot_kernelgen::KvLane::Bf16,
+                        }
+                })
+                && spec.dk.is_multiple_of(16)
+                && (shared_dim == 0 || (shared_dim * 2).is_multiple_of(4));
             let micros = attention_micros(
                 fragment,
                 (tile_rows, bc, spec.dv, spec.dk, shared_dim),
                 lanes,
                 q,
+                async_eligible,
             );
             micros
                 .into_iter()
@@ -1330,25 +1358,39 @@ fn attention_tiling_of(
                 .compute_units
                 .known()
                 .is_some_and(|units| tiled.row_groups() >= units as usize);
-            let (unchunked, chunk_passes, k_chunk_rank) = match micro {
+            let (unchunked, is_async, chunk_passes, k_chunk_rank) = match micro {
                 poot_kernelgen::AttentionMicro::Fragment {
-                    k_chunk, v_chunk, ..
+                    k_chunk,
+                    v_chunk,
+                    pipeline,
+                    ..
                 } => (
                     usize::from(k_chunk == spec.dk && v_chunk == bc),
+                    usize::from(matches!(
+                        pipeline,
+                        poot_kernelgen::StagePipeline::DoubleAsync
+                    )),
                     spec.dk / k_chunk + bc / v_chunk,
                     k_chunk,
                 ),
-                poot_kernelgen::AttentionMicro::Scalar { .. } => (1, 2, spec.dk),
+                poot_kernelgen::AttentionMicro::Scalar { .. } => (1, 0, 2, spec.dk),
+            };
+            let lds_cap = if is_async == 1 {
+                caps.two_stage_lds_cap()
+            } else {
+                caps.lds_bytes as usize
             };
             // Larger ranks first; a fragment tiling's width counts down (the narrowest wins), unchunked staging
-            // wins ahead of chunked staging, and among chunked stagings the fewest passes win. Among the
-            // micro-tiles of one register tiling the fewest LDS reads per lane and key block win, then the
-            // narrower tiles: the pairs the workgroup memory rejects are not candidates.
+            // wins ahead of chunked staging, `DoubleAsync` ranks ahead of `Single` at equal tile shape, and among
+            // chunked stagings the fewest passes win. Among the micro-tiles of one register tiling the fewest LDS
+            // reads per lane and key block win, then the narrower tiles: the pairs the workgroup memory rejects
+            // are not candidates.
             let rank = match fragment {
                 Some(_) => (
                     rows,
                     usize::MAX - lanes,
                     unchunked,
+                    is_async,
                     bc,
                     usize::from(q == QOperand::Held),
                     usize::MAX - chunk_passes,
@@ -1358,13 +1400,14 @@ fn attention_tiling_of(
                     lanes,
                     rows,
                     1,
+                    0,
                     bc,
                     0,
                     usize::MAX - attention_lds_reads(micro, spec, bc),
                     0,
                 ),
             };
-            (lds <= caps.lds_bytes as usize && fills).then_some((rank, schedule))
+            (lds <= lds_cap && fills).then_some((rank, schedule))
         })
         .max_by_key(|&(rank, _)| rank)
         .map(|(_, schedule)| schedule)

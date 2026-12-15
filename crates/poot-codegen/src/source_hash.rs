@@ -28,6 +28,7 @@ const SOURCES: &[(&str, &[u8])] = &[
         "emit/aie_fragments.rs",
         include_bytes!("emit/aie_fragments.rs"),
     ),
+    ("emit/async_copy.rs", include_bytes!("emit/async_copy.rs")),
     ("emit/core.rs", include_bytes!("emit/core.rs")),
     ("emit/memory.rs", include_bytes!("emit/memory.rs")),
     ("emit/subgroup.rs", include_bytes!("emit/subgroup.rs")),

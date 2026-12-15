@@ -428,6 +428,7 @@ fn schedules(device: &Device, dtype: FragmentDtype, shape: Shape) -> Vec<kg::Sch
             },
             run,
             depth,
+            pipeline: kg::StagePipeline::Single,
         })
     })
     .filter(|schedule| {
@@ -683,7 +684,7 @@ fn narrow_contractions_stay_within_the_recorded_contract_on_the_bank_shapes() {
                             rows: poot_kernelgen::TiledRows::Dense,
                             narrowed: precision.fragment_dtype(),
                             weight: kg::StagedWeight::Dense { bits: 16 },
-                            activation_bits: 32,
+                            activation_stored: None,
                         },
                         &device.caps,
                     );
@@ -708,6 +709,7 @@ fn narrow_contractions_stay_within_the_recorded_contract_on_the_bank_shapes() {
                             },
                             run: kg::RunLength::dividing(shape.k),
                             depth: 32,
+                            pipeline: kg::StagePipeline::Single,
                         }
                     } else {
                         tiling.schedule()

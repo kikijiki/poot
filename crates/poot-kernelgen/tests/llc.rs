@@ -780,7 +780,7 @@ fn generated_pointwise_and_batched_tiled_bodies_lower_on_every_gpu_target() {
                 rows: poot_kernelgen::TiledRows::Dense,
                 narrowed: None,
                 weight: poot_kernelgen::StagedWeight::Dense { bits: 32 },
-                activation_bits: 32,
+                activation_stored: None,
             },
             &caps,
         );

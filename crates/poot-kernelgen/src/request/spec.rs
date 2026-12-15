@@ -599,14 +599,21 @@ pub(super) fn schedule_label(schedule: &Schedule) -> String {
             tile,
             run,
             depth,
-        } => format!(
-            "fragment_tiled{}x{}x{}x{}r{}d{depth}",
-            waves_m.get(),
-            waves_n.get(),
-            tile.rows,
-            tile.cols,
-            run.get()
-        ),
+            pipeline,
+        } => {
+            let async_tag = match pipeline {
+                crate::StagePipeline::Single => "",
+                crate::StagePipeline::DoubleAsync => ":async",
+            };
+            format!(
+                "fragment_tiled{}x{}x{}x{}r{}d{depth}{async_tag}",
+                waves_m.get(),
+                waves_n.get(),
+                tile.rows,
+                tile.cols,
+                run.get()
+            )
+        }
     }
 }
 

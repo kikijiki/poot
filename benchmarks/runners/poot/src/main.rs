@@ -55,7 +55,9 @@ use serde_json::{json, Value};
 
 use poot_build_identity::BuildIdentity;
 use poot_executor::{DetailedTiming, Executor};
-use poot_llm::driver::capacity::{chunk_candidates, fit_prefill_chunk, Observation};
+use poot_llm::driver::capacity::{
+    chunk_candidates, fit_prefill_chunk, Observation, PrefillChunkPolicy,
+};
 use poot_llm::driver::error::DriverError;
 use poot_llm::driver::identity::{resident_precision, RunIdentity};
 use poot_llm::driver::MatmulPrecision;
@@ -670,6 +672,16 @@ impl Workload {
             prompts: vec![isl],
         })
     }
+
+    /// The [`PrefillChunkPolicy`] for `fit_prefill_chunk`: automatic (LLC-aware) when the caller
+    /// left `--prefill-chunk` unset (`shrinkable`), explicit override otherwise.
+    fn chunk_policy<'a>(&self, candidates: &'a [NonZeroUsize]) -> PrefillChunkPolicy<'a> {
+        if self.shrinkable {
+            PrefillChunkPolicy::Auto(candidates)
+        } else {
+            PrefillChunkPolicy::Explicit(candidates)
+        }
+    }
 }
 
 /// The driver engine on one backend (Card 734): [`Driver::generate`] behind the same [`Generate`] seam, so
@@ -860,13 +872,13 @@ impl DriverCell {
             || Observation::of(&**executor),
             &options,
             &shapes,
-            &candidates,
+            workload.chunk_policy(&candidates),
         )
         .context("fit the prefill chunk to the device")?;
         self.planning_artifact_builds += fitted.artifact_builds;
         if fitted.chunk != workload.wanted {
             eprintln!(
-                "poot-bench: prefill chunk {} does not fit the device; running with {}",
+                "poot-bench: prefill chunk {} adjusted to {} for device fit",
                 workload.wanted, fitted.chunk
             );
         }
@@ -4056,6 +4068,61 @@ mod prefill_chunk_tests {
         let mut zero = curve.to_vec();
         zero.extend(["--prefill-chunk", "0"]);
         assert!(parse(&zero).is_err(), "a chunk holds a token");
+    }
+
+    /// Omitting `--prefill-chunk` routes through `PrefillChunkPolicy::Auto` (eligible for the LLC/L2
+    /// cap), while an explicit `--prefill-chunk <N>` routes through `PrefillChunkPolicy::Explicit`
+    /// (never overridden by the LLC cap). Mutation: return `Auto` unconditionally from
+    /// `Workload::chunk_policy`; the explicit override assertion goes red.
+    #[test]
+    fn omitted_prefill_chunk_uses_auto_policy_and_explicit_flag_bypasses_llc_cap() {
+        let Invocation::Run(auto_cfg) = parse(&["--mode", "decode-curve", "--isl-list", "2048"])
+            .expect("auto decode-curve parses")
+        else {
+            unreachable!("a run");
+        };
+        let Invocation::Run(explicit_cfg) = parse(&[
+            "--mode",
+            "decode-curve",
+            "--isl-list",
+            "2048",
+            "--prefill-chunk",
+            "2048",
+        ])
+        .expect("explicit decode-curve parses") else {
+            unreachable!("a run");
+        };
+        let auto_workload = Workload::curve_point(&auto_cfg, 2048).unwrap();
+        let explicit_workload = Workload::curve_point(&explicit_cfg, 2048).unwrap();
+        let candidates = [NonZeroUsize::new(2048).unwrap()];
+        assert_eq!(
+            auto_workload.chunk_policy(&candidates),
+            PrefillChunkPolicy::Auto(&candidates)
+        );
+        assert_eq!(
+            explicit_workload.chunk_policy(&candidates),
+            PrefillChunkPolicy::Explicit(&candidates)
+        );
+
+        let Invocation::Run(single_prefill_cfg) =
+            parse(&["--prefill"]).expect("single --prefill parses")
+        else {
+            unreachable!("a run");
+        };
+        let Invocation::Run(single_token_cfg) = parse(&[]).expect("single token-by-token parses")
+        else {
+            unreachable!("a run");
+        };
+        let single_prefill = Workload::single(&single_prefill_cfg, 2048).unwrap();
+        let single_token = Workload::single(&single_token_cfg, 2048).unwrap();
+        assert_eq!(
+            single_prefill.chunk_policy(&candidates),
+            PrefillChunkPolicy::Auto(&candidates)
+        );
+        assert_eq!(
+            single_token.chunk_policy(&candidates),
+            PrefillChunkPolicy::Explicit(&candidates)
+        );
     }
 }
 

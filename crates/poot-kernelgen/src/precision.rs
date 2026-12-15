@@ -46,9 +46,9 @@ pub fn dense_value_bits(storage: poot_target::BufferStorage) -> u32 {
     }
 }
 
-/// The bits one activation value occupies in global memory ([`crate::TiledShape::activation_bits`]): 32 for an f32
+/// The bits one activation value occupies in global memory ([`crate::TiledShape::activation_stored`]): 32 for an f32
 /// activation, 16 for one the planner stored in a fragment dtype (POOT-1448).
-pub const fn activation_bits(stored: Option<FragmentDtype>) -> u32 {
+pub(crate) const fn activation_bits(stored: Option<FragmentDtype>) -> u32 {
     match stored {
         Some(_) => 16,
         None => 32,

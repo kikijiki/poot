@@ -118,6 +118,11 @@ pub struct CodegenSupport {
     /// subgroup to exchange within. Whether a *device* runs the shuffle is `DeviceCaps::subgroup`, which the planner
     /// reads next to this flag.
     pub subgroup_shuffle: bool,
+    /// Native asynchronous global-to-LDS copy (`Statement::AsyncCopyGlobalToLds`, `AsyncCommitGroup`,
+    /// `AsyncWaitGroup`) lowers directly to hardware instructions: `cp.async.{ca,cg}.shared.global` on NVPTX
+    /// (`sm_80+`). SPIR-V and AMDGCN lower the same statements through a synchronous guarded load + LDS write
+    /// fallback, and the AIE core refuses workgroup-local memory.
+    pub async_global_to_lds: bool,
 }
 
 /// The capability query for `target`. See [`CodegenSupport`]'s fields for what each one means and why it
@@ -129,24 +134,28 @@ pub fn capability(target: CodegenTarget) -> CodegenSupport {
             mixed_vector_reads: false,
             narrow_index: false,
             subgroup_shuffle: true,
+            async_global_to_lds: false,
         },
         CodegenTarget::AmdGcn(_) => CodegenSupport {
             strided_views: true,
             mixed_vector_reads: false,
             narrow_index: false,
             subgroup_shuffle: true,
+            async_global_to_lds: false,
         },
         CodegenTarget::Nvptx => CodegenSupport {
             strided_views: true,
             mixed_vector_reads: true,
             narrow_index: true,
             subgroup_shuffle: true,
+            async_global_to_lds: true,
         },
         CodegenTarget::AieCore => CodegenSupport {
             strided_views: false,
             mixed_vector_reads: false,
             narrow_index: false,
             subgroup_shuffle: false,
+            async_global_to_lds: false,
         },
     }
 }
@@ -353,7 +362,7 @@ pub fn compile(
 pub struct Toolchain {
     /// `$POOT_LLC` or `llc` on PATH: lowers SPIR-V and PTX.
     llc: String,
-    /// `$POOT_OPT`, sibling `opt` beside `$POOT_LLC`, or `opt` on PATH: runs middle-end `-O2` passes
+    /// `$POOT_OPT`, sibling `opt` beside `$POOT_LLC` (following symlinks), or `opt` on PATH: runs middle-end `-O2` passes
     /// ahead of `llc` for NVPTX and SPIR-V.
     opt: String,
     /// `$POOT_AIE_LLC`: Peano, a separate llc fork from the system LLVM. There is no fallback: the system
@@ -370,6 +379,21 @@ pub struct Toolchain {
     rocm_device_libs: Option<String>,
 }
 
+/// Find `opt` alongside `llc`, falling back to `llc`'s canonical target directory when `llc` is a symlink.
+fn sibling_opt_beside_llc(llc: &str) -> Option<String> {
+    let llc_path = Path::new(llc);
+    if !llc_path.parent()?.as_os_str().is_empty() {
+        let sibling = llc_path.with_file_name("opt");
+        if sibling.is_file() {
+            return Some(sibling.to_string_lossy().into_owned());
+        }
+    }
+    let canonical_opt = std::fs::canonicalize(llc_path).ok()?.with_file_name("opt");
+    canonical_opt
+        .is_file()
+        .then(|| canonical_opt.to_string_lossy().into_owned())
+}
+
 impl Toolchain {
     /// The toolchain the process environment describes.
     pub fn from_env() -> Self {
@@ -382,17 +406,7 @@ impl Toolchain {
         let llc = lookup("POOT_LLC").unwrap_or_else(|| "llc".to_string());
         let opt = lookup("POOT_OPT")
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let llc_path = Path::new(&llc);
-                let parent = llc_path.parent()?;
-                if parent.as_os_str().is_empty() {
-                    return None;
-                }
-                let sibling = llc_path.with_file_name("opt");
-                sibling
-                    .is_file()
-                    .then(|| sibling.to_string_lossy().into_owned())
-            })
+            .or_else(|| sibling_opt_beside_llc(&llc))
             .unwrap_or_else(|| "opt".to_string());
         Toolchain {
             aie_llc: lookup("POOT_AIE_LLC"),
@@ -780,5 +794,42 @@ mod arch_tests {
         let (ll, tmp) = compile_scratch_paths(Path::new("kernel.ptx"), 7, 3);
         assert_eq!(ll, Path::new("kernel.ptx.7.3.ll"));
         assert_eq!(tmp, Path::new("kernel.ptx.7.3.tmp"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn toolchain_resolves_opt_beside_symlinked_llc() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "poot-codegen-opt-symlink-{}-{nanos}",
+            std::process::id()
+        ));
+        let real_dir = root.join("real");
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let real_llc = real_dir.join("llc");
+        let real_opt = real_dir.join("opt");
+        let sym_llc = bin_dir.join("llc");
+        std::fs::write(&real_llc, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&real_opt, b"#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(&real_llc, &sym_llc).unwrap();
+
+        let sym_str = sym_llc.to_string_lossy().into_owned();
+        let toolchain = Toolchain::from_env_with(|name| match name {
+            "POOT_LLC" => Some(sym_str.clone()),
+            _ => None,
+        });
+        let expected_opt = std::fs::canonicalize(&real_opt)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(toolchain.opt_binary(), expected_opt);
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

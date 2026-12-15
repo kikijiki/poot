@@ -672,14 +672,21 @@ mod fixtures {
                 tile,
                 run,
                 depth,
-            } => format!(
-                "fragment_tiled{}x{}x{}x{}r{}d{depth}",
-                waves_m.get(),
-                waves_n.get(),
-                tile.rows,
-                tile.cols,
-                run.get()
-            ),
+                pipeline,
+            } => {
+                let async_tag = match pipeline {
+                    crate::StagePipeline::Single => "",
+                    crate::StagePipeline::DoubleAsync => ":async",
+                };
+                format!(
+                    "fragment_tiled{}x{}x{}x{}r{}d{depth}{async_tag}",
+                    waves_m.get(),
+                    waves_n.get(),
+                    tile.rows,
+                    tile.cols,
+                    run.get()
+                )
+            }
         }
     }
 
@@ -1283,7 +1290,7 @@ mod planar_fixtures {
             rows: crate::TiledRows::Dense,
             narrowed: None,
             weight: crate::StagedWeight::Packed(format),
-            activation_bits: 32,
+            activation_stored: None,
         };
         let tiling = RegisterTiling::candidates(shape, caps)
             .max_by_key(|tiling| {
@@ -1833,7 +1840,7 @@ mod contraction_tests {
                                 rows: crate::TiledRows::Dense,
                                 narrowed: None,
                                 weight: crate::StagedWeight::Packed(format),
-                                activation_bits: 32,
+                                activation_stored: None,
                             },
                             &poot_test_util::device_caps::wgpu_rdna3_igpu(),
                         )
@@ -3080,7 +3087,7 @@ mod planar_contraction_tests {
                     rows: crate::TiledRows::Dense,
                     narrowed: None,
                     weight: crate::StagedWeight::Packed(format),
-                    activation_bits: 32,
+                    activation_stored: None,
                 };
                 for tiling in RegisterTiling::candidates(shape, &caps) {
                     run_case(format, k, 6, m, tiling.schedule());
@@ -3508,6 +3515,7 @@ mod rocm_tests {
             },
             run: crate::contraction::RunLength::dividing(k),
             depth: 32,
+            pipeline: crate::StagePipeline::Single,
         };
         for format in block32().into_iter().chain(kquant()) {
             let precision = OperandPrecision::Narrow(FragmentDtype::Bf16);

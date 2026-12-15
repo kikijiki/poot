@@ -996,7 +996,7 @@ fn fused_row_views(
     let mut kind = vec![RowKind::Row; total];
     for (s, step) in k.steps.iter().enumerate() {
         kind[n + s] = match step {
-            RowOp::Reduce { .. } => RowKind::Scalar,
+            RowOp::Reduce { .. } | RowOp::ScalarLeaf { .. } => RowKind::Scalar,
             RowOp::Pointwise { inputs, .. } => {
                 let any_row = inputs.iter().any(|i| match i {
                     FusedInput::Leaf(_) => true,
@@ -1096,6 +1096,9 @@ fn fused_row_views(
                 );
             }
             RowOp::Pointwise { .. } => { /* a Map: recomputed on demand, nothing to emit here */ }
+            RowOp::ScalarLeaf { .. } => {
+                unreachable!("serial row reference fixture uses no ScalarLeaf steps")
+            }
             RowOp::Reduce { op, input } => {
                 let (init, bop) = match op {
                     RowReduce::Sum => (0.0f32, BinOp::Add),

@@ -1,7 +1,7 @@
 //! [`TiledLayout`]: shape, staging chunks, lane/wave grids and workgroup-memory layout of [`AttentionSchedule::Tiled`].
 
 use poot_graph_ir::OperandPrecision;
-use poot_kernel_ir::{Local, Ty, WorkgroupLocalDecl};
+use poot_kernel_ir::{AsyncCopyCache, Local, Ty, WorkgroupLocalDecl};
 
 use super::{
     AttentionMicro, AttentionSchedule, AttentionSpec, GENERATOR, KeyLayout, LaneTile, MaskKind,
@@ -9,7 +9,9 @@ use super::{
 };
 use crate::KernelGenError;
 use crate::emit::Emit;
-use crate::microtile::{FragmentTile, Geometry, LaneRows, MicroCols, MicroTile, Staged};
+use crate::microtile::{
+    FragmentTile, Geometry, LaneRows, MicroCols, MicroTile, StagePipeline, Staged,
+};
 
 /// `K^T` (element `(d, key j)` at `d * (bc + 1) + j`) for the score product, then `V` (element `(j, channel c)`
 /// at `j * dv + c`) for the value product: one region, staged in turn. A fragment tile has `K` as `[key][d]` and `V`
@@ -57,6 +59,42 @@ pub(crate) struct TiledLayout {
     pub(super) packed_q: bool,
     /// Whether `KV_ARRAY` packs two 16-bit fragment elements per `Ty::U32` LDS word.
     pub(super) packed_kv: bool,
+    /// Whether `V_ARRAY` (under `StagePipeline::DoubleAsync`) packs two 16-bit elements per `Ty::U32` word.
+    pub(super) packed_v: bool,
+    /// Shared-memory staging pipeline (`Single` shared KV array or `DoubleAsync` disjoint K + V ring).
+    pub(super) pipeline: StagePipeline,
+}
+
+/// Widest `AsyncCopyGlobalToLds` transfer `(bytes, cache)` (`16/BypassL1`, `8/CacheAll`, or `4/CacheAll`)
+/// for cooperatively copying a `rows x width` slice of 2-byte elements at `lds_col_offset` from global rows of
+/// stride `width` across `lanes` lanes.
+pub(super) const fn async_k_copy_width(
+    rows: usize,
+    width: usize,
+    lds_col_offset: usize,
+    lanes: usize,
+) -> Option<(u8, AsyncCopyCache)> {
+    if lanes == 0 {
+        return None;
+    }
+    if width.is_multiple_of(8)
+        && lds_col_offset.is_multiple_of(8)
+        && (rows * (width / 8)).is_multiple_of(lanes)
+    {
+        Some((16, AsyncCopyCache::BypassL1))
+    } else if width.is_multiple_of(4)
+        && lds_col_offset.is_multiple_of(4)
+        && (rows * (width / 4)).is_multiple_of(lanes)
+    {
+        Some((8, AsyncCopyCache::CacheAll))
+    } else if width.is_multiple_of(2)
+        && lds_col_offset.is_multiple_of(2)
+        && (rows * (width / 2)).is_multiple_of(lanes)
+    {
+        Some((4, AsyncCopyCache::CacheAll))
+    } else {
+        None
+    }
 }
 
 /// Widest aligned vector-load lane count (`4`, `2`, or `1`) for cooperatively staging a `rows x width` slice
@@ -310,11 +348,12 @@ impl TiledLayout {
                 });
             }
         }
-        let (score, out, q) = match micro {
+        let (score, out, q, pipeline) = match micro {
             AttentionMicro::Scalar { score, out } => (
                 Grid::scalar("score", score, (rows, bc), lanes)?,
                 Grid::scalar("output", out, (rows, spec.dv), lanes)?,
                 QOperand::Staged,
+                StagePipeline::Single,
             ),
             AttentionMicro::Fragment {
                 dtype,
@@ -322,6 +361,7 @@ impl TiledLayout {
                 score,
                 out,
                 q,
+                pipeline,
                 ..
             } => {
                 // The operands are staged already narrowed, so the dtype the fragments multiply in is the
@@ -331,6 +371,32 @@ impl TiledLayout {
                         request: "attention_tiled",
                         reason: "a fragment attention narrows its operands to the fragment dtype",
                     });
+                }
+                if matches!(pipeline, StagePipeline::DoubleAsync) {
+                    if spec.kv.fragment() != Some(dtype) {
+                        return Err(KernelGenError::Unsupported {
+                            request: "attention_tiled",
+                            reason: "async tiled attention requires KV storage matching fragment dtype",
+                        });
+                    }
+                    if k_chunk != spec.dk || v_chunk != bc {
+                        return Err(KernelGenError::Unsupported {
+                            request: "attention_tiled",
+                            reason: "async tiled attention requires unchunked K and V staging",
+                        });
+                    }
+                    let head_dim = spec.dk - shared_dim;
+                    if !spec.dk.is_multiple_of(16)
+                        || (shared_dim > 0 && !(shared_dim * 2).is_multiple_of(4))
+                        || async_k_copy_width(bc, head_dim, 0, lanes).is_none()
+                        || (shared_dim > 0
+                            && async_k_copy_width(bc, shared_dim, head_dim, lanes).is_none())
+                    {
+                        return Err(KernelGenError::Unsupported {
+                            request: "attention_tiled",
+                            reason: "async tiled attention requires 16B-aligned dk and even async K copy geometry",
+                        });
+                    }
                 }
                 let tile = |wave: WaveTile| FragmentTile {
                     dtype,
@@ -342,6 +408,7 @@ impl TiledLayout {
                     Grid::fragment("score", tile(score), score, (rows, bc), lanes)?,
                     Grid::fragment("output", tile(out), out, (rows, spec.dv), lanes)?,
                     q,
+                    pipeline,
                 )
             }
         };
@@ -376,6 +443,8 @@ impl TiledLayout {
             selected,
             packed_q: false,
             packed_kv: false,
+            packed_v: false,
+            pipeline,
         };
         let q_chunk = layout.q_chunk(spec.dk, spec.dv);
         if q == QOperand::Held && q_chunk.is_none() {
@@ -395,22 +464,39 @@ impl TiledLayout {
                 None => true,
                 Some(chunk) => vec_lanes_for(rows, chunk, 0, spec.dk, lanes, 4) >= 2,
             };
-            let k_ok = if k_chunk == spec.dk {
-                vec_lanes_for(bc, head_dim, 0, head_dim, lanes, kv_bytes) >= 2
-                    && (shared_dim == 0
-                        || (head_dim.is_multiple_of(2)
-                            && vec_lanes_for(bc, shared_dim, 0, shared_dim, lanes, kv_bytes) >= 2))
-            } else {
-                vec_lanes_for(bc, k_chunk, 0, head_dim, lanes, kv_bytes) >= 2
-                    && (shared_dim == 0
-                        || vec_lanes_for(bc, k_chunk, 0, shared_dim, lanes, kv_bytes) >= 2)
-            };
             let v_ok = lanes.is_multiple_of(spec.dv)
                 && v_chunk.is_multiple_of(lanes / spec.dv)
                 && (v_chunk / (lanes / spec.dv)).is_multiple_of(2);
-            layout.packed_kv = held_ok && k_ok && v_ok;
+            if matches!(pipeline, StagePipeline::DoubleAsync) {
+                if !held_ok {
+                    return Err(KernelGenError::Unsupported {
+                        request: "attention_tiled",
+                        reason: "async tiled attention with held Q requires packed u32 Q staging through K_ARRAY",
+                    });
+                }
+                layout.packed_kv = true;
+                layout.packed_v = v_ok;
+            } else {
+                let k_ok = if k_chunk == spec.dk {
+                    vec_lanes_for(bc, head_dim, 0, head_dim, lanes, kv_bytes) >= 2
+                        && (shared_dim == 0
+                            || (head_dim.is_multiple_of(2)
+                                && vec_lanes_for(bc, shared_dim, 0, shared_dim, lanes, kv_bytes)
+                                    >= 2))
+                } else {
+                    vec_lanes_for(bc, k_chunk, 0, head_dim, lanes, kv_bytes) >= 2
+                        && (shared_dim == 0
+                            || vec_lanes_for(bc, k_chunk, 0, shared_dim, lanes, kv_bytes) >= 2)
+                };
+                layout.packed_kv = held_ok && k_ok && v_ok;
+                layout.packed_v = layout.packed_kv;
+            }
         }
         Ok(layout)
+    }
+
+    pub(super) const fn is_double_async(&self) -> bool {
+        matches!(self.pipeline, StagePipeline::DoubleAsync)
     }
 
     /// The depth a held Q is staged in per pass through the key/value array before the key loop: the widest
@@ -432,7 +518,7 @@ impl TiledLayout {
             })
     }
 
-    /// The elements of the key/value array: the larger of the staged `K` and `V` tiles (or their staged chunks).
+    /// The elements of the key/value array (`K_ARRAY` alone under `DoubleAsync`, or `max(K, V)` under `Single`).
     fn kv_len(&self, dk: usize, dv: usize) -> usize {
         let Self {
             bc,
@@ -443,9 +529,19 @@ impl TiledLayout {
         } = *self;
         match score.micro {
             MicroTile::Scalar { .. } => (dk * (bc + 1)).max(bc * dv),
+            MicroTile::Fragment(_) if self.is_double_async() => bc * (k_chunk + FRAGMENT_PAD),
             MicroTile::Fragment(_) => {
                 (bc * (k_chunk + FRAGMENT_PAD)).max(dv * (v_chunk + FRAGMENT_PAD))
             }
+        }
+    }
+
+    /// The elements of the dedicated `V_ARRAY` under `StagePipeline::DoubleAsync` (`0` under `Single`).
+    fn v_len(&self, dv: usize) -> usize {
+        if self.is_double_async() {
+            dv * (self.v_chunk + FRAGMENT_PAD)
+        } else {
+            0
         }
     }
 
@@ -470,6 +566,22 @@ impl TiledLayout {
         })
     }
 
+    /// Dedicated `V_ARRAY` under `StagePipeline::DoubleAsync`, disjoint from `K_ARRAY` (`KV_ARRAY`).
+    pub(super) fn v_array_dedicated(&self) -> Option<u8> {
+        self.is_double_async().then(|| {
+            FIXED_ARRAYS
+                + u8::from(self.q_array().is_some())
+                + u8::from(self.scratch_array().is_some())
+                + u8::from(self.cand_array().is_some())
+        })
+    }
+
+    /// Dedicated row-sum reduction array under `StagePipeline::DoubleAsync`, disjoint from `RED_ARRAY` (maxima)
+    /// so row maxima can be read and row sums published between Barrier 2 and Barrier 3 without a WAR barrier.
+    pub(super) fn red_sum_array(&self) -> Option<u8> {
+        self.v_array_dedicated().map(|v| v + 1)
+    }
+
     /// The staged operand tiles of the two products and the elements of each one's array.
     pub(super) fn tiles(&self, dk: usize, dv: usize) -> StagedTiles {
         let Self {
@@ -477,6 +589,7 @@ impl TiledLayout {
         } = *self;
         let x_major = Staged::x_major;
         let kv_len = self.kv_len(dk, dv);
+        let v_len = self.v_len(dv);
         match score.micro {
             MicroTile::Scalar { .. } => StagedTiles {
                 q: QTile::Staged(Staged::k_major(FIXED_ARRAYS, rows + 1)),
@@ -485,6 +598,7 @@ impl TiledLayout {
                 v: Staged::k_major(KV_ARRAY, dv),
                 q_len: dk * (rows + 1),
                 kv_len,
+                v_len: 0,
                 p_len: bc * (rows + 1),
             },
             MicroTile::Fragment(_) => {
@@ -495,6 +609,7 @@ impl TiledLayout {
                         x_major(array, stride)
                     }
                 };
+                let v_array = self.v_array_dedicated().unwrap_or(KV_ARRAY);
                 StagedTiles {
                     q: match self.q_chunk(dk, dv) {
                         None => QTile::Staged(staged_tile(
@@ -509,9 +624,10 @@ impl TiledLayout {
                     },
                     k: staged_tile(KV_ARRAY, self.k_chunk + FRAGMENT_PAD, self.packed_kv),
                     p: x_major(P_ARRAY, bc + FRAGMENT_PAD),
-                    v: staged_tile(KV_ARRAY, self.v_chunk + FRAGMENT_PAD, self.packed_kv),
+                    v: staged_tile(v_array, self.v_chunk + FRAGMENT_PAD, self.packed_v),
                     q_len: rows * (dk + FRAGMENT_PAD),
                     kv_len,
+                    v_len,
                     p_len: rows * (bc + FRAGMENT_PAD),
                 }
             }
@@ -559,6 +675,12 @@ impl TiledLayout {
                 len: self.bc as u32,
             });
         }
+        if self.v_array_dedicated().is_some() {
+            locals.push(staged(tiles.v_len, self.packed_v));
+        }
+        if self.red_sum_array().is_some() {
+            locals.push(f32_array(rows * score.row_owners()));
+        }
         locals
     }
 }
@@ -591,6 +713,7 @@ pub(super) struct StagedTiles {
     pub(super) v: Staged,
     pub(super) q_len: usize,
     pub(super) kv_len: usize,
+    pub(super) v_len: usize,
     pub(super) p_len: usize,
 }
 

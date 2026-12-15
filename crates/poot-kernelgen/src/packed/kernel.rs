@@ -463,16 +463,17 @@ pub(crate) fn packed_contraction(
             )
         }
         Schedule::RegisterTiled { .. } | Schedule::FragmentTiled { .. } => {
+            let extents = TiledExtents::of_meta_split_k(GENERATOR, meta)?;
+            if extents.split_k > 1 && epilogue.is_some() {
+                return Err(KernelGenError::Unsupported {
+                    request: GENERATOR,
+                    reason: "a Split-K partial contraction writes FP32 partials and runs its epilogue after reduction",
+                });
+            }
             contraction_register_tiled(
                 name,
                 format,
-                TiledLaunch::of(
-                    schedule,
-                    WeightLayout::Nk,
-                    precision,
-                    TiledExtents::of_meta(GENERATOR, meta)?,
-                    lds_bytes,
-                )?,
+                TiledLaunch::of(schedule, WeightLayout::Nk, precision, extents, lds_bytes)?,
                 epilogue,
                 read,
                 conversions,
@@ -1293,7 +1294,7 @@ mod tile_size_tests {
                         rows: crate::TiledRows::Dense,
                         narrowed: Some(dtype),
                         weight: StagedWeight::Packed(format),
-                        activation_bits: crate::activation_bits(Some(dtype)),
+                        activation_stored: Some(dtype),
                     };
                     let fragment_schedule = RegisterTiling::choose(shape, &caps).schedule();
                     assert!(

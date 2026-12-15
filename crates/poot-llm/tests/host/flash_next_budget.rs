@@ -16,7 +16,7 @@ use std::sync::Arc;
 use poot_graph_plan::{Target, multi_device::topology::DeviceId, staged::TargetSet};
 use poot_llm::driver::capacity::{
     AdmitError, Budget, CapacityRefusal, DeviceObservation, Footprint, Ledger, Observation,
-    Planner, SUPPORT_RESERVE_BYTES, chunk_candidates, fit_prefill_chunk,
+    Planner, PrefillChunkPolicy, SUPPORT_RESERVE_BYTES, chunk_candidates, fit_prefill_chunk,
 };
 use poot_llm::driver::placement::Placement;
 use poot_llm::driver::{
@@ -320,7 +320,7 @@ fn the_decode_curve_cell_runs_at_the_largest_chunk_that_fits_the_card() {
             || observe(free),
             &options,
             &shapes(&prompts),
-            candidates,
+            PrefillChunkPolicy::Auto(candidates),
         )
     };
     let desired = |isl: usize| chunk_candidates(NonZeroUsize::new(isl).unwrap(), granule);
@@ -398,7 +398,7 @@ fn the_score_window_chunk_is_fitted_to_the_turn_set() {
             || observe(free),
             &options,
             &ServingShapes::turn(AdmittedKvLayout::Contiguous, &heads),
-            candidates,
+            PrefillChunkPolicy::Auto(candidates),
         )
     };
 
@@ -441,4 +441,88 @@ fn the_score_window_chunk_is_fitted_to_the_turn_set() {
         required > available,
         "the shortfall is named: {required} vs {available}"
     );
+}
+
+/// On a calibrated RTX PRO 6000 Blackwell (`Calibrated::SM_120`, 128 MiB L2, 96 GiB VRAM),
+/// `Flash-Next` (`512` routed experts, `top_k = 10`) caps `Auto` at `ISL = 8192` to `2048`
+/// (`ceil(32 * 512 / 10) = 1639` rounded up to `2048` = `40` rows/expert, avoiding both the 18+ GiB
+/// whole-prompt L2 blowout at `8192` and expert starvation below `32` rows/expert), while
+/// `PrefillChunkPolicy::Explicit` over the same multi-element candidate ladder bypasses the LLC cap
+/// and selects `8192`.
+/// Mutations, each red: drop routed MoE sparsity from `apply_llc_cap` -> `Auto` collapses below
+/// `2048`; make `PrefillChunkPolicy::is_auto` return `true` unconditionally -> `Explicit(&candidates)`
+/// drops from `8192` to `2048`.
+#[test]
+fn flash_next_auto_chunk_retains_moe_row_fill_on_sm120_l2() {
+    let (handle, _set) = handle();
+    let caps = DeviceCaps {
+        max_buffer_bytes: RTX_PRO_6000_BYTES,
+        memory_budget_bytes: Some(RTX_PRO_6000_BYTES),
+        ..poot_test_util::device_caps::ptx_sm120()
+    };
+    let targets = TargetSet::single(
+        DeviceId(0),
+        Target::Gpu {
+            backend: Backend::Nvptx,
+            caps,
+        },
+    );
+    let observe_sm120 = || Observation {
+        devices: vec![DeviceObservation {
+            device: DeviceId(0),
+            target: targets.devices()[0].1,
+            pci_address: poot_target::Queried::Unknown,
+            free_bytes: Some(RTX_PRO_6000_BYTES),
+            held_bytes: 0,
+        }],
+        host: None,
+    };
+    let granule = handle.config().prefill_granule;
+    let candidates = chunk_candidates(NonZeroUsize::new(8192).unwrap(), granule);
+    let (options, prompts) = cell(8192, 256, 8192);
+    let fitted = fit_prefill_chunk(
+        &handle,
+        &targets,
+        poot_graph_plan::DeviceOptions::none_for(&targets),
+        observe_sm120,
+        &options,
+        &shapes(&prompts),
+        PrefillChunkPolicy::Auto(&candidates),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        fitted.chunk.get(),
+        2048,
+        "512-expert Flash-Next on sm_120 128 MiB L2 must select 2048"
+    );
+
+    let overridden_ladder = fit_prefill_chunk(
+        &handle,
+        &targets,
+        poot_graph_plan::DeviceOptions::none_for(&targets),
+        observe_sm120,
+        &options,
+        &shapes(&prompts),
+        PrefillChunkPolicy::Explicit(&candidates),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        overridden_ladder.chunk.get(),
+        8192,
+        "Explicit policy over a multi-element ladder must bypass the LLC cap"
+    );
+
+    let explicit_single = [NonZeroUsize::new(2048).unwrap()];
+    let (explicit_options, explicit_prompts) = cell(2048, 256, 2048);
+    let overridden_single = fit_prefill_chunk(
+        &handle,
+        &targets,
+        poot_graph_plan::DeviceOptions::none_for(&targets),
+        observe_sm120,
+        &explicit_options,
+        &shapes(&explicit_prompts),
+        PrefillChunkPolicy::Explicit(&explicit_single),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(overridden_single.chunk.get(), 2048);
 }

@@ -324,6 +324,25 @@ fn indexed_register_tiled(
     };
     let mut no_state = |_: &mut Emit, _: Local| Vec::new();
     let word_aligned = k.is_multiple_of(lane.per_word());
+    let word_align = if word_aligned && launch.run().is_multiple_of(lane.per_word()) {
+        let k_words = k / lane.per_word();
+        let run_words = launch.run() / lane.per_word();
+        let k_pow = 1usize << k_words.trailing_zeros().min(2);
+        let run_pow = 1usize << run_words.trailing_zeros().min(2);
+        k_pow.min(run_pow)
+    } else {
+        1
+    };
+    let direct_packed_words = layout == WeightLayout::Nk
+        && launch.packed_lds()
+        && (launch.whole_rounds() || launch.b_async_width().is_some())
+        && word_aligned
+        && launch.run().is_multiple_of(lane.per_word())
+        && lane.per_word() == 2
+        && matches!(
+            launch.micro(),
+            crate::microtile::MicroTile::Fragment(tile) if read.weight_stored == Some(tile.dtype)
+        );
     let mut row_run = |e: &mut Emit,
                        step: &[Local],
                        row: Local,
@@ -337,6 +356,10 @@ fn indexed_register_tiled(
         lane.emit_run(e, read.conversions, weight, first, count, word_aligned)
     };
     let (step, weight_read): (&mut ExpertStep<'_>, _) = match layout {
+        WeightLayout::Nk if direct_packed_words => (
+            &mut first_row,
+            TiledWeight::PackedWords { weight, word_align },
+        ),
         WeightLayout::Nk => (&mut first_row, TiledWeight::Rows(&mut row_run)),
         WeightLayout::Kn => (&mut no_state, TiledWeight::Columns { weight, lane }),
     };

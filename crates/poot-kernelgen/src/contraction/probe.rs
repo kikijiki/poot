@@ -48,9 +48,9 @@ fn precision_of(shape: TiledShape) -> OperandPrecision {
 
 /// The body the generator emits for `shape` under `tiling`, with no epilogue (POOT-1505): a packed weight's
 /// contraction (grouped rows: the expert-indexed one), or a dense weight's (grouped rows: the indexed contraction over
-/// a stacked weight). A 16-bit dense weight is staged from bf16 words, a 32-bit one from f32; a 16-bit activation is
-/// stored in the shape's fragment dtype (f16 when it has none). The metadata's values are runtime arguments, not part
-/// of what the compiler allocates.
+/// a stacked weight). A 16-bit dense weight is staged from its stored half dtype (bf16 when unspecified), a 32-bit one
+/// from f32; the activation uses `shape.activation_stored` verbatim. The metadata's values are runtime arguments, not
+/// part of what the compiler allocates.
 pub(crate) fn probe_body(
     shape: TiledShape,
     tiling: RegisterTiling,
@@ -91,18 +91,18 @@ pub(crate) fn probe_body(
                 },
                 super::TiledRead {
                     precision,
-                    activation_stored: (shape.activation_bits == 16)
-                        .then(|| shape.narrowed.unwrap_or(FragmentDtype::F16)),
+                    activation_stored: shape.activation_stored,
                     conversions,
                 },
                 lds_bytes,
             )
         }
-        StagedWeight::Dense { bits } => {
-            let storage = if bits == 16 {
-                BufferStorage::bf16_packed()
-            } else {
-                BufferStorage::f32()
+        StagedWeight::Dense { .. } | StagedWeight::DenseStored(_) => {
+            let storage = match shape.weight {
+                StagedWeight::Dense { bits: 16 }
+                | StagedWeight::DenseStored(FragmentDtype::Bf16) => BufferStorage::bf16_packed(),
+                StagedWeight::DenseStored(FragmentDtype::F16) => BufferStorage::f16_packed(),
+                _ => BufferStorage::f32(),
             };
             if grouped {
                 super::indexed_contraction(
@@ -128,12 +128,12 @@ pub(crate) fn probe_body(
                     TiledExtents {
                         k: shape.k,
                         out_per_block: shape.out_per_block,
+                        split_k: 1,
                     },
                     None,
                     super::TiledRead {
                         precision,
-                        activation_stored: (shape.activation_bits == 16)
-                            .then(|| shape.narrowed.unwrap_or(FragmentDtype::F16)),
+                        activation_stored: shape.activation_stored,
                         conversions,
                     },
                     lds_bytes,

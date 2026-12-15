@@ -480,6 +480,52 @@ pub(super) enum LeafAccess<'a> {
     },
 }
 
+/// Read-only context for [`emit_scalar_leaf_load`].
+pub(super) struct ScalarLeafRead<'a> {
+    pub(super) leaf_addrs: &'a [LeafAddr],
+    pub(super) lanes: &'a [WeightLane],
+    pub(super) conversions: RoundingConversions,
+}
+
+/// Emit one per-row scalar read of broadcast leaf `leaf` (`col_stride == 0`) into `dst`, widening through
+/// `lanes[leaf]` (`f32`, `bf16_packed`, or `f16_packed`).
+pub(super) fn emit_scalar_leaf_load(
+    generator: &'static str,
+    leaf: usize,
+    read: ScalarLeafRead<'_>,
+    dst: Local,
+    al: &mut Alloc,
+    stmts: &mut Vec<Statement>,
+) -> Result<(), KernelGenError> {
+    let Some(&addr) = read.leaf_addrs.get(leaf) else {
+        return Err(KernelGenError::ExceedsBound {
+            generator,
+            what: "scalar leaf index".to_string(),
+            value: leaf,
+            bound: read.leaf_addrs.len().saturating_sub(1),
+        });
+    };
+    if addr.col_stride != 0 {
+        return Err(KernelGenError::Unsupported {
+            request: generator,
+            reason: "RowOp::ScalarLeaf requires a leaf broadcast along the reduction axis (col_stride == 0)",
+        });
+    }
+    let off = match addr.row_base {
+        RowBase::Const(b) => {
+            let off = al.add(Ty::Usize, false);
+            stmts.push(Statement::Assign(
+                Place::local(off),
+                Rvalue::Use(Operand::Const(Constant::Usize(b as u64))),
+            ));
+            off
+        }
+        RowBase::Local(rb) => rb,
+    };
+    stmts.extend(read.lanes[leaf].read(al, read.conversions, local_for_leaf(leaf), off, dst));
+    Ok(())
+}
+
 fn emit_leaf_scalar_load(
     ctx: &FastRowCtx<'_>,
     leaf: usize,
@@ -1676,6 +1722,21 @@ pub(crate) fn fused_row_parallel_views(
                 );
             }
             RowOp::Pointwise { .. } => { /* a Map: recomputed on demand */ }
+            RowOp::ScalarLeaf { leaf } => {
+                let dst = scalar_reg[n + s].unwrap();
+                emit_scalar_leaf_load(
+                    "fused_row_parallel_views",
+                    leaf.index(),
+                    ScalarLeafRead {
+                        leaf_addrs: &leaf_addrs,
+                        lanes: &lanes,
+                        conversions,
+                    },
+                    dst,
+                    &mut al,
+                    &mut pending,
+                )?;
+            }
             RowOp::Reduce { op, input } => {
                 let (init, bop) = match op {
                     RowReduce::Sum => (0.0f32, BinOp::Add),

@@ -502,6 +502,7 @@ fn the_fragment_selected_attention_validates_preconditions_and_verifies_ir() {
                     q: q_op,
                     k_chunk,
                     v_chunk,
+                    pipeline: kg::StagePipeline::Single,
                 },
             },
             precision: poot_graph_ir::OperandPrecision::Narrow(dtype),
@@ -715,8 +716,9 @@ fn the_fragment_selected_attention_validates_preconditions_and_verifies_ir() {
         "MaskKind::Blocks fragment body must bound block index by lk.div_ceil(ratio) before multiplication"
     );
 
-    // `poot_kernel_ir::interp::run` rejects `WmmaLoadLds` by design (`interp.rs:882`); live fragment behavioral
-    // execution runs on Raw Vulkan, ROCm, and PTX via `assert_narrow_selected_attention_on_device`.
+    // `poot_kernel_ir::interp::run` executes layout-independent `WmmaLoadLds`/`WmmaStoreLds`, so the Opaque
+    // fragment selected-attention body runs end-to-end on the reference interpreter: with uniform `V = 1.0`,
+    // the softmax-weighted average over selected block 0 equals `1.0` at every output coordinate.
     let mut tiny_spec = make_spec(
         1,
         64,
@@ -739,19 +741,14 @@ fn the_fragment_selected_attention_validates_preconditions_and_verifies_ir() {
         Buffer::from_i32s(&[3]),
         Buffer::from_f32s(&vec![0.0; 12 * 64]),
     ];
-    let err = run(&tiny.body, [1, 1, 1], &mut tiny_bufs).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            poot_kernel_ir::interp::InterpError::Fault {
-                fault: poot_kernel_ir::interp::Fault::Unsupported {
-                    statement: "WmmaLoadLds"
-                },
-                ..
-            }
-        ),
-        "expected WmmaLoadLds refusal from interpreter, got {err}"
-    );
+    run(&tiny.body, [1, 1, 1], &mut tiny_bufs).expect("tiny Opaque fragment executes in interp");
+    let out = tiny_bufs[5].to_f32s().expect("f32 output");
+    for (i, &v) in out.iter().enumerate() {
+        assert!(
+            (v - 1.0).abs() <= 1e-5,
+            "tiny fragment output[{i}] = {v}, expected 1.0"
+        );
+    }
 }
 
 /// POOT-1353: the Flash-Next fragment selected-attention body (`hq = 24, n_rep = 12, dk = 256, dv = 256, ratio = 4,
@@ -809,6 +806,7 @@ fn the_fragment_selected_attention_lowers_to_wmma_ptx_and_coopmat_spirv() {
                 q: kg::QOperand::Staged,
                 k_chunk: 128,
                 v_chunk: 16,
+                pipeline: kg::StagePipeline::Single,
             },
         },
         precision: poot_graph_ir::OperandPrecision::Narrow(poot_target::FragmentDtype::F16),

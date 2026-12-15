@@ -50,6 +50,16 @@ const NVPTX_ROWS_PER_FRAGMENT: usize = 2;
 /// Columns one lane owns per 16x16 fragment under [`LaneMap::NvptxM16N8K16`] (`2*tid + {0, 1, 8, 9}`).
 const NVPTX_COLS_PER_FRAGMENT: usize = 4;
 
+/// Shared-memory staging pipeline depth for fragment-tiled contractions and attention.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StagePipeline {
+    /// 1x staged LDS buffer; next round prefetched in lane registers across multiplies.
+    #[default]
+    Single,
+    /// 2-stage shared-memory ring fed by `Statement::AsyncCopyGlobalToLds` (`cp.async`).
+    DoubleAsync,
+}
+
 /// The inner product step a tiled schedule runs, one implementation per kind of arithmetic unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MicroTile {
@@ -211,6 +221,8 @@ pub(crate) struct Staged {
     /// Element offset within `array` (in `array`'s declared element type: elements of `staged_ty`, or `u32` words
     /// when `packed_u32` is true).
     pub(crate) offset: usize,
+    /// Optional runtime element/word offset added to `offset` (used by 2-stage async rings to select stage 0/1).
+    pub(crate) dynamic_offset: Option<Local>,
     pub(crate) stride: usize,
     pub(crate) major: StagedMajor,
     /// Whether `array` is a `Ty::U32` word pool holding pairs of 2-byte staged elements (`X`-major, even `stride`
@@ -224,6 +236,7 @@ impl Staged {
         Self {
             array,
             offset: 0,
+            dynamic_offset: None,
             stride,
             major: StagedMajor::K,
             packed_u32: false,
@@ -235,6 +248,7 @@ impl Staged {
         Self {
             array,
             offset: 0,
+            dynamic_offset: None,
             stride,
             major: StagedMajor::X,
             packed_u32: false,
@@ -247,10 +261,17 @@ impl Staged {
         Self {
             array,
             offset: word_offset,
+            dynamic_offset: None,
             stride,
             major: StagedMajor::X,
             packed_u32: true,
         }
+    }
+
+    /// Attach a runtime element/word offset (uniform across the workgroup) to this staged tile.
+    pub(crate) const fn with_dynamic_offset(mut self, offset: Local) -> Self {
+        self.dynamic_offset = Some(offset);
+        self
     }
 }
 
@@ -1275,10 +1296,16 @@ impl FragmentTile {
                         }
                     };
                     let within = bin(e, Ty::Usize, BinOp::Add, copy(by_x), k_words);
-                    if operand.offset == 0 {
+                    let with_static = if operand.offset == 0 {
                         within
                     } else {
                         bin(e, Ty::Usize, BinOp::Add, copy(within), cu(operand.offset))
+                    };
+                    match operand.dynamic_offset {
+                        None => with_static,
+                        Some(dyn_off) => {
+                            bin(e, Ty::Usize, BinOp::Add, copy(with_static), copy(dyn_off))
+                        }
                     }
                 } else {
                     let within = match operand.major {
@@ -1291,10 +1318,16 @@ impl FragmentTile {
                             bin(e, Ty::Usize, BinOp::Add, copy(by_k), copy(x))
                         }
                     };
-                    if operand.offset == 0 {
+                    let with_static = if operand.offset == 0 {
                         within
                     } else {
                         bin(e, Ty::Usize, BinOp::Add, copy(within), cu(operand.offset))
+                    };
+                    match operand.dynamic_offset {
+                        None => with_static,
+                        Some(dyn_off) => {
+                            bin(e, Ty::Usize, BinOp::Add, copy(with_static), copy(dyn_off))
+                        }
                     }
                 };
                 let fragment = e.fresh(

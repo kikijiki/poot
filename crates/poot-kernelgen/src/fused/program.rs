@@ -156,6 +156,13 @@ pub enum RowOp {
         /// The row value reduced.
         input: FusedInput,
     },
+    /// A per-row scalar read of a leaf whose last axis is broadcast (`col_stride == 0`), widened through the
+    /// leaf's [`RowKernel::leaf_storage`] lane once per row (e.g. a contraction epilogue bias or residual read
+    /// after Split-K partial reduction).
+    ScalarLeaf {
+        /// The broadcast leaf to read once per row.
+        leaf: LeafId,
+    },
 }
 
 /// A request's identity hashes its `f32` literal by bit pattern, so `-0.0` and every NaN payload are different
@@ -241,7 +248,7 @@ impl RowKernel {
         match value {
             RowValue::Step(step) => match &self.steps[step.index()] {
                 RowOp::Pointwise { op, .. } => narrow_store(*op),
-                RowOp::Reduce { .. } => None,
+                RowOp::Reduce { .. } | RowOp::ScalarLeaf { .. } => None,
             },
             RowValue::Leaf(_) => None,
         }
@@ -254,7 +261,7 @@ impl RowKernel {
         let mut kind = vec![RowKind::Row; n + self.steps.len()];
         for (s, step) in self.steps.iter().enumerate() {
             kind[n + s] = match step {
-                RowOp::Reduce { .. } => RowKind::Scalar,
+                RowOp::Reduce { .. } | RowOp::ScalarLeaf { .. } => RowKind::Scalar,
                 RowOp::Pointwise { inputs, .. } => {
                     let any_row = inputs.iter().any(|i| match i {
                         FusedInput::Leaf(_) => true,

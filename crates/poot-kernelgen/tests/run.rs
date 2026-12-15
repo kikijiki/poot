@@ -799,7 +799,7 @@ fn indexed_tiling((m, k, n, experts): (usize, usize, usize, usize)) -> kg::Sched
         },
         narrowed: None,
         weight: kg::StagedWeight::Dense { bits: 32 },
-        activation_bits: 32,
+        activation_stored: None,
     };
     let block = kg::RegisterTiling::grouped_block(&[shape(0)], &caps).expect("a block");
     kg::RegisterTiling::choose(shape(block), &caps).schedule()
@@ -1439,7 +1439,7 @@ fn batched_dense_tiled_epilogue_is_bit_exact_against_the_unfused_chain() {
             weight: kg::StagedWeight::Dense {
                 bits: kg::DenseTiledWeight::KnF32.bits(),
             },
-            activation_bits: 32,
+            activation_stored: None,
         },
         &caps,
     );
@@ -2239,7 +2239,7 @@ fn dense_tiled(
             weight: kg::StagedWeight::Dense {
                 bits: weight.bits(),
             },
-            activation_bits: 32,
+            activation_stored: None,
         },
         caps,
     );

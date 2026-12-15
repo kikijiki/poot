@@ -20,7 +20,7 @@ use poot_kernelgen::{
     ContractionSpec, DELTA_CHUNK_MIN_LDS_BYTES, DELTA_CHUNK_MIN_WORKGROUP, DELTA_CHUNK_SIZE,
     DeltaChunkSpec, DeltaChunkStage, DenseTiledContraction, DenseTiledWeight, Epilogue,
     EpilogueInput, EpilogueLeaf, EpilogueStep, FloatOp, FusedScalarOp, KernelRequest, Schedule,
-    StagedWeight, TiledRows, TiledShape, TriMask, WeightLayout, activation_bits,
+    StagedWeight, TiledRows, TiledShape, TriMask, WeightLayout,
 };
 use poot_target::{Backend, BufferStorage, DeviceCaps, FragmentShape, Queried, SubgroupSupport};
 
@@ -197,10 +197,13 @@ pub(super) fn try_plan(
             },
             rows: TiledRows::Dense,
             narrowed: Some(fragment_dtype),
-            weight: StagedWeight::Dense {
-                bits: weight.bits(),
+            weight: match weight {
+                DenseTiledWeight::Nk(storage) => StagedWeight::of_dense(storage),
+                DenseTiledWeight::KnF32 => StagedWeight::Dense {
+                    bits: weight.bits(),
+                },
             },
-            activation_bits: activation_bits(None),
+            activation_stored: None,
         };
         let (tiling, tiled_dispatches) = match register_tiled_launch(site, shape, caps) {
             Ok(pair) => pair,

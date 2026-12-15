@@ -96,11 +96,11 @@ pub use fused::{
     RowReduce, RowValue, ScalarStep, StepId,
 };
 pub use helpers::{BodyLimits, Layout, WeightLayout};
-pub use microtile::{FragmentTile, LaneRows, MicroCols};
+pub use microtile::{FragmentTile, LaneRows, MicroCols, StagePipeline};
 pub use packed::{
     PackedKernelOp, PackedKernelSpec, PackedRunSharing, packed_gemv_body_cost, packed_run_sharing,
 };
-pub use precision::{activation_bits, dense_value_bits};
+pub use precision::dense_value_bits;
 #[cfg(any(test, feature = "test-support"))]
 pub use {
     contraction::{CostFit, CostTerms, fit_cost_ratios},

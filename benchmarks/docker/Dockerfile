@@ -75,8 +75,10 @@ RUN curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /us
        > /etc/apt/sources.list.d/llvm.list \
     && apt-get update && apt-get install -y --no-install-recommends llvm-22 \
     && ln -sf /usr/lib/llvm-22/bin/llc /usr/local/bin/llc \
+    && ln -sf /usr/lib/llvm-22/bin/opt /usr/local/bin/opt \
     && rm -rf /var/lib/apt/lists/*
-ENV POOT_LLC=/usr/lib/llvm-22/bin/llc
+ENV POOT_LLC=/usr/lib/llvm-22/bin/llc \
+    POOT_OPT=/usr/lib/llvm-22/bin/opt
 
 # CUDA 13.0 toolkit pieces next to the 12.6 runtime base. vLLM 0.22.1 is a cu130 wheel; its DeepGEMM FP8 GEMMs
 # JIT-compile with nvcc at the first FP8 layer and die with "std::filesystem::exists(nvcc_path)" (POOT-1184 run 2)

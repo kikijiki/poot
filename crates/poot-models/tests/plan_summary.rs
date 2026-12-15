@@ -158,20 +158,27 @@ fn attention_detail(eqn: &Eqn, choice: &KernelChoice, dispatch: &Dispatch) -> St
                     score,
                     out,
                     q,
+                    pipeline,
                     ..
                 },
             ..
-        } => format!(
-            "tiled(br={br} bc={bc} fragment={dtype:?} q={q:?} score={}x{}w{}x{}f out={}x{}w{}x{}f)",
-            score.waves_m,
-            score.waves_n,
-            score.rows,
-            score.cols,
-            out.waves_m,
-            out.waves_n,
-            out.rows,
-            out.cols
-        ),
+        } => {
+            let async_tag = match pipeline {
+                poot_kernelgen::StagePipeline::Single => "",
+                poot_kernelgen::StagePipeline::DoubleAsync => ":async",
+            };
+            format!(
+                "tiled(br={br} bc={bc} fragment={dtype:?} q={q:?} score={}x{}w{}x{}f out={}x{}w{}x{}f{async_tag})",
+                score.waves_m,
+                score.waves_n,
+                score.rows,
+                score.cols,
+                out.waves_m,
+                out.waves_n,
+                out.rows,
+                out.cols
+            )
+        }
     };
     format!(
         "schedule={schedule} lanes={lanes} lds={} key={key} bound={bound}",

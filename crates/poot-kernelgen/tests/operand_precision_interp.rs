@@ -168,7 +168,7 @@ fn run_dense_tiled(
             weight: kg::StagedWeight::Dense {
                 bits: kg::DenseTiledWeight::Nk(storage).bits(),
             },
-            activation_bits: 32,
+            activation_stored: None,
         },
         caps,
     )

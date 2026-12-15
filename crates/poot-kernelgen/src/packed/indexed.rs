@@ -1005,7 +1005,7 @@ mod tests {
                     },
                     narrowed: Some(dtype),
                     weight: StagedWeight::Packed(format),
-                    activation_bits: crate::activation_bits(Some(dtype)),
+                    activation_stored: Some(dtype),
                 };
                 let frag = RegisterTiling::choose(shape, &caps).schedule();
                 assert!(

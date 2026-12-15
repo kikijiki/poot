@@ -83,6 +83,9 @@ fn measure_device_caps(dev: sys::CUdevice) -> Result<poot_target::DeviceCaps, Pt
             shared_memory_per_block_optin: attr(
                 Attr::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
             )?,
+            shared_memory_per_multiprocessor: attr(
+                Attr::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
+            )?,
             max_grid: [
                 attr(Attr::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X)?,
                 attr(Attr::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y)?,
@@ -163,6 +166,7 @@ fn measure_pci_address(dev: sys::CUdevice) -> poot_target::Queried<poot_target::
 struct CudaAttributes {
     shared_memory_per_block: u32,
     shared_memory_per_block_optin: u32,
+    shared_memory_per_multiprocessor: u32,
     max_grid: [u32; 3],
     max_block: [u32; 3],
     max_threads_per_block: u32,
@@ -208,6 +212,10 @@ fn caps_from_attributes(total_memory: u64, attrs: &CudaAttributes) -> poot_targe
             attrs.compute_capability_major,
             attrs.compute_capability_minor,
         ),
+        async_global_to_lds: attrs.compute_capability_major >= 8,
+        lds_bytes_per_compute_unit: (attrs.shared_memory_per_multiprocessor > 0)
+            .then(|| u64::from(attrs.shared_memory_per_multiprocessor))
+            .map_or(poot_target::Queried::Unknown, poot_target::Queried::Known),
     }
 }
 
@@ -1331,6 +1339,7 @@ mod caps_tests {
         CudaAttributes {
             shared_memory_per_block: 11_111,
             shared_memory_per_block_optin: 11_110,
+            shared_memory_per_multiprocessor: 102_400,
             max_grid: [22, 33, 44],
             max_block: [55, 66, 77],
             max_threads_per_block: 88,
@@ -1407,6 +1416,22 @@ mod caps_tests {
             ..sm120
         };
         assert_eq!(caps_from_attributes(1, &no_optin).lds_bytes, 49_152);
+        let sm120_caps = caps_from_attributes(1, &sm120);
+        assert!(sm120_caps.async_global_to_lds);
+        assert_eq!(
+            sm120_caps.lds_bytes_per_compute_unit,
+            poot_target::Queried::Known(102_400)
+        );
+        let pre_ampere = CudaAttributes {
+            shared_memory_per_multiprocessor: 0,
+            ..sentinel(7)
+        };
+        let pre_caps = caps_from_attributes(1, &pre_ampere);
+        assert!(!pre_caps.async_global_to_lds);
+        assert_eq!(
+            pre_caps.lds_bytes_per_compute_unit,
+            poot_target::Queried::Unknown
+        );
     }
 
     /// POOT-1486: a device's performance figures follow its compute capability: the one measured part (sm_120)

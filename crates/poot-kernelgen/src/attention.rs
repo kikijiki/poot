@@ -59,6 +59,7 @@ use crate::data_movement::Cfg;
 use crate::emit::{copy as copy_local, cu};
 use crate::fused::emit_tanh;
 use crate::helpers::{copy, elem, ld, slice_dtype, slice_f32};
+use crate::microtile::StagePipeline;
 use crate::precision::require_exact;
 use poot_graph_ir::{FragmentDtype, OperandPrecision};
 use poot_target::RoundingConversions;
@@ -530,6 +531,9 @@ pub enum AttentionMicro {
         k_chunk: usize,
         /// Keys of `V` staged into workgroup memory per pass of `P V` (a multiple of 16 dividing `bc`).
         v_chunk: usize,
+        /// Shared-memory staging pipeline depth (`Single` shared KV array, or `DoubleAsync` disjoint K/V
+        /// arrays with 3-barrier overlapped `K[blk + 1]` `cp.async`).
+        pipeline: StagePipeline,
     },
 }
 

@@ -1,8 +1,8 @@
 //! The `Wmma*` statements: the one definition of what a matrix fragment holds and computes.
 //!
 //! A fragment's value is its whole logical tile. How a target spreads it over lanes and registers is its
-//! layout, which only [`Statement::WmmaElemRead`](crate::Statement::WmmaElemRead), its write and the LDS forms
-//! can see, so those stay refused by name. A one-core fragment ([`FragmentHolder::Core`]) belongs to the one
+//! layout, which only [`Statement::WmmaElemRead`](crate::Statement::WmmaElemRead) and its write can see, so
+//! those stay refused by name. A one-core fragment ([`FragmentHolder::Core`]) belongs to the one
 //! thread that runs its ops; a subgroup-held one ([`FragmentHolder::Subgroup`]) is run by the lanes of one
 //! collective together ([`Workgroup::exchange`]), each of which then holds the same tile.
 //!
@@ -14,8 +14,18 @@
 //! [`FragmentHolder::Core`]: crate::FragmentHolder::Core
 //! [`FragmentHolder::Subgroup`]: crate::FragmentHolder::Subgroup
 
-use super::{Cell, Fault, Lane, Scalar, Value, Workgroup};
-use crate::{FragmentRole, FragmentTy, Local, Place, Ty, WmmaDtype};
+use poot_tensor::float::{bf16_to_f32, f16_to_f32};
+
+use super::{Cell, Fault, Lane, Scalar, Value, Workgroup, element, put};
+use crate::{FragmentMajor, FragmentRole, FragmentTy, Local, Operand, Place, Ty, WmmaDtype};
+
+/// Workgroup-local tile address for [`Workgroup::wmma_load_lds`] and [`Workgroup::wmma_store_lds`].
+pub(super) struct LdsTile<'a> {
+    pub(super) array: u8,
+    pub(super) base: &'a Operand,
+    pub(super) major: FragmentMajor,
+    pub(super) stride: u32,
+}
 
 /// One fragment's logical tile.
 #[derive(Clone, Debug)]
@@ -157,6 +167,156 @@ impl Workgroup<'_> {
             for col in 0..source.cols {
                 let cell = tile_cell(start, row, col, stride)?;
                 self.store(lane, &cell, Value::Scalar(source.at(row, col)?))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `WmmaLoadLds`: load a logical fragment tile from workgroup-local `lds_tile` (`array`, `base`, `major`,
+    /// `stride` elements between rows (`Row`) or columns (`Col`)). Supports both typed arrays
+    /// (`F16`/`BF16`/`F32`) and packed `U32` word pools.
+    pub(super) fn wmma_load_lds(
+        &self,
+        lane: &mut Lane,
+        role: FragmentRole,
+        lds_tile: LdsTile<'_>,
+        dst: Local,
+    ) -> Result<(), Fault> {
+        let LdsTile {
+            array,
+            base,
+            major,
+            stride,
+        } = lds_tile;
+        let (fragment, rows, cols) = extents(self.body.local_ty(dst))?;
+        let base_idx = self.index_operand(lane, base)?;
+        let lds_ty = &self.body.workgroup_locals[array as usize].elem_ty;
+        let lds = &self.lds[array as usize];
+        let stride = stride as usize;
+        let mut elements = Vec::with_capacity(rows * cols);
+        for row in 0..rows {
+            for col in 0..cols {
+                let (outer, inner) = match major {
+                    FragmentMajor::Row => (row, col),
+                    FragmentMajor::Col => (col, row),
+                };
+                let scalar = match (role, lds_ty) {
+                    (FragmentRole::Matrix(_), Ty::U32) => {
+                        let word_idx = outer
+                            .checked_mul(stride / 2)
+                            .and_then(|o| o.checked_add(inner / 2))
+                            .and_then(|o| base_idx.checked_add(o))
+                            .ok_or(Fault::IllTyped {
+                                invariant: "a fragment tile's index overflows",
+                            })?;
+                        let Scalar::U32(word) = element(lds, "workgroup array", word_idx)? else {
+                            return Err(Fault::IllTyped {
+                                invariant: "packed fragment LDS holds u32 words",
+                            });
+                        };
+                        let half_bits = ((word >> ((inner & 1) * 16)) & 0xffff) as u16;
+                        match fragment.dtype {
+                            WmmaDtype::F16 => Scalar::F16(f16_to_f32(half_bits)),
+                            WmmaDtype::Bf16 => Scalar::BF16(bf16_to_f32(half_bits)),
+                        }
+                    }
+                    (FragmentRole::Accumulator, Ty::U32) => {
+                        let word_idx = outer
+                            .checked_mul(stride)
+                            .and_then(|o| o.checked_add(inner))
+                            .and_then(|o| base_idx.checked_add(o))
+                            .ok_or(Fault::IllTyped {
+                                invariant: "a fragment tile's index overflows",
+                            })?;
+                        let Scalar::U32(word) = element(lds, "workgroup array", word_idx)? else {
+                            return Err(Fault::IllTyped {
+                                invariant: "aliased accumulator LDS holds u32 words",
+                            });
+                        };
+                        Scalar::F32(f32::from_bits(word))
+                    }
+                    _ => {
+                        let elem_idx = outer
+                            .checked_mul(stride)
+                            .and_then(|o| o.checked_add(inner))
+                            .and_then(|o| base_idx.checked_add(o))
+                            .ok_or(Fault::IllTyped {
+                                invariant: "a fragment tile's index overflows",
+                            })?;
+                        let value = element(lds, "workgroup array", elem_idx)?;
+                        let reads_role = match role {
+                            FragmentRole::Matrix(_) => matches!(
+                                (fragment.dtype, value),
+                                (WmmaDtype::Bf16, Scalar::BF16(_))
+                                    | (WmmaDtype::F16, Scalar::F16(_))
+                            ),
+                            FragmentRole::Accumulator => matches!(value, Scalar::F32(_)),
+                        };
+                        if !reads_role {
+                            return Err(Fault::IllTyped {
+                                invariant: "a fragment LDS load reads elements of its operand dtype or f32",
+                            });
+                        }
+                        value
+                    }
+                };
+                elements.push(scalar);
+            }
+        }
+        lane.locals[dst.index as usize] = Some(Value::Fragment(Tile {
+            rows,
+            cols,
+            elements,
+        }));
+        Ok(())
+    }
+
+    /// `WmmaStoreLds`: store the `f32` accumulator `src` to workgroup-local `lds_tile` (`F32` or aliased `U32`).
+    pub(super) fn wmma_store_lds(
+        &mut self,
+        lane: &Lane,
+        lds_tile: LdsTile<'_>,
+        src: Local,
+    ) -> Result<(), Fault> {
+        let LdsTile {
+            array,
+            base,
+            major,
+            stride,
+        } = lds_tile;
+        let base_idx = self.index_operand(lane, base)?;
+        let lds_ty = self.body.workgroup_locals[array as usize].elem_ty.clone();
+        let source = fragment_of(lane, src)?.clone();
+        let stride = stride as usize;
+        for row in 0..source.rows {
+            for col in 0..source.cols {
+                let (outer, inner) = match major {
+                    FragmentMajor::Row => (row, col),
+                    FragmentMajor::Col => (col, row),
+                };
+                let elem_idx = outer
+                    .checked_mul(stride)
+                    .and_then(|o| o.checked_add(inner))
+                    .and_then(|o| base_idx.checked_add(o))
+                    .ok_or(Fault::IllTyped {
+                        invariant: "a fragment tile's index overflows",
+                    })?;
+                let value = source.value_at(row, col)?;
+                let scalar = match lds_ty {
+                    Ty::F32 => Scalar::F32(value),
+                    Ty::U32 => Scalar::U32(value.to_bits()),
+                    _ => {
+                        return Err(Fault::IllTyped {
+                            invariant: "a fragment LDS store targets an f32 or u32 workgroup array",
+                        });
+                    }
+                };
+                put(
+                    &mut self.lds[array as usize],
+                    "workgroup array",
+                    elem_idx,
+                    scalar,
+                )?;
             }
         }
         Ok(())

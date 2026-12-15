@@ -25,6 +25,14 @@ pub const REGISTER_LANE_EDGE_WIDE: u32 = 16;
 /// [`PerfCalibration::PORTABLE`]'s figure, and every measured entry's until its device is swept.
 pub const PORTABLE_ATTENTION_SPLIT_MIN_STEPS: u32 = 4;
 
+/// Last-level cache (Infinity Cache / MALL) capacity of Strix Halo (gfx1151, Radeon 8060S), in bytes: 32 MiB
+/// (AMD RDNA3.5 Strix Halo hardware specification).
+pub const STRIX_HALO_LLC_BYTES: u64 = 32 << 20;
+
+/// Last-level (L2) cache capacity of the RTX PRO 6000 Blackwell Server (compute capability 12.0), in bytes:
+/// 128 MiB (NVIDIA Blackwell GB202 / RTX PRO 6000 Blackwell hardware specification).
+pub const SM_120_LLC_BYTES: u64 = 128 << 20;
+
 /// The lanes of one wave64, the widest wave poot targets: the grain of a tiled attention's workgroup width, which
 /// is whole waves of the widest wave so it runs on every device.
 pub(crate) const WAVE_LANES: u32 = 64;
@@ -272,6 +280,10 @@ pub struct PerfCalibration {
     /// The fewest steps of a clustered attention walk a split-KV share takes: the floor of a share is `clusters`
     /// times this many keys. A ranking figure: a smaller floor splits a short cache into more workgroups.
     pub attention_split_min_steps: u32,
+    /// Last-level cache (L2 / Infinity Cache) capacity in bytes for this calibrated device when documented or
+    /// measured (`STRIX_HALO_*`: 32 MiB Infinity Cache; `SM_120`: calibrated RTX PRO 6000 Blackwell 128 MiB L2);
+    /// `None` when unknown (unmeasured devices or uncalibrated compute capabilities such as `SM_89` and `SM_86`).
+    pub llc_bytes: Option<u64>,
 }
 
 impl PerfCalibration {
@@ -284,6 +296,7 @@ impl PerfCalibration {
         cost: PORTABLE_COST_RATIOS,
         attention_key_blocks: &STRIX_HALO_ATTENTION_KEY_BLOCKS,
         attention_split_min_steps: PORTABLE_ATTENTION_SPLIT_MIN_STEPS,
+        llc_bytes: None,
     };
 
     /// Strix Halo (gfx1151) through HSA (ROCm): the device the Gemv figures were measured on, with the cost ratios
@@ -295,6 +308,7 @@ impl PerfCalibration {
         cost: STRIX_HALO_HSA_COST_RATIOS,
         attention_key_blocks: &STRIX_HALO_ATTENTION_KEY_BLOCKS,
         attention_split_min_steps: PORTABLE_ATTENTION_SPLIT_MIN_STEPS,
+        llc_bytes: Some(STRIX_HALO_LLC_BYTES),
     };
 
     /// Strix Halo (gfx1151) behind RADV (wgpu, raw Vulkan): the same silicon and Gemv figures, but the cost ratios
@@ -306,6 +320,7 @@ impl PerfCalibration {
         cost: Self::PORTABLE.cost,
         attention_key_blocks: &STRIX_HALO_ATTENTION_KEY_BLOCKS,
         attention_split_min_steps: PORTABLE_ATTENTION_SPLIT_MIN_STEPS,
+        llc_bytes: Some(STRIX_HALO_LLC_BYTES),
     };
 
     /// The RTX PRO 6000 Blackwell Server (compute capability 12.0). Measured for the packed Gemv run (POOT-1405), the
@@ -327,6 +342,7 @@ impl PerfCalibration {
         },
         attention_key_blocks: Self::PORTABLE.attention_key_blocks,
         attention_split_min_steps: PORTABLE_ATTENTION_SPLIT_MIN_STEPS,
+        llc_bytes: Some(SM_120_LLC_BYTES),
     };
 
     /// The RTX 4090 (compute capability 8.9). Measured for the Gemv's direct value and per-dot-product cost
@@ -339,6 +355,7 @@ impl PerfCalibration {
         cost: SM_89_COST_RATIOS,
         attention_key_blocks: Self::PORTABLE.attention_key_blocks,
         attention_split_min_steps: PORTABLE_ATTENTION_SPLIT_MIN_STEPS,
+        llc_bytes: None,
     };
 
     /// The RTX 3090 and A5000 (compute capability 8.6). Nobody identified a cost ratio on it (POOT-1605 ran POOT-1602's
@@ -352,6 +369,7 @@ impl PerfCalibration {
         cost: PORTABLE_COST_RATIOS,
         attention_key_blocks: Self::PORTABLE.attention_key_blocks,
         attention_split_min_steps: PORTABLE_ATTENTION_SPLIT_MIN_STEPS,
+        llc_bytes: None,
     };
 }
 
@@ -908,6 +926,16 @@ mod tests {
             value: 2.0,
             source: "NVIDIA datasheets, FP16 Tensor Core with FP32 accumulate, dense, over non-Tensor FP32: RTX 3090 (GA102 whitepaper) 71 over 35.6; RTX 4090 (Ada whitepaper) 165.2 over 82.6; RTX 5090 209.5 over 104.8. The floor over the parts of sm_86, sm_89 and sm_120: A40 (149.7 over 37.4) and L40S (362 over 91.6) run 4x",
         },
+        Provenance {
+            name: "STRIX_HALO_LLC_BYTES",
+            value: (32u64 << 20) as f64,
+            source: "AMD Strix Halo (gfx1151, Radeon 8060S) hardware specification: 32 MiB Infinity Cache (MALL); POOT-1757 Vulkan prefill chunk cliff between 512 (1,061.8 ms) and 1024 (1,200.9 ms)",
+        },
+        Provenance {
+            name: "SM_120_LLC_BYTES",
+            value: (128u64 << 20) as f64,
+            source: "NVIDIA RTX PRO 6000 Blackwell Server (compute capability 12.0, GB202) hardware specification: 128 MiB L2 cache",
+        },
     ];
 
     /// The provenance entry named `name`, whose value is `value` and whose source is stated.
@@ -983,6 +1011,7 @@ mod tests {
                 cost: _,
                 attention_key_blocks,
                 attention_split_min_steps,
+                llc_bytes: _,
             } = entry;
             assert_provenance(
                 "PORTABLE_ATTENTION_SPLIT_MIN_STEPS",
@@ -1165,6 +1194,32 @@ mod tests {
         assert_provenance("SM80_MATRIX_FMA_RATE", SM80_MATRIX_FMA_RATE);
         assert_provenance("SM90_MATRIX_FMA_RATE", SM90_MATRIX_FMA_RATE);
         assert_provenance("GEFORCE_MATRIX_FMA_RATE", GEFORCE_MATRIX_FMA_RATE);
+        assert_provenance(
+            "STRIX_HALO_LLC_BYTES",
+            PerfCalibration::STRIX_HALO_HSA
+                .llc_bytes
+                .expect("Strix Halo HSA records 32 MiB Infinity Cache") as f64,
+        );
+        assert_eq!(
+            PerfCalibration::STRIX_HALO_VULKAN.llc_bytes,
+            Some(STRIX_HALO_LLC_BYTES),
+            "Strix Halo Vulkan shares the 32 MiB Infinity Cache"
+        );
+        assert_provenance(
+            "SM_120_LLC_BYTES",
+            PerfCalibration::SM_120
+                .llc_bytes
+                .expect("SM_120 records 128 MiB L2") as f64,
+        );
+        assert_eq!(
+            (
+                PerfCalibration::PORTABLE.llc_bytes,
+                PerfCalibration::SM_89.llc_bytes,
+                PerfCalibration::SM_86.llc_bytes,
+            ),
+            (None, None, None),
+            "uncalibrated or unmeasured entries (PORTABLE, SM_89, SM_86) leave llc_bytes unknown; SM_120 carries the calibrated RTX PRO 6000 Blackwell 128 MiB figure"
+        );
         claimed(&[
             "REGISTER_LANE_EDGE",
             "REGISTER_LANE_EDGE_WIDE",
@@ -1218,6 +1273,8 @@ mod tests {
             "SM_86_GEMV_DEPENDENT_ISSUE_CYCLES",
             "SM_86_89_GEMV_ISSUE_PER_CYCLE",
             "SM_86_89_GEMV_RESIDENT_LANES",
+            "STRIX_HALO_LLC_BYTES",
+            "SM_120_LLC_BYTES",
         ]);
     }
 

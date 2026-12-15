@@ -223,7 +223,12 @@ fn strix_halo_vulkan_qwen3_4b_prefill_selects_fragment_tiled() {
                 }
             };
             match schedule {
-                Schedule::FragmentTiled { .. } => {
+                Schedule::FragmentTiled { pipeline, .. } => {
+                    assert_eq!(
+                        pipeline,
+                        poot_kernelgen::StagePipeline::Single,
+                        "Strix Halo Vulkan must stay on StagePipeline::Single"
+                    );
                     fragment_tiled += 1;
                     if schedule.output_tile() == Some((128, 128)) {
                         fragment_128x128 += 1;
@@ -252,4 +257,289 @@ fn strix_halo_vulkan_qwen3_4b_prefill_selects_fragment_tiled() {
          got {fragment_128x128} of {fragment_tiled}"
     );
     assert_eq!(gemv, 1, "expected only the 1-row lm_head on Gemv");
+}
+
+/// POOT-1762 (`SC-001`, W4-7 Split-K): on 188-SM `sm_120` caps (`ptx_sm120`), small-`N` (`N <= 512`, large `K`,
+/// `M >= 128`) `DenseTiled` projections launch `>= 128` CTAs via Split-K (accompanied by a Stage-2 `RowSpec::Fused`
+/// reduction over an FP32 partial scratch buffer, with the epilogue never running per partial slice).
+///
+/// Mutation: disable Split-K when `grid < CUs / 2` in `crates/poot-graph-plan/src/planner/matmul.rs`
+/// (`choose_split_k`); small-`N` dispatches drop back to 4..64 CTAs and the `>= 128` CTA assertions fail.
+#[test]
+fn sm120_small_n_dense_tiled_launches_at_least_128_ctas_via_split_k() {
+    use poot_graph_ir::{
+        Builder, ElementwiseBinOp, ElementwiseUnOp, MatmulPrecision, OpKind, TensorType,
+    };
+    use poot_graph_plan::{CompileLimits, CompileOptions, Plan, Target, compile};
+    use poot_kernelgen::{ContractionSpec, DenseTiledContraction, RowSpec};
+    use poot_target::Backend;
+    use poot_tensor::DType;
+
+    let sm120 = Target::Gpu {
+        backend: Backend::Nvptx,
+        caps: poot_test_util::device_caps::ptx_sm120(),
+    };
+
+    // Cover representative small-N prefill projections (GDN gates N=48, KV/small heads N=128/256, MoE router N=512)
+    // across M >= 128, large K, both Narrow (FragmentTiled) and Exact (RegisterTiled), plain and with fused epilogue.
+    let cases = [
+        (
+            "gdn_gate_m128_n48_k2560",
+            128usize,
+            2560usize,
+            48usize,
+            true,
+            true,
+        ),
+        ("gdn_gate_m512_n48_k5120", 512, 5120, 48, true, true),
+        ("gdn_gate_m1024_n48_k5120", 1024, 5120, 48, true, true),
+        ("small_proj_m128_n128_k2560", 128, 2560, 128, false, true),
+        ("small_proj_m128_n256_k2560", 128, 2560, 256, false, true),
+        ("moe_router_m128_n512_k2560", 128, 2560, 512, false, true),
+        ("moe_router_m1024_n512_k2560", 1024, 2560, 512, true, false),
+    ];
+
+    for precision in [MatmulPrecision::Narrow, MatmulPrecision::Exact] {
+        let options = CompileOptions::new(CompileLimits::STANDARD).with_matmul_precision(precision);
+        for (label, m, k, n, with_epilogue, must_split_k) in cases {
+            let b = Builder::for_tests();
+            let x = b.constant("x", TensorType::f32(vec![1, m, k])).unwrap();
+            let w = b
+                .constant("w", TensorType::new(vec![n, k], DType::BF16))
+                .unwrap();
+            let w_f32 = b.cast(w, DType::F32).unwrap();
+            let w_t = b.transpose(w_f32, vec![1, 0]).unwrap();
+            let mm = b.matmul(x, w_t).unwrap();
+            let out = if with_epilogue {
+                let bias = b
+                    .constant("bias", TensorType::new(vec![n], DType::BF16))
+                    .unwrap();
+                let bias_f32 = b.cast(bias, DType::F32).unwrap();
+                let biased = b.binary(ElementwiseBinOp::Add, mm, bias_f32).unwrap();
+                let neg = b.unary(ElementwiseUnOp::Neg, biased).unwrap();
+                let exp = b.unary(ElementwiseUnOp::Exp, neg).unwrap();
+                let denom = b
+                    .binary_scalar(ElementwiseBinOp::Add, exp, poot_graph_ir::Scalar::F32(1.0))
+                    .unwrap();
+                b.binary(ElementwiseBinOp::Div, biased, denom).unwrap()
+            } else {
+                mm
+            };
+            let graph = b.finish(out).unwrap();
+            let program = compile(&graph, &sm120, &options)
+                .unwrap_or_else(|e| panic!("{label} ({precision:?}): compile failed: {e}"));
+            let (_, plan) = program
+                .planned()
+                .find(|(eqn, _)| {
+                    matches!(
+                        eqn.op,
+                        OpKind::DenseContraction { .. } | OpKind::ContractionEpilogue { .. }
+                    )
+                })
+                .unwrap_or_else(|| panic!("{label} ({precision:?}): contraction not planned"));
+            let Plan::Dispatches(dispatches) = plan else {
+                panic!("{label} ({precision:?}): expected Plan::Dispatches");
+            };
+            let stage0 = &dispatches[0];
+            let KernelChoice::Generated(KernelRequest::Contraction(ContractionSpec::DenseTiled(
+                DenseTiledContraction {
+                    epilogue,
+                    grid,
+                    meta,
+                    schedule,
+                    ..
+                },
+            ))) = stage0.choice()
+            else {
+                panic!(
+                    "{label} ({precision:?}): expected DenseTiled, got {:?}",
+                    stage0.choice()
+                );
+            };
+            let wg = stage0.body().workgroup_size;
+            let ctas = (grid[0] / wg[0]) * grid[1];
+            let (tile_m, tile_n) = schedule
+                .output_tile()
+                .expect("DenseTiled schedule must have an output tile");
+            let base_tiles = m.div_ceil(tile_m) * n.div_ceil(tile_n);
+            assert!(
+                ctas >= 128,
+                "{label} ({precision:?}): expected >= 128 CTAs on 188-SM sm_120, got {ctas} \
+                 (base_tiles={base_tiles}, meta={meta:?})"
+            );
+            let expect_split_k = must_split_k || base_tiles * 4 < 188 * 3;
+            if expect_split_k {
+                assert_eq!(
+                    dispatches.len(),
+                    2,
+                    "{label} ({precision:?}): expected 2-stage Split-K pipeline (base_tiles={base_tiles}), got {} dispatches",
+                    dispatches.len()
+                );
+                assert!(
+                    meta.len() == 6 && meta[5] >= 2,
+                    "{label} ({precision:?}): expected split_k >= 2 in meta[5], got {meta:?}"
+                );
+                assert!(
+                    epilogue.is_none(),
+                    "{label} ({precision:?}): Split-K Stage 0 must not run epilogue per partial slice"
+                );
+                assert_eq!(
+                    dispatches.scratch().len(),
+                    1,
+                    "{label} ({precision:?}): expected 1 FP32 partial scratch buffer"
+                );
+                assert!(
+                    matches!(
+                        dispatches[1].choice(),
+                        KernelChoice::Generated(KernelRequest::Row(RowSpec::Fused { .. }))
+                    ),
+                    "{label} ({precision:?}): Stage 1 must be RowSpec::Fused reduction, got {:?}",
+                    dispatches[1].choice()
+                );
+            } else {
+                assert_eq!(
+                    dispatches.len(),
+                    1,
+                    "{label} ({precision:?}): already-saturated grid (base_tiles={base_tiles}) should stay single-dispatch"
+                );
+            }
+        }
+    }
+}
+
+/// POOT-150b (`SC-301`, `FR-301`, `FR-304`): on `sm_120` PTX (`ptx_sm120()`, 101,376 B block LDS,
+/// 102,400 B/SM -> `two_stage_lds_cap = 51,200` B), under `compile_production`, `select_operand_precision`
+/// narrows all 252 trunk contractions of a full 36-layer `Qwen3-4B BF16` prefill (`M = 512`) to
+/// `OperandPrecision::Narrow(FragmentDtype::F16)`. As a result, 216 contractions (`q, k, v, gate, up, down`)
+/// run hybrid `Schedule::FragmentTiled { pipeline: StagePipeline::DoubleAsync, .. }` (`F16`-narrowed activation
+/// via `cp.async`, `Bf16Packed` weight converted `BF16 -> F32 -> F16` synchronously in `stage_row_weight`),
+/// while 36 `o_proj` contractions (`F32` activation + `Bf16Packed` weight) stay on `StagePipeline::Single`;
+/// all 36 attention equations run `AttentionSchedule::Tiled { micro: AttentionMicro::Fragment { pipeline:
+/// StagePipeline::DoubleAsync, .. }, .. }`, and every `DoubleAsync` body fits within `51,200` B LDS (2 CTAs/SM
+/// residency).
+#[test]
+fn sm120_ptx_qwen3_4b_prefill_selects_double_async_with_2cta_lds() {
+    use poot_graph_plan::{CompileLimits, CompileOptions, Target};
+    use poot_kernelgen::{
+        AttentionMicro, AttentionSchedule, BodyUse, ContractionSpec, Schedule, StagePipeline,
+    };
+    use poot_models::io::ProgramId;
+    use poot_models::test_support::dense::{Dense, Family};
+
+    let qwen3_4b = Dense::new(Family::Qwen3)
+        .vocab(151_936)
+        .dims(2560, 9728, 36)
+        .heads(32, 8)
+        .head_dim(128)
+        .max_positions(40_960);
+    let shape = corpus::Shape {
+        name: "prefill",
+        program: ProgramId::STEP,
+        tokens: 512,
+        capacity: 512,
+    };
+    let fixture = corpus::Fixtured::at(
+        "Qwen3-4B".to_string(),
+        qwen3_4b.config(),
+        std::sync::Arc::from(qwen3_4b.zeroed_model(poot_tensor::DType::BF16).model),
+        vec![shape],
+    );
+    let graph = fixture.trace(shape);
+    let caps = poot_test_util::device_caps::ptx_sm120();
+    let target = Target::Gpu {
+        backend: poot_target::Backend::Nvptx,
+        caps,
+    };
+    let options = CompileOptions::new(CompileLimits::STANDARD);
+    let program = targets::compile_production(&graph, &target, &options)
+        .expect("Qwen3-4B BF16 prefill compiles for sm_120 PTX");
+
+    let lds_cap = caps.two_stage_lds_cap() as u64;
+    assert_eq!(lds_cap, 51_200);
+    let mut async_contractions = 0usize;
+    let mut single_contractions = 0usize;
+    let mut async_attentions = 0usize;
+    let mut gemv = 0usize;
+
+    for (_, _, stage) in program.stages() {
+        for (eqn, plan) in stage.planned() {
+            let Some(req) = scheduled(stage.kernel_choice(eqn)) else {
+                continue;
+            };
+            let max_lds = match plan {
+                poot_graph_plan::Plan::Dispatches(dispatches) => dispatches
+                    .iter()
+                    .map(|d| {
+                        BodyUse::measure(d.body())
+                            .expect("measurable LDS")
+                            .lds_bytes
+                    })
+                    .max()
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            match req {
+                KernelRequest::Contraction(spec) => {
+                    let schedule = match spec {
+                        ContractionSpec::DenseTiled(s) => s.schedule,
+                        ContractionSpec::Packed(s) => s.schedule,
+                        ContractionSpec::Indexed(s) => s.schedule,
+                        _ => {
+                            gemv += 1;
+                            continue;
+                        }
+                    };
+                    match schedule {
+                        Schedule::FragmentTiled {
+                            pipeline: StagePipeline::DoubleAsync,
+                            ..
+                        } => {
+                            assert!(
+                                max_lds <= lds_cap,
+                                "DoubleAsync contraction LDS {max_lds} B > {lds_cap} B"
+                            );
+                            async_contractions += 1;
+                        }
+                        Schedule::FragmentTiled {
+                            pipeline: StagePipeline::Single,
+                            ..
+                        } => single_contractions += 1,
+                        Schedule::RegisterTiled { .. } => {
+                            panic!("unexpected RegisterTiled on sm_120 Qwen3-4B prefill")
+                        }
+                        Schedule::Gemv { .. } => gemv += 1,
+                    }
+                }
+                KernelRequest::Attention(spec) => match spec.schedule {
+                    AttentionSchedule::Tiled {
+                        micro:
+                            AttentionMicro::Fragment {
+                                pipeline: StagePipeline::DoubleAsync,
+                                ..
+                            },
+                        ..
+                    } => {
+                        assert!(
+                            max_lds <= lds_cap,
+                            "DoubleAsync attention LDS {max_lds} B > {lds_cap} B"
+                        );
+                        async_attentions += 1;
+                    }
+                    other => {
+                        panic!("expected DoubleAsync tiled attention on sm_120, got {other:?}")
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    // Under `compile_production`, `select_operand_precision` narrows all 252 trunk contractions of
+    // `Qwen3-4B BF16` to `OperandPrecision::Narrow(FragmentDtype::F16)`: 6 of 7 projections per layer
+    // (`q, k, v, gate, up, down` = 216) run hybrid `DoubleAsync` (`F16`-narrowed activation via `cp.async`,
+    // `Bf16Packed` weight converted `BF16 -> F32 -> F16` synchronously in `stage_row_weight`), while
+    // `o_proj` (36, `F32` activation + `Bf16Packed` weight) stays on `Single`.
+    assert_eq!(async_contractions, 36 * 6);
+    assert_eq!(single_contractions, 36);
+    assert_eq!(async_attentions, 36);
+    assert_eq!(gemv, 1);
 }

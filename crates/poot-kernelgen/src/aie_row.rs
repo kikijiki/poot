@@ -129,6 +129,7 @@ pub(crate) fn row_contract(kernel: &RowKernel) -> Result<NumericalContract, NoBo
                     _ => return Err(NoBound),
                 }
             }
+            RowOp::ScalarLeaf { .. } => Quantity::EXACT_ANY_SIGN,
             RowOp::Reduce { op, input } => {
                 let a = operand(input, &steps).ok_or(NoBound)?;
                 match op {

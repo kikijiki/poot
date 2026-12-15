@@ -69,7 +69,7 @@ fn staged_on_wgpu(ctx: &WgpuContext, precision: OperandPrecision, probes: &[f32]
             // (`fragment_contraction.rs`).
             narrowed: None,
             weight: kg::StagedWeight::Dense { bits: 32 },
-            activation_bits: 32,
+            activation_stored: None,
         },
         &caps,
     )

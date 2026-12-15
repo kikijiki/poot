@@ -3,11 +3,12 @@
 //! the shapes codegen lowers, operands whose types agree with the rvalue and the place they feed, stores only
 //! through mutable buffer bindings, and no local read on a path where it was never assigned.
 
+use super::statement::{stmt_defs, stmt_uses, terminator_defs, terminator_uses};
 use super::{
-    BasicBlock, BinOp, BlockId, Body, COLLECTIVE_LANES, Constant, ConstantTableDecl,
-    FragmentHolder, FragmentRole, FragmentTy, IndexAxis, Local, Operand, Place, ProjectionElem,
-    Rvalue, Statement, Terminator, Ty, WmmaDtype, WmmaMat, WmmaShape, WorkgroupLocalDecl,
-    accumulator_map,
+    AsyncCopyCache, BasicBlock, BinOp, BlockId, Body, COLLECTIVE_LANES, Constant,
+    ConstantTableDecl, FragmentHolder, FragmentRole, FragmentTy, IndexAxis, Local, Operand, Place,
+    ProjectionElem, Rvalue, Statement, Terminator, Ty, WmmaDtype, WmmaMat, WmmaShape,
+    WorkgroupLocalDecl, accumulator_map,
 };
 use std::collections::HashSet;
 use std::fmt;
@@ -255,6 +256,55 @@ pub enum VerifyErrorKind {
         barrier: BlockId,
         /// The branch's reconvergence block, if its arms reunite.
         reconverge: Option<BlockId>,
+    },
+    /// [`Statement::AsyncCopyGlobalToLds`] `bytes` is not `4`, `8`, or `16`.
+    #[error("async global-to-LDS copy width {bytes} bytes is invalid (expected 4, 8, or 16)")]
+    InvalidAsyncCopyBytes {
+        /// Transfer width in bytes.
+        bytes: u8,
+    },
+    /// [`Statement::AsyncCopyGlobalToLds`] cache policy is illegal for its width (`BypassL1` needs `16` bytes).
+    #[error("async global-to-LDS cache policy {cache:?} is invalid for {bytes}-byte copy")]
+    InvalidAsyncCopyCache {
+        /// Cache policy.
+        cache: AsyncCopyCache,
+        /// Transfer width in bytes.
+        bytes: u8,
+    },
+    /// [`Statement::AsyncCopyGlobalToLds`] source is not an indexed global slice parameter.
+    #[error("invalid async copy source {place:?}: {reason}")]
+    InvalidAsyncCopySource {
+        /// Offending source place.
+        place: Place,
+        /// Why the place cannot be copied asynchronously.
+        reason: &'static str,
+    },
+    /// [`Statement::AsyncCopyGlobalToLds`] element types are incompatible or do not divide `bytes`.
+    #[error("incompatible async copy element types {src_elem:?} -> {dst_elem:?} for {bytes} bytes")]
+    InvalidAsyncCopyElementTypes {
+        /// Source slice element type.
+        src_elem: Ty,
+        /// Destination workgroup-local element type.
+        dst_elem: Ty,
+        /// Transfer width in bytes.
+        bytes: u8,
+    },
+    /// [`Statement::AsyncCommitGroup`] or [`Statement::AsyncWaitGroup`] without workgroup-local memory.
+    #[error("async copy group operation requires at least one workgroup-local array")]
+    AsyncGroupWithoutWorkgroupMemory,
+    /// [`Statement::AsyncWaitGroup`] reached with an uncommitted async copy.
+    #[error("uncommitted async global-to-LDS copy before AsyncWaitGroup")]
+    UncommittedAsyncCopyBeforeWait,
+    /// [`Terminator::Barrier`] reached with an uncommitted async copy.
+    #[error("uncommitted async global-to-LDS copy at Barrier")]
+    UncommittedAsyncCopyAtBarrier,
+    /// [`Terminator::Return`] reached with uncommitted async copies or undrained committed groups.
+    #[error("undrained async copy at Return (uncommitted={uncommitted}, pending={pending})")]
+    UndrainedAsyncCopyAtReturn {
+        /// Whether an async copy was issued without a commit.
+        uncommitted: bool,
+        /// Upper bound on committed groups still in flight.
+        pending: u8,
     },
 }
 
@@ -670,7 +720,86 @@ impl Body {
                 expect_ty("fragment element", &Ty::F32, &self.operand_ty(value)?)
             }
             Statement::Fence { .. } | Statement::SchedulingBoundary => Ok(()),
+            Statement::AsyncCopyGlobalToLds {
+                dst_array,
+                dst_idx,
+                src,
+                bytes,
+                cache,
+                predicate,
+            } => {
+                self.verify_async_copy(*dst_array, dst_idx, src, *bytes, *cache, predicate.as_ref())
+            }
+            Statement::AsyncCommitGroup | Statement::AsyncWaitGroup { .. } => {
+                if self.workgroup_locals.is_empty() {
+                    return Err(VerifyErrorKind::AsyncGroupWithoutWorkgroupMemory);
+                }
+                Ok(())
+            }
         }
+    }
+
+    fn verify_async_copy(
+        &self,
+        dst_array: u8,
+        dst_idx: &Operand,
+        src: &Place,
+        bytes: u8,
+        cache: AsyncCopyCache,
+        predicate: Option<&Operand>,
+    ) -> Check<()> {
+        if !matches!(bytes, 4 | 8 | 16) {
+            return Err(VerifyErrorKind::InvalidAsyncCopyBytes { bytes });
+        }
+        if cache == AsyncCopyCache::BypassL1 && bytes != 16 {
+            return Err(VerifyErrorKind::InvalidAsyncCopyCache { cache, bytes });
+        }
+        let dst_elem = self.workgroup_array(dst_array)?.elem_ty.clone();
+        expect_ty(
+            "async copy destination index",
+            &Ty::Usize,
+            &self.operand_ty(dst_idx)?,
+        )?;
+        if let Some(pred) = predicate {
+            expect_ty("async copy predicate", &Ty::Bool, &self.operand_ty(pred)?)?;
+        }
+        let base = self.declared(src.local)?;
+        let bad_src = |reason| VerifyErrorKind::InvalidAsyncCopySource {
+            place: src.clone(),
+            reason,
+        };
+        let [ProjectionElem::Deref, ProjectionElem::Index(idx)] = src.projection.as_slice() else {
+            return Err(bad_src(
+                "source must be a [Deref, Index] global slice parameter",
+            ));
+        };
+        expect_ty("place index", &Ty::Usize, self.declared(*idx)?)?;
+        if !self.is_param(src.local) {
+            return Err(bad_src(
+                "source must be a kernel buffer parameter, not a local",
+            ));
+        }
+        let Ty::Ref { pointee, .. } = base else {
+            return Err(bad_src("source parameter must be a slice reference"));
+        };
+        let Ty::Slice(src_elem) = &**pointee else {
+            return Err(bad_src("source parameter must be a slice reference"));
+        };
+        let compatible = matches!(
+            (src_elem.buffer_element_bytes(), dst_elem.buffer_element_bytes()),
+            (Some(ws), Some(wd))
+                if u32::from(bytes).is_multiple_of(ws)
+                    && u32::from(bytes).is_multiple_of(wd)
+                    && (dst_elem == **src_elem || (dst_elem == Ty::U32 && matches!(**src_elem, Ty::F16 | Ty::BF16)))
+        );
+        if !compatible {
+            return Err(VerifyErrorKind::InvalidAsyncCopyElementTypes {
+                src_elem: (**src_elem).clone(),
+                dst_elem,
+                bytes,
+            });
+        }
+        Ok(())
     }
 
     /// `l` must be declared exactly as `expected`: the fragment type is the whole role/dtype/tile contract
@@ -1179,8 +1308,36 @@ impl Body {
             let Some(mut flow) = state_in[b].clone() else {
                 continue; // unreachable from the entry block; nothing to check.
             };
-            for stmt in &block.statements {
+            let block_id = BlockId { index: b as u32 };
+            for (index, stmt) in block.statements.iter().enumerate() {
+                if matches!(stmt, Statement::AsyncWaitGroup { .. }) && flow.uncommitted_async_copy {
+                    return Err(VerifyError {
+                        site: Site::Statement {
+                            block: block_id,
+                            index,
+                        },
+                        kind: VerifyErrorKind::UncommittedAsyncCopyBeforeWait,
+                    });
+                }
                 flow.apply_statement(stmt);
+            }
+            let at_terminator = |kind| VerifyError {
+                site: Site::Terminator { block: block_id },
+                kind,
+            };
+            if matches!(block.terminator, Terminator::Barrier { .. }) && flow.uncommitted_async_copy
+            {
+                return Err(at_terminator(
+                    VerifyErrorKind::UncommittedAsyncCopyAtBarrier,
+                ));
+            }
+            if matches!(block.terminator, Terminator::Return)
+                && (flow.uncommitted_async_copy || flow.pending_async_groups > 0)
+            {
+                return Err(at_terminator(VerifyErrorKind::UndrainedAsyncCopyAtReturn {
+                    uncommitted: flow.uncommitted_async_copy,
+                    pending: flow.pending_async_groups,
+                }));
             }
             let Terminator::SwitchInt { discr, .. } = &block.terminator else {
                 continue;
@@ -1189,12 +1346,7 @@ impl Body {
             if class == LaneClass::Uniform {
                 continue;
             }
-            let block_id = BlockId { index: b as u32 };
             let reconverge = ipdom[b];
-            let at_terminator = |kind| VerifyError {
-                site: Site::Terminator { block: block_id },
-                kind,
-            };
             if let Some(barrier) = self.block_before(block_id, reconverge, |block| {
                 matches!(block.terminator, Terminator::Barrier { .. })
             }) {
@@ -1314,6 +1466,10 @@ struct FlowState {
     /// [`COLLECTIVE_LANES`]): the precondition for any [`LaneClass::Lane`]/[`LaneClass::Subgroup`]
     /// reading of a thread index.
     subgroups_follow_x: bool,
+    /// Whether an [`Statement::AsyncCopyGlobalToLds`] was issued on some path without a later commit.
+    uncommitted_async_copy: bool,
+    /// Upper bound on committed async-copy groups still in flight on some path into this point.
+    pending_async_groups: u8,
 }
 
 impl FlowState {
@@ -1325,6 +1481,8 @@ impl FlowState {
             class: vec![LaneClass::Uniform; n],
             racy: vec![false; n],
             subgroups_follow_x: workgroup_size[0].is_multiple_of(COLLECTIVE_LANES),
+            uncommitted_async_copy: false,
+            pending_async_groups: 0,
         }
     }
 
@@ -1345,6 +1503,8 @@ impl FlowState {
                 .map(|(a, b)| *a || *b)
                 .collect(),
             subgroups_follow_x: self.subgroups_follow_x,
+            uncommitted_async_copy: self.uncommitted_async_copy || other.uncommitted_async_copy,
+            pending_async_groups: self.pending_async_groups.max(other.pending_async_groups),
         }
     }
 
@@ -1371,6 +1531,17 @@ impl FlowState {
         }
         if let Some(written) = stmt_writes_buffer(stmt) {
             self.racy[written.index as usize] = true;
+        }
+        match stmt {
+            Statement::AsyncCopyGlobalToLds { .. } => self.uncommitted_async_copy = true,
+            Statement::AsyncCommitGroup => {
+                self.uncommitted_async_copy = false;
+                self.pending_async_groups = self.pending_async_groups.saturating_add(1);
+            }
+            Statement::AsyncWaitGroup { max_pending } => {
+                self.pending_async_groups = self.pending_async_groups.min(*max_pending);
+            }
+            _ => {}
         }
     }
 }
@@ -1688,170 +1859,460 @@ fn successors(term: &Terminator) -> Vec<BlockId> {
     }
 }
 
-/// Locals a place reads: the base and every index. Writing through a projection reads them too.
-fn place_reads(place: &Place, f: &mut dyn FnMut(Local)) {
-    f(place.local);
-    for elem in &place.projection {
-        if let ProjectionElem::Index(i) = elem {
-            f(*i);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LocalDecl, SwitchTargets};
+
+    fn l(index: u32) -> Local {
+        Local { index }
+    }
+
+    fn slice_ty(elem: Ty, mutable: bool) -> Ty {
+        Ty::Ref {
+            mutable,
+            pointee: Box::new(Ty::Slice(Box::new(elem))),
         }
     }
-}
 
-fn operand_reads(op: &Operand, f: &mut dyn FnMut(Local)) {
-    if let Operand::Copy(p) | Operand::Move(p) = op {
-        place_reads(p, f);
-    }
-}
-
-/// The locals a place assignment defines: only a bare local, never an element.
-fn place_def(place: &Place, f: &mut dyn FnMut(Local)) {
-    if place.projection.is_empty() {
-        f(place.local);
-    }
-}
-
-pub(crate) fn stmt_defs(stmt: &Statement, f: &mut dyn FnMut(Local)) {
-    match stmt {
-        Statement::Assign(place, _) => place_def(place, f),
-        Statement::WmmaLoad { dst, .. }
-        | Statement::WmmaMma { dst, .. }
-        | Statement::WmmaZero { dst, .. }
-        | Statement::WmmaLoadLds { dst, .. }
-        | Statement::WmmaElemRead { dst, .. } => f(*dst),
-        _ => {}
-    }
-}
-
-fn terminator_defs(term: &Terminator, f: &mut dyn FnMut(Local)) {
-    if let Terminator::ThreadIndexCall { destination, .. } = term {
-        place_def(destination, f);
-    }
-}
-
-fn rvalue_reads(rvalue: &Rvalue, f: &mut dyn FnMut(Local)) {
-    match rvalue {
-        Rvalue::Use(a)
-        | Rvalue::UnaryOp(_, a)
-        | Rvalue::MathUnary(_, a)
-        | Rvalue::VectorSplat(a)
-        | Rvalue::VectorExtract { vector: a, .. }
-        | Rvalue::SubgroupShuffleXor { value: a, .. } => operand_reads(a, f),
-        Rvalue::Cast { operand, .. }
-        | Rvalue::Narrow { operand, .. }
-        | Rvalue::FromLowBits { operand, .. }
-        | Rvalue::Bitcast { operand, .. }
-        | Rvalue::Fp8Encode { operand, .. } => operand_reads(operand, f),
-        Rvalue::BinaryOp(_, a, b)
-        | Rvalue::BinaryOpNoContract(_, a, b)
-        | Rvalue::PackHalves { low: a, high: b } => {
-            operand_reads(a, f);
-            operand_reads(b, f);
-        }
-        Rvalue::MulAdd(a, b, c) => {
-            operand_reads(a, f);
-            operand_reads(b, f);
-            operand_reads(c, f);
-        }
-        Rvalue::Select {
-            condition,
-            if_true,
-            if_false,
-        } => {
-            operand_reads(condition, f);
-            operand_reads(if_true, f);
-            operand_reads(if_false, f);
-        }
-        Rvalue::Len(place) | Rvalue::VectorLoad { place, .. } => place_reads(place, f),
-        Rvalue::WorkgroupLocalRead { idx, .. } | Rvalue::ConstantTableRead { idx, .. } => {
-            operand_reads(idx, f)
-        }
-        Rvalue::WorkgroupLocalAtomic { idx, value, .. } => {
-            operand_reads(idx, f);
-            operand_reads(value, f);
-        }
-        Rvalue::GlobalAtomic { place, value, .. } => {
-            place_reads(place, f);
-            operand_reads(value, f);
-        }
-        Rvalue::WorkgroupLocalCompareExchange {
-            idx,
-            expected,
-            desired,
-            ..
-        } => {
-            operand_reads(idx, f);
-            operand_reads(expected, f);
-            operand_reads(desired, f);
-        }
-        Rvalue::GlobalCompareExchange {
-            place,
-            expected,
-            desired,
-        } => {
-            place_reads(place, f);
-            operand_reads(expected, f);
-            operand_reads(desired, f);
+    fn src_elem(param: u32, idx_local: u32) -> Place {
+        Place {
+            local: l(param),
+            projection: vec![ProjectionElem::Deref, ProjectionElem::Index(l(idx_local))],
         }
     }
-}
 
-pub(crate) fn stmt_uses(stmt: &Statement, f: &mut dyn FnMut(Local)) {
-    match stmt {
-        Statement::Assign(place, rvalue) => {
-            // Storing to a bare local reads nothing; storing to an element reads the base and index.
-            if !place.projection.is_empty() {
-                place_reads(place, f);
+    /// Minimal valid async-copy kernel: `_1: &[src_ty]`, `_2: usize = 0`, `_3: bool = true`, LDS[0]: `[dst_ty; 32]`.
+    fn base_async_body(src_ty: Ty, dst_ty: Ty, extra_stmts: Vec<Statement>) -> Body {
+        let locals = vec![Ty::Unit, slice_ty(src_ty, false), Ty::Usize, Ty::Bool]
+            .into_iter()
+            .map(|ty| LocalDecl { ty, mutable: true })
+            .collect();
+        let mut stmts = vec![
+            Statement::Assign(
+                Place::local(l(2)),
+                Rvalue::Use(Operand::Const(Constant::Usize(0))),
+            ),
+            Statement::Assign(
+                Place::local(l(3)),
+                Rvalue::Use(Operand::Const(Constant::Bool(true))),
+            ),
+        ];
+        stmts.extend(extra_stmts);
+        let mut body = Body::new(
+            "async_verify",
+            1,
+            locals,
+            vec![BasicBlock {
+                statements: stmts,
+                terminator: Terminator::Return,
+            }],
+        );
+        body.workgroup_locals.push(WorkgroupLocalDecl {
+            elem_ty: dst_ty,
+            len: 32,
+        });
+        body
+    }
+
+    #[test]
+    fn valid_async_copy_forms_and_two_stage_loop_verify() {
+        for (src_ty, dst_ty, bytes, cache, pred) in [
+            (Ty::F32, Ty::F32, 4, AsyncCopyCache::CacheAll, None),
+            (Ty::F32, Ty::F32, 8, AsyncCopyCache::CacheAll, None),
+            (Ty::F32, Ty::F32, 16, AsyncCopyCache::CacheAll, None),
+            (
+                Ty::F32,
+                Ty::F32,
+                16,
+                AsyncCopyCache::BypassL1,
+                Some(Operand::Copy(Place::local(l(3)))),
+            ),
+            (Ty::F64, Ty::F64, 8, AsyncCopyCache::CacheAll, None),
+            (Ty::F64, Ty::F64, 16, AsyncCopyCache::BypassL1, None),
+            (Ty::F16, Ty::U32, 4, AsyncCopyCache::CacheAll, None),
+            (
+                Ty::F16,
+                Ty::U32,
+                16,
+                AsyncCopyCache::BypassL1,
+                Some(Operand::Copy(Place::local(l(3)))),
+            ),
+            (Ty::BF16, Ty::U32, 8, AsyncCopyCache::CacheAll, None),
+            (Ty::BF16, Ty::U32, 16, AsyncCopyCache::BypassL1, None),
+        ] {
+            let body = base_async_body(
+                src_ty.clone(),
+                dst_ty.clone(),
+                vec![
+                    Statement::AsyncCopyGlobalToLds {
+                        dst_array: 0,
+                        dst_idx: Operand::Const(Constant::Usize(0)),
+                        src: src_elem(1, 2),
+                        bytes,
+                        cache,
+                        predicate: pred,
+                    },
+                    Statement::AsyncCommitGroup,
+                    Statement::AsyncWaitGroup { max_pending: 0 },
+                ],
+            );
+            body.verify()
+                .unwrap_or_else(|e| panic!("{src_ty:?}->{dst_ty:?} {bytes}B {cache:?}: {e}"));
+        }
+
+        // 2-stage pipelined loop: prologue commits 2 groups; loop waits(1), barrier, issues + commits;
+        // exit drains with wait(0) before return.
+        let locals = vec![Ty::Unit, slice_ty(Ty::F16, false), Ty::Usize, Ty::Bool]
+            .into_iter()
+            .map(|ty| LocalDecl { ty, mutable: true })
+            .collect();
+        let copy = || Statement::AsyncCopyGlobalToLds {
+            dst_array: 0,
+            dst_idx: Operand::Const(Constant::Usize(0)),
+            src: src_elem(1, 2),
+            bytes: 16,
+            cache: AsyncCopyCache::BypassL1,
+            predicate: Some(Operand::Copy(Place::local(l(3)))),
+        };
+        let blocks = vec![
+            // bb0: prologue (pending = 2)
+            BasicBlock {
+                statements: vec![
+                    Statement::Assign(
+                        Place::local(l(2)),
+                        Rvalue::Use(Operand::Const(Constant::Usize(0))),
+                    ),
+                    Statement::Assign(
+                        Place::local(l(3)),
+                        Rvalue::Use(Operand::Const(Constant::Bool(true))),
+                    ),
+                    copy(),
+                    Statement::AsyncCommitGroup,
+                    copy(),
+                    Statement::AsyncCommitGroup,
+                ],
+                terminator: Terminator::Goto {
+                    target: BlockId { index: 1 },
+                },
+            },
+            // bb1: loop header (wait(1) -> pending = 1, then barrier)
+            BasicBlock {
+                statements: vec![Statement::AsyncWaitGroup { max_pending: 1 }],
+                terminator: Terminator::Barrier {
+                    target: BlockId { index: 2 },
+                },
+            },
+            // bb2: branch to continue loop or exit
+            BasicBlock {
+                statements: vec![Statement::Assign(
+                    Place::local(l(2)),
+                    Rvalue::BinaryOp(
+                        BinOp::Add,
+                        Operand::Copy(Place::local(l(2))),
+                        Operand::Const(Constant::Usize(8)),
+                    ),
+                )],
+                terminator: Terminator::SwitchInt {
+                    discr: Operand::Copy(Place::local(l(3))),
+                    targets: SwitchTargets {
+                        branches: vec![(0, BlockId { index: 4 })],
+                        otherwise: BlockId { index: 3 },
+                    },
+                },
+            },
+            // bb3: refill stage + commit (pending = 2), back-edge to bb1
+            BasicBlock {
+                statements: vec![copy(), Statement::AsyncCommitGroup],
+                terminator: Terminator::Goto {
+                    target: BlockId { index: 1 },
+                },
+            },
+            // bb4: drain remaining group before return
+            BasicBlock {
+                statements: vec![Statement::AsyncWaitGroup { max_pending: 0 }],
+                terminator: Terminator::Return,
+            },
+        ];
+        let mut ring = Body::new("async_ring_verify", 1, locals, blocks);
+        ring.workgroup_locals.push(WorkgroupLocalDecl {
+            elem_ty: Ty::U32,
+            len: 64,
+        });
+        ring.verify().expect("2-stage async ring verifies");
+    }
+
+    #[test]
+    fn invalid_async_copy_width_cache_source_and_types_are_rejected() {
+        // Bad bytes (not in {4, 8, 16})
+        for bytes in [0u8, 2, 12, 32] {
+            let body = base_async_body(
+                Ty::F32,
+                Ty::F32,
+                vec![
+                    Statement::AsyncCopyGlobalToLds {
+                        dst_array: 0,
+                        dst_idx: Operand::Const(Constant::Usize(0)),
+                        src: src_elem(1, 2),
+                        bytes,
+                        cache: AsyncCopyCache::CacheAll,
+                        predicate: None,
+                    },
+                    Statement::AsyncCommitGroup,
+                    Statement::AsyncWaitGroup { max_pending: 0 },
+                ],
+            );
+            assert_eq!(
+                body.verify().unwrap_err().kind,
+                VerifyErrorKind::InvalidAsyncCopyBytes { bytes }
+            );
+        }
+
+        // BypassL1 forbidden for 4 and 8 bytes
+        for bytes in [4u8, 8] {
+            let body = base_async_body(
+                Ty::F32,
+                Ty::F32,
+                vec![
+                    Statement::AsyncCopyGlobalToLds {
+                        dst_array: 0,
+                        dst_idx: Operand::Const(Constant::Usize(0)),
+                        src: src_elem(1, 2),
+                        bytes,
+                        cache: AsyncCopyCache::BypassL1,
+                        predicate: None,
+                    },
+                    Statement::AsyncCommitGroup,
+                    Statement::AsyncWaitGroup { max_pending: 0 },
+                ],
+            );
+            assert_eq!(
+                body.verify().unwrap_err().kind,
+                VerifyErrorKind::InvalidAsyncCopyCache {
+                    cache: AsyncCopyCache::BypassL1,
+                    bytes,
+                }
+            );
+        }
+
+        // Local-alloca private array source rejected
+        let mut alloca_body = base_async_body(Ty::F32, Ty::F32, vec![]);
+        alloca_body.locals.push(LocalDecl {
+            ty: Ty::Array {
+                elem: Box::new(Ty::F32),
+                len: 8,
+            },
+            mutable: true,
+        });
+        alloca_body.blocks[0].statements.extend([
+            Statement::AsyncCopyGlobalToLds {
+                dst_array: 0,
+                dst_idx: Operand::Const(Constant::Usize(0)),
+                src: Place {
+                    local: l(4),
+                    projection: vec![ProjectionElem::Index(l(2))],
+                },
+                bytes: 16,
+                cache: AsyncCopyCache::BypassL1,
+                predicate: None,
+            },
+            Statement::AsyncCommitGroup,
+            Statement::AsyncWaitGroup { max_pending: 0 },
+        ]);
+        assert!(matches!(
+            alloca_body.verify().unwrap_err().kind,
+            VerifyErrorKind::InvalidAsyncCopySource { .. }
+        ));
+
+        // Incompatible element types and non-dividing width
+        for (src_ty, dst_ty, bytes) in [
+            (Ty::F32, Ty::U32, 16),
+            (Ty::F32, Ty::F16, 16),
+            (Ty::U32, Ty::F16, 16),
+            (Ty::F64, Ty::F64, 4),
+        ] {
+            let body = base_async_body(
+                src_ty.clone(),
+                dst_ty.clone(),
+                vec![
+                    Statement::AsyncCopyGlobalToLds {
+                        dst_array: 0,
+                        dst_idx: Operand::Const(Constant::Usize(0)),
+                        src: src_elem(1, 2),
+                        bytes,
+                        cache: AsyncCopyCache::CacheAll,
+                        predicate: None,
+                    },
+                    Statement::AsyncCommitGroup,
+                    Statement::AsyncWaitGroup { max_pending: 0 },
+                ],
+            );
+            assert_eq!(
+                body.verify().unwrap_err().kind,
+                VerifyErrorKind::InvalidAsyncCopyElementTypes {
+                    src_elem: src_ty,
+                    dst_elem: dst_ty,
+                    bytes,
+                }
+            );
+        }
+
+        // Out-of-range dst_array
+        let bad_arr = base_async_body(
+            Ty::F32,
+            Ty::F32,
+            vec![
+                Statement::AsyncCopyGlobalToLds {
+                    dst_array: 1,
+                    dst_idx: Operand::Const(Constant::Usize(0)),
+                    src: src_elem(1, 2),
+                    bytes: 4,
+                    cache: AsyncCopyCache::CacheAll,
+                    predicate: None,
+                },
+                Statement::AsyncCommitGroup,
+                Statement::AsyncWaitGroup { max_pending: 0 },
+            ],
+        );
+        assert_eq!(
+            bad_arr.verify().unwrap_err().kind,
+            VerifyErrorKind::UndeclaredWorkgroupArray(1)
+        );
+
+        // Commit/wait without workgroup_locals
+        for stmt in [
+            Statement::AsyncCommitGroup,
+            Statement::AsyncWaitGroup { max_pending: 0 },
+        ] {
+            let mut body = base_async_body(Ty::F32, Ty::F32, vec![stmt]);
+            body.workgroup_locals.clear();
+            assert_eq!(
+                body.verify().unwrap_err().kind,
+                VerifyErrorKind::AsyncGroupWithoutWorkgroupMemory
+            );
+        }
+    }
+
+    #[test]
+    fn uncommitted_or_undrained_async_copies_are_rejected() {
+        let copy = Statement::AsyncCopyGlobalToLds {
+            dst_array: 0,
+            dst_idx: Operand::Const(Constant::Usize(0)),
+            src: src_elem(1, 2),
+            bytes: 16,
+            cache: AsyncCopyCache::BypassL1,
+            predicate: None,
+        };
+
+        // Uncommitted at AsyncWaitGroup
+        let at_wait = base_async_body(
+            Ty::F32,
+            Ty::F32,
+            vec![copy.clone(), Statement::AsyncWaitGroup { max_pending: 0 }],
+        );
+        assert_eq!(
+            at_wait.verify().unwrap_err().kind,
+            VerifyErrorKind::UncommittedAsyncCopyBeforeWait
+        );
+
+        // Uncommitted at Barrier
+        let mut at_barrier = base_async_body(Ty::F32, Ty::F32, vec![copy.clone()]);
+        at_barrier.blocks[0].terminator = Terminator::Barrier {
+            target: BlockId { index: 1 },
+        };
+        at_barrier.blocks.push(BasicBlock {
+            statements: vec![
+                Statement::AsyncCommitGroup,
+                Statement::AsyncWaitGroup { max_pending: 0 },
+            ],
+            terminator: Terminator::Return,
+        });
+        assert_eq!(
+            at_barrier.verify().unwrap_err().kind,
+            VerifyErrorKind::UncommittedAsyncCopyAtBarrier
+        );
+
+        // Uncommitted at Return
+        let uncommitted_ret = base_async_body(Ty::F32, Ty::F32, vec![copy.clone()]);
+        assert_eq!(
+            uncommitted_ret.verify().unwrap_err().kind,
+            VerifyErrorKind::UndrainedAsyncCopyAtReturn {
+                uncommitted: true,
+                pending: 0,
             }
-            rvalue_reads(rvalue, f);
-        }
-        Statement::StorageLive(_)
-        | Statement::StorageDead(_)
-        | Statement::Fence { .. }
-        | Statement::SchedulingBoundary => {}
-        Statement::WorkgroupLocalWrite { idx, value, .. } => {
-            operand_reads(idx, f);
-            operand_reads(value, f);
-        }
-        Statement::VectorStore { place, value } => {
-            place_reads(place, f);
-            operand_reads(value, f);
-        }
-        Statement::WmmaLoad { tile, .. } => place_reads(tile, f),
-        Statement::WmmaMma { a, b, c, .. } => {
-            f(*a);
-            f(*b);
-            f(*c);
-        }
-        Statement::WmmaStore { tile, src, .. } => {
-            place_reads(tile, f);
-            f(*src);
-        }
-        Statement::WmmaStoreLds { base, src, .. } => {
-            operand_reads(base, f);
-            f(*src);
-        }
-        Statement::WmmaLoadLds { base, .. } => operand_reads(base, f),
-        Statement::WmmaElemRead { src, .. } => f(*src),
-        Statement::WmmaElemWrite { dst, value, .. } => {
-            f(*dst);
-            operand_reads(value, f);
-        }
-        Statement::WmmaZero { .. } => {}
-    }
-}
+        );
 
-fn terminator_uses(term: &Terminator, f: &mut dyn FnMut(Local)) {
-    match term {
-        Terminator::SwitchInt { discr, .. } => operand_reads(discr, f),
-        Terminator::ThreadIndexCall { destination, .. } => {
-            if !destination.projection.is_empty() {
-                place_reads(destination, f);
+        // Committed but undrained (pending = 1) at Return
+        let undrained_ret = base_async_body(
+            Ty::F32,
+            Ty::F32,
+            vec![copy.clone(), Statement::AsyncCommitGroup],
+        );
+        assert_eq!(
+            undrained_ret.verify().unwrap_err().kind,
+            VerifyErrorKind::UndrainedAsyncCopyAtReturn {
+                uncommitted: false,
+                pending: 1,
             }
-        }
-        Terminator::Goto { .. }
-        | Terminator::Barrier { .. }
-        | Terminator::Return
-        | Terminator::Trap { .. } => {}
+        );
+
+        // Committed and waited only to max_pending = 1 before Return
+        let partial_wait_ret = base_async_body(
+            Ty::F32,
+            Ty::F32,
+            vec![
+                copy,
+                Statement::AsyncCommitGroup,
+                Statement::AsyncWaitGroup { max_pending: 1 },
+            ],
+        );
+        assert_eq!(
+            partial_wait_ret.verify().unwrap_err().kind,
+            VerifyErrorKind::UndrainedAsyncCopyAtReturn {
+                uncommitted: false,
+                pending: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn async_copy_uses_are_tracked_for_definite_assignment() {
+        // Undefined predicate local `_3` must be caught by `verify_definitions`.
+        let locals = vec![Ty::Unit, slice_ty(Ty::F32, false), Ty::Usize, Ty::Bool]
+            .into_iter()
+            .map(|ty| LocalDecl { ty, mutable: true })
+            .collect();
+        let mut body = Body::new(
+            "async_undef_pred",
+            1,
+            locals,
+            vec![BasicBlock {
+                statements: vec![
+                    Statement::Assign(
+                        Place::local(l(2)),
+                        Rvalue::Use(Operand::Const(Constant::Usize(0))),
+                    ),
+                    Statement::AsyncCopyGlobalToLds {
+                        dst_array: 0,
+                        dst_idx: Operand::Const(Constant::Usize(0)),
+                        src: src_elem(1, 2),
+                        bytes: 16,
+                        cache: AsyncCopyCache::BypassL1,
+                        predicate: Some(Operand::Copy(Place::local(l(3)))),
+                    },
+                    Statement::AsyncCommitGroup,
+                    Statement::AsyncWaitGroup { max_pending: 0 },
+                ],
+                terminator: Terminator::Return,
+            }],
+        );
+        body.workgroup_locals.push(WorkgroupLocalDecl {
+            elem_ty: Ty::F32,
+            len: 16,
+        });
+        assert_eq!(
+            body.verify().unwrap_err().kind,
+            VerifyErrorKind::UseBeforeDefinition(l(3))
+        );
     }
 }

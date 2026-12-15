@@ -47,6 +47,11 @@ use poot_target::{
     BufferStorage, MemoryDomain, MemoryTopology, PciAddress, Queried, ShareMechanism,
 };
 
+pub use super::cache_chunk::PrefillChunkPolicy;
+use super::cache_chunk::{
+    apply_llc_cap, extract_profile, probe_plan_inputs, probe_shapes, probe_tokens,
+    target_has_matrix_units, target_llc_bytes,
+};
 use super::error::{DriverError, Unsupported};
 use super::placement::{Placed, Placement};
 use super::{
@@ -1204,12 +1209,18 @@ pub struct FittedChunk {
 /// Choose the prefill chunk of `shapes` on the one device of `targets` before the driver allocates a
 /// byte: each candidate (largest first, see [`chunk_candidates`]) is planned over a recording device,
 /// nothing uploaded, and the first whose footprint fits what the device reports it can allocate now (`observe`, read once per candidate), less
-/// [`SUPPORT_RESERVE_BYTES`], is chosen. A workload that fits at the first candidate runs with it, exactly
-/// as without this call. A device that cannot report its free memory admits nothing and keeps the first
-/// candidate. When no candidate fits the smallest one's [`CapacityRefusal::OverBudget`] names the largest
-/// allocations and the shortfall. `options.prefill_chunk` is replaced by each candidate; the caller
-/// prepares the chosen chunk with the same `shapes`. `devices` are the devices' compile facts, as
-/// [`Planner::new`] takes them.
+/// [`SUPPORT_RESERVE_BYTES`], is chosen.
+///
+/// Under [`PrefillChunkPolicy::Auto`], when the target reports a last-level cache size
+/// (`DeviceCaps::llc_bytes`), candidates above the LLC-derived performance ceiling (accounting for the
+/// planned prefill activation footprint and any routed MoE expert sparsity) are skipped before admission.
+/// Under [`PrefillChunkPolicy::Explicit`], or when `llc_bytes` is `None`, the caller's candidates are
+/// evaluated verbatim, subject only to device memory fit.
+///
+/// A device that cannot report its free memory admits nothing and keeps the first active candidate. When
+/// no candidate fits, the smallest one's [`CapacityRefusal::OverBudget`] names the largest allocations and
+/// the shortfall. `options.prefill_chunk` is replaced by each candidate; the caller prepares the chosen
+/// chunk with the same `shapes`. `devices` are the devices' compile facts, as [`Planner::new`] takes them.
 pub fn fit_prefill_chunk(
     handle: &Arc<ModelHandle>,
     targets: &TargetSet,
@@ -1217,13 +1228,45 @@ pub fn fit_prefill_chunk(
     mut observe: impl FnMut() -> Observation,
     options: &DriverOptions,
     shapes: &ServingShapes<'_>,
-    candidates: &[NonZeroUsize],
+    policy: PrefillChunkPolicy<'_>,
 ) -> Result<FittedChunk, AdmitError> {
     let planner = Planner::new(Arc::clone(handle), targets, Placement::Single, devices)
         .map_err(CandidatePlanError::from)?;
+    let candidates = policy.candidates();
+    let active_candidates = if policy.is_auto() && candidates.len() > 1 {
+        if let Some(llc_bytes) = target_llc_bytes(targets) {
+            let has_matrix_units = target_has_matrix_units(targets);
+            let probe = probe_tokens(candidates[0], handle.config().prefill_granule);
+            let (probe_options, prompt, row, head) = probe_plan_inputs(options, shapes, probe);
+            let probe_shapes = probe_shapes(shapes.layout, &prompt, &row, &head);
+            let max_rows = shapes
+                .rows
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(NonZeroUsize::MIN);
+            match planner.plan_workload_keeping(probe_options, Some((&probe_shapes, &[])), None) {
+                Ok((_, programs)) => extract_profile(&programs).map_or(candidates, |profile| {
+                    apply_llc_cap(
+                        candidates,
+                        Some(llc_bytes),
+                        profile,
+                        max_rows,
+                        has_matrix_units,
+                    )
+                }),
+                Err(error) if error.capacity_refusal().is_some() => candidates,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            candidates
+        }
+    } else {
+        candidates
+    };
     let observe = || Budget::observed(&observe(), SUPPORT_RESERVE_BYTES);
     let fit = fit(
-        candidates,
+        active_candidates,
         |&chunk| {
             let options = DriverOptions {
                 prefill_chunk: chunk,
@@ -1248,7 +1291,7 @@ pub fn fit_prefill_chunk(
             };
             match why {
                 CapacityRefusal::UnknownBudget { .. } => Ok(FittedChunk {
-                    chunk: candidates[0],
+                    chunk: active_candidates[0],
                     footprint: None,
                     artifact_builds,
                 }),

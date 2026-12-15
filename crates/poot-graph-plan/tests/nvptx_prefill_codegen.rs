@@ -720,7 +720,7 @@ fn sm120_optin_shared_memory_unlocks_128x128_contractions_and_dynamic_shared_ptx
         if schedule.output_tile() == Some((128, 128)) {
             saw_128x128 = true;
         }
-        let body = plan.single().expect("single dispatch").body();
+        let body = plan.dispatches()[0].body();
         // Zero SCRATCH_ARRAY: only A and B staged operand arrays are declared.
         assert_eq!(
             body.workgroup_locals.len(),

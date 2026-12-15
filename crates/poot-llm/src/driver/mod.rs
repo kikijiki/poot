@@ -34,6 +34,7 @@
 
 mod bind;
 pub mod block_table;
+mod cache_chunk;
 pub mod capacity;
 mod caps;
 pub(crate) mod chunks;

@@ -1130,7 +1130,7 @@ mod tests {
                     rows: poot_kernelgen::TiledRows::Dense,
                     narrowed: None,
                     weight: poot_kernelgen::StagedWeight::Dense { bits: 32 },
-                    activation_bits: 32,
+                    activation_stored: None,
                 },
                 &DeviceCaps::rocm_default(),
             )

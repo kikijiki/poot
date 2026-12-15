@@ -142,6 +142,8 @@ impl WgpuContext {
             ))
             .unwrap_or(NonZeroU64::MIN),
             perf_calibration: self.perf_calibration,
+            async_global_to_lds: false,
+            lds_bytes_per_compute_unit: poot_target::Queried::Unknown,
         }
     }
 

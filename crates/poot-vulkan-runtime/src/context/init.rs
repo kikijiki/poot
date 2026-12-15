@@ -380,6 +380,8 @@ impl VulkanContext {
             storage_offset_align: NonZeroU64::new(props.limits.min_storage_buffer_offset_alignment)
                 .unwrap_or(NonZeroU64::MIN),
             perf_calibration,
+            async_global_to_lds: false,
+            lds_bytes_per_compute_unit: poot_target::Queried::Unknown,
         };
 
         let memory_domain = memory_domain(props.device_type, &mem_props);

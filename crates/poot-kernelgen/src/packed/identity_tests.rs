@@ -108,6 +108,7 @@ fn fragment(dtype: FragmentDtype) -> Schedule {
         },
         run: RunLength::dividing(K),
         depth: 32,
+        pipeline: crate::StagePipeline::Single,
     }
 }
 

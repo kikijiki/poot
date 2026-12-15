@@ -3,6 +3,7 @@ poot-bench-runner	poot-bench-runner::bin/poot-bench-runner	model-free	memory_rep
 poot-bench-runner	poot-bench-runner::bin/poot-bench-runner	model-free	memory_report_tests::a_role_that_never_allocated_is_a_zero_class
 poot-bench-runner	poot-bench-runner::bin/poot-bench-runner	model-free	memory_report_tests::buffer_roles_group_into_the_four_classes_by_their_peak
 poot-bench-runner	poot-bench-runner::bin/poot-bench-runner	model-free	prefill_chunk_tests::a_bounded_curve_prefills_a_long_context_in_chunks_and_a_short_one_whole
+poot-bench-runner	poot-bench-runner::bin/poot-bench-runner	model-free	prefill_chunk_tests::omitted_prefill_chunk_uses_auto_policy_and_explicit_flag_bypasses_llc_cap
 poot-bench-runner	poot-bench-runner::bin/poot-bench-runner	model-free	prefill_chunk_tests::the_prefill_chunk_flag_is_read_and_limited_to_decode_curve
 poot-bench-runner	poot-bench-runner::bin/poot-bench-runner	model-free	preparation_tests::a_cold_process_counts_the_preparation_the_engine_did_while_opening
 poot-bench-runner	poot-bench-runner::bin/poot-bench-runner	model-free	preparation_tests::a_disabled_or_refused_kernel_cache_still_records_the_engines_artifact_builds
@@ -56,6 +57,7 @@ poot-codegen	poot-codegen	model-free	arch_tests::from_isa_name_rejects_empty
 poot-codegen	poot-codegen	model-free	arch_tests::scratch_paths_are_unique_per_nonce_and_distinct_from_out
 poot-codegen	poot-codegen	model-free	arch_tests::scratch_paths_handle_an_out_with_no_parent
 poot-codegen	poot-codegen	model-free	arch_tests::toolchain_maps_the_environment_to_one_binary_per_target
+poot-codegen	poot-codegen	model-free	arch_tests::toolchain_resolves_opt_beside_symlinked_llc
 poot-codegen	poot-codegen	model-free	cache::tests::a_base_directory_that_is_a_symlink_is_refused
 poot-codegen	poot-codegen	model-free	cache::tests::a_cache_compiles_with_the_tools_it_was_opened_over
 poot-codegen	poot-codegen	model-free	cache::tests::a_cache_hit_refreshes_an_aging_entry_so_the_prune_keeps_it
@@ -103,6 +105,7 @@ poot-codegen	poot-codegen	model-free	debranch::tests::assert_guard_becomes_branc
 poot-codegen	poot-codegen	model-free	debranch::tests::expected_false_shape_is_handled_symmetrically
 poot-codegen	poot-codegen	model-free	debranch::tests::no_trap_is_a_no_op
 poot-codegen	poot-codegen	model-free	debranch::tests::two_asserts_in_one_thread_both_contribute_distinct_bits
+poot-codegen	poot-codegen	model-free	emit::async_copy::tests::sync_lowering_matches_interp_including_predicated_oob_packed_f16
 poot-codegen	poot-codegen	model-free	emit::core::usize_width_tests::amdgcn_barrier_elision_uses_arch_wave
 poot-codegen	poot-codegen	model-free	emit::core::usize_width_tests::lds_globals_emit_undef_across_all_gpu_targets
 poot-codegen	poot-codegen	model-free	emit::core::usize_width_tests::nvptx_dynamic_shared_bytes_boundary_and_extern_shared_emission
@@ -155,6 +158,11 @@ poot-codegen	poot-codegen::aie_fragments	model-free	the_aie_core_refuses_an_atom
 poot-codegen	poot-codegen::aie_fragments	model-free	the_aie_core_refuses_every_operator_on_bf16_by_name
 poot-codegen	poot-codegen::aie_fragments	model-free	the_aie_core_refuses_every_other_fragment
 poot-codegen	poot-codegen::aie_fragments	model-free	the_aie_matrix_unit_is_one_opaque_bf16_tile_whose_elements_the_verifier_refuses_to_address
+poot-codegen	poot-codegen::async_copy	model-free	aie_core_refuses_async_copy_as_workgroup_memory
+poot-codegen	poot-codegen::async_copy	model-free	amdgcn_gfx1151_sync_fallback_compiles_with_zero_load_lds
+poot-codegen	poot-codegen::async_copy	model-free	capability_reports_async_global_to_lds_only_on_nvptx
+poot-codegen	poot-codegen::async_copy	model-free	nvptx_emits_real_cp_async_ptx_without_inbounds_on_predicated_gep
+poot-codegen	poot-codegen::async_copy	model-free	spirv_sync_fallback_passes_spirv_val
 poot-codegen	poot-codegen::constant_table	model-free	aie_core_refuses_a_constant_table
 poot-codegen	poot-codegen::constant_table	model-free	every_target_declares_the_table_in_its_constant_space
 poot-codegen	poot-codegen::constant_table	model-free	the_amdgcn_module_compiles
@@ -1373,6 +1381,9 @@ poot-graph-plan	poot-graph-plan	model-free	tests::view_transpose_matches_oracle_
 poot-graph-plan	poot-graph-plan	model-free	tests_contraction_parity::batched_tiled_gemm_is_one_body_across_the_tile_ceiling
 poot-graph-plan	poot-graph-plan	model-free	tests_contraction_parity::no_imported_contraction_kernel_exists_or_is_planned
 poot-graph-plan	poot-graph-plan	model-free	tests_contraction_parity::shared_weight_tiled_gemm_matches_the_oracle_across_the_tile_ceiling
+poot-graph-plan	poot-graph-plan	model-free	tests_contraction_parity::split_k_dense_tiled_and_epilogues_match_poot_eval
+poot-graph-plan	poot-graph-plan	model-free	tests_contraction_parity::split_k_packed_contraction_and_epilogue_match_poot_eval
+poot-graph-plan	poot-graph-plan	model-free	tests_contraction_parity::split_k_stays_off_when_cu_unknown_or_saturated
 poot-graph-plan	poot-graph-plan	model-free	types::tests::a_binding_must_cover_the_kernels_params
 poot-graph-plan	poot-graph-plan	model-free	types::tests::a_dispatch_that_reads_and_writes_one_scratch_is_refused
 poot-graph-plan	poot-graph-plan	model-free	types::tests::a_plan_with_no_dispatch_is_refused
@@ -1660,6 +1671,7 @@ poot-kernel-ir	poot-kernel-ir	model-free	interp::fragment::tests::a_one_core_fra
 poot-kernel-ir	poot-kernel-ir	model-free	interp::fragment::tests::each_subgroup_of_a_workgroup_computes_its_own_tile
 poot-kernel-ir	poot-kernel-ir	model-free	interp::fragment::tests::strided_tiles_accumulate_over_two_runs_of_the_contracted_extent
 poot-kernel-ir	poot-kernel-ir	model-free	interp::fragment::tests::the_layout_exposing_fragment_statements_are_refused_by_name
+poot-kernel-ir	poot-kernel-ir	model-free	interp::fragment::tests::wmma_load_lds_with_divergent_base_faults_as_divergent_collective
 poot-kernel-ir	poot-kernel-ir	model-free	interp::tests::a_barrier_makes_every_lanes_lds_write_visible
 poot-kernel-ir	poot-kernel-ir	model-free	interp::tests::a_body_that_never_terminates_hits_the_step_limit
 poot-kernel-ir	poot-kernel-ir	model-free	interp::tests::a_butterfly_of_shuffles_sums_each_run_of_32_lanes
@@ -1678,6 +1690,9 @@ poot-kernel-ir	poot-kernel-ir	model-free	interp::tests::a_vector_load_at_a_near_
 poot-kernel-ir	poot-kernel-ir	model-free	interp::tests::an_exact_narrowing_keeps_narrow_values_and_faults_on_any_other
 poot-kernel-ir	poot-kernel-ir	model-free	interp::tests::an_integer_vector_load_reads_the_lanes_from_its_element_index
 poot-kernel-ir	poot-kernel-ir	model-free	interp::tests::an_invalid_body_or_wrong_buffers_are_refused_before_running
+poot-kernel-ir	poot-kernel-ir	model-free	interp::tests::async_copy_aligned_4_8_16_bytes
+poot-kernel-ir	poot-kernel-ir	model-free	interp::tests::async_copy_false_predicate_oob_zero_fills_and_misaligned_faults
+poot-kernel-ir	poot-kernel-ir	model-free	interp::tests::async_copy_packed_f16_and_bf16_into_u32_preserves_bits
 poot-kernel-ir	poot-kernel-ir	model-free	interp::tests::atomic_add_across_workgroups_counts_every_lane_and_returns_old_values
 poot-kernel-ir	poot-kernel-ir	model-free	interp::tests::casts_follow_rust_as_semantics
 poot-kernel-ir	poot-kernel-ir	model-free	interp::tests::compare_exchange_replaces_only_on_a_match
@@ -1700,6 +1715,7 @@ poot-kernel-ir	poot-kernel-ir	model-free	serialize::tests::a_global_atomic_is_re
 poot-kernel-ir	poot-kernel-ir	model-free	serialize::tests::a_grid_the_workgroups_do_not_tile_is_refused
 poot-kernel-ir	poot-kernel-ir	model-free	serialize::tests::a_matrix_fragment_is_refused_as_a_subgroup_collective
 poot-kernel-ir	poot-kernel-ir	model-free	serialize::tests::a_subgroup_shuffle_is_refused_as_a_subgroup_collective
+poot-kernel-ir	poot-kernel-ir	model-free	serialize::tests::async_copy_statements_are_refused_as_workgroup_memory
 poot-kernel-ir	poot-kernel-ir	model-free	serialize::tests::serializing_a_grid_matches_running_it
 poot-kernel-ir	poot-kernel-ir	model-free	serialize::tests::workgroup_memory_is_refused
 poot-kernel-ir	poot-kernel-ir	model-free	test_support::subgroup_shuffle::tests::the_interpreter_stores_what_the_host_expectation_says
@@ -1751,6 +1767,10 @@ poot-kernel-ir	poot-kernel-ir	model-free	tests::vec_ty_delegates_to_elem
 poot-kernel-ir	poot-kernel-ir	model-free	tests::well_formed_bodies_verify
 poot-kernel-ir	poot-kernel-ir	model-free	tests::wmma_shape_no_matrix_unit_has_is_rejected
 poot-kernel-ir	poot-kernel-ir	model-free	tests::workgroup_array_accesses_are_typed_by_the_declaration
+poot-kernel-ir	poot-kernel-ir	model-free	verify::tests::async_copy_uses_are_tracked_for_definite_assignment
+poot-kernel-ir	poot-kernel-ir	model-free	verify::tests::invalid_async_copy_width_cache_source_and_types_are_rejected
+poot-kernel-ir	poot-kernel-ir	model-free	verify::tests::uncommitted_or_undrained_async_copies_are_rejected
+poot-kernel-ir	poot-kernel-ir	model-free	verify::tests::valid_async_copy_forms_and_two_stage_loop_verify
 poot-kernel-ir	poot-kernel-ir::fragment_collective	model-free	a_branch_on_an_accumulator_element_is_lane_divergent
 poot-kernel-ir	poot-kernel-ir::fragment_collective	model-free	a_lane_dependent_modulus_that_is_not_a_subgroup_multiple_is_rejected
 poot-kernel-ir	poot-kernel-ir::fragment_collective	model-free	a_lane_prefix_shorter_than_a_subgroup_is_rejected
@@ -1858,8 +1878,10 @@ poot-kernelgen	poot-kernelgen	model-free	contraction::tests::a_packed_expert_rou
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::a_shape_no_whole_round_holds_stages_one_fragment_step
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::a_tie_between_exact_and_narrowed_stays_exact
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::compile_feedback_weighs_a_tiling_the_held_share_refuses
+poot-kernelgen	poot-kernelgen	model-free	contraction::tests::double_async_loop_registers_charges_zero_for_direct_async_operands
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::every_tiled_contraction_has_a_probe
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::grouped_rows_count_whole_tiles_per_bucket
+poot-kernelgen	poot-kernelgen	model-free	contraction::tests::mismatched_16bit_activation_refuses_direct_async_and_probes_stored_dtype
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::rows_expected_to_touch_fewer_buckets_than_they_have
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::the_candidates_are_the_tilings_the_device_runs
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::the_comparison_is_for_grouped_rows_on_a_device_that_tiles_them
@@ -1869,6 +1891,8 @@ poot-kernelgen	poot-kernelgen	model-free	contraction::tests::the_matrix_units_ra
 poot-kernelgen	poot-kernelgen	model-free	contraction::tiled::tests::a_round_holds_the_reads_its_decode_uses
 poot-kernelgen	poot-kernelgen	model-free	contraction::tiled::tests::a_split_moves_the_reads_ahead_and_keeps_their_uses
 poot-kernelgen	poot-kernelgen	model-free	contraction::tiled::tests::opaque_fragment_aliases_scratch_lds_and_inserts_pre_drain_barrier
+poot-kernelgen	poot-kernelgen	model-free	contraction::tiled::tests::split_k_dense_tiled_and_scalar_leaf_reduce_match_oracle
+poot-kernelgen	poot-kernelgen	model-free	contraction::tiled::tests::split_k_refuses_partial_epilogue_and_invalid_slice_counts
 poot-kernelgen	poot-kernelgen	model-free	emit::tests::a_run_declared_more_aligned_than_its_start_is_refused
 poot-kernelgen	poot-kernelgen	model-free	emit::tests::an_aligned_run_reads_only_its_words
 poot-kernelgen	poot-kernelgen	model-free	emit::tests::reads_a_full_word_at_a_word_boundary
@@ -1999,6 +2023,14 @@ poot-kernelgen	poot-kernelgen	model-free	synchronization::tests::workgroup_compa
 poot-kernelgen	poot-kernelgen	model-free	synchronization::tests::workgroup_local_atomic_compiles_to_both_backends
 poot-kernelgen	poot-kernelgen	model-free	synchronization::tests::workgroup_local_atomic_is_ordered_at_workgroup_scope
 poot-kernelgen	poot-kernelgen	model-free	wmma::tests::wmma_loadlds_nvptx
+poot-kernelgen	poot-kernelgen::async_pipeline	model-free	sc301_sc302_hybrid_narrow_f16_act_with_bf16_packed_weight_double_async
+poot-kernelgen	poot-kernelgen::async_pipeline	model-free	sc301_sm120_dense_contraction_selects_double_async_with_2cta_lds_and_ptx
+poot-kernelgen	poot-kernelgen::async_pipeline	model-free	sc301_sm120_tiled_attention_emits_cp_async_and_three_barriers_in_loop
+poot-kernelgen	poot-kernelgen::async_pipeline	model-free	sc302_double_async_dense_contraction_partial_tiles_match_single_bit_for_bit
+poot-kernelgen	poot-kernelgen::async_pipeline	model-free	sc302_double_async_indexed_moe_ragged_buckets_match_single
+poot-kernelgen	poot-kernelgen::async_pipeline	model-free	sc302_double_async_tiled_attention_matches_single_across_modes
+poot-kernelgen	poot-kernelgen::async_pipeline	model-free	sc302_split_k_double_async_matches_single
+poot-kernelgen	poot-kernelgen::async_pipeline	model-free	sc302_zero_k_contraction_refused_and_runtime_empty_k_skips_prologue
 poot-kernelgen	poot-kernelgen::block_top_k	model-free	a_block_count_no_count_width_holds_is_refused
 poot-kernelgen	poot-kernelgen::block_top_k	model-free	a_lane_at_the_widest_count_of_its_width_does_not_carry
 poot-kernelgen	poot-kernelgen::block_top_k	model-free	an_awkward_block_count_selects_what_the_definition_selects
@@ -2759,6 +2791,11 @@ poot-llm	poot-llm	model-free	driver::block_table::tests::prefix_cache_admit_reus
 poot-llm	poot-llm	model-free	driver::block_table::tests::shared_cache_draws_from_one_pool_across_slots
 poot-llm	poot-llm	model-free	driver::block_table::tests::shared_pool_serves_more_short_sequences_than_contiguous_reserves
 poot-llm	poot-llm	model-free	driver::block_table::tests::the_device_table_account_asks_only_for_what_changed
+poot-llm	poot-llm	model-free	driver::cache_chunk::tests::extract_profile_detects_routed_moe_sparsity_from_compiled_graph
+poot-llm	poot-llm	model-free	driver::cache_chunk::tests::extract_profile_ignores_draft_model_entries_and_probe_disables_draft
+poot-llm	poot-llm	model-free	driver::cache_chunk::tests::fit_prefill_chunk_caps_auto_by_llc_and_preserves_explicit_and_unknown_llc
+poot-llm	poot-llm	model-free	driver::cache_chunk::tests::fit_prefill_chunk_probes_at_single_row_under_tight_multi_row_trace_budget
+poot-llm	poot-llm	model-free	driver::cache_chunk::tests::llc_chunk_cap_balances_dense_cache_residency_and_moe_expert_sparsity
 poot-llm	poot-llm	model-free	driver::capacity::tests::a_coordinators_refusal_passes_a_candidate_over_and_an_unknown_capacity_ends_the_search
 poot-llm	poot-llm	model-free	driver::capacity::tests::a_plan_failure_ends_the_search
 poot-llm	poot-llm	model-free	driver::capacity::tests::a_pooled_plan_has_exact_pool_bytes_and_matches_the_prepared_counters
@@ -3134,6 +3171,7 @@ poot-llm	poot-llm::host	model-free	error_sizes::boxing_a_cause_does_not_cut_the_
 poot-llm	poot-llm::host	model-free	error_sizes::every_boxed_cause_across_the_device_error_enums_preserves_its_source
 poot-llm	poot-llm::host	model-free	error_sizes::every_boxed_cause_still_converts_through_a_single_question_mark
 poot-llm	poot-llm::host	model-free	error_sizes::slice_one_error_types_stay_under_the_clippy_threshold
+poot-llm	poot-llm::host	model-free	flash_next_budget::flash_next_auto_chunk_retains_moe_row_fill_on_sm120_l2
 poot-llm	poot-llm::host	model-free	flash_next_budget::flash_next_plans_on_vulkan_with_its_gather_tables_hosted
 poot-llm	poot-llm::host	model-free	flash_next_budget::flash_next_q2_footprint_on_a_96_gb_card
 poot-llm	poot-llm::host	model-free	flash_next_budget::the_budget_refuses_flash_next_before_any_allocation
@@ -4260,6 +4298,8 @@ poot-models	poot-models::kv_extent	model-free	a_paged_pool_keeps_its_logical_ext
 poot-models	poot-models::kv_extent	model-free	a_traced_cache_is_declared_at_the_logical_capacity
 poot-models	poot-models::kv_extent	model-free	no_model_code_names_the_dram_channel_rule
 poot-models	poot-models::kv_extent	model-free	the_padded_position_never_reaches_the_logits
+poot-models	poot-models::launch_census	model-free	sm120_ptx_qwen3_4b_prefill_selects_double_async_with_2cta_lds
+poot-models	poot-models::launch_census	model-free	sm120_small_n_dense_tiled_launches_at_least_128_ctas_via_split_k
 poot-models	poot-models::launch_census	model-free	strix_halo_vulkan_qwen3_4b_prefill_selects_fragment_tiled
 poot-models	poot-models::launch_census	model-free	the_launch_census_matches_the_checked_in_file
 poot-models	poot-models::layer_tags	model-free	every_registered_family_tags_one_run_per_configured_layer
@@ -5965,6 +6005,8 @@ poot-target	poot-target	model-free	storage::tests::f16_packed_is_its_own_record_
 poot-target	poot-target	model-free	tests::a_launch_follows_the_register_file_and_limits_of_its_caps
 poot-target	poot-target	model-free	tests::a_vpu_target_names_its_platform_and_arithmetic
 poot-target	poot-target	model-free	tests::calibration_labels_name_the_backend_and_the_amd_gfx_code
+poot-target	poot-target	model-free	tests::device_caps_llc_bytes_follows_perf_calibration
+poot-target	poot-target	model-free	tests::two_stage_lds_cap_respects_per_cu_residency_budget
 poot-target	poot-target	model-free	tests::wgpu_default_has_a_watchdog_budget_and_rocm_default_does_not
 poot-target	poot-target	model-free	vpu::tests::a_computed_result_is_admitted_only_strictly_inside_the_range
 poot-target	poot-target	model-free	vpu::tests::the_range_precondition_holds_at_the_edges_of_fp16

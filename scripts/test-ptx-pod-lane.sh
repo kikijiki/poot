@@ -169,6 +169,11 @@ cat > "$H/podstub/llc" <<'EOF'
 echo "stub llc"
 EOF
 
+cat > "$H/podstub/opt" <<'EOF'
+#!/bin/sh
+echo "stub opt"
+EOF
+
 cat > "$H/podstub/nvidia-smi" <<'EOF'
 #!/bin/sh
 echo "GPU 0: stub"

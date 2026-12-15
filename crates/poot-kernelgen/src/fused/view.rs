@@ -233,6 +233,10 @@ pub(crate) fn row_size(k: &RowKernel, rank: usize, w: usize, schedule: RowSchedu
         .fold(BodySize::default(), |sum, step| match step {
             RowOp::Pointwise { op, .. } => sum.plus(op.step_size()),
             RowOp::Reduce { .. } => sum,
+            RowOp::ScalarLeaf { .. } => sum.plus(PACKED_LANE_READ).plus(BodySize {
+                instructions: 4,
+                locals: 4,
+            }),
         });
     let packed_leaves = k
         .leaf_storage

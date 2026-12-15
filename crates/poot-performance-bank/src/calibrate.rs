@@ -94,7 +94,7 @@ fn tiled_shape((m, k, n): (usize, usize, usize)) -> TiledShape {
         rows: TiledRows::Dense,
         narrowed: None,
         weight: poot_kernelgen::StagedWeight::Dense { bits: 16 },
-        activation_bits: 32,
+        activation_stored: None,
     }
 }
 
@@ -495,7 +495,7 @@ fn indexed_terms(
                 },
                 narrowed: None,
                 weight: poot_kernelgen::StagedWeight::Dense { bits: 16 },
-                activation_bits: 32,
+                activation_stored: None,
             };
             Ok(tiling.cost_terms(shape, caps))
         }
@@ -1381,7 +1381,7 @@ fn packed_grouped_shape(
         },
         narrowed: precision.fragment_dtype(),
         weight: poot_kernelgen::StagedWeight::Packed(format),
-        activation_bits: poot_kernelgen::activation_bits(None),
+        activation_stored: None,
     })
 }
 

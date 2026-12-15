@@ -496,8 +496,8 @@ fn a_paged_pool_plans_by_its_blocks() {
 fn the_prefill_chunk_is_the_largest_that_fits_the_device() {
     use poot_executor::Executor;
     use poot_llm::driver::capacity::{
-        AdmitError, CapacityRefusal, Observation, SUPPORT_RESERVE_BYTES, chunk_candidates,
-        fit_prefill_chunk,
+        AdmitError, CapacityRefusal, Observation, PrefillChunkPolicy, SUPPORT_RESERVE_BYTES,
+        chunk_candidates, fit_prefill_chunk,
     };
 
     assert_eq!(chunk_candidates(nz(8), nz(1)), [nz(8), nz(4), nz(2), nz(1)]);
@@ -543,7 +543,7 @@ fn the_prefill_chunk_is_the_largest_that_fits_the_device() {
             || Observation::of(&executor),
             &options(64),
             &shapes(AdmittedKvLayout::Contiguous),
-            &candidates,
+            PrefillChunkPolicy::Auto(&candidates),
         );
         let held = executor.device_memory().iter().all(|memory| {
             memory

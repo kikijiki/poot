@@ -120,6 +120,12 @@ pub(crate) fn dense_tiled_contraction(
         conversions,
     } = read;
     const GENERATOR: &str = "dense_tiled_contraction";
+    if extents.split_k > 1 && epilogue.is_some() {
+        return Err(KernelGenError::Unsupported {
+            request: GENERATOR,
+            reason: "a Split-K partial contraction writes FP32 partials and runs its epilogue after reduction",
+        });
+    }
     let lane = weight.lane(GENERATOR)?;
     let launch = TiledLaunch::of(schedule, weight.layout(), precision, extents, lds_bytes)?;
     let k = extents.k;
@@ -173,7 +179,7 @@ pub(crate) fn dense_tiled_contraction(
         1
     };
     let direct_packed_words = launch.packed_lds()
-        && launch.whole_rounds()
+        && (launch.whole_rounds() || launch.b_async_width().is_some())
         && word_aligned
         && lane.per_word() == 2
         && matches!(
@@ -474,7 +480,7 @@ mod tests {
                     weight: crate::StagedWeight::Dense {
                         bits: weight.bits(),
                     },
-                    activation_bits: 32,
+                    activation_stored: None,
                 };
                 for tiling in RegisterTiling::candidates(tiled_shape, &caps) {
                     let body = dense_tiled_contraction(
@@ -484,6 +490,7 @@ mod tests {
                         super::TiledExtents {
                             k,
                             out_per_block: n,
+                            split_k: 1,
                         },
                         None,
                         super::TiledRead {
@@ -552,7 +559,7 @@ mod tests {
                 }],
                 output: EpilogueInput::Step(0),
             };
-            let shape = |activation_bits| TiledShape {
+            let shape = |activation_stored| TiledShape {
                 blocks: 1,
                 m_per_block: m,
                 out_per_block: n,
@@ -563,15 +570,16 @@ mod tests {
                 weight: crate::StagedWeight::Dense {
                     bits: weight.bits(),
                 },
-                activation_bits,
+                activation_stored,
             };
-            for tiling in RegisterTiling::candidates(shape(16), &caps) {
+            for tiling in RegisterTiling::candidates(shape(Some(FragmentDtype::Bf16)), &caps) {
                 let (tile_rows, tile_cols) = tiling.output_tile();
                 let tiles = m.div_ceil(tile_rows) * n.div_ceil(tile_cols);
                 let meta = [k as u32, n as u32, m as u32, tiles as u32, 0];
                 let extents = super::TiledExtents {
                     k,
                     out_per_block: n,
+                    split_k: 1,
                 };
                 let interpret = |body: &poot_kernel_ir::Body, activation: Buffer, out: Buffer| {
                     let mut buffers = vec![

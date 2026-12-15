@@ -166,7 +166,7 @@ fn dense_tiled(
             weight: crate::StagedWeight::Dense {
                 bits: weight.bits(),
             },
-            activation_bits: 32,
+            activation_stored: None,
         },
         caps,
     );

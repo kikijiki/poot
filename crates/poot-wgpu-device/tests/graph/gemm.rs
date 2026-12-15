@@ -81,7 +81,7 @@ fn planned_tile(m: usize, k: usize, n: usize) -> (usize, usize) {
             rows: poot_kernelgen::TiledRows::Dense,
             narrowed: None,
             weight: poot_kernelgen::StagedWeight::Dense { bits: 32 },
-            activation_bits: 32,
+            activation_stored: None,
         },
         &poot_test_util::device_caps::default_caps_for(poot_target::Backend::SpirvVulkan),
     )

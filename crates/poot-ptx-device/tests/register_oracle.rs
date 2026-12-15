@@ -180,6 +180,8 @@ fn caps(lifted: bool) -> DeviceCaps {
         register_file: Queried::Known(file),
         compute_units: Queried::Known(188),
         perf_calibration: Calibrated::of_cuda_compute_capability(12, 0),
+        // Historical POOT-1537 sweep planned synchronous StagePipeline::Single schedules prior to POOT-150b.
+        async_global_to_lds: false,
         ..DeviceCaps::ptx_default()
     }
 }
@@ -249,7 +251,7 @@ fn tiled_shape(shape: &Shape, rows: usize, narrow: bool) -> TiledShape {
         rows: TiledRows::Dense,
         narrowed: precision.fragment_dtype(),
         weight,
-        activation_bits: 32,
+        activation_stored: None,
     }
 }
 
@@ -320,13 +322,16 @@ fn sweep_kernels(part: Part) -> Vec<Kernel> {
                         // POOT-1760 switched NVIDIA matrix units from `Opaque` to
                         // `Declared(NvptxM16N8K16)`, eliminating `SCRATCH_ARRAY` and freeing LDS so
                         // `fragment_depth` promotes `83` previously `Opaque` `depth: 32` geometries
-                        // to `depth: 64`. Map both layout and those `depth: 64 -> 32` promotions
-                        // solely for looking up the untouched historical POOT-1537 `.tsv` rows
-                        // while rebuilding real `Declared(NvptxM16N8K16)` bodies from the current
-                        // planner (until the batched Wave-4 RunPod re-sweep updates the `.tsv` tables
-                        // for `Declared(NvptxM16N8K16)`, opt-in `101,376` B LDS, and POOT-1759).
-                        let table_key =
-                            key.replace("layout: Declared(NvptxM16N8K16)", "layout: Opaque");
+                        // to `depth: 64`; POOT-150b added `pipeline: StagePipeline` to
+                        // `Schedule::FragmentTiled` (these historical shapes plan as `Single`). Map
+                        // layout, `pipeline: Single`, and those `depth: 64 -> 32` promotions solely
+                        // for looking up the untouched historical POOT-1537 `.tsv` rows while
+                        // rebuilding real `Declared(NvptxM16N8K16)` bodies from the current planner
+                        // (until the batched Wave-4 RunPod re-sweep updates the `.tsv` tables for
+                        // `Declared(NvptxM16N8K16)`, opt-in `101,376` B LDS, `POOT-150b`, and POOT-1759).
+                        let table_key = key
+                            .replace("layout: Declared(NvptxM16N8K16)", "layout: Opaque")
+                            .replace(", pipeline: Single", "");
                         let (matched_key, &(ptxas_registers, spills), promoted) =
                             if let Some(verdict) = table.get(&table_key) {
                                 (table_key, verdict, false)

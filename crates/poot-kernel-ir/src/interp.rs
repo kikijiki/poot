@@ -200,6 +200,20 @@ pub enum Fault {
         /// The alignment the load claims.
         align_bytes: u32,
     },
+    /// A [`Statement::AsyncCopyGlobalToLds`] whose source or destination byte offset is not aligned to `copy_bytes`.
+    #[error(
+        "async copy {what} index {index} ({elem_bytes}-byte elements) is not {copy_bytes}-byte aligned"
+    )]
+    MisalignedAsyncCopy {
+        /// Which storage was misaligned.
+        what: &'static str,
+        /// The starting element index.
+        index: usize,
+        /// The element width in bytes.
+        elem_bytes: u32,
+        /// The async copy width in bytes.
+        copy_bytes: u8,
+    },
     #[error("{what} element {index} is read before it is written")]
     /// An element was read before any write to it.
     Uninitialized {
@@ -662,7 +676,21 @@ impl Workgroup<'_> {
                 }
             }
         }
-        if let Statement::WmmaLoad { dst, .. } = statement {
+        if let Statement::WmmaLoadLds { array, base, .. }
+        | Statement::WmmaStoreLds { array, base, .. } = statement
+        {
+            let mut named = None;
+            for &id in run {
+                let here = statement_site(&lanes[id]);
+                let start = self
+                    .index_operand(&lanes[id], base)
+                    .map_err(|f| (id as u32, here, f))?;
+                if *named.get_or_insert((*array, start)) != (*array, start) {
+                    return Err(divergent(id, &lanes[id], "the lanes name different tiles"));
+                }
+            }
+        }
+        if let Statement::WmmaLoad { dst, .. } | Statement::WmmaLoadLds { dst, .. } = statement {
             // One load fills the whole fragment, so the memory sees each element read once.
             let here = statement_site(&lanes[first]);
             self.statement(&mut lanes[first], statement)
@@ -672,6 +700,12 @@ impl Workgroup<'_> {
                 lanes[id].locals[dst.index as usize] = loaded.clone();
             }
             return Ok(());
+        }
+        if let Statement::WmmaStoreLds { .. } = statement {
+            let here = statement_site(&lanes[first]);
+            return self
+                .statement(&mut lanes[first], statement)
+                .map_err(|f| (first as u32, here, f));
         }
         for &id in run {
             let here = statement_site(&lanes[id]);
@@ -824,6 +858,107 @@ impl Workgroup<'_> {
         self.scalar_operand(lane, operand)?.index()
     }
 
+    fn async_copy_global_to_lds(
+        &mut self,
+        lane: &Lane,
+        dst_array: u8,
+        dst_idx: &Operand,
+        src: &Place,
+        bytes: u8,
+        predicate: Option<&Operand>,
+    ) -> Result<(), Fault> {
+        let copy_bytes = usize::from(bytes);
+        let dst_index = self.index_operand(lane, dst_idx)?;
+        let active = match predicate {
+            Some(pred) => match self.scalar_operand(lane, pred)? {
+                Scalar::Bool(v) => v,
+                _ => {
+                    return Err(Fault::IllTyped {
+                        invariant: "an async copy predicate is a bool",
+                    });
+                }
+            },
+            None => true,
+        };
+        let dst_elem = self.body.workgroup_locals[dst_array as usize]
+            .elem_ty
+            .clone();
+        let dst_elem_bytes = dst_elem.buffer_element_bytes().ok_or(Fault::IllTyped {
+            invariant: "async copy destination element has a static byte width",
+        })? as usize;
+        if !(dst_index.saturating_mul(dst_elem_bytes)).is_multiple_of(copy_bytes) {
+            return Err(Fault::MisalignedAsyncCopy {
+                what: "workgroup array",
+                index: dst_index,
+                elem_bytes: dst_elem_bytes as u32,
+                copy_bytes: bytes,
+            });
+        }
+        let dst_elems = copy_bytes / dst_elem_bytes;
+        let lds_len = self.lds[dst_array as usize].len();
+        if dst_index
+            .checked_add(dst_elems)
+            .is_none_or(|end| end > lds_len)
+        {
+            return Err(Fault::OutOfBounds {
+                what: "workgroup array",
+                index: dst_index.saturating_add(dst_elems - 1),
+                len: lds_len,
+            });
+        }
+        // Check predicate BEFORE indexing `src`: a false-predicated OOB tail index zero-fills LDS without faulting.
+        if !active {
+            let zero = zero_scalar(&dst_elem)?;
+            for i in 0..dst_elems {
+                self.lds[dst_array as usize][dst_index + i] = Some(zero);
+            }
+            return Ok(());
+        }
+        let Cell::Buffer {
+            param,
+            index: src_index,
+        } = self.cell(lane, src)?
+        else {
+            return Err(Fault::IllTyped {
+                invariant: "async copy source must be a buffer element",
+            });
+        };
+        let src_elem = self.buffers[param].elem.clone();
+        let src_elem_bytes = src_elem.buffer_element_bytes().ok_or(Fault::IllTyped {
+            invariant: "async copy source element has a static byte width",
+        })? as usize;
+        if !(src_index.saturating_mul(src_elem_bytes)).is_multiple_of(copy_bytes) {
+            return Err(Fault::MisalignedAsyncCopy {
+                what: "buffer",
+                index: src_index,
+                elem_bytes: src_elem_bytes as u32,
+                copy_bytes: bytes,
+            });
+        }
+        let src_elems = copy_bytes / src_elem_bytes;
+        let range = lane_run(src_index, src_elems, self.buffers[param].data.len())?;
+        self.buffers[param].count_reads(range);
+        if dst_elem == src_elem {
+            for i in 0..dst_elems {
+                let value = self.buffers[param].data[src_index + i];
+                self.lds[dst_array as usize][dst_index + i] = Some(value);
+            }
+            Ok(())
+        } else if dst_elem == Ty::U32 && matches!(src_elem, Ty::F16 | Ty::BF16) {
+            for i in 0..dst_elems {
+                let lo = self.buffers[param].data[src_index + 2 * i];
+                let hi = self.buffers[param].data[src_index + 2 * i + 1];
+                let packed = pack_halves(lo, hi)?;
+                self.lds[dst_array as usize][dst_index + i] = Some(packed);
+            }
+            Ok(())
+        } else {
+            Err(Fault::IllTyped {
+                invariant: "incompatible async copy element types",
+            })
+        }
+    }
+
     // --- statements -------------------------------------------------------------------------
 
     fn statement(&mut self, lane: &mut Lane, statement: &Statement) -> Result<(), Fault> {
@@ -840,7 +975,25 @@ impl Workgroup<'_> {
             Statement::StorageLive(_) | Statement::StorageDead(_) => Ok(()),
             // Lockstep execution is sequentially consistent: there is nothing to order, and no instruction
             // schedule to bound.
-            Statement::Fence { .. } | Statement::SchedulingBoundary => Ok(()),
+            Statement::Fence { .. }
+            | Statement::SchedulingBoundary
+            | Statement::AsyncCommitGroup
+            | Statement::AsyncWaitGroup { .. } => Ok(()),
+            Statement::AsyncCopyGlobalToLds {
+                dst_array,
+                dst_idx,
+                src,
+                bytes,
+                predicate,
+                ..
+            } => self.async_copy_global_to_lds(
+                lane,
+                *dst_array,
+                dst_idx,
+                src,
+                *bytes,
+                predicate.as_ref(),
+            ),
             Statement::WorkgroupLocalWrite { idx, value, array } => {
                 let index = self.index_operand(lane, idx)?;
                 let value = self.scalar_operand(lane, value)?;
@@ -880,13 +1033,43 @@ impl Workgroup<'_> {
                 tile, stride, src, ..
             } => self.wmma_store(lane, tile, *stride, *src),
             Statement::WmmaZero { dst, .. } => self.wmma_zero(lane, *dst),
+            Statement::WmmaLoadLds {
+                role,
+                array,
+                base,
+                major,
+                stride,
+                dst,
+                ..
+            } => self.wmma_load_lds(
+                lane,
+                *role,
+                fragment::LdsTile {
+                    array: *array,
+                    base,
+                    major: *major,
+                    stride: *stride,
+                },
+                *dst,
+            ),
+            Statement::WmmaStoreLds {
+                array,
+                base,
+                major,
+                stride,
+                src,
+                ..
+            } => self.wmma_store_lds(
+                lane,
+                fragment::LdsTile {
+                    array: *array,
+                    base,
+                    major: *major,
+                    stride: *stride,
+                },
+                *src,
+            ),
             // These expose a fragment's layout, which is per target.
-            Statement::WmmaLoadLds { .. } => Err(Fault::Unsupported {
-                statement: "WmmaLoadLds",
-            }),
-            Statement::WmmaStoreLds { .. } => Err(Fault::Unsupported {
-                statement: "WmmaStoreLds",
-            }),
             Statement::WmmaElemRead { .. } => Err(Fault::Unsupported {
                 statement: "WmmaElemRead",
             }),
@@ -1555,6 +1738,20 @@ fn pack_halves(low: Scalar, high: Scalar) -> Result<Scalar, Fault> {
         )),
         _ => Err(Fault::IllTyped {
             invariant: "pack halves takes two F16 or two BF16 scalars",
+        }),
+    }
+}
+
+fn zero_scalar(ty: &Ty) -> Result<Scalar, Fault> {
+    match ty {
+        Ty::F16 => Ok(Scalar::F16(0.0)),
+        Ty::BF16 => Ok(Scalar::BF16(0.0)),
+        Ty::F32 => Ok(Scalar::F32(0.0)),
+        Ty::F64 => Ok(Scalar::F64(0.0)),
+        Ty::I32 => Ok(Scalar::I32(0)),
+        Ty::U32 => Ok(Scalar::U32(0)),
+        _ => Err(Fault::IllTyped {
+            invariant: "async copy destination element has a zero scalar",
         }),
     }
 }
@@ -2986,5 +3183,249 @@ mod tests {
         );
         assert_eq!(bits(&run_probe(true)), bits(&fused));
         assert_eq!(bits(&run_probe(false)), bits(&unfused));
+    }
+
+    /// Aligned 4, 8, and 16-byte async copies transfer contiguous global slice elements into LDS.
+    #[test]
+    fn async_copy_aligned_4_8_16_bytes() {
+        use crate::AsyncCopyCache;
+
+        for (bytes, cache) in [
+            (4u8, AsyncCopyCache::CacheAll),
+            (8u8, AsyncCopyCache::CacheAll),
+            (16u8, AsyncCopyCache::CacheAll),
+            (16u8, AsyncCopyCache::BypassL1),
+        ] {
+            let count = (bytes / 4) as usize;
+            // _1: &[u32], _2: &mut [u32], _3: src_idx, _4: val, _5: out_idx
+            let mut stmts = vec![
+                assign(3, Rvalue::Use(cusize(count as u64))),
+                Statement::AsyncCopyGlobalToLds {
+                    dst_array: 0,
+                    dst_idx: cusize(count as u64),
+                    src: element_of(1, 3),
+                    bytes,
+                    cache,
+                    predicate: None,
+                },
+                Statement::AsyncCommitGroup,
+                Statement::AsyncWaitGroup { max_pending: 0 },
+            ];
+            for k in 0..count {
+                stmts.push(assign(5, Rvalue::Use(cusize(k as u64))));
+                stmts.push(assign(
+                    4,
+                    Rvalue::WorkgroupLocalRead {
+                        array: 0,
+                        idx: cusize((count + k) as u64),
+                    },
+                ));
+                stmts.push(Statement::Assign(element_of(2, 5), Rvalue::Use(copy(4))));
+            }
+            let mut body = body_of(
+                2,
+                vec![
+                    buffer_ty(Ty::U32),
+                    buffer_ty(Ty::U32),
+                    Ty::Usize,
+                    Ty::U32,
+                    Ty::Usize,
+                ],
+                vec![block(stmts, Terminator::Return)],
+                [1, 1, 1],
+            );
+            body.workgroup_locals.push(WorkgroupLocalDecl {
+                elem_ty: Ty::U32,
+                len: 16,
+            });
+            let input: Vec<u32> = (10..26).collect();
+            let mut buffers = [
+                Buffer::from_u32s(&input),
+                Buffer::from_u32s(&vec![0; count]),
+            ];
+            run(&body, [1, 1, 1], &mut buffers).expect("aligned async copy runs");
+            assert_eq!(
+                buffers[1].to_u32s().unwrap(),
+                input[count..2 * count],
+                "{bytes}B {cache:?}"
+            );
+        }
+    }
+
+    /// Packed `F16 -> U32` and `BF16 -> U32` async copies preserve exact 16-bit bit patterns.
+    #[test]
+    fn async_copy_packed_f16_and_bf16_into_u32_preserves_bits() {
+        use crate::AsyncCopyCache;
+
+        let values = [1.0f32, -2.5, 0.25, 3.5, -0.5, 4.0, 7.0, -8.25];
+        for (src_ty, buf, expected) in [
+            (
+                Ty::F16,
+                Buffer::from_halves(Ty::F16, &values),
+                (0..4)
+                    .map(|i| {
+                        u32::from(f32_to_f16(values[2 * i]))
+                            | (u32::from(f32_to_f16(values[2 * i + 1])) << 16)
+                    })
+                    .collect::<Vec<u32>>(),
+            ),
+            (
+                Ty::BF16,
+                Buffer::from_halves(Ty::BF16, &values),
+                (0..4)
+                    .map(|i| {
+                        u32::from(f32_to_bf16(values[2 * i]))
+                            | (u32::from(f32_to_bf16(values[2 * i + 1])) << 16)
+                    })
+                    .collect::<Vec<u32>>(),
+            ),
+        ] {
+            let mut stmts = vec![
+                assign(3, Rvalue::Use(cusize(0))),
+                Statement::AsyncCopyGlobalToLds {
+                    dst_array: 0,
+                    dst_idx: cusize(0),
+                    src: element_of(1, 3),
+                    bytes: 16,
+                    cache: AsyncCopyCache::BypassL1,
+                    predicate: None,
+                },
+                Statement::AsyncCommitGroup,
+                Statement::AsyncWaitGroup { max_pending: 0 },
+            ];
+            for k in 0..4u64 {
+                stmts.push(assign(5, Rvalue::Use(cusize(k))));
+                stmts.push(assign(
+                    4,
+                    Rvalue::WorkgroupLocalRead {
+                        array: 0,
+                        idx: cusize(k),
+                    },
+                ));
+                stmts.push(Statement::Assign(element_of(2, 5), Rvalue::Use(copy(4))));
+            }
+            let mut body = body_of(
+                2,
+                vec![
+                    buffer_ty(src_ty.clone()),
+                    buffer_ty(Ty::U32),
+                    Ty::Usize,
+                    Ty::U32,
+                    Ty::Usize,
+                ],
+                vec![block(stmts, Terminator::Return)],
+                [1, 1, 1],
+            );
+            body.workgroup_locals.push(WorkgroupLocalDecl {
+                elem_ty: Ty::U32,
+                len: 8,
+            });
+            let mut buffers = [buf, Buffer::from_u32s(&[0; 4])];
+            run(&body, [1, 1, 1], &mut buffers).expect("packed async copy runs");
+            assert_eq!(buffers[1].to_u32s().unwrap(), expected, "{src_ty:?}");
+        }
+    }
+
+    /// A false-predicated async copy with an OOB source index zero-fills LDS without faulting, and misaligned
+    /// active copies raise `Fault::MisalignedAsyncCopy`.
+    #[test]
+    fn async_copy_false_predicate_oob_zero_fills_and_misaligned_faults() {
+        use crate::AsyncCopyCache;
+
+        // Pre-fill LDS with sentinel 0xCAFE_BABE, then run false-predicated OOB copy at src_idx = 100.
+        let mut stmts = vec![];
+        for k in 0..4u64 {
+            stmts.push(Statement::WorkgroupLocalWrite {
+                array: 0,
+                idx: cusize(k),
+                value: cu32(0xCAFE_BABE),
+            });
+        }
+        stmts.extend([
+            assign(3, Rvalue::Use(cusize(100))),
+            Statement::AsyncCopyGlobalToLds {
+                dst_array: 0,
+                dst_idx: cusize(0),
+                src: element_of(1, 3),
+                bytes: 16,
+                cache: AsyncCopyCache::BypassL1,
+                predicate: Some(Operand::Const(Constant::Bool(false))),
+            },
+            Statement::AsyncCommitGroup,
+            Statement::AsyncWaitGroup { max_pending: 0 },
+        ]);
+        for k in 0..4u64 {
+            stmts.push(assign(5, Rvalue::Use(cusize(k))));
+            stmts.push(assign(
+                4,
+                Rvalue::WorkgroupLocalRead {
+                    array: 0,
+                    idx: cusize(k),
+                },
+            ));
+            stmts.push(Statement::Assign(element_of(2, 5), Rvalue::Use(copy(4))));
+        }
+        let mut body = body_of(
+            2,
+            vec![
+                buffer_ty(Ty::U32),
+                buffer_ty(Ty::U32),
+                Ty::Usize,
+                Ty::U32,
+                Ty::Usize,
+            ],
+            vec![block(stmts, Terminator::Return)],
+            [1, 1, 1],
+        );
+        body.workgroup_locals.push(WorkgroupLocalDecl {
+            elem_ty: Ty::U32,
+            len: 4,
+        });
+        let mut buffers = [Buffer::from_u32s(&[1, 2, 3, 4]), Buffer::from_u32s(&[9; 4])];
+        run(&body, [1, 1, 1], &mut buffers).expect("false-predicated OOB copy zero-fills");
+        assert_eq!(buffers[1].to_u32s().unwrap(), vec![0, 0, 0, 0]);
+
+        // Misaligned active source index (`src_idx = 1` of u32 for 16-byte copy) faults.
+        let mut mis_src = body_of(
+            1,
+            vec![buffer_ty(Ty::U32), Ty::Usize],
+            vec![block(
+                vec![
+                    assign(2, Rvalue::Use(cusize(1))),
+                    Statement::AsyncCopyGlobalToLds {
+                        dst_array: 0,
+                        dst_idx: cusize(0),
+                        src: element_of(1, 2),
+                        bytes: 16,
+                        cache: AsyncCopyCache::BypassL1,
+                        predicate: None,
+                    },
+                    Statement::AsyncCommitGroup,
+                    Statement::AsyncWaitGroup { max_pending: 0 },
+                ],
+                Terminator::Return,
+            )],
+            [1, 1, 1],
+        );
+        mis_src.workgroup_locals.push(WorkgroupLocalDecl {
+            elem_ty: Ty::U32,
+            len: 8,
+        });
+        let err = run(&mis_src, [1, 1, 1], &mut [Buffer::from_u32s(&[0; 8])]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                InterpError::Fault {
+                    fault: Fault::MisalignedAsyncCopy {
+                        what: "buffer",
+                        index: 1,
+                        elem_bytes: 4,
+                        copy_bytes: 16,
+                    },
+                    ..
+                }
+            ),
+            "{err}"
+        );
     }
 }

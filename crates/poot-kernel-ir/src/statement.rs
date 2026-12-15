@@ -1,9 +1,20 @@
 //! Statements and what each one reads and defines.
 
 use super::{
-    FragmentMajor, FragmentRole, Local, MemoryOrdering, MemoryScope, Operand, Place, Rvalue,
-    WmmaDtype, WmmaShape, verify,
+    FragmentMajor, FragmentRole, Local, MemoryOrdering, MemoryScope, Operand, Place,
+    ProjectionElem, Rvalue, Terminator, WmmaDtype, WmmaShape,
 };
+
+ir_node! {
+    /// Cache-level hint for [`Statement::AsyncCopyGlobalToLds`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum AsyncCopyCache {
+        /// Cache at all levels (`.ca` on NVPTX: L1 + L2; legal for 4, 8, and 16-byte copies).
+        CacheAll,
+        /// Bypass L1 and cache in L2/global only (`.cg` on NVPTX; legal only for 16-byte copies).
+        BypassL1,
+    }
+}
 
 ir_node! {
     /// A non-branching instruction of a basic block.
@@ -187,6 +198,37 @@ ir_node! {
         /// contraction). AMDGCN lowers it to `llvm.amdgcn.sched.barrier(0)`; a target whose compiler takes no
         /// such order (NVPTX's `ptxas`, a SPIR-V driver, the AIE core) and the interpreter run it as nothing.
         SchedulingBoundary,
+        /// Asynchronously copy `bytes` (`4`, `8`, or `16`) contiguous bytes from global slice element
+        /// `src` into workgroup-local array `dst_array` at element `dst_idx`.
+        ///
+        /// When `predicate` is `Some(cond)` (`Ty::Bool`) and `cond` evaluates to `false`, `src` is not
+        /// dereferenced (its index may lie past `Len(src.local)`) and `bytes` zero bytes are written to
+        /// `dst_array[dst_idx .. dst_idx + dst_elems]`. Both global source and LDS destination byte
+        /// addresses must be `bytes`-aligned.
+        AsyncCopyGlobalToLds {
+            /// Destination workgroup-local array index.
+            dst_array: u8,
+            /// Destination element index in `dst_array` (`Ty::Usize`).
+            dst_idx: Operand,
+            /// Indexed global slice element source (`[Deref, Index(idx)]` on a param buffer).
+            src: Place,
+            /// Transfer width in bytes (`4`, `8`, or `16`).
+            bytes: u8,
+            /// Cache policy hint (`.ca` or `.cg`).
+            cache: AsyncCopyCache,
+            /// Optional `Ty::Bool` predicate; `false` skips the global read and zero-fills LDS.
+            predicate: Option<Operand>,
+        },
+        /// Commit all prior uncommitted [`Statement::AsyncCopyGlobalToLds`] operations issued by this lane
+        /// into a new ordered waitable group (an empty group if none were issued since the last commit).
+        AsyncCommitGroup,
+        /// Block this lane until at most `max_pending` committed async-copy groups issued by this lane
+        /// remain incomplete (`0` drains every committed group of this lane; workgroup-wide visibility
+        /// across lanes still requires [`Terminator::Barrier`](crate::Terminator::Barrier)).
+        AsyncWaitGroup {
+            /// Maximum number of committed groups permitted to remain in flight after the wait.
+            max_pending: u8,
+        },
     }
 }
 
@@ -194,14 +236,194 @@ impl Statement {
     /// Every local this statement reads: its operands, the base and indexes of the places it reads or writes
     /// through, and the fragments it consumes (an in-place element write reads its accumulator).
     pub fn for_each_read(&self, mut f: impl FnMut(Local)) {
-        verify::stmt_uses(self, &mut f);
+        stmt_uses(self, &mut f);
     }
 
     /// Every local this statement defines as a whole: the bare local an `Assign` writes, or the fragment a
     /// `Wmma*` statement fills. A store through a projection defines none.
     pub fn for_each_def(&self, mut f: impl FnMut(Local)) {
-        verify::stmt_defs(self, &mut f);
+        stmt_defs(self, &mut f);
     }
 }
 
-// --- verification -------------------------------------------------------------------------------
+/// Locals a place reads: the base and every index. Writing through a projection reads them too.
+fn place_reads(place: &Place, f: &mut dyn FnMut(Local)) {
+    f(place.local);
+    for elem in &place.projection {
+        if let ProjectionElem::Index(i) = elem {
+            f(*i);
+        }
+    }
+}
+
+fn operand_reads(op: &Operand, f: &mut dyn FnMut(Local)) {
+    if let Operand::Copy(p) | Operand::Move(p) = op {
+        place_reads(p, f);
+    }
+}
+
+/// The locals a place assignment defines: only a bare local, never an element.
+fn place_def(place: &Place, f: &mut dyn FnMut(Local)) {
+    if place.projection.is_empty() {
+        f(place.local);
+    }
+}
+
+pub(crate) fn stmt_defs(stmt: &Statement, f: &mut dyn FnMut(Local)) {
+    match stmt {
+        Statement::Assign(place, _) => place_def(place, f),
+        Statement::WmmaLoad { dst, .. }
+        | Statement::WmmaMma { dst, .. }
+        | Statement::WmmaZero { dst, .. }
+        | Statement::WmmaLoadLds { dst, .. }
+        | Statement::WmmaElemRead { dst, .. } => f(*dst),
+        _ => {}
+    }
+}
+
+pub(crate) fn terminator_defs(term: &Terminator, f: &mut dyn FnMut(Local)) {
+    if let Terminator::ThreadIndexCall { destination, .. } = term {
+        place_def(destination, f);
+    }
+}
+
+fn rvalue_reads(rvalue: &Rvalue, f: &mut dyn FnMut(Local)) {
+    match rvalue {
+        Rvalue::Use(a)
+        | Rvalue::UnaryOp(_, a)
+        | Rvalue::MathUnary(_, a)
+        | Rvalue::VectorSplat(a)
+        | Rvalue::VectorExtract { vector: a, .. }
+        | Rvalue::SubgroupShuffleXor { value: a, .. } => operand_reads(a, f),
+        Rvalue::Cast { operand, .. }
+        | Rvalue::Narrow { operand, .. }
+        | Rvalue::FromLowBits { operand, .. }
+        | Rvalue::Bitcast { operand, .. }
+        | Rvalue::Fp8Encode { operand, .. } => operand_reads(operand, f),
+        Rvalue::BinaryOp(_, a, b)
+        | Rvalue::BinaryOpNoContract(_, a, b)
+        | Rvalue::PackHalves { low: a, high: b } => {
+            operand_reads(a, f);
+            operand_reads(b, f);
+        }
+        Rvalue::MulAdd(a, b, c) => {
+            operand_reads(a, f);
+            operand_reads(b, f);
+            operand_reads(c, f);
+        }
+        Rvalue::Select {
+            condition,
+            if_true,
+            if_false,
+        } => {
+            operand_reads(condition, f);
+            operand_reads(if_true, f);
+            operand_reads(if_false, f);
+        }
+        Rvalue::Len(place) | Rvalue::VectorLoad { place, .. } => place_reads(place, f),
+        Rvalue::WorkgroupLocalRead { idx, .. } | Rvalue::ConstantTableRead { idx, .. } => {
+            operand_reads(idx, f)
+        }
+        Rvalue::WorkgroupLocalAtomic { idx, value, .. } => {
+            operand_reads(idx, f);
+            operand_reads(value, f);
+        }
+        Rvalue::GlobalAtomic { place, value, .. } => {
+            place_reads(place, f);
+            operand_reads(value, f);
+        }
+        Rvalue::WorkgroupLocalCompareExchange {
+            idx,
+            expected,
+            desired,
+            ..
+        } => {
+            operand_reads(idx, f);
+            operand_reads(expected, f);
+            operand_reads(desired, f);
+        }
+        Rvalue::GlobalCompareExchange {
+            place,
+            expected,
+            desired,
+        } => {
+            place_reads(place, f);
+            operand_reads(expected, f);
+            operand_reads(desired, f);
+        }
+    }
+}
+
+pub(crate) fn stmt_uses(stmt: &Statement, f: &mut dyn FnMut(Local)) {
+    match stmt {
+        Statement::Assign(place, rvalue) => {
+            // Storing to a bare local reads nothing; storing to an element reads the base and index.
+            if !place.projection.is_empty() {
+                place_reads(place, f);
+            }
+            rvalue_reads(rvalue, f);
+        }
+        Statement::StorageLive(_)
+        | Statement::StorageDead(_)
+        | Statement::Fence { .. }
+        | Statement::SchedulingBoundary
+        | Statement::AsyncCommitGroup
+        | Statement::AsyncWaitGroup { .. } => {}
+        Statement::AsyncCopyGlobalToLds {
+            dst_idx,
+            src,
+            predicate,
+            ..
+        } => {
+            operand_reads(dst_idx, f);
+            place_reads(src, f);
+            if let Some(pred) = predicate {
+                operand_reads(pred, f);
+            }
+        }
+        Statement::WorkgroupLocalWrite { idx, value, .. } => {
+            operand_reads(idx, f);
+            operand_reads(value, f);
+        }
+        Statement::VectorStore { place, value } => {
+            place_reads(place, f);
+            operand_reads(value, f);
+        }
+        Statement::WmmaLoad { tile, .. } => place_reads(tile, f),
+        Statement::WmmaMma { a, b, c, .. } => {
+            f(*a);
+            f(*b);
+            f(*c);
+        }
+        Statement::WmmaStore { tile, src, .. } => {
+            place_reads(tile, f);
+            f(*src);
+        }
+        Statement::WmmaStoreLds { base, src, .. } => {
+            operand_reads(base, f);
+            f(*src);
+        }
+        Statement::WmmaLoadLds { base, .. } => operand_reads(base, f),
+        Statement::WmmaElemRead { src, .. } => f(*src),
+        Statement::WmmaElemWrite { dst, value, .. } => {
+            f(*dst);
+            operand_reads(value, f);
+        }
+        Statement::WmmaZero { .. } => {}
+    }
+}
+
+pub(crate) fn terminator_uses(term: &Terminator, f: &mut dyn FnMut(Local)) {
+    match term {
+        Terminator::SwitchInt { discr, .. } => operand_reads(discr, f),
+        Terminator::ThreadIndexCall { destination, .. } => {
+            if !destination.projection.is_empty() {
+                place_reads(destination, f);
+            }
+        }
+        Terminator::Goto { .. }
+        | Terminator::Barrier { .. }
+        | Terminator::Return
+        | Terminator::Trap { .. } => {}
+    }
+}

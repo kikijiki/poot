@@ -7,7 +7,8 @@
 use std::collections::HashMap;
 
 use super::row::{
-    FastRowCtx, LeafAccess, LeafAddr, RowBase, emit_fast_row_value, emit_leaf_row_base,
+    FastRowCtx, LeafAccess, LeafAddr, RowBase, ScalarLeafRead, emit_fast_row_value,
+    emit_leaf_row_base, emit_scalar_leaf_load,
 };
 use super::{
     Alloc, BasicBlock, BinOp, BlockId, Body, Constant, Emit, FloatOp, FusedInput, IndexAxis,
@@ -186,6 +187,21 @@ pub(super) fn fused_row_multi_row(
                 );
             }
             RowOp::Pointwise { .. } => { /* Row-kind Map: evaluated on demand inside the column loop */
+            }
+            RowOp::ScalarLeaf { leaf } => {
+                let dst = scalar_reg[n + s].unwrap();
+                emit_scalar_leaf_load(
+                    "fused_row_multi_row",
+                    leaf.index(),
+                    ScalarLeafRead {
+                        leaf_addrs: &leaf_addrs,
+                        lanes: &lanes,
+                        conversions,
+                    },
+                    dst,
+                    &mut al,
+                    &mut pending,
+                )?;
             }
             RowOp::Reduce { op, input } => {
                 let (init, bop) = match op {

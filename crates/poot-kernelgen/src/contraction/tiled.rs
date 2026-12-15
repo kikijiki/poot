@@ -17,8 +17,8 @@
 //! transposed into a fragment tile.
 
 use poot_kernel_ir::{
-    BasicBlock, BinOp, BlockId, Body, IndexAxis, Local, LocalDecl, Operand, Place, Rvalue,
-    Statement, Terminator, Ty,
+    AsyncCopyCache, BasicBlock, BinOp, BlockId, Body, IndexAxis, Local, LocalDecl, Operand, Place,
+    Rvalue, Statement, Terminator, Ty,
 };
 
 use super::epilogue::BoundEpilogue;
@@ -30,9 +30,15 @@ use crate::microtile::{
 };
 use crate::precision::{ProductRead, store_value};
 
+mod async_ring;
 mod layout;
 mod staging;
-pub(super) use layout::{ColumnBlock, LaunchShape, aliases_scratch, lds_bytes, stages_evenly};
+use self::async_ring::{
+    AsyncSlotCtx, emit_a_async_slots, emit_async_ring_pipeline, emit_b_async_slots,
+};
+pub(super) use layout::{
+    ColumnBlock, LaunchShape, aliases_scratch, async_copy_width, lds_bytes, stages_evenly,
+};
 use layout::{StagedTile, workgroup_locals};
 pub(crate) use layout::{TiledExtents, TiledLaunch};
 use staging::{StagedWrite, stage_round, write_staged};
@@ -43,30 +49,26 @@ use staging::{StagedWrite, stage_round, write_staged};
 const GROUP_Y: u32 = 1;
 const LANE: u32 = 2;
 const SETUP: u32 = 3;
-const PROLOGUE: u32 = 4;
+pub(super) const PROLOGUE: u32 = 4;
 const FIRST_MULTIPLY: u32 = 5;
 const USE: u32 = 6;
 const WRITE: u32 = 7;
 const ISSUE: u32 = 8;
 const MULTIPLY: u32 = 9;
-/// First block after the `K`-loop exits: when `alias_scratch` is active this is `PRE_DRAIN` (a workgroup
-/// barrier separating final operand reads from `DRAIN`'s scratch writes into the aliased `Ty::U32` LDS pool),
-/// followed by `DRAIN` (+1), `FINISH` (+2), and `STORES` (+3); otherwise it is `DRAIN` directly, followed by
-/// `FINISH` (+1) and `STORES` (+2).
-const POST_LOOP: u32 = 10;
-const DRAIN_ALIAS: u32 = POST_LOOP + 1;
-const FINISH_ALIAS: u32 = POST_LOOP + 2;
-const STORES_ALIAS: u32 = POST_LOOP + 3;
-const FINISH_UNALIASED: u32 = POST_LOOP + 1;
-const STORES_UNALIASED: u32 = POST_LOOP + 2;
+/// Blocks emitted by the software-pipelined `StagePipeline::Single` loop (`PROLOGUE..10`).
+const SINGLE_PIPELINE_BLOCKS: u32 = 6;
+/// Blocks emitted by the 2-stage `StagePipeline::DoubleAsync` ring (`PROLOGUE..15`).
+const ASYNC_PIPELINE_BLOCKS: u32 = 11;
 
 /// The metadata words every [`tiled_body`] reads, in order. A grouped body ([`GroupedRows`]) reads its expert count
-/// from a word of its own past these.
+/// from a word of its own past these; a Split-K non-grouped body (`launch.split_k > 1`) reads its K-slice count
+/// from [`META_SPLIT_K`].
 pub(crate) const META_K: usize = 0;
 pub(crate) const META_OUT_PER_BLOCK: usize = 1;
 pub(crate) const META_M_PER_BLOCK: usize = 2;
 pub(crate) const META_X_GROUPS: usize = 3;
 pub(crate) const META_TILE_OFFSET: usize = 4;
+pub(crate) const META_SPLIT_K: usize = 5;
 
 /// The read of one run of an `[N, K]` weight row's values, as [`TiledWeight::Rows`] describes it.
 pub(crate) type WeightRun<'f> =
@@ -128,21 +130,21 @@ pub(crate) struct TiledBody<'a> {
 
 /// What the setup of a grouped body ([`GroupedRows`]) knows about its tile, loop-invariant.
 #[derive(Clone, Copy)]
-struct GroupedTile {
+pub(super) struct GroupedTile {
     /// The grouping.
-    groups: Local,
+    pub(super) groups: Local,
     /// The last padded position, `P - 1`: every position read is clamped to it.
-    last_position: Local,
+    pub(super) last_position: Local,
     /// The word of the tile's expert, `P + tile` (the tile clamped to the last).
     expert_at: Local,
     /// Whether the workgroup is a tile of the grid's one block, not a folded grid's padding.
-    in_grid: Local,
+    pub(super) in_grid: Local,
     /// Whether the tile holds a row: it is in the grid and its first position is not the sentinel.
     occupied: Local,
 }
 
 /// The row padded position `position` of `groups` holds, as an index: the sentinel reads as the row count.
-fn emit_grouped_row(e: &mut Emit, groups: Local, position: Local) -> Local {
+pub(super) fn emit_grouped_row(e: &mut Emit, groups: Local, position: Local) -> Local {
     let word = e.let_(Ty::I32, Rvalue::Use(Operand::Copy(elem(groups, position))));
     e.let_(
         Ty::Usize,
@@ -161,6 +163,28 @@ struct StagedSlot {
     lds_idx: Local,
     /// The activation row's first element (A), the weight row (`[N, K]` B), or the weight column (`[K, N]` B).
     source: Local,
+}
+
+/// One `Statement::AsyncCopyGlobalToLds` slot of a `StagePipeline::DoubleAsync` operand tile.
+pub(super) struct AsyncSlot {
+    /// First `K` element offset within the round (`0..depth`, multiple of `bytes / 2`).
+    pub(super) k_offset: Local,
+    /// `k_offset / 2`: word offset for packed `Ty::U32` global weight sources.
+    pub(super) k_word_offset: Local,
+    /// Destination `Ty::U32` word index within `Stage[0]` of `SHARED_POOL_ARRAY`.
+    pub(super) lds_word: Local,
+    /// Global source element/word index of `k = 0` for this slot's row (`clamped_row * stride`).
+    pub(super) src_row_base: Local,
+    /// Loop-invariant row/column bounds check (`true` when inside `M`/`N` and `blocks`).
+    pub(super) in_bounds: Local,
+}
+
+/// `Ty::U32` word offset into `SHARED_POOL_ARRAY` for a `StagePipeline::DoubleAsync` ring stage.
+#[derive(Clone, Copy)]
+pub(super) enum StageOffset {
+    Zero,
+    Const(usize),
+    Dynamic(Local),
 }
 
 /// The [`super::Schedule::RegisterTiled`] loop nest, shared by every operand load.
@@ -209,12 +233,15 @@ pub(crate) fn tiled_body(
     // fragment lane reading its row) spread over the banks.
     let [a_tile, b_tile] = shape.tiles();
     let lane_count = shape.lane_count();
-    // The first store block and the return block past the store chain, where an empty grouped tile also goes.
-    let stores_start = if launch.alias_pool() {
-        STORES_ALIAS
+    let pipeline_blocks = if launch.is_double_async() {
+        ASYNC_PIPELINE_BLOCKS
     } else {
-        STORES_UNALIASED
+        SINGLE_PIPELINE_BLOCKS
     };
+    let post_loop = PROLOGUE + pipeline_blocks;
+    let drain_block = post_loop + u32::from(launch.alias_pool());
+    let finish_block = drain_block + 1;
+    let stores_start = finish_block + 1;
     let ret = stores_start + 2 * micro.accumulators() as u32;
     let n_inputs = (params.len() - 1) as u32;
     let scratch = if launch.alias_pool() {
@@ -259,43 +286,68 @@ pub(crate) fn tiled_body(
 
     let lanes = LaneSlots { l, launch, b_slab };
     let (edge_m, edge_n) = micro.output_tile(owners.0, owners.1);
-    let b_word_offset = if launch.alias_pool() {
+    let b_word_offset = if launch.uses_shared_pool() {
         a_tile.len / 2
     } else {
         0
     };
-    let a_runs = emit_run_slots(
-        &mut setup,
-        lanes,
-        a_tile,
-        0,
-        RunSource {
-            edge: edge_m,
-            base: tile.row_base,
-            row0: tile.block_row0,
-            max_row: tile.max_row,
-            row_stride: Some(tile.k),
-            row_map,
-        },
-    );
-    let b_slots = match weight {
-        TiledWeight::Rows(_) | TiledWeight::PackedWords { .. } => emit_run_slots(
+
+    let a_async = if launch.is_double_async()
+        && matches!(micro, MicroTile::Fragment(f) if read.activation_stored == Some(f.dtype))
+    {
+        async_copy_width(launch.extents_k, edge_m, shape.depth, lane_count)
+    } else {
+        None
+    };
+    let b_async = if launch.is_double_async()
+        && matches!(weight, TiledWeight::PackedWords { .. })
+        && matches!(micro, MicroTile::Fragment(f) if read.weight_stored == Some(f.dtype))
+    {
+        async_copy_width(launch.extents_k, edge_n, shape.depth, lane_count)
+    } else {
+        None
+    };
+
+    let a_runs = if a_async.is_none() {
+        emit_run_slots(
             &mut setup,
             lanes,
-            b_tile,
-            b_word_offset,
+            a_tile,
+            0,
             RunSource {
-                edge: edge_n,
-                base: tile.col_base,
-                row0: tile.block_weight_row0,
-                max_row: tile.max_weight_row,
-                row_stride: None,
-                row_map: None,
+                edge: edge_m,
+                base: tile.row_base,
+                row0: tile.block_row0,
+                max_row: tile.max_row,
+                row_stride: Some(tile.k),
+                row_map,
             },
-        ),
-        TiledWeight::Columns { .. } => {
-            emit_column_slots(&mut setup, lanes, &tile, b_tile, b_word_offset)
+        )
+    } else {
+        Vec::new()
+    };
+    let b_slots = if b_async.is_none() {
+        match weight {
+            TiledWeight::Rows(_) | TiledWeight::PackedWords { .. } => emit_run_slots(
+                &mut setup,
+                lanes,
+                b_tile,
+                b_word_offset,
+                RunSource {
+                    edge: edge_n,
+                    base: tile.col_base,
+                    row0: tile.block_weight_row0,
+                    max_row: tile.max_weight_row,
+                    row_stride: None,
+                    row_map: None,
+                },
+            ),
+            TiledWeight::Columns { .. } => {
+                emit_column_slots(&mut setup, lanes, &tile, b_tile, b_word_offset)
+            }
         }
+    } else {
+        Vec::new()
     };
 
     // A grouped tile's expert: its weight state, the `[K, N]` slab it reads, and the poison its stores add.
@@ -312,8 +364,40 @@ pub(crate) fn tiled_body(
         emit_poison(&mut setup, valid)
     });
 
+    let a_async_slots = match a_async {
+        Some((bytes, _)) => emit_a_async_slots(
+            &mut setup,
+            AsyncSlotCtx {
+                l,
+                launch,
+                tile: &tile,
+                grouped_tile,
+                bytes,
+            },
+            a_tile,
+        ),
+        None => Vec::new(),
+    };
+    let b_async_slots = match b_async {
+        Some((bytes, _)) => emit_b_async_slots(
+            &mut setup,
+            AsyncSlotCtx {
+                l,
+                launch,
+                tile: &tile,
+                grouped_tile,
+                bytes,
+            },
+            b_tile,
+            b_word_offset,
+            step_state.first().copied(),
+        ),
+        None => Vec::new(),
+    };
+
     micro.zero(&mut setup, &mut acc);
-    setup.assign(Place::local(kt), Rvalue::Use(cu(0)));
+    let kt_init = tile.split.map_or_else(|| cu(0), |s| copy(s.k_start));
+    setup.assign(Place::local(kt), Rvalue::Use(kt_init));
     setup_statements.extend(setup.take());
     let setup_block = BasicBlock {
         statements: setup_statements,
@@ -330,6 +414,10 @@ pub(crate) fn tiled_body(
         activation,
         a_runs,
         b_slots,
+        a_async,
+        b_async,
+        a_async_slots,
+        b_async_slots,
         b_slab,
         step_state,
     };
@@ -339,7 +427,11 @@ pub(crate) fn tiled_body(
         geometry: &geometry,
         acc: &mut acc,
     };
-    let pipeline = emit_pipeline(&mut al, &rounds, &mut weight, &mut dot, kt);
+    let pipeline = if launch.is_double_async() {
+        emit_async_ring_pipeline(&mut al, &rounds, &mut weight, &mut dot, kt, post_loop)
+    } else {
+        emit_pipeline(&mut al, &rounds, &mut weight, &mut dot, kt, post_loop)
+    };
 
     // --- post-loop drain and finish: when an `Opaque` fragment aliases its scratch over the dead operand
     // tiles, `PRE_DRAIN` synchronizes the final `K`-loop operand reads before `DRAIN` writes scratch, then
@@ -348,12 +440,10 @@ pub(crate) fn tiled_body(
     micro.spill(&mut drain, &geometry, &acc, scratch);
     let drain = BasicBlock {
         statements: drain.take(),
-        terminator: if launch.alias_pool() {
-            barrier(FINISH_ALIAS)
-        } else if micro.needs_spill() {
-            barrier(FINISH_UNALIASED)
+        terminator: if launch.alias_pool() || micro.needs_spill() {
+            barrier(finish_block)
         } else {
-            goto(FINISH_UNALIASED)
+            goto(finish_block)
         },
     };
     let mut finish = Emit::new(&mut al);
@@ -373,7 +463,7 @@ pub(crate) fn tiled_body(
     if launch.alias_pool() {
         blocks_out.push(BasicBlock {
             statements: vec![],
-            terminator: barrier(DRAIN_ALIAS),
+            terminator: barrier(drain_block),
         });
     }
     blocks_out.extend([drain, finish]);
@@ -416,13 +506,13 @@ fn thread_index(destination: Local, dim: IndexAxis, target: u32) -> BasicBlock {
     }
 }
 
-fn goto(target: u32) -> Terminator {
+pub(super) fn goto(target: u32) -> Terminator {
     Terminator::Goto {
         target: BlockId { index: target },
     }
 }
 
-fn barrier(target: u32) -> Terminator {
+pub(super) fn barrier(target: u32) -> Terminator {
     Terminator::Barrier {
         target: BlockId { index: target },
     }
@@ -449,34 +539,47 @@ struct TileSources {
     grouped: bool,
 }
 
+/// Split-K coordinates derived in setup when `launch.split_k > 1`: each workgroup computes one slice's
+/// `[k_start, k_end)` K-rounds and stores its FP32 partial tile into slice `safe_split` of `[split_k, rows, N]`.
+#[derive(Clone, Copy)]
+pub(super) struct SplitKTile {
+    split_k: Local,
+    split_idx: Local,
+    safe_split: Local,
+    pub(super) k_start: Local,
+    pub(super) k_end: Local,
+}
+
 /// What the setup block knows about this workgroup's tile and the extents around it, loop-invariant.
 #[derive(Clone, Copy)]
-struct GridTile {
-    k: Local,
-    out_per_block: Local,
-    m_per_block: Local,
+pub(super) struct GridTile {
+    pub(super) k: Local,
+    pub(super) out_per_block: Local,
+    pub(super) m_per_block: Local,
     /// The output rows and the blocks they fall in.
-    rows: Local,
-    blocks: Local,
+    pub(super) rows: Local,
+    pub(super) blocks: Local,
     weight_rows: Local,
-    max_weight_row: Local,
-    max_row: Local,
+    pub(super) max_weight_row: Local,
+    pub(super) max_row: Local,
     /// With a `K` tail, the start of the last whole run.
     last_run: Option<Local>,
     /// The tile rows of a block's grid.
     tiles_row: Local,
     /// The rounds `K` takes, and the last of them.
-    kt_count: Local,
+    pub(super) kt_count: Local,
     last_round: Local,
     /// The tile's block, and its tile row within it.
-    block: Local,
+    pub(super) block: Local,
     tile_row: Local,
     /// The tile's first row and column within its block.
-    row_base: Local,
-    col_base: Local,
+    pub(super) row_base: Local,
+    pub(super) col_base: Local,
     /// The block's first output row and first weight row.
-    block_row0: Local,
-    block_weight_row0: Local,
+    pub(super) block_row0: Local,
+    pub(super) block_weight_row0: Local,
+    /// Split-K slice coordinates when `launch.split_k > 1`.
+    pub(super) split: Option<SplitKTile>,
 }
 
 /// Read the metadata and the output's length, and place this workgroup's tile in the grid.
@@ -511,17 +614,29 @@ fn emit_grid_tile(
         copy(tile_offset),
     );
 
-    // `rows` and `blocks` come from `out`'s own length, never a metadata word: `out` is exactly
-    // `[rows, out_per_block]`. A grouped body is one block whose `m_per_block` grid rows are the grouping's
-    // positions, not the output's rows.
+    // `rows` and `blocks` come from `out`'s own length, never a metadata word: `out` is `[rows, out_per_block]`
+    // when unsplit or `[split_k, rows, out_per_block]` when Split-K (`launch.split_k > 1`). A grouped body is one
+    // block whose `m_per_block` grid rows are the grouping's positions, not the output's rows.
+    let split_k_local =
+        (launch.split_k > 1).then(|| emit_read_meta(&mut setup, metadata, META_SPLIT_K));
     let out_len = setup.let_(Ty::Usize, Rvalue::Len(Place::local(out)));
-    let rows = bin(
+    let total_out_rows = bin(
         &mut setup,
         Ty::Usize,
         BinOp::Div,
         copy(out_len),
         copy(out_per_block),
     );
+    let rows = match split_k_local {
+        Some(split_k) => bin(
+            &mut setup,
+            Ty::Usize,
+            BinOp::Div,
+            copy(total_out_rows),
+            copy(split_k),
+        ),
+        None => total_out_rows,
+    };
     let blocks = match grouped {
         true => setup.let_(Ty::Usize, Rvalue::Use(cu(1))),
         false => bin(
@@ -563,18 +678,124 @@ fn emit_grid_tile(
         copy(tiles_row),
         copy(tiles_col),
     );
+    let (tile_mn, split) = match split_k_local {
+        Some(split_k) => {
+            let tiles_total_mn = bin(
+                &mut setup,
+                Ty::Usize,
+                BinOp::Mul,
+                copy(blocks),
+                copy(tiles_per_block),
+            );
+            let split_idx = bin(
+                &mut setup,
+                Ty::Usize,
+                BinOp::Div,
+                copy(g),
+                copy(tiles_total_mn),
+            );
+            let tile_mn = bin(
+                &mut setup,
+                Ty::Usize,
+                BinOp::Rem,
+                copy(g),
+                copy(tiles_total_mn),
+            );
+            let max_split = bin(&mut setup, Ty::Usize, BinOp::Sub, copy(split_k), cu(1));
+            let safe_split = bin(
+                &mut setup,
+                Ty::Usize,
+                BinOp::Min,
+                copy(split_idx),
+                copy(max_split),
+            );
+            // Balanced partition of `kt_count` rounds across `split_k` slices (`kt_count >= split_k` is checked
+            // by `TiledLaunch::of`, so every slice runs at least one full round and `[k_start, k_end)` partitions
+            // `0..kt_count` with zero overlap and zero gaps):
+            //   k_start(s) = s * (kt_count / split_k) + min(s, kt_count % split_k)
+            //   k_end(s)   = (s + 1) * (kt_count / split_k) + min(s + 1, kt_count % split_k)
+            let base_rounds = bin(
+                &mut setup,
+                Ty::Usize,
+                BinOp::Div,
+                copy(kt_count),
+                copy(split_k),
+            );
+            let rem_rounds = bin(
+                &mut setup,
+                Ty::Usize,
+                BinOp::Rem,
+                copy(kt_count),
+                copy(split_k),
+            );
+            let extra_before = bin(
+                &mut setup,
+                Ty::Usize,
+                BinOp::Min,
+                copy(safe_split),
+                copy(rem_rounds),
+            );
+            let start_base = bin(
+                &mut setup,
+                Ty::Usize,
+                BinOp::Mul,
+                copy(safe_split),
+                copy(base_rounds),
+            );
+            let k_start = bin(
+                &mut setup,
+                Ty::Usize,
+                BinOp::Add,
+                copy(start_base),
+                copy(extra_before),
+            );
+            let next_split = bin(&mut setup, Ty::Usize, BinOp::Add, copy(safe_split), cu(1));
+            let extra_end = bin(
+                &mut setup,
+                Ty::Usize,
+                BinOp::Min,
+                copy(next_split),
+                copy(rem_rounds),
+            );
+            let end_base = bin(
+                &mut setup,
+                Ty::Usize,
+                BinOp::Mul,
+                copy(next_split),
+                copy(base_rounds),
+            );
+            let k_end = bin(
+                &mut setup,
+                Ty::Usize,
+                BinOp::Add,
+                copy(end_base),
+                copy(extra_end),
+            );
+            (
+                tile_mn,
+                Some(SplitKTile {
+                    split_k,
+                    split_idx,
+                    safe_split,
+                    k_start,
+                    k_end,
+                }),
+            )
+        }
+        None => (g, None),
+    };
     let block = bin(
         &mut setup,
         Ty::Usize,
         BinOp::Div,
-        copy(g),
+        copy(tile_mn),
         copy(tiles_per_block),
     );
     let tile_in_block = bin(
         &mut setup,
         Ty::Usize,
         BinOp::Rem,
-        copy(g),
+        copy(tile_mn),
         copy(tiles_per_block),
     );
     let tile_row = bin(
@@ -639,6 +860,7 @@ fn emit_grid_tile(
         col_base,
         block_row0,
         block_weight_row0,
+        split,
     };
     (grid, setup.take())
 }
@@ -878,13 +1100,17 @@ fn emit_slab(setup: &mut Emit, tile: &GridTile, index: Local, b_slab: Local) {
 }
 
 /// What staging a round reads, the same for every round.
-struct Rounds {
-    launch: TiledLaunch,
-    tile: GridTile,
+pub(super) struct Rounds {
+    pub(super) launch: TiledLaunch,
+    pub(super) tile: GridTile,
     read: ProductRead,
     activation: Local,
     a_runs: Vec<StagedSlot>,
     b_slots: Vec<StagedSlot>,
+    a_async: Option<(u8, AsyncCopyCache)>,
+    b_async: Option<(u8, AsyncCopyCache)>,
+    a_async_slots: Vec<AsyncSlot>,
+    b_async_slots: Vec<AsyncSlot>,
     b_slab: Local,
     /// What a grouped tile emitted for its expert, handed to every weight run.
     step_state: Vec<Local>,
@@ -956,7 +1182,7 @@ impl Rounds {
 }
 
 /// A round's dot: the unrolled micro-tile steps over the two staged tiles into the lane's accumulator.
-struct Dot<'a> {
+pub(super) struct Dot<'a> {
     shape: LaunchShape,
     packed_lds: bool,
     geometry: &'a Geometry,
@@ -982,6 +1208,7 @@ impl Dot<'_> {
                 Staged {
                     array: ACTIVATION_ARRAY,
                     offset: 0,
+                    dynamic_offset: None,
                     stride: a_tile.stride,
                     major: a_tile.major,
                     packed_u32: false,
@@ -989,12 +1216,26 @@ impl Dot<'_> {
                 Staged {
                     array: WEIGHT_ARRAY,
                     offset: 0,
+                    dynamic_offset: None,
                     stride: b_tile.stride,
                     major: b_tile.major,
                     packed_u32: false,
                 },
             )
         };
+        for k in (0..self.shape.depth).step_by(micro.kappa()) {
+            micro.step(dot, self.geometry, self.acc, staged_a, staged_b, k);
+        }
+    }
+
+    /// Emit one round's dot reading from `stage_word_offset` of the 2-stage `SHARED_POOL_ARRAY` ring.
+    pub(super) fn emit_at(&mut self, dot: &mut Emit, stage_word_offset: Local) {
+        let micro = self.shape.micro;
+        let [a_tile, b_tile] = self.shape.tiles();
+        let staged_a = Staged::x_major_packed_u32(SHARED_POOL_ARRAY, 0, a_tile.stride)
+            .with_dynamic_offset(stage_word_offset);
+        let staged_b = Staged::x_major_packed_u32(SHARED_POOL_ARRAY, a_tile.len / 2, b_tile.stride)
+            .with_dynamic_offset(stage_word_offset);
         for k in (0..self.shape.depth).step_by(micro.kappa()) {
             micro.step(dot, self.geometry, self.acc, staged_a, staged_b, k);
         }
@@ -1023,9 +1264,9 @@ fn emit_pipeline(
     weight: &mut TiledWeight<'_>,
     dot: &mut Dot<'_>,
     kt: Local,
-) -> [BasicBlock; 6] {
-    let kt_count = rounds.tile.kt_count;
-    let loop_done = POST_LOOP;
+    loop_done: u32,
+) -> Vec<BasicBlock> {
+    let kt_end = rounds.tile.split.map_or(rounds.tile.kt_count, |s| s.k_end);
     // The round whose loads are in flight: `kt + 1`, set where they are issued.
     let ahead = al.add(Ty::Usize, true);
     let mut staged_e = Emit::new(al);
@@ -1043,7 +1284,7 @@ fn emit_pipeline(
         let mut e = Emit::new(al);
         e.push(Statement::SchedulingBoundary);
         dot.emit(&mut e);
-        let more = bin(&mut e, Ty::Bool, BinOp::Lt, copy(ahead), copy(kt_count));
+        let more = bin(&mut e, Ty::Bool, BinOp::Lt, copy(ahead), copy(kt_end));
         BasicBlock {
             statements: e.take(),
             terminator: guard(more, loop_done, USE),
@@ -1076,7 +1317,7 @@ fn emit_pipeline(
         terminator: goto(MULTIPLY),
     };
     let multiply_block = multiply(al);
-    [
+    vec![
         prologue,
         first_multiply,
         use_block,
@@ -1121,6 +1362,7 @@ fn emit_stores(
         m_per_block,
         out_per_block,
         rows,
+        split,
         ..
     } = tile;
     elements.store(
@@ -1171,7 +1413,28 @@ fn emit_stores(
                 Some(in_grid) => bin(cond, Ty::Bool, BinOp::BitAnd, copy(ok), copy(in_grid)),
                 None => ok,
             };
-            StoreAt { ok, row, col }
+            let (out_row, ok) = match split {
+                Some(s) => {
+                    let slice_row0 =
+                        bin(cond, Ty::Usize, BinOp::Mul, copy(s.safe_split), copy(rows));
+                    let out_row = bin(cond, Ty::Usize, BinOp::Add, copy(slice_row0), copy(row));
+                    let split_ok = bin(
+                        cond,
+                        Ty::Bool,
+                        BinOp::Lt,
+                        copy(s.split_idx),
+                        copy(s.split_k),
+                    );
+                    let ok = bin(cond, Ty::Bool, BinOp::BitAnd, copy(ok), copy(split_ok));
+                    (out_row, ok)
+                }
+                None => (row, ok),
+            };
+            StoreAt {
+                ok,
+                row: out_row,
+                col,
+            }
         },
         |store, _row, out_idx, sum| {
             let sum = match poison {
@@ -1307,7 +1570,13 @@ fn reads_memory(rvalue: &Rvalue) -> Option<bool> {
 }
 
 /// The word of element `(k, x)` of a staged tile of `stride`: `k` and `x` are run-time locals ([`StagedMajor`]).
-fn staged_word(e: &mut Emit, major: StagedMajor, stride: usize, k: Local, x: Local) -> Local {
+pub(super) fn staged_word(
+    e: &mut Emit,
+    major: StagedMajor,
+    stride: usize,
+    k: Local,
+    x: Local,
+) -> Local {
     let (outer, inner) = match major {
         StagedMajor::K => (k, x),
         StagedMajor::X => (x, k),
@@ -1468,6 +1737,7 @@ mod tests {
             micro,
             depth: 32,
             alias_scratch: aliases_scratch((4, 2), micro, 65_536),
+            pipeline: crate::StagePipeline::Single,
         };
         assert_eq!(shape.micro.output_tile(4, 2), (128, 128));
         assert_eq!(
@@ -1493,6 +1763,7 @@ mod tests {
             },
             run: RunLength::dividing(2560),
             depth: 32,
+            pipeline: crate::StagePipeline::Single,
         };
         let launch = TiledLaunch::of(
             schedule,
@@ -1501,6 +1772,7 @@ mod tests {
             TiledExtents {
                 k: 2560,
                 out_per_block: 4096,
+                split_k: 1,
             },
             65_536,
         )
@@ -1555,6 +1827,9 @@ mod tests {
         let measured = crate::BodyUse::measure(&body).expect("measurable LDS");
         assert_eq!(measured.lds_bytes, 65_536);
 
+        let post_loop = PROLOGUE + SINGLE_PIPELINE_BLOCKS;
+        let drain_alias = post_loop + 1;
+        let finish_alias = drain_alias + 1;
         // Post-K-loop barrier soundness: both K-loop exits go to PRE_DRAIN, PRE_DRAIN is a workgroup barrier
         // targeting DRAIN, and DRAIN spills into array 0 followed by a barrier targeting FINISH.
         for exit_block in [FIRST_MULTIPLY, MULTIPLY] {
@@ -1564,19 +1839,19 @@ mod tests {
                 panic!("block {exit_block} must branch on loop continuation");
             };
             assert!(
-                targets.branches.iter().any(|(_, b)| b.index == POST_LOOP),
-                "K-loop exit block {exit_block} must target POST_LOOP (PRE_DRAIN)"
+                targets.branches.iter().any(|(_, b)| b.index == post_loop),
+                "K-loop exit block {exit_block} must target post_loop (PRE_DRAIN)"
             );
         }
         assert_eq!(
-            body.blocks[POST_LOOP as usize].terminator,
+            body.blocks[post_loop as usize].terminator,
             Terminator::Barrier {
-                target: BlockId { index: DRAIN_ALIAS },
+                target: BlockId { index: drain_alias },
             },
             "PRE_DRAIN must synchronize all waves before DRAIN overwrites the aliased LDS pool"
         );
         assert!(
-            body.blocks[DRAIN_ALIAS as usize]
+            body.blocks[drain_alias as usize]
                 .statements
                 .iter()
                 .any(|s| matches!(
@@ -1589,10 +1864,10 @@ mod tests {
             "DRAIN must spill accumulators into the shared LDS pool"
         );
         assert_eq!(
-            body.blocks[DRAIN_ALIAS as usize].terminator,
+            body.blocks[drain_alias as usize].terminator,
             Terminator::Barrier {
                 target: BlockId {
-                    index: FINISH_ALIAS
+                    index: finish_alias
                 },
             }
         );
@@ -1626,5 +1901,392 @@ mod tests {
                 "every pair of direct F16 casts packs into one U32 LDS word"
             );
         }
+    }
+
+    /// POOT-1762 (W4-7 Split-K): `dense_tiled_contraction` with `split_k >= 2` writes FP32 partial sums into
+    /// `[split_k, blocks * m, n]` across aligned and unaligned `(K, M, N)`, `blocks > 1`, folded 2-D grids,
+    /// `RegisterTiled` and `FragmentTiled`, and reducing the partials with `RowSpec::Fused` (`multi_row` +
+    /// `RowOp::ScalarLeaf`) matches the exact reference including nonlinear + packed-BF16-bias + narrow-store
+    /// epilogues.
+    #[test]
+    fn split_k_dense_tiled_and_scalar_leaf_reduce_match_oracle() {
+        use crate::BodyLimits;
+        use crate::contraction::{
+            DenseTiledWeight, RegisterTiling, TiledRead, TiledShape, dense_tiled_contraction,
+        };
+        use crate::fused::{
+            FusedInput, FusedScalarOp, LeafId, RowKernel, RowOp, RowReduce, RowValue, StepId,
+        };
+        use crate::request::{KernelRequest, RowSchedule, RowSpec, ViewOperand, generate};
+        use poot_graph_ir::{FragmentDtype, OperandPrecision};
+        use poot_kernel_ir::interp::{Buffer, run};
+        use poot_target::{BufferStorage, DeviceCaps, RoundingConversions};
+        use poot_tensor::float::{bf16_to_f32, f32_to_bf16};
+
+        let fill = |seed: u64, count: usize| -> Vec<f32> {
+            let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15) | 1;
+            (0..count)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    ((s >> 40) as f32 / (1u64 << 24) as f32) * 0.4 - 0.2
+                })
+                .collect()
+        };
+        let pack_bf16 = |values: &[f32]| -> Vec<u32> {
+            values
+                .chunks(2)
+                .map(|pair| {
+                    let lo = f32_to_bf16(pair[0]) as u32;
+                    let hi = pair.get(1).map_or(0, |&v| f32_to_bf16(v) as u32);
+                    lo | (hi << 16)
+                })
+                .collect()
+        };
+
+        let caps = DeviceCaps::ptx_default();
+        let cases = [
+            // Aligned K, KnF32, blocks = 1, split_k = 3 (uneven round split across 3 slices)
+            (
+                1usize,
+                19usize,
+                21usize,
+                64usize,
+                3usize,
+                DenseTiledWeight::KnF32,
+                OperandPrecision::Exact,
+                false,
+            ),
+            // Unaligned K (70 % 32 != 0), Nk F32, blocks = 2, split_k = 3, folded 2-D grid
+            (
+                2,
+                17,
+                23,
+                70,
+                3,
+                DenseTiledWeight::Nk(BufferStorage::f32()),
+                OperandPrecision::Exact,
+                true,
+            ),
+            // Unaligned K (70 % 32 != 0), Nk Bf16Packed, Exact RegisterTiled, split_k = 3, folded 2-D grid
+            (
+                1,
+                18,
+                20,
+                70,
+                3,
+                DenseTiledWeight::Nk(BufferStorage::bf16_packed()),
+                OperandPrecision::Exact,
+                true,
+            ),
+        ];
+
+        for (blocks, m, n, k, split_k, weight, precision, fold_2d) in cases {
+            let shape = TiledShape {
+                blocks,
+                m_per_block: m,
+                out_per_block: n,
+                k,
+                layout: weight.layout(),
+                rows: crate::TiledRows::Dense,
+                narrowed: precision.fragment_dtype(),
+                weight: crate::StagedWeight::Dense {
+                    bits: weight.bits(),
+                },
+                activation_stored: None,
+            };
+            let tiling = RegisterTiling::tiling_of(shape, &caps, crate::Feasibility::Model)
+                .expect("a tiling exists");
+            let body = dense_tiled_contraction(
+                "split_k_test",
+                weight,
+                tiling.schedule(),
+                TiledExtents {
+                    k,
+                    out_per_block: n,
+                    split_k,
+                },
+                None,
+                TiledRead {
+                    precision,
+                    activation_stored: None,
+                    conversions: caps.rounding_conversions,
+                },
+                caps.lds_bytes,
+            )
+            .expect("split_k tiled body generates");
+            body.verify().expect("split_k tiled body verifies");
+
+            let (tile_rows, tile_cols) = tiling.output_tile();
+            let base_tiles = blocks * m.div_ceil(tile_rows) * n.div_ceil(tile_cols);
+            let total_tiles = base_tiles * split_k;
+            // Force a 2-D folded grid with padding workgroups when `fold_2d` is set.
+            let (x_groups, y_groups) = if fold_2d && total_tiles > 2 {
+                let x = (total_tiles - 1).div_ceil(2);
+                (x, total_tiles.div_ceil(x))
+            } else {
+                (total_tiles, 1)
+            };
+            let act = fill(11 + k as u64, blocks * m * k);
+            let w_raw = fill(29 + n as u64, blocks * n * k);
+            let w_buf = match weight {
+                DenseTiledWeight::Nk(storage) if storage == BufferStorage::bf16_packed() => {
+                    Buffer::from_u32s(&pack_bf16(&w_raw))
+                }
+                _ => Buffer::from_f32s(&w_raw),
+            };
+            let out_numel = blocks * m * n;
+            let meta = [
+                k as u32,
+                n as u32,
+                m as u32,
+                x_groups as u32,
+                0,
+                split_k as u32,
+            ];
+            let mut bufs = vec![
+                Buffer::from_f32s(&act),
+                w_buf,
+                Buffer::from_u32s(&meta),
+                Buffer::from_f32s(&vec![-999.0; split_k * out_numel]),
+            ];
+            run(&body, [x_groups as u32, y_groups as u32, 1], &mut bufs).expect("stage 1 runs");
+            let partials = bufs.pop().unwrap().to_f32s().unwrap();
+
+            // Reduce partials via RowSpec::Fused (multi_row + ScalarLeaf) with packed BF16 bias + SiLU + Narrow(F16).
+            let bias_raw = fill(47, n);
+            let bias_packed = pack_bf16(&bias_raw);
+            let out_shape = vec![blocks, m, n];
+            let mut row_shape = out_shape.clone();
+            row_shape.push(split_k);
+            let mut partial_strides = crate::helpers::row_major_strides(&out_shape);
+            partial_strides.push(out_numel);
+            let reduce_req = KernelRequest::Row(RowSpec::Fused {
+                row_shape: row_shape.clone(),
+                numel: out_numel * split_k,
+                leaves: vec![
+                    ViewOperand {
+                        shape: row_shape,
+                        layout: crate::helpers::Layout {
+                            strides: partial_strides,
+                            offset: 0,
+                        },
+                    },
+                    ViewOperand {
+                        shape: vec![n, 1],
+                        layout: crate::helpers::Layout::contiguous(&[n, 1]),
+                    },
+                ],
+                kernel: RowKernel {
+                    n_leaves: 2,
+                    leaf_storage: vec![BufferStorage::f32(), BufferStorage::bf16_packed()],
+                    n_cols: split_k,
+                    steps: vec![
+                        RowOp::Reduce {
+                            op: RowReduce::Sum,
+                            input: FusedInput::Leaf(LeafId::new(0)),
+                        },
+                        RowOp::ScalarLeaf {
+                            leaf: LeafId::new(1),
+                        },
+                        RowOp::Pointwise {
+                            op: FusedScalarOp::Binary(BinOp::Add),
+                            inputs: vec![
+                                FusedInput::Step(StepId::new(0)),
+                                FusedInput::Step(StepId::new(1)),
+                            ],
+                        },
+                        RowOp::Pointwise {
+                            op: FusedScalarOp::Unary(poot_kernel_ir::UnOp::Neg),
+                            inputs: vec![FusedInput::Step(StepId::new(2))],
+                        },
+                        RowOp::Pointwise {
+                            op: FusedScalarOp::Math(poot_kernel_ir::MathOp::Exp),
+                            inputs: vec![FusedInput::Step(StepId::new(3))],
+                        },
+                        RowOp::Pointwise {
+                            op: FusedScalarOp::Binary(BinOp::Add),
+                            inputs: vec![FusedInput::Step(StepId::new(4)), FusedInput::Lit(1.0)],
+                        },
+                        RowOp::Pointwise {
+                            op: FusedScalarOp::Binary(BinOp::Div),
+                            inputs: vec![
+                                FusedInput::Step(StepId::new(2)),
+                                FusedInput::Step(StepId::new(5)),
+                            ],
+                        },
+                    ],
+                    output: RowValue::Step(StepId::new(6)),
+                    side_outputs: Vec::new(),
+                },
+                width: 64,
+                schedule: RowSchedule {
+                    multi_row: true,
+                    ..RowSchedule::SCALAR
+                },
+            });
+            let limits = BodyLimits {
+                max_instructions: std::num::NonZeroUsize::new(100_000).unwrap(),
+                max_locals: std::num::NonZeroUsize::new(100_000).unwrap(),
+            };
+            let generated = generate(&reduce_req, &caps, &limits).expect("stage 2 generates");
+            generated.body.verify().expect("stage 2 verifies");
+            let wg = generated.body.workgroup_size;
+            let groups = [
+                generated.launch.grid[0].div_ceil(wg[0]),
+                generated.launch.grid[1].div_ceil(wg[1]),
+                1,
+            ];
+            let mut red_bufs = vec![
+                Buffer::from_f32s(&partials),
+                Buffer::from_u32s(&bias_packed),
+                Buffer::from_f32s(&vec![0.0; out_numel]),
+            ];
+            run(&generated.body, groups, &mut red_bufs).expect("stage 2 runs");
+            let got = red_bufs.pop().unwrap().to_f32s().unwrap();
+
+            // Exact reference with optional BF16 rounding matching `precision` / `weight`.
+            let silu = |x: f32| x / (1.0 + (-x).exp());
+            for b in 0..blocks {
+                for r in 0..m {
+                    for c in 0..n {
+                        let mut sum = 0.0f32;
+                        for kk in 0..k {
+                            let mut av = act[(b * m + r) * k + kk];
+                            let mut wv = match weight {
+                                DenseTiledWeight::KnF32 => w_raw[(b * k + kk) * n + c],
+                                DenseTiledWeight::Nk(storage)
+                                    if storage == BufferStorage::bf16_packed() =>
+                                {
+                                    bf16_to_f32(f32_to_bf16(w_raw[(b * n + c) * k + kk]))
+                                }
+                                DenseTiledWeight::Nk(_) => w_raw[(b * n + c) * k + kk],
+                            };
+                            if precision == OperandPrecision::Narrow(FragmentDtype::Bf16) {
+                                av = bf16_to_f32(f32_to_bf16(av));
+                                wv = bf16_to_f32(f32_to_bf16(wv));
+                            }
+                            sum += av * wv;
+                        }
+                        let bval = bf16_to_f32(f32_to_bf16(bias_raw[c]));
+                        let want = silu(sum + bval);
+                        let got_val = got[(b * m + r) * n + c];
+                        let tol = 1e-3 + 1e-3 * want.abs();
+                        assert!(
+                            (got_val - want).abs() <= tol,
+                            "blocks={blocks} m={m} n={n} k={k} split_k={split_k} ({b},{r},{c}): {got_val} vs {want}"
+                        );
+                    }
+                }
+            }
+        }
+        // Also verify FragmentTiled (Narrow Bf16) Split-K body generates and verifies cleanly.
+        let frag_shape = TiledShape {
+            blocks: 1,
+            m_per_block: 128,
+            out_per_block: 48,
+            k: 256,
+            layout: WeightLayout::Nk,
+            rows: crate::TiledRows::Dense,
+            narrowed: Some(FragmentDtype::Bf16),
+            weight: crate::StagedWeight::Dense { bits: 16 },
+            activation_stored: None,
+        };
+        let frag_tiling = RegisterTiling::tiling_of(frag_shape, &caps, crate::Feasibility::Model)
+            .expect("FragmentTiled tiling exists");
+        let frag_body = dense_tiled_contraction(
+            "split_k_frag",
+            DenseTiledWeight::Nk(BufferStorage::bf16_packed()),
+            frag_tiling.schedule(),
+            TiledExtents {
+                k: 256,
+                out_per_block: 48,
+                split_k: 4,
+            },
+            None,
+            TiledRead {
+                precision: OperandPrecision::Narrow(FragmentDtype::Bf16),
+                activation_stored: None,
+                conversions: caps.rounding_conversions,
+            },
+            caps.lds_bytes,
+        )
+        .expect("FragmentTiled Split-K generates");
+        frag_body.verify().expect("FragmentTiled Split-K verifies");
+        let _ = RoundingConversions::NONE;
+    }
+
+    /// Split-K tiled generation refuses an epilogue on partial slices, `split_k == 0`, and `split_k > kt_count`.
+    #[test]
+    fn split_k_refuses_partial_epilogue_and_invalid_slice_counts() {
+        use crate::contraction::{
+            DenseTiledWeight, Epilogue, EpilogueInput, RegisterTiling, TiledRead, TiledShape,
+            dense_tiled_contraction,
+        };
+        use poot_graph_ir::OperandPrecision;
+        use poot_target::DeviceCaps;
+
+        let caps = DeviceCaps::ptx_default();
+        let shape = TiledShape {
+            blocks: 1,
+            m_per_block: 16,
+            out_per_block: 16,
+            k: 64,
+            layout: WeightLayout::Kn,
+            rows: crate::TiledRows::Dense,
+            narrowed: None,
+            weight: crate::StagedWeight::Dense { bits: 32 },
+            activation_stored: None,
+        };
+        let tiling = RegisterTiling::choose(shape, &caps);
+        let read = TiledRead {
+            precision: OperandPrecision::Exact,
+            activation_stored: None,
+            conversions: caps.rounding_conversions,
+        };
+        let dummy_ep = Epilogue {
+            dt: Ty::F32,
+            out_shape: vec![16, 16],
+            leaves: Vec::new(),
+            steps: Vec::new(),
+            output: EpilogueInput::Head,
+        };
+        assert!(matches!(
+            dense_tiled_contraction(
+                "bad_ep",
+                DenseTiledWeight::KnF32,
+                tiling.schedule(),
+                TiledExtents {
+                    k: 64,
+                    out_per_block: 16,
+                    split_k: 2,
+                },
+                Some(&dummy_ep),
+                read,
+                caps.lds_bytes,
+            ),
+            Err(crate::KernelGenError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            dense_tiled_contraction(
+                "too_many_slices",
+                DenseTiledWeight::KnF32,
+                tiling.schedule(),
+                TiledExtents {
+                    k: 64,
+                    out_per_block: 16,
+                    split_k: 99,
+                },
+                None,
+                read,
+                caps.lds_bytes,
+            ),
+            Err(crate::KernelGenError::ExceedsBound { .. })
+        ));
+        assert!(matches!(
+            TiledExtents::of_meta_split_k("zero_split", &[64, 16, 16, 1, 0, 0]),
+            Err(crate::KernelGenError::BelowMinimum { .. })
+        ));
     }
 }

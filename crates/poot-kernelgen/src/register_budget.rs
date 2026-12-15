@@ -193,6 +193,7 @@ fn fragment_spec((br, bc, lanes, score, out, q): FragmentTiling) -> AttentionSpe
             q,
             k_chunk: dk,
             v_chunk: bc,
+            pipeline: crate::StagePipeline::Single,
         },
     };
     spec
@@ -331,6 +332,7 @@ fn the_fragment_selected_attention_at_flash_next_shape_spills_no_register() {
                     q: QOperand::Staged,
                     k_chunk,
                     v_chunk,
+                    pipeline: crate::StagePipeline::Single,
                 },
             },
         };
@@ -461,7 +463,7 @@ fn the_dense_register_tiled_contraction_spills_no_register() {
             rows: crate::TiledRows::Dense,
             narrowed: None,
             weight: crate::StagedWeight::Dense { bits: 16 },
-            activation_bits: 32,
+            activation_stored: None,
         };
         let tiling = RegisterTiling::choose(shape, &caps);
         let name = format!("budget_dense_{label}");
@@ -472,6 +474,7 @@ fn the_dense_register_tiled_contraction_spills_no_register() {
             TiledExtents {
                 k,
                 out_per_block: n,
+                split_k: 1,
             },
             None,
             crate::contraction::TiledRead {
@@ -538,7 +541,7 @@ fn planned_fragment_contraction(
         weight: crate::StagedWeight::Dense {
             bits: weight.bits(),
         },
-        activation_bits: 32,
+        activation_stored: None,
     };
     let tiling = RegisterTiling::choose(shape, &caps);
     assert!(
@@ -553,6 +556,7 @@ fn planned_fragment_contraction(
         TiledExtents {
             k,
             out_per_block: n,
+            split_k: 1,
         },
         None,
         crate::contraction::TiledRead {
@@ -732,7 +736,7 @@ fn the_pipelined_fragment_contraction_loads_ahead_of_its_multiplies() {
             weight: crate::StagedWeight::Dense {
                 bits: weight.bits(),
             },
-            activation_bits: 32,
+            activation_stored: None,
         };
         let tiling = RegisterTiling::choose(shape, &caps);
         let name = format!("pipelined_{label}");
@@ -743,6 +747,7 @@ fn the_pipelined_fragment_contraction_loads_ahead_of_its_multiplies() {
             TiledExtents {
                 k,
                 out_per_block: n,
+                split_k: 1,
             },
             None,
             crate::contraction::TiledRead {
@@ -799,7 +804,7 @@ fn bf16_nk_shape(
         rows: crate::TiledRows::Dense,
         narrowed: precision.fragment_dtype(),
         weight: crate::StagedWeight::Dense { bits: 16 },
-        activation_bits: 32,
+        activation_stored: None,
     }
 }
 
@@ -818,6 +823,7 @@ fn bf16_nk_body(
         TiledExtents {
             k,
             out_per_block: n,
+            split_k: 1,
         },
         None,
         crate::contraction::TiledRead {
@@ -1056,7 +1062,7 @@ fn packed_expert_shape(
         rows: crate::TiledRows::Grouped { groups: 513, block },
         narrowed: Some(poot_graph_ir::FragmentDtype::F16),
         weight: crate::StagedWeight::Packed(format),
-        activation_bits: 32,
+        activation_stored: None,
     }
 }
 
@@ -1131,6 +1137,7 @@ fn a_packed_expert_tiling_within_the_held_registers_spills_none() {
                     },
                     run: crate::contraction::RunLength::dividing(k),
                     depth,
+                    pipeline: crate::StagePipeline::Single,
                 })
                 .unwrap();
                 let shape = packed_expert_shape(format, (1280, n, k), tiling.output_tile().0);

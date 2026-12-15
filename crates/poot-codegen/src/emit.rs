@@ -75,6 +75,17 @@ pub fn emit_llvm_ir(body: &Body, target: CodegenTarget) -> Result<String, EmitEr
         return Err(EmitRefusal::NarrowIndex { target }.into());
     }
     let mut structured = body.clone();
+    // Targets without native async global-to-LDS copy (SPIR-V and AMDGCN; RDNA3+ LLVM crashes on
+    // direct-to-LDS intrinsics and Vulkan SPIR-V has no OpGroupAsyncCopy) rewrite async copy
+    // statements to structured synchronous guarded loads + LDS writes before trap debranching and
+    // control-flow structurization. AieCore skips this so it reports AieCoreGap::WorkgroupMemory.
+    if matches!(
+        target,
+        CodegenTarget::SpirvVulkan | CodegenTarget::AmdGcn(_)
+    ) && !crate::capability(target).async_global_to_lds
+    {
+        async_copy::lower_async_copies_to_sync(&mut structured);
+    }
     // SpirvVulkan only, and in this order: first remove every Assert/Unreachable-derived Trap branch
     // (card 531c) - Vulkan compute has no trap instruction, so a failed assert accumulates a fault bit and
     // keeps going instead of branching to a dedicated trap block (see `debranch` for why). This adds no
@@ -120,6 +131,7 @@ struct Emitter<'a> {
     loops_not_unrolled: bool,
 }
 mod aie_fragments;
+mod async_copy;
 mod core;
 mod memory;
 mod subgroup;

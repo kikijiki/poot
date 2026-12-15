@@ -3,10 +3,11 @@
 //! blocks.
 
 use poot_graph_ir::FragmentDtype;
-use poot_kernel_ir::{BinOp, Local, Operand, Rvalue, Ty};
+use poot_kernel_ir::{AsyncCopyCache, BinOp, Local, Operand, Rvalue, Statement, Ty};
 
 use super::{
-    ACTIVATION_ARRAY, GridTile, Rounds, SHARED_POOL_ARRAY, TiledWeight, WEIGHT_ARRAY, WeightRun,
+    ACTIVATION_ARRAY, AsyncSlot, GridTile, Rounds, SHARED_POOL_ARRAY, StageOffset, TiledWeight,
+    WEIGHT_ARRAY, WeightRun,
 };
 use crate::contraction::tiled::layout::ColumnBlock;
 use crate::emit::{Emit, bin, copy, cu};
@@ -62,6 +63,189 @@ pub(super) fn write_staged(e: &mut Emit, writes: &[StagedWrite]) {
     }
 }
 
+/// Write one round's staged values into `SHARED_POOL_ARRAY` offset by `stage_offset`.
+pub(super) fn write_staged_at(e: &mut Emit, writes: &[StagedWrite], stage_offset: StageOffset) {
+    for &(array, slot, value) in writes {
+        let dst = offset_slot(e, slot, stage_offset);
+        e.write_lds(array, copy(dst), copy(value));
+    }
+}
+
+fn offset_slot(e: &mut Emit, slot: Local, stage_offset: StageOffset) -> Local {
+    match stage_offset {
+        StageOffset::Zero => slot,
+        StageOffset::Const(words) => bin(e, Ty::Usize, BinOp::Add, copy(slot), cu(words)),
+        StageOffset::Dynamic(off) => bin(e, Ty::Usize, BinOp::Add, copy(slot), copy(off)),
+    }
+}
+
+/// Stage one round of a `StagePipeline::DoubleAsync` ring into `stage_offset` of `SHARED_POOL_ARRAY`.
+/// Operands configured as `DirectAsyncCopy` emit `Statement::AsyncCopyGlobalToLds` with `predicate: Some(...)`;
+/// any non-direct operand (e.g. `F32` activation, `Bf16Packed -> F16` weight, or `Packed` format) stages
+/// synchronously into `stage_offset` so zero staging registers stay live across `dot.emit()`.
+pub(super) fn stage_async_round(
+    rounds: &Rounds,
+    weight: &mut TiledWeight<'_>,
+    load: &mut Emit,
+    round: Option<Local>,
+    round_const: usize,
+    stage_offset: StageOffset,
+) {
+    let depth = rounds.launch.shape.depth;
+    let kt_base = match round {
+        None => load.let_(Ty::Usize, Rvalue::Use(cu(round_const * depth))),
+        Some(r) => bin(load, Ty::Usize, BinOp::Mul, copy(r), cu(depth)),
+    };
+    let kt_base_is_zero = round.is_none() && round_const == 0;
+    let kt_word_base = match round {
+        None => load.let_(Ty::Usize, Rvalue::Use(cu(round_const * (depth / 2)))),
+        Some(r) => bin(load, Ty::Usize, BinOp::Mul, copy(r), cu(depth / 2)),
+    };
+
+    if let Some((bytes, cache)) = rounds.a_async {
+        emit_async_operand(
+            load,
+            AsyncOperand {
+                slots: &rounds.a_async_slots,
+                buffer: rounds.activation,
+                kt_base,
+                kt_base_is_zero,
+                kt_word_base: None,
+                k: rounds.tile.k,
+                whole_rounds: rounds.launch.whole_rounds,
+                stage_offset,
+                bytes,
+                cache,
+            },
+        );
+    } else {
+        let mut writes = Vec::new();
+        stage_activation(rounds, load, kt_base, &mut writes);
+        write_staged_at(load, &writes, stage_offset);
+    }
+
+    if let Some((bytes, cache)) = rounds.b_async {
+        let TiledWeight::PackedWords { weight: wbuf, .. } = *weight else {
+            unreachable!("b_async is only set for TiledWeight::PackedWords");
+        };
+        emit_async_operand(
+            load,
+            AsyncOperand {
+                slots: &rounds.b_async_slots,
+                buffer: wbuf,
+                kt_base,
+                kt_base_is_zero,
+                kt_word_base: Some(kt_word_base),
+                k: rounds.tile.k,
+                whole_rounds: rounds.launch.whole_rounds,
+                stage_offset,
+                bytes,
+                cache,
+            },
+        );
+    } else {
+        let mut writes = Vec::new();
+        match weight {
+            TiledWeight::Rows(weight_run) => {
+                stage_row_weight(rounds, &mut **weight_run, load, kt_base, &mut writes);
+            }
+            TiledWeight::PackedWords { weight, word_align } => {
+                stage_packed_word_weight(rounds, *weight, *word_align, load, kt_base, &mut writes);
+            }
+            TiledWeight::Columns { weight, lane } => {
+                stage_column_weight(rounds, (*weight, *lane), load, kt_base, &mut writes);
+            }
+        }
+        write_staged_at(load, &writes, stage_offset);
+    }
+}
+
+/// Parameters for one operand tile staged into a `StagePipeline::DoubleAsync` ring slot.
+struct AsyncOperand<'a> {
+    slots: &'a [AsyncSlot],
+    buffer: Local,
+    kt_base: Local,
+    kt_base_is_zero: bool,
+    kt_word_base: Option<Local>,
+    k: Local,
+    whole_rounds: bool,
+    stage_offset: StageOffset,
+    bytes: u8,
+    cache: AsyncCopyCache,
+}
+
+fn emit_async_operand(load: &mut Emit, operand: AsyncOperand<'_>) {
+    let AsyncOperand {
+        slots,
+        buffer,
+        kt_base,
+        kt_base_is_zero,
+        kt_word_base,
+        k,
+        whole_rounds,
+        stage_offset,
+        bytes,
+        cache,
+    } = operand;
+    for slot in slots {
+        let k_at = if kt_base_is_zero {
+            slot.k_offset
+        } else {
+            bin(
+                load,
+                Ty::Usize,
+                BinOp::Add,
+                copy(kt_base),
+                copy(slot.k_offset),
+            )
+        };
+        let src_k = match kt_word_base {
+            None => k_at,
+            Some(word_base) => {
+                if kt_base_is_zero {
+                    slot.k_word_offset
+                } else {
+                    bin(
+                        load,
+                        Ty::Usize,
+                        BinOp::Add,
+                        copy(word_base),
+                        copy(slot.k_word_offset),
+                    )
+                }
+            }
+        };
+        let src_idx = bin(
+            load,
+            Ty::Usize,
+            BinOp::Add,
+            copy(slot.src_row_base),
+            copy(src_k),
+        );
+        let pred = if whole_rounds {
+            slot.in_bounds
+        } else {
+            let k_ok = bin(load, Ty::Bool, BinOp::Lt, copy(k_at), copy(k));
+            bin(
+                load,
+                Ty::Bool,
+                BinOp::BitAnd,
+                copy(slot.in_bounds),
+                copy(k_ok),
+            )
+        };
+        let dst_idx = offset_slot(load, slot.lds_word, stage_offset);
+        load.push(Statement::AsyncCopyGlobalToLds {
+            dst_array: SHARED_POOL_ARRAY,
+            dst_idx: copy(dst_idx),
+            src: elem(buffer, src_idx),
+            bytes,
+            cache,
+            predicate: Some(copy(pred)),
+        });
+    }
+}
+
 /// Pack consecutive pairs of 16-bit staged elements into `Ty::U32` words and append LDS writes starting at `base`.
 fn pack_pairs_to_lds(
     load: &mut Emit,
@@ -100,7 +284,7 @@ fn stage_activation(
     let [a_tile, _] = launch.shape.tiles();
     let (read, activation) = (rounds.read, rounds.activation);
     let packed_lds = launch.packed_lds();
-    let a_array = if launch.alias_pool() {
+    let a_array = if launch.uses_shared_pool() {
         SHARED_POOL_ARRAY
     } else {
         ACTIVATION_ARRAY
@@ -217,7 +401,7 @@ fn stage_packed_word_weight(
     debug_assert!(launch.packed_lds());
     debug_assert!(rounds.tile.last_run.is_none());
     debug_assert_eq!(launch.run % 2, 0);
-    let b_array = if launch.alias_pool() {
+    let b_array = if launch.uses_shared_pool() {
         SHARED_POOL_ARRAY
     } else {
         WEIGHT_ARRAY
@@ -226,7 +410,17 @@ fn stage_packed_word_weight(
     let words_per_run = launch.run / 2;
     for staged in &rounds.b_slots {
         let (_, start) = rounds.run_start(load, kt_base, staged.k_offset);
-        let row_base = bin(load, Ty::Usize, BinOp::Mul, copy(staged.source), copy(k));
+        let weight_row = match rounds.step_state.first().copied() {
+            Some(expert_row0) => bin(
+                load,
+                Ty::Usize,
+                BinOp::Add,
+                copy(expert_row0),
+                copy(staged.source),
+            ),
+            None => staged.source,
+        };
+        let row_base = bin(load, Ty::Usize, BinOp::Mul, copy(weight_row), copy(k));
         let first = bin(load, Ty::Usize, BinOp::Add, copy(row_base), copy(start));
         let first_word = bin(load, Ty::Usize, BinOp::Div, copy(first), cu(2));
         let words =
@@ -255,7 +449,7 @@ fn stage_row_weight(
     let [_, b_tile] = launch.shape.tiles();
     let GridTile { k, weight_rows, .. } = rounds.tile;
     let packed_lds = launch.packed_lds();
-    let b_array = if launch.alias_pool() {
+    let b_array = if launch.uses_shared_pool() {
         SHARED_POOL_ARRAY
     } else {
         WEIGHT_ARRAY
@@ -348,7 +542,7 @@ fn stage_column_weight(
     let (read, b_slab) = (rounds.read, rounds.b_slab);
     let ColumnBlock { cols, deep } = launch.columns;
     let packed_lds = launch.packed_lds();
-    let b_array = if launch.alias_pool() {
+    let b_array = if launch.uses_shared_pool() {
         SHARED_POOL_ARRAY
     } else {
         WEIGHT_ARRAY

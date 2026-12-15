@@ -48,12 +48,14 @@
 //! scores keeps `m = -inf` and is routed around `-inf - -inf`; a row with no visible key at all divides zero by
 //! zero, the oracle's NaN, as the streaming schedule does.
 
+mod async_ring;
 mod layout;
 
 use poot_kernel_ir::{
     BinOp, Body, Constant, IndexAxis, Local, Operand, Place, Rvalue, Ty, Unrolling,
 };
 
+use self::async_ring::emit_double_async_walk;
 pub(super) use self::layout::lds_bytes;
 use self::layout::{
     ALPHA_ARRAY, L_ARRAY, M_ARRAY, NEW_M_ARRAY, QTile, RED_ARRAY, StagedTiles, TiledLayout,
@@ -335,6 +337,8 @@ pub(super) fn tiled_body(
         selected: _,
         packed_q: _,
         packed_kv: _,
+        packed_v: _,
+        pipeline: _,
     } = layout;
     let AttentionSpec {
         batch: _,
@@ -639,28 +643,32 @@ pub(super) fn tiled_body(
                 shared_dim,
             },
         };
-        match selection {
-            None => {
-                count_to(c, op(walk.keys.first), op(walk.keys.end), bc, |c, k0| {
-                    let keys = BlockKeys::Dense {
-                        k0,
-                        end: walk.keys.end,
-                    };
-                    emit_key_block(c, &walk, keys, k0, &mut acc_o);
-                });
-            }
-            Some(sel) => {
-                count(c, cu(0), sel.candidates, bc, |c, c0| {
-                    let has_any = emit_block_has_any(c, &sel, c0, bc);
-                    c.if_then(has_any, |c| {
-                        emit_populate_candidates(c, &sel, (lane, lanes), c0, bc);
-                        c.barrier();
-                        let keys = BlockKeys::Selected {
-                            cand_array: sel.cand_array,
+        if walk.layout.is_double_async() {
+            emit_double_async_walk(c, &walk, &mut acc_o);
+        } else {
+            match selection {
+                None => {
+                    count_to(c, op(walk.keys.first), op(walk.keys.end), bc, |c, k0| {
+                        let keys = BlockKeys::Dense {
+                            k0,
+                            end: walk.keys.end,
                         };
-                        emit_key_block(c, &walk, keys, c0, &mut acc_o);
+                        emit_key_block(c, &walk, keys, k0, &mut acc_o);
                     });
-                });
+                }
+                Some(sel) => {
+                    count(c, cu(0), sel.candidates, bc, |c, c0| {
+                        let has_any = emit_block_has_any(c, &sel, c0, bc);
+                        c.if_then(has_any, |c| {
+                            emit_populate_candidates(c, &sel, (lane, lanes), c0, bc);
+                            c.barrier();
+                            let keys = BlockKeys::Selected {
+                                cand_array: sel.cand_array,
+                            };
+                            emit_key_block(c, &walk, keys, c0, &mut acc_o);
+                        });
+                    });
+                }
             }
         }
         emit_output(c, &walk, acc_o, out);

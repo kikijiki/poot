@@ -29,7 +29,6 @@ const DEV_ONLY_CRATES: &[&str] = &[
 
 /// Non-generator root functions intentionally exported by `poot-kernelgen`.
 const ALLOWED_KERNELGEN_ROOT_FUNCTIONS: &[&str] = &[
-    "activation_bits",
     "aie_contraction_schedule",
     "dense_value_bits",
     "fold_groups",

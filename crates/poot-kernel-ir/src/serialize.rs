@@ -309,7 +309,10 @@ fn reject_cooperation(body: &Body) -> Result<(), SerializeError> {
             match statement {
                 Statement::WorkgroupLocalWrite { .. }
                 | Statement::WmmaLoadLds { .. }
-                | Statement::WmmaStoreLds { .. } => return Err(SerializeError::WorkgroupMemory),
+                | Statement::WmmaStoreLds { .. }
+                | Statement::AsyncCopyGlobalToLds { .. }
+                | Statement::AsyncCommitGroup
+                | Statement::AsyncWaitGroup { .. } => return Err(SerializeError::WorkgroupMemory),
                 Statement::WmmaLoad { .. }
                 | Statement::WmmaMma { .. }
                 | Statement::WmmaStore { .. }
@@ -548,6 +551,30 @@ mod tests {
             refusal(&wg_sum("k", 64), [64, 1, 1]),
             SerializeError::WorkgroupMemory
         );
+    }
+
+    #[test]
+    fn async_copy_statements_are_refused_as_workgroup_memory() {
+        use crate::AsyncCopyCache;
+        let idx_place = Place {
+            local: l(1),
+            projection: vec![ProjectionElem::Deref, ProjectionElem::Index(l(2))],
+        };
+        for stmt in [
+            Statement::AsyncCopyGlobalToLds {
+                dst_array: 0,
+                dst_idx: cusize(0),
+                src: idx_place,
+                bytes: 16,
+                cache: AsyncCopyCache::BypassL1,
+                predicate: None,
+            },
+            Statement::AsyncCommitGroup,
+            Statement::AsyncWaitGroup { max_pending: 0 },
+        ] {
+            let body = one_block(vec![stmt], Terminator::Return);
+            assert_eq!(refusal(&body, [4, 1, 1]), SerializeError::WorkgroupMemory);
+        }
     }
 
     #[test]

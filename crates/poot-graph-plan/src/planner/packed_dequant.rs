@@ -17,12 +17,14 @@
 use super::gemv_geometry::{GemvSite, NO_GEOMETRY, packed_gemv_geometry};
 use super::matmul::TiledDispatch;
 use super::{
-    BodyLimits, Capability, ContractionHead, ContractionSpec, DType, Eqn, FusedRegion,
-    KernelRequest, OpKind, PackedRequest, PlanError, Planned, matmul, value_ids,
+    Binding, BodyLimits, Capability, ContractionHead, ContractionSpec, DType, Eqn, FusedRegion,
+    KernelRequest, OpKind, PackedRequest, PlanError, Planned, PlannedDispatch, ScratchId, Sink,
+    Source, matmul, value_ids,
 };
 use crate::planner::{GraphTables, PlanCtx, finalize};
 use crate::predicates::{IndexedRows, gemv_wins, packed_contraction_m_per_block};
 use crate::refusal::{Pins, Site};
+use crate::types::ScratchDecl;
 use poot_graph_ir::{ContractionRows, ExpertRows, FragmentDtype, OperandPrecision};
 use poot_kernelgen::{
     PackedContraction, PackedKernelOp, PackedKernelSpec, PackedRows, Schedule, TiledRows,
@@ -203,7 +205,7 @@ fn try_plan_contraction(
     if activation_stored.is_some() && precision.fragment_dtype() != activation_stored {
         return Err(site.refuse(Capability::DtypeLowering));
     }
-    let (schedule, launches) = match rows {
+    let (schedule, split_k, launches) = match rows {
         ContractionRows::Blocks(blocks) => {
             let out_per_block = out / blocks;
             let m_per_block = packed_contraction_m_per_block(g, eqn, descriptor, blocks);
@@ -243,26 +245,30 @@ fn try_plan_contraction(
                     grid,
                     meta: vec![k as u32, out_per_block as u32],
                 };
-                (schedule, vec![launch])
+                (schedule, 1, vec![launch])
             } else {
-                let (tiling, dispatches) = matmul::register_tiled_launch(site, tiled, caps)?;
+                let (tiling, split_k, dispatches) =
+                    matmul::register_tiled_launch_split_k(site, tiled, caps)?;
                 let launches = dispatches
                     .into_iter()
                     .map(|TiledDispatch { grid, meta }| PackedLaunch { grid, meta })
                     .collect();
-                (tiling.schedule(), launches)
+                (tiling.schedule(), split_k, launches)
             }
         }
-        ContractionRows::Indexed { experts, rows } => plan_indexed(
-            site,
-            g,
-            eqn,
-            descriptor,
-            (experts, rows),
-            activation_stored,
-            backend,
-            caps,
-        )?,
+        ContractionRows::Indexed { experts, rows } => {
+            let (schedule, launches) = plan_indexed(
+                site,
+                g,
+                eqn,
+                descriptor,
+                (experts, rows),
+                activation_stored,
+                backend,
+                caps,
+            )?;
+            (schedule, 1, launches)
+        }
     };
     let epilogue = match epilogue {
         // Both schedules carry the epilogue (the Gemv in its column store, the tiled body in the shared tiled
@@ -282,7 +288,8 @@ fn try_plan_contraction(
         )?),
         None => None,
     };
-    let request = |PackedLaunch { grid, meta }: PackedLaunch| {
+    let request = |PackedLaunch { grid, meta }: PackedLaunch,
+                   epilogue: Option<poot_kernelgen::Epilogue>| {
         KernelRequest::Contraction(ContractionSpec::Packed(PackedContraction {
             format,
             rows: match rows {
@@ -290,7 +297,7 @@ fn try_plan_contraction(
                 ContractionRows::Indexed { .. } => PackedRows::Indexed,
             },
             schedule,
-            epilogue: epilogue.clone(),
+            epilogue,
             grid,
             meta,
             precision,
@@ -299,45 +306,85 @@ fn try_plan_contraction(
     };
     // The longest binding a dispatch makes: each weight source at its uploaded word count (the guard word
     // included), every other value operand (the activation, an epilogue leaf) at its element count, the output
-    // and the metadata. The operands are the activation, one carrier per source, then the leaves; a carrier binds
-    // its source's words, so its graph shape is not its length.
-    let carriers = 1..=descriptor.sources().len();
+    // (or Split-K partial scratch) and the metadata. The operands are the activation, one carrier per source,
+    // then the leaves; a carrier binds its source's words, so its graph shape is not its length.
+    let head_operands = 1 + descriptor.sources().len();
+    let carriers = 1..head_operands;
     let operand_elems: Vec<u64> = value_ids(eqn)
         .into_iter()
         .enumerate()
         .filter(|(position, _)| !carriers.contains(position))
         .map(|(_, id)| g.aval(id).shape.iter().map(|&d| d as u64).product())
         .collect();
+    let out_or_partial = (out_numel as u64).saturating_mul(split_k as u64);
     let longest = |meta: &[u32]| -> u64 {
         descriptor
             .sources()
             .into_iter()
             .map(|role| descriptor.slab_words(role) as u64 + 1)
             .chain(operand_elems.iter().copied())
-            .chain([out_numel as u64, meta.len() as u64])
+            .chain([out_or_partial, meta.len() as u64])
             .max()
             .unwrap_or(0)
     };
-    let mut planned = match <[PackedLaunch; 1]>::try_from(launches) {
-        Ok([launch]) => {
-            let longest = longest(&launch.meta);
-            Planned::generated_bounded(site, request(launch), backend, caps, longest)?
+    let mut planned = if split_k > 1 {
+        let scratch = ScratchId::new(0);
+        let stage_one_binding = Binding::new(
+            (0..head_operands).map(Source::Operand).collect(),
+            Sink::Scratch(scratch),
+        );
+        let mut stages: Vec<PlannedDispatch> = launches
+            .into_iter()
+            .map(|launch| {
+                let longest = longest(&launch.meta);
+                Ok(Planned::generated_dispatch_bounded(
+                    site,
+                    request(launch, None),
+                    backend,
+                    caps,
+                    longest,
+                )?
+                .bound(stage_one_binding.clone()))
+            })
+            .collect::<Result<Vec<_>, PlanError>>()?;
+        stages.push(matmul::split_k_reduce_dispatch(
+            site,
+            out_numel,
+            split_k,
+            epilogue.as_ref(),
+            head_operands,
+            backend,
+            caps,
+        )?);
+        Planned::pipeline(
+            stages,
+            vec![ScratchDecl::new(
+                poot_target::BufferStorage::f32(),
+                split_k * out_numel,
+            )],
+        )?
+    } else {
+        match <[PackedLaunch; 1]>::try_from(launches) {
+            Ok([launch]) => {
+                let longest = longest(&launch.meta);
+                Planned::generated_bounded(site, request(launch, epilogue), backend, caps, longest)?
+            }
+            Err(launches) => Planned::split(
+                launches
+                    .into_iter()
+                    .map(|launch| {
+                        let longest = longest(&launch.meta);
+                        Planned::generated_dispatch_bounded(
+                            site,
+                            request(launch, epilogue.clone()),
+                            backend,
+                            caps,
+                            longest,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            )?,
         }
-        Err(launches) => Planned::split(
-            launches
-                .into_iter()
-                .map(|launch| {
-                    let longest = longest(&launch.meta);
-                    Planned::generated_dispatch_bounded(
-                        site,
-                        request(launch),
-                        backend,
-                        caps,
-                        longest,
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-        )?,
     };
     finalize(&mut planned, ctx, backend, caps)?;
     Ok(planned)
@@ -368,7 +415,7 @@ fn packed_indexed_shape(
         rows,
         narrowed: precision.fragment_dtype(),
         weight: poot_kernelgen::StagedWeight::Packed(descriptor.format()),
-        activation_bits: poot_kernelgen::activation_bits(activation_stored),
+        activation_stored,
     }
 }
 
@@ -530,7 +577,7 @@ fn packed_blocks_shape(
         rows: poot_kernelgen::TiledRows::Dense,
         narrowed: precision.fragment_dtype(),
         weight: poot_kernelgen::StagedWeight::Packed(descriptor.format()),
-        activation_bits: poot_kernelgen::activation_bits(activation_stored),
+        activation_stored,
     }
 }
 
@@ -888,7 +935,7 @@ mod tests {
                 rows: poot_kernelgen::TiledRows::Dense,
                 narrowed: None,
                 weight: poot_kernelgen::StagedWeight::Packed(WeightFormat::E2m1Row32),
-                activation_bits: poot_kernelgen::activation_bits(None),
+                activation_stored: None,
             },
             &poot_test_util::device_caps::wgpu_rdna3_igpu(),
         )
@@ -1086,7 +1133,7 @@ mod tests {
             rows: poot_kernelgen::TiledRows::Dense,
             narrowed: None,
             weight: poot_kernelgen::StagedWeight::Packed(format),
-            activation_bits: poot_kernelgen::activation_bits(None),
+            activation_stored: None,
         };
         let (tile_rows, tile_cols) = RegisterTiling::choose(shape, &caps).output_tile();
         let tiles = m.div_ceil(tile_rows) * n.div_ceil(tile_cols);
@@ -1220,7 +1267,7 @@ mod tests {
                 rows: poot_kernelgen::TiledRows::Dense,
                 narrowed: None,
                 weight: poot_kernelgen::StagedWeight::Dense { bits: 32 },
-                activation_bits: poot_kernelgen::activation_bits(None),
+                activation_stored: None,
             },
             &tiny_grid_caps(),
         );

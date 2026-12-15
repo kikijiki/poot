@@ -80,6 +80,8 @@ pub fn wgpu_rdna3_igpu() -> DeviceCaps {
         // wgpu-core raises RADV's 4 to the WebGPU floor of 32 ([`vulkan_rdna3_igpu`] keeps the raw 4).
         storage_offset_align: NonZeroU64::new(32).unwrap(),
         perf_calibration: Calibrated::STRIX_HALO_VULKAN,
+        async_global_to_lds: false,
+        lds_bytes_per_compute_unit: Queried::Unknown,
     }
 }
 
@@ -111,7 +113,7 @@ pub fn vulkan_rdna3_igpu() -> DeviceCaps {
 }
 
 /// An RTX PRO 6000 Blackwell (`sm_120`) PTX device with opt-in dynamic shared memory (`101,376` B = 99 KiB),
-/// declared `NvptxM16N8K16` Tensor Core units, `188` SMs, and `Calibrated::SM_120`.
+/// `102,400` B shared memory per SM, declared `NvptxM16N8K16` Tensor Core units, `188` SMs, and `Calibrated::SM_120`.
 pub fn ptx_sm120() -> DeviceCaps {
     DeviceCaps {
         lds_bytes: 101_376,
@@ -119,6 +121,8 @@ pub fn ptx_sm120() -> DeviceCaps {
         register_file: RegisterFile::nvidia(12).map_or(Queried::Unknown, Queried::Known),
         compute_units: Queried::Known(188),
         perf_calibration: Calibrated::SM_120,
+        async_global_to_lds: true,
+        lds_bytes_per_compute_unit: Queried::Known(102_400),
         ..DeviceCaps::ptx_default()
     }
 }

@@ -58,7 +58,7 @@ fn shape() -> TiledShape {
         rows: TiledRows::Dense,
         narrowed: None,
         weight: poot_kernelgen::StagedWeight::Dense { bits: 16 },
-        activation_bits: 32,
+        activation_stored: None,
     }
 }
 

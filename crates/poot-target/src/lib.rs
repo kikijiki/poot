@@ -409,6 +409,12 @@ pub struct DeviceCaps {
     /// Whether this device's performance figures were measured on it or are the portable prior, resolved from
     /// the device's identity by its runtime. The launch is derived from it by [`DeviceCaps::gemm_launch`].
     pub perf_calibration: calibration::Calibrated,
+    /// Whether this device supports asynchronous global-to-LDS copy (`Statement::AsyncCopyGlobalToLds`,
+    /// `cp.async` on NVPTX `sm_80+`). `false` on SPIR-V, AMDGCN, AIE, CPU, and pre-Ampere CUDA.
+    pub async_global_to_lds: bool,
+    /// Maximum workgroup-local (LDS/shared-memory) bytes per compute unit / SM, as the runtime queried it
+    /// (`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR` on CUDA). `Unknown` where not queried.
+    pub lds_bytes_per_compute_unit: Queried<u64>,
 }
 
 impl DeviceCaps {
@@ -418,6 +424,26 @@ impl DeviceCaps {
     /// model's choice under this device's workgroup and LDS limits.
     pub fn gemm_launch(&self) -> calibration::GemmLaunch {
         calibration::GemmLaunch::of(self)
+    }
+
+    /// Last-level cache (L2 / Infinity Cache) capacity of this device in bytes when known from its calibration
+    /// entry; `None` when unknown.
+    pub const fn llc_bytes(&self) -> Option<u64> {
+        self.perf_calibration.figures().llc_bytes
+    }
+
+    /// Maximum workgroup-local (LDS/shared-memory) bytes a 2-stage async ring schedule may use while
+    /// keeping [`calibration::FILL_WORKGROUPS_PER_UNIT`] workgroups resident per compute unit:
+    /// `min(self.lds_bytes, self.lds_bytes_per_compute_unit / FILL_WORKGROUPS_PER_UNIT)`, falling back
+    /// to `self.lds_bytes` when `lds_bytes_per_compute_unit` is `Unknown`.
+    pub fn two_stage_lds_cap(&self) -> usize {
+        let block_cap = u64::from(self.lds_bytes);
+        let fill = u64::from(calibration::FILL_WORKGROUPS_PER_UNIT).max(1);
+        let cap = match self.lds_bytes_per_compute_unit {
+            Queried::Known(per_cu) => block_cap.min(per_cu / fill),
+            Queried::Unknown => block_cap,
+        };
+        cap as usize
     }
 }
 
@@ -509,6 +535,8 @@ impl DeviceCaps {
             // The arch is the live agent's to say ([`calibration::Calibrated::of_hsa_arch`]); a device with no
             // arch plans with the portable prior.
             perf_calibration: calibration::Calibrated::Portable,
+            async_global_to_lds: false,
+            lds_bytes_per_compute_unit: Queried::Unknown,
         }
     }
 
@@ -539,6 +567,8 @@ impl DeviceCaps {
             storage_offset_align: RAW_POINTER_BINDING_ALIGN,
             // sm_80 is not a measured device ([`calibration::Calibrated::of_cuda_compute_capability`]).
             perf_calibration: calibration::Calibrated::Portable,
+            async_global_to_lds: true,
+            lds_bytes_per_compute_unit: Queried::Unknown,
         }
     }
 }
@@ -610,5 +640,54 @@ mod tests {
         );
         assert!(DeviceCaps::rocm_default().watchdog_budget.is_none());
         assert!(DeviceCaps::ptx_default().watchdog_budget.is_none());
+    }
+
+    /// `DeviceCaps::llc_bytes` exposes the calibration table's documented LLC/L2 size and `None`
+    /// when unmeasured. Mutation: return `None` unconditionally in `DeviceCaps::llc_bytes`; both
+    /// calibrated assertions go red.
+    #[test]
+    fn device_caps_llc_bytes_follows_perf_calibration() {
+        assert_eq!(DeviceCaps::rocm_default().llc_bytes(), None);
+        assert_eq!(DeviceCaps::ptx_default().llc_bytes(), None);
+        let strix_vulkan = DeviceCaps {
+            perf_calibration: calibration::Calibrated::STRIX_HALO_VULKAN,
+            ..DeviceCaps::rocm_default()
+        };
+        assert_eq!(
+            strix_vulkan.llc_bytes(),
+            Some(calibration::STRIX_HALO_LLC_BYTES)
+        );
+        let sm120 = DeviceCaps {
+            perf_calibration: calibration::Calibrated::SM_120,
+            ..DeviceCaps::ptx_default()
+        };
+        assert_eq!(sm120.llc_bytes(), Some(calibration::SM_120_LLC_BYTES));
+    }
+
+    /// `two_stage_lds_cap` bounds 2-stage async ring LDS to `min(lds_bytes, lds_per_cu / FILL_WORKGROUPS_PER_UNIT)`,
+    /// falling back to `lds_bytes` when per-CU LDS is `Unknown`. Mutation: ignore `lds_bytes_per_compute_unit`;
+    /// the sm_120 row reports 101,376 instead of 51,200.
+    #[test]
+    fn two_stage_lds_cap_respects_per_cu_residency_budget() {
+        let sm120 = DeviceCaps {
+            lds_bytes: 101_376,
+            lds_bytes_per_compute_unit: Queried::Known(102_400),
+            ..DeviceCaps::ptx_default()
+        };
+        assert_eq!(sm120.two_stage_lds_cap(), 51_200);
+        let unknown = DeviceCaps {
+            lds_bytes: 101_376,
+            lds_bytes_per_compute_unit: Queried::Unknown,
+            ..DeviceCaps::ptx_default()
+        };
+        assert_eq!(unknown.two_stage_lds_cap(), 101_376);
+        let block_tight = DeviceCaps {
+            lds_bytes: 49_152,
+            lds_bytes_per_compute_unit: Queried::Known(167_936),
+            ..DeviceCaps::ptx_default()
+        };
+        assert_eq!(block_tight.two_stage_lds_cap(), 49_152);
+        assert!(!DeviceCaps::rocm_default().async_global_to_lds);
+        assert!(DeviceCaps::ptx_default().async_global_to_lds);
     }
 }

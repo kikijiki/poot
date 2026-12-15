@@ -64,8 +64,19 @@ if [ -f toolchain.tar.gz ]; then          # a calibrate-only run ships neither t
   chmod +x cargo-nextest
   export PATH=$rust/bin:$PATH LD_LIBRARY_PATH=$rust/lib
 fi
-export POOT_REQUIRE_PTX=1 POOT_LLC=$(command -v llc || echo /usr/local/bin/llc)
-$POOT_LLC --version | head -2
+export POOT_REQUIRE_PTX=1 POOT_LLC="${POOT_LLC:-$(command -v llc || echo /usr/local/bin/llc)}"
+if [ -z "${POOT_OPT:-}" ]; then
+  llc_real=$(readlink -f "$POOT_LLC" 2>/dev/null || echo "$POOT_LLC")
+  for cand in "$(dirname "$llc_real")/opt" "$(dirname "$POOT_LLC")/opt" "$(command -v opt 2>/dev/null || true)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      export POOT_OPT="$cand"
+      break
+    fi
+  done
+fi
+[ -x "${POOT_OPT:-}" ] || { echo "missing executable POOT_OPT=${POOT_OPT:-} (from POOT_LLC=$POOT_LLC)" >&2; exit 1; }
+"$POOT_LLC" --version | head -2
+"$POOT_OPT" --version | head -2
 nx="/root/cargo-nextest nextest run --archive-file /root/archive.tar.zst --extract-to /root/ex --extract-overwrite --workspace-remap /root/ws --no-tests=fail --no-fail-fast"
 cd /root/ws || exit 1
 # the real-checkpoint rows (--models): the checkpoints first, every file checked against the manifest's sha256

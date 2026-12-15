@@ -63,10 +63,8 @@ fn dense_tiled_shape(
         layout: WeightLayout::Nk,
         rows: poot_kernelgen::TiledRows::Dense,
         narrowed: precision.fragment_dtype(),
-        weight: kg::StagedWeight::Dense {
-            bits: kg::dense_value_bits(weight),
-        },
-        activation_bits: kg::activation_bits(activation_stored),
+        weight: kg::StagedWeight::of_dense(weight),
+        activation_stored,
     }
 }
 

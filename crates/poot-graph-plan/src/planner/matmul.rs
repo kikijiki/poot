@@ -1,8 +1,9 @@
 //! Matmul and contraction-epilogue matmul planning, including the choice of the synthesized tiled GEMM.
 
 use super::{
-    Atom, BodyLimits, Capability, ContractionHead, ContractionSpec, DType, Eqn, FusedOperand,
-    FusedRegion, Graph, KernelRequest, MatmulShapes, OpKind, PlanError, Planned, Scalar, ValueId,
+    Atom, Binding, BodyLimits, Capability, ContractionHead, ContractionSpec, DType, Eqn,
+    FusedOperand, FusedRegion, Graph, KernelRequest, Layout, MatmulShapes, OpKind, PlanError,
+    Planned, PlannedDispatch, RowSpec, Scalar, ScratchId, Sink, Source, ValueId, ViewOperand,
     WeightLayout, fty_ty, kg, out_numel_saturating, value_ids,
 };
 use crate::Target;
@@ -17,6 +18,7 @@ use crate::predicates::{
     serial_matmul_fold,
 };
 use crate::refusal::{FusedStepGap, Site};
+use crate::types::ScratchDecl;
 use poot_graph_ir::{FragmentDtype, LocalId, OperandPrecision};
 use poot_target::{AieCaps, AieTargetId, Backend, DeviceCaps};
 
@@ -282,7 +284,7 @@ fn kn_f32_shape(
         weight: kg::StagedWeight::Dense {
             bits: kg::DenseTiledWeight::KnF32.bits(),
         },
-        activation_bits: kg::activation_bits(None),
+        activation_stored: None,
     }
 }
 
@@ -680,18 +682,254 @@ pub(super) struct TiledDispatch {
     pub(super) meta: Vec<u32>,
 }
 
-/// The register tiling of `shape` on `caps` ([`kg::RegisterTiling::choose`]) and its launch: the tiles in
-/// dispatches over disjoint, contiguous tile ranges, each folded onto the device's grid ([`folded_tile_grid`]),
-/// with metadata `[K, out_per_block, m_per_block, x_groups, tile_offset]` (an indexed contraction appends its own).
-/// One range covers every tile unless the device bounds a dispatch: its watchdog budget
-/// (`packed_tiled_work` multiply-accumulates, [`tiles_per_dispatch`]) and its confirmed tiled-GEMM workgroup
-/// ceiling (`known_miscompiles.tiled_gemm_max_workgroups`: a dispatch stays below it). Every `usize -> u32` step
-/// is checked: an overflow is a typed refusal naming the equation, before any dispatch.
+/// Minimum total contraction depth `K` before Split-K is considered, so Stage-1 work amortizes the
+/// Stage-2 reduction launch and partial-buffer memory traffic.
+const SPLIT_K_MIN_K: usize = 256;
+
+/// Minimum `K` elements each Split-K slice computes, keeping every slice's K-loop amortized against
+/// partial-tile store/load overhead.
+const SPLIT_K_MIN_K_PER_SLICE: usize = 64;
+
+/// Minimum total multiply-accumulates (`blocks * M * N * K`) before Split-K is considered, so tiny
+/// launch-latency-bound contractions stay a single dispatch instead of paying a second launch for Stage 2.
+const SPLIT_K_MIN_MACS: u64 = 131_072;
+
+/// Choose the Split-K slice count for a non-grouped tiled contraction (`1` when unsplit, `>= 2` when splitting
+/// across `K` fills an under-utilized device).
+///
+/// Splits only when:
+/// - the tiling is not pinned (calibration sweeps benchmark one raw tiling),
+/// - rows are dense (not grouped MoE),
+/// - `caps.compute_units` is known (`>= 2`) and spatial tiles `blocks * tiles_m * tiles_n` leave more than a
+///   quarter of compute units idle (`base_tiles * 4 < cu * 3`),
+/// - `K` is large enough (`K >= SPLIT_K_MIN_K`) to give every slice at least one round and
+///   `SPLIT_K_MIN_K_PER_SLICE` elements, and
+/// - the `[split_k, out_numel]` FP32 scratch buffer and both stage grids fit the device's limits without
+///   crossing `tiled_gemm_max_workgroups` or a watchdog dispatch split.
+fn choose_split_k(
+    shape: kg::TiledShape,
+    tiling: kg::RegisterTiling,
+    base_tiles: usize,
+    caps: &DeviceCaps,
+    pinned: bool,
+) -> usize {
+    if pinned || !matches!(shape.rows, kg::TiledRows::Dense) {
+        return 1;
+    }
+    let Some(cu) = caps.compute_units.known() else {
+        return 1;
+    };
+    let cu = cu as usize;
+    if cu < 2 || shape.k < SPLIT_K_MIN_K || base_tiles == 0 || base_tiles * 4 >= cu * 3 {
+        return 1;
+    }
+    let Some(out_numel) = shape
+        .blocks
+        .checked_mul(shape.m_per_block)
+        .and_then(|v| v.checked_mul(shape.out_per_block))
+    else {
+        return 1;
+    };
+    if out_numel == 0 || (out_numel as u64).saturating_mul(shape.k as u64) < SPLIT_K_MIN_MACS {
+        return 1;
+    }
+    let (tile_rows, tile_cols) = tiling.output_tile();
+    if tiles_per_dispatch(base_tiles, tile_rows * tile_cols, shape.k, caps) < base_tiles {
+        return 1;
+    }
+    let reduce_width = split_k_reduce_width(out_numel, caps);
+    let reduce_groups = out_numel.div_ceil(reduce_width).max(1);
+    if reduce_groups.div_ceil(caps.max_grid[0].max(1) as usize) > caps.max_grid[1].max(1) as usize {
+        return 1;
+    }
+    let wanted = cu.div_ceil(base_tiles).max(2);
+    let kt_total = shape.k.div_ceil(tiling.depth().max(1));
+    let max_by_k = kt_total.min(shape.k / SPLIT_K_MIN_K_PER_SLICE);
+    let max_by_wg = caps
+        .known_miscompiles
+        .tiled_gemm_max_workgroups
+        .map_or(usize::MAX, |ceiling| {
+            (ceiling as usize).saturating_sub(1).max(1) / base_tiles
+        });
+    let Some(slice_bytes) = (out_numel as u64).checked_mul(std::mem::size_of::<f32>() as u64)
+    else {
+        return 1;
+    };
+    let max_by_buffer = usize::try_from(caps.max_buffer_bytes / slice_bytes).unwrap_or(usize::MAX);
+    let max_grid_tiles = (caps.max_grid[0].max(1) as u64)
+        .saturating_mul(caps.max_grid[1].max(1) as u64)
+        .min(u32::MAX as u64);
+    let max_by_grid = usize::try_from(max_grid_tiles / base_tiles as u64).unwrap_or(usize::MAX);
+    let split_k = wanted
+        .min(max_by_k)
+        .min(max_by_wg)
+        .min(max_by_buffer)
+        .min(max_by_grid);
+    if split_k >= 2 { split_k } else { 1 }
+}
+
+/// Workgroup width for the multi-row Stage-2 Split-K reduction kernel.
+fn split_k_reduce_width(out_numel: usize, caps: &DeviceCaps) -> usize {
+    kg::Workgroup::for_threads(out_numel, caps)
+        .lanes()
+        .min(caps.max_workgroup_size[0] as usize)
+        .min(caps.max_workgroup_invocations as usize)
+        .max(1)
+}
+
+/// Row-major strides for `shape`.
+fn row_major_strides(shape: &[usize]) -> Vec<usize> {
+    let mut strides = vec![1usize; shape.len()];
+    for axis in (0..shape.len().saturating_sub(1)).rev() {
+        strides[axis] = strides[axis + 1].saturating_mul(shape[axis + 1]);
+    }
+    strides
+}
+
+/// Stage-2 Split-K reduction dispatch: sums the `[split_k, out_numel]` FP32 partials in `Scratch(0)` along
+/// `split_k` using the multi-row `RowSpec::Fused` machinery (zero LDS, zero barriers, coalesced loads), then
+/// applies any contraction `epilogue` once per output element before writing `Sink::Out`.
+pub(super) fn split_k_reduce_dispatch(
+    site: Site<'_>,
+    out_numel: usize,
+    split_k: usize,
+    epilogue: Option<&kg::Epilogue>,
+    head_operands: usize,
+    backend: Backend,
+    caps: &DeviceCaps,
+) -> Result<PlannedDispatch, PlanError> {
+    let single_dim = [out_numel];
+    let out_shape: &[usize] = match epilogue {
+        Some(ep) if !ep.leaves.is_empty() => ep.out_shape.as_slice(),
+        _ => &single_dim,
+    };
+    let mut row_shape = out_shape.to_vec();
+    row_shape.push(split_k);
+    let mut partial_strides = row_major_strides(out_shape);
+    partial_strides.push(out_numel);
+
+    let extra_leaves = epilogue.map_or(0, |ep| ep.leaves.len());
+    let mut leaves = Vec::with_capacity(1 + extra_leaves);
+    let mut leaf_storage = Vec::with_capacity(1 + extra_leaves);
+    leaves.push(ViewOperand {
+        shape: row_shape.clone(),
+        layout: Layout {
+            strides: partial_strides,
+            offset: 0,
+        },
+    });
+    leaf_storage.push(poot_target::BufferStorage::f32());
+
+    let mut steps = vec![kg::RowOp::Reduce {
+        op: kg::RowReduce::Sum,
+        input: kg::FusedInput::Leaf(kg::LeafId::new(0)),
+    }];
+    let output = if let Some(ep) = epilogue {
+        for (j, leaf) in ep.leaves.iter().enumerate() {
+            let mut leaf_shape = leaf.shape.clone();
+            leaf_shape.push(1);
+            let layout = Layout::contiguous(&leaf_shape);
+            leaves.push(ViewOperand {
+                shape: leaf_shape,
+                layout,
+            });
+            leaf_storage.push(leaf.storage.unwrap_or_else(poot_target::BufferStorage::f32));
+            steps.push(kg::RowOp::ScalarLeaf {
+                leaf: kg::LeafId::new(1 + j),
+            });
+        }
+        let map_input = |input: kg::EpilogueInput| -> Result<kg::FusedInput, PlanError> {
+            match input {
+                kg::EpilogueInput::Head => Ok(kg::FusedInput::Step(kg::StepId::new(0))),
+                kg::EpilogueInput::Leaf(j) => Ok(kg::FusedInput::Step(kg::StepId::new(1 + j))),
+                kg::EpilogueInput::Step(s) => {
+                    Ok(kg::FusedInput::Step(kg::StepId::new(1 + extra_leaves + s)))
+                }
+                kg::EpilogueInput::Lit(v) => Ok(kg::FusedInput::Lit(v)),
+                kg::EpilogueInput::Sibling(_) => Err(site.refuse(Capability::DtypeLowering)),
+            }
+        };
+        for step in &ep.steps {
+            let inputs = step
+                .inputs
+                .iter()
+                .copied()
+                .map(map_input)
+                .collect::<Result<Vec<_>, _>>()?;
+            steps.push(kg::RowOp::Pointwise {
+                op: step.op.get(),
+                inputs,
+            });
+        }
+        match ep.output {
+            kg::EpilogueInput::Head => kg::RowValue::Step(kg::StepId::new(0)),
+            kg::EpilogueInput::Leaf(j) => kg::RowValue::Step(kg::StepId::new(1 + j)),
+            kg::EpilogueInput::Step(s) => kg::RowValue::Step(kg::StepId::new(1 + extra_leaves + s)),
+            kg::EpilogueInput::Lit(v) => {
+                steps.push(kg::RowOp::Pointwise {
+                    op: kg::FusedScalarOp::Widen,
+                    inputs: vec![kg::FusedInput::Lit(v)],
+                });
+                kg::RowValue::Step(kg::StepId::new(steps.len() - 1))
+            }
+            kg::EpilogueInput::Sibling(_) => return Err(site.refuse(Capability::DtypeLowering)),
+        }
+    } else {
+        kg::RowValue::Step(kg::StepId::new(0))
+    };
+
+    let width = split_k_reduce_width(out_numel, caps);
+    let request = KernelRequest::Row(RowSpec::Fused {
+        row_shape,
+        numel: out_numel.saturating_mul(split_k),
+        leaves,
+        kernel: kg::RowKernel {
+            n_leaves: leaf_storage.len(),
+            leaf_storage,
+            n_cols: split_k,
+            steps,
+            output,
+            side_outputs: Vec::new(),
+        },
+        width,
+        schedule: kg::RowSchedule {
+            multi_row: true,
+            ..kg::RowSchedule::SCALAR
+        },
+    });
+    let mut reads = Vec::with_capacity(1 + extra_leaves);
+    reads.push(Source::Scratch(ScratchId::new(0)));
+    reads.extend((0..extra_leaves).map(|j| Source::Operand(head_operands + j)));
+    Ok(Planned::generated_dispatch(site, request, backend, caps)?
+        .bound(Binding::new(reads, Sink::Out)))
+}
+
+/// The register tiling of `shape` on `caps` ([`kg::RegisterTiling::choose`]) and its unsplit launch (`split_k = 1`).
 pub(super) fn register_tiled_launch(
     site: Site<'_>,
     shape: kg::TiledShape,
     caps: &DeviceCaps,
 ) -> Result<(kg::RegisterTiling, Vec<TiledDispatch>), PlanError> {
+    let (tiling, _, dispatches) = register_tiled_launch_inner(site, shape, caps, false)?;
+    Ok((tiling, dispatches))
+}
+
+/// The register tiling of `shape` on `caps`, its Split-K slice count (`1` when unsplit, `>= 2` when Split-K),
+/// and its Stage-1 dispatches.
+pub(super) fn register_tiled_launch_split_k(
+    site: Site<'_>,
+    shape: kg::TiledShape,
+    caps: &DeviceCaps,
+) -> Result<(kg::RegisterTiling, usize, Vec<TiledDispatch>), PlanError> {
+    register_tiled_launch_inner(site, shape, caps, true)
+}
+
+fn register_tiled_launch_inner(
+    site: Site<'_>,
+    shape: kg::TiledShape,
+    caps: &DeviceCaps,
+    allow_split_k: bool,
+) -> Result<(kg::RegisterTiling, usize, Vec<TiledDispatch>), PlanError> {
     let overflow = || site.refuse(Capability::DispatchSizeOverflow);
     // A tiling the compile pinned is the tiling or a refusal naming it, for an exact and a narrowed read alike
     // (POOT-1494); the device's candidates are the only tilings it can run.
@@ -730,12 +968,23 @@ pub(super) fn register_tiled_launch(
         }));
     }
     let grid_rows = shape.grid_rows();
-    let tiles = shape
+    let base_tiles = shape
         .blocks
         .checked_mul(grid_rows.div_ceil(tile_rows))
         .and_then(|v| v.checked_mul(shape.out_per_block.div_ceil(tile_cols)))
         .ok_or_else(overflow)?;
-    let mut per_dispatch = tiles_per_dispatch(tiles, tile_rows * tile_cols, shape.k, caps);
+    let split_k = if allow_split_k {
+        choose_split_k(shape, tiling, base_tiles, caps, site.tiling_pin().is_some())
+    } else {
+        1
+    };
+    let tiles = base_tiles.checked_mul(split_k).ok_or_else(overflow)?;
+    let k_per_tile = if split_k > 1 {
+        shape.k.div_ceil(split_k)
+    } else {
+        shape.k
+    };
+    let mut per_dispatch = tiles_per_dispatch(tiles, tile_rows * tile_cols, k_per_tile, caps);
     if let Some(ceiling) = caps.known_miscompiles.tiled_gemm_max_workgroups {
         per_dispatch = per_dispatch.min((ceiling as usize).saturating_sub(1).max(1));
     }
@@ -749,6 +998,7 @@ pub(super) fn register_tiled_launch(
         .into_iter()
         .map(|extent| u32::try_from(extent).map_err(|_| overflow()))
         .collect::<Result<Vec<_>, _>>()?;
+    let split_k_u32 = u32::try_from(split_k).map_err(|_| overflow())?;
     let dispatches = (0..tiles)
         .step_by(per_dispatch.max(1))
         .map(|offset| {
@@ -758,10 +1008,13 @@ pub(super) fn register_tiled_launch(
             let offset = u32::try_from(offset).map_err(|_| overflow())?;
             let mut meta = extents.clone();
             meta.extend([x_groups, offset]);
+            if split_k > 1 {
+                meta.push(split_k_u32);
+            }
             Ok(TiledDispatch { grid, meta })
         })
         .collect::<Result<Vec<_>, PlanError>>()?;
-    Ok((tiling, dispatches))
+    Ok((tiling, split_k, dispatches))
 }
 
 /// The refusal of a narrowed read at a schedule that has no matrix unit (a serial or scalar body, a GEMV
@@ -856,9 +1109,9 @@ pub(super) fn dense_tiled_plan(
         precision,
         activation_stored,
     } = body;
-    let (tiling, dispatches) = register_tiled_launch(site, shape, caps)?;
-    // Longest element count bound to any parameter of the dispatch: activation, output, packed/unpacked weight,
-    // epilogue leaves (at most `out_elems` by broadcast), or metadata (5 words).
+    let (tiling, split_k, dispatches) = register_tiled_launch_split_k(site, shape, caps)?;
+    // Longest element count bound to any parameter of the dispatch: activation, output (or Split-K partial
+    // scratch), packed/unpacked weight, epilogue leaves (at most `out_elems` by broadcast), or metadata.
     let blocks = shape.blocks as u64;
     let act_elems = blocks
         .saturating_mul(shape.m_per_block as u64)
@@ -866,6 +1119,7 @@ pub(super) fn dense_tiled_plan(
     let out_elems = blocks
         .saturating_mul(shape.m_per_block as u64)
         .saturating_mul(shape.out_per_block as u64);
+    let partial_elems = out_elems.saturating_mul(split_k as u64);
     let weight_elems = blocks
         .saturating_mul(shape.out_per_block as u64)
         .saturating_mul(shape.k as u64);
@@ -878,7 +1132,51 @@ pub(super) fn dense_tiled_plan(
         }
         _ => weight_elems,
     };
-    let longest = act_elems.max(out_elems).max(weight_binding).max(5);
+    let longest = act_elems.max(partial_elems).max(weight_binding).max(6);
+    if split_k > 1 {
+        let out_numel = shape.blocks * shape.m_per_block * shape.out_per_block;
+        let scratch = ScratchId::new(0);
+        let stage_one_binding = Binding::new(
+            vec![Source::Operand(0), Source::Operand(1)],
+            Sink::Scratch(scratch),
+        );
+        let mut stages: Vec<PlannedDispatch> = dispatches
+            .into_iter()
+            .map(|TiledDispatch { grid, meta }| {
+                let request = KernelRequest::Contraction(ContractionSpec::DenseTiled(
+                    kg::DenseTiledContraction {
+                        weight,
+                        schedule: tiling.schedule(),
+                        epilogue: None,
+                        grid,
+                        meta,
+                        precision,
+                        activation_stored,
+                    },
+                ));
+                Ok(
+                    Planned::generated_dispatch_bounded(site, request, backend, caps, longest)?
+                        .bound(stage_one_binding.clone()),
+                )
+            })
+            .collect::<Result<Vec<_>, PlanError>>()?;
+        stages.push(split_k_reduce_dispatch(
+            site,
+            out_numel,
+            split_k,
+            epilogue.as_ref(),
+            2,
+            backend,
+            caps,
+        )?);
+        return Planned::pipeline(
+            stages,
+            vec![ScratchDecl::new(
+                poot_target::BufferStorage::f32(),
+                split_k * out_numel,
+            )],
+        );
+    }
     planned_dispatches_bounded(
         site,
         backend,

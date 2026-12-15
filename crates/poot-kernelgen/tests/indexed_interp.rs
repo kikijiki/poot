@@ -257,7 +257,7 @@ fn an_invalid_expert_id_is_a_nan_row_and_never_an_out_of_range_read() {
                     weight: kg::StagedWeight::Dense {
                         bits: kg::DenseTiledWeight::Nk(weight).bits(),
                     },
-                    activation_bits: 32,
+                    activation_stored: None,
                 },
                 &poot_test_util::device_caps::wgpu_rdna3_igpu(),
             )

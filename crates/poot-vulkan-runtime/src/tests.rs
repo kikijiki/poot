@@ -384,6 +384,8 @@ fn mock_context(fail_at: Option<FailPoint>) -> (VulkanContext, Arc<MockDispatch>
                 rounding_conversions: poot_target::RoundingConversions::NONE,
                 storage_offset_align: std::num::NonZeroU64::new(256).unwrap(),
                 perf_calibration: poot_target::calibration::Calibrated::Portable,
+                async_global_to_lds: false,
+                lds_bytes_per_compute_unit: poot_target::Queried::Unknown,
             },
             memory_budget: false,
             memory_domain: poot_target::MemoryDomain::Host,

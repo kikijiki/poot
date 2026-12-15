@@ -280,10 +280,8 @@ fn indexed_tiled_shape(
         layout,
         rows,
         narrowed: precision.fragment_dtype(),
-        weight: kg::StagedWeight::Dense {
-            bits: kg::dense_value_bits(weight),
-        },
-        activation_bits: kg::activation_bits(None),
+        weight: kg::StagedWeight::of_dense(weight),
+        activation_stored: None,
     }
 }
 

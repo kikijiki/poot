@@ -61,7 +61,9 @@ use poot_target::FragmentLayout;
 
 use crate::KernelGenError;
 use crate::helpers::WeightLayout;
-use crate::microtile::{FRAGMENT_LANES, FragmentTile, LaneRows, MicroCols, MicroTile};
+use crate::microtile::{
+    FRAGMENT_LANES, FragmentTile, LaneRows, MicroCols, MicroTile, StagePipeline,
+};
 
 /// How a [`Schedule::Gemv`] lane reads the `unroll` activation values of a full run. Both read the same values
 /// and feed them to the same products in the same order, so the output is bit-identical; they differ only in the
@@ -242,6 +244,8 @@ pub enum Schedule {
         /// The `K` values one barrier round stages: a whole number of fragment steps, sized so a round reads whole
         /// global requests of every operand row ([`RegisterTiling::choose`]).
         depth: u32,
+        /// Shared-memory staging pipeline depth (`Single` 1x LDS or `DoubleAsync` 2-stage `cp.async` ring).
+        pipeline: StagePipeline,
     },
 }
 
@@ -424,15 +428,34 @@ pub enum StagedWeight {
         /// The bits one element occupies.
         bits: u32,
     },
+    /// A dense 16-bit packed weight stored in the named fragment dtype (`Bf16Packed` or `F16Packed`): when it
+    /// matches `TiledShape::narrowed` under `[N, K]` layout, its packed words copy directly into LDS via
+    /// `Statement::AsyncCopyGlobalToLds` with zero conversion or held staging registers.
+    DenseStored(FragmentDtype),
     /// A packed weight of this format, decoded as it is staged ([`crate::packed::packed_value_bits`] bits per value).
     Packed(poot_quant::WeightFormat),
 }
 
 impl StagedWeight {
+    /// Classify a dense weight's planned `storage`: `DenseStored(Bf16/F16)` for packed half-precision formats
+    /// eligible for direct async copy, otherwise `Dense { bits }`.
+    pub fn of_dense(storage: poot_target::BufferStorage) -> Self {
+        if storage == poot_target::BufferStorage::bf16_packed() {
+            Self::DenseStored(FragmentDtype::Bf16)
+        } else if storage == poot_target::BufferStorage::f16_packed() {
+            Self::DenseStored(FragmentDtype::F16)
+        } else {
+            Self::Dense {
+                bits: crate::dense_value_bits(storage),
+            }
+        }
+    }
+
     /// The bits one weight value occupies in global memory, rounded up.
     pub fn bits(self) -> u32 {
         match self {
             Self::Dense { bits } => bits,
+            Self::DenseStored(_) => 16,
             Self::Packed(format) => crate::packed::packed_value_bits(format),
         }
     }
@@ -443,6 +466,7 @@ impl StagedWeight {
     fn held_run(self, run: usize) -> Option<u32> {
         match self {
             Self::Dense { bits } => Some((run as u32 * bits).div_ceil(32)),
+            Self::DenseStored(_) => Some((run as u32 * 16).div_ceil(32)),
             Self::Packed(format) => crate::packed::packed_run_held_registers(format, run).ok(),
         }
     }
@@ -477,6 +501,7 @@ impl StagedWeight {
     pub(super) fn carried_run(self, run: usize) -> Option<u32> {
         match self {
             Self::Dense { bits } => Some((run as u32 * bits).div_ceil(32)),
+            Self::DenseStored(_) => Some((run as u32 * 16).div_ceil(32)),
             Self::Packed(format) => crate::packed::packed_run_carried_registers(format, run).ok(),
         }
     }
@@ -488,7 +513,7 @@ impl StagedWeight {
     pub(crate) fn run_registers(self, run: usize) -> Option<u32> {
         let held = self.held_run(run)?;
         Some(match self {
-            Self::Dense { .. } => held,
+            Self::Dense { .. } | Self::DenseStored(_) => held,
             Self::Packed(_) => held + run as u32,
         })
     }
@@ -519,9 +544,10 @@ pub struct TiledShape {
     /// Its bits decide how deep a fragment round must be to read whole requests of a weight row, and its read
     /// decides the registers a round holds ([`StagedWeight::run_registers`]).
     pub weight: StagedWeight,
-    /// The bits one activation element occupies in global memory: 32 for f32, 16 for an activation the planner
-    /// stored in its fragment dtype (POOT-1448). The activation's side of the same round depth rule.
-    pub activation_bits: u32,
+    /// The fragment dtype the activation is stored in global memory, or `None` for an f32 activation (POOT-1448).
+    /// Its bit width (`16` vs `32`) decides the activation's side of the round depth rule, and matching `narrowed`
+    /// qualifies the activation for direct `Statement::AsyncCopyGlobalToLds` under `StagePipeline::DoubleAsync`.
+    pub activation_stored: Option<FragmentDtype>,
 }
 
 impl TiledShape {
@@ -560,9 +586,30 @@ impl TiledShape {
             }
         }
     }
-}
+    /// The bits one activation element occupies in global memory (`16` when stored in a fragment dtype, `32` for f32).
+    fn activation_bits(self) -> u32 {
+        crate::precision::activation_bits(self.activation_stored)
+    }
 
-/// The order of two modelled costs, equal when they differ by less than float noise: the grouped fragment tilings'
+    /// Whether the activation operand is already stored in `self.narrowed` and can be
+    /// copied straight into packed `Ty::U32` LDS via `Statement::AsyncCopyGlobalToLds`.
+    fn activation_direct_async(self) -> bool {
+        matches!(
+            (self.activation_stored, self.narrowed),
+            (Some(stored), Some(narrow)) if stored == narrow
+        )
+    }
+
+    /// Whether the weight operand is an `[N, K]` packed-half buffer whose stored dtype matches `self.narrowed`
+    /// and can be copied straight into packed `Ty::U32` LDS via `Statement::AsyncCopyGlobalToLds`.
+    fn weight_direct_async(self) -> bool {
+        self.layout == WeightLayout::Nk
+            && matches!(
+                (self.weight, self.narrowed),
+                (StagedWeight::DenseStored(stored), Some(narrow)) if stored == narrow
+            )
+    }
+}
 /// costs tie exactly in the model (a tile of twice the columns at half the depth is the same lane step over the
 /// same lanes), and a tie must not be broken by the last bit of a product. Over the POOT-1547 corpus the deeper round
 /// takes the cell to within 1.02 of its fastest schedule where the larger tile took it to 1.12 to 1.49 (fewer barriers:
@@ -598,6 +645,8 @@ pub struct RegisterTiling {
     run: RunLength,
     /// The `K` values one barrier round stages ([`Self::depth`]).
     depth: usize,
+    /// Shared-memory staging pipeline depth (`Single` 1x LDS or `DoubleAsync` 2-stage `cp.async` ring).
+    pipeline: StagePipeline,
 }
 
 /// The wave grids a fragment tiling may run, `(waves along rows, waves along columns)`: one to eight waves. Two
@@ -624,7 +673,7 @@ impl RunRegisters {
     fn of(shape: TiledShape, run: RunLength) -> Option<Self> {
         let run = run.get() as usize;
         Some(Self {
-            activation: (run as u32 * shape.activation_bits).div_ceil(32),
+            activation: (run as u32 * shape.activation_bits()).div_ceil(32),
             weight: shape.weight.run_registers(run)?,
         })
     }
@@ -709,9 +758,11 @@ impl RegisterTiling {
             .into_iter()
             .map(|tiling| (ContractionCost::tiled(tiling, shape, caps), tiling))
             .collect();
-        // Stable: equal costs, rounds and tiles keep the candidates' order.
+        // Stable: equal costs prefer DoubleAsync (zero staging registers, 2-CTA/SM residency), then deeper rounds,
+        // then larger tiles, keeping candidates' order on full ties.
         ranked.sort_by(|(a_cost, a), (b_cost, b)| {
             same_cost(*a_cost, *b_cost)
+                .then(b.is_async().cmp(&a.is_async()))
                 .then(b.depth().cmp(&a.depth()))
                 .then(b.outputs_per_tile().cmp(&a.outputs_per_tile()))
         });
@@ -762,6 +813,7 @@ impl RegisterTiling {
             micro,
             run,
             depth: micro.block_k(),
+            pipeline: StagePipeline::Single,
         }
     }
 
@@ -781,12 +833,14 @@ impl RegisterTiling {
                 tile,
                 run,
                 depth,
+                pipeline,
             } => Some(Self {
                 owners_m: waves_m,
                 owners_n: waves_n,
                 micro: MicroTile::Fragment(tile),
                 run,
                 depth: depth as usize,
+                pipeline,
             }),
         }
     }
@@ -860,6 +914,7 @@ impl RegisterTiling {
                                     }),
                                     run,
                                     depth: FRAGMENT_DEPTHS[0],
+                                    pipeline: StagePipeline::Single,
                                 })
                             })
                         })
@@ -877,10 +932,21 @@ impl RegisterTiling {
                 .collect(),
             Bound::Lane => geometries()
                 .flat_map(|tiling| {
-                    Self::whole_request_depths(shape)
-                        .iter()
-                        .rev()
-                        .map(move |&depth| Self { depth, ..tiling })
+                    let pipelines: &[StagePipeline] = if caps.async_global_to_lds {
+                        &[StagePipeline::DoubleAsync, StagePipeline::Single]
+                    } else {
+                        &[StagePipeline::Single]
+                    };
+                    pipelines.iter().flat_map(move |&pipeline| {
+                        Self::whole_request_depths(shape)
+                            .iter()
+                            .rev()
+                            .map(move |&depth| Self {
+                                depth,
+                                pipeline,
+                                ..tiling
+                            })
+                    })
                 })
                 .filter(admitted)
                 .collect(),
@@ -890,10 +956,18 @@ impl RegisterTiling {
         // does not price, so it is the round only of a shape that has no deeper one (a one-wave tile over an act-order
         // GPTQ weight).
         if fragment.is_empty() {
+            let pipelines: &[StagePipeline] = if caps.async_global_to_lds {
+                &[StagePipeline::DoubleAsync, StagePipeline::Single]
+            } else {
+                &[StagePipeline::Single]
+            };
             fragment = geometries()
-                .map(|tiling| Self {
-                    depth: tiling.micro.kappa(),
-                    ..tiling
+                .flat_map(|tiling| {
+                    pipelines.iter().map(move |&pipeline| Self {
+                        depth: tiling.micro.kappa(),
+                        pipeline,
+                        ..tiling
+                    })
                 })
                 .filter(admitted)
                 .collect();
@@ -1042,32 +1116,52 @@ impl RegisterTiling {
         self.depth
     }
 
+    /// The shared-memory staging pipeline depth of this tiling.
+    pub fn pipeline(self) -> StagePipeline {
+        self.pipeline
+    }
+
+    fn is_async(self) -> bool {
+        matches!(self.pipeline, StagePipeline::DoubleAsync)
+    }
+
     /// This fragment geometry at its round depth, or `None` when the device runs it at none: the shallowest of
     /// [`FRAGMENT_DEPTHS`] whose round segment of every operand row (the activation's rows at
-    /// `shape.activation_bits` per value, the weight's at `shape.weight`'s bits) is at least one
+    /// `shape.activation_bits()` per value, the weight's at `shape.weight`'s bits) is at least one
     /// [`GLOBAL_REQUEST_BYTES`] request, the deepest when none is; and if [`Self::runs_on`] refuses that depth (its
     /// staged tiles outgrow the LDS, or the round it holds outgrows the lane's registers), the deepest shallower one
-    /// it runs. A 32-deep round of a bf16 row reads half a line per request: the vector memory path pays a request
-    /// for it, so the round doubles; an f32 activation row is a whole line at 32 already.
+    /// it runs. When `caps.async_global_to_lds` holds, `StagePipeline::DoubleAsync` (within `two_stage_lds_cap`) is
+    /// preferred ahead of falling back to `StagePipeline::Single`.
     fn fragment_depth(
         self,
         shape: TiledShape,
         caps: &poot_target::DeviceCaps,
         runs: Option<RunRegisters>,
     ) -> Option<Self> {
-        Self::whole_request_depths(shape)
-            .iter()
-            .rev()
-            .map(|&depth| Self { depth, ..self })
-            .find(|tiling| {
-                runs.is_some_and(|runs| tiling.runs_on(shape, caps, runs, Bound::HeldShare))
-            })
+        let pipelines: &[StagePipeline] = if caps.async_global_to_lds {
+            &[StagePipeline::DoubleAsync, StagePipeline::Single]
+        } else {
+            &[StagePipeline::Single]
+        };
+        pipelines.iter().find_map(|&pipeline| {
+            Self::whole_request_depths(shape)
+                .iter()
+                .rev()
+                .map(|&depth| Self {
+                    depth,
+                    pipeline,
+                    ..self
+                })
+                .find(|tiling| {
+                    runs.is_some_and(|runs| tiling.runs_on(shape, caps, runs, Bound::HeldShare))
+                })
+        })
     }
 
     /// [`FRAGMENT_DEPTHS`] up to the shallowest at which one round's segment of every operand row of `shape` is a
     /// whole [`GLOBAL_REQUEST_BYTES`] request (all of them when none is): the depths a fragment geometry may run.
     fn whole_request_depths(shape: TiledShape) -> &'static [usize] {
-        let narrowest = shape.activation_bits.min(shape.weight.bits()).max(1) as usize;
+        let narrowest = shape.activation_bits().min(shape.weight.bits()).max(1) as usize;
         let whole = FRAGMENT_DEPTHS
             .iter()
             .position(|&depth| depth * narrowest >= GLOBAL_REQUEST_BYTES * 8)
@@ -1084,28 +1178,53 @@ impl RegisterTiling {
         }
     }
 
+    /// Whether the `(activation, weight)` operands of `shape` qualify for direct `AsyncCopyGlobalToLds`
+    /// under `self` (when `self.pipeline == StagePipeline::DoubleAsync`).
+    fn async_operands(self, shape: TiledShape) -> (bool, bool) {
+        if !matches!(self.pipeline, StagePipeline::DoubleAsync)
+            || !matches!(self.micro, MicroTile::Fragment(_))
+        {
+            return (false, false);
+        }
+        let lanes = self.workgroup_lanes();
+        let (rows, cols) = self.output_tile();
+        let act = shape.activation_direct_async()
+            && tiled::async_copy_width(shape.k, rows, self.depth, lanes).is_some();
+        let wt = shape.weight_direct_async()
+            && tiled::async_copy_width(shape.k, cols, self.depth, lanes).is_some();
+        (act, wt)
+    }
+
     /// The 32-bit registers each lane of this tiling holds at once across its `K` loop (POOT-1505): its
-    /// accumulators, and its share of a round of both operands, `runs` registers per staged run of each. The loop is
-    /// software-pipelined: a round's reads are issued before the previous round's multiply and decoded after it, so
-    /// a lane holds the next round's reads through the multiply, then those reads and the values they decode to
-    /// until the round's staged write. A lane stages `rows * depth / lanes` activation values and
-    /// `cols * depth / lanes` weight values of a round (`(rows, cols)` the output tile).
-    fn loop_registers(self, runs: RunRegisters) -> u32 {
+    /// accumulators, and its share of a round of both operands, `runs` registers per staged run of each. Under
+    /// `StagePipeline::DoubleAsync`, operands copied directly via `AsyncCopyGlobalToLds` contribute `0` held
+    /// staging registers.
+    fn loop_registers(self, shape: TiledShape, runs: RunRegisters) -> u32 {
         let lanes = self.workgroup_lanes();
         let (rows, cols) = self.output_tile();
         let run = self.run.get() as usize;
         let lane_runs = |extent: usize| (extent * self.depth).div_ceil(lanes).div_ceil(run) as u32;
-        self.accumulator_registers()
-            + lane_runs(rows) * runs.activation
-            + lane_runs(cols) * runs.weight
+        let (act_async, wt_async) = self.async_operands(shape);
+        let act_regs = if act_async {
+            0
+        } else {
+            lane_runs(rows) * runs.activation
+        };
+        let wt_regs = if wt_async {
+            0
+        } else {
+            lane_runs(cols) * runs.weight
+        };
+        self.accumulator_registers() + act_regs + wt_regs
     }
 
     /// Whether `caps` runs this tiling over `shape`: its workgroup fits, a lane's accumulators fit its register
     /// budget (`caps.gemm_launch().register_budget`, a quarter of what a lane of this workgroup keeps resident) and
     /// so do all the registers it holds across the loop ([`Self::loop_registers`] within the budget's
     /// [`poot_target::RegisterBudget::loop_registers`], half of it: a tiling over it spills, POOT-1505), its staged
-    /// tiles (and the scratch an `Opaque` fragment spills to) fit the LDS and stage in whole slots. Under
-    /// [`Bound::Lane`] (a compiler decides the spill) the registers it holds need only fit the lane's whole file.
+    /// tiles (and the scratch an `Opaque` fragment spills to) fit the LDS (capped by `caps.two_stage_lds_cap()` for
+    /// `StagePipeline::DoubleAsync`) and stage in whole slots. Under [`Bound::Lane`] (a compiler decides the spill)
+    /// the registers it holds need only fit the lane's whole file.
     fn runs_on(
         self,
         shape: TiledShape,
@@ -1116,15 +1235,28 @@ impl RegisterTiling {
         let lane_count = self.workgroup_lanes();
         let budget = caps.gemm_launch().register_budget;
         let launch = self.launch_shape(caps.lds_bytes as usize);
+        let lds_cap = match self.pipeline {
+            StagePipeline::Single => caps.lds_bytes as usize,
+            StagePipeline::DoubleAsync => {
+                if !caps.async_global_to_lds {
+                    return false;
+                }
+                let (act_async, wt_async) = self.async_operands(shape);
+                if !(act_async || wt_async) {
+                    return false;
+                }
+                caps.two_stage_lds_cap()
+            }
+        };
         u32::try_from(lane_count).is_ok_and(|lanes| match bound {
             Bound::HeldShare => {
                 self.accumulator_registers() <= budget.accumulators(lanes)
-                    && self.loop_registers(runs) <= budget.loop_registers(lanes)
+                    && self.loop_registers(shape, runs) <= budget.loop_registers(lanes)
             }
-            Bound::Lane => self.loop_registers(runs) <= budget.lane_registers(lanes),
+            Bound::Lane => self.loop_registers(shape, runs) <= budget.lane_registers(lanes),
         }) && lane_count <= caps.max_workgroup_invocations as usize
             && lane_count <= caps.max_workgroup_size[0] as usize
-            && tiled::lds_bytes(launch) <= caps.lds_bytes as usize
+            && tiled::lds_bytes(launch) <= lds_cap
             && tiled::stages_evenly(
                 launch,
                 self.run.get() as usize,
@@ -1144,6 +1276,7 @@ impl RegisterTiling {
             micro: self.micro,
             depth: self.depth,
             alias_scratch: tiled::aliases_scratch(owners, self.micro, lds_bytes),
+            pipeline: self.pipeline,
         }
     }
 
@@ -1169,6 +1302,7 @@ impl RegisterTiling {
                 tile,
                 run: self.run,
                 depth: self.depth as u32,
+                pipeline: self.pipeline,
             },
         }
     }
@@ -1207,7 +1341,7 @@ mod tests {
         /// [`Self::loop_registers`] of this tiling over `shape`, `None` for a weight whose decode the emitter cannot
         /// state: what the register spill rows (`register_budget`) hold the compiler's count against.
         pub(crate) fn loop_registers_over(self, shape: TiledShape) -> Option<u32> {
-            RunRegisters::of(shape, self.run).map(|runs| self.loop_registers(runs))
+            RunRegisters::of(shape, self.run).map(|runs| self.loop_registers(shape, runs))
         }
     }
 
@@ -1221,7 +1355,7 @@ mod tests {
             rows: crate::TiledRows::Dense,
             narrowed: None,
             weight: crate::StagedWeight::Dense { bits: 32 },
-            activation_bits: 32,
+            activation_stored: None,
         }
     }
 
@@ -1329,7 +1463,7 @@ mod tests {
             },
             narrowed: None,
             weight: crate::StagedWeight::Dense { bits: 16 },
-            activation_bits: 32,
+            activation_stored: None,
         };
         let gemv = GemvShape {
             outputs: rows * 1024,
@@ -1599,7 +1733,7 @@ mod tests {
     /// grids of that tile load alike and the first wins. An activation the planner stored bf16 (POOT-1448) is a
     /// 64-byte row at 32 values too, so over an f32 `[N, K]` weight its round is 64 deep. Mutation: size the depth from
     /// the activation alone (drop `shape.weight.bits()` from `fragment_depth`'s `narrowest`); the bf16 weight row takes
-    /// 32 and goes red. Mutation: size it from the weight alone (drop `shape.activation_bits`); the bf16 activation
+    /// 32 and goes red. Mutation: size it from the weight alone (drop `shape.activation_bits()`); the bf16 activation
     /// row takes 32 and goes red.
     #[test]
     fn a_fragment_round_stages_whole_requests_of_every_operand_row() {
@@ -1607,22 +1741,22 @@ mod tests {
             matrix_units: poot_target::Queried::Known(poot_target::MatrixUnits::amd("gfx1151", 32)),
             ..poot_target::DeviceCaps::rocm_default()
         };
-        let planned = |layout, (weight_bits, activation_bits), caps: &poot_target::DeviceCaps| {
+        let planned = |layout, (weight_bits, activation_stored), caps: &poot_target::DeviceCaps| {
             RegisterTiling::choose(
                 TiledShape {
                     layout,
                     narrowed: Some(FragmentDtype::Bf16),
                     weight: StagedWeight::Dense { bits: weight_bits },
-                    activation_bits,
+                    activation_stored,
                     ..shape(2048, 1024, 3072)
                 },
                 caps,
             )
         };
         for (layout, bits, depth) in [
-            (WeightLayout::Nk, (16, 32), 64),
-            (WeightLayout::Kn, (32, 32), 32),
-            (WeightLayout::Nk, (32, 16), 64),
+            (WeightLayout::Nk, (16, None), 64),
+            (WeightLayout::Kn, (32, None), 32),
+            (WeightLayout::Nk, (32, Some(FragmentDtype::Bf16)), 64),
         ] {
             let tiling = planned(layout, bits, &caps);
             let MicroTile::Fragment(tile) = tiling.micro else {
@@ -1643,7 +1777,7 @@ mod tests {
             lds_bytes: 32 * 1024,
             ..caps
         };
-        let tiling = planned(WeightLayout::Nk, (16, 32), &small_lds);
+        let tiling = planned(WeightLayout::Nk, (16, None), &small_lds);
         assert!(
             matches!(tiling.micro, MicroTile::Fragment(_)) && tiling.depth() == 32,
             "{tiling:?}"
@@ -1705,7 +1839,7 @@ mod tests {
             },
             narrowed: precision.fragment_dtype(),
             weight: StagedWeight::Packed(poot_quant::WeightFormat::Iq2_Xs),
-            activation_bits: 32,
+            activation_stored: None,
         };
         let (layout, _) = RegisterTiling::fragment_config(FragmentDtype::F16, &caps)
             .expect("gfx1151 has an f16 matrix unit");
@@ -1720,6 +1854,7 @@ mod tests {
             }),
             run: RunLength::dividing(2560),
             depth,
+            pipeline: StagePipeline::Single,
         };
         let candidates: Vec<RegisterTiling> = RegisterTiling::candidates(grouped, &caps).collect();
         for refused in [tile(4, 64), tile(4, 32)] {
@@ -1755,7 +1890,7 @@ mod tests {
             rows: TiledRows::Dense,
             narrowed: Some(FragmentDtype::F16),
             weight: StagedWeight::Packed(format),
-            activation_bits: 32,
+            activation_stored: None,
         };
         let act_order = WeightFormat::Gptq {
             groups: GroupMap::Indexed {
@@ -1801,7 +1936,7 @@ mod tests {
             rows: TiledRows::Grouped { groups: 513, block },
             narrowed: Some(FragmentDtype::F16),
             weight: StagedWeight::Packed(poot_quant::WeightFormat::Iq2_Xs),
-            activation_bits: 32,
+            activation_stored: None,
         };
         let Some(Selection::Narrowed(tiling)) =
             RegisterTiling::select(grouped(16), None, &caps, Feasibility::Model)
@@ -1917,7 +2052,7 @@ mod tests {
             },
             narrowed: Some(FragmentDtype::F16),
             weight: StagedWeight::Packed(poot_quant::WeightFormat::Iq2_Xs),
-            activation_bits: 32,
+            activation_stored: None,
         };
         let layout = caps
             .matrix_units
@@ -1935,6 +2070,7 @@ mod tests {
             }),
             run: RunLength::dividing(2560),
             depth: 64,
+            pipeline: StagePipeline::Single,
         };
         assert!(!RegisterTiling::candidates(grouped, &caps).any(|t| t == tile));
         let all = Counted {
@@ -1996,6 +2132,135 @@ mod tests {
         assert_eq!(
             RegisterTiling::first_cheapest(ranked.into_iter()),
             Some(Selection::Gemv)
+        );
+    }
+
+    /// `FR-302`: `RegisterTiling::loop_registers` charges `0` held staging registers for `DirectAsyncCopy`
+    /// operands under `StagePipeline::DoubleAsync` (`loop_registers == accumulator_registers` when both A and B
+    /// copy directly, and drops only B's staging registers for hybrid F32 A + BF16 B).
+    /// Mutation: charge `lane_runs * runs` for async operands; `async_tiling.loop_registers_over(both_direct)`
+    /// jumps above `accumulator_registers()`.
+    #[test]
+    fn double_async_loop_registers_charges_zero_for_direct_async_operands() {
+        let sm120 = poot_test_util::device_caps::ptx_sm120();
+        let both_direct = TiledShape {
+            blocks: 1,
+            m_per_block: 512,
+            out_per_block: 4096,
+            k: 2560,
+            layout: WeightLayout::Nk,
+            rows: TiledRows::Dense,
+            narrowed: Some(FragmentDtype::Bf16),
+            weight: StagedWeight::of_dense(poot_target::BufferStorage::bf16_packed()),
+            activation_stored: Some(FragmentDtype::Bf16),
+        };
+        let hybrid = TiledShape {
+            activation_stored: None,
+            ..both_direct
+        };
+        let async_tiling = RegisterTiling::choose(both_direct, &sm120);
+        assert_eq!(async_tiling.pipeline(), StagePipeline::DoubleAsync);
+        let single_tiling = RegisterTiling {
+            pipeline: StagePipeline::Single,
+            ..async_tiling
+        };
+        let async_both_regs = async_tiling.loop_registers_over(both_direct).unwrap();
+        let single_both_regs = single_tiling.loop_registers_over(both_direct).unwrap();
+        assert_eq!(
+            async_both_regs,
+            async_tiling.accumulator_registers(),
+            "DirectAsyncCopy for both A and B must charge 0 staging registers"
+        );
+        assert!(
+            async_both_regs < single_both_regs,
+            "DoubleAsync ({async_both_regs}) must hold fewer registers than Single ({single_both_regs})"
+        );
+        let async_hybrid_regs = async_tiling.loop_registers_over(hybrid).unwrap();
+        let single_hybrid_regs = single_tiling.loop_registers_over(hybrid).unwrap();
+        assert!(
+            async_hybrid_regs > async_tiling.accumulator_registers()
+                && async_hybrid_regs < single_hybrid_regs,
+            "hybrid F32 A + BF16 B ({async_hybrid_regs}) must charge A staging regs and 0 B staging regs \
+             (accumulators={}, single={single_hybrid_regs})",
+            async_tiling.accumulator_registers()
+        );
+    }
+
+    /// Regression (POOT-150b B2): a stored 16-bit activation whose dtype disagrees with `narrowed`
+    /// (`BF16` activation under `Narrow(F16)`) is NOT eligible for `activation_direct_async()`, does NOT
+    /// select a zero-`cp.async` `DoubleAsync` body when the weight is also non-direct, and `probe_body`
+    /// emits a `Ty::BF16` activation buffer matching the real contraction rather than fabricating `Ty::F16`.
+    ///
+    /// Mutation: weaken `activation_direct_async()` to `self.narrowed.is_some() && self.activation_bits() == 16`
+    /// or synthesize `activation_stored = shape.narrowed` in `probe_body`.
+    #[test]
+    fn mismatched_16bit_activation_refuses_direct_async_and_probes_stored_dtype() {
+        use poot_kernel_ir::{Statement, Ty};
+        let sm120 = poot_test_util::device_caps::ptx_sm120();
+        let mismatched = TiledShape {
+            blocks: 1,
+            m_per_block: 512,
+            out_per_block: 4096,
+            k: 2560,
+            layout: WeightLayout::Nk,
+            rows: TiledRows::Dense,
+            narrowed: Some(FragmentDtype::F16),
+            weight: StagedWeight::of_dense(poot_target::BufferStorage::bf16_packed()),
+            activation_stored: Some(FragmentDtype::Bf16),
+        };
+        assert!(
+            !mismatched.activation_direct_async(),
+            "BF16 stored activation under Narrow(F16) must not qualify for direct async copy"
+        );
+        assert!(
+            !mismatched.weight_direct_async(),
+            "Bf16Packed weight under Narrow(F16) must not qualify for direct async copy"
+        );
+        assert!(
+            RegisterTiling::candidates(mismatched, &sm120)
+                .all(|t| t.pipeline() == StagePipeline::Single),
+            "mismatched 16-bit activation + Bf16Packed weight under Narrow(F16) must admit zero DoubleAsync candidates"
+        );
+        let chosen = RegisterTiling::choose(mismatched, &sm120);
+        assert_eq!(chosen.pipeline(), StagePipeline::Single);
+
+        let probed = probe_body(mismatched, chosen, &sm120).expect("probe mismatched body");
+        assert_eq!(
+            probed.locals[1].ty,
+            crate::helpers::slice_dtype(Ty::BF16, false),
+            "probe_body must probe exact stored BF16 activation, not fabricate F16"
+        );
+        let probe_has_async = probed.blocks.iter().any(|b| {
+            b.statements
+                .iter()
+                .any(|s| matches!(s, Statement::AsyncCopyGlobalToLds { .. }))
+        });
+        assert!(
+            !probe_has_async,
+            "mismatched probe body must not emit AsyncCopyGlobalToLds"
+        );
+
+        // Contrast: matching F16 activation + Bf16Packed weight under Narrow(F16) runs hybrid DoubleAsync.
+        let matching = TiledShape {
+            activation_stored: Some(FragmentDtype::F16),
+            ..mismatched
+        };
+        assert!(matching.activation_direct_async());
+        assert!(!matching.weight_direct_async());
+        let hybrid = RegisterTiling::choose(matching, &sm120);
+        assert_eq!(hybrid.pipeline(), StagePipeline::DoubleAsync);
+        let hybrid_probed = probe_body(matching, hybrid, &sm120).expect("probe hybrid body");
+        assert_eq!(
+            hybrid_probed.locals[1].ty,
+            crate::helpers::slice_dtype(Ty::F16, false)
+        );
+        assert!(
+            hybrid_probed.blocks.iter().any(|b| {
+                b.statements
+                    .iter()
+                    .any(|s| matches!(s, Statement::AsyncCopyGlobalToLds { .. }))
+            }),
+            "hybrid Narrow(F16) + F16 activation + Bf16Packed weight probe must emit AsyncCopyGlobalToLds"
         );
     }
 }

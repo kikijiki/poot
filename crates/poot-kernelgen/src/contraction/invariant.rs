@@ -113,7 +113,7 @@ fn dense(rows: usize, k: usize, n: usize, weight_bits: u32) -> TiledShape {
         rows: TiledRows::Dense,
         narrowed: None,
         weight: StagedWeight::Dense { bits: weight_bits },
-        activation_bits: 32,
+        activation_stored: None,
     }
 }
 

@@ -3,7 +3,8 @@ use std::fmt::Write as _;
 use super::{
     AIE_CORE_PROLOGUE, AIE_CORE_PROLOGUE_DECL, AieCoreGap, BTreeSet, BlockId, Body, CodegenTarget,
     EmitError, EmitRefusal, Emitter, Local, MemoryOrdering, MemoryScope, Operand, Place, Statement,
-    Terminator, Ty, align_of, nvptx_dynamic_shared_bytes, nvptx_lds_layout, wmma::MmaOperands,
+    Terminator, Ty, align_of, async_copy::AsyncCopySpec, nvptx_dynamic_shared_bytes,
+    nvptx_lds_layout, wmma::MmaOperands,
 };
 
 /// The LLVM integer type of `usize` on `target`: `i32` on SPIR-V for Vulkan and the AIE core, `i64` on NVPTX,
@@ -734,6 +735,28 @@ impl<'a> Emitter<'a> {
                     let _ = writeln!(w, "  call void @llvm.amdgcn.sched.barrier(i32 0)");
                 }
                 Ok(())
+            }
+            Statement::AsyncCopyGlobalToLds {
+                dst_array,
+                dst_idx,
+                src,
+                bytes,
+                cache,
+                predicate,
+            } => self.emit_async_copy_global_to_lds(
+                AsyncCopySpec {
+                    dst_array: *dst_array,
+                    dst_idx,
+                    src,
+                    bytes: *bytes,
+                    cache: *cache,
+                    predicate: predicate.as_ref(),
+                },
+                w,
+            ),
+            Statement::AsyncCommitGroup => self.emit_async_commit_group(w),
+            Statement::AsyncWaitGroup { max_pending } => {
+                self.emit_async_wait_group(*max_pending, w)
             }
         }
     }

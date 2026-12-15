@@ -1,12 +1,12 @@
 //! Launch shape, staged-tile geometry, and LDS layout sizing for [`super::tiled_body`].
 
 use poot_graph_ir::OperandPrecision;
-use poot_kernel_ir::{Ty, WorkgroupLocalDecl};
+use poot_kernel_ir::{AsyncCopyCache, Ty, WorkgroupLocalDecl};
 
 use super::super::{RegisterTiling, Schedule};
 use crate::KernelGenError;
 use crate::helpers::WeightLayout;
-use crate::microtile::{MicroTile, StagedMajor};
+use crate::microtile::{MicroTile, StagePipeline, StagedMajor};
 
 /// The workgroup an owner grid of `owners` makes out of `micro` tiles, staging `depth` values of `K` per round: what
 /// decides the output tile, the staged tiles and how they are staged.
@@ -20,6 +20,40 @@ pub(in super::super) struct LaunchShape {
     /// Whether `Opaque` fragment scratch aliases the dead operand tiles via one packed `Ty::U32` pool
     /// (enabled only when even the shallowest `kappa` depth overflows the device's LDS budget unaliased).
     pub(in super::super) alias_scratch: bool,
+    /// Shared-memory staging pipeline depth (`Single` 1x LDS or `DoubleAsync` 2-stage ring).
+    pub(in super::super) pipeline: StagePipeline,
+}
+
+/// Widest `AsyncCopyGlobalToLds` transfer `(bytes, cache)` (`16/BypassL1`, `8/CacheAll`, or `4/CacheAll`)
+/// for cooperatively copying an `edge x depth` tile of 2-byte elements from rows of stride `k` across
+/// `lane_count` lanes. Returns `None` when `k` or the tile work cannot be divided cleanly at >= 4-byte alignment.
+pub(in super::super) const fn async_copy_width(
+    k: usize,
+    edge: usize,
+    depth: usize,
+    lane_count: usize,
+) -> Option<(u8, AsyncCopyCache)> {
+    if lane_count == 0 {
+        return None;
+    }
+    if k.is_multiple_of(8)
+        && depth.is_multiple_of(8)
+        && (edge * (depth / 8)).is_multiple_of(lane_count)
+    {
+        Some((16, AsyncCopyCache::BypassL1))
+    } else if k.is_multiple_of(4)
+        && depth.is_multiple_of(4)
+        && (edge * (depth / 4)).is_multiple_of(lane_count)
+    {
+        Some((8, AsyncCopyCache::CacheAll))
+    } else if k.is_multiple_of(2)
+        && depth.is_multiple_of(2)
+        && (edge * (depth / 2)).is_multiple_of(lane_count)
+    {
+        Some((4, AsyncCopyCache::CacheAll))
+    } else {
+        None
+    }
 }
 
 impl LaunchShape {
@@ -89,25 +123,31 @@ pub(in super::super) const fn aliases_scratch(
     micro.needs_spill() && unaliased_lds_bytes(owners, micro, micro.kappa()) > device_lds_bytes
 }
 
-/// The workgroup-local bytes one workgroup of `shape` needs: when `shape.alias_scratch` is set, the scratch
-/// aliases over the dead operand tiles after the `K`-loop exits (`max(staged, scratch)`), backed by one shared
-/// `Ty::U32` word pool; otherwise the two operand tiles and optional `Opaque` scratch sit side by side.
+/// The workgroup-local bytes one workgroup of `shape` needs:
+/// - when `shape.pipeline == StagePipeline::DoubleAsync`, a 2-stage packed `Ty::U32` shared pool holding
+///   `2 * (a.len + b.len)` elements (aliased with optional `Opaque` scratch after the `K`-loop exits);
+/// - when `shape.alias_scratch` is set, the scratch aliases over the dead operand tiles (`max(staged, scratch)`);
+/// - otherwise the two operand tiles and optional `Opaque` scratch sit side by side.
 pub(in super::super) const fn lds_bytes(shape: LaunchShape) -> usize {
     let [a, b] = shape.tiles();
-    let staged = (a.len + b.len) * shape.micro.staged_elem_bytes();
+    let stages = match shape.pipeline {
+        StagePipeline::Single => 1,
+        StagePipeline::DoubleAsync => 2,
+    };
+    let staged = (a.len + b.len) * shape.micro.staged_elem_bytes() * stages;
     let scratch =
         shape.micro.scratch_words(shape.owners.0 * shape.owners.1) * std::mem::size_of::<f32>();
-    if shape.alias_scratch {
+    if shape.alias_scratch || matches!(shape.pipeline, StagePipeline::DoubleAsync) {
         if staged > scratch { staged } else { scratch }
     } else {
         staged + scratch
     }
 }
 
-/// The `K` values one staged run slot covers: `run`, raised to `2` when `shape.alias_scratch` uses a packed
-/// `Ty::U32` word pool and `run == 1` (odd `K`) so one lane owns both halves of every packed word.
+/// The `K` values one staged run slot covers: `run`, raised to `2` when the packed `Ty::U32` shared pool
+/// is used and `run == 1` (odd `K`) so one lane owns both halves of every packed word.
 const fn staged_run_len(shape: LaunchShape, run: usize) -> usize {
-    if shape.alias_scratch && run == 1 {
+    if (shape.alias_scratch || matches!(shape.pipeline, StagePipeline::DoubleAsync)) && run == 1 {
         2
     } else {
         run
@@ -171,29 +211,54 @@ impl ColumnBlock {
     }
 }
 
-/// The extents a tiled body's request fixes when it is generated: the contraction depth `K` and the outputs per
-/// block, the first two words of its metadata ([`super::META_K`], [`super::META_OUT_PER_BLOCK`]). The body still
-/// reads both from the metadata; these decide only what it emits (whole rounds, the `[K, N]` block width), and
-/// the request that carries them is the kernel's key.
+/// The extents a tiled body's request fixes when it is generated: the contraction depth `K`, the outputs per
+/// block (the first two words of its metadata, [`super::META_K`], [`super::META_OUT_PER_BLOCK`]), and the
+/// Split-K slice count (`1` when unsplit, or `metadata[5]` when `>= 2`). The body still reads all of them from
+/// the metadata; these decide only what it emits (whole rounds, the `[K, N]` block width, Split-K loop bounds
+/// and partial-buffer indexing), and the request that carries them is the kernel's key.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TiledExtents {
     pub(crate) k: usize,
     pub(crate) out_per_block: usize,
+    pub(crate) split_k: usize,
 }
 
 impl TiledExtents {
-    /// The extents a tiled request's metadata names.
+    /// The extents an unsplit tiled request's metadata names (`split_k = 1`, e.g. grouped indexed contractions
+    /// whose `metadata[5]` is the expert count).
     pub(crate) fn of_meta(generator: &'static str, meta: &[u32]) -> Result<Self, KernelGenError> {
         match meta {
             [k, out_per_block, ..] => Ok(Self {
                 k: *k as usize,
                 out_per_block: *out_per_block as usize,
+                split_k: 1,
             }),
             _ => Err(KernelGenError::Unsupported {
                 request: generator,
                 reason: "the tiled metadata starts with K and the outputs per block",
             }),
         }
+    }
+
+    /// The extents a non-grouped tiled request's metadata names, reading `split_k` from `metadata[5]` when
+    /// present (`[K, out_per_block, m_per_block, x_groups, tile_offset, split_k]`).
+    pub(crate) fn of_meta_split_k(
+        generator: &'static str,
+        meta: &[u32],
+    ) -> Result<Self, KernelGenError> {
+        let mut extents = Self::of_meta(generator, meta)?;
+        if let Some(&split_k) = meta.get(super::META_SPLIT_K) {
+            if split_k == 0 {
+                return Err(KernelGenError::BelowMinimum {
+                    generator,
+                    what: "split_k".to_string(),
+                    value: 0,
+                    min: 1,
+                });
+            }
+            extents.split_k = split_k as usize;
+        }
+        Ok(extents)
     }
 }
 
@@ -212,6 +277,10 @@ pub(crate) struct TiledLaunch {
     pub(super) k_align: usize,
     /// Power-of-two element alignment guaranteed to divide `out_per_block` (capped at 8).
     pub(super) out_align: usize,
+    /// Number of K-reduction slices (`1` when unsplit; `>= 2` writes FP32 partials to `[split_k, rows, N]`).
+    pub(super) split_k: usize,
+    /// Exact contraction depth `K` from request metadata (used to select widest `AsyncCopyGlobalToLds` width).
+    pub(super) extents_k: usize,
 }
 
 impl TiledLaunch {
@@ -226,6 +295,14 @@ impl TiledLaunch {
         lds_bytes: u32,
     ) -> Result<Self, KernelGenError> {
         const GENERATOR: &str = "contraction_register_tiled";
+        if extents.k == 0 {
+            return Err(KernelGenError::BelowMinimum {
+                generator: GENERATOR,
+                what: "k".to_string(),
+                value: 0,
+                min: 1,
+            });
+        }
         let Some(tiling) = RegisterTiling::of(schedule) else {
             return Err(KernelGenError::Unsupported {
                 request: GENERATOR,
@@ -251,6 +328,15 @@ impl TiledLaunch {
                 divisor: shape.lane_count(),
             });
         }
+        let kt_count = extents.k.div_ceil(shape.depth);
+        if extents.split_k > 1 && extents.split_k > kt_count {
+            return Err(KernelGenError::ExceedsBound {
+                generator: GENERATOR,
+                what: "split_k slices over K rounds".to_string(),
+                value: extents.split_k,
+                bound: kt_count,
+            });
+        }
         let align_of = |extent: usize| {
             if extent == 0 {
                 1
@@ -263,9 +349,11 @@ impl TiledLaunch {
             run,
             layout,
             columns: ColumnBlock::of(shape, extents.out_per_block),
-            whole_rounds: extents.k.is_multiple_of(shape.depth),
+            whole_rounds: extents.k > 0 && extents.k.is_multiple_of(shape.depth),
             k_align: align_of(extents.k),
             out_align: align_of(extents.out_per_block),
+            split_k: extents.split_k,
+            extents_k: extents.k,
         })
     }
 
@@ -284,15 +372,44 @@ impl TiledLaunch {
         self.shape.micro
     }
 
-    /// Whether operands and `Opaque` accumulator scratch share one packed `Ty::U32` LDS word pool.
+    /// Whether this launch uses the 2-stage async shared-memory ring (`StagePipeline::DoubleAsync`).
+    pub(crate) const fn is_double_async(self) -> bool {
+        matches!(self.shape.pipeline, StagePipeline::DoubleAsync)
+    }
+
+    /// Async copy `(bytes, cache)` for the weight (`B`) tile under `StagePipeline::DoubleAsync`, or `None` when
+    /// `self` is single-stage or the weight tile geometry cannot divide into >= 4-byte async copies.
+    pub(crate) fn b_async_width(self) -> Option<(u8, AsyncCopyCache)> {
+        if !self.is_double_async() {
+            return None;
+        }
+        let (_, edge_n) = self
+            .shape
+            .micro
+            .output_tile(self.shape.owners.0, self.shape.owners.1);
+        async_copy_width(
+            self.extents_k,
+            edge_n,
+            self.shape.depth,
+            self.shape.lane_count(),
+        )
+    }
+
+    /// Whether operands live in the single packed `Ty::U32` `SHARED_POOL_ARRAY` (either `alias_scratch` or
+    /// `StagePipeline::DoubleAsync`).
+    pub(super) const fn uses_shared_pool(self) -> bool {
+        self.shape.alias_scratch || self.is_double_async()
+    }
+
+    /// Whether `Opaque` accumulator scratch aliases `SHARED_POOL_ARRAY` and needs a pre-drain barrier.
     pub(super) const fn alias_pool(self) -> bool {
-        self.shape.alias_scratch
+        self.shape.alias_scratch || (self.is_double_async() && self.shape.micro.needs_spill())
     }
 
     /// Whether staged fragment operand tiles pack two 16-bit elements per `Ty::U32` LDS word (`st.shared.u32`
     /// instead of 16-bit `st.shared.b16`), either in the aliased pool or in dedicated `[A, B]` `Ty::U32` arrays.
     pub(crate) const fn packed_lds(self) -> bool {
-        self.alias_pool()
+        self.uses_shared_pool()
             || (matches!(self.shape.micro, MicroTile::Fragment(_)) && self.run.is_multiple_of(2))
     }
 
@@ -323,10 +440,14 @@ pub(super) fn workgroup_locals(
 ) -> Vec<WorkgroupLocalDecl> {
     let micro = shape.micro;
     let [a_tile, b_tile] = shape.tiles();
-    if shape.alias_scratch {
+    if shape.alias_scratch || matches!(shape.pipeline, StagePipeline::DoubleAsync) {
         debug_assert_eq!(a_tile.len % 2, 0, "fragment tile length is even");
         debug_assert_eq!(b_tile.len % 2, 0, "fragment tile length is even");
-        let staged_words = (a_tile.len + b_tile.len) / 2;
+        let stages = match shape.pipeline {
+            StagePipeline::Single => 1,
+            StagePipeline::DoubleAsync => 2,
+        };
+        let staged_words = stages * (a_tile.len + b_tile.len) / 2;
         let scratch_words = micro.scratch_words(shape.owners.0 * shape.owners.1);
         return vec![WorkgroupLocalDecl {
             elem_ty: Ty::U32,

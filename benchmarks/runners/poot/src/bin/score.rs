@@ -29,7 +29,9 @@ use std::sync::Arc;
 use anyhow::Context;
 use serde_json::json;
 
-use poot_llm::driver::capacity::{chunk_candidates, fit_prefill_chunk, Observation};
+use poot_llm::driver::capacity::{
+    chunk_candidates, fit_prefill_chunk, Observation, PrefillChunkPolicy,
+};
 use poot_llm::driver::error::DriverError;
 use poot_llm::driver::{
     open_executor, AdmittedKvLayout, BackendChoice, Conversation, DraftPolicy, Driver,
@@ -222,6 +224,7 @@ fn main() -> anyhow::Result<()> {
     // so the first turn allocates nothing the fit did not count (POOT-1347).
     let heads = [EntrySuffix::serving(&scored()), EntrySuffix::GREEDY];
     let shapes = ServingShapes::turn(AdmittedKvLayout::Contiguous, &heads);
+    let candidates = chunk_candidates(wanted, handle.config().prefill_granule);
     let fitted = fit_prefill_chunk(
         &handle,
         &executor.target_set(),
@@ -229,7 +232,7 @@ fn main() -> anyhow::Result<()> {
         || Observation::of(&*executor),
         &options,
         &shapes,
-        &chunk_candidates(wanted, handle.config().prefill_granule),
+        PrefillChunkPolicy::Auto(&candidates),
     )
     .context("fit the prefill chunk to the device")?;
     eprintln!(
