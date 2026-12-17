@@ -131,9 +131,9 @@ fn a_short_value_reusing_a_larger_slot_matches_the_oracle_on_rocm() {
 /// hand-built `Body` outside a graph).
 ///
 /// Mutation (card 547b, applied by hand, reverted, never left in the tree): in
-/// `crates/poot-rocm-device/src/device.rs`'s `Device::dispatch`, build `in_pairs` from
-/// `(a.buffer, u64::from(a.buffer.elem_count()))` instead of `(a.buffer, u64::from(a.elems))` (the
-/// pre-547b placeholder). Observed: the probe reports `64.0` (the buffer's full capacity) instead of
+/// `crates/poot-rocm-device/src/device.rs`'s `Device::dispatch`, pass
+/// `(a.buffer, u64::from(a.buffer.elem_count()))` instead of `(a.buffer, u64::from(a.elems))`.
+/// Observed: the probe reports `64.0` (the buffer's full capacity) instead of
 /// `4.0`, and the row goes red; reverting restored `4.0`.
 #[test]
 fn len_probe_reads_the_operand_own_length_never_a_larger_slots_capacity_on_rocm() {

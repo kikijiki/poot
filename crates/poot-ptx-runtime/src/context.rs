@@ -201,7 +201,13 @@ fn caps_from_attributes(total_memory: u64, attrs: &CudaAttributes) -> poot_targe
         compute_units: poot_target::Queried::Known(attrs.multiprocessor_count),
         memory_budget_bytes: Some(total_memory),
         dram_channels: None,
-        shader_features: poot_target::ShaderFeatures::ALL,
+        shader_features: poot_target::ShaderFeatures {
+            float64: true,
+            integer_dot_product: (
+                attrs.compute_capability_major,
+                attrs.compute_capability_minor,
+            ) >= (6, 1),
+        },
         e4m3_storage: poot_target::E4m3Storage::Native,
         native_two_byte_floats: true,
         rounding_conversions: poot_target::RoundingConversions::F16,
@@ -365,8 +371,8 @@ impl PtxContext {
     }
 
     /// A zeroed device buffer of `elems` f32. The zeroing is a device memset enqueued on `self.stream`, so it is
-    /// ordered before any later compute kernel on that stream that writes the buffer (a NULL-stream `memcpy_htod`
-    /// of zeros would race the NonBlocking stream, spec 023).
+    /// ordered before any later compute kernel on that stream that writes the buffer (a NULL-stream host-to-device
+    /// copy of zeros would race the NonBlocking stream, spec 023).
     pub fn alloc_f32(&self, elems: usize) -> Result<PtxBuffer, PtxError> {
         self.refuse_during_capture("alloc_f32")?;
         self.alloc_zeroed(
@@ -378,8 +384,8 @@ impl PtxContext {
     }
 
     /// Upload raw f16 (IEEE-754 half) bytes unchanged: a straight H2D copy, not a host-f32-to-bf16 rounding
-    /// re-encode. Spec 135 Phase 2 residency
-    /// (FR-008): the caller passes the checkpoint's little-endian bytes (`poot_eval::Tensor::f16`).
+    /// re-encode. Spec 135 Phase 2 residency (FR-008): the caller passes the checkpoint's little-endian
+    /// f16 bytes directly.
     /// `bytes.len()` must be a whole number of 2-byte elements; the returned buffer's `elem_count` is the
     /// element count, not the byte length.
     #[cfg(any(test, feature = "test-support"))]
@@ -675,7 +681,7 @@ impl PtxContext {
     /// Replay `exec` (Card 552 SC-006): a plain [`PtxGraphExec::launch`] on this context's stream,
     /// bracketed by one CUDA event pair when this context was built via
     /// [`PtxContext::new_with_device_timing`] (`None` otherwise - never a fabricated host-wall
-    /// measurement). Does not sync; the caller reads [`PtxContext::span_elapsed`] only after its own
+    /// measurement). Does not sync; the caller reads [`PtxSpan::elapsed`] only after its own
     /// sync has proven the replay complete.
     pub fn launch_timed(&self, exec: &PtxGraphExec) -> Result<Option<PtxSpan>, PtxError> {
         self.bind()?;
@@ -1466,6 +1472,26 @@ mod caps_tests {
             caps_from_attributes(1, &sentinel(7)).matrix_units,
             Queried::Known(MatrixUnits::NONE)
         );
+    }
+
+    /// POOT-1762: `dp4a.s32.s32` exists from compute capability 6.1 upward. Mutation: report
+    /// `integer_dot_product: true` unconditionally; the `sm_60` row fails.
+    #[test]
+    fn integer_dot_product_requires_compute_capability_6_1() {
+        let has_dot = |major, minor| {
+            let attrs = CudaAttributes {
+                compute_capability_minor: minor,
+                ..sentinel(major)
+            };
+            caps_from_attributes(1, &attrs)
+                .shader_features
+                .integer_dot_product
+        };
+        assert!(!has_dot(5, 2));
+        assert!(!has_dot(6, 0));
+        assert!(has_dot(6, 1));
+        assert!(has_dot(8, 0));
+        assert!(has_dot(12, 0));
     }
 }
 

@@ -1,11 +1,8 @@
 //! Graph-to-graph transforms: CSE, DCE, automatic fusion and dtype lowering (graph-architecture.md).
-//! Kernel choice is not a transform: the planner records it (Card 557). [`crate::compile`] is their only caller (card 626, SC-001): this module is
-//! private, so nothing outside this crate can name a pass or sequence its own pipeline, and
-//! `poot_graph_ir::transform` (the pre-card-626 home) no longer exists at all. The read-only analyses
-//! that used to live alongside these passes - [`poot_graph_ir::analysis`]'s `NumericsProperty`,
-//! `dispatch_count`, `peak_transient_bytes` - stay public in
-//! `poot-graph-ir`, since they rewrite nothing and a caller may legitimately want to measure a graph
-//! without reaching a pass.
+//! Kernel choice is not a transform: the planner records it (Card 557). [`crate::compile`] is their
+//! only caller (card 626, SC-001): this module is private, so nothing outside this crate can name a
+//! pass or sequence its own pipeline. Read-only graph analyses (`NumericsProperty`, `dispatch_count`,
+//! `peak_transient_bytes`) stay public in [`poot_graph_ir::analysis`], since they rewrite nothing.
 //!
 //! [`packed_bind`]'s weight-carrier types (`bind_packed_weights`, `PackedConst`, `PackedLayout`,
 //! `WeightFormats`) are not a `compile` pass - they bind a traced graph's packed-weight constants once,
@@ -40,6 +37,7 @@ mod operand_precision;
 mod packed;
 mod packed_bind;
 mod pool;
+mod quantize_activations;
 mod range_check;
 mod routed_experts;
 mod selection;
@@ -60,7 +58,7 @@ pub(crate) fn with_eqns(g: &Graph, eqns: Vec<Eqn>) -> Result<Graph, EditError> {
 pub(crate) use attention_match::canonicalize_with_declines;
 pub(crate) use budget::GraphBudget;
 pub(crate) use fuse::fuse_contraction_epilogues;
-pub(crate) use group_expert_rows::group_expert_rows;
+pub(crate) use group_expert_rows::{choose_grouped_block, group_expert_rows};
 pub(crate) use guard_witness::first_unobserved_clamp;
 pub use hosted_gather::{HOSTED_ROWS, HostedGather, IndexSource};
 pub(crate) use hosted_gather::{HostedSite, host_gather_tables};
@@ -76,6 +74,7 @@ pub(crate) use packed::{recognize_packed_contractions, recognize_packed_row_gath
 pub use packed_bind::{PackedBindError, WeightFormats, bind_packed_weights};
 pub use pool::{EXPERT_POOL, EXPERT_POOL_MAP, PoolSite, PooledWeight, routed_step_demand};
 pub(crate) use pool::{PoolError, pool_experts};
+pub(crate) use quantize_activations::{quantize_activations, quantize_activations_in_edit};
 pub(crate) use range_check::check_f16_ranges;
 pub(crate) use selection::form_selection;
 pub(crate) use sharding::expand_ranks;
@@ -129,10 +128,19 @@ pub(crate) mod test_only {
         let limits = CompileLimits::STANDARD.body();
         let views = compute_views(&graph, target);
         let npu = npu.map(NpuHandle::lowering);
-        select_operand_precision(&graph, policy, units, |graph, eqn| {
-            crate::planner::runs_on_matrix_unit(graph, eqn, target, &views, &limits, npu, None)
-                .map_err(CompileError::from)
-        })
+        select_operand_precision(
+            &graph,
+            policy,
+            units,
+            |graph, eqn| {
+                crate::planner::runs_on_matrix_unit(graph, eqn, target, &views, &limits, npu, None)
+                    .map_err(CompileError::from)
+            },
+            |graph, eqn| {
+                crate::planner::runs_quantized_activation(graph, eqn, target, &limits)
+                    .map_err(CompileError::from)
+            },
+        )
     }
 
     fn exposed_readers(g: &Graph) -> Result<Graph, EditError> {

@@ -998,8 +998,7 @@ mod tests {
 }
 
 /// Card 534a SC-002: `compile` is the one preparation pipeline feeding every target
-/// (R481-003's stated fix), so a MiniMax-M2-shaped MoE gating reduce over axis 0 - which the wgpu-only
-/// `lower_nonlast_reduces` copy used to leave unlowered for ROCm and PTX - now legalizes identically on
+/// (R481-003), so a MiniMax-M2-shaped MoE gating reduce over axis 0 legalizes identically on
 /// every backend.
 #[cfg(test)]
 mod compile_preparation_tests {
@@ -1051,9 +1050,7 @@ mod compile_preparation_tests {
     }
 }
 
-/// Cards 380/381, moved from `poot-graph-ir` in Card 534a: `fold_dense_contractions`
-/// and `fold_dense_bf16_row_gathers` are `pub(crate)` here now, so their own unit tests moved with them
-/// (`poot-graph-ir` can no longer see them either).
+/// Unit tests for `fold_dense_contractions` and `fold_dense_bf16_row_gathers` (cards 380/381).
 #[cfg(test)]
 mod fold_dense_bf16_tests {
     use poot_graph_ir::test_support::graph_fixtures::derive;
@@ -1532,8 +1529,7 @@ mod fold_dense_bf16_tests {
     }
 }
 
-/// Card 454 D1, moved from `poot-graph-ir` in Card 534a: `lower_nonlast_reduces` is
-/// `pub(crate)` here now, so its own unit test moved with it.
+/// Unit tests for `lower_nonlast_reduces` (card 454 D1).
 #[cfg(test)]
 mod lower_nonlast_reduces_tests {
     use poot_graph_ir::Atom;

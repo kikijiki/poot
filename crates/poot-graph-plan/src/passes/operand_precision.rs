@@ -17,12 +17,16 @@
 //! A weight keeps its checkpoint dtype in every program (POOT-1535): a narrowed contraction rounds the staged weight
 //! in its fragment staging, a priced term of the same argmin that chose the schedule.
 
-use poot_graph_ir::{Atom, EditError, Eqn, Graph, Storage, ValueId};
-use poot_graph_ir::{ContractionHead, OpKind};
-use poot_graph_ir::{FragmentDtype, KeyLayout, MatmulPrecision, OperandPrecision, ValueBound};
+use poot_graph_ir::{
+    ActivationQuant, Atom, ContractionHead, EditError, Eqn, FragmentDtype, Graph, KeyLayout,
+    MatmulPrecision, OpKind, OperandPrecision, Storage, ValueBound, ValueId,
+};
+use poot_kernelgen::Q8_1Shape;
 use poot_target::{AieCaps, DeviceCaps, FragmentShape, MatrixUnits};
 
 use poot_tensor::DType;
+
+use super::quantize_activations_in_edit;
 
 /// The matrix units a target reports, as the pass reads them: it takes a fragment dtype when the target has a
 /// config of it in the one shape the target's kernels lower (a GPU's 16x16x16, the AIE core's 4x8x8). A GPU
@@ -79,6 +83,7 @@ pub(crate) fn select_operand_precision<E: From<EditError>>(
     policy: MatmulPrecision,
     units: FragmentUnits,
     on_matrix_unit: impl Fn(&Graph, &Eqn) -> Result<bool, E>,
+    on_quantized_activation: impl Fn(&Graph, &Eqn) -> Result<bool, E>,
 ) -> Result<Graph, E> {
     if policy == MatmulPrecision::Exact {
         return Ok(g.clone());
@@ -86,30 +91,63 @@ pub(crate) fn select_operand_precision<E: From<EditError>>(
     let mut edit = g.edit();
     let mut eqns: Vec<Eqn> = Vec::with_capacity(g.eqns().len());
     let mut finite_in_f16: Vec<ValueId> = Vec::new();
+    let mut any_q8_1 = false;
     for eqn in g.eqns() {
         let mut eqn = eqn.clone();
-        if eqn.op.operand_precision() == Some(OperandPrecision::Exact)
-            && let Some(dtype) = fragment_dtype(g, &eqn, units)
-        {
-            let narrowed = eqn
-                .op
-                .with_operand_precision(policy.operand_precision(dtype));
-            let probe = Eqn {
-                op: narrowed.clone(),
-                ..eqn.clone()
-            };
-            if on_matrix_unit(g, &probe)? {
-                eqn.op = narrowed;
-                finite_in_f16.extend(weight_to_bound(g, &eqn, dtype));
+        if eqn.op.operand_precision() == Some(OperandPrecision::Exact) {
+            if policy == MatmulPrecision::QuantizedActivation
+                && is_q8_1_eligible_packed(g, &eqn)
+                && on_quantized_activation(g, &eqn)?
+            {
+                eqn.op = eqn
+                    .op
+                    .with_operand_precision(OperandPrecision::QuantizedActivation(
+                        ActivationQuant::Q8_1,
+                    ));
+                any_q8_1 = true;
+                eqns.push(eqn);
+                continue;
+            }
+            if let Some(dtype) = fragment_dtype(g, &eqn, units) {
+                let narrowed = eqn
+                    .op
+                    .with_operand_precision(policy.operand_precision(dtype));
+                let probe = Eqn {
+                    op: narrowed.clone(),
+                    ..eqn.clone()
+                };
+                if on_matrix_unit(g, &probe)? {
+                    eqn.op = narrowed;
+                    finite_in_f16.extend(weight_to_bound(g, &eqn, dtype));
+                }
             }
         }
         eqns.push(eqn);
+    }
+    if any_q8_1 {
+        quantize_activations_in_edit(g, &mut edit, &mut eqns);
     }
     edit.set_eqns(eqns);
     for weight in finite_in_f16 {
         edit.declare_bound(weight, ValueBound::FiniteIn(FragmentDtype::F16))?;
     }
     Ok(edit.commit()?)
+}
+
+/// Whether `eqn` is a `PackedContraction` eligible for `QuantizedActivation(Q8_1)` (FR-003):
+/// `ValueMap::Integer` + `OperandStorage::Blocks`, `K > 0 && K % 32 == 0`, and a float activation.
+fn is_q8_1_eligible_packed(g: &Graph, eqn: &Eqn) -> bool {
+    let OpKind::PackedContraction { descriptor, .. } = &eqn.op else {
+        return false;
+    };
+    let [_, k] = descriptor.shape();
+    if !Q8_1Shape::is_eligible(descriptor.format(), k) {
+        return false;
+    }
+    matches!(
+        value_dtype(g, eqn, 0),
+        Some(DType::F32 | DType::BF16 | DType::F16)
+    )
 }
 
 /// The weight const of the dense contraction `eqn` when narrowing it to `fragment` can round the weight past the

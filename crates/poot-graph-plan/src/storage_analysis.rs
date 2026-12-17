@@ -18,9 +18,8 @@ use poot_graph_ir::{Atom, Eqn, Graph, ValueId, ValueTable};
 use poot_kernel_ir::Ty;
 
 /// Card 526: every value's physical storage (dtype and packing) for one graph on one backend,
-/// computed once for the whole graph. Folds in the packed-vs-native distinction of a BF16 const each
-/// binder used to re-derive separately:
-/// `poot-wgpu-device`, `poot-rocm-device` and `poot-ptx-device`'s binders read the result instead.
+/// computed once for the whole graph so `poot-wgpu-device`, `poot-rocm-device` and
+/// `poot-ptx-device`'s binders read the packed-vs-native decision from one source.
 ///
 /// Call once per (graph, backend) after `compile`'s dtype passes have run; a const's storage dtype is its
 /// declared dtype (Card 1011: no pass retypes a const).
@@ -460,10 +459,8 @@ mod value_storage_tests {
     use crate::planner::test_only::plan_eqn;
     use poot_target::ElementKind;
 
-    /// The public `plan_value_storage` entry point was deleted (Card 626; its only callers were the
-    /// pre-`compile` executors); `compile`'s live path is [`super::value_storage_of_plans`], which
-    /// takes pre-planned equations rather than planning them itself. This test-only wrapper restores
-    /// the "plan everything, then derive storage" shape these fixtures want.
+    /// Test-only helper: plans each equation and derives storage via [`super::value_storage_of_plans`]
+    /// (the live `compile` path).
     fn fixture_value_storage(g: &Graph, backend: Backend, caps: &DeviceCaps) -> GraphStorage {
         fixture_value_storage_result(g, backend, caps)
             .expect("fixture graph has no I32 reader lane conflict")
@@ -588,7 +585,7 @@ mod value_storage_tests {
         }
     }
 
-    /// One graph holding every shape of I32 consumer that used to choose a lane: a computed `Gather` index
+    /// One graph holding three I32 consumer shapes: a computed `Gather` index
     /// (`Binary(GeU)`), a `Slot::WriteMap` index feeding `ScatterUpdate`'s `slots` operand, and a
     /// `Slot::Token` feeding a plain embedding `Gather` (the shape `poot-wgpu-device`'s
     /// `qwen2_decode_gpu_resident_matches_cpu` exercises). Returns `(graph, gather_index_value_id,

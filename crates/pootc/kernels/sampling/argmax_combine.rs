@@ -5,7 +5,7 @@
 //!
 //! Partials combine by the same rule stage 1 reduces its lanes with: the larger value wins and, on an
 //! exact tie, the smaller index. A partial with `best_index < 0` holds no finite candidate and never
-//! wins. `bad_index` is the smallest non-finite index over the partials (`vocab` when none). `token` is
+//! wins. The bad-index lane holds the smallest non-finite index over the partials (`vocab` when none). `token` is
 //! forced to `0` when the row has a non-finite logit or no finite candidate, so the output is fully
 //! determined even though the driver never commits it (R482-005).
 #![crate_type = "lib"]

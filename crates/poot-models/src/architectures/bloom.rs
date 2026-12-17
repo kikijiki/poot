@@ -1,31 +1,18 @@
-//! BLOOM decoder tracer (card 255 item 2) for `bigscience/bloom-560m` and siblings, an ALiBi architecture
-//! (Press et al., spec 254).
+//! BLOOM decoder family (`bigscience/bloom-560m` and siblings), an ALiBi architecture implemented
+//! via [`StandardFamily`] (`crate::components::standard_family`) over the standard stack and layer.
 //!
-//! BLOOM does not fit the qwen2 family as a flag:
-//! it uses plain LayerNorm for both block norms, an extra LayerNorm after the token embedding
-//! (`word_embeddings_layernorm`) applied once before layer 0, a non-gated GELU MLP
-//! (`down(gelu(up(x)))`), a fused QKV projection in the checkpoint, and no RoPE (ALiBi is always the
-//! only positional signal). So it gets its own config and prefill/decode tracer pair, like
-//! `crate::architectures::gemma4`.
+//! BLOOM uses biased LayerNorm for both block norms plus a post-embedding LayerNorm
+//! (`word_embeddings_layernorm`), a non-gated tanh-GELU MLP (`down(gelu(up(x)))`) with biases,
+//! a fused QKV projection, and ALiBi attention with no RoPE.
 //!
-//! Blocks compose existing primitives ([`layernorm`], [`linear`], [`attention_masked`],
-//! [`attention_prefill`] from `poot_graph_ir::ops`); no new graph-IR op or hand-fused kernel.
+//! **Fused QKV.** In HF checkpoints, `query_key_value` (`[3*hidden, hidden]`) stores rows as
+//! per-head interleaved `(q, k, v)` triples (`(num_heads, 3, head_dim)`), so it is bound as
+//! `AttnRole::Qkv` / `AttnRole::QkvBias` and split in the attention component. In GGUF checkpoints
+//! (`GGUF_BLOOM`), llama.cpp re-packs QKV block-concatenated (`[all_q | all_k | all_v]`), so it is
+//! read as three contiguous row ranges.
 //!
-//! **Fused QKV.** The checkpoint's `query_key_value` (`[3*hidden, hidden]`, out-major) is declared
-//! here as three separate `self_attention.{q,k,v}_proj.weight`/`.bias` constants, each with every
-//! head's rows concatenated in block order (`h0, h1, ...`). The real fused tensor is not
-//! `[all_q | all_k | all_v]`: `modeling_bloom.py`'s `BloomAttention._reshape` uses
-//! `(num_heads, 3, head_dim)`, so rows are per-head interleaved triples
-//! (`q_h0, k_h0, v_h0, q_h1, ...`). `crates/poot-llm/src/bloom_load.rs`
-//! (`split_qkv_weight`/`split_qkv_bias`) de-interleaves before binding; the phi3 contiguous
-//! `row_slice` is not sufficient.
-//!
-//! **ALiBi mask filling.** `poot_llm::graphs::alibi_decode_mask_row`/`alibi_prefill_mask` (spec 254)
-//! are driver-level binder concerns. This module only declares the `[n_heads, cap]` (decode) /
-//! `[1, n_heads, l, l]` (prefill) mask shape.
-//!
-//! **Attention shape.** Plain multi-head attention (`n_kv_heads == n_heads`), so `n_rep = 1`
-//! throughout.
+//! **ALiBi and attention shape.** Plain multi-head attention (`n_kv_heads == n_heads`, `n_rep = 1`),
+//! with ALiBi slopes and causal bias computed in-graph by the attention component.
 
 use crate::components::rope_table::RopeFlavor;
 use poot_quant::weights::WeightStore;

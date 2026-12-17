@@ -283,8 +283,7 @@ pub(crate) mod test_only {
         /// (no witness lanes requested) is not this crate's step-boundary sync and must reach one of the
         /// other `download_f32`/`read_bytes`/`flush_faults_and_wait` calls to have its faults checked.
         ///
-        /// `pub(crate)`/test-only: no production caller survives Card 546b's `GpuExecutor` deletion;
-        /// kept for the runtime-level memory-accounting test (`src/tests.rs`).
+        /// Crate-private test helper for the runtime-level memory-accounting test (`src/tests.rs`).
         pub(crate) fn download_segments_u32(
             &self,
             segments: &[BufferSegment<'_>],

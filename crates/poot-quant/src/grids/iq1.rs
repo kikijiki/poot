@@ -1,6 +1,6 @@
 //! The `IQ1` grid.
 
-/// `iq1s_grid` (`NGRID_IQ1S` = 2048) of `ggml-common.h`: each entry is eight signed bytes (`-1`, `0`, `1`), byte `j` the lane `j` of the point, as `dequantize_row_iq1_s` and `_iq1_m` read them. Pinned by digest to `gguf-py`'s `IQ1_S.grid` (`blocks::tests`).
+/// `iq1s_grid` (`NGRID_IQ1S` = 2048) of `ggml-common.h`: each entry is eight signed bytes (`-1`, `0`, `1`), byte `j` the lane `j` of the point, as `dequantize_row_iq1_s` and `dequantize_row_iq1_m` read them. Pinned by digest to `gguf-py`'s `IQ1_S.grid` (`blocks::tests`).
 #[rustfmt::skip]
 pub(crate) const IQ1S_GRID: [u64; 2048] = [
     0xffffffffffffffff, 0xffffffffffffff01, 0xffffffffffff0000, 0xffffffffffff01ff,

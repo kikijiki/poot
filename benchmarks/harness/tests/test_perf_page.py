@@ -508,9 +508,11 @@ class NotRunGapsTests(unittest.TestCase):
 
     def test_a_not_run_cell_is_listed_under_its_hardware_with_its_reason(self):
         gaps = perf_page.not_run_cells()["nvidia-rtx-pro-6000-blackwell"]
-        (gap,) = [g for g in gaps if (g["model"], g["framework"]) == ("gpt-oss-20b", "poot")]
-        self.assertEqual((gap["backend"], gap["series"]), ("ptx", "poot (PTX)"))
-        self.assertIn("MXFP4", gap["reason"])
+        (gap,) = [
+            g for g in gaps if (g["model"], g["framework"]) == ("gpt-oss-20b", "transformers")
+        ]
+        self.assertEqual((gap["backend"], gap["series"]), ("cuda", "transformers (CUDA)"))
+        self.assertIn("SDPA", gap["reason"])
 
     def test_the_qwen4_35b_a3b_poot_vulkan_gap_states_the_refusal(self):
         gaps = perf_page.not_run_cells()["amd-radeon-8060s-graphics"]

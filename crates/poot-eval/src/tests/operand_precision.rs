@@ -43,7 +43,7 @@ fn ones(count: usize) -> HostTensor {
 /// `1 + 3 * 2^-8` is the tie between `1 + 2^-7` (odd) and `1 + 2^-6` (even) and rounds up to `1 + 2^-6`; in f16 the
 /// analogous ties are `1 + 2^-11` (down to `1.0`) and `1 + 3 * 2^-11` (up to `1 + 2^-9`). Weighting the pair by
 /// `[1.0, 2.0]` keeps the downward and upward rounding steps from cancelling, on both the left and the right operand,
-/// and contracting `t_down` with itself proves each operand is narrowed before multiplying rather than after.
+/// and contracting the downward-tie value with itself proves each operand is narrowed before multiplying rather than after.
 ///
 /// Mutations, each red: return `x` unrounded from `round_to_fragment` (or skip `narrowed_operand` on either side);
 /// truncate dropped bits instead of rounding to nearest; round ties away from zero instead of to even.

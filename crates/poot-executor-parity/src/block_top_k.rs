@@ -26,12 +26,12 @@ pub struct BlockTopKCase {
 /// - `ties`: five queries at different positions over 100 blocks drawn from 4 distinct scores, ratio 4,
 ///   `k = 5`: ties straddle the cut at every query with more than five complete blocks, and the first
 ///   queries have fewer than `k` complete blocks.
-/// - `rows_by_tokens`: two rows of three queries over 12 blocks, `k = 4`: the query index is `row * 3 +
+/// - `"rows_by_tokens"`: two rows of three queries over 12 blocks, `k = 4`: the query index is `row * 3 +
 ///   token`, and the positions differ per query.
 /// - `wide`: one query over 32768 blocks (the 128K-position row of the design; a chunk of 128 per lane),
 ///   `k = 512`, with ties. The device alone: the oracle's pairwise definition over 32768 blocks is refused
 ///   (and takes minutes at 8192).
-/// - `all_equal`: every score equal, so the lowest blocks win.
+/// - `"all_equal"`: every score equal, so the lowest blocks win.
 pub fn cases() -> Vec<BlockTopKCase> {
     let blocks = 100;
     let queries = 5;

@@ -239,14 +239,13 @@ impl Drop for ContextHostWriteGuard<'_> {
     }
 }
 
-/// Construction-time options for [`RocmContext::new_with_options`] (Card 548): the
-/// `POOT_GPU_WAIT_TIMEOUT_SECS` environment read this replaces lived at `error.rs`'s deleted
-/// `gpu_wait_timeout_secs()`. [`RocmContext::new`] uses [`Self::default`].
+/// Construction-time options for [`RocmContext::new_with_options`] (Card 548). [`RocmContext::new`]
+/// uses [`Self::default`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RocmContextOptions {
     /// Wall-clock bound for every bounded HSA wait (`wait_completion_bounded`, the `synchronize`
-    /// read-index spin, the publisher's queue-space wait): a hang detector, not a latency bound (see
-    /// the former `GPU_WAIT_TIMEOUT_SECS` doc). [`Self::default`] is 600s, the prior constant default.
+    /// read-index spin, the publisher's queue-space wait): a hang detector, not a latency bound.
+    /// [`Self::default`] is 600s.
     pub wait_timeout: std::time::Duration,
     /// Whether the queue's profiler is enabled and every replayed packet carries its own completion
     /// signal, so [`RocmContext::dispatch_spans`] reports each dispatch's device start and end
@@ -305,11 +304,11 @@ pub(crate) struct DeviceTiming {
 }
 
 /// RAII guard pairing a successful `hsa_init()` with `hsa_shut_down()` on every early return out of
-/// `RocmContext::new_inner` between the two calls.
+/// `RocmContext::new_with_options` between the two calls.
 ///
 /// `Drop for HsaRuntimeOwner` normally runs `hsa_shut_down`, but it exists only once a full
-/// `RocmContext` is built. An early `?` in `new_inner` (no GPU agent, a missing memory pool, ...)
-/// would skip to dropping `Hsa`, whose `LibHandle` unconditionally `dlclose`s the library.
+/// `RocmContext` is built. An early `?` in `new_with_options` (no GPU agent, a missing memory pool, ...)
+/// would skip to dropping `Hsa`, whose library handle unconditionally `dlclose`s the library.
 /// `hsa_init` can start HSA-internal worker threads, and dlclose-ing under a running one segfaults
 /// (reproduced from `RocmContext::new()`'s `NoGpuAgent` path with the device hidden). The guard is
 /// disarmed right before the final `Ok`, where the shared runtime owner takes over.
@@ -917,6 +916,10 @@ pub(crate) fn caps_from_agent(probe: &AgentProbe<'_>) -> poot_target::DeviceCaps
     let matrix_units = arch.map_or(poot_target::MatrixUnits::NONE, |arch| arch.matrix_units());
     // POOT-1447: like the matrix units, the register file is the gfx code's.
     let register_file = arch.map_or(poot_target::Queried::Unknown, |arch| arch.register_file());
+    let shader_features = poot_target::ShaderFeatures {
+        integer_dot_product: arch.is_some_and(|arch| arch.supports_integer_dot_product()),
+        ..defaults.shader_features
+    };
     poot_target::DeviceCaps {
         max_buffer_bytes: if probe.vram_total_bytes == 0 {
             defaults.max_buffer_bytes
@@ -943,6 +946,7 @@ pub(crate) fn caps_from_agent(probe: &AgentProbe<'_>) -> poot_target::DeviceCaps
         // 0 is the failed one-time pool query: unknown, not an empty device.
         memory_budget_bytes: (probe.vram_total_bytes != 0).then_some(probe.vram_total_bytes),
         dram_channels: poot_target::dram_channels::DramChannels::of_device_name(probe.isa_name),
+        shader_features,
         perf_calibration: arch.map_or(
             poot_target::calibration::Calibrated::Portable,
             poot_target::calibration::Calibrated::of_hsa_arch,
@@ -1197,6 +1201,42 @@ mod caps_tests {
             Queried::Unknown,
             "a failed compute-unit query is unknown, not a neighbour's count"
         );
+    }
+
+    /// POOT-1762: `shader_features.integer_dot_product` follows the AMD architecture's dot4 support
+    /// (`gfx11*`/`gfx12*`/`gfx906`/`gfx908`/`gfx90a`/`gfx94*`/`gfx103*`), and stays false for older or
+    /// unrecognized ISAs. Mutation: set `integer_dot_product: true` unconditionally; the `gfx900` row fails.
+    #[test]
+    fn integer_dot_product_follows_amd_arch_support() {
+        let has_dot = |isa_name| {
+            caps_from_agent(&AgentProbe {
+                vram_total_bytes: 12_345,
+                isa_name,
+                wavefront: 32,
+                compute_units: Some(40),
+                limits: SENTINEL_LIMITS,
+            })
+            .shader_features
+            .integer_dot_product
+        };
+        for supported in [
+            "amdgcn-amd-amdhsa--gfx1151",
+            "amdgcn-amd-amdhsa--gfx1201",
+            "amdgcn-amd-amdhsa--gfx906",
+            "amdgcn-amd-amdhsa--gfx908",
+            "amdgcn-amd-amdhsa--gfx90a:sramecc+:xnack-",
+            "amdgcn-amd-amdhsa--gfx942",
+            "amdgcn-amd-amdhsa--gfx1030",
+        ] {
+            assert!(has_dot(supported), "{supported}");
+        }
+        for unsupported in [
+            "amdgcn-amd-amdhsa--gfx900",
+            "amdgcn-amd-amdhsa--gfx1010",
+            "unknown",
+        ] {
+            assert!(!has_dot(unsupported), "{unsupported}");
+        }
     }
 }
 

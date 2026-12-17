@@ -1476,7 +1476,7 @@ mod tests {
     }
 
     /// A latched halt refuses every create without touching the network, from any process (the latch is a row in
-    /// the state database), and only `clear_halt` lifts it.
+    /// the state database), and only clearing the halt lifts it.
     #[test]
     fn a_latched_halt_refuses_the_create_until_a_human_clears_it() {
         let rig = Rig::new();
@@ -2013,7 +2013,7 @@ mod tests {
     }
 
     /// POOT-1672 review (Finding 2): `settle` polls up to 33 times across `settle_window`, so a transient 503 on
-    /// `GET /v2/billing/balance` must retry within the window instead of discarding `first_balance`, while an
+    /// `GET /v2/billing/balance` must retry within the window instead of discarding the first balance, while an
     /// outage across the whole window returns `Err` at the bound without latching a false `mismatch` halt.
     #[test]
     fn a_transient_balance_outage_during_settle_retries_within_the_window() {

@@ -415,14 +415,12 @@ fn mock_buffer(context: &VulkanContext, byte_len: usize) -> Result<VulkanBuffer,
     mock_buffer_with_storage(context, byte_len, BufferStorage::f32())
 }
 
-/// `data` as little-endian bytes, for [`VulkanBuffer::write_with`] (Card 547a: the storage-typed
-/// primitive replacing the deleted per-dtype `write_f32`).
+/// `data` as little-endian bytes, for [`VulkanBuffer::write_with`] (Card 547a).
 fn f32_bytes(data: &[f32]) -> Vec<u8> {
     data.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// [`VulkanBuffer::read_bytes`] decoded as little-endian f32, for the deleted per-dtype `read_f32`'s
-/// test callers.
+/// [`VulkanBuffer::read_bytes`] decoded as little-endian f32 for tests.
 fn read_f32_bytes(buffer: &VulkanBuffer) -> Result<Vec<f32>, VulkanError> {
     let mut bytes = vec![0u8; buffer.elem_count() as usize * 4];
     buffer.read_bytes(&mut bytes)?;
@@ -787,7 +785,7 @@ fn failed_fence_wait_after_submit_poisons_and_leaks_everything() {
 
 /// SC-004 (raw Vulkan): a fence nothing signals ends the wait at the configured bound with the typed
 /// `WaitTimeout`, poisons the device, and leaks instead of destroying. Mutation: pass `Duration::MAX`
-/// to `wait_for_fences` in `DeviceOwner::submit_and_wait`; the mock fence then blocks for an hour and
+/// to `wait_for_fences` when waiting on a submission; the mock fence then blocks for an hour and
 /// the test hangs to the harness timeout (red).
 #[test]
 fn a_fence_that_never_signals_times_out_within_the_bound_and_poisons() {

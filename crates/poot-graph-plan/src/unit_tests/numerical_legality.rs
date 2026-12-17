@@ -13,10 +13,6 @@ use poot_graph_ir::{
 use poot_target::{Backend, DeviceCaps};
 use poot_tensor::HostTensor;
 
-/// Card 554d: `eval`'s full environment, dense at every slot this suite ever reads
-/// back, inlined at each call site below rather than kept behind a renamed `eval_all` shim - the
-/// deleted convenience's call shape (`env[value_id]` as `&Tensor`), rebuilt from
-/// `eval(..).environment` plus `Value::into_dense`.
 /// Bitwise corner corpora and literal-shape assertions hold under the exact lowering, never the narrow default.
 const OPTIONS: CompileOptions = CompileOptions::new(crate::CompileLimits::STANDARD)
     .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact);

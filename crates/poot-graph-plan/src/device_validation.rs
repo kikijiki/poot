@@ -177,6 +177,7 @@ fn witness_op(op: &OpKind) -> WitnessOp {
         | OpKind::ScatterUpdate
         | OpKind::MatMul { .. }
         | OpKind::PackedDequant { .. }
+        | OpKind::QuantizeActivationQ8_1
         | OpKind::PackedContraction { .. }
         | OpKind::PackedRowGather { .. }
         | OpKind::DenseContraction { .. }
@@ -397,7 +398,7 @@ pub enum ResourceRefusal {
         /// The fragment the body uses.
         fragment: FragmentUse,
         /// What the device reports about its matrix units.
-        matrix_units: MatrixUnits,
+        matrix_units: Box<MatrixUnits>,
     },
     /// The device does not expose its matrix hardware through its API, so the fragment is unproven.
     #[error(
@@ -488,6 +489,12 @@ pub enum ResourceRefusal {
         "the body computes in 64-bit floats; the device was not opened with the float64 shader feature"
     )]
     Float64Unavailable,
+    /// The body uses 4-way signed 8-bit dot-accumulate (`Rvalue::Dot4I8Signed`) and the device
+    /// does not expose integer dot product support.
+    #[error(
+        "the body uses 4-way signed 8-bit dot-accumulate; the device does not expose the integer dot product shader feature"
+    )]
+    IntegerDotUnavailable,
     /// The body's static workgroup memory exceeds what the device offers.
     #[error(
         "the body declares {needed} bytes of static workgroup memory; the device offers {available}"
@@ -520,6 +527,9 @@ pub(crate) fn validate_kernel_resources(
 
     if used.uses_float64 && !caps.shader_features.float64 {
         return Err(ResourceRefusal::Float64Unavailable);
+    }
+    if used.uses_integer_dot_product && !caps.shader_features.integer_dot_product {
+        return Err(ResourceRefusal::IntegerDotUnavailable);
     }
     for &fragment in &used.fragments {
         if declared.subgroup_lanes.is_none() {
@@ -602,20 +612,30 @@ fn check_fragment(
     let Queried::Known(units) = matrix_units else {
         return Err(ResourceRefusal::FragmentCapabilityUnknown { fragment });
     };
-    let dtype = match fragment.dtype {
-        WmmaDtype::Bf16 => FragmentDtype::Bf16,
-        WmmaDtype::F16 => FragmentDtype::F16,
-    };
     let shape = FragmentShape {
         m: fragment.shape.m.into(),
         n: fragment.shape.n.into(),
         k: fragment.shape.k.into(),
     };
+    if fragment.dtype == WmmaDtype::S8 {
+        return match units.int8_m16n16k16() {
+            Some(config) if config.shape == shape => Ok(()),
+            _ => Err(ResourceRefusal::FragmentUnsupported {
+                fragment,
+                matrix_units: Box::new(units),
+            }),
+        };
+    }
+    let dtype = match fragment.dtype {
+        WmmaDtype::Bf16 => FragmentDtype::Bf16,
+        WmmaDtype::F16 => FragmentDtype::F16,
+        WmmaDtype::S8 => unreachable!("handled above"),
+    };
     match units.config(dtype) {
         Some(config) if config.shape == shape => Ok(()),
         _ => Err(ResourceRefusal::FragmentUnsupported {
             fragment,
-            matrix_units: units,
+            matrix_units: Box::new(units),
         }),
     }
 }

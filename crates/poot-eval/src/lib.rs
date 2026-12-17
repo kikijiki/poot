@@ -5,10 +5,10 @@
 //! lets primitive decompositions be checked against independent direct computations and GPU executors
 //! be checked for bit-identity against it.
 //!
-//! One evaluator walk ([`eval`]): bind, preflight every equation's admission, evaluate, gate, publish.
-//! Ordinary arithmetic storage is f32. Integer indices (token, pos) are exact in f32 (< 2^24), so a
-//! scalar index is read back via `round`. [`Value`] is the typed storage-aware entry point, which also
-//! carries the E4M3FN and packed-quant executor slices.
+//! One evaluator walk ([`eval`]): bind, evaluate every equation in order, gate, publish.
+//! Floating-point values are carried in their declared [`DType`] (`F32`, `BF16`, `F16`, `E4M3FN`), and
+//! integer indices (token, position, gather/scatter offsets) are exact `I32` words. [`Value`] is the typed
+//! carrier for host tensors and packed weight components.
 
 #![expect(
     unsafe_code,

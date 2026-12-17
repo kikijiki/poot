@@ -1,10 +1,7 @@
 //! [`CompiledKernel`]: the one kernel handle every runtime dispatch takes, produced only by
-//! `poot-codegen` (card 608, ADR-0102 amendment). Before this type, wgpu's `dispatch`/`dispatch_dev`/
-//! `launch`/`submit_dispatches`/`build_cached_dispatch`, ROCm's `load_hsaco`, and PTX's `dispatch_dev`/
-//! `dispatch_cooperative` took raw kernel bytes (SPIR-V words, an HSACO ELF, or PTX text) with no
-//! argument-schema check; only raw Vulkan's `SpirvKernel` (card 516b) recorded even a buffer count. Any
-//! safe caller could hand a dispatch call arbitrary bytes, or the wrong number or native format of
-//! buffers, and make the device read or write out of bounds.
+//! `poot-codegen` (card 608, ADR-0102 amendment). It bundles the compiled target bytes with the
+//! kernel's argument schema and safety metadata so no safe caller can dispatch arbitrary bytes or
+//! mismatched buffers.
 //!
 //! `CompiledKernel`'s fields are private and its only constructor is `unsafe`
 //! ([`CompiledKernel::new`]). `poot-codegen` defines the type and is the one production caller of that

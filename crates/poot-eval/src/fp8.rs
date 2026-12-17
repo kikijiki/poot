@@ -867,8 +867,7 @@ mod tests {
 
     /// Pack each final-axis row of an E4M3FN tensor independently into little-endian u32 lanes. Newly
     /// allocated words start at zero, so all missing lanes in a ragged row remain deterministic zero
-    /// padding. Test-only (card 546b): the production packer was the deleted `GpuExecutor::bind_resident`'s E4M3
-    /// upload path, gone with the rest of the pre-contract executor.
+    /// padding. Test-only helper.
     pub(crate) fn pack_portable_words(tensor: &HostTensor) -> Vec<u32> {
         let layout = PortableE4m3FnLayout::for_shape(tensor.shape());
         let bytes = tensor.view().bytes();

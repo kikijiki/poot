@@ -73,6 +73,7 @@ poot-llm	driver::device_tests::gemma4_sampled_differs_from_greedy_ptx
 poot-llm	driver::device_tests::glm53_flash_every_position_matches_the_reference_in_pieces_of_two_ptx
 poot-llm	driver::device_tests::glm53_flash_every_position_matches_the_reference_ptx
 poot-llm	driver::device_tests::glm53_flash_mtp_chain_matches_the_reference_ptx
+poot-llm	driver::device_tests::gpt_oss_mxfp4_first_step_matches_the_oracle_ptx
 poot-llm	driver::device_tests::greedy_ties_take_the_first_index_ptx
 poot-llm	driver::device_tests::guided_requests_sample_inside_the_mask_ptx
 poot-llm	driver::device_tests::minimax_three_positions_match_the_reference_ptx

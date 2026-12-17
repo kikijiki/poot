@@ -1,6 +1,6 @@
 //! The traced-model rows of the raw-Vulkan parity table (SC-001): the qwen2 decode and prefill fixtures, their
 //! softcapped twins and the head-layout decodes run through the executor contract and every replayed step
-//! matches the CPU oracle within tolerance (ADR-0101 tier 1), plus the sixteen-replayed-steps capture row. The
+//! matches the CPU oracle within tolerance (ADR-0101 tier 2), plus the sixteen-replayed-steps capture row. The
 //! fixtures trace `poot-models`, which sits above the device crate, so these rows live here; the model-free
 //! table is `poot-vulkan-device/tests/parity.rs`.
 
@@ -79,7 +79,7 @@ fn decode_over_multi_head_and_multi_query_layouts_matches_the_oracle_on_vulkan()
 /// replayed steps, and capture is the default: `stats()` shows one recording, and the device itself one
 /// native command-buffer recording, after the 16 steps.
 ///
-/// Mutation: record every step (`needs_recording` in `Engine::step` always true); `recordings` is 16 and
+/// Mutation: re-record on every step in `Engine::step`; `recordings` is 16 and
 /// the row goes red.
 #[test]
 fn sixteen_replayed_steps_record_once() {

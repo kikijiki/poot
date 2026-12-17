@@ -5,8 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// What a buffer is for. Each runtime keeps one counter set per role (moved from the executor-contract
-/// spike's `device.rs`, Card 546a).
+/// What a buffer is for. Each runtime keeps one counter set per role (Card 546a).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BufferRole {
     /// A model weight.
@@ -87,8 +86,7 @@ impl RoleCounter {
 
 /// One role's counter set behind a shared handle, so an [`AllocGuard`] born from a clone of this
 /// [`MemoryCounters`] can still decrement the same live-bytes total after the runtime that allocated it
-/// has been dropped (mirroring ROCm's existing `RocmAllocationCounter` pattern, generalized to every role
-/// and every runtime, Card 547a: "one memory service instead of four").
+/// has been dropped (Card 547a: one shared memory accounting service across all runtimes and roles).
 #[derive(Clone, Debug)]
 pub struct MemoryCounters {
     roles: Arc<[RoleCounter; 7]>,

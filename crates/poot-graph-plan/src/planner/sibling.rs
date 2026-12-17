@@ -7,13 +7,16 @@ use super::gemv_geometry::{
 use super::{
     Atom, Capability, ContractionSpec, DType, KernelRequest, OpKind, PlanError, Planned, kg, matmul,
 };
+use crate::device_validation::ResourceRefusal;
 use crate::packed_block_float::{
     PACKED_LOWERING, PackedKernelOpKind, admit_packed, check_source_addressable,
 };
-use crate::planner::{PlanCtx, StorageDtypes};
+use crate::planner::{PlanCtx, StorageDtypes, finalize};
 use crate::storage_analysis::dense_contraction_weight_storage;
 use crate::types::{StorageKind, ValueStorage};
-use poot_graph_ir::{SiblingKind, SiblingOutput};
+use poot_graph_ir::{
+    ActivationQuant, OperandPrecision, SiblingKind, SiblingOutput, q8_1_row_words,
+};
 use poot_target::{Backend, DeviceCaps};
 
 /// `SiblingContraction` produces F32 outputs and reads no E4M3FN value.
@@ -43,6 +46,12 @@ pub(super) fn plan(
     else {
         unreachable!("sibling::plan is called only for sibling_ops!()");
     };
+    if matches!(
+        precision,
+        OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1)
+    ) {
+        return plan_q8_1(ctx, kind, output, backend, caps);
+    }
     if !precision.is_exact() {
         return Err(site.refuse(Capability::DtypeLowering));
     }
@@ -308,4 +317,170 @@ pub(super) fn plan(
         caps,
         longest,
     )
+}
+
+/// Plan `OpKind::SiblingContraction` with `OperandPrecision::QuantizedActivation(Q8_1)`.
+fn plan_q8_1(
+    ctx: &PlanCtx<'_>,
+    kind: &SiblingKind,
+    output: &SiblingOutput,
+    backend: Backend,
+    caps: &DeviceCaps,
+) -> Result<Planned, PlanError> {
+    let PlanCtx {
+        g,
+        eqn,
+        out_shape,
+        out_numel,
+        ..
+    } = *ctx;
+    let site = ctx.site(backend);
+    let SiblingKind::Packed { descriptors } = kind else {
+        return Err(site.refuse(Capability::DtypeLowering));
+    };
+    let siblings = output.siblings();
+    if descriptors.len() != siblings {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
+    let Some(&n_0) = out_shape.last() else {
+        return Err(site.refuse(Capability::DtypeLowering));
+    };
+    if out_shape.len() < 2 || n_0 == 0 || out_numel != n_0 {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
+    let Some(Atom::Value(activation)) = eqn.inputs.first() else {
+        return Err(site.refuse(Capability::DtypeLowering));
+    };
+    let act_aval = g.aval(*activation);
+    if act_aval.dtype != DType::I32 || act_aval.shape.len() < 2 {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
+    let [_, k] = descriptors[0].shape();
+    let expected_w_row = q8_1_row_words(k);
+    let act_numel: usize = act_aval.shape.iter().product();
+    if act_aval.shape.last().copied() != Some(expected_w_row) || act_numel != expected_w_row {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
+    if !caps.shader_features.integer_dot_product {
+        return Err(site.refuse(Capability::KernelResources(
+            ResourceRefusal::IntegerDotUnavailable,
+        )));
+    }
+    let mut shared_format = None;
+    let mut ns = Vec::with_capacity(siblings);
+    let mut max_len = expected_w_row as u64;
+    for descriptor in descriptors {
+        let format = admit_packed(
+            PACKED_LOWERING,
+            *descriptor,
+            PackedKernelOpKind::Contraction,
+            caps,
+        )
+        .map_err(|missing| site.refuse(missing))?;
+        check_source_addressable(*descriptor, backend).map_err(|missing| site.refuse(missing))?;
+        if !kg::Q8_1Shape::is_eligible(format, k) {
+            return Err(site.refuse(Capability::DtypeLowering));
+        }
+        if let Some(prev) = shared_format
+            && prev != format
+        {
+            return Err(site.refuse(Capability::DtypeLowering));
+        }
+        shared_format = Some(format);
+        let [n_s, k_s] = descriptor.shape();
+        if n_s == 0 || k_s != k {
+            return Err(site.refuse(Capability::DtypeLowering));
+        }
+        ns.push(n_s);
+        for role in descriptor.sources() {
+            max_len = max_len.max(descriptor.slab_words(role) as u64 + 1);
+        }
+    }
+    let format = shared_format.ok_or_else(|| site.refuse(Capability::DtypeLowering))?;
+    let weight_ops = kind.weight_operands(siblings);
+    let (mode, grid, meta) = match output {
+        SiblingOutput::Separate { epilogues } => {
+            let (grid, meta) = kg::SiblingQ8_1Spec::separate_launch(&ns, k)
+                .ok_or_else(|| site.refuse(Capability::DispatchSizeOverflow))?;
+            let mut kg_epilogues = Vec::with_capacity(siblings);
+            for (s, epilogue) in epilogues.iter().enumerate() {
+                let built = match epilogue {
+                    None => None,
+                    Some(region) => {
+                        let mut sib_out_shape = out_shape.to_vec();
+                        if let Some(last) = sib_out_shape.last_mut() {
+                            *last = ns[s];
+                        }
+                        let leaf_range = output.separate_extra_range(weight_ops, s).unwrap_or(0..0);
+                        Some(matmul::epilogue_of_slice(
+                            site,
+                            ctx,
+                            region,
+                            matmul::EpilogueSlice {
+                                n_heads: 1,
+                                out_shape: &sib_out_shape,
+                                odt: DType::F32,
+                                leaf_range,
+                                stores_narrow: false,
+                            },
+                        )?)
+                    }
+                };
+                kg_epilogues.push(built);
+            }
+            (
+                kg::SiblingGemvMode::Separate {
+                    ns: ns.clone(),
+                    epilogues: kg_epilogues,
+                },
+                grid,
+                meta,
+            )
+        }
+        SiblingOutput::Combined { siblings, region } => {
+            if ns.iter().any(|&n_s| n_s != n_0) {
+                return Err(site.refuse(Capability::DtypeLowering));
+            }
+            let (grid, meta) = kg::SiblingQ8_1Spec::combined_launch(n_0, k)
+                .ok_or_else(|| site.refuse(Capability::DispatchSizeOverflow))?;
+            let kg_epilogue = matmul::epilogue_of_slice(
+                site,
+                ctx,
+                region,
+                matmul::EpilogueSlice {
+                    n_heads: *siblings,
+                    out_shape,
+                    odt: DType::F32,
+                    leaf_range: (1 + weight_ops)..eqn.inputs.len(),
+                    stores_narrow: false,
+                },
+            )?;
+            (
+                kg::SiblingGemvMode::Combined {
+                    siblings: *siblings,
+                    n: n_0,
+                    epilogue: kg_epilogue,
+                },
+                grid,
+                meta,
+            )
+        }
+    };
+    let out_max_len = ns.iter().map(|&n| n as u64).max().unwrap_or(0);
+    let longest = max_len.max(out_max_len).max(meta.len() as u64);
+    let mut planned = Planned::generated_bounded(
+        site,
+        KernelRequest::Contraction(ContractionSpec::SiblingQ8_1(kg::SiblingQ8_1Spec {
+            format,
+            mode,
+            k,
+            grid,
+            meta,
+        })),
+        backend,
+        caps,
+        longest,
+    )?;
+    finalize(&mut planned, ctx, backend, caps)?;
+    Ok(planned)
 }

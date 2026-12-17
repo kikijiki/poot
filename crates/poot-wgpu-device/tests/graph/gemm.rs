@@ -3,8 +3,7 @@ use super::*;
 use poot_graph_plan::KernelChoice;
 use poot_kernelgen::{ContractionSpec, KernelRequest};
 
-// ADR-0113: a test checks the production kernel choice instead of calling the deleted test-only predicate
-// `is_tiled_gemm`.
+// ADR-0113: check the production kernel choice directly.
 
 /// The register-tiled GEMM over an f32 `[K, N]` weight, the planner's choice for an M>1 F32 matmul against a
 /// rank-2 weight (Card 557).
@@ -210,7 +209,7 @@ fn large_elementwise_readback_matches_cpu() {
 
 #[test]
 fn concat_n_gpu_matches_cpu() {
-    // A >2-input concat lowers to the general GPU kernel (`kernelgen::concat_n_dt`) instead of the host fallback. Three inputs
+    // A >2-input concat lowers to the general GPU concat kernel instead of the host fallback. Three inputs
     // of different axis-1 sizes (2,1,3) concatenated along axis 1 -> [2,6,3] exercise the segment-selection guard chain and
     // per-input strides. Asserts the plan is a Compute kernel (not Host, else GPU==CPU would pass via the host path) and the
     // output equals CPU eval.
@@ -792,7 +791,7 @@ fn indexed_matmul_bf16_experts_match_the_oracle_bit_for_bit() {
 
 #[test]
 fn tiled_gemm_gpu_matches_cpu() {
-    // The wgpu prefill tiled GEMM (`kernelgen::tiled_gemm_dt`, routed by `is_tiled_gemm` for M>1 shared-weight matmuls). Dims
+    // The wgpu prefill tiled GEMM (routed by `is_tileable_matmul_in` for M>1 shared-weight matmuls). Dims
     // are not multiples of the 16-wide tile (M=18, K=33, N=20), so every boundary guard (row<M, col<N, k<K) is exercised in the
     // partial last tile of each dim. Must equal the CPU eval oracle.
     let _gpu_guard = gpu_lock();
@@ -844,8 +843,8 @@ fn tiled_gemm_gpu_matches_cpu() {
 
 #[test]
 fn tiled_gemm_random_shapes_gpu_matches_cpu() {
-    // The tiled GEMM (`kernelgen::tiled_gemm_dt`) is the most intricate wgpu kernel (LDS tiles, an in-loop barrier,
-    // 2-rows-per-lane coarsening) and the prefill workhorse; it had a real RADV miscompile (card 095), and its partial-tile
+    // The tiled GEMM (LDS tiles, an in-loop barrier, 2-rows-per-lane coarsening) is the prefill workhorse;
+    // it had a real RADV miscompile (card 095), and its partial-tile
     // handling (row<M, col<N, k<K guards) is covered by one fixed shape. Fuzz random M/K/N (mostly partial tiles in all three
     // dims, under the 2^15-tile gate so the tiled path is taken, asserted via the compiled kernel choice) and require
     // `gpu.run` == CPU eval. Half the seeds trace a bias linear, whose add `compile` folds into the matmul as its
@@ -1127,10 +1126,8 @@ fn chunked_large_tiled_gemm_gpu_matches_cpu() {
         );
     }
     let max_abs = max_abs_error(got.as_f32().unwrap(), cpu.as_f32().unwrap());
-    // Card 546b: the deleted host-roundtrip `run()` and device-resident `run_resident_kv` were two
-    // separate executor code paths, so a >= 2^15-tile chunked GEMM needed checking on both. The
-    // contract has one execution path (`add_entry`/`step`, via `run_via_contract` above), already
-    // GPU-resident across replays, so there is no second path left to separately re-check here.
+    // Card 546b: the executor contract has one execution path (`add_entry`/`step`, via
+    // `run_via_contract` above), GPU-resident across replays.
     eprintln!(
         "chunked large tiled GEMM: {m}x{k}x{n} = {tiles} tiles -> {n_chunks} chunks; GPU==CPU (max_abs {max_abs:.2e})"
     );
@@ -1138,7 +1135,7 @@ fn chunked_large_tiled_gemm_gpu_matches_cpu() {
 
 #[test]
 fn batched_tiled_gemm_random_shapes_gpu_matches_cpu() {
-    // Batched companion to the tiled-GEMM shape fuzzer (0235): `tiled_gemm_dt` with b_count>1, the MoE-per-expert and
+    // Batched companion to the tiled-GEMM shape fuzzer (0235): batched tiled GEMM with b_count>1, the MoE-per-expert and
     // prefill-attention workhorse, whose per-batch stride/offset logic the single-GEMM fuzzer never exercises. 32 random seeds
     // cover rank-3 `[E,M,K]@[E,K,N]` and rank-4 `[B,H,M,K]@[B,H,K,N]` with random batch counts and mostly-partial-tile M/K/N
     // (under the 2^15-tile gate). Each asserts the kernel choice is the batched tiled GEMM (so the batched tiled kernel is under
@@ -1334,7 +1331,7 @@ fn tiled_gemm_then_bias_add_gpu_matches_cpu() {
 
 #[test]
 fn batched_tiled_gemm_gpu_matches_cpu() {
-    // The batched tiled GEMM (`tiled_gemm_dt` with b_count>1, routed by `is_batched_tiled_gemm`): the MoE-prefill per-expert
+    // The batched tiled GEMM (b_count>1, routed by `is_batched_tileable_matmul_in`): the MoE-prefill per-expert
     // GEMM A[E,M,K] @ B[E,K,N] -> [E,M,N]. Dims are tile-unaligned (E=3, M=18, K=33, N=20) so the per-batch offsets and the
     // boundary masks are exercised.
     let _gpu_guard = gpu_lock();
@@ -1390,7 +1387,7 @@ fn batched_tiled_gemm_gpu_matches_cpu() {
 #[test]
 fn rank4_batched_tiled_gemm_gpu_matches_cpu() {
     // The prefill attention shape: a rank-4 batched GEMM A[B,H,M,K] @ B[B,H,K,N] -> [B,H,M,N], batched over B*H heads (the
-    // `is_batched_tiled_gemm` rank-N generalization routes it through the tiled kernel with b_count = B*H). Tile-unaligned dims
+    // `is_batched_tileable_matmul_in` rank-N generalization routes it through the tiled kernel with b_count = B*H). Tile-unaligned dims
     // (B=2, H=3 -> 6 batches, M=7, K=33, N=20) exercise the per-batch offsets and boundary masks. Mirrors `Q @ K^T` /
     // `scores @ V` (the K^T is a separate Transpose in-graph, so the MatMul itself is plain).
     let _gpu_guard = gpu_lock();

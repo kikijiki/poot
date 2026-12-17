@@ -381,7 +381,7 @@ struct WeightChain {
 
 /// Walk back from `weight` through `Reshape` and `Transpose` to a `PackedDequant`, composing the movement onto
 /// the dequant's `[out, k]` view. `None` when the producer chain is anything else or the movement does not
-/// compose. Consumer counts are not this walk's business: [`claim_packed_contractions`] checks that every
+/// compose. Consumer counts are not this walk's business: `recognize_packed_contractions` checks that every
 /// reader of the chain is itself part of a claim.
 fn weight_chain(
     g: &Graph,
@@ -999,8 +999,8 @@ mod tests {
     /// fixtures above are. Mutation (run 2026-09-29): required `carrier_inputs.len() == 2` in
     /// `validate_packed_carriers` instead of `== roles.len()` -> this test failed at
     /// `prepare_packed_dequant_production(&g).unwrap()` with `CarrierOperands { context: ... Q4_0
-    /// [3, 64] }` (the one-carrier `PackedDequant` no longer validates, so `recognize_canonical_packed_chain`
-    /// declines and production leaves the dequant unrecognized). Restored.
+    /// [3, 64] }` (the one-carrier `PackedDequant` fails validation, so contraction recognition
+    /// declines and leaves the dequant unrecognized). Restored.
     #[test]
     fn canonical_chain_is_recognized_for_a_one_source_block_format() {
         let descriptor = PackedWeight::try_new(poot_quant::WeightFormat::Q4_0, [3, 64]).unwrap();

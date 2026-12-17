@@ -60,6 +60,13 @@ test('runs are bucketed by what they are doing now', () => {
   assert.deepEqual(b.running.map((r) => r.id.slice(0, 14)), ['run-1792800000', 'exec-179279800']);
   assert.deepEqual(b.waiting.map((r) => r.id.slice(0, 14)), ['run-1792799000']);
   assert.equal(b.recent.length, 6);
+
+  const queuedExec = {...run('exec-1792798000'), id: 'exec-queued-1', status: 'queued'};
+  const blockedExec = {...run('exec-1792798000'), id: 'exec-blocked-1', status: 'blocked'};
+  const extra = bucketRuns({...STATE, runs: [queuedExec, blockedExec, ...STATE.runs]});
+  assert.ok(extra.running.some((r) => r.id === 'exec-queued-1'));
+  assert.ok(extra.running.some((r) => r.id === 'exec-blocked-1'));
+  assert.deepEqual(runPill(blockedExec), {label: 'blocked', tone: 'warn'});
 });
 
 test('the filter matches text, kind and problems', () => {

@@ -238,7 +238,7 @@ struct Config {
     /// The KV cache dtype the cell asks the driver for (`--kv-dtype`); `None` takes the model's preference or
     /// the engine default. The result names the dtype the driver ran.
     kv_dtype: Option<KvDtype>,
-    /// The operand-precision policy the cell asks the driver for (`--matmul-precision exact|narrow`);
+    /// The operand-precision policy the cell asks the driver for (`--matmul-precision exact|narrow|q8_1`);
     /// `None` takes the engine default. The result names the policy the driver ran, so a TTFT number always
     /// says which numerics produced it.
     matmul_precision: Option<MatmulPrecision>,
@@ -374,7 +374,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<Invocation> {
             .get("--matmul-precision")
             .map(|name| {
                 MatmulPrecision::parse(name).with_context(|| {
-                    format!("--matmul-precision {name:?}: expected exact or narrow")
+                    format!("--matmul-precision {name:?}: expected exact, narrow, or q8_1")
                 })
             })
             .transpose()?,
@@ -2016,7 +2016,7 @@ mod tests {
         error: fn() -> anyhow::Error,
         /// Executor steps the stub has "taken": one per generated token (prefill yields the first).
         steps: std::cell::Cell<u64>,
-        /// What `counters` reports, advanced by `advance_counters`.
+        /// Preparation counters reported by `counters`.
         counters: std::cell::Cell<PreparationCounters>,
         /// Every workload the loop asked the engine to open, in order (an open of the same workload twice
         /// in a row is one entry, as the real cell keeps its driver).
@@ -2494,8 +2494,8 @@ mod tests {
     }
 
     /// POOT-1261 SC-003: the decode-curve fixture id is recorded per row, matches `manifest.toml`, and
-    /// feeds high-entropy seeded in-vocab token IDs (not a repeated sentence). Mutation: restore
-    /// `CURVE_BASE_PHRASE` cycling in `measure_isl`; red: Shannon entropy drops below 4 bits/token.
+    /// feeds high-entropy seeded in-vocab token IDs (not a repeated sentence). Mutation: cycle a fixed
+    /// base phrase in `measure_isl`; red: Shannon entropy drops below 4 bits/token.
     #[test]
     fn decode_curve_records_fixture_id_and_uses_high_entropy_seeded_tokens_not_repeated_sentence() {
         let curve = config(&[
@@ -3131,6 +3131,7 @@ mod tests {
         for (flag, want) in [
             ("exact", MatmulPrecision::Exact),
             ("narrow", MatmulPrecision::Narrow),
+            ("q8_1", MatmulPrecision::QuantizedActivation),
         ] {
             assert_eq!(
                 config(&["--matmul-precision", flag]).matmul_precision,
@@ -3160,9 +3161,12 @@ mod tests {
         assert!(parse_error(&["--mode", "decode-curve"]).contains("non-empty --isl-list"));
         assert!(parse_error(&["--engine", "driver"]).contains("unknown argument"));
         assert!(parse_error(&["--kv-dtype", "f8"]).contains("unknown KV cache dtype"));
-        assert!(parse_error(&["--matmul-precision", "fp8"]).contains("expected exact or narrow"));
+        assert!(
+            parse_error(&["--matmul-precision", "fp8"]).contains("expected exact, narrow, or q8_1")
+        );
         // `split` was a third value once; it is an unknown value now.
-        assert!(parse_error(&["--matmul-precision", "split"]).contains("expected exact or narrow"));
+        assert!(parse_error(&["--matmul-precision", "split"])
+            .contains("expected exact, narrow, or q8_1"));
     }
 
     /// The registry decides the engine: a registered family's checkpoint opens through the driver (here

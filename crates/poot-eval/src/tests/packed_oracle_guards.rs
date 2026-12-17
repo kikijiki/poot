@@ -114,7 +114,7 @@ fn packed_dequant_binding_rejects_a_swapped_role() {
     let (graph, weight_id, scale_id) = primitive_graph(&owner);
     let descriptor = owner.weight();
     // `weight_id` (the `Codes` operand position) is bound to a `Scale`-role component and vice versa.
-    // A generic wrong-shape input would also be caught earlier by `eval_value`'s own input-shape gate
+    // A generic wrong-shape input would also be caught earlier by `eval`'s own input-shape gate
     // (`Codes` and `Scale` have different source shapes), so this calls `packed_components` directly -
     // the seam this mutation targets - rather than going through the outer gate a same-shape role swap
     // would slip past.

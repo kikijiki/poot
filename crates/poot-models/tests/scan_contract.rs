@@ -373,7 +373,8 @@ fn scans(program: &Program) -> Vec<(ScanSpec, usize)> {
 
 /// `qwen4exp.prefill` (GDN), `qwen3next.prefill` (GDN) and `nemotron_h.prefill` (SSD) each plan their scans as
 /// generated, admitted schedules on every target, with declared resources (the LDS the body states and the serial
-/// work). The bound-driven split of the same requests is `the_work_bound_splits_the_sequence_or_refuses_before_dispatch`
+/// work). The bound-driven refusal of an oversized state column is
+/// `a_state_column_that_cannot_fit_is_refused_before_dispatch`
 /// (a whole-model graph cannot take a synthetic budget: every other kernel in it is bounded by it too).
 #[test]
 fn the_model_prefills_plan_bounded_generated_scans() {

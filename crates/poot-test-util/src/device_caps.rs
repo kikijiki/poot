@@ -29,6 +29,10 @@ pub fn default_caps_for(backend: Backend) -> DeviceCaps {
                 max_size: arch.wave,
             }),
             dram_channels: DramChannels::of_device_name(arch.mcpu()),
+            shader_features: ShaderFeatures {
+                integer_dot_product: arch.supports_integer_dot_product(),
+                ..ShaderFeatures::ALL
+            },
             perf_calibration: Calibrated::of_hsa_arch(arch),
             ..DeviceCaps::rocm_default()
         },

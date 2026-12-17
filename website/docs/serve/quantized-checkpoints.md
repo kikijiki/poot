@@ -54,7 +54,7 @@ The `compressed-tensors` per-channel E4M3 projection path works for any dense fa
 
 ## MXFP4 safetensors (gpt-oss)
 
-A Hugging Face checkpoint whose `quantization_config` names `quant_method: "mxfp4"` (`openai/gpt-oss-20b`) keeps its expert stacks packed: each stack's `_blocks` (two E2M1 codes per byte) and `_scales` (one E8M0 scale per 32 values) tensors become one packed weight per expert, read as stored, and the routed projection reads only the selected experts' blocks. Attention, router and embedding tensors stay BF16. Receipts: a synthetic gpt-oss checkpoint matches its bf16 dequantization on the CPU oracle, and the planned model runs on wgpu and ROCm; the real 20B checkpoint has not been run on a pod.
+A Hugging Face checkpoint whose `quantization_config` names `quant_method: "mxfp4"` (`openai/gpt-oss-20b`) keeps its expert stacks packed: each stack's `_blocks` (two E2M1 codes per byte) and `_scales` (one E8M0 scale per 32 values) tensors become one packed weight per expert, read as stored, and the routed projection reads only the selected experts' blocks. Attention, router and embedding tensors stay BF16. Receipts: a synthetic gpt-oss checkpoint matches its bf16 dequantization on the CPU oracle, and the planned model runs on wgpu, Vulkan and ROCm; the real 20B checkpoint runs on Strix Halo across all three backends, with PTX pod verification pending.
 
 ## Memory
 

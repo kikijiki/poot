@@ -343,7 +343,7 @@ const PROMPT: [u32; 7] = [3, 17, 40, 8, 25, 11, 2];
 /// head zeroed (every logit exactly 0, so the distribution is uniform) answers a seeded temperature
 /// request with the sampler's tokens, not the greedy ones. A 16-token sampled run equal to the greedy
 /// run has probability 64^-16 = 2^-96, so the row also draws from a fresh seed and requires the same.
-/// Mutation: ignore the sampler in the head (`rule_of` always answers `Greedy`); the draw becomes
+/// Mutation: ignore the sampler in the head (always select `SampleRule::Greedy`); the draw becomes
 /// the greedy run and the row fails.
 fn gemma4_sampled_differs_from_greedy(choice: BackendChoice) {
     const WIDE: usize = 64;
@@ -422,8 +422,8 @@ per_backend!(
 
 /// SC-001: a seeded temperature draw and a greedy request on a uniform fixture (every logit 0) give
 /// different tokens: the draw reaches the sampler head. With 48 equal logits a sampled run equal to the
-/// greedy one has probability 48^-24 < 2^-96. Mutation: ignore the sampler in the head (`rule_of`
-/// always answers `Greedy`); the draw becomes the greedy run and the row fails.
+/// greedy one has probability 48^-24 < 2^-96. Mutation: ignore the sampler in the head (always select
+/// `SampleRule::Greedy`); the draw becomes the greedy run and the row fails.
 fn sampled_differs_from_greedy(choice: BackendChoice) {
     let handle = handle(Weights::ZeroHead, NO_EOS);
     let Some(mut driver) = driver(choice, &handle, 4, CAPACITY) else {
@@ -536,8 +536,8 @@ fn attached_device_limit_refuses_an_oversized_constant_vulkan() {
 /// POOT-575 SC-004 (R477-006 on a hybrid family's path; POOT-572 for Qwen3.5): the `family` fixture
 /// with its head zeroed (every logit exactly 0, so the distribution is uniform) answers a seeded
 /// temperature request with the sampler's tokens, not the greedy ones: a sampled run equal to the greedy
-/// one has probability 48^-24 < 2^-96. Mutation: ignore the sampler in the head (`rule_of` always answers
-/// `Greedy`); the draw becomes the greedy run and the row fails.
+/// one has probability 48^-24 < 2^-96. Mutation: ignore the sampler in the head (always select
+/// `SampleRule::Greedy`); the draw becomes the greedy run and the row fails.
 fn family_sampled_differs_from_greedy(family: &str, choice: BackendChoice) {
     let registry = Registry::builtin().unwrap();
     let entry = registry
@@ -669,7 +669,7 @@ pub(super) const SIXTEEN: &str = "[a-p]{25}";
 /// masked tokens; a seeded draw over the masked uniform logits differs from the greedy guided run
 /// (probability 16^-24 = 2^-96 of equality) and every token is allowed by the mask. No pick takes the
 /// host path.
-/// Mutation: bind the zero mask in `AdjustRow::of` (no mask); the tokens leave a..p.
+/// Mutation: bind an all-zero mask (no mask); the tokens leave a..p.
 fn guided_requests_sample_inside_the_mask(choice: BackendChoice) {
     let handle = handle(Weights::ZeroHead, NO_EOS);
     let Some(mut driver) = driver(choice, &handle, 4, CAPACITY) else {
@@ -766,7 +766,7 @@ fn vl_handle() -> Arc<ModelHandle> {
 /// `Slot::MropePosition` with every token at its text position on the temporal, height and width
 /// axes, which is plain RoPE, so the tower over the same tensors runs the recorded literals of
 /// `fixture_tokens_equal_the_recorded_literals` (whole and chunked prefill, plain head and logprob head).
-/// Mutation: bind `Slot::MropePosition` as zeros (`StepData::text_mrope`); every position rotates
+/// Mutation: bind `Slot::MropePosition` as zeros; every position rotates
 /// as position 0 and the tokens diverge from the literal.
 fn qwen25_vl_text_only_tokens_equal_the_plain_reference(choice: BackendChoice) {
     let handle = vl_handle();
@@ -1086,7 +1086,7 @@ const RECORDED: &[RecordedFamily] = &[
     // family's fixture at the base commit `64602bced`, over the HF checkpoint the fixture writes (eos
     // unreachable): MLA (deepseek2 with YaRN, group-limited softmax routing and two shared experts;
     // deepseek3 with the sigmoid router; deepseek32 with the sparse-attention indexer keeping three
-    // positions) and the NemotH hybrid (Mamba2, attention, MLP).
+    // positions) and the Nemotron-H hybrid (Mamba2, attention, MLP).
     RecordedFamily {
         family: "deepseek2",
         prompt: &PROMPT,
@@ -1121,7 +1121,7 @@ const RECORDED: &[RecordedFamily] = &[
             28, 31, 1, 1, 1, 27, 2, 0, 36, 25, 22, 25, 28, 31, 1, 1, 1, 27, 32, 34, 31, 1, 25, 28,
         ],
     },
-    // deepseek4 (POOT-568) has no recording from the deleted `Runner`: its tokens are the independent f64 reference's
+    // deepseek4 (POOT-568): tokens are the independent f64 reference's
     // greedy decode (`deepseek4::tests::the_driver_literals_are_the_references_greedy_decode`,
     // smallest top-two logit margin 1.5e-2). The 7-token prompt is not a multiple of the family's
     // prefill granule (4), so each run is a prefill of four tokens and three decode steps.
@@ -1134,7 +1134,7 @@ const RECORDED: &[RecordedFamily] = &[
             31, 7,
         ],
     },
-    // glm53_flash (POOT-569) has no recording from the deleted `Runner`: its tokens are the independent f64 reference's
+    // glm53_flash (POOT-569): tokens are the independent f64 reference's
     // greedy decode (`glm53_flash::tests::the_driver_literals_are_the_references_greedy_decode`,
     // smallest top-two logit margin 5.7e-3). The family has no prefill granule, so the 7-token prompt
     // runs as prefill pieces (8 or 4 tokens per chunk) and decode steps for no remainder.
@@ -1146,7 +1146,7 @@ const RECORDED: &[RecordedFamily] = &[
             29, 46, 25, 32, 34, 21, 17, 7, 2, 31, 37, 12, 30, 0, 4, 8, 4, 24, 21, 43, 9, 31, 24, 21,
         ],
     },
-    // qwen3next (POOT-575) has no recording from the deleted `Runner`: its tokens are the CPU oracle's greedy decode over the
+    // qwen3next (POOT-575): tokens are the CPU oracle's greedy decode over the
     // fixture (`qwen3next::tests::the_fixture_generates_the_recorded_tokens`; the GDN, gated attention and
     // gated shared expert are pinned against f64 references in their own modules, tier 3).
     RecordedFamily {
@@ -1159,7 +1159,7 @@ const RECORDED: &[RecordedFamily] = &[
         ],
     },
     // The three Qwen4Exp rows (POOT-571) are the independent reference's greedy tokens
-    // (`qwen38::tests::the_fixtures_generate_the_recorded_tokens`: the plain-loop f64 reference over the
+    // (`qwen4exp::tests::the_fixtures_generate_the_recorded_tokens`: the plain-loop f64 reference over the
     // checkpoint bytes, re-run over the whole sequence per token), which the CPU oracle's token-by-token
     // decode reproduces. The 7-token prompt is not a whole number of the family's blocks (two for the
     // fixtures, four for the finetune-sized one), so each driver run is whole-granule prefill plus decode
@@ -1190,8 +1190,8 @@ const RECORDED: &[RecordedFamily] = &[
             5, 38, 7, 12, 33, 8, 31, 15, 5, 7, 7, 5, 7, 7, 7, 38, 7, 40, 40, 18, 37, 32, 16, 32,
         ],
     },
-    // qwen35 (POOT-572) has no recording from the deleted `Runner`: its tokens are the CPU oracle's greedy decode over the
-    // fixture (`qwen38_27b::tests::the_fixture_generates_the_recorded_tokens`; its logits and every
+    // qwen35 (POOT-572): tokens are the CPU oracle's greedy decode over the
+    // fixture (`qwen35::tests::the_fixture_generates_the_recorded_tokens`; its logits and every
     // carried state element are pinned against the independent plain-loop reference in the same module,
     // tier 2).
     RecordedFamily {
@@ -1205,7 +1205,7 @@ const RECORDED: &[RecordedFamily] = &[
     },
     // The same family stored as `Qwen/Qwen3.8-27B-FP8` stores it: every projection a packed block-scaled
     // E4M3 payload. The tokens are the CPU oracle's over the packed store
-    // (`qwen38_27b::tests::the_fp8_fixture_generates_the_recorded_tokens`).
+    // (`qwen35::tests::the_fp8_fixture_generates_the_recorded_tokens`).
     RecordedFamily {
         family: "qwen35/fp8",
         prompt: &PROMPT,
@@ -1540,7 +1540,7 @@ fn assert_refused_by_the_trace(error: &DriverError, family: &str) {
 /// SC-002: granite's trace refuses a step of 16 new tokens into an 8-position cache. The driver
 /// returns `DriverError::Unsupported(Trace)` from `prepare`, before it compiled, added or dispatched
 /// anything: the real executor recorded and replayed nothing (R476-013: no failure after work
-/// started). Mutation: drop `check_step`'s `TokensAboveCapacity` refusal, so the shape fails at run
+/// started). Mutation: drop the `TokensAboveCapacity` refusal on step checks, so the shape fails at run
 /// time instead; the row goes red.
 fn a_refused_shape_is_typed_before_any_dispatch(choice: BackendChoice) {
     let Some(executor) = open(choice) else {
@@ -1711,7 +1711,7 @@ fn an_unregistered_family_is_refused_before_any_tensor_is_read() {
 
 /// A Qwen2.5-VL checkpoint whose `config.json` cannot be read or parsed is refused as a load error
 /// naming the file's path (the config is the first thing `load` reads, whatever the family).
-/// Mutation: report `generation_config.json` as the path in `read_json`'s parse error; the parse row
+/// Mutation: report `generation_config.json` as the path in the JSON parse error; the parse row
 /// goes red.
 #[test]
 fn an_unreadable_or_malformed_config_is_attributed_to_its_path() {
@@ -1737,7 +1737,7 @@ fn an_unreadable_or_malformed_config_is_attributed_to_its_path() {
 /// A `config.json` that repeats a key is refused on the real load path, naming the key and the file:
 /// `serde_json::Value` alone keeps the last of a repeated key, so a second `rope_scaling`,
 /// `rope_parameters` or `mrope_section` would silently replace the first. Mutation: parse the config
-/// with `serde_json::from_slice` in `read_json`; each case is then not refused as a duplicate and the
+/// with `serde_json::from_slice` when loading the config; each case is then not refused as a duplicate and the
 /// row goes red.
 #[test]
 fn a_config_repeating_a_rope_key_is_refused_by_model_handle_load() {
@@ -1782,8 +1782,8 @@ fn a_config_repeating_a_rope_key_is_refused_by_model_handle_load() {
 
 /// POOT-570 SC-002: a MiniMax-M2 checkpoint directory whose config the old pinned counts refused (one
 /// layer, four experts, no manifest anywhere) loads through `ModelHandle::load`, resolves to the
-/// `minimax_m2` family and keeps the config's own counts. Mutation: reinstate a pinned layer count in
-/// `MiniMaxM2Config::from_raw`; the load is refused and the row goes red.
+/// `minimax_m2` family and keeps the config's own counts. Mutation: reinstate a pinned layer count
+/// when parsing the `minimax_m2` config; the load is refused and the row goes red.
 #[test]
 fn a_finetune_like_minimax_checkpoint_loads_through_model_handle_load() {
     let registry = Registry::builtin().unwrap();
@@ -1803,7 +1803,7 @@ fn a_finetune_like_minimax_checkpoint_loads_through_model_handle_load() {
 /// POOT-572 SC-002: a Qwen3.5 checkpoint directory whose config the old pinned counts refused (two
 /// layers, other widths and head counts, no manifest anywhere) loads through `ModelHandle::load`,
 /// resolves to the `qwen35` family and keeps the config's own counts. Its numerics are the in-crate
-/// row's (`qwen38_27b::tests::a_finetune_shaped_config_builds_and_matches_its_reference`). Mutation:
+/// row's (`qwen35::tests::a_finetune_shaped_config_builds_and_matches_its_reference`). Mutation:
 /// reinstate a pinned layer count in `Qwen35Params::from_raw`; the load is refused and the row goes red.
 #[test]
 fn a_finetune_like_qwen35_checkpoint_loads_through_model_handle_load() {
@@ -2156,6 +2156,16 @@ fn gpt_oss_mxfp4_first_step_matches_the_oracle_wgpu() {
 #[test]
 fn gpt_oss_mxfp4_first_step_matches_the_oracle_rocm() {
     gpt_oss_mxfp4_first_step_matches_the_oracle(BackendChoice::Rocm);
+}
+
+#[test]
+fn gpt_oss_mxfp4_first_step_matches_the_oracle_vulkan() {
+    gpt_oss_mxfp4_first_step_matches_the_oracle(BackendChoice::Vulkan);
+}
+
+#[test]
+fn gpt_oss_mxfp4_first_step_matches_the_oracle_ptx() {
+    gpt_oss_mxfp4_first_step_matches_the_oracle(BackendChoice::Ptx);
 }
 
 /// Gemma is trained with a mandatory BOS: an HF gemma3 checkpoint's prompts encode with its BOS id
@@ -2851,8 +2861,7 @@ mod checkpoint {
         );
     }
 
-    /// Card 1018 (`qwen2_fixed_kv_decode_matches_reference`, `qwen2_masked_decode_matches_reference`):
-    /// the driver's decode is the constant-shape masked decode over a fixed-capacity cache. On the real
+    /// Card 1018: the driver's decode is the constant-shape masked decode over a fixed-capacity cache. On the real
     /// checkpoint, a request at the exact capacity (the prompt and its ten new tokens fill every
     /// position) and one at ten times it produce the same tokens, and they are the documented
     /// continuation. Mutation: fill `Slot::Pos` from the capacity; the large-capacity run diverges.
@@ -2891,8 +2900,7 @@ mod checkpoint {
         );
     }
 
-    /// Card 1018 (`qwen2_cached_sampled_decode_is_deterministic_for_a_fixed_seed_on_gpu`): a seeded
-    /// temperature draw on the real checkpoint is deterministic: the same seed on one driver twice and
+    /// Card 1018: a seeded temperature draw on the real checkpoint is deterministic: the same seed on one driver twice and
     /// on a second driver gives the same tokens, and another seed gives different ones. Mutation: seed
     /// the draw from the clock; the repeat differs.
     fn sampled_decode_is_deterministic_for_a_fixed_seed(
@@ -3093,10 +3101,8 @@ mod checkpoint {
         );
     }
 
-    /// Card 1018 (`post_prefill_prepare_real_gguf_matches_cpu_gpu`): a real qwen2 GGUF answers a chat
-    /// prompt, cold and again on the warm driver, with the same tokens, and the answer names Paris. The
-    /// pre-driver engine compared against its CPU eager path; the driver has no CPU path, so the independent claim
-    /// is the answer and the repeat is the prepare-then-reuse claim.
+    /// Card 1018: a real qwen2 GGUF answers a chat prompt, cold and again on the warm driver, with
+    /// the same tokens, and the answer names Paris (verifying both the answer and prepare-then-reuse).
     fn chat_answer_repeats(path: &std::path::Path, choice: BackendChoice) {
         let handle = load(path);
         let Some(mut driver) = open_driver(&handle, choice) else {
@@ -6846,7 +6852,7 @@ fn qwen4exp_handle() -> Arc<ModelHandle> {
 
 /// Three six-token prompts with different histories for the PLE (a plain one, one with the
 /// end-of-sequence id inside its window, one opening with two), and the independent reference's
-/// first-step top five for each (`qwen38::tests::the_ple_history_literals_are_the_references_first_step`
+/// first-step top five for each (`qwen4exp::tests::the_ple_history_literals_are_the_references_first_step`
 /// pins these same numbers to the plain-loop f64 reference, which shares no code with the tracer).
 const PLE_HISTORIES: [[u32; 6]; 3] = [
     [3, 17, 40, 8, 25, 11],
@@ -8278,6 +8284,7 @@ fn text_request(ctx: Option<usize>) -> crate::driver::TextRequest {
         ctx,
         sampling: crate::driver::Sampling::GREEDY,
         ignore_eos: false,
+        matmul_precision: None,
     }
 }
 
@@ -8439,6 +8446,7 @@ fn chat_options() -> crate::driver::ChatOptions {
         ctx: None,
         sampling: crate::driver::Sampling::GREEDY,
         ignore_eos: false,
+        matmul_precision: None,
     }
 }
 
@@ -8496,6 +8504,7 @@ fn two_turns(template: &str, choice: BackendChoice) -> Option<TwoTurns> {
         ctx: None,
         sampling: crate::driver::Sampling::GREEDY,
         ignore_eos: false,
+        matmul_precision: None,
     };
     let (reference, _) = text_run(&handle, choice, &reference)?;
     assert_eq!(first.tokens.len(), 5);

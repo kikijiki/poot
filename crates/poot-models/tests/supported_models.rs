@@ -1264,8 +1264,8 @@ fn a_batch_named_case_that_decodes_no_model_leaves_the_batched_decode_count() {
     assert!(unrequired.is_err(), "a listed case must be a required one");
 }
 
-/// The PTX lane's real list requires cases for the features the hand-written table used to mark `No` for
-/// PTX (prefix caching, speculative decoding, LoRA, guided decoding, embeddings): they render `Required`.
+/// The PTX lane's real list requires cases for prefix caching, speculative decoding, LoRA,
+/// guided decoding, and embeddings: they render `Required`.
 /// Mutation: read the wgpu list for the PTX column: the counts differ from the PTX list's and the page
 /// check goes red; empty the PTX list: these rows read `No case`.
 #[test]

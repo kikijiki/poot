@@ -230,7 +230,7 @@ pub(super) fn trace_step(
 /// normalizes its own `width` slice of the carried multi-stream residual (`hnorm`), fuses it with
 /// the normalized next-token embedding (`enorm`) through `eh_proj`, runs one QSA + MoE block,
 /// recycles the block's multi-stream residual into column 0 of the carry for chained draft steps,
-/// collapses the streams through `hc_head` and projects through the shared output head.
+/// collapses the streams through `gated_residual::collapse` and projects through the shared output head.
 pub(super) fn trace_mtp(
     b: &Builder,
     step: &Step,

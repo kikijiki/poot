@@ -209,7 +209,7 @@ impl PagedKvCache {
     /// by starting the slot's decode at `pos = skip`). Guaranteed `skip < prompt.len()`: the final prompt
     /// token is never served from cache, so the caller has a token left to consume for the frontier
     /// logits. All-or-nothing: on pool exhaustion the slot is left empty (reused refs released) and the
-    /// caller can evict + retry. The slot must be free (call after `reset`/`register_and_reset`).
+    /// caller can evict + retry. The slot must be free (call after `reset` or registering and freeing it).
     pub fn admit_prefix_for(
         &mut self,
         s: usize,
@@ -555,7 +555,7 @@ mod tests {
     fn paged_cache_prefix_admit_reuses_registered_prefix() {
         // card 046c engine integration: slot 0 admits cold + finishes (registering its prompt prefix); slot 1
         // admitting the same prompt REUSES the registered prefix blocks (skip > 0), so the engine skips that
-        // prefill. This is what `batch_engine_loop` calls (admit_prefix at admit, register_and_reset at finish).
+        // prefill. This exercises the driver's prefix admission and registration cycle.
         let mut c = PagedKvCache::new(2, 8); // 2 slots, 8 blocks
         let prompt = toks(0, 2 * BLOCK_SIZE + 3); // 2 full blocks + a partial tail
 
@@ -610,11 +610,9 @@ mod tests {
 
     #[test]
     fn paged_cache_prefix_full_hit_leaves_a_token_to_decode() {
-        // Regression: a prompt whose length is an exact BLOCK_SIZE multiple, served twice, used to match
-        // all its blocks, so `admit_prefix` returned `skip == prompt.len()` and the next decode step's
-        // `tokens[pos]` indexed out of bounds (killing the engine thread). The block covering the final
-        // prompt token must never be matchable: the engine needs a token to consume to recompute the
-        // frontier logits.
+        // Regression: a prompt whose length is an exact BLOCK_SIZE multiple, served twice, must leave
+        // the final prompt token unmatched (`skip < prompt.len()`) so the engine has a token left to
+        // consume to recompute the frontier logits without indexing out of bounds.
         let mut c = PagedKvCache::new(2, 16);
         let prompt = toks(0, 2 * BLOCK_SIZE); // exact multiple of BLOCK_SIZE
         let skip0 = c

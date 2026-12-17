@@ -10,7 +10,7 @@
 use crate::architectures::{
     bert, bloom, deepseek2, deepseek3, deepseek4, deepseek32, gemma2, gemma3, gemma4, glm53_flash,
     gpt_oss, granite, llama, minimax_m2, mpt, nemotron_h, olmo2, olmoe, phi3, qwen2, qwen3,
-    qwen3moe, qwen3next, qwen38, qwen38_27b, smollm3,
+    qwen3moe, qwen3next, qwen4exp, qwen35, smollm3,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -429,8 +429,8 @@ pub(crate) const SHIPPED: &[FamilyEntry] = &[
     bert::ENTRY,
     crate::multimodal::IDEFICS3,
     qwen3next::ENTRY,
-    qwen38_27b::ENTRY,
-    qwen38::ENTRY,
+    qwen35::ENTRY,
+    qwen4exp::ENTRY,
     glm53_flash::ENTRY,
     crate::multimodal::QWEN_VL,
 ];

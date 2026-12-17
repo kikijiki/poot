@@ -3,11 +3,9 @@
 //! every `EvalOptions` combination this walk offers (an observer attached or not, `keep_environment`
 //! set or not).
 //!
-//! SC-005 (card 555): `Cast` used to admit every `(from, to)` pair at `infer` time and
-//! refuse nine of them only at `eval` time (the walk's declared `REFUSED_CASTS` table). Those nine
-//! pairs are now refused by `infer` itself as a typed `ShapeError::CastUnsupported`, so a graph
-//! naming one can no longer be built; `cast_infer_refuses_the_nine_unevaluated_pairs` below is the one
-//! exception table, and `every_infer_admitted_pair_evaluates` runs with no exception set at all - every
+//! SC-005 (card 555): `infer` refuses the nine unsupported `Cast` `(from, to)` pairs as a typed
+//! `ShapeError::CastUnsupported` so no graph naming one can be built; `cast_infer_refuses_the_nine_unevaluated_pairs`
+//! below checks that set, and `every_infer_admitted_pair_evaluates` runs with no exception set at all - every
 //! pair `infer` admits, this walk evaluates.
 //!
 //! Scope: every `OpKind` variant `Builder` exposes gets a row here, covering the dtype tuples that
@@ -570,7 +568,7 @@ fn all_gather_over_more_than_one_rank_is_refused() {
 /// Card 551a: `RandomUniform` and every `SampleToken` rule evaluate without panicking,
 /// return I32/F32 as `infer` declares, and agree with every `EvalOptions` combination (SC-001).
 /// Bit-exact correctness (ties, the non-finite flag, the Gumbel formula) is covered by the dedicated
-/// sampling-primitives suite (`poot-graph-plan`'s `sampler_bodies` tests and `pootc`'s
+/// sampling-primitives suite (`poot-graph-plan`'s sampler tests and `pootc`'s
 /// `import_run.rs` device rows); this corpus entry only proves every rule type-checks and evaluates.
 #[test]
 fn random_uniform_and_sample_token_evaluate() {
@@ -721,9 +719,7 @@ fn resume_appends_a_greedy_sample_head_and_keeps_state_unchanged() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Cast: the full dtype x dtype sweep, matching `infer`'s X9 refusal table exactly (card 555
-// deleted `resolve::REFUSED_CASTS`; the nine refused pairs now live in
-// `poot_graph_ir::OpKind::Cast::infer` as `REFUSED_AT_INFER` mirrors below).
+// Cast: the full dtype x dtype sweep, matching `infer`'s refusal table (`REFUSED_AT_INFER` below).
 // ---------------------------------------------------------------------------------------------
 
 /// A literal value of `dtype`'s own storage, for the one-element `x` constant each cast pair binds.
@@ -814,9 +810,9 @@ fn cast_infer_refuses_the_nine_unevaluated_pairs() {
 ///
 /// I8 is a packed byte-code carrier with no scalar `Builder` constant, so an I8 *source* can only be
 /// bound as a `Value::Packed` - never the plain one-element graph this sweep binds - and is
-/// skipped here; [`cast_i8_source_chain_rows_evaluate`] below covers the four I8-source pairs this
-/// card moved out of `REFUSED_CASTS` the way a real graph actually produces an I8 value (a prior
-/// `Cast(I32, I8)`), so the skip no longer leaves that whole source side untested (card 555).
+/// skipped here; [`cast_i8_source_chain_rows_evaluate`] below covers the four admitted I8-source
+/// pairs the way a real graph actually produces an I8 value (a prior `Cast(I32, I8)`), so the skip
+/// does not leave that source side untested (card 555).
 #[test]
 fn cast_sweeps_every_admitted_dtype_pair() {
     for &from in &DTYPES {
@@ -839,11 +835,10 @@ fn cast_sweeps_every_admitted_dtype_pair() {
     }
 }
 
-/// Card 555: the four I8-source cast pairs (`I8 -> {F32, BF16, F16, I32}`), moved out
-/// of `REFUSED_CASTS` by this card, with the I8 value produced inside the graph (`Cast(I32, I8)`),
-/// the only way a real graph ever binds one (a bound I8 *input* is a `Value::Packed`, not
-/// this dense carrier at all). `127`/`-3` are exact in every one of these dtypes, so each row's
-/// expected value is the literal integer back.
+/// Card 555: the four admitted I8-source cast pairs (`I8 -> {F32, BF16, F16, I32}`), with the I8
+/// value produced inside the graph (`Cast(I32, I8)`), the only way a real graph ever binds one (a
+/// bound I8 *input* is a `Value::Packed`, not this dense carrier at all). `127`/`-3` are exact in
+/// every one of these dtypes, so each row's expected value is the literal integer back.
 ///
 /// Mutation (recorded): in `walk.rs`'s `(I32 | I8, BF16 | F16)` arm, widen through `words[i] as f32`
 /// but skip the per-word X3 range fault loop (an always-succeeds `Ok` filter). Confirmed red: a fifth
@@ -1329,7 +1324,7 @@ fn movement_ops_match_the_literal_index_permutation_on_every_t_copy_lane() {
     );
 
     // Concat two [1,3] parts along axis 0 -> [2,3]: the literal index itself (0..6), since the two
-    // parts are tagged 0..3 and 3..6 (mirrors `expected_transpose`'s pre-transpose source).
+    // parts are tagged 0..3 and 3..6.
     let f32_c = ops::movement::concat(
         &[
             &tagged_f32(vec![1, 3]),

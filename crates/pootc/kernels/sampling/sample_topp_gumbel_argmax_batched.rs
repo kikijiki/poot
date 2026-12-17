@@ -34,7 +34,7 @@
 //!        skipping it would sample from the unrestricted min-p/top-k distribution, disagreeing with the
 //!        CPU sampler's top-1 cut.
 //!      - `0 < top_p < 1`: bisection.
-//!        a. `Z_trunc` = the exact two-limb quantized mass over `logit >= floor1`.
+//!        a. Z_trunc = the exact two-limb quantized mass over `logit >= floor1`.
 //!        b. `tp_thresh = round(top_p * Z_trunc)` (identical f32 arithmetic on GPU and CPU).
 //!        c. bisect `t_p` over `[floor1, max_logit]` (30 iterations): each iteration LDS-sums the
 //!           quantized mass over `logit >= mid`; if `mass_above >= tp_thresh` then `lo = mid`, else
@@ -179,8 +179,8 @@ pub fn sample_topp_gumbel_argmax_batched(
         // `floor1` and sample from the unrestricted min-p/top-k distribution.
         floor = max_logit;
     } else if top_p < 1.0f32 {
-        // Z_trunc: the exact quantized mass over the post-min-p/top-k set (logit >= floor1), as the
-        // (hi, lo) base-2^24 limbs `mass_limbs` describes, then the f32 `Z` the threshold is rounded from.
+        // Z_trunc: the exact quantized mass over the post-min-p/top-k set (logit >= floor1), as
+        // (hi, lo) base-2^24 limbs, then the f32 `Z` the threshold is rounded from.
         let mut z_hi = 0u32;
         let mut z_lo = 0u32;
         let mut jz = lane;

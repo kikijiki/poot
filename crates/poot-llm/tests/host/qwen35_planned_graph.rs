@@ -244,8 +244,7 @@ fn qwen35_wgpu_prepared_graph_holds_no_widened_embedding_table() {
         "no BF16 gather over the table may survive: SPIR-V cannot emit one"
     );
 
-    // No equation casts a vocabulary-sized value in either direction (the widening pass's `Gather`
-    // rule used to put a `Cast { to: BF16 }` on the retyped table, a 2.54 GB copy).
+    // No equation casts a vocabulary-sized value in either direction (avoiding a 2.54 GB cast copy).
     for eqn in prepared.eqns() {
         if !matches!(eqn.op, OpKind::Cast { .. }) {
             continue;
@@ -276,7 +275,6 @@ fn target(backend: Backend) -> Target {
     }
 }
 
-/// The three planner targets (the deleted exact route admitted the family on the CPU and wgpu only).
 /// The targets that report a binding single-buffer cap: wgpu's and ROCm's. PTX reports `u64::MAX`
 /// (a CUDA allocation is limited by the device's memory, not a per-buffer cap).
 fn capped_backends() -> [Backend; 2] {

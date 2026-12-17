@@ -45,6 +45,9 @@ pub enum NumericsProperty {
     Reassociating,
     /// Storage is narrowed (a dtype retype or a packed/quantized decode).
     Narrowing,
+    /// Activations are quantized to integer blocks (e.g. `Q8_1`), where a 1-ulp upstream f32 change can flip
+    /// a half-integer RNE tie by one quantization step (`1 / 127`).
+    QuantizingActivation,
 }
 
 impl NumericsProperty {
@@ -60,6 +63,7 @@ impl NumericsProperty {
             NumericsProperty::Unfused => Tier2Class::Unfused,
             NumericsProperty::Reassociating => Tier2Class::Reassociating,
             NumericsProperty::Narrowing => Tier2Class::NarrowStorage,
+            NumericsProperty::QuantizingActivation => Tier2Class::QuantizedActivation,
         }
     }
 }
@@ -79,6 +83,9 @@ pub enum Tier2Class {
     Reassociating,
     /// A pass narrowed storage: compare within the wider narrow-storage tolerance.
     NarrowStorage,
+    /// A pass quantized activations into integer blocks (`Q8_1`): compare within the quantized-activation
+    /// tolerance (`1.5e-2`), strictly looser than `NarrowStorage` without loosening `NarrowStorage`.
+    QuantizedActivation,
 }
 
 impl Tier2Class {
@@ -92,6 +99,7 @@ impl Tier2Class {
             Tier2Class::Unfused => 1e-4,
             Tier2Class::Reassociating => 1e-3,
             Tier2Class::NarrowStorage => 5e-3,
+            Tier2Class::QuantizedActivation => 1.5e-2,
         }
     }
 }
@@ -100,8 +108,12 @@ impl Tier2Class {
 /// an elementwise op is float arithmetic (a real-device tier-2 class) or an exact-integer op (tier 1).
 fn implied_op_numerics(op: &OpKind, out_dtype: DType) -> NumericsProperty {
     // An op that declares its operand precision is classed by it, whatever the op itself implies: a narrowed
-    // operand moves a result by a narrow ulp when an upstream f32 ulp flips its rounding (`Tier2Class::NarrowStorage`).
+    // operand moves a result by a narrow ulp when an upstream f32 ulp flips its rounding (`Tier2Class::NarrowStorage`),
+    // and quantized activations can flip by one int8 step on an RNE tie (`Tier2Class::QuantizedActivation`).
     match op.operand_precision() {
+        Some(OperandPrecision::QuantizedActivation(_)) => {
+            return NumericsProperty::QuantizingActivation;
+        }
         Some(OperandPrecision::Narrow(_)) => return NumericsProperty::Narrowing,
         Some(OperandPrecision::Exact) | None => {}
     }
@@ -122,6 +134,7 @@ fn op_baseline_numerics(op: &OpKind, out_dtype: DType) -> NumericsProperty {
         // `AllReduce(Max)` is a cross-replica reduction on the unfused hardware baseline.
         OpKind::AllReduce { op: RedOp::Sum, .. } => NumericsProperty::Reassociating,
         OpKind::AllReduce { op: RedOp::Max, .. } => NumericsProperty::Unfused,
+        OpKind::QuantizeActivationQ8_1 => NumericsProperty::QuantizingActivation,
         OpKind::PackedDequant { .. }
         | OpKind::PackedContraction { .. }
         | OpKind::PackedRowGather { .. }
@@ -403,5 +416,75 @@ mod operand_precision_tests {
             .unwrap();
         let sampled_graph = b.finish(sampled).unwrap();
         assert_eq!(implied_numerics(&sampled_graph), NumericsProperty::Unfused);
+    }
+
+    /// FR-008: `QuantizingActivation` / `Tier2Class::QuantizedActivation` (`1.5e-2`) orders strictly
+    /// looser than `NarrowStorage` (`5e-3`), leaves all existing classes unchanged, and classifies
+    /// graphs containing `QuantizeActivationQ8_1` or `OperandPrecision::QuantizedActivation(Q8_1)`.
+    #[test]
+    fn quantized_activation_numerics_and_tier2_ordering() {
+        use crate::precision::{ActivationQuant, q8_1_row_words};
+        use poot_quant::{PackedWeight, WeightFormat};
+
+        assert!(Tier2Class::BitExact < Tier2Class::Unfused);
+        assert!(Tier2Class::Unfused < Tier2Class::Reassociating);
+        assert!(Tier2Class::Reassociating < Tier2Class::NarrowStorage);
+        assert!(Tier2Class::NarrowStorage < Tier2Class::QuantizedActivation);
+
+        assert_eq!(Tier2Class::BitExact.tolerance(), 0.0);
+        assert_eq!(Tier2Class::Unfused.tolerance(), 1e-4);
+        assert_eq!(Tier2Class::Reassociating.tolerance(), 1e-3);
+        assert_eq!(Tier2Class::NarrowStorage.tolerance(), 5e-3);
+        assert_eq!(Tier2Class::QuantizedActivation.tolerance(), 1.5e-2);
+        assert!(
+            Tier2Class::QuantizedActivation.tolerance() > Tier2Class::NarrowStorage.tolerance()
+        );
+        assert_eq!(
+            NumericsProperty::QuantizingActivation.tier2_class(),
+            Tier2Class::QuantizedActivation
+        );
+
+        let q8 = OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1);
+        assert_eq!(q8.fragment_dtype(), None);
+        assert_eq!(q8.stored_activation(), None);
+        assert_eq!(q8.to_string(), "quantized_activation(q8_1)");
+        assert_eq!(q8_1_row_words(32), 12);
+        assert_eq!(q8_1_row_words(64), 20);
+        assert_eq!(q8_1_row_words(256), 80);
+
+        let b = Builder::for_tests();
+        let x = b.constant("x", TensorType::f32(vec![2, 32])).unwrap();
+        let mut plan = b.append_plan(0).unwrap();
+        let qx = plan
+            .equation(
+                OpKind::QuantizeActivationQ8_1,
+                vec![crate::Atom::Value(x.id())],
+            )
+            .unwrap();
+        plan.declare_result(qx).unwrap();
+        let mut prepared = b.preflight_append(plan).unwrap();
+        let out = b.commit_append(&mut prepared).unwrap();
+        let q_graph = b.finish(out).unwrap();
+        assert_eq!(
+            implied_numerics(&q_graph),
+            NumericsProperty::QuantizingActivation
+        );
+        assert_eq!(
+            implied_numerics(&q_graph).tier2_class(),
+            Tier2Class::QuantizedActivation
+        );
+
+        let desc = PackedWeight::try_new(WeightFormat::Q4_0, [4, 32]).unwrap();
+        assert_eq!(
+            implied_op_numerics(
+                &OpKind::PackedContraction {
+                    descriptor: desc,
+                    rows: crate::op::ContractionRows::Blocks(1),
+                    precision: q8,
+                },
+                DType::F32
+            ),
+            NumericsProperty::QuantizingActivation
+        );
     }
 }

@@ -8,7 +8,7 @@
 //! store entry's own decode); nothing is decoded by test code. Model-free: no checkpoint is read.
 //!
 //! One extra row cuts the last expert (511) of a stacked IQ4_NL expert tensor at its real byte offset
-//! (`511 * 921600`, the stride the reader's per-expert expansion uses); the qwen38 loader test checks
+//! (`511 * 921600`, the stride the reader's per-expert expansion uses); the qwen4exp loader test checks
 //! that stride against the plan. The IQ2_XS and IQ3_XXS tensors (`blk.0` and `blk.2`
 //! `ffn_gate_exps`, four blocks per run) have the same extra row at `511 * 473600` and
 //! `511 * 627200`.

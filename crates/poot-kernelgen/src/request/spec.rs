@@ -5,8 +5,9 @@ use super::{
     DeltaChunkSpec, DenseTiledWeight, DeviceCaps, ELEMENTWISE_2D_WORKGROUP_SIZE, ElementKind,
     Epilogue, FragmentDtype, FragmentOperand, FusedInput, FusedKernel, GemvActivation,
     KernelGenError, LaneStorage, Layout, MovementSpec, OperandPrecision, PackedKernelSpec,
-    RowKernel, Rvalue, ScanSpec, Schedule, SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights,
-    StableRankSpec, Statement, Ty, WeightFormat, WeightLayout, WmmaDtype, WmmaShape, with,
+    PackedQ8_1Contraction, QuantizeActivationQ8_1Spec, RowKernel, Rvalue, ScanSpec, Schedule,
+    SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights, SiblingQ8_1Spec, StableRankSpec,
+    Statement, Ty, WeightFormat, WeightLayout, WmmaDtype, WmmaShape, with,
 };
 
 /// A launch: the total thread grid `[x, y, z]` and the optional read-only `u32` metadata buffer a body
@@ -76,6 +77,9 @@ pub struct BodyUse {
     /// Whether the body holds a [`Rvalue::SubgroupShuffleXor`], so the device must run subgroups of at least
     /// [`poot_kernel_ir::COLLECTIVE_LANES`] lanes.
     pub uses_shuffle: bool,
+    /// Whether the body holds a [`Rvalue::Dot4I8Signed`], so the device must expose
+    /// `ShaderFeatures::integer_dot_product`.
+    pub uses_integer_dot_product: bool,
 }
 
 /// Whether `ty` is, or is made of, a 64-bit float.
@@ -141,6 +145,10 @@ impl BodyUse {
                 | Statement::WmmaMma { dtype, shape, .. }
                 | Statement::WmmaStore { dtype, shape, .. }
                 | Statement::WmmaZero { dtype, shape, .. } => FragmentUse { dtype, shape },
+                Statement::WmmaPackS8 { .. } => FragmentUse {
+                    dtype: WmmaDtype::S8,
+                    shape: WmmaShape::M16N16K16,
+                },
                 _ => continue,
             };
             if !fragments.contains(&used) {
@@ -162,12 +170,20 @@ impl BodyUse {
                         Statement::Assign(_, Rvalue::SubgroupShuffleXor { .. })
                     )
                 });
+        let uses_integer_dot_product =
+            body.blocks
+                .iter()
+                .flat_map(|block| &block.statements)
+                .any(|statement| {
+                    matches!(statement, Statement::Assign(_, Rvalue::Dot4I8Signed { .. }))
+                });
         Ok(Self {
             lds_bytes,
             workgroup: body.workgroup_size,
             fragments,
             uses_float64,
             uses_shuffle,
+            uses_integer_dot_product,
         })
     }
 }
@@ -383,6 +399,8 @@ pub enum KernelRequest {
     GreedyPick(GreedyPickSpec),
     /// One stage of the chunkwise `C = 64` UT/WY delta-rule scan pipeline.
     DeltaChunk(DeltaChunkSpec),
+    /// Quantize an activation tensor (`F32`/`BF16`/`F16`) into planar-row `I32` `Q8_1` blocks.
+    QuantizeActivationQ8_1(QuantizeActivationQ8_1Spec),
 }
 
 impl KernelRequest {
@@ -397,6 +415,11 @@ impl KernelRequest {
             _ => None,
         };
         let fragments = matches!(contraction, Some(Schedule::FragmentTiled { .. }))
+            || matches!(
+                self,
+                Self::Contraction(ContractionSpec::PackedQ8_1(spec))
+                    if spec.schedule.uses_fragments()
+            )
             || match self {
                 Self::Attention(spec) => spec.uses_fragments(),
                 Self::AttentionRows(rows) => rows.spec.uses_fragments(),
@@ -478,6 +501,27 @@ impl KernelRequest {
                     ),
                 }
             }
+            Self::Contraction(ContractionSpec::PackedQ8_1(packed)) => {
+                let epilogue = packed
+                    .epilogue
+                    .as_ref()
+                    .map_or_else(String::new, |epilogue| {
+                        format!(":epilogue{}", epilogue.steps.len())
+                    });
+                let shape = match packed.meta.as_slice() {
+                    [k, n, ..] => format!("{k}x{n}"),
+                    _ => "?".to_string(),
+                };
+                format!(
+                    "contraction:packed_q8_1:{:?}:{:?}:{}:{shape}{epilogue}",
+                    packed.format,
+                    packed.rows,
+                    packed.schedule.label()
+                )
+            }
+            Self::Contraction(ContractionSpec::SiblingQ8_1(spec)) => {
+                format!("contraction:sibling_q8_1:{:?}:k{}", spec.format, spec.k)
+            }
             Self::Contraction(spec) => format!("contraction:{}", spec.form()),
             other => other.family().to_string(),
         }
@@ -512,7 +556,8 @@ impl KernelRequest {
             | Self::ExpertGroup(_)
             | Self::BlockTopK(_)
             | Self::StableRank(_)
-            | Self::GreedyPick(_) => LaunchOwnership::OwnsLaunch,
+            | Self::GreedyPick(_)
+            | Self::QuantizeActivationQ8_1(_) => LaunchOwnership::OwnsLaunch,
         }
     }
 
@@ -522,6 +567,10 @@ impl KernelRequest {
         match self {
             Self::Row(RowSpec::Fused { kernel, .. }) => kernel.side_outputs.len(),
             Self::Contraction(ContractionSpec::SiblingGemv(spec)) => match &spec.mode {
+                SiblingGemvMode::Separate { ns, .. } => ns.len().saturating_sub(1),
+                SiblingGemvMode::Combined { .. } => 0,
+            },
+            Self::Contraction(ContractionSpec::SiblingQ8_1(spec)) => match &spec.mode {
                 SiblingGemvMode::Separate { ns, .. } => ns.len().saturating_sub(1),
                 SiblingGemvMode::Combined { .. } => 0,
             },
@@ -548,6 +597,7 @@ impl KernelRequest {
             Self::BlockTopK(_) => "block_top_k",
             Self::StableRank(_) => "stable_rank",
             Self::GreedyPick(_) => "greedy_pick",
+            Self::QuantizeActivationQ8_1(_) => "quantize_activation_q8_1",
         }
     }
 }
@@ -970,6 +1020,12 @@ pub enum ContractionSpec {
     /// ([`crate::aie_contraction_schedule`]). Only [`crate::serialized_schedule`] builds it: it is one thread's
     /// loop nest over operands that arrive in the unit's blocks, with no launch of a thread grid.
     AieFragment(AieFragmentContraction),
+    /// A `Q8_1` quantized-activation integer contraction over a raw packed-block weight
+    /// ([`PackedQ8_1Contraction`], POOT-1762).
+    PackedQ8_1(PackedQ8_1Contraction),
+    /// Horizontal `Q8_1` sibling contraction (`M == 1`) over `S` (`2..=8`) integer packed weights sharing one
+    /// `Q8_1` activation vector ([`SiblingQ8_1Spec`], POOT-1762).
+    SiblingQ8_1(SiblingQ8_1Spec),
 }
 
 /// How one run of an AIE core's matrix-unit contraction loads its starting accumulator and stores its result.
@@ -1057,9 +1113,11 @@ impl ContractionSpec {
             | Self::DenseGemv { .. }
             | Self::DenseTiled(_)
             | Self::Packed(_)
+            | Self::PackedQ8_1(_)
             | Self::Indexed(_) => true,
             Self::AttnScoresVGemv { .. }
             | Self::SiblingGemv(_)
+            | Self::SiblingQ8_1(_)
             | Self::Accumulate { .. }
             | Self::AieScalarTransposed { .. }
             | Self::AieFragment(_) => false,
@@ -1074,8 +1132,10 @@ impl ContractionSpec {
             Self::AttnScoresVGemv { .. } => "attn_scores_v_gemv",
             Self::DenseTiled(_) => "dense_tiled",
             Self::Packed(_) => "packed",
+            Self::PackedQ8_1(_) => "packed_q8_1",
             Self::Indexed(_) => "indexed",
             Self::SiblingGemv(_) => "sibling_gemv",
+            Self::SiblingQ8_1(_) => "sibling_q8_1",
             Self::Accumulate { .. } => "accumulate",
             Self::AieScalarTransposed { .. } => "aie_scalar_transposed",
             Self::AieFragment(_) => "aie_fragment",

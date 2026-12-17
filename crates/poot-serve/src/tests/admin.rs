@@ -394,8 +394,9 @@ fn rate_limiter_evicts_stale_keys_but_not_a_live_one() {
     assert!(windows.contains_key("live"));
 }
 
-/// Card 222: `batch_engine_loop`/`batch_engine_loop_rocm` discarded the terminal `Done` send result and always bumped `requests_completed`, counting a disconnected client's request as completed rather than cancelled.
-/// `record_terminal` is the shared card-051 decision the four call sites route through: a delivered `Done` (send_ok=true) is a completion, an undelivered one (send_ok=false, receiver dropped) is a cancellation.
+/// Card 222 / card 051: `record_terminal` is the shared decision all terminal paths route through:
+/// a delivered `Done` (`send_ok=true`) increments completions, while an undelivered one
+/// (`send_ok=false`, receiver dropped) counts as a cancellation.
 /// Reverting a call site to an unconditional `requests_completed.fetch_add` would make the `send_ok=false` case assert `requests_completed == 1` and fail.
 #[test]
 fn record_terminal_delivered_is_completed_undelivered_is_cancelled() {

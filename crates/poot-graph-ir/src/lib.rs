@@ -59,7 +59,9 @@ pub use op::{
     random_uniform_at,
 };
 pub use packed_source::{PackedSourceName, packed_source_type, packed_stack_source_type};
-pub use precision::{FragmentDtype, MatmulPrecision, OperandPrecision};
+pub use precision::{
+    ActivationQuant, FragmentDtype, MatmulPrecision, OperandPrecision, q8_1_row_words,
+};
 pub use range::{IndexRange, RangeFacts, ValueBound, value_ranges};
 pub use slot_map::{ForwardSlotMap, SlotMapError};
 pub use types::{DTypeClass, DTypeClassExt, Operands, Scalar, TensorType};

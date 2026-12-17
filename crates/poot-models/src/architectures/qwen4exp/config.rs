@@ -880,8 +880,7 @@ const HF_GATE: HyperNames = HyperNames {
     down_inject: None,
 };
 
-/// The HF checkpoint's names. The routed experts' layout is the store's to decide
-/// ([`expert_moe_names`]).
+/// The HF checkpoint's names. The routed experts' layout is the store's to decide.
 const HF_NAMES: Names = Names {
     embed: "model.language_model.embed_tokens.weight",
     head: "lm_head",

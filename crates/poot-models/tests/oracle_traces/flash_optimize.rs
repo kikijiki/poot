@@ -1,11 +1,5 @@
-//! Masked decode decomposition-correctness checks (`Model::trace` graphs only, no poot-graph-plan pass
-//! involved).
-//!
-//! Card 626: the `optimize`/dispatch-count/pass-fusion tests that used to live here moved to
-//! `poot-graph-plan/tests/flash_optimize_pass_soundness.rs` with the passes themselves - poot-eval
-//! must never depend on poot-graph-plan (its own architecture test). Card 557: tracers no longer
-//! emit the flash ops, so the "flash trace equals decomposed trace" checks that were here are that
-//! file's pass-soundness rows (the pass forms the op from the traced chain).
+//! Masked decode decomposition-correctness checks (`Model::trace` graphs only, no `poot-graph-plan`
+//! pass involved). Pass-fusion equivalence checks live in `tests/flash_optimize_pass_soundness.rs`.
 
 use poot_models::model::LogitRows;
 

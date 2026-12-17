@@ -112,6 +112,8 @@ fn expectations() -> Vec<(&'static str, Vec<Admits>)> {
         ("packed_dequant", rigid(2)),
         ("packed_contraction", rigid(3)),
         ("packed_contraction", rigid(3)),
+        ("packed_contraction", rigid(2)),
+        ("quantize_activation_q8_1", vec![OtherFloats]),
         ("packed_row_gather", rigid(3)),
         ("dense_contraction bf16", rigid(2)),
         ("dense_contraction f32", rigid(2)),

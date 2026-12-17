@@ -6,7 +6,6 @@ pub mod gguf;
 pub mod lora;
 pub mod packed_safetensors;
 
-// New split modules
 mod config;
 mod dtype;
 mod error;
@@ -25,7 +24,6 @@ pub use {
     plan::build_store,
 };
 
-// Re-export helper functions from dtype for internal use
 pub(crate) use dtype::{checked_header_end, parse_dtype, tensor_fault};
 
 #[cfg(test)]

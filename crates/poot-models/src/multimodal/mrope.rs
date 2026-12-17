@@ -11,9 +11,8 @@ use crate::components::dims::{ConfigField, Fields};
 use crate::model::{ConfigReason, ModelError};
 use crate::registry::RawConfig;
 
-/// The largest position exactly mirrored by `poot_eval::Tensor`'s f32 compatibility payload.
-/// The authoritative I32 payload can represent more, but the CPU oracle still reads gather indices
-/// through that mirror, so accepting a larger host position would make source verification lossy.
+/// Maximum mRoPE position representable exactly in f32 (`2^24`). Positions past this bound lose
+/// unit precision when converted to f32 for rotary phase evaluation.
 pub(crate) const MAX_EXACT_MROPE_POSITION: usize = 1 << 24;
 
 /// Which kind of visual input a placeholder span carries.

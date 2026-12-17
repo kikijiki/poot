@@ -536,11 +536,8 @@ mod tests {
         }
     }
 
-    /// Card 626 deleted `plan_native_state_commit`, the production executors' own
-    /// re-planning entry point: `state_commit_from_aliases` (the live `compile` path) reads the aliasing of
-    /// the plans `plan_graph` computed instead of planning each equation again. This module's fixtures want
-    /// "plan a graph and derive its state-commit plan" in one call, so this plans each equation here
-    /// (test-only) and routes the plans' aliasing through the real production function instead of
+    /// Test-only helper: plans each equation and routes the plans' aliasing through
+    /// `state_commit_from_aliases` (the live `compile` path).
     /// restating `commit_from_roots`'s logic a second time.
     fn commit_for_test(
         g: &Graph,

@@ -177,11 +177,11 @@ fn emit_find_next_valid_block(
 /// 3-barrier overlapped key-block loop for `StagePipeline::DoubleAsync`:
 /// - Prologue commits `K[first_blk] -> K_ARRAY`.
 /// - Each iteration:
-///   1. `AsyncWaitGroup { max_pending: 0 }` + Barrier 1 (`K[blk]` ready; previous `V_ARRAY`/`P_ARRAY` finished);
-///   2. `S = Q @ K[blk]^T`, score/mask, publish row maxima -> `RED_ARRAY`, Barrier 2 (`K_ARRAY` free);
-///   3. compute `m_new`/`alpha`, stage `P -> P_ARRAY`, publish sums -> `RED_SUM_ARRAY`, rescale `acc_o`,
-///      synchronously transpose `V[blk] -> V_ARRAY`, issue `AsyncCopyGlobalToLds` for `K[blk + 1] -> K_ARRAY`
-///      + `AsyncCommitGroup`, Barrier 3 (`P_ARRAY`/`V_ARRAY`/`RED_SUM_ARRAY` visible; `cp.async` stays in flight);
+///   1. `AsyncWaitGroup { max_pending: 0 }` + Barrier 1 (`K[blk]` ready; previous `v_array_dedicated`/`P_ARRAY` finished);
+///   2. `S = Q @ K[blk]^T`, score/mask, publish row maxima -> `RED_ARRAY`, Barrier 2 (`KV_ARRAY` free);
+///   3. compute `m_new`/`alpha`, stage `P -> P_ARRAY`, publish sums -> `red_sum_array`, rescale `acc_o`,
+///      synchronously transpose `V[blk] -> v_array_dedicated`, issue `AsyncCopyGlobalToLds` for `K[blk + 1] -> KV_ARRAY`
+///      + `AsyncCommitGroup`, Barrier 3 (`P_ARRAY`/`v_array_dedicated`/`red_sum_array` visible; `cp.async` stays in flight);
 ///   4. `acc_o += P @ V[blk]` overlapped with `K[blk + 1]`, update `L_ARRAY`/`M_ARRAY`.
 /// - Exit: `AsyncWaitGroup { max_pending: 0 }` + post-loop barrier publishing final `L_ARRAY`.
 pub(super) fn emit_double_async_walk(c: &mut Cfg, walk: &BlockWalk<'_>, acc_o: &mut Acc) {

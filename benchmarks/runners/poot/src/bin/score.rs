@@ -4,7 +4,7 @@
 //! `scripts/kv-drift/compare.py`).
 //!
 //!   poot-score --model <dir|gguf> (--tokens <ids.txt> | --text <file>) --start <S> [--top 20] [--greedy 64]
-//!              [--mtp 0] [--backend ptx] [--kv-dtype f16|bf16|f32] --out <json>
+//!              [--mtp 0] [--backend ptx] [--kv-dtype f16|bf16|f32] [--matmul-precision exact|narrow|q8_1] --out <json>
 //!
 //! `ids.txt` holds whitespace-separated token ids (the ones `llama-perplexity --save-all-logits` wrote into its
 //! reference, see `scripts/flash-next-correctness/compare.py`); `--text` encodes a file with the checkpoint's own
@@ -35,8 +35,8 @@ use poot_llm::driver::capacity::{
 use poot_llm::driver::error::DriverError;
 use poot_llm::driver::{
     open_executor, AdmittedKvLayout, BackendChoice, Conversation, DraftPolicy, Driver,
-    DriverOptions, EntrySuffix, GenerateRequest, LoadOptions, ModelHandle, PreparedSetLimits,
-    ServingShapes,
+    DriverOptions, EntrySuffix, GenerateRequest, LoadOptions, MatmulPrecision, ModelHandle,
+    PreparedSetLimits, ServingShapes,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::model::KvDtype;
@@ -55,6 +55,7 @@ struct Args {
     model: PathBuf,
     sequence: Sequence,
     kv_dtype: Option<KvDtype>,
+    matmul_precision: Option<MatmulPrecision>,
     start: usize,
     top: usize,
     greedy: usize,
@@ -64,11 +65,12 @@ struct Args {
 }
 
 /// Every flag takes a value. Anything else is an error: a typo (`--gredy 0`) must not run with the default.
-const FLAGS: [&str; 10] = [
+const FLAGS: [&str; 11] = [
     "--model",
     "--tokens",
     "--text",
     "--kv-dtype",
+    "--matmul-precision",
     "--start",
     "--top",
     "--greedy",
@@ -78,8 +80,11 @@ const FLAGS: [&str; 10] = [
 ];
 
 fn parse_args() -> anyhow::Result<Args> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from(mut rest: impl Iterator<Item = String>) -> anyhow::Result<Args> {
     let mut values = std::collections::HashMap::new();
-    let mut rest = std::env::args().skip(1);
     while let Some(flag) = rest.next() {
         anyhow::ensure!(
             FLAGS.contains(&flag.as_str()),
@@ -115,6 +120,14 @@ fn parse_args() -> anyhow::Result<Args> {
         kv_dtype: values
             .get("--kv-dtype")
             .map(|name| name.parse::<KvDtype>())
+            .transpose()?,
+        matmul_precision: values
+            .get("--matmul-precision")
+            .map(|name| {
+                MatmulPrecision::parse(name).with_context(|| {
+                    format!("--matmul-precision {name:?}: expected exact, narrow, or q8_1")
+                })
+            })
             .transpose()?,
         start: take("--start")?.parse().context("--start")?,
         top: number("--top", 20)?,
@@ -216,6 +229,7 @@ fn main() -> anyhow::Result<()> {
             max_retained_bytes: NonZeroU64::new(8 << 30).expect("nonzero"),
         },
         kv_dtype: args.kv_dtype,
+        matmul_precision: args.matmul_precision,
         hidden_window: draft.carry_window(),
         draft,
         ..DriverOptions::generation(capacity, wanted)
@@ -296,6 +310,7 @@ fn main() -> anyhow::Result<()> {
         "adapter": device.adapter,
         "driver": device.driver,
         "kv_dtype": driver.kv_dtype().as_str(),
+        "matmul_precision": driver.matmul_precision().as_str(),
         "prefill_chunk": fitted.chunk.get(),
         "weights_bytes": weights_bytes,
         "host_memory_kib": {
@@ -328,7 +343,7 @@ mod tests {
     use super::*;
     use poot_model_rows::qwen4_35b_a3b::SparseSet;
     use poot_models::model::{LogitRows, StepShape, StepSpec};
-    use poot_models::test_support::families::qwen38::finetune_fixture;
+    use poot_models::test_support::families::qwen4exp::finetune_fixture;
 
     /// POOT-1736: `qwen4exp` sets `prefill_granule = 1` while `index_blocks` carries
     /// `StateRole::Blocked { ratio: 4 }`, so `(tokens + greedy) % 4 != 0` must round `capacity` up
@@ -363,5 +378,41 @@ mod tests {
                 poot_llm::driver::serving_trace_limits(small_cap),
             )
             .expect("aligned capacity with unaligned prefill chunk traces cleanly");
+    }
+
+    #[test]
+    fn parse_args_accepts_matmul_precision_and_rejects_unknown_value() {
+        let base = |policy: &str| {
+            [
+                "--model",
+                "/m/model.gguf",
+                "--tokens",
+                "/m/ids.txt",
+                "--start",
+                "24",
+                "--matmul-precision",
+                policy,
+                "--out",
+                "/m/out.json",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+            .into_iter()
+        };
+        assert_eq!(
+            parse_args_from(base("q8_1")).unwrap().matmul_precision,
+            Some(MatmulPrecision::QuantizedActivation)
+        );
+        assert_eq!(
+            parse_args_from(base("narrow")).unwrap().matmul_precision,
+            Some(MatmulPrecision::Narrow)
+        );
+        assert_eq!(
+            parse_args_from(base("exact")).unwrap().matmul_precision,
+            Some(MatmulPrecision::Exact)
+        );
+        let err = parse_args_from(base("fp8")).err().unwrap().to_string();
+        assert!(err.contains("expected exact, narrow, or q8_1"), "{err}");
     }
 }

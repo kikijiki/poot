@@ -110,9 +110,7 @@ fn i32_literal_word_table_is_one_semantics() {
     );
 }
 
-/// the exact lane no longer admits I32 `Add`/`Mul`/`Reshape` only as a gather address. An
-/// `Add` whose result is the graph output (card 383 refused it as `NonIndexArithmetic::Observable`)
-/// evaluates to the wrapped words.
+/// Exact I32 `Add` whose result is the graph output evaluates to the wrapped I32 words.
 #[test]
 fn exact_i32_add_published_as_the_output_evaluates_to_wrapped_words() {
     let builder = Builder::for_tests();

@@ -498,6 +498,7 @@ fn unsupported(op: &OpKind) -> Capability {
         | OpKind::FusedRow(_)
         | OpKind::SideOutput { .. }
         | OpKind::PackedDequant { .. }
+        | OpKind::QuantizeActivationQ8_1
         | OpKind::PackedContraction { .. }
         | OpKind::PackedRowGather { .. }
         | OpKind::ContractionEpilogue { .. }

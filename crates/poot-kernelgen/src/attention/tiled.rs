@@ -1520,7 +1520,7 @@ impl StageKeys {
     }
 }
 
-/// The most bytes one lane holds in flight in [`stage_strided`]: 8 f32 or 16 two-byte elements. Measured on the bank's
+/// The most bytes one lane holds in flight in [`stage_strided_tile`]: 8 f32 or 16 two-byte elements. Measured on the bank's
 /// `prefill-attention-8192` fragment cell (ROCm, gfx1151, POOT-1440): 16 two-byte loads in flight are 10% faster than
 /// 4, where 16 f32 loads are 12% slower than 4.
 const STAGE_BYTES: usize = 32;
@@ -1651,16 +1651,16 @@ impl Strided {
 /// `vec_lanes` contiguous columns per slot (`vec_lanes` in `{4, 2, 1}`), and packing pairs of 16-bit fragment
 /// elements into `Ty::U32` LDS words when `tile.packed_u32` holds.
 ///
-/// For `StageOrder::AlongColumns`, LDS is contiguous along columns (`Q`, `K`, `K_shared`, and scalar `V`):
+/// For `StageOrder::AlongColumns`, LDS is contiguous along columns (`Q`, `K`, shared `K`, and scalar `V`):
 /// `tile.major == X` puts `(row, col)` at `row * stride + (lds_col_offset + col)`, while `tile.major == K`
 /// puts scalar `Q`/`K` at `col * stride + row` and scalar `V` (`rows` keys x `width` channels, `k = row, x = col`)
-/// at `row * stride + col` (handled by `lds_k_is_row`).
+/// at `row * stride + col` (handled by `LdsAxes::DepthIsRow`).
 /// For `StageOrder::AlongRows` (fragment `V`, `[channel][key]`), each lane stages `batch` consecutive keys per
 /// column-group (`batch` even when `tile.packed_u32`), packing consecutive key pairs into `Ty::U32` words.
 /// Which logical staging axis (`row` vs `col`) corresponds to the product's reduction depth `k` in `staged_word`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LdsAxes {
-    /// Columns are the contraction depth (`Q`, `K`, `K_shared`: `k = col`, `x = row`).
+    /// Columns are the contraction depth (`Q`, `K`, shared `K`: `k = col`, `x = row`).
     DepthIsCol,
     /// Rows are the contraction depth (`V`: `k = row`, `x = col`).
     DepthIsRow,

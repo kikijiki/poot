@@ -98,7 +98,9 @@ pub use fused::{
 pub use helpers::{BodyLimits, Layout, WeightLayout};
 pub use microtile::{FragmentTile, LaneRows, MicroCols, StagePipeline};
 pub use packed::{
-    PackedKernelOp, PackedKernelSpec, PackedRunSharing, packed_gemv_body_cost, packed_run_sharing,
+    PackedKernelOp, PackedKernelSpec, PackedQ8_1Contraction, PackedRunSharing, Q8_1Schedule,
+    Q8_1Shape, QuantizeActivationQ8_1Spec, SiblingQ8_1Spec, packed_gemv_body_cost,
+    packed_run_sharing,
 };
 pub use precision::dense_value_bits;
 #[cfg(any(test, feature = "test-support"))]

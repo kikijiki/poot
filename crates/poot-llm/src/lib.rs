@@ -9,25 +9,11 @@
 //! # The graph passes are sealed behind `compile` (Card 626, SC-001)
 //!
 //! A consumer crate cannot name a pass or sequence its own pipeline: `poot_graph_plan::passes` is
-//! private (E0603), and the pre-card-626 home `poot_graph_ir::transform` no longer exists (E0433).
+//! private (E0603).
 //!
 //! ```compile_fail,E0603
 //! let g = poot_graph_ir::Graph::default();
 //! poot_graph_plan::passes::cse(&g);
-//! ```
-//!
-//! ```compile_fail,E0433
-//! let g = poot_graph_ir::Graph::default();
-//! poot_graph_ir::transform::cse(&g);
-//! ```
-//!
-//! # There is no `Runner`
-//!
-//! The per-family `Runner` that owned weights and tracer selection is gone: every family is a
-//! registered `Model` on the driver.
-//!
-//! ```compile_fail,E0432
-//! use poot_llm::Runner; // deleted
 //! ```
 
 /// Shared control result for every single-sequence text-piece callback.

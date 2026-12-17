@@ -1,9 +1,7 @@
 //! The CPU oracle's operation semantics: one function per (op, dtype), grouped by op family.
 //!
-//! Every evaluation walk (the dense walk, the storage-aware walk, the exact-I32 lane and the BF16
-//! table) calls these functions instead of restating an op's arithmetic in its own arm, so two walks
-//! cannot disagree about what an op computes. A walk still decides which operands
-//! it admits and which carrier it publishes; the arithmetic lives here.
+//! The unified evaluator walk (`walk.rs`) delegates every op's arithmetic here, keeping carrier
+//! dispatch and publication in the walk and the per-op semantics in one place.
 
 pub(crate) mod cast;
 pub(crate) mod collective;
@@ -19,7 +17,8 @@ pub(crate) mod reduce;
 pub(crate) mod sampling;
 
 pub(crate) use packed::{
-    evaluate_packed_dequant, evaluate_packed_indexed, evaluate_packed_row_gather,
+    evaluate_packed_blocks_q8_1, evaluate_packed_dequant, evaluate_packed_indexed,
+    evaluate_packed_indexed_q8_1, evaluate_packed_row_gather, evaluate_quantize_activation_q8_1,
     packed_components, packed_row_ids, packed_stack_components,
 };
 
@@ -35,12 +34,8 @@ pub(crate) fn i32_lane<'a>(t: &'a HostTensor, op: &'static str) -> Result<&'a [i
     })
 }
 
-/// Row-major element count of `shape`, refusing an overflowing product. One lane-neutral helper
-/// (554c, 554d): `tensor::checked_numel` and `exact_bf16::checked_numel`
-/// used to restate this with their own typed overflow, so the dense
-/// walk's I32 `Binary`/`Select` shape overflow used to come back mislabeled as one lane's error, with
-/// a bogus equation id (`EvalError::Unsupported { eqn: 0, .. }`); the typed, eqn-free
-/// `EvalError::ElementCountOverflow` names the real defect instead.
+/// Row-major element count of `shape`, refusing an overflowing product with the typed, eqn-free
+/// [`EvalError::ElementCountOverflow`].
 pub(crate) fn element_count(shape: &[usize]) -> Result<usize, EvalError> {
     shape
         .iter()

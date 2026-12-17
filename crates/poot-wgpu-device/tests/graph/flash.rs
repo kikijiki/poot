@@ -193,8 +193,8 @@ fn attention_decode_matches_cpu() {
 /// output are rescaled between passes: a kernel that skipped the rescale, or walked only its first pass, passes
 /// only a fixture one pass covers. The key count is derived from that pass: a probe of the row's shape is
 /// planned on the device, the row takes three and a half of its passes (the last one partial), and the planned
-/// row is checked to still need at least three. The rows: decode at `B = 1` (64 wide), decode at D = 512 (the
-/// head width SPIR-V used to refuse), batched decode at `B = 4` (D = 128) and a causal prefill (D = 64, the
+/// row is checked to still need at least three. The rows: decode at `B = 1` (64 wide), decode at D = 512,
+/// batched decode at `B = 4` (D = 128) and a causal prefill (D = 64, the
 /// tiled schedule), each against the CPU oracle with a mask that hides a different tail per batch row.
 ///
 /// Mutation: in `attention/tiled.rs`, end the key-block walk after its first block (`count_to` over
@@ -1570,10 +1570,7 @@ fn synthesized_tiled_gemm_matches_cpu_over_partial_tiles() {
 /// The mask is a real ALiBi mask (visibility plus `-slope[h]*(pos-t)`) and every head has a different slope, so a kernel that
 /// dropped the head stride would score every head with head 0's row. The final per-path assertion pins that: the per-head GPU
 /// result must differ from a SEPARATE graph, statically typed with a broadcast (`Hm=1`) mask and bound to head 0's row,
-/// run on the same q/k/v. Card 531c: this used to substitute a smaller mask tensor into the per-head graph at runtime,
-/// which the planner (still typed `Hm=Hq` from the graph's static shape) indexed with per-head strides — an out-of-bounds
-/// read that the old silently-erased `Assert` hid. Comparing two properly-typed graphs instead keeps the same coverage
-/// without relying on undefined behavior.
+/// run on the same q/k/v (card 531c: using two properly-typed graphs avoids substituting a mismatched mask size).
 #[test]
 fn flash_per_head_alibi_mask_gpu_matches_cpu() {
     use poot_graph_ir::Builder;

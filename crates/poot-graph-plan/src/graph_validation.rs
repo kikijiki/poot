@@ -1,7 +1,12 @@
 //! Graph-structure, execution-lane, and validation-packet admission checks.
 
 use crate::Capability;
-use poot_graph_ir::{ValidationPacketLayout, ValueId};
+use crate::compile::{ExpertIdsError, ExpertIdsGap};
+use crate::passes as transform;
+use poot_graph_ir::{
+    Atom, ContractionRows, ExpertRows, Graph, IndexRange, OpKind, ValidationPacketLayout, ValueId,
+    value_ranges,
+};
 
 /// One graph value copied into the canonical validation packet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,4 +49,76 @@ pub(crate) fn flash_mask_per_head(mask_shape: &[usize], hq: usize) -> Result<boo
             heads: hq,
         })
     }
+}
+
+/// Refuse every indexed contraction of `g` whose ids are not proven in `[0, E)` (POOT-1119), by the ranges
+/// and guard witnesses the graph itself carries.
+///
+/// The ids consumers of an input graph are `IndexedMatMul` (`[x, w, ids]`, `E` the extent of `w`) and
+/// `PackedContraction { rows: Indexed { experts } }` (`[x, ids, carriers..]`). A `ContractionEpilogue` over an
+/// indexed head is built by the fuse pass after this check from one of those two, never traced.
+pub(crate) fn refuse_unproven_expert_ids(g: &Graph) -> Result<(), ExpertIdsError> {
+    let facts = value_ranges(g);
+    for eqn in g.eqns() {
+        let (ids, experts) = match (&eqn.op, eqn.inputs.as_slice()) {
+            (
+                OpKind::IndexedMatMul {
+                    rows: ExpertRows::PerRow,
+                    ..
+                },
+                [_, Atom::Value(weight), Atom::Value(ids)],
+            ) => (*ids, g.aval(*weight).shape.first().copied().unwrap_or(0)),
+            (
+                OpKind::PackedContraction {
+                    rows:
+                        ContractionRows::Indexed {
+                            experts,
+                            rows: ExpertRows::PerRow,
+                        },
+                    ..
+                },
+                [_, Atom::Value(ids), ..],
+            ) => (*ids, *experts),
+            (
+                OpKind::IndexedMatMul { .. }
+                | OpKind::PackedContraction {
+                    rows: ContractionRows::Indexed { .. },
+                    ..
+                },
+                [_, _, Atom::Value(_)] | [_, Atom::Value(_), ..],
+            ) => continue,
+            (
+                OpKind::IndexedMatMul { .. }
+                | OpKind::PackedContraction {
+                    rows: ContractionRows::Indexed { .. },
+                    ..
+                },
+                operands,
+            ) => {
+                unreachable!(
+                    "equation {}: {} has operands {operands:?}; infer gives its weight and ids a rank, \
+                 so a literal there fails validation",
+                    eqn.out,
+                    eqn.op.name()
+                )
+            }
+            _ => continue,
+        };
+        let proven = facts[ids].unwrap_or(IndexRange::I32);
+        let refusal = |gap| ExpertIdsError {
+            eqn: eqn.out,
+            op: eqn.op.name(),
+            ids,
+            experts,
+            proven,
+            gap,
+        };
+        if !IndexRange::below(experts).is_some_and(|valid| proven.within(&valid)) {
+            return Err(refusal(ExpertIdsGap::OutOfRange));
+        }
+        if let Some(guard) = transform::first_unobserved_clamp(g, &facts, ids) {
+            return Err(refusal(ExpertIdsGap::UnobservedGuard { guard }));
+        }
+    }
+    Ok(())
 }

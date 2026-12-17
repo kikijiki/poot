@@ -1,5 +1,5 @@
 //! A GEMM kernel in ordinary Rust: `c[M,N] = a[M,K] @ b[K,N]`, one thread per output element, with div/rem
-//! index math and a `for k in 0..K` accumulation loop (kernelgen's `matmul_batched` shape).
+//! index math and a `for k in 0..K` accumulation loop (kernelgen's `matmul_batched_dt` shape).
 
 #![crate_type = "lib"]
 use poot_kernel_intrinsics::thread_index_x;

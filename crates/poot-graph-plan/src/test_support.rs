@@ -1,10 +1,8 @@
 //! Planner and GPU-target fixtures with no production caller, for the planner, executor and device tests
 //! across the workspace (card 671: dead under the strict dead-pub rule, a test reference is never a use).
 //!
-//! ADR-0113: test-only predicates (the old `is_tiled_gemm`) had no production caller at all (production
-//! routes through this crate's private `_in` twins) and were deleted. `per_eqn_plans_outside_compile`
-//! reads this crate's private state (a crate-private thread-local counter) and stays beside it (ADR-0113
-//! point 2).
+//! ADR-0113: `per_eqn_plans_outside_compile` reads this crate's private thread-local counter and
+//! stays beside it (ADR-0113 point 2).
 
 use std::sync::Arc;
 

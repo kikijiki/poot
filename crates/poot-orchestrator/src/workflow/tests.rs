@@ -732,8 +732,8 @@ fn runner_build_refuses_when_cargo_reports_no_artifact_for_this_package() {
 
 /// SC-001: `run` pins its image tag to a digest before any run row or pod exists; the run records the digest
 /// reference, the pods are created from it, and the sweep command exports its digest, so the `env.json` the
-/// sweep writes names the image that ran. Mutation: `pin_run_image` returns `a` unpinned, or `sweep_command`
-/// drops `POOT_BENCH_IMAGE_DIGEST`, and this goes red. `sweep` refuses a run whose image is still a tag.
+/// sweep writes names the image that ran. Mutation: `pin_run_image` returns `a` unpinned, or the sweep
+/// command drops `POOT_BENCH_IMAGE_DIGEST`, and this goes red. `sweep` refuses a run whose image is still a tag.
 /// A tag the registry refuses to resolve ends the run before it starts, and a run whose image is a tag
 /// names no digest to record.
 #[test]

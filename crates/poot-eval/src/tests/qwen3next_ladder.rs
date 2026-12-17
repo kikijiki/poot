@@ -1,5 +1,4 @@
-//! Card 158 ArgTopK tie regression (the collapse-repro ladder and the qwen2 mixed K-quant reference this
-//! file used to carry were deleted with the quant-producer tracers, card 545a).
+//! Card 158 ArgTopK tie regression.
 
 use crate::{EvalOptions, Value, eval};
 use poot_graph_ir::Builder;
@@ -13,8 +12,8 @@ use std::collections::HashMap;
 /// The GPU kernel `arg_top_k_dt` (fed by `moe_grouped_prep`'s `ArgTopK` in the L>1 prefill path) inverted
 /// rank->expert-id with a sum one-hot (`acc = sum_ee ee*eq(rank[ee], r)`), correct only when rank is a
 /// permutation. When two experts share a rank r<k (256-expert router logits hit f32 ties), the sum added both
-/// ids, giving an id that can exceed E and index the expert weight buffer of the router's consumer (at the
-/// time, the now-deleted `indexed_matmul_dequant`) out of bounds (prefill device loss). Decode (`moe_sparse`)
+/// ids, giving an id that can exceed E and index the expert weight buffer of the router's consumer
+/// out of bounds (prefill device loss). Decode (`moe_sparse`)
 /// inverts the rank (`out[rank[i]]=i`, last-wins), always
 /// in range. `arg_top_k_dt` now uses the same last-wins select as the eval oracle `arg_top_k`. This test
 /// checks that the old sum goes OOB on ties and that the fixed select equals the eval oracle and stays in

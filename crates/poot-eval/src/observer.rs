@@ -37,8 +37,7 @@ pub trait EvalObserver {
     }
 
     /// An equation's value, right after it was computed, before the walk's publication gate runs
-    /// (card 537's `POOT_DEBUG_NAN` successor): a tap sees every intermediate even when the gate later
-    /// refuses to publish anything.
+    /// (card 537): a tap sees every intermediate even when the gate later refuses to publish anything.
     fn value(&mut self, eqn: usize, out: ValueId, value: &Value) {
         let _ = (eqn, out, value);
     }

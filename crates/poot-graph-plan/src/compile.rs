@@ -44,8 +44,8 @@ use poot_graph_ir::analysis::{
     implied_numerics,
 };
 use poot_graph_ir::{
-    Atom, BoundaryId, ContractionRows, EditError, Eqn, ExpertRows, Export, Graph, IndexRange,
-    MatmulPrecision, OpKind, Slot, ValueId, ValueTable, value_ranges,
+    Atom, BoundaryId, EditError, Eqn, Export, Graph, IndexRange, MatmulPrecision, OpKind, Slot,
+    ValueId, ValueTable, value_ranges,
 };
 use poot_target::{Backend, DeviceCaps, Queried, StepWidths, TargetId};
 use poot_tensor::DType;
@@ -645,76 +645,7 @@ pub struct ExpertIdsError {
     pub gap: ExpertIdsGap,
 }
 
-/// Refuse every indexed contraction of `g` whose ids are not proven in `[0, E)` (POOT-1119), by the ranges
-/// and guard witnesses the graph itself carries.
-///
-/// The ids consumers of an input graph are `IndexedMatMul` (`[x, w, ids]`, `E` the extent of `w`) and
-/// `PackedContraction { rows: Indexed { experts } }` (`[x, ids, carriers..]`). A `ContractionEpilogue` over an
-/// indexed head is built by the fuse pass after this check from one of those two, never traced.
-fn refuse_unproven_expert_ids(g: &Graph) -> Result<(), ExpertIdsError> {
-    let facts = value_ranges(g);
-    for eqn in g.eqns() {
-        // `g.validate()` (run by `compile` before the adapters and this check, and by the adapter itself)
-        // infers every equation, and `OpKind::infer` gives each of these operands a rank (w rank 3, ids
-        // rank 1), so none of them is a literal.
-        // A grouped contraction reads the grouping of its ids, not the ids. `compile` forms it (`group_expert_rows`)
-        // from a per-row contraction this check has already proven; an `ExpertGroup` itself takes any id (an invalid
-        // one lands in its last bucket).
-        let (ids, experts) = match (&eqn.op, eqn.inputs.as_slice()) {
-            (
-                OpKind::IndexedMatMul {
-                    rows: ExpertRows::PerRow,
-                    ..
-                },
-                [_, Atom::Value(weight), Atom::Value(ids)],
-            ) => (*ids, g.aval(*weight).shape.first().copied().unwrap_or(0)),
-            (
-                OpKind::PackedContraction {
-                    rows:
-                        ContractionRows::Indexed {
-                            experts,
-                            rows: ExpertRows::PerRow,
-                        },
-                    ..
-                },
-                [_, Atom::Value(ids), ..],
-            ) => (*ids, *experts),
-            (
-                OpKind::IndexedMatMul { .. }
-                | OpKind::PackedContraction {
-                    rows: ContractionRows::Indexed { .. },
-                    ..
-                },
-                [_, _, Atom::Value(_)] | [_, Atom::Value(_), ..],
-            ) => continue,
-            (OpKind::IndexedMatMul { .. } | OpKind::PackedContraction { .. }, operands) => {
-                unreachable!(
-                    "equation {}: {} has operands {operands:?}; infer gives its weight and ids a rank, \
-                 so a literal there fails validation",
-                    eqn.out,
-                    eqn.op.name()
-                )
-            }
-            _ => continue,
-        };
-        let proven = facts[ids].unwrap_or(IndexRange::I32);
-        let refusal = |gap| ExpertIdsError {
-            eqn: eqn.out,
-            op: eqn.op.name(),
-            ids,
-            experts,
-            proven,
-            gap,
-        };
-        if !IndexRange::below(experts).is_some_and(|valid| proven.within(&valid)) {
-            return Err(refusal(ExpertIdsGap::OutOfRange));
-        }
-        if let Some(guard) = transform::first_unobserved_clamp(g, &facts, ids) {
-            return Err(refusal(ExpertIdsGap::UnobservedGuard { guard }));
-        }
-    }
-    Ok(())
-}
+use crate::graph_validation::refuse_unproven_expert_ids;
 
 impl From<ExpertIdsError> for CompileError {
     fn from(error: ExpertIdsError) -> Self {
@@ -1233,27 +1164,42 @@ pub(crate) fn run_passes(
             let declared = options.declare_precision;
             #[cfg(not(any(test, feature = "test-support")))]
             let declared = false;
-            transform::select_operand_precision(g, options.matmul_precision, units, |graph, eqn| {
-                if declared {
-                    return Ok(true);
-                }
-                let runs = planner::runs_on_matrix_unit(
-                    graph,
-                    eqn,
-                    target,
-                    &views,
-                    &limits,
-                    npu,
-                    options.register_feedback.as_ref(),
-                );
-                match runs {
-                    // A listing of every refusal keeps the matmul narrowed, so the planner refuses it there with
-                    // the unit's own cause, the error a compile stops with here.
-                    Err(PlanError::Refused(_)) if keep_refused_matmuls => Ok(true),
-                    runs => runs.map_err(CompileError::from),
-                }
-            })
+            transform::select_operand_precision(
+                g,
+                options.matmul_precision,
+                units,
+                |graph, eqn| {
+                    if declared {
+                        return Ok(true);
+                    }
+                    let runs = planner::runs_on_matrix_unit(
+                        graph,
+                        eqn,
+                        target,
+                        &views,
+                        &limits,
+                        npu,
+                        options.register_feedback.as_ref(),
+                    );
+                    match runs {
+                        // A listing of every refusal keeps the matmul narrowed, so the planner refuses it there with
+                        // the unit's own cause, the error a compile stops with here.
+                        Err(PlanError::Refused(_)) if keep_refused_matmuls => Ok(true),
+                        runs => runs.map_err(CompileError::from),
+                    }
+                },
+                |graph, eqn| {
+                    if declared {
+                        return Ok(true);
+                    }
+                    planner::runs_quantized_activation(graph, eqn, target, &limits)
+                        .map_err(CompileError::from)
+                },
+            )
         })?;
+        // POOT-1762 (FR-004, SC-003): deduplicate any shared Q8_1 activations across readers.
+        // No-op when the graph holds no Q8_1 equations (Exact / Narrow remain bit-identical).
+        pipeline.require("quantize_activations", transform::quantize_activations)?;
         // The detector's witnesses are new: admit them like every other witness, still on the unfused graph.
         if options.range_check {
             pipeline.require("check_f16_ranges", transform::check_f16_ranges)?;
@@ -1284,10 +1230,10 @@ pub(crate) fn run_passes(
                         })
                 },
                 // A pinned tiling (the calibration sweep) groups the rows at its own output tile, the one block it runs
-                // (POOT-1505): any other block would refuse the pin by `GroupedTileRows`.
-                |shapes| match options.tiling_pin {
-                    Some(pin) => Some(pin.output_tile().0),
-                    None => poot_kernelgen::RegisterTiling::grouped_block(shapes, caps),
+                // (POOT-1505): any other block would refuse the pin by `GroupedTileRows`. For Q8_1 grouped sites,
+                // choose a block admitted by `Q8_1Schedule`.
+                |member_eqns, shapes| {
+                    transform::choose_grouped_block(member_eqns, shapes, options.tiling_pin, caps)
                 },
             )
         })?;
@@ -2049,8 +1995,8 @@ mod tests {
     use crate::{Capability, Dispatch};
     use poot_graph_ir::analysis::Tier2Class;
     use poot_graph_ir::{
-        Builder, ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp, Scalar, Slot, StateRole,
-        TensorType,
+        Builder, ContractionRows, ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp, Scalar, Slot,
+        StateRole, TensorType,
     };
     use poot_kernelgen::{ContractionSpec, KernelRequest};
     use poot_tensor::DType;
@@ -2713,10 +2659,8 @@ mod tests {
         assert_eq!(per_eqn_plans_outside_compile(), before + 1);
     }
 
-    /// SC-002: a MiniMax-M2-shaped MoE gating reduce over axis 0 - the same shape
-    /// that planned on wgpu and refused on ROCm and PTX before Card 534a, because only wgpu's own
-    /// pre-compile preparation ran `lower_nonlast_reduces` - now compiles for every backend, since
-    /// `compile`'s own pipeline runs the legalization for all three. Mutation: comment out the
+    /// SC-002: a MiniMax-M2-shaped MoE gating reduce over axis 0 compiles for every backend because
+    /// `compile`'s own pipeline runs `lower_nonlast_reduces` for all three. Mutation: comment out the
     /// `lower_nonlast_reduces` `pipeline.run` line above; `AmdGcn`/`Nvptx` refuse with
     /// `Capability::NonLastAxisReduce` (confirmed by hand per ADR-0090, not committed here since a
     /// permanent red test would fail every other row in this module too).
@@ -3801,10 +3745,10 @@ mod tests {
         }
     }
 
-    /// SC-002: every cast the deleted `cast_authority` used to authorize, as a table. `range` is what
-    /// the analysis says; `authority` is what the authority said for the same graph. The two differ on
-    /// exactly the rows where the authority leant on a caller claim (the host-checked selector's
-    /// `expert_count`) or on a shape (a guard over arithmetic, a guard bound the claim never checked).
+    /// SC-002: every cast shape evaluated by value-range analysis vs caller-claimed bounds, as a
+    /// table. `range` is what the analysis proves; `authority` is what a caller-side claim would
+    /// say. The two differ on rows where only a caller claim (such as `expert_count`) or an
+    /// unproved guard shape existed without an in-graph bound.
     ///
     /// Mutation (never left in the tree): delete `refuse_unproven_i32_casts(g)?` from `compile`; every
     /// refused row compiles and this test goes red naming the row.
@@ -3850,8 +3794,8 @@ mod tests {
         // (row, authority's verdict, range analysis' verdict, graph)
         let mut rows: Vec<(&str, Verdict, Verdict, Verdict)> = Vec::new();
 
-        // HostCheckedSelector: `Cast(Gather(table, index))` of an I32 weight table. The authority took
-        // the caller's `expert_count`; nothing in the graph bounds the table.
+        // Host-checked selector: `Cast(Gather(table, index))` of an I32 weight table. Nothing in the
+        // graph bounds the table's values.
         let b = Builder::for_tests();
         let table = b
             .constant("table", TensorType::new(vec![3], DType::I32))
@@ -3887,7 +3831,7 @@ mod tests {
             verdict(&g),
         ));
 
-        // GuardedSelector over a Gather: the guard's range, however the table was produced.
+        // Guarded selector over a Gather: the guard's range holds however the table was produced.
         rows.push((
             "guarded selector over a weight table",
             Verdict::Proved,

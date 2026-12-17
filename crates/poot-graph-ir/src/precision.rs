@@ -19,7 +19,26 @@ const fn fragment_name(dtype: FragmentDtype) -> &'static str {
     }
 }
 
-/// How the two float operands of a contraction or attention product are read.
+/// The block quantization scheme an activation is quantized into for integer contraction.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ActivationQuant {
+    /// 32-element block: 32 round-to-nearest-even `int8` codes (`[-127, 127]`) plus binary16
+    /// `(d_x, s_32, s_lo16, s_hi16)` metadata in a 16-byte-aligned planar-row `I32` buffer.
+    Q8_1,
+}
+
+/// Number of `i32` words per row in the planar-row `Q8_1` activation buffer for contraction axis `k`.
+///
+/// `k` must be a multiple of 32. Plane 0 holds `8 * (k / 32)` words of packed signed `int8` codes
+/// (4 codes per little-endian word), followed by Plane 1 holding `2 * (k / 32)` metadata words
+/// (`(d_x, s_32)` and `(s_lo16, s_hi16)` as binary16 pairs), padded to a multiple of 4 words (16 bytes).
+pub const fn q8_1_row_words(k: usize) -> usize {
+    assert!(k.is_multiple_of(32), "q8_1_row_words requires k % 32 == 0");
+    let b = k / 32;
+    8 * b + (2 * b).div_ceil(4) * 4
+}
+
+/// How the two operands of a contraction or attention product are read.
 ///
 /// Products always accumulate in f32, in `k` order; the accumulator is never narrower.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -31,13 +50,17 @@ pub enum OperandPrecision {
     /// Every operand not already of the dtype is rounded to it (round to nearest even, non-saturating: an f32
     /// beyond the dtype's range becomes infinity) before the products.
     Narrow(FragmentDtype),
+    /// The activation is pre-quantized into `quant` blocks (planar-row `I32`) and contracted in integer
+    /// arithmetic against an integer block-quantized weight with per-sub-block float rescaling.
+    QuantizedActivation(ActivationQuant),
 }
 
 impl OperandPrecision {
-    /// The narrow dtype the operands are read as, `None` for [`OperandPrecision::Exact`].
+    /// The narrow dtype the operands are read as, `None` for [`OperandPrecision::Exact`] and
+    /// [`OperandPrecision::QuantizedActivation`].
     pub const fn fragment_dtype(self) -> Option<FragmentDtype> {
         match self {
-            Self::Exact => None,
+            Self::Exact | Self::QuantizedActivation(_) => None,
             Self::Narrow(dtype) => Some(dtype),
         }
     }
@@ -49,12 +72,12 @@ impl OperandPrecision {
 
     /// The dtype a contraction's activation may be stored in under this precision besides f32 (POOT-1448): the
     /// fragment dtype of a narrowed read, whose products read the activation in that dtype anyway, so a value
-    /// stored in it enters unrounded and the product is the same. `None` for an exact read, which needs the f32
-    /// value.
+    /// stored in it enters unrounded and the product is the same. `None` for an exact or quantized-activation
+    /// read (`QuantizedActivation` has its own `I32` planar-row buffer, never pre-rounded BF16/F16 storage).
     pub const fn stored_activation(self) -> Option<DType> {
         match self {
             Self::Narrow(dtype) => Some(fragment_storage_dtype(dtype)),
-            Self::Exact => None,
+            Self::Exact | Self::QuantizedActivation(_) => None,
         }
     }
 }
@@ -72,6 +95,9 @@ impl fmt::Display for OperandPrecision {
         match self {
             Self::Exact => f.write_str("exact"),
             Self::Narrow(dtype) => write!(f, "narrow({})", fragment_name(*dtype)),
+            Self::QuantizedActivation(ActivationQuant::Q8_1) => {
+                f.write_str("quantized_activation(q8_1)")
+            }
         }
     }
 }
@@ -86,6 +112,11 @@ pub enum MatmulPrecision {
     /// scale. An operand past f16's range is infinity and the step's logits are refused.
     #[default]
     Narrow,
+    /// Opt-in quantized-activation integer contractions (`q8_1`): eligible integer block-quantized packed
+    /// contractions quantize their activations to `Q8_1` and contract in integer arithmetic with per-sub-block
+    /// float rescaling where the target and cost model admit it; all other contractions and attention follow
+    /// [`Self::Narrow`].
+    QuantizedActivation,
 }
 
 impl MatmulPrecision {
@@ -97,6 +128,7 @@ impl MatmulPrecision {
         match self {
             Self::Exact => "exact",
             Self::Narrow => "narrow",
+            Self::QuantizedActivation => "q8_1",
         }
     }
 
@@ -105,6 +137,7 @@ impl MatmulPrecision {
         match raw {
             "exact" => Some(Self::Exact),
             "narrow" => Some(Self::Narrow),
+            "q8_1" => Some(Self::QuantizedActivation),
             _ => None,
         }
     }
@@ -113,7 +146,7 @@ impl MatmulPrecision {
     pub const fn operand_precision(self, dtype: FragmentDtype) -> OperandPrecision {
         match self {
             Self::Exact => OperandPrecision::Exact,
-            Self::Narrow => OperandPrecision::Narrow(dtype),
+            Self::Narrow | Self::QuantizedActivation => OperandPrecision::Narrow(dtype),
         }
     }
 }

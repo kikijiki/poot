@@ -1,8 +1,6 @@
-//! The one evaluator walk: bind, preflight every equation's admission, evaluate each in
-//! order, gate on the validation packet, publish. Replaces the five walks this crate used to carry
-//! (`eval_env_unchecked`, the storage walk, the one-equation bridge, the exact-I32 walk, the BF16
-//! table): one function, one environment (`Value`), admission decided only by an equation's own
-//! operands and observers as options (not separate walks).
+//! The one evaluator walk: bind, evaluate each equation in order, gate on the validation packet,
+//! publish. One function, one environment (`Value`), admission decided only by an equation's own
+//! operands and observers passed via [`EvalOptions`].
 
 use poot_tensor::{DType, HostData, HostTensor};
 use std::collections::HashMap;
@@ -44,7 +42,7 @@ impl<'a> EvalOptions<'a> {
         self
     }
 
-    /// Keep the full per-value environment on [`Evaluation::environment`] (replaces `eval_all`).
+    /// Keep the full per-value environment on [`Evaluation::environment`].
     pub fn keep_environment(mut self) -> Self {
         self.keep_environment = true;
         self
@@ -175,7 +173,7 @@ pub(crate) fn releases_after_each_equation(g: &Graph) -> Vec<Vec<ValueId>> {
 /// - for [`OpKind::SiblingContraction`] (`Separate`), sibling `index + 1` projected into its single-sibling
 ///   contraction or contraction epilogue over `[activation, W_{index+1}_sources.., extras_{index+1}..]`.
 ///
-/// The oracle evaluates the definition via `evaluate_composite`. `None` for any other equation, and for a
+/// The oracle evaluates the definition via `evaluate_equation`. `None` for any other equation, and for a
 /// projection the graph check would refuse.
 fn side_output_definition(g: &Graph, eqn: &Eqn) -> Option<Eqn> {
     let OpKind::SideOutput { index, .. } = eqn.op else {
@@ -498,15 +496,43 @@ fn evaluate_equation(
                 "the operand is not the result of a multi-output producer with this side output"
                     .into(),
         })?;
-        return evaluate_composite(g, &definition, env, idx, opts, decompositions);
+        return evaluate_equation(g, &definition, env, idx, opts, decompositions);
     }
     match eqn.op {
+        OpKind::QuantizeActivationQ8_1 => {
+            let x_id = match eqn.inputs[0] {
+                Atom::Value(id) => id,
+                Atom::Lit(_) => unreachable!("infer admits value operands only"),
+            };
+            let x = env_tensor(env, x_id, g.aval(x_id).dtype)?;
+            let out_elems = ops::element_count(&g.aval(eqn.out).shape)?;
+            opts.allocated(eqn.out, idx, DType::I32, out_elems.saturating_mul(4));
+            Ok(Value::Host(ops::evaluate_quantize_activation_q8_1(&x)?))
+        }
         OpKind::PackedDequant { descriptor } => {
             let owner = ops::packed_components(g, eqn, env, descriptor)?;
             let [out, k] = descriptor.shape();
             opts.allocated(eqn.out, idx, DType::F32, out * k * 4);
             Ok(Value::Host(ops::evaluate_packed_dequant(
                 owner, descriptor,
+            )?))
+        }
+        OpKind::PackedContraction {
+            descriptor,
+            rows: poot_graph_ir::ContractionRows::Blocks(blocks),
+            precision: OperandPrecision::QuantizedActivation(poot_graph_ir::ActivationQuant::Q8_1),
+        } => {
+            let x_id = match eqn.inputs[0] {
+                Atom::Value(id) => id,
+                Atom::Lit(_) => unreachable!("infer admits value operands only"),
+            };
+            let x = env_tensor(env, x_id, DType::I32)?;
+            let owner = ops::packed_components(g, eqn, env, descriptor)?;
+            let out_shape = g.aval(eqn.out).shape.clone();
+            let outputs = ops::element_count(&out_shape)?;
+            opts.allocated(eqn.out, idx, DType::F32, outputs.saturating_mul(4));
+            Ok(Value::Host(ops::evaluate_packed_blocks_q8_1(
+                &x, owner, blocks, &out_shape,
             )?))
         }
         OpKind::PackedContraction {
@@ -527,6 +553,18 @@ fn evaluate_equation(
             let out_shape = g.aval(eqn.out).shape.clone();
             let outputs: usize = out_shape.iter().product();
             opts.allocated(eqn.out, idx, DType::F32, outputs * 4);
+            if matches!(
+                precision,
+                OperandPrecision::QuantizedActivation(poot_graph_ir::ActivationQuant::Q8_1)
+            ) {
+                return Ok(Value::Host(ops::evaluate_packed_indexed_q8_1(
+                    &x,
+                    (&ids, rows),
+                    stack,
+                    &out_shape,
+                    eqn.out,
+                )?));
+            }
             Ok(Value::Host(ops::evaluate_packed_indexed(
                 &x,
                 (&ids, rows),
@@ -1434,8 +1472,13 @@ fn evaluate_dense(
         | OpKind::SideOutput { .. }
         | OpKind::PackedDequant { .. }
         | OpKind::PackedRowGather { .. }
+        | OpKind::QuantizeActivationQ8_1
         | OpKind::PackedContraction {
             rows: poot_graph_ir::ContractionRows::Indexed { .. },
+            ..
+        }
+        | OpKind::PackedContraction {
+            precision: OperandPrecision::QuantizedActivation(_),
             ..
         } => {
             unreachable!("handled before evaluate_dense in evaluate_equation")

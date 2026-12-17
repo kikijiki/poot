@@ -7,7 +7,7 @@
 //!
 //! SC-002: for each fixture, every step's replayed output (the entry's first step, which records
 //! then replays in one call, and every later pure-replay step) matches an independently-computed
-//! CPU oracle, within float tolerance (ADR-0101 tier 1).
+//! CPU oracle, within float tolerance (ADR-0101 tier 2).
 //!
 //! [`run_parity`] takes the oracle from the caller as a per-step callback (its `oracle` parameter; the
 //! [`scan`] and [`scan_schedule`] rows evaluate the CPU oracle themselves):
@@ -20,7 +20,7 @@
 //! hand: with `WgpuDevice::replay` mutated to drop its last recorded item, the old self-consistency
 //! check stayed green (false negative) while comparing against the oracle goes red.
 
-//! Card 607 adds the device-coverage fixtures the deleted ROCm probes carried, one module per family:
+//! Card 607 adds the device-coverage fixtures, one module per family:
 //! [`routing`] (`ArgTopK` partial workgroups, tied MoE routing), [`alibi`] (ALiBi over the computed
 //! slope constant), [`attention`] (per-head ALiBi flash attention, multi-head and multi-query
 //! decode), [`packed`] (a packed linear per scheme and the
@@ -788,29 +788,20 @@ pub struct ConstFixture {
 }
 
 /// Compiles and runs `g` once through `exec` at `target`, then tears the entry and executable back
-/// down: the executor-contract replacement for the deleted `GpuExecutor::run` (Card 546b), for a
-/// test that builds its own graph and inputs rather than driving one of this crate's named fixtures.
-/// `consts` becomes a one-off [`WeightStore`] (built and loaded here, one entry per row); `slots`
-/// becomes the step's [`StepInputs`] via [`view`]. Splitting `g`'s old `HashMap<ValueId, Value>`
-/// bind into these two row sets is the only change a caller makes - the graph, its op lowering and
-/// its expected output are unchanged. For example:
+/// down, for a test that builds its own graph and inputs rather than driving one of this crate's
+/// named fixtures. `consts` becomes a one-off [`WeightStore`] (built and loaded here, one entry per
+/// row); `slots` becomes the step's [`StepInputs`] via [`view`]. For example:
 ///
 /// ```ignore
-/// // before (GpuExecutor, deleted):
-/// let mut gpu = poot_wgpu_device::GpuExecutor::new()?; // deleted
-/// let got = gpu.run(&g, &inputs)?; // inputs: HashMap<ValueId, poot_eval::Value>, Const rows and
-///                                  // Slot rows mixed together by ValueId.
-///
-/// // after (the executor contract, via this crate):
+/// // Via this crate over the executor contract:
 /// let device = poot_wgpu_device::WgpuDevice::new()?;
 /// let target = device.target();
 /// let mut exec: Box<dyn poot_executor::Executor> = Box::new(poot_executor::Engine::new(device));
 /// let got = poot_executor_parity::run_once(&mut *exec, target, &g, &consts, &slots)?;
-/// // consts: the old `inputs` rows at a `Storage::Const` id, each a `ConstFixture { name, tensor }`
-/// //         (`name` is that id's `meta.name`, the same name `inputs` was keyed by).
-/// // slots:  the old `inputs` rows at a `Storage::Slot` id, each a `StepFixture { key, tensor }`
-/// //         (`key` is that id's `meta.slot_key()`, as `slot_step_inputs` already builds for the
-/// //         production contract).
+/// // consts: each `Storage::Const` input as `ConstFixture { name, tensor }`
+/// //         (`name` is that input's `meta.name`).
+/// // slots:  each `Storage::Slot` input as `StepFixture { key, tensor }`
+/// //         (`key` is that input's `meta.slot_key()`).
 /// ```
 ///
 /// Single step, single entry: a test that needs more than one step (a decode loop, a prefill-then-

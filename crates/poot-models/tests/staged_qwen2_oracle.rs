@@ -221,7 +221,7 @@ fn weight_names(graph: &Graph) -> Vec<String> {
 /// POOT-747 placement half on the real qwen2 trace, host-only: the decode step cut after layer 0 and
 /// placed on two PTX devices compiles with no device. Stage 0 on device 0 reads the embedding and layer 0's weights,
 /// stage 1 on device 1 reads layers 1 and 2 and the head, every weight of the uncut graph is read by one
-/// of them, and each crossing value is one `PointToPoint` row from device 0 to device 1 with no link.
+/// of them, and each crossing value is one `Transfer` row from device 0 to device 1 with no link.
 ///
 /// Mutation: resolve the cut one layer late in `StageAssignment::from_sites` (`runs.runs.get(layer + 2)`):
 /// stage 0 then owns layer 1 and its weights, and the stage-0 weight set goes red.

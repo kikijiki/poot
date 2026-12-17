@@ -205,6 +205,3 @@ fn emit_nvptx_kernel_set() {
     }
     eprintln!("emitted NVPTX kernels to {}", dir.display());
 }
-
-// `private_array_rejected_on_spirv` moved to `array_sum_probe`'s own in-crate unit test (card 622:
-// `array_sum_probe` is this crate's own `#[cfg(test)]`-only kernel, no cross-crate caller).

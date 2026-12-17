@@ -380,7 +380,7 @@ pub(super) fn plan(
             )?;
             // card 059: base[POOL,..rest], src[N,..rest], inv[POOL] -> base. card 159 Inc3: a large pool
             // chunks by output-unit range (see `scatter_update_plan`) so a wide shared-pool KV write
-            // (gemma4-dense batched prefill) does not trip `poot-wgpu-device`'s display-watchdog `flush_work` cap
+            // (gemma4-dense batched prefill) does not trip `poot-wgpu-device`'s display-watchdog flush budget
             // on its own.
             scatter_update_plan(
                 site,

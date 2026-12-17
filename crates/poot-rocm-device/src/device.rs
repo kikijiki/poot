@@ -193,8 +193,7 @@ impl RocmDevice {
 }
 
 /// `grid[i] = ceil(threads[i] / workgroup[i]) * workgroup[i]`, `block[i] = workgroup[i]`: every AQL
-/// dispatch here is padded up to a whole number of workgroups per dimension (mirrors the pre-contract
-/// executor's `one_dimensional_launch`, generalized to all 3 dims). Every kernel body this crate
+/// dispatch here is padded up to a whole number of workgroups per dimension across all 3 dims. Every kernel body this crate
 /// dispatches carries its own `i < len` tail guard, so padded threads never read or write past a
 /// buffer's real length.
 fn padded_launch(threads: [u32; 3], workgroup: [u32; 3]) -> ((u32, u32, u32), (u32, u32, u32)) {

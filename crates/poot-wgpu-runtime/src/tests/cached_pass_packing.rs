@@ -218,10 +218,8 @@ fn grouped_cached_dependencies_bindings_grids_and_lifetime_gpu() {
     else {
         return;
     };
-    // Card 552 review N1: forcing per-dispatch attribution now requires real TIMESTAMP_QUERY support
-    // (unlike the deleted legacy label-keyed Profiler, which forced one pass per dispatch even
-    // without device-time collection). On hardware without TIMESTAMP_QUERY this control degrades to
-    // the same 1-pass grouping as `ctx` above.
+    // Card 552 review N1: forcing per-dispatch attribution requires real TIMESTAMP_QUERY support.
+    // On hardware without TIMESTAMP_QUERY this control degrades to the same 1-pass grouping as `ctx` above.
     let expected_passes = if control.timestamps_available() { 6 } else { 1 };
     let per_dispatch = dependency_chain(&control, expected_passes);
     arrays_equal(&grouped, &per_dispatch, "grouped versus per-dispatch");
@@ -427,11 +425,9 @@ fn grouped_cached_profile_empty_and_singleton_contract_gpu() {
         assert_eq!(after.dispatches - before.dispatches, 2);
         assert_eq!(after.submits - before.submits, 1);
         assert_eq!(after.native_submits - before.native_submits, 1);
-        // Card 552: unlike the deleted legacy label-keyed Profiler (which synced immediately inside
-        // the submit to read back per-dispatch device time), the typed device-timing path registers
-        // its map without polling (review F1/F3) - `submit_cached` itself never waits, timestamps or
-        // not; only an explicit `drain_device_timing` (not called here) or a later capacity drain
-        // would.
+        // Card 552: the typed device-timing path registers its map without polling (review F1/F3) -
+        // `submit_cached` itself never waits, timestamps or not; only an explicit `drain_device_timing`
+        // (not called here) or a later capacity drain would.
         assert_eq!(after.waits, before.waits);
         assert_eq!(
             ctx.download_f32(&x).unwrap(),

@@ -1,7 +1,7 @@
 //! SC-001: the parity table (`poot-executor-parity`, Card 546a) and the backend-neutral executor-coverage
 //! rows run on raw Vulkan through the executor contract, and every replayed step (the record-then-replay
 //! step and every later pure-replay step, including a repeat of the first step's inputs) matches the CPU
-//! oracle within tolerance (ADR-0101 tier 1). Mutation (SC-001): the caps the device reports must be the
+//! oracle within tolerance (ADR-0101 tier 2). Mutation (SC-001): the caps the device reports must be the
 //! physical device's; `large_grid.rs` is the row that turns red when they are not.
 //!
 //! The rows are the ROCm lane's (`poot-rocm-device/tests/parity.rs`, `executor_coverage.rs`) minus the ones
@@ -1044,4 +1044,81 @@ fn chunkwise_delta_rule_scan_matches_reference_on_vulkan() {
         return;
     };
     poot_executor_parity::scan::check_delta_rule_chunked_sc001(exec.as_mut(), target);
+}
+
+/// POOT-1762 (Vulkan): a `Q4_K` packed linear at `M = 32, K = 256, N = 64` compiled under
+/// `MatmulPrecision::QuantizedActivation` inserts `OpKind::QuantizeActivationQ8_1` and runs
+/// `OpSDot` (`SPV_KHR_integer_dot_product` with `PackedVectorFormat4x8Bit`) on raw Vulkan matching
+/// the CPU oracle under Vulkan validation. Mutation: skip `fix_sdot_packed_format`; Mesa RADV
+/// crashes in `radv_shader_spirv_to_nir` on `vkCreateComputePipelines`.
+#[test]
+fn q8_1_packed_contraction_matches_the_oracle_on_vulkan() {
+    use poot_eval::test_support::StepFixture;
+    use poot_graph_ir::test_support::packed_graphs::packed_linear;
+    use poot_graph_ir::{Builder, MatmulPrecision, OpKind, Slot, TensorType};
+    use poot_quant::WeightFormat;
+    use poot_quant::test_support::packed::prescribed_scale_payload;
+    use poot_quant::weights::{WeightEntry, WeightStore};
+    use std::sync::Arc;
+
+    let Some((mut exec, target)) = vulkan() else {
+        return;
+    };
+    let (m, n, k) = (32usize, 64usize, 256usize);
+    let payload = Arc::new(prescribed_scale_payload(WeightFormat::Q4_K, [n, k], 0x1762));
+    let mut store_builder = WeightStore::builder();
+    store_builder
+        .insert("layer", WeightEntry::Packed(payload.clone()))
+        .unwrap();
+    let store = store_builder.build();
+
+    let b = Builder::for_tests();
+    let x = b
+        .slot_named(Slot::Activation, "x", TensorType::f32(vec![m, k]))
+        .unwrap();
+    let y = packed_linear(&b, x, "layer", payload.weight(), None, None).unwrap();
+    let graph = b.finish(y).unwrap();
+    let key = graph.meta(x.id()).slot_key().unwrap().clone();
+    let make_x = |step: usize| {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ (step as u64 + 1);
+        let data: Vec<f32> = (0..m * k)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5) * 3.0
+            })
+            .collect();
+        HostTensor::f32(vec![m, k], data)
+    };
+    let fixture = Fixture {
+        name: "q8_1_packed_q4k_m32_vulkan",
+        graph,
+        store,
+        steps: vec![
+            vec![StepFixture {
+                key: key.clone(),
+                tensor: make_x(0),
+            }],
+            vec![StepFixture {
+                key,
+                tensor: make_x(1),
+            }],
+        ],
+    };
+
+    let policy = poot_executor_parity::Policy::declared(MatmulPrecision::QuantizedActivation);
+    let staged = poot_executor_parity::staged_under(exec.as_ref(), &fixture, target, policy);
+    let has_q8_1_quantize = staged.stages().any(|(_, _, program)| {
+        program
+            .planned()
+            .any(|(eqn, _)| matches!(eqn.op, OpKind::QuantizeActivationQ8_1))
+    });
+    assert!(
+        has_q8_1_quantize,
+        "expected Q8_1 packed linear at M={m}, K={k}, N={n} on Vulkan to emit QuantizeActivationQ8_1"
+    );
+
+    poot_executor_parity::precision::run_parity_declared(exec.as_mut(), target, &[fixture], policy)
+        .unwrap_or_else(|e| panic!("{e}"));
 }

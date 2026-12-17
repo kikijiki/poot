@@ -2,7 +2,7 @@
 
 use super::{
     DType, DTypeClass, DTypeClassExt, OperandPrecision, ShapeError, TensorType, arity,
-    stored_kv_reads_as,
+    reject_quantized_activation, stored_kv_reads_as,
 };
 
 /// The attributes of [`OpKind::SelectedAttention`](crate::OpKind::SelectedAttention).
@@ -68,6 +68,7 @@ impl SelectedAttentionAttrs {
     /// The layout `ins` (`[q, k, v, ids, pos]`) imply, or the typing error.
     pub fn layout(&self, ins: &[TensorType]) -> Result<SelectedAttentionLayout, ShapeError> {
         arity(ins, 5)?;
+        reject_quantized_activation("SelectedAttention", self.precision)?;
         let (q, k, v, ids, pos) = (&ins[0], &ins[1], &ins[2], &ins[3], &ins[4]);
         if self.ratio == 0 || self.k == 0 {
             return Err(ShapeError::SelectedAttention {

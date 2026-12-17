@@ -1,7 +1,7 @@
 //! Serving-surface rows on the counting fake executor (Card 735): entry counting, typed refusals,
 //! adapter identity, state residency. The device is a fake, so these rows read what reached the
-//! executor and what the driver published, never a token's value; token parity is
-//! `serving_device_tests`.
+//! executor and what the driver published, never a token's value; token parity is covered by the
+//! device test suites.
 
 use super::*;
 use crate::driver::RowSpeculation;
@@ -851,7 +851,7 @@ fn recurrent_rows_address_their_slots_and_a_readmitted_slot_zeroes_only_its_row(
 /// POOT-1074 SC-002: rows feeding different token counts cannot share a recurrent step (the shorter
 /// row's padding would fold into its state), so the driver runs one entry per feed width and returns
 /// the picks in row order. A dense model runs the same rows as one entry.
-/// Mutation: group by nothing (`same_width` always true); the recurrent model runs one entry and the
+/// Mutation: skip grouping by feed width; the recurrent model runs one entry and the
 /// row goes red.
 #[test]
 fn recurrent_rows_of_different_widths_run_as_one_entry_per_width() {

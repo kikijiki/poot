@@ -1,7 +1,8 @@
 use std::fmt::Write as _;
 
 use poot_kernel_ir::{
-    FragmentMajor, FragmentRole, FragmentTy, Operand, Ty, WmmaMat, WmmaShape, accumulator_map,
+    FragmentMajor, FragmentRole, FragmentTy, Operand, Ty, WmmaDtype, WmmaMat, WmmaShape,
+    accumulator_map,
 };
 
 use super::{
@@ -61,6 +62,23 @@ impl<'a> Emitter<'a> {
                 CodegenTarget::Nvptx | CodegenTarget::AmdGcn(_) | CodegenTarget::AieCore,
                 WmmaDtype::Bf16,
             ) => Ok(()),
+            (CodegenTarget::Nvptx, WmmaDtype::S8) => Ok(()),
+            (CodegenTarget::AmdGcn(arch), WmmaDtype::S8) => {
+                if arch.matrix_units().int8_m16n16k16().is_some() {
+                    Ok(())
+                } else {
+                    Err(EmitRefusal::IntMatrixUnsupported {
+                        target: self.target,
+                    }
+                    .into())
+                }
+            }
+            (CodegenTarget::SpirvVulkan | CodegenTarget::AieCore, WmmaDtype::S8) => {
+                Err(EmitRefusal::IntMatrixUnsupported {
+                    target: self.target,
+                }
+                .into())
+            }
             (CodegenTarget::SpirvVulkan, WmmaDtype::Bf16) => {
                 Err(EmitRefusal::Bf16FragmentOnSpirv.into())
             }
@@ -85,6 +103,7 @@ impl<'a> Emitter<'a> {
         let expected = match dtype {
             WmmaDtype::Bf16 => Ty::BF16,
             WmmaDtype::F16 => Ty::F16,
+            WmmaDtype::S8 => Ty::U32,
         };
         if *elem_ty == expected {
             Ok(())
@@ -120,18 +139,29 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), EmitError> {
         let elem_ty = self.body.workgroup_locals[array as usize].elem_ty.clone();
         match role {
+            FragmentRole::Matrix(_) if dtype == WmmaDtype::S8 => {
+                self.check_wmma_dtype_matches(&elem_ty, dtype)
+            }
             FragmentRole::Matrix(_) if elem_ty == Ty::U32 && stride.is_multiple_of(2) => Ok(()),
             FragmentRole::Matrix(_) => self.check_wmma_dtype_matches(&elem_ty, dtype),
-            FragmentRole::Accumulator => self.check_wmma_lds_accumulator_array(array),
+            FragmentRole::Accumulator => self.check_wmma_lds_accumulator_array(array, dtype),
         }
     }
 
-    /// An accumulator tile staged in LDS is f32 (`WmmaStoreLds` writes it, an accumulator `WmmaLoadLds`
-    /// reads it) or raw 32-bit words (`Ty::U32`) in an aliased scratch pool: any other element type would
-    /// convert silently or reinterpret bits.
-    pub(super) fn check_wmma_lds_accumulator_array(&self, array: u8) -> Result<(), EmitError> {
+    /// An accumulator tile staged in LDS is f32 (or i32 for `WmmaDtype::S8`), or raw 32-bit words
+    /// (`Ty::U32`) in an aliased scratch pool: any other element type would convert silently or
+    /// reinterpret bits.
+    pub(super) fn check_wmma_lds_accumulator_array(
+        &self,
+        array: u8,
+        dtype: WmmaDtype,
+    ) -> Result<(), EmitError> {
         let elem_ty = &self.body.workgroup_locals[array as usize].elem_ty;
-        if matches!(*elem_ty, Ty::F32 | Ty::U32) {
+        let ok = match dtype {
+            WmmaDtype::S8 => matches!(*elem_ty, Ty::I32 | Ty::U32),
+            WmmaDtype::F16 | WmmaDtype::Bf16 => matches!(*elem_ty, Ty::F32 | Ty::U32),
+        };
+        if ok {
             Ok(())
         } else {
             Err(EmitRefusal::AccumulatorArray {
@@ -186,6 +216,26 @@ impl<'a> Emitter<'a> {
     pub(super) fn fragment_llty(&self, fragment: FragmentTy) -> Result<String, EmitError> {
         self.wmma_check_target(fragment.dtype, fragment.shape)?;
         let is_acc = fragment.role == FragmentRole::Accumulator;
+        if fragment.dtype == WmmaDtype::S8 {
+            return match self.target {
+                CodegenTarget::AmdGcn(_) => Ok(if is_acc {
+                    "<8 x i32>".into()
+                } else {
+                    "<4 x i32>".into()
+                }),
+                CodegenTarget::Nvptx => Ok(if is_acc {
+                    "<8 x i32>".into()
+                } else {
+                    "<2 x i32>".into()
+                }),
+                CodegenTarget::SpirvVulkan | CodegenTarget::AieCore => {
+                    Err(EmitRefusal::IntMatrixUnsupported {
+                        target: self.target,
+                    }
+                    .into())
+                }
+            };
+        }
         match self.target {
             CodegenTarget::AmdGcn(_) => Ok(if is_acc {
                 "<8 x float>".into()
@@ -521,7 +571,7 @@ impl<'a> Emitter<'a> {
             CodegenTarget::SpirvVulkan => self.emit_wmma_load_coopmat(which, tile, stride, dst, w),
             CodegenTarget::AmdGcn(_) => {
                 self.require_amd_wmma()?;
-                self.emit_wmma_load_amdgcn(which, tile, stride, dst, w)
+                self.emit_wmma_load_amdgcn(which, dtype, tile, stride, dst, w)
             }
             CodegenTarget::Nvptx => {
                 let (ptr, _, addr) = self.element_ptr(tile, w)?;
@@ -530,18 +580,32 @@ impl<'a> Emitter<'a> {
                 } else {
                     format!("ptr addrspace({addr})")
                 };
-                self.emit_wmma_load_ab_scalar_nvptx(
-                    which,
-                    dtype,
-                    FragmentMajor::Row,
-                    NvptxStridedTile {
-                        ptr_ty: &ptr_ty,
-                        ptr: &ptr,
-                        stride,
-                    },
-                    dst,
-                    w,
-                )
+                if dtype == WmmaDtype::S8 {
+                    self.emit_wmma_load_ab_scalar_s8_nvptx(
+                        which,
+                        FragmentMajor::Row,
+                        StridedTile {
+                            ptr_ty: &ptr_ty,
+                            ptr: &ptr,
+                            stride,
+                        },
+                        dst,
+                        w,
+                    )
+                } else {
+                    self.emit_wmma_load_ab_scalar_nvptx(
+                        which,
+                        dtype,
+                        FragmentMajor::Row,
+                        StridedTile {
+                            ptr_ty: &ptr_ty,
+                            ptr: &ptr,
+                            stride,
+                        },
+                        dst,
+                        w,
+                    )
+                }
             }
             CodegenTarget::AieCore => self.emit_wmma_load_aie(tile, stride, dst, w),
         }
@@ -591,11 +655,32 @@ impl<'a> Emitter<'a> {
                 self.require_amd_wmma()?;
                 let elem_ty = &self.body.workgroup_locals[array as usize].elem_ty;
                 match role {
+                    FragmentRole::Matrix(which) if dtype == WmmaDtype::S8 => {
+                        let base_aligned = match base {
+                            Operand::Const(poot_kernel_ir::Constant::Usize(v)) => {
+                                v.is_multiple_of(4)
+                            }
+                            _ => true,
+                        };
+                        self.emit_wmma_load_ab_s8_amdgcn(
+                            which,
+                            major,
+                            StridedTile {
+                                ptr_ty: "ptr addrspace(3)",
+                                ptr: &ptr,
+                                stride,
+                            },
+                            stride.is_multiple_of(4) && base_aligned,
+                            dst,
+                            w,
+                        )
+                    }
                     FragmentRole::Matrix(which) => {
                         let mat_elem = if *elem_ty == Ty::U32 {
                             match dtype {
-                                poot_kernel_ir::WmmaDtype::F16 => "half",
-                                poot_kernel_ir::WmmaDtype::Bf16 => "bfloat",
+                                WmmaDtype::F16 => "half",
+                                WmmaDtype::Bf16 => "bfloat",
+                                WmmaDtype::S8 => unreachable!("handled above"),
                             }
                         } else {
                             &elem
@@ -610,8 +695,13 @@ impl<'a> Emitter<'a> {
                         )
                     }
                     FragmentRole::Accumulator => {
-                        let acc_elem = if *elem_ty == Ty::U32 { "float" } else { &elem };
+                        let acc_elem = if *elem_ty == Ty::U32 {
+                            Self::acc_elem_llty(dtype)
+                        } else {
+                            &elem
+                        };
                         self.emit_wmma_load_acc_amdgcn(
+                            dtype,
                             major,
                             stride,
                             AmdTilePtr::lds(&ptr, acc_elem),
@@ -624,6 +714,33 @@ impl<'a> Emitter<'a> {
             CodegenTarget::Nvptx => {
                 let (ptr, _) = self.lds_tile_ptr(array, base, w)?;
                 match role {
+                    FragmentRole::Matrix(which) if dtype == WmmaDtype::S8 => {
+                        let base_aligned = match base {
+                            Operand::Const(poot_kernel_ir::Constant::Usize(v)) => {
+                                v.is_multiple_of(4)
+                            }
+                            _ => true,
+                        };
+                        let k_contiguous = matches!(
+                            (which, major),
+                            (WmmaMat::A, FragmentMajor::Row) | (WmmaMat::B, FragmentMajor::Col)
+                        );
+                        if k_contiguous && stride.is_multiple_of(4) && base_aligned {
+                            self.emit_wmma_load_lds_ab_s8_nvptx(&ptr, stride, dst, w)
+                        } else {
+                            self.emit_wmma_load_ab_scalar_s8_nvptx(
+                                which,
+                                major,
+                                StridedTile {
+                                    ptr_ty: "ptr addrspace(3)",
+                                    ptr: &ptr,
+                                    stride,
+                                },
+                                dst,
+                                w,
+                            )
+                        }
+                    }
                     FragmentRole::Matrix(which) => {
                         let packed_u32 =
                             self.body.workgroup_locals[array as usize].elem_ty == Ty::U32;
@@ -650,7 +767,7 @@ impl<'a> Emitter<'a> {
                                 which,
                                 dtype,
                                 major,
-                                NvptxStridedTile {
+                                StridedTile {
                                     ptr_ty: "ptr addrspace(3)",
                                     ptr: &ptr,
                                     stride,
@@ -661,10 +778,13 @@ impl<'a> Emitter<'a> {
                         }
                     }
                     FragmentRole::Accumulator => self.emit_wmma_load_acc_nvptx(
+                        dtype,
                         major,
-                        "ptr addrspace(3)",
-                        &ptr,
-                        stride,
+                        StridedTile {
+                            ptr_ty: "ptr addrspace(3)",
+                            ptr: &ptr,
+                            stride,
+                        },
                         dst,
                         w,
                     ),
@@ -674,7 +794,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The lane id within its 32-lane NVPTX warp (`%laneid`, `0..32`).
-    fn nvptx_lane(&mut self, w: &mut String) -> String {
+    pub(super) fn nvptx_lane(&mut self, w: &mut String) -> String {
         self.declares
             .insert("declare i32 @llvm.nvvm.read.ptx.sreg.laneid()".into());
         let lane = self.fresh();
@@ -699,7 +819,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Convert an `i32` lane-local tile offset to `self.usize_llty()` (`i32` under `IndexWidth::U32`, else `i64`).
-    fn nvptx_i32_as_usize(&mut self, val: &str, w: &mut String) -> String {
+    pub(super) fn nvptx_i32_as_usize(&mut self, val: &str, w: &mut String) -> String {
         let us = self.usize_llty();
         if us == "i32" {
             val.to_string()
@@ -773,8 +893,9 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(), EmitError> {
         let elem_llty = match dtype {
-            poot_kernel_ir::WmmaDtype::F16 => "half",
-            poot_kernel_ir::WmmaDtype::Bf16 => "bfloat",
+            WmmaDtype::F16 => "half",
+            WmmaDtype::Bf16 => "bfloat",
+            WmmaDtype::S8 => unreachable!("S8 uses emit_wmma_load_lds_ab_s8_nvptx"),
         };
         let lane = self.nvptx_lane(w);
         let (outer, inner) = match major {
@@ -853,18 +974,19 @@ impl<'a> Emitter<'a> {
         which: WmmaMat,
         dtype: poot_kernel_ir::WmmaDtype,
         major: FragmentMajor,
-        tile: NvptxStridedTile<'_>,
+        tile: StridedTile<'_>,
         dst: Local,
         w: &mut String,
     ) -> Result<(), EmitError> {
-        let NvptxStridedTile {
+        let StridedTile {
             ptr_ty,
             ptr,
             stride,
         } = tile;
         let elem_llty = match dtype {
-            poot_kernel_ir::WmmaDtype::F16 => "half",
-            poot_kernel_ir::WmmaDtype::Bf16 => "bfloat",
+            WmmaDtype::F16 => "half",
+            WmmaDtype::Bf16 => "bfloat",
+            WmmaDtype::S8 => unreachable!("S8 uses emit_wmma_load_ab_scalar_s8_nvptx"),
         };
         let (group, tid2) = self.nvptx_acc_lane_parts(w);
         let us = self.usize_llty();
@@ -943,17 +1065,39 @@ impl<'a> Emitter<'a> {
         self.store_place(&Place::local(dst), &frag, "<4 x i32>", w)
     }
 
-    /// NVPTX accumulator load (`<8 x float>`) from `ptr` under [`poot_target::LaneMap::NvptxM16N8K16`],
-    /// tile layout `major`.
+    /// Accumulator element LLVM type (`"i32"` for `S8`, `"float"` for `F16`/`Bf16`).
+    fn acc_elem_llty(dtype: WmmaDtype) -> &'static str {
+        match dtype {
+            WmmaDtype::S8 => "i32",
+            WmmaDtype::F16 | WmmaDtype::Bf16 => "float",
+        }
+    }
+
+    /// Accumulator vector LLVM type (`"<8 x i32>"` for `S8`, `"<8 x float>"` for `F16`/`Bf16`).
+    fn acc_vec_llty(dtype: WmmaDtype) -> &'static str {
+        match dtype {
+            WmmaDtype::S8 => "<8 x i32>",
+            WmmaDtype::F16 | WmmaDtype::Bf16 => "<8 x float>",
+        }
+    }
+
+    /// NVPTX accumulator load (`<8 x float>` or `<8 x i32>`) from `tile` under
+    /// [`poot_target::LaneMap::NvptxM16N8K16`], tile layout `major`.
     fn emit_wmma_load_acc_nvptx(
         &mut self,
+        dtype: WmmaDtype,
         major: FragmentMajor,
-        ptr_ty: &str,
-        ptr: &str,
-        stride: u32,
+        tile: StridedTile<'_>,
         dst: Local,
         w: &mut String,
     ) -> Result<(), EmitError> {
+        let StridedTile {
+            ptr_ty,
+            ptr,
+            stride,
+        } = tile;
+        let elem_llty = Self::acc_elem_llty(dtype);
+        let vec_llty = Self::acc_vec_llty(dtype);
         let (group, tid2) = self.nvptx_acc_lane_parts(w);
         let us = self.usize_llty();
         let mut cur = "poison".to_string();
@@ -963,24 +1107,25 @@ impl<'a> Emitter<'a> {
             let addr = self.fresh();
             let _ = writeln!(
                 w,
-                "  {addr} = getelementptr float, {ptr_ty} {ptr}, {us} {offset_us}"
+                "  {addr} = getelementptr {elem_llty}, {ptr_ty} {ptr}, {us} {offset_us}"
             );
             let val = self.fresh();
-            let _ = writeln!(w, "  {val} = load float, {ptr_ty} {addr}, align 4");
+            let _ = writeln!(w, "  {val} = load {elem_llty}, {ptr_ty} {addr}, align 4");
             let next = self.fresh();
             let _ = writeln!(
                 w,
-                "  {next} = insertelement <8 x float> {cur}, float {val}, i32 {ev}"
+                "  {next} = insertelement {vec_llty} {cur}, {elem_llty} {val}, i32 {ev}"
             );
             cur = next;
         }
-        self.store_place(&Place::local(dst), &cur, "<8 x float>", w)
+        self.store_place(&Place::local(dst), &cur, vec_llty, w)
     }
 
     /// AMDGPU WMMA fragment load from a global tile.
     pub(super) fn emit_wmma_load_amdgcn(
         &mut self,
         which: poot_kernel_ir::WmmaMat,
+        dtype: WmmaDtype,
         tile: &Place,
         stride: u32,
         dst: Local,
@@ -988,6 +1133,20 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), EmitError> {
         let (base_ptr, elem_llty, addr) = self.element_ptr(tile, w)?;
         let gptr = self.wmma_generic_ptr(&base_ptr, addr, w);
+        if dtype == WmmaDtype::S8 {
+            return self.emit_wmma_load_ab_s8_amdgcn(
+                which,
+                FragmentMajor::Row,
+                StridedTile {
+                    ptr_ty: "ptr",
+                    ptr: &gptr,
+                    stride,
+                },
+                false,
+                dst,
+                w,
+            );
+        }
         self.emit_wmma_load_ab_amdgcn(
             which,
             FragmentMajor::Row,
@@ -999,7 +1158,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The lane id within its wave32 (`workitem.id.x & 31`).
-    fn amdgcn_lane(&mut self, w: &mut String) -> String {
+    pub(super) fn amdgcn_lane(&mut self, w: &mut String) -> String {
         self.declares
             .insert("declare i32 @llvm.amdgcn.workitem.id.x()".into());
         let lane_raw = self.fresh();
@@ -1127,10 +1286,11 @@ impl<'a> Emitter<'a> {
         (half, col)
     }
 
-    /// AMDGPU accumulator load: lane l's `<8 x float>` registers from `tile` under the declared
-    /// [`accumulator_map`], tile layout `major`.
+    /// AMDGPU accumulator load: lane l's `<8 x float>` or `<8 x i32>` registers from `tile` under the
+    /// declared [`accumulator_map`], tile layout `major`.
     pub(super) fn emit_wmma_load_acc_amdgcn(
         &mut self,
+        dtype: WmmaDtype,
         major: FragmentMajor,
         stride: u32,
         tile: AmdTilePtr<'_>,
@@ -1142,6 +1302,8 @@ impl<'a> Emitter<'a> {
             ptr,
             elem: elem_llty,
         } = tile;
+        let acc_elem = Self::acc_elem_llty(dtype);
+        let acc_vec = Self::acc_vec_llty(dtype);
         let (half, col) = self.amdgcn_acc_lane_parts(w);
         let us = self.usize_llty();
         let mut cur = "poison".to_string();
@@ -1159,15 +1321,14 @@ impl<'a> Emitter<'a> {
             let next = self.fresh();
             let _ = writeln!(
                 w,
-                "  {next} = insertelement <8 x float> {cur}, float {val}, i32 {i}"
+                "  {next} = insertelement {acc_vec} {cur}, {acc_elem} {val}, i32 {i}"
             );
             cur = next;
         }
-        self.store_place(&Place::local(dst), &cur, "<8 x float>", w)
+        self.store_place(&Place::local(dst), &cur, acc_vec, w)
     }
 
     /// Accumulator element read: `dst = acc[idx]` of this lane, under the declared [`accumulator_map`].
-    /// AMDGCN only: the other targets' fragment registers have no public layout.
     pub(super) fn emit_wmma_elem_read(
         &mut self,
         src: Local,
@@ -1176,10 +1337,16 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(), EmitError> {
         self.require_declared_fragment_layout("WmmaElemRead")?;
+        let dtype = match self.body.local_ty(src) {
+            Ty::Fragment(f) => f.dtype,
+            _ => WmmaDtype::F16,
+        };
+        let acc_elem = Self::acc_elem_llty(dtype);
+        let acc_vec = Self::acc_vec_llty(dtype);
         let (acc, _) = self.load_place(&Place::local(src), w)?;
         let v = self.fresh();
-        let _ = writeln!(w, "  {v} = extractelement <8 x float> {acc}, i32 {idx}");
-        self.store_place(&Place::local(dst), &v, "float", w)
+        let _ = writeln!(w, "  {v} = extractelement {acc_vec} {acc}, i32 {idx}");
+        self.store_place(&Place::local(dst), &v, acc_elem, w)
     }
 
     /// Accumulator element write: `acc[idx] = value` of this lane, under the declared [`accumulator_map`].
@@ -1191,14 +1358,20 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(), EmitError> {
         self.require_declared_fragment_layout("WmmaElemWrite")?;
+        let dtype = match self.body.local_ty(dst) {
+            Ty::Fragment(f) => f.dtype,
+            _ => WmmaDtype::F16,
+        };
+        let acc_elem = Self::acc_elem_llty(dtype);
+        let acc_vec = Self::acc_vec_llty(dtype);
         let (v, _) = self.operand(value, w)?;
         let (acc, _) = self.load_place(&Place::local(dst), w)?;
         let next = self.fresh();
         let _ = writeln!(
             w,
-            "  {next} = insertelement <8 x float> {acc}, float {v}, i32 {idx}"
+            "  {next} = insertelement {acc_vec} {acc}, {acc_elem} {v}, i32 {idx}"
         );
-        self.store_place(&Place::local(dst), &next, "<8 x float>", w)
+        self.store_place(&Place::local(dst), &next, acc_vec, w)
     }
 
     /// Element access names `(lane, element)`, which only a `Declared` fragment layout defines. AMDGCN gfx11
@@ -1246,6 +1419,9 @@ impl<'a> Emitter<'a> {
         operands: MmaOperands,
         w: &mut String,
     ) -> Result<(), EmitError> {
+        if dtype == WmmaDtype::S8 {
+            return self.emit_wmma_mma_s8_nvptx(operands, w);
+        }
         let MmaOperands {
             a,
             b,
@@ -1256,10 +1432,9 @@ impl<'a> Emitter<'a> {
         let (b_val, _) = self.load_place(&Place::local(b), w)?;
         let (c_val, _) = self.load_place(&Place::local(c), w)?;
         let (op_ty, intrin) = match dtype {
-            poot_kernel_ir::WmmaDtype::F16 => {
-                ("<2 x half>", "llvm.nvvm.mma.m16n8k16.row.col.f32.f32")
-            }
-            poot_kernel_ir::WmmaDtype::Bf16 => ("i32", "llvm.nvvm.mma.m16n8k16.row.col.bf16"),
+            WmmaDtype::F16 => ("<2 x half>", "llvm.nvvm.mma.m16n8k16.row.col.f32.f32"),
+            WmmaDtype::Bf16 => ("i32", "llvm.nvvm.mma.m16n8k16.row.col.bf16"),
+            WmmaDtype::S8 => unreachable!("handled above"),
         };
         let mut extract_ab = |src: &str| -> [String; 4] {
             std::array::from_fn(|i| {
@@ -1314,10 +1489,9 @@ impl<'a> Emitter<'a> {
         self.store_place(&Place::local(dst), &d_vec, "<8 x float>", w)
     }
 
-    /// AMDGPU WMMA MMA: `a`/`b` are already alloca'd as the raw-bits `<8 x i32>` fragment type; bitcast each
-    /// to the dtype-typed vector the intrinsic wants (`<16 x i16>` for bf16, `<16 x half>` for f16 - both
-    /// 256 bits, same as the `<8 x i32>` storage, so the bitcast is a pure reinterpret), call
-    /// `llvm.amdgcn.wmma.f32.16x16x16.<dtype>`, and store the `<8 x float>` result straight into `dst`.
+    /// AMDGPU WMMA MMA: `a`/`b` are already alloca'd as the raw-bits `<8 x i32>` fragment type for
+    /// f16/bf16 (or `<4 x i32>` for `S8`); bitcast f16/bf16 to the dtype-typed vector and call
+    /// `llvm.amdgcn.wmma.*`.
     pub(super) fn emit_wmma_mma_amdgcn(
         &mut self,
         dtype: poot_kernel_ir::WmmaDtype,
@@ -1330,19 +1504,32 @@ impl<'a> Emitter<'a> {
             accumulator: c,
             dst,
         } = operands;
-        let (op_ty, intrin) = match dtype {
-            poot_kernel_ir::WmmaDtype::Bf16 => (
-                "<16 x i16>",
-                "llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16",
-            ),
-            poot_kernel_ir::WmmaDtype::F16 => (
-                "<16 x half>",
-                "llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16",
-            ),
-        };
         let (a_raw, _) = self.load_place(&Place::local(a), w)?;
         let (b_raw, _) = self.load_place(&Place::local(b), w)?;
         let (c_val, _) = self.load_place(&Place::local(c), w)?;
+        if dtype == WmmaDtype::S8 {
+            let intrin = "llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32";
+            self.declares.insert(format!(
+                "declare <8 x i32> @{intrin}(i1 immarg, <4 x i32>, i1 immarg, <4 x i32>, <8 x i32>, i1 immarg)"
+            ));
+            let d = self.fresh();
+            let _ = writeln!(
+                w,
+                "  {d} = call <8 x i32> @{intrin}(i1 true, <4 x i32> {a_raw}, i1 true, <4 x i32> {b_raw}, <8 x i32> {c_val}, i1 false)"
+            );
+            return self.store_place(&Place::local(dst), &d, "<8 x i32>", w);
+        }
+        let (op_ty, intrin) = match dtype {
+            WmmaDtype::Bf16 => (
+                "<16 x i16>",
+                "llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16",
+            ),
+            WmmaDtype::F16 => (
+                "<16 x half>",
+                "llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16",
+            ),
+            WmmaDtype::S8 => unreachable!("handled above"),
+        };
         let a_vec = self.fresh();
         let _ = writeln!(w, "  {a_vec} = bitcast <8 x i32> {a_raw} to {op_ty}");
         let b_vec = self.fresh();
@@ -1374,9 +1561,9 @@ impl<'a> Emitter<'a> {
             CodegenTarget::SpirvVulkan => self.emit_wmma_store_coopmat(tile, stride, src, w),
             CodegenTarget::AmdGcn(_) => {
                 self.require_amd_wmma()?;
-                self.emit_wmma_store_amdgcn(tile, stride, src, w)
+                self.emit_wmma_store_amdgcn(dtype, tile, stride, src, w)
             }
-            CodegenTarget::Nvptx => self.emit_wmma_store_nvptx(tile, stride, src, w),
+            CodegenTarget::Nvptx => self.emit_wmma_store_nvptx(dtype, tile, stride, src, w),
             CodegenTarget::AieCore => self.emit_wmma_store_aie(tile, stride, src, w),
         }
     }
@@ -1384,6 +1571,7 @@ impl<'a> Emitter<'a> {
     /// NVPTX accumulator store to a global tile (row-major) under [`poot_target::LaneMap::NvptxM16N8K16`].
     pub(super) fn emit_wmma_store_nvptx(
         &mut self,
+        dtype: WmmaDtype,
         tile: &Place,
         stride: u32,
         src: Local,
@@ -1395,42 +1583,60 @@ impl<'a> Emitter<'a> {
         } else {
             format!("ptr addrspace({addr})")
         };
-        self.emit_wmma_store_acc_nvptx(FragmentMajor::Row, &ptr_ty, &ptr, stride, src, w)
+        self.emit_wmma_store_acc_nvptx(
+            dtype,
+            FragmentMajor::Row,
+            StridedTile {
+                ptr_ty: &ptr_ty,
+                ptr: &ptr,
+                stride,
+            },
+            src,
+            w,
+        )
     }
 
-    /// Store the NVPTX `<8 x float>` accumulator `src` to `ptr` in tile layout `major`, element `ev` of this
-    /// lane at its [`poot_target::LaneMap::NvptxM16N8K16`] coordinate.
+    /// Store the NVPTX accumulator (`<8 x float>` or `<8 x i32>`) `src` to `tile` in tile layout
+    /// `major`, element `ev` of this lane at its [`poot_target::LaneMap::NvptxM16N8K16`] coordinate.
     fn emit_wmma_store_acc_nvptx(
         &mut self,
+        dtype: WmmaDtype,
         major: FragmentMajor,
-        ptr_ty: &str,
-        ptr: &str,
-        stride: u32,
+        tile: StridedTile<'_>,
         src: Local,
         w: &mut String,
     ) -> Result<(), EmitError> {
+        let StridedTile {
+            ptr_ty,
+            ptr,
+            stride,
+        } = tile;
+        let elem_llty = Self::acc_elem_llty(dtype);
+        let vec_llty = Self::acc_vec_llty(dtype);
         let (src_val, _) = self.load_place(&Place::local(src), w)?;
         let (group, tid2) = self.nvptx_acc_lane_parts(w);
         let us = self.usize_llty();
         for ev in 0..accumulator_map::ELEMENTS_PER_LANE {
             let v = self.fresh();
-            let _ = writeln!(w, "  {v} = extractelement <8 x float> {src_val}, i32 {ev}");
+            let _ = writeln!(w, "  {v} = extractelement {vec_llty} {src_val}, i32 {ev}");
             let offset = self.nvptx_acc_offset(ev, &group, &tid2, major, stride, w);
             let offset_us = self.nvptx_i32_as_usize(&offset, w);
             let addr = self.fresh();
             let _ = writeln!(
                 w,
-                "  {addr} = getelementptr float, {ptr_ty} {ptr}, {us} {offset_us}"
+                "  {addr} = getelementptr {elem_llty}, {ptr_ty} {ptr}, {us} {offset_us}"
             );
-            let _ = writeln!(w, "  store float {v}, {ptr_ty} {addr}, align 4");
+            let _ = writeln!(w, "  store {elem_llty} {v}, {ptr_ty} {addr}, align 4");
         }
         Ok(())
     }
 
-    /// AMDGPU WMMA store to a global tile (row-major): each wave32 lane stores its 8 f32 accumulator elements
-    /// at the position the declared [`accumulator_map`] gives (lanes 0-15 the even rows, lanes 16-31 the odd).
+    /// AMDGPU WMMA store to a global tile (row-major): each wave32 lane stores its 8 accumulator
+    /// elements at the position the declared [`accumulator_map`] gives (lanes 0-15 the even rows,
+    /// lanes 16-31 the odd).
     pub(super) fn emit_wmma_store_amdgcn(
         &mut self,
+        dtype: WmmaDtype,
         tile: &Place,
         stride: u32,
         src: Local,
@@ -1439,6 +1645,7 @@ impl<'a> Emitter<'a> {
         let (base_ptr, elem_llty, addr) = self.element_ptr(tile, w)?;
         let gptr = self.wmma_generic_ptr(&base_ptr, addr, w);
         self.emit_wmma_store_acc_amdgcn(
+            dtype,
             FragmentMajor::Row,
             stride,
             AmdTilePtr::generic(&gptr, &elem_llty),
@@ -1447,10 +1654,11 @@ impl<'a> Emitter<'a> {
         )
     }
 
-    /// Store the f32 accumulator `src` to `tile` in tile layout `major`, element `i` of this lane at the
+    /// Store the accumulator `src` to `tile` in tile layout `major`, element `i` of this lane at the
     /// [`accumulator_map`] position.
     fn emit_wmma_store_acc_amdgcn(
         &mut self,
+        dtype: WmmaDtype,
         major: FragmentMajor,
         stride: u32,
         tile: AmdTilePtr<'_>,
@@ -1462,12 +1670,13 @@ impl<'a> Emitter<'a> {
             ptr,
             elem: elem_llty,
         } = tile;
+        let vec_llty = Self::acc_vec_llty(dtype);
         let (src_val, _) = self.load_place(&Place::local(src), w)?;
         let (half, col) = self.amdgcn_acc_lane_parts(w);
         let us = self.usize_llty();
         for i in 0..accumulator_map::ELEMENTS_PER_LANE {
             let v = self.fresh();
-            let _ = writeln!(w, "  {v} = extractelement <8 x float> {src_val}, i32 {i}");
+            let _ = writeln!(w, "  {v} = extractelement {vec_llty} {src_val}, i32 {i}");
             let offset = self.amdgcn_acc_offset(i, &half, &col, major, stride, w);
             let offset_us = self.fresh();
             let _ = writeln!(w, "  {offset_us} = zext i32 {offset} to {us}");
@@ -1481,9 +1690,8 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    /// Store the f32 accumulator fragment to a workgroup-local (LDS) f32 `array`: the tile's first element at
-    /// index `base`, tile layout `major`. The narrow epilogue and an `Opaque` target's element access stage an
-    /// accumulator in LDS this way.
+    /// Store the accumulator fragment to a workgroup-local (LDS) `array`: the tile's first element
+    /// at index `base`, tile layout `major`.
     #[expect(
         clippy::too_many_arguments,
         reason = "a WMMA fragment emitter: role, dtype, shape, memory operand, stride, destination and the output writer are independent emission inputs"
@@ -1500,7 +1708,7 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(), EmitError> {
         self.wmma_check_target(dtype, shape)?;
-        self.check_wmma_lds_accumulator_array(array)?;
+        self.check_wmma_lds_accumulator_array(array, dtype)?;
         match self.target {
             CodegenTarget::AieCore => Err(AieCoreGap::WorkgroupMemory.into()),
             CodegenTarget::SpirvVulkan => {
@@ -1510,11 +1718,12 @@ impl<'a> Emitter<'a> {
                 let (ptr, elem) = self.lds_tile_ptr(array, base, w)?;
                 self.require_amd_wmma()?;
                 let acc_elem = if self.body.workgroup_locals[array as usize].elem_ty == Ty::U32 {
-                    "float"
+                    Self::acc_elem_llty(dtype)
                 } else {
                     &elem
                 };
                 self.emit_wmma_store_acc_amdgcn(
+                    dtype,
                     major,
                     stride,
                     AmdTilePtr::lds(&ptr, acc_elem),
@@ -1524,7 +1733,17 @@ impl<'a> Emitter<'a> {
             }
             CodegenTarget::Nvptx => {
                 let (ptr, _) = self.lds_tile_ptr(array, base, w)?;
-                self.emit_wmma_store_acc_nvptx(major, "ptr addrspace(3)", &ptr, stride, src, w)
+                self.emit_wmma_store_acc_nvptx(
+                    dtype,
+                    major,
+                    StridedTile {
+                        ptr_ty: "ptr addrspace(3)",
+                        ptr: &ptr,
+                        stride,
+                    },
+                    src,
+                    w,
+                )
             }
         }
     }
@@ -1592,11 +1811,11 @@ impl<'p> AmdTilePtr<'p> {
     }
 }
 
-/// A strided tile base pointer for scalar NVPTX fragment loads: the pointer's LLVM address-space
-/// type (`ptr`, `ptr addrspace(1)`, or `ptr addrspace(3)`), its SSA value, and element row/col stride.
+/// A strided tile base pointer: the pointer's LLVM address-space type (`ptr`, `ptr addrspace(1)`,
+/// or `ptr addrspace(3)`), its SSA value, and element row/col stride.
 #[derive(Clone, Copy)]
-struct NvptxStridedTile<'p> {
-    ptr_ty: &'p str,
-    ptr: &'p str,
-    stride: u32,
+pub(super) struct StridedTile<'p> {
+    pub(super) ptr_ty: &'p str,
+    pub(super) ptr: &'p str,
+    pub(super) stride: u32,
 }

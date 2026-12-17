@@ -175,11 +175,10 @@ impl CodegenTarget {
                 // `--spirv-ext` does not accumulate across repeated occurrences (a later flag replaces the
                 // earlier one; seen as workgroup_local_atomic_compiles_to_both_backends failing "requires
                 // SPV_EXT_shader_atomic_float_add"), so all extensions ride one comma-separated flag. They
-                // are inert unless the IR uses them: float atomic add and
-                // SPV_KHR_cooperative_matrix (card 154) for `OpTypeCooperativeMatrixKHR` /
-                // `OpCooperativeMatrix{Load,Store,MulAdd}KHR` in the SPIR-V WMMA path (RADV coopmat
-                // config 13: F16xF16->F32).
-                "--spirv-ext=+SPV_EXT_shader_atomic_float_add,+SPV_KHR_cooperative_matrix".into(),
+                // are inert unless the IR uses them: float atomic add, SPV_KHR_cooperative_matrix (card 154)
+                // for `OpTypeCooperativeMatrixKHR` / `OpCooperativeMatrix{Load,Store,MulAdd}KHR`, and
+                // SPV_KHR_integer_dot_product (POOT-1762) for `OpSDot` (`Dot4I8Signed`).
+                "--spirv-ext=+SPV_EXT_shader_atomic_float_add,+SPV_KHR_cooperative_matrix,+SPV_KHR_integer_dot_product".into(),
             ],
             // Peano (llvm-aie) lowers scalar LLVM IR to the AIE2p core ISA. The IRON harness links the `.o`
             // by C symbol via `external_func(..., link_with=...)`. aie2p Peano is reported -O0-stable-only
@@ -231,7 +230,7 @@ impl CodegenTarget {
     ///   pointers hits the same `SPIRVLegalizePointerCast` crash;
     /// - `simplifycfg` / `jump-threading` / `loop-rotate` / `loop-deletion`: CFG-mutating passes break
     ///   `structurize.rs`'s structured SPIR-V CFG and convergent barrier placement (`loop-deletion` triggers
-    ///   `Selection must be structured` under `POOT_VULKAN_VALIDATION=1` in `expert_grouping_is_block_aligned`).
+    ///   `Selection must be structured` under `POOT_VULKAN_VALIDATION=1` in expert-grouping kernels).
     pub fn opt_args(&self) -> Option<Vec<String>> {
         match self {
             CodegenTarget::Nvptx => Some(vec!["-passes=default<O2>".into()]),
@@ -556,7 +555,8 @@ fn compile_scratch_paths(
 /// `Statement::Fence` `OpMemoryBarrier` semantics (the storage-class bit LLVM's generic `fence` lowering
 /// omits; spec 138 Phase 2), the coopmat builtin-call rewrite (card 154: LLVM's Vulkan-mode
 /// `__spirv_CooperativeMatrix{Load,Store,MulAdd}KHR`/`__spirv_CompositeConstruct` stub calls become real
-/// instructions), and the `NoContraction` decoration (card 628: the marker calls `emit::emit_llvm_ir` wraps each
+/// instructions), the mandatory `PackedVectorFormat4x8Bit` operand on scalar-i32 `OpSDot` instructions
+/// (POOT-1762), and the `NoContraction` decoration (card 628: the marker calls `emit::emit_llvm_ir` wraps each
 /// `Rvalue::BinaryOpNoContract` in - see `spirv_postprocess::fix_no_contraction`). No-op for a module with none of these.
 fn fixup_spirv_barriers(spv_path: &Path) -> Result<(), CodegenError> {
     let bytes = std::fs::read(spv_path)?;
@@ -573,6 +573,7 @@ fn fixup_spirv_barriers(spv_path: &Path) -> Result<(), CodegenError> {
     let fixed = spirv_postprocess::fix_barrier_semantics(words);
     let fixed = spirv_postprocess::fix_fence_semantics(fixed);
     let fixed = spirv_postprocess::fix_coopmat_calls(fixed);
+    let fixed = spirv_postprocess::fix_sdot_packed_format(fixed);
     let fixed = spirv_postprocess::fix_no_contraction(fixed)?;
     let mut out = Vec::with_capacity(fixed.len() * 4);
     for w in fixed {

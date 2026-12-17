@@ -1,15 +1,11 @@
 //! A device buffer's storage contract (card 527, R471-009/R484-001): element kind, logical dtype and
 //! layout, set once at allocation from the plan's storage record ([`poot_graph_plan::ValueStorage`],
-//! card 526) and read at every bind and copy. Before this, PTX and ROCm each kept a private
-//! `BufferElement` copy (native element kind and capacity only, no dtype or layout), and wgpu/Vulkan
-//! carried no element kind at all, checking only length, in debug builds only (R471-009). A leaf-crate
-//! type ([[sound-architecture-over-convenience]]): `poot-graph-ir`'s `DType` already depends on this
-//! crate, so this crate cannot depend back on it, and defines its own dtype vocabulary
-//! ([`LogicalDType`]) instead; `poot-graph-plan` converts at the boundary.
+//! card 526) and read at every bind and copy. A leaf-crate type ([[sound-architecture-over-convenience]]):
+//! `poot-graph-ir`'s `DType` already depends on this crate, so this crate cannot depend back on it, and
+//! defines its own dtype vocabulary ([`LogicalDType`]) instead; `poot-graph-plan` converts at the boundary.
 
-/// The physical device-buffer word a copy's byte-range math uses. The one native-element vocabulary
-/// every runtime's buffer handle now shares (previously two private `BufferElement` copies, ROCm's and
-/// PTX's, with different variant sets and neither shared with wgpu or Vulkan).
+/// The physical device-buffer word a copy's byte-range math uses: the single native-element
+/// vocabulary shared by every runtime's buffer handle.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ElementKind {
     /// 32-bit IEEE float.
@@ -109,8 +105,8 @@ impl std::fmt::Display for StorageLayout {
 }
 
 /// One device buffer's storage contract: element kind, logical dtype and layout together, so a bind or
-/// copy call catches not just a raw representation mismatch (element kind alone - the pre-card-527
-/// check) but a same-element, different-meaning mismatch too (R484-001). Two buffers can share an
+/// copy call catches both raw representation mismatches and same-element, different-meaning mismatches
+/// (R484-001). Two buffers can share an
 /// element kind and still not be interchangeable: BF16 packed two-per-word and a widened dense F32
 /// buffer can both use element kind `F32`, and a plain dense I32 tensor and a packed-quant I32 payload
 /// can both use element kind `I32`; only the full [`BufferStorage`] tells them apart.
@@ -331,10 +327,9 @@ mod tests {
         assert_eq!(BufferStorage::f32().layout(), StorageLayout::Dense);
     }
 
-    /// Same element kind, different logical dtype and layout: the case a pre-card-527 element-only check
-    /// let through (R484-001). `bf16_packed` canonicalizes on `ElementKind::I32` (review F2): the one
-    /// word every executor's packed-BF16 upload actually uses, so it collides with a plain dense I32
-    /// buffer, not an F32 one.
+    /// Same element kind, different logical dtype and layout (R484-001): `bf16_packed` canonicalizes
+    /// on `ElementKind::I32` (review F2), the word every executor's packed-BF16 upload uses, so it
+    /// collides with a plain dense I32 buffer, not an F32 one.
     #[test]
     fn bf16_packed_shares_element_kind_with_dense_i32() {
         let packed = BufferStorage::bf16_packed();

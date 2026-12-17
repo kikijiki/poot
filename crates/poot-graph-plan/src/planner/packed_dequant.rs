@@ -1,7 +1,7 @@
 //! Card 542a: planning for `PackedRowGather`/`PackedContraction` when the descriptor-driven table
-//! (`packed_block_float::PACKED_LOWERING`) admits the descriptor's format - the block-32 GGUF schemes
-//! today (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4). A format the table does not admit for this op
-//! is refused by name with `Capability::PackedLowering`, naming the format and the op.
+//! (`packed_block_float::PACKED_LOWERING`) admits the descriptor's format (every block-storage
+//! format for both ops, and planar formats for `PackedContraction`). A format the table does not
+//! admit for this op is refused by name with `Capability::PackedLowering`, naming the format and the op.
 //!
 //! `OpKind::PackedRowGather`/`PackedContraction` carry their carrier operands in
 //! `descriptor.sources()`'s role order (`op/infer.rs`'s shape inference proves this at graph-build time), so
@@ -21,14 +21,18 @@ use super::{
     KernelRequest, OpKind, PackedRequest, PlanError, Planned, PlannedDispatch, ScratchId, Sink,
     Source, matmul, value_ids,
 };
+use crate::device_validation::ResourceRefusal;
 use crate::planner::{GraphTables, PlanCtx, finalize};
 use crate::predicates::{IndexedRows, gemv_wins, packed_contraction_m_per_block};
 use crate::refusal::{Pins, Site};
 use crate::types::ScratchDecl;
-use poot_graph_ir::{ContractionRows, ExpertRows, FragmentDtype, OperandPrecision};
+use poot_graph_ir::{
+    ActivationQuant, ContractionRows, ExpertGrouping, ExpertRows, FragmentDtype, OperandPrecision,
+};
 use poot_kernelgen::{
-    PackedContraction, PackedKernelOp, PackedKernelSpec, PackedRows, Schedule, TiledRows,
-    TiledShape, WeightLayout,
+    PackedContraction, PackedKernelOp, PackedKernelSpec, PackedQ8_1Contraction, PackedRows,
+    Q8_1Schedule, Q8_1Shape, QuantizeActivationQ8_1Spec, Schedule, TiledRows, TiledShape,
+    WeightLayout,
 };
 use poot_target::{Backend, DeviceCaps};
 
@@ -46,6 +50,7 @@ pub(super) fn plan(
         OpKind::PackedDequant { .. } => {
             Err(ctx.site(backend).refuse(Capability::ImportedKernelPlanning))
         }
+        OpKind::QuantizeActivationQ8_1 => try_plan_quantize_q8_1(ctx, backend, caps),
         OpKind::PackedContraction {
             descriptor,
             rows,
@@ -137,16 +142,13 @@ fn try_plan_row_gather(
 /// chosen from shapes alone
 /// (dquant.md D3, section 5): `M == 1` (one activation row per block) is `Schedule::Gemv`, its launch
 /// shape from the output count and the device's compute units ([`packed_gemv_geometry`], POOT-1562); `M > 1`
-/// is `Schedule::RegisterTiled` (card 542b, dquant.md D6/Q9; POOT-1193), so prefill does not fall back to
-/// `Schedule::Serial` now that Card 545b has deleted the hand-written `TiledRegionDequant` family. Its lanes each
+/// is `Schedule::RegisterTiled` (card 542b, dquant.md D6/Q9; POOT-1193). Its lanes each
 /// accumulate a register tile, so one workgroup computes a [`Schedule::output_tile`]-sized output tile (chosen
 /// from `m_per_block`, `K` and the device by [`Schedule::register_tiled`]) and decodes each staged weight element
 /// once for all of its rows.
 /// Card 658: the row-tiles are laid out per block (`poot_kernelgen`'s `tiled_body` doc), so a block-diagonal
-/// split (`blocks > 1`) needs no `m_per_block` multiple of the tile edge and no longer falls back to the
-/// per-thread-unbounded `Schedule::Serial` (since deleted) - the same no-cooperative-loading shape that
-/// pathologically hung the watchdog at real prefill dimensions before Card 163. Never from the format,
-/// matching every other packed-kernel schedule choice.
+/// split (`blocks > 1`) needs no `m_per_block` multiple of the tile edge and always uses the cooperatively
+/// loaded tiled schedule, independent of the weight format.
 ///
 /// **Card 658 review F1/F2/F7: the tiled grid is folded and checked, never truncated.** `tiles =
 /// blocks * ceil(m_per_block/tile_rows) * ceil(out_per_block/tile_cols)` (the output tile's extents) is this
@@ -169,6 +171,12 @@ fn try_plan_contraction(
     precision: OperandPrecision,
     epilogue: Option<&FusedRegion>,
 ) -> Result<Planned, PlanError> {
+    if matches!(
+        precision,
+        OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1)
+    ) {
+        return try_plan_q8_1_contraction(ctx, backend, caps, descriptor, rows, epilogue);
+    }
     let PlanCtx {
         g, eqn, out_numel, ..
     } = *ctx;
@@ -449,6 +457,21 @@ pub(crate) fn packed_grouping_candidate(
         ..Pins::default()
     });
     let m = tables.aval(value_ids(eqn)[0]).shape[0];
+    if matches!(
+        precision,
+        OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1)
+    ) {
+        return Some(packed_indexed_shape(
+            descriptor,
+            m,
+            precision,
+            None,
+            TiledRows::Grouped {
+                groups: experts + 1,
+                block: 0,
+            },
+        ));
+    }
     if pin == Some(IndexedRows::Gemv) {
         return None;
     }
@@ -668,6 +691,451 @@ fn packed_indexed_gemv(
         .flatten())
 }
 
+/// Capability-gated cost predicate (`FR-003`) for `select_operand_precision` under
+/// `MatmulPrecision::QuantizedActivation`.
+pub(super) fn runs_quantized_activation(
+    g: GraphTables<'_>,
+    eqn: &Eqn,
+    backend: Backend,
+    caps: &DeviceCaps,
+    limits: BodyLimits,
+) -> bool {
+    let OpKind::PackedContraction {
+        descriptor, rows, ..
+    } = eqn.op
+    else {
+        return false;
+    };
+    let format = descriptor.format();
+    let [out, k] = descriptor.shape();
+    if !Q8_1Shape::is_eligible(format, k) {
+        return false;
+    }
+    if crate::packed_block_float::admit_packed(
+        crate::packed_block_float::PACKED_LOWERING,
+        descriptor,
+        crate::packed_block_float::PackedKernelOpKind::Contraction,
+        caps,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let ids = value_ids(eqn);
+    let Some(&act_id) = ids.first() else {
+        return false;
+    };
+    match g.aval(act_id).dtype {
+        DType::F32 => {}
+        DType::BF16 | DType::F16 if caps.native_two_byte_floats => {}
+        _ => return false,
+    }
+    match rows {
+        ContractionRows::Blocks(blocks) => {
+            if crate::packed_block_float::check_source_addressable(descriptor, backend).is_err() {
+                return false;
+            }
+            let out_per_block = out / blocks;
+            let m_per_block = packed_contraction_m_per_block(g, eqn, descriptor, blocks);
+            Q8_1Shape {
+                format,
+                blocks,
+                m_per_block,
+                out_per_block,
+                k,
+                rows: TiledRows::Dense,
+            }
+            .runs_quantized_activation(caps)
+        }
+        ContractionRows::Indexed { experts, rows } => {
+            if experts > descriptor.max_stack_experts(backend.max_bit_offset()) {
+                return false;
+            }
+            let m = g.aval(act_id).shape[0];
+            // Single-row or low-density decode (average <= 1 row per expert) stays bandwidth-bound
+            // on the per-row GEMV rather than paying QuantizeActivationQ8_1 + ExpertGroup + tiled padding.
+            if matches!(rows, ExpertRows::PerRow) && (m <= 1 || m <= experts) {
+                return false;
+            }
+            let _ = limits;
+            let block = match rows {
+                ExpertRows::PerRow => 0,
+                ExpertRows::Grouped { block } => block,
+            };
+            Q8_1Shape {
+                format,
+                blocks: 1,
+                m_per_block: m,
+                out_per_block: out,
+                k,
+                rows: TiledRows::Grouped {
+                    groups: experts + 1,
+                    block,
+                },
+            }
+            .runs_quantized_activation(caps)
+        }
+    }
+}
+
+/// Plan `OpKind::QuantizeActivationQ8_1` (`FR-005`, `FR-006`).
+fn try_plan_quantize_q8_1(
+    ctx: &PlanCtx<'_>,
+    backend: Backend,
+    caps: &DeviceCaps,
+) -> Result<Planned, PlanError> {
+    let PlanCtx {
+        g, eqn, out_numel, ..
+    } = *ctx;
+    let site = ctx.site(backend);
+    let ids = value_ids(eqn);
+    let Some(&x_id) = ids.first() else {
+        return Err(site.refuse(Capability::DtypeLowering));
+    };
+    let x_aval = g.aval(x_id);
+    let input_ty = match x_aval.dtype {
+        DType::F32 => poot_kernel_ir::Ty::F32,
+        DType::BF16 if caps.native_two_byte_floats => poot_kernel_ir::Ty::BF16,
+        DType::F16 if caps.native_two_byte_floats => poot_kernel_ir::Ty::F16,
+        _ => return Err(site.refuse(Capability::DtypeLowering)),
+    };
+    let Some((&k, leading)) = x_aval.shape.split_last() else {
+        return Err(site.refuse(Capability::DtypeLowering));
+    };
+    let rows = leading
+        .iter()
+        .copied()
+        .try_fold(1usize, usize::checked_mul)
+        .ok_or_else(|| site.refuse(Capability::DispatchSizeOverflow))?;
+    let (grid, meta) = QuantizeActivationQ8_1Spec::launch(rows, k, caps)
+        .ok_or_else(|| site.refuse(Capability::DispatchSizeOverflow))?;
+    let x_numel = rows.saturating_mul(k) as u64;
+    let longest = x_numel.max(out_numel as u64).max(meta.len() as u64);
+    let mut planned = Planned::generated_bounded(
+        site,
+        KernelRequest::QuantizeActivationQ8_1(QuantizeActivationQ8_1Spec {
+            input_ty,
+            grid,
+            meta,
+        }),
+        backend,
+        caps,
+        longest,
+    )?;
+    finalize(&mut planned, ctx, backend, caps)?;
+    Ok(planned)
+}
+
+/// Choose Split-K slices for a non-grouped `Q8_1` `Blocks` contraction (`1` when unsplit, `>= 2`
+/// when splitting across weight blocks fills an under-utilized device).
+fn choose_q8_1_split_k(
+    shape: Q8_1Shape,
+    schedule: Q8_1Schedule,
+    base_tiles: usize,
+    caps: &DeviceCaps,
+) -> usize {
+    let Some(cu) = caps.compute_units.known() else {
+        return 1;
+    };
+    let cu = cu as usize;
+    if cu < 2 || shape.k < 256 || base_tiles == 0 || base_tiles * 4 >= cu * 3 {
+        return 1;
+    }
+    let poot_quant::OperandStorage::Blocks(layout) = shape.format.descriptor().storage else {
+        return 1;
+    };
+    let total_wblocks = shape.k / layout.values.max(1);
+    if total_wblocks < 2 {
+        return 1;
+    }
+    let Some(out_numel) = shape
+        .blocks
+        .checked_mul(shape.m_per_block)
+        .and_then(|v| v.checked_mul(shape.out_per_block))
+    else {
+        return 1;
+    };
+    if out_numel == 0 || (out_numel as u64).saturating_mul(shape.k as u64) < 131_072 {
+        return 1;
+    }
+    let wanted = cu.div_ceil(base_tiles).max(2);
+    let max_by_k = total_wblocks.min(shape.k / 64);
+    let max_by_wg = caps
+        .known_miscompiles
+        .tiled_gemm_max_workgroups
+        .map_or(usize::MAX, |ceiling| {
+            (ceiling as usize).saturating_sub(1).max(1) / base_tiles
+        });
+    let Some(slice_bytes) = (out_numel as u64).checked_mul(std::mem::size_of::<f32>() as u64)
+    else {
+        return 1;
+    };
+    let max_by_buffer = usize::try_from(caps.max_buffer_bytes / slice_bytes).unwrap_or(usize::MAX);
+    let max_grid_tiles = (caps.max_grid[0].max(1) as u64)
+        .saturating_mul(caps.max_grid[1].max(1) as u64)
+        .min(u32::MAX as u64);
+    let max_by_grid = usize::try_from(max_grid_tiles / base_tiles as u64).unwrap_or(usize::MAX);
+    let _ = schedule;
+    let split_k = wanted
+        .min(max_by_k)
+        .min(max_by_wg)
+        .min(max_by_buffer)
+        .min(max_by_grid);
+    if split_k >= 2 { split_k } else { 1 }
+}
+
+/// Plan a `PackedContraction` or `ContractionEpilogue` with
+/// `OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1)`.
+fn try_plan_q8_1_contraction(
+    ctx: &PlanCtx<'_>,
+    backend: Backend,
+    caps: &DeviceCaps,
+    descriptor: poot_quant::PackedWeight,
+    rows: ContractionRows,
+    epilogue: Option<&FusedRegion>,
+) -> Result<Planned, PlanError> {
+    let PlanCtx {
+        g, eqn, out_numel, ..
+    } = *ctx;
+    let site = ctx.site(backend);
+    let format = crate::packed_block_float::admit_packed(
+        crate::packed_block_float::PACKED_LOWERING,
+        descriptor,
+        crate::packed_block_float::PackedKernelOpKind::Contraction,
+        caps,
+    )
+    .map_err(|missing| site.refuse(missing))?;
+    let [out, k] = descriptor.shape();
+    if !Q8_1Shape::is_eligible(format, k) {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
+    let ids = value_ids(eqn);
+    let Some(&act_id) = ids.first() else {
+        return Err(site.refuse(Capability::DtypeLowering));
+    };
+    if g.aval(act_id).dtype != DType::I32 {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
+    let overflow = || site.refuse(Capability::DispatchSizeOverflow);
+    let word = |v: usize| u32::try_from(v).map_err(|_| overflow());
+
+    let (schedule, split_k, launches) = match rows {
+        ContractionRows::Blocks(blocks) => {
+            crate::packed_block_float::check_source_addressable(descriptor, backend)
+                .map_err(|missing| site.refuse(missing))?;
+            let out_per_block = out / blocks;
+            let m_per_block = out_numel / out.max(1);
+            let q8_shape = Q8_1Shape {
+                format,
+                blocks,
+                m_per_block,
+                out_per_block,
+                k,
+                rows: TiledRows::Dense,
+            };
+            let Some(schedule) = q8_shape.choose_schedule(caps) else {
+                let refusal = if !caps.shader_features.integer_dot_product {
+                    Capability::KernelResources(ResourceRefusal::IntegerDotUnavailable)
+                } else {
+                    Capability::DtypeLowering
+                };
+                return Err(site.refuse(refusal));
+            };
+            let (edge_m, edge_n) = schedule.output_tile();
+            let base_tiles = blocks
+                .checked_mul(m_per_block.div_ceil(edge_m).max(1))
+                .and_then(|v| v.checked_mul(out_per_block.div_ceil(edge_n).max(1)))
+                .ok_or_else(overflow)?;
+            let split_k = choose_q8_1_split_k(q8_shape, schedule, base_tiles, caps);
+            let tiles = base_tiles.checked_mul(split_k).ok_or_else(overflow)?;
+            let folded = matmul::folded_tile_grid(site, tiles, schedule.workgroup_lanes(), caps)?;
+            let meta = vec![
+                word(k)?,
+                word(out_per_block)?,
+                word(m_per_block)?,
+                folded.x_groups,
+                0,
+                word(split_k)?,
+            ];
+            (
+                schedule,
+                split_k,
+                vec![PackedLaunch {
+                    grid: folded.grid,
+                    meta,
+                }],
+            )
+        }
+        ContractionRows::Indexed {
+            rows: ExpertRows::PerRow,
+            ..
+        } => {
+            return Err(site.refuse(Capability::UngroupedExpertRows));
+        }
+        ContractionRows::Indexed {
+            experts,
+            rows: ExpertRows::Grouped { block },
+        } => {
+            if g.aval(ids[1]).dtype != DType::I32 {
+                return Err(site.refuse(Capability::IndexOperand));
+            }
+            if experts > descriptor.max_stack_experts(backend.max_bit_offset()) {
+                return Err(overflow());
+            }
+            let m = g.aval(act_id).shape[0];
+            let q8_shape = Q8_1Shape {
+                format,
+                blocks: 1,
+                m_per_block: m,
+                out_per_block: out,
+                k,
+                rows: TiledRows::Grouped {
+                    groups: experts + 1,
+                    block,
+                },
+            };
+            let Some(schedule) = q8_shape.choose_schedule(caps) else {
+                let refusal = if !caps.shader_features.integer_dot_product {
+                    Capability::KernelResources(ResourceRefusal::IntegerDotUnavailable)
+                } else {
+                    Capability::DtypeLowering
+                };
+                return Err(site.refuse(refusal));
+            };
+            let (edge_m, edge_n) = schedule.output_tile();
+            let padded_positions = ExpertGrouping {
+                rows: m,
+                experts,
+                block,
+            }
+            .positions();
+            let tiles = padded_positions
+                .div_ceil(edge_m)
+                .max(1)
+                .checked_mul(out.div_ceil(edge_n).max(1))
+                .ok_or_else(overflow)?;
+            let folded = matmul::folded_tile_grid(site, tiles, schedule.workgroup_lanes(), caps)?;
+            let slab_words = descriptor.slab_words(poot_quant::SourceRole::Blocks);
+            let meta = vec![
+                word(k)?,
+                word(out)?,
+                word(padded_positions)?,
+                folded.x_groups,
+                0,
+                word(experts)?,
+                word(slab_words)?,
+            ];
+            (
+                schedule,
+                1,
+                vec![PackedLaunch {
+                    grid: folded.grid,
+                    meta,
+                }],
+            )
+        }
+    };
+
+    let head = ContractionHead::Packed {
+        descriptor,
+        rows,
+        precision: OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1),
+    };
+    let head_operands = head.operands();
+    let epilogue = match epilogue {
+        Some(region) => Some(matmul::epilogue_of(
+            site,
+            ctx,
+            head_operands,
+            region,
+            caps.native_two_byte_floats,
+        )?),
+        None => None,
+    };
+    let packed_rows = match rows {
+        ContractionRows::Blocks(_) => PackedRows::Blocks,
+        ContractionRows::Indexed { .. } => PackedRows::Indexed,
+    };
+    let request = |PackedLaunch { grid, meta }: PackedLaunch,
+                   epilogue: Option<poot_kernelgen::Epilogue>| {
+        KernelRequest::Contraction(ContractionSpec::PackedQ8_1(PackedQ8_1Contraction {
+            format,
+            rows: packed_rows,
+            schedule,
+            epilogue,
+            grid,
+            meta,
+        }))
+    };
+
+    let carriers = match rows {
+        ContractionRows::Blocks(_) => 1..(1 + descriptor.sources().len()),
+        ContractionRows::Indexed { .. } => 2..(2 + descriptor.sources().len()),
+    };
+    let operand_elems: Vec<u64> = value_ids(eqn)
+        .into_iter()
+        .enumerate()
+        .filter(|(position, _)| !carriers.contains(position))
+        .map(|(_, id)| g.aval(id).shape.iter().map(|&d| d as u64).product())
+        .collect();
+    let out_or_partial = (out_numel as u64).saturating_mul(split_k as u64);
+    let longest = |meta: &[u32]| -> u64 {
+        descriptor
+            .sources()
+            .into_iter()
+            .map(|role| descriptor.slab_words(role) as u64 + 1)
+            .chain(operand_elems.iter().copied())
+            .chain([out_or_partial, meta.len() as u64])
+            .max()
+            .unwrap_or(0)
+    };
+
+    let mut planned = if split_k > 1 {
+        let scratch = ScratchId::new(0);
+        let stage_one_binding = Binding::new(
+            (0..head_operands).map(Source::Operand).collect(),
+            Sink::Scratch(scratch),
+        );
+        let mut stages: Vec<PlannedDispatch> = launches
+            .into_iter()
+            .map(|launch| {
+                let longest = longest(&launch.meta);
+                Ok(Planned::generated_dispatch_bounded(
+                    site,
+                    request(launch, None),
+                    backend,
+                    caps,
+                    longest,
+                )?
+                .bound(stage_one_binding.clone()))
+            })
+            .collect::<Result<Vec<_>, PlanError>>()?;
+        stages.push(matmul::split_k_reduce_dispatch(
+            site,
+            out_numel,
+            split_k,
+            epilogue.as_ref(),
+            head_operands,
+            backend,
+            caps,
+        )?);
+        Planned::pipeline(
+            stages,
+            vec![ScratchDecl::new(
+                poot_target::BufferStorage::f32(),
+                split_k * out_numel,
+            )],
+        )?
+    } else {
+        let [launch] = <[PackedLaunch; 1]>::try_from(launches)
+            .unwrap_or_else(|_| unreachable!("unsplit Q8_1 launch has one dispatch"));
+        let longest = longest(&launch.meta);
+        Planned::generated_bounded(site, request(launch, epilogue), backend, caps, longest)?
+    };
+    finalize(&mut planned, ctx, backend, caps)?;
+    Ok(planned)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::types::Launch;
@@ -885,10 +1353,8 @@ mod tests {
     }
 
     /// SC-001 (card 658, GPU-free): a block-diagonal `PackedContraction` (`blocks = 4`) whose
-    /// `m_per_block = 5` is not a multiple of the 8-row lane grid - the exact shape
-    /// `try_plan_contraction` used to refuse to tile and fall back to the per-thread-
-    /// unbounded `Schedule::Serial` for - compiles to `Schedule::RegisterTiled`,
-    /// never `Schedule::Serial`. Driven through `compile`, over
+    /// `m_per_block = 5` is not a multiple of the 8-row lane grid compiles to
+    /// `Schedule::RegisterTiled`. Driven through `compile`, over
     /// `packed_graphs::packed_block_diagonal_linear` (Card 385's block-diagonal builder, the same chain
     /// `packed_block_diagonal_chain_is_recognized_as_one_contraction` proves folds to one
     /// `PackedContraction`). Mutation: restore the old `else if blocks == 1 { Tiled } else { Serial
@@ -1200,10 +1666,9 @@ mod tests {
     /// to observe. [`crate::planner::test_only::plan_eqn`], the still-production entry point every wgpu executor
     /// call site and test now uses, drives `try_plan_contraction` directly off the already-recognized
     /// eqn instead, the real entry point one level below the rewrite pipeline.
-    /// The index (not a clone) of the one `PackedContraction` eqn: `plan_eqn`'s `ensure_eqn`
-    /// checks the equation's address against the analyzed graph's own `eqns` storage (card 671 - a
-    /// cloned `Eqn` detached from that storage is correctly rejected, which a clone here used to
-    /// paper over when these tests called the deleted, identity-unchecked `plan_eqn`).
+    /// The index (not a clone) of the one `PackedContraction` eqn: `plan_eqn` checks the equation's
+    /// address against the analyzed graph's own `eqns` storage (card 671), so a cloned `Eqn` detached
+    /// from that storage is rejected.
     fn over_cap_tiled_eqn(
         blocks: usize,
         m_per_block: usize,
@@ -1349,10 +1814,9 @@ mod tests {
     /// over-cap block-diagonal contraction (`blocks = 2`, `m_per_block = 1200`, `out_per_block = 8`,
     /// `K = 32`, Q4_0: `tiles = 20`, `y_groups = 5` above the fixture `max_grid = [4, 4, 4]`) reaches
     /// the `compile()` caller as the typed `Capability::DispatchGridLimit` refusal naming the
-    /// contracted equation. `revert_unplannable_rewrites` puts the decomposition back when the claim
-    /// refuses, so the escape gate used to report the restored graph's downstream symptom
-    /// (`packed dequant v2 Q4_0 [16, 32] reaches unsupported movement reshape [2, 8, 32]`) instead -
-    /// card 658, ADR-0104's pipeline-entry diagnostic.
+    /// contracted equation. When `revert_unplannable_rewrites` puts the decomposition back, the
+    /// recorded root refusal is preserved instead of being masked by the restored graph's downstream
+    /// escape refusal (card 658, ADR-0104's pipeline-entry diagnostic).
     ///
     /// Mutation: drop the recorded refusal in the revert path (card 669); this row sees the movement
     /// escape error above and fails.
@@ -1459,7 +1923,7 @@ mod tests {
         let grouped = crate::passes::group_expert_rows(
             graph,
             |g, eqn| super::packed_grouping_candidate(g, eqn, backend, caps, limits, None),
-            |shapes| poot_kernelgen::RegisterTiling::grouped_block(shapes, caps),
+            |_, shapes| poot_kernelgen::RegisterTiling::grouped_block(shapes, caps),
         )
         .expect("the grouping commits");
         let out = graph.eqns()[index].out;

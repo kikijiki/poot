@@ -16,7 +16,7 @@ pub struct SlotTypeError {
     pub actual: TensorType,
 }
 
-/// Runtime inputs. Most variants are graph-architecture.md PerTokenSlots: `Token` and `Pos` are scalars. The
+/// Runtime inputs (per-token slots: `Token` and `Pos` are scalars). The
 /// attention mask is not a slot: it is an in-graph computation over `Pos` and an iota.
 /// `Activation` is an explicitly named standalone boundary, not a model-engine slot.
 ///
@@ -43,8 +43,9 @@ pub enum Slot {
     /// Paged-KV read map `[rows, cap]` (i32): row `r`'s logical key position `t` -> the flat physical slot in the
     /// block pool holding its K/V. Attention reads the pool through it in place ([`crate::KeyLayout::Paged`]);
     /// a consumer that is not that attention gathers the logical view by it ([`crate::ops::paged_view`]).
-    /// Declare it with [`crate::builder::Builder::read_map`], whose range `[0, pool_slots)` is a checked bind
-    /// fact: the kernel's unchecked pool read stands on it. Per-step-varying, so a Slot.
+    /// Declare it with [`crate::builder::Builder::slot`] / [`crate::builder::Builder::slot_named`]
+    /// using [`Slot::SlotMap`], whose range `[0, pool_slots)` is a checked bind fact: the kernel's
+    /// unchecked pool read stands on it. Per-step-varying, so a Slot.
     SlotMap,
     /// A forward write map `[N]` (i32) of an in-place row write ([`crate::OpKind::ScatterUpdate`]): for each
     /// of the step's `N` new rows, the pool slot it is written to, or `-1` for a row that writes nothing. One

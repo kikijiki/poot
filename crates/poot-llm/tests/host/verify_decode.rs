@@ -171,7 +171,7 @@ fn row(logits: &HostTensor, i: usize) -> &[f32] {
 }
 
 /// A verify whose first query token re-feeds an already-cached position.
-/// `generate_prompt_lookup` verifies at `pos = m-1` with query `[tokens[m-1], drafts..]`, so
+/// Speculative verification verifies at `pos = m-1` with query `[tokens[m-1], drafts..]`, so
 /// position `m-1` is rewritten. The re-feed must be idempotent: verify logits at the overlapping
 /// and new positions must equal sequential decode. A failure is a re-feed/DUS bug, not the loop.
 #[test]

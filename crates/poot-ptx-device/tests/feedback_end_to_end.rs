@@ -39,7 +39,7 @@ const ROWS: [usize; 3] = [1280, 20480, 81920];
 /// precision is no slower than exact; the rest is the run-to-run noise of one device span.
 const NO_SLOWER: f64 = 1.10;
 /// The narrowed output's bound against the exact one, relative to the exact output's largest magnitude (f16 operands
-/// summed over 2560 terms; the same bound as `packed_grouped_narrow`).
+/// summed over 2560 terms).
 const NARROW_TOLERANCE: f64 = 2e-3;
 
 fn splitmix(mut x: u64) -> u64 {

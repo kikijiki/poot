@@ -1341,8 +1341,7 @@ fn narrow_buffer_rejected_by_f32_operation_before_copy() {
     assert_eq!(calls.get(), 0, "rejection entered the native copy closure");
 }
 
-/// Card 527 (R484-001, R471-009), mechanism-level (the production bind-path acceptance evidence is
-/// `poot-ptx-device`'s `bind_value_for_capture_bf16_cache_mismatch_is_a_typed_refusal`, card 527): `bf16_packed()` canonicalizes on `ElementKind::I32` (review F2), the one word PTX's packed
+/// Card 527 (R484-001, R471-009), mechanism-level: `bf16_packed()` canonicalizes on `ElementKind::I32` (review F2), the one word PTX's packed
 /// upload would use if it ever packed (it does not - Nvptx never selects `Bf16Packed`, but the shared
 /// `poot-target` type still has to compare correctly for the backends that do). A packed-BF16 value and
 /// a plain dense I32 value share native element kind; only `checked_copy`'s full `BufferStorage`
@@ -1737,7 +1736,7 @@ fn no_contract_nvptx_kernel(marked: bool) -> poot_codegen::CompiledKernel {
 /// card 628 follow-up): the ISA guarantee above covers both kernels identically, so that assertion would
 /// only ever restate it under a name that implies the opposite (that the unmarked kernel is unprotected),
 /// which the same batch #4 run showed is false. Skips (passes) with no CUDA device; `POOT_REQUIRE_PTX=1`
-/// turns that into a loud failure instead (`PtxContext::new`'s own `require_gpu_check`), for a pod run that
+/// turns that into a loud failure instead (via `open_or_skip`), for a pod run that
 /// must not silently skip.
 #[test]
 fn no_contract_marker_matches_unfused_reference_on_fma_sensitive_rows() {
@@ -1787,8 +1786,8 @@ fn no_contract_marker_matches_unfused_reference_on_fma_sensitive_rows() {
 /// can be built on one thread and moved, whole, into another, which is exactly the shape
 /// `poot-serve`'s model-load-thread-to-engine-loop-thread handoff needs (`crate` module doc). This only
 /// compiles because every owning handle's shared native state (`PtxOwner`) is `Arc`-backed, not
-/// `Rc`-backed: `Rc<T>` is never `Send` regardless of what it owns, so this function would not even
-/// type-check against the pre-549 `Rc`-based buffer.
+/// `Rc`-backed: `Rc<T>` is never `Send` regardless of what it owns, so changing `Arc` to `Rc` stops
+/// this function from type-checking.
 ///
 /// Mutation (R471-010): revert `PtxBuffer`'s `alloc: Arc<PtxAlloc>` field (and `PtxAlloc::owner`) back to
 /// `Rc`; this test stops compiling with `` `Rc<PtxAlloc>` cannot be sent between threads safely `` (E0277),

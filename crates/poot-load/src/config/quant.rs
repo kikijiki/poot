@@ -40,8 +40,8 @@ pub(crate) struct QuantConfig {
     pub(crate) weight_block_size: Option<[usize; 2]>,
 }
 
-/// Which 4-bit weight packing a quantized checkpoint uses (they differ in axis order, bit
-/// interleave, and zero-point convention; see `dequant_gptq` / `dequant_awq`).
+/// Which 4-bit weight packing a quantized checkpoint uses (GPTQ and AWQ differ in axis order, bit
+/// interleave, and zero-point convention).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuantKind {
     /// GPTQ 4-bit packing.

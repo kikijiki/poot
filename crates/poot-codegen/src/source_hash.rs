@@ -35,6 +35,7 @@ const SOURCES: &[(&str, &[u8])] = &[
     ("emit/targets.rs", include_bytes!("emit/targets.rs")),
     ("emit/value.rs", include_bytes!("emit/value.rs")),
     ("emit/wmma.rs", include_bytes!("emit/wmma.rs")),
+    ("emit/wmma_s8.rs", include_bytes!("emit/wmma_s8.rs")),
     ("environment.rs", include_bytes!("environment.rs")),
     ("handle.rs", include_bytes!("handle.rs")),
     ("kernel.rs", include_bytes!("kernel.rs")),

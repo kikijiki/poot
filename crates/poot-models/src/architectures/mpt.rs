@@ -1,46 +1,26 @@
-//! MPT decoder tracer for MosaicML's `mosaicml/mpt-7b` and relatives, the
-//! second ALiBi architecture (spec 254) after BLOOM. Checked against `llmfoundry/models/mpt/configuration_mpt.py`,
-//! `llmfoundry/models/layers/{attention,blocks,ffn}.py`, and HF `transformers/models/mpt/modeling_mpt.py`; several
-//! details differ from BLOOM.
+//! MPT decoder family (`mosaicml/mpt-7b` and relatives), an ALiBi architecture implemented via
+//! [`StandardFamily`] (`crate::components::standard_family`) over the standard stack and layer.
+//! Checked against `llmfoundry/models/mpt/configuration_mpt.py`,
+//! `llmfoundry/models/layers/{attention,blocks,ffn}.py`, and HF `transformers/models/mpt/modeling_mpt.py`.
 //!
-//! **Fused QKV layout.** MPT's `Wqkv` output (`[3*hidden, hidden]`) is split by `MultiheadAttention.forward` via a
-//! contiguous `qkv.split([d_model, kv_n_heads*head_dim, kv_n_heads*head_dim], dim=2)` (HF: `chunk(3, dim=2)`):
-//! block-concatenated (`[all_q | all_k | all_v]`), not BLOOM's per-head-interleaved layout (`crate::architectures::bloom`). A
-//! loader must not reuse BLOOM's `split_qkv_weight`/`split_qkv_bias`; a contiguous 3-way `row_slice` (the phi3
-//! precedent, `crates/poot-llm/src/runner.rs`'s `is_phi3()`) is correct. This tracer declares three separate
-//! `attn.{q,k,v}_proj.weight` constants, as BLOOM's does (splitting is the loader's job).
+//! **Fused QKV layout.** MPT's `Wqkv` (`[3*hidden, hidden]`) is block-concatenated
+//! (`[all_q | all_k | all_v]`), unlike BLOOM's per-head-interleaved layout. Both HF (`HF_ROWS`)
+//! and GGUF (`GGUF_MPT`) slice it into `AttnRole::{Q,K,V}` via `FusedPart::{Q,K,V}` and
+//! `family_weights_fused`.
 //!
-//! **No learnable bias.** `MPTConfig.no_bias` defaults to `true`: every linear (`Wqkv`, `out_proj`, `up_proj`,
-//! `down_proj`) has `bias=False` and the norm bias is disabled (HF `modeling_mpt.py`: `self.norm_1.bias = None`).
-//! No `.bias` constant is declared: every `linear()` call passes `None` and every norm site uses
-//! `poot_graph_ir::ops::layernorm_no_bias`.
+//! **No learnable bias.** `MPTConfig.no_bias` defaults to `true`: every linear projection is
+//! bias-free and norms use `NormKind::Layer` (no bias; `poot_graph_ir::ops::layernorm_no_bias`).
 //!
-//! **No post-embedding norm.** Unlike BLOOM's `word_embeddings_layernorm`, `MPTModel.forward` feeds
-//! `self.wte(input_ids)` straight into block 0.
+//! **No post-embedding norm.** `MPTModel.forward` feeds `wte(input_ids)` straight into block 0.
 //!
-//! **MLP: exact GELU**, not the tanh approximation. `layers/ffn.py` uses `nn.GELU(approximate="none")`; BLOOM's
-//! `bloom_gelu_forward` is the tanh form (`ops::activation::gelu`), so this tracer uses
-//! `ops::activation::gelu_erf`. Otherwise the same non-gated `down(gelu_erf(up(x)))`, width
-//! `expansion_ratio * hidden` (`4 * hidden`), names `ffn.up_proj`/`ffn.down_proj`.
+//! **MLP: exact GELU.** Uses `Gelu::Erf` (`nn.GELU(approximate="none")`) rather than BLOOM's tanh
+//! form, with non-gated `down(gelu_erf(up(x)))` of width `expansion_ratio * hidden`.
 //!
-//! **QK clipping / scale not implemented.** `attn_config` has `clip_qkv` (default `None`) and `qk_ln` (default
-//! `False`) (`attn_config_defaults`); every public `mosaicml/mpt-*` checkpoint uses the defaults, so neither is
-//! implemented (a checkpoint enabling them needs a follow-on). `softmax_scale` defaults to `None` (the standard
-//! `1/sqrt(head_dim)`).
+//! **QK clipping / scale.** `clip_qkv` and `qk_ln` are unsupported (every public `mosaicml/mpt-*`
+//! checkpoint leaves them off); `softmax_scale` defaults to `1/sqrt(head_dim)`.
 //!
-//! **ALiBi, no RoPE.** `attn_config.alibi` defaults to `true` and no public checkpoint uses another path, so this
-//! tracer always applies ALiBi and declares no rotary table. It uses the same `alibi_decode_mask_row`/
-//! `alibi_prefill_mask` primitives (`poot_llm::graphs`, spec 254) and widened mask shapes as BLOOM (a
-//! driver-level binder concern).
-//!
-//! **Attention shape.** Default `attn_type` is `"multihead_attention"` (plain MHA, `kv_n_heads == n_heads`), so
-//! `n_rep = 1`. `multiquery_attention`/grouped variants are not implemented (BLOOM has no GQA either).
-//!
-//! **Tied lm_head.** `MPTForCausalLM` ties `lm_head` to `wte` by default (`config.tie_word_embeddings`) on every
-//! public checkpoint; reused transposed, as BLOOM/gemma4.
-//!
-//! Structural template: `crate::architectures::bloom`. Primitive composition only (AGENTS.md): every op is an existing
-//! `poot_graph_ir::ops` composition (`layernorm_no_bias`/`linear`/`attention_masked`/`attention_prefill`).
+//! **ALiBi and attention shape.** Always uses ALiBi (computed in-graph by the attention component,
+//! no RoPE) with plain MHA (`kv_n_heads == n_heads`, `n_rep = 1`) and a head tied to `wte`.
 
 use crate::components::rope_table::RopeFlavor;
 use poot_quant::weights::WeightStore;

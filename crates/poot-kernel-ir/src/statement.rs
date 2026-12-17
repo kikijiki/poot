@@ -1,8 +1,8 @@
 //! Statements and what each one reads and defines.
 
 use super::{
-    FragmentMajor, FragmentRole, Local, MemoryOrdering, MemoryScope, Operand, Place,
-    ProjectionElem, Rvalue, Terminator, WmmaDtype, WmmaShape,
+    FragmentMajor, FragmentRole, LaneMap, Local, MemoryOrdering, MemoryScope, Operand, Place,
+    ProjectionElem, Rvalue, Terminator, WmmaDtype, WmmaMat, WmmaShape,
 };
 
 ir_node! {
@@ -137,7 +137,20 @@ ir_node! {
             /// The fragment local filled.
             dst: Local,
         },
-        /// Store the f32 accumulator fragment `src` to a workgroup-local (LDS) `array` of f32, the tile's first
+        /// Pack per-lane `Ty::U32` (`s8x4`) words unpacked in registers directly into a `WmmaDtype::S8`
+        /// `16x16x16` matrix fragment following `layout` (`2` words for [`LaneMap::NvptxM16N8K16`], `4` words
+        /// for [`LaneMap::Rdna3`]). Collective over the 32-lane subgroup.
+        WmmaPackS8 {
+            /// Whether this builds an `A` or `B` operand fragment.
+            which: WmmaMat,
+            /// Hardware register lane map the per-lane `words` follow.
+            layout: LaneMap,
+            /// Per-lane packed signed-byte words (`Ty::U32`).
+            words: Box<[Operand]>,
+            /// The `WmmaDtype::S8` `M16N16K16` matrix fragment written.
+            dst: Local,
+        },
+        /// Store the accumulator fragment `src` to a workgroup-local (LDS) `array`, the tile's first
         /// element at index `base`, with tile layout `major`. The epilogue and the `Opaque`-layout element
         /// access stage an accumulator in LDS this way.
         WmmaStoreLds {
@@ -276,6 +289,7 @@ pub(crate) fn stmt_defs(stmt: &Statement, f: &mut dyn FnMut(Local)) {
         | Statement::WmmaMma { dst, .. }
         | Statement::WmmaZero { dst, .. }
         | Statement::WmmaLoadLds { dst, .. }
+        | Statement::WmmaPackS8 { dst, .. }
         | Statement::WmmaElemRead { dst, .. } => f(*dst),
         _ => {}
     }
@@ -306,7 +320,7 @@ fn rvalue_reads(rvalue: &Rvalue, f: &mut dyn FnMut(Local)) {
             operand_reads(a, f);
             operand_reads(b, f);
         }
-        Rvalue::MulAdd(a, b, c) => {
+        Rvalue::MulAdd(a, b, c) | Rvalue::Dot4I8Signed { a, b, acc: c } => {
             operand_reads(a, f);
             operand_reads(b, f);
             operand_reads(c, f);
@@ -404,6 +418,11 @@ pub(crate) fn stmt_uses(stmt: &Statement, f: &mut dyn FnMut(Local)) {
             f(*src);
         }
         Statement::WmmaLoadLds { base, .. } => operand_reads(base, f),
+        Statement::WmmaPackS8 { words, .. } => {
+            for word in words {
+                operand_reads(word, f);
+            }
+        }
         Statement::WmmaElemRead { src, .. } => f(*src),
         Statement::WmmaElemWrite { dst, value, .. } => {
             f(*dst);

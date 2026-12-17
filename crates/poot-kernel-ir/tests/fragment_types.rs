@@ -33,6 +33,7 @@ fn tile(dtype: WmmaDtype, lds: bool) -> Body {
     let elem = match dtype {
         WmmaDtype::F16 => Ty::F16,
         WmmaDtype::Bf16 => Ty::BF16,
+        WmmaDtype::S8 => Ty::U32,
     };
     let buffer = |ty, mutable| Ty::Ref {
         mutable,
@@ -42,7 +43,7 @@ fn tile(dtype: WmmaDtype, lds: bool) -> Body {
         Ty::Unit,
         buffer(elem.clone(), false),
         buffer(elem.clone(), false),
-        buffer(Ty::F32, true),
+        buffer(dtype.accumulator_ty(), true),
         Ty::Usize,
         Ty::Fragment(FragmentTy::matrix(WmmaMat::A, dtype, WmmaShape::M16N16K16)),
         Ty::Fragment(FragmentTy::matrix(WmmaMat::B, dtype, WmmaShape::M16N16K16)),

@@ -24,9 +24,9 @@ pub struct StableRankCase {
 /// - `pair`: two experts, the extent with one compare-exchange stage (one expert ranks 0 on every input, which the
 ///   oracle comparison refuses as a fixture that cannot show a wrong device; the kernel's own rows cover it).
 /// - `ties`: five experts, where every row of the router's tie cases ties across the cut.
-/// - `experts_512`: the Flash-Next router width, one full workgroup of lanes.
-/// - `experts_513`: one past it, padded to 1024 so a lane owns two pairs of a stage.
-/// - `masked_64`, `masked_512`: an eligibility that is `1.0`, `2.0`, `0.0`, `0.5` and NaN.
+/// - `"stable_rank_experts_512"`: the Flash-Next router width, one full workgroup of lanes.
+/// - `"stable_rank_experts_513"`: one past it, padded to 1024 so a lane owns two pairs of a stage.
+/// - `"stable_rank_masked_64"`, `"stable_rank_masked_512"`: an eligibility that is `1.0`, `2.0`, `0.0`, `0.5` and NaN.
 pub fn cases() -> Vec<StableRankCase> {
     vec![
         case("stable_rank_pair", 2, false),

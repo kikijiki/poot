@@ -113,8 +113,8 @@ fn gpu_attention_prefill_matches_cpu_past_matmul_grid_cap() {
     // (`scores = [1,Hq,L,L]`). At Hq=1 the batched-tiled-GEMM tile count (`ceil(L/16)*ceil(L/8)`) crosses the device's
     // known-miscompile ceiling (`caps.known_miscompiles.tiled_gemm_max_workgroups`, 2^15 on the RADV default, card 095)
     // well before the output element count crosses the wg-bump's `65535*256` ceiling, so
-    // `is_batched_tiled_gemm` declines and the eqn falls to the naive `matmul_batched_dt`, which had no 2-D grid fold. L=4160
-    // (Hq=1, D=8) makes `scores` 17,305,600 elements: `is_batched_tiled_gemm` sees 135,200 tiles (> 32768, declines) while
+    // `is_batched_tileable_matmul_in` declines and the eqn falls to the naive `matmul_batched_dt`, which had no 2-D grid fold. L=4160
+    // (Hq=1, D=8) makes `scores` 17,305,600 elements: `is_batched_tileable_matmul_in` sees 135,200 tiles (> 32768, declines) while
     // `is_elementwise_2d` sees 17,305,600 > 16,776,960 (folds), the regime of the real Qwen2.5-0.5B ISL=2048 repro
     // (`14*2048*2048 = 58,720,256` elements, 458,752 tiles). Smallest synthetic shape that reproduces the naive-matmul
     // grid-cap path.
@@ -209,9 +209,9 @@ fn gpu_gdn_prefill_chunked_matches_cpu_heavy_pad() {
 
 #[test]
 fn gpu_gdn_prefill_chunked_matches_cpu_real_d() {
-    // Card 158: the f32 GDN-prefill GPU tests above (`_c64`, `_heavy_pad`) use a tiny per-head dim (D=3); the real Qwen3-Next
-    // `gdn_head_dim` is 128 (35B config). A D-dependent GPU bug (LDS-array bound, lane-count assumption, loop-tiling constant)
-    // would be invisible at D=3. L=64=chunk (one full chunk, no padding) isolates D from padding, covered by `_heavy_pad`.
+    // Card 158: the f32 GDN-prefill GPU tests above (chunked 64 and heavy-pad) use a tiny per-head dim (D=3); the real Qwen3-Next
+    // GDN head dim is 128 (35B config). A D-dependent GPU bug (LDS-array bound, lane-count assumption, loop-tiling constant)
+    // would be invisible at D=3. L=64=chunk (one full chunk, no padding) isolates D from padding.
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;

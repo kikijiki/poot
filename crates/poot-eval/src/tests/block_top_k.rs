@@ -89,7 +89,7 @@ fn assert_row(label: &str, got: &[i32], want: &[i32], k: usize) {
 
 /// The definition equals the plain selection on every row of the selection cases: ids, `-1` padding and the
 /// keep indicator, bit for bit (design section 5, tier 1). Mutations in `ops/block_top_k.rs`: rank all blocks
-/// instead of the eligible ones (`stable_descending_rank` for `_masked`); the eligibility `Ge(pos, first)`
+/// instead of the eligible ones (`stable_descending_rank` for `stable_descending_rank_masked`); the eligibility `Ge(pos, first)`
 /// for `Ge(pos, last)`; ids ranked descending instead of ascending.
 #[test]
 fn the_definition_selects_what_the_plain_selection_selects() {

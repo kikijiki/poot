@@ -678,7 +678,8 @@ fn the_eighth_sign_is_the_parity_of_the_stored_seven() {
     }
 }
 
-/// `dequantize_row_iq2_xxs`, `_iq2_xs`, `_iq2_s`, `_iq3_xxs` and `_iq3_s` of `ggml/src/ggml-quants.c`, written
+/// `dequantize_row_iq2_xxs`, `dequantize_row_iq2_xs`, `dequantize_row_iq2_s`,
+/// `dequantize_row_iq3_xxs` and `dequantize_row_iq3_s` of `ggml/src/ggml-quants.c`, written
 /// as ggml loops over the raw block with ggml's `ksigns_iq2xs` / `kmask_iq2xs` semantics, one
 /// block at a time. The descriptor decodes the same random blocks bit for bit, so the bit
 /// layouts (which `qs` word and which scale nibble feeds which value) match ggml's loops.

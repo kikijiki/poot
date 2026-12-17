@@ -484,8 +484,8 @@ fn mrope_zero_width_section_traces_and_is_inert() {
     // height/width). `Builder::slice` and `Concat` both allow zero-length ranges, so this must trace and evaluate.
     //
     // `rope_sectioned` gathers every section's position id unconditionally (FR-005), even for width 0, so the position id
-    // must still be in-bounds for `cos_table`/`sin_table` or eval panics on the gather. Production callers
-    // (`trace_prefill_mrope`/`trace_decode_mrope`) always supply an in-range id per section.
+    // must still be in-bounds for `cos_table`/`sin_table` or eval panics on the gather. Production M-RoPE
+    // callers always supply an in-range id per section.
     let b = Builder::for_tests();
     let d = 16usize;
     let max_pos = 16usize;

@@ -8,7 +8,8 @@
 //! - [`RocmContext::allocate_f32`] / [`RocmContext::upload_f32`] / [`RocmContext::download_f32`]: f32
 //!   device buffers. On Strix Halo the GPU agent's extended-scope fine-grained pool is host-visible,
 //!   so fine-pool upload/download are a `ptr::copy_nonoverlapping` into/out of a GPU-visible allocation.
-//! - [`RocmContext::synchronize`]: drain the queue (spin on the queue's read index).
+//! - [`RocmContext::synchronize`]: drain pending upload copies, await pending AQL completion signals,
+//!   and wait for the queue's read index to reach its write index.
 //! - HSACO loading and dispatch: an AQL packet is written, the doorbell rung, and a per-launch
 //!   completion signal awaited. See the crate-private `ffi::Funcs` for the function pointers.
 //!

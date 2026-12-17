@@ -458,7 +458,7 @@ struct RangeLoop {
     /// `for k in a..=b`: the condition is `counter <= END`, not `counter < END`.
     inclusive: bool,
     /// `for x in slice`: the slice param being iterated. `Some` makes this a slice loop: the loop var is a
-    /// `0..slice.len()` counter, the bound is `Len(slice)` (materialized into `len_local`), and element
+    /// `0..slice.len()` counter, the bound is `Len(slice)` (materialized into a length local), and element
     /// reads `(*loopvar)` become `(*slice)[loopvar]`. The yielded reference is never materialized.
     slice_local: Option<kir::Local>,
 }
@@ -1349,8 +1349,7 @@ fn binary_math_op_from_name(name: &str) -> Option<kir::BinOp> {
 /// (`poot_kernel_intrinsics::<item>`). Kernel sources are compiled with `--extern
 /// poot_kernel_intrinsics=<rlib>`, so a real call to one of its functions resolves to this crate; a
 /// kernel-authored helper of the same bare name (declared in the kernel's own crate, or anywhere else)
-/// never does, which is the fix for R468-009 (recognition used to be the callee's last path segment,
-/// so any function named e.g. `workgroup_barrier` became the intrinsic).
+/// never does (R468-009: recognition checks the full crate path, never just the last path segment).
 const INTRINSICS_CRATE: &str = "poot_kernel_intrinsics";
 
 /// The bare intrinsic name if `full_name` is `poot_kernel_intrinsics::<name>`; `None` for anything else,
@@ -1381,7 +1380,7 @@ fn callee_full_name(func: &smir::Operand, body: &smir::Body) -> Option<String> {
 
 /// The path of a `core`/`std` item below its crate (`std::ops::Range` -> `ops::Range`), whichever of the two crate
 /// names rustc prints for the item's DefId, or `None` for an item of any other crate. Items are compared whole,
-/// never by substring: a kernel type named `MyRange`, or a method named `next`, lives in the kernel's own crate and
+/// never by substring: a user-defined kernel range type, or a method named `next`, lives in the kernel's own crate and
 /// matches nothing here.
 fn core_item(path: &str) -> Option<&str> {
     path.strip_prefix("std::")
@@ -1405,7 +1404,7 @@ fn std_math_method_name(full_name: &str) -> Option<&str> {
     // Path shapes seen in pootc's kernel-import tests: an f32 inherent method is
     // `std::f32::<impl f32>::sqrt`; `.min()`/`.max()` on an index type (usize/i32/...) resolve through
     // `Ord` as `std::cmp::Ord::min`, with no type name in the path. A narrower "ends with
-    // `<impl f32>`" check rejected the integer index clamps that `tiled_gemm_coarsened` uses. Both
+    // `<impl f32>` check allows integer index clamps such as `u32::min` / `usize::min`. Both
     // shapes share what a shadowing kernel function lacks: a DefId in the `std`/`core` crate.
     if !(full_name.starts_with("std::") || full_name.starts_with("core::")) {
         return None;

@@ -446,8 +446,7 @@ mod tests {
         }
     }
 
-    /// A config qwen3-MoE cannot trace is a typed error naming the field: the `sparse_layer`
-    /// asserts of the old tracer are config errors now.
+    /// A config qwen3-MoE cannot trace is a typed config error naming the field.
     #[test]
     fn a_config_qwen3_moe_cannot_trace_is_a_typed_error_naming_the_field() {
         let cases: &[(&str, serde_json::Value, &str, ConfigReason)] = &[

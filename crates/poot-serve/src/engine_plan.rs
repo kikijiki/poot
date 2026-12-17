@@ -68,7 +68,7 @@ pub(crate) struct EngineArgs {
     /// Chained decode depth prepared for eligible decode batches (`ServingShapes::chain`); `None`
     /// prepares no chain.
     pub(crate) chain: Option<NonZeroUsize>,
-    /// Prompts carry embedding rows (an image front end feeds the engine): the `PrefillEmbeds`
+    /// Prompts carry embedding rows (an image front end feeds the engine): the embedding-prefill
     /// entries are planned and prepared beside the token ones.
     pub(crate) embeds: bool,
     /// Pool rows per routed selection when experts are paged ([`Driver::with_expert_pool`]).

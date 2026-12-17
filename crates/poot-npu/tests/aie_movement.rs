@@ -562,6 +562,9 @@ fn transposed_bf16_checkpoint_weight_contraction_reads_without_copying_on_the_np
         let fixture = Fixture {
             name: match precision {
                 MatmulPrecision::Narrow => "dense_contraction BF16 [16,128]x[64,128]^T narrow",
+                MatmulPrecision::QuantizedActivation => {
+                    "dense_contraction BF16 [16,128]x[64,128]^T q8_1"
+                }
                 MatmulPrecision::Exact => "dense_contraction BF16 [16,128]x[64,128]^T exact",
             },
             graph,
@@ -611,7 +614,7 @@ fn transposed_bf16_checkpoint_weight_contraction_reads_without_copying_on_the_np
             .map(|i| {
                 let v = ((i % 29) as f32 - 14.0) * 0.125;
                 match precision {
-                    MatmulPrecision::Narrow => {
+                    MatmulPrecision::Narrow | MatmulPrecision::QuantizedActivation => {
                         poot_tensor::float::bf16_to_f32(poot_tensor::float::f32_to_bf16(v))
                     }
                     MatmulPrecision::Exact => v,

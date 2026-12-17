@@ -24,9 +24,9 @@ impl<D: Device> StepLifecycle for Engine<D> {
             .bind(&mut self.executables, exe, entry, inputs, late)
     }
 
-    /// The stages share one in-order queue and every backend's `replay` only enqueues, so ordering
-    /// them takes no wait and none is reported. The drain at a program's host sync point is not one:
-    /// it stays in the enqueue's time and is counted in
+    /// The stages share one in-order queue, so ordering between them needs no inter-stage wait here.
+    /// Any fence wait a backend's `replay` itself performs (such as raw Vulkan) is reported through
+    /// [`Device::blocked_time`], while the drain at a program's host sync point is counted in
     /// [`ExecutorStats::sync_wait_ns`](crate::ExecutorStats::sync_wait_ns).
     fn enqueue_step(
         &mut self,

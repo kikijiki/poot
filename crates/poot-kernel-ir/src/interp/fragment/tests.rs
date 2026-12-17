@@ -42,6 +42,7 @@ fn element_ty(dtype: WmmaDtype) -> Ty {
     match dtype {
         WmmaDtype::F16 => Ty::F16,
         WmmaDtype::Bf16 => Ty::BF16,
+        WmmaDtype::S8 => Ty::U32,
     }
 }
 
@@ -114,7 +115,7 @@ fn tile_at(statement: &Statement, idx: u32, row_stride: u32) -> Statement {
 /// contracted extent into one fragment, equal the serial matmul over both runs: the stride and the base are the
 /// tile's, and `WmmaMma` adds to the accumulator it is given.
 ///
-/// Mutation: ignore `stride` in `tile_index` (use the tile's own width); or start every `WmmaMma` sum at
+/// Mutation: ignore `stride` when indexing a tile (use the tile's own width); or start every `WmmaMma` sum at
 /// zero instead of at the accumulator.
 #[test]
 fn strided_tiles_accumulate_over_two_runs_of_the_contracted_extent() {
@@ -558,5 +559,674 @@ fn wmma_load_lds_with_divergent_base_faults_as_divergent_collective() {
         Fault::DivergentCollective {
             invariant: "the lanes name different tiles"
         }
+    );
+}
+
+/// FR-009: `Rvalue::Dot4I8Signed` verifier positive/negative cases, signed negative-byte dot product,
+/// `i32` wrapping addition, and `serialize_grid` parity.
+#[test]
+fn dot4_i8_signed_verify_interp_and_serialize() {
+    use crate::serialize::{Grid, serialize_grid};
+
+    let slice_u32 = Ty::Ref {
+        mutable: false,
+        pointee: Box::new(Ty::Slice(Box::new(Ty::U32))),
+    };
+    let slice_i32 = Ty::Ref {
+        mutable: false,
+        pointee: Box::new(Ty::Slice(Box::new(Ty::I32))),
+    };
+    let slice_mut_i32 = Ty::Ref {
+        mutable: true,
+        pointee: Box::new(Ty::Slice(Box::new(Ty::I32))),
+    };
+    let build = |a_ty: Ty, b_ty: Ty, acc_ty: Ty, dst_ty: Ty| {
+        let locals = vec![
+            LocalDecl {
+                ty: Ty::Unit,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: slice_u32.clone(),
+                mutable: false,
+            },
+            LocalDecl {
+                ty: slice_u32.clone(),
+                mutable: false,
+            },
+            LocalDecl {
+                ty: slice_i32.clone(),
+                mutable: false,
+            },
+            LocalDecl {
+                ty: slice_mut_i32.clone(),
+                mutable: true,
+            },
+            LocalDecl {
+                ty: Ty::Usize,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: a_ty,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: b_ty,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: acc_ty,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: dst_ty,
+                mutable: false,
+            },
+        ];
+        let idx = |p: u32| Place {
+            local: local(p),
+            projection: vec![ProjectionElem::Deref, ProjectionElem::Index(local(5))],
+        };
+        let mut body = Body::new(
+            "dot4_test",
+            4,
+            locals,
+            vec![
+                BasicBlock {
+                    statements: vec![],
+                    terminator: Terminator::ThreadIndexCall {
+                        destination: Place::local(local(5)),
+                        dim: IndexAxis::X,
+                        target: BlockId { index: 1 },
+                    },
+                },
+                BasicBlock {
+                    statements: vec![
+                        Statement::Assign(
+                            Place::local(local(6)),
+                            Rvalue::Use(Operand::Copy(idx(1))),
+                        ),
+                        Statement::Assign(
+                            Place::local(local(7)),
+                            Rvalue::Use(Operand::Copy(idx(2))),
+                        ),
+                        Statement::Assign(
+                            Place::local(local(8)),
+                            Rvalue::Use(Operand::Copy(idx(3))),
+                        ),
+                        Statement::Assign(
+                            Place::local(local(9)),
+                            Rvalue::Dot4I8Signed {
+                                a: Operand::Copy(Place::local(local(6))),
+                                b: Operand::Copy(Place::local(local(7))),
+                                acc: Operand::Copy(Place::local(local(8))),
+                            },
+                        ),
+                        Statement::Assign(
+                            idx(4),
+                            Rvalue::Use(Operand::Copy(Place::local(local(9)))),
+                        ),
+                    ],
+                    terminator: Terminator::Return,
+                },
+            ],
+        );
+        body.workgroup_size = [4, 1, 1];
+        body
+    };
+
+    // Valid body verifies and executes signed negative bytes + i32 wrapping addition.
+    let valid = build(Ty::U32, Ty::U32, Ty::I32, Ty::I32);
+    valid.verify().unwrap();
+
+    // Negative verifier cases: wrong `a`, wrong `b`, wrong `acc`, wrong `dst`.
+    for (label, bad) in [
+        ("a_i32", build(Ty::I32, Ty::U32, Ty::I32, Ty::I32)),
+        ("b_f32", build(Ty::U32, Ty::F32, Ty::I32, Ty::I32)),
+        ("acc_u32", build(Ty::U32, Ty::U32, Ty::U32, Ty::I32)),
+        ("dst_u32", build(Ty::U32, Ty::U32, Ty::I32, Ty::U32)),
+    ] {
+        assert!(
+            matches!(
+                bad.verify().unwrap_err().kind,
+                VerifyErrorKind::TypeMismatch { .. }
+            ),
+            "{label} should fail with TypeMismatch"
+        );
+    }
+
+    let pack = |bytes: [i8; 4]| u32::from_le_bytes(bytes.map(|v| v as u8));
+    let a = [
+        pack([1, 2, 3, 4]),
+        pack([-128, -1, 127, -50]),
+        pack([127, 127, 127, 127]),
+        pack([-128, -128, -128, -128]),
+    ];
+    let b = [
+        pack([1, 1, 1, 1]),
+        pack([2, -3, -1, 4]),
+        pack([1, 0, 0, 0]),
+        pack([-128, 127, -1, 1]),
+    ];
+    let acc = [1000i32, -100, i32::MAX, 0];
+    let dot_ref = |x: [i8; 4], y: [i8; 4], c: i32| -> i32 {
+        x.into_iter().zip(y).fold(c, |s, (xi, yi)| {
+            s.wrapping_add(i32::from(xi) * i32::from(yi))
+        })
+    };
+    let want = [
+        dot_ref([1, 2, 3, 4], [1, 1, 1, 1], 1000),
+        dot_ref([-128, -1, 127, -50], [2, -3, -1, 4], -100),
+        dot_ref([127, 127, 127, 127], [1, 0, 0, 0], i32::MAX),
+        dot_ref([-128, -128, -128, -128], [-128, 127, -1, 1], 0),
+    ];
+
+    let mut bufs = [
+        Buffer::from_u32s(&a),
+        Buffer::from_u32s(&b),
+        Buffer::from_i32s(&acc),
+        Buffer::from_i32s(&[0; 4]),
+    ];
+    run(&valid, [1, 1, 1], &mut bufs).unwrap();
+    assert_eq!(bufs[3].to_i32s().unwrap(), want);
+
+    // Grid serialization accepts Dot4I8Signed and agrees bit-for-bit.
+    let serialized = serialize_grid(&valid, Grid { threads: [4, 1, 1] }).unwrap();
+    let mut ser_bufs = [
+        Buffer::from_u32s(&a),
+        Buffer::from_u32s(&b),
+        Buffer::from_i32s(&acc),
+        Buffer::from_i32s(&[0; 4]),
+    ];
+    run(&serialized, [1, 1, 1], &mut ser_bufs).unwrap();
+    assert_eq!(ser_bufs[3].to_i32s().unwrap(), want);
+}
+
+/// FR-012: `WmmaDtype::S8` + `Statement::WmmaPackS8` under both `LaneMap::Rdna3` and
+/// `LaneMap::NvptxM16N8K16`: verifier positive/negative checks, `serialize_grid` refusal, and
+/// interpreter end-to-end 16x16x16 signed-int8 matmul simulation.
+#[test]
+fn s8_wmma_pack_verify_serialize_and_interp_for_both_lane_maps() {
+    use crate::serialize::{Grid, SerializeError, serialize_grid};
+    use crate::{FragmentMajor, FragmentTy, LaneMap, WorkgroupLocalDecl};
+
+    assert_eq!(WmmaDtype::S8.accumulator_ty(), Ty::I32);
+    assert_eq!(WmmaDtype::F16.accumulator_ty(), Ty::F32);
+    assert_eq!(WmmaDtype::Bf16.accumulator_ty(), Ty::F32);
+
+    // Generate deterministic 16x16 signed int8 A and B tiles.
+    let mut a_i8 = [0i8; 256];
+    let mut b_i8 = [0i8; 256];
+    for i in 0..256 {
+        a_i8[i] = ((i as i32 * 37 - 111) % 255 - 127) as i8;
+        b_i8[i] = ((i as i32 * 53 + 19) % 255 - 127) as i8;
+    }
+    let mut want = [0i32; 256];
+    for r in 0..16 {
+        for c in 0..16 {
+            let mut sum = 0i32;
+            for k in 0..16 {
+                sum = sum.wrapping_add(i32::from(a_i8[r * 16 + k]) * i32::from(b_i8[k * 16 + c]));
+            }
+            want[r * 16 + c] = sum;
+        }
+    }
+
+    // Pack A as row-major 16x4 u32 words and B as col-major 16x4 u32 words (column n, k_word 0..4).
+    let mut a_words = vec![0u32; 64];
+    let mut b_words = vec![0u32; 64];
+    for r in 0..16 {
+        for kw in 0..4 {
+            a_words[r * 4 + kw] = u32::from_le_bytes([
+                a_i8[r * 16 + kw * 4] as u8,
+                a_i8[r * 16 + kw * 4 + 1] as u8,
+                a_i8[r * 16 + kw * 4 + 2] as u8,
+                a_i8[r * 16 + kw * 4 + 3] as u8,
+            ]);
+            b_words[r * 4 + kw] = u32::from_le_bytes([
+                b_i8[(kw * 4) * 16 + r] as u8,
+                b_i8[(kw * 4 + 1) * 16 + r] as u8,
+                b_i8[(kw * 4 + 2) * 16 + r] as u8,
+                b_i8[(kw * 4 + 3) * 16 + r] as u8,
+            ]);
+        }
+    }
+
+    for layout in [LaneMap::Rdna3, LaneMap::NvptxM16N8K16] {
+        let slice_u32 = Ty::Ref {
+            mutable: false,
+            pointee: Box::new(Ty::Slice(Box::new(Ty::U32))),
+        };
+        let slice_mut_i32 = Ty::Ref {
+            mutable: true,
+            pointee: Box::new(Ty::Slice(Box::new(Ty::I32))),
+        };
+        let n_words = match layout {
+            LaneMap::Rdna3 => 4,
+            LaneMap::NvptxM16N8K16 => 2,
+        };
+        // Per-lane pre-indexed word buffers (32 lanes * n_words) so each lane loads its own words
+        // and feeds them into `WmmaPackS8`.
+        let mut lane_a = vec![0u32; 32 * n_words];
+        let mut lane_b = vec![0u32; 32 * n_words];
+        for lane in 0..32 {
+            match layout {
+                LaneMap::Rdna3 => {
+                    let rc = lane % 16;
+                    for kw in 0..4 {
+                        lane_a[lane * 4 + kw] = a_words[rc * 4 + kw];
+                        lane_b[lane * 4 + kw] = b_words[rc * 4 + kw];
+                    }
+                }
+                LaneMap::NvptxM16N8K16 => {
+                    let group = lane / 4;
+                    let tid = lane % 4;
+                    lane_a[lane * 2] = a_words[group * 4 + tid];
+                    lane_a[lane * 2 + 1] = a_words[(group + 8) * 4 + tid];
+                    lane_b[lane * 2] = b_words[group * 4 + tid];
+                    lane_b[lane * 2 + 1] = b_words[(group + 8) * 4 + tid];
+                }
+            }
+        }
+
+        // Locals:
+        // _0 unit, _1 a_buf &[u32], _2 b_buf &[u32], _3 out &mut [i32],
+        // _4 lane usize, _5 base usize, _6 zero usize,
+        // _7 frag_a, _8 frag_b, _9 frag_c,
+        // _10..(_10+n_words) idx locals, then a_w locals, then b_w locals.
+        let mut locals = vec![
+            LocalDecl {
+                ty: Ty::Unit,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: slice_u32.clone(),
+                mutable: false,
+            },
+            LocalDecl {
+                ty: slice_u32,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: slice_mut_i32,
+                mutable: true,
+            },
+            LocalDecl {
+                ty: Ty::Usize,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: Ty::Usize,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: Ty::Usize,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: Ty::Fragment(FragmentTy::matrix_major(
+                    WmmaMat::A,
+                    WmmaDtype::S8,
+                    WmmaShape::M16N16K16,
+                    FragmentMajor::Row,
+                )),
+                mutable: true,
+            },
+            LocalDecl {
+                ty: Ty::Fragment(FragmentTy::matrix_major(
+                    WmmaMat::B,
+                    WmmaDtype::S8,
+                    WmmaShape::M16N16K16,
+                    FragmentMajor::Col,
+                )),
+                mutable: true,
+            },
+            LocalDecl {
+                ty: Ty::Fragment(FragmentTy::accumulator(WmmaDtype::S8, WmmaShape::M16N16K16)),
+                mutable: true,
+            },
+        ];
+        let mut stmts = vec![
+            Statement::Assign(
+                Place::local(local(5)),
+                Rvalue::BinaryOp(
+                    BinOp::Mul,
+                    Operand::Copy(Place::local(local(4))),
+                    Operand::Const(Constant::Usize(n_words as u64)),
+                ),
+            ),
+            Statement::Assign(Place::local(local(6)), Rvalue::Use(constant(0))),
+            Statement::WmmaZero {
+                dtype: WmmaDtype::S8,
+                shape: WmmaShape::M16N16K16,
+                dst: local(9),
+            },
+        ];
+        let mut a_ops = Vec::new();
+        let mut b_ops = Vec::new();
+        for w in 0..n_words {
+            let idx_l = Local {
+                index: locals.len() as u32,
+            };
+            locals.push(LocalDecl {
+                ty: Ty::Usize,
+                mutable: false,
+            });
+            let aw_l = Local {
+                index: locals.len() as u32,
+            };
+            locals.push(LocalDecl {
+                ty: Ty::U32,
+                mutable: false,
+            });
+            let bw_l = Local {
+                index: locals.len() as u32,
+            };
+            locals.push(LocalDecl {
+                ty: Ty::U32,
+                mutable: false,
+            });
+            stmts.push(Statement::Assign(
+                Place::local(idx_l),
+                Rvalue::BinaryOp(
+                    BinOp::Add,
+                    Operand::Copy(Place::local(local(5))),
+                    Operand::Const(Constant::Usize(w as u64)),
+                ),
+            ));
+            stmts.push(Statement::Assign(
+                Place::local(aw_l),
+                Rvalue::Use(Operand::Copy(Place {
+                    local: local(1),
+                    projection: vec![ProjectionElem::Deref, ProjectionElem::Index(idx_l)],
+                })),
+            ));
+            stmts.push(Statement::Assign(
+                Place::local(bw_l),
+                Rvalue::Use(Operand::Copy(Place {
+                    local: local(2),
+                    projection: vec![ProjectionElem::Deref, ProjectionElem::Index(idx_l)],
+                })),
+            ));
+            a_ops.push(Operand::Copy(Place::local(aw_l)));
+            b_ops.push(Operand::Copy(Place::local(bw_l)));
+        }
+        stmts.push(Statement::WmmaPackS8 {
+            which: WmmaMat::A,
+            layout,
+            words: a_ops.into_boxed_slice(),
+            dst: local(7),
+        });
+        stmts.push(Statement::WmmaPackS8 {
+            which: WmmaMat::B,
+            layout,
+            words: b_ops.into_boxed_slice(),
+            dst: local(8),
+        });
+        stmts.push(Statement::WmmaMma {
+            dtype: WmmaDtype::S8,
+            shape: WmmaShape::M16N16K16,
+            a: local(7),
+            b: local(8),
+            c: local(9),
+            dst: local(9),
+        });
+        stmts.push(Statement::WmmaStore {
+            dtype: WmmaDtype::S8,
+            shape: WmmaShape::M16N16K16,
+            tile: Place {
+                local: local(3),
+                projection: vec![ProjectionElem::Deref, ProjectionElem::Index(local(6))],
+            },
+            stride: 16,
+            src: local(9),
+        });
+
+        let mut body = Body::new(
+            "s8_wmma",
+            3,
+            locals,
+            vec![
+                BasicBlock {
+                    statements: vec![],
+                    terminator: Terminator::ThreadIndexCall {
+                        destination: Place::local(local(4)),
+                        dim: IndexAxis::LocalX,
+                        target: BlockId { index: 1 },
+                    },
+                },
+                BasicBlock {
+                    statements: stmts,
+                    terminator: Terminator::Return,
+                },
+            ],
+        );
+        body.workgroup_size = [32, 1, 1];
+        body.verify().unwrap();
+
+        // serialize_grid refuses WmmaPackS8 as Subgroup.
+        assert_eq!(
+            serialize_grid(
+                &body,
+                Grid {
+                    threads: [32, 1, 1]
+                }
+            )
+            .unwrap_err(),
+            SerializeError::Subgroup
+        );
+
+        let mut bufs = [
+            Buffer::from_u32s(&lane_a),
+            Buffer::from_u32s(&lane_b),
+            Buffer::from_i32s(&[0; 256]),
+        ];
+        run(&body, [1, 1, 1], &mut bufs).unwrap();
+        assert_eq!(bufs[2].to_i32s().unwrap(), want, "{layout:?}");
+
+        // Negative verifier checks: wrong word count, non-U32 word, wrong WmmaElemRead dst type,
+        // and non-U32 LDS array for S8 WmmaLoadLds.
+        let mut wrong_count = body.clone();
+        if let Some(Statement::WmmaPackS8 { words, .. }) = wrong_count.blocks[1]
+            .statements
+            .iter_mut()
+            .find(|s| matches!(s, Statement::WmmaPackS8 { .. }))
+        {
+            *words = vec![Operand::Const(Constant::U32(0))].into_boxed_slice();
+        }
+        assert!(matches!(
+            wrong_count.verify().unwrap_err().kind,
+            VerifyErrorKind::WmmaPackWordCount { .. }
+        ));
+
+        let mut bad_elem_read = body.clone();
+        let f32_dst = Local {
+            index: bad_elem_read.locals.len() as u32,
+        };
+        bad_elem_read.locals.push(LocalDecl {
+            ty: Ty::F32,
+            mutable: true,
+        });
+        bad_elem_read.blocks[1]
+            .statements
+            .push(Statement::WmmaElemRead {
+                src: local(9),
+                idx: 0,
+                dst: f32_dst,
+            });
+        assert!(matches!(
+            bad_elem_read.verify().unwrap_err().kind,
+            VerifyErrorKind::TypeMismatch {
+                what: "fragment element",
+                expected: Ty::I32,
+                found: Ty::F32,
+            }
+        ));
+
+        let mut bad_lds = body.clone();
+        bad_lds.workgroup_locals.push(WorkgroupLocalDecl {
+            elem_ty: Ty::F16,
+            len: 64,
+        });
+        bad_lds.blocks[1].statements.push(Statement::WmmaLoadLds {
+            role: FragmentRole::Matrix(WmmaMat::A),
+            dtype: WmmaDtype::S8,
+            shape: WmmaShape::M16N16K16,
+            array: 0,
+            base: constant(0),
+            major: FragmentMajor::Row,
+            stride: 4,
+            dst: local(7),
+        });
+        assert!(matches!(
+            bad_lds.verify().unwrap_err().kind,
+            VerifyErrorKind::TypeMismatch {
+                what: "S8 fragment matrix LDS array element",
+                expected: Ty::U32,
+                found: Ty::F16,
+            }
+        ));
+    }
+}
+
+/// On `LaneMap::Rdna3`, `WmmaPackS8` requires lanes `16..32` to supply the exact same 4 words as
+/// lanes `0..16`. Diverging in the upper half-wave must fault with `Fault::DivergentCollective`.
+///
+/// Mutation: drop the `lane_in_sub >= 16` comparison in `Workgroup::wmma_pack_s8`; the divergent
+/// upper half-wave is silently ignored and this test fails.
+#[test]
+fn rdna3_wmma_pack_s8_faults_when_upper_half_wave_diverges() {
+    use crate::{FragmentMajor, FragmentTy, LaneMap};
+
+    let slice_u32 = Ty::Ref {
+        mutable: false,
+        pointee: Box::new(Ty::Slice(Box::new(Ty::U32))),
+    };
+    // Locals: _0 unit, _1 words &[u32], _2 lane usize, _3 base usize, _4 frag_a,
+    // followed by 4 (idx, word) pairs.
+    let mut locals = vec![
+        LocalDecl {
+            ty: Ty::Unit,
+            mutable: false,
+        },
+        LocalDecl {
+            ty: slice_u32,
+            mutable: false,
+        },
+        LocalDecl {
+            ty: Ty::Usize,
+            mutable: false,
+        },
+        LocalDecl {
+            ty: Ty::Usize,
+            mutable: false,
+        },
+        LocalDecl {
+            ty: Ty::Fragment(FragmentTy::matrix_major(
+                WmmaMat::A,
+                WmmaDtype::S8,
+                WmmaShape::M16N16K16,
+                FragmentMajor::Row,
+            )),
+            mutable: true,
+        },
+    ];
+    let mut stmts = vec![Statement::Assign(
+        Place::local(local(3)),
+        Rvalue::BinaryOp(
+            BinOp::Mul,
+            Operand::Copy(Place::local(local(2))),
+            Operand::Const(Constant::Usize(4)),
+        ),
+    )];
+    let mut word_ops = Vec::with_capacity(4);
+    for w in 0..4u64 {
+        let idx_l = Local {
+            index: locals.len() as u32,
+        };
+        locals.push(LocalDecl {
+            ty: Ty::Usize,
+            mutable: false,
+        });
+        let val_l = Local {
+            index: locals.len() as u32,
+        };
+        locals.push(LocalDecl {
+            ty: Ty::U32,
+            mutable: false,
+        });
+        stmts.push(Statement::Assign(
+            Place::local(idx_l),
+            Rvalue::BinaryOp(
+                BinOp::Add,
+                Operand::Copy(Place::local(local(3))),
+                Operand::Const(Constant::Usize(w)),
+            ),
+        ));
+        stmts.push(Statement::Assign(
+            Place::local(val_l),
+            Rvalue::Use(Operand::Copy(Place {
+                local: local(1),
+                projection: vec![ProjectionElem::Deref, ProjectionElem::Index(idx_l)],
+            })),
+        ));
+        word_ops.push(Operand::Copy(Place::local(val_l)));
+    }
+    stmts.push(Statement::WmmaPackS8 {
+        which: WmmaMat::A,
+        layout: LaneMap::Rdna3,
+        words: word_ops.into_boxed_slice(),
+        dst: local(4),
+    });
+
+    let mut body = Body::new(
+        "rdna3_divergent_pack",
+        1,
+        locals,
+        vec![
+            BasicBlock {
+                statements: vec![],
+                terminator: Terminator::ThreadIndexCall {
+                    destination: Place::local(local(2)),
+                    dim: IndexAxis::LocalX,
+                    target: BlockId { index: 1 },
+                },
+            },
+            BasicBlock {
+                statements: stmts,
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    body.workgroup_size = [32, 1, 1];
+    body.verify().unwrap();
+
+    // Baseline: lanes 16..32 match lanes 0..16 -> succeeds.
+    let mut words = vec![0u32; 32 * 4];
+    for lane in 0..32 {
+        let rc = (lane % 16) as u32;
+        for kw in 0..4 {
+            words[lane * 4 + kw] = rc * 10 + kw as u32;
+        }
+    }
+    let mut ok_bufs = [Buffer::from_u32s(&words)];
+    run(&body, [1, 1, 1], &mut ok_bufs).unwrap();
+
+    // Diverge a single word on lane 21 (upper half-wave counterpart of lane 5).
+    words[21 * 4 + 2] ^= 1;
+    let mut bad_bufs = [Buffer::from_u32s(&words)];
+    let err = run(&body, [1, 1, 1], &mut bad_bufs).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            InterpError::Fault {
+                lane: 21,
+                fault: Fault::DivergentCollective {
+                    invariant: "RDNA3 WmmaPackS8 lanes 16..32 must replicate lanes 0..16"
+                },
+                ..
+            }
+        ),
+        "expected DivergentCollective on lane 21, got {err:?}"
     );
 }

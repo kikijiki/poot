@@ -1033,8 +1033,7 @@ fn exact_i32_planner_rejects_static_numel_overflow() {
 /// inferred one. This proves the planned kernel's launch dims track the graph's real output shape.
 ///
 /// MUTATION (recorded here, never left in the tree): in `planner.rs`'s `PlanCtx::new`, `out_shape:
-/// &aval.shape` was changed to `out_shape: &[1, 1]`,
-/// reproducing the pre-card-525 shape of bug this closes (a caller-suppliable shape read unchecked).
+/// &aval.shape` was changed to `out_shape: &[1, 1]` (a wrong shape read unchecked).
 /// Rerunning this test then panicked: `assertion `left == right` failed left: [1, 1, 1] right: [32,
 /// 1, 1]` - the mutated code baked the wrong `[1,1]` shape into the plan instead of the graph's real
 /// `[4,8]`. Restoring the `g.aval` read made it green again.
@@ -1071,7 +1070,7 @@ pub(crate) fn refusal_of(result: Result<Plan, PlanError>, what: &str) -> Refusal
     }
 }
 
-/// Like `matmul_key` but surfaces the planner's `Result`, for the mixed-dtype cases the planner rejects.
+/// Plans the graph's matmul equation and surfaces the planner's `Result`, for mixed-dtype rejection cases.
 fn try_matmul_plan_planned(g: &Graph, backend: Backend) -> Result<(Plan, KernelChoice), PlanError> {
     let eqn = g
         .eqns()
@@ -2287,8 +2286,8 @@ fn an_elementwise_request_declares_its_widened_workgroup_before_generation() {
 /// choice's digest, and `finalize` refuses a dispatch whose key or elementwise workgroup is not the choice's.
 ///
 /// MUTATION (recorded here, never left in the tree): in `kernel_mapping::finalize`, before
-/// `check_launch_ownership`, re-add the old post-hoc shaping on a dispatch whose request owns its launch
-/// (`set_workgroup_x(256)` on the single dispatch and `append_key("+wg256x1x1")`). The plan validation goes red:
+/// `check_launch_ownership`, force a post-hoc workgroup width of 256 on the single dispatch whose
+/// request owns its launch and suffix its key with `"+wg256x1x1"`. The plan validation goes red:
 /// `called Result::unwrap() on an Err value: InvalidDispatchPlan(KeyNotChoice { dispatch: 0, key: "<digest>+wg256x1x1",
 /// expected: "<digest>" })`. Restored: green again.
 #[test]
@@ -2828,7 +2827,7 @@ fn gdn_decode_matmuls_route_as_expected_on_amdgcn() {
     // Pins the routing of `delta_rule_step`'s 3 per-layer decode MatMul eqns
     // (`poot_blocks::recurrence`, H=32, D=128) on `Backend::AmdGcn`:
     //   - `kv = k @ s_decayed`   [1,32,1,128] @ [1,32,128,128] -> [1,32,1,128]  (M=1, operand-2 not a
-    //     Transpose output) hits `is_decode_attn_gemv` -> the LDS-parallel `attn_scores_v_gemv_lds`
+    //     Transpose output) hits `is_decode_attn_gemv_in` -> the LDS-parallel `attn_scores_v_gemv_lds`
     //     kernel, same as decode `scores @ V` above.
     //   - `o = q_scaled @ s_out` has the same shape/operand-producer as `kv` -> same kernel.
     //   - `outer = k_col @ delta` [1,32,128,1] @ [1,32,1,128] -> [1,32,128,128] (M=128) takes the generated
@@ -3010,11 +3009,9 @@ fn cast_plan(in_dt: GDt, to: GDt, backend: Backend) -> Result<Plan, PlanError> {
 
 #[test]
 fn cast_arm_matches_dtype_pairs_exhaustively() {
-    // The "cast(i32->f32) emits a bf16 kernel" landmine: the Cast arm used to dispatch on the target
-    // dtype only, so every non-F16 source of a Cast-to-F32 got `cast_bf16_to_f32`, reinterpreting an i32
-    // source's bytes as packed bf16 halves and diverging from the CPU oracle (which treats the unwired
-    // cast as identity). The arm now matches the (input, output) pair: each wired pair requests its own
-    // kernel, same-dtype casts alias (identity), unwired pairs are rejected by name.
+    // The `Cast` arm matches the `(input, output)` pair exhaustively: each wired pair requests its
+    // own kernel, same-dtype casts alias (identity), and unwired pairs are rejected by name (so
+    // `cast(i32 -> f32)` can never fall through to `cast_bf16_to_f32`).
     for (in_dt, to) in [
         (GDt::F32, GDt::BF16),
         (GDt::F32, GDt::F16),
@@ -3911,7 +3908,7 @@ fn a_collective_inside_a_stage_graph_is_refused_by_compile() {
 
 // --- spec 132 phase 1 (strided views) ---
 
-/// `a -(movement)-> t`, with `t` fed into `binary_add(t, t)` so `t`'s only consumer reads a layout
+/// `a -(movement)-> t`, with `t` fed into `Builder::binary(ElementwiseBinOp::Add, t, t)` so `t`'s only consumer reads a layout
 /// and `compute_views` promotes it to a view. Returns the graph, `t`'s value id, and the movement eqn's
 /// index (callers pull its `OpKind` off `g.eqns`, matching what `compute_views`/`apply_movement` see).
 fn view_test_graph(
@@ -4972,9 +4969,8 @@ const ATTENTION_TARGETS: [fn() -> Backend; 3] = [
     || Backend::Nvptx,
 ];
 
-/// Every attention shape the five old bodies covered plans one generated attention request on all three
-/// targets: Llama GQA decode (`B = 1` and `B = 4`), the D = 256 decode the imported body capped at, the
-/// D = 512 decode SPIR-V used to refuse, a plain prefill, gemma-style softcapped prefill, and the ALiBi
+/// Every attention shape plans one generated attention request on all three targets:
+/// Llama GQA decode (`B = 1` and `B = 4`), D = 256 decode, D = 512 decode, a plain prefill, gemma-style softcapped prefill, and the ALiBi
 /// per-head-mask decode and prefill. The request carries each equation's own extents, mask kind and score
 /// transform. Mutation: map the per-head mask to `MaskKind::Broadcast` (or drop the per-head case from the
 /// planner's spec) and the ALiBi rows go red.
@@ -5468,11 +5464,10 @@ fn the_split_kv_plan_records_the_exact_resources_of_both_launches() {
     assert_eq!(used(&dispatches[1]).workgroup, [lanes as u32, 1, 1]);
 }
 
-/// Regression: `is_elementwise_2d` used to gate every arm on `dtype == F32`, including Binary/Unary/
-/// MatMul, whose kernel bodies are dtype-parameterized (`plan_eqn` derives `dt` from the eqn's output
+/// Regression: `is_elementwise_2d` admits BF16/F16 as well as F32 for Binary/Unary/MatMul,
+/// whose kernel bodies are dtype-parameterized (`plan_eqn` derives `dt` from the eqn's output
 /// dtype independently of this predicate; see `matmul_batched_dt_grid`'s call site feeding it
-/// `fty(odt)`). A BF16/F16 elementwise/matmul op above the `65535*256` element fold ceiling would
-/// keep the 1-D grid and hit the `GridCap` crash this predicate prevents. Only the imported-body-only
+/// `fty(odt)`), so large BF16/F16 dispatches fold to 2-D instead of hitting `GridCap`. Only the imported-body-only
 /// arms (ScatterUpdate/DynamicUpdateSlice/Transpose/Slice/Broadcast/Concat) are F32-locked (no
 /// other-dtype imported variant), so those stay gated.
 #[test]
@@ -5938,8 +5933,8 @@ fn card449_d1_dense_row_gather_e4m3_plans_on_every_typed_packed_backend() {
 
 /// Card 450 ROCm: the very same imported packed-BF16 row-gather body plans on AmdGcn, with the key
 /// unchanged (the key names the source dtype, not the backend, as the wgpu row pins), so the ROCm
-/// typed walk dispatches the identical kernel the wgpu walk does. Host-side plan evidence only; the
-/// device receipt is `card450rocm_exact_decode_two_steps_match_cpu_oracle`.
+/// typed walk dispatches the identical kernel the wgpu walk does (host-side plan check; device
+/// parity lives in `poot-rocm-device`).
 #[test]
 fn card450_dense_row_gather_plans_on_amdgcn_with_the_wgpu_key() {
     let g = dense_row_gather_graph(8, 4, 3, GDt::BF16);

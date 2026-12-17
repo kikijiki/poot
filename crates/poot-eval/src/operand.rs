@@ -21,7 +21,7 @@ pub(crate) fn env_value(env: &ValueTable<Option<Value>>, id: ValueId) -> Result<
 }
 
 /// `eqn.inputs[position]` as a graph value id; a literal there is [`EvalError::Unsupported`] (every
-/// op admitting a literal operand reads it through [`i32_words`]/[`f32_literal`] instead).
+/// op admitting a literal operand reads it through [`i32_words`] or `Scalar::F32` instead).
 fn operand_value(eqn: &Eqn, position: usize) -> Result<ValueId, EvalError> {
     match eqn.inputs.get(position) {
         Some(Atom::Value(id)) => Ok(*id),
@@ -160,7 +160,7 @@ pub(crate) fn e4m3_tensor<'a>(
     }
 }
 
-/// The generic [`Value`] operand at `position`, for ops the storage-aware walk dispatches by the
+/// The generic [`Value`] operand at `position`, for ops the evaluator walk dispatches by the
 /// bound carrier itself (`Reshape`, `Gather`, `Concat`, ...) rather than by a declared dtype.
 pub(crate) fn value_operand<'a>(
     eqn: &Eqn,

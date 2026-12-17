@@ -67,7 +67,7 @@ pub enum OpKind {
     /// A nullary range `[0, 1, .., len)`, shape `[len]`, in `dtype` (F32 or I32): the explicit iota primitive that
     /// replaces the reserved named per-expert range graph constants (R466-019). Ranges are computed from
     /// this equation, not bound by a checkpoint binder. The compiler folds every `Iota` into a
-    /// [`crate::Storage::Computed`] graph constant ([`crate::transform::fold_iota`]) before planning, so
+    /// [`crate::Storage::Computed`] graph constant (`poot-graph-plan`'s `fold_iota` pass) before planning, so
     /// the planner never lowers an iota kernel; an unfolded `Iota` at the planner is a typed refusal.
     /// An I32 range is exact for every `len` an `i32` holds; an F32 one only below 2^24 (any other `dtype`,
     /// or an I32 `len` above `i32::MAX`, is a shape error).
@@ -129,6 +129,14 @@ pub enum OpKind {
         /// How the activation and the decoded weight are read (POOT-1430).
         precision: OperandPrecision,
     },
+    /// Quantize contiguous 32-element blocks along the last axis of an `F32`, `BF16`, or `F16` activation
+    /// tensor `[.., K]` (`K > 0`, `K % 32 == 0`) into a 16-byte-aligned planar-row `I32` buffer of shape
+    /// `[.., q8_1_row_words(K)]` carrying 32 round-to-nearest-even `int8` codes (`[-127, 127]`) and binary16
+    /// `(d_x, s_32, s_lo16, s_hi16)` metadata per 32-element block (POOT-1762).
+    ///
+    /// Non-finite inputs (`NaN`, `+-Inf`, or `amax / 127.0 > 65504.0`) store non-finite binary16 `d_x` without
+    /// clamping or zeroing so downstream `Q8_1` contractions propagate non-finite values.
+    QuantizeActivationQ8_1,
     /// Compiler-only replacement for an axis-0 `Gather` of a packed weight's rows (card 642/545a,
     /// quantized GGUF token embeddings): `out[.., :] = decode(ids[..], :)`. Inputs are the
     /// weight's `descriptor.sources()` I8 carriers, in that order, then the row ids (I32, any
@@ -146,7 +154,7 @@ pub enum OpKind {
     ///
     /// Card 380. Builders do not expose it; like [`OpKind::PackedContraction`], it exists so a recognizer can fold
     /// `MatMul(a, Transpose([1, 0], w))` into one equation that reads the weight in checkpoint order
-    /// (`transform::fold_dense_contractions`). Without the fold, lowering the Qwen3.8-27B LM head needs a
+    /// (`poot-graph-plan`'s `fold_dense_contractions` pass). Without the fold, lowering the Qwen3.5-27B LM head needs a
     /// transposed copy of a `[vocab, hidden]` matrix or widening it to F32, and the epic forbids both.
     ///
     /// `weight` is any arithmetic float dtype (BF16, F32 or F16); [`OpKind::infer`] rejects the rest. Which of
@@ -190,7 +198,7 @@ pub enum OpKind {
     /// (`I32`, any shape `S`, including a scalar); the output is `S ++ [R]` F32.
     ///
     /// Card 381, the sibling of [`OpKind::DenseContraction`]. Builders do not expose it: it exists so a recognizer
-    /// can fold `Cast(F32, Gather { axis: 0 })` into one equation (`transform::fold_dense_bf16_row_gathers`).
+    /// can fold `Cast(F32, Gather { axis: 0 })` into one equation (`poot-graph-plan`'s `fold_dense_bf16_row_gathers` pass).
     /// Without the fold, lowering the Qwen3.8-27B token embedding on wgpu means widening a `[vocab, hidden]` table
     /// to F32 and casting it back to BF16, and the epic forbids both copies.
     ///
@@ -336,10 +344,11 @@ pub enum OpKind {
     /// table that would broadcast `x` up. Output type == `x`'s type. The
     /// definition is the `ops::rope_partial` half-split-rotate decomposition
     /// (`out = xr*cos + rotate_half(xr)*sin`, `rotate_half(x) = concat(-x2, x1)` with `x1 = x[..half]`,
-    /// `x2 = x[half..rot]`, `half = rot/2`); eval reproduces it exactly. Introduced by `transform::rope_fusion`
-    /// (structural match of that chain), lowered to the synthesized `kernelgen::rope` kernel: one dispatch replacing
-    /// the slice/slice/neg/concat/mul/mul/add chain (~6-8 dispatches per rope call). GPT-NeoX / HF convention
-    /// (non-interleaved); GGUF weights are deinterleaved to half-split at load.
+    /// `x2 = x[half..rot]`, `half = rot/2`); eval reproduces it exactly. Introduced by `poot-graph-plan`'s
+    /// `rope_fusion` pass (structural match of that chain), lowered to the synthesized `kernelgen::rope` kernel:
+    /// one dispatch replacing the slice/slice/neg/concat/mul/mul/add chain (~6-8 dispatches per rope call).
+    /// Uses the GPT-NeoX / HF half-split pairing; architectures with interleaved RoPE either pair accordingly
+    /// in the graph or keep the half-split weight layout.
     Rope {
         /// The rotary width: how many leading elements of the last axis are rotated, even and at most `D`.
         rot: usize,

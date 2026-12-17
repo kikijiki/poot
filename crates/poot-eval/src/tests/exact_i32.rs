@@ -216,12 +216,9 @@ fn i32_broadcast_preserves_words_and_bounded_index_inputs_remain_compatible() {
         )
     );
 
-    // The unified walk's bind-time preflight requires every I32 input to
-    // carry authoritative `the I32 words`, even an index operand that only ever feeds a non-arithmetic
-    // Gather; the old lossy-f32-mirror bind this row used to exercise no longer admits at all (there is
-    // no range check to pass or fail - the bind itself is refused). Bound authoritatively here, this
-    // keeps checking the thing the name still promises: a Gather index does not need the exact-I32 word
-    // lane, a plain dense I32 bind is enough.
+    // The walk's bind-time preflight requires every I32 input to carry authoritative I32 words,
+    // even an index operand that only feeds a non-arithmetic Gather. Bound authoritatively here,
+    // a plain dense I32 bind is enough.
     let b = Builder::for_tests();
     let table = b.constant("table", TensorType::f32(vec![3, 2])).unwrap();
     let index = b.constant("index", TensorType::scalar(DType::I32)).unwrap();
@@ -353,11 +350,8 @@ fn exact_i32_scalar_empty_overflow_and_error_precedence_are_total() {
         Some(&[i32::MIN][..])
     );
 
-    // Card 554d: `ExactI32Error::ElementCountOverflow` is gone with the whole exact-I32 lane. The
-    // dense walk's I32 `Binary`/`Select` shape overflow now reaches the one shared
-    // `ops::element_count` helper (`ops/mod.rs`), which reports the typed, eqn-free
-    // `EvalError::ElementCountOverflow` instead of a mislabeled
-    // `Unsupported` with a bogus equation id. Card 554d's own `g.validate()` (run before any
+    // Shape overflow in I32 `Binary`/`Select` reaches the shared `ops::element_count` helper
+    // (`ops/mod.rs`), which reports the typed, eqn-free `EvalError::ElementCountOverflow`. Card 554d's own `g.validate()` (run before any
     // equation evaluates) now also catches a declared-aval/inferred-aval mismatch earlier than this
     // overflow guard, so a crafted malformed *graph* can no longer reach `element_count` through
     // `eval` - the guard is exercised directly instead, the way `ops/mod.rs`'s own doc already frames
@@ -669,10 +663,8 @@ fn exact_i32_gather_preserves_large_words() {
     )
     .unwrap()
     .output;
-    // Card 554d: Gather over an exact-I32 table always publishes `Value::Host(HostTensor::i32(..))` now
-    // (the unified walk's `evaluate_gather` builds a fresh word `Arc` for every I32-data Gather,
-    // whichever carrier the table was bound with); `ExactI32AllocationKind`/`*_total_bytes` accounting
-    // has no replacement (flagged in the migration report).
+    // Gather over an exact-I32 table always publishes `Value::Host(HostTensor::i32(..))`
+    // (`evaluate_gather` builds a fresh word `Arc` for every I32-data Gather).
     let Value::Host(result) = result else {
         panic!("expected a dense Gather result, got {result:?}")
     };
@@ -702,11 +694,10 @@ fn exact_i32_gather_preserves_large_words() {
 
 #[test]
 fn selected_cast_checks_before_allocation() {
-    // Card 554d: the deleted `ExactI32Observer`'s reservation-forcing seam has no replacement: the
-    // unified walk's `Cast(I32 -> F32)` arm (`walk.rs::evaluate_cast`) allocates through a plain
-    // `initialized_arc_slice` call with no fallible-reservation instrumentation.
+    // `Cast(I32 -> F32)` in `walk.rs::evaluate_cast` checks every lane against the exact-f32 integer
+    // range and allocates through `initialized_arc_slice`.
     //
-    // POOT-726: there is no per-family authorization of the cast any more. Whether a graph's cast is
+    // POOT-726: there is no per-family authorization of the cast. Whether a graph's cast is
     // exact is proven at compile from value ranges (`poot-graph-plan`'s `compile`); the oracle keeps
     // its run-time fault on the words it is handed.
     use crate::{EvalError, Value};
@@ -731,8 +722,7 @@ fn selected_cast_checks_before_allocation() {
         EvalOptions::default(),
     )
     .unwrap_err();
-    // the exact-f32 integer range violation is `EvalError::Cast(CastFault)`, not a named
-    // `ExactI32Error` variant.
+    // The exact-f32 integer range violation is `EvalError::Cast(CastFault)`.
     assert!(matches!(
         &error,
         EvalError::Cast(fault) if fault.index == 1 && fault.value == crate::CastOperand::I32(16_777_217)
@@ -903,7 +893,7 @@ fn guarded_selector_publishes_in_range_ids_unchanged_on_cpu() {
 
     // Every id is in range, so the witness passes and the guarded selector publishes the ids unchanged
     // (the identity half of the guard; goes red if the `Select` returned the zero branch for a valid
-    // lane). The clamp is only observable on device (`wgpu_372c_guard_clamps_out_of_range_lanes`),
+    // lane). The clamp is only observable on device,
     // because CPU publication is refused as soon as any lane is out of range.
     let (graph, table, indices) = guarded_selector_graph(4);
     let value = eval(
@@ -939,8 +929,7 @@ fn guarded_selector_with_a_forged_bound_cannot_publish_inexact_lanes() {
         ]),
         EvalOptions::default(),
     );
-    // the exact-f32 integer range violation is now `EvalError::Cast(CastFault)`, not a
-    // named `ExactI32Error` variant.
+    // The exact-f32 integer range violation is `EvalError::Cast(CastFault)`.
     match result {
         Err(EvalError::Cast(fault)) => {
             assert_eq!(fault.value, crate::CastOperand::I32(16_777_217));
@@ -1151,8 +1140,7 @@ fn exact_i32_index_arithmetic_is_wordwise_and_wrapping() {
         EvalOptions::default(),
     )
     .unwrap_err();
-    // Card 555: `ExactI32Error::GatherIndex` is gone; the Gather bounds check now reports through the
-    // one index rule's `EvalError::Index`.
+    // The Gather bounds check reports through the shared index rule's `EvalError::Index` (Card 555).
     let EvalError::Index(fault) = &error else {
         panic!("expected a bounds rejection, got {error:?}")
     };
@@ -1289,12 +1277,6 @@ fn exact_i32_with_state_publishes_every_pair_in_graph_order() {
     assert_eq!(counter_out.as_i32(), Some(&[6, 8][..]));
 }
 
-// Card 554d: `exact_i32_rejects_a_stateful_graph` is deleted, not migrated. It proved the deleted
-// exact-I32 lane's own restriction that it could not publish state at all
-// (`ExactI32Error::DiscardedState`); the unified `eval` has no such restriction - `Evaluation::state`
-// is populated unconditionally for every graph with state pairs, stateful or not, as the test above
-// and the rest of this file's state-carrying tests already demonstrate.
-
 #[test]
 fn exact_i32_with_state_publishes_shared_allocations() {
     use crate::Value;
@@ -1401,11 +1383,9 @@ fn exact_i32_dynamic_update_slice_writes_at_the_exact_position() {
     );
 }
 
-/// Card 554d: the deleted exact-I32 lane validated a runtime `DynamicUpdateSlice` index before writing
-/// (`ExactI32Error::DynamicUpdateIndex`); the unified walk's dense `OpKind::DynamicUpdateSlice` arm
-/// (`walk.rs`) resolves the runtime start through the one index rule
+/// `OpKind::DynamicUpdateSlice` in `walk.rs` resolves the runtime start through the shared index rule
 /// ([`crate::ops::index_rule::index_at`], card 555) before `ops::movement::dynamic_update_slice` runs,
-/// for every dtype, not just the E4M3FN value path - so this fixture (a plain F32 cache/update) fails
+/// for every dtype - so this fixture (a plain F32 cache/update) fails
 /// closed through the same check rather than reaching an out-of-bounds write. A migration batch once
 /// dropped this row with a comment claiming the dense arm had "no bounds check at all" and "both panic
 /// rather than returning a typed `EvalError`"; that was true of an earlier draft, not of this commit's
@@ -1443,21 +1423,9 @@ fn exact_i32_dynamic_update_slice_rejects_an_out_of_range_position() {
     }
 }
 
-// Card 554d: `eval_value_i32_fast_path_is_a_named_op_list` is deleted, not migrated.
-// `eval_value`/`eval_value_with_state` are two of the eight deleted entry points, and with them the
-// separate narrower "storage-aware value path" this test proved had its own named-op-list admission
-// (Binary/Select evaluate I32, Unary Not does not). The one unified walk has no such list: every I32
-// op dispatches on its own operands uniformly, and `ops::elementwise::unary_i32_word` does define
-// `ElementwiseUnOp::Not` (`!value`) - so under `eval`, an I32 Unary Not now evaluates successfully instead of
-// failing closed. There is no narrower path left to prove has a shorter admitted-op list than the
-// walk at large.
-
-/// Card 449 (surviving half): an I32 input bound as a `Value::Host` that is not an I32
-/// tensor fails closed. Card 554d: migrated off the deleted `eval_value_with_state` (and its E4M3FN
-/// trick, which existed only to force that function's separate storage-aware path) onto the one
-/// unified `eval`, which enforces the same rule at ordinary bind-time preflight
-/// (`walk::preflight_bindings`) - no trick needed. Card 721: the rule is the strict bind contract
-/// (a host input is exactly the declared dtype), so an F32 tensor is refused as a different dtype.
+/// An I32 input bound as a `Value::Host` that is not an I32 tensor fails closed at bind-time
+/// preflight (`walk::preflight_bindings`): under the strict bind contract (Card 721), a host input
+/// must match the declared dtype, so an F32 tensor is refused as a dtype mismatch.
 #[test]
 fn eval_i32_requires_an_i32_tensor() {
     use crate::{EvalError, Value};

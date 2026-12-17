@@ -7,7 +7,7 @@ use super::{
 /// Fused RoPE (rotary position embedding) in storage dtype `dt`: one dispatch replacing the
 /// `slice/slice/neg/concat/mul/mul/add` (`+slice/concat` for partial) chain traced by `ops::rope_partial`.
 /// Inputs `[x, cos, sin]`, output shape == `x_shape`. One thread per output
-/// element `i` (1-D grid, wg=1 like [`concat2_dt`]). Let `j = coord[last]` be the element's position in the
+/// element `i` (1-D grid, wg=1). Let `j = coord[last]` be the element's position in the
 /// head dim, `half = rot/2`. GPT-NeoX / HF half-split rotate:
 ///   `j >= rot`      : `out[i] = x[i]`                          (passthrough, only when `rot < D`)
 ///   `j <  half`     : `out[i] = x[i]*cos[cj] + (-x[i+half])*sin[cj]`

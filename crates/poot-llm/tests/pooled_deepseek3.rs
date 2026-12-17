@@ -194,8 +194,7 @@ fn assert_fusion_passes<'a>(label: &str, what: &str, passes: impl Iterator<Item 
 /// SC-001, pass list: `compile_staged` for each production preset, with the inputs the driver compiles
 /// with, runs the contraction-epilogue and pointwise fusion passes both over the resident program and
 /// in the pooled stages around each sync point (the router's stage and the stage that reads the pooled
-/// rows). (`tile_matmuls` is gone: the planner makes that choice; these are the passes that took its
-/// place.) Mutation: in `compile`, skip `fuse_contraction_epilogues` for a graph with a routed-expert
+/// rows). Mutation: in `compile`, skip `fuse_contraction_epilogues` for a graph with a routed-expert
 /// site; the resident program's pass list lacks it and the row goes red naming it.
 #[test]
 fn pooled_deepseek3_stages_run_the_contraction_and_pointwise_passes() {

@@ -556,8 +556,7 @@ fn production_rejects_packed_dequant_escape_table() -> Result<(), poot_graph_ir:
     let output = builder
         .constant("ordinary.output", TensorType::f32(vec![2, 3]))
         .unwrap();
-    // `Builder::packed_component_constants` is `#[cfg(test)]` to `poot-graph-ir` itself (invisible to
-    // this crate's tests); inlined here from its own small body.
+    // Build the packed source constants directly from `poot_graph_ir::packed_source_constants`.
     let sources: Vec<_> = poot_graph_ir::packed_source_constants("dead", descriptor)
         .into_iter()
         .map(|(name, tensor_type)| builder.constant(name.as_str(), tensor_type).unwrap())
@@ -1570,11 +1569,10 @@ fn fuse_forms_a_rmsnorm_row_region() {
     }
 }
 
-/// POOT-1456: a row region may end in a per-row scalar. Both reduced-output shapes the 0196/0197 guard used to
-/// skip, a bare reduce of a pointwise and a scalar step after a reduce (the `quant_scale_kv` shape), now fuse to one
-/// `FusedRow` each, and the planner walks the full row: the region's first reduction reads `[1, 4, 8]`, so the row
-/// kernel has 8 columns over 32 elements, not the output's unit axis (the old guard's garbage came from a kernel that
-/// took its width from the output and reduced one column). The oracle computes what the chain computed, bit for bit.
+/// POOT-1456: a row region may end in a per-row scalar. Both a bare reduce of a pointwise op and a
+/// scalar step after a reduce fuse to one `FusedRow` each, and the planner walks the full row: the
+/// region's first reduction reads `[1, 4, 8]`, so the row kernel has 8 columns over 32 elements, not
+/// the output's unit axis. The oracle computes what the chain computed, bit for bit.
 /// Mutation: in `planner/elementwise.rs`, take `n_cols` from the output shape (`out_shape[region.axis]`); both
 /// width rows go red with 1 column.
 #[test]
@@ -2927,11 +2925,12 @@ fn hand_rope(x_shape: Vec<usize>, cos_shape: Vec<usize>, commute: bool) -> Graph
 }
 
 /// SC-002 near-miss attention decline reasons, by semantic detail (the oracle-unchanged half of
-/// each case lives in `transform_soundness.rs`'s `card536a_attention_near_misses_decline_with_a_reason`).
+/// each case lives in `tests/transform_soundness.rs`'s
+/// `card536a_attention_near_misses_leave_the_oracle_result_unchanged`).
 /// Mutation observed red: widen the matching check named in the reason; the fixture fuses and this
 /// reason assertion fails.
 #[test]
-fn card536a_attention_near_misses_decline_with_a_reason() {
+fn card536a_attention_near_misses_name_their_decline_reason() {
     // (name, graph, expected reason)
     let mut cases: Vec<(&str, Graph, AttentionDecline)> = Vec::new();
 
@@ -3119,8 +3118,7 @@ fn card536a_rope_near_misses_decline_with_a_reason() {
 ///
 /// - the softcap reciprocal-literal check (`SoftcapRecip`),
 /// - the K/V GQA repeat cross-check (`GqaRepeatMismatch`),
-/// - the row-softmax reduce-axis check (`Denom`, the surviving form of the deleted softmax matcher's
-///   `softmax.rs:27` guard).
+/// - the row-softmax reduce-axis check (`Denom`).
 #[test]
 fn card536a_guards_have_killing_reasons() {
     // A softcapped decode matches: the generated kernel takes the softcap on every phase. Mutation: restore a
@@ -3300,7 +3298,7 @@ fn a_split_key_with_a_narrower_value_matches_as_a_split_attention() {
 /// How a paged attention graph declares its slot map(s).
 #[derive(Clone, Copy)]
 enum ReadMap {
-    /// One map declared in `[0, pool_slots)`, the production declaration ([`Builder::read_map`]).
+    /// One map declared in `[0, pool_slots)`, the production declaration (`Slot::SlotMap`).
     InPool,
     /// One map with no declared range: nothing proves its words are slots of the pool.
     Unranged,
@@ -4212,7 +4210,7 @@ fn closed_diamond_activations_fuse_into_contraction_epilogue() {
     let out = ops::silu(&b, scaled).unwrap();
     check_single_epilogue("hc_down -> /4 -> silu", &b.finish(out).unwrap());
 
-    // Sibling heads: gate -> silu, up -> mul(silu(gate), up) -> 2 ContractionEpilogues, 0 Fused,
+    // Sibling heads: gate -> silu, up -> mul(silu(gate), up) -> 2 `ContractionEpilogue` eqns, 0 Fused,
     // and gate's epilogue does not absorb the binary mul against sibling head `up`.
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![m, k])).unwrap();

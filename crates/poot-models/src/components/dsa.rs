@@ -945,8 +945,8 @@ mod tests {
         }
 
         /// What the layer computes for the token at each position, and the caches it leaves, written
-        /// from the definition in f64 (the restored `reference_step`): the pooled indexer's selection
-        /// by an explicit sort, the attention over exactly the selected positions.
+        /// from the definition in f64: the pooled indexer's selection by an explicit sort, and
+        /// attention over exactly the selected positions.
         fn reference(fx: &Fx, topk_pools: usize, x: &[f32]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
             let v = |r| fx.values(role(r));
             let mla = |r| v(WeightRole::Mla(r));

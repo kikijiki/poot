@@ -59,8 +59,8 @@ fn startup_refuses_an_unregistered_family_with_the_registry_error() {
     );
 }
 
-/// A dense family the pre-driver engine used to refuse is registered: the config resolves its family and the load
-/// goes on to the checkpoint's weights (absent here), which is a load error and not a registry one.
+/// Every registered dense family resolves from its config and proceeds to loading its weights
+/// (absent here, which is a load error rather than a registry error).
 /// Mutation: drop the family from the registry; the row reads the registry refusal and goes red.
 #[test]
 fn startup_resolves_a_dense_family_and_goes_on_to_its_weights() {

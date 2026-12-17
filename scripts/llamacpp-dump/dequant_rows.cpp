@@ -2,7 +2,7 @@
 // tensor's type, and print per row `name type row v0 v1 v2 v3 sum abs-sum weighted-sum` (tab separated, f64):
 // the first four values, the sum, the sum of absolute values and the position-weighted sum `sum (i + 1) * v_i`
 // (which fails a decoder that permutes values within a block). The reference side of the per-row dequant rows in
-// crates/poot-models/src/architectures/qwen38_27b.rs. Built by build.sh against the pinned source.
+// crates/poot-models/src/architectures/qwen35.rs. Built by build.sh against the pinned source.
 //
 //   llamacpp-dequant-rows <model.gguf> <tensor:row>...
 #include "ggml.h"

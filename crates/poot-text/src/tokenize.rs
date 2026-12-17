@@ -1216,7 +1216,7 @@ mod stream_piece_tests {
     }
 
     /// POOT-1257 F2: a prompt that ends in a character split over several tokens gives the reply no
-    /// character of its own. The one token of left context the function used to take decodes as U+FFFD
+    /// character of its own; taking only one token of left context would decode as U+FFFD
     /// there. Mutations: take one token of left context (`widest = gen_start.saturating_sub(1)` in
     /// `left_context`), and the reply that extends the prompt's byte run starts with U+FFFD; or let a
     /// reply start before the context's own text ends (drop `.max(reply)` in `text_added`), and the

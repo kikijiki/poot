@@ -283,11 +283,11 @@ fn card536a_rope_commuted_spelling_fuses_like_the_helper() {
 
 /// SC-002 near-miss attention, by semantic detail: `optimize` declines and the oracle result is
 /// unchanged (the decomposition stays). The typed decline-reason assertion for each of these same
-/// fixtures is `card536a_attention_near_misses_decline_with_a_reason` in
-/// `src/transform/tests.rs`. Mutation observed red: widen the matching check; the fixture fuses and
+/// fixtures is `card536a_attention_near_misses_name_their_decline_reason` in
+/// `src/passes/tests.rs`. Mutation observed red: widen the matching check; the fixture fuses and
 /// `flash_count` stops being zero.
 #[test]
-fn card536a_attention_near_misses_decline_with_a_reason() {
+fn card536a_attention_near_misses_leave_the_oracle_result_unchanged() {
     let mut cases: Vec<(&str, Graph)> = Vec::new();
 
     // Axis: the row softmax reduces the wrong axis.
@@ -463,8 +463,7 @@ fn card536a_contraction_is_covered_by_the_in_crate_oracle() {
 /// The attention flash decode's own typing oracle, kept with the transform soundness suite
 /// (R486-014): `Attention` with B>1 (`q [B,Hq,1,D]`, `k/v [B,Hkv,cap,D]`,
 /// `mask [B,1,1,cap]`) equals the materialized `attention_masked` per batch row over random shapes.
-/// Card 038 originally, moved from `poot-eval`'s `flash_optimize.rs` (card 536a): unlike its neighbors
-/// there, it needs only `poot_graph_ir`/`poot_eval`, not a real model's traces.
+/// Card 038 / 536a: needs only `poot_graph_ir`/`poot_eval`, not a real model's traces.
 #[test]
 fn flash_decode_batched_matches_attention_masked() {
     let mut s: u64 = 0xBA7C_4ED0_1234_5678;

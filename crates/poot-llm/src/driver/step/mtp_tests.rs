@@ -1996,7 +1996,7 @@ fn mtp_prefill_catch_up_is_not_a_decode_pass(choice: BackendChoice) {
 
 fn qwen4exp_mtp_handle() -> Arc<ModelHandle> {
     let registry = Registry::builtin().unwrap();
-    let fixture = poot_models::test_support::families::qwen38::mtp_fixture();
+    let fixture = poot_models::test_support::families::qwen4exp::mtp_fixture();
     let mut config = fixture.config.clone();
     config["eos_token_id"] = serde_json::json!(NO_EOS);
     let raw = RawConfig::HfJson {

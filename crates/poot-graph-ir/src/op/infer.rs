@@ -5,6 +5,9 @@
 
 use std::ops::Range;
 
+use crate::precision::{ActivationQuant, q8_1_row_words};
+use poot_quant::{OperandStorage, ValueMap};
+
 use super::{
     ContractionHead, ContractionRows, DType, DTypeClass, DTypeClassExt, ElementwiseBinOp,
     ElementwiseUnOp, ExpertGrouping, ExpertRows, FusedOp, FusedOperand, FusedRegion, FusedStep,
@@ -38,9 +41,23 @@ pub(super) fn narrowing_cast(op: FusedOp) -> Option<DType> {
 
 /// Whether a contraction read at `precision` takes an activation of `dtype`: f32, or the fragment dtype of a
 /// narrowed read (POOT-1448, POOT-1339: [`OperandPrecision::stored_activation`], a value the planner stores narrow
-/// because every reader narrows it).
+/// because every reader narrows it). `QuantizedActivation(_)` is packed-only and never admitted here.
 pub(super) fn admits_activation(precision: OperandPrecision, dtype: DType) -> bool {
-    dtype == DType::F32 || precision.stored_activation() == Some(dtype)
+    !matches!(precision, OperandPrecision::QuantizedActivation(_))
+        && (dtype == DType::F32 || precision.stored_activation() == Some(dtype))
+}
+
+/// Reject [`OperandPrecision::QuantizedActivation`] on non-packed ops (`MatMul`, `DenseContraction`,
+/// `GroupedDenseContraction`, `IndexedMatMul`, `Attention`, `SelectedAttention`, and dense/matmul/indexed
+/// `ContractionEpilogue` heads).
+pub(super) fn reject_quantized_activation(
+    op: &'static str,
+    precision: OperandPrecision,
+) -> Result<(), ShapeError> {
+    if matches!(precision, OperandPrecision::QuantizedActivation(_)) {
+        return Err(ShapeError::PrecisionOp { op, precision });
+    }
+    Ok(())
 }
 
 /// Card 529 (R466-010), POOT-725: reject an index-role operand (`Gather`'s index,
@@ -138,13 +155,14 @@ impl OpKind {
                 },
             ),
             OpKind::ScatterUpdate => infer_scatter_update(ins),
-            OpKind::MatMul { .. } => infer_matmul(ins),
+            OpKind::MatMul { precision } => infer_matmul(ins, *precision),
             OpKind::PackedDequant { descriptor } => infer_packed_dequant(ins, descriptor),
             OpKind::PackedContraction {
                 descriptor,
                 rows,
                 precision,
             } => infer_packed_contraction(ins, descriptor, rows, precision),
+            OpKind::QuantizeActivationQ8_1 => infer_quantize_activation_q8_1(ins),
             OpKind::PackedRowGather { descriptor } => infer_packed_row_gather(ins, descriptor),
             OpKind::DenseContraction { weight, precision } => {
                 infer_dense_contraction(ins, weight, precision)
@@ -163,7 +181,9 @@ impl OpKind {
                 output,
                 precision,
             } => infer_sibling_contraction(ins, kind, output, precision),
-            OpKind::IndexedMatMul { rows, .. } => infer_indexed_matmul(ins, rows),
+            OpKind::IndexedMatMul { rows, precision } => {
+                infer_indexed_matmul(ins, rows, *precision)
+            }
             OpKind::DynamicUpdateSlice { axis } => infer_dynamic_update_slice(ins, axis),
             OpKind::Fused(region) => region.infer(ins),
             OpKind::FusedRow(region) => reject_i32_region("FusedRow", region.infer(ins)?),
@@ -602,8 +622,9 @@ fn infer_scatter_update(ins: &[TensorType]) -> Result<TensorType, ShapeError> {
 }
 
 /// [`OpKind::MatMul`]: the broadcast batch axes, then `[M, N]`, in the left operand's dtype.
-fn infer_matmul(ins: &[TensorType]) -> Result<TensorType, ShapeError> {
+fn infer_matmul(ins: &[TensorType], precision: OperandPrecision) -> Result<TensorType, ShapeError> {
     arity(ins, 2)?;
+    reject_quantized_activation("MatMul", precision)?;
     let (a, b) = (&ins[0], &ins[1]);
     reject_non_arithmetic("MatMul", a.dtype)?;
     reject_non_arithmetic("MatMul", b.dtype)?;
@@ -672,7 +693,31 @@ fn infer_packed_dequant(
     Ok(TensorType::f32(descriptor.shape().to_vec()))
 }
 
-/// [`OpKind::PackedContraction`]: an activation (F32, or the fragment dtype of a narrowed read) against a packed
+/// [`OpKind::QuantizeActivationQ8_1`]: `[.., K]` (`F32`/`BF16`/`F16`, `K > 0`, `K % 32 == 0`) ->
+/// `[.., q8_1_row_words(K)]` (`I32`).
+fn infer_quantize_activation_q8_1(ins: &[TensorType]) -> Result<TensorType, ShapeError> {
+    arity(ins, 1)?;
+    let x = &ins[0];
+    if x.dtype.class() != DTypeClass::Arithmetic {
+        return Err(ShapeError::DtypeOp {
+            op: "QuantizeActivationQ8_1",
+            dtype: x.dtype,
+        });
+    }
+    let mut shape = x.shape.clone();
+    let last = last_axis_mut(&mut shape, "QuantizeActivationQ8_1", "activation")?;
+    let k = *last;
+    if k == 0 || !k.is_multiple_of(32) {
+        return Err(ShapeError::QuantizeActivationK {
+            actual: x.shape.clone(),
+        });
+    }
+    *last = q8_1_row_words(k);
+    Ok(TensorType::new(shape, DType::I32))
+}
+
+/// [`OpKind::PackedContraction`]: an activation (`F32`, the fragment dtype of a narrowed read, or
+/// planar-row `I32` `[.., q8_1_row_words(K)]` for `QuantizedActivation(Q8_1)`) against a packed
 /// weight, by blocks or by expert.
 fn infer_packed_contraction(
     ins: &[TensorType],
@@ -695,13 +740,38 @@ fn infer_packed_contraction(
         }
     }
     let activation = &ins[0];
-    if !admits_activation(*precision, activation.dtype) {
-        return Err(ShapeError::PackedContractionDtype {
-            operand: "activation",
-            actual: activation.dtype,
-        });
-    }
     let [out, k] = descriptor.shape();
+    let expected_k = match *precision {
+        OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1) => {
+            let fmt_desc = descriptor.format().descriptor();
+            if fmt_desc.value != ValueMap::Integer
+                || !matches!(fmt_desc.storage, OperandStorage::Blocks(_))
+                || k == 0
+                || !k.is_multiple_of(32)
+            {
+                return Err(ShapeError::QuantizedActivationFormat {
+                    format: descriptor.format(),
+                    k,
+                });
+            }
+            if activation.dtype != DType::I32 {
+                return Err(ShapeError::PackedContractionDtype {
+                    operand: "activation",
+                    actual: activation.dtype,
+                });
+            }
+            q8_1_row_words(k)
+        }
+        OperandPrecision::Exact | OperandPrecision::Narrow(_) => {
+            if !admits_activation(*precision, activation.dtype) {
+                return Err(ShapeError::PackedContractionDtype {
+                    operand: "activation",
+                    actual: activation.dtype,
+                });
+            }
+            k
+        }
+    };
     match *rows {
         ContractionRows::Blocks(blocks) => {
             if blocks == 0 || out % blocks != 0 {
@@ -711,10 +781,10 @@ fn infer_packed_contraction(
             if blocks == 1 {
                 let mut shape = activation.shape.clone();
                 match shape.last_mut() {
-                    Some(last) if activation.rank() >= 2 && *last == k => *last = out,
+                    Some(last) if activation.rank() >= 2 && *last == expected_k => *last = out,
                     _ => {
                         return Err(ShapeError::PackedContractionActivation {
-                            expected_k: k,
+                            expected_k,
                             actual: activation.clone(),
                         });
                     }
@@ -722,9 +792,9 @@ fn infer_packed_contraction(
                 Ok(TensorType::f32(shape))
             } else {
                 let shape = activation.shape.as_slice();
-                if shape.len() != 3 || shape[0] != blocks || shape[2] != k {
+                if shape.len() != 3 || shape[0] != blocks || shape[2] != expected_k {
                     return Err(ShapeError::PackedContractionActivation {
-                        expected_k: k,
+                        expected_k,
                         actual: activation.clone(),
                     });
                 }
@@ -739,13 +809,13 @@ fn infer_packed_contraction(
             check_index_dtype("PackedContraction", ids.dtype)?;
             let &[rows, activation_k] = activation.shape.as_slice() else {
                 return Err(ShapeError::PackedContractionActivation {
-                    expected_k: k,
+                    expected_k,
                     actual: activation.clone(),
                 });
             };
-            if activation_k != k {
+            if activation_k != expected_k {
                 return Err(ShapeError::PackedContractionActivation {
-                    expected_k: k,
+                    expected_k,
                     actual: activation.clone(),
                 });
             }
@@ -799,6 +869,7 @@ fn infer_dense_contraction(
     // activation [..,M,K] F32 x weight [N,K] (`weight` dtype) -> [..,M,N] F32. The weight is in checkpoint order,
     // so its contraction axis is the last one, not the second to last.
     arity(ins, 2)?;
+    reject_quantized_activation("DenseContraction", *precision)?;
     if weight.class() != DTypeClass::Arithmetic {
         return Err(ShapeError::DenseContractionWeightDtype { actual: *weight });
     }
@@ -847,6 +918,7 @@ fn infer_grouped_dense_contraction(
 ) -> Result<TensorType, ShapeError> {
     // activation [G, M, K] F32 x weight [G * N, K] (an arithmetic float) -> [G, M, N] F32.
     arity(ins, 2)?;
+    reject_quantized_activation("GroupedDenseContraction", *precision)?;
     if weight.class() != DTypeClass::Arithmetic {
         return Err(ShapeError::DenseContractionWeightDtype { actual: *weight });
     }
@@ -955,7 +1027,15 @@ pub(crate) fn sibling_output_types(
     output: &SiblingOutput,
     precision: &OperandPrecision,
 ) -> Result<Vec<TensorType>, ShapeError> {
-    if !precision.is_exact() {
+    let precision_ok = precision.is_exact()
+        || matches!(
+            (kind, precision),
+            (
+                SiblingKind::Packed { .. },
+                OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1),
+            )
+        );
+    if !precision_ok {
         return Err(ShapeError::SiblingContractionPrecision { actual: *precision });
     }
     let siblings = output.siblings();
@@ -1122,10 +1202,15 @@ fn infer_sibling_contraction(
 }
 
 /// [`OpKind::IndexedMatMul`]: each row of `x` against its expert's slab of `w`.
-fn infer_indexed_matmul(ins: &[TensorType], rows: &ExpertRows) -> Result<TensorType, ShapeError> {
+fn infer_indexed_matmul(
+    ins: &[TensorType],
+    rows: &ExpertRows,
+    precision: OperandPrecision,
+) -> Result<TensorType, ShapeError> {
     // x[M,K], W[E,K,N], idx[M] -> [M,N]. Each row m contracts x[m] against expert W[idx[m]] (or, grouped,
     // the expert of its tile: idx is then the ExpertGroup value of the same E and block).
     arity(ins, 3)?;
+    reject_quantized_activation("IndexedMatMul", precision)?;
     let (x, w, idx) = (&ins[0], &ins[1], &ins[2]);
     check_index_dtype("IndexedMatMul", idx.dtype)?;
     reject_non_arithmetic("IndexedMatMul", x.dtype)?;
@@ -1277,7 +1362,7 @@ impl OpKind {
     /// | `PackedRowGather` | the packed gather claim; the oracle defines it directly and decodes only the rows it gathers |
     /// | `ArgTopK` | inverts a rank permutation without the `[.., E]` scatter a decomposition would need |
     /// | `AllReduce`, `AllGather` | cross-rank collectives; `AllReduce` keeps the shape, `AllGather` multiplies `axis` by `world` |
-    /// | `IndexedMatMul` | the row-indexed MoE contraction; revisited when contraction lowering lands (Card 727) |
+    /// | `IndexedMatMul` | the row-indexed MoE contraction |
     /// | `RandomUniform`, `SampleToken` | the sampling primitives (Card 719): counter-based noise and the token rule |
     /// | `SideOutput` | names a value a multi-output `FusedRow` writes; the oracle evaluates the region's definition of that local |
     ///
@@ -1309,8 +1394,13 @@ impl OpKind {
             | Self::SampleToken { .. }
             | Self::SideOutput { .. }
             | Self::PackedRowGather { .. }
+            | Self::QuantizeActivationQ8_1
             | Self::PackedContraction {
                 rows: ContractionRows::Indexed { .. },
+                ..
+            }
+            | Self::PackedContraction {
+                precision: OperandPrecision::QuantizedActivation(_),
                 ..
             } => OpClass::Primitive,
             Self::PackedContraction {
@@ -1373,6 +1463,7 @@ impl OpKind {
             Self::MatMul { .. } => "matmul",
             Self::PackedDequant { .. } => "packed_dequant",
             Self::PackedContraction { .. } => "packed_contraction",
+            Self::QuantizeActivationQ8_1 => "quantize_activation_q8_1",
             Self::PackedRowGather { .. } => "packed_row_gather",
             Self::DenseContraction { .. } => "dense_contraction",
             Self::GroupedDenseContraction { .. } => "grouped_dense_contraction",
@@ -1476,6 +1567,7 @@ impl OpKind {
             | OpKind::MatMul { .. }
             | OpKind::PackedDequant { .. }
             | OpKind::PackedContraction { .. }
+            | OpKind::QuantizeActivationQ8_1
             | OpKind::PackedRowGather { .. }
             | OpKind::DenseContraction { .. }
             | OpKind::GroupedDenseContraction { .. }
@@ -1550,6 +1642,7 @@ impl OpKind {
             OpKind::PackedRowGather { descriptor } => {
                 format!("packed_row_gather {:?}", descriptor.format()).to_lowercase()
             }
+            OpKind::QuantizeActivationQ8_1 => "quantize_activation_q8_1".to_string(),
             OpKind::DenseContraction { weight, .. } => {
                 format!("dense_contraction {weight:?}").to_lowercase()
             }

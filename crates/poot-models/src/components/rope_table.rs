@@ -71,6 +71,8 @@ pub enum RopeFlavor<'a> {
         beta_slow: f32,
         /// An explicit attention factor, or `None` for HF's `get_mscale(factor)`.
         attention_factor: Option<f32>,
+        /// Truncate correction bounds with `floor`/`ceil` before clamping (HF default `true`).
+        truncate: bool,
     },
     /// Llama 3 NTK-by-parts (HF `llama3`): short wavelengths kept, long ones divided by `factor`, the
     /// band between blended.
@@ -123,12 +125,14 @@ impl RopeFlavor<'_> {
                 beta_fast,
                 beta_slow,
                 attention_factor,
+                truncate,
             } => {
                 let mut bits = vec![
                     float(factor),
                     extent(original),
                     float(beta_fast),
                     float(beta_slow),
+                    u64::from(truncate),
                 ];
                 bits.extend(attention_factor.map(float));
                 bits
@@ -230,14 +234,18 @@ pub fn rope_tables(
             beta_fast,
             beta_slow,
             attention_factor,
+            truncate,
         } => yarn_inv_freq(
             theta,
             d,
-            factor,
-            original,
-            beta_fast,
-            beta_slow,
-            attention_factor,
+            YarnParams {
+                factor,
+                original,
+                beta_fast,
+                beta_slow,
+                attention_factor,
+                truncate,
+            },
         ),
         _ => {
             let base_theta = dynamic_ntk_base(theta, flavor, p, d);
@@ -338,32 +346,40 @@ fn yarn_attention_factor(factor: f32, attention_factor: Option<f32>) -> f32 {
     })
 }
 
-/// YaRN's inverse frequencies and attention factor (HF `_compute_yarn_parameters`).
-fn yarn_inv_freq(
-    theta: f32,
-    d: usize,
+struct YarnParams {
     factor: f32,
     original: usize,
     beta_fast: f32,
     beta_slow: f32,
     attention_factor: Option<f32>,
-) -> (Vec<f32>, f32) {
+    truncate: bool,
+}
+
+/// YaRN's inverse frequencies and attention factor (HF `_compute_yarn_parameters`).
+fn yarn_inv_freq(theta: f32, d: usize, yarn: YarnParams) -> (Vec<f32>, f32) {
     let half = d / 2;
-    let factor = factor.max(1e-6);
-    let orig = original.max(1) as f32;
+    let factor = yarn.factor.max(1e-6);
+    let orig = yarn.original.max(1) as f32;
     // find_correction_dim: the frequency index at which a wavelength of `num_rotations` full turns
     // over the original context falls.
     let correction_dim = |num_rotations: f32| -> f32 {
         (d as f32 * (orig / (num_rotations * 2.0 * std::f32::consts::PI)).ln()) / (2.0 * theta.ln())
     };
-    let low = correction_dim(beta_fast).floor().max(0.0);
-    let high = correction_dim(beta_slow).ceil().min((d - 1) as f32);
+    let raw_low = correction_dim(yarn.beta_fast);
+    let raw_high = correction_dim(yarn.beta_slow);
+    let (low, high) = if yarn.truncate {
+        (raw_low.floor(), raw_high.ceil())
+    } else {
+        (raw_low, raw_high)
+    };
+    let low = low.max(0.0);
+    let high = high.min((d - 1) as f32);
     let (low, high) = if low == high {
         (low, high + 0.001)
     } else {
         (low, high)
     };
-    let attention_factor = yarn_attention_factor(factor, attention_factor);
+    let attention_factor = yarn_attention_factor(factor, yarn.attention_factor);
     let inv_freq = (0..half)
         .map(|j| {
             let pos_freq = theta.powf((2 * j) as f32 / d as f32);
@@ -446,12 +462,14 @@ impl RopeSpec {
                 beta_fast,
                 beta_slow,
                 attention_factor,
+                truncate,
             } => RopeFlavor::Yarn {
                 factor,
                 original,
                 beta_fast,
                 beta_slow,
                 attention_factor: Some(yarn_attention_factor(factor, attention_factor)),
+                truncate,
             },
             RopeFlavor::Llama3 {
                 factor,
@@ -714,6 +732,7 @@ mod tests {
             beta_fast: 32.0,
             beta_slow: 1.0,
             attention_factor: None,
+            truncate: true,
         };
         assert_computed("yarn", spec(8, 10_000.0, flavor), &YARN_COS, &YARN_SIN);
     }
@@ -822,12 +841,13 @@ mod tests {
     /// and `-0.0` is not `0.0`. Mutation: leave `beta_slow` out of `RopeFlavor::parameter_bits`.
     #[test]
     fn every_flavor_parameter_separates_two_constants() {
-        let yarn = |factor, original, beta_fast, beta_slow, af| RopeFlavor::Yarn {
+        let yarn = |factor, original, beta_fast, beta_slow, af, truncate| RopeFlavor::Yarn {
             factor,
             original,
             beta_fast,
             beta_slow,
             attention_factor: Some(af),
+            truncate,
         };
         let llama3 = |factor, low, high, original| RopeFlavor::Llama3 {
             factor,
@@ -853,12 +873,13 @@ mod tests {
                 factor: 2.0,
                 original: 10,
             },
-            yarn(2.0, 7, 32.0, 1.0, 1.5),
-            yarn(3.0, 7, 32.0, 1.0, 1.5),
-            yarn(2.0, 8, 32.0, 1.0, 1.5),
-            yarn(2.0, 7, 31.0, 1.0, 1.5),
-            yarn(2.0, 7, 32.0, 2.0, 1.5),
-            yarn(2.0, 7, 32.0, 1.0, 1.25),
+            yarn(2.0, 7, 32.0, 1.0, 1.5, true),
+            yarn(3.0, 7, 32.0, 1.0, 1.5, true),
+            yarn(2.0, 8, 32.0, 1.0, 1.5, true),
+            yarn(2.0, 7, 31.0, 1.0, 1.5, true),
+            yarn(2.0, 7, 32.0, 2.0, 1.5, true),
+            yarn(2.0, 7, 32.0, 1.0, 1.25, true),
+            yarn(2.0, 7, 32.0, 1.0, 1.5, false),
             llama3(8.0, 1.0, 4.0, 11),
             llama3(9.0, 1.0, 4.0, 11),
             llama3(8.0, 2.0, 4.0, 11),
@@ -887,6 +908,7 @@ mod tests {
             beta_fast: 32.0,
             beta_slow: 1.0,
             attention_factor: None,
+            truncate: true,
         };
         let resolved = spec(8, 10_000.0, unset).flavor;
         assert_eq!(
@@ -897,6 +919,7 @@ mod tests {
                 beta_fast: 32.0,
                 beta_slow: 1.0,
                 attention_factor: Some(0.1 * 2.5f32.ln() + 1.0),
+                truncate: true,
             }
         );
         assert_eq!(
@@ -998,7 +1021,18 @@ mod tests {
     }
 
     fn yarn(theta: f32, d: usize, factor: f32, orig: usize, af: Option<f32>) -> (Vec<f32>, f32) {
-        yarn_inv_freq(theta, d, factor, orig, 32.0, 1.0, af)
+        yarn_inv_freq(
+            theta,
+            d,
+            YarnParams {
+                factor,
+                original: orig,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                attention_factor: af,
+                truncate: true,
+            },
+        )
     }
 
     #[test]
@@ -1077,6 +1111,55 @@ mod tests {
             inv_freq[0] > inv_freq[half - 1],
             "inv_freq must still decrease with j under YaRN, same as plain RoPE"
         );
+    }
+
+    #[test]
+    fn yarn_truncate_false_skips_floor_and_ceil_matching_hf_gpt_oss() {
+        let (theta, d, factor, orig) = (150_000.0f32, 64usize, 32.0f32, 4096usize);
+        let (got, _) = yarn_inv_freq(
+            theta,
+            d,
+            YarnParams {
+                factor,
+                original: orig,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                attention_factor: None,
+                truncate: false,
+            },
+        );
+        let (truncated, _) = yarn_inv_freq(
+            theta,
+            d,
+            YarnParams {
+                factor,
+                original: orig,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                attention_factor: None,
+                truncate: true,
+            },
+        );
+        assert_ne!(
+            got, truncated,
+            "truncate=false must preserve fractional ramp bounds"
+        );
+        let (theta64, factor64, orig64) = (theta as f64, factor as f64, orig as f64);
+        let correction_dim = |num_rotations: f64| -> f64 {
+            (d as f64 * (orig64 / (num_rotations * 2.0 * std::f64::consts::PI)).ln())
+                / (2.0 * theta64.ln())
+        };
+        let low = correction_dim(32.0).max(0.0);
+        let high = correction_dim(1.0).min((d - 1) as f64);
+        for (j, &g) in got.iter().enumerate().take(d / 2) {
+            let pos_freq = theta64.powf((2 * j) as f64 / d as f64);
+            let extrap = 1.0 / pos_freq;
+            let interp = 1.0 / (factor64 * pos_freq);
+            let ramp = ((j as f64 - low) / (high - low)).clamp(0.0, 1.0);
+            let extrap_factor = 1.0 - ramp;
+            let want = interp * (1.0 - extrap_factor) + extrap * extrap_factor;
+            assert!((g as f64 - want).abs() < 1e-6, "j={j}: got={g} want={want}");
+        }
     }
 
     fn longrope(max_positions: usize, long: Option<&'static [f32]>) -> RopeFlavor<'static> {

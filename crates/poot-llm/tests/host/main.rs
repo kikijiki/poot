@@ -1,9 +1,8 @@
 //! The model-free host tests of poot-llm as one test binary.
 //!
-//! Each file used to be its own integration-test binary, and every binary links the whole engine (about
-//! 100 MB of executable apiece), so `just test` linked and kept fifteen copies of it. They have no device,
-//! no checkpoint and no shared process state, so they live here as modules: the rows keep their names
-//! under the module of their old file (`error_sizes::...`).
+//! Grouped into one binary to avoid linking fifteen copies of the engine (about 100 MB apiece).
+//! These tests have no device, no checkpoint and no shared process state, so they live here as
+//! modules (`error_sizes::...`).
 //!
 //! Device, checkpoint and lane-selected tests stay in their own binaries: the lane selections in the
 //! justfile and the required-case lists name those binaries.

@@ -565,11 +565,8 @@ mod device_backend_tests {
         }
     }
 
-    // card 671: the three tests that used to live here (a device that opened is returned even when
-    // required, a missing device skips when not required, skip_unavailable panics only when
-    // required) exercised skip_unavailable_with/open_or_skip_with directly - both deleted (dead
-    // production code, moved to poot_runtime_common::device_skip, whose own tests now cover this
-    // Option-wrapping/skip-printing behavior). The panic-when-required half of that behavior is
+    // Option-wrapping and skip-printing are covered by `poot_runtime_common::device_skip`'s tests;
+    // the panic-when-required half of that behavior is
     // fail_if_required's, covered below by fail_if_required_passes_the_error_through_unless_required.
 
     /// The model-free lane (`scripts/test-model-free.sh`) names each `POOT_REQUIRE_<BACKEND>` by hand. A

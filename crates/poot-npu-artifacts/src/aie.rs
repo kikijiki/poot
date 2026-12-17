@@ -393,8 +393,8 @@ impl AieShapeAbi {
 
 /// The loadable form of an AIE kernel: a linked xclbin and its instruction stream with the shape ABI,
 /// target, toolchain identity and resources they were built for. It can only be built through
-/// [`AieLinkedArtifact::new`] (the validator) or [`AieLinkedArtifact::from_bytes`], so an instance is
-/// always self-consistent; whether it is the artifact of a given body is `poot-codegen`'s handle check.
+/// [`AieLinkedArtifact::new`] (the validator), so an instance is always self-consistent;
+/// whether it is the artifact of a given body is `poot-codegen`'s handle check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AieLinkedArtifact {
     xclbin: Box<[u8]>,

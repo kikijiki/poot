@@ -1,7 +1,5 @@
-//! Pointwise/reduction fusion equivalence and rope-fusion equivalence, moved from
-//! `poot-eval/src/tests/cast_quant_norm_rope.rs` with the passes themselves (card 626) - poot-eval
-//! must never depend on poot-graph-plan (its own architecture test); this crate already dev-depends
-//! on poot-eval, so an integration test here can drive both.
+//! Pointwise/reduction fusion equivalence and rope-fusion equivalence tests (card 626; lives here
+//! because `poot-eval` does not depend on `poot-graph-plan`).
 
 use crate::passes::{cse, fuse};
 use poot_eval::{EvalOptions, Value, eval};

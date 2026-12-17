@@ -34,7 +34,7 @@ pub use dense::DenseTiledWeight;
 pub(crate) use dense::{
     TiledRead, dense_contraction, dense_gemv_body_cost, dense_tiled_contraction,
 };
-pub(crate) use epilogue::{BoundEpilogue, emit_epilogue};
+pub(crate) use epilogue::{BoundEpilogue, emit_combined_epilogue, emit_epilogue};
 pub use epilogue::{Epilogue, EpilogueInput, EpilogueLeaf, EpilogueStep};
 pub(crate) use gemv::{GemvLaunch, GemvParams, Phased, RunAt, RunRead, gemv_body};
 pub use gemv_cost::{GemvBodyCost, WarpLaneMap};

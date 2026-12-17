@@ -30,8 +30,7 @@ impl<D: Device> EntryLoader<'_, D> {
         let g = program.graph();
         let buffer_plan = program.buffer_plan();
         // Donation: a state update written straight into its state buffer. Every backend donates
-        // unconditionally when the state-commit plan says so: there is no
-        // `Device::in_place_donation` capability to ask.
+        // unconditionally when the state-commit plan says so.
         let commit_plan = program.state_commit();
 
         let max_artifact_bytes = program.limits().max_artifact_bytes;

@@ -44,8 +44,8 @@ fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
     GPU.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Card 546b: the executor-contract replacement for the deleted `open_or_skip(DeviceBackend::Wgpu,
-/// GpuExecutor::new())` (deleted). The device's `target()` must be read before it is moved into the `Engine`.
+/// Open a wgpu [`Engine`] and its [`Target`], skipping when no wgpu device is available (unless required).
+/// The device's `target()` is read before moving the device into the `Engine`.
 fn open_engine_or_skip() -> Option<(Engine<WgpuDevice>, Target)> {
     let device = poot_runtime_common::device_skip::open_or_skip(
         poot_runtime_common::DeviceBackend::Wgpu,
@@ -55,12 +55,11 @@ fn open_engine_or_skip() -> Option<(Engine<WgpuDevice>, Target)> {
     Some((Engine::new(device), target))
 }
 
-/// Card 546b: the executor-contract replacement for the deleted `GpuExecutor::run`, for for this crate's hand-built test
-/// graphs. Every `inputs` row is either a `Storage::Const` (becomes a named `ConstFixture`, keyed by
+/// One-shot helper for hand-built test graphs over the executor contract (Card 546b). Every
+/// `inputs` row is either a `Storage::Const` (becomes a named `ConstFixture`, keyed by
 /// `meta.name`) or a `Storage::Slot` (becomes a keyed `StepFixture`); `poot_executor_parity::run_once`
-/// binds, compiles, steps and tears the entry back down in one call, the same one-shot shape
-/// the deleted `GpuExecutor::run` had. The returned bytes become a `HostTensor` in `g.output`'s own declared
-/// shape/dtype, so every existing CPU-oracle comparison against `got.shape()`/`got.as_f32()` is unchanged.
+/// binds, compiles, steps and tears the entry back down in one call. The returned bytes become a
+/// `HostTensor` in `g.output`'s own declared shape/dtype.
 fn run_via_contract(
     exec: &mut dyn Executor,
     target: Target,
@@ -179,9 +178,8 @@ fn staged_replay(
     .unwrap()
 }
 
-/// Card 546b: the executor-contract replacement for the deleted `GpuExecutor::run_resident`, for a perf microbench that
-/// needs its (const-only) inputs uploaded once and the compiled entry kept live across many timed
-/// `step` calls - what `run_resident`'s "far fewer host copies than `run`" bought on the old executor.
+/// Device-resident helper for a perf microbench that uploads its const-only inputs once and keeps
+/// the compiled entry live across many timed `step` calls (Card 546b).
 /// Every row of `inputs` must be `Storage::Const` (these microbenches bind the same consts to every
 /// call; a slot-bearing graph needs its own `add_entry`/`step` loop, as the decode fixtures already
 /// do). Returns the live `(ExecutableId, EntryId)`; the caller steps with `StepInputs::new()` in its
@@ -297,7 +295,7 @@ fn build_rope_decomposition(
 // --- card 158: batched-prefill-only ops, GPU vs CPU, at the real chunk size C=64 ---
 //
 // generate_prefill on the real Qwen3.6-35B degenerated into repeating garbage after ~5 tokens. The CPU oracle (poot-eval's
-// `gdn_prefill_chunked_matches_decode_recurrence_heavy_pad` / `qwen3next_prefill_trace_matches_decode_heavy_pad`) proved
+// `gdn_prefill_chunked_matches_decode_recurrence_heavy_pad`) proved
 // the graph and math correct at the real config (GDN chunk C=64, heavy zero-padding), so the bug is GPU-specific. These
 // tests run each prefill-only op standalone on the GPU against CPU `eval` on the same graph. Landmines in this 64-wide
 // regime: the >64-lane cross-wave LDS cap (barrier-in-loop-crashes-spirv) and the tiled-GEMM high-workgroup-count race
@@ -412,9 +410,9 @@ fn check_gdn_prefill_chunked_gpu(
     }
 
     for (pick, label) in [(0u8, "o"), (1u8, "s_out")] {
-        // delta_rule_chunked returns two outputs but a one-shot entry returns only the graph's single `output` (as the deleted `GpuExecutor::run` did), so (as in
+        // `delta_rule_chunked` returns two outputs, while a one-shot entry returns only the graph's single `output`, so (as in
         // `causal_conv1d_decode_gpu_matches_cpu`'s pick_state loop) build a fresh Builder per picked output rather than using
-        // state_input/finish_with_state (CPU-only `eval_with_state`). `s_in` is bound as a plain constant.
+        // `state_input`/`finish_with_state`. `s_in` is bound as a plain constant.
         let b = Builder::for_tests();
         let q = b
             .constant("q", TensorType::f32(vec![1, h_k, l, d]))

@@ -370,7 +370,7 @@ fn measured(sum: Duration, span: Duration, dispatches: Vec<DispatchDeviceTime>) 
 /// than the host wait, as device-side concurrency would show) is reported alongside the host
 /// partition, never subtracted into `other` or folded into `wait`.
 ///
-/// MUTATION (recorded, not left in the tree): in `Engine::record_step_timing`, change
+/// MUTATION (recorded, not left in the tree): in step timing recording (`step::run_step`), change
 /// `wall` to `wall.saturating_sub(sum_of_dispatch_durations)` before building `HostTiming` - the
 /// window's `other_nanos()` goes deeply negative/the wall shrinks below the measured `wait`, and
 /// this test's `wall >= wait` assertion goes red. Restoring the unmodified `wall` makes it green
@@ -481,7 +481,7 @@ fn sc004_unknown_device_time_never_reports_a_fabricated_zero() {
 ///
 /// MUTATION (recorded): add a second `self.device.synchronize()` call in `Engine::step` guarded by
 /// `matches!(self.timing_options, TimingOptions::Detailed(_))` (simulating a timing-only extra
-/// sync) - `sync_calls_detailed` becomes `2 * sync_calls_counters_only` instead of equal, and this
+/// sync) - detailed sync calls become twice counters-only sync calls instead of equal, and this
 /// test's equality assertion goes red.
 #[test]
 fn sc005_detailed_timing_adds_no_extra_synchronization_and_keeps_dispatch_identity() {
@@ -690,8 +690,8 @@ fn sample_every_skips_detail_on_the_declared_ratio_of_steps() {
 /// "binary" `kind_name` bucket, and the `Unary::Neg` dispatch (a different `OpKind`) never shares
 /// it however the planner happens to key its kernel. This is the same claim
 /// `poot-profile::timing::tests::buckets_key_on_kind_name_not_plan_label` proves by forging
-/// `DispatchTiming` directly; this test proves it from the production `EntryLoader::load_entry`/
-/// `record_step_timing` path instead.
+/// `DispatchTiming` directly; this test proves it from the production `EntryLoader::load_entry`
+/// and step-timing path instead.
 ///
 /// MUTATION (recorded here, not left in the tree; Card 552): in
 /// `OpKind::kind_name`, change `Self::Binary(_) => "binary"` to `Self::Binary(_) => "unary"`.

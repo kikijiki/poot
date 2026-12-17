@@ -400,8 +400,8 @@ fn emit_padded_usize(cfg: &mut Cfg, count: Local, block: usize) -> Local {
 /// Multi-workgroup `ExpertGroup` stage 1 (Histogram): `ids [M]` -> `tile_counts [G * (experts + 1)]`.
 ///
 /// Each workgroup `g` owns `row_start = g * EXPERT_GROUP_TILE_ROWS`, loads its tile of up to
-/// `EXPERT_GROUP_TILE_ROWS` ids once into workgroup memory (`TILE_KEYS`), and each lane counts its
-/// strided buckets across `TILE_KEYS` with zero atomics and writes coalesced per-tile counts to
+/// `EXPERT_GROUP_TILE_ROWS` ids once into workgroup memory (array 0), and each lane counts its
+/// strided buckets across that tile with zero atomics and writes coalesced per-tile counts to
 /// `tile_counts[g * buckets + b]`.
 pub(crate) fn expert_group_histogram(name: &str, experts: usize) -> Body {
     let buckets = experts + 1;

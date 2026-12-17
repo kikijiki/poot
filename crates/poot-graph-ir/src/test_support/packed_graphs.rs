@@ -375,12 +375,8 @@ mod tests {
                 roles.iter().map(|&role| (role, DType::I8)).collect();
             assert_eq!(staged, expected, "{format:?}: carriers out of role order");
 
-            // The claim that `poot_graph_plan::recognize_packed_contractions` reads this `PackedDequant`'s
-            // carriers in the same order used to live here too (card 626: that pass moved to
-            // `poot-graph-plan`, a downstream consumer of this crate - a dev-dependency back onto it from
-            // here would recompile this crate twice, `--cfg test` and not, and hand the pass a `Graph` from
-            // the wrong compilation of it). Covered instead by `poot-graph-plan`'s own
-            // `planner::packed_dequant` tests.
+            // Carrier role-order consumption by `poot-graph-plan`'s packed contraction pass is
+            // covered by `poot-graph-plan`'s own `planner::packed_dequant` tests.
         }
         Ok(())
     }

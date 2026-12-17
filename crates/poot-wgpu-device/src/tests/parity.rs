@@ -1,6 +1,6 @@
 //! SC-002: the parity table runs on wgpu, and for each fixture every replayed step (the
 //! record-then-replay step and every later pure-replay step, including a repeat of the first
-//! step's inputs) matches the CPU oracle within tolerance (ADR-0101 tier 1).
+//! step's inputs) matches the CPU oracle within tolerance (ADR-0101 tier 2).
 
 use crate::device::WgpuDevice;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
@@ -192,11 +192,9 @@ fn bf16_grouped_projection_matches_the_oracle_on_wgpu() {
     );
 }
 
-/// Card 546b: `run_once` is the executor-contract replacement for the deleted pre-contract `run`
-/// (see its own doc comment for the before/after shape a migrated test call takes). This proves it
-/// on a hand-built graph with one `Storage::Const` row and one `Storage::Slot` row - the same shape
-/// a poot-wgpu-device test that built its own graph via `Builder` and called `gpu.run(&g, &inputs)` has -
-/// and checks the elementwise-add output against hand-computed expected bytes.
+/// Card 546b: `run_once` executes a hand-built graph through the executor contract with one
+/// `Storage::Const` row and one `Storage::Slot` row, checking the elementwise-add output against
+/// hand-computed expected bytes.
 #[test]
 fn run_once_matches_a_hand_computed_elementwise_add() {
     use poot_eval::test_support::StepFixture;
@@ -296,8 +294,8 @@ fn bf16_const_cast_is_bit_exact_on_wgpu() {
 /// Mutation: drop the packed-components arm of `poot_eval::test_support::weight_map_oracle::oracle_for`; every row goes red.
 /// Mutation (IQ3_S, POOT-1197): in `poot-kernelgen`'s `packed/family/lattice.rs` (`emit_signed`), take the sign lane as `i % 7` instead
 /// of `i % 8`; the `packed_linear_iq3_s_*` rows go red. A change to the IQ3_S descriptor itself moves the kernel
-/// and this oracle together (both read it), so it cannot turn this row red; the CPU rows against llama.cpp
-/// (`iq3_s_blocks_decode_to_the_llamacpp_reference_bit_for_bit`) pin the descriptor.
+/// and this oracle together (both read it), so it cannot turn this row red; the `poot-quant` CPU
+/// tests against llama.cpp pin the descriptor.
 #[test]
 fn packed_linears_and_the_indexed_expert_contraction_match_the_oracle_on_wgpu() {
     let Some(device) = wgpu() else {

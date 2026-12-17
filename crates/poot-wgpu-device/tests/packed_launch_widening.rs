@@ -1,11 +1,9 @@
 //! Card 656: one plan key, two kernels. The planner's launch postamble widens a
 //! one-thread-per-element body's workgroup from 64 to 256 once `ceil(out_numel / 64)` exceeds the
 //! 65535 grid cap, and keeps the plan key; the packed keys (`packed_materialize:{format}`,
-//! `packed_row_gather:{format}`) are shape-free by design. The executor's kernel tier and the
-//! runtime's pipeline tier used to hit on that key alone, so after a small shape compiled the narrow
-//! module, a large shape dispatched it over a grid sized for 256 lanes: exactly a quarter of the
-//! output was written and the rest read back as zero. That was the "real-size Materialize garbage"
-//! the eager 1.5B Q4_K decode produced (8c36446de): its small K/V projections compiled first. The
+//! `packed_row_gather:{format}`) are shape-free by design. Both the executor's kernel tier and the
+//! runtime's pipeline tier include the workgroup size in the cache key so a small shape's narrow
+//! module is never reused for a wider grid that expects 256 lanes. The
 //! indexed packed contraction rides the same rows: its shapes ride in metadata, so one body must serve
 //! every table size.
 //!
@@ -58,8 +56,8 @@ fn mismatches(got: &[f32], want: &[f32]) -> Option<(usize, usize, f32, f32)> {
 
 /// The indexed packed contraction (`packed_indexed_linear`: one `PackedContraction` over a stacked table, no
 /// `Materialize`) at `[out, k]` Q4_K experts, run through the
-/// executor contract (`exec` is reused across calls so its kernel/pipeline cache persists exactly as
-/// the deleted `GpuExecutor`'s own `self.compiled` cache did); returns the output and the oracle's. Row `m` reads
+/// executor contract (`exec` is reused across calls so its kernel/pipeline cache persists across
+/// shapes); returns the output and the oracle's. Row `m` reads
 /// expert `m % 2` at column `(m * 37 + 11) % k` through a one-hot activation, so every output is one
 /// decoded weight value.
 fn run_moe(exec: &mut dyn Executor, target: Target, out: usize, k: usize) -> (Vec<f32>, Vec<f32>) {

@@ -1,7 +1,7 @@
 //! Temperature + min-p sampling via the Gumbel-max trick, `SampleRule::Gumbel` (card 551a, R472-007):
 //! the sampling sibling of `argmax_batched.rs`, same one-workgroup-per-row / 64-lane shape, but it
 //! argmaxes a perturbed row `logits[b,i]*inv_temp + noise_scale*noise[b,i]`. By the Gumbel-max identity
-//! (`argmax_i(l_i/T + g_i)` is distributed as `softmax(l/T)` for iid standard-Gumbel `g_i`) this is an
+//! (`argmax(l_i/T + g_i)` over `i` is distributed as `softmax(l/T)` for iid standard-Gumbel `g_i`) this is an
 //! exact draw from `softmax(logits/T)` when `noise` already carries standard-Gumbel values (the caller's
 //! graph composes `RandomUniform` + `gumbel(u) = -log(-log(u))`, so this kernel never hashes or draws
 //! noise itself - card 551a moves that off-device-opaque step into the graph, one semantic definition for

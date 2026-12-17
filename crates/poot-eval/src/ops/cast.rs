@@ -63,7 +63,7 @@ pub(crate) fn cast_float(x: &HostTensor, to: DType) -> Result<HostTensor, EvalEr
     }
 }
 
-/// The storage-aware walk's `Cast`: the identity for a same-dtype cast, and the E4M3FN encode/decode
+/// The evaluator walk's E4M3FN `Cast`: the identity for a same-dtype cast, and the E4M3FN encode/decode
 /// pair `F32 -> E4M3FN` and `E4M3FN -> F32` over the raw-byte carrier. `walk.rs` handles every other
 /// admitted pair itself (BF16/F16 precision, I32 range checks); this is the E4M3FN-only remainder.
 pub(crate) fn cast_value(from: DType, to: DType, value: Value) -> Result<Value, EvalError> {

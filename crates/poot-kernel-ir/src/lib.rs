@@ -42,6 +42,7 @@ mod wmma;
 
 pub use body::*;
 pub use ops::*;
+pub use poot_target::LaneMap;
 pub use rvalue::*;
 pub use statement::*;
 pub use types::*;

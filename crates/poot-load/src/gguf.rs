@@ -1,7 +1,6 @@
 //! GGUF container reader (spec 022): the llama.cpp/unsloth binary format. Parses the header, the typed
-//! metadata key-value pairs, and the tensor info table, and dequantizes the ggml tensor types F32, F16, BF16,
-//! the legacy blocks (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0), the K-quant super-blocks (Q2_K/Q3_K/Q4_K/Q5_K/Q6_K), and the
-//! IQ4_NL / IQ4_XS codebook quants and the IQ2_XS / IQ3_XXS / IQ3_S lattice quants to f32.
+//! metadata key-value pairs, and the tensor info table, and loads every tensor into a `WeightStore` as
+//! stored bytes (dense F32/F16/BF16 and packed quantized blocks, never widened to f32 at load).
 //!
 //! Layout (little-endian): magic `GGUF`, `version: u32`, `tensor_count: u64`, `metadata_kv_count: u64`,
 //! then the KV pairs, then the tensor infos, then padding to `general.alignment` (default 32), then the

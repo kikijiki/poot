@@ -21,7 +21,7 @@ use poot_quant::weights::WeightStore;
 use crate::model::{KvLayout, LogitRows, StepShape};
 use crate::registry::Fixture;
 use crate::registry::Registry;
-use crate::test_support::families::qwen38::*;
+use crate::test_support::families::qwen4exp::*;
 
 /// The cache capacity the rows trace at: a multiple of the fixture's block of two, and exactly
 /// the prompt's length, so every position of a continuation is a position of the reference.

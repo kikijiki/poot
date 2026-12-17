@@ -1,8 +1,7 @@
 //! Sampling equation planning (card 551a, R472-007): `RandomUniform` and `SampleToken` lower onto the
 //! sampler bodies in `imported::sampling` (Card 447's original consolidation). The stochastic rules
-//! dispatch one workgroup of 64 lanes per row (the bodies' own fixed shape; see `finalize`'s
-//! `custom_grid` guard in the parent module, which keeps the shared launch postamble from bumping this
-//! workgroup size); top-k/top-p/noise stages run inside those bodies (bisection, not a separate dispatch).
+//! dispatch one workgroup of 64 lanes per row (the bodies' own fixed shape; `finalize` keeps the
+//! shared launch postamble from bumping this workgroup size); top-k/top-p/noise stages run inside those bodies (bisection, not a separate dispatch).
 //! `RandomUniform` is a plain one-thread-per-output elementwise kernel.
 //!
 //! `Greedy` is a two-dispatch plan (POOT-1146): a row's `vocab` logits split into [`ARGMAX_CHUNK`]-element

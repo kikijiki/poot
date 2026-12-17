@@ -171,8 +171,7 @@ fn dense_row_gather_e4m3_still_checks_bounds() {
     // The table has 2 rows (valid indices 0..=1); 2 is out of range.
     inputs.insert(index_id, Value::Host(HostTensor::i32(vec![1], vec![2])));
     let result = poot_eval::eval(&g, &inputs, EvalOptions::default()).map(|r| r.output);
-    // Card 555: the bounds check now routes through the one index rule's `EvalError::Index`,
-    // not `Fp8Error::DenseRowGatherIndex`.
+    // Card 555: the bounds check routes through the shared index rule's `EvalError::Index`.
     let error = result.expect_err("expected a named out-of-range rejection");
     let poot_eval::EvalError::Index(fault) = &error else {
         panic!("expected EvalError::Index, got {error:?}")

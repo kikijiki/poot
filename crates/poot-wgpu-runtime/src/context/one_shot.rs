@@ -286,7 +286,7 @@ impl WgpuContext {
     /// `write_buffer` (ordered before any command buffer submitted afterward on this queue). `buf` must
     /// have been created with `COPY_DST` (see `upload_u32_writable`); writing into a plain
     /// [`WgpuContext::upload_f32`] buffer panics in wgpu validation. `data.len()` must equal `buf.elem_count`
-    /// (the caller size-guards this; see `bind_resident`'s per-slot-kind numel check).
+    /// (size-guarded by the caller).
     ///
     /// A release check on `buf`'s storage (card 527, R471-009): a caller that legitimately changes what
     /// a reused buffer holds (a slot cache hit whose lane flips) retags it first with

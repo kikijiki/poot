@@ -8,9 +8,6 @@
 //!
 //! The open also installs the test log ([`log_to_test_output`]), so every device row that opens through these
 //! helpers reports what the libraries logged under it.
-//!
-//! `skip_unavailable`/`skip_unavailable_with` (the no-value-to-pass-through twins of these) were deleted by
-//! card 548: ROCm's own device-row tests (`poot-rocm-device/src/tests/helpers.rs`) were their last caller.
 
 use crate::DeviceBackend;
 

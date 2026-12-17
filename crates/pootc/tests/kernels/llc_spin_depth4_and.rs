@@ -1,5 +1,5 @@
-//! Card 461 reproducer: the body whose branch condition at nesting depth 4 is a two-operand `&&`, which
-//! `pootc` used to spin on forever. Nothing outside this file compiles it - `just regen-kernel-assets`
+//! Card 461 reproducer: a body whose branch condition at nesting depth 4 is a two-operand `&&`
+//! (regression guard for `poot-codegen::structurize` convergence). Nothing outside this file compiles it - `just regen-kernel-assets`
 //! and `import_run.rs`'s asset list are explicit - so it is inert data handed to `pootc` by the normal
 //! (not `#[ignore]`d) `llc_spin_depth4_and_reproducer` test in `crates/pootc/tests/import_run.rs`.
 //!
@@ -12,8 +12,8 @@
 //! ```
 //!
 //! then a single `pootc` process at 100% CPU with **no child process** at all (the `ps` tree over 24s
-//! showed only `pootc`), while `run_llc` would have spawned `llc` as a child - so `llc` was never
-//! reached. Phase markers around `emit_llvm_ir` then put the spin in `poot-codegen::structurize`, before
+//! showed only `pootc`), without ever reaching `llc` codegen.
+//! Phase markers around `emit_llvm_ir` put the spin in `poot-codegen::structurize`, before
 //! the `.ll` scratch is written.
 //!
 //! Depth is NOT the trigger; an else arm is. Bisecting down to eight lines, all on this same packed

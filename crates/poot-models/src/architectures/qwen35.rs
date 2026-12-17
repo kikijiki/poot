@@ -563,7 +563,7 @@ impl Model for Qwen35 {
 #[cfg(test)]
 mod tests {
     use crate::registry::Fixture;
-    use crate::test_support::families::qwen38_27b::*;
+    use crate::test_support::families::qwen35::*;
 
     use poot_load::gguf::GgufValue;
     use poot_weights::HandleFormat;

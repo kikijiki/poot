@@ -571,9 +571,7 @@ fn narrow_buffer_rejected_by_f32_operation_before_copy() {
     );
 }
 
-/// Card 527, mechanism-level (the production bind-path acceptance evidence is
-/// `poot-rocm-device`'s `bind_bf16_packed_cache_mismatch_is_a_typed_refusal`, card 527):
-/// `bf16_packed()` canonicalizes on `ElementKind::I32` (review F2), the one word ROCm's packed upload
+/// Card 527, mechanism-level: `bf16_packed()` canonicalizes on `ElementKind::I32` (review F2), the one word ROCm's packed upload
 /// actually uses (`upload_i32`). A packed-BF16 value and a plain dense I32 value share native element
 /// kind; only `checked_copy`'s full `BufferStorage` comparison (not element kind alone) tells them
 /// apart.
@@ -2759,7 +2757,7 @@ fn rocm_context_memory_returns_to_zero_after_every_allocation_drops() {
 
 /// SC-001 (table): every geometry no well-formed AQL packet can carry is refused with its own typed
 /// violation, and the boundary geometries a real kernel uses are accepted. Mutation observed red: drop
-/// the `value == 0` grid check in `validate_dispatch_geometry`; the first `ZeroGrid` row then gets `Ok`.
+/// the `value == 0` grid check in `DispatchGeometry::new`; the first `ZeroGrid` row then gets `Ok`.
 /// `DispatchGeometry` is the only way to a packet body, so validation cannot be skipped by call order.
 #[test]
 fn dispatch_geometry_table_refuses_each_malformed_shape_with_its_own_violation() {
@@ -3027,7 +3025,7 @@ fn dispatch_out_of_bounds_store(ctx: &RocmContext) -> Result<(), RocmError> {
 /// SC-001 (memory fault half): a kernel that stores through an unmapped pointer takes a GPU memory
 /// fault. The process survives, the dispatch returns the typed `DeviceLost` with what the GPU
 /// reported, and the poisoned context refuses a later call with the same loss. Mutation: skip
-/// `watch_agent_faults` in `new_inner`; ROCr aborts the process on the fault (red: SIGABRT, "Memory
+/// `watch_agent_faults` in `RocmContext::new_with_options`; ROCr aborts the process on the fault (red: SIGABRT, "Memory
 /// access fault by GPU node-1"). The queue-error half is
 /// `an_invalid_aql_packet_inactivates_the_queue_into_a_typed_fault`.
 #[test]

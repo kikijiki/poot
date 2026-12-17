@@ -1,6 +1,6 @@
 //! Parallel argmax, stage 1 of 2 (card 657): every workgroup reduces one contiguous chunk of the logits to a
 //! `(value, index)` partial. `argmax_finalize.rs` reduces the partials to the winning index. The launch is
-//! `groups = partials.len() / 2` workgroups (`poot_graph_plan::sampler_bodies::ArgmaxLaunch`); group `g` owns
+//! `groups = partials.len() / 2` workgroups; group `g` owns
 //! `[g * chunk, (g + 1) * chunk)` with `chunk = ceil(n / groups)`, and its 256 lanes stride over the chunk.
 //!
 //! The result is the CPU oracle's greedy pick bit for bit: the first index of the maximum, where a value is a

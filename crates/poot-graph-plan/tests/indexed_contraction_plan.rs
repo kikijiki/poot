@@ -237,7 +237,7 @@ fn an_f32_id_operand_is_refused_by_inference() {
     );
 }
 
-/// The checkpoint-order spelling: `indexed_matmul(x, transpose(w_enk, [0, 2, 1]), ids)` with `w_enk` `[E, N, K]`.
+/// The checkpoint-order spelling: `indexed_matmul(x, transpose(w, [0, 2, 1]), ids)` with `w` `[E, N, K]`.
 /// With `second_consumer`, the transposed value is also read by a `Gather` (a `LayoutDemand::Dense` consumer that
 /// cannot read a strided view) and its sum is added to the product.
 fn checkpoint_order(m: usize, second_consumer: bool) -> Graph {

@@ -354,7 +354,10 @@ fn aie_multiply(
                 out: bound(out)?,
             })
         }
-        (OperandPrecision::Narrow(FragmentDtype::F16), _) => None,
+        (
+            OperandPrecision::Narrow(FragmentDtype::F16) | OperandPrecision::QuantizedActivation(_),
+            _,
+        ) => None,
     }
 }
 
@@ -586,7 +589,7 @@ pub(super) fn plan(
                 }
                 MatMulRoute::Serial => {
                     // The naive one-thread-per-output fallback. A batched `Q @ K^T` at long ISL crosses
-                    // `is_batched_tiled_gemm`'s device-known-miscompile tile-count ceiling well before its
+                    // `is_batched_tileable_matmul_in`'s device-known-miscompile tile-count ceiling well before its
                     // output numel crosses the 2-D fold's ceiling, so it lands here.
                     serial()?
                 }

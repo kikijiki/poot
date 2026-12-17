@@ -71,7 +71,7 @@ pub(crate) fn idefics3_resize_longest(h: usize, w: usize, longest: usize) -> (us
 }
 
 /// idefics3 `resize_for_vision_encoder`: round each edge up to a multiple of `tile`, preserving aspect via the
-/// long side. Returns `(height, width)`. The `aspect_ratio` is the input `w/h`, computed once.
+/// long side. Returns `(height, width)`. The `aspect` ratio is the input `w/h`, computed once.
 pub(crate) fn idefics3_resize_for_encoder(h: usize, w: usize, tile: usize) -> (usize, usize) {
     let aspect = w as f64 / h as f64;
     let ceil_mul = |x: usize| x.div_ceil(tile) * tile;

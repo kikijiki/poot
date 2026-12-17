@@ -65,6 +65,7 @@ use poot_tensor::DType;
 macro_rules! imported_ops {
     () => {
         OpKind::PackedDequant { .. }
+            | OpKind::QuantizeActivationQ8_1
             | OpKind::PackedContraction { .. }
             | OpKind::PackedRowGather { .. }
             | OpKind::ContractionEpilogue {
@@ -519,6 +520,28 @@ pub(crate) fn runs_on_matrix_unit(
     Ok(shapes.is_none_or(|(tiled, gemv)| narrows(tiled, gemv, caps, feasibility)))
 }
 
+/// Whether `select_operand_precision` assigns `OperandPrecision::QuantizedActivation(Q8_1)` to
+/// `eqn` under `MatmulPrecision::QuantizedActivation` (POOT-1762, FR-003): checks target caps,
+/// format eligibility, and cost model (keeping bandwidth-bound `M == 1` GEMVs and decode MoE GEMVs
+/// at `Exact`).
+pub(crate) fn runs_quantized_activation(
+    g: &Graph,
+    eqn: &Eqn,
+    target: &Target,
+    limits: &BodyLimits,
+) -> Result<bool, PlanError> {
+    let Target::Gpu { backend, caps } = target else {
+        return Ok(false);
+    };
+    Ok(packed_dequant::runs_quantized_activation(
+        GraphTables::from(g),
+        eqn,
+        *backend,
+        caps,
+        *limits,
+    ))
+}
+
 /// Whether the selection over `shape`'s exact and narrowed schedules (and the exact Gemv `gemv`) chooses its
 /// fragment tiling.
 fn narrows(
@@ -944,11 +967,7 @@ pub(crate) mod test_only {
     /// equation again (`storage_analysis`'s test-only `fixture_value_storage`, `state_commit`'s test-only
     /// `commit_for_test`), raises it.
     ///
-    /// Card 546b: narrowed from pub to `pub(crate)` -
-    /// its one cross-crate reader, `poot-wgpu-device`'s own `src/tests/decode_cache_warmth.rs`, moved off
-    /// `GpuExecutor::run_resident_kv_cached` and was deleted with it, leaving the `pub` accessor with no
-    /// caller outside this crate's own tests (dead-pub has no exemption for an `any(test, ...)` gate); the
-    /// remaining caller is this crate's own `compile.rs` test, which needs no more than `pub(crate)`.
+    /// Crate-private test counter (read by `compile.rs` unit tests).
     pub(crate) fn per_eqn_plans_outside_compile() -> u64 {
         observing();
         PLANS_OUTSIDE_COMPILE.with(Cell::get)

@@ -69,8 +69,8 @@ fn run_from_output(out: std::process::Output) -> Run {
 
 /// Send `sig` to process group `pgid` (libc `killpg`).
 ///
-/// Shared by [`output_until`] (kill the whole scp/ssh tree at the deadline) and the
-/// host-local `HostCommand` terminator — one helper, not a second copy of the extern.
+/// Shared by [`output_until`] (kill the whole scp/ssh tree at the deadline) and host-local
+/// subprocess termination - one helper, not a second copy of the extern.
 pub(crate) fn kill_process_group(pgid: i32, sig: i32) {
     // Group 0 is the caller's own group and 1 is init's: signalling either would take the orchestrator (or the
     // machine) down, so a caller that passes one has a bug worth stopping on.
@@ -217,7 +217,7 @@ impl Endpoint {
         v
     }
 
-    /// Shared scp-up argv builder so plain and `_until` options cannot drift.
+    /// Shared scp-up argv builder so plain and deadline-bounded options cannot drift.
     fn scp_up_command(&self, local: &str, remote: &str) -> Command {
         let mut c = Command::new("scp");
         for o in self.base_opts() {
@@ -272,7 +272,7 @@ impl Endpoint {
         output_until(&mut c, deadline)
     }
 
-    /// Shared scp-down argv builder so plain and `_for` options cannot drift.
+    /// Shared scp-down argv builder so plain and timeout-bounded options cannot drift.
     fn scp_down_command(&self, remote: &str, local: &str) -> Command {
         let mut c = Command::new("scp");
         for o in self.base_opts() {
@@ -468,8 +468,8 @@ mod tests {
 
     /// An already-expired deadline returns Timeout before any spawn. The child must
     /// be one that would block if actually started, so a missing pre-spawn check
-    /// cannot hide behind a near-instant exit race (`true` used to flake under
-    /// parallel load when `try_wait` saw exit before the in-loop deadline check).
+    /// cannot hide behind a near-instant exit race (`true` can exit before the in-loop deadline check
+    /// under parallel load).
     #[test]
     fn output_until_timeout_before_child_starts_when_deadline_already_passed() {
         let mut cmd = Command::new("sleep");

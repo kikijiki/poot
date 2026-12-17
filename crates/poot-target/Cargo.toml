@@ -14,8 +14,10 @@ publish = false
 [features]
 # ADR-0113: the numerical bounds only the rows that measure a device against them read.
 test-support = []
+serde = ["dep:serde"]
 
 [dependencies]
+serde = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [lints]

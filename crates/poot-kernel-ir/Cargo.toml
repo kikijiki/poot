@@ -11,7 +11,7 @@ publish = false
 
 [features]
 # the normalized Body can be serialized (cache / golden tests / a future CPU interpreter)
-serde = ["dep:serde"]
+serde = ["dep:serde", "poot-target/serde"]
 # Card 671: `Buffer::from_f32s`/`from_u32s`/`to_f32s` have no production caller anywhere in the workspace -
 # every reference is test code. Gating them behind this feature (enabled only from `[dev-dependencies]` edges)
 # means a default/production build never compiles them in at all. `test_support` holds the kernel-body fixtures
@@ -19,6 +19,7 @@ serde = ["dep:serde"]
 test-support = ["poot-tensor/test-support"]
 
 [dependencies]
+poot-target.workspace = true
 # The narrow float codec the interpreter rounds and decodes with (`poot_tensor::float`), a rank-0 leaf.
 poot-tensor.workspace = true
 serde = { workspace = true, optional = true }

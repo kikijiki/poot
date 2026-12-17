@@ -39,7 +39,7 @@ fn the_loop_clamps_prefill_rows_to_the_step_budget() {
 }
 
 /// The loop never opens more sequences than the engine has rows, and serves every queued job once the
-/// queue has closed (the tests of the deleted loops' drain and admit-into-free-slot behavior).
+/// queue has closed.
 #[test]
 fn the_loop_opens_no_more_sequences_than_rows_and_serves_the_whole_queue() {
     let mut engine = RecordingEngine::new(2).picking(|_, committed| vec![committed as u32 + 1]);

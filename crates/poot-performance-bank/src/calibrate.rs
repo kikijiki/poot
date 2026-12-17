@@ -355,7 +355,7 @@ const EXPERTS: [usize; 4] = [8, 32, 64, 128];
 const ROUTED_ROWS: [usize; 11] = [4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
 /// The `(K, N)` of an expert's weight in the indexed corpus: a square projection and an up projection.
 const EXPERT_WEIGHTS: [(usize, usize); 2] = [(1024, 1024), (2048, 768)];
-/// The routed rows the retired `INDEXED_GEMV_MAX_ROWS` ran as the Gemv, kept here as the baseline the model is held to.
+/// Fixed-threshold GEMV row cutoff kept as a calibration baseline for the cost model.
 const RETIRED_GEMV_MAX_ROWS: usize = 32;
 
 /// A cell of the indexed corpus: experts, routed rows, depth `K` and columns `N` of one expert's weight.
@@ -713,7 +713,7 @@ fn time_of(gemv: &IndexedRow, grouped: &IndexedRow, kind: IndexedRows) -> f64 {
     }
 }
 
-/// The retired `INDEXED_GEMV_MAX_ROWS` switch's schedule for `cell`.
+/// The fixed-threshold baseline schedule for `cell`.
 fn retired_choice((_, m, _, _): Cell) -> IndexedRows {
     if m <= RETIRED_GEMV_MAX_ROWS {
         IndexedRows::Gemv

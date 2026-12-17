@@ -42,8 +42,7 @@ fn plan_tag(p: &Plan) -> &'static str {
 #[test]
 fn rocm_batched_decode_plan_classify_qwen2_n_slots_2() {
     let n_slots = 2usize;
-    // cap/pool_slots approximate `batch_engine_loop_rocm_runner`'s computation in
-    // `crates/poot-serve/src/batch.rs`; exact values change tensor sizes, not which ops plan.
+    // cap/pool_slots approximate `poot-serve`'s paged KV pool sizing; exact values change tensor sizes, not which ops plan.
     let cap = 32;
     let num_blocks = (n_slots * cap).div_ceil(BLOCK_SIZE);
     let pool_slots = num_blocks * BLOCK_SIZE + 1;

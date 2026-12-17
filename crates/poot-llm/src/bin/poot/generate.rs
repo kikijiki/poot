@@ -31,8 +31,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use clap::ArgGroup;
 use poot_llm::driver::{
-    ChatOptions, ChatSession, Generation, GenerationTiming, ModelHandle, PhaseTiming, Sampling,
-    TextRequest, generate_text, open_executor,
+    ChatOptions, ChatSession, Generation, GenerationTiming, MatmulPrecision, ModelHandle,
+    PhaseTiming, Sampling, TextRequest, generate_text, open_executor,
 };
 use poot_models::registry::Registry;
 use poot_text::ChatTemplateOverride;
@@ -114,6 +114,9 @@ pub(crate) struct Args {
     /// Generate through the model's end-of-sequence token.
     #[arg(long = "ignore-eos")]
     ignore_eos: bool,
+    /// Operand-precision policy for contractions and attention: `exact`, `narrow`, or `q8_1`.
+    #[arg(long = "matmul-precision", value_name = "POLICY", value_parser = parse_matmul_precision)]
+    matmul_precision: Option<MatmulPrecision>,
     #[command(flatten)]
     device: DeviceArgs,
     /// Print the engine-measured prefill and decode tokens per second to stderr (the default).
@@ -134,6 +137,13 @@ pub(crate) struct Args {
 )]
 struct ModelDirUnset;
 
+/// `--matmul-precision` was given an unrecognized policy name.
+#[derive(Debug, thiserror::Error)]
+#[error("{raw:?}: expected exact, narrow, or q8_1")]
+struct UnknownMatmulPrecision {
+    raw: String,
+}
+
 /// The model directory under `POOT_MODELS_DIR` used when no path is given.
 const DEFAULT_MODEL: &str = "qwen2.5-0.5b";
 
@@ -146,6 +156,12 @@ fn model_path_or_env(flag: Option<&Path>) -> Result<PathBuf, ModelDirUnset> {
         Ok(dir) if !dir.is_empty() => Ok(Path::new(&dir).join(DEFAULT_MODEL)),
         _ => Err(ModelDirUnset),
     }
+}
+
+fn parse_matmul_precision(raw: &str) -> Result<MatmulPrecision, UnknownMatmulPrecision> {
+    MatmulPrecision::parse(raw).ok_or_else(|| UnknownMatmulPrecision {
+        raw: raw.to_string(),
+    })
 }
 
 fn fresh_seed() -> u64 {
@@ -207,6 +223,7 @@ impl Args {
             ctx: (self.ctx_size != 0).then_some(self.ctx_size),
             sampling: self.sampling(),
             ignore_eos: self.ignore_eos,
+            matmul_precision: self.matmul_precision,
         }
     }
 
@@ -218,6 +235,7 @@ impl Args {
             ctx: (self.ctx_size != 0).then_some(self.ctx_size),
             sampling: self.sampling(),
             ignore_eos: self.ignore_eos,
+            matmul_precision: self.matmul_precision,
         }
     }
 }
@@ -393,5 +411,38 @@ mod tests {
         let taken: Vec<_> = user_turns(None, &mut input, true).collect();
         assert_eq!(taken.len(), 1);
         assert_eq!(input, b"three\n", "stdin was read past the one turn");
+    }
+
+    #[test]
+    fn matmul_precision_flag_accepts_q8_1_and_rejects_unknown_policies() {
+        use clap::Parser;
+
+        #[derive(Debug, clap::Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: Args,
+        }
+
+        let parsed =
+            Wrapper::try_parse_from(["poot-generate", "-p", "hi", "--matmul-precision", "q8_1"])
+                .expect("--matmul-precision q8_1 parses");
+        assert_eq!(
+            parsed.args.matmul_precision,
+            Some(MatmulPrecision::QuantizedActivation)
+        );
+        assert_eq!(
+            parsed.args.request("hi".into()).matmul_precision,
+            Some(MatmulPrecision::QuantizedActivation)
+        );
+        assert_eq!(
+            parsed.args.chat_options().matmul_precision,
+            Some(MatmulPrecision::QuantizedActivation)
+        );
+
+        let err =
+            Wrapper::try_parse_from(["poot-generate", "-p", "hi", "--matmul-precision", "fp8"])
+                .expect_err("unknown policy rejected")
+                .to_string();
+        assert!(err.contains("expected exact, narrow, or q8_1"), "{err}");
     }
 }

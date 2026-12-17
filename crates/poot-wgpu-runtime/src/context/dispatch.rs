@@ -123,10 +123,9 @@ impl WgpuContext {
     /// [`CachedDispatch`], since that buffer is reused across every step and must be re-zeroed and
     /// re-registered by [`WgpuContext::submit_cached`] each time, not once at build time (card 531c).
     ///
-    /// `ins_lens`/`out_len` (Card 547b) are each buffer's own logical device-element
-    /// count from the plan, index-aligned with `ins` plus `out` last: the length buffer this builds
-    /// carries these, never `WgpuBuffer::elem_count()` (an arena slot's buffer is sized to its
-    /// largest occupant, which can exceed this particular dispatch's operand).
+    /// Each operand's logical device-element count from the plan (Card 547b), index-aligned with
+    /// `ins` plus `out` last: the length buffer this builds carries these, never `WgpuBuffer::elem_count()`
+    /// (an arena slot's buffer is sized to its largest occupant, which can exceed this dispatch's operand).
     pub(crate) fn build_dispatch_objects(
         &self,
         key: &str,
@@ -244,9 +243,8 @@ impl WgpuContext {
     /// Card 156 phase 3/4: build (once) the pipeline + bind group + grid for one dispatch over stable
     /// buffer handles: the pooled output buffer, the ping-pong KV pair member for this parity, and the
     /// persistent Slot buffers. The length buffer baked into the bind group is also built only here (every
-    /// `elem_count` is step-invariant for a fixed-shape decode graph), rebuilt fresh per dispatch per call
-    /// elsewhere (SF-2). The caller (poot-wgpu-device's `DecodeCache`) holds the returned [`CachedDispatch`] and
-    /// re-encodes it every step via
+    /// `elem_count` is step-invariant for a fixed-shape decode graph). The caller (`WgpuDevice`)
+    /// holds the returned [`CachedDispatch`] and re-encodes it every step via
     /// [`WgpuContext::submit_cached`].
     pub fn build_cached_dispatch(
         &self,
@@ -392,7 +390,7 @@ impl WgpuContext {
 
         // Attributed path (the Card 552 typed device-timing collector): a timestamp query set with 2
         // slots per dispatch, one pass each, so device time is attributed per dispatch. Off ->
-        // `query_set` stays `None` and the single-pass branch below runs exactly as before Card 552.
+        // `query_set` stays `None` and the single-pass branch below runs.
         let attributed = self.device_timing.get() && self.timestamps;
         let dispatch_count = items.len();
         let query_set = (attributed && self.timestamps).then(|| {
@@ -635,8 +633,7 @@ mod step_encode_allocation_tests {
         }
     }
 
-    /// `WgpuContext::submit_cached`'s pre-Card-600 shape, kept only here (never reintroduced into
-    /// `dispatch.rs`): collect the dispatch list into a fresh `Vec<EncodeItem>`, then hand
+    /// Test baseline shape (Card 600): collect the dispatch list into a fresh `Vec<EncodeItem>`, then hand
     /// `submit_encoded` a fresh iterator rewrapping that `Vec`'s borrowed fields (so this helper
     /// needs no `EncodeItem: Clone` impl in production code - `slice::Iter` is `Clone` for any
     /// element type). Everything downstream of that hand-off - the dispatches, buffers, pipelines,
@@ -662,12 +659,12 @@ mod step_encode_allocation_tests {
         }))
     }
 
-    /// SC-003 - the production `submit_cached`/`submit_encoded` path allocates *less than* the
-    /// pre-Card-600 shape that collected its dispatch list into a `Vec<EncodeItem>` per call (the
+    /// SC-003 - the production `submit_cached`/`submit_encoded` path allocates *less than* a baseline
+    /// that collects its dispatch list into a `Vec<EncodeItem>` per call (the
     /// name states this relative contract, not an absolute "zero allocations" claim: wgpu's own
     /// per-submit bookkeeping - command-buffer tracking, validation - allocates regardless of this
     /// card and is out of its scope, so an absolute zero is not a reachable or meaningful
-    /// assertion). Isolating the one allocation this card removed from wgpu's footprint: the fixed
+    /// assertion). Isolating the `Vec<EncodeItem>` allocation from wgpu's footprint: the production
     /// path and [`submit_cached_pre_fix_shape`] drive the identical dispatches through the
     /// identical `submit_encoded`/wgpu calls, so any allocation delta between them comes only from
     /// whether a `Vec<EncodeItem>` is collected first. A handful of untimed warm-up calls first let

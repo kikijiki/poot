@@ -287,9 +287,8 @@ impl DispatchGeometry {
     /// Check a dispatch's grid (work-items) and workgroup size: every dimension nonzero, every
     /// workgroup dimension and the invocation count within
     /// [`poot_target::AMDGPU_MAX_WORKGROUP_INVOCATIONS`]. That constant, not a live query here, is
-    /// trusted because it is the documented gfx9+ ceiling and
-    /// `context::caps_tests::a_live_agent_reports_the_workgroup_ceiling_the_caps_document` ties it to
-    /// the live agent's `HSA_AGENT_INFO_WORKGROUP_MAX_SIZE` and `_MAX_DIM` in the ROCm device lane.
+    /// trusted because it is the documented gfx9+ ceiling and the live caps test ties it to
+    /// the live agent's `HSA_AGENT_INFO_WORKGROUP_MAX_SIZE` and `HSA_AGENT_INFO_WORKGROUP_MAX_DIM` in the ROCm device lane.
     /// Runs before any ring slot is reserved.
     pub(crate) fn new(
         grid: (u32, u32, u32),

@@ -838,8 +838,8 @@ fn near_misses_refuse_cleanly_without_cycles_or_drift() {
     // Case 6: Multi-use / escaping intermediate in Combined GLU (`silu(gate)` is also read outside `mul(silu(gate), up)`).
     // Note: when `gate_raw` itself only feeds `silu(gate_raw)` and `up_raw` only feeds `mul`, `(gate_raw, up_raw)` CAN
     // fuse in `Separate` mode ONLY if `silu(gate_raw)` is not folded into `gate_raw` first! Here `fuse_contraction_epilogues`
-    // folds `silu` into `gate_ep`, `gate_ep` has 2 uses (`mul` with `up` AND `concat` escape), `up_ep` folds `mul(..., gate_ep)`,
-    // so `gate_ep -> up_ep` is a direct edge and BOTH `Combined` and `Separate` must refuse!
+    // folds `silu` into the gate epilogue (2 uses: `mul` with `up` AND `concat` escape), and the up epilogue folds `mul(..., gate)`,
+    // so gate -> up is a direct edge and BOTH `Combined` and `Separate` must refuse!
     {
         let b = Builder::for_tests();
         let mut bound = HashMap::new();

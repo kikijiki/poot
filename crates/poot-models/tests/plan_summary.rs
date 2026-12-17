@@ -556,9 +556,8 @@ fn is_loadable(plan: &Plan) -> bool {
 }
 
 /// Card 626 SC-003: `compile` of every corpus graph, on every target, never yields a plan kind an
-/// executor cannot load (the deleted `Plan::Host` was one). Mutation: re-add a `Plan::Host` variant,
-/// classify it `false` above, and make the planner emit it for a corpus op; this row goes red naming
-/// the graph, target and equation.
+/// executor cannot load. Mutation: classify one `Plan` variant `false` above while the planner
+/// still emits it for a corpus op; this row goes red naming the graph, target and equation.
 #[test]
 fn compile_emits_only_loadable_plan_kinds_over_the_whole_corpus() {
     let mut planned = 0usize;
@@ -646,7 +645,7 @@ fn every_corpus_trace_is_primitive_before_compile() {
     );
 }
 
-/// The routers of the registry's MoE families (granitemoe, qwen3.8 and the group-limited deepseek3) compile to
+/// The routers of the registry's MoE families (granitemoe, qwen4exp and the group-limited deepseek3) compile to
 /// `StableRank` composites, one per routed rank, on every reference target, and the pairwise `[.., E, E]`
 /// rank workspace is gone: no value of the compiled program has a formed rank's scores shape with its last axis repeated. Mutation: have `form_selection` skip the rank arm; the router rows hold no `StableRank` and this row
 /// goes red naming the graph.

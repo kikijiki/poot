@@ -207,7 +207,7 @@ fn request_parses_content_array() {
     );
     assert_eq!(arr.messages[0].content.as_deref(), Some("Hello world"));
     // an image_url part parses and is recorded (text parts still flatten); a text-only model refuses it
-    // at the handler (`text_only_model_refuses_an_image_audio_video_or_unknown_part_with_a_typed_error`).
+    // at the handler with a typed error.
     let img: ChatReq = request_of(
         r#"{"messages":[{"role":"user","content":[{"type":"text","text":"describe"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}"#,
     );

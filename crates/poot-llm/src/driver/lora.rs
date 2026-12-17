@@ -83,7 +83,7 @@ pub(crate) mod test_only {
     }
 }
 
-/// A request's adapter within a generation, 1-based: 0 is the base weights (`NO_ADAPTER`).
+/// A request's adapter within a generation, 1-based: 0 is the base weights ([`AdapterRef::Base`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LoraIdx(NonZeroU32);
 

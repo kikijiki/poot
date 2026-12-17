@@ -526,7 +526,7 @@ const REPLAY: CompileOptions = CompileOptions::new(CompileLimits::STANDARD);
 
 /// SC-006 (compile half): the decode and the prefill graphs compile for the wgpu, PTX and ROCm
 /// targets. Mutation: skip the BF16-retyping step `compile` runs for the target
-/// (`prepare_backend_dtypes`); `compile` refuses the graph and the row goes red.
+/// (`dtype_widen`); `compile` refuses the graph and the row goes red.
 #[test]
 fn the_decode_and_prefill_graphs_compile_for_every_backend() {
     let fx = fixture();

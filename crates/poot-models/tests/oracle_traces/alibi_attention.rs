@@ -1,6 +1,6 @@
-//! The BLOOM family's `Model::trace` decode (ALiBi attention): the right graph structure (no RoPE, the bias an
-//! in-graph computation) and a finite output on the CPU oracle. (Moved from
-//! `poot-eval/src/tests/alibi_attention.rs`; the hand-bias attention rows stay with the oracle.)
+//! The BLOOM family's `Model::trace` decode (ALiBi attention): verifies the traced graph structure
+//! (no RoPE, in-graph bias) and a finite output on the CPU oracle. The hand-bias attention rows
+//! live in `poot-eval`.
 
 use poot_blocks::alibi::AlibiSlopes;
 use poot_graph_ir::Storage;

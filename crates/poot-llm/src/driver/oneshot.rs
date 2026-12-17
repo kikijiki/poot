@@ -14,7 +14,7 @@ use crate::driver::error::{DriverError, InvalidRequest};
 use crate::driver::stops::StopScanner;
 use crate::driver::{
     AdmittedKvLayout, Conversation, Driver, DriverOptions, GenerateRequest, Generation,
-    ModelHandle, Serving,
+    MatmulPrecision, ModelHandle, Serving,
 };
 use poot_text::{RenderedChat, Speaker, TextCodec, TextError};
 
@@ -77,6 +77,8 @@ pub struct TextRequest {
     pub sampling: Sampling,
     /// Keep going through the model's end-of-sequence token.
     pub ignore_eos: bool,
+    /// Operand-precision policy for contractions and attention (`None` uses [`MatmulPrecision::DEFAULT`]).
+    pub matmul_precision: Option<MatmulPrecision>,
 }
 
 /// Why a one-shot generation failed before or while running.
@@ -230,12 +232,19 @@ fn plan(handle: &ModelHandle, request: &TextRequest) -> Result<Plan, OneShotErro
     })
 }
 
-fn driver_options(capacity: NonZeroUsize, granule: NonZeroUsize) -> DriverOptions {
+fn driver_options(
+    capacity: NonZeroUsize,
+    granule: NonZeroUsize,
+    matmul_precision: Option<MatmulPrecision>,
+) -> DriverOptions {
     // A step cannot carry more tokens than the driver has positions, and a conversation prepares every
     // admitted piece, the full chunk included: a window under the chunk shrinks it.
     let chunk = PREFILL_CHUNK.min(capacity.get()) / granule * granule.get();
     let chunk = NonZeroUsize::new(chunk).unwrap_or(granule);
-    DriverOptions::generation(capacity, chunk)
+    DriverOptions {
+        matmul_precision,
+        ..DriverOptions::generation(capacity, chunk)
+    }
 }
 
 /// `request` generated on `executor`, each piece of text passed to `sink` as it is decoded. A run that
@@ -257,7 +266,11 @@ pub fn generate_text(
     let mut driver = Driver::new(
         Arc::clone(handle),
         executor,
-        driver_options(capacity, handle.config().prefill_granule),
+        driver_options(
+            capacity,
+            handle.config().prefill_granule,
+            request.matmul_precision,
+        ),
     )?
     .with_phase_timing()
     .serve(AdmittedKvLayout::Contiguous);
@@ -301,6 +314,8 @@ pub struct ChatOptions {
     pub sampling: Sampling,
     /// Keep going through the model's end-of-sequence token.
     pub ignore_eos: bool,
+    /// Operand-precision policy for contractions and attention (`None` uses [`MatmulPrecision::DEFAULT`]).
+    pub matmul_precision: Option<MatmulPrecision>,
 }
 
 /// A multi-turn conversation on one driver sequence. Each turn renders the whole conversation through
@@ -336,7 +351,11 @@ impl ChatSession {
         let driver = Driver::new(
             Arc::clone(handle),
             executor,
-            driver_options(capacity, handle.config().prefill_granule),
+            driver_options(
+                capacity,
+                handle.config().prefill_granule,
+                options.matmul_precision,
+            ),
         )?
         .with_phase_timing()
         .serve(AdmittedKvLayout::Contiguous);
@@ -456,6 +475,7 @@ mod tests {
             ctx: None,
             sampling: Sampling::GREEDY,
             ignore_eos: false,
+            matmul_precision: None,
         }
     }
 
@@ -603,6 +623,7 @@ mod plan_tests {
             ctx,
             sampling: Sampling::GREEDY,
             ignore_eos: false,
+            matmul_precision: None,
         }
     }
 

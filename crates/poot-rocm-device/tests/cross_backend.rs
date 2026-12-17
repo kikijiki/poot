@@ -628,10 +628,7 @@ fn single_element_rocm_matches_cpu() {
 
 // DynamicUpdateSlice (KV-cache slot write)
 //
-// Regression guard: a stray `_ => {}` catch-all shadowed the DUS interception in `exec_eqns`, so DUS
-// fell through to the general layout path and wrote to the wrong destination. The decode probes
-// call `disp_kv_scatter_*` directly, so nothing exercised the graph DUS path. This walks a DUS graph
-// through `run_resident` and compares to the CPU oracle.
+// Regression guard: exercise the graph DUS path through `run_resident` and compare against the CPU oracle.
 
 #[test]
 fn dynamic_update_slice_rocm_matches_cpu() {
@@ -1765,10 +1762,9 @@ fn sample_token_gumbel_topk_topp_rocm_matches_cpu() {
 /// (wgpu): top-p the ONLY active truncation (`top_k = 0`, min-p disabled) must still truncate on
 /// ROCm. Same fixture: logits 3 and 6 tied at the row max (10.0), logit 2 just below (9.0) with a
 /// noise boost (20.0) that makes it the Gumbel-max winner of the UNTRUNCATED row; `top_p = 0.7`
-/// gives the tied pair about 84% of the mass (2 / (2 + e^-1)), above the 0.7 threshold, excluding the decoy. Found
-/// by card 551b's review: `poot-eval`'s `sample_one_row` used to start this bisection's floor at
-/// `-inf` whenever neither min-p nor top-k had already raised it, pinning it and silently disabling
-/// top-p.
+/// gives the tied pair about 84% of the mass (2 / (2 + e^-1)), above the 0.7 threshold, excluding
+/// the decoy. Guards against starting the bisection floor at `-inf` when neither min-p nor top-k
+/// raises it, which would pin the midpoint at `-inf` and silently disable top-p.
 #[test]
 fn sample_token_gumbel_topp_only_excludes_untruncated_winner_rocm_matches_cpu() {
     let (target, mut rocm) = match try_rocm() {

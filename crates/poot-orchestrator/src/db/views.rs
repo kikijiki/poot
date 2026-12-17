@@ -86,6 +86,10 @@ impl Db {
         let classes = self.gpu_classes()?;
         let class = classes.get(&first.class_id);
         let payload = jobs.iter().find_map(|job| job.bench_payload().ok());
+        let exec_cmd = jobs
+            .iter()
+            .find_map(|job| job.exec_payload().ok())
+            .map(|p| p.cmd);
         let live = jobs.iter().find(|job| job.pod_id.is_some());
         let pod = match live.and_then(|job| job.pod_id.as_deref()) {
             Some(id) => self.pool_pod(id)?,
@@ -125,6 +129,7 @@ impl Db {
             scenario: payload
                 .as_ref()
                 .map(|p| p.scenario.clone())
+                .or(exec_cmd)
                 .unwrap_or_default(),
             gpu_types: class.map(|c| c.gpu_types.join(",")).unwrap_or_default(),
             image: class.map(|c| c.image.clone()).unwrap_or_default(),
@@ -356,7 +361,11 @@ impl Db {
 fn plan_status(jobs: &[PoolJob], waiting_for_capacity: bool) -> String {
     let live = |state: JobState| jobs.iter().any(|job| job.state == state);
     if live(JobState::Running) {
-        return "sweeping".into();
+        return if jobs.iter().all(|job| job.kind == JobKind::Exec) {
+            "running".into()
+        } else {
+            "sweeping".into()
+        };
     }
     if live(JobState::Setup) {
         return "setup".into();
@@ -580,5 +589,31 @@ mod tests {
         );
         assert_eq!(db.replacements_since(1_000).unwrap(), 2);
         assert_eq!(db.replacements_since(1_400).unwrap(), 0);
+    }
+
+    /// An exec plan carries its command in `scenario` and reports `"running"` (not `"sweeping"`) while
+    /// executing, so the dashboard and status board name and track exec jobs properly. Mutation: drop the
+    /// `exec_payload` fallback in `dashboard_run` and `scenario` becomes empty.
+    #[test]
+    fn exec_plan_dashboard_view_exposes_command_and_running_status() {
+        let db = Db::open(":memory:").unwrap();
+        let mut job = queued_job("exec-1", "exec-1", "sm120-wave4-batch", 1_000);
+        job.kind = JobKind::Exec;
+        job.state = JobState::Running;
+        job.payload_json = serde_json::json!({
+            "cmd": "bash /root/run-sm120-phase5b.sh",
+            "setup": null,
+            "uploads": [],
+            "ssh_key": "~/.ssh/id_ed25519",
+            "log_path": "/tmp/exec-1.log",
+            "image_digest": "sha256:abc",
+        })
+        .to_string();
+        db.insert_job(&job).unwrap();
+
+        let view = db.dashboard_run("exec-1").unwrap().expect("exec run view");
+        assert_eq!(view.kind, "exec");
+        assert_eq!(view.scenario, "bash /root/run-sm120-phase5b.sh");
+        assert_eq!(view.status, "running");
     }
 }

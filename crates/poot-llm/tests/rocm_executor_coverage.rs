@@ -1,16 +1,15 @@
-//! Card 607: the ROCm device coverage the deleted probes carried (Card 511 removed the probe methods,
-//! `rocm-graph-check` and their tests), rebuilt as device rows over the public executor contract
-//! (`load_weights`, `add_entry`, `step`) on `Engine<RocmDevice>`. No probe entry returns to the
-//! executor: each row builds a fixture program, runs it through the one contract path, and compares
-//! every element of every step's output with the CPU oracle (NaN never agrees, ADR-0101) and, where
+//! Card 607: ROCm device coverage rows over the public executor contract (`load_weights`,
+//! `add_entry`, `step`) on `Engine<RocmDevice>`. Each row builds a fixture program, runs it through
+//! the contract path, and compares every element of every step's output with the CPU oracle (NaN
+//! never agrees, ADR-0101) and, where
 //! the row has a value an oracle could share a fault with, with a value derived here without it.
 //!
 //! The fixture programs that are backend neutral live in `poot-executor-parity`; the rows that name
 //! a ROCm-only shape (a wavefront-sized partial workgroup, the gfx1151 tiled region, WMMA, a grid
 //! past 255 workgroups) and the real-weight row live here.
 //!
-//! Each row names the deleted probe it replaces and the mutation that turns it red; the mutations
-//! guard code outside this file, so each was applied once, observed red, and restored.
+//! Each row names the mutation that turns it red; the mutations guard code outside this file, so
+//! each was applied once, observed red, and restored.
 
 use poot_model_rows::parity_fixtures;
 
@@ -59,10 +58,9 @@ fn dispatched_bodies(fixture: &Fixture, target: Target) -> Vec<(Body, [u32; 3])>
         .collect()
 }
 
-/// SC-001. Replaces `probe_arg_top_k_rocm_test` (`l = 3, e = 16, k = 4`: 12 output lanes, the partial
-/// workgroup shape that crashed ROCm with an HSA aperture violation through the idle-lane out-of-bounds
-/// read of card 165), and adds `17 x 16, k = 4`: a full 64-lane workgroup and a 4-lane tail whose lanes
-/// are the last row's outputs, that row ranking its last expert first. Each case equals the oracle at
+/// SC-001. Partial-workgroup `ArgTopK` (`l = 3, e = 16, k = 4`: 12 output lanes, card 165) and
+/// `17 x 16, k = 4` (a full 64-lane workgroup plus a 4-lane tail whose lanes are the last row's
+/// outputs, that row ranking its last expert first). Each case equals the oracle at
 /// every step and the ids derived by inverting the rank permutation directly, so a lost tail winner
 /// cannot hide behind an oracle that shares the fault.
 ///
@@ -89,7 +87,7 @@ fn arg_top_k_over_a_partial_last_workgroup_matches_the_oracle_on_rocm() {
     }
 }
 
-/// SC-002. Replaces `probe_stable_moe_ties_rocm_test`. Router scores with ties (all equal, a tie at the
+/// SC-002. Router scores with ties (all equal, a tie at the
 /// top-k cut, split maxima, signed zeros, `k = 1`, `k = experts`, and four rows with different ties) go
 /// through the stable descending rank, `ArgTopK`, the keep mask and the gate on the device. The device's
 /// selected experts equal a stable descending sort's (tied experts lowest index first, in that order),
@@ -126,8 +124,7 @@ fn tied_moe_routing_picks_the_lowest_index_first_on_rocm() {
     }
 }
 
-/// SC-004. Replaces `probe_rocm_flash_decode_test`, `probe_rocm_flash_prefill_test` and
-/// `probe_rocm_flash_per_head_alibi_mask_test`. Attention decode and prefill (the one generated
+/// SC-004. Attention decode and prefill (the one generated
 /// attention kernel, with and without a softcap) with a real per-head ALiBi mask match the oracle's materialized attention. Every head has its own slope, so a lowering
 /// that read the mask at head stride 0 would score every head with head 0's row; the row also requires
 /// the oracle itself to tell that apart (the per-head output differs materially from the head-0
@@ -163,10 +160,9 @@ fn flash_attention_with_a_per_head_alibi_mask_matches_the_oracle_on_rocm() {
     }
 }
 
-/// Replaces `probe_gqa_decode_rocm` and `probe_multihead_decode_rocm`: a qwen2 decode over the
-/// multi-head (`2 x 2`) and multi-query (`2 x 1`) query/key-value head layouts matches the oracle at
-/// every step. (The grouped-query layout, `4 x 2`, is the parity table's `qwen2_decode` row in
-/// `tests/parity.rs`.)
+/// A qwen2 decode over the multi-head (`2 x 2`) and multi-query (`2 x 1`) query/key-value head
+/// layouts matches the oracle at every step. (The grouped-query layout, `4 x 2`, is the parity
+/// table's `qwen2_decode` row in `tests/parity.rs`.)
 #[test]
 fn decode_over_multi_head_and_multi_query_layouts_matches_the_oracle_on_rocm() {
     let Some((mut exec, target)) = rocm() else {
@@ -177,8 +173,7 @@ fn decode_over_multi_head_and_multi_query_layouts_matches_the_oracle_on_rocm() {
     }
 }
 
-/// SC-005. Replaces `probe_capture_replay_gdn_moe_toy_rocm_test` and
-/// `probe_capture_replay_bias_toy_rocm_test`: masked attention with RoPE and a KV cache, a
+/// SC-005. Capture/replay over masked attention with RoPE and a KV cache, a
 /// Gated-DeltaNet layer and an `ArgTopK`-routed MoE layer (the bias toy with biased Q/K/V, so the
 /// matmul-plus-bias contraction runs inside the recorded program) decoded over six steps through one
 /// entry. The entry records on its first step and replays after; each step matches the oracle, and
@@ -209,9 +204,9 @@ fn captured_replay_of_the_toy_graphs_equals_the_recording_step_on_rocm() {
     }
 }
 
-/// SC-006. Replaces `probe_tiled_region_rocm_test` (card 186: does the generated tiled GEMM hang
-/// gfx1151 at the gemma4-MoE router shape `M = 32, K = 2816, N = 128`), and adds the same shape with a
-/// remainder tile on both output axes (`M = 33`, `N = 130`). Each matches the oracle at every step.
+/// SC-006. Generated tiled GEMM on gfx1151 at the gemma4-MoE router shape (`M = 32, K = 2816, N = 128`,
+/// card 186), plus the same shape with a remainder tile on both output axes (`M = 33`, `N = 130`).
+/// Each matches the oracle at every step.
 ///
 /// Mutation: in `emit_grid_tile` (`poot-kernelgen`'s `contraction/tiled.rs`), drop the last column tile (the column tile count is
 /// `out_per_block / edge_n` in place of the ceiling), with a fresh `POOT_KERNEL_CACHE_DIR`; the remainder-tile
@@ -226,8 +221,8 @@ fn tiled_gemm_with_a_remainder_tile_matches_the_oracle_on_rocm() {
     }
 }
 
-/// SC-008, grid half. Replaces the deleted single-AQL 256-workgroup probe: one elementwise region over
-/// 70001 elements is one dispatch whose grid needs more than 256 workgroups at any workgroup size, so
+/// SC-008, grid half. One elementwise region over 70001 elements is one dispatch whose grid needs
+/// more than 256 workgroups at any workgroup size, so
 /// `workgroup_id.x > 255` and the last workgroup is partial. It matches the oracle at every step.
 ///
 /// Mutation: clamp `workgroup_id.x` to 255 in the ROCm launch (`padded_launch` in
@@ -251,9 +246,7 @@ fn a_one_dispatch_grid_past_255_workgroups_matches_the_oracle_on_rocm() {
     assert_matches_oracle(exec.as_mut(), target, &fixture);
 }
 
-/// SC-003. Replaces the deleted dequant probes (`dequant_probes.rs` GPTQ, AWQ, Q8_0 and Q4_0, and
-/// `probe_indexed_matmul_dequant_rocm_test` and `probe_grouped_dequant_gemm_rocm_test`, whose dequant
-/// matmul ops Card 712 deleted). A packed linear per scheme (Q4_0, Q8_0, AWQ, GPTQ, IQ3_S), at the decode GEMV
+/// SC-003. A packed linear per scheme (Q4_0, Q8_0, AWQ, GPTQ, IQ3_S), at the decode GEMV
 /// and at a few rows, and the canonical indexed and grouped expert chain (`PackedDequant ->
 /// Transpose -> Reshape -> Concat -> IndexedMatMul`, the traced graph, so the row survives the later
 /// contraction claim) over each, match the oracle at every step. The weights are real-magnitude
@@ -301,7 +294,7 @@ fn packed_decode_gemv_matches_llama_cpp_dequantisation_on_real_blocks_on_rocm() 
     poot_executor_parity::reference_blocks::assert_reference_blocks(exec.as_mut(), target);
 }
 
-/// Replaces `probe_gdn_prefill_chunked_rocm_test`. The chunked Gated-DeltaNet prefill (many small
+/// Chunked Gated-DeltaNet prefill (many small
 /// chained dependent dispatches in one recorded program: a Hillis-Steele chunked decay scan, a tiled
 /// key-head repeat `hv -> hv % h_k`) over two calls that carry one recurrent state, so the second call
 /// starts from a nonzero state and both state-dependent cross terms are exercised. Each call equals
@@ -467,9 +460,7 @@ fn qwen05b_fixture(checkpoint: &std::path::Path, prompt: &[u32]) -> Fixture {
     }
 }
 
-/// SC-007. Replaces `probe_qwen05b_real_weights_passes_on_strix_halo` and
-/// `probe_qwen05b_1layer_decode_passes_on_strix_halo` (layer 0, head 0 and layer 0 only): the whole
-/// Qwen2.5-0.5B (24 layers) over its real checkpoint decodes a six-token prompt through the ROCm
+/// SC-007. Whole Qwen2.5-0.5B (24 layers) over its real checkpoint decodes a six-token prompt through the ROCm
 /// executor, and the logits of every position (not only the last) match the CPU oracle's evaluation of
 /// the same graph, element by element within the parity tolerance, with the same top-1 token at every
 /// position.

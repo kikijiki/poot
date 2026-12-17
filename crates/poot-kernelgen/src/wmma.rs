@@ -14,10 +14,7 @@ mod tests {
     use super::test_only::wmma_loadlds_probe;
 
     /// WmmaLoadLds (WMMA-load a fragment from a bf16 LDS tile) lowers to NVPTX with the tensor-core
-    /// load reading `.shared`. Split out of `tests/bf16_probe.rs` (card 546c: its only other caller,
-    /// poot-rocm-device's schedule-batch atomicity test, was deleted with the resident E4M3 region's
-    /// `compile_schedule` stack, which made this an external-only consumer that `pub(crate)` cannot
-    /// serve). The enabling capability for the fused tensor-core dequant gemm.
+    /// load reading `.shared`. The enabling capability for the fused tensor-core dequant gemm.
     #[test]
     fn wmma_loadlds_nvptx() {
         let dir = std::env::temp_dir().join("poot-wmma-lds");

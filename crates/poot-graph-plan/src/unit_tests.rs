@@ -1,6 +1,6 @@
 //! In-crate unit tests for individual graph passes, per-equation planning, and compile budgets.
 //!
-//! Moved from `tests/` so private pass functions (`crate::passes::*`) and per-equation planner entries
+//! Kept in-crate so private pass functions (`crate::passes::*`) and per-equation planner entries
 //! (`crate::planner::*`) stay crate-private without `feature = "test-support"` re-exports (R2-A2-004).
 
 use poot_graph_ir::{Eqn, Graph};

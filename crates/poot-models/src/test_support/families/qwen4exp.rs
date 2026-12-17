@@ -1,6 +1,6 @@
-//! The synthetic checkpoint fixtures of `architectures/qwen38.rs`.
+//! The synthetic checkpoint fixtures of `architectures/qwen4exp.rs`.
 
-use crate::architectures::qwen38::{LayerKind, Qwen4ExpParams};
+use crate::architectures::qwen4exp::{LayerKind, Qwen4ExpParams};
 use crate::registry::Fixture;
 use crate::registry::RawConfig;
 use poot_quant::PackedPayload;

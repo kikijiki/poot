@@ -317,6 +317,7 @@ fn reject_cooperation(body: &Body) -> Result<(), SerializeError> {
                 | Statement::WmmaMma { .. }
                 | Statement::WmmaStore { .. }
                 | Statement::WmmaZero { .. }
+                | Statement::WmmaPackS8 { .. }
                 | Statement::WmmaElemRead { .. }
                 | Statement::WmmaElemWrite { .. } => return Err(SerializeError::Subgroup),
                 Statement::Fence { scope, .. } => {

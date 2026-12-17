@@ -252,9 +252,8 @@ impl poot_runtime_common::CopyTarget for WgpuBuffer {
 pub(crate) mod test_only {
     use super::*;
 
-    /// One source of `WgpuContext::download_segments_u32`: the first `words` 4-byte lanes of `buffer`.
-    /// `pub(crate)`/test-only: no production caller survives Card 546b's `GpuExecutor` deletion; kept
-    /// for the runtime-level memory-accounting test (`src/tests.rs`).
+    /// One source of `WgpuContext::download_segments_u32`: the first `words` 4-byte lanes of `buffer`
+    /// (test-only, used by `src/tests.rs` memory-accounting tests).
     #[derive(Clone, Copy)]
     pub(crate) struct BufferSegment<'a> {
         pub buffer: &'a WgpuBuffer,
@@ -297,8 +296,7 @@ pub(crate) mod test_only {
         /// which knows the plan's real decision for this value, retags the freshly uploaded buffer before
         /// binding it so the handle records what the plan actually decided, not the upload method's generic
         /// default.
-        /// `pub(crate)`/test-only: no production caller survives Card 546b's `GpuExecutor` deletion;
-        /// kept for the runtime-level storage-check tests (`src/tests.rs`).
+        /// Crate-private test helper for the runtime-level storage-check tests (`src/tests.rs`).
         pub(crate) fn with_storage(mut self, storage: BufferStorage) -> Self {
             self.storage = storage;
             self

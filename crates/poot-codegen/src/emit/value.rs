@@ -27,6 +27,7 @@ impl<'a> Emitter<'a> {
             Rvalue::BinaryOp(op, a, b) => self.emit_binop(*op, a, b, w),
             Rvalue::BinaryOpNoContract(op, a, b) => self.emit_binop_no_contract(*op, a, b, w),
             Rvalue::MulAdd(a, b, c) => self.emit_mul_add(a, b, c, w),
+            Rvalue::Dot4I8Signed { a, b, acc } => self.emit_dot4_i8_signed(a, b, acc, w),
             Rvalue::UnaryOp(op, a) => self.emit_unary(*op, a, w),
             Rvalue::MathUnary(op, a) => self.emit_mathunary(*op, a, w),
             Rvalue::Len(place) => self.emit_len(place.local, w),
@@ -1117,6 +1118,79 @@ impl<'a> Emitter<'a> {
             "  {t} = call {ty} @{intrin}({ty} {va}, {ty} {vb}, {ty} {vc})"
         );
         Ok((t, ty))
+    }
+
+    /// Emit a 4-way signed 8-bit dot-accumulate (`Rvalue::Dot4I8Signed`):
+    /// - NVPTX (`sm_61+`): `@llvm.nvvm.idp4a.s.s(i32 %a, i32 %b, i32 %acc)` (`dp4a.s32.s32`)
+    /// - AMDGCN GFX11+/GFX12+: `@llvm.amdgcn.sudot4(i1 true, i32 %a, i1 true, i32 %b, i32 %acc, i1 false)`
+    ///   (`v_dot4_i32_iu8`)
+    /// - AMDGCN pre-GFX11 `dot1-insts` (`gfx906`/`gfx908`/`gfx90a`/`gfx94*`/`gfx103*`):
+    ///   `@llvm.amdgcn.sdot4(i32 %a, i32 %b, i32 %acc, i1 false)` (`v_dot4_i32_i8`)
+    /// - SPIR-V Vulkan (`SPV_KHR_integer_dot_product`): `@llvm.spv.dot4add.i8packed(i32 %acc, i32 %a, i32 %b)`
+    ///   (note: operand 0 is `%acc`, following LLVM 22 / DXIL convention).
+    fn emit_dot4_i8_signed(
+        &mut self,
+        a: &Operand,
+        b: &Operand,
+        acc: &Operand,
+        w: &mut String,
+    ) -> Result<(String, String), EmitError> {
+        let (va, _) = self.operand(a, w)?;
+        let (vb, _) = self.operand(b, w)?;
+        let (vacc, _) = self.operand(acc, w)?;
+        let t = self.fresh();
+        match self.target {
+            CodegenTarget::Nvptx => {
+                self.declares
+                    .insert("declare i32 @llvm.nvvm.idp4a.s.s(i32, i32, i32)".into());
+                let _ = writeln!(
+                    w,
+                    "  {t} = call i32 @llvm.nvvm.idp4a.s.s(i32 {va}, i32 {vb}, i32 {vacc})"
+                );
+            }
+            CodegenTarget::AmdGcn(arch) => {
+                if !arch.supports_integer_dot_product() {
+                    return Err(EmitRefusal::IntegerDotUnsupported {
+                        target: self.target,
+                    }
+                    .into());
+                }
+                let mcpu = arch.mcpu();
+                if mcpu.starts_with("gfx11") || mcpu.starts_with("gfx12") {
+                    self.declares.insert(
+                        "declare i32 @llvm.amdgcn.sudot4(i1 immarg, i32, i1 immarg, i32, i32, i1 immarg)"
+                            .into(),
+                    );
+                    let _ = writeln!(
+                        w,
+                        "  {t} = call i32 @llvm.amdgcn.sudot4(i1 true, i32 {va}, i1 true, i32 {vb}, i32 {vacc}, i1 false)"
+                    );
+                } else {
+                    self.declares
+                        .insert("declare i32 @llvm.amdgcn.sdot4(i32, i32, i32, i1 immarg)".into());
+                    let _ = writeln!(
+                        w,
+                        "  {t} = call i32 @llvm.amdgcn.sdot4(i32 {va}, i32 {vb}, i32 {vacc}, i1 false)"
+                    );
+                }
+            }
+            CodegenTarget::SpirvVulkan => {
+                // LLVM 22 `@llvm.spv.dot4add.i8packed(i32 %acc, i32 %a, i32 %b)` takes `%acc` first.
+                self.declares
+                    .insert("declare i32 @llvm.spv.dot4add.i8packed(i32, i32, i32)".into());
+                let _ = writeln!(
+                    w,
+                    "  {t} = call i32 @llvm.spv.dot4add.i8packed(i32 {vacc}, i32 {va}, i32 {vb})"
+                );
+            }
+            CodegenTarget::AieCore => {
+                return Err(EmitRefusal::IntegerDotUnsupported {
+                    target: self.target,
+                }
+                .into());
+            }
+        }
+        Ok((t, "i32".into()))
     }
 }
 

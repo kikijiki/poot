@@ -8,7 +8,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use poot_graph_ir::{OpKind, StateRole, Storage, ValueId};
+use poot_graph_ir::{
+    ContractionHead, ContractionRows, Eqn, Graph, OpKind, StateRole, Storage, ValueId,
+};
 
 use crate::multi_device::accounting::value_bytes;
 use crate::{Plan, Program, value_ids};
@@ -16,8 +18,9 @@ use crate::{Plan, Program, value_ids};
 /// The bytes one step of a program reads from its weights and carried state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReadTraffic {
-    /// Weight bytes at their planned device storage, each weight once. A table only a row gather reads
-    /// (an untied embedding) is not here: the step reads the gathered rows, a handful of bytes.
+    /// Weight bytes at their planned device storage, each weight once (routed expert stacks count only
+    /// `min(rows, experts)` of the `experts` stacked slabs). A table only a row gather reads (an untied
+    /// embedding) is not here: the step reads the gathered rows, a handful of bytes.
     pub weight_bytes: u64,
     /// Carried state a step folds in whole (conv windows, recurrent matrices), read once per step.
     pub recurrent_state_bytes: u64,
@@ -71,6 +74,38 @@ fn takes_rows_of_table(op: &OpKind) -> bool {
     )
 }
 
+/// If `index` is the stacked expert weight operand of an indexed MoE contraction, returns
+/// `(max_active_experts, total_experts)` for that dispatch (`min(M, experts)` of `experts`).
+fn indexed_weight_share(
+    graph: &Graph,
+    eqn: &Eqn,
+    ids: &[ValueId],
+    index: usize,
+) -> Option<(u64, u64)> {
+    let rows = graph.meta(*ids.first()?).aval.shape.first().copied()?;
+    let experts = match &eqn.op {
+        OpKind::IndexedMatMul { .. }
+        | OpKind::ContractionEpilogue {
+            head: ContractionHead::Indexed { .. },
+            ..
+        } if index == 1 => graph.meta(ids[1]).aval.shape.first().copied()?,
+        OpKind::PackedContraction {
+            rows: ContractionRows::Indexed { experts, .. },
+            ..
+        } if index >= 2 => *experts,
+        OpKind::ContractionEpilogue {
+            head:
+                head @ ContractionHead::Packed {
+                    rows: ContractionRows::Indexed { experts, .. },
+                    ..
+                },
+            ..
+        } if (2..head.operands()).contains(&index) => *experts,
+        _ => return None,
+    };
+    (experts > 0).then(|| (rows.min(experts) as u64, experts as u64))
+}
+
 /// The traffic of one program: every `Const` and `State` value a dispatch reads, resolved through the
 /// aliases and views between the value and its buffer.
 pub(super) fn read_traffic(program: &Program) -> ReadTraffic {
@@ -95,6 +130,7 @@ pub(super) fn read_traffic(program: &Program) -> ReadTraffic {
     let mut selected_caches: HashSet<ValueId> = HashSet::new();
     let mut selected_positions = 0u64;
     let mut streamed: HashSet<ValueId> = HashSet::new();
+    let mut indexed: HashMap<ValueId, (u64, u64)> = HashMap::new();
     for (eqn, plan) in program.planned() {
         if !matches!(plan, Plan::Dispatches(_)) {
             continue;
@@ -104,15 +140,23 @@ pub(super) fn read_traffic(program: &Program) -> ReadTraffic {
             selected_caches.extend([root(ids[1]), root(ids[2])]);
             selected_positions = selected_positions.max(((attrs.k + 1) * attrs.ratio) as u64);
         }
-        for (index, id) in ids.into_iter().enumerate() {
+        for (index, &id) in ids.iter().enumerate() {
             if index == 0 && takes_rows_of_table(&eqn.op) {
                 continue;
             }
-            streamed.insert(root(id));
+            let root_id = root(id);
+            if let Some((selected, experts)) = indexed_weight_share(graph, eqn, &ids, index) {
+                let entry = indexed.entry(root_id).or_insert((0, experts));
+                entry.0 = entry.0.max(selected);
+                entry.1 = experts;
+            } else {
+                streamed.insert(root_id);
+            }
         }
     }
     let mut traffic = ReadTraffic::default();
-    for id in streamed {
+    for id in &streamed {
+        let id = *id;
         let meta = graph.meta(id);
         let bytes = value_bytes(&meta.aval, program.storage().storage(id).buffer_storage());
         match meta.storage {
@@ -150,6 +194,17 @@ pub(super) fn read_traffic(program: &Program) -> ReadTraffic {
                 Some(StateRole::Handoff | StateRole::Sampler | StateRole::BlockTable) => {}
             },
             Storage::Device | Storage::Computed(_) | Storage::Slot(_) => {}
+        }
+    }
+    for (id, (selected, experts)) in indexed {
+        if streamed.contains(&id) {
+            continue;
+        }
+        let meta = graph.meta(id);
+        if meta.storage == Storage::Const {
+            let bytes = value_bytes(&meta.aval, program.storage().storage(id).buffer_storage());
+            let active = ((u128::from(bytes) * u128::from(selected)) / u128::from(experts)) as u64;
+            traffic.weight_bytes = traffic.weight_bytes.saturating_add(active);
         }
     }
     traffic.selected_positions = selected_positions;

@@ -1488,8 +1488,8 @@ fn gdn_decode_continuation_one_level(
 /// as precise as the `tril_incl @ g` matmul cumsum it replaces, at real dims (C=64, H_v=32) and real-shaped decay
 /// (ssm_a spanning -0.02..-72, alpha~1, modest per-position variation). Both are compared against an f64 cumulative
 /// sum. At the time of the fix: matmul ~1.8e-3 abs error, scan ~3.7e-4. The scan alone does not reach decode's
-/// ~1e-5 for the most extreme per-head decay (see `gdn_core_on_realistic_frontend_inputs_per_head_real_dims`; the smaller
-/// `GDN_PREFILL_CHUNK` covers the rest).
+/// ~1e-5 for the most extreme per-head decay (see `gdn_core_on_realistic_frontend_inputs_per_head_real_dims`; a smaller
+/// prefill chunk size covers the rest).
 #[test]
 fn cumulative_log_decay_scan_at_least_as_precise_as_matmul_cumsum() {
     let (hv, c) = (32usize, 64usize);

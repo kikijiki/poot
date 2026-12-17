@@ -1,4 +1,4 @@
-//! In-crate test module (moved from `tests/`).
+//! In-crate soundness tests for packed-dequant recognition and evaluation.
 
 use crate::passes::cse_dce::dce_with_roots;
 use std::collections::HashMap;
@@ -31,17 +31,9 @@ use poot_test_util::alloc_count::allocated_bytes;
 static ALLOCATOR: poot_test_util::alloc_count::CountingAllocator =
     poot_test_util::alloc_count::CountingAllocator;
 
-/// Card 554d FLAG (migration guide constraint 3, packed-oracle analogue): `walk.rs` deleted the fixed
-/// crate consts `PACKED_ORACLE_MAX_ELEMENTS`/`PACKED_ORACLE_MAX_BYTES` and `check_packed_oracle_allocation`,
-/// since the packed oracle has no allocation limit (see `ops/packed.rs`'s module doc). This constant mirrors the old fixed value
-/// purely so this file's still-meaningful fixture ("a table far bigger than the old cap still evaluates
-/// uncapped", `a_packed_projection_past_the_oracle_cap_evaluates` below) keeps the same descriptive
-/// sanity assertion; it is NOT a reinstated limit and nothing here enforces it. That same function used
-/// to have a second half asserting that materializing the same weight past the cap is refused - removed,
-/// since the fixed cap it asserted against is gone and the uncapped oracle makes
-/// that materialization succeed instead; see the FLAG comment on the function itself. The packed
-/// oracle's own `OracleArithmeticOverflow` refusal (never a cap, an actual `usize` overflow) is still
-/// live and still tested: `packed_dequant_oracle_rejects_an_overflowing_activation_shape` below.
+/// Sanity-check size threshold for `a_packed_projection_past_the_oracle_cap_evaluates`: the packed
+/// oracle has no fixed element-count cap (see `poot-eval`'s `ops/packed.rs`), only genuine `usize`
+/// overflow checks (`OracleArithmeticOverflow`).
 const PACKED_ORACLE_MAX_ELEMENTS: usize = 8 * 1024 * 1024;
 
 /// Eliminate dead oracle-only decoding, recognize dense contractions, then reject every
@@ -764,7 +756,7 @@ fn the_indexed_oracle_decodes_only_the_selected_experts() {
 /// hand-poked `ValueMeta` (`key` is crate-private outside `poot-graph-ir`).
 ///
 /// The square case (`batch == k`) is the one that actually exercises the numeric comparison rather than
-/// the recognizer's shape check: `recognize_transposed_canonical_packed_chain`'s replacement must read
+/// the recognizer's shape check: the transposed-chain replacement must read
 /// the *untransposed* activation as `PackedContraction`'s first operand, not the `x^T` the inner `MatMul`
 /// reads. For a non-square activation, reading `x^T` there disagrees in shape with the declared output
 /// and the shared infer-and-compare gate declines it (a loud failure). At `batch == k`, `x` and `x^T`
@@ -1785,8 +1777,8 @@ fn packed_dequant_oracle_matches_the_539a_literal_reference_for_every_scheme()
                     // `poot_quant::planar`'s own literal test pins scale index 1 to `-2.0` (negative on
                     // purpose, to prove the scale field's sign math), covered by `[0,128]`, `[0,129]`
                     // and `[64,129]`. `PackedPayload::try_new` additionally enforces the *production*
-                    // content invariant that a registered E4M3 cell's scale is finite and positive
-                    // (`validate_scale_encodings`), so this test flips that one block's scale to `2.0`
+                    // content invariant that a registered E4M3 cell's scale is finite and positive,
+                    // so this test flips that one block's scale to `2.0`
                     // (same magnitude, sign math already pinned by `poot_quant::planar`'s own test) and
                     // drops the three points it decoded, testing the other 8 through the full graph
                     // oracle this test drives.
@@ -2088,10 +2080,9 @@ fn gguf_payload(format: WeightFormat, shape: [usize; 2]) -> Arc<PackedPayload> {
 /// without a production hook, through the test binary's allocation counter: a row decode writes into
 /// the oracle's own row buffer, while a per-element decode materializes a whole block-format row for
 /// every value, so the oracle's allocation grows from `O(out * K)` to `O(out * K * K)` bytes and
-/// breaks the linear bound at both widths. Mutation (card 642, before the per-element
-/// `PackedPayload::decode` was deleted as test-only by card 652): `decode_packed_row` reverted to a
-/// per-element `owner.decode([row, c])` loop; Q8_0 `PackedDequant` at K=512 allocated 4211363 bytes
-/// against the 32768 budget (green: 17059).
+/// breaks the linear bound at both widths. Mutation (card 642): replacing `decode_packed_row` with
+/// a per-element decode loop makes Q8_0 `PackedDequant` at K=512 allocate 4211363 bytes against the
+/// 32768 budget (green: 17059).
 #[test]
 fn packed_oracle_decode_work_is_linear_in_k() -> Result<(), BuilderError> {
     // Generous per-logical-value budget for a linear oracle (output, row buffer, bookkeeping); the

@@ -56,7 +56,7 @@ pub(crate) type GatherResult<T> = std::result::Result<T, GatherError>;
 const SET_FILES: [&str; 3] = ["env.json", "results.jsonl", "report.md"];
 
 /// The most repeats of one set `--extend-set` looks for when it checks that the set exists (the performance
-/// policy's `max_trials`).
+/// policy's max trials).
 pub(crate) const MAX_EXTENDED_REPEATS: u32 = 15;
 
 /// Where the harness writes result sets on the pod.

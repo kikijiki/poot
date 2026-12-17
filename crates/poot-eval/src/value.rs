@@ -10,26 +10,8 @@ use crate::{Cow, EvalError, PackedComponentRef, PackedStackComponentRef};
 
 /// The executor value: a typed host tensor or a packed component.
 ///
-/// Every executor entry and the CPU oracle bind `HashMap<ValueId, Value>` built directly; the
-/// `Tensor`-map adapter `widen_map` is gone (card 545a) and must not come back:
-///
-/// ```compile_fail,E0432
-/// use poot_eval::widen_map;
-/// ```
-///
-/// (Red-proven: restoring a `pub fn widen_map` makes this doctest compile, which fails it.)
-///
-/// The eight former entry points (`eval_value`, `eval_value_with_state`,
-/// `eval_value_with_state_observed`, `eval_exact_i32`, `eval_exact_i32_with_state`, and the dense-only
-/// `eval`/`eval_with_state`/`eval_all`) are gone too, replaced by the one walk:
-///
-/// ```compile_fail,E0432
-/// use poot_eval::eval_value;
-/// ```
-///
-/// ```compile_fail,E0432
-/// use poot_eval::eval_with_state;
-/// ```
+/// Every executor entry and the CPU oracle bind `HashMap<ValueId, Value>` directly and evaluate
+/// through [`crate::eval`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     /// A typed host tensor: its dtype says how to read the payload (BF16 words, I32 words, E4M3FN

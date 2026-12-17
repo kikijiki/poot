@@ -1,14 +1,7 @@
 //! `op_label`: a static per-`OpKind` label for `EvalError::Unsupported`.
 //!
-//! Card 555: this file used to also run a per-equation "admission preflight"
-//! (`resolve`/`preflight`) ahead of `walk::eval`'s own evaluation loop. `infer` (`poot-graph-ir`)
-//! already restricts every op's dtype combination - `Cast` included, since `infer` now refuses its nine
-//! refused pairs into `infer` itself - to exactly what `walk::evaluate_equation` implements for it, so
-//! that preflight's match had become a pure `Ok(())` over every `OpKind` variant: a check that cannot
-//! fail is not a contract (rule 13 spirit), so it is deleted rather than kept as a vacuous pass. A new
-//! `OpKind` variant that `walk::evaluate_equation` does not yet implement still fails loudly, just one
-//! level down, the first time an equation of that shape is evaluated (`EvalError::Unsupported`), not
-//! before the walk starts.
+//! `poot-graph-ir`'s `infer` restricts every op's dtype combination to what `walk::evaluate_equation`
+//! implements; any unimplemented `OpKind` fails with [`EvalError::Unsupported`] using the label here.
 
 use poot_graph_ir::OpKind;
 
@@ -32,6 +25,7 @@ pub(crate) fn op_label(op: &OpKind) -> &'static str {
         OpKind::MatMul { .. } => "matmul",
         OpKind::PackedDequant { .. } => "packed_dequant",
         OpKind::PackedContraction { .. } => "packed_contraction",
+        OpKind::QuantizeActivationQ8_1 => "quantize_activation_q8_1",
         OpKind::PackedRowGather { .. } => "packed_row_gather",
         OpKind::DenseContraction { .. } => "dense_contraction",
         OpKind::GroupedDenseContraction { .. } => "grouped_dense_contraction",

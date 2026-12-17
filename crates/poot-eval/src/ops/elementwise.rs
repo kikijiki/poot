@@ -1,8 +1,8 @@
 //! Pointwise `Unary`, `Binary` and `Select`, one function per (op, dtype).
 //!
-//! The I32 word functions are the one definition of I32 pointwise semantics: the dense walk, the
-//! exact-I32 lane and both fused replays call them, so no lane restates I32 arithmetic. `Select` is
-//! one bitwise definition ([`select_word`]) for every lane type.
+//! The I32 word functions are the one definition of I32 pointwise semantics: the evaluator walk and
+//! both fused replays call them, so no path restates I32 arithmetic. `Select` is one bitwise
+//! definition ([`select_word`]) for every dtype.
 
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use crate::operand::{initialized_arc_slice, try_initialized_arc_slice};
 use crate::{EvalError, broadcast_flat, unravel};
 use poot_tensor::HostTensor;
 
-/// F32 `Unary`. I32-only ops never reach it: the walks route an I32 output to [`unary_i32`]. Reads
+/// F32 `Unary`. I32-only ops never reach it: the walk routes an I32 output to [`unary_i32`]. Reads
 /// through [`HostTensor::to_f32`], so a BF16/F16 operand widens exactly.
 pub(crate) fn unary_f32(op: ElementwiseUnOp, x: &HostTensor) -> Result<HostTensor, EvalError> {
     let data: Vec<f32> = x

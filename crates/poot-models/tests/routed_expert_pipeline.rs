@@ -179,7 +179,7 @@ fn routed_expert_prefill_runs_the_full_pipeline_on_every_preset() {
 /// POOT-742 SC-003 (ruling XC2-05): every MoE family's prefill fixture, compiled through `compile_staged`
 /// for the ROCm preset, runs the full pass list, and `routed_expert_sites` (which POOT-746's pool transform
 /// reads in production) finds the family's routed experts: each family routes them through `components::moe`,
-/// never a dense broadcast over all `E` experts. (`tile_matmuls` is gone: the planner makes that choice, so
+/// never a dense broadcast over all `E` experts. (The planner chooses matmul tiling directly, so
 /// the contraction and pointwise passes are `fuse_contraction_epilogues` and `fuse`. `flash_attention`
 /// is not asserted: deepseek4's compressed-sparse and gpt_oss's sink attention have no flash form.)
 ///

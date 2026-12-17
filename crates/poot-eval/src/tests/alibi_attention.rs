@@ -49,8 +49,7 @@ fn prefill(n_rep: usize, scale: f32) -> OpKind {
     OpKind::Attention(AttentionAttrs::new(n_rep, scale, None))
 }
 
-/// Hand-computed ALiBi decode mask row, independent of `poot_llm::graphs::alibi_decode_mask_row`
-/// (poot-eval does not depend on poot-llm): visibility (0 / -1e9) plus `-slope[h] * (pos - t)` on visible slots.
+/// Hand-computed ALiBi decode mask row: visibility (0 / -1e9) plus `-slope[h] * (pos - t)` on visible slots.
 fn alibi_row_ref(slopes: &[f32], cap: usize, pos: usize) -> Vec<f32> {
     let n_heads = slopes.len();
     let mut out = vec![0.0f32; n_heads * cap];
@@ -190,8 +189,7 @@ fn attention_masked_with_alibi_bias_matches_hand_rolled_reference() {
 // Card 259: flash attention with a per-head mask (the shape ALiBi needs).
 
 /// Hand-computed ALiBi prefill mask `[hq, l, l]`, row-major: the prefill counterpart of [`alibi_row_ref`]
-/// (0 / -1e30 for future keys, `-slope[h] * (i - j)` on visible pairs), independent of
-/// `poot_llm::graphs::alibi_prefill_mask`.
+/// (0 / -1e30 for future keys, `-slope[h] * (i - j)` on visible pairs).
 fn alibi_prefill_ref(slopes: &[f32], l: usize) -> Vec<f32> {
     let n_heads = slopes.len();
     let mut out = vec![0.0f32; n_heads * l * l];

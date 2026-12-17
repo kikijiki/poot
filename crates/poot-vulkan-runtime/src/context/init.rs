@@ -49,13 +49,14 @@ impl VulkanContext {
         // SAFETY: `Entry::load` dlopens the system Vulkan loader (libvulkan.so.1); the usual `ash` dynamic-loading contract.
         let entry = unsafe { ash::Entry::load()? };
 
+        let instance_api_version = negotiate_instance_version(&entry);
         let app_name = c"poot-vulkan-runtime";
         let app_info = vk::ApplicationInfo::default()
             .application_name(app_name)
             .application_version(0)
             .engine_name(app_name)
             .engine_version(0)
-            .api_version(vk::API_VERSION_1_2);
+            .api_version(instance_api_version);
 
         // Validation is a test-harness switch (POOT_VULKAN_VALIDATION=1, see `validation.rs`; Card 537,
         // ADR-0104 decision 5's debugging-read exception): when set, the layer and `VK_EXT_debug_utils`
@@ -137,10 +138,11 @@ impl VulkanContext {
             };
         // SAFETY: `physical_device` is from this instance's own enumeration.
         let physical_props = unsafe { instance.get_physical_device_properties(physical_device) };
+        let effective_api_version = instance_api_version.min(physical_props.api_version);
         let features = DeviceFeatures::query(
             &instance,
             physical_device,
-            physical_props.api_version,
+            effective_api_version,
             &device_extensions,
         );
         let has_cooperative_matrix = features.has_cooperative_matrix_extension();
@@ -322,7 +324,7 @@ impl VulkanContext {
             probe_subgroup(
                 &owner.instance,
                 physical_device,
-                props.api_version,
+                effective_api_version,
                 &device_extensions,
             )
         };
@@ -603,6 +605,18 @@ unsafe fn probe_subgroup(
             && control
                 .required_subgroup_size_stages
                 .contains(vk::ShaderStageFlags::COMPUTE),
+    }
+}
+
+/// Request Vulkan 1.3 when the loader supports it so promoted 1.3 features
+/// (`PhysicalDeviceVulkan13Features`, `REQUIRE_FULL_SUBGROUPS`, `shaderIntegerDotProduct`,
+/// `shaderZeroInitializeWorkgroupMemory`) are valid core features under validation layers;
+/// fall back to 1.2 on older loaders (where `effective_api_version` keeps KHR/EXT paths).
+pub(crate) fn negotiate_instance_version(entry: &ash::Entry) -> u32 {
+    // SAFETY: read-only loader version query before instance creation.
+    match unsafe { entry.try_enumerate_instance_version() } {
+        Ok(Some(version)) if version >= vk::API_VERSION_1_3 => vk::API_VERSION_1_3,
+        _ => vk::API_VERSION_1_2,
     }
 }
 

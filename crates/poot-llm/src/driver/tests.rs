@@ -1628,8 +1628,8 @@ fn a_guided_request_masks_on_the_device_and_reads_back_only_its_token() {
 /// SC-001 (host side): a sampled request binds the sampler slots the suffix declares from its own
 /// `Sampler`: one seed per committed step, in the stream order a host draw would use, and a
 /// placeholder (which does not advance the stream) on each prefill step whose output is discarded.
-/// Mutation: build every row with `SuffixRows::push`; the discarded prefill steps consume seeds and
-/// every committed seed shifts.
+/// Mutation: draw a sampler seed for every row including discarded prefill steps; the discarded prefill
+/// steps consume seeds and every committed seed shifts.
 #[test]
 fn a_sampled_request_binds_its_sampler_slots_and_discarded_steps_leave_the_stream_alone() {
     let mut rig = rig_default(logits_script(vec![favoring(1)]));
@@ -3440,7 +3440,7 @@ fn a_conversation_holds_its_slot_until_it_ends_and_a_paged_one_is_not_resumed() 
 
 /// A run that dies on the device leaves the executable refusing steps; with nothing else open the
 /// driver resets its executables (and their residency managers), so the next run proceeds. Mutation: drop
-/// the `recover_after` call in `generate_with`; the second run is `NeedsReset` and this row goes red.
+/// the `recover_after` call in generation; the second run is `NeedsReset` and this row goes red.
 #[test]
 fn a_failed_run_with_nothing_else_open_recovers_its_executables() {
     let mut rig = rig_default(logits_script(vec![favoring(1)]));

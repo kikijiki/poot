@@ -1,7 +1,7 @@
 //! Why a verified kernel body cannot be emitted for a target: each refused construct is a variant that
 //! holds what was asked for, so a caller matches the construct instead of searching the message.
 
-use poot_kernel_ir::{BinOp, MathOp, ProjectionElem, Ty, WmmaDtype, WmmaShape};
+use poot_kernel_ir::{BinOp, LaneMap, MathOp, ProjectionElem, Ty, WmmaDtype, WmmaShape};
 use poot_target::AmdArch;
 
 use crate::CodegenTarget;
@@ -222,6 +222,32 @@ pub enum EmitRefusal {
         /// The statement that names an element of the fragment.
         op: &'static str,
         /// The target.
+        target: CodegenTarget,
+    },
+    /// 4-way signed 8-bit dot-accumulate (`Rvalue::Dot4I8Signed`) on a target without dot4 lowering.
+    #[error(
+        "Dot4I8Signed is unsupported on {target:?}: requires NVPTX (sm_61+), SPIR-V Vulkan \
+         (SPV_KHR_integer_dot_product), or an AMD arch with integer dot4 instructions"
+    )]
+    IntegerDotUnsupported {
+        /// The target asked to emit it.
+        target: CodegenTarget,
+    },
+    /// 16x16x16 signed 8-bit matrix-fragment ops (`WmmaDtype::S8`) on a target without an int8 matrix unit.
+    #[error(
+        "WmmaDtype::S8 matrix fragments are unsupported on {target:?}: requires NVPTX (sm_80+) \
+         or AMDGCN GFX11 wave32"
+    )]
+    IntMatrixUnsupported {
+        /// The target asked to emit it.
+        target: CodegenTarget,
+    },
+    /// `WmmaPackS8` lane map does not match the target's int8 matrix register layout.
+    #[error("WmmaPackS8 layout {layout:?} does not match target {target:?}")]
+    WmmaPackLayout {
+        /// The layout named by the statement.
+        layout: LaneMap,
+        /// The target asked to emit it.
         target: CodegenTarget,
     },
 }

@@ -107,7 +107,7 @@ impl FragmentTy {
 }
 
 /// The declared element map of an accumulator fragment on a target whose accumulator layout is public
-/// (AMDGCN gfx11, wave32): lane `l` holds [`ACCUMULATOR_ELEMENTS_PER_LANE`] f32 elements, and element `i` is
+/// (AMDGCN gfx11, wave32): lane `l` holds [`accumulator_map::ELEMENTS_PER_LANE`] f32 elements, and element `i` is
 /// the tile's row `2 i + l / 16`, column `l % 16`. [`Statement::WmmaElemRead`](crate::Statement::WmmaElemRead) and [`Statement::WmmaElemWrite`](crate::Statement::WmmaElemWrite)
 /// address a fragment by this `(lane, element)` pair; targets whose fragment layout is opaque (SPIR-V
 /// cooperative matrix, NVPTX `wmma`) refuse them and go through an LDS store and reload instead.
@@ -146,10 +146,22 @@ ir_node! {
     /// `poot_codegen::emit`'s `wmma_check_target`).
     #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
     pub enum WmmaDtype {
-        /// bfloat16 operands.
+        /// bfloat16 operands (f32 accumulator).
         Bf16,
-        /// IEEE binary16 operands.
+        /// IEEE binary16 operands (f32 accumulator).
         F16,
+        /// Signed 8-bit integer operands (i32 accumulator).
+        S8,
+    }
+}
+
+impl WmmaDtype {
+    /// The scalar accumulator element type for operands of `self`.
+    pub const fn accumulator_ty(self) -> Ty {
+        match self {
+            WmmaDtype::Bf16 | WmmaDtype::F16 => Ty::F32,
+            WmmaDtype::S8 => Ty::I32,
+        }
     }
 }
 

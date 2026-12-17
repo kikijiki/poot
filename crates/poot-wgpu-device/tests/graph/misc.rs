@@ -16,9 +16,8 @@ use poot_runtime_common::device_skip::open_or_skip;
 #[test]
 fn vram_budget_bytes_reports_a_plausible_value() {
     // The device VRAM budget via the Vulkan runtime (VK_EXT_memory_budget heap_budget): engine-queried,
-    // vendor/OS-agnostic, no sysfs/CLI. Sanity bound only; verifies the wgpu-hal/ash interop works. Tests
-    // `poot_wgpu_runtime::WgpuContext` directly (card 546b: the `GpuExecutor` pass-throughs are gone with the rest
-    // of the pre-contract executor).
+    // vendor/OS-agnostic, no sysfs/CLI. Sanity bound only; verifies the wgpu-hal/ash interop works
+    // directly through `poot_wgpu_runtime::WgpuContext`.
     let _gpu_guard = gpu_lock();
     let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, poot_wgpu_runtime::WgpuContext::new()) else {
         return;

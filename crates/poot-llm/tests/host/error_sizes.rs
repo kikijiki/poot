@@ -135,11 +135,9 @@ fn ptx_chain_links() -> Vec<(&'static str, Box<dyn Error>, Option<String>)> {
     ]
 }
 
-/// The ROCm links: `RocmGpuError` (2). Card 548: `RocmGpuError`
-/// shrank to a thin wrapper over `RocmError`/`ArchError` (the graph-walking executor's own
-/// `Plan`/`Eval`/`UseBeforeDef` variants it used to carry moved to the generic
-/// `poot_executor::DeviceLoadError`/`ExecError`, which this file does not track - `RocmDevice` never
-/// calls `poot_graph_plan::compile`/`poot_eval::eval` itself).
+/// The ROCm links: `RocmGpuError` (2), wrapping `RocmError`/`ArchError` (plan and execution errors
+/// live on `poot_executor::DeviceLoadError`/`ExecError`, since `RocmDevice` never calls
+/// `poot_graph_plan::compile`/`poot_eval::eval` itself).
 fn rocm_chain_links() -> Vec<(&'static str, Box<dyn Error>, Option<String>)> {
     vec![
         // poot_rocm_device::RocmGpuError (crates/poot-rocm-device/src/error.rs): 2 links, both
@@ -161,7 +159,7 @@ fn rocm_chain_links() -> Vec<(&'static str, Box<dyn Error>, Option<String>)> {
 
 /// Checks every boxed-cause link in one hop (the parent's immediate `source()`; the full three-level
 /// chain is `boxing_a_cause_does_not_cut_the_source_chain`). Dropping `#[source]` from any one
-/// `source_row` field, e.g. `RocmGpuError::Eval`, sends only that row's `source()` to `None`.
+/// `source_row` field, e.g. `RocmGpuError::Rocm`, sends only that row's `source()` to `None`.
 #[test]
 fn every_boxed_cause_across_the_device_error_enums_preserves_its_source() {
     let mut links = ptx_chain_links();

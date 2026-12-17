@@ -19,7 +19,7 @@ use poot_kernel_ir::{
 /// to LDS, a barrier, then a log2-tree combines the `w` partials and lane 0 writes `out[col]`. `scores @ V` is a
 /// large reduction (`cap`, the growing KV length) into a small output (`Hq*D`), which the naive
 /// one-thread-per-output kernel (`matmul_batched_dt`) handles poorly. `Q @ K^T` has the opposite shape (small
-/// reduction `D`, large output `Hq*cap`) and is deliberately not routed here; `poot-graph-plan::is_decode_attn_gemv`
+/// reduction `D`, large output `Hq*cap`) and is deliberately not routed here; `poot_graph_plan::predicates::is_decode_attn_gemv_in`
 /// tells them apart via the Transpose-producer check (a size heuristic on `cap` vs `D` is unreliable at small
 /// `cap`, e.g. the first decode step after a 1-token prompt).
 ///

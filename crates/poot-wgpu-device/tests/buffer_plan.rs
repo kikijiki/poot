@@ -50,7 +50,7 @@ type Graph = poot_graph_ir::Graph;
 
 const K: usize = 64;
 
-/// `a`, `b` distinct per-lane values (so `reduce_add(a + b)` is not accidentally invariant under a
+/// `a`, `b` distinct per-lane values (so `sum(a + b)` is not accidentally invariant under a
 /// wrong element count); `c` a single *negative* scalar, and `s2` a `Max` reduce (not `Sum`): a
 /// robustness-clamped out-of-bounds read of a storage buffer commonly reads back zero, so an extra,
 /// wrongly-admitted thread folding a zero into a `Sum` is invisible (zero is `Add`'s identity) but
@@ -213,10 +213,9 @@ fn a_short_value_reusing_a_larger_slot_publishes_its_own_length_not_the_slots() 
 ///
 /// Mutation (card 547b, applied by hand, reverted, never left in the tree): in
 /// `crates/poot-wgpu-runtime/src/context/dispatch.rs`'s `build_dispatch_objects`, build `lengths` from
-/// `ins.iter().map(|b| b.elem_count() as u32)` instead of `ins_lens` (the pre-547b placeholder
-/// `WgpuDevice::dispatch` itself fed to `build_dispatch_objects` before this card, S46-8). Observed:
+/// `ins.iter().map(|b| b.elem_count() as u32)` instead of the planned operand lengths. Observed:
 /// the probe reports `64.0` (the buffer's full capacity) instead of `4.0`, and the row goes red;
-/// reverting to `ins_lens` restored `4.0`.
+/// restoring the planned operand lengths restored `4.0`.
 #[test]
 fn len_probe_reads_the_operand_own_length_never_a_larger_slots_capacity() {
     let Some(mut device) = require_wgpu() else {

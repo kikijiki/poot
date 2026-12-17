@@ -106,8 +106,7 @@ pub fn eval_mapped(
 }
 
 /// The CPU oracle for the parity and coverage rows, as a per-step callback threading state across calls
-/// exactly as `poot_executor_parity::run_parity` steps the device (`poot-executor-parity` never depends on
-/// `poot-eval`, so the caller computes each step's expected output). The weight-map and pipeline fixtures it
+/// matching how `poot_executor_parity::run_parity` steps the device. The weight-map and pipeline fixtures it
 /// serves are `poot_models::test_support`'s. Weights bind from `store` by const name:
 /// a const named as a packed source ([`PackedSourceName`]) over a packed entry binds that entry's component
 /// of the named role, every other const the store entry as its stored dtype (an F16 or BF16 weight binds as

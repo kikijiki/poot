@@ -11,7 +11,7 @@ export type PillSpec = {label: string; tone: Tone};
 // A status may carry detail after its first word ("provisioning (waiting for capacity, pass 3)").
 export const statusKey = (status: string): string => status.split(' ')[0];
 
-const ACTIVE = new Set(['new', 'provisioning', 'setup', 'sweeping', 'gathering', 'running']);
+const ACTIVE = new Set(['new', 'queued', 'provisioning', 'setup', 'sweeping', 'gathering', 'running', 'blocked']);
 
 // Has the run not reached a terminal status.
 export const isActive = (run: RunView): boolean => ACTIVE.has(statusKey(run.status));
@@ -70,6 +70,7 @@ export function runPill(run: RunView): PillSpec {
   }
   if (key === 'incomplete:') return {label: run.status.replace(/^incomplete:\s*/, 'incomplete: '), tone: 'warn'};
   if (isWaitingForCapacity(run)) return {label: 'waiting for capacity', tone: 'warn'};
+  if (key === 'blocked') return {label: 'blocked', tone: 'warn'};
   if (isActive(run)) return {label: key === 'running' ? 'running' : run.status.replace(/\s*\(.*$/, ''), tone: 'run'};
   switch (key) {
     case 'done':

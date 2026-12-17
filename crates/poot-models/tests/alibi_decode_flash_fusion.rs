@@ -217,8 +217,7 @@ fn alibi_decode_chain_fuses_to_flash_without_changing_logits() {
     );
 }
 
-/// Prefill twin of [`alibi_decode_chain_fuses_to_flash_without_changing_logits`] (Card 557: it replaces
-/// the poot-eval test that compared the deleted `trace_prefill_flash` tracer with `trace_prefill`):
+/// Prefill twin of [`alibi_decode_chain_fuses_to_flash_without_changing_logits`] (Card 557):
 /// the matcher fuses the decomposed prefill chain, fed the `[1,Hq,L,L]` per-head mask, to one
 /// `Attention` per layer without changing the logits, and the slopes still reach the fused
 /// op. The prefill is a whole-prompt step (capacity equals the token count), the only shape whose

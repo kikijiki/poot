@@ -8,11 +8,9 @@
 //! chain keeps each intermediate rounding the unfused kernels would have stored. A final store cannot stand in
 //! for a removed rounding.
 //!
-//! The steps are plain operations, like the fused pointwise region's: a backend compiler may contract a
-//! multiply feeding an add into one fused multiply-add. The no-contraction marker (`BinaryOpNoContract`) is
-//! not used here because the SPIR-V postprocess places it by ordinal position in the compiled module, which
-//! does not match the source block order once a kernel holds a loop (the decoration lands on the loop's own
-//! accumulate); an epilogue after a K loop would silently remove the loop's contraction instead of its own.
+//! The steps are plain float operations, like fused pointwise regions: a backend compiler may contract a
+//! multiply feeding an add into one fused multiply-add, so fused epilogue parity is checked under tier 2
+//! float tolerance (ADR-0101) rather than bit-exact no-contraction semantics.
 
 use poot_kernel_ir::{Constant, Local, LocalDecl, Operand, Rvalue, Ty};
 use poot_target::{BufferStorage, FragmentDtype, RoundingConversions};

@@ -184,8 +184,8 @@ enum LoraSide {
     B,
 }
 
-/// Recognize a `lora_A`/`lora_B` state-dict key and return `(module_path, side)`, or `None` for
-/// anything else (`lora_embedding_A/B`, a DoRA magnitude key, an unrelated tensor). `module_path`
+/// Recognize a `lora_A`/`lora_B` state-dict key and return `(module path, side)`, or `None` for
+/// anything else (`lora_embedding_A/B`, a DoRA magnitude key, an unrelated tensor). The returned path
 /// has the `base_model.model.` prefix and any adapter-name segment stripped, so
 /// `base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight` and
 /// `...q_proj.lora_A.default.weight` both yield `model.layers.0.self_attn.q_proj`.
@@ -206,7 +206,7 @@ fn parse_lora_key(key: &str) -> Option<(String, LoraSide)> {
 
 /// True if `key` is a DoRA magnitude-vector tensor, `base_model.model.{module}.lora_magnitude_vector[.<adapter>]`
 /// (a `nn.Parameter` with no trailing `.weight`, one per DoRA-adapted module). Kept separate from
-/// `parse_lora_key` so `from_safetensors` can tell "not a lora tensor, skip" from "DoRA present,
+/// `parse_lora_key` so [`LoraAdapter::from_store`] can tell "not a lora tensor, skip" from "DoRA present,
 /// refuse the adapter".
 fn is_dora_magnitude_key(key: &str) -> bool {
     match key.strip_prefix("base_model.model.") {

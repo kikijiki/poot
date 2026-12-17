@@ -271,11 +271,10 @@
               done
             fi
 
-            # Strix Halo workaround: kernel 7.1.1 reported gfx1100 for the Radeon 8060S, and without
-            # HSA_OVERRIDE_GFX_VERSION ROCm dispatch failed opaquely (spec 120). Forcing it on other AMD
-            # hardware would misdirect dispatch, so it is set only when a gfx1151 agent is detected. The
-            # caller can override (''${VAR-default} applies only when VAR is unset, so
-            # `HSA_OVERRIDE_GFX_VERSION= nix develop` disables it). Set early so hsa_init sees it.
+            # Strix Halo (gfx1151): default HSA_OVERRIDE_GFX_VERSION=11.5.1 when a gfx1151 agent is
+            # present so ROCm/HSA dispatch targets the right ISA. Scoped to gfx1151 so other AMD
+            # hardware is unaffected; override with `HSA_OVERRIDE_GFX_VERSION= nix develop`. Set early
+            # so hsa_init sees it.
             case " $POOT_GPU_TARGETS " in
               *" gfx1151 "*) export HSA_OVERRIDE_GFX_VERSION="''${HSA_OVERRIDE_GFX_VERSION-11.5.1}" ;;
             esac

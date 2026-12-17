@@ -1,14 +1,9 @@
 //! Card 523a: device buffer limits as a legalization stage (target-architecture.md section 2,
 //! ADR-0104; closes R474-003).
 //!
-//! Loaders used to decide whether a graph's embedding table stayed on device from a hard-coded wgpu
-//! constant, applied on every backend before a device was even chosen (R488-007: the same decision
-//! broke ROCm, whose real buffer limit is nowhere near wgpu's). Tracers hand-rolled the same device
-//! math themselves (R474-003: the qwen2 tracer's host embed, `gemma4`'s unconditional host embed,
-//! `Qwen35BufferLimits`/`lm_head_chunks`). [`legalize`] is the one place that decision is made now,
-//! from the target's own measured [`DeviceCaps::max_buffer_bytes`] (card 522): tracers always emit the
-//! plain dense gather and the plain unsplit matmul, and this pass decides, per target, whether a
-//! constant stays a device buffer, is hosted, is split, or cannot run at all.
+//! [`legalize`] decides per target from the target's measured [`DeviceCaps::max_buffer_bytes`]
+//! (card 522) whether a constant stays a device buffer, is hosted, is split, or cannot run at all.
+//! Tracers always emit the plain dense gather and the plain unsplit matmul.
 //!
 //! `compile` (`poot-graph-plan`) runs this as one of its own passes, between `dce` and `fuse`: it is
 //! the one pass whose rewrite can change a graph's declared input set (a split weight is declared as its
@@ -219,9 +214,8 @@ fn usable_bytes(limit: u64) -> u64 {
 /// even one row (`k` elements) is already over the limit and no split can help. Every chunk holds
 /// `rows_per_chunk` rows of the `[n, k]` stored weight except a smaller final chunk.
 ///
-/// `rows_per_chunk` is Card 453 D1's `Qwen35BufferLimits::lm_head_chunks` closed form (a chunk of that
-/// many output columns is that many rows of the `[n, k]` stored weight), generalized from lm_head to
-/// any 2D matmul weight: the usable limit is `limit` rounded down to a 4096-byte boundary (a driver that aligns
+/// `rows_per_chunk` computes the row-chunk width for any 2D `[n, k]` matmul weight (Card 453 D1):
+/// the usable limit is `limit` rounded down to a 4096-byte boundary (a driver that aligns
 /// `create_buffer` up to 4096 must not push the allocation over `limit`), except for limits below 4096
 /// where no positive row count can satisfy that alignment and the plain `limit / row_bytes` is used
 /// (tiny fixtures / typed test overrides).
@@ -330,8 +324,8 @@ fn splittable_matmul(
 
 /// Split every oversized-weight `MatMul` [`splittable_matmul`] finds into row-chunk matmuls joined by a
 /// `Concat` on the output axis, so the outcome still computes at the original output `ValueId`
-/// (nothing downstream needs rewiring). Card 453 D1's `Qwen35BufferLimits::lm_head_chunks`, as a generic
-/// legalization outcome: any oversized 2D matmul weight splits, not only the lm_head. Chunk `N` is the
+/// (nothing downstream needs rewiring). Any oversized 2D matmul weight splits, not only an lm_head.
+/// Chunk `N` is the
 /// const `{name}.chunkN` (`N` dense from 0): the `[width, k]` row block of the `[n, k]` stored weight
 /// that the chunks before it leave off, read through its own `Transpose`. The executor binder places a
 /// chunk const as that row range of `{name}`'s own bytes (`poot-executor`'s `binder::chunks`).
@@ -1288,7 +1282,7 @@ mod tests {
     }
 
     /// A tied head: the oversized embed table is also read by a `MatMul` over its transpose. Hosting the
-    /// gather would drop a constant the matmul still reads (`InvalidGraph(EquationOperandNotDefined)`
+    /// gather would drop a constant the matmul still reads (`GraphValidationError::EquationOperandNotDefined`
     /// at compile); the rewrite must leave it, so legalize answers with the typed `OversizedConstant`.
     #[test]
     fn legalize_does_not_host_a_gather_whose_table_another_eqn_reads() {
@@ -1333,11 +1327,9 @@ mod tests {
         assert_eq!(legalized.consts(), g.consts());
     }
 
-    /// SC-001: the SAME model (qwen2.5-7b's embed shape) on a device whose limit is not wgpu's -
-    /// ROCm's real `max_buffer_bytes` is its measured VRAM total, far larger than one embed table -
-    /// stays dense. This is the fix: the old loader-side `embed_exceeds_wgpu_buffer` applied wgpu's
-    /// constant on every backend, so ROCm quantized decode of a 7B model got a host-embed graph it
-    /// never asked for and could not bind. Per-target legalize does not make that mistake.
+    /// SC-001: the SAME model (qwen2.5-7b's embed shape) on a device whose `max_buffer_bytes`
+    /// exceeds one embed table (such as ROCm's measured VRAM total) stays dense rather than being
+    /// forced onto host embedding by a wgpu-sized constant.
     #[test]
     fn legalize_keeps_a_7b_embed_dense_on_a_device_with_real_headroom() {
         let g = embed_gather_graph(152_064, 3584);
@@ -1355,8 +1347,7 @@ mod tests {
 
     /// SC-002 (split): a plain matmul weight over the limit, with no gather-by-token pattern (so the
     /// host rewrite does not apply), splits into row chunks joined by a `Concat` at the original
-    /// output id - Card 453 D1's `Qwen35BufferLimits::lm_head_chunks`, restored as a legalization
-    /// outcome generic to any oversized 2D matmul weight, not only a tied lm_head.
+    /// output id - generic to any oversized 2D matmul weight, not only a tied lm_head (Card 453 D1).
     /// Mutation (recorded, not committed): neutering `row_chunks` to always return `None` left the
     /// 3.05 GB `big.weight` const in the graph, which `refuse_oversized_constants` then (correctly)
     /// refused; `expect` panicked red with `an oversized matmul weight always splits: OversizedConstant

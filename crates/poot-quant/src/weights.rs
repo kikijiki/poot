@@ -482,9 +482,7 @@ impl WeightStore {
         self.entries.remove(key).map(|owned| owned.entry)
     }
 
-    /// Every entry's [`WeightEntry::stored_bytes`], summed: the store's whole stored footprint,
-    /// wired into a loader's own byte accounting (the mixed loader's `MixedLoadReport`) instead of
-    /// that reader keeping a second, possibly-disagreeing count.
+    /// Sum of [`WeightEntry::stored_bytes`] across every entry in the store.
     #[cfg(any(test, feature = "test-support"))]
     pub fn total_stored_bytes(&self) -> usize {
         self.entries

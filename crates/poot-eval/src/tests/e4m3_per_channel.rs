@@ -38,8 +38,7 @@ fn dense_oracle(x: &[f32], k: usize, bytes: &[Vec<u8>], scales: &[f32]) -> Vec<f
     out
 }
 
-/// Build a `PackedContraction` graph over a `WeightFormat::E4m3PerChannel` descriptor (card 545b:
-/// the replacement for the deleted `MatMulDequant`/`QuantScheme::E4M3PerChannel`), evaluate it, and
+/// Build a `PackedContraction` graph over a `WeightFormat::E4m3PerChannel` descriptor, evaluate it, and
 /// compare against `dense_oracle`. Mirrors `contract_through_the_oracle` in
 /// `poot-eval/src/tests/packed_dequant.rs`, which drives the same op over other packed formats.
 fn run_case(x_shape: Vec<usize>, x_data: Vec<f32>, bytes: Vec<Vec<u8>>, scales: Vec<f32>) {
@@ -138,9 +137,8 @@ fn packed_e4m3_per_channel_matches_independent_aligned_and_ragged_oracles() {
     ];
     for (x_shape, x_data, bytes, scales) in cases {
         let k = *x_shape.last().unwrap();
-        // The old word-packed `MatMulDequant` carrier padded each row to a whole number of I32
-        // words (`k.div_ceil(4)`); the surviving `PackedContraction`/`E4m3PerChannel` carrier is one
-        // raw byte per element with no padding, so trim each row to its logical `k` before packing.
+        // The `PackedContraction`/`E4m3PerChannel` carrier stores one raw byte per element with no
+        // row padding, so trim each row to its logical `k` before packing.
         let bytes = bytes
             .into_iter()
             .map(|row| row[..k].to_vec())

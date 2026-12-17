@@ -1,9 +1,8 @@
 //! `run`: a client of the pool (ADR-0121 stage 3, design 8.2).
 //!
-//! The legacy path that provisioned, set up and swept its own pod is deleted with `heal::supervise` and the
-//! `runs` tables: `run` now builds the runner, pins the image, commits one `bench` job per selected model with
-//! everything the scheduler needs in `jobs.payload_json`, and follows the jobs' log files until the plan ends.
-//! The scheduler service (or `poot-orchestrator scheduler`) is what leases pods and runs the sweeps.
+//! `run` builds the runner, pins the image, commits one `bench` job per selected model with
+//! everything the scheduler needs in `jobs.payload_json`, and follows the jobs' log files until the
+//! plan ends. The scheduler service (or `poot-orchestrator scheduler`) leases pods and runs the sweeps.
 
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};

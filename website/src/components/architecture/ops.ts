@@ -448,6 +448,22 @@ export const CATEGORIES: Category[] = [
         "notes": "Compiler-only; decode packed values while consuming them"
       },
       {
+        "name": "QuantizeActivationQ8_1",
+        "inputs": [
+          {
+            "name": "x",
+            "shape": "[..., K]",
+            "meaning": "F32, BF16, or F16 activation tensor with K > 0 and K a multiple of 32"
+          }
+        ],
+        "output": {
+          "name": "out",
+          "shape": "I32 [..., words]",
+          "meaning": "16-byte-aligned planar Q8_1 blocks of 32 int8 codes and binary16 scale and sub-block sums"
+        },
+        "notes": "Compiler-only; inserted once per shared activation for opt-in Q8_1 packed contractions. Non-finite inputs store a non-finite scale without clamping or zeroing"
+      },
+      {
         "name": "DenseContraction / DenseRowGather",
         "inputs": [
           {
@@ -571,6 +587,30 @@ export const CATEGORIES: Category[] = [
         "notes": "Introduced by the epilogue fusion from a dense contraction and the single-use pointwise chain that consumes it. The head's result keeps its dtype (a BF16 head rounds to BF16 before the first step reads it) and every step rounds through it"
       },
       {
+        "name": "SiblingContraction",
+        "inputs": [
+          {
+            "name": "activation",
+            "shape": "[..., M, K]",
+            "meaning": "shared activation read by all siblings"
+          },
+          {
+            "name": "weights",
+            "meaning": "resident weights of the 2 to 8 sibling contractions, each in its own buffer"
+          },
+          {
+            "name": "extras",
+            "meaning": "optional broadcastable epilogue or combination inputs"
+          }
+        ],
+        "output": {
+          "name": "out",
+          "shape": "F32 [..., M, N]",
+          "meaning": "sibling 0 output (others via SideOutput), or the combined result in registers"
+        },
+        "notes": "Compiler-only horizontal fusion of 2 to 8 contractions sharing one activation and weight family, without copying or concatenating weights"
+      },
+      {
         "name": "AllReduce / AllGather",
         "inputs": [
           {
@@ -592,7 +632,7 @@ export const CATEGORIES: Category[] = [
           {
             "name": "region",
             "shape": "[...]",
-            "meaning": "the multi-output FusedRow result that defines this value"
+            "meaning": "the multi-output FusedRow or SiblingContraction result that defines this value"
           }
         ],
         "output": {
@@ -600,7 +640,7 @@ export const CATEGORIES: Category[] = [
           "shape": "[...]",
           "meaning": "a value the region's kernel writes besides its result"
         },
-        "notes": "Names a value; it computes nothing and plans no dispatch. Each side output of a FusedRow has exactly one projection"
+        "notes": "Names a value; it computes nothing and plans no dispatch. Each side output of a FusedRow or SiblingContraction has exactly one projection"
       },
       {
         "name": "Scan",

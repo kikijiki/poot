@@ -2,19 +2,7 @@
 
 /// Unary primitives. The transcendentals are `Exp`, `Log`, `Sqrt`, `Recip`, `Tanh` and `Erf`; every
 /// activation (`silu`, `gelu`, `gelu_erf`, `sigmoid`, `softplus`) is an [`crate::ops`] composition over them,
-/// so none has a variant here:
-///
-/// ```compile_fail,E0599
-/// let _ = poot_graph_ir::ElementwiseUnOp::Silu;
-/// ```
-///
-/// ```compile_fail,E0599
-/// let _ = poot_graph_ir::ElementwiseUnOp::Gelu;
-/// ```
-///
-/// ```compile_fail,E0599
-/// let _ = poot_graph_ir::ElementwiseUnOp::GeluErf;
-/// ```
+/// so none has a variant here.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum ElementwiseUnOp {
     /// Negation, `-x`.

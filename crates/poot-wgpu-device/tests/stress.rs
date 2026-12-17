@@ -224,8 +224,7 @@ fn split_consts_and_slots_v(
     (builder.build(), slots)
 }
 
-/// The executor-contract replacement for the deleted `GpuExecutor::run`/`run_resident_kv` on a stateless graph: a
-/// one-shot step through `Engine<WgpuDevice>::add_entry`/`step`, torn back down afterward.
+/// One-shot stateless step through `Engine<WgpuDevice>::add_entry`/`step`, torn back down afterward.
 fn run_once_contract(
     exec: &mut dyn Executor,
     target: Target,
@@ -1284,7 +1283,7 @@ fn wgpu_transpose_grid_over_65535_workgroups_feeding_matmul() {
 
 /// Card 159 Inc 3 repro: a 2-input `Concat` past the 65535-workgroup ceiling. This crashed the gemma4-dense
 /// batched (n_slots=4) decode step's on-device argmax path (`GridCap([65536,1,1])`), not the argmax kernel
-/// itself (one workgroup per batch row) but `gather_shared_pool`'s pairwise `concat(acc, row)` fold that
+/// itself (one workgroup per batch row) but the pairwise `concat(acc, row)` fold that
 /// assembles each row's shared-pool K/V read into `[batch,Hkv,cap,D]`. Shape matches the gemma4-31B global
 /// layer (`Hkv=4, D=512`) at `cap=1024`: two `[1,4,1024,512]` reads concat on axis 0 to `[2,4,1024,512]` =
 /// 4_194_304 elements, `groups=65536` at the concat2 kernel's original `WORKGROUP_SIZE=64` (one workgroup over

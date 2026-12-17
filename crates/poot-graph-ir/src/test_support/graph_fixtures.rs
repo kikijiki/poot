@@ -1,12 +1,10 @@
 //! Graph fixtures with no production caller (card 671: dead under the strict dead-pub rule: a test reference
 //! is never a use).
 //!
-//! [`finish_with_validations`], [`finish_with_state_and_validations`] and [`i32_constant`] are complete
-//! reimplementations composed from `Builder`/`Graph`'s own already-pub, still-production-used methods
-//! (`finish_with_state`, `Graph::with_validations`, `Graph::validate`, `Builder::append_plan`/
-//! `preflight_append`/`commit_append`) - the originals' only crate-private dependency (`exact_i32_input`)
-//! turned out to be a thin wrapper over those same public primitives. The planner half of the old fixture
-//! module (`plan_eqn` and the GPU-target accessors) lives in `poot-graph-plan`'s `test_support` module.
+//! [`finish_with_validations`], [`finish_with_state_and_validations`] and [`i32_constant`] compose
+//! `Builder`/`Graph`'s public methods (`finish_with_state`, `Graph::validate`, `Builder::append_plan`/
+//! `preflight_append`/`commit_append`). The planner half of the test fixture helpers lives in
+//! `poot-graph-plan`'s `test_support` module.
 
 use crate::builder::append::AppendError;
 use crate::{
@@ -14,9 +12,7 @@ use crate::{
 };
 use poot_tensor::DType;
 
-/// Add one authoritative I32 constant through the transactional append boundary. Reimplements
-/// `poot-graph-ir`'s deleted `Builder::i32_constant` from the same already-public append primitives its
-/// private `exact_i32_input` helper used internally.
+/// Add one authoritative I32 constant through the transactional append boundary.
 pub fn i32_constant(b: &Builder, name: &str, shape: Vec<usize>) -> Result<Traced, BuilderError> {
     shape
         .iter()
@@ -37,8 +33,7 @@ pub fn i32_constant(b: &Builder, name: &str, shape: Vec<usize>) -> Result<Traced
     b.commit_append(&mut prepared)
 }
 
-/// Finalize with one validation output, no carried state. Reimplements `poot-graph-ir`'s deleted
-/// `Builder::finish_with_validations`.
+/// Finalize with one validation output and no carried state.
 pub fn finish_with_validations(
     b: Builder,
     out: Traced,
@@ -47,9 +42,7 @@ pub fn finish_with_validations(
     finish_with_state_and_validations(b, out, &[], validations)
 }
 
-/// Finalize with carried state and validation outputs. Reimplements `poot-graph-ir`'s deleted
-/// `Builder::finish_with_state_and_validations` from `finish_with_state` + `Graph::with_validations` +
-/// `Graph::validate`.
+/// Finalize with carried state and validation outputs using `finish_with_state` and `Graph::validate`.
 pub fn finish_with_state_and_validations(
     b: Builder,
     out: Traced,

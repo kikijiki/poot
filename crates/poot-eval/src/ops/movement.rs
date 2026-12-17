@@ -391,11 +391,8 @@ pub(crate) fn dynamic_update_slice(
 /// One movement equation on the host, independent of the walk's own per-equation loop. `eqn` is
 /// `0` (no equation id in scope at this depth, the `EvalError::unsupported` convention).
 ///
-/// Card 626: this card's own executor-fallback callers (the pre-contract device executors) died in
-/// Cards 546b/549, so production no longer reaches this; it stays `#[cfg(any(test, feature =
-/// "test-support"))]` for `poot-graph-plan`'s strided-view fuzz test (spec 132), which checks a view's
-/// index math against this oracle - `poot-graph-plan`'s dev-dependency on this crate enables
-/// `test-support`.
+/// Test-only helper for `poot-graph-plan`'s strided-view fuzz test (spec 132), which checks a view's
+/// index math against this oracle. Production evaluation goes through `crate::eval`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn apply_movement(op: &OpKind, ins: &[HostTensor]) -> Result<HostTensor, EvalError> {
     const NO_EQN: ValueId = ValueId::new(0);
@@ -432,7 +429,7 @@ pub fn apply_movement(op: &OpKind, ins: &[HostTensor]) -> Result<HostTensor, Eva
     }
 }
 
-/// The storage-aware walk's movement over every carrier: host tensors through the functions above
+/// The evaluator walk's movement over every carrier: host tensors through the functions above
 /// (every dtype, in its own storage class), and a refusal for packed carriers.
 impl Value {
     /// Reshape a host value to `shape`; a packed carrier is refused.

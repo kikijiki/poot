@@ -539,6 +539,7 @@ fn gguf_rope_flavor(
                 beta_fast: float(spec.gguf.yarn_beta_fast)?.unwrap_or(32.0),
                 beta_slow: float(spec.gguf.yarn_beta_slow)?.unwrap_or(1.0),
                 attention_factor: None,
+                truncate: true,
             })
         }
         Some(_) => Err(fields.error(key, ConfigReason::Unsupported)),

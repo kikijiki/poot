@@ -343,7 +343,7 @@ pub enum GatherCut {
         /// Indices gathered per run on each compute tile.
         tile_l: usize,
     },
-    /// Cut `inner` across `tiles` compute tiles (`tile_i = inner / tiles`) and stream `axis_dim` in `steps`
+    /// Cut `inner` across `tiles` compute tiles (`tile_i = inner / tiles`) and stream the gathered axis in `steps`
     /// chunks of `chunk_v` rows while holding `index` and the tile's `[outer, index_numel, tile_i]` output
     /// buffer across all steps (using a 1-word tile-local `i32` step cursor).
     Axis {

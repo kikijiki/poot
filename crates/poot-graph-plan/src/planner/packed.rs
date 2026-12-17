@@ -328,13 +328,11 @@ pub(super) fn plan(
         // `out.len() / index.len()`, like the f32 `gather0:imported` arm above: the generic
         // one-thread-per-output grid (the choice declares the workgroup the device's grid cap needs).
         //
-        // AmdGcn is the ROCm typed packed walk's lane (card 450 ROCm): it uploads the same packed u32
-        // lanes through `poot_rocm_device::upload_typed_input`, so the very body runs there. Its receipt
-        // is the DeepSeek-V4 decode CPU-oracle parity row, which walks this kernel on the iGPU.
+        // AmdGcn (card 450 ROCm): uploads the same packed u32 lanes, so the very body runs there.
+        // Its receipt is the DeepSeek-V4 decode CPU-oracle parity row, which walks this kernel on the iGPU.
         //
-        // Nvptx is the PTX typed packed walk's lane (card 450 PTX): `poot_ptx_device::upload_typed_input`
-        // uploads the same packed u32 lanes, so the identical body and key run on NVPTX, with its
-        // receipt in the DeepSeek-V4 decode CPU-oracle parity row on the PTX device.
+        // Nvptx (card 450 PTX): uploads the same packed u32 lanes, so the identical body and key run
+        // on NVPTX, with its receipt in the DeepSeek-V4 decode CPU-oracle parity row on the PTX device.
         OpKind::DenseRowGather {
             source: DType::BF16,
         } => Planned::imported(

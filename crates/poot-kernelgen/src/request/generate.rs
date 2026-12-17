@@ -12,9 +12,10 @@ use super::{
     dense_contraction, dense_tiled_contraction, e4m3fn_packed_to_f32, expert_group,
     expert_group_histogram, expert_group_lanes, expert_group_prefix, expert_group_scatter,
     f32_to_e4m3fn_packed, fold_groups, fused_i32_views_grid, fused_i32_views_grid_pack,
-    fused_row_parallel_views, fused_views, fused_views_vec4, indexed_contraction,
-    matmul_batched_accumulate_grid, matmul_batched_dt_grid, matmul_batched_epilogue_dt_grid,
-    movement_body, packed_contraction, packed_kernel, pointwise_size, reduce_last_dt, rope_dt,
+    fused_row_parallel_views, fused_views, fused_views_vec4, generate_packed_q8_1,
+    generate_sibling_q8_1, indexed_contraction, matmul_batched_accumulate_grid,
+    matmul_batched_dt_grid, matmul_batched_epilogue_dt_grid, movement_body, packed_contraction,
+    packed_kernel, pointwise_size, quantize_activation_q8_1_body, reduce_last_dt, rope_dt,
     row_size, scan_body, sibling_contraction, stable_rank_body,
 };
 
@@ -364,6 +365,20 @@ pub(super) fn build(req: &KernelRequest, caps: &DeviceCaps) -> Result<Generated,
                 )
             }
         },
+        KernelRequest::QuantizeActivationQ8_1(spec) => {
+            let body = quantize_activation_q8_1_body(
+                ENTRY,
+                spec.input_ty.clone(),
+                caps.rounding_conversions,
+            )?;
+            with(
+                body,
+                KernelLaunch {
+                    grid: spec.grid,
+                    meta: Some(spec.meta.clone()),
+                },
+            )
+        }
         KernelRequest::GreedyPick(_) => Err(unsupported(
             "greedy_pick",
             "greedy pick is an AIE serialized schedule; GPU targets use the imported argmax kernels",
@@ -716,6 +731,20 @@ pub(super) fn contraction(
                 },
             )
         }
+        ContractionSpec::PackedQ8_1(spec) => with(
+            generate_packed_q8_1(ENTRY, spec, caps)?,
+            KernelLaunch {
+                grid: spec.grid,
+                meta: Some(spec.meta.clone()),
+            },
+        ),
+        ContractionSpec::SiblingQ8_1(spec) => with(
+            generate_sibling_q8_1(ENTRY, spec, caps)?,
+            KernelLaunch {
+                grid: spec.grid,
+                meta: Some(spec.meta.clone()),
+            },
+        ),
         ContractionSpec::SiblingGemv(spec) => {
             let body = sibling_contraction(ENTRY, spec, caps)?;
             let threads = spec

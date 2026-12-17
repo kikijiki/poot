@@ -24,20 +24,21 @@ description: What works in poot today, what is being built now, and what comes n
 - **[Four GPU backends](/docs/serve/choosing-a-backend)** - Kernels are written in Rust. Any Vulkan
   GPU: wgpu, Vulkan. AMD: ROCm. NVIDIA: PTX.
 - **[Public benchmarks](/docs/performance)** - Verified runs next to llama.cpp, on two machines and
-  three models.
+  five models.
 
 ## Building now
 
 - **[Performance: decode, prefill and memory](/docs/performance)** - Behind llama.cpp on the same
-  backend on decode and GPU memory everywhere; ahead of it on first token on the small qwen3 models;
-  host memory lower everywhere.
+  backend on decode and GPU memory everywhere; ahead of it on first token on gpt-oss-20b and the
+  small qwen3 models; host memory lower everywhere.
 - **[Where the speed work goes](/docs/performance)** - Bandwidth-bound GEMV and tensor-core attention
   on NVIDIA, then prefill kernels and large-MoE memory.
 - **[Very large MoE](/docs/develop/supported-models)** - Memory footprint and long-context prefill.
 - **[Multi-GPU PTX validation](/docs/serve/tensor-parallelism)** - Real checkpoints on two and four
   GPUs.
 - **[Wider benchmark coverage](/docs/performance)** - The standing grid is filling in: two machines
-  (Strix Halo and one RTX PRO 6000 cloud GPU), three models measured and Qwen4-35B-A3B pending.
+  (Strix Halo and one RTX PRO 6000 cloud GPU), five models measured, with RTX PRO 6000 gpt-oss-20b
+  and Qwen4-35B-A3B (poot PTX) verified and Strix Halo pending.
 - **[NPU backends](/docs/architecture/npu)** (experimental) - Intel NPU4 serves width-split prefill
   with an iGPU; AMD XDNA2 compiles full model steps.
 
@@ -55,9 +56,9 @@ promise.
 ## Known limitations
 
 - Behind llama.cpp on the same backend on decode in every pair, from 1.04x to 3.6x slower.
-- Behind on first token in 16 of 27 cells, up to 2.7x slower.
-- Ahead of llama.cpp on first token on the small qwen3 rows (RTX PRO 6000 PTX, Strix Halo ROCm); never against a different backend.
+- Behind on first token in 16 of 30 cells, up to 2.7x slower.
+- Ahead of llama.cpp on first token on gpt-oss-20b (RTX PRO 6000 PTX) and the small qwen3 rows (RTX PRO 6000 PTX, Strix Halo ROCm); never against a different backend.
 - Holds up to 1.3x the GPU memory of llama.cpp at inference.
-- The benchmark grid is two machines and three models, with llama.cpp as the reference.
+- The benchmark grid is two machines and five models, with llama.cpp as the reference.
 - There is no compatibility guarantee: APIs and formats change without notice.
 - Benchmark cells that fail the noise contract are marked unverified and never counted.

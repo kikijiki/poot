@@ -168,7 +168,7 @@ mod tests {
         assert!(f16_to_f32(0x7e00).is_nan());
     }
 
-    /// Golden table for [`bf16_to_f32`] (moved from `poot-runtime-common`): the exact widen, expectations as hex literals.
+    /// Golden table for [`bf16_to_f32`]: the exact widen, expectations as hex literals.
     #[test]
     fn bf16_to_f32_golden_table() {
         const CASES: &[(u16, u32)] = &[

@@ -1,6 +1,6 @@
 //! The perf receipt of the POOT-1143 kernels on ROCm (HSA dispatch time, not host wall); see the wgpu twin
 //! (`poot-wgpu-device/tests/selected_attention_receipt.rs`) for what it times. Prints the TSV lines of
-//! `poot_executor_parity::selected_attention::print_receipt` and asserts that every fixture was measured.
+//! `poot_executor_parity::selected_attention`'s receipt printers and asserts that every fixture was measured.
 
 use poot_executor::{Device, Engine};
 use poot_executor_parity::selected_attention::{

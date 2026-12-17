@@ -15,8 +15,8 @@
 //! Redirecting alone only works when every path from the header into the join starts inside the region.
 //! `if a && b { .. } else { .. }` breaks that: MIR shares one else block between the two conditions, so
 //! the inner condition's arm escapes its own dominance region and the join is still entered from outside
-//! it no matter how often the edges are redirected - the pass used to append one forwarding block per
-//! round and never stop (card 461, the depth-4 `&&` spin). Those region-external tails are cloned for the
+//! it no matter how often the edges are redirected, so redirecting alone would append one forwarding block
+//! per round without converging (card 461, the depth-4 `&&` case). Those region-external tails are cloned for the
 //! escaping selection first ([`escape_tail`] / [`duplicate_escape_tail`]), after which the redirect
 //! converges. The whole loop is bounded by a block budget derived from the body's size on entry, so an
 //! input this pass cannot make sense of fails with a typed error instead of hanging the build.

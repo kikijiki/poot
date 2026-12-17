@@ -1,31 +1,20 @@
-//! SmolLM3 decoder tracer (card 135b, `specs/260-smollm3-tracer/spec.md`) for `HuggingFaceTB/SmolLM3-3B`,
-//! checked against that checkpoint's `config.json` and `transformers`' `modeling_smollm3.py`/
-//! `configuration_smollm3.py`.
+//! SmolLM3 decoder family (`HuggingFaceTB/SmolLM3-3B` and relatives), checked against `config.json`
+//! and `transformers`' `modeling_smollm3.py` / `configuration_smollm3.py`.
 //!
-//! **NoPE (no positional embedding).** SmolLM3 is otherwise a plain Llama/Qwen2-shaped dense decoder (RMSNorm,
-//! GQA, gated SwiGLU MLP, RoPE), but a periodic subset of layers skip RoPE and run attention on the unrotated
-//! Q/K. The config carries this as `no_rope_layers`, a `[num_hidden_layers]` array of `0`/`1` ints (`1` = apply
-//! RoPE, `0` = NoPE); `SmolLM3Attention` calls `apply_rotary_pos_emb` only `if self.use_rope`, with no other
-//! change to the attention math. When a config omits `no_rope_layers`, `configuration_smollm3.py` generates it
-//! from `no_rope_layer_interval` (default `4`): `[int((layer_idx + 1) % no_rope_layer_interval != 0) for
-//! layer_idx in range(num_hidden_layers)]`, so every 4th layer (0-indexed 3, 7, 11, ...) is NoPE. The skip is a
-//! per-layer tracing-time branch (`Smollm3Config::use_rope: Vec<bool>`): `rope`/`rope_prefill` are not called
-//! for a NoPE layer, and there is no new graph-IR op or second attention definition.
+//! **NoPE (no positional embedding).** SmolLM3 is a Llama/Qwen2-shaped dense decoder (RMSNorm, GQA,
+//! gated SwiGLU MLP, RoPE), with a periodic subset of layers skipping RoPE to run attention on
+//! unrotated Q/K. Config carries `no_rope_layers` (a `[num_hidden_layers]` array of `0`/`1`, where
+//! `1` applies RoPE and `0` is NoPE); when omitted, `no_rope_layer_interval` (default `4`) selects
+//! every 4th layer (0-indexed 3, 7, 11, ...) as NoPE. [`StandardFamily`] configures each layer's
+//! attention params with or without RoPE via `AttentionParams::without_rope`.
 //!
-//! **Everything else is standard.** No bias anywhere (`attention_bias: false`/`mlp_bias: false`); pre-norm RMSNorm;
-//! gated SwiGLU MLP (`down(silu(gate(x)) * up(x))`); GQA (16 query / 4 KV heads on the 3B checkpoint);
-//! `tie_word_embeddings: true`; no embedding scaling, QK-norm or attention-logit softcap.
-//! `layer_types`/`use_sliding_window`/`sliding_window` exist in the config schema but the 3B checkpoint disables
-//! them (`"full_attention"`/`false`/`null`); not implemented (spec 260 "Out of scope").
+//! **Everything else is standard.** No bias anywhere (`attention_bias: false`, `mlp_bias: false`);
+//! pre-norm RMSNorm; gated SwiGLU MLP (`down(silu(gate(x)) * up(x))`); GQA; `tie_word_embeddings: true`;
+//! no embedding scaling, QK-norm, or attention-logit softcap. `use_sliding_window` is refused as
+//! unsupported.
 //!
-//! **No from-scratch loader.** Unlike BLOOM/MPT (`crate::architectures::bloom`/`crate::architectures::mpt`), SmolLM3's weight names and shapes
-//! match what the llama/qwen2/mistral families already name (`model.embed_tokens.weight`, `model.layers.{li}.self_attn.{q,k,v,o}_proj.weight`,
-//! `model.layers.{li}.{input_layernorm,post_attention_layernorm}.weight`, `model.layers.{li}.mlp.{gate,up,down}_proj.weight`,
-//! `model.norm.weight`, tied `lm_head.weight`, one shared `rope.cos`/`rope.sin`). This tracer uses the same names,
-//! so `crates/poot-llm/src/smollm3_load.rs` only parses `no_rope_layers`/`no_rope_layer_interval`.
-//!
-//! Structural template: `crate::architectures::qwen2::trace_prefill_impl`/`trace_decode_kv_masked_impl`, except for the NoPE
-//! branch. Every op is an existing `poot_graph_ir::ops` composition.
+//! Weight names match the standard HF/GGUF dense naming (`HF_BASE` / `GGUF_BASE`), and the family
+//! runs through [`StandardFamily`] (`crate::components::standard_family`) over the standard stack.
 
 use poot_quant::weights::WeightStore;
 use poot_weights::WeightMap;

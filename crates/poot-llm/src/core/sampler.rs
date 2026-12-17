@@ -66,7 +66,7 @@ pub(crate) fn check_pickable(logits: &[f32]) -> Result<(), SamplerFault> {
 }
 
 /// Next-token sampling: greedy (temperature 0), or temperature + top-k + top-p (nucleus) sampling with a
-/// small deterministic RNG (no `rand` dep). Used by the runner's `*_sampled` generate methods + the server.
+/// small deterministic RNG (no `rand` dep). Used by [`crate::driver::Driver`] and `poot-serve`.
 #[derive(Clone)]
 pub struct Sampler {
     /// 0 = greedy (argmax); otherwise logits are divided by this before softmax.
@@ -379,7 +379,7 @@ impl Sampler {
     }
 
     /// The next decode step's `RandomUniform` seed (card 551b, R-551b-2): both the host pick
-    /// ([`Self::pick_from`]) and a device suffix row ([`crate::driver::suffix::SuffixRows::push`]) consume
+    /// ([`Self::pick_from`]) and a device suffix row consume
     /// one per decode step, so a seeded `Sampler` on either path draws the identical per-step noise. A
     /// distinct draw from [`Self::uniform`]'s own stream position (callers never mix the two per step).
     pub(crate) fn next_device_seed(&mut self) -> u32 {
@@ -1805,8 +1805,8 @@ mod sampler_tests {
         (logits, allowed, constraint)
     }
 
-    /// SC-004: under a constraint, `top_k = 1` returns the argmax of the allowed set for every seed. The
-    /// `f32::MIN` mask sentinel used to be the bisection floor, which left top-k a no-op.
+    /// SC-004: under a constraint, `top_k = 1` returns the argmax of the allowed set for every seed
+    /// (the bisection floor starts from the minimum finite allowed logit rather than `f32::MIN`).
     #[test]
     fn guided_top_k_one_returns_the_allowed_argmax() {
         let (logits, allowed, _) = guided_row();

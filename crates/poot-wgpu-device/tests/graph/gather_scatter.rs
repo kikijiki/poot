@@ -268,7 +268,7 @@ fn gather_nonaxis0_plan_selection() {
 fn gather_nonaxis0_gpu_matches_cpu_over_random_shapes() {
     // Property fuzzer for the imported non-axis-0 gather (`gather_axis`, metadata launch `[inner, axis_len]`), which the axis-0-only
     // gather-composition fuzzer does not cover. Random data rank (3-4), gather axis (>=1) and vector-index size and positions
-    // stress the in-kernel `inner`/`axis_len`/`idx_numel` derivation and the meta buffer. Gather is a pure copy, so `gpu.run`
+    // stress the in-kernel `inner`/`axis_len`/index-numel derivation and the meta buffer. Gather is a pure copy, so GPU output
     // must equal CPU eval bit-for-bit.
     use poot_graph_ir::Builder;
     let _gpu_guard = gpu_lock();
@@ -832,8 +832,7 @@ fn i32_slot_gather_variants_compiled_match_cpu_bit_exact() {
         return;
     };
 
-    // Card 546b: the contract replays only (`staged_replay`), never the eager path
-    // of the deleted `GpuExecutor::run_resident_kv` + raw `&[DeviceBuffer]` state. The bug this
+    // Card 546b: the contract runs through `staged_replay`. The bug this
     // row guards (an I32 `Slot::Pos` read as both a `Gather` index and a `Cast`/`DynamicUpdateSlice`
     // source, `planner/cast.rs`'s mirror-lane `Plan::Alias`) is a `compile`-time lane decision, not an
     // execution-model one, so the replayed program exercises the identical planner path. The Dus/

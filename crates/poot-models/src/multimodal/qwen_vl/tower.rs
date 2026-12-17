@@ -3,7 +3,7 @@
 //! all but a few blocks, full per frame in those), and the patch merger. One step is `rows` images
 //! (or videos) of the same patch count; each returns the `patches / merge^2` embedding rows the text
 //! tower takes in place of the prompt's `<|image_pad|>` / `<|video_pad|>` placeholders
-//! (`StepInput::TokensWithEmbeds`).
+//! (fed through the text tower's `embeds` input).
 //!
 //! The checkpoint holds the tower beside the text tower (`visual.` beside `model.`), which a second
 //! registry resolve builds as the `qwen2_5_vl` family; this family reads its own rows (`visual.`) and
@@ -15,8 +15,8 @@
 //! `merge^2` patches are one `merge x merge` cell of the patch grid, cells in row-major order). The
 //! tower attends in windows, and the windows are not contiguous in that order, so the caller hands the
 //! step the patches already permuted into window order together with the grid facts the graph needs:
-//! each patch's grid row and column ([`POS_H_SLOT`], [`POS_W_SLOT`], the 2-D rotary positions), the
-//! window it sits in ([`WINDOW_SLOT`]) and its frame ([`FRAME_SLOT`]). All of that is
+//! each patch's grid row and column ([`POS_H`], [`POS_W`], the 2-D rotary positions), the
+//! window it sits in ([`WINDOW_IDS`]) and its frame ([`FRAME_IDS`]). All of that is
 //! [`PatchGeometry`], computed from the grid by [`Qwen25VlVisionParams::geometry`], which also maps
 //! the tower's rows back to the processor's order. Windows are the block-diagonal attention mask of
 //! the windowed blocks and frames the mask of the full-attention blocks; the graph builds both from

@@ -17,12 +17,10 @@
 //! clone/drop of the same allocation cannot corrupt the refcount, and `PtxOwner` itself is `unsafe impl
 //! Send + Sync` (see its doc) because every driver call activates its context on the calling thread first
 //! (`current_guard`/`with_current`) and its one piece of shared mutable state (`modules`) is a `Mutex`. A
-//! handle built on one thread may therefore be moved to another (no production caller does this yet -
-//! `poot-serve`'s batch scheduler does not construct a `PtxContext` today, card 549),
-//! but whichever thread it lands on must call [`PtxContext::make_current`] before its first driver call,
-//! or every call fails with `CUDA_ERROR_INVALID_CONTEXT`. A standalone [`PtxGraphExec`] is the exception:
-//! it retains and scopes its originating context for launch and synchronization, then restores the
-//! calling thread's prior context.
+//! handle built on one thread may therefore be moved to and used from another thread without manual
+//! context binding: every public method activates the originating context for the duration of the driver
+//! call. A standalone [`PtxGraphExec`] likewise retains and scopes its originating context for launch and
+//! synchronization, then restores the calling thread's prior context.
 //! Device timing is the typed [`PtxContext::launch_timed`] span path; there is no label-keyed profiler.
 //!
 //! Safety: no safe public item can cause undefined behavior, and every `unsafe` block states the invariant it

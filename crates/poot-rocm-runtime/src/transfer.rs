@@ -729,8 +729,8 @@ impl RocmContext {
     /// so a later write bridges through a staged DMA ([`Self::ring_copy`]); `Input`/`Output`/`Meta`/
     /// `Staging` resolve to the GPU agent's fine-grained pool (extended-scope fine-grained on Strix
     /// Halo), so a later write on Strix Halo (APU) is a plain host `ptr::copy_nonoverlapping`. Callers
-    /// on the hot per-token path (`poot-rocm-device`'s per-step Token/Pos/Mask/SlotMap/TokenEmbed
-    /// slots) must pass `BufferRole::Input` to get that plain write; passing `Activation` there pays
+    /// on the hot per-token path (`poot-rocm-device`'s per-step input slots) must pass
+    /// `BufferRole::Input` to get that plain write; passing `Activation` there pays
     /// a staged-DMA per token instead.
     pub fn allocate_f32(&self, elems: usize, role: BufferRole) -> Result<RocmBuffer, RocmError> {
         self.allocate_zeroed("allocate_f32", elems, BufferStorage::f32(), role)
@@ -750,7 +750,7 @@ impl RocmContext {
     }
 
     /// Upload `data` into a fresh buffer charged to `role` (Card 547a review F1/F4: caller-stated role;
-    /// production weight uploads, `upload_dense_const_lane`, pass `BufferRole::Weight`). Same pool +
+    /// production weight uploads pass `BufferRole::Weight`). Same pool +
     /// zero-copy semantics as [`Self::allocate_f32_uninit`].
     pub fn upload_f32(&self, data: &[f32], role: BufferRole) -> Result<RocmBuffer, RocmError> {
         let buf = self.allocate_f32_uninit(data.len(), role)?;
@@ -909,9 +909,9 @@ impl RocmContext {
         }
     }
 
-    /// Wait until all enqueued work on the context's queue has completed: spin on the queue's read
-    /// index until it catches up with the write index recorded on entry. Single-dispatch sync; the
-    /// signal-based capture/replay sync (`HSA_WAIT_STATE_BLOCKED` + doorbell) is a superset.
+    /// Wait until all enqueued uploads and AQL work on the context's queue have completed: drains
+    /// upload-ring DMA copies, awaits pending AQL completion signals, and confirms the queue's read
+    /// index has caught up with the write index recorded on entry.
     pub fn synchronize(&self) -> Result<(), RocmError> {
         self.ensure_not_poisoned("synchronize")?;
         // Upload copies in flight land first: the step that follows reads what they wrote.

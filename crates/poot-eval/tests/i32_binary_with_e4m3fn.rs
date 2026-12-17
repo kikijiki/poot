@@ -1,8 +1,6 @@
-//! Card 423: coverage for the I32-Binary dispatch arm in `eval_value_with_state_observed`
-//! (`poot-eval/src/lib.rs`). Once any `E4M3FN` value is present in a graph, a plain I32-output
-//! `OpKind::Binary` equation (mask/compare/select arithmetic over an exact index, as the sharded-embedding
-//! composition of card 363 needs; ids above `2^24` cannot round-trip through f32) used to hit the final
-//! `"e4m3fn value execution is not wired for {:?}"` catch-all. Exercises the arm on a minimal graph.
+//! Card 423: coverage for I32-output `OpKind::Binary` equations in a graph that also carries an
+//! `E4M3FN` constant (mask/compare/select arithmetic over an exact index, as the sharded-embedding
+//! composition of card 363 needs; ids above `2^24` cannot round-trip through f32). Exercises this on a minimal graph.
 
 use poot_tensor::DType;
 use std::collections::HashMap;
@@ -15,8 +13,7 @@ use poot_graph_ir::{
 };
 use poot_tensor::HostTensor;
 
-/// A minimal graph that (a) takes the storage-aware dispatch path via one `E4M3FN` constant that no equation
-/// consumes (`has_storage_value` only checks that some declared value is `E4M3FN`-typed), and (b) chains two
+/// A minimal graph that (a) declares one `E4M3FN` constant that no equation consumes, and (b) chains two
 /// I32 `Binary` equations over an exact index: `local_row = id - 3` (`Value`+`Lit` operand, the shape of card
 /// 363's `local_row`/`over` equations), then `squared = local_row * local_row` (`Value`+`Value` operand, the
 /// shape of `mask = lo_ok * hi_ok`). The chain shows the arm's output re-enters `env` as `Value::Host` for a
@@ -68,12 +65,8 @@ fn build_graph() -> (Graph, ValueId, ValueId) {
     (g, e4m3_id, id_val)
 }
 
-/// Required red mutation: delete the `i32_binary_equation` arm in `eval_value_with_state_observed`
-/// (`poot-eval/src/lib.rs`, right after `dense_equation`). `poot_eval::eval(&g, &inputs, ...)` then returns
-/// `Err(EvalError::Unsupported(message))` with message exactly
-/// `"e4m3fn value execution is not wired for Binary(Sub)"` (`local_row`'s equation is the first I32 Binary
-/// equation, so the catch-all names it). Asserted on the message text since `EvalError::Unsupported(String)`
-/// has no further structure.
+/// Evaluates the chained I32 `Binary` equations in a graph with an `E4M3FN` constant through
+/// `poot_eval::eval` and checks exact I32 word outputs.
 #[test]
 fn i32_binary_evaluates_despite_an_unrelated_e4m3fn_value() {
     let (g, e4m3_id, id_val) = build_graph();

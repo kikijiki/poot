@@ -134,10 +134,8 @@ fn split_consts_and_slots(
     (builder.build(), slots)
 }
 
-/// The executor-contract replacement for the deleted `GpuExecutor::run`/`.run(&g, &inputs)`: a one-shot,
-/// stateless step through `Engine<WgpuDevice>::add_entry`/`step`, torn back down afterward - every
-/// test in this file drives exactly one graph once, so there is no entry worth keeping alive across
-/// calls.
+/// One-shot stateless step through `Engine<WgpuDevice>::add_entry`/`step`, torn back down afterward -
+/// every test in this file drives one graph once.
 fn run_once_contract(
     exec: &mut dyn Executor,
     target: Target,

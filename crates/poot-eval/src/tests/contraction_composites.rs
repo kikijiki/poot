@@ -1,10 +1,8 @@
 //! Card 629: `PackedContraction`, `DenseContraction` and `DenseRowGather` are composites, so the oracle
 //! has one definition of each: the primitive chain `decompose()` builds (ADR-0101 tier 1).
 //!
-//! - SC-001: each composite's evaluation equals the output the pre-card oracle published for the same
-//!   fixture, recorded below as `to_bits` literals (captured from the deleted `evaluate_packed_contraction`
-//!   and the BF16/F32/F16/E4M3 dense lanes before they were removed). The decomposition's `MatMul` sums over
-//!   `K` in the order the deleted loop did, so the rows are tier 1 (bit-identical), not tier 2.
+//! - SC-001: each composite's evaluation matches the pinned reference output bits below
+//!   (ADR-0101 tier 1, bit-identical).
 //! - SC-004: a real-shape packed contraction evaluates under the budget the CPU coherence tests state and
 //!   is a typed `Budget` error under a smaller one.
 
@@ -251,8 +249,8 @@ fn cases() -> Vec<Case> {
                     // `poot_quant::planar`'s own literal test pins scale index 1 to `-2.0` (negative on
                     // purpose, to prove the scale field's sign math), covered by `[0,128]`, `[0,129]`
                     // and `[64,129]`. `PackedPayload::try_new` additionally enforces the *production*
-                    // content invariant that a registered E4M3 cell's scale is finite and positive
-                    // (`validate_scale_encodings`), so this test flips that one block's scale to `2.0`
+                    // content invariant that a registered E4M3 cell's scale is finite and positive,
+                    // so this test flips that one block's scale to `2.0`
                     // (same magnitude, sign math already pinned by `poot_quant::planar`'s own test) and
                     // drops the three points it decoded, testing the other 8 through the full graph
                     // oracle this test drives.
@@ -661,9 +659,8 @@ fn fixtures() -> Vec<(String, Graph, HashMap<ValueId, Value>)> {
     rows
 }
 
-/// The pre-card oracle's output bits per fixture, as `(output position, bits)`. Recorded from the deleted
-/// `evaluate_packed_contraction` and the BF16/F32/F16 `DenseContraction` and BF16/E4M3 `DenseRowGather`
-/// lanes on these exact fixtures, before they were removed.
+/// Pinned reference output bits per fixture, as `(output position, bits)`, for the packed and
+/// dense contraction/gather composites.
 const PRE_CARD_ORACLE: &[(&str, &[(usize, u32)])] = &[
     ("Q4_0", &[(0, 0x3ef9ee80), (1, 0xbebaca80)]),
     ("Q4_1", &[(0, 0xbde29600), (1, 0xbf559900)]),
@@ -935,7 +932,7 @@ impl crate::observer::EvalObserver for Allocations {
 /// weight (`PackedDequant`), its transposed copy and the `[2, 8]` product. The `PackedDequant` arm's own
 /// charge is not a second event for the same allocation.
 ///
-/// Mutation: remove the `charged_by_composite` early return in `EvalOptions::charge`; the dequantized
+/// Mutation: remove the `charged_by_composite` early return in `EvalOptions::allocated`; the dequantized
 /// weight is reported twice and the event list has four entries.
 #[test]
 fn a_decomposition_reports_one_allocation_per_intermediate() {

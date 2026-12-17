@@ -1,7 +1,5 @@
 //! Backend-neutral execution planning. [`compile`] is the one graph-to-program step (card 532): it runs the
-//! graph passes for a [`Target`] and then `plan_graph`, returning a [`Program`] or a typed error; the wgpu
-//! cached decode reaches the planner only through it, and the remaining per-equation callers move onto it
-//! in Cards 535a and 535b.
+//! graph passes for a [`Target`] and then `plan_graph`, returning a [`Program`] or a typed error.
 //!
 //! Given a graph-IR equation and its static output shape,
 //! `plan_eqn` decides how to run it: synthesize a kernelgen [`Body`] (+ a cache key), run it on the host
@@ -15,13 +13,12 @@
 //!
 //! # The graph passes are sealed behind `compile` (card 626, SC-001)
 //!
-//! [`compile`] is the one caller of every graph-to-graph transform (CSE, DCE, fusion, the tiling
-//! retags): `passes` is a private module, so nothing outside this crate can name a pass or sequence
-//! its own pipeline, and the pre-card-626 home (`poot_graph_ir::transform`) no longer exists at all.
-//! The `compile_fail` doctests that prove it live in `poot-llm`'s crate docs (SC-001), a consumer
-//! crate, which is where a bypass would have to be written.
+//! [`compile`] is the one caller of every graph-to-graph transform (CSE, DCE, fusion, layout and
+//! precision passes): `passes` is a private module, so nothing outside this crate can name a pass or
+//! sequence its own pipeline. The `compile_fail` doctest that proves it lives in `poot-llm`'s crate
+//! docs (SC-001), a consumer crate, which is where a bypass would have to be written.
 
-/// Card 375b device witness admission: the structural classifier behind `plan_device_validation`.
+/// Card 375b device witness admission: the structural classifier for device validation outputs.
 mod device_validation;
 
 /// Card 360: what the multi-device planner knows about devices: their identity, compile target and

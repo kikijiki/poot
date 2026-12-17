@@ -1,4 +1,4 @@
-//! POOT-1130 (moved from `poot-graph-plan/src/passes/lora.rs`): SC-003 of the LoRA pass on the real qwen2
+//! POOT-1130: SC-003 of the LoRA pass on the real qwen2
 //! trace: four decode rows under two adapters on alternate rows each equal the dense graph with that
 //! adapter merged into the weights, and adapter index 0 is the base program bit for bit. It traces a model,
 //! so it sits above poot-graph-plan; the pass's typed-refusal rows stay in the crate on hand-built graphs.

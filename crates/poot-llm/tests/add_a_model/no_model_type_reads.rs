@@ -1,9 +1,7 @@
 //! POOT-1226 SC-001: `poot-llm` and `poot-load` never read a config's `model_type` to choose what to do.
 //!
 //! The registry is the one place a checkpoint's `model_type` becomes a family (ADR-0104): a ladder of
-//! `model_type` sniffs in the driver crate or the loader is a second support list (the deleted
-//! `read_image_checkpoint` was one, and so was the `model_type == "qwen2_5_vl"` branch of the caption
-//! binary). This row reads both crates' sources, binaries and test modules included, and fails on the
+//! `model_type` sniffs in the driver crate or the loader would be a second support list. This row reads both crates' sources, binaries and test modules included, and fails on the
 //! first line that reads the key: a quoted `"model_type"` that is not the key of a JSON literal
 //! (`"model_type": ...`, which a fixture writes) is a lookup (`config["model_type"]`,
 //! `.get("model_type")`) or a comparison.
@@ -81,7 +79,7 @@ fn the_driver_crate_and_the_loader_never_read_model_type() {
     );
 }
 
-/// The matcher can fail: it flags the lookups and comparisons the deleted ladders spelled, and spares
+/// The matcher can fail: it flags `"model_type"` lookups and comparisons, and spares
 /// the key of a JSON literal and the identifier of a field.
 #[test]
 fn the_matcher_flags_reads_and_spares_json_keys() {

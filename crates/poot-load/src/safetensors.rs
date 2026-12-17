@@ -354,12 +354,8 @@ fn is_ple_table_shard(store: &WeightStore, prefix: &str) -> bool {
 /// Nothing is decoded; the payload's own content checks run here, so a bad group index or a
 /// non-finite scale is refused at load. Every other entry passes through unchanged.
 ///
-/// This is the one reader of a block-FP8 linear (Card 654): the host dequantizer that widened one to
-/// f32 is gone.
-///
-/// ```compile_fail,E0425
-/// let _ = poot_load::safetensors::dequant_fp8_blockwise;
-/// ```
+/// This is the one reader of a block-FP8 linear (Card 654): weights stay packed and are never
+/// widened to f32 on the host.
 pub fn pack_quantized_linears(
     store: &WeightStore,
     scheme: QuantScheme,

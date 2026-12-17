@@ -948,7 +948,7 @@ pub(super) fn match_attention(
     // Shape proof (R467-001). The decomposition broadcasts its MatMul batch axes, so a valid chain can
     // feed K/V with a size-1 head or batch axis (MQA or a shared KV written by broadcasting instead of
     // `repeat_kv`), a broadcast mask, a batched prefill, a carried cache under a multi-row verify
-    // (`trace_verify`, card 094 bug 2: `[L,cap]` mask, K longer than Q's L), or MLA's value width
+    // (card 094 bug 2: `[L,cap]` mask, K longer than Q's L), or MLA's value width
     // differing from the QK width. The fused op indexes all of its operands densely, so it is only the
     // same computation when its own typing rule accepts the operands and reproduces the root's declared
     // type; anything else stays the decomposition.
@@ -1079,7 +1079,7 @@ impl AttnMatch {
 /// attention kernel (online softmax, never materializing the `[.,.,L,L]` scores). The replaced intermediates become
 /// dead; run `dce` after. Conservative (only the exact chain matches) and result-preserving (one
 /// semantic definition shared by tracing, the oracle and every lowering), so every attention tracer
-/// gets flash without a separate `_flash` variant. Best run on a `cse`'d graph. The pass knows no device: a
+/// gets flash without a separate flash-only tracer variant. Best run on a `cse`'d graph. The pass knows no device: a
 /// launch the target cannot make (the 2-D fold of `B*Hq*L` workgroups past its Y cap) is refused by the planner
 /// and `revert_unplannable_rewrites` restores the decomposition.
 ///

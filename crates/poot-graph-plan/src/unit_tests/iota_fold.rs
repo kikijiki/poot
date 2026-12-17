@@ -1,6 +1,6 @@
-//! SC-001 (card 558a; moved from poot-eval with the `fold_iota` pass, which poot-eval cannot depend on): a graph whose range is computed with `iota` produces the same oracle result
-//! (ADR-0101, every element) as the pre-card convention where the same range was bound as an F32
-//! constant, and the folded `Storage::Computed` constant materializes the identical range.
+//! SC-001 (card 558a): a graph whose range is computed with `iota` produces the same oracle result
+//! (ADR-0101, every element) as binding the same range as an F32 constant, and the folded
+//! `Storage::Computed` constant materializes the identical range.
 //!
 //! Mutation that turns it red: start `iota` at 1 (`(1..=len)` instead of `(0..len)`) in the oracle
 //! arm; `iota` then disagrees with the bound `[0, 1, .., len)` range.

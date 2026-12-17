@@ -40,8 +40,9 @@ pub mod buffer_access;
 
 use crate::verify::is_collective_op;
 use crate::{
-    AtomicOp, BinOp, Body, COLLECTIVE_LANES, Constant, Fp8Format, IndexAxis, Local, MathOp,
-    Operand, Place, ProjectionElem, Rvalue, Site, Statement, Terminator, Ty, UnOp, VerifyError,
+    AtomicOp, BinOp, Body, COLLECTIVE_LANES, Constant, Fp8Format, IndexAxis, LaneMap, Local,
+    MathOp, Operand, Place, ProjectionElem, Rvalue, Site, Statement, Terminator, Ty, UnOp,
+    VerifyError,
 };
 
 /// Basic blocks a run may execute, summed over every lane, before it is abandoned as non-terminating.
@@ -333,6 +334,26 @@ pub enum InterpError {
 
 /// Run `body` over a grid of `workgroups` (x, y, z). `buffers[i]` is param `_{i+1}`; stores land in place.
 pub fn run(body: &Body, workgroups: [u32; 3], buffers: &mut [Buffer]) -> Result<(), InterpError> {
+    run_inner(body, workgroups, buffers, None)
+}
+
+/// Like [`run`], additionally interpreting target-layout [`Statement::WmmaElemRead`] statements using
+/// `lane_map` so CPU-only tests can verify declared-layout matrix-fragment bodies end-to-end.
+pub fn run_with_lane_map(
+    body: &Body,
+    workgroups: [u32; 3],
+    buffers: &mut [Buffer],
+    lane_map: LaneMap,
+) -> Result<(), InterpError> {
+    run_inner(body, workgroups, buffers, Some(lane_map))
+}
+
+fn run_inner(
+    body: &Body,
+    workgroups: [u32; 3],
+    buffers: &mut [Buffer],
+    lane_map: Option<LaneMap>,
+) -> Result<(), InterpError> {
     body.verify()?;
     check_buffers(body, buffers)?;
     let mut steps = 0u64;
@@ -350,6 +371,7 @@ pub fn run(body: &Body, workgroups: [u32; 3], buffers: &mut [Buffer]) -> Result<
                         .collect(),
                     group,
                     steps: &mut steps,
+                    lane_map,
                 };
                 wg.run().map_err(|(lane, site, fault)| InterpError::Fault {
                     workgroup: group,
@@ -464,6 +486,7 @@ struct Workgroup<'a> {
     lds: Vec<Vec<Option<Scalar>>>,
     group: [u32; 3],
     steps: &'a mut u64,
+    lane_map: Option<LaneMap>,
 }
 
 impl Workgroup<'_> {
@@ -706,6 +729,16 @@ impl Workgroup<'_> {
             return self
                 .statement(&mut lanes[first], statement)
                 .map_err(|f| (first as u32, here, f));
+        }
+        if let Statement::WmmaPackS8 {
+            which,
+            layout,
+            words,
+            dst,
+        } = statement
+        {
+            self.wmma_pack_s8(lanes, run, *which, *layout, words, *dst)?;
+            return Ok(());
         }
         for &id in run {
             let here = statement_site(&lanes[id]);
@@ -1069,10 +1102,16 @@ impl Workgroup<'_> {
                 },
                 *src,
             ),
-            // These expose a fragment's layout, which is per target.
-            Statement::WmmaElemRead { .. } => Err(Fault::Unsupported {
-                statement: "WmmaElemRead",
+            Statement::WmmaPackS8 { .. } => Err(Fault::IllTyped {
+                invariant: "WmmaPackS8 completes at its collective exchange",
             }),
+            // These expose a fragment's layout, which is per target.
+            Statement::WmmaElemRead { src, idx, dst } => match self.lane_map {
+                Some(lane_map) => self.wmma_elem_read(lane, *src, *idx, *dst, lane_map),
+                None => Err(Fault::Unsupported {
+                    statement: "WmmaElemRead",
+                }),
+            },
             Statement::WmmaElemWrite { .. } => Err(Fault::Unsupported {
                 statement: "WmmaElemWrite",
             }),
@@ -1146,6 +1185,24 @@ impl Workgroup<'_> {
                     });
                 };
                 Ok(Value::Scalar(Scalar::F32(a.mul_add(b, c))))
+            }
+            Rvalue::Dot4I8Signed { a, b, acc } => {
+                let (Scalar::U32(a), Scalar::U32(b), Scalar::I32(acc)) = (
+                    self.scalar_operand(lane, a)?,
+                    self.scalar_operand(lane, b)?,
+                    self.scalar_operand(lane, acc)?,
+                ) else {
+                    return Err(Fault::IllTyped {
+                        invariant: "dot4_i8_signed reads (u32, u32, i32)",
+                    });
+                };
+                let mut sum = acc;
+                for i in 0..4 {
+                    let ab = ((a >> (i * 8)) & 0xff) as i8;
+                    let bb = ((b >> (i * 8)) & 0xff) as i8;
+                    sum = sum.wrapping_add(i32::from(ab) * i32::from(bb));
+                }
+                Ok(Value::Scalar(Scalar::I32(sum)))
             }
             Rvalue::Select {
                 condition,
@@ -2080,10 +2137,8 @@ mod tests {
     }
 
     /// `run` calls `Body::verify` first (card 618): a body where a lane returns while another waits at a
-    /// barrier is now rejected statically, by the same `DivergentBarrierReachability` check that catches
-    /// `lanes_parked_at_different_barriers_diverge` below, before the interpreter ever sees a lane. The
-    /// dynamic `Fault::BarrierDeadlock` this body used to trigger is now unreachable through `run`; it
-    /// stays as a documented soundness backstop (see its doc comment).
+    /// barrier is rejected statically by `DivergentBarrierReachability`, before the interpreter sees a lane.
+    /// `Fault::BarrierDeadlock` stays as a documented soundness backstop (see its doc comment).
     #[test]
     fn a_lane_that_returns_before_a_barrier_deadlocks_the_workgroup() {
         // Lane 0 returns; lane 1 waits at a barrier.
@@ -2134,10 +2189,9 @@ mod tests {
         );
     }
 
-    /// `run` calls `Body::verify` first (card 618): lanes parking at different barriers is now rejected
-    /// statically, before the interpreter ever runs a lane. The dynamic `Fault::DivergentBarrier` this
-    /// body used to trigger is now unreachable through `run`; it stays as a documented soundness backstop
-    /// (see its doc comment).
+    /// `run` calls `Body::verify` first (card 618): lanes parking at different barriers are rejected
+    /// statically, before the interpreter runs a lane. `Fault::DivergentBarrier` stays as a documented
+    /// soundness backstop (see its doc comment).
     #[test]
     fn lanes_parked_at_different_barriers_diverge() {
         // Lane 0 would park at the barrier into bb4 (via bb2), lane 1 at the one into bb5 (via bb3).

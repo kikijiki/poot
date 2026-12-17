@@ -1,8 +1,6 @@
-//! The one walk's validation gate (ADR-0090/ADR-0101): every bound graph - dense, storage-aware
-//! (E4M3FN), exact-I32 carried state - rejects the same validation failure, and nothing is published
-//! before the gate passes, regardless of which `EvalOptions` combination the caller chose. Card 554d:
-//! this file used to drive seven separate entry points through the same fixtures to prove they agreed;
-//! there is one entry point now, so the axis of variation is `EvalOptions`, not the entry point.
+//! The one walk's validation gate (ADR-0090/ADR-0101): every bound graph - dense floats, E4M3FN,
+//! and I32 carried state - rejects the same validation failure, and nothing is published
+//! before the gate passes, regardless of which `EvalOptions` combination the caller chose.
 
 use poot_tensor::DType;
 use std::collections::HashMap;

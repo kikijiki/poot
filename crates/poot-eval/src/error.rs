@@ -1,8 +1,7 @@
 //! The one evaluator's typed errors.
 //!
 //! One walk, one error type: every refusal names the equation, the admission gap, or the fail-closed
-//! bind check that produced it. Card 626 deleted the one untyped `String` variant,
-//! `Executor`: its 14 executor-built sites died with the pre-contract device executors (Cards 546b/549).
+//! bind check that produced it.
 
 use poot_graph_ir::{ExecutionValidationFailure, IndexRange, TensorType, ValueId};
 use poot_tensor::DType;

@@ -5,12 +5,9 @@
 //! The crate also holds the typed host carrier: [`HostTensor`] (dtype, shape and a payload of the
 //! dtype's storage class) and the borrowed byte [`HostView`] every executor contract takes.
 //!
-//! `poot_tensor::DType` and `poot_quant::StoredDtype` both named one overlapping concept (an
-//! element's storage dtype) with two different variant sets and two different method names
-//! (`byte_size` vs `element_width_bytes`). This crate merges them into one type, imported directly
-//! by every former user of either (no alias, no re-export shim): `poot-graph-ir` keeps
-//! `DTypeClass`, the graph-only classification of a [`DType`] (arithmetic, index, storage-only,
-//! packed), since that classification is graph semantics, not a tensor-storage fact.
+//! `poot_tensor::DType` is the single storage-dtype enum shared across loaders, quantizers, and
+//! graphs; `poot-graph-ir` keeps `DTypeClass` for the graph-only classification (arithmetic, index,
+//! storage-only, packed).
 
 use std::fmt;
 
@@ -106,8 +103,7 @@ impl std::error::Error for UnknownDtype {}
 
 impl DType {
     /// Parse a checkpoint header's `dtype` string (safetensors spelling, e.g. `"BF16"`,
-    /// `"F8_E4M3"`). A string that names no dtype this crate recognizes is a typed error, never a
-    /// silent `None` (former `StoredDtype::parse`).
+    /// `"F8_E4M3"`). A string that names no dtype this crate recognizes returns [`UnknownDtype`].
     pub fn parse(dtype: &str) -> Result<Self, UnknownDtype> {
         Ok(match dtype {
             "BOOL" => Self::Bool,
@@ -133,9 +129,8 @@ impl DType {
         })
     }
 
-    /// Bytes one element of this dtype occupies in storage (former `DType::byte_size` and
-    /// `StoredDtype::element_width_bytes`, now the one width table every reader and every graph
-    /// consumer reads, so it cannot drift between the two former copies).
+    /// Bytes one element of this dtype occupies in storage (the single width table shared by loaders
+    /// and graph consumers).
     pub const fn byte_size(self) -> usize {
         match self {
             DType::Bool | DType::I8 | DType::U8 | DType::E4M3FN | DType::E8M0 => 1,

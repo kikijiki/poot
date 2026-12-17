@@ -15,10 +15,53 @@
 //! its contractions by name.
 
 use super::{Atom, EditError, Eqn, Graph, HashMap, OpKind, Storage, ValueId, ValueMeta};
-use poot_graph_ir::TensorType;
-use poot_graph_ir::{ContractionRows, ExpertGrouping, ExpertRows};
-use poot_kernelgen::{TiledRows, TiledShape};
+use poot_graph_ir::{
+    ActivationQuant, ContractionRows, ExpertGrouping, ExpertRows, OperandPrecision, TensorType,
+};
+use poot_kernelgen::{Q8_1Shape, RegisterTiling, TiledRows, TiledShape};
+use poot_target::DeviceCaps;
 use poot_tensor::DType;
+
+/// Choose the tile-row block for a site of grouped indexed contractions: honors a pinned tiling,
+/// selects a `Q8_1Schedule`-admitted block when the site contains `Q8_1` packed contractions, and
+/// otherwise delegates to [`RegisterTiling::grouped_block`].
+pub(crate) fn choose_grouped_block(
+    member_eqns: &[&Eqn],
+    shapes: &[TiledShape],
+    tiling_pin: Option<RegisterTiling>,
+    caps: &DeviceCaps,
+) -> Option<usize> {
+    if let Some(pin) = tiling_pin {
+        return Some(pin.output_tile().0);
+    }
+    let q8_shapes: Vec<Q8_1Shape> = member_eqns
+        .iter()
+        .zip(shapes)
+        .filter_map(|(eqn, shape)| {
+            let OpKind::PackedContraction {
+                descriptor,
+                precision: OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1),
+                ..
+            } = eqn.op
+            else {
+                return None;
+            };
+            Some(Q8_1Shape {
+                format: descriptor.format(),
+                blocks: shape.blocks,
+                m_per_block: shape.m_per_block,
+                out_per_block: shape.out_per_block,
+                k: shape.k,
+                rows: shape.rows,
+            })
+        })
+        .collect();
+    if !q8_shapes.is_empty() {
+        Q8_1Shape::grouped_block(&q8_shapes, caps)
+    } else {
+        RegisterTiling::grouped_block(shapes, caps)
+    }
+}
 
 /// The operand position of a per-row indexed contraction's ids: 2 for `IndexedMatMul` (`[x, w, ids]`), 1 for an
 /// indexed `PackedContraction` (`[x, ids, carriers..]`).
@@ -60,7 +103,7 @@ fn grouped(op: &OpKind, block: usize) -> OpKind {
 pub(crate) fn group_expert_rows(
     g: &Graph,
     candidate: impl Fn(&Graph, &Eqn) -> Option<TiledShape>,
-    block_of: impl Fn(&[TiledShape]) -> Option<usize>,
+    block_of: impl Fn(&[&Eqn], &[TiledShape]) -> Option<usize>,
 ) -> Result<Graph, EditError> {
     // The sites in the order their first contraction appears: (ids, experts) and each contraction with its shape.
     type Site = ((ValueId, usize), Vec<(usize, TiledShape)>);
@@ -89,8 +132,9 @@ pub(crate) fn group_expert_rows(
     // Each grouping's equation and the index it goes in front of, inserted last to first afterwards.
     let mut groupings: Vec<(usize, Eqn)> = Vec::new();
     for ((ids, experts), members) in sites {
+        let member_eqns: Vec<&Eqn> = members.iter().map(|&(e, _)| &g.eqns()[e]).collect();
         let shapes: Vec<TiledShape> = members.iter().map(|&(_, shape)| shape).collect();
-        let Some(block) = block_of(&shapes) else {
+        let Some(block) = block_of(&member_eqns, &shapes) else {
             continue;
         };
         let rows = g.aval(ids).shape.first().copied().unwrap_or(0);

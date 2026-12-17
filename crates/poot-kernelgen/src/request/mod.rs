@@ -52,7 +52,11 @@ use crate::helpers::{BodyBudget, BodyLimits, BodySize, Layout, WeightLayout};
 use crate::matmul::{
     matmul_batched_accumulate_grid, matmul_batched_dt_grid, matmul_batched_epilogue_dt_grid,
 };
-use crate::packed::{PackedKernelSpec, packed_contraction, packed_kernel};
+use crate::packed::{
+    PackedKernelSpec, PackedQ8_1Contraction, QuantizeActivationQ8_1Spec, SiblingQ8_1Spec,
+    generate_packed_q8_1, generate_sibling_q8_1, packed_contraction, packed_kernel,
+    quantize_activation_q8_1_body,
+};
 use crate::reduce::reduce_last_dt;
 use crate::scan::{DeltaChunkSpec, ScanSpec, delta_chunk_body, scan_body};
 use crate::stable_rank::{StableRankSpec, stable_rank_body};

@@ -313,7 +313,7 @@ fn corpus() -> Vec<Row> {
             },
         },
         // No paged row: the indexer's block-key cache is refused under a paged layout (POOT-1148
-        // owns its paging granule), a typed refusal `qwen38::tests` pins.
+        // owns its paging granule), a typed refusal `qwen4exp::tests` pins.
         Row {
             name: "qwen35.decode",
             build: |_, cap| {

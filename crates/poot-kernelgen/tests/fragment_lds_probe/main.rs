@@ -87,6 +87,7 @@ impl Case {
             .flat_map(|&v| match spec.dtype {
                 WmmaDtype::F16 => poot_tensor::float::f32_to_f16(v).to_le_bytes(),
                 WmmaDtype::Bf16 => poot_tensor::float::f32_to_bf16(v).to_le_bytes(),
+                WmmaDtype::S8 => unreachable!("float LDS probe exercises F16/Bf16 only"),
             })
             .collect()
     }
@@ -259,6 +260,7 @@ fn nvptx_probes_lower_layouts_and_accept_element_access() {
         let mma_opcode = match dtype {
             WmmaDtype::F16 => "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32",
             WmmaDtype::Bf16 => "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32",
+            WmmaDtype::S8 => unreachable!("float LDS probe exercises F16/Bf16 only"),
         };
         for (i, spec) in portable_probes(dtype)
             .iter()
@@ -329,6 +331,7 @@ fn storage(dtype: WmmaDtype) -> BufferStorage {
     match dtype {
         WmmaDtype::F16 => BufferStorage::f16(),
         WmmaDtype::Bf16 => BufferStorage::bf16(),
+        WmmaDtype::S8 => unreachable!("float LDS probe exercises F16/Bf16 only"),
     }
 }
 

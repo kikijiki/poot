@@ -61,12 +61,12 @@ checkpoint-large	poot-llm	driver::text_checkpoint_tests::chat_template_checkpoin
 checkpoint-large	poot-llm::coherence	gptoss_20b_gguf_harmony_chat_template_renders
 checkpoint-large	poot-load::gguf_whole_file_plan	every_tensor_of_every_local_qwen4_gguf_maps_to_a_format
 checkpoint-large	poot-load::gguf_whole_file_plan	the_qwen4_35b_a3b_engram_and_f16_ple_conv_plan_from_the_real_shards
-checkpoint-large	poot-models	architectures::qwen38::tests::gguf::the_real_qwen4_35b_a3b_gguf_config_and_weights_map_without_reading_tensor_bytes
+checkpoint-large	poot-models	architectures::qwen4exp::tests::gguf::the_real_qwen4_35b_a3b_gguf_config_and_weights_map_without_reading_tensor_bytes
 npu-toolchain	poot-kernelgen::llc	aie_kernels_lower_to_aie2p_via_peano
 npu-toolchain	poot-npu::npu_artifact	a_real_driver_refuses_an_llc_that_is_not_its_peanos
 npu-toolchain	poot-npu::npu_artifact	a_real_peano_and_iron_toolchain_links_a_loadable_artifact
 real-dims-long	poot-eval	tests::selected_attention::the_definition_attends_over_the_selected_keys_at_32k_and_128k_real_dims
-real-dims-long	poot-models	architectures::qwen38::qsa::tests::the_32k_selection_matches_a_full_repool_real_dims
+real-dims-long	poot-models	architectures::qwen4exp::qsa::tests::the_32k_selection_matches_a_full_repool_real_dims
 regen-kernel-assets	pootc::import_run	regen_kernel_assets
 vpu-ttft	poot-npu-rows::vpu_split	the_splits_first_and_second_starts_are_timed_at_1088_positions
 vpu-ttft	poot-npu-rows::vpu_split	the_splits_time_to_first_token_is_recorded_beside_the_all_igpu_runs

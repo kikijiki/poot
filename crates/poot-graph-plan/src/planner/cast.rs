@@ -105,8 +105,8 @@ pub(super) fn plan(
                 (DType::F32, DType::BF16) => cast(CastSpec::F32ToBf16 { numel: out_numel })?,
                 (DType::F32, DType::F16) => cast(CastSpec::F32ToF16 { numel: out_numel })?,
                 (DType::F16, DType::F32) => cast(CastSpec::F16ToF32 { numel: out_numel })?,
-                // Card 1011: a BF16 const read only by packed readers is stored as packed `u32` lanes (the
-                // storage plan's `bf16_const_is_packed`), so the cast reads those lanes and widens in
+                // Card 1011: a BF16 const read only by packed readers is stored as packed `u32` lanes,
+                // so the cast reads those lanes and widens in
                 // register; no F32 copy of the const is uploaded. Any other BF16 source (a computed value,
                 // or a native-lane const) is the native two-byte cast.
                 (DType::BF16, DType::F32) if packed_source => Planned::imported(

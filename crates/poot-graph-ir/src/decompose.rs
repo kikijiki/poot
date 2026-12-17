@@ -292,6 +292,10 @@ pub fn decompose(
             None => return Ok(None),
         },
         OpKind::PackedContraction {
+            precision: OperandPrecision::QuantizedActivation(_),
+            ..
+        } => return Ok(None),
+        OpKind::PackedContraction {
             descriptor,
             rows: ContractionRows::Blocks(blocks),
             precision,
@@ -346,6 +350,7 @@ pub fn decompose(
         | OpKind::ScatterUpdate
         | OpKind::MatMul { .. }
         | OpKind::PackedDequant { .. }
+        | OpKind::QuantizeActivationQ8_1
         | OpKind::PackedRowGather { .. }
         | OpKind::ArgTopK { .. }
         | OpKind::ExpertGroup { .. }
@@ -594,9 +599,27 @@ fn sibling_contraction(
                 let Some(&descriptor) = descriptors.get(s) else {
                     return Ok(None);
                 };
-                Ok(Some(packed_contraction(
-                    b, descriptor, 1, activation, weights, precision,
-                )?))
+                if matches!(precision, OperandPrecision::QuantizedActivation(_)) {
+                    let mut plan = b.append_plan(0)?;
+                    let mut ops = Vec::with_capacity(1 + weights.len());
+                    ops.push(Atom::Value(activation.id()));
+                    ops.extend(weights.iter().map(|w| Atom::Value(w.id())));
+                    let res = plan.equation(
+                        OpKind::PackedContraction {
+                            descriptor,
+                            rows: ContractionRows::Blocks(1),
+                            precision,
+                        },
+                        ops,
+                    )?;
+                    plan.declare_result(res)?;
+                    let mut prepared = b.preflight_append(plan)?;
+                    Ok(Some(b.commit_append(&mut prepared)?))
+                } else {
+                    Ok(Some(packed_contraction(
+                        b, descriptor, 1, activation, weights, precision,
+                    )?))
+                }
             }
         }
     };
@@ -733,10 +756,11 @@ pub(crate) mod tests {
             OpKind::SideOutput { .. } => 36,
             OpKind::StableRank(_) => 37,
             OpKind::SiblingContraction { .. } => 38,
+            OpKind::QuantizeActivationQ8_1 => 39,
         }
     }
 
-    pub(crate) const VARIANTS: usize = 39;
+    pub(crate) const VARIANTS: usize = 40;
 
     /// The epilogue region `(head + bias) + residual`: local 0 the head result, 1 the bias, 2 the residual.
     fn bias_residual_region() -> FusedRegion {
@@ -924,6 +948,26 @@ pub(crate) mod tests {
                 },
                 with_sources(vec![f32(&[2, 3, 32])], false),
             ),
+            (
+                OpKind::PackedContraction {
+                    descriptor: PackedWeight::try_new(WeightFormat::Q4_0, [4, 32]).unwrap(),
+                    rows: ContractionRows::Blocks(1),
+                    precision: crate::precision::OperandPrecision::QuantizedActivation(
+                        crate::precision::ActivationQuant::Q8_1,
+                    ),
+                },
+                {
+                    let q4 = PackedWeight::try_new(WeightFormat::Q4_0, [4, 32]).unwrap();
+                    let mut ops = vec![typed(&[2, crate::precision::q8_1_row_words(32)], i32)];
+                    ops.extend(
+                        packed_source_constants("q4", q4)
+                            .into_iter()
+                            .map(|(_, ty)| ty),
+                    );
+                    ops
+                },
+            ),
+            (OpKind::QuantizeActivationQ8_1, vec![f32(&[2, 32])]),
             (
                 OpKind::PackedRowGather { descriptor: packed },
                 with_sources(vec![typed(&[2], i32)], true),

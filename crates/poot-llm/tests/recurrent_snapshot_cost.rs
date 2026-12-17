@@ -206,7 +206,7 @@ fn identity_rows(rows: usize) -> Vec<(SlotKey, HostTensor)> {
     )]
 }
 
-/// `live_i` and `shadow_i` for each recurrent value, in that interleaved order: snapshot copies live
+/// Live and shadow state pairs for each recurrent value, in interleaved order: snapshot copies live
 /// into the shadow, restore copies the shadow back into live. The untouched side is its own state
 /// output (an alias, no copy).
 fn copy_graph(state: &[Carried], rows: usize, restore: bool) -> Graph {

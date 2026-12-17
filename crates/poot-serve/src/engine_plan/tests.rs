@@ -950,7 +950,7 @@ fn every_candidates_planned_bytes_equal_a_real_preparation_without_reading_weigh
 /// shape exists five times and the adjusted heads carry the sampler's history pool (`State` grew by 128, 64 and 32 bytes at
 /// four, two and one rows: `[sequences, 2, vocabulary]` words).
 /// POOT-1403 runs every dense `M > 1` contraction on the shape-generic register-tiled body, whose shape rides in a
-/// five-word metadata buffer per dispatch where the deleted tiled GEMM baked it: `Meta` 5264 -> 16464 at four and two
+/// five-word metadata buffer per dispatch: `Meta` 5264 -> 16464 at four and two
 /// rows, 6144 -> 15144 at one. Its indexed (routed-expert) contractions run the same body inside an expert walk, whose
 /// metadata adds the tile offset and the expert count to the old segmented body's words: 16464 -> 16884 at four and
 /// two rows, 15144 -> 15564 at one.

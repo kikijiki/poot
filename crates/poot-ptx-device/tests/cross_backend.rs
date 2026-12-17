@@ -1167,14 +1167,13 @@ fn sample_token_topp_nucleus_ptx_matches_cpu() {
 /// Card 677 SC-001, PTX leg: `OpKind::SampleToken { rule: GumbelTopKTopP }` with top-p the ONLY
 /// active truncation (`top_k = 0`, min-p disabled via `floor_offset = -inf`) must still truncate on
 /// PTX/NVIDIA, matching the CPU oracle bit for bit. Same fixture as the wgpu/ROCm siblings
-/// (`sample_token_gumbel_topp_only_excludes_untruncated_winner_cross_backend`/`_rocm_matches_cpu`):
+/// (`sample_token_gumbel_topp_only_excludes_untruncated_winner_cross_backend` and
+/// `sample_token_gumbel_topp_only_excludes_untruncated_winner_rocm_matches_cpu`):
 /// logits 3 and 6 tied at the row max (10.0); logit 2 sits just below (9.0) but carries a noise boost
 /// (20.0) that makes it the Gumbel-max winner of the UNTRUNCATED row. `top_p = 0.7` gives the tied
 /// pair about 84% of the mass (2 / (2 + e^-1)), above the 0.7 threshold, excluding the decoy.
-/// Found by card 551b's review: `poot-eval`'s `sample_one_row` used to start this bisection's floor
-/// at `-inf` whenever neither min-p nor top-k had already raised it, pinning it (`(-inf + finite) *
-/// 0.5 == -inf`) and silently disabling top-p everywhere, including this device kernel's own oracle
-/// comparison.
+/// Guards against starting the bisection floor at `-inf` when neither min-p nor top-k raises it
+/// (`(-inf + finite) * 0.5 == -inf`), which would disable top-p.
 #[test]
 fn sample_token_gumbel_topp_only_excludes_untruncated_winner_ptx_matches_cpu() {
     use poot_graph_ir::Slot;
@@ -1261,11 +1260,10 @@ fn i32_table_gather_is_exact_beyond_f32_ptx() {
     fixture::check("ptx", &got).unwrap();
 }
 
-// `i32_slot_gather_variants_compiled_match_cpu_bit_exact_ptx` (spike 562 F-9, card 643) is not ported to
-// the executor contract: its Dus/CastDus variants seed carried state with specific non-zero bytes
-// before the one run (`I32SlotGatherVariant::state()`), but `poot_executor::Device`/`Executor` has no
-// "seed a state buffer with bytes" primitive - `Engine`'s state is always zero at first declaration
-// (Z5), and the only way to make it non-zero is to run a real donating/committing step first. Building
+// Note (spike 562 F-9, card 643): the Dus/CastDus I32 slot-gather variants require seeding carried
+// state with non-zero bytes before the first run (`I32SlotGatherVariant::state()`), while
+// `poot_executor::Device`/`Executor` always zero-seeds state at first declaration (Z5), so only
+// zero-seeded variants run through the executor contract here. Building
 // a generic priming entry for that is more than this card's scope. The bug class itself (an I32
 // `Slot::Pos` value that is both a Gather index and feeds another use) is still covered cross-backend by
 // `i32_slot_gather_variants_compiled_match_cpu_bit_exact` on wgpu/ROCm (`poot_executor_parity::

@@ -5,8 +5,7 @@
 //! `packed_row_gather:{format}`) names two bodies. On wgpu a key-only hit dispatched the narrow
 //! module over the wide grid and wrote a quarter of the output. PTX is not exposed to that failure:
 //! an NVPTX module declares no `.reqntid`, each launch takes its block size from the requested
-//! body, and the kernel indexes by the runtime block size, so a key-only hit still covers the grid
-//! (PTX batch 10 row 4: the key-only mutation of `cached_kernel` stays green here by design).
+//! body, and the kernel indexes by the runtime block size, so a key-only cache hit still covers the grid.
 //!
 //! Each row runs the small shape, then the large one, in one executor, and compares every element of
 //! the large output with the oracle decoder, so a PTX tier or launch change that loses coverage

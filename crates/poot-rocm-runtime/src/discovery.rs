@@ -50,9 +50,8 @@ impl GpuPicker<'_> {
             // HSA_AGENT_INFO_FEATURE (a feature bitmask) for device type.
             //
             // A non-zero status returned from this callback becomes `hsa_iterate_agents`' own return value
-            // (the sample ~/refs/ROCR-Runtime/samples/common/hsa_rsrc_factory.cpp::get_gpu_agent always
-            // returns SUCCESS and collects). Follow that: always return SUCCESS and pick the first GPU after
-            // iteration completes.
+            // (ROCr's own GPU agent enumeration sample always returns SUCCESS and collects). Follow that: always
+            // return SUCCESS and pick the first GPU after iteration completes.
             let mut dev_type: u32 = 0;
             if check((self.funcs.hsa_agent_get_info)(
                 agent,
@@ -185,7 +184,7 @@ pub(crate) unsafe fn agent_name(funcs: &Funcs, agent: hsa_agent_t) -> Result<Str
 /// The module contract: `funcs` belongs to an initialized runtime.
 pub(crate) unsafe fn runtime_version(funcs: &Funcs) -> Result<(u16, u16), RocmError> {
     let (mut major, mut minor) = (0u16, 0u16);
-    // SAFETY: `HSA_SYSTEM_INFO_VERSION_MAJOR` and `_MINOR` each write one `uint16_t`.
+    // SAFETY: `HSA_SYSTEM_INFO_VERSION_MAJOR` and `HSA_SYSTEM_INFO_VERSION_MINOR` each write one `uint16_t`.
     unsafe {
         check((funcs.hsa_system_get_info)(
             bindings::HSA_SYSTEM_INFO_VERSION_MAJOR,

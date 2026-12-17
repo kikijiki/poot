@@ -1,9 +1,5 @@
 //! Card 533 acceptance: the optimizer is generic over the validation channel and its I32 fused regions
-//! evaluate on the one walk, bit for bit against the unoptimized graph.
-//!
-//! Card 626: moved here from `poot-eval/src/tests/exact_i32.rs`'s `card533_tests` module with the
-//! passes themselves - poot-eval must never depend on poot-graph-plan (its own architecture test);
-//! this crate already dev-depends on poot-eval, so an integration test here can drive both.
+//! evaluate on the unified walk, bit for bit against the unoptimized graph.
 
 use std::collections::HashMap;
 
@@ -127,11 +123,10 @@ fn optimized_exact_i32_region_matches_the_unoptimized_graph() {
 }
 
 /// SC-001 (pack form): the fused arm replays a `fuse_i32_pack_concat` region, whose leaves arrive as
-/// `PackLane`s of one packed input and whose output is a last-axis concatenation. The unoptimized
-/// graph is evaluated on the dense walk (no standalone `Slice` admits an exact I32 carrier), the
-/// optimized one through the same one walk.
+/// `PackLane`s of one packed input and whose output is a last-axis concatenation. Both the
+/// unoptimized and optimized graphs evaluate through the same one walk.
 ///
-/// Mutation: drop the `PackLane` arm in `fused_operand_words`; the optimized graph fails with
+/// Mutation: drop the `PackLane` arm when reading fused I32 operands; the optimized graph fails with
 /// "exact-I32 fused operand storage" and this test goes red.
 #[test]
 fn exact_i32_pack_region_replays_its_concat() {

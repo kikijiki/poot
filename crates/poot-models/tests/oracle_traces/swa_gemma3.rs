@@ -1,6 +1,6 @@
-//! Gemma 3's per-layer global/local mask selection and Gemma 2's softcap config wiring, traced through the
-//! registry's dense family and evaluated on the CPU oracle. (Moved from `poot-eval/src/tests/swa_gemma3.rs`;
-//! the windowed-mask arithmetic rows stay with the oracle.)
+//! Gemma 3's per-layer global/local mask selection and Gemma 2's softcap config wiring, traced
+//! through the registry's dense family and evaluated on the CPU oracle. The windowed-mask arithmetic
+//! rows live in `poot-eval`.
 
 use poot_eval::{EvalOptions, Value};
 use poot_graph_ir::ValueId;
@@ -111,10 +111,9 @@ fn gemma3_prefill_logits(
         .to_vec()
 }
 
-/// Card 151 Part 2 (updated for card 550 and POOT-1015): gemma3's per-layer global/local mask split through
-/// `Model::trace` of the registry's Gemma 3. Tests the family's selection, not the windowed-mask arithmetic
-/// (`swa_windowed_mask_eval_oracle_correctness` and poot-llm's `mask_tests`): a global layer's mask must always
-/// be the unwindowed causal mask, a local layer's always the windowed one, never swapped or shared. Both masks are
+/// Card 151 Part 2 (Card 550, POOT-1015): Gemma 3's per-layer global/local mask split through
+/// `Model::trace` of the registry's Gemma 3. Tests the family's selection (not the windowed-mask
+/// arithmetic tested in `poot-eval`): a global layer's mask must always be the unwindowed causal mask, a local layer's always the windowed one, never swapped or shared. Both masks are
 /// in-graph computations over `Slot::Pos`, so this drives the selection by varying `sliding_window` (the only knob
 /// that can change the local mask's content).
 ///

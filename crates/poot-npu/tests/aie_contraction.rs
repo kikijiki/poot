@@ -766,7 +766,7 @@ fn a_narrowed_contraction_runs_on_the_matrix_unit_and_meets_its_contract() {
 ///
 /// Mutation: drop the four-loop repeat bound in `validate_shim_transfer`: the planner puts the last shape on
 /// one tile in 128 runs of four loops, and the row fails on its tiling. Mutation: give `A` the unblocked layout
-/// (the scalar program's `A` window under the matrix unit in `operand_windows`): the core reads `A` row-major
+/// (the scalar program's `A` window under the matrix unit): the core reads `A` row-major
 /// as blocks and every case is outside its contract.
 #[test]
 fn a_matrix_unit_contraction_keeps_its_four_loop_transfers_within_the_shims_repeats() {
@@ -1344,7 +1344,7 @@ fn model_shape_batched_runtime_f32_attention_contractions_run_on_the_npu() {
 /// fragment rows (`M = 6` with full 4-row block + 2-row tail, both single-step and carried `k_steps > 1`, plus
 /// chunked `x @ x` self-product) run on XDNA2 and meet their numerical contracts against the CPU oracle.
 ///
-/// Mutation: omit the tail-row emission (`emit_tail`) in `fragment.rs`; rows 4 and 5 of `M = 6` stay garbage
+/// Mutation: omit the tail-row emission in `fragment.rs`; rows 4 and 5 of `M = 6` stay garbage
 /// and fail `worst <= 1.0`.
 #[test]
 fn model_shape_m_splitting_and_tail_rows_run_on_the_npu() {

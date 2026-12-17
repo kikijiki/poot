@@ -83,28 +83,17 @@ engines = [
   { framework = "llamacpp", backend = "rocm" },
 ]
 
-# gpt-oss-20b: poot cannot load its MXFP4 weights yet (a poot feature gap, tracked by a card): the poot cells are
-# not run; the llama.cpp reference is still measured.
 [[group]]
 machine = "strix-halo"
 scenario = "decode-curve"
-status = "not-run"
-reason = "gpt-oss-20b is skipped for the benchmarks until poot can load MXFP4: a llama.cpp-only row compares nothing"
-models = ["gpt-oss-20b"]
-engines = [
-  { framework = "llamacpp", backend = "vulkan" },
-]
-
-[[group]]
-machine = "strix-halo"
-scenario = "decode-curve"
-status = "not-run"
-reason = "poot cannot load gpt-oss-20b's MXFP4 weights yet (unsupported MXFP4 load); skipped for the benchmarks until poot supports it"
+status = "pending"
 models = ["gpt-oss-20b"]
 engines = [
   { framework = "poot", backend = "wgpu" },
   { framework = "poot", backend = "vulkan" },
   { framework = "poot", backend = "rocm" },
+  { framework = "llamacpp", backend = "vulkan" },
+  { framework = "llamacpp", backend = "rocm" },
 ]
 
 # The large rows. The same-backend pair is poot ROCm <-> llama.cpp ROCm (HIP, benchmarks/nix/llamacpp-hip.nix); the
@@ -165,21 +154,10 @@ engines = [
 [[group]]
 machine = "nvidia-rtx-pro-6000"
 scenario = "decode-curve"
-status = "not-run"
-reason = "gpt-oss-20b is removed from the benchmarks and the website (owner, 2026-10-24); a llama.cpp-only row compares nothing"
-models = ["gpt-oss-20b"]
-engines = [
-  { framework = "llamacpp", backend = "cuda" },
-]
-
-[[group]]
-machine = "nvidia-rtx-pro-6000"
-scenario = "decode-curve"
-status = "not-run"
-reason = "poot cannot load gpt-oss-20b's MXFP4 weights yet (unsupported MXFP4 load); skipped for the benchmarks until poot supports it"
 models = ["gpt-oss-20b"]
 engines = [
   { framework = "poot", backend = "ptx" },
+  { framework = "llamacpp", backend = "cuda" },
 ]
 
 [[group]]
@@ -195,9 +173,18 @@ engines = [
 [[group]]
 machine = "nvidia-rtx-pro-6000"
 scenario = "decode-curve-large"
-status = "pending"
 models = ["qwen4-35b-a3b-q6"]
 engines = [
   { framework = "poot", backend = "ptx" },
+]
+
+# Baked benchmark image builds llama.cpp v0.4.1, which fails to load Qwen4-35B-A3B-UD-Q6_K_XL
+# (qwen4exp); keep pending until the benchmark image is rebuilt on llama.cpp v0.6.0+.
+[[group]]
+machine = "nvidia-rtx-pro-6000"
+scenario = "decode-curve-large"
+status = "pending"
+models = ["qwen4-35b-a3b-q6"]
+engines = [
   { framework = "llamacpp", backend = "cuda" },
 ]

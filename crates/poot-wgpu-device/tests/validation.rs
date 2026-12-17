@@ -28,9 +28,7 @@ fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
     GPU.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Compile `g` (already `Graph`-typed, its own validations intact - unlike this
-/// file's other migrated helpers, this one must NOT route through a `with_validations(Vec::new())`
-/// type-coercion step, which would silently strip the very validations under test) for `target`.
+/// Compile `g` (already `Graph`-typed, preserving its validations) for `target`.
 fn staged(g: &Graph, target: Target) -> StagedProgram {
     poot_graph_plan::test_support::compile_single(
         g,
@@ -133,11 +131,9 @@ fn split_consts_and_slots(
     (builder.build(), slots)
 }
 
-/// The contract's analogue of this file's old `gpu_failure`: unwraps an `ExecError::Validation`
-/// packet failure into the same [`ExecutionValidationFailure`] the CPU oracle raises -
-/// `poot_graph_ir::ValidationPacketError::Failure` wraps the identical struct
-/// (`poot_executor`'s contract reuses `poot-graph-ir`'s validation types unchanged), so this stays a
-/// precise lane-for-lane comparison, not a coarse "an error happened" check.
+/// Unwraps an `ExecError::Validation` packet failure into the same [`ExecutionValidationFailure`]
+/// the CPU oracle raises (`poot_graph_ir::ValidationPacketError::Failure` wraps the identical struct),
+/// keeping a precise lane-for-lane comparison.
 fn contract_failure<T>(result: Result<T, ExecError>) -> ExecutionValidationFailure {
     match result {
         Err(ExecError::Validation(packet)) => match *packet {
@@ -425,8 +421,8 @@ fn state_probe_graph(name: &str, aval: TensorType) -> Graph {
 }
 
 /// The same prefill entry, with a canonical witness: a poisoned step fails exactly as the CPU oracle does.
-/// Zero-seeded state is now the contract's own job (automatic on first use, Card 546b), not an explicit
-/// seed upload as the deleted `run_resident_kv` needed; two independent executables give the "seeded" and "poisoned" steps
+/// Zero-seeded state is the executor contract's job (automatic on first use, Card 546b);
+/// two independent executables give the "seeded" and "poisoned" steps
 /// each a fresh zero state, since a second `add_entry` on the SAME executable would bind the identical
 /// "accumulator" state by name and inherit the first step's already-advanced value instead.
 #[test]

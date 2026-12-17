@@ -235,7 +235,7 @@ mod tests {
     /// a whole word, so a width that is not a multiple of four starts the next row in the next word, and the
     /// byte count is the word count `BufferStorage::device_elems` sizes the buffer with.
     ///
-    /// Mutation: pad to `width` instead of `width.div_ceil(4) * 4` in `row_padded_words`; rows 2 and 3 move
+    /// Mutation: pad to `width` instead of `width.div_ceil(4) * 4` in `Encoding::RowPaddedWords`; rows 2 and 3 move
     /// and this row goes red.
     #[test]
     fn an_e4m3_table_pads_each_row_to_a_whole_word() {

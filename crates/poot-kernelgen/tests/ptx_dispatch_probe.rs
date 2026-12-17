@@ -249,7 +249,7 @@ fn attention_leading_true_inf_mask_dispatches_and_matches_cpu_on_ptx() {
 
 /// The fixture bank on real PTX, each row with more keys than lanes so lanes walk several keys and the
 /// running state is rescaled between them: Llama GQA decode at `B = 1` and `B = 4` (D = 64, 64 lanes over 200
-/// keys), D = 512 decode (16 lanes over 96 keys, the head width SPIR-V used to refuse), a softcapped Gemma-style
+/// keys), D = 512 decode (16 lanes over 96 keys), a softcapped Gemma-style
 /// prefill (D = 128, 64 lanes over 100 rows), and an ALiBi per-head-mask decode. Each against the textbook
 /// two-pass attention.
 #[test]

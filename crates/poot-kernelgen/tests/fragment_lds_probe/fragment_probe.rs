@@ -108,6 +108,7 @@ impl FragmentProbe {
         let operand_ty = match dtype {
             WmmaDtype::F16 => Ty::F16,
             WmmaDtype::Bf16 => Ty::BF16,
+            WmmaDtype::S8 => Ty::U32,
         };
         let locals = vec![
             ld(Ty::Unit, false),                               // 0

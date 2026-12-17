@@ -1,5 +1,5 @@
 //! POOT-1038 acceptance on ROCm, kept as the standing proof that a routed-expert prefill needs no guard: the
-//! qwen38 routed-expert prefill compiles through the full pipeline and completes on the live device, with
+//! qwen4exp routed-expert prefill compiles through the full pipeline and completes on the live device, with
 //! the CPU oracle's logits. The backend-parameterized body lives in
 //! `poot_model_rows::routed_prefill_unguarded`.
 

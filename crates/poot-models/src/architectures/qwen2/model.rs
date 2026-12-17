@@ -116,8 +116,7 @@ impl StandardFamily for Qwen25VlText {
     /// field: another model type (Qwen2-VL included), a checkpoint without QKV bias, a head width
     /// other than `hidden_size / num_attention_heads`, a partial rotary, and a `mrope_section` that
     /// is not three widths covering the rotary pairs exactly. The tower is HF-only (a GGUF config is
-    /// refused at `model_type`), and the old convention's `qk_norm=false` half has no analogue to
-    /// check: the qwen2 body holds no q/k norm tensors.
+    /// refused at `model_type`); the qwen2 body holds no q/k norm tensors.
     fn configure(raw: &RawConfig<'_>) -> Result<StandardParams, ModelError> {
         let fields = Fields::new(raw, VL_FAMILY);
         let RawConfig::HfJson {
@@ -345,10 +344,9 @@ mod tests {
         );
     }
 
-    /// SC-002: on the fixture, the new body gives the top-five logits recorded from the legacy
-    /// `trace_prefill_kv` and `trace_decode_kv_masked` at the base commit `bbd5c3232` (last prefill
-    /// position and three decode steps; token ids exact, logits tier 2). Mutation: change the
-    /// RMSNorm epsilon in the new body; red.
+    /// SC-002: on the fixture, the traced body gives the recorded reference top-five logits
+    /// (last prefill position and three decode steps; token ids exact, logits tier 2). Mutation:
+    /// change the RMSNorm epsilon in the body; red.
     #[test]
     fn the_one_body_matches_the_recorded_legacy_logits() {
         let fx = fixture();
@@ -550,7 +548,7 @@ mod tests {
     }
 
     /// SC-005: a malformed qwen2 config is a typed config error naming the field, never a panic
-    /// (the legacy tracer divides by the zero head count and panics on it).
+    /// (e.g., zero head count must not divide by zero).
     #[test]
     fn a_malformed_config_is_a_typed_error_naming_the_field() {
         let cases: &[(&str, serde_json::Value, &str, ConfigReason)] = &[

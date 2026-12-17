@@ -391,7 +391,7 @@ fn rewrite_rvalue(rv: &mut Rvalue, aliases: &HashMap<u32, Place>) {
             rewrite_operand(a, aliases);
             rewrite_operand(b, aliases);
         }
-        Rvalue::MulAdd(a, b, c) => {
+        Rvalue::MulAdd(a, b, c) | Rvalue::Dot4I8Signed { a, b, acc: c } => {
             rewrite_operand(a, aliases);
             rewrite_operand(b, aliases);
             rewrite_operand(c, aliases);
@@ -467,6 +467,11 @@ fn rewrite_statement(s: &mut Statement, aliases: &HashMap<u32, Place>) {
         // WMMA (spec 025) is hand-built in kernelgen, never produced by MIR lowering; the tile place is rewritten for completeness (fragment locals are not aliases).
         Statement::WmmaLoad { tile, .. } | Statement::WmmaStore { tile, .. } => {
             rewrite_place(tile, aliases)
+        }
+        Statement::WmmaPackS8 { words, .. } => {
+            for word in words.iter_mut() {
+                rewrite_operand(word, aliases);
+            }
         }
         Statement::WmmaMma { .. }
         | Statement::WmmaStoreLds { .. }

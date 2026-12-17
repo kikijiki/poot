@@ -1,8 +1,8 @@
-//! A bounds-guard branch inside a loop that also holds a workgroup barrier
-//! ([[barrier-in-loop-crashes-spirv]]); this shape used to make llc emit invalid IR and SIGSEGV/hang RADV.
-//! Two fixes cover it: the structurization pass gives the in-loop selection a dedicated merge block, and
-//! the SPIR-V barrier-semantics post-process rewrites OpControlBarrier from SequentiallyConsistent
-//! (Vulkan-illegal) to AcquireRelease|WorkgroupMemory. Regression guard: must emit valid Vulkan SPIR-V.
+//! A bounds-guard branch inside a loop that also holds a workgroup barrier.
+//! Two passes make it valid Vulkan SPIR-V: the structurization pass gives the in-loop selection a dedicated
+//! merge block, and the SPIR-V barrier-semantics post-process rewrites OpControlBarrier from
+//! SequentiallyConsistent (Vulkan-illegal) to AcquireRelease|WorkgroupMemory. Regression guard: must emit
+//! valid Vulkan SPIR-V.
 #![crate_type = "lib"]
 use poot_kernel_attr::kernel;
 use poot_kernel_intrinsics::{local_index_x, wg_read, wg_write, workgroup_barrier};

@@ -700,6 +700,12 @@ impl<'a> Emitter<'a> {
             } => self.emit_wmma_load_lds(
                 *role, *dtype, *shape, *array, base, *major, *stride, *dst, w,
             ),
+            Statement::WmmaPackS8 {
+                which,
+                layout,
+                words,
+                dst,
+            } => self.emit_wmma_pack_s8(*which, *layout, words, *dst, w),
             Statement::WmmaElemRead { src, idx, dst } => {
                 self.emit_wmma_elem_read(*src, *idx, *dst, w)
             }

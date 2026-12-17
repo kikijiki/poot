@@ -55,7 +55,7 @@ pub struct I32SlotGatherVariant {
     cache: Vec<f32>,
 }
 
-/// The three spike-562 `slot_gather_plus_other_use` variants (v0, v1, v2).
+/// The three spike-562 I32 slot-gather + second-use variants (v0, v1, v2).
 fn i32_slot_gather_variants() -> Vec<I32SlotGatherVariant> {
     [
         ("slot_gather_plus_cast_v0", Use::Cast),

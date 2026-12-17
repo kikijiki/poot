@@ -731,7 +731,7 @@ fn causal_conv1d_decode_fuzz_matches_reference() {
 
 #[test]
 fn causal_conv1d_decode_batch_generalizes_from_batch1() {
-    // card 188: `causal_conv1d_decode` used to hardcode a batch=1 reshape, which would panic at trace time for B>1.
+    // card 188: `causal_conv1d_decode` generalizes across arbitrary batch sizes B >= 1.
     // (a) B=1 matches a from-scratch hand-computed causal-conv reference.
     // (b) B=3, with distinct nonzero starting caches and distinct input sequences in ONE batched call, gives per row
     //     exactly the B=1 result for that row (no cross-row leakage from the `wk` broadcast multiply) and exactly the
@@ -1974,7 +1974,7 @@ fn linear_attention_layer_decode_loop_matches_prefill() {
 #[test]
 fn linear_attention_decode_loop_matches_prefill() {
     // card 038: the recurrent state S carried step by step through the State mechanism (`finish_with_state` /
-    // `eval_with_state`, the captured-graph-replay path) must give the same per-token outputs as the parallel prefill.
+    // `eval`, the captured-graph-replay path) must give the same per-token outputs as the parallel prefill.
     // Exercises State with a matrix state [1,Hq,D_k,D_v]. L=5, GQA Hq=2/Hkv=1, D_k=3, D_v=4, decay=0.8.
     let (l, hq, hkv, dk, dv) = (5usize, 2usize, 1usize, 3usize, 4usize);
     let n_rep = hq / hkv;

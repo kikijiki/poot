@@ -1725,7 +1725,7 @@ fn attn_scores_v_gemv_lds_matches_naive_batched_matmul() {
     // data (GPU vs GPU, so a misreading of the batched-matmul semantics can't hide in two independent references).
     //
     // hq = 12 stands in for Hq after GQA's repeat_kv expanded Hkv=4 (n_rep=3); both operands have matching Hq rows
-    // (no GQA math inside the kernel, see attn_scores_v_gemv_lds / is_decode_attn_gemv). cap=300 is not a multiple
+    // (no GQA math inside the kernel, see attn_scores_v_gemv_lds / is_decode_attn_gemv_in). cap=300 is not a multiple
     // of w=128 (300 = 2*128 + 44). d=64 is a plausible head dim.
     let (w, hq, cap, d) = (128usize, 12usize, 300usize, 64usize);
     let rows = hq; // batch = 1
@@ -1781,7 +1781,7 @@ fn attn_scores_v_gemv_lds_matches_naive_batched_matmul() {
         KernelBuffer::write_f32(rows * d),
     ];
     // threads = [x_groups*w, 1, 1]; Context divides by the kernel's baked wg [w,1,1] -> x_groups workgroups
-    // on X, matching dispatch_grid's is_decode_attn_gemv arm in poot-graph-plan.
+    // on X, matching the decode-attention GEMV launch in poot-graph-plan.
     ctx.dispatch(
         "test",
         &spv_bytes,

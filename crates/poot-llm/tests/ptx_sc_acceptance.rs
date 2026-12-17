@@ -950,7 +950,7 @@ fn sc009_failure_injection_aborts_once_and_retains_other_executables_ptx() {
 /// Forwards every `Device` call to a real `PtxDevice`, except `synchronize`, which fails exactly
 /// once while `armed` is set (shared across the wrapper's clones via `Rc<Cell<_>>`, so a test can
 /// arm it after the device has already been moved into an `Engine`). The real CR30 "non-fault
-/// synchronize failure" path (card 549 F4, SC-010/SC-011 moved from 546a): a simulated device
+/// synchronize failure" path (card 549 F4, SC-010/SC-011): a simulated device
 /// timeout right after a real `dispatch`/`replay` already ran, so `Engine::step` marks the
 /// executable `NeedsReset` over a genuinely pending resource, not a contrived one.
 struct FaultyOnceSyncDevice {
@@ -1159,8 +1159,8 @@ fn sc010_sc011_fixture() -> Option<(
 
 /// SC-010: an executable `unload`ed while `NeedsReset` (completion of its last transaction not
 /// proven - here, a real injected synchronize failure right after a real replay) retains its
-/// buffers, modules and events rather than dropping them with the handle (moved from Card 546a,,
-/// F4) - driven through `Engine::unload` and the 547a memory counters, not
+/// buffers, modules and events rather than dropping them with the handle (Card 549 F4) -
+/// driven through `Engine::unload` and the 547a memory counters, not
 /// `PtxContext` directly.
 ///
 /// MUTATION (recorded here, never left in the tree): in `Executables::unload`
@@ -1182,8 +1182,7 @@ fn sc010_engine_unload_retains_a_needs_reset_executables_buffers_ptx() {
 
 /// SC-011: once completion is proven for the removed executable - here, by a real successful
 /// `synchronize()` on the *same* device/native queue, from stepping the sibling `exe_ok` - its
-/// unique role-counter allocations finally release (moved from Card 546a,
-/// F4). Shares SC-010's fixture and mutation.
+/// unique role-counter allocations finally release (Card 549 F4). Shares SC-010's fixture and mutation.
 ///
 /// MUTATION: shares SC-010's `Engine::unload` edit above. Result: RED - `after_unload` (already 0
 /// under the mutation) is not strictly less than `after_drain` (also 0 - nothing was ever retained

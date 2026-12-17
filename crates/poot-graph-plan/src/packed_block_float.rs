@@ -178,11 +178,8 @@ mod packed_lowering_tests {
         );
     }
 
-    /// Card 542b: `admits_blocks` widens 542a's block-32-only predicate to every block-storage
-    /// descriptor, so a K-quant super-block format (`SubScale`/`SubMin` sub-factors) is now admitted
-    /// against the real table on every backend and op, the opposite of 542a's own
-    /// `the_real_table_refuses_a_format_admits_blocks_declines` (superseded: it asserted the pre-542b
-    /// refusal this row now proves lifted).
+    /// Card 542b: `admits_blocks` admits every block-storage descriptor, so a K-quant super-block
+    /// format (`SubScale`/`SubMin` sub-factors) is admitted against the real table on every backend and op.
     #[test]
     fn the_real_table_now_admits_a_kquant_format_on_every_backend() {
         let weight = PackedWeight::try_new(WeightFormat::Q4_K, [4, 256]).unwrap();
@@ -291,12 +288,9 @@ mod packed_lowering_tests {
     }
 
     /// Card 542d, ADR-0104: whether a format executes is decided here, at planning, never by a
-    /// loader-side registry. An unregistered-but-described format (`E4m3PerChannel` - never one of
-    /// the four `PackedLinearFormat` cells card 542d deleted) has a descriptor (so `admits_planar`
-    /// would admit it for `Contraction`), but `RowGather` stays block-only, so it is refused here by
-    /// name, a typed `Refusal`, not a panic - the same shape as
-    /// `the_real_table_does_not_admit_a_planar_format_for_row_gather` above, for a format that was
-    /// never registered at all.
+    /// loader-side registry. `E4m3PerChannel` has a planar descriptor (so `admits_planar` admits it
+    /// for `Contraction`), while `RowGather` stays block-only and refuses it by name with a typed
+    /// `Refusal`, matching `the_real_table_does_not_admit_a_planar_format_for_row_gather` above.
     #[test]
     fn an_unregistered_planar_format_is_refused_at_planning_by_name_not_a_panic() {
         let format = WeightFormat::E4m3PerChannel {

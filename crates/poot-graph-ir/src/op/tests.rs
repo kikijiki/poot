@@ -2046,3 +2046,159 @@ fn random_uniform_output_is_seed_shape_plus_cols() {
         .unwrap();
     assert_eq!(out, TensorType::new(vec![3, 5], DType::F32));
 }
+
+/// Every non-packed op that carries `OperandPrecision` must reject
+/// `OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1)` in `OpKind::infer` with a typed
+/// `ShapeError`.
+#[test]
+fn non_packed_ops_reject_quantized_activation_precision() {
+    let q8_1 = OperandPrecision::QuantizedActivation(crate::ActivationQuant::Q8_1);
+    let assert_precision_op = |expected_op: &'static str, res: Result<TensorType, ShapeError>| {
+        assert_eq!(
+            res,
+            Err(ShapeError::PrecisionOp {
+                op: expected_op,
+                precision: q8_1,
+            }),
+            "{expected_op}: {res:?}"
+        );
+    };
+
+    // MatMul
+    assert_precision_op(
+        "MatMul",
+        OpKind::MatMul { precision: q8_1 }.infer(&[f(&[2, 32]), f(&[32, 4])]),
+    );
+
+    // DenseContraction
+    assert_precision_op(
+        "DenseContraction",
+        OpKind::DenseContraction {
+            weight: DType::BF16,
+            precision: q8_1,
+        }
+        .infer(&[f(&[2, 32]), TensorType::new(vec![4, 32], DType::BF16)]),
+    );
+
+    // GroupedDenseContraction
+    assert_precision_op(
+        "GroupedDenseContraction",
+        OpKind::GroupedDenseContraction {
+            weight: DType::BF16,
+            groups: 2,
+            precision: q8_1,
+        }
+        .infer(&[f(&[2, 3, 32]), TensorType::new(vec![8, 32], DType::BF16)]),
+    );
+
+    // IndexedMatMul
+    assert_precision_op(
+        "IndexedMatMul",
+        OpKind::IndexedMatMul {
+            rows: ExpertRows::PerRow,
+            precision: q8_1,
+        }
+        .infer(&[
+            f(&[2, 32]),
+            f(&[4, 32, 8]),
+            TensorType::new(vec![2], DType::I32),
+        ]),
+    );
+
+    // Attention
+    let mut attn = AttentionAttrs::new(1, 0.25, None);
+    attn.precision = q8_1;
+    assert_precision_op(
+        "Attention",
+        OpKind::Attention(attn).infer(&[
+            f(&[1, 2, 4, 8]),
+            f(&[1, 2, 4, 8]),
+            f(&[1, 2, 4, 8]),
+            f(&[1, 1, 4, 4]),
+        ]),
+    );
+
+    // SelectedAttention
+    let sel_attn = SelectedAttentionAttrs {
+        n_rep: 1,
+        scale: 0.25,
+        softcap: None,
+        ratio: 4,
+        k: 1,
+        precision: q8_1,
+    };
+    assert_precision_op(
+        "SelectedAttention",
+        OpKind::SelectedAttention(sel_attn).infer(&[
+            f(&[1, 2, 2, 8]),
+            f(&[1, 2, 8, 8]),
+            f(&[1, 2, 8, 8]),
+            TensorType::new(vec![1, 1, 2, 1], DType::I32),
+            TensorType::new(vec![1, 2], DType::I32),
+        ]),
+    );
+
+    // ContractionEpilogue with non-packed heads (MatMul, Dense, Indexed).
+    let identity_region = FusedRegion {
+        n_inputs: 1,
+        steps: vec![FusedStep {
+            op: FusedOp::Unary(ElementwiseUnOp::Neg),
+            inputs: vec![FusedOperand::Local(LocalId::new(0))],
+        }],
+        output: LocalId::new(1),
+        pack: Vec::new(),
+    };
+    assert_precision_op(
+        "MatMul",
+        OpKind::ContractionEpilogue {
+            head: ContractionHead::MatMul { precision: q8_1 },
+            region: identity_region.clone(),
+        }
+        .infer(&[f(&[2, 32]), f(&[32, 4])]),
+    );
+    assert_precision_op(
+        "DenseContraction",
+        OpKind::ContractionEpilogue {
+            head: ContractionHead::Dense {
+                weight: DType::BF16,
+                precision: q8_1,
+            },
+            region: identity_region.clone(),
+        }
+        .infer(&[f(&[2, 32]), TensorType::new(vec![4, 32], DType::BF16)]),
+    );
+    assert_precision_op(
+        "IndexedMatMul",
+        OpKind::ContractionEpilogue {
+            head: ContractionHead::Indexed {
+                rows: ExpertRows::PerRow,
+                precision: q8_1,
+            },
+            region: identity_region,
+        }
+        .infer(&[
+            f(&[2, 32]),
+            f(&[4, 32, 8]),
+            TensorType::new(vec![2], DType::I32),
+        ]),
+    );
+
+    // Dense SiblingContraction (also rejects Q8_1 with SiblingContractionPrecision).
+    assert_eq!(
+        OpKind::SiblingContraction {
+            kind: SiblingKind::Dense {
+                weight: DType::BF16,
+            },
+            output: SiblingOutput::Separate {
+                epilogues: vec![None, None],
+            },
+            precision: q8_1,
+        }
+        .infer(&[
+            f(&[1, 32]),
+            TensorType::new(vec![4, 32], DType::BF16),
+            TensorType::new(vec![4, 32], DType::BF16),
+        ]),
+        Err(ShapeError::SiblingContractionPrecision { actual: q8_1 })
+    );
+}

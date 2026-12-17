@@ -523,8 +523,7 @@ fn overflow_outcome(
 
 /// POOT-1701: `300 * 300` over F32 `[1, 16]` is refused as a result. The true product, 90000, is past FP16; the
 /// vendor compiler runs the product on the DPU, whose FP16 output clamp saturates it, and the NPU returns exactly
-/// 65504, which the range check used to admit as a valid result (the row was red there: `Ok(65504.0)`). It is
-/// refused now, naming the result, with the value 65504.
+/// 65504, which the strict range check refuses naming the result with the value 65504.
 ///
 /// Mutation: change `NarrowingContract::admits_result` to `<=`; the step returns 65504 and the row fails.
 #[test]

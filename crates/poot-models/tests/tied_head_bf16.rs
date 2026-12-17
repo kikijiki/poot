@@ -1,6 +1,5 @@
 //! POOT-651: the tied lm_head of a BF16 checkpoint plans on the dense BF16 Gemv over its BF16-resident weight,
-//! on the real Qwen2.5-0.5B decode trace through `compile`. (Moved from `poot-graph-plan/src/dtype_widen.rs`:
-//! a test that traces a model sits above the planner, POOT-1130.)
+//! on the real Qwen2.5-0.5B decode trace through `compile` (POOT-1130).
 
 use poot_graph_ir::{Atom, OpKind, Storage};
 use poot_kernelgen::{ContractionSpec, KernelRequest};

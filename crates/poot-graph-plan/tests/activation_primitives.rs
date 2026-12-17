@@ -1,7 +1,6 @@
-//! Card 630 (R466-009): `Tanh` and `Erf` join the transcendental primitives; `silu`, `gelu` and `gelu_erf`
-//! are `ops` compositions over them. Every literal below is the pre-card CPU oracle's output for the same
-//! input, recorded from master `061a8896` (where `Silu`, `Gelu` and `GeluErf` were primitives), so the
-//! compositions are pinned against the old oracle rather than against themselves.
+//! Card 630 (R466-009): `Tanh` and `Erf` are transcendental primitives; `silu`, `gelu` and `gelu_erf`
+//! are `ops` compositions over them. Every literal below pins the reference CPU oracle output for the
+//! same input so the compositions are checked against independent constants rather than themselves.
 //!
 //! Integration test (not `#[cfg(test)]`) because the crate dev-depends on `poot-eval`, which depends back
 //! on it; see `fusion_soundness_536b.rs`.

@@ -8,7 +8,7 @@
 //! every other lane reads.
 //!
 //! Mutation (the defect's own shape, applied once, observed red, restored): in `attention/tiled.rs`, stage zeros
-//! from the lanes past the first wave64 (`stage_strided`, which stages every query, key and value tile); this row
+//! from the lanes past the first wave64 (`stage_strided_tile`, which stages every query, key and value tile); this row
 //! goes red, the 256-lane kernel 3.361e-1 from the oracle.
 
 use poot_eval::{EvalOptions, Value, eval};

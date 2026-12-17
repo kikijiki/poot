@@ -430,7 +430,7 @@ fn a_serialized_artifact_round_trips_and_rejects_corruption() {
 /// A body and a recipe that do not describe one core never become an artifact: wrong port count, an I32 port
 /// over an F32 body, a read port the body writes. The check runs before any tool does.
 ///
-/// Mutation: delete the element or access comparison in `check_tile_body`; its row compiles instead.
+/// Mutation: delete the element or access comparison when validating a tile body; its row compiles instead.
 #[test]
 fn a_body_and_recipe_that_disagree_are_refused_before_any_tool_runs() {
     let dir = scratch("abi");
@@ -2183,7 +2183,7 @@ fn a_body_with_no_symbol_is_a_typed_core_object_error() {
 /// error word, so a failed bounds check could not be reported (POOT-1120). This is what happened to the
 /// MIR-imported sequential kernels (`pootc`'s former `*_lowers_to_aie2p` rows): rustc's slice indexing
 /// leaves an `Assert`, which imports as a `Trap`, and the typed schedule takes only trap-free bodies such
-/// as the generator's. Mutation: delete the `has_trap()` guard in `check_tile_body`; the compile links and
+/// as the generator's. Mutation: delete the `has_trap()` guard when validating a tile body; the compile links and
 /// the `Trap` assertion fails.
 #[test]
 fn a_body_that_can_trap_is_refused_before_any_tool_runs_a_link() {

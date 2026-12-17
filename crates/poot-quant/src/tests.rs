@@ -375,8 +375,7 @@ fn distinct_block_rows(format: WeightFormat, rows: usize, row_values: usize) -> 
 /// Mutant H0 (mutants-m4.md), now at `PackedPayload::decode_row`'s block-branch row offset
 /// (`crates/poot-quant/src/lib.rs:638`, `let start = row * row_bytes;`): made `/`, every row below
 /// `row_bytes` decodes row 0. Each row of a multi-row block payload must decode as that row's own
-/// bytes through the one block decoder. (The per-element `PackedPayload::decode`, where the design
-/// doc found H0, had no production caller and was deleted.)
+/// bytes through the block decoder.
 #[test]
 fn block_payload_decode_reads_the_addressed_row() {
     for (format, shape) in [
@@ -415,10 +414,9 @@ fn block_payload_decode_reads_the_addressed_row() {
     }
 }
 
-/// Mutant M2 (mutants-m4.md) was `PackedPayload::decode`'s coordinate bounds check; that method is
-/// deleted, and `decode_row` (`crates/poot-quant/src/lib.rs:620` `row >= shape[0]`, `:627`
-/// `out.len() != shape[1]`) owns the same guard. A row past the end is `Coordinate`, and an output
-/// one value short or long is `RowOutput`, never a slice panic or a partial decode.
+/// `PackedPayload::decode_row` rejects an out-of-range row (`row >= shape[0]`) with
+/// `ScalarError::Coordinate` and a wrong-length output buffer (`out.len() != shape[1]`) with
+/// `ScalarError::RowOutput`, never panicking or performing a partial decode.
 #[test]
 fn decode_row_refuses_a_row_or_output_outside_the_shape() {
     let q8_0 = WeightFormat::Q8_0;

@@ -1245,7 +1245,7 @@ fn the_matrix_units_tiling_stays_within_its_fragments_and_the_shims_repeats() {
 /// of `A` or `B` the program's fragment there multiplies. `A` is three loops over blocks of 8 of `K`, running
 /// on across the runs; `B` is four, the runs outermost, over blocks of 8 columns.
 ///
-/// Mutation: give `A` the unblocked layout's rows in `operand_windows` (the scalar program's window
+/// Mutation: give `A` the unblocked layout's rows when building operand windows (the scalar program's window
 /// `[steps, m, run_k]` striding by the row stride `k`): the window pin fails, and so does the first element
 /// that lands in another fragment. Mutation: stride `B`'s column blocks by the unblocked row stride `n`; the
 /// recipe refuses the window as past its binding.

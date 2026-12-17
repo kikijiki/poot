@@ -1,6 +1,6 @@
 //! The sampling suffix the driver appends after a decode graph's raw logits, so every backend samples
 //! through the same `OpKind::SampleToken` contract path (R472-007) instead of a per-backend fused entry
-//! point. Card 734 moved this file here from `core/`.
+//! point.
 //!
 //! Everything a request asks of its sampler runs in that suffix (POOT-1268): the draw, the penalties and
 //! logit bias read from a per-sequence history kept on the device, a guided-decoding mask, and top-n

@@ -8,7 +8,7 @@
 use crate::architectures::{
     bert, bloom, deepseek2, deepseek3, deepseek4, deepseek32, gemma2, gemma3, gemma4, glm53_flash,
     gpt_oss, granite, llama, minimax_m2, mpt, nemotron_h, olmo2, olmoe, phi3, qwen2, qwen3,
-    qwen3moe, qwen3next, qwen38, qwen38_27b, smollm3,
+    qwen3moe, qwen3next, qwen4exp, qwen35, smollm3,
 };
 use crate::model::FamilyKey;
 use crate::registry::Fixture;
@@ -96,21 +96,21 @@ pub const FIXTURES: &[FamilyFixtures] = &[
     ),
     row(qwen3next::FAMILY, families::qwen3next::fixture, &[]),
     row(
-        qwen38_27b::FAMILY,
-        families::qwen38_27b::fixture,
+        qwen35::FAMILY,
+        families::qwen35::fixture,
         &[
-            ("text", families::qwen38_27b::fixture_text),
-            ("fp8", families::qwen38_27b::fixture_fp8),
-            ("finetune", families::qwen38_27b::finetune_fixture),
+            ("text", families::qwen35::fixture_text),
+            ("fp8", families::qwen35::fixture_fp8),
+            ("finetune", families::qwen35::finetune_fixture),
         ],
     ),
     row(
-        qwen38::FAMILY,
-        families::qwen38::fixture,
+        qwen4exp::FAMILY,
+        families::qwen4exp::fixture,
         &[
-            ("packed", families::qwen38::packed_fixture),
-            ("finetune", families::qwen38::finetune_fixture),
-            ("mtp", families::qwen38::mtp_fixture),
+            ("packed", families::qwen4exp::packed_fixture),
+            ("finetune", families::qwen4exp::finetune_fixture),
+            ("mtp", families::qwen4exp::mtp_fixture),
         ],
     ),
     row(

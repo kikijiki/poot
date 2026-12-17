@@ -138,6 +138,7 @@ mod subgroup;
 mod targets;
 mod value;
 mod wmma;
+mod wmma_s8;
 
 /// The first instruction of every [`CodegenTarget::AieCore`] body: set the core's rounding mode, the control
 /// register `crRnd` (1), to round to nearest, ties to even (`rnd_conv_even`, 12). Every float-to-BF16

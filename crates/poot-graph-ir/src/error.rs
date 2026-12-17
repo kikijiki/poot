@@ -951,6 +951,16 @@ pub enum ShapeError {
         dtype: DType,
     },
 
+    /// The operation does not accept the operand precision (for example, `QuantizedActivation(_)`
+    /// on a non-packed op).
+    #[error("{op} does not support operand precision {precision}")]
+    PrecisionOp {
+        /// The operation's name.
+        op: &'static str,
+        /// The refused operand precision.
+        precision: OperandPrecision,
+    },
+
     /// `Cast` admits only the pairs of its positive table: among the graph's own float, exact-integer and FP8
     /// dtypes, and never a float to `I8`, an integer to FP8 or a half-width float or FP8 to an integer.
     #[error("cast {from} -> {to} is not admitted")]
@@ -1027,6 +1037,27 @@ pub enum ShapeError {
         out: usize,
         /// The block count.
         blocks: usize,
+    },
+
+    /// `QuantizeActivationQ8_1` requires a positive contracting axis divisible by 32.
+    #[error(
+        "QuantizeActivationQ8_1 requires last axis K > 0 and K % 32 == 0, got shape {actual:?}"
+    )]
+    QuantizeActivationK {
+        /// The activation's shape.
+        actual: Vec<usize>,
+    },
+
+    /// `QuantizedActivation(Q8_1)` requires an integer block-quantized weight format with `K > 0` and `K % 32 == 0`.
+    #[error(
+        "quantized-activation packed contraction requires an integer block format with K > 0 and K % 32 == 0, \
+         got {format:?} with K={k}"
+    )]
+    QuantizedActivationFormat {
+        /// The weight format supplied.
+        format: WeightFormat,
+        /// The weight's contracting dimension `K`.
+        k: usize,
     },
 
     /// The dense weight dtype is not one the contraction admits.

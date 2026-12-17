@@ -20,8 +20,8 @@ use poot_graph_plan::staged::SyncPoint;
 
 /// What the manager has done since its last reset: its own count of the syncs it served, kept as a
 /// cross-check on the engine's. The source of truth for refill traffic is
-/// [`poot_executor::ExecutorStats`] (`syncs`, `sync_read_bytes` and the pool refill
-/// `pool_refill_bytes`), which the engine produces from what it read and wrote; these counters are the
+/// [`poot_executor::ExecutorStats`] (`syncs`, `sync_read_bytes`, and `pool_refill`), which the
+/// engine produces from what it read and wrote; these counters are the
 /// manager's decisions and are cleared by [`ExpertResidency::reset`] and by a failed step.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResidencyCounters {

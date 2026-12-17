@@ -1,7 +1,7 @@
 //! Card 557 SC-004 on PTX, beside the parity table: the table (`poot-executor-parity`, Card 546a) runs
 //! on PTX through the executor contract, mirroring `poot-rocm-device/tests/parity.rs`, and every replayed step (the record-then-replay step and every later
 //! pure-replay step, including a repeat of the first step's inputs) matches the CPU oracle within
-//! tolerance (ADR-0101 tier 1). Mutation (SC-002): drop one plan-kind arm from `PtxDevice`
+//! tolerance (ADR-0101 tier 2). Mutation (SC-002): drop one plan-kind arm from `PtxDevice`
 //! (e.g. make `copy` a no-op); the fixture needing it goes red. Mutation (SC-003): skip recording in
 //! `Engine::step` (always treat the entry as needing a fresh recording); the repeated first step's
 //! replay stops matching the oracle it already matched once, since the two recordings would not be

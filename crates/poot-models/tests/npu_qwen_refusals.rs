@@ -138,8 +138,8 @@ fn pinned(rows: &[(&str, usize)]) -> BTreeMap<String, usize> {
 /// by op and typed capability, for a target without and with a narrowing contract. Then the block goes through
 /// the production entry, which the planner refuses with a typed error naming the missing contract.
 ///
-/// Mutation: in `compile` run `fuse_index_casts` for every target; the outcome is the untyped
-/// `BinaryValueDtypeMismatch` edit error and the compile-outcome row fails.
+/// Mutation: in `compile` run `fuse_index_casts` for every target; the outcome is an untyped
+/// graph-edit dtype mismatch error and the compile-outcome row fails.
 ///
 /// Mutation: in `vpu_refusals` plan the narrowed graph without folding its ranges; the `iota` equation comes
 /// back as an `UnfoldedIota` refusal and the table no longer matches.

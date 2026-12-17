@@ -609,7 +609,7 @@ mod resources {
                 |caps| caps.matrix_units = Queried::Known(MatrixUnits::NONE),
                 ResourceRefusal::FragmentUnsupported {
                     fragment,
-                    matrix_units: MatrixUnits::NONE,
+                    matrix_units: Box::new(MatrixUnits::NONE),
                 },
             ),
             (
@@ -685,6 +685,97 @@ mod resources {
                     max_size,
                 }),
                 "{what}"
+            );
+        }
+    }
+
+    /// POOT-1762 Part 1a: `Rvalue::Dot4I8Signed` is refused with `IntegerDotUnavailable` whenever
+    /// `caps.shader_features.integer_dot_product` is false, and admitted when true; `WmmaDtype::S8`
+    /// (including `Statement::WmmaPackS8`) is refused with `FragmentUnsupported` whenever
+    /// `caps.matrix_units.int8_m16n16k16()` is `None` (e.g. RADV coopmat or GFX12), and admitted
+    /// on NVPTX sm_80+ and AMD GFX11 wave32.
+    #[test]
+    fn integer_dot_and_s8_matrix_fragments_are_gated_by_device_caps() {
+        use poot_kernel_ir::{
+            Constant, LaneMap, Local, Operand, Place, Rvalue, Statement, WmmaMat,
+        };
+
+        let dot_stmt = Statement::Assign(
+            Place::local(Local { index: 0 }),
+            Rvalue::Dot4I8Signed {
+                a: Operand::Const(Constant::U32(0x0102_0304)),
+                b: Operand::Const(Constant::U32(0x0506_0708)),
+                acc: Operand::Const(Constant::I32(0)),
+            },
+        );
+        let dot_body = body([32, 1, 1], vec![dot_stmt]);
+        let mut no_dot = caps();
+        no_dot.shader_features.integer_dot_product = false;
+        assert_eq!(
+            validate_kernel_resources(&dot_body, KernelRequirements::default(), &no_dot),
+            Err(ResourceRefusal::IntegerDotUnavailable)
+        );
+        let mut with_dot = caps();
+        with_dot.shader_features.integer_dot_product = true;
+        assert_eq!(
+            validate_kernel_resources(&dot_body, KernelRequirements::default(), &with_dot),
+            Ok(())
+        );
+
+        let declared = KernelRequirements {
+            subgroup_lanes: Some(32),
+        };
+        let s8_zero = body([32, 1, 1], vec![fragment_statement_of(WmmaDtype::S8)]);
+        let s8_pack = body(
+            [32, 1, 1],
+            vec![Statement::WmmaPackS8 {
+                which: WmmaMat::B,
+                layout: LaneMap::NvptxM16N8K16,
+                words: vec![
+                    Operand::Const(Constant::U32(1)),
+                    Operand::Const(Constant::U32(2)),
+                ]
+                .into_boxed_slice(),
+                dst: Local { index: 0 },
+            }],
+        );
+        // Vulkan / RADV cooperative matrix reports no int8_m16n16k16 unit.
+        let mut radv = poot_test_util::device_caps::wgpu_rdna3_igpu();
+        radv.subgroup = Queried::Known(SubgroupSupport::Present {
+            min_size: 32,
+            max_size: 32,
+        });
+        assert!(matches!(
+            radv.matrix_units,
+            Queried::Known(units) if units.int8_m16n16k16().is_none()
+        ));
+        for (label, s8_body) in [("WmmaZero::S8", &s8_zero), ("WmmaPackS8", &s8_pack)] {
+            let refusal = validate_kernel_resources(s8_body, declared, &radv);
+            assert!(
+                matches!(
+                    refusal,
+                    Err(ResourceRefusal::FragmentUnsupported {
+                        fragment: FragmentUse {
+                            dtype: WmmaDtype::S8,
+                            shape: WmmaShape::M16N16K16,
+                        },
+                        ..
+                    })
+                ),
+                "{label}: expected FragmentUnsupported on RADV, got {refusal:?}"
+            );
+            assert_eq!(
+                validate_kernel_resources(s8_body, declared, &DeviceCaps::ptx_default()),
+                Ok(()),
+                "{label}: expected admission on NVPTX sm_80+"
+            );
+            let gfx1151 = poot_test_util::device_caps::default_caps_for(
+                poot_target::Backend::AmdGcn(poot_target::AmdArch::gfx1151()),
+            );
+            assert_eq!(
+                validate_kernel_resources(s8_body, declared, &gfx1151),
+                Ok(()),
+                "{label}: expected admission on AMD gfx1151 wave32"
             );
         }
     }

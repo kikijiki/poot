@@ -1,5 +1,4 @@
-//! `materialize_dense`'s native bf16/f16 word passthrough (card 543; moved from `poot-load`'s own
-//! tests when `materialize_dense` moved here, since it returns this crate's `HostTensor`).
+//! `materialize_dense`'s native bf16/f16 word passthrough (card 543).
 
 use crate::materialize_dense;
 use poot_quant::StoredBytes;

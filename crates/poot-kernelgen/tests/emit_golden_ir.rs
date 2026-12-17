@@ -1,7 +1,7 @@
-//! Golden-IR tests for `poot_codegen::emit` (moved from `src/emit.rs`'s own `#[cfg(test)]` module, card
-//! 671): the golden-IR tests need `poot-kernelgen`'s generators, and building them as part of poot-codegen's
-//! own lib-test unit would compile two instances of `poot-codegen` into one binary (`CodegenTarget`/`EmitError`
-//! each becoming two distinct, mismatched types). An integration test under `tests/` treats its own crate
+//! Golden-IR tests for `poot_codegen::emit` (card 671): these tests need `poot-kernelgen`'s generators,
+//! and building them as part of `poot-codegen`'s own lib-test unit would compile two instances of `poot-codegen`
+//! into one binary (`CodegenTarget`/`EmitError` each becoming two distinct, mismatched types). An integration test
+//! under `tests/` treats its own crate
 //! as an ordinary external dependency, which has no such cycle.
 
 use poot_codegen::emit_llvm_ir;

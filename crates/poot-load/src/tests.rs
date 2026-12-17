@@ -54,8 +54,7 @@ fn synthetic_safetensors() -> Vec<u8> {
     blob
 }
 
-/// The file entry point (`load`) and the in-memory one (`load_bytes`) must parse a blob
-/// identically (they share one parser).
+/// Extract the [`DenseWeight`](poot_quant::weights::DenseWeight) for `name`, panicking if missing or packed.
 fn dense_of<'a>(store: &'a WeightStore, name: &str) -> &'a poot_quant::weights::DenseWeight {
     match store.get(name).unwrap() {
         WeightEntry::Dense(dense) => dense,
@@ -63,8 +62,7 @@ fn dense_of<'a>(store: &'a WeightStore, name: &str) -> &'a poot_quant::weights::
     }
 }
 
-/// Build a [`WeightStore`] from `(name, dtype, shape, bytes)` rows, for tests that used to build a
-/// `SafeTensors { tensors, ints, .. }` literal by hand.
+/// Build a [`WeightStore`] from `(name, dtype, shape, bytes)` rows for unit tests.
 fn store_of(entries: Vec<(&str, DType, Vec<usize>, Vec<u8>)>) -> WeightStore {
     let mut builder = WeightStore::builder();
     for (name, dtype, shape, bytes) in entries {
@@ -543,7 +541,7 @@ fn awq_linear_packs_its_checkpoint_bytes_and_decodes_to_the_reference() {
 /// Card 654 (fail closed): an `F8_E4M3` linear `.weight` with no recognized scale
 /// sibling - none at all, or only DeepSeek-V4's `.scale` - is refused naming the tensor, never passed
 /// through as a dense tensor of unscaled codes. Mutation: removing the refusal leaves `l.weight` a
-/// dense `F8E4m3` entry in the returned store, and both cases go red.
+/// dense `E4M3FN` entry in the returned store, and both cases go red.
 #[test]
 fn fp8_weight_without_a_recognized_scale_sibling_is_refused() {
     let fp8 = QuantScheme {

@@ -21,7 +21,7 @@ pub fn repeat_kv(b: &Builder, k: Traced, n_rep: usize) -> Result<Traced, Builder
 
 /// Tiled GQA repeat: `[bsz, H_kv, seq, D] -> [bsz, H_kv*n_rep, seq, D]` where output head `h` maps to
 /// kv-head `h % H_kv` (the kv-head block is tiled `n_rep` times: `[k0..k15, k0..k15]`). Qwen3-Next's
-/// Gated-DeltaNet uses this to expand `num_k_heads` q/k to `num_v_heads` (llama.cpp
+/// Gated-DeltaNet uses this to expand K heads to V heads (llama.cpp
 /// `ggml_repeat_4d`), distinct from the blocked [`repeat_kv`] (`h -> h / n_rep`) used by standard GQA.
 /// Inserting the `n_rep` dim before the head dim gives the tile.
 pub fn repeat_kv_tiled(b: &Builder, k: Traced, n_rep: usize) -> Result<Traced, BuilderError> {
@@ -86,7 +86,7 @@ fn attention_softcap(
 /// `[0..=pos]` (FR-001). One definition shared by the tracer + eager eval.
 ///
 /// `mask` may also be `[1,Hq,1,cap]` (one row per head), which is how ALiBi's per-head bias is wired in
-/// (spec 254, `poot_llm::graphs::alibi_decode_mask_row`): the visibility term and
+/// (spec 254): the visibility term and
 /// `-slope[h] * (query_pos - key_pos)` are summed host-side into one mask input.
 pub fn attention_masked(
     b: &Builder,

@@ -32,6 +32,11 @@ const DEVICE_FREE: &[(&str, &str, &str)] = &[
         "`DriverOptions::generation`, the caller's policy only: `Driver::compile` attaches the executor's facts to \
          every program it compiles",
     ),
+    (
+        "crates/poot-ptx-device/examples/sweep_register_oracle.rs",
+        "CompileOptions::new(CompileLimits::STANDARD).with_matmul_precision(if narrow {",
+        "enumerates and compiles pinned candidate tilings to generate the register-oracle sweep table without feedback",
+    ),
 ];
 
 /// Directories and files that are not production code.

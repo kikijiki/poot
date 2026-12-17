@@ -19,8 +19,8 @@ use poot_target::RoundingConversions;
 /// widen to f32 on load, the dot product accumulates in an f32 register, and the result narrows back to `dt`
 /// on store. For `dt = Ty::F32` the casts are no-ops, so the kernel is byte-identical to the f32 matmul (same
 /// cache key). This is the naive serial one-thread-per-output kernel `MatMul` falls back to when the tiled
-/// paths (`is_tiled_gemm`/`is_batched_tiled_gemm_in`) decline, e.g. a batched attention-score `Q @ K^T` at
-/// long ISL: `is_batched_tiled_gemm_in` rejects it once the tile count would cross the device's
+/// paths (`is_tileable_matmul_in`/`is_batched_tileable_matmul_in`) decline, e.g. a batched attention-score `Q @ K^T` at
+/// long ISL: `is_batched_tileable_matmul_in` rejects it once the tile count would cross the device's
 /// known-miscompile ceiling (`caps.known_miscompiles.tiled_gemm_max_workgroups`, 2^15 on the RADV default,
 /// card 095), a much lower bar than the `65535*256` wg-bump ceiling on output elements. Example:
 /// Qwen2.5-0.5B batched prefill at ISL=2048 computes `q[1,14,2048,64] @ kt[1,14,64,2048] -> [1,14,2048,2048]`

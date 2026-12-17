@@ -228,7 +228,7 @@ fn swa_windowed_mask_eval_oracle_correctness() {
 }
 
 /// Card 550 SC-004: `causal_mask_from_pos`'s single-query-position output (`[1,1,1,cap]`, the decode shape)
-/// equals the pre-card host-built mask row (poot-llm's old `decode_mask_row`: 0 for `t <= position &&
+/// equals the direct causal-window mask row (0 for `t <= position &&
 /// position - t < window`, else `-1e9`) bit for bit, over a table of `(position, capacity, window)` cases
 /// covering: window=None (full causal), a real window strictly inside `[0, position]`, a window exactly
 /// covering the causal range (`window == position + 1`, the boundary where windowing becomes a no-op), a
@@ -278,8 +278,7 @@ fn causal_mask_from_pos_matches_host_built_mask_row_table() {
             "case {position},{cap},{window:?}: shape"
         );
 
-        // The pre-card host-built mask row (poot-llm's `decode_mask_row`): 0 for a visible key slot,
-        // -1e9 for a masked one.
+        // Direct decode mask row: 0 for a visible key slot, -1e9 for a masked one.
         let want: Vec<f32> = (0..cap)
             .map(|t| {
                 let visible = t <= position && window.is_none_or(|w| position - t < w);
@@ -295,12 +294,9 @@ fn causal_mask_from_pos_matches_host_built_mask_row_table() {
     }
 }
 
-/// Card 550: the decode-row table above pins `-1.0e9` (`decode_mask_row`'s historical
-/// magnitude), but the pre-card host-built PREFILL mask (`prefill_causal_mask`) used `-1.0e30` - a
-/// different masked value for the same visibility pattern. `causal_mask_from_pos` unifies both call
-/// sites on one magnitude (`-1.0e9`), so "equals the previous host-built mask bit for bit" cannot hold
-/// for prefill's masked entries literally; what carries over is the VISIBILITY PATTERN (which entries
-/// are 0 vs masked) plus the softmax-flushing argument that the exact masked magnitude is not
+/// Card 550: `causal_mask_from_pos` uses one masked magnitude (`-1.0e9`) for both decode and
+/// prefill; this test checks the prefill visibility pattern (0 for visible pairs, `-1.0e9` for
+/// masked pairs) and softmax equivalence.
 /// load-bearing. This test covers the multi-row prefill shape (`[1,1,L,L]`, `Pos = [0,1,..,L-1]`, the
 /// one-shot prefill convention) that the decode-row table does not, and proves the flushing argument
 /// numerically rather than asserting it in prose: `exp(mask - row_max)` underflows to exactly `0.0f32`
@@ -344,8 +340,7 @@ fn causal_mask_from_pos_prefill_shape_matches_visibility_pattern_and_flushes_eit
             "case l={l},window={window:?}: shape"
         );
 
-        // The pre-card host-built PREFILL mask's visibility pattern (`prefill_causal_mask`'s formula,
-        // historical magnitude `-1e30`): row i, col j visible iff j <= i (and i - j < window).
+        // Prefill causal-window visibility pattern: row i, col j visible iff j <= i (and i - j < window).
         for i in 0..l {
             for j in 0..l {
                 let visible = j <= i && window.is_none_or(|w| i - j < w);

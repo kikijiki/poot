@@ -98,10 +98,7 @@ pub(crate) fn vec4_add_splat(name: &str, add: f32) -> Body {
     Body::new(name, 2, locals, vec![bb0, bb1])
 }
 
-/// `vec4_add_splat` end to end (SpirvVulkan only), split out of `tests/run.rs` (card 546c: its
-/// only other caller, poot-ptx-device's schedule-batch atomicity test, was deleted with the resident
-/// E4M3 region's `compile_schedule`/`compiled_batch` stack, which made this an external-only
-/// consumer that `pub(crate)` cannot serve): (1) `spirv-val` the module (vec4 buffer resource,
+/// `vec4_add_splat` end to end (SpirvVulkan only): (1) `spirv-val` the module (vec4 buffer resource,
 /// splat and vec4 store must be strictly valid, not just RADV-tolerated); (2) dispatch on the
 /// Arc/RADV and compare every lane to a scalar CPU reference - one workgroup of 64 threads, each
 /// vec4-loading its own 4-float group (256 floats).

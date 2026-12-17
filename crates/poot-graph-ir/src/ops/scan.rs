@@ -227,7 +227,7 @@ pub(crate) fn zero_pad_seq(
 /// a Hillis-Steele doubling additive scan instead of a single `tril_incl @ g` matmul (card 158).
 ///
 /// The real Qwen3-Next `g = softplus(dt)*ssm_a` reaches per-step magnitudes up to ~-92 (`ssm_a` down
-/// to ~-72 on the real 35B checkpoint, `probe_qwen3next_real_g_range_layer0`), so the cumulative sum
+/// to ~-72 on the real 35B checkpoint), so the cumulative sum
 /// over a C=64 chunk reaches `|G_i|` ~5900. Linear summation accumulates rounding error that grows
 /// with the running-sum magnitude (roughly with chunk length squared). The doubling scan needs only
 /// `ceil(log2(C))` rounds, so accumulated rounding is `O(log2(C))` additions deep instead of `O(C)`.
@@ -235,8 +235,7 @@ pub(crate) fn zero_pad_seq(
 /// This stays in log space rather than computing a per-position decay from the chunk start and
 /// dividing ratios (`A_i/A_j`): a single large-decay step makes `A_i` underflow to exact `0.0f32`, and
 /// every later ratio, including the diagonal `A_i/A_i` (which must be exactly `1`), collapses to
-/// `0/0`, irrecoverably losing the chunk-start-referenced magnitude (this regressed
-/// `debug_gdn_prefill_chunked_single_head_varied_decay`, error ~1e-2 to ~35). In log space `G_i`
+/// `0/0`, irrecoverably losing the chunk-start-referenced magnitude (error ~1e-2 to ~35). In log space `G_i`
 /// stays finite and `G_i - G_j` is a direct subtraction, so nearby `i`,`j` (including `i == j`,
 /// giving exactly `0`) recover the correct local difference, which `delta_rule_chunked` relies on
 /// for its masked-diagonal and state-carry terms. This function only tightens the precision of `G_i`;
@@ -313,7 +312,7 @@ pub struct DeltaRuleInputs {
 /// llama.cpp's per-row `k_b = k*beta` scaling.
 ///
 /// S2 (two masks): `tril_strict` (`[1,1,C,C]`, strictly lower, zero diagonal) feeds the solve's
-/// `attn`; the same `decay_ratio_incl` (lower-triangular including the diagonal, via `tril_incl`)
+/// `attn`; the inclusive lower-triangular decay ratio (via `tril_incl`)
 /// feeds the intra-chunk output score mask (`o_p` attends to itself, the post-update state). Swapping
 /// them is an invisible bug (spec 139 "internal correctness" note).
 ///

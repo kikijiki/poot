@@ -2,11 +2,10 @@
 //! workspace (card 671: dead under the strict dead-pub rule, a test reference is never a use), and the
 //! well-formedness verdict this crate's own unit tests share.
 //!
-//! [`graph_fixtures`] reimplements the `Builder` convenience methods card 671 deleted from the public
-//! `Builder`/`Graph` methods; [`scan`] and [`const_weights`] are the recurrence-scan fixture and the named
-//! weights of a toy graph. Retained here because lower-rank crates (`poot-eval`, `poot-kernelgen`,
-//! `poot-graph-plan`, `poot-blocks`) consume these fixtures below `poot-executor-parity`, and several
-//! submodules read `crate::` internals.
+//! [`graph_fixtures`] holds test-only `Builder`/`Graph` convenience helpers; [`scan`] and
+//! [`const_weights`] are the recurrence-scan fixture and the named weights of a toy graph. Retained
+//! here because lower-rank crates (`poot-eval`, `poot-kernelgen`, `poot-graph-plan`, `poot-blocks`)
+//! consume these fixtures below `poot-executor-parity`, and several submodules read `crate::` internals.
 
 pub mod block_top_k;
 pub mod composites;

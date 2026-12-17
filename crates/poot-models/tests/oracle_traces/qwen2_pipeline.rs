@@ -1,6 +1,5 @@
-//! Qwen2 end-to-end, fixed KV and paged/chunked prefill on the CPU oracle, traced through the registry's
-//! dense family. (Moved from `poot-eval/src/tests/qwen2_pipeline.rs`: a test that traces a model sits above
-//! the oracle, never inside it - POOT-1130.)
+//! Qwen2 end-to-end, fixed KV and paged/chunked prefill on the CPU oracle, traced through the
+//! registry's dense family (POOT-1130).
 
 use poot_eval::{EvalOptions, Value};
 use poot_graph_ir::{ForwardSlotMap, Graph, Slot, StateRole, Storage, ValueId};
@@ -301,10 +300,10 @@ fn chunked_prefill_matches_one_shot_shared_pool() {
     }
 }
 
-/// Decomposition-correctness layer: `batch_engine_loop`'s fast paged prefill step
-/// (`crates/poot-serve/src/batch.rs`) advances a mid-chunking slot's `Slot::pos` to the last position the chunk wrote, and
-/// then the same iteration's unconditional wide-decode dispatch re-derives and overwrites that slot's KV with the
-/// single-token decode kernel (a different reduction order than the chunk kernel's multi-row attention).
+/// Decomposition-correctness layer: paged prefill advances a mid-chunking slot's position to the
+/// last position the chunk wrote, and a subsequent single-token decode dispatch re-derives and
+/// overwrites that slot's KV with the single-token decode kernel (a different reduction order than
+/// the chunk kernel's multi-row attention).
 /// `chunked_prefill_matches_one_shot_shared_pool` only measures the chunk path's own noise (no redundant overwrite,
 /// N=4 chunks). This test simulates the mechanism: a paged chunk write followed by one single-token paged decode forward at
 /// batch=1 overwriting the position just written, repeated across 35 chunk boundaries (an 8K-token prompt at
@@ -355,8 +354,8 @@ fn chunked_prefill_redundant_decode_overwrite_error_growth_bounded() {
         eval_step(&g, &tokens[..m], &pos, Some((&read, &write)), None).state
     };
 
-    // chunked prefill replaying `batch_engine_loop`'s two steps per iteration: a chunk write, then (unconditionally, as the
-    // wide decode dispatch does) a single-token decode-shaped overwrite of the position the chunk just wrote.
+    // chunked prefill replaying two steps per iteration: a chunk write, then an unconditional
+    // single-token decode-shaped overwrite of the position the chunk just wrote.
     let gd = trace_step(&*model, (1, 1, cap), Some(pool_slots), LogitRows::Last);
     let mut pool: Option<Vec<HostTensor>> = None;
     let mut pos = 0;
@@ -585,13 +584,14 @@ fn speculative_verify_batched_matches_sequential_decode() {
     }
 }
 
-/// Spec 233 Phase 3b: `draft_propose_batch`'s (`crates/poot-serve/src/batch.rs`) round schedule drives the draft model's
-/// dense per-slot batched decode graph through interleaved catch-up rounds (feed a row's committed tokens), propose rounds
-/// (feed a row's own argmax back), and hold rounds (re-feed an unchanged token/position for an inactive row), all through
-/// one `n_slots`-wide graph. Run on poot-eval's CPU interpreter (no GPU needed). For two rows with different catch-up
-/// depths, the interleaving must give the same per-row logits (and proposed draft tokens) as running each row's decode
-/// independently on its own batch=1 graph with no holds: a row's result never depends on what another row does in that
-/// call. Mirrors `speculative_verify_batched_matches_sequential_decode`, for the propose side.
+/// Spec 233 Phase 3b: batched draft-propose round schedule driving the draft model's dense per-slot
+/// batched decode graph through interleaved catch-up rounds (feed a row's committed tokens), propose
+/// rounds (feed a row's own argmax back), and hold rounds (re-feed an unchanged token/position for an
+/// inactive row), all through one `n_slots`-wide graph. Run on `poot-eval`'s CPU interpreter (no GPU
+/// needed). For two rows with different catch-up depths, the interleaving must give the same per-row
+/// logits (and proposed draft tokens) as running each row's decode independently on its own batch=1
+/// graph with no holds: a row's result never depends on what another row does in that call. Mirrors
+/// `speculative_verify_batched_matches_sequential_decode`, for the propose side.
 #[test]
 fn draft_propose_round_schedule_matches_sequential_draft_decode() {
     let model = tiny_qwen2(32, 16, 24, 32);
@@ -599,14 +599,14 @@ fn draft_propose_round_schedule_matches_sequential_draft_decode() {
     let cap = 12;
     let batch = 2;
     let max_k = 2;
-    // row 0: a short catch-up (4 committed tokens, `draft_pos == 0`); row 1: a longer one (7), so the schedule must hold row 0
-    // while row 1 catches up, then hold row 0 again once it finishes proposing before row 1 does (see `draft_propose_batch`'s
-    // doc for the hold/catch-up/propose contract).
+    // row 0: a short catch-up (4 committed tokens, `draft_pos == 0`); row 1: a longer one (7), so
+    // the schedule holds row 0 while row 1 catches up, then holds row 0 again once it finishes
+    // proposing before row 1 does.
     let tokens_row: [Vec<i32>; 2] = [vec![5, 11, 3, 20], vec![2, 9, 30, 4, 17, 12, 7]];
     let catchup: [usize; 2] = [tokens_row[0].len(), tokens_row[1].len()];
     let total_rounds = catchup.iter().copied().max().unwrap() + max_k;
 
-    // lowest-index tie-break, as `poot-serve`'s `argmax_row`.
+    // Lowest-index tie-break.
     let argmax = |row: &[f32]| -> i32 {
         let mut best = 0usize;
         let mut best_v = f32::NEG_INFINITY;
@@ -621,7 +621,7 @@ fn draft_propose_round_schedule_matches_sequential_draft_decode() {
 
     let g = trace_step(&*model, (batch, 1, cap), None, LogitRows::Last);
 
-    // --- BATCHED: the round schedule `draft_propose_batch` drives, one call per round, both rows sharing one state. ---
+    // --- BATCHED: interleaved catch-up/propose/hold schedule, one call per round, shared state. ---
     let mut state: Option<Vec<HostTensor>> = None;
     let mut last_logits: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
     let mut finished_logits: [Option<Vec<f32>>; 2] = [None, None];

@@ -272,6 +272,16 @@ fn flags_set_their_fields() {
     assert_eq!((lookup.ngram.get(), lookup.k.get()), (3, 4));
     assert_eq!(config.model.as_deref(), Some("model-dir"));
     assert_eq!(config.addr, "0.0.0.0:9000");
+
+    let q8_1 = self::config(&["--matmul-precision", "q8_1"]);
+    assert_eq!(
+        q8_1.matmul_precision,
+        Some(poot_llm::driver::MatmulPrecision::QuantizedActivation)
+    );
+    assert_eq!(
+        engine_args(&q8_1, DraftPolicy::Off).matmul_precision,
+        Some(poot_llm::driver::MatmulPrecision::QuantizedActivation)
+    );
 }
 
 /// The chat template flags become the load options' override: text, or a file, or none; both at once is
@@ -409,9 +419,15 @@ fn an_invalid_value_for_any_field_is_a_startup_error() {
             &["--lora-admin-key-file", "/nonexistent/poot-admin-key"],
             "cannot read the key file",
         ),
-        // `split` was a third value once: it is an unknown value now, and the error lists the two that exist.
-        (&["--matmul-precision", "split"], "expected exact or narrow"),
-        (&["--matmul-precision", "fp8"], "expected exact or narrow"),
+        // `split` was a third value once: it is an unknown value now, and the error lists the values that exist.
+        (
+            &["--matmul-precision", "split"],
+            "expected exact, narrow, or q8_1",
+        ),
+        (
+            &["--matmul-precision", "fp8"],
+            "expected exact, narrow, or q8_1",
+        ),
         (&["--no-such-flag"], "unexpected argument"),
     ];
     for (flags, expected) in table {

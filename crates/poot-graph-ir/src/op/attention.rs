@@ -1,7 +1,8 @@
 //! The attention op attributes and their typing rule.
 
 use super::{
-    DType, DTypeClass, DTypeClassExt, NonZeroUsize, OperandPrecision, ShapeError, TensorType, arity,
+    DType, DTypeClass, DTypeClassExt, NonZeroUsize, OperandPrecision, ShapeError, TensorType,
+    arity, reject_quantized_activation,
 };
 
 /// The parameters of [`OpKind::Attention`](crate::OpKind::Attention): the one attention family, whatever its phase.
@@ -190,6 +191,7 @@ pub(super) fn infer_attention(
         ins,
         4 + usize::from(split || paged) + usize::from(live) + usize::from(sink),
     )?;
+    reject_quantized_activation("Attention", attrs.precision)?;
     let (q, k, v, mask) = (&ins[0], &ins[1], &ins[2], &ins[3]);
     let shared = split.then(|| &ins[4]);
     let read = paged.then(|| &ins[4]);

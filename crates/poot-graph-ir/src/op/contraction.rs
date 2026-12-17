@@ -10,9 +10,9 @@ use super::{DType, FusedRegion, LocalId, OpKind, OperandPrecision, PackedWeight,
 pub enum OpClass {
     /// The oracle and every lowering define it directly.
     Primitive,
-    /// Defined by [`crate::decompose::decompose`]: the oracle evaluates that decomposition. Today a
-    /// `compile` pass forms every composite from the primitive chain its decomposition restates, and
-    /// `Builder` has no method that emits one.
+    /// Defined by [`crate::decompose::decompose`]: the oracle evaluates that decomposition. Pass-only
+    /// composites are formed by `compile` passes from primitive chains, while bounded structural
+    /// composites (such as `Scan` via [`crate::Builder::scan`]) are emitted directly by [`crate::Builder`].
     Composite,
 }
 
@@ -504,7 +504,7 @@ impl SiblingOutput {
         }
     }
 
-    /// Mutably borrow the epilogue region at `region_index` (`sibling_index` for `Separate`, `0` for `Combined`).
+    /// Mutably borrow the epilogue region at `region_index` (the sibling index for `Separate`, `0` for `Combined`).
     pub fn region_mut(&mut self, region_index: usize) -> Option<&mut FusedRegion> {
         match self {
             Self::Separate { epilogues } => epilogues.get_mut(region_index)?.as_mut(),

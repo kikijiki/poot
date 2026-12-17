@@ -252,6 +252,7 @@ poot-wgpu-device::validation	wgpu_validation_plan_uses_prepared_graph_ids	wgpu i
 poot-wgpu-device::validation	wgpu_validation_prefill_refuses_noncanonical_witness_at_compile_staged	wgpu input-validation row; selected by package so none goes unrun
 poot-wgpu-device::validation	wgpu_validation_prefill_rejects_a_failing_witness	wgpu input-validation row; selected by package so none goes unrun
 poot-wgpu-device::validation	wgpu_validation_view_source_is_materialized	wgpu input-validation row; selected by package so none goes unrun
+poot-wgpu-runtime	context::external::pnext_dot_feature_tests::two_pass_pnext_probe_and_attach_is_acyclic_unique_and_enables_dot_features	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime	context::init::launch_caps_tests::an_adapter_without_the_subgroup_feature_reports_absent	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime	context::init::launch_caps_tests::launch_caps_carry_the_granted_limits_and_the_adapter_subgroup_range	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime	context::init::matrix_units_tests::a_non_vulkan_backend_is_unknown_whatever_was_granted	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun

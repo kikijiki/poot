@@ -19,6 +19,7 @@ poot-llm	driver::device_tests::chunked_prefill_matches_one_shot_dense_vulkan
 poot-llm	driver::device_tests::chunked_prefill_matches_one_shot_moe_vulkan
 poot-llm	driver::device_tests::chunked_prefill_matches_one_shot_recurrent_vulkan
 poot-llm	driver::device_tests::chunked_prefill_matches_one_shot_sliding_window_vulkan
+poot-llm	driver::device_tests::gpt_oss_mxfp4_first_step_matches_the_oracle_vulkan
 poot-llm	driver::device_tests::penalties_match_the_host_sampler_vulkan
 poot-llm	driver::device_tests::recorded_bloom_tokens_vulkan
 poot-llm	driver::device_tests::recorded_deepseek2_tokens_vulkan
@@ -112,6 +113,7 @@ poot-vulkan-device::parity	packed_decode_gemv_matches_llama_cpp_dequantisation_o
 poot-vulkan-device::parity	packed_linears_and_the_indexed_expert_contraction_match_the_oracle_on_vulkan
 poot-vulkan-device::parity	paged_attention_reads_the_pools_in_place_and_matches_the_oracle_on_vulkan
 poot-vulkan-device::parity	parallel_expert_group_10240x512_matches_cpu_reference_on_vulkan
+poot-vulkan-device::parity	q8_1_packed_contraction_matches_the_oracle_on_vulkan
 poot-vulkan-device::parity	select_is_bitwise_on_vulkan
 poot-vulkan-device::parity	selected_attention_reads_exactly_the_selected_blocks_on_vulkan
 poot-vulkan-device::parity	split_kv_decode_is_capacity_independent_on_vulkan

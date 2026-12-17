@@ -1,7 +1,5 @@
-//! Elementwise-chain and matmul-epilogue fusion equivalence fuzzers, moved from
-//! `poot-eval/src/tests/fuzz_primitives.rs` with the `fuse` pass itself (card 626) - poot-eval must
-//! never depend on poot-graph-plan (its own architecture test); this crate already dev-depends on
-//! poot-eval, so an integration test here can drive both.
+//! Elementwise-chain and matmul-epilogue fusion equivalence fuzzers (card 626; lives here because
+//! `poot-eval` does not depend on `poot-graph-plan`).
 
 use crate::passes::{cse, fuse};
 use poot_eval::{EvalOptions, Value, eval};

@@ -225,10 +225,11 @@ pub(crate) struct ServeConfig {
     /// model's own preference applies, else f16. Attention computes in f32 whichever is stored.
     #[arg(long, value_name = "DTYPE", value_parser = parse_kv_dtype)]
     pub(crate) kv_dtype: Option<KvDtype>,
-    /// How contraction and attention operands are read: `exact` (as the graph declares them) or `narrow` (a
+    /// How contraction and attention operands are read: `exact` (as the graph declares them), `narrow` (a
     /// permission to round them to the target's matrix-unit dtype where the planner uses a matrix-unit schedule,
-    /// accumulated in f32). Without it the engine default
-    /// (`narrow`) applies. A target with no matrix unit runs `exact` whichever is asked.
+    /// accumulated in f32), or `q8_1` (opt-in Q8_1 quantized-activation integer contractions for eligible integer
+    /// block-quantized weights, with other ops following `narrow`). Without it the engine default (`narrow`)
+    /// applies. A target with no matrix unit runs `exact` unless `q8_1` integer dot product is available.
     #[arg(long, value_name = "POLICY", value_parser = parse_matmul_precision)]
     pub(crate) matmul_precision: Option<MatmulPrecision>,
     /// Debug aid: find where a narrowed run leaves f16's range. Every operand a `narrow` op rounds to
@@ -468,7 +469,7 @@ pub(crate) enum ConfigError {
     DrainTimeout(#[from] DrainTimeoutError),
     #[error("{what} {raw:?} is not a positive integer")]
     NotPositive { what: &'static str, raw: String },
-    #[error("{raw:?}: expected exact or narrow")]
+    #[error("{raw:?}: expected exact, narrow, or q8_1")]
     MatmulPrecision { raw: String },
     #[error(transparent)]
     KvDtype(#[from] UnknownKvDtype),

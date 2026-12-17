@@ -48,7 +48,7 @@ pub struct ValueMeta {
     pub storage: Storage,
     /// Who the value is, set once at construction: the weight a [`Storage::Const`] input holds
     /// ([`crate::builder::Builder::weight`], [`ValueMeta::weight_const`]), the key of a [`Storage::Slot`] input
-    /// ([`crate::builder::Builder::slot`], `slot_named`, `exact_i32_slot`), or a name. Every spelling is
+    /// ([`crate::builder::Builder::slot`], `slot_named`), or a name. Every spelling is
     /// derived from it ([`ValueMeta::name`]); a `Slot` value a caller assembled directly instead of through
     /// `Builder` (a malformed-graph test fixture) has only a name.
     pub(super) identity: Identity,

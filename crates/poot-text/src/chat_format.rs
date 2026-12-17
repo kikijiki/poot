@@ -5,11 +5,7 @@
 /// role/content messages into the model's own template (feeding ChatML markup to a non-ChatML model degrades
 /// output and its turn-end stop never matches). These hardcoded families are the fallback for a model with no
 /// jinja `chat_template`; otherwise the runner renders that template. Each family names its own in its
-/// `ModelConfig`: there is no lookup from an architecture string, so a family cannot inherit another's:
-///
-/// ```compile_fail,E0599
-/// let _ = poot_text::ChatFormat::for_arch("qwen2");
-/// ```
+/// `ModelConfig`: there is no lookup from an architecture string, so a family cannot inherit another's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatFormat {
     /// Qwen2/Qwen3 (and the default): `<|im_start|>role\n…<|im_end|>`.

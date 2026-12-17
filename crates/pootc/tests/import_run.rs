@@ -695,12 +695,12 @@ fn assert_trap_reports_the_spirv_error_word_on_wgpu() {
 /// itself always succeeds (it is asynchronous), and the fault surfaces as `Err` from the next
 /// synchronizing call (`ctx.synchronize()` below); the context is then unusable, but the process does not
 /// abort. This differs from ROCm's default async-error handler, which DOES abort the process for the
-/// equivalent hardware exception (`imported_assert_trap_traps_on_rocm` in `poot-rocm-device`, empirically
+/// equivalent hardware exception (tested on ROCm in `poot-rocm-device`, empirically
 /// confirmed on this box's gfx1151). This box has no NVIDIA device, so the PTX half has not been run on
 /// real hardware; the next PTX-pod batch (531c/558a/527) should run
 /// `cargo test -p pootc --test import_run -- assert_trap_traps_on_ptx --test-threads=1 --nocapture` and
 /// confirm. If a real run instead aborts the process (mirroring ROCm), this test needs the same
-/// re-exec-child restructuring `imported_assert_trap_traps_on_rocm` uses.
+/// re-exec-child restructuring the ROCm trap test uses.
 ///
 /// Skips cleanly (no assertion failure, no panic) when no NVIDIA device is present. `PtxContext::new()`
 /// panics instead when `POOT_REQUIRE_PTX=1` (the project's device-skip convention,
@@ -2600,8 +2600,7 @@ fn workgroup_barrier_emits_valid_vulkan_spirv() {
 #[test]
 fn barrier_in_branchy_loop_runs_on_gpu() {
     // The runtime half of card 100 SC-002: dispatch a kernel with a bounds-guard branch inside a barrier'd
-    // loop on RADV and check it against a CPU reference (it used to emit invalid SPIR-V and SIGSEGV the
-    // driver). out[lane] = sum over chunks k of (a[k*W + lane] if k*W+lane < len else 0).
+    // loop on RADV and check it against a CPU reference. out[lane] = sum over chunks k of (a[k*W + lane] if k*W+lane < len else 0).
 
     let kernel = manifest_path("tests/kernels/barrier_branch_loop.rs");
     let (compiled_kernel, params, _needs_error_word) = pootc_compile(kernel, "barrier_branch_loop");

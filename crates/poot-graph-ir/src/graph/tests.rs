@@ -980,8 +980,8 @@ fn a_slot_role_declared_at_a_type_it_cannot_bind_is_refused_by_the_builder_and_v
 /// a value that is no named const with a leading axis, declaring a slot twice, and declaring a slot at a
 /// type its role cannot bind.
 ///
-/// Mutation: turn the `ok_or_else` after `first_mut` in `rebind_const_as_pool` into an `expect`; the scalar
-/// row panics instead of returning `NotPoolable`.
+/// Mutation: turn the validation in `GraphEdit::rebind_const_as_slot` into a panic; the non-const
+/// or scalar row panics instead of returning `EditError::NotRebindable` / `EditError::SlotType`.
 #[test]
 fn graph_edits_of_inputs_return_typed_errors() {
     let b = Builder::for_tests();
@@ -1334,16 +1334,13 @@ fn input_key_is_structured_not_debug_formatted_and_not_by_value_id() {
 }
 
 /// Card 528b (R466-013), SC-001. `Builder::slot_named` lets one graph hold several inputs of
-/// the same `Slot` kind (spec 266: one `ExpertPoolMap` table per MoE layer); the structured key
+/// the same `Slot` kind (for example, one per-layer slot table per MoE layer); the structured key
 /// must tell them apart by their typed tag, not collapse them to their shared role.
 ///
 /// Mutation (observed red, then reverted): `Graph::input_key`'s `Storage::Slot` arm changed to
-/// `Some(InputKey::Slot(SlotKey::new(role, None)))` unconditionally, discarding the parsed tag -
-/// the pre-528b shape, where every occurrence of a kind shared one label
-/// (`format!("{slot:?}").to_lowercase()`) and nothing but the raw name string (never a typed
-/// key) told two occurrences apart. `key0 == key1` failed
-/// (`assertion \`left != right\` failed`, both sides `Some(Slot(SlotKey { role: ExpertPoolMap,
-/// tag: None }))`). Restored, re-run green.
+/// `Some(InputKey::Slot(SlotKey::new(role, None)))` unconditionally, discarding the parsed tag.
+/// `key0 == key1` fails (`assertion \`left != right\` failed`, both sides sharing `tag: None`).
+/// Restored, re-run green.
 #[test]
 fn input_key_distinguishes_same_role_tagged_slots() {
     let b = Builder::for_tests();

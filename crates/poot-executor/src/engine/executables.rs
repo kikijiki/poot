@@ -10,8 +10,8 @@ use crate::{EntryId, ExecutableId, StageStats};
 pub(super) struct Executables<D: Device> {
     // Field order is drop order: loaded executables drop before the retired ones.
     loaded: Table<ExecutableId, Loaded<D>>,
-    /// Executables [`Self::unload`] removed while [`Loaded::needs_reset`] was set (core review CR30, cards
-    /// 549 SC-010/SC-011, moved from 546a): a failed transaction's completion is not proven, so its
+    /// Executables [`Self::unload`] removed while [`Loaded::needs_reset`] was set (core review CR30,
+    /// card 549 SC-010/SC-011): a failed transaction's completion is not proven, so its
     /// buffers/modules/events must outlive the handle rather than drop with it. Dropped by
     /// [`Self::release_retired`] the next time the engine proves its device has quiesced - one
     /// `Device` owns one native queue/stream, so any later successful `synchronize()` covers
@@ -91,7 +91,7 @@ impl<D: Device> Executables<D> {
     pub(super) fn unload(&mut self, exe: ExecutableId) -> Result<(), ExecError> {
         let loaded = self.loaded.remove(exe)?;
         if loaded.needs_reset {
-            // CR30 (SC-010/SC-011, moved from 546a): a failed transaction's completion is not
+            // CR30 (card 549 SC-010/SC-011): a failed transaction's completion is not
             // proven, so this executable's buffers/modules/events must outlive the handle.
             self.retired.push(loaded);
         } else {

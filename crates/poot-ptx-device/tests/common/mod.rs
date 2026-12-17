@@ -1,6 +1,5 @@
 //! Shared test support for the PTX device-contract tests (Card 549): one-shot and decode-entry
-//! helpers over `Engine<PtxDevice>`, replacing `PtxGraphExecutor::run_resident[_kv]`/`capture_decode`/
-//! `decode_step`. Every graph here is bound by name through a [`poot_quant::weights::WeightStore`]
+//! helpers over `Engine<PtxDevice>`. Every graph here is bound by name through a [`poot_quant::weights::WeightStore`]
 //! built from the caller's `HashMap<ValueId, Value>` through a `ConstWeights` map, since
 //! these fixtures have no driver to supply one.
 //!
@@ -176,10 +175,8 @@ fn slot_inputs<'a>(g: &Graph, inputs: &'a HashMap<ValueId, Value>) -> StepInputs
 }
 
 /// Device-resident, stateless run of `g` on the executor contract: a fresh one-shot executable loaded
-/// from `inputs`'s own consts, stepped once, unloaded. `g` must declare no carried state. The PTX
-/// twin of the deleted `PtxGraphExecutor::run_resident`/`run_resident_kv` before Card 549 (state must already be
-/// zero, since the contract always zero-seeds a freshly declared state buffer - every fixture below
-/// that carries state starts from zero, matching the old tests' own "zero seeded" setup).
+/// from `inputs`'s own consts, stepped once, unloaded. `g` must declare no carried state (the
+/// executor contract always zero-seeds a freshly declared state buffer).
 pub(crate) fn run_resident(
     device: &mut PtxDevice,
     g: &Graph,
@@ -257,8 +254,7 @@ pub(crate) fn run_resident_i32(
 }
 
 /// A long-lived decode entry over `g`, loaded with `inputs`'s own consts: `step` replays it once per
-/// call, with the carried state (if any) evolving in place across calls, exactly like the pre-549
-/// `CapturedDecode`/`decode_step` pair but through the executor contract.
+/// call, with the carried state (if any) evolving in place across calls through the executor contract.
 pub(crate) struct DecodeEntry<'d> {
     engine: poot_executor::Engine<PtxDeviceProxy<'d>>,
     exe: ExecutableId,
@@ -348,9 +344,9 @@ impl Drop for DecodeEntry<'_> {
     }
 }
 
-/// `Engine<D>` needs to own its device, but these tests want to keep reusing one `PtxDevice` (and its
+/// `Engine<D>` needs to own its device, but these tests reuse one `PtxDevice` (and its
 /// resident kernel/module caches) across several one-shot `run_resident`/`DecodeEntry` calls in the
-/// same `#[test]` fn, as the pre-549 `PtxGraphExecutor` did implicitly via its own cache fields. This
+/// same `#[test]` fn. This
 /// thin `Device` forwarder lets `Engine::new` borrow a `&mut PtxDevice` instead of owning one, so nothing
 /// here re-opens a CUDA context per call.
 pub(crate) struct PtxDeviceProxy<'d>(&'d mut PtxDevice);

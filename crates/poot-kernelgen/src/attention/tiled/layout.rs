@@ -55,11 +55,11 @@ pub(crate) struct TiledLayout {
     pub(super) k_chunk: usize,
     pub(super) v_chunk: usize,
     pub(super) selected: bool,
-    /// Whether `Q_ARRAY` packs two 16-bit fragment elements per `Ty::U32` LDS word.
+    /// Whether the staged Q array (`Self::q_array`) packs two 16-bit fragment elements per `Ty::U32` LDS word.
     pub(super) packed_q: bool,
     /// Whether `KV_ARRAY` packs two 16-bit fragment elements per `Ty::U32` LDS word.
     pub(super) packed_kv: bool,
-    /// Whether `V_ARRAY` (under `StagePipeline::DoubleAsync`) packs two 16-bit elements per `Ty::U32` word.
+    /// Whether the dedicated V array (`Self::v_array_dedicated`, under `StagePipeline::DoubleAsync`) packs two 16-bit elements per `Ty::U32` word.
     pub(super) packed_v: bool,
     /// Shared-memory staging pipeline (`Single` shared KV array or `DoubleAsync` disjoint K + V ring).
     pub(super) pipeline: StagePipeline,
@@ -315,7 +315,7 @@ impl TiledLayout {
                 (k_chunk, v_chunk)
             }
         };
-        // Every lane stages the same share of each tile ([`super::stage_strided`]).
+        // Every lane stages the same share of each tile ([`super::stage_strided_tile`]).
         let shared_dim = match spec.key {
             KeyLayout::Split { shared_dim } => shared_dim,
             KeyLayout::Single | KeyLayout::Paged { .. } => 0,
@@ -536,7 +536,7 @@ impl TiledLayout {
         }
     }
 
-    /// The elements of the dedicated `V_ARRAY` under `StagePipeline::DoubleAsync` (`0` under `Single`).
+    /// The elements of the dedicated V array (`Self::v_array_dedicated`) under `StagePipeline::DoubleAsync` (`0` under `Single`).
     fn v_len(&self, dv: usize) -> usize {
         if self.is_double_async() {
             dv * (self.v_chunk + FRAGMENT_PAD)
@@ -566,7 +566,7 @@ impl TiledLayout {
         })
     }
 
-    /// Dedicated `V_ARRAY` under `StagePipeline::DoubleAsync`, disjoint from `K_ARRAY` (`KV_ARRAY`).
+    /// Dedicated V array under `StagePipeline::DoubleAsync`, disjoint from `KV_ARRAY`.
     pub(super) fn v_array_dedicated(&self) -> Option<u8> {
         self.is_double_async().then(|| {
             FIXED_ARRAYS

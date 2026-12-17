@@ -21,9 +21,13 @@ pub(crate) struct DeviceFeatures {
     shader_int64: bool,
     /// The device is Vulkan 1.2, so the 1.1 and 1.2 feature structs below were queried.
     vulkan12_core: bool,
+    /// The device is Vulkan 1.3, so `PhysicalDeviceVulkan13Features` carries zero-init, subgroup-size
+    /// control and integer dot product directly without chaining their promoted KHR/EXT feature structs.
+    vulkan13_core: bool,
     storage_buffer16: bool,
     shader_float16: bool,
     shader_int8: bool,
+    shader_integer_dot_product: bool,
     storage_buffer8: bool,
     memory_model: bool,
     memory_model_device_scope: bool,
@@ -53,18 +57,26 @@ impl DeviceFeatures {
                 .any(|e| e.extension_name_as_c_str() == Ok(name))
         };
         let vulkan12_core = api_version >= vk::API_VERSION_1_2;
+        let vulkan13_core = api_version >= vk::API_VERSION_1_3;
         let has_coop = has(ash::khr::cooperative_matrix::NAME);
-        let has_zero_init = has(ash::khr::zero_initialize_workgroup_memory::NAME);
-        let has_size_control = has(ash::ext::subgroup_size_control::NAME);
+        let has_zero_init = !vulkan13_core && has(ash::khr::zero_initialize_workgroup_memory::NAME);
+        let has_size_control = !vulkan13_core && has(ash::ext::subgroup_size_control::NAME);
+        let has_int_dot_ext =
+            !vulkan13_core && vulkan12_core && has(ash::khr::shader_integer_dot_product::NAME);
         let has_memory_budget = has(ash::ext::memory_budget::NAME);
         let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut zero_init = vk::PhysicalDeviceZeroInitializeWorkgroupMemoryFeatures::default();
         let mut size_control = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+        let mut int_dot = vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR::default();
         let mut features2 = vk::PhysicalDeviceFeatures2::default();
         if vulkan12_core {
             features2 = features2.push_next(&mut v11).push_next(&mut v12);
+        }
+        if vulkan13_core {
+            features2 = features2.push_next(&mut v13);
         }
         if has_coop {
             features2 = features2.push_next(&mut coop);
@@ -75,31 +87,52 @@ impl DeviceFeatures {
         if has_size_control {
             features2 = features2.push_next(&mut size_control);
         }
+        if has_int_dot_ext {
+            features2 = features2.push_next(&mut int_dot);
+        }
         // SAFETY: `physical_device` is from `instance`'s own enumeration; the chain only holds structs
-        // the device's API version (1.2) or its extension list says it knows, and outlives the call.
+        // the device's API version (1.2/1.3) or its extension list says it knows, never mixing
+        // `PhysicalDeviceVulkan13Features` with the individual KHR/EXT structs promoted into 1.3,
+        // and every struct outlives the call.
         unsafe { instance.get_physical_device_features2(physical_device, &mut features2) };
         let core = features2.features;
         let on = |flag: vk::Bool32| flag == vk::TRUE;
+        let zero_initialize_workgroup_memory = if vulkan13_core {
+            on(v13.shader_zero_initialize_workgroup_memory)
+        } else {
+            has_zero_init && on(zero_init.shader_zero_initialize_workgroup_memory)
+        };
+        let subgroup_size_control = if vulkan13_core {
+            on(v13.subgroup_size_control) && on(v13.compute_full_subgroups)
+        } else {
+            has_size_control
+                && on(size_control.subgroup_size_control)
+                && on(size_control.compute_full_subgroups)
+        };
+        let shader_integer_dot_product = if vulkan13_core {
+            on(v13.shader_integer_dot_product)
+        } else {
+            has_int_dot_ext && on(int_dot.shader_integer_dot_product)
+        };
         DeviceFeatures {
             robust_buffer_access: on(core.robust_buffer_access),
             shader_float64: on(core.shader_float64),
             shader_int16: on(core.shader_int16),
             shader_int64: on(core.shader_int64),
             vulkan12_core,
+            vulkan13_core,
             storage_buffer16: vulkan12_core && on(v11.storage_buffer16_bit_access),
             shader_float16: vulkan12_core && on(v12.shader_float16),
             shader_int8: vulkan12_core && on(v12.shader_int8),
+            shader_integer_dot_product,
             storage_buffer8: vulkan12_core && on(v12.storage_buffer8_bit_access),
             memory_model: vulkan12_core && on(v12.vulkan_memory_model),
             memory_model_device_scope: vulkan12_core && on(v12.vulkan_memory_model_device_scope),
             subgroup_extended_types: vulkan12_core && on(v12.shader_subgroup_extended_types),
             cooperative_matrix_extension: has_coop,
             cooperative_matrix: has_coop && on(coop.cooperative_matrix),
-            zero_initialize_workgroup_memory: has_zero_init
-                && on(zero_init.shader_zero_initialize_workgroup_memory),
-            subgroup_size_control: has_size_control
-                && on(size_control.subgroup_size_control)
-                && on(size_control.compute_full_subgroups),
+            zero_initialize_workgroup_memory,
+            subgroup_size_control,
             memory_budget: has_memory_budget,
         }
     }
@@ -109,6 +142,7 @@ impl DeviceFeatures {
     pub(crate) fn shader_features(&self) -> poot_target::ShaderFeatures {
         poot_target::ShaderFeatures {
             float64: self.shader_float64,
+            integer_dot_product: self.shader_int8 && self.shader_integer_dot_product,
         }
     }
 
@@ -168,11 +202,14 @@ impl DeviceFeatures {
         if self.cooperative_matrix {
             extension_names.push(ash::khr::cooperative_matrix::NAME.as_ptr());
         }
-        if self.zero_initialize_workgroup_memory {
+        if !self.vulkan13_core && self.zero_initialize_workgroup_memory {
             extension_names.push(ash::khr::zero_initialize_workgroup_memory::NAME.as_ptr());
         }
-        if self.subgroup_size_control {
+        if !self.vulkan13_core && self.subgroup_size_control {
             extension_names.push(ash::ext::subgroup_size_control::NAME.as_ptr());
+        }
+        if !self.vulkan13_core && self.shader_integer_dot_product {
+            extension_names.push(ash::khr::shader_integer_dot_product::NAME.as_ptr());
         }
         if self.memory_budget {
             extension_names.push(ash::ext::memory_budget::NAME.as_ptr());
@@ -187,6 +224,11 @@ impl DeviceFeatures {
             .vulkan_memory_model(self.memory_model)
             .vulkan_memory_model_device_scope(self.memory_model_device_scope)
             .shader_subgroup_extended_types(self.subgroup_extended_types);
+        let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
+            .shader_zero_initialize_workgroup_memory(self.zero_initialize_workgroup_memory)
+            .subgroup_size_control(self.subgroup_size_control)
+            .compute_full_subgroups(self.subgroup_size_control)
+            .shader_integer_dot_product(self.shader_integer_dot_product);
         let mut coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default()
             .cooperative_matrix(self.cooperative_matrix);
         let mut zero_init = vk::PhysicalDeviceZeroInitializeWorkgroupMemoryFeatures::default()
@@ -194,6 +236,8 @@ impl DeviceFeatures {
         let mut size_control = vk::PhysicalDeviceSubgroupSizeControlFeatures::default()
             .subgroup_size_control(self.subgroup_size_control)
             .compute_full_subgroups(self.subgroup_size_control);
+        let mut int_dot = vk::PhysicalDeviceShaderIntegerDotProductFeaturesKHR::default()
+            .shader_integer_dot_product(self.shader_integer_dot_product);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(queue_infos)
             .enabled_features(&core)
@@ -201,14 +245,20 @@ impl DeviceFeatures {
         if self.vulkan12_core {
             info = info.push_next(&mut v11).push_next(&mut v12);
         }
+        if self.vulkan13_core {
+            info = info.push_next(&mut v13);
+        }
         if self.cooperative_matrix {
             info = info.push_next(&mut coop);
         }
-        if self.zero_initialize_workgroup_memory {
+        if !self.vulkan13_core && self.zero_initialize_workgroup_memory {
             info = info.push_next(&mut zero_init);
         }
-        if self.subgroup_size_control {
+        if !self.vulkan13_core && self.subgroup_size_control {
             info = info.push_next(&mut size_control);
+        }
+        if !self.vulkan13_core && self.shader_integer_dot_product {
+            info = info.push_next(&mut int_dot);
         }
         // SAFETY: the caller's contract; `info` and the structs chained into it outlive the call.
         Ok(unsafe { instance.create_device(physical_device, &info, None)? })
@@ -250,12 +300,15 @@ mod tests {
         ) else {
             return;
         };
+        // SAFETY: `Entry::load` increments the loader handle already opened for `ctx`.
+        let entry = unsafe { ash::Entry::load() }.unwrap();
+        let instance_ver = crate::context::init::negotiate_instance_version(&entry);
         // SAFETY: `ctx.physical_device` is valid for `ctx.instance`.
         let props = unsafe {
             ctx.instance
                 .get_physical_device_properties(ctx.physical_device)
         };
-        // SAFETY: as above.
+        // SAFETY: `ctx.physical_device` is valid for `ctx.instance`.
         let extensions = unsafe {
             ctx.instance
                 .enumerate_device_extension_properties(ctx.physical_device)
@@ -264,7 +317,7 @@ mod tests {
         let features = DeviceFeatures::query(
             &ctx.instance,
             ctx.physical_device,
-            props.api_version,
+            instance_ver.min(props.api_version),
             &extensions,
         );
         assert_eq!(
@@ -272,5 +325,33 @@ mod tests {
             vk::TRUE,
             "the device must be created with robustBufferAccess"
         );
+    }
+
+    /// FR-015: `shader_features().integer_dot_product` is true if and only if both `shader_int8` and
+    /// `shader_integer_dot_product` are supported and enabled. Mutation: drop the `shader_int8` conjunct;
+    /// the dot-without-int8 row goes red.
+    #[test]
+    fn integer_dot_product_requires_both_shader_int8_and_dot_product() {
+        let neither = DeviceFeatures::default();
+        assert!(!neither.shader_features().integer_dot_product);
+
+        let only_int8 = DeviceFeatures {
+            shader_int8: true,
+            ..DeviceFeatures::default()
+        };
+        assert!(!only_int8.shader_features().integer_dot_product);
+
+        let only_dot = DeviceFeatures {
+            shader_integer_dot_product: true,
+            ..DeviceFeatures::default()
+        };
+        assert!(!only_dot.shader_features().integer_dot_product);
+
+        let both = DeviceFeatures {
+            shader_int8: true,
+            shader_integer_dot_product: true,
+            ..DeviceFeatures::default()
+        };
+        assert!(both.shader_features().integer_dot_product);
     }
 }

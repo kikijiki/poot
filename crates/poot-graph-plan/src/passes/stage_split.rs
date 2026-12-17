@@ -48,7 +48,7 @@
 //!
 //! A transform that rewrites or relocates an equation - `cse`,
 //! `dce`, fuse, tiling, flash/rope rewrites, dtype and packed rewrites,
-//! `to_mixed_bf16`, `lower_nonlast_reduces`, `dtype_widen` - copies `Eqn::layer`, because those all
+//! `lower_nonlast_reduces`, `dtype_widen` - copies `Eqn::layer`, because those all
 //! carry the equation's `out` (or substitute for it) and a substitute computation belongs to the
 //! same layer. An equation with no source - emitted outside a [`poot_graph_ir::Builder::layer_scope`], or
 //! built by a fixture - is untagged, so a layer-cut split either sees exactly the layers the tracer

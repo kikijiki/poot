@@ -142,7 +142,7 @@ fn the_delta_rule_scan_is_bitwise_the_pre_card_chain() {
         .state_input("s", TensorType::f32(vec![1, 2, 4, 4]), StateRole::Recurrent)
         .unwrap();
     let ids = [q.id(), k.id(), v.id(), g.id(), beta.id(), s.id()];
-    // The tables the component used to build and pass in.
+    // Build the chunked delta-rule decomposition directly for reference comparison.
     let (o, s_chain) = delta_rule_chunked(
         &b,
         DeltaRuleInputs {

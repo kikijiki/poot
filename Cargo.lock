@@ -2161,6 +2161,7 @@ version = "0.0.0"
 name = "poot-kernel-ir"
 version = "0.0.0"
 dependencies = [
+ "poot-target",
  "poot-tensor",
  "serde",
  "serde_json",
@@ -2563,6 +2564,7 @@ dependencies = [
 name = "poot-target"
 version = "0.0.0"
 dependencies = [
+ "serde",
  "thiserror",
 ]
 

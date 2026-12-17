@@ -334,8 +334,7 @@ pub struct PoolRefill {
 }
 
 /// Recordings, replays and live memory by role, aggregated over every executable this executor
-/// holds (R-546-11): the bench profile report's one source, replacing the test-only `recordings()`/
-/// `read_state()` accessors the contract no longer has. `memory` is [`Device::memory`] (Card 547a): the
+/// holds (R-546-11): the bench profile report's one source. `memory` is [`Device::memory`] (Card 547a): the
 /// device's own runtime counters, not an engine-side tally, so cross-backend equality is not equal by
 /// construction.
 #[derive(Clone, Debug, PartialEq)]

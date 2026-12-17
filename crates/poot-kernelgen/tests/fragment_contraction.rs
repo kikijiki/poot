@@ -307,6 +307,9 @@ fn operand(precision: OperandPrecision, value: f32) -> f64 {
     match precision {
         OperandPrecision::Exact => f64::from(value),
         OperandPrecision::Narrow(dtype) => f64::from(round_to_fragment(dtype, value)),
+        OperandPrecision::QuantizedActivation(_) => {
+            unreachable!("float fragment contraction test exercises Exact/Narrow only")
+        }
     }
 }
 

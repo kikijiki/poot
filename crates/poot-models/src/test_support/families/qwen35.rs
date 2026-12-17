@@ -1,6 +1,6 @@
-//! The synthetic checkpoint fixtures of `architectures/qwen38_27b.rs`.
+//! The synthetic checkpoint fixtures of `architectures/qwen35.rs`.
 
-use crate::architectures::qwen38_27b::WRAPPER_TYPE;
+use crate::architectures::qwen35::WRAPPER_TYPE;
 use crate::registry::Fixture;
 use poot_quant::PackedPayload;
 use poot_quant::PackedWeight;

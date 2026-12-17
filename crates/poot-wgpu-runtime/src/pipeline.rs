@@ -1,11 +1,9 @@
 use crate::WgpuError;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Process-global monotonic buffer id (card 156 phase 3): a cheap identity tag for a
-/// [`WgpuBuffer`], distinct on every allocation, independent of wgpu's private resource ids. The
-/// cached-decode ping-pong KV recovery (poot-wgpu-device's `kv_parity`) uses it to tell whether a
-/// caller-supplied state buffer is one of its two held physical buffers (B2). Clones share it, since
-/// they share the same `wgpu::Buffer`.
+/// Process-global monotonic buffer id: a cheap identity tag for a [`WgpuBuffer`], distinct on every
+/// allocation and independent of wgpu's private resource ids. Clones share it, since they share the
+/// same `wgpu::Buffer`.
 pub(crate) static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_buffer_id() -> u64 {

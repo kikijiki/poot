@@ -59,10 +59,10 @@ pub(crate) struct Scenario {
     pub(crate) max_pod_age_min: u64,
     #[serde(default = "default_provision_timeout_s")]
     pub(crate) provision_timeout_s: u64,
-    /// Pool idle TTL in seconds (`PoolScheduler` mode; default 900 = 15 min).
+    /// Pool idle TTL in seconds (pool scheduler mode; default 900 = 15 min).
     #[serde(default = "default_idle_ttl_secs")]
     pub(crate) idle_ttl_secs: i64,
-    /// Scheduler tick cadence in seconds (`PoolScheduler` mode; default 30 s).
+    /// Scheduler tick cadence in seconds (pool scheduler mode; default 30 s).
     #[serde(default = "default_tick_secs")]
     pub(crate) tick_secs: u64,
     #[serde(default)]
@@ -295,13 +295,13 @@ pub(crate) struct ScenarioJob {
     /// Job execution budget in virtual seconds (bounds pod deadline during lease).
     #[serde(default = "default_job_budget_secs")]
     pub(crate) job_budget_secs: u64,
-    /// Optional explicit GPU pool class id (`PoolScheduler` mode).
+    /// Optional explicit GPU pool class id (pool scheduler mode).
     #[serde(default)]
     pub(crate) class_id: Option<String>,
-    /// Optional content-addressed SHA-256 digest for uploads (`PoolScheduler` mode; enables cache-hit testing).
+    /// Optional content-addressed SHA-256 digest for uploads (pool scheduler mode; enables cache-hit testing).
     #[serde(default)]
     pub(crate) upload_sha256: Option<String>,
-    /// Optional virtual timestamp offset (seconds from start) when this job is submitted (`PoolScheduler` mode).
+    /// Optional virtual timestamp offset (seconds from start) when this job is submitted (pool scheduler mode).
     #[serde(default)]
     pub(crate) submit_at_secs: u64,
     /// Optional hold duration in seconds (for `kind = "hold"`).

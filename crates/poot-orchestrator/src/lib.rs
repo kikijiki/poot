@@ -545,8 +545,8 @@ mod tests {
         guard.create_pod(&spec).expect("creates are allowed again");
     }
 
-    /// SC-001: the `verify-batch` subcommand no longer exists, so the parser refuses it as an unknown
-    /// subcommand. Re-adding a `VerifyBatch` arm to `Command` makes the parse succeed and this red.
+    /// SC-001: `verify-batch` is not a valid subcommand, so the parser refuses it as unknown.
+    /// Re-adding a `verify-batch` arm to `Command` makes the parse succeed and this red.
     #[test]
     fn verify_batch_is_an_unknown_subcommand() {
         let err = match Cli::try_parse_from([

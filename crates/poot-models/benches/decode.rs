@@ -1,6 +1,6 @@
 //! Criterion perf benches for the CPU-side decode and prefill pipelines (perf-regression suite, Stage B).
 //! Covers the hot host paths: tracing the graph, the cse + G5 fusion pass, and one CPU eager forward
-//! (`eval_with_state`) un-fused vs fused, for the masked decode step (one token, the per-token hot path) and
+//! (`eval`) un-fused vs fused, for the masked decode step (one token, the per-token hot path) and
 //! the whole-prompt prefill (`Model::trace` of a prefill step, the TTFT hot path, at two prompt lengths). Larger configs
 //! keep timings off the fixed graph-walk floor. GPU/PTX perf is measured by the RunPod cross-framework sweep.
 //!
@@ -131,7 +131,7 @@ fn model_big() -> MappedModel {
 /// one eager forward un-fused vs fused) over the whole-prompt prefill graph (a prefill step, `n` tokens
 /// at once), whose cost scales with prompt length (n^2 attention + per-token FFN). `trace` and `cse+fuse` run
 /// on the larger config (cheap graph-build passes); the eager `eval` pairs run on the small config at n=16
-/// and n=64, since a `cfg_big` prefill eval takes seconds per iteration, too slow and noisy for a
+/// and n=64, since a `model_big` prefill eval takes seconds per iteration, too slow and noisy for a
 /// microbench, while the small config stays in milliseconds and still shows length scaling and the fusion win.
 fn prefill_benches(c: &mut Criterion) {
     let model_b = model_big();

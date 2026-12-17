@@ -3,7 +3,7 @@
 //! KIR decode per `(format, op)`. No kernel source here names a scheme; every per-format fact comes
 //! from the descriptor's own constants. 542a covers the block-32 formats and `Schedule::Gemv`; 542b
 //! adds the K-quant super-blocks' packed `SubScale`/`SubMin` sub-factors and `Schedule::RegisterTiled` for
-//! `M > 1` (card 658: every `M > 1` block-diagonal split too, never `Schedule::Serial`, deleted).
+//! `M > 1` (card 658: every `M > 1` block-diagonal split too).
 
 mod decode_plan;
 mod family;
@@ -13,6 +13,7 @@ pub(crate) mod float_decode;
 mod indexed;
 mod kernel;
 mod planar;
+mod q8_1;
 mod source;
 
 #[cfg(test)]
@@ -26,6 +27,10 @@ pub(crate) use kernel::{
     PackedSiblingPlan, PackedSiblingReader, packed_contraction, packed_kernel,
     packed_sibling_gemv_body_cost, packed_value_bits,
 };
+pub use q8_1::{
+    PackedQ8_1Contraction, Q8_1Schedule, Q8_1Shape, QuantizeActivationQ8_1Spec, SiblingQ8_1Spec,
+};
+pub(crate) use q8_1::{generate_packed_q8_1, generate_sibling_q8_1, quantize_activation_q8_1_body};
 
 #[cfg(test)]
 mod float_decode_tests {
@@ -1805,6 +1810,9 @@ mod contraction_tests {
             match precision {
                 OperandPrecision::Exact => x,
                 OperandPrecision::Narrow(d) => round(d, x),
+                OperandPrecision::QuantizedActivation(_) => {
+                    unreachable!("narrowed packed test exercises Narrow only")
+                }
             }
         };
         let forms = [
@@ -2450,12 +2458,10 @@ mod contraction_tests {
     /// third row-tile and a second column-tile), so the grid split `g -> (trow, tcol)` depends on `tiles_col =
     /// ceil(out / tile_cols)` exactly (mutants-m4 H6: at 12 `ceil(12/8) = 2` where `12/8 = 1`).
     ///
-    /// Card 658: `blocks == 1` only through card 542b/545b - a `blocks > 1` (ADR-0109 block-diagonal)
-    /// claim could have a row-tile straddle two blocks whenever `m_per_block` was not a multiple of
-    /// the tile, so a straddling tile would read the wrong block's weight for some of its rows and the
-    /// planner fell back to the per-thread-unbounded `Schedule::Serial` instead (since deleted:
-    /// nothing plans it any more). `tiled_body` now lays its tiles out per block (`b = g /
-    /// tiles_per_block`, fixed per workgroup), so this test's `blocks == 1` cases stay green unchanged.
+    /// Card 658: `tiled_body` lays tiles out per block (`b = g / tiles_per_block`, fixed per workgroup)
+    /// so a `blocks > 1` (ADR-0109 block-diagonal) row-tile never straddles two blocks when
+    /// `m_per_block` is not a multiple of the tile; this test's `blocks == 1` cases exercise the
+    /// single-block aligned and ragged shapes.
     #[test]
     fn contraction_tiled_matches_reference_aligned_and_ragged() {
         for format in block32().into_iter().chain(kquant()) {
@@ -2467,9 +2473,7 @@ mod contraction_tests {
     }
 
     /// SC-002 (card 658, GPU-free rehearsal): `Contraction` `Schedule::RegisterTiled` over a block-diagonal
-    /// claim (`blocks = 3`) whose `m_per_block = 7` is not a multiple of `tile = 4` - the exact shape
-    /// `try_plan_contraction` used to refuse to tile and fall back to the per-thread-
-    /// unbounded `Schedule::Serial` for (`Serial` since deleted). Every
+    /// claim (`blocks = 3`) whose `m_per_block = 7` is not a multiple of `tile = 4`. Every
     /// output is checked against
     /// `contraction_fixture`'s block-diagonal reference (`reference_contraction`'s `b = row_idx /
     /// m_per_block`, a fresh partial sum per block), so a tile that reused another block's decoded
@@ -2497,8 +2501,8 @@ mod contraction_tests {
     /// (`contraction_tiled_folded_grid_matches_reference_on_wgpu` runs this identical geometry on real
     /// hardware without ever catching it) - hard-faults on it.
     ///
-    /// Mutation: drop the `in_range` term from `store_ok` (keep `row_ok & col_ok` alone, as
-    /// before card 658's fix). Red: `InterpError::Fault { fault: OutOfBounds { .. }, .. }` ("buffer index 160
+    /// Mutation: drop the `in_range` term from the store guard (keep `row_ok & col_ok` alone). Red:
+    /// `InterpError::Fault { fault: OutOfBounds { .. }, .. }` ("buffer index 160
     /// is out of bounds for length 48" for a `rows=12, out_per_block=4` Q4_0 fixture). Restored; green.
     #[test]
     fn contraction_tiled_folded_grid_padding_workgroups_stay_in_bounds() {
@@ -2832,8 +2836,7 @@ mod contraction_tests {
     /// SC-001/SC-002 (card 658, device tier 2, wgpu/RADV): the real-hardware counterpart of
     /// `contraction_tiled_matches_reference_block_diagonal_ragged` - a block-diagonal `Schedule::RegisterTiled`
     /// claim (`blocks = 3`, `m_per_block = 7` not a multiple of `tile = 4`) completes under the GPU
-    /// lock and matches the CPU oracle, proving the shape `try_plan_contraction` used to refuse to
-    /// tile (falling back to the per-thread-unbounded `Schedule::Serial`) now dispatches
+    /// lock and matches the CPU oracle, proving the ragged block-diagonal shape dispatches
     /// bounded and correct on real hardware.
     #[test]
     fn contraction_tiled_matches_reference_block_diagonal_ragged_on_wgpu() {

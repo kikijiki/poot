@@ -1,6 +1,6 @@
 //! Per-eqn routing: the strided-view promotion pass (`compute_views`, spec 132) and the dispatch
-//! predicates and launch-grid math (`is_tileable_matmul`, `is_batched_tileable_matmul`,
-//! `is_decode_attn_gemv`, `is_elementwise_2d`, [`default_grid_in`], ...). The planner computes each
+//! predicates and launch-grid math (`is_tileable_matmul_in`, `is_batched_tileable_matmul_in`,
+//! `is_decode_attn_gemv_in`, `is_elementwise_2d`, [`gemv_launch`], ...). The planner computes each
 //! eqn's launch grid once, alongside the kernel choice it shapes, and stores it in the [`Plan`]
 //! (card 525); no separate dispatch-time function re-derives it. Also the `*_plan` helpers that build
 //! a chunked [`Plan`] for ops whose dispatch can exceed a single-launch cap (RADV 2^15-tile miscompile,
@@ -747,7 +747,7 @@ pub(crate) const SCATTER_UPDATE_WG: usize = 64;
 /// `caps.watchdog_budget`'s `scatter_update_work` source units, or on a device with no watchdog budget,
 /// it is one dispatch. Otherwise it splits into dispatches over disjoint source-unit windows (card 159: the
 /// per-layer KV write of a wide batched prefill is millions of elements, over `poot-wgpu-device`'s 4M
-/// `flush_work` cap alone, so the box's own wgpu/RADV device keeps each chunk to 1M, a small fraction of
+/// flush budget alone, so the box's own wgpu/RADV device keeps each chunk to 1M, a small fraction of
 /// that cap, so chunks batch with their neighbors).
 pub(crate) fn scatter_update_plan(
     site: Site<'_>,
@@ -1034,8 +1034,7 @@ fn attention_wave_grids(
 }
 
 /// The fragments one wave holds over a `rows x cols` tile that `waves` waves cover, where both operands are
-/// loaded every step: the most square grid (the fewest operand fragment loads per multiply, as
-/// [`attention_lane_tile`] weighs lane tiles), ties to fewer wave columns (fewer lanes to combine a row over).
+/// loaded every step: the most square grid (the fewest operand fragment loads per multiply), ties to fewer wave columns (fewer lanes to combine a row over).
 fn attention_wave_tile(rows: usize, cols: usize, waves: usize) -> Option<poot_kernelgen::WaveTile> {
     attention_wave_grids(rows, cols, waves).min_by_key(|tile| (tile.rows + tile.cols, tile.waves_n))
 }
@@ -1478,7 +1477,7 @@ pub(crate) fn attention_watchdog_work(
 }
 
 /// Is this `MatMul` a candidate for the shared-weight register-tiled GEMM (`kg::DenseTiledWeight::KnF32`, card 099b),
-/// the contraction choice `planner::matmul` makes (Card 557; it was the `tile_matmuls` retag)? Backend
+/// the contraction choice `planner::matmul` makes (Card 557)? Backend
 /// agnostic: F32 operands, a rank-2 `[K,N]` shared weight (input 1), and `M > 1` once every leading dim folds
 /// into M (card 167: the decode tracer's `[batch, 1, N]` middle axis is always 1; `M == 1` is the decode
 /// GEMV). BF16 operands stay off it so the WMMA / tensor-core arms see them, and F16 operands because the
@@ -1736,7 +1735,7 @@ pub(crate) fn is_elementwise_2d_in(
         // A float pointwise region (the exact-I32 regions launch their own packed grid).
         OpKind::Fused(_) => g.aval(eqn.out).dtype != DType::I32 && out_numel > fold_ceiling,
         // An F32 or (Card 1007) packed-F16 contraction over a checkpoint-order weight: the one-thread-per-output
-        // fallback when neither the GEMV nor the tiled GEMM is taken. The tiled GEMM is a `custom_grid` that
+        // fallback when neither the GEMV nor the tiled GEMM is taken. The tiled GEMM uses a custom grid that
         // `finalize` already skips.
         OpKind::DenseContraction {
             weight: DType::F32 | DType::F16,

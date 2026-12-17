@@ -207,8 +207,7 @@ mod pending_fault_tests {
         );
     }
 
-    /// `submit_cached`'s error-word buffer is the SAME buffer across every step (unlike
-    /// `submit_dispatches`, which rebuilds one fresh per call), so it must be re-zeroed and
+    /// `submit_cached`'s error-word buffer is reused across every step, so it must be re-zeroed and
     /// re-registered on every call - built once here (`build_cached_dispatch`), then re-submitted 3
     /// times over the SAME `CachedDispatch`/buffers with different index content
     /// (`WgpuContext::write_u32`), proving both halves: a step-2 fault is caught, and it does not haunt
@@ -434,9 +433,7 @@ mod pending_fault_tests {
 /// entry points, not a panic (round 1's mistake) and not silently unchecked (round 2's
 /// mistake, this round's fix). Each test drives the real public API - `WgpuContext::upload_i32_writable` +
 /// `WgpuBuffer::with_storage` + `WgpuContext::write_f32` - no forged private field. Needs a real device
-/// only to obtain a `wgpu::Buffer` handle; the check itself is host-side bookkeeping. `write_f32_at`/
-/// `write_i32_at` (the former partial-write analogues, Card 527 review G2) are deleted (Card 547a,
-/// strict dead-pub).
+/// only to obtain a `wgpu::Buffer` handle; the check itself is host-side bookkeeping.
 mod storage_checked_write_tests {
 
     use crate::WgpuContext;
@@ -471,9 +468,8 @@ mod storage_checked_write_tests {
         ));
     }
 
-    /// A buffer retagged to the write's storage (mirroring `bind_resident`'s slot-cache-hit retag when a
-    /// reused slot's lane flips, card 527 review G1) accepts the write cleanly - the check is not
-    /// vacuously always-failing, and a legitimate lane flip is not blocked.
+    /// A buffer retagged to the write's storage (card 527 review G1) accepts the write cleanly - the
+    /// check is not vacuously always-failing, and a legitimate lane flip is not blocked.
     #[test]
     fn write_into_a_buffer_retagged_to_match_binds_cleanly() {
         let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
@@ -927,8 +923,8 @@ fn bf16_round_trips_through_the_storage_typed_primitives_with_exactly_elems_time
 /// return the typed [`WgpuError::RangeOutOfBounds`] (mirroring [`WgpuContext::write_with`]'s own
 /// `checked_byte_range` check), never panic inside wgpu's own validation layer. A BF16 buffer (odd
 /// element count, so its allocated capacity is itself padded to a 4-byte multiple below the
-/// requested-but-refused size) is the same shape an earlier bug had: `out.len()` not a multiple of
-/// 4 used to make the device-side padded copy overrun a source whose own capacity was never checked.
+/// requested-but-refused size) checks that an `out.len()` not a multiple of 4 never overruns the
+/// source's allocated capacity on the device-side padded copy.
 ///
 /// Mutation (recorded here, applied by hand against real hardware, never left in the tree; card 547a): in `WgpuContext::read_bytes` (`crates/poot-wgpu-runtime/src/context/readback.rs`), removed the
 /// `checked_byte_range("read_bytes", b, 0, out.len())?;` call at the top of the function (the
@@ -1327,9 +1323,8 @@ fn write_host_bytes(
     })
 }
 
-/// POOT-1313: an upload to a device that is gone names the device. wgpu returns no staging view then, and the
-/// write used to report it as a misaligned range (`write_with at byte offset 0 of 8397824 bytes is not word
-/// aligned`, a length that is a multiple of four). Driven through the production `write_with` on a device the
+/// POOT-1313: an upload to a device that is gone names the device instead of reporting a misaligned
+/// range (`write_with` returns `WgpuError::DeviceLost` when wgpu yields no staging view). Driven through the production `write_with` on a device the
 /// test destroyed, the stand-in for the context a dispatch past the display watchdog resets.
 /// Mutation: map the missing staging view back to `WgpuError::Misaligned`; the match goes red.
 #[test]

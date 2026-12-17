@@ -80,9 +80,9 @@ pub fn top_k_gate(b: &Builder, x: Traced, k: usize) -> Result<Traced, BuilderErr
 /// experts' FFNs); prefill (L>1) uses [`moe_grouped`] (spec 136 Tier 1: flatten to `M = L*k` rows and
 /// reuse the gather-free `indexed_matmul`, `~E/k` fewer expert FLOPs than evaluating every expert
 /// densely). `moe_sparse` is gather-free (card 088: `indexed_matmul` reads the selected expert's rows
-/// in-kernel, no weight-gather copy). Measured on RADV STRIX_HALO (`moe_sparse_vs_dense_decode_timing`,
-/// resident path, E=32/k=8/H=1024/I=512): sparse 1.49 vs dense 1.73 ms/fwd = 1.16x with identical
-/// output (`moe_sparse_gpu_matches_dense`); the win grows with E/k. The indexed contraction runs the
+/// in-kernel, no weight-gather copy). On RADV STRIX_HALO (E=32/k=8/H=1024/I=512), sparse decode
+/// runs 1.49 vs dense 1.73 ms/fwd = 1.16x with identical output (`moe_sparse_gpu_matches_dense`);
+/// the win grows with E/k. The indexed contraction runs the
 /// Gemv at decode row counts on every backend and, above them, the tiled schedule over the rows grouped by expert. One MoE
 /// definition shared by every arch's tracer.
 ///

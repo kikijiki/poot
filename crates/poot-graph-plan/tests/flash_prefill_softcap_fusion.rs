@@ -1,5 +1,5 @@
 //! Card 198: `Attention{softcap: Some(c)}` must reproduce `ops::attention_prefill_softcap`'s
-//! `c * tanh(scores/c)` clamp exactly. Gemma2 numbers: `d=256` (`gemma2_2b()` head_dim, also the imported
+//! `c * tanh(scores/c)` clamp exactly. Gemma2 numbers: `d=256` (Gemma2-2B head_dim, also the imported
 //! flash-prefill kernel's LDS cap), `cap=50.0` (`attn_logit_softcap`), `n_rep=4`/`hkv=2` as a representative GQA ratio.
 //!
 //! Q/K are `fill`'s `[-1,1)` amplified 8x so raw scaled scores reach into and past the cap; the sensitivity

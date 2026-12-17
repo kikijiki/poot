@@ -1,11 +1,6 @@
 //! `optimize` oracle checks, dispatch-count regressions, and flash-attention pass fusion equivalence
-//! over real qwen2-shaped graphs, moved from `poot-eval/src/tests/flash_optimize.rs` with the passes
-//! themselves (card 626) - poot-eval must never depend on poot-graph-plan (its own architecture
-//! test); this crate already dev-depends on poot-eval, so an integration test here can drive both.
-//! (`masked_decode_matches_sliced`/`flash_prefill_tracer_matches_decomposed_prefill`/
-//! `flash_decode_op_matches_decomposed_masked` stayed behind in poot-eval: they exercise the
-//! `Attention` ops directly through dedicated model tracers, never
-//! a poot-graph-plan pass.)
+//! over real qwen2-shaped graphs (Card 626). `poot-eval` does not depend on `poot-graph-plan`, so
+//! this crate's integration tests drive both together.
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::{Graph, OpKind, Slot, Storage, ValueId};

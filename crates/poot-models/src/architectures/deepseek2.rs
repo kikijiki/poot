@@ -181,7 +181,7 @@ const INDEX_HEADS: ConfigField = ConfigField::hf("index_n_heads");
 const INDEX_DIM: ConfigField = ConfigField::hf("index_head_dim");
 const INDEX_TOPK: ConfigField = ConfigField::hf("index_topk");
 
-/// `llama.cpp`'s `LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX` and `_SIGMOID`.
+/// `llama.cpp`'s `LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX` and `LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID`.
 const GATING_SOFTMAX: u64 = 1;
 const GATING_SIGMOID: u64 = 2;
 
@@ -447,6 +447,7 @@ fn yarn(
         attention_factor: Option<f32>,
         mscale: Option<f32>,
         mscale_all_dim: Option<f32>,
+        truncate: bool,
     }
     let scaling = match fields.raw() {
         RawConfig::HfJson { config, .. } => {
@@ -483,6 +484,13 @@ fn yarn(
                 })
                 .transpose()?
                 .unwrap_or(max_positions);
+            let flag = |key: &'static str| {
+                block
+                    .get(key)
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_bool().ok_or_else(|| wrong("rope_scaling.truncate")))
+                    .transpose()
+            };
             Scaling {
                 factor: float("factor")?
                     .ok_or(fields.error("rope_scaling.factor", ConfigReason::Missing))?,
@@ -492,6 +500,7 @@ fn yarn(
                 attention_factor: float("attention_factor")?,
                 mscale: float("mscale")?,
                 mscale_all_dim: float("mscale_all_dim")?,
+                truncate: flag("truncate")?.unwrap_or(true),
             }
         }
         RawConfig::Gguf(gguf) => {
@@ -528,6 +537,7 @@ fn yarn(
                 attention_factor: float("deepseek2.rope.scaling.attn_factor")?,
                 mscale: mscale_all_dim,
                 mscale_all_dim,
+                truncate: true,
             }
         }
     };
@@ -565,6 +575,7 @@ fn yarn(
             beta_fast: scaling.beta_fast,
             beta_slow: scaling.beta_slow,
             attention_factor: Some(attention_factor),
+            truncate: scaling.truncate,
         },
         softmax_scale_sq,
     ))

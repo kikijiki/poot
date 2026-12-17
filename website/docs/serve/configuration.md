@@ -31,7 +31,7 @@ The command-line options of `poot-serve`. Every setting is a flag: no environmen
 | `--max-seq N` | `4096` | Positions per sequence, or tokens per text of an embedding or reranking model, capped at the model's own limit. At least 1. |
 | `--expert-pool ROWS` | off | Page every routed expert table through a pool of `ROWS` resident rows per layer. |
 | `--kv-dtype DTYPE` | model's preference, else `f16` | What the KV cache stores: `f16`, `bf16` or `f32` (the exact reference, twice the bytes). Attention computes in f32 either way. See [KV cache storage dtype](../architecture/attention.mdx#storage-dtype). |
-| `--matmul-precision POLICY` | `narrow` | How contraction and attention operands are read: `exact` (as the graph declares them) or `narrow` (rounded to the target's matrix-unit dtype on the ops a matrix unit runs faster than the exact schedule, accumulated in f32; decode GEMVs stay exact). A target with no matrix unit, and an op where the exact schedule is cheaper, run `exact` whichever is asked; pass `exact` for the graph's own precision. See [Operand precision](../architecture/graph-ir.mdx#operand-precision). |
+| `--matmul-precision POLICY` | `narrow` | How contraction and attention operands are read: `exact` (as the graph declares them), `narrow` (rounded to the target's matrix-unit dtype on the ops a matrix unit runs faster than the exact schedule, accumulated in f32; decode GEMVs stay exact), or `q8_1` (opt-in Q8_1 quantized-activation integer contractions for eligible integer block-quantized weights on targets with int8 matrix units or integer dot product; decode GEMVs stay exact and other ops follow `narrow`). A target without the required hardware units runs `exact` whichever is asked; pass `exact` for the graph's own precision. See [Operand precision](../architecture/graph-ir.mdx#operand-precision). |
 | `--check-ranges` | off | Debug aid for a `narrow` run: find where it leaves f16's range. Every operand rounded to f16 gets a check, and a step with an element beyond f16's range fails with a validation error naming the first operation, its layer and the operand (`f16_range.3.l17.attention.query`) instead of a non-finite logit. It costs a reduction per checked value and a readback per step, so leave it off when serving. See [Operand precision](../architecture/graph-ir.mdx#operand-precision). |
 
 Refusals at startup:
@@ -48,7 +48,7 @@ Refusals at startup:
 - `--chat-template` with a value that has no jinja syntax (poot has no built-in templates), a template that does not compile, or a vision-language checkpoint. A template that fails to render a conversation answers that request with an error, never another format.
 - `--expert-pool` on a model with no routed experts, or `ROWS` outside the range from the experts one token selects (inclusive) to the model's expert count (exclusive).
 - `--kv-dtype` with a value other than `f16`, `bf16` or `f32`, and `bf16` on `wgpu` or `vulkan` (SPIR-V has no bf16 type).
-- `--matmul-precision` with a value other than `exact` or `narrow`.
+- `--matmul-precision` with a value other than `exact`, `narrow`, or `q8_1`.
 
 `--rows` and `--max-seq` are halved by the memory fit (`--max-seq` to a floor of 128) until the workload fits. `/health` reports the values it settled on.
 

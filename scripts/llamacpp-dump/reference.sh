@@ -2,7 +2,7 @@
 # Regenerate the committed llama.cpp references of the real Qwen3.8-27B GGUF: the activations of its first GDN
 # layer (the `the_real_gguf_gdn_layer_matches_the_llama_cpp_activation` row) and the per-row dequantization
 # table (the `the_real_gguf_rows_dequantize_to_the_llama_cpp_reference` row), both in
-# crates/poot-models/src/architectures/qwen38_27b.rs.
+# crates/poot-models/src/architectures/qwen35.rs.
 #
 #   scripts/llamacpp-dump/reference.sh <Qwen3.8-27B-UD-Q4_K_XL.gguf> [dump-build-dir]
 #

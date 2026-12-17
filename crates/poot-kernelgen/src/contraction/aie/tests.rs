@@ -270,7 +270,7 @@ fn tiled_fragments(
 ///
 /// Mutation: swap the K-loop operand index in `tile_program` (find `A`'s fragment with `B`'s blocks and
 /// `B`'s with `A`'s); every case goes red. Mutation: start the carried program's accumulator at zero
-/// (`WmmaZero` in `start_accumulator` whatever `carried`); every streamed case goes red. Mutation: reverse the
+/// (`WmmaZero` when initializing the accumulator whatever `carried`); every streamed case goes red. Mutation: reverse the
 /// interpreter's `k` loop in `wmma_mma`; every case goes red.
 #[test]
 fn every_fragment_tiling_assembles_the_narrowed_oracle_bit_for_bit() {

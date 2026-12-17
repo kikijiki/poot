@@ -11,8 +11,7 @@ use std::fmt;
 // `poot_tensor::DType` directly, with no alias through this crate.
 pub(crate) use poot_tensor::DType;
 
-/// Card 529 (R466-011): the class `infer` checks a dtype against, replacing the ad hoc per-op dtype
-/// ladders that used to re-derive this by name. Every [`DType`] this crate's ops see has exactly one
+/// Card 529 (R466-011): the class `infer` checks a dtype against. Every [`DType`] this crate's ops see has exactly one
 /// class; there is no context-dependent overlap (a `Packed` value is never also an `Index`). The
 /// dtypes `poot_tensor::DType` added for checkpoint storage only (`Bool`, `U8`, `I16`, `U16`, `U32`,
 /// `I64`, `U64`, `F64`, `E8M0`) classify `StorageOnly`, the same as `E4M3FN`: none of them has

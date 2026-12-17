@@ -6,9 +6,9 @@
 use super::statement::{stmt_defs, stmt_uses, terminator_defs, terminator_uses};
 use super::{
     AsyncCopyCache, BasicBlock, BinOp, BlockId, Body, COLLECTIVE_LANES, Constant,
-    ConstantTableDecl, FragmentHolder, FragmentRole, FragmentTy, IndexAxis, Local, Operand, Place,
-    ProjectionElem, Rvalue, Statement, Terminator, Ty, WmmaDtype, WmmaMat, WmmaShape,
-    WorkgroupLocalDecl, accumulator_map,
+    ConstantTableDecl, FragmentHolder, FragmentRole, FragmentTy, IndexAxis, LaneMap, Local,
+    Operand, Place, ProjectionElem, Rvalue, Statement, Terminator, Ty, WmmaDtype, WmmaMat,
+    WmmaShape, WorkgroupLocalDecl, accumulator_map,
 };
 use std::collections::HashSet;
 use std::fmt;
@@ -256,6 +256,16 @@ pub enum VerifyErrorKind {
         barrier: BlockId,
         /// The branch's reconvergence block, if its arms reunite.
         reconverge: Option<BlockId>,
+    },
+    /// [`Statement::WmmaPackS8`] word count disagrees with its [`LaneMap`].
+    #[error("WmmaPackS8 for {layout:?} expects {expected} u32 words, found {found}")]
+    WmmaPackWordCount {
+        /// The declared hardware lane map.
+        layout: LaneMap,
+        /// Words required by `layout`.
+        expected: usize,
+        /// Words supplied.
+        found: usize,
     },
     /// [`Statement::AsyncCopyGlobalToLds`] `bytes` is not `4`, `8`, or `16`.
     #[error("async global-to-LDS copy width {bytes} bytes is invalid (expected 4, 8, or 16)")]
@@ -598,10 +608,18 @@ impl Body {
                 self.check_wmma_shape(*shape)?;
                 let element = self.fragment_tile(*shape, tile)?;
                 let expected = match role {
-                    FragmentRole::Matrix(which) => FragmentTy::matrix(*which, *dtype, *shape),
+                    FragmentRole::Matrix(which) => {
+                        if *dtype == WmmaDtype::S8 {
+                            expect_ty("S8 fragment matrix tile", &Ty::U32, &element.ty)?;
+                        }
+                        FragmentTy::matrix(*which, *dtype, *shape)
+                    }
                     FragmentRole::Accumulator => {
-                        // The accumulator is f32 on every matrix unit: another element would be reinterpreted.
-                        expect_ty("fragment accumulator tile", &Ty::F32, &element.ty)?;
+                        expect_ty(
+                            "fragment accumulator tile",
+                            &dtype.accumulator_ty(),
+                            &element.ty,
+                        )?;
                         FragmentTy::accumulator(*dtype, *shape)
                     }
                 };
@@ -631,8 +649,7 @@ impl Body {
             } => {
                 self.check_wmma_shape(*shape)?;
                 let element = self.writable_element(tile)?;
-                // The accumulator is f32 on every matrix unit: a store of another element would reinterpret it.
-                expect_ty("fragment store tile", &Ty::F32, &element.ty)?;
+                expect_ty("fragment store tile", &dtype.accumulator_ty(), &element.ty)?;
                 self.expect_fragment(*src, FragmentTy::accumulator(*dtype, *shape))
             }
             Statement::WmmaZero { dtype, shape, dst } => {
@@ -652,31 +669,38 @@ impl Body {
                 self.check_wmma_shape(*shape)?;
                 let lds_ty = self.workgroup_array(*array)?.elem_ty.clone();
                 match role {
-                    FragmentRole::Matrix(_) => {
-                        let want = match dtype {
-                            WmmaDtype::F16 => Ty::F16,
-                            WmmaDtype::Bf16 => Ty::BF16,
-                        };
-                        if lds_ty == Ty::U32 {
-                            if stride % 2 != 0 {
-                                return Err(VerifyErrorKind::InvalidOperandType {
-                                    what: "packed U32 fragment LDS load requires an even stride",
-                                    found: Ty::U32,
+                    FragmentRole::Matrix(_) => match dtype {
+                        WmmaDtype::S8 => {
+                            expect_ty("S8 fragment matrix LDS array element", &Ty::U32, &lds_ty)?;
+                        }
+                        WmmaDtype::F16 | WmmaDtype::Bf16 => {
+                            let want = match dtype {
+                                WmmaDtype::F16 => Ty::F16,
+                                WmmaDtype::Bf16 => Ty::BF16,
+                                WmmaDtype::S8 => unreachable!(),
+                            };
+                            if lds_ty == Ty::U32 {
+                                if stride % 2 != 0 {
+                                    return Err(VerifyErrorKind::InvalidOperandType {
+                                        what: "packed U32 fragment LDS load requires an even stride",
+                                        found: Ty::U32,
+                                    });
+                                }
+                            } else if lds_ty != want {
+                                return Err(VerifyErrorKind::TypeMismatch {
+                                    what: "fragment matrix LDS array element",
+                                    expected: want,
+                                    found: lds_ty,
                                 });
                             }
-                        } else if lds_ty != want {
-                            return Err(VerifyErrorKind::TypeMismatch {
-                                what: "fragment matrix LDS array element",
-                                expected: want,
-                                found: lds_ty,
-                            });
                         }
-                    }
+                    },
                     FragmentRole::Accumulator => {
-                        if lds_ty != Ty::F32 && lds_ty != Ty::U32 {
+                        let acc_ty = dtype.accumulator_ty();
+                        if lds_ty != acc_ty && lds_ty != Ty::U32 {
                             return Err(VerifyErrorKind::TypeMismatch {
                                 what: "fragment accumulator LDS array element",
-                                expected: Ty::F32,
+                                expected: acc_ty,
                                 found: lds_ty,
                             });
                         }
@@ -691,6 +715,28 @@ impl Body {
                 };
                 self.expect_fragment(*dst, expected)
             }
+            Statement::WmmaPackS8 {
+                which,
+                layout,
+                words,
+                dst,
+            } => {
+                let expected = match layout {
+                    LaneMap::NvptxM16N8K16 => 2,
+                    LaneMap::Rdna3 => 4,
+                };
+                if words.len() != expected {
+                    return Err(VerifyErrorKind::WmmaPackWordCount {
+                        layout: *layout,
+                        expected,
+                        found: words.len(),
+                    });
+                }
+                for word in words {
+                    expect_ty("WmmaPackS8 word", &Ty::U32, &self.operand_ty(word)?)?;
+                }
+                self.expect_operand_fragment(*dst, *which, WmmaDtype::S8, WmmaShape::M16N16K16)
+            }
             Statement::WmmaStoreLds {
                 dtype,
                 shape,
@@ -701,10 +747,11 @@ impl Body {
             } => {
                 self.check_wmma_shape(*shape)?;
                 let lds_ty = self.workgroup_array(*array)?.elem_ty.clone();
-                if lds_ty != Ty::F32 && lds_ty != Ty::U32 {
+                let acc_ty = dtype.accumulator_ty();
+                if lds_ty != acc_ty && lds_ty != Ty::U32 {
                     return Err(VerifyErrorKind::TypeMismatch {
                         what: "fragment accumulator LDS array element",
-                        expected: Ty::F32,
+                        expected: acc_ty,
                         found: lds_ty,
                     });
                 }
@@ -712,12 +759,20 @@ impl Body {
                 self.expect_fragment(*src, FragmentTy::accumulator(*dtype, *shape))
             }
             Statement::WmmaElemRead { src, idx, dst } => {
-                self.check_accumulator_element(*src, *idx)?;
-                expect_ty("fragment element", &Ty::F32, self.declared(*dst)?)
+                let dtype = self.check_accumulator_element(*src, *idx)?;
+                expect_ty(
+                    "fragment element",
+                    &dtype.accumulator_ty(),
+                    self.declared(*dst)?,
+                )
             }
             Statement::WmmaElemWrite { dst, idx, value } => {
-                self.check_accumulator_element(*dst, *idx)?;
-                expect_ty("fragment element", &Ty::F32, &self.operand_ty(value)?)
+                let dtype = self.check_accumulator_element(*dst, *idx)?;
+                expect_ty(
+                    "fragment element",
+                    &dtype.accumulator_ty(),
+                    &self.operand_ty(value)?,
+                )
             }
             Statement::Fence { .. } | Statement::SchedulingBoundary => Ok(()),
             Statement::AsyncCopyGlobalToLds {
@@ -844,13 +899,14 @@ impl Body {
     }
 
     /// `l` must be an accumulator fragment of the shape [`accumulator_map`] describes, and `idx` one of its
-    /// per-lane elements.
-    fn check_accumulator_element(&self, l: Local, idx: u8) -> Check<()> {
-        match self.declared(l)? {
+    /// per-lane elements. Returns the fragment's [`WmmaDtype`].
+    fn check_accumulator_element(&self, l: Local, idx: u8) -> Check<WmmaDtype> {
+        let dtype = match self.declared(l)? {
             Ty::Fragment(f) if f.role == FragmentRole::Accumulator => {
                 if f.shape != accumulator_map::SHAPE {
                     return Err(VerifyErrorKind::OpaqueFragmentElement { shape: f.shape });
                 }
+                f.dtype
             }
             other => {
                 return Err(VerifyErrorKind::InvalidOperandType {
@@ -858,9 +914,9 @@ impl Body {
                     found: other.clone(),
                 });
             }
-        }
+        };
         if u32::from(idx) < accumulator_map::ELEMENTS_PER_LANE {
-            Ok(())
+            Ok(dtype)
         } else {
             Err(VerifyErrorKind::FragmentElementOutOfRange { idx })
         }
@@ -948,6 +1004,16 @@ impl Body {
                     expect_ty("multiply-add operand", &Ty::F32, &self.operand_ty(operand)?)?;
                 }
                 Ok(Ty::F32)
+            }
+            Rvalue::Dot4I8Signed { a, b, acc } => {
+                expect_ty("dot4_i8_signed operand a", &Ty::U32, &self.operand_ty(a)?)?;
+                expect_ty("dot4_i8_signed operand b", &Ty::U32, &self.operand_ty(b)?)?;
+                expect_ty(
+                    "dot4_i8_signed accumulator",
+                    &Ty::I32,
+                    &self.operand_ty(acc)?,
+                )?;
+                Ok(Ty::I32)
             }
             Rvalue::UnaryOp(_, a) => self.operand_ty(a),
             Rvalue::MathUnary(_, a) => {
@@ -1558,6 +1624,7 @@ pub(crate) fn is_collective_op(stmt: &Statement) -> bool {
         | Statement::WmmaZero { shape, .. }
         | Statement::WmmaLoadLds { shape, .. }
         | Statement::WmmaStoreLds { shape, .. } => shape.holder() == Some(FragmentHolder::Subgroup),
+        Statement::WmmaPackS8 { .. } => true,
         _ => false,
     }
 }
@@ -1742,7 +1809,7 @@ fn rvalue_class(rvalue: &Rvalue, flow: &FlowState) -> LaneClass {
         Rvalue::BinaryOpNoContract(_, a, b) => operand_class(a, flow)
             .opaque()
             .join(operand_class(b, flow).opaque()),
-        Rvalue::MulAdd(a, b, c) => operand_class(a, flow)
+        Rvalue::MulAdd(a, b, c) | Rvalue::Dot4I8Signed { a, b, acc: c } => operand_class(a, flow)
             .opaque()
             .join(operand_class(b, flow).opaque())
             .join(operand_class(c, flow).opaque()),

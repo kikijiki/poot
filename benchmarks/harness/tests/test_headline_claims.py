@@ -32,9 +32,9 @@ class CommittedTextTests(unittest.TestCase):
         self.assertEqual(fails, [])
         self.assertEqual([c.claim for c in checks if not c.reproduces], [])
 
-    def test_the_27_cells_are_the_same_backend_pairs_only(self):
+    def test_the_30_cells_are_the_same_backend_pairs_only(self):
         cells = hc.cells(PERFORMANCE)
-        self.assertEqual(len(cells), 27)
+        self.assertEqual(len(cells), 30)
         self.assertEqual({c.pair for c in cells}, {"vulkan", "rocm", "cuda"})
 
 
@@ -48,8 +48,8 @@ class ChangedClaimTests(unittest.TestCase):
         self.assert_red(stated("to 3.6x slower", "to 3.7x slower"), "decode-high")
 
     def test_a_changed_first_token_count_or_max_fails(self):
-        self.assert_red(stated("in 16 of 27", "in 15 of 27"), "first-token-behind-cells")
-        self.assert_red(stated("in 16 of 27", "in 16 of 26"), "first-token-cells")
+        self.assert_red(stated("in 16 of 30", "in 15 of 30"), "first-token-behind-cells")
+        self.assert_red(stated("in 16 of 30", "in 16 of 29"), "first-token-cells")
         self.assert_red(stated("up to 2.7x slower", "up to 2.8x slower"), "first-token-max")
 
     def test_a_changed_gap_number_fails_even_though_it_was_declared(self):
@@ -65,7 +65,7 @@ class ChangedClaimTests(unittest.TestCase):
     def test_a_changed_memory_or_grid_number_fails(self):
         self.assert_red(stated("up to 1.3x", "up to 1.4x"), "memory-max")
         self.assert_red(stated("two machines", "three machines"), "grid-machines")
-        self.assert_red(stated("three models", "four models"), "grid-models")
+        self.assert_red(stated("five models", "four models"), "grid-models")
 
     def test_a_new_number_without_a_derivation_fails(self):
         fails = failures(LIMITATIONS + ["Decodes at 40 tok/s."])
@@ -106,7 +106,7 @@ class PageSectionTests(unittest.TestCase):
                 "works-grid-models",
                 "building-decode-behind-everywhere",
                 "building-vram-behind-everywhere",
-                "building-first-token-ahead-small-qwen3",
+                "building-first-token-ahead",
                 "building-rss-lower-everywhere",
                 "building-grid-machines",
                 "building-grid-models",
@@ -116,11 +116,11 @@ class PageSectionTests(unittest.TestCase):
         )
 
     def test_works_and_building_grid_drift_fails(self):
-        drifted_works = self.STATUS_TEXT.replace("on two machines and\n  three models.", "on four machines and\n  three models.")
+        drifted_works = self.STATUS_TEXT.replace("on two machines and\n  five models.", "on four machines and\n  five models.")
         _, fails = hc.run_page(PERFORMANCE, drifted_works, GAPS)
         self.assertTrue(any(f.startswith("works-grid-machines:") for f in fails), fails)
 
-        drifted_building = self.STATUS_TEXT.replace("three models measured", "four models measured")
+        drifted_building = self.STATUS_TEXT.replace("five models measured", "four models measured")
         _, fails = hc.run_page(PERFORMANCE, drifted_building, GAPS)
         self.assertTrue(any(f.startswith("building-grid-models:") for f in fails), fails)
 

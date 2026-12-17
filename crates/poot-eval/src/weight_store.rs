@@ -68,8 +68,8 @@ fn dense_tensor(name: &str, dense: &DenseWeight) -> Result<HostTensor, Materiali
 
 /// Materialize one dense stored tensor from `store` into a [`HostTensor`] of its stored dtype (BF16
 /// and F16 as words, every other float dtype decoded to F32). This is the one place a checkpoint
-/// consumer turns a [`WeightStore`] entry into the shape every existing transform helper
-/// (`transpose2d`, `row_slice`, ...) already operates on.
+/// consumer turns a [`WeightStore`] entry into the shape every transform helper
+/// (`transpose2d`, ...) operates on.
 pub fn materialize_dense(store: &WeightStore, name: &str) -> Result<HostTensor, MaterializeError> {
     match store.get(name) {
         Some(WeightEntry::Dense(dense)) => dense_tensor(name, dense),

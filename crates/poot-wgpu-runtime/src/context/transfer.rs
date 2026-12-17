@@ -196,9 +196,8 @@ impl WgpuContext {
     }
 
     /// Same as [`WgpuContext::alloc_f32`], with a caller-supplied wgpu debug label instead of the generic
-    /// `"dev_out"`. Card 158 diagnostic: `exec_resident` labels each dispatch's output buffer with its
-    /// plan `key` (the op+shape cache key), so a deferred wgpu validation error naming this buffer's
-    /// `ResourceErrorIdent` (`"{type} with '{label}' label"`) identifies which op produced it.
+    /// `"dev_out"`, so a deferred wgpu validation error naming this buffer's
+    /// `ResourceErrorIdent` (`"{type} with '{label}' label"`) identifies which buffer produced it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn alloc_f32_labeled(&self, elems: usize, label: &str) -> WgpuBuffer {
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -453,9 +452,9 @@ const SCRATCH_BYTES: usize = 1 << 20;
 /// Staging a [`WgpuContext::write_with`] may queue before it submits to release it.
 const PENDING_STAGING_BYTES: usize = 256 << 20;
 
-/// Test-only writable-buffer and flush entry points: no production caller survives Card 546b's
-/// `GpuExecutor` deletion. The runtime-level `submit_cached` fault and storage-check tests
-/// (`src/tests.rs`) need a `COPY_DST` word buffer they rewrite in place, independent of any executor.
+/// Test-only writable-buffer and flush entry points for the runtime-level `submit_cached` fault
+/// and storage-check tests (`src/tests.rs`), which need a `COPY_DST` word buffer they rewrite in
+/// place, independent of any executor.
 #[cfg(test)]
 pub(crate) mod test_only {
     use crate::WgpuBuffer;
@@ -469,10 +468,7 @@ pub(crate) mod test_only {
 
     impl WgpuContext {
         /// Upload u32 data to a persistent device buffer that can later be rewritten in place.
-        /// E4M3FN slots use this for their row-padded packed-word storage. `pub(crate)`: no production
-        /// caller survives Card 546b's `GpuExecutor` deletion; kept for the runtime-level
-        /// `submit_cached` fault/memory tests (`src/tests.rs`), which need a writable buffer independent
-        /// of any executor.
+        /// Crate-private test helper for runtime-level `submit_cached` fault/memory tests (`src/tests.rs`).
         pub(crate) fn upload_u32_writable(&self, data: &[u32]) -> WgpuBuffer {
             let buf = self
                 .device
@@ -499,8 +495,7 @@ pub(crate) mod test_only {
         }
 
         /// i32 counterpart of [`WgpuContext::write_f32`]'s writable upload (for a `Slice<i32>`-typed slot,
-        /// e.g. a paged decode's slot map). `pub(crate)`: no production caller survives Card 546b's
-        /// `GpuExecutor` deletion; kept for the runtime-level storage-check tests (`src/tests.rs`).
+        /// e.g. a paged decode's slot map). Crate-private test helper for `src/tests.rs`.
         pub(crate) fn upload_i32_writable(&self, data: &[i32]) -> WgpuBuffer {
             let buf = self
                 .device
@@ -526,9 +521,8 @@ pub(crate) mod test_only {
 
         /// u32 counterpart of [`WgpuContext::write_f32`]. Same storage check, against the generic word-buffer
         /// tag every `upload_u32`/`upload_u32_writable` caller uses (card 527): dims metadata, E4M3FN packed
-        /// rows and packed-quant payloads all share it, so there is no single dtype to name. `pub(crate)`:
-        /// no production caller survives Card 546b's `GpuExecutor` deletion; kept for the runtime-level
-        /// `submit_cached` fault re-check test (`src/tests.rs`).
+        /// rows and packed-quant payloads all share it, so there is no single dtype to name.
+        /// Crate-private test helper for the runtime-level `submit_cached` fault re-check test (`src/tests.rs`).
         pub(crate) fn write_u32(&self, buf: &WgpuBuffer, data: &[u32]) -> Result<(), WgpuError> {
             checked_storage(
                 "write_u32",
@@ -553,9 +547,7 @@ pub(crate) mod test_only {
         }
 
         /// Submit and complete this queue's pending uploads without encoding compute work or checking
-        /// pending kernel faults. Polling alone does not submit queued writes. Test-only (card 546b):
-        /// `GpuExecutor::prepare_decode_cache`, the one production caller, is gone with the rest of the
-        /// pre-contract executor.
+        /// pending kernel faults. Polling alone does not submit queued writes. Test-only helper.
         pub(crate) fn flush_uploads_and_wait(&self) -> Result<(), WgpuError> {
             self.native_submits.set(self.native_submits.get() + 1);
             self.submit_queue(None)?;

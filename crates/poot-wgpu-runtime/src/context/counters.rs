@@ -7,9 +7,8 @@ impl WgpuContext {
         self.pipeline_builds.get()
     }
 
-    /// Number of `alloc_f32` calls (real `create_buffer`s) so far. Card 156 phase 3 (SC-001): with the
-    /// cached-decode buffer pool warm, a repeated step adds 0 (the `_argmax` path's single `alloc_f32(1)`
-    /// is the documented exception, spec 137 CONSIDER-2).
+    /// Number of `alloc_f32` calls (real `create_buffer`s) so far. With a warm step buffer pool, a
+    /// repeated step allocates no new buffers.
     pub fn buffer_allocs(&self) -> usize {
         self.buffer_allocs.get()
     }
@@ -77,9 +76,9 @@ impl WgpuContext {
         self.readbacks.get()
     }
 
-    /// Number of readbacks so far that allocated their own staging buffer (Card 375f). Card 547a: `PacketStaging` (the pre-bound staging buffer a read could once be served from
-    /// without this count moving) is deleted; every `download_f32`/`download_segments_u32`/
-    /// `read_bytes` call allocates its own staging buffer, so this always equals [`Self::readbacks`].
+    /// Number of readbacks so far that allocated their own staging buffer (Card 375f). Every
+    /// `download_f32`/`download_segments_u32`/`read_bytes` call allocates its own staging buffer, so
+    /// this always equals [`Self::readbacks`].
     pub fn readback_staging_allocs(&self) -> usize {
         self.readback_staging_allocs.get()
     }

@@ -396,16 +396,7 @@ impl TimingSnapshot {
     }
 
     /// Every entry with at least one step recorded after `mark` (Card 552): the discovery path a
-    /// caller uses when it cannot name entry ids ahead of time (e.g. the bench runner, whose decode
-    /// entry is created fresh per generation call - `poot-llm/src/backends/gpu_generate.rs`'s
-    /// `generate_kv_gpu_cached_sampled` calls `add_entry` on every generation call and removes it on
-    /// every exit path) instead of an explicit `entries` filter.
-    ///
-    /// Review F5: this is a workaround for that per-call churn, not a general discovery API this
-    /// card owns. Once a future card (563a's prepared catalog) keeps one resident decode entry
-    /// across calls, its caller should name that entry explicitly and this method should be
-    /// deleted (`poot/AGENTS.md`: "delete what the replacement makes dead") rather than kept as a
-    /// second way to build an `entries` filter.
+    /// caller uses when it does not name entry ids ahead of time instead of an explicit `entries` filter.
     pub fn entries_with_activity_since(&self, mark: &Mark) -> Vec<u64> {
         self.cumulative
             .iter()

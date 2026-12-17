@@ -283,9 +283,8 @@ fn at_terminator(block: u32) -> Site {
 
 #[test]
 fn well_formed_bodies_verify() {
-    // card 671: the other fixtures this test used to cover (vadd_loop_kernel, gemv_loop_kernel,
-    // square_kernel, matmul_kernel, e4m3fn_encode/decode_kernel) live in `test_support`, whose own
-    // `fixture_bodies_verify` test verifies them.
+    // The shared fixture bodies (vadd, gemv, square, matmul, e4m3fn) live in `test_support` and are
+    // verified by `test_support::tests::fixture_bodies_verify` (card 671).
     add_body().verify().unwrap();
     let body = fixtures::add_kernel();
     body.verify()
@@ -496,7 +495,7 @@ fn a_select_needs_a_bool_condition_and_two_branches_of_one_type() {
     );
 }
 
-/// R468-005: a local outside `locals` used to index-panic inside codegen.
+/// R468-005: a local outside `locals` is rejected by `Body::verify` instead of indexing out of bounds in codegen.
 #[test]
 fn undeclared_local_is_rejected() {
     let body = straight_line(
@@ -2146,6 +2145,90 @@ fn serde_round_trip() {
     let json = serde_json::to_string(&b).unwrap();
     let back: Body = serde_json::from_str(&json).unwrap();
     assert_eq!(b, back);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_round_trip_dot4_and_s8_wmma_pack() {
+    let shape = WmmaShape::M16N16K16;
+    let body = Body::new(
+        "q8_1_ir_round_trip",
+        0,
+        vec![
+            LocalDecl {
+                ty: Ty::Unit,
+                mutable: false,
+            },
+            LocalDecl {
+                ty: Ty::I32,
+                mutable: true,
+            },
+            LocalDecl {
+                ty: Ty::Fragment(FragmentTy::matrix(WmmaMat::A, WmmaDtype::S8, shape)),
+                mutable: true,
+            },
+            LocalDecl {
+                ty: Ty::Fragment(FragmentTy::matrix(WmmaMat::B, WmmaDtype::S8, shape)),
+                mutable: true,
+            },
+            LocalDecl {
+                ty: Ty::Fragment(FragmentTy::accumulator(WmmaDtype::S8, shape)),
+                mutable: true,
+            },
+        ],
+        vec![BasicBlock {
+            statements: vec![
+                Statement::Assign(
+                    Place::local(l(1)),
+                    Rvalue::Dot4I8Signed {
+                        a: Operand::Const(Constant::U32(0x0102_0304)),
+                        b: Operand::Const(Constant::U32(0xFF01_FE02)),
+                        acc: Operand::Const(Constant::I32(10)),
+                    },
+                ),
+                Statement::WmmaZero {
+                    dtype: WmmaDtype::S8,
+                    shape,
+                    dst: l(4),
+                },
+                Statement::WmmaPackS8 {
+                    which: WmmaMat::A,
+                    layout: LaneMap::NvptxM16N8K16,
+                    words: vec![
+                        Operand::Const(Constant::U32(1)),
+                        Operand::Const(Constant::U32(2)),
+                    ]
+                    .into_boxed_slice(),
+                    dst: l(2),
+                },
+                Statement::WmmaPackS8 {
+                    which: WmmaMat::B,
+                    layout: LaneMap::Rdna3,
+                    words: vec![
+                        Operand::Const(Constant::U32(1)),
+                        Operand::Const(Constant::U32(2)),
+                        Operand::Const(Constant::U32(3)),
+                        Operand::Const(Constant::U32(4)),
+                    ]
+                    .into_boxed_slice(),
+                    dst: l(3),
+                },
+                Statement::WmmaMma {
+                    dtype: WmmaDtype::S8,
+                    shape,
+                    a: l(2),
+                    b: l(3),
+                    c: l(4),
+                    dst: l(4),
+                },
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    body.verify().unwrap();
+    let json = serde_json::to_string(&body).unwrap();
+    let back: Body = serde_json::from_str(&json).unwrap();
+    assert_eq!(body, back);
 }
 
 // --- card 628: BinaryOpNoContract ------------------------------------------------------------

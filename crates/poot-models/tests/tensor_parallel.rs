@@ -713,7 +713,7 @@ fn dense_linear(id: WeightId, out: usize, input: usize) -> (Graph, WeightMap, We
 
 /// SC-002 (MLA): a weight of multi-head latent attention has no Megatron rule; `shard` names it.
 ///
-/// Mutation: give `WeightRole::Mla(_)` the split of a dense projection in `weight_axis`; the graph
+/// Mutation: give `WeightRole::Mla(_)` the split of a dense projection in `weight_share`; the graph
 /// shards and this row goes red.
 #[test]
 fn shard_refuses_multi_head_latent_attention_by_name() {

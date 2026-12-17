@@ -1,6 +1,5 @@
-//! `emit::value`'s AMDGCN f32 -> bf16 cast lowering, moved from `src/emit/value.rs`'s own `#[cfg(test)]`
-//! module (card 671; see `tests/emit_golden_ir.rs`'s header for why this needed to become an integration
-//! test instead of staying in `src/`).
+//! `emit::value`'s AMDGCN f32 -> bf16 cast lowering tests (card 671; see `tests/emit_golden_ir.rs`
+//! for why codegen emitter tests using `poot-kernelgen` live here as integration tests).
 
 use std::collections::HashMap;
 

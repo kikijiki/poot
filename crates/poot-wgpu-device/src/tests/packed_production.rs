@@ -147,15 +147,11 @@ fn packed_linear_case(
     engine.unload(exe).unwrap();
 }
 
-/// Card 097 hardening, retargeted onto `packed_linear` (card 545b: the legacy `MatMulDequant` family is
-/// deleted). The packed contraction kernel was only ever verified at toy K; real models use K up to 4864
-/// (qwen2.5-0.5b intermediate), where a large-K indexing or f32-accumulation bug would be invisible.
+/// Card 097 hardening on `packed_linear` at real model widths (K up to 4864, qwen2.5-0.5b
+/// intermediate), where a large-K indexing or f32-accumulation bug would be invisible at toy K.
 ///
-/// Q8_0 at M=1 (decode, `Schedule::Gemv`) at these real dims is already covered end to end against a real
-/// GGUF checkpoint (`poot-llm`'s `probe_rocm_q8_0_decode_matches_cpu`,
-/// `q8_0_0p5b_gguf_ptx_decode_matches_cpu`), so this covers what those leave: Q8_0 at M=4 (ragged prefill,
-/// `Schedule::RegisterTiled`) and Q4_0 at both M=1 and M=4 (no real-GGUF checkpoint in this repo stores a Q4_0
-/// tensor at these widths, so Q4_0's real-dims decode has no other coverage at all).
+/// Covers Q8_0 at M=4 (ragged prefill, `Schedule::RegisterTiled`) and Q4_0 at both M=1
+/// (`Schedule::Gemv`) and M=4 (`Schedule::RegisterTiled`).
 ///
 /// Binds the weight as a `WeightEntry::Packed` source (never a dense f32 copy) and compares against a
 /// host dense reference built from [`poot_quant::PackedPayload::decode_row`].

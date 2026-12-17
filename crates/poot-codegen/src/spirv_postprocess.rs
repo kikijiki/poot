@@ -255,6 +255,104 @@ pub(crate) fn fix_fence_semantics(words: Vec<u32>) -> Vec<u32> {
     out
 }
 
+/// Append the mandatory `PackedVectorFormat4x8Bit` (`0`) literal operand to scalar-i32 `OpSDot`
+/// instructions (`DotProductInput4x8BitPacked`).
+///
+/// SPIR-V (`SPV_KHR_integer_dot_product` / SPIR-V 1.6) requires `Packed Vector Format` to be specified
+/// if and only if Vector 1 and Vector 2 are 32-bit scalar integers (`wc == 6`), and forbidden when they
+/// are integer vectors (`wc == 5`). LLVM 22.1.5's SPIR-V backend lowers `@llvm.spv.dot4add.i8packed` to a
+/// 5-word `OpSDot %uint %a %b` omitting that operand, causing Mesa RADV's `radv_shader_spirv_to_nir` to
+/// SIGSEGV during `vkCreateComputePipelines`. This pass appends `PackedVectorFormat4x8Bit` (`0`) whenever
+/// `OpSDot` has `wc == 5` and both operands are scalar 32-bit integer values, leaving vector-operand
+/// `OpSDot`, already-patched `wc == 6` instructions, and non-SPIR-V input untouched.
+pub(crate) fn fix_sdot_packed_format(words: Vec<u32>) -> Vec<u32> {
+    if words.len() < 5 || words[0] != MAGIC {
+        return words;
+    }
+
+    const OP_UNDEF: u16 = 1;
+    const OP_CONSTANT_NULL: u16 = 46;
+    const OP_SPEC_CONSTANT: u16 = 50;
+    const OP_SPEC_CONSTANT_OP: u16 = 52;
+    const OP_SDOT: u16 = 4450;
+    const PACKED_VECTOR_FORMAT_4X8BIT: u32 = 0;
+
+    // Pass 1: collect every 32-bit integer type id and every result id typed as scalar 32-bit int.
+    let mut int32_types: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut scalar_i32_values: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut in_function = false;
+    let mut i = 5;
+    while i < words.len() {
+        let header = words[i];
+        let wc = (header >> 16) as usize;
+        let op = (header & 0xFFFF) as u16;
+        if wc == 0 || i + wc > words.len() {
+            return words; // malformed; bail out without changing anything
+        }
+        if op == OP_TYPE_INT && wc >= 4 && words[i + 2] == 32 {
+            int32_types.insert(words[i + 1]);
+        } else if op == OP_FUNCTION {
+            in_function = true;
+        }
+        if wc >= 3 && int32_types.contains(&words[i + 1]) {
+            let is_scalar_value = if in_function {
+                op != OP_FUNCTION
+            } else {
+                matches!(
+                    op,
+                    OP_UNDEF
+                        | OP_CONSTANT
+                        | OP_CONSTANT_NULL
+                        | OP_SPEC_CONSTANT
+                        | OP_SPEC_CONSTANT_OP
+                )
+            };
+            if is_scalar_value {
+                scalar_i32_values.insert(words[i + 2]);
+            }
+        }
+        i += wc;
+    }
+
+    // Pass 2: collect every unpatched scalar-i32 `OpSDot` offset (`wc == 5`).
+    let mut patch_offsets: Vec<usize> = Vec::new();
+    i = 5;
+    while i < words.len() {
+        let header = words[i];
+        let wc = (header >> 16) as usize;
+        let op = (header & 0xFFFF) as u16;
+        if op == OP_SDOT
+            && wc == 5
+            && scalar_i32_values.contains(&words[i + 3])
+            && scalar_i32_values.contains(&words[i + 4])
+        {
+            patch_offsets.push(i);
+        }
+        i += wc;
+    }
+
+    if patch_offsets.is_empty() {
+        return words;
+    }
+
+    let patch_set: std::collections::HashSet<usize> = patch_offsets.iter().copied().collect();
+    let mut out = Vec::with_capacity(words.len() + patch_offsets.len());
+    out.extend_from_slice(&words[..5]);
+    i = 5;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        if patch_set.contains(&i) {
+            out.push((6u32 << 16) | OP_SDOT as u32);
+            out.extend_from_slice(&words[i + 1..i + 5]);
+            out.push(PACKED_VECTOR_FORMAT_4X8BIT);
+        } else {
+            out.extend_from_slice(&words[i..i + wc]);
+        }
+        i += wc;
+    }
+    out
+}
+
 /// The name prefix of the identity stub a marked float binop's result passes through on `SpirvVulkan` (see
 /// `Emitter::emit_binop_no_contract`); the emitter appends the operand type, so each type has its own stub.
 pub(crate) const NO_CONTRACT_MARKER: &str = "__poot_no_contract";
@@ -462,9 +560,9 @@ fn decode_string(words: &[u32], start: usize, end: usize) -> String {
 /// Vulkan 1.3 specification (or requires extension)"), the only validation error on the unrewritten module
 /// (see `specs/113-vulkan-coopmat/probe-fixtures/`).
 ///
-/// The rewrite is mechanical: `OpFunctionCall`'s operand layout (ResultType, ResultId, Function,
-/// Arg0..ArgN) matches the real instructions' argument-for-argument (Load/MulAdd: ResultType, ResultId,
-/// Arg0..ArgN; Store: Arg0..ArgN, no result). So drop the `Function` operand (and, for Store, the unused
+/// The rewrite is mechanical: `OpFunctionCall`'s operand layout (result type, result id, function,
+/// args 0..N) matches the real instructions' argument-for-argument (Load/MulAdd: result type, result id,
+/// args 0..N; Store: args 0..N, no result). So drop the `Function` operand (and, for Store, the unused
 /// void ResultType/ResultId pair), repoint the opcode, and delete the callee's declaration, decoration, and
 /// name once nothing calls it. No-op if no recognized coopmat builtin call is present.
 ///
@@ -962,8 +1060,8 @@ mod tests {
 
     const OP_MEMORY_BARRIER: u32 = 225;
 
-    // A hand-built module with one `OpMemoryBarrier %scope_id %sem_id`, where `scope_id`'s constant has
-    // value `scope_val` and `sem_id`'s has `sem_val` (distinct ids, so the test does not depend on the
+    // A hand-built module with one `OpMemoryBarrier %scope %sem`, where the scope constant has
+    // value `scope_val` and the semantics constant has `sem_val` (distinct ids, so the test does not depend on the
     // emitter reusing one id for both operands).
     fn fence_module(scope_val: u32, sem_val: u32) -> Vec<u32> {
         let mut w = vec![MAGIC, 0x0001_0300, 0, 6 /*bound*/, 0];
@@ -1084,7 +1182,7 @@ mod tests {
     /// each called once via `OpFunctionCall`, plus an unrelated `main` that must survive. Type ids are
     /// placeholders (`fix_coopmat_calls` inspects only ids and opcodes).
     fn coopmat_vulkan_module() -> Vec<u32> {
-        // ids: 1=void, 2=dummy-coop-result-type, 10=LoadFn, 11=MulAddFn, 12=StoreFn, 20=main,
+        // ids: 1=void, 2=dummy-coop-result-type, 10=load-fn, 11=muladd-fn, 12=store-fn, 20=main,
         // 30=load-result, 31=muladd-result, 32=store-call-result(unused, void)
         let mut w = vec![
             MAGIC,
@@ -1149,7 +1247,7 @@ mod tests {
             "an OpFunctionCall remains: {after:?}"
         );
 
-        // OpCooperativeMatrixLoadKHR, MulAddKHR, StoreKHR each appear once, callee operand dropped and
+        // OpCooperativeMatrixLoadKHR, OpCooperativeMatrixMulAddKHR, OpCooperativeMatrixStoreKHR each appear once, callee operand dropped and
         // the rest preserved in order.
         let load = find_opcode(&after, 4457);
         assert_eq!(load.len(), 1, "expected exactly one real Load");
@@ -1228,7 +1326,7 @@ mod tests {
     /// builtins, but has no trailing bitmask operand: its single scalar arg passes through unchanged.
     #[test]
     fn rewrites_composite_construct_to_real_instruction() {
-        // ids: 1=dummy result type, 10=ConstructFn, 20=main, 30=construct-result.
+        // ids: 1=dummy result type, 10=construct-fn, 20=main, 30=construct-result.
         let mut w = vec![MAGIC, 0x0001_0300, 0, 40, 0];
         w.extend_from_slice(&instr(OP_CAPABILITY, &[5 /* Linkage */]));
         w.extend_from_slice(&decorate_import(10, "__spirv_CompositeConstruct"));
@@ -1473,4 +1571,89 @@ declare dso_local spir_func void @_Z33__spirv_CooperativeMatrixStoreKHR(ptr addr
 
 attributes #0 = { "hlsl.numthreads"="64,1,1" "hlsl.shader"="compute" }
 "#;
+
+    // --- fix_sdot_packed_format ----------------------------------------------------------------
+
+    #[test]
+    fn sdot_on_scalar_i32_gets_packed_vector_format_4x8bit() {
+        const OP_TYPE_VOID: u16 = 19;
+        const OP_TYPE_FUNCTION: u16 = 33;
+        const OP_RETURN: u16 = 253;
+        const OP_SDOT: u16 = 4450;
+
+        let mut w = vec![MAGIC, 0x0001_0400, 0, 9 /*bound*/, 0];
+        // %1 = OpTypeVoid
+        w.extend_from_slice(&instr(OP_TYPE_VOID, &[1]));
+        // %2 = OpTypeFunction %1
+        w.extend_from_slice(&instr(OP_TYPE_FUNCTION, &[2, 1]));
+        // %3 = OpTypeInt 32 0
+        w.extend_from_slice(&instr(OP_TYPE_INT, &[3, 32, 0]));
+        // %4 = OpConstant %3 0x01020304
+        w.extend_from_slice(&instr(OP_CONSTANT, &[3, 4, 0x0102_0304]));
+        // %5 = OpConstant %3 0x05060708
+        w.extend_from_slice(&instr(OP_CONSTANT, &[3, 5, 0x0506_0708]));
+        // %6 = OpFunction %1 None %2
+        w.extend_from_slice(&instr(OP_FUNCTION, &[1, 6, 0, 2]));
+        // %7 = OpLabel (opcode 248)
+        w.extend_from_slice(&instr(248, &[7]));
+        // %8 = OpSDot %3 %4 %5 (5 words, missing PackedVectorFormat4x8Bit)
+        w.extend_from_slice(&instr(OP_SDOT, &[3, 8, 4, 5]));
+        // OpReturn; OpFunctionEnd
+        w.extend_from_slice(&instr(OP_RETURN, &[]));
+        w.extend_from_slice(&instr(OP_FUNCTION_END, &[]));
+
+        let out = fix_sdot_packed_format(w);
+        assert_eq!(out[3], 9, "id bound must stay unchanged");
+        let patched_hdr = (6u32 << 16) | OP_SDOT as u32;
+        let pos = out
+            .iter()
+            .position(|&word| word == patched_hdr)
+            .expect("patched 6-word OpSDot missing");
+        assert_eq!(&out[pos..pos + 6], &[patched_hdr, 3, 8, 4, 5, 0]);
+        assert_eq!(
+            fix_sdot_packed_format(out.clone()),
+            out,
+            "second pass must be an exact no-op"
+        );
+    }
+
+    #[test]
+    fn sdot_on_vector_i8_is_untouched() {
+        const OP_TYPE_VOID: u16 = 19;
+        const OP_TYPE_VECTOR: u16 = 23;
+        const OP_TYPE_FUNCTION: u16 = 33;
+        const OP_CONSTANT_COMPOSITE: u16 = 44;
+        const OP_RETURN: u16 = 253;
+        const OP_SDOT: u16 = 4450;
+
+        let mut w = vec![MAGIC, 0x0001_0400, 0, 12 /*bound*/, 0];
+        // %1 = OpTypeVoid
+        w.extend_from_slice(&instr(OP_TYPE_VOID, &[1]));
+        // %2 = OpTypeFunction %1
+        w.extend_from_slice(&instr(OP_TYPE_FUNCTION, &[2, 1]));
+        // %3 = OpTypeInt 8 1
+        w.extend_from_slice(&instr(OP_TYPE_INT, &[3, 8, 1]));
+        // %4 = OpTypeVector %3 4
+        w.extend_from_slice(&instr(OP_TYPE_VECTOR, &[4, 3, 4]));
+        // %5 = OpTypeInt 32 1
+        w.extend_from_slice(&instr(OP_TYPE_INT, &[5, 32, 1]));
+        // %6 = OpConstant %3 1
+        w.extend_from_slice(&instr(OP_CONSTANT, &[3, 6, 1]));
+        // %7 = OpConstantComposite %4 %6 %6 %6 %6
+        w.extend_from_slice(&instr(OP_CONSTANT_COMPOSITE, &[4, 7, 6, 6, 6, 6]));
+        // %8 = OpConstantComposite %4 %6 %6 %6 %6
+        w.extend_from_slice(&instr(OP_CONSTANT_COMPOSITE, &[4, 8, 6, 6, 6, 6]));
+        // %9 = OpFunction %1 None %2
+        w.extend_from_slice(&instr(OP_FUNCTION, &[1, 9, 0, 2]));
+        // %10 = OpLabel (opcode 248)
+        w.extend_from_slice(&instr(248, &[10]));
+        // %11 = OpSDot %5 %7 %8 (vector operands: wc == 5 must remain untouched)
+        w.extend_from_slice(&instr(OP_SDOT, &[5, 11, 7, 8]));
+        // OpReturn; OpFunctionEnd
+        w.extend_from_slice(&instr(OP_RETURN, &[]));
+        w.extend_from_slice(&instr(OP_FUNCTION_END, &[]));
+
+        let before = w.clone();
+        assert_eq!(fix_sdot_packed_format(w), before);
+    }
 }

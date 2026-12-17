@@ -41,12 +41,12 @@ impl BuilderBrand {
 }
 
 /// A type-only tensor handle: a `ValueId` with no data, branded by the builder that minted it. There is no
-/// `Deref`/`as_slice`/`to_scalar`, so a host read of a traced tensor cannot be written
+/// `Deref` or slice/scalar accessor, so a host read of a traced tensor cannot be written
 /// (graph-architecture.md Q1). Static shape is available via [`Builder::aval`] for host-side static
 /// decisions (`n_rep`, the rope half-split, etc.).
 ///
-/// A handle is only meaningful to its own builder: every [`Builder`] method that takes one panics when
-/// it comes from another builder (a tracer bug, not a recoverable condition). The transactional append
+/// A handle is only meaningful to its own builder: every [`Builder`] method that takes one returns
+/// [`BuilderError::ForeignHandle`] when it comes from another builder. The transactional append
 /// path ([`BuilderAppendPlan`]) names values by [`ValueId`] and reports a foreign plan as
 /// [`append::AppendError::ForeignBuilder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,41 +243,12 @@ fn infer_equation(
         })
 }
 
-/// The `MatMulDequant` family is deleted (card 545b): `Builder` has no `matmul_dequant` or
-/// `indexed_matmul_dequant` method, and `poot_graph_ir` exports no `QuantScheme`. `PackedDequant` /
-/// `PackedContraction` (built through `packed_graphs::packed_linear` and friends) are the only quantized
-/// primitives left.
-///
-/// ```compile_fail,E0599
-/// use poot_graph_ir::Builder;
-/// # use poot_graph_ir::TraceLimits;
-/// # use std::num::{NonZeroU64, NonZeroUsize};
-/// # let n = NonZeroUsize::MIN;
-/// # let limits = TraceLimits { max_tokens: n, max_values: n, max_eqns: n, max_literal_bytes: NonZeroU64::MIN, max_owned_bytes: NonZeroU64::MIN };
-///
-/// let b = Builder::new(limits);
-/// let _ = b.matmul_dequant();
-/// ```
-///
-/// ```compile_fail,E0599
-/// use poot_graph_ir::Builder;
-/// # use poot_graph_ir::TraceLimits;
-/// # use std::num::{NonZeroU64, NonZeroUsize};
-/// # let n = NonZeroUsize::MIN;
-/// # let limits = TraceLimits { max_tokens: n, max_values: n, max_eqns: n, max_literal_bytes: NonZeroU64::MIN, max_owned_bytes: NonZeroU64::MIN };
-///
-/// let b = Builder::new(limits);
-/// let _ = b.indexed_matmul_dequant();
-/// ```
-///
-/// ```compile_fail,E0432
-/// use poot_graph_ir::QuantScheme;
-/// ```
+/// Quantized weights enter graphs only through `PackedDequant` / `PackedContraction` (built through
+/// `packed_graphs::packed_linear` and friends); `Builder` exposes no scheme-specific dequant matmul.
 ///
 /// Card 557: a tracer emits primitives and `ops::` compositions only. The contraction epilogue and flash
 /// attention are composites `compile`'s passes form ([`crate::op::OpKind::class`]), and the kernel choice
-/// behind them is the planner's, so `Builder` has no method for either. Each call below uses the deleted
-/// method's own signature, so re-adding one makes its example compile.
+/// behind them is the planner's, so `Builder` has no method for either.
 ///
 /// ```compile_fail,E0599
 /// use poot_graph_ir::{Builder, TensorType};
@@ -984,8 +955,7 @@ impl Builder {
     ///
     /// `tag` must be non-empty (an empty tag would stage the untagged label plus a bare trailing
     /// `.`, indistinguishable in spelling from a typo) and unique within the graph for a given kind:
-    /// [`BuilderError::EmptySlotTag`] and [`BuilderError::DuplicateSlotTag`], the same rejection
-    /// [`Builder::exact_i32_slot`] gives a caller-supplied empty tag.
+    /// [`BuilderError::EmptySlotTag`] and [`BuilderError::DuplicateSlotTag`].
     pub fn slot_named(
         &self,
         slot: Slot,
@@ -2533,7 +2503,7 @@ mod tests {
 
     /// Card 529 (R466-012, SC-003): `Builder::binary`, `BuilderAppendPlan::equation_named`,
     /// `Builder::preflight_append` and `Graph::validate` all check a `Binary` op's two operands through
-    /// one shared rule, `crate::op::check_binary_value_dtypes`. A mismatched F32/I32 pair (never a
+    /// the shared inference rule in `crate::op::infer`. A mismatched F32/I32 pair (never a
     /// literal on either side, so no coercion carve-out applies) turns every one of the four red.
     #[test]
     fn binary_dtype_rule_rejects_the_same_mismatch_at_every_call_site() {

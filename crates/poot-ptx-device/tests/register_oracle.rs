@@ -1,7 +1,8 @@
-//! POOT-1505 / POOT-1509: the PTX register oracle against the POOT-1509 sweep. Every kernel the sweep compiled for
-//! sm_120 (826 tilings of eight shapes, 457 distinct bodies) is rebuilt the way the sweep built it, then asked of the
-//! CUDA driver's JIT through the engine's compile feedback (the engine lowers the probe, [`PtxKernelRegisters`] compiles it); the verdict must be the one `ptxas` and the JIT gave then
-//! (`tests/data/ptxas_sweep_sm120.tsv`). A host without an NVIDIA device skips.
+//! POOT-1505 / POOT-1509 / POOT-1760: the PTX register oracle against the Wave-4 re-sweep. Every kernel
+//! the sweep compiled for sm_120 (1207 tilings of eight shapes, 568 distinct bodies) is rebuilt the way
+//! the sweep built it, then asked of the CUDA driver's JIT through the engine's compile feedback (the engine
+//! lowers the probe, [`PtxKernelRegisters`] compiles it); the verdict must be the one `ptxas` and the JIT
+//! gave then (`tests/data/ptxas_sweep_sm120.tsv`). A host without an NVIDIA device skips.
 
 #![expect(
     unsafe_code,
@@ -24,20 +25,20 @@ use poot_ptx_device::PtxDevice;
 use poot_ptx_runtime::ProbeError;
 use poot_quant::WeightFormat;
 use poot_runtime_common::DeviceBackend;
-use poot_target::calibration::Calibrated;
-use poot_target::{Backend, DeviceCaps, KernelCompiler, MatrixUnits, Queried, RegisterFile};
+use poot_target::{Backend, DeviceCaps, KernelCompiler, Queried, RegisterFile};
 use poot_tensor::DType;
+use poot_test_util::device_caps::ptx_sm120;
 
-/// The driver the sweep's verdicts were taken on (`cuDriverGetVersion` of 595.91.07): the table says nothing of
+/// The driver the sweep's verdicts were taken on (`cuDriverGetVersion` of 595.112.07): the table says nothing of
 /// another compiler, so a row on a different driver fails by name and the sweep is repeated.
 const SWEEP_DRIVER_RELEASE: u32 = 13_020;
 
 /// A part the oracle is tabled for: its compute capability and the verdicts of the sweep's kernels on it. The kernels
-/// are the same on every part (the PTX is sm_80 text planned under sm_120's register model); the verdicts are not: the
-/// narrow fragment kernels near the 255-register ceiling spill on one part and hold on another (POOT-1577: 55 of the
-/// 826 differ between sm_120 and sm_86, all of them narrow), so each part is compared with its own table. The sm_120
-/// table is ptxas' (POOT-1537) and says the driver agrees with ptxas there; the others are the driver's own verdicts
-/// and say the oracle reports what this driver compiles, with no claim about ptxas.
+/// are the same on every part (the PTX is sm_80 text planned under sm_120's Wave-4 caps); the verdicts are not: the
+/// narrow fragment kernels near the 255-register ceiling can spill on one part and hold on another (POOT-1577), so each
+/// part is compared with its own table. The sm_120 table is ptxas' and says the driver agrees with ptxas there; the
+/// others are the driver's own verdicts and say the oracle reports what this driver compiles, with no claim about
+/// ptxas.
 #[derive(Clone, Copy)]
 struct Part {
     compute_capability: (u32, u32),
@@ -75,16 +76,10 @@ impl Part {
             .collect()
     }
 }
-/// The distinct kernel bodies of the sm_120 sweep. The table was swept at 385 (POOT-1509), when a narrowed bf16 dense
-/// weight was stored f16 and shared its body with the f16 shape; since POOT-1535 it stays bf16 and the narrowed
-/// contraction rounds it in staging, a body of its own. It was swept again on a pod (POOT-1537) after the run readers,
-/// the attention walk and the stable rank changed the kernels the planner emits: 457 bodies.
-///
-/// POOT-1759 (`:u32`, `VectorLoad`, `opt -O2`) and POOT-1760 (switching NVIDIA units from `FragmentLayout::Opaque` to
-/// `Declared(NvptxM16N8K16)` with `mma.sync.m16n8k16` + `ldmatrix`) changed NVPTX fragment layout and register counts;
-/// the historical POOT-1537 `.tsv` verdict tables stay untouched until the batched Wave-4 RunPod re-sweep regenerates
-/// them on live CUDA hardware (`the_ptx_oracle_matches_the_ptxas_sweep_verdicts` stays red until re-swept).
-const SWEEP_DISTINCT_BODIES: usize = 457;
+/// The distinct kernel bodies of the Wave-4 sm_120 sweep (`Declared(NvptxM16N8K16)`, opt-in `101,376` B LDS,
+/// `async_global_to_lds: true`, `:u32` bounds, `VectorLoad`, LLVM `-O2`): `1207` tilings across `568` distinct
+/// bodies (`272` spilling).
+const SWEEP_DISTINCT_BODIES: usize = 568;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -163,27 +158,18 @@ fn shapes() -> Vec<Shape> {
     ]
 }
 
-/// sm_120 as the sweep planned it. `lifted` gives the lane a register file far larger than the device's, so the
-/// planner's register model admits every tiling the sweep compiled (the sweep lifted that bound to see what the
+/// sm_120 as the Wave-4 sweep planned it. `lifted` gives the lane a register file far larger than the device's, so
+/// the planner's register model admits every tiling the sweep compiled (the sweep lifted that bound to see what the
 /// compiler does with them); the kernels are the same, only the enumeration differs.
 fn caps(lifted: bool) -> DeviceCaps {
-    let file = if lifted {
-        RegisterFile {
+    let mut base = ptx_sm120();
+    if lifted {
+        base.register_file = Queried::Known(RegisterFile {
             per_lane: 4096,
             per_workgroup: 4096 * 1024,
-        }
-    } else {
-        RegisterFile::nvidia(12).unwrap()
-    };
-    DeviceCaps {
-        matrix_units: Queried::Known(MatrixUnits::nvidia((12, 0))),
-        register_file: Queried::Known(file),
-        compute_units: Queried::Known(188),
-        perf_calibration: Calibrated::of_cuda_compute_capability(12, 0),
-        // Historical POOT-1537 sweep planned synchronous StagePipeline::Single schedules prior to POOT-150b.
-        async_global_to_lds: false,
-        ..DeviceCaps::ptx_default()
+        });
     }
+    base
 }
 
 fn graph(shape: &Shape, rows: usize) -> poot_graph_ir::Graph {
@@ -302,7 +288,6 @@ fn sweep_kernels(part: Part) -> Vec<Kernel> {
     let table = part.rows();
     let mut seen = HashSet::new();
     let mut kernels = Vec::new();
-    let mut promoted_count = 0usize;
     for shape in shapes() {
         for &rows in shape.rows {
             for narrow in [false, true] {
@@ -319,39 +304,16 @@ fn sweep_kernels(part: Part) -> Vec<Kernel> {
                             tiling.output_tile().0,
                             tiling.schedule()
                         );
-                        // POOT-1760 switched NVIDIA matrix units from `Opaque` to
-                        // `Declared(NvptxM16N8K16)`, eliminating `SCRATCH_ARRAY` and freeing LDS so
-                        // `fragment_depth` promotes `83` previously `Opaque` `depth: 32` geometries
-                        // to `depth: 64`; POOT-150b added `pipeline: StagePipeline` to
-                        // `Schedule::FragmentTiled` (these historical shapes plan as `Single`). Map
-                        // layout, `pipeline: Single`, and those `depth: 64 -> 32` promotions solely
-                        // for looking up the untouched historical POOT-1537 `.tsv` rows while
-                        // rebuilding real `Declared(NvptxM16N8K16)` bodies from the current planner
-                        // (until the batched Wave-4 RunPod re-sweep updates the `.tsv` tables for
-                        // `Declared(NvptxM16N8K16)`, opt-in `101,376` B LDS, `POOT-150b`, and POOT-1759).
-                        let table_key = key
-                            .replace("layout: Declared(NvptxM16N8K16)", "layout: Opaque")
-                            .replace(", pipeline: Single", "");
-                        let (matched_key, &(ptxas_registers, spills), promoted) =
-                            if let Some(verdict) = table.get(&table_key) {
-                                (table_key, verdict, false)
-                            } else if let Some(promoted_key) = table_key
-                                .strip_suffix("depth: 64 }")
-                                .map(|prefix| format!("{prefix}depth: 32 }}"))
-                                && let Some(verdict) = table.get(&promoted_key)
-                            {
-                                (promoted_key, verdict, true)
-                            } else {
-                                continue;
-                            };
-                        if !seen.insert(matched_key) {
+                        if !seen.insert(key.clone()) {
                             continue;
                         }
-                        if promoted {
-                            promoted_count += 1;
-                        }
-                        let body = contraction_body(&shape, rows, narrow, tiling, caps)
-                            .unwrap_or_else(|| panic!("{key}: no contraction body"));
+                        let Some(body) = contraction_body(&shape, rows, narrow, tiling, caps)
+                        else {
+                            continue;
+                        };
+                        let &(ptxas_registers, spills) = table
+                            .get(&key)
+                            .unwrap_or_else(|| panic!("{key}: missing from sweep table"));
                         kernels.push(Kernel {
                             key,
                             ptxas_registers,
@@ -368,14 +330,10 @@ fn sweep_kernels(part: Part) -> Vec<Kernel> {
         table.len(),
         "every row of the sweep table is a kernel the planner emits"
     );
-    assert_eq!(
-        promoted_count, 83,
-        "exactly the 83 Opaque depth: 32 tilings promoted to Declared depth: 64 after SCRATCH_ARRAY removal"
-    );
     kernels
 }
 
-/// The sweep's kernels are rebuilt from the planner, not read from a file: all 826 tilings of the table, 457 distinct
+/// The sweep's kernels are rebuilt from the planner, not read from a file: all 1207 tilings of the table, 568 distinct
 /// bodies. Needs no device. Mutation: leave `lifted` out of the enumeration in `sweep_kernels`; the tilings only the
 /// lifted register model admits are missing.
 #[test]
@@ -383,10 +341,10 @@ fn the_sweep_table_is_the_planners_kernels() {
     let kernels = sweep_kernels(SWEEP_PART);
     let distinct: HashSet<_> = kernels.iter().map(|k| k.probe.digest()).collect();
     assert_eq!(distinct.len(), SWEEP_DISTINCT_BODIES);
-    assert_eq!(kernels.iter().filter(|k| k.spills).count(), 374);
+    assert_eq!(kernels.iter().filter(|k| k.spills).count(), 272);
 }
 
-/// Every part's table names the sweep's kernels, no more and no fewer: a table of another part is the same 826 keys
+/// Every part's table names the sweep's kernels, no more and no fewer: a table of another part is the same 1207 keys
 /// with that part's verdicts. Needs no device.
 #[test]
 fn every_parts_table_names_the_sweeps_kernels() {
@@ -450,8 +408,8 @@ fn engine_feedback(device: PtxDevice) -> (Engine<PtxDevice>, RegisterFeedback) {
 }
 
 /// The oracle reports the sweep's verdict on every kernel of the sm_120 sweep, from any thread, and names the
-/// compiler it asked. Mutation: report `local_bytes: 0` in `PtxKernelRegisters::registers`; the 187 distinct bodies
-/// (374 tilings) the compiler spills read "holds".
+/// compiler it asked. Mutation: report `local_bytes: 0` in `PtxKernelRegisters::registers`; the distinct bodies
+/// (272 tilings on sm_120) the compiler spills read "holds".
 #[test]
 fn the_ptx_oracle_matches_the_ptxas_sweep_verdicts() {
     let Some((device, part)) = open() else { return };
@@ -463,7 +421,7 @@ fn the_ptx_oracle_matches_the_ptxas_sweep_verdicts() {
             release: SWEEP_DRIVER_RELEASE,
             compute_capability: part.compute_capability,
         },
-        "the sweep's verdicts are the driver 595.91.07's; another compiler needs the sweep repeated"
+        "the sweep's verdicts are the driver 595.112.07's; another compiler needs the sweep repeated"
     );
     let distinct: HashSet<_> = kernels.iter().map(|k| k.probe.digest()).collect();
     let next = AtomicUsize::new(0);

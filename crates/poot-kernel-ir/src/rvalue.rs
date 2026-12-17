@@ -27,6 +27,18 @@ ir_node! {
         /// backend contracting an `fmul` feeding an `fadd` (AMDGCN never does). The three operands and the
         /// result are `F32`.
         MulAdd(Operand, Operand, Operand),
+        /// 4-way signed 8-bit integer dot-product accumulate (`dp4a` / `sudot4` / `SPV_KHR_integer_dot_product`):
+        /// `acc.wrapping_add(sum_{i=0..4} (a_byte_i as i8 as i32) * (b_byte_i as i8 as i32))`.
+        /// `a` and `b` are `Ty::U32` (4 packed little-endian signed bytes each), `acc` is `Ty::I32`, and the
+        /// result is `Ty::I32`.
+        Dot4I8Signed {
+            /// First packed 4x`i8` operand (`Ty::U32`).
+            a: Operand,
+            /// Second packed 4x`i8` operand (`Ty::U32`).
+            b: Operand,
+            /// Running accumulator (`Ty::I32`).
+            acc: Operand,
+        },
         /// `op` applied to one operand.
         UnaryOp(UnOp, Operand),
         /// A float math function of one operand.

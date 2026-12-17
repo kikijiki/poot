@@ -153,7 +153,7 @@ fn the_greedy_pick_over_computed_logits_is_the_contracts_pick_on_the_npu() {
 /// largest value (65504, either sign): only a magnitude below it is finite to the pick. The device saturates the
 /// matrix product's overflows here to exactly +-65504, so nothing but the strict edge flags them.
 ///
-/// Mutation: compare with `LessEqual` instead of `Less` in `lower_greedy_pick`; the saturated overflows and the
+/// Mutation: compare with `<=` instead of `<` (`Less`) in `lower_greedy_pick`; the saturated overflows and the
 /// inputs of 65504 are picked with no flag. Mutation: take the flag from the largest value's index (`first_bad`
 /// to `largest` in `lower_greedy_pick`); the downward overflow flags another index. (An infinite edge in
 /// `lower_eqn` is no mutation on the device: the pick behaves as with 65504, as though the vendor compiler

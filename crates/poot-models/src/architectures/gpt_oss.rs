@@ -138,7 +138,7 @@ impl StandardFamily for GptOss {
         .map_err(param)?
         .with_expert_bias();
         // The HF default alternates, sliding first; a GGUF has no key and llama.cpp's
-        // `swa_period` of 2 makes the same choice.
+        // sliding-window period of 2 makes the same choice.
         let layer_is_sliding = layer_schedule(&fields, dims.layers)?;
         let moe = match raw {
             RawConfig::HfJson { .. } => moe

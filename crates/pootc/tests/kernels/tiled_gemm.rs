@@ -1,4 +1,4 @@
-//! A workgroup-tiled GEMM (card 044), the essential shape of kernelgen's `tiled_gemm_dt`: each workgroup
+//! A workgroup-tiled GEMM (card 044): each workgroup
 //! computes one TS x TS output tile of C[M,N] = A[M,K] @ B[K,N], staging A and B sub-tiles through two
 //! workgroup-local (LDS) arrays with a barrier inside the K-tile loop. Exercises an in-loop barrier plus
 //! 2-D multi-array LDS tiling. Tile-aligned only (M, K, N multiples of TS), so the loop body is branchless.

@@ -3,7 +3,7 @@
 //! One thread owns one output element `i`. The table arrives as packed `u32` lanes holding the checkpoint
 //! bytes verbatim: four little-endian E4M3FN elements per lane, laid out **per row** the way
 //! `poot_eval::fp8::PortableE4m3FnLayout` packs them and the way the executor's
-//! `StorageLayout::E4m3Packed` upload (`poot_executor::lanes::row_padded_words`) writes them - `words_per_row = row_width.div_ceil(4)`, so element `c` of row `r` lives in lane
+//! `StorageLayout::E4m3Packed` upload (`Encoding::RowPaddedWords` in `poot-executor`) writes them - `words_per_row = row_width.div_ceil(4)`, so element `c` of row `r` lives in lane
 //! `r * words_per_row + c / 4` at shift `(c % 4) * 8`. The per-row rounding is why the lane comes from
 //! `words_per_row` and not from a flat `element / 4`: a row whose width is not a multiple of four starts
 //! the next row in the *next* lane, not mid-lane. This is the only portable E4M3FN read on wgpu (the
@@ -19,8 +19,8 @@
 //!
 //! No baked dims and no metadata buffer: `row_width = out.len() / index.len()`,
 //! so this is a 3-param single-dispatch plan. The index is `i32`, not the f32 token convention of
-//! the generated movement gather: `OpKind::DenseRowGather` pins an authoritative exact-I32 index (Card 405's
-//! `gather_exact_i32`), which is what keeps n-gram ids above `2^24` from rounding through f32.
+//! the generated movement gather: `OpKind::DenseRowGather` pins an authoritative exact-I32 index (Card 405),
+//! which is what keeps n-gram ids above `2^24` from rounding through f32.
 //!
 //! The guards bound the two buffers a wrong shape would over-read furthest: `out` and `table_words`
 //! (`outer = table_words.len() / words_per_row` is the row count the layout implies, so an in-range

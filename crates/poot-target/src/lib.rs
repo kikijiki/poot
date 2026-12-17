@@ -33,8 +33,8 @@ pub use access::ArgAccess;
 pub use aie::{AIE_TRANSFER_BYTES, AieCaps, AieElement, AieTargetId, RegionLimits};
 pub use kernel_compiler::KernelCompiler;
 pub use matrix::{
-    CooperativeMatrixConfig, FragmentConfig, FragmentDtype, FragmentLayout, FragmentShape, LaneMap,
-    MatrixUnits, OperandNarrowing, RoundingConversions,
+    CooperativeMatrixConfig, FragmentConfig, FragmentDtype, FragmentLayout, FragmentShape,
+    IntFragmentConfig, LaneMap, MatrixUnits, OperandNarrowing, RoundingConversions,
 };
 pub use memory::{
     LinkCalibration, LinkCost, MemoryDomain, MemoryTopology, PciAddress, ShareMechanism,
@@ -219,6 +219,19 @@ impl AmdArch {
         RegisterFile::amd(self.mcpu(), self.wave).map_or(Queried::Unknown, Queried::Known)
     }
 
+    /// Whether this AMD architecture supports 4-way 8-bit integer dot-accumulate instructions
+    /// (`dot7-insts` on `gfx11*`/`gfx12*`, or `dot1-insts` on `gfx906`/`gfx908`/`gfx90a`/`gfx94*`/`gfx103*`).
+    pub fn supports_integer_dot_product(&self) -> bool {
+        let Some(suffix) = self.mcpu().strip_prefix("gfx") else {
+            return false;
+        };
+        suffix.starts_with("11")
+            || suffix.starts_with("12")
+            || suffix.starts_with("94")
+            || suffix.starts_with("103")
+            || matches!(suffix, "906" | "908" | "90a")
+    }
+
     /// Derive a descriptor from an HSA-reported ISA name (`"amdgcn-amd-amdhsa--gfx1151"` or a bare
     /// `"gfx1151"`) plus the wavefront size. Returns [`ArchError::NoGfxCode`] if no `gfx<...>` token is
     /// present.
@@ -317,17 +330,22 @@ impl KnownMiscompiles {
 
 /// The optional shader features a device was opened with: what its runtime requested and the device granted,
 /// out of those poot's generated kernels can declare. The planner's resource validation refuses a kernel whose
-/// body needs one the device was not opened with (`float64` is the one a body states today); a runtime that
-/// compiles without a shader-feature concept (PTX, HSA) runs every type natively and reports all of them.
+/// body needs one the device was not opened with; a runtime that compiles without a shader-feature concept
+/// (PTX, HSA) reports what its target hardware supports.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct ShaderFeatures {
     /// 64-bit float arithmetic.
     pub float64: bool,
+    /// 4-way 8-bit integer dot-accumulate (`dp4a`, `sudot4`/`sdot4`, or `SPV_KHR_integer_dot_product` + `Int8`).
+    pub integer_dot_product: bool,
 }
 
 impl ShaderFeatures {
-    /// Every feature present: a runtime whose code generator has no optional shader capability to enable.
-    pub const ALL: Self = Self { float64: true };
+    /// Every feature present: a runtime whose target hardware and code generator support every optional shader feature.
+    pub const ALL: Self = Self {
+        float64: true,
+        integer_dot_product: true,
+    };
 }
 
 /// How a device holds an E4M3FN tensor.
@@ -342,8 +360,8 @@ pub enum E4m3Storage {
     PackedLanes,
 }
 
-/// A device-capability descriptor: measured once by the runtime, read by the planner and codegen for
-/// every device rule that used to be a hard-coded per-backend constant (card 522, R469-006, R468-014).
+/// A device-capability descriptor: measured once by the runtime and read by the planner and codegen
+/// instead of hard-coded per-backend constants (card 522, R469-006, R468-014).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct DeviceCaps {
     /// The largest single buffer allocation this device and its driver are safe to use, in bytes. Not
@@ -453,8 +471,8 @@ impl DeviceCaps {
 ///
 /// Calibration: POOT-1182 measured about 4 tok/s prefill, i.e. ~1e11 multiply-accumulates per second for the
 /// E4M3 tiled body, so 8e9 is ~80 ms per dispatch. That is two orders below the ~1.5 s display-watchdog window
-/// cards 163/258 measured, and above `serial_dequant_work`'s 4e8 (a slower serial kernel) so a 27B prefill is
-/// ~25 dispatches per projection rather than thousands. Verified only up to the `[2048,5120]x[17408,5120]ᵀ`
+/// cards 163/258 measured, and above 4e8 so a 27B prefill is
+/// ~25 dispatches per projection rather than thousands. Verified only up to the `[2048,5120]x[17408,5120]^T`
 /// projection split on this box (`a_packed_tiled_contraction_over_the_watchdog_budget_matches_the_oracle_on_wgpu`);
 /// the full 2048-token forward was not run. It is not tuned: a slower body or device wants a smaller value.
 pub const PACKED_TILED_CHUNK_WORK: u64 = 8_000_000_000;

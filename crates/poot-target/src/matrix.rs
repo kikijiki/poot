@@ -60,6 +60,7 @@ impl FragmentShape {
 
 /// A hardware lane map a fragment's registers follow, documented by the vendor and verified on a device.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LaneMap {
     /// RDNA3 / RDNA3.5 (gfx11) WMMA, wave32: lane `l` holds A row and B column `l % 16`, the two half-waves
     /// replicate, and accumulator element `i` of lane `l` is row `2 i + l / 16`, column `l % 16`
@@ -183,6 +184,22 @@ impl FragmentConfig {
     }
 }
 
+/// One signed-int8 matrix-multiply configuration (`s8 x s8 -> i32`) a device offers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct IntFragmentConfig {
+    /// The fragment multiply's shape.
+    pub shape: FragmentShape,
+    /// Whether elements are addressable.
+    pub layout: FragmentLayout,
+    /// Lanes per fragment collective (the subgroup the fragment is held across).
+    pub subgroup: u32,
+    /// The most subgroups of a fragment kernel one workgroup may run ([`FragmentConfig::ANY_WAVES`] where
+    /// the device's workgroup limits are the only bound).
+    pub waves: u32,
+    /// How many times faster than the lane FMA rate the unit multiplies.
+    pub fma_rate: Queried<u8>,
+}
+
 /// One `VK_KHR_cooperative_matrix` configuration a Vulkan device reports (or wgpu's
 /// `CooperativeMatrixProperties`, the same data), reduced to the facts [`MatrixUnits::cooperative_matrix`]
 /// classifies. Runtimes build it from their API's own property type; subgroup scope is filtered by the caller.
@@ -232,22 +249,29 @@ impl RoundingConversions {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct MatrixUnits {
     configs: [Option<FragmentConfig>; FragmentDtype::ALL.len()],
+    int8: Option<IntFragmentConfig>,
 }
 
 impl MatrixUnits {
     /// A device with no matrix unit the code generator targets.
     pub const NONE: MatrixUnits = MatrixUnits {
         configs: [None; FragmentDtype::ALL.len()],
+        int8: None,
     };
 
     /// Whether the device has no matrix unit.
     pub fn is_empty(&self) -> bool {
-        self.configs.iter().all(Option::is_none)
+        self.configs.iter().all(Option::is_none) && self.int8.is_none()
     }
 
     /// The config for operands of `dtype`, if the device has one.
     pub fn config(&self, dtype: FragmentDtype) -> Option<&FragmentConfig> {
         self.configs[dtype.slot()].as_ref()
+    }
+
+    /// The 16x16x16 signed-int8 matrix-multiply config (`s8 x s8 -> i32`), if the device has one.
+    pub fn int8_m16n16k16(&self) -> Option<IntFragmentConfig> {
+        self.int8
     }
 
     /// Every config, bf16 first.
@@ -290,7 +314,7 @@ impl MatrixUnits {
         if !gfx11 || wave != 32 {
             return MatrixUnits::NONE;
         }
-        Self::of(FragmentDtype::ALL.map(|dtype| {
+        let mut units = Self::of(FragmentDtype::ALL.map(|dtype| {
             FragmentConfig::m16n16k16(
                 dtype,
                 FragmentLayout::Declared(LaneMap::Rdna3),
@@ -298,7 +322,15 @@ impl MatrixUnits {
                 FragmentConfig::ANY_WAVES,
                 Queried::Known(GFX11_MATRIX_FMA_RATE),
             )
-        }))
+        }));
+        units.int8 = Some(IntFragmentConfig {
+            shape: FragmentShape::M16N16K16,
+            layout: FragmentLayout::Declared(LaneMap::Rdna3),
+            subgroup: 32,
+            waves: FragmentConfig::ANY_WAVES,
+            fma_rate: Queried::Known(GFX11_MATRIX_FMA_RATE.saturating_mul(2)),
+        });
+        units
     }
 
     /// An NVIDIA GPU by CUDA compute capability: sm_80 and newer have paired `mma.sync.aligned.m16n8k16`
@@ -317,7 +349,7 @@ impl MatrixUnits {
             (8, 6) | (8, 9) | (12, 0) => Queried::Known(GEFORCE_MATRIX_FMA_RATE),
             _ => Queried::Unknown,
         };
-        Self::of(FragmentDtype::ALL.map(|dtype| {
+        let mut units = Self::of(FragmentDtype::ALL.map(|dtype| {
             FragmentConfig::m16n16k16(
                 dtype,
                 FragmentLayout::Declared(LaneMap::NvptxM16N8K16),
@@ -325,7 +357,17 @@ impl MatrixUnits {
                 FragmentConfig::ANY_WAVES,
                 fma_rate,
             )
-        }))
+        }));
+        units.int8 = Some(IntFragmentConfig {
+            shape: FragmentShape::M16N16K16,
+            layout: FragmentLayout::Declared(LaneMap::NvptxM16N8K16),
+            subgroup: 32,
+            waves: FragmentConfig::ANY_WAVES,
+            fma_rate: fma_rate.known().map_or(Queried::Unknown, |rate| {
+                Queried::Known(rate.saturating_mul(2))
+            }),
+        });
+        units
     }
 
     /// A Vulkan device from its reported cooperative-matrix configurations: the f16-in f32-out 16x16x16
@@ -364,8 +406,8 @@ mod tests {
         units.iter().map(|c| c.dtype).collect()
     }
 
-    /// gfx11 reports bf16 and f16 with the declared RDNA3 lane map; gfx12, CDNA and an unknown code report
-    /// none. Mutation: match `"12"` as well in `amd`; the gfx1201 row goes red.
+    /// gfx11 reports bf16, f16 and int8_m16n16k16 with the declared RDNA3 lane map; gfx12, CDNA and an unknown
+    /// code report none. Mutation: match `"12"` as well in `amd`; the gfx1201 row goes red.
     #[test]
     fn amd_gfx11_has_declared_bf16_and_f16_and_nothing_else_has_a_unit() {
         let units = MatrixUnits::amd("gfx1151", 32);
@@ -375,10 +417,23 @@ mod tests {
                 .iter()
                 .all(|c| c.layout == FragmentLayout::Declared(LaneMap::Rdna3) && c.subgroup == 32)
         );
+        assert_eq!(
+            units.int8_m16n16k16(),
+            Some(IntFragmentConfig {
+                shape: FragmentShape::M16N16K16,
+                layout: FragmentLayout::Declared(LaneMap::Rdna3),
+                subgroup: 32,
+                waves: FragmentConfig::ANY_WAVES,
+                fma_rate: Queried::Known(GFX11_MATRIX_FMA_RATE * 2),
+            })
+        );
         for gfx in ["gfx1201", "gfx90a", "gfx900", "gfx9"] {
-            assert!(MatrixUnits::amd(gfx, 32).is_empty(), "{gfx}");
+            let other = MatrixUnits::amd(gfx, 32);
+            assert!(other.is_empty(), "{gfx}");
+            assert_eq!(other.int8_m16n16k16(), None, "{gfx}");
         }
         assert!(MatrixUnits::amd("gfx1151", 64).is_empty());
+        assert_eq!(MatrixUnits::amd("gfx1151", 64).int8_m16n16k16(), None);
     }
 
     /// Only an f16-in f32-out 16x16x16 config is a unit; it is f16, opaque. Mutation: drop the `result_f32`
@@ -392,6 +447,7 @@ mod tests {
         };
         let units = MatrixUnits::cooperative_matrix([f16_f32], 32, 1, Queried::Unknown);
         assert_eq!(dtypes(&units), [FragmentDtype::F16]);
+        assert_eq!(units.int8_m16n16k16(), None);
         assert_eq!(
             units.config(FragmentDtype::F16).unwrap().layout,
             FragmentLayout::Opaque
@@ -420,8 +476,8 @@ mod tests {
         assert!(MatrixUnits::cooperative_matrix([], 32, 1, Queried::Unknown).is_empty());
     }
 
-    /// sm_80 and newer have declared NvptxM16N8K16 bf16 and f16; older has none. Mutation: change the threshold
-    /// to 9, or revert `MatrixUnits::nvidia` to `FragmentLayout::Opaque`.
+    /// sm_80 and newer have declared NvptxM16N8K16 bf16, f16 and int8_m16n16k16; older has none. Mutation: change
+    /// the threshold to 9, or revert `MatrixUnits::nvidia` to `FragmentLayout::Opaque`.
     #[test]
     fn nvidia_sm80_and_newer_have_declared_bf16_and_f16() {
         let units = MatrixUnits::nvidia((8, 0));
@@ -429,7 +485,19 @@ mod tests {
         assert!(units.iter().all(|c| {
             c.layout == FragmentLayout::Declared(LaneMap::NvptxM16N8K16) && c.subgroup == 32
         }));
+        assert_eq!(
+            units.int8_m16n16k16(),
+            Some(IntFragmentConfig {
+                shape: FragmentShape::M16N16K16,
+                layout: FragmentLayout::Declared(LaneMap::NvptxM16N8K16),
+                subgroup: 32,
+                waves: FragmentConfig::ANY_WAVES,
+                fma_rate: Queried::Known(SM80_MATRIX_FMA_RATE * 2),
+            })
+        );
         assert!(MatrixUnits::nvidia((7, 5)).is_empty());
+        assert_eq!(MatrixUnits::nvidia((7, 5)).int8_m16n16k16(), None);
+        assert_eq!(MatrixUnits::aie(AieIsa::Aie2p).int8_m16n16k16(), None);
     }
 
     /// The conversion saturates nowhere: the recorded range is the dtype's largest finite value.

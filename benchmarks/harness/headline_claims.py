@@ -176,7 +176,7 @@ def claim_first_token(m, cs, performance):
     ]
 
 
-SMALL_QWEN3 = {"qwen3-0.6b", "qwen3-4b"}
+AHEAD_MODELS = {"gpt-oss-20b", "qwen3-0.6b", "qwen3-4b"}
 AHEAD_ON = {("nvidia-rtx-pro-6000-blackwell", "cuda"), ("amd-radeon-8060s-graphics", "rocm")}
 
 
@@ -184,9 +184,9 @@ def claim_ahead(m, cs, performance):
     ahead = [c for c in cs if c.ttft_ratio < 1]
     where = {(c.hardware, c.pair) for c in ahead}
     models = {c.model for c in ahead}
-    ok = where == AHEAD_ON and models <= SMALL_QWEN3
+    ok = where == AHEAD_ON and models <= AHEAD_MODELS
     derived = f"ahead on {sorted(where)} models {sorted(models)}"
-    return [Check("first-token-ahead", "small qwen3 rows on RTX PRO 6000 PTX and Strix Halo ROCm only", derived, ok, f"{len(ahead)} cells with first-token ratio below 1: " + "; ".join(_name(c) for c in ahead))]
+    return [Check("first-token-ahead", "gpt-oss-20b (RTX PRO 6000 PTX) and small qwen3 rows on RTX PRO 6000 PTX and Strix Halo ROCm only", derived, ok, f"{len(ahead)} cells with first-token ratio below 1: " + "; ".join(_name(c) for c in ahead))]
 
 
 def claim_memory(m, cs, performance):
@@ -239,10 +239,10 @@ def claim_building_summary(m, cs, performance):
             f"min inference VRAM ratio over {len(vram_rows)} cells: {low_vram.vram_ratio:.4f} ({_name(low_vram)})",
         ),
         Check(
-            "building-first-token-ahead-small-qwen3",
-            "ahead on small qwen3 models only",
+            "building-first-token-ahead",
+            "ahead on gpt-oss-20b and small qwen3 models only",
             f"ahead on models {sorted(ahead_models)}",
-            bool(ahead) and ahead_models <= SMALL_QWEN3,
+            bool(ahead) and ahead_models <= AHEAD_MODELS,
             f"{len(ahead)} cells with first-token ratio below 1: models {sorted(ahead_models)}",
         ),
         Check(
@@ -259,7 +259,7 @@ def claim_building_summary(m, cs, performance):
 CLAIMS = [
     (re.compile(r"^Behind llama\.cpp on the same backend on decode in every pair, from (\d+\.\d+)x to (\d+\.\d+)x slower\.$"), claim_decode),
     (re.compile(r"^Behind on first token in (\d+) of (\d+) cells, up to (\d+\.\d+)x slower\.$"), claim_first_token),
-    (re.compile(r"^Ahead of llama\.cpp on first token on the small qwen3 rows \(RTX PRO 6000 PTX, Strix Halo ROCm\); never against a different backend\.$"), claim_ahead),
+    (re.compile(r"^Ahead of llama\.cpp on first token on gpt-oss-20b \(RTX PRO 6000 PTX\) and the small qwen3 rows \(RTX PRO 6000 PTX, Strix Halo ROCm\); never against a different backend\.$"), claim_ahead),
     (re.compile(r"^Holds up to (\d+\.\d+)x the GPU memory of llama\.cpp at inference\.$"), claim_memory),
     (re.compile(r"^The benchmark grid is (\w+) machines and (\w+) models, with llama\.cpp as the reference\.$"), claim_grid),
 ]
@@ -277,7 +277,7 @@ SECTION_CLAIMS = {
             re.compile(
                 r"^\*\*\[Performance: decode, prefill and memory\]\(/docs/performance\)\*\* - "
                 r"Behind llama\.cpp on the same backend on decode and GPU memory everywhere; "
-                r"ahead of it on first token on the small qwen3 models; host memory lower everywhere\.$"
+                r"ahead of it on first token on gpt-oss-20b and the small qwen3 models; host memory lower everywhere\.$"
             ),
             claim_building_summary,
         ),
@@ -285,7 +285,7 @@ SECTION_CLAIMS = {
             re.compile(
                 r"^\*\*\[Wider benchmark coverage\]\(/docs/performance\)\*\* - "
                 r"The standing grid is filling in: (\w+) machines \(Strix Halo and one RTX PRO 6000 cloud GPU\), "
-                r"(\w+) models measured and Qwen4-35B-A3B pending\.$"
+                r"(\w+) models measured, with RTX PRO 6000 gpt-oss-20b and Qwen4-35B-A3B \(poot PTX\) verified and Strix Halo pending\.$"
             ),
             claim_building_grid,
         ),

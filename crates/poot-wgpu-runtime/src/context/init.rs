@@ -213,7 +213,11 @@ impl WgpuContext {
             } else {
                 wgpu::ExperimentalFeatures::default()
             };
-        let (device, queue) = external::open_device(
+        let external::OpenedDevice {
+            device,
+            queue,
+            integer_dot_product,
+        } = external::open_device(
             &adapter,
             &wgpu::DeviceDescriptor {
                 label: Some("poot-wgpu-runtime"),
@@ -260,7 +264,7 @@ impl WgpuContext {
         // The LDS/shared-memory budget one dispatch may use: the granted device limit, which is the adapter's
         // own.
         let lds_bytes = device.limits().max_compute_workgroup_storage_size;
-        let shader_features = granted_shader_features(device.features());
+        let shader_features = granted_shader_features(device.features(), integer_dot_product);
         // Card 522 review: measured from `VK_KHR_cooperative_matrix` (via wgpu's own
         // `Adapter::cooperative_matrix_properties`), never parsed from the adapter's device-name
         // string - Mesa RADV reports a marketing codename, not a gfx code. Reported only for what
@@ -535,9 +539,13 @@ fn cooperative_matrix_units(
 }
 
 /// The optional shader features the device was granted.
-fn granted_shader_features(granted: wgpu::Features) -> poot_target::ShaderFeatures {
+fn granted_shader_features(
+    granted: wgpu::Features,
+    integer_dot_product: bool,
+) -> poot_target::ShaderFeatures {
     poot_target::ShaderFeatures {
         float64: granted.contains(wgpu::Features::SHADER_F64),
+        integer_dot_product,
     }
 }
 

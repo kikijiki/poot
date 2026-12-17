@@ -33,13 +33,13 @@ use super::super::transfers::FetchJob;
 use super::uploads::UploadProgress;
 use super::{SHORT_OP_TIMEOUT, Scheduler};
 
-/// How long a pod may stay unreachable over ssh before it counts as lost (design 6.3, `SSH_GRACE`).
+/// How long a pod may stay unreachable over ssh before it counts as lost (design 6.3).
 const SSH_GRACE_SECS: i64 = 10 * 60;
 
 /// Seconds between the sweep's incremental gathers and live-results mirrors.
 const GATHER_INTERVAL_SECS: i64 = 120;
 
-/// Seconds between the sweep's checks that the pod still lists its GPU (`require_gpu`).
+/// Seconds between the sweep's checks that the pod still lists its GPU.
 const GPU_PROBE_INTERVAL_SECS: i64 = 300;
 
 /// Backoff before a repeat that failed flakily is retried on the same pod (design 6.3: 30 s).

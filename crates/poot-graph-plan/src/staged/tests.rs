@@ -1008,3 +1008,194 @@ fn a_block_selected_cache_is_counted_at_its_selected_positions() {
     assert_eq!(traffic.step_bytes([5]) - base, 5 * per_position);
     assert_eq!(traffic.step_bytes([40]) - base, 12 * per_position);
 }
+
+#[test]
+fn read_traffic_counts_indexed_matmul_at_active_experts() {
+    let indexed_graph = |rows: usize| {
+        let b = Builder::for_tests();
+        let x = b
+            .slot(Slot::Activation, TensorType::f32(vec![rows, 8]))
+            .unwrap();
+        let w = b.constant("w", TensorType::f32(vec![8, 8, 16])).unwrap();
+        let ids = b
+            .slot_named_ranged(
+                Slot::Activation,
+                "ids",
+                TensorType::new(vec![rows], DType::I32),
+                poot_graph_ir::IndexRange::below(8).unwrap(),
+            )
+            .unwrap();
+        let out = b.indexed_matmul(x, w, ids).unwrap();
+        b.finish(out).unwrap()
+    };
+
+    let two_rows = staged(&indexed_graph(2), pipeline(&[]), &options()).read_traffic();
+    let per_expert_bytes = (8 * 16 * 4) as u64;
+    assert_eq!(two_rows.weight_bytes, 2 * per_expert_bytes);
+
+    let ten_rows = staged(&indexed_graph(10), pipeline(&[]), &options()).read_traffic();
+    assert_eq!(ten_rows.weight_bytes, 8 * per_expert_bytes);
+}
+
+#[test]
+fn read_traffic_counts_packed_indexed_contraction_at_active_experts() {
+    use poot_graph_ir::test_support::packed_graphs::{
+        PackedExpertStack, TEST_STACK, packed_indexed_linear,
+    };
+    use poot_quant::{PackedWeight, WeightFormat};
+
+    let descriptor = PackedWeight::try_new(WeightFormat::E2m1Row32, [16, 32]).unwrap();
+    let b = Builder::for_tests();
+    let x = b
+        .slot(Slot::Activation, TensorType::f32(vec![2, 32]))
+        .unwrap();
+    let ids = b
+        .slot_named_ranged(
+            Slot::Activation,
+            "ids",
+            TensorType::new(vec![2], DType::I32),
+            poot_graph_ir::IndexRange::below(8).unwrap(),
+        )
+        .unwrap();
+    let table = PackedExpertStack {
+        stack: TEST_STACK,
+        descriptor,
+        experts: 8,
+    };
+    let out = packed_indexed_linear(&b, x, ids, &table).unwrap();
+    let graph = b.finish(out).unwrap();
+    let traffic = staged(&graph, pipeline(&[]), &options()).read_traffic();
+    let per_expert_bytes: u64 = descriptor
+        .sources()
+        .into_iter()
+        .map(|role| descriptor.slab_bytes(role) as u64)
+        .sum();
+    assert_eq!(traffic.weight_bytes, 2 * per_expert_bytes);
+}
+
+#[test]
+fn read_traffic_counts_weight_whole_when_also_densely_streamed() {
+    let b = Builder::for_tests();
+    let x = b
+        .slot(Slot::Activation, TensorType::f32(vec![2, 8]))
+        .unwrap();
+    let x_dense = b
+        .slot(Slot::Activation, TensorType::f32(vec![2, 64]))
+        .unwrap();
+    let w = b.constant("w", TensorType::f32(vec![8, 8, 16])).unwrap();
+    let ids = b
+        .slot_named_ranged(
+            Slot::Activation,
+            "ids",
+            TensorType::new(vec![2], DType::I32),
+            poot_graph_ir::IndexRange::below(8).unwrap(),
+        )
+        .unwrap();
+    let indexed_out = b.indexed_matmul(x, w, ids).unwrap();
+    let w_flat = b.reshape(w, vec![64, 16]).unwrap();
+    let dense_out = b.matmul(x_dense, w_flat).unwrap();
+    let sum = b
+        .binary(ElementwiseBinOp::Add, indexed_out, dense_out)
+        .unwrap();
+    let graph = b.finish(sum).unwrap();
+    let traffic = staged(&graph, pipeline(&[]), &options()).read_traffic();
+    assert_eq!(traffic.weight_bytes, (8 * 8 * 16 * 4) as u64);
+}
+
+#[test]
+fn read_traffic_counts_fused_indexed_contraction_at_active_experts_and_epilogue_const_whole() {
+    use poot_graph_ir::test_support::packed_graphs::{
+        PackedExpertStack, TEST_STACK, packed_indexed_linear,
+    };
+    use poot_graph_ir::{ContractionHead, OpKind};
+    use poot_quant::{PackedWeight, WeightFormat};
+
+    let descriptor = PackedWeight::try_new(WeightFormat::E2m1Row32, [16, 32]).unwrap();
+    let per_packed_expert_bytes: u64 = descriptor
+        .sources()
+        .into_iter()
+        .map(|role| descriptor.slab_bytes(role) as u64)
+        .sum();
+    let packed_graph = {
+        let b = Builder::for_tests();
+        let x = b
+            .slot(Slot::Activation, TensorType::f32(vec![2, 32]))
+            .unwrap();
+        let ids = b
+            .slot_named_ranged(
+                Slot::Activation,
+                "ids",
+                TensorType::new(vec![2], DType::I32),
+                poot_graph_ir::IndexRange::below(8).unwrap(),
+            )
+            .unwrap();
+        let table = PackedExpertStack {
+            stack: TEST_STACK,
+            descriptor,
+            experts: 8,
+        };
+        let out = packed_indexed_linear(&b, x, ids, &table).unwrap();
+        let bias = b.constant("bias", TensorType::f32(vec![16])).unwrap();
+        let added = b.binary(ElementwiseBinOp::Add, out, bias).unwrap();
+        b.finish(added).unwrap()
+    };
+    let packed_staged = staged(&packed_graph, pipeline(&[]), &options());
+    assert!(
+        packed_staged.stages().any(|(_, _, program)| {
+            program.graph().eqns().iter().any(|eqn| {
+                matches!(
+                    eqn.op,
+                    OpKind::ContractionEpilogue {
+                        head: ContractionHead::Packed { .. },
+                        ..
+                    }
+                )
+            })
+        }),
+        "expected fused packed ContractionEpilogue in compiled program"
+    );
+    assert_eq!(
+        packed_staged.read_traffic().weight_bytes,
+        2 * per_packed_expert_bytes + 64
+    );
+
+    let indexed_graph = {
+        let b = Builder::for_tests();
+        let x = b
+            .slot(Slot::Activation, TensorType::f32(vec![2, 8]))
+            .unwrap();
+        let w = b.constant("w", TensorType::f32(vec![8, 8, 16])).unwrap();
+        let ids = b
+            .slot_named_ranged(
+                Slot::Activation,
+                "ids",
+                TensorType::new(vec![2], DType::I32),
+                poot_graph_ir::IndexRange::below(8).unwrap(),
+            )
+            .unwrap();
+        let out = b.indexed_matmul(x, w, ids).unwrap();
+        let bias = b.constant("bias", TensorType::f32(vec![16])).unwrap();
+        let added = b.binary(ElementwiseBinOp::Add, out, bias).unwrap();
+        b.finish(added).unwrap()
+    };
+    let indexed_staged = staged(&indexed_graph, pipeline(&[]), &options());
+    assert!(
+        indexed_staged.stages().any(|(_, _, program)| {
+            program.graph().eqns().iter().any(|eqn| {
+                matches!(
+                    eqn.op,
+                    OpKind::ContractionEpilogue {
+                        head: ContractionHead::Indexed { .. },
+                        ..
+                    }
+                )
+            })
+        }),
+        "expected fused indexed ContractionEpilogue in compiled program"
+    );
+    let per_indexed_expert_bytes = (8 * 16 * 4) as u64;
+    assert_eq!(
+        indexed_staged.read_traffic().weight_bytes,
+        2 * per_indexed_expert_bytes + 64
+    );
+}

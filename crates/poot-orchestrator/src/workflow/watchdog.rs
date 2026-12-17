@@ -11,7 +11,7 @@
 //!   holder owns the pod) is stale (`> 15 min` old) AND the pod's recorded deadline (`ledger.expires_at`) has
 //!   passed by `>= 10 min` (a fresh scheduler heartbeat `<= 15 min` suppresses rule (b)); OR
 //! - (c) it carries this DB's [`PodOwnerPrefix`], has no active `pods` row (or is marked `reaping`), has no
-//!   open `create_intent`, and is older than [`LISTING_GRACE_SECS`] (claimed atomically via
+//!   open create intent, and is older than [`LISTING_GRACE_SECS`] (claimed atomically via
 //!   [`Db::take_orphan_pod`]).
 //!
 //! A failed `DELETE` latches a `teardown` spend halt (or `key` halt on HTTP 401), matching `reconcile`/`reap`.
@@ -622,7 +622,7 @@ mod tests {
     }
 
     /// Rule (c): a prefixed orphan pod older than `LISTING_GRACE_SECS` with no active `pods` row and no open
-    /// `create_intent` is deleted via `take_orphan_pod`; a younger orphan and a pod with an open intent are
+    /// create intent is deleted via `take_orphan_pod`; a younger orphan and a pod with an open intent are
     /// spared.
     #[test]
     fn sc009_watchdog_deletes_aged_prefixed_orphan_and_spares_young_and_open_intent() {

@@ -610,7 +610,7 @@ pub(crate) fn fused_views_vec4(
 
 /// Typed-I32 fused elementwise kernel. Locals, buffers, and literals stay I32; comparison steps write
 /// I32 0/1. This is the exact-word counterpart of [`fused_views`], with the same optional 2-D grid fold
-/// as [`crate::binary_broadcast_dt_views_grid`] (`x_groups: None` keeps the original flat
+/// (`x_groups: None` keeps the original flat
 /// `ThreadIndexCall(X)` body; `Some(xg)` must match
 /// the launch's `x_groups` (`kg::fold_groups`), and the caller must bake `workgroup_size[0] =
 /// ELEMENTWISE_2D_WORKGROUP_SIZE`).

@@ -466,12 +466,10 @@ arch = "GptOssForCausalLM"
 hf_repo = "openai/gpt-oss-20b"
 local_dir = "gpt-oss-20b"   # 13.8 GB; the pod downloads it, the local box holds a copy
 size_class = "xl"           # RunPod only
-gpu_classes = ["a100-sxm"]
+gpu_classes = ["rtx-pro-6000", "a100-sxm"]
 group = "moe"
 match_precision = "mxfp4"
-# The runner loads f32/bf16/f16 checkpoints only. It refuses mxfp4 before reading any weight, so this cell is
-# recorded as unsupported with the runner's own text (the harness passes the model dir but nothing is loaded).
-frameworks.poot         = { precision = "mxfp4" }
+frameworks.poot         = { precision = "e2m1row32", caveat = "HF MXFP4 expert stacks pack as E2m1Row32 (adjacent-K E2M1 codes with E8M0 scales per 32 values); attention, router and embeddings stay BF16" }
 frameworks.transformers = { support = true, precision = "mxfp4", caveat = "verify native mxfp4 path" }
 frameworks.vllm         = { support = false, reason = "dropped from the standing grid (2026-10-24): too hard to run properly, llama.cpp is the reference" }
 frameworks.llamacpp     = { support = true, precision = "mxfp4", caveat = "gpt-oss has native GGUF/mxfp4 in llama.cpp - verify" }

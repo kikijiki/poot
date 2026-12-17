@@ -357,11 +357,11 @@ fn llama3_flavor_from_factors(
 
 /// The flavor an HF `rope_scaling` block names (`rope_type`, or Phi's `type`): absent, `null` or
 /// `default` is plain; `linear`, `dynamic`, `yarn` and `llama3` read their HF fields (YaRN's
-/// `beta_fast`/`beta_slow` default to HF's 32 and 1; dynamic NTK's and an omitted YaRN original
-/// context are `max_positions`, as HF reads them); `longrope` reads its `short_factor` and
-/// `long_factor` arrays, and its trained context from the block, else `config_original` (the
-/// config's own `original_max_position_embeddings`), else `max_positions`. Any other type is a typed
-/// refusal.
+/// `beta_fast`/`beta_slow`/`truncate` default to HF's 32, 1 and `true`; dynamic NTK's and an
+/// omitted YaRN original context are `max_positions`, as HF reads them); `longrope` reads its
+/// `short_factor` and `long_factor` arrays, and its trained context from the block, else
+/// `config_original` (the config's own `original_max_position_embeddings`), else `max_positions`. Any
+/// other type is a typed refusal.
 pub fn hf_rope_flavor(
     scaling: Option<&serde_json::Value>,
     max_positions: usize,
@@ -392,6 +392,13 @@ pub fn hf_rope_flavor(
             .map(|v| v.as_u64().map(|v| v as usize).ok_or(wrong(field)))
             .transpose()
     };
+    let flag = |field: &'static str, key: &str| -> Result<Option<bool>, ParamError> {
+        scaling
+            .get(key)
+            .filter(|v| !v.is_null())
+            .map(|v| v.as_bool().ok_or(wrong(field)))
+            .transpose()
+    };
     let factor = || float("rope_scaling.factor", "factor")?.ok_or(missing("rope_scaling.factor"));
     let original = || {
         count(
@@ -419,6 +426,7 @@ pub fn hf_rope_flavor(
                 beta_fast: float("rope_scaling.beta_fast", "beta_fast")?.unwrap_or(32.0),
                 beta_slow: float("rope_scaling.beta_slow", "beta_slow")?.unwrap_or(1.0),
                 attention_factor: float("rope_scaling.attention_factor", "attention_factor")?,
+                truncate: flag("rope_scaling.truncate", "truncate")?.unwrap_or(true),
             }
         }
         "longrope" => {
@@ -993,7 +1001,34 @@ mod tests {
                 original: 1024,
                 beta_fast: 32.0,
                 beta_slow: 1.0,
-                attention_factor: None
+                attention_factor: None,
+                truncate: true,
+            })
+        );
+        assert_eq!(
+            flavor(
+                json!({"type": "yarn", "factor": 4.0, "original_max_position_embeddings": 1024, "truncate": false})
+            ),
+            Ok(RopeFlavor::Yarn {
+                factor: 4.0,
+                original: 1024,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                attention_factor: None,
+                truncate: false,
+            })
+        );
+        assert_eq!(
+            flavor(
+                json!({"type": "yarn", "factor": 4.0, "original_max_position_embeddings": 1024, "truncate": null})
+            ),
+            Ok(RopeFlavor::Yarn {
+                factor: 4.0,
+                original: 1024,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                attention_factor: None,
+                truncate: true,
             })
         );
         assert_eq!(
@@ -1067,6 +1102,11 @@ mod tests {
             ConfigReason::Missing,
         );
         refused(json!(3), "rope_scaling", ConfigReason::WrongType);
+        refused(
+            json!({"type": "yarn", "factor": 4.0, "truncate": "no"}),
+            "rope_scaling.truncate",
+            ConfigReason::WrongType,
+        );
     }
 
     /// `rope_strided_rows` is the rows of `rope_rows` at positions `0, stride, 2 * stride, ..`

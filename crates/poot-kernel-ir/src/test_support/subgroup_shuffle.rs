@@ -19,7 +19,7 @@ pub const SHUFFLE_U32_MARK: u32 = 0xdead_0000;
 /// The payload of the `F32` fixture: thread `x` holds `x as f32 * SHUFFLE_F32_SCALE`, exact for every thread.
 pub const SHUFFLE_F32_SCALE: f32 = 0.5;
 
-/// One shuffle fixture: `shuffle_xor(params: out)`, thread `x` (global) stores `out[5x + k]` = the value lane
+/// One shuffle fixture taking parameter `out`: thread `x` (global) stores `out[5x + k]` = the value lane
 /// `LocalX ^ SHUFFLE_MASKS[k]` of its workgroup holds, for each `k`. `ty` is `Ty::U32` or `Ty::F32`; the workgroup
 /// is `workgroup` lanes of X, and the caller dispatches whole workgroups (the body has no bounds guard).
 pub fn subgroup_shuffle_xor_kernel(ty: Ty, workgroup: u32) -> Body {

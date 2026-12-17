@@ -40,36 +40,241 @@ pub(crate) struct Imported {
     _exporter: Rc<dyn Any>,
 }
 
+/// The opened wgpu device and queue together with the Vulkan-HAL shader features enabled on it
+/// that `wgpu::Features` does not expose directly.
+pub(super) struct OpenedDevice {
+    pub(super) device: wgpu::Device,
+    pub(super) queue: wgpu::Queue,
+    /// True iff both `shaderInt8` and `shaderIntegerDotProduct` are enabled on the opened logical device.
+    pub(super) integer_dot_product: bool,
+}
+
+/// Inspect a `VkDeviceCreateInfo` `pNext` chain for `shaderInt8` and `shaderIntegerDotProduct` feature
+/// structs so we never duplicate a struct `wgpu-hal` already chained (Vulkan VUID-VkDeviceCreateInfo-pNext-00373).
+struct PNextDotFeatures {
+    has_int8_struct: bool,
+    int8_enabled: bool,
+    has_dot_struct: bool,
+    dot_enabled: bool,
+}
+
+/// Walk a mutable `VkBaseOutStructure` `pNext` chain built by `wgpu-hal`'s temporary
+/// `add_to_device_create` probe, enable `shaderInt8` and `shaderIntegerDotProduct` in place on any
+/// matching feature structs when `enable` is `true`, and unlink every node's `p_next` back to null
+/// so `wgpu-hal`'s subsequent `add_to_device_create` never creates a `pNext` cycle.
+///
+/// # Safety
+///
+/// Every pointer reachable from `node` must be null or point to a uniquely accessible, valid,
+/// properly aligned Vulkan structure whose `s_type` matches its concrete layout and whose `p_next`
+/// chain is acyclic.
+unsafe fn inspect_and_unlink_pnext_dot_features(
+    mut node: *mut vk::BaseOutStructure<'_>,
+    enable: bool,
+) -> PNextDotFeatures {
+    let mut found = PNextDotFeatures {
+        has_int8_struct: false,
+        int8_enabled: false,
+        has_dot_struct: false,
+        dot_enabled: false,
+    };
+    while !node.is_null() {
+        // SAFETY: caller contract guarantees `node` points to a valid, mutable Vulkan structure.
+        // Save `next` BEFORE mutating the struct or resetting `p_next`.
+        let (s_type, next) = unsafe { ((*node).s_type, (*node).p_next) };
+        match s_type {
+            vk::StructureType::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES => {
+                // SAFETY: `s_type` identifies `PhysicalDeviceShaderFloat16Int8Features`.
+                let f = unsafe {
+                    &mut *(node.cast::<vk::PhysicalDeviceShaderFloat16Int8Features<'_>>())
+                };
+                if enable {
+                    f.shader_int8 = vk::TRUE;
+                }
+                found.has_int8_struct = true;
+                found.int8_enabled |= f.shader_int8 == vk::TRUE;
+            }
+            vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
+                // SAFETY: `s_type` identifies `PhysicalDeviceVulkan12Features`.
+                let f = unsafe { &mut *(node.cast::<vk::PhysicalDeviceVulkan12Features<'_>>()) };
+                if enable {
+                    f.shader_int8 = vk::TRUE;
+                }
+                found.has_int8_struct = true;
+                found.int8_enabled |= f.shader_int8 == vk::TRUE;
+            }
+            vk::StructureType::PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES => {
+                // SAFETY: `s_type` identifies `PhysicalDeviceShaderIntegerDotProductFeatures`.
+                let f = unsafe {
+                    &mut *(node.cast::<vk::PhysicalDeviceShaderIntegerDotProductFeatures<'_>>())
+                };
+                if enable {
+                    f.shader_integer_dot_product = vk::TRUE;
+                }
+                found.has_dot_struct = true;
+                found.dot_enabled |= f.shader_integer_dot_product == vk::TRUE;
+            }
+            vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => {
+                // SAFETY: `s_type` identifies `PhysicalDeviceVulkan13Features`.
+                let f = unsafe { &mut *(node.cast::<vk::PhysicalDeviceVulkan13Features<'_>>()) };
+                if enable {
+                    f.shader_integer_dot_product = vk::TRUE;
+                }
+                found.has_dot_struct = true;
+                found.dot_enabled |= f.shader_integer_dot_product == vk::TRUE;
+            }
+            _ => {}
+        }
+        // Reset `p_next` to null before advancing so `wgpu-hal`'s subsequent `add_to_device_create`
+        // call never walks stale links and creates a cycle.
+        // SAFETY: `node` is valid and uniquely accessible; no mutable reference to `*node` is live.
+        unsafe { (*node).p_next = std::ptr::null_mut() };
+        node = next;
+    }
+    found
+}
+
+/// Enable `shaderInt8` and `shaderIntegerDotProduct` across `wgpu-hal`'s queued feature structs
+/// (`probe_head`, which is unlinked back to null) and `create_info` (pushing missing feature
+/// structs and required pre-core extensions).
+///
+/// Returns `true` iff both `shaderInt8` and `shaderIntegerDotProduct` are enabled.
+///
+/// # Safety
+///
+/// `probe_head` must satisfy [`inspect_and_unlink_pnext_dot_features`]'s safety contract.
+unsafe fn enable_integer_dot_features<'a, 'b>(
+    probe_head: *mut vk::BaseOutStructure<'_>,
+    create_info: &mut vk::DeviceCreateInfo<'a>,
+    extensions: &mut Vec<&'static std::ffi::CStr>,
+    api_version: u32,
+    extra_f16_int8: &'a mut vk::PhysicalDeviceShaderFloat16Int8Features<'b>,
+    extra_int_dot: &'a mut vk::PhysicalDeviceShaderIntegerDotProductFeatures<'b>,
+) -> bool {
+    // SAFETY: caller contract matches `inspect_and_unlink_pnext_dot_features`.
+    let existing = unsafe { inspect_and_unlink_pnext_dot_features(probe_head, true) };
+    let mut int8_on = existing.int8_enabled;
+    let mut dot_on = existing.dot_enabled;
+    if api_version < vk::API_VERSION_1_2 {
+        let ext = ash::khr::shader_float16_int8::NAME;
+        if !extensions.contains(&ext) {
+            extensions.push(ext);
+        }
+    }
+    if !existing.has_int8_struct {
+        *create_info = create_info.push_next(extra_f16_int8);
+        int8_on = true;
+    }
+    if api_version < vk::API_VERSION_1_3 {
+        let ext = ash::khr::shader_integer_dot_product::NAME;
+        if !extensions.contains(&ext) {
+            extensions.push(ext);
+        }
+    }
+    if !existing.has_dot_struct {
+        *create_info = create_info.push_next(extra_int_dot);
+        dot_on = true;
+    }
+    int8_on && dot_on
+}
+
+/// Probe whether `physical_device` supports both `shaderInt8` and `shaderIntegerDotProduct`.
+///
+/// # Safety
+///
+/// `physical_device` must belong to `instance`, and `listed` must be its enumerated device extensions.
+unsafe fn probe_physical_integer_dot(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    api_version: u32,
+    listed: &[vk::ExtensionProperties],
+) -> bool {
+    let has = |name: &std::ffi::CStr| {
+        listed
+            .iter()
+            .any(|extension| extension.extension_name_as_c_str() == Ok(name))
+    };
+    let can_int8 = api_version >= vk::API_VERSION_1_2 || has(ash::khr::shader_float16_int8::NAME);
+    let can_dot =
+        api_version >= vk::API_VERSION_1_3 || has(ash::khr::shader_integer_dot_product::NAME);
+    if !can_int8 || !can_dot {
+        return false;
+    }
+    let mut f16_int8 = vk::PhysicalDeviceShaderFloat16Int8Features::default();
+    let mut int_dot = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
+    let mut features2 = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut f16_int8)
+        .push_next(&mut int_dot);
+    // SAFETY: `physical_device` is from `instance`'s enumeration and both structs are supported by
+    // the device's API version or extension list and outlive the call.
+    unsafe { instance.get_physical_device_features2(physical_device, &mut features2) };
+    f16_int8.shader_int8 == vk::TRUE && int_dot.shader_integer_dot_product == vk::TRUE
+}
+
 /// Open `adapter`'s device as `desc` says: on Vulkan, with `VK_EXT_queue_family_foreign` where the adapter has
-/// it. wgpu enables the dma-buf extensions itself and not this one, so that device is opened through
-/// wgpu-hal with the extension added; every other adapter is opened by wgpu. A `desc` the adapter does not
-/// support is refused before either open ([`check_supported`]).
+/// it and probing/enabling `shaderInt8` + `shaderIntegerDotProduct` via `open_with_callback` where supported
+/// (without duplicating feature structs `wgpu-hal` already chains). A `desc` the adapter does not support is
+/// refused before either open ([`check_supported`]).
 pub(super) async fn open_device(
     adapter: &wgpu::Adapter,
     desc: &wgpu::DeviceDescriptor<'_>,
-) -> Result<(wgpu::Device, wgpu::Queue), WgpuError> {
+) -> Result<OpenedDevice, WgpuError> {
     check_supported(adapter, desc)?;
+    let mut integer_dot_product = false;
+    let mut extra_f16_int8 =
+        vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_int8(true);
+    let mut extra_int_dot = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
+        .shader_integer_dot_product(true);
     // SAFETY: `as_hal` yields the live wgpu-hal Vulkan adapter for the guard's lifetime, so its instance and
-    // physical device are valid for the enumeration and for the open; the callback only adds an extension the
-    // physical device lists. wgpu-hal's open, unlike wgpu's `request_device`, checks nothing of `desc`:
-    // `check_supported` has established that the adapter offers every feature and limit `desc` asks for and
-    // that an experimental feature comes with its opt-in token.
+    // physical device are valid for the enumeration and for the open; the callback only adds extensions or
+    // feature structs the physical device supports and `wgpu-hal` has not already chained. wgpu-hal's open,
+    // unlike wgpu's `request_device`, checks nothing of `desc`: `check_supported` has established that the
+    // adapter offers every feature and limit `desc` asks for and that an experimental feature comes with its
+    // opt-in token.
     let opened = unsafe {
         match adapter.as_hal::<Vulkan>() {
             None => None,
             Some(hal) => {
-                let listed = hal
-                    .shared_instance()
-                    .raw_instance()
-                    .enumerate_device_extension_properties(hal.raw_physical_device())
+                let raw_instance = hal.shared_instance().raw_instance();
+                let raw_phd = hal.raw_physical_device();
+                let api_version = raw_instance
+                    .get_physical_device_properties(raw_phd)
+                    .api_version;
+                let listed = raw_instance
+                    .enumerate_device_extension_properties(raw_phd)
                     .map_err(vulkan("vkEnumerateDeviceExtensionProperties"))?;
                 let foreign = ash::ext::queue_family_foreign::NAME;
-                if listed
+                let has_foreign = listed
                     .iter()
-                    .any(|extension| extension.extension_name_as_c_str() == Ok(foreign))
-                {
+                    .any(|extension| extension.extension_name_as_c_str() == Ok(foreign));
+                let phys_int_dot =
+                    probe_physical_integer_dot(raw_instance, raw_phd, api_version, &listed);
+                if has_foreign || phys_int_dot {
+                    let dot_enabled_out = &mut integer_dot_product;
+                    let extra_f16_int8_ref = &mut extra_f16_int8;
+                    let extra_int_dot_ref = &mut extra_int_dot;
                     let add: Box<wgpu_hal::vulkan::CreateDeviceCallback<'_>> =
-                        Box::new(move |args| args.extensions.push(foreign));
+                        Box::new(move |args| {
+                            if has_foreign && !args.extensions.contains(&foreign) {
+                                args.extensions.push(foreign);
+                            }
+                            if phys_int_dot {
+                                let probe_info = args
+                                    .device_features
+                                    .add_to_device_create(vk::DeviceCreateInfo::default());
+                                *dot_enabled_out = enable_integer_dot_features(
+                                    probe_info
+                                        .p_next
+                                        .cast_mut()
+                                        .cast::<vk::BaseOutStructure<'_>>(),
+                                    args.create_info,
+                                    args.extensions,
+                                    api_version,
+                                    extra_f16_int8_ref,
+                                    extra_int_dot_ref,
+                                );
+                            }
+                        });
                     Some(
                         hal.open_with_callback(
                             desc.required_features,
@@ -85,13 +290,18 @@ pub(super) async fn open_device(
             }
         }
     };
-    let device = match opened {
+    let (device, queue) = match opened {
         // SAFETY: `opened` came from this adapter, with the features and limits `desc` states, which the
         // adapter offers (`check_supported`).
         Some(opened) => unsafe { adapter.create_device_from_hal::<Vulkan>(opened, desc) },
         None => adapter.request_device(desc).await,
-    };
-    device.map_err(WgpuError::DeviceInit)
+    }
+    .map_err(WgpuError::DeviceInit)?;
+    Ok(OpenedDevice {
+        device,
+        queue,
+        integer_dot_product,
+    })
 }
 
 /// The three things wgpu's `request_device` refuses before it opens a device and an open through wgpu-hal does
@@ -698,5 +908,273 @@ mod open_device_tests {
             ),
             "{refused:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod pnext_dot_feature_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    struct ChainSummary {
+        s_types: Vec<vk::StructureType>,
+        int8_enabled: bool,
+        dot_enabled: bool,
+    }
+
+    /// Walk `head` with a step cap so a `pNext` cycle fails immediately instead of looping forever.
+    unsafe fn summarize_chain(mut head: *const vk::BaseInStructure<'_>) -> ChainSummary {
+        let mut s_types = Vec::new();
+        let mut seen = HashSet::new();
+        let mut int8_enabled = false;
+        let mut dot_enabled = false;
+        let mut steps = 0usize;
+        while !head.is_null() {
+            steps += 1;
+            assert!(steps <= 16, "pNext cycle detected after {steps} steps");
+            // SAFETY: test constructs valid Vulkan feature structs on the stack.
+            let base = unsafe { &*head };
+            assert!(
+                seen.insert(base.s_type),
+                "duplicate s_type {:?} in DeviceCreateInfo pNext chain",
+                base.s_type
+            );
+            s_types.push(base.s_type);
+            match base.s_type {
+                vk::StructureType::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES => {
+                    // SAFETY: `s_type` identifies `PhysicalDeviceShaderFloat16Int8Features`.
+                    let f = unsafe {
+                        &*(head.cast::<vk::PhysicalDeviceShaderFloat16Int8Features<'_>>())
+                    };
+                    int8_enabled |= f.shader_int8 == vk::TRUE;
+                }
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
+                    // SAFETY: `s_type` identifies `PhysicalDeviceVulkan12Features`.
+                    let f = unsafe { &*(head.cast::<vk::PhysicalDeviceVulkan12Features<'_>>()) };
+                    int8_enabled |= f.shader_int8 == vk::TRUE;
+                }
+                vk::StructureType::PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES => {
+                    // SAFETY: `s_type` identifies `PhysicalDeviceShaderIntegerDotProductFeatures`.
+                    let f = unsafe {
+                        &*(head.cast::<vk::PhysicalDeviceShaderIntegerDotProductFeatures<'_>>())
+                    };
+                    dot_enabled |= f.shader_integer_dot_product == vk::TRUE;
+                }
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => {
+                    // SAFETY: `s_type` identifies `PhysicalDeviceVulkan13Features`.
+                    let f = unsafe { &*(head.cast::<vk::PhysicalDeviceVulkan13Features<'_>>()) };
+                    dot_enabled |= f.shader_integer_dot_product == vk::TRUE;
+                }
+                _ => {}
+            }
+            head = base.p_next;
+        }
+        ChainSummary {
+            s_types,
+            int8_enabled,
+            dot_enabled,
+        }
+    }
+
+    /// Two consecutive `push_next` passes (our temporary probe inside `open_with_callback`, then
+    /// `wgpu-hal`'s subsequent `enabled_phd_features.add_to_device_create(pre_info)`) must leave an
+    /// acyclic `pNext` chain with unique `s_type` entries and both `shaderInt8` and
+    /// `shaderIntegerDotProduct` enabled, including when `wgpu-hal` already queued those feature
+    /// structs with `vk::FALSE`.
+    ///
+    /// Mutation: remove `(*node).p_next = std::ptr::null_mut()` in
+    /// `inspect_and_unlink_pnext_dot_features`; the second `push_next` pass forms a self-cycle and
+    /// `summarize_chain` panics. Remove in-place enablement (`if enable { ... }`); the `vk::FALSE`
+    /// cases report disabled features.
+    #[test]
+    fn two_pass_pnext_probe_and_attach_is_acyclic_unique_and_enables_dot_features() {
+        // Case 1: Vulkan 1.3 device where wgpu-hal already queued Vulkan12Features and
+        // Vulkan13Features with both dot features set to vk::FALSE, plus an unrelated struct.
+        {
+            let mut v12 = vk::PhysicalDeviceVulkan12Features::default().shader_int8(false);
+            let mut v13 =
+                vk::PhysicalDeviceVulkan13Features::default().shader_integer_dot_product(false);
+            let mut subgroup_ctl = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+            let mut extra_f16_int8 =
+                vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_int8(true);
+            let mut extra_int_dot = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
+                .shader_integer_dot_product(true);
+            let mut extensions = Vec::new();
+            let mut create_info = vk::DeviceCreateInfo::default();
+
+            // Pass 1: temporary probe mimicking `device_features.add_to_device_create(default())`.
+            let probe_info = vk::DeviceCreateInfo::default()
+                .push_next(&mut v12)
+                .push_next(&mut v13)
+                .push_next(&mut subgroup_ctl);
+            // SAFETY: probe_info's pNext chain holds uniquely owned stack structs.
+            let enabled = unsafe {
+                enable_integer_dot_features(
+                    probe_info
+                        .p_next
+                        .cast_mut()
+                        .cast::<vk::BaseOutStructure<'_>>(),
+                    &mut create_info,
+                    &mut extensions,
+                    vk::API_VERSION_1_3,
+                    &mut extra_f16_int8,
+                    &mut extra_int_dot,
+                )
+            };
+            let _ = probe_info;
+            assert!(enabled);
+            assert!(extensions.is_empty());
+
+            // Pass 2: wgpu-hal's real `add_to_device_create(pre_info)` after the callback returns.
+            let final_info = create_info
+                .push_next(&mut v12)
+                .push_next(&mut v13)
+                .push_next(&mut subgroup_ctl);
+            // SAFETY: final_info's pNext chain holds live stack structs.
+            let summary =
+                unsafe { summarize_chain(final_info.p_next.cast::<vk::BaseInStructure<'_>>()) };
+            assert!(summary.int8_enabled);
+            assert!(summary.dot_enabled);
+            assert_eq!(summary.s_types.len(), 3);
+            assert!(
+                !summary
+                    .s_types
+                    .contains(&vk::StructureType::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES)
+            );
+            assert!(
+                !summary.s_types.contains(
+                    &vk::StructureType::PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES
+                )
+            );
+        }
+
+        // Case 2: Vulkan 1.2 device where wgpu-hal queued Vulkan12Features (shader_int8 = FALSE)
+        // and an unrelated struct, but no integer-dot struct.
+        {
+            let mut v12 = vk::PhysicalDeviceVulkan12Features::default().shader_int8(false);
+            let mut subgroup_ctl = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+            let mut extra_f16_int8 =
+                vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_int8(true);
+            let mut extra_int_dot = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
+                .shader_integer_dot_product(true);
+            let mut extensions = Vec::new();
+            let mut create_info = vk::DeviceCreateInfo::default();
+
+            let probe_info = vk::DeviceCreateInfo::default()
+                .push_next(&mut v12)
+                .push_next(&mut subgroup_ctl);
+            // SAFETY: probe_info's pNext chain holds uniquely owned stack structs.
+            let enabled = unsafe {
+                enable_integer_dot_features(
+                    probe_info
+                        .p_next
+                        .cast_mut()
+                        .cast::<vk::BaseOutStructure<'_>>(),
+                    &mut create_info,
+                    &mut extensions,
+                    vk::API_VERSION_1_2,
+                    &mut extra_f16_int8,
+                    &mut extra_int_dot,
+                )
+            };
+            let _ = probe_info;
+            assert!(enabled);
+            assert_eq!(extensions, vec![ash::khr::shader_integer_dot_product::NAME]);
+
+            let final_info = create_info.push_next(&mut v12).push_next(&mut subgroup_ctl);
+            // SAFETY: final_info's pNext chain holds live stack structs.
+            let summary =
+                unsafe { summarize_chain(final_info.p_next.cast::<vk::BaseInStructure<'_>>()) };
+            assert!(summary.int8_enabled);
+            assert!(summary.dot_enabled);
+            assert_eq!(summary.s_types.len(), 3);
+            assert!(
+                summary
+                    .s_types
+                    .contains(&vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+            );
+            assert!(
+                summary.s_types.contains(
+                    &vk::StructureType::PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES
+                )
+            );
+        }
+
+        // Case 3: Vulkan 1.1 device where wgpu-hal queued KHR feature structs with vk::FALSE.
+        {
+            let mut f16_int8 =
+                vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_int8(false);
+            let mut int_dot = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
+                .shader_integer_dot_product(false);
+            let mut extra_f16_int8 =
+                vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_int8(true);
+            let mut extra_int_dot = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
+                .shader_integer_dot_product(true);
+            let mut extensions = Vec::new();
+            let mut create_info = vk::DeviceCreateInfo::default();
+
+            let probe_info = vk::DeviceCreateInfo::default()
+                .push_next(&mut f16_int8)
+                .push_next(&mut int_dot);
+            // SAFETY: probe_info's pNext chain holds uniquely owned stack structs.
+            let enabled = unsafe {
+                enable_integer_dot_features(
+                    probe_info
+                        .p_next
+                        .cast_mut()
+                        .cast::<vk::BaseOutStructure<'_>>(),
+                    &mut create_info,
+                    &mut extensions,
+                    vk::API_VERSION_1_1,
+                    &mut extra_f16_int8,
+                    &mut extra_int_dot,
+                )
+            };
+            let _ = probe_info;
+            assert!(enabled);
+            assert!(extensions.contains(&ash::khr::shader_float16_int8::NAME));
+            assert!(extensions.contains(&ash::khr::shader_integer_dot_product::NAME));
+
+            let final_info = create_info.push_next(&mut f16_int8).push_next(&mut int_dot);
+            // SAFETY: final_info's pNext chain holds live stack structs.
+            let summary =
+                unsafe { summarize_chain(final_info.p_next.cast::<vk::BaseInStructure<'_>>()) };
+            assert!(summary.int8_enabled);
+            assert!(summary.dot_enabled);
+            assert_eq!(summary.s_types.len(), 2);
+        }
+
+        // Case 4: Vulkan 1.1 device with an empty probe chain pushes both extra structs and
+        // both pre-core extensions.
+        {
+            let mut extra_f16_int8 =
+                vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_int8(true);
+            let mut extra_int_dot = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
+                .shader_integer_dot_product(true);
+            let mut extensions = Vec::new();
+            let mut create_info = vk::DeviceCreateInfo::default();
+
+            // SAFETY: null probe head is valid and empty.
+            let enabled = unsafe {
+                enable_integer_dot_features(
+                    std::ptr::null_mut(),
+                    &mut create_info,
+                    &mut extensions,
+                    vk::API_VERSION_1_1,
+                    &mut extra_f16_int8,
+                    &mut extra_int_dot,
+                )
+            };
+            assert!(enabled);
+            assert!(extensions.contains(&ash::khr::shader_float16_int8::NAME));
+            assert!(extensions.contains(&ash::khr::shader_integer_dot_product::NAME));
+
+            // SAFETY: create_info's pNext chain holds live stack structs.
+            let summary =
+                unsafe { summarize_chain(create_info.p_next.cast::<vk::BaseInStructure<'_>>()) };
+            assert!(summary.int8_enabled);
+            assert!(summary.dot_enabled);
+            assert_eq!(summary.s_types.len(), 2);
+        }
     }
 }

@@ -1239,21 +1239,17 @@ pub fn wmma_tile_of(name: &str, dtype: WmmaDtype, shape: WmmaShape) -> Body {
     let operand = match dtype {
         WmmaDtype::F16 => Ty::F16,
         WmmaDtype::Bf16 => Ty::BF16,
+        WmmaDtype::S8 => Ty::U32,
     };
+    let mat = |m| ld(Ty::Fragment(FragmentTy::matrix(m, dtype, shape)), false);
     let locals = vec![
         ld(Ty::Unit, false),
         ld(slice_dtype(operand.clone(), false), false), // 1 a (row-major [m, k])
         ld(slice_dtype(operand, false), false),         // 2 b (row-major [k, n])
-        ld(slice_f32(true), true),                      // 3 c (f32 out [m, n])
+        ld(slice_dtype(dtype.accumulator_ty(), true), true), // 3 c
         ld(Ty::Usize, false),                           // 4 idx0
-        ld(
-            Ty::Fragment(FragmentTy::matrix(WmmaMat::A, dtype, shape)),
-            false,
-        ), // 5 af
-        ld(
-            Ty::Fragment(FragmentTy::matrix(WmmaMat::B, dtype, shape)),
-            false,
-        ), // 6 bf
+        mat(WmmaMat::A),                                // 5 af
+        mat(WmmaMat::B),                                // 6 bf
         ld(Ty::Fragment(FragmentTy::accumulator(dtype, shape)), false), // 7 acc
     ];
     let (a, b, c) = (local(1), local(2), local(3));
@@ -1616,10 +1612,8 @@ pub fn vector_load_cases() -> [VectorLoadCase; 2] {
 mod tests {
     use super::*;
 
-    /// Card 671: moved from `poot-kernel-ir`'s own `well_formed_bodies_verify` and
-    /// `no_contract_probe_kernel_verifies_marked_and_unmarked` - every fixture Body this module builds
-    /// must type-check under the reference verifier that owns the invariant these fixtures exist to
-    /// exercise in the first place.
+    /// Every fixture `Body` this module builds must type-check under the reference verifier that owns
+    /// the invariant these fixtures exercise (card 671).
     #[test]
     fn fixture_bodies_verify() {
         for body in [
