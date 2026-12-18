@@ -1,22 +1,23 @@
-# llama.cpp runner notes (research 2026-06-12, pin bumped to v0.4.1 by POOT-1318)
+# llama.cpp runner notes (research 2026-06-12, pin bumped to v1.2.0)
 
-> Status: snapshot. Pins as of 2026-06; spot-checked 2026-09-19 against `benchmarks/docker/Dockerfile`
-> (llama.cpp v0.4.1, vLLM 0.22.1, transformers 5.0.0, candle 0.10.2 match). The image is the source of truth and
-> is now Ubuntu 24.04 / CUDA 12.6.3, so CUDA 12.4 / Ubuntu 22.04 mentions below are stale.
+> Status: snapshot. Updated 2026-12-18 against `benchmarks/docker/Dockerfile`
+> (Ubuntu 24.04 / CUDA 13.2.1, llama.cpp v1.2.0, vLLM 0.35.0, transformers 5.27.1, candle 0.11.1,
+> tokenizers 0.23.2, LLVM 23.1.8, runpodctl v3.2.0, Python 3.12 venvs). The image is the source of truth;
+> dated validation sections below keep their original environment notes.
 
-llama.cpp moved from date-stamped `bNNNN` tags to semver releases (`v0.4.0`, 2026-09-04). Pin by tag: **`v0.4.1`** (2026-09-14), the first release with the `qwen4exp` architecture (PR #27742, in v0.4.0) and the GDN normalization fix (PR #28068, first in v0.4.1).
+llama.cpp moved from date-stamped `bNNNN` tags to semver releases (`v0.4.0`, 2026-09-04). Pin by tag: **`v1.2.0`** (earlier `v0.4.1` introduced `qwen4exp` from PR #27742 and the GDN normalization fix from PR #28068).
 
 ## Build needs the full CUDA toolkit (nvcc)
 
 Unlike vLLM (prebuilt kernels) and poot/cudarc (dlopen the driver), llama.cpp compiles its own ggml CUDA
-kernels with nvcc. So **build ON a `*-devel` pod** (e.g. `nvidia/cuda:12.4.1-devel-ubuntu22.04`), not a
-runtime/base image. cmake 3.21+, GCC 12+, driver 525+.
+kernels with nvcc. So **build ON a `*-devel` pod** (e.g. `nvidia/cuda:13.2.1-cudnn-devel-ubuntu24.04`), not a
+runtime/base image. cmake 3.21+, GCC 12+, host driver supporting CUDA 13.2 (`min_cuda = 13.2`).
 
 ```bash
-export LLAMACPP_TAG=v0.4.1
+export LLAMACPP_TAG=v1.2.0
 git clone --depth 1 --branch "$LLAMACPP_TAG" https://github.com/ggml-org/llama.cpp.git && cd llama.cpp
 cmake -B build -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES="80;86;89;90"   # A100;A10/30xx;Ada/40xx;Hopper
+  -DCMAKE_CUDA_ARCHITECTURES="80;86;89;90;120"   # A100;A10/30xx;Ada/40xx;Hopper;Blackwell
 cmake --build build --config Release -j"$(nproc)"
 # build/bin/: llama-cli, llama-bench, llama-mtmd-cli, llama-quantize
 ```
@@ -46,7 +47,7 @@ Download a pre-quant GGUF (ggml-org / bartowski / unsloth) or convert:
 - Qwen2/2.5/3 (+MoE), Llama, Mistral: fully supported.
 - **gpt-oss: native MXFP4 GGUF** - load the published MXFP4 as the model's full-precision form (re-quantizing
   degrades the FFN). Native on Hopper/Blackwell; Ampere upcasts to bf16 at runtime. The best MoE baseline.
-- OLMoE: converts but less proven on v0.4.1 - verify before relying; prefer gpt-oss as headline MoE.
+- OLMoE: converts but less proven on v1.2.0 - verify before relying; prefer gpt-oss as headline MoE.
 - SmolVLM: supported via `libmtmd` / `llama-mtmd-cli`, needs model GGUF **+ an mmproj-\*.gguf** (vision
   projector). `llama-mtmd-cli -hf ggml-org/SmolVLM-Instruct-GGUF -ngl 99 --image x.jpg -p "..."`.
   **llama-bench does NOT benchmark the vision path** - VLM timing is stderr-only via llama-mtmd-cli.

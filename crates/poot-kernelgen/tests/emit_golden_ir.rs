@@ -629,7 +629,7 @@ fn wmma_tile_is_one_body_lowered_on_every_target() {
         "AMDGCN A fragment must precompute row*stride exactly once: {a_block}"
     );
     assert!(
-        a_adds.contains(&"15".to_string()) && !a_adds.contains(&"240".to_string()),
+        a_adds.iter().any(|a| a == "15") && !a_adds.iter().any(|a| a == "240"),
         "AMDGCN A fragment steps k by 1 per lane value: {a_block}"
     );
     assert_eq!(
@@ -638,7 +638,7 @@ fn wmma_tile_is_one_body_lowered_on_every_target() {
         "AMDGCN B fragment has no per-lane multiply (its k step is the literal j*stride): {b_block}"
     );
     assert!(
-        b_adds.contains(&"240".to_string()) && !b_adds.contains(&"15".to_string()),
+        b_adds.iter().any(|b| b == "240") && !b_adds.iter().any(|b| b == "15"),
         "AMDGCN B fragment steps k by the row stride (15 * 16 = 240 for its last lane value): {b_block}"
     );
 }

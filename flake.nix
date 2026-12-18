@@ -1,9 +1,9 @@
 {
-  description = "poot - devshell: pinned Rust nightly (+rustc-dev) + system LLVM 22 (NVPTX+SPIR-V) + Vulkan + ROCm";
+  description = "poot - devshell: pinned Rust nightly (+rustc-dev) + system LLVM 23 (NVPTX+SPIR-V) + Vulkan + ROCm";
 
   inputs = {
-    # Match the host channel (NixOS 26.05) so LLVM/Mesa come from the binary cache, not a source build.
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    # Match the host channel (nixos-unstable) so LLVM/Mesa come from the binary cache, not a source build.
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -31,21 +31,21 @@
         # exactly and bumped deliberately. The graph-IR / tracer / executor crates are plain host Rust.
         rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
 
-        # System LLVM 22 (NVPTX + SPIR-V targets are built by default in nixpkgs). Only the `llc` binary is
+        # System LLVM 23 (NVPTX + SPIR-V targets are built by default in nixpkgs). Only `llc`/`opt` are
         # used; LLVM is not built here.
-        llvm = pkgs.llvmPackages_22;
+        llvm = pkgs.llvmPackages_23;
 
-        # TheRock ROCm SDK (nightly): amdclang with GFX11.7 WMMA support. nixpkgs's rocm-toolchain
+        # TheRock ROCm SDK (stable, 10.2.0): amdclang with GFX11.7 WMMA support. nixpkgs's rocm-toolchain
         # (rocm-7.2.3, LLVM 22.0.0) cannot select WMMA intrinsics for gfx1151; TheRock's LLVM (22.1+) can.
         # The tarball is the gfx1151 family (nix/therock-rocm.nix `target`); another AMD family needs its own
         # `target` and `hash`. TheRock ships no `llc`: the AMDGPU compile goes through its clang.
         # See https://github.com/ROCm/TheRock, https://github.com/hellas-ai/nix-strix-halo
         therockRocm = pkgs.callPackage ./nix/therock-rocm.nix {};
 
-        # ROCm / HSA runtime for the AMD iGPU path (card 106), default devShell only. ROCm 7.2.x in
-        # nixos-26.05 covers gfx1151 (Strix Halo). rocm-runtime ships libhsa-runtime64.so.1 (HSA runtime +
+        # ROCm / HSA runtime for the AMD iGPU path (card 106), default devShell only. ROCm in
+        # nixos-unstable covers gfx1151 (Strix Halo). rocm-runtime ships libhsa-runtime64.so.1 (HSA runtime +
         # KFD ioctl; hsakmt merged there in 2025-03). The compiler and the device-libs bitcode come from
-        # TheRock above, not from nixpkgs.
+        # TheRock 10.2.0 above, not from nixpkgs.
         rocm = pkgs.rocmPackages;
 
         # XDNA2 NPU toolchain (POOT-1118, designs/npu-device-641.md): XRT (native API headers + libraries +
@@ -190,7 +190,9 @@
             pkgs.mesa                     # RADV/ANV Vulkan ICD, from this flake's own pinned glibc (see shellHook)
 
             pkgs.pkg-config
-            pkgs.patchelf # poot-orchestrator points the runner at the pod's glibc loader
+            pkgs.patchelf       # poot-orchestrator points the runner at the pod's glibc loader
+            pkgs.cargo-zigbuild # cross-glibc link for poot-bench-runner (Ubuntu 24.04 pods use glibc 2.39)
+            pkgs.zig            # linker driver used by cargo-zigbuild
 
             # ROCm / HSA stack for the AMD iGPU path (card 106). clr (HIP runtime) is not linked: raw HSA via
             # libhsa-runtime64.so.1 from rocm-runtime. The AMDGPU compiler (amdclang, with the device
@@ -288,7 +290,7 @@
             # to load with HSA_STATUS_ERROR_INVALID_CODE_OBJECT, 0x1010). See target AmdGcn in
             # crates/poot-codegen/src/lib.rs. This is TheRock's amdclang (GFX11.7 WMMA-capable, and the
             # tarball has no llc, and a bare llc object cannot be loaded anyway).
-            export POOT_AMD_CLANG="${therockRocm}/llvm/bin/clang"
+            export POOT_AMD_CLANG="${therockRocm}/lib/llvm/bin/clang"
 
             # poot-codegen's Target::AmdGcn passes --rocm-device-lib-path to the clang above (ockl +
             # oclc_isa_version_1151 + oclc_wavefrontsize64 + oclc_finite_only_off + oclc_unsafe_math_off);

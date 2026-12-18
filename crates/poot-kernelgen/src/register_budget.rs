@@ -255,20 +255,18 @@ fn the_fragment_attention_at_its_planned_tilings_spills_no_register() {
 }
 
 /// The planner's register rule refuses a held Q where the lane's held fragments pass half of its registers, and the
-/// compiler shows the refusal is needed: 128 rows over 8 waves with Q held (64 Q registers beside 80 accumulator
-/// registers, over the 128 of a 256-lane workgroup on gfx1151) takes 255 of the 256 VGPRs bare and spills once the
-/// body carries a sink, a sliding window and a live bound (15 VGPRs on gfx1151). The planner's tiling does not
-/// depend on those, so a rule that admitted this tiling would spill some attention it plans. The registers outside
-/// the held ones measured 111 to 133 VGPRs over the planned tilings, the half the rule keeps. Mutation: stage Q
-/// whatever the schedule says (`TiledLayout::of` binds `QOperand::Staged` for a fragment micro-tile); the tiling
-/// compiles to 228 VGPRs and this row goes red.
+/// compiler shows the refusal is needed: 128 rows over 8 waves, 64 keys per block with Q held (64 Q registers beside
+/// 96 accumulator registers, over the 128 of a 256-lane workgroup on gfx1151) spills once the body carries a sink, a
+/// sliding window and a live bound. The planner's tiling does not depend on those, so a rule that admitted this tiling
+/// would spill some attention it plans. Mutation: stage Q whatever the schedule says (`TiledLayout::of` binds
+/// `QOperand::Staged` for a fragment micro-tile); the tiling fits the register file and this row goes red.
 #[test]
 fn a_held_query_the_planner_refuses_spills() {
     let spec = with_row_state(fragment_spec((
         64,
-        32,
+        64,
         256,
-        (8, 1, 1, 2),
+        (8, 1, 1, 4),
         (4, 2, 2, 4),
         QOperand::Held,
     )));
@@ -910,7 +908,7 @@ struct PtxRegisters {
 
 /// The CUDA toolkit image `ptxas` is taken from: the ptxas of the image is the NVIDIA compiler the driver's JIT
 /// shares its register allocator with, and no pod or GPU is needed to run it.
-const PTXAS_IMAGE: &str = "docker.io/nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04";
+const PTXAS_IMAGE: &str = "docker.io/nvidia/cuda:13.2.1-cudnn-devel-ubuntu24.04";
 
 /// What `ptxas -v -arch=sm_80` reports for `body` compiled to PTX, or `None` (a reported skip) where `llc`, `podman`
 /// or the CUDA image is absent. The PTX is the kernel `compile` writes for `CodegenTarget::Nvptx`, the same artifact a pod

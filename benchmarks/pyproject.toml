@@ -13,8 +13,8 @@ authors = [{ name = "Matteo Bernacchia", email = "dev@kikijiki.com" }]
 description = "Cross-framework LLM inference benchmark suite for poot (spec 112)"
 requires-python = ">=3.11"
 dependencies = [
-    "pynvml==11.5.3",   # NVML GPU-memory sampling; falls back to nvidia-smi.
-    "psutil==6.1.0",    # process-tree RSS sampling; falls back to /proc VmRSS.
+    "nvidia-ml-py==13.620.70",  # NVML GPU-memory sampling (provides pynvml); falls back to nvidia-smi.
+    "psutil==7.2.2",            # process-tree RSS sampling; falls back to /proc VmRSS.
 ]
 
 [project.scripts]

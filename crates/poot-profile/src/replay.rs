@@ -61,7 +61,7 @@ impl ReplayTiming {
     /// no blocked time: a mean over only the other calls would describe another set of replays.
     pub fn host_us_per_replay(&self) -> Option<f64> {
         (self.replays > 0 && self.unseparated == 0)
-            .then(|| self.host.as_secs_f64() * 1.0e6 / self.replays as f64)
+            .then_some(self.host.as_secs_f64() * 1.0e6 / self.replays as f64)
     }
 }
 

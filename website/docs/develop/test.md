@@ -22,10 +22,10 @@ Run only the tests. This hides the wgpu, Vulkan, ROCm and CUDA devices and runs 
 just test
 ```
 
-`just test` needs `podman` and the CUDA toolkit image `docker.io/nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04`, about 8.2 GB on disk. Some tests run NVIDIA's `ptxas` from the image, with no GPU. Without it they report a skip, so the run fails. Pull the image once:
+`just test` needs `podman` and the CUDA toolkit image `docker.io/nvidia/cuda:13.2.1-cudnn-devel-ubuntu24.04`, about 7.6 GB on disk. Some tests run NVIDIA's `ptxas` from the image, with no GPU. Without it they report a skip, so the run fails. Pull the image once:
 
 ```bash
-podman pull docker.io/nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04
+podman pull docker.io/nvidia/cuda:13.2.1-cudnn-devel-ubuntu24.04
 ```
 
 Run one crate's tests while developing.

@@ -5,7 +5,7 @@
       "file": "capture-replay.png",
       "width": 2400,
       "height": 1270,
-      "sha256": "1b66d87b1e07bb6944671592fd06acd5e7df73005aef878fd7292f560fa30ec5",
+      "sha256": "dbb2be530db3d280a65c198d87f138b471031d211214a48b9fa47bcdd0926e9b",
       "source": "website/diagrams/capture-replay.svg",
       "sourceSha256": "5158a67a00b6b99da877f26d34269b2aa56612765f429a430ac7095202fc6593",
       "alt": "Capture the decode step once and replay it every token, one host call per token"
@@ -15,7 +15,7 @@
       "file": "compilation-pipeline.png",
       "width": 2400,
       "height": 2350,
-      "sha256": "bf94b2922d1af6095590771a09b3155ab20026f4978378638ef75ab9aac814d5",
+      "sha256": "655ab4554ec43208c9f5579a9760113436c86490771c7435d03ddd0f2a82570f",
       "source": "website/diagrams/compilation-pipeline.svg",
       "sourceSha256": "205d82c1063ab7bfcd1f5766aaa3daacee69c4c68ae2084ff1129a333b9d6668",
       "alt": "From model code to GPU: graph IR, graph passes, kernel planning, one shared LLVM emitter, four backends"
@@ -25,7 +25,7 @@
       "file": "model-tracing.png",
       "width": 2400,
       "height": 1470,
-      "sha256": "45f4e7681e869052105e754d4406824e577b6bc7641968e607eb1bbc123ae187",
+      "sha256": "51649452c16932f2e7cde666031dbe7612fb6ef4caff41bcb8b77ac6fe562e27",
       "source": "website/diagrams/model-tracing.svg",
       "sourceSha256": "0c7fcde1cb6d7ca9b76a12d2d42f1304d3c60b838dff4585f949b219f12da870",
       "alt": "A model is a Rust function: the builder records every call into a flat graph IR"
@@ -35,7 +35,7 @@
       "file": "npu-width-split.png",
       "width": 2400,
       "height": 1240,
-      "sha256": "18ec6551a6970205a923b8e1bb5d334f5428a60393bf1de0278c5e10425d50c5",
+      "sha256": "21fa26b30a0a4fe1ccc38832faaf7bc73b75d1ac8cca8256e1e2ce6ec8eab5b5",
       "source": "website/diagrams/npu-width-split.svg",
       "sourceSha256": "4468615f6bcb38f692fa03d4a5dace1f3f23cc02bba3bfab89dfb498b59ebde2",
       "alt": "Width split: prompt pieces of at least --wide-from tokens run on the wide NPU, the last token and every decode step run on the narrow device, and both read shared KV state"
@@ -45,7 +45,7 @@
       "file": "rust-kernels.png",
       "width": 2400,
       "height": 1374,
-      "sha256": "806bf3727f1376cdedd45465d259f021323a66f581238c1196cc184e848e2a50",
+      "sha256": "973028706a86e1426e78f1729a941c8f8e808e51a51ae77c10646e21c8063eba",
       "source": "website/diagrams/rust-kernels.svg",
       "sourceSha256": "e7679170123404f6ac4e7fb5f08a08ec9e051567ca0879beb9a0c735cc3ede7e",
       "alt": "One Rust kernel compiled to SPIR-V, PTX and AMDGCN"

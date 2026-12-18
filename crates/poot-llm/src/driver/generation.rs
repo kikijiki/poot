@@ -218,18 +218,18 @@ pub struct PhaseTiming {
 impl PhaseTiming {
     /// Tokens per second of engine wall time; `None` when the executor measured no time.
     pub fn tokens_per_second(&self) -> Option<f64> {
-        (!self.wall.is_zero()).then(|| self.tokens as f64 / self.wall.as_secs_f64())
+        (!self.wall.is_zero()).then_some(self.tokens as f64 / self.wall.as_secs_f64())
     }
 
     /// Milliseconds of engine wall time per token; `None` for no tokens or no measured time.
     pub fn ms_per_token(&self) -> Option<f64> {
         (self.tokens > 0 && !self.wall.is_zero())
-            .then(|| self.wall.as_secs_f64() * 1e3 / self.tokens as f64)
+            .then_some(self.wall.as_secs_f64() * 1e3 / self.tokens as f64)
     }
 
     /// Bytes the plan reads per token of this phase; `None` for no tokens.
     pub fn bytes_per_token(&self) -> Option<f64> {
-        (self.tokens > 0).then(|| self.bytes as f64 / self.tokens as f64)
+        (self.tokens > 0).then_some(self.bytes as f64 / self.tokens as f64)
     }
 
     /// The phase against `ceiling`: `None` unless both a time and a byte count were measured.

@@ -716,7 +716,7 @@ mod tests {
         );
         let error = fixtures.verdict(0, true).unwrap_err();
         assert!(
-            matches!(&error, NotAPass::RequiredMissing { labels, .. } if labels.contains(&"square".to_string())),
+            matches!(&error, NotAPass::RequiredMissing { labels, .. } if labels.iter().any(|l| l == "square")),
             "{error}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -755,7 +755,7 @@ mod tests {
         assert!(fixtures.staged("add"));
         let error = fixtures.verdict(0, true).unwrap_err();
         assert!(
-            matches!(&error, NotAPass::StaleCompileOnly { labels, .. } if labels.contains(&"wg_sum".to_string())),
+            matches!(&error, NotAPass::StaleCompileOnly { labels, .. } if labels.iter().any(|l| l == "wg_sum")),
             "{error}"
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -64,28 +64,78 @@ pub(super) fn build_poot_runner(git_ref: &str, sha: &str, scratch: &Scratch) -> 
     };
     let build_repo = worktree.as_ref().map_or(repo, |wt| wt.path.clone());
 
-    // The runner generates kernels at runtime, so a plain `cargo build --release` suffices.
+    // The runner generates kernels at runtime, so a release build with no extra features suffices.
+    // When `cargo-zigbuild` and `zig` are on PATH (provided by the devshell), link against Ubuntu
+    // 24.04's glibc 2.39 so a newer host glibc cannot emit incompatible `GLIBC_*` symbol versions.
     let runner_dir = build_repo.join("benchmarks").join("runners").join("poot");
-    log(format!(
-        "building the poot bench runner (release) in {}...",
-        runner_dir.display()
-    ));
+    if has_zigbuild() {
+        log(format!(
+            "building the poot bench runner (release, target {POD_GLIBC_TARGET}) in {}...",
+            runner_dir.display()
+        ));
+    } else {
+        log(format!(
+            "building the poot bench runner (release, host glibc; cargo-zigbuild/zig not found) in {}...",
+            runner_dir.display()
+        ));
+    }
     let built = build_runner_artifact("cargo", &runner_dir)?;
     patchelf_for_pod(&built, scratch)
 }
 
 pub(super) const RUNNER_BIN: &str = "poot-bench-runner";
 
+/// RunPod bench images (`ghcr.io/kikijiki/poot-bench:latest`) are Ubuntu 24.04 (glibc 2.39).
+/// Targeting this glibc floor via `cargo-zigbuild` prevents a newer host glibc (for example,
+/// NixOS unstable glibc 2.44) from leaking `GLIBC_2.43`/`2.44` symbols into the uploaded binary.
+pub(super) const POD_GLIBC_TARGET: &str = "x86_64-unknown-linux-gnu.2.39";
+
+/// Whether both `cargo-zigbuild` and `zig` are available on `PATH`.
+pub(super) fn has_zigbuild() -> bool {
+    which("cargo-zigbuild") && which("zig")
+}
+
+/// Cargo arguments to build the release runner artifact.
+pub(super) fn runner_build_args(use_zigbuild: bool) -> &'static [&'static str] {
+    if use_zigbuild {
+        &[
+            "zigbuild",
+            "--release",
+            "--target",
+            POD_GLIBC_TARGET,
+            "--message-format=json",
+        ]
+    } else {
+        &["build", "--release", "--message-format=json"]
+    }
+}
+
 /// Build the runner package in `runner_dir` with `cargo` and return the executable cargo reports having
 /// built for it. The path comes from cargo's own JSON messages, never from a guess at the target
 /// directory: an exported `CARGO_TARGET_DIR` puts the binary elsewhere, and whatever stale binary sits
 /// under `runner_dir/target` must not be uploaded as this build's.
 pub(super) fn build_runner_artifact(cargo: &str, runner_dir: &Path) -> Result<PathBuf> {
+    build_runner_artifact_for_mode(cargo, runner_dir, has_zigbuild())
+}
+
+/// Build the runner package in `runner_dir` with `cargo`, explicitly selecting `cargo zigbuild`
+/// (pinned to [`POD_GLIBC_TARGET`]) or plain `cargo build`.
+pub(super) fn build_runner_artifact_for_mode(
+    cargo: &str,
+    runner_dir: &Path,
+    use_zigbuild: bool,
+) -> Result<PathBuf> {
+    let args = runner_build_args(use_zigbuild);
+    let label = if use_zigbuild {
+        "cargo zigbuild --release"
+    } else {
+        "cargo build --release"
+    };
     let messages = sh(
         std::process::Command::new(cargo)
-            .args(["build", "--release", "--message-format=json"])
+            .args(args)
             .current_dir(runner_dir),
-        "cargo build --release",
+        label,
     )?;
     runner_executable(&messages, &runner_dir.join("Cargo.toml"))
 }

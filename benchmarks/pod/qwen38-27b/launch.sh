@@ -15,8 +15,8 @@ STAGE="${STAGE:-/tmp/claude-1000/poot-1184-stage}"     # stage.sh output: poot-b
 LOG="${LOG:-/tmp/claude-1000/poot-1184-exec.log}"
 ORCH="${ORCH:-poot-orchestrator}"
 GPU_TYPES="${GPU_TYPES:-NVIDIA H100 80GB HBM3,NVIDIA A100-SXM4-80GB}"
-# vLLM 0.22.1 in the image is a cu130 wheel: it needs a host driver that supports CUDA 13.0.
-MIN_CUDA="${MIN_CUDA:-13.0}"
+# vLLM 0.35.0 in the image is a cu132 wheel: it needs a host driver that supports CUDA 13.2.
+MIN_CUDA="${MIN_CUDA:-13.2}"
 MAX_CMD="${MAX_CMD:-6h}"
 WAIT_CEILING_S="${WAIT_CEILING_S:-21600}"
 # The most this session may spend in total (USD); the orchestrator's SpendGuard refuses any pod that could pass it. No default.

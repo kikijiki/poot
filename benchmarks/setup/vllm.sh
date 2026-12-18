@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# vLLM baseline env. Pinned to 0.22.1 (V1 engine). Run on the pod. No CUDA-12.4 wheel exists; the
-# cu128/cu129 wheel runs on a 12.4 driver via minor-version compat (drop to cu128 if the driver is too
-# old). vLLM brings its own torch - don't pre-install a conflicting one. See ../runners/vllm/NOTES.md.
+# vLLM baseline env. Pinned to 0.35.0 (V1 engine, CUDA 13.2). Run on the pod.
+# vLLM brings its own torch - don't pre-install a conflicting one. See ../runners/vllm/NOTES.md.
 set -euo pipefail
 
 if command -v uv >/dev/null 2>&1; then
-  uv pip install --system "vllm==0.22.1" --torch-backend=auto || \
-    uv pip install --system "vllm==0.22.1" --extra-index-url https://download.pytorch.org/whl/cu128
+  uv pip install --system "vllm==0.35.0" --torch-backend=cu132 || \
+    uv pip install --system "vllm==0.35.0" --extra-index-url https://download.pytorch.org/whl/cu132
 else
-  python3 -m pip install "vllm==0.22.1" --extra-index-url https://download.pytorch.org/whl/cu129 || \
-    python3 -m pip install "vllm==0.22.1" --extra-index-url https://download.pytorch.org/whl/cu128
+  python3 -m pip install "vllm==0.35.0" --extra-index-url https://download.pytorch.org/whl/cu132
 fi
 
 # accelerate is needed if this venv also runs the transformers runner (device_map). pillow for VLM.

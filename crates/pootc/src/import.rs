@@ -1003,6 +1003,17 @@ fn map_rvalue(rv: &smir::Rvalue) -> R<kir::Rvalue> {
 /// Map a statement, or `Ok(None)` for benign MIR-only no-ops.
 fn map_statement(s: &smir::StatementKind) -> R<Option<kir::Statement>> {
     match s {
+        // rustc 1.102+ lowers `_0 = ()` as a ZeroSized unit constant instead of `Aggregate(Tuple, [])`;
+        // a write of the unit value has no runtime effect in the kernel IR.
+        smir::StatementKind::Assign(_, smir::Rvalue::Use(smir::Operand::Constant(c), _))
+            if matches!(c.const_.kind(), ConstantKind::ZeroSized)
+                && matches!(
+                    c.const_.ty().kind(),
+                    TyKind::RigidTy(RigidTy::Tuple(elems)) if elems.is_empty()
+                ) =>
+        {
+            Ok(None)
+        }
         smir::StatementKind::Assign(p, rv) => {
             Ok(Some(kir::Statement::Assign(map_place(p)?, map_rvalue(rv)?)))
         }

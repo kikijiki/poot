@@ -405,7 +405,7 @@ mod tests {
             args[args.len() - 4..],
             ["-p", "2222", "root@203.0.113.7", cmd.as_str()]
         );
-        assert!(args.contains(&"BatchMode=yes".to_string()));
+        assert!(args.iter().any(|arg| arg == "BatchMode=yes"));
     }
 
     use super::*;

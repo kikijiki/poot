@@ -1,20 +1,22 @@
-# candle runner notes (research 2026-06-12, candle 0.10.2)
+# candle runner notes (research 2026-06-12, candle 0.11.1)
 
-> Status: snapshot. Pins as of 2026-06; spot-checked 2026-09-19 against `benchmarks/docker/Dockerfile`
-> (llama.cpp v0.4.1, vLLM 0.22.1, transformers 5.0.0, candle 0.10.2 match). The image is the source of truth and
-> is now Ubuntu 24.04 / CUDA 12.6.3, so CUDA 12.4 / Ubuntu 22.04 mentions below are stale.
+> Status: snapshot. Updated 2026-12-18 against `benchmarks/docker/Dockerfile`
+> (Ubuntu 24.04 / CUDA 13.2.1, llama.cpp v1.2.0, vLLM 0.35.0, transformers 5.27.1, candle 0.11.1,
+> tokenizers 0.23.2, LLVM 23.1.8, runpodctl v3.2.0, Python 3.12 venvs). The image is the source of truth.
 
-Rust peer. Pin published crates `=0.10.2` (candle-core / candle-nn / candle-transformers all on the SAME
-version) + `tokenizers =0.22.0` (onig) + `hf-hub =0.5.0` + `safetensors =0.7.0` + `half =2.5.0`. Enable GPU
-with the `cuda` feature (`candle-core/cuda` + candle-nn/cuda + candle-transformers/cuda). CUDA device is a
-runtime choice (`Device::new_cuda(0)`), not a feature.
+Rust peer. Pin published crates `=0.11.1` (candle-core / candle-nn / candle-transformers all on the SAME
+version) + `tokenizers =0.23.2` (onig). Enable GPU with the `cuda` feature
+(`candle-core/cuda` + candle-nn/cuda + candle-transformers/cuda). CUDA device is a runtime choice
+(`Device::new_cuda(0)`), not a feature.
 
 ## Build needs nvcc (compiles .cu kernels) - like llama.cpp, unlike poot/vLLM
 
-candle's `cuda` feature compiles CUDA C++ kernels at build time (bindgen_cuda on 0.10.x). A driver-only pod
-cannot build it; install the CUDA 12.4 toolkit (`--toolkit` only, driver already present). Set
-`CUDA_COMPUTE_CAP` to the pod GPU (Ampere 80/86, Ada 89, Hopper 90) or the build guesses wrong. A pre-built
-binary can run on a driver-only pod. Build on the pod, or build on a toolkit host + scp the binary.
+candle's `cuda` feature compiles CUDA C++ kernels at build time (`bindgen_cuda` on 0.11.x). A driver-only pod
+cannot build it; use a CUDA 13.2.1 `-devel` image (`nvidia/cuda:13.2.1-cudnn-devel-ubuntu24.04`) or install
+the CUDA 13.2 toolkit (`--toolkit` only, driver already present). Set `CUDA_COMPUTE_CAP` to the pod GPU
+(Ampere 80/86, Ada 89, Hopper 90, Blackwell 120) or the build guesses wrong. A pre-built binary can run on
+a driver-only pod (host driver supporting CUDA 13.2, `min_cuda = 13.2`). Build on the pod, or build on a
+toolkit host + scp the binary.
 
 ## Generation loop
 

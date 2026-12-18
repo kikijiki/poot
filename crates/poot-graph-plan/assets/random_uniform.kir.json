@@ -400,7 +400,7 @@
               [
                 0,
                 {
-                  "index": 9
+                  "index": 10
                 }
               ]
             ],
@@ -512,7 +512,7 @@
               ]
             ],
             "otherwise": {
-              "index": 10
+              "index": 11
             }
           }
         }
@@ -600,7 +600,7 @@
               ]
             ],
             "otherwise": {
-              "index": 11
+              "index": 12
             }
           }
         }
@@ -704,7 +704,7 @@
               [
                 0,
                 {
-                  "index": 12
+                  "index": 13
                 }
               ]
             ],
@@ -1513,7 +1513,17 @@
       "terminator": {
         "Goto": {
           "target": {
-            "index": 8
+            "index": 9
+          }
+        }
+      }
+    },
+    {
+      "statements": [],
+      "terminator": {
+        "Goto": {
+          "target": {
+            "index": 9
           }
         }
       }

@@ -67,7 +67,7 @@ decode step once per token. There is no cuBLAS and no cuDNN: every kernel is gen
 ## Try it
 
 ```
-nix develop        # pinned Rust nightly, LLVM 22, Vulkan stack
+nix develop        # pinned Rust nightly, LLVM 23, Vulkan stack
 just test          # model-free tests: no GPU, no checkpoint
 cargo run -p poot-llm --release --features cli --bin poot -- generate -m /path/to/checkpoint -p "The capital of France is" -n 16
 ```
@@ -75,7 +75,7 @@ cargo run -p poot-llm --release --features cli --bin poot -- generate -m /path/t
 `just test` also needs `podman` and a local CUDA toolkit image, about 8.2 GB on disk. It runs NVIDIA's `ptxas` from the image, with no GPU, and fails without it. Pull it once:
 
 ```
-podman pull docker.io/nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04
+podman pull docker.io/nvidia/cuda:13.2.1-cudnn-devel-ubuntu24.04
 ```
 
 `poot generate` takes the flags of llama.cpp's `llama-cli` where poot has the capability.

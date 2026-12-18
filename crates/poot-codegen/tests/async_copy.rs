@@ -4,7 +4,7 @@
 //! - NVPTX (`sm_80+`): LLVM IR omits `inbounds` on predicated global GEPs; compiled `.ptx` after `opt -O2`
 //!   emits real `cp.async.cg.shared.global`, `cp.async.ca.shared.global`, `cp.async.commit_group`, and
 //!   `cp.async.wait_group` with zero `call.uni`, and validates with offline `ptxas -v -arch=sm_80` via the
-//!   local podman CUDA 12.6 image when available.
+//!   local podman CUDA 13.2 image when available.
 //! - `SpirvVulkan`: synchronous guarded fallback compiles cleanly and passes `spirv-val --target-env vulkan1.3`.
 //! - `AmdGcn(gfx1151)`: synchronous guarded fallback compiles cleanly with zero `load_lds` instructions.
 //! - `AieCore`: returns `EmitRefusal::AieCore(AieCoreGap::WorkgroupMemory)`.
@@ -22,7 +22,7 @@ use poot_kernel_ir::{
 };
 use poot_test_util::toolchain::{require_amd_clang, require_tools};
 
-const CUDA_IMAGE: &str = "docker.io/nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04";
+const CUDA_IMAGE: &str = "docker.io/nvidia/cuda:13.2.1-cudnn-devel-ubuntu24.04";
 
 fn l(index: u32) -> Local {
     Local { index }

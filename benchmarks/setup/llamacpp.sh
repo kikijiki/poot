@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # llama.cpp baseline: clone a pinned tag + build with CUDA (needs nvcc -> -devel image). Run on the pod.
 # Set CUDA arch list to the pod GPU. GGUF-only: convert/download GGUFs separately (see NOTES.md). Pinned
-# to release v0.4.1 (first release with qwen4exp and the GDN normalization fix, POOT-1318).
+# to release v1.2.0.
 set -euo pipefail
-LLAMACPP_TAG="${LLAMACPP_TAG:-v0.4.1}"
-ARCHES="${CMAKE_CUDA_ARCHITECTURES:-80;86;89;90}"
+LLAMACPP_TAG="${LLAMACPP_TAG:-v1.2.0}"
+ARCHES="${CMAKE_CUDA_ARCHITECTURES:-80;86;89;90;120}"
 DEST="${LLAMACPP_DIR:-/opt/llama.cpp}"
 
 command -v nvcc >/dev/null 2>&1 || { echo "ERROR: nvcc required (use a CUDA -devel image)"; exit 1; }

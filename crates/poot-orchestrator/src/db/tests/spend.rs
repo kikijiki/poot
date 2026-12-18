@@ -92,7 +92,7 @@ fn a_concluded_settlement_is_not_a_scheduler_drain_candidate() {
     db.insert_job(&job("plan-b", JobState::Running, 100))
         .unwrap();
     assert!(
-        !db.drained_plans().unwrap().contains(&"plan-b".to_string()),
+        !db.drained_plans().unwrap().iter().any(|p| p == "plan-b"),
         "a running job is not drained"
     );
 

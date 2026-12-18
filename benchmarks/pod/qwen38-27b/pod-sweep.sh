@@ -33,8 +33,8 @@ CONCS="${CONCS:-4 16 32}"                  # concurrent requests of the batched 
 BATCH_PROMPTS="${BATCH_PROMPTS:-64}"       # requests per batched cell
 MAX_CTX=$((8192 + OSL + 64))               # per-sequence context every server is sized to
 MAX_SEQS=32                                # most concurrent sequences every server is sized to
-LLAMACPP_TAG="${LLAMACPP_TAG:-v0.4.1}"      # the tag benchmarks/docker/Dockerfile pins
-VLLM_VERSION="${VLLM_VERSION:-0.22.1}"     # the version benchmarks/docker/Dockerfile pins
+LLAMACPP_TAG="${LLAMACPP_TAG:-v1.2.0}"      # the tag benchmarks/docker/Dockerfile pins
+VLLM_VERSION="${VLLM_VERSION:-0.35.0}"     # the version benchmarks/docker/Dockerfile pins
 ROW_CAP_S="${ROW_CAP_S:-300}"              # hard cap of every serve row (a capped row is rc=124 in phases.tsv, never a stall)
 # poot-serve plans 4 rows x 4096 positions (see logs/serve_poot.out), so its grid is cut to what it can hold, at a
 # short OSL so a row fits the cap at its measured prefill rate; vLLM / llama.cpp keep the full grid above.
@@ -147,10 +147,10 @@ else
 fi
 
 # --- shared batched client: vLLM's `bench serve`, pointed at each engine's OpenAI server --------------------
-VENV_VLLM="${VENV_VLLM:-/opt/vllm-venv}"   # the image bakes vllm==0.22.1 here
+VENV_VLLM="${VENV_VLLM:-/opt/vllm-venv}"   # the image bakes vllm==0.35.0 here
 if ! "$VENV_VLLM/bin/python" -c 'import vllm' 2>/dev/null; then
   VENV_VLLM="$WORK/vllm-venv"
-  phase vllm_install 2400 -- bash -c "uv venv '$VENV_VLLM' --python 3.11 && uv pip install --python '$VENV_VLLM/bin/python' 'vllm==$VLLM_VERSION' --torch-backend=auto accelerate pillow"
+  phase vllm_install 2400 -- bash -c "uv venv '$VENV_VLLM' --python 3.12 && uv pip install --python '$VENV_VLLM/bin/python' 'vllm==$VLLM_VERSION' --torch-backend=cu132 accelerate pillow"
 fi
 VPY="$VENV_VLLM/bin/python"; VLLM="$VENV_VLLM/bin/vllm"
 { echo "vllm=$("$VPY" -c 'import vllm;print(vllm.__version__)' 2>&1 | tail -1)"
@@ -225,8 +225,8 @@ wants vllm && [ "$FP8_OK" = 1 ] && with_server vllm "$PORT_VLLM" 2400 -- "$VLLM"
 # --- 3. llama.cpp CUDA (Q4_K_XL GGUF) ------------------------------------------------------------------------
 LCPP="${LCPP:-$WORK/llama.cpp}"
 if wants llamacpp && [ "$GGUF_OK" = 1 ] && budget_ok; then
-  # The image's baked llama.cpp is sm_80 and sm_86 only: build the pod's own arch with the image's CUDA 13 toolkit. Same
-  # pinned tag as the image.
+  # The image's baked llama.cpp covers sm_80/86/89/90/120 (including H100 sm_90); keep the clean rebuild for
+  # the pod's exact ARCH with the image's CUDA 13.2 toolkit so LLAMACPP_TAG overrides and commit recording work.
   phase llamacpp_build 3000 -- bash -c "set -e
     [ -d '$LCPP' ] || git clone --depth 1 --branch '$LLAMACPP_TAG' https://github.com/ggml-org/llama.cpp.git '$LCPP'
     cd '$LCPP' && cmake -B build -G Ninja -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES='$ARCH' \

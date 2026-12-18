@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Blackwell (sm_120) torch for the transformers venv. The baked /opt/tf-venv ships a cu124 torch, which has no
-# sm_120 kernels ("CUDA error: no kernel image is available for execution on the device"); the cu130 build keeps
-# sm_80/86 and adds sm_120. On a Blackwell GPU this reinstalls torch from the cu130 index, keeping the
-# transformers pin, then proves a CUDA matmul runs. On any other GPU it does nothing. Idempotent. Run on the pod
-# by run-sweep.sh before the sweep; it lives beside the runner because the orchestrator syncs runners/torch to
-# the pod, not setup/. The torch build lands in each row's framework_version.
+# Blackwell (sm_120) torch for the transformers venv. The baked /opt/tf-venv now ships a cu132 torch, which
+# keeps sm_80/86/89 and supports sm_120; if an older pod/venv has a pre-cu13 torch (missing sm_120 kernels,
+# "CUDA error: no kernel image is available for execution on the device"), this reinstalls torch from the cu132
+# index on a Blackwell GPU, keeping the transformers pin, then proves a CUDA matmul runs. On any other GPU it
+# does nothing. Idempotent. Run on the pod by run-sweep.sh before the sweep; it lives beside the runner because
+# the orchestrator syncs runners/torch to the pod, not setup/. The torch build lands in each row's framework_version.
 set -euo pipefail
 
 PY="${POOT_BENCH_TORCH_PYTHON:-/opt/tf-venv/bin/python}"
@@ -17,11 +17,11 @@ if [ -z "$major" ] || [ "$major" -lt 12 ]; then
   exit 0
 fi
 
-if "$PY" -c 'import torch, sys; sys.exit(0 if "+cu130" in torch.__version__ else 1)'; then
-  echo "blackwell-torch: torch is already a cu130 build"
+if "$PY" -c 'import torch, sys; sys.exit(0 if "+cu13" in torch.__version__ else 1)'; then
+  echo "blackwell-torch: torch is already a cu13 build"
 else
-  echo "blackwell-torch: sm_$cap GPU, reinstalling torch (cu130) in $PY"
-  uv pip install --python "$PY" --torch-backend=cu130 --reinstall-package torch "transformers==5.0.0" torch
+  echo "blackwell-torch: sm_$cap GPU, reinstalling torch (cu132) in $PY"
+  uv pip install --python "$PY" --torch-backend=cu132 --reinstall-package torch "transformers==5.27.1" torch
 fi
 
 "$PY" - <<'PY'

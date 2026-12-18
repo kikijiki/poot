@@ -1297,9 +1297,10 @@ fn sc005_amdgcn_gfx1151_real_q8_1_bodies_compile_to_wmma_iu8_and_sudot4() {
             .unwrap();
         assert!(dot_dis.status.success());
         let dot_isa = String::from_utf8_lossy(&dot_dis.stdout);
+        // AMD clang 24 disassembles the GFX11 8-bit dot instruction under the `v_dot4_i32_i8` alias.
         assert!(
-            dot_isa.contains("v_dot4_i32_iu8"),
-            "{format:?}: missing v_dot4_i32_iu8 in gfx1151 ISA"
+            dot_isa.contains("v_dot4_i32_iu8") || dot_isa.contains("v_dot4_i32_i8"),
+            "{format:?}: missing v_dot4_i32_iu8/v_dot4_i32_i8 in gfx1151 ISA"
         );
         assert!(
             !dot_isa.contains("sdot4"),

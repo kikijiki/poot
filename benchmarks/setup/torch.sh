@@ -1,22 +1,33 @@
 #!/usr/bin/env bash
 # transformers v5 baseline env (+ a separate AWQ venv, since autoawq pins transformers 4.47.1).
 # Run on the pod. Pins from ../runners/torch/NOTES.md. Do not reinstall torch if the base image already
-# ships a CUDA-12.x build; that breaks fresh pods.
+# ships a CUDA 13.2 (cu132) build; that breaks fresh pods.
 set -euo pipefail
 PY="${POOT_BENCH_PYTHON:-python3}"
 
-echo "== main env (transformers v5) =="
-$PY -m pip install --upgrade pip
-# Pin torch only if the base image's torch is not CUDA-12.x compatible (uncomment to force):
-# $PY -m pip install --index-url https://download.pytorch.org/whl/cu124 torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0
-$PY -m pip install \
-  "transformers==5.0.0" "accelerate==1.10.1" "optimum==1.24.0" \
-  "safetensors==0.4.5" "tokenizers==0.21.0" "pillow==11.0.0" "huggingface-hub==0.27.0" \
-  "bitsandbytes==0.46.1"
-$PY -m pip install "gptqmodel==5.8.0" --no-build-isolation || \
-  echo "WARN: gptqmodel install failed (GPTQ cells will error); continuing"
-$PY -m pip check || true
-$PY -m pip freeze > "$(dirname "$0")/../runners/torch/freeze-main.txt"
+echo "== main env (transformers v5, CUDA 13.2 / cu132) =="
+# Pin torch 2.16.0+cu132 explicitly if the base image's torch is not CUDA 13.2 compatible (uncomment to force):
+# uv pip install --python "$PY" --torch-backend=cu132 "torch==2.16.0"
+if command -v uv >/dev/null 2>&1; then
+  uv pip install --python "$PY" --torch-backend=cu132 \
+    "transformers==5.27.1" "tokenizers==0.23.2" \
+    accelerate optimum safetensors pillow huggingface-hub bitsandbytes \
+    sentencepiece protobuf pyyaml tqdm
+  uv pip install --python "$PY" "gptqmodel==5.8.0" --no-build-isolation || \
+    echo "WARN: gptqmodel install failed (GPTQ cells will error); continuing"
+  uv pip check --python "$PY" || true
+  uv pip freeze --python "$PY" > "$(dirname "$0")/../runners/torch/freeze-main.txt"
+else
+  $PY -m pip install --upgrade pip
+  $PY -m pip install --extra-index-url https://download.pytorch.org/whl/cu132 \
+    "transformers==5.27.1" "tokenizers==0.23.2" \
+    accelerate optimum safetensors pillow huggingface-hub bitsandbytes \
+    sentencepiece protobuf pyyaml tqdm
+  $PY -m pip install "gptqmodel==5.8.0" --no-build-isolation || \
+    echo "WARN: gptqmodel install failed (GPTQ cells will error); continuing"
+  $PY -m pip check || true
+  $PY -m pip freeze > "$(dirname "$0")/../runners/torch/freeze-main.txt"
+fi
 echo "froze main env -> runners/torch/freeze-main.txt"
 
 echo "== AWQ venv (isolated; autoawq downgrades transformers to 4.47.1) =="

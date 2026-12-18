@@ -1,4 +1,6 @@
-use super::build::{RUNNER_BIN, build_runner_artifact};
+use super::build::{
+    POD_GLIBC_TARGET, RUNNER_BIN, build_runner_artifact, build_runner_artifact_for_mode,
+};
 use super::*;
 use crate::cli::{Cli, CloudChoice, Command, RunArgs};
 use crate::db::bench::BenchJobPayload;
@@ -727,6 +729,67 @@ fn runner_build_refuses_when_cargo_reports_no_artifact_for_this_package() {
             "{case}: {err:#}"
         );
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With `cargo-zigbuild` enabled, the runner build targets Ubuntu 24.04's glibc 2.39
+/// (`x86_64-unknown-linux-gnu.2.39`) via `cargo zigbuild`; without it, it falls back to plain
+/// `cargo build --release --message-format=json`.
+#[test]
+fn runner_build_args_target_pod_glibc_with_zigbuild_and_fall_back_without() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_temp_dir("runner-zigbuild-args");
+    let runner_dir = dir.join("runner");
+    std::fs::create_dir_all(&runner_dir).unwrap();
+    let manifest = runner_dir.join("Cargo.toml");
+    std::fs::write(&manifest, "").unwrap();
+    let built = dir.join(RUNNER_BIN);
+    std::fs::write(&built, "fresh").unwrap();
+
+    let args_log = dir.join("cargo-args.txt");
+    let script = dir.join("recording-cargo");
+    let messages = artifact_message(&manifest, &built);
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" > \"{}\"\n\
+             cat <<'JSON'\n{messages}\nJSON\n",
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let got = build_runner_artifact_for_mode(script.to_str().unwrap(), &runner_dir, true).unwrap();
+    assert_eq!(got, built);
+    let zigbuild_argv: Vec<String> = std::fs::read_to_string(&args_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        zigbuild_argv,
+        [
+            "zigbuild",
+            "--release",
+            "--target",
+            POD_GLIBC_TARGET,
+            "--message-format=json",
+        ]
+    );
+    assert_eq!(POD_GLIBC_TARGET, "x86_64-unknown-linux-gnu.2.39");
+
+    let got = build_runner_artifact_for_mode(script.to_str().unwrap(), &runner_dir, false).unwrap();
+    assert_eq!(got, built);
+    let plain_argv: Vec<String> = std::fs::read_to_string(&args_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(plain_argv, ["build", "--release", "--message-format=json"]);
+
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

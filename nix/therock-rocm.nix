@@ -1,4 +1,4 @@
-# TheRock ROCm SDK: pre-built nightly from AMD. Provides amdclang (GFX11.7 WMMA-capable), device libs, and
+# TheRock ROCm SDK: stable release from AMD. Provides amdclang (GFX11.7 WMMA-capable), device libs, and
 # the HSA runtime. Used alongside nixpkgs ROCm for the runtime (libhsa-runtime64.so.1).
 #
 # `target` selects the AMDGPU family tarball (spec 120). The default is the dev box (gfx1151, Strix Halo).
@@ -6,18 +6,18 @@
 # checksum).
 { lib, stdenvNoCC, fetchurl, patchelf, libdrm, numactl, rdma-core
 , target ? "gfx1151"
-, hash ? "sha256-hAMl7gvHGJcWIJb0cinJhBoG01YY9ZlpYwBYsMcj6Xo="
+, hash ? "sha256-O8BPBN0Hoe/gbt6PUkMgAPNViwL1GV2YA5LSxEv8hXI="
 }:
 
 let
-  version = "7.13.0a20260515";
+  version = "10.2.0";
 in
 stdenvNoCC.mkDerivation {
   pname = "therock-rocm-sdk-${target}";
   inherit version;
 
   src = fetchurl {
-    url = "https://rocm.nightlies.amd.com/tarball-multi-arch/therock-dist-linux-${target}-${version}.tar.gz";
+    url = "https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-${target}-${version}.tar.gz";
     inherit hash;
   };
 
@@ -57,7 +57,7 @@ stdenvNoCC.mkDerivation {
   '';
 
   meta = with lib; {
-    description = "TheRock ROCm SDK for ${target} (nightly ${version})";
+    description = "TheRock ROCm SDK for ${target} (stable ${version})";
     homepage = "https://github.com/ROCm/TheRock";
     license = licenses.mit;
     platforms = [ "x86_64-linux" ];

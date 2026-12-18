@@ -21,10 +21,7 @@ targets = [
 version = 2
 yanked = "deny"
 # Advisories the workspace has read and accepts, each with the reason and what ends the exception.
-ignore = [
-    { id = "RUSTSEC-2025-0119", reason = "number_prefix is unmaintained and has no safe upgrade; it is indicatif's formatting helper behind tokenizers' `progressbar` feature, which formats byte counts in a progress bar. Ends when tokenizers or indicatif drops it." },
-    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained and has no safe upgrade; it is a compile-time macro helper with no runtime code in the binaries. Ends when its dependents move to another macro crate." },
-]
+ignore = []
 
 [licenses]
 version = 2
@@ -39,7 +36,6 @@ allow = [
     "Zlib",
     "Unicode-3.0",
     "CC0-1.0",
-    "CDLA-Permissive-2.0",
 ]
 
 [bans]

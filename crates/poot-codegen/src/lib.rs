@@ -553,7 +553,9 @@ fn compile_scratch_paths(
 /// Read the emitted `.spv`, apply the [`spirv_postprocess`] fixes, and write it back: workgroup-barrier
 /// memory semantics (SequentiallyConsistent -> AcquireRelease | WorkgroupMemory, as Vulkan requires),
 /// `Statement::Fence` `OpMemoryBarrier` semantics (the storage-class bit LLVM's generic `fence` lowering
-/// omits; spec 138 Phase 2), the coopmat builtin-call rewrite (card 154: LLVM's Vulkan-mode
+/// omits; spec 138 Phase 2), relaxed `OpAtomic*` memory semantics (stripping Vulkan storage-class bits
+/// that LLVM 23 attaches to `monotonic` atomics, violating `VUID-StandaloneSpirv-MemorySemantics-10871`),
+/// the coopmat builtin-call rewrite (card 154: LLVM's Vulkan-mode
 /// `__spirv_CooperativeMatrix{Load,Store,MulAdd}KHR`/`__spirv_CompositeConstruct` stub calls become real
 /// instructions), the mandatory `PackedVectorFormat4x8Bit` operand on scalar-i32 `OpSDot` instructions
 /// (POOT-1762), and the `NoContraction` decoration (card 628: the marker calls `emit::emit_llvm_ir` wraps each
@@ -572,6 +574,7 @@ fn fixup_spirv_barriers(spv_path: &Path) -> Result<(), CodegenError> {
         .collect();
     let fixed = spirv_postprocess::fix_barrier_semantics(words);
     let fixed = spirv_postprocess::fix_fence_semantics(fixed);
+    let fixed = spirv_postprocess::fix_relaxed_atomic_semantics(fixed);
     let fixed = spirv_postprocess::fix_coopmat_calls(fixed);
     let fixed = spirv_postprocess::fix_sdot_packed_format(fixed);
     let fixed = spirv_postprocess::fix_no_contraction(fixed)?;

@@ -16,12 +16,12 @@ import statistics
 import sys
 import time
 
-# vLLM 0.22.1's V1 EngineCore profiling run picks FlashInfer for top-k/top-p sampling when importable, and
-# FlashInfer JIT-compiles its CUDA kernel with nvcc on first use. The bench image's runtime base has no
-# nvcc (docker/Dockerfile), so the JIT dies with "nvcc: not found" during
-# EngineCore._initialize_kv_caches -> profile_run, which the multiprocess engine reports only as
-# "Engine core initialization failed. See root cause above." Force the PyTorch sampler; this runner
-# samples greedily (temperature=0.0). setdefault lets an operator override it for a comparison.
+# vLLM 0.35.0's V1 EngineCore profiling run picks FlashInfer for top-k/top-p sampling when importable, and
+# FlashInfer JIT-compiles its CUDA kernel with nvcc on first use. The bench image's runtime stage now ships
+# nvcc (CUDA 13.2 toolkit in docker/Dockerfile), but we keep VLLM_USE_FLASHINFER_SAMPLER=0 to skip the
+# sampler JIT (and to protect runtime-only pods without nvcc, where JIT dies during
+# EngineCore._initialize_kv_caches -> profile_run). This runner samples greedily (temperature=0.0);
+# setdefault lets an operator override it for a comparison.
 os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
 
 import vllm

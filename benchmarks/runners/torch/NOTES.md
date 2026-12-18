@@ -1,10 +1,11 @@
-# torch + transformers runner notes (research 2026-06-12, transformers v5.0.0)
+# torch + transformers runner notes (research 2026-06-12, transformers 5.27.1)
 
-> Status: snapshot. Pins as of 2026-06; spot-checked 2026-09-19 against `benchmarks/docker/Dockerfile`
-> (llama.cpp v0.4.1, vLLM 0.22.1, transformers 5.0.0, candle 0.10.2 match). The image is the source of truth and
-> is now Ubuntu 24.04 / CUDA 12.6.3, so CUDA 12.4 / Ubuntu 22.04 mentions below are stale.
+> Status: snapshot. Updated 2026-12-18 against `benchmarks/docker/Dockerfile`
+> (Ubuntu 24.04 / CUDA 13.2.1, llama.cpp v1.2.0, vLLM 0.35.0, transformers 5.27.1, candle 0.11.1,
+> tokenizers 0.23.2, LLVM 23.1.8, runpodctl v3.2.0, Python 3.12 venvs). The image is the source of truth;
+> dated validation sections below keep their original environment notes.
 
-The universal reference. **transformers v5.0.0** (2026-01-26) changed a lot that bites a runner:
+The universal reference. Pinned at **transformers 5.27.1** (`torch 2.16.0+cu132`, `tokenizers 0.23.2`, Python 3.12 venv). Breaking changes introduced in **transformers v5.0.0** (2026-01-26) that still apply to the runner:
 
 - `torch_dtype=` -> `dtype=` (default `dtype="auto"` reads config); guard on `transformers.__version__`.
 - `AutoModelForVision2Seq` REMOVED -> `AutoModelForImageTextToText` (the VLM class for SmolVLM/LLaVA).
@@ -13,11 +14,13 @@ The universal reference. **transformers v5.0.0** (2026-01-26) changed a lot that
 
 ## Pinned install (main v5 env)
 
-Do not reinstall torch if the pod base image already ships a CUDA-12.x torch (it breaks pods). If pinning: `torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0` from the cu124 index (last
-clean cu124 line; 2.7+ moved to cu126/cu128). Then:
-`transformers==5.0.0 accelerate==1.10.1 optimum==1.24.0 safetensors tokenizers==0.21.0 pillow
-huggingface-hub`, `bitsandbytes==0.46.1`, `gptqmodel==5.8.0 --no-build-isolation`. Freeze a lockfile on the
-first good pod (`pip freeze`) for true reproducibility; validate with `pip check`.
+Do not reinstall torch if the pod base image already ships a CUDA 13.2 (`cu132`) torch (it breaks pods).
+In the bench image (`/opt/tf-venv`, Python 3.12), install with `uv pip install --torch-backend=cu132`
+(resolving `torch 2.16.0+cu132`, requires a host driver supporting CUDA 13.2 / `min_cuda = 13.2`):
+`transformers==5.27.1 tokenizers==0.23.2 accelerate optimum safetensors pillow huggingface-hub bitsandbytes`
+(plus `sentencepiece protobuf pyyaml tqdm` for `convert_hf_to_gguf.py`), and
+`gptqmodel==5.8.0 --no-build-isolation`. Freeze a lockfile on the first good pod (`pip freeze`) for true
+reproducibility; validate with `pip check`.
 
 ## AWQ needs a SEPARATE venv
 

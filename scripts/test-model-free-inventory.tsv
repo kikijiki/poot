@@ -138,6 +138,8 @@ poot-codegen	poot-codegen	model-free	spirv_postprocess::tests::non_spirv_untouch
 poot-codegen	poot-codegen	model-free	spirv_postprocess::tests::non_spirv_untouched_fence
 poot-codegen	poot-codegen	model-free	spirv_postprocess::tests::real_llc_coopmat_tile_with_zero_accumulator_validates_after_fix
 poot-codegen	poot-codegen	model-free	spirv_postprocess::tests::real_llc_output_before_fails_validation_after_fix_passes
+poot-codegen	poot-codegen	model-free	spirv_postprocess::tests::real_llc_relaxed_atomics_validate_after_fix
+poot-codegen	poot-codegen	model-free	spirv_postprocess::tests::relaxed_atomic_strips_vulkan_class_bits_and_keeps_ordered_intact
 poot-codegen	poot-codegen	model-free	spirv_postprocess::tests::repoints_barrier_to_a_264_constant
 poot-codegen	poot-codegen	model-free	spirv_postprocess::tests::rewrites_composite_construct_to_real_instruction
 poot-codegen	poot-codegen	model-free	spirv_postprocess::tests::rewrites_import_calls_to_real_coopmat_instructions

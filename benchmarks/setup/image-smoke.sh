@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Image smoke check (run at the end of the Dockerfile build, no GPU): the CUDA 13 toolkit works and the
-# binaries built against the 12.6 base still resolve every shared library. libcuda/libnvidia come from the
+# baked llama.cpp / candle binaries resolve every shared library. libcuda/libnvidia come from the
 # pod's driver at runtime, so they are the only libraries allowed to be unresolved here.
 set -euo pipefail
 nvcc --version | tail -2
@@ -14,4 +14,4 @@ for bin in "$LLAMA_BENCH_BIN" "$LLAMA_SERVER_BIN" "$POOT_BENCH_CANDLE_BIN"; do
 done
 [ -x /usr/local/bin/poot-deadman ] || { echo "missing executable /usr/local/bin/poot-deadman" >&2; exit 1; }
 bash -n /usr/local/bin/poot-deadman
-/usr/local/bin/runpodctl --version | grep -q "3.1.1" || { echo "unexpected runpodctl version" >&2; exit 1; }
+/usr/local/bin/runpodctl --version | grep -q "3.2.0" || { echo "unexpected runpodctl version" >&2; exit 1; }

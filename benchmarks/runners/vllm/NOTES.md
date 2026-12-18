@@ -1,13 +1,14 @@
-# vLLM runner notes (research 2026-06-12, vLLM 0.22.1 / V1 engine)
+# vLLM runner notes (research 2026-06-12, vLLM 0.35.0 / V1 engine)
 
-> Status: snapshot. Pins as of 2026-06; spot-checked 2026-09-19 against `benchmarks/docker/Dockerfile`
-> (llama.cpp v0.4.1, vLLM 0.22.1, transformers 5.0.0, candle 0.10.2 match). The image is the source of truth and
-> is now Ubuntu 24.04 / CUDA 12.6.3, so CUDA 12.4 / Ubuntu 22.04 mentions below are stale.
+> Status: snapshot. Updated 2026-12-18 against `benchmarks/docker/Dockerfile`
+> (Ubuntu 24.04 / CUDA 13.2.1, llama.cpp v1.2.0, vLLM 0.35.0, transformers 5.27.1, candle 0.11.1,
+> tokenizers 0.23.2, LLVM 23.1.8, runpodctl v3.2.0, Python 3.12 venvs). The image is the source of truth;
+> dated validation and fix sections below keep their original environment notes.
 
-Pinned: `vllm==0.22.1` (V1 engine). Install with `uv pip install "vllm==0.22.1" --torch-backend=auto`
-or `pip install "vllm==0.22.1" --extra-index-url https://download.pytorch.org/whl/cu129`. No CUDA-12.4
-wheel exists; the cu128/cu129 wheel runs on a 12.4 driver via minor-version compat (RunPod 550.x is fine).
-Fall back to cu128 if the driver is too old. Capture `pip freeze | grep -E "vllm|torch|flashinfer"`.
+Pinned: `vllm==0.35.0` (V1 engine, `torch 2.14.0+cu132`, `triton 3.8.0`, Python 3.12 venv). Install with
+`uv pip install "vllm==0.35.0" --torch-backend=cu132` (or
+`pip install "vllm==0.35.0" --extra-index-url https://download.pytorch.org/whl/cu132`). Requires a host
+driver that supports CUDA 13.2 (`min_cuda = 13.2`). Capture `pip freeze | grep -E "vllm|torch|flashinfer|triton"`.
 
 ## The big caveat: offline metrics
 

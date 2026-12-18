@@ -19,7 +19,7 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, TextIteratorStream
 
 _TF_MAJOR = int(transformers.__version__.split(".")[0])
 DTYPE_KW = "dtype" if _TF_MAJOR >= 5 else "torch_dtype"  # v5 renamed torch_dtype -> dtype
-# The torch build is part of what was measured (cu124 vs cu130 kernels), so the row names it with transformers.
+# The torch build is part of what was measured (e.g. cu124 vs cu132 kernels), so the row names it with transformers.
 FRAMEWORK_VERSION = f"{transformers.__version__} (torch {torch.__version__})"
 DTYPE = {"bf16": torch.bfloat16, "fp16": torch.float16, "f16": torch.float16,
          "fp32": torch.float32, "f32": torch.float32}

@@ -255,6 +255,150 @@ pub(crate) fn fix_fence_semantics(words: Vec<u32>) -> Vec<u32> {
     out
 }
 
+/// Strip Vulkan storage-class bits from relaxed `OpAtomic*` memory semantics.
+///
+/// LLVM 23's SPIR-V backend lowers `atomicrmw ... monotonic` to `OpAtomic*` carrying a storage-class
+/// semantics bit (`UniformMemory` 0x40 or `WorkgroupMemory` 0x100) with no memory-order bits (`None` /
+/// `Relaxed`, 0x0). Vulkan 1.3 (`VUID-StandaloneSpirv-MemorySemantics-10871`, enforced by
+/// `vulkan-validation-layers` 1.4.363+) forbids setting any Vulkan storage-class bit (`UniformMemory`,
+/// `WorkgroupMemory`, `ImageMemory`, `OutputMemory`) unless a non-relaxed memory order (`Acquire`,
+/// `Release`, or `AcquireRelease`) is also set. Relaxed atomics must pass `0` (`None`).
+///
+/// For every `OpAtomic*` instruction whose Memory Semantics constant has zero ordering bits (`0x1E`) and
+/// at least one Vulkan storage-class bit (`0x1940`), this pass clears the storage-class bits (turning
+/// `0x40`/`0x100` into `0`), reusing an existing `uint` constant of that value or inserting one before the
+/// first `OpFunction`. Non-relaxed atomics, already-clean relaxed atomics, and non-SPIR-V input are left
+/// untouched.
+pub(crate) fn fix_relaxed_atomic_semantics(words: Vec<u32>) -> Vec<u32> {
+    if words.len() < 5 || words[0] != MAGIC {
+        return words;
+    }
+
+    const OP_ATOMIC_LOAD: u16 = 227;
+    const OP_ATOMIC_STORE: u16 = 228;
+    const OP_ATOMIC_EXCHANGE: u16 = 229;
+    const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
+    const OP_ATOMIC_COMPARE_EXCHANGE_WEAK: u16 = 231;
+    const OP_ATOMIC_I_INCREMENT: u16 = 232;
+    const OP_ATOMIC_I_DECREMENT: u16 = 233;
+    const OP_ATOMIC_I_ADD: u16 = 234;
+    const OP_ATOMIC_XOR: u16 = 242;
+    const OP_ATOMIC_F_MIN_EXT: u16 = 5614;
+    const OP_ATOMIC_F_MAX_EXT: u16 = 5615;
+    const OP_ATOMIC_F_ADD_EXT: u16 = 6035;
+
+    // Acquire(0x2) | Release(0x4) | AcquireRelease(0x8) | SequentiallyConsistent(0x10).
+    const ORDER_MASK: u32 = 0x1E;
+    // UniformMemory(0x40) | WorkgroupMemory(0x100) | ImageMemory(0x800) | OutputMemory(0x1000).
+    const VULKAN_CLASS_MASK: u32 = 0x40 | 0x100 | 0x800 | 0x1000;
+
+    let mut uint_type_id: Option<u32> = None;
+    let mut const_values: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+    let mut first_function_at: Option<usize> = None;
+    let mut sem_operand_idxs: Vec<usize> = Vec::new();
+
+    let mut i = 5;
+    while i < words.len() {
+        let header = words[i];
+        let wc = (header >> 16) as usize;
+        let op = (header & 0xFFFF) as u16;
+        if wc == 0 || i + wc > words.len() {
+            return words; // malformed; bail out without changing anything
+        }
+        match op {
+            OP_TYPE_INT if wc >= 4 && words[i + 2] == 32 && words[i + 3] == 0 => {
+                uint_type_id = Some(words[i + 1]);
+            }
+            OP_CONSTANT if wc == 4 && Some(words[i + 1]) == uint_type_id => {
+                const_values.insert(words[i + 2], words[i + 3]);
+            }
+            OP_FUNCTION if first_function_at.is_none() => {
+                first_function_at = Some(i);
+            }
+            OP_ATOMIC_STORE if wc == 5 => {
+                // OpAtomicStore <ptr> <scope> <semantics> <value>
+                sem_operand_idxs.push(i + 3);
+            }
+            OP_ATOMIC_LOAD | OP_ATOMIC_I_INCREMENT | OP_ATOMIC_I_DECREMENT if wc == 6 => {
+                // OpAtomic{Load,IIncrement,IDecrement} <ty> <id> <ptr> <scope> <semantics>
+                sem_operand_idxs.push(i + 5);
+            }
+            OP_ATOMIC_EXCHANGE
+            | OP_ATOMIC_I_ADD..=OP_ATOMIC_XOR
+            | OP_ATOMIC_F_MIN_EXT
+            | OP_ATOMIC_F_MAX_EXT
+            | OP_ATOMIC_F_ADD_EXT
+                if wc == 7 =>
+            {
+                // OpAtomic* <ty> <id> <ptr> <scope> <semantics> <value>
+                sem_operand_idxs.push(i + 5);
+            }
+            OP_ATOMIC_COMPARE_EXCHANGE | OP_ATOMIC_COMPARE_EXCHANGE_WEAK if wc == 9 => {
+                // OpAtomicCompareExchange[Weak] <ty> <id> <ptr> <scope> <equal-sem> <unequal-sem> <val> <cmp>
+                sem_operand_idxs.push(i + 5);
+                sem_operand_idxs.push(i + 6);
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+
+    if sem_operand_idxs.is_empty() {
+        return words;
+    }
+    let (uint_type_id, insert_at) = match (uint_type_id, first_function_at) {
+        (Some(t), Some(f)) => (t, f),
+        _ => return words,
+    };
+
+    let mut value_to_id: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    for (&id, &v) in &const_values {
+        value_to_id.entry(v).or_insert(id);
+    }
+
+    let mut bound = words[3];
+    let mut new_consts: Vec<[u32; 4]> = Vec::new();
+    let mut repoint: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+    for sem_idx in sem_operand_idxs {
+        let Some(&sem_val) = const_values.get(&words[sem_idx]) else {
+            continue;
+        };
+        if (sem_val & ORDER_MASK) != 0 || (sem_val & VULKAN_CLASS_MASK) == 0 {
+            continue;
+        }
+        let cleaned = sem_val & !VULKAN_CLASS_MASK;
+        let target_id = *value_to_id.entry(cleaned).or_insert_with(|| {
+            let id = bound;
+            bound += 1;
+            let header = (4u32 << 16) | OP_CONSTANT as u32;
+            new_consts.push([header, uint_type_id, id, cleaned]);
+            id
+        });
+        repoint.insert(sem_idx, target_id);
+    }
+
+    if repoint.is_empty() {
+        return words;
+    }
+
+    let mut out = Vec::with_capacity(words.len() + new_consts.len() * 4);
+    for (idx, &w) in words.iter().enumerate() {
+        if idx == insert_at {
+            for c in &new_consts {
+                out.extend_from_slice(c);
+            }
+        }
+        if idx == 3 {
+            out.push(bound);
+        } else if let Some(&target) = repoint.get(&idx) {
+            out.push(target);
+        } else {
+            out.push(w);
+        }
+    }
+    out
+}
+
 /// Append the mandatory `PackedVectorFormat4x8Bit` (`0`) literal operand to scalar-i32 `OpSDot`
 /// instructions (`DotProductInput4x8BitPacked`).
 ///
@@ -1655,5 +1799,139 @@ attributes #0 = { "hlsl.numthreads"="64,1,1" "hlsl.shader"="compute" }
 
         let before = w.clone();
         assert_eq!(fix_sdot_packed_format(w), before);
+    }
+
+    // --- fix_relaxed_atomic_semantics ----------------------------------------------------------
+
+    #[test]
+    fn relaxed_atomic_strips_vulkan_class_bits_and_keeps_ordered_intact() {
+        const OP_TYPE_VOID: u16 = 19;
+        const OP_TYPE_FUNCTION: u16 = 33;
+        const OP_RETURN: u16 = 253;
+        const OP_ATOMIC_I_ADD: u16 = 234;
+        const OP_ATOMIC_OR: u16 = 241;
+        const OP_ATOMIC_F_ADD_EXT: u16 = 6035;
+
+        let mut w = vec![MAGIC, 0x0001_0400, 0, 20 /*bound*/, 0];
+        w.extend_from_slice(&instr(OP_TYPE_VOID, &[1]));
+        w.extend_from_slice(&instr(OP_TYPE_FUNCTION, &[2, 1]));
+        w.extend_from_slice(&instr(OP_TYPE_INT, &[3, 32, 0]));
+        // %4 = 1 (Device scope), %5 = 64 (UniformMemory, relaxed), %6 = 256 (WorkgroupMemory, relaxed),
+        // %7 = 66 (Acquire | UniformMemory, ordered), %8 = 0 (existing zero constant).
+        w.extend_from_slice(&instr(OP_CONSTANT, &[3, 4, 1]));
+        w.extend_from_slice(&instr(OP_CONSTANT, &[3, 5, 0x40]));
+        w.extend_from_slice(&instr(OP_CONSTANT, &[3, 6, 0x100]));
+        w.extend_from_slice(&instr(OP_CONSTANT, &[3, 7, 0x42]));
+        w.extend_from_slice(&instr(OP_CONSTANT, &[3, 8, 0]));
+        w.extend_from_slice(&instr(OP_FUNCTION, &[1, 9, 0, 2]));
+        w.extend_from_slice(&instr(248, &[10])); // OpLabel
+        // Relaxed OpAtomicOr with UniformMemory(0x40) -> repointed to %8 (0).
+        w.extend_from_slice(&instr(OP_ATOMIC_OR, &[3, 11, 15, 4, 5, 4]));
+        // Relaxed OpAtomicFAddEXT with WorkgroupMemory(0x100) -> repointed to %8 (0).
+        w.extend_from_slice(&instr(OP_ATOMIC_F_ADD_EXT, &[3, 12, 15, 4, 6, 4]));
+        // Ordered OpAtomicIAdd with Acquire|UniformMemory(0x42) -> kept as %7.
+        w.extend_from_slice(&instr(OP_ATOMIC_I_ADD, &[3, 13, 15, 4, 7, 4]));
+        w.extend_from_slice(&instr(OP_RETURN, &[]));
+        w.extend_from_slice(&instr(OP_FUNCTION_END, &[]));
+
+        let out = fix_relaxed_atomic_semantics(w);
+        assert_eq!(out[3], 20, "must reuse existing zero constant %8");
+        let sem_of = |opcode: u16| -> u32 {
+            let hdr = (7u32 << 16) | opcode as u32;
+            let pos = out.iter().position(|&word| word == hdr).unwrap();
+            out[pos + 5]
+        };
+        assert_eq!(sem_of(OP_ATOMIC_OR), 8);
+        assert_eq!(sem_of(OP_ATOMIC_F_ADD_EXT), 8);
+        assert_eq!(sem_of(OP_ATOMIC_I_ADD), 7);
+        assert_eq!(
+            fix_relaxed_atomic_semantics(out.clone()),
+            out,
+            "second pass must be an exact no-op"
+        );
+    }
+
+    #[test]
+    fn real_llc_relaxed_atomics_validate_after_fix() {
+        poot_test_util::toolchain::require_tools(&["llc", "spirv-val"]);
+
+        let ll_src = r#"target triple = "spirv-unknown-vulkan1.3-compute"
+
+@.pn0 = private unnamed_addr constant [3 x i8] c"p0\00", align 1
+@wg = internal addrspace(3) global [4 x i32] zeroinitializer, align 4
+@wgf = internal addrspace(3) global [4 x float] zeroinitializer, align 4
+
+declare target("spirv.VulkanBuffer", [0 x i32], 12, 1) @llvm.spv.resource.handlefrombinding.tspirv.VulkanBuffer_a0i32_12_1t(i32, i32, i32, i32, ptr)
+declare ptr addrspace(11) @llvm.spv.resource.getpointer.p11.tspirv.VulkanBuffer_a0i32_12_1t(target("spirv.VulkanBuffer", [0 x i32], 12, 1), i32)
+
+define void @main() #0 {
+entry:
+  %h = tail call target("spirv.VulkanBuffer", [0 x i32], 12, 1) @llvm.spv.resource.handlefrombinding.tspirv.VulkanBuffer_a0i32_12_1t(i32 0, i32 0, i32 1, i32 0, ptr nonnull @.pn0)
+  %p = tail call ptr addrspace(11) @llvm.spv.resource.getpointer.p11.tspirv.VulkanBuffer_a0i32_12_1t(target("spirv.VulkanBuffer", [0 x i32], 12, 1) %h, i32 0)
+  %a = atomicrmw or ptr addrspace(11) %p, i32 1 syncscope("device") monotonic, align 4
+  %b = atomicrmw add ptr addrspace(11) %p, i32 1 syncscope("device") monotonic, align 4
+  %wp = getelementptr [4 x i32], ptr addrspace(3) @wg, i32 0, i32 0
+  %c = atomicrmw add ptr addrspace(3) %wp, i32 1 syncscope("workgroup") monotonic, align 4
+  %wfp = getelementptr [4 x float], ptr addrspace(3) @wgf, i32 0, i32 0
+  %d = atomicrmw fadd ptr addrspace(3) %wfp, float 1.0 syncscope("workgroup") monotonic, align 4
+  %s0 = add i32 %a, %b
+  %s1 = add i32 %s0, %c
+  store i32 %s1, ptr addrspace(11) %p, align 4
+  store float %d, ptr addrspace(3) %wfp, align 4
+  ret void
+}
+
+attributes #0 = { "hlsl.numthreads"="1,1,1" "hlsl.shader"="compute" }
+"#;
+
+        let dir = std::env::temp_dir().join("poot-codegen-relaxed-atomic-probe");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ll = dir.join("relaxed_atomics.ll");
+        let spv = dir.join("relaxed_atomics.spv");
+        std::fs::write(&ll, ll_src).unwrap();
+
+        let c = std::process::Command::new("llc")
+            .args([
+                "-O0",
+                "-filetype=obj",
+                "-mtriple=spirv-unknown-vulkan1.3-compute",
+                "--spirv-ext=+SPV_EXT_shader_atomic_float_add",
+            ])
+            .arg(&ll)
+            .arg("-o")
+            .arg(&spv)
+            .output()
+            .unwrap();
+        assert!(
+            c.status.success(),
+            "llc failed:\n{}",
+            String::from_utf8_lossy(&c.stderr)
+        );
+
+        let before_bytes = std::fs::read(&spv).unwrap();
+        let before_words: Vec<u32> = before_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let after_words = fix_relaxed_atomic_semantics(before_words);
+        let after_path = dir.join("relaxed_atomics.after.spv");
+        let mut after_bytes = Vec::with_capacity(after_words.len() * 4);
+        for w in after_words {
+            after_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        std::fs::write(&after_path, after_bytes).unwrap();
+
+        let after_val = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3"])
+            .arg(&after_path)
+            .output()
+            .unwrap();
+        assert!(
+            after_val.status.success(),
+            "spirv-val failed on the rewritten module:\n{}",
+            String::from_utf8_lossy(&after_val.stderr)
+        );
     }
 }

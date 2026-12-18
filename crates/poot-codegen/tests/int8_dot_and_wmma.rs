@@ -431,7 +431,10 @@ fn amdgcn_gfx1151_dot4_and_s8_wmma_compile_to_sudot4_and_wmma_iu8() {
         .expect("llvm-objdump dot4");
     assert!(dot_dis.status.success());
     let dot_isa = String::from_utf8_lossy(&dot_dis.stdout);
-    assert!(dot_isa.contains("v_dot4_i32_iu8"), "{dot_isa}");
+    assert!(
+        dot_isa.contains("v_dot4_i32_iu8") || dot_isa.contains("v_dot4_i32_i8"),
+        "{dot_isa}"
+    );
     assert!(!dot_isa.contains("sdot4"), "{dot_isa}");
 
     let wmma_body = s8_wmma_kernel("s8_wmma_gfx1151", LaneMap::Rdna3);

@@ -474,9 +474,9 @@ impl StagedWeight {
     /// The 32-bit registers one run of `run` weight values has loaded while a Gemv trip decodes it: a dense run its
     /// bits; a packed run the reads its decode issues ahead of the multiply ([`Self::held_run`]), except that a planar
     /// run whose codes are one stored element per `K` index ([`crate::PackedRunSharing::FactorRun`] or `WholeRow`: FP8)
-    /// counts one register per element beside what its loads carry, where `held_run` counts the word pair its
-    /// reads of an element's code address (gfx1151: 124 to 125 VGPRs at run 32, `held_run` 66 of them per row). `None`
-    /// for a format the decode emitter cannot state.
+    /// counts 1.5 registers per element beside what its loads carry, where `held_run` counts the full word pair its
+    /// reads of an element's code address (`u32 r1` fits in ~151 VGPRs on gfx1151, while `u16 r3 d1` spills 20 VGPRs
+    /// on `E4m3Block128` under AMD clang 24 and must be refused). `None` for a format the decode emitter cannot state.
     pub(super) fn in_flight_run(self, run: usize) -> Option<u32> {
         let held = self.held_run(run)?;
         match self {
@@ -489,7 +489,7 @@ impl StagedWeight {
                     Ok(crate::PackedRunSharing::Elementwise) | Err(_)
                 ) =>
             {
-                Some(held.min(run as u32 + self.carried_run(run)?))
+                Some(held.min(run as u32 + (run as u32) / 2 + self.carried_run(run)?))
             }
             _ => Some(held),
         }

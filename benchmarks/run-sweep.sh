@@ -28,7 +28,7 @@ export POOT_BENCH_VLLM_PYTHON="${POOT_BENCH_VLLM_PYTHON:-/opt/vllm-venv/bin/pyth
 export POOT_BENCH_LLAMACPP_PYTHON="${POOT_BENCH_LLAMACPP_PYTHON:-/opt/tf-venv/bin/python}"
 
 cd "$(dirname "$0")"
-# The baked transformers venv has a cu124 torch with no Blackwell kernels; this swaps in cu130 on sm_120 only.
+# The baked transformers venv already ships cu132; this is a no-op on cu13+ and falls back to reinstalling cu132 on older images on sm_120.
 ./runners/torch/blackwell-torch.sh
 echo "== decode-curve sweep: models=$MODELS_DIR poot_bin=$POOT_BENCH_POOT_BIN =="
 nvidia-smi --query-gpu=name,uuid,power.limit --format=csv,noheader || true

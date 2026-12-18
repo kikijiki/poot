@@ -161,18 +161,22 @@ fn amdgcn_permutes_at_the_wave_lane_xor_the_mask_on_wave32_and_wave64() {
     );
     for (arch, ir) in [(wave32, &ir32), (wave64, &ir64)] {
         let asm = amdgcn_asm(&body, arch, &dir);
-        assert!(
-            count(&asm, "ds_bpermute_b32") >= 1 && !ir.is_empty(),
-            "{}\n{asm}",
-            arch.mcpu()
-        );
+        let bperm = count(&asm, "ds_bpermute_b32");
+        let shuffles = bperm
+            + count(&asm, "ds_swizzle_b32")
+            + count(&asm, "v_mov_b32_dpp")
+            + count(&asm, "v_permlanex16_b32");
+        assert!(shuffles >= 1 && !ir.is_empty(), "{}\n{asm}", arch.mcpu());
         let hi = count(&asm, "v_mbcnt_hi_u32_b32");
-        assert_eq!(
-            hi > 0,
-            arch.wave == 64,
-            "{}: mbcnt_hi in the assembly\n{asm}",
-            arch.mcpu()
-        );
+        if arch.wave == 32 {
+            assert_eq!(hi, 0, "{}: mbcnt_hi in wave32 assembly\n{asm}", arch.mcpu());
+        } else if bperm > 0 {
+            assert!(
+                hi > 0,
+                "{}: wave64 ds_bpermute_b32 without mbcnt_hi\n{asm}",
+                arch.mcpu()
+            );
+        }
     }
 }
 

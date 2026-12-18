@@ -1,4 +1,4 @@
-"""runners/torch/blackwell-torch.sh swaps the transformers venv's torch for the cu130 build on a Blackwell GPU only."""
+"""runners/torch/blackwell-torch.sh swaps the transformers venv's torch for the cu132 build on a Blackwell GPU only."""
 
 import os
 import stat
@@ -22,22 +22,22 @@ def run_script(compute_cap, torch_version):
         uv_log = tmp / "uv.log"
         executable(tmp / "nvidia-smi", f"echo {compute_cap}\n")
         executable(tmp / "uv", f'echo "$@" >> {uv_log}\n')
-        # `python -c <torch check>` exits 0 iff the torch is a cu130 build; the verification heredoc always passes.
-        executable(tmp / "python", f'if [ "$1" = -c ]; then case "{torch_version}" in *+cu130) exit 0;; *) exit 1;; esac; fi\ncat >/dev/null\n')
+        # `python -c <torch check>` exits 0 iff the torch is a cu13x build; the verification heredoc always passes.
+        executable(tmp / "python", f'if [ "$1" = -c ]; then case "{torch_version}" in *+cu13*) exit 0;; *) exit 1;; esac; fi\ncat >/dev/null\n')
         env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "POOT_BENCH_TORCH_PYTHON": str(tmp / "python")}
         done = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
         return done, uv_log.read_text() if uv_log.exists() else ""
 
 
 class BlackwellTorchTest(unittest.TestCase):
-    def test_blackwell_with_a_cu124_torch_reinstalls_cu130_keeping_the_transformers_pin(self):
+    def test_blackwell_with_a_cu124_torch_reinstalls_cu132_keeping_the_transformers_pin(self):
         done, uv = run_script("12.0", "2.6.0+cu124")
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("--torch-backend=cu130", uv)
-        self.assertIn("transformers==5.0.0", uv)
+        self.assertIn("--torch-backend=cu132", uv)
+        self.assertIn("transformers==5.27.1", uv)
 
-    def test_blackwell_with_a_cu130_torch_is_left_alone(self):
-        done, uv = run_script("12.0", "2.9.0+cu130")
+    def test_blackwell_with_a_cu13_torch_is_left_alone(self):
+        done, uv = run_script("12.0", "2.15.0+cu132")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(uv, "")
 

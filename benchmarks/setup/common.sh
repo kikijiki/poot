@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Common pod prep for the poot benchmark suite (spec 112). Run once on a fresh CUDA-12.4 *-devel pod
+# Common pod prep for the poot benchmark suite (spec 112). Run once on a fresh CUDA 13.2 *-devel pod
 # (candle + llama.cpp compile CUDA kernels with nvcc, so use a -devel image, not runtime/base).
 # Safe to re-run. See ../README.md.
 set -euo pipefail

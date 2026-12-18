@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # candle runner: needs nvcc (compiles .cu kernels at build time) + rust. Run on the pod (-devel image).
 # Set CUDA_COMPUTE_CAP to the pod GPU (Ampere 80/86, Ada 89, Hopper 90) or the build guesses wrong.
-# Pinned to candle 0.10.2 (see ../runners/candle/Cargo.toml + NOTES.md).
+# Pinned to candle 0.11.1 (see ../runners/candle/Cargo.toml + NOTES.md).
 set -euo pipefail
 : "${CUDA_COMPUTE_CAP:?set CUDA_COMPUTE_CAP to the pod GPU arch, e.g. 86 (3090) / 89 (4090) / 90 (H100)}"
 

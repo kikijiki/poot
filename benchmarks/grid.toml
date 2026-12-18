@@ -178,8 +178,8 @@ engines = [
   { framework = "poot", backend = "ptx" },
 ]
 
-# Baked benchmark image builds llama.cpp v0.4.1, which fails to load Qwen4-35B-A3B-UD-Q6_K_XL
-# (qwen4exp); keep pending until the benchmark image is rebuilt on llama.cpp v0.6.0+.
+# Baked benchmark image previously built llama.cpp v0.4.1, which failed to load Qwen4-35B-A3B-UD-Q6_K_XL
+# (qwen4exp); keep pending until re-run on the rebuilt llama.cpp v1.2.0 bench image.
 [[group]]
 machine = "nvidia-rtx-pro-6000"
 scenario = "decode-curve-large"

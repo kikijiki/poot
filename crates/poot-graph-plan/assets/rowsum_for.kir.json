@@ -538,7 +538,7 @@
               [
                 0,
                 {
-                  "index": 12
+                  "index": 13
                 }
               ]
             ],
@@ -733,7 +733,17 @@
       "terminator": {
         "Goto": {
           "target": {
-            "index": 11
+            "index": 12
+          }
+        }
+      }
+    },
+    {
+      "statements": [],
+      "terminator": {
+        "Goto": {
+          "target": {
+            "index": 12
           }
         }
       }
