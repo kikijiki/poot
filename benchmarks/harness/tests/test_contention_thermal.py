@@ -156,6 +156,35 @@ class VerdictNamesTheContender(unittest.TestCase):
         throttled[0] = {**throttled[0], "thermal": {"throttled": True, "throttled_roles": ["cpu"]}}
         self.assertIn("throttle point of the cpu", perf_page.contract_exclusion(throttled, receipts.POLICY))
 
+    def test_partial_throttling_is_rejected_in_compare_and_perf_page(self):
+        partial = publishable(repeats(BASELINE))
+        partial[0] = {**partial[0], "thermal": {"throttled": True, "throttled_roles": ["cpu", "gpu"]}}
+        cell = self.cell(partial, partial)
+        self.assertEqual(cell["verdict"], receipts.UNVERIFIED)
+        self.assertIn("baseline was throttled: repeat 1 reached the throttle point of the cpu and gpu", cell["note"])
+        self.assertIn("throttle point of the cpu and gpu", perf_page.contract_exclusion(partial, receipts.POLICY))
+
+    def test_uniform_steady_state_throttling_on_both_sides_passes_compare_and_perf_page(self):
+        uniform = [
+            {**row, "thermal": {"throttled": True, "throttled_roles": ["cpu", "gpu"]}}
+            for row in publishable(repeats(BASELINE))
+        ]
+        self.assertIsNone(perf_page.contract_exclusion(uniform, receipts.POLICY))
+        self.assertEqual(self.cell(uniform, uniform)["verdict"], receipts.WITHIN_NOISE)
+
+    def test_cross_side_thermal_mismatch_is_unverified_in_compare(self):
+        cool = publishable(repeats(BASELINE))
+        uniform = [
+            {**row, "thermal": {"throttled": True, "throttled_roles": ["cpu", "gpu"]}}
+            for row in publishable(repeats(BASELINE))
+        ]
+        cand_hot = self.cell(cool, uniform)
+        self.assertEqual(cand_hot["verdict"], receipts.UNVERIFIED)
+        self.assertIn("candidate was throttled while the baseline was not", cand_hot["note"])
+        base_hot = self.cell(uniform, cool)
+        self.assertEqual(base_hot["verdict"], receipts.UNVERIFIED)
+        self.assertIn("baseline was throttled while the candidate was not", base_hot["note"])
+
 
 class FakeSensors:
     """Stands in for the hwmon source: `script` is the list of readings, the last one repeating."""

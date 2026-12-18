@@ -49,7 +49,8 @@ cd "$(git rev-parse --show-toplevel)"
 
 allow=scripts/site-stale-names.allow
 src=(crates scripts justfile Cargo.toml flake.nix nix README.md benchmarks)
-site=(website/docs website/src website/diagrams)
+# Generated benchmark telemetry (run-set ids like `...-poot-rocm`) is not prose citing crate names.
+site=(website/docs website/src website/diagrams ':!website/src/data/performance.json')
 rc=0
 
 allowed() { grep -qxF -- "$1" <(grep -v '^#' "$allow") ; }

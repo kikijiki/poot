@@ -16,6 +16,10 @@ SHORT_PASS_MS = 2000.0
 TIMED_WINDOW_S = 20.0
 FLAT_SPREAD = 0.10
 MIN_FLAT_ITERATIONS = 3
+# Any short pass (< SHORT_PASS_MS) trying to span TIMED_WINDOW_S needs more than this many timed iterations.
+# An uncovered pass above this count (or below MIN_FLAT_ITERATIONS) is not flat-branch jitter: on a quiet host it
+# indicates a deterministic runner sizing cap or under-estimation rather than transient noise.
+MAX_FLAT_ITERATIONS = int(TIMED_WINDOW_S * 1000.0 / SHORT_PASS_MS)
 
 
 def coverage(point):
@@ -55,3 +59,22 @@ def uncovered_in_row(row):
         if got is not None and not got[0]:
             out.append((point["isl"], round(got[2], 3)))
     return out
+
+
+def is_deterministic_uncovered(point):
+    """Whether an uncovered short pass is structurally non-retriable on a quiet host.
+
+    A pass with fewer than `MIN_FLAT_ITERATIONS` can never satisfy the flat branch, and one with more than
+    `MAX_FLAT_ITERATIONS` is already running in timed-window mode rather than flat mode, so falling short of
+    `TIMED_WINDOW_S` on a quiet host points to a runner sizing cap or mis-estimation rather than one-off jitter.
+    """
+    got = coverage(point)
+    if got is None or got[0]:
+        return False
+    n = point["iters"]
+    return n < MIN_FLAT_ITERATIONS or n > MAX_FLAT_ITERATIONS
+
+
+def has_deterministic_uncovered(row):
+    """Whether `row` has any uncovered short pass that is structurally deterministic on a quiet host."""
+    return any(is_deterministic_uncovered(point) for point in row.get("curve") or [])

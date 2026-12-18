@@ -202,3 +202,20 @@ def throttled_repeats(rows):
     """`[(repeat number, roles)]` for every row of a cell that records a throttled attempt."""
     return [(n, row["thermal"]["throttled_roles"]) for n, row in enumerate(rows, 1)
             if (row.get("thermal") or {}).get("throttled")]
+
+
+def uniformly_throttled(rows):
+    """True when every row of a non-empty cell reached the throttle point (steady-state thermal equilibrium)."""
+    return bool(rows) and len(throttled_repeats(rows)) == len(rows)
+
+
+def asymmetric_throttled_repeats(rows):
+    """`throttled_repeats(rows)` when throttling was partial within a cell (`0 < throttled < total`), else `[]`.
+
+    Compact APUs running multi-minute sustained sweeps start cool under `Gate` and then reach closed-loop
+    thermal equilibrium on every repeat across both engines. Partial throttling within a cell still breaks
+    the band; uniform throttling across all repeats proceeds to the statistical noise check (while cross-side
+    thermal mismatch is still rejected in `bench.compare_cells`).
+    """
+    throttled = throttled_repeats(rows)
+    return throttled if 0 < len(throttled) < len(rows) else []

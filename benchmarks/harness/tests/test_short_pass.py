@@ -40,6 +40,17 @@ class Coverage(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0][0], "r1")
 
+    def test_deterministic_uncovered_distinguishes_window_undersizing_from_flat_jitter(self):
+        # Timed-window mode capped below 20 s (Blackwell qwen3-0.6b: 2000 x 2.92 ms = 5.84 s) is deterministic.
+        self.assertTrue(short_pass.is_deterministic_uncovered(point(2000, 2.92, 2.91, 4.09)))
+        # Fewer than MIN_FLAT_ITERATIONS can never pass the flat branch.
+        self.assertTrue(short_pass.is_deterministic_uncovered(point(1, 400, 400, 400)))
+        # Three iterations with one spike is flat-mode jitter, not deterministic window under-sizing.
+        self.assertFalse(short_pass.is_deterministic_uncovered(point(3, 370, 365, 690)))
+        # Covered short passes and long passes are not deterministic uncovered failures.
+        self.assertFalse(short_pass.is_deterministic_uncovered(point(8562, 2.92, 2.91, 4.09)))
+        self.assertFalse(short_pass.is_deterministic_uncovered(point(3, 18050, 18000, 18100)))
+
 
 if __name__ == "__main__":
     unittest.main()

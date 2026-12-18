@@ -8,6 +8,7 @@ HARNESS_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HARNESS_DIR))
 
 import bench  # noqa: E402
+import short_pass  # noqa: E402
 
 
 def llamacpp_runner():
@@ -43,10 +44,79 @@ class CurveIterations(unittest.TestCase):
 
     def test_a_short_prefill_pass_is_repeated_for_a_timed_window_and_a_long_one_is_not(self):
         run = llamacpp_runner()
-        self.assertEqual(run.prefill_repetitions(0.4, warmup=1, iters=3), 1 + 58)  # 20 s x 1.15 / 0.4 s
-        self.assertEqual(run.prefill_repetitions(0.001, warmup=1, iters=3), 1 + run.MAX_REPETITIONS)
+        self.assertEqual(run.prefill_repetitions(0.4, warmup=1, iters=3), 1 + 63)  # 20 s x 1.25 / 0.4 s
+        # Fast GPU (e.g. RTX PRO 6000 Blackwell qwen3-0.6b ISL=128 at ~2.92 ms): must not cap below 20 s.
+        blackwell_reps = run.prefill_repetitions(0.00292, warmup=1, iters=3)
+        self.assertGreaterEqual((blackwell_reps - 1) * 0.00292, short_pass.TIMED_WINDOW_S)
+        self.assertLess(blackwell_reps - 1, run.MAX_REPETITIONS)
+        self.assertEqual(run.prefill_repetitions(0.001, warmup=1, iters=3), 1 + 25000)
+        self.assertEqual(run.prefill_repetitions(0.0001, warmup=1, iters=3), 1 + run.MAX_REPETITIONS)
         self.assertEqual(run.prefill_repetitions(2.0, warmup=1, iters=3), 4)  # long passes keep the suite's count
         self.assertEqual(run.prefill_repetitions(18.0, warmup=1, iters=3), 4)
+
+    def test_warm_pilot_discards_cold_first_pass_and_sizes_for_fast_gpu(self):
+        # Cold first pass is 1.5x slower than warm steady state (15 ms vs 10 ms on qwen3-4b ISL=128), with
+        # occasional spikes during the full run so coverage depends on n * p50 >= TIMED_WINDOW_S.
+        run = llamacpp_runner()
+        calls = []
+
+        def fake_bench(extra, repetitions=None):
+            calls.append((extra, repetitions))
+            samples = [rate(15.0)] + [rate(9.9)] * (repetitions - 1)
+            if repetitions > 10:
+                samples[5] = rate(90.0)  # spike breaks the flat branch
+            return [{"backends": "CUDA", "n_prompt": 128, "n_gen": 0, "avg_ts": sum(samples) / len(samples),
+                     "samples_ts": samples}]
+
+        _, pp = run.measure_prefill(128, warmup=1, iters=3, bench=fake_bench)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][1], 4)  # warmup + iters pilot
+        timed = [128 / ts * 1000.0 for ts in run.timed_samples(pp, warmup=1)]
+        point = {"isl": 128, "iters": len(timed),
+                 "ttft_ms": {"p50": statistics.median(timed), "min": min(timed), "max": max(timed)}}
+        covered, window_s, _ = short_pass.coverage(point)
+        self.assertTrue(covered)
+        self.assertGreaterEqual(window_s, short_pass.TIMED_WINDOW_S)
+
+    def test_measure_prefill_resizes_when_pilot_hit_a_slow_episode(self):
+        # Even if the pilot lands inside a slow episode (25 ms warm), the measured run (10 ms warm) would fall
+        # short of 20 s; measure_prefill detects the shortfall and re-runs sized from the measured median.
+        run = llamacpp_runner()
+        calls = []
+
+        def fake_bench(extra, repetitions=None):
+            calls.append(repetitions)
+            if len(calls) == 1:
+                samples = [rate(40.0), rate(25.0), rate(25.0), rate(25.0)]
+            else:
+                samples = [rate(15.0)] + [rate(10.0)] * (repetitions - 1)
+                samples[2] = rate(85.0)
+            return [{"backends": "CUDA", "n_prompt": 128, "n_gen": 0, "avg_ts": sum(samples) / len(samples),
+                     "samples_ts": samples}]
+
+        _, pp = run.measure_prefill(128, warmup=1, iters=3, bench=fake_bench)
+        self.assertEqual(len(calls), 3)  # pilot -> undersized run -> resized run
+        self.assertGreater(calls[2], calls[1])
+        timed = [128 / ts * 1000.0 for ts in run.timed_samples(pp, warmup=1)]
+        point = {"isl": 128, "iters": len(timed),
+                 "ttft_ms": {"p50": statistics.median(timed), "min": min(timed), "max": max(timed)}}
+        covered, window_s, _ = short_pass.coverage(point)
+        self.assertTrue(covered)
+        self.assertGreaterEqual(window_s, short_pass.TIMED_WINDOW_S)
+
+    def test_measure_prefill_reuses_pilot_for_long_passes(self):
+        run = llamacpp_runner()
+        calls = []
+
+        def fake_bench(extra, repetitions=None):
+            calls.append(repetitions)
+            samples = [rate(3500.0, 8192)] + [rate(3000.0, 8192)] * (repetitions - 1)
+            return [{"backends": "CUDA", "n_prompt": 8192, "n_gen": 0, "avg_ts": sum(samples) / len(samples),
+                     "samples_ts": samples}]
+
+        _, pp = run.measure_prefill(8192, warmup=1, iters=3, bench=fake_bench)
+        self.assertEqual(calls, [4])
+        self.assertEqual(len(run.timed_samples(pp, warmup=1)), 3)
 
     def test_every_timed_prefill_repetition_is_an_iteration_whatever_the_decode_count(self):
         pp = {"samples_ts": [rate(406)] + [rate(365)] * 50 + [rate(900)] * 8}  # one episode of 8 slow passes

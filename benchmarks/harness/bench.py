@@ -954,6 +954,7 @@ def cmd_run(args):
 
 def _run_repeats(args, manifest, runners, suite, models_dir, results_root, run_id):
     skipped = {int(n) for n in args.skip_repeats.split(",") if n.strip()} if args.skip_repeats else set()
+    deterministic_failures = {}
     for repeat in range(1, args.repeats + 1):
         if repeat in skipped:
             # A resumed sweep: this repeat's set was gathered from an earlier pod; it stays one set with the rest.
@@ -971,7 +972,8 @@ def _run_repeats(args, manifest, runners, suite, models_dir, results_root, run_i
         # input to `compare`, which counts one run per repeat of a cell.
         repeat_id = run_id if args.repeats == 1 else f"{run_id}-r{repeat}"
         print(f"[run] repeat {repeat}/{args.repeats}: {repeat_id}", file=sys.stderr, flush=True)
-        _run_matrix(args, manifest, runners, suite, models_dir, env, results_root / repeat_id)
+        _run_matrix(args, manifest, runners, suite, models_dir, env, results_root / repeat_id,
+                    deterministic_failures=deterministic_failures)
 
 
 def cmd_quiet(args):
@@ -980,20 +982,33 @@ def cmd_quiet(args):
     return 0 if quiet else 1
 
 
+# On a quiet, uncontended host, a flat-branch short pass gets at most one retry for a one-off jitter; a
+# window-mode short pass that still fell short of TIMED_WINDOW_S on a quiet host is a deterministic runner
+# sizing failure and is not retried.
+QUIET_SHORT_PASS_MAX_DISCARDS = 1
+
+
+def _is_quiet_host_load(load):
+    return load.get("quiet", True) and not load.get("contended", False)
+
+
 def run_quiet_cell(run_once, quiet_wait_s, gate=None, lock_paths=()):
     """Run one cell on a quiet, cool host (POOT-1523, POOT-1508), for every framework and backend alike.
 
     Before each attempt the host must be cool (`gate`, the thermal start gate) and quiet (`host_load.wait_quiet`);
     both waits hold no lock. Only then are the device locks `lock_paths` taken, the temperatures re-checked under
     them (a queue for a lock heats or cools the box), and the attempt run with the foreign load and the temperatures
-    metered. An attempt whose CPU windows exceeded the limit, or with a short first-token pass that is neither timed for a
-    window nor flat (`short_pass`, the same rule for every framework), is discarded and run again, at most
-    `host_load.MAX_DISCARDS` times; the row records the load of the attempt it keeps and a summary of every discarded
-    one, so a discard is never silent. A GPU-contended or throttled attempt is kept and marked (`host_load.contended`,
-    `thermal.throttled`), and the comparison names it. A cell that never ran quiet, or never cooled, is an error row
-    that says so, not a number.
+    metered. An attempt whose CPU windows exceeded the limit is discarded and run again, at most
+    `host_load.MAX_DISCARDS` times. An attempt with a short first-token pass that is neither timed for a window nor
+    flat (`short_pass`, the same rule for every framework) is retried the same way when the host was contended; on a
+    completely quiet host, a flat-branch jitter gets at most `QUIET_SHORT_PASS_MAX_DISCARDS` retry and a
+    deterministic timed-window shortfall fails immediately without retrying. The row records the load of the attempt
+    it keeps and a summary of every discarded one, so a discard is never silent. A GPU-contended or throttled
+    attempt is kept and marked (`host_load.contended`, `thermal.throttled`), and the comparison names it. A cell
+    that never ran quiet, or never cooled, is an error row that says so, not a number.
     """
     discarded = []
+    quiet_short_pass_discards = 0
     thermal_row = None
     requeued = 0
     while True:
@@ -1038,6 +1053,28 @@ def run_quiet_cell(run_once, quiet_wait_s, gate=None, lock_paths=()):
         if load.get("quiet", True) and not uncovered:
             break
         discarded.append({**_load_summary(load), **({"uncovered_short_passes": uncovered} if uncovered else {})})
+        if _is_quiet_host_load(load) and uncovered:
+            if short_pass.has_deterministic_uncovered(row):
+                row = {
+                    **row,
+                    "status": "error",
+                    "reason": (
+                        f"short pass without evidence on a quiet host (deterministic under-sizing, "
+                        f"not retried after {len(discarded)} attempt(s)): {discarded}"
+                    ),
+                }
+                break
+            quiet_short_pass_discards += 1
+            if quiet_short_pass_discards > QUIET_SHORT_PASS_MAX_DISCARDS:
+                row = {
+                    **row,
+                    "status": "error",
+                    "reason": (
+                        f"short pass without evidence repeated on a quiet host "
+                        f"({quiet_short_pass_discards} quiet attempt(s) discarded): {discarded}"
+                    ),
+                }
+                break
         if len(discarded) > host_load.MAX_DISCARDS:
             row = {**row, "status": "error",
                    "reason": f"every one of {len(discarded)} attempts was discarded (host load above "
@@ -1059,7 +1096,7 @@ def _load_summary(load):
                                      "loadavg_end") if k in load}
 
 
-def _run_matrix(args, manifest, runners, suite, models_dir, env, run_dir):
+def _run_matrix(args, manifest, runners, suite, models_dir, env, run_dir, deterministic_failures=None):
     """Run the selected cells once and write the run directory: env.json, results.jsonl and report.md."""
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "env.json").write_text(json.dumps(env, indent=2))
@@ -1090,11 +1127,26 @@ def _run_matrix(args, manifest, runners, suite, models_dir, env, run_dir):
                         "precision": fw_cfg.get("precision", model.get("match_precision", ""))}
             if is_serve(scen):
                 identity["concurrency"] = scen["concurrency"]
-            try:
-                row = run_once() if not is_supported(fw_cfg) else run_quiet_cell(run_once, args.quiet_wait_s, gate, lock_paths)
-                row = {**identity, **row}  # a cell refused before it ran (not quiet, never cooled) still names itself
-            except Exception as exc:  # one cell's failure is that cell's error row, never the whole sweep's end
-                row = {**identity, "status": "error", "reason": f"harness exception: {exc!r}"[:1200]}
+            cell_id = (model["id"], scen["id"], fw, scen.get("concurrency"))
+            if deterministic_failures is not None and cell_id in deterministic_failures:
+                row = {
+                    **identity,
+                    "status": "error",
+                    "reason": f"skipped repeat after deterministic short-pass failure: {deterministic_failures[cell_id]}",
+                }
+            else:
+                try:
+                    row = run_once() if not is_supported(fw_cfg) else run_quiet_cell(run_once, args.quiet_wait_s, gate, lock_paths)
+                    row = {**identity, **row}  # a cell refused before it ran (not quiet, never cooled) still names itself
+                except Exception as exc:  # one cell's failure is that cell's error row, never the whole sweep's end
+                    row = {**identity, "status": "error", "reason": f"harness exception: {exc!r}"[:1200]}
+                if (
+                    deterministic_failures is not None
+                    and row.get("status") == "error"
+                    and _is_quiet_host_load(row.get("host_load") or {})
+                    and short_pass.has_deterministic_uncovered(row)
+                ):
+                    deterministic_failures[cell_id] = row.get("reason", "")
             out.write(json.dumps(row) + "\n")
             out.flush()
             rows.append(row)
@@ -1460,7 +1512,7 @@ def _compare_cell(key, rows_a, rows_b, policy):
         if contended:
             repeats = "; ".join(f"repeat {n} by {who}" for n, who in contended)
             return settle(receipts.UNVERIFIED, f"the {side} was contended: {repeats}")
-        throttled = thermal.throttled_repeats(ok)
+        throttled = thermal.asymmetric_throttled_repeats(ok)
         if throttled:
             repeats = "; ".join(f"repeat {n} reached the throttle point of the {' and '.join(roles)}" for n, roles in throttled)
             return settle(receipts.UNVERIFIED, f"the {side} was throttled: {repeats}")
@@ -1468,6 +1520,15 @@ def _compare_cell(key, rows_a, rows_b, policy):
         mixed = [f for f in receipts.row_identity_fields(key[2], key[7] is not None) if len({repr(i[f]) for i in identities}) > 1]
         if mixed:
             return settle(receipts.UNVERIFIED, f"the {side} runs differ in {', '.join(mixed)}")
+
+    uniform_a, uniform_b = thermal.uniformly_throttled(ok_a), thermal.uniformly_throttled(ok_b)
+    if uniform_a != uniform_b:
+        throttled_side, other_side, throttled_ok = (
+            ("baseline", "candidate", ok_a) if uniform_a else ("candidate", "baseline", ok_b)
+        )
+        throttled = thermal.throttled_repeats(throttled_ok)
+        repeats = "; ".join(f"repeat {n} reached the throttle point of the {' and '.join(roles)}" for n, roles in throttled)
+        return settle(receipts.UNVERIFIED, f"the {throttled_side} was throttled while the {other_side} was not: {repeats}")
 
     baseline, candidate = receipts.rows_receipt(rows_a, policy), receipts.rows_receipt(rows_b, policy)
     report = receipts.compare_receipts(

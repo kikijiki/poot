@@ -208,16 +208,82 @@ def timed_samples(row, warmup):
 # those is the iteration the contract sees. It is a property of the engine's first seconds, the same for every backend.
 SHORT_PASS_S = 2.0
 TIMED_WINDOW_S = 20.0
-# The pilot is a process's first pass, slower than the passes after it; sizing from it alone leaves the window short.
-PILOT_MARGIN = 1.15
-MAX_REPETITIONS = 2000
+# The pilot discards leading warm-up repetitions; this margin absorbs run-to-run drift between the pilot and the
+# measured invocation so the timed window stays comfortably above TIMED_WINDOW_S on the first try.
+PILOT_MARGIN = 1.25
+MAX_REPETITIONS = 50000
+MAX_RESIZE_ATTEMPTS = 2
 
 
 def prefill_repetitions(pass_s, warmup, iters):
     """llama-bench repetitions (warm-up included) for a prefill pass that took `pass_s` seconds in a pilot."""
+    if pass_s <= 0:
+        return warmup + max(iters, MAX_REPETITIONS)
     if pass_s >= SHORT_PASS_S:
         return warmup + iters
     return warmup + max(iters, min(MAX_REPETITIONS, math.ceil(TIMED_WINDOW_S * PILOT_MARGIN / pass_s)))
+
+
+def _prefill_row(rows):
+    return next((x for x in rows or [] if x.get("n_prompt", 0) > 0 and x.get("n_gen", 0) == 0), None)
+
+
+def pilot_pass_s(isl, row, warmup):
+    """Estimated warm duration (seconds) of one prefill pass from a pilot row.
+
+    Discards the leading `warmup` cold repetitions (lazy device init and clock ramp-up can make the first pass
+    1.3x-2x slower than steady state) and takes the median of the warm samples. Falls back to `avg_ts` when
+    `samples_ts` has no post-warmup entries, or `SHORT_PASS_S` when no positive rate was reported.
+    """
+    if not row:
+        return SHORT_PASS_S
+    samples = row.get("samples_ts") or []
+    warm = [ts for ts in samples[warmup:] if ts and ts > 0]
+    if warm:
+        return statistics.median(isl / ts for ts in warm)
+    avg_ts = row.get("avg_ts")
+    return isl / avg_ts if avg_ts and avg_ts > 0 else SHORT_PASS_S
+
+
+def measure_prefill(isl, warmup, iters, bench):
+    """Measure prefill at `isl` tokens, sizing `-r` from a warm pilot and resizing if the measured window fell short.
+
+    Running `warmup + iters` in the pilot discards cold first-pass latency and lets a long pass (`>= SHORT_PASS_S`)
+    return without a second llama-bench invocation. If a short pass still lands under `TIMED_WINDOW_S` (for example,
+    because the pilot hit a transient stall episode), re-run with `-r` sized from the measured warm median.
+    """
+    extra = ["-p", str(isl), "-n", "0"]
+    pilot_reps = warmup + iters
+    pp_rows = bench(extra, repetitions=pilot_reps)
+    pp = _prefill_row(pp_rows)
+    if pp is None:
+        return pp_rows, None
+    pass_s = pilot_pass_s(isl, pp, warmup)
+    pp_reps = prefill_repetitions(pass_s, warmup, iters)
+    if pp_reps > pilot_reps:
+        pp_rows = bench(extra, repetitions=pp_reps)
+        pp = _prefill_row(pp_rows)
+        if pp is None:
+            return pp_rows, None
+    for _ in range(MAX_RESIZE_ATTEMPTS):
+        samples = pp.get("samples_ts") or []
+        if len(samples) < pp_reps or len(samples) <= warmup:
+            break
+        timed = [ts for ts in samples[warmup:] if ts and ts > 0]
+        if not timed:
+            break
+        median_s = statistics.median(isl / ts for ts in timed)
+        if median_s >= SHORT_PASS_S or len(timed) * median_s >= TIMED_WINDOW_S:
+            break
+        next_reps = prefill_repetitions(median_s, warmup, iters)
+        if next_reps <= pp_reps:
+            break
+        pp_reps = next_reps
+        pp_rows = bench(extra, repetitions=pp_reps)
+        pp = _prefill_row(pp_rows)
+        if pp is None:
+            return pp_rows, None
+    return pp_rows, pp
 
 
 def curve_iterations(isl, osl, pp_row, tg_row, warmup):
@@ -277,15 +343,10 @@ def run_decode_curve(args):
         return rows
 
     for isl in isls:
-        pilot = bench(["-p", str(isl), "-n", "0"], repetitions=1)    # how long one prefill pass takes
-        pilot_row = next((x for x in pilot or [] if x.get("n_prompt", 0) > 0 and x.get("n_gen", 0) == 0), None)
-        pass_s = isl / pilot_row["avg_ts"] if pilot_row and pilot_row.get("avg_ts") else SHORT_PASS_S
-        pp_reps = prefill_repetitions(pass_s, args.warmup, max(args.iters, 1))
-        pp_rows = bench(["-p", str(isl), "-n", "0"], repetitions=pp_reps)  # prefill ISL tokens at depth 0 -> ttft
+        pp_rows, pp = measure_prefill(isl, args.warmup, max(args.iters, 1), bench)
         tg_rows = bench(["-p", "0", "-n", str(osl), "-d", str(isl)])  # generate OSL at KV-depth ISL -> decode
         if not pp_rows or not tg_rows:
             continue
-        pp = next((x for x in pp_rows if x.get("n_prompt", 0) > 0 and x.get("n_gen", 0) == 0), None)
         gp = next((x for x in tg_rows if x.get("n_gen", 0) > 0), None)
         version = (gp or pp or {}).get("build_commit", version)
         if not pp or not gp:

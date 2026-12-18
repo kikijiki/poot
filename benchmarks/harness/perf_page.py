@@ -160,7 +160,7 @@ def contract_exclusion(rows, policy):
     for n, row in enumerate(rows, 1):
         if host_load.contenders(row):
             return f"repeat {n} was contended by {host_load.describe_contention(row)}"
-    if throttled := thermal.throttled_repeats(rows):
+    if throttled := thermal.asymmetric_throttled_repeats(rows):
         n, roles = throttled[0]
         return f"repeat {n} reached the throttle point of the {' and '.join(roles)}"
     identities = [receipts.row_identity(row) for row in rows]

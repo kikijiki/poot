@@ -86,7 +86,6 @@ engines = [
 [[group]]
 machine = "strix-halo"
 scenario = "decode-curve"
-status = "pending"
 models = ["gpt-oss-20b"]
 engines = [
   { framework = "poot", backend = "wgpu" },
@@ -101,7 +100,6 @@ engines = [
 [[group]]
 machine = "strix-halo"
 scenario = "decode-curve-large"
-status = "pending"
 models = ["qwen4-35b-a3b-q6"]
 engines = [
   { framework = "poot", backend = "rocm" },
@@ -133,7 +131,7 @@ engines = [
   { framework = "candle", backend = "cuda" },
 ]
 
-# Measured with a cu130 torch (the pod's blackwell-torch.sh step), 5 repeats; the torch build is in each row's framework_version.
+# Measured with a cu132 torch (the pod's blackwell-torch.sh step), 5 repeats; the torch build is in each row's framework_version.
 [[group]]
 machine = "nvidia-rtx-pro-6000"
 scenario = "decode-curve"
@@ -178,12 +176,9 @@ engines = [
   { framework = "poot", backend = "ptx" },
 ]
 
-# Baked benchmark image previously built llama.cpp v0.4.1, which failed to load Qwen4-35B-A3B-UD-Q6_K_XL
-# (qwen4exp); keep pending until re-run on the rebuilt llama.cpp v1.2.0 bench image.
 [[group]]
 machine = "nvidia-rtx-pro-6000"
 scenario = "decode-curve-large"
-status = "pending"
 models = ["qwen4-35b-a3b-q6"]
 engines = [
   { framework = "llamacpp", backend = "cuda" },

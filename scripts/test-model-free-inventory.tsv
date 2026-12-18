@@ -4947,6 +4947,7 @@ poot-orchestrator	poot-orchestrator	model-free	workflow::tests::reconcile_never_
 poot-orchestrator	poot-orchestrator	model-free	workflow::tests::reconcile_with_a_failed_list_marks_nothing
 poot-orchestrator	poot-orchestrator	model-free	workflow::tests::repeats_default_to_one_and_must_be_positive
 poot-orchestrator	poot-orchestrator	model-free	workflow::tests::runner_binary_is_the_artifact_cargo_reports_not_the_stale_target_dir_one
+poot-orchestrator	poot-orchestrator	model-free	workflow::tests::runner_build_args_target_pod_glibc_with_zigbuild_and_fall_back_without
 poot-orchestrator	poot-orchestrator	model-free	workflow::tests::runner_build_refuses_when_cargo_reports_no_artifact_for_this_package
 poot-orchestrator	poot-orchestrator	model-free	workflow::tests::scratch_is_removed_on_drop
 poot-orchestrator	poot-orchestrator	model-free	workflow::tests::the_refusal_is_checked_before_the_runner_is_built

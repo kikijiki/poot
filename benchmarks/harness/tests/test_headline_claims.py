@@ -32,9 +32,9 @@ class CommittedTextTests(unittest.TestCase):
         self.assertEqual(fails, [])
         self.assertEqual([c.claim for c in checks if not c.reproduces], [])
 
-    def test_the_30_cells_are_the_same_backend_pairs_only(self):
+    def test_the_40_cells_are_the_same_backend_pairs_only(self):
         cells = hc.cells(PERFORMANCE)
-        self.assertEqual(len(cells), 30)
+        self.assertEqual(len(cells), 40)
         self.assertEqual({c.pair for c in cells}, {"vulkan", "rocm", "cuda"})
 
 
@@ -44,21 +44,21 @@ class ChangedClaimTests(unittest.TestCase):
         self.assertTrue(any(f.startswith(claim) for f in fails), fails)
 
     def test_a_changed_decode_bound_fails(self):
-        self.assert_red(stated("from 1.04x", "from 1.05x"), "decode-low")
-        self.assert_red(stated("to 3.6x slower", "to 3.7x slower"), "decode-high")
+        self.assert_red(stated("from 1.01x", "from 1.02x"), "decode-low")
+        self.assert_red(stated("to 1.8x slower", "to 1.9x slower"), "decode-high")
 
     def test_a_changed_first_token_count_or_max_fails(self):
-        self.assert_red(stated("in 16 of 30", "in 15 of 30"), "first-token-behind-cells")
-        self.assert_red(stated("in 16 of 30", "in 16 of 29"), "first-token-cells")
-        self.assert_red(stated("up to 2.7x slower", "up to 2.8x slower"), "first-token-max")
+        self.assert_red(stated("in 27 of 40", "in 26 of 40"), "first-token-behind-cells")
+        self.assert_red(stated("in 27 of 40", "in 27 of 39"), "first-token-cells")
+        self.assert_red(stated("up to 3.5x slower", "up to 3.6x slower"), "first-token-max")
 
     def test_a_changed_gap_number_fails_even_though_it_was_declared(self):
-        gap = {"first-token-max": {"claim": "first-token-max", "stated": "2.5", "derived": "2.7"}}
-        fails = failures(stated("up to 2.7x slower", "up to 4.0x slower"), gaps=gap)
+        gap = {"first-token-max": {"claim": "first-token-max", "stated": "2.1", "derived": "3.5"}}
+        fails = failures(stated("up to 3.5x slower", "up to 4.0x slower"), gaps=gap)
         self.assertTrue(any("review the entry" in f for f in fails), fails)
 
     def test_the_gap_fails_when_the_prose_is_fixed_to_the_data(self):
-        gap = {"first-token-max": {"claim": "first-token-max", "stated": "2.5", "derived": "2.7"}}
+        gap = {"first-token-max": {"claim": "first-token-max", "stated": "2.1", "derived": "3.5"}}
         fails = failures(LIMITATIONS, gaps=gap)
         self.assertTrue(any("delete the entry" in f for f in fails), fails)
 
@@ -105,7 +105,7 @@ class PageSectionTests(unittest.TestCase):
                 "works-grid-machines",
                 "works-grid-models",
                 "building-decode-behind-everywhere",
-                "building-vram-behind-everywhere",
+                "building-vram-lower",
                 "building-first-token-ahead",
                 "building-rss-lower-everywhere",
                 "building-grid-machines",
@@ -131,7 +131,7 @@ class PageSectionTests(unittest.TestCase):
                 if p["framework"] == "poot" and "peak_vram_bytes" in p["metrics"]:
                     p["metrics"]["peak_vram_bytes"]["median"] *= 0.1
         _, fails_vram = hc.run_page(data_vram, self.STATUS_TEXT, GAPS)
-        self.assertTrue(any(f.startswith("building-vram-behind-everywhere:") for f in fails_vram), fails_vram)
+        self.assertTrue(any(f.startswith("building-vram-lower:") for f in fails_vram), fails_vram)
 
         data_rss = copy.deepcopy(PERFORMANCE)
         for h in data_rss["hardware"]:

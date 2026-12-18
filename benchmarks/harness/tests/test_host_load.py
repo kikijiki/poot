@@ -214,6 +214,119 @@ class QuietCell(unittest.TestCase):
         self.assertEqual((runs, row["status"]), (1, "ok"))
         self.assertFalse(row["host_load"]["available"])
 
+    def test_deterministic_quiet_host_uncovered_short_pass_is_not_retried(self):
+        # Quiet host + window-mode short pass stuck at 2000 x 2.92 ms = 5.84 s: must fail on attempt 1, not burn 4.
+        FakeMeter.scripted = [load(0.0, True)] * (host_load.MAX_DISCARDS + 1)
+        runs = []
+
+        def once():
+            runs.append(1)
+            return {
+                "status": "ok",
+                "curve": [{"isl": 128, "iters": 2000, "ttft_ms": {"p50": 2.92, "min": 2.91, "max": 4.09}}],
+            }
+
+        with (mock.patch.object(bench.host_load, "wait_quiet", return_value=(True, 0.0, {"quiet": True})),
+              mock.patch.object(bench.host_load, "LoadMeter", FakeMeter)):
+            row = bench.run_quiet_cell(once, 0.0)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(row["status"], "error")
+        self.assertEqual(row["host_load"]["discarded"], 1)
+        self.assertIn("quiet host", row["reason"])
+
+    def test_repeated_flat_mode_uncovered_short_pass_on_quiet_host_stops_after_one_retry(self):
+        FakeMeter.scripted = [load(0.0, True)] * (host_load.MAX_DISCARDS + 1)
+        runs = []
+
+        def once():
+            runs.append(1)
+            return {
+                "status": "ok",
+                "curve": [{"isl": 128, "iters": 3, "ttft_ms": {"p50": 370, "min": 365, "max": 690}}],
+            }
+
+        with (mock.patch.object(bench.host_load, "wait_quiet", return_value=(True, 0.0, {"quiet": True})),
+              mock.patch.object(bench.host_load, "LoadMeter", FakeMeter)):
+            row = bench.run_quiet_cell(once, 0.0)
+        self.assertEqual(len(runs), 1 + bench.QUIET_SHORT_PASS_MAX_DISCARDS)
+        self.assertEqual(row["status"], "error")
+        self.assertEqual(row["host_load"]["discarded"], 1 + bench.QUIET_SHORT_PASS_MAX_DISCARDS)
+
+    def test_transient_contention_with_uncovered_short_pass_still_retries_to_success(self):
+        # Contended attempts (quiet=False) keep the full MAX_DISCARDS retry budget even if they also look uncovered.
+        FakeMeter.scripted = [load(0.35, False), load(0.42, False), load(0.0, True)]
+        rows = iter([
+            {"status": "ok", "curve": [{"isl": 128, "iters": 2000, "ttft_ms": {"p50": 2.92, "min": 2.91, "max": 9.0}}]},
+            {"status": "ok", "curve": [{"isl": 128, "iters": 2000, "ttft_ms": {"p50": 2.92, "min": 2.91, "max": 8.0}}]},
+            {"status": "ok", "curve": [{"isl": 128, "iters": 8562, "ttft_ms": {"p50": 2.92, "min": 2.91, "max": 4.0}}]},
+        ])
+        with (mock.patch.object(bench.host_load, "wait_quiet", return_value=(True, 0.0, {"quiet": True})),
+              mock.patch.object(bench.host_load, "LoadMeter", FakeMeter)):
+            row = bench.run_quiet_cell(lambda: next(rows), 0.0)
+        self.assertEqual(row["status"], "ok")
+        self.assertEqual(row["host_load"]["discarded"], 2)
+
+    def test_multi_repeat_sweep_skips_later_repeats_after_deterministic_quiet_short_pass(self):
+        import argparse
+        import contextlib
+        import io
+
+        manifest = {
+            "suite": {"warmup_iters": 1, "timed_iters": 3},
+            "scenario": [{"id": "decode-curve", "kind": "decode-curve", "isl": [128], "osl": 128}],
+            "model": [{"id": "qwen3-0.6b", "match_precision": "f16", "frameworks": {"llamacpp": {"precision": "f16"}}}],
+        }
+        calls = []
+
+        def fake_run_cell(*_args, **_kwargs):
+            calls.append(1)
+            return {
+                "framework": "llamacpp",
+                "model": "qwen3-0.6b",
+                "scenario": "decode-curve",
+                "precision": "f16",
+                "status": "ok",
+                "curve": [{"isl": 128, "iters": 2000, "ttft_ms": {"p50": 2.92, "min": 2.91, "max": 4.09}}],
+            }
+
+        FakeMeter.scripted = [load(0.0, True)] * 20
+        with tempfile.TemporaryDirectory() as tmp:
+            args = argparse.Namespace(
+                manifest="manifest.toml",
+                framework="llamacpp",
+                model=None,
+                scenario=None,
+                repeats=5,
+                skip_repeats=None,
+                skip_unsupported=False,
+                sample_interval_ms=50.0,
+                gen_tokens=None,
+                warmup=None,
+                iters=None,
+                diagnostic=False,
+                quiet_wait_s=0.0,
+                thermal_timeout_s=0.0,
+                hold_locks=False,
+            )
+            with (
+                mock.patch.object(bench, "capture_env", return_value={"gpu_name": "NVIDIA RTX PRO 6000"}),
+                mock.patch.object(bench, "run_cell", side_effect=fake_run_cell),
+                mock.patch.object(bench.host_load, "wait_quiet", return_value=(True, 0.0, {"quiet": True})),
+                mock.patch.object(bench.host_load, "LoadMeter", FakeMeter),
+                mock.patch.object(bench.thermal, "SysfsThermal", return_value=mock.Mock(sensors={})),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                bench._run_repeats(args, manifest, {}, manifest["suite"], tmp, Path(tmp) / "results", "sweep")
+
+            self.assertEqual(len(calls), 1)  # 1 invocation total across 5 repeats, not 4 x 5 = 20
+            for r in range(1, 6):
+                rows = bench._load_rows(Path(tmp) / "results" / f"sweep-r{r}")
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["status"], "error")
+                if r > 1:
+                    self.assertIn("skipped repeat", rows[0]["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

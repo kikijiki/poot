@@ -33,7 +33,7 @@ driver = "595.91.07"
 pair = "isl=128 tpot_ms"
 band = 0.2117
 repeats = 5
-reason = "the same 0.6b candle decode on a second host class: the isl=128 repeats range from 4.07 to 5.05 ms per token (set 182912, POOT-1524) while the isl=2048 and 8192 repeats agree to 1%"
+reason = "the same 0.6b candle decode on a second host class: the isl=128 repeats range from 4.07 to 5.05 ms per token (set 182912) while the isl=2048 and 8192 repeats agree to 1%"
 follow_up = "POOT-1412"
 
 [[cell]]
@@ -47,7 +47,7 @@ driver = "595.91.07"
 pair = "headline decode_tok_s"
 band = 0.2226
 repeats = 5
-reason = "host-launch jitter on a 0.6b bf16 eager decode (about 10 ms per token): the five repeats of set 182912 (POOT-1524) fall from 103 to 88 tok/s while the GPU stays at or below 60 C"
+reason = "host-launch jitter on a 0.6b bf16 eager decode (about 10 ms per token): the five repeats of set 182912 fall from 103 to 88 tok/s while the GPU stays at or below 60 C"
 follow_up = "POOT-1412"
 
 # qwen3-4b on the RunPod RTX PRO 6000 Server, transformers (driver 595.91.07, set 224152): a bf16 eager decode of about
