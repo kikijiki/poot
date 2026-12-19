@@ -57,7 +57,7 @@ promise.
 ## Known limitations
 
 - Behind llama.cpp on the same backend on decode in every pair, from 1.01x to 1.8x slower.
-- Behind on first token in 27 of 40 cells, up to 3.5x slower.
+- Behind on first token in 29 of 42 cells, up to 3.5x slower.
 - Ahead of llama.cpp on first token on qwen4-35b-a3b-q6 (RTX PRO 6000 PTX) and the small qwen3 rows (RTX PRO 6000 PTX, Strix Halo ROCm); never against a different backend.
 - Holds up to 1.3x the GPU memory of llama.cpp at inference.
 - The benchmark grid is two machines and five models, with llama.cpp as the reference.

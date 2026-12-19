@@ -32,9 +32,9 @@ class CommittedTextTests(unittest.TestCase):
         self.assertEqual(fails, [])
         self.assertEqual([c.claim for c in checks if not c.reproduces], [])
 
-    def test_the_40_cells_are_the_same_backend_pairs_only(self):
+    def test_the_42_cells_are_the_same_backend_pairs_only(self):
         cells = hc.cells(PERFORMANCE)
-        self.assertEqual(len(cells), 40)
+        self.assertEqual(len(cells), 42)
         self.assertEqual({c.pair for c in cells}, {"vulkan", "rocm", "cuda"})
 
 
@@ -48,8 +48,8 @@ class ChangedClaimTests(unittest.TestCase):
         self.assert_red(stated("to 1.8x slower", "to 1.9x slower"), "decode-high")
 
     def test_a_changed_first_token_count_or_max_fails(self):
-        self.assert_red(stated("in 27 of 40", "in 26 of 40"), "first-token-behind-cells")
-        self.assert_red(stated("in 27 of 40", "in 27 of 39"), "first-token-cells")
+        self.assert_red(stated("in 29 of 42", "in 28 of 42"), "first-token-behind-cells")
+        self.assert_red(stated("in 29 of 42", "in 29 of 41"), "first-token-cells")
         self.assert_red(stated("up to 3.5x slower", "up to 3.6x slower"), "first-token-max")
 
     def test_a_changed_gap_number_fails_even_though_it_was_declared(self):

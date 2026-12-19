@@ -95,27 +95,18 @@ engines = [
   { framework = "llamacpp", backend = "rocm" },
 ]
 
-# The large rows. The same-backend pair is poot ROCm <-> llama.cpp ROCm (HIP, benchmarks/nix/llamacpp-hip.nix); the
-# llama.cpp Vulkan cell stays as an extra whose poot Vulkan twin is a not-run gap below.
+# The large rows: all five Strix Halo engines (same-backend pairs: poot Vulkan <-> llama.cpp Vulkan,
+# poot ROCm <-> llama.cpp ROCm HIP; plus poot wgpu).
 [[group]]
 machine = "strix-halo"
 scenario = "decode-curve-large"
-models = ["qwen4-35b-a3b-q6"]
-engines = [
-  { framework = "poot", backend = "rocm" },
-  { framework = "llamacpp", backend = "rocm" },
-  { framework = "llamacpp", backend = "vulkan" },
-]
-
-[[group]]
-machine = "strix-halo"
-scenario = "decode-curve-large"
-status = "not-run"
-reason = "refused at plan time: per_layer_token_embd.weight (20.27 GiB Q8_0) is hosted off-device, then output.weight ([248320, 2048] Q8_0, 4322754592 bits) exceeds the 4294967295-bit limit the SPIR-V kernels address (PackedSourceAddressing)"
 models = ["qwen4-35b-a3b-q6"]
 engines = [
   { framework = "poot", backend = "wgpu" },
   { framework = "poot", backend = "vulkan" },
+  { framework = "poot", backend = "rocm" },
+  { framework = "llamacpp", backend = "vulkan" },
+  { framework = "llamacpp", backend = "rocm" },
 ]
 
 # ----------------------------------------------------------------------------------------------

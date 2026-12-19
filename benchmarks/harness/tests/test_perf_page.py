@@ -514,10 +514,9 @@ class NotRunGapsTests(unittest.TestCase):
         self.assertEqual((gap["backend"], gap["series"]), ("cuda", "transformers (CUDA)"))
         self.assertIn("SDPA", gap["reason"])
 
-    def test_the_qwen4_35b_a3b_poot_vulkan_gap_states_the_refusal(self):
-        gaps = perf_page.not_run_cells()["amd-radeon-8060s-graphics"]
-        (gap,) = [g for g in gaps if (g["model"], g["series"]) == ("qwen4-35b-a3b-q6", "poot (Vulkan)")]
-        self.assertIn("PackedSourceAddressing", gap["reason"])
+    def test_strix_halo_has_no_not_run_gaps_after_qwen4_spirv_promotion(self):
+        gaps = perf_page.not_run_cells().get("amd-radeon-8060s-graphics", [])
+        self.assertEqual(gaps, [])
 
     def test_hardware_and_models_outside_the_grid_are_filtered_out(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as bank_dir:
