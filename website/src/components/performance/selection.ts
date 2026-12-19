@@ -143,12 +143,13 @@ export function serveTop(lines: ServeLine[], scale: number): number {
   return niceMax(Math.max(...lines.flatMap((l) => l.points.map((p) => p.stat.max))) * scale);
 }
 
-// Every series of a serve chart at one concurrency, in the order of the legend; a series with no point there reads "no data".
+// Every series of a serve chart at one concurrency, ordered top-to-bottom to match the chart (highest value first, ties in
+// series order, missing or non-finite values at the bottom as "no data").
 export function serveRowsAt(lines: ServeLine[], concurrency: number, unit: Unit): TipRow[] {
-  return lines.map((l) => {
-    const p = l.points.find((q) => q.concurrency === concurrency);
-    return { id: l.id, label: l.label, value: p ? `${num(p.stat.median, unit)} ${unit.suffix}` : NO_DATA };
-  });
+  return sortTipRows(
+    lines.map((l) => ({ id: l.id, label: l.label, raw: l.points.find((q) => q.concurrency === concurrency)?.stat.median })),
+    unit,
+  );
 }
 
 export type Line = { id: string; label: string; verified: boolean; points: { isl: number; stat: Stat; point: Point }[] };
@@ -238,10 +239,28 @@ export type TipRow = { id: string; label: string; value: string };
 
 export const NO_DATA = "no data";
 
-// Every series of the chart at one input length, in the order of the legend (the order of `lines`).
+// Order tooltip rows top-to-bottom to match the chart's upward y axis: highest finite value first, preserving original
+// series order on exact ties and placing missing or non-finite values at the bottom.
+function sortTipRows(entries: { id: string; label: string; raw?: number }[], unit: Unit): TipRow[] {
+  return entries
+    .map((entry, index) => ({ entry, index, finite: entry.raw !== undefined && Number.isFinite(entry.raw) }))
+    .sort((a, b) => {
+      if (a.finite !== b.finite) return a.finite ? -1 : 1;
+      if (a.finite && b.finite && a.entry.raw !== b.entry.raw) return b.entry.raw! - a.entry.raw!;
+      return a.index - b.index;
+    })
+    .map(({ entry, finite }) => ({
+      id: entry.id,
+      label: entry.label,
+      value: finite ? `${num(entry.raw!, unit)} ${unit.suffix}` : NO_DATA,
+    }));
+}
+
+// Every series of the chart at one input length, ordered top-to-bottom to match the chart (highest value first, ties in
+// series order, missing or non-finite values at the bottom as "no data").
 export function rowsAt(lines: Line[], isl: number, unit: Unit): TipRow[] {
-  return lines.map((l) => {
-    const p = l.points.find((q) => q.isl === isl);
-    return { id: l.id, label: l.label, value: p ? `${num(p.stat.median, unit)} ${unit.suffix}` : NO_DATA };
-  });
+  return sortTipRows(
+    lines.map((l) => ({ id: l.id, label: l.label, raw: l.points.find((q) => q.isl === isl)?.stat.median })),
+    unit,
+  );
 }

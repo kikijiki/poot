@@ -303,22 +303,122 @@ describe("series colours", () => {
 describe("tooltip rows", () => {
   const lines = seriesLines(selectPoints(strix, { hw: strix.id, model: "m1" }), "decode_tok_s");
 
-  test("every series is listed in legend order with the chart's metric and unit", () => {
-    const rows = Object.fromEntries(rowsAt(lines, 128, TOK_S).map((r) => [r.id, r.value]));
-    expect(rows).toEqual({ "poot ptx": "100.0 tok/s", "poot vulkan": "80.0 tok/s", "llamacpp cuda": "150.0 tok/s" });
-    expect(rowsAt(lines, 128, TOK_S).map((r) => r.id)).toEqual(lines.map((l) => l.id));
+  test("rows match visual top-to-bottom order on the chart at the hovered x", () => {
+    const at128 = rowsAt(lines, 128, TOK_S);
+    expect(at128.map((r) => [r.id, r.value])).toEqual([
+      ["llamacpp cuda", "150.0 tok/s"],
+      ["poot ptx", "100.0 tok/s"],
+      ["poot vulkan", "80.0 tok/s"],
+    ]);
   });
 
-  test("a series with no point at the x reads no data", () => {
+  test("series declared as [47.5, 33.3, 38.1] render in visual order [47.5, 38.1, 33.3]", () => {
+    const pts = [
+      point({ framework: "llamacpp", backend: "vulkan", model: "q", isl: 8192, decode: 47.5 }),
+      point({ framework: "poot", backend: "rocm", model: "q", isl: 8192, decode: 33.3 }),
+      point({ framework: "llamacpp", backend: "rocm", model: "q", isl: 8192, decode: 38.1 }),
+    ];
+    const declared = seriesLines(pts, "decode_tok_s");
+    expect(declared.map((l) => l.id)).toEqual(["llamacpp vulkan", "poot rocm", "llamacpp rocm"]);
+    expect(rowsAt(declared, 8192, TOK_S).map((r) => [r.id, r.value])).toEqual([
+      ["llamacpp vulkan", "47.5 tok/s"],
+      ["llamacpp rocm", "38.1 tok/s"],
+      ["poot rocm", "33.3 tok/s"],
+    ]);
+  });
+
+  test("latency charts also sort descending to match their upward y axis", () => {
+    const pts = [
+      point({ framework: "poot", backend: "vulkan", model: "q", isl: 128, extra: { metrics: { ttft_ms: stat(12.34) } } }),
+      point({ framework: "poot", backend: "rocm", model: "q", isl: 128, extra: { metrics: { ttft_ms: stat(45.6) } } }),
+      point({ framework: "llamacpp", backend: "rocm", model: "q", isl: 128, extra: { metrics: { ttft_ms: stat(25.0) } } }),
+    ];
+    const ms = seriesLines(pts, "ttft_ms");
+    expect(rowsAt(ms, 128, MS).map((r) => [r.id, r.value])).toEqual([
+      ["poot rocm", "45.6 ms"],
+      ["llamacpp rocm", "25.0 ms"],
+      ["poot vulkan", "12.3 ms"],
+    ]);
+  });
+
+  test("missing and non-finite values sit at the bottom in series order, while zero is finite", () => {
     const at8192 = rowsAt(lines, 8192, TOK_S);
-    expect(at8192.map((r) => r.id)).toEqual(lines.map((l) => l.id));
-    expect(at8192.find((r) => r.id === "poot vulkan")?.value).toBe(NO_DATA);
-    expect(at8192.find((r) => r.id === "poot ptx")?.value).toBe("50.0 tok/s");
+    expect(at8192.map((r) => [r.id, r.value])).toEqual([
+      ["llamacpp cuda", "100.0 tok/s"],
+      ["poot ptx", "50.0 tok/s"],
+      ["poot vulkan", NO_DATA],
+    ]);
+
+    const edge = seriesLines(
+      [
+        point({ framework: "poot", backend: "vulkan", model: "e", isl: 128, extra: { metrics: { decode_tok_s: stat(Number.NaN) } } }),
+        point({ framework: "llamacpp", backend: "vulkan", model: "e", isl: 128, extra: { metrics: { decode_tok_s: stat(0) } } }),
+        point({ framework: "poot", backend: "rocm", model: "e", isl: 128, extra: { metrics: { decode_tok_s: stat(Number.POSITIVE_INFINITY) } } }),
+        point({ framework: "llamacpp", backend: "rocm", model: "e", isl: 128, extra: { metrics: { decode_tok_s: stat(15) } } }),
+        point({ framework: "poot", backend: "ptx", model: "e", isl: 512, extra: { metrics: { decode_tok_s: stat(99) } } }),
+      ],
+      "decode_tok_s",
+    );
+    expect(rowsAt(edge, 128, TOK_S).map((r) => [r.id, r.value])).toEqual([
+      ["llamacpp rocm", "15.0 tok/s"],
+      ["llamacpp vulkan", "0.0 tok/s"],
+      ["poot vulkan", NO_DATA],
+      ["poot rocm", NO_DATA],
+      ["poot ptx", NO_DATA],
+    ]);
   });
 
-  test("the value is formatted with the unit it is given", () => {
-    const ms = seriesLines([poot("m1", 128, 100, undefined, { metrics: { ttft_ms: stat(12.34) } })], "ttft_ms");
-    expect(rowsAt(ms, 128, MS)[0].value).toBe("12.3 ms");
+  test("exact ties preserve original series order and crossing lines flip order per x", () => {
+    const pts = [
+      point({ framework: "poot", backend: "vulkan", model: "c", isl: 128, decode: 50 }),
+      point({ framework: "llamacpp", backend: "vulkan", model: "c", isl: 128, decode: 80 }),
+      point({ framework: "poot", backend: "rocm", model: "c", isl: 128, decode: 50 }),
+      point({ framework: "poot", backend: "vulkan", model: "c", isl: 8192, decode: 90 }),
+      point({ framework: "llamacpp", backend: "vulkan", model: "c", isl: 8192, decode: 40 }),
+      point({ framework: "poot", backend: "rocm", model: "c", isl: 8192, decode: 60 }),
+    ];
+    const crossed = seriesLines(pts, "decode_tok_s");
+    expect(rowsAt(crossed, 128, TOK_S).map((r) => r.id)).toEqual(["llamacpp vulkan", "poot vulkan", "poot rocm"]);
+    expect(rowsAt(crossed, 8192, TOK_S).map((r) => r.id)).toEqual(["poot vulkan", "poot rocm", "llamacpp vulkan"]);
+  });
+
+  test("every line and serve chart in the committed data lists tooltip rows in descending value order", () => {
+    const committed = data as unknown as PerformanceData;
+    for (const h of committed.hardware) {
+      const models = [...new Set(h.points.filter((p) => p.latest).map((p) => p.model))];
+      for (const model of models) {
+        const pts = selectPoints(h, { hw: h.id, model });
+        for (const m of CHART_METRICS.filter((c) => !c.wholeRun)) {
+          const ls = seriesLines(pts, m.key);
+          const isls = [...new Set(ls.flatMap((l) => l.points.map((p) => p.isl)))];
+          for (const isl of isls) {
+            const vals = rowsAt(ls, isl, TOK_S).map((r) => ls.find((l) => l.id === r.id)?.points.find((p) => p.isl === isl)?.stat.median);
+            const firstMissing = vals.findIndex((v) => v === undefined || !Number.isFinite(v));
+            const finite = firstMissing < 0 ? vals : vals.slice(0, firstMissing);
+            const tail = firstMissing < 0 ? [] : vals.slice(firstMissing);
+            expect(tail.every((v) => v === undefined || !Number.isFinite(v))).toBe(true);
+            for (let i = 1; i < finite.length; i++) {
+              expect(finite[i - 1]!).toBeGreaterThanOrEqual(finite[i]!);
+            }
+          }
+        }
+        const spts = selectServePoints(h, { hw: h.id, model });
+        for (const key of ["output_tok_s", "ttft_ms", "tpot_ms"] as const) {
+          const sls = serveLines(spts, key);
+          const concs = [...new Set(sls.flatMap((l) => l.points.map((p) => p.concurrency)))];
+          for (const c of concs) {
+            const vals = serveRowsAt(sls, c, TOK_S).map((r) => sls.find((l) => l.id === r.id)?.points.find((p) => p.concurrency === c)?.stat.median);
+            const firstMissing = vals.findIndex((v) => v === undefined || !Number.isFinite(v));
+            const finite = firstMissing < 0 ? vals : vals.slice(0, firstMissing);
+            const tail = firstMissing < 0 ? [] : vals.slice(firstMissing);
+            expect(tail.every((v) => v === undefined || !Number.isFinite(v))).toBe(true);
+            for (let i = 1; i < finite.length; i++) {
+              expect(finite[i - 1]!).toBeGreaterThanOrEqual(finite[i]!);
+            }
+          }
+        }
+      }
+    }
   });
 });
 
@@ -403,9 +503,32 @@ describe("serve-throughput points", () => {
     expect(lines[1].points.map((p) => p.concurrency)).toEqual([1, 4]);
   });
 
-  test("a concurrency one series lacks reads no data in its tooltip", () => {
+  test("serve tooltip rows match visual top-to-bottom order at each concurrency, with missing series at the bottom", () => {
     const lines = serveLines(selectServePoints(served, side), "output_tok_s");
-    expect(serveRowsAt(lines, 16, TOK_S).map((r) => r.value)).toEqual(["900.0 tok/s", NO_DATA]);
+    expect(serveRowsAt(lines, 1, TOK_S).map((r) => [r.id, r.value])).toEqual([
+      ["llamacpp ptx", "150.0 tok/s"],
+      ["poot ptx", "120.0 tok/s"],
+    ]);
+    expect(serveRowsAt(lines, 4, TOK_S).map((r) => [r.id, r.value])).toEqual([
+      ["poot ptx", "400.0 tok/s"],
+      ["llamacpp ptx", "300.0 tok/s"],
+    ]);
+    expect(serveRowsAt(lines, 16, TOK_S).map((r) => [r.id, r.value])).toEqual([
+      ["poot ptx", "900.0 tok/s"],
+      ["llamacpp ptx", NO_DATA],
+    ]);
+
+    const lat = serveLines(
+      [
+        serve("m1", "poot", 4, 400, { metrics: { ttft_ms: stat(18.5) } }),
+        serve("m1", "llamacpp", 4, 300, { metrics: { ttft_ms: stat(42.0) } }),
+      ],
+      "ttft_ms",
+    );
+    expect(serveRowsAt(lat, 4, MS).map((r) => [r.id, r.value])).toEqual([
+      ["llamacpp ptx", "42.0 ms"],
+      ["poot ptx", "18.5 ms"],
+    ]);
   });
 
   test("a metric no serve point carries has no line", () => {
