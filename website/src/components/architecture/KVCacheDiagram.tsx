@@ -1,199 +1,479 @@
-import React, { useState } from 'react';
+import React, { useState } from "react";
+import styles from "./architecture.module.css";
 
-type Mode = 'fixed' | 'paged';
+type Mode = "fixed" | "paged";
 
-const MAX_SEQ = 16;         // visual capacity
-const ACTUAL_TOKENS = 6;    // tokens currently in cache
-const BLOCK_SIZE = 4;       // paged: tokens per block
-const N_BLOCKS_POOL = 6;    // paged: total blocks in pool
-const CELL_W = 28, CELL_H = 28;
-
-// Colors
-const C_FILLED  = { fill: '#cce5ff', stroke: '#007bff' };
-const C_MASKED  = { fill: '#f8f9fa', stroke: '#dee2e6' };
-const C_BLOCK   = { fill: '#cce5ff', stroke: '#007bff' };
-const C_FREE    = { fill: '#f8f9fa', stroke: '#dee2e6' };
-const C_SHARED  = { fill: '#d4edda', stroke: '#28a745' };  // shared prefix block
-
-// Fixed: left-to-right fill, right tail masked
-// Paged: pool of blocks, block table for a sequence
+const MAX_SEQ = 16;
+const ACTUAL_TOKENS = 6;
+const BLOCK_SIZE = 4;
+const N_BLOCKS_POOL = 6;
+const CELL_W = 30;
+const CELL_H = 30;
+const CELL_GAP = 4;
+const FONT = "var(--ifm-font-family-monospace)";
 
 export default function KVCacheDiagram(): React.ReactElement {
-  const [mode, setMode] = useState<Mode>('fixed');
+  const [mode, setMode] = useState<Mode>("fixed");
 
   return (
-    <div style={{ margin: '1.5rem 0' }}>
-      <div style={{ display: 'flex', gap: '0.5rem', justifyContent: 'center', marginBottom: '1rem' }}>
-        {(['fixed', 'paged'] as Mode[]).map(m => (
-          <button key={m}
+    <div className={styles.diagramCard}>
+      <div className={styles.controlRow}>
+        {(["fixed", "paged"] as Mode[]).map((m) => (
+          <button
+            key={m}
+            type="button"
             onClick={() => setMode(m)}
-            style={{
-              padding: '5px 18px', borderRadius: 6, fontSize: '0.85rem', cursor: 'pointer',
-              border: mode === m ? '2px solid var(--ifm-color-primary)' : '1px solid var(--ifm-color-emphasis-300)',
-              background: mode === m ? 'color-mix(in srgb, var(--ifm-color-primary) 10%, transparent)' : 'transparent',
-              fontWeight: mode === m ? 700 : 400,
-              color: mode === m ? 'var(--ifm-color-primary)' : 'var(--ifm-font-color-base)',
-            }}
+            className={`${styles.neoBtn} ${mode === m ? styles.neoBtnActive : ""}`}
           >
-            {m === 'fixed' ? 'Fixed-capacity + masking' : 'Paged KV cache'}
+            {m === "fixed" ? "Fixed-capacity + masking" : "Paged KV cache"}
           </button>
         ))}
       </div>
 
-      {mode === 'fixed' ? <FixedView /> : <PagedView />}
+      {mode === "fixed" ? <FixedView /> : <PagedView />}
     </div>
   );
 }
 
-function FixedView() {
-  const [showMask, setShowMask] = useState(false);
-  const W = MAX_SEQ * (CELL_W + 2) + 40;
+function FixedView(): React.ReactElement {
+  const PAD_X = 20;
+  const STEP = CELL_W + CELL_GAP;
+  const W = PAD_X * 2 + MAX_SEQ * STEP - CELL_GAP + 4;
+  const H = 166;
+  const filledEnd = PAD_X + ACTUAL_TOKENS * STEP - CELL_GAP;
+  const emptyStart = PAD_X + ACTUAL_TOKENS * STEP;
+  const totalEnd = PAD_X + MAX_SEQ * STEP - CELL_GAP;
 
   return (
     <div>
-      <svg role="img" aria-label="Fixed-capacity K/V allocation: a pre-allocated bar of cap positions" width={W} height={160} viewBox={`0 0 ${W} 160`} style={{ display: 'block', margin: '0 auto', maxWidth: '100%' }}>
-        {/* Allocation bar */}
-        <text x={W / 2} y={18} textAnchor="middle" fontSize={11} fontWeight={600} fill="var(--ifm-color-emphasis-700)">
+      <svg
+        role="img"
+        aria-label="Fixed-capacity K/V allocation: a pre-allocated bar of cap positions"
+        viewBox={`0 0 ${W} ${H}`}
+        style={{
+          display: "block",
+          margin: "0 auto",
+          width: "100%",
+          maxWidth: W,
+          height: "auto",
+        }}
+      >
+        <text
+          x={W / 2}
+          y={18}
+          textAnchor="middle"
+          fontFamily={FONT}
+          fontSize={11.5}
+          fontWeight={700}
+          fill="#111111"
+        >
           K/V allocation: cap = {MAX_SEQ} positions (pre-allocated)
         </text>
         {Array.from({ length: MAX_SEQ }).map((_, i) => {
-          const x = 20 + i * (CELL_W + 2);
+          const x = PAD_X + i * STEP;
           const filled = i < ACTUAL_TOKENS;
-          const col = filled ? C_FILLED : C_MASKED;
           return (
             <g key={i}>
-              <rect x={x} y={28} width={CELL_W} height={CELL_H} rx={4}
-                fill={col.fill} stroke={col.stroke} strokeWidth={1.5} />
+              <rect
+                x={x + 2}
+                y={28 + 2}
+                width={CELL_W}
+                height={CELL_H}
+                rx={5}
+                fill="#111111"
+              />
+              <rect
+                x={x}
+                y={28}
+                width={CELL_W}
+                height={CELL_H}
+                rx={5}
+                fill={filled ? "#9be7ff" : "#ffffff"}
+                stroke="#111111"
+                strokeWidth={2}
+              />
               {filled && (
-                <text x={x + CELL_W / 2} y={28 + CELL_H / 2 + 4} textAnchor="middle" fontSize={9} fill="#004085">{i}</text>
+                <text
+                  x={x + CELL_W / 2}
+                  y={28 + CELL_H / 2 + 4}
+                  textAnchor="middle"
+                  fontFamily={FONT}
+                  fontSize={10.5}
+                  fontWeight={700}
+                  fill="#111111"
+                >
+                  {i}
+                </text>
               )}
             </g>
           );
         })}
 
-        {/* Labels */}
-        <text x={20 + (ACTUAL_TOKENS - 1) * (CELL_W + 2) / 2 + ACTUAL_TOKENS * (CELL_W + 2) / 2} y={75} textAnchor="middle" fontSize={10} fill="#004085">
+        {/* Range markers */}
+        <line
+          x1={PAD_X}
+          y1={70}
+          x2={filledEnd}
+          y2={70}
+          stroke="#111111"
+          strokeWidth={2.5}
+        />
+        <line
+          x1={emptyStart}
+          y1={70}
+          x2={totalEnd}
+          y2={70}
+          stroke="#333333"
+          strokeWidth={2}
+          strokeDasharray="4 3"
+        />
+        <text
+          x={(PAD_X + filledEnd) / 2}
+          y={85}
+          textAnchor="middle"
+          fontFamily={FONT}
+          fontSize={10.5}
+          fontWeight={700}
+          fill="#111111"
+        >
           {ACTUAL_TOKENS} filled
         </text>
-        <text x={20 + ACTUAL_TOKENS * (CELL_W + 2) + (MAX_SEQ - ACTUAL_TOKENS) * (CELL_W + 2) / 2} y={75} textAnchor="middle" fontSize={10} fill="#6c757d">
+        <text
+          x={(emptyStart + totalEnd) / 2}
+          y={85}
+          textAnchor="middle"
+          fontFamily={FONT}
+          fontSize={10.5}
+          fill="#333333"
+        >
           {MAX_SEQ - ACTUAL_TOKENS} empty (still allocated)
         </text>
 
-        {/* Brace: filled region */}
-        <line x1={20} y1={68} x2={20 + ACTUAL_TOKENS * (CELL_W + 2) - 2} y2={68} stroke="#007bff" strokeWidth={1.5} />
-        <line x1={20 + ACTUAL_TOKENS * (CELL_W + 2)} y1={68} x2={20 + MAX_SEQ * (CELL_W + 2) - 2} y2={68} stroke="#adb5bd" strokeWidth={1.5} strokeDasharray="3 2" />
-
         {/* Mask row */}
-        <text x={W / 2} y={96} textAnchor="middle" fontSize={11} fontWeight={600} fill="var(--ifm-color-emphasis-700)">
-          Additive mask: positions after pos get a large negative value before softmax
+        <text
+          x={W / 2}
+          y={112}
+          textAnchor="middle"
+          fontFamily={FONT}
+          fontSize={11}
+          fontWeight={700}
+          fill="#111111"
+        >
+          Additive mask: positions past pos receive -inf before softmax
         </text>
         {Array.from({ length: MAX_SEQ }).map((_, i) => {
-          const x = 20 + i * (CELL_W + 2);
+          const x = PAD_X + i * STEP;
           const valid = i < ACTUAL_TOKENS;
           return (
             <g key={i}>
-              <rect x={x} y={104} width={CELL_W} height={CELL_H} rx={4}
-                fill={valid ? '#d4edda' : '#fce8e8'} stroke={valid ? '#28a745' : '#dc3545'} strokeWidth={1.5} />
-              <text x={x + CELL_W / 2} y={104 + CELL_H / 2 + 4} textAnchor="middle" fontSize={9}
-                fill={valid ? '#155724' : '#721c24'}>
-                {valid ? '0' : '-inf'}
+              <rect
+                x={x + 2}
+                y={122 + 2}
+                width={CELL_W}
+                height={CELL_H}
+                rx={5}
+                fill="#111111"
+              />
+              <rect
+                x={x}
+                y={122}
+                width={CELL_W}
+                height={CELL_H}
+                rx={5}
+                fill={valid ? "#c4f1a4" : "#ffb3c7"}
+                stroke="#111111"
+                strokeWidth={2}
+              />
+              <text
+                x={x + CELL_W / 2}
+                y={122 + CELL_H / 2 + 4}
+                textAnchor="middle"
+                fontFamily={FONT}
+                fontSize={9.5}
+                fontWeight={700}
+                fill="#111111"
+              >
+                {valid ? "0" : "-inf"}
               </text>
             </g>
           );
         })}
-        <text x={W / 2} y={152} textAnchor="middle" fontSize={10} fill="var(--ifm-color-emphasis-600)">
-          Grid dimensions are constant, the same every token, so one CUDA graph serves all positions
-        </text>
       </svg>
+
+      <div className={styles.diagramFooter}>
+        Grid dimensions are constant every token, so one captured graph serves
+        all positions.
+      </div>
     </div>
   );
 }
 
-function PagedView() {
-  // Pool: 6 blocks (0-5). Seq A uses blocks 0,1 (8 tokens). Seq B shares block 0 (prefix) + uses block 2.
+function PagedView(): React.ReactElement {
   const blocks = [
-    { id: 0, label: 'Block 0', style: C_SHARED, note: 'shared prefix' },
-    { id: 1, label: 'Block 1', style: C_BLOCK,  note: 'seq A' },
-    { id: 2, label: 'Block 2', style: C_BLOCK,  note: 'seq B' },
-    { id: 3, label: 'Block 3', style: C_FREE,   note: 'free' },
-    { id: 4, label: 'Block 4', style: C_FREE,   note: 'free' },
-    { id: 5, label: 'Block 5', style: C_FREE,   note: 'free' },
+    { id: 0, label: "Block 0", fill: "#c4f1a4", note: "shared prefix" },
+    { id: 1, label: "Block 1", fill: "#9be7ff", note: "seq A" },
+    { id: 2, label: "Block 2", fill: "#d3b8ff", note: "seq B" },
+    { id: 3, label: "Block 3", fill: "#ffffff", note: "free" },
+    { id: 4, label: "Block 4", fill: "#ffffff", note: "free" },
+    { id: 5, label: "Block 5", fill: "#ffffff", note: "free" },
   ];
-  const BW = 90, BH = 52, PAD = 16;
-  const W = N_BLOCKS_POOL * (BW + 8) + PAD * 2 + 10;
+  const BW = 88;
+  const BH = 54;
+  const GAP = 10;
+  const PAD = 18;
+  const W = N_BLOCKS_POOL * (BW + GAP) - GAP + PAD * 2 + 4;
+  const H = 224;
 
   return (
     <div>
-      <svg role="img" aria-label="Paged K/V: a shared block pool with per-sequence block tables" width={W} height={240} viewBox={`0 0 ${W} 240`} style={{ display: 'block', margin: '0 auto', maxWidth: '100%' }}>
-        {/* Pool */}
-        <text x={W / 2} y={18} textAnchor="middle" fontSize={11} fontWeight={600} fill="var(--ifm-color-emphasis-700)">
+      <svg
+        role="img"
+        aria-label="Paged K/V: a shared block pool with per-sequence block tables"
+        viewBox={`0 0 ${W} ${H}`}
+        style={{
+          display: "block",
+          margin: "0 auto",
+          width: "100%",
+          maxWidth: W,
+          height: "auto",
+        }}
+      >
+        <defs>
+          <marker
+            id="kvArrow"
+            viewBox="0 0 10 10"
+            refX="9"
+            refY="5"
+            markerWidth="5"
+            markerHeight="5"
+            orient="auto"
+          >
+            <path d="M0 0 L10 5 L0 10 z" fill="#111111" />
+          </marker>
+        </defs>
+
+        <text
+          x={W / 2}
+          y={18}
+          textAnchor="middle"
+          fontFamily={FONT}
+          fontSize={11.5}
+          fontWeight={700}
+          fill="#111111"
+        >
           Shared block pool: {BLOCK_SIZE} tokens/block
         </text>
         {blocks.map((b, i) => {
-          const x = PAD + i * (BW + 8);
+          const x = PAD + i * (BW + GAP);
           return (
             <g key={b.id}>
-              <rect x={x} y={26} width={BW} height={BH} rx={6} fill={b.style.fill} stroke={b.style.stroke} strokeWidth={1.5} />
-              <text x={x + BW / 2} y={26 + BH / 2 - 5} textAnchor="middle" fontSize={10} fontWeight={600} fill="#383d41">{b.label}</text>
-              <text x={x + BW / 2} y={26 + BH / 2 + 10} textAnchor="middle" fontSize={9} fill="#6c757d">{b.note}</text>
+              <rect
+                x={x + 3}
+                y={28 + 3}
+                width={BW}
+                height={BH}
+                rx={7}
+                fill="#111111"
+              />
+              <rect
+                x={x}
+                y={28}
+                width={BW}
+                height={BH}
+                rx={7}
+                fill={b.fill}
+                stroke="#111111"
+                strokeWidth={2.2}
+              />
+              <text
+                x={x + BW / 2}
+                y={28 + BH / 2 - 5}
+                textAnchor="middle"
+                fontFamily={FONT}
+                fontSize={10.5}
+                fontWeight={700}
+                fill="#111111"
+              >
+                {b.label}
+              </text>
+              <text
+                x={x + BW / 2}
+                y={28 + BH / 2 + 11}
+                textAnchor="middle"
+                fontFamily={FONT}
+                fontSize={9.5}
+                fill="#222222"
+              >
+                {b.note}
+              </text>
             </g>
           );
         })}
 
         {/* Seq A block table */}
-        <text x={PAD + 25} y={102} fontSize={10} fontWeight={700} fill="var(--ifm-color-emphasis-700)">Seq A block table:</text>
-        {[0, 1].map((logicalIdx, i) => {
-          const physBlock = [0, 1][i];
-          const x = PAD + 120 + i * 70;
+        <text
+          x={PAD + 14}
+          y={128}
+          fontFamily={FONT}
+          fontSize={10.5}
+          fontWeight={700}
+          fill="#111111"
+        >
+          Seq A table:
+        </text>
+        {[0, 1].map((physBlock, i) => {
+          const x = PAD + 116 + i * 80;
+          const targetX = PAD + physBlock * (BW + GAP) + BW / 2;
           return (
-            <g key={logicalIdx}>
-              <rect x={x} y={110} width={60} height={26} rx={4} fill="#e9ecef" stroke="#adb5bd" strokeWidth={1} />
-              <text x={x + 30} y={128} textAnchor="middle" fontSize={10} fill="#383d41">-&gt; blk {physBlock}</text>
-              {/* arrow to pool */}
-              <line x1={x + 30} y1={110}
-                x2={PAD + physBlock * (BW + 8) + BW / 2}
-                y2={26 + BH + 2}
-                stroke={physBlock === 0 ? C_SHARED.stroke : C_BLOCK.stroke}
-                strokeWidth={1.5} strokeDasharray="3 2"
+            <g key={physBlock}>
+              <line
+                x1={x + 34}
+                y1={109}
+                x2={targetX}
+                y2={28 + BH + 5}
+                stroke="#111111"
+                strokeWidth={1.8}
+                strokeDasharray="4 3"
                 markerEnd="url(#kvArrow)"
               />
+              <rect
+                x={x + 2.5}
+                y={110 + 2.5}
+                width={68}
+                height={28}
+                rx={5}
+                fill="#111111"
+              />
+              <rect
+                x={x}
+                y={110}
+                width={68}
+                height={28}
+                rx={5}
+                fill="#ffe066"
+                stroke="#111111"
+                strokeWidth={2}
+              />
+              <text
+                x={x + 34}
+                y={128}
+                textAnchor="middle"
+                fontFamily={FONT}
+                fontSize={10}
+                fontWeight={700}
+                fill="#111111"
+              >
+                -&gt; blk {physBlock}
+              </text>
             </g>
           );
         })}
 
         {/* Seq B block table */}
-        <text x={PAD + 25} y={154} fontSize={10} fontWeight={700} fill="var(--ifm-color-emphasis-700)">Seq B block table:</text>
+        <text
+          x={PAD + 14}
+          y={184}
+          fontFamily={FONT}
+          fontSize={10.5}
+          fontWeight={700}
+          fill="#111111"
+        >
+          Seq B table:
+        </text>
         {[0, 2].map((physBlock, i) => {
-          const x = PAD + 120 + i * 70;
+          const x = PAD + 116 + i * 80;
+          const targetX = PAD + physBlock * (BW + GAP) + BW / 2;
           return (
-            <g key={i}>
-              <rect x={x} y={162} width={60} height={26} rx={4} fill="#e9ecef" stroke="#adb5bd" strokeWidth={1} />
-              <text x={x + 30} y={180} textAnchor="middle" fontSize={10} fill="#383d41">-&gt; blk {physBlock}</text>
-              <line x1={x + 30} y1={162}
-                x2={PAD + physBlock * (BW + 8) + BW / 2}
-                y2={26 + BH + 2}
-                stroke={physBlock === 0 ? C_SHARED.stroke : C_BLOCK.stroke}
-                strokeWidth={1.5} strokeDasharray="3 2"
+            <g key={physBlock}>
+              <line
+                x1={x + 34}
+                y1={165}
+                x2={targetX}
+                y2={28 + BH + 5}
+                stroke="#111111"
+                strokeWidth={1.8}
+                strokeDasharray="4 3"
                 markerEnd="url(#kvArrow)"
               />
+              <rect
+                x={x + 2.5}
+                y={166 + 2.5}
+                width={68}
+                height={28}
+                rx={5}
+                fill="#111111"
+              />
+              <rect
+                x={x}
+                y={166}
+                width={68}
+                height={28}
+                rx={5}
+                fill="#ffe066"
+                stroke="#111111"
+                strokeWidth={2}
+              />
+              <text
+                x={x + 34}
+                y={184}
+                textAnchor="middle"
+                fontFamily={FONT}
+                fontSize={10}
+                fontWeight={700}
+                fill="#111111"
+              >
+                -&gt; blk {physBlock}
+              </text>
             </g>
           );
         })}
 
-        {/* Shared block label */}
-        <text x={PAD + 0 * (BW + 8) + BW / 2} y={210} textAnchor="middle" fontSize={9} fill={C_SHARED.stroke} fontWeight={600}>shared</text>
-        <text x={PAD + 0 * (BW + 8) + BW / 2} y={221} textAnchor="middle" fontSize={9} fill={C_SHARED.stroke}>prefix cache</text>
-
-        <text x={W / 2} y={238} textAnchor="middle" fontSize={10} fill="var(--ifm-color-emphasis-600)">
-          Freed blocks return to the pool immediately, so memory scales with actual usage
+        {/* Shared prefix badge */}
+        <rect
+          x={PAD + 306 + 2.5}
+          y={140 + 2.5}
+          width={254}
+          height={46}
+          rx={7}
+          fill="#111111"
+        />
+        <rect
+          x={PAD + 306}
+          y={140}
+          width={254}
+          height={46}
+          rx={7}
+          fill="#c4f1a4"
+          stroke="#111111"
+          strokeWidth={2}
+        />
+        <text
+          x={PAD + 433}
+          y={160}
+          textAnchor="middle"
+          fontFamily={FONT}
+          fontSize={10.5}
+          fontWeight={700}
+          fill="#111111"
+        >
+          Block 0 shared across Seq A &amp; B
         </text>
-
-        <defs>
-          <marker id="kvArrow" markerWidth="6" markerHeight="5" refX="6" refY="2.5" orient="auto">
-            <polygon points="0 0, 6 2.5, 0 5" fill="#adb5bd" />
-          </marker>
-        </defs>
+        <text
+          x={PAD + 433}
+          y={176}
+          textAnchor="middle"
+          fontFamily={FONT}
+          fontSize={9.5}
+          fill="#222222"
+        >
+          zero duplicate prefix KV memory
+        </text>
       </svg>
+
+      <div className={styles.diagramFooter}>
+        Freed blocks return to the pool immediately, so memory scales with
+        actual usage.
+      </div>
     </div>
   );
 }

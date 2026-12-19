@@ -1,24 +1,157 @@
-/* Pipeline diagram */
+/* Neo-brutalist architecture diagrams and interactive widgets (matching website/diagrams/*.svg) */
 
-.pipelineWrap {
-  margin: 2rem 0;
-  font-size: 0.875rem;
+.diagramCard {
+  margin: 1.75rem 0;
+  padding: 1.25rem 1.35rem;
+  background: #fff6d6;
+  color: #111111;
+  border: 2.5px solid #111111;
+  border-radius: 12px;
+  box-shadow: 6px 6px 0 #111111;
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.85rem;
+  box-sizing: border-box;
+  max-width: 100%;
 }
 
-.pipelineTitle {
-  text-align: center;
-  font-size: 0.75rem;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--ifm-color-emphasis-600);
+.diagramHeader {
   margin-bottom: 1rem;
 }
+
+.diagramHeaderCenter {
+  margin-bottom: 1rem;
+  text-align: center;
+}
+
+.diagramTitle {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: #111111;
+  line-height: 1.3;
+}
+
+.diagramSubtitle {
+  font-size: 0.78rem;
+  color: #333333;
+  margin-top: 0.2rem;
+  line-height: 1.4;
+}
+
+.diagramFooter {
+  font-size: 0.74rem;
+  color: #222222;
+  margin-top: 0.85rem;
+  line-height: 1.45;
+  text-align: center;
+}
+
+.diagramFooter code {
+  background: #ffffff;
+  color: #111111;
+  border: 1.5px solid #111111;
+  border-radius: 4px;
+  padding: 0.05rem 0.3rem;
+  font-size: 0.73rem;
+}
+
+/* Shared neo-brutalist colour fills (matching website/diagrams/*.svg) */
+
+.fillTeal {
+  background: #9be7ff;
+}
+
+.fillBlue {
+  background: #c4f1a4;
+}
+
+.fillPurple {
+  background: #d3b8ff;
+}
+
+.fillAmber {
+  background: #ffe066;
+}
+
+.fillRed {
+  background: #ffb3c7;
+}
+
+.fillGrey {
+  background: #ffffff;
+}
+
+/* Controls: tabs and buttons inside diagram cards */
+
+.controlRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 1rem;
+}
+
+.neoBtn {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #111111;
+  background: #ffffff;
+  border: 2px solid #111111;
+  border-radius: 8px;
+  box-shadow: 3px 3px 0 #111111;
+  padding: 0.38rem 0.85rem;
+  cursor: pointer;
+  transition: transform 0.1s ease, box-shadow 0.1s ease, background 0.12s ease;
+}
+
+.neoBtn:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 4px 4px 0 #111111;
+}
+
+.neoBtn:disabled {
+  opacity: 0.45;
+  cursor: default;
+  box-shadow: 2px 2px 0 #111111;
+}
+
+.neoBtnActive {
+  background: #ffe066;
+  font-weight: 700;
+  transform: translate(1px, 1px);
+  box-shadow: 2px 2px 0 #111111;
+}
+
+.neoBtnActiveTeal {
+  background: #9be7ff;
+  font-weight: 700;
+  transform: translate(1px, 1px);
+  box-shadow: 2px 2px 0 #111111;
+}
+
+.neoBtnActiveBlue {
+  background: #c4f1a4;
+  font-weight: 700;
+  transform: translate(1px, 1px);
+  box-shadow: 2px 2px 0 #111111;
+}
+
+.neoBtnActiveRed {
+  background: #ffb3c7;
+  font-weight: 700;
+  transform: translate(1px, 1px);
+  box-shadow: 2px 2px 0 #111111;
+}
+
+/* Pipeline and Backend box-and-arrow diagrams */
 
 .pipeline {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 0;
+  width: 100%;
 }
 
 .layerBox {
@@ -26,62 +159,74 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  width: 340px;
+  width: 380px;
   max-width: 100%;
   box-sizing: border-box;
-  padding: 0.55rem 1rem;
-  border-radius: 6px;
-  border: 1.5px solid transparent;
+  padding: 0.6rem 1rem;
+  border-radius: 10px;
+  border: 2.5px solid #111111;
+  box-shadow: 4px 4px 0 #111111;
+  color: #111111 !important;
   text-decoration: none !important;
-  transition: filter 0.15s, transform 0.1s;
+  text-align: center;
+  transition: transform 0.1s ease, box-shadow 0.1s ease;
   cursor: pointer;
+}
+
+.layerBoxStatic {
+  cursor: default;
 }
 
 .layerBox:hover,
 .layerBoxActive {
-  filter: brightness(1.12);
-  transform: scale(1.02);
+  transform: translate(-1.5px, -1.5px);
+  box-shadow: 6px 6px 0 #111111;
+  color: #111111 !important;
 }
 
-.layerModel  { background: color-mix(in srgb, var(--ifm-color-primary) 14%, transparent); border-color: color-mix(in srgb, var(--ifm-color-primary) 40%, transparent); }
-.layerIr     { background: color-mix(in srgb, #6c8ebf 14%, transparent);                  border-color: color-mix(in srgb, #6c8ebf 40%, transparent); }
-.layerCompile{ background: color-mix(in srgb, #9b59b6 14%, transparent);                  border-color: color-mix(in srgb, #9b59b6 40%, transparent); }
-.layerRuntime{ background: color-mix(in srgb, #27ae60 14%, transparent);                  border-color: color-mix(in srgb, #27ae60 40%, transparent); }
+.layerBoxStatic:hover {
+  transform: none;
+  box-shadow: 4px 4px 0 #111111;
+}
 
 .layerLabel {
-  font-weight: 600;
-  color: var(--ifm-font-color-base);
+  font-weight: 700;
+  font-size: 0.88rem;
+  color: #111111;
 }
 
 .layerSublabel {
-  font-size: 0.75rem;
-  color: var(--ifm-color-emphasis-600);
-  margin-top: 1px;
+  font-size: 0.74rem;
+  color: #222222;
+  margin-top: 2px;
+  line-height: 1.35;
 }
 
 .arrow {
-  width: 2px;
-  height: 18px;
-  background: var(--ifm-color-emphasis-300);
+  width: 3px;
+  height: 22px;
+  background: #111111;
   position: relative;
+  margin-bottom: 4px;
 }
 
 .arrow::after {
-  content: '';
+  content: "";
   position: absolute;
-  bottom: -5px;
+  bottom: -6px;
   left: 50%;
   transform: translateX(-50%);
-  border-left: 5px solid transparent;
-  border-right: 5px solid transparent;
-  border-top: 6px solid var(--ifm-color-emphasis-300);
+  border-left: 6px solid transparent;
+  border-right: 6px solid transparent;
+  border-top: 8px solid #111111;
 }
 
 .forkRow {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 0.75rem 1.5rem;
+  gap: 0.8rem 1rem;
+  width: 100%;
   max-width: 100%;
 }
 
@@ -89,138 +234,186 @@
   display: flex;
   flex-direction: column;
   align-items: center;
+  flex: 1 1 150px;
+  max-width: 340px;
   min-width: 0;
-  max-width: 100%;
+}
+
+.forkBranch > .layerBox {
+  width: 100%;
+  height: 100%;
 }
 
 .legend {
   display: flex;
-  gap: 1.5rem;
+  gap: 0.9rem 1.35rem;
   justify-content: center;
   margin-top: 1.25rem;
   font-size: 0.75rem;
-  color: var(--ifm-color-emphasis-700);
+  font-weight: 600;
+  color: #111111;
   flex-wrap: wrap;
 }
 
-.legendDot {
+.legendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.legendSwatch {
   display: inline-block;
-  width: 10px;
-  height: 10px;
-  border-radius: 2px;
-  margin-right: 4px;
-  vertical-align: middle;
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+  border: 2px solid #111111;
+  box-shadow: 2px 2px 0 #111111;
+  flex-shrink: 0;
 }
 
 /* Execution timeline */
 
-.timelineWrap {
-  margin: 1.5rem 0;
-  border: 1px solid var(--ifm-color-emphasis-200);
-  border-radius: 8px;
-  overflow: hidden;
-}
-
-.timelineTabs {
-  display: flex;
-  border-bottom: 1px solid var(--ifm-color-emphasis-200);
-}
-
-.timelineTab {
-  flex: 1;
-  padding: 0.6rem 1rem;
-  border: none;
-  background: transparent;
-  font-size: 0.875rem;
-  cursor: pointer;
-  border-bottom: 2.5px solid transparent;
-  color: var(--ifm-color-emphasis-700);
-  transition: color 0.15s, border-color 0.15s;
-}
-
-.timelineTab:hover {
-  background: var(--ifm-color-emphasis-100);
-}
-
-.timelineTabActive {
-  font-weight: 600;
-}
-
-.timelineBody {
-  padding: 1.25rem 1.5rem;
-  background: var(--ifm-background-surface-color);
+.timelinePanel {
+  padding: 1rem 1.1rem;
+  background: #ffffff;
+  border: 2.5px solid #111111;
+  border-radius: 10px;
+  box-shadow: 4px 4px 0 #111111;
 }
 
 .timelineDesc {
-  font-size: 0.875rem;
-  color: var(--ifm-color-emphasis-700);
+  font-size: 0.8rem;
+  color: #222222;
   margin-bottom: 1rem;
+  line-height: 1.45;
 }
 
 .timelineRow {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.75rem;
-  margin-bottom: 0.6rem;
+  gap: 0.5rem 0.75rem;
+  margin-bottom: 0.75rem;
 }
 
 .timelineMetaLabel {
-  width: 180px;
-  font-size: 0.8rem;
-  color: var(--ifm-color-emphasis-600);
+  width: 195px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #111111;
   flex-shrink: 0;
 }
 
 .timelineBar {
-  flex: 1;
-  height: 14px;
-  background: var(--ifm-color-emphasis-200);
-  border-radius: 3px;
+  flex: 1 1 140px;
+  height: 20px;
+  background: #f3ead0;
+  border: 2px solid #111111;
+  border-radius: 5px;
   overflow: hidden;
+  box-sizing: border-box;
 }
 
 .timelineBarFill {
   height: 100%;
-  border-radius: 3px;
-  transition: width 0.3s ease;
+  border-right: 2px solid #111111;
+  box-sizing: border-box;
+  transition: width 0.25s ease;
 }
 
 .timelineMetaValue {
-  width: 60px;
-  font-size: 0.85rem;
-  font-weight: 600;
+  width: 56px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: #111111;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
-/* Fusion before/after toggle */
+/* Kernel pipeline interactive code stepper */
 
-.fusionToggle {
-  margin: 1.5rem 0;
+.kernelArtifactBadge {
+  display: inline-block;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: #111111;
+  background: #9be7ff;
+  border: 2px solid #111111;
+  border-radius: 6px;
+  box-shadow: 2px 2px 0 #111111;
+  padding: 0.2rem 0.6rem;
+  margin-bottom: 0.75rem;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
-.fusionToggleHeader {
+.kernelCodeFrame {
+  border: 2px solid #111111;
+  border-radius: 8px;
+  box-shadow: 4px 4px 0 #111111;
+  overflow: hidden;
+  margin-bottom: 0.85rem;
+}
+
+.kernelCodeFrame pre {
+  margin-bottom: 0 !important;
+  border-radius: 0 !important;
+}
+
+.kernelNoteBox {
+  font-size: 0.78rem;
+  color: #111111;
+  background: #ffe066;
+  border: 2px solid #111111;
+  border-radius: 8px;
+  box-shadow: 3px 3px 0 #111111;
+  padding: 0.55rem 0.8rem;
+  line-height: 1.45;
+}
+
+.stepDots {
   display: flex;
+  justify-content: center;
   gap: 0.5rem;
-  margin-bottom: 1rem;
+  margin-top: 0.9rem;
 }
 
-.fusionBtn {
-  padding: 0.35rem 0.85rem;
-  border: 1.5px solid var(--ifm-color-emphasis-300);
-  border-radius: 5px;
-  background: transparent;
-  font-size: 0.82rem;
+.stepDot {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 2px solid #111111;
+  background: #ffffff;
+  box-shadow: 2px 2px 0 #111111;
   cursor: pointer;
-  color: var(--ifm-font-color-base);
-  transition: background 0.15s, border-color 0.15s;
+  padding: 0;
 }
 
-.fusionBtnActive {
-  border-color: var(--ifm-color-primary);
-  background: color-mix(in srgb, var(--ifm-color-primary) 10%, transparent);
-  color: var(--ifm-color-primary);
-  font-weight: 600;
+.stepDotActive {
+  background: #ffb3c7;
+  transform: translate(1px, 1px);
+  box-shadow: 1px 1px 0 #111111;
+}
+
+@media (max-width: 600px) {
+  .diagramCard {
+    padding: 0.95rem 0.85rem;
+    box-shadow: 4px 4px 0 #111111;
+  }
+
+  .forkBranch {
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
+
+  .timelineMetaLabel {
+    width: 100%;
+  }
+
+  .timelineMetaValue {
+    width: auto;
+    min-width: 44px;
+  }
 }
 
 /* Glossary */

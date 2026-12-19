@@ -79,6 +79,7 @@ const pageChecks = String.raw`(() => {
 
   // (d) walls of text
   for (const p of root.querySelectorAll("p")) {
+    if (p.querySelector("img, svg") && !(p.textContent || "").trim()) continue;
     const cs = getComputedStyle(p);
     const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.5;
     const lines = p.getBoundingClientRect().height / lh;

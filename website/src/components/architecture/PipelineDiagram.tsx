@@ -113,10 +113,10 @@ function isFork(step: Step): step is Fork {
 }
 
 const COLOR_CLASS: Record<Layer["color"], string> = {
-  model: styles.layerModel,
-  ir: styles.layerIr,
-  compile: styles.layerCompile,
-  runtime: styles.layerRuntime,
+  model: styles.fillTeal,
+  ir: styles.fillBlue,
+  compile: styles.fillPurple,
+  runtime: styles.fillAmber,
 };
 
 function LayerBox({
@@ -147,9 +147,14 @@ export default function PipelineDiagram(): React.ReactElement {
   const [activeId, setActiveId] = useState<string | null>(null);
 
   return (
-    <div className={styles.pipelineWrap}>
-      <div className={styles.pipelineTitle}>
-        Full compilation and execution pipeline
+    <div className={styles.diagramCard}>
+      <div className={styles.diagramHeaderCenter}>
+        <div className={styles.diagramTitle}>
+          Full compilation and execution pipeline
+        </div>
+        <div className={styles.diagramSubtitle}>
+          Click any stage to open its architecture chapter
+        </div>
       </div>
       <div className={styles.pipeline}>
         {STEPS.map((step, i) => {
@@ -184,14 +189,22 @@ export default function PipelineDiagram(): React.ReactElement {
         })}
       </div>
       <div className={styles.legend}>
-        <span className={`${styles.legendDot} ${styles.layerModel}`} />
-        Model
-        <span className={`${styles.legendDot} ${styles.layerIr}`} />
-        IR &amp; transforms
-        <span className={`${styles.legendDot} ${styles.layerCompile}`} />
-        Codegen
-        <span className={`${styles.legendDot} ${styles.layerRuntime}`} />
-        Runtime
+        <span className={styles.legendItem}>
+          <span className={`${styles.legendSwatch} ${styles.fillTeal}`} />
+          Model
+        </span>
+        <span className={styles.legendItem}>
+          <span className={`${styles.legendSwatch} ${styles.fillBlue}`} />
+          IR &amp; transforms
+        </span>
+        <span className={styles.legendItem}>
+          <span className={`${styles.legendSwatch} ${styles.fillPurple}`} />
+          Codegen
+        </span>
+        <span className={styles.legendItem}>
+          <span className={`${styles.legendSwatch} ${styles.fillAmber}`} />
+          Runtime
+        </span>
       </div>
     </div>
   );
