@@ -83,7 +83,7 @@ fn ple_like(rows: usize, device_index: bool) -> Graph {
     b.finish(out).unwrap()
 }
 
-/// SC-001/SC-002: a packed table far past what one buffer, or one kernel's 32-bit bit offsets, can address
+/// SC-001/SC-002: a packed table far past what one buffer, or one kernel's 32-bit word offsets, can address
 /// plans on every GPU backend, because it is never a device constant: the stage graphs hold no constant of
 /// the table, and the site is a device-indexed gather with one host sync.
 ///

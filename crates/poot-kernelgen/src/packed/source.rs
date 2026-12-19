@@ -1,10 +1,11 @@
-//! A packed source buffer as a decode reads it: its words and, for an expert-stacked table, the bit
+//! A packed source buffer as a decode reads it: its words and, for an expert-stacked table, the word
 //! offset of the expert slab the read starts in; and the alignment a descriptor proves for the bits a piece reads.
 
-use poot_kernel_ir::{BUFFER_PARAM_ALIGN, BinOp, Local, Ty};
+use poot_kernel_ir::{BUFFER_PARAM_ALIGN, BinOp, Local, Operand, Rvalue, Ty};
 use poot_quant::{BlockLayout, Piece};
 
-use crate::emit::{Emit, bin, copy, emit_read_bits, emit_read_narrow, emit_read_run};
+use crate::emit::{BitAddr, Emit, bin, copy, emit_read_bits, emit_read_narrow, emit_read_run};
+use crate::helpers::elem;
 
 /// The widest alignment a read can be proven to have, in bits: a buffer parameter starts on
 /// [`BUFFER_PARAM_ALIGN`].
@@ -70,13 +71,13 @@ impl PieceAlignment {
     }
 }
 
-/// One source buffer of `u32` words. `slab_bit` is the bit offset of the slab (one expert's copy of this
+/// One source buffer of `u32` words. `slab_word` is the `u32`-word offset of the slab (one expert's copy of this
 /// source in a stacked table, [`poot_quant::PackedWeight::slab_words`] words per expert) that every read
 /// is relative to; `None` for a source that is one weight's own bytes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Source {
     pub(crate) words: Local,
-    pub(crate) slab_bit: Option<Local>,
+    pub(crate) slab_word: Option<Local>,
 }
 
 impl Source {
@@ -84,22 +85,22 @@ impl Source {
     pub(crate) fn plain(words: Local) -> Self {
         Self {
             words,
-            slab_bit: None,
+            slab_word: None,
         }
     }
 
-    /// `bit` relative to the buffer's first word.
-    fn absolute(self, e: &mut Emit, bit: Local) -> Local {
-        match self.slab_bit {
-            Some(slab) => bin(e, Ty::Usize, BinOp::Add, copy(slab), copy(bit)),
-            None => bit,
+    /// `addr` relative to the buffer's first word.
+    fn absolute(self, e: &mut Emit, addr: BitAddr) -> BitAddr {
+        match self.slab_word {
+            Some(slab) => addr.add_words(e, slab),
+            None => addr,
         }
     }
 
     /// What a piece's alignment proves for a read of this source: a stacked table's slab starts on a word, not on
     /// anything wider, so the slab caps the alignments of the starts and of their words at 32 bits.
     fn proven(self, piece: PieceAlignment) -> PieceAlignment {
-        match self.slab_bit {
+        match self.slab_word {
             Some(_) => PieceAlignment {
                 start_bits: piece.start_bits.min(32),
                 word_bits: 32,
@@ -109,46 +110,55 @@ impl Source {
         }
     }
 
-    /// `width` bits starting at bit `bit` of this source's slab ([`emit_read_bits`]), at any alignment.
-    pub(crate) fn read_bits(self, e: &mut Emit, bit: Local, width: u32) -> Local {
-        let bit = self.absolute(e, bit);
-        emit_read_bits(e, self.words, bit, width)
+    /// One 32-bit aligned `u32` word at word index `word` of this source's slab (e.g. an act-order `GroupIndex`).
+    pub(crate) fn read_word(self, e: &mut Emit, word: Local) -> Local {
+        let idx = match self.slab_word {
+            Some(slab) => bin(e, Ty::Usize, BinOp::Add, copy(slab), copy(word)),
+            None => word,
+        };
+        e.let_(Ty::U32, Rvalue::Use(Operand::Copy(elem(self.words, idx))))
     }
 
-    /// `width` bits starting at bit `bit` of this source's slab, whose alignment the descriptor proves. A field no
+    /// `width` bits starting at `addr` of this source's slab ([`emit_read_bits`]), at any alignment.
+    pub(crate) fn read_bits(self, e: &mut Emit, addr: BitAddr, width: u32) -> Local {
+        let addr = self.absolute(e, addr);
+        emit_read_bits(e, self.words, addr, width)
+    }
+
+    /// `width` bits starting at `addr` of this source's slab, whose alignment the descriptor proves. A field no
     /// wider than that alignment never straddles a word, so it is one load ([`emit_read_narrow`]); a wider one is
     /// read at any alignment ([`Self::read_bits`]).
     pub(crate) fn read_field(
         self,
         e: &mut Emit,
-        bit: Local,
+        addr: BitAddr,
         width: u32,
         align: PieceAlignment,
     ) -> Local {
         if width > self.proven(align).start_bits().min(32) {
-            return self.read_bits(e, bit, width);
+            return self.read_bits(e, addr, width);
         }
-        let bit = self.absolute(e, bit);
-        emit_read_narrow(e, self.words, bit, width)
+        let addr = self.absolute(e, addr);
+        emit_read_narrow(e, self.words, addr, width)
     }
 
-    /// The `span_bits` bits starting at bit `bit` of this source's slab, as `span_bits.div_ceil(32)` consecutive
-    /// 32-bit windows ([`emit_read_run`]): `bit` is aligned as `align` proves, so the read is exactly the words the
+    /// The `span_bits` bits starting at `addr` of this source's slab, as `span_bits.div_ceil(32)` consecutive
+    /// 32-bit windows ([`emit_read_run`]): `addr` is aligned as `align` proves, so the read is exactly the words the
     /// span can touch, in vector loads where the alignment allows, and a funnel shift only where a run start can
     /// sit inside a word.
     pub(crate) fn read_run(
         self,
         e: &mut Emit,
-        bit: Local,
+        addr: BitAddr,
         span_bits: usize,
         align: PieceAlignment,
     ) -> Vec<Local> {
-        let bit = self.absolute(e, bit);
+        let addr = self.absolute(e, addr);
         let align = self.proven(align);
         emit_read_run(
             e,
             self.words,
-            bit,
+            addr,
             span_bits,
             align.word_bits,
             align.max_residue,

@@ -92,7 +92,7 @@ spirv_vulkan	qwen35.prefill_kv	plans	235	125	c2f267f6af1f6ab2
 spirv_vulkan	qwen35/text.decode	plans	207	97	832d1251d13996bb
 spirv_vulkan	qwen35/text.prefill	plans	235	125	78851cc0e7f92f70
 spirv_vulkan	qwen35/text.prefill_kv	plans	235	125	1fb695c4b831c316
-spirv_vulkan	qwen35/fp8.decode	plans	207	100	fca3bda74f1d2d67
+spirv_vulkan	qwen35/fp8.decode	plans	207	100	651b36cf225e86ae
 spirv_vulkan	qwen35/fp8.prefill	plans	235	125	541c788738d37766
 spirv_vulkan	qwen35/fp8.prefill_kv	plans	235	125	cc24f91435e18f5e
 spirv_vulkan	qwen35/finetune.decode	plans	99	53	f2b0fa11a0f46c65
@@ -101,9 +101,9 @@ spirv_vulkan	qwen35/finetune.prefill_kv	plans	109	65	7d09d51a28ea82ff
 spirv_vulkan	qwen4exp.decode	plans	634	294	8588b0d87a1bba07
 spirv_vulkan	qwen4exp.prefill	plans	655	325	9a2a609970f332e1
 spirv_vulkan	qwen4exp.prefill_kv	plans	655	325	329416844782b000
-spirv_vulkan	qwen4exp/packed.decode	plans	622	294	8ee538c5ab265924
-spirv_vulkan	qwen4exp/packed.prefill	plans	643	325	5be51308d30f53b4
-spirv_vulkan	qwen4exp/packed.prefill_kv	plans	643	325	04c48ee4268f5ea1
+spirv_vulkan	qwen4exp/packed.decode	plans	622	294	783ea3b0d742834c
+spirv_vulkan	qwen4exp/packed.prefill	plans	643	325	6c96fdaa6db4d38f
+spirv_vulkan	qwen4exp/packed.prefill_kv	plans	643	325	c192ce2133423762
 spirv_vulkan	qwen4exp/finetune.decode	plans	486	237	d991d177a252c7c5
 spirv_vulkan	qwen4exp/finetune.prefill	plans	498	257	3a016f13d053c1d1
 spirv_vulkan	qwen4exp/finetune.prefill_kv	plans	498	258	c098fa366f13eeba
@@ -227,7 +227,7 @@ vulkan	qwen35.prefill_kv	plans	235	125	c2f267f6af1f6ab2
 vulkan	qwen35/text.decode	plans	207	97	832d1251d13996bb
 vulkan	qwen35/text.prefill	plans	235	125	78851cc0e7f92f70
 vulkan	qwen35/text.prefill_kv	plans	235	125	1fb695c4b831c316
-vulkan	qwen35/fp8.decode	plans	207	100	fca3bda74f1d2d67
+vulkan	qwen35/fp8.decode	plans	207	100	651b36cf225e86ae
 vulkan	qwen35/fp8.prefill	plans	235	125	541c788738d37766
 vulkan	qwen35/fp8.prefill_kv	plans	235	125	cc24f91435e18f5e
 vulkan	qwen35/finetune.decode	plans	99	53	f2b0fa11a0f46c65
@@ -236,9 +236,9 @@ vulkan	qwen35/finetune.prefill_kv	plans	109	65	7d09d51a28ea82ff
 vulkan	qwen4exp.decode	plans	634	294	8588b0d87a1bba07
 vulkan	qwen4exp.prefill	plans	655	325	9a2a609970f332e1
 vulkan	qwen4exp.prefill_kv	plans	655	325	329416844782b000
-vulkan	qwen4exp/packed.decode	plans	622	294	8ee538c5ab265924
-vulkan	qwen4exp/packed.prefill	plans	643	325	5be51308d30f53b4
-vulkan	qwen4exp/packed.prefill_kv	plans	643	325	04c48ee4268f5ea1
+vulkan	qwen4exp/packed.decode	plans	622	294	783ea3b0d742834c
+vulkan	qwen4exp/packed.prefill	plans	643	325	6c96fdaa6db4d38f
+vulkan	qwen4exp/packed.prefill_kv	plans	643	325	c192ce2133423762
 vulkan	qwen4exp/finetune.decode	plans	486	236	c59eef0889e3fe73
 vulkan	qwen4exp/finetune.prefill	plans	498	256	13360321febf2c8f
 vulkan	qwen4exp/finetune.prefill_kv	plans	498	257	b8abd85461f4a51c

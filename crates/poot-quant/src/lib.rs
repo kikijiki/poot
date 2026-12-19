@@ -405,16 +405,18 @@ impl PackedWeight {
     }
 
     /// The most experts one stacked table of this weight holds with every source addressable: the indexed kernels
-    /// reach expert `e`'s slab at bit offset `e * slab_words(role) * 32` held in the backend's index type, so a
-    /// table of `E` experts needs `E * slab_words(role) * 32 <= max_bit_offset` for every [`Self::sources`] role
-    /// (512 MiB of one source on a 32-bit backend; `max_bit_offset` is the backend's own bound). A larger stack is
-    /// split into expert ranges, each its own table.
-    pub fn max_stack_experts(self, max_bit_offset: u64) -> usize {
+    /// reach expert `e`'s slab at word offset `e * slab_words(role)` held in the backend's index type, and the
+    /// uploaded table carries one zero guard word past the last slab, so a table of `E` experts needs
+    /// `E * slab_words(role) + 1 <= max_word_offset` for every [`Self::sources`] role (~16 GiB of one source on a
+    /// 32-bit backend; `max_word_offset` is the backend's own bound). A larger stack is split into expert ranges,
+    /// each its own table.
+    pub fn max_stack_experts(self, max_word_offset: u64) -> usize {
+        let addressable_data_words = max_word_offset.saturating_sub(1);
         self.sources()
             .into_iter()
             .map(|role| {
-                let per_expert_bits = (self.slab_words(role) as u64 * 32).max(1);
-                usize::try_from(max_bit_offset / per_expert_bits).unwrap_or(usize::MAX)
+                let per_expert_words = (self.slab_words(role) as u64).max(1);
+                usize::try_from(addressable_data_words / per_expert_words).unwrap_or(usize::MAX)
             })
             .min()
             .unwrap_or(0)

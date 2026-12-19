@@ -445,7 +445,7 @@ fn split_oversized_matmul_weights(
 }
 
 /// The expert ranges an indexed packed contraction of `experts` experts splits into so that each range's sources
-/// are single buffers within `limit` bytes, addressable by the bit offsets of `backend`'s kernels
+/// are single buffers within `limit` bytes, addressable by the `u32`-word offsets of `backend`'s kernels
 /// ([`PackedWeight::max_stack_experts`]; a 64-bit backend keeps a stack whole up to the buffer limit); `None` when
 /// the stack fits whole, or when one expert's slab alone is over the buffer limit (no split helps:
 /// `refuse_oversized_constants` names the carrier, and an expert past the address range is the planner's typed
@@ -457,7 +457,7 @@ fn expert_ranges(
     limit: u64,
 ) -> Option<Vec<std::ops::Range<usize>>> {
     let usable = usable_bytes(limit);
-    let mut per_chunk = descriptor.max_stack_experts(backend.max_bit_offset());
+    let mut per_chunk = descriptor.max_stack_experts(backend.max_word_offset());
     for role in descriptor.sources() {
         let slab = descriptor.slab_bytes(role) as u64;
         if slab > limit {

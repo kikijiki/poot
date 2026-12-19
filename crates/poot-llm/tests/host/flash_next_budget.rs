@@ -180,10 +180,10 @@ fn vulkan_128_gib() -> TargetSet {
     )
 }
 
-/// POOT-1423 SC-002: the per-layer table is a 230,401,105,952-bit packed source, past the 32-bit bit offsets
-/// the Vulkan kernels address (without hosting, planning Flash-Next on wgpu/Vulkan fails with
-/// `PackedSourceAddressing` naming it). Because the table is hosted, it is never a device source: the whole model
-/// plans, and the device weights are the 46.21 GiB of everything else.
+/// POOT-1423 SC-002: the per-layer table is a 7,200,034,561-word (26.82 GiB) packed source, past the 32-bit
+/// word offsets the Vulkan kernels address (without hosting, planning Flash-Next on roomy wgpu/Vulkan fails
+/// with `PackedSourceAddressing` naming it). Because the table is hosted, it is never a device source: the whole
+/// model plans, and the device weights are the 46.21 GiB of everything else.
 ///
 /// Mutation: skip the hosting pass on wgpu (`hosted::apply` in `compile_staged`); the plan is refused with
 /// `PackedSourceAddressing` on `w.l1.ple.table` again and the `unwrap_or_else` goes red.

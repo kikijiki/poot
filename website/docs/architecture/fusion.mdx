@@ -157,13 +157,13 @@ multiplication with division are declined without an exact proof; F32 multiplica
 
 ### Packed expert legalization
 
-A packed expert stack splits into expert ranges when a source passes the single-buffer limit or a bit offset passes the index
+A packed expert stack splits into expert ranges when a source passes the single-buffer limit or a word offset passes the index
 width:
 
-| Backend          | Index width | Splits                                    |
-| ---------------- | ----------- | ----------------------------------------- |
-| PTX, ROCm        | 64 bits     | Only at the buffer limit                  |
-| Raw Vulkan, wgpu | 32 bits     | Where a source passes 2^32 bits (512 MiB) |
+| Backend          | Index width | Splits                                                                |
+| ---------------- | ----------- | --------------------------------------------------------------------- |
+| PTX, ROCm        | 64 bits     | Only at the buffer limit                                              |
+| Raw Vulkan, wgpu | 32 bits     | At the buffer limit, or where a source passes 2^32 - 1 words (16 GiB) |
 
 An expert whose slab alone passes the bound is refused as a dispatch size overflow, never wrapped. Planner refusals are typed
 and name the equation and capability. `compile_staged` stages the `Program` for one device and `Executor::add_entry` loads it.

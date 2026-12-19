@@ -29,7 +29,7 @@ Accepted formats, all kept packed at load time:
 
 `Q8_1` and `Q8_K` are activation formats with no weight decode in ggml, and no model file carries them; they are refused by name with that reason.
 
-Real-checkpoint receipts: `Q8_0` and `Q4_K_M` library decode on wgpu, ROCm and PTX, plus `Q4_K_M` (`qwen3-4b-q4km`) on raw Vulkan. `Qwen4-35B-A3B` (`UD-Q6_K_XL` two-shard GGUF with its 20.27 GiB `Q8_0` `per_layer_token_embd.weight` hosted off-device) is verified on ROCm and PTX for greedy decode, built-in MTP speculative decode (`k = 2`) and `--mmproj` multimodal captioning; wgpu and Vulkan refuse it at plan time (`PackedSourceAddressing`). Receipts do not establish every family/format combination.
+Real-checkpoint receipts: `Q8_0` and `Q4_K_M` library decode on wgpu, ROCm and PTX, plus `Q4_K_M` (`qwen3-4b-q4km`) on raw Vulkan. `Qwen4-35B-A3B` (`UD-Q6_K_XL` two-shard GGUF with its 20.27 GiB `Q8_0` `per_layer_token_embd.weight` hosted off-device) is verified on ROCm and PTX for greedy decode, built-in MTP speculative decode (`k = 2`) and `--mmproj` multimodal captioning, and on Vulkan and wgpu for greedy decode. Receipts do not establish every family/format combination.
 
 A mixed format such as `Q4_K_M` uses a higher bit width for some tensors; the loader preserves each tensor's stored format.
 

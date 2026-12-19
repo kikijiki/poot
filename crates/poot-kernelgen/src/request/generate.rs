@@ -43,8 +43,8 @@ pub(super) fn with(body: Body, launch: KernelLaunch) -> Result<Generated, Kernel
 ///
 /// Covered families:
 /// - Decode Gemv (`DenseGemv`, `Packed` `Blocks` + `OperandStorage::Blocks`, `SiblingGemv`): indices are formed
-///   from launch, metadata, and buffer lengths; `scale` is `per_word` (dense) or `32` (packed bits), plus run,
-///   column, and 64-bit window slack.
+///   from launch, metadata, and buffer lengths; `scale` is `per_word` (dense) or `1` (word-addressed packed
+///   blocks), plus run, column, local block-bit, and 64-bit window slack.
 /// - Tiled contractions (`DenseTiled`, `Packed` `Blocks` + `OperandStorage::Blocks` `RegisterTiled`/`FragmentTiled`):
 ///   all tile/block/round coordinates and buffer indices are formed from launch, metadata, and `out.len()`; when
 ///   `grid[1] > 1` (2-D grid fold), padding workgroups can form unclamped `row` up to `3 * n + 2 * edge` before
@@ -159,50 +159,52 @@ pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
             rows: PackedRows::Blocks,
             schedule: Schedule::Gemv { width, unroll, .. },
             ..
-        })) if matches!(
-            format.descriptor().storage,
-            poot_quant::OperandStorage::Blocks(_)
-        ) =>
-        {
+        })) => {
+            let poot_quant::OperandStorage::Blocks(layout) = format.descriptor().storage else {
+                return None;
+            };
+            let block_slack = u32::try_from(layout.bytes.checked_mul(8)?.checked_add(256)?).ok()?;
             Some(poot_kernel_ir::IndexBound {
-                scale: 32,
-                slack: gemv_slack(*width, *unroll)?,
+                scale: 1,
+                slack: gemv_slack(*width, *unroll)?.checked_add(block_slack)?,
             })
         }
         KernelRequest::Contraction(ContractionSpec::Packed(PackedContraction {
             format,
             rows: PackedRows::Blocks,
             schedule: schedule @ (Schedule::RegisterTiled { .. } | Schedule::FragmentTiled { .. }),
+            grid,
             ..
-        })) if matches!(
-            format.descriptor().storage,
-            poot_quant::OperandStorage::Blocks(_)
-        ) =>
-        {
+        })) => {
+            let poot_quant::OperandStorage::Blocks(layout) = format.descriptor().storage else {
+                return None;
+            };
+            let block_slack = u32::try_from(layout.bytes.checked_mul(8)?.checked_add(256)?).ok()?;
             Some(poot_kernel_ir::IndexBound {
-                scale: 32,
-                slack: tiled_slack(*schedule)?,
+                scale: if grid[1] > 1 { 3 } else { 1 },
+                slack: tiled_slack(*schedule)?.checked_add(block_slack)?,
             })
         }
         KernelRequest::Contraction(ContractionSpec::SiblingGemv(spec)) => {
             let Schedule::Gemv { width, unroll, .. } = spec.schedule else {
                 return None;
             };
-            let scale = match spec.weights {
-                SiblingGemvWeights::Dense(weight) => {
+            let (scale, block_slack) = match spec.weights {
+                SiblingGemvWeights::Dense(weight) => (
                     crate::helpers::WeightLane::of("index_bound", weight)
                         .ok()?
-                        .per_word() as u32
+                        .per_word() as u32,
+                    0,
+                ),
+                SiblingGemvWeights::Packed(format) => {
+                    let poot_quant::OperandStorage::Blocks(layout) = format.descriptor().storage
+                    else {
+                        return None;
+                    };
+                    let extra =
+                        u32::try_from(layout.bytes.checked_mul(8)?.checked_add(256)?).ok()?;
+                    (1, extra)
                 }
-                SiblingGemvWeights::Packed(format)
-                    if matches!(
-                        format.descriptor().storage,
-                        poot_quant::OperandStorage::Blocks(_)
-                    ) =>
-                {
-                    32
-                }
-                SiblingGemvWeights::Packed(_) => return None,
             };
             let wg_slack = match &spec.mode {
                 SiblingGemvMode::Separate { .. } => u32::try_from(spec.workgroups()?).ok()?,
@@ -210,7 +212,9 @@ pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
             };
             Some(poot_kernel_ir::IndexBound {
                 scale,
-                slack: gemv_slack(width, unroll)?.checked_add(wg_slack)?,
+                slack: gemv_slack(width, unroll)?
+                    .checked_add(block_slack)?
+                    .checked_add(wg_slack)?,
             })
         }
         KernelRequest::Attention(spec) => attention_bound(spec),

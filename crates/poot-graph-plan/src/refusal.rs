@@ -314,17 +314,18 @@ pub enum Capability {
         /// The packed op with no admitting row.
         op: crate::packed_block_float::PackedKernelOpKind,
     },
-    /// A packed source's bit offsets do not fit the `usize` this backend's kernels index with: a kernel
-    /// addresses the source by `block * block_bits + bit` in `usize`, which is 32 bits on SPIR-V for Vulkan,
-    /// so a source of more than `u32::MAX` bits (512 MiB) would wrap rather than read its high blocks
-    /// (POOT-1317). A 64-bit backend (PTX, ROCm) has no such limit; the refusal is scoped to the one that does.
+    /// A packed source's word offsets do not fit the `usize` this backend's kernels index with: a kernel
+    /// addresses the source by `u32`-word index plus a bounded local bit offset, and `usize` is 32 bits on
+    /// SPIR-V for Vulkan, so a source of more than `u32::MAX` words (~16 GiB) would wrap rather than read its
+    /// high blocks (POOT-1317). A 64-bit backend (PTX, ROCm) has no such limit; the refusal is scoped to the
+    /// one that does.
     PackedSourceAddressing {
         /// The packed format.
         format: poot_quant::WeightFormat,
-        /// The uploaded source's size in bits, guard word included.
-        source_bits: u64,
-        /// The most bits this backend's kernels address.
-        max_bits: u64,
+        /// The uploaded source's size in `u32` words, guard word included.
+        source_words: u64,
+        /// The most `u32` words this backend's kernels address.
+        max_words: u64,
     },
     /// No AIE schedule runs the equation: an AIE core runs one sequential loop, so a plan built from a thread
     /// grid or a shipped GPU template cannot run there, and a contraction needs a shape that some tiling over
@@ -793,11 +794,11 @@ impl fmt::Display for Capability {
             }
             Capability::PackedSourceAddressing {
                 format,
-                source_bits,
-                max_bits,
+                source_words,
+                max_words,
             } => write!(
                 f,
-                "a {format:?} source of {source_bits} bits is past the {max_bits} bits this backend's kernels address"
+                "a {format:?} source of {source_words} words is past the {max_words} words this backend's kernels address"
             ),
             Capability::AieSchedule => f.write_str(
                 "no AIE schedule runs it (a shipped GPU template, a thread-grid kernel, or a contraction no \

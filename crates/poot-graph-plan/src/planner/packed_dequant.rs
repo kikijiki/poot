@@ -244,14 +244,19 @@ fn try_plan_contraction(
                 if activation_stored.is_some() {
                     return Err(site.refuse(Capability::DtypeLowering));
                 }
+                let overflow = || site.refuse(Capability::DispatchSizeOverflow);
                 let grid = [
-                    schedule.grid_threads(blocks, m_per_block, out_per_block) as u32,
+                    u32::try_from(schedule.grid_threads(blocks, m_per_block, out_per_block))
+                        .map_err(|_| overflow())?,
                     1,
                     1,
                 ];
                 let launch = PackedLaunch {
                     grid,
-                    meta: vec![k as u32, out_per_block as u32],
+                    meta: vec![
+                        u32::try_from(k).map_err(|_| overflow())?,
+                        u32::try_from(out_per_block).map_err(|_| overflow())?,
+                    ],
                 };
                 (schedule, 1, vec![launch])
             } else {
@@ -522,11 +527,11 @@ fn plan_indexed(
     let [out, k] = descriptor.shape();
     let m = g.aval(ids[0]).shape[0];
     let overflow = || site.refuse(Capability::DispatchSizeOverflow);
-    // The kernel addresses a source by bit offsets in the backend's index type (`expert * slab_words * 32` plus
-    // the in-slab bit): a source past `max_bit_offset` (2^32 bits, 512 MiB, on a 32-bit backend) cannot be
+    // The kernel addresses a source by `u32`-word offsets in the backend's index type (`expert * slab_words` plus
+    // the in-slab word): a source past `max_word_offset` (2^32 - 1 words, ~16 GiB, on a 32-bit backend) cannot be
     // addressed, so it is refused, never wrapped. `legalize` splits a larger stack into expert ranges that each
     // pass this; what reaches here over the bound is a single expert's slab beyond it.
-    if experts > descriptor.max_stack_experts(backend.max_bit_offset()) {
+    if experts > descriptor.max_stack_experts(backend.max_word_offset()) {
         return Err(overflow());
     }
     let word = |extent: usize| u32::try_from(extent).map_err(|_| overflow());
@@ -748,7 +753,7 @@ pub(super) fn runs_quantized_activation(
             .runs_quantized_activation(caps)
         }
         ContractionRows::Indexed { experts, rows } => {
-            if experts > descriptor.max_stack_experts(backend.max_bit_offset()) {
+            if experts > descriptor.max_stack_experts(backend.max_word_offset()) {
                 return false;
             }
             let m = g.aval(act_id).shape[0];
@@ -979,7 +984,7 @@ fn try_plan_q8_1_contraction(
             if g.aval(ids[1]).dtype != DType::I32 {
                 return Err(site.refuse(Capability::IndexOperand));
             }
-            if experts > descriptor.max_stack_experts(backend.max_bit_offset()) {
+            if experts > descriptor.max_stack_experts(backend.max_word_offset()) {
                 return Err(overflow());
             }
             let m = g.aval(act_id).shape[0];
@@ -1967,10 +1972,11 @@ mod tests {
 
     /// Tiles past what the folded grid can address (here 63 tiles of 16 rows against a 4 x 4 fixture grid) are a typed
     /// `DispatchGridLimit` refusal naming the equation, never a truncated launch; a source whose expert slabs
-    /// exceed 32-bit bit offsets is a typed `DispatchSizeOverflow`, never wrapped offsets. Mutation: drop the
-    /// bit-offset check in `plan_indexed`; the 570 MB table plans and this row goes red.
+    /// exceed 32-bit word offsets (~16 GiB) is a typed `DispatchSizeOverflow`, never wrapped offsets, while a
+    /// 570 MB stack (past 2^32 bits / 512 MiB, within 2^32 - 1 words) plans cleanly. Mutation: drop the
+    /// word-offset check in `plan_indexed`; the 18.25 GB table plans and this row goes red.
     #[test]
-    fn an_indexed_contraction_beyond_the_grid_or_the_bit_range_is_a_typed_refusal() {
+    fn an_indexed_contraction_beyond_the_grid_or_the_word_range_is_a_typed_refusal() {
         let refusal =
             |graph: &poot_graph_ir::Graph, index: usize, caps: &DeviceCaps| match plan_indexed(
                 graph, index, caps,
@@ -1990,12 +1996,24 @@ mod tests {
             refusal(&graph, index, &tiny_grid_caps()),
             Capability::DispatchGridLimit { .. }
         ));
-        // 16 experts of Q8_0 `[4096, 8192]`: 35.6 MB each, 570 MB as one source, past 2^32 bits.
-        let (graph, index) = indexed_eqn(1, 16, 4096, 8192);
+        // 16 experts of Q8_0 `[4096, 8192]`: 35.6 MB each, 570 MB as one source (past 2^32 bits, within 2^32 - 1 words).
+        let (graph_570m, index_570m) = indexed_eqn(1, 16, 4096, 8192);
         let descriptor = PackedWeight::try_new(WeightFormat::Q8_0, [4096, 8192]).unwrap();
         assert!(
             16 * descriptor.slab_words(poot_quant::SourceRole::Blocks) * 32 > u32::MAX as usize,
-            "the fixture is past 2^32 bits"
+            "the 570 MB fixture is past 2^32 bits"
+        );
+        plan_indexed(
+            &graph_570m,
+            index_570m,
+            &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        )
+        .expect("570 MB expert stack plans with 32-bit word offsets");
+        // 512 experts of Q8_0 `[4096, 8192]`: 18.25 GB (4.56 G words), past `u32::MAX` words.
+        let (graph, index) = indexed_eqn(1, 512, 4096, 8192);
+        assert!(
+            512 * descriptor.slab_words(poot_quant::SourceRole::Blocks) > u32::MAX as usize,
+            "the 18.25 GB fixture is past 2^32 - 1 words"
         );
         assert!(matches!(
             refusal(

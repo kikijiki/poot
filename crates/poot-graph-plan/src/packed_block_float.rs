@@ -106,23 +106,23 @@ pub(crate) fn admit_packed(
 }
 
 /// Refuse (by name, at claim time) a packed `weight` whose uploaded source is larger than `backend`'s
-/// kernels can address by bit offset: a kernel reads a block at `block * block_bits` in `usize`
-/// ([`poot_target::Backend::index_bits`]), so on a 32-bit backend a source past `u32::MAX` bits would wrap
-/// and silently read the wrong rows. The bound is the backend's own: a 64-bit backend admits every size its
-/// device holds (`max_buffer_bytes` bounds that). The source is the uploaded word transport, guard word
-/// included ([`PackedWeight::slab_words`] plus one).
+/// kernels can address by `u32`-word offset: a kernel factors every packed address into a `u32`-word index in
+/// `usize` ([`poot_target::Backend::index_bits`]) plus a bounded local bit offset, so on a 32-bit backend a
+/// source past `u32::MAX` words (~16 GiB) would wrap and silently read the wrong rows. The bound is the
+/// backend's own: a 64-bit backend admits every size its device holds (`max_buffer_bytes` bounds that). The
+/// source is the uploaded word transport, guard word included ([`PackedWeight::slab_words`] plus one).
 pub(crate) fn check_source_addressable(
     weight: PackedWeight,
     backend: poot_target::Backend,
 ) -> Result<(), crate::refusal::Capability> {
-    let max_bits = backend.max_bit_offset();
+    let max_words = backend.max_word_offset();
     for role in weight.sources() {
-        let source_bits = (weight.slab_words(role) as u64 + 1) * 32;
-        if source_bits > max_bits {
+        let source_words = (weight.slab_words(role) as u64).saturating_add(1);
+        if source_words > max_words {
             return Err(crate::refusal::Capability::PackedSourceAddressing {
                 format: weight.format(),
-                source_bits,
-                max_bits,
+                source_words,
+                max_words,
             });
         }
     }

@@ -930,7 +930,7 @@ poot-graph-plan	poot-graph-plan	model-free	compile::tests::compile_refuses_an_un
 poot-graph-plan	poot-graph-plan	model-free	compile::tests::compile_refuses_the_materializing_packed_moe_chain
 poot-graph-plan	poot-graph-plan	model-free	compile::tests::compile_reverts_a_retyped_view_with_its_readers_when_the_target_refuses_its_region
 poot-graph-plan	poot-graph-plan	model-free	compile::tests::compile_split_matmul_matches_dense_matmul
-poot-graph-plan	poot-graph-plan	model-free	compile::tests::compile_splits_a_stack_past_the_bit_offset_range_and_refuses_one_expert_past_it
+poot-graph-plan	poot-graph-plan	model-free	compile::tests::compile_splits_a_stack_past_the_word_offset_range_and_refuses_one_expert_past_it
 poot-graph-plan	poot-graph-plan	model-free	compile::tests::compile_splits_an_oversized_expert_stack_and_matches_the_unsplit_contraction
 poot-graph-plan	poot-graph-plan	model-free	compile::tests::compile_splits_an_oversized_matmul_weight
 poot-graph-plan	poot-graph-plan	model-free	compile::tests::compile_state_pairs_report_the_traced_roles
@@ -1201,7 +1201,7 @@ poot-graph-plan	poot-graph-plan	model-free	planner::packed_dequant::tests::a_fp8
 poot-graph-plan	poot-graph-plan	model-free	planner::packed_dequant::tests::a_fp8_prefill_linear_plans_the_register_tiled_gemm_on_wgpu
 poot-graph-plan	poot-graph-plan	model-free	planner::packed_dequant::tests::a_packed_tiled_contraction_over_the_watchdog_budget_splits_into_tile_ranges
 poot-graph-plan	poot-graph-plan	model-free	planner::packed_dequant::tests::a_prefill_indexed_contraction_above_the_gemv_grid_plans_a_folded_tiled_schedule
-poot-graph-plan	poot-graph-plan	model-free	planner::packed_dequant::tests::an_indexed_contraction_beyond_the_grid_or_the_bit_range_is_a_typed_refusal
+poot-graph-plan	poot-graph-plan	model-free	planner::packed_dequant::tests::an_indexed_contraction_beyond_the_grid_or_the_word_range_is_a_typed_refusal
 poot-graph-plan	poot-graph-plan	model-free	planner::packed_dequant::tests::an_indexed_contraction_is_a_gemv_until_the_cost_models_boundary_and_tiled_above_it
 poot-graph-plan	poot-graph-plan	model-free	planner::packed_dequant::tests::an_indexed_contraction_widens_its_gemv_columns_to_fit_the_grid
 poot-graph-plan	poot-graph-plan	model-free	planner::packed_dequant::tests::block_diagonal_ragged_m_per_block_compiles_to_tiled_not_serial
@@ -1932,6 +1932,7 @@ poot-kernelgen	poot-kernelgen	model-free	emit::tests::reads_spanning_a_word_boun
 poot-kernelgen	poot-kernelgen	model-free	emit::tests::reads_the_last_bit_of_a_word_without_touching_the_guard
 poot-kernelgen	poot-kernelgen	model-free	emit::tests::reads_within_one_word
 poot-kernelgen	poot-kernelgen	model-free	emit::tests::windows_equal_the_scalar_read_at_every_start_bit
+poot-kernelgen	poot-kernelgen	model-free	emit::tests::word_plus_bit_addressing_never_overflows_u32_up_to_16_gib
 poot-kernelgen	poot-kernelgen	model-free	fp8::tests::pack_round_trips_every_finite_code_and_zeroes_padding
 poot-kernelgen	poot-kernelgen	model-free	fp8::tests::unpack_matches_the_scalar_decode_for_every_byte_and_row_width
 poot-kernelgen	poot-kernelgen	model-free	fused::tests::a_foreign_op_or_operand_is_a_typed_refusal_from_every_fused_generator
@@ -2000,6 +2001,7 @@ poot-kernelgen	poot-kernelgen	model-free	packed::planar_contraction_tests::contr
 poot-kernelgen	poot-kernelgen	model-free	packed::planar_contraction_tests::contraction_tiled_matches_reference_at_the_planned_geometries
 poot-kernelgen	poot-kernelgen	model-free	packed::planar_contraction_tests::contraction_tiled_matches_reference_block_diagonal_ragged_for_every_planar_format
 poot-kernelgen	poot-kernelgen	model-free	packed::planar_contraction_tests::contraction_tiled_matches_reference_for_every_planar_format
+poot-kernelgen	poot-kernelgen	model-free	packed::row_gather_index_width_tests::qwen4_35b_output_weight_past_512_mib_compiles_and_validates_on_spirv
 poot-kernelgen	poot-kernelgen	model-free	packed::row_gather_index_width_tests::the_row_gather_offset_chain_is_64_bit_where_the_backend_is
 poot-kernelgen	poot-kernelgen	model-free	packed::row_gather_tests::row_gather_addresses_a_block_past_u32_bits_at_its_true_word
 poot-kernelgen	poot-kernelgen	model-free	packed::row_gather_tests::row_gather_bodies_compile_for_amdgcn

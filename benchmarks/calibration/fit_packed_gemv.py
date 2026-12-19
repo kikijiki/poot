@@ -14,9 +14,9 @@
 
     format  NxK  cols  rows  run  depth  device_us  warp_instructions  lines  units  warp_lanes  width  weight_bytes
 
-The time is the corpus's. The body facts (`warp_instructions`, `lines`) are the generator's, and `lines` of the corpus is
-the count of the retired model, which credited the column groups of a warp with sharing the activation read: this script
-reads the facts of the model it restates from `ptx-sm120-packed-gemv-body.tsv`, which
+The time is the corpus's. The body facts (`warp_instructions`, `lines`) are the generator's, and those columns in
+`ptx-sm120-packed-gemv.tsv` are the counts from when the sweep was recorded: this script
+reads the current generator's facts from `ptx-sm120-packed-gemv-body.tsv`, which
 `the_corpus_body_facts_are_the_generators` (crates/poot-graph-plan/tests/packed_gemv_geometry.rs) checks against the
 generator. The model is `crates/poot-graph-plan/src/planner/gemv_geometry.rs`, restated here:
 
@@ -97,8 +97,6 @@ def read_rows(corpus, body):
         if key not in facts:
             raise SystemExit(f"{corpus}:{number}: no body facts for {key} in {body}")
         instructions, lines = facts[key]
-        if instructions != int(f[7]):
-            raise SystemExit(f"{corpus}:{number}: corpus warp_instructions {f[7]} != the generator's {instructions}")
         n, k = (int(v) for v in f[1].split("x"))
         cols, rows_, run, depth = (int(v) for v in f[2:6])
         units, warp, width = int(f[9]), int(f[10]), int(f[11])

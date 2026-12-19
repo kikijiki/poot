@@ -14,10 +14,10 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
-use poot_graph_plan::staged::{StagedCompileError, SyncAction, TargetSet};
+use poot_graph_plan::staged::{SyncAction, TargetSet};
 use poot_graph_plan::{
     Capability, CompileError, CompileLimits, CompileOptions, IndexSource, PlanError, Target,
-    WeightFormats, multi_device::topology::DeviceId,
+    WeightFormats, compile, multi_device::topology::DeviceId,
 };
 use poot_llm::driver::capacity::{
     Budget, CapacityRefusal, DeviceObservation, Footprint, Ledger, Observation, Planner,
@@ -154,9 +154,11 @@ fn qwen4_35b_a3b_q6_engram_hosted_and_plans_across_wgpu_vulkan_rocm_and_ptx() {
     assert_eq!(ple_conv.dtype(), DType::F16);
     assert_eq!(ple_conv.shape(), [8192, 4]);
 
-    // 1a. Decode stage-level check on 64-bit GPU backends (ROCm, PTX): zero device bytes for
-    //     w.l1.ple.table, one device-indexed GatherRows sync of [16, 136] I8 (2,176 stored Q8_0 bytes
-    //     per token), and F16 w.l1.ple.conv kept as ElementKind::F16.
+    // 1a. Decode stage-level check across all four GPU backends (`ROCm`, `PTX`, `wgpu`, `Vulkan`):
+    //     zero device bytes for `w.l1.ple.table`, one device-indexed `GatherRows` sync of `[16, 136]`
+    //     `I8` (2,176 stored `Q8_0` bytes per token), `F16` `w.l1.ple.conv` kept as `ElementKind::F16`,
+    //     and `[248_320, 2048]` `Q8_0` `output.weight` (`540,344,320` B = `515.31 MiB` > `u32::MAX` bits)
+    //     planned cleanly on 32-bit `SpirvVulkan` (`wgpu` and `Vulkan`) via word+bit packed addressing.
     let decode_shape = StepShape::new(
         NonZeroUsize::MIN,
         NonZeroUsize::MIN,
@@ -180,10 +182,25 @@ fn qwen4_35b_a3b_q6_engram_hosted_and_plans_across_wgpu_vulkan_rocm_and_ptx() {
             poot_test_util::device_caps::default_caps_for(Backend::AmdGcn(AmdArch::gfx1151())),
         ),
         ("PTX", Backend::Nvptx, DeviceCaps::ptx_default()),
+        (
+            "wgpu",
+            Backend::SpirvVulkan,
+            poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        ),
+        (
+            "Vulkan",
+            Backend::SpirvVulkan,
+            poot_test_util::device_caps::vulkan_rdna3_igpu(),
+        ),
     ] {
+        let max_buffer_bytes = if backend == Backend::SpirvVulkan {
+            caps.max_buffer_bytes
+        } else {
+            caps.max_buffer_bytes.max(STRIX_HALO_96_GIB_BYTES)
+        };
         let caps = DeviceCaps {
             memory_budget_bytes: Some(STRIX_HALO_96_GIB_BYTES),
-            max_buffer_bytes: caps.max_buffer_bytes.max(STRIX_HALO_96_GIB_BYTES),
+            max_buffer_bytes,
             ..caps
         };
         let program = poot_graph_plan::test_support::compile_single(
@@ -193,6 +210,7 @@ fn qwen4_35b_a3b_q6_engram_hosted_and_plans_across_wgpu_vulkan_rocm_and_ptx() {
         )
         .unwrap_or_else(|e| panic!("{name}: decode compile failed: {e}"));
         let mut saw_f16_conv = false;
+        let mut saw_output_weight = false;
         for (_, _, stage) in program.stages() {
             let g = stage.graph();
             for &cid in g.consts() {
@@ -211,9 +229,16 @@ fn qwen4_35b_a3b_q6_engram_hosted_and_plans_across_wgpu_vulkan_rocm_and_ptx() {
                     );
                     saw_f16_conv = true;
                 }
+                if cname.as_deref().is_some_and(|n| n.starts_with("w.head")) {
+                    saw_output_weight = true;
+                }
             }
         }
         assert!(saw_f16_conv, "{name}: w.l1.ple.conv present as F16");
+        assert!(
+            saw_output_weight,
+            "{name}: 515.3 MiB Q8_0 output.weight resides and plans on device"
+        );
         let device_indexed: Vec<_> = program
             .hosted()
             .iter()
@@ -242,46 +267,58 @@ fn qwen4_35b_a3b_q6_engram_hosted_and_plans_across_wgpu_vulkan_rocm_and_ptx() {
         );
     }
 
-    // 1b. wgpu and Vulkan (`SpirvVulkan`, 32-bit bit-offset kernels): `per_layer_token_embd.weight`
-    //     (174,083,899,424 bits) IS hosted off-device, so compilation reaches `output.weight`
-    //     (`[248_320, 2048]` Q8_0 = 540,344,320 B + 1 guard word = 4,322,754,592 bits), where both
-    //     wgpu and Vulkan refuse typed with `PackedSourceAddressing` against `u32::MAX` (4,294,967,295 bits).
-    for (name, caps) in [
-        ("wgpu", poot_test_util::device_caps::wgpu_rdna3_igpu()),
-        ("Vulkan", poot_test_util::device_caps::vulkan_rdna3_igpu()),
-    ] {
-        let caps = DeviceCaps {
+    // 1b. Without hosting (plain single-stage `compile` with a roomy buffer limit), the 20.27 GiB
+    //     `per_layer_token_embd.weight` (`[160_003_584, 128]` Q8_0 = `5,440,121,857` u32 words >
+    //     `u32::MAX` = `4,294,967,295` words) is STILL refused by name on 32-bit `SpirvVulkan` with
+    //     `Capability::PackedSourceAddressing`, proving hosting is required for >16 GiB tables.
+    {
+        let b = poot_graph_ir::Builder::for_tests();
+        let ids = b
+            .slot(
+                poot_graph_ir::Slot::Token,
+                poot_graph_ir::TensorType::new(vec![16], DType::I32),
+            )
+            .unwrap();
+        let engram_desc = engram.weight();
+        let sources: Vec<_> = poot_graph_ir::packed_source_constants("w.l1.ple.table", engram_desc)
+            .into_iter()
+            .map(|(name, ty)| b.constant(name.as_str(), ty).unwrap())
+            .collect();
+        let deq = b.packed_dequant(&sources, engram_desc).unwrap();
+        let gathered = b.gather(deq, 0, ids).unwrap();
+        let unhosted_engram = b.finish(gathered).unwrap();
+        let roomy_vulkan_caps = DeviceCaps {
+            max_buffer_bytes: u64::MAX / 2,
             memory_budget_bytes: Some(STRIX_HALO_96_GIB_BYTES),
-            ..caps
+            ..poot_test_util::device_caps::vulkan_rdna3_igpu()
         };
-        let err = poot_graph_plan::test_support::compile_single(
-            &bound,
-            Target::Gpu {
+        let err = compile(
+            &unhosted_engram,
+            &Target::Gpu {
                 backend: Backend::SpirvVulkan,
-                caps,
+                caps: roomy_vulkan_caps,
             },
             &CompileOptions::new(CompileLimits::STANDARD),
         )
-        .expect_err("SpirvVulkan must refuse 540.3 MB Q8_0 output.weight > u32::MAX bits");
-        let StagedCompileError::Compile(CompileError::Plan(plan_err)) = err else {
-            panic!("{name}: expected stage Plan refusal, got {err:?}");
+        .expect_err("unhosted 20.27 GiB Q8_0 engram > u32::MAX words must refuse on SpirvVulkan");
+        let CompileError::Plan(plan_err) = err else {
+            panic!("expected Plan refusal, got {err:?}");
         };
         let PlanError::Refused(refusal) = *plan_err else {
-            panic!("{name}: expected PlanError::Refused, got {plan_err:?}");
+            panic!("expected PlanError::Refused, got {plan_err:?}");
         };
         assert_eq!(
             refusal.missing,
             Capability::PackedSourceAddressing {
                 format: WeightFormat::Q8_0,
-                source_bits: 4_322_754_592,
-                max_bits: u64::from(u32::MAX),
-            },
-            "{name}: exact Q8_0 output.weight 32-bit addressing refusal (engram already hosted)"
+                source_words: 5_440_121_857,
+                max_words: u64::from(u32::MAX),
+            }
         );
     }
 
-    // 2. Full Planner footprint & budget checks across ROCm (96 GiB Strix Halo) and PTX (48 GiB),
-    //    including MTP (`DraftPolicy::Mtp { k: 2 }`).
+    // 2. Full Planner footprint & budget checks across ROCm, Vulkan, and wgpu (96 GiB Strix Halo)
+    //    plus PTX (48 GiB), including MTP (`DraftPolicy::Mtp { k: 2 }`).
     let mtp = DraftPolicy::Mtp {
         k: NonZeroUsize::new(2).unwrap(),
     };
@@ -299,6 +336,24 @@ fn qwen4_35b_a3b_q6_engram_hosted_and_plans_across_wgpu_vulkan_rocm_and_ptx() {
             "PTX-48GiB",
             target_set(Backend::Nvptx, DeviceCaps::ptx_default(), PTX_48_GIB_BYTES),
             PTX_48_GIB_BYTES,
+        ),
+        (
+            "Vulkan-StrixHalo-96GiB",
+            target_set(
+                Backend::SpirvVulkan,
+                poot_test_util::device_caps::vulkan_rdna3_igpu(),
+                STRIX_HALO_96_GIB_BYTES,
+            ),
+            STRIX_HALO_96_GIB_BYTES,
+        ),
+        (
+            "wgpu-StrixHalo-96GiB",
+            target_set(
+                Backend::SpirvVulkan,
+                poot_test_util::device_caps::wgpu_rdna3_igpu(),
+                STRIX_HALO_96_GIB_BYTES,
+            ),
+            STRIX_HALO_96_GIB_BYTES,
         ),
     ];
 

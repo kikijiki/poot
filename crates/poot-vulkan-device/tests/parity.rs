@@ -1122,3 +1122,17 @@ fn q8_1_packed_contraction_matches_the_oracle_on_vulkan() {
     poot_executor_parity::precision::run_parity_declared(exec.as_mut(), target, &[fixture], policy)
         .unwrap_or_else(|e| panic!("{e}"));
 }
+
+/// A `[248_320, 2048]` `Q8_0` packed weight (`Qwen4-35B-A3B` `output.weight`, 515.31 MiB, past `u32::MAX`
+/// bits) compiles and executes `PackedRowGather` and decode `PackedContraction` on raw Vulkan without 32-bit
+/// bit-offset wrap-around across rows straddling and exceeding 512 MiB.
+#[test]
+fn a_packed_weight_past_512_mib_decodes_without_wrap_on_vulkan() {
+    let Some((mut exec, target)) = vulkan() else {
+        return;
+    };
+    poot_executor_parity::packed_serving::assert_packed_weight_past_512_mib_bit_exact(
+        exec.as_mut(),
+        target,
+    );
+}

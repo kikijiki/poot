@@ -1377,8 +1377,8 @@ mod row_gather_tests {
     /// word index it tried to read. A 64-bit offset names word 1509949440 (= `2^26 * 5 * 144 / 32`); a
     /// wrapped one names a word inside `u32::MAX / 32` (which a real, smaller table would silently read).
     ///
-    /// Mutation: in `DecodePlan::block_base_bit`, multiply the block in `u32` and widen it back; the fault names
-    /// a wrapped word and this goes red.
+    /// Mutation: in `DecodePlan::block_base_addr`, truncate the word offset to `u32` and widen it back; the fault
+    /// names a wrapped word on a >16 GiB table and this goes red.
     #[test]
     fn row_gather_addresses_a_block_past_u32_bits_at_its_true_word() {
         let spec = PackedKernelSpec {
@@ -4514,11 +4514,12 @@ mod row_gather_index_width_tests {
         emit_llvm_ir(&body, target).unwrap()
     }
 
-    /// POOT-1317: the IQ4_NL row gather's block-to-bit multiply (144 bits per block) and every word index
-    /// it loads through are `i64` on the backends whose kernels are 64-bit (PTX, ROCm), with no `trunc` of
-    /// the offset chain, so a PLE row past `u32::MAX` bits is addressed at its true word. SPIR-V for Vulkan
-    /// lowers `usize` to `i32` (its resource index is `i32`): the same multiply is `i32` there, which is why
-    /// the planner refuses a packed source past `u32::MAX` bits on that backend
+    /// POOT-1317: the IQ4_NL row gather's block-to-word multiply (`18 / 4 = 4` whole words per block, plus
+    /// `block / 2` words and `(block % 2) * 16` bits) and every word index it loads through are `i64` on the
+    /// backends whose kernels are 64-bit (PTX, ROCm), with no `trunc` of the offset chain, so a PLE row past
+    /// `u32::MAX` words is addressed at its true word. SPIR-V for Vulkan lowers `usize` to `i32` (its resource
+    /// index is `i32`): the same block-to-word multiply is `i32` there (never multiplying `block` by `144` bits),
+    /// addressing sources up to `u32::MAX` words (~16 GiB) while the planner refuses anything past that bound
     /// (`check_source_addressable`) instead of letting it wrap.
     ///
     /// Mutation: lower `usize` to `i32` on NVPTX in `usize_llty_of`; the NVPTX `mul i64` assertion goes red.
@@ -4529,18 +4530,23 @@ mod row_gather_index_width_tests {
             (CodegenTarget::AmdGcn(AmdArch::gfx1151()), "amdgcn"),
         ] {
             let ir = ir(target);
+            assert!(
+                !ir.lines()
+                    .any(|line| line.contains(" = mul ") && line.trim_end().ends_with(", 144")),
+                "{label}: block addressing must be word-strided, never block * 144 bits"
+            );
             let multiplies: Vec<&str> = ir
                 .lines()
-                .filter(|line| line.contains(" = mul ") && line.trim_end().ends_with(", 144"))
+                .filter(|line| line.contains(" = mul ") && line.trim_end().ends_with(", 4"))
                 .collect();
             assert!(
                 !multiplies.is_empty(),
-                "{label}: the block-to-bit multiply is emitted"
+                "{label}: the block-to-word multiply is emitted"
             );
             for line in &multiplies {
                 assert!(
                     line.contains("= mul i64 "),
-                    "{label}: 32-bit block-to-bit multiply: {line}"
+                    "{label}: 32-bit block-to-word multiply: {line}"
                 );
             }
             // The words param (`%p1`) is read through `i64` indices only.
@@ -4557,16 +4563,161 @@ mod row_gather_index_width_tests {
             }
         }
         let vulkan = ir(CodegenTarget::SpirvVulkan);
+        assert!(
+            !vulkan
+                .lines()
+                .any(|line| line.contains(" = mul ") && line.trim_end().ends_with(", 144")),
+            "SPIR-V for Vulkan must never multiply block by 144 bits"
+        );
         let multiplies: Vec<&str> = vulkan
             .lines()
-            .filter(|line| line.contains(" = mul ") && line.trim_end().ends_with(", 144"))
+            .filter(|line| line.contains(" = mul ") && line.trim_end().ends_with(", 4"))
             .collect();
         assert!(!multiplies.is_empty());
         for line in multiplies {
             assert!(
                 line.contains("= mul i32 "),
-                "SPIR-V for Vulkan multiplies in 32 bits: {line}"
+                "SPIR-V for Vulkan multiplies words in 32 bits: {line}"
             );
+        }
+    }
+
+    /// `Qwen4-35B-A3B`'s `[248_320, 2048]` `Q8_0` `output.weight` (`540,344,324` B = `515.31 MiB`,
+    /// `4,322,754,592` bits > `u32::MAX` bits, `135,086,081` words <= `u32::MAX` words) compiles to
+    /// `SpirvVulkan` across `RowGather`, decode `Gemv`, prefill `RegisterTiled`, and `PackedQ8_1Contraction`
+    /// (`IntDot4`), and every emitted SPIR-V module passes `spirv-val` (`vulkan1.2 --relax-block-layout`
+    /// and `vulkan1.3`).
+    #[test]
+    fn qwen4_35b_output_weight_past_512_mib_compiles_and_validates_on_spirv() {
+        use poot_codegen::{artifact_path, compile};
+        use poot_quant::{PackedWeight, SourceRole};
+        use poot_target::{Backend, RoundingConversions};
+        use std::num::NonZeroUsize;
+
+        use super::fixtures::{GEMV_SCHEDULES, register_tiled};
+        use super::kernel::packed_contraction;
+        use crate::{
+            BodyLimits, ContractionSpec, KernelRequest, PackedQ8_1Contraction, PackedRows,
+            Q8_1Schedule, generate,
+        };
+
+        poot_test_util::toolchain::require_tools(&["llc"]);
+        if std::env::var_os("POOT_REQUIRE_PTX").is_none() {
+            poot_test_util::toolchain::require_tools(&["spirv-val"]);
+        }
+        let has_spirv_val = crate::unit_helpers::which("spirv-val");
+        if !has_spirv_val {
+            poot_test_util::skip_report("poot-kernelgen", &"spirv-val not on PATH");
+        }
+
+        let (out_rows, k) = (248_320usize, 2048usize);
+        let weight = PackedWeight::try_new(WeightFormat::Q8_0, [out_rows, k]).unwrap();
+        let source_words = weight.slab_words(SourceRole::Blocks) as u64 + 1;
+        assert!(
+            source_words * 32 > u32::MAX as u64,
+            "Qwen4-35B-A3B output.weight exceeds 2^32 bits: {} bits",
+            source_words * 32
+        );
+        assert!(
+            source_words <= Backend::SpirvVulkan.max_word_offset(),
+            "Qwen4-35B-A3B output.weight fits SpirvVulkan's word bound: {source_words} words"
+        );
+
+        let caps = poot_test_util::device_caps::default_caps_for(Backend::SpirvVulkan);
+        let limits = BodyLimits {
+            max_instructions: NonZeroUsize::new(1 << 22).unwrap(),
+            max_locals: NonZeroUsize::new(1 << 18).unwrap(),
+        };
+
+        let row_gather = packed_kernel(
+            "qwen4_35b_q8_0_row_gather",
+            PackedKernelSpec {
+                format: WeightFormat::Q8_0,
+                op: PackedKernelOp::RowGather,
+            },
+        )
+        .unwrap();
+        let gemv_req =
+            KernelRequest::Contraction(ContractionSpec::Packed(crate::PackedContraction {
+                format: WeightFormat::Q8_0,
+                rows: PackedRows::Blocks,
+                schedule: GEMV_SCHEDULES[1],
+                epilogue: None,
+                precision: poot_graph_ir::OperandPrecision::Exact,
+                activation_stored: None,
+                grid: [(out_rows.div_ceil(4) * 32) as u32, 1, 1],
+                meta: vec![k as u32, out_rows as u32, 1, 0, 0],
+            }));
+        let gemv = generate(&gemv_req, &caps, &limits).unwrap().body;
+        let tiled = packed_contraction(
+            "qwen4_35b_q8_0_tiled",
+            WeightFormat::Q8_0,
+            register_tiled(4, k),
+            &[k as u32, out_rows as u32, 32, 0, 0],
+            None,
+            PackedRows::Blocks,
+            crate::contraction::TiledRead {
+                precision: poot_graph_ir::OperandPrecision::Exact,
+                activation_stored: None,
+                conversions: RoundingConversions::NONE,
+            },
+            caps.lds_bytes,
+        )
+        .unwrap();
+        let q8_1_sched = Q8_1Schedule::IntDot4 {
+            lanes_m: 8,
+            lanes_n: 8,
+            reg_m: 4,
+            reg_n: 4,
+        };
+        let (edge_m, edge_n) = q8_1_sched.output_tile();
+        let total_tiles = 32usize.div_ceil(edge_m) * out_rows.div_ceil(edge_n);
+        let q8_1_req =
+            KernelRequest::Contraction(ContractionSpec::PackedQ8_1(PackedQ8_1Contraction {
+                format: WeightFormat::Q8_0,
+                rows: PackedRows::Blocks,
+                schedule: q8_1_sched,
+                epilogue: None,
+                grid: [64, 1, 1],
+                meta: vec![k as u32, out_rows as u32, 32, total_tiles as u32, 0],
+            }));
+        let q8_1 = generate(&q8_1_req, &caps, &limits).unwrap().body;
+
+        let dir = std::env::temp_dir().join("poot-kernelgen-past-512mib-spirv");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, body) in [
+            ("qwen4_35b_q8_0_row_gather", &row_gather),
+            ("qwen4_35b_q8_0_gemv", &gemv),
+            ("qwen4_35b_q8_0_tiled", &tiled),
+            ("qwen4_35b_q8_0_q8_1_dot4", &q8_1),
+        ] {
+            let spv_path = artifact_path(&dir, name, CodegenTarget::SpirvVulkan);
+            let ir = compile(body, CodegenTarget::SpirvVulkan, &spv_path)
+                .unwrap_or_else(|e| panic!("{name}: SpirvVulkan compile failed: {e}"));
+            assert!(
+                !ir.lines()
+                    .any(|line| line.contains(" = mul ") && line.trim_end().ends_with(", 272")),
+                "{name}: SPIR-V IR must never multiply block index by 272 bits"
+            );
+            if has_spirv_val {
+                for env in ["vulkan1.2", "vulkan1.3"] {
+                    let mut cmd = std::process::Command::new("spirv-val");
+                    if env == "vulkan1.2" {
+                        cmd.arg("--relax-block-layout");
+                    }
+                    let out = cmd
+                        .arg("--target-env")
+                        .arg(env)
+                        .arg(&spv_path)
+                        .output()
+                        .expect("execute spirv-val");
+                    assert!(
+                        out.status.success(),
+                        "{name}: spirv-val (--target-env {env}) failed:\n{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            }
         }
     }
 }

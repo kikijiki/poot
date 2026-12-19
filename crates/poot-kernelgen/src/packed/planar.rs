@@ -22,7 +22,7 @@ use super::float_decode::{FloatDecode, emit_float_decode};
 use super::kernel::PackedRunSharing;
 use super::source::Source;
 use crate::KernelGenError;
-use crate::emit::{Emit, bin, c32, copy, cu};
+use crate::emit::{BitAddr, Emit, bin, c32, copy, cu};
 use poot_target::RoundingConversions;
 
 fn reject(format: WeightFormat, reason: &'static str) -> KernelGenError {
@@ -252,8 +252,8 @@ impl PlanarPlan {
         }
         if let Some(field_bits) = self.run_field_bits(count) {
             let codes = self.operands[self.codes];
-            let bit = self.emit_operand_bit(e, at, &codes, k0);
-            loaded.push(at.src[self.codes].read_bits(e, bit, field_bits));
+            let addr = self.emit_operand_addr(e, at, &codes, k0);
+            loaded.push(at.src[self.codes].read_bits(e, addr, field_bits));
         }
         loaded
     }
@@ -377,7 +377,7 @@ impl PlanarPlan {
     }
 
     /// `operand`'s raw stored bits at logical `(o, k)`: `poot_quant::decode::read_planar`'s
-    /// `element`/`lane`/`stored_shape`/bit-offset chain, emitted.
+    /// `element`/`lane`/`stored_shape`/address chain, emitted.
     fn emit_operand_bits(
         &self,
         e: &mut Emit,
@@ -386,18 +386,18 @@ impl PlanarPlan {
         operand: &PlanarOperand,
         k: Local,
     ) -> Local {
-        let bit = self.emit_operand_bit(e, at, operand, k);
-        at.src[source_index].read_bits(e, bit, operand.bits)
+        let addr = self.emit_operand_addr(e, at, operand, k);
+        at.src[source_index].read_bits(e, addr, operand.bits)
     }
 
-    /// The bit offset in `operand`'s source of the stored bits at logical `(o, k)`.
-    fn emit_operand_bit(
+    /// The word-plus-bit address in `operand`'s source of the stored bits at logical `(o, k)`.
+    fn emit_operand_addr(
         &self,
         e: &mut Emit,
         at: PlanarRow,
         operand: &PlanarOperand,
         k: Local,
-    ) -> Local {
+    ) -> BitAddr {
         let PlanarRow {
             src,
             o,
@@ -410,7 +410,7 @@ impl PlanarPlan {
         let out_element = emit_extent_element(e, operand.grid[0], o, group_of_k);
         let k_element = emit_extent_element(e, operand.grid[1], k, group_of_k);
         let mut element = [out_element, k_element];
-        let mut lane = e.let_(Ty::Usize, Rvalue::Use(cu(0)));
+        let mut lane = None;
         if let Some(packing) = operand.packing {
             let axis = axis_index(packing.axis);
             let lane_value = bin(
@@ -427,7 +427,7 @@ impl PlanarPlan {
                 copy(element[axis]),
                 cu(packing.values_per_word),
             );
-            lane = emit_lane_order(e, packing.lanes, lane_value);
+            lane = Some(emit_lane_order(e, packing.lanes, lane_value));
         }
         let out_grid = emit_extent_grid(e, operand.grid[0], out_total, groups_total);
         let k_grid = emit_extent_grid(e, operand.grid[1], k_total, groups_total);
@@ -444,18 +444,21 @@ impl PlanarPlan {
             Major::OutMajor => element[1],
             Major::KMajor => element[0],
         };
-        let row_cols = bin(e, Ty::Usize, BinOp::Mul, copy(row), copy(columns));
-        let elem_index = bin(e, Ty::Usize, BinOp::Add, copy(row_cols), copy(column));
-        let elem_bits = operand.element_bytes() * 8;
-        let base_bit = bin(e, Ty::Usize, BinOp::Mul, copy(elem_index), cu(elem_bits));
-        let lane_bit = bin(
-            e,
-            Ty::Usize,
-            BinOp::Mul,
-            copy(lane),
-            cu(operand.bits as usize),
-        );
-        bin(e, Ty::Usize, BinOp::Add, copy(base_bit), copy(lane_bit))
+        let base_addr =
+            BitAddr::from_2d_byte_stride(e, row, columns, column, operand.element_bytes());
+        match lane {
+            Some(lane) => {
+                let lane_bit = bin(
+                    e,
+                    Ty::Usize,
+                    BinOp::Mul,
+                    copy(lane),
+                    cu(operand.bits as usize),
+                );
+                base_addr.add_local(e, lane_bit)
+            }
+            None => base_addr,
+        }
     }
 
     /// The static per-group K-value count (`GroupMap::Contiguous`'s size), when this format's
@@ -505,8 +508,7 @@ impl PlanarPlan {
                 let group_index = self
                     .group_index
                     .expect("act-order GPTQ has a GroupIndex source");
-                let bit = bin(e, Ty::Usize, BinOp::Mul, copy(k), cu(32));
-                let bits = src[group_index].read_bits(e, bit, 32);
+                let bits = src[group_index].read_word(e, k);
                 // g_idx is stored as a signed i32, but every admitted value is a nonnegative,
                 // in-range group index: `poot_quant::PackedPayload::try_new`'s content validation
                 // (`FormatDescriptor::first_invalid_group_index`, card 542c) refuses a

@@ -506,3 +506,11 @@ fn a_packed_gemv_epilogue_agrees_with_the_oracle_on_wgpu() {
     };
     shared::assert_packed_gemv_epilogue(&mut engine, target, false);
 }
+
+#[test]
+fn a_packed_weight_past_512_mib_decodes_without_wrap_on_wgpu() {
+    let Some((mut engine, target)) = engine() else {
+        return;
+    };
+    shared::assert_packed_weight_past_512_mib_bit_exact(&mut engine, target);
+}

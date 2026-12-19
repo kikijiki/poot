@@ -1872,15 +1872,24 @@ mod tests {
     }
 
     /// POOT-1505: a shape no fragment tiling holds at a whole-request depth stages one fragment step a round, and only
-    /// such a shape. On the wgpu caps (a one-wave fragment workgroup) a narrowed packed linear of 4 rows over an
-    /// act-order GPTQ weight (8 columns of 256, 4 groups) holds 136 registers in the 16 x 16 tile at a 32-deep round
-    /// against the held share of 128, and plans at 16 (72); the same linear over Q8_0 holds a 64-deep round (104) and
-    /// keeps it. Mutation: drop the one-step fallback of `RegisterTiling::candidates`; the GPTQ row has no fragment
-    /// tiling and reads `None`.
+    /// such a shape. On a one-wave fragment workgroup a narrowed packed linear of 4 rows over an act-order GPTQ weight
+    /// (8 columns of 256, 4 groups) holds 104 registers in the 16 x 16 tile at a 32-deep round (word-aligned
+    /// `GroupIndex` reads issue one word load per element instead of two, shrinking 136 to 104): on the default 256-VGPR
+    /// SPIR-V caps (held share 128) it holds 32, and on a 192-register lane file (held share 96) it plans at 16 (56)
+    /// while the same linear over Q8_0 still holds a 64-deep round and keeps it. Mutation: drop the one-step fallback of
+    /// `RegisterTiling::candidates`; the 192-register GPTQ row has no fragment tiling and reads `None`.
     #[test]
     fn a_shape_no_whole_round_holds_stages_one_fragment_step() {
         use poot_quant::{GroupMap, WeightFormat};
-        let caps = poot_test_util::device_caps::default_caps_for(poot_target::Backend::SpirvVulkan);
+        let caps_256 =
+            poot_test_util::device_caps::default_caps_for(poot_target::Backend::SpirvVulkan);
+        let caps_192 = poot_target::DeviceCaps {
+            register_file: poot_target::Queried::Known(poot_target::RegisterFile {
+                per_lane: 192,
+                per_workgroup: 192 * 32,
+            }),
+            ..caps_256
+        };
         let linear = |format| TiledShape {
             blocks: 1,
             m_per_block: 4,
@@ -1897,16 +1906,30 @@ mod tests {
                 groups: std::num::NonZeroUsize::new(4).unwrap(),
             },
         };
-        let depth = |format| {
-            RegisterTiling::tiling_of(linear(format), &caps, Feasibility::Model)
+        let depth = |format, caps: &poot_target::DeviceCaps| {
+            RegisterTiling::tiling_of(linear(format), caps, Feasibility::Model)
                 .map(RegisterTiling::depth)
         };
         assert_eq!(
-            depth(act_order),
-            Some(16),
-            "the act-order GPTQ linear: one 16-deep fragment step"
+            depth(act_order, &caps_256),
+            Some(32),
+            "the act-order GPTQ linear fits a 32-deep round (104 <= 128) on a 256-VGPR lane"
         );
-        assert_eq!(depth(WeightFormat::Q8_0), Some(64), "the Q8_0 linear");
+        assert_eq!(
+            depth(act_order, &caps_192),
+            Some(16),
+            "the act-order GPTQ linear falls back to one 16-deep fragment step on a 96-register held share"
+        );
+        assert_eq!(
+            depth(WeightFormat::Q8_0, &caps_192),
+            Some(64),
+            "the Q8_0 linear still holds a 64-deep round"
+        );
+        assert_eq!(
+            depth(WeightFormat::Q8_0, &caps_256),
+            Some(64),
+            "the Q8_0 linear holds its 64-deep round (104 <= 128)"
+        );
     }
 
     /// The selection costs a grouped contraction at the blocks its grouping can take, not over its ungrouped rows

@@ -16,7 +16,7 @@ use poot_target::RoundingConversions;
 
 use super::quantize::emit_f16_bits_to_f32;
 use crate::KernelGenError;
-use crate::emit::{Emit, bin, c32, copy, cu};
+use crate::emit::{Emit, bin, c32, copy, cu, emit_byte_stride_words};
 use crate::helpers::elem;
 
 /// Validated block-format metadata for `Q8_1` integer contractions.
@@ -128,8 +128,8 @@ pub(crate) struct RawWeightStage<'a> {
     pub(crate) w_lds_array: u8,
     pub(crate) words_buf: Local,
     pub(crate) last_word_idx: Local,
-    /// Optional byte offset of the selected expert's slab (already a multiple of 4 bytes).
-    pub(crate) slab_bytes: Option<Local>,
+    /// Optional `u32`-word offset of the selected expert's slab.
+    pub(crate) slab_words: Option<Local>,
     pub(crate) col_base: Local,
     pub(crate) block_weight_row0: Local,
     pub(crate) max_weight_row: Local,
@@ -149,7 +149,6 @@ pub(crate) fn emit_stage_raw_weight_blocks(e: &mut Emit, stage: &RawWeightStage<
     let w_stride = info.w_stride_words;
     let block_bytes = info.layout.bytes;
     let total_words = stage.edge_n * words_per_block;
-    let aligned_blocks = block_bytes.is_multiple_of(4);
 
     for iter in 0..total_words.div_ceil(stage.workgroup_lanes) {
         let slot = if iter == 0 {
@@ -213,14 +212,11 @@ pub(crate) fn emit_stage_raw_weight_blocks(e: &mut Emit, stage: &RawWeightStage<
             );
             bin(e, Ty::Usize, BinOp::Add, copy(row_blocks), copy(stage.wb))
         };
-        let block_byte = {
-            let rel = bin(e, Ty::Usize, BinOp::Mul, copy(block_idx), cu(block_bytes));
-            match stage.slab_bytes {
-                Some(slab) => bin(e, Ty::Usize, BinOp::Add, copy(slab), copy(rel)),
-                None => rel,
-            }
+        let (rel_word, byte_rem_opt) = emit_byte_stride_words(e, block_idx, block_bytes);
+        let word0 = match stage.slab_words {
+            Some(slab) => bin(e, Ty::Usize, BinOp::Add, copy(slab), copy(rel_word)),
+            None => rel_word,
         };
-        let word0 = bin(e, Ty::Usize, BinOp::Div, copy(block_byte), cu(4));
         let g_word = bin(e, Ty::Usize, BinOp::Add, copy(word0), copy(word_in_block));
         let lo_idx = bin(
             e,
@@ -233,52 +229,52 @@ pub(crate) fn emit_stage_raw_weight_blocks(e: &mut Emit, stage: &RawWeightStage<
             Ty::U32,
             Rvalue::Use(Operand::Copy(elem(stage.words_buf, lo_idx))),
         );
-        let word_val = if aligned_blocks {
-            lo
-        } else {
-            let byte_rem = bin(e, Ty::Usize, BinOp::Rem, copy(block_byte), cu(4));
-            let byte_rem_u32 = e.let_(
-                Ty::U32,
-                Rvalue::Cast {
-                    to: Ty::U32,
-                    operand: copy(byte_rem),
-                },
-            );
-            let bit_shift = bin(e, Ty::U32, BinOp::Shl, copy(byte_rem_u32), c32(3));
-            let g_next = bin(e, Ty::Usize, BinOp::Add, copy(g_word), cu(1));
-            let hi_idx = bin(
-                e,
-                Ty::Usize,
-                BinOp::Min,
-                copy(g_next),
-                copy(stage.last_word_idx),
-            );
-            let hi = e.let_(
-                Ty::U32,
-                Rvalue::Use(Operand::Copy(elem(stage.words_buf, hi_idx))),
-            );
-            let lo_shifted = bin(e, Ty::U32, BinOp::Shr, copy(lo), copy(bit_shift));
-            let is_zero = bin(e, Ty::Bool, BinOp::Eq, copy(bit_shift), c32(0));
-            let zero_u32 = e.let_(Ty::U32, Rvalue::Use(c32(0)));
-            let inv_raw = bin(e, Ty::U32, BinOp::Sub, c32(32), copy(bit_shift));
-            let inv_shift = e.let_(
-                Ty::U32,
-                Rvalue::Select {
-                    condition: copy(is_zero),
-                    if_true: copy(zero_u32),
-                    if_false: copy(inv_raw),
-                },
-            );
-            let hi_shifted = bin(e, Ty::U32, BinOp::Shl, copy(hi), copy(inv_shift));
-            let hi_part = e.let_(
-                Ty::U32,
-                Rvalue::Select {
-                    condition: copy(is_zero),
-                    if_true: copy(zero_u32),
-                    if_false: copy(hi_shifted),
-                },
-            );
-            bin(e, Ty::U32, BinOp::BitOr, copy(lo_shifted), copy(hi_part))
+        let word_val = match byte_rem_opt {
+            None => lo,
+            Some(byte_rem) => {
+                let byte_rem_u32 = e.let_(
+                    Ty::U32,
+                    Rvalue::Cast {
+                        to: Ty::U32,
+                        operand: copy(byte_rem),
+                    },
+                );
+                let bit_shift = bin(e, Ty::U32, BinOp::Shl, copy(byte_rem_u32), c32(3));
+                let g_next = bin(e, Ty::Usize, BinOp::Add, copy(g_word), cu(1));
+                let hi_idx = bin(
+                    e,
+                    Ty::Usize,
+                    BinOp::Min,
+                    copy(g_next),
+                    copy(stage.last_word_idx),
+                );
+                let hi = e.let_(
+                    Ty::U32,
+                    Rvalue::Use(Operand::Copy(elem(stage.words_buf, hi_idx))),
+                );
+                let lo_shifted = bin(e, Ty::U32, BinOp::Shr, copy(lo), copy(bit_shift));
+                let is_zero = bin(e, Ty::Bool, BinOp::Eq, copy(bit_shift), c32(0));
+                let zero_u32 = e.let_(Ty::U32, Rvalue::Use(c32(0)));
+                let inv_raw = bin(e, Ty::U32, BinOp::Sub, c32(32), copy(bit_shift));
+                let inv_shift = e.let_(
+                    Ty::U32,
+                    Rvalue::Select {
+                        condition: copy(is_zero),
+                        if_true: copy(zero_u32),
+                        if_false: copy(inv_raw),
+                    },
+                );
+                let hi_shifted = bin(e, Ty::U32, BinOp::Shl, copy(hi), copy(inv_shift));
+                let hi_part = e.let_(
+                    Ty::U32,
+                    Rvalue::Select {
+                        condition: copy(is_zero),
+                        if_true: copy(zero_u32),
+                        if_false: copy(hi_shifted),
+                    },
+                );
+                bin(e, Ty::U32, BinOp::BitOr, copy(lo_shifted), copy(hi_part))
+            }
         };
 
         let lds_idx = {

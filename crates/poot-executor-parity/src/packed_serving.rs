@@ -665,7 +665,7 @@ pub fn assert_split_expert_stack_bit_exact(exec: &mut dyn Executor, target: Targ
     }
 }
 
-/// POOT-1323: a stacked table past 512 MiB stays whole and runs bit-exact with 64-bit offsets.
+/// POOT-1323: a stacked table past 512 MiB stays whole and runs bit-exact.
 pub fn assert_stack_past_512_mib_bit_exact(exec: &mut dyn Executor, target: Target) {
     run_indexed_case(
         exec,
@@ -679,6 +679,255 @@ pub fn assert_stack_past_512_mib_bit_exact(exec: &mut dyn Executor, target: Targ
             indexed_rows: IndexedRows::Gemv,
         },
     );
+}
+
+/// A single `[248_320, 2048]` `Q8_0` packed weight (`Qwen4-35B-A3B` `output.weight`: `540,344,324` B =
+/// `515.31 MiB`, `4,322,754,592` bits > `u32::MAX` bits) plans and executes accurately past the 512 MiB
+/// boundary without 32-bit bit-offset wrap-around in both `PackedRowGather` and `PackedContraction` (decode
+/// Gemv, one-hot bit-exact and dense full-row accumulation).
+///
+/// Row `246_723` (`4,294,953,984 .. 4,294,971,392` bits) straddles `2^32` bits at block `48`; under a
+/// 32-bit bit-offset wrap (`block * 272` in `u32`), row `246_724` aliases into rows `0..=1` and row
+/// `248_319` aliases into rows `1595..=1596`. Populating both the high rows and their low wrap-around
+/// alias targets with distinct non-zero blocks turns any 32-bit bit-offset wrap red.
+pub fn assert_packed_weight_past_512_mib_bit_exact(exec: &mut dyn Executor, target: Target) {
+    const VOCAB: usize = 248_320;
+    const WIDTH: usize = 2048;
+    const ROW_BYTES: usize = (WIDTH / 32) * 34;
+    const PROBED_ROWS: [usize; 7] = [0, 1, 1595, 1596, 246_723, 246_724, 248_319];
+    const ZERO_SENTINEL_ROWS: [usize; 3] = [2, 100_000, 248_318];
+
+    let weight = poot_quant::PackedWeight::try_new(WeightFormat::Q8_0, [VOCAB, WIDTH]).unwrap();
+    let total_bytes = weight.source_bytes(poot_quant::SourceRole::Blocks);
+    assert_eq!(total_bytes, VOCAB * ROW_BYTES);
+    assert!(
+        (total_bytes as u64) * 8 > u32::MAX as u64,
+        "weight exceeds 2^32 bits"
+    );
+
+    let mut bytes = vec![0u8; total_bytes];
+    for (idx, &row) in PROBED_ROWS.iter().enumerate() {
+        let row_payload = poot_quant::test_support::packed::prescribed_scale_payload(
+            WeightFormat::Q8_0,
+            [1, WIDTH],
+            (idx as u64 + 1) * 97 + 13,
+        );
+        let src = row_payload.bytes(poot_quant::SourceRole::Blocks);
+        assert_eq!(src.len(), ROW_BYTES);
+        bytes[row * ROW_BYTES..(row + 1) * ROW_BYTES].copy_from_slice(src);
+    }
+    let owner = Arc::new(
+        PackedPayload::try_new(
+            weight,
+            [(poot_quant::SourceRole::Blocks, StoredBytes::from(bytes))],
+        )
+        .expect("all-zero blocks and sanitized prescribed rows are valid Q8_0"),
+    );
+
+    let mut oracle_rows: HashMap<usize, Vec<f32>> = HashMap::new();
+    for &row in &PROBED_ROWS {
+        let mut decoded = vec![0.0f32; WIDTH];
+        owner.decode_row(row, &mut decoded).unwrap();
+        assert!(
+            decoded.iter().any(|&v| v.abs() > 1e-3),
+            "probed row {row} must decode non-zero"
+        );
+        oracle_rows.insert(row, decoded);
+    }
+    assert_ne!(oracle_rows[&246_724], oracle_rows[&0]);
+    assert_ne!(oracle_rows[&248_319], oracle_rows[&1595]);
+
+    // Build both `PackedRowGather` and decode `PackedContraction` over the same `"output"` linear carrier so
+    // the 515.31 MiB buffer is uploaded once on `exec`.
+    let gather_ids = [0usize, 246_723, 246_724, 248_319];
+    let (gather_graph, token_key) = {
+        let b = Builder::for_tests();
+        let token = b
+            .slot(
+                Slot::Token,
+                TensorType::new(vec![gather_ids.len()], DType::I32),
+            )
+            .unwrap();
+        let rows = poot_graph_ir::test_support::packed_graphs::packed_embedding(
+            &b,
+            token,
+            "output",
+            owner.weight(),
+        )
+        .unwrap();
+        let g = b.finish(rows).unwrap();
+        let tk = g.meta(token.id()).slot_key().unwrap().clone();
+        (g, tk)
+    };
+    let (linear_graph, x_key) = {
+        let b = Builder::for_tests();
+        let x = b
+            .slot_named(Slot::Activation, "x", TensorType::f32(vec![1, WIDTH]))
+            .unwrap();
+        let y = poot_graph_ir::test_support::packed_graphs::packed_linear(
+            &b,
+            x,
+            "output",
+            owner.weight(),
+            None,
+            None,
+        )
+        .unwrap();
+        let g = b.finish(y).unwrap();
+        let xk = g.meta(x.id()).slot_key().unwrap().clone();
+        (g, xk)
+    };
+
+    let owners = HashMap::from([("output".to_string(), Arc::clone(&owner))]);
+    let store = store_for(&linear_graph, &owners);
+    let mut linear_weights = ConstWeights::new(&store);
+    let named_linear = linear_weights.graph(&linear_graph);
+    let mut gather_weights = ConstWeights::new(&store);
+    let named_gather = gather_weights.graph(&gather_graph);
+
+    let gather_program = staged(target, &named_gather);
+    assert!(
+        gather_program
+            .stages()
+            .next()
+            .unwrap()
+            .2
+            .graph()
+            .eqns()
+            .iter()
+            .any(|eqn| matches!(eqn.op, OpKind::PackedRowGather { .. })),
+        "compile claims the 515.31 MiB PackedRowGather"
+    );
+    let linear_program = staged(target, &named_linear);
+    assert_claims_packed_contraction(linear_program.stages().next().unwrap().2.graph());
+
+    let exe = exec
+        .load_weights(Arc::clone(&store), Arc::new(linear_weights.map()), None)
+        .unwrap();
+
+    // 1. `PackedRowGather` across low row `0`, straddling row `246_723`, and past-512-MiB rows `246_724` & `248_319`.
+    let gather_entry = exec.add_entry(exe, &gather_program).unwrap();
+    let token_i32: Vec<i32> = gather_ids.iter().map(|&id| id as i32).collect();
+    let gather_vals = [(
+        token_key,
+        vec![gather_ids.len()],
+        DType::I32,
+        i32_bytes(&token_i32),
+    )];
+    let gathered = bytes_to_f32(
+        &exec
+            .step(exe, gather_entry, &slot_inputs(&gather_vals), &mut NoSync)
+            .expect("PackedRowGather past 512 MiB step")
+            .read()
+            .unwrap(),
+    );
+    exec.remove_entry(exe, gather_entry).unwrap();
+    assert_eq!(gathered.len(), gather_ids.len() * WIDTH);
+    for (r, &id) in gather_ids.iter().enumerate() {
+        let want = &oracle_rows[&id];
+        for (c, (&got, &expected)) in gathered[r * WIDTH..(r + 1) * WIDTH]
+            .iter()
+            .zip(want)
+            .enumerate()
+        {
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "PackedRowGather past 512 MiB row id={id} col={c}: device {got} vs oracle {expected}"
+            );
+        }
+    }
+
+    // 2. `PackedContraction` decode Gemv (`[1, 2048] x [248_320, 2048]^T`):
+    //    - Step 0: one-hot at column `48 * 32 + 19 = 1555` (the block straddling `2^32` bits in row `246_723`),
+    //      bit-exact across every probed and zero-sentinel row.
+    //    - Step 1 (replay): dense non-zero activation across all 2048 columns, matching the full dot product
+    //      within Tier-2 tolerance on every probed row and staying exact 0.0 on zero-sentinel rows.
+    let linear_entry = exec.add_entry(exe, &linear_program).unwrap();
+    let hot_col = 48 * 32 + 19;
+    let one_hot_vals = [(
+        x_key.clone(),
+        vec![1, WIDTH],
+        DType::F32,
+        one_hot_bytes(1, WIDTH, |_| hot_col),
+    )];
+    let got_one_hot = bytes_to_f32(
+        &exec
+            .step(exe, linear_entry, &slot_inputs(&one_hot_vals), &mut NoSync)
+            .expect("PackedContraction past 512 MiB one-hot step")
+            .read()
+            .unwrap(),
+    );
+    assert_eq!(got_one_hot.len(), VOCAB);
+    for &row in &PROBED_ROWS {
+        let want = oracle_rows[&row][hot_col];
+        assert_eq!(
+            canonical(got_one_hot[row]),
+            canonical(want),
+            "PackedContraction past 512 MiB one-hot row {row} col {hot_col}: device {} vs oracle {want}",
+            got_one_hot[row]
+        );
+    }
+    for &row in &ZERO_SENTINEL_ROWS {
+        assert_eq!(
+            canonical(got_one_hot[row]),
+            canonical(0.0),
+            "zero-sentinel row {row} must stay 0.0"
+        );
+    }
+
+    let dense_x = fill(35, WIDTH);
+    let dense_vals = [(x_key, vec![1, WIDTH], DType::F32, f32_bytes(&dense_x))];
+    let got_dense = bytes_to_f32(
+        &exec
+            .step(exe, linear_entry, &slot_inputs(&dense_vals), &mut NoSync)
+            .expect("PackedContraction past 512 MiB dense replay step")
+            .read()
+            .unwrap(),
+    );
+    exec.remove_entry(exe, linear_entry).unwrap();
+    exec.unload(exe).unwrap();
+
+    assert_eq!(got_dense.len(), VOCAB);
+    let tol = linear_program.numerics_class().tolerance();
+    let dot = |w_row: &[f32]| -> f32 {
+        w_row
+            .iter()
+            .zip(&dense_x)
+            .map(|(&w, &x)| w * x)
+            .sum::<f32>()
+    };
+    let want_probed: Vec<f32> = PROBED_ROWS
+        .iter()
+        .map(|row| dot(&oracle_rows[row]))
+        .collect();
+    let got_probed: Vec<f32> = PROBED_ROWS.iter().map(|&row| got_dense[row]).collect();
+    poot_test_util::assert_close_scaled(
+        &got_probed,
+        &want_probed,
+        tol,
+        "PackedContraction past 512 MiB dense dot products",
+    );
+    // Confirm the high rows' dense outputs are far from their 32-bit bit-wrap alias rows.
+    assert!(
+        (got_dense[246_724] - got_dense[0]).abs() > 1e-2,
+        "row 246_724 ({}) must not alias row 0 ({})",
+        got_dense[246_724],
+        got_dense[0]
+    );
+    assert!(
+        (got_dense[248_319] - got_dense[1595]).abs() > 1e-2,
+        "row 248_319 ({}) must not alias row 1595 ({})",
+        got_dense[248_319],
+        got_dense[1595]
+    );
+    for &row in &ZERO_SENTINEL_ROWS {
+        assert_eq!(
+            canonical(got_dense[row]),
+            canonical(0.0),
+            "zero-sentinel row {row} must stay 0.0 on dense replay"
+        );
+    }
 }
 
 /// SC-002: an unaligned expert slab (102 bytes padded to 104) runs bit-exact across experts.

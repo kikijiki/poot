@@ -3435,12 +3435,12 @@ mod checkpoint {
         })
     }
 
-    /// `Qwen4-35B-A3B-UD-Q6_K_XL` device receipt: on `wgpu`, asserts the planner hosts the 20.27 GiB
-    /// `per_layer_token_embd.weight` and then refuses `output.weight` (`[248_320, 2048]` `Q8_0` =
-    /// `4,322,754,592` bits) typed with `Capability::PackedSourceAddressing`. On `Rocm` and `Ptx`,
-    /// verifies built-in MTP speculative decode (`DraftPolicy::Mtp { k: 2 }`), plain decode coherence
-    /// (`" Paris"`), exact token equality between MTP and plain decode, `weights_bytes` (~27.85 GiB with
-    /// MTP / 26.99 GiB without, 0 VRAM for the 20.27 GiB engram table), and `RssFile` release.
+    /// `Qwen4-35B-A3B-UD-Q6_K_XL` device receipt: across `Wgpu`, `Rocm`, and `Ptx`, verifies the planner
+    /// hosts the 20.27 GiB `per_layer_token_embd.weight` off-device, runs `[248_320, 2048]` `Q8_0`
+    /// `output.weight` (`515.31 MiB`) on device, executes built-in MTP speculative decode
+    /// (`DraftPolicy::Mtp { k: 2 }`) and plain decode coherence (`" Paris"`), asserts exact token equality
+    /// between MTP and plain decode, checks `weights_bytes` (~27.85 GiB with MTP / 26.99 GiB without,
+    /// 0 VRAM for the 20.27 GiB engram table), and logs host `RssFile` release.
     fn qwen4_35b_a3b_device_receipt(path: &std::path::Path, choice: BackendChoice) {
         let handle = load(path);
         let executor = match open(choice) {
@@ -3450,44 +3450,6 @@ mod checkpoint {
         let capacity = 64;
         let mut limits = options(8, capacity);
         limits.prepared.max_retained_bytes = NonZeroU64::new(1 << 38).unwrap();
-        if matches!(choice, BackendChoice::Wgpu) {
-            let targets = executor.target_set();
-            let device_opts = executor.device_options(limits.prefill.limits);
-            let shapes = crate::driver::ServingShapes::turn(
-                AdmittedKvLayout::Contiguous,
-                &[crate::driver::EntrySuffix::GREEDY],
-            );
-            let err = match crate::driver::capacity::Planner::new(
-                Arc::clone(&handle),
-                &targets,
-                crate::driver::placement::Placement::Single,
-                device_opts,
-            )
-            .unwrap()
-            .plan(limits, &shapes, &[])
-            {
-                Ok(_) => panic!("wgpu must refuse output.weight over u32::MAX bits"),
-                Err(err) => err,
-            };
-            let crate::driver::capacity::CandidatePlanError::Driver(
-                crate::driver::error::DriverError::Unsupported(
-                    crate::driver::error::Unsupported::Plan(refusal),
-                ),
-            ) = &err
-            else {
-                panic!("expected Driver(Unsupported(Plan(..))), got {err}");
-            };
-            assert_eq!(
-                refusal.missing,
-                poot_graph_plan::Capability::PackedSourceAddressing {
-                    format: poot_quant::WeightFormat::Q8_0,
-                    source_bits: 4_322_754_592,
-                    max_bits: 4_294_967_295,
-                },
-                "{err}"
-            );
-            return;
-        }
 
         let ids = handle.text().encode(CAPITAL).unwrap();
         let mut mtp_limits = limits.clone();

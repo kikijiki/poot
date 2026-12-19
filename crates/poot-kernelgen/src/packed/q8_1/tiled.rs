@@ -68,7 +68,7 @@ struct SetupState {
     wb_start: Local,
     wb_end: Local,
     partial_out_base: Local,
-    slab_bytes: Option<Local>,
+    slab_words: Option<Local>,
     poison: Option<Local>,
     occupied: Option<Local>,
     groups: Option<Local>,
@@ -215,7 +215,7 @@ pub(crate) fn packed_q8_1_tiled_body(
             w_lds_array: W_LDS_ARRAY,
             words_buf: words,
             last_word_idx: state.last_word_idx,
-            slab_bytes: state.slab_bytes,
+            slab_words: state.slab_words,
             col_base: state.col_base,
             block_weight_row0: state.block_weight_row0,
             max_weight_row: state.max_weight_row,
@@ -685,7 +685,7 @@ fn emit_setup(
                 wb_start,
                 wb_end,
                 partial_out_base,
-                slab_bytes: None,
+                slab_words: None,
                 poison: None,
                 occupied: None,
                 groups: None,
@@ -752,7 +752,6 @@ fn emit_setup(
                 copy(safe_expert),
                 copy(slab_words),
             );
-            let slab_bytes = bin(e, Ty::Usize, BinOp::Mul, copy(slab_w), cu(4));
             let poison = emit_poison(e, valid_expert);
 
             let max_row = bin(e, Ty::Usize, BinOp::Sub, copy(m_rows), cu(1));
@@ -780,7 +779,7 @@ fn emit_setup(
                 wb_start,
                 wb_end: blocks_per_row,
                 partial_out_base,
-                slab_bytes: Some(slab_bytes),
+                slab_words: Some(slab_w),
                 poison: Some(poison),
                 occupied: Some(occupied),
                 groups: Some(groups),

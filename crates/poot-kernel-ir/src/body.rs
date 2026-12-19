@@ -142,8 +142,8 @@ ir_node! {
     /// buffers' lengths, never from values it reads out of a buffer.
     #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
     pub struct IndexBound {
-        /// Index units per element of the longest param (32 for a body that addresses packed `u32` words by
-        /// bit).
+        /// Index units per element of the longest param (e.g. 2 for packed 16-bit elements, 1 for word-addressed
+        /// packed sources and f32).
         pub scale: u32,
         /// The overshoot past `scale * n` the body's own loop structure adds (a run that starts past the end).
         pub slack: u32,

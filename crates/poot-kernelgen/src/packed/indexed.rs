@@ -5,7 +5,7 @@
 //! ([`crate::contraction::gemv_body`]) and the descriptor-driven decode ([`super::decode_plan::DecodePlan`],
 //! [`super::planar::PlanarPlan`]) are unchanged, and only the source each decode reads moves. Flat output
 //! column `m * N + n` is the "weight row" of the Gemv; this module turns it into the weight row `n` of expert
-//! `ids[m]`, each source's slab bit offset (`expert * slab_words * 32`), and the NaN poison of an invalid id.
+//! `ids[m]`, each source's slab word offset (`expert * slab_words`), and the NaN poison of an invalid id.
 //!
 //! Metadata, in order: the dense indexed contraction's `K`, `N`, `M`, `x_groups`, `tile_offset` and `E` (the
 //! register-tiled schedule's words, then the expert count; the Gemv reads `K`, `N` and `E`), then one word per
@@ -23,7 +23,7 @@ use crate::contraction::{
     Epilogue, GroupedRows, META_EXPERTS, META_N, META_PACKED_SLAB_WORDS, RowExpert, TiledBody,
     TiledLaunch, TiledWeight, emit_poison, emit_row_expert, tiled_body,
 };
-use crate::emit::{Emit, bin, copy, cu, emit_read_meta};
+use crate::emit::{Emit, bin, copy, emit_read_meta};
 use crate::helpers::{ld, local, slice_dtype};
 use crate::precision::{ProductRead, stored_ty};
 
@@ -43,21 +43,21 @@ pub(crate) struct SelectedRow {
     pub(crate) out_rows: Local,
     /// `0.0` for a valid expert id and NaN otherwise.
     pub(crate) poison: Local,
-    /// Bit offset of the selected expert's slab in each source, in source order.
-    slab_bits: Vec<Local>,
+    /// `u32`-word offset of the selected expert's slab in each source, in source order.
+    slab_words: Vec<Local>,
 }
 
 impl SelectedRow {
-    /// The bit offset of the selected expert's slab in source `index`.
-    pub(crate) fn slab_bit(&self, index: usize) -> Local {
-        self.slab_bits[index]
+    /// The `u32`-word offset of the selected expert's slab in source `index`.
+    pub(crate) fn slab_word(&self, index: usize) -> Local {
+        self.slab_words[index]
     }
 
     /// Source `index` (a buffer of `words`) read relative to the selected expert's slab.
     pub(crate) fn source(&self, index: usize, words: Local) -> Source {
         Source {
             words,
-            slab_bit: Some(self.slab_bits[index]),
+            slab_word: Some(self.slab_words[index]),
         }
     }
 }
@@ -75,18 +75,17 @@ impl ExpertRows {
             weight_row,
             out_rows: n,
             poison: emit_poison(e, valid),
-            slab_bits: slab_bits(e, self.metadata, expert, sources),
+            slab_words: slab_words(e, self.metadata, expert, sources),
         }
     }
 }
 
-/// The bit offset of `expert`'s slab in each of `sources` source buffers: `expert * slab_words * 32`.
-fn slab_bits(e: &mut Emit, metadata: Local, expert: Local, sources: usize) -> Vec<Local> {
+/// The `u32`-word offset of `expert`'s slab in each of `sources` source buffers: `expert * slab_words`.
+fn slab_words(e: &mut Emit, metadata: Local, expert: Local, sources: usize) -> Vec<Local> {
     (0..sources)
         .map(|source| {
             let words = emit_read_meta(e, metadata, META_PACKED_SLAB_WORDS + source);
-            let bits = bin(e, Ty::Usize, BinOp::Mul, copy(words), cu(32));
-            bin(e, Ty::Usize, BinOp::Mul, copy(expert), copy(bits))
+            bin(e, Ty::Usize, BinOp::Mul, copy(expert), copy(words))
         })
         .collect()
 }
@@ -153,15 +152,15 @@ pub(super) fn indexed_register_tiled(
         .collect();
     let metadata = local(3 + (sources + leaf_count) as u32);
     let tables = decode.constant_tables();
-    let mut slabs = |e: &mut Emit, expert: Local| slab_bits(e, metadata, expert, sources);
-    // Each source read relative to the step's expert slab (`step`, one bit offset per source).
+    let mut slabs = |e: &mut Emit, expert: Local| slab_words(e, metadata, expert, sources);
+    // Each source read relative to the step's expert slab (`step`, one word offset per source).
     let in_slab = |step: &[Local]| -> Vec<Source> {
         words
             .iter()
             .zip(step)
-            .map(|(&words, &slab_bit)| Source {
+            .map(|(&words, &slab_word)| Source {
                 words,
-                slab_bit: Some(slab_bit),
+                slab_word: Some(slab_word),
             })
             .collect()
     };
@@ -276,7 +275,7 @@ fn emit_stub_run(
         Decode::Block(plan) => {
             let source = Source {
                 words: words(0),
-                slab_bit: Some(slabs[0]),
+                slab_word: Some(slabs[0]),
             };
             if loads_only {
                 carried = plan.emit_run_load(&mut e, source, row, k0, run, k);
@@ -290,7 +289,7 @@ fn emit_stub_run(
                 .enumerate()
                 .map(|(index, &slab)| Source {
                     words: words(index),
-                    slab_bit: Some(slab),
+                    slab_word: Some(slab),
                 })
                 .collect();
             if loads_only {

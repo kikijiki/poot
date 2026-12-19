@@ -4814,14 +4814,15 @@ mod tests {
         );
     }
 
-    /// POOT-1317: a packed table's kernels read a block at `block * block_bits` in the backend's `usize`, which
-    /// is 32 bits on SPIR-V for Vulkan: a source past `u32::MAX` bits (512 MiB) would wrap and read the wrong
+    /// POOT-1317: a packed table's kernels factor every address into a `u32`-word offset in the backend's `usize`
+    /// plus a bounded local bit offset: on 32-bit SPIR-V for Vulkan, sources past 512 MiB (e.g. 540 MB) plan
+    /// cleanly up to `u32::MAX` words (~16 GiB), while a source past `u32::MAX` words would wrap and read the wrong
     /// rows. `compile` refuses it there with the typed `PackedSourceAddressing` capability, naming the format
-    /// and the sizes; PTX and ROCm (64-bit `usize`) plan the same gather as a `PackedRowGather`, and a table
-    /// under the bound plans on Vulkan too. The graph names the table's shape only, so no 540 MB buffer exists.
+    /// and the word counts; PTX and ROCm (64-bit `usize`) plan the same gather as a `PackedRowGather`. The graph
+    /// names the table's shape only, so no multi-gigabyte buffer exists.
     ///
     /// Mutation: in `check_source_addressable`, return `Ok(())` for every backend; the Vulkan row plans the
-    /// gather and the first assertion goes red.
+    /// 18 GB gather and the first assertion goes red.
     #[test]
     fn compile_refuses_a_packed_source_past_the_backends_index_width() {
         let format = poot_quant::WeightFormat::Iq4_Nl;
@@ -4840,8 +4841,10 @@ mod tests {
             let rows = b.gather(table, 0, ids).unwrap();
             b.finish(rows).unwrap()
         };
-        // 160 values per row = 5 blocks of 18 bytes: 6.0 M rows is 540 MB of source, 3.0 M rows 270 MB.
-        let (past, under) = (graph(6_000_000), graph(3_000_000));
+        // 160 values per row = 5 blocks of 18 bytes (22.5 words):
+        // - 6.0 M rows is 540 MB (135 M words, past 2^32 bits / 512 MiB, well under 2^32 words / 16 GiB),
+        // - 200.0 M rows is 18.0 GB (4.5 G words, past u32::MAX = 4,294,967,295 words).
+        let (past, over_512_mib) = (graph(200_000_000), graph(6_000_000));
         let roomy = |backend| {
             let mut target = target_for(backend);
             crate::test_support::gpu_caps_mut(&mut target).max_buffer_bytes = u64::MAX / 2;
@@ -4860,14 +4863,14 @@ mod tests {
         assert!(
             matches!(
                 refusal.missing,
-                crate::Capability::PackedSourceAddressing { format: refused, source_bits, max_bits }
-                    if refused == format && source_bits > max_bits && max_bits == u64::from(u32::MAX)
+                crate::Capability::PackedSourceAddressing { format: refused, source_words, max_words }
+                    if refused == format && source_words > max_words && max_words == u64::from(u32::MAX)
             ),
             "got {:?}",
             refusal.missing
         );
-        compile(&under, &roomy(Backend::SpirvVulkan), &REPLAY)
-            .expect("a table under the 32-bit bit-offset bound plans on Vulkan");
+        compile(&over_512_mib, &roomy(Backend::SpirvVulkan), &REPLAY)
+            .expect("a 540 MB table (> 2^32 bits, < 2^32 words) plans on Vulkan");
         for backend in [
             Backend::AmdGcn(poot_target::AmdArch::gfx1151()),
             Backend::Nvptx,
@@ -5102,46 +5105,71 @@ mod tests {
         b.finish(y).unwrap()
     }
 
-    /// SC-003 (card 1067), through `compile` at the real wgpu caps: 16 Q8_0 `[4096, 8192]` experts are 570 MB
-    /// of one source, past the 2^32 bit offsets the kernels address (15 experts at most), yet under the 2 GiB
-    /// buffer limit. The stack compiles to two pieces (15 + 1 experts) instead of the planner's
-    /// `DispatchSizeOverflow`; one expert past the address range (`[32768, 16384]`, 570 MB alone) stays that
-    /// typed refusal, since no split of a single expert helps.
+    /// SC-003 (card 1067), through `compile`: 16 Q8_0 `[4096, 8192]` experts (570 MB, past 512 MiB but well under
+    /// both the 1.25 GiB RADV buffer limit and the 16 GiB 32-bit word-offset bound) stay one unsplit source on
+    /// real wgpu caps. With a roomy buffer limit (`u64::MAX / 2`), 32 Q8_0 `[16384, 32768]` experts (18.25 GB =
+    /// `32 * 142,606,336` words, past `u32::MAX` words = 30 experts at most) split into two pieces (`30 + 2`
+    /// experts) instead of the planner's `DispatchSizeOverflow`; one expert past the 32-bit word-offset range
+    /// (`[524288, 32768]`, 18.25 GB = `4,563,402,752` words alone) stays that typed refusal, since no split of a
+    /// single expert helps.
     /// Mutation: drop `max_stack_experts` from `expert_ranges`' bound (start `per_chunk` at `usize::MAX`); the
-    /// 570 MB stack is no longer split and compiles to the typed `DispatchSizeOverflow` refusal.
+    /// 18.25 GB stack is no longer split on roomy Vulkan and compiles to the typed `DispatchSizeOverflow` refusal.
     #[test]
-    fn compile_splits_a_stack_past_the_bit_offset_range_and_refuses_one_expert_past_it() {
-        let program = compile(&decode_stack_graph(16, 4096, 8192), &wgpu(), &REPLAY)
-            .expect("570 MB of experts splits");
-        assert_eq!(program.graph().consts().len(), 2, "15 + 1 experts");
+    fn compile_splits_a_stack_past_the_word_offset_range_and_refuses_one_expert_past_it() {
+        let unsplit_570_mb = compile(&decode_stack_graph(16, 4096, 8192), &wgpu(), &REPLAY)
+            .expect("570 MB of experts fits in one word-addressed wgpu stack");
+        let unsplit_heights: Vec<usize> = unsplit_570_mb
+            .graph()
+            .consts()
+            .iter()
+            .map(|&id| unsplit_570_mb.graph().aval(id).shape[0])
+            .collect();
+        assert_eq!(unsplit_heights, [16]);
+
+        let mut roomy_vulkan = wgpu();
+        crate::test_support::gpu_caps_mut(&mut roomy_vulkan).max_buffer_bytes = u64::MAX / 2;
+        let program = compile(
+            &decode_stack_graph(32, 16384, 32768),
+            &roomy_vulkan,
+            &REPLAY,
+        )
+        .expect("18.25 GB of experts splits at the 32-bit word-offset bound");
+        assert_eq!(program.graph().consts().len(), 2, "30 + 2 experts");
         let heights: Vec<usize> = program
             .graph()
             .consts()
             .iter()
             .map(|&id| program.graph().aval(id).shape[0])
             .collect();
-        assert_eq!(heights, [15, 1]);
+        assert_eq!(heights, [30, 2]);
 
         let refused = refusal(
-            compile(&decode_stack_graph(2, 32768, 16384), &wgpu(), &REPLAY),
-            "one expert past the address range",
+            compile(
+                &decode_stack_graph(2, 524288, 32768),
+                &roomy_vulkan,
+                &REPLAY,
+            ),
+            "one expert past the 32-bit word-offset range",
         );
         assert_eq!(refused.missing, Capability::DispatchSizeOverflow);
     }
 
-    /// POOT-1323: the 2^32-bit offset bound belongs to the 32-bit backends. The 570 MB stack of 16 Q8_0
-    /// `[4096, 8192]` experts that Vulkan splits into 15 + 1 stays one source on PTX and ROCm (64-bit kernel
-    /// indices, under the buffer limit), and so does a single 570 MB expert that Vulkan refuses.
-    /// Mutation: in `expert_ranges` bound the chunk by `u32::MAX` bits again (`max_stack_experts(u32::MAX as
-    /// u64)`); the 64-bit backends split 15 + 1 and `heights` is `[15, 1]`, not `[16]`.
+    /// POOT-1323: the 2^32-word offset bound belongs to the 32-bit backends. The 18.25 GB stack of 32 Q8_0
+    /// `[16384, 32768]` experts that roomy Vulkan splits into 30 + 2 stays one source on roomy PTX and ROCm
+    /// (64-bit kernel indices), while a single expert whose `slab_words` alone exceeds the `u32` launch metadata
+    /// slot (`[524288, 32768]`, `4,563,402,752` words) is refused with `DispatchSizeOverflow` instead of truncating.
+    /// Mutation: in `expert_ranges` bound the chunk by `u32::MAX` words unconditionally
+    /// (`max_stack_experts(u32::MAX as u64)`); the 64-bit backends split 30 + 2 and `heights` is `[30, 2]`, not
+    /// `[32]`.
     #[test]
     fn a_64_bit_backend_keeps_a_stack_past_the_32_bit_offset_range_whole() {
         for backend in [
             Backend::Nvptx,
             Backend::AmdGcn(poot_target::AmdArch::gfx1151()),
         ] {
-            let target = target_for(backend);
-            let program = compile(&decode_stack_graph(16, 4096, 8192), &target, &REPLAY)
+            let mut target = target_for(backend);
+            crate::test_support::gpu_caps_mut(&mut target).max_buffer_bytes = u64::MAX / 2;
+            let program = compile(&decode_stack_graph(32, 16384, 32768), &target, &REPLAY)
                 .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
             let heights: Vec<usize> = program
                 .graph()
@@ -5149,10 +5177,13 @@ mod tests {
                 .iter()
                 .map(|&id| program.graph().aval(id).shape[0])
                 .collect();
-            assert_eq!(heights, [16], "{backend:?}: one source, no split");
+            assert_eq!(heights, [32], "{backend:?}: one source, no split");
 
-            compile(&decode_stack_graph(2, 32768, 16384), &target, &REPLAY)
-                .unwrap_or_else(|error| panic!("{backend:?}: one 570 MB expert plans: {error}"));
+            let refused = refusal(
+                compile(&decode_stack_graph(2, 524288, 32768), &target, &REPLAY),
+                "one expert past u32 metadata slab_words",
+            );
+            assert_eq!(refused.missing, Capability::DispatchSizeOverflow);
         }
     }
 

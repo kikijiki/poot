@@ -6188,14 +6188,14 @@ fn a_gemv_reads_activation_vectors_only_where_every_run_is_a_whole_aligned_group
 /// POOT-1405: the planner narrows a Gemv dispatch to 32-bit index math exactly where it proves the generator's
 /// index bound keeps every index of the longest planned binding within the 32-bit range and the target lowers
 /// that: a Q4_K `[64, 256]` and a packed-BF16 `[16, 32]` Gemv on NVPTX narrow (each under its generator's bound,
-/// with a key of its own), as does a Q4_K `[65536, 5120]` (47.2 M words, so 1.51 G bit offsets: the bound counts the
-/// source's words, not its carrier's graph shape); a Q4_K `[65536, 8192]` (75.5 M words, 2.4 G bit offsets) stays
-/// native on NVPTX; nothing
+/// with a key of its own), as does a Q4_K `[65536, 8192]` (75.5 M words, word-addressed with `scale: 1`; the bound
+/// counts the source's words, not its carrier's graph shape); a Q4_K `[524288, 32768]` (2.42 G words, past `2^31 - 1`
+/// signed 32-bit GEP indices) stays native on NVPTX; nothing
 /// narrows on SPIR-V or AMDGPU. Driven through `compile` and the planner's own dense entry.
 ///
-/// Mutation: drop the `fits_u32` condition in `build`; the `[65536, 8192]` NVPTX row goes red. Mutation: drop the
+/// Mutation: drop the `fits_u32` condition in `build`; the `[524288, 32768]` NVPTX row goes red. Mutation: drop the
 /// `narrow_index` condition; the SPIR-V and AMDGPU rows go red. Mutation: count the carrier operands in
-/// `try_plan_contraction`'s longest binding; the `[65536, 5120]` row goes red.
+/// `try_plan_contraction`'s longest binding; the `[65536, 8192]` row goes red.
 #[test]
 fn the_planner_narrows_index_math_only_where_its_proof_holds_on_a_target_that_lowers_it() {
     let packed_gemv = |backend: Backend, caps: DeviceCaps, n: usize, k: usize| -> (Dispatch, u32) {
@@ -6243,9 +6243,11 @@ fn the_planner_narrows_index_math_only_where_its_proof_holds_on_a_target_that_lo
     let packed_dispatch = |backend: Backend, caps: DeviceCaps, n: usize, k: usize| -> Dispatch {
         packed_gemv(backend, caps, n, k).0
     };
-    // The generator's Gemv overshoot at 256 lanes and a `run`-element lane run, the run the planner chose.
-    let gemv_slack = |run: u32| 256 * run + run + 256 + 64;
+    // The generator's Gemv overshoot at 256 lanes and a `run`-element lane run, plus Q4_K's 144-byte in-block bit slack.
+    let q4_k_block_slack = 144 * 8 + 256;
+    let gemv_slack = |run: u32| 256 * run + run + 256 + 64 + q4_k_block_slack;
     let sm_120 = DeviceCaps {
+        max_buffer_bytes: u64::MAX / 2,
         perf_calibration: poot_target::calibration::Calibrated::SM_120,
         ..default_caps_for(Backend::Nvptx)
     };
@@ -6253,7 +6255,7 @@ fn the_planner_narrows_index_math_only_where_its_proof_holds_on_a_target_that_lo
     assert_eq!(
         narrowed.body().index_width,
         poot_kernel_ir::IndexWidth::U32(poot_kernel_ir::IndexBound {
-            scale: 32,
+            scale: 1,
             slack: gemv_slack(run)
         }),
         "Q4_K [64, 256] on sm_120"
@@ -6262,28 +6264,28 @@ fn the_planner_narrows_index_math_only_where_its_proof_holds_on_a_target_that_lo
     assert_eq!(
         portable.body().index_width,
         poot_kernel_ir::IndexWidth::U32(poot_kernel_ir::IndexBound {
-            scale: 32,
+            scale: 1,
             slack: gemv_slack(run)
         }),
         "Q4_K [64, 256] on an unmeasured NVIDIA part"
     );
     assert!(narrowed.key().ends_with(":u32"), "{}", narrowed.key());
-    let wide = packed_dispatch(Backend::Nvptx, sm_120, 65536, 8192);
+    let wide = packed_dispatch(Backend::Nvptx, sm_120, 524_288, 32_768);
     assert_eq!(
         wide.body().index_width,
         poot_kernel_ir::IndexWidth::Native,
-        "Q4_K [65536, 8192] on NVPTX: its bit offsets pass 2^31"
+        "Q4_K [524288, 32768] on NVPTX: 2.42 G words pass 2^31 - 1"
     );
     assert!(!wide.key().ends_with(":u32"), "{}", wide.key());
-    // 47.2 M words, 1.51 G bit offsets: its graph-shaped carrier is far longer than that, its binding is not.
+    // 75.5 M words (formerly 2.4 G bit offsets): its graph-shaped carrier is 302 M bytes (> 2^28), its word count fits u32.
     assert!(
         matches!(
-            packed_dispatch(Backend::Nvptx, sm_120, 65536, 5120)
+            packed_dispatch(Backend::Nvptx, sm_120, 65536, 8192)
                 .body()
                 .index_width,
             poot_kernel_ir::IndexWidth::U32(_)
         ),
-        "Q4_K [65536, 5120] on NVPTX narrows on its source's word count"
+        "Q4_K [65536, 8192] on NVPTX narrows on its source's word count"
     );
     for backend in [Backend::SpirvVulkan, Backend::AmdGcn(AmdArch::gfx1151())] {
         assert_eq!(

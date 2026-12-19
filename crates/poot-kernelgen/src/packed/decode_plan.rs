@@ -18,7 +18,7 @@ use super::float_decode::emit_float_decode;
 use super::kernel::emit_block_address;
 use super::source::{PieceAlignment, Source};
 use crate::KernelGenError;
-use crate::emit::{Emit, bin, c32, copy, cu};
+use crate::emit::{BitAddr, Emit, bin, c32, copy, cu};
 use poot_target::RoundingConversions;
 
 /// The `Scale`/`Min` factors of one block, hoisted once and reused by every element the block holds
@@ -125,24 +125,23 @@ impl DecodePlan {
             .unwrap_or(self.layout.values)
     }
 
-    fn block_base_bit(&self, e: &mut Emit, block: Local) -> Local {
-        let block_bits = self.layout.bytes * 8;
-        bin(e, Ty::Usize, BinOp::Mul, copy(block), cu(block_bits))
+    fn block_base_addr(&self, e: &mut Emit, block: Local) -> BitAddr {
+        BitAddr::from_byte_stride(e, block, self.layout.bytes)
     }
 
-    /// `layout.bit(i)` (see `format::BitLayout`), emitted for a runtime `i`: each segment's affine mixed-radix
-    /// digit decomposition, least-significant digit first (the array is declared most-significant
-    /// first, so this walks it in reverse - the same order `BitLayout::bit`'s own loop takes), and, for a layout
-    /// of several segments, the one `i` falls in ([`emit_piecewise`]).
-    fn emit_bit_layout(&self, e: &mut Emit, base: Local, layout: &BitLayout, i: Local) -> Local {
-        emit_piecewise(e, layout.segments, i, |e, segment, relative| {
-            let mut bit = bin(
-                e,
-                Ty::Usize,
-                BinOp::Add,
-                copy(base),
-                cu(segment.base as usize),
-            );
+    /// `layout.bit(i)` (see `format::BitLayout`) added onto `base`, emitted for a runtime `i`: each segment's
+    /// affine mixed-radix digit decomposition, least-significant digit first (the array is declared
+    /// most-significant first, so this walks it in reverse - the same order `BitLayout::bit`'s own loop takes),
+    /// and, for a layout of several segments, the one `i` falls in ([`emit_piecewise`]).
+    fn emit_bit_layout(
+        &self,
+        e: &mut Emit,
+        base: BitAddr,
+        layout: &BitLayout,
+        i: Local,
+    ) -> BitAddr {
+        let in_block = emit_piecewise(e, layout.segments, i, |e, segment, relative| {
+            let mut bit = e.let_(Ty::Usize, Rvalue::Use(cu(segment.base as usize)));
             let mut remaining = relative;
             for digit in segment.digits.iter().rev() {
                 let extent = digit.extent as usize;
@@ -153,7 +152,8 @@ impl DecodePlan {
                 remaining = bin(e, Ty::Usize, BinOp::Div, copy(remaining), cu(extent));
             }
             bit
-        })
+        });
+        base.add_local(e, in_block)
     }
 
     /// `field`'s raw bits at in-block index `i` (a broadcast field, no digits, ignores `i`): every
@@ -162,24 +162,24 @@ impl DecodePlan {
         &self,
         e: &mut Emit,
         src: Source,
-        block_bit: Local,
+        block_addr: BitAddr,
         field: &Field,
         i: Local,
     ) -> Local {
-        self.emit_pieces(e, block_bit, field, i, |e, bit, piece| {
-            src.read_bits(e, bit, piece.width)
+        self.emit_pieces(e, block_addr, field, i, |e, addr, piece| {
+            src.read_bits(e, addr, piece.width)
         })
     }
 
-    /// `field`'s raw bits at in-block index `i`, each piece read by `read` at the bit offset the piece's layout
-    /// gives (`read(e, bit, piece)`) and concatenated low bits first.
+    /// `field`'s raw bits at in-block index `i`, each piece read by `read` at the address the piece's layout
+    /// gives (`read(e, addr, piece)`) and concatenated low bits first.
     fn emit_pieces(
         &self,
         e: &mut Emit,
-        block_bit: Local,
+        block_addr: BitAddr,
         field: &Field,
         i: Local,
-        mut read: impl FnMut(&mut Emit, Local, &Piece) -> Local,
+        mut read: impl FnMut(&mut Emit, BitAddr, &Piece) -> Local,
     ) -> Local {
         assert!(
             !field.pieces.is_empty(),
@@ -188,8 +188,8 @@ impl DecodePlan {
         let mut bits: Option<Local> = None;
         let mut below = 0;
         for piece in field.pieces {
-            let bit = self.emit_bit_layout(e, block_bit, &piece.layout, i);
-            let piece_bits = read(e, bit, piece);
+            let addr = self.emit_bit_layout(e, block_addr, &piece.layout, i);
+            let piece_bits = read(e, addr, piece);
             bits = Some(append_piece(e, bits, piece_bits, below));
             below += piece.width;
         }
@@ -203,14 +203,14 @@ impl DecodePlan {
         &self,
         e: &mut Emit,
         src: Source,
-        block_bit: Local,
+        block_addr: BitAddr,
         field: &Field,
         i: Local,
     ) -> Local {
         // A factor field sits at a position the descriptor aligns, so each piece is one load of its own word.
-        let bits = self.emit_pieces(e, block_bit, field, i, |e, bit, piece| {
+        let bits = self.emit_pieces(e, block_addr, field, i, |e, addr, piece| {
             let align = PieceAlignment::of(self.layout, piece, 1, 0);
-            src.read_field(e, bit, piece.width, align)
+            src.read_field(e, addr, piece.width, align)
         });
         emit_encoded_number(e, field.encoding, field.width(), bits)
     }
@@ -256,13 +256,13 @@ impl DecodePlan {
             return Vec::new();
         }
         let (block, first) = emit_block_address(e, self.values(), row, k0, k_total);
-        let factors = self.emit_factors(e, src, block, first);
-        let block_bit = self.block_base_bit(e, block);
+        let block_addr = self.block_base_addr(e, block);
+        let factors = self.emit_factors_at(e, src, block_addr, first);
         let mut loaded = vec![block, first];
         loaded.extend(factors.scale);
         loaded.extend(factors.min);
         for field in std::iter::once(&self.codes).chain(&self.extras) {
-            loaded.extend(self.read_field_run(e, src, block_bit, field, first, count));
+            loaded.extend(self.read_field_run(e, src, block_addr, field, first, count));
         }
         loaded
     }
@@ -311,14 +311,14 @@ impl DecodePlan {
         let mut windows = windows.as_slice();
         // Only a field read element by element addresses its block's bits.
         let fields = || std::iter::once(&self.codes).chain(&self.extras);
-        let block_bit = fields()
+        let block_addr = fields()
             .any(|field| field_run_deltas(field, count).is_none())
-            .then(|| self.block_base_bit(e, block));
+            .then(|| self.block_base_addr(e, block));
         let mut take_field = |e: &mut Emit, field: &Field| {
             let used = field_run_windows(field, count);
             let (mine, after) = windows.split_at(used);
             windows = after;
-            self.extract_field_run(e, src, block_bit, field, first, count, mine)
+            self.extract_field_run(e, src, block_addr, field, first, count, mine)
         };
         let codes = take_field(e, &self.codes);
         let extras: Vec<Vec<Local>> = self
@@ -354,7 +354,7 @@ impl DecodePlan {
         &self,
         e: &mut Emit,
         src: Source,
-        block_bit: Local,
+        block_addr: BitAddr,
         field: &Field,
         first: Local,
         count: usize,
@@ -371,15 +371,15 @@ impl DecodePlan {
             .iter()
             .zip(&pieces)
             .flat_map(|(piece, deltas)| {
-                let first_bit = self.emit_bit_layout(e, block_bit, &piece.layout, first);
-                read_piece_run(e, src, first_bit, (self.layout, piece, count), deltas)
+                let first_addr = self.emit_bit_layout(e, block_addr, &piece.layout, first);
+                read_piece_run(e, src, first_addr, (self.layout, piece, count), deltas)
             })
             .collect()
     }
 
-    /// `field`'s raw bits for the `count` in-block indices `first + j` of the block at bit `block_bit`, cut from the
+    /// `field`'s raw bits for the `count` in-block indices `first + j` of the block at `block_addr`, cut from the
     /// `windows` [`Self::read_field_run`] loaded (none, for a field read element by element as
-    /// [`Self::emit_field_bits`] does, which needs `block_bit`; `None` when no field of the run does).
+    /// [`Self::emit_field_bits`] does, which needs `block_addr`; `None` when no field of the run does).
     #[expect(
         clippy::too_many_arguments,
         reason = "the source and the run's address, with the windows read for it"
@@ -388,21 +388,28 @@ impl DecodePlan {
         &self,
         e: &mut Emit,
         src: Source,
-        block_bit: Option<Local>,
+        block_addr: Option<BitAddr>,
         field: &Field,
         first: Local,
         count: usize,
         windows: &[Local],
     ) -> Vec<Local> {
         let Some(pieces) = field_run_deltas(field, count) else {
-            let block_bit = block_bit.expect("a field read element by element has its block's bit");
+            let block_addr =
+                block_addr.expect("a field read element by element has its block's address");
             if let Some(offsets) = piecewise_field_offsets(field, count) {
-                return self.read_piecewise_run(e, src, block_bit, (field, first, count), &offsets);
+                return self.read_piecewise_run(
+                    e,
+                    src,
+                    block_addr,
+                    (field, first, count),
+                    &offsets,
+                );
             }
             return (0..count)
                 .map(|j| {
                     let i = bin(e, Ty::Usize, BinOp::Add, copy(first), cu(j));
-                    self.emit_field_bits(e, src, block_bit, field, i)
+                    self.emit_field_bits(e, src, block_addr, field, i)
                 })
                 .collect();
         };
@@ -441,28 +448,28 @@ impl DecodePlan {
         &self,
         e: &mut Emit,
         src: Source,
-        block_bit: Local,
+        block_addr: BitAddr,
         run: (&Field, Local, usize),
         offsets: &[Vec<Vec<usize>>],
     ) -> Vec<Local> {
         let (field, first, count) = run;
-        let addressed: Vec<(Local, Vec<RunOffset>)> = field
+        let addressed: Vec<(BitAddr, Vec<RunOffset>)> = field
             .pieces
             .iter()
             .zip(offsets)
             .map(|(piece, offsets)| {
-                let first_bit = self.emit_bit_layout(e, block_bit, &piece.layout, first);
+                let first_addr = self.emit_bit_layout(e, block_addr, &piece.layout, first);
                 let run_offsets = emit_segment_offsets(e, piece.layout.segments, first, offsets);
-                (first_bit, run_offsets)
+                (first_addr, run_offsets)
             })
             .collect();
         (0..count)
             .map(|j| {
                 let mut bits: Option<Local> = None;
                 let mut below = 0;
-                for (piece, (first_bit, run_offsets)) in field.pieces.iter().zip(&addressed) {
-                    let bit = run_offsets[j].after(e, *first_bit);
-                    let piece_bits = src.read_bits(e, bit, piece.width);
+                for (piece, (first_addr, run_offsets)) in field.pieces.iter().zip(&addressed) {
+                    let addr = run_offsets[j].after_addr(e, *first_addr);
+                    let piece_bits = src.read_bits(e, addr, piece.width);
                     bits = Some(append_piece(e, bits, piece_bits, below));
                     below += piece.width;
                 }
@@ -485,25 +492,29 @@ impl DecodePlan {
         block: Local,
         i: Local,
     ) -> Factors {
-        let block_bit = self.block_base_bit(e, block);
+        let block_addr = self.block_base_addr(e, block);
+        self.emit_factors_at(e, src, block_addr, i)
+    }
+
+    fn emit_factors_at(&self, e: &mut Emit, src: Source, block_addr: BitAddr, i: Local) -> Factors {
         let scale_whole = self
             .scale
             .as_ref()
-            .map(|field| self.emit_field_number(e, src, block_bit, field, i));
+            .map(|field| self.emit_field_number(e, src, block_addr, field, i));
         let scale_sub = self
             .sub_scale
             .as_ref()
-            .map(|field| self.emit_field_number(e, src, block_bit, field, i));
+            .map(|field| self.emit_field_number(e, src, block_addr, field, i));
         let scale = combine_product(e, scale_whole, scale_sub)
             .map(|scale| self.family.fold_scale(e, scale));
         let min_whole = self
             .min
             .as_ref()
-            .map(|field| self.emit_field_number(e, src, block_bit, field, i));
+            .map(|field| self.emit_field_number(e, src, block_addr, field, i));
         let min_sub = self
             .sub_min
             .as_ref()
-            .map(|field| self.emit_field_number(e, src, block_bit, field, i));
+            .map(|field| self.emit_field_number(e, src, block_addr, field, i));
         let min = combine_product(e, min_whole, min_sub);
         Factors { scale, min }
     }
@@ -522,12 +533,12 @@ impl DecodePlan {
         i: Local,
         factors: &Factors,
     ) -> Local {
-        let block_bit = self.block_base_bit(e, block);
-        let coded_bits = self.emit_field_bits(e, src, block_bit, &self.codes, i);
+        let block_addr = self.block_base_addr(e, block);
+        let coded_bits = self.emit_field_bits(e, src, block_addr, &self.codes, i);
         let extra_bits: Vec<Local> = self
             .extras
             .iter()
-            .map(|field| self.emit_field_bits(e, src, block_bit, field, i))
+            .map(|field| self.emit_field_bits(e, src, block_addr, field, i))
             .collect();
         self.emit_value_of_bits(
             e,
@@ -746,13 +757,13 @@ fn piece_run_windows(deltas: &[usize], width: u32) -> usize {
         .sum()
 }
 
-/// The 32-bit windows covering the `width`-bit values at bit `first_bit + deltas[j]` for each `j`, each stretch of
+/// The 32-bit windows covering the `width`-bit values at `first_addr + deltas[j]` for each `j`, each stretch of
 /// nearby offsets read once ([`Source::read_run`]), the stretches' windows in order. `run` is the block layout, the
-/// piece and the run length whose starts `first_bit` ranges over ([`PieceAlignment::of`]).
+/// piece and the run length whose starts `first_addr` ranges over ([`PieceAlignment::of`]).
 fn read_piece_run(
     e: &mut Emit,
     src: Source,
-    first_bit: Local,
+    first_addr: BitAddr,
     run: (BlockLayout, &Piece, usize),
     deltas: &[usize],
 ) -> Vec<Local> {
@@ -761,13 +772,9 @@ fn read_piece_run(
     stretches(&distinct, piece.width as usize)
         .iter()
         .flat_map(|stretch| {
-            let bit = if stretch.start == 0 {
-                first_bit
-            } else {
-                bin(e, Ty::Usize, BinOp::Add, copy(first_bit), cu(stretch.start))
-            };
+            let addr = first_addr.add_const(e, stretch.start);
             let align = PieceAlignment::of(layout, piece, count, stretch.start);
-            src.read_run(e, bit, stretch.span, align)
+            src.read_run(e, addr, stretch.span, align)
         })
         .collect()
 }
@@ -852,12 +859,20 @@ pub(super) enum RunOffset {
 }
 
 impl RunOffset {
-    /// `base` plus the offset, for a `base` at the run's first element.
+    /// `base` plus the offset, for a `base` local at the run's first element.
     pub(super) fn after(self, e: &mut Emit, base: Local) -> Local {
         match self {
             Self::Fixed(0) => base,
             Self::Fixed(offset) => bin(e, Ty::Usize, BinOp::Add, copy(base), cu(offset)),
             Self::Chosen(offset) => bin(e, Ty::Usize, BinOp::Add, copy(base), copy(offset)),
+        }
+    }
+
+    /// `base` plus the offset, for a `BitAddr` at the run's first element.
+    fn after_addr(self, e: &mut Emit, base: BitAddr) -> BitAddr {
+        match self {
+            Self::Fixed(offset) => base.add_const(e, offset),
+            Self::Chosen(offset) => base.add_local(e, offset),
         }
     }
 }
@@ -1236,14 +1251,19 @@ mod tests {
         ]);
         let (source, out) = (local(1), local(2));
         let mut e = Emit::new(&mut al);
-        let block_bit = e.let_(Ty::Usize, Rvalue::Use(cu(block_bit)));
+        let block_word = e.let_(Ty::Usize, Rvalue::Use(cu(block_bit / 32)));
+        let block_rem = e.let_(Ty::Usize, Rvalue::Use(cu(block_bit % 32)));
+        let block_addr = BitAddr {
+            word: block_word,
+            bit: Some(block_rem),
+        };
         let first = e.let_(Ty::Usize, Rvalue::Use(cu(first)));
         let source = Source::plain(source);
-        let windows = plan.read_field_run(&mut e, source, block_bit, field, first, count);
+        let windows = plan.read_field_run(&mut e, source, block_addr, field, first, count);
         let bits = plan.extract_field_run(
             &mut e,
             source,
-            Some(block_bit),
+            Some(block_addr),
             field,
             first,
             count,

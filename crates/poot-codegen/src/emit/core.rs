@@ -9,8 +9,8 @@ use super::{
 
 /// The LLVM integer type of `usize` on `target`: `i32` on SPIR-V for Vulkan and the AIE core, `i64` on NVPTX,
 /// OpenCL-flavoured SPIR-V and AMDGPU (the flat kernarg ABI declares lengths as `i64`, see `emit_signature`).
-/// Every element, word and bit offset a kernel computes in `usize` is this wide, so a `u32` here wraps a
-/// bit offset past `u32::MAX` (a packed source past 512 MiB). The planner reads the same fact as
+/// Every element and `u32`-word offset a kernel computes in `usize` is this wide, so a `u32` here wraps a
+/// word index past `u32::MAX` (a packed source past ~16 GiB). The planner reads the same fact as
 /// [`poot_target::Backend::index_bits`], and a test keeps the two equal.
 pub(super) fn usize_llty_of(target: CodegenTarget) -> &'static str {
     match target {
@@ -941,7 +941,7 @@ mod usize_width_tests {
     use poot_target::{AmdArch, Backend};
 
     /// POOT-1317: the width the planner refuses a packed source against ([`Backend::index_bits`]) is the
-    /// width the emitter gives `usize`, for every GPU backend. A kernel's bit offset is `usize` arithmetic,
+    /// width the emitter gives `usize`, for every GPU backend. A kernel's word offset is `usize` arithmetic,
     /// so the two disagreeing is a silent wrap (or a refusal the backend does not need).
     ///
     /// Mutation: lower `usize` to `i32` on NVPTX in [`usize_llty_of`]; the NVPTX assertion goes red.

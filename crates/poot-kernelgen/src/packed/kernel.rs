@@ -641,7 +641,7 @@ fn contraction_gemv(
         load: |e: &mut Emit, at: RunAt| match selection {
             Some(selection) => {
                 let selected = selection.select(e, at.row, 1);
-                let mut loaded = vec![selected.weight_row, selected.poison, selected.slab_bit(0)];
+                let mut loaded = vec![selected.weight_row, selected.poison, selected.slab_word(0)];
                 loaded.extend(plan.emit_run_load(
                     e,
                     selected.source(0, words),
@@ -656,10 +656,10 @@ fn contraction_gemv(
         },
         decode: |e: &mut Emit, at: RunAt, loaded: &[Local]| match selection {
             Some(_) => {
-                let (row, poison, slab_bit) = (loaded[0], loaded[1], loaded[2]);
+                let (row, poison, slab_word) = (loaded[0], loaded[1], loaded[2]);
                 let src = Source {
                     words,
-                    slab_bit: Some(slab_bit),
+                    slab_word: Some(slab_word),
                 };
                 let decoded =
                     plan.emit_run_decode(e, src, (row, at.k0), at.count, at.k, &loaded[3..]);
@@ -768,7 +768,7 @@ fn contraction_gemv_planar(
                     .map(|(index, &words)| selected.source(index, words))
                     .collect();
                 let mut loaded = vec![selected.weight_row, selected.out_rows, selected.poison];
-                loaded.extend((0..n).map(|index| selected.slab_bit(index)));
+                loaded.extend((0..n).map(|index| selected.slab_word(index)));
                 loaded.extend(plan.emit_run_load(
                     e,
                     PlanarRow {
@@ -800,9 +800,9 @@ fn contraction_gemv_planar(
                 let sources: Vec<Source> = words
                     .iter()
                     .zip(&loaded[3..3 + n])
-                    .map(|(&words, &slab_bit)| Source {
+                    .map(|(&words, &slab_word)| Source {
                         words,
-                        slab_bit: Some(slab_bit),
+                        slab_word: Some(slab_word),
                     })
                     .collect();
                 let decoded = plan.emit_run_decode(

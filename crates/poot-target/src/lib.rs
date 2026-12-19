@@ -68,10 +68,10 @@ pub enum Backend {
 }
 
 impl Backend {
-    /// The width in bits of the `usize` this backend's generated kernels index with: every element, word
-    /// and bit offset a kernel computes is that wide. PTX and AMDGPU kernels index with `i64`; SPIR-V for
-    /// Vulkan lowers `usize` to `i32` (`poot-codegen`'s `usize_llty`, which a codegen test keeps equal to
-    /// this), so a bit offset past `u32::MAX` wraps there.
+    /// The width in bits of the `usize` this backend's generated kernels index with: every element and word
+    /// offset a kernel computes is that wide. PTX and AMDGPU kernels index with `i64`; SPIR-V for Vulkan
+    /// lowers `usize` to `i32` (`poot-codegen`'s `usize_llty`, which a codegen test keeps equal to this), so
+    /// a `u32`-word index past `u32::MAX` (~16 GiB) wraps there.
     pub const fn index_bits(self) -> u32 {
         match self {
             Backend::Nvptx | Backend::AmdGcn(_) => 64,
@@ -79,9 +79,9 @@ impl Backend {
         }
     }
 
-    /// The largest bit offset a kernel of this backend holds in its index type
-    /// ([`Self::index_bits`]): `2^32 - 1` on Vulkan, the whole `u64` range on PTX and ROCm.
-    pub const fn max_bit_offset(self) -> u64 {
+    /// The largest `u32`-word count a kernel of this backend addresses in its index type
+    /// ([`Self::index_bits`]): `2^32 - 1` words (~16 GiB) on Vulkan, the whole `u64` range on PTX and ROCm.
+    pub const fn max_word_offset(self) -> u64 {
         match self.index_bits() {
             64 => u64::MAX,
             bits => (1u64 << bits) - 1,
