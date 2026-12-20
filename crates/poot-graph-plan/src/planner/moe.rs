@@ -323,7 +323,7 @@ pub(crate) fn grouping_candidate(
             block: 0,
         },
     );
-    let gemv = indexed_gemv_in(m, n, caps).map(|launch| launch.cost_shape(m * n, k));
+    let gemv = indexed_gemv_in(m, k, n, caps).map(|launch| launch.cost_shape(m * n, k));
     (!gemv_wins(pin, gemv, grouped, caps)).then_some(grouped)
 }
 
@@ -382,7 +382,7 @@ fn plan_indexed(
                     block: 0,
                 },
             );
-            indexed_gemv_in(m, n, caps).filter(|launch| {
+            indexed_gemv_in(m, k, n, caps).filter(|launch| {
                 gemv_wins(
                     site.indexed_rows_pin(),
                     Some(launch.cost_shape(m * n, k)),

@@ -228,11 +228,41 @@ fn set(c: &mut Cfg, dst: Local, src: Local) {
     c.assign(Place::local(dst), Rvalue::Use(local_op(src)));
 }
 
+/// Read `count` consecutive elements of `buffer` starting at `start` (aligned to the widest power-of-two factor
+/// of `count`, which divides `dk`, `dv` and a split key's parts) via aligned vector loads, widened to `f32`.
+fn read_run_vec(c: &mut Cfg, kv: KvLane, buffer: Local, start: Local, count: usize) -> Vec<Local> {
+    let elem_align = 1usize << count.trailing_zeros();
+    c.emit(|e| {
+        let raw = crate::helpers::emit_aligned_vec_loads(
+            e,
+            buffer,
+            start,
+            count,
+            kv.elem_ty(),
+            elem_align,
+        );
+        match kv {
+            KvLane::F32 => raw,
+            KvLane::F16 | KvLane::Bf16 => raw
+                .into_iter()
+                .map(|val| {
+                    e.let_(
+                        Ty::F32,
+                        Rvalue::Cast {
+                            to: Ty::F32,
+                            operand: local_op(val),
+                        },
+                    )
+                })
+                .collect(),
+        }
+    })
+}
+
 /// Load `run.len()` consecutive elements of `buffer` starting at `start` into the registers `run`.
 fn load_run(c: &mut Cfg, kv: KvLane, buffer: Local, start: Local, run: &[Local]) {
-    for (channel, &dst) in run.iter().enumerate() {
-        let at = uc(c, BinOp::Add, start, channel);
-        let value = c.emit(|e| kv.read(e, buffer, at));
+    let values = read_run_vec(c, kv, buffer, start, run.len());
+    for (&dst, value) in run.iter().zip(values) {
         set(c, dst, value);
     }
 }
@@ -355,6 +385,10 @@ struct Extents<'a> {
     head_dim: usize,
     /// The words of one `[cluster][head][o (dv), m, l]` slab of the end combine.
     slab: usize,
+    /// Every lane of a cluster lies inside `dk` (`cluster * run <= dk`).
+    all_key_live: bool,
+    /// Every lane of a cluster lies inside `dv` (`cluster * run <= dv`).
+    all_value_live: bool,
 }
 
 impl<'a> Extents<'a> {
@@ -400,6 +434,8 @@ impl<'a> Extents<'a> {
             shared_dim,
             head_dim: dk - shared_dim,
             slab: dv + 2,
+            all_key_live: cluster * run <= dk,
+            all_value_live: cluster * run <= dv,
         }
     }
 }
@@ -621,18 +657,23 @@ fn emit_heads(
                 }
                 MaskKind::Causal { .. } | MaskKind::Blocks { .. } => None,
             };
-            let q_run: Vec<Local> = (0..run).map(|_| zero(c)).collect();
-            c.if_then(key_live, |c| {
+            let q_run = if extents.all_key_live {
                 let at = {
                     let base = uc(c, BinOp::Mul, row, dk);
                     ubin(c, BinOp::Add, base, key_start)
                 };
-                for (channel, &dst) in q_run.iter().enumerate() {
-                    let qi = uc(c, BinOp::Add, at, channel);
-                    let value = c.let_(Ty::F32, Rvalue::Use(copy(elem(q, qi))));
-                    set(c, dst, value);
-                }
-            });
+                read_run_vec(c, KvLane::F32, q, at, run)
+            } else {
+                let q_run: Vec<Local> = (0..run).map(|_| zero(c)).collect();
+                c.if_then(key_live, |c| {
+                    let at = {
+                        let base = uc(c, BinOp::Mul, row, dk);
+                        ubin(c, BinOp::Add, base, key_start)
+                    };
+                    load_run(c, KvLane::F32, q, at, &q_run);
+                });
+                q_run
+            };
             Head {
                 index,
                 row,
@@ -834,6 +875,12 @@ fn emit_sink(c: &mut Cfg, walk: &Walk<'_>, sinks: Local) {
 
 /// The key walk: each step, the workgroup's clusters take one key each. The trip count is the same for every
 /// lane of the workgroup: the steps of `clusters` keys the range takes.
+///
+/// When every lane of a cluster covers active channels (`all_key_live && all_value_live`), the contiguous key
+/// masks (`Broadcast`, `PerHead`, `Causal`) run the full `clusters`-wide steps in unbranched 2-step pairs first
+/// so all four `K`/`V` vector loads issue back-to-back without per-load `exec` masking, share one interleaved
+/// subgroup butterfly, and amortize online-softmax rescaling across the pair; any single odd full step and the at
+/// most one ragged tail step follow.
 fn emit_key_loop(c: &mut Cfg, walk: &Walk<'_>) {
     let clusters = walk.extents.clusters;
     let span = steps_between(c, walk.begin, walk.end);
@@ -841,16 +888,91 @@ fn emit_key_loop(c: &mut Cfg, walk: &Walk<'_>) {
         let padded = uc(c, BinOp::Add, span, clusters - 1);
         uc(c, BinOp::Div, padded, clusters)
     };
-    count_to(c, cu(0), local_op(steps), 1, |c, step| {
-        let key = emit_candidate(c, walk, step);
-        let rows = emit_key_addresses(c, walk, key.key);
-        let loaded = emit_key_value_runs(c, walk, key, rows);
-        let parts = emit_partial_dots(c, walk, &loaded.key_run);
-        emit_butterfly(c, walk.extents.cluster, &parts);
-        for (head, &dot) in walk.heads.iter().zip(&parts) {
-            emit_softmax_step(c, walk, head, dot, key, &loaded.value_run);
+    let unbranched_full = !matches!(walk.extents.spec.mask, MaskKind::Blocks { .. })
+        && walk.extents.all_key_live
+        && walk.extents.all_value_live
+        && walk.params.k_shared.is_none();
+    if !unbranched_full {
+        count_to(c, cu(0), local_op(steps), 1, |c, step| {
+            emit_guarded_key_step(c, walk, step);
+        });
+        return;
+    }
+
+    let full_steps = uc(c, BinOp::Div, span, clusters);
+    let full_pairs = uc(c, BinOp::Div, full_steps, 2);
+    count_to(c, cu(0), local_op(full_pairs), 1, |c, pair| {
+        let step0 = uc(c, BinOp::Mul, pair, 2);
+        let t0 = emit_full_step_key(c, walk, step0);
+        let t1 = uc(c, BinOp::Add, t0, clusters);
+        let kv0 = emit_unbranched_kv_runs(c, walk, t0);
+        let kv1 = emit_unbranched_kv_runs(c, walk, t1);
+        let mut dots = emit_partial_dots(c, walk, &kv0.key_run);
+        let dots1 = emit_partial_dots(c, walk, &kv1.key_run);
+        dots.extend(dots1);
+        emit_butterfly(c, walk.extents.cluster, &dots);
+        let (dots0, dots1) = dots.split_at(walk.heads.len());
+        for ((head, &dot0), &dot1) in walk.heads.iter().zip(dots0).zip(dots1) {
+            emit_softmax_pair(
+                c,
+                walk,
+                head,
+                (dot0, t0, &kv0.value_run),
+                (dot1, t1, &kv1.value_run),
+            );
         }
     });
+
+    let odd_step = uc(c, BinOp::Mul, full_pairs, 2);
+    let has_odd = c.bin(
+        Ty::Bool,
+        BinOp::Lt,
+        local_op(odd_step),
+        local_op(full_steps),
+    );
+    c.if_then(has_odd, |c| {
+        let t = emit_full_step_key(c, walk, odd_step);
+        let kv = emit_unbranched_kv_runs(c, walk, t);
+        let dots = emit_partial_dots(c, walk, &kv.key_run);
+        emit_butterfly(c, walk.extents.cluster, &dots);
+        for (head, &dot) in walk.heads.iter().zip(&dots) {
+            let s = emit_raw_score(c, walk, head, dot, t);
+            emit_fold_score(c, head, s, &kv.value_run);
+        }
+    });
+
+    let has_tail = c.bin(Ty::Bool, BinOp::Lt, local_op(full_steps), local_op(steps));
+    c.if_then(has_tail, |c| {
+        emit_guarded_key_step(c, walk, full_steps);
+    });
+}
+
+fn emit_guarded_key_step(c: &mut Cfg, walk: &Walk<'_>, step: Local) {
+    let key = emit_candidate(c, walk, step);
+    let rows = emit_key_addresses(c, walk, key.key);
+    let loaded = emit_key_value_runs(c, walk, key, rows);
+    let parts = emit_partial_dots(c, walk, &loaded.key_run);
+    emit_butterfly(c, walk.extents.cluster, &parts);
+    for (head, &dot) in walk.heads.iter().zip(&parts) {
+        emit_softmax_step(c, walk, head, dot, key, &loaded.value_run);
+    }
+}
+
+fn emit_full_step_key(c: &mut Cfg, walk: &Walk<'_>, step: Local) -> Local {
+    let by_step = uc(c, BinOp::Mul, step, walk.extents.clusters);
+    let offset = ubin(c, BinOp::Add, by_step, walk.runs.cluster_id);
+    ubin(c, BinOp::Add, walk.begin, offset)
+}
+
+fn emit_unbranched_kv_runs(c: &mut Cfg, walk: &Walk<'_>, t: Local) -> LoadedRuns {
+    let kv = walk.extents.spec.kv;
+    let run = walk.extents.run;
+    let (key_row, value_row) = emit_key_addresses(c, walk, t);
+    let k_start = ubin(c, BinOp::Add, key_row, walk.runs.key_start);
+    let v_start = ubin(c, BinOp::Add, value_row, walk.runs.value_start);
+    let key_run = read_run_vec(c, kv, walk.params.k, k_start, run);
+    let value_run = read_run_vec(c, kv, walk.params.v, v_start, run);
+    LoadedRuns { key_run, value_run }
 }
 
 /// This cluster's key of step `step`: position `at` of the range, readable when it is inside it.
@@ -1000,10 +1122,15 @@ fn emit_partial_dots(c: &mut Cfg, walk: &Walk<'_>, key_run: &[Local]) -> Vec<Loc
     walk.heads
         .iter()
         .map(|head| {
-            let part = zero(c);
-            for (&qv, &kk) in head.q.iter().zip(key_run) {
-                let product = fbin(c, BinOp::Mul, qv, kk);
-                let sum = fbin(c, BinOp::Add, part, product);
+            let mut pairs = head.q.iter().zip(key_run);
+            let (&q0, &k0) = pairs.next().expect("validate checks run >= 1");
+            let first = fbin(c, BinOp::Mul, q0, k0);
+            let part = c.var(Ty::F32, Rvalue::Use(local_op(first)));
+            for (&qv, &kk) in pairs {
+                let sum = c.let_(
+                    Ty::F32,
+                    Rvalue::MulAdd(local_op(qv), local_op(kk), local_op(part)),
+                );
                 set(c, part, sum);
             }
             part
@@ -1031,6 +1158,97 @@ fn emit_butterfly(c: &mut Cfg, cluster: usize, parts: &[Local]) {
     }
 }
 
+/// Transform the cluster's dot product `dot` for key `t` into a score, adding any additive mask element.
+fn emit_raw_score(c: &mut Cfg, walk: &Walk<'_>, head: &Head, dot: Local, t: Local) -> Local {
+    let AttentionSpec {
+        score,
+        mask: mask_kind,
+        ..
+    } = *walk.extents.spec;
+    let mask = walk.params.mask;
+    let s = score_of(c, score, dot);
+    // A block-selected or causal row visits only keys it can see, so there is no mask to add.
+    match (mask_kind, head.mask_base) {
+        (MaskKind::Broadcast | MaskKind::PerHead, Some(mask_base)) => {
+            let mi = ubin(c, BinOp::Add, mask_base, t);
+            let mask_value = c.let_(Ty::F32, Rvalue::Use(copy(elem(mask, mi))));
+            fbin(c, BinOp::Add, s, mask_value)
+        }
+        _ => s,
+    }
+}
+
+/// `exp(s - m)` when `s != -inf`, or `0.0` when `s == -inf` without forming `-inf - -inf`.
+fn emit_safe_exp_below(c: &mut Cfg, s: Local, m: Local) -> Local {
+    let seen = c.bin(Ty::Bool, BinOp::Ne, local_op(s), f32c(f32::NEG_INFINITY));
+    let safe_s = crate::block_top_k::select(c, Ty::F32, seen, local_op(s), f32c(0.0));
+    let safe_m = crate::block_top_k::select(c, Ty::F32, seen, local_op(m), f32c(0.0));
+    let below = fbin(c, BinOp::Sub, safe_s, safe_m);
+    let raw = exp(c, below);
+    crate::block_top_k::select(c, Ty::F32, seen, local_op(raw), f32c(0.0))
+}
+
+/// Rescale `head`'s running `(l, o)` and advance `head.m` only when `m_new > head.m`; on steps where no
+/// new maximum is found across the subgroup, both `exp(head.m - m_new)` and the `run + 1` rescale multiplies are
+/// skipped completely.
+fn emit_rescale_if_above(c: &mut Cfg, head: &Head, m_new: Local) {
+    let above = c.bin(Ty::Bool, BinOp::Gt, local_op(m_new), local_op(head.m));
+    c.if_then(above, |c| {
+        let corr = emit_safe_exp_below(c, head.m, m_new);
+        let decayed = fbin(c, BinOp::Mul, head.l, corr);
+        set(c, head.l, decayed);
+        for &o in &head.o {
+            let rescaled = fbin(c, BinOp::Mul, o, corr);
+            set(c, o, rescaled);
+        }
+        set(c, head.m, m_new);
+    });
+}
+
+fn emit_fold_score(c: &mut Cfg, head: &Head, s: Local, value_run: &[Local]) {
+    emit_rescale_if_above(c, head, s);
+    let weight = emit_safe_exp_below(c, s, head.m);
+    let l_next = fbin(c, BinOp::Add, head.l, weight);
+    set(c, head.l, l_next);
+    for (&o, &vv) in head.o.iter().zip(value_run) {
+        let sum = c.let_(
+            Ty::F32,
+            Rvalue::MulAdd(local_op(weight), local_op(vv), local_op(o)),
+        );
+        set(c, o, sum);
+    }
+}
+
+/// Fold two in-range keys into `head`'s running softmax together, sharing at most one rescale across the pair.
+fn emit_softmax_pair(
+    c: &mut Cfg,
+    walk: &Walk<'_>,
+    head: &Head,
+    (dot0, t0, v0_run): (Local, Local, &[Local]),
+    (dot1, t1, v1_run): (Local, Local, &[Local]),
+) {
+    let s0 = emit_raw_score(c, walk, head, dot0, t0);
+    let s1 = emit_raw_score(c, walk, head, dot1, t1);
+    let pair_max = fbin(c, BinOp::Max, s0, s1);
+    emit_rescale_if_above(c, head, pair_max);
+    let w0 = emit_safe_exp_below(c, s0, head.m);
+    let w1 = emit_safe_exp_below(c, s1, head.m);
+    let l_mid = fbin(c, BinOp::Add, head.l, w0);
+    let l_next = fbin(c, BinOp::Add, l_mid, w1);
+    set(c, head.l, l_next);
+    for ((&o, &v0), &v1) in head.o.iter().zip(v0_run).zip(v1_run) {
+        let mid = c.let_(
+            Ty::F32,
+            Rvalue::MulAdd(local_op(w0), local_op(v0), local_op(o)),
+        );
+        let next = c.let_(
+            Ty::F32,
+            Rvalue::MulAdd(local_op(w1), local_op(v1), local_op(mid)),
+        );
+        set(c, o, next);
+    }
+}
+
 /// Fold key `candidate` into one head's running softmax: score it from the cluster's dot product `dot`, then
 /// rescale, weigh and accumulate its value.
 fn emit_softmax_step(
@@ -1041,55 +1259,11 @@ fn emit_softmax_step(
     candidate: Candidate,
     value_run: &[Local],
 ) {
-    let AttentionSpec {
-        score,
-        mask: mask_kind,
-        ..
-    } = *walk.extents.spec;
-    let mask = walk.params.mask;
     let Candidate { key: t, valid } = candidate;
-    let s = score_of(c, score, dot);
-    // A block-selected or causal row visits only keys it can see, so there is no mask to add.
-    let s = match (mask_kind, head.mask_base) {
-        (MaskKind::Broadcast | MaskKind::PerHead, Some(mask_base)) => {
-            let mi = ubin(c, BinOp::Add, mask_base, t);
-            let mask_value = c.let_(Ty::F32, Rvalue::Use(copy(elem(mask, mi))));
-            fbin(c, BinOp::Add, s, mask_value)
-        }
-        _ => s,
-    };
+    let raw = emit_raw_score(c, walk, head, dot, t);
     // A cluster whose key is past the range weighs nothing.
-    let s = crate::block_top_k::select(c, Ty::F32, valid, local_op(s), f32c(f32::NEG_INFINITY));
-
-    // The online-softmax step. `m_new == -inf` means every position seen so far, this one
-    // included, is masked: the head has contributed nothing, and `exp(-inf - -inf)` is NaN.
-    let m_new = fbin(c, BinOp::Max, head.m, s);
-    let corr = zero(c);
-    let weight = zero(c);
-    let seen = c.bin(
-        Ty::Bool,
-        BinOp::Ne,
-        local_op(m_new),
-        f32c(f32::NEG_INFINITY),
-    );
-    c.if_then(seen, |c| {
-        let behind = fbin(c, BinOp::Sub, head.m, m_new);
-        let rescale = exp(c, behind);
-        set(c, corr, rescale);
-        let below = fbin(c, BinOp::Sub, s, m_new);
-        let own = exp(c, below);
-        set(c, weight, own);
-    });
-    let decayed = fbin(c, BinOp::Mul, head.l, corr);
-    let l_next = fbin(c, BinOp::Add, decayed, weight);
-    set(c, head.l, l_next);
-    for (&o, &vv) in head.o.iter().zip(value_run) {
-        let rescaled = fbin(c, BinOp::Mul, o, corr);
-        let product = fbin(c, BinOp::Mul, weight, vv);
-        let sum = fbin(c, BinOp::Add, rescaled, product);
-        set(c, o, sum);
-    }
-    set(c, head.m, m_new);
+    let s = crate::block_top_k::select(c, Ty::F32, valid, local_op(raw), f32c(f32::NEG_INFINITY));
+    emit_fold_score(c, head, s, value_run);
 }
 
 /// Publish the lane's accumulator runs, and the cluster's `(m, l)` (the same on every lane of it), into the
@@ -1112,7 +1286,7 @@ fn emit_publish(c: &mut Cfg, walk: &Walk<'_>) {
             uc(c, BinOp::Mul, by_head, slab)
         })
         .collect();
-    c.if_then(value_live, |c| {
+    let write_o = |c: &mut Cfg| {
         for (head, &slab_start) in heads.iter().zip(&slabs) {
             let start = ubin(c, BinOp::Add, slab_start, value_start);
             for (channel, &o) in head.o.iter().enumerate() {
@@ -1120,7 +1294,12 @@ fn emit_publish(c: &mut Cfg, walk: &Walk<'_>) {
                 super::lds_write(c, 0, at, local_op(o));
             }
         }
-    });
+    };
+    if walk.extents.all_value_live {
+        write_o(c);
+    } else {
+        c.if_then(value_live, write_o);
+    }
     let first_lane = c.bin(Ty::Bool, BinOp::Eq, local_op(j), cu(0));
     c.if_then(first_lane, |c| {
         for (head, &slab_start) in heads.iter().zip(&slabs) {
@@ -1132,9 +1311,11 @@ fn emit_publish(c: &mut Cfg, walk: &Walk<'_>) {
     });
 }
 
-/// The merge of the clusters, over `(head, channel)` items strided across the lanes. `big_m` is the maximum of
-/// the clusters' maxima; a cluster whose maximum is `-inf` saw no unmasked key and weighs zero, so no
-/// `-inf - -inf` is formed.
+/// The merge of the clusters, outer over the group's `n_rep` heads and inner over each head's `dv` channels
+/// strided across `lanes`. `big_m` is the maximum of the clusters' maxima; a cluster whose maximum is `-inf`
+/// saw no unmasked key and weighs zero, so no `-inf - -inf` is formed. Computing the cluster weights and
+/// `denominator` once per head avoids integer division/modulo on `(head, channel)` and shares the weights when
+/// `dv > lanes`.
 fn emit_merge(c: &mut Cfg, walk: &Walk<'_>) {
     let spec = walk.extents.spec;
     let AttentionSpec { n_rep, lq, dv, .. } = *spec;
@@ -1149,61 +1330,16 @@ fn emit_merge(c: &mut Cfg, walk: &Walk<'_>) {
     let (lane, split, share) = (walk.runs.lane, walk.split, walk.split_share);
     let out = walk.params.out;
     let first_row = walk.heads[0].row;
-    count(c, local_op(lane), n_rep * dv, lanes, |c, item| {
-        let r = uc(c, BinOp::Div, item, dv);
-        let channel = uc(c, BinOp::Rem, item, dv);
+    count(c, cu(0), n_rep, 1, |c, r| {
         let slab_of = |c: &mut Cfg, cl: Local| {
             let by_cluster = uc(c, BinOp::Mul, cl, n_rep);
             let by_head = ubin(c, BinOp::Add, by_cluster, r);
             uc(c, BinOp::Mul, by_head, slab)
         };
-        let weight_of = |c: &mut Cfg, cl: Local, big_m: Local| {
-            let weight = zero(c);
-            let at = {
-                let start = slab_of(c, cl);
-                uc(c, BinOp::Add, start, dv)
-            };
-            let m_cl = super::lds_read(c, 0, at);
-            let seen = c.bin(Ty::Bool, BinOp::Ne, local_op(m_cl), f32c(f32::NEG_INFINITY));
-            c.if_then(seen, |c| {
-                let behind = fbin(c, BinOp::Sub, m_cl, big_m);
-                let w = exp(c, behind);
-                set(c, weight, w);
-            });
-            weight
-        };
-        let big_m = c.var(Ty::F32, Rvalue::Use(f32c(f32::NEG_INFINITY)));
-        count(c, cu(0), clusters, 1, |c, cl| {
-            let at = {
-                let start = slab_of(c, cl);
-                uc(c, BinOp::Add, start, dv)
-            };
-            let m_cl = super::lds_read(c, 0, at);
-            let next = fbin(c, BinOp::Max, big_m, m_cl);
-            set(c, big_m, next);
-        });
-        let denominator = zero(c);
-        let acc = zero(c);
-        count(c, cu(0), clusters, 1, |c, cl| {
-            let w = weight_of(c, cl, big_m);
-            let start = slab_of(c, cl);
-            let l_at = uc(c, BinOp::Add, start, dv + 1);
-            let l_cl = super::lds_read(c, 0, l_at);
-            let part = fbin(c, BinOp::Mul, l_cl, w);
-            let next = fbin(c, BinOp::Add, denominator, part);
-            set(c, denominator, next);
-            let o_at = ubin(c, BinOp::Add, start, channel);
-            let o_cl = super::lds_read(c, 0, o_at);
-            let part = fbin(c, BinOp::Mul, o_cl, w);
-            let next = fbin(c, BinOp::Add, acc, part);
-            set(c, acc, next);
-        });
-        // The item's row: the head `r` rows of the group after its first.
         let row = {
             let by_head = uc(c, BinOp::Mul, r, lq);
             ubin(c, BinOp::Add, first_row, by_head)
         };
-        // The streaming schedule writes the normalized row; a split writes its unnormalized state.
         let out_base = match split {
             None => uc(c, BinOp::Mul, row, dv),
             Some(split) => {
@@ -1219,45 +1355,138 @@ fn emit_merge(c: &mut Cfg, walk: &Walk<'_>) {
                 uc(c, BinOp::Mul, partial, slab)
             }
         };
-        let result = match split {
-            None if matches!(spec.mask, MaskKind::Blocks { .. }) => {
-                let has_mass = c.bin(Ty::Bool, BinOp::Gt, local_op(denominator), f32c(0.0));
-                let safe_l = crate::block_top_k::select(
-                    c,
-                    Ty::F32,
-                    has_mass,
-                    local_op(denominator),
-                    f32c(1.0),
-                );
-                let quotient = fbin(c, BinOp::Div, acc, safe_l);
-                crate::block_top_k::select(c, Ty::F32, has_mass, local_op(quotient), f32c(0.0))
-            }
-            None => fbin(c, BinOp::Div, acc, denominator),
-            Some(_) => acc,
-        };
-        let oi = ubin(c, BinOp::Add, out_base, channel);
-        c.assign(elem(out, oi), Rvalue::Use(local_op(result)));
-        if let (Some(split), Some(grid), Some(Share { active, .. })) = (split, grid, share) {
-            let first_channel = c.bin(Ty::Bool, BinOp::Eq, local_op(channel), cu(0));
-            c.if_then(first_channel, |c| {
-                let m_at = uc(c, BinOp::Add, out_base, dv);
-                c.assign(elem(out, m_at), Rvalue::Use(local_op(big_m)));
-                let l_at = uc(c, BinOp::Add, out_base, dv + 1);
-                c.assign(elem(out, l_at), Rvalue::Use(local_op(denominator)));
-                // Split 0 publishes how many splits the combine reads, in the row's word after the
-                // partials.
-                let first_split = c.bin(Ty::Bool, BinOp::Eq, local_op(split), cu(0));
-                c.if_then(first_split, |c| {
-                    let count_at = uc(c, BinOp::Add, row, spec.rows() * grid.splits * slab);
-                    let published = c.let_(
+        let emit_store = |c: &mut Cfg,
+                          channel: Local,
+                          acc: Local,
+                          big_m: Local,
+                          denominator: Local| {
+            let result = match split {
+                None if matches!(spec.mask, MaskKind::Blocks { .. }) => {
+                    let has_mass = c.bin(Ty::Bool, BinOp::Gt, local_op(denominator), f32c(0.0));
+                    let safe_l = crate::block_top_k::select(
+                        c,
                         Ty::F32,
-                        Rvalue::Cast {
-                            to: Ty::F32,
-                            operand: local_op(active),
-                        },
+                        has_mass,
+                        local_op(denominator),
+                        f32c(1.0),
                     );
-                    c.assign(elem(out, count_at), Rvalue::Use(local_op(published)));
+                    let quotient = fbin(c, BinOp::Div, acc, safe_l);
+                    crate::block_top_k::select(c, Ty::F32, has_mass, local_op(quotient), f32c(0.0))
+                }
+                None => fbin(c, BinOp::Div, acc, denominator),
+                Some(_) => acc,
+            };
+            let oi = ubin(c, BinOp::Add, out_base, channel);
+            c.assign(elem(out, oi), Rvalue::Use(local_op(result)));
+            if let (Some(split), Some(grid), Some(Share { active, .. })) = (split, grid, share) {
+                let first_channel = c.bin(Ty::Bool, BinOp::Eq, local_op(channel), cu(0));
+                c.if_then(first_channel, |c| {
+                    let m_at = uc(c, BinOp::Add, out_base, dv);
+                    c.assign(elem(out, m_at), Rvalue::Use(local_op(big_m)));
+                    let l_at = uc(c, BinOp::Add, out_base, dv + 1);
+                    c.assign(elem(out, l_at), Rvalue::Use(local_op(denominator)));
+                    let first_split = c.bin(Ty::Bool, BinOp::Eq, local_op(split), cu(0));
+                    c.if_then(first_split, |c| {
+                        let count_at = uc(c, BinOp::Add, row, spec.rows() * grid.splits * slab);
+                        let published = c.let_(
+                            Ty::F32,
+                            Rvalue::Cast {
+                                to: Ty::F32,
+                                operand: local_op(active),
+                            },
+                        );
+                        c.assign(elem(out, count_at), Rvalue::Use(local_op(published)));
+                    });
                 });
+            }
+        };
+
+        if clusters <= 16 {
+            let slab_starts: Vec<Local> = (0..clusters)
+                .map(|cl| {
+                    let cl_loc = c.usize_const(cl);
+                    slab_of(c, cl_loc)
+                })
+                .collect();
+            let maxima: Vec<Local> = slab_starts
+                .iter()
+                .map(|&start| {
+                    let at = uc(c, BinOp::Add, start, dv);
+                    super::lds_read(c, 0, at)
+                })
+                .collect();
+            let mut big_m = maxima[0];
+            for &m_cl in &maxima[1..] {
+                big_m = fbin(c, BinOp::Max, big_m, m_cl);
+            }
+            let weights: Vec<Local> = maxima
+                .iter()
+                .map(|&m_cl| emit_safe_exp_below(c, m_cl, big_m))
+                .collect();
+            let denominator = zero(c);
+            for (&start, &w) in slab_starts.iter().zip(&weights) {
+                let l_at = uc(c, BinOp::Add, start, dv + 1);
+                let l_cl = super::lds_read(c, 0, l_at);
+                let next = c.let_(
+                    Ty::F32,
+                    Rvalue::MulAdd(local_op(l_cl), local_op(w), local_op(denominator)),
+                );
+                set(c, denominator, next);
+            }
+            count(c, local_op(lane), dv, lanes, |c, channel| {
+                let acc = zero(c);
+                for (&start, &w) in slab_starts.iter().zip(&weights) {
+                    let o_at = ubin(c, BinOp::Add, start, channel);
+                    let o_cl = super::lds_read(c, 0, o_at);
+                    let next = c.let_(
+                        Ty::F32,
+                        Rvalue::MulAdd(local_op(o_cl), local_op(w), local_op(acc)),
+                    );
+                    set(c, acc, next);
+                }
+                emit_store(c, channel, acc, big_m, denominator);
+            });
+        } else {
+            let big_m = c.var(Ty::F32, Rvalue::Use(f32c(f32::NEG_INFINITY)));
+            count(c, cu(0), clusters, 1, |c, cl| {
+                let at = {
+                    let start = slab_of(c, cl);
+                    uc(c, BinOp::Add, start, dv)
+                };
+                let m_cl = super::lds_read(c, 0, at);
+                let next = fbin(c, BinOp::Max, big_m, m_cl);
+                set(c, big_m, next);
+            });
+            let denominator = zero(c);
+            count(c, cu(0), clusters, 1, |c, cl| {
+                let start = slab_of(c, cl);
+                let m_at = uc(c, BinOp::Add, start, dv);
+                let m_cl = super::lds_read(c, 0, m_at);
+                let w = emit_safe_exp_below(c, m_cl, big_m);
+                let l_at = uc(c, BinOp::Add, start, dv + 1);
+                let l_cl = super::lds_read(c, 0, l_at);
+                let next = c.let_(
+                    Ty::F32,
+                    Rvalue::MulAdd(local_op(l_cl), local_op(w), local_op(denominator)),
+                );
+                set(c, denominator, next);
+            });
+            count(c, local_op(lane), dv, lanes, |c, channel| {
+                let acc = zero(c);
+                count(c, cu(0), clusters, 1, |c, cl| {
+                    let start = slab_of(c, cl);
+                    let m_at = uc(c, BinOp::Add, start, dv);
+                    let m_cl = super::lds_read(c, 0, m_at);
+                    let w = emit_safe_exp_below(c, m_cl, big_m);
+                    let o_at = ubin(c, BinOp::Add, start, channel);
+                    let o_cl = super::lds_read(c, 0, o_at);
+                    let next = c.let_(
+                        Ty::F32,
+                        Rvalue::MulAdd(local_op(o_cl), local_op(w), local_op(acc)),
+                    );
+                    set(c, acc, next);
+                });
+                emit_store(c, channel, acc, big_m, denominator);
             });
         }
     });

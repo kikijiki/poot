@@ -114,6 +114,51 @@ if ! grep -Eq '^ +Fresh app ' "$work/identity.log"; then
   exit 1
 fi
 identity identity-b POOT_CHECKOUT_ROOT="$work/identity-a"
+# A packed branch ref must remain fresh on repeat build and invalidate on commit + pack-refs.
+git -C "$work/identity-a" pack-refs --all
+identity identity-a
+identity identity-a
+if ! grep -Eq '^ +Fresh app ' "$work/identity.log"; then
+  echo "FAIL: a repeated build of a packed-ref checkout is not fresh:" >&2
+  cat "$work/identity.log" >&2
+  exit 1
+fi
+if command -v kache >/dev/null 2>&1; then
+  # Exercise the real kache hermetic build-script cache in isolation: packed refs, worktrees, and index changes.
+  export KACHE_CACHE_DIR="$work/kache-cache"
+  kache_identity() {
+    local dir="$1" expected="$2" target="$3" got
+    if ! (cd "$dir" && env -u POOT_BUILD_SHA -u POOT_CHECKOUT_ROOT RUSTC_WRAPPER=kache CARGO_TARGET_DIR="$target" \
+      cargo build -q --offline -p app >"$work/kache-identity.log" 2>&1); then
+      echo "FAIL: kache build of $dir failed:" >&2
+      cat "$work/kache-identity.log" >&2
+      exit 1
+    fi
+    got=$("$target/debug/app")
+    if [ "$got" != "$expected" ]; then
+      echo "FAIL: kache served stale build_sha $got for $dir (expected $expected)" >&2
+      exit 1
+    fi
+  }
+  ha1=$(git -C "$work/identity-a" rev-parse HEAD)
+  kache_identity "$work/identity-a" "$ha1" "$work/kache-target"
+  git -C "$work/identity-a" -c user.name=check -c user.email=check@localhost -c commit.gpgsign=false \
+    commit --allow-empty -q -m "packed-commit"
+  git -C "$work/identity-a" pack-refs --all
+  ha2=$(git -C "$work/identity-a" rev-parse HEAD)
+  kache_identity "$work/identity-a" "$ha2" "$work/kache-target-fresh"
+  kache_identity "$work/identity-a" "$ha2" "$work/kache-target"
+  hb=$(git -C "$work/identity-b" rev-parse HEAD)
+  kache_identity "$work/identity-b" "$hb" "$work/kache-target"
+  # Index-only dirty state under kache (working tree matches HEAD, index differs).
+  printf 'staged\n' >"$work/identity-a/benchmarks/runners/name"
+  git -C "$work/identity-a" add benchmarks/runners/name
+  git -C "$work/identity-a" show HEAD:benchmarks/runners/name >"$work/identity-a/benchmarks/runners/name"
+  kache_identity "$work/identity-a" "${ha2}-dirty" "$work/kache-target-dirty"
+  git -C "$work/identity-a" reset -q HEAD -- benchmarks/runners/name
+  kache_identity "$work/identity-a" "$ha2" "$work/kache-target-dirty"
+  unset KACHE_CACHE_DIR
+fi
 echo "cargo freshness: each checkout sharing a target dir embeds its own build identity"
 
 # ---- a file compiled in ---------------------------------------------------------------------------------------

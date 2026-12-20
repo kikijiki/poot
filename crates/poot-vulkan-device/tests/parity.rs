@@ -1136,3 +1136,18 @@ fn a_packed_weight_past_512_mib_decodes_without_wrap_on_vulkan() {
         target,
     );
 }
+
+/// Long-context (`cap = 8192`) F16 GQA (`hq = 32, hkv = 8, n_rep = 4, dk = dv = 128`) live `SplitKv`
+/// decode, contiguous and paged (`block = 16`, scattered block tables with `NaN`-poisoned unused pool
+/// blocks), matches the CPU oracle within Tier-2 tolerance on raw Vulkan across `[8192, 8189, 259, 17]`.
+#[test]
+fn long_f16_gqa_split_kv_decode_matches_the_oracle_on_vulkan() {
+    let Some((mut exec, target)) = vulkan() else {
+        return;
+    };
+    poot_executor_parity::attention::assert_long_f16_gqa_split_kv_decode_matches_the_oracle(
+        exec.as_mut(),
+        target,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+}

@@ -227,7 +227,10 @@ impl WgpuContext {
                 default_queue: wgpu::QueueDescriptor {
                     label: Some("poot-wgpu-runtime"),
                 },
-                memory_hints: wgpu::MemoryHints::Performance,
+                // Sub-allocate small buffers in 8..64 MiB device blocks (4..32 MiB host blocks) and give
+                // larger persistent weight and arena buffers dedicated allocations of their exact size
+                // instead of 256 MiB blocks that strand tens of megabytes per 64..256 MiB tensor.
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
                 experimental_features,
                 trace: wgpu::Trace::Off,
             },
@@ -379,6 +382,7 @@ impl WgpuContext {
             links,
             ahead: RefCell::new(Vec::new()),
             transferred: RefCell::new(Vec::new()),
+            staging: RefCell::new(crate::context::transfer::StagingWindow::new()),
         };
         context.memory_budget_bytes = context.vram_budget_bytes();
         Ok(context)

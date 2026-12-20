@@ -261,6 +261,8 @@ poot-wgpu-runtime	context::init::memory_domain_tests::an_integrated_or_cpu_adapt
 poot-wgpu-runtime	context::one_shot::kernel_buffer_tests::elem_count_is_always_derived_from_bytes_len_and_element_width	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime	context::one_shot::kernel_buffer_tests::overwrite_after_readback_keeps_elem_count_in_sync	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime	context::one_shot::kernel_buffer_tests::overwrite_after_readback_refuses_a_length_change	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
+poot-wgpu-runtime	context::transfer::staging_window_tests::partial_batch_before_full_chunk_flushes_first_and_bounds_peak_bytes	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
+poot-wgpu-runtime	context::transfer::staging_window_tests::sub_chunk_writes_accumulate_across_calls_and_retire_oldest_in_order	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime	tests::segment_layout_tests::segment_layout_is_contiguous_in_request_order	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime	tests::segment_layout_tests::segment_layout_rejects_overlong_segment	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime::dispatch_probe	mixed_scalar_vec4_one_binding_is_rejected_by_spirv_val	wgpu dispatch probe; selected by package so none goes unrun

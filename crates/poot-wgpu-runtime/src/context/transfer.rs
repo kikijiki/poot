@@ -8,11 +8,108 @@ use wgpu::util::DeviceExt;
 
 /// One `queue.submit` the context made, to wait for with [`WgpuContext::wait_submission`]. Returned by
 /// [`WgpuContext::submit_cached`]; it can only name a submission of the queue that made it.
-pub struct QueuedWork(wgpu::SubmissionIndex);
+pub struct QueuedWork {
+    seq: u64,
+    index: wgpu::SubmissionIndex,
+}
 
-impl QueuedWork {
-    pub(crate) fn new(index: wgpu::SubmissionIndex) -> Self {
-        Self(index)
+/// One submitted batch of queued writes whose staging buffers wgpu retains until a device poll retires
+/// its submission.
+struct InFlightStaging<I> {
+    seq: u64,
+    index: I,
+    bytes: usize,
+}
+
+/// Context-wide accounting for [`WgpuContext::write_with`] staging buffers, both unsubmitted (queued on
+/// wgpu's pending-writes encoder) and submitted (retained by wgpu's submission tracker until a device
+/// poll observes completion). Bounding the sum across calls keeps multi-tensor weight loads within
+/// [`PENDING_STAGING_BYTES`] of transient staging memory while keeping two [`FLUSH_STAGING_BYTES`]
+/// batches pipelined between the host and the queue.
+pub(crate) struct StagingWindow<I> {
+    next_seq: u64,
+    unsubmitted_bytes: usize,
+    in_flight_bytes: usize,
+    in_flight: std::collections::VecDeque<InFlightStaging<I>>,
+}
+
+impl<I: Clone> StagingWindow<I> {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_seq: 0,
+            unsubmitted_bytes: 0,
+            in_flight_bytes: 0,
+            in_flight: std::collections::VecDeque::with_capacity(8),
+        }
+    }
+
+    pub(crate) fn unsubmitted_bytes(&self) -> usize {
+        self.unsubmitted_bytes
+    }
+
+    pub(crate) fn live_bytes(&self) -> usize {
+        self.unsubmitted_bytes + self.in_flight_bytes
+    }
+
+    /// Whether `unsubmitted_bytes` should be submitted on its own before queuing a `padded`-byte chunk
+    /// so no single upload submission exceeds [`FLUSH_STAGING_BYTES`].
+    pub(crate) fn needs_pre_chunk_flush(&self, padded: usize) -> bool {
+        self.unsubmitted_bytes > 0 && self.unsubmitted_bytes + padded > FLUSH_STAGING_BYTES
+    }
+
+    /// Whether retiring in-flight (or unsubmitted) staging is required before allocating `padded` more
+    /// bytes so total live staging stays within [`PENDING_STAGING_BYTES`].
+    pub(crate) fn needs_retire(&self, padded: usize) -> bool {
+        self.live_bytes() > 0 && self.live_bytes() + padded > PENDING_STAGING_BYTES
+    }
+
+    /// Drain the unsubmitted byte tally right before `queue.submit` consumes wgpu's pending writes.
+    pub(crate) fn take_unsubmitted_before_submit(&mut self) -> usize {
+        std::mem::replace(&mut self.unsubmitted_bytes, 0)
+    }
+
+    /// Assign the next monotonic submission sequence number and, when the submission carried queued
+    /// staging bytes, track it until a poll retires it.
+    pub(crate) fn record_submitted(&mut self, index: &I, staged_bytes: usize) -> u64 {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        if staged_bytes > 0 {
+            self.in_flight_bytes += staged_bytes;
+            self.in_flight.push_back(InFlightStaging {
+                seq,
+                index: index.clone(),
+                bytes: staged_bytes,
+            });
+        }
+        seq
+    }
+
+    /// Record `padded` bytes newly queued as pending writes; returns `true` when the
+    /// unsubmitted batch reached [`FLUSH_STAGING_BYTES`] and should be submitted now.
+    pub(crate) fn record_queued_bytes(&mut self, padded: usize) -> bool {
+        self.unsubmitted_bytes += padded;
+        self.unsubmitted_bytes >= FLUSH_STAGING_BYTES
+    }
+
+    /// Oldest in-flight upload submission not yet confirmed retired by a poll.
+    pub(crate) fn oldest_in_flight(&self) -> Option<(u64, I)> {
+        self.in_flight
+            .front()
+            .map(|entry| (entry.seq, entry.index.clone()))
+    }
+
+    /// Mark every submitted batch retired (a full queue drain or an empty-queue poll status).
+    pub(crate) fn on_queue_empty(&mut self) {
+        self.in_flight.clear();
+        self.in_flight_bytes = 0;
+    }
+
+    /// Mark every submitted batch up through `seq` retired after waiting on `seq`.
+    pub(crate) fn retire_through(&mut self, seq: u64) {
+        while self.in_flight.front().is_some_and(|entry| entry.seq <= seq) {
+            let entry = self.in_flight.pop_front().expect("front checked");
+            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(entry.bytes);
+        }
     }
 }
 
@@ -224,11 +321,15 @@ impl WgpuContext {
     pub(crate) fn submit_queue(
         &self,
         work: impl IntoIterator<Item = wgpu::CommandBuffer>,
-    ) -> Result<wgpu::SubmissionIndex, WgpuError> {
+    ) -> Result<QueuedWork, WgpuError> {
         let ahead = self.ahead.take();
-        self.queue
+        let staged = self.staging.borrow_mut().take_unsubmitted_before_submit();
+        let index = self
+            .queue
             .submit(ahead.into_iter().chain(work))
-            .ok_or_else(|| self.queue_invalidated("submit"))
+            .ok_or_else(|| self.queue_invalidated("submit"))?;
+        let seq = self.staging.borrow_mut().record_submitted(&index, staged);
+        Ok(QueuedWork { seq, index })
     }
 
     /// The typed error for a `queue.submit` that returned no submission index: the queue was
@@ -257,7 +358,7 @@ impl WgpuContext {
     /// draining the queue. Nothing is read back. Bounded like every wait on the device.
     pub fn wait_submission(&self, submission: &QueuedWork) -> Result<(), WgpuError> {
         self.waits.set(self.waits.get() + 1);
-        self.wait(Some(submission.0.clone()))
+        self.wait(Some(submission))
     }
 
     /// Drain the queue: [`Self::wait`] for every submission.
@@ -269,20 +370,23 @@ impl WgpuContext {
     /// for at most the configured bound. A bound that passes poisons the context and fails with
     /// [`WgpuError::WaitTimeout`]; a device wgpu reported lost while waiting fails with
     /// [`WgpuError::DeviceLost`]. Every later call is refused as [`WgpuError::Poisoned`].
-    fn wait(&self, submission: Option<wgpu::SubmissionIndex>) -> Result<(), WgpuError> {
+    fn wait(&self, submission: Option<&QueuedWork>) -> Result<(), WgpuError> {
         self.health.check_live("wait")?;
         self.submit_ahead()?;
-        let drains = submission.is_none();
+        let target_seq = submission.map(|s| s.seq);
         let started = std::time::Instant::now();
         let polled = self.device.poll(wgpu::PollType::Wait {
-            submission_index: submission,
+            submission_index: submission.map(|s| s.index.clone()),
             timeout: Some(self.wait_timeout),
         });
         self.blocked.set(self.blocked.get() + started.elapsed());
         match polled {
-            Ok(_) => {
-                if drains {
+            Ok(status) => {
+                if target_seq.is_none() || status.is_queue_empty() {
                     self.transferred.borrow_mut().clear();
+                    self.staging.borrow_mut().on_queue_empty();
+                } else if let Some(seq) = target_seq {
+                    self.staging.borrow_mut().retire_through(seq);
                 }
                 self.health.check_not_lost()
             }
@@ -363,11 +467,12 @@ impl WgpuContext {
     /// `fill(range, out)` gets consecutive destination ranges covering `offset..offset + len`, at most
     /// 1 MiB at a time, so no host copy of the whole exists. The device writes whole words: `offset` and
     /// `len` must be multiples of four, except that a write reaching the end of the buffer may end
-    /// mid-word (its last word is zero-padded). After [`PENDING_STAGING_BYTES`] of staging a write submits
-    /// an empty command buffer, which starts the queued transfers and lets wgpu release their staging, so
-    /// a large upload holds a bounded amount of it. Asynchronous: ordered before the next submitted work
-    /// by the queue. A write to an imported buffer is acquired and released around it and waited for, so the
-    /// other drivers of its memory see it as this returns.
+    /// mid-word (its last word is zero-padded). Queued staging is tracked across calls: each
+    /// [`FLUSH_STAGING_BYTES`] batch is submitted so the device begins copying while the host fills the
+    /// next, and before total unsubmitted plus in-flight staging exceeds [`PENDING_STAGING_BYTES`] the
+    /// oldest upload submission is waited on so wgpu retires and frees its staging buffers. Asynchronous:
+    /// ordered before the next submitted work by the queue. A write to an imported buffer is acquired and
+    /// released around it and waited for, so the other drivers of its memory see it as this returns.
     pub fn write_with(
         &self,
         buf: &WgpuBuffer,
@@ -389,7 +494,36 @@ impl WgpuContext {
         written
     }
 
-    /// The writes of [`Self::write_with`], queued.
+    /// Submit queued writes currently pending on the queue without encoding compute work.
+    fn flush_unsubmitted_staging(&self) -> Result<(), WgpuError> {
+        if self.staging.borrow().unsubmitted_bytes() > 0 {
+            self.native_submits.set(self.native_submits.get() + 1);
+            self.submit_queue(None)?;
+        }
+        Ok(())
+    }
+
+    /// Wait for the oldest in-flight upload submission (or flush and wait if only unsubmitted staging is
+    /// held) so wgpu retires the submission and frees its transient staging buffer allocations.
+    fn retire_oldest_staging(&self) -> Result<(), WgpuError> {
+        let oldest = self
+            .staging
+            .borrow()
+            .oldest_in_flight()
+            .map(|(seq, index)| QueuedWork { seq, index });
+        if let Some(oldest) = oldest {
+            self.waits.set(self.waits.get() + 1);
+            self.wait(Some(&oldest))
+        } else if self.staging.borrow().unsubmitted_bytes() > 0 {
+            self.flush_unsubmitted_staging()?;
+            self.waits.set(self.waits.get() + 1);
+            self.wait_idle()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The writes of [`Self::write_with`], queued with context-wide staging backpressure.
     fn queue_writes(
         &self,
         buf: &WgpuBuffer,
@@ -408,11 +542,16 @@ impl WgpuContext {
             });
         }
         let mut scratch = vec![0u8; SCRATCH_BYTES.min(len)];
-        let mut pending = 0;
         let mut done = 0;
         while done < len {
             let chunk = WRITE_CHUNK_BYTES.min(len - done);
             let padded = chunk.div_ceil(4) * 4;
+            if self.staging.borrow().needs_pre_chunk_flush(padded) {
+                self.flush_unsubmitted_staging()?;
+            }
+            while self.staging.borrow().needs_retire(padded) {
+                self.retire_oldest_staging()?;
+            }
             let size = wgpu::BufferSize::new(padded as u64).expect("a chunk is non-empty");
             let mut view = self
                 .queue
@@ -431,11 +570,8 @@ impl WgpuContext {
             view.slice(chunk..padded).fill(0);
             drop(view);
             done += chunk;
-            pending += padded;
-            if pending >= PENDING_STAGING_BYTES && done < len {
-                // Not a compute submission: it carries no work, so no submit counter moves.
-                self.submit_queue(None)?;
-                pending = 0;
+            if self.staging.borrow_mut().record_queued_bytes(padded) {
+                self.flush_unsubmitted_staging()?;
             }
         }
         Ok(())
@@ -449,8 +585,97 @@ pub const WRITE_CHUNK_BYTES: usize = 64 << 20;
 /// writes and the copy into wgpu's write-only staging view.
 const SCRATCH_BYTES: usize = 1 << 20;
 
-/// Staging a [`WgpuContext::write_with`] may queue before it submits to release it.
-const PENDING_STAGING_BYTES: usize = 256 << 20;
+/// Unsubmitted staging bytes [`WgpuContext::write_with`] accumulates before submitting an upload batch.
+const FLUSH_STAGING_BYTES: usize = WRITE_CHUNK_BYTES;
+
+/// Total unsubmitted plus in-flight staging bytes [`WgpuContext::write_with`] keeps live across calls
+/// before waiting on the oldest submitted upload batch: two [`FLUSH_STAGING_BYTES`] batches pipelined.
+pub(crate) const PENDING_STAGING_BYTES: usize = 2 * WRITE_CHUNK_BYTES;
+
+#[cfg(test)]
+mod staging_window_tests {
+    use super::{FLUSH_STAGING_BYTES, PENDING_STAGING_BYTES, StagingWindow, WRITE_CHUNK_BYTES};
+
+    /// Many sub-chunk writes accumulate across calls, flush once they reach `FLUSH_STAGING_BYTES`, and
+    /// require retiring only the oldest batch once two batches (`PENDING_STAGING_BYTES`) are in flight.
+    /// Mutation: reset `unsubmitted_bytes` between writes or skip `retire_through`; `needs_retire` never
+    /// fires or stays stuck after retiring the oldest batch.
+    #[test]
+    fn sub_chunk_writes_accumulate_across_calls_and_retire_oldest_in_order() {
+        let mut w = StagingWindow::<u32>::new();
+        let step = 16 << 20;
+        for i in 0..3 {
+            assert!(!w.needs_pre_chunk_flush(step));
+            assert!(!w.needs_retire(step));
+            assert!(
+                !w.record_queued_bytes(step),
+                "write {i} stays below flush threshold"
+            );
+        }
+        assert_eq!(w.unsubmitted_bytes(), 48 << 20);
+
+        // Fourth 16 MiB write reaches 64 MiB and triggers the first upload submission.
+        assert!(w.record_queued_bytes(step));
+        let staged_1 = w.take_unsubmitted_before_submit();
+        assert_eq!(staged_1, FLUSH_STAGING_BYTES);
+        let seq_1 = w.record_submitted(&101, staged_1);
+        assert_eq!(w.unsubmitted_bytes(), 0);
+        assert_eq!(w.live_bytes(), FLUSH_STAGING_BYTES);
+
+        // Second 64 MiB batch fills while batch 1 is still in flight (pipelined double-buffering).
+        for _ in 0..3 {
+            assert!(!w.needs_retire(step));
+            assert!(!w.record_queued_bytes(step));
+        }
+        assert!(!w.needs_retire(step));
+        assert!(w.record_queued_bytes(step));
+        let staged_2 = w.take_unsubmitted_before_submit();
+        let seq_2 = w.record_submitted(&202, staged_2);
+        assert_eq!(w.live_bytes(), PENDING_STAGING_BYTES);
+
+        // Any further write past `PENDING_STAGING_BYTES` demands retiring the oldest batch (`seq_1`)
+        // while keeping `seq_2` in flight.
+        assert!(w.needs_retire(step));
+        assert_eq!(w.oldest_in_flight(), Some((seq_1, 101)));
+        w.retire_through(seq_1);
+        assert_eq!(w.live_bytes(), FLUSH_STAGING_BYTES);
+        assert_eq!(w.oldest_in_flight(), Some((seq_2, 202)));
+        assert!(!w.needs_retire(step));
+
+        // Full queue drain retires everything remaining.
+        w.on_queue_empty();
+        assert_eq!(w.live_bytes(), 0);
+        assert_eq!(w.oldest_in_flight(), None);
+    }
+
+    /// A partial unsubmitted batch followed by a full `WRITE_CHUNK_BYTES` chunk flushes the partial batch
+    /// first so no single submission exceeds `FLUSH_STAGING_BYTES` and retiring the oldest batch makes
+    /// room for the full chunk within `PENDING_STAGING_BYTES`.
+    #[test]
+    fn partial_batch_before_full_chunk_flushes_first_and_bounds_peak_bytes() {
+        let mut w = StagingWindow::<u32>::new();
+        let staged_1 = FLUSH_STAGING_BYTES;
+        let seq_1 = w.record_submitted(&1, staged_1);
+
+        let partial = 60 << 20;
+        assert!(!w.needs_retire(partial));
+        assert!(!w.record_queued_bytes(partial));
+        assert_eq!(w.live_bytes(), FLUSH_STAGING_BYTES + partial);
+
+        // Next chunk is a full 64 MiB: pre-chunk flush turns the 60 MiB into its own submission so
+        // retiring `seq_1` (64 MiB) leaves `60 + 64 = 124 MiB <= 128 MiB` while `seq_2` stays in flight.
+        assert!(w.needs_pre_chunk_flush(WRITE_CHUNK_BYTES));
+        let staged_2 = w.take_unsubmitted_before_submit();
+        assert_eq!(staged_2, partial);
+        let seq_2 = w.record_submitted(&2, staged_2);
+
+        assert!(w.needs_retire(WRITE_CHUNK_BYTES));
+        w.retire_through(seq_1);
+        assert!(!w.needs_retire(WRITE_CHUNK_BYTES));
+        assert_eq!(w.oldest_in_flight(), Some((seq_2, 2)));
+        assert!(w.live_bytes() + WRITE_CHUNK_BYTES <= PENDING_STAGING_BYTES);
+    }
+}
 
 /// Test-only writable-buffer and flush entry points for the runtime-level `submit_cached` fault
 /// and storage-check tests (`src/tests.rs`), which need a `COPY_DST` word buffer they rewrite in

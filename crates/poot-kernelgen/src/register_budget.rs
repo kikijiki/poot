@@ -6,12 +6,13 @@
 use poot_graph_ir::KeyLayout;
 use std::path::Path;
 
-use poot_codegen::{CodegenTarget, artifact_path};
+use poot_codegen::{CodegenTarget, artifact_path, emit_llvm_ir};
 use poot_target::{AmdArch, Backend, BufferStorage, DeviceCaps, Queried, RegisterFile};
 
 use crate::attention::{
-    AttentionMicro, AttentionSchedule, AttentionSink, AttentionSpec, KeyBound, LaneTile, MaskKind,
-    QOperand, ScoreTransform, WaveTile, attention_body,
+    AttentionCombineSpec, AttentionMicro, AttentionSchedule, AttentionSink, AttentionSpec,
+    KeyBound, KeyWalk, LaneTile, MaskKind, QOperand, ScoreTransform, WaveTile, attention_body,
+    attention_combine_body,
 };
 use crate::contraction::{
     DenseTiledWeight, RegisterTiling, TiledExtents, TiledShape, dense_tiled_contraction,
@@ -1198,6 +1199,101 @@ fn the_planned_packed_expert_tilings_spill_no_register() {
     }
 }
 
+/// POOT-1766: `E2m1Row32` (`MXFP4`) expert contractions slice contiguous 4-nibble runs as one 16-bit field
+/// (`StagedWeight::run_registers(4) == 8` rather than 14), so on gfx1151 the 32-expert `(5760, 2880)` and
+/// `(2880, 2880)` prefill projections fit the 128-VGPR loop budget at a 64-deep fragment round even at 512 routed rows
+/// (128 tokens at top-4), emit `v_wmma_f32_16x16x16_f16`, and spill no register.
+///
+/// Mutation: drop the `Some(packing)` arm from `PlanarPlan::run_field_bits`; `run_registers(4)` rises to 14, the
+/// 512-row `(5760, 2880)` tiling drops from round depth 64 to 32, and both assertions go red.
+#[test]
+fn the_planned_e2m1row32_expert_tilings_admit_deep_rounds_and_spill_no_register() {
+    let caps = gfx1151_caps();
+    let format = poot_quant::WeightFormat::E2m1Row32;
+    assert_eq!(
+        crate::StagedWeight::Packed(format).run_registers(4),
+        Some(8),
+        "two u32 words for the shared E8M0 scale read, two for the 16-bit code field read, and four decoded f32 values"
+    );
+    for (n, k) in [(5760usize, 2880usize), (2880, 2880)] {
+        for m in [512usize, 2048] {
+            let shape_of = |block: usize| TiledShape {
+                blocks: 1,
+                m_per_block: m,
+                out_per_block: n,
+                k,
+                layout: WeightLayout::Nk,
+                rows: crate::TiledRows::Grouped { groups: 33, block },
+                narrowed: Some(poot_graph_ir::FragmentDtype::F16),
+                weight: crate::StagedWeight::Packed(format),
+                activation_stored: None,
+            };
+            let block =
+                RegisterTiling::grouped_block(&[shape_of(0)], &caps).expect("a grouping block");
+            let tiling =
+                RegisterTiling::tiling_of(shape_of(block), &caps, crate::Feasibility::Model)
+                    .expect("a fragment tiling");
+            let crate::Schedule::FragmentTiled { depth, .. } = tiling.schedule() else {
+                panic!(
+                    "expected a fragment tiling for E2m1Row32 ({n}, {k}) at m={m}, got {:?}",
+                    tiling.schedule()
+                );
+            };
+            assert_eq!(
+                depth,
+                64,
+                "E2m1Row32 ({n}, {k}) at m={m}: {:?}",
+                tiling.schedule()
+            );
+            let name = format!("budget_planned_e2m1row32_{n}x{k}_m{m}");
+            let meta = [
+                k as u32,
+                n as u32,
+                (m + 32 * block) as u32,
+                0,
+                0,
+                32,
+                block as u32,
+            ];
+            let body = crate::packed::packed_contraction(
+                &name,
+                format,
+                tiling.schedule(),
+                &meta,
+                None,
+                crate::PackedRows::Indexed,
+                crate::contraction::TiledRead {
+                    precision: poot_graph_ir::OperandPrecision::Narrow(
+                        poot_graph_ir::FragmentDtype::F16,
+                    ),
+                    activation_stored: None,
+                    conversions: ROCM_ROUNDING,
+                },
+                caps.lds_bytes,
+            )
+            .unwrap();
+            let Some(hsaco) = compiled_code_object(&body) else {
+                return;
+            };
+            let Some((vgprs, spilled)) = vgprs(&hsaco) else {
+                return;
+            };
+            assert_eq!(
+                spilled,
+                0,
+                "{name} {:?}: spilled {spilled} VGPRs of {vgprs}",
+                tiling.schedule()
+            );
+            if let Some(asm) = disassembly(&hsaco) {
+                assert!(
+                    asm.contains("v_wmma_f32_16x16x16_f16"),
+                    "{name}: expected WMMA f16 instruction in gfx1151 disassembly"
+                );
+            }
+        }
+    }
+}
+
 /// POOT-1560: a decode Gemv at each `rows` and `depth` the generator admits on gfx1151 spills no register, and one it
 /// does not admit is refused by the request (`ExceedsBound`) before any body exists. The bound is
 /// [`crate::Schedule::gemv_loop_registers`] against the lane's `loop_registers` budget. The sweep covers every block
@@ -1506,4 +1602,133 @@ fn the_sibling_gemv_schedules_at_real_qwen_dimensions_spill_no_register() {
         admitted >= 10 && refused >= 1,
         "expected both admitted ({admitted}) and over-budget refused ({refused}) sibling Gemv schedules"
     );
+}
+
+/// The clustered F16 GQA `SplitKv` decode at `lk = 8192` (`hq = 32, n_rep = 4, dk = dv = 128`,
+/// `KeyWalk { cluster: 16, run: 8 }`, `lanes = 128, splits = 10`) lowers `Q` as `<4 x float>` and
+/// `K`/`V` as `<4 x half>` vector buffers on `SpirvVulkan` (zero scalar `half` runtime-array
+/// bindings), fuses `attention_combine_body` into a single-`exp` register pass with zero workgroup
+/// memory, and compiles on `gfx1151` with zero spilled VGPRs, `<= 128` VGPRs, `global_load_b128`
+/// wide KV loads, and `v_fma_mix_f32` mixed-precision accumulation across contiguous and paged KV.
+#[test]
+fn the_clustered_f16_gqa_split_kv_decode_loads_wide_vectors_and_spills_no_register() {
+    let make_spec = |key: KeyLayout| AttentionSpec {
+        kv: crate::KvLane::F16,
+        batch: 1,
+        hq: 32,
+        n_rep: 4,
+        lq: 1,
+        lk: 8192,
+        dk: 128,
+        dv: 128,
+        key,
+        score: ScoreTransform::Scale {
+            scale_bits: (1.0f32 / 128.0f32.sqrt()).to_bits(),
+        },
+        mask: MaskKind::Causal { window: None },
+        bound: KeyBound::Live,
+        sink: AttentionSink::Absent,
+        schedule: AttentionSchedule::SplitKv {
+            lanes: 128,
+            splits: 10,
+            min_units: 32,
+            walk: KeyWalk {
+                cluster: 16,
+                run: 8,
+            },
+        },
+        precision: poot_graph_ir::OperandPrecision::Exact,
+    };
+
+    let single = attention_body(
+        "split_kv_f16_gqa_8192_single",
+        &make_spec(KeyLayout::Single),
+        0..80,
+        80,
+        ROCM_ROUNDING,
+    )
+    .unwrap();
+    let paged = attention_body(
+        "split_kv_f16_gqa_8192_paged",
+        &make_spec(KeyLayout::Paged {
+            block: std::num::NonZeroUsize::new(16).unwrap(),
+        }),
+        0..80,
+        80,
+        ROCM_ROUNDING,
+    )
+    .unwrap();
+    let combine = attention_combine_body(
+        "split_kv_combine_32x128_s10",
+        &AttentionCombineSpec {
+            rows: 32,
+            splits: 10,
+            dv: 128,
+            lanes: 128,
+        },
+        32,
+    )
+    .unwrap();
+    assert!(
+        combine.workgroup_locals.is_empty(),
+        "combine body fuses denominator and channel accumulation in registers without LDS"
+    );
+
+    for (label, mut body) in [
+        ("split_kv_f16_gqa_8192_single", single),
+        ("split_kv_f16_gqa_8192_paged", paged),
+    ] {
+        body.name = label.to_string();
+        let spirv_ir = emit_llvm_ir(&body, CodegenTarget::SpirvVulkan).unwrap();
+        assert!(
+            spirv_ir.contains("<4 x float>"),
+            "{label}: Q must lower to <4 x float> vector accesses on SpirvVulkan:\n{spirv_ir}"
+        );
+        assert!(
+            spirv_ir.contains("<4 x half>"),
+            "{label}: F16 K and V must lower to <4 x half> vector accesses on SpirvVulkan:\n{spirv_ir}"
+        );
+        assert!(
+            !spirv_ir.contains("[0 x half]"),
+            "{label}: F16 K and V must not bind as scalar [0 x half] runtime arrays on SpirvVulkan:\n{spirv_ir}"
+        );
+
+        if let Some(code_object) = compiled_code_object(&body) {
+            if let Some((used_vgprs, spilled)) = vgprs(&code_object) {
+                assert_eq!(
+                    spilled, 0,
+                    "{label}: compiled to {used_vgprs} VGPRs with {spilled} spilled"
+                );
+                assert!(
+                    used_vgprs <= 128,
+                    "{label}: expected <= 128 VGPRs for multi-workgroup CU occupancy, got {used_vgprs}"
+                );
+            }
+            if let Some(isa) = disassembly(&code_object) {
+                assert!(
+                    isa.contains("global_load_b128"),
+                    "{label}: expected 128-bit vector global loads in gfx1151 ISA:\n{isa}"
+                );
+                assert!(
+                    isa.contains("v_fma_mix_f32") || isa.contains("v_fmac_f32"),
+                    "{label}: expected fused multiply-add instructions in gfx1151 ISA:\n{isa}"
+                );
+            }
+        }
+    }
+
+    let mut combine_body = combine;
+    combine_body.name = "split_kv_combine_32x128_s10".to_string();
+    let combine_spirv = emit_llvm_ir(&combine_body, CodegenTarget::SpirvVulkan).unwrap();
+    assert_eq!(
+        combine_spirv.matches("call float @llvm.exp.f32").count(),
+        1,
+        "combine body must emit only one exp call site in the fused single-pass split loop:\n{combine_spirv}"
+    );
+    if let Some((used_vgprs, spilled)) = compiled_registers(&combine_body) {
+        assert_eq!(
+            spilled, 0,
+            "combine body spilled {spilled} VGPRs ({used_vgprs} VGPRs)"
+        );
+    }
 }

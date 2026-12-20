@@ -341,7 +341,8 @@ pub(crate) fn plan_graph(
                 .and_then(|planned| planned.plan.aliased_source())
         })
         .collect();
-    let state_commit = state_commit_from_aliases(g, &aliases)?;
+    let state_commit =
+        state_commit_from_aliases(g, &aliases, matches!(target, Target::Gpu { .. }))?;
     for (slot, eqn) in planned.iter_mut().zip(g.eqns()) {
         if slot.is_none() {
             let output = if state_commit.inplace.contains_key(&eqn.out) {

@@ -884,6 +884,317 @@ pub fn assert_split_kv_pipeline_matches_the_oracle(
     outcome
 }
 
+// ---- Long-context F16 GQA SplitKv decode (lk = 8192, contiguous & paged) ----
+
+const LONG_F16_GQA_HQ: usize = 32;
+const LONG_F16_GQA_HKV: usize = 8;
+const LONG_F16_GQA_CAP: usize = 8192;
+const LONG_F16_GQA_D: usize = 128;
+const LONG_F16_GQA_BLOCK: usize = 16;
+const LONG_F16_GQA_BLOCKS: usize = LONG_F16_GQA_CAP / LONG_F16_GQA_BLOCK;
+const LONG_F16_GQA_POOL_BLOCKS: usize = LONG_F16_GQA_BLOCKS + 4;
+const LONG_F16_GQA_LIVE_LENGTHS: [i32; 4] = [8192, 8189, 259, 17];
+
+fn long_f16_words(numel: usize, seed: u64, bias_stride: usize) -> Vec<u16> {
+    let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    (0..numel)
+        .map(|i| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let jitter = (((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * 0.25;
+            // A slow position-and-channel wave keeps every split's partial sum well separated
+            // and the full-8192 softmax mean well above `signal_floor`.
+            let wave = if let Some(q) = i.checked_div(bias_stride) {
+                let t = q % LONG_F16_GQA_CAP;
+                let c = i % bias_stride;
+                let sign = if (c & 1) == 0 { 0.375f32 } else { -0.375f32 };
+                let phase = if (t / 1024) % 3 == 0 { 1.0f32 } else { 0.5f32 };
+                sign * phase
+            } else {
+                0.0
+            };
+            poot_tensor::float::f32_to_f16(jitter + wave)
+        })
+        .collect()
+}
+
+fn long_f16_gqa_split_kv_fixture(paged: bool) -> Fixture {
+    use poot_graph_ir::ops::{
+        AttentionKeys, MaskedAttention, attention_live, causal_mask_from_pos, paged_view,
+    };
+    use poot_graph_ir::{ElementwiseBinOp, IndexRange, Outputs, Scalar, Slot, ValidationId};
+    use poot_tensor::DType;
+
+    let b = Builder::for_tests();
+    let q = b
+        .constant(
+            "q",
+            TensorType::f32(vec![1, LONG_F16_GQA_HQ, 1, LONG_F16_GQA_D]),
+        )
+        .unwrap();
+    let pos = b
+        .slot_ranged(
+            Slot::Pos,
+            TensorType::new(vec![1, 1], DType::I32),
+            IndexRange::F32_EXACT,
+        )
+        .unwrap();
+
+    let (k_f32, v_f32, read_id, consts) = if paged {
+        let pool_slots = LONG_F16_GQA_POOL_BLOCKS * LONG_F16_GQA_BLOCK;
+        let k_pool = b
+            .constant(
+                "k_pool",
+                TensorType::new(
+                    vec![pool_slots, LONG_F16_GQA_HKV, LONG_F16_GQA_D],
+                    DType::F16,
+                ),
+            )
+            .unwrap();
+        let v_pool = b
+            .constant(
+                "v_pool",
+                TensorType::new(
+                    vec![pool_slots, LONG_F16_GQA_HKV, LONG_F16_GQA_D],
+                    DType::F16,
+                ),
+            )
+            .unwrap();
+        let read = b
+            .block_table_slot("read", 1, LONG_F16_GQA_BLOCKS, LONG_F16_GQA_POOL_BLOCKS)
+            .unwrap();
+        let block = std::num::NonZeroUsize::new(LONG_F16_GQA_BLOCK).unwrap();
+        let k_view = paged_view(&b, k_pool, read, block).unwrap();
+        let v_view = paged_view(&b, v_pool, read, block).unwrap();
+        let live_elems =
+            LONG_F16_GQA_BLOCKS * LONG_F16_GQA_BLOCK * LONG_F16_GQA_HKV * LONG_F16_GQA_D;
+        let total_elems = pool_slots * LONG_F16_GQA_HKV * LONG_F16_GQA_D;
+        let mut k_words =
+            long_f16_words(live_elems, 0x1767_0002, LONG_F16_GQA_HKV * LONG_F16_GQA_D);
+        let mut v_words =
+            long_f16_words(live_elems, 0x1767_0003, LONG_F16_GQA_HKV * LONG_F16_GQA_D);
+        // Poison the unused tail blocks with F16 NaN so any out-of-table read fails immediately.
+        k_words.resize(total_elems, 0x7e00);
+        v_words.resize(total_elems, 0x7e00);
+        (
+            b.cast(k_view, DType::F32).unwrap(),
+            b.cast(v_view, DType::F32).unwrap(),
+            Some(read.id()),
+            vec![
+                (
+                    "q",
+                    HostTensor::f32(
+                        vec![1, LONG_F16_GQA_HQ, 1, LONG_F16_GQA_D],
+                        centered(11, LONG_F16_GQA_HQ * LONG_F16_GQA_D),
+                    ),
+                ),
+                (
+                    "k_pool",
+                    HostTensor::f16(vec![pool_slots, LONG_F16_GQA_HKV, LONG_F16_GQA_D], k_words),
+                ),
+                (
+                    "v_pool",
+                    HostTensor::f16(vec![pool_slots, LONG_F16_GQA_HKV, LONG_F16_GQA_D], v_words),
+                ),
+            ],
+        )
+    } else {
+        let shape = vec![1, LONG_F16_GQA_HKV, LONG_F16_GQA_CAP, LONG_F16_GQA_D];
+        let numel = LONG_F16_GQA_HKV * LONG_F16_GQA_CAP * LONG_F16_GQA_D;
+        let k = b
+            .constant("k", TensorType::new(shape.clone(), DType::F16))
+            .unwrap();
+        let v = b
+            .constant("v", TensorType::new(shape.clone(), DType::F16))
+            .unwrap();
+        let k_words = long_f16_words(numel, 0x1767_0012, LONG_F16_GQA_D);
+        let v_words = long_f16_words(numel, 0x1767_0013, LONG_F16_GQA_D);
+        (
+            b.cast(k, DType::F32).unwrap(),
+            b.cast(v, DType::F32).unwrap(),
+            None,
+            vec![
+                (
+                    "q",
+                    HostTensor::f32(
+                        vec![1, LONG_F16_GQA_HQ, 1, LONG_F16_GQA_D],
+                        centered(17, LONG_F16_GQA_HQ * LONG_F16_GQA_D),
+                    ),
+                ),
+                ("k", HostTensor::f16(shape.clone(), k_words)),
+                ("v", HostTensor::f16(shape, v_words)),
+            ],
+        )
+    };
+
+    let mask = causal_mask_from_pos(&b, pos, LONG_F16_GQA_CAP, None).unwrap();
+    let len = b
+        .binary_scalar(
+            ElementwiseBinOp::Add,
+            b.reshape(pos, vec![1]).unwrap(),
+            Scalar::I32(1),
+        )
+        .unwrap();
+    let live = attention_live(
+        &b,
+        MaskedAttention {
+            q,
+            keys: AttentionKeys::Single(k_f32),
+            v: v_f32,
+            mask,
+            n_rep: LONG_F16_GQA_HQ / LONG_F16_GQA_HKV,
+            scale: 1.0 / (LONG_F16_GQA_D as f32).sqrt(),
+            attn_logit_softcap: None,
+            sinks: None,
+        },
+        len,
+    )
+    .expect("long F16 GQA live composite builds");
+    let pos_id = pos.id();
+    let graph = b
+        .finish(Outputs::new(live.out).with_witness(ValidationId(1), "attention.len", live.witness))
+        .expect("long F16 GQA live graph validates");
+    let pos_key = graph.meta(pos_id).slot_key().unwrap().clone();
+    let read_key = read_id.map(|id| graph.meta(id).slot_key().unwrap().clone());
+
+    let steps = LONG_F16_GQA_LIVE_LENGTHS
+        .iter()
+        .enumerate()
+        .map(|(step_idx, &live_len)| {
+            let mut row = vec![StepFixture {
+                key: pos_key.clone(),
+                tensor: HostTensor::i32(vec![1, 1], vec![live_len - 1]),
+            }];
+            if let Some(read_key) = &read_key {
+                // Alternate between two scattered block-table permutations across steps.
+                let table: Vec<i32> = (0..LONG_F16_GQA_BLOCKS)
+                    .map(|blk| {
+                        let mapped = if step_idx % 2 == 0 {
+                            LONG_F16_GQA_BLOCKS - 1 - blk
+                        } else {
+                            (blk * 173 + 29) % LONG_F16_GQA_BLOCKS
+                        };
+                        mapped as i32
+                    })
+                    .collect();
+                row.push(StepFixture {
+                    key: read_key.clone(),
+                    tensor: HostTensor::i32(vec![1, LONG_F16_GQA_BLOCKS], table),
+                });
+            }
+            row
+        })
+        .collect();
+
+    Fixture {
+        name: if paged {
+            "long_f16_gqa_split_kv_8192_paged"
+        } else {
+            "long_f16_gqa_split_kv_8192_single"
+        },
+        graph,
+        store: crate::store_from_tensors(consts),
+        steps,
+    }
+}
+
+fn check_long_f16_gqa_plan(
+    fixture: &Fixture,
+    target: poot_graph_plan::Target,
+    paged: bool,
+) -> Result<(), ParityError> {
+    let staged = crate::staged(fixture, target);
+    let mut found = None;
+    for (_, _, stage) in staged.stages() {
+        for (eqn, plan) in stage.planned() {
+            let name = eqn.op.name();
+            if paged && (name.starts_with("gather") || name.starts_with("transpose")) {
+                return Err(RowCheck::GatherMaterialized {
+                    movement: name,
+                    ops: crate::planned_ops(fixture, target),
+                }
+                .at(fixture.name));
+            }
+            if !matches!(eqn.op, poot_graph_ir::OpKind::Attention(_)) {
+                continue;
+            }
+            let scratch = match plan {
+                poot_graph_plan::Plan::Dispatches(d) => d.scratch().len(),
+                _ => 0,
+            };
+            let planned = (plan.dispatches().len(), scratch);
+            if planned != (2, 1) {
+                return Err(RowCheck::NotSplitPlan { planned }.at(fixture.name));
+            }
+            let poot_graph_plan::KernelChoice::Generated(poot_kernelgen::KernelRequest::Attention(
+                spec,
+            )) = stage.kernel_choice(eqn)
+            else {
+                return Err(RowCheck::NotGeneratedAttention.at(fixture.name));
+            };
+            let poot_kernelgen::AttentionSchedule::SplitKv {
+                lanes,
+                splits,
+                walk,
+                ..
+            } = spec.schedule
+            else {
+                return Err(RowCheck::NotSplitSchedule {
+                    spec: Box::new(spec.clone()),
+                }
+                .at(fixture.name));
+            };
+            assert_eq!(spec.kv, poot_kernelgen::KvLane::F16, "{}", fixture.name);
+            assert_eq!(spec.n_rep, 4, "{}", fixture.name);
+            assert_eq!(
+                walk,
+                poot_kernelgen::KeyWalk {
+                    cluster: 16,
+                    run: 8,
+                },
+                "{}: expected 16-lane x 8-element (<4 x half> x 2) GQA clustered walk",
+                fixture.name
+            );
+            assert!(
+                lanes >= 128 && splits >= 2,
+                "{}: lanes={lanes} splits={splits}",
+                fixture.name
+            );
+            if paged && !matches!(spec.key, poot_graph_ir::KeyLayout::Paged { .. }) {
+                return Err(RowCheck::NotPaged {
+                    ops: crate::planned_ops(fixture, target),
+                }
+                .at(fixture.name));
+            }
+            found = Some(splits);
+        }
+    }
+    found
+        .map(|_| ())
+        .ok_or_else(|| RowCheck::NoAttention.at(fixture.name))
+}
+
+/// Long-context (`cap = 8192`) F16 GQA (`hq = 32, hkv = 8, n_rep = 4, dk = dv = 128`) live `SplitKv`
+/// decode, contiguous and paged (`block = 16`, scattered block tables with `NaN`-poisoned unused pool
+/// blocks), stepped across `[8192, 8189, 259, 17]` and replayed on `exec` at `target`: the planner
+/// selects the two-launch F16 `SplitKv` schedule (`KeyWalk { cluster: 16, run: 8 }`, zero materialized
+/// gather/transpose for paged pools), and every step matches the independent CPU oracle within Tier-2
+/// tolerance.
+pub fn assert_long_f16_gqa_split_kv_decode_matches_the_oracle(
+    exec: &mut dyn Executor,
+    target: poot_graph_plan::Target,
+) -> Result<(), ParityError> {
+    for paged in [false, true] {
+        let fixture = long_f16_gqa_split_kv_fixture(paged);
+        check_long_f16_gqa_plan(&fixture, target, paged)?;
+        let mut oracle =
+            poot_eval::test_support::weight_map_oracle::oracle_for(&fixture.graph, &fixture.store);
+        crate::run_parity(exec, target, &fixture, &mut oracle)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use poot_graph_plan::Target;
@@ -908,6 +1219,25 @@ mod tests {
                 caps: default_caps_for(backend),
             };
             assert_eq!(attention_launches(&built, target), (2, 1), "{backend:?}");
+        }
+    }
+
+    #[test]
+    fn the_long_f16_gqa_decode_fixtures_plan_clustered_f16_split_kv() {
+        for paged in [false, true] {
+            let fixture = long_f16_gqa_split_kv_fixture(paged);
+            for backend in [
+                Backend::SpirvVulkan,
+                Backend::AmdGcn(AmdArch::gfx1151()),
+                Backend::Nvptx,
+            ] {
+                let target = Target::Gpu {
+                    backend,
+                    caps: default_caps_for(backend),
+                };
+                check_long_f16_gqa_plan(&fixture, target, paged)
+                    .unwrap_or_else(|e| panic!("paged={paged} {backend:?}: {e}"));
+            }
         }
     }
 }

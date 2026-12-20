@@ -467,7 +467,7 @@ impl WgpuContext {
         };
 
         self.native_submits.set(self.native_submits.get() + 1);
-        let submission = QueuedWork::new(self.submit_queue(Some(enc.finish()))?);
+        let submission = self.submit_queue(Some(enc.finish()))?;
         self.submits.set(self.submits.get() + 1);
 
         if let Some(read) = ts_read {

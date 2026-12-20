@@ -131,6 +131,7 @@ fn occupants(program: &Program, slot_of: &dyn Fn(Key) -> Option<usize>) -> Vec<O
                 .state_commit()
                 .copies
                 .iter()
+                .filter(|copy| copy.after_eqn.is_none())
                 .map(|copy| copy.state_output),
         )
         .chain(
@@ -143,6 +144,13 @@ fn occupants(program: &Program, slot_of: &dyn Fn(Key) -> Option<usize>) -> Vec<O
     for value in handed_out {
         if let Some(d) = death.get_mut(&resolve(&root, value)) {
             *d = equations;
+        }
+    }
+    for copy in &program.state_commit().copies {
+        if let Some(after_eqn) = copy.after_eqn
+            && let Some(d) = death.get_mut(&resolve(&root, copy.state_output))
+        {
+            *d = (*d).max(after_eqn);
         }
     }
     let mut all: Vec<Occupant> = born
@@ -457,5 +465,97 @@ fn the_arena_is_within_a_fifth_of_the_live_peak_on_mixed_widths() {
                 "{name} x{layers}: arena {arena} bytes against a live peak of {peak}"
             );
         }
+    }
+}
+
+/// A multi-layer recurrent stack with both a tail-sliced conv window (`Plan::View` of a `[rows, width]`
+/// projection) and a materialized recurrent state per layer: neither state input is observed after its
+/// layer, so inline commits let both the `[rows, width]` conv-window root and the recurrent state buffer
+/// share arena slots across layers with zero live overlaps.
+#[test]
+fn multi_layer_state_views_and_recurrent_states_share_arena_slots_without_overlap() {
+    let stack = |layers: usize| -> Graph {
+        let (rows, window, width) = (32usize, 3usize, 64usize);
+        let b = Builder::for_tests();
+        let mut h = b
+            .slot_named(Slot::Activation, "x", TensorType::f32(vec![rows, width]))
+            .unwrap();
+        let mut states = Vec::with_capacity(2 * layers);
+        for layer in 0..layers {
+            let w_proj = b
+                .constant(
+                    &format!("w_proj{layer}"),
+                    TensorType::f32(vec![width, width]),
+                )
+                .unwrap();
+            let w_out = b
+                .constant(
+                    &format!("w_out{layer}"),
+                    TensorType::f32(vec![width, width]),
+                )
+                .unwrap();
+            let conv = b
+                .state_input(
+                    &format!("conv{layer}"),
+                    TensorType::f32(vec![window, width]),
+                    poot_graph_ir::StateRole::Recurrent,
+                )
+                .unwrap();
+            let ssm = b
+                .state_input(
+                    &format!("ssm{layer}"),
+                    TensorType::f32(vec![1, width]),
+                    poot_graph_ir::StateRole::Recurrent,
+                )
+                .unwrap();
+            let proj = b.matmul(h, w_proj).unwrap();
+            let next_conv = b.slice(proj, 0, rows - window, rows).unwrap();
+            let conv_pool = b.reduce(RedOp::Sum, conv, 0, true).unwrap();
+            let next_ssm = b
+                .binary(
+                    ElementwiseBinOp::Add,
+                    b.binary(ElementwiseBinOp::Add, ssm, conv_pool).unwrap(),
+                    b.reduce(RedOp::Sum, proj, 0, true).unwrap(),
+                )
+                .unwrap();
+            let gated = b
+                .binary(
+                    ElementwiseBinOp::Add,
+                    proj,
+                    b.broadcast(next_ssm, vec![rows, width]).unwrap(),
+                )
+                .unwrap();
+            h = b.matmul(gated, w_out).unwrap();
+            states.push((conv, next_conv));
+            states.push((ssm, next_ssm));
+        }
+        b.finish(poot_graph_ir::Outputs::new(h).with_state(&states))
+            .unwrap()
+    };
+
+    for (name, target) in targets() {
+        let prog_2 = compiled(&stack(2), &target);
+        let prog_6 = compiled(&stack(6), &target);
+        for (layers, prog) in [(2usize, &prog_2), (6usize, &prog_6)] {
+            let all = occupants(prog, &planned_slot(prog));
+            let found = overlaps(&all);
+            assert!(
+                found.is_empty(),
+                "{name} x{layers}: live occupants overlap:\n{}",
+                found.join("\n")
+            );
+            assert!(
+                prog.state_commit()
+                    .copies
+                    .iter()
+                    .all(|copy| copy.after_eqn.is_some()),
+                "{name} x{layers}: every dead-input state copy must schedule inline"
+            );
+        }
+        assert_eq!(
+            prog_6.buffer_plan().arena_bytes(),
+            prog_2.buffer_plan().arena_bytes(),
+            "{name}: 6-layer conv+recurrent stack must reuse 2-layer arena without per-layer growth"
+        );
     }
 }

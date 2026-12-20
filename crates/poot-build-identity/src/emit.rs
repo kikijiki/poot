@@ -32,7 +32,11 @@ const CHECKOUT_ROOT_VAR: &str = "POOT_CHECKOUT_ROOT";
 const BUILD_INPUTS: [&str; 4] = ["crates", "benchmarks/runners", "Cargo.toml", "Cargo.lock"];
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    // `--no-optional-locks` keeps read-only probes like `git status` from rewriting `.git/index`'s
+    // stat cache during the build script (which would bump `.git/index`'s mtime after cargo's
+    // fingerprint timestamp and make every build look dirty).
     let out = Command::new("git")
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -260,20 +264,78 @@ fn toplevel(manifest_dir: &Path) -> Option<PathBuf> {
     ))
 }
 
+/// Resolve a git-internal path (`HEAD`, `index`, `packed-refs`, `refs/...`) relative to `root`.
+/// In a linked worktree `git rev-parse --git-path` returns an absolute path (`Path::join` keeps it); in a
+/// primary checkout it returns a path relative to `root`.
+fn git_path(root: &Path, name: &str) -> Option<PathBuf> {
+    git(root, &["rev-parse", "--git-path", name]).map(|file| root.join(file))
+}
+
+/// Nearest existing ancestor directory of `loose` inside `refs_dir` (never walking above `refs_dir` into
+/// `.git`, which holds `objects/`). Watching that directory catches creation of a new loose ref while keeping
+/// a packed checkout fresh on repeated builds.
+fn packed_ref_anchor(loose: &Path, refs_dir: &Path) -> Option<PathBuf> {
+    let mut cur = loose.parent();
+    while let Some(dir) = cur {
+        if !dir.starts_with(refs_dir) {
+            break;
+        }
+        if dir.exists() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Every path that determines `HEAD` and `dirty` for `root`, watched by both cargo and compile caches
+/// (such as `kache`'s hermetic build-script cache, which keys cached `build.rs` outputs solely by declared
+/// `rerun-if-changed` paths and `rerun-if-env-changed` variables).
+fn checkout_watch_paths(root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(head_file) = git_path(root, "HEAD") {
+        paths.push(head_file);
+    }
+    if let Some(sym) = git(root, &["symbolic-ref", "-q", "HEAD"])
+        && let Some(loose) = git_path(root, &sym)
+    {
+        if loose.exists() {
+            // A loose ref strictly shadows `packed-refs`; deleting it on `git pack-refs` invalidates the
+            // watch and re-enters the packed branch below.
+            paths.push(loose);
+        } else {
+            if let Some(packed) = git_path(root, "packed-refs")
+                && packed.exists()
+            {
+                paths.push(packed);
+            }
+            if let Some(refs_dir) = git_path(root, "refs")
+                && let Some(anchor) = packed_ref_anchor(&loose, &refs_dir)
+            {
+                paths.push(anchor);
+            }
+        }
+    }
+    // `git status --porcelain` compares HEAD, the index, and the working tree; watching `index` ensures
+    // staging or unstaging (`git add` / `git reset`) invalidates cargo and build-script caches even when
+    // working-tree files match HEAD.
+    if let Some(index) = git_path(root, "index")
+        && index.exists()
+    {
+        paths.push(index);
+    }
+    for input in BUILD_INPUTS {
+        paths.push(root.join(input));
+    }
+    paths
+}
+
 /// The state of the checkout at `root`, watching every file it is read from.
 fn checkout(root: &Path) -> Checkout {
     let head = git(root, &["rev-parse", "HEAD"]).expect("git cannot name HEAD in a git checkout");
 
-    // HEAD moves by checkout (the HEAD file) or by commit (the branch ref it names).
-    let mut moving = vec!["HEAD".to_string()];
-    moving.extend(git(root, &["symbolic-ref", "-q", "HEAD"]));
-    for name in moving {
-        if let Some(file) = git(root, &["rev-parse", "--git-path", &name]) {
-            println!("cargo:rerun-if-changed={}", root.join(file).display());
-        }
-    }
-    for input in BUILD_INPUTS {
-        println!("cargo:rerun-if-changed={}", root.join(input).display());
+    for path in checkout_watch_paths(root) {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
 
     let mut status = vec!["status", "--porcelain", "--untracked-files=no", "--"];
@@ -283,4 +345,144 @@ fn checkout(root: &Path) -> Checkout {
         .expect("git status failed in a git checkout")
         .is_empty();
     Checkout { head, dirty }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_repo(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "poot-build-identity-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crates")).unwrap();
+        std::fs::create_dir_all(dir.join("benchmarks/runners")).unwrap();
+        std::fs::write(dir.join("benchmarks/runners/keep"), "").unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(dir.join("Cargo.lock"), "").unwrap();
+        std::fs::write(dir.join("crates/lib.rs"), "// v1\n").unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        dir
+    }
+
+    #[test]
+    fn checkout_watches_packed_refs_and_index_without_missing_loose_ref() {
+        let dir = temp_repo("packed");
+        let loose_watches = checkout_watch_paths(&dir);
+        assert!(
+            loose_watches.iter().any(|p| p.ends_with("index")),
+            "loose checkout must watch git index: {loose_watches:?}"
+        );
+        assert!(
+            loose_watches.iter().all(|p| p.exists()),
+            "every watched path in a loose checkout must exist: {loose_watches:?}"
+        );
+
+        let pack = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["pack-refs", "--all"])
+            .output()
+            .expect("git pack-refs");
+        assert!(pack.status.success());
+
+        let packed_watches = checkout_watch_paths(&dir);
+        assert!(
+            packed_watches.iter().any(|p| p.ends_with("packed-refs")),
+            "packed checkout must watch packed-refs: {packed_watches:?}"
+        );
+        assert!(
+            packed_watches.iter().any(|p| p.ends_with("index")),
+            "packed checkout must watch git index: {packed_watches:?}"
+        );
+        assert!(
+            packed_watches.iter().all(|p| p.exists()),
+            "packed checkout must not watch a missing loose ref file: {packed_watches:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linked_worktree_watches_common_packed_refs_and_worktree_index() {
+        let repo = temp_repo("wt-main");
+        let wt = repo.with_file_name(format!(
+            "{}-wt",
+            repo.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_dir_all(&wt);
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["branch", "packed-br"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["pack-refs", "--all"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "add", "-q"])
+            .arg(&wt)
+            .arg("packed-br")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let watches = checkout_watch_paths(&wt);
+        assert!(
+            watches.iter().any(|p| p.ends_with("packed-refs")),
+            "{watches:?}"
+        );
+        assert!(
+            watches
+                .iter()
+                .any(|p| p.ends_with("index") && p.to_string_lossy().contains("worktrees")),
+            "linked worktree must watch its own worktree index: {watches:?}"
+        );
+        assert!(watches.iter().all(|p| p.exists()), "{watches:?}");
+
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "remove", "--force"])
+            .arg(&wt)
+            .output();
+        let _ = std::fs::remove_dir_all(&repo);
+    }
 }

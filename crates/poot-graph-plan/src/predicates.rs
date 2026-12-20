@@ -1614,26 +1614,47 @@ pub struct PackedGemvPin {
     pub depth: u32,
 }
 
-/// The launch an `IndexedMatMul` of `m` rows and `n` columns would run as a [`kg::Schedule::Gemv`] on every backend,
-/// or `None` when its launch would not fit the device's X grid even at one lane per column. The launch policy is the
-/// dense Gemv's ([`gemv_launch`]) over the `m * n` outputs, widened to fit the grid ([`widened_to_fit_grid`]).
-pub(crate) fn indexed_gemv_in(m: usize, n: usize, caps: &DeviceCaps) -> Option<GemvLaunch> {
+/// The launch an `IndexedMatMul` of `m` rows, depth `k`, and `n` columns would run as a [`kg::Schedule::Gemv`] on every
+/// backend, or `None` when its launch would not fit the device's X grid even at one lane per column. The launch policy
+/// is the dense Gemv's ([`gemv_launch`]) over the `m * n` outputs, with provably idle `K`-reduction sub-lanes folded
+/// into columns per workgroup (a sub-lane whose first offset `sub_lane * unroll >= k` reads no elements and contributes
+/// only zero to the column tree) and widened to fit the grid ([`widened_to_fit_grid`]).
+pub(crate) fn indexed_gemv_in(
+    m: usize,
+    k: usize,
+    n: usize,
+    caps: &DeviceCaps,
+) -> Option<GemvLaunch> {
     if m == 0 || n == 0 {
         return None;
     }
     let outputs = m.checked_mul(n)?;
-    widened_to_fit_grid(gemv_launch(outputs, caps), outputs, caps)
+    let mut launch = gemv_launch(outputs, caps);
+    let k_eff = k.max(1);
+    while let Some(next_cols) = launch.cols.checked_mul(2) {
+        if next_cols > launch.width || !launch.width.is_multiple_of(next_cols) {
+            break;
+        }
+        let next_lanes_per_col = (launch.width / next_cols) as usize;
+        if next_lanes_per_col * (launch.unroll as usize) < k_eff {
+            break;
+        }
+        launch.cols = next_cols;
+    }
+    widened_to_fit_grid(launch, outputs, caps)
 }
 
 /// `launch` with its columns per workgroup doubled (up to the workgroup width) until the `outputs` dot products launch
-/// no more workgroups than the device's X grid holds, rather than folding or refusing; `None` when even a workgroup
-/// per lane does not fit. The grid-fit rule of every indexed Gemv, dense and packed.
+/// no more workgroups than the device's X grid holds and `workgroups * width` fits a 32-bit thread count, rather than
+/// folding or refusing; `None` when even a workgroup per lane does not fit. The grid-fit rule of every indexed Gemv,
+/// dense and packed.
 pub(crate) fn widened_to_fit_grid(
     launch: GemvLaunch,
     outputs: usize,
     caps: &DeviceCaps,
 ) -> Option<GemvLaunch> {
-    let limit = caps.max_grid[0].max(1) as usize;
+    let thread_cap = (u32::MAX / launch.width.max(1)) as usize;
+    let limit = (caps.max_grid[0].max(1) as usize).min(thread_cap.max(1));
     std::iter::successors(Some(launch.cols), |&cols| cols.checked_mul(2))
         .take_while(|&cols| cols <= launch.width)
         .find(|&cols| outputs.div_ceil(cols as usize) <= limit)

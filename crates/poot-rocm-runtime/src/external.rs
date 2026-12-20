@@ -12,7 +12,6 @@
 
 use std::ffi::{c_int, c_void};
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use poot_runtime_common::link_calibration::{
@@ -311,16 +310,23 @@ pub(crate) fn calibrate(ctx: &RocmContext) -> Result<LinkCalibration, RocmError>
             reserved2: 0,
             completion_signal: sig.signal,
         };
-        // SAFETY: `slot_idx` is a free slot in the queue ring (we await every packet before reserving the next).
+        // SAFETY: `slot_idx` is a free slot in the queue ring (its header is `HSA_PACKET_TYPE_INVALID`,
+        // initialized by `hsa_queue_create` and restored by MEC upon packet retirement). Writing bytes
+        // `4..64` first, fencing, and atomically publishing the 32-bit `full_header` prevents MEC from
+        // observing `0` (`HSA_PACKET_TYPE_VENDOR_SPECIFIC`) if KFD/MES restores the queue before
+        // `doorbell` rings.
         unsafe {
             let slot = ring.add(slot_idx);
-            std::ptr::write(slot, packet);
-            let header_ptr = slot as *mut AtomicU16;
-            (*header_ptr).store(barrier_header, Ordering::Release);
+            crate::aql::write_aql_packet_body(slot, &packet);
+            crate::aql::aql_store_fence();
+            crate::aql::publish_aql_full_header(slot, barrier_header, 0);
             (ctx.hsa.funcs.hsa_signal_store_release)(doorbell, write_idx as i64);
         }
         await_calibration_signal(ctx, &mut sig, "calibrate_wait")
     })?;
+    // Ensure the queue's `read_index` has caught up with the final calibration packet (and surface
+    // any asynchronous queue error) before handing the new context to callers.
+    ctx.synchronize_queue("calibrate_wait")?;
 
     let visibility_ns = if ctx.memory_domain == MemoryDomain::Host {
         Queried::Known(0)

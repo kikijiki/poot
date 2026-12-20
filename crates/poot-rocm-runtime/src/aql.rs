@@ -2,11 +2,95 @@ use crate::context::WaitFailure;
 use crate::{KernelHandle, RocmContext, bindings, publication};
 use std::ffi::c_void;
 
-/// Header value a body write leaves in the slot until the reverse header-publication step
-/// release-stores a valid KERNEL_DISPATCH header. Note the HSA numbering: packet type 0 is
-/// `VENDOR_SPECIFIC` and type 1 is `INVALID`, so this is not the spec's `INVALID` type; the packet
-/// processor only reads slots up to the doorbell, which follows header publication.
-pub(crate) const AQL_PACKET_HEADER_INVALID: u16 = 0;
+/// Header value an unpublished AQL packet template carries (`HSA_PACKET_TYPE_INVALID = 1`).
+///
+/// Never use `0` here: HSA packet type `0` is `HSA_PACKET_TYPE_VENDOR_SPECIFIC` (an executable AMD
+/// PM4 packet format on ROCr/MEC), whereas type `1` is `HSA_PACKET_TYPE_INVALID`, which
+/// `hsa_queue_create` initializes every slot to and MEC restores upon retiring each consumed
+/// packet. Because `hsa_queue_add_write_index_acq_rel` advances the queue's shared write dispatch
+/// index before `ring_doorbell`, KFD/MES queue eviction and restore across a recycled doorbell
+/// aperture (or an active `HSA_QUEUE_TYPE_MULTI` queue) causes MEC to poll reserved slots before
+/// `ring_doorbell`; keeping `HSA_PACKET_TYPE_INVALID` in bytes `0..4` until atomic 32-bit
+/// `full_header` publication prevents MEC from consuming an unpublished slot.
+pub(crate) const AQL_PACKET_HEADER_INVALID: u16 = bindings::HSA_PACKET_TYPE_INVALID;
+
+/// Size of an AQL packet's leading atomic `full_header` word (`header: u16` + `setup`/`reserved0: u16`),
+/// skipped during `write_body` and published atomically as one `u32` after `aql_store_fence`.
+const AQL_FULL_HEADER_BYTES: usize = 4;
+
+/// Copy bytes `4..64` of a 64-byte AQL packet into `slot`, leaving bytes `0..4`
+/// (`HSA_PACKET_TYPE_INVALID` in the free ring slot) untouched by any non-atomic write.
+///
+/// # Safety
+///
+/// `slot` must point to a writable, 4-byte-aligned 64-byte AQL slot that no other host thread
+/// writes concurrently.
+pub(crate) unsafe fn write_aql_packet_body<P: Copy>(slot: *mut P, packet: &P) {
+    const {
+        assert!(
+            std::mem::size_of::<P>() == 64,
+            "AQL packet must be exactly 64 bytes"
+        );
+        assert!(
+            std::mem::align_of::<P>() >= std::mem::align_of::<std::sync::atomic::AtomicU32>(),
+            "AQL packet must be at least 4-byte aligned"
+        );
+    }
+    let body_bytes = std::mem::size_of::<P>() - AQL_FULL_HEADER_BYTES;
+    // SAFETY: both `packet` and `slot` are valid 64-byte `P` objects that do not overlap; copying
+    // bytes `4..64` stays in bounds and avoids touching the atomic `full_header` word at `0..4`.
+    unsafe {
+        let src = std::ptr::from_ref(packet)
+            .cast::<u8>()
+            .add(AQL_FULL_HEADER_BYTES);
+        let dst = slot.cast::<u8>().add(AQL_FULL_HEADER_BYTES);
+        std::ptr::copy_nonoverlapping(src, dst, body_bytes);
+    }
+}
+
+/// Architecture store barrier ordering packet-body writes (`bytes 4..64`) ahead of atomic 32-bit
+/// `full_header` publication (`bytes 0..4`), matching ROCr's PM4 packet writer `sfence` so
+/// write-combining ring mappings cannot expose a valid header ahead of `kernarg_address` or
+/// `completion_signal`.
+#[inline]
+pub(crate) fn aql_store_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `sfence` is baseline `x86_64` (SSE) with no memory operands.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Atomically release-store the 32-bit AQL `full_header` word (`header | (upper_u16 << 16)`, where
+/// `upper_u16` is `setup` for `HSA_PACKET_TYPE_KERNEL_DISPATCH` or `reserved0 = 0` for
+/// `HSA_PACKET_TYPE_BARRIER_AND`) into `slot`.
+///
+/// # Safety
+///
+/// `slot` must point to the 4-byte-aligned 64-byte AQL slot whose body `write_aql_packet_body`
+/// wrote and `aql_store_fence` ordered.
+pub(crate) unsafe fn publish_aql_full_header<P>(slot: *mut P, header: u16, upper_u16: u16) {
+    const {
+        assert!(
+            std::mem::size_of::<P>() == 64,
+            "AQL packet must be exactly 64 bytes"
+        );
+        assert!(
+            std::mem::align_of::<P>() >= std::mem::align_of::<std::sync::atomic::AtomicU32>(),
+            "AQL packet must be at least 4-byte aligned"
+        );
+    }
+    let full_header = u32::from(header) | (u32::from(upper_u16) << 16);
+    // SAFETY: `slot` is 4-byte aligned (`align_of::<P>() >= 4`); `full_header` sits at byte offset 0.
+    unsafe {
+        let full_header_ptr = slot.cast::<std::sync::atomic::AtomicU32>();
+        (*full_header_ptr).store(full_header, std::sync::atomic::Ordering::Release);
+    }
+}
 
 /// One kernel-dispatch packet as record encodes it: everything a replay copies into the ring, with the
 /// header `INVALID` and no completion signal, both of which publication sets.
@@ -86,9 +170,10 @@ pub(crate) struct AqlRingWriter<'a> {
 }
 
 impl AqlRingWriter<'_> {
-    /// Copy `packets[packet_index]` into `ring[slot_index]`, its header left `INVALID`. The final packet
-    /// carries the completion signal; an earlier one carries its `dispatch_signals` entry when the
-    /// dispatches are timed, else the null signal.
+    /// Copy bytes `4..64` of `packets[packet_index]` into `ring[slot_index]`, leaving bytes `0..4`
+    /// (`HSA_PACKET_TYPE_INVALID` in the free ring slot) untouched until `publish_header`. The
+    /// final packet carries `completion`; an earlier one carries its `dispatch_signals` entry when
+    /// dispatches are individually timed, else the null signal.
     pub(crate) fn write_body(
         &mut self,
         packet_index: usize,
@@ -107,23 +192,28 @@ impl AqlRingWriter<'_> {
             completion_signal,
             ..self.packets[packet_index]
         };
-        // SAFETY: `slot_index` addresses a free slot of the ring (see `AqlRingWriter`), and only this
-        // thread writes it.
+        // SAFETY: `slot_index` addresses a free, 64-byte-aligned slot of the ring (see
+        // `AqlRingWriter`), and only this thread writes it.
         unsafe {
-            std::ptr::write(self.ring.add(slot_index as usize), packet);
+            write_aql_packet_body(self.ring.add(slot_index as usize), &packet);
         }
     }
 
-    /// Release-store the header of the slot whose body `write_body` just wrote, so the packet
-    /// processor reads the completed packet exactly once.
+    /// Order every preceding `write_body` store of the chunk ahead of `publish_header`.
+    pub(crate) fn fence_bodies(&mut self) {
+        aql_store_fence();
+    }
+
+    /// Atomically release-store the 32-bit `header | (setup << 16)` word of the slot whose body
+    /// `write_body` just wrote and `fence_bodies` ordered, so the packet processor observes `setup`
+    /// and the valid `HSA_PACKET_TYPE_KERNEL_DISPATCH` header together in one atomic transition
+    /// from `HSA_PACKET_TYPE_INVALID`.
     pub(crate) fn publish_header(&mut self, packet_index: usize, slot_index: u64) {
         let header = dispatch_packet_header(packet_index, self.packets.len());
-        // SAFETY: `slot_index` addresses the slot whose body `write_body` just wrote; the header is the
-        // packet's first, 2-byte-aligned `u16`, which the packet processor reads atomically.
+        let setup = self.packets[packet_index].setup;
+        // SAFETY: `slot_index` addresses the 4-byte-aligned slot whose body `write_body` wrote.
         unsafe {
-            let slot = self.ring.add(slot_index as usize);
-            let header_ptr = slot as *mut std::sync::atomic::AtomicU16;
-            (*header_ptr).store(header, std::sync::atomic::Ordering::Release);
+            publish_aql_full_header(self.ring.add(slot_index as usize), header, setup);
         }
     }
 }
@@ -198,6 +288,10 @@ impl publication::AqlChunkSink for LiveAqlChunkSink<'_> {
         self.writer
             .write_body(packet_index, slot_index, is_final_packet);
         Ok(())
+    }
+
+    fn fence_bodies(&mut self) {
+        self.writer.fence_bodies();
     }
 
     fn publish_header(&mut self, packet_index: usize, slot_index: u64) -> Result<(), Self::Error> {

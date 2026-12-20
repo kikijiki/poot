@@ -5,6 +5,7 @@ use crate::binder::LocalBuffer;
 use crate::device::Device;
 use crate::engine::alloc::{allocate, element_count};
 use crate::engine::load::arena::{StageArena, materialized};
+use crate::engine::load::steps::StageSteps;
 use crate::engine::load::{EntryBuild, EntryLoader, EntryPart, OutputLoad};
 use crate::engine::program::{Commit, Loc, Offset, OutgoingLoad, StageRun, ValidationLoad};
 use crate::error::{DeviceLoadError, ExecError, TargetMismatch, UnsupportedProgram, ValueUse};
@@ -79,15 +80,27 @@ impl<D: Device> EntryLoader<'_, D> {
         };
         let mut offsets: ValueTable<Offset> =
             ValueTable::filled(g.values().len(), Offset::default());
-        let steps =
-            self.stage_steps(program, locals, &mut stage_arena, &mut values, &mut offsets)?;
+        let StageSteps {
+            steps,
+            inline_commits,
+        } = self.stage_steps(program, locals, &mut stage_arena, &mut values, &mut offsets)?;
         let commit_plan = program.state_commit();
+        let inline_committed: std::collections::HashSet<ValueId> = commit_plan
+            .copies
+            .iter()
+            .filter(|copy| copy.after_eqn.is_some())
+            .map(|copy| copy.state_input)
+            .collect();
 
-        // The state commit: every non-identity edge not donated at its producer is an explicit copy,
-        // after the step's dispatches. `preserve_output` snapshots the primary output
-        // first when it aliases a destination the copies would otherwise overwrite before it is read.
+        // The epilogue state commit: every non-identity edge neither donated at its producer nor
+        // committed inline once its state input died is an explicit copy after the step's dispatches.
+        // `preserve_output` snapshots the primary output first when it aliases a destination the
+        // epilogue copies would otherwise overwrite before it is read.
         let mut commits = Vec::new();
         for (state_input, state_output) in g.state() {
+            if inline_committed.contains(&state_input) {
+                continue;
+            }
             let dst = values[state_input].expect("state bound").0;
             let src = materialized(&values, state_output, ValueUse::StateOutput)?.0;
             if src == dst {
@@ -176,6 +189,7 @@ impl<D: Device> EntryLoader<'_, D> {
             recordings: 0,
             replays: 0,
             steps,
+            inline_commits,
             acquires,
             publishes,
             commits,

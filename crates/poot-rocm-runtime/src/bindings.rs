@@ -204,6 +204,10 @@ pub(crate) const HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_EXTENDED_SCOPE_FINE_GRAINED: u3
 ///   bits 11..12 = HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE (0/1/2)
 pub(crate) type hsa_packet_header_t = u16;
 
+/// `hsa_packet_type_t::HSA_PACKET_TYPE_INVALID` (`hsa.h`): marks an unassigned or retired AQL slot
+/// that the packet processor must not process. Every slot is initialized to this type by
+/// `hsa_queue_create` and reset to it by the packet processor upon retirement.
+pub(crate) const HSA_PACKET_TYPE_INVALID: u16 = 1;
 /// `hsa_packet_type_t::HSA_PACKET_TYPE_KERNEL_DISPATCH` (`hsa.h`).
 pub(crate) const HSA_PACKET_TYPE_KERNEL_DISPATCH: u16 = 2;
 /// `hsa_packet_type_t::HSA_PACKET_TYPE_BARRIER_AND` (`hsa.h`).
@@ -283,6 +287,11 @@ const _: () = assert!(
     std::mem::size_of::<hsa_kernel_dispatch_packet_t>() == 64,
     "hsa_kernel_dispatch_packet_t must be 64 bytes (HSA_LARGE_MODEL); check the layout"
 );
+const _: () = assert!(
+    std::mem::align_of::<hsa_kernel_dispatch_packet_t>()
+        >= std::mem::align_of::<std::sync::atomic::AtomicU32>(),
+    "hsa_kernel_dispatch_packet_t must be at least 4-byte aligned for atomic full_header publication"
+);
 
 /// A 64-byte AQL barrier-AND packet (`hsa.h` `hsa_barrier_and_packet_t`): waits on up to five
 /// dependent signals (zero handles are satisfied at once), applies its acquire/release fences, and
@@ -307,6 +316,11 @@ pub(crate) struct hsa_barrier_and_packet_t {
 const _: () = assert!(
     std::mem::size_of::<hsa_barrier_and_packet_t>() == 64,
     "hsa_barrier_and_packet_t must be 64 bytes (AQL packet slot size)"
+);
+const _: () = assert!(
+    std::mem::align_of::<hsa_barrier_and_packet_t>()
+        >= std::mem::align_of::<std::sync::atomic::AtomicU32>(),
+    "hsa_barrier_and_packet_t must be at least 4-byte aligned for atomic full_header publication"
 );
 
 // C callback types (declared so ffi.rs's `unsafe extern "C" fn(...)` items type-check)

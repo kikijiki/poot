@@ -260,3 +260,181 @@ fn the_direct_value_of_the_device_moves_the_gemv_boundary() {
         "no cell of the grid moved between direct values 7.6 and 14.15"
     );
 }
+
+/// POOT-1766: a short-`K` per-row `IndexedMatMul` (`K = 1`, the per-expert bias gather `ones[M, 1] * bias[E, 1, N]`
+/// beside a routed expert projection `[M, 2880] * W[E, 2880, 5760]`) folds its idle `K`-reduction sub-lanes into
+/// columns per workgroup (`cols == width == 256` on gfx1151, 46,080 workgroups instead of 2,949,120), leaves the
+/// sibling projection grouped on `FragmentTiled`, emits zero LDS arrays and zero barriers when `cols == width`, and
+/// matches a host indexed product bit-for-bit (including NaN propagation for out-of-range expert ids).
+///
+/// Mutations: ignore `k` in `indexed_gemv_in` (`cols` falls back to 4, 64x threads); or keep `emit_publish` /
+/// `workgroup_locals` when `lanes_per_col == 1` (`workgroup_locals` and barrier count become non-zero).
+#[test]
+fn a_short_k_indexed_gemv_packs_one_column_per_lane_without_lds() {
+    use std::num::NonZeroUsize;
+
+    use poot_graph_ir::ElementwiseBinOp;
+    use poot_kernel_ir::Terminator;
+    use poot_kernel_ir::interp::{Buffer, run};
+    use poot_kernelgen::{
+        BodyLimits, GemvActivation, GemvRows, IndexedContraction, LoadDepth, WeightLayout, generate,
+    };
+
+    let (m, proj_k, experts, n) = (2048usize, 2880usize, 32usize, 5760usize);
+    let b = Builder::for_tests();
+    let x = b.constant("x", TensorType::f32(vec![m, proj_k])).unwrap();
+    let w = b
+        .constant("w", TensorType::new(vec![experts, n, proj_k], DType::BF16))
+        .unwrap();
+    let w = b.transpose(w, vec![0, 2, 1]).unwrap();
+    let ones = b.constant("ones", TensorType::f32(vec![m, 1])).unwrap();
+    let bias = b
+        .constant("bias", TensorType::f32(vec![experts, 1, n]))
+        .unwrap();
+    let ids = b
+        .constant_ranged(
+            "ids",
+            TensorType::new(vec![m], DType::I32),
+            IndexRange::below(experts).unwrap(),
+        )
+        .unwrap();
+    let proj = b.indexed_matmul(x, w, ids).unwrap();
+    let bias_rows = b.indexed_matmul(ones, bias, ids).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, proj, bias_rows).unwrap();
+    let graph = b.finish(out).unwrap();
+
+    let target = rocm();
+    let Target::Gpu { ref caps, .. } = target else {
+        unreachable!("rocm() is a GPU target");
+    };
+    let options =
+        CompileOptions::new(CompileLimits::STANDARD).with_matmul_precision(MatmulPrecision::Narrow);
+    let program = compile(&graph, &target, &options).expect("routed projection with bias compiles");
+    assert_eq!(
+        grouping_equations(&program),
+        1,
+        "only the K=2880 projection groups its rows; the K=1 indexed bias stays a Gemv"
+    );
+
+    let mut saw_proj_fragment = false;
+    let mut bias_spec = None;
+    for (eqn, _) in program.planned() {
+        match (&eqn.op, program.kernel_choice(eqn)) {
+            (
+                OpKind::ContractionEpilogue { .. },
+                KernelChoice::Generated(KernelRequest::Contraction(ContractionSpec::Indexed(spec))),
+            ) => {
+                assert!(
+                    matches!(spec.schedule, Schedule::FragmentTiled { .. }),
+                    "expected FragmentTiled for K={proj_k} projection, got {:?}",
+                    spec.schedule
+                );
+                saw_proj_fragment = true;
+            }
+            (
+                OpKind::IndexedMatMul { .. },
+                KernelChoice::Generated(KernelRequest::Contraction(ContractionSpec::Indexed(spec))),
+            ) => {
+                bias_spec = Some(spec.clone());
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_proj_fragment,
+        "expected planned K=2880 ContractionEpilogue"
+    );
+    let bias_spec = bias_spec.expect("expected planned K=1 IndexedMatMul");
+    let Schedule::Gemv { width, cols, .. } = bias_spec.schedule else {
+        panic!(
+            "expected Gemv for K=1 IndexedMatMul, got {:?}",
+            bias_spec.schedule
+        );
+    };
+    assert_eq!((width, cols), (256, 256));
+    assert_eq!(bias_spec.grid, [(m * n) as u32, 1, 1]);
+
+    let limits = BodyLimits {
+        max_instructions: NonZeroUsize::new(1 << 20).unwrap(),
+        max_locals: NonZeroUsize::new(1 << 16).unwrap(),
+    };
+    let generated = generate(
+        &KernelRequest::Contraction(ContractionSpec::Indexed(bias_spec)),
+        caps,
+        &limits,
+    )
+    .expect("direct-lane K=1 indexed Gemv generates");
+    assert!(
+        generated.body.workgroup_locals.is_empty(),
+        "cols == width needs no LDS reduction array: {:?}",
+        generated.body.workgroup_locals
+    );
+    assert!(
+        !generated
+            .body
+            .blocks
+            .iter()
+            .any(|bb| matches!(bb.terminator, Terminator::Barrier { .. })),
+        "cols == width emits no workgroup barrier"
+    );
+
+    // Execute a ragged `cols == width` K=1 indexed Gemv (7 rows, 4 experts, 19 columns, including out-of-range
+    // expert ids) on the KIR interpreter and check bit-exact parity.
+    let (sm, sk, se, sn) = (7usize, 1usize, 4usize, 19usize);
+    let groups = (sm * sn).div_ceil(32) as u32;
+    let small_spec = IndexedContraction {
+        schedule: Schedule::Gemv {
+            width: 32,
+            cols: 32,
+            unroll: 4,
+            activation: GemvActivation::Scalar,
+            rows: GemvRows::ONE,
+            depth: LoadDepth::ONE,
+        },
+        layout: WeightLayout::Kn,
+        weight: poot_target::BufferStorage::f32(),
+        epilogue: None,
+        grid: [groups * 32, 1, 1],
+        meta: vec![sk as u32, sn as u32, sm as u32, 0, 0, se as u32],
+        precision: poot_graph_ir::OperandPrecision::Exact,
+    };
+    let small_body = generate(
+        &KernelRequest::Contraction(ContractionSpec::Indexed(small_spec)),
+        caps,
+        &limits,
+    )
+    .unwrap()
+    .body;
+    let act: Vec<f32> = (0..sm).map(|r| (r as f32) * 0.5 + 1.0).collect();
+    let weights: Vec<f32> = (0..(se * sk * sn))
+        .map(|i| (i as f32) * 0.25 - 3.0)
+        .collect();
+    let expert_ids: Vec<i32> = vec![2, 0, 3, -1, 1, 4, 2];
+    let mut bufs = vec![
+        Buffer::from_f32s(&act),
+        Buffer::from_f32s(&weights),
+        Buffer::from_i32s(&expert_ids),
+        Buffer::from_u32s(&[sk as u32, sn as u32, sm as u32, 0, 0, se as u32]),
+        Buffer::from_f32s(&vec![0.0; sm * sn]),
+    ];
+    run(&small_body, [groups, 1, 1], &mut bufs).unwrap();
+    let got = bufs[4].to_f32s().unwrap();
+    for (r, &id) in expert_ids.iter().enumerate() {
+        for c in 0..sn {
+            let actual = got[r * sn + c];
+            if id < 0 || (id as usize) >= se {
+                assert!(
+                    actual.is_nan(),
+                    "row {r} col {c}: out-of-range id {id} must poison with NaN, got {actual}"
+                );
+            } else {
+                let expected = act[r] * weights[(id as usize) * sn + c];
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "row {r} col {c}: got {actual}, expected {expected}"
+                );
+            }
+        }
+    }
+}

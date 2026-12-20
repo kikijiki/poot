@@ -22,16 +22,20 @@ toolkit host + scp the binary.
 
 `model.forward(&input, start_pos) -> [b,1,vocab]` (already narrows to last pos + applies lm_head). KV cache
 internal; pass full prompt at step 0, 1 token after, advance via `start_pos`. `model.clear_kv_cache()`
-between prompts. Sampler: `LogitsProcessor::from_sampling(seed, Sampling::ArgMax)` for greedy,
-`Sampling::TopK{k,temperature}` for top-k. Load: `VarBuilder::from_mmaped_safetensors(&paths, dtype,
+between prompts (Llama recreates its `Cache` without reloading weights). Greedy selection runs
+`logits.argmax(0)` on device and reads back only the 4-byte `u32` token id (avoiding a full-vocab D->H
+copy and host CPU argmax loop per token). Load once: `VarBuilder::from_mmaped_safetensors(&paths, dtype,
 &device)` (unsafe; handles sharded via the index.json file list).
 
 ## Timing / VRAM
 
-TTFT = Instant after `sample()` at index 0 minus Instant before first `forward()`. Per-token = consecutive
-post-sample Instants for index>=1. `sample()` reads logits to host (forces a sync) so the post-sample
-Instant is accurate; still call `device.synchronize()` at start + end. candle has no peak-VRAM API; poll
-NVML (`nvml-wrapper` crate, `device.memory_info().used`, ~50-100ms, keep max). Run one engine per pod.
+Model weights are loaded once onto the GPU before warm-up and timed iterations; between passes only the KV
+cache is cleared and `device.synchronize()` completes before `t0`. Prompt token tensors are uploaded once
+per ISL outside the timed region. TTFT = Instant after `greedy_next_token()` at index 0 minus Instant before
+first `forward()`. Per-token = consecutive post-argmax Instants for index>=1. `to_scalar::<u32>()` reads the
+sampled token id to host (forces a sync) so the post-step Instant is accurate; still call
+`device.synchronize()` at start + end. candle has no peak-VRAM API; poll NVML (`nvml-wrapper` crate,
+`device.memory_info().used`, ~50-100ms, keep max). Run one engine per pod.
 
 ## Precision / arch gaps (confirmed from source)
 
@@ -53,6 +57,7 @@ for llama.cpp).
 
 ## Memory marks
 
-The runner prints no `POOT_BENCH_MARK` lines: it rebuilds the model inside every request (`run_model`, `run_model_curve`), so
-there is no point at which the model is loaded and the process is at steady state. Its rows keep the lifetime peak and the
-inferred split of `harness/memory_phases.py`, and carry no `memory_classes` (candle reports no allocation breakdown).
+The runner loads the model once and prints both `POOT_BENCH_MARK load_end` (after weights load and sync) and
+`POOT_BENCH_MARK warmup_end` (after the first warm-up completes) on stderr so `harness/memory_phases.py`
+cuts exact load vs inference memory peaks. It carries no `memory_classes` (candle reports no allocation
+breakdown).

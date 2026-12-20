@@ -65,10 +65,61 @@ def parse_memory_classes(log):
     return classes
 
 
+# Full GPU offload (`-ngl 99` without `--override-tensor`) executes layers on the GPU, so llama-bench's
+# host threadpool only handles graph setup and sync. Letting llama-bench default `-t` to the bare-metal
+# host's physical core count (e.g. 64 threads on an EPYC 9554) inside a container with a Linux CFS CPU
+# quota causes spinning threads to burn each 100 ms CFS period and stall prefill passes by 60-80 ms.
+FULL_GPU_MAX_THREADS = 4
+
+
+def cgroup_cpu_quota(cgroup_root="/sys/fs/cgroup"):
+    """Whole-CPU allowance enforced by Linux cgroup v2 (`cpu.max`) or v1 (`cfs_quota_us`), or None."""
+    v2 = os.path.join(cgroup_root, "cpu.max")
+    try:
+        parts = open(v2).read().strip().split()
+        if len(parts) == 2 and parts[0] != "max":
+            quota, period = int(parts[0]), int(parts[1])
+            if quota > 0 and period > 0:
+                return max(1, quota // period)
+    except (OSError, ValueError):
+        pass
+    try:
+        quota = int(open(os.path.join(cgroup_root, "cpu", "cpu.cfs_quota_us")).read().strip())
+        period = int(open(os.path.join(cgroup_root, "cpu", "cpu.cfs_period_us")).read().strip())
+        if quota > 0 and period > 0:
+            return max(1, quota // period)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def effective_threads(override_tensor=None, cgroup_root="/sys/fs/cgroup", affinity_cpus=None):
+    """Thread count `-t` for llama-bench: respects container cgroup CPU quota and caps full-GPU runs."""
+    if affinity_cpus is None:
+        try:
+            avail = len(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            avail = os.cpu_count() or 1
+    else:
+        avail = affinity_cpus
+    quota = cgroup_cpu_quota(cgroup_root)
+    if quota is not None:
+        avail = min(avail, quota)
+    avail = max(1, int(avail))
+    if override_tensor:
+        return avail
+    return min(avail, FULL_GPU_MAX_THREADS)
+
+
 def override_args(args):
     """Extra llama-bench tensor-placement flags (`--override-tensor`), so hosted tables match across engines."""
     value = getattr(args, "override_tensor", None)
     return ["--override-tensor", value] if value else []
+
+
+def bench_flags(args):
+    """Extra llama-bench flags shared by the memory probe and measured runs."""
+    return [*override_args(args), "-t", str(effective_threads(getattr(args, "override_tensor", None)))]
 
 
 def probe_memory_classes(gguf, test_args, extra_flags=()):
@@ -319,7 +370,7 @@ def run_decode_curve(args):
                "ITL/TPOT is the llama-bench aggregate tg rate at depth (avg over -r reps), NOT a per-token distribution"]
     if args.precision.startswith("q") or "k_m" in args.precision:
         caveats.append(f"{args.precision} is a llama.cpp k-quant, not GPTQ/AWQ - bit-width parity only")
-    extra_flags = override_args(args)
+    extra_flags = bench_flags(args)
     curve, version, backend = [], "unknown", None
     memory_classes, memory_caveat = probe_memory_classes(
         gguf, ["-p", "0", "-n", str(osl), "-d", str(max(isls))], extra_flags
@@ -395,7 +446,7 @@ def main():
     if args.precision.startswith("q") or "k_m" in args.precision:
         caveats.append(f"{args.precision} is a llama.cpp k-quant, not GPTQ/AWQ - bit-width parity only")
 
-    extra_flags = override_args(args)
+    extra_flags = bench_flags(args)
     memory_classes, memory_caveat = probe_memory_classes(gguf, ["-p", str(p_tokens), "-n", str(n)], extra_flags)
     if memory_caveat:
         caveats.append(memory_caveat)

@@ -257,23 +257,29 @@ pub(crate) fn gemv_body<R: RunRead>(
     blocks.extend(prologue_blocks);
     blocks.extend(emit_full_runs(&mut al, &run, &mut read, &carried, layout));
     blocks.extend(emit_partial_run(&mut al, &run, &mut read, layout));
-    blocks.push(emit_publish(&mut al, &run, layout));
-    let round_start = layout.round_start;
-    debug_assert_eq!(blocks.len() as u32, round_start);
     let lanes_per_col = launch.lanes_per_col();
-    let final_branch = round_start + 3 * column_tree_rounds(lanes_per_col).len() as u32;
-    emit_column_tree(
-        &mut al,
-        &mut blocks,
-        lane,
-        launch,
-        round_start,
-        final_branch,
-    );
+    let final_branch = if lanes_per_col == 1 {
+        debug_assert_eq!(blocks.len() as u32, layout.lds_write);
+        layout.lds_write
+    } else {
+        blocks.push(emit_publish(&mut al, &run, layout));
+        let round_start = layout.round_start;
+        debug_assert_eq!(blocks.len() as u32, round_start);
+        let final_branch = round_start + 3 * column_tree_rounds(lanes_per_col).len() as u32;
+        emit_column_tree(
+            &mut al,
+            &mut blocks,
+            lane,
+            launch,
+            round_start,
+            final_branch,
+        );
+        final_branch
+    };
     emit_column_stores(
         &mut al,
         &mut blocks,
-        &frame,
+        &run,
         launch,
         ColumnStores {
             out,
@@ -285,12 +291,16 @@ pub(crate) fn gemv_body<R: RunRead>(
 
     let mut body = Body::new(name, param_count, al.locals, blocks);
     body.workgroup_size = [width as u32, 1, 1];
-    body.workgroup_locals = (0..rows)
-        .map(|_| poot_kernel_ir::WorkgroupLocalDecl {
-            elem_ty: Ty::F32,
-            len: width as u32,
-        })
-        .collect();
+    body.workgroup_locals = if lanes_per_col == 1 {
+        Vec::new()
+    } else {
+        (0..rows)
+            .map(|_| poot_kernel_ir::WorkgroupLocalDecl {
+                elem_ty: Ty::F32,
+                len: width as u32,
+            })
+            .collect()
+    };
     body
 }
 
@@ -316,8 +326,8 @@ struct GemvLane {
     act_row_base: Local,
     /// What each partial adds before it is published: NaN when the rows straddle two activation rows.
     poison: Option<Local>,
-    /// The lane's slot in each row's workgroup array.
-    lds_slot: Local,
+    /// The lane's slot in each row's workgroup array, when several sub-lanes reduce through LDS.
+    lds_slot: Option<Local>,
     /// The first `K` offset the lane reads.
     first_k: Local,
 }
@@ -415,7 +425,7 @@ fn emit_lane_setup(
             },
         )
     });
-    let lds_slot = {
+    let lds_slot = (lanes_per_col > 1).then(|| {
         let strided = bin(&mut setup, Ty::Usize, BinOp::Mul, copy(sub_lane), cu(cols));
         bin(
             &mut setup,
@@ -424,7 +434,7 @@ fn emit_lane_setup(
             copy(strided),
             copy(col_in_group),
         )
-    };
+    });
     let first_k = bin(
         &mut setup,
         Ty::Usize,
@@ -891,7 +901,11 @@ fn emit_partial_run<R: RunRead>(
 
 /// Publish each row's partial into its workgroup array, ahead of the per-column fold.
 fn emit_publish(al: &mut Alloc, run: &RunLoop<'_>, layout: LoopBlocks) -> BasicBlock {
-    let (poison, lds_slot) = (run.frame.poison, run.frame.lds_slot);
+    let poison = run.frame.poison;
+    let lds_slot = run
+        .frame
+        .lds_slot
+        .expect("publish runs only when multiple sub-lanes reduce through LDS");
     let mut publish = Emit::new(al);
     for (r, &partial) in run.partials.iter().enumerate() {
         let value = match poison {
@@ -930,7 +944,7 @@ struct ColumnStores<'a> {
 fn emit_column_stores(
     al: &mut Alloc,
     blocks: &mut Vec<BasicBlock>,
-    frame: &GemvLane,
+    run: &RunLoop<'_>,
     launch: GemvLaunch,
     stores: ColumnStores<'_>,
 ) {
@@ -941,14 +955,16 @@ fn emit_column_stores(
         final_branch,
     } = stores;
     let GemvLaunch { cols, rows, .. } = launch;
+    let direct_lane = launch.lanes_per_col() == 1;
     let GemvLane {
         lane,
         group_base,
         out_total,
+        poison,
         ..
-    } = *frame;
+    } = *run.frame;
     let returns = final_branch + 2 * rows as u32;
-    for r in 0..rows {
+    for (r, &partial) in run.partials.iter().enumerate() {
         let guard_idx = final_branch + 2 * r as u32;
         let mut store_guard = Emit::new(al);
         let column = bin(
@@ -959,28 +975,45 @@ fn emit_column_stores(
             copy(lane),
         );
         let store_col = row_of(&mut store_guard, column, rows, r);
-        let is_column_lane = bin(&mut store_guard, Ty::Bool, BinOp::Lt, copy(lane), cu(cols));
-        let in_out = bin(
-            &mut store_guard,
-            Ty::Bool,
-            BinOp::Lt,
-            copy(store_col),
-            copy(out_total),
-        );
-        let stores = bin(
-            &mut store_guard,
-            Ty::Bool,
-            BinOp::BitAnd,
-            copy(is_column_lane),
-            copy(in_out),
-        );
+        let stores = if direct_lane {
+            bin(
+                &mut store_guard,
+                Ty::Bool,
+                BinOp::Lt,
+                copy(store_col),
+                copy(out_total),
+            )
+        } else {
+            let is_column_lane = bin(&mut store_guard, Ty::Bool, BinOp::Lt, copy(lane), cu(cols));
+            let in_out = bin(
+                &mut store_guard,
+                Ty::Bool,
+                BinOp::Lt,
+                copy(store_col),
+                copy(out_total),
+            );
+            bin(
+                &mut store_guard,
+                Ty::Bool,
+                BinOp::BitAnd,
+                copy(is_column_lane),
+                copy(in_out),
+            )
+        };
         let after = if r + 1 < rows { guard_idx + 2 } else { returns };
         blocks.push(BasicBlock {
             statements: store_guard.take(),
             terminator: guard(stores, after, guard_idx + 1),
         });
         let mut store = Emit::new(al);
-        let sum = store.read_lds(Ty::F32, r as u8, copy(lane));
+        let sum = if direct_lane {
+            match poison {
+                Some(poison) => bin(&mut store, Ty::F32, BinOp::Add, copy(partial), copy(poison)),
+                None => partial,
+            }
+        } else {
+            store.read_lds(Ty::F32, r as u8, copy(lane))
+        };
         let value = match epilogue {
             Some(BoundEpilogue {
                 epilogue,

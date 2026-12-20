@@ -134,6 +134,42 @@ class CurveIterations(unittest.TestCase):
         runners = bench.load_toml(bench.BENCH_ROOT / "runners.toml")
         self.assertIn("{warmup}", runners["llamacpp"]["cmd"])
 
+    def test_cgroup_cpu_quota_parses_v2_and_v1_and_caps_threads(self):
+        import tempfile
+
+        run = llamacpp_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Unlimited cgroup v2 (`max 100000`) -> None
+            (root / "cpu.max").write_text("max 100000\n")
+            self.assertIsNone(run.cgroup_cpu_quota(str(root)))
+            self.assertEqual(run.effective_threads(None, str(root), affinity_cpus=64), run.FULL_GPU_MAX_THREADS)
+            self.assertEqual(run.effective_threads("exps=CPU", str(root), affinity_cpus=64), 64)
+
+            # Capped cgroup v2 (16 vCPUs on a 64-core host)
+            (root / "cpu.max").write_text("1600000 100000\n")
+            self.assertEqual(run.cgroup_cpu_quota(str(root)), 16)
+            self.assertEqual(run.effective_threads(None, str(root), affinity_cpus=64), run.FULL_GPU_MAX_THREADS)
+            self.assertEqual(run.effective_threads("exps=CPU", str(root), affinity_cpus=64), 16)
+
+            # Sub-2-vCPU cgroup v2 (2 vCPUs) caps even full-GPU threads to 2
+            (root / "cpu.max").write_text("200000 100000\n")
+            self.assertEqual(run.effective_threads(None, str(root), affinity_cpus=64), 2)
+
+            # Fractional quota (< 1 CPU) floors at 1
+            (root / "cpu.max").write_text("50000 100000\n")
+            self.assertEqual(run.cgroup_cpu_quota(str(root)), 1)
+
+            # Cgroup v1 fallback when cpu.max is absent
+            (root / "cpu.max").unlink()
+            (root / "cpu").mkdir()
+            (root / "cpu" / "cpu.cfs_quota_us").write_text("800000\n")
+            (root / "cpu" / "cpu.cfs_period_us").write_text("100000\n")
+            self.assertEqual(run.cgroup_cpu_quota(str(root)), 8)
+            self.assertEqual(run.effective_threads("exps=CPU", str(root), affinity_cpus=64), 8)
+            (root / "cpu" / "cpu.cfs_quota_us").write_text("-1\n")
+            self.assertIsNone(run.cgroup_cpu_quota(str(root)))
+
 
 if __name__ == "__main__":
     unittest.main()

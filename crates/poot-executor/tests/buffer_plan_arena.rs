@@ -100,9 +100,22 @@ struct DispatchRecord {
     storages: Vec<poot_target::BufferStorage>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordedOp {
+    Dispatch {
+        output_elems: usize,
+    },
+    Copy {
+        src_bytes: usize,
+        src_offset: u64,
+        dst_bytes: usize,
+    },
+}
+
 #[derive(Clone, Default)]
 struct Recorder {
     dispatches: Rc<RefCell<Vec<DispatchRecord>>>,
+    ops: Rc<RefCell<Vec<RecordedOp>>>,
     memory: Rc<poot_runtime_common::MemoryCounters>,
     /// Review F2: each `BufferRole::Activation` `Device::allocate` call's own `elems`, in call
     /// order - one entry per arena slot (`load_entry`'s `buffer_plan.slots()` loop), so a test can
@@ -208,6 +221,9 @@ impl Device for RecordingDevice {
     }
 
     fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), std::convert::Infallible> {
+        self.recorder.ops.borrow_mut().push(RecordedOp::Dispatch {
+            output_elems: d.output.elems,
+        });
         self.recorder.dispatches.borrow_mut().push(DispatchRecord {
             input_elems: d.inputs.iter().map(|a: &Arg<'_, Self>| a.elems).collect(),
             input_offsets: d.inputs.iter().map(|a: &Arg<'_, Self>| a.offset).collect(),
@@ -224,10 +240,15 @@ impl Device for RecordingDevice {
 
     fn copy(
         &mut self,
-        _src: &Buf,
-        _src_offset: u64,
-        _dst: &Buf,
+        src: &Buf,
+        src_offset: u64,
+        dst: &Buf,
     ) -> Result<(), std::convert::Infallible> {
+        self.recorder.ops.borrow_mut().push(RecordedOp::Copy {
+            src_bytes: src.elems * src.storage.element().byte_width(),
+            src_offset,
+            dst_bytes: dst.elems * dst.storage.element().byte_width(),
+        });
         Ok(())
     }
 
@@ -470,25 +491,26 @@ fn two_retained_entries_have_a_planned_aggregate_equal_to_actual_retained_bytes(
     );
 }
 
-/// SC-004 (export half): a state-commit source that nothing else reads must keep its own arena slot
-/// through the epilogue, even though the ordinary birth/death rule alone would free it mid-program.
+/// SC-004 (export half): an epilogue state-commit source that nothing else reads must keep its own arena
+/// slot through the epilogue, even though the ordinary birth/death rule alone would free it mid-program.
 /// Fixture (all `f32 [K=2]`, one storage class, so every value below shares the same coloring group):
 ///
 /// ```text
-/// a, s: state inputs                  // not locally computed, no slot
+/// a, s, a_prev, s_prev: state inputs  // not locally computed, no slot
 /// bias: const
 /// v1    = a + bias      // traced twice (`v1` and `new_s`); `cse` merges them into one value
 /// new_a = s + bias      // state-commit source for "a", read by nothing else
 /// junk  = v1 + v1
 /// result = junk + new_s // graph output; `fuse` folds junk and result into one region over v1
+/// state: a <- new_a, s <- new_s, a_prev <- a, s_prev <- s
 /// ```
 ///
-/// After `cse` and `fuse` the program is three equations: `e0: v1`, `e1: new_a`, `e2: result` (the fused
-/// region, reading `v1`). `v1` is also the state-commit source for "s", and it cannot write into "s"'s own
-/// buffer in place because `e1` still reads `s`, so it takes an arena slot like the others. Hand-traced
-/// coloring with `v1`, `new_a` and `result` correctly forced live through the epilogue (`death = n = 3`,
-/// never handed back to the free list): three distinct one-occupant slots, each 2 elements:
-/// `3 * 2 * 4 = 24` bytes.
+/// Because `a_prev <- a` and `s_prev <- s` read `a` and `s` as state sources (`a_prev` and `s_prev` are
+/// `Storage::State` inputs and take zero arena slots), neither `a <- new_a` nor `s <- new_s` can commit
+/// inline before the epilogue. After `cse` and `fuse` the program is three equations: `e0: v1`,
+/// `e1: new_a`, `e2: result` (the fused region, reading `v1`). Hand-traced coloring with `v1`, `new_a`
+/// and `result` forced live through the epilogue (`death = n = 3`, never handed back to the free list):
+/// three distinct one-occupant slots, each 2 elements: `3 * 2 * 4 = 24` bytes.
 ///
 /// Without the export guard (mutation below), `new_a` (birth 1, nothing else reads it) dies at its own
 /// birth 1, freeing before `result`'s birth 2 - `result` reuses `new_a`'s slot, exactly the corruption the
@@ -518,6 +540,20 @@ fn state_commit_export_keeps_its_own_slot_through_the_epilogue() {
             poot_graph_ir::StateRole::Recurrent,
         )
         .unwrap();
+    let a_prev = b
+        .state_input(
+            "a_prev",
+            TensorType::f32(vec![K]),
+            poot_graph_ir::StateRole::Recurrent,
+        )
+        .unwrap();
+    let s_prev = b
+        .state_input(
+            "s_prev",
+            TensorType::f32(vec![K]),
+            poot_graph_ir::StateRole::Recurrent,
+        )
+        .unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![K])).unwrap();
     let v1 = b.binary(ElementwiseBinOp::Add, a, bias).unwrap();
     let new_a = b.binary(ElementwiseBinOp::Add, s, bias).unwrap();
@@ -525,7 +561,12 @@ fn state_commit_export_keeps_its_own_slot_through_the_epilogue() {
     let new_s = b.binary(ElementwiseBinOp::Add, a, bias).unwrap();
     let result = b.binary(ElementwiseBinOp::Add, junk, new_s).unwrap();
     let g = b
-        .finish(poot_graph_ir::Outputs::new(result).with_state(&[(a, new_a), (s, new_s)]))
+        .finish(poot_graph_ir::Outputs::new(result).with_state(&[
+            (a, new_a),
+            (s, new_s),
+            (a_prev, a),
+            (s_prev, s),
+        ]))
         .unwrap();
 
     let mut wb = WeightStore::builder();
@@ -730,4 +771,153 @@ fn an_arg_past_its_buffer_is_refused() {
         recorder.dispatches.borrow().is_empty(),
         "the device must never see the refused dispatch"
     );
+}
+
+/// Multi-layer conv-window state commits whose `state_input` dies inside its own layer execute inline via
+/// `Device::copy` right after the layer finishes reading `state_input`, so the full-chunk `[T, D]` root
+/// tensor backing each `[W, D]` tail `Plan::View` shares the untyped arena across layers instead of
+/// pinning one `[T, D]` epilogue-export buffer per layer.
+///
+/// Mutation: pass `allow_inline = false` in `plan_graph`; every layer's `[16, 8]` projection root stays
+/// live until the epilogue, growing `Activation` bytes linearly with depth (`6` layers > `3` layers) and
+/// batching all `Device::copy` calls after the final dispatch.
+#[test]
+fn inline_dead_state_commits_interleave_copies_and_reuse_arena_slots_across_layers() {
+    const T: usize = 16;
+    const W: usize = 2;
+    const D: usize = 8;
+    const TAIL_OFFSET_BYTES: u64 = ((T - W) * D * 4) as u64;
+    const PROJ_BYTES: usize = T * D * 4;
+    const CONV_BYTES: usize = W * D * 4;
+
+    let run_stack = |layers: usize| -> (u64, Vec<RecordedOp>) {
+        let b = Builder::for_tests();
+        let mut wb = WeightStore::builder();
+        let x_bytes: Vec<u8> = (0..T * D).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+        wb.insert(
+            "x",
+            WeightEntry::Dense(
+                DenseWeight::try_new(DType::F32, vec![T, D], StoredBytes::from(x_bytes)).unwrap(),
+            ),
+        )
+        .unwrap();
+        let mut h = b.constant("x", TensorType::f32(vec![T, D])).unwrap();
+        let mut states = Vec::with_capacity(layers);
+        let w_bytes: Vec<u8> = (0..D * D).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+        for layer in 0..layers {
+            let w_name = format!("w{layer}");
+            let w = b
+                .constant(w_name.as_str(), TensorType::f32(vec![D, D]))
+                .unwrap();
+            wb.insert(
+                w_name.as_str(),
+                WeightEntry::Dense(
+                    DenseWeight::try_new(
+                        DType::F32,
+                        vec![D, D],
+                        StoredBytes::from(w_bytes.clone()),
+                    )
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+            let conv = b
+                .state_input(
+                    &format!("conv{layer}"),
+                    TensorType::f32(vec![W, D]),
+                    poot_graph_ir::StateRole::Recurrent,
+                )
+                .unwrap();
+            let proj = b.matmul(h, w).unwrap();
+            let next_conv = b.slice(proj, 0, T - W, T).unwrap();
+            let conv_sum = b.reduce(RedOp::Sum, conv, 0, true).unwrap();
+            let conv_bias = b.broadcast(conv_sum, vec![T, D]).unwrap();
+            h = b.binary(ElementwiseBinOp::Add, proj, conv_bias).unwrap();
+            states.push((conv, next_conv));
+        }
+        let g = b
+            .finish(poot_graph_ir::Outputs::new(h).with_state(&states))
+            .unwrap();
+        let store = Arc::new(wb.build());
+        let mut names = poot_graph_ir::test_support::const_weights::ConstWeights::new(&store);
+        let g = names.graph(&g);
+        let map = Arc::new(names.map());
+
+        let recorder = Recorder::default();
+        let mut engine = Engine::new(RecordingDevice {
+            recorder: recorder.clone(),
+        });
+        let exe = engine.load_weights(store, map, None).unwrap();
+        let entry = engine.add_entry(exe, &staged(&g, fake_target())).unwrap();
+        engine
+            .step(exe, entry, &StepInputs::new(), &mut NoSync)
+            .unwrap();
+
+        let activation_bytes = engine
+            .stats()
+            .memory
+            .into_iter()
+            .find(|&(role, _)| role == BufferRole::Activation)
+            .map(|(_, snap)| snap.live_bytes)
+            .unwrap_or(0);
+        let ops = recorder.ops.borrow().clone();
+        (activation_bytes, ops)
+    };
+
+    let (bytes_3, ops_3) = run_stack(3);
+    let (bytes_6, ops_6) = run_stack(6);
+    assert_eq!(
+        bytes_6, bytes_3,
+        "conv-window roots must reuse untyped arena slots across layers (3 layers: {bytes_3} B, 6 layers: {bytes_6} B)"
+    );
+    // Bound is O(1) across depth: at most three `[16, 8]` buffers (live `proj`, live `h`, output) plus
+    // one `[1, 8]` reduction scratch, well below 6 unshared `[16, 8]` layer projections (3072 B).
+    assert!(
+        bytes_6 <= 3 * PROJ_BYTES as u64 + 64,
+        "6-layer arena ({bytes_6} B) must not accumulate per-layer {PROJ_BYTES} B projection buffers"
+    );
+
+    for (layers, ops) in [(3usize, &ops_3), (6usize, &ops_6)] {
+        let copy_positions: Vec<usize> = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, op)| match *op {
+                RecordedOp::Copy {
+                    src_bytes,
+                    src_offset,
+                    dst_bytes,
+                } => {
+                    assert!(
+                        src_bytes >= PROJ_BYTES,
+                        "conv-window copy reads from an untyped slot >= {PROJ_BYTES} B, got {src_bytes} B"
+                    );
+                    assert_eq!(src_offset, TAIL_OFFSET_BYTES);
+                    assert_eq!(dst_bytes, CONV_BYTES);
+                    Some(idx)
+                }
+                RecordedOp::Dispatch { .. } => None,
+            })
+            .collect();
+        assert_eq!(copy_positions.len(), layers);
+        // Every layer except the last commits its conv window before the next layer's matmul (`T * D`
+        // output elements) dispatches, never all batched in the epilogue.
+        for (&copy_pos, &next_copy_pos) in copy_positions.iter().zip(copy_positions.iter().skip(1))
+        {
+            let dispatches_between = ops[copy_pos + 1..next_copy_pos]
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        RecordedOp::Dispatch {
+                            output_elems
+                        } if *output_elems == T * D
+                    )
+                })
+                .count();
+            assert!(
+                dispatches_between >= 1,
+                "expected at least one [{T}, {D}] dispatch between consecutive inline conv commits, got ops: {ops:?}"
+            );
+        }
+    }
 }

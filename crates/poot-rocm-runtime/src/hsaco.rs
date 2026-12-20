@@ -99,8 +99,13 @@ pub(crate) fn find_kd_offsets(hsaco: &[u8]) -> Vec<(String, usize)> {
             }
             let section_idx = s.section_index()?;
             let section = elf.section_by_index(section_idx).ok()?;
-            let (off, _len) = section.file_range()?;
-            Some((name, off as usize))
+            let (sec_off, sec_len) = section.file_range()?;
+            let sym_rel = s.address().checked_sub(section.address())?;
+            if sym_rel >= sec_len {
+                return None;
+            }
+            let file_off = usize::try_from(sec_off.checked_add(sym_rel)?).ok()?;
+            Some((name, file_off))
         })
         .collect()
 }

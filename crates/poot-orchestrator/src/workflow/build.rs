@@ -63,6 +63,14 @@ pub(super) fn build_poot_runner(git_ref: &str, sha: &str, scratch: &Scratch) -> 
         Some(Worktree::add(&repo, wt, sha)?)
     };
     let build_repo = worktree.as_ref().map_or(repo, |wt| wt.path.clone());
+    let expected_full_sha = sh(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&build_repo),
+        "git rev-parse HEAD (full)",
+    )?
+    .trim()
+    .to_string();
 
     // The runner generates kernels at runtime, so a release build with no extra features suffices.
     // When `cargo-zigbuild` and `zig` are on PATH (provided by the devshell), link against Ubuntu
@@ -80,6 +88,8 @@ pub(super) fn build_poot_runner(git_ref: &str, sha: &str, scratch: &Scratch) -> 
         ));
     }
     let built = build_runner_artifact("cargo", &runner_dir)?;
+    let embedded_sha = verify_runner_build_sha(&built, &expected_full_sha, worktree.is_none())?;
+    log(format!("verified {RUNNER_BIN} build_sha: {embedded_sha}"));
     patchelf_for_pod(&built, scratch)
 }
 
@@ -131,13 +141,106 @@ pub(super) fn build_runner_artifact_for_mode(
     } else {
         "cargo build --release"
     };
+    // Strip inherited build-identity env vars so git inside `runner_dir` is the sole source of truth and
+    // a caller's exported `POOT_BUILD_SHA` or `POOT_CHECKOUT_ROOT` cannot disagree with a worktree ref build.
     let messages = sh(
         std::process::Command::new(cargo)
             .args(args)
+            .env_remove("POOT_BUILD_SHA")
+            .env_remove("POOT_CHECKOUT_ROOT")
             .current_dir(runner_dir),
         label,
     )?;
     runner_executable(&messages, &runner_dir.join("Cargo.toml"))
+}
+
+/// Typed refusal when a built runner binary's embedded `build_sha` fails verification.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(super) enum RunnerBuildShaError {
+    #[error(
+        "unexpected `{} --version` output from {}: {line:?}",
+        RUNNER_BIN,
+        bin.display()
+    )]
+    UnexpectedVersionOutput { bin: PathBuf, line: String },
+    #[error(
+        "{} reported malformed build_sha {embedded:?} (expected 40 lowercase hex digits)",
+        bin.display()
+    )]
+    MalformedBuildSha { bin: PathBuf, embedded: String },
+    #[error(
+        "{} embedded stale build_sha {embedded:?}, expected commit {expected}",
+        bin.display()
+    )]
+    StaleBuildSha {
+        bin: PathBuf,
+        embedded: String,
+        expected: String,
+    },
+    #[error(
+        "{} embedded dirty build_sha {embedded:?} for a clean ref checkout ({expected})",
+        bin.display()
+    )]
+    DirtyBuildSha {
+        bin: PathBuf,
+        embedded: String,
+        expected: String,
+    },
+}
+
+/// Run `<bin> --version` and verify its embedded `build_sha` matches `expected_full_sha`.
+/// Catches any stale cache hit (for example under `kache` or a shared target dir) before the binary is
+/// uploaded to a pod. A clean worktree ref build (`allow_dirty = false`) also refuses `-dirty`.
+pub(super) fn verify_runner_build_sha(
+    bin: &Path,
+    expected_full_sha: &str,
+    allow_dirty: bool,
+) -> Result<String> {
+    let version = sh(
+        std::process::Command::new(bin).arg("--version"),
+        "poot-bench-runner --version",
+    )?;
+    let line = version.lines().next().unwrap_or("").trim();
+    let embedded = line
+        .strip_prefix(&format!("{RUNNER_BIN} "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RunnerBuildShaError::UnexpectedVersionOutput {
+            bin: bin.to_path_buf(),
+            line: line.to_string(),
+        })?;
+    let (commit, dirty) = match embedded.strip_suffix("-dirty") {
+        Some(prefix) => (prefix, true),
+        None => (embedded, false),
+    };
+    let is_hex40 = commit.len() == 40
+        && commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !is_hex40 {
+        return Err(RunnerBuildShaError::MalformedBuildSha {
+            bin: bin.to_path_buf(),
+            embedded: embedded.to_string(),
+        }
+        .into());
+    }
+    if commit != expected_full_sha {
+        return Err(RunnerBuildShaError::StaleBuildSha {
+            bin: bin.to_path_buf(),
+            embedded: embedded.to_string(),
+            expected: expected_full_sha.to_string(),
+        }
+        .into());
+    }
+    if dirty && !allow_dirty {
+        return Err(RunnerBuildShaError::DirtyBuildSha {
+            bin: bin.to_path_buf(),
+            embedded: embedded.to_string(),
+            expected: expected_full_sha.to_string(),
+        }
+        .into());
+    }
+    Ok(embedded.to_string())
 }
 
 /// The runner executable named by a `cargo build --message-format=json` stream for the package at

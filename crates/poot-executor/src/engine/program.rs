@@ -237,6 +237,9 @@ pub(super) struct StageRun<D: Device> {
     pub(super) recordings: u64,
     pub(super) replays: u64,
     pub(super) steps: Vec<LoadedStep>,
+    /// Inline state-commit copies sorted by `at_step` (`0..=steps.len()`), each recorded immediately
+    /// after `at_step` dispatches of `steps`.
+    pub(super) inline_commits: Vec<InlineCommit>,
     /// The shared homes the stage binds, as indices into [`Loaded::state`]: its recording starts by
     /// acquiring each.
     pub(super) acquires: Vec<usize>,
@@ -337,6 +340,13 @@ pub(super) struct Commit {
     pub(super) src: Loc,
     pub(super) src_offset: u64,
     pub(super) dst: Loc,
+}
+
+/// An inline state-commit copy scheduled right after `at_step` dispatches of [`StageRun::steps`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct InlineCommit {
+    pub(super) at_step: usize,
+    pub(super) commit: Commit,
 }
 
 pub(super) struct LoadedStep {

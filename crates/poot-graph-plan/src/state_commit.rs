@@ -81,13 +81,18 @@ pub(crate) fn state_storage_refusal(
     }
 }
 
-/// One explicit state assignment that the backend must commit after graph equations finish.
+/// One explicit state assignment that the backend commits via `Device::copy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateCommitCopy {
     /// The graph input the state is read from.
     pub state_input: ValueId,
     /// The graph value that holds the state's next contents.
     pub state_output: ValueId,
+    /// Equation index immediately after which this copy runs inline (`None`: in the stage epilogue,
+    /// after every equation has finished, when `state_input` is still observed or read by another
+    /// state commit, when the source root is a graph input, or on a target whose `Device::copy`
+    /// requires an exact whole-buffer source).
+    pub after_eqn: Option<usize>,
 }
 
 /// Native state execution plan. `inplace` maps the materializing equation output to the paired state input;
@@ -96,7 +101,8 @@ pub struct StateCommitCopy {
 pub struct StateCommitPlan {
     /// Materializing equation output mapped to the state input it overwrites in place.
     pub inplace: HashMap<ValueId, ValueId>,
-    /// Assignments that cannot be made in place and are copied after the equations finish.
+    /// Assignments that cannot be made in place and are copied either inline after [`StateCommitCopy::after_eqn`]
+    /// or in the epilogue (`after_eqn: None`).
     pub copies: Vec<StateCommitCopy>,
     /// The primary output aliases a destination that explicit commit overwrites and must be snapshotted.
     pub preserve_output: bool,
@@ -122,6 +128,13 @@ fn update_base(eqn: &poot_graph_ir::Eqn) -> Option<ValueId> {
 /// decision (an update always materializes, so its aliasing is known before it is planned); no equation
 /// is planned twice (spike-546 F7).
 ///
+/// When `allow_inline` is `true` (GPU targets, whose `Device::copy` copies `dst`'s byte length from an
+/// arena slot that larger values may also share over disjoint lifetimes), a copy commit whose `state_input`
+/// is neither observed after the equations nor read by another state commit is scheduled inline right after
+/// both `state_output` is ready and `state_input` has been read for the last time. Its source root (including
+/// the full-sequence root of a [`crate::Plan::View`] conv-state window) then dies there instead of staying
+/// pinned until the stage epilogue.
+///
 /// A state output that is a view (an offset-only window of a larger value, [`crate::predicates::compute_views`]) is followed to
 /// its root like an alias, and its commit copy reads the root from the view's offset ([`crate::Plan::View`]'s
 /// `bound`); a state output that is any other strided view materializes. Planner aliases such as `Reshape` and
@@ -131,13 +144,16 @@ fn update_base(eqn: &poot_graph_ir::Eqn) -> Option<ValueId> {
 pub(crate) fn state_commit_from_aliases(
     g: &Graph,
     aliases: &[Option<ValueId>],
+    allow_inline: bool,
 ) -> Result<StateCommitPlan, PlanError> {
     check_state_shapes(g)?;
 
     let mut roots: ValueTable<ValueId> = g.values().ids().collect();
     let mut producers: HashMap<ValueId, usize> = HashMap::new();
+    let mut defined_at: HashMap<ValueId, usize> = HashMap::with_capacity(g.eqns().len());
 
     for (eqn_idx, (eqn, alias)) in g.eqns().iter().zip(aliases).enumerate() {
+        defined_at.insert(eqn.out, eqn_idx);
         match alias {
             Some(source) => roots[eqn.out] = roots[*source],
             None => {
@@ -147,7 +163,7 @@ pub(crate) fn state_commit_from_aliases(
         }
     }
 
-    let commit = commit_from_roots(g, &roots, &producers);
+    let commit = commit_from_roots(g, &roots, &producers, &defined_at, allow_inline);
     // `ScatterUpdate`'s kernel writes only the named rows into its output buffer, so the output must be
     // the base's own state buffer: an undonated scatter would leave every unnamed row unwritten.
     if let Some(scatter) = g
@@ -182,6 +198,8 @@ fn commit_from_roots(
     g: &Graph,
     roots: &ValueTable<ValueId>,
     producers: &HashMap<ValueId, usize>,
+    defined_at: &HashMap<ValueId, usize>,
+    allow_inline: bool,
 ) -> StateCommitPlan {
     let state_roots: Vec<ValueId> = g
         .state()
@@ -192,12 +210,24 @@ fn commit_from_roots(
         *root_counts.entry(root).or_default() += 1;
     }
 
+    let mut last_read_of_root: HashMap<ValueId, usize> = HashMap::new();
+    for (eqn_idx, eqn) in g.eqns().iter().enumerate() {
+        for value in value_ids(eqn) {
+            let root = roots[value];
+            last_read_of_root
+                .entry(root)
+                .and_modify(|last| *last = (*last).max(eqn_idx))
+                .or_insert(eqn_idx);
+        }
+    }
+
     let output_root = roots[g.result()];
     // Everything read after the equations: the epilogue reads each by a whole buffer, so none may be the
-    // bytes a donation overwrites.
+    // bytes a donation or inline commit overwrites.
     let observed_roots: HashSet<ValueId> =
         g.observable_values().map(|value| roots[value]).collect();
     let mut result = StateCommitPlan::default();
+    let mut pending_copies: Vec<(usize, ValueId, ValueId, ValueId)> = Vec::new();
     for (edge_idx, ((state_input, state_output), &state_root)) in
         g.state().zip(&state_roots).enumerate()
     {
@@ -205,6 +235,11 @@ fn commit_from_roots(
             continue;
         }
 
+        let input_is_not_another_state_source = state_roots
+            .iter()
+            .enumerate()
+            .all(|(other_idx, &root)| other_idx == edge_idx || root != state_input);
+        let input_is_not_observed = !observed_roots.contains(&state_input);
         let can_donate = producers.get(&state_root).is_some_and(|&producer_idx| {
             let producer = &g.eqns()[producer_idx];
             let paired_base = update_base(producer).is_some_and(|base| roots[base] == state_input);
@@ -213,16 +248,9 @@ fn commit_from_roots(
                 .skip(1)
                 .all(|value| roots[value] != state_input);
             let unique_state_source = root_counts.get(&state_root) == Some(&1);
-            let input_is_not_another_state_source = state_roots
-                .iter()
-                .enumerate()
-                .all(|(other_idx, &root)| other_idx == edge_idx || root != state_input);
-            let input_is_not_observed = !observed_roots.contains(&state_input);
-            let input_dead_after_update = g.eqns()[producer_idx + 1..].iter().all(|eqn| {
-                value_ids(eqn)
-                    .into_iter()
-                    .all(|value| roots[value] != state_input)
-            });
+            let input_dead_after_update = last_read_of_root
+                .get(&state_input)
+                .is_none_or(|&last| last <= producer_idx);
 
             paired_base
                 && independent_update_inputs
@@ -235,16 +263,42 @@ fn commit_from_roots(
         if can_donate {
             result.inplace.insert(state_root, state_input);
         } else {
-            result.copies.push(StateCommitCopy {
-                state_input,
-                state_output,
-            });
+            pending_copies.push((edge_idx, state_input, state_output, state_root));
         }
     }
+
+    for (edge_idx, state_input, state_output, state_root) in pending_copies {
+        let input_is_not_another_state_source = state_roots
+            .iter()
+            .enumerate()
+            .all(|(other_idx, &root)| other_idx == edge_idx || root != state_input);
+        let input_is_not_observed = !observed_roots.contains(&state_input);
+        let after_eqn = if allow_inline
+            && input_is_not_another_state_source
+            && input_is_not_observed
+            && !result.inplace.contains_key(&state_root)
+            && let (Some(&producer_idx), Some(&output_eqn)) =
+                (producers.get(&state_root), defined_at.get(&state_output))
+        {
+            let ready = producer_idx.max(output_eqn);
+            let commit_eqn = last_read_of_root
+                .get(&state_input)
+                .map_or(ready, |&last| ready.max(last));
+            Some(commit_eqn)
+        } else {
+            None
+        };
+        result.copies.push(StateCommitCopy {
+            state_input,
+            state_output,
+            after_eqn,
+        });
+    }
+
     result.preserve_output = result
         .copies
         .iter()
-        .any(|copy| copy.state_input == output_root);
+        .any(|copy| copy.after_eqn.is_none() && copy.state_input == output_root);
 
     result
 }
@@ -285,10 +339,12 @@ mod tests {
                 StateCommitCopy {
                     state_input: a.id(),
                     state_output: b.id(),
+                    after_eqn: None,
                 },
                 StateCommitCopy {
                     state_input: b.id(),
                     state_output: a.id(),
+                    after_eqn: None,
                 },
             ]
         );
@@ -342,6 +398,7 @@ mod tests {
             [StateCommitCopy {
                 state_input: a.id(),
                 state_output: reshaped.id(),
+                after_eqn: None,
             }]
         );
 
@@ -433,7 +490,99 @@ mod tests {
             plan.inplace.is_empty(),
             "a later old-state read must disable donation"
         );
-        assert_eq!(plan.copies.len(), 1);
+        assert_eq!(
+            plan.copies,
+            [StateCommitCopy {
+                state_input: state.id(),
+                state_output: updated.id(),
+                after_eqn: Some(1),
+            }],
+            "once equation 1 finishes its last read of `state`, the copy commits inline after equation 1"
+        );
+    }
+
+    #[test]
+    fn inline_commit_waits_for_last_read_and_defers_observed_or_npu_targets() {
+        let builder = Builder::for_tests();
+        let conv = builder
+            .state_input("conv", TensorType::f32(vec![1, 2]), StateRole::Recurrent)
+            .unwrap();
+        let x = builder
+            .slot(poot_graph_ir::Slot::Activation, TensorType::f32(vec![4, 2]))
+            .unwrap();
+        // eqn 0: compute full-chunk tensor; eqn 1: view its tail for next conv state; eqn 2: last read of old conv; eqn 3: unrelated tail op.
+        let proj = builder
+            .binary_scalar(ElementwiseBinOp::Mul, x, Scalar::F32(2.0))
+            .unwrap();
+        let next_conv = builder.slice(proj, 0, 3, 4).unwrap();
+        let read_old = builder
+            .binary_scalar(ElementwiseBinOp::Add, conv, Scalar::F32(1.0))
+            .unwrap();
+        let out = builder
+            .binary_scalar(ElementwiseBinOp::Mul, read_old, Scalar::F32(3.0))
+            .unwrap();
+        let graph = builder
+            .finish(poot_graph_ir::Outputs::new(out).with_state(&[(conv, next_conv)]))
+            .unwrap();
+
+        let gpu_plan =
+            commit_for_test(&graph, Backend::Nvptx, &default_caps_for(Backend::Nvptx)).unwrap();
+        assert_eq!(
+            gpu_plan.copies,
+            [StateCommitCopy {
+                state_input: conv.id(),
+                state_output: next_conv.id(),
+                after_eqn: Some(2),
+            }],
+            "inline commit runs right after eqn 2 (max of view eqn 1 and last old-state read eqn 2), before eqn 3"
+        );
+
+        // When inline commits are disabled (NPU targets requiring exact whole-buffer copy source), `after_eqn` is `None`.
+        let views = compute_views(
+            &graph,
+            &crate::Target::Gpu {
+                backend: Backend::Nvptx,
+                caps: default_caps_for(Backend::Nvptx),
+            },
+        );
+        let aliases: Vec<Option<ValueId>> = graph
+            .eqns()
+            .iter()
+            .map(|eqn| {
+                plan_eqn_views(
+                    &graph,
+                    eqn,
+                    Backend::Nvptx,
+                    &views,
+                    &default_caps_for(Backend::Nvptx),
+                    &crate::test_support::roomy_body_limits(),
+                )
+                .map(|plan| plan.aliased_source())
+            })
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let npu_plan = state_commit_from_aliases(&graph, &aliases, false).unwrap();
+        assert_eq!(npu_plan.copies[0].after_eqn, None);
+
+        // When `conv` is itself the observed result, inline commit is deferred to the epilogue and `preserve_output` is set.
+        let builder = Builder::for_tests();
+        let conv = builder
+            .state_input("conv", TensorType::f32(vec![1, 2]), StateRole::Recurrent)
+            .unwrap();
+        let next = builder
+            .binary_scalar(ElementwiseBinOp::Add, conv, Scalar::F32(1.0))
+            .unwrap();
+        let observed_graph = builder
+            .finish(poot_graph_ir::Outputs::new(conv).with_state(&[(conv, next)]))
+            .unwrap();
+        let observed_plan = commit_for_test(
+            &observed_graph,
+            Backend::Nvptx,
+            &default_caps_for(Backend::Nvptx),
+        )
+        .unwrap();
+        assert_eq!(observed_plan.copies[0].after_eqn, None);
+        assert!(observed_plan.preserve_output);
     }
 
     /// The production paged-KV write shape (`write_paged`): the pool is scatter-updated by this step's new
@@ -566,6 +715,6 @@ mod tests {
                 .map(|plan| plan.aliased_source())
             })
             .collect::<Result<_, _>>()?;
-        state_commit_from_aliases(g, &aliases)
+        state_commit_from_aliases(g, &aliases, true)
     }
 }

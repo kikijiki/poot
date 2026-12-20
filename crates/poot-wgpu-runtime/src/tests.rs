@@ -1352,3 +1352,139 @@ fn an_upload_to_a_lost_device_is_a_device_loss_not_a_misaligned_range() {
         "a write to a destroyed device: {error:?}"
     );
 }
+
+/// Multi-tensor uploads where each individual `write_with` call is smaller than
+/// `WRITE_CHUNK_BYTES` (32 MiB < 64 MiB) still flush at `FLUSH_STAGING_BYTES` and retire completed
+/// staging before exceeding `PENDING_STAGING_BYTES` (128 MiB), and tensors above 64 MiB receive
+/// dedicated memory blocks without 256 MiB slab tail waste.
+///
+/// Mutations (each observed RED on Strix Halo RADV, then reverted):
+/// 1. Reset `unsubmitted_bytes = padded` per write instead of accumulating across calls:
+///    RED - `peak_staging_bytes=402653184` (384 MiB) > ceiling `138412032`, `submit_delta=0`,
+///    `wait_delta=0`.
+/// 2. Disable `StagingWindow::needs_retire` (submit without polling/waiting on oldest in-flight
+///    uploads): RED - `wait_delta=0` (expected `>= 2`), and both `staging_window_tests` fail.
+/// 3. Open the device with `wgpu::MemoryHints::Performance` (256 MiB blocks): RED -
+///    `allocated_delta=440401920`, `reserved_delta=805306368`, `slab_waste=364904448` (348 MiB)
+///    > `16777216` (16 MiB); reverted to `MemoryHints::MemoryUsage`: `slab_waste=0`.
+#[test]
+fn many_sub_threshold_writes_bound_live_staging_and_large_weights_avoid_slab_waste_gpu() {
+    use crate::WgpuContext;
+    use crate::context::transfer::PENDING_STAGING_BYTES;
+    use poot_runtime_common::device_skip::open_or_skip;
+    use poot_runtime_common::{BufferRole, DeviceBackend};
+
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
+        return;
+    };
+
+    const TENSORS: usize = 12;
+    const TENSOR_BYTES: usize = 32 << 20;
+    const TENSOR_WORDS: usize = TENSOR_BYTES / 4;
+
+    let tensors: Vec<_> = (0..TENSORS)
+        .map(|_| {
+            ctx.alloc_storage(BufferRole::Weight, BufferStorage::i32(), TENSOR_WORDS)
+                .expect("alloc 32 MiB weight")
+        })
+        .collect();
+
+    let baseline_allocated = ctx
+        .device
+        .generate_allocator_report()
+        .map(|r| r.total_allocated_bytes);
+    let counters_before = ctx.counters().snapshot();
+    let mut peak_staging_bytes = 0u64;
+
+    let expected_word = |tensor: usize, word_idx: usize| -> u32 {
+        ((tensor as u32 + 1).wrapping_mul(0x9E37_79B9)) ^ (word_idx as u32)
+    };
+
+    for (i, buf) in tensors.iter().enumerate() {
+        ctx.write_with(buf, 0, TENSOR_BYTES, &mut |range, out| {
+            let base_word = range.start / 4;
+            for (k, slot) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *slot = expected_word(i, base_word + k).to_le_bytes();
+            }
+        })
+        .expect("write_with 32 MiB tensor");
+
+        if let (Some(base), Some(report)) =
+            (baseline_allocated, ctx.device.generate_allocator_report())
+        {
+            let extra = report.total_allocated_bytes.saturating_sub(base);
+            peak_staging_bytes = peak_staging_bytes.max(extra);
+        }
+    }
+
+    let counters_after = ctx.counters().snapshot();
+    let submit_delta = counters_after.native_submits - counters_before.native_submits;
+    let wait_delta = counters_after.waits - counters_before.waits;
+    eprintln!(
+        "multi-tensor upload: peak_staging_bytes={peak_staging_bytes}, submit_delta={submit_delta}, wait_delta={wait_delta}"
+    );
+
+    if baseline_allocated.is_some() {
+        let ceiling = (PENDING_STAGING_BYTES as u64) + (4 << 20);
+        assert!(
+            peak_staging_bytes <= ceiling,
+            "live staging across {TENSORS}x32 MiB writes reached {peak_staging_bytes} bytes, exceeding ceiling {ceiling}"
+        );
+    }
+    assert!(
+        submit_delta >= 6,
+        "expected at least 6 upload submissions for 384 MiB at 64 MiB flush threshold, got {submit_delta}"
+    );
+    assert!(
+        wait_delta >= 2,
+        "expected at least 2 staging-retirement waits to keep 384 MiB within 128 MiB window, got {wait_delta}"
+    );
+
+    for check_idx in [0, TENSORS / 2, TENSORS - 1] {
+        let mut readback = vec![0u8; TENSOR_BYTES];
+        ctx.read_bytes(&tensors[check_idx], &mut readback)
+            .expect("read back uploaded tensor");
+        for sample_word in [0, 1, 257, TENSOR_WORDS / 2, TENSOR_WORDS - 1] {
+            let off = sample_word * 4;
+            let got = u32::from_le_bytes(readback[off..off + 4].try_into().unwrap());
+            let want = expected_word(check_idx, sample_word);
+            assert_eq!(
+                got, want,
+                "tensor {check_idx} word {sample_word} mismatch: got {got:#x}, want {want:#x}"
+            );
+        }
+    }
+    drop(tensors);
+
+    // Three 140 MiB tensors (each > 64 MiB and <= 256 MiB): dedicated blocks avoid 256 MiB slab waste.
+    const LARGE_BYTES: usize = 140 << 20;
+    let before_large = ctx.device.generate_allocator_report();
+    let large_buffers: Vec<_> = (0..3)
+        .map(|_| {
+            ctx.alloc_storage(BufferRole::Weight, BufferStorage::i32(), LARGE_BYTES / 4)
+                .expect("alloc 140 MiB weight")
+        })
+        .collect();
+    if let (Some(before), Some(after)) = (before_large, ctx.device.generate_allocator_report()) {
+        let allocated_delta = after
+            .total_allocated_bytes
+            .saturating_sub(before.total_allocated_bytes);
+        let reserved_delta = after
+            .total_reserved_bytes
+            .saturating_sub(before.total_reserved_bytes);
+        let slab_waste = reserved_delta.saturating_sub(allocated_delta);
+        eprintln!(
+            "large weights (3x140 MiB): allocated_delta={allocated_delta}, reserved_delta={reserved_delta}, slab_waste={slab_waste}"
+        );
+        assert!(
+            allocated_delta >= (3 * LARGE_BYTES) as u64,
+            "expected at least {} allocated bytes, got {allocated_delta}",
+            3 * LARGE_BYTES
+        );
+        assert!(
+            slab_waste <= 16 << 20,
+            "3x140 MiB allocations stranded {slab_waste} bytes in oversized memory blocks"
+        );
+    }
+    drop(large_buffers);
+}

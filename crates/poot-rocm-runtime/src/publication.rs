@@ -1,6 +1,6 @@
-//! AQL queue-ring publication ordering. The ring is the one ROCr's ordinary queue creator allocates, in
-//! host-coherent system memory, so a chunk's packet bodies are written, then its headers in reverse order,
-//! then the doorbell rings.
+//! AQL queue-ring publication ordering. Each chunk writes packet bodies (bytes `4..64`, leaving the
+//! slot's `HSA_PACKET_TYPE_INVALID` header untouched), fences those body stores, publishes each
+//! 32-bit `header | (setup << 16)` word in reverse order, and then rings the doorbell.
 
 /// Publish `packet_count` packets through `sink` into a ring of `queue_size` slots (a power of two), in
 /// chunks of at most half the ring. Returns the number of physical submissions (doorbell rings).
@@ -24,6 +24,8 @@ pub(crate) fn publish_chunks<S: AqlChunkSink>(
             let slot_index = (write_index + offset as u64) & mask;
             sink.write_body(packet_index, slot_index, packet_index == packet_count - 1)?;
         }
+
+        sink.fence_bodies();
 
         for offset in (0..chunk_n).rev() {
             let packet_index = chunk_start + offset;
@@ -59,6 +61,7 @@ pub(crate) trait AqlChunkSink {
         slot_index: u64,
         is_final_packet: bool,
     ) -> Result<(), Self::Error>;
+    fn fence_bodies(&mut self);
     fn publish_header(&mut self, packet_index: usize, slot_index: u64) -> Result<(), Self::Error>;
     fn ring_doorbell(&mut self, packet_index: u64) -> Result<(), Self::Error>;
 }
@@ -78,6 +81,7 @@ mod tests {
             slot: u64,
             final_packet: bool,
         },
+        BodyFence,
         Header {
             packet: usize,
             slot: u64,
@@ -133,6 +137,10 @@ mod tests {
             Ok(())
         }
 
+        fn fence_bodies(&mut self) {
+            self.events.push(Event::BodyFence);
+        }
+
         fn publish_header(
             &mut self,
             packet_index: usize,
@@ -175,6 +183,7 @@ mod tests {
                     slot: 0,
                     final_packet: false,
                 },
+                Event::BodyFence,
                 Event::Header { packet: 1, slot: 0 },
                 Event::Header { packet: 0, slot: 3 },
                 Event::Doorbell(4),
@@ -184,6 +193,7 @@ mod tests {
                     slot: 1,
                     final_packet: true,
                 },
+                Event::BodyFence,
                 Event::Header { packet: 2, slot: 1 },
                 Event::Doorbell(5),
             ]

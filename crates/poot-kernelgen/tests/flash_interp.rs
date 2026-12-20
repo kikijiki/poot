@@ -2442,3 +2442,75 @@ fn a_narrowed_attention_rounds_its_operands() {
         }
     }
 }
+
+/// The 2-step unrolled clustered `SplitKv` key loop (`full_pairs = full_steps / 2`, `has_odd = full_steps % 2`,
+/// `has_tail = span % clusters != 0`) over F16 GQA (`hq = 8, n_rep = 4, dk = dv = 128`, `lanes = 128`,
+/// `KeyWalk { cluster: 16, run: 8 }`, `clusters = 8`, `2 * clusters = 16`) matches the textbook reference
+/// across every combination of 2-step pairs, odd step, and guarded tail step for both contiguous and paged
+/// KV layouts, without reading poisoned keys past the live length.
+#[test]
+fn paired_unrolled_f16_gqa_split_kv_decode_matches_the_reference_across_pair_odd_and_tail_steps() {
+    let lk = 96usize;
+    let pool_blocks = 30usize;
+    let walk = kg::KeyWalk {
+        cluster: 16,
+        run: 8,
+    };
+    for paged in [false, true] {
+        let spec = kg::AttentionSpec {
+            kv: kg::KvLane::F16,
+            batch: 1,
+            hq: 8,
+            n_rep: 4,
+            lq: 1,
+            lk,
+            dk: 128,
+            dv: 128,
+            key: if paged {
+                poot_graph_ir::KeyLayout::Paged {
+                    block: NonZeroUsize::new(BLOCK).expect("BLOCK is positive"),
+                }
+            } else {
+                poot_graph_ir::KeyLayout::Single
+            },
+            score: kg::ScoreTransform::Scale {
+                scale_bits: (1.0f32 / 128.0f32.sqrt()).to_bits(),
+            },
+            mask: kg::MaskKind::Causal { window: None },
+            bound: kg::KeyBound::Live,
+            sink: kg::AttentionSink::Absent,
+            schedule: kg::AttentionSchedule::SplitKv {
+                lanes: 128,
+                splits: 4,
+                min_units: 16,
+                walk,
+            },
+            precision: poot_graph_ir::OperandPrecision::Exact,
+        };
+        // Live lengths spanning tail-only (1, 7), odd-only (8), odd+tail (13), 1-pair (16),
+        // 1-pair+tail (21), 1-pair+odd (24), 1-pair+odd+tail (29), and multi-split ragged (95).
+        for live in [1i32, 7, 8, 13, 16, 21, 24, 29, 95] {
+            let visits = |_b: usize, t: usize| t < live as usize;
+            let mut operands = Operands::new(&spec, Vec::new())
+                .with_positions(&[live - 1])
+                .with_len(&[live]);
+            if paged {
+                let table = scattered_table(1, lk, pool_blocks, visits);
+                operands = operands.with_pools(&spec, pool_blocks, table);
+                poison_unvisited(&mut operands, &spec, visits);
+            } else {
+                for t in (live as usize)..lk {
+                    poison_key(&mut operands, &spec, 0, t);
+                }
+            }
+            let operands = operands.stored(kg::KvLane::F16);
+            let (got, _) = interpret_split(&spec, &caps(), &operands, f32::NAN);
+            assert!(
+                got.iter().all(|x| x.is_finite()),
+                "paged={paged} live={live}: non-finite output {got:?}"
+            );
+            let want = operands.reference(&spec);
+            assert_close(&got, &want, SPLIT_KV_TOLERANCE);
+        }
+    }
+}

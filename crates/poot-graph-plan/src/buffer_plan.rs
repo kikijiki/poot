@@ -16,14 +16,16 @@
 //! words ([`poot_target::BufferStorage::UNTYPED_ALIGN`]). The one coloring class this gives every
 //! non-export value is what lets a narrowed value give its slot back to the f32 values around it.
 //!
-//! A value the engine commits with a whole-buffer `Device::copy`, reads back with a whole-buffer
-//! `Device::read`, or hands to a later stage (the primary output, a state-commit source, a validation
-//! witness or a stage export, whose consumers bind its buffer with no copy) needs its
-//! buffer's capacity to equal its own logical size exactly: those two primitives have no per-call
-//! length, unlike a kernel dispatch's [`crate::Plan`]-carried argument. Such a value always gets a
-//! freshly allocated, never-reused slot (see `is_export` below), so nothing it was never sized for can
-//! ever widen it, and that slot is typed with the value's own storage: a whole-buffer transfer carries
-//! no per-call storage, so it addresses only a typed buffer.
+//! A value the engine commits in the stage epilogue with a whole-buffer `Device::copy`, reads back
+//! with a whole-buffer `Device::read`, or hands to a later stage (the primary output, an epilogue
+//! state-commit source, a validation witness or a stage export, whose consumers bind its buffer with
+//! no copy) needs its buffer's capacity to equal its own logical size exactly: a whole-buffer read or
+//! whole-buffer copy carries no per-call length, unlike a kernel dispatch's [`crate::Plan`]-carried
+//! argument. Such a value always gets a freshly allocated, never-reused slot (see `is_export` below),
+//! so nothing it was never sized for can ever widen it, and that slot is typed with the value's own
+//! storage. An inline state-commit copy ([`crate::StateCommitCopy::after_eqn`]) instead copies into its
+//! exact-sized state buffer immediately after its last-needed equation on GPU targets, so its source
+//! root dies there and shares the untyped arena across later layers and stages.
 //!
 //! A plan-local scratch buffer ([`crate::ScratchDecl`], POOT-1113) is a second kind of buffer in the same
 //! plan, keyed by [`BufferKey::Scratch`]: its lifetime is exactly its equation's index (it is written
@@ -122,7 +124,7 @@ impl BufferPlan {
     }
 
     /// Whether `slot` holds a value that outlives this program's own run: the primary output, an export,
-    /// a state-commit source or a validation witness. Every other slot is dead once the program has run.
+    /// an epilogue state-commit source or a validation witness. Every other slot is dead once the program has run.
     pub fn slot_outlives_stage(&self, slot: ArenaSlotId) -> bool {
         self.slots[slot.index()].outlives_stage
     }
@@ -296,6 +298,9 @@ pub(crate) fn plan_buffers(
     // Exports (SC-004's "logical extent" guarantee, module doc): alive past the dispatch loop, into
     // the epilogue's whole-buffer `copy`/`read` - forced past every eqn index so nothing reuses the
     // slot afterward, and (`is_export`, below) never handed a slot anything else ever occupied first.
+    // An inline state-commit copy (`copy.after_eqn == Some(commit_eqn)`) executes immediately after
+    // `commit_eqn` instead of in the epilogue, so its source root need only stay alive through
+    // `at[commit_eqn]` and shares the untyped arena across later equations and stages.
     let mut is_export: HashSet<BufferKey> = HashSet::new();
     let mut export = |value: ValueId| {
         let key = BufferKey::Value(roots[value]);
@@ -309,10 +314,20 @@ pub(crate) fn plan_buffers(
         export(exported.value);
     }
     for copy in &state_commit.copies {
-        export(copy.state_output);
+        if copy.after_eqn.is_none() {
+            export(copy.state_output);
+        }
     }
     for source in &validation.sources {
         export(source.value);
+    }
+    for copy in &state_commit.copies {
+        if let Some(commit_eqn) = copy.after_eqn {
+            let key = BufferKey::Value(roots[copy.state_output]);
+            if let Some(d) = death.get_mut(&key) {
+                *d = (*d).max(at[commit_eqn]);
+            }
+        }
     }
 
     // What each buffer's slot is allocated as (module doc): an export its own storage at exactly its own

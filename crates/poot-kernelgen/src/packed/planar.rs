@@ -207,7 +207,8 @@ impl PlanarPlan {
     /// The `count` logical values `(o, k0 + j)` for `j in 0..count` of one weight row, `k0` a multiple of `count`
     /// and every index below `k_total`: [`Self::emit_factors`] and [`Self::emit_value`] per element, except that
     /// the run shares what its elements share. A scale its elements cannot straddle (a `K` extent that `count`
-    /// divides) is decoded once. A `Float` format whose codes are one unpacked stored element per `K` index
+    /// divides) is decoded once. A `Float` format whose `count` codes lie contiguously along `K` in one stored row
+    /// (unpacked, or packed tightly along `K` in natural lane order with `count` a multiple of `values_per_word`)
     /// reads the whole run as one `count * bits` field (at most 32 bits) and slices it, so the address chain and
     /// the word loads are emitted once per run instead of once per element. It is [`Self::emit_run_load`] then
     /// [`Self::emit_run_decode`].
@@ -223,12 +224,21 @@ impl PlanarPlan {
     }
 
     /// The width in bits of the one field a run of `count` reads whole, or `None` when the run reads each element's
-    /// codes through its own address chain: a `Float` format whose codes are one unpacked stored element per `K`
-    /// index, at most 32 bits for the run.
+    /// codes through its own address chain: a `Float` format whose `count` codes starting at a multiple of `count`
+    /// lie contiguously along `K` in one stored row, at most 32 bits for the run.
     fn run_field_bits(&self, count: usize) -> Option<u32> {
         let codes = self.operands[self.codes];
         let field_bits = codes.bits * count as u32;
-        let sliced = codes.packing.is_none()
+        let contiguous_packing = match codes.packing {
+            None => true,
+            Some(packing) => {
+                packing.axis == Axis::K
+                    && packing.lanes == LaneOrder::Natural
+                    && packing.values_per_word as u32 * codes.bits == packing.word_bytes as u32 * 8
+                    && count.is_multiple_of(packing.values_per_word)
+            }
+        };
+        let sliced = contiguous_packing
             && codes.major == Major::OutMajor
             && codes.grid[1] == Extent::Values(1)
             && field_bits <= 32;
@@ -252,7 +262,7 @@ impl PlanarPlan {
         }
         if let Some(field_bits) = self.run_field_bits(count) {
             let codes = self.operands[self.codes];
-            let addr = self.emit_operand_addr(e, at, &codes, k0);
+            let addr = self.emit_operand_addr_aligned(e, at, &codes, k0, true);
             loaded.push(at.src[self.codes].read_bits(e, addr, field_bits));
         }
         loaded
@@ -398,6 +408,19 @@ impl PlanarPlan {
         operand: &PlanarOperand,
         k: Local,
     ) -> BitAddr {
+        self.emit_operand_addr_aligned(e, at, operand, k, false)
+    }
+
+    /// [`Self::emit_operand_addr`], skipping the intra-word lane remainder when `word_aligned` proves the packed
+    /// coordinate starts at lane 0 (`k` a multiple of `packing.values_per_word`).
+    fn emit_operand_addr_aligned(
+        &self,
+        e: &mut Emit,
+        at: PlanarRow,
+        operand: &PlanarOperand,
+        k: Local,
+        word_aligned: bool,
+    ) -> BitAddr {
         let PlanarRow {
             src,
             o,
@@ -413,13 +436,15 @@ impl PlanarPlan {
         let mut lane = None;
         if let Some(packing) = operand.packing {
             let axis = axis_index(packing.axis);
-            let lane_value = bin(
-                e,
-                Ty::Usize,
-                BinOp::Rem,
-                copy(element[axis]),
-                cu(packing.values_per_word),
-            );
+            let lane_value = (!word_aligned).then(|| {
+                bin(
+                    e,
+                    Ty::Usize,
+                    BinOp::Rem,
+                    copy(element[axis]),
+                    cu(packing.values_per_word),
+                )
+            });
             element[axis] = bin(
                 e,
                 Ty::Usize,
@@ -427,7 +452,7 @@ impl PlanarPlan {
                 copy(element[axis]),
                 cu(packing.values_per_word),
             );
-            lane = Some(emit_lane_order(e, packing.lanes, lane_value));
+            lane = lane_value.map(|lane_value| emit_lane_order(e, packing.lanes, lane_value));
         }
         let out_grid = emit_extent_grid(e, operand.grid[0], out_total, groups_total);
         let k_grid = emit_extent_grid(e, operand.grid[1], k_total, groups_total);

@@ -1,5 +1,6 @@
 use super::build::{
-    POD_GLIBC_TARGET, RUNNER_BIN, build_runner_artifact, build_runner_artifact_for_mode,
+    POD_GLIBC_TARGET, RUNNER_BIN, RunnerBuildShaError, build_runner_artifact,
+    build_runner_artifact_for_mode, verify_runner_build_sha,
 };
 use super::*;
 use crate::cli::{Cli, CloudChoice, Command, RunArgs};
@@ -789,6 +790,128 @@ fn runner_build_args_target_pod_glibc_with_zigbuild_and_fall_back_without() {
         .map(str::to_string)
         .collect();
     assert_eq!(plain_argv, ["build", "--release", "--message-format=json"]);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `build_runner_artifact_for_mode` strips inherited `POOT_BUILD_SHA` and `POOT_CHECKOUT_ROOT` so a
+/// caller's environment cannot collide with a worktree ref build.
+#[test]
+fn runner_build_strips_inherited_build_identity_env_vars() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_temp_dir("runner-strip-env");
+    let runner_dir = dir.join("runner");
+    std::fs::create_dir_all(&runner_dir).unwrap();
+    let manifest = runner_dir.join("Cargo.toml");
+    std::fs::write(&manifest, "").unwrap();
+    let built = dir.join(RUNNER_BIN);
+    std::fs::write(&built, "fresh").unwrap();
+
+    let env_log = dir.join("cargo-env.txt");
+    let script = dir.join("env-recording-cargo");
+    let messages = artifact_message(&manifest, &built);
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             printf 'SHA=%s\\nROOT=%s\\n' \"${{POOT_BUILD_SHA-<unset>}}\" \"${{POOT_CHECKOUT_ROOT-<unset>}}\" > \"{}\"\n\
+             cat <<'JSON'\n{messages}\nJSON\n",
+            env_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Even when `POOT_CHECKOUT_ROOT` is set in the current process (Cargo's `.cargo/config.toml` sets it
+    // for `cargo test`), the spawned cargo command receives neither variable.
+    let got = build_runner_artifact_for_mode(script.to_str().unwrap(), &runner_dir, false).unwrap();
+    assert_eq!(got, built);
+    let logged = std::fs::read_to_string(&env_log).unwrap();
+    assert_eq!(logged, "SHA=<unset>\nROOT=<unset>\n");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `verify_runner_build_sha` refuses stale, dirty-on-clean-ref, and malformed `--version` reports before
+/// a runner binary can be uploaded to a pod.
+#[test]
+fn verify_runner_build_sha_checks_embedded_commit_and_dirty_policy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_temp_dir("runner-verify-sha");
+    let expected = "a".repeat(40);
+    let stale = "b".repeat(40);
+
+    let make_bin = |name: &str, output: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\nprintf '%s\\n' '{output}'\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+
+    let exact_bin = make_bin("exact", &format!("{RUNNER_BIN} {expected}"));
+    assert_eq!(
+        verify_runner_build_sha(&exact_bin, &expected, false).unwrap(),
+        expected
+    );
+
+    let dirty_bin = make_bin("dirty", &format!("{RUNNER_BIN} {expected}-dirty"));
+    assert_eq!(
+        verify_runner_build_sha(&dirty_bin, &expected, true).unwrap(),
+        format!("{expected}-dirty")
+    );
+    let dirty_err = verify_runner_build_sha(&dirty_bin, &expected, false).unwrap_err();
+    assert!(
+        matches!(
+            dirty_err.downcast_ref::<RunnerBuildShaError>(),
+            Some(RunnerBuildShaError::DirtyBuildSha { .. })
+        ),
+        "{dirty_err:#}"
+    );
+    assert!(
+        format!("{dirty_err:#}").contains("dirty build_sha"),
+        "{dirty_err:#}"
+    );
+
+    let stale_bin = make_bin("stale", &format!("{RUNNER_BIN} {stale}"));
+    let stale_err = verify_runner_build_sha(&stale_bin, &expected, true).unwrap_err();
+    assert!(
+        matches!(
+            stale_err.downcast_ref::<RunnerBuildShaError>(),
+            Some(RunnerBuildShaError::StaleBuildSha { .. })
+        ),
+        "{stale_err:#}"
+    );
+    assert!(
+        format!("{stale_err:#}").contains("stale build_sha"),
+        "{stale_err:#}"
+    );
+
+    let malformed_bin = make_bin("malformed", &format!("{RUNNER_BIN} not-a-sha"));
+    let malformed_err = verify_runner_build_sha(&malformed_bin, &expected, true).unwrap_err();
+    assert!(
+        matches!(
+            malformed_err.downcast_ref::<RunnerBuildShaError>(),
+            Some(RunnerBuildShaError::MalformedBuildSha { .. })
+        ),
+        "{malformed_err:#}"
+    );
+    assert!(
+        format!("{malformed_err:#}").contains("malformed build_sha"),
+        "{malformed_err:#}"
+    );
+
+    let bad_bin = make_bin("bad", "something-else 1234");
+    let bad_err = verify_runner_build_sha(&bad_bin, &expected, true).unwrap_err();
+    assert!(
+        matches!(
+            bad_err.downcast_ref::<RunnerBuildShaError>(),
+            Some(RunnerBuildShaError::UnexpectedVersionOutput { .. })
+        ),
+        "{bad_err:#}"
+    );
+    assert!(format!("{bad_err:#}").contains("unexpected"), "{bad_err:#}");
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -255,6 +255,108 @@ class BuildShaTests(unittest.TestCase):
                     self.assertIsNone(embedded)
                     self.assertIn("40 lowercase hex", done.stderr)
 
+    def test_checkout_watches_index_and_packed_refs_without_missing_loose_ref(self):
+        root, head = self.make_checkout()
+        prefix = "cargo:rerun-if-changed="
+
+        done, embedded = self.build(root)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(embedded, head)
+        loose_watches = [line[len(prefix):] for line in done.stdout.splitlines() if line.startswith(prefix)]
+        self.assertTrue(any(Path(p).name == "index" for p in loose_watches), loose_watches)
+
+        git = ["git", "-C", str(root)]
+        run([*git, "pack-refs", "--all"])
+        done, embedded = self.build(root)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(embedded, head)
+        packed_watches = [line[len(prefix):] for line in done.stdout.splitlines() if line.startswith(prefix)]
+        self.assertTrue(any(Path(p).name == "packed-refs" for p in packed_watches), packed_watches)
+        self.assertTrue(any(Path(p).name == "index" for p in packed_watches), packed_watches)
+        # Missing loose ref must not be watched; only existing git/refs anchor + packed-refs are watched.
+        for watched in packed_watches:
+            if not Path(watched).name.endswith(".lock") and Path(watched).name != "runners":
+                self.assertTrue(Path(watched).exists(), f"watched path does not exist: {watched}")
+
+    def test_kache_builds_across_worktrees_packed_refs_and_index_never_return_stale_sha(self):
+        if shutil.which("kache") is None or shutil.which("cargo") is None:
+            self.skipTest("kache and cargo are required for the kache regression test")
+
+        repo_root = Path(__file__).resolve().parents[3]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            kache_dir = work / "kache"
+            main_co = work / "main"
+            for sub in (".cargo", "benchmarks/runners", "crates/poot-build-identity/src", "crates/app/src"):
+                (main_co / sub).mkdir(parents=True)
+            shutil.copy2(repo_root / ".cargo" / "config.toml", main_co / ".cargo" / "config.toml")
+            shutil.copy2(repo_root / "rust-toolchain.toml", main_co / "rust-toolchain.toml")
+            for src in (repo_root / "crates" / "poot-build-identity" / "src").glob("*.rs"):
+                shutil.copy2(src, main_co / "crates" / "poot-build-identity" / "src" / src.name)
+            (main_co / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/poot-build-identity", "crates/app"]\nresolver = "3"\n'
+            )
+            (main_co / "crates/poot-build-identity/Cargo.toml").write_text(
+                '[package]\nname = "poot-build-identity"\nversion = "0.0.0"\nedition = "2024"\n'
+            )
+            (main_co / "crates/app/Cargo.toml").write_text(
+                '[package]\nname = "app"\nversion = "0.0.0"\nedition = "2024"\n'
+                '[dependencies]\npoot-build-identity = { path = "../poot-build-identity" }\n'
+                '[build-dependencies]\npoot-build-identity = { path = "../poot-build-identity" }\n'
+            )
+            (main_co / "crates/app/build.rs").write_text("fn main() { poot_build_identity::emit(); }\n")
+            (main_co / "crates/app/src/main.rs").write_text(
+                'fn main() { println!("{}", poot_build_identity::build_identity!().git_sha); }\n'
+            )
+            (main_co / "benchmarks/runners/name").write_text("main\n")
+            run(["cargo", "generate-lockfile", "-q", "--offline"], cwd=main_co)
+
+            git_cfg = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+            run(["git", "-C", str(main_co), "init", "-q"])
+            run(["git", "-C", str(main_co), "add", "-A"])
+            run(["git", "-C", str(main_co), *git_cfg, "commit", "-q", "-m", "c1"])
+            c1 = run(["git", "-C", str(main_co), "rev-parse", "HEAD"]).stdout.strip()
+
+            def build_sha(co_dir, target_dir):
+                env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k not in ("POOT_BUILD_SHA", "POOT_CHECKOUT_ROOT")
+                }
+                env.update(
+                    KACHE_CACHE_DIR=str(kache_dir),
+                    RUSTC_WRAPPER="kache",
+                    CARGO_TARGET_DIR=str(target_dir),
+                )
+                run(["cargo", "build", "-q", "--offline", "-p", "app"], cwd=co_dir, env=env)
+                return run([str(target_dir / "debug" / "app")]).stdout.strip()
+
+            # 1. Packed branch commit transition under kache (both shared and fresh target dirs).
+            run(["git", "-C", str(main_co), "pack-refs", "--all"])
+            self.assertEqual(build_sha(main_co, work / "t-shared"), c1)
+            run(["git", "-C", str(main_co), *git_cfg, "commit", "--allow-empty", "-q", "-m", "c2"])
+            run(["git", "-C", str(main_co), "pack-refs", "--all"])
+            c2 = run(["git", "-C", str(main_co), "rev-parse", "HEAD"]).stdout.strip()
+            self.assertNotEqual(c1, c2)
+            self.assertEqual(build_sha(main_co, work / "t-fresh-c2"), c2)
+            self.assertEqual(build_sha(main_co, work / "t-shared"), c2)
+
+            # 2. Two linked worktrees at different commits sharing target dir and kache cache.
+            wt1, wt2 = work / "wt1", work / "wt2"
+            run(["git", "-C", str(main_co), "worktree", "add", "-q", "--detach", str(wt1), c1])
+            run(["git", "-C", str(main_co), "worktree", "add", "-q", "--detach", str(wt2), c2])
+            self.assertEqual(build_sha(wt1, work / "t-wt"), c1)
+            self.assertEqual(build_sha(wt2, work / "t-wt"), c2)
+            self.assertEqual(build_sha(wt1, work / "t-wt"), c1)
+
+            # 3. Staged index-only dirty state under kache (working tree matches HEAD, index differs).
+            (main_co / "benchmarks/runners/name").write_text("staged\n")
+            run(["git", "-C", str(main_co), "add", "benchmarks/runners/name"])
+            (main_co / "benchmarks/runners/name").write_text("main\n")
+            self.assertEqual(build_sha(main_co, work / "t-fresh-dirty"), c2 + "-dirty")
+            run(["git", "-C", str(main_co), "reset", "-q", "HEAD", "--", "benchmarks/runners/name"])
+            self.assertEqual(build_sha(main_co, work / "t-fresh-dirty"), c2)
+
 
 if __name__ == "__main__":
     unittest.main()

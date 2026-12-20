@@ -200,6 +200,10 @@ pub struct WgpuContext {
     ahead: RefCell<Vec<wgpu::CommandBuffer>>,
     /// The imported buffers ownership transfers have named since the queue was last drained.
     transferred: RefCell<Vec<wgpu::Buffer>>,
+    /// Staging bytes queued across [`WgpuContext::write_with`] calls and the upload submissions still in
+    /// flight on the device, bounded so multi-tensor loads retire completed staging instead of piling up
+    /// in wgpu's pending writes and lifetime tracker.
+    staging: RefCell<context::transfer::StagingWindow<wgpu::SubmissionIndex>>,
     /// Card 531c: `submit_cached` makes no
     /// per-dispatch sync, so an asserting dispatch's error word is staged here instead of read back
     /// immediately. `WgpuContext::stage_pending_faults` drains this and copies every entry into a small

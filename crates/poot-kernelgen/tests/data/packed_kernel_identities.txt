@@ -403,16 +403,16 @@ E4m3Block128 { scale: E8m0 } | fragment_tiled_narrow_bf16 | f3a9d5063d90817b
 E4m3Block128 { scale: E8m0 } | run_sharing | FactorRun { factor_run: 128 } 8 bits
 E2m1Row32 | row_gather | refused: packed_kernel: E2m1Row32: planar RowGather (only Contraction is admitted for planar storage; no production consumer gathers planar-format rows today)
 E2m1Row32 | gemv0 | 5e8ade8ea78a3a21
-E2m1Row32 | gemv1 | 297098cf8887256b
+E2m1Row32 | gemv1 | e2dabd626bb5f042
 E2m1Row32 | gemv2 | 10f77d49c1251d74
 E2m1Row32 | gemv3 | d1b91c75f2d8ccc2
 E2m1Row32 | gemv0_indexed | f73c7eae716335de
-E2m1Row32 | gemv1_indexed | 9c231a17d88a3b10
-E2m1Row32 | gemv_vec4 | b1aeb6e169e4b594
-E2m1Row32 | register_tiled | 5f16339624334f23
-E2m1Row32 | register_tiled_indexed | 693cd17d2996b81c
-E2m1Row32 | register_tiled_narrow_f16 | 4bb33afc8cf11927
-E2m1Row32 | fragment_tiled_narrow_bf16 | 1380cbf14f39f964
+E2m1Row32 | gemv1_indexed | 729d0c337caa7d7f
+E2m1Row32 | gemv_vec4 | eb1e6aa4e2b6bdf3
+E2m1Row32 | register_tiled | 60a9c4aff9471e44
+E2m1Row32 | register_tiled_indexed | 308733134c8f4012
+E2m1Row32 | register_tiled_narrow_f16 | a467249419ccfeeb
+E2m1Row32 | fragment_tiled_narrow_bf16 | e05842fcab7fab06
 E2m1Row32 | run_sharing | Elementwise 4 bits
 Gptq { groups: Contiguous { size: 128 } } | row_gather | refused: packed_kernel: Gptq { groups: Contiguous { size: 128 } }: planar RowGather (only Contraction is admitted for planar storage; no production consumer gathers planar-format rows today)
 Gptq { groups: Contiguous { size: 128 } } | gemv0 | b1097d6135a4c654

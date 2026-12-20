@@ -434,3 +434,410 @@ fn qwen4_35b_a3b_q6_engram_hosted_and_plans_across_wgpu_vulkan_rocm_and_ptx() {
         long_total as f64 / GIB,
     );
 }
+
+fn workspace_bytes(footprint: &Footprint) -> u64 {
+    footprint
+        .role_bytes(DeviceId(0))
+        .unwrap()
+        .into_iter()
+        .filter(|(role, _)| {
+            matches!(
+                role,
+                BufferRole::Activation | BufferRole::Input | BufferRole::Output | BufferRole::Meta
+            )
+        })
+        .map(|(_, bytes)| bytes)
+        .sum()
+}
+
+/// Planned `decode-curve-large` (`isl = 8192, osl = 128`, `PrefillChunkPolicy::Auto`) GPU workspace for
+/// `Qwen4-35B-A3B-UD-Q6_K_XL` stays under `450 MiB` (`~0.35 GiB`, well under the `0.75 GiB` budget) across
+/// ROCm, PTX, Vulkan, and wgpu because every layer's dead-input GDN/PLE conv-window and SSM state-commit
+/// copy executes inline and shares the untyped activation arena across all 40 layers.
+///
+/// Mutation: pass `allow_inline = false` in `poot_graph_plan::planner::plan_graph`; all 31 `[1, 1024, 8192]`
+/// conv-window roots and 30 `2 MiB` SSM outputs stay pinned until the stage epilogue, driving `workspace_bytes`
+/// back to `1.43 GiB` (`1.34 GiB` on wgpu) and turning the `<= 450 MiB` (`<= 0.75 GiB`) assertion red.
+#[test]
+fn qwen4_35b_a3b_q6_decode_curve_workspace_stays_under_budget_across_backends() {
+    use poot_llm::driver::capacity::{PrefillChunkPolicy, chunk_candidates, fit_prefill_chunk};
+
+    const ISL: usize = 8192;
+    const OSL: usize = 128;
+    const MAX_WORKSPACE_BYTES: u64 = 450 << 20;
+
+    let (handle, _set) = handle();
+    let candidates = chunk_candidates(
+        NonZeroUsize::new(ISL).unwrap(),
+        handle.config().prefill_granule,
+    );
+    let prompts = [ISL];
+    let serving = shapes(&prompts);
+    let targets = [
+        (
+            "ROCm-StrixHalo",
+            target_set(
+                Backend::AmdGcn(AmdArch::gfx1151()),
+                poot_test_util::device_caps::default_caps_for(Backend::AmdGcn(AmdArch::gfx1151())),
+                STRIX_HALO_96_GIB_BYTES,
+            ),
+        ),
+        (
+            "PTX-Sm120",
+            target_set(
+                Backend::Nvptx,
+                poot_test_util::device_caps::ptx_sm120(),
+                STRIX_HALO_96_GIB_BYTES,
+            ),
+        ),
+        (
+            "Vulkan-StrixHalo",
+            target_set(
+                Backend::SpirvVulkan,
+                poot_test_util::device_caps::vulkan_rdna3_igpu(),
+                STRIX_HALO_96_GIB_BYTES,
+            ),
+        ),
+        (
+            "wgpu-StrixHalo",
+            target_set(
+                Backend::SpirvVulkan,
+                poot_test_util::device_caps::wgpu_rdna3_igpu(),
+                STRIX_HALO_96_GIB_BYTES,
+            ),
+        ),
+    ];
+
+    let base_opts = driver_options(ISL, OSL, ISL, DraftPolicy::Off);
+    for (label, tset) in &targets {
+        let obs = || Observation {
+            devices: vec![DeviceObservation {
+                device: DeviceId(0),
+                target: tset.devices()[0].1,
+                pci_address: poot_target::Queried::Unknown,
+                free_bytes: Some(STRIX_HALO_96_GIB_BYTES),
+                held_bytes: 0,
+            }],
+            host: None,
+        };
+        let fitted = fit_prefill_chunk(
+            &handle,
+            tset,
+            poot_graph_plan::DeviceOptions::none_for(tset),
+            obs,
+            &base_opts,
+            &serving,
+            PrefillChunkPolicy::Auto(&candidates),
+        )
+        .unwrap_or_else(|e| panic!("{label}: fit_prefill_chunk failed: {e}"));
+        assert_eq!(
+            fitted.chunk.get(),
+            1024,
+            "{label}: Auto prefill chunk for Qwen4-35B-A3B isl=8192"
+        );
+
+        let fp = fitted.footprint.expect("admitted against a known budget");
+        let ws = workspace_bytes(&fp);
+        let weights = role_bytes(&fp, BufferRole::Weight);
+        let state = role_bytes(&fp, BufferRole::State);
+        eprintln!(
+            "== {label} qwen4-35b-a3b-q6 (isl={ISL}, osl={OSL}, chunk={}): weights={:.3} GiB, state={:.3} GiB, workspace={:.3} GiB ({ws} B)",
+            fitted.chunk,
+            weights as f64 / GIB,
+            state as f64 / GIB,
+            ws as f64 / GIB,
+        );
+        assert!(
+            ws <= MAX_WORKSPACE_BYTES,
+            "{label}: planned workspace {:.3} GiB ({ws} B) exceeds {:.3} GiB budget",
+            ws as f64 / GIB,
+            MAX_WORKSPACE_BYTES as f64 / GIB,
+        );
+    }
+}
+
+fn sparse_qwen3_4b_q4km_handle() -> (Arc<ModelHandle>, poot_test_util::UniqueTempPath) {
+    use poot_load::gguf::GgufValue;
+    use std::os::unix::fs::FileExt;
+
+    struct TensorEntry {
+        name: String,
+        ne: Vec<u64>,
+        ggml_type: u32,
+        offset: u64,
+    }
+
+    const GGML_F32: u32 = 0;
+    const GGML_Q4_K: u32 = 12;
+    const GGML_Q6_K: u32 = 14;
+
+    let tensor_bytes = |ne: &[u64], ggml_type: u32| -> u64 {
+        let elems: u64 = ne.iter().product();
+        match ggml_type {
+            GGML_F32 => elems * 4,
+            GGML_Q4_K => (elems / 256) * 144,
+            GGML_Q6_K => (elems / 256) * 210,
+            other => unreachable!("unexpected ggml_type {other}"),
+        }
+    };
+
+    let mut tensors = Vec::with_capacity(398);
+    let mut offset = 0u64;
+    let mut push = |name: String, ne: Vec<u64>, ggml_type: u32| {
+        offset = offset.next_multiple_of(32);
+        let bytes = tensor_bytes(&ne, ggml_type);
+        tensors.push(TensorEntry {
+            name,
+            ne,
+            ggml_type,
+            offset,
+        });
+        offset += bytes;
+    };
+
+    push("output_norm.weight".into(), vec![2560], GGML_F32);
+    push("token_embd.weight".into(), vec![2560, 151_936], GGML_Q6_K);
+    for l in 0..36u32 {
+        let v_down_ty = if !(4..31).contains(&l) || l.is_multiple_of(3) {
+            GGML_Q6_K
+        } else {
+            GGML_Q4_K
+        };
+        push(
+            format!("blk.{l}.attn_k.weight"),
+            vec![2560, 1024],
+            GGML_Q4_K,
+        );
+        push(format!("blk.{l}.attn_k_norm.weight"), vec![128], GGML_F32);
+        push(format!("blk.{l}.attn_norm.weight"), vec![2560], GGML_F32);
+        push(
+            format!("blk.{l}.attn_output.weight"),
+            vec![4096, 2560],
+            GGML_Q4_K,
+        );
+        push(
+            format!("blk.{l}.attn_q.weight"),
+            vec![2560, 4096],
+            GGML_Q4_K,
+        );
+        push(format!("blk.{l}.attn_q_norm.weight"), vec![128], GGML_F32);
+        push(
+            format!("blk.{l}.attn_v.weight"),
+            vec![2560, 1024],
+            v_down_ty,
+        );
+        push(
+            format!("blk.{l}.ffn_down.weight"),
+            vec![9728, 2560],
+            v_down_ty,
+        );
+        push(
+            format!("blk.{l}.ffn_gate.weight"),
+            vec![2560, 9728],
+            GGML_Q4_K,
+        );
+        push(format!("blk.{l}.ffn_norm.weight"), vec![2560], GGML_F32);
+        push(
+            format!("blk.{l}.ffn_up.weight"),
+            vec![2560, 9728],
+            GGML_Q4_K,
+        );
+    }
+
+    let n = GgufValue::U32;
+    let kvs: Vec<(&str, GgufValue)> = vec![
+        ("general.architecture", GgufValue::Str("qwen3".into())),
+        ("qwen3.block_count", n(36)),
+        ("qwen3.context_length", n(40_960)),
+        ("qwen3.embedding_length", n(2560)),
+        ("qwen3.feed_forward_length", n(9728)),
+        ("qwen3.attention.head_count", n(32)),
+        ("qwen3.attention.head_count_kv", n(8)),
+        ("qwen3.rope.freq_base", GgufValue::F32(1_000_000.0)),
+        (
+            "qwen3.attention.layer_norm_rms_epsilon",
+            GgufValue::F32(1e-6),
+        ),
+        ("qwen3.attention.key_length", n(128)),
+        ("qwen3.attention.value_length", n(128)),
+        ("tokenizer.ggml.model", GgufValue::Str("gpt2".into())),
+        ("tokenizer.ggml.pre", GgufValue::Str("qwen2".into())),
+        (
+            "tokenizer.ggml.tokens",
+            GgufValue::Array(
+                (0..151_936)
+                    .map(|id| GgufValue::Str(format!("t{id}")))
+                    .collect(),
+            ),
+        ),
+        (
+            "tokenizer.ggml.merges",
+            GgufValue::Array(vec![GgufValue::Str("t1 t2".into())]),
+        ),
+        ("tokenizer.ggml.eos_token_id", n(151_645)),
+    ];
+
+    let gstr = |out: &mut Vec<u8>, s: &str| {
+        out.extend((s.len() as u64).to_le_bytes());
+        out.extend(s.as_bytes());
+    };
+    let scalar = |out: &mut Vec<u8>, v: &GgufValue| match v {
+        GgufValue::U32(x) => out.extend(x.to_le_bytes()),
+        GgufValue::F32(x) => out.extend(x.to_le_bytes()),
+        GgufValue::Str(s) => gstr(out, s),
+        other => panic!("{other:?}"),
+    };
+    let tag = |v: &GgufValue| -> u32 {
+        match v {
+            GgufValue::U32(_) => 4,
+            GgufValue::F32(_) => 6,
+            GgufValue::Str(_) => 8,
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut head = b"GGUF".to_vec();
+    head.extend(3u32.to_le_bytes());
+    head.extend((tensors.len() as u64).to_le_bytes());
+    head.extend((kvs.len() as u64).to_le_bytes());
+    for (key, value) in &kvs {
+        gstr(&mut head, key);
+        match value {
+            GgufValue::Array(items) => {
+                head.extend(9u32.to_le_bytes());
+                head.extend(tag(&items[0]).to_le_bytes());
+                head.extend((items.len() as u64).to_le_bytes());
+                items.iter().for_each(|item| scalar(&mut head, item));
+            }
+            other => {
+                head.extend(tag(other).to_le_bytes());
+                scalar(&mut head, other);
+            }
+        }
+    }
+    for t in &tensors {
+        gstr(&mut head, &t.name);
+        head.extend((t.ne.len() as u32).to_le_bytes());
+        t.ne.iter().for_each(|d| head.extend(d.to_le_bytes()));
+        head.extend(t.ggml_type.to_le_bytes());
+        head.extend(t.offset.to_le_bytes());
+    }
+    while !head.len().is_multiple_of(32) {
+        head.push(0);
+    }
+
+    let path = poot_test_util::unique_temp_path("qwen3-4b-q4km.gguf");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = std::fs::File::create(&path).unwrap();
+    file.write_all_at(&head, 0).unwrap();
+    file.set_len(head.len() as u64 + offset.next_multiple_of(32))
+        .unwrap();
+
+    let registry = Registry::builtin().unwrap();
+    let handle = ModelHandle::load(&path, &registry, &LoadOptions::default())
+        .unwrap_or_else(|e| panic!("Qwen3-4B-Q4_K_M sparse header load failed: {e}"));
+    (Arc::new(handle), path)
+}
+
+/// Planned `decode-curve` (`isl = 8192, osl = 128`, `PrefillChunkPolicy::Auto`) footprint for
+/// `Qwen3-4B-Q4_K_M` on Strix Halo ROCm and Vulkan selects `chunk = 512` (`chunk = 1024` on PTX `sm_120`),
+/// keeping `workspace_bytes <= 128 MiB` (`~0.06-0.10 GiB`, well under `0.45 GiB`) and total planned device
+/// allocations `<= 3.70 GiB` (well under `4.55 GiB`).
+#[test]
+fn qwen3_4b_q4km_strix_halo_decode_curve_workspace_and_vram_stay_under_budget() {
+    use poot_llm::driver::capacity::{PrefillChunkPolicy, chunk_candidates, fit_prefill_chunk};
+
+    const ISL: usize = 8192;
+    const OSL: usize = 128;
+    const MAX_WORKSPACE_BYTES: u64 = 128 << 20;
+    const MAX_TOTAL_BYTES: u64 = 3_972_844_748; // 3.70 GiB
+
+    let (handle, _file) = sparse_qwen3_4b_q4km_handle();
+    let candidates = chunk_candidates(
+        NonZeroUsize::new(ISL).unwrap(),
+        handle.config().prefill_granule,
+    );
+    let prompts = [ISL];
+    let serving = shapes(&prompts);
+    let targets = [
+        (
+            "ROCm-StrixHalo",
+            target_set(
+                Backend::AmdGcn(AmdArch::gfx1151()),
+                poot_test_util::device_caps::default_caps_for(Backend::AmdGcn(AmdArch::gfx1151())),
+                STRIX_HALO_96_GIB_BYTES,
+            ),
+            512usize,
+        ),
+        (
+            "Vulkan-StrixHalo",
+            target_set(
+                Backend::SpirvVulkan,
+                poot_test_util::device_caps::vulkan_rdna3_igpu(),
+                STRIX_HALO_96_GIB_BYTES,
+            ),
+            512usize,
+        ),
+        (
+            "PTX-Sm120",
+            target_set(
+                Backend::Nvptx,
+                poot_test_util::device_caps::ptx_sm120(),
+                STRIX_HALO_96_GIB_BYTES,
+            ),
+            1024usize,
+        ),
+    ];
+
+    let base_opts = driver_options(ISL, OSL, ISL, DraftPolicy::Off);
+    for (label, tset, expected_chunk) in &targets {
+        let obs = || Observation {
+            devices: vec![DeviceObservation {
+                device: DeviceId(0),
+                target: tset.devices()[0].1,
+                pci_address: poot_target::Queried::Unknown,
+                free_bytes: Some(STRIX_HALO_96_GIB_BYTES),
+                held_bytes: 0,
+            }],
+            host: None,
+        };
+        let fitted = fit_prefill_chunk(
+            &handle,
+            tset,
+            poot_graph_plan::DeviceOptions::none_for(tset),
+            obs,
+            &base_opts,
+            &serving,
+            PrefillChunkPolicy::Auto(&candidates),
+        )
+        .unwrap_or_else(|e| panic!("{label}: fit_prefill_chunk failed: {e}"));
+        assert_eq!(
+            fitted.chunk.get(),
+            *expected_chunk,
+            "{label}: Auto prefill chunk for Qwen3-4B-Q4_K_M isl=8192"
+        );
+
+        let fp = fitted.footprint.expect("admitted against a known budget");
+        let ws = workspace_bytes(&fp);
+        let total = fp.device_bytes(DeviceId(0)).unwrap();
+        let weights = role_bytes(&fp, BufferRole::Weight);
+        let state = role_bytes(&fp, BufferRole::State);
+        eprintln!(
+            "== {label} qwen3-4b-q4km (isl={ISL}, osl={OSL}, chunk={}): weights={:.3} GiB, state={:.3} GiB, workspace={:.4} GiB ({ws} B), total={:.3} GiB",
+            fitted.chunk,
+            weights as f64 / GIB,
+            state as f64 / GIB,
+            ws as f64 / GIB,
+            total as f64 / GIB,
+        );
+        assert!(
+            ws <= MAX_WORKSPACE_BYTES,
+            "{label}: workspace {:.4} GiB ({ws} B) exceeds 128 MiB budget",
+            ws as f64 / GIB,
+        );
+        assert!(
+            total <= MAX_TOTAL_BYTES,
+            "{label}: total device footprint {:.3} GiB exceeds 3.70 GiB budget",
+            total as f64 / GIB,
+        );
+    }
+}

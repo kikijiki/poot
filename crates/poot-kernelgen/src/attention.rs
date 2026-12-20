@@ -883,6 +883,11 @@ pub(crate) fn attention_body(
     clustered::clustered_body(name, spec, rows, x_groups)
 }
 
+/// Maximum channels per lane [`attention_combine_body`] accumulates simultaneously in registers so one
+/// `0..active` pass shares each split's `exp(m_s - big_m)` across `denominator` and every output channel
+/// without workgroup memory or barriers.
+const COMBINE_REG_MAX_CHANNELS_PER_LANE: usize = 8;
+
 /// The combine stage of split-KV attention (see [`AttentionCombineSpec`]). The launch is one workgroup of
 /// `lanes` threads per row over the same 2-D `x_groups` fold as [`attention_body`]. Parameters: `partials`,
 /// then `out`. A row reduces only the `active` splits its stage one published (the word after the partials of
@@ -909,6 +914,8 @@ pub(crate) fn attention_combine_body(
         dv,
         lanes,
     } = *spec;
+    let per_lane = dv.div_ceil(lanes);
+    let fuse_single_pass = per_lane <= COMBINE_REG_MAX_CHANNELS_PER_LANE;
     let params = vec![
         ld(Ty::Unit, false),
         ld(slice_f32(false), false), // 1 partials
@@ -937,13 +944,19 @@ pub(crate) fn attention_combine_body(
         let active = {
             let count_at = uc(c, BinOp::Add, row, rows * splits * (dv + 2));
             let published = c.let_(Ty::F32, Rvalue::Use(copy(elem(partials, count_at))));
-            c.let_(
+            let raw = c.let_(
                 Ty::Usize,
                 Rvalue::Cast {
                     to: Ty::Usize,
                     operand: local_op(published),
                 },
-            )
+            );
+            let clamped = c.var(Ty::Usize, Rvalue::Use(local_op(raw)));
+            let above = c.bin(Ty::Bool, BinOp::Gt, local_op(clamped), cu(splits));
+            c.if_then(above, |c| {
+                c.assign(Place::local(clamped), Rvalue::Use(cu(splits)));
+            });
+            clamped
         };
         let big_m = c.var(Ty::F32, Rvalue::Use(f32c(f32::NEG_INFINITY)));
         count_to(c, cu(0), local_op(active), 1, |c, s| {
@@ -953,34 +966,98 @@ pub(crate) fn attention_combine_body(
             c.assign(Place::local(big_m), Rvalue::Use(local_op(next)));
         });
         let denominator = c.var(Ty::F32, Rvalue::Use(f32c(0.0)));
-        count_to(c, cu(0), local_op(active), 1, |c, s| {
-            let m_at = split_at(c, s, dv);
-            let w = split_weight(c, partials, m_at, big_m);
-            let l_at = split_at(c, s, dv + 1);
-            let l_s = c.let_(Ty::F32, Rvalue::Use(copy(elem(partials, l_at))));
-            let part = fbin(c, BinOp::Mul, l_s, w);
-            let next = fbin(c, BinOp::Add, denominator, part);
-            c.assign(Place::local(denominator), Rvalue::Use(local_op(next)));
-        });
-        let out_base = uc(c, BinOp::Mul, row, dv);
-        count(c, local_op(lane), dv, lanes, |c, channel| {
-            let acc = c.var(Ty::F32, Rvalue::Use(f32c(0.0)));
+        if fuse_single_pass {
+            let slots: Vec<(
+                poot_kernel_ir::Local,
+                Option<poot_kernel_ir::Local>,
+                poot_kernel_ir::Local,
+            )> = (0..per_lane)
+                .map(|k| {
+                    let base = k * lanes;
+                    let ch = if base == 0 {
+                        lane
+                    } else {
+                        uc(c, BinOp::Add, lane, base)
+                    };
+                    let guard = (base + lanes > dv)
+                        .then(|| c.bin(Ty::Bool, BinOp::Lt, local_op(ch), cu(dv)));
+                    let acc = c.var(Ty::F32, Rvalue::Use(f32c(0.0)));
+                    (ch, guard, acc)
+                })
+                .collect();
             count_to(c, cu(0), local_op(active), 1, |c, s| {
                 let m_at = split_at(c, s, dv);
                 let w = split_weight(c, partials, m_at, big_m);
-                let o_at = {
-                    let start = split_at(c, s, 0);
-                    ubin(c, BinOp::Add, start, channel)
-                };
-                let o_s = c.let_(Ty::F32, Rvalue::Use(copy(elem(partials, o_at))));
-                let part = fbin(c, BinOp::Mul, o_s, w);
-                let next = fbin(c, BinOp::Add, acc, part);
-                c.assign(Place::local(acc), Rvalue::Use(local_op(next)));
+                let l_at = split_at(c, s, dv + 1);
+                let l_s = c.let_(Ty::F32, Rvalue::Use(copy(elem(partials, l_at))));
+                let next_den = c.let_(
+                    Ty::F32,
+                    Rvalue::MulAdd(local_op(l_s), local_op(w), local_op(denominator)),
+                );
+                c.assign(Place::local(denominator), Rvalue::Use(local_op(next_den)));
+                let start = split_at(c, s, 0);
+                for &(ch, guard, acc) in &slots {
+                    let fold_channel = |c: &mut Cfg| {
+                        let o_at = ubin(c, BinOp::Add, start, ch);
+                        let o_s = c.let_(Ty::F32, Rvalue::Use(copy(elem(partials, o_at))));
+                        let next = c.let_(
+                            Ty::F32,
+                            Rvalue::MulAdd(local_op(o_s), local_op(w), local_op(acc)),
+                        );
+                        c.assign(Place::local(acc), Rvalue::Use(local_op(next)));
+                    };
+                    match guard {
+                        None => fold_channel(c),
+                        Some(in_dv) => c.if_then(in_dv, fold_channel),
+                    }
+                }
             });
-            let result = fbin(c, BinOp::Div, acc, denominator);
-            let oi = ubin(c, BinOp::Add, out_base, channel);
-            c.assign(elem(out, oi), Rvalue::Use(local_op(result)));
-        });
+            let out_base = uc(c, BinOp::Mul, row, dv);
+            for &(ch, guard, acc) in &slots {
+                let store_channel = |c: &mut Cfg| {
+                    let result = fbin(c, BinOp::Div, acc, denominator);
+                    let oi = ubin(c, BinOp::Add, out_base, ch);
+                    c.assign(elem(out, oi), Rvalue::Use(local_op(result)));
+                };
+                match guard {
+                    None => store_channel(c),
+                    Some(in_dv) => c.if_then(in_dv, store_channel),
+                }
+            }
+        } else {
+            count_to(c, cu(0), local_op(active), 1, |c, s| {
+                let m_at = split_at(c, s, dv);
+                let w = split_weight(c, partials, m_at, big_m);
+                let l_at = split_at(c, s, dv + 1);
+                let l_s = c.let_(Ty::F32, Rvalue::Use(copy(elem(partials, l_at))));
+                let next = c.let_(
+                    Ty::F32,
+                    Rvalue::MulAdd(local_op(l_s), local_op(w), local_op(denominator)),
+                );
+                c.assign(Place::local(denominator), Rvalue::Use(local_op(next)));
+            });
+            let out_base = uc(c, BinOp::Mul, row, dv);
+            count(c, local_op(lane), dv, lanes, |c, channel| {
+                let acc = c.var(Ty::F32, Rvalue::Use(f32c(0.0)));
+                count_to(c, cu(0), local_op(active), 1, |c, s| {
+                    let m_at = split_at(c, s, dv);
+                    let w = split_weight(c, partials, m_at, big_m);
+                    let o_at = {
+                        let start = split_at(c, s, 0);
+                        ubin(c, BinOp::Add, start, channel)
+                    };
+                    let o_s = c.let_(Ty::F32, Rvalue::Use(copy(elem(partials, o_at))));
+                    let next = c.let_(
+                        Ty::F32,
+                        Rvalue::MulAdd(local_op(o_s), local_op(w), local_op(acc)),
+                    );
+                    c.assign(Place::local(acc), Rvalue::Use(local_op(next)));
+                });
+                let result = fbin(c, BinOp::Div, acc, denominator);
+                let oi = ubin(c, BinOp::Add, out_base, channel);
+                c.assign(elem(out, oi), Rvalue::Use(local_op(result)));
+            });
+        }
     });
     let mut body = c.finish(name);
     body.workgroup_size = [lanes as u32, 1, 1];
@@ -995,15 +1072,13 @@ fn split_weight(
     m_at: poot_kernel_ir::Local,
     big_m: poot_kernel_ir::Local,
 ) -> poot_kernel_ir::Local {
-    let weight = c.var(Ty::F32, Rvalue::Use(f32c(0.0)));
     let m_s = c.let_(Ty::F32, Rvalue::Use(copy(elem(partials, m_at))));
     let seen = c.bin(Ty::Bool, BinOp::Ne, local_op(m_s), f32c(f32::NEG_INFINITY));
-    c.if_then(seen, |c| {
-        let behind = fbin(c, BinOp::Sub, m_s, big_m);
-        let w = exp(c, behind);
-        c.assign(Place::local(weight), Rvalue::Use(local_op(w)));
-    });
-    weight
+    let safe_m = crate::block_top_k::select(c, Ty::F32, seen, local_op(m_s), f32c(0.0));
+    let safe_big = crate::block_top_k::select(c, Ty::F32, seen, local_op(big_m), f32c(0.0));
+    let behind = fbin(c, BinOp::Sub, safe_m, safe_big);
+    let raw = exp(c, behind);
+    crate::block_top_k::select(c, Ty::F32, seen, local_op(raw), f32c(0.0))
 }
 
 /// The score a raw dot product becomes: `dot * scale`, then the softcap `cap * tanh(. / cap)` when asked.

@@ -87,7 +87,17 @@ impl<D: Device> Execution<D> {
                 .acquire(&held.state[home].buffer)
                 .map_err(&on_device)?;
         }
-        for step in &stage.steps {
+        let mut next_inline = 0;
+        for (step_idx, step) in stage.steps.iter().enumerate() {
+            while let Some(inline) = stage.inline_commits.get(next_inline)
+                && inline.at_step == step_idx
+            {
+                let commit = inline.commit;
+                device
+                    .copy(at(commit.src), commit.src_offset, at(commit.dst))
+                    .map_err(&on_device)?;
+                next_inline += 1;
+            }
             let arg = |bound: &Bound| Arg {
                 buffer: at(bound.loc),
                 offset: bound.offset.bytes,
@@ -110,6 +120,13 @@ impl<D: Device> Execution<D> {
                     work: step.work,
                 })
                 .map_err(&on_device)?;
+        }
+        while let Some(inline) = stage.inline_commits.get(next_inline) {
+            let commit = inline.commit;
+            device
+                .copy(at(commit.src), commit.src_offset, at(commit.dst))
+                .map_err(&on_device)?;
+            next_inline += 1;
         }
         // The two-phase commit: the primary output is snapshotted now, after every
         // dispatch has computed its final value but before any commit copy overwrites the buffer it

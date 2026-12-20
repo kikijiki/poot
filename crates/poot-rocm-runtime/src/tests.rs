@@ -1,6 +1,6 @@
 use crate::aql::{
     AQL_PACKET_HEADER_INVALID, AqlRingWriter, DispatchAxis, DispatchGeometry,
-    DispatchGeometryViolation, kernel_dispatch_packet,
+    DispatchGeometryViolation, LiveAqlChunkSink, kernel_dispatch_packet,
 };
 use crate::bindings::{
     HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED,
@@ -2045,12 +2045,13 @@ fn a_prepared_packet_carries_its_launch_with_no_header_and_no_signal() {
     assert_eq!(packet.kernarg_address, kernarg);
 }
 
-/// A synthetic ring of `slots` packets with every header poisoned `0xFFFF`, so a test sees exactly
-/// which slots a writer touched and which it left alone.
+/// A synthetic ring of `slots` free packets initialized the way `hsa_queue_create` and MEC packet
+/// retirement leave free slots (`header: HSA_PACKET_TYPE_INVALID`), with a sentinel `reserved2` word so
+/// a test sees exactly which slots a writer touched and which it left alone.
 fn synthetic_ring(slots: usize) -> Vec<bindings::hsa_kernel_dispatch_packet_t> {
     vec![
         bindings::hsa_kernel_dispatch_packet_t {
-            header: 0xFFFF,
+            header: bindings::HSA_PACKET_TYPE_INVALID,
             setup: 0,
             workgroup_size_x: 0,
             workgroup_size_y: 0,
@@ -2063,16 +2064,17 @@ fn synthetic_ring(slots: usize) -> Vec<bindings::hsa_kernel_dispatch_packet_t> {
             group_segment_size: 0,
             kernel_object: 0,
             kernarg_address: std::ptr::null_mut(),
-            reserved2: 0,
+            reserved2: 0xDEAD_BEEF_CAFE_BABE,
             completion_signal: bindings::hsa_signal_t { handle: 0 },
         };
         slots
     ]
 }
 
-/// Card 617 SC-001 (behavior): the ring writer's `write_body` copies the prepared packet into its slot, adds
-/// the completion signal and leaves the header `INVALID`. Mutation: `write_body` writes the slot with the
-/// header it publishes later.
+/// Card 617 SC-001 (behavior): the ring writer's `write_body` copies the prepared packet body into its
+/// slot, adds the completion signal and leaves the header `INVALID` (`HSA_PACKET_TYPE_INVALID = 1`, never
+/// `0` / `HSA_PACKET_TYPE_VENDOR_SPECIFIC`). Mutation: `write_body` writes the slot with the header it
+/// publishes later (or with `0`).
 #[test]
 fn ring_writer_write_body_copies_the_prepared_packet() {
     let kernel = KernelHandle::for_test(0x1111_2222_3333_4444, 16, 32, 64, &[]);
@@ -2089,15 +2091,17 @@ fn ring_writer_write_body_copies_the_prepared_packet() {
     writer.write_body(0, 1, true);
 
     assert_eq!(
-        ring[1].header, AQL_PACKET_HEADER_INVALID,
-        "body writes must leave the header INVALID until reverse header publication"
+        ring[1].header,
+        bindings::HSA_PACKET_TYPE_INVALID,
+        "body writes must leave the header HSA_PACKET_TYPE_INVALID (1) until reverse header publication"
     );
     assert_eq!(ring[1].kernel_object, kernel.kernel_object());
     assert_eq!(ring[1].grid_size_x, 8);
     assert_eq!(ring[1].kernarg_address, kernarg_address);
+    assert_eq!(ring[1].reserved2, 0);
     assert_eq!(ring[1].completion_signal.handle, 7);
     assert_eq!(
-        ring[0].header, 0xFFFF,
+        ring[0].reserved2, 0xDEAD_BEEF_CAFE_BABE,
         "unrelated slots must stay untouched"
     );
 }
@@ -4752,4 +4756,398 @@ fn a_fault_during_a_successful_synchronize_drain_is_reported_by_ensure_not_poiso
         "post-drain DeviceLost report was not logged: {lines:?}"
     );
     drop(ctx);
+}
+
+/// POOT-1659: KFD/MES evicts and restores a process's user queues across memory unmaps (including
+/// ROCr's asynchronous background scratch-reclaim unmap on an idle sibling queue, or any pinned
+/// staging unlock or pool free), reloading `WPTR` from `amd_queue.write_dispatch_id` before
+/// `ring_doorbell` runs. If `write_body` overwrites a reserved slot's `HSA_PACKET_TYPE_INVALID` (1)
+/// header with `0` (`HSA_PACKET_TYPE_VENDOR_SPECIFIC`), MEC consumes the unpublished slot during
+/// the body-write window and faults with `HSA_STATUS_ERROR_INVALID_PACKET_FORMAT` (`0x1009`) /
+/// `Illegal opcode in command stream`.
+///
+/// Mutation: set `AQL_PACKET_HEADER_INVALID = 0` and overwrite bytes `0..64` in
+/// `AqlRingWriter::write_body`; `ctx.synchronize()` fails with `DeviceLost` (`QueueError 0x1009`).
+#[test]
+fn kfd_queue_restore_between_body_write_and_header_publication_executes_cleanly() {
+    struct EvictAfterBodies<'a> {
+        inner: LiveAqlChunkSink<'a>,
+    }
+
+    impl crate::publication::AqlChunkSink for EvictAfterBodies<'_> {
+        type Error = crate::context::WaitFailure;
+
+        fn reserve(&mut self, packet_count: usize) -> Result<u64, Self::Error> {
+            self.inner.reserve(packet_count)
+        }
+
+        fn wait_for_space(
+            &mut self,
+            write_index: u64,
+            packet_count: usize,
+            queue_size: u64,
+        ) -> Result<(), Self::Error> {
+            self.inner
+                .wait_for_space(write_index, packet_count, queue_size)
+        }
+
+        fn write_body(
+            &mut self,
+            packet_index: usize,
+            slot_index: u64,
+            is_final_packet: bool,
+        ) -> Result<(), Self::Error> {
+            self.inner
+                .write_body(packet_index, slot_index, is_final_packet)?;
+            if is_final_packet {
+                // Opening and closing a sibling `RocmContext` runs KFD queue creation, pinned
+                // staging lock/unlock, an AQL `HSA_PACKET_TYPE_BARRIER_AND` round-trip on the MEC
+                // and queue destruction while this queue's write index is ahead of its read index
+                // and no packet header has been published yet - with zero wall-clock sleep.
+                drop(RocmContext::new().expect("open and close sibling context"));
+            }
+            Ok(())
+        }
+
+        fn fence_bodies(&mut self) {
+            self.inner.fence_bodies();
+        }
+
+        fn publish_header(
+            &mut self,
+            packet_index: usize,
+            slot_index: u64,
+        ) -> Result<(), Self::Error> {
+            self.inner.publish_header(packet_index, slot_index)
+        }
+
+        fn ring_doorbell(&mut self, packet_index: u64) -> Result<(), Self::Error> {
+            self.inner.ring_doorbell(packet_index)
+        }
+    }
+
+    let Some(mut ctx) = open_context_with_wait_bound_or_skip(
+        "kfd_queue_restore_between_body_write_and_header_publication_executes_cleanly",
+        std::time::Duration::from_secs(10),
+    ) else {
+        return;
+    };
+    let body = poot_kernel_ir::fixtures::add_kernel();
+    let (module, compiled) = compile_and_load(&ctx, "add", &body);
+    let add = ctx
+        .lookup_kernel(&module, compiled.entry_point())
+        .expect("lookup add");
+
+    let a = ctx
+        .upload_f32(&[10.0, 20.0, 30.0, 40.0], BufferRole::Input)
+        .expect("upload a");
+    let b = ctx
+        .upload_f32(&[1.0, 2.0, 3.0, 4.0], BufferRole::Input)
+        .expect("upload b");
+    let mid = ctx
+        .allocate_f32(4, BufferRole::Activation)
+        .expect("alloc mid");
+    let out = ctx.allocate_f32(4, BufferRole::Output).expect("alloc out");
+
+    let ka_mid = ctx
+        .bind_kernarg(
+            &add,
+            &[
+                KernargSlot::at_base(&a, 4),
+                KernargSlot::at_base(&b, 4),
+                KernargSlot::at_base(&mid, 4),
+            ],
+        )
+        .expect("bind mid");
+    let ka_out = ctx
+        .bind_kernarg(
+            &add,
+            &[
+                KernargSlot::at_base(&mid, 4),
+                KernargSlot::at_base(&b, 4),
+                KernargSlot::at_base(&out, 4),
+            ],
+        )
+        .expect("bind out");
+
+    let elems = [ElementKind::F32; 3];
+    let mut prev_callback_data: Option<*mut c_void> = None;
+    // Test both leading 2D (`setup = 2`) and leading 1D (`setup = 1`) unpublished batches on a
+    // freshly created queue (before its first doorbell ring, when `doorbell_signal` still holds
+    // ROCr's initial `u64::MAX` sentinel - the exact queue state during `calibrate` at context open
+    // and before the first submission).
+    for leading_grid in [(4, 2, 1), (4, 1, 1)] {
+        assert!(!ctx.is_poisoned(), "context unexpectedly poisoned");
+        let size = ctx.queue_layout().size;
+        let prev_queue = std::mem::replace(&mut ctx.queue, std::ptr::null_mut());
+        // SAFETY: `prev_queue` was drained and idle. Destroying it before creating `fresh_queue`
+        // recycles its KFD doorbell aperture slot, matching sequential context open/close across
+        // test rows in a process.
+        unsafe {
+            check((ctx.hsa.funcs.hsa_queue_destroy)(prev_queue)).expect("destroy previous queue");
+            if let Some(cb) = prev_callback_data.take() {
+                drop(Arc::from_raw(cb.cast::<crate::context::PoisonState>()));
+            }
+        }
+        let callback_data = ctx.timeouts.device_poison().queue_callback_data();
+        let mut fresh_queue: *mut hsa_queue_t = std::ptr::null_mut();
+        // SAFETY: `ctx.gpu_agent` belongs to the initialized runtime; `callback_data` owns one
+        // `Arc<PoisonState>` reference released only after `fresh_queue` is destroyed (or leaked if
+        // a queue error poisons the context and aborts the test).
+        unsafe {
+            check((ctx.hsa.funcs.hsa_queue_create)(
+                ctx.gpu_agent,
+                size,
+                crate::bindings::HSA_QUEUE_TYPE_MULTI,
+                Some(crate::queue::queue_error_callback),
+                callback_data,
+                0,
+                0,
+                &mut fresh_queue,
+            ))
+            .expect("create fresh queue");
+        }
+        prev_callback_data = Some(callback_data);
+        ctx.queue = fresh_queue;
+
+        let p0 = ctx
+            .prepare_dispatch(&add, &ka_mid, &elems, leading_grid, (4, 1, 1))
+            .expect("prepare p0");
+        let p1 = ctx
+            .prepare_dispatch(&add, &ka_out, &elems, (4, 1, 1), (4, 1, 1))
+            .expect("prepare p1");
+        let block = PacketBlock::new([p0, p1]);
+
+        ctx.drain_uploads("test").expect("drain uploads");
+        let mut completion = crate::bindings::hsa_signal_t { handle: 0 };
+        // SAFETY: zero consumers with null list is valid; `completion` is a valid out-pointer.
+        unsafe {
+            check((ctx.hsa.funcs.hsa_signal_create)(
+                1,
+                0,
+                std::ptr::null(),
+                &mut completion,
+            ))
+            .expect("create completion signal");
+        }
+        let q = ctx.queue_layout();
+        let mut sink = EvictAfterBodies {
+            inner: LiveAqlChunkSink {
+                context: &ctx,
+                doorbell: q.doorbell_signal,
+                writer: AqlRingWriter {
+                    packets: block.packets(),
+                    completion,
+                    dispatch_signals: &[],
+                    ring: q.base_address.cast(),
+                },
+            },
+        };
+        let published =
+            crate::publication::publish_chunks(block.len(), u64::from(q.size), &mut sink);
+        ctx.lock_pending().push(PendingSubmission {
+            signal: completion,
+            held: Held {
+                block: Some(block),
+                ..Held::default()
+            },
+        });
+        published.expect("publish chunks across KFD queue restore");
+        ctx.synchronize()
+            .expect("synchronize batch across KFD queue restore");
+
+        let mut got = [0.0f32; 4];
+        ctx.download_f32(&out, &mut got).expect("download out");
+        assert_eq!(got, [12.0, 24.0, 36.0, 48.0], "grid {leading_grid:?}");
+    }
+    assert!(!ctx.is_poisoned(), "context unexpectedly poisoned");
+    drop((ka_mid, ka_out, a, b, mid, out, module, ctx));
+    if let Some(cb) = prev_callback_data.take() {
+        // SAFETY: `drop(..., ctx)` above destroyed the final `fresh_queue` without poison.
+        unsafe {
+            drop(Arc::from_raw(cb.cast::<crate::context::PoisonState>()));
+        }
+    }
+}
+
+/// POOT-1659 (model-free): `AQL_PACKET_HEADER_INVALID` is `HSA_PACKET_TYPE_INVALID` (`1`, never `0` /
+/// `HSA_PACKET_TYPE_VENDOR_SPECIFIC`), `write_body` leaves bytes `0..4` (`header` and `setup`) completely
+/// untouched while copying bytes `4..64`, and `publish_header` atomically publishes the full 32-bit
+/// `header | (setup << 16)` word for both kernel-dispatch and barrier-AND packets.
+///
+/// Mutations:
+/// 1. Set `AQL_PACKET_HEADER_INVALID = 0`; the `HSA_PACKET_TYPE_INVALID` assertion fails.
+/// 2. Copy all 64 bytes (`0..64`) in `write_aql_packet_body`; the pre-publication `setup == 0xBEEF`
+///    sentinel assertion fails.
+/// 3. Store only the 16-bit `header` half in `publish_aql_full_header`; `ring[0].setup` stays
+///    `0xBEEF` instead of `2` (2D) / `3` (3D) and `barrier.reserved0` stays `0xBEEF` instead of `0`.
+#[test]
+fn ring_writer_leaves_full_header_untouched_until_atomic_32bit_publication() {
+    assert_eq!(
+        AQL_PACKET_HEADER_INVALID,
+        crate::bindings::HSA_PACKET_TYPE_INVALID
+    );
+    assert_eq!(AQL_PACKET_HEADER_INVALID, 1);
+
+    let kernel = KernelHandle::for_test(0x1111_2222_3333_4444, 16, 32, 64, &[]);
+    let packet_2d = kernel_dispatch_packet(
+        &kernel,
+        0x80u8 as *mut c_void,
+        DispatchGeometry::new((8, 4, 1), (4, 2, 1)).unwrap(),
+    );
+    let packet_3d = kernel_dispatch_packet(
+        &kernel,
+        0x90u8 as *mut c_void,
+        DispatchGeometry::new((8, 4, 2), (4, 2, 2)).unwrap(),
+    );
+    assert_eq!(packet_2d.header, crate::bindings::HSA_PACKET_TYPE_INVALID);
+    assert_eq!(packet_2d.setup, 2);
+    assert_eq!(packet_3d.setup, 3);
+
+    let mut ring = synthetic_ring(2);
+    ring[0].setup = 0xBEEF;
+    ring[1].setup = 0xCAFE;
+    let packets = [packet_2d, packet_3d];
+    let mut writer = AqlRingWriter {
+        packets: &packets,
+        completion: crate::bindings::hsa_signal_t { handle: 42 },
+        dispatch_signals: &[],
+        ring: ring.as_mut_ptr(),
+    };
+
+    writer.write_body(0, 0, false);
+    writer.write_body(1, 1, true);
+    assert_eq!(ring[0].header, crate::bindings::HSA_PACKET_TYPE_INVALID);
+    assert_eq!(
+        ring[0].setup, 0xBEEF,
+        "write_body must not touch bytes 0..4 before publish_header"
+    );
+    assert_eq!(ring[1].header, crate::bindings::HSA_PACKET_TYPE_INVALID);
+    assert_eq!(
+        ring[1].setup, 0xCAFE,
+        "write_body must not touch bytes 0..4 before publish_header"
+    );
+    assert_eq!((ring[0].grid_size_x, ring[0].grid_size_y), (8, 4));
+    assert_eq!(
+        (
+            ring[1].grid_size_x,
+            ring[1].grid_size_y,
+            ring[1].grid_size_z
+        ),
+        (8, 4, 2)
+    );
+    assert_eq!(ring[1].completion_signal.handle, 42);
+
+    writer.fence_bodies();
+    writer.publish_header(1, 1);
+    writer.publish_header(0, 0);
+    assert_eq!(ring[0].header, crate::aql::dispatch_packet_header(0, 2));
+    assert_eq!(ring[0].setup, 2);
+    assert_eq!(ring[1].header, crate::aql::dispatch_packet_header(1, 2));
+    assert_eq!(ring[1].setup, 3);
+
+    // Barrier-AND helper path used by open-time link calibration.
+    let mut barrier_slot = crate::bindings::hsa_barrier_and_packet_t {
+        header: crate::bindings::HSA_PACKET_TYPE_INVALID,
+        reserved0: 0xBEEF,
+        reserved1: 0x1234_5678,
+        dep_signal: [crate::bindings::hsa_signal_t { handle: 99 }; 5],
+        reserved2: 0xAAAA_BBBB_CCCC_DDDD,
+        completion_signal: crate::bindings::hsa_signal_t { handle: 0 },
+    };
+    let barrier_packet = crate::bindings::hsa_barrier_and_packet_t {
+        header: AQL_PACKET_HEADER_INVALID,
+        reserved0: 0,
+        reserved1: 0,
+        dep_signal: [crate::bindings::hsa_signal_t { handle: 0 }; 5],
+        reserved2: 0,
+        completion_signal: crate::bindings::hsa_signal_t { handle: 77 },
+    };
+    let barrier_header = crate::bindings::HSA_PACKET_TYPE_BARRIER_AND
+        | (1u16 << crate::bindings::HSA_PACKET_HEADER_BARRIER);
+    // SAFETY: `barrier_slot` is a local 64-byte aligned barrier packet.
+    unsafe {
+        crate::aql::write_aql_packet_body(&raw mut barrier_slot, &barrier_packet);
+    }
+    assert_eq!(
+        barrier_slot.header,
+        crate::bindings::HSA_PACKET_TYPE_INVALID
+    );
+    assert_eq!(barrier_slot.reserved0, 0xBEEF);
+    assert_eq!(barrier_slot.reserved1, 0);
+    assert_eq!(barrier_slot.completion_signal.handle, 77);
+    crate::aql::aql_store_fence();
+    // SAFETY: `barrier_slot` body was written and fenced above.
+    unsafe {
+        crate::aql::publish_aql_full_header(&raw mut barrier_slot, barrier_header, 0);
+    }
+    assert_eq!(barrier_slot.header, barrier_header);
+    assert_eq!(barrier_slot.reserved0, 0);
+}
+
+/// POOT-1659 (model-free): `find_kd_offsets` includes `symbol.address() - section.address()` when a
+/// `.kd` kernel descriptor sits after preceding constants in `.rodata`, rather than returning the
+/// start of `.rodata` (which would patch constant bytes instead of `kernel_code_properties`).
+///
+/// Mutation: ignore `s.address() - section.address()` in `find_kd_offsets`; this test gets `0x100`
+/// instead of `0x140` and fails.
+#[test]
+fn find_kd_offsets_adds_symbol_offset_within_section() {
+    let mut elf = vec![0u8; 0x300];
+    // Minimal 64-bit little-endian ELF with `.shstrtab` (idx 1), `.strtab` (idx 2), `.rodata` (idx 3),
+    // and `.symtab` (idx 4), placing `add.kd` at virtual address `0x1040` inside `.rodata` (`sh_addr =
+    // 0x1000`, `sh_offset = 0x100`, `sh_size = 0x80`) -> expected file offset `0x140`.
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // ELFDATA2LSB
+    elf[6] = 1; // EV_CURRENT
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    elf[18..20].copy_from_slice(&224u16.to_le_bytes()); // EM_AMDGPU
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    let shoff: u64 = 0x1c0;
+    elf[40..48].copy_from_slice(&shoff.to_le_bytes());
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    elf[60..62].copy_from_slice(&5u16.to_le_bytes()); // e_shnum
+    elf[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+
+    let shstr = b"\0.shstrtab\0.strtab\0.rodata\0.symtab\0";
+    elf[0x40..0x40 + shstr.len()].copy_from_slice(shstr);
+    let strtab = b"\0add.kd\0";
+    elf[0x80..0x80 + strtab.len()].copy_from_slice(strtab);
+
+    // Elf64_Sym entries at 0x180 (2 entries * 24 bytes = 48 bytes): null sym + `add.kd`.
+    let sym = 0x180 + 24;
+    elf[sym..sym + 4].copy_from_slice(&1u32.to_le_bytes()); // st_name = "add.kd"
+    elf[sym + 4] = 0x11; // STB_GLOBAL | STT_OBJECT
+    elf[sym + 6..sym + 8].copy_from_slice(&3u16.to_le_bytes()); // st_shndx = .rodata (3)
+    elf[sym + 8..sym + 16].copy_from_slice(&0x1040u64.to_le_bytes()); // st_value = 0x1040
+    elf[sym + 16..sym + 24].copy_from_slice(&64u64.to_le_bytes()); // st_size = 64
+
+    let mut write_shdr = |idx: usize,
+                          name: u32,
+                          ty: u32,
+                          addr: u64,
+                          offset: u64,
+                          size: u64,
+                          link: u32,
+                          entsize: u64| {
+        let base = shoff as usize + idx * 64;
+        elf[base..base + 4].copy_from_slice(&name.to_le_bytes());
+        elf[base + 4..base + 8].copy_from_slice(&ty.to_le_bytes());
+        elf[base + 16..base + 24].copy_from_slice(&addr.to_le_bytes());
+        elf[base + 24..base + 32].copy_from_slice(&offset.to_le_bytes());
+        elf[base + 32..base + 40].copy_from_slice(&size.to_le_bytes());
+        elf[base + 40..base + 44].copy_from_slice(&link.to_le_bytes());
+        elf[base + 56..base + 64].copy_from_slice(&entsize.to_le_bytes());
+    };
+    write_shdr(1, 1, 3, 0, 0x40, shstr.len() as u64, 0, 0); // .shstrtab (SHT_STRTAB)
+    write_shdr(2, 11, 3, 0, 0x80, strtab.len() as u64, 0, 0); // .strtab (SHT_STRTAB)
+    write_shdr(3, 19, 1, 0x1000, 0x100, 0x80, 0, 0); // .rodata (SHT_PROGBITS)
+    write_shdr(4, 27, 2, 0, 0x180, 48, 2, 24); // .symtab (SHT_SYMTAB, link = .strtab)
+
+    assert_eq!(
+        crate::hsaco::find_kd_offsets(&elf),
+        vec![("add.kd".to_string(), 0x140)]
+    );
 }
