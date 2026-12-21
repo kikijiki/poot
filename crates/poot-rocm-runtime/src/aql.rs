@@ -226,6 +226,7 @@ impl AqlRingWriter<'_> {
 /// `wait_for_space` proved the packet processor has consumed it) addresses a free slot of the ring.
 pub(crate) struct LiveAqlChunkSink<'a> {
     pub(crate) context: &'a RocmContext,
+    pub(crate) queue: *mut bindings::hsa_queue_t,
     pub(crate) doorbell: bindings::hsa_signal_t,
     pub(crate) writer: AqlRingWriter<'a>,
 }
@@ -236,10 +237,10 @@ impl publication::AqlChunkSink for LiveAqlChunkSink<'_> {
     type Error = WaitFailure;
 
     fn reserve(&mut self, packet_count: usize) -> Result<u64, Self::Error> {
-        // SAFETY: `context.queue` is the context's live queue (a `RocmContext` invariant).
+        // SAFETY: `self.queue` is a live queue owned by `self.context`.
         Ok(unsafe {
             (self.context.hsa.funcs.hsa_queue_add_write_index_acq_rel)(
-                self.context.queue,
+                self.queue,
                 packet_count as u64,
             )
         })
@@ -256,10 +257,9 @@ impl publication::AqlChunkSink for LiveAqlChunkSink<'_> {
         let mut spins: u64 = 0;
         let mut waited = false;
         let outcome = loop {
-            // SAFETY: `context.queue` is the context's live queue (a `RocmContext` invariant).
-            let read_index = unsafe {
-                (self.context.hsa.funcs.hsa_queue_load_read_index_relaxed)(self.context.queue)
-            };
+            // SAFETY: `self.queue` is a live queue owned by `self.context`.
+            let read_index =
+                unsafe { (self.context.hsa.funcs.hsa_queue_load_read_index_relaxed)(self.queue) };
             if write_index + packet_count as u64 - read_index <= queue_size {
                 break Ok(());
             }

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Derive the website's headline numbers from the committed benchmark data, and fail when a stated number drifts.
 
-The claims are the bullet lines of the status page (`website/docs/status.mdx`): both "Known limitations" and
-the benchmark/performance bullets under "Works", "Building now", and "Next". The data is
+The claims live on the status page (`website/docs/status.mdx`) under "Known limitations" and in the
+roadmap cards (`website/src/components/status/roadmap.json`) rendered by `<StatusView />` across
+"Shipped & Verified" (Works), "Building Now" (Building now), and "Next / Planned" (Next). The data is
 `website/src/data/performance.json` (what `perf_page.py` derives from the committed result sets). Nothing here
-edits either file.
+edits those files.
 
 THE PAIRING RULE (the one place it is written down; `benchmarks/README.md` repeats it):
 
@@ -45,7 +46,15 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PERFORMANCE = REPO_ROOT / "website" / "src" / "data" / "performance.json"
 STATUS = REPO_ROOT / "website" / "docs" / "status.mdx"
+ROADMAP = REPO_ROOT / "website" / "src" / "components" / "status" / "roadmap.json"
 GAPS = REPO_ROOT / "benchmarks" / "known-claim-gaps.toml"
+
+# Maps Kanban column ids in `roadmap.json` to the section names in `SECTION_CLAIMS`.
+SECTION_COLUMNS = {
+    "Works": "shipped",
+    "Building now": "building",
+    "Next": "next",
+}
 
 # (framework, backend) -> pair key: the page's BACKEND_PAIRS.
 PAIRS = {
@@ -381,25 +390,48 @@ def run(performance, limitations, gaps):
     return checks, failures
 
 
-def run_page(performance, page_text, gaps):
-    """Return `(checks, failures)` over the entire status page: `## Known limitations` plus benchmark and
-    performance claims in `## Works`, `## Building now`, and `## Next`."""
+def roadmap_section_bullets(roadmap, heading):
+    """The roadmap cards for `heading` formatted as markdown bullets, matching `SECTION_CLAIMS`."""
+    col = SECTION_COLUMNS[heading]
+    cards = [c for c in roadmap.get("kanbanCards", []) if c.get("col") == col]
+    if not cards:
+        raise SystemExit(f"the status roadmap holds no cards in column {col!r} ({heading!r})")
+    return [f"**[{c['title']}]({c['doc']})** - {c['line']}" for c in cards], cards
+
+
+def run_page(performance, page_text, gaps, roadmap=None):
+    """Return `(checks, failures)` over the entire status page: `## Known limitations` in `status.mdx`
+    plus benchmark and performance claims rendered by `<StatusView />` from `roadmap.json`."""
     cs = cells(performance)
     limitations = limitations_from_page(page_text)
     checks, failures, used = _evaluate_claims(CLAIMS, limitations, cs, performance, gaps, "limitation")
     for line in limitations:
         if line not in used and re.search(r"\d|\b(" + "|".join(NUMBER_WORDS) + r")\b", line):
             failures.append(f"a limitation states a number no claim derives: {line!r}")
-    for heading, section_claims in SECTION_CLAIMS.items():
-        bullets = section_bullets(page_text, heading)
-        sec_checks, sec_failures, sec_used = _evaluate_claims(
-            section_claims, bullets, cs, performance, gaps, f"{heading!r}"
-        )
-        checks.extend(sec_checks)
-        failures.extend(sec_failures)
-        for line in bullets:
-            if line not in sec_used and "(/docs/performance)" in line and _PERF_CLAIM_RE.search(line):
-                failures.append(f"a {heading!r} performance bullet states a claim no derivation covers: {line!r}")
+
+    if roadmap is None:
+        roadmap = json.loads(ROADMAP.read_text())
+
+    if "<StatusView" not in page_text:
+        failures.append("the status page does not render <StatusView /> (roadmap claims would not be visible)")
+    else:
+        for heading, section_claims in SECTION_CLAIMS.items():
+            bullets, cards = roadmap_section_bullets(roadmap, heading)
+            sec_checks, sec_failures, sec_used = _evaluate_claims(
+                section_claims, bullets, cs, performance, gaps, f"{heading!r}"
+            )
+            checks.extend(sec_checks)
+            failures.extend(sec_failures)
+            for line, card in zip(bullets, cards):
+                if line not in sec_used and "(/docs/performance)" in line and _PERF_CLAIM_RE.search(line):
+                    failures.append(f"a {heading!r} performance bullet states a claim no derivation covers: {line!r}")
+                if card.get("doc") == "/docs/performance":
+                    for meta_field in ("badge", "scopeTag"):
+                        meta_val = str(card.get(meta_field, ""))
+                        if _PERF_CLAIM_RE.search(meta_val):
+                            failures.append(
+                                f"a {heading!r} performance card {meta_field!r} states an uncovered number or claim: {meta_val!r}"
+                            )
     known = {c.claim for c in checks}
     failures += [f"known-claim-gaps.toml declares {name!r}, which no claim produces" for name in gaps if name not in known]
     return checks, failures
@@ -407,7 +439,8 @@ def run_page(performance, page_text, gaps):
 
 def main(argv):
     performance = json.loads(PERFORMANCE.read_text())
-    checks, failures = run_page(performance, STATUS.read_text(), load_gaps())
+    roadmap = json.loads(ROADMAP.read_text())
+    checks, failures = run_page(performance, STATUS.read_text(), load_gaps(), roadmap=roadmap)
     if "--list" in argv:
         for c in checks:
             status = "reproduces" if c.reproduces else "DOES NOT REPRODUCE"

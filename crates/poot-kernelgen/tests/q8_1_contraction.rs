@@ -15,7 +15,7 @@ use poot_graph_ir::{
     TensorType, packed_source_constants, q8_1_row_words,
 };
 use poot_kernel_ir::interp::{Buffer, run, run_with_lane_map};
-use poot_kernel_ir::{BinOp, LaneMap, Ty};
+use poot_kernel_ir::{BinOp, LaneMap, Place, Rvalue, Statement, Terminator, Ty};
 use poot_kernelgen as kg;
 use poot_quant::{PackedComponentRef, PackedPayload, PackedStack, SourceRole, WeightFormat};
 use poot_target::{AmdArch, DeviceCaps, FragmentDtype, RoundingConversions};
@@ -1306,5 +1306,463 @@ fn sc005_amdgcn_gfx1151_real_q8_1_bodies_compile_to_wmma_iu8_and_sudot4() {
             !dot_isa.contains("sdot4"),
             "{format:?}: unexpected sdot4 in ISA"
         );
+    }
+}
+
+/// Structural IR verification for tiled `Q8_1` packed contractions:
+/// - At most 2 `Terminator::Barrier`s in the entire body (8x barrier reduction per 256-elem block).
+/// - `W_LDS_ARRAY` stays at raw packed block footprint (`<= 148 B / 256` for `Q4_K`, `SC-001`),
+///   while `A_CODES_LDS_ARRAY` and `A_META_LDS_ARRAY` hold all `n_sub` sub-blocks.
+/// - 128-bit `Rvalue::VectorLoad { align_bytes: 16 }` (`Ty::Vec { lanes: 4 }`) is emitted for both
+///   `A_CODES` (param 1) and 16-byte-aligned `Q4_K` `W` (param 2).
+/// - Unrolled bodies across `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0` at 256-lane `64x128` /
+///   `128x64` fit well within `CompileLimits::STANDARD` body limits.
+///
+/// Mutation: revert `packed_q8_1_tiled_body` to staging 1 sub-block per barrier or scalar loads;
+/// the barrier count, LDS size, or VectorLoad assertions fail.
+#[test]
+fn tiled_q8_1_ir_has_two_barriers_vec4_loads_and_fits_standard_limits() {
+    let caps = DeviceCaps::rocm_default();
+    let schedules = [
+        kg::Q8_1Schedule::IntMma {
+            waves_m: 4,
+            waves_n: 2,
+            frag_rows: 2,
+            frag_cols: 2,
+            layout: LaneMap::NvptxM16N8K16,
+        },
+        kg::Q8_1Schedule::IntMma {
+            waves_m: 2,
+            waves_n: 4,
+            frag_rows: 2,
+            frag_cols: 2,
+            layout: LaneMap::NvptxM16N8K16,
+        },
+        kg::Q8_1Schedule::IntMma {
+            waves_m: 4,
+            waves_n: 2,
+            frag_rows: 2,
+            frag_cols: 2,
+            layout: LaneMap::Rdna3,
+        },
+        kg::Q8_1Schedule::IntMma {
+            waves_m: 2,
+            waves_n: 4,
+            frag_rows: 2,
+            frag_cols: 2,
+            layout: LaneMap::Rdna3,
+        },
+    ];
+
+    for format in all_11_int_block_formats() {
+        let poot_quant::OperandStorage::Blocks(block_layout) = format.descriptor().storage else {
+            unreachable!();
+        };
+        let n_sub = block_layout.values / 32;
+        for sched in schedules {
+            let (edge_m, edge_n) = sched.output_tile();
+            let req = kg::KernelRequest::Contraction(kg::ContractionSpec::PackedQ8_1(
+                kg::PackedQ8_1Contraction {
+                    format,
+                    rows: kg::PackedRows::Blocks,
+                    schedule: sched,
+                    epilogue: None,
+                    grid: [sched.workgroup_lanes() as u32, 1, 1],
+                    meta: vec![256, 128, 128, 1, 0, 1],
+                },
+            ));
+            let body = kg::generate(&req, &caps, &limits()).unwrap().body;
+
+            let barrier_count = body
+                .blocks
+                .iter()
+                .filter(|b| matches!(b.terminator, Terminator::Barrier { .. }))
+                .count();
+            assert!(
+                barrier_count <= 2,
+                "{format:?}/{sched:?}: expected <= 2 barriers, got {barrier_count}"
+            );
+            assert_eq!(
+                barrier_count, 2,
+                "{format:?}/{sched:?}: expected exactly 2 barriers in wb loop"
+            );
+
+            assert_eq!(body.workgroup_locals.len(), 3);
+            assert_eq!(body.workgroup_locals[1].len as usize, n_sub * edge_m * 8);
+            assert_eq!(body.workgroup_locals[2].len as usize, n_sub * edge_m * 2);
+            let total_lds = body
+                .workgroup_locals
+                .iter()
+                .map(|l| l.len as usize * 4)
+                .sum::<usize>();
+            assert_eq!(total_lds, sched.lds_bytes(format).unwrap());
+
+            let mut a_vec4_loads = 0usize;
+            let mut w_vec4_loads = 0usize;
+            for block in &body.blocks {
+                for stmt in &block.statements {
+                    if let Statement::Assign(
+                        Place {
+                            local: dst,
+                            projection,
+                        },
+                        Rvalue::VectorLoad {
+                            place,
+                            align_bytes: 16,
+                        },
+                    ) = stmt
+                        && projection.is_empty()
+                        && matches!(body.locals[dst.index as usize].ty, Ty::Vec { lanes: 4, .. })
+                    {
+                        if place.local.index == 1 {
+                            a_vec4_loads += 1;
+                        } else if place.local.index == 2 {
+                            w_vec4_loads += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                a_vec4_loads > 0,
+                "{format:?}/{sched:?}: expected 128-bit VectorLoad for A_CODES"
+            );
+            if format == WeightFormat::Q4_K || format == WeightFormat::Q5_K {
+                assert!(
+                    w_vec4_loads > 0,
+                    "{format:?}/{sched:?}: expected 128-bit VectorLoad for 16-byte-aligned W"
+                );
+            }
+            if format == WeightFormat::Q4_K {
+                let w_lds_bytes = body.workgroup_locals[0].len as usize * 4;
+                assert!(
+                    w_lds_bytes <= edge_n * 148,
+                    "SC-001: Q4_K W_LDS_ARRAY {w_lds_bytes} exceeds edge_n * 148"
+                );
+            }
+        }
+    }
+}
+
+/// NVPTX `sm_120` codegen audit for 256-lane `IntMma` `Q4_K` and `Q2_K`:
+/// - Zero `div.u64` and zero `rem.u64` anywhere in the emitted PTX.
+/// - `ld.global.v4` emitted for 128-bit activation and `Q4_K` weight staging.
+/// - At most 2 `bar.sync` instructions.
+/// - Emits `mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32` and `ldmatrix.sync.aligned.m8n8.x2.shared.b16`.
+///
+/// Mutation: leave `emit_setup` or `emit_unpack_s8x4_from_lds` on 64-bit `Ty::Usize` `Div`/`Rem`, or
+/// revert `VectorLoad` to scalar loads; `div.u64`/`rem.u64` or `ld.global.v4` assertion fails.
+#[test]
+fn nvptx_sm120_q8_1_int_mma_has_zero_64bit_div_rem_and_emits_vec4_loads() {
+    require_tools(&["llc", "opt"]);
+    let dir = out_dir("sm120-audit");
+    let caps = DeviceCaps::ptx_default();
+
+    for (tag, sched) in [
+        (
+            "64x128",
+            kg::Q8_1Schedule::IntMma {
+                waves_m: 2,
+                waves_n: 4,
+                frag_rows: 2,
+                frag_cols: 2,
+                layout: LaneMap::NvptxM16N8K16,
+            },
+        ),
+        (
+            "128x64",
+            kg::Q8_1Schedule::IntMma {
+                waves_m: 4,
+                waves_n: 2,
+                frag_rows: 2,
+                frag_cols: 2,
+                layout: LaneMap::NvptxM16N8K16,
+            },
+        ),
+    ] {
+        for format in [WeightFormat::Q4_K, WeightFormat::Q2_K] {
+            let body = kg::generate(
+                &kg::KernelRequest::Contraction(kg::ContractionSpec::PackedQ8_1(
+                    kg::PackedQ8_1Contraction {
+                        format,
+                        rows: kg::PackedRows::Blocks,
+                        schedule: sched,
+                        epilogue: None,
+                        grid: [sched.workgroup_lanes() as u32, 1, 1],
+                        meta: vec![256, 128, 128, 1, 0, 1],
+                    },
+                )),
+                &caps,
+                &limits(),
+            )
+            .unwrap()
+            .body;
+
+            let ir = emit_llvm_ir(&body, CodegenTarget::Nvptx).expect("emit NVPTX LLVM IR");
+            let ll_path = dir.join(format!("mma_{format:?}_{tag}.ll"));
+            let opt_path = dir.join(format!("mma_{format:?}_{tag}_opt.ll"));
+            let ptx_path = dir.join(format!("mma_{format:?}_{tag}_sm120.ptx"));
+            std::fs::write(&ll_path, &ir).unwrap();
+
+            let opt_out = Command::new("opt")
+                .args(["-passes=default<O3>", "-S"])
+                .arg(&ll_path)
+                .arg("-o")
+                .arg(&opt_path)
+                .output()
+                .unwrap();
+            assert!(
+                opt_out.status.success(),
+                "opt failed:\n{}",
+                String::from_utf8_lossy(&opt_out.stderr)
+            );
+
+            let llc_out = Command::new("llc")
+                .args(["-march=nvptx64", "-mcpu=sm_120", "-O3"])
+                .arg(&opt_path)
+                .arg("-o")
+                .arg(&ptx_path)
+                .output()
+                .unwrap();
+            assert!(
+                llc_out.status.success(),
+                "llc sm_120 failed:\n{}",
+                String::from_utf8_lossy(&llc_out.stderr)
+            );
+
+            let ptx = std::fs::read_to_string(&ptx_path).unwrap();
+            let div64 = ptx.matches("div.u64").count() + ptx.matches("div.s64").count();
+            let rem64 = ptx.matches("rem.u64").count() + ptx.matches("rem.s64").count();
+            let v4_loads = ptx.matches("ld.global.v4").count();
+            let v2_b64_loads = ptx.matches("ld.global.v2.b64").count();
+            let loads_128 = v4_loads + v2_b64_loads;
+            let bar_syncs = ptx.matches("bar.sync").count();
+            let mmas = ptx
+                .matches("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32")
+                .count();
+            eprintln!(
+                "sm_120 {format:?} {tag}: div64={div64} rem64={rem64} ld.global.v4={v4_loads} ld.global.v2.b64={v2_b64_loads} bar.sync={bar_syncs} mma.s8={mmas}"
+            );
+            assert_eq!(
+                div64, 0,
+                "{format:?} {tag}: unexpected 64-bit div in sm_120 PTX"
+            );
+            assert_eq!(
+                rem64, 0,
+                "{format:?} {tag}: unexpected 64-bit rem in sm_120 PTX"
+            );
+            assert!(
+                loads_128 > 0,
+                "{format:?} {tag}: expected 128-bit global loads (ld.global.v4 / ld.global.v2.b64) in sm_120 PTX"
+            );
+            if format == WeightFormat::Q4_K {
+                assert!(
+                    v4_loads > 0,
+                    "{format:?} {tag}: expected ld.global.v4 for Q4_K weights in sm_120 PTX"
+                );
+            }
+            assert!(
+                bar_syncs <= 2,
+                "{format:?} {tag}: expected <= 2 bar.sync in sm_120 PTX, got {bar_syncs}"
+            );
+            assert!(mmas > 0, "{format:?} {tag}: missing mma.s8 in sm_120 PTX");
+            assert!(
+                ptx.contains("ldmatrix.sync.aligned.m8n8.x2.shared.b16"),
+                "{format:?} {tag}: missing ldmatrix in sm_120 PTX"
+            );
+        }
+    }
+}
+
+/// AMDGCN `gfx1151` register-spill audit for 256-lane `128x64` and `64x128` `IntMma` across
+/// `Q4_K`, `Q6_K`, and `Q2_K`: asserts `0` VGPR spills and `private_segment_fixed_size == 0`.
+///
+/// Mutation: increase per-lane accumulators past the register file; `vgpr_spill_count` or
+/// `private_segment_fixed_size` becomes non-zero and fails this test.
+#[test]
+fn amdgcn_gfx1151_256_lane_q8_1_int_mma_has_zero_vgpr_spills() {
+    let clang = require_amd_clang();
+    let readelf = clang.parent().unwrap().join("llvm-readelf");
+    assert!(readelf.exists(), "llvm-readelf missing next to amd-clang");
+    let dir = out_dir("gfx1151-spill-audit");
+    let gfx1151 = CodegenTarget::AmdGcn(AmdArch::gfx1151());
+    let mut caps = DeviceCaps::rocm_default();
+    caps.rounding_conversions = RoundingConversions::F16;
+
+    for (tag, sched) in [
+        (
+            "128x64",
+            kg::Q8_1Schedule::IntMma {
+                waves_m: 4,
+                waves_n: 2,
+                frag_rows: 2,
+                frag_cols: 2,
+                layout: LaneMap::Rdna3,
+            },
+        ),
+        (
+            "64x128",
+            kg::Q8_1Schedule::IntMma {
+                waves_m: 2,
+                waves_n: 4,
+                frag_rows: 2,
+                frag_cols: 2,
+                layout: LaneMap::Rdna3,
+            },
+        ),
+    ] {
+        for format in all_11_int_block_formats().into_iter().filter(|f| {
+            matches!(
+                f,
+                WeightFormat::Q4_K | WeightFormat::Q6_K | WeightFormat::Q2_K
+            )
+        }) {
+            let body = kg::generate(
+                &kg::KernelRequest::Contraction(kg::ContractionSpec::PackedQ8_1(
+                    kg::PackedQ8_1Contraction {
+                        format,
+                        rows: kg::PackedRows::Blocks,
+                        schedule: sched,
+                        epilogue: None,
+                        grid: [sched.workgroup_lanes() as u32, 1, 1],
+                        meta: vec![256, 128, 128, 1, 0, 1],
+                    },
+                )),
+                &caps,
+                &limits(),
+            )
+            .unwrap()
+            .body;
+            let hsaco = artifact_path(&dir, &format!("mma_{format:?}_{tag}"), gfx1151);
+            compile(&body, gfx1151, &hsaco).expect("gfx1151 256-lane IntMma compile");
+
+            let notes_out = Command::new(&readelf)
+                .args(["--notes"])
+                .arg(&hsaco)
+                .output()
+                .unwrap();
+            assert!(notes_out.status.success(), "llvm-readelf --notes failed");
+            let notes = String::from_utf8_lossy(&notes_out.stdout);
+            let field = |name: &str| -> u32 {
+                notes
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix(name))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or_else(|| panic!("missing {name} in notes:\n{notes}"))
+            };
+            let vgprs = field(".vgpr_count:");
+            let sgprs = field(".sgpr_count:");
+            let vgpr_spills = field(".vgpr_spill_count:");
+            let priv_bytes = field(".private_segment_fixed_size:");
+            eprintln!(
+                "gfx1151 {format:?} {tag}: vgprs={vgprs} sgprs={sgprs} vgpr_spill_count={vgpr_spills} private_segment_fixed_size={priv_bytes}"
+            );
+            assert_eq!(
+                vgpr_spills, 0,
+                "{format:?} {tag}: spilled {vgpr_spills} VGPRs (total {vgprs})"
+            );
+            assert_eq!(
+                priv_bytes, 0,
+                "{format:?} {tag}: non-zero private_segment_fixed_size={priv_bytes}"
+            );
+        }
+    }
+}
+
+/// 256-lane `IntMma` schedules (`128x64` and `64x128`) match `poot-eval` on non-tile-multiple
+/// shapes across both `NvptxM16N8K16` and `Rdna3`, and `choose_schedule` selects a 256-lane tile
+/// on large prefill shapes (`M = 512, N = 4096, K = 2560`).
+#[test]
+fn eight_warp_256_lane_int_mma_matches_eval_and_is_selected_for_large_prefill() {
+    let mut rocm_caps = DeviceCaps::rocm_default();
+    rocm_caps.matrix_units =
+        poot_target::Queried::Known(poot_target::MatrixUnits::amd("gfx1151", 32));
+    rocm_caps.register_file = AmdArch::gfx1151().register_file();
+    rocm_caps.subgroup = poot_target::Queried::Known(poot_target::SubgroupSupport::Present {
+        min_size: 32,
+        max_size: 32,
+    });
+    rocm_caps.compute_units = poot_target::Queried::Known(40);
+    rocm_caps.lds_bytes = 65_536;
+
+    let shape = kg::Q8_1Shape {
+        format: WeightFormat::Q4_K,
+        blocks: 1,
+        m_per_block: 512,
+        out_per_block: 4096,
+        k: 2560,
+        rows: kg::TiledRows::Dense,
+    };
+    let chosen = shape
+        .choose_schedule(&rocm_caps)
+        .expect("schedule must exist");
+    assert_eq!(
+        chosen.workgroup_lanes(),
+        256,
+        "large prefill on gfx1151 must choose a 256-lane 8-warp IntMma tile, got {chosen:?}"
+    );
+    assert_eq!(chosen.output_tile(), (64, 128));
+
+    // Also verify sm_120 (48 KiB default LDS) selects 256-lane 64x128.
+    let mut sm120_caps = DeviceCaps::ptx_default();
+    sm120_caps.matrix_units =
+        poot_target::Queried::Known(poot_target::MatrixUnits::nvidia((12, 0)));
+    sm120_caps.compute_units = poot_target::Queried::Known(188);
+    sm120_caps.subgroup = poot_target::Queried::Known(poot_target::SubgroupSupport::Present {
+        min_size: 32,
+        max_size: 32,
+    });
+    let sm120_chosen = shape
+        .choose_schedule(&sm120_caps)
+        .expect("sm_120 schedule must exist");
+    assert_eq!(sm120_chosen.workgroup_lanes(), 256);
+    assert_eq!(sm120_chosen.output_tile(), (64, 128));
+
+    // Verify 256-lane `64x128` and `128x64` interpreter parity on a non-tile-multiple shape.
+    let (m, n, k) = (9usize, 21usize, 256usize);
+    let x = HostTensor::f32(vec![m, k], fill_f32(m * k, 0x9999, 1.4));
+    let qx = run_quantize_q8_1_interp(&rocm_caps, &x);
+    for (idx, format) in all_11_int_block_formats()
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f,
+                WeightFormat::Q4_K | WeightFormat::Q2_K | WeightFormat::Q6_K
+            )
+        })
+        .enumerate()
+    {
+        let payload = make_payload(format, n, k, 4100 + idx as u64);
+        let want = eval_q8_1_blocks(&payload, x.clone(), 1);
+        for sched in [
+            kg::Q8_1Schedule::IntMma {
+                waves_m: 2,
+                waves_n: 4,
+                frag_rows: 2,
+                frag_cols: 2,
+                layout: LaneMap::NvptxM16N8K16,
+            },
+            kg::Q8_1Schedule::IntMma {
+                waves_m: 4,
+                waves_n: 2,
+                frag_rows: 2,
+                frag_cols: 2,
+                layout: LaneMap::Rdna3,
+            },
+        ] {
+            let got = run_packed_q8_1_interp(PackedRunArgs {
+                caps: &rocm_caps,
+                schedule: sched,
+                payload: &payload,
+                qx: &qx,
+                blocks: 1,
+                m,
+                n,
+                k,
+                split_k: 1,
+                epilogue: None,
+                extra_buffers: &[],
+            });
+            assert_q8_1_close(&format!("{format:?}/{sched:?}"), &got, &want);
+        }
     }
 }

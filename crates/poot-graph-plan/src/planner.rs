@@ -254,8 +254,8 @@ pub use choice::NoDispatch;
 pub(crate) use choice::PlannedDispatch;
 pub use choice::{AieSchedule, KernelChoice, Planned};
 pub(crate) use gemv_geometry::{
-    dense_sibling_combined_launch, dense_sibling_separate_launch, packed_sibling_combined_geometry,
-    packed_sibling_separate_geometry,
+    GemvSite, dense_sibling_combined_launch, dense_sibling_separate_launch,
+    packed_sibling_combined_geometry, packed_sibling_separate_geometry,
 };
 pub(crate) use matmul::epilogue_head_lowers;
 pub(crate) use moe::grouping_candidate;

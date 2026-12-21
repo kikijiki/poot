@@ -2202,3 +2202,62 @@ fn non_packed_ops_reject_quantized_activation_precision() {
         Err(ShapeError::SiblingContractionPrecision { actual: q8_1 })
     );
 }
+
+#[test]
+fn packed_indexed_sibling_contraction_infer_checks_shapes_ids_and_precision() {
+    let experts = 4usize;
+    let m = 4usize;
+    let desc =
+        poot_quant::PackedWeight::try_new(poot_quant::WeightFormat::E2m1Row32, [32, 64]).unwrap();
+    let kind = SiblingKind::PackedIndexed {
+        descriptors: vec![desc, desc],
+        experts,
+    };
+    let region = FusedRegion {
+        n_inputs: 2,
+        steps: vec![FusedStep {
+            op: FusedOp::Binary(ElementwiseBinOp::Mul),
+            inputs: vec![
+                FusedOperand::Local(LocalId::new(0)),
+                FusedOperand::Local(LocalId::new(1)),
+            ],
+        }],
+        output: LocalId::new(2),
+        pack: Vec::new(),
+    };
+    let op = OpKind::SiblingContraction {
+        kind: kind.clone(),
+        output: SiblingOutput::Combined {
+            siblings: 2,
+            region: region.clone(),
+        },
+        precision: OperandPrecision::Exact,
+    };
+
+    // Operands: [activation [M, K], W_0 carriers.., W_1 carriers.., ids [M]].
+    let mut ins = vec![f(&[m, 64])];
+    for _ in 0..2 {
+        for role in desc.sources() {
+            ins.push(crate::packed_stack_source_type(desc, experts, role));
+        }
+    }
+    ins.push(TensorType::new(vec![m], DType::I32));
+    assert_eq!(kind.head_operands(2), 6);
+    assert_eq!(kind.ids_operand(2), Some(5));
+    assert_eq!(op.infer(&ins), Ok(f(&[m, 32])));
+
+    // Rejects non-Exact precision (Q8_1).
+    let q8_1 = OperandPrecision::QuantizedActivation(crate::ActivationQuant::Q8_1);
+    let bad_prec = OpKind::SiblingContraction {
+        kind,
+        output: SiblingOutput::Combined {
+            siblings: 2,
+            region,
+        },
+        precision: q8_1,
+    };
+    assert_eq!(
+        bad_prec.infer(&ins),
+        Err(ShapeError::SiblingContractionPrecision { actual: q8_1 })
+    );
+}

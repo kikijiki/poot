@@ -23,7 +23,7 @@ use super::gemv::{
 };
 use super::{GemvActivation, Schedule, StagedWeight};
 use crate::KernelGenError;
-use crate::emit::{Emit, bin, copy, cu, emit_read_meta};
+use crate::emit::{Emit, bin, c32, copy, cu, emit_read_meta};
 use crate::helpers::{Alloc, WeightLane, elem, guard, ld, local, slice_dtype, slice_f32};
 use crate::packed::{PackedSiblingPlan, PackedSiblingReader};
 
@@ -36,6 +36,16 @@ pub enum SiblingGemvWeights {
     Dense(BufferStorage),
     /// Each sibling has its own resident packed weight source buffer(s) in `WeightFormat`.
     Packed(WeightFormat),
+    /// Each sibling has its own expert-stacked packed weight source buffer(s) in `WeightFormat`
+    /// (`experts` slabs, per-row `ids [M]` after the sibling weight buffers, `M >= 1` rows).
+    PackedIndexed {
+        /// Shared packed format across all siblings.
+        format: WeightFormat,
+        /// Number of experts stacked in every sibling's table.
+        experts: usize,
+        /// Number of activation rows `M` (`ids` length).
+        m: usize,
+    },
 }
 
 impl SiblingGemvWeights {
@@ -45,7 +55,9 @@ impl SiblingGemvWeights {
             Self::Dense(storage) => StagedWeight::Dense {
                 bits: crate::dense_value_bits(storage),
             },
-            Self::Packed(format) => StagedWeight::Packed(format),
+            Self::Packed(format) | Self::PackedIndexed { format, .. } => {
+                StagedWeight::Packed(format)
+            }
         }
     }
 }
@@ -151,7 +163,13 @@ impl SiblingGemvSpec {
             SiblingGemvMode::Separate { ns, .. } => ns
                 .iter()
                 .try_fold(0usize, |acc, &n| acc.checked_add(n.div_ceil(cols_per_wg))),
-            SiblingGemvMode::Combined { n, .. } => Some(n.div_ceil(cols_per_wg)),
+            SiblingGemvMode::Combined { n, .. } => {
+                let outputs = match self.weights {
+                    SiblingGemvWeights::PackedIndexed { m, .. } => m.checked_mul(*n)?,
+                    SiblingGemvWeights::Dense(_) | SiblingGemvWeights::Packed(_) => *n,
+                };
+                Some(outputs.div_ceil(cols_per_wg))
+            }
         }
     }
 
@@ -163,11 +181,26 @@ impl SiblingGemvSpec {
         self.workgroups()?.checked_mul(width as usize)
     }
 
-    /// Metadata words bound to `metadata` (`[K]` for `Separate`, `[K, N]` for `Combined`).
+    /// Metadata words bound to `metadata`:
+    /// - `[K]` for `Separate`,
+    /// - `[K, N]` for non-indexed `Combined`,
+    /// - `[K, N, M, 0, 0, experts, slab_words..]` for `PackedIndexed` `Combined`.
     pub fn metadata(&self) -> Vec<u32> {
-        match &self.mode {
-            SiblingGemvMode::Separate { .. } => vec![self.k as u32],
-            SiblingGemvMode::Combined { n, .. } => vec![self.k as u32, *n as u32],
+        match (&self.weights, &self.mode) {
+            (
+                SiblingGemvWeights::PackedIndexed { format, experts, m },
+                SiblingGemvMode::Combined { n, .. },
+            ) => {
+                let mut meta = vec![self.k as u32, *n as u32, *m as u32, 0, 0, *experts as u32];
+                if let Ok(weight) = poot_quant::PackedWeight::try_new(*format, [*n, self.k]) {
+                    for role in weight.sources() {
+                        meta.push(weight.slab_words(role) as u32);
+                    }
+                }
+                meta
+            }
+            (_, SiblingGemvMode::Separate { .. }) => vec![self.k as u32],
+            (_, SiblingGemvMode::Combined { n, .. }) => vec![self.k as u32, *n as u32],
         }
     }
 }
@@ -193,8 +226,9 @@ impl WeightPlan {
                 k,
                 conversions,
             }),
-            SiblingGemvWeights::Packed(format) => Ok(Self::Packed(Box::new(
-                PackedSiblingPlan::of(format, conversions)?,
+            SiblingGemvWeights::Packed(format)
+            | SiblingGemvWeights::PackedIndexed { format, .. } => Ok(Self::Packed(Box::new(
+                PackedSiblingPlan::of(format, k, conversions)?,
             ))),
         }
     }
@@ -311,12 +345,38 @@ pub(crate) fn sibling_contraction(
             reason: "a sibling contraction runs only on Schedule::Gemv",
         });
     };
-    let launch = GemvLaunch::new(width, cols, unroll, activation, rows, depth)?;
+    let launch =
+        GemvLaunch::new(width, cols, unroll, activation, rows, depth)?.with_known_k(Some(spec.k));
     let conversions = caps.rounding_conversions;
+    let indexed = matches!(spec.weights, SiblingGemvWeights::PackedIndexed { .. });
+    if let SiblingGemvWeights::PackedIndexed { experts, m, .. } = spec.weights {
+        if experts == 0 {
+            return Err(KernelGenError::BelowMinimum {
+                generator: GENERATOR,
+                what: "experts".to_string(),
+                value: 0,
+                min: 1,
+            });
+        }
+        if m == 0 {
+            return Err(KernelGenError::BelowMinimum {
+                generator: GENERATOR,
+                what: "m".to_string(),
+                value: 0,
+                min: 1,
+            });
+        }
+    }
     let weight_plan = WeightPlan::of(spec.weights, spec.k, conversions)?;
 
     match &spec.mode {
         SiblingGemvMode::Separate { ns, epilogues } => {
+            if indexed {
+                return Err(KernelGenError::Unsupported {
+                    request: GENERATOR,
+                    reason: "indexed packed sibling Gemv supports Combined mode only",
+                });
+            }
             let siblings = ns.len();
             if !(MIN_SIBLINGS..=MAX_SIBLINGS).contains(&siblings) || epilogues.len() != siblings {
                 return Err(KernelGenError::Unsupported {
@@ -394,7 +454,30 @@ pub(crate) fn sibling_contraction(
                     bound: caps.lds_bytes as usize,
                 });
             }
-            emit_combined_body(name, &weight_plan, launch, *siblings, epilogue, conversions)
+            let indexed_slab_strides: Option<Vec<u32>> = match spec.weights {
+                SiblingGemvWeights::PackedIndexed { format, .. } => {
+                    let strides = poot_quant::PackedWeight::try_new(format, [*n, spec.k])
+                        .map(|weight| {
+                            weight
+                                .sources()
+                                .into_iter()
+                                .map(|role| weight.slab_words(role) as u32)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(strides)
+                }
+                SiblingGemvWeights::Dense(_) | SiblingGemvWeights::Packed(_) => None,
+            };
+            emit_combined_body(
+                name,
+                &weight_plan,
+                launch,
+                *siblings,
+                indexed_slab_strides.as_deref(),
+                epilogue,
+                conversions,
+            )
         }
     }
 }
@@ -416,22 +499,27 @@ struct ArmBlocks {
 }
 
 impl ArmBlocks {
-    fn at(prologue_start: u32, ahead: usize) -> Self {
+    fn at(prologue_start: u32, ahead: usize, partial_tail: bool) -> Self {
         let head = prologue_start + 2 * ahead as u32;
         let (body, prefetch) = if ahead == 0 {
             (head + 1, None)
         } else {
             (head + 3, Some((head + 1, head + 2)))
         };
+        let (tail_guard, tail_block, lds_write) = if partial_tail {
+            (body + 1, body + 2, body + 3)
+        } else {
+            (body + 1, body + 1, body + 1)
+        };
         Self {
             prologue_start,
             head,
             prefetch,
             body,
-            tail_guard: body + 1,
-            tail_block: body + 2,
-            lds_write: body + 3,
-            round_start: body + 4,
+            tail_guard,
+            tail_block,
+            lds_write,
+            round_start: lds_write + 1,
         }
     }
 }
@@ -442,6 +530,8 @@ struct ArmLane {
     out_total: Local,
     group_base: Local,
     weight_rows: Vec<Local>,
+    act_row_base: Option<Local>,
+    poison: Option<Local>,
     lds_slot: Local,
     first_k: Local,
 }
@@ -539,6 +629,8 @@ fn emit_arm_lane_setup(
             out_total,
             group_base,
             weight_rows,
+            act_row_base: None,
+            poison: None,
             lds_slot,
             first_k,
         },
@@ -635,8 +727,9 @@ impl<'a> SingleArmLoop<'a> {
         self.launch.lanes_per_col() * self.launch.unroll
     }
 
-    fn at(&self, row: Local, k0: Local, count: usize) -> RunAt {
+    fn at(&self, row_index: usize, row: Local, k0: Local, count: usize) -> RunAt {
         RunAt {
+            row_index,
             row,
             k0,
             count,
@@ -666,7 +759,8 @@ impl<'a> SingleArmLoop<'a> {
         self.frame
             .weight_rows
             .iter()
-            .map(|&row| read.load(e, self.at(row, k0, count)))
+            .enumerate()
+            .map(|(row_index, &row)| read.load(e, self.at(row_index, row, k0, count)))
             .collect()
     }
 
@@ -681,8 +775,11 @@ impl<'a> SingleArmLoop<'a> {
             .frame
             .weight_rows
             .iter()
+            .enumerate()
             .zip(loaded)
-            .map(|(&row, state)| read.decode(e, self.at(row, self.k0, count), state))
+            .map(|((row_index, &row), state)| {
+                read.decode(e, self.at(row_index, row, self.k0, count), state)
+            })
             .collect();
         // M == 1, Blocks(1): act_row_base is 0, so act_base is k0 directly.
         let grouped: Option<Vec<Local>> = (self.launch.activation == GemvActivation::Vec4
@@ -740,7 +837,7 @@ fn emit_separate_arm<R: RunRead>(
 ) -> usize {
     let ahead = arm.launch.depth - 1;
     let setup_idx = blocks.len() as u32;
-    let layout = ArmBlocks::at(setup_idx + 1, ahead);
+    let layout = ArmBlocks::at(setup_idx + 1, ahead, arm.launch.partial_tail);
     let (frame, mut init_stmts) = emit_arm_lane_setup(
         al,
         arm.group,
@@ -862,30 +959,32 @@ fn emit_separate_arm<R: RunRead>(
     });
 
     // Partial tail run (count = 1).
-    let mut tail_check = Emit::new(al);
-    let in_k = bin(
-        &mut tail_check,
-        Ty::Bool,
-        BinOp::Lt,
-        copy(k0),
-        copy(frame.k),
-    );
-    blocks.push(BasicBlock {
-        statements: tail_check.take(),
-        terminator: guard(in_k, layout.lds_write, layout.tail_block),
-    });
-    let mut tail = Emit::new(al);
-    let loaded = run.load(&mut tail, read, k0, 1);
-    run.accumulate(&mut tail, read, 1, &loaded);
-    run.advance(&mut tail, 1);
-    blocks.push(BasicBlock {
-        statements: tail.take(),
-        terminator: Terminator::Goto {
-            target: BlockId {
-                index: layout.tail_guard,
+    if arm.launch.partial_tail {
+        let mut tail_check = Emit::new(al);
+        let in_k = bin(
+            &mut tail_check,
+            Ty::Bool,
+            BinOp::Lt,
+            copy(k0),
+            copy(frame.k),
+        );
+        blocks.push(BasicBlock {
+            statements: tail_check.take(),
+            terminator: guard(in_k, layout.lds_write, layout.tail_block),
+        });
+        let mut tail = Emit::new(al);
+        let loaded = run.load(&mut tail, read, k0, 1);
+        run.accumulate(&mut tail, read, 1, &loaded);
+        run.advance(&mut tail, 1);
+        blocks.push(BasicBlock {
+            statements: tail.take(),
+            terminator: Terminator::Goto {
+                target: BlockId {
+                    index: layout.tail_guard,
+                },
             },
-        },
-    });
+        });
+    }
 
     // Publish into shared LDS arrays 0..rows.
     let mut publish = Emit::new(al);
@@ -1251,8 +1350,9 @@ impl<'a> CombinedLoop<'a> {
         self.launch.lanes_per_col() * self.launch.unroll
     }
 
-    fn at(&self, row: Local, k0: Local, count: usize) -> RunAt {
+    fn at(&self, row_index: usize, row: Local, k0: Local, count: usize) -> RunAt {
         RunAt {
+            row_index,
             row,
             k0,
             count,
@@ -1285,13 +1385,14 @@ impl<'a> CombinedLoop<'a> {
                 self.frame
                     .weight_rows
                     .iter()
-                    .map(|&row| reader.load(e, self.at(row, k0, count)))
+                    .enumerate()
+                    .map(|(row_index, &row)| reader.load(e, self.at(row_index, row, k0, count)))
                     .collect()
             })
             .collect()
     }
 
-    /// Load `activation[k0 .. k0 + count]` ONCE, then sequentially decode and FMA each sibling `s` into
+    /// Load `activation[m, k0 .. k0 + count]` ONCE, then sequentially decode and FMA each sibling `s` into
     /// `partials[s][0..rows]` so decoded weight temporaries of sibling `s` die before sibling `s + 1`.
     fn accumulate_all(
         &self,
@@ -1300,16 +1401,20 @@ impl<'a> CombinedLoop<'a> {
         count: usize,
         loaded: &[Vec<Vec<Local>>],
     ) {
+        let act_base = match self.frame.act_row_base {
+            Some(row_base) => bin(e, Ty::Usize, BinOp::Add, copy(row_base), copy(self.k0)),
+            None => self.k0,
+        };
         let acts: Vec<Local> =
             if self.launch.activation == GemvActivation::Vec4 && count == self.launch.unroll {
-                emit_activation_groups(e, self.activation, self.k0, count)
+                emit_activation_groups(e, self.activation, act_base, count)
             } else {
                 (0..count)
                     .map(|j| {
                         let act_idx = if j == 0 {
-                            self.k0
+                            act_base
                         } else {
-                            bin(e, Ty::Usize, BinOp::Add, copy(self.k0), cu(j))
+                            bin(e, Ty::Usize, BinOp::Add, copy(act_base), cu(j))
                         };
                         e.let_(
                             Ty::F32,
@@ -1326,8 +1431,11 @@ impl<'a> CombinedLoop<'a> {
                 .frame
                 .weight_rows
                 .iter()
+                .enumerate()
                 .zip(sib_loaded)
-                .map(|(&row, state)| reader.decode(e, self.at(row, self.k0, count), state))
+                .map(|((row_index, &row), state)| {
+                    reader.decode(e, self.at(row_index, row, self.k0, count), state)
+                })
                 .collect();
             let mut sums = sib_partials.clone();
             for (j, &act) in acts.iter().enumerate() {
@@ -1353,6 +1461,7 @@ fn emit_combined_body(
     weight_plan: &WeightPlan,
     launch: GemvLaunch,
     siblings: usize,
+    indexed_slab_strides: Option<&[u32]>,
     epilogue: &Epilogue,
     conversions: RoundingConversions,
 ) -> Result<Body, KernelGenError> {
@@ -1360,11 +1469,16 @@ fn emit_combined_body(
     let leaf_lanes = epilogue.lanes(GENERATOR)?;
     let leaf_count = epilogue.leaf_count();
 
-    // Params: [Unit, activation, W_0.., ..., W_{S-1}.., extras.., metadata, out]
+    // Params: [Unit, activation, W_0.., ..., W_{S-1}.., (ids if indexed), extras.., metadata, out]
     let mut params = vec![ld(Ty::Unit, false), ld(slice_f32(false), false)];
     for _ in 0..siblings {
         weight_plan.push_sibling_params(&mut params);
     }
+    let ids_param = indexed_slab_strides.map(|slab_strides| {
+        let id_local = local(params.len() as u32);
+        params.push(ld(slice_dtype(Ty::I32, false), false));
+        (id_local, slab_strides)
+    });
     let leaves_start = params.len() as u32;
     params.extend(leaf_lanes.iter().map(|&lane| epilogue.leaf_param(lane)));
     let metadata = local(params.len() as u32);
@@ -1375,9 +1489,6 @@ fn emit_combined_body(
 
     let leaves: Vec<Local> = (0..leaf_count as u32)
         .map(|j| local(leaves_start + j))
-        .collect();
-    let mut readers: Vec<SiblingReader<'_>> = (0..siblings)
-        .map(|s| weight_plan.reader(2 + (s * sources_per_sibling) as u32))
         .collect();
 
     let mut al = Alloc::new(params);
@@ -1403,9 +1514,86 @@ fn emit_combined_body(
     };
 
     let ahead = launch.depth - 1;
-    let layout = ArmBlocks::at(3, ahead);
-    let (frame, mut init_stmts) =
+    let layout = ArmBlocks::at(3, ahead, launch.partial_tail);
+    let (mut frame, mut init_stmts) =
         emit_arm_lane_setup(&mut al, group, 0, lane, launch, metadata, out);
+    let mut readers: Vec<SiblingReader<'_>> = match ids_param {
+        Some((ids, slab_strides)) => {
+            let WeightPlan::Packed(plan) = weight_plan else {
+                unreachable!("indexed sibling Gemv uses a packed weight plan");
+            };
+            let mut idx_setup = Emit::new(&mut al);
+            let (m_row, id_poison, indexed_readers) = plan.indexed_readers(
+                &mut idx_setup,
+                crate::packed::ExpertRows {
+                    ids,
+                    metadata,
+                    slab_strides,
+                },
+                &frame.weight_rows,
+                siblings,
+                2,
+            );
+            frame.act_row_base = Some(bin(
+                &mut idx_setup,
+                Ty::Usize,
+                BinOp::Mul,
+                copy(m_row),
+                copy(frame.k),
+            ));
+            let block_poison = (launch.rows > 1).then(|| {
+                let n_meta = emit_read_meta(&mut idx_setup, metadata, super::META_N);
+                let rem = bin(
+                    &mut idx_setup,
+                    Ty::Usize,
+                    BinOp::Rem,
+                    copy(n_meta),
+                    cu(launch.rows),
+                );
+                let straddles = bin(&mut idx_setup, Ty::Bool, BinOp::Ne, copy(rem), cu(0));
+                let flag = idx_setup.let_(
+                    Ty::U32,
+                    Rvalue::Cast {
+                        to: Ty::U32,
+                        operand: copy(straddles),
+                    },
+                );
+                let mask = bin(&mut idx_setup, Ty::U32, BinOp::Sub, c32(0), copy(flag));
+                let bits = bin(
+                    &mut idx_setup,
+                    Ty::U32,
+                    BinOp::BitAnd,
+                    copy(mask),
+                    c32(0x7fc0_0000),
+                );
+                idx_setup.let_(
+                    Ty::F32,
+                    Rvalue::Bitcast {
+                        to: Ty::F32,
+                        operand: copy(bits),
+                    },
+                )
+            });
+            frame.poison = Some(match block_poison {
+                Some(bp) => bin(
+                    &mut idx_setup,
+                    Ty::F32,
+                    BinOp::Add,
+                    copy(bp),
+                    copy(id_poison),
+                ),
+                None => id_poison,
+            });
+            init_stmts.extend(idx_setup.take());
+            indexed_readers
+                .into_iter()
+                .map(SiblingReader::Packed)
+                .collect()
+        }
+        None => (0..siblings)
+            .map(|s| weight_plan.reader(2 + (s * sources_per_sibling) as u32))
+            .collect(),
+    };
     let run = CombinedLoop::new(
         &mut al,
         &frame,
@@ -1526,37 +1714,49 @@ fn emit_combined_body(
     });
 
     // Partial tail run (count = 1).
-    let mut tail_check = Emit::new(&mut al);
-    let in_k = bin(
-        &mut tail_check,
-        Ty::Bool,
-        BinOp::Lt,
-        copy(k0),
-        copy(frame.k),
-    );
-    blocks.push(BasicBlock {
-        statements: tail_check.take(),
-        terminator: guard(in_k, layout.lds_write, layout.tail_block),
-    });
-    let mut tail = Emit::new(&mut al);
-    let loaded = run.load_all(&mut tail, &mut readers, k0, 1);
-    run.accumulate_all(&mut tail, &mut readers, 1, &loaded);
-    run.advance(&mut tail, 1);
-    blocks.push(BasicBlock {
-        statements: tail.take(),
-        terminator: Terminator::Goto {
-            target: BlockId {
-                index: layout.tail_guard,
+    if launch.partial_tail {
+        let mut tail_check = Emit::new(&mut al);
+        let in_k = bin(
+            &mut tail_check,
+            Ty::Bool,
+            BinOp::Lt,
+            copy(k0),
+            copy(frame.k),
+        );
+        blocks.push(BasicBlock {
+            statements: tail_check.take(),
+            terminator: guard(in_k, layout.lds_write, layout.tail_block),
+        });
+        let mut tail = Emit::new(&mut al);
+        let loaded = run.load_all(&mut tail, &mut readers, k0, 1);
+        run.accumulate_all(&mut tail, &mut readers, 1, &loaded);
+        run.advance(&mut tail, 1);
+        blocks.push(BasicBlock {
+            statements: tail.take(),
+            terminator: Terminator::Goto {
+                target: BlockId {
+                    index: layout.tail_guard,
+                },
             },
-        },
-    });
+        });
+    }
 
     // Publish all `siblings * rows` partials into their LDS arrays before one barrier.
     let rows = launch.rows;
     let mut publish = Emit::new(&mut al);
     for (s, sib_partials) in run.partials.iter().enumerate() {
         for (r, &partial) in sib_partials.iter().enumerate() {
-            publish.write_lds((s * rows + r) as u8, copy(frame.lds_slot), copy(partial));
+            let value = match frame.poison {
+                Some(poison) => bin(
+                    &mut publish,
+                    Ty::F32,
+                    BinOp::Add,
+                    copy(partial),
+                    copy(poison),
+                ),
+                None => partial,
+            };
+            publish.write_lds((s * rows + r) as u8, copy(frame.lds_slot), copy(value));
         }
     }
     blocks.push(BasicBlock {

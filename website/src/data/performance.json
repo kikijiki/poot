@@ -17076,7 +17076,7 @@
      "backend": "cuda",
      "band": 0.039,
      "cells": {
-      "unverified": 2,
+      "unverified": 0,
       "verified": 1
      },
      "date": "2026-10-24",
@@ -17089,7 +17089,7 @@
       "framework_version": "0.10.2"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "includes_load",
      "metrics": {
       "decode_tok_s": {
@@ -17144,9 +17144,229 @@
     },
     {
      "backend": "cuda",
+     "band": 0.211,
+     "cells": {
+      "unverified": 1,
+      "verified": 0
+     },
+     "date": "2026-11-06",
+     "framework": "candle",
+     "host_labels": [
+      "AMD EPYC 9355 32-Core Processor, driver 595.91.07"
+     ],
+     "hosts": 1,
+     "identity": {
+      "framework_version": "0.10.2"
+     },
+     "isl": 128,
+     "latest": false,
+     "memory_scope": "includes_load",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 317.347,
+       "median": 294.628,
+       "min": 292.484,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 3164.879,
+       "median": 3149.927,
+       "min": 3149.378,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 3.419,
+       "median": 3.394,
+       "min": 3.151,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 40.643,
+       "median": 40.636,
+       "min": 40.444,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "candle (CUDA)",
+     "set": "2026-11-06-rtx-pro-6000-blackwell-server-edition-qwen3-0-6b-125828",
+     "spread": {
+      "decode_tok_s": {
+       "max": 294.628,
+       "min": 294.628
+      },
+      "prefill_tok_s": {
+       "max": 3149.927,
+       "min": 3149.927
+      },
+      "tpot_ms": {
+       "max": 3.394,
+       "min": 3.394
+      },
+      "ttft_ms": {
+       "max": 40.636,
+       "min": 40.636
+      }
+     },
+     "unverified": {
+      "failed_repeats": 0,
+      "pair": "headline decode_tok_s",
+      "reason": "two modes in the five repeats of a 0.6b bf16 decode (about 3 ms per token): the spread, not the repeat count, is the limit"
+     },
+     "verified": false
+    },
+    {
+     "backend": "cuda",
+     "band": 0.212,
+     "cells": {
+      "unverified": 1,
+      "verified": 0
+     },
+     "date": "2026-11-07",
+     "framework": "candle",
+     "host_labels": [
+      "AMD EPYC 9555 64-Core Processor"
+     ],
+     "hosts": 1,
+     "identity": {
+      "framework_version": "0.10.2"
+     },
+     "isl": 128,
+     "latest": false,
+     "memory_scope": "includes_load",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 245.774,
+       "median": 241.815,
+       "min": 198.179,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 3183.52,
+       "median": 3174.289,
+       "min": 3161.913,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 5.046,
+       "median": 4.135,
+       "min": 4.069,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 40.482,
+       "median": 40.324,
+       "min": 40.207,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "candle (CUDA)",
+     "set": "2026-11-07-rtx-pro-6000-blackwell-server-edition-qwen3-0-6b-182912",
+     "spread": {
+      "decode_tok_s": {
+       "max": 241.815,
+       "min": 241.815
+      },
+      "prefill_tok_s": {
+       "max": 3174.289,
+       "min": 3174.289
+      },
+      "tpot_ms": {
+       "max": 4.135,
+       "min": 4.135
+      },
+      "ttft_ms": {
+       "max": 40.324,
+       "min": 40.324
+      }
+     },
+     "unverified": {
+      "failed_repeats": 0,
+      "pair": "isl=128 tpot_ms",
+      "reason": "the same 0.6b candle decode on a second host class: the isl=128 repeats range from 4.07 to 5.05 ms per token (set 182912) while the isl=2048 and 8192 repeats agree to 1%"
+     },
+     "verified": false
+    },
+    {
+     "backend": "cuda",
+     "band": 0.044,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-20",
+     "framework": "candle",
+     "host_labels": [
+      "AMD EPYC 9355 32-Core Processor, driver 595.112.07"
+     ],
+     "hosts": 1,
+     "identity": {
+      "framework_version": "0.11.1"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 276.652,
+       "median": 266.306,
+       "min": 263.568,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 30223.372,
+       "median": 29478.036,
+       "min": 29021.475,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 3.794,
+       "median": 3.755,
+       "min": 3.615,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 4.411,
+       "median": 4.342,
+       "min": 4.235,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "candle (CUDA)",
+     "set": "2026-12-20-rtx-pro-6000-blackwell-qwen3-0.6b-candle",
+     "spread": {
+      "decode_tok_s": {
+       "max": 266.306,
+       "min": 266.306
+      },
+      "prefill_tok_s": {
+       "max": 29478.036,
+       "min": 29478.036
+      },
+      "tpot_ms": {
+       "max": 3.755,
+       "min": 3.755
+      },
+      "ttft_ms": {
+       "max": 4.342,
+       "min": 4.342
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "cuda",
      "band": 0.039,
      "cells": {
-      "unverified": 2,
+      "unverified": 0,
       "verified": 1
      },
      "date": "2026-10-24",
@@ -17159,7 +17379,7 @@
       "framework_version": "0.10.2"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "includes_load",
      "metrics": {
       "decode_tok_s": {
@@ -17214,9 +17434,229 @@
     },
     {
      "backend": "cuda",
+     "band": 0.211,
+     "cells": {
+      "unverified": 1,
+      "verified": 0
+     },
+     "date": "2026-11-06",
+     "framework": "candle",
+     "host_labels": [
+      "AMD EPYC 9355 32-Core Processor, driver 595.91.07"
+     ],
+     "hosts": 1,
+     "identity": {
+      "framework_version": "0.10.2"
+     },
+     "isl": 2048,
+     "latest": false,
+     "memory_scope": "includes_load",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 198.466,
+       "median": 198.028,
+       "min": 197.929,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 15035.686,
+       "median": 14776.002,
+       "min": 14769.391,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 5.052,
+       "median": 5.05,
+       "min": 5.039,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 138.665,
+       "median": 138.603,
+       "min": 136.209,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "candle (CUDA)",
+     "set": "2026-11-06-rtx-pro-6000-blackwell-server-edition-qwen3-0-6b-125828",
+     "spread": {
+      "decode_tok_s": {
+       "max": 198.028,
+       "min": 198.028
+      },
+      "prefill_tok_s": {
+       "max": 14776.002,
+       "min": 14776.002
+      },
+      "tpot_ms": {
+       "max": 5.05,
+       "min": 5.05
+      },
+      "ttft_ms": {
+       "max": 138.603,
+       "min": 138.603
+      }
+     },
+     "unverified": {
+      "failed_repeats": 0,
+      "pair": "headline decode_tok_s",
+      "reason": "two modes in the five repeats of a 0.6b bf16 decode (about 3 ms per token): the spread, not the repeat count, is the limit"
+     },
+     "verified": false
+    },
+    {
+     "backend": "cuda",
+     "band": 0.212,
+     "cells": {
+      "unverified": 1,
+      "verified": 0
+     },
+     "date": "2026-11-07",
+     "framework": "candle",
+     "host_labels": [
+      "AMD EPYC 9555 64-Core Processor"
+     ],
+     "hosts": 1,
+     "identity": {
+      "framework_version": "0.10.2"
+     },
+     "isl": 2048,
+     "latest": false,
+     "memory_scope": "includes_load",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 199.392,
+       "median": 199.094,
+       "min": 198.113,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 14885.526,
+       "median": 14775.634,
+       "min": 14688.585,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 5.048,
+       "median": 5.023,
+       "min": 5.015,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 139.428,
+       "median": 138.607,
+       "min": 137.583,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "candle (CUDA)",
+     "set": "2026-11-07-rtx-pro-6000-blackwell-server-edition-qwen3-0-6b-182912",
+     "spread": {
+      "decode_tok_s": {
+       "max": 199.094,
+       "min": 199.094
+      },
+      "prefill_tok_s": {
+       "max": 14775.634,
+       "min": 14775.634
+      },
+      "tpot_ms": {
+       "max": 5.023,
+       "min": 5.023
+      },
+      "ttft_ms": {
+       "max": 138.607,
+       "min": 138.607
+      }
+     },
+     "unverified": {
+      "failed_repeats": 0,
+      "pair": "isl=128 tpot_ms",
+      "reason": "the same 0.6b candle decode on a second host class: the isl=128 repeats range from 4.07 to 5.05 ms per token (set 182912) while the isl=2048 and 8192 repeats agree to 1%"
+     },
+     "verified": false
+    },
+    {
+     "backend": "cuda",
+     "band": 0.044,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-20",
+     "framework": "candle",
+     "host_labels": [
+      "AMD EPYC 9355 32-Core Processor, driver 595.112.07"
+     ],
+     "hosts": 1,
+     "identity": {
+      "framework_version": "0.11.1"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 222.92,
+       "median": 221.13,
+       "min": 220.66,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 30930.232,
+       "median": 30515.952,
+       "min": 29595.143,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 4.532,
+       "median": 4.522,
+       "min": 4.486,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 69.201,
+       "median": 67.112,
+       "min": 66.214,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "candle (CUDA)",
+     "set": "2026-12-20-rtx-pro-6000-blackwell-qwen3-0.6b-candle",
+     "spread": {
+      "decode_tok_s": {
+       "max": 221.13,
+       "min": 221.13
+      },
+      "prefill_tok_s": {
+       "max": 30515.952,
+       "min": 30515.952
+      },
+      "tpot_ms": {
+       "max": 4.522,
+       "min": 4.522
+      },
+      "ttft_ms": {
+       "max": 67.112,
+       "min": 67.112
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "cuda",
      "band": 0.039,
      "cells": {
-      "unverified": 2,
+      "unverified": 0,
       "verified": 1
      },
      "date": "2026-10-24",
@@ -17229,7 +17669,7 @@
       "framework_version": "0.10.2"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "includes_load",
      "metrics": {
       "decode_tok_s": {
@@ -17309,6 +17749,359 @@
       "ttft_ms": {
        "max": 1265.87,
        "min": 1265.87
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "cuda",
+     "band": 0.211,
+     "cells": {
+      "unverified": 1,
+      "verified": 0
+     },
+     "date": "2026-11-06",
+     "framework": "candle",
+     "host_labels": [
+      "AMD EPYC 9355 32-Core Processor, driver 595.91.07"
+     ],
+     "hosts": 1,
+     "identity": {
+      "framework_version": "0.10.2"
+     },
+     "isl": 8192,
+     "latest": false,
+     "memory_scope": "includes_load",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 84.232,
+       "median": 84.075,
+       "min": 83.947,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 6329.188,
+       "median": 5242.236,
+       "min": 5205.856,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 1677692928,
+       "median": 1524809728,
+       "min": 1494900736,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 9072476160,
+       "median": 7898071040,
+       "min": 7342063616,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 5863.646,
+       "median": 5820.918,
+       "min": 5682.71,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 11.912,
+       "median": 11.894,
+       "min": 11.872,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 1441.566,
+       "median": 1407.338,
+       "min": 1397.083,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "over_sweep": true,
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "candle (CUDA)",
+     "set": "2026-11-06-rtx-pro-6000-blackwell-server-edition-qwen3-0-6b-125828",
+     "spread": {
+      "decode_tok_s": {
+       "max": 84.075,
+       "min": 84.075
+      },
+      "energy_j": {
+       "max": 5242.236,
+       "min": 5242.236
+      },
+      "peak_rss_bytes": {
+       "max": 1524809728,
+       "min": 1524809728
+      },
+      "peak_vram_bytes": {
+       "max": 7898071040,
+       "min": 7898071040
+      },
+      "prefill_tok_s": {
+       "max": 5820.918,
+       "min": 5820.918
+      },
+      "tpot_ms": {
+       "max": 11.894,
+       "min": 11.894
+      },
+      "ttft_ms": {
+       "max": 1407.338,
+       "min": 1407.338
+      }
+     },
+     "unverified": {
+      "failed_repeats": 0,
+      "pair": "headline decode_tok_s",
+      "reason": "two modes in the five repeats of a 0.6b bf16 decode (about 3 ms per token): the spread, not the repeat count, is the limit"
+     },
+     "verified": false
+    },
+    {
+     "backend": "cuda",
+     "band": 0.212,
+     "cells": {
+      "unverified": 1,
+      "verified": 0
+     },
+     "date": "2026-11-07",
+     "framework": "candle",
+     "host_labels": [
+      "AMD EPYC 9555 64-Core Processor"
+     ],
+     "hosts": 1,
+     "identity": {
+      "framework_version": "0.10.2"
+     },
+     "isl": 8192,
+     "latest": false,
+     "memory_scope": "includes_load",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 84.689,
+       "median": 84.533,
+       "min": 84.068,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 7035.789,
+       "median": 5734.337,
+       "min": 5705.832,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 1685823488,
+       "median": 1534271488,
+       "min": 1456910336,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 9206693888,
+       "median": 9139585024,
+       "min": 9072476160,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 5646.38,
+       "median": 5624.399,
+       "min": 5518.44,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 11.895,
+       "median": 11.83,
+       "min": 11.808,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 1484.477,
+       "median": 1456.511,
+       "min": 1450.841,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "over_sweep": true,
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "candle (CUDA)",
+     "set": "2026-11-07-rtx-pro-6000-blackwell-server-edition-qwen3-0-6b-182912",
+     "spread": {
+      "decode_tok_s": {
+       "max": 84.533,
+       "min": 84.533
+      },
+      "energy_j": {
+       "max": 5734.337,
+       "min": 5734.337
+      },
+      "peak_rss_bytes": {
+       "max": 1534271488,
+       "min": 1534271488
+      },
+      "peak_vram_bytes": {
+       "max": 9139585024,
+       "min": 9139585024
+      },
+      "prefill_tok_s": {
+       "max": 5624.399,
+       "min": 5624.399
+      },
+      "tpot_ms": {
+       "max": 11.83,
+       "min": 11.83
+      },
+      "ttft_ms": {
+       "max": 1456.511,
+       "min": 1456.511
+      }
+     },
+     "unverified": {
+      "failed_repeats": 0,
+      "pair": "isl=128 tpot_ms",
+      "reason": "the same 0.6b candle decode on a second host class: the isl=128 repeats range from 4.07 to 5.05 ms per token (set 182912) while the isl=2048 and 8192 repeats agree to 1%"
+     },
+     "verified": false
+    },
+    {
+     "backend": "cuda",
+     "band": 0.044,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-20",
+     "framework": "candle",
+     "host_labels": [
+      "AMD EPYC 9355 32-Core Processor, driver 595.112.07"
+     ],
+     "hosts": 1,
+     "identity": {
+      "framework_version": "0.11.1"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 96.942,
+       "median": 95.68,
+       "min": 94.134,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 5366.415,
+       "median": 4465.446,
+       "min": 4318.625,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 1665957888,
+       "median": 1606631424,
+       "min": 1532563456,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 1864564736,
+       "median": 1831010304,
+       "min": 1797455872,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 1138229248,
+       "median": 1088069632,
+       "min": 1078272000,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 8938258432,
+       "median": 8938258432,
+       "min": 8938258432,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 8471.522,
+       "median": 8458.597,
+       "min": 8382.77,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 875048960,
+       "median": 838082560,
+       "min": 828284928,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 165588992,
+       "median": 152039424,
+       "min": 152039424,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 10.623,
+       "median": 10.451,
+       "min": 10.315,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 977.243,
+       "median": 968.482,
+       "min": 967.004,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "over_sweep": true,
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "candle (CUDA)",
+     "set": "2026-12-20-rtx-pro-6000-blackwell-qwen3-0.6b-candle",
+     "spread": {
+      "decode_tok_s": {
+       "max": 95.68,
+       "min": 95.68
+      },
+      "energy_j": {
+       "max": 4465.446,
+       "min": 4465.446
+      },
+      "load_rss_bytes": {
+       "max": 1606631424,
+       "min": 1606631424
+      },
+      "load_vram_bytes": {
+       "max": 1831010304,
+       "min": 1831010304
+      },
+      "peak_rss_bytes": {
+       "max": 1088069632,
+       "min": 1088069632
+      },
+      "peak_vram_bytes": {
+       "max": 8938258432,
+       "min": 8938258432
+      },
+      "prefill_tok_s": {
+       "max": 8458.597,
+       "min": 8458.597
+      },
+      "rss_anon_bytes": {
+       "max": 838082560,
+       "min": 838082560
+      },
+      "rss_file_bytes": {
+       "max": 152039424,
+       "min": 152039424
+      },
+      "tpot_ms": {
+       "max": 10.451,
+       "min": 10.451
+      },
+      "ttft_ms": {
+       "max": 968.482,
+       "min": 968.482
       }
      },
      "verified": true
@@ -23251,7 +24044,7 @@
       "framework_version": "b29c606"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -23306,6 +24099,76 @@
     },
     {
      "backend": "cuda",
+     "band": 0.006,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-20",
+     "framework": "llamacpp",
+     "host_labels": [
+      "AMD EPYC 9355 32-Core Processor, driver 595.112.07"
+     ],
+     "hosts": 1,
+     "identity": {
+      "framework_version": "7b923e6"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 160.52,
+       "median": 160.243,
+       "min": 160.104,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 12994.8,
+       "median": 12991.4,
+       "min": 12987.9,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 6.246,
+       "median": 6.241,
+       "min": 6.23,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 9.855,
+       "median": 9.853,
+       "min": 9.85,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b",
+     "precision": "f16",
+     "repeats": 5,
+     "series": "llama.cpp (CUDA)",
+     "set": "2026-12-20-rtx-pro-6000-blackwell-qwen3-4b-llamacpp",
+     "spread": {
+      "decode_tok_s": {
+       "max": 160.243,
+       "min": 160.243
+      },
+      "prefill_tok_s": {
+       "max": 12991.4,
+       "min": 12991.4
+      },
+      "tpot_ms": {
+       "max": 6.241,
+       "min": 6.241
+      },
+      "ttft_ms": {
+       "max": 9.853,
+       "min": 9.853
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "cuda",
      "band": 0.002,
      "cells": {
       "unverified": 0,
@@ -23321,7 +24184,7 @@
       "framework_version": "b29c606"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -23376,6 +24239,76 @@
     },
     {
      "backend": "cuda",
+     "band": 0.006,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-20",
+     "framework": "llamacpp",
+     "host_labels": [
+      "AMD EPYC 9355 32-Core Processor, driver 595.112.07"
+     ],
+     "hosts": 1,
+     "identity": {
+      "framework_version": "7b923e6"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 153.423,
+       "median": 153.322,
+       "min": 153.266,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 26799.2,
+       "median": 26781.1,
+       "min": 26762.9,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 6.525,
+       "median": 6.522,
+       "min": 6.518,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 76.524,
+       "median": 76.472,
+       "min": 76.42,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b",
+     "precision": "f16",
+     "repeats": 5,
+     "series": "llama.cpp (CUDA)",
+     "set": "2026-12-20-rtx-pro-6000-blackwell-qwen3-4b-llamacpp",
+     "spread": {
+      "decode_tok_s": {
+       "max": 153.322,
+       "min": 153.322
+      },
+      "prefill_tok_s": {
+       "max": 26781.1,
+       "min": 26781.1
+      },
+      "tpot_ms": {
+       "max": 6.522,
+       "min": 6.522
+      },
+      "ttft_ms": {
+       "max": 76.472,
+       "min": 76.472
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "cuda",
      "band": 0.002,
      "cells": {
       "unverified": 0,
@@ -23391,7 +24324,7 @@
       "framework_version": "b29c606"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -23521,6 +24454,157 @@
       "workspace_bytes": {
        "max": 316407808,
        "min": 316407808
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "cuda",
+     "band": 0.006,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-20",
+     "framework": "llamacpp",
+     "host_labels": [
+      "AMD EPYC 9355 32-Core Processor, driver 595.112.07"
+     ],
+     "hosts": 1,
+     "identity": {
+      "framework_version": "7b923e6"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 141.063,
+       "median": 140.96,
+       "min": 140.145,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 43349.217,
+       "median": 43231.715,
+       "min": 42679.047,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 1245708288,
+       "median": 1245708288,
+       "min": 1245708288,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 8498171904,
+       "median": 7038631936,
+       "min": 4014108672,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 8632074240,
+       "median": 585302016,
+       "min": 585302016,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 3428884480,
+       "median": 2658025472,
+       "min": 2657968128,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 10414653440,
+       "median": 10414653440,
+       "min": 10414653440,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 23242.65,
+       "median": 23240.5,
+       "min": 23229.0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 7.135,
+       "median": 7.094,
+       "min": 7.089,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 352.663,
+       "median": 352.488,
+       "min": 352.456,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 8045325189,
+       "median": 8045325189,
+       "min": 8045325189,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 340808172,
+       "median": 340808172,
+       "min": 340808172,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b",
+     "over_sweep": true,
+     "precision": "f16",
+     "repeats": 5,
+     "series": "llama.cpp (CUDA)",
+     "set": "2026-12-20-rtx-pro-6000-blackwell-qwen3-4b-llamacpp",
+     "spread": {
+      "decode_tok_s": {
+       "max": 140.96,
+       "min": 140.96
+      },
+      "energy_j": {
+       "max": 43231.715,
+       "min": 43231.715
+      },
+      "kv_bytes": {
+       "max": 1245708288,
+       "min": 1245708288
+      },
+      "load_rss_bytes": {
+       "max": 7038631936,
+       "min": 7038631936
+      },
+      "load_vram_bytes": {
+       "max": 585302016,
+       "min": 585302016
+      },
+      "peak_rss_bytes": {
+       "max": 2658025472,
+       "min": 2658025472
+      },
+      "peak_vram_bytes": {
+       "max": 10414653440,
+       "min": 10414653440
+      },
+      "prefill_tok_s": {
+       "max": 23240.5,
+       "min": 23240.5
+      },
+      "tpot_ms": {
+       "max": 7.094,
+       "min": 7.094
+      },
+      "ttft_ms": {
+       "max": 352.488,
+       "min": 352.488
+      },
+      "weights_bytes": {
+       "max": 8045325189,
+       "min": 8045325189
+      },
+      "workspace_bytes": {
+       "max": 340808172,
+       "min": 340808172
       }
      },
      "verified": true
@@ -28925,7 +30009,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -28974,6 +30058,81 @@
       "ttft_ms": {
        "max": 47.534,
        "min": 47.534
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.013,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-20",
+     "framework": "poot",
+     "host_labels": [
+      "AMD EPYC 9355 32-Core Processor, driver 595.112.07"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "44608eefbff179baeed7d7d3306ad91616f83eca",
+      "checkpoint_digest": "blake3:bc7103c37f5fe62afaa7d9c88724ba7cd2c199b03b15833fa215f1111c170e00",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 106.675,
+       "median": 106.598,
+       "min": 104.697,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 2630.827,
+       "median": 2623.166,
+       "min": 2583.076,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 9.551,
+       "median": 9.381,
+       "min": 9.374,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 49.553,
+       "median": 48.796,
+       "min": 48.654,
+       "n": 5
+      }
+     },
+     "model": "qwen4-35b-a3b-q6",
+     "precision": "q6_k",
+     "repeats": 5,
+     "series": "poot (PTX)",
+     "set": "2026-12-20-rtx-pro-6000-blackwell-qwen4-35b-a3b-q6-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 106.598,
+       "min": 106.598
+      },
+      "prefill_tok_s": {
+       "max": 2623.166,
+       "min": 2623.166
+      },
+      "tpot_ms": {
+       "max": 9.381,
+       "min": 9.381
+      },
+      "ttft_ms": {
+       "max": 48.796,
+       "min": 48.796
       }
      },
      "verified": true
@@ -29186,7 +30345,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -29346,6 +30505,192 @@
       "workspace_bytes": {
        "max": 1539967804,
        "min": 1539967804
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.013,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-20",
+     "framework": "poot",
+     "host_labels": [
+      "AMD EPYC 9355 32-Core Processor, driver 595.112.07"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "44608eefbff179baeed7d7d3306ad91616f83eca",
+      "checkpoint_digest": "blake3:bc7103c37f5fe62afaa7d9c88724ba7cd2c199b03b15833fa215f1111c170e00",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 105.319,
+       "median": 105.222,
+       "min": 103.255,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 18523.808,
+       "median": 13306.598,
+       "min": 13153.375,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 247222760,
+       "median": 247222760,
+       "min": 247222760,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 707919872,
+       "median": 690057216,
+       "min": 686665728,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 30549409792,
+       "median": 30549409792,
+       "min": 30549409792,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 814940160,
+       "median": 762429440,
+       "min": 759656448,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 31128223744,
+       "median": 31128223744,
+       "min": 31128223744,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 5686.104,
+       "median": 5625.293,
+       "min": 5584.708,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 332025856,
+       "median": 316317696,
+       "min": 313544704,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 135266304,
+       "median": 93249536,
+       "min": 93249536,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 9.685,
+       "median": 9.504,
+       "min": 9.495,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 1466.863,
+       "median": 1456.28,
+       "min": 1440.705,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 28984482948,
+       "median": 28984482948,
+       "min": 28984482948,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 371729772,
+       "median": 371729772,
+       "min": 371729772,
+       "n": 5
+      }
+     },
+     "model": "qwen4-35b-a3b-q6",
+     "over_sweep": true,
+     "precision": "q6_k",
+     "repeats": 5,
+     "series": "poot (PTX)",
+     "set": "2026-12-20-rtx-pro-6000-blackwell-qwen4-35b-a3b-q6-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 105.222,
+       "min": 105.222
+      },
+      "energy_j": {
+       "max": 13306.598,
+       "min": 13306.598
+      },
+      "kv_bytes": {
+       "max": 247222760,
+       "min": 247222760
+      },
+      "load_rss_bytes": {
+       "max": 690057216,
+       "min": 690057216
+      },
+      "load_vram_bytes": {
+       "max": 30549409792,
+       "min": 30549409792
+      },
+      "peak_rss_bytes": {
+       "max": 762429440,
+       "min": 762429440
+      },
+      "peak_vram_bytes": {
+       "max": 31128223744,
+       "min": 31128223744
+      },
+      "prefill_tok_s": {
+       "max": 5625.293,
+       "min": 5625.293
+      },
+      "rss_anon_bytes": {
+       "max": 316317696,
+       "min": 316317696
+      },
+      "rss_file_bytes": {
+       "max": 93249536,
+       "min": 93249536
+      },
+      "staging_bytes": {
+       "max": 0,
+       "min": 0
+      },
+      "tpot_ms": {
+       "max": 9.504,
+       "min": 9.504
+      },
+      "ttft_ms": {
+       "max": 1456.28,
+       "min": 1456.28
+      },
+      "weights_bytes": {
+       "max": 28984482948,
+       "min": 28984482948
+      },
+      "workspace_bytes": {
+       "max": 371729772,
+       "min": 371729772
       }
      },
      "verified": true

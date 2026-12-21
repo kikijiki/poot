@@ -1,0 +1,541 @@
+{
+  "matrixCapabilities": [
+    {
+      "id": "dense",
+      "label": "Dense",
+      "sub": "Llama, Qwen3, Gemma 3/4, Phi-3"
+    },
+    {
+      "id": "packed",
+      "label": "Packed Quant",
+      "sub": "GGUF K/I/MXFP4, GPTQ, AWQ, FP8/4"
+    },
+    {
+      "id": "moe",
+      "label": "MoE",
+      "sub": "Mixtral, Qwen3-MoE, Qwen4, DeepSeek V4"
+    },
+    {
+      "id": "hybrid",
+      "label": "Long-Ctx / GDN",
+      "sub": "Qwen4, Qwen3-Next, Nemotron-H"
+    },
+    {
+      "id": "serve",
+      "label": "Serve",
+      "sub": "OpenAI API, guided, LoRA, prefix"
+    },
+    {
+      "id": "spec",
+      "label": "Speculative / MTP",
+      "sub": "n-gram, draft model, MTP"
+    },
+    {
+      "id": "multigpu",
+      "label": "Multi-GPU",
+      "sub": "Tensor and pipeline parallel"
+    }
+  ],
+  "matrixBackends": [
+    {
+      "id": "wgpu",
+      "name": "wgpu",
+      "kind": "gpu",
+      "kindLabel": "GPU",
+      "sub": "Any Vulkan GPU (SPIR-V)",
+      "cells": {
+        "dense": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "All family fixtures plan",
+          "detail": "Dense models (Llama, Qwen3, Gemma 3/4, Phi-3) plan and run on any Vulkan-capable GPU through wgpu."
+        },
+        "packed": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "All weight formats plan",
+          "detail": "GGUF K-quants, I-quants, MXFP4 and packed GPTQ, AWQ, FP8, FP4 stay packed in device memory."
+        },
+        "moe": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Plans + Qwen4-35B-A3B runs",
+          "detail": "MoE families plan and Qwen4-35B-A3B runs on Strix Halo; single-buffer limits refuse oversized expert stacks cleanly."
+        },
+        "hybrid": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Scan recurrence + Qwen4",
+          "detail": "Hybrid models (Qwen4, Qwen3-Next, Nemotron-H) plan and run; long-context prefill and very large MoE memory footprint are active work."
+        },
+        "serve": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Full server surface",
+          "detail": "OpenAI-compatible chat, completions, embeddings, reranking, paged KV, continuous batching, prefix reuse, LoRA, and guided output."
+        },
+        "spec": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Draft, lookup + MTP",
+          "detail": "Prompt lookup (n-gram), draft model, and built-in MTP speculative decoding are verified in the wgpu device lane."
+        },
+        "multigpu": {
+          "status": "planned",
+          "label": "Planned",
+          "short": "Refused (no peer copy)",
+          "detail": "Multi-GPU tensor and pipeline groups require peer copy; wgpu refuses multi-GPU placement cleanly at startup."
+        }
+      }
+    },
+    {
+      "id": "vulkan",
+      "name": "Vulkan",
+      "kind": "gpu",
+      "kindLabel": "GPU",
+      "sub": "Raw Vulkan (ash / SPIR-V)",
+      "cells": {
+        "dense": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Recorded command buffers",
+          "detail": "Dense families plan and run with recorded Vulkan command buffers under the Khronos validation layer."
+        },
+        "packed": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Packed quants + int8 dot",
+          "detail": "Packed GGUF K-quants, I-quants, MXFP4, GPTQ, AWQ, FP8, and FP4 plan on raw Vulkan with quantized dot-product kernels."
+        },
+        "moe": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Qwen4-35B-A3B verified",
+          "detail": "MoE families plan and Qwen4-35B-A3B runs on Strix Halo Vulkan; single-buffer limits are enforced by typed planner refusals."
+        },
+        "hybrid": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Hybrid families plan & run",
+          "detail": "Qwen4, Qwen3-Next, and Nemotron-H plan on Vulkan; very large MoE long-context prefill optimization is ongoing."
+        },
+        "serve": {
+          "status": "partial",
+          "label": "Partial",
+          "short": "Serves; smaller lane suite",
+          "detail": "The server handles generation and paged KV on Vulkan; broader batched, guided, and LoRA lane coverage focuses on wgpu, ROCm, and PTX."
+        },
+        "spec": {
+          "status": "partial",
+          "label": "Partial",
+          "short": "Shared driver; no lane case",
+          "detail": "Uses the shared backend-neutral driver path; the Vulkan device lane currently has no dedicated speculative cases."
+        },
+        "multigpu": {
+          "status": "planned",
+          "label": "Planned",
+          "short": "Refused (no peer copy)",
+          "detail": "Multi-GPU tensor and pipeline groups are not yet supported on raw Vulkan and are refused at startup."
+        }
+      }
+    },
+    {
+      "id": "rocm",
+      "name": "ROCm",
+      "kind": "gpu",
+      "kindLabel": "GPU",
+      "sub": "AMD raw HSA / AQL",
+      "cells": {
+        "dense": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Recorded AQL replay",
+          "detail": "Dense models run over recorded AQL packet replay on AMD GPUs with zero vendor BLAS libraries."
+        },
+        "packed": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "All weight formats plan",
+          "detail": "Packed GGUF K-quants, I-quants, MXFP4, GPTQ, AWQ, FP8, and FP4 stay packed in device memory with no host f32 copy."
+        },
+        "moe": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Qwen4-35B-A3B + Mixtral",
+          "detail": "MoE models plan and run on ROCm, including Qwen4-35B-A3B and multimodal projection weights."
+        },
+        "hybrid": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Recurrence scan + long ctx",
+          "detail": "Hybrid recurrence models plan and run on ROCm; memory footprint and long-context prefill on very large MoE are active work."
+        },
+        "serve": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Full server surface",
+          "detail": "Full server surface verified on ROCm: OpenAI API, embeddings, rerank, paged KV, continuous batching, prefix reuse, guided output, and LoRA."
+        },
+        "spec": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Draft, lookup + MTP",
+          "detail": "Prompt lookup (n-gram), draft model, and model-native MTP speculative decoding are verified in the ROCm device lane."
+        },
+        "multigpu": {
+          "status": "planned",
+          "label": "Planned",
+          "short": "Single GPU only today",
+          "detail": "ROCm currently drives a single GPU; multi-GPU groups are refused at startup naming missing peer copy."
+        }
+      }
+    },
+    {
+      "id": "ptx",
+      "name": "PTX",
+      "kind": "gpu",
+      "kindLabel": "GPU",
+      "sub": "NVIDIA CUDA graphs (no cuBLAS)",
+      "cells": {
+        "dense": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "CUDA graph replay",
+          "detail": "Dense families run with CUDA graph replay directly from Rust-generated PTX kernels with no cuBLAS or cuDNN."
+        },
+        "packed": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "All formats + MXFP4 / Q6_K",
+          "detail": "All packed GGUF and safetensors formats plan on PTX, including MXFP4, Q4_K, and Q6_K checkpoints."
+        },
+        "moe": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Qwen4 + gpt-oss-20b verified",
+          "detail": "Sparse MoE models plan and run on PTX alongside multimodal projections; GEMV and tensor-core attention speed work is active."
+        },
+        "hybrid": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Hybrid + multimodal",
+          "detail": "Qwen4, Qwen3-Next, and Nemotron-H plan and run on PTX; speed work targets bandwidth-bound GEMV, tensor-core attention, and prefill."
+        },
+        "serve": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Full server surface",
+          "detail": "OpenAI-compatible serving, embeddings, rerank, paged KV, continuous batching, prefix reuse, guided output, and LoRA verified on PTX."
+        },
+        "spec": {
+          "status": "verified",
+          "label": "Verified",
+          "short": "Draft, lookup + MTP",
+          "detail": "Prompt lookup (n-gram), draft model, and model-native MTP speculative decoding are verified in the PTX device lane."
+        },
+        "multigpu": {
+          "status": "building",
+          "label": "Building",
+          "short": "Partial: 2 GPUs; 2/4 val",
+          "detail": "Tensor parallelism is served on two NVIDIA GPUs of one node; real-checkpoint validation on two and four GPUs is in progress."
+        }
+      }
+    },
+    {
+      "id": "npu4",
+      "name": "Intel NPU4",
+      "kind": "npu",
+      "kindLabel": "NPU",
+      "sub": "Experimental (Lunar Lake)",
+      "cells": {
+        "dense": {
+          "status": "experimental",
+          "label": "Experimental",
+          "short": "Width-split prefill",
+          "detail": "Serves width-split prefill alongside an integrated GPU with shared host buffer state; no model is served on the NPU alone."
+        },
+        "packed": {
+          "status": "planned",
+          "label": "Planned",
+          "short": "Narrow dtype scope",
+          "detail": "Experimental lowering with narrow dtype coverage; full packed quantization support is not yet built on NPU."
+        },
+        "moe": {
+          "status": "no",
+          "label": "Refused",
+          "short": "Typed planner refusal",
+          "detail": "Unsupported MoE ops fail at planning with a typed refusal rather than silently falling back."
+        },
+        "hybrid": {
+          "status": "no",
+          "label": "Refused",
+          "short": "Not supported yet",
+          "detail": "Hybrid recurrence and MoE families are not yet lowered to Intel NPU4."
+        },
+        "serve": {
+          "status": "experimental",
+          "label": "Experimental",
+          "short": "Server width-split gen",
+          "detail": "Verified in the server for width-split generation with an iGPU (no embeddings, draft model, MTP, or LoRA)."
+        },
+        "spec": {
+          "status": "no",
+          "label": "Not supported",
+          "short": "Disabled on splits",
+          "detail": "Width splits serve plain generation only; speculative decoding is disabled."
+        },
+        "multigpu": {
+          "status": "no",
+          "label": "N/A",
+          "short": "iGPU width split",
+          "detail": "Pairs with one integrated GPU via step-width splitting rather than symmetric tensor parallelism."
+        }
+      }
+    },
+    {
+      "id": "xdna2",
+      "name": "AMD XDNA2",
+      "kind": "npu",
+      "kindLabel": "NPU",
+      "sub": "Experimental (Strix Halo)",
+      "cells": {
+        "dense": {
+          "status": "experimental",
+          "label": "Experimental",
+          "short": "Compiles full steps",
+          "detail": "Compiles full model steps on hardware and pairs with ROCm decode in library width-split prefill."
+        },
+        "packed": {
+          "status": "planned",
+          "label": "Planned",
+          "short": "BF16 only today",
+          "detail": "Verified XDNA2 steps use BF16 weights; packed quantized lowerings are not yet built for XDNA2."
+        },
+        "moe": {
+          "status": "no",
+          "label": "Refused",
+          "short": "Typed planner refusal",
+          "detail": "The planner refuses unsupported MoE ops cleanly at compile time."
+        },
+        "hybrid": {
+          "status": "no",
+          "label": "Refused",
+          "short": "Narrow model scope",
+          "detail": "Only narrow dense model coverage is verified on AMD XDNA2 today."
+        },
+        "serve": {
+          "status": "building",
+          "label": "Building",
+          "short": "Library split; serve pending",
+          "detail": "Library width-split prefill with ROCm over shared buffers is verified; paged server integration is still in progress."
+        },
+        "spec": {
+          "status": "no",
+          "label": "Not supported",
+          "short": "Disabled on splits",
+          "detail": "Width splits serve generation only; speculative decoding is not enabled on XDNA2."
+        },
+        "multigpu": {
+          "status": "no",
+          "label": "N/A",
+          "short": "ROCm zero-copy split",
+          "detail": "Shares carried state with the ROCm iGPU over zero-copy DMA buffers in library width-split mode."
+        }
+      }
+    }
+  ],
+  "kanbanLanes": [
+    {
+      "id": "core",
+      "title": "Core Engine & Kernels",
+      "desc": "IR fusion, quantization, kernel speed, and benchmark discipline"
+    },
+    {
+      "id": "backends",
+      "title": "Backends & Hardware",
+      "desc": "GPU codegen targets, multi-GPU PTX, and experimental NPUs"
+    },
+    {
+      "id": "models",
+      "title": "Models & Serving",
+      "desc": "Model families, OpenAI server surface, and throughput evaluation"
+    }
+  ],
+  "kanbanCards": [
+    {
+      "id": "k-packed",
+      "lane": "core",
+      "col": "shipped",
+      "scopeTag": "4 GPU backends",
+      "title": "GGUF and safetensors",
+      "line": "Quantized weights stay packed in memory. GGUF: K-quants, I-quants, MXFP4. Packed checkpoints: GPTQ, AWQ, FP8, FP4.",
+      "doc": "/docs/serve/quantized-checkpoints"
+    },
+    {
+      "id": "k-bench",
+      "lane": "core",
+      "col": "shipped",
+      "scopeTag": "Standing grid",
+      "title": "Public benchmarks",
+      "line": "Verified runs next to llama.cpp, on two machines and five models.",
+      "doc": "/docs/performance"
+    },
+    {
+      "id": "k-perf",
+      "lane": "core",
+      "col": "building",
+      "scopeTag": "PTX / ROCm / Vulkan",
+      "title": "Performance: decode, prefill and memory",
+      "line": "Behind llama.cpp on the same backend on decode everywhere; ahead of it on first token on qwen4-35b-a3b-q6 and the small qwen3 models; GPU memory lower on the RTX PRO 6000 PTX qwen3 and gpt-oss-20b rows and higher elsewhere; host memory lower everywhere.",
+      "doc": "/docs/performance"
+    },
+    {
+      "id": "k-speed",
+      "lane": "core",
+      "col": "building",
+      "scopeTag": "PTX -> all GPUs",
+      "title": "Where the speed work goes",
+      "line": "Bandwidth-bound GEMV and tensor-core attention on NVIDIA, then prefill kernels and large-MoE memory.",
+      "doc": "/docs/performance"
+    },
+    {
+      "id": "k-mega",
+      "lane": "core",
+      "col": "next",
+      "scopeTag": "4 GPU backends",
+      "title": "Megakernel decode",
+      "line": "A whole decode step as one persistent GPU launch. Researched; not in the code yet.",
+      "doc": "/docs/architecture/execution"
+    },
+    {
+      "id": "k-fusion-later",
+      "lane": "core",
+      "col": "next",
+      "scopeTag": "All GPUs",
+      "title": "Deeper decode fusion",
+      "line": "Broader graph-level fusion across decode steps beyond current pointwise, reduction, RoPE, and attention passes.",
+      "doc": "/docs/architecture/fusion"
+    },
+    {
+      "id": "k-gpus",
+      "lane": "backends",
+      "col": "shipped",
+      "scopeTag": "wgpu / Vulkan / ROCm / PTX",
+      "title": "Four GPU backends",
+      "line": "Kernels are written in Rust. Any Vulkan GPU: wgpu, Vulkan. AMD: ROCm. NVIDIA: PTX.",
+      "doc": "/docs/serve/choosing-a-backend"
+    },
+    {
+      "id": "k-tp",
+      "lane": "backends",
+      "col": "shipped",
+      "status": "partial",
+      "badge": "Partial",
+      "scopeTag": "PTX only",
+      "title": "Tensor parallelism",
+      "line": "Served on two NVIDIA GPUs of one node.",
+      "doc": "/docs/serve/tensor-parallelism"
+    },
+    {
+      "id": "k-mgpu-val",
+      "lane": "backends",
+      "col": "building",
+      "scopeTag": "PTX only",
+      "title": "Multi-GPU PTX validation",
+      "line": "Real checkpoints on two and four GPUs.",
+      "doc": "/docs/serve/tensor-parallelism"
+    },
+    {
+      "id": "k-npu",
+      "lane": "backends",
+      "col": "building",
+      "status": "experimental",
+      "badge": "Experimental",
+      "scopeTag": "NPU4 / XDNA2",
+      "title": "NPU backends",
+      "line": "Intel NPU4 serves width-split prefill with an iGPU; AMD XDNA2 compiles full model steps.",
+      "doc": "/docs/architecture/npu"
+    },
+    {
+      "id": "k-grid-wide",
+      "lane": "backends",
+      "col": "building",
+      "scopeTag": "Standing grid",
+      "title": "Wider benchmark coverage",
+      "line": "The standing grid is verified: two machines (Strix Halo and one RTX PRO 6000 cloud GPU), five models measured across both machines, with additional hardware and models planned next.",
+      "doc": "/docs/performance"
+    },
+    {
+      "id": "k-hw-later",
+      "lane": "backends",
+      "col": "next",
+      "scopeTag": "New targets",
+      "title": "Other hardware targets",
+      "line": "Additional accelerator targets beyond the four current GPU backends and experimental NPUs.",
+      "doc": "/docs/architecture/backends"
+    },
+    {
+      "id": "k-openai",
+      "lane": "models",
+      "col": "shipped",
+      "scopeTag": "4 GPUs + NPU4 split",
+      "title": "OpenAI-compatible serving",
+      "line": "Chat, completions, embeddings and reranking.",
+      "doc": "/docs/serve/capabilities"
+    },
+    {
+      "id": "k-serve-feat",
+      "lane": "models",
+      "col": "shipped",
+      "scopeTag": "wgpu / ROCm / PTX",
+      "title": "Serving features",
+      "line": "Guided output: JSON schema, regex, GBNF grammar, choice. Speculative: n-gram lookup, draft model, MTP. Also: continuous batching, prefix reuse, LoRA adapters.",
+      "doc": "/docs/serve"
+    },
+    {
+      "id": "k-families",
+      "lane": "models",
+      "col": "shipped",
+      "scopeTag": "4 GPU backends",
+      "title": "Broad model families",
+      "line": "Registered families that plan on at least one backend. Dense: Llama, Qwen3, Gemma 3, Gemma 4, Phi-3. MoE: Mixtral, Qwen3 MoE, DeepSeek V4. Hybrid: Qwen4, Qwen3-Next, Nemotron-H. Encoders: BERT, cross-encoder rerank. Vision-language: Idefics3, Qwen2.5-VL.",
+      "doc": "/docs/develop/supported-models"
+    },
+    {
+      "id": "k-big-moe",
+      "lane": "models",
+      "col": "building",
+      "scopeTag": "4 GPU backends",
+      "title": "Very large MoE",
+      "line": "Memory footprint and long-context prefill.",
+      "doc": "/docs/develop/supported-models"
+    },
+    {
+      "id": "k-serve-bench",
+      "lane": "models",
+      "col": "next",
+      "scopeTag": "Server",
+      "title": "Serve-throughput benchmarks",
+      "line": "Concurrent requests against the server.",
+      "doc": "/docs/performance"
+    },
+    {
+      "id": "k-more-fam",
+      "lane": "models",
+      "col": "next",
+      "scopeTag": "4 GPU backends",
+      "title": "More families and baselines",
+      "line": "Further model families and comparison engines.",
+      "doc": "/docs/develop/supported-models"
+    },
+    {
+      "id": "k-release-later",
+      "lane": "models",
+      "col": "next",
+      "scopeTag": "All targets",
+      "title": "Release packaging & API stability",
+      "line": "Release packaging and an API stability promise (today APIs and formats change without notice).",
+      "doc": "#known-limitations"
+    }
+  ]
+}

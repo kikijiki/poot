@@ -318,11 +318,16 @@ fn try_plan_contraction(
         }))
     };
     // The longest binding a dispatch makes: each weight source at its uploaded word count (the guard word
-    // included), every other value operand (the activation, an epilogue leaf) at its element count, the output
-    // (or Split-K partial scratch) and the metadata. The operands are the activation, one carrier per source,
-    // then the leaves; a carrier binds its source's words, so its graph shape is not its length.
-    let head_operands = 1 + descriptor.sources().len();
-    let carriers = 1..head_operands;
+    // included; multiplied by `experts` for an indexed expert stack), every other value operand (the
+    // activation, row ids/grouping, and any epilogue leaves) at its element count, the output (or Split-K
+    // partial scratch) and the metadata.
+    let lead = rows.leading_operands();
+    let head_operands = lead + descriptor.sources().len();
+    let carriers = lead..head_operands;
+    let stack_experts: u64 = match rows {
+        ContractionRows::Blocks(_) => 1,
+        ContractionRows::Indexed { experts, .. } => experts as u64,
+    };
     let operand_elems: Vec<u64> = value_ids(eqn)
         .into_iter()
         .enumerate()
@@ -334,7 +339,11 @@ fn try_plan_contraction(
         descriptor
             .sources()
             .into_iter()
-            .map(|role| descriptor.slab_words(role) as u64 + 1)
+            .map(|role| {
+                (descriptor.slab_words(role) as u64)
+                    .saturating_mul(stack_experts)
+                    .saturating_add(1)
+            })
             .chain(operand_elems.iter().copied())
             .chain([out_or_partial, meta.len() as u64])
             .max()
@@ -1077,6 +1086,10 @@ fn try_plan_q8_1_contraction(
         ContractionRows::Blocks(_) => 1..(1 + descriptor.sources().len()),
         ContractionRows::Indexed { .. } => 2..(2 + descriptor.sources().len()),
     };
+    let stack_experts: u64 = match rows {
+        ContractionRows::Blocks(_) => 1,
+        ContractionRows::Indexed { experts, .. } => experts as u64,
+    };
     let operand_elems: Vec<u64> = value_ids(eqn)
         .into_iter()
         .enumerate()
@@ -1088,7 +1101,11 @@ fn try_plan_q8_1_contraction(
         descriptor
             .sources()
             .into_iter()
-            .map(|role| descriptor.slab_words(role) as u64 + 1)
+            .map(|role| {
+                (descriptor.slab_words(role) as u64)
+                    .saturating_mul(stack_experts)
+                    .saturating_add(1)
+            })
             .chain(operand_elems.iter().copied())
             .chain([out_or_partial, meta.len() as u64])
             .max()

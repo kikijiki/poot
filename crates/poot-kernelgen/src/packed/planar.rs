@@ -20,7 +20,7 @@ use poot_quant::{
 use super::decode_plan::Factors;
 use super::float_decode::{FloatDecode, emit_float_decode};
 use super::kernel::PackedRunSharing;
-use super::source::Source;
+use super::source::{PieceAlignment, Source};
 use crate::KernelGenError;
 use crate::emit::{BitAddr, Emit, bin, c32, copy, cu};
 use poot_target::RoundingConversions;
@@ -60,6 +60,9 @@ pub(crate) struct PlanarPlan {
     value: ValueMap,
     /// How the `Codes` of a `ValueMap::Float` format decode; `None` for any other value map.
     float: Option<FloatDecode>,
+    /// Known contraction depth `K` when the launch fixes it, used to prove tighter row-start bit
+    /// alignment for multi-word contiguous `Float` runs without assuming divisibility on odd `K`.
+    k: Option<usize>,
     codes: usize,
     scale: Option<usize>,
     zero: Option<usize>,
@@ -101,11 +104,20 @@ impl PlanarPlan {
             operands,
             value: descriptor.value,
             float,
+            k: None,
             codes,
             scale,
             zero,
             group_index,
         })
+    }
+
+    /// Record the contraction depth `K` when the request fixes it so contiguous multi-word runs can
+    /// prove exact row-start alignment (vector loads and zero funnel shifts on aligned `K`, while
+    /// preserving funnel-shifted correctness on odd `K`).
+    pub(crate) fn with_k(mut self, k: Option<usize>) -> Self {
+        self.k = k.filter(|&k| k > 0);
+        self
     }
 
     /// This plan decoding its values through what the device keeps ([`FloatDecode::shifted_on`]): a float code
@@ -223,12 +235,12 @@ impl PlanarPlan {
         self.emit_run_decode(e, at, k0, count, &loaded)
     }
 
-    /// The width in bits of the one field a run of `count` reads whole, or `None` when the run reads each element's
-    /// codes through its own address chain: a `Float` format whose `count` codes starting at a multiple of `count`
-    /// lie contiguously along `K` in one stored row, at most 32 bits for the run.
+    /// The width in bits of the contiguous run of `count` `Float` codes that can be read via
+    /// [`Source::read_run`] (up to 128 bits, 1..=4 32-bit windows), or `None` when the run reads
+    /// each element's codes through its own address chain.
     fn run_field_bits(&self, count: usize) -> Option<u32> {
         let codes = self.operands[self.codes];
-        let field_bits = codes.bits * count as u32;
+        let field_bits = codes.bits.checked_mul(u32::try_from(count).ok()?)?;
         let contiguous_packing = match codes.packing {
             None => true,
             Some(packing) => {
@@ -241,12 +253,40 @@ impl PlanarPlan {
         let sliced = contiguous_packing
             && codes.major == Major::OutMajor
             && codes.grid[1] == Extent::Values(1)
-            && field_bits <= 32;
+            && codes.bits <= 32
+            && 32u32.is_multiple_of(codes.bits)
+            && field_bits <= 128;
         (self.float.is_some() && count > 1 && sliced).then_some(field_bits)
     }
 
+    /// Alignment proven for a contiguous `count`-value run of `Codes` starting at `(o, k0)` with
+    /// `k0` a multiple of `count`. Every row starts at a multiple of `row_bits` and every `k0` step
+    /// advances by a multiple of `field_bits = count * codes.bits`, so every run start is a multiple
+    /// of `gcd(row_bits, field_bits)`.
+    fn run_alignment(&self, count: usize) -> PieceAlignment {
+        let codes = self.operands[self.codes];
+        let field_bits = codes.bits * count as u32;
+        let elem_bits = (codes.element_bytes() as u32) * 8;
+        let row_bits = match self.k {
+            Some(k) => {
+                let row_elems = match codes.packing {
+                    Some(packing) => k.div_ceil(packing.values_per_word),
+                    None => k,
+                };
+                ((row_elems % 128) as u32).wrapping_mul(elem_bits)
+            }
+            None => elem_bits,
+        };
+        let mut a = row_bits;
+        let mut b = field_bits;
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        PieceAlignment::planar_from_stride(a)
+    }
+
     /// What a run reads from memory ahead of its decode: the scale the run shares (decoded, when its elements cannot
-    /// straddle a scale group) then the one field of codes ([`Self::run_field_bits`]). A run that has neither loads
+    /// straddle a scale group) then the contiguous code words ([`Self::run_field_bits`]). A run that has neither loads
     /// nothing here and reads per element in [`Self::emit_run_decode`], so a software pipeline over it is a no-op.
     pub(crate) fn emit_run_load(
         &self,
@@ -263,7 +303,8 @@ impl PlanarPlan {
         if let Some(field_bits) = self.run_field_bits(count) {
             let codes = self.operands[self.codes];
             let addr = self.emit_operand_addr_aligned(e, at, &codes, k0, true);
-            loaded.push(at.src[self.codes].read_bits(e, addr, field_bits));
+            let align = self.run_alignment(count);
+            loaded.extend(at.src[self.codes].read_run(e, addr, field_bits as usize, align));
         }
         loaded
     }
@@ -286,22 +327,29 @@ impl PlanarPlan {
         };
         let codes = self.operands[self.codes];
         let decode = self.float.expect("a field run has a float decode");
-        let field = *loaded.last().expect("a field run loaded its field");
-        debug_assert!(field_bits <= 32);
-        let mask = (1u32 << codes.bits) - 1;
+        let chunks = (field_bits as usize).div_ceil(32);
+        let code_words = &loaded[loaded.len() - chunks..];
+        debug_assert!(field_bits <= 128);
+        debug_assert!(32u32.is_multiple_of(codes.bits));
+        let values_per_word = (32 / codes.bits) as usize;
+        let mask = if codes.bits == 32 {
+            u32::MAX
+        } else {
+            (1u32 << codes.bits) - 1
+        };
         (0..count)
             .map(|j| {
-                let shifted = match j {
-                    0 => field,
-                    _ => bin(
-                        e,
-                        Ty::U32,
-                        BinOp::Shr,
-                        copy(field),
-                        c32(j as u32 * codes.bits),
-                    ),
+                let word = code_words[j / values_per_word];
+                let lane = (j % values_per_word) as u32;
+                let shifted = match lane {
+                    0 => word,
+                    _ => bin(e, Ty::U32, BinOp::Shr, copy(word), c32(lane * codes.bits)),
                 };
-                let code = bin(e, Ty::U32, BinOp::BitAnd, copy(shifted), c32(mask));
+                let code = if codes.bits == 32 {
+                    shifted
+                } else {
+                    bin(e, Ty::U32, BinOp::BitAnd, copy(shifted), c32(mask))
+                };
                 let value = decode.emit(e, code);
                 let own;
                 let factors = match &shared {
@@ -349,13 +397,28 @@ impl PlanarPlan {
             .collect()
     }
 
-    /// What a Gemv lane run shares of this format's decode ([`PackedRunSharing`]). Codes stored one to an
-    /// element read contiguously, so a run shares its scale group like a block format does. Codes packed into words
-    /// (GPTQ, AWQ) are addressed one element at a time whatever the scale does: a run decodes its scale once
-    /// ([`Self::emit_run`]) and still pays an address chain per element, which is why a longer run only spreads the
-    /// loads (gfx1151, 17408 x 5120, GPTQ group 128: 111 GB/s at run 8, 60 at 16, 51 at 32).
+    /// What a Gemv lane run shares of this format's decode ([`PackedRunSharing`]). Contiguous `Float`
+    /// codes along `K` (unpacked FP8 or tightly natural-packed MXFP4 `E2m1Row32`) read through
+    /// multi-word [`Source::read_run`] windows and share their scale group like a block format does.
+    /// Integer codes packed into words (GPTQ, AWQ) are addressed one element at a time whatever the
+    /// scale does: a run decodes its scale once ([`Self::emit_run`]) and still pays an address chain
+    /// per element, which is why a longer run only spreads the loads (gfx1151, 17408 x 5120, GPTQ
+    /// group 128: 111 GB/s at run 8, 60 at 16, 51 at 32).
     pub(crate) fn run_sharing(&self) -> PackedRunSharing {
-        if self.operands[self.codes].packing.is_some() {
+        let codes = self.operands[self.codes];
+        let contiguous_float = self.float.is_some()
+            && codes.major == Major::OutMajor
+            && codes.grid[1] == Extent::Values(1)
+            && match codes.packing {
+                None => true,
+                Some(packing) => {
+                    packing.axis == Axis::K
+                        && packing.lanes == LaneOrder::Natural
+                        && packing.values_per_word as u32 * codes.bits
+                            == packing.word_bytes as u32 * 8
+                }
+            };
+        if !contiguous_float {
             return PackedRunSharing::Elementwise;
         }
         match self.scale_run() {
@@ -387,7 +450,9 @@ impl PlanarPlan {
     }
 
     /// `operand`'s raw stored bits at logical `(o, k)`: `poot_quant::decode::read_planar`'s
-    /// `element`/`lane`/`stored_shape`/address chain, emitted.
+    /// `element`/`lane`/`stored_shape`/address chain, emitted. Whenever `operand.bits` divides 32,
+    /// the bit offset is a multiple of `operand.bits`, so `bit_in_word + operand.bits <= 32` holds
+    /// unconditionally and a single-word [`Source::read_narrow`] suffices.
     fn emit_operand_bits(
         &self,
         e: &mut Emit,
@@ -397,7 +462,11 @@ impl PlanarPlan {
         k: Local,
     ) -> Local {
         let addr = self.emit_operand_addr(e, at, operand, k);
-        at.src[source_index].read_bits(e, addr, operand.bits)
+        if operand.bits <= 32 && 32u32.is_multiple_of(operand.bits) {
+            at.src[source_index].read_narrow(e, addr, operand.bits)
+        } else {
+            at.src[source_index].read_bits(e, addr, operand.bits)
+        }
     }
 
     /// The word-plus-bit address in `operand`'s source of the stored bits at logical `(o, k)`.

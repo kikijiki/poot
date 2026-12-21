@@ -261,49 +261,21 @@ fn emit_e4m3fn(e: &mut Emit, bits: Local) -> Local {
 }
 
 /// OCP E2M1 (FP4) to f32 (`scalar::e2m1_to_f32`): every code is admitted (E2M1 has no NaN or
-/// infinity encoding), so both cases are the complete decoder.
+/// infinity encoding). For unsigned magnitude `mag = bits & 0x07` (`0..=7`), the exact IEEE-754
+/// f32 magnitude bits are `mag * 0x3f00_0000` when `mag < 2` (`0.0` and `0.5`) and
+/// `(mag + 252) << 22` when `mag >= 2` (`1.0, 1.5, 2.0, 3.0, 4.0, 6.0`).
 fn emit_e2m1(e: &mut Emit, bits: Local) -> Local {
     let sign = {
         let masked = bin(e, Ty::U32, BinOp::BitAnd, copy(bits), c32(0x08));
         bin(e, Ty::U32, BinOp::Shl, copy(masked), c32(28))
     };
-    let exponent = {
-        let shifted = bin(e, Ty::U32, BinOp::Shr, copy(bits), c32(1));
-        bin(e, Ty::U32, BinOp::BitAnd, copy(shifted), c32(0x03))
+    let mag = bin(e, Ty::U32, BinOp::BitAnd, copy(bits), c32(0x07));
+    let is_subnormal = bin(e, Ty::Bool, BinOp::Lt, copy(mag), c32(2));
+    let subnormal_bits = bin(e, Ty::U32, BinOp::Mul, copy(mag), c32(0x3f00_0000));
+    let normal_bits = {
+        let biased = bin(e, Ty::U32, BinOp::Add, copy(mag), c32(252));
+        bin(e, Ty::U32, BinOp::Shl, copy(biased), c32(22))
     };
-    let mantissa = bin(e, Ty::U32, BinOp::BitAnd, copy(bits), c32(0x01));
-    let is_subnormal = bin(e, Ty::Bool, BinOp::Eq, copy(exponent), c32(0));
-
-    // subnormal: mantissa * 0.5 (mantissa is 0 or 1: this is either 0.0 or 0.5).
-    let mantissa_f32 = uitofp(e, mantissa);
-    let magnitude = e.let_(
-        Ty::F32,
-        Rvalue::BinaryOp(
-            BinOp::Mul,
-            copy(mantissa_f32),
-            poot_kernel_ir::Operand::Const(poot_kernel_ir::Constant::F32(0.5)),
-        ),
-    );
-    let subnormal_bits = e.let_(
-        Ty::U32,
-        Rvalue::Bitcast {
-            to: Ty::U32,
-            operand: copy(magnitude),
-        },
-    );
-
-    // normal: (exponent+126)<<23 | mantissa<<22 (unsigned magnitude; sign is ORed in below).
-    let biased = bin(e, Ty::U32, BinOp::Add, copy(exponent), c32(126));
-    let exponent_bits = bin(e, Ty::U32, BinOp::Shl, copy(biased), c32(23));
-    let mantissa_bits = bin(e, Ty::U32, BinOp::Shl, copy(mantissa), c32(22));
-    let normal_bits = bin(
-        e,
-        Ty::U32,
-        BinOp::BitOr,
-        copy(exponent_bits),
-        copy(mantissa_bits),
-    );
-
     let magnitude_bits = select_u32(e, is_subnormal, subnormal_bits, normal_bits);
     let result_bits = bin(e, Ty::U32, BinOp::BitOr, copy(magnitude_bits), copy(sign));
     bitcast_f32(e, result_bits)

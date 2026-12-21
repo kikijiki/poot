@@ -68,7 +68,7 @@ pub(crate) fn fuse_widening_casts(g: &Graph) -> Result<Graph, EditError> {
                     Some((0usize, LocalId::new(position - head.operands() + 1)))
                 }
                 OpKind::SiblingContraction { kind, output, .. } => output
-                    .extra_input_at(kind.weight_operands(output.siblings()), position)
+                    .extra_input_at(kind.head_operands(output.siblings()), position)
                     .map(|(region_idx, _, local)| (region_idx, local)),
                 _ => None,
             };

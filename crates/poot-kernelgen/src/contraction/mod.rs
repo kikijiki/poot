@@ -1873,20 +1873,19 @@ mod tests {
 
     /// POOT-1505: a shape no fragment tiling holds at a whole-request depth stages one fragment step a round, and only
     /// such a shape. On a one-wave fragment workgroup a narrowed packed linear of 4 rows over an act-order GPTQ weight
-    /// (8 columns of 256, 4 groups) holds 104 registers in the 16 x 16 tile at a 32-deep round (word-aligned
-    /// `GroupIndex` reads issue one word load per element instead of two, shrinking 136 to 104): on the default 256-VGPR
-    /// SPIR-V caps (held share 128) it holds 32, and on a 192-register lane file (held share 96) it plans at 16 (56)
-    /// while the same linear over Q8_0 still holds a 64-deep round and keeps it. Mutation: drop the one-step fallback of
-    /// `RegisterTiling::candidates`; the 192-register GPTQ row has no fragment tiling and reads `None`.
+    /// (8 columns of 256, 4 groups) fits a 32-deep round on the default 256-VGPR SPIR-V caps (held share 128), and on
+    /// a tightened 160-register lane file (held share 80) it falls back to one 16-deep fragment step while the same
+    /// linear over Q8_0 still holds a whole 32-deep round (and 64 on the 256-VGPR lane). Mutation: drop the one-step
+    /// fallback of `RegisterTiling::candidates`; the 160-register GPTQ row has no fragment tiling and reads `None`.
     #[test]
     fn a_shape_no_whole_round_holds_stages_one_fragment_step() {
         use poot_quant::{GroupMap, WeightFormat};
         let caps_256 =
             poot_test_util::device_caps::default_caps_for(poot_target::Backend::SpirvVulkan);
-        let caps_192 = poot_target::DeviceCaps {
+        let caps_160 = poot_target::DeviceCaps {
             register_file: poot_target::Queried::Known(poot_target::RegisterFile {
-                per_lane: 192,
-                per_workgroup: 192 * 32,
+                per_lane: 160,
+                per_workgroup: 160 * 32,
             }),
             ..caps_256
         };
@@ -1913,22 +1912,22 @@ mod tests {
         assert_eq!(
             depth(act_order, &caps_256),
             Some(32),
-            "the act-order GPTQ linear fits a 32-deep round (104 <= 128) on a 256-VGPR lane"
+            "the act-order GPTQ linear fits a 32-deep round on a 256-VGPR lane"
         );
         assert_eq!(
-            depth(act_order, &caps_192),
+            depth(act_order, &caps_160),
             Some(16),
-            "the act-order GPTQ linear falls back to one 16-deep fragment step on a 96-register held share"
+            "the act-order GPTQ linear falls back to one 16-deep fragment step on an 80-register held share"
         );
         assert_eq!(
-            depth(WeightFormat::Q8_0, &caps_192),
-            Some(64),
-            "the Q8_0 linear still holds a 64-deep round"
+            depth(WeightFormat::Q8_0, &caps_160),
+            Some(32),
+            "the Q8_0 linear still holds a whole 32-deep round on an 80-register held share"
         );
         assert_eq!(
             depth(WeightFormat::Q8_0, &caps_256),
             Some(64),
-            "the Q8_0 linear holds its 64-deep round (104 <= 128)"
+            "the Q8_0 linear holds its 64-deep round on a 256-VGPR lane"
         );
     }
 

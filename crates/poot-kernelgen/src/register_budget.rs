@@ -1200,7 +1200,7 @@ fn the_planned_packed_expert_tilings_spill_no_register() {
 }
 
 /// POOT-1766: `E2m1Row32` (`MXFP4`) expert contractions slice contiguous 4-nibble runs as one 16-bit field
-/// (`StagedWeight::run_registers(4) == 8` rather than 14), so on gfx1151 the 32-expert `(5760, 2880)` and
+/// (`StagedWeight::run_registers(4) == 7` rather than 14), so on gfx1151 the 32-expert `(5760, 2880)` and
 /// `(2880, 2880)` prefill projections fit the 128-VGPR loop budget at a 64-deep fragment round even at 512 routed rows
 /// (128 tokens at top-4), emit `v_wmma_f32_16x16x16_f16`, and spill no register.
 ///
@@ -1212,8 +1212,8 @@ fn the_planned_e2m1row32_expert_tilings_admit_deep_rounds_and_spill_no_register(
     let format = poot_quant::WeightFormat::E2m1Row32;
     assert_eq!(
         crate::StagedWeight::Packed(format).run_registers(4),
-        Some(8),
-        "two u32 words for the shared E8M0 scale read, two for the 16-bit code field read, and four decoded f32 values"
+        Some(7),
+        "one u32 word for the shared E8M0 scale read, two for the 16-bit code field read, and four decoded f32 values"
     );
     for (n, k) in [(5760usize, 2880usize), (2880, 2880)] {
         for m in [512usize, 2048] {
@@ -1729,6 +1729,58 @@ fn the_clustered_f16_gqa_split_kv_decode_loads_wide_vectors_and_spills_no_regist
         assert_eq!(
             spilled, 0,
             "combine body spilled {spilled} VGPRs ({used_vgprs} VGPRs)"
+        );
+    }
+}
+
+/// POOT-1617: on gfx1151, a packed decode Gemv emitted with `GemvActivation::Scalar` (the planner's ROCm read)
+/// merges its contiguous 4-byte activation reads into 16-byte `global_load_b128` vector loads in the compiled
+/// AMDGCN ISA (`run / 4` = 8 vector loads at run 32, 4 at run 16). That backend vectorization is the structural
+/// basis for `GemvBodyCost` coalescing consecutive scalar activation loads up to `VECTOR_LOAD_BYTES`.
+///
+/// Mutation: break the contiguous activation index stride in `gemv.rs` (or assert zero `global_load_b128`);
+/// the vector load count drops below `run / 4` and this row goes red.
+#[test]
+fn packed_gemv_scalar_activation_merges_to_global_load_b128_on_gfx1151() {
+    use crate::{ContractionSpec, GemvActivation, KernelRequest, PackedContraction, PackedRows};
+
+    let caps = gfx1151_caps();
+    let limits = crate::BodyLimits {
+        max_instructions: std::num::NonZeroUsize::new(1 << 20).unwrap(),
+        max_locals: std::num::NonZeroUsize::new(1 << 16).unwrap(),
+    };
+    for unroll in [16u32, 32] {
+        let schedule = crate::Schedule::Gemv {
+            width: 256,
+            cols: 8,
+            unroll,
+            activation: GemvActivation::Scalar,
+            rows: crate::GemvRows::ONE,
+            depth: crate::LoadDepth::ONE,
+        };
+        let request = KernelRequest::Contraction(ContractionSpec::Packed(PackedContraction {
+            format: poot_quant::WeightFormat::Q4_K,
+            rows: PackedRows::Blocks,
+            schedule,
+            epilogue: None,
+            grid: [schedule.grid_threads(1, 1, 4096) as u32, 1, 1],
+            meta: vec![2560, 4096],
+            precision: poot_graph_ir::OperandPrecision::Exact,
+            activation_stored: None,
+        }));
+        let mut body = crate::generate(&request, &caps, &limits).unwrap().body;
+        body.name = format!("q4_k_scalar_u{unroll}_b128_check");
+        let Some(code_object) = compiled_code_object(&body) else {
+            return;
+        };
+        let Some(isa) = disassembly(&code_object) else {
+            return;
+        };
+        let b128_count = isa.matches("global_load_b128").count();
+        let expected = (unroll / 4) as usize;
+        assert!(
+            b128_count >= expected,
+            "Q4_K scalar activation run {unroll} on gfx1151: expected >= {expected} global_load_b128 loads, got {b128_count}\n{isa}"
         );
     }
 }

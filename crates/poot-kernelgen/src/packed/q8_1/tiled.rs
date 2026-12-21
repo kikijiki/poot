@@ -13,14 +13,15 @@ use poot_target::RoundingConversions;
 
 use super::Q8_1Schedule;
 use super::lds::{
-    Q8_1BlockInfo, RawWeightStage, emit_decode_subblock_factors, emit_stage_raw_weight_blocks,
-    emit_unpack_s8x4_from_lds,
+    HoistedColFactors, Q8_1BlockInfo, RawWeightStage, emit_decode_subblock_factors_const,
+    emit_hoist_block_factors, emit_stage_raw_weight_blocks, emit_unpack_s8x4_const,
+    emit_unpack_s8x4_const_half_tid,
 };
 use super::quantize::emit_f16_bits_to_f32;
 use crate::KernelGenError;
 use crate::PackedRows;
 use crate::contraction::{BoundEpilogue, Epilogue, emit_poison};
-use crate::emit::{Emit, bin, c32, copy, cu, emit_read_meta};
+use crate::emit::{Emit, bin, c32, copy, cu};
 use crate::helpers::{Alloc, elem, guard, ld, local, slice_dtype};
 use crate::precision::{store_value, stored_ty};
 
@@ -40,12 +41,20 @@ const A_CODES_LDS_ARRAY: u8 = 1;
 const A_META_LDS_ARRAY: u8 = 2;
 
 /// Owned accumulator coordinates and persistent `f32` registers for one lane.
+///
+/// Stores a single `(r_base, c_base)` pair plus compile-time `(row_offsets, col_offsets)` so
+/// tile coordinates stay in 2 registers across the `wb` loop instead of `rows.len() + cols.len()`
+/// 64-bit live locals.
 struct LaneAccumulators {
-    /// Tile-relative row index for each owned row (`0..edge_m`).
-    rows: Vec<Local>,
-    /// Tile-relative column index for each owned column (`0..edge_n`).
-    cols: Vec<Local>,
-    /// Persistent `Ty::F32` accumulators in row-major `[rows.len() * cols.len()]` order.
+    /// Base tile-relative row index (`0..edge_m`).
+    r_base: Local,
+    /// Constant row offsets added to `r_base` for each owned row.
+    row_offsets: Vec<usize>,
+    /// Base tile-relative column index (`0..edge_n`).
+    c_base: Local,
+    /// Constant column offsets added to `c_base` for each owned column.
+    col_offsets: Vec<usize>,
+    /// Persistent `Ty::F32` accumulators in row-major `[row_offsets.len() * col_offsets.len()]` order.
     accs: Vec<Local>,
 }
 
@@ -74,8 +83,50 @@ struct SetupState {
     groups: Option<Local>,
 }
 
+/// Read `metadata[index]` as `Ty::U32`.
+fn read_meta_u32(e: &mut Emit, metadata: Local, index: usize) -> Local {
+    let idx = e.let_(Ty::Usize, Rvalue::Use(cu(index)));
+    e.let_(Ty::U32, Rvalue::Use(Operand::Copy(elem(metadata, idx))))
+}
+
+/// Cast a `Ty::U32` local to `Ty::Usize`.
+fn u32_to_usize(e: &mut Emit, v: Local) -> Local {
+    e.let_(
+        Ty::Usize,
+        Rvalue::Cast {
+            to: Ty::Usize,
+            operand: copy(v),
+        },
+    )
+}
+
+/// Cast a `Ty::Usize` local to `Ty::U32`.
+fn usize_to_u32(e: &mut Emit, v: Local) -> Local {
+    e.let_(
+        Ty::U32,
+        Rvalue::Cast {
+            to: Ty::U32,
+            operand: copy(v),
+        },
+    )
+}
+
+/// Add a compile-time constant offset to a `Ty::Usize` base local (returning `base` unchanged when `off == 0`).
+fn add_const_us(e: &mut Emit, base: Local, off: usize) -> Local {
+    if off == 0 {
+        base
+    } else {
+        bin(e, Ty::Usize, BinOp::Add, copy(base), cu(off))
+    }
+}
+
 /// Generate a tiled `Q8_1` `PackedContraction` body for `format`, `rows`, `schedule`, and optional
 /// `epilogue`.
+///
+/// Stages all `n_sub = block.values / 32` `Q8_1` activation sub-blocks together with the raw
+/// packed weight block once per `wb` iteration (2 barriers per weight block instead of `2 * n_sub`),
+/// hoists block-wide `Scale`/`Min` headers once per `wb`, and unrolls `sub in 0..n_sub` with
+/// compile-time bit offsets and `Ty::U32` lane arithmetic.
 pub(crate) fn packed_q8_1_tiled_body(
     name: &str,
     format: WeightFormat,
@@ -126,7 +177,6 @@ pub(crate) fn packed_q8_1_tiled_body(
     let gy = al.add(Ty::Usize, false);
     let lane = al.add(Ty::Usize, false);
     let wb = al.add(Ty::Usize, true);
-    let sub = al.add(Ty::Usize, true);
 
     // Blocks 0..3: thread indices.
     let bb0 = BasicBlock {
@@ -168,23 +218,17 @@ pub(crate) fn packed_q8_1_tiled_body(
     setup_e.assign(Place::local(wb), Rvalue::Use(copy(state.wb_start)));
     let setup_stmts = setup_e.take();
 
-    // Fixed CFG layout:
+    // Fixed CFG layout (2 barriers per wb weight block):
     // 3: setup -> (occupied ? 4 : ret_bb) or goto 4
     // 4: wb_head (wb < wb_end ? 5 : store_start)
-    // 5: wb_stage_w (stage raw weight blocks; sub = 0; goto 6)
-    // 6: sub_head (sub < n_sub ? 7 : 9)
-    // 7: sub_stage_a (stage Q8_1 A codes + meta; barrier -> 8)
-    // 8: sub_compute (IntMma or IntDot4 + rescale; sub += 1; barrier -> 6)
-    // 9: wb_next (wb += 1; goto 4)
-    // 10 .. 10 + 2 * cells: guarded stores
-    // ret_bb = 10 + 2 * cells: Return
+    // 5: wb_stage (stage raw W + all n_sub A_codes + all n_sub A_meta; barrier -> 6)
+    // 6: wb_compute (hoist block headers + unrolled sub in 0..n_sub; wb += 1; barrier -> 4)
+    // 7 .. 7 + 2 * cells: guarded stores
+    // ret_bb = 7 + 2 * cells: Return
     const WB_HEAD: u32 = 4;
-    const WB_STAGE_W: u32 = 5;
-    const SUB_HEAD: u32 = 6;
-    const SUB_STAGE_A: u32 = 7;
-    const SUB_COMPUTE: u32 = 8;
-    const WB_NEXT: u32 = 9;
-    const STORE_START: u32 = 10;
+    const WB_STAGE: u32 = 5;
+    const WB_COMPUTE: u32 = 6;
+    const STORE_START: u32 = 7;
     let total_cells = lane_acc.accs.len() as u32;
     let ret_bb = STORE_START + 2 * total_cells;
 
@@ -203,10 +247,10 @@ pub(crate) fn packed_q8_1_tiled_body(
     let wb_ok = bin(&mut e, Ty::Bool, BinOp::Lt, copy(wb), copy(state.wb_end));
     let bb4 = BasicBlock {
         statements: e.take(),
-        terminator: guard(wb_ok, STORE_START, WB_STAGE_W),
+        terminator: guard(wb_ok, STORE_START, WB_STAGE),
     };
 
-    // Block 5: stage raw weight blocks for `wb` into W_LDS_ARRAY, set sub = 0.
+    // Block 5: stage raw weight blocks + all n_sub Q8_1 activation sub-blocks together, then sync.
     let mut e = Emit::new(&mut al);
     emit_stage_raw_weight_blocks(
         &mut e,
@@ -226,45 +270,26 @@ pub(crate) fn packed_q8_1_tiled_body(
             workgroup_lanes: wg_lanes,
         },
     );
-    e.assign(Place::local(sub), Rvalue::Use(cu(0)));
-    let bb5 = BasicBlock {
-        statements: e.take(),
-        terminator: Terminator::Goto {
-            target: BlockId { index: SUB_HEAD },
-        },
-    };
-
-    // Block 6: sub_head.
-    let mut e = Emit::new(&mut al);
-    let sub_ok = bin(&mut e, Ty::Bool, BinOp::Lt, copy(sub), cu(n_sub));
-    let bb6 = BasicBlock {
-        statements: e.take(),
-        terminator: guard(sub_ok, WB_NEXT, SUB_STAGE_A),
-    };
-
-    // Block 7: stage A codes (`edge_m * 8`) and A meta (`edge_m * 2`) for `q8_block = wb * n_sub + sub`.
-    let mut e = Emit::new(&mut al);
     emit_stage_q8_1_activation(
         &mut e,
         &state,
         ActivationStage {
             activation,
             wb,
-            sub,
             n_sub,
             lane,
             edge_m,
             wg_lanes,
         },
     );
-    let bb7 = BasicBlock {
+    let bb5 = BasicBlock {
         statements: e.take(),
         terminator: Terminator::Barrier {
-            target: BlockId { index: SUB_COMPUTE },
+            target: BlockId { index: WB_COMPUTE },
         },
     };
 
-    // Block 8: compute 32 K elements via IntMma or IntDot4, rescale into persistent f32 accs, sub += 1.
+    // Block 6: hoist block-wide Scale/Min once per wb, unroll all n_sub sub-blocks, wb += 1, sync.
     let mut e = Emit::new(&mut al);
     match schedule {
         Q8_1Schedule::IntMma {
@@ -274,7 +299,7 @@ pub(crate) fn packed_q8_1_tiled_body(
             layout,
             ..
         } => {
-            emit_int_mma_subblock(
+            emit_int_mma_wb(
                 &mut e,
                 &info,
                 &lane_acc,
@@ -282,38 +307,28 @@ pub(crate) fn packed_q8_1_tiled_body(
                     waves_n: waves_n as usize,
                     frag_rows: frag_rows as usize,
                     frag_cols: frag_cols as usize,
+                    edge_m,
+                    n_sub,
                     layout,
                     lane,
-                    sub,
                     conversions,
                 },
             );
         }
         Q8_1Schedule::IntDot4 { .. } => {
-            emit_int_dot4_subblock(&mut e, &info, &lane_acc, sub, conversions);
+            emit_int_dot4_wb(&mut e, &info, &lane_acc, edge_m, n_sub, conversions);
         }
     }
-    let next_sub = bin(&mut e, Ty::Usize, BinOp::Add, copy(sub), cu(1));
-    e.assign(Place::local(sub), Rvalue::Use(copy(next_sub)));
-    let bb8 = BasicBlock {
-        statements: e.take(),
-        terminator: Terminator::Barrier {
-            target: BlockId { index: SUB_HEAD },
-        },
-    };
-
-    // Block 9: wb_next.
-    let mut e = Emit::new(&mut al);
     let next_wb = bin(&mut e, Ty::Usize, BinOp::Add, copy(wb), cu(1));
     e.assign(Place::local(wb), Rvalue::Use(copy(next_wb)));
-    let bb9 = BasicBlock {
+    let bb6 = BasicBlock {
         statements: e.take(),
-        terminator: Terminator::Goto {
+        terminator: Terminator::Barrier {
             target: BlockId { index: WB_HEAD },
         },
     };
 
-    let mut blocks = vec![bb0, bb1, bb2, bb3, bb4, bb5, bb6, bb7, bb8, bb9];
+    let mut blocks = vec![bb0, bb1, bb2, bb3, bb4, bb5, bb6];
 
     // Guarded stores for every owned (row, col) cell.
     let bound_epilogue = epilogue.map(|ep| BoundEpilogue {
@@ -321,15 +336,17 @@ pub(crate) fn packed_q8_1_tiled_body(
         leaves: &leaves,
         lanes: &lanes,
     });
-    let n_cols = lane_acc.cols.len();
-    for (ri, &row_in_tile) in lane_acc.rows.iter().enumerate() {
-        for (ci, &col_in_tile) in lane_acc.cols.iter().enumerate() {
+    let n_cols = lane_acc.col_offsets.len();
+    for (ri, &row_off) in lane_acc.row_offsets.iter().enumerate() {
+        for (ci, &col_off) in lane_acc.col_offsets.iter().enumerate() {
             let acc_local = lane_acc.accs[ri * n_cols + ci];
             let check_bb = blocks.len() as u32;
             let write_bb = check_bb + 1;
             let next_bb = check_bb + 2;
 
             let mut e = Emit::new(&mut al);
+            let row_in_tile = add_const_us(&mut e, lane_acc.r_base, row_off);
+            let col_in_tile = add_const_us(&mut e, lane_acc.c_base, col_off);
             let col_in_block = bin(
                 &mut e,
                 Ty::Usize,
@@ -488,11 +505,11 @@ pub(crate) fn packed_q8_1_tiled_body(
         },
         WorkgroupLocalDecl {
             elem_ty: Ty::U32,
-            len: (edge_m * 8) as u32,
+            len: (n_sub * edge_m * 8) as u32,
         },
         WorkgroupLocalDecl {
             elem_ty: Ty::U32,
-            len: (edge_m * 2) as u32,
+            len: (n_sub * edge_m * 2) as u32,
         },
     ];
     Ok(body)
@@ -506,99 +523,169 @@ fn emit_setup(
     (gx, gy): (Local, Local),
     (words, groups_param, metadata, out): (Local, Option<Local>, Local, Local),
 ) -> SetupState {
-    let k = emit_read_meta(e, metadata, META_K);
-    let out_per_block = emit_read_meta(e, metadata, META_OUT_PER_BLOCK);
-    let m_per_block = emit_read_meta(e, metadata, META_M_PER_BLOCK);
-    let x_groups = emit_read_meta(e, metadata, META_X_GROUPS);
-    let tile_offset = emit_read_meta(e, metadata, META_TILE_OFFSET);
+    // Perform grid and Split-K decomposition in `Ty::U32` so NVPTX never emits 64-bit
+    // `div.u64`/`rem.u64`, then widen the resulting tile origins and extents to `Ty::Usize`.
+    let k_u32 = read_meta_u32(e, metadata, META_K);
+    let out_per_block_u32 = read_meta_u32(e, metadata, META_OUT_PER_BLOCK);
+    let m_per_block_u32 = read_meta_u32(e, metadata, META_M_PER_BLOCK);
+    let x_groups_u32 = read_meta_u32(e, metadata, META_X_GROUPS);
+    let tile_offset_u32 = read_meta_u32(e, metadata, META_TILE_OFFSET);
 
-    let blocks_per_row = bin(e, Ty::Usize, BinOp::Div, copy(k), cu(info.layout.values));
-    let b_blocks = bin(e, Ty::Usize, BinOp::Div, copy(k), cu(32));
+    let gx_u32 = usize_to_u32(e, gx);
+    let gy_u32 = usize_to_u32(e, gy);
+
+    let blocks_per_row_u32 = bin(
+        e,
+        Ty::U32,
+        BinOp::Div,
+        copy(k_u32),
+        c32(info.layout.values as u32),
+    );
+    let b_blocks_u32 = bin(e, Ty::U32, BinOp::Div, copy(k_u32), c32(32));
     // q8_1_row_words(k) = 8 * b + ceil(2 * b / 4) * 4
-    let w_row = {
-        let code_words = bin(e, Ty::Usize, BinOp::Mul, copy(b_blocks), cu(8));
-        let meta_raw = bin(e, Ty::Usize, BinOp::Mul, copy(b_blocks), cu(2));
-        let meta_p3 = bin(e, Ty::Usize, BinOp::Add, copy(meta_raw), cu(3));
-        let meta_q = bin(e, Ty::Usize, BinOp::Div, copy(meta_p3), cu(4));
-        let meta_pad = bin(e, Ty::Usize, BinOp::Mul, copy(meta_q), cu(4));
-        bin(e, Ty::Usize, BinOp::Add, copy(code_words), copy(meta_pad))
+    let w_row_u32 = {
+        let code_words = bin(e, Ty::U32, BinOp::Mul, copy(b_blocks_u32), c32(8));
+        let meta_raw = bin(e, Ty::U32, BinOp::Mul, copy(b_blocks_u32), c32(2));
+        let meta_p3 = bin(e, Ty::U32, BinOp::Add, copy(meta_raw), c32(3));
+        let meta_q = bin(e, Ty::U32, BinOp::Div, copy(meta_p3), c32(4));
+        let meta_pad = bin(e, Ty::U32, BinOp::Mul, copy(meta_q), c32(4));
+        bin(e, Ty::U32, BinOp::Add, copy(code_words), copy(meta_pad))
     };
+
+    let blocks_per_row = u32_to_usize(e, blocks_per_row_u32);
+    let b_blocks = u32_to_usize(e, b_blocks_u32);
+    let w_row = u32_to_usize(e, w_row_u32);
+    let out_per_block = u32_to_usize(e, out_per_block_u32);
+    let m_per_block = u32_to_usize(e, m_per_block_u32);
 
     let words_len = e.let_(Ty::Usize, Rvalue::Len(Place::local(words)));
     let last_word_idx = bin(e, Ty::Usize, BinOp::Sub, copy(words_len), cu(1));
 
-    let flat_tile = {
-        let y_off = bin(e, Ty::Usize, BinOp::Mul, copy(gy), copy(x_groups));
-        let g = bin(e, Ty::Usize, BinOp::Add, copy(y_off), copy(gx));
-        bin(e, Ty::Usize, BinOp::Add, copy(tile_offset), copy(g))
+    let flat_tile_u32 = {
+        let y_off = bin(e, Ty::U32, BinOp::Mul, copy(gy_u32), copy(x_groups_u32));
+        let g = bin(e, Ty::U32, BinOp::Add, copy(y_off), copy(gx_u32));
+        bin(e, Ty::U32, BinOp::Add, copy(tile_offset_u32), copy(g))
     };
-    let tiles_m = {
-        let p = bin(e, Ty::Usize, BinOp::Add, copy(m_per_block), cu(edge_m - 1));
-        bin(e, Ty::Usize, BinOp::Div, copy(p), cu(edge_m))
-    };
-    let tiles_n = {
+    let tiles_m_u32 = {
         let p = bin(
             e,
-            Ty::Usize,
+            Ty::U32,
             BinOp::Add,
-            copy(out_per_block),
-            cu(edge_n - 1),
+            copy(m_per_block_u32),
+            c32((edge_m - 1) as u32),
         );
-        bin(e, Ty::Usize, BinOp::Div, copy(p), cu(edge_n))
+        bin(e, Ty::U32, BinOp::Div, copy(p), c32(edge_m as u32))
     };
-    let tiles_per_block = bin(e, Ty::Usize, BinOp::Mul, copy(tiles_m), copy(tiles_n));
+    let tiles_n_u32 = {
+        let p = bin(
+            e,
+            Ty::U32,
+            BinOp::Add,
+            copy(out_per_block_u32),
+            c32((edge_n - 1) as u32),
+        );
+        bin(e, Ty::U32, BinOp::Div, copy(p), c32(edge_n as u32))
+    };
+    let tiles_per_block_u32 = bin(e, Ty::U32, BinOp::Mul, copy(tiles_m_u32), copy(tiles_n_u32));
     let out_len = e.let_(Ty::Usize, Rvalue::Len(Place::local(out)));
+    let out_len_u32 = usize_to_u32(e, out_len);
 
     match rows {
         PackedRows::Blocks => {
-            let split_k = emit_read_meta(e, metadata, META_SPLIT_K);
-            let single_out_elems = bin(e, Ty::Usize, BinOp::Div, copy(out_len), copy(split_k));
-            let elems_per_block = bin(
+            let split_k_u32 = read_meta_u32(e, metadata, META_SPLIT_K);
+            let single_out_elems_u32 =
+                bin(e, Ty::U32, BinOp::Div, copy(out_len_u32), copy(split_k_u32));
+            let elems_per_block_u32 = bin(
                 e,
-                Ty::Usize,
+                Ty::U32,
                 BinOp::Mul,
-                copy(m_per_block),
-                copy(out_per_block),
+                copy(m_per_block_u32),
+                copy(out_per_block_u32),
             );
-            let n_blocks = bin(
+            let n_blocks_u32 = bin(
                 e,
-                Ty::Usize,
+                Ty::U32,
                 BinOp::Div,
-                copy(single_out_elems),
-                copy(elems_per_block),
+                copy(single_out_elems_u32),
+                copy(elems_per_block_u32),
             );
-            let base_tiles = bin(
+            let base_tiles_u32 = bin(
                 e,
-                Ty::Usize,
+                Ty::U32,
                 BinOp::Mul,
-                copy(n_blocks),
-                copy(tiles_per_block),
+                copy(n_blocks_u32),
+                copy(tiles_per_block_u32),
             );
-            let total_tiles = bin(e, Ty::Usize, BinOp::Mul, copy(split_k), copy(base_tiles));
-            let in_grid = bin(e, Ty::Bool, BinOp::Lt, copy(flat_tile), copy(total_tiles));
-            let last_tile = bin(e, Ty::Usize, BinOp::Sub, copy(total_tiles), cu(1));
-            let safe_tile = bin(e, Ty::Usize, BinOp::Min, copy(flat_tile), copy(last_tile));
-            let split_idx = bin(e, Ty::Usize, BinOp::Div, copy(safe_tile), copy(base_tiles));
-            let spatial_tile = bin(e, Ty::Usize, BinOp::Rem, copy(safe_tile), copy(base_tiles));
-            let block_idx = bin(
+            let total_tiles_u32 = bin(
                 e,
-                Ty::Usize,
+                Ty::U32,
+                BinOp::Mul,
+                copy(split_k_u32),
+                copy(base_tiles_u32),
+            );
+            let in_grid = bin(
+                e,
+                Ty::Bool,
+                BinOp::Lt,
+                copy(flat_tile_u32),
+                copy(total_tiles_u32),
+            );
+            let last_tile_u32 = bin(e, Ty::U32, BinOp::Sub, copy(total_tiles_u32), c32(1));
+            let safe_tile_u32 = bin(
+                e,
+                Ty::U32,
+                BinOp::Min,
+                copy(flat_tile_u32),
+                copy(last_tile_u32),
+            );
+            let split_idx_u32 = bin(
+                e,
+                Ty::U32,
                 BinOp::Div,
-                copy(spatial_tile),
-                copy(tiles_per_block),
+                copy(safe_tile_u32),
+                copy(base_tiles_u32),
             );
-            let rem = bin(
+            let spatial_tile_u32 = bin(
                 e,
-                Ty::Usize,
+                Ty::U32,
                 BinOp::Rem,
-                copy(spatial_tile),
-                copy(tiles_per_block),
+                copy(safe_tile_u32),
+                copy(base_tiles_u32),
             );
-            let tile_row = bin(e, Ty::Usize, BinOp::Div, copy(rem), copy(tiles_n));
-            let tile_col = bin(e, Ty::Usize, BinOp::Rem, copy(rem), copy(tiles_n));
-            let row_base = bin(e, Ty::Usize, BinOp::Mul, copy(tile_row), cu(edge_m));
-            let col_base = bin(e, Ty::Usize, BinOp::Mul, copy(tile_col), cu(edge_n));
+            let block_idx_u32 = bin(
+                e,
+                Ty::U32,
+                BinOp::Div,
+                copy(spatial_tile_u32),
+                copy(tiles_per_block_u32),
+            );
+            let rem_u32 = bin(
+                e,
+                Ty::U32,
+                BinOp::Rem,
+                copy(spatial_tile_u32),
+                copy(tiles_per_block_u32),
+            );
+            let tile_row_u32 = bin(e, Ty::U32, BinOp::Div, copy(rem_u32), copy(tiles_n_u32));
+            let tile_col_u32 = bin(e, Ty::U32, BinOp::Rem, copy(rem_u32), copy(tiles_n_u32));
+            let row_base_u32 = bin(
+                e,
+                Ty::U32,
+                BinOp::Mul,
+                copy(tile_row_u32),
+                c32(edge_m as u32),
+            );
+            let col_base_u32 = bin(
+                e,
+                Ty::U32,
+                BinOp::Mul,
+                copy(tile_col_u32),
+                c32(edge_n as u32),
+            );
+            let row_base = u32_to_usize(e, row_base_u32);
+            let col_base = u32_to_usize(e, col_base_u32);
 
+            let block_idx = u32_to_usize(e, block_idx_u32);
             let block_row0 = bin(e, Ty::Usize, BinOp::Mul, copy(block_idx), copy(m_per_block));
             let max_row = {
                 let end = bin(
@@ -628,37 +715,48 @@ fn emit_setup(
                 bin(e, Ty::Usize, BinOp::Sub, copy(end), cu(1))
             };
 
-            let split_m1 = bin(e, Ty::Usize, BinOp::Sub, copy(split_k), cu(1));
-            let wb_p = bin(
+            let split_m1_u32 = bin(e, Ty::U32, BinOp::Sub, copy(split_k_u32), c32(1));
+            let wb_p_u32 = bin(
                 e,
-                Ty::Usize,
+                Ty::U32,
                 BinOp::Add,
-                copy(blocks_per_row),
-                copy(split_m1),
+                copy(blocks_per_row_u32),
+                copy(split_m1_u32),
             );
-            let wb_per_slice = bin(e, Ty::Usize, BinOp::Div, copy(wb_p), copy(split_k));
-            let wb_start_raw = bin(
+            let wb_per_slice_u32 = bin(e, Ty::U32, BinOp::Div, copy(wb_p_u32), copy(split_k_u32));
+            let wb_start_raw_u32 = bin(
                 e,
-                Ty::Usize,
+                Ty::U32,
                 BinOp::Mul,
-                copy(split_idx),
-                copy(wb_per_slice),
+                copy(split_idx_u32),
+                copy(wb_per_slice_u32),
             );
-            let wb_start = bin(
+            let wb_start_u32 = bin(
                 e,
-                Ty::Usize,
+                Ty::U32,
                 BinOp::Min,
-                copy(wb_start_raw),
-                copy(blocks_per_row),
+                copy(wb_start_raw_u32),
+                copy(blocks_per_row_u32),
             );
-            let wb_end_raw = bin(e, Ty::Usize, BinOp::Add, copy(wb_start), copy(wb_per_slice));
-            let wb_end = bin(
+            let wb_end_raw_u32 = bin(
                 e,
-                Ty::Usize,
-                BinOp::Min,
-                copy(wb_end_raw),
-                copy(blocks_per_row),
+                Ty::U32,
+                BinOp::Add,
+                copy(wb_start_u32),
+                copy(wb_per_slice_u32),
             );
+            let wb_end_u32 = bin(
+                e,
+                Ty::U32,
+                BinOp::Min,
+                copy(wb_end_raw_u32),
+                copy(blocks_per_row_u32),
+            );
+            let wb_start = u32_to_usize(e, wb_start_u32);
+            let wb_end = u32_to_usize(e, wb_end_u32);
+
+            let split_idx = u32_to_usize(e, split_idx_u32);
+            let single_out_elems = u32_to_usize(e, single_out_elems_u32);
             let partial_out_base = bin(
                 e,
                 Ty::Usize,
@@ -693,22 +791,57 @@ fn emit_setup(
         }
         PackedRows::Indexed => {
             let groups = groups_param.expect("Indexed has groups param");
-            let experts = emit_read_meta(e, metadata, META_EXPERTS);
-            let slab_words = emit_read_meta(e, metadata, META_SLAB_WORDS);
-            let m_rows = bin(e, Ty::Usize, BinOp::Div, copy(out_len), copy(out_per_block));
+            let experts_u32 = read_meta_u32(e, metadata, META_EXPERTS);
+            let slab_words_u32 = read_meta_u32(e, metadata, META_SLAB_WORDS);
+            let experts = u32_to_usize(e, experts_u32);
+            let slab_words = u32_to_usize(e, slab_words_u32);
+            let m_rows_u32 = bin(
+                e,
+                Ty::U32,
+                BinOp::Div,
+                copy(out_len_u32),
+                copy(out_per_block_u32),
+            );
+            let m_rows = u32_to_usize(e, m_rows_u32);
             let in_grid = bin(
                 e,
                 Ty::Bool,
                 BinOp::Lt,
-                copy(flat_tile),
-                copy(tiles_per_block),
+                copy(flat_tile_u32),
+                copy(tiles_per_block_u32),
             );
-            let last_tile = bin(e, Ty::Usize, BinOp::Sub, copy(tiles_per_block), cu(1));
-            let safe_tile = bin(e, Ty::Usize, BinOp::Min, copy(flat_tile), copy(last_tile));
-            let tile_row = bin(e, Ty::Usize, BinOp::Div, copy(safe_tile), copy(tiles_n));
-            let tile_col = bin(e, Ty::Usize, BinOp::Rem, copy(safe_tile), copy(tiles_n));
+            let last_tile_u32 = bin(e, Ty::U32, BinOp::Sub, copy(tiles_per_block_u32), c32(1));
+            let safe_tile_u32 = bin(
+                e,
+                Ty::U32,
+                BinOp::Min,
+                copy(flat_tile_u32),
+                copy(last_tile_u32),
+            );
+            let tile_row_u32 = bin(
+                e,
+                Ty::U32,
+                BinOp::Div,
+                copy(safe_tile_u32),
+                copy(tiles_n_u32),
+            );
+            let tile_col_u32 = bin(
+                e,
+                Ty::U32,
+                BinOp::Rem,
+                copy(safe_tile_u32),
+                copy(tiles_n_u32),
+            );
+            let tile_row = u32_to_usize(e, tile_row_u32);
             let row_base = bin(e, Ty::Usize, BinOp::Mul, copy(tile_row), cu(edge_m));
-            let col_base = bin(e, Ty::Usize, BinOp::Mul, copy(tile_col), cu(edge_n));
+            let col_base_u32 = bin(
+                e,
+                Ty::U32,
+                BinOp::Mul,
+                copy(tile_col_u32),
+                c32(edge_n as u32),
+            );
+            let col_base = u32_to_usize(e, col_base_u32);
 
             let last_pos = bin(e, Ty::Usize, BinOp::Sub, copy(m_per_block), cu(1));
             let safe_pos0 = bin(e, Ty::Usize, BinOp::Min, copy(row_base), copy(last_pos));
@@ -789,7 +922,7 @@ fn emit_setup(
 }
 
 fn emit_lane_accumulators(e: &mut Emit, schedule: Q8_1Schedule, lane: Local) -> LaneAccumulators {
-    let (rows, cols) = match schedule {
+    let (r_base, row_offsets, c_base, col_offsets) = match schedule {
         Q8_1Schedule::IntMma {
             waves_n,
             frag_rows,
@@ -822,29 +955,25 @@ fn emit_lane_accumulators(e: &mut Emit, schedule: Q8_1Schedule, lane: Local) -> 
                     let tid2 = bin(e, Ty::Usize, BinOp::Mul, copy(tid), cu(2));
                     let r_base = bin(e, Ty::Usize, BinOp::Add, copy(row_origin), copy(group));
                     let c_base = bin(e, Ty::Usize, BinOp::Add, copy(col_origin), copy(tid2));
-                    let rows: Vec<Local> = (0..frag_rows as usize)
+                    let row_offsets: Vec<usize> = (0..frag_rows as usize)
                         .flat_map(|fi| (0..2usize).map(move |r| fi * 16 + r * 8))
-                        .map(|off| bin(e, Ty::Usize, BinOp::Add, copy(r_base), cu(off)))
                         .collect();
-                    let cols: Vec<Local> = (0..frag_cols as usize)
+                    let col_offsets: Vec<usize> = (0..frag_cols as usize)
                         .flat_map(|fj| (0..4usize).map(move |c| fj * 16 + (c / 2) * 8 + (c % 2)))
-                        .map(|off| bin(e, Ty::Usize, BinOp::Add, copy(c_base), cu(off)))
                         .collect();
-                    (rows, cols)
+                    (r_base, row_offsets, c_base, col_offsets)
                 }
                 LaneMap::Rdna3 => {
                     let half = bin(e, Ty::Usize, BinOp::Div, copy(in_wave), cu(16));
                     let rc = bin(e, Ty::Usize, BinOp::Rem, copy(in_wave), cu(16));
                     let r_base = bin(e, Ty::Usize, BinOp::Add, copy(row_origin), copy(half));
                     let c_base = bin(e, Ty::Usize, BinOp::Add, copy(col_origin), copy(rc));
-                    let rows = (0..frag_rows as usize)
+                    let row_offsets: Vec<usize> = (0..frag_rows as usize)
                         .flat_map(|fi| (0..8usize).map(move |ev| fi * 16 + ev * 2))
-                        .map(|off| bin(e, Ty::Usize, BinOp::Add, copy(r_base), cu(off)))
                         .collect();
-                    let cols = (0..frag_cols as usize)
-                        .map(|fj| bin(e, Ty::Usize, BinOp::Add, copy(c_base), cu(fj * 16)))
-                        .collect();
-                    (rows, cols)
+                    let col_offsets: Vec<usize> =
+                        (0..frag_cols as usize).map(|fj| fj * 16).collect();
+                    (r_base, row_offsets, c_base, col_offsets)
                 }
             }
         }
@@ -856,16 +985,14 @@ fn emit_lane_accumulators(e: &mut Emit, schedule: Q8_1Schedule, lane: Local) -> 
         } => {
             let lm = bin(e, Ty::Usize, BinOp::Div, copy(lane), cu(lanes_n as usize));
             let ln = bin(e, Ty::Usize, BinOp::Rem, copy(lane), cu(lanes_n as usize));
-            let rows = (0..reg_m as usize)
-                .map(|i| bin(e, Ty::Usize, BinOp::Add, copy(lm), cu(i * lanes_m as usize)))
-                .collect();
-            let cols = (0..reg_n as usize)
-                .map(|j| bin(e, Ty::Usize, BinOp::Add, copy(ln), cu(j * lanes_n as usize)))
-                .collect();
-            (rows, cols)
+            let row_offsets: Vec<usize> =
+                (0..reg_m as usize).map(|i| i * lanes_m as usize).collect();
+            let col_offsets: Vec<usize> =
+                (0..reg_n as usize).map(|j| j * lanes_n as usize).collect();
+            (lm, row_offsets, ln, col_offsets)
         }
     };
-    let n_accs = rows.len() * cols.len();
+    let n_accs = row_offsets.len() * col_offsets.len();
     let accs = (0..n_accs)
         .map(|_| {
             let l = e.fresh(Ty::F32, true);
@@ -876,43 +1003,47 @@ fn emit_lane_accumulators(e: &mut Emit, schedule: Q8_1Schedule, lane: Local) -> 
             l
         })
         .collect();
-    LaneAccumulators { rows, cols, accs }
+    LaneAccumulators {
+        r_base,
+        row_offsets,
+        c_base,
+        col_offsets,
+        accs,
+    }
 }
 
 struct ActivationStage {
     activation: Local,
     wb: Local,
-    sub: Local,
     n_sub: usize,
     lane: Local,
     edge_m: usize,
     wg_lanes: usize,
 }
 
-/// Cooperatively stage one 32-element `Q8_1` activation sub-block (`edge_m * 8` code words into
-/// `A_CODES_LDS_ARRAY`, `edge_m * 2` metadata words into `A_META_LDS_ARRAY`).
+/// Cooperatively stage all `n_sub` 32-element `Q8_1` activation sub-blocks for weight block `wb`
+/// using 128-bit `i32x4` `VectorLoad`s for Plane 0 codes (`[n_sub][edge_m][8]` in
+/// `A_CODES_LDS_ARRAY`) and `i32x4` (`n_sub` even) or `i32x2` (`n_sub == 1`) `VectorLoad`s for
+/// Plane 1 metadata (`[n_sub][edge_m][2]` in `A_META_LDS_ARRAY`).
 fn emit_stage_q8_1_activation(e: &mut Emit, state: &SetupState, stage: ActivationStage) {
     let ActivationStage {
         activation,
         wb,
-        sub,
         n_sub,
         lane,
         edge_m,
         wg_lanes,
     } = stage;
-    let q8_block = {
-        let base = if n_sub == 1 {
-            wb
-        } else {
-            bin(e, Ty::Usize, BinOp::Mul, copy(wb), cu(n_sub))
-        };
-        bin(e, Ty::Usize, BinOp::Add, copy(base), copy(sub))
+    let lane_u32 = usize_to_u32(e, lane);
+    let wb_q8_base = if n_sub == 1 {
+        wb
+    } else {
+        bin(e, Ty::Usize, BinOp::Mul, copy(wb), cu(n_sub))
     };
-    let code_block_off = bin(e, Ty::Usize, BinOp::Mul, copy(q8_block), cu(8));
+    let wb_code_off = bin(e, Ty::Usize, BinOp::Mul, copy(wb_q8_base), cu(8));
     let meta_plane_base = bin(e, Ty::Usize, BinOp::Mul, copy(state.b_blocks), cu(8));
-    let meta_block_off = {
-        let b2 = bin(e, Ty::Usize, BinOp::Mul, copy(q8_block), cu(2));
+    let wb_meta_off = {
+        let b2 = bin(e, Ty::Usize, BinOp::Mul, copy(wb_q8_base), cu(2));
         bin(e, Ty::Usize, BinOp::Add, copy(meta_plane_base), copy(b2))
     };
 
@@ -958,90 +1089,274 @@ fn emit_stage_q8_1_activation(e: &mut Emit, state: &SetupState, stage: Activatio
         }
     };
 
-    // Stage Plane 0 codes: edge_m * 8 words.
-    let total_code_words = edge_m * 8;
-    for iter in 0..total_code_words.div_ceil(wg_lanes) {
-        let slot = if iter == 0 {
-            lane
-        } else {
-            bin(e, Ty::Usize, BinOp::Add, copy(lane), cu(iter * wg_lanes))
-        };
-        let clamped_slot = if total_code_words.is_multiple_of(wg_lanes) {
-            slot
+    // Plane 0 codes: `edge_m * n_sub * 8` i32 words = `edge_m * n_sub * 2` aligned 16-byte i32x4
+    // vectors. `w_row` and `wb_code_off` are always multiples of 4 words (16 bytes).
+    let code_vecs_per_row = n_sub * 2;
+    let total_code_vecs = edge_m * code_vecs_per_row;
+    let i32x4_ty = Ty::Vec {
+        elem: Box::new(Ty::I32),
+        lanes: 4,
+    };
+    for iter in 0..total_code_vecs.div_ceil(wg_lanes) {
+        let slot_u32 = if iter == 0 {
+            lane_u32
         } else {
             bin(
                 e,
-                Ty::Usize,
-                BinOp::Min,
-                copy(slot),
-                cu(total_code_words - 1),
+                Ty::U32,
+                BinOp::Add,
+                copy(lane_u32),
+                c32((iter * wg_lanes) as u32),
             )
         };
-        let r = bin(e, Ty::Usize, BinOp::Div, copy(clamped_slot), cu(8));
-        let w = bin(e, Ty::Usize, BinOp::Rem, copy(clamped_slot), cu(8));
+        let clamped_u32 = if total_code_vecs.is_multiple_of(wg_lanes) {
+            slot_u32
+        } else {
+            bin(
+                e,
+                Ty::U32,
+                BinOp::Min,
+                copy(slot_u32),
+                c32((total_code_vecs - 1) as u32),
+            )
+        };
+        let r_u32 = bin(
+            e,
+            Ty::U32,
+            BinOp::Div,
+            copy(clamped_u32),
+            c32(code_vecs_per_row as u32),
+        );
+        let v_u32 = bin(
+            e,
+            Ty::U32,
+            BinOp::Rem,
+            copy(clamped_u32),
+            c32(code_vecs_per_row as u32),
+        );
+        let r = u32_to_usize(e, r_u32);
         let act_row = map_row(e, r);
         let row_word = bin(e, Ty::Usize, BinOp::Mul, copy(act_row), copy(state.w_row));
-        let w_off = bin(e, Ty::Usize, BinOp::Add, copy(code_block_off), copy(w));
-        let idx = bin(e, Ty::Usize, BinOp::Add, copy(row_word), copy(w_off));
-        let raw = e.let_(Ty::I32, Rvalue::Use(Operand::Copy(elem(activation, idx))));
-        let u_val = e.let_(
-            Ty::U32,
-            Rvalue::Bitcast {
-                to: Ty::U32,
-                operand: copy(raw),
+        let v_word_u32 = bin(e, Ty::U32, BinOp::Shl, copy(v_u32), c32(2));
+        let v_word = u32_to_usize(e, v_word_u32);
+        let g_off = bin(e, Ty::Usize, BinOp::Add, copy(wb_code_off), copy(v_word));
+        let g_idx = bin(e, Ty::Usize, BinOp::Add, copy(row_word), copy(g_off));
+        let vec_val = e.let_(
+            i32x4_ty.clone(),
+            Rvalue::VectorLoad {
+                place: elem(activation, g_idx),
+                align_bytes: 16,
             },
         );
-        e.write_lds(A_CODES_LDS_ARRAY, copy(clamped_slot), copy(u_val));
+
+        let r_lds = bin(e, Ty::Usize, BinOp::Mul, copy(r), cu(8));
+        let half_u32 = bin(e, Ty::U32, BinOp::BitAnd, copy(v_u32), c32(1));
+        let half_word_u32 = bin(e, Ty::U32, BinOp::Shl, copy(half_u32), c32(2));
+        let half_word = u32_to_usize(e, half_word_u32);
+        let in_sub_base = bin(e, Ty::Usize, BinOp::Add, copy(r_lds), copy(half_word));
+        let lds_base = if n_sub == 1 {
+            in_sub_base
+        } else {
+            let sub_u32 = bin(e, Ty::U32, BinOp::Shr, copy(v_u32), c32(1));
+            let sub_us = u32_to_usize(e, sub_u32);
+            let sub_off = bin(e, Ty::Usize, BinOp::Mul, copy(sub_us), cu(edge_m * 8));
+            bin(e, Ty::Usize, BinOp::Add, copy(sub_off), copy(in_sub_base))
+        };
+        for j in 0..4u32 {
+            let raw_j = e.let_(
+                Ty::I32,
+                Rvalue::VectorExtract {
+                    vector: copy(vec_val),
+                    lane: j,
+                },
+            );
+            let u_j = e.let_(
+                Ty::U32,
+                Rvalue::Bitcast {
+                    to: Ty::U32,
+                    operand: copy(raw_j),
+                },
+            );
+            let lds_idx = if j == 0 {
+                lds_base
+            } else {
+                bin(e, Ty::Usize, BinOp::Add, copy(lds_base), cu(j as usize))
+            };
+            e.write_lds(A_CODES_LDS_ARRAY, copy(lds_idx), copy(u_j));
+        }
     }
 
-    // Stage Plane 1 metadata: edge_m * 2 words.
-    let total_meta_words = edge_m * 2;
-    for iter in 0..total_meta_words.div_ceil(wg_lanes) {
-        let slot = if iter == 0 {
-            lane
-        } else {
-            bin(e, Ty::Usize, BinOp::Add, copy(lane), cu(iter * wg_lanes))
-        };
-        let clamped_slot = if total_meta_words.is_multiple_of(wg_lanes) {
-            slot
-        } else {
-            bin(
+    // Plane 1 metadata: `n_sub * edge_m * 2` i32 words laid out as `[n_sub][edge_m][2]`.
+    if n_sub.is_multiple_of(2) {
+        // Each aligned 16-byte i32x4 covers two consecutive sub-blocks for one row.
+        let meta_vecs_per_row = n_sub / 2;
+        let total_meta_vecs = edge_m * meta_vecs_per_row;
+        for iter in 0..total_meta_vecs.div_ceil(wg_lanes) {
+            let slot_u32 = if iter == 0 {
+                lane_u32
+            } else {
+                bin(
+                    e,
+                    Ty::U32,
+                    BinOp::Add,
+                    copy(lane_u32),
+                    c32((iter * wg_lanes) as u32),
+                )
+            };
+            let clamped_u32 = if total_meta_vecs.is_multiple_of(wg_lanes) {
+                slot_u32
+            } else {
+                bin(
+                    e,
+                    Ty::U32,
+                    BinOp::Min,
+                    copy(slot_u32),
+                    c32((total_meta_vecs - 1) as u32),
+                )
+            };
+            let r_u32 = bin(
                 e,
-                Ty::Usize,
-                BinOp::Min,
-                copy(slot),
-                cu(total_meta_words - 1),
-            )
+                Ty::U32,
+                BinOp::Div,
+                copy(clamped_u32),
+                c32(meta_vecs_per_row as u32),
+            );
+            let v_u32 = bin(
+                e,
+                Ty::U32,
+                BinOp::Rem,
+                copy(clamped_u32),
+                c32(meta_vecs_per_row as u32),
+            );
+            let r = u32_to_usize(e, r_u32);
+            let act_row = map_row(e, r);
+            let row_word = bin(e, Ty::Usize, BinOp::Mul, copy(act_row), copy(state.w_row));
+            let v_word_u32 = bin(e, Ty::U32, BinOp::Shl, copy(v_u32), c32(2));
+            let v_word = u32_to_usize(e, v_word_u32);
+            let g_off = bin(e, Ty::Usize, BinOp::Add, copy(wb_meta_off), copy(v_word));
+            let g_idx = bin(e, Ty::Usize, BinOp::Add, copy(row_word), copy(g_off));
+            let vec_val = e.let_(
+                i32x4_ty.clone(),
+                Rvalue::VectorLoad {
+                    place: elem(activation, g_idx),
+                    align_bytes: 16,
+                },
+            );
+
+            let sub0_u32 = bin(e, Ty::U32, BinOp::Shl, copy(v_u32), c32(1));
+            let sub0_us = u32_to_usize(e, sub0_u32);
+            let sub0_off = bin(e, Ty::Usize, BinOp::Mul, copy(sub0_us), cu(edge_m * 2));
+            let r_off = bin(e, Ty::Usize, BinOp::Mul, copy(r), cu(2));
+            let lds_base0 = bin(e, Ty::Usize, BinOp::Add, copy(sub0_off), copy(r_off));
+            let lds_base1 = bin(e, Ty::Usize, BinOp::Add, copy(lds_base0), cu(edge_m * 2));
+            for (lane_j, base, word_off) in [
+                (0u32, lds_base0, 0usize),
+                (1u32, lds_base0, 1usize),
+                (2u32, lds_base1, 0usize),
+                (3u32, lds_base1, 1usize),
+            ] {
+                let raw_j = e.let_(
+                    Ty::I32,
+                    Rvalue::VectorExtract {
+                        vector: copy(vec_val),
+                        lane: lane_j,
+                    },
+                );
+                let u_j = e.let_(
+                    Ty::U32,
+                    Rvalue::Bitcast {
+                        to: Ty::U32,
+                        operand: copy(raw_j),
+                    },
+                );
+                let lds_idx = if word_off == 0 {
+                    base
+                } else {
+                    bin(e, Ty::Usize, BinOp::Add, copy(base), cu(word_off))
+                };
+                e.write_lds(A_META_LDS_ARRAY, copy(lds_idx), copy(u_j));
+            }
+        }
+    } else {
+        // `n_sub == 1`: each row has 2 contiguous metadata words (8-byte aligned i32x2).
+        let i32x2_ty = Ty::Vec {
+            elem: Box::new(Ty::I32),
+            lanes: 2,
         };
-        let r = bin(e, Ty::Usize, BinOp::Div, copy(clamped_slot), cu(2));
-        let m = bin(e, Ty::Usize, BinOp::Rem, copy(clamped_slot), cu(2));
-        let act_row = map_row(e, r);
-        let row_word = bin(e, Ty::Usize, BinOp::Mul, copy(act_row), copy(state.w_row));
-        let m_off = bin(e, Ty::Usize, BinOp::Add, copy(meta_block_off), copy(m));
-        let idx = bin(e, Ty::Usize, BinOp::Add, copy(row_word), copy(m_off));
-        let raw = e.let_(Ty::I32, Rvalue::Use(Operand::Copy(elem(activation, idx))));
-        let u_val = e.let_(
-            Ty::U32,
-            Rvalue::Bitcast {
-                to: Ty::U32,
-                operand: copy(raw),
-            },
-        );
-        e.write_lds(A_META_LDS_ARRAY, copy(clamped_slot), copy(u_val));
+        let total_meta_vecs = edge_m * n_sub;
+        for iter in 0..total_meta_vecs.div_ceil(wg_lanes) {
+            let slot_u32 = if iter == 0 {
+                lane_u32
+            } else {
+                bin(
+                    e,
+                    Ty::U32,
+                    BinOp::Add,
+                    copy(lane_u32),
+                    c32((iter * wg_lanes) as u32),
+                )
+            };
+            let clamped_u32 = if total_meta_vecs.is_multiple_of(wg_lanes) {
+                slot_u32
+            } else {
+                bin(
+                    e,
+                    Ty::U32,
+                    BinOp::Min,
+                    copy(slot_u32),
+                    c32((total_meta_vecs - 1) as u32),
+                )
+            };
+            let r = u32_to_usize(e, clamped_u32);
+            let act_row = map_row(e, r);
+            let row_word = bin(e, Ty::Usize, BinOp::Mul, copy(act_row), copy(state.w_row));
+            let g_idx = bin(e, Ty::Usize, BinOp::Add, copy(row_word), copy(wb_meta_off));
+            let vec_val = e.let_(
+                i32x2_ty.clone(),
+                Rvalue::VectorLoad {
+                    place: elem(activation, g_idx),
+                    align_bytes: 8,
+                },
+            );
+            let lds_base = bin(e, Ty::Usize, BinOp::Mul, copy(r), cu(2));
+            for j in 0..2u32 {
+                let raw_j = e.let_(
+                    Ty::I32,
+                    Rvalue::VectorExtract {
+                        vector: copy(vec_val),
+                        lane: j,
+                    },
+                );
+                let u_j = e.let_(
+                    Ty::U32,
+                    Rvalue::Bitcast {
+                        to: Ty::U32,
+                        operand: copy(raw_j),
+                    },
+                );
+                let lds_idx = if j == 0 {
+                    lds_base
+                } else {
+                    bin(e, Ty::Usize, BinOp::Add, copy(lds_base), cu(j as usize))
+                };
+                e.write_lds(A_META_LDS_ARRAY, copy(lds_idx), copy(u_j));
+            }
+        }
     }
 }
 
-/// Read `(d_x, sum_x)` from `A_META_LDS_ARRAY` for tile row `row_in_tile`, selecting `s_32` when
-/// `k_step == 32`, `s_lo16` when `k_step == 16 && half == 0`, or `s_hi16` when `k_step == 16 && half == 1`.
+/// Read `(d_x, sum_x)` from `A_META_LDS_ARRAY` at `r_meta_base + const_off` for one `(row, sub, half)`,
+/// keeping only 1-2 `f32` registers live per row during rescaling.
 fn read_a_meta_from_lds(
     e: &mut Emit,
-    row_in_tile: Local,
+    r_meta_base: Local,
+    const_off: usize,
     k_step: usize,
     half: usize,
     needs_sum: bool,
     conversions: RoundingConversions,
 ) -> (Local, Option<Local>) {
-    let base = bin(e, Ty::Usize, BinOp::Mul, copy(row_in_tile), cu(2));
+    let base = add_const_us(e, r_meta_base, const_off);
     let meta0 = e.read_lds(Ty::U32, A_META_LDS_ARRAY, copy(base));
     let d_bits = bin(e, Ty::U32, BinOp::BitAnd, copy(meta0), c32(0xffff));
     let d_x = emit_f16_bits_to_f32(e, conversions, d_bits);
@@ -1093,15 +1408,17 @@ struct IntMmaParams {
     waves_n: usize,
     frag_rows: usize,
     frag_cols: usize,
+    edge_m: usize,
+    n_sub: usize,
     layout: LaneMap,
     lane: Local,
-    sub: Local,
     conversions: RoundingConversions,
 }
 
-/// Compute one 32-element `Q8_1` sub-block via `WmmaDtype::S8` `16x16x16` (`WmmaLoadLds` for A +
-/// `WmmaPackS8` for B unpacked in registers from `W_LDS_ARRAY` + `WmmaMma` + `WmmaElemRead` rescale).
-fn emit_int_mma_subblock(
+/// Compute all `n_sub` 32-element `Q8_1` sub-blocks for one staged weight block via
+/// `WmmaDtype::S8` `16x16x16` (`WmmaLoadLds` for A + `WmmaPackS8` for B unpacked in registers from
+/// `W_LDS_ARRAY` + `WmmaMma` + `WmmaElemRead` rescale).
+fn emit_int_mma_wb(
     e: &mut Emit,
     info: &Q8_1BlockInfo,
     lane_acc: &LaneAccumulators,
@@ -1125,7 +1442,6 @@ fn emit_int_mma_subblock(
         copy(wave_col),
         cu(p.frag_cols * 16),
     );
-    let sub_k0 = bin(e, Ty::Usize, BinOp::Mul, copy(p.sub), cu(32));
     let needs_min = info.min.is_some() || info.sub_min.is_some();
 
     let a_frag_ty = Ty::Fragment(FragmentTy::matrix_major(
@@ -1148,137 +1464,168 @@ fn emit_int_mma_subblock(
     let b_frags: Vec<Local> = (0..p.frag_cols)
         .map(|_| e.fresh(b_frag_ty.clone(), true))
         .collect();
-    let acc_frags: Vec<Local> = (0..p.frag_rows * p.frag_cols)
-        .map(|_| e.fresh(acc_frag_ty.clone(), true))
-        .collect();
-
-    let emit_mma_half = |e: &mut Emit, half: usize| {
-        let local_k_half = if half == 0 {
-            sub_k0
-        } else {
-            bin(e, Ty::Usize, BinOp::Add, copy(sub_k0), cu(16))
-        };
-        for (fi, &a_dst) in a_frags.iter().enumerate() {
-            let r0 = if fi == 0 {
-                row_origin
-            } else {
-                bin(e, Ty::Usize, BinOp::Add, copy(row_origin), cu(fi * 16))
-            };
-            let base0 = bin(e, Ty::Usize, BinOp::Mul, copy(r0), cu(8));
-            let base = if half == 0 {
-                base0
-            } else {
-                bin(e, Ty::Usize, BinOp::Add, copy(base0), cu(4))
-            };
-            e.push(Statement::WmmaLoadLds {
-                role: FragmentRole::Matrix(WmmaMat::A),
-                dtype: WmmaDtype::S8,
-                shape: WmmaShape::M16N16K16,
-                array: A_CODES_LDS_ARRAY,
-                base: copy(base),
-                major: FragmentMajor::Row,
-                stride: 8,
-                dst: a_dst,
-            });
-        }
-        for (fj, &b_dst) in b_frags.iter().enumerate() {
-            let c0 = if fj == 0 {
-                col_origin
-            } else {
-                bin(e, Ty::Usize, BinOp::Add, copy(col_origin), cu(fj * 16))
-            };
-            let words: Vec<Operand> = match p.layout {
-                LaneMap::NvptxM16N8K16 => {
-                    let group = bin(e, Ty::Usize, BinOp::Div, copy(in_wave), cu(4));
-                    let tid = bin(e, Ty::Usize, BinOp::Rem, copy(in_wave), cu(4));
-                    let k_off = bin(e, Ty::Usize, BinOp::Mul, copy(tid), cu(4));
-                    let local_k = bin(e, Ty::Usize, BinOp::Add, copy(local_k_half), copy(k_off));
-                    let col0 = bin(e, Ty::Usize, BinOp::Add, copy(c0), copy(group));
-                    let col1 = bin(e, Ty::Usize, BinOp::Add, copy(col0), cu(8));
-                    let base0 = bin(
-                        e,
-                        Ty::Usize,
-                        BinOp::Mul,
-                        copy(col0),
-                        cu(info.w_stride_words),
-                    );
-                    let base1 = bin(
-                        e,
-                        Ty::Usize,
-                        BinOp::Mul,
-                        copy(col1),
-                        cu(info.w_stride_words),
-                    );
-                    let w0 = emit_unpack_s8x4_from_lds(e, info, W_LDS_ARRAY, base0, local_k);
-                    let w1 = emit_unpack_s8x4_from_lds(e, info, W_LDS_ARRAY, base1, local_k);
-                    vec![copy(w0), copy(w1)]
-                }
-                LaneMap::Rdna3 => {
-                    let rc = bin(e, Ty::Usize, BinOp::Rem, copy(in_wave), cu(16));
-                    let col = bin(e, Ty::Usize, BinOp::Add, copy(c0), copy(rc));
-                    let base = bin(e, Ty::Usize, BinOp::Mul, copy(col), cu(info.w_stride_words));
-                    (0..4usize)
-                        .map(|w_idx| {
-                            let local_k = if w_idx == 0 {
-                                local_k_half
-                            } else {
-                                bin(e, Ty::Usize, BinOp::Add, copy(local_k_half), cu(w_idx * 4))
-                            };
-                            let w = emit_unpack_s8x4_from_lds(e, info, W_LDS_ARRAY, base, local_k);
-                            copy(w)
-                        })
-                        .collect()
-                }
-            };
-            e.push(Statement::WmmaPackS8 {
-                which: WmmaMat::B,
-                layout: p.layout,
-                words: words.into_boxed_slice(),
-                dst: b_dst,
-            });
-        }
-        for fi in 0..p.frag_rows {
-            for fj in 0..p.frag_cols {
-                let acc = acc_frags[fi * p.frag_cols + fj];
-                e.push(Statement::WmmaMma {
-                    dtype: WmmaDtype::S8,
-                    shape: WmmaShape::M16N16K16,
-                    a: a_frags[fi],
-                    b: b_frags[fj],
-                    c: acc,
-                    dst: acc,
-                });
-            }
-        }
+    let acc_frags: Vec<Local> = if info.k_step == 32 {
+        (0..p.frag_rows * p.frag_cols)
+            .map(|_| e.fresh(acc_frag_ty.clone(), true))
+            .collect()
+    } else {
+        // When `k_step == 16`, each `(fi, fj)` fragment is zeroed, multiplied once, and rescaled
+        // immediately, so one reusable accumulator fragment (8 registers instead of `4 * 8 = 32`)
+        // suffices and cuts peak VGPR pressure significantly on `Q6_K`/`Q2_K`/`Q3_K`.
+        vec![e.fresh(acc_frag_ty.clone(), true)]
     };
 
-    let emit_rescale = |e: &mut Emit, half: usize| {
-        let local_k0 = if half == 0 {
-            sub_k0
-        } else {
-            bin(e, Ty::Usize, BinOp::Add, copy(sub_k0), cu(16))
+    // Single base address per operand family (all per-fragment/per-row/per-col offsets are
+    // compile-time constants added on demand so address registers stay minimal).
+    let a_row0_base = bin(e, Ty::Usize, BinOp::Mul, copy(row_origin), cu(8));
+    let r_meta_base = bin(e, Ty::Usize, BinOp::Mul, copy(lane_acc.r_base), cu(2));
+    let c_w_base = bin(
+        e,
+        Ty::Usize,
+        BinOp::Mul,
+        copy(lane_acc.c_base),
+        cu(info.w_stride_words),
+    );
+
+    enum BColBase {
+        Nvptx {
+            tid_u32: Local,
+            tid_us: Local,
+            b_base0: Local,
+        },
+        Rdna3 {
+            b_base0: Local,
+        },
+    }
+    let b_col_base = match p.layout {
+        LaneMap::NvptxM16N8K16 => {
+            let group = bin(e, Ty::Usize, BinOp::Div, copy(in_wave), cu(4));
+            let tid_us = bin(e, Ty::Usize, BinOp::Rem, copy(in_wave), cu(4));
+            let tid_u32 = usize_to_u32(e, tid_us);
+            let col0 = bin(e, Ty::Usize, BinOp::Add, copy(col_origin), copy(group));
+            let b_base0 = bin(
+                e,
+                Ty::Usize,
+                BinOp::Mul,
+                copy(col0),
+                cu(info.w_stride_words),
+            );
+            BColBase::Nvptx {
+                tid_u32,
+                tid_us,
+                b_base0,
+            }
+        }
+        LaneMap::Rdna3 => BColBase::Rdna3 { b_base0: c_w_base },
+    };
+
+    // Hoist block-wide Scale and Min headers once per `wb` for each owned output column.
+    let hoisted_cols: Vec<HoistedColFactors> = lane_acc
+        .col_offsets
+        .iter()
+        .map(|&col_off| {
+            let cb = add_const_us(e, c_w_base, col_off * info.w_stride_words);
+            emit_hoist_block_factors(e, info, W_LDS_ARRAY, cb, p.conversions)
+        })
+        .collect();
+
+    let n_cols = lane_acc.col_offsets.len();
+
+    for sub in 0..p.n_sub {
+        let sub_code_off = sub * p.edge_m * 8;
+        let sub_meta_off = sub * p.edge_m * 2;
+        let sub_k_base = (sub * 32) as u32;
+
+        let emit_load_ab = |e: &mut Emit, half: usize| {
+            let const_k_half = sub_k_base + (half * 16) as u32;
+            for (fi, &a_dst) in a_frags.iter().enumerate() {
+                let base = add_const_us(e, a_row0_base, sub_code_off + fi * 16 * 8 + half * 4);
+                e.push(Statement::WmmaLoadLds {
+                    role: FragmentRole::Matrix(WmmaMat::A),
+                    dtype: WmmaDtype::S8,
+                    shape: WmmaShape::M16N16K16,
+                    array: A_CODES_LDS_ARRAY,
+                    base: copy(base),
+                    major: FragmentMajor::Row,
+                    stride: 8,
+                    dst: a_dst,
+                });
+            }
+            for (fj, &b_dst) in b_frags.iter().enumerate() {
+                let fj_w_off = fj * 16 * info.w_stride_words;
+                let words: Vec<Operand> = match b_col_base {
+                    BColBase::Nvptx {
+                        tid_u32,
+                        tid_us,
+                        b_base0,
+                    } => {
+                        let base0 = add_const_us(e, b_base0, fj_w_off);
+                        let base1 = add_const_us(e, b_base0, fj_w_off + 8 * info.w_stride_words);
+                        let w0 = emit_unpack_s8x4_const_half_tid(
+                            e,
+                            info,
+                            W_LDS_ARRAY,
+                            base0,
+                            const_k_half,
+                            tid_u32,
+                            tid_us,
+                        );
+                        let w1 = emit_unpack_s8x4_const_half_tid(
+                            e,
+                            info,
+                            W_LDS_ARRAY,
+                            base1,
+                            const_k_half,
+                            tid_u32,
+                            tid_us,
+                        );
+                        vec![copy(w0), copy(w1)]
+                    }
+                    BColBase::Rdna3 { b_base0 } => {
+                        let base = add_const_us(e, b_base0, fj_w_off);
+                        (0..4u32)
+                            .map(|w_idx| {
+                                let w = emit_unpack_s8x4_const(
+                                    e,
+                                    info,
+                                    W_LDS_ARRAY,
+                                    base,
+                                    const_k_half + w_idx * 4,
+                                );
+                                copy(w)
+                            })
+                            .collect()
+                    }
+                };
+                e.push(Statement::WmmaPackS8 {
+                    which: WmmaMat::B,
+                    layout: p.layout,
+                    words: words.into_boxed_slice(),
+                    dst: b_dst,
+                });
+            }
         };
-        let a_meta: Vec<(Local, Option<Local>)> = lane_acc
-            .rows
-            .iter()
-            .map(|&r| read_a_meta_from_lds(e, r, info.k_step, half, needs_min, p.conversions))
-            .collect();
-        let w_factors: Vec<_> = lane_acc
-            .cols
-            .iter()
-            .map(|&c| {
-                let base = bin(e, Ty::Usize, BinOp::Mul, copy(c), cu(info.w_stride_words));
-                emit_decode_subblock_factors(e, info, W_LDS_ARRAY, base, local_k0, p.conversions)
-            })
-            .collect();
-        let n_cols = lane_acc.cols.len();
-        match p.layout {
-            LaneMap::NvptxM16N8K16 => {
-                for fi in 0..p.frag_rows {
-                    for r_idx in 0..2usize {
-                        let ri = fi * 2 + r_idx;
-                        for fj in 0..p.frag_cols {
-                            let frag = acc_frags[fi * p.frag_cols + fj];
+
+        let emit_rescale_frag =
+            |e: &mut Emit,
+             fi: usize,
+             fj: usize,
+             frag: Local,
+             half: usize,
+             w_factors: &[super::lds::SubBlockFactors]| {
+                match p.layout {
+                    LaneMap::NvptxM16N8K16 => {
+                        for r_idx in 0..2usize {
+                            let ri = fi * 2 + r_idx;
+                            let am = read_a_meta_from_lds(
+                                e,
+                                r_meta_base,
+                                sub_meta_off + lane_acc.row_offsets[ri] * 2,
+                                info.k_step,
+                                half,
+                                needs_min,
+                                p.conversions,
+                            );
                             for c_idx in 0..4usize {
                                 let ci = fj * 4 + c_idx;
                                 let ev = (c_idx / 2) * 4 + r_idx * 2 + (c_idx % 2);
@@ -1294,54 +1641,44 @@ fn emit_int_mma_subblock(
                                     lane_acc.accs[ri * n_cols + ci],
                                     acc_i32,
                                     (wf.scale_w, wf.signed_min_w),
-                                    a_meta[ri],
+                                    am,
                                 );
                             }
                         }
                     }
-                }
-            }
-            LaneMap::Rdna3 => {
-                for fi in 0..p.frag_rows {
-                    for ev in 0..8usize {
-                        let ri = fi * 8 + ev;
-                        for fj in 0..p.frag_cols {
-                            let ci = fj;
-                            let frag = acc_frags[fi * p.frag_cols + fj];
+                    LaneMap::Rdna3 => {
+                        let ci = fj;
+                        let wf = w_factors[ci];
+                        for ev in 0..8usize {
+                            let ri = fi * 8 + ev;
+                            let am = read_a_meta_from_lds(
+                                e,
+                                r_meta_base,
+                                sub_meta_off + lane_acc.row_offsets[ri] * 2,
+                                info.k_step,
+                                half,
+                                needs_min,
+                                p.conversions,
+                            );
                             let acc_i32 = e.fresh(Ty::I32, true);
                             e.push(Statement::WmmaElemRead {
                                 src: frag,
                                 idx: ev as u8,
                                 dst: acc_i32,
                             });
-                            let wf = w_factors[ci];
                             emit_rescale_accumulate(
                                 e,
                                 lane_acc.accs[ri * n_cols + ci],
                                 acc_i32,
                                 (wf.scale_w, wf.signed_min_w),
-                                a_meta[ri],
+                                am,
                             );
                         }
                     }
                 }
-            }
-        }
-    };
+            };
 
-    if info.k_step == 32 {
-        for &acc in &acc_frags {
-            e.push(Statement::WmmaZero {
-                dtype: WmmaDtype::S8,
-                shape: WmmaShape::M16N16K16,
-                dst: acc,
-            });
-        }
-        emit_mma_half(e, 0);
-        emit_mma_half(e, 1);
-        emit_rescale(e, 0);
-    } else {
-        for half in 0..2usize {
+        if info.k_step == 32 {
             for &acc in &acc_frags {
                 e.push(Statement::WmmaZero {
                     dtype: WmmaDtype::S8,
@@ -1349,115 +1686,213 @@ fn emit_int_mma_subblock(
                     dst: acc,
                 });
             }
-            emit_mma_half(e, half);
-            emit_rescale(e, half);
+            for half in 0..2usize {
+                emit_load_ab(e, half);
+                for fi in 0..p.frag_rows {
+                    for fj in 0..p.frag_cols {
+                        let acc = acc_frags[fi * p.frag_cols + fj];
+                        e.push(Statement::WmmaMma {
+                            dtype: WmmaDtype::S8,
+                            shape: WmmaShape::M16N16K16,
+                            a: a_frags[fi],
+                            b: b_frags[fj],
+                            c: acc,
+                            dst: acc,
+                        });
+                    }
+                }
+            }
+            let w_factors: Vec<_> = lane_acc
+                .col_offsets
+                .iter()
+                .zip(hoisted_cols.iter())
+                .map(|(&col_off, &hoisted)| {
+                    let cb = add_const_us(e, c_w_base, col_off * info.w_stride_words);
+                    emit_decode_subblock_factors_const(
+                        e,
+                        info,
+                        W_LDS_ARRAY,
+                        cb,
+                        hoisted,
+                        sub_k_base,
+                        p.conversions,
+                    )
+                })
+                .collect();
+            for fi in 0..p.frag_rows {
+                for fj in 0..p.frag_cols {
+                    emit_rescale_frag(e, fi, fj, acc_frags[fi * p.frag_cols + fj], 0, &w_factors);
+                }
+            }
+        } else {
+            let single_acc = acc_frags[0];
+            for half in 0..2usize {
+                let const_k0 = sub_k_base + (half * 16) as u32;
+                emit_load_ab(e, half);
+                let w_factors: Vec<_> = lane_acc
+                    .col_offsets
+                    .iter()
+                    .zip(hoisted_cols.iter())
+                    .map(|(&col_off, &hoisted)| {
+                        let cb = add_const_us(e, c_w_base, col_off * info.w_stride_words);
+                        emit_decode_subblock_factors_const(
+                            e,
+                            info,
+                            W_LDS_ARRAY,
+                            cb,
+                            hoisted,
+                            const_k0,
+                            p.conversions,
+                        )
+                    })
+                    .collect();
+                for (fi, &a_frag) in a_frags.iter().enumerate() {
+                    for (fj, &b_frag) in b_frags.iter().enumerate() {
+                        e.push(Statement::WmmaZero {
+                            dtype: WmmaDtype::S8,
+                            shape: WmmaShape::M16N16K16,
+                            dst: single_acc,
+                        });
+                        e.push(Statement::WmmaMma {
+                            dtype: WmmaDtype::S8,
+                            shape: WmmaShape::M16N16K16,
+                            a: a_frag,
+                            b: b_frag,
+                            c: single_acc,
+                            dst: single_acc,
+                        });
+                        emit_rescale_frag(e, fi, fj, single_acc, half, &w_factors);
+                    }
+                }
+            }
         }
     }
 }
 
-/// Compute one 32-element `Q8_1` sub-block via `Rvalue::Dot4I8Signed` over `A_CODES_LDS_ARRAY` and
-/// raw packed-block `W_LDS_ARRAY`, rescaling per `K_step` into persistent `f32` accumulators.
-fn emit_int_dot4_subblock(
+/// Compute all `n_sub` 32-element `Q8_1` sub-blocks for one staged weight block via
+/// `Rvalue::Dot4I8Signed`, hoisting block-wide `Scale`/`Min` headers once per `wb` and unrolling
+/// `sub in 0..n_sub` with compile-time bit offsets.
+fn emit_int_dot4_wb(
     e: &mut Emit,
     info: &Q8_1BlockInfo,
     lane_acc: &LaneAccumulators,
-    sub: Local,
+    edge_m: usize,
+    n_sub: usize,
     conversions: RoundingConversions,
 ) {
-    let sub_k0 = bin(e, Ty::Usize, BinOp::Mul, copy(sub), cu(32));
     let needs_min = info.min.is_some() || info.sub_min.is_some();
-    let n_rows = lane_acc.rows.len();
-    let n_cols = lane_acc.cols.len();
+    let n_rows = lane_acc.row_offsets.len();
+    let n_cols = lane_acc.col_offsets.len();
     let slices = 32 / info.k_step;
     let words_per_slice = info.k_step / 4;
 
-    let col_bases: Vec<Local> = lane_acc
-        .cols
+    let c_w_base = bin(
+        e,
+        Ty::Usize,
+        BinOp::Mul,
+        copy(lane_acc.c_base),
+        cu(info.w_stride_words),
+    );
+    let r_code_base = bin(e, Ty::Usize, BinOp::Mul, copy(lane_acc.r_base), cu(8));
+    let r_meta_base = bin(e, Ty::Usize, BinOp::Mul, copy(lane_acc.r_base), cu(2));
+
+    let hoisted_cols: Vec<HoistedColFactors> = lane_acc
+        .col_offsets
         .iter()
-        .map(|&c| bin(e, Ty::Usize, BinOp::Mul, copy(c), cu(info.w_stride_words)))
-        .collect();
-    let row_code_bases: Vec<Local> = lane_acc
-        .rows
-        .iter()
-        .map(|&r| bin(e, Ty::Usize, BinOp::Mul, copy(r), cu(8)))
+        .map(|&col_off| {
+            let cb = add_const_us(e, c_w_base, col_off * info.w_stride_words);
+            emit_hoist_block_factors(e, info, W_LDS_ARRAY, cb, conversions)
+        })
         .collect();
 
-    for half in 0..slices {
-        let local_k0 = if half == 0 {
-            sub_k0
-        } else {
-            bin(
-                e,
-                Ty::Usize,
-                BinOp::Add,
-                copy(sub_k0),
-                cu(half * info.k_step),
-            )
-        };
-        let a_meta: Vec<(Local, Option<Local>)> = lane_acc
-            .rows
-            .iter()
-            .map(|&r| read_a_meta_from_lds(e, r, info.k_step, half, needs_min, conversions))
-            .collect();
-        let w_factors: Vec<_> = col_bases
-            .iter()
-            .map(|&base| {
-                emit_decode_subblock_factors(e, info, W_LDS_ARRAY, base, local_k0, conversions)
-            })
-            .collect();
+    for sub in 0..n_sub {
+        let sub_code_off = sub * edge_m * 8;
+        let sub_meta_off = sub * edge_m * 2;
+        let sub_k_base = (sub * 32) as u32;
 
-        let mut acc_i32: Vec<Local> = (0..n_rows * n_cols)
-            .map(|_| e.let_(Ty::I32, Rvalue::Use(Operand::Const(Constant::I32(0)))))
-            .collect();
+        for half in 0..slices {
+            let const_k0 = sub_k_base + (half * info.k_step) as u32;
+            let mut acc_i32: Vec<Local> = (0..n_rows * n_cols)
+                .map(|_| e.let_(Ty::I32, Rvalue::Use(Operand::Const(Constant::I32(0)))))
+                .collect();
 
-        let word_base = half * words_per_slice;
-        for w in 0..words_per_slice {
-            let local_k = if w == 0 {
-                local_k0
-            } else {
-                bin(e, Ty::Usize, BinOp::Add, copy(local_k0), cu(w * 4))
-            };
-            let a_words: Vec<Local> = row_code_bases
-                .iter()
-                .map(|&rb| {
-                    let idx = if word_base + w == 0 {
-                        rb
-                    } else {
-                        bin(e, Ty::Usize, BinOp::Add, copy(rb), cu(word_base + w))
-                    };
-                    e.read_lds(Ty::U32, A_CODES_LDS_ARRAY, copy(idx))
-                })
-                .collect();
-            let b_words: Vec<Local> = col_bases
-                .iter()
-                .map(|&cb| emit_unpack_s8x4_from_lds(e, info, W_LDS_ARRAY, cb, local_k))
-                .collect();
-            for (ri, &a_word) in a_words.iter().enumerate() {
-                for (ci, &b_word) in b_words.iter().enumerate() {
-                    let idx = ri * n_cols + ci;
-                    let next = e.let_(
-                        Ty::I32,
-                        Rvalue::Dot4I8Signed {
-                            a: copy(a_word),
-                            b: copy(b_word),
-                            acc: copy(acc_i32[idx]),
-                        },
-                    );
-                    acc_i32[idx] = next;
+            let word_base = half * words_per_slice;
+            for w in 0..words_per_slice {
+                let const_k = const_k0 + (w * 4) as u32;
+                let a_words: Vec<Local> = lane_acc
+                    .row_offsets
+                    .iter()
+                    .map(|&row_off| {
+                        let idx = add_const_us(
+                            e,
+                            r_code_base,
+                            sub_code_off + row_off * 8 + word_base + w,
+                        );
+                        e.read_lds(Ty::U32, A_CODES_LDS_ARRAY, copy(idx))
+                    })
+                    .collect();
+                let b_words: Vec<Local> = lane_acc
+                    .col_offsets
+                    .iter()
+                    .map(|&col_off| {
+                        let cb = add_const_us(e, c_w_base, col_off * info.w_stride_words);
+                        emit_unpack_s8x4_const(e, info, W_LDS_ARRAY, cb, const_k)
+                    })
+                    .collect();
+                for (ri, &a_word) in a_words.iter().enumerate() {
+                    for (ci, &b_word) in b_words.iter().enumerate() {
+                        let idx = ri * n_cols + ci;
+                        let next = e.let_(
+                            Ty::I32,
+                            Rvalue::Dot4I8Signed {
+                                a: copy(a_word),
+                                b: copy(b_word),
+                                acc: copy(acc_i32[idx]),
+                            },
+                        );
+                        acc_i32[idx] = next;
+                    }
                 }
             }
-        }
 
-        for (ri, &am) in a_meta.iter().enumerate() {
-            for (ci, &wf) in w_factors.iter().enumerate() {
-                let idx = ri * n_cols + ci;
-                emit_rescale_accumulate(
+            let w_factors: Vec<_> = lane_acc
+                .col_offsets
+                .iter()
+                .zip(hoisted_cols.iter())
+                .map(|(&col_off, &hoisted)| {
+                    let cb = add_const_us(e, c_w_base, col_off * info.w_stride_words);
+                    emit_decode_subblock_factors_const(
+                        e,
+                        info,
+                        W_LDS_ARRAY,
+                        cb,
+                        hoisted,
+                        const_k0,
+                        conversions,
+                    )
+                })
+                .collect();
+
+            for (ri, &row_off) in lane_acc.row_offsets.iter().enumerate() {
+                let am = read_a_meta_from_lds(
                     e,
-                    lane_acc.accs[idx],
-                    acc_i32[idx],
-                    (wf.scale_w, wf.signed_min_w),
-                    am,
+                    r_meta_base,
+                    sub_meta_off + row_off * 2,
+                    info.k_step,
+                    half,
+                    needs_min,
+                    conversions,
                 );
+                for (ci, &wf) in w_factors.iter().enumerate() {
+                    let idx = ri * n_cols + ci;
+                    emit_rescale_accumulate(
+                        e,
+                        lane_acc.accs[idx],
+                        acc_i32[idx],
+                        (wf.scale_w, wf.signed_min_w),
+                        am,
+                    );
+                }
             }
         }
     }

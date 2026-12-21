@@ -1,7 +1,7 @@
 //! Planning for [`OpKind::SiblingContraction`] (`ContractionSpec::SiblingGemv`, POOT-1756).
 
 use super::gemv_geometry::{
-    NO_GEOMETRY, dense_sibling_combined_launch, dense_sibling_separate_launch,
+    GemvSite, NO_GEOMETRY, dense_sibling_combined_launch, dense_sibling_separate_launch,
     packed_sibling_combined_geometry, packed_sibling_separate_geometry,
 };
 use super::{
@@ -55,17 +55,39 @@ pub(super) fn plan(
     if !precision.is_exact() {
         return Err(site.refuse(Capability::DtypeLowering));
     }
-    let Some(&n_0) = out_shape.last() else {
-        return Err(site.refuse(Capability::DtypeLowering));
-    };
-    if out_shape.len() < 2 || n_0 == 0 || out_numel != n_0 {
+    let is_indexed = matches!(kind, SiblingKind::PackedIndexed { .. });
+    if is_indexed && matches!(output, SiblingOutput::Separate { .. }) {
         return Err(
             site.refuse(Capability::KernelGen(kg::KernelGenError::Unsupported {
                 request: "sibling_gemv",
-                reason: "a sibling contraction lowers only M == 1 decode Gemv shapes",
+                reason: "indexed packed sibling contractions support Combined mode only",
             })),
         );
     }
+    let Some(&n_0) = out_shape.last() else {
+        return Err(site.refuse(Capability::DtypeLowering));
+    };
+    let m_rows = if is_indexed {
+        if out_shape.len() != 2 || n_0 == 0 || out_shape[0] == 0 {
+            return Err(
+                site.refuse(Capability::KernelGen(kg::KernelGenError::Unsupported {
+                    request: "sibling_gemv",
+                    reason: "an indexed packed sibling contraction requires rank-2 [M, N] output",
+                })),
+            );
+        }
+        out_shape[0]
+    } else {
+        if out_shape.len() < 2 || n_0 == 0 || out_numel != n_0 {
+            return Err(
+                site.refuse(Capability::KernelGen(kg::KernelGenError::Unsupported {
+                    request: "sibling_gemv",
+                    reason: "a sibling contraction lowers only M == 1 decode Gemv shapes",
+                })),
+            );
+        }
+        1
+    };
     let Some(Atom::Value(activation)) = eqn.inputs.first() else {
         return Err(site.refuse(Capability::DtypeLowering));
     };
@@ -86,7 +108,16 @@ pub(super) fn plan(
                 shape: act_aval.shape.clone(),
             })
         })?;
-    if act_aval.shape.len() < 2 || k == 0 || act_numel != k {
+    if is_indexed {
+        if act_aval.shape.as_slice() != [m_rows, k] || k == 0 {
+            return Err(
+                site.refuse(Capability::KernelGen(kg::KernelGenError::Unsupported {
+                    request: "sibling_gemv",
+                    reason: "an indexed packed sibling contraction requires rank-2 [M, K] activation",
+                })),
+            );
+        }
+    } else if act_aval.shape.len() < 2 || k == 0 || act_numel != k {
         return Err(
             site.refuse(Capability::KernelGen(kg::KernelGenError::Unsupported {
                 request: "sibling_gemv",
@@ -96,7 +127,7 @@ pub(super) fn plan(
     }
 
     let siblings = output.siblings();
-    let weight_ops = kind.weight_operands(siblings);
+    let head_ops = kind.head_operands(siblings);
     let (weights, ns, weight_max_len): (kg::SiblingGemvWeights, Vec<usize>, u64) = match kind {
         SiblingKind::Dense { weight: dtype } => {
             let storage_kind = match dtype {
@@ -157,6 +188,67 @@ pub(super) fn plan(
             let format = shared_format.ok_or_else(|| site.refuse(Capability::DtypeLowering))?;
             (kg::SiblingGemvWeights::Packed(format), ns, max_len)
         }
+        SiblingKind::PackedIndexed {
+            descriptors,
+            experts,
+        } => {
+            if descriptors.len() != siblings || *experts == 0 {
+                return Err(site.refuse(Capability::DtypeLowering));
+            }
+            let ids_pos = kind
+                .ids_operand(siblings)
+                .ok_or_else(|| site.refuse(Capability::DtypeLowering))?;
+            let Some(Atom::Value(ids_val)) = eqn.inputs.get(ids_pos) else {
+                return Err(site.refuse(Capability::IndexOperand));
+            };
+            let ids_aval = g.aval(*ids_val);
+            if ids_aval.dtype != DType::I32 || ids_aval.shape.as_slice() != [m_rows] {
+                return Err(site.refuse(Capability::IndexOperand));
+            }
+            let mut shared_format = None;
+            let mut ns = Vec::with_capacity(siblings);
+            let mut max_len = 0u64;
+            for descriptor in descriptors {
+                let format = admit_packed(
+                    PACKED_LOWERING,
+                    *descriptor,
+                    PackedKernelOpKind::Contraction,
+                    caps,
+                )
+                .map_err(|missing| site.refuse(missing))?;
+                if *experts > descriptor.max_stack_experts(backend.max_word_offset()) {
+                    return Err(site.refuse(Capability::DispatchSizeOverflow));
+                }
+                if let Some(prev) = shared_format
+                    && prev != format
+                {
+                    return Err(site.refuse(Capability::DtypeLowering));
+                }
+                shared_format = Some(format);
+                let [n_s, k_s] = descriptor.shape();
+                if n_s == 0 || k_s != k {
+                    return Err(site.refuse(Capability::DtypeLowering));
+                }
+                ns.push(n_s);
+                for role in descriptor.sources() {
+                    max_len = max_len.max(
+                        (descriptor.slab_words(role) as u64)
+                            .saturating_mul(*experts as u64)
+                            .saturating_add(1),
+                    );
+                }
+            }
+            let format = shared_format.ok_or_else(|| site.refuse(Capability::DtypeLowering))?;
+            (
+                kg::SiblingGemvWeights::PackedIndexed {
+                    format,
+                    experts: *experts,
+                    m: m_rows,
+                },
+                ns,
+                max_len,
+            )
+        }
     };
 
     let (schedule, mode) = match output {
@@ -187,6 +279,9 @@ pub(super) fn plan(
                     .ok_or_else(|| site.refuse(Capability::KernelGen(NO_GEOMETRY)))?
                     .0
                 }
+                kg::SiblingGemvWeights::PackedIndexed { .. } => {
+                    unreachable!("PackedIndexed Separate is refused above")
+                }
             };
             let mut kg_epilogues = Vec::with_capacity(siblings);
             for (s, epilogue) in epilogues.iter().enumerate() {
@@ -197,7 +292,7 @@ pub(super) fn plan(
                         if let Some(last) = sib_out_shape.last_mut() {
                             *last = ns[s];
                         }
-                        let leaf_range = output.separate_extra_range(weight_ops, s).unwrap_or(0..0);
+                        let leaf_range = output.separate_extra_range(head_ops, s).unwrap_or(0..0);
                         Some(matmul::epilogue_of_slice(
                             site,
                             ctx,
@@ -226,6 +321,9 @@ pub(super) fn plan(
             if ns.iter().any(|&n_s| n_s != n_0) {
                 return Err(site.refuse(Capability::DtypeLowering));
             }
+            let outputs = m_rows
+                .checked_mul(n_0)
+                .ok_or_else(|| site.refuse(Capability::DispatchSizeOverflow))?;
             let launch = match weights {
                 kg::SiblingGemvWeights::Dense(storage) => dense_sibling_combined_launch(
                     n_0,
@@ -237,11 +335,16 @@ pub(super) fn plan(
                     caps,
                 )
                 .ok_or_else(|| site.refuse(Capability::KernelGen(NO_GEOMETRY)))?,
-                kg::SiblingGemvWeights::Packed(format) => {
+                kg::SiblingGemvWeights::Packed(format)
+                | kg::SiblingGemvWeights::PackedIndexed { format, .. } => {
                     packed_sibling_combined_geometry(
                         site.packed_gemv_pin(),
-                        n_0,
-                        k,
+                        GemvSite {
+                            outputs,
+                            out_per_block: n_0,
+                            k,
+                            workgroup_limit: Some(caps.max_grid[0] as usize),
+                        },
                         format,
                         *siblings,
                         backend,
@@ -260,7 +363,7 @@ pub(super) fn plan(
                     n_heads: *siblings,
                     out_shape,
                     odt: DType::F32,
-                    leaf_range: (1 + weight_ops)..eqn.inputs.len(),
+                    leaf_range: head_ops..eqn.inputs.len(),
                     stores_narrow: false,
                 },
             )?;
@@ -284,7 +387,7 @@ pub(super) fn plan(
     let extra_max_len: u64 = eqn
         .inputs
         .iter()
-        .skip(1 + weight_ops)
+        .skip(head_ops)
         .filter_map(|atom| match atom {
             Atom::Value(id) => Some(
                 g.aval(*id)
@@ -297,10 +400,15 @@ pub(super) fn plan(
         })
         .max()
         .unwrap_or(0);
-    let out_max_len: u64 = ns.iter().map(|&n| n as u64).max().unwrap_or(0);
+    let out_max_len: u64 = ns
+        .iter()
+        .map(|&n| (m_rows as u64).saturating_mul(n as u64))
+        .max()
+        .unwrap_or(0);
     let meta_len = spec.metadata().len() as u64;
     let longest = [
-        k as u64,
+        act_numel as u64,
+        m_rows as u64,
         weight_max_len,
         extra_max_len,
         out_max_len,
@@ -397,7 +505,7 @@ fn plan_q8_1(
         }
     }
     let format = shared_format.ok_or_else(|| site.refuse(Capability::DtypeLowering))?;
-    let weight_ops = kind.weight_operands(siblings);
+    let head_ops = kind.head_operands(siblings);
     let (mode, grid, meta) = match output {
         SiblingOutput::Separate { epilogues } => {
             let (grid, meta) = kg::SiblingQ8_1Spec::separate_launch(&ns, k)
@@ -411,7 +519,7 @@ fn plan_q8_1(
                         if let Some(last) = sib_out_shape.last_mut() {
                             *last = ns[s];
                         }
-                        let leaf_range = output.separate_extra_range(weight_ops, s).unwrap_or(0..0);
+                        let leaf_range = output.separate_extra_range(head_ops, s).unwrap_or(0..0);
                         Some(matmul::epilogue_of_slice(
                             site,
                             ctx,
@@ -451,7 +559,7 @@ fn plan_q8_1(
                     n_heads: *siblings,
                     out_shape,
                     odt: DType::F32,
-                    leaf_range: (1 + weight_ops)..eqn.inputs.len(),
+                    leaf_range: head_ops..eqn.inputs.len(),
                     stores_narrow: false,
                 },
             )?;

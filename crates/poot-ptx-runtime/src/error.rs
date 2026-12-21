@@ -204,4 +204,34 @@ pub enum PtxError {
     /// The destination's device was never enabled with `PtxContext::enable_peer_access`.
     #[error("copy_to_peer refused: direct access to the destination's device was not enabled")]
     PeerNotEnabled,
+    /// Cooperative launch was requested on a device whose CUDA driver reports
+    /// `CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH == 0` (POOT-1070, spec POOT-1069).
+    #[error("CUDA device does not support cooperative launch")]
+    CooperativeUnsupported,
+    /// A cooperative launch asked for more workgroups than `cuOccupancyMaxActiveBlocksPerMultiprocessor`
+    /// * SM count witnesses can be co-resident (or the driver returned `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`).
+    #[error(
+        "cooperative grid of {requested_blocks} workgroups exceeds witnessed co-residency of \
+         {max_blocks} ({compute_units} SMs * {blocks_per_cu} blocks/SM)"
+    )]
+    CooperativeExceedsCoResidency {
+        /// Total workgroups requested.
+        requested_blocks: u64,
+        /// Maximum co-resident workgroups witnessed by the driver.
+        max_blocks: u32,
+        /// Multiprocessors reported by CUDA.
+        compute_units: u32,
+        /// Active blocks per multiprocessor returned by `cuOccupancyMaxActiveBlocksPerMultiprocessor`.
+        blocks_per_cu: u32,
+    },
+    /// Cooperative launch geometry has a zero axis or exceeds the device's block limits.
+    #[error(
+        "cooperative launch geometry invalid: grid {grid:?} blocks, workgroup {workgroup:?} threads"
+    )]
+    CooperativeInvalidGeometry {
+        /// Requested grid in blocks.
+        grid: [u32; 3],
+        /// Requested block in threads.
+        workgroup: [u32; 3],
+    },
 }

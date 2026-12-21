@@ -257,6 +257,57 @@ fn an_aie_launch_is_a_typed_refusal_on_vulkan() {
     device.abort().unwrap();
 }
 
+/// POOT-1070: raw Vulkan offers no cross-workgroup forward-progress guarantee (ADR-0034, spec
+/// POOT-1069), so `VulkanDevice` reports `CooperativeLaunch::Unsupported` and refuses both
+/// `cooperative_grid_limit` and `dispatch_cooperative` with `CooperativeError::Unsupported`.
+///
+/// Mutation: report `CooperativeLaunch::Supported` in `poot-vulkan-runtime` or override
+/// `VulkanDevice::dispatch_cooperative` to accept; these assertions go red.
+#[test]
+fn cooperative_launch_is_unsupported_on_vulkan() {
+    let Some(mut device) = vulkan() else {
+        return;
+    };
+    assert_eq!(
+        device.cooperative_launch(),
+        poot_target::CooperativeLaunch::Unsupported
+    );
+    let kernel = add_kernel(&mut device);
+    assert!(matches!(
+        device.cooperative_grid_limit(&kernel, [64, 1, 1]),
+        Err(poot_executor::CooperativeError::Unsupported { backend: "vulkan" })
+    ));
+    let a = f32_buffer(&mut device, BufferRole::Input, &[1.0; 4]);
+    let b = f32_buffer(&mut device, BufferRole::Input, &[2.0; 4]);
+    let out = f32_buffer(&mut device, BufferRole::Output, &[0.0; 4]);
+    let refused = device.dispatch_cooperative(poot_executor::CooperativeDispatch {
+        kernel: &kernel,
+        inputs: &[
+            Arg {
+                buffer: &a,
+                offset: 0,
+                elems: 4,
+            },
+            Arg {
+                buffer: &b,
+                offset: 0,
+                elems: 4,
+            },
+        ],
+        output: Arg {
+            buffer: &out,
+            offset: 0,
+            elems: 4,
+        },
+        grid: [1, 1, 1],
+        workgroup: [4, 1, 1],
+    });
+    assert!(matches!(
+        refused,
+        Err(poot_executor::CooperativeError::Unsupported { backend: "vulkan" })
+    ));
+}
+
 /// `copy` is `vkCmdCopyBuffer` in the command stream, ordered after the dispatch that wrote its source
 /// and before the dispatch that reads its destination: `x + b` is copied into `y`, then `y + b` is
 /// computed, so the second result sees the copy.

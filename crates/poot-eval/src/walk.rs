@@ -205,11 +205,14 @@ fn side_output_definition(g: &Graph, eqn: &Eqn) -> Option<Eqn> {
         } => {
             let sibling = index.checked_add(1)?;
             let siblings = output.siblings();
-            let weight_ops = kind.weight_operands(siblings);
+            let head_ops = kind.head_operands(siblings);
             let weight_range = kind.sibling_weight_range(siblings, sibling)?;
-            let extra_range = output.separate_extra_range(weight_ops, sibling)?;
-            let mut inputs = Vec::with_capacity(1 + weight_range.len() + extra_range.len());
+            let extra_range = output.separate_extra_range(head_ops, sibling)?;
+            let mut inputs = Vec::with_capacity(2 + weight_range.len() + extra_range.len());
             inputs.push(*producer.inputs.first()?);
+            if let Some(ids_pos) = kind.ids_operand(siblings) {
+                inputs.push(*producer.inputs.get(ids_pos)?);
+            }
             inputs.extend_from_slice(producer.inputs.get(weight_range)?);
             inputs.extend_from_slice(producer.inputs.get(extra_range)?);
             let op = match (kind, epilogues.get(sibling)?.as_ref()) {
@@ -243,6 +246,31 @@ fn side_output_definition(g: &Graph, eqn: &Eqn) -> Option<Eqn> {
                         region: region.clone(),
                     }
                 }
+                (
+                    poot_graph_ir::SiblingKind::PackedIndexed {
+                        descriptors,
+                        experts,
+                    },
+                    None,
+                ) => OpKind::PackedContraction {
+                    descriptor: *descriptors.get(sibling)?,
+                    rows: poot_graph_ir::ContractionRows::per_row(*experts),
+                    precision: *precision,
+                },
+                (
+                    poot_graph_ir::SiblingKind::PackedIndexed {
+                        descriptors,
+                        experts,
+                    },
+                    Some(region),
+                ) => OpKind::ContractionEpilogue {
+                    head: poot_graph_ir::ContractionHead::Packed {
+                        descriptor: *descriptors.get(sibling)?,
+                        rows: poot_graph_ir::ContractionRows::per_row(*experts),
+                        precision: *precision,
+                    },
+                    region: region.clone(),
+                },
             };
             Some(Eqn {
                 op,

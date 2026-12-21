@@ -2,8 +2,8 @@
 
 use super::{
     AttentionCombineSpec, AttentionRows, AttentionSpec, BinOp, BlockTopKSpec, Body, BufferStorage,
-    DeltaChunkSpec, DenseTiledWeight, DeviceCaps, ELEMENTWISE_2D_WORKGROUP_SIZE, ElementKind,
-    Epilogue, FragmentDtype, FragmentOperand, FusedInput, FusedKernel, GemvActivation,
+    DeltaChunkSpec, DeltaChunkStage, DenseTiledWeight, DeviceCaps, ELEMENTWISE_2D_WORKGROUP_SIZE,
+    ElementKind, Epilogue, FragmentDtype, FragmentOperand, FusedInput, FusedKernel, GemvActivation,
     KernelGenError, LaneStorage, Layout, MovementSpec, OperandPrecision, PackedKernelSpec,
     PackedQ8_1Contraction, QuantizeActivationQ8_1Spec, RowKernel, Rvalue, ScanSpec, Schedule,
     SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights, SiblingQ8_1Spec, StableRankSpec,
@@ -423,6 +423,7 @@ impl KernelRequest {
             || match self {
                 Self::Attention(spec) => spec.uses_fragments(),
                 Self::AttentionRows(rows) => rows.spec.uses_fragments(),
+                Self::DeltaChunk(_) => true,
                 _ => false,
             };
         KernelRequirements {
@@ -470,6 +471,9 @@ impl KernelRequest {
                 let weight = match spec.weights {
                     SiblingGemvWeights::Dense(storage) => format!("{storage}"),
                     SiblingGemvWeights::Packed(format) => format!("{format:?}"),
+                    SiblingGemvWeights::PackedIndexed { format, experts, m } => {
+                        format!("{format:?}:e{experts}:m{m}")
+                    }
                 };
                 let launch = schedule_label(&spec.schedule);
                 match &spec.mode {
@@ -523,6 +527,14 @@ impl KernelRequest {
                 format!("contraction:sibling_q8_1:{:?}:k{}", spec.format, spec.k)
             }
             Self::Contraction(spec) => format!("contraction:{}", spec.form()),
+            Self::DeltaChunk(spec) => {
+                let stage = match spec.stage {
+                    DeltaChunkStage::WyPrep { .. } => "wy_prep",
+                    DeltaChunkStage::StateCarry { .. } => "state_carry",
+                    DeltaChunkStage::ChunkOut { .. } => "chunk_out",
+                };
+                format!("delta_chunk:{stage}")
+            }
             other => other.family().to_string(),
         }
     }

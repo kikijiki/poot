@@ -162,16 +162,18 @@ impl Model for Mlp {
             let pos = b.cast(step.pos(), DType::F32)?;
             let seeds = b.binary(ElementwiseBinOp::Add, tokens, pos)?;
             let mut cur = state.current();
+            let mut states = Vec::with_capacity(n);
             let mut kept = Vec::with_capacity(out);
             for t in 0..n {
                 let col = b.slice(seeds, 1, t, t + 1)?;
                 let spread = b.broadcast(b.reshape(col, vec![rows, 1])?, vec![rows, HIDDEN])?;
                 cur = b.binary(ElementwiseBinOp::Add, cur, spread)?;
+                states.push(cur);
                 if t >= first {
                     kept.push(b.reshape(cur, vec![rows, 1, HIDDEN])?);
                 }
             }
-            step.carry_recurrent(&b, state, cur)?;
+            step.carry_recurrent_positions(&b, state, &states)?;
             let joined = if kept.len() == 1 {
                 kept[0]
             } else {

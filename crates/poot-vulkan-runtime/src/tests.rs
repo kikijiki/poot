@@ -386,6 +386,7 @@ fn mock_context(fail_at: Option<FailPoint>) -> (VulkanContext, Arc<MockDispatch>
                 perf_calibration: poot_target::calibration::Calibrated::Portable,
                 async_global_to_lds: false,
                 lds_bytes_per_compute_unit: poot_target::Queried::Unknown,
+                cooperative_launch: poot_target::CooperativeLaunch::Unsupported,
             },
             memory_budget: false,
             memory_domain: poot_target::MemoryDomain::Host,

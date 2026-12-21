@@ -107,9 +107,11 @@ use poot_graph_plan::{
     staged::ExpertPlacement, staged::ReadTraffic, staged::StagedCompileError,
     staged::StagedProgram, staged::TensorParallel, staged::compile_staged,
 };
+use poot_models::components::standard::RECURRENT_POS_SUFFIX;
 use poot_models::io::{InputSet, ModelSchema, ProgramId, ProgramSpec, RequestInputs, StepInput};
 use poot_models::model::{
-    FamilyKey, HiddenCarry, KvDtype, KvLayout, ShapeReason, StepShape, StepSpec, TraceError,
+    FamilyKey, HiddenCarry, KvDtype, KvLayout, LogitRows, RecurrentCarry, ShapeReason, StepShape,
+    StepSpec, TraceError,
 };
 use poot_profile::{Mark, Report, TimingSnapshot};
 use poot_tensor::{DType, HostTensor};
@@ -154,7 +156,8 @@ pub use generation::*;
 pub use retention::*;
 
 /// Whose program an entry is: the served model's, the draft model's under a
-/// [`DraftPolicy::DraftModel`], or the copies of a speculative round's rollback ([`snapshot`]), which move state and run no model.
+/// [`DraftPolicy::DraftModel`], or the state-only graphs of a speculative round's settlement
+/// ([`snapshot`]), which move state and run no model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ModelRole {
     Target,
@@ -163,9 +166,11 @@ enum ModelRole {
     /// on the target's executable, over the hidden-state carry the target's programs write, so the
     /// scope is the target's and never a draft model's.
     Mtp,
-    /// Copy recurrent rows from live state into the shadow set.
+    /// Promote each rejecting row's accepted draft position from `<name>@pos` into live `<name>`.
+    Promote,
+    /// Copy recurrent rows from live state into the shadow set (MTP chain rollback).
     Snapshot,
-    /// Copy recurrent rows from the shadow set back into live state.
+    /// Copy recurrent rows from the shadow set back into live state (MTP chain rollback).
     Restore,
 }
 
@@ -758,17 +763,54 @@ impl<S: State> Driver<S> {
 
     /// The hidden-state carry `role`'s programs write or read: the target's, identically for every
     /// key (the MTP layer's programs read it), and none for a draft model or an encode step
-    /// (its own executable). The rollback copies trace the target's decode program as their state
+    /// (its own executable). The state-settlement entries trace the decode program as their state
     /// schema, so they see the carry too (and leave it out: a `Handoff` value is never rolled back).
     fn hidden_of(&self, role: ModelRole) -> Option<HiddenCarry> {
         if matches!(
             role,
-            ModelRole::Target | ModelRole::Mtp | ModelRole::Snapshot | ModelRole::Restore
+            ModelRole::Target
+                | ModelRole::Mtp
+                | ModelRole::Promote
+                | ModelRole::Snapshot
+                | ModelRole::Restore
         ) {
             self.settings.hidden
         } else {
             None
         }
+    }
+
+    /// Whether the served model's `step` program carries recurrent state, read from the schema (or
+    /// from an already-compiled target entry).
+    fn target_has_recurrent_state(&self) -> bool {
+        self.ledger.target_residency == StateResidency::Recurrent
+            || self.handle.model().schema().step().is_some_and(|step| {
+                step.states()
+                    .iter()
+                    .any(|s| s.role() == StateRole::Recurrent)
+            })
+    }
+
+    /// The per-position recurrent-state carry `role`'s step emits: `Some(RecurrentCarry { positions: k })`
+    /// on a target verify window (`LogitRows::All`, `tokens > 1`) under a speculative policy when
+    /// the target carries recurrent state, and `None` on every other step.
+    fn recurrent_of(
+        &self,
+        role: ModelRole,
+        tokens: usize,
+        logits: LogitRows,
+    ) -> Option<RecurrentCarry> {
+        if role != ModelRole::Target
+            || logits != LogitRows::All
+            || tokens <= 1
+            || !self.target_has_recurrent_state()
+        {
+            return None;
+        }
+        self.speculation
+            .policy
+            .caps()
+            .map(|caps| RecurrentCarry { positions: caps.k })
     }
 
     /// What the expert residency managers have done, summed over the executables: all zero without a
@@ -989,8 +1031,20 @@ impl<S: State> Driver<S> {
             Feature::RecurrentDraftState,
         ))?;
         let (graph, late, picked) = match key.role {
+            ModelRole::Promote => {
+                let carry = self
+                    .speculation
+                    .policy
+                    .caps()
+                    .map(|caps| RecurrentCarry { positions: caps.k })
+                    .ok_or(Unsupported::RowGraph(Box::new(RowGraphError::NoState)))?;
+                let graph = snapshot::promote_entry(&graph, carry, self.settings.options.trace)
+                    .map_err(|error| Unsupported::RowGraph(Box::new(error)))?
+                    .ok_or(Unsupported::RowGraph(Box::new(RowGraphError::NoState)))?;
+                (graph, None, None)
+            }
             ModelRole::Snapshot | ModelRole::Restore => {
-                // A rollback copy moves state and binds no weight: its graph is the decode
+                // An MTP chain rollback copy moves state and binds no weight: its graph is the
                 // program's state schema, rows copied by index.
                 let entries = snapshot::snapshot_entries(&graph, self.settings.options.trace)
                     .map_err(|error| Unsupported::RowGraph(Box::new(error)))?
@@ -1009,7 +1063,9 @@ impl<S: State> Driver<S> {
             }
         };
         let mut slots = match key.role {
-            ModelRole::Snapshot | ModelRole::Restore => bind::resolve_passes(&graph, program.id())?,
+            ModelRole::Promote | ModelRole::Snapshot | ModelRole::Restore => {
+                bind::resolve_passes(&graph, program.id())?
+            }
             _ => bind::resolve(&graph, &model_slots, schema, program)?,
         };
         let output = graph.aval(graph.result()).shape.clone();
@@ -1218,9 +1274,12 @@ impl<S: State> Driver<S> {
     ) -> Result<StateResidency, Unsupported> {
         let mut residency = StateResidency::KvOnly;
         let mut carried = false;
+        let mut recurrent_base = HashMap::new();
+        let mut recurrent_pos = Vec::new();
         for pair in graph.state_pairs() {
             let policy: StatePolicy = pair.role.policy();
-            let leading = graph.aval(pair.input).shape.first().copied().unwrap_or(0);
+            let aval = graph.aval(pair.input);
+            let leading = aval.shape.first().copied().unwrap_or(0);
             let rows = match (policy.rows, shape.kv) {
                 (StateRows::PoolSlots, KvLayout::Paged { pool_slots, .. }) => pool_slots.get(),
                 (StateRows::PoolSeqs, KvLayout::Paged { seqs, .. }) => seqs.get(),
@@ -1236,11 +1295,20 @@ impl<S: State> Driver<S> {
             if policy.rollback {
                 residency = StateResidency::Recurrent;
             }
+            if pair.role == StateRole::Recurrent
+                && let Some(name) = graph.meta(pair.input).name()
+            {
+                let owned = name.into_owned();
+                if let Some(base) = owned.strip_suffix(RECURRENT_POS_SUFFIX) {
+                    recurrent_pos.push((base.to_owned(), aval));
+                } else {
+                    recurrent_base.insert(owned, aval);
+                }
+            }
             if policy.handoff {
                 // The hidden-state carry: an f32 `[rows, positions, width]` value of exactly the
                 // positions the step asked for. It is never rolled back, so it leaves a
                 // KV-only graph KV-only.
-                let aval = graph.aval(pair.input);
                 let reason = match (aval.shape[..].get(1), shape.hidden) {
                     _ if aval.dtype != DType::F32 || aval.shape.len() != 3 => {
                         Some(ShapeReason::HiddenCarryLayout)
@@ -1270,6 +1338,54 @@ impl<S: State> Driver<S> {
                 shape,
                 reason: ShapeReason::HiddenCarryMissing,
             }));
+        }
+        match shape.recurrent {
+            None if !recurrent_pos.is_empty() => {
+                return Err(Unsupported::Trace(TraceError::ShapeUnsupported {
+                    family: handle.config().family,
+                    shape,
+                    reason: ShapeReason::RecurrentCarryUnrequested,
+                }));
+            }
+            Some(asked) => {
+                let expected = asked.positions.get();
+                for (base_name, pos_aval) in &recurrent_pos {
+                    let Some(base_aval) = recurrent_base.get(base_name) else {
+                        return Err(Unsupported::Trace(TraceError::ShapeUnsupported {
+                            family: handle.config().family,
+                            shape,
+                            reason: ShapeReason::RecurrentCarryLayout,
+                        }));
+                    };
+                    if pos_aval.dtype != base_aval.dtype
+                        || pos_aval.shape.len() != base_aval.shape.len() + 1
+                        || pos_aval.shape[0] != base_aval.shape[0]
+                        || pos_aval.shape[2..] != base_aval.shape[1..]
+                    {
+                        return Err(Unsupported::Trace(TraceError::ShapeUnsupported {
+                            family: handle.config().family,
+                            shape,
+                            reason: ShapeReason::RecurrentCarryLayout,
+                        }));
+                    }
+                    let found = pos_aval.shape[1];
+                    if found != expected {
+                        return Err(Unsupported::Trace(TraceError::ShapeUnsupported {
+                            family: handle.config().family,
+                            shape,
+                            reason: ShapeReason::RecurrentCarryPositions { found, expected },
+                        }));
+                    }
+                }
+                if recurrent_pos.len() != recurrent_base.len() {
+                    return Err(Unsupported::Trace(TraceError::ShapeUnsupported {
+                        family: handle.config().family,
+                        shape,
+                        reason: ShapeReason::RecurrentCarryMissing,
+                    }));
+                }
+            }
+            None => {}
         }
         Ok(residency)
     }
@@ -1447,7 +1563,11 @@ impl<S: State> Driver<S> {
     /// The model and executable `role`'s entries run: the served model's, or the loaded draft's.
     fn scope(&self, role: ModelRole) -> (Arc<ModelHandle>, ExecutableId) {
         match role {
-            ModelRole::Target | ModelRole::Mtp | ModelRole::Snapshot | ModelRole::Restore => (
+            ModelRole::Target
+            | ModelRole::Mtp
+            | ModelRole::Promote
+            | ModelRole::Snapshot
+            | ModelRole::Restore => (
                 Arc::clone(&self.handle),
                 self.runtime
                     .exe

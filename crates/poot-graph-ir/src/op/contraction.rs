@@ -365,6 +365,15 @@ pub enum SiblingKind {
         /// One descriptor per sibling, in sibling order `0..S`.
         descriptors: Vec<PackedWeight>,
     },
+    /// Each sibling has its own expert-stacked [`PackedWeight`] descriptor and `descriptor.sources()` I8 byte
+    /// carriers (`[experts, slab_bytes]`), all sharing one [`poot_quant::WeightFormat`], one contracting extent
+    /// `K`, one `experts` count, and per-row expert ids `ids [M]` (`I32`) at operand `1 + weight_operands`.
+    PackedIndexed {
+        /// One descriptor per sibling, in sibling order `0..S`.
+        descriptors: Vec<PackedWeight>,
+        /// Number of experts stacked in every sibling's table; `ids[m]` indexes `0..experts`.
+        experts: usize,
+    },
 }
 
 impl SiblingKind {
@@ -372,7 +381,27 @@ impl SiblingKind {
     pub fn weight_operands(&self, siblings: usize) -> usize {
         match self {
             Self::Dense { .. } => siblings,
-            Self::Packed { descriptors } => descriptors.iter().map(|d| d.sources().len()).sum(),
+            Self::Packed { descriptors } | Self::PackedIndexed { descriptors, .. } => {
+                descriptors.iter().map(|d| d.sources().len()).sum()
+            }
+        }
+    }
+
+    /// Total head operands preceding epilogue extra inputs: `1 + weight_operands` (`[activation, W_0..]`)
+    /// for `Dense`/`Packed`, and `2 + weight_operands` (`[activation, W_0.., ids]`) for `PackedIndexed`.
+    pub fn head_operands(&self, siblings: usize) -> usize {
+        let weights = self.weight_operands(siblings);
+        match self {
+            Self::Dense { .. } | Self::Packed { .. } => 1 + weights,
+            Self::PackedIndexed { .. } => 2 + weights,
+        }
+    }
+
+    /// Equation operand index of the per-row expert `ids` tensor for `PackedIndexed`, `None` otherwise.
+    pub fn ids_operand(&self, siblings: usize) -> Option<usize> {
+        match self {
+            Self::PackedIndexed { .. } => Some(1 + self.weight_operands(siblings)),
+            Self::Dense { .. } | Self::Packed { .. } => None,
         }
     }
 
@@ -380,7 +409,7 @@ impl SiblingKind {
     pub fn sibling_weight_range(&self, siblings: usize, sibling: usize) -> Option<Range<usize>> {
         match self {
             Self::Dense { .. } => (sibling < siblings).then_some((1 + sibling)..(2 + sibling)),
-            Self::Packed { descriptors } => {
+            Self::Packed { descriptors } | Self::PackedIndexed { descriptors, .. } => {
                 if descriptors.len() != siblings || sibling >= siblings {
                     return None;
                 }
@@ -446,10 +475,11 @@ impl SiblingOutput {
         }
     }
 
-    /// For `Separate`, the equation operand range of sibling `sibling`'s epilogue extras (`empty` when `None`).
+    /// For `Separate`, the equation operand range of sibling `sibling`'s epilogue extras (`empty` when `None`),
+    /// given `head_operands` ([`SiblingKind::head_operands`]).
     pub fn separate_extra_range(
         &self,
-        weight_operands: usize,
+        head_operands: usize,
         sibling: usize,
     ) -> Option<Range<usize>> {
         let Self::Separate { epilogues } = self else {
@@ -458,7 +488,7 @@ impl SiblingOutput {
         if sibling >= epilogues.len() {
             return None;
         }
-        let mut start = 1 + weight_operands;
+        let mut start = head_operands;
         for region in epilogues[..sibling].iter().flatten() {
             start += region.n_inputs.saturating_sub(1);
         }
@@ -468,22 +498,22 @@ impl SiblingOutput {
         Some(start..(start + len))
     }
 
-    /// Locate which epilogue region and region local an equation operand at `operand_index` feeds.
+    /// Locate which epilogue region and region local an equation operand at `operand_index` feeds, given
+    /// `head_operands` ([`SiblingKind::head_operands`]).
     ///
     /// For `Separate`, returns `(sibling_index, region, LocalId(1 + offset))`; for `Combined`, returns
-    /// `(0, region, LocalId(siblings + offset))`. Returns `None` for the activation and weight operands.
+    /// `(0, region, LocalId(siblings + offset))`. Returns `None` for the head operands.
     pub fn extra_input_at(
         &self,
-        weight_operands: usize,
+        head_operands: usize,
         operand_index: usize,
     ) -> Option<(usize, &FusedRegion, LocalId)> {
-        let base = 1 + weight_operands;
-        if operand_index < base {
+        if operand_index < head_operands {
             return None;
         }
         match self {
             Self::Separate { epilogues } => {
-                let mut cursor = base;
+                let mut cursor = head_operands;
                 for (sibling, epilogue) in epilogues.iter().enumerate() {
                     let Some(region) = epilogue.as_ref() else {
                         continue;
@@ -498,7 +528,7 @@ impl SiblingOutput {
             }
             Self::Combined { siblings, region } => {
                 let count = region.n_inputs.saturating_sub(*siblings);
-                let offset = operand_index - base;
+                let offset = operand_index - head_operands;
                 (offset < count).then(|| (0, region, LocalId::new(*siblings + offset)))
             }
         }

@@ -8,7 +8,10 @@ mod tiled;
 
 use poot_kernel_ir::{Body, LaneMap, Ty};
 use poot_quant::{OperandStorage, ValueMap, WeightFormat};
-use poot_target::{DeviceCaps, FragmentLayout, MatrixUnits, Queried, SubgroupSupport};
+use poot_target::{
+    DeviceCaps, FragmentDtype, FragmentLayout, MatrixUnits, Queried, RegisterBudget,
+    SubgroupSupport,
+};
 
 use crate::contraction::{Epilogue, SiblingGemvMode, TiledRows};
 use crate::{KernelGenError, PackedRows};
@@ -90,11 +93,35 @@ impl Q8_1Schedule {
         matches!(self, Self::IntMma { .. })
     }
 
-    /// Static LDS bytes required for `format` under this schedule (`W_lds + A_codes_lds + A_meta_lds`).
+    /// Static LDS bytes required for `format` under this schedule (`W_lds + A_codes_lds + A_meta_lds`),
+    /// staging all `n_sub = block.values / 32` `Q8_1` activation sub-blocks once per weight block.
     pub fn lds_bytes(self, format: WeightFormat) -> Result<usize, KernelGenError> {
         let info = lds::Q8_1BlockInfo::of(format)?;
         let (edge_m, edge_n) = self.output_tile();
-        Ok(info.weight_lds_bytes(edge_n) + edge_m * 8 * 4 + edge_m * 2 * 4)
+        let n_sub = info.q8_subs_per_wblock();
+        Ok(info.weight_lds_bytes(edge_n) + n_sub * edge_m * 8 * 4 + n_sub * edge_m * 2 * 4)
+    }
+
+    /// Estimated per-lane 32-bit registers held across the `wb` loop (persistent `f32`
+    /// accumulators, integer accumulators, and live operand fragments), checked against
+    /// `DeviceCaps::register_budget().loop_registers(wg_lanes)`.
+    pub const fn estimated_registers(self) -> u32 {
+        match self {
+            Self::IntMma {
+                frag_rows,
+                frag_cols,
+                layout,
+                ..
+            } => {
+                let acc_regs = frag_rows * frag_cols * 8;
+                let op_regs = match layout {
+                    LaneMap::Rdna3 => 4,
+                    LaneMap::NvptxM16N8K16 => 2,
+                };
+                acc_regs * 2 + (frag_rows + frag_cols) * op_regs
+            }
+            Self::IntDot4 { reg_m, reg_n, .. } => reg_m * reg_n * 2 + reg_m + reg_n,
+        }
     }
 
     /// Weight-tile LDS bytes staged per `edge_n` weight blocks of `format` (one raw packed block
@@ -206,17 +233,38 @@ impl Q8_1Shape {
         best.map(|(_, block)| block)
     }
 
-    /// Capability-gated cost predicate (`FR-003`): whether `self` on `caps` selects a `Q8_1`
-    /// quantized-activation integer contraction schedule over `Exact`/`Narrow`.
+    /// Capability-gated cost and precision predicate (`FR-003`): whether `self` on `caps` selects
+    /// a `Q8_1` quantized-activation integer contraction schedule over `Exact`/`Narrow`.
     ///
-    /// Bandwidth-bound single-row decode GEMVs (`m_per_block <= 1` on `Dense` rows) return `false`
-    /// so they do not pay an extra `QuantizeActivationQ8_1` dispatch and tiled under-utilization.
+    /// Bandwidth-bound single-row decode GEMVs (`m_per_block <= 1` on `Dense` rows) return `false`.
+    /// When the target also has float16/bf16 matrix units (so declining `Q8_1` routes to `Narrow`
+    /// `FragmentTiled`), decline `Q8_1` on shapes that underfill `IntMma` tiles or amplify 7-bit
+    /// activation rounding:
+    /// - `out_per_block < 64` (underfills a 64-column tile; preserves 11-bit `F16` mantissa on
+    ///   small-`N` gating projections such as recurrent decay/update gates),
+    /// - `m_per_block < 16` (underfills one 16-row `IntMma` wave),
+    /// - sparse grouped MoE (`m_per_block < 16 * experts`, `< 16` average rows per expert).
     pub fn runs_quantized_activation(self, caps: &DeviceCaps) -> bool {
         if !Self::is_eligible(self.format, self.k) {
             return false;
         }
         if matches!(self.rows, TiledRows::Dense) && self.m_per_block <= 1 {
             return false;
+        }
+        let units = caps.matrix_units.known().unwrap_or(MatrixUnits::NONE);
+        let has_float_mma = units.config(FragmentDtype::F16).is_some()
+            || units.config(FragmentDtype::Bf16).is_some();
+        if has_float_mma {
+            if self.out_per_block < 64 || self.m_per_block < 16 {
+                return false;
+            }
+            if let TiledRows::Grouped { groups, .. } = self.rows {
+                // `groups` carries `experts + 1` (the trailing bucket holds out-of-range ids).
+                let experts = groups.saturating_sub(1).max(1);
+                if self.m_per_block < 16usize.saturating_mul(experts) {
+                    return false;
+                }
+            }
         }
         self.choose_schedule(caps).is_some()
     }
@@ -248,16 +296,20 @@ fn declared_int8_lane_map(caps: &DeviceCaps) -> Option<LaneMap> {
     subgroups_ok.then_some(lane_map)
 }
 
-/// Candidate `Q8_1Schedule`s fitting `format`, `rows`, and `caps` (workgroup size, LDS, hardware
-/// capability). Prefers `IntMma` when a declared int8 matrix unit is present, else `IntDot4` when
-/// `caps.shader_features.integer_dot_product` is true.
+/// Candidate `Q8_1Schedule`s fitting `format`, `rows`, and `caps` (workgroup size, LDS, register
+/// budget, and hardware capability). Prefers `IntMma` when a declared int8 matrix unit is present,
+/// else `IntDot4` when `caps.shader_features.integer_dot_product` is true.
 fn candidates_for(format: WeightFormat, rows: TiledRows, caps: &DeviceCaps) -> Vec<Q8_1Schedule> {
     let Ok(info) = lds::Q8_1BlockInfo::of(format) else {
         return Vec::new();
     };
+    let n_sub = info.q8_subs_per_wblock();
     let required_block = match rows {
         TiledRows::Grouped { block, .. } if block > 0 => Some(block),
         _ => None,
+    };
+    let reg_budget = RegisterBudget {
+        file: caps.register_file,
     };
     let fits = |sched: Q8_1Schedule| -> bool {
         let (edge_m, edge_n) = sched.output_tile();
@@ -271,13 +323,18 @@ fn candidates_for(format: WeightFormat, rows: TiledRows, caps: &DeviceCaps) -> V
         {
             return false;
         }
-        let lds = info.weight_lds_bytes(edge_n) + edge_m * 8 * 4 + edge_m * 2 * 4;
-        lds <= caps.lds_bytes as usize
+        let lds = info.weight_lds_bytes(edge_n) + n_sub * edge_m * 8 * 4 + n_sub * edge_m * 2 * 4;
+        if lds > caps.lds_bytes as usize {
+            return false;
+        }
+        sched.estimated_registers() <= reg_budget.loop_registers(wg as u32)
     };
 
     if let Some(layout) = declared_int8_lane_map(caps) {
         let mma_tiles = [
-            (2, 2, 2, 2), // 64x64, 128 lanes
+            (4, 2, 2, 2), // 128x64, 256 lanes (8 warps)
+            (2, 4, 2, 2), // 64x128, 256 lanes (8 warps)
+            (2, 2, 2, 2), // 64x64, 128 lanes (4 warps)
             (1, 2, 2, 2), // 32x64, 64 lanes
             (2, 1, 2, 2), // 64x32, 64 lanes
             (1, 1, 2, 2), // 32x32, 32 lanes
@@ -328,7 +385,7 @@ fn candidates_for(format: WeightFormat, rows: TiledRows, caps: &DeviceCaps) -> V
 }
 
 /// Score a candidate `Q8_1Schedule` for `shape` on `caps` (lower is better): balances padded work,
-/// weight-LDS reuse across rows, and compute-unit occupancy.
+/// actual staged activation + raw-weight bytes per output element, and compute-unit occupancy.
 fn score_schedule(sched: Q8_1Schedule, shape: Q8_1Shape, caps: &DeviceCaps) -> f64 {
     let (edge_m, edge_n) = sched.output_tile();
     let tiles_m = shape.working_row_tiles(edge_m);
@@ -338,10 +395,15 @@ fn score_schedule(sched: Q8_1Schedule, shape: Q8_1Shape, caps: &DeviceCaps) -> f
     let cu = f64::from(caps.compute_units.known().map_or(1, |c| c.max(1)));
     let device_lanes = cu * f64::from(caps.gemm_launch().saturating_lanes.max(1));
     let occupancy = (tiles * wg_lanes / device_lanes).max(1.0);
-    // Weight bytes staged per output row-column pair drop with larger edge_m; compute per lane scales
-    // with tile area / wg_lanes.
     let tile_area = (edge_m * edge_n) as f64;
-    let lane_work = tile_area / wg_lanes + (edge_m + edge_n) as f64 / wg_lanes * 4.0;
+    let (n_sub, w_block_bytes) = match shape.format.descriptor().storage {
+        OperandStorage::Blocks(b) => (b.values / 32, b.bytes),
+        _ => (1, 32),
+    };
+    let a_bytes = (edge_m * n_sub * 40) as f64;
+    let w_bytes = (edge_n * w_block_bytes) as f64;
+    let staged_per_lane = (a_bytes + w_bytes) / (wg_lanes * (n_sub as f64 * 10.0));
+    let lane_work = tile_area / wg_lanes + staged_per_lane;
     lane_work * occupancy
 }
 

@@ -60,6 +60,38 @@ pub const PORTABLE_GEMV_DEVICE: GemvDevice = GemvDevice {
     resident_lanes: 1024,
 };
 
+/// Warp instructions one gfx1151 (RDNA 3.5) compute unit issues per cycle: two SIMD32 units, one wave32
+/// instruction per SIMD per cycle (AMD RDNA 3 ISA Reference Guide; AMD RDNA Architecture whitepaper).
+const GFX1151_ISSUE_PER_CYCLE: f64 = 2.0;
+
+/// Lanes one gfx1151 (RDNA 3.5) compute unit holds resident: 16 resident wave32 wavefronts per SIMD32 across
+/// two SIMD32 units = 32 wave32s x 32 lanes (AMD RDNA 3 ISA Reference Guide).
+const GFX1151_RESIDENT_LANES: u32 = 1024;
+
+/// Cache lines (128 B) per cycle one gfx1151 (RDNA 3.5) compute unit's vector L0 (GL0/TCP) cache serves:
+/// 128 bytes/cycle per CU = 1.0 line/cycle (AMD ROCm Compute Profiler `rocprof-compute` System Speed-of-Light
+/// GL0/TCP ceiling for `gfx11`/`gfx115x`: `CU_per_gpu * 128 B/cycle * Max SCLK`; AMD RDNA Architecture
+/// whitepaper slide 33: 32 dwords/clk).
+const GFX1151_L0_LINES_PER_CYCLE: f64 = 1.0;
+
+/// The packed Gemv figures of Strix Halo (gfx1151, RDNA 3.5, Radeon 8060S): the CU's sourced structural facts
+/// (two SIMD32 units issuing one wave32 instruction per cycle each, 1024 resident lanes per CU, and 1.0
+/// 128-byte line/cycle vector L0 GL0/TCP bandwidth per CU) with labelled portable priors for the three rates
+/// the 2488-row gfx1151 corpus (`benchmarks/calibration/rocm-gfx1151-packed-gemv.tsv`, POOT-1614) does not
+/// identify (DRAM latency, dispatch overhead, and dependent issue interval). Once `GemvBodyCost` coalesces
+/// contiguous scalar activation loads to `VECTOR_LOAD_BYTES` (matching AMDGPU LLVM's `global_load_b128`
+/// vectorization, POOT-1390 ISA), log least squares on that corpus at 2.9 GHz max SCLK fits `l1_lines_per_cycle`
+/// at `0.918` (rms 0.286, down from 0.497), confirming the structural `1.0` inside the 5 % error region
+/// (worst cell regret 1.248, mean 1.083 over the 15 cells, down from 1.395 / 1.120; POOT-1617).
+pub const STRIX_HALO_GEMV_DEVICE: GemvDevice = GemvDevice {
+    dram_latency_cycles: PORTABLE_GEMV_DEVICE.dram_latency_cycles,
+    l1_lines_per_cycle: GFX1151_L0_LINES_PER_CYCLE,
+    dispatch_cycles: PORTABLE_GEMV_DEVICE.dispatch_cycles,
+    dependent_issue_cycles: PORTABLE_GEMV_DEVICE.dependent_issue_cycles,
+    issue_per_cycle: GFX1151_ISSUE_PER_CYCLE,
+    resident_lanes: GFX1151_RESIDENT_LANES,
+};
+
 /// The packed Gemv figures of the RTX PRO 6000 Blackwell Server (sm_120) at the part's 2.43 GHz SM clock, over its
 /// four warp schedulers and 1536 resident lanes per SM. The latency, L1 rate and dependent issue interval are
 /// identified by `benchmarks/calibration/fit_packed_gemv.py` over the 2440-row corpus of POOT-1608, POOT-1610 and POOT-1611 (the
@@ -299,11 +331,12 @@ impl PerfCalibration {
         llc_bytes: None,
     };
 
-    /// Strix Halo (gfx1151) through HSA (ROCm): the device the Gemv figures were measured on, with the cost ratios
+    /// Strix Halo (gfx1151) through HSA (ROCm): the device the Gemv figures were measured on, with its sourced
+    /// RDNA 3.5 packed Gemv device facts ([`STRIX_HALO_GEMV_DEVICE`], POOT-1617) and the cost ratios
     /// `calibrate-launch` identified on ROCm.
     pub const STRIX_HALO_HSA: Self = Self {
         dense_gemv_cols: STRIX_HALO_DENSE_GEMV_COLS,
-        packed_gemv: PORTABLE_GEMV_DEVICE,
+        packed_gemv: STRIX_HALO_GEMV_DEVICE,
         lds_gemv_width: STRIX_HALO_LDS_GEMV_WIDTH,
         cost: STRIX_HALO_HSA_COST_RATIOS,
         attention_key_blocks: &STRIX_HALO_ATTENTION_KEY_BLOCKS,
@@ -315,7 +348,7 @@ impl PerfCalibration {
     /// `calibrate-launch` could not identify behind RADV (POOT-1494) are spelled as [`Self::PORTABLE`]'s.
     pub const STRIX_HALO_VULKAN: Self = Self {
         dense_gemv_cols: STRIX_HALO_DENSE_GEMV_COLS,
-        packed_gemv: PORTABLE_GEMV_DEVICE,
+        packed_gemv: STRIX_HALO_GEMV_DEVICE,
         lds_gemv_width: STRIX_HALO_LDS_GEMV_WIDTH,
         cost: Self::PORTABLE.cost,
         attention_key_blocks: &STRIX_HALO_ATTENTION_KEY_BLOCKS,
@@ -752,6 +785,36 @@ mod tests {
             source: "structural: an RDNA3.5 SIMD holds 16 waves of 32 lanes, two SIMDs a compute unit (AMD RDNA3 ISA guide)",
         },
         Provenance {
+            name: "STRIX_HALO_GEMV_DRAM_LATENCY_CYCLES",
+            value: 1600.0,
+            source: "prior, NOT identified, POOT-1614/POOT-1617: the portable prior (PORTABLE_GEMV_DRAM_LATENCY_CYCLES). Log least squares over the 2488-row gfx1151 corpus (rocm-gfx1151-packed-gemv.tsv) leaves latency flat over a >12x region (204-2592 cycles at 2.9 GHz max SCLK), so it stays the labelled prior",
+        },
+        Provenance {
+            name: "STRIX_HALO_GEMV_L1_LINES_PER_CYCLE",
+            value: 1.0,
+            source: "structural, gfx1151 (RDNA 3.5), confirmed by POOT-1614 corpus (POOT-1617): one 128-byte cache line per cycle per CU for the vector L0 (GL0/TCP) cache (AMD ROCm Compute Profiler rocprof-compute System Speed-of-Light GL0/TCP ceiling for gfx11/gfx115x: CU_per_gpu * 128 B/cycle * Max SCLK; AMD RDNA Architecture whitepaper slide 33: 32 dwords/clk = 128 B/clk). Confirmed on rocm-gfx1151-packed-gemv.tsv (2488 rows, 15 cells) at 2.9 GHz max SCLK once GemvBodyCost coalesces contiguous scalar activation reads to VECTOR_LOAD_BYTES (AMDGPU global_load_b128, POOT-1390 ISA): log least squares fits 0.918 lines/cycle (rms 0.286, down from 0.497) with 1.0 inside the 5 % error region (worst regret 1.248, mean 1.083, down from 1.395 / 1.120)",
+        },
+        Provenance {
+            name: "STRIX_HALO_GEMV_DISPATCH_CYCLES",
+            value: 8000.0,
+            source: "prior, not identified by any geometry sweep, POOT-1617: the portable prior (PORTABLE_GEMV_DISPATCH_CYCLES); dispatch is a per-cell offset that cannot move a geometry argmin",
+        },
+        Provenance {
+            name: "STRIX_HALO_GEMV_DEPENDENT_ISSUE_CYCLES",
+            value: 4.0,
+            source: "prior, NOT identified, POOT-1614/POOT-1617: the portable prior (PORTABLE_GEMV_DEPENDENT_ISSUE_CYCLES); the 2488-row gfx1151 corpus leaves dependent issue flat over an 8x region (0.53-4.23 at 2.9 GHz)",
+        },
+        Provenance {
+            name: "STRIX_HALO_GEMV_ISSUE_PER_CYCLE",
+            value: 2.0,
+            source: "structural, gfx1151 (RDNA 3.5): two SIMD32 units per CU, each issuing one wave32 instruction per cycle (AMD RDNA 3 ISA Reference Guide; AMD RDNA Architecture whitepaper)",
+        },
+        Provenance {
+            name: "STRIX_HALO_GEMV_RESIDENT_LANES",
+            value: 1024.0,
+            source: "structural, gfx1151 (RDNA 3.5): 16 resident wave32 wavefronts per SIMD32 across two SIMD32 units per CU = 32 x 32 lanes (AMD RDNA 3 ISA Reference Guide)",
+        },
+        Provenance {
             name: "SM_120_GEMV_DRAM_LATENCY_CYCLES",
             value: 2070.0,
             source: "not identified, POOT-1611: log least squares over the 2440 measured geometries of 15 cells (POOT-1608/1610/1611) gives 1785 cycles, and the region within 5 % of the least log error spans 708-2833 (x4.0), flat over a 4x range, so the corpus does not identify it. 2070 (0.85 us, a loaded latency) is the point of the region with the least worst-cell regret together with the L1 rate and the dependent issue interval; the design prior 1944 chooses identically. Trades with the dependent issue interval along a ridge. Held out by cell the worst regret is 1.331 (Q4_K 1024x2560, which every refit then sends to depth 2), by format 1.465 (Q4_K out), in sample 1.183 (Q6_K 1024x2560)",
@@ -1044,6 +1107,28 @@ mod tests {
                 ],
             ),
             (
+                PerfCalibration::STRIX_HALO_HSA.packed_gemv,
+                [
+                    "STRIX_HALO_GEMV_DRAM_LATENCY_CYCLES",
+                    "STRIX_HALO_GEMV_L1_LINES_PER_CYCLE",
+                    "STRIX_HALO_GEMV_DISPATCH_CYCLES",
+                    "STRIX_HALO_GEMV_DEPENDENT_ISSUE_CYCLES",
+                    "STRIX_HALO_GEMV_ISSUE_PER_CYCLE",
+                    "STRIX_HALO_GEMV_RESIDENT_LANES",
+                ],
+            ),
+            (
+                PerfCalibration::STRIX_HALO_VULKAN.packed_gemv,
+                [
+                    "STRIX_HALO_GEMV_DRAM_LATENCY_CYCLES",
+                    "STRIX_HALO_GEMV_L1_LINES_PER_CYCLE",
+                    "STRIX_HALO_GEMV_DISPATCH_CYCLES",
+                    "STRIX_HALO_GEMV_DEPENDENT_ISSUE_CYCLES",
+                    "STRIX_HALO_GEMV_ISSUE_PER_CYCLE",
+                    "STRIX_HALO_GEMV_RESIDENT_LANES",
+                ],
+            ),
+            (
                 PerfCalibration::SM_120.packed_gemv,
                 [
                     "SM_120_GEMV_DRAM_LATENCY_CYCLES",
@@ -1257,6 +1342,12 @@ mod tests {
             "PORTABLE_GEMV_DEPENDENT_ISSUE_CYCLES",
             "PORTABLE_GEMV_ISSUE_PER_CYCLE",
             "PORTABLE_GEMV_RESIDENT_LANES",
+            "STRIX_HALO_GEMV_DRAM_LATENCY_CYCLES",
+            "STRIX_HALO_GEMV_L1_LINES_PER_CYCLE",
+            "STRIX_HALO_GEMV_DISPATCH_CYCLES",
+            "STRIX_HALO_GEMV_DEPENDENT_ISSUE_CYCLES",
+            "STRIX_HALO_GEMV_ISSUE_PER_CYCLE",
+            "STRIX_HALO_GEMV_RESIDENT_LANES",
             "SM_120_GEMV_DRAM_LATENCY_CYCLES",
             "SM_120_GEMV_L1_LINES_PER_CYCLE",
             "SM_120_GEMV_DISPATCH_CYCLES",
@@ -1366,6 +1457,10 @@ mod tests {
         assert_eq!(
             portable.calibrated.figures().packed_gemv,
             PORTABLE_GEMV_DEVICE
+        );
+        assert_eq!(
+            strix.calibrated.figures().packed_gemv,
+            STRIX_HALO_GEMV_DEVICE
         );
         assert_eq!(sm_120.calibrated.figures().packed_gemv, SM_120_GEMV_DEVICE);
         assert_ne!(

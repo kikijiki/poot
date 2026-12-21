@@ -10,8 +10,8 @@ use poot_graph_plan::{
     Program, Target, compile,
 };
 use poot_kernelgen::{
-    ContractionSpec, DELTA_CHUNK_SIZE, DeltaChunkSpec, DeltaChunkStage, KernelRequest, ScanKernel,
-    ScanSpec, Schedule, TriMask,
+    BodyUse, DELTA_CHUNK_SIZE, DeltaChunkSpec, DeltaChunkStage, KernelRequest, ScanKernel,
+    ScanSpec, TriMask,
 };
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::registry::Registry;
@@ -573,11 +573,12 @@ fn the_sequence_gate_sits_at_512_steps() {
 }
 
 /// POOT-1761: on multi-wave matrix-unit GPU targets (raw Vulkan, ROCm, NVPTX) under default
-/// `MatmulPrecision::Narrow`, `OpKind::Scan(DeltaRule)` at `len >= 64` and `D >= 32` lowers to
-/// the chunkwise `C = 64` UT/WY pipeline with batched `Schedule::FragmentTiled` contractions
-/// (`>= 75%` of GDN FLOPs), `TriMask::Strict` on `UtSolve` and `TriMask::Inclusive` on
-/// `MaskScores`, and constant unique compiled kernel count across sequence lengths. For `len < 64`,
-/// `MatmulPrecision::Exact`, or non-matrix-unit targets, it retains `ScanKernel::DeltaRule`.
+/// `MatmulPrecision::Narrow`, `OpKind::Scan(DeltaRule)` at `len >= 64` and `32 <= D <= 128` lowers
+/// to the 3-dispatch chunkwise `C = 64` UT/WY matrix-fragment pipeline (`>= 75%` of GDN FLOPs on
+/// hardware matrix fragments), with `TriMask::Strict` on `WyPrep` and `TriMask::Inclusive` on
+/// `ChunkOut`, narrowed `:u32` index width on `nvptx`, and constant `3` unique compiled kernels
+/// across sequence lengths. For `len < 64`, `D > 128`, `MatmulPrecision::Exact`, or
+/// non-matrix-unit targets, it retains `ScanKernel::DeltaRule`.
 #[test]
 fn chunkwise_delta_rule_plans_fragment_tiled_and_respects_gates() {
     use std::collections::HashSet;
@@ -637,70 +638,73 @@ fn chunkwise_delta_rule_plans_fragment_tiled_and_respects_gates() {
             let Plan::Dispatches(dispatches) = plan else {
                 panic!("{name}: expected dispatches");
             };
-            let mut fragment_tiled_dispatches = 0usize;
-            let mut register_tiled_dispatches = 0usize;
+            assert_eq!(
+                dispatches.len(),
+                3,
+                "{name} H={heads} L={len} D={dim}: expected 3-dispatch pipeline"
+            );
+            assert_eq!(
+                dispatches.scratch().len(),
+                2,
+                "{name} H={heads} L={len} D={dim}: expected 2 scratch buffers"
+            );
             let mut has_strict_solve = false;
+            let mut has_state_carry = false;
             let mut has_inclusive_mask = false;
             let mut fragment_flops: u128 = 0;
             let mut unique_keys: HashSet<&str> = HashSet::new();
             for dispatch in dispatches.iter() {
                 unique_keys.insert(dispatch.key());
-                match dispatch.choice() {
-                    KernelChoice::Generated(KernelRequest::Contraction(
-                        ContractionSpec::DenseTiled(spec),
-                    )) => match spec.schedule {
-                        Schedule::FragmentTiled { .. } => {
-                            fragment_tiled_dispatches += 1;
-                            // meta = [K, out_per_block, m_per_block, x_groups, tile_offset]
-                            let k = spec.meta[0] as u128;
-                            let n = spec.meta[1] as u128;
-                            let m = spec.meta[2] as u128;
-                            // Estimate blocks from output scratch size for single-range dispatches.
-                            if let poot_graph_plan::Sink::Scratch(id) = dispatch.binding().write() {
-                                let out_elems =
-                                    dispatches.scratch()[id.index() as usize].elems() as u128;
-                                let blocks = out_elems / (m * n);
-                                // Only count once when a watchdog splits one matmul into tile ranges.
-                                if spec.meta[4] == 0 {
-                                    fragment_flops += 2 * blocks * m * n * k;
-                                }
-                            }
-                        }
-                        Schedule::RegisterTiled { .. } => register_tiled_dispatches += 1,
-                        Schedule::Gemv { .. } => {}
-                    },
-                    KernelChoice::Generated(KernelRequest::DeltaChunk(spec)) => {
-                        if matches!(
-                            spec.stage,
-                            DeltaChunkStage::UtSolve {
-                                mask: TriMask::Strict
-                            }
-                        ) {
-                            has_strict_solve = true;
-                        }
-                        if matches!(
-                            spec.stage,
-                            DeltaChunkStage::MaskScores {
-                                mask: TriMask::Inclusive
-                            }
-                        ) {
-                            has_inclusive_mask = true;
-                        }
-                    }
-                    _ => {}
+                if *name == "nvptx" {
+                    assert!(
+                        dispatch.key().ends_with(":u32"),
+                        "nvptx DeltaChunk dispatch must narrow to 32-bit index math: {}",
+                        dispatch.key()
+                    );
+                }
+                let KernelChoice::Generated(KernelRequest::DeltaChunk(spec)) = dispatch.choice()
+                else {
+                    panic!(
+                        "{name} L={len} D={dim}: expected DeltaChunk dispatch, got {:?}",
+                        dispatch.choice()
+                    );
+                };
+                let used = BodyUse::measure(dispatch.body()).unwrap();
+                assert!(
+                    !used.fragments.is_empty(),
+                    "{name} L={len} D={dim}: stage {:?} must execute matrix fragments",
+                    spec.stage
+                );
+                assert_eq!(
+                    used.lds_bytes,
+                    spec.lds_bytes(),
+                    "{name} L={len} D={dim}: stage {:?} static LDS mismatch",
+                    spec.stage
+                );
+                let b = (spec.heads as u128) * (spec.len.div_ceil(DELTA_CHUNK_SIZE) as u128);
+                let c = DELTA_CHUNK_SIZE as u128;
+                let d_u = spec.dim as u128;
+                fragment_flops += match spec.stage {
+                    DeltaChunkStage::WyPrep { .. } => 3 * (2 * b * c * c * d_u),
+                    DeltaChunkStage::StateCarry { .. } => 3 * (2 * b * c * d_u * d_u),
+                    DeltaChunkStage::ChunkOut { .. } => 2 * (2 * b * c * c * d_u),
+                };
+                match spec.stage {
+                    DeltaChunkStage::WyPrep {
+                        mask: TriMask::Strict,
+                        ..
+                    } => has_strict_solve = true,
+                    DeltaChunkStage::StateCarry { .. } => has_state_carry = true,
+                    DeltaChunkStage::ChunkOut {
+                        mask: TriMask::Inclusive,
+                        ..
+                    } => has_inclusive_mask = true,
+                    other => panic!("{name}: unexpected stage {other:?}"),
                 }
             }
-            assert_eq!(
-                register_tiled_dispatches, 0,
-                "{name} L={len} D={dim}: chunked scan must not fall back to RegisterTiled"
-            );
             assert!(
-                fragment_tiled_dispatches >= 6,
-                "{name} L={len} D={dim}: expected >= 6 FragmentTiled matmuls, got {fragment_tiled_dispatches}"
-            );
-            assert!(
-                has_strict_solve && has_inclusive_mask,
-                "{name} L={len} D={dim}: missing Strict UtSolve or Inclusive MaskScores"
+                has_strict_solve && has_state_carry && has_inclusive_mask,
+                "{name} L={len} D={dim}: missing Strict WyPrep, StateCarry, or Inclusive ChunkOut"
             );
             // Total GDN matmul + solve + state-update FLOPs per chunk:
             // 5*(2*C*C*D) + 3*(2*C*D*D) + C^3/3.
@@ -720,15 +724,10 @@ fn chunkwise_delta_rule_plans_fragment_tiled_and_respects_gates() {
                 unique_keys_by_len.push((len, unique_keys.len()));
             }
         }
-        // Unique compiled kernel count stays bounded and does not grow with n_chunks across L=512, 1024, 2048.
-        let long_counts: Vec<usize> = unique_keys_by_len
-            .iter()
-            .filter(|&&(l, _)| l >= 512)
-            .map(|&(_, k)| k)
-            .collect();
+        // Unique compiled kernel count is identically 3 across all L.
         assert!(
-            long_counts.iter().all(|&k| k <= 20),
-            "{name}: unique kernel count grew unexpectedly: {unique_keys_by_len:?}"
+            unique_keys_by_len.iter().all(|&(_, k)| k == 3),
+            "{name}: expected exactly 3 unique DeltaChunk kernels: {unique_keys_by_len:?}"
         );
 
         // Gate 1: len < 64 keeps ScanKernel::DeltaRule.
@@ -739,13 +738,19 @@ fn chunkwise_delta_rule_plans_fragment_tiled_and_respects_gates() {
             assert_eq!(launches.len(), 1);
         }
 
-        // Gate 2: MatmulPrecision::Exact keeps ScanKernel::DeltaRule even at L = 1024, D = 128.
+        // Gate 2: D > 128 keeps ScanKernel::DeltaRule.
+        let wide_dim = ScanFixture::delta_rule(4, 128, 192, DELTA_CHUNK_SIZE);
+        let (spec, launches) = scan_plan(&compiled(&wide_dim.graph().graph, target).unwrap());
+        assert_eq!(spec.kernel, ScanKernel::DeltaRule);
+        assert_eq!(launches.len(), 1);
+
+        // Gate 3: MatmulPrecision::Exact keeps ScanKernel::DeltaRule even at L = 1024, D = 128.
         let exact_fx = ScanFixture::delta_rule(4, 1024, 128, DELTA_CHUNK_SIZE);
         let (spec, launches) = scan_plan(&compiled_exact(&exact_fx.graph().graph, target).unwrap());
         assert_eq!(spec.kernel, ScanKernel::DeltaRule);
         assert_eq!(launches.len(), 1);
 
-        // Gate 3: non-matrix-unit target keeps ScanKernel::DeltaRule even at L = 1024, D = 128.
+        // Gate 4: non-matrix-unit target keeps ScanKernel::DeltaRule even at L = 1024, D = 128.
         let mut no_matrix = *target;
         gpu_caps_mut(&mut no_matrix).matrix_units =
             poot_target::Queried::Known(poot_target::MatrixUnits::NONE);
@@ -780,10 +785,11 @@ fn chunkwise_delta_rule_falls_back_on_subgroup_and_budget_limits_and_keys_x_grou
         assert_eq!(spec.kernel, ScanKernel::DeltaRule);
     }
 
-    // Tight grid Y cap (1) or body instruction budget that refuses chunked dispatches falls back cleanly.
+    // Tight grid Y cap (1) with max_grid[0] = 1024 (fits 96-WG streaming scan, refuses 3072-WG
+    // WyPrep / 6144-WG ChunkOut) or tight body instruction budget falls back cleanly.
     let long_fx = ScanFixture::delta_rule(48, 4096, 128, DELTA_CHUNK_SIZE);
     let mut y1 = base_target;
-    gpu_caps_mut(&mut y1).max_grid = [65_535, 1, 1];
+    gpu_caps_mut(&mut y1).max_grid = [1024, 1, 1];
     let (spec, _) = scan_plan(&compiled(&long_fx.graph().graph, &y1).unwrap());
     assert_eq!(spec.kernel, ScanKernel::DeltaRule);
 
@@ -804,7 +810,7 @@ fn chunkwise_delta_rule_falls_back_on_subgroup_and_budget_limits_and_keys_x_grou
     let mut wide = base_target;
     gpu_caps_mut(&mut wide).max_grid[0] = u32::MAX;
     let mut narrow = base_target;
-    gpu_caps_mut(&mut narrow).max_grid[0] = 65_535;
+    gpu_caps_mut(&mut narrow).max_grid[0] = 1024;
     let key_of = |program: &Program| {
         let (_, plan) = program
             .planned()
@@ -819,12 +825,12 @@ fn chunkwise_delta_rule_falls_back_on_subgroup_and_budget_limits_and_keys_x_grou
                 matches!(
                     d.choice(),
                     KernelChoice::Generated(KernelRequest::DeltaChunk(DeltaChunkSpec {
-                        stage: DeltaChunkStage::ScaleBetaV,
+                        stage: DeltaChunkStage::WyPrep { .. },
                         ..
                     }))
                 )
             })
-            .expect("ScaleBetaV dispatch")
+            .expect("WyPrep dispatch")
             .key()
             .to_string()
     };

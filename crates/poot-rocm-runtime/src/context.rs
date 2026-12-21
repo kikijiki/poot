@@ -176,6 +176,9 @@ pub struct RocmContext {
     /// The context's one HSA queue, an ordinary MULTI queue. Destroyed (or leaked when poisoned) by
     /// `Drop`.
     pub(crate) queue: *mut hsa_queue_t,
+    /// Lazily created `HSA_QUEUE_TYPE_COOPERATIVE` queue for [`Self::dispatch_cooperative`]. Null
+    /// until the first cooperative launch; destroyed (or leaked when poisoned) by `Drop`.
+    pub(crate) cooperative_queue: std::cell::Cell<*mut hsa_queue_t>,
     /// `HSA_AMD_MEMORY_POOL_INFO_SIZE` of the GPU's coarse-grained pool, cached at construction
     /// (capacity is fixed for the process lifetime). A single pool's size, not a sum over every
     /// global pool the agent owns (see [`RocmContext::new`] on the double-counting pitfall). The
@@ -189,6 +192,14 @@ pub struct RocmContext {
     /// `HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT` of the GPU agent, cached at construction (card 653);
     /// `None` if the query failed ([`Self::device_caps`] then reports the ROCm default).
     pub(crate) compute_units: Option<u32>,
+    /// `HSA_AMD_AGENT_INFO_COOPERATIVE_QUEUES` of the GPU agent, cached at construction (POOT-1070).
+    pub(crate) cooperative_queues: bool,
+    /// `HSA_AMD_AGENT_INFO_COOPERATIVE_COMPUTE_UNIT_COUNT` of the GPU agent, cached at construction.
+    pub(crate) cooperative_compute_units: Option<u32>,
+    /// `HSA_AMD_AGENT_INFO_MAX_WAVES_PER_CU` of the GPU agent, cached at construction.
+    pub(crate) max_waves_per_cu: Option<u32>,
+    /// `HSA_AMD_AGENT_INFO_NUM_SIMDS_PER_CU` of the GPU agent, cached at construction.
+    pub(crate) simds_per_cu: Option<u32>,
     /// The launch limits the GPU agent reports (workgroup and grid extents, group-segment size), read at
     /// open. [`Self::device_caps`] reports them; a failed query fails the open, it is never defaulted.
     pub(crate) limits: crate::discovery::AgentLimits,
@@ -733,13 +744,100 @@ impl RocmContext {
     /// miscompile are wgpu/RADV codegen-path defects this backend does not share (HSA queues dispatches on
     /// hardware with no host display-refresh TDR), so both are absent here.
     pub fn device_caps(&self) -> poot_target::DeviceCaps {
-        caps_from_agent(&AgentProbe {
+        caps_from_agent(&self.agent_probe())
+    }
+
+    pub(crate) fn agent_probe(&self) -> AgentProbe<'_> {
+        AgentProbe {
             vram_total_bytes: self.vram_total_bytes,
             isa_name: &self.isa_name,
             wavefront: self.wavefront,
             compute_units: self.compute_units,
+            cooperative_queues: self.cooperative_queues,
+            cooperative_compute_units: self.cooperative_compute_units,
+            max_waves_per_cu: self.max_waves_per_cu,
+            simds_per_cu: self.simds_per_cu,
             limits: self.limits,
-        })
+        }
+    }
+
+    /// Driver-witnessed `(cooperative_compute_units, blocks_per_cu)` guaranteed co-resident for
+    /// launching `kernel` with `workgroup` threads per block (POOT-1070, spec POOT-1069).
+    pub fn cooperative_occupancy(
+        &self,
+        kernel: &KernelHandle,
+        workgroup: [u32; 3],
+    ) -> Result<(u32, u32), RocmError> {
+        cooperative_occupancy_from_probe(
+            &self.agent_probe(),
+            workgroup,
+            kernel.group_segment_size(),
+            kernel.vgpr_count(),
+        )
+    }
+
+    /// Return the context's `HSA_QUEUE_TYPE_COOPERATIVE` queue, creating and validating it on first
+    /// use. Refuses with [`RocmError::CooperativeUnsupported`] when the agent does not report
+    /// cooperative queues.
+    pub(crate) fn get_or_create_cooperative_queue(&self) -> Result<*mut hsa_queue_t, RocmError> {
+        let existing = self.cooperative_queue.get();
+        if !existing.is_null() {
+            return Ok(existing);
+        }
+        if !self.cooperative_queues || self.cooperative_compute_units.unwrap_or(0) == 0 {
+            return Err(RocmError::CooperativeUnsupported);
+        }
+        let request = crate::queue::QueueRequest {
+            queue_type: bindings::HSA_QUEUE_TYPE_COOPERATIVE,
+            size: 64,
+        };
+        let mut queue: *mut hsa_queue_t = std::ptr::null_mut();
+        // SAFETY: `gpu_agent` belongs to the initialized runtime; `queue` is a valid out-pointer.
+        // ROCr serves `HSA_QUEUE_TYPE_COOPERATIVE` from the agent's GWS cooperative queue.
+        let status = unsafe {
+            (self.hsa.funcs.hsa_queue_create)(
+                self.gpu_agent,
+                request.size,
+                request.queue_type,
+                None,
+                std::ptr::null_mut(),
+                0,
+                0,
+                &mut queue,
+            )
+        };
+        if status != bindings::HSA_STATUS_SUCCESS {
+            let _ = crate::queue::destroy_queue_reference(&mut queue, |acquired| {
+                // SAFETY: `acquired` is a non-null queue returned by the failed create, destroyed once.
+                unsafe { (self.hsa.funcs.hsa_queue_destroy)(acquired) }
+            });
+            check(status)?;
+        }
+        let guard = crate::queue::QueueInitGuard::new(queue, |acquired| {
+            // SAFETY: newly created unused cooperative queue destroyed on early error.
+            unsafe {
+                let _ = (self.hsa.funcs.hsa_queue_destroy)(acquired);
+            }
+        });
+        if guard.as_ptr().is_null() {
+            return Err(RocmError::QueueContract(crate::QueueViolation::Null));
+        }
+        // SAFETY: `guard.as_ptr()` is a non-null live queue just returned by `hsa_queue_create`.
+        let q_layout = unsafe { &*(guard.as_ptr() as *const QueueLayout) };
+        let actual = crate::queue::QueueProperties::from(q_layout);
+        crate::queue::validate_created_queue(request, actual)?;
+        if self.device_timing.is_some() {
+            // SAFETY: `guard.as_ptr()` is a live validated queue with no packet in flight.
+            unsafe {
+                check((self.hsa.funcs.hsa_amd_profiling_set_profiler_enabled)(
+                    guard.as_ptr(),
+                    1,
+                ))?;
+            }
+        }
+        let raw = guard.into_raw();
+        self.cooperative_queue.set(raw);
+        Ok(raw)
     }
 
     /// This device's memory topology: the agent's memory domain, host memory size, PCI location, dma-buf export
@@ -905,7 +1003,113 @@ pub(crate) struct AgentProbe<'a> {
     /// `HSA_AGENT_INFO_WAVEFRONT_SIZE`; 0 is not a wavefront size.
     pub(crate) wavefront: u32,
     pub(crate) compute_units: Option<u32>,
+    /// `HSA_AMD_AGENT_INFO_COOPERATIVE_QUEUES`.
+    pub(crate) cooperative_queues: bool,
+    /// `HSA_AMD_AGENT_INFO_COOPERATIVE_COMPUTE_UNIT_COUNT`.
+    pub(crate) cooperative_compute_units: Option<u32>,
+    /// `HSA_AMD_AGENT_INFO_MAX_WAVES_PER_CU`.
+    pub(crate) max_waves_per_cu: Option<u32>,
+    /// `HSA_AMD_AGENT_INFO_NUM_SIMDS_PER_CU`.
+    pub(crate) simds_per_cu: Option<u32>,
     pub(crate) limits: crate::discovery::AgentLimits,
+}
+
+/// Hardware workgroup-slot ceiling per CU on RDNA/CDNA parts (16 per CU on gfx10+/gfx11, 32 per WGP).
+const MAX_COOP_WORKGROUPS_PER_CU: u32 = 16;
+
+/// Hardware LDS allocation granularity in bytes (512 on gfx10+/gfx11, conservative on gfx9's 256).
+const LDS_ALLOC_GRANULE_BYTES: u32 = 512;
+
+/// Compute `(cooperative_compute_units, blocks_per_cu)` guaranteed co-resident for a kernel running
+/// with `workgroup` threads per block on an HSA agent, purely from driver queries and the kernel's
+/// descriptor (POOT-1070, spec POOT-1069).
+pub(crate) fn cooperative_occupancy_from_probe(
+    probe: &AgentProbe<'_>,
+    workgroup: [u32; 3],
+    kernel_group_segment_bytes: u32,
+    kernel_vgprs: Option<u32>,
+) -> Result<(u32, u32), RocmError> {
+    let Some(coop_cus) = probe
+        .cooperative_compute_units
+        .filter(|&cus| probe.cooperative_queues && cus > 0)
+    else {
+        return Err(RocmError::CooperativeUnsupported);
+    };
+    if workgroup.contains(&0) {
+        return Err(RocmError::CooperativeInvalidGeometry {
+            grid: [1, 1, 1],
+            workgroup,
+        });
+    }
+    for (axis, &dim) in workgroup.iter().enumerate() {
+        if dim > probe.limits.workgroup_max_dim[axis] {
+            return Err(RocmError::CooperativeInvalidGeometry {
+                grid: [1, 1, 1],
+                workgroup,
+            });
+        }
+    }
+    let Some(block_threads) = workgroup[0]
+        .checked_mul(workgroup[1])
+        .and_then(|v| v.checked_mul(workgroup[2]))
+    else {
+        return Err(RocmError::CooperativeInvalidGeometry {
+            grid: [1, 1, 1],
+            workgroup,
+        });
+    };
+    if block_threads > probe.limits.workgroup_max_size {
+        return Err(RocmError::CooperativeInvalidGeometry {
+            grid: [1, 1, 1],
+            workgroup,
+        });
+    }
+    if probe.wavefront == 0 {
+        return Ok((coop_cus, 0));
+    }
+    let Some(max_waves_per_cu) = probe.max_waves_per_cu.filter(|&w| w > 0) else {
+        return Ok((coop_cus, 0));
+    };
+    let waves_per_block = block_threads.div_ceil(probe.wavefront);
+    let by_waves = max_waves_per_cu / waves_per_block;
+    if by_waves == 0 {
+        return Ok((coop_cus, 0));
+    }
+    let by_lds = if kernel_group_segment_bytes == 0 {
+        u32::MAX
+    } else {
+        let alloc_lds = kernel_group_segment_bytes
+            .checked_next_multiple_of(LDS_ALLOC_GRANULE_BYTES)
+            .unwrap_or(u32::MAX);
+        if alloc_lds > probe.limits.group_segment_bytes {
+            0
+        } else {
+            probe.limits.group_segment_bytes / alloc_lds
+        }
+    };
+    // Require a known register file, SIMD count, and kernel VGPR count so an unknown part never
+    // over-claims co-residency.
+    let arch = poot_target::AmdArch::from_isa_name(probe.isa_name, probe.wavefront).ok();
+    let register_file = arch.and_then(|a| a.register_file().known());
+    let by_vgprs = match (
+        register_file,
+        probe.simds_per_cu.filter(|&s| s > 0),
+        kernel_vgprs.filter(|&v| v > 0),
+    ) {
+        (Some(rf), Some(simds_per_cu), Some(vgprs)) => {
+            // `RegisterFile::amd` records `4 * vgprs_per_simd * wave` in `per_workgroup`.
+            let vgprs_per_simd = rf.per_workgroup / (4 * probe.wavefront);
+            let max_waves_per_simd = max_waves_per_cu / simds_per_cu;
+            let vgpr_waves_per_simd = (vgprs_per_simd / vgprs).min(max_waves_per_simd);
+            (simds_per_cu * vgpr_waves_per_simd) / waves_per_block
+        }
+        _ => 0,
+    };
+    let blocks_per_cu = by_waves
+        .min(MAX_COOP_WORKGROUPS_PER_CU)
+        .min(by_lds)
+        .min(by_vgprs);
+    Ok((coop_cus, blocks_per_cu))
 }
 
 pub(crate) fn caps_from_agent(probe: &AgentProbe<'_>) -> poot_target::DeviceCaps {
@@ -919,6 +1123,12 @@ pub(crate) fn caps_from_agent(probe: &AgentProbe<'_>) -> poot_target::DeviceCaps
     let shader_features = poot_target::ShaderFeatures {
         integer_dot_product: arch.is_some_and(|arch| arch.supports_integer_dot_product()),
         ..defaults.shader_features
+    };
+    let cooperative_launch = match probe.cooperative_compute_units {
+        Some(compute_units) if probe.cooperative_queues && compute_units > 0 => {
+            poot_target::CooperativeLaunch::Supported { compute_units }
+        }
+        _ => poot_target::CooperativeLaunch::Unsupported,
     };
     poot_target::DeviceCaps {
         max_buffer_bytes: if probe.vram_total_bytes == 0 {
@@ -951,6 +1161,7 @@ pub(crate) fn caps_from_agent(probe: &AgentProbe<'_>) -> poot_target::DeviceCaps
             poot_target::calibration::Calibrated::Portable,
             poot_target::calibration::Calibrated::of_hsa_arch,
         ),
+        cooperative_launch,
         ..defaults
     }
 }
@@ -974,6 +1185,10 @@ impl Drop for RocmContext {
         self.timeouts
             // SAFETY: the context's own live queue, destroyed once and only when no packet can be in flight.
             .retire_queue(&mut self.queue, |queue| unsafe { destroy(queue) });
+        let mut coop_queue = self.cooperative_queue.replace(std::ptr::null_mut());
+        self.timeouts
+            // SAFETY: the context's lazily created cooperative queue, destroyed once when healthy.
+            .retire_queue(&mut coop_queue, |queue| unsafe { destroy(queue) });
         // Allocations and modules carry their own shared runtime owner and may outlive this value; the
         // final owner shuts HSA down after they drop. A poisoned runtime is never shut down or
         // unloaded: the device may still use its resources.
@@ -1008,9 +1223,17 @@ mod caps_tests {
             isa_name: "amdgcn-amd-amdhsa--gfx90a:sramecc+:xnack-",
             wavefront: 64,
             compute_units: Some(7),
+            cooperative_queues: true,
+            cooperative_compute_units: Some(6),
+            max_waves_per_cu: Some(32),
+            simds_per_cu: Some(4),
             limits: SENTINEL_LIMITS,
         });
         assert_eq!(caps.max_buffer_bytes, 12_345);
+        assert_eq!(
+            caps.cooperative_launch,
+            poot_target::CooperativeLaunch::Supported { compute_units: 6 }
+        );
         assert_eq!(
             caps.subgroup,
             Queried::Known(SubgroupSupport::Present {
@@ -1050,6 +1273,10 @@ mod caps_tests {
                 isa_name,
                 wavefront: 32,
                 compute_units: Some(40),
+                cooperative_queues: false,
+                cooperative_compute_units: None,
+                max_waves_per_cu: None,
+                simds_per_cu: None,
                 limits: SENTINEL_LIMITS,
             })
             .perf_calibration
@@ -1080,6 +1307,10 @@ mod caps_tests {
             isa_name: "amdgcn-amd-amdhsa--gfx1151",
             wavefront: 32,
             compute_units: Some(40),
+            cooperative_queues: false,
+            cooperative_compute_units: None,
+            max_waves_per_cu: None,
+            simds_per_cu: None,
             limits: SENTINEL_LIMITS,
         });
         assert_eq!(
@@ -1185,9 +1416,17 @@ mod caps_tests {
             isa_name: "gfx1151",
             wavefront: 0,
             compute_units: None,
+            cooperative_queues: false,
+            cooperative_compute_units: None,
+            max_waves_per_cu: None,
+            simds_per_cu: None,
             limits: SENTINEL_LIMITS,
         });
         assert_eq!(caps.subgroup, Queried::Unknown);
+        assert_eq!(
+            caps.cooperative_launch,
+            poot_target::CooperativeLaunch::Unsupported
+        );
         assert_eq!(
             caps.memory_budget_bytes, None,
             "a failed pool query is an unknown budget, not an empty device"
@@ -1214,6 +1453,10 @@ mod caps_tests {
                 isa_name,
                 wavefront: 32,
                 compute_units: Some(40),
+                cooperative_queues: false,
+                cooperative_compute_units: None,
+                max_waves_per_cu: None,
+                simds_per_cu: None,
                 limits: SENTINEL_LIMITS,
             })
             .shader_features
@@ -1237,6 +1480,93 @@ mod caps_tests {
         ] {
             assert!(!has_dot(unsupported), "{unsupported}");
         }
+    }
+
+    /// POOT-1070: cooperative-launch capability and per-CU occupancy come from driver attributes,
+    /// never constants, and refuse unsupported agents, zero cooperative CUs, excessive LDS/VGPRs,
+    /// or unknown occupancy inputs. Mutation: ignore `cooperative_queues` or drop the LDS/VGPR
+    /// bounds in `cooperative_occupancy_from_probe`; the unsupported or resource-bound rows fail.
+    #[test]
+    fn cooperative_occupancy_follows_driver_attributes_and_kernel_resources() {
+        let gfx1151 = AgentProbe {
+            vram_total_bytes: 12_345,
+            isa_name: "amdgcn-amd-amdhsa--gfx1151",
+            wavefront: 32,
+            compute_units: Some(40),
+            cooperative_queues: true,
+            cooperative_compute_units: Some(40),
+            max_waves_per_cu: Some(32),
+            simds_per_cu: Some(2),
+            limits: AgentLimits {
+                workgroup_max_dim: [1024, 1024, 1024],
+                workgroup_max_size: 1024,
+                grid_max_dim: [u32::MAX; 3],
+                group_segment_bytes: 65_536,
+            },
+        };
+        assert_eq!(
+            caps_from_agent(&gfx1151).cooperative_launch,
+            poot_target::CooperativeLaunch::Supported { compute_units: 40 }
+        );
+        // Light 64-thread (2-wave) kernel: 16 blocks/CU (slot & wave bound).
+        assert_eq!(
+            cooperative_occupancy_from_probe(&gfx1151, [64, 1, 1], 0, Some(32)).unwrap(),
+            (40, 16)
+        );
+        // 32 KiB LDS limits to 2 blocks/CU even when waves and VGPRs allow more.
+        assert_eq!(
+            cooperative_occupancy_from_probe(&gfx1151, [64, 1, 1], 32_768, Some(32)).unwrap(),
+            (40, 2)
+        );
+        // LDS past the 64 KiB CU budget yields 0 blocks/CU (refused at launch).
+        assert_eq!(
+            cooperative_occupancy_from_probe(&gfx1151, [64, 1, 1], 65_537, Some(32)).unwrap(),
+            (40, 0)
+        );
+        // High VGPR usage (256 VGPRs/lane, 256 threads = 8 waves): 1536/256 = 6 waves/SIMD => 12 waves/CU => 1 block/CU.
+        assert_eq!(
+            cooperative_occupancy_from_probe(&gfx1151, [256, 1, 1], 0, Some(256)).unwrap(),
+            (40, 1)
+        );
+        // Unknown kernel VGPR count never over-claims co-residency.
+        assert_eq!(
+            cooperative_occupancy_from_probe(&gfx1151, [64, 1, 1], 0, None).unwrap(),
+            (40, 0)
+        );
+        // Unsupported cooperative queues or 0 cooperative CUs refuse as CooperativeUnsupported.
+        let no_coop = AgentProbe {
+            cooperative_queues: false,
+            ..gfx1151
+        };
+        assert_eq!(
+            caps_from_agent(&no_coop).cooperative_launch,
+            poot_target::CooperativeLaunch::Unsupported
+        );
+        assert!(matches!(
+            cooperative_occupancy_from_probe(&no_coop, [64, 1, 1], 0, Some(32)),
+            Err(RocmError::CooperativeUnsupported)
+        ));
+        let zero_cus = AgentProbe {
+            cooperative_compute_units: Some(0),
+            ..gfx1151
+        };
+        assert_eq!(
+            caps_from_agent(&zero_cus).cooperative_launch,
+            poot_target::CooperativeLaunch::Unsupported
+        );
+        assert!(matches!(
+            cooperative_occupancy_from_probe(&zero_cus, [64, 1, 1], 0, Some(32)),
+            Err(RocmError::CooperativeUnsupported)
+        ));
+        // Zero or over-limit workgroup axis refuses as CooperativeInvalidGeometry.
+        assert!(matches!(
+            cooperative_occupancy_from_probe(&gfx1151, [0, 1, 1], 0, Some(32)),
+            Err(RocmError::CooperativeInvalidGeometry { .. })
+        ));
+        assert!(matches!(
+            cooperative_occupancy_from_probe(&gfx1151, [2048, 1, 1], 0, Some(32)),
+            Err(RocmError::CooperativeInvalidGeometry { .. })
+        ));
     }
 }
 

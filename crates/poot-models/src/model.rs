@@ -241,13 +241,17 @@ pub struct StepShape {
     pub logits: LogitRows,
     /// The hidden-state carry the step also writes, when its caller asks for one.
     pub hidden: Option<HiddenCarry>,
+    /// The per-position recurrent-state slots a speculative verify window also writes, when its
+    /// caller asks for them.
+    pub recurrent: Option<RecurrentCarry>,
 }
 
 impl StepShape {
     /// A step of `rows` sequences of `tokens` new tokens against `capacity` cache positions, over a
     /// contiguous f32 cache (the exact reference), returning the last position's logits, carrying no hidden
-    /// state. A driver sets the dtype it resolved with [`Self::with_kv_dtype`], and an
-    /// oracle checking a driver traces that same dtype, so both evaluate the same narrowed state.
+    /// state and no per-position recurrent slots. A driver sets the dtype it resolved with
+    /// [`Self::with_kv_dtype`], and an oracle checking a driver traces that same dtype, so both
+    /// evaluate the same narrowed state.
     pub const fn new(rows: NonZeroUsize, tokens: NonZeroUsize, capacity: NonZeroUsize) -> Self {
         Self {
             rows,
@@ -257,6 +261,7 @@ impl StepShape {
             kv_dtype: KvDtype::F32,
             logits: LogitRows::Last,
             hidden: None,
+            recurrent: None,
         }
     }
 
@@ -293,6 +298,13 @@ impl StepShape {
         self.hidden = hidden;
         self
     }
+
+    /// This shape also emitting per-position recurrent state into `recurrent`.
+    #[must_use]
+    pub const fn with_recurrent(mut self, recurrent: Option<RecurrentCarry>) -> Self {
+        self.recurrent = recurrent;
+        self
+    }
 }
 
 /// A request that a step write its final hidden state, at every position of the step and before any
@@ -303,6 +315,21 @@ impl StepShape {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HiddenCarry {
     /// The carry's position extent.
+    pub positions: NonZeroUsize,
+}
+
+/// A request that a verify step emit each pre-final position's post-token recurrent state into a
+/// per-sequence `[seqs, positions, ..row_shape]` buffer (`<name>@pos`) beside the live
+/// `[seqs, ..row_shape]` state (`<name>`, which receives the step's final position `tokens - 1`),
+/// so a speculative round that accepts fewer than `tokens - 1` drafts promotes the accepted slot
+/// directly without a pre-verify snapshot or a post-reject replay (POOT-1107).
+///
+/// `positions` is the driver's draft budget `k` (`window - 1`), fixed across every verify width
+/// `2..=k + 1` of the executable so every width addresses one buffer and total recurrent state
+/// memory is `(k + 1)x` (`1x` live plus `kx` emitted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RecurrentCarry {
+    /// Pre-final draft-position slots (`k`), at least `tokens - 1`.
     pub positions: NonZeroUsize,
 }
 
@@ -499,6 +526,14 @@ pub(crate) fn check_shape(
             tokens: shape.tokens.get(),
         });
     }
+    if let Some(carry) = shape.recurrent
+        && shape.tokens.get().saturating_sub(1) > carry.positions.get()
+    {
+        return refuse(ShapeReason::RecurrentCarryNarrow {
+            positions: carry.positions.get(),
+            needed: shape.tokens.get() - 1,
+        });
+    }
     Ok(())
 }
 
@@ -597,6 +632,30 @@ pub enum ShapeReason {
     },
     /// A hidden-state carry written by a step that asked for none.
     HiddenCarryUnrequested,
+    /// A per-position recurrent carry with fewer slots than the step's pre-final positions
+    /// (`tokens - 1`).
+    RecurrentCarryNarrow {
+        /// The carry's slot extent.
+        positions: usize,
+        /// The pre-final slots the step needs (`tokens - 1`).
+        needed: usize,
+    },
+    /// A step that asked for per-position recurrent emission and whose graph omits `<name>@pos`
+    /// for a carried recurrent state.
+    RecurrentCarryMissing,
+    /// A `<name>@pos` per-position recurrent carry whose dtype, rank or per-row shape disagrees
+    /// with its live `<name>` state.
+    RecurrentCarryLayout,
+    /// A `<name>@pos` per-position recurrent carry of `found` slots where the step asked for
+    /// `expected`.
+    RecurrentCarryPositions {
+        /// The slot extent the carry has.
+        found: usize,
+        /// The slot extent the step asked for.
+        expected: usize,
+    },
+    /// A `<name>@pos` per-position recurrent carry declared by a step that asked for none.
+    RecurrentCarryUnrequested,
     /// A draft step whose shape names no hidden-state carry: there is nothing for the layer to read.
     DraftWithoutCarry,
     /// A paged-KV step of a program that carries a block-pooled state (a per-row cache of whole blocks,
@@ -752,6 +811,17 @@ pub enum WiringError {
         /// The extent the carry holds.
         expected: usize,
         /// The extent the rows have.
+        found: usize,
+    },
+    /// A per-position recurrent carry written with `found` positions where the step has `expected`
+    /// tokens.
+    #[error(
+        "per-position recurrent carry was given {found} position states where the step has {expected} tokens"
+    )]
+    RecurrentCarryPositions {
+        /// The step's token count.
+        expected: usize,
+        /// The position states given.
         found: usize,
     },
     /// A sandwich layer built without its two post norms.

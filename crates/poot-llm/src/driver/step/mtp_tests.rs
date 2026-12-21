@@ -238,13 +238,28 @@ impl Model for Toy {
         } else {
             if self.kind == Kind::RecurrentTarget {
                 let own = step.recurrent_state(&b, "toy.target", DType::F32, &[TOY_WIDTH])?;
-                let last = b.slice(seed, 1, n - 1, n)?;
-                let folded = b.binary(
-                    ElementwiseBinOp::Add,
-                    own.current(),
-                    b.broadcast(last, vec![rows, TOY_WIDTH])?,
-                )?;
-                step.carry_recurrent(&b, own, folded)?;
+                if step.emits_recurrent() {
+                    let mut cur = own.current();
+                    let mut states = Vec::with_capacity(n);
+                    for t in 0..n {
+                        let at = b.slice(seed, 1, t, t + 1)?;
+                        cur = b.binary(
+                            ElementwiseBinOp::Add,
+                            cur,
+                            b.broadcast(at, vec![rows, TOY_WIDTH])?,
+                        )?;
+                        states.push(cur);
+                    }
+                    step.carry_recurrent_positions(&b, own, &states)?;
+                } else {
+                    let last = b.slice(seed, 1, n - 1, n)?;
+                    let folded = b.binary(
+                        ElementwiseBinOp::Add,
+                        own.current(),
+                        b.broadcast(last, vec![rows, TOY_WIDTH])?,
+                    )?;
+                    step.carry_recurrent(&b, own, folded)?;
+                }
             }
             step.carry_hidden(&b, hidden)?;
             hidden
@@ -1688,10 +1703,7 @@ fn mtp_greedy_equals_off(choice: BackendChoice) {
         served.rounds
     );
     let stats = driver.stats().speculation;
-    assert!(
-        stats.restored > 0 && stats.replayed >= stats.restored,
-        "{stats:?}"
-    );
+    assert!(stats.promoted > 0, "{stats:?}");
     eprintln!(
         "MTP k={K} on {choice:?}: rounds {} proposed {} accepted {}",
         stats.rounds, stats.proposed, stats.accepted
@@ -1757,7 +1769,7 @@ fn mtp_all_accepted_equals_off(choice: BackendChoice) {
         served.rounds
     );
     let stats = driver.stats().speculation;
-    assert_eq!((stats.restored, stats.replayed), (0, 0), "{stats:?}");
+    assert_eq!(stats.promoted, 0, "{stats:?}");
 }
 
 /// SC-002 and SC-003 (POOT-1111): at every round the drafts the policy proposes equal the oracle
@@ -1765,8 +1777,8 @@ fn mtp_all_accepted_equals_off(choice: BackendChoice) {
 /// after a partial accept (the layer's cache is back at the committed prefix, and the chain starts
 /// from the state the catch-up left). Mutations: skip the catch-up over the accepted positions (feed
 /// only the last position); skip the rewrite of the query position the chain wrote speculatively
-/// (catch up from `start + 1`); run the catch-up before `roll_back` (the replay chunk rewrites the
-/// carry's column 0 the chain recycles). Each moves the second round's drafts and the row is red.
+/// (catch up from `start + 1`); skip `settle_recurrent` so rejected drafts stay folded in the target's
+/// live recurrent state. Each moves the second round's drafts and the row is red.
 fn mtp_proposals_equal_the_oracle_chain(choice: BackendChoice) {
     let handle = glm_handle(FixtureHead::Random);
     let Some(driver) = glm_driver(choice, &handle, mtp(K)) else {

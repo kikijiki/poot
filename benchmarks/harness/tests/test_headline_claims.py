@@ -44,12 +44,12 @@ class ChangedClaimTests(unittest.TestCase):
         self.assertTrue(any(f.startswith(claim) for f in fails), fails)
 
     def test_a_changed_decode_bound_fails(self):
-        self.assert_red(stated("from 1.01x", "from 1.02x"), "decode-low")
+        self.assert_red(stated("from 1.04x", "from 1.05x"), "decode-low")
         self.assert_red(stated("to 1.8x slower", "to 1.9x slower"), "decode-high")
 
     def test_a_changed_first_token_count_or_max_fails(self):
-        self.assert_red(stated("in 29 of 42", "in 28 of 42"), "first-token-behind-cells")
-        self.assert_red(stated("in 29 of 42", "in 29 of 41"), "first-token-cells")
+        self.assert_red(stated("in 32 of 42", "in 31 of 42"), "first-token-behind-cells")
+        self.assert_red(stated("in 32 of 42", "in 32 of 41"), "first-token-cells")
         self.assert_red(stated("up to 3.5x slower", "up to 3.6x slower"), "first-token-max")
 
     def test_a_changed_gap_number_fails_even_though_it_was_declared(self):
@@ -94,9 +94,10 @@ class ChangedDataTests(unittest.TestCase):
 
 class PageSectionTests(unittest.TestCase):
     STATUS_TEXT = hc.STATUS.read_text()
+    ROADMAP = json.loads(hc.ROADMAP.read_text())
 
     def test_the_full_status_page_reproduces_with_no_declared_gap(self):
-        checks, fails = hc.run_page(PERFORMANCE, self.STATUS_TEXT, GAPS)
+        checks, fails = hc.run_page(PERFORMANCE, self.STATUS_TEXT, GAPS, roadmap=self.ROADMAP)
         self.assertEqual(fails, [])
         self.assertEqual([c.claim for c in checks if not c.reproduces], [])
         names = {c.claim for c in checks}
@@ -116,12 +117,18 @@ class PageSectionTests(unittest.TestCase):
         )
 
     def test_works_and_building_grid_drift_fails(self):
-        drifted_works = self.STATUS_TEXT.replace("on two machines and\n  five models.", "on four machines and\n  five models.")
-        _, fails = hc.run_page(PERFORMANCE, drifted_works, GAPS)
+        drifted_works = copy.deepcopy(self.ROADMAP)
+        for card in drifted_works["kanbanCards"]:
+            if card["id"] == "k-bench":
+                card["line"] = card["line"].replace("two machines", "four machines")
+        _, fails = hc.run_page(PERFORMANCE, self.STATUS_TEXT, GAPS, roadmap=drifted_works)
         self.assertTrue(any(f.startswith("works-grid-machines:") for f in fails), fails)
 
-        drifted_building = self.STATUS_TEXT.replace("five models measured", "four models measured")
-        _, fails = hc.run_page(PERFORMANCE, drifted_building, GAPS)
+        drifted_building = copy.deepcopy(self.ROADMAP)
+        for card in drifted_building["kanbanCards"]:
+            if card["id"] == "k-grid-wide":
+                card["line"] = card["line"].replace("five models measured", "four models measured")
+        _, fails = hc.run_page(PERFORMANCE, self.STATUS_TEXT, GAPS, roadmap=drifted_building)
         self.assertTrue(any(f.startswith("building-grid-models:") for f in fails), fails)
 
     def test_building_directional_vram_and_rss_claims_fail_when_data_flips(self):
@@ -130,7 +137,7 @@ class PageSectionTests(unittest.TestCase):
             for p in h["points"]:
                 if p["framework"] == "poot" and "peak_vram_bytes" in p["metrics"]:
                     p["metrics"]["peak_vram_bytes"]["median"] *= 0.1
-        _, fails_vram = hc.run_page(data_vram, self.STATUS_TEXT, GAPS)
+        _, fails_vram = hc.run_page(data_vram, self.STATUS_TEXT, GAPS, roadmap=self.ROADMAP)
         self.assertTrue(any(f.startswith("building-vram-lower:") for f in fails_vram), fails_vram)
 
         data_rss = copy.deepcopy(PERFORMANCE)
@@ -138,16 +145,39 @@ class PageSectionTests(unittest.TestCase):
             for p in h["points"]:
                 if p["framework"] == "poot" and "peak_rss_bytes" in p["metrics"]:
                     p["metrics"]["peak_rss_bytes"]["median"] *= 10.0
-        _, fails_rss = hc.run_page(data_rss, self.STATUS_TEXT, GAPS)
+        _, fails_rss = hc.run_page(data_rss, self.STATUS_TEXT, GAPS, roadmap=self.ROADMAP)
         self.assertTrue(any(f.startswith("building-rss-lower-everywhere:") for f in fails_rss), fails_rss)
 
     def test_uncovered_performance_claim_outside_known_limitations_fails(self):
-        extra = self.STATUS_TEXT.replace(
-            "## Next\n",
-            "- **[Extra perf](/docs/performance)** - 2x faster than llama.cpp.\n\n## Next\n",
+        extra = copy.deepcopy(self.ROADMAP)
+        extra["kanbanCards"].append(
+            {
+                "id": "k-extra-perf",
+                "lane": "core",
+                "col": "building",
+                "status": "building",
+                "badge": "Building",
+                "scopeTag": "All GPUs",
+                "title": "Extra perf",
+                "line": "2x faster than llama.cpp.",
+                "doc": "/docs/performance",
+            }
         )
-        _, fails = hc.run_page(PERFORMANCE, extra, GAPS)
+        _, fails = hc.run_page(PERFORMANCE, self.STATUS_TEXT, GAPS, roadmap=extra)
         self.assertTrue(any("no derivation covers" in f for f in fails), fails)
+
+    def test_uncovered_performance_card_metadata_fails(self):
+        extra = copy.deepcopy(self.ROADMAP)
+        for card in extra["kanbanCards"]:
+            if card["id"] == "k-bench":
+                card["badge"] = "39/39 Verified"
+        _, fails = hc.run_page(PERFORMANCE, self.STATUS_TEXT, GAPS, roadmap=extra)
+        self.assertTrue(any("uncovered number or claim" in f for f in fails), fails)
+
+    def test_missing_status_view_in_page_fails(self):
+        no_view = self.STATUS_TEXT.replace("<StatusView />", "")
+        _, fails = hc.run_page(PERFORMANCE, no_view, GAPS, roadmap=self.ROADMAP)
+        self.assertTrue(any("does not render <StatusView />" in f for f in fails), fails)
 
     def test_no_stale_status_json_reference(self):
         self.assertNotIn("status.json", hc.GAPS.read_text())

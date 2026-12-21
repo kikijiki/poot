@@ -233,10 +233,21 @@ impl Model for Tiny {
             Variant::Plain | Variant::Rows => {}
             Variant::Recurrent => {
                 let state = step.recurrent_state(&b, "toy.state", DType::F32, &[4])?;
-                // The last position's seed, whatever width the step has.
-                let spread = b.broadcast(b.slice(seed, 1, out - 1, out)?, vec![rows, 4])?;
-                let folded = b.binary(ElementwiseBinOp::Add, state.current(), spread)?;
-                step.carry_recurrent(&b, state, folded)?;
+                if step.emits_recurrent() {
+                    let mut cur = state.current();
+                    let mut states = Vec::with_capacity(out);
+                    for t in 0..out {
+                        let spread = b.broadcast(b.slice(seed, 1, t, t + 1)?, vec![rows, 4])?;
+                        cur = b.binary(ElementwiseBinOp::Add, cur, spread)?;
+                        states.push(cur);
+                    }
+                    step.carry_recurrent_positions(&b, state, &states)?;
+                } else {
+                    // The last position's seed, whatever width the step has.
+                    let spread = b.broadcast(b.slice(seed, 1, out - 1, out)?, vec![rows, 4])?;
+                    let folded = b.binary(ElementwiseBinOp::Add, state.current(), spread)?;
+                    step.carry_recurrent(&b, state, folded)?;
+                }
             }
             Variant::BadRowAxis => {
                 let dims = vec![4, rows];

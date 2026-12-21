@@ -204,26 +204,56 @@ pub fn mamba2(
     };
     let state =
         step.recurrent_state(b, &format!("mamba2.l{layer}.ssm"), DType::F32, &[h, n, hd])?;
-    let ScanResult {
-        y,
-        s_out: state_out,
-        ..
-    } = b.scan(
-        ScanAttrs {
-            family: ScanFamily::Ssd,
-            chunk: SSD_CHUNK,
-        },
-        &[
-            fold(x_heads)?,
-            fold(b_heads)?,
-            fold(c_heads)?,
-            fold(delta)?,
-            per_head(&w.a_log, true)?,
-            per_head(&w.d, false)?,
-            fold(state.current())?,
-        ],
-    )?;
-    step.carry_recurrent(b, state, b.reshape(state_out, vec![rows, h, n, hd])?)?;
+    let y = if step.emits_recurrent() {
+        let (x_f, b_f, c_f, delta_f) =
+            (fold(x_heads)?, fold(b_heads)?, fold(c_heads)?, fold(delta)?);
+        let a_f = per_head(&w.a_log, true)?;
+        let d_f = per_head(&w.d, false)?;
+        let mut cur_s = fold(state.current())?;
+        let mut y_parts = Vec::with_capacity(t);
+        let mut states = Vec::with_capacity(t);
+        for pos in 0..t {
+            let at = |v: Traced| b.slice(v, 2, pos, pos + 1);
+            let ScanResult {
+                y: y_pos,
+                s_out: next_s,
+                ..
+            } = b.scan(
+                ScanAttrs {
+                    family: ScanFamily::Ssd,
+                    chunk: 1,
+                },
+                &[at(x_f)?, at(b_f)?, at(c_f)?, at(delta_f)?, a_f, d_f, cur_s],
+            )?;
+            cur_s = next_s;
+            y_parts.push(y_pos);
+            states.push(b.reshape(next_s, vec![rows, h, n, hd])?);
+        }
+        step.carry_recurrent_positions(b, state, &states)?;
+        b.concat(2, &y_parts)?
+    } else {
+        let ScanResult {
+            y,
+            s_out: state_out,
+            ..
+        } = b.scan(
+            ScanAttrs {
+                family: ScanFamily::Ssd,
+                chunk: SSD_CHUNK,
+            },
+            &[
+                fold(x_heads)?,
+                fold(b_heads)?,
+                fold(c_heads)?,
+                fold(delta)?,
+                per_head(&w.a_log, true)?,
+                per_head(&w.d, false)?,
+                fold(state.current())?,
+            ],
+        )?;
+        step.carry_recurrent(b, state, b.reshape(state_out, vec![rows, h, n, hd])?)?;
+        y
+    };
 
     let y = b.reshape(y, vec![rows, h, t, hd])?;
     let y = b.reshape(b.transpose(y, vec![0, 2, 1, 3])?, vec![rows, t, inner])?;

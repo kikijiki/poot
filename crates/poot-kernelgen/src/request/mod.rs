@@ -58,7 +58,7 @@ use crate::packed::{
     quantize_activation_q8_1_body,
 };
 use crate::reduce::reduce_last_dt;
-use crate::scan::{DeltaChunkSpec, ScanSpec, delta_chunk_body, scan_body};
+use crate::scan::{DeltaChunkSpec, DeltaChunkStage, ScanSpec, delta_chunk_body, scan_body};
 use crate::stable_rank::{StableRankSpec, stable_rank_body};
 use poot_graph_ir::{FragmentDtype, OperandPrecision};
 use poot_quant::WeightFormat;

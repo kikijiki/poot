@@ -4,11 +4,12 @@ use std::collections::HashMap;
 
 use super::{
     Alloc, BasicBlock, BinOp, BlockId, Body, BufferStorage, COLLECTIVE_LANES, Constant, Emit,
-    FloatOp, FusedInput, IndexAxis, KernelGenError, Layout, LdsCombine, LdsTree, Local, Operand,
-    Place, RoundingConversions, RowKernel, RowOp, RowReduce, RowSchedule, RowValue, Rvalue,
-    Statement, Terminator, TreeBlocks, Ty, WeightLane, WorkgroupLocalDecl, copy, elem,
-    emit_lds_tree_blocks_at, emit_scalar_op, guard, ld, lds_tree_block_count, local,
-    row_major_strides, slice_dtype, store_value, stored_ty, view_eff_strides,
+    FloatOp, FusedInput, FusedScalarOp, IndexAxis, KernelGenError, Layout, LdsCombine, LdsTree,
+    Local, Operand, Place, RoundingConversions, RowKernel, RowOp, RowReduce, RowSchedule, RowValue,
+    Rvalue, Statement, Terminator, TreeBlocks, Ty, WeightLane, WorkgroupLocalDecl, copy, elem,
+    emit_lds_tree_blocks_at, emit_scalar_op, guard, is_commutative_float_binop, ld,
+    lds_tree_block_count, local, row_major_strides, slice_dtype, store_value, stored_ty,
+    view_eff_strides,
 };
 
 /// Maximum total `f32` cache registers per lane across all register-cached input leaves, keeping
@@ -664,8 +665,25 @@ pub(super) fn emit_fast_row_value(
         let RowOp::Pointwise { op, inputs } = &ctx.k.steps[slot - n] else {
             unreachable!("a Row-kind step must be Pointwise");
         };
-        let mut operands = Vec::with_capacity(inputs.len());
-        for inp in inputs {
+        let mut step_inputs: std::borrow::Cow<'_, [FusedInput]> =
+            std::borrow::Cow::Borrowed(inputs);
+        if let FusedScalarOp::Binary(b) = *op
+            && is_commutative_float_binop(b)
+            && inputs.len() == 2
+        {
+            let key = |inp: &FusedInput| match *inp {
+                FusedInput::Leaf(j) => (0u8, j.index(), 0u32),
+                FusedInput::LeafLane { leaf, lane } => (1, leaf.index(), lane.index() as u32),
+                FusedInput::Step(s) => (2, s.index(), 0),
+                FusedInput::Lit(v) => (3, 0, v.to_bits()),
+                FusedInput::LitI32(v) => (4, 0, v as u32),
+            };
+            if key(&inputs[0]) > key(&inputs[1]) {
+                step_inputs = std::borrow::Cow::Owned(vec![inputs[1], inputs[0]]);
+            }
+        }
+        let mut operands = Vec::with_capacity(step_inputs.len());
+        for inp in step_inputs.iter() {
             operands.push(match inp {
                 FusedInput::Leaf(j) => copy(Place::local(emit_fast_row_value(
                     ctx,

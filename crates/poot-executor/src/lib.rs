@@ -41,10 +41,11 @@ pub use coordinator::{
     DeviceGroup, DeviceSupport, GroupSupport, RouteRefusal, SupportActual, SupportPlan,
 };
 pub use device::{
-    Arg, Collectives, CompiledRegion, CopyKernel, CopyKernelSink, CopyMechanism, Device,
-    DeviceDispatch, DeviceTime, DispatchDeviceTime, DmaBuf, FlushPolicy, LaunchKind,
-    MeasuredDeviceTime, MemoryBound, NativeCounters, Peering, RegionLoadError, RegionLoader,
-    ShareError, SharedMemory, SupportBound, WeightUpload, write_slice,
+    Arg, Collectives, CompiledRegion, CooperativeDispatch, CooperativeError, CooperativeGridLimit,
+    CopyKernel, CopyKernelSink, CopyMechanism, Device, DeviceDispatch, DeviceTime,
+    DispatchDeviceTime, DmaBuf, FlushPolicy, LaunchKind, MeasuredDeviceTime, MemoryBound,
+    NativeCounters, Peering, RegionLoadError, RegionLoader, ShareError, SharedMemory, SupportBound,
+    WeightUpload, write_slice,
 };
 pub use engine::Engine;
 pub use error::{

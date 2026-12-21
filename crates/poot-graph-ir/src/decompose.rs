@@ -88,7 +88,8 @@ pub fn decompose(
                 .collect()
         }
         OpKind::SiblingContraction {
-            kind: SiblingKind::Packed { descriptors },
+            kind:
+                SiblingKind::Packed { descriptors } | SiblingKind::PackedIndexed { descriptors, .. },
             ..
         } => {
             let mut names = vec![None; operands.len()];
@@ -575,7 +576,7 @@ fn sibling_contraction(
         return Ok(None);
     };
     let siblings = output.siblings();
-    let weight_ops = kind.weight_operands(siblings);
+    let head_ops = kind.head_operands(siblings);
     let stage_head = |s: usize| -> Result<Option<Traced>, BuilderError> {
         let Some(range) = kind.sibling_weight_range(siblings, s) else {
             return Ok(None);
@@ -621,6 +622,37 @@ fn sibling_contraction(
                     )?))
                 }
             }
+            SiblingKind::PackedIndexed {
+                descriptors,
+                experts,
+            } => {
+                let Some(&descriptor) = descriptors.get(s) else {
+                    return Ok(None);
+                };
+                let Some(ids_pos) = kind.ids_operand(siblings) else {
+                    return Ok(None);
+                };
+                let Some(&ids) = inputs.get(ids_pos) else {
+                    return Ok(None);
+                };
+                let mut plan = b.append_plan(0)?;
+                // Canonical PackedContraction { rows: Indexed } operand order: [activation, ids, carriers..].
+                let mut ops = Vec::with_capacity(2 + weights.len());
+                ops.push(Atom::Value(activation.id()));
+                ops.push(Atom::Value(ids.id()));
+                ops.extend(weights.iter().map(|w| Atom::Value(w.id())));
+                let res = plan.equation(
+                    OpKind::PackedContraction {
+                        descriptor,
+                        rows: ContractionRows::per_row(*experts),
+                        precision,
+                    },
+                    ops,
+                )?;
+                plan.declare_result(res)?;
+                let mut prepared = b.preflight_append(plan)?;
+                Ok(Some(b.commit_append(&mut prepared)?))
+            }
         }
     };
     match output {
@@ -631,7 +663,7 @@ fn sibling_contraction(
             match epilogues.first().and_then(Option::as_ref) {
                 None => Ok(Some(head_0)),
                 Some(region) => {
-                    let Some(extra_range) = output.separate_extra_range(weight_ops, 0) else {
+                    let Some(extra_range) = output.separate_extra_range(head_ops, 0) else {
                         return Ok(None);
                     };
                     let Some(extras) = inputs.get(extra_range) else {
@@ -652,7 +684,7 @@ fn sibling_contraction(
                 };
                 region_inputs.push(head);
             }
-            let Some(extras) = inputs.get((1 + weight_ops)..) else {
+            let Some(extras) = inputs.get(head_ops..) else {
                 return Ok(None);
             };
             region_inputs.extend_from_slice(extras);

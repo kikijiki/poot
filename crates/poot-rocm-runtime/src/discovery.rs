@@ -291,6 +291,28 @@ pub(crate) unsafe fn amd_agent_u32_info(
     }
 }
 
+/// # Safety
+///
+/// The module contract, and `attribute` must be an agent attribute whose value is a C `bool`.
+pub(crate) unsafe fn amd_agent_bool_info(
+    funcs: &Funcs,
+    agent: hsa_agent_t,
+    attribute: u32,
+) -> Option<bool> {
+    // SAFETY: `attribute` writes a C `bool` (caller contract) into `val`.
+    unsafe {
+        let mut val: bool = false;
+        match check((funcs.hsa_agent_get_info)(
+            agent,
+            attribute,
+            &mut val as *mut _ as *mut c_void,
+        )) {
+            Ok(()) => Some(val),
+            Err(_) => None,
+        }
+    }
+}
+
 /// The PCI location of `agent` from `HSA_AMD_AGENT_INFO_DOMAIN` and `HSA_AMD_AGENT_INFO_BDFID`;
 /// [`poot_target::Queried::Unknown`] when either query fails or `bdfid` is outside PCI's 16-bit BDF layout.
 ///

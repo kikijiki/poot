@@ -1048,6 +1048,10 @@ fn front_end<'t>(
     pipeline.after_apply("canonicalize", canonical)?;
     pipeline.run("cse", transform::cse)?;
     pipeline.run("fold_iota", transform::fold_iota)?;
+    pipeline.run(
+        "fold_unit_indexed_matmuls",
+        transform::fold_unit_indexed_matmuls,
+    )?;
     let mut declines = Vec::new();
     pipeline.run("rope_fusion", |g| {
         let (fused, declined) = transform::rope_fusion(g)?;

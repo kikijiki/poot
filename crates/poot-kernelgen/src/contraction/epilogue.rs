@@ -18,7 +18,8 @@ use poot_target::{BufferStorage, FragmentDtype, RoundingConversions};
 use crate::KernelGenError;
 use crate::emit::{Emit, copy};
 use crate::fused::{
-    FloatOp, LeafView, OffsetLocals, OutputSpace, emit_leaf_offset, emit_scalar_op, narrow_store,
+    FloatOp, FusedScalarOp, LeafView, OffsetLocals, OutputSpace, emit_leaf_offset, emit_scalar_op,
+    is_commutative_float_binop, narrow_store,
 };
 use crate::helpers::{
     Layout, WeightLane, elem, ld, row_major_strides, slice_dtype, view_eff_strides,
@@ -287,8 +288,25 @@ pub(crate) fn emit_combined_epilogue(
     let mut leaf_values: Vec<Option<Local>> = vec![None; leaves.len()];
     let mut steps: Vec<Local> = Vec::with_capacity(epilogue.steps.len());
     for step in &epilogue.steps {
-        let mut operands = Vec::with_capacity(step.inputs.len());
-        for input in &step.inputs {
+        let mut step_inputs: std::borrow::Cow<'_, [EpilogueInput]> =
+            std::borrow::Cow::Borrowed(&step.inputs);
+        if let FusedScalarOp::Binary(b) = step.op.get()
+            && is_commutative_float_binop(b)
+            && step.inputs.len() == 2
+        {
+            let key = |inp: EpilogueInput| match inp {
+                EpilogueInput::Head => (0u8, 0usize, 0u32),
+                EpilogueInput::Sibling(s) => (1, s, 0),
+                EpilogueInput::Leaf(j) => (2, j, 0),
+                EpilogueInput::Step(s) => (3, s, 0),
+                EpilogueInput::Lit(v) => (4, 0, v.to_bits()),
+            };
+            if key(step.inputs[0]) > key(step.inputs[1]) {
+                step_inputs = std::borrow::Cow::Owned(vec![step.inputs[1], step.inputs[0]]);
+            }
+        }
+        let mut operands = Vec::with_capacity(step_inputs.len());
+        for input in step_inputs.iter() {
             operands.push(match *input {
                 EpilogueInput::Head => copy(heads[0]),
                 EpilogueInput::Sibling(s) => copy(heads[s]),

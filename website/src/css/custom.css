@@ -231,8 +231,9 @@
   border-bottom-width: 0;
 }
 
-/* The Performance page uses the full width of the content area: its tables and chart grids need it. */
-.container:has(.performance-root) {
+/* The Performance and Status pages use the full width of the content area: their matrices, kanban and chart grids need it. */
+.container:has(.performance-root),
+.container:has(.status-root) {
   max-width: none;
 }
 

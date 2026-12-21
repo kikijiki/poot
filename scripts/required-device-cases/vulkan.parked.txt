@@ -1,0 +1,3 @@
+# Parked rows of `just test-device-vulkan`: binary_id<TAB>test_name<TAB>reason.
+# A parked row is #[ignore]d so the validation lane does not run it; run explicitly under flock /tmp/poot-gpu.lock.
+poot-vulkan-device::moe_gemv_planar	vulkan_bench_gpt_oss_20b_e2m1_indexed_gemv	POOT-1768: GPU timing microbenchmark run explicitly under flock /tmp/poot-gpu.lock outside the validation lane

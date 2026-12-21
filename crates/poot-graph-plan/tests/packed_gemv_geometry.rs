@@ -184,14 +184,15 @@ fn scored(target: &Target, planned: Schedule, shape: (usize, usize)) -> Vec<(f64
 const SHAPES: [(usize, usize); 3] = [(5120, 17408), (17408, 5120), (1024, 2560)];
 
 /// The geometry each fixture plans on each calibration, `(cols, rows, run, depth)`: the model's minimum under the
-/// constants of `SM_120_GEMV_DEVICE` (fitted, POOT-1611) and `PORTABLE_GEMV_DEVICE` (a prior: gfx1151's picks are unmeasured, rows 4 included, until it has a corpus).
+/// constants of `SM_120_GEMV_DEVICE` (fitted, POOT-1611) and `STRIX_HALO_GEMV_DEVICE` (sourced RDNA 3.5 CU facts
+/// with coalesced scalar activation loads, POOT-1617).
 const PLANNED: [(&str, usize, Geometry); 6] = [
     ("sm_120", 0, (4, 2, 16, 1)),
     ("sm_120", 1, (4, 4, 16, 1)),
     ("sm_120", 2, (1, 2, 16, 1)),
-    ("gfx1151", 0, (4, 4, 16, 1)),
-    ("gfx1151", 1, (4, 4, 16, 1)),
-    ("gfx1151", 2, (8, 2, 16, 1)),
+    ("gfx1151", 0, (8, 2, 32, 1)),
+    ("gfx1151", 1, (8, 2, 32, 1)),
+    ("gfx1151", 2, (16, 1, 32, 1)),
 ];
 
 /// The geometry the planner picks is the model's minimum, and it is the one each fixture planned when the constants
@@ -537,5 +538,63 @@ fn the_sm_89_gemv_geometry_is_within_the_measured_regret_of_the_fastest() {
     assert!(
         worst > MEASURED_REGRET_BOUND_SM_89 - 0.01,
         "the bound {MEASURED_REGRET_BOUND_SM_89} is not the worst achieved ({worst:.4}) rounded up to 0.01"
+    );
+}
+
+/// The measured geometry sweep of Strix Halo (gfx1151, ROCm/HSA), POOT-1614: fifteen cells, 2488 geometries, the
+/// same columns as [`CORPUS`].
+const CORPUS_GFX1151: &str = "rocm-gfx1151-packed-gemv.tsv";
+
+/// The worst regret the planner's gfx1151 geometry achieves over [`CORPUS_GFX1151`]'s 15 cells, rounded up to 0.01
+/// (worst achieved is `iq4_xs 5120x17408` at 1.248; the 4B Q4_K projections drop from up to 1.395 to 1.000-1.228,
+/// mean regret 1.083 against 1.120 before POOT-1617). Clear of the corpus's own run-to-run spread (4-5 %).
+const MEASURED_REGRET_BOUND_GFX1151: f64 = 1.25;
+
+/// POOT-1617: the geometry the production planner picks on gfx1151 (`STRIX_HALO_HSA`) with no pin is a measured
+/// geometry within the measured regret of the fastest of its cell in every cell of the 2488-row Strix Halo corpus.
+/// Before coalescing scalar activation loads to `VECTOR_LOAD_BYTES` (matching AMDGPU LLVM's `global_load_b128`
+/// vectorization), `GemvBodyCost` overcounted activation lines by 4x on ROCm and the planner hit regret 1.395 on
+/// `q4_k 9728x2560`, 1.368 on `q4_k 4096x2560` and 1.321 on `q4_k 2560x4096`.
+///
+/// Mutations, each observed red then restored to green:
+/// - bypass `coalesce_activation_loads` in `poot-kernelgen/src/contraction/gemv_cost.rs`: `q4_k 9728x2560`,
+///   `q4_k 4096x2560` and `q4_k 2560x4096` jump above 1.25 (up to 1.395) and fail;
+/// - halve `GFX1151_L0_LINES_PER_CYCLE` to `0.5` in `poot-target/src/calibration.rs`: the L0 term over-binds and
+///   the same Q4_K cells fail at 1.321-1.395.
+#[test]
+fn the_gfx1151_gemv_geometry_is_within_the_measured_regret_of_the_fastest() {
+    let target = gfx1151();
+    let cells = cells_of(CORPUS_GFX1151);
+    assert_eq!(cells.len(), 15, "the gfx1151 corpus has fifteen cells");
+    let mut failures = Vec::new();
+    let mut worst: f64 = 1.0;
+    for cell in &cells {
+        let (n, k) = cell.shape;
+        let planned = geometry_of(plan(&target, cell.format, n, k));
+        let Some(&time) = cell.measured.get(&planned) else {
+            failures.push(format!(
+                "planner chose (cols, rows, run, depth) {planned:?} for {}, which the corpus did not measure",
+                cell.name
+            ));
+            continue;
+        };
+        let (&fastest, &best) = cell
+            .measured
+            .iter()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .expect("a cell has measured geometries");
+        let regret = time / best;
+        worst = worst.max(regret);
+        if regret > MEASURED_REGRET_BOUND_GFX1151 {
+            failures.push(format!(
+                "{}: planned {planned:?} {time:.1} us is {regret:.3} of the fastest {fastest:?} {best:.1} us, over the bound {MEASURED_REGRET_BOUND_GFX1151}",
+                cell.name
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(
+        worst > MEASURED_REGRET_BOUND_GFX1151 - 0.01,
+        "the bound {MEASURED_REGRET_BOUND_GFX1151} is not the worst achieved ({worst:.4}) rounded up to 0.01"
     );
 }

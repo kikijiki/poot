@@ -73,8 +73,8 @@ pub use request::{
     Workgroup, fold_groups, generate, index_bound, packed_threads, serialized_schedule,
 };
 pub use scan::{
-    DELTA_CHUNK_MIN_LDS_BYTES, DELTA_CHUNK_MIN_WORKGROUP, DELTA_CHUNK_SIZE, DeltaChunkSpec,
-    DeltaChunkStage, ScanKernel, ScanSpec, TriMask,
+    DELTA_CHUNK_MAX_DIM, DELTA_CHUNK_MIN_LDS_BYTES, DELTA_CHUNK_MIN_WORKGROUP, DELTA_CHUNK_SIZE,
+    DeltaChunkSpec, DeltaChunkStage, ScanKernel, ScanSpec, TriMask,
 };
 pub use stable_rank::StableRankSpec;
 

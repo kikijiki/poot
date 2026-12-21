@@ -17,8 +17,8 @@
 //! transposed into a fragment tile.
 
 use poot_kernel_ir::{
-    AsyncCopyCache, BasicBlock, BinOp, BlockId, Body, IndexAxis, Local, LocalDecl, Operand, Place,
-    Rvalue, Statement, Terminator, Ty,
+    AsyncCopyCache, BasicBlock, BinOp, BlockId, Body, Constant, IndexAxis, Local, LocalDecl,
+    Operand, Place, Rvalue, Statement, Terminator, Ty,
 };
 
 use super::epilogue::BoundEpilogue;
@@ -44,8 +44,8 @@ pub(crate) use layout::{TiledExtents, TiledLaunch};
 use staging::{StagedWrite, stage_round, write_staged};
 
 /// The CFG [`tiled_body`] builds: the `GroupX`, `GroupY` and `LocalX` reads, the setup block, the pipelined `K`
-/// loop (its prologue and first multiply, then per round: use, write, issue, multiply), the drain (an `Opaque`
-/// fragment's spill and barrier) and the finish (the element read), and then the store chain.
+/// loop (prologue, prefetch check, issue, dot, WAR barrier, decode+write), the drain (an `Opaque` fragment's
+/// spill and barrier) and the finish (the element read), and then the store chain.
 const GROUP_Y: u32 = 1;
 const LANE: u32 = 2;
 const SETUP: u32 = 3;
@@ -55,10 +55,17 @@ const USE: u32 = 6;
 const WRITE: u32 = 7;
 const ISSUE: u32 = 8;
 const MULTIPLY: u32 = 9;
+const SINGLE_PREFETCH_CHECK: u32 = 5;
+const SINGLE_ISSUE: u32 = 6;
+const SINGLE_DOT: u32 = 7;
+const SINGLE_WAR: u32 = 8;
+const SINGLE_WRITE: u32 = 9;
 /// Blocks emitted by the software-pipelined `StagePipeline::Single` loop (`PROLOGUE..10`).
 const SINGLE_PIPELINE_BLOCKS: u32 = 6;
-/// Blocks emitted by the 2-stage `StagePipeline::DoubleAsync` ring (`PROLOGUE..15`).
+/// Blocks emitted by the pure 2-stage `StagePipeline::DoubleAsync` ring (`PROLOGUE..15`).
 const ASYNC_PIPELINE_BLOCKS: u32 = 11;
+/// Blocks emitted by the hybrid 2-stage `StagePipeline::DoubleAsync` ring (`PROLOGUE..17`).
+const ASYNC_HYBRID_PIPELINE_BLOCKS: u32 = 13;
 
 /// The metadata words every [`tiled_body`] reads, in order. A grouped body ([`GroupedRows`]) reads its expert count
 /// from a word of its own past these; a Split-K non-grouped body (`launch.split_k > 1`) reads its K-slice count
@@ -233,8 +240,28 @@ pub(crate) fn tiled_body(
     // fragment lane reading its row) spread over the banks.
     let [a_tile, b_tile] = shape.tiles();
     let lane_count = shape.lane_count();
+    let (edge_m, edge_n) = micro.output_tile(owners.0, owners.1);
+    let a_async = if launch.is_double_async()
+        && matches!(micro, MicroTile::Fragment(f) if read.activation_stored == Some(f.dtype))
+    {
+        async_copy_width(launch.extents_k, edge_m, shape.depth, lane_count)
+    } else {
+        None
+    };
+    let b_async = if launch.is_double_async()
+        && matches!(weight, TiledWeight::PackedWords { .. })
+        && matches!(micro, MicroTile::Fragment(f) if read.weight_stored == Some(f.dtype))
+    {
+        async_copy_width(launch.extents_k, edge_n, shape.depth, lane_count)
+    } else {
+        None
+    };
     let pipeline_blocks = if launch.is_double_async() {
-        ASYNC_PIPELINE_BLOCKS
+        if a_async.is_some() != b_async.is_some() {
+            ASYNC_HYBRID_PIPELINE_BLOCKS
+        } else {
+            ASYNC_PIPELINE_BLOCKS
+        }
     } else {
         SINGLE_PIPELINE_BLOCKS
     };
@@ -285,27 +312,10 @@ pub(crate) fn tiled_body(
     let row_map = grouped_tile.map(|tile| (tile.groups, tile.last_position));
 
     let lanes = LaneSlots { l, launch, b_slab };
-    let (edge_m, edge_n) = micro.output_tile(owners.0, owners.1);
     let b_word_offset = if launch.uses_shared_pool() {
         a_tile.len / 2
     } else {
         0
-    };
-
-    let a_async = if launch.is_double_async()
-        && matches!(micro, MicroTile::Fragment(f) if read.activation_stored == Some(f.dtype))
-    {
-        async_copy_width(launch.extents_k, edge_m, shape.depth, lane_count)
-    } else {
-        None
-    };
-    let b_async = if launch.is_double_async()
-        && matches!(weight, TiledWeight::PackedWords { .. })
-        && matches!(micro, MicroTile::Fragment(f) if read.weight_stored == Some(f.dtype))
-    {
-        async_copy_width(launch.extents_k, edge_n, shape.depth, lane_count)
-    } else {
-        None
     };
 
     let a_runs = if a_async.is_none() {
@@ -314,6 +324,7 @@ pub(crate) fn tiled_body(
             lanes,
             a_tile,
             0,
+            launch.a_stage_run(read.activation_stored.is_some()),
             RunSource {
                 edge: edge_m,
                 base: tile.row_base,
@@ -333,6 +344,7 @@ pub(crate) fn tiled_body(
                 lanes,
                 b_tile,
                 b_word_offset,
+                launch.b_stage_run(read.weight_stored.is_some()),
                 RunSource {
                     edge: edge_n,
                     base: tile.col_base,
@@ -943,6 +955,7 @@ fn emit_run_slots(
     lanes: LaneSlots,
     staged: StagedTile,
     word_offset: usize,
+    stage_run: usize,
     from: RunSource,
 ) -> Vec<StagedSlot> {
     let LaneSlots { l, launch, .. } = lanes;
@@ -955,10 +968,11 @@ fn emit_run_slots(
         row_map,
     } = from;
     let StagedTile { major, stride, .. } = staged;
-    let (stage_run, lane_count) = (launch.stage_run(), launch.shape.lane_count());
-    let runs_per_row = launch.runs_per_row();
+    let lane_count = launch.shape.lane_count();
+    let runs_per_row = launch.shape.depth / stage_run;
+    let slot_count = edge * runs_per_row / lane_count;
     let packed_lds = launch.packed_lds();
-    (0..launch.slots(edge))
+    (0..slot_count)
         .map(|q| {
             let r = bin(setup, Ty::Usize, BinOp::Add, copy(l), cu(q * lane_count));
             let k_chunk = bin(setup, Ty::Usize, BinOp::Rem, copy(r), cu(runs_per_row));
@@ -1244,20 +1258,11 @@ impl Dot<'_> {
 
 /// The software-pipelined `K` loop, blocks [`PROLOGUE`] to [`MULTIPLY`]; `kt` is the round being multiplied.
 ///
-/// A round's staging is split into the part that issues its loads (and the address arithmetic they read) and the
-/// part that turns the loaded values into staged ones (decode, rounding, narrowing) ([`split_reads`]). Round
-/// `kt + 1`'s loads are issued, a scheduling boundary keeps them ahead of the multiplies, round `kt` is multiplied
-/// from the tiles, and only then are the loaded values used, at the top of the loop header (the use block), a
-/// block with two predecessors (the first multiply and the back edge): no compiler pass sinks a load into it or
-/// hoists its arithmetic above the multiplies, so the loads are in flight during them whatever the target's
-/// scheduler does with the boundary.
-///
-/// The prologue stages round 0 and makes it visible; the first multiply issues round 1 and multiplies round 0.
-/// Per round: the use block turns round `kt + 1`'s loaded values into staged ones and waits for every wave to
-/// have read round `kt`; the write block stores round `kt + 1` and steps `kt` to it, and a barrier makes it
-/// visible; the issue block issues the next round's loads; the multiply block multiplies round `kt` and leaves
-/// when no next round exists. Two barriers per round. The last round's loads re-read the clamped tail, which
-/// every round may read, and are not used.
+/// On `Declared(NvptxM16N8K16)` (where `Statement::SchedulingBoundary` is a no-op and LLVM `opt -O2` sinks
+/// global loads out of the unguarded `FIRST_MULTIPLY`/`MULTIPLY` blocks into `USE` past `mma.sync`), delegates
+/// to [`emit_guarded_single_pipeline`] so global loads stay ahead of the multiplies. On all other targets
+/// (`Rdna3`, `Opaque`, `Scalar`), uses the branch-free 6-block pipeline (`PROLOGUE..MULTIPLY`) backed by
+/// `Statement::SchedulingBoundary`.
 fn emit_pipeline(
     al: &mut Alloc,
     rounds: &Rounds,
@@ -1266,6 +1271,13 @@ fn emit_pipeline(
     kt: Local,
     loop_done: u32,
 ) -> Vec<BasicBlock> {
+    if matches!(
+        rounds.launch.shape.micro,
+        MicroTile::Fragment(tile)
+            if tile.layout == poot_target::FragmentLayout::Declared(poot_target::LaneMap::NvptxM16N8K16)
+    ) {
+        return emit_guarded_single_pipeline(al, rounds, weight, dot, kt, loop_done);
+    }
     let kt_end = rounds.tile.split.map_or(rounds.tile.kt_count, |s| s.k_end);
     // The round whose loads are in flight: `kt + 1`, set where they are issued.
     let ahead = al.add(Ty::Usize, true);
@@ -1324,6 +1336,92 @@ fn emit_pipeline(
         write_block,
         issue_block,
         multiply_block,
+    ]
+}
+
+/// Guarded-issue 6-block `StagePipeline::Single` loop for NVPTX `Declared(NvptxM16N8K16)`: `SINGLE_PREFETCH_CHECK`
+/// guards `ahead = kt + 1 < kt_end` so `SINGLE_ISSUE` issues the next round's loads ahead of `SINGLE_DOT` and
+/// `SINGLE_WAR` (`bar.sync`) separates `SINGLE_ISSUE` from `SINGLE_WRITE` (`consume` + `write_staged`),
+/// preventing LLVM `opt -O2` from sinking global loads past `mma.sync`.
+fn emit_guarded_single_pipeline(
+    al: &mut Alloc,
+    rounds: &Rounds,
+    weight: &mut TiledWeight<'_>,
+    dot: &mut Dot<'_>,
+    kt: Local,
+    loop_done: u32,
+) -> Vec<BasicBlock> {
+    let kt_end = rounds.tile.split.map_or(rounds.tile.kt_count, |s| s.k_end);
+    let ahead = al.add(Ty::Usize, true);
+    let has_next = al.add(Ty::Bool, true);
+    let mut staged_e = Emit::new(al);
+    let writes = stage_round(rounds, weight, &mut staged_e, ahead);
+    let (issue, consume) = split_reads_for_pipeline(staged_e.take());
+    let init_crossing = zero_init_crossing_locals(al, &issue, &consume, &writes);
+
+    let mut prologue_e = Emit::new(al);
+    for stmt in init_crossing {
+        prologue_e.push(stmt);
+    }
+    let first = stage_round(rounds, weight, &mut prologue_e, kt);
+    write_staged(&mut prologue_e, &first);
+    let prologue = BasicBlock {
+        statements: prologue_e.take(),
+        terminator: barrier(SINGLE_PREFETCH_CHECK),
+    };
+
+    let prefetch_check = {
+        let mut e = Emit::new(al);
+        let next = bin(&mut e, Ty::Usize, BinOp::Add, copy(kt), cu(1));
+        e.assign(Place::local(ahead), Rvalue::Use(copy(next)));
+        let more = bin(&mut e, Ty::Bool, BinOp::Lt, copy(ahead), copy(kt_end));
+        e.assign(Place::local(has_next), Rvalue::Use(copy(more)));
+        BasicBlock {
+            statements: e.take(),
+            terminator: guard(has_next, SINGLE_DOT, SINGLE_ISSUE),
+        }
+    };
+
+    let issue_block = BasicBlock {
+        statements: issue,
+        terminator: goto(SINGLE_DOT),
+    };
+
+    let dot_block = {
+        let mut e = Emit::new(al);
+        e.push(Statement::SchedulingBoundary);
+        dot.emit(&mut e);
+        BasicBlock {
+            statements: e.take(),
+            terminator: guard(has_next, loop_done, SINGLE_WAR),
+        }
+    };
+
+    let war_block = BasicBlock {
+        statements: vec![],
+        terminator: barrier(SINGLE_WRITE),
+    };
+
+    let write_block = {
+        let mut e = Emit::new(al);
+        for stmt in consume {
+            e.push(stmt);
+        }
+        write_staged(&mut e, &writes);
+        e.assign(Place::local(kt), Rvalue::Use(copy(ahead)));
+        BasicBlock {
+            statements: e.take(),
+            terminator: barrier(SINGLE_PREFETCH_CHECK),
+        }
+    };
+
+    vec![
+        prologue,
+        prefetch_check,
+        issue_block,
+        dot_block,
+        war_block,
+        write_block,
     ]
 }
 
@@ -1496,6 +1594,198 @@ pub(crate) fn split_reads(statements: Vec<Statement>) -> (Vec<Statement>, Vec<St
         }
     }
     (issue, consume)
+}
+
+/// Like [`split_reads`], but only moves global memory loads and their transitive backward address-calculation
+/// slice into `issue`. Pure post-load work such as LDS write-slot offsets (`lds_idx + p`) and `VectorExtract`
+/// stay in `consume` so LDS slots do not cross the guarded issue diamond via PHI nodes (keeping shared-memory
+/// stores vectorized) and `Ty::Vec` loads stay packed in vector registers across `dot` (e.g. `<4 x half>`
+/// legalizes to two 32-bit `half2` registers on NVPTX instead of four 16-bit registers).
+pub(super) fn split_reads_for_pipeline(
+    statements: Vec<Statement>,
+) -> (Vec<Statement>, Vec<Statement>) {
+    use std::collections::{HashMap, HashSet};
+    let n = statements.len();
+    let mut can_issue = vec![false; n];
+    let mut is_load_root = vec![false; n];
+    let mut def_at: HashMap<Local, usize> = HashMap::new();
+    let mut loaded: HashSet<Local> = HashSet::new();
+    let mut kept: HashSet<Local> = HashSet::new();
+    for (i, statement) in statements.iter().enumerate() {
+        let mut redefines_kept = false;
+        statement.for_each_def(|l| redefines_kept |= kept.contains(&l));
+        let mut reads_loaded = false;
+        statement.for_each_read(|l| reads_loaded |= loaded.contains(&l));
+        let read = match statement {
+            Statement::Assign(place, rvalue) if place.projection.is_empty() => reads_memory(rvalue),
+            _ => None,
+        };
+        match read {
+            Some(loads) if !reads_loaded && !redefines_kept => {
+                if loads {
+                    statement.for_each_def(|l| {
+                        loaded.insert(l);
+                    });
+                    is_load_root[i] = true;
+                }
+                statement.for_each_def(|l| {
+                    def_at.insert(l, i);
+                });
+                can_issue[i] = true;
+            }
+            _ => {
+                statement.for_each_def(|l| {
+                    loaded.insert(l);
+                    kept.insert(l);
+                });
+                statement.for_each_read(|l| {
+                    kept.insert(l);
+                });
+            }
+        }
+    }
+
+    // Keep in `issue` only load roots and the transitive backward slice of locals they read.
+    let mut needed = is_load_root;
+    let mut issued_defs: HashSet<Local> = HashSet::new();
+    for i in (0..n).rev() {
+        if !needed[i] {
+            continue;
+        }
+        statements[i].for_each_read(|l| {
+            if let Some(&j) = def_at.get(&l)
+                && j < i
+                && can_issue[j]
+            {
+                needed[j] = true;
+            }
+        });
+        statements[i].for_each_def(|l| {
+            issued_defs.insert(l);
+        });
+    }
+    // Preserve order if a non-needed eligible statement reads a local redefined later by an issued statement
+    // (defensive for any non-SSA input).
+    for i in (0..n).rev() {
+        if needed[i] || !can_issue[i] {
+            continue;
+        }
+        let mut reads_redefined = false;
+        statements[i].for_each_read(|l| reads_redefined |= issued_defs.contains(&l));
+        if reads_redefined {
+            needed[i] = true;
+            statements[i].for_each_def(|l| {
+                issued_defs.insert(l);
+            });
+        }
+    }
+
+    let (mut issue, mut consume) = (Vec::new(), Vec::new());
+    for (i, statement) in statements.into_iter().enumerate() {
+        if needed[i] {
+            issue.push(statement);
+        } else {
+            consume.push(statement);
+        }
+    }
+    (issue, consume)
+}
+
+/// Mark every local defined in `issue` and read in `consume` or `writes` as mutable, and return deterministic
+/// zero-initialization statements for a dominating prologue block so the guarded issue diamond stays valid
+/// under both SSA `mem2reg` and `poot_kernel_ir::interp`.
+pub(super) fn zero_init_crossing_locals(
+    al: &mut Alloc,
+    issue: &[Statement],
+    consume: &[Statement],
+    writes: &[StagedWrite],
+) -> Vec<Statement> {
+    use std::collections::HashSet;
+    let mut defined: HashSet<Local> = HashSet::new();
+    for stmt in issue {
+        stmt.for_each_def(|l| {
+            defined.insert(l);
+        });
+    }
+    let mut crossing_set: HashSet<Local> = HashSet::new();
+    let mut crossing: Vec<Local> = Vec::new();
+    let mut record = |l: Local| {
+        if defined.contains(&l) && crossing_set.insert(l) {
+            crossing.push(l);
+        }
+    };
+    for stmt in consume {
+        stmt.for_each_read(&mut record);
+    }
+    for &(_, slot, val) in writes {
+        record(slot);
+        record(val);
+    }
+    let mut inits = Vec::with_capacity(crossing.len());
+    for l in crossing {
+        let ty = {
+            let decl = &mut al.locals[l.index as usize];
+            decl.mutable = true;
+            decl.ty.clone()
+        };
+        let rvalue = match ty {
+            Ty::Bool => Rvalue::Use(Operand::Const(Constant::Bool(false))),
+            Ty::Usize => Rvalue::Use(Operand::Const(Constant::Usize(0))),
+            Ty::I32 => Rvalue::Use(Operand::Const(Constant::I32(0))),
+            Ty::U32 => Rvalue::Use(Operand::Const(Constant::U32(0))),
+            Ty::F32 => Rvalue::Use(Operand::Const(Constant::F32(0.0))),
+            Ty::F64 => Rvalue::Use(Operand::Const(Constant::F64(0.0))),
+            Ty::F16 => Rvalue::FromLowBits {
+                to: Ty::F16,
+                operand: Operand::Const(Constant::U32(0)),
+            },
+            Ty::BF16 => Rvalue::FromLowBits {
+                to: Ty::BF16,
+                operand: Operand::Const(Constant::U32(0)),
+            },
+            Ty::Vec { elem, .. } => {
+                let zero_op = match *elem {
+                    Ty::Bool => Operand::Const(Constant::Bool(false)),
+                    Ty::Usize => Operand::Const(Constant::Usize(0)),
+                    Ty::I32 => Operand::Const(Constant::I32(0)),
+                    Ty::U32 => Operand::Const(Constant::U32(0)),
+                    Ty::F32 => Operand::Const(Constant::F32(0.0)),
+                    Ty::F64 => Operand::Const(Constant::F64(0.0)),
+                    Ty::F16 => {
+                        let tmp = al.add(Ty::F16, false);
+                        inits.push(Statement::Assign(
+                            Place::local(tmp),
+                            Rvalue::FromLowBits {
+                                to: Ty::F16,
+                                operand: Operand::Const(Constant::U32(0)),
+                            },
+                        ));
+                        copy(tmp)
+                    }
+                    Ty::BF16 => {
+                        let tmp = al.add(Ty::BF16, false);
+                        inits.push(Statement::Assign(
+                            Place::local(tmp),
+                            Rvalue::FromLowBits {
+                                to: Ty::BF16,
+                                operand: Operand::Const(Constant::U32(0)),
+                            },
+                        ));
+                        copy(tmp)
+                    }
+                    other => unreachable!(
+                        "pipeline crossing vector element must be scalar, got {other:?}"
+                    ),
+                };
+                Rvalue::VectorSplat(zero_op)
+            }
+            other => {
+                unreachable!("pipeline crossing local must be scalar or vector, got {other:?}")
+            }
+        };
+        inits.push(Statement::Assign(Place::local(l), rvalue));
+    }
+    inits
 }
 
 /// The 32-bit registers the reads of `statements` hold until the rest of them runs (POOT-1505): split as a pipelined

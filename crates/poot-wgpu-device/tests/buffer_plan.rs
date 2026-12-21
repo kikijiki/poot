@@ -304,6 +304,71 @@ fn an_over_length_dispatch_is_refused_by_the_engine_on_wgpu() {
     poot_executor_parity::dispatch_length::over_length_dispatch_is_refused(device);
 }
 
+/// POOT-1070: wgpu offers no cross-workgroup forward-progress guarantee (ADR-0034, spec POOT-1069),
+/// so `WgpuDevice` reports `CooperativeLaunch::Unsupported` and refuses both
+/// `cooperative_grid_limit` and `dispatch_cooperative` with `CooperativeError::Unsupported`.
+///
+/// Mutation: report `CooperativeLaunch::Supported` in `poot-wgpu-runtime` or override
+/// `WgpuDevice::dispatch_cooperative` to accept; these assertions go red.
+#[test]
+fn cooperative_launch_is_unsupported_on_wgpu() {
+    let Some(mut device) = require_wgpu() else {
+        return;
+    };
+    assert_eq!(
+        device.cooperative_launch(),
+        poot_target::CooperativeLaunch::Unsupported
+    );
+    let body = poot_kernel_ir::fixtures::add_kernel();
+    let artifact = poot_codegen::KernelCache::open(poot_codegen::CodegenTarget::SpirvVulkan)
+        .load_or_compile(
+            &body,
+            poot_graph_plan::CompileLimits::STANDARD.max_artifact_bytes,
+        )
+        .expect("add compiles to SPIR-V");
+    let compiled = poot_codegen::kernel_handle(&body, &artifact).expect("kernel handle");
+    let kernel = device.load_kernel("poot1070_add", compiled).unwrap();
+    assert!(matches!(
+        device.cooperative_grid_limit(&kernel, [64, 1, 1]),
+        Err(poot_executor::CooperativeError::Unsupported { backend: "wgpu" })
+    ));
+    let a = device
+        .allocate(BufferRole::Input, BufferStorage::f32(), 4)
+        .unwrap();
+    let b = device
+        .allocate(BufferRole::Input, BufferStorage::f32(), 4)
+        .unwrap();
+    let out = device
+        .allocate(BufferRole::Output, BufferStorage::f32(), 4)
+        .unwrap();
+    let refused = device.dispatch_cooperative(poot_executor::CooperativeDispatch {
+        kernel: &kernel,
+        inputs: &[
+            Arg {
+                buffer: &a,
+                offset: 0,
+                elems: 4,
+            },
+            Arg {
+                buffer: &b,
+                offset: 0,
+                elems: 4,
+            },
+        ],
+        output: Arg {
+            buffer: &out,
+            offset: 0,
+            elems: 4,
+        },
+        grid: [1, 1, 1],
+        workgroup: [4, 1, 1],
+    });
+    assert!(matches!(
+        refused,
+        Err(poot_executor::CooperativeError::Unsupported { backend: "wgpu" })
+    ));
+}
+
 /// POOT-1450: an untyped arena slot reaches a kernel only through a typed view its bytes admit, on real wgpu
 /// (`poot_executor_parity::view_probe`). Mutations: `BufferStorage::view_elems` admits any view of a typed buffer;
 /// drop its whole-elements check; `WgpuBuffer::view` keeps the allocation's storage.

@@ -420,6 +420,7 @@ struct Recurrence {
     eps: f32,
     chunk: usize,
     output_gate: OutputGate,
+    emit_positions: bool,
 }
 
 /// The recurrence and the gated norm over the conv's SiLU output.
@@ -435,7 +436,7 @@ fn gdn_scan(
     inputs: ScanInputs,
     state: Traced,
     recurrence: &Recurrence,
-) -> Result<(Traced, Traced), TraceError> {
+) -> Result<(Traced, Vec<Traced>), TraceError> {
     let ScanInputs {
         conv_out,
         z,
@@ -449,6 +450,7 @@ fn gdn_scan(
         eps,
         chunk,
         output_gate,
+        emit_positions,
     } = *recurrence;
     let d = &d;
     let shape = b.aval(conv_out)?.shape;
@@ -473,10 +475,6 @@ fn gdn_scan(
     let g = heads_first(b, g, hv, 1)?;
     let beta = heads_first(b, beta, hv, 1)?;
 
-    // The chunk is a power of two (the triangular inverse doubles); a prompt shorter than it runs one chunk
-    // of the next power of two and the op zero-pads the tail. A single token is the length-1 scan: decode and
-    // prefill are one recurrence definition, one kernel.
-    let c = chunk.min(t.next_power_of_two());
     // One row is already `[1, heads, ..]`: only several rows fold.
     let fold = |y: Traced| {
         if rows == 1 {
@@ -486,29 +484,70 @@ fn gdn_scan(
         shape.splice(0..2, [1, rows * hv]);
         Ok::<_, TraceError>(b.reshape(y, shape)?)
     };
-    let ScanResult {
-        y: o, s_out: next, ..
-    } = b.scan(
-        ScanAttrs {
-            family: ScanFamily::DeltaRule,
-            chunk: c,
-        },
-        &[
-            fold(q)?,
-            fold(k)?,
-            fold(v)?,
-            fold(g)?,
-            fold(beta)?,
-            fold(state)?,
-        ],
-    )?;
-    let (o, next) = if rows == 1 {
-        (o, next)
+    let unfold_state = |s: Traced| -> Result<Traced, TraceError> {
+        if rows == 1 {
+            Ok(s)
+        } else {
+            Ok(b.reshape(s, vec![rows, hv, hd, hd])?)
+        }
+    };
+    let (o, states) = if emit_positions {
+        let (q_f, k_f, v_f) = (fold(q)?, fold(k)?, fold(v)?);
+        let (g_f, beta_f) = (fold(g)?, fold(beta)?);
+        let mut cur_s = fold(state)?;
+        let mut o_parts = Vec::with_capacity(t);
+        let mut states = Vec::with_capacity(t);
+        for pos in 0..t {
+            let at = |y: Traced| b.slice(y, 2, pos, pos + 1);
+            let ScanResult {
+                y: o_pos,
+                s_out: next_s,
+                ..
+            } = b.scan(
+                ScanAttrs {
+                    family: ScanFamily::DeltaRule,
+                    chunk: 1,
+                },
+                &[at(q_f)?, at(k_f)?, at(v_f)?, at(g_f)?, at(beta_f)?, cur_s],
+            )?;
+            cur_s = next_s;
+            o_parts.push(o_pos);
+            states.push(unfold_state(next_s)?);
+        }
+        let o_joined = b.concat(2, &o_parts)?;
+        let o = if rows == 1 {
+            o_joined
+        } else {
+            b.reshape(o_joined, vec![rows, hv, t, hd])?
+        };
+        (o, states)
     } else {
-        (
-            b.reshape(o, vec![rows, hv, t, hd])?,
-            b.reshape(next, vec![rows, hv, hd, hd])?,
-        )
+        // The chunk is a power of two (the triangular inverse doubles); a prompt shorter than it runs one chunk
+        // of the next power of two and the op zero-pads the tail. A single token is the length-1 scan: decode and
+        // prefill are one recurrence definition, one kernel.
+        let c = chunk.min(t.next_power_of_two());
+        let ScanResult {
+            y: o, s_out: next, ..
+        } = b.scan(
+            ScanAttrs {
+                family: ScanFamily::DeltaRule,
+                chunk: c,
+            },
+            &[
+                fold(q)?,
+                fold(k)?,
+                fold(v)?,
+                fold(g)?,
+                fold(beta)?,
+                fold(state)?,
+            ],
+        )?;
+        let o = if rows == 1 {
+            o
+        } else {
+            b.reshape(o, vec![rows, hv, t, hd])?
+        };
+        (o, vec![unfold_state(next)?])
     };
 
     let normed = ops::rmsnorm(b, o, norm_scale, eps)?;
@@ -518,7 +557,7 @@ fn gdn_scan(
         b.transpose(gated, vec![0, 2, 1, 3])?,
         vec![rows, t, value_dim],
     )?;
-    Ok((flat, next))
+    Ok((flat, states))
 }
 
 /// The mixer over `x` (`[rows, tokens, width]`) at layer `layer`: `[rows, tokens, width]`. The
@@ -561,7 +600,8 @@ pub fn gdn(
         DType::F32,
         &[d.value_heads, d.head_dim, d.head_dim],
     )?;
-    let (mixed, next) = gdn_scan(
+    let emit_positions = step.emits_recurrent();
+    let (mixed, states) = gdn_scan(
         b,
         ScanInputs {
             conv_out: ops::silu(b, conv)?,
@@ -577,9 +617,14 @@ pub fn gdn(
             eps: p.norm.eps(),
             chunk: p.chunk,
             output_gate: p.output_gate,
+            emit_positions,
         },
     )?;
-    step.carry_recurrent(b, state, next)?;
+    if emit_positions {
+        step.carry_recurrent_positions(b, state, &states)?;
+    } else {
+        step.carry_recurrent(b, state, states[0])?;
+    }
     linear(b, mixed, &w.out, None)
 }
 

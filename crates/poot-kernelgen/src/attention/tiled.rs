@@ -55,7 +55,10 @@ use poot_kernel_ir::{
     BinOp, Body, Constant, IndexAxis, Local, Operand, Place, Rvalue, Ty, Unrolling,
 };
 
-use self::async_ring::emit_double_async_walk;
+use self::async_ring::{
+    WarpSoftmaxState, emit_double_async_walk, emit_single_warp_softmax_walk, fast_weight,
+    row_inv_sum, safe_max, stage_p_elements,
+};
 pub(super) use self::layout::lds_bytes;
 use self::layout::{
     ALPHA_ARRAY, L_ARRAY, M_ARRAY, NEW_M_ARRAY, QTile, RED_ARRAY, StagedTiles, TiledLayout,
@@ -121,18 +124,6 @@ fn non_negative_index(e: &mut Emit, buf: Local, at: Local) -> Local {
             operand: op(at_least_zero),
         },
     )
-}
-
-/// The softmax weight of score `s` under the row maximum `m`: `exp(s - m)`, exactly 0 for a `-inf` score (whose
-/// row maximum may itself be `-inf`).
-fn weight(e: &mut Emit, s: Local, m: Local) -> Local {
-    let below = bin(e, Ty::F32, BinOp::Sub, op(s), op(m));
-    let w = e.let_(
-        Ty::F32,
-        Rvalue::MathUnary(poot_kernel_ir::MathOp::Exp, op(below)),
-    );
-    let hidden = bin(e, Ty::Bool, BinOp::Eq, op(s), f32c(f32::NEG_INFINITY));
-    select(e, Ty::F32, hidden, f32c(0.0), op(w))
 }
 
 /// Row `row`'s running maximum before and after this block: `m` from workgroup memory, and `max(m, ..)` of the
@@ -230,6 +221,9 @@ fn product(
         count(c, cu(0), whole, trip, |c, s0| {
             c.emit(|e| {
                 for u in 0..trip {
+                    if u > 0 {
+                        e.push(poot_kernel_ir::Statement::SchedulingBoundary);
+                    }
                     let step = un(e, BinOp::Add, s0, u);
                     let k = un(e, BinOp::Mul, step, kappa);
                     micro.step_at(e, g, acc, a, b, k);
@@ -239,6 +233,9 @@ fn product(
     }
     c.emit(|e| {
         for step in whole..steps {
+            if step > whole {
+                e.push(poot_kernel_ir::Statement::SchedulingBoundary);
+            }
             micro.step(e, g, acc, a, b, step * kappa);
         }
     });
@@ -288,7 +285,13 @@ fn product_offset(
 fn trip_steps(micro: MicroTile) -> usize {
     match micro {
         MicroTile::Scalar { .. } => UNROLL,
-        MicroTile::Fragment(_) => micro.block_k() / micro.kappa(),
+        MicroTile::Fragment(tile) => {
+            if tile.rows + tile.cols >= 8 {
+                1
+            } else {
+                micro.block_k() / micro.kappa()
+            }
+        }
     }
 }
 
@@ -337,7 +340,11 @@ pub(super) fn tiled_body(
         selected: _,
         packed_q: _,
         packed_kv: _,
+        packed_p: _,
         packed_v: _,
+        warp_row_softmax,
+        async_v: _,
+        single_pipelined_v: _,
         pipeline: _,
     } = layout;
     let AttentionSpec {
@@ -434,10 +441,18 @@ pub(super) fn tiled_body(
     let in_range = c.bin(Ty::Bool, BinOp::Lt, op(place), cu(rows.len()));
 
     c.if_then(in_range, |c| {
-        // The row group `((b * hkv) + kv_head) * blocks_per_head + block`.
+        // The row group `((b * hkv) + kv_head) * blocks_per_head + block`. Under a causal mask, blocks
+        // within each `(b, kv_head)` run longest-walk first (`blocks_per_head - 1` down to `0`) so
+        // heavy query tiles launch first and short prefix tiles pack the dispatch tail cleanly.
         let (tile, kv_head) = c.emit(|e| {
             let g = un(e, BinOp::Add, place, rows.start);
-            let block = un(e, BinOp::Rem, g, blocks_per_head);
+            let raw_block = un(e, BinOp::Rem, g, blocks_per_head);
+            let block = if matches!(mask_kind, MaskKind::Causal { .. }) && blocks_per_head > 1 {
+                let last_block = e.let_(Ty::Usize, Rvalue::Use(cu(blocks_per_head - 1)));
+                uu(e, BinOp::Sub, last_block, raw_block)
+            } else {
+                raw_block
+            };
             let by_head = un(e, BinOp::Div, g, blocks_per_head);
             let kv_head = un(e, BinOp::Rem, by_head, hkv);
             let b = un(e, BinOp::Div, by_head, hkv);
@@ -489,22 +504,25 @@ pub(super) fn tiled_body(
                 },
             );
         }
-        // Each row's running state: empty, or the head's sink logit with its unit mass.
-        count(c, op(lane), tile_rows, lanes, |c, r| {
-            c.emit(|e| {
-                let (m0, l0) = match sinks {
-                    None => (f32c(f32::NEG_INFINITY), f32c(0.0)),
-                    Some(sinks) => {
-                        let h = tile.head(e, r);
-                        let logit =
-                            e.let_(Ty::F32, Rvalue::Use(crate::helpers::copy(elem(sinks, h))));
-                        (op(logit), f32c(1.0))
-                    }
-                };
-                e.write_lds(M_ARRAY, op(r), m0);
-                e.write_lds(L_ARRAY, op(r), l0);
+        // Each row's running state: empty, or the head's sink logit with its unit mass (held in
+        // registers under `warp_row_softmax`, or in `M_ARRAY` / `L_ARRAY` otherwise).
+        if !warp_row_softmax {
+            count(c, op(lane), tile_rows, lanes, |c, r| {
+                c.emit(|e| {
+                    let (m0, l0) = match sinks {
+                        None => (f32c(f32::NEG_INFINITY), f32c(0.0)),
+                        Some(sinks) => {
+                            let h = tile.head(e, r);
+                            let logit =
+                                e.let_(Ty::F32, Rvalue::Use(crate::helpers::copy(elem(sinks, h))));
+                            (op(logit), f32c(1.0))
+                        }
+                    };
+                    e.write_lds(M_ARRAY, op(r), m0);
+                    e.write_lds(L_ARRAY, op(r), l0);
+                });
             });
-        });
+        }
 
         let selection = match (mask_kind, block_pos, layout.cand_array()) {
             (MaskKind::Blocks { ratio, k }, Some(pos), Some(cand_array)) => Some(
@@ -514,6 +532,8 @@ pub(super) fn tiled_body(
         };
         let keys = key_range(c, (tile, mask, len), (mask_kind, lk, bc));
         let (gs, go) = c.emit(|e| (score_grid.geometry(e, lane), out_grid.geometry(e, lane)));
+        let mut warp_softmax =
+            warp_row_softmax.then(|| WarpSoftmaxState::init(c, &gs, tile, sinks));
         // A held Q is staged through the key/value array a chunk of channels at a time, each wave loading its A
         // fragments of the chunk's depth steps before the next chunk overwrites it.
         let held = match tiles.q {
@@ -644,7 +664,9 @@ pub(super) fn tiled_body(
             },
         };
         if walk.layout.is_double_async() {
-            emit_double_async_walk(c, &walk, &mut acc_o);
+            emit_double_async_walk(c, &walk, warp_softmax.as_mut(), &mut acc_o);
+        } else if let Some(reg_state) = warp_softmax.as_mut() {
+            emit_single_warp_softmax_walk(c, &walk, reg_state, &mut acc_o);
         } else {
             match selection {
                 None => {
@@ -671,7 +693,7 @@ pub(super) fn tiled_body(
                 }
             }
         }
-        emit_output(c, &walk, acc_o, out);
+        emit_output(c, &walk, warp_softmax.as_ref(), acc_o, out);
     });
 
     let mut body = c.finish(name);
@@ -950,6 +972,66 @@ fn emit_key_block(
     emit_accumulate_output(c, walk, block_keys, acc_o);
 }
 
+/// Stage an unchunked `bc x dk` key block (`k` plus optional `k_shared`) into `tiles.k`.
+fn emit_stage_full_k(c: &mut Cfg, walk: &BlockWalk<'_>, block_keys: BlockKeys) {
+    let AttentionSpec { kv, precision, .. } = *walk.spec;
+    let KeyOperands {
+        k,
+        k_shared,
+        head_dim,
+        shared_dim,
+        ..
+    } = walk.operands;
+    let TiledLayout {
+        bc,
+        lanes,
+        score: score_grid,
+        ..
+    } = walk.layout;
+    let stage = StageKeys {
+        keys: block_keys,
+        key_offset: 0,
+        rows: bc,
+        lane: walk.lane,
+        lanes,
+        kv,
+    };
+    stage.run_tile(
+        c,
+        (k, head_dim, 0, head_dim),
+        StageDest {
+            order: StageOrder::AlongColumns,
+            axes: LdsAxes::DepthIsCol,
+            tile: walk.tiles.k,
+            lds_col_offset: 0,
+        },
+        |e, t| walk.addresses.rows(e, t).0,
+        |e, value| {
+            score_grid
+                .micro
+                .stage_operand(e, precision, kv.fragment(), walk.conversions, value)
+        },
+    );
+    if let Some(k_shared) = k_shared {
+        stage.run_tile(
+            c,
+            (k_shared, shared_dim, 0, shared_dim),
+            StageDest {
+                order: StageOrder::AlongColumns,
+                axes: LdsAxes::DepthIsCol,
+                tile: walk.tiles.k,
+                lds_col_offset: head_dim,
+            },
+            |e, t| walk.addresses.rows(e, t).1,
+            |e, value| {
+                score_grid
+                    .micro
+                    .stage_operand(e, precision, kv.fragment(), walk.conversions, value)
+            },
+        );
+    }
+}
+
 /// Steps 1 & 2: stage `K^T` (in one pass when `k_chunk == dk`, or in `k_chunk`-channel passes) and accumulate
 /// `S = Q K^T` into each lane's score tile, scored, with the additive mask added.
 fn emit_stage_and_score_keys(
@@ -1002,40 +1084,7 @@ fn emit_stage_and_score_keys(
     };
 
     let mut acc_s = if k_chunk == dk {
-        stage.run_tile(
-            c,
-            (k, head_dim, 0, head_dim),
-            StageDest {
-                order: StageOrder::AlongColumns,
-                axes: LdsAxes::DepthIsCol,
-                tile: tiles.k,
-                lds_col_offset: 0,
-            },
-            |e, t| addresses.rows(e, t).0,
-            |e, value| {
-                score_grid
-                    .micro
-                    .stage_operand(e, precision, kv.fragment(), *conversions, value)
-            },
-        );
-        if let Some(k_shared) = k_shared {
-            stage.run_tile(
-                c,
-                (k_shared, shared_dim, 0, shared_dim),
-                StageDest {
-                    order: StageOrder::AlongColumns,
-                    axes: LdsAxes::DepthIsCol,
-                    tile: tiles.k,
-                    lds_col_offset: head_dim,
-                },
-                |e, t| addresses.rows(e, t).1,
-                |e, value| {
-                    score_grid
-                        .micro
-                        .stage_operand(e, precision, kv.fragment(), *conversions, value)
-                },
-            );
-        }
+        emit_stage_full_k(c, walk, block_keys);
         c.barrier();
         let mut acc_s = c.emit(|e| {
             let mut acc = score_grid.micro.accumulator(e.parts().0);
@@ -1289,14 +1338,15 @@ fn emit_weigh_and_stage_values(
     });
     c.barrier();
     c.emit(|e| {
-        let maxima = gs.row_values(e, |e, row| e.read_lds(Ty::F32, NEW_M_ARRAY, op(row)));
-        s.map_rows(e, &maxima, |e, _, m, value| weight(e, value, m));
-        s.stage(e, tiles.p, |e, p| {
-            out_grid
-                .micro
-                .stage_operand(e, precision, None, conversions, p)
+        let maxima = gs.row_values(e, |e, row| {
+            let m = e.read_lds(Ty::F32, NEW_M_ARRAY, op(row));
+            safe_max(e, m)
+        });
+        s.map_rows(e, &maxima, |e, _, m_safe, value| {
+            fast_weight(e, value, m_safe)
         });
         s.row_reduce(e, BinOp::Add).publish(e, gs, RED_ARRAY);
+        stage_p_elements(e, s, tiles.p, out_grid.micro, precision, conversions);
         go.row_values(e, |e, row| e.read_lds(Ty::F32, ALPHA_ARRAY, op(row)))
     })
 }
@@ -1379,7 +1429,13 @@ fn emit_accumulate_output(
 }
 
 /// `O / l`, stored for the real rows (skipping rows padded past `lq` or past `logical_rows`).
-fn emit_output(c: &mut Cfg, walk: &BlockWalk<'_>, acc_o: Acc, out: Local) {
+fn emit_output(
+    c: &mut Cfg,
+    walk: &BlockWalk<'_>,
+    warp_softmax: Option<&WarpSoftmaxState>,
+    acc_o: Acc,
+    out: Local,
+) {
     let AttentionSpec { lq, dv, .. } = *walk.spec;
     let logical_rows = walk.layout.logical_rows;
     let (out_grid, go, scratch, tile) = (walk.layout.out, &walk.go, walk.scratch, walk.tile);
@@ -1389,17 +1445,16 @@ fn emit_output(c: &mut Cfg, walk: &BlockWalk<'_>, acc_o: Acc, out: Local) {
     }
     let selected = walk.selection.is_some();
     let o = c.emit(|e| {
-        let sums = go.row_values(e, |e, row| e.read_lds(Ty::F32, L_ARRAY, op(row)));
+        let inv_sums = match warp_softmax {
+            Some(state) => state.inv_sums(e, go, selected),
+            None => go.row_values(e, |e, row| {
+                let l = e.read_lds(Ty::F32, L_ARRAY, op(row));
+                row_inv_sum(e, l, selected)
+            }),
+        };
         let mut o = out_grid.micro.elements(e, go, acc_o, scratch);
-        o.map_rows(e, &sums, |e, _, l, value| {
-            if selected {
-                let has_mass = bin(e, Ty::Bool, BinOp::Gt, op(l), f32c(0.0));
-                let safe_l = select(e, Ty::F32, has_mass, op(l), f32c(1.0));
-                let quotient = bin(e, Ty::F32, BinOp::Div, op(value), op(safe_l));
-                select(e, Ty::F32, has_mass, op(quotient), f32c(0.0))
-            } else {
-                bin(e, Ty::F32, BinOp::Div, op(value), op(l))
-            }
+        o.map_rows(e, &inv_sums, |e, _, inv_l, value| {
+            bin(e, Ty::F32, BinOp::Mul, op(value), op(inv_l))
         });
         o
     });

@@ -204,6 +204,38 @@ pub enum RocmError {
         /// The runtime entry point that refused.
         op: &'static str,
     },
+    /// Cooperative dispatch was requested on a GPU agent whose HSA driver does not report
+    /// cooperative-queue support (`HSA_AMD_AGENT_INFO_COOPERATIVE_QUEUES` false or zero
+    /// cooperative compute units).
+    #[error("ROCm agent does not support cooperative queues")]
+    CooperativeUnsupported,
+    /// A cooperative dispatch asked for more workgroups than the agent's witnessed co-residency
+    /// capacity for this kernel and workgroup shape (POOT-1070, spec POOT-1069).
+    #[error(
+        "cooperative grid of {requested_blocks} workgroups exceeds witnessed co-residency of \
+         {max_blocks} ({compute_units} CUs * {blocks_per_cu} blocks/CU)"
+    )]
+    CooperativeExceedsCoResidency {
+        /// Total workgroups requested.
+        requested_blocks: u64,
+        /// Maximum co-resident workgroups witnessed by the runtime.
+        max_blocks: u32,
+        /// Cooperative compute units reported by HSA.
+        compute_units: u32,
+        /// Co-resident workgroups per CU for this kernel and workgroup shape.
+        blocks_per_cu: u32,
+    },
+    /// A cooperative grid dimension in workgroups multiplied by its workgroup dimension overflowed
+    /// the 32-bit AQL work-item grid field, or had a zero axis.
+    #[error(
+        "cooperative launch geometry invalid: grid {grid:?} workgroups, workgroup {workgroup:?} threads"
+    )]
+    CooperativeInvalidGeometry {
+        /// Requested grid in workgroups.
+        grid: [u32; 3],
+        /// Requested workgroup in threads.
+        workgroup: [u32; 3],
+    },
 }
 
 /// A pool or region the runtime needs from an agent and did not find.

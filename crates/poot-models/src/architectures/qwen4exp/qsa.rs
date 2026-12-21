@@ -218,11 +218,13 @@ fn block_keys(
             ratio: p.granule,
         },
     )?;
-    let tail_in = b.state_input(
+    let tail_state = step.recurrent_state(
+        b,
         &format!("kv.l{layer}.index_tail"),
-        TensorType::f32(vec![rows, 1, ratio, dim]),
-        StateRole::Recurrent,
+        DType::F32,
+        &[1, ratio, dim],
     )?;
+    let tail_in = tail_state.current();
 
     let raw = b.reshape(linear(b, x, &w.k, None)?, vec![rows, 1, t, dim])?;
     let zeros = b.broadcast(
@@ -241,10 +243,11 @@ fn block_keys(
     let mrope_state = if sectioned {
         let mrope = step.mrope().ok_or(WiringError::SectionedRopeWithoutMrope)?;
         let by_row = b.transpose(b.reshape(mrope, vec![3, rows, t])?, vec![1, 0, 2])?;
-        let tail_pos_in = b.state_input(
+        let tail_pos_state = step.recurrent_state(
+            b,
             &format!("kv.l{layer}.index_tail_pos"),
-            TensorType::new(vec![rows, 3, ratio], DType::I32),
-            StateRole::Recurrent,
+            DType::I32,
+            &[3, ratio],
         )?;
         let zero_pos = b.broadcast(
             b.reshape(
@@ -253,14 +256,20 @@ fn block_keys(
             )?,
             vec![1, 3, span],
         )?;
-        Some((by_row, tail_pos_in, zero_pos))
+        Some((by_row, tail_pos_state, zero_pos))
     } else {
         None
     };
 
+    let emit_positions = step.emits_recurrent();
+    let slots = if emit_positions { t } else { 1 };
     let mut keys_out = Vec::with_capacity(rows);
-    let mut tail_out = Vec::with_capacity(rows);
-    let mut tail_pos_out = Vec::with_capacity(if sectioned { rows } else { 0 });
+    let mut tail_out: Vec<Vec<Traced>> = (0..slots).map(|_| Vec::with_capacity(rows)).collect();
+    let mut tail_pos_out: Vec<Vec<Traced>> = if sectioned {
+        (0..slots).map(|_| Vec::with_capacity(rows)).collect()
+    } else {
+        Vec::new()
+    };
     for (row, &first) in first_writes(b, step)?.iter().enumerate() {
         let part = |value: Traced| -> Result<Traced, TraceError> {
             Ok(if rows == 1 {
@@ -309,43 +318,49 @@ fn block_keys(
             )?,
             vec![1, 1, touched, dim],
         )?;
-        let (block_k, sources_pos) = if let Some((mrope_by_row, tail_pos_in, zero_pos)) =
-            mrope_state
-        {
-            let sources_pos = b.concat(2, &[part(tail_pos_in)?, part(mrope_by_row)?, zero_pos])?;
-            let span_pos = b.gather(sources_pos, 2, from)?; // [1, 3, span]
-            let block_mrope = b.reshape(
-                b.slice(b.reshape(span_pos, vec![1, 3, touched, ratio])?, 3, 0, 1)?,
-                vec![3, touched],
-            )?;
-            let rotated = apply_rope_sectioned(
-                b,
-                p.rope,
-                norm(b, pooled, &w.k_norm, p.norm)?,
-                block_mrope,
-                rope_capacity,
-            )?;
-            (rotated, Some(sources_pos))
-        } else {
-            let block_pos = b.reshape(
-                b.binary_scalar(
-                    ElementwiseBinOp::Mul,
-                    b.binary(
-                        ElementwiseBinOp::Add,
-                        spread(b, first_block, touched)?,
-                        touched_ids,
+        let (block_k, sources_pos) =
+            if let Some((mrope_by_row, tail_pos_state, zero_pos)) = mrope_state {
+                let sources_pos = b.concat(
+                    2,
+                    &[
+                        part(tail_pos_state.current())?,
+                        part(mrope_by_row)?,
+                        zero_pos,
+                    ],
+                )?;
+                let span_pos = b.gather(sources_pos, 2, from)?; // [1, 3, span]
+                let block_mrope = b.reshape(
+                    b.slice(b.reshape(span_pos, vec![1, 3, touched, ratio])?, 3, 0, 1)?,
+                    vec![3, touched],
+                )?;
+                let rotated = apply_rope_sectioned(
+                    b,
+                    p.rope,
+                    norm(b, pooled, &w.k_norm, p.norm)?,
+                    block_mrope,
+                    rope_capacity,
+                )?;
+                (rotated, Some(sources_pos))
+            } else {
+                let block_pos = b.reshape(
+                    b.binary_scalar(
+                        ElementwiseBinOp::Mul,
+                        b.binary(
+                            ElementwiseBinOp::Add,
+                            spread(b, first_block, touched)?,
+                            touched_ids,
+                        )?,
+                        Scalar::I32(ratio_i32),
                     )?,
-                    Scalar::I32(ratio_i32),
-                )?,
-                vec![1, touched],
-            )?;
-            let rotated = apply_rope(
-                b,
-                norm(b, pooled, &w.k_norm, p.norm)?,
-                &rope_rows(b, p.rope, block_pos, rope_capacity)?,
-            )?; // [1, 1, touched, dim]
-            (rotated, None)
-        };
+                    vec![1, touched],
+                )?;
+                let rotated = apply_rope(
+                    b,
+                    norm(b, pooled, &w.k_norm, p.norm)?,
+                    &rope_rows(b, p.rope, block_pos, rope_capacity)?,
+                )?; // [1, 1, touched, dim]
+                (rotated, None)
+            };
         // The write is `touched` blocks long, so a step that ends at the capacity slides it left to stay
         // in bounds; the blocks it then covers before `first_block` are copied unchanged.
         let start = b.binary(
@@ -390,48 +405,52 @@ fn block_keys(
         )?;
         keys_out.push(b.dynamic_update_slice_dyn(cache, written, start, 2)?);
 
-        // Tail slot `j` takes the latest position of residue `j` below the step's end, if the step
-        // wrote one (`reached >= 0`: its key sits `reached` after the step's first); else it keeps its key.
-        let end_residue = b.binary_scalar(
-            ElementwiseBinOp::And,
-            b.binary_scalar(ElementwiseBinOp::Add, skew, Scalar::I32((t - 1) as i32))?,
-            Scalar::I32(ratio_i32 - 1),
-        )?;
-        let behind = b.binary_scalar(
-            ElementwiseBinOp::And,
-            b.binary(
-                ElementwiseBinOp::Sub,
-                b.binary_scalar(
-                    ElementwiseBinOp::Add,
-                    spread(b, end_residue, ratio)?,
-                    Scalar::I32(ratio_i32),
-                )?,
-                slot,
-            )?,
-            Scalar::I32(ratio_i32 - 1),
-        )?;
-        let reached = b.binary_scalar(
-            ElementwiseBinOp::Mul,
-            b.binary_scalar(ElementwiseBinOp::Sub, behind, Scalar::I32((t - 1) as i32))?,
-            Scalar::I32(-1),
-        )?;
-        let wrote = b.binary_scalar(ElementwiseBinOp::Ge, reached, Scalar::I32(0))?;
-        let tail_from = b.binary(
-            ElementwiseBinOp::Add,
-            slot,
-            b.binary(
-                ElementwiseBinOp::Mul,
-                wrote,
+        // Tail slot `j` takes the latest position of residue `j` below `last_idx + 1`, if the
+        // prefix wrote one (`reached >= 0`: its key sits `reached` after the step's first); else
+        // it keeps its key.
+        let indices: std::ops::Range<usize> = if emit_positions { 0..t } else { (t - 1)..t };
+        for (slot_idx, last_idx) in indices.enumerate() {
+            let end_residue = b.binary_scalar(
+                ElementwiseBinOp::And,
+                b.binary_scalar(ElementwiseBinOp::Add, skew, Scalar::I32(last_idx as i32))?,
+                Scalar::I32(ratio_i32 - 1),
+            )?;
+            let behind = b.binary_scalar(
+                ElementwiseBinOp::And,
                 b.binary(
                     ElementwiseBinOp::Sub,
-                    b.binary_scalar(ElementwiseBinOp::Add, reached, Scalar::I32(ratio_i32))?,
+                    b.binary_scalar(
+                        ElementwiseBinOp::Add,
+                        spread(b, end_residue, ratio)?,
+                        Scalar::I32(ratio_i32),
+                    )?,
                     slot,
                 )?,
-            )?,
-        )?;
-        tail_out.push(b.gather(sources, 2, tail_from)?); // [1, 1, ratio, dim]
-        if let Some(sources_pos) = sources_pos {
-            tail_pos_out.push(b.gather(sources_pos, 2, tail_from)?); // [1, 3, ratio]
+                Scalar::I32(ratio_i32 - 1),
+            )?;
+            let reached = b.binary_scalar(
+                ElementwiseBinOp::Mul,
+                b.binary_scalar(ElementwiseBinOp::Sub, behind, Scalar::I32(last_idx as i32))?,
+                Scalar::I32(-1),
+            )?;
+            let wrote = b.binary_scalar(ElementwiseBinOp::Ge, reached, Scalar::I32(0))?;
+            let tail_from = b.binary(
+                ElementwiseBinOp::Add,
+                slot,
+                b.binary(
+                    ElementwiseBinOp::Mul,
+                    wrote,
+                    b.binary(
+                        ElementwiseBinOp::Sub,
+                        b.binary_scalar(ElementwiseBinOp::Add, reached, Scalar::I32(ratio_i32))?,
+                        slot,
+                    )?,
+                )?,
+            )?;
+            tail_out[slot_idx].push(b.gather(sources, 2, tail_from)?); // [1, 1, ratio, dim]
+            if let Some(sources_pos) = sources_pos {
+                tail_pos_out[slot_idx].push(b.gather(sources_pos, 2, tail_from)?); // [1, 3, ratio]
+            }
         }
     }
     let joined = |parts: Vec<Traced>| -> Result<Traced, TraceError> {
@@ -441,11 +460,24 @@ fn block_keys(
             b.concat(0, &parts)?
         })
     };
-    let (keys_out, tail_out) = (joined(keys_out)?, joined(tail_out)?);
+    let keys_out = joined(keys_out)?;
+    let tail_states: Vec<Traced> = tail_out.into_iter().map(joined).collect::<Result<_, _>>()?;
     step.carry(keys_in, keys_out);
-    step.carry(tail_in, tail_out);
-    if let Some((_, tail_pos_in, _)) = mrope_state {
-        step.carry(tail_pos_in, joined(tail_pos_out)?);
+    if emit_positions {
+        step.carry_recurrent_positions(b, tail_state, &tail_states)?;
+    } else {
+        step.carry_recurrent(b, tail_state, tail_states[0])?;
+    }
+    if let Some((_, tail_pos_state, _)) = mrope_state {
+        let tail_pos_states: Vec<Traced> = tail_pos_out
+            .into_iter()
+            .map(joined)
+            .collect::<Result<_, _>>()?;
+        if emit_positions {
+            step.carry_recurrent_positions(b, tail_pos_state, &tail_pos_states)?;
+        } else {
+            step.carry_recurrent(b, tail_pos_state, tail_pos_states[0])?;
+        }
     }
     Ok(keys_out)
 }

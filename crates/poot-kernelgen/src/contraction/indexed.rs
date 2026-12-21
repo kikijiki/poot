@@ -23,7 +23,7 @@ use poot_target::{BufferStorage, RoundingConversions};
 
 use super::Schedule;
 use super::epilogue::{BoundEpilogue, Epilogue};
-use super::gemv::{GemvLaunch, GemvParams, RunAt, Undivided, gemv_body};
+use super::gemv::{GemvLaunch, GemvParams, RunAt, RunRead, gemv_body};
 use super::tiled::{
     ExpertStep, GroupedRows, TiledBody, TiledExtents, TiledLaunch, TiledWeight, tiled_body,
 };
@@ -208,8 +208,73 @@ pub(crate) fn indexed_contraction(
     }
 }
 
-/// The indexed Gemv: [`gemv_body`] with the run read of one flat output column `m * N + n`, which takes row
-/// `m`'s expert slab and reads `W[slab + k * N + n]`.
+/// Loop-invariant per-lane expert slab state hoisted before the `K` loop of [`indexed_gemv`].
+struct DenseIndexedState {
+    n: Local,
+    cols: Vec<Local>,
+    base: Local,
+}
+
+struct DenseIndexedGemvRead {
+    layout: WeightLayout,
+    lane: WeightLane,
+    conversions: RoundingConversions,
+    weight: Local,
+    ids: Local,
+    metadata: Local,
+    state: Option<DenseIndexedState>,
+}
+
+impl RunRead for DenseIndexedGemvRead {
+    fn setup(
+        &mut self,
+        e: &mut Emit,
+        weight_rows: &[Local],
+        k: Local,
+        _out_total: Local,
+    ) -> Option<Local> {
+        let n = emit_read_meta(e, self.metadata, META_N);
+        let experts = emit_read_meta(e, self.metadata, META_EXPERTS);
+        let m = bin(e, Ty::Usize, BinOp::Div, copy(weight_rows[0]), copy(n));
+        let cols: Vec<Local> = weight_rows
+            .iter()
+            .map(|&row| bin(e, Ty::Usize, BinOp::Rem, copy(row), copy(n)))
+            .collect();
+        let stride = bin(e, Ty::Usize, BinOp::Mul, copy(k), copy(n));
+        let slab = emit_row_slab(e, self.ids, m, experts, stride);
+        self.state = Some(DenseIndexedState {
+            n,
+            cols,
+            base: slab.base,
+        });
+        Some(slab.poison)
+    }
+
+    fn load(&mut self, _e: &mut Emit, _at: RunAt) -> Vec<Local> {
+        Vec::new()
+    }
+
+    fn decode(&mut self, e: &mut Emit, at: RunAt, _loaded: &[Local]) -> Vec<Local> {
+        let state = self
+            .state
+            .as_ref()
+            .expect("indexed_gemv setup runs before the K loop");
+        let col = state.cols[at.row_index];
+        (0..at.count)
+            .map(|j| {
+                let k_at = bin(e, Ty::Usize, BinOp::Add, copy(at.k0), cu(j));
+                let in_slab = emit_in_slab(e, self.layout, (k_at, col), (at.k, state.n));
+                let elem_at = bin(e, Ty::Usize, BinOp::Add, copy(state.base), copy(in_slab));
+                self.lane
+                    .emit_elem(e, self.conversions, self.weight, elem_at)
+            })
+            .collect()
+    }
+}
+
+/// The indexed Gemv: [`gemv_body`] with hoisted per-lane expert slab selection for each flat output
+/// column `m * N + n`, reading `W[slab + k * N + n]` (or `W[slab + n * K + k]` for `WeightLayout::Nk`)
+/// inside the `K` loop with zero division, remainder, or `ids`/`metadata` loads per trip.
 fn indexed_gemv(
     name: &str,
     launch: GemvLaunch,
@@ -238,31 +303,15 @@ fn indexed_gemv(
     let (activation, weight, ids) = (local(1), local(2), local(3));
     let leaves: Vec<Local> = (0..leaf_count).map(|j| local(4 + j as u32)).collect();
     let (metadata, out) = (local(4 + leaf_count as u32), local(5 + leaf_count as u32));
-    // Each element's address names its row's expert slab, so the run is read where it is decoded.
-    let read = Undivided(|e: &mut Emit, at: RunAt| {
-        let RunAt {
-            row, k0, count, k, ..
-        } = at;
-        let n = emit_read_meta(e, metadata, META_N);
-        let experts = emit_read_meta(e, metadata, META_EXPERTS);
-        let m = bin(e, Ty::Usize, BinOp::Div, copy(row), copy(n));
-        let col = bin(e, Ty::Usize, BinOp::Rem, copy(row), copy(n));
-        let stride = bin(e, Ty::Usize, BinOp::Mul, copy(k), copy(n));
-        let slab = emit_row_slab(e, ids, m, experts, stride);
-        (0..count)
-            .map(|j| {
-                let k_at = bin(e, Ty::Usize, BinOp::Add, copy(k0), cu(j));
-                let in_slab = emit_in_slab(e, layout, (k_at, col), (k, n));
-                let elem_at = bin(e, Ty::Usize, BinOp::Add, copy(slab.base), copy(in_slab));
-                let value = lane.emit_elem(e, conversions, weight, elem_at);
-                if j == 0 {
-                    bin(e, Ty::F32, BinOp::Add, copy(value), copy(slab.poison))
-                } else {
-                    value
-                }
-            })
-            .collect()
-    });
+    let read = DenseIndexedGemvRead {
+        layout,
+        lane,
+        conversions,
+        weight,
+        ids,
+        metadata,
+        state: None,
+    };
     let epilogue = epilogue.map(|epilogue| BoundEpilogue {
         epilogue,
         leaves: &leaves,

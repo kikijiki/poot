@@ -384,6 +384,8 @@ impl VulkanContext {
             perf_calibration,
             async_global_to_lds: false,
             lds_bytes_per_compute_unit: poot_target::Queried::Unknown,
+            // Raw Vulkan offers no cross-workgroup forward-progress guarantee (ADR-0034, POOT-1070).
+            cooperative_launch: poot_target::CooperativeLaunch::Unsupported,
         };
 
         let memory_domain = memory_domain(props.device_type, &mem_props);

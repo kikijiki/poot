@@ -65,19 +65,40 @@ impl PieceAlignment {
         aligned
     }
 
+    /// Alignment proven when every run start is a multiple of `stride_bits` bits (a nonzero bit
+    /// stride such as `gcd(row_bits, field_bits)` for a contiguous planar code run).
+    pub(crate) fn planar_from_stride(stride_bits: u32) -> Self {
+        let start_bits = lowest_set_bit(stride_bits);
+        let word_bits = start_bits.max(32);
+        let max_residue = 32_u32.saturating_sub(start_bits);
+        Self {
+            start_bits,
+            word_bits,
+            max_residue,
+        }
+    }
+
     /// The alignment of a single field read, in bits.
     pub(crate) fn start_bits(self) -> u32 {
         self.start_bits
+    }
+
+    /// Alignment proven for every expert slab's start (`expert * slab_words` 32-bit words from the
+    /// buffer base), in bits (`32 ..= MAX_ALIGN_BITS`).
+    pub(crate) fn slab_align_bits(slab_words: u32) -> u32 {
+        let word_multiple = 1u32 << slab_words.trailing_zeros().min(2);
+        word_multiple.saturating_mul(32).min(MAX_ALIGN_BITS)
     }
 }
 
 /// One source buffer of `u32` words. `slab_word` is the `u32`-word offset of the slab (one expert's copy of this
 /// source in a stacked table, [`poot_quant::PackedWeight::slab_words`] words per expert) that every read
-/// is relative to; `None` for a source that is one weight's own bytes.
+/// is relative to, paired with the bit alignment (`>= 32`) proven for every slab start; `None` for a source
+/// that is one weight's own bytes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Source {
     pub(crate) words: Local,
-    pub(crate) slab_word: Option<Local>,
+    pub(crate) slab_word: Option<(Local, u32)>,
 }
 
 impl Source {
@@ -89,23 +110,35 @@ impl Source {
         }
     }
 
+    /// A stacked table's source: reads are relative to `slab_word`, whose start is aligned to at
+    /// least `slab_align_bits` (`32 ..= MAX_ALIGN_BITS`).
+    pub(crate) fn in_slab(words: Local, slab_word: Local, slab_align_bits: u32) -> Self {
+        Self {
+            words,
+            slab_word: Some((slab_word, slab_align_bits.clamp(32, MAX_ALIGN_BITS))),
+        }
+    }
+
     /// `addr` relative to the buffer's first word.
     fn absolute(self, e: &mut Emit, addr: BitAddr) -> BitAddr {
         match self.slab_word {
-            Some(slab) => addr.add_words(e, slab),
+            Some((slab, _)) => addr.add_words(e, slab),
             None => addr,
         }
     }
 
-    /// What a piece's alignment proves for a read of this source: a stacked table's slab starts on a word, not on
-    /// anything wider, so the slab caps the alignments of the starts and of their words at 32 bits.
+    /// What a piece's alignment proves for a read of this source: a stacked table's slab starts on a multiple of
+    /// `slab_bits` (`>= 32`), capping the alignments of the starts and of their words at `slab_bits`.
     fn proven(self, piece: PieceAlignment) -> PieceAlignment {
         match self.slab_word {
-            Some(_) => PieceAlignment {
-                start_bits: piece.start_bits.min(32),
-                word_bits: 32,
-                ..piece
-            },
+            Some((_, slab_bits)) => {
+                let slab_bits = slab_bits.clamp(32, MAX_ALIGN_BITS);
+                PieceAlignment {
+                    start_bits: piece.start_bits.min(slab_bits),
+                    word_bits: piece.word_bits.min(slab_bits),
+                    ..piece
+                }
+            }
             None => piece,
         }
     }
@@ -113,7 +146,7 @@ impl Source {
     /// One 32-bit aligned `u32` word at word index `word` of this source's slab (e.g. an act-order `GroupIndex`).
     pub(crate) fn read_word(self, e: &mut Emit, word: Local) -> Local {
         let idx = match self.slab_word {
-            Some(slab) => bin(e, Ty::Usize, BinOp::Add, copy(slab), copy(word)),
+            Some((slab, _)) => bin(e, Ty::Usize, BinOp::Add, copy(slab), copy(word)),
             None => word,
         };
         e.let_(Ty::U32, Rvalue::Use(Operand::Copy(elem(self.words, idx))))
@@ -123,6 +156,13 @@ impl Source {
     pub(crate) fn read_bits(self, e: &mut Emit, addr: BitAddr, width: u32) -> Local {
         let addr = self.absolute(e, addr);
         emit_read_bits(e, self.words, addr, width)
+    }
+
+    /// `width` bits starting at `addr` of this source's slab that never straddle a 32-bit word
+    /// (`bit % 32 + width <= 32`): one word load, a shift and a mask ([`emit_read_narrow`]).
+    pub(crate) fn read_narrow(self, e: &mut Emit, addr: BitAddr, width: u32) -> Local {
+        let addr = self.absolute(e, addr);
+        emit_read_narrow(e, self.words, addr, width)
     }
 
     /// `width` bits starting at `addr` of this source's slab, whose alignment the descriptor proves. A field no

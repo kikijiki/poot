@@ -125,11 +125,11 @@ fn packed_bf16_reader(op: &OpKind, position: usize) -> bool {
                 .is_some_and(|local| local >= 1 && region.widens_input(LocalId::new(local))),
             OpKind::SiblingContraction { kind, output, .. } => {
                 let siblings = output.siblings();
-                let weight_ops = kind.weight_operands(siblings);
+                let head_ops = kind.head_operands(siblings);
                 (matches!(kind, poot_graph_ir::SiblingKind::Dense { .. })
                     && (1..=siblings).contains(&position))
                     || output
-                        .extra_input_at(weight_ops, position)
+                        .extra_input_at(head_ops, position)
                         .is_some_and(|(_, region, local)| region.widens_input(local))
             }
             _ => false,

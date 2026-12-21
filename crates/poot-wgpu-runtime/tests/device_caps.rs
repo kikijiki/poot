@@ -146,4 +146,9 @@ fn wgpu_device_caps_matches_a_direct_adapter_query() {
         caps.known_miscompiles.tiled_gemm_max_workgroups.is_some(),
         calibrated.is_some()
     );
+    // POOT-1070: WebGPU/wgpu offers no cross-workgroup forward-progress guarantee (ADR-0034).
+    assert_eq!(
+        caps.cooperative_launch,
+        poot_target::CooperativeLaunch::Unsupported
+    );
 }

@@ -107,7 +107,19 @@ pub fn causal_conv(
         vec![1, 0],
     )?;
     let (out, next) = causal_conv1d_windowed(b, x, taps, window.current(), p.kernel, p.dilation)?;
-    step.carry_recurrent(b, window, next)?;
+    if step.emits_recurrent() {
+        let tokens = step.shape().tokens.get();
+        let pad = p.window();
+        let x_ext = b.concat(1, &[window.current(), x])?;
+        let mut states = Vec::with_capacity(tokens);
+        for pos in 0..tokens - 1 {
+            states.push(b.slice(x_ext, 1, pos + 1, pad + pos + 1)?);
+        }
+        states.push(next);
+        step.carry_recurrent_positions(b, window, &states)?;
+    } else {
+        step.carry_recurrent(b, window, next)?;
+    }
     match &w.bias {
         Some(bias) => {
             let shape = b.aval(out)?.shape;

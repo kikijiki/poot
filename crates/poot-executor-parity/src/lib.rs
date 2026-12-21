@@ -54,6 +54,7 @@ pub mod launch;
 pub mod launch_queue;
 pub mod live_attention;
 pub mod lora;
+pub mod mixtral_kquant;
 pub mod offset_binding;
 pub mod packed;
 pub mod packed_serving;

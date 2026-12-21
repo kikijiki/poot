@@ -19,10 +19,11 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use poot_graph_ir::{
-    Atom, ContractionHead, ContractionRows, EditError, Eqn, FusedOperand, FusedRegion, FusedStep,
-    Graph, LayerIndex, LocalId, MAX_SIBLINGS, MIN_SIBLINGS, OpKind, OperandPrecision, SiblingKind,
-    SiblingOutput, TensorType, ValueId, ValueTable,
+    Atom, ContractionHead, ContractionRows, EditError, Eqn, ExpertRows, FusedOperand, FusedRegion,
+    FusedStep, Graph, LayerIndex, LocalId, MAX_SIBLINGS, MIN_SIBLINGS, OpKind, OperandPrecision,
+    SiblingKind, SiblingOutput, TensorType, ValueId, ValueTable,
 };
+use poot_kernelgen::{StagedWeight, TiledRows, TiledShape, WeightLayout};
 use poot_quant::{PackedWeight, WeightFormat};
 use poot_target::{Backend, BufferStorage, DeviceCaps};
 use poot_tensor::DType;
@@ -32,9 +33,10 @@ use crate::packed_block_float::{
     PACKED_LOWERING, PackedKernelOpKind, admit_packed, check_source_addressable,
 };
 use crate::planner::{
-    dense_sibling_combined_launch, dense_sibling_separate_launch, packed_sibling_combined_geometry,
-    packed_sibling_separate_geometry,
+    GemvSite, dense_sibling_combined_launch, dense_sibling_separate_launch,
+    packed_sibling_combined_geometry, packed_sibling_separate_geometry,
 };
+use crate::predicates::gemv_wins;
 use crate::storage_analysis::dense_contraction_weight_storage;
 use crate::types::{StorageKind, ValueStorage};
 
@@ -43,6 +45,11 @@ use crate::types::{StorageKind, ValueStorage};
 enum FamilyKey {
     Dense(DType),
     Packed(WeightFormat),
+    PackedIndexed {
+        format: WeightFormat,
+        experts: usize,
+        ids: ValueId,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +64,13 @@ enum CandidateWeight {
         descriptor: PackedWeight,
         carriers: Vec<ValueId>,
     },
+    PackedIndexed {
+        format: WeightFormat,
+        descriptor: PackedWeight,
+        experts: usize,
+        ids: ValueId,
+        carriers: Vec<ValueId>,
+    },
 }
 
 impl CandidateWeight {
@@ -64,17 +78,29 @@ impl CandidateWeight {
         match self {
             Self::Dense { dtype, .. } => FamilyKey::Dense(*dtype),
             Self::Packed { format, .. } => FamilyKey::Packed(*format),
+            Self::PackedIndexed {
+                format,
+                experts,
+                ids,
+                ..
+            } => FamilyKey::PackedIndexed {
+                format: *format,
+                experts: *experts,
+                ids: *ids,
+            },
         }
     }
 }
 
-/// Parsed facts of one eligible `M == 1` exact decode-GEMV contraction or contraction epilogue.
+/// Parsed facts of one eligible decode-GEMV contraction or contraction epilogue (`M == 1` for
+/// `Dense`/`Packed`, `M >= 1` per-row MoE for `PackedIndexed`).
 #[derive(Clone, Debug)]
 struct Candidate {
     eqn_idx: usize,
     out: ValueId,
     layer: Option<LayerIndex>,
     activation: ValueId,
+    m: usize,
     k: usize,
     n: usize,
     lead_shape: Vec<usize>,
@@ -83,8 +109,46 @@ struct Candidate {
     extras: Vec<ValueId>,
 }
 
-/// Inspect `eqn` at `eqn_idx`; returns `Some(Candidate)` iff it is an exact `M == 1` F32 decode-GEMV contraction or
-/// contraction epilogue that `backend`/`caps` can lower.
+/// True iff an individual per-row indexed packed contraction `[M, K] x [E, N, K]` plans as a
+/// packed GEMV rather than grouped tiled on `(backend, caps)`.
+fn packed_indexed_plans_as_gemv(
+    m: usize,
+    descriptor: PackedWeight,
+    experts: usize,
+    backend: Backend,
+    caps: &DeviceCaps,
+) -> bool {
+    let [n, k] = descriptor.shape();
+    let Some(outputs) = m.checked_mul(n) else {
+        return false;
+    };
+    let ns = vec![n; m];
+    let Some((launch, _)) =
+        packed_sibling_separate_geometry(None, &ns, k, descriptor.format(), backend, caps)
+            .ok()
+            .flatten()
+    else {
+        return false;
+    };
+    let grouped = TiledShape {
+        blocks: 1,
+        m_per_block: m,
+        out_per_block: n,
+        k,
+        layout: WeightLayout::Nk,
+        rows: TiledRows::Grouped {
+            groups: experts + 1,
+            block: 0,
+        },
+        narrowed: None,
+        weight: StagedWeight::Packed(descriptor.format()),
+        activation_stored: None,
+    };
+    gemv_wins(None, Some(launch.cost_shape(outputs, k)), grouped, caps)
+}
+
+/// Inspect `eqn` at `eqn_idx`; returns `Some(Candidate)` iff it is an exact F32 decode-GEMV
+/// contraction or contraction epilogue that `backend`/`caps` can lower.
 fn parse_candidate(
     g: &Graph,
     eqn_idx: usize,
@@ -102,7 +166,7 @@ fn parse_candidate(
         .iter()
         .copied()
         .try_fold(1usize, usize::checked_mul)?;
-    if n == 0 || out_numel != n {
+    if n == 0 {
         return None;
     }
 
@@ -125,7 +189,7 @@ fn parse_candidate(
         .iter()
         .copied()
         .try_fold(1usize, usize::checked_mul)?;
-    if k == 0 || act_numel != k {
+    if k == 0 {
         return None;
     }
     let lead_shape = out_aval.shape[..out_aval.shape.len() - 1].to_vec();
@@ -133,12 +197,79 @@ fn parse_candidate(
         return None;
     }
 
+    let is_indexed_op = matches!(
+        &eqn.op,
+        OpKind::PackedContraction {
+            rows: ContractionRows::Indexed {
+                rows: ExpertRows::PerRow,
+                ..
+            },
+            ..
+        } | OpKind::ContractionEpilogue {
+            head: ContractionHead::Packed {
+                rows: ContractionRows::Indexed {
+                    rows: ExpertRows::PerRow,
+                    ..
+                },
+                ..
+            },
+            ..
+        }
+    );
+    let m = if is_indexed_op {
+        if out_aval.shape.len() != 2 || act_aval.shape.len() != 2 || out_aval.shape[0] == 0 {
+            return None;
+        }
+        out_aval.shape[0]
+    } else {
+        if out_numel != n || act_numel != k {
+            return None;
+        }
+        1
+    };
+
     let dense_storage = |dtype: DType| -> Option<BufferStorage> {
         let kind = match dtype {
             DType::BF16 => StorageKind::Bf16Packed,
             other => dense_contraction_weight_storage(other)?,
         };
         Some(ValueStorage::new(kind).buffer_storage())
+    };
+
+    let parse_packed_indexed = |descriptor: PackedWeight, experts: usize| {
+        if experts == 0 || descriptor.shape() != [n, k] {
+            return None;
+        }
+        let &ids_id = input_ids.get(1)?;
+        let ids_aval = g.aval(ids_id);
+        if ids_aval.dtype != DType::I32 || ids_aval.shape.as_slice() != [m] {
+            return None;
+        }
+        let format = admit_packed(
+            PACKED_LOWERING,
+            descriptor,
+            PackedKernelOpKind::Contraction,
+            caps,
+        )
+        .ok()?;
+        if experts > descriptor.max_stack_experts(backend.max_word_offset()) {
+            return None;
+        }
+        if !packed_indexed_plans_as_gemv(m, descriptor, experts, backend, caps) {
+            return None;
+        }
+        let src_len = descriptor.sources().len();
+        let carriers = input_ids.get(2..(2 + src_len))?.to_vec();
+        Some((
+            CandidateWeight::PackedIndexed {
+                format,
+                descriptor,
+                experts,
+                ids: ids_id,
+                carriers,
+            },
+            2 + src_len,
+        ))
     };
 
     let (weight, head_ops, region) = match &eqn.op {
@@ -188,6 +319,18 @@ fn parse_candidate(
                 1 + src_len,
                 None,
             )
+        }
+        OpKind::PackedContraction {
+            descriptor,
+            rows:
+                ContractionRows::Indexed {
+                    experts,
+                    rows: ExpertRows::PerRow,
+                },
+            precision,
+        } if precision.is_exact() => {
+            let (weight, head_ops) = parse_packed_indexed(*descriptor, *experts)?;
+            (weight, head_ops, None)
         }
         OpKind::ContractionEpilogue {
             head:
@@ -250,6 +393,25 @@ fn parse_candidate(
                 Some(region.clone()),
             )
         }
+        OpKind::ContractionEpilogue {
+            head:
+                ContractionHead::Packed {
+                    descriptor,
+                    rows:
+                        ContractionRows::Indexed {
+                            experts,
+                            rows: ExpertRows::PerRow,
+                        },
+                    precision,
+                },
+            region,
+        } if precision.is_exact() => {
+            if !region.pack.is_empty() || region.narrowed_output().is_some() {
+                return None;
+            }
+            let (weight, head_ops) = parse_packed_indexed(*descriptor, *experts)?;
+            (weight, head_ops, Some(region.clone()))
+        }
         _ => return None,
     };
 
@@ -259,6 +421,7 @@ fn parse_candidate(
         out: eqn.out,
         layer: eqn.layer,
         activation,
+        m,
         k,
         n,
         lead_shape,
@@ -527,11 +690,44 @@ fn fuse_combined_siblings(
                         .is_some()
                 }
                 (CandidateWeight::Packed { format, .. }, CandidateWeight::Packed { .. }) => {
-                    packed_sibling_combined_geometry(None, b.n, b.k, *format, 2, backend, caps)
-                        .ok()
-                        .flatten()
-                        .is_some()
+                    packed_sibling_combined_geometry(
+                        None,
+                        GemvSite {
+                            outputs: b.n,
+                            out_per_block: b.n,
+                            k: b.k,
+                            workgroup_limit: Some(caps.max_grid[0] as usize),
+                        },
+                        *format,
+                        2,
+                        backend,
+                        caps,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some()
                 }
+                (
+                    CandidateWeight::PackedIndexed { format, .. },
+                    CandidateWeight::PackedIndexed { .. },
+                ) => b.m.checked_mul(b.n).is_some_and(|outputs| {
+                    packed_sibling_combined_geometry(
+                        None,
+                        GemvSite {
+                            outputs,
+                            out_per_block: b.n,
+                            k: b.k,
+                            workgroup_limit: Some(caps.max_grid[0] as usize),
+                        },
+                        *format,
+                        2,
+                        backend,
+                        caps,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some()
+                }),
                 _ => false,
             };
             if !feasible {
@@ -581,6 +777,34 @@ fn fuse_combined_siblings(
                     (
                         SiblingKind::Packed {
                             descriptors: vec![*d_a, *d_b],
+                        },
+                        ins,
+                    )
+                }
+                (
+                    CandidateWeight::PackedIndexed {
+                        descriptor: d_a,
+                        experts,
+                        ids,
+                        carriers: c_a,
+                        ..
+                    },
+                    CandidateWeight::PackedIndexed {
+                        descriptor: d_b,
+                        carriers: c_b,
+                        ..
+                    },
+                ) => {
+                    let mut ins =
+                        Vec::with_capacity(2 + c_a.len() + c_b.len() + combined_extras.len());
+                    ins.push(Atom::Value(b.activation));
+                    ins.extend(c_a.iter().copied().map(Atom::Value));
+                    ins.extend(c_b.iter().copied().map(Atom::Value));
+                    ins.push(Atom::Value(*ids));
+                    (
+                        SiblingKind::PackedIndexed {
+                            descriptors: vec![*d_a, *d_b],
+                            experts: *experts,
                         },
                         ins,
                     )
@@ -830,6 +1054,7 @@ fn single_candidate_cycles(cand: &Candidate, backend: Backend, caps: &DeviceCaps
                 .flatten()
                 .map(|(_, cycles)| cycles)
         }
+        CandidateWeight::PackedIndexed { .. } => None,
     }
 }
 
@@ -850,6 +1075,7 @@ fn separate_group_cycles(
                 .flatten()
                 .map(|(_, cycles)| cycles)
         }
+        CandidateWeight::PackedIndexed { .. } => None,
     }
 }
 
@@ -868,6 +1094,7 @@ fn build_separate_equations(g: &Graph, members: &[&Candidate]) -> Option<Vec<Eqn
             }
             SiblingKind::Packed { descriptors }
         }
+        CandidateWeight::PackedIndexed { .. } => return None,
     };
 
     let mut inputs = vec![Atom::Value(first.activation)];
@@ -877,6 +1104,7 @@ fn build_separate_equations(g: &Graph, members: &[&Candidate]) -> Option<Vec<Eqn
             CandidateWeight::Packed { carriers, .. } => {
                 inputs.extend(carriers.iter().copied().map(Atom::Value));
             }
+            CandidateWeight::PackedIndexed { .. } => return None,
         }
     }
     let mut epilogues = Vec::with_capacity(siblings);

@@ -613,7 +613,8 @@ fn row_ids(
     tokens: Traced,
     history: Traced,
     p: &PleParams,
-) -> Result<(Traced, Traced), TraceError> {
+    emit_positions: bool,
+) -> Result<(Traced, Vec<Traced>), TraceError> {
     let (ctx, heads) = (p.context(), p.heads());
     let t = b.aval(tokens)?.shape[0];
     let eos = Scalar::I32(p.eos);
@@ -669,8 +670,21 @@ fn row_ids(
         })
         .collect::<Result<_, TraceError>>()?;
 
-    // The next history is the last `context` entries of `H`, re-encoded.
-    let next = b.binary_scalar(ElementwiseBinOp::Xor, b.slice(h, 0, t, t + ctx)?, eos)?;
+    // The next history is the last `context` entries of `H`, re-encoded (at each position when
+    // emitting speculative slots).
+    let next = if emit_positions {
+        (0..t)
+            .map(|pos| {
+                Ok::<_, TraceError>(b.binary_scalar(
+                    ElementwiseBinOp::Xor,
+                    b.slice(h, 0, pos + 1, pos + 1 + ctx)?,
+                    eos,
+                )?)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        vec![b.binary_scalar(ElementwiseBinOp::Xor, b.slice(h, 0, t, t + ctx)?, eos)?]
+    };
     Ok((b.concat(1, &columns)?, next))
 }
 
@@ -698,16 +712,28 @@ fn ngram_ids(b: &Builder, step: &Step, layer: usize, p: &PleParams) -> Result<Tr
     );
     let history = step.recurrent_state(b, &format!("ple.l{layer}.history"), DType::I32, &[ctx])?;
     let current = history.current();
+    let emit_positions = step.emits_recurrent();
+    let slots = if emit_positions { t } else { 1 };
     let mut ids = Vec::with_capacity(rows);
-    let mut next = Vec::with_capacity(rows);
+    let mut per_pos: Vec<Vec<Traced>> = (0..slots).map(|_| Vec::with_capacity(rows)).collect();
     for row in 0..rows {
         let tokens = b.reshape(b.slice(guard.guarded, 0, row, row + 1)?, vec![t])?;
         let before = b.reshape(b.slice(current, 0, row, row + 1)?, vec![ctx])?;
-        let (row_ids, row_next) = row_ids(b, tokens, before, p)?;
+        let (row_ids, row_next) = row_ids(b, tokens, before, p, emit_positions)?;
         ids.push(b.reshape(row_ids, vec![1, t, heads])?);
-        next.push(b.reshape(row_next, vec![1, ctx])?);
+        for (slot, next_s) in per_pos.iter_mut().zip(row_next) {
+            slot.push(b.reshape(next_s, vec![1, ctx])?);
+        }
     }
-    step.carry_recurrent(b, history, b.concat(0, &next)?)?;
+    let states: Vec<Traced> = per_pos
+        .into_iter()
+        .map(|parts| b.concat(0, &parts))
+        .collect::<Result<_, _>>()?;
+    if emit_positions {
+        step.carry_recurrent_positions(b, history, &states)?;
+    } else {
+        step.carry_recurrent(b, history, states[0])?;
+    }
     Ok(b.concat(0, &ids)?)
 }
 

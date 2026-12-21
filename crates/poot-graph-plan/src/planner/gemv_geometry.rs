@@ -313,12 +313,12 @@ pub(crate) fn packed_sibling_separate_geometry(
     }
 }
 
-/// Best launch and modelled cycles for a co-located `Combined` packed sibling Gemv over `siblings` equal-`n` weights,
-/// enforcing the combined loop register budget, workgroup LDS limit, and `caps.max_grid[0]`.
+/// Best launch and modelled cycles for a co-located `Combined` packed sibling Gemv over `siblings` equal-`n` weights
+/// (`site.outputs = m * site.out_per_block`, with `rows` dividing `site.out_per_block` so no lane straddles activation
+/// rows), enforcing the combined loop register budget, workgroup LDS limit, and `site.workgroup_limit` / `caps.max_grid[0]`.
 pub(crate) fn packed_sibling_combined_geometry(
     pin: Option<crate::PackedGemvPin>,
-    n: usize,
-    k: usize,
+    site: GemvSite,
     format: WeightFormat,
     siblings: usize,
     backend: Backend,
@@ -329,15 +329,23 @@ pub(crate) fn packed_sibling_combined_geometry(
     let units = caps.compute_units.known().map_or(1, |u| u.max(1));
     let warp = warp_lanes(caps);
     let width = launch.gemv_width;
-    let limit = caps.max_grid[0] as usize;
-    if n == 0 {
+    let limit = site.workgroup_limit.map_or(caps.max_grid[0] as usize, |l| {
+        l.min(caps.max_grid[0] as usize)
+    });
+    let GemvSite {
+        outputs,
+        out_per_block,
+        k,
+        ..
+    } = site;
+    if outputs == 0 || out_per_block == 0 {
         return Ok(None);
     }
     let sharing = poot_kernelgen::packed_run_sharing(format)?;
     let mut best: Option<(f64, Geometry)> = None;
     let mut refusal = None;
     for rows in 1..=GemvRows::MAX {
-        if !n.is_multiple_of(rows as usize) {
+        if !out_per_block.is_multiple_of(rows as usize) {
             continue;
         }
         for depth in 1..=LoadDepth::MAX {
@@ -349,7 +357,7 @@ pub(crate) fn packed_sibling_combined_geometry(
                     if !pinned {
                         continue;
                     }
-                    let workgroups = n.div_ceil((cols * rows) as usize);
+                    let workgroups = outputs.div_ceil((cols * rows) as usize);
                     if workgroups > limit {
                         continue;
                     }

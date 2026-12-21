@@ -101,6 +101,7 @@ fn measure_device_caps(dev: sys::CUdevice) -> Result<poot_target::DeviceCaps, Pt
             compute_capability_major: attr(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?,
             compute_capability_minor: attr(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?,
             multiprocessor_count: attr(Attr::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
+            cooperative_launch: attr(Attr::CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH)?,
         },
     ))
 }
@@ -174,6 +175,7 @@ struct CudaAttributes {
     compute_capability_major: u32,
     compute_capability_minor: u32,
     multiprocessor_count: u32,
+    cooperative_launch: u32,
 }
 
 fn caps_from_attributes(total_memory: u64, attrs: &CudaAttributes) -> poot_target::DeviceCaps {
@@ -222,6 +224,13 @@ fn caps_from_attributes(total_memory: u64, attrs: &CudaAttributes) -> poot_targe
         lds_bytes_per_compute_unit: (attrs.shared_memory_per_multiprocessor > 0)
             .then(|| u64::from(attrs.shared_memory_per_multiprocessor))
             .map_or(poot_target::Queried::Unknown, poot_target::Queried::Known),
+        cooperative_launch: if attrs.cooperative_launch != 0 && attrs.multiprocessor_count > 0 {
+            poot_target::CooperativeLaunch::Supported {
+                compute_units: attrs.multiprocessor_count,
+            }
+        } else {
+            poot_target::CooperativeLaunch::Unsupported
+        },
     }
 }
 
@@ -1131,6 +1140,139 @@ impl PtxContext {
         Ok(())
     }
 
+    /// Query driver-witnessed cooperative occupancy `(sm_count, blocks_per_sm)` for launching
+    /// `kernel` with `block` threads per block (POOT-1070, spec POOT-1069). Uses the driver's own
+    /// `CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH` and `cuOccupancyMaxActiveBlocksPerMultiprocessor`,
+    /// never constants.
+    pub fn cooperative_occupancy(
+        &self,
+        kernel: &CompiledKernel,
+        block: [u32; 3],
+    ) -> Result<(u32, u32), PtxError> {
+        let Some(compute_units) = self.device_caps.cooperative_launch.compute_units() else {
+            return Err(PtxError::CooperativeUnsupported);
+        };
+        let block_threads = validate_cooperative_block(&self.device_caps, block)?;
+        self.bind()?;
+        let (ptx, entry) = ptx_text_and_entry(kernel)?;
+        let dynamic_shared_bytes = kernel.dynamic_shared_bytes();
+        let func = self.function(ptx, entry, dynamic_shared_bytes)?;
+        let mut blocks_per_sm: i32 = 0;
+        // SAFETY: `func` belongs to a module kept loaded by `self.owner` in this current CUDA
+        // context; `blocks_per_sm` is a valid out-pointer; `block_threads` is positive and fits `i32`.
+        unsafe {
+            sys::cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                &mut blocks_per_sm,
+                func,
+                block_threads as i32,
+                dynamic_shared_bytes as usize,
+            )
+        }
+        .result()
+        .map_err(|error| self.owner.observe(error))?;
+        let blocks_per_cu = u32::try_from(blocks_per_sm).unwrap_or(0);
+        Ok((compute_units, blocks_per_cu))
+    }
+
+    /// Launch `kernel` cooperatively via `cuLaunchCooperativeKernel` and synchronize the stream
+    /// (POOT-1070, spec POOT-1069). Checks `cooperative_occupancy` before launching and refuses
+    /// with [`PtxError::CooperativeUnsupported`], [`PtxError::CooperativeInvalidGeometry`], or
+    /// [`PtxError::CooperativeExceedsCoResidency`] whenever co-residency cannot be guaranteed.
+    ///
+    /// `grid` is in blocks (`[gridDimX, gridDimY, gridDimZ]`); `block` is in threads per block.
+    /// Returns `Some(PtxSpan)` when this context was opened with device timing, `None` otherwise.
+    pub fn dispatch_cooperative(
+        &self,
+        kernel: &CompiledKernel,
+        grid: [u32; 3],
+        block: [u32; 3],
+        ins: &[PtxBinding<'_>],
+        out: PtxBinding<'_>,
+    ) -> Result<Option<PtxSpan>, PtxError> {
+        self.refuse_during_capture("dispatch_cooperative")?;
+        if grid.contains(&0) || block.contains(&0) {
+            return Err(PtxError::CooperativeInvalidGeometry {
+                grid,
+                workgroup: block,
+            });
+        }
+        check_ptx_args(kernel, ins, out.buffer)?;
+        let (compute_units, blocks_per_cu) = self.cooperative_occupancy(kernel, block)?;
+        let requested_blocks = u64::from(grid[0])
+            .saturating_mul(u64::from(grid[1]))
+            .saturating_mul(u64::from(grid[2]));
+        let max_blocks = compute_units.saturating_mul(blocks_per_cu);
+        if max_blocks == 0 || requested_blocks > u64::from(max_blocks) {
+            return Err(PtxError::CooperativeExceedsCoResidency {
+                requested_blocks,
+                max_blocks,
+                compute_units,
+                blocks_per_cu,
+            });
+        }
+        self.bind()?;
+        let (ptx, entry) = ptx_text_and_entry(kernel)?;
+        let dynamic_shared_bytes = kernel.dynamic_shared_bytes();
+        let func = self.function(ptx, entry, dynamic_shared_bytes)?;
+        let args = KernelArgs::pack(&self.capture, kernel.index_width(), ins, out)?;
+        let mut params = args.params();
+        let events = if self.device_timing {
+            let (start, stop) = create_event_pair(Arc::clone(&self.owner), || {
+                self.owner
+                    .driver
+                    .create_event(sys::CUevent_flags::CU_EVENT_DEFAULT)
+                    .map_err(PtxError::Driver)
+            })?;
+            self.owner
+                .driver
+                .record_event(start.event, self.owner.stream.enqueue(1))?;
+            Some((start, stop))
+        } else {
+            None
+        };
+        let stream = self.owner.stream.enqueue(1);
+        // SAFETY: `func` belongs to a module kept loaded by `self.owner` in this current CUDA
+        // context; `params` follows the poot NVPTX slice ABI and `args` outlives the launch; the
+        // stream is synchronized below before buffers can be freed.
+        let status = unsafe {
+            sys::cuLaunchCooperativeKernel(
+                func,
+                grid[0],
+                grid[1],
+                grid[2],
+                block[0],
+                block[1],
+                block[2],
+                dynamic_shared_bytes,
+                stream,
+                params.as_mut_ptr(),
+            )
+        };
+        if status == sys::CUresult::CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE {
+            return Err(PtxError::CooperativeExceedsCoResidency {
+                requested_blocks,
+                max_blocks,
+                compute_units,
+                blocks_per_cu,
+            });
+        }
+        status.result().map_err(|error| self.owner.observe(error))?;
+        let span = if let Some((start, stop)) = events {
+            self.owner
+                .driver
+                .record_event(stop.event, self.owner.stream.enqueue(1))?;
+            Some(PtxSpan {
+                start,
+                stop,
+                marks: Vec::new(),
+            })
+        } else {
+            None
+        };
+        self.synchronize()?;
+        Ok(span)
+    }
+
     /// Load (cached) the `CUfunction` for `entry` from the `ptx` module text, configuring
     /// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` when `dynamic_shared_bytes > 0`.
     fn function(
@@ -1165,6 +1307,43 @@ impl PtxContext {
             .insert(key, (func, dynamic_shared_bytes));
         Ok(func)
     }
+}
+
+/// Validate a cooperative launch's block dimensions against `caps`, returning total threads per block.
+fn validate_cooperative_block(
+    caps: &poot_target::DeviceCaps,
+    block: [u32; 3],
+) -> Result<u32, PtxError> {
+    if block.contains(&0) {
+        return Err(PtxError::CooperativeInvalidGeometry {
+            grid: [1, 1, 1],
+            workgroup: block,
+        });
+    }
+    for (axis, &dim) in block.iter().enumerate() {
+        if dim > caps.max_workgroup_size[axis] {
+            return Err(PtxError::CooperativeInvalidGeometry {
+                grid: [1, 1, 1],
+                workgroup: block,
+            });
+        }
+    }
+    let Some(threads) = block[0]
+        .checked_mul(block[1])
+        .and_then(|v| v.checked_mul(block[2]))
+    else {
+        return Err(PtxError::CooperativeInvalidGeometry {
+            grid: [1, 1, 1],
+            workgroup: block,
+        });
+    };
+    if threads > caps.max_workgroup_invocations || i32::try_from(threads).is_err() {
+        return Err(PtxError::CooperativeInvalidGeometry {
+            grid: [1, 1, 1],
+            workgroup: block,
+        });
+    }
+    Ok(threads)
 }
 
 /// Configure `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` for a kernel launching with opt-in dynamic
@@ -1353,6 +1532,7 @@ mod caps_tests {
             compute_capability_major,
             compute_capability_minor: 0,
             multiprocessor_count: 99,
+            cooperative_launch: 1,
         }
     }
 
@@ -1383,6 +1563,10 @@ mod caps_tests {
             })
         );
         assert_eq!(caps.compute_units, poot_target::Queried::Known(99));
+        assert_eq!(
+            caps.cooperative_launch,
+            poot_target::CooperativeLaunch::Supported { compute_units: 99 }
+        );
         assert_eq!(
             caps.memory_budget_bytes,
             Some(123_456),
@@ -1492,6 +1676,53 @@ mod caps_tests {
         assert!(has_dot(6, 1));
         assert!(has_dot(8, 0));
         assert!(has_dot(12, 0));
+    }
+
+    /// POOT-1070: `caps_from_attributes` derives `cooperative_launch` strictly from
+    /// `CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH` and `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`, never from compute
+    /// capability constants. Mutation: report `Supported` unconditionally; the `cooperative_launch == 0`
+    /// and `multiprocessor_count == 0` rows fail.
+    #[test]
+    fn cooperative_launch_caps_follow_cuda_driver_attribute() {
+        let supported = caps_from_attributes(1, &sentinel(8));
+        assert_eq!(
+            supported.cooperative_launch,
+            poot_target::CooperativeLaunch::Supported { compute_units: 99 }
+        );
+        let disabled = caps_from_attributes(
+            1,
+            &CudaAttributes {
+                cooperative_launch: 0,
+                ..sentinel(8)
+            },
+        );
+        assert_eq!(
+            disabled.cooperative_launch,
+            poot_target::CooperativeLaunch::Unsupported
+        );
+        let zero_sm = caps_from_attributes(
+            1,
+            &CudaAttributes {
+                multiprocessor_count: 0,
+                ..sentinel(8)
+            },
+        );
+        assert_eq!(
+            zero_sm.cooperative_launch,
+            poot_target::CooperativeLaunch::Unsupported
+        );
+        assert_eq!(
+            validate_cooperative_block(&supported, [55, 1, 1]).unwrap(),
+            55
+        );
+        assert!(matches!(
+            validate_cooperative_block(&supported, [56, 1, 1]),
+            Err(PtxError::CooperativeInvalidGeometry { .. })
+        ));
+        assert!(matches!(
+            validate_cooperative_block(&supported, [10, 10, 1]),
+            Err(PtxError::CooperativeInvalidGeometry { .. })
+        ));
     }
 }
 

@@ -4,8 +4,9 @@ use super::{
     Alloc, BasicBlock, BinOp, BlockId, Body, Constant, FloatOp, FusedInput, FusedKernel,
     FusedScalarOp, HashMap, IndexAxis, KernelGenError, LaneId, Layout, LeafId, LeafTy, Local,
     OffsetScratch, Operand, Place, RoundingConversions, Rvalue, Statement, Terminator, Ty, UnOp,
-    copy, elem, emit_scalar_op, emit_scalar_op_i32, emit_view_offset, fragment_ty, guard, ld,
-    local, row_major_strides, slice_dtype, view_eff_strides,
+    canonical_binary_operands, copy, elem, emit_scalar_op, emit_scalar_op_i32, emit_view_offset,
+    fragment_ty, guard, is_commutative_float_binop, ld, local, row_major_strides, slice_dtype,
+    view_eff_strides,
 };
 use crate::data_movement::{Vec4ReadMode, layout_vec4_mode};
 use crate::request::ViewOperand;
@@ -552,7 +553,12 @@ pub(crate) fn fused_views_vec4(
         }
         let rv = match step.op {
             FusedScalarOp::Binary(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)) => {
-                Rvalue::BinaryOp(op, operands[0].clone(), operands[1].clone())
+                let (lhs, rhs) = canonical_binary_operands(
+                    is_commutative_float_binop(op),
+                    &operands[0],
+                    &operands[1],
+                );
+                Rvalue::BinaryOp(op, lhs, rhs)
             }
             FusedScalarOp::Unary(UnOp::Neg) => Rvalue::UnaryOp(UnOp::Neg, operands[0].clone()),
             FusedScalarOp::Recip => {

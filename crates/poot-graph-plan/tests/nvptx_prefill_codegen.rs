@@ -190,6 +190,35 @@ fn qwen3_4b_bf16_dense_tiled_nvptx_codegen() {
             !ptx.contains("wmma."),
             "{label}: expected zero legacy wmma.* instructions in PTX"
         );
+        // POOT-1759: Single-stage NVPTX K-loop must keep next-round global loads ahead of mma.sync
+        // (preventing LLVM opt -O2 from sinking ld.global past mma.sync) and coalesce BF16 weight loads/stores
+        // into 128-bit ld.global.v4.b32 / st.shared.v4.b32 with zero scalar st.shared.b32 splits.
+        let after_prologue_bar = ptx
+            .find("bar.sync")
+            .expect("prologue bar.sync before K-loop");
+        let k_loop = &ptx[after_prologue_bar..];
+        let first_loop_ld = k_loop
+            .find("ld.global.v4.b32")
+            .expect("K-loop must issue 128-bit ld.global.v4.b32");
+        let first_loop_mma = k_loop
+            .find("mma.sync.")
+            .expect("K-loop must contain mma.sync");
+        assert!(
+            first_loop_ld < first_loop_mma,
+            "{label}: K-loop ld.global.v4.b32 must precede mma.sync (ld={first_loop_ld}, mma={first_loop_mma})"
+        );
+        assert!(
+            k_loop.contains("st.shared.v4.b32"),
+            "{label}: BF16 weight staging must coalesce to st.shared.v4.b32"
+        );
+        assert!(
+            !ptx.contains("ld.global.v2."),
+            "{label}: whole-round BF16 staging must not emit 64-bit ld.global.v2.*"
+        );
+        assert!(
+            !ptx.contains("st.shared.b32"),
+            "{label}: must not split packed LDS stores into scalar st.shared.b32"
+        );
     }
 }
 
@@ -559,19 +588,83 @@ fn barrier_count(body: &poot_kernel_ir::Body) -> usize {
         .count()
 }
 
-/// POOT-1760 (SC-001 + SC-002 + mutation): on `sm_120` (`lds_bytes = 101,376`, `Declared(NvptxM16N8K16)`),
-/// `Qwen3-4B` causal prefill attention (`hq=32, hkv=8, dk=dv=128, seq=2048`):
-/// - Plans unchunked `AttentionSchedule::Tiled` with `rows >= 64` and `Declared(LaneMap::NvptxM16N8K16)`;
-/// - Allocates `0` B `SCRATCH_ARRAY` and emits `mma.sync.aligned.m16n8k16` + `ldmatrix.sync.aligned.m8n8.x4`
-///   with zero legacy `wmma.*`;
-/// - Eliminates 2 barriers per unchunked key block (plus 1 output spill barrier = 3 fewer total barriers)
-///   compared to forcing `FragmentLayout::Opaque` on the exact same `AttentionSpec` (mutation proof).
+/// POOT-1760 (SC-001 + SC-002 + SC-003 + mutation): on `sm_120` (`lds_bytes = 101,376`,
+/// `two_stage_lds_cap = 51,200`, `Declared(NvptxM16N8K16)`), `Qwen3-4B` prefill attention
+/// (`hq=32, hkv=8, dk=dv=128`, across `seq = 512, 1024, 2048, 8192`):
+/// - Plans unchunked `StagePipeline::DoubleAsync` `AttentionSchedule::Tiled` with Split-Q wave ownership
+///   (`score.waves_n == 1 && out.waves_n == 1`), `QOperand::Held`, `rows >= 64`, `lanes = 128`, and
+///   `LDS <= 51,200` B (`22,528` B -> >= 3 CTAs/SM residency);
+/// - Allocates only `[K_ARRAY, P_ARRAY, V_ARRAY]` (`3` LDS arrays: `0` B `SCRATCH_ARRAY` and `0` B
+///   cross-warp softmax LDS arrays, `7` fewer arrays than `FragmentLayout::Opaque`);
+/// - Eliminates `5` barriers compared to forcing `FragmentLayout::Opaque` on the same `AttentionSpec`
+///   (`1` loop softmax barrier + `1` post-loop barrier + `2` loop spill barriers + `1` output spill barrier);
+/// - Emits `cp.async.cg.shared.global`, `mma.sync.aligned.m16n8k16`, `ldmatrix.sync.aligned.m8n8.x4`,
+///   hardware-transposed `ldmatrix.sync.aligned.m8n8.x4.trans` (`V`), and `shfl.sync.bfly` register softmax,
+///   with zero `ld.shared`, zero scalar `ld.global.b16`, zero `div.rn.f32`, and zero legacy `wmma.*`.
 #[test]
 fn nvptx_declared_attention_eliminates_scratch_and_barriers() {
     require_tools(&["llc", "opt"]);
 
     let target = ptx_sm120();
     let caps = poot_test_util::device_caps::ptx_sm120();
+    let two_stage_cap = caps.two_stage_lds_cap() as u64;
+
+    for seq in [512usize, 1024, 2048, 8192] {
+        let graph = causal_attention_graph(32, 8, seq, 128);
+        let program = compile_program(&graph, &target, MatmulPrecision::Narrow);
+        let (eqn, plan) = program
+            .planned()
+            .find(|(eqn, _)| matches!(eqn.op, OpKind::Attention(_)))
+            .expect("Attention planned");
+        let KernelChoice::Generated(KernelRequest::Attention(spec)) = program.kernel_choice(eqn)
+        else {
+            panic!("seq={seq}: expected single Attention request");
+        };
+        let AttentionSchedule::Tiled {
+            br,
+            bc,
+            lanes,
+            micro:
+                AttentionMicro::Fragment {
+                    dtype,
+                    layout,
+                    score,
+                    out,
+                    q,
+                    k_chunk,
+                    v_chunk,
+                    pipeline,
+                },
+        } = spec.schedule
+        else {
+            panic!(
+                "seq={seq}: expected fragment AttentionSchedule::Tiled, got {:?}",
+                spec.schedule
+            );
+        };
+        assert_eq!(dtype, FragmentDtype::F16);
+        assert_eq!(layout, FragmentLayout::Declared(LaneMap::NvptxM16N8K16));
+        assert_eq!(pipeline, poot_kernelgen::StagePipeline::DoubleAsync);
+        assert_eq!(q, poot_kernelgen::QOperand::Held);
+        assert_eq!(lanes, 128);
+        assert_eq!((score.waves_m, score.waves_n), (4, 1));
+        assert_eq!((out.waves_m, out.waves_n), (4, 1));
+        assert_eq!(k_chunk, spec.dk, "unchunked K on sm_120");
+        assert_eq!(v_chunk, bc, "unchunked V on sm_120");
+        let rows = br * spec.n_rep;
+        assert!(
+            rows >= 64,
+            "seq={seq}: expected rows >= 64 FlashAttention tiles, got {rows}"
+        );
+        let body = plan.single().expect("single attention dispatch").body();
+        let body_use = BodyUse::measure(body).unwrap();
+        assert!(
+            body_use.lds_bytes <= two_stage_cap,
+            "seq={seq}: DoubleAsync LDS {} B exceeds two_stage_lds_cap {two_stage_cap} B",
+            body_use.lds_bytes
+        );
+    }
+
     let graph = causal_attention_graph(32, 8, 2048, 128);
     let program = compile_program(&graph, &target, MatmulPrecision::Narrow);
     let (eqn, plan) = program
@@ -581,35 +674,6 @@ fn nvptx_declared_attention_eliminates_scratch_and_barriers() {
     let KernelChoice::Generated(KernelRequest::Attention(spec)) = program.kernel_choice(eqn) else {
         panic!("expected Attention request");
     };
-    let AttentionSchedule::Tiled {
-        br,
-        bc,
-        micro:
-            AttentionMicro::Fragment {
-                dtype,
-                layout,
-                k_chunk,
-                v_chunk,
-                ..
-            },
-        ..
-    } = spec.schedule
-    else {
-        panic!(
-            "expected fragment AttentionSchedule::Tiled, got {:?}",
-            spec.schedule
-        );
-    };
-    assert_eq!(dtype, FragmentDtype::F16);
-    assert_eq!(layout, FragmentLayout::Declared(LaneMap::NvptxM16N8K16));
-    assert_eq!(k_chunk, spec.dk, "unchunked K on sm_120");
-    assert_eq!(v_chunk, bc, "unchunked V on sm_120");
-    let rows = br * spec.n_rep;
-    assert!(
-        rows >= 64,
-        "sm_120 opt-in shared memory unlocks rows >= 64 FlashAttention tiles, got {rows}"
-    );
-
     let declared_body = plan.single().expect("single attention dispatch").body();
     let declared_use = BodyUse::measure(declared_body).unwrap();
     let declared_barriers = barrier_count(declared_body);
@@ -637,34 +701,43 @@ fn nvptx_declared_attention_eliminates_scratch_and_barriers() {
     let opaque_barriers = barrier_count(&opaque_body);
 
     assert_eq!(
+        declared_body.workgroup_locals.len(),
+        3,
+        "Split-Q Declared Held-Q DoubleAsync declares only [K_ARRAY, P_ARRAY, V_ARRAY]"
+    );
+    assert_eq!(
         opaque_body.workgroup_locals.len(),
-        declared_body.workgroup_locals.len() + 1,
-        "Declared drops SCRATCH_ARRAY while Opaque allocates it"
+        declared_body.workgroup_locals.len() + 7,
+        "Declared Split-Q drops SCRATCH_ARRAY + 6 cross-warp softmax LDS arrays"
     );
     assert!(
         opaque_use.lds_bytes > declared_use.lds_bytes,
-        "Opaque SCRATCH_ARRAY + wider RED_ARRAY must exceed Declared LDS ({} vs {})",
+        "Opaque SCRATCH_ARRAY + softmax LDS must exceed Declared LDS ({} vs {})",
         opaque_use.lds_bytes,
         declared_use.lds_bytes
     );
-    // Unchunked key block drops 2 barriers (score spill + rescale spill) and emit_output drops 1 spill barrier.
     assert_eq!(
         opaque_barriers - declared_barriers,
-        3,
-        "Declared eliminates 2 key-block spill barriers + 1 output spill barrier (declared={declared_barriers}, opaque={opaque_barriers})"
+        5,
+        "Split-Q Declared eliminates 1 loop softmax + 1 post-loop + 2 loop spill + 1 output spill barrier (declared={declared_barriers}, opaque={opaque_barriers})"
     );
 
     let ptx = lower_to_ptx(declared_body, "po1760-attn-declared");
+    assert!(ptx.contains("cp.async.cg.shared.global"));
     assert!(ptx.contains("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"));
     assert!(ptx.contains("ldmatrix.sync.aligned.m8n8.x4.shared.b16"));
+    assert!(ptx.contains("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16"));
+    assert!(ptx.contains("shfl.sync.bfly"));
+    assert!(ptx_opcode_lines(&ptx, "ld.shared").is_empty());
+    assert!(ptx_opcode_lines(&ptx, "ld.global.b16").is_empty());
+    assert!(ptx_opcode_lines(&ptx, "div.rn.f32").is_empty());
     assert!(!ptx.contains("wmma."));
     let dyn_bytes = nvptx_dynamic_shared_bytes(declared_body);
-    if dyn_bytes > 0 {
-        assert!(dyn_bytes > 49_152);
-        assert!(ptx.contains(".extern .shared .align 16 .b8 __poot_dyn_lds[];"));
-    } else {
-        assert!(!ptx.contains(".extern .shared"));
-    }
+    assert_eq!(
+        dyn_bytes, 0,
+        "22,528 B DoubleAsync tile fits within 48 KiB static .shared"
+    );
+    assert!(!ptx.contains(".extern .shared"));
 }
 
 /// POOT-1760 (SC-001 + SC-002): on `sm_120` (`lds_bytes = 101,376` B opt-in), `Qwen3-4B` prefill
@@ -758,9 +831,50 @@ fn sm120_optin_shared_memory_unlocks_128x128_contractions_and_dynamic_shared_ptx
     assert!(saw_128x128, "expected 128x128 contraction tiles on sm_120");
     assert!(saw_static || saw_dynamic);
 
-    // Also prove a >48 KiB attention tile on sm_120 exercises the `.extern .shared` dynamic path end-to-end.
-    let big_attn = causal_attention_graph(32, 8, 8192, 128);
-    let big_prog = compile_program(&big_attn, &target, MatmulPrecision::Narrow);
+    // At ISL=8192 with F16 KV, Qwen3-4B stays on DoubleAsync within <= 48 KiB static `.shared`.
+    let async_8k = causal_attention_graph(32, 8, 8192, 128);
+    let async_8k_prog = compile_program(&async_8k, &target, MatmulPrecision::Narrow);
+    let (_, async_8k_plan) = async_8k_prog
+        .planned()
+        .find(|(eqn, _)| matches!(eqn.op, OpKind::Attention(_)))
+        .expect("8k attention planned");
+    let async_8k_body = async_8k_plan.single().expect("single 8k attention").body();
+    assert_eq!(nvptx_dynamic_shared_bytes(async_8k_body), 0);
+
+    // Also prove a >48 KiB Single attention tile (F32 KV, staged Q + K/V/P > 49_152 B) on sm_120
+    // exercises the `.extern .shared` opt-in dynamic shared memory path end-to-end.
+    let f32_kv_attn = {
+        let (hq, hkv, seq, d) = (32usize, 8usize, 2048usize, 128usize);
+        let b = Builder::for_tests();
+        let q = b
+            .constant("q", TensorType::f32(vec![1, hq, seq, d]))
+            .unwrap();
+        let k = b
+            .constant("k", TensorType::f32(vec![1, hkv, seq, d]))
+            .unwrap();
+        let v = b
+            .constant("v", TensorType::f32(vec![1, hkv, seq, d]))
+            .unwrap();
+        let mask = b
+            .constant("mask", TensorType::f32(vec![1, 1, seq, seq]))
+            .unwrap();
+        let mut plan = b.append_plan(0).unwrap();
+        let out = plan
+            .equation(
+                OpKind::Attention(AttentionAttrs::new(
+                    hq / hkv,
+                    (d as f32).recip().sqrt(),
+                    None,
+                )),
+                [q, k, v, mask].map(|t| Atom::Value(t.id())).to_vec(),
+            )
+            .expect("the attention types");
+        plan.declare_result(out).unwrap();
+        let mut prepared = b.preflight_append(plan).unwrap();
+        let out = b.commit_append(&mut prepared).unwrap();
+        b.finish(out).unwrap()
+    };
+    let big_prog = compile_program(&f32_kv_attn, &target, MatmulPrecision::Narrow);
     let (_, big_plan) = big_prog
         .planned()
         .find(|(eqn, _)| matches!(eqn.op, OpKind::Attention(_)))

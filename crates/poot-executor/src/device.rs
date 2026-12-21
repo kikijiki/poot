@@ -16,7 +16,7 @@ use poot_codegen::CompiledKernel;
 use poot_graph_plan::{ImportedKernel, NpuHandle, Program, Region, Target};
 use poot_kernel_ir::Body;
 use poot_npu_artifacts::{AieInvocation, VpuInvocation};
-use poot_target::{BufferStorage, MemoryTopology, ShareMechanism};
+use poot_target::{BufferStorage, CooperativeLaunch, MemoryTopology, ShareMechanism};
 
 /// A handle to an allocation one device exported, which another device of the same memory imports
 /// ([`Device::export`], [`Device::import`]). The handle keeps the allocation alive: the exporter's buffer,
@@ -88,6 +88,130 @@ pub enum ShareError {
     #[error("the handle was exported by a device that only records and holds no memory")]
     NoMemory,
     /// The device's runtime failed to export or import: its own typed error.
+    #[error(transparent)]
+    Device(Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// Driver-witnessed co-resident grid capacity for one `(kernel, workgroup)` cooperative launch
+/// (POOT-1070, spec POOT-1069). Produced by [`Device::cooperative_grid_limit`] from driver queries,
+/// never guessed from constants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CooperativeGridLimit {
+    /// Compute units (SMs or cooperative CUs) enabled for cooperative launches, from the driver.
+    pub compute_units: u32,
+    /// Co-resident workgroups guaranteed per compute unit for this kernel and workgroup shape.
+    pub blocks_per_cu: u32,
+    /// Total co-resident workgroups guaranteed across the device (`compute_units * blocks_per_cu`).
+    pub max_blocks: u32,
+}
+
+impl CooperativeGridLimit {
+    /// Construct a witnessed limit from the driver's cooperative compute-unit count and per-CU
+    /// active block count.
+    pub fn new(compute_units: u32, blocks_per_cu: u32) -> Self {
+        Self {
+            compute_units,
+            blocks_per_cu,
+            max_blocks: compute_units.saturating_mul(blocks_per_cu),
+        }
+    }
+
+    /// Admit `(grid, workgroup)` against this witnessed co-residency limit. Refuses zero axes with
+    /// [`CooperativeError::InvalidGeometry`] and any grid exceeding `self.max_blocks` (or a zero
+    /// witnessed capacity) with [`CooperativeError::ExceedsCoResidency`] before any device launch.
+    pub fn admits(self, grid: [u32; 3], workgroup: [u32; 3]) -> Result<u64, CooperativeError> {
+        if grid.contains(&0) || workgroup.contains(&0) {
+            return Err(CooperativeError::InvalidGeometry { grid, workgroup });
+        }
+        let requested_blocks = u64::from(grid[0])
+            .saturating_mul(u64::from(grid[1]))
+            .saturating_mul(u64::from(grid[2]));
+        if self.compute_units == 0
+            || self.blocks_per_cu == 0
+            || self.max_blocks == 0
+            || requested_blocks > u64::from(self.max_blocks)
+        {
+            return Err(CooperativeError::ExceedsCoResidency {
+                requested_blocks,
+                max_blocks: self.max_blocks,
+                compute_units: self.compute_units,
+                blocks_per_cu: self.blocks_per_cu,
+            });
+        }
+        Ok(requested_blocks)
+    }
+}
+
+impl std::fmt::Display for CooperativeGridLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} blocks ({} CUs * {} blocks/CU)",
+            self.max_blocks, self.compute_units, self.blocks_per_cu
+        )
+    }
+}
+
+/// One cooperative kernel launch (POOT-1070, spec POOT-1069): every workgroup in `grid` runs
+/// co-resident on the device so cross-block atomics, fences and grid barriers make forward
+/// progress. Unlike [`DeviceDispatch`] (which specifies total threads), `grid` is in workgroups
+/// directly so the caller's co-resident block count is explicit and never rounded.
+pub struct CooperativeDispatch<'a, D: Device + ?Sized> {
+    /// The loaded kernel to run.
+    pub kernel: &'a D::Kernel,
+    /// Read or read-write operands in the kernel's parameter order.
+    pub inputs: &'a [Arg<'a, D>],
+    /// The written output operand (last parameter in the poot slice ABI).
+    pub output: Arg<'a, D>,
+    /// Grid dimensions in workgroups (`[x, y, z]`, each `>= 1`).
+    pub grid: [u32; 3],
+    /// Workgroup dimensions in threads (`[x, y, z]`, each `>= 1`).
+    pub workgroup: [u32; 3],
+}
+
+/// Why a device refused a cooperative-launch query or dispatch (POOT-1070, spec POOT-1069).
+/// Refusals happen before the kernel is launched: a grid that cannot be proven co-resident is
+/// refused here rather than allowed to hang at a cross-block barrier.
+#[derive(Debug, thiserror::Error)]
+pub enum CooperativeError {
+    /// The device's driver does not report cooperative-launch co-residency support (wgpu, raw
+    /// Vulkan, NPUs, or a ROCm/CUDA device without cooperative queues/launch).
+    #[error("{backend} device does not support cooperative launch")]
+    Unsupported {
+        /// The backend that refused (`wgpu`, `vulkan`, `rocm`, `ptx`, ...).
+        backend: &'static str,
+    },
+    /// The launch geometry has a zero axis or exceeds the device's workgroup limits.
+    #[error("cooperative launch geometry invalid: grid {grid:?}, workgroup {workgroup:?}")]
+    InvalidGeometry {
+        /// Requested grid dimensions in workgroups.
+        grid: [u32; 3],
+        /// Requested workgroup dimensions in threads.
+        workgroup: [u32; 3],
+    },
+    /// The requested grid requires more workgroups than the driver witnesses can be co-resident
+    /// for this kernel and workgroup shape.
+    #[error(
+        "cooperative grid of {requested_blocks} workgroups exceeds witnessed co-residency of \
+         {max_blocks} ({compute_units} CUs * {blocks_per_cu} blocks/CU)"
+    )]
+    ExceedsCoResidency {
+        /// Total workgroups requested (`grid[0] * grid[1] * grid[2]`).
+        requested_blocks: u64,
+        /// Maximum co-resident workgroups witnessed by the driver.
+        max_blocks: u32,
+        /// Cooperative compute units reported by the driver.
+        compute_units: u32,
+        /// Co-resident workgroups per compute unit witnessed for this kernel and workgroup shape.
+        blocks_per_cu: u32,
+    },
+    /// Cooperative dispatch was requested while a step recording (`begin`..`finish`) was open.
+    #[error("{backend} device refused cooperative launch while a recording is open")]
+    RecordingOpen {
+        /// The backend that refused.
+        backend: &'static str,
+    },
+    /// The device refused the cooperative launch with a runtime or driver error.
     #[error(transparent)]
     Device(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -720,6 +844,47 @@ pub trait Device {
     fn classify_fault(&self, _error: &Self::Error) -> Option<(String, u32)> {
         None
     }
+
+    /// Driver-reported cooperative-launch capability (POOT-1070, spec POOT-1069): read directly
+    /// from the device's target capabilities (`DeviceCaps::cooperative_launch`), never from
+    /// backend-name guesses. NPUs and backends without a co-residency guarantee report
+    /// [`CooperativeLaunch::Unsupported`].
+    fn cooperative_launch(&self) -> CooperativeLaunch {
+        match self.target() {
+            Target::Gpu { caps, .. } => caps.cooperative_launch,
+            Target::Npu(_) => CooperativeLaunch::Unsupported,
+        }
+    }
+
+    /// Query the driver-witnessed co-resident grid limit for launching `kernel` with `workgroup`
+    /// threads per workgroup (POOT-1070, spec POOT-1069). Returns [`CooperativeError::Unsupported`]
+    /// on any device whose driver does not guarantee cooperative co-residency (the default, for
+    /// wgpu, Vulkan, NPUs, and devices without cooperative queues/launch).
+    fn cooperative_grid_limit(
+        &self,
+        kernel: &Self::Kernel,
+        workgroup: [u32; 3],
+    ) -> Result<CooperativeGridLimit, CooperativeError> {
+        let _ = (kernel, workgroup);
+        Err(CooperativeError::Unsupported {
+            backend: self.backend_name(),
+        })
+    }
+
+    /// Launch `dispatch` cooperatively and wait for completion (POOT-1070, spec POOT-1069).
+    /// Checks the driver's co-residency witness before launching and refuses with a typed
+    /// [`CooperativeError`] whenever co-residency cannot be guaranteed, so a spin-wait on a
+    /// non-resident workgroup is refused rather than hung. Refuses with
+    /// [`CooperativeError::Unsupported`] on any device without driver cooperative-launch support.
+    fn dispatch_cooperative(
+        &mut self,
+        dispatch: CooperativeDispatch<'_, Self>,
+    ) -> Result<(), CooperativeError> {
+        let _ = dispatch;
+        Err(CooperativeError::Unsupported {
+            backend: self.backend_name(),
+        })
+    }
 }
 
 /// Write host `bytes` that are already in hand to `dst` from byte `offset`: [`Device::write_with`] with a
@@ -901,5 +1066,167 @@ mod flush_policy_tests {
             !policy.must_cut(0, 0, 9_000_000),
             "an empty run takes the heavy dispatch alone"
         );
+    }
+
+    /// POOT-1070: `CooperativeGridLimit::admits` admits grids up to `max_blocks`, refuses zero
+    /// axes with `InvalidGeometry`, and refuses any grid beyond `max_blocks` (or zero witnessed
+    /// capacity) with `ExceedsCoResidency`. Mutation: replace `>` with `>=` or drop the
+    /// `requested_blocks > u64::from(self.max_blocks)` check; either the exact-limit row fails or
+    /// the over-resident `max_blocks + 1` row is admitted.
+    #[test]
+    fn cooperative_grid_limit_refuses_zero_and_over_resident_grids() {
+        let limit = CooperativeGridLimit::new(40, 2);
+        assert_eq!(limit.max_blocks, 80);
+        assert_eq!(limit.to_string(), "80 blocks (40 CUs * 2 blocks/CU)");
+        assert_eq!(limit.admits([80, 1, 1], [64, 1, 1]).unwrap(), 80);
+        assert_eq!(limit.admits([10, 4, 2], [32, 1, 1]).unwrap(), 80);
+
+        assert!(matches!(
+            limit.admits([81, 1, 1], [64, 1, 1]),
+            Err(CooperativeError::ExceedsCoResidency {
+                requested_blocks: 81,
+                max_blocks: 80,
+                compute_units: 40,
+                blocks_per_cu: 2,
+            })
+        ));
+        assert!(matches!(
+            limit.admits([0, 1, 1], [64, 1, 1]),
+            Err(CooperativeError::InvalidGeometry {
+                grid: [0, 1, 1],
+                workgroup: [64, 1, 1],
+            })
+        ));
+        assert!(matches!(
+            limit.admits([1, 1, 1], [64, 0, 1]),
+            Err(CooperativeError::InvalidGeometry {
+                grid: [1, 1, 1],
+                workgroup: [64, 0, 1],
+            })
+        ));
+        let zero_cu = CooperativeGridLimit::new(0, 2);
+        assert!(matches!(
+            zero_cu.admits([1, 1, 1], [64, 1, 1]),
+            Err(CooperativeError::ExceedsCoResidency { max_blocks: 0, .. })
+        ));
+        let zero_blocks = CooperativeGridLimit::new(40, 0);
+        assert!(matches!(
+            zero_blocks.admits([1, 1, 1], [64, 1, 1]),
+            Err(CooperativeError::ExceedsCoResidency { max_blocks: 0, .. })
+        ));
+    }
+
+    /// POOT-1070: default `Device` cooperative methods derive `cooperative_launch` from `target()`
+    /// and refuse `cooperative_grid_limit` and `dispatch_cooperative` with
+    /// `CooperativeError::Unsupported` naming the device's backend. Mutation: return `Ok` or
+    /// `CooperativeLaunch::Supported` by default; these assertions go red.
+    #[test]
+    fn default_device_reports_target_cooperative_caps_and_refuses_dispatch() {
+        struct StubDevice {
+            caps: DeviceCaps,
+        }
+        #[derive(Debug, thiserror::Error)]
+        #[error("stub")]
+        struct StubErr;
+        impl Device for StubDevice {
+            type Buffer = ();
+            type Kernel = ();
+            type Recording = ();
+            type Error = StubErr;
+            fn backend_name(&self) -> &'static str {
+                "stub"
+            }
+            fn target(&self) -> Target {
+                Target::Gpu {
+                    backend: poot_target::Backend::SpirvVulkan,
+                    caps: self.caps,
+                }
+            }
+            fn memory_topology(&self) -> MemoryTopology {
+                poot_runtime_common::host_memory::memory_topology(poot_target::MemoryDomain::Local)
+            }
+            fn memory(&self) -> Vec<(BufferRole, MemoryCounterSnapshot)> {
+                Vec::new()
+            }
+            fn copy_mechanism(&mut self) -> CopyMechanism<'_, Self::Error> {
+                CopyMechanism::Native
+            }
+            fn allocate(
+                &mut self,
+                _: BufferRole,
+                _: BufferStorage,
+                _: usize,
+            ) -> Result<(), StubErr> {
+                Ok(())
+            }
+            fn view(&self, _: &(), _: BufferStorage) -> Result<(), StubErr> {
+                Ok(())
+            }
+            fn buffer_elems(&self, _: &()) -> usize {
+                0
+            }
+            fn load_kernel(&mut self, _: &str, _: CompiledKernel) -> Result<(), StubErr> {
+                Ok(())
+            }
+            fn begin(&mut self) -> Result<(), StubErr> {
+                Ok(())
+            }
+            fn dispatch(&mut self, _: DeviceDispatch<'_, Self>) -> Result<(), StubErr> {
+                Ok(())
+            }
+            fn copy(&mut self, _: &(), _: u64, _: &()) -> Result<(), StubErr> {
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<(), StubErr> {
+                Ok(())
+            }
+            fn replay(&mut self, _: &()) -> Result<(), StubErr> {
+                Ok(())
+            }
+            fn write_with(
+                &mut self,
+                _: &(),
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut(Range<usize>, &mut [u8]),
+            ) -> Result<(), StubErr> {
+                Ok(())
+            }
+            fn read(&mut self, _: &(), _: &mut [u8]) -> Result<(), StubErr> {
+                Ok(())
+            }
+            fn synchronize(&mut self) -> Result<(), StubErr> {
+                Ok(())
+            }
+            fn device_time(&self) -> DeviceTime {
+                DeviceTime::Unknown
+            }
+            fn abort(&mut self) -> Result<(), StubErr> {
+                Ok(())
+            }
+        }
+
+        let mut dev = StubDevice {
+            caps: poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        };
+        assert_eq!(dev.cooperative_launch(), CooperativeLaunch::Unsupported);
+        assert!(matches!(
+            dev.cooperative_grid_limit(&(), [64, 1, 1]),
+            Err(CooperativeError::Unsupported { backend: "stub" })
+        ));
+        assert!(matches!(
+            dev.dispatch_cooperative(CooperativeDispatch {
+                kernel: &(),
+                inputs: &[],
+                output: Arg {
+                    buffer: &(),
+                    offset: 0,
+                    elems: 0,
+                },
+                grid: [1, 1, 1],
+                workgroup: [64, 1, 1],
+            }),
+            Err(CooperativeError::Unsupported { backend: "stub" })
+        ));
     }
 }

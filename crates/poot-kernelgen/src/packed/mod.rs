@@ -19,7 +19,7 @@ mod source;
 #[cfg(test)]
 mod identity_tests;
 
-pub(crate) use indexed::{packed_run_carried_registers, packed_run_held_registers};
+pub(crate) use indexed::{ExpertRows, packed_run_carried_registers, packed_run_held_registers};
 pub use kernel::{
     PackedKernelOp, PackedKernelSpec, PackedRunSharing, packed_gemv_body_cost, packed_run_sharing,
 };

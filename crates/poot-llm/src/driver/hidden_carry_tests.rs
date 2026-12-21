@@ -12,11 +12,11 @@ use std::sync::Arc;
 use poot_executor::{Device, DeviceDispatch, Engine};
 use poot_graph_ir::{ElementwiseBinOp, Graph, StateRole, TensorType};
 use poot_graph_plan::{CompileLimits, CompileOptions, Target};
-use poot_models::components::standard::{HIDDEN_CARRY_STATE, Step};
+use poot_models::components::standard::{HIDDEN_CARRY_STATE, Step, recurrent_pos_name};
 use poot_models::io::{ModelSchema, ProgramId, ProgramSpec, StateSpec};
 use poot_models::model::{
-    FamilyKey, HiddenCarry, LogitRows, Model, ModelConfig, ModelError, ModelOutput, ShapeReason,
-    StepSpec, TraceError,
+    FamilyKey, HiddenCarry, LogitRows, Model, ModelConfig, ModelError, ModelOutput, RecurrentCarry,
+    ShapeReason, StepSpec, TraceError, WiringError,
 };
 use poot_models::registry::{ConfigSource, FamilyEntry, ModelParts, RawConfig, Registry};
 use poot_quant::weights::WeightStore;
@@ -51,6 +51,10 @@ enum Kind {
     Kv,
     /// One `Recurrent` state beside the carry.
     Recurrent,
+    /// Calls `carry_recurrent` without per-position states on an emitting verify window.
+    RecurrentUnpositioned,
+    /// Writes raw live `Recurrent` state without declaring `<name>@pos`.
+    RecurrentRawNoPos,
     /// A `Handoff` value one position wider than the step asked for.
     Wide,
     /// Never writes a carry, whatever the step asks.
@@ -62,6 +66,8 @@ impl Kind {
         match name {
             "kv" => Self::Kv,
             "recurrent" => Self::Recurrent,
+            "recurrent_unpositioned" => Self::RecurrentUnpositioned,
+            "recurrent_raw_no_pos" => Self::RecurrentRawNoPos,
             "wide" => Self::Wide,
             "ignoring" => Self::Ignoring,
             other => panic!("no carrier kind {other}"),
@@ -72,6 +78,8 @@ impl Kind {
         match self {
             Self::Kv => "kv",
             Self::Recurrent => "recurrent",
+            Self::RecurrentUnpositioned => "recurrent_unpositioned",
+            Self::RecurrentRawNoPos => "recurrent_raw_no_pos",
             Self::Wide => "wide",
             Self::Ignoring => "ignoring",
         }
@@ -117,13 +125,33 @@ impl Model for Carrier {
             Kind::Kv => step.carry_hidden(&b, hidden)?,
             Kind::Recurrent => {
                 let state = step.recurrent_state(&b, "toy.state", DType::F32, &[WIDTH])?;
-                let last = b.slice(seed, 1, n - 1, n)?;
-                let folded = b.binary(
-                    ElementwiseBinOp::Add,
-                    state.current(),
-                    b.broadcast(last, vec![rows, WIDTH])?,
+                let mut cur = state.current();
+                let mut states = Vec::with_capacity(n);
+                for t in 0..n {
+                    let at = b.slice(seed, 1, t, t + 1)?;
+                    cur = b.binary(
+                        ElementwiseBinOp::Add,
+                        cur,
+                        b.broadcast(at, vec![rows, WIDTH])?,
+                    )?;
+                    states.push(cur);
+                }
+                step.carry_recurrent_positions(&b, state, &states)?;
+                step.carry_hidden(&b, hidden)?;
+            }
+            Kind::RecurrentUnpositioned => {
+                let state = step.recurrent_state(&b, "toy.state", DType::F32, &[WIDTH])?;
+                let cur = state.current();
+                step.carry_recurrent(&b, state, cur)?;
+                step.carry_hidden(&b, hidden)?;
+            }
+            Kind::RecurrentRawNoPos => {
+                let live = b.state_input(
+                    "toy.state",
+                    TensorType::f32(vec![rows, WIDTH]),
+                    StateRole::Recurrent,
                 )?;
-                step.carry_recurrent(&b, state, folded)?;
+                step.carry(live, live);
                 step.carry_hidden(&b, hidden)?;
             }
             Kind::Wide => {
@@ -156,7 +184,10 @@ fn build_carrier(raw: &RawConfig<'_>, _: &WeightStore) -> Result<ModelParts, Mod
     // recurrent kind, one recurrent state: the schema declares exactly that, as `trace` checks.
     let mut step = ProgramSpec::new(ProgramId::STEP, ModelOutput::Logits { vocab: VOCAB })
         .carrying(StateSpec::hand_off());
-    if kind == Kind::Recurrent {
+    if matches!(
+        kind,
+        Kind::Recurrent | Kind::RecurrentUnpositioned | Kind::RecurrentRawNoPos
+    ) {
         step = step.carrying(StateSpec::recurrent("toy.state"));
     }
     let schema = ModelSchema::builder().step(step).build_for(CARRIER)?;
@@ -419,14 +450,16 @@ fn a_kv_only_family_with_the_carry_stays_kv_only_and_every_target_program_declar
     }
 }
 
-/// SC-002: over a recurrent family the rollback copies the recurrent value and not the carry: the
-/// snapshot and restore programs name `toy.state` and its shadow only, so a restore leaves the carry
-/// where the window put it. Mutation: declare the carry `StateRole::Recurrent`; the copies name the
-/// carry and its shadow too and the assertion is red.
+/// SC-002: over a recurrent family, per-position promotion touches only the recurrent value and
+/// its emitted `<name>@pos` slots, never the hidden-state carry: `ModelRole::Promote` names
+/// `toy.state` and `toy.state@pos` only, leaving `hidden_carry` untouched where the verify window
+/// wrote it. Mutation: declare the carry `StateRole::Recurrent`; `promote_entry` names the carry
+/// and its `@pos` buffer too and the assertion is red.
 #[test]
 fn the_rollback_copies_recurrent_state_and_leaves_the_carry_untouched() {
+    let k = 2;
     let driver =
-        prepare(driver_of(Kind::Recurrent, 2, true), &[]).unwrap_or_else(|e| panic!("{e}"));
+        prepare(driver_of(Kind::Recurrent, k, true), &[]).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(driver.caps().unwrap().state, StateResidency::Recurrent);
     assert_eq!(
         driver.settings.hidden,
@@ -434,18 +467,30 @@ fn the_rollback_copies_recurrent_state_and_leaves_the_carry_untouched() {
             positions: nz(CHUNK)
         })
     );
-    let rollback_keys: Vec<_> = driver
+    let promote_keys: Vec<_> = driver
         .ledger
         .entries
         .keys()
-        .filter(|key| matches!(key.role, ModelRole::Snapshot | ModelRole::Restore))
+        .filter(|key| key.role == ModelRole::Promote)
         .collect();
-    assert_eq!(rollback_keys.len(), 2, "a snapshot and a restore entry");
+    assert_eq!(
+        promote_keys.len(),
+        1,
+        "one promote entry, no target snapshot or restore"
+    );
     assert!(
-        rollback_keys
+        !driver
+            .ledger
+            .entries
+            .keys()
+            .any(|key| matches!(key.role, ModelRole::Snapshot | ModelRole::Restore)),
+        "a recurrent target prepares no Snapshot or Restore entries"
+    );
+    assert!(
+        promote_keys
             .iter()
             .all(|key| key.shape.hidden == driver.settings.hidden),
-        "the rollback copies trace the target's decode program, carry included"
+        "the promote entry traces the target's decode program, carry included"
     );
     let decode = driver
         .ledger
@@ -476,17 +521,19 @@ fn the_rollback_copies_recurrent_state_and_leaves_the_carry_untouched() {
         [HIDDEN_CARRY_STATE],
         "the schema declares the carry"
     );
-    let rollback = snapshot::snapshot_entries(&schema, poot_graph_ir::TraceLimits::for_tests())
-        .expect("recurrent state is rolled back")
-        .unwrap();
-    for graph in [&rollback.snapshot, &rollback.restore] {
-        let mut names: Vec<String> = graph
-            .state()
-            .map(|(input, _)| graph.meta(input).name().unwrap().into_owned())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["toy.state", "toy.state@snap"]);
-    }
+    let promote = snapshot::promote_entry(
+        &schema,
+        RecurrentCarry { positions: nz(k) },
+        poot_graph_ir::TraceLimits::for_tests(),
+    )
+    .expect("recurrent state is promoted")
+    .unwrap();
+    let mut names: Vec<String> = promote
+        .state()
+        .map(|(input, _)| promote.meta(input).name().unwrap().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["toy.state", &recurrent_pos_name("toy.state")]);
 }
 
 /// SC-003: a program whose carry is not the aval the step asked for is refused typed at `prepare`,
@@ -540,4 +587,29 @@ fn a_family_that_ignores_the_request_is_refused_typed() {
         panic!("not a typed shape refusal: {error:?}");
     };
     assert_eq!(reason, ShapeReason::HiddenCarryMissing);
+}
+
+#[test]
+fn a_recurrent_verify_window_without_position_emission_is_refused_typed() {
+    let error = prepare(driver_of(Kind::RecurrentUnpositioned, 2, true), &[])
+        .expect_err("carry_recurrent on a multi-token emitting verify window is refused")
+        .error;
+    let DriverError::Unsupported(Unsupported::Trace(TraceError::Wiring(
+        WiringError::RecurrentCarryPositions { found, expected },
+    ))) = error
+    else {
+        panic!("not a RecurrentCarryPositions wiring refusal: {error:?}");
+    };
+    assert_eq!((found, expected), (1, 3));
+
+    let error = prepare(driver_of(Kind::RecurrentRawNoPos, 2, true), &[])
+        .expect_err("missing <name>@pos on an emitting verify window is refused")
+        .error;
+    let DriverError::Unsupported(Unsupported::Trace(TraceError::ShapeUnsupported {
+        reason, ..
+    })) = error
+    else {
+        panic!("not a RecurrentCarryMissing shape refusal: {error:?}");
+    };
+    assert_eq!(reason, ShapeReason::RecurrentCarryMissing);
 }

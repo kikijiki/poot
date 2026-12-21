@@ -861,7 +861,7 @@ impl Driver<Serving> {
         for &(seq, committed, proposed, kept) in &settled {
             self.settle(seq, committed, proposed, kept);
         }
-        self.roll_back(&settled)?;
+        self.settle_recurrent(&settled)?;
         self.mtp_catch_up(rows, &plans)?;
         Ok(results)
     }
@@ -1892,7 +1892,8 @@ impl Driver<Serving> {
                     )
                     .with_kv(kv)
                     .with_logits(logits)
-                    .with_hidden(self.hidden_of(role)),
+                    .with_hidden(self.hidden_of(role))
+                    .with_recurrent(self.recurrent_of(role, width, logits)),
                 head: head.unwrap_or(EntrySuffix::GREEDY),
                 adapters,
             }

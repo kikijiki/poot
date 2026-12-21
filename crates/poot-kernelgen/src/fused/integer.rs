@@ -2,7 +2,7 @@
 
 use super::{
     Alloc, BinOp, Constant, Emitter, FusedScalarOp, KernelGenError, Local, Operand, Place, Rvalue,
-    Statement, Ty, UnOp, copy, is_cmp,
+    Statement, Ty, UnOp, canonical_binary_operands, copy, is_cmp, is_commutative_i32_binop,
 };
 
 pub(super) fn emit_scalar_op_i32(
@@ -23,18 +23,19 @@ pub(super) fn emit_scalar_op_i32(
             true,
         ),
         FusedScalarOp::RemU => emit_i32_rem_u(operands[0].clone(), operands[1].clone(), al, stmts),
-        FusedScalarOp::Binary(b) if is_cmp(b) => emit_i32_cmp(
-            al,
-            stmts,
-            b,
-            operands[0].clone(),
-            operands[1].clone(),
-            false,
-        ),
+        FusedScalarOp::Binary(b) if is_cmp(b) => {
+            let (lhs, rhs) =
+                canonical_binary_operands(is_commutative_i32_binop(b), &operands[0], &operands[1]);
+            emit_i32_cmp(al, stmts, b, lhs, rhs, false)
+        }
         FusedScalarOp::Binary(b @ (BinOp::Shl | BinOp::Shr)) => {
             emit_i32_shift(b, operands[0].clone(), operands[1].clone(), al, stmts)
         }
-        FusedScalarOp::Binary(b) => Rvalue::BinaryOp(b, operands[0].clone(), operands[1].clone()),
+        FusedScalarOp::Binary(b) => {
+            let (lhs, rhs) =
+                canonical_binary_operands(is_commutative_i32_binop(b), &operands[0], &operands[1]);
+            Rvalue::BinaryOp(b, lhs, rhs)
+        }
         FusedScalarOp::Select => emit_select(
             al,
             stmts,

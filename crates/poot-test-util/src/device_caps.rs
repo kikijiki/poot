@@ -8,9 +8,10 @@
 use poot_target::calibration::{Calibrated, Calibration, GFX11_MATRIX_FMA_RATE};
 use poot_target::dram_channels::DramChannels;
 use poot_target::{
-    AMD_RADV_SAFE_MAX_BUFFER_BYTES, Backend, CooperativeMatrixConfig, DeviceCaps, E4m3Storage,
-    FragmentConfig, FragmentDtype, FragmentLayout, FragmentShape, MatrixUnits, Queried,
-    RegisterFile, RoundingConversions, STRIX_HALO_COMPUTE_UNITS, ShaderFeatures, SubgroupSupport,
+    AMD_RADV_SAFE_MAX_BUFFER_BYTES, Backend, CooperativeLaunch, CooperativeMatrixConfig,
+    DeviceCaps, E4m3Storage, FragmentConfig, FragmentDtype, FragmentLayout, FragmentShape,
+    MatrixUnits, Queried, RegisterFile, RoundingConversions, STRIX_HALO_COMPUTE_UNITS,
+    ShaderFeatures, SubgroupSupport,
 };
 use std::num::NonZeroU64;
 
@@ -86,6 +87,7 @@ pub fn wgpu_rdna3_igpu() -> DeviceCaps {
         perf_calibration: Calibrated::STRIX_HALO_VULKAN,
         async_global_to_lds: false,
         lds_bytes_per_compute_unit: Queried::Unknown,
+        cooperative_launch: CooperativeLaunch::Unsupported,
     }
 }
 

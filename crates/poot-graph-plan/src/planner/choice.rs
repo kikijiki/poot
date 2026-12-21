@@ -296,13 +296,6 @@ impl PlannedDispatch {
             dispatch: self.dispatch.with_binding(binding),
         }
     }
-
-    /// Rebind this dispatch's 1-word runtime chunk index (`meta = [chunk]`), sharing its `Arc<Body>`.
-    pub(crate) fn with_delta_chunk_meta(self, chunk: u32) -> Self {
-        Self {
-            dispatch: self.dispatch.with_delta_chunk_meta(chunk),
-        }
-    }
 }
 
 /// The binding of a dispatch over an equation's value operands: the kernel's params are `[operands..,

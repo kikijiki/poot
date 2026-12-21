@@ -1,7 +1,8 @@
 use super::{
-    Atom, ContractionHead, DType, EditError, ElementwiseUnOp, Eqn, FusedOp, FusedOperand,
-    FusedRegion, FusedStep, Graph, HashMap, HashSet, OpKind, RowRegion, RowStep, Storage,
-    TensorType, ValueId, ValueMeta, collapse_reshape_chains, elide_noop_transposes, with_eqns,
+    Atom, ContractionHead, DType, EditError, ElementwiseBinOp, ElementwiseUnOp, Eqn, FusedOp,
+    FusedOperand, FusedRegion, FusedStep, Graph, HashMap, HashSet, OpKind, RedOp, RowRegion,
+    RowStep, Scalar, Storage, TensorType, ValueId, ValueMeta, collapse_reshape_chains, dce,
+    elide_noop_transposes, with_eqns,
 };
 use poot_graph_ir::{ContractionRows, LaneId, LocalId, ValueTable};
 /// The `f32` unaries the pointwise-fusion phase admits into a region. [`kernel_mapping::map_fused_op`]
@@ -611,6 +612,12 @@ fn canonicalize_keepdim_false_reduces(g: &Graph) -> Result<Graph, EditError> {
     out.commit()
 }
 
+mod shape_align;
+use shape_align::{
+    align_equal_numel_pointwise_shapes, fold_unit_axis_sum_reduces,
+    pull_pointwise_across_equal_numel_views,
+};
+
 /// Automatic fusion (G5): group connected eqns into regions and replace each region (>= 2
 /// eqns) with one fused eqn carrying the recipe, so the executor synthesizes a single kernel instead of
 /// one kernel + a global round-trip per primitive. Two region kinds: reduction-rooted [`OpKind::FusedRow`]
@@ -639,7 +646,10 @@ pub(crate) fn fuse(g: &Graph, rows: RowOutputs) -> Result<Graph, EditError> {
     // Then collapse the reshape chains that elision exposes (seq-1 attention q/k/v), shrinking the graph.
     let pre = collapse_reshape_chains(&elide_noop_transposes(g)?)?;
     let g = &if rows == RowOutputs::Multiple {
-        collapse_reshape_chains(&canonicalize_keepdim_false_reduces(&pre)?)?
+        let folded = fold_unit_axis_sum_reduces(&pre)?;
+        let aligned = align_equal_numel_pointwise_shapes(&folded)?;
+        let canon = collapse_reshape_chains(&canonicalize_keepdim_false_reduces(&aligned)?)?;
+        align_equal_numel_pointwise_shapes(&canon)?
     } else {
         pre
     };
@@ -926,6 +936,21 @@ pub(crate) fn fuse_contraction_epilogues(
     g: &Graph,
     head_lowers: impl Fn(&Graph, &Eqn) -> bool,
 ) -> Result<Graph, EditError> {
+    // Evaluate `head_lowers` lazily against the input graph `g` only for heads with an epilogue to
+    // fuse so callers caching views over `g` always observe `g`.
+    let orig_g = g;
+    let lowered_heads: std::cell::RefCell<HashMap<ValueId, bool>> =
+        std::cell::RefCell::new(HashMap::new());
+    let check_head = |head: &Eqn| -> bool {
+        if let Some(&cached) = lowered_heads.borrow().get(&head.out) {
+            return cached;
+        }
+        let ok = head_lowers(orig_g, head);
+        lowered_heads.borrow_mut().insert(head.out, ok);
+        ok
+    };
+    let aligned = pull_pointwise_across_equal_numel_views(g, Some(&check_head))?;
+    let g = &aligned;
     let mut producer: ValueTable<Option<usize>> = ValueTable::filled(g.values().len(), None);
     let mut uses: ValueTable<usize> = ValueTable::filled(g.values().len(), 0);
     let mut readers: ValueTable<Vec<usize>> = ValueTable::filled(g.values().len(), Vec::new());
@@ -1053,7 +1078,7 @@ pub(crate) fn fuse_contraction_epilogues(
             continue;
         };
         // Asked only of a head with an epilogue to fuse: the answer plans the head.
-        if !head_lowers(g, head) {
+        if !check_head(head) {
             continue;
         }
         // The region's inputs: the head result (local 0), then every other value the DAG reads, in step
@@ -1434,28 +1459,14 @@ fn fuse_closed_i32_pointwise(
         .chain(absorbed.iter().copied())
         .collect();
 
-    let is_i32_root = |index: usize| -> bool {
-        if !is_i32_pointwise(g, &g.eqns()[index]) {
-            return false;
-        }
-        let out = g.eqns()[index].out;
-        if pinned.contains(&out) {
-            return true;
-        }
-        let uses = &consumers[out];
-        if uses.is_empty() {
-            return false;
-        }
-        uses.iter().any(|&consumer| {
-            !is_i32_pointwise(g, &g.eqns()[consumer]) || !same_shape(out, g.eqns()[consumer].out)
-        })
-    };
-
     for root in (0..n_eqns).rev() {
-        if claimed.contains(&root) || !is_i32_root(root) {
+        if claimed.contains(&root) || !is_i32_pointwise(g, &g.eqns()[root]) {
             continue;
         }
         let root_out = g.eqns()[root].out;
+        if !pinned.contains(&root_out) && consumers[root_out].is_empty() {
+            continue;
+        }
         let mut ancestors = vec![false; n_eqns];
         let mut pending = vec![root];
         ancestors[root] = true;

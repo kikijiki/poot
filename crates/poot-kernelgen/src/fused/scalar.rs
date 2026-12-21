@@ -72,6 +72,95 @@ pub(crate) fn is_cmp(op: BinOp) -> bool {
     )
 }
 
+/// Whether `op` is a commutative floating-point binary op whose operand order the LLVM backend
+/// canonicalizes (`fadd`, `fmul`, `fcmp oeq`, `fcmp une`). `BinOp::Min` and `BinOp::Max` are
+/// excluded because signed-zero and NaN tie-breaking depend on operand order on AIE and in
+/// `Body::interp`.
+pub(crate) fn is_commutative_float_binop(op: BinOp) -> bool {
+    matches!(op, BinOp::Add | BinOp::Mul | BinOp::Eq | BinOp::Ne)
+}
+
+/// Whether `op` is a commutative integer binary op whose operand order the LLVM backend
+/// canonicalizes (`add`, `mul`, `and`, `or`, `xor`, `icmp eq`, `icmp ne`).
+pub(super) fn is_commutative_i32_binop(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Add
+            | BinOp::Mul
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Eq
+            | BinOp::Ne
+    )
+}
+
+fn cmp_place(a: &Place, b: &Place) -> std::cmp::Ordering {
+    use poot_kernel_ir::ProjectionElem;
+    a.local
+        .index
+        .cmp(&b.local.index)
+        .then_with(|| a.projection.len().cmp(&b.projection.len()))
+        .then_with(|| {
+            for (pa, pb) in a.projection.iter().zip(&b.projection) {
+                let ord = match (pa, pb) {
+                    (ProjectionElem::Deref, ProjectionElem::Deref) => std::cmp::Ordering::Equal,
+                    (ProjectionElem::Deref, ProjectionElem::Index(_)) => std::cmp::Ordering::Less,
+                    (ProjectionElem::Index(_), ProjectionElem::Deref) => {
+                        std::cmp::Ordering::Greater
+                    }
+                    (ProjectionElem::Index(la), ProjectionElem::Index(lb)) => {
+                        la.index.cmp(&lb.index)
+                    }
+                };
+                if !ord.is_eq() {
+                    return ord;
+                }
+            }
+            std::cmp::Ordering::Equal
+        })
+}
+
+fn constant_order_key(c: &Constant) -> (u8, u64) {
+    match *c {
+        Constant::Bool(b) => (0, u64::from(b)),
+        Constant::Usize(u) => (1, u),
+        Constant::I32(i) => (2, u64::from(i as u32)),
+        Constant::U32(u) => (3, u64::from(u)),
+        Constant::F32(f) => (4, u64::from(f.to_bits())),
+        Constant::F64(f) => (5, f.to_bits()),
+    }
+}
+
+fn cmp_operand(a: &Operand, b: &Operand) -> std::cmp::Ordering {
+    match (a, b) {
+        (Operand::Copy(pa), Operand::Copy(pb)) => cmp_place(pa, pb),
+        (Operand::Copy(_), _) => std::cmp::Ordering::Less,
+        (_, Operand::Copy(_)) => std::cmp::Ordering::Greater,
+        (Operand::Move(pa), Operand::Move(pb)) => cmp_place(pa, pb),
+        (Operand::Move(_), Operand::Const(_)) => std::cmp::Ordering::Less,
+        (Operand::Const(_), Operand::Move(_)) => std::cmp::Ordering::Greater,
+        (Operand::Const(ca), Operand::Const(cb)) => {
+            constant_order_key(ca).cmp(&constant_order_key(cb))
+        }
+    }
+}
+
+/// Canonical `(lhs, rhs)` order for commutative binary ops (places by ascending `Local` index
+/// before constants, matching LLVM operand canonicalization), so commuted spellings emit one
+/// `Body` and one `KernelId`.
+pub(super) fn canonical_binary_operands(
+    is_commutative: bool,
+    a: &Operand,
+    b: &Operand,
+) -> (Operand, Operand) {
+    if is_commutative && cmp_operand(a, b).is_gt() {
+        (b.clone(), a.clone())
+    } else {
+        (a.clone(), b.clone())
+    }
+}
+
 pub(super) fn f32_lit(v: f32) -> Operand {
     Operand::Const(Constant::F32(v))
 }
@@ -180,17 +269,29 @@ pub(crate) fn emit_scalar_op(
         FusedScalarOp::Math(m) => Rvalue::MathUnary(m, operands[0].clone()),
         FusedScalarOp::Binary(b) if is_cmp(b) => {
             // a comparison yields i1; compute the bool then cast to f32 (1.0 / 0.0) to stay in the f32 chain.
+            let (lhs, rhs) = canonical_binary_operands(
+                is_commutative_float_binop(b),
+                &operands[0],
+                &operands[1],
+            );
             let bcmp = al.add(Ty::Bool, false);
             stmts.push(Statement::Assign(
                 Place::local(bcmp),
-                Rvalue::BinaryOp(b, operands[0].clone(), operands[1].clone()),
+                Rvalue::BinaryOp(b, lhs, rhs),
             ));
             Rvalue::Cast {
                 to: Ty::F32,
                 operand: copy(Place::local(bcmp)),
             }
         }
-        FusedScalarOp::Binary(b) => Rvalue::BinaryOp(b, operands[0].clone(), operands[1].clone()),
+        FusedScalarOp::Binary(b) => {
+            let (lhs, rhs) = canonical_binary_operands(
+                is_commutative_float_binop(b),
+                &operands[0],
+                &operands[1],
+            );
+            Rvalue::BinaryOp(b, lhs, rhs)
+        }
         FusedScalarOp::Widen => Rvalue::Use(operands[0].clone()),
         FusedScalarOp::I32ToF32 => Rvalue::Cast {
             to: Ty::F32,

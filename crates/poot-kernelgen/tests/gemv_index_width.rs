@@ -54,20 +54,23 @@ fn body(request: &kg::KernelRequest) -> poot_kernel_ir::Body {
         .body
 }
 
-/// The bound is the Gemv's own: 1 index unit per packed word (word-addressed blocks, with the in-block bit span
-/// carried in `slack`), the weight lane's elements per word for a dense weight, and the run, column and window
-/// overshoot; no claim for a planar format (GPTQ act-order reads group ids from a buffer) or a row-selected table
-/// (it reads expert ids).
+/// The bound is the Gemv's own: 1 index unit per packed word (word-addressed blocks and contiguous/group-static
+/// planar formats, with the in-block/planar slack carried in `slack`), the weight lane's elements per word for a
+/// dense weight, and the run, column and window overshoot; `PackedRows::Indexed` is admitted under `Schedule::Gemv`
+/// (its expert ids are clamped in-bounds and the planner bounds the stacked source by `experts * slab_words`), while
+/// act-order GPTQ (`GroupMap::Indexed`, which reads group ids out of a buffer) returns `None`, and any oversized
+/// binding past `IndexBound::U32_LIMIT` falls back to 64-bit indices (`fits_u32 == false`).
 #[test]
 fn the_gemv_states_its_index_bound_only_where_it_forms_every_index_itself() {
     let slack = 256 * 8 + 8 + 256 + 64;
     let q4_k_block_slack = 144 * 8 + 256;
+    let q4_k_bound = IndexBound {
+        scale: 1,
+        slack: slack + q4_k_block_slack,
+    };
     assert_eq!(
         kg::index_bound(&packed(WeightFormat::Q4_K, kg::PackedRows::Blocks)),
-        Some(IndexBound {
-            scale: 1,
-            slack: slack + q4_k_block_slack,
-        })
+        Some(q4_k_bound)
     );
     assert_eq!(
         kg::index_bound(&dense(BufferStorage::bf16_packed())),
@@ -79,8 +82,10 @@ fn the_gemv_states_its_index_bound_only_where_it_forms_every_index_itself() {
     );
     assert_eq!(
         kg::index_bound(&packed(WeightFormat::Q4_K, kg::PackedRows::Indexed)),
-        None
+        Some(q4_k_bound)
     );
+    assert!(q4_k_bound.fits_u32(64_000_000));
+    assert!(!q4_k_bound.fits_u32(IndexBound::U32_LIMIT));
     assert_eq!(
         kg::index_bound(&packed(
             WeightFormat::Gptq {

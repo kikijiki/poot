@@ -53,6 +53,14 @@ pub const KV_TABLE_STATE: &str = "kv.table";
 /// `[seqs, positions, width]` value, the same aval in every program of an executable.
 pub const HIDDEN_CARRY_STATE: &str = "hidden_carry";
 
+/// The suffix of a recurrent state's per-position emitted slot buffer (`<name>@pos`, POOT-1107).
+pub const RECURRENT_POS_SUFFIX: &str = "@pos";
+
+/// The state name of `name`'s per-position emitted slot buffer (`<name>@pos`).
+pub fn recurrent_pos_name(name: &str) -> String {
+    format!("{name}{RECURRENT_POS_SUFFIX}")
+}
+
 /// A component parameter that cannot configure it, naming the field (spec 999: parameters are
 /// validated once, at construction, so tracing with them does not panic).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -148,11 +156,14 @@ pub struct PagedMaps {
     pub write: Traced,
 }
 
-/// One recurrent state a component continues: the carried value and the rows this step reads.
+/// One recurrent state a component continues: the carried value, the rows this step reads, and
+/// when the step emits per-position slots ([`crate::model::RecurrentCarry`]) the slot buffer
+/// `<name>@pos`.
 #[derive(Clone, Copy, Debug)]
 pub struct RecurrentState {
     pool: Traced,
     current: Traced,
+    positions_pool: Option<Traced>,
 }
 
 impl RecurrentState {
@@ -294,6 +305,12 @@ impl Step {
         self.pos
     }
 
+    /// Whether this step emits per-position recurrent states into `<name>@pos`: `true` on a
+    /// multi-token step whose shape carries [`crate::model::RecurrentCarry`].
+    pub fn emits_recurrent(&self) -> bool {
+        self.shape.recurrent.is_some() && self.shape.tokens.get() > 1
+    }
+
     /// Carry `input`'s value to the next step as `output`.
     pub fn carry(&self, input: Traced, output: Traced) {
         self.state.borrow_mut().push((input, output));
@@ -301,8 +318,9 @@ impl Step {
 
     /// The recurrent state `name`, one `row_shape` row of `dtype` per sequence, as this step's rows
     /// continue it (`[rows, ..row_shape]`). The caller computes the next rows and hands them to
-    /// [`Self::carry_recurrent`]. Under a paged layout the carried value is the pool `[seqs, ..row_shape]`
-    /// and the rows are gathered from it by the `state_read` input.
+    /// [`Self::carry_recurrent`] (or [`Self::carry_recurrent_positions`] on an emitting verify
+    /// step). Under a paged layout the carried value is the pool `[seqs, ..row_shape]` and the rows
+    /// are gathered from it by the `state_read` input.
     pub fn recurrent_state(
         &self,
         b: &Builder,
@@ -310,7 +328,23 @@ impl Step {
         dtype: DType,
         row_shape: &[usize],
     ) -> Result<RecurrentState, TraceError> {
-        self.pooled_state(b, name, dtype, row_shape, StateRole::Recurrent)
+        let mut state = self.pooled_state(b, name, dtype, row_shape, StateRole::Recurrent)?;
+        if let Some(carry) = self.shape.recurrent {
+            let leading = match self.shape.kv {
+                KvLayout::Contiguous => self.shape.rows.get(),
+                KvLayout::Paged { seqs, .. } => seqs.get(),
+            };
+            let mut shape = Vec::with_capacity(2 + row_shape.len());
+            shape.push(leading);
+            shape.push(carry.positions.get());
+            shape.extend_from_slice(row_shape);
+            state.positions_pool = Some(b.state_input(
+                &recurrent_pos_name(name),
+                TensorType::new(shape, dtype),
+                StateRole::Recurrent,
+            )?);
+        }
+        Ok(state)
     }
 
     /// The pooled per-sequence state `name` declared with `role`: [`Self::recurrent_state`] and the
@@ -335,33 +369,119 @@ impl Step {
                 Ok(RecurrentState {
                     pool,
                     current: pool,
+                    positions_pool: None,
                 })
             }
             KvLayout::Paged { seqs, .. } => {
                 let pool = pooled(seqs.get())?;
                 let current = b.gather(pool, 0, self.state_read()?)?;
-                Ok(RecurrentState { pool, current })
+                Ok(RecurrentState {
+                    pool,
+                    current,
+                    positions_pool: None,
+                })
             }
         }
     }
 
-    /// Carry `next` (`[rows, ..row_shape]`) as the new value of `state`'s rows. Under a paged layout
-    /// row `r` is written into the pool row `state_write[r]` names (a masked row, -1, writes nothing) and
-    /// every other pool row passes through.
+    /// Commit `next` (`[rows, ..row_shape]`) into a pooled per-sequence state `pool`. Under a paged
+    /// layout row `r` is written into the pool row `state_write[r]` names (a masked row, -1, writes
+    /// nothing) and every other pool row passes through.
+    fn commit_pooled(&self, b: &Builder, pool: Traced, next: Traced) -> Result<(), TraceError> {
+        let carried = match self.shape.kv {
+            KvLayout::Contiguous => next,
+            KvLayout::Paged { seqs, .. } => {
+                b.scatter_update(pool, next, self.state_write(b, seqs.get())?)?
+            }
+        };
+        self.carry(pool, carried);
+        Ok(())
+    }
+
+    /// Carry `next` (`[rows, ..row_shape]`) as the new value of `state`'s rows. On a multi-token
+    /// verify step whose shape requests [`crate::model::RecurrentCarry`], callers must supply every
+    /// position's post-token state through [`Self::carry_recurrent_positions`] instead; calling
+    /// `carry_recurrent` there is a typed [`WiringError::RecurrentCarryPositions`].
     pub fn carry_recurrent(
         &self,
         b: &Builder,
         state: RecurrentState,
         next: Traced,
     ) -> Result<(), TraceError> {
-        let carried = match self.shape.kv {
-            KvLayout::Contiguous => next,
-            KvLayout::Paged { seqs, .. } => {
-                b.scatter_update(state.pool, next, self.state_write(b, seqs.get())?)?
+        if let Some(pos_pool) = state.positions_pool {
+            let tokens = self.shape.tokens.get();
+            if tokens > 1 {
+                return Err(WiringError::RecurrentCarryPositions {
+                    expected: tokens,
+                    found: 1,
+                }
+                .into());
             }
+            self.commit_pooled(b, state.pool, next)?;
+            self.carry(pos_pool, pos_pool);
+            return Ok(());
+        }
+        self.commit_pooled(b, state.pool, next)
+    }
+
+    /// Carry `per_position` (`tokens` values of `[rows, ..row_shape]`, one post-token state per
+    /// step position `0..tokens`): the final position `tokens - 1` updates `state`'s live rows, and
+    /// when the step emits per-position slots ([`Self::emits_recurrent`]) the pre-final positions
+    /// `0..tokens - 1` populate `<name>@pos` (padded to the carry's slot extent if narrower). On a
+    /// non-emitting step only the final position is carried, with no `<name>@pos` state or overhead.
+    pub fn carry_recurrent_positions(
+        &self,
+        b: &Builder,
+        state: RecurrentState,
+        per_position: &[Traced],
+    ) -> Result<(), TraceError> {
+        let tokens = self.shape.tokens.get();
+        if per_position.len() != tokens {
+            return Err(WiringError::RecurrentCarryPositions {
+                expected: tokens,
+                found: per_position.len(),
+            }
+            .into());
+        }
+        let final_state = per_position[tokens - 1];
+        self.commit_pooled(b, state.pool, final_state)?;
+        let Some(pos_pool) = state.positions_pool else {
+            return Ok(());
         };
-        self.carry(state.pool, carried);
-        Ok(())
+        if tokens == 1 {
+            self.carry(pos_pool, pos_pool);
+            return Ok(());
+        }
+        let slots = self
+            .shape
+            .recurrent
+            .expect("positions_pool is declared iff shape.recurrent is Some")
+            .positions
+            .get();
+        let pre_final = &per_position[..tokens - 1];
+        let row_aval = b.aval(pre_final[0])?;
+        let rows = row_aval.shape[0];
+        let row_tail = &row_aval.shape[1..];
+        let mut slot_shape = Vec::with_capacity(2 + row_tail.len());
+        slot_shape.push(rows);
+        slot_shape.push(1);
+        slot_shape.extend_from_slice(row_tail);
+        let mut parts: Vec<Traced> = pre_final
+            .iter()
+            .map(|&s| b.reshape(s, slot_shape.clone()))
+            .collect::<Result<_, _>>()?;
+        if pre_final.len() < slots {
+            let last_slot = *parts.last().expect("tokens >= 2 has a pre-final state");
+            let mut pad_shape = slot_shape;
+            pad_shape[1] = slots - pre_final.len();
+            parts.push(b.broadcast(last_slot, pad_shape)?);
+        }
+        let emitted = if parts.len() == 1 {
+            parts[0]
+        } else {
+            b.concat(1, &parts)?
+        };
+        self.commit_pooled(b, pos_pool, emitted)
     }
 
     /// The hidden-state carry the step's shape names, declared once with rows of `width`; `None` for
@@ -431,7 +551,7 @@ impl Step {
             let kept = b.slice(carry.state.current, 1, tokens, carry.positions)?;
             b.concat(1, &[hidden, kept])?
         };
-        self.carry_recurrent(b, carry.state, next)?;
+        self.commit_pooled(b, carry.state.pool, next)?;
         Ok(())
     }
 
@@ -459,7 +579,7 @@ impl Step {
             let kept = b.slice(carry.state.current, 1, 1, carry.positions)?;
             b.concat(1, &[last, kept])?
         };
-        self.carry_recurrent(b, carry.state, next)?;
+        self.commit_pooled(b, carry.state.pool, next)?;
         Ok(())
     }
 

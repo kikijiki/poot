@@ -131,6 +131,9 @@ pub struct HsacoModule {
     pub group_segment_size: u32,
     /// Private segment (scratch) size in bytes per work-item (from the kernel descriptor).
     pub private_segment_size: u32,
+    /// Hardware-allocated VGPR count per work-item, read from the `.kd` kernel descriptor
+    /// (`None` if no `.kd` descriptor was found).
+    pub(crate) vgpr_count: Option<u32>,
     /// Exact KERNEL symbol selected while loading this single-kernel module.
     pub(crate) kernel_symbol: String,
     /// The originating initialized HSA runtime and executable-destruction authority.
@@ -175,6 +178,15 @@ pub(crate) struct ModuleConstruction {
     pub(crate) executable: Option<bindings::hsa_executable_t>,
 }
 
+/// Kernel descriptor metadata queried from a loaded HSACO executable symbol and its `.kd` entry.
+pub(crate) struct KernelDescriptorInfo {
+    pub(crate) kernel_object: u64,
+    pub(crate) kernarg_size: u32,
+    pub(crate) group_segment_size: u32,
+    pub(crate) private_segment_size: u32,
+    pub(crate) vgpr_count: Option<u32>,
+}
+
 impl ModuleConstruction {
     pub(crate) fn new(owner: Arc<dyn ResourceOwner>, poison: DevicePoison) -> Self {
         Self {
@@ -187,10 +199,7 @@ impl ModuleConstruction {
 
     pub(crate) fn finish(
         mut self,
-        kernel_object: u64,
-        kernarg_size: u32,
-        group_segment_size: u32,
-        private_segment_size: u32,
+        info: KernelDescriptorInfo,
         kernel_symbol: String,
         args: Arc<[poot_codegen::ArgSchema]>,
     ) -> HsacoModule {
@@ -200,10 +209,11 @@ impl ModuleConstruction {
             .expect("module construction finished without an executable");
         HsacoModule {
             exec,
-            kernel_object,
-            kernarg_size,
-            group_segment_size,
-            private_segment_size,
+            kernel_object: info.kernel_object,
+            kernarg_size: info.kernarg_size,
+            group_segment_size: info.group_segment_size,
+            private_segment_size: info.private_segment_size,
+            vgpr_count: info.vgpr_count,
             kernel_symbol,
             owner: Arc::clone(&self.owner),
             poison: self.poison.clone(),
@@ -483,13 +493,31 @@ impl RocmContext {
             group_segment_size,
             private_segment_size,
         );
-        // 8. Transfer the executable to the module. Dropping `construction` destroys the reader; the
+        // 8. Read allocated VGPRs from the selected kernel's `.kd` descriptor (compute_pgm_rsrc1
+        // at offset +48, bits 0..=5 = GRANULATED_WORKITEM_VGPR_COUNT; granule is 8 on wave32 and 4
+        // on wave64 per AMDHSAKernelDescriptor.h).
+        let vgpr_count = kd_offsets
+            .iter()
+            .find(|(name, _)| kernel_symbol_matches(name, &sym_name))
+            .or_else(|| kd_offsets.first())
+            .and_then(|(_, kd_off)| {
+                let rsrc1_off = kd_off + 48;
+                let bytes: [u8; 4] = patched.get(rsrc1_off..rsrc1_off + 4)?.try_into().ok()?;
+                let rsrc1 = u32::from_le_bytes(bytes);
+                let granulated = rsrc1 & 0x3f;
+                let granule = if self.wavefront == 32 { 8 } else { 4 };
+                Some((granulated + 1) * granule)
+            });
+        // 9. Transfer the executable to the module. Dropping `construction` destroys the reader; the
         // executable is owned by the returned module.
         Ok(Arc::new(construction.finish(
-            kernel_object,
-            kernarg_size,
-            group_segment_size,
-            private_segment_size,
+            KernelDescriptorInfo {
+                kernel_object,
+                kernarg_size,
+                group_segment_size,
+                private_segment_size,
+                vgpr_count,
+            },
             sym_name,
             Arc::from(kernel.args()),
         )))
@@ -697,6 +725,7 @@ impl RocmContext {
 
         let mut publisher = LiveAqlChunkSink {
             context: self,
+            queue: self.queue,
             doorbell: q.doorbell_signal,
             writer: AqlRingWriter {
                 packets: block.packets(),
@@ -724,6 +753,108 @@ impl RocmContext {
             // abandoned, and a loss reports all of it.
             Err(failure) => Err(self.give_up(failure, "upload back-pressure", [batch.into()])),
         }
+    }
+
+    /// Dispatch a single cooperative kernel on the agent's `HSA_QUEUE_TYPE_COOPERATIVE` queue and
+    /// wait for completion (POOT-1070, spec POOT-1069). Checks the driver-witnessed co-residency
+    /// capacity (`cooperative_occupancy`) before touching any queue and refuses with
+    /// [`RocmError::CooperativeUnsupported`], [`RocmError::CooperativeInvalidGeometry`], or
+    /// [`RocmError::CooperativeExceedsCoResidency`] whenever co-residency cannot be guaranteed.
+    ///
+    /// `grid` is in workgroups (not work-items); `workgroup` is in work-items per workgroup.
+    pub fn dispatch_cooperative(
+        &self,
+        kernel: &KernelHandle,
+        kernarg: &BoundKernarg,
+        elements: &[poot_target::ElementKind],
+        grid: [u32; 3],
+        workgroup: [u32; 3],
+    ) -> Result<(), RocmError> {
+        self.ensure_no_active_host_write("dispatch_cooperative")?;
+        self.ensure_not_poisoned("dispatch_cooperative")?;
+        if grid.contains(&0) || workgroup.contains(&0) {
+            return Err(RocmError::CooperativeInvalidGeometry { grid, workgroup });
+        }
+        let (compute_units, blocks_per_cu) = self.cooperative_occupancy(kernel, workgroup)?;
+        let requested_blocks = u64::from(grid[0])
+            .saturating_mul(u64::from(grid[1]))
+            .saturating_mul(u64::from(grid[2]));
+        let max_blocks = compute_units.saturating_mul(blocks_per_cu);
+        if max_blocks == 0 || requested_blocks > u64::from(max_blocks) {
+            return Err(RocmError::CooperativeExceedsCoResidency {
+                requested_blocks,
+                max_blocks,
+                compute_units,
+                blocks_per_cu,
+            });
+        }
+        let (Some(gx), Some(gy), Some(gz)) = (
+            grid[0].checked_mul(workgroup[0]),
+            grid[1].checked_mul(workgroup[1]),
+            grid[2].checked_mul(workgroup[2]),
+        ) else {
+            return Err(RocmError::CooperativeInvalidGeometry { grid, workgroup });
+        };
+        let prepared = self.prepare(
+            "dispatch_cooperative",
+            kernel,
+            kernarg,
+            elements,
+            (gx, gy, gz),
+            (workgroup[0], workgroup[1], workgroup[2]),
+        )?;
+        // Order after any prior ordinary dispatches and staged uploads.
+        self.complete_pending("dispatch_cooperative")?;
+        self.drain_uploads("dispatch_cooperative")?;
+
+        let coop_queue = self.get_or_create_cooperative_queue()?;
+        let completion = self.create_signal()?;
+        let block = PacketBlock::new([prepared]);
+        // SAFETY: `coop_queue` is the live validated cooperative queue owned by `self`.
+        let q = unsafe { &*(coop_queue as *const crate::queue::QueueLayout) };
+        let queue_size = u64::from(q.size);
+        let ring = q.base_address as *mut bindings::hsa_kernel_dispatch_packet_t;
+        let mut publisher = LiveAqlChunkSink {
+            context: self,
+            queue: coop_queue,
+            doorbell: q.doorbell_signal,
+            writer: AqlRingWriter {
+                packets: block.packets(),
+                completion,
+                dispatch_signals: &[],
+                ring,
+            },
+        };
+        let published = publication::publish_chunks(block.len(), queue_size, &mut publisher);
+        let held = Held {
+            staging: None,
+            shared_staging: None,
+            block: Some(block),
+            dispatch_signals: Vec::new(),
+        };
+        if let Err(failure) = published {
+            return Err(self.give_up(
+                failure,
+                "dispatch_cooperative",
+                [Abandoned {
+                    signal: completion,
+                    held,
+                }],
+            ));
+        }
+        self.batch_waits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Err(failure) = self.await_signal(completion) {
+            return Err(self.give_up(
+                failure,
+                "dispatch_cooperative",
+                [Abandoned {
+                    signal: completion,
+                    held,
+                }],
+            ));
+        }
+        self.release_completed_batch(completion, &held)
     }
 
     /// Wait for every enqueued batch (the replays since the last completion) with one bounded wait
@@ -938,6 +1069,11 @@ impl KernelHandle {
         self.module.private_segment_size
     }
 
+    /// Hardware-allocated VGPR count per work-item from the `.kd` descriptor, if present.
+    pub(crate) fn vgpr_count(&self) -> Option<u32> {
+        self.module.vgpr_count
+    }
+
     /// This kernel's argument schema, one entry per data buffer it binds, in binding order (card 608):
     /// copied from the `CompiledKernel` `load_hsaco` loaded it from.
     pub fn args(&self) -> &[poot_codegen::ArgSchema] {
@@ -1114,10 +1250,13 @@ pub(crate) mod test_only {
             construction.executable = Some(bindings::hsa_executable_t { handle: 0 });
             KernelHandle {
                 module: Arc::new(construction.finish(
-                    kernel_object,
-                    kernarg_size,
-                    group_segment_size,
-                    private_segment_size,
+                    KernelDescriptorInfo {
+                        kernel_object,
+                        kernarg_size,
+                        group_segment_size,
+                        private_segment_size,
+                        vgpr_count: Some(32),
+                    },
                     "kernel.kd".into(),
                     Arc::from(args),
                 )),

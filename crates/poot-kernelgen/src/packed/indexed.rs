@@ -17,7 +17,7 @@ use poot_quant::OperandStorage;
 
 use super::decode_plan::DecodePlan;
 use super::planar::{PlanarPlan, PlanarRow};
-use super::source::Source;
+use super::source::{PieceAlignment, Source};
 use crate::KernelGenError;
 use crate::contraction::{
     Epilogue, GroupedRows, META_EXPERTS, META_N, META_PACKED_SLAB_WORDS, RowExpert, TiledBody,
@@ -27,55 +27,87 @@ use crate::emit::{Emit, bin, copy, emit_read_meta};
 use crate::helpers::{ld, local, slice_dtype};
 use crate::precision::{ProductRead, stored_ty};
 
-/// The row selection of an indexed packed Gemv: the `ids` buffer and the `metadata` buffer to read it from.
+/// The row selection of an indexed packed Gemv: the `ids` buffer, the `metadata` buffer to read it
+/// from, and the launch-known per-source slab strides (`META_PACKED_SLAB_WORDS..`) when provided.
 #[derive(Clone, Copy)]
-pub(crate) struct ExpertRows {
+pub(crate) struct ExpertRows<'a> {
     pub(crate) ids: Local,
     pub(crate) metadata: Local,
+    pub(crate) slab_strides: &'a [u32],
 }
 
-/// What flat output column `row` reads: the weight row inside its expert's slab, the expert's slab in each
-/// source, the output row width, and the poison to add to the column's first term.
-pub(crate) struct SelectedRow {
-    /// The weight row `n` (`row % N`) the decode addresses inside the slab.
-    pub(crate) weight_row: Local,
+/// What a lane's `rows` flat output columns read from an expert-stacked table, resolved once per
+/// lane before the `K` loop: the activation row `m`, each lane row's within-expert weight row, the
+/// expert's slab word offset in each source, the output row width `N`, and the poison to combine
+/// into each row's reduced sum after the `K` loop.
+pub(crate) struct SelectedRows {
+    /// Activation row `m` (`weight_rows[0] / N`).
+    pub(crate) m: Local,
+    /// Within-expert weight row `n_r = weight_rows[r] % N` for each `r in 0..rows`.
+    weight_rows: Vec<Local>,
     /// `N`: the weight's `out`, which a planar decode needs as its out extent.
     pub(crate) out_rows: Local,
     /// `0.0` for a valid expert id and NaN otherwise.
     pub(crate) poison: Local,
-    /// `u32`-word offset of the selected expert's slab in each source, in source order.
-    slab_words: Vec<Local>,
+    /// `(u32-word offset, proven slab alignment in bits)` of the selected expert's slab in each source.
+    slab_words: Vec<(Local, u32)>,
 }
 
-impl SelectedRow {
-    /// The `u32`-word offset of the selected expert's slab in source `index`.
-    pub(crate) fn slab_word(&self, index: usize) -> Local {
-        self.slab_words[index]
+impl SelectedRows {
+    /// Within-expert weight row for lane row `row_index`.
+    pub(crate) fn weight_row(&self, row_index: usize) -> Local {
+        self.weight_rows[row_index]
+    }
+
+    /// All within-expert weight rows in lane-row order.
+    pub(crate) fn weight_rows(&self) -> &[Local] {
+        &self.weight_rows
     }
 
     /// Source `index` (a buffer of `words`) read relative to the selected expert's slab.
     pub(crate) fn source(&self, index: usize, words: Local) -> Source {
-        Source {
-            words,
-            slab_word: Some(self.slab_words[index]),
-        }
+        let (slab_word, align_bits) = self.slab_words[index];
+        Source::in_slab(words, slab_word, align_bits)
     }
 }
 
-impl ExpertRows {
-    /// The selection for flat output column `row` over `sources` source buffers. Emitted at the run read, so
-    /// the id is read once per run, at an index every lane of a column computes alike.
-    pub(crate) fn select(self, e: &mut Emit, row: Local, sources: usize) -> SelectedRow {
+impl ExpertRows<'_> {
+    /// Resolve expert selection once per lane before the `K` loop over `weight_rows` and `sources`
+    /// source buffers. All `rows` of a lane share `m = weight_rows[0] / N` whenever `rows` divides
+    /// `N` (otherwise the Gemv frame's block-straddle poison already turns every row's sum to NaN).
+    pub(crate) fn select_rows(
+        self,
+        e: &mut Emit,
+        weight_rows: &[Local],
+        sources: usize,
+    ) -> SelectedRows {
         let n = emit_read_meta(e, self.metadata, META_N);
         let experts = emit_read_meta(e, self.metadata, META_EXPERTS);
-        let m = bin(e, Ty::Usize, BinOp::Div, copy(row), copy(n));
-        let weight_row = bin(e, Ty::Usize, BinOp::Rem, copy(row), copy(n));
+        let m = bin(e, Ty::Usize, BinOp::Div, copy(weight_rows[0]), copy(n));
+        let mapped_rows: Vec<Local> = weight_rows
+            .iter()
+            .map(|&row| bin(e, Ty::Usize, BinOp::Rem, copy(row), copy(n)))
+            .collect();
         let RowExpert { expert, valid } = emit_row_expert(e, self.ids, m, experts);
-        SelectedRow {
-            weight_row,
+        let poison = emit_poison(e, valid);
+        let slab_words = slab_words(e, self.metadata, expert, sources)
+            .into_iter()
+            .enumerate()
+            .map(|(source, word)| {
+                let align_bits = self
+                    .slab_strides
+                    .get(source)
+                    .copied()
+                    .map_or(32, PieceAlignment::slab_align_bits);
+                (word, align_bits)
+            })
+            .collect();
+        SelectedRows {
+            m,
+            weight_rows: mapped_rows,
             out_rows: n,
-            poison: emit_poison(e, valid),
-            slab_words: slab_words(e, self.metadata, expert, sources),
+            poison,
+            slab_words,
         }
     }
 }
@@ -116,13 +148,16 @@ pub(super) fn indexed_register_tiled(
     name: &str,
     format: poot_quant::WeightFormat,
     launch: TiledLaunch,
+    k: usize,
     epilogue: Option<&Epilogue>,
     read: ProductRead,
     conversions: poot_target::RoundingConversions,
 ) -> Result<Body, KernelGenError> {
     let descriptor = format.descriptor();
     let decode = match descriptor.storage {
-        OperandStorage::Planar(_) => Decode::Planar(PlanarPlan::of(&descriptor)?.on(conversions)),
+        OperandStorage::Planar(_) => {
+            Decode::Planar(PlanarPlan::of(&descriptor)?.on(conversions).with_k(Some(k)))
+        }
         _ => Decode::Block(DecodePlan::of(&descriptor)?.on(conversions)),
     };
     let sources = match &decode {
@@ -158,10 +193,7 @@ pub(super) fn indexed_register_tiled(
         words
             .iter()
             .zip(step)
-            .map(|(&words, &slab_word)| Source {
-                words,
-                slab_word: Some(slab_word),
-            })
+            .map(|(&words, &slab_word)| Source::in_slab(words, slab_word, 32))
             .collect()
     };
     let mut run = |e: &mut Emit,
@@ -273,10 +305,7 @@ fn emit_stub_run(
     let mut carried = Vec::new();
     match &decode {
         Decode::Block(plan) => {
-            let source = Source {
-                words: words(0),
-                slab_word: Some(slabs[0]),
-            };
+            let source = Source::in_slab(words(0), slabs[0], 32);
             if loads_only {
                 carried = plan.emit_run_load(&mut e, source, row, k0, run, k);
             } else {
@@ -287,10 +316,7 @@ fn emit_stub_run(
             let sources: Vec<Source> = slabs
                 .iter()
                 .enumerate()
-                .map(|(index, &slab)| Source {
-                    words: words(index),
-                    slab_word: Some(slab),
-                })
+                .map(|(index, &slab)| Source::in_slab(words(index), slab, 32))
                 .collect();
             if loads_only {
                 let at = PlanarRow {
@@ -1198,6 +1224,215 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// POOT-1768 (kernel tier, GPU-free): indexed decode Gemvs (`PackedContraction { rows: Indexed }` and
+    /// `SiblingGemvWeights::PackedIndexed`) preserve proven 64/128-bit vector weight loads across expert slabs whose
+    /// `slab_words` stride is word-vector aligned (`E2m1Row32` and `Q4_K`), emit pure vector-only accesses on planar
+    /// `codes` when `K` is a known multiple of `unroll`, and fall back safely to scalar 32-bit reads when an expert
+    /// slab has an odd word stride (`slab_words % 2 == 1`).
+    #[test]
+    fn aligned_expert_slabs_emit_vector_weight_loads_and_odd_slabs_stay_scalar() {
+        use poot_graph_ir::OperandPrecision;
+        use poot_kernel_ir::{Local, Rvalue, Statement};
+        use poot_target::{DeviceCaps, RoundingConversions};
+
+        use crate::contraction::{
+            Epilogue, EpilogueInput, EpilogueStep, SiblingGemvMode, SiblingGemvSpec,
+            SiblingGemvWeights, TiledRead, sibling_contraction,
+        };
+        use crate::fused::FusedScalarOp;
+        use crate::helpers::local;
+        use crate::{FloatOp, GemvActivation, GemvRows, LoadDepth};
+
+        let count_accesses = |body: &poot_kernel_ir::Body, target: Local| -> (usize, usize) {
+            let mut vec_loads = 0usize;
+            let mut all_reads = 0usize;
+            for stmt in body.blocks.iter().flat_map(|bb| &bb.statements) {
+                stmt.for_each_read(|l| all_reads += usize::from(l == target));
+                if let Statement::Assign(_, Rvalue::VectorLoad { place, align_bytes }) = stmt
+                    && place.local == target
+                {
+                    assert!(
+                        *align_bytes >= 8,
+                        "expected >= 8B alignment on {target:?}, got {align_bytes}"
+                    );
+                    vec_loads += 1;
+                }
+            }
+            (vec_loads, all_reads.saturating_sub(vec_loads))
+        };
+
+        let schedule = Schedule::Gemv {
+            width: 256,
+            cols: 8,
+            unroll: 32,
+            activation: GemvActivation::Scalar,
+            rows: GemvRows::ONE,
+            depth: LoadDepth::ONE,
+        };
+        let exact_read = TiledRead {
+            precision: OperandPrecision::Exact,
+            activation_stored: None,
+            conversions: RoundingConversions::NONE,
+        };
+        let (out, k, rows) = (8usize, 256usize, 4usize);
+
+        for format in [WeightFormat::E2m1Row32, WeightFormat::Q4_K] {
+            let aligned_case = case(format, out, k);
+            let aligned_meta = aligned_case.metadata(rows, 0);
+            assert!(
+                aligned_meta[6..].iter().all(|&w| w.is_multiple_of(4)),
+                "{format:?}: expected 16-byte aligned slab_words, got {:?}",
+                &aligned_meta[6..]
+            );
+            let aligned_body = packed_contraction(
+                "indexed_vec_aligned",
+                format,
+                schedule,
+                &aligned_meta,
+                None,
+                PackedRows::Indexed,
+                exact_read,
+                65_536,
+            )
+            .unwrap();
+            aligned_body.verify().unwrap();
+            let (vec_loads, other_reads) = count_accesses(&aligned_body, local(3));
+            assert!(
+                vec_loads > 0,
+                "{format:?}: expected VectorLoad on primary weight source local(3)"
+            );
+            if format == WeightFormat::E2m1Row32 {
+                assert_eq!(
+                    other_reads, 0,
+                    "E2m1Row32 K%unroll==0 must keep local(3) codes pure VectorLoad for SPIR-V vector_binding"
+                );
+            }
+
+            // Odd slab stride (`slab_words + 1`) shifts odd experts to 4-mod-16 byte offsets: must emit 0 vector loads
+            // and still decode every routed expert accurately in the KIR interpreter.
+            let mut odd_meta = aligned_meta.clone();
+            odd_meta[6] += 1;
+            let odd_body = packed_contraction(
+                "indexed_odd_slab",
+                format,
+                schedule,
+                &odd_meta,
+                None,
+                PackedRows::Indexed,
+                exact_read,
+                65_536,
+            )
+            .unwrap();
+            odd_body.verify().unwrap();
+            let (odd_vec_loads, odd_scalar_reads) = count_accesses(&odd_body, local(3));
+            assert_eq!(
+                odd_vec_loads, 0,
+                "{format:?}: odd slab_words={} must not emit VectorLoad on local(3)",
+                odd_meta[6]
+            );
+            assert!(odd_scalar_reads > 0);
+
+            // Pad source 0 to `odd_meta[6]` words per expert and verify KIR interpreter execution against `decode_row`.
+            let orig_slab_words = aligned_meta[6] as usize;
+            let odd_slab_words = odd_meta[6] as usize;
+            let mut odd_src0 = Vec::with_capacity(odd_slab_words * EXPERTS + 1);
+            for e in 0..EXPERTS {
+                let start = e * orig_slab_words;
+                odd_src0
+                    .extend_from_slice(&aligned_case.sources[0][start..start + orig_slab_words]);
+                odd_src0.push(0);
+            }
+            odd_src0.push(0);
+
+            let ids = [2i32, 1, 0, 1];
+            let x: Vec<f32> = (0..rows * k)
+                .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.0625)
+                .collect();
+            let mut buffers = vec![Buffer::from_f32s(&x), Buffer::from_i32s(&ids)];
+            buffers.push(Buffer::from_u32s(&odd_src0));
+            for src in &aligned_case.sources[1..] {
+                buffers.push(Buffer::from_u32s(src));
+            }
+            buffers.push(Buffer::from_u32s(&odd_meta));
+            buffers.push(Buffer::from_f32s(&vec![0.0; rows * out]));
+            let grid_threads = schedule.grid_threads(1, rows, out) as u32;
+            let wg = odd_body.workgroup_size[0];
+            run(&odd_body, [grid_threads.div_ceil(wg), 1, 1], &mut buffers).unwrap();
+            let got = buffers.pop().unwrap().to_f32s().unwrap();
+            let mut w_row = vec![0.0f32; k];
+            for (m, &id) in ids.iter().enumerate() {
+                for n in 0..out {
+                    aligned_case
+                        .stack
+                        .decode_row(id as usize, n, &mut w_row)
+                        .unwrap();
+                    let want: f32 = (0..k).map(|c| x[m * k + c] * w_row[c]).sum();
+                    let val = got[m * out + n];
+                    assert!(
+                        (val.is_nan() && want.is_nan())
+                            || (val - want).abs() <= 1e-3 * want.abs().max(1.0),
+                        "{format:?} odd-slab row {m} (expert {id}) col {n}: {val} vs {want}"
+                    );
+                }
+            }
+        }
+
+        // Combined PackedIndexed SiblingGemv also threads proven slab alignment to every sibling weight reader.
+        let caps = DeviceCaps::rocm_default();
+        let epilogue = Epilogue {
+            dt: poot_kernel_ir::Ty::F32,
+            out_shape: vec![rows, out],
+            leaves: Vec::new(),
+            steps: vec![EpilogueStep {
+                op: FloatOp::new(FusedScalarOp::Binary(poot_kernel_ir::BinOp::Mul)).unwrap(),
+                inputs: vec![EpilogueInput::Head, EpilogueInput::Sibling(1)],
+            }],
+            output: EpilogueInput::Step(0),
+        };
+        let sib_schedule = Schedule::Gemv {
+            width: 256,
+            cols: 2,
+            unroll: 16,
+            activation: GemvActivation::Scalar,
+            rows: GemvRows::ONE,
+            depth: LoadDepth::ONE,
+        };
+        for (format, sib_code_locals) in [
+            (WeightFormat::Q4_K, [local(2), local(3)]),
+            (WeightFormat::E2m1Row32, [local(2), local(4)]),
+        ] {
+            let spec = SiblingGemvSpec {
+                weights: SiblingGemvWeights::PackedIndexed {
+                    format,
+                    experts: EXPERTS,
+                    m: rows,
+                },
+                mode: SiblingGemvMode::Combined {
+                    siblings: 2,
+                    n: out,
+                    epilogue: epilogue.clone(),
+                },
+                schedule: sib_schedule,
+                k,
+            };
+            let sib_body = sibling_contraction("indexed_sibling_vec", &spec, &caps).unwrap();
+            sib_body.verify().unwrap();
+            for code_local in sib_code_locals {
+                let (vec_loads, other_reads) = count_accesses(&sib_body, code_local);
+                assert!(
+                    vec_loads > 0,
+                    "{format:?}: expected VectorLoad on sibling weight code param {code_local:?}"
+                );
+                if format == WeightFormat::E2m1Row32 {
+                    assert_eq!(
+                        other_reads, 0,
+                        "E2m1Row32 sibling code param {code_local:?} must have zero scalar reads"
+                    );
                 }
             }
         }

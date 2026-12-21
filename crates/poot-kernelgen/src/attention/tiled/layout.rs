@@ -2,6 +2,7 @@
 
 use poot_graph_ir::OperandPrecision;
 use poot_kernel_ir::{AsyncCopyCache, Local, Ty, WorkgroupLocalDecl};
+use poot_target::{FragmentLayout, LaneMap};
 
 use super::{
     AttentionMicro, AttentionSchedule, AttentionSpec, GENERATOR, KeyLayout, LaneTile, MaskKind,
@@ -59,8 +60,20 @@ pub(crate) struct TiledLayout {
     pub(super) packed_q: bool,
     /// Whether `KV_ARRAY` packs two 16-bit fragment elements per `Ty::U32` LDS word.
     pub(super) packed_kv: bool,
-    /// Whether the dedicated V array (`Self::v_array_dedicated`, under `StagePipeline::DoubleAsync`) packs two 16-bit elements per `Ty::U32` word.
+    /// Whether `P_ARRAY` packs two 16-bit fragment elements per `Ty::U32` LDS word.
+    pub(super) packed_p: bool,
+    /// Whether the dedicated V array (`Self::v_array_dedicated`) packs two 16-bit elements per `Ty::U32` word.
     pub(super) packed_v: bool,
+    /// Whether every wave independently owns disjoint query rows across the entire key/output width
+    /// (`Declared` layout with `score.waves_n == 1 && out.waves_n == 1`), holding `(m, l)` in registers and
+    /// reducing row maxima/sums via subgroup butterfly shuffles with zero softmax LDS arrays.
+    pub(super) warp_row_softmax: bool,
+    /// Whether `DoubleAsync` stages `V` untransposed (`[bc][dv + FRAGMENT_PAD]`) via `AsyncCopyGlobalToLds`
+    /// and reads it via hardware-transposed fragment loads (`FragmentMajor::Row` for `WmmaMat::B`).
+    pub(super) async_v: bool,
+    /// Whether `Single` with `warp_row_softmax` dedicates a separate `V` array within the freed softmax LDS
+    /// budget to run a 2-barrier software-pipelined `K`/`V` loop.
+    pub(super) single_pipelined_v: bool,
     /// Shared-memory staging pipeline (`Single` shared KV array or `DoubleAsync` disjoint K + V ring).
     pub(super) pipeline: StagePipeline,
 }
@@ -429,6 +442,27 @@ impl TiledLayout {
                 });
             }
         }
+        let (warp_row_softmax, packed_p) = match micro {
+            AttentionMicro::Fragment {
+                layout: FragmentLayout::Declared(lane_map),
+                ..
+            } => (
+                score.lanes_n == 1 && out.lanes_n == 1,
+                matches!(lane_map, LaneMap::NvptxM16N8K16) && (bc + FRAGMENT_PAD).is_multiple_of(2),
+            ),
+            _ => (false, false),
+        };
+        let async_v = matches!(pipeline, StagePipeline::DoubleAsync)
+            && spec.dv.is_multiple_of(micro_edge())
+            && async_k_copy_width(bc, spec.dv, 0, lanes).is_some();
+        let single_pipelined_v = matches!(pipeline, StagePipeline::Single)
+            && warp_row_softmax
+            && !selected
+            && k_chunk == spec.dk
+            && v_chunk == bc
+            && (q != QOperand::Held
+                || rows * (micro_edge() + FRAGMENT_PAD) <= bc * (k_chunk + FRAGMENT_PAD))
+            && spec.dv * (bc + FRAGMENT_PAD) * 2 <= rows * (score.row_owners() + 4) * 4;
         let mut layout = Self {
             rows,
             logical_rows,
@@ -443,7 +477,11 @@ impl TiledLayout {
             selected,
             packed_q: false,
             packed_kv: false,
+            packed_p,
             packed_v: false,
+            warp_row_softmax,
+            async_v,
+            single_pipelined_v,
             pipeline,
         };
         let q_chunk = layout.q_chunk(spec.dk, spec.dv);
@@ -475,7 +513,7 @@ impl TiledLayout {
                     });
                 }
                 layout.packed_kv = true;
-                layout.packed_v = v_ok;
+                layout.packed_v = !layout.async_v && v_ok;
             } else {
                 let k_ok = if k_chunk == spec.dk {
                     vec_lanes_for(bc, head_dim, 0, head_dim, lanes, kv_bytes) >= 2
@@ -488,8 +526,13 @@ impl TiledLayout {
                         && (shared_dim == 0
                             || vec_lanes_for(bc, k_chunk, 0, shared_dim, lanes, kv_bytes) >= 2)
                 };
-                layout.packed_kv = held_ok && k_ok && v_ok;
-                layout.packed_v = layout.packed_kv;
+                if layout.single_pipelined_v {
+                    layout.packed_kv = held_ok && k_ok;
+                    layout.packed_v = v_ok;
+                } else {
+                    layout.packed_kv = held_ok && k_ok && v_ok;
+                    layout.packed_v = layout.packed_kv;
+                }
             }
         }
         Ok(layout)
@@ -497,6 +540,18 @@ impl TiledLayout {
 
     pub(super) const fn is_double_async(&self) -> bool {
         matches!(self.pipeline, StagePipeline::DoubleAsync)
+    }
+
+    pub(super) const fn has_dedicated_v(&self) -> bool {
+        self.is_double_async() || self.single_pipelined_v
+    }
+
+    const fn fixed_arrays(&self) -> u8 {
+        if self.warp_row_softmax {
+            2
+        } else {
+            FIXED_ARRAYS
+        }
     }
 
     /// The depth a held Q is staged in per pass through the key/value array before the key loop: the widest
@@ -518,7 +573,7 @@ impl TiledLayout {
             })
     }
 
-    /// The elements of the key/value array (`K_ARRAY` alone under `DoubleAsync`, or `max(K, V)` under `Single`).
+    /// The elements of the key/value array (`K_ARRAY` alone when `V` has a dedicated array, or `max(K, V)` otherwise).
     fn kv_len(&self, dk: usize, dv: usize) -> usize {
         let Self {
             bc,
@@ -529,16 +584,18 @@ impl TiledLayout {
         } = *self;
         match score.micro {
             MicroTile::Scalar { .. } => (dk * (bc + 1)).max(bc * dv),
-            MicroTile::Fragment(_) if self.is_double_async() => bc * (k_chunk + FRAGMENT_PAD),
+            MicroTile::Fragment(_) if self.has_dedicated_v() => bc * (k_chunk + FRAGMENT_PAD),
             MicroTile::Fragment(_) => {
                 (bc * (k_chunk + FRAGMENT_PAD)).max(dv * (v_chunk + FRAGMENT_PAD))
             }
         }
     }
 
-    /// The elements of the dedicated V array (`Self::v_array_dedicated`) under `StagePipeline::DoubleAsync` (`0` under `Single`).
+    /// The elements of the dedicated V array (`Self::v_array_dedicated`), or `0` when `KV_ARRAY` is shared.
     fn v_len(&self, dv: usize) -> usize {
-        if self.is_double_async() {
+        if self.async_v {
+            self.bc * (dv + FRAGMENT_PAD)
+        } else if self.has_dedicated_v() {
             dv * (self.v_chunk + FRAGMENT_PAD)
         } else {
             0
@@ -547,39 +604,42 @@ impl TiledLayout {
 
     /// The array of a staged Q tile, `None` for a held one.
     fn q_array(&self) -> Option<u8> {
-        (self.q == QOperand::Staged).then_some(FIXED_ARRAYS)
+        (self.q == QOperand::Staged).then_some(self.fixed_arrays())
     }
 
     /// The array an `Opaque` fragment accumulator spills to, after a staged Q's; `None` for any other micro-tile.
     pub(super) fn scratch_array(&self) -> Option<u8> {
         (self.score.scratch_words().max(self.out.scratch_words()) > 0)
-            .then(|| FIXED_ARRAYS + u8::from(self.q_array().is_some()))
+            .then(|| self.fixed_arrays() + u8::from(self.q_array().is_some()))
     }
 
     /// The `I32 [bc]` array holding the resolved key index (or `-1` when masked) of each candidate in the
     /// current block of a block-selected attention (`None` for dense/causal masks).
     pub(super) fn cand_array(&self) -> Option<u8> {
         self.selected.then(|| {
-            FIXED_ARRAYS
+            self.fixed_arrays()
                 + u8::from(self.q_array().is_some())
                 + u8::from(self.scratch_array().is_some())
         })
     }
 
-    /// Dedicated V array under `StagePipeline::DoubleAsync`, disjoint from `KV_ARRAY`.
+    /// Dedicated V array disjoint from `KV_ARRAY` (`DoubleAsync`, or `Single` with `single_pipelined_v`).
     pub(super) fn v_array_dedicated(&self) -> Option<u8> {
-        self.is_double_async().then(|| {
-            FIXED_ARRAYS
+        self.has_dedicated_v().then(|| {
+            self.fixed_arrays()
                 + u8::from(self.q_array().is_some())
                 + u8::from(self.scratch_array().is_some())
                 + u8::from(self.cand_array().is_some())
         })
     }
 
-    /// Dedicated row-sum reduction array under `StagePipeline::DoubleAsync`, disjoint from `RED_ARRAY` (maxima)
-    /// so row maxima can be read and row sums published between Barrier 2 and Barrier 3 without a WAR barrier.
+    /// Dedicated row-sum reduction array under `StagePipeline::DoubleAsync` when cross-warp LDS softmax is used.
     pub(super) fn red_sum_array(&self) -> Option<u8> {
-        self.v_array_dedicated().map(|v| v + 1)
+        if self.is_double_async() && !self.warp_row_softmax {
+            self.v_array_dedicated().map(|v| v + 1)
+        } else {
+            None
+        }
     }
 
     /// The staged operand tiles of the two products and the elements of each one's array.
@@ -592,7 +652,7 @@ impl TiledLayout {
         let v_len = self.v_len(dv);
         match score.micro {
             MicroTile::Scalar { .. } => StagedTiles {
-                q: QTile::Staged(Staged::k_major(FIXED_ARRAYS, rows + 1)),
+                q: QTile::Staged(Staged::k_major(self.fixed_arrays(), rows + 1)),
                 k: Staged::k_major(KV_ARRAY, bc + 1),
                 p: Staged::k_major(P_ARRAY, rows + 1),
                 v: Staged::k_major(KV_ARRAY, dv),
@@ -610,10 +670,15 @@ impl TiledLayout {
                     }
                 };
                 let v_array = self.v_array_dedicated().unwrap_or(KV_ARRAY);
+                let v_tile = if self.async_v {
+                    Staged::k_major(v_array, dv + FRAGMENT_PAD)
+                } else {
+                    staged_tile(v_array, self.v_chunk + FRAGMENT_PAD, self.packed_v)
+                };
                 StagedTiles {
                     q: match self.q_chunk(dk, dv) {
                         None => QTile::Staged(staged_tile(
-                            FIXED_ARRAYS,
+                            self.fixed_arrays(),
                             dk + FRAGMENT_PAD,
                             self.packed_q,
                         )),
@@ -623,8 +688,8 @@ impl TiledLayout {
                         },
                     },
                     k: staged_tile(KV_ARRAY, self.k_chunk + FRAGMENT_PAD, self.packed_kv),
-                    p: x_major(P_ARRAY, bc + FRAGMENT_PAD),
-                    v: staged_tile(v_array, self.v_chunk + FRAGMENT_PAD, self.packed_v),
+                    p: staged_tile(P_ARRAY, bc + FRAGMENT_PAD, self.packed_p),
+                    v: v_tile,
                     q_len: rows * (dk + FRAGMENT_PAD),
                     kv_len,
                     v_len,
@@ -656,13 +721,17 @@ impl TiledLayout {
         };
         let mut locals = vec![
             staged(tiles.kv_len, self.packed_kv),
-            staged(tiles.p_len, false),
-            f32_array(rows * score.row_owners()),
-            f32_array(rows),
-            f32_array(rows),
-            f32_array(rows),
-            f32_array(rows),
+            staged(tiles.p_len, self.packed_p),
         ];
+        if !self.warp_row_softmax {
+            locals.extend([
+                f32_array(rows * score.row_owners()),
+                f32_array(rows),
+                f32_array(rows),
+                f32_array(rows),
+                f32_array(rows),
+            ]);
+        }
         if self.q_array().is_some() {
             locals.push(staged(tiles.q_len, self.packed_q));
         }

@@ -357,9 +357,63 @@ impl TiledLaunch {
         })
     }
 
-    /// The consecutive `K` values a lane stages at a time.
+    /// The consecutive `K` values a lane stages at a time for dense/indexed weight loads (used by callers to
+    /// compute `word_align`: widens to 8 when `[N, K]` `B` will be staged in 8-element runs so 16-bit packed
+    /// weights get 16-byte `v4.u32` loads).
     pub(crate) fn run(self) -> usize {
-        self.run
+        let (_, edge_n) = self
+            .shape
+            .micro
+            .output_tile(self.shape.owners.0, self.shape.owners.1);
+        if self.layout == WeightLayout::Nk && self.can_widen_run_to_8(edge_n) {
+            8
+        } else {
+            self.run
+        }
+    }
+
+    /// Whether an operand tile of `edge` rows can coalesce its `run == 4` staging slots into 8-element
+    /// (16-byte for 16-bit elements) runs: requires packed `Ty::U32` LDS, whole `K` rounds, `depth` divisible
+    /// by 8, and an even slot division across all lanes.
+    pub(super) const fn can_widen_run_to_8(self, edge: usize) -> bool {
+        self.packed_lds()
+            && self.whole_rounds
+            && self.run == 4
+            && self.shape.depth.is_multiple_of(8)
+            && (edge * (self.shape.depth / 8)).is_multiple_of(self.shape.lane_count())
+    }
+
+    /// Consecutive `K` values covered by one staged activation (`A`) run slot; widens to 8 when the
+    /// activation is stored in a 16-bit dtype (`activation_stored_16bit == true`) so both global loads and
+    /// packed LDS stores coalesce to 16-byte transfers.
+    pub(super) const fn a_stage_run(self, activation_stored_16bit: bool) -> usize {
+        let (edge_m, _) = self
+            .shape
+            .micro
+            .output_tile(self.shape.owners.0, self.shape.owners.1);
+        if activation_stored_16bit && self.can_widen_run_to_8(edge_m) {
+            8
+        } else {
+            self.stage_run()
+        }
+    }
+
+    /// Consecutive `K` values covered by one staged `[N, K]` weight (`B`) run slot; widens to 8 for 16-bit
+    /// stored weights (`Bf16Packed`/`F16Packed`, `weight_stored_16bit == true`) so both global loads and packed
+    /// LDS stores coalesce to 16-byte (`v4.u32` / `b128`) transfers.
+    pub(super) const fn b_stage_run(self, weight_stored_16bit: bool) -> usize {
+        let (_, edge_n) = self
+            .shape
+            .micro
+            .output_tile(self.shape.owners.0, self.shape.owners.1);
+        if weight_stored_16bit
+            && matches!(self.layout, WeightLayout::Nk)
+            && self.can_widen_run_to_8(edge_n)
+        {
+            8
+        } else {
+            self.stage_run()
+        }
     }
 
     /// Whether `K` is a whole number of rounds (no tail masking needed).
@@ -416,16 +470,6 @@ impl TiledLaunch {
     /// Consecutive `K` values covered by one staged run slot (always even under `packed_lds`).
     pub(super) const fn stage_run(self) -> usize {
         staged_run_len(self.shape, self.run)
-    }
-
-    /// Runs per row of a staged run tile: a row's depth is `depth / stage_run` runs.
-    pub(super) fn runs_per_row(self) -> usize {
-        self.shape.depth / self.stage_run()
-    }
-
-    /// Runs of a staged run tile of `edge` rows each lane loads per round.
-    pub(super) fn slots(self, edge: usize) -> usize {
-        edge * self.runs_per_row() / self.shape.lane_count()
     }
 }
 

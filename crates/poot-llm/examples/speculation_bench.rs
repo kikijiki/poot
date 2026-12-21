@@ -207,14 +207,14 @@ fn main() -> Result<()> {
             .join(",")
     };
     let p = if measured.rounds > 0 {
-        format!("{:.3}", measured.restored as f64 / measured.rounds as f64)
+        format!("{:.3}", measured.promoted as f64 / measured.rounds as f64)
     } else {
         "n/a".to_string()
     };
     println!(
         "policy={policy_name} prompt_tokens={} new={new} decode_tok_s={:.1} acceptance={acceptance} \
-         rounds={} proposed={} accepted={} skipped_no_room={} skipped_no_proposal={} restored={} \
-         replayed={} pos_accept={by_position} p={p} hash={hash:016x}",
+         rounds={} proposed={} accepted={} skipped_no_room={} skipped_no_proposal={} promoted={} \
+         pos_accept={by_position} p={p} hash={hash:016x}",
         prompt_tokens.len(),
         median(rates),
         measured.rounds,
@@ -222,30 +222,20 @@ fn main() -> Result<()> {
         measured.accepted,
         measured.skipped_no_room,
         measured.skipped_no_proposal,
-        measured.restored,
-        measured.replayed,
+        measured.promoted,
     );
     if timed && measured.rounds > 0 {
         let per_round = |time: poot_llm::driver::StepTime| {
             time.wall.as_secs_f64() * 1e3 / measured.rounds as f64
         };
-        let engine = [
-            passes.drafts,
-            passes.verifies,
-            rollback.snapshots,
-            rollback.restores,
-            rollback.replays,
-        ]
-        .map(per_round);
+        let engine = [passes.drafts, passes.verifies, rollback.promotions].map(per_round);
         let host = span.as_secs_f64() * 1e3 / measured.rounds as f64 - engine.iter().sum::<f64>();
         println!(
-            "round_ms draft={:.2} verify={:.2} snapshot={:.2} restore={:.2} replay={:.2} host={host:.2} \
+            "round_ms draft={:.2} verify={:.2} promote={:.2} host={host:.2} \
              draft_passes_per_round={:.2}",
             engine[0],
             engine[1],
             engine[2],
-            engine[3],
-            engine[4],
             passes.drafts.steps as f64 / measured.rounds as f64,
         );
     }

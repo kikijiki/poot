@@ -27,8 +27,7 @@ use poot_graph_ir::test_support::scan::{ScanFixture, ScanGraph};
 use poot_graph_ir::{Graph, MatmulPrecision, OpKind, ValueId};
 use poot_graph_plan::{CompileLimits, CompileOptions, KernelChoice, Plan, Target};
 use poot_kernelgen::{
-    ContractionSpec, DELTA_CHUNK_SIZE, DeltaChunkStage, KernelRequest, ScanKernel, Schedule,
-    TriMask,
+    BodyUse, DELTA_CHUNK_SIZE, DeltaChunkStage, KernelRequest, ScanKernel, TriMask,
 };
 use poot_quant::weights::WeightStore;
 use poot_tensor::HostTensor;
@@ -446,45 +445,70 @@ fn run_delta_rule_entry(
                 let Plan::Dispatches(dispatches) = plan else {
                     panic!("{label}: expected dispatches");
                 };
-                let mut fragment_tiled = 0usize;
+                assert_eq!(
+                    dispatches.len(),
+                    3,
+                    "{label}: expected 3-dispatch fused DeltaChunk pipeline, got {}",
+                    dispatches.len()
+                );
                 let mut has_strict = false;
+                let mut has_carry = false;
                 let mut has_incl = false;
+                let mut fragment_flops: u128 = 0;
                 for d in dispatches.iter() {
-                    match d.choice() {
-                        KernelChoice::Generated(KernelRequest::Contraction(
-                            ContractionSpec::DenseTiled(spec),
-                        )) => {
-                            assert!(
-                                matches!(spec.schedule, Schedule::FragmentTiled { .. }),
-                                "{label}: chunked scan matmul fell back from FragmentTiled: {:?}",
-                                spec.schedule
-                            );
-                            fragment_tiled += 1;
-                        }
-                        KernelChoice::Generated(KernelRequest::DeltaChunk(spec)) => {
-                            if matches!(
-                                spec.stage,
-                                DeltaChunkStage::UtSolve {
-                                    mask: TriMask::Strict
-                                }
-                            ) {
-                                has_strict = true;
-                            }
-                            if matches!(
-                                spec.stage,
-                                DeltaChunkStage::MaskScores {
-                                    mask: TriMask::Inclusive
-                                }
-                            ) {
-                                has_incl = true;
-                            }
-                        }
-                        _ => {}
+                    let KernelChoice::Generated(KernelRequest::DeltaChunk(spec)) = d.choice()
+                    else {
+                        panic!(
+                            "{label}: expected DeltaChunk dispatch choice, got {:?}",
+                            d.choice()
+                        );
+                    };
+                    let used = BodyUse::measure(d.body())
+                        .unwrap_or_else(|e| panic!("{label}: BodyUse::measure: {e}"));
+                    assert!(
+                        !used.fragments.is_empty(),
+                        "{label}: DeltaChunk stage {:?} must execute matrix fragments",
+                        spec.stage
+                    );
+                    assert_eq!(
+                        used.lds_bytes,
+                        spec.lds_bytes(),
+                        "{label}: DeltaChunk stage {:?} LDS mismatch",
+                        spec.stage
+                    );
+                    let b = (spec.heads as u128) * (spec.len.div_ceil(DELTA_CHUNK_SIZE) as u128);
+                    let c = DELTA_CHUNK_SIZE as u128;
+                    let d_u = spec.dim as u128;
+                    fragment_flops += match spec.stage {
+                        DeltaChunkStage::WyPrep { .. } => 3 * (2 * b * c * c * d_u),
+                        DeltaChunkStage::StateCarry { .. } => 3 * (2 * b * c * d_u * d_u),
+                        DeltaChunkStage::ChunkOut { .. } => 2 * (2 * b * c * c * d_u),
+                    };
+                    match spec.stage {
+                        DeltaChunkStage::WyPrep {
+                            mask: TriMask::Strict,
+                            ..
+                        } => has_strict = true,
+                        DeltaChunkStage::StateCarry { .. } => has_carry = true,
+                        DeltaChunkStage::ChunkOut {
+                            mask: TriMask::Inclusive,
+                            ..
+                        } => has_incl = true,
+                        other => panic!("{label}: unexpected DeltaChunkStage {other:?}"),
                     }
                 }
+                let nc = fixture.len.div_ceil(DELTA_CHUNK_SIZE) as u128;
+                let c = DELTA_CHUNK_SIZE as u128;
+                let h_u = fixture.heads as u128;
+                let d_u = fixture.width as u128;
+                let total_flops =
+                    h_u * nc * (5 * 2 * c * c * d_u + 3 * 2 * c * d_u * d_u + c * c * c / 3);
                 assert!(
-                    fragment_tiled >= 6 && has_strict && has_incl,
-                    "{label}: incomplete chunked plan (fragment_tiled={fragment_tiled}, strict={has_strict}, incl={has_incl})"
+                    has_strict
+                        && has_carry
+                        && has_incl
+                        && (fragment_flops as f64) >= 0.75 * (total_flops as f64),
+                    "{label}: incomplete chunked plan (strict={has_strict}, carry={has_carry}, incl={has_incl}, fragment_flops={fragment_flops}/{total_flops})"
                 );
             } else {
                 assert!(

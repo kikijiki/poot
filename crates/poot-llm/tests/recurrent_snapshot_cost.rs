@@ -847,7 +847,7 @@ fn generate(
 /// rejects returns the tokens plain greedy decode returns, on the production `generate` path (a real
 /// device). Before POOT-647 this row asserted the typed refusal instead, because a rejected draft
 /// stayed folded in the state and the tokens diverged; it is the guard that speculation does not do
-/// that. Mutation: make `roll_back` skip the restore (return before `copy_state_rows(Restore, ..)`);
+/// that. Mutation: make `settle_recurrent` skip promotion (return before `promote_state_rows`);
 /// the rejected drafts stay folded, the tokens diverge from greedy and the assertion prints both lists.
 #[test]
 fn a_gdn_fixture_speculates_with_prompt_lookup_without_diverging_from_greedy_wgpu() {

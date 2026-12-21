@@ -21,8 +21,9 @@
 
 use poot_codegen::CompiledKernel;
 use poot_executor::{
-    Arg, CopyKernel, CopyKernelSink, CopyMechanism, Device, DeviceDispatch, DeviceTime,
-    DispatchDeviceTime, DmaBuf, LaunchKind, MeasuredDeviceTime, ShareError, SharedMemory,
+    Arg, CooperativeDispatch, CooperativeError, CooperativeGridLimit, CopyKernel, CopyKernelSink,
+    CopyMechanism, Device, DeviceDispatch, DeviceTime, DispatchDeviceTime, DmaBuf, LaunchKind,
+    MeasuredDeviceTime, ShareError, SharedMemory,
 };
 use poot_graph_plan::Target;
 use poot_rocm_runtime::{
@@ -480,6 +481,70 @@ impl Device for RocmDevice {
         // drain catches up, and failing the abort makes `Engine` set its own `poisoned` flag and
         // refuse every later call at once (CR30).
         Ok(self.ctx.abort_drain()?)
+    }
+
+    fn cooperative_grid_limit(
+        &self,
+        kernel: &RocmKernel,
+        workgroup: [u32; 3],
+    ) -> Result<CooperativeGridLimit, CooperativeError> {
+        let (compute_units, blocks_per_cu) = self
+            .ctx
+            .cooperative_occupancy(&kernel.kernel, workgroup)
+            .map_err(|error| map_rocm_coop_error(self.backend_name(), error))?;
+        Ok(CooperativeGridLimit::new(compute_units, blocks_per_cu))
+    }
+
+    fn dispatch_cooperative(
+        &mut self,
+        d: CooperativeDispatch<'_, Self>,
+    ) -> Result<(), CooperativeError> {
+        if self.open.is_some() {
+            return Err(CooperativeError::RecordingOpen {
+                backend: self.backend_name(),
+            });
+        }
+        let limit = self.cooperative_grid_limit(d.kernel, d.workgroup)?;
+        limit.admits(d.grid, d.workgroup)?;
+        fn slot<'a>(a: &Arg<'a, RocmDevice>) -> KernargSlot<'a> {
+            KernargSlot {
+                buffer: a.buffer,
+                offset: a.offset,
+                len: a.elems as u64,
+            }
+        }
+        let in_slots: Vec<KernargSlot<'_>> = d.inputs.iter().map(slot).collect();
+        let kernarg = self
+            .bind_kernarg(&d.kernel.kernel, &in_slots, slot(&d.output))
+            .map_err(|error| CooperativeError::Device(Box::new(error)))?;
+        let mut elements: Vec<ElementKind> = d.inputs.iter().map(|a| a.buffer.element()).collect();
+        elements.push(d.output.buffer.element());
+        self.ctx
+            .dispatch_cooperative(&d.kernel.kernel, &kernarg, &elements, d.grid, d.workgroup)
+            .map_err(|error| map_rocm_coop_error(self.backend_name(), error))?;
+        self.replayed_copies.push(false);
+        Ok(())
+    }
+}
+
+fn map_rocm_coop_error(backend: &'static str, error: RocmError) -> CooperativeError {
+    match error {
+        RocmError::CooperativeUnsupported => CooperativeError::Unsupported { backend },
+        RocmError::CooperativeInvalidGeometry { grid, workgroup } => {
+            CooperativeError::InvalidGeometry { grid, workgroup }
+        }
+        RocmError::CooperativeExceedsCoResidency {
+            requested_blocks,
+            max_blocks,
+            compute_units,
+            blocks_per_cu,
+        } => CooperativeError::ExceedsCoResidency {
+            requested_blocks,
+            max_blocks,
+            compute_units,
+            blocks_per_cu,
+        },
+        other => CooperativeError::Device(Box::new(RocmGpuError::from(other))),
     }
 }
 

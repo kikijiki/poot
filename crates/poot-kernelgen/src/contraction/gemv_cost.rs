@@ -113,6 +113,7 @@ impl GemvBodyCost {
                 _ => 1,
             };
         }
+        let loads = coalesce_activation_loads(loads);
         Some(Self {
             warp_instructions,
             loads,
@@ -150,6 +151,29 @@ impl GemvBodyCost {
             })
             .sum()
     }
+}
+
+/// Coalesce consecutive narrow `Stream::Activation` loads of one trip into vector loads up to
+/// [`poot_target::calibration::VECTOR_LOAD_BYTES`] (16 bytes). Every Gemv body reads one contiguous `K` run of
+/// the activation per trip; targets without `mixed_vector_reads` emit scalar 4-byte loads in KIR while their
+/// backend compilers merge contiguous dword reads into 16-byte vector loads (`global_load_b128` on AMDGPU,
+/// POOT-1390 ISA; `buffer_load_dwordx4` on RADV/ACO). Pricing each scalar IR load as its own cache-line request
+/// overcounts activation lines by 4x relative to the vector loads the hardware issues (POOT-1617).
+fn coalesce_activation_loads(loads: Vec<TripLoad>) -> Vec<TripLoad> {
+    let max_bytes = poot_target::calibration::VECTOR_LOAD_BYTES;
+    let mut out: Vec<TripLoad> = Vec::with_capacity(loads.len());
+    for load in loads {
+        if load.stream == Stream::Activation
+            && let Some(prev) = out.last_mut()
+            && prev.stream == Stream::Activation
+            && prev.bytes + load.bytes <= max_bytes
+        {
+            prev.bytes += load.bytes;
+            continue;
+        }
+        out.push(load);
+    }
+    out
 }
 
 /// The instructions `rvalue` issues and the load it makes, if any. A move between registers issues (the pipeline's
@@ -308,5 +332,48 @@ mod tests {
         );
         assert!(two_rows > one_row, "{two_rows} vs {one_row}");
         assert!(a_row_per_lane > one_row, "{a_row_per_lane} vs {one_row}");
+    }
+
+    /// POOT-1617: a scalar activation read emits consecutive 4-byte loads in KIR that AMDGPU and RADV merge into
+    /// 16-byte vector loads (`global_load_b128` / `buffer_load_dwordx4`, `VECTOR_LOAD_BYTES`), so its modelled
+    /// cache lines per trip match `GemvActivation::Vec4` for every multiple-of-four run.
+    ///
+    /// Mutation: bypass `coalesce_activation_loads` in `GemvBodyCost::of_trip`; the scalar activation load count
+    /// jumps 4x (32 instead of 8 at run 32) and `lines_per_trip` jumps from 301 to 1069, turning this row red.
+    #[test]
+    fn scalar_activation_loads_coalesce_to_vector_load_lines() {
+        let caps =
+            poot_test_util::device_caps::default_caps_for(Backend::AmdGcn(AmdArch::gfx1151()));
+        for run in [4u32, 8, 16, 32] {
+            let make = |activation| Schedule::Gemv {
+                width: 256,
+                cols: 4,
+                unroll: run,
+                activation,
+                rows: GemvRows::ONE,
+                depth: LoadDepth::ONE,
+            };
+            let scalar =
+                packed_gemv_body_cost(WeightFormat::Q4_K, make(GemvActivation::Scalar), &caps)
+                    .unwrap();
+            let vec4 = packed_gemv_body_cost(WeightFormat::Q4_K, make(GemvActivation::Vec4), &caps)
+                .unwrap();
+            assert_eq!(
+                count(&scalar, Stream::Activation),
+                (run / 4) as usize,
+                "run {run}: scalar activation loads coalesce to VECTOR_LOAD_BYTES groups"
+            );
+            for lanes_per_col in [32, 16, 8] {
+                let map = WarpLaneMap {
+                    warp_lanes: 32,
+                    lanes_per_col,
+                };
+                assert_eq!(
+                    scalar.lines_per_trip(map),
+                    vec4.lines_per_trip(map),
+                    "run {run}, lanes_per_col {lanes_per_col}: scalar and vec4 touch the same lines"
+                );
+            }
+        }
     }
 }

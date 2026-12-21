@@ -91,16 +91,30 @@ pub(super) fn stage_async_round(
     round_const: usize,
     stage_offset: StageOffset,
 ) {
+    stage_async_direct_only(rounds, weight, load, round, round_const, stage_offset);
+    let writes = stage_async_sync_only(rounds, weight, load, round, round_const);
+    write_staged_at(load, &writes, stage_offset);
+}
+
+/// Emit `Statement::AsyncCopyGlobalToLds` transfers only for the `DirectAsyncCopy` operand(s) of a
+/// `StagePipeline::DoubleAsync` ring round into `stage_offset` of `SHARED_POOL_ARRAY`.
+pub(super) fn stage_async_direct_only(
+    rounds: &Rounds,
+    weight: &TiledWeight<'_>,
+    load: &mut Emit,
+    round: Option<Local>,
+    round_const: usize,
+    stage_offset: StageOffset,
+) {
+    if rounds.a_async.is_none() && rounds.b_async.is_none() {
+        return;
+    }
     let depth = rounds.launch.shape.depth;
     let kt_base = match round {
         None => load.let_(Ty::Usize, Rvalue::Use(cu(round_const * depth))),
         Some(r) => bin(load, Ty::Usize, BinOp::Mul, copy(r), cu(depth)),
     };
     let kt_base_is_zero = round.is_none() && round_const == 0;
-    let kt_word_base = match round {
-        None => load.let_(Ty::Usize, Rvalue::Use(cu(round_const * (depth / 2)))),
-        Some(r) => bin(load, Ty::Usize, BinOp::Mul, copy(r), cu(depth / 2)),
-    };
 
     if let Some((bytes, cache)) = rounds.a_async {
         emit_async_operand(
@@ -118,13 +132,13 @@ pub(super) fn stage_async_round(
                 cache,
             },
         );
-    } else {
-        let mut writes = Vec::new();
-        stage_activation(rounds, load, kt_base, &mut writes);
-        write_staged_at(load, &writes, stage_offset);
     }
 
     if let Some((bytes, cache)) = rounds.b_async {
+        let kt_word_base = match round {
+            None => load.let_(Ty::Usize, Rvalue::Use(cu(round_const * (depth / 2)))),
+            Some(r) => bin(load, Ty::Usize, BinOp::Mul, copy(r), cu(depth / 2)),
+        };
         let TiledWeight::PackedWords { weight: wbuf, .. } = *weight else {
             unreachable!("b_async is only set for TiledWeight::PackedWords");
         };
@@ -143,8 +157,32 @@ pub(super) fn stage_async_round(
                 cache,
             },
         );
-    } else {
-        let mut writes = Vec::new();
+    }
+}
+
+/// Stage only the synchronous (non-`DirectAsyncCopy`) operand(s) of a `StagePipeline::DoubleAsync` round,
+/// returning the LDS writes without writing them yet so hybrid rings can software-pipeline the global loads
+/// ahead of `dot.emit_at()` and commit the decoded writes after the WAR barrier.
+pub(super) fn stage_async_sync_only(
+    rounds: &Rounds,
+    weight: &mut TiledWeight<'_>,
+    load: &mut Emit,
+    round: Option<Local>,
+    round_const: usize,
+) -> Vec<StagedWrite> {
+    if rounds.a_async.is_some() && rounds.b_async.is_some() {
+        return Vec::new();
+    }
+    let depth = rounds.launch.shape.depth;
+    let kt_base = match round {
+        None => load.let_(Ty::Usize, Rvalue::Use(cu(round_const * depth))),
+        Some(r) => bin(load, Ty::Usize, BinOp::Mul, copy(r), cu(depth)),
+    };
+    let mut writes = Vec::new();
+    if rounds.a_async.is_none() {
+        stage_activation(rounds, load, kt_base, &mut writes);
+    }
+    if rounds.b_async.is_none() {
         match weight {
             TiledWeight::Rows(weight_run) => {
                 stage_row_weight(rounds, &mut **weight_run, load, kt_base, &mut writes);
@@ -156,8 +194,8 @@ pub(super) fn stage_async_round(
                 stage_column_weight(rounds, (*weight, *lane), load, kt_base, &mut writes);
             }
         }
-        write_staged_at(load, &writes, stage_offset);
     }
+    writes
 }
 
 /// Parameters for one operand tile staged into a `StagePipeline::DoubleAsync` ring slot.
@@ -280,9 +318,13 @@ fn stage_activation(
     writes: &mut Vec<StagedWrite>,
 ) {
     let launch = rounds.launch;
-    let (run, stage_run, micro) = (launch.run, launch.stage_run(), launch.shape.micro);
-    let [a_tile, _] = launch.shape.tiles();
     let (read, activation) = (rounds.read, rounds.activation);
+    let (run, stage_run, micro) = (
+        launch.run,
+        launch.a_stage_run(read.activation_stored.is_some()),
+        launch.shape.micro,
+    );
+    let [a_tile, _] = launch.shape.tiles();
     let packed_lds = launch.packed_lds();
     let a_array = if launch.uses_shared_pool() {
         SHARED_POOL_ARRAY
@@ -294,7 +336,7 @@ fn stage_activation(
         micro,
         MicroTile::Fragment(tile) if read.activation_stored == Some(tile.dtype)
     );
-    let run_align = 1usize << run.trailing_zeros().min(3);
+    let run_align = 1usize << stage_run.trailing_zeros().min(3);
     let elem_align = launch.k_align.min(run_align);
 
     for staged in &rounds.a_runs {
@@ -343,9 +385,15 @@ fn stage_activation(
             copy(staged.source),
             copy(start),
         );
-        let raw_vals =
-            emit_aligned_vec_loads(load, activation, first, run, elem_ty.clone(), elem_align);
-        let mut staged_vals = Vec::with_capacity(run);
+        let raw_vals = emit_aligned_vec_loads(
+            load,
+            activation,
+            first,
+            stage_run,
+            elem_ty.clone(),
+            elem_align,
+        );
+        let mut staged_vals = Vec::with_capacity(stage_run);
         for raw in raw_vals {
             let part = if direct_stored {
                 raw
@@ -398,16 +446,17 @@ fn stage_packed_word_weight(
     writes: &mut Vec<StagedWrite>,
 ) {
     let launch = rounds.launch;
+    let b_stage_run = launch.b_stage_run(rounds.read.weight_stored.is_some());
     debug_assert!(launch.packed_lds());
     debug_assert!(rounds.tile.last_run.is_none());
-    debug_assert_eq!(launch.run % 2, 0);
+    debug_assert_eq!(b_stage_run % 2, 0);
     let b_array = if launch.uses_shared_pool() {
         SHARED_POOL_ARRAY
     } else {
         WEIGHT_ARRAY
     };
     let k = rounds.tile.k;
-    let words_per_run = launch.run / 2;
+    let words_per_run = b_stage_run / 2;
     for staged in &rounds.b_slots {
         let (_, start) = rounds.run_start(load, kt_base, staged.k_offset);
         let weight_row = match rounds.step_state.first().copied() {
@@ -445,7 +494,10 @@ fn stage_row_weight(
     writes: &mut Vec<StagedWrite>,
 ) {
     let launch = rounds.launch;
-    let (run, stage_run) = (launch.run, launch.stage_run());
+    let (run, stage_run) = (
+        launch.run,
+        launch.b_stage_run(rounds.read.weight_stored.is_some()),
+    );
     let [_, b_tile] = launch.shape.tiles();
     let GridTile { k, weight_rows, .. } = rounds.tile;
     let packed_lds = launch.packed_lds();
@@ -485,7 +537,7 @@ fn stage_row_weight(
                     &rounds.step_state,
                     staged.source,
                     start,
-                    run,
+                    stage_run,
                     k,
                     weight_rows,
                 );

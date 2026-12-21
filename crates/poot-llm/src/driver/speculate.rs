@@ -20,8 +20,8 @@
 //! A [`DraftPolicy::Mtp`] drafts with the served model's own multi-token-prediction layer, a
 //! [`ModelRole::Mtp`] program set on the target's executable that reads the hidden-state carry the
 //! target's programs write. After every step, `Driver::step` runs the layer eagerly over the
-//! positions the step wrote (one entry per width, after `roll_back`, so a recurrent target's replay
-//! chunk has written the carry's first columns again): its cache then holds every position of the
+//! positions the step wrote (one entry per width, after `settle_recurrent`, reading the first
+//! `kept` columns the verify window wrote): its cache then holds every position of the
 //! committed result, and the last position's argmax is the first draft of the sequence's next
 //! round. The round's other `k - 1` drafts are one-token chain steps at `propose`, each feeding the
 //! draft before it and the state the step before left in column 0 of the carry. Drafts are point
@@ -36,15 +36,16 @@
 //! (or restarts from zero when recurrent), prompts carrying inputs the draft does not read decode
 //! unspeculated (`NotSpeculated::Inputs`), and adapters and a non-single placement are refused typed.
 //!
-//! A target with `StateRole::Recurrent` state rolls back by copy (POOT-631, POOT-647): before the
-//! window runs, the rows that hold drafts are copied into a shadow state set ([`super::snapshot`]).
-//! The window is as wide as the row's drafts, because filler would fold into the state: rows are
-//! grouped by width, and `prepare` admits every width `2..=k + 1`. A row that keeps every draft keeps
-//! the live state; a row that rejects one is restored from the shadow and replays its kept prefix,
-//! the query token and the accepted drafts, as one chunk of a prepared width `1..=k`. The bonus
-//! token is the next step's query, so it is never folded early. `commit(kept)` must keep the whole
-//! result of such a row or end the sequence: recurrent state holds the folded kept prefix and cannot
-//! step back from it, so a shorter commit followed by another step is refused typed
+//! A target with `StateRole::Recurrent` state settles by per-position emission and slot promotion
+//! (POOT-1107): the verify window is as wide as the row's drafts (`2..=k + 1`, grouped by width so
+//! no filler folds into state), writes its final position's recurrent state into live `<name>` and
+//! writes each pre-final position's post-token state into `<name>@pos` (`[seqs, k, ..row_shape]`).
+//! No pre-verify snapshot runs. A row that accepts every draft keeps live `<name>` with zero extra
+//! dispatches; a row that rejects a draft promotes slot `kept - 1` (`0..k`) from `<name>@pos` into
+//! live `<name>` ([`super::snapshot::promote_entry`]), with no restore and no replay forward pass.
+//! The bonus token is the next step's query, so it is never folded early. `commit(kept)` must keep
+//! the whole result of such a row or end the sequence: recurrent state holds the folded kept prefix
+//! and cannot step back from it, so a shorter commit followed by another step is refused typed
 //! ([`InvalidRequest::RecurrentStateAhead`](super::error::InvalidRequest)). Positional state needs none of this: a stale K/V write is masked until the
 //! next write overwrites it. A model whose recurrent state advances in granules of more than one
 //! token is refused typed ([`SpeculationRefusal::RecurrentGranule`]).
@@ -63,7 +64,7 @@ use poot_blocks::sampling::Adjust;
 use poot_executor::{ExecutableId, NoLate};
 use poot_graph_plan::WeightFormats;
 use poot_models::io::{InputSet, RequestInputs};
-use poot_models::model::{KvLayout, LogitRows, StepShape};
+use poot_models::model::{KvLayout, LogitRows};
 
 use super::bind::{Binder, PassInput, RequestFrame, StepColumns};
 use super::chunks::Piece;
@@ -73,7 +74,7 @@ use super::error::{
 use super::handle::ModelHandle;
 use super::lora::GenerationId;
 use super::sequences::Serving;
-use super::snapshot::copy_rows;
+use super::snapshot::{copy_rows, promote_rows};
 use super::step::{Lane, Readback, RowPlan, SeqId, StepRow};
 use super::suffix::EntrySuffix;
 use super::{Driver, EntryKey, ModelRole, ProgramRole, ServingShapes, StateResidency, window_wall};
@@ -203,11 +204,9 @@ pub struct SpeculationStats {
     pub skipped_no_proposal: u64,
     /// Decode rows that decoded one token because their sequence carries inputs the draft cannot read.
     pub skipped_inputs: u64,
-    /// Verified rows that rejected a draft, so their recurrent state was restored from its snapshot
-    /// and replayed. Zero for positional state.
-    pub restored: u64,
-    /// Tokens those replays folded back into recurrent state.
-    pub replayed: u64,
+    /// Verified rows that rejected a draft, so their live recurrent state was promoted from the
+    /// accepted position's emitted slot. Zero for positional state and for full-accept rounds.
+    pub promoted: u64,
 }
 
 impl SpeculationStats {
@@ -238,8 +237,7 @@ impl SpeculationStats {
             skipped_no_room: self.skipped_no_room - earlier.skipped_no_room,
             skipped_no_proposal: self.skipped_no_proposal - earlier.skipped_no_proposal,
             skipped_inputs: self.skipped_inputs - earlier.skipped_inputs,
-            restored: self.restored - earlier.restored,
-            replayed: self.replayed - earlier.replayed,
+            promoted: self.promoted - earlier.promoted,
         }
     }
 }
@@ -303,28 +301,20 @@ impl StepTime {
     }
 }
 
-/// What a recurrent target's rounds spent on rollback, measured on a driver built
-/// [`Driver::with_phase_timing`](super::Driver::with_phase_timing) (zero otherwise): the snapshot
-/// copy before a window, the restore copy after a rejecting one, and the replay chunks that follow
-/// it. The engine's own clock, so a replay's share of a decode step is read against the decode
-/// phase of [`GenerationTiming`](super::GenerationTiming).
+/// What a recurrent target's rounds spent settling rejected drafts, measured on a driver built
+/// [`Driver::with_phase_timing`](super::Driver::with_phase_timing) (zero otherwise): the state
+/// promotion gather after a verify window in which at least one row rejected a draft.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RollbackTiming {
-    /// Snapshot copies taken before a window.
-    pub snapshots: StepTime,
-    /// Restore copies after a rejecting window.
-    pub restores: StepTime,
-    /// Replay chunks that re-feed the kept prefix.
-    pub replays: StepTime,
+    /// State promotions after a rejecting verify window.
+    pub promotions: StepTime,
 }
 
 impl RollbackTiming {
-    /// The rollback steps run since `earlier`, a reading of the same running totals.
+    /// The promotion steps run since `earlier`, a reading of the same running totals.
     pub fn since(self, earlier: Self) -> Self {
         Self {
-            snapshots: self.snapshots.since(earlier.snapshots),
-            restores: self.restores.since(earlier.restores),
-            replays: self.replays.since(earlier.replays),
+            promotions: self.promotions.since(earlier.promotions),
         }
     }
 }
@@ -617,7 +607,7 @@ impl Driver<Serving> {
             }
             plan.spec = Some(SpecRow { room, proposal });
         }
-        self.snapshot_rows(rows, plans)
+        Ok(())
     }
 
     /// The rollback entry of `role` for `program` over `kv`: one program per executable, whatever
@@ -656,10 +646,10 @@ impl Driver<Serving> {
 
     /// Admit what a speculative round runs beyond the full-width window.
     ///
-    /// A recurrent target needs the snapshot and restore copies on each executable, a window of every
-    /// narrower width `2..=k` (a row with fewer drafts, since filler would fold into its state) and
-    /// the replay chunk of every width a rejection can keep (`1..=k`, the query token and up to
-    /// `k - 1` accepted drafts) at each row count.
+    /// A recurrent target needs one [`ModelRole::Promote`] entry per executable and an emitting
+    /// verify window of every narrower width `2..=k` (a row with fewer drafts, since filler would
+    /// fold into its state) at each row count. No snapshot, restore or replay chunk entries are
+    /// compiled for the target.
     ///
     /// A step that groups its rows by width ([`Driver::groups_rows_by_width`]) needs the prompt
     /// pieces and the decode step under the head a window step reads (the greedy suffix, and the
@@ -691,43 +681,15 @@ impl Driver<Serving> {
         };
         for adapters in std::iter::once(None).chain(shapes.adapters.iter().copied().map(Some)) {
             if recurrent {
-                for role in [ModelRole::Snapshot, ModelRole::Restore] {
-                    self.prepared(self.rollback_key(role, ProgramRole::Step, kv, adapters))?;
-                }
-            }
-            let (capacity, kv_dtype) = (self.settings.options.capacity, self.settings.kv_dtype);
-            let hidden = self.hidden_of(ModelRole::Target);
-            for rows in self.settings.chunks.row_counts(shapes.rows) {
-                let key = |width: usize, logits: LogitRows, head: EntrySuffix| EntryKey {
-                    chain: 0,
-                    role: ModelRole::Target,
-                    program: ProgramRole::Step,
-                    shape: StepShape::new(
-                        rows,
-                        NonZeroUsize::new(width).expect("a width is at least one"),
-                        capacity,
-                    )
-                    .with_kv_dtype(kv_dtype)
-                    .with_kv(kv)
-                    .with_logits(logits)
-                    .with_hidden(hidden),
-                    head,
+                self.prepared(self.rollback_key(
+                    ModelRole::Promote,
+                    ProgramRole::Step,
+                    kv,
                     adapters,
-                    carried: InputSet::EMPTY,
-                };
-                // A replay width on a wide device that declares widths and not that one is refused by its
-                // planner: a recurrent state takes no padding to a declared one. A window picks, so it never
-                // runs there.
+                ))?;
+            }
+            for rows in self.settings.chunks.row_counts(shapes.rows) {
                 if recurrent {
-                    for width in 1..=speculation.k.get() {
-                        if self
-                            .settings
-                            .chunks
-                            .prepares(rows, shapes.rows, width, LogitRows::Last)
-                        {
-                            self.prepared(key(width, LogitRows::Last, EntrySuffix::GREEDY))?;
-                        }
-                    }
                     for width in 2..=speculation.k.get() {
                         if self
                             .settings
@@ -735,7 +697,15 @@ impl Driver<Serving> {
                             .prepares(rows, shapes.rows, width, LogitRows::All)
                         {
                             for &head in heads {
-                                self.prepared(key(width, LogitRows::All, head))?;
+                                self.prepared(self.step_key(
+                                    ModelRole::Target,
+                                    kv,
+                                    (width, LogitRows::All),
+                                    rows,
+                                    head,
+                                    adapters,
+                                    InputSet::EMPTY,
+                                ))?;
                             }
                         }
                     }
@@ -749,10 +719,14 @@ impl Driver<Serving> {
                         .prepares(rows, shapes.rows, width, logits)
                     {
                         for &head in heads {
-                            self.prepared(key(
-                                width,
-                                logits,
+                            self.prepared(self.step_key(
+                                ModelRole::Target,
+                                kv,
+                                (width, logits),
+                                rows,
                                 self.entry_head((width, logits), head),
+                                adapters,
+                                InputSet::EMPTY,
                             ))?;
                         }
                     }
@@ -820,7 +794,7 @@ impl Driver<Serving> {
     }
 
     /// Copy the recurrent state of the sequence slots `slots` between live state and the shadow set,
-    /// by `role` and `program`. Every other slot keeps its own row.
+    /// by `role` and `program` (MTP chain rollback). Every other slot keeps its own row.
     fn copy_state_rows(
         &mut self,
         role: ModelRole,
@@ -851,54 +825,67 @@ impl Driver<Serving> {
             state_rows: copy_rows(rows, slots),
             ..StepColumns::default()
         };
-        let started = (self.settings.time_phases && program == ProgramRole::Step)
+        self.execute(&entry, &columns, &RequestFrame::empty(), &mut NoLate)?;
+        Ok(())
+    }
+
+    /// Promote each `(slot, accepted)` pair's emitted draft-position recurrent state into live
+    /// state on the target executable, leaving every unpromoted slot's live state untouched.
+    fn promote_state_rows(
+        &mut self,
+        adapter: Option<GenerationId>,
+        promotions: &[(usize, usize)],
+    ) -> Result<(), DriverError> {
+        let positions = self
+            .speculation
+            .policy
+            .caps()
+            .expect("promotion runs only under a draft policy")
+            .k
+            .get();
+        let kv = self.state.kv();
+        let key = self.rollback_key(ModelRole::Promote, ProgramRole::Step, kv, adapter);
+        let entry = self
+            .ledger
+            .entries
+            .get(&key)
+            .ok_or(PreparedSetRefusal::NotAdmitted {
+                program: key.program,
+                shape: key.shape,
+                head: key.head,
+                adapters: key.adapters,
+            })?
+            .clone();
+        let rows = entry
+            .slots
+            .iter()
+            .find(|spec| matches!(spec.binder, Binder::Pass(PassInput::StateRows)))
+            .expect("a promote entry declares its row index")
+            .shape[0];
+        let columns = StepColumns {
+            state_rows: promote_rows(rows, positions, promotions),
+            ..StepColumns::default()
+        };
+        let started = self
+            .settings
+            .time_phases
             .then(|| self.runtime.executor.stats().timing.mark());
         self.execute(&entry, &columns, &RequestFrame::empty(), &mut NoLate)?;
         if let Some(started) = started {
             let wall = window_wall(&self.runtime.executor.stats().timing, &started);
-            let timing = &mut self.stats.rollback;
-            let kind = match role {
-                ModelRole::Snapshot => &mut timing.snapshots,
-                _ => &mut timing.restores,
-            };
-            kind.steps += 1;
-            kind.wall += wall;
+            self.stats.rollback.promotions.steps += 1;
+            self.stats.rollback.promotions.wall += wall;
         }
         Ok(())
     }
 
-    /// Snapshot the recurrent state of every row that holds drafts, before its window runs. A row
-    /// with no drafts folds one token, which a decode step never needs to take back.
-    fn snapshot_rows(
-        &mut self,
-        rows: &[StepRow<'_>],
-        plans: &[RowPlan],
-    ) -> Result<(), DriverError> {
-        if self.ledger.target_residency != StateResidency::Recurrent {
-            return Ok(());
-        }
-        let serving = &self.state;
-        let mut speculating = rows
-            .iter()
-            .zip(plans)
-            .filter(|(_, plan)| !plan.drafts().is_empty())
-            .map(|(row, _)| &serving.seqs[&row.seq]);
-        let Some(first) = speculating.next() else {
-            return Ok(());
-        };
-        let adapter = first.adapter.generation();
-        let slots: Vec<usize> = std::iter::once(first)
-            .chain(speculating)
-            .map(|seq| seq.slot)
-            .collect();
-        self.copy_state_rows(ModelRole::Snapshot, ProgramRole::Step, adapter, &slots)
-    }
-
     /// Settle the recurrent state of the rows a step verified: `settled` is `(seq, committed, proposed,
-    /// kept)` per row with drafts, as [`Driver::settle`] takes it. A row that kept every draft keeps
-    /// its live state. Any other row restores its snapshot and replays the query token and its
-    /// accepted drafts, grouped by width so each width is one prepared chunk.
-    pub(super) fn roll_back(
+    /// kept)` per row with drafts, as [`Driver::settle`] takes it. The verify window wrote the final
+    /// position's state into live `<name>` and each pre-final position `0..proposed` into
+    /// `<name>@pos`. A row that kept every draft (`kept == proposed + 1`) already holds its accepted
+    /// state in live `<name>`; any row that rejected a draft (`1 <= kept <= proposed`) promotes
+    /// position `kept - 1` into live `<name>` in one shared gather, with no restore and no replay.
+    pub(super) fn settle_recurrent(
         &mut self,
         settled: &[(SeqId, usize, usize, usize)],
     ) -> Result<(), DriverError> {
@@ -906,75 +893,21 @@ impl Driver<Serving> {
             return Ok(());
         }
         let serving = &self.state;
-        let mut replays: Vec<(SeqId, usize, Vec<u32>)> = Vec::new();
-        let mut slots = Vec::new();
+        let mut promotions: Vec<(usize, usize)> = Vec::new();
         let mut adapter = None;
-        for &(seq, committed, proposed, kept) in settled {
-            // The window folded the query token and every draft: a row that kept them all has the
-            // state its result describes.
+        for &(seq, _committed, proposed, kept) in settled {
             if kept == proposed + 1 {
                 continue;
             }
             let state = &serving.seqs[&seq];
             adapter = state.adapter.generation();
-            slots.push(state.slot);
-            let mut feed = vec![state.tokens[committed - 1]];
-            feed.extend_from_slice(&state.pending[..kept - 1]);
-            replays.push((seq, committed - 1, feed));
+            promotions.push((state.slot, kept - 1));
         }
-        if replays.is_empty() {
+        if promotions.is_empty() {
             return Ok(());
         }
-        self.copy_state_rows(ModelRole::Restore, ProgramRole::Step, adapter, &slots)?;
-        self.stats.speculation.restored += replays.len() as u64;
-        self.stats.speculation.replayed += replays
-            .iter()
-            .map(|(_, _, feed)| feed.len() as u64)
-            .sum::<u64>();
-        let mut widths: Vec<usize> = replays.iter().map(|(_, _, feed)| feed.len()).collect();
-        widths.sort_unstable();
-        widths.dedup();
-        for width in widths {
-            let group: Vec<&(SeqId, usize, Vec<u32>)> = replays
-                .iter()
-                .filter(|(_, _, feed)| feed.len() == width)
-                .collect();
-            let plans: Vec<RowPlan> = group
-                .iter()
-                .map(|(_, start, feed)| RowPlan {
-                    feed: feed.clone(),
-                    start: *start,
-                    picks: 0,
-                    prefill: true,
-                    spec: None,
-                    not_speculated: None,
-                })
-                .collect();
-            let mut idle: Vec<Sampler> = group.iter().map(|_| Sampler::greedy()).collect();
-            let mut lanes: Vec<Lane<'_>> = group
-                .iter()
-                .zip(&mut idle)
-                .map(|((seq, _, _), sampler)| Lane { seq: *seq, sampler })
-                .collect();
-            let key = self.step_entry(
-                ModelRole::Target,
-                group.len(),
-                width,
-                (false, InputSet::EMPTY),
-                Some(EntrySuffix::GREEDY),
-                adapter,
-            )?;
-            let started = self
-                .settings
-                .time_phases
-                .then(|| self.runtime.executor.stats().timing.mark());
-            self.run_plans(&mut lanes, &plans, key)?;
-            if let Some(started) = started {
-                let wall = window_wall(&self.runtime.executor.stats().timing, &started);
-                self.stats.rollback.replays.steps += 1;
-                self.stats.rollback.replays.wall += wall;
-            }
-        }
+        self.promote_state_rows(adapter, &promotions)?;
+        self.stats.speculation.promoted += promotions.len() as u64;
         Ok(())
     }
 
@@ -1302,8 +1235,9 @@ impl Driver<Serving> {
     /// accepted drafts with the tokens it picked. Rows group by the width they cover, each group one
     /// entry, so the carry's first columns are exactly the positions.
     ///
-    /// It runs after [`Driver::roll_back`]: a recurrent target's replay chunk writes the carry's
-    /// first columns again, and the layer's chain recycles its own state through column 0.
+    /// It runs after [`Driver::settle_recurrent`], reading the first `kept` columns the verify
+    /// window wrote into the hidden-state carry before recycling column 0 for the next proposal
+    /// chain.
     pub(super) fn mtp_catch_up(
         &mut self,
         rows: &[StepRow<'_>],
@@ -1631,21 +1565,15 @@ mod since_tests {
     fn running_totals_subtract_field_by_field() {
         assert_eq!(time(5, 70).since(time(2, 30)), time(3, 40));
         let rollback = RollbackTiming {
-            snapshots: time(4, 8),
-            restores: time(3, 9),
-            replays: time(2, 10),
+            promotions: time(4, 8),
         };
         let earlier = RollbackTiming {
-            snapshots: time(1, 2),
-            restores: time(1, 3),
-            replays: time(1, 4),
+            promotions: time(1, 2),
         };
         assert_eq!(
             rollback.since(earlier),
             RollbackTiming {
-                snapshots: time(3, 6),
-                restores: time(2, 6),
-                replays: time(1, 6),
+                promotions: time(3, 6),
             }
         );
         let passes = PassTiming {
@@ -1667,16 +1595,14 @@ mod since_tests {
             rounds: 6,
             proposed: 18,
             accepted: 9,
-            restored: 4,
-            replayed: 7,
+            promoted: 4,
             ..SpeculationStats::default()
         };
         let earlier = SpeculationStats {
             rounds: 2,
             proposed: 6,
             accepted: 5,
-            restored: 1,
-            replayed: 1,
+            promoted: 1,
             ..SpeculationStats::default()
         };
         assert_eq!(
@@ -1685,8 +1611,7 @@ mod since_tests {
                 rounds: 4,
                 proposed: 12,
                 accepted: 4,
-                restored: 3,
-                replayed: 6,
+                promoted: 3,
                 ..SpeculationStats::default()
             }
         );

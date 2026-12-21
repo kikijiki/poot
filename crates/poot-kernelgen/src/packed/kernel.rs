@@ -10,16 +10,16 @@ use poot_kernel_ir::{
 use poot_quant::{OperandStorage, WeightFormat};
 
 use super::decode_plan::DecodePlan;
-use super::indexed::ExpertRows;
+use super::indexed::{ExpertRows, SelectedRows};
 use super::planar::{PlanarPlan, PlanarRow};
 use super::source::Source;
 use crate::KernelGenError;
 use crate::PackedRows;
 use crate::contraction::{
     BoundEpilogue, Epilogue, EpilogueInput, GemvActivation, GemvBodyCost, GemvLaunch, GemvParams,
-    GemvRows, LoadDepth, Phased, RunAt, RunRead, Schedule, SiblingGemvMode, SiblingGemvSpec,
-    SiblingGemvWeights, StagedWeight, TiledBody, TiledExtents, TiledLaunch, TiledRead, TiledWeight,
-    gemv_body, sibling_contraction, tiled_body,
+    GemvRows, LoadDepth, META_PACKED_SLAB_WORDS, Phased, RunAt, RunRead, Schedule, SiblingGemvMode,
+    SiblingGemvSpec, SiblingGemvWeights, StagedWeight, TiledBody, TiledExtents, TiledLaunch,
+    TiledRead, TiledWeight, gemv_body, sibling_contraction, tiled_body,
 };
 use crate::emit::{Emit, bin, copy, cu, emit_read_meta};
 use crate::helpers::{Alloc, WeightLayout, elem, guard, ld, local, slice_dtype, slice_f32};
@@ -160,6 +160,8 @@ pub fn packed_gemv_body_cost(
             GENERATOR,
             format,
             launch,
+            Some(unroll as usize),
+            &[],
             None,
             PackedRows::Blocks,
             caps.rounding_conversions,
@@ -299,11 +301,14 @@ pub(crate) enum PackedSiblingPlan {
 impl PackedSiblingPlan {
     pub(crate) fn of(
         format: WeightFormat,
+        k: usize,
         conversions: RoundingConversions,
     ) -> Result<Self, KernelGenError> {
         let descriptor = format.descriptor();
         Ok(match descriptor.storage {
-            OperandStorage::Planar(_) => Self::Planar(PlanarPlan::of(&descriptor)?.on(conversions)),
+            OperandStorage::Planar(_) => {
+                Self::Planar(PlanarPlan::of(&descriptor)?.on(conversions).with_k(Some(k)))
+            }
             OperandStorage::Blocks(_) => Self::Blocks(DecodePlan::of(&descriptor)?.on(conversions)),
         })
     }
@@ -329,29 +334,74 @@ impl PackedSiblingPlan {
         PackedSiblingReader {
             plan: self,
             sources,
+            indexed: None,
         }
     }
+
+    /// Resolve per-lane expert selection once before the `K` loop for an indexed packed sibling
+    /// contraction, returning `(m, poison, readers)` with all `siblings` sharing the hoisted
+    /// within-expert rows, `N`, and per-source slab word offsets.
+    pub(crate) fn indexed_readers(
+        &self,
+        e: &mut Emit,
+        selection: ExpertRows<'_>,
+        weight_rows: &[Local],
+        siblings: usize,
+        first_weight_param: u32,
+    ) -> (Local, Local, Vec<PackedSiblingReader<'_>>) {
+        let sources_per = self.sources_per_sibling();
+        let selected = selection.select_rows(e, weight_rows, sources_per);
+        let mapped_rows = selected.weight_rows().to_vec();
+        let out_rows = selected.out_rows;
+        let readers = (0..siblings)
+            .map(|s| {
+                let base = first_weight_param + (s * sources_per) as u32;
+                let sources: Vec<Source> = (0..sources_per)
+                    .map(|idx| selected.source(idx, local(base + idx as u32)))
+                    .collect();
+                PackedSiblingReader {
+                    plan: self,
+                    sources,
+                    indexed: Some(IndexedSiblingRows {
+                        weight_rows: mapped_rows.clone(),
+                        out_rows,
+                    }),
+                }
+            })
+            .collect();
+        (selected.m, selected.poison, readers)
+    }
+}
+
+struct IndexedSiblingRows {
+    weight_rows: Vec<Local>,
+    out_rows: Local,
 }
 
 /// Per-sibling [`RunRead`] over one packed weight's source buffer parameter(s).
 pub(crate) struct PackedSiblingReader<'a> {
     plan: &'a PackedSiblingPlan,
     sources: Vec<Source>,
+    indexed: Option<IndexedSiblingRows>,
 }
 
 impl RunRead for PackedSiblingReader<'_> {
     fn load(&mut self, e: &mut Emit, at: RunAt) -> Vec<Local> {
+        let (row, out_total) = match &self.indexed {
+            Some(indexed) => (indexed.weight_rows[at.row_index], indexed.out_rows),
+            None => (at.row, at.out_total),
+        };
         match self.plan {
             PackedSiblingPlan::Blocks(plan) => {
-                plan.emit_run_load(e, self.sources[0], at.row, at.k0, at.count, at.k)
+                plan.emit_run_load(e, self.sources[0], row, at.k0, at.count, at.k)
             }
             PackedSiblingPlan::Planar(plan) => plan.emit_run_load(
                 e,
                 PlanarRow {
                     src: &self.sources,
-                    o: at.row,
+                    o: row,
                     k_total: at.k,
-                    out_total: at.out_total,
+                    out_total,
                 },
                 at.k0,
                 at.count,
@@ -360,17 +410,21 @@ impl RunRead for PackedSiblingReader<'_> {
     }
 
     fn decode(&mut self, e: &mut Emit, at: RunAt, loaded: &[Local]) -> Vec<Local> {
+        let (row, out_total) = match &self.indexed {
+            Some(indexed) => (indexed.weight_rows[at.row_index], indexed.out_rows),
+            None => (at.row, at.out_total),
+        };
         match self.plan {
             PackedSiblingPlan::Blocks(plan) => {
-                plan.emit_run_decode(e, self.sources[0], (at.row, at.k0), at.count, at.k, loaded)
+                plan.emit_run_decode(e, self.sources[0], (row, at.k0), at.count, at.k, loaded)
             }
             PackedSiblingPlan::Planar(plan) => plan.emit_run_decode(
                 e,
                 PlanarRow {
                     src: &self.sources,
-                    o: at.row,
+                    o: row,
                     k_total: at.k,
-                    out_total: at.out_total,
+                    out_total,
                 },
                 at.k0,
                 at.count,
@@ -439,6 +493,8 @@ pub(crate) fn packed_contraction(
                 name,
                 format,
                 GemvLaunch::new(width, cols, unroll, activation, lane_rows, depth)?,
+                meta.first().map(|&k| k as usize),
+                meta.get(META_PACKED_SLAB_WORDS..).unwrap_or(&[]),
                 epilogue,
                 rows,
                 conversions,
@@ -447,16 +503,12 @@ pub(crate) fn packed_contraction(
         Schedule::RegisterTiled { .. } | Schedule::FragmentTiled { .. }
             if rows == PackedRows::Indexed =>
         {
+            let extents = TiledExtents::of_meta(GENERATOR, meta)?;
             super::indexed::indexed_register_tiled(
                 name,
                 format,
-                TiledLaunch::of(
-                    schedule,
-                    WeightLayout::Nk,
-                    precision,
-                    TiledExtents::of_meta(GENERATOR, meta)?,
-                    lds_bytes,
-                )?,
+                TiledLaunch::of(schedule, WeightLayout::Nk, precision, extents, lds_bytes)?,
+                extents.k,
                 epilogue,
                 read,
                 conversions,
@@ -474,6 +526,7 @@ pub(crate) fn packed_contraction(
                 name,
                 format,
                 TiledLaunch::of(schedule, WeightLayout::Nk, precision, extents, lds_bytes)?,
+                extents.k,
                 epilogue,
                 read,
                 conversions,
@@ -592,17 +645,154 @@ fn row_gather(name: &str, format: WeightFormat) -> Result<Body, KernelGenError> 
 /// [`PackedRows::Indexed`] is the same loop over a stacked table: params `(activation, ids, words, ..)`,
 /// flat column `m * N + n` (`N = out_per_block`) reads weight row `n` of the slab of expert `ids[m]`
 /// ([`ExpertRows`]), and `metadata` is `[K, N, E, slab_words]`.
+struct BlockGemvRead<'a> {
+    plan: &'a DecodePlan,
+    words: Local,
+    selection: Option<ExpertRows<'a>>,
+    selected: Option<SelectedRows>,
+}
+
+impl RunRead for BlockGemvRead<'_> {
+    fn setup(
+        &mut self,
+        e: &mut Emit,
+        weight_rows: &[Local],
+        _k: Local,
+        _out_total: Local,
+    ) -> Option<Local> {
+        let selection = self.selection?;
+        let selected = selection.select_rows(e, weight_rows, 1);
+        let poison = selected.poison;
+        self.selected = Some(selected);
+        Some(poison)
+    }
+
+    fn load(&mut self, e: &mut Emit, at: RunAt) -> Vec<Local> {
+        let (src, row) = match &self.selected {
+            Some(selected) => (
+                selected.source(0, self.words),
+                selected.weight_row(at.row_index),
+            ),
+            None => (Source::plain(self.words), at.row),
+        };
+        self.plan.emit_run_load(e, src, row, at.k0, at.count, at.k)
+    }
+
+    fn decode(&mut self, e: &mut Emit, at: RunAt, loaded: &[Local]) -> Vec<Local> {
+        let (src, row) = match &self.selected {
+            Some(selected) => (
+                selected.source(0, self.words),
+                selected.weight_row(at.row_index),
+            ),
+            None => (Source::plain(self.words), at.row),
+        };
+        self.plan
+            .emit_run_decode(e, src, (row, at.k0), at.count, at.k, loaded)
+    }
+}
+
+struct PlanarGemvRead<'a> {
+    plan: &'a PlanarPlan,
+    words: Vec<Local>,
+    plain: Vec<Source>,
+    selection: Option<ExpertRows<'a>>,
+    selected: Option<SelectedRows>,
+    selected_sources: Vec<Source>,
+}
+
+impl RunRead for PlanarGemvRead<'_> {
+    fn setup(
+        &mut self,
+        e: &mut Emit,
+        weight_rows: &[Local],
+        _k: Local,
+        _out_total: Local,
+    ) -> Option<Local> {
+        let selection = self.selection?;
+        let selected = selection.select_rows(e, weight_rows, self.words.len());
+        let poison = selected.poison;
+        self.selected_sources = self
+            .words
+            .iter()
+            .enumerate()
+            .map(|(index, &words)| selected.source(index, words))
+            .collect();
+        self.selected = Some(selected);
+        Some(poison)
+    }
+
+    fn load(&mut self, e: &mut Emit, at: RunAt) -> Vec<Local> {
+        let (src, o, out_total) = match &self.selected {
+            Some(selected) => (
+                self.selected_sources.as_slice(),
+                selected.weight_row(at.row_index),
+                selected.out_rows,
+            ),
+            None => (self.plain.as_slice(), at.row, at.out_total),
+        };
+        self.plan.emit_run_load(
+            e,
+            PlanarRow {
+                src,
+                o,
+                k_total: at.k,
+                out_total,
+            },
+            at.k0,
+            at.count,
+        )
+    }
+
+    fn decode(&mut self, e: &mut Emit, at: RunAt, loaded: &[Local]) -> Vec<Local> {
+        let (src, o, out_total) = match &self.selected {
+            Some(selected) => (
+                self.selected_sources.as_slice(),
+                selected.weight_row(at.row_index),
+                selected.out_rows,
+            ),
+            None => (self.plain.as_slice(), at.row, at.out_total),
+        };
+        self.plan.emit_run_decode(
+            e,
+            PlanarRow {
+                src,
+                o,
+                k_total: at.k,
+                out_total,
+            },
+            at.k0,
+            at.count,
+            loaded,
+        )
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Gemv front end takes body name, format, launch, known K, slab strides, epilogue, row mode, and conversions"
+)]
 fn contraction_gemv(
     name: &str,
     format: WeightFormat,
     launch: GemvLaunch,
+    k_known: Option<usize>,
+    slab_strides: &[u32],
     epilogue: Option<&Epilogue>,
     rows: PackedRows,
     conversions: RoundingConversions,
 ) -> Result<Body, KernelGenError> {
     let descriptor = format.descriptor();
     if let OperandStorage::Planar(_) = descriptor.storage {
-        return contraction_gemv_planar(name, format, launch, epilogue, rows, conversions);
+        return contraction_gemv_planar(
+            name,
+            format,
+            launch,
+            k_known,
+            slab_strides,
+            epilogue,
+            rows,
+            conversions,
+        );
     }
     let plan = DecodePlan::of(&descriptor)?.on(conversions);
     let leaf_count = epilogue.map_or(0, Epilogue::leaf_count);
@@ -634,76 +824,59 @@ fn contraction_gemv(
     let selection = (rows == PackedRows::Indexed).then(|| ExpertRows {
         ids: local(2),
         metadata,
+        slab_strides,
     });
-    // An indexed run first selects its row's expert slab (the id read, carried with the run's state), then loads and
-    // decodes against the slab; a plain run is the weight's own.
-    let read = Phased {
-        load: |e: &mut Emit, at: RunAt| match selection {
-            Some(selection) => {
-                let selected = selection.select(e, at.row, 1);
-                let mut loaded = vec![selected.weight_row, selected.poison, selected.slab_word(0)];
-                loaded.extend(plan.emit_run_load(
-                    e,
-                    selected.source(0, words),
-                    selected.weight_row,
-                    at.k0,
-                    at.count,
-                    at.k,
-                ));
-                loaded
-            }
-            None => plan.emit_run_load(e, Source::plain(words), at.row, at.k0, at.count, at.k),
-        },
-        decode: |e: &mut Emit, at: RunAt, loaded: &[Local]| match selection {
-            Some(_) => {
-                let (row, poison, slab_word) = (loaded[0], loaded[1], loaded[2]);
-                let src = Source {
-                    words,
-                    slab_word: Some(slab_word),
-                };
-                let decoded =
-                    plan.emit_run_decode(e, src, (row, at.k0), at.count, at.k, &loaded[3..]);
-                poisoned(e, decoded, Some(poison))
-            }
-            None => plan.emit_run_decode(
-                e,
-                Source::plain(words),
-                (at.row, at.k0),
-                at.count,
-                at.k,
-                loaded,
-            ),
-        },
+    let gemv_params = GemvParams {
+        al,
+        count: lead + 2 + leaf_count as u32,
+        activation,
+        metadata,
+        out,
     };
-    let mut body = gemv_body(
-        name,
-        GemvParams {
-            al,
-            count: lead + 2 + leaf_count as u32,
-            activation,
-            metadata,
-            out,
-        },
-        launch,
-        conversions,
-        epilogue.map(|epilogue| BoundEpilogue {
-            epilogue,
-            leaves: &leaves,
-            lanes: &lanes,
-        }),
-        read,
-    );
+    let bound_epilogue = epilogue.map(|epilogue| BoundEpilogue {
+        epilogue,
+        leaves: &leaves,
+        lanes: &lanes,
+    });
+    let mut body = match selection {
+        Some(selection) => gemv_body(
+            name,
+            gemv_params,
+            launch,
+            conversions,
+            bound_epilogue,
+            BlockGemvRead {
+                plan: &plan,
+                words,
+                selection: Some(selection),
+                selected: None,
+            },
+        ),
+        None => gemv_body(
+            name,
+            gemv_params,
+            launch,
+            conversions,
+            bound_epilogue,
+            Phased {
+                load: |e: &mut Emit, at: RunAt| {
+                    plan.emit_run_load(e, Source::plain(words), at.row, at.k0, at.count, at.k)
+                },
+                decode: |e: &mut Emit, at: RunAt, loaded: &[Local]| {
+                    plan.emit_run_decode(
+                        e,
+                        Source::plain(words),
+                        (at.row, at.k0),
+                        at.count,
+                        at.k,
+                        loaded,
+                    )
+                },
+            },
+        ),
+    };
     body.constant_tables = plan.constant_tables();
     Ok(body)
-}
-
-/// `values` with `poison` (`0.0` or NaN, [`ExpertRows`]) added to the first, so an invalid expert id makes the
-/// whole column NaN; `values` unchanged for a contraction with no row selection.
-fn poisoned(e: &mut Emit, mut values: Vec<Local>, poison: Option<Local>) -> Vec<Local> {
-    if let (Some(poison), Some(first)) = (poison, values.first_mut()) {
-        *first = bin(e, Ty::F32, BinOp::Add, copy(*first), copy(poison));
-    }
-    values
 }
 
 /// [`contraction_gemv`]'s planar front end (card 542c): the same schedule, `words` becomes
@@ -711,17 +884,23 @@ fn poisoned(e: &mut Emit, mut values: Vec<Local>, poison: Option<Local>) -> Vec<
 /// `(weight_row, k)`. `out_total` is `len(out)` (`M == 1` gives `rows == blocks`, so `out`'s
 /// `[blocks, out_per_block]` flattens to exactly the weight's true row count); an indexed table's `out`
 /// is `[M, N]`, so its decode reads `N` from the metadata instead, and each source is read relative to the
-/// selected expert's slab.
+/// selected expert's slab (hoisted once per lane before the `K` loop).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "planar Gemv front end takes body name, format, launch, known K, slab strides, epilogue, row mode, and conversions"
+)]
 fn contraction_gemv_planar(
     name: &str,
     format: WeightFormat,
     launch: GemvLaunch,
+    k_known: Option<usize>,
+    slab_strides: &[u32],
     epilogue: Option<&Epilogue>,
     rows: PackedRows,
     conversions: RoundingConversions,
 ) -> Result<Body, KernelGenError> {
     let descriptor = format.descriptor();
-    let plan = PlanarPlan::of(&descriptor)?.on(conversions);
+    let plan = PlanarPlan::of(&descriptor)?.on(conversions).with_k(k_known);
     let n = plan.source_count();
     let leaf_count = epilogue.map_or(0, Epilogue::leaf_count);
     let lanes = match epilogue {
@@ -752,86 +931,16 @@ fn contraction_gemv_planar(
     let selection = (rows == PackedRows::Indexed).then(|| ExpertRows {
         ids: local(2),
         metadata,
+        slab_strides,
     });
-    // An indexed run first selects its row's expert slab (the id read and one slab offset per source, carried with the
-    // run's state), then loads and decodes against the slabs; a plain run is the weight's own. The run's own loads
-    // (`PlanarPlan::emit_run_load`: the scale it shares and the field of codes it slices) are what a deeper pipeline
-    // issues ahead; a run that reads per element carries nothing and decodes where it is used.
     let plain: Vec<Source> = words.iter().copied().map(Source::plain).collect();
-    let read = Phased {
-        load: |e: &mut Emit, at: RunAt| match selection {
-            Some(selection) => {
-                let selected = selection.select(e, at.row, n);
-                let sources: Vec<Source> = words
-                    .iter()
-                    .enumerate()
-                    .map(|(index, &words)| selected.source(index, words))
-                    .collect();
-                let mut loaded = vec![selected.weight_row, selected.out_rows, selected.poison];
-                loaded.extend((0..n).map(|index| selected.slab_word(index)));
-                loaded.extend(plan.emit_run_load(
-                    e,
-                    PlanarRow {
-                        src: &sources,
-                        o: selected.weight_row,
-                        k_total: at.k,
-                        out_total: selected.out_rows,
-                    },
-                    at.k0,
-                    at.count,
-                ));
-                loaded
-            }
-            None => plan.emit_run_load(
-                e,
-                PlanarRow {
-                    src: &plain,
-                    o: at.row,
-                    k_total: at.k,
-                    out_total: at.out_total,
-                },
-                at.k0,
-                at.count,
-            ),
-        },
-        decode: |e: &mut Emit, at: RunAt, loaded: &[Local]| match selection {
-            Some(_) => {
-                let (row, out_rows, poison) = (loaded[0], loaded[1], loaded[2]);
-                let sources: Vec<Source> = words
-                    .iter()
-                    .zip(&loaded[3..3 + n])
-                    .map(|(&words, &slab_word)| Source {
-                        words,
-                        slab_word: Some(slab_word),
-                    })
-                    .collect();
-                let decoded = plan.emit_run_decode(
-                    e,
-                    PlanarRow {
-                        src: &sources,
-                        o: row,
-                        k_total: at.k,
-                        out_total: out_rows,
-                    },
-                    at.k0,
-                    at.count,
-                    &loaded[3 + n..],
-                );
-                poisoned(e, decoded, Some(poison))
-            }
-            None => plan.emit_run_decode(
-                e,
-                PlanarRow {
-                    src: &plain,
-                    o: at.row,
-                    k_total: at.k,
-                    out_total: at.out_total,
-                },
-                at.k0,
-                at.count,
-                loaded,
-            ),
-        },
+    let read = PlanarGemvRead {
+        plan: &plan,
+        words,
+        plain,
+        selection,
+        selected: None,
+        selected_sources: Vec::new(),
     };
     Ok(gemv_body(
         name,
@@ -842,7 +951,7 @@ fn contraction_gemv_planar(
             metadata,
             out,
         },
-        launch,
+        launch.with_known_k(k_known),
         conversions,
         epilogue.map(|epilogue| BoundEpilogue {
             epilogue,
@@ -866,6 +975,7 @@ fn contraction_register_tiled(
     name: &str,
     format: WeightFormat,
     launch: TiledLaunch,
+    k: usize,
     epilogue: Option<&Epilogue>,
     read: ProductRead,
     conversions: RoundingConversions,
@@ -873,7 +983,7 @@ fn contraction_register_tiled(
     let descriptor = format.descriptor();
     let (source_count, block_plan, planar_plan) = match descriptor.storage {
         OperandStorage::Planar(_) => {
-            let plan = PlanarPlan::of(&descriptor)?.on(conversions);
+            let plan = PlanarPlan::of(&descriptor)?.on(conversions).with_k(Some(k));
             (plan.source_count(), None, Some(plan))
         }
         _ => (1, Some(DecodePlan::of(&descriptor)?.on(conversions)), None),

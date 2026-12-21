@@ -360,6 +360,34 @@ pub enum E4m3Storage {
     PackedLanes,
 }
 
+/// Whether a device guarantees that every workgroup of a cooperative grid can run concurrently
+/// (co-resident), as reported by its driver at open (POOT-1070, spec POOT-1069, ADR-0034).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CooperativeLaunch {
+    /// The driver offers no cooperative-launch co-residency guarantee (wgpu, raw Vulkan, or a
+    /// ROCm/CUDA device whose driver reports cooperative launch unsupported).
+    Unsupported,
+    /// The driver guarantees co-residency across `compute_units` cooperative compute units (CUDA
+    /// SMs when `CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH != 0`, or HSA cooperative CUs from
+    /// `HSA_AMD_AGENT_INFO_COOPERATIVE_COMPUTE_UNIT_COUNT` when
+    /// `HSA_AMD_AGENT_INFO_COOPERATIVE_QUEUES` is true).
+    Supported {
+        /// Compute units enabled for cooperative launches (`> 0`).
+        compute_units: u32,
+    },
+}
+
+impl CooperativeLaunch {
+    /// The driver-reported cooperative compute-unit count when cooperative launch is supported,
+    /// or `None` when unsupported.
+    pub const fn compute_units(self) -> Option<u32> {
+        match self {
+            CooperativeLaunch::Unsupported => None,
+            CooperativeLaunch::Supported { compute_units } => Some(compute_units),
+        }
+    }
+}
+
 /// A device-capability descriptor: measured once by the runtime and read by the planner and codegen
 /// instead of hard-coded per-backend constants (card 522, R469-006, R468-014).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -433,6 +461,11 @@ pub struct DeviceCaps {
     /// Maximum workgroup-local (LDS/shared-memory) bytes per compute unit / SM, as the runtime queried it
     /// (`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR` on CUDA). `Unknown` where not queried.
     pub lds_bytes_per_compute_unit: Queried<u64>,
+    /// Whether this device's driver reports cooperative-launch support (guaranteed workgroup
+    /// co-residency for cross-block synchronization), and over how many compute units (POOT-1070,
+    /// spec POOT-1069). Always `Unsupported` on wgpu and raw Vulkan; populated from the driver
+    /// query on ROCm and PTX, never guessed from constants.
+    pub cooperative_launch: CooperativeLaunch,
 }
 
 impl DeviceCaps {
@@ -555,6 +588,8 @@ impl DeviceCaps {
             perf_calibration: calibration::Calibrated::Portable,
             async_global_to_lds: false,
             lds_bytes_per_compute_unit: Queried::Unknown,
+            // Only a live HSA agent query knows whether cooperative queues are supported.
+            cooperative_launch: CooperativeLaunch::Unsupported,
         }
     }
 
@@ -587,6 +622,8 @@ impl DeviceCaps {
             perf_calibration: calibration::Calibrated::Portable,
             async_global_to_lds: true,
             lds_bytes_per_compute_unit: Queried::Unknown,
+            // Only a live CUDA driver query knows whether cooperative launch is supported.
+            cooperative_launch: CooperativeLaunch::Unsupported,
         }
     }
 }

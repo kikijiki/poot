@@ -1,7 +1,8 @@
-//! Speculation for recurrent-state families (POOT-631's accepted design, POOT-647): a model whose
-//! rejected draft tokens were folded into `StateRole::Recurrent` state verifies windows of drafts,
-//! because the driver snapshots the rows it verifies, restores the partial rows and replays their kept
-//! prefix (`driver/snapshot.rs`, `driver/speculate.rs`).
+//! Speculation for recurrent-state families (POOT-647, POOT-1107): a verify window emits each
+//! pre-final position's post-token `StateRole::Recurrent` state into `<name>@pos` and the final
+//! position into live `<name>`, so full-accept rounds run zero extra dispatches and rejecting
+//! rounds promote the accepted slot directly (`driver/snapshot.rs`, `driver/speculate.rs`) with no
+//! pre-verify snapshot and no post-reject replay forward pass.
 //!
 //! - Host half (model-free): a recurrent family whose prefill granule is above one token is refused
 //!   typed at `prepare`; the same family at granule one prepares and publishes its window.
@@ -263,16 +264,26 @@ impl Model for Recurrentish {
         )?;
         let pos = b.cast(b.slice(step.pos(), 1, first, n)?, DType::F32)?;
         let seed = b.binary(ElementwiseBinOp::Add, token, pos)?;
-        let dims = vec![rows, 4];
-        let state = b.state_input(
-            "toy.state",
-            TensorType::f32(dims.clone()),
-            StateRole::Recurrent,
-        )?;
-        // The state folds the step's last token, whatever width the step has.
-        let last = b.slice(seed, 1, out - 1, out)?;
-        let folded = b.binary(ElementwiseBinOp::Add, state, b.broadcast(last, dims)?)?;
-        step.carry(state, folded);
+        let state = step.recurrent_state(&b, "toy.state", DType::F32, &[4])?;
+        if step.emits_recurrent() {
+            let mut cur = state.current();
+            let mut states = Vec::with_capacity(out);
+            for t in 0..out {
+                let spread = b.broadcast(b.slice(seed, 1, t, t + 1)?, vec![rows, 4])?;
+                cur = b.binary(ElementwiseBinOp::Add, cur, spread)?;
+                states.push(cur);
+            }
+            step.carry_recurrent_positions(&b, state, &states)?;
+        } else {
+            // The state folds the step's last token on non-emitting steps.
+            let last = b.slice(seed, 1, out - 1, out)?;
+            let folded = b.binary(
+                ElementwiseBinOp::Add,
+                state.current(),
+                b.broadcast(last, vec![rows, 4])?,
+            )?;
+            step.carry_recurrent(&b, state, folded)?;
+        }
         let logits = b.broadcast(b.reshape(seed, vec![rows, out, 1])?, vec![rows, out, VOCAB])?;
         Ok(step.finish(b, logits)?)
     }
@@ -683,10 +694,10 @@ fn is_partial(round: &RowSpeculation) -> bool {
 
 /// SC-002: served greedy speculation (prompt lookup over a repetitive prompt) on a hybrid fixture
 /// returns the tokens `DraftPolicy::Off` returns for the same prompt and chunking, and at least one
-/// round kept some but not all of its drafts, so the restore-and-replay path ran. The driver's own
-/// counters agree that rounds restored and replayed. Mutation: replay only the accepted drafts, not
-/// the query token (`roll_back` feeds `pending[..kept - 1]` alone); the state after a partial round
-/// misses the query token and the tokens diverge from `Off`.
+/// round kept some but not all of its drafts, so the per-position promotion path ran. The driver's own
+/// counters agree that rounds promoted their accepted slot. Mutation: promote slot `0` instead of
+/// `kept - 1` in `settle_recurrent`; the state after a partial round misses the accepted drafts and
+/// the tokens diverge from `Off`.
 fn assert_greedy_lookup_equals_off(
     family: FamilyKey,
     choice: BackendChoice,
@@ -725,12 +736,10 @@ fn assert_greedy_lookup_equals_off(
         "no round kept some but not all of its drafts: {:?}",
         served.rounds
     );
-    let SpeculationStats {
-        restored, replayed, ..
-    } = driver.stats().speculation;
+    let SpeculationStats { promoted, .. } = driver.stats().speculation;
     assert!(
-        restored > 0 && replayed >= restored,
-        "the partial rounds restored and replayed: {restored} rows, {replayed} tokens"
+        promoted > 0,
+        "the partial rounds promoted their accepted slot: {promoted} rows"
     );
 }
 
@@ -1111,22 +1120,23 @@ fn prepare_for(probing: Probing, prompt_len: usize) -> Probing<Serving> {
 }
 
 /// SC-001: on `family`'s fixture with `k = 3`, a round whose first draft verifies and whose second
-/// does not (`a = 1`) leaves every recurrent state element exactly where a fresh run of the replay
-/// chunk (the query token and the one accepted draft, one width-2 prefill piece) over the same prompt
-/// state puts it, on the same device: the reference driver (`DraftPolicy::Off`) prefills the prompt
-/// in the same pieces and then the two kept tokens as one piece. The window had folded all four
-/// positions, so only the restore undoes the two rejected ones. Mutation: skip the restore entry
-/// (`roll_back` returns before `copy_state_rows(Restore, ..)`); the live state keeps the rejected
-/// drafts, the replay folds the query token and the accepted draft on top of them and the state
-/// diverges from the reference.
+/// does not (`a = 1`) promotes slot `1` of `<name>@pos` bit-for-bit into live `<name>` (no snapshot,
+/// no restore, no replay chunk) and matches step-by-step single-token (`tokens = 1`) non-speculative
+/// decode (`DraftPolicy::Off`) across every recurrent state element on the same device.
+///
+/// Mutation: promote slot `0` instead of `kept - 1` (`1`), or skip `settle_recurrent` so live state
+/// keeps the rejected drafts (`S_3`); both the slot-1 bit-equality assertion and the step-by-step
+/// non-speculative parity assertion go red.
 fn assert_partial_accept_replays_the_kept_prefix(
     family: FamilyKey,
     choice: BackendChoice,
     backend: DeviceBackend,
     prompt: &[u32],
 ) {
+    use poot_models::components::standard::recurrent_pos_name;
+
     let (handle, _dir) = fixture_handle(family);
-    let Some(speculating) = probing_driver(
+    let Some(mut speculating) = probing_driver(
         family,
         &handle,
         choice,
@@ -1137,10 +1147,31 @@ fn assert_partial_accept_replays_the_kept_prefix(
     ) else {
         return;
     };
+    // Also probe `<name>@pos` alongside live `<name>` so we can check bit-exact slot-1 promotion.
+    let base_count = speculating.schema.len();
+    let pos_probes: Vec<ProbedState> = speculating
+        .schema
+        .iter()
+        .map(|s| {
+            let mut shape = Vec::with_capacity(s.aval.shape.len() + 1);
+            shape.push(s.aval.shape[0]);
+            shape.push(K);
+            shape.extend_from_slice(&s.aval.shape[1..]);
+            ProbedState {
+                name: recurrent_pos_name(&s.name),
+                aval: TensorType::new(shape, s.aval.dtype),
+                role: StateRole::Recurrent,
+            }
+        })
+        .collect();
+    speculating.schema.extend(pos_probes);
+
     let mut speculating = prepare_for(speculating, prompt.len());
-    let (seq, query) = open_prefilled(&mut speculating.driver, prompt, 8);
+    let (seq, _query) = open_prefilled(&mut speculating.driver, prompt, 8);
     let mut sampler = Sampler::greedy();
+    let before = speculating.driver.stats();
     let round = decode_step(&mut speculating.driver, seq, &mut sampler);
+    let after = speculating.driver.stats();
     assert_eq!(
         round.speculation,
         RowSpeculation::Verified {
@@ -1149,70 +1180,52 @@ fn assert_partial_accept_replays_the_kept_prefix(
         },
         "the prompt forces a partial accept in its first round"
     );
+    assert_eq!(
+        after.steps - before.steps,
+        2,
+        "partial accept runs only verify + promote"
+    );
     let kept = round.tokens.clone();
     speculating
         .driver
         .commit(seq, kept.len(), &mut sampler)
         .unwrap();
-    // The next step reads the state the round left, before it runs.
+    // The next step reads the live state and the `<name>@pos` slots the round left, before it runs.
     speculating.arm();
     decode_step(&mut speculating.driver, seq, &mut sampler);
-    let state = speculating.read();
+    let all_read = speculating.read();
+    let (live_state, emitted_slots) = all_read.split_at(base_count);
 
-    // The reference: the prompt in the same pieces, then [query, accepted draft] as one piece.
-    let mut replayed = prompt.to_vec();
-    replayed.extend([query, kept[0]]);
-    let Some(reference) = probing_driver(
-        family,
-        &handle,
-        choice,
-        backend,
-        DraftPolicy::Off,
-        KvLayout::Contiguous,
-        None,
-    ) else {
-        panic!("the device opened a moment ago")
-    };
-    let mut reference = prepare_for(reference, prompt.len());
-    let Admission::Opened { seq, .. } = reference
-        .driver
-        .open(SeqRequest::new(&replayed, 8, AdapterRef::Base))
-        .unwrap()
-    else {
-        panic!("a fresh driver admits the sequence")
-    };
-    let mut sampler = Sampler::greedy();
-    let mut fed = 0;
-    for upto in [prompt.len(), replayed.len()] {
-        while fed < upto {
-            let mut rows = [StepRow {
-                seq,
-                work: RowWork::Prefill { upto },
-                sampler: &mut sampler,
-            }];
-            let result = reference
-                .driver
-                .step(&mut rows)
-                .unwrap_or_else(|e| panic!("{e}"))
-                .remove(0);
-            fed += result.consumed;
-        }
+    // 1. Tier 1 (bit-exact on the same device): live `<name>` equals emitted slot `1` of `<name>@pos`.
+    for (idx, ProbedState { name, .. }) in speculating.schema[..base_count].iter().enumerate() {
+        let got = &live_state[idx];
+        let per_slot = got.len();
+        assert_eq!(emitted_slots[idx].len(), K * per_slot);
+        let emitted_slot_1 = &emitted_slots[idx][per_slot..2 * per_slot];
+        assert_eq!(
+            got.as_slice(),
+            emitted_slot_1,
+            "recurrent state {name} must equal promoted slot 1 bit-for-bit"
+        );
     }
-    assert_eq!(fed, replayed.len());
-    reference.driver.commit(seq, 1, &mut sampler).unwrap();
-    reference.arm();
-    decode_step(&mut reference.driver, seq, &mut sampler);
-    let expected = reference.read();
 
+    // 2. Tier 2 (against step-by-step non-speculative `tokens = 1` decode):
+    let expected =
+        step_by_step_recurrent_state(family, &handle, choice, backend, prompt, &kept[..1]);
     assert_eq!(
-        speculating.schema.len(),
+        base_count,
         expected.len(),
         "every recurrent value is compared"
     );
-    for (ProbedState { name, .. }, (got, want)) in
-        speculating.schema.iter().zip(state.iter().zip(&expected))
+    for (ProbedState { name, .. }, (got, want)) in speculating.schema[..base_count]
+        .iter()
+        .zip(live_state.iter().zip(&expected))
     {
-        assert_eq!(got, want, "recurrent state {name} after restore and replay");
+        let worst = poot_test_util::max_unit_floor_error(got, want);
+        assert!(
+            worst < 1e-5,
+            "recurrent state {name} after per-position promotion vs step-by-step decode: {worst}"
+        );
     }
 }
 
@@ -1351,12 +1364,12 @@ fn first_slot(state: &[Vec<f32>]) -> Vec<&[f32]> {
 }
 
 /// SC-003: two rows share a step. Row 0 (`prompts[0]`) fully accepts its drafts in some round in which
-/// row 1 (`prompts[1]`) has a draft rejected and restores. After every round, row 0's recurrent state
-/// equals the state of a driver that served row 0 alone, every element: the restore and the replay
-/// touch the partial row's slot and no other. The row asserts that such a round occurred, so the
-/// comparison is not vacuous. Mutation: restore every verified row instead of the partial rows only
-/// (`roll_back` collects a slot for every settled row); row 0 loses its accepted drafts' state and the
-/// states diverge in that round.
+/// row 1 (`prompts[1]`) has a draft rejected and promotes its accepted slot. After every round, row 0's
+/// recurrent state equals the state of a driver that served row 0 alone, every element: promotion
+/// touches the partial row's slot and no other. The row asserts that such a round occurred, so the
+/// comparison is not vacuous. Mutation: promote slot `0` for every verified row instead of the partial
+/// rows only (`settle_recurrent` collects a promotion for every settled row); row 0 loses its accepted
+/// drafts' state and the states diverge in that round.
 fn assert_a_partial_row_leaves_a_full_accept_row_alone(
     family: FamilyKey,
     choice: BackendChoice,
@@ -1652,10 +1665,10 @@ fn assert_sampled_lookup_matches_the_host_replay(
         "the device's sampled rounds {:?} differ from the host replay",
         served.rounds
     );
-    let SpeculationStats { restored, .. } = driver.stats().speculation;
+    let SpeculationStats { promoted, .. } = driver.stats().speculation;
     assert_eq!(
-        restored as usize, restoring,
-        "rows restored on the device against rounds the replay restores"
+        promoted as usize, restoring,
+        "rows promoted on the device against rounds the host replay rejects"
     );
 }
 
@@ -1753,35 +1766,15 @@ fn timed_generate(
         tokens = generation.tokens;
     }
     let after = driver.stats();
-    let (a, b) = (after.speculation, before.speculation);
-    let speculation = SpeculationStats {
-        rounds: a.rounds - b.rounds,
-        proposed: a.proposed - b.proposed,
-        accepted: a.accepted - b.accepted,
-        skipped_sampler: a.skipped_sampler - b.skipped_sampler,
-        skipped_no_room: a.skipped_no_room - b.skipped_no_room,
-        skipped_no_proposal: a.skipped_no_proposal - b.skipped_no_proposal,
-        skipped_inputs: a.skipped_inputs - b.skipped_inputs,
-        restored: a.restored - b.restored,
-        replayed: a.replayed - b.replayed,
-    };
-    let step =
-        |a: poot_llm::driver::StepTime, b: poot_llm::driver::StepTime| poot_llm::driver::StepTime {
-            steps: a.steps - b.steps,
-            wall: a.wall - b.wall,
-        };
-    let rollback = poot_llm::driver::RollbackTiming {
-        snapshots: step(after.rollback.snapshots, before.rollback.snapshots),
-        restores: step(after.rollback.restores, before.rollback.restores),
-        replays: step(after.rollback.replays, before.rollback.replays),
-    };
+    let speculation = after.speculation.since(&before.speculation);
+    let rollback = after.rollback.since(before.rollback);
     (tokens, median(rates), speculation, rollback)
 }
 
-/// The cost rows' output, one line per prompt and family, for the design note: acceptance, the share
-/// of rounds that restored (`p`), engine decode tokens per second with speculation on and off, and
-/// what a round's snapshot, restore and replay cost as microseconds and as a fraction of one decode
-/// step of the Off run. Recorded, never gated; the tokens must still equal Off's.
+/// The cost rows' output, one line per prompt and family: acceptance, the share of rounds that
+/// promoted an emitted slot (`p`), engine decode tokens per second with speculation on and off, and
+/// what a round's promotion gather costs in microseconds and as a fraction of one decode step of the
+/// Off run. Recorded, never gated; the tokens must still equal Off's.
 fn measure_cost(family: FamilyKey, label: &str, choice: BackendChoice, backend: DeviceBackend) {
     let (handle, _dir) = fixture_handle(family);
     let Some(off) = device_driver(&handle, choice, backend, DraftPolicy::Off) else {
@@ -1807,20 +1800,17 @@ fn measure_cost(family: FamilyKey, label: &str, choice: BackendChoice, backend: 
         let decode_step_us = 1e6 / off_rate;
         eprintln!(
             "COST {label} {backend:?} prompt_len={} accepted/proposed={}/{} rounds/run={:.1} \
-             restored/run={:.1} replayed_tok/run={:.1} no_proposal/run={:.1} \
+             promoted/run={:.1} no_proposal/run={:.1} \
              off_tok_s={off_rate:.0} on_tok_s={on_rate:.0} decode_step_us={decode_step_us:.0} \
-             snapshot_us={:.0} restore_us={:.0} replay_chunk_us={:.0} replay_over_decode={:.2}",
+             promote_us={:.1} promote_over_decode={:.3}",
             prompt.len(),
             spec.accepted,
             spec.proposed,
             spec.rounds as f64 / runs,
-            spec.restored as f64 / runs,
-            spec.replayed as f64 / runs,
+            spec.promoted as f64 / runs,
             spec.skipped_no_proposal as f64 / runs,
-            per_round(rollback.snapshots),
-            per_round(rollback.restores),
-            per_round(rollback.replays),
-            per_round(rollback.replays) / decode_step_us,
+            per_round(rollback.promotions),
+            per_round(rollback.promotions) / decode_step_us,
         );
     }
 }
@@ -1855,19 +1845,25 @@ fn recurrent_rollback_cost_on_mamba2_ptx() {
     measure_cost(MAMBA2, "mamba2", BackendChoice::Ptx, DeviceBackend::Ptx);
 }
 
-/// The shadow state set's share of the state a paged driver holds at `n_slots` sequence rows, from
-/// the avals the executor allocates (the snapshot entry's shadow is one copy of every recurrent
-/// value; `recurrent_snapshot_cost.rs` checks the allocation against these bytes on a counting
-/// device). Recorded, never gated: the figures go to the design note.
+/// The `(k + 1)x` recurrent state footprint (`1x` live `<name>` plus `kx` `<name>@pos` slots) of a
+/// paged speculative driver at `n_slots` sequence rows, verified against the production capacity
+/// planner's `BufferRole::State` allocations (`kv.table` included, zero `@snap` buffers).
 #[test]
 fn shadow_state_share_of_the_state_budget() {
+    use poot_llm::driver::capacity::Planner;
+    use poot_llm::driver::placement::Placement;
+
+    let engine = Engine::new(FakeDevice);
+    let targets = engine.target_set();
     for (label, family) in FAMILIES {
+        let (handle, _dir) = fixture_handle(family);
         let fixture = poot_models::test_support::family_fixtures::base(entry(family).family);
         let model = (entry(family).build)(&fixture.raw(), &fixture.store).unwrap();
         let bytes =
             |t: &TensorType| (t.shape.iter().product::<usize>() * t.dtype.byte_size()) as u64;
         for n_slots in [1usize, 8, 32] {
-            let pool_slots = 4 * BLOCK_SIZE * n_slots;
+            let pool_blocks = 4 * n_slots;
+            let pool_slots = pool_blocks * BLOCK_SIZE;
             let graph = model
                 .model
                 .trace(
@@ -1882,19 +1878,61 @@ fn shadow_state_share_of_the_state_budget() {
                     poot_graph_ir::TraceLimits::for_tests(),
                 )
                 .unwrap();
-            let (mut recurrent, mut positional) = (0u64, 0u64);
+            let (mut recurrent, mut other_state) = (0u64, 0u64);
             for pair in graph.state_pairs() {
                 let b = bytes(&graph.meta(pair.input).aval);
                 if pair.role == StateRole::Recurrent {
                     recurrent += b;
                 } else {
-                    positional += b;
+                    other_state += b;
                 }
             }
+            let emitted = K as u64 * recurrent;
+            let expected_total = (K as u64 + 1) * recurrent + other_state;
+
+            let planner = Planner::new(
+                Arc::clone(&handle),
+                &targets,
+                Placement::Single,
+                poot_graph_plan::DeviceOptions::none_for(&targets),
+            )
+            .unwrap();
+            let footprint = planner
+                .plan(
+                    options(lookup(1)),
+                    &ServingShapes {
+                        layout: AdmittedKvLayout::Paged(PoolShape {
+                            blocks: nz(pool_blocks),
+                            max_seqs: nz(n_slots),
+                        }),
+                        rows: &[nz(1)],
+                        heads: &[EntrySuffix::GREEDY],
+                        warm: Warm::Admitted,
+                        windows: &[],
+                        adapters: &[],
+                        chain: None,
+                    },
+                    &[],
+                )
+                .unwrap()
+                .footprint;
+            let planned_state = footprint
+                .role_bytes(DeviceId(0))
+                .unwrap()
+                .into_iter()
+                .find_map(|(role, b)| (role == BufferRole::State).then_some(b))
+                .unwrap_or(0);
+            assert_eq!(
+                planned_state, expected_total,
+                "{label} n_slots={n_slots}: expected (K+1)*recurrent + kv = {expected_total} B, got {planned_state} B"
+            );
+            assert!(
+                footprint.owners().all(|owner| !owner.id.ends_with("@snap")),
+                "{label}: no @snap shadow state buffer may be allocated"
+            );
             eprintln!(
-                "SHADOW {label} n_slots={n_slots} recurrent={recurrent} B positional(4 blocks/seq)={positional} B \
-                 shadow=+{recurrent} B share_of_state_with_shadow={:.1}%",
-                100.0 * recurrent as f64 / (2 * recurrent + positional) as f64
+                "EMITTED {label} n_slots={n_slots} recurrent={recurrent} B emitted(k={K})=+{emitted} B \
+                 other_state={other_state} B total_state={planned_state} B"
             );
         }
     }
@@ -2052,4 +2090,616 @@ fn a_restore_leaves_the_hidden_carry_alone_on_glm_rocm() {
 #[test]
 fn a_restore_leaves_the_hidden_carry_alone_on_glm_ptx() {
     assert_a_restore_leaves_the_hidden_carry_alone(BackendChoice::Ptx, DeviceBackend::Ptx);
+}
+
+// ---------------------------------------------------------------------------------------------
+// POOT-1107: per-position recurrent-state emission and slot promotion (no snapshot, no replay).
+// ---------------------------------------------------------------------------------------------
+
+/// A recurrent speculative round executes no pre-verify snapshot and no post-reject replay forward
+/// pass: a full-accept round runs one step (the verify window alone), and a partial-accept or
+/// all-rejected round runs two steps (the verify window and one weight-free state promotion).
+#[test]
+fn per_position_recurrent_emission_promotes_without_snapshot_or_replay() {
+    let (handle, _dir) = fixture_handle(GDN);
+    // Under `FakeDevice` every greedy pick is token 0. With `ngram = 2, k = 3`, a 6-token prompt
+    // `[1, 0, d0, d1, d2, 1]` prefills and picks 0, leaving `[1, 0, d0, d1, d2, 1, 0]`, so prompt
+    // lookup matches `[1, 0]` at index 0 and proposes `[d0, d1, d2]`. Each zero prefix of `[d0, d1, d2]`
+    // forces `accepted` in `0..=3`.
+    let cases: [([u32; 6], usize); 4] = [
+        ([1, 0, 9, 8, 7, 1], 0),
+        ([1, 0, 0, 8, 7, 1], 1),
+        ([1, 0, 0, 0, 7, 1], 2),
+        ([1, 0, 0, 0, 0, 1], 3),
+    ];
+    let mut driver = fake_driver(handle, lookup_k(2, K))
+        .prepare(&ServingShapes {
+            layout: AdmittedKvLayout::Contiguous,
+            rows: &[NonZeroUsize::MIN],
+            heads: &[EntrySuffix::GREEDY],
+            warm: Warm::Prompts(&[6]),
+            windows: &[],
+            adapters: &[],
+            chain: None,
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let mut verify_only_bytes = None;
+    for (prompt, want_accepted) in cases {
+        let (seq, _) = open_prefilled(&mut driver, &prompt, 8);
+        let before = driver.stats();
+        let mut sampler = Sampler::greedy();
+        let round = decode_step(&mut driver, seq, &mut sampler);
+        let after = driver.stats();
+        assert_eq!(
+            round.speculation,
+            RowSpeculation::Verified {
+                proposed: K,
+                accepted: want_accepted,
+            },
+            "prompt {prompt:?} must accept {want_accepted} of {K} drafts"
+        );
+        let steps = after.steps - before.steps;
+        let read_bytes = (after.prefill_read_bytes + after.decode_read_bytes)
+            - (before.prefill_read_bytes + before.decode_read_bytes);
+        if want_accepted == K {
+            assert_eq!(
+                steps, 1,
+                "a full-accept round runs only the verify window (no pre-verify snapshot)"
+            );
+            verify_only_bytes = Some(read_bytes);
+        } else {
+            assert_eq!(
+                steps, 2,
+                "accepted={want_accepted}: a rejecting round runs only verify + promote (no snapshot, no replay)"
+            );
+        }
+        driver.release(seq, Release::Finished).unwrap();
+    }
+    let verify_bytes = verify_only_bytes.expect("the full-accept case ran");
+    let recurrent_bytes: u64 = probe_schema(GDN, KvLayout::Contiguous, None)
+        .iter()
+        .map(|s| (s.aval.shape.iter().product::<usize>() * s.aval.dtype.byte_size()) as u64)
+        .sum();
+    assert!(
+        verify_bytes > (1 + K as u64) * recurrent_bytes,
+        "the verify window reads model weights beyond the recurrent state"
+    );
+    // Re-check a partial-accept round's read traffic against the full-accept round's: state
+    // promotion reads only `live` (`1x`) and `emitted` (`Kx`) recurrent state (`(1 + K)x` total)
+    // and zero model weights or positional KV cache.
+    let (seq, _) = open_prefilled(&mut driver, &[1, 0, 0, 8, 7, 1], 8);
+    let before = driver.stats();
+    decode_step(&mut driver, seq, &mut Sampler::greedy());
+    let after = driver.stats();
+    let partial_read_bytes = (after.prefill_read_bytes + after.decode_read_bytes)
+        - (before.prefill_read_bytes + before.decode_read_bytes);
+    assert_eq!(
+        partial_read_bytes,
+        verify_bytes + (1 + K as u64) * recurrent_bytes,
+        "a partial-accept round reads only the verify window plus (1 + K)x recurrent state for promotion (zero replay weights)"
+    );
+    driver.release(seq, Release::Finished).unwrap();
+}
+
+/// Step-by-step non-speculative reference (`DraftPolicy::Off`): prefill `prompt`, then advance one
+/// single-token decode step (`tokens = 1`) for the query token and each token in `accepted_drafts`,
+/// and read the live recurrent state left after those `1 + a` single-token decode steps.
+fn step_by_step_recurrent_state(
+    family: FamilyKey,
+    handle: &Arc<ModelHandle>,
+    choice: BackendChoice,
+    backend: DeviceBackend,
+    prompt: &[u32],
+    accepted_drafts: &[u32],
+) -> Vec<Vec<f32>> {
+    let reference = probing_driver(
+        family,
+        handle,
+        choice,
+        backend,
+        DraftPolicy::Off,
+        KvLayout::Contiguous,
+        None,
+    )
+    .expect("the device opened a moment ago");
+    let mut reference = prepare_for(reference, prompt.len());
+    let (seq, _first) = open_prefilled(&mut reference.driver, prompt, 16);
+    let mut sampler = Sampler::greedy();
+    // Each `decode_step` feeds the sequence's current last committed token as a 1-token decode step.
+    // The first `decode_step` folds `query` (`_first`). To fold `accepted_drafts` one token at a time,
+    // each accepted draft must equal the greedy pick after the token before it (guaranteed because
+    // greedy verification accepted it!).
+    for &want_next in accepted_drafts {
+        let step_out = decode_step(&mut reference.driver, seq, &mut sampler);
+        assert_eq!(
+            step_out.tokens,
+            vec![want_next],
+            "non-speculative greedy decode must pick each accepted draft"
+        );
+        reference.driver.commit(seq, 1, &mut sampler).unwrap();
+    }
+    // Fold the last kept-prefix token (`query` when `accepted_drafts` is empty, or the last accepted
+    // draft) with one 1-token decode step, commit its pick, then arm and read the resulting state.
+    let final_step = decode_step(&mut reference.driver, seq, &mut sampler);
+    reference
+        .driver
+        .commit(seq, final_step.tokens.len(), &mut sampler)
+        .unwrap();
+    reference.arm();
+    decode_step(&mut reference.driver, seq, &mut sampler);
+    reference.read()
+}
+
+/// Prompts covering total rejection (`accepted = 0`) and partial acceptance (`accepted = 1`) on
+/// both hybrid families, plus searching `candidate_prompts` for `accepted >= 2` or full accept so
+/// multiple emitted slot indices are exercised against step-by-step `tokens = 1` decode.
+fn assert_per_position_rollback_matches_step_by_step_decode(
+    family: FamilyKey,
+    choice: BackendChoice,
+    backend: DeviceBackend,
+    partial_prompt: &[u32],
+) {
+    let (handle, _dir) = fixture_handle(family);
+    let Some(probe) = probing_driver(
+        family,
+        &handle,
+        choice,
+        backend,
+        lookup(1),
+        KvLayout::Contiguous,
+        None,
+    ) else {
+        return;
+    };
+    assert_runs_the_oracles_program(&probe.driver);
+
+    // Collect prompts that exercise distinct `accepted` slot indices (`accepted = 0` and `accepted = 1`,
+    // plus any deeper acceptance found in the deterministic full-vocab candidate stream).
+    let fixture = poot_models::test_support::family_fixtures::base(entry(family).family);
+    let built = (entry(family).build)(&fixture.raw(), &fixture.store).unwrap();
+    let config = built.model.config();
+    let non_eos: Vec<u32> = (0..config.vocab as u32)
+        .filter(|t| !config.eos.contains(t))
+        .collect();
+    let mut rng = 0xd1b5_4a32_d192_ed03_u64;
+    let full_vocab_candidates = (0..64).map(|_| {
+        (0..24)
+            .map(|_| {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                non_eos[((rng >> 33) as usize) % non_eos.len()]
+            })
+            .collect::<Vec<u32>>()
+    });
+    let mut tested_slots: HashMap<usize, (Vec<u32>, Vec<u32>)> = HashMap::new();
+    let mut prompts: Vec<Vec<u32>> = vec![partial_prompt.to_vec()];
+    prompts.extend(full_vocab_candidates);
+
+    let mut speculating = probe.prepare(&ServingShapes {
+        layout: AdmittedKvLayout::Contiguous,
+        rows: &[NonZeroUsize::MIN],
+        heads: &[EntrySuffix::GREEDY],
+        warm: Warm::Prompts(&[partial_prompt.len(), 24]),
+        windows: &[],
+        adapters: &[],
+        chain: None,
+    });
+    for prompt in prompts {
+        let (seq, _query) = open_prefilled(&mut speculating.driver, &prompt, 16);
+        let before = speculating.driver.stats();
+        let mut sampler = Sampler::greedy();
+        let round = decode_step(&mut speculating.driver, seq, &mut sampler);
+        let after = speculating.driver.stats();
+        let RowSpeculation::Verified { proposed, accepted } = round.speculation else {
+            speculating.driver.release(seq, Release::Finished).unwrap();
+            continue;
+        };
+        if proposed != K || tested_slots.contains_key(&accepted) {
+            speculating.driver.release(seq, Release::Finished).unwrap();
+            continue;
+        }
+        let steps = after.steps - before.steps;
+        let expected_steps = if accepted == proposed { 1 } else { 2 };
+        assert_eq!(
+            steps, expected_steps,
+            "family={family} accepted={accepted}/{proposed}: expected {expected_steps} executor step(s) \
+             (verify window + optional promote), got {steps}"
+        );
+
+        let accepted_drafts = round.tokens[..accepted].to_vec();
+        speculating
+            .driver
+            .commit(seq, round.tokens.len(), &mut sampler)
+            .unwrap();
+        speculating.arm();
+        decode_step(&mut speculating.driver, seq, &mut sampler);
+        let got_state = speculating.read();
+        speculating.driver.release(seq, Release::Finished).unwrap();
+
+        let want_state = step_by_step_recurrent_state(
+            family,
+            &handle,
+            choice,
+            backend,
+            &prompt,
+            &accepted_drafts,
+        );
+        assert_eq!(got_state.len(), want_state.len());
+        for (ProbedState { name, .. }, (got, want)) in speculating
+            .schema
+            .iter()
+            .zip(got_state.iter().zip(&want_state))
+        {
+            assert!(
+                got.iter().all(|v| v.is_finite()) && want.iter().all(|v| v.is_finite()),
+                "{family} {name} accepted={accepted}/{proposed}: non-finite state element"
+            );
+            assert!(
+                want.iter().any(|v| v.abs() > 1e-4),
+                "{family} {name} accepted={accepted}/{proposed}: degenerate zero reference state"
+            );
+            let worst = poot_test_util::max_unit_floor_error(got, want);
+            assert!(
+                worst < 1e-5,
+                "{family} {name} accepted={accepted}/{proposed}: promoted recurrent state diverges \
+                 from step-by-step non-speculative decode by {worst}"
+            );
+        }
+        tested_slots.insert(accepted, (prompt, accepted_drafts));
+        if tested_slots.contains_key(&0) && tested_slots.contains_key(&1) {
+            break;
+        }
+    }
+    assert!(
+        tested_slots.contains_key(&0) && tested_slots.contains_key(&1),
+        "{family}: expected to exercise at least accepted=0 and accepted=1 slots, got {:?}",
+        tested_slots.keys().collect::<Vec<_>>()
+    );
+
+    // Batched 2-row paged step where row 0 rejects at slot 0 (`accepted = 0`) and row 1 partially
+    // accepts at slot 1 (`accepted = 1`) in the SAME step: one batched width-(K+1) verify window
+    // and ONE shared `Promote` gather (`steps == 2`) promote distinct slot indices per row, and
+    // both rows match their step-by-step non-speculative `tokens = 1` decode states.
+    let (prompt0, drafts0) = &tested_slots[&0];
+    let (prompt1, drafts1) = &tested_slots[&1];
+    let mut batch = paged_probing_driver(
+        family,
+        &handle,
+        choice,
+        backend,
+        lookup(1),
+        &[prompt0.as_slice(), prompt1.as_slice()],
+    )
+    .expect("the device opened a moment ago");
+    let (row0, _) = open_prefilled(&mut batch.driver, prompt0, 16);
+    let (row1, _) = open_prefilled(&mut batch.driver, prompt1, 16);
+    let before = batch.driver.stats();
+    let results = decode_rows(&mut batch.driver, &[row0, row1]);
+    let after = batch.driver.stats();
+    assert_eq!(
+        (results[0].speculation, results[1].speculation),
+        (
+            RowSpeculation::Verified {
+                proposed: K,
+                accepted: 0,
+            },
+            RowSpeculation::Verified {
+                proposed: K,
+                accepted: 1,
+            },
+        ),
+        "{family}: two-row distinct-slot round must verify 0/{K} and 1/{K}"
+    );
+    assert_eq!(
+        after.steps - before.steps,
+        2,
+        "{family}: two rows rejecting at distinct positions run one verify window + one shared promote"
+    );
+    batch.arm();
+    decode_rows(&mut batch.driver, &[row0, row1]);
+    let pooled = batch.read();
+    let want0 = step_by_step_recurrent_state(family, &handle, choice, backend, prompt0, drafts0);
+    let want1 = step_by_step_recurrent_state(family, &handle, choice, backend, prompt1, drafts1);
+    for (idx, ProbedState { name, .. }) in batch.schema.iter().enumerate() {
+        let half = pooled[idx].len() / 2;
+        let (got0, got1) = pooled[idx].split_at(half);
+        let worst0 = poot_test_util::max_unit_floor_error(got0, &want0[idx]);
+        let worst1 = poot_test_util::max_unit_floor_error(got1, &want1[idx]);
+        assert!(
+            worst0 < 1e-5 && worst1 < 1e-5,
+            "{family} {name}: two-row distinct-slot promote diverges (slot0={worst0}, slot1={worst1})"
+        );
+    }
+}
+
+/// CPU-oracle bit-exact per-position recurrent-state emission across every shipped recurrent
+/// architecture (`qwen3next` GDN, `nemotron_h` Mamba2, `glm53_flash` KDA, `qwen4exp` GDN+PLE+QSA):
+/// after a non-zero prompt prefill, one emitting verify window of width `K + 1` produces at EVERY
+/// position `p in 0..=K` (`<name>@pos` slots `0..K`, live `<name>` at `K`) the exact bit-identical
+/// recurrent state (`to_bits` / raw bytes) of `p + 1` sequential single-token (`tokens = 1`)
+/// non-speculative decode steps.
+#[test]
+fn per_position_recurrent_emission_is_bit_exact_against_decode_on_the_oracle() {
+    use poot_models::components::standard::{RECURRENT_POS_SUFFIX, recurrent_pos_name};
+    use poot_models::model::RecurrentCarry;
+
+    let families = [
+        FamilyKey::new("qwen3next"),
+        FamilyKey::new("nemotron_h"),
+        FamilyKey::new("glm53_flash"),
+        FamilyKey::new("qwen4exp"),
+    ];
+    let prefill_tokens: [u32; 3] = [2, 5, 7];
+    let window_tokens: [u32; K + 1] = [11, 13, 17, 19];
+
+    let raw_words = |t: &HostTensor| -> Vec<u32> {
+        match t.dtype() {
+            DType::F32 => t.as_f32().unwrap().iter().map(|v| v.to_bits()).collect(),
+            DType::I32 => t.as_i32().unwrap().iter().map(|&v| v as u32).collect(),
+            other => panic!("unexpected recurrent state dtype {other:?}"),
+        }
+    };
+
+    for family in families {
+        let fixture = poot_models::test_support::family_fixtures::base(entry(family).family);
+        let model = (entry(family).build)(&fixture.raw(), &fixture.store).unwrap();
+        let limits = poot_graph_ir::TraceLimits::for_tests();
+
+        let trace = |tokens: usize, logits: LogitRows, recurrent: Option<RecurrentCarry>| {
+            let mut shape = StepShape::new(NonZeroUsize::MIN, nz(tokens), nz(CAPACITY))
+                .with_logits(logits)
+                .with_recurrent(recurrent);
+            shape = shape.with_kv(KvLayout::Contiguous);
+            model
+                .model
+                .trace(&StepSpec::step(shape), limits)
+                .unwrap_or_else(|e| panic!("{family} trace tokens={tokens}: {e}"))
+        };
+
+        let decode_g = trace(1, LogitRows::Last, None);
+        let prefill_g = trace(prefill_tokens.len(), LogitRows::Last, None);
+        let verify_g = trace(
+            window_tokens.len(),
+            LogitRows::All,
+            Some(RecurrentCarry { positions: nz(K) }),
+        );
+
+        // 1. Prefill `[2, 5, 7]` from zero state so every recurrent buffer starts non-zero.
+        let zero_prefill_state: Vec<HostTensor> = prefill_g
+            .state()
+            .map(|(input, _)| {
+                let aval = prefill_g.aval(input);
+                HostTensor::zeros_of(aval.dtype, aval.shape.clone())
+            })
+            .collect();
+        let (_, prefilled_vec) = eval_mapped(
+            &prefill_g,
+            &fixture.store,
+            model.model.weights(),
+            &[
+                (
+                    SlotKey::new(Slot::Token, None),
+                    HostTensor::i32(
+                        vec![1, prefill_tokens.len()],
+                        prefill_tokens.iter().map(|&t| t as i32).collect(),
+                    ),
+                ),
+                (
+                    SlotKey::new(Slot::Pos, None),
+                    HostTensor::i32(
+                        vec![1, prefill_tokens.len()],
+                        (0..prefill_tokens.len() as i32).collect(),
+                    ),
+                ),
+            ],
+            &zero_prefill_state,
+        );
+        let mut initial_by_name: HashMap<String, HostTensor> = prefill_g
+            .state_pairs()
+            .zip(prefilled_vec)
+            .map(|(pair, tensor)| {
+                (
+                    prefill_g.meta(pair.input).name().unwrap().into_owned(),
+                    tensor,
+                )
+            })
+            .collect();
+
+        // 2. Run ONE emitting verify window over `window_tokens` at positions `3..7`.
+        let verify_in: Vec<HostTensor> = verify_g
+            .state_pairs()
+            .map(|pair| {
+                let meta = verify_g.meta(pair.input);
+                let name = meta.name().unwrap();
+                initial_by_name
+                    .get(name.as_ref())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        HostTensor::zeros_of(meta.aval.dtype, meta.aval.shape.clone())
+                    })
+            })
+            .collect();
+        let (verify_logits, verify_out_vec) = eval_mapped(
+            &verify_g,
+            &fixture.store,
+            model.model.weights(),
+            &[
+                (
+                    SlotKey::new(Slot::Token, None),
+                    HostTensor::i32(
+                        vec![1, window_tokens.len()],
+                        window_tokens.iter().map(|&t| t as i32).collect(),
+                    ),
+                ),
+                (
+                    SlotKey::new(Slot::Pos, None),
+                    HostTensor::i32(
+                        vec![1, window_tokens.len()],
+                        (prefill_tokens.len() as i32
+                            ..(prefill_tokens.len() + window_tokens.len()) as i32)
+                            .collect(),
+                    ),
+                ),
+            ],
+            &verify_in,
+        );
+        let verify_out: HashMap<String, HostTensor> = verify_g
+            .state_pairs()
+            .zip(verify_out_vec)
+            .map(|(pair, tensor)| {
+                (
+                    verify_g.meta(pair.input).name().unwrap().into_owned(),
+                    tensor,
+                )
+            })
+            .collect();
+
+        // 3. Run `K + 1` sequential single-token (`tokens = 1`) non-speculative decode steps and
+        //    compare every recurrent state at every step `p in 0..=K` bit-for-bit!
+        let recurrent_names: Vec<String> = decode_g
+            .state_pairs()
+            .filter(|pair| pair.role == StateRole::Recurrent)
+            .map(|pair| decode_g.meta(pair.input).name().unwrap().into_owned())
+            .collect();
+        assert!(
+            !recurrent_names.is_empty(),
+            "{family} must carry at least one recurrent state"
+        );
+        for name in &recurrent_names {
+            assert!(
+                !name.ends_with(RECURRENT_POS_SUFFIX),
+                "non-emitting decode graph declared {name}"
+            );
+            assert!(
+                verify_out.contains_key(&recurrent_pos_name(name)),
+                "{family} verify graph omitted {}",
+                recurrent_pos_name(name)
+            );
+        }
+
+        let vocab = model.model.config().vocab;
+        let verify_logit_rows: Vec<&[f32]> =
+            verify_logits.as_f32().unwrap().chunks(vocab).collect();
+        for (p, &tok) in window_tokens.iter().enumerate() {
+            let decode_in: Vec<HostTensor> = decode_g
+                .state_pairs()
+                .map(|pair| {
+                    let name = decode_g.meta(pair.input).name().unwrap();
+                    initial_by_name[name.as_ref()].clone()
+                })
+                .collect();
+            let pos = (prefill_tokens.len() + p) as i32;
+            let (step_logits, decode_out_vec) = eval_mapped(
+                &decode_g,
+                &fixture.store,
+                model.model.weights(),
+                &[
+                    (
+                        SlotKey::new(Slot::Token, None),
+                        HostTensor::i32(vec![1, 1], vec![tok as i32]),
+                    ),
+                    (
+                        SlotKey::new(Slot::Pos, None),
+                        HostTensor::i32(vec![1, 1], vec![pos]),
+                    ),
+                ],
+                &decode_in,
+            );
+            for (pair, tensor) in decode_g.state_pairs().zip(decode_out_vec) {
+                let name = decode_g.meta(pair.input).name().unwrap().into_owned();
+                initial_by_name.insert(name, tensor);
+            }
+
+            let logit_err = poot_test_util::max_unit_floor_error(
+                verify_logit_rows[p],
+                step_logits.as_f32().unwrap(),
+            );
+            assert!(
+                logit_err < 1e-6,
+                "{family} pos {p}: verify logits diverge from single-token decode by {logit_err}"
+            );
+
+            for name in &recurrent_names {
+                let want_words = raw_words(&initial_by_name[name]);
+                assert!(
+                    want_words.iter().any(|&w| w != 0),
+                    "{family} {name} pos {p}: degenerate all-zero recurrent state"
+                );
+                let got_words = if p < K {
+                    let all_pos = raw_words(&verify_out[&recurrent_pos_name(name)]);
+                    let per_slot = want_words.len();
+                    assert_eq!(all_pos.len(), K * per_slot);
+                    all_pos[p * per_slot..(p + 1) * per_slot].to_vec()
+                } else {
+                    raw_words(&verify_out[name])
+                };
+                assert_eq!(
+                    got_words, want_words,
+                    "{family} {name} pos {p}: emitted recurrent state is not bit-exact vs step-by-step decode"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn per_position_rollback_matches_step_by_step_decode_on_gdn_wgpu() {
+    assert_per_position_rollback_matches_step_by_step_decode(
+        GDN,
+        BackendChoice::Wgpu,
+        DeviceBackend::Wgpu,
+        &GDN_PARTIAL_FIRST_ROUND,
+    );
+}
+
+#[test]
+fn per_position_rollback_matches_step_by_step_decode_on_gdn_rocm() {
+    assert_per_position_rollback_matches_step_by_step_decode(
+        GDN,
+        BackendChoice::Rocm,
+        DeviceBackend::Rocm,
+        &GDN_PARTIAL_FIRST_ROUND,
+    );
+}
+
+#[test]
+fn per_position_rollback_matches_step_by_step_decode_on_gdn_ptx() {
+    assert_per_position_rollback_matches_step_by_step_decode(
+        GDN,
+        BackendChoice::Ptx,
+        DeviceBackend::Ptx,
+        &GDN_PARTIAL_FIRST_ROUND,
+    );
+}
+
+#[test]
+fn per_position_rollback_matches_step_by_step_decode_on_mamba2_wgpu() {
+    assert_per_position_rollback_matches_step_by_step_decode(
+        MAMBA2,
+        BackendChoice::Wgpu,
+        DeviceBackend::Wgpu,
+        &MAMBA2_PARTIAL_FIRST_ROUND,
+    );
+}
+
+#[test]
+fn per_position_rollback_matches_step_by_step_decode_on_mamba2_rocm() {
+    assert_per_position_rollback_matches_step_by_step_decode(
+        MAMBA2,
+        BackendChoice::Rocm,
+        DeviceBackend::Rocm,
+        &MAMBA2_PARTIAL_FIRST_ROUND,
+    );
+}
+
+#[test]
+fn per_position_rollback_matches_step_by_step_decode_on_mamba2_ptx() {
+    assert_per_position_rollback_matches_step_by_step_decode(
+        MAMBA2,
+        BackendChoice::Ptx,
+        DeviceBackend::Ptx,
+        &MAMBA2_PARTIAL_FIRST_ROUND,
+    );
 }

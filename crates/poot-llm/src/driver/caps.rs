@@ -611,7 +611,7 @@ impl<S: State> Driver<S> {
         clippy::too_many_arguments,
         reason = "the compiled-program cache key: each field is one axis of the key (role, KV, rows, head, adapters, carried state), constructed in one place"
     )]
-    fn step_key(
+    pub(super) fn step_key(
         &self,
         role: ModelRole,
         kv: KvLayout,
@@ -637,7 +637,8 @@ impl<S: State> Driver<S> {
                 )
                 .with_kv(kv)
                 .with_logits(logits)
-                .with_hidden(self.hidden_of(role)),
+                .with_hidden(self.hidden_of(role))
+                .with_recurrent(self.recurrent_of(role, tokens, logits)),
             head,
             adapters,
             carried,

@@ -439,11 +439,17 @@ impl<S: super::State> Driver<S> {
     /// of the admitted layout. The step carries the sampling head that keeps a history, which declares the
     /// one state a plainer head lacks, so every head's entry finds its states among the plan's.
     fn plan_homes(&self, split: Split, kv: KvLayout) -> Result<ResidencyPlan, DriverError> {
+        let recurrent = self
+            .target_has_recurrent_state()
+            .then(|| self.speculation.policy.caps())
+            .flatten()
+            .map(|caps| poot_models::model::RecurrentCarry { positions: caps.k });
         let shape = self
             .settings
             .step_shape(NonZeroUsize::MIN, NonZeroUsize::MIN)
             .with_kv(kv)
-            .with_hidden(self.hidden_of(super::ModelRole::Target));
+            .with_hidden(self.hidden_of(super::ModelRole::Target))
+            .with_recurrent(recurrent);
         let graph = self
             .handle
             .model()

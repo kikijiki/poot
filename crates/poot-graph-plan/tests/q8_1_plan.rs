@@ -51,6 +51,22 @@ fn ptx_sm80() -> Target {
     }
 }
 
+fn ptx_sm120() -> Target {
+    let mut caps = DeviceCaps::ptx_default();
+    caps.matrix_units = Queried::Known(MatrixUnits::nvidia((12, 0)));
+    caps.register_file =
+        poot_target::RegisterFile::nvidia(12).map_or(Queried::Unknown, Queried::Known);
+    caps.compute_units = Queried::Known(188);
+    caps.subgroup = Queried::Known(SubgroupSupport::Present {
+        min_size: 32,
+        max_size: 32,
+    });
+    Target::Gpu {
+        backend: Backend::Nvptx,
+        caps,
+    }
+}
+
 fn spirv_dot4() -> Target {
     let mut caps = poot_test_util::device_caps::vulkan_rdna3_igpu();
     caps.shader_features.integer_dot_product = true;
@@ -571,8 +587,9 @@ fn grouped_indexed_epilogue_split_k_and_sibling_compile_under_q8_1() {
     });
     assert!(has_epi_q8, "bias add must fuse into PackedQ8_1 epilogue");
 
-    // 3. Low-CTA small-N prefill triggers Split-K (2 dispatches: stage-1 PackedQ8_1 + reduce).
-    let split_g = shared_activation_packed_graph(&[WeightFormat::Q4_K], 16, 32, 4096);
+    // 3. Low-CTA small-N prefill (N >= 64, M >= 16) triggers Split-K (2 dispatches: stage-1
+    //    PackedQ8_1 + reduce).
+    let split_g = shared_activation_packed_graph(&[WeightFormat::Q4_K], 16, 64, 4096);
     let split_prog = compile_with(
         &split_g,
         &rocm_gfx1151(),
@@ -662,4 +679,150 @@ fn grouped_indexed_epilogue_split_k_and_sibling_compile_under_q8_1() {
         has_sib_q8,
         "pinned SiblingContraction(Q8_1) must plan SiblingQ8_1"
     );
+}
+
+/// Helper to build a single grouped `Indexed` MoE `PackedContraction` graph.
+fn indexed_moe_packed_graph(
+    format: WeightFormat,
+    experts: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Graph {
+    let b = Builder::for_tests();
+    let x = b.constant("x", TensorType::f32(vec![m, k])).unwrap();
+    let ids = b
+        .constant_ranged(
+            "ids",
+            TensorType::new(vec![m], DType::I32),
+            IndexRange::below(experts).unwrap(),
+        )
+        .unwrap();
+    let desc = PackedWeight::try_new(format, [n, k]).unwrap();
+    let sources: Vec<_> = desc
+        .sources()
+        .into_iter()
+        .enumerate()
+        .map(|(i, role)| {
+            let ty = poot_graph_ir::packed_stack_source_type(desc, experts, role);
+            b.constant(&format!("we_{i}"), ty).unwrap()
+        })
+        .collect();
+    let mut plan = b.append_plan(0).unwrap();
+    let mut ops = vec![Atom::Value(x.id()), Atom::Value(ids.id())];
+    ops.extend(sources.iter().map(|s| Atom::Value(s.id())));
+    let out = plan
+        .equation(
+            OpKind::PackedContraction {
+                descriptor: desc,
+                rows: ContractionRows::Indexed {
+                    experts,
+                    rows: ExpertRows::PerRow,
+                },
+                precision: OperandPrecision::Exact,
+            },
+            ops,
+        )
+        .unwrap();
+    plan.declare_result(out).unwrap();
+    let mut prepared = b.preflight_append(plan).unwrap();
+    let res = b.commit_append(&mut prepared).unwrap();
+    b.finish(res).unwrap()
+}
+
+/// FR-003 float-MMA cost and precision gate:
+/// On targets that also have float16/bf16 matrix units (`gfx1151`, `sm_120`),
+/// `MatmulPrecision::QuantizedActivation`:
+/// - declines `Q8_1` and routes to `Narrow` when `N = 48 < 64` (small-`N` GDN gate shape),
+/// - declines `Q8_1` and routes to `Narrow` when `M = 8 < 16` (underfills one 16-row wave),
+/// - declines `Q8_1` and routes to `Narrow` on sparse grouped MoE (`M = 128, experts = 32`,
+///   average `4 < 16` rows/expert),
+/// - selects `Q8_1` on dense `M = 128, N = 256, K = 512` and dense grouped MoE
+///   (`M = 64, experts = 4`, average `16 >= 16` rows/expert),
+/// - and STILL selects `Q8_1` for `N = 48` on a target without float matrix units (`spirv_dot4`).
+///
+/// Mutation: remove the `out_per_block < 64`, `m_per_block < 16`, or `m_per_block < 16 * experts`
+/// checks in `Q8_1Shape::runs_quantized_activation`; the corresponding decline assertion fails.
+/// Mutation: apply those checks unconditionally without checking `has_float_mma`; the `spirv_dot4`
+/// `N = 48` assertion fails.
+#[test]
+fn fr003_float_mma_cost_and_precision_gate() {
+    let small_n = shared_activation_packed_graph(&[WeightFormat::Q4_K], 64, 48, 256);
+    let small_m = shared_activation_packed_graph(&[WeightFormat::Q4_K], 8, 128, 256);
+    let dense_ok = shared_activation_packed_graph(&[WeightFormat::Q4_K], 128, 256, 512);
+    let sparse_moe = indexed_moe_packed_graph(WeightFormat::Q2_K, 32, 128, 128, 256);
+    let dense_moe = indexed_moe_packed_graph(WeightFormat::Q4_K, 4, 64, 128, 256);
+
+    for (label, target) in [("rocm_gfx1151", rocm_gfx1151()), ("ptx_sm120", ptx_sm120())] {
+        // 1. N = 48 < 64 declines Q8_1 -> selects Narrow (F16/BF16 fragment).
+        let prog_n48 = compile_with(&small_n, &target, MatmulPrecision::QuantizedActivation);
+        assert_eq!(
+            count_quantize_q8_1(&prog_n48),
+            0,
+            "{label}: N=48 must decline Q8_1"
+        );
+        assert!(packed_q8_1_schedules(&prog_n48).is_empty());
+        let prec_n48 = prog_n48
+            .planned()
+            .find_map(|(eqn, _)| {
+                matches!(eqn.op, OpKind::PackedContraction { .. })
+                    .then(|| eqn.op.operand_precision())
+                    .flatten()
+            })
+            .expect("packed contraction");
+        assert!(
+            prec_n48.fragment_dtype().is_some(),
+            "{label}: N=48 must fall back to Narrow, got {prec_n48:?}"
+        );
+
+        // 2. M = 8 < 16 declines Q8_1 -> selects Narrow.
+        let prog_m8 = compile_with(&small_m, &target, MatmulPrecision::QuantizedActivation);
+        assert_eq!(
+            count_quantize_q8_1(&prog_m8),
+            0,
+            "{label}: M=8 must decline Q8_1"
+        );
+        assert!(packed_q8_1_schedules(&prog_m8).is_empty());
+
+        // 3. Sparse grouped MoE (M = 128, experts = 32 -> 4 rows/expert < 16) declines Q8_1.
+        let prog_sparse = compile_with(&sparse_moe, &target, MatmulPrecision::QuantizedActivation);
+        assert_eq!(
+            count_quantize_q8_1(&prog_sparse),
+            0,
+            "{label}: sparse MoE (4 rows/expert) must decline Q8_1"
+        );
+        assert!(packed_q8_1_schedules(&prog_sparse).is_empty());
+
+        // 4. Dense M = 128, N = 256, K = 512 selects Q8_1.
+        let prog_dense = compile_with(&dense_ok, &target, MatmulPrecision::QuantizedActivation);
+        assert_eq!(
+            count_quantize_q8_1(&prog_dense),
+            1,
+            "{label}: dense 128x256x512 must select Q8_1"
+        );
+        assert_eq!(packed_q8_1_schedules(&prog_dense).len(), 1);
+
+        // 5. Dense grouped MoE (M = 64, experts = 4 -> 16 rows/expert >= 16) selects Q8_1.
+        let prog_dense_moe =
+            compile_with(&dense_moe, &target, MatmulPrecision::QuantizedActivation);
+        assert_eq!(
+            count_quantize_q8_1(&prog_dense_moe),
+            1,
+            "{label}: dense MoE (16 rows/expert) must select Q8_1"
+        );
+        assert_eq!(packed_q8_1_schedules(&prog_dense_moe).len(), 1);
+    }
+
+    // 6. On a target without float matrix units (`spirv_dot4`), N = 48 STILL selects Q8_1.
+    let dot4_n48 = compile_with(
+        &small_n,
+        &spirv_dot4(),
+        MatmulPrecision::QuantizedActivation,
+    );
+    assert_eq!(
+        count_quantize_q8_1(&dot4_n48),
+        1,
+        "non-float-MMA target must still select Q8_1 for N=48"
+    );
+    assert_eq!(packed_q8_1_schedules(&dot4_n48).len(), 1);
 }

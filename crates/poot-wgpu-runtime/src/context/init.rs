@@ -144,6 +144,8 @@ impl WgpuContext {
             perf_calibration: self.perf_calibration,
             async_global_to_lds: false,
             lds_bytes_per_compute_unit: poot_target::Queried::Unknown,
+            // WebGPU/wgpu offers no cross-workgroup forward-progress guarantee (ADR-0034, POOT-1070).
+            cooperative_launch: poot_target::CooperativeLaunch::Unsupported,
         }
     }
 

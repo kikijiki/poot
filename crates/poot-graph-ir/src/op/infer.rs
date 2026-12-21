@@ -1042,7 +1042,9 @@ pub(crate) fn sibling_output_types(
     if !(MIN_SIBLINGS..=MAX_SIBLINGS).contains(&siblings) {
         return Err(ShapeError::SiblingContractionCount { siblings });
     }
-    if let SiblingKind::Packed { descriptors } = kind {
+    if let SiblingKind::Packed { descriptors } | SiblingKind::PackedIndexed { descriptors, .. } =
+        kind
+    {
         if descriptors.len() != siblings {
             return Err(ShapeError::SiblingContractionDescriptors {
                 expected: siblings,
@@ -1086,9 +1088,9 @@ pub(crate) fn sibling_output_types(
             }
         }
     }
-    let weight_ops = kind.weight_operands(siblings);
+    let head_ops = kind.head_operands(siblings);
     let extra_ops = output.extra_operands();
-    arity(ins, 1 + weight_ops + extra_ops)?;
+    arity(ins, head_ops + extra_ops)?;
 
     let mut head_tys = Vec::with_capacity(siblings);
     for s in 0..siblings {
@@ -1111,19 +1113,39 @@ pub(crate) fn sibling_output_types(
                     precision,
                 )?
             }
-        };
-        let leading: usize = head_ty.shape[..head_ty.shape.len().saturating_sub(1)]
-            .iter()
-            .product();
-        if leading != 1 {
-            let mut expected = vec![1; head_ty.shape.len().saturating_sub(1)];
-            if let Some(&n) = head_ty.shape.last() {
-                expected.push(n);
+            SiblingKind::PackedIndexed {
+                descriptors,
+                experts,
+            } => {
+                let ids_pos = kind
+                    .ids_operand(siblings)
+                    .ok_or(ShapeError::SiblingContractionCount { siblings })?;
+                let mut sub = Vec::with_capacity(2 + range.len());
+                sub.push(ins[0].clone());
+                sub.push(ins[ids_pos].clone());
+                sub.extend_from_slice(&ins[range]);
+                infer_packed_contraction(
+                    &sub,
+                    &descriptors[s],
+                    &ContractionRows::per_row(*experts),
+                    precision,
+                )?
             }
-            return Err(ShapeError::SiblingContractionShape {
-                expected,
-                actual: head_ty.shape,
-            });
+        };
+        if !matches!(kind, SiblingKind::PackedIndexed { .. }) {
+            let leading: usize = head_ty.shape[..head_ty.shape.len().saturating_sub(1)]
+                .iter()
+                .product();
+            if leading != 1 {
+                let mut expected = vec![1; head_ty.shape.len().saturating_sub(1)];
+                if let Some(&n) = head_ty.shape.last() {
+                    expected.push(n);
+                }
+                return Err(ShapeError::SiblingContractionShape {
+                    expected,
+                    actual: head_ty.shape,
+                });
+            }
         }
         head_tys.push(head_ty);
     }
@@ -1135,8 +1157,7 @@ pub(crate) fn sibling_output_types(
                 let out_ty = match epilogue {
                     None => head_ty,
                     Some(region) => {
-                        let extra_range =
-                            output.separate_extra_range(weight_ops, s).unwrap_or(0..0);
+                        let extra_range = output.separate_extra_range(head_ops, s).unwrap_or(0..0);
                         let mut region_ins = Vec::with_capacity(1 + extra_range.len());
                         region_ins.push(head_ty.clone());
                         region_ins.extend_from_slice(&ins[extra_range]);
@@ -1171,7 +1192,7 @@ pub(crate) fn sibling_output_types(
                 }
             }
             let mut region_ins = head_tys;
-            region_ins.extend_from_slice(&ins[(1 + weight_ops)..]);
+            region_ins.extend_from_slice(&ins[head_ops..]);
             let out = region.infer(&region_ins)?;
             if out.shape != first_shape {
                 return Err(ShapeError::EpilogueShape {
@@ -1521,7 +1542,8 @@ impl OpKind {
             OpKind::SiblingContraction { kind, output, .. } => {
                 let kind_bytes = match kind {
                     SiblingKind::Dense { .. } => 0,
-                    SiblingKind::Packed { descriptors } => {
+                    SiblingKind::Packed { descriptors }
+                    | SiblingKind::PackedIndexed { descriptors, .. } => {
                         list(descriptors.len(), std::mem::size_of::<PackedWeight>())?
                     }
                 };
@@ -1669,6 +1691,15 @@ impl OpKind {
                     SiblingKind::Packed { descriptors } => match descriptors.first() {
                         Some(first) => format!("{:?}", first.format()).to_lowercase(),
                         None => "packed".to_string(),
+                    },
+                    SiblingKind::PackedIndexed {
+                        descriptors,
+                        experts,
+                    } => match descriptors.first() {
+                        Some(first) => {
+                            format!("{:?} experts={experts}", first.format()).to_lowercase()
+                        }
+                        None => format!("packed experts={experts}"),
                     },
                 };
                 match output {

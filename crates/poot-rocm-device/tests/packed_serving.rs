@@ -642,39 +642,68 @@ fn narrowed_packed_blocks_and_indexed_match_cpu_oracle_on_rocm() {
                 poot_graph_plan::test_support::compile_single(&named, target, &options).unwrap();
             let stage_prog = program.stages().next().unwrap().2;
             let compiled = stage_prog.graph();
+            use poot_kernelgen::{SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights};
             let mut found_packed = 0usize;
+            let mut found_sibling = 0usize;
             for (eqn, _) in stage_prog.planned() {
-                if let KernelChoice::Generated(KernelRequest::Contraction(
-                    ContractionSpec::Packed(PackedContraction {
-                        schedule,
-                        activation_stored,
-                        ..
-                    }),
-                )) = stage_prog.kernel_choice(eqn)
-                {
-                    found_packed += 1;
-                    if m > 1 {
-                        assert!(
-                            matches!(schedule, Schedule::FragmentTiled { .. }),
-                            "{format:?} indexed m={m}: expected FragmentTiled, got {schedule:?}"
+                match stage_prog.kernel_choice(eqn) {
+                    KernelChoice::Generated(KernelRequest::Contraction(
+                        ContractionSpec::Packed(PackedContraction {
+                            schedule,
+                            activation_stored,
+                            ..
+                        }),
+                    )) => {
+                        found_packed += 1;
+                        if m > 1 {
+                            assert!(
+                                matches!(schedule, Schedule::FragmentTiled { .. }),
+                                "{format:?} indexed m={m}: expected FragmentTiled, got {schedule:?}"
+                            );
+                            assert!(
+                                activation_stored.is_some(),
+                                "{format:?} indexed m={m}: expected narrowed activation_stored"
+                            );
+                        } else {
+                            assert!(
+                                matches!(schedule, Schedule::Gemv { .. }),
+                                "{format:?} indexed m=1: expected Gemv, got {schedule:?}"
+                            );
+                            assert_eq!(
+                                *activation_stored, None,
+                                "{format:?} indexed m=1: activation_stored must be None"
+                            );
+                        }
+                    }
+                    KernelChoice::Generated(KernelRequest::Contraction(
+                        ContractionSpec::SiblingGemv(SiblingGemvSpec {
+                            weights: SiblingGemvWeights::PackedIndexed { .. },
+                            mode: SiblingGemvMode::Combined { siblings: 2, .. },
+                            schedule,
+                            ..
+                        }),
+                    )) => {
+                        found_sibling += 1;
+                        assert_eq!(
+                            m, 1,
+                            "{format:?} indexed m={m}: SiblingGemv Combined must run at m=1 only"
                         );
-                        assert!(
-                            activation_stored.is_some(),
-                            "{format:?} indexed m={m}: expected narrowed activation_stored"
-                        );
-                    } else {
                         assert!(
                             matches!(schedule, Schedule::Gemv { .. }),
-                            "{format:?} indexed m=1: expected Gemv, got {schedule:?}"
-                        );
-                        assert_eq!(
-                            *activation_stored, None,
-                            "{format:?} indexed m=1: activation_stored must be None"
+                            "{format:?} indexed m=1: expected Gemv on SiblingGemv, got {schedule:?}"
                         );
                     }
+                    _ => {}
                 }
             }
-            assert_eq!(found_packed, 3, "{format:?} indexed m={m}");
+            if m > 1 {
+                assert_eq!(found_packed, 3, "{format:?} indexed m={m}");
+                assert_eq!(found_sibling, 0, "{format:?} indexed m={m}");
+            } else {
+                // At decode m=1, `gate` and `up` fuse into one Combined SiblingGemv, leaving `down` as Packed.
+                assert_eq!(found_packed, 1, "{format:?} indexed m={m}");
+                assert_eq!(found_sibling, 1, "{format:?} indexed m={m}");
+            }
 
             let entry = engine.add_entry(exe, &program).unwrap();
             let x_vals = fill(460 + m as u64, m * NK);

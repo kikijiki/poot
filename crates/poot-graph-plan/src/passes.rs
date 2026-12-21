@@ -45,6 +45,7 @@ mod sharding;
 mod sibling;
 mod slice_concat;
 pub(crate) mod stage_split;
+mod unit_indexed_matmul;
 mod widen;
 
 /// `g` with its equations replaced by `eqns`, checked through the edit API: the one way a pass that
@@ -83,6 +84,7 @@ pub(crate) use sibling::fuse_sibling_contractions;
 pub(crate) use stage_split::{
     BoundaryDescriptor, CutSite, StageAssignment, StageSplit, StageSplitError, split_stages,
 };
+pub(crate) use unit_indexed_matmul::fold_unit_indexed_matmuls;
 pub(crate) use widen::{fuse_index_casts, fuse_widening_casts};
 
 pub(crate) use {

@@ -122,6 +122,8 @@ pub(crate) const HSA_DEVICE_TYPE_GPU: u32 = 1;
 
 /// Queue type: several producers may enqueue (ROCr's ordinary queue).
 pub(crate) const HSA_QUEUE_TYPE_MULTI: hsa_queue_type32_t = 0;
+/// Queue type: multiple producers and cooperative dispatches (GWS / co-resident grid).
+pub(crate) const HSA_QUEUE_TYPE_COOPERATIVE: hsa_queue_type32_t = 2;
 
 // hsa.h queue feature bits
 
@@ -143,8 +145,16 @@ pub(crate) const HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT: u32 = 0xA002;
 pub(crate) const HSA_AMD_AGENT_INFO_BDFID: u32 = 0xA006;
 /// AMD agent attribute: the marketing product name, a NUL-terminated string.
 pub(crate) const HSA_AMD_AGENT_INFO_PRODUCT_NAME: u32 = 0xA009;
+/// AMD agent attribute: maximum concurrent wavefronts per compute unit (`uint32_t`).
+pub(crate) const HSA_AMD_AGENT_INFO_MAX_WAVES_PER_CU: u32 = 0xA00A;
+/// AMD agent attribute: number of SIMD units per compute unit (`uint32_t`).
+pub(crate) const HSA_AMD_AGENT_INFO_NUM_SIMDS_PER_CU: u32 = 0xA00B;
 /// AMD agent attribute: PCIe domain (`uint32_t`), paired with [`HSA_AMD_AGENT_INFO_BDFID`].
 pub(crate) const HSA_AMD_AGENT_INFO_DOMAIN: u32 = 0xA00F;
+/// AMD agent attribute: whether the agent supports [`HSA_QUEUE_TYPE_COOPERATIVE`] (`bool`).
+pub(crate) const HSA_AMD_AGENT_INFO_COOPERATIVE_QUEUES: u32 = 0xA010;
+/// AMD agent attribute: compute units fully enabled for cooperative dispatch (`uint32_t`).
+pub(crate) const HSA_AMD_AGENT_INFO_COOPERATIVE_COMPUTE_UNIT_COUNT: u32 = 0xA014;
 /// Bit-mask (`uint8_t[8]`) of agent memory properties. Test bits with `hsa_flag_isset64` using
 /// [`HSA_AMD_MEMORY_PROPERTY_AGENT_IS_APU`] as the bit index (the enum value is `1 << 0`, not a
 /// mask against the first byte).

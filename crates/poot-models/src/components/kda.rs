@@ -230,31 +230,71 @@ pub fn kda(
         shape.splice(0..2, [1, rows * h]);
         Ok::<_, TraceError>(b.reshape(y, shape)?)
     };
-    let ScanResult {
-        y: o, s_out: next, ..
-    } = b.scan(
-        ScanAttrs {
-            family: ScanFamily::Kda,
-            chunk: 1,
-        },
-        &[
-            fold(q)?,
-            fold(k)?,
-            fold(v)?,
-            fold(log_decay)?,
-            fold(beta)?,
-            fold(state.current())?,
-        ],
-    )?;
-    let (o, next) = if rows == 1 {
-        (o, next)
-    } else {
-        (
-            b.reshape(o, vec![rows, h, tokens, d])?,
-            b.reshape(next, vec![rows, h, d, d])?,
-        )
+    let unfold_state = |s: Traced| -> Result<Traced, TraceError> {
+        if rows == 1 {
+            Ok(s)
+        } else {
+            Ok(b.reshape(s, vec![rows, h, d, d])?)
+        }
     };
-    step.carry_recurrent(b, state, next)?;
+    let o = if step.emits_recurrent() {
+        let (q_f, k_f, v_f) = (fold(q)?, fold(k)?, fold(v)?);
+        let (g_f, beta_f) = (fold(log_decay)?, fold(beta)?);
+        let mut cur_s = fold(state.current())?;
+        let mut o_parts = Vec::with_capacity(tokens);
+        let mut states = Vec::with_capacity(tokens);
+        for pos in 0..tokens {
+            let at = |y: Traced| b.slice(y, 2, pos, pos + 1);
+            let ScanResult {
+                y: o_pos,
+                s_out: next_s,
+                ..
+            } = b.scan(
+                ScanAttrs {
+                    family: ScanFamily::Kda,
+                    chunk: 1,
+                },
+                &[at(q_f)?, at(k_f)?, at(v_f)?, at(g_f)?, at(beta_f)?, cur_s],
+            )?;
+            cur_s = next_s;
+            o_parts.push(o_pos);
+            states.push(unfold_state(next_s)?);
+        }
+        step.carry_recurrent_positions(b, state, &states)?;
+        let o_joined = b.concat(2, &o_parts)?;
+        if rows == 1 {
+            o_joined
+        } else {
+            b.reshape(o_joined, vec![rows, h, tokens, d])?
+        }
+    } else {
+        let ScanResult {
+            y: o, s_out: next, ..
+        } = b.scan(
+            ScanAttrs {
+                family: ScanFamily::Kda,
+                chunk: 1,
+            },
+            &[
+                fold(q)?,
+                fold(k)?,
+                fold(v)?,
+                fold(log_decay)?,
+                fold(beta)?,
+                fold(state.current())?,
+            ],
+        )?;
+        let (o, next) = if rows == 1 {
+            (o, next)
+        } else {
+            (
+                b.reshape(o, vec![rows, h, tokens, d])?,
+                b.reshape(next, vec![rows, h, d, d])?,
+            )
+        };
+        step.carry_recurrent(b, state, next)?;
+        o
+    };
 
     let o = ops::rmsnorm(b, o, w.o_norm.declare_f32(b)?, p.norm.eps())?;
     let g = linear(b, linear(b, x, &w.g_a, None)?, &w.g_b, None)?;

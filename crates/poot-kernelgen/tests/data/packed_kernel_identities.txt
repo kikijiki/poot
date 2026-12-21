@@ -3,8 +3,8 @@ F32 | gemv0 | ceae11c9a7c4ad50
 F32 | gemv1 | 628754dd0fa58cdd
 F32 | gemv2 | 978dd814447fadb7
 F32 | gemv3 | 42da5535288877aa
-F32 | gemv0_indexed | 149af1703992b861
-F32 | gemv1_indexed | 0e90f557ed7bc178
+F32 | gemv0_indexed | 1988b74289395d2c
+F32 | gemv1_indexed | 47506b4bb86dc662
 F32 | gemv_vec4 | 7baaffd4e8c8fdad
 F32 | register_tiled | e419cad26a397095
 F32 | register_tiled_indexed | 8ac09d0bdf64bf4d
@@ -16,8 +16,8 @@ F16 | gemv0 | e904ac98cdef5416
 F16 | gemv1 | ad2fedc924099e73
 F16 | gemv2 | bac8a940eb512ae2
 F16 | gemv3 | 3df388e4eac16c38
-F16 | gemv0_indexed | 532286ac0ae14a07
-F16 | gemv1_indexed | 79e7372791018c93
+F16 | gemv0_indexed | b7765683d284df98
+F16 | gemv1_indexed | 36964a9735456385
 F16 | gemv_vec4 | be3aa172bd5f078f
 F16 | register_tiled | 7ad767cdc3b44970
 F16 | register_tiled_indexed | 4dd09ab67434ef4e
@@ -29,8 +29,8 @@ Q4_0 | gemv0 | 2216127e0dc4edf8
 Q4_0 | gemv1 | 8d31e7f686702e91
 Q4_0 | gemv2 | 7381bac6dc013e25
 Q4_0 | gemv3 | 0d12905ecdf87fd1
-Q4_0 | gemv0_indexed | 7153a00a083c96c2
-Q4_0 | gemv1_indexed | 252e674cafdfe06a
+Q4_0 | gemv0_indexed | c7b1f26d8a8aaf86
+Q4_0 | gemv1_indexed | c20791b1e42a81ae
 Q4_0 | gemv_vec4 | 298a5501e6ddb561
 Q4_0 | register_tiled | 278589a90f9c695c
 Q4_0 | register_tiled_indexed | 3d2975b239028203
@@ -42,8 +42,8 @@ Q4_1 | gemv0 | c52f235829762031
 Q4_1 | gemv1 | 72c078a9b343aa1c
 Q4_1 | gemv2 | 48e99122b0e1aa58
 Q4_1 | gemv3 | a51ec2fa53ce70b6
-Q4_1 | gemv0_indexed | 8c2b8535fd3d5ebd
-Q4_1 | gemv1_indexed | 52faf0198acfc972
+Q4_1 | gemv0_indexed | 9537cc99969d7e3e
+Q4_1 | gemv1_indexed | 0bb4f1c163abc1cf
 Q4_1 | gemv_vec4 | 023081739623155e
 Q4_1 | register_tiled | 07ca8fe0f1274dde
 Q4_1 | register_tiled_indexed | 63bf9da99e821d29
@@ -55,8 +55,8 @@ Q5_0 | gemv0 | e3c0229327a2c6bf
 Q5_0 | gemv1 | 778877dbfa847efb
 Q5_0 | gemv2 | eb154a77df65326a
 Q5_0 | gemv3 | edaf5a4c99d9a260
-Q5_0 | gemv0_indexed | 653be5c9c4741e7f
-Q5_0 | gemv1_indexed | b6e9b86485adf7f3
+Q5_0 | gemv0_indexed | 990245f40e6e3482
+Q5_0 | gemv1_indexed | 729437a8745eab3a
 Q5_0 | gemv_vec4 | 64841e812ed42ec1
 Q5_0 | register_tiled | 3fb01613cd3feea4
 Q5_0 | register_tiled_indexed | 53dce64e1715fddc
@@ -68,8 +68,8 @@ Q5_1 | gemv0 | 78ebc7c56a9d1211
 Q5_1 | gemv1 | 0cf91ee7880133e7
 Q5_1 | gemv2 | c9e3b4da3cff7df3
 Q5_1 | gemv3 | d0e8ed293301ebde
-Q5_1 | gemv0_indexed | a44c21e5c7fa0cfe
-Q5_1 | gemv1_indexed | 74c46d2021dcb87f
+Q5_1 | gemv0_indexed | bc7a9055fd6e5079
+Q5_1 | gemv1_indexed | 622db10466110846
 Q5_1 | gemv_vec4 | 9f7eb5cbba31a101
 Q5_1 | register_tiled | f7fe26a45e7a5abd
 Q5_1 | register_tiled_indexed | 6b9e94e14bbf300f
@@ -81,8 +81,8 @@ Q8_0 | gemv0 | ca65b028bbc9f13b
 Q8_0 | gemv1 | 96fe957fea22823c
 Q8_0 | gemv2 | a920ac2388e29816
 Q8_0 | gemv3 | b9384245c085b0e8
-Q8_0 | gemv0_indexed | d6a8576d33320f3a
-Q8_0 | gemv1_indexed | 63daceaa14ba0945
+Q8_0 | gemv0_indexed | 76cf79771e730560
+Q8_0 | gemv1_indexed | 9abd62546ce14394
 Q8_0 | gemv_vec4 | c2d680728dc35b40
 Q8_0 | register_tiled | fc2dcdad5ce6c355
 Q8_0 | register_tiled_indexed | 4979c02a8a4af280
@@ -94,8 +94,8 @@ Q2_K | gemv0 | 77e3aede07bc778e
 Q2_K | gemv1 | 46f5e4a93657282e
 Q2_K | gemv2 | 3e31e4ada9155359
 Q2_K | gemv3 | abc3f5ba18768cff
-Q2_K | gemv0_indexed | 2ee06929054a4991
-Q2_K | gemv1_indexed | 3396678aee89d87a
+Q2_K | gemv0_indexed | 3f1e4d79f34d1f9a
+Q2_K | gemv1_indexed | bb782f17b945ddd2
 Q2_K | gemv_vec4 | 52a9cc3f67c076bb
 Q2_K | register_tiled | f620f0e3be1f92f4
 Q2_K | register_tiled_indexed | 0d1e198e884032c8
@@ -107,8 +107,8 @@ Q3_K | gemv0 | b6884233bd45804f
 Q3_K | gemv1 | fc8210974fdb5e5a
 Q3_K | gemv2 | 28d0cf1006297f15
 Q3_K | gemv3 | 8ebca1a80b81d1c5
-Q3_K | gemv0_indexed | 7b1fca30e1bfbd6e
-Q3_K | gemv1_indexed | 1b46ab401edff389
+Q3_K | gemv0_indexed | 6adcaf1a2d2f073b
+Q3_K | gemv1_indexed | cd4c84743c0e0a3f
 Q3_K | gemv_vec4 | e726ae3aec3f2f11
 Q3_K | register_tiled | 89996216871b4a45
 Q3_K | register_tiled_indexed | 0beca07b1230cfbf
@@ -120,8 +120,8 @@ Q4_K | gemv0 | 2bc530b544dbcddb
 Q4_K | gemv1 | f3a44c474dcef492
 Q4_K | gemv2 | c8343407500fb96e
 Q4_K | gemv3 | 95ff1f78edc64f3a
-Q4_K | gemv0_indexed | fe190c90a028b2a2
-Q4_K | gemv1_indexed | e2a1053bfb69cd33
+Q4_K | gemv0_indexed | 942f465f203fd4c1
+Q4_K | gemv1_indexed | ef4d3c9aac83cbe1
 Q4_K | gemv_vec4 | 117252e056d0b08e
 Q4_K | register_tiled | fdb4d6619e8504f3
 Q4_K | register_tiled_indexed | 85d417238669a60c
@@ -133,8 +133,8 @@ Q5_K | gemv0 | dbdef9aa59e3922b
 Q5_K | gemv1 | db9005e3828e9a93
 Q5_K | gemv2 | bd8b5a8f1c2b49a4
 Q5_K | gemv3 | 4274f76be8a0bf77
-Q5_K | gemv0_indexed | 3e28898c846c5fcf
-Q5_K | gemv1_indexed | 94bb0c68714ded92
+Q5_K | gemv0_indexed | 8fa4ebb86a7fa916
+Q5_K | gemv1_indexed | 73d4aa736120ee66
 Q5_K | gemv_vec4 | 356382fe690a1428
 Q5_K | register_tiled | 42eb877eca453520
 Q5_K | register_tiled_indexed | 87abe636072545a4
@@ -146,8 +146,8 @@ Q6_K | gemv0 | 28b08ecb491d65ad
 Q6_K | gemv1 | 458c88653661ebe7
 Q6_K | gemv2 | 3db4a3d5ba2b3c1d
 Q6_K | gemv3 | a5b16060e49c76dc
-Q6_K | gemv0_indexed | ff346d21ce5ee7b3
-Q6_K | gemv1_indexed | 456a750f67cc6919
+Q6_K | gemv0_indexed | 7839ba9a52561f7c
+Q6_K | gemv1_indexed | 2f2ba1f785648b3c
 Q6_K | gemv_vec4 | b57595c41b06d562
 Q6_K | register_tiled | 83f61e53531ede3a
 Q6_K | register_tiled_indexed | 3e8ebefa073c938f
@@ -159,8 +159,8 @@ Iq2_Xxs | gemv0 | 64def286839c1a1b
 Iq2_Xxs | gemv1 | 6f1b5ef06ea38ab5
 Iq2_Xxs | gemv2 | 11789d5777f45213
 Iq2_Xxs | gemv3 | 5f804fb747900041
-Iq2_Xxs | gemv0_indexed | 99f0aaac373f281e
-Iq2_Xxs | gemv1_indexed | 543011f73dd96924
+Iq2_Xxs | gemv0_indexed | 207f28ae0d4bd971
+Iq2_Xxs | gemv1_indexed | 0ec98a4a93b59b82
 Iq2_Xxs | gemv_vec4 | 26076d09b15173cd
 Iq2_Xxs | register_tiled | 8e335d2baed10c78
 Iq2_Xxs | register_tiled_indexed | ef7479724a474410
@@ -172,8 +172,8 @@ Iq2_Xs | gemv0 | 54f576229f5f74a9
 Iq2_Xs | gemv1 | 1cb8d2a6cc6a407e
 Iq2_Xs | gemv2 | d92d2803931ad361
 Iq2_Xs | gemv3 | b97e96c79f8d1957
-Iq2_Xs | gemv0_indexed | 21a51a3c076411d6
-Iq2_Xs | gemv1_indexed | 3c3c411f15a2ec5f
+Iq2_Xs | gemv0_indexed | 6f20878f965a3c95
+Iq2_Xs | gemv1_indexed | 1379f506015db77e
 Iq2_Xs | gemv_vec4 | 23be67e800f75b79
 Iq2_Xs | register_tiled | 1b5398c3d8583f80
 Iq2_Xs | register_tiled_indexed | 5094c3030069051d
@@ -185,8 +185,8 @@ Iq3_Xxs | gemv0 | 5cc0acdec557a518
 Iq3_Xxs | gemv1 | 3dcf5ddaef62d7fd
 Iq3_Xxs | gemv2 | 06d90c65dc43834d
 Iq3_Xxs | gemv3 | 439bf7a3e3ca7c66
-Iq3_Xxs | gemv0_indexed | 89b28fbed5029cc3
-Iq3_Xxs | gemv1_indexed | 429eb8e376f51eda
+Iq3_Xxs | gemv0_indexed | a4a977ec715d289f
+Iq3_Xxs | gemv1_indexed | e475f3deeb7ee726
 Iq3_Xxs | gemv_vec4 | 87069d070ba0e963
 Iq3_Xxs | register_tiled | 45115ff700fe5f1f
 Iq3_Xxs | register_tiled_indexed | b32ddb93080c4de7
@@ -198,8 +198,8 @@ Iq1_S | gemv0 | d58ccff9e628322d
 Iq1_S | gemv1 | 4d02ba85547d9362
 Iq1_S | gemv2 | 091d0a0a87c5e2f6
 Iq1_S | gemv3 | 4300525e94ba79f2
-Iq1_S | gemv0_indexed | f8db66249ea925f6
-Iq1_S | gemv1_indexed | dea9319da9708239
+Iq1_S | gemv0_indexed | 78e1a29bfd469022
+Iq1_S | gemv1_indexed | ddc92849b99b35f6
 Iq1_S | gemv_vec4 | 63e34cdd74035194
 Iq1_S | register_tiled | 9840a41fa6a359a9
 Iq1_S | register_tiled_indexed | dba3f48ee9106ce9
@@ -211,8 +211,8 @@ Iq4_Nl | gemv0 | eecc28a68e48144f
 Iq4_Nl | gemv1 | bdbcb75ab2bb2def
 Iq4_Nl | gemv2 | 91b4cffee453fcf6
 Iq4_Nl | gemv3 | ec9567a7573b9455
-Iq4_Nl | gemv0_indexed | 3cae220e563ce1c9
-Iq4_Nl | gemv1_indexed | d76dddd750c5d19e
+Iq4_Nl | gemv0_indexed | 64acf5344be8e463
+Iq4_Nl | gemv1_indexed | 3365eae96b81b5ee
 Iq4_Nl | gemv_vec4 | 14a48804382c22d7
 Iq4_Nl | register_tiled | dd47a614eb2b19b5
 Iq4_Nl | register_tiled_indexed | c327fb32fb19b22c
@@ -224,8 +224,8 @@ Iq3_S | gemv0 | d9b91df37bd09133
 Iq3_S | gemv1 | c63fbd42fd44dbc5
 Iq3_S | gemv2 | 1811b45110cb874f
 Iq3_S | gemv3 | 4c7315580ae0e063
-Iq3_S | gemv0_indexed | 6ca63f85a24ed331
-Iq3_S | gemv1_indexed | bc6252fa78f2b8c0
+Iq3_S | gemv0_indexed | c63f1df6b7321b81
+Iq3_S | gemv1_indexed | b7195aba703ac131
 Iq3_S | gemv_vec4 | dfdd2d5379fd6575
 Iq3_S | register_tiled | 2d1d80cd44ab1043
 Iq3_S | register_tiled_indexed | df212ef79088ad84
@@ -237,8 +237,8 @@ Iq2_S | gemv0 | 53dac7ac7adde526
 Iq2_S | gemv1 | 6ee6c89fb3df9f69
 Iq2_S | gemv2 | 8aa54403afac92d4
 Iq2_S | gemv3 | f3f30316a9c086b2
-Iq2_S | gemv0_indexed | 64f7a746d41869a9
-Iq2_S | gemv1_indexed | 68d6b09172f9aa10
+Iq2_S | gemv0_indexed | 9f1b4fafb878147c
+Iq2_S | gemv1_indexed | e061c4c63c0f6f02
 Iq2_S | gemv_vec4 | 23d2964a8696f040
 Iq2_S | register_tiled | 00cbaace64263523
 Iq2_S | register_tiled_indexed | b72145d65e156ac3
@@ -250,8 +250,8 @@ Iq4_Xs | gemv0 | e07f982ee6ebaba7
 Iq4_Xs | gemv1 | 34637072ee6619f9
 Iq4_Xs | gemv2 | 295606e1e03eeff3
 Iq4_Xs | gemv3 | da4626ad8321c87d
-Iq4_Xs | gemv0_indexed | fabffd2ebaf7d670
-Iq4_Xs | gemv1_indexed | f15efadb65b52c7d
+Iq4_Xs | gemv0_indexed | e183a152ae958ffb
+Iq4_Xs | gemv1_indexed | f5bd327b40c2b521
 Iq4_Xs | gemv_vec4 | 4c241a8cc0146d5a
 Iq4_Xs | register_tiled | b9e908cf0fce6bfe
 Iq4_Xs | register_tiled_indexed | 8fd1d8d959a6efbb
@@ -263,8 +263,8 @@ Iq1_M | gemv0 | 917c75d3208e2951
 Iq1_M | gemv1 | 6740c4fc20cc54e2
 Iq1_M | gemv2 | 021aaec4b83be501
 Iq1_M | gemv3 | 031f7706f6b7b59e
-Iq1_M | gemv0_indexed | 6caabe8a8b125e2b
-Iq1_M | gemv1_indexed | 507fe78ae90f078a
+Iq1_M | gemv0_indexed | 6b5ae21f250dda10
+Iq1_M | gemv1_indexed | b903593d711e56af
 Iq1_M | gemv_vec4 | b679484fe4a8e049
 Iq1_M | register_tiled | 58e405a2f9c1253f
 Iq1_M | register_tiled_indexed | c629da3f8fb8c687
@@ -276,8 +276,8 @@ Bf16 | gemv0 | 38f18e2e318ac6d8
 Bf16 | gemv1 | 20e8c718d58a36e4
 Bf16 | gemv2 | 319e71aaf8d8e65e
 Bf16 | gemv3 | 3a79b1cc3709c5ff
-Bf16 | gemv0_indexed | 3d68e95dd9cdfc4c
-Bf16 | gemv1_indexed | 4fdd0639536e638e
+Bf16 | gemv0_indexed | a637e82cb74938d2
+Bf16 | gemv1_indexed | 8e4aaea136288c06
 Bf16 | gemv_vec4 | 9bfeaea1dfc40419
 Bf16 | register_tiled | b034fd102a998782
 Bf16 | register_tiled_indexed | 6d34e549591ec6e2
@@ -289,8 +289,8 @@ Tq1_0 | gemv0 | 8c741fcf94852725
 Tq1_0 | gemv1 | 62a3d34f3dbb7ad3
 Tq1_0 | gemv2 | 7bf96245fb608329
 Tq1_0 | gemv3 | bbb085fb15926234
-Tq1_0 | gemv0_indexed | 4b6688466921af83
-Tq1_0 | gemv1_indexed | 9b1c6cc9afa796f0
+Tq1_0 | gemv0_indexed | 9f9b387438732244
+Tq1_0 | gemv1_indexed | 0216a6a4e05050da
 Tq1_0 | gemv_vec4 | 0ea1486c65e09be0
 Tq1_0 | register_tiled | df27a614e598dcc2
 Tq1_0 | register_tiled_indexed | cbc01af39f832656
@@ -302,154 +302,154 @@ Tq2_0 | gemv0 | b5b57c404ebc0159
 Tq2_0 | gemv1 | 52210d856cd343e8
 Tq2_0 | gemv2 | 6c32a1dd5bb37215
 Tq2_0 | gemv3 | 3fa18a9967715f84
-Tq2_0 | gemv0_indexed | d2c7ff576b97a378
-Tq2_0 | gemv1_indexed | e61664793d4f222c
+Tq2_0 | gemv0_indexed | a2fd20e24df64527
+Tq2_0 | gemv1_indexed | 75df441a067b6502
 Tq2_0 | gemv_vec4 | 740bd080625db8a9
 Tq2_0 | register_tiled | 2fb8e5f91f94071f
 Tq2_0 | register_tiled_indexed | 6017dbd6e7349373
 Tq2_0 | register_tiled_narrow_f16 | 4ae949aae195768f
 Tq2_0 | fragment_tiled_narrow_bf16 | 900a3c345a6cbc49
 Tq2_0 | run_sharing | FactorRun { factor_run: 256 } 3 bits
-Mxfp4 | row_gather | fe29d0902a38f105
-Mxfp4 | gemv0 | fe3801b96590164e
-Mxfp4 | gemv1 | 24fc5202fb6f1320
-Mxfp4 | gemv2 | 9b187de1207677ba
-Mxfp4 | gemv3 | 4e43d429144a998b
-Mxfp4 | gemv0_indexed | 7659e8c6c690b3d7
-Mxfp4 | gemv1_indexed | a9076433e20324f4
-Mxfp4 | gemv_vec4 | a0188c7b5e5c2541
-Mxfp4 | register_tiled | 39aba52d04229351
-Mxfp4 | register_tiled_indexed | 8754372d7e5ecf77
+Mxfp4 | row_gather | 826d73eb56adc43f
+Mxfp4 | gemv0 | 2e2d7c8a6862533a
+Mxfp4 | gemv1 | 726cab8f7de2e709
+Mxfp4 | gemv2 | 4f20f7ac8a84eb6d
+Mxfp4 | gemv3 | 988e8db8b47b48ce
+Mxfp4 | gemv0_indexed | 451152d2fc8f4ca9
+Mxfp4 | gemv1_indexed | 6ebfe958d9c44178
+Mxfp4 | gemv_vec4 | 06b441cd675fcc17
+Mxfp4 | register_tiled | cada5bb147498346
+Mxfp4 | register_tiled_indexed | bb526be412e23144
 Mxfp4 | register_tiled_narrow_f16 | 3b4313a6616a03df
-Mxfp4 | fragment_tiled_narrow_bf16 | 20f435dd23a79f9d
+Mxfp4 | fragment_tiled_narrow_bf16 | 06e4fe00a627884d
 Mxfp4 | run_sharing | FactorRun { factor_run: 32 } 5 bits
 E4m3PerChannel { scale: F32 } | row_gather | refused: packed_kernel: E4m3PerChannel { scale: F32 }: planar RowGather (only Contraction is admitted for planar storage; no production consumer gathers planar-format rows today)
-E4m3PerChannel { scale: F32 } | gemv0 | dec4e43648786e15
-E4m3PerChannel { scale: F32 } | gemv1 | c839ca5a1678d74e
-E4m3PerChannel { scale: F32 } | gemv2 | b5519928f24662a0
-E4m3PerChannel { scale: F32 } | gemv3 | 6795363bb497fbaf
-E4m3PerChannel { scale: F32 } | gemv0_indexed | 61e4fcdc26c25058
-E4m3PerChannel { scale: F32 } | gemv1_indexed | 52fd0b52a34c7a24
-E4m3PerChannel { scale: F32 } | gemv_vec4 | 5f2f0fa38c8f9e2c
-E4m3PerChannel { scale: F32 } | register_tiled | fa1df283bff7fe3a
-E4m3PerChannel { scale: F32 } | register_tiled_indexed | bd553918b35bc4f3
-E4m3PerChannel { scale: F32 } | register_tiled_narrow_f16 | 3efc75cb292eb565
-E4m3PerChannel { scale: F32 } | fragment_tiled_narrow_bf16 | 3508dc2881b942f1
+E4m3PerChannel { scale: F32 } | gemv0 | 0cfb8526dc5f1597
+E4m3PerChannel { scale: F32 } | gemv1 | 1087682d49c7239c
+E4m3PerChannel { scale: F32 } | gemv2 | a3236b511046463d
+E4m3PerChannel { scale: F32 } | gemv3 | 00e09291401612e7
+E4m3PerChannel { scale: F32 } | gemv0_indexed | 7f62bf61bb187a99
+E4m3PerChannel { scale: F32 } | gemv1_indexed | 8074a47cdb94ac2b
+E4m3PerChannel { scale: F32 } | gemv_vec4 | d5204abd01beab40
+E4m3PerChannel { scale: F32 } | register_tiled | a9327903d5de051c
+E4m3PerChannel { scale: F32 } | register_tiled_indexed | ea694d76245b44b4
+E4m3PerChannel { scale: F32 } | register_tiled_narrow_f16 | 3887fece5dfa5ccd
+E4m3PerChannel { scale: F32 } | fragment_tiled_narrow_bf16 | 7a8872073e9ba40e
 E4m3PerChannel { scale: F32 } | run_sharing | WholeRow 8 bits
 E4m3PerChannel { scale: Bf16 } | row_gather | refused: packed_kernel: E4m3PerChannel { scale: Bf16 }: planar RowGather (only Contraction is admitted for planar storage; no production consumer gathers planar-format rows today)
-E4m3PerChannel { scale: Bf16 } | gemv0 | dc653a35a63da7d6
-E4m3PerChannel { scale: Bf16 } | gemv1 | 59a00b9ce789ef75
-E4m3PerChannel { scale: Bf16 } | gemv2 | ac095b6cbd3d6eac
-E4m3PerChannel { scale: Bf16 } | gemv3 | 2cadd4cf22677020
-E4m3PerChannel { scale: Bf16 } | gemv0_indexed | d37b164193f8e45d
-E4m3PerChannel { scale: Bf16 } | gemv1_indexed | 9c0077b54025a650
-E4m3PerChannel { scale: Bf16 } | gemv_vec4 | 202434a4a531a547
-E4m3PerChannel { scale: Bf16 } | register_tiled | 8b276704b73fd298
-E4m3PerChannel { scale: Bf16 } | register_tiled_indexed | 728b937092aaa230
-E4m3PerChannel { scale: Bf16 } | register_tiled_narrow_f16 | e6580ef80cb958ea
-E4m3PerChannel { scale: Bf16 } | fragment_tiled_narrow_bf16 | c89bed406825b0fe
+E4m3PerChannel { scale: Bf16 } | gemv0 | 2bd3fae8ec756c84
+E4m3PerChannel { scale: Bf16 } | gemv1 | 05c217f9867b3cf2
+E4m3PerChannel { scale: Bf16 } | gemv2 | 6b68984f3c93fd7e
+E4m3PerChannel { scale: Bf16 } | gemv3 | d9162c739c5f2037
+E4m3PerChannel { scale: Bf16 } | gemv0_indexed | 914d177e2f252495
+E4m3PerChannel { scale: Bf16 } | gemv1_indexed | d782197ad6968a67
+E4m3PerChannel { scale: Bf16 } | gemv_vec4 | 3c42890a4c92a01a
+E4m3PerChannel { scale: Bf16 } | register_tiled | 1b2bb7e98e7cb8ae
+E4m3PerChannel { scale: Bf16 } | register_tiled_indexed | 30272440306b5520
+E4m3PerChannel { scale: Bf16 } | register_tiled_narrow_f16 | 52a35d332ca64425
+E4m3PerChannel { scale: Bf16 } | fragment_tiled_narrow_bf16 | e51ebb1f46016f95
 E4m3PerChannel { scale: Bf16 } | run_sharing | WholeRow 8 bits
 E4m3PerChannel { scale: E8m0 } | row_gather | refused: packed_kernel: E4m3PerChannel { scale: E8m0 }: planar RowGather (only Contraction is admitted for planar storage; no production consumer gathers planar-format rows today)
-E4m3PerChannel { scale: E8m0 } | gemv0 | 2f4bf49fc9fcbff9
-E4m3PerChannel { scale: E8m0 } | gemv1 | 268eb48903442a0e
-E4m3PerChannel { scale: E8m0 } | gemv2 | 42bb5523cf371eb3
-E4m3PerChannel { scale: E8m0 } | gemv3 | 0baf16118b28fac6
-E4m3PerChannel { scale: E8m0 } | gemv0_indexed | 2b922e6120451468
-E4m3PerChannel { scale: E8m0 } | gemv1_indexed | e7a9de3e2d1cc59b
-E4m3PerChannel { scale: E8m0 } | gemv_vec4 | 18e15ed9ca124e0b
-E4m3PerChannel { scale: E8m0 } | register_tiled | 2cc6cc666be11853
-E4m3PerChannel { scale: E8m0 } | register_tiled_indexed | 611ae3ac2d95e5bc
-E4m3PerChannel { scale: E8m0 } | register_tiled_narrow_f16 | 01993c92465bc65e
-E4m3PerChannel { scale: E8m0 } | fragment_tiled_narrow_bf16 | 241c54e0b74bcb88
+E4m3PerChannel { scale: E8m0 } | gemv0 | c8e57252cd05a3a0
+E4m3PerChannel { scale: E8m0 } | gemv1 | c63bdc6608a39c57
+E4m3PerChannel { scale: E8m0 } | gemv2 | ed1aef5f7300d777
+E4m3PerChannel { scale: E8m0 } | gemv3 | 1ad1eb8859ede5fa
+E4m3PerChannel { scale: E8m0 } | gemv0_indexed | 806d9d8800e5af0a
+E4m3PerChannel { scale: E8m0 } | gemv1_indexed | 6611f3027c84c624
+E4m3PerChannel { scale: E8m0 } | gemv_vec4 | 3f83873571e300aa
+E4m3PerChannel { scale: E8m0 } | register_tiled | 475fa3aa31b9631c
+E4m3PerChannel { scale: E8m0 } | register_tiled_indexed | 3e5e8583bc49f465
+E4m3PerChannel { scale: E8m0 } | register_tiled_narrow_f16 | dd23e4736073156e
+E4m3PerChannel { scale: E8m0 } | fragment_tiled_narrow_bf16 | 2a6e186e18f7f3cc
 E4m3PerChannel { scale: E8m0 } | run_sharing | WholeRow 8 bits
 E4m3Block128 { scale: F32 } | row_gather | refused: packed_kernel: E4m3Block128 { scale: F32 }: planar RowGather (only Contraction is admitted for planar storage; no production consumer gathers planar-format rows today)
-E4m3Block128 { scale: F32 } | gemv0 | 8a25da3bc563dba8
-E4m3Block128 { scale: F32 } | gemv1 | 0e9879d87badb51e
-E4m3Block128 { scale: F32 } | gemv2 | 18d97d2e66170196
-E4m3Block128 { scale: F32 } | gemv3 | 69870a2797018051
-E4m3Block128 { scale: F32 } | gemv0_indexed | 7f8f26ab974aa946
-E4m3Block128 { scale: F32 } | gemv1_indexed | 1b2d12cc27ee7987
-E4m3Block128 { scale: F32 } | gemv_vec4 | 827bae5af29692f4
-E4m3Block128 { scale: F32 } | register_tiled | eccc90f5f4f4e386
-E4m3Block128 { scale: F32 } | register_tiled_indexed | 55c56a9ee5a10f6e
-E4m3Block128 { scale: F32 } | register_tiled_narrow_f16 | 267bd01b06076e95
-E4m3Block128 { scale: F32 } | fragment_tiled_narrow_bf16 | d0bab9ca6cd5dc0c
+E4m3Block128 { scale: F32 } | gemv0 | 42b1110ff8febea4
+E4m3Block128 { scale: F32 } | gemv1 | f6e7b3b6b75de362
+E4m3Block128 { scale: F32 } | gemv2 | c9ed89dc329c58b6
+E4m3Block128 { scale: F32 } | gemv3 | 61250dd13e5fba2b
+E4m3Block128 { scale: F32 } | gemv0_indexed | adf10e4e5aeaf4b3
+E4m3Block128 { scale: F32 } | gemv1_indexed | 6301e2e52308daaf
+E4m3Block128 { scale: F32 } | gemv_vec4 | 8d81c62b8cdd59a2
+E4m3Block128 { scale: F32 } | register_tiled | 777feaa51c3d08cb
+E4m3Block128 { scale: F32 } | register_tiled_indexed | cee6a9f8edd7f85a
+E4m3Block128 { scale: F32 } | register_tiled_narrow_f16 | a4a1e715dfe6475a
+E4m3Block128 { scale: F32 } | fragment_tiled_narrow_bf16 | 2e273c2b313dcb96
 E4m3Block128 { scale: F32 } | run_sharing | FactorRun { factor_run: 128 } 8 bits
 E4m3Block128 { scale: Bf16 } | row_gather | refused: packed_kernel: E4m3Block128 { scale: Bf16 }: planar RowGather (only Contraction is admitted for planar storage; no production consumer gathers planar-format rows today)
-E4m3Block128 { scale: Bf16 } | gemv0 | e7a2cdbb8ba55426
-E4m3Block128 { scale: Bf16 } | gemv1 | 778720053ce821eb
-E4m3Block128 { scale: Bf16 } | gemv2 | 8330519687ffc777
-E4m3Block128 { scale: Bf16 } | gemv3 | 4b4524cec97fe1d2
-E4m3Block128 { scale: Bf16 } | gemv0_indexed | 89e0228f31cb6196
-E4m3Block128 { scale: Bf16 } | gemv1_indexed | 5df790f595dcd38e
-E4m3Block128 { scale: Bf16 } | gemv_vec4 | 6d381dda4dca0066
-E4m3Block128 { scale: Bf16 } | register_tiled | d46acf6b8259d3b8
-E4m3Block128 { scale: Bf16 } | register_tiled_indexed | c6b5c90523923c45
-E4m3Block128 { scale: Bf16 } | register_tiled_narrow_f16 | 202e48379c4ef0a1
-E4m3Block128 { scale: Bf16 } | fragment_tiled_narrow_bf16 | 07cc4cbc59eaab9c
+E4m3Block128 { scale: Bf16 } | gemv0 | efbcacf590608218
+E4m3Block128 { scale: Bf16 } | gemv1 | beedadfe280cda2b
+E4m3Block128 { scale: Bf16 } | gemv2 | 6b2cd9bc694b2cc4
+E4m3Block128 { scale: Bf16 } | gemv3 | 043c66fff7d66a81
+E4m3Block128 { scale: Bf16 } | gemv0_indexed | 2a3b6fc517941ae2
+E4m3Block128 { scale: Bf16 } | gemv1_indexed | ee896795bac99370
+E4m3Block128 { scale: Bf16 } | gemv_vec4 | a813dd5359a5b983
+E4m3Block128 { scale: Bf16 } | register_tiled | e3b737a97933d125
+E4m3Block128 { scale: Bf16 } | register_tiled_indexed | 72e29819195be7f3
+E4m3Block128 { scale: Bf16 } | register_tiled_narrow_f16 | f201516affc2a161
+E4m3Block128 { scale: Bf16 } | fragment_tiled_narrow_bf16 | 69ad84057af7b327
 E4m3Block128 { scale: Bf16 } | run_sharing | FactorRun { factor_run: 128 } 8 bits
 E4m3Block128 { scale: E8m0 } | row_gather | refused: packed_kernel: E4m3Block128 { scale: E8m0 }: planar RowGather (only Contraction is admitted for planar storage; no production consumer gathers planar-format rows today)
-E4m3Block128 { scale: E8m0 } | gemv0 | f6d408f649e335e5
-E4m3Block128 { scale: E8m0 } | gemv1 | 75fc534a8f32029d
-E4m3Block128 { scale: E8m0 } | gemv2 | 85c0dc5735673a38
-E4m3Block128 { scale: E8m0 } | gemv3 | 2dcab8a3abfd1be0
-E4m3Block128 { scale: E8m0 } | gemv0_indexed | 7a5048f93df20c8d
-E4m3Block128 { scale: E8m0 } | gemv1_indexed | 885a26715a852d7b
-E4m3Block128 { scale: E8m0 } | gemv_vec4 | fdbfd788b3383a18
-E4m3Block128 { scale: E8m0 } | register_tiled | b8943513dd82f3f0
-E4m3Block128 { scale: E8m0 } | register_tiled_indexed | df1f45a555c5fa68
-E4m3Block128 { scale: E8m0 } | register_tiled_narrow_f16 | 158f2c807c2eafa1
-E4m3Block128 { scale: E8m0 } | fragment_tiled_narrow_bf16 | f3a9d5063d90817b
+E4m3Block128 { scale: E8m0 } | gemv0 | 787667a1514c2eb7
+E4m3Block128 { scale: E8m0 } | gemv1 | 0f327c0fe9b1bc55
+E4m3Block128 { scale: E8m0 } | gemv2 | d8a9dacaf52e419c
+E4m3Block128 { scale: E8m0 } | gemv3 | 6c0c4c333a76c600
+E4m3Block128 { scale: E8m0 } | gemv0_indexed | 50f3bd45d72aab1c
+E4m3Block128 { scale: E8m0 } | gemv1_indexed | a867977e65c26259
+E4m3Block128 { scale: E8m0 } | gemv_vec4 | a058001243f07387
+E4m3Block128 { scale: E8m0 } | register_tiled | f474fea6abf048a5
+E4m3Block128 { scale: E8m0 } | register_tiled_indexed | ac894199e2b92340
+E4m3Block128 { scale: E8m0 } | register_tiled_narrow_f16 | 1c135e9bef2faa5b
+E4m3Block128 { scale: E8m0 } | fragment_tiled_narrow_bf16 | d7d93e139401c3a8
 E4m3Block128 { scale: E8m0 } | run_sharing | FactorRun { factor_run: 128 } 8 bits
 E2m1Row32 | row_gather | refused: packed_kernel: E2m1Row32: planar RowGather (only Contraction is admitted for planar storage; no production consumer gathers planar-format rows today)
-E2m1Row32 | gemv0 | 5e8ade8ea78a3a21
-E2m1Row32 | gemv1 | e2dabd626bb5f042
-E2m1Row32 | gemv2 | 10f77d49c1251d74
-E2m1Row32 | gemv3 | d1b91c75f2d8ccc2
-E2m1Row32 | gemv0_indexed | f73c7eae716335de
-E2m1Row32 | gemv1_indexed | 729d0c337caa7d7f
-E2m1Row32 | gemv_vec4 | eb1e6aa4e2b6bdf3
-E2m1Row32 | register_tiled | 60a9c4aff9471e44
-E2m1Row32 | register_tiled_indexed | 308733134c8f4012
-E2m1Row32 | register_tiled_narrow_f16 | a467249419ccfeeb
-E2m1Row32 | fragment_tiled_narrow_bf16 | e05842fcab7fab06
-E2m1Row32 | run_sharing | Elementwise 4 bits
+E2m1Row32 | gemv0 | 12b083066b2792c8
+E2m1Row32 | gemv1 | 739e24dc32a34940
+E2m1Row32 | gemv2 | f2b628c0d9d6379f
+E2m1Row32 | gemv3 | d40dfecd66b948cd
+E2m1Row32 | gemv0_indexed | 174f0adafc98b5b8
+E2m1Row32 | gemv1_indexed | fdc6115024acd948
+E2m1Row32 | gemv_vec4 | 493dc60dae16a639
+E2m1Row32 | register_tiled | f4b842b541d0e632
+E2m1Row32 | register_tiled_indexed | a519f8764947c614
+E2m1Row32 | register_tiled_narrow_f16 | c952589e62f0a348
+E2m1Row32 | fragment_tiled_narrow_bf16 | 849810dab43fa95e
+E2m1Row32 | run_sharing | FactorRun { factor_run: 32 } 4 bits
 Gptq { groups: Contiguous { size: 128 } } | row_gather | refused: packed_kernel: Gptq { groups: Contiguous { size: 128 } }: planar RowGather (only Contraction is admitted for planar storage; no production consumer gathers planar-format rows today)
-Gptq { groups: Contiguous { size: 128 } } | gemv0 | b1097d6135a4c654
-Gptq { groups: Contiguous { size: 128 } } | gemv1 | ba750689a8ff35d2
-Gptq { groups: Contiguous { size: 128 } } | gemv2 | 288f56f46e8446c5
-Gptq { groups: Contiguous { size: 128 } } | gemv3 | 2b3f42ac5d2922de
-Gptq { groups: Contiguous { size: 128 } } | gemv0_indexed | 4322435acba194a8
-Gptq { groups: Contiguous { size: 128 } } | gemv1_indexed | 9bbddb1b5c960e18
-Gptq { groups: Contiguous { size: 128 } } | gemv_vec4 | 986be040eb8460a5
-Gptq { groups: Contiguous { size: 128 } } | register_tiled | 089ede2694ebe1fa
-Gptq { groups: Contiguous { size: 128 } } | register_tiled_indexed | c87e4dab9dcb6d8a
-Gptq { groups: Contiguous { size: 128 } } | register_tiled_narrow_f16 | ba0f80be954626d5
-Gptq { groups: Contiguous { size: 128 } } | fragment_tiled_narrow_bf16 | d8fce64060f66d65
+Gptq { groups: Contiguous { size: 128 } } | gemv0 | 44e32e11251babb2
+Gptq { groups: Contiguous { size: 128 } } | gemv1 | 5f43d7eec33a84d8
+Gptq { groups: Contiguous { size: 128 } } | gemv2 | 3f94ccb8221aa823
+Gptq { groups: Contiguous { size: 128 } } | gemv3 | 4d1a552807c1a1d7
+Gptq { groups: Contiguous { size: 128 } } | gemv0_indexed | 68413f51cf7ca0aa
+Gptq { groups: Contiguous { size: 128 } } | gemv1_indexed | 6596e63c83fcafde
+Gptq { groups: Contiguous { size: 128 } } | gemv_vec4 | 46041b729d494ef4
+Gptq { groups: Contiguous { size: 128 } } | register_tiled | dee3b88588f35c21
+Gptq { groups: Contiguous { size: 128 } } | register_tiled_indexed | f2e6da178ef795b2
+Gptq { groups: Contiguous { size: 128 } } | register_tiled_narrow_f16 | c2a9dc05e19255e5
+Gptq { groups: Contiguous { size: 128 } } | fragment_tiled_narrow_bf16 | 0508644f97607647
 Gptq { groups: Contiguous { size: 128 } } | run_sharing | Elementwise 4 bits
 Gptq { groups: Indexed { groups: 32 } } | row_gather | refused: packed_kernel: Gptq { groups: Indexed { groups: 32 } }: planar RowGather (only Contraction is admitted for planar storage; no production consumer gathers planar-format rows today)
-Gptq { groups: Indexed { groups: 32 } } | gemv0 | 6e832c52c0b33f35
-Gptq { groups: Indexed { groups: 32 } } | gemv1 | 9da4cef1a327fdee
-Gptq { groups: Indexed { groups: 32 } } | gemv2 | 2dc645809920715c
-Gptq { groups: Indexed { groups: 32 } } | gemv3 | d2570376a6c7c48e
-Gptq { groups: Indexed { groups: 32 } } | gemv0_indexed | 1c93003c0791c53a
-Gptq { groups: Indexed { groups: 32 } } | gemv1_indexed | 53533112ec651a58
-Gptq { groups: Indexed { groups: 32 } } | gemv_vec4 | 4e7bc2cbd8880e4a
-Gptq { groups: Indexed { groups: 32 } } | register_tiled | 1e22aafab069845e
-Gptq { groups: Indexed { groups: 32 } } | register_tiled_indexed | 6fc7515ce0c1631c
-Gptq { groups: Indexed { groups: 32 } } | register_tiled_narrow_f16 | 2d664b9a5bc113aa
-Gptq { groups: Indexed { groups: 32 } } | fragment_tiled_narrow_bf16 | 8796a27cedd4a3f0
+Gptq { groups: Indexed { groups: 32 } } | gemv0 | 39fc02d133a376f0
+Gptq { groups: Indexed { groups: 32 } } | gemv1 | e3d0118add956c27
+Gptq { groups: Indexed { groups: 32 } } | gemv2 | 2fdd0ed7733c7d97
+Gptq { groups: Indexed { groups: 32 } } | gemv3 | 6d4eaa9f52c67d51
+Gptq { groups: Indexed { groups: 32 } } | gemv0_indexed | c5ccdbededb75f21
+Gptq { groups: Indexed { groups: 32 } } | gemv1_indexed | 5550408d77325a9b
+Gptq { groups: Indexed { groups: 32 } } | gemv_vec4 | da0d89dc21746c95
+Gptq { groups: Indexed { groups: 32 } } | register_tiled | 0e779fd7db12e4a6
+Gptq { groups: Indexed { groups: 32 } } | register_tiled_indexed | cf4889374dd3fd90
+Gptq { groups: Indexed { groups: 32 } } | register_tiled_narrow_f16 | 607d9cdcfb3b462f
+Gptq { groups: Indexed { groups: 32 } } | fragment_tiled_narrow_bf16 | 307d59bf5795fda2
 Gptq { groups: Indexed { groups: 32 } } | run_sharing | Elementwise 4 bits
 Awq { group_size: 128 } | row_gather | refused: packed_kernel: Awq { group_size: 128 }: planar RowGather (only Contraction is admitted for planar storage; no production consumer gathers planar-format rows today)
-Awq { group_size: 128 } | gemv0 | 2394de3a4c665605
-Awq { group_size: 128 } | gemv1 | 6ba58b6e5fc132c4
-Awq { group_size: 128 } | gemv2 | a6592129ee0e1414
-Awq { group_size: 128 } | gemv3 | 694afa5828eff3ab
-Awq { group_size: 128 } | gemv0_indexed | f69c2629747e3ac8
-Awq { group_size: 128 } | gemv1_indexed | 941508321fba6e11
-Awq { group_size: 128 } | gemv_vec4 | 5a8686c55661ea41
-Awq { group_size: 128 } | register_tiled | 255377ac1634f984
-Awq { group_size: 128 } | register_tiled_indexed | ed0d1059745a5b9f
-Awq { group_size: 128 } | register_tiled_narrow_f16 | eb0dacd4215baf87
-Awq { group_size: 128 } | fragment_tiled_narrow_bf16 | 1ec52914a0b532b9
+Awq { group_size: 128 } | gemv0 | 0bdca0aa5988c21b
+Awq { group_size: 128 } | gemv1 | a4fb978dc5cb8b12
+Awq { group_size: 128 } | gemv2 | d72ba4be4caf203f
+Awq { group_size: 128 } | gemv3 | fb818e773e7c93bd
+Awq { group_size: 128 } | gemv0_indexed | ef311ee07cc41590
+Awq { group_size: 128 } | gemv1_indexed | 92d24f71f10fda3f
+Awq { group_size: 128 } | gemv_vec4 | b0e3206d0649d2ff
+Awq { group_size: 128 } | register_tiled | 08c9b399e65747e4
+Awq { group_size: 128 } | register_tiled_indexed | 2f69a9f09b2d3fc5
+Awq { group_size: 128 } | register_tiled_narrow_f16 | d0d136e1783e5d7b
+Awq { group_size: 128 } | fragment_tiled_narrow_bf16 | f225c82e306bd74d
 Awq { group_size: 128 } | run_sharing | Elementwise 4 bits

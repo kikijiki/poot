@@ -511,8 +511,8 @@ fn sc301_sm120_tiled_attention_emits_cp_async_and_three_barriers_in_loop() {
     let async_loop_barriers = count_loop_barriers(&async_gen.body);
     let single_loop_barriers = count_loop_barriers(&single_gen.body);
     assert_eq!(
-        async_loop_barriers, 3,
-        "DoubleAsync tiled attention must have exactly 3 barriers inside the key-block loop, got {async_loop_barriers}"
+        async_loop_barriers, 2,
+        "Split-Q Declared DoubleAsync tiled attention must have exactly 2 barriers inside the key-block loop, got {async_loop_barriers}"
     );
     assert!(
         single_loop_barriers >= 4 && async_loop_barriers < single_loop_barriers,
@@ -533,6 +533,14 @@ fn sc301_sm120_tiled_attention_emits_cp_async_and_three_barriers_in_loop() {
         assert!(
             async_ptx.contains("cp.async.wait_group"),
             "attention PTX missing cp.async.wait_group"
+        );
+        assert!(
+            async_ptx.contains("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16"),
+            "attention PTX missing hardware-transposed V ldmatrix.x4.trans"
+        );
+        assert!(
+            async_ptx.contains("shfl.sync.bfly"),
+            "attention PTX missing subgroup butterfly softmax shfl.sync.bfly"
         );
         let async_bars = async_ptx.matches("bar.sync").count();
         let single_bars = single_ptx.matches("bar.sync").count();
@@ -1153,7 +1161,7 @@ fn sc302_double_async_tiled_attention_matches_single_across_modes() {
     assert!(kg::index_bound(&large_req).is_some());
     let large_gen = kg::generate(&large_req, &sm120, &limits()).expect("generate 130x197 attn");
     large_gen.body.verify().expect("130x197 attn verifies");
-    assert_eq!(count_loop_barriers(&large_gen.body), 3);
+    assert_eq!(count_loop_barriers(&large_gen.body), 2);
     if have_llc() {
         let ptx = compile_nvptx(&large_gen.body, "sc302_attn_130x197");
         assert!(ptx.contains("cp.async.cg.shared.global"));
@@ -1301,6 +1309,35 @@ fn sc301_sc302_hybrid_narrow_f16_act_with_bf16_packed_weight_double_async() {
             ptx_has_wait_group(&ptx, 0),
             "hybrid F16/Bf16 PTX missing cp.async.wait_group 0"
         );
+        // POOT-1759: hybrid DoubleAsync must software-pipeline B(kt+2) global loads ahead of mma.sync
+        // (overlapping weight latency with Tensor Core MMA) and coalesce 16-bit BF16 staging into 128-bit
+        // ld.global.v4.b32 / st.shared.v4.b32 transfers with zero scalar st.shared.b32 splits.
+        let wait_pos = ptx
+            .find("cp.async.wait_group")
+            .expect("steady-state cp.async.wait_group");
+        let loop_slice = &ptx[wait_pos..];
+        let first_loop_ld = loop_slice
+            .find("ld.global.v4.b32")
+            .expect("hybrid loop must issue 128-bit ld.global.v4.b32 for B(kt+2)");
+        let first_loop_mma = loop_slice
+            .find("mma.sync.")
+            .expect("hybrid loop must contain mma.sync");
+        assert!(
+            first_loop_ld < first_loop_mma,
+            "hybrid DoubleAsync must issue B(kt+2) ld.global.v4.b32 before mma.sync (ld={first_loop_ld}, mma={first_loop_mma})"
+        );
+        assert!(
+            loop_slice.contains("st.shared.v4.b32"),
+            "hybrid DoubleAsync loop must coalesce B staging stores into st.shared.v4.b32"
+        );
+        assert!(
+            !ptx.contains("ld.global.v2."),
+            "whole-round 16-bit BF16 staging must not fall back to 64-bit ld.global.v2.*"
+        );
+        assert!(
+            !ptx.contains("st.shared.b32"),
+            "hybrid DoubleAsync must not split packed LDS stores into scalar st.shared.b32"
+        );
     }
 
     // SC-302 interp parity against Single across partial tiles & copy widths (16B, 8B, 4B).
@@ -1321,7 +1358,9 @@ fn sc301_sc302_hybrid_narrow_f16_act_with_bf16_packed_weight_double_async() {
         ("rounds1_16b_f16_act_bf16_wt", 19, 23, 24),
         ("rounds2_8b_f16_act_bf16_wt", 19, 23, 36),
         ("rounds2_4b_f16_act_bf16_wt", 19, 23, 34),
+        ("rounds2_whole_stage8_f16_act_bf16_wt", 19, 23, 64),
         ("rounds3_16b_f16_act_bf16_wt", 19, 23, 72),
+        ("rounds3_whole_stage8_f16_act_bf16_wt", 19, 23, 96),
     ] {
         let act = fill_bf16_exact(m * k, 41 + k as u64);
         let weight_f32 = fill_bf16_exact(n * k, 83 + k as u64);
@@ -1341,6 +1380,48 @@ fn sc301_sc302_hybrid_narrow_f16_act_with_bf16_packed_weight_double_async() {
             FragmentDtype::F16,
             BufferStorage::bf16_packed(),
             Some(FragmentDtype::F16),
+            &act,
+            &weight_words,
+        );
+        assert_eq!(
+            async_out.len(),
+            single_out.len(),
+            "{label}: length mismatch"
+        );
+        for (idx, (&a, &s)) in async_out.iter().zip(single_out.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                s.to_bits(),
+                "{label}: output[{idx}] mismatch: async={a} ({:#x}) vs single={s} ({:#x})",
+                a.to_bits(),
+                s.to_bits()
+            );
+        }
+    }
+
+    // Reverse hybrid: F32 activation (sync) + F16Packed weight (cp.async) must also match Single bit-for-bit.
+    for (label, m, n, k) in [
+        ("rev_hybrid_rounds1", 19, 23, 32),
+        ("rev_hybrid_rounds3", 19, 23, 96),
+    ] {
+        let act = fill_bf16_exact(m * k, 131 + k as u64);
+        let weight_f32 = fill_bf16_exact(n * k, 173 + k as u64);
+        let weight_words = pack_half_words(FragmentDtype::F16, &weight_f32);
+        let async_out = run_dense_contraction_interp_with_weight(
+            make_schedule(k, kg::StagePipeline::DoubleAsync),
+            (m, n, k),
+            FragmentDtype::F16,
+            BufferStorage::f16_packed(),
+            None,
+            &act,
+            &weight_words,
+        );
+        let single_out = run_dense_contraction_interp_with_weight(
+            make_schedule(k, kg::StagePipeline::Single),
+            (m, n, k),
+            FragmentDtype::F16,
+            BufferStorage::f16_packed(),
+            None,
             &act,
             &weight_words,
         );

@@ -14,8 +14,8 @@
 use crate::register_oracle::PtxKernelRegisters;
 use poot_codegen::CompiledKernel;
 use poot_executor::{
-    Arg, Device, DeviceDispatch, DeviceTime, DispatchDeviceTime, GroupSupport, LaunchKind,
-    MeasuredDeviceTime, TimingOptions,
+    Arg, CooperativeDispatch, CooperativeError, CooperativeGridLimit, Device, DeviceDispatch,
+    DeviceTime, DispatchDeviceTime, GroupSupport, LaunchKind, MeasuredDeviceTime, TimingOptions,
 };
 use poot_graph_plan::Target;
 use poot_ptx_runtime::{PtxBinding, PtxBuffer, PtxContext, PtxError, PtxGraphExec, PtxSpan};
@@ -304,5 +304,67 @@ impl Device for PtxDevice {
         // A lost device can never run work again. Reporting that here, rather than succeeding, lets
         // the engine poison itself and refuse every later call instead of re-failing each one.
         Ok(self.ctx.ensure_healthy()?)
+    }
+
+    fn cooperative_grid_limit(
+        &self,
+        kernel: &PtxKernel,
+        workgroup: [u32; 3],
+    ) -> Result<CooperativeGridLimit, CooperativeError> {
+        let (compute_units, blocks_per_cu) = self
+            .ctx
+            .cooperative_occupancy(&kernel.compiled, workgroup)
+            .map_err(|error| map_ptx_coop_error(self.backend_name(), error))?;
+        Ok(CooperativeGridLimit::new(compute_units, blocks_per_cu))
+    }
+
+    fn dispatch_cooperative(
+        &mut self,
+        d: CooperativeDispatch<'_, Self>,
+    ) -> Result<(), CooperativeError> {
+        let limit = self.cooperative_grid_limit(d.kernel, d.workgroup)?;
+        limit.admits(d.grid, d.workgroup)?;
+        fn binding<'a>(a: &Arg<'a, PtxDevice>) -> PtxBinding<'a> {
+            PtxBinding {
+                buffer: a.buffer,
+                offset: a.offset,
+                elems: a.elems,
+            }
+        }
+        let ins: Vec<PtxBinding<'_>> = d.inputs.iter().map(binding).collect();
+        let span = self
+            .ctx
+            .dispatch_cooperative(
+                &d.kernel.compiled,
+                d.grid,
+                d.workgroup,
+                &ins,
+                binding(&d.output),
+            )
+            .map_err(|error| map_ptx_coop_error(self.backend_name(), error))?;
+        self.pending_spans.extend(span);
+        Ok(())
+    }
+}
+
+fn map_ptx_coop_error(backend: &'static str, error: PtxError) -> CooperativeError {
+    match error {
+        PtxError::CooperativeUnsupported => CooperativeError::Unsupported { backend },
+        PtxError::CooperativeInvalidGeometry { grid, workgroup } => {
+            CooperativeError::InvalidGeometry { grid, workgroup }
+        }
+        PtxError::CooperativeExceedsCoResidency {
+            requested_blocks,
+            max_blocks,
+            compute_units,
+            blocks_per_cu,
+        } => CooperativeError::ExceedsCoResidency {
+            requested_blocks,
+            max_blocks,
+            compute_units,
+            blocks_per_cu,
+        },
+        PtxError::CaptureOpen { .. } => CooperativeError::RecordingOpen { backend },
+        other => CooperativeError::Device(Box::new(PtxGpuError::from(other))),
     }
 }

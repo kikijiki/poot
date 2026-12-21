@@ -1,5 +1,7 @@
 use crate::bindings::{
     HSA_AGENT_INFO_QUEUE_MAX_SIZE, HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT,
+    HSA_AMD_AGENT_INFO_COOPERATIVE_COMPUTE_UNIT_COUNT, HSA_AMD_AGENT_INFO_COOPERATIVE_QUEUES,
+    HSA_AMD_AGENT_INFO_MAX_WAVES_PER_CU, HSA_AMD_AGENT_INFO_NUM_SIMDS_PER_CU,
     HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, HSA_AMD_MEMORY_POOL_INFO_LOCATION, hsa_agent_t,
     hsa_amd_memory_pool_t, hsa_queue_t, hsa_status_t,
 };
@@ -10,9 +12,9 @@ use crate::context::{
 };
 use crate::discovery::{
     GpuPicker, PoolState, agent_isa_name, agent_limits, agent_name, agent_vendor,
-    agent_wavefront_size, amd_agent_is_apu, amd_agent_memory_avail, amd_agent_pci_address,
-    amd_agent_product_name, amd_agent_u32_info, amd_pool_size, enable_device_timing,
-    runtime_version,
+    agent_wavefront_size, amd_agent_bool_info, amd_agent_is_apu, amd_agent_memory_avail,
+    amd_agent_pci_address, amd_agent_product_name, amd_agent_u32_info, amd_pool_size,
+    enable_device_timing, runtime_version,
 };
 use crate::error::check;
 use crate::ffi::Hsa;
@@ -224,7 +226,17 @@ impl RocmContext {
         let (
             queue,
             timeouts,
-            (device_timing, vram_total_bytes, compute_units, pci_address, limits),
+            (
+                device_timing,
+                vram_total_bytes,
+                compute_units,
+                cooperative_queues,
+                cooperative_compute_units,
+                max_waves_per_cu,
+                simds_per_cu,
+                pci_address,
+                limits,
+            ),
         ) = run_with_guarded_queue(
             timeouts,
             |callback_data| {
@@ -291,6 +303,31 @@ impl RocmContext {
                 let compute_units = unsafe {
                     amd_agent_u32_info(&hsa.funcs, gpu_agent, HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT)
                 };
+                // SAFETY: discovery contract (above); the attribute's value is a C `bool`.
+                let cooperative_queues = unsafe {
+                    amd_agent_bool_info(
+                        &hsa.funcs,
+                        gpu_agent,
+                        HSA_AMD_AGENT_INFO_COOPERATIVE_QUEUES,
+                    )
+                }
+                .unwrap_or(false);
+                // SAFETY: discovery contract (above); each attribute's value is a `uint32_t`.
+                let cooperative_compute_units = unsafe {
+                    amd_agent_u32_info(
+                        &hsa.funcs,
+                        gpu_agent,
+                        HSA_AMD_AGENT_INFO_COOPERATIVE_COMPUTE_UNIT_COUNT,
+                    )
+                };
+                // SAFETY: discovery contract (above); each attribute's value is a `uint32_t`.
+                let max_waves_per_cu = unsafe {
+                    amd_agent_u32_info(&hsa.funcs, gpu_agent, HSA_AMD_AGENT_INFO_MAX_WAVES_PER_CU)
+                };
+                // SAFETY: discovery contract (above); each attribute's value is a `uint32_t`.
+                let simds_per_cu = unsafe {
+                    amd_agent_u32_info(&hsa.funcs, gpu_agent, HSA_AMD_AGENT_INFO_NUM_SIMDS_PER_CU)
+                };
                 // SAFETY: discovery contract (above).
                 let pci_address = unsafe { amd_agent_pci_address(&hsa.funcs, gpu_agent) };
                 // SAFETY: discovery contract (above).
@@ -299,6 +336,10 @@ impl RocmContext {
                     device_timing,
                     vram_total_bytes,
                     compute_units,
+                    cooperative_queues,
+                    cooperative_compute_units,
+                    max_waves_per_cu,
+                    simds_per_cu,
                     pci_address,
                     limits,
                 ))
@@ -324,9 +365,14 @@ impl RocmContext {
             upload_strategy,
             pci_address,
             queue,
+            cooperative_queue: std::cell::Cell::new(std::ptr::null_mut()),
             vram_total_bytes,
             unified_memory,
             compute_units,
+            cooperative_queues,
+            cooperative_compute_units,
+            max_waves_per_cu,
+            simds_per_cu,
             limits,
             timeouts,
             pending: Mutex::default(),

@@ -196,8 +196,27 @@ fn a_narrowed_prefill_attention_plans_declared_f16_fragments_on_the_rocm_matrix_
     assert_eq!(dtype, FragmentDtype::F16);
     assert_eq!(layout, FragmentLayout::Declared(LaneMap::Rdna3));
     assert_eq!(lanes % 32, 0, "whole waves: {lanes} lanes");
-    assert_eq!(score.waves_m * score.waves_n * 32, lanes);
-    assert_eq!(out.waves_m * out.waves_n * 32, lanes);
+    assert_eq!((score.waves_m, score.waves_n), (lanes / 32, 1));
+    assert_eq!((out.waves_m, out.waves_n), (lanes / 32, 1));
+    let (_, plan) = program
+        .planned()
+        .find(|(eqn, _)| matches!(eqn.op, OpKind::Attention(_)))
+        .expect("attention planned");
+    let body = plan.dispatches()[0].body();
+    assert_eq!(
+        body.workgroup_locals.len(),
+        4,
+        "Split-Q Rdna3 Single allocates [K_ARRAY, P_ARRAY, Q_ARRAY, V_ARRAY] with zero softmax LDS"
+    );
+    let barriers = body
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.terminator, poot_kernel_ir::Terminator::Barrier { .. }))
+        .count();
+    assert_eq!(
+        barriers, 3,
+        "1 pre-loop barrier + 2 software-pipelined K/V loop barriers on Rdna3"
+    );
 }
 
 /// bf16 operands on the same unit plan bf16 fragments (the K and V an f16 cache holds are converted as they are

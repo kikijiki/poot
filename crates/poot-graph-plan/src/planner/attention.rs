@@ -16,10 +16,10 @@ use poot_graph_ir::{
     AttentionAttrs, KeyLayout, KvBound, MaskOperand, SelectedAttentionAttrs, SinkOperand,
 };
 use poot_kernelgen::{
-    AttentionCombineSpec, AttentionRows, AttentionSchedule, AttentionSink, AttentionSpec, KeyBound,
-    KvLane, MaskKind, ScoreTransform,
+    AttentionCombineSpec, AttentionMicro, AttentionRows, AttentionSchedule, AttentionSink,
+    AttentionSpec, KeyBound, KvLane, MaskKind, QOperand, ScoreTransform, StagePipeline, WaveTile,
 };
-use poot_target::{Backend, BufferStorage, DeviceCaps};
+use poot_target::{Backend, BufferStorage, DeviceCaps, FragmentLayout, LaneMap};
 use poot_tensor::DType;
 
 /// Whether this family lowers these storage dtypes: its output is f32, so a 2-byte float output or a packed
@@ -142,6 +142,7 @@ pub(super) fn plan(
     // A multi-row attention whose rows can share staged key blocks takes the tiled schedule; a decode row may
     // split its keys instead.
     if let Some(schedule) = attention_tiling(&streaming, caps) {
+        let schedule = refine_fragment_tiling(&streaming, schedule, caps);
         let tiled = AttentionSpec {
             schedule,
             ..streaming
@@ -262,6 +263,231 @@ fn plan_selected(
             caps,
         ),
     }
+}
+
+/// Refine a non-selected fragment `AttentionSchedule::Tiled` from hardware residency and subgroup ownership:
+/// 1. On `async_global_to_lds` targets whose KV storage matches the fragment dtype, select a 2-CTA-resident
+///    `StagePipeline::DoubleAsync` schedule (`lds <= two_stage_lds_cap` and held fragment registers within the
+///    concurrent `fill_workgroups_per_unit * lanes` share of `caps.register_file`), admitting `lanes` down to
+///    `saturating_lanes / fill_workgroups_per_unit` so multiple co-resident CTAs saturate the SM without
+///    collapsing to 1-CTA `StagePipeline::Single`.
+/// 2. On `Declared` fragment targets (`NvptxM16N8K16`, `Rdna3`), prefer Split-Q row-disjoint wave ownership
+///    (`waves_m = waves, waves_n = 1`) whenever `tile_rows` covers at least one fragment row per wave, so each
+///    wave reduces row maxima and sums in registers via subgroup shuffles with zero cross-warp softmax LDS.
+fn refine_fragment_tiling(
+    spec: &AttentionSpec,
+    base: AttentionSchedule,
+    caps: &DeviceCaps,
+) -> AttentionSchedule {
+    const MAX_FRAGMENT_ROWS: usize = 128;
+    const CANDIDATE_LANES: [usize; 4] = [64, 128, 256, 512];
+    const CANDIDATE_KEY_BLOCKS: [usize; 3] = [16, 32, 64];
+
+    if matches!(spec.mask, MaskKind::Blocks { .. }) {
+        return base;
+    }
+    let AttentionSchedule::Tiled {
+        br: base_br,
+        bc: base_bc,
+        lanes: base_lanes,
+        micro:
+            AttentionMicro::Fragment {
+                dtype,
+                layout,
+                q: base_q,
+                k_chunk: base_k_chunk,
+                v_chunk: base_v_chunk,
+                pipeline: base_pipeline,
+                ..
+            },
+    } = base
+    else {
+        return base;
+    };
+    let (Some(units_cfg), Some(units)) = (
+        caps.matrix_units
+            .known()
+            .and_then(|u| u.config(dtype).copied()),
+        caps.compute_units.known().map(|u| u as usize),
+    ) else {
+        return base;
+    };
+    let edge = units_cfg.shape.m as usize;
+    let subgroup = units_cfg.subgroup as usize;
+    if edge == 0 || subgroup == 0 {
+        return base;
+    }
+    let launch = caps.gemm_launch();
+    let held_registers = |score: WaveTile, out: WaveTile, q: QOperand| -> usize {
+        let acc = ((score.rows * score.cols + out.rows * out.cols) as usize) * 8;
+        let q_regs = match q {
+            QOperand::Staged => 0,
+            QOperand::Held => {
+                let per_frag = match layout {
+                    FragmentLayout::Declared(LaneMap::NvptxM16N8K16) => 4,
+                    FragmentLayout::Declared(LaneMap::Rdna3) | FragmentLayout::Opaque => 8,
+                };
+                (spec.dk / edge) * (score.rows as usize) * per_frag
+            }
+        };
+        acc + q_regs
+    };
+    let split_q_waves =
+        |tile_rows: usize, bc: usize, lanes: usize| -> Option<(WaveTile, WaveTile)> {
+            if !lanes.is_multiple_of(subgroup)
+                || !bc.is_multiple_of(edge)
+                || !spec.dv.is_multiple_of(edge)
+            {
+                return None;
+            }
+            let waves = lanes / subgroup;
+            if waves == 0 || !tile_rows.is_multiple_of(waves * edge) {
+                return None;
+            }
+            let row_frags = (tile_rows / (waves * edge)) as u32;
+            Some((
+                WaveTile {
+                    waves_m: waves,
+                    waves_n: 1,
+                    rows: row_frags,
+                    cols: (bc / edge) as u32,
+                },
+                WaveTile {
+                    waves_m: waves,
+                    waves_n: 1,
+                    rows: row_frags,
+                    cols: (spec.dv / edge) as u32,
+                },
+            ))
+        };
+
+    let shared_dim = match spec.key {
+        KeyLayout::Split { shared_dim } => shared_dim,
+        KeyLayout::Single | KeyLayout::Paged { .. } => 0,
+    };
+    let matching_kv = match dtype {
+        poot_graph_ir::FragmentDtype::F16 => KvLane::F16,
+        poot_graph_ir::FragmentDtype::Bf16 => KvLane::Bf16,
+    };
+    let async_eligible = caps.async_global_to_lds
+        && !matches!(spec.key, KeyLayout::Paged { .. })
+        && spec.kv == matching_kv
+        && spec.dk.is_multiple_of(edge)
+        && (shared_dim == 0 || (shared_dim * 2).is_multiple_of(4));
+
+    if async_eligible {
+        let fill_wgs = (launch.fill_workgroups_per_unit as usize).max(1);
+        let min_lanes = ((launch.saturating_lanes / launch.fill_workgroups_per_unit) as usize)
+            .max(2 * subgroup);
+        let max_lanes =
+            (caps.max_workgroup_size[0] as usize).min(caps.max_workgroup_invocations as usize);
+        let two_stage_cap = caps.two_stage_lds_cap();
+        type AsyncRank = (usize, usize, usize, usize, usize);
+        let mut best: Option<(AsyncRank, AttentionSchedule)> = None;
+        let mut br = 1usize;
+        while br * spec.n_rep <= MAX_FRAGMENT_ROWS && br < 2 * spec.lq {
+            let rows = br * spec.n_rep;
+            let tile_rows = rows.next_multiple_of(edge);
+            for &lanes in &CANDIDATE_LANES {
+                if !(min_lanes..=max_lanes).contains(&lanes) {
+                    continue;
+                }
+                let Ok(resident_lanes) = u32::try_from(fill_wgs * lanes) else {
+                    continue;
+                };
+                let Some(reg_budget) = launch.register_budget.held(resident_lanes) else {
+                    continue;
+                };
+                for &bc in &CANDIDATE_KEY_BLOCKS {
+                    let Some((score, out)) = split_q_waves(tile_rows, bc, lanes) else {
+                        continue;
+                    };
+                    for q in [QOperand::Staged, QOperand::Held] {
+                        if held_registers(score, out, q) > reg_budget as usize {
+                            continue;
+                        }
+                        let schedule = AttentionSchedule::Tiled {
+                            br,
+                            bc,
+                            lanes,
+                            micro: AttentionMicro::Fragment {
+                                dtype,
+                                layout,
+                                score,
+                                out,
+                                q,
+                                k_chunk: spec.dk,
+                                v_chunk: bc,
+                                pipeline: StagePipeline::DoubleAsync,
+                            },
+                        };
+                        let probe = AttentionSpec {
+                            schedule,
+                            ..spec.clone()
+                        };
+                        let Some(Ok(lds)) = probe.tiled_lds_bytes() else {
+                            continue;
+                        };
+                        if lds > two_stage_cap || probe.row_groups() < units {
+                            continue;
+                        }
+                        let rank = (
+                            rows,
+                            usize::MAX - lanes,
+                            usize::from(q == QOperand::Held),
+                            bc,
+                            usize::MAX - lds,
+                        );
+                        if best.as_ref().is_none_or(|&(prev_rank, _)| rank > prev_rank) {
+                            best = Some((rank, schedule));
+                        }
+                    }
+                }
+            }
+            br *= 2;
+        }
+        if let Some((_, schedule)) = best {
+            return schedule;
+        }
+    }
+
+    if matches!(layout, FragmentLayout::Declared(_)) {
+        let tile_rows = (base_br * spec.n_rep).next_multiple_of(edge);
+        if let (Some((score, out)), Some(reg_budget)) = (
+            split_q_waves(tile_rows, base_bc, base_lanes),
+            u32::try_from(base_lanes)
+                .ok()
+                .and_then(|l| launch.register_budget.held(l)),
+        ) && held_registers(score, out, base_q) <= reg_budget as usize
+        {
+            let schedule = AttentionSchedule::Tiled {
+                br: base_br,
+                bc: base_bc,
+                lanes: base_lanes,
+                micro: AttentionMicro::Fragment {
+                    dtype,
+                    layout,
+                    score,
+                    out,
+                    q: base_q,
+                    k_chunk: base_k_chunk,
+                    v_chunk: base_v_chunk,
+                    pipeline: base_pipeline,
+                },
+            };
+            let probe = AttentionSpec {
+                schedule,
+                ..spec.clone()
+            };
+            if let Some(Ok(lds)) = probe.tiled_lds_bytes()
+                && lds <= caps.lds_bytes as usize
+            {
+                return schedule;
+            }
+        }
+    }
+
+    base
 }
 
 /// The lane the kernel reads the key and value operands (`dtypes`, the shared key part's too) through: f32,

@@ -26,6 +26,7 @@ pub(crate) struct GemvLaunch {
     pub(super) activation: GemvActivation,
     pub(super) rows: usize,
     pub(super) depth: usize,
+    pub(super) partial_tail: bool,
 }
 
 /// The lanes of one [`GemvActivation::Vec4`] group read.
@@ -80,7 +81,18 @@ impl GemvLaunch {
             activation,
             rows: rows.get() as usize,
             depth: depth.get() as usize,
+            partial_tail: true,
         })
+    }
+
+    /// Omit the one-element partial tail loop when `K` is statically known to be a positive multiple
+    /// of `unroll`, so every `K` element is covered by full runs and planar vector-only source
+    /// buffers retain pure vector resource bindings on SPIR-V.
+    pub(crate) fn with_known_k(mut self, k_known: Option<usize>) -> Self {
+        if k_known.is_some_and(|k| k > 0 && k.is_multiple_of(self.unroll)) {
+            self.partial_tail = false;
+        }
+        self
     }
 
     /// Lanes that share one output column.
@@ -89,11 +101,12 @@ impl GemvLaunch {
     }
 }
 
-/// Where one lane reads a run of one weight row: the `count` logical values `k0 .. k0 + count` of row `row`, over a
-/// contraction of depth `k` and `out_total` output columns. `k0` is a multiple of `count` (a full run, or a
-/// one-element tail step).
+/// Where one lane reads a run of one weight row: the `count` logical values `k0 .. k0 + count` of row `row`
+/// (the lane's `row_index`-th row in `0..launch.rows`), over a contraction of depth `k` and `out_total` output
+/// columns. `k0` is a multiple of `count` (a full run, or a one-element tail step).
 #[derive(Clone, Copy)]
 pub(crate) struct RunAt {
+    pub(crate) row_index: usize,
     pub(crate) row: Local,
     pub(crate) k0: Local,
     pub(crate) count: usize,
@@ -103,6 +116,9 @@ pub(crate) struct RunAt {
 
 /// How a front end reads a run, in the two phases [`gemv_body`] separates.
 ///
+/// - `setup` optionally emits loop-invariant per-lane work once before the `K` loop (e.g., resolving
+///   indexed expert slabs for `weight_rows`), returning an optional `F32` poison local (`0.0` or NaN)
+///   that [`gemv_body`] combines into every row's partial sum once after the `K` loop.
 /// - `load` emits the run's weight loads and whatever address and factor arithmetic they need, and returns the
 ///   locals holding what it read: the run's state in flight. It is called with the run it loads, which at a
 ///   [`super::LoadDepth`] above one is a later trip's than the one decoded next.
@@ -111,6 +127,16 @@ pub(crate) struct RunAt {
 /// A returned state is scalar locals (`Usize`, `U32`, `I32`, `F32`, `Bool`) of a number and types that depend only
 /// on the run's `count`, so the loop can carry it across trips.
 pub(crate) trait RunRead {
+    fn setup(
+        &mut self,
+        _e: &mut Emit,
+        _weight_rows: &[Local],
+        _k: Local,
+        _out_total: Local,
+    ) -> Option<Local> {
+        None
+    }
+
     fn load(&mut self, e: &mut Emit, at: RunAt) -> Vec<Local>;
     fn decode(&mut self, e: &mut Emit, at: RunAt, loaded: &[Local]) -> Vec<Local>;
 }
@@ -132,21 +158,6 @@ where
 
     fn decode(&mut self, e: &mut Emit, at: RunAt, loaded: &[Local]) -> Vec<Local> {
         (self.decode)(e, at, loaded)
-    }
-}
-
-/// A front end whose run cannot issue its loads apart from its decode (each element's address, the factors of a
-/// planar scale, are computed where they are read): it loads nothing ahead and reads the whole run in `decode`. A
-/// [`super::LoadDepth`] above one carries nothing across trips for it.
-pub(crate) struct Undivided<Read>(pub(crate) Read);
-
-impl<Read: FnMut(&mut Emit, RunAt) -> Vec<Local>> RunRead for Undivided<Read> {
-    fn load(&mut self, _: &mut Emit, _: RunAt) -> Vec<Local> {
-        Vec::new()
-    }
-
-    fn decode(&mut self, e: &mut Emit, at: RunAt, _: &[Local]) -> Vec<Local> {
-        (self.0)(e, at)
     }
 }
 
@@ -231,11 +242,26 @@ pub(crate) fn gemv_body<R: RunRead>(
         },
     };
 
-    let (frame, mut init_stmts) =
+    let (mut frame, mut init_stmts) =
         emit_lane_setup(&mut al, LaneIds { group, lane }, launch, metadata, out);
+    {
+        let mut read_setup = Emit::new(&mut al);
+        let read_poison = read.setup(
+            &mut read_setup,
+            &frame.weight_rows,
+            frame.k,
+            frame.out_total,
+        );
+        frame.poison = match (frame.poison, read_poison) {
+            (Some(a), Some(b)) => Some(bin(&mut read_setup, Ty::F32, BinOp::Add, copy(a), copy(b))),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        init_stmts.extend(read_setup.take());
+    }
     let run = RunLoop::new(&mut al, &frame, launch, activation, &mut init_stmts);
 
-    let layout = LoopBlocks::of(ahead);
+    let layout = LoopBlocks::of(ahead, launch.partial_tail);
     // The carried runs are declared by the prologue's first load, and zeroed in the block before it.
     let mut carried = CarriedRuns::default();
     let prologue_blocks = emit_prologue(&mut al, &run, &mut read, &mut carried, layout);
@@ -256,7 +282,9 @@ pub(crate) fn gemv_body<R: RunRead>(
     let mut blocks = vec![bb0, bb1, bb2];
     blocks.extend(prologue_blocks);
     blocks.extend(emit_full_runs(&mut al, &run, &mut read, &carried, layout));
-    blocks.extend(emit_partial_run(&mut al, &run, &mut read, layout));
+    if launch.partial_tail {
+        blocks.extend(emit_partial_run(&mut al, &run, &mut read, layout));
+    }
     let lanes_per_col = launch.lanes_per_col();
     let final_branch = if lanes_per_col == 1 {
         debug_assert_eq!(blocks.len() as u32, layout.lds_write);
@@ -503,9 +531,10 @@ impl<'a> RunLoop<'a> {
         self.launch.lanes_per_col() * self.launch.unroll
     }
 
-    /// The run of `count` elements of `row` from `k0`.
-    fn at(&self, row: Local, k0: Local, count: usize) -> RunAt {
+    /// The run of `count` elements of `row` (`row_index` in `0..launch.rows`) from `k0`.
+    fn at(&self, row_index: usize, row: Local, k0: Local, count: usize) -> RunAt {
         RunAt {
+            row_index,
             row,
             k0,
             count,
@@ -537,7 +566,8 @@ impl<'a> RunLoop<'a> {
         self.frame
             .weight_rows
             .iter()
-            .map(|&row| read.load(e, self.at(row, k0, count)))
+            .enumerate()
+            .map(|(row_index, &row)| read.load(e, self.at(row_index, row, k0, count)))
             .collect()
     }
 
@@ -556,8 +586,11 @@ impl<'a> RunLoop<'a> {
             .frame
             .weight_rows
             .iter()
+            .enumerate()
             .zip(loaded)
-            .map(|(&row, state)| read.decode(e, self.at(row, self.k0, count), state))
+            .map(|((row_index, &row), state)| {
+                read.decode(e, self.at(row_index, row, self.k0, count), state)
+            })
             .collect();
         let act_base = bin(
             e,
@@ -661,22 +694,27 @@ struct LoopBlocks {
 }
 
 impl LoopBlocks {
-    fn of(ahead: usize) -> Self {
+    fn of(ahead: usize, partial_tail: bool) -> Self {
         let head = PROLOGUE_START + 2 * ahead as u32;
         let (body, prefetch) = if ahead == 0 {
             (head + 1, None)
         } else {
             (head + 3, Some((head + 1, head + 2)))
         };
+        let (tail_guard, tail_block, lds_write) = if partial_tail {
+            (body + 1, body + 2, body + 3)
+        } else {
+            (body + 1, body + 1, body + 1)
+        };
         Self {
             ahead,
             head,
             prefetch,
             body,
-            tail_guard: body + 1,
-            tail_block: body + 2,
-            lds_write: body + 3,
-            round_start: body + 4,
+            tail_guard,
+            tail_block,
+            lds_write,
+            round_start: lds_write + 1,
         }
     }
 }

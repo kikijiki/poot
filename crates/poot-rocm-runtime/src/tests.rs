@@ -17,7 +17,7 @@ use crate::discovery::agent_isa_name;
 use crate::error::{check, describe};
 use crate::fake_hsa;
 use crate::hsaco::KernargSlot;
-use crate::hsaco::{ModuleConstruction, kernel_symbol_matches};
+use crate::hsaco::{KernelDescriptorInfo, ModuleConstruction, kernel_symbol_matches};
 use crate::in_flight::InFlightBuilder;
 use crate::owner::ResourceOwner;
 use crate::queue::{
@@ -40,6 +40,7 @@ use crate::hsaco::{Awaited, await_below_one};
 fn hsa_queue_constants_match_the_public_abi() {
     assert_eq!(bindings::HSA_QUEUE_TYPE_MULTI, 0);
     assert_eq!(bindings::test_only::HSA_QUEUE_TYPE_SINGLE, 1);
+    assert_eq!(bindings::HSA_QUEUE_TYPE_COOPERATIVE, 2);
     assert_eq!(bindings::HSA_QUEUE_FEATURE_KERNEL_DISPATCH, 1);
 }
 
@@ -229,7 +230,17 @@ fn mock_buffer_sharing_with(
 fn mock_module(owner: Arc<dyn ResourceOwner>, poison: DevicePoison, exec: u64) -> Arc<HsacoModule> {
     let mut construction = ModuleConstruction::new(owner, poison);
     construction.executable = Some(bindings::hsa_executable_t { handle: exec });
-    Arc::new(construction.finish(0x1, 64, 0, 0, "kernel.kd".into(), Arc::from([])))
+    Arc::new(construction.finish(
+        KernelDescriptorInfo {
+            kernel_object: 0x1,
+            kernarg_size: 64,
+            group_segment_size: 0,
+            private_segment_size: 0,
+            vgpr_count: Some(32),
+        },
+        "kernel.kd".into(),
+        Arc::from([]),
+    ))
 }
 
 fn is_release(event: &CleanupEvent) -> bool {
@@ -371,7 +382,17 @@ fn ownership_module_destroys_executable_before_runtime_after_thread_handoff() {
     let mut construction = ModuleConstruction::new(Arc::clone(&owner), DevicePoison::default());
     construction.reader = Some(bindings::hsa_code_object_reader_t { handle: 0x21 });
     construction.executable = Some(bindings::hsa_executable_t { handle: 0x22 });
-    let module = construction.finish(0x23, 4, 5, 6, "kernel.kd".into(), Arc::from([]));
+    let module = construction.finish(
+        KernelDescriptorInfo {
+            kernel_object: 0x23,
+            kernarg_size: 4,
+            group_segment_size: 5,
+            private_segment_size: 6,
+            vgpr_count: Some(32),
+        },
+        "kernel.kd".into(),
+        Arc::from([]),
+    );
 
     assert_eq!(
         recorded(&events),
@@ -4934,6 +4955,7 @@ fn kfd_queue_restore_between_body_write_and_header_publication_executes_cleanly(
         let mut sink = EvictAfterBodies {
             inner: LiveAqlChunkSink {
                 context: &ctx,
+                queue: ctx.queue,
                 doorbell: q.doorbell_signal,
                 writer: AqlRingWriter {
                     packets: block.packets(),
@@ -5150,4 +5172,84 @@ fn find_kd_offsets_adds_symbol_offset_within_section() {
         crate::hsaco::find_kd_offsets(&elf),
         vec![("add.kd".to_string(), 0x140)]
     );
+}
+
+/// POOT-1070: model-free check that `RocmContext::dispatch_cooperative` refuses unsupported
+/// agents, invalid geometry, and over-resident grids before touching any queue. Mutation: skip the
+/// `requested_blocks > u64::from(max_blocks)` guard in `dispatch_cooperative`; the `641` grid is
+/// no longer refused as `CooperativeExceedsCoResidency`.
+#[test]
+fn rocm_dispatch_cooperative_refuses_over_resident_and_unsupported_before_queue() {
+    let session = fake_hsa::FakeSession::start(fake_hsa::CopyPlan::Deferred { polls: 0 }, []);
+    let mut ctx = session.context(MemoryDomain::Host);
+    let schema = [poot_codegen::ArgSchema::new(
+        ElementKind::I32,
+        poot_target::ArgAccess::Write,
+    )];
+    let kernel = KernelHandle::for_test(0x1234, 16, 0, 0, &schema);
+    let buf = ctx
+        .allocate(BufferRole::Output, BufferStorage::i32(), 4)
+        .expect("alloc");
+    let kernarg = ctx
+        .bind_kernarg(&kernel, &[KernargSlot::at_base(&buf, 4)])
+        .expect("bind kernarg");
+
+    let (cus, blocks_per_cu) = ctx
+        .cooperative_occupancy(&kernel, [64, 1, 1])
+        .expect("fake gfx1151 supports cooperative queues");
+    assert_eq!((cus, blocks_per_cu), (40, 16));
+    let over = cus * blocks_per_cu + 1;
+
+    let refused = ctx.dispatch_cooperative(
+        &kernel,
+        &kernarg,
+        &[ElementKind::I32],
+        [over, 1, 1],
+        [64, 1, 1],
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(RocmError::CooperativeExceedsCoResidency {
+                requested_blocks: 641,
+                max_blocks: 640,
+                compute_units: 40,
+                blocks_per_cu: 16,
+            })
+        ),
+        "expected CooperativeExceedsCoResidency, got {refused:?}"
+    );
+    assert!(
+        ctx.cooperative_queue.get().is_null(),
+        "over-resident refusal must happen before any cooperative queue is created"
+    );
+
+    let zero_axis = ctx.dispatch_cooperative(
+        &kernel,
+        &kernarg,
+        &[ElementKind::I32],
+        [0, 1, 1],
+        [64, 1, 1],
+    );
+    assert!(matches!(
+        zero_axis,
+        Err(RocmError::CooperativeInvalidGeometry { .. })
+    ));
+
+    ctx.cooperative_queues = false;
+    assert_eq!(
+        ctx.device_caps().cooperative_launch,
+        poot_target::CooperativeLaunch::Unsupported
+    );
+    let unsupported = ctx.dispatch_cooperative(
+        &kernel,
+        &kernarg,
+        &[ElementKind::I32],
+        [1, 1, 1],
+        [64, 1, 1],
+    );
+    assert!(matches!(
+        unsupported,
+        Err(RocmError::CooperativeUnsupported)
+    ));
 }
