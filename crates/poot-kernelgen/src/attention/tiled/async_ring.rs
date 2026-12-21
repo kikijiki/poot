@@ -15,7 +15,7 @@ use super::{
     emit_stage_and_score_keys, emit_stage_value_chunk, f32c, op, product, product_offset, rescale,
     resolve_candidate, running_max, select, un, uu,
 };
-use crate::attention::{AttentionSpec, count, emit_score};
+use crate::attention::{AttentionSink, AttentionSpec, count, emit_score};
 use crate::data_movement::Cfg;
 use crate::emit::{Emit, bin, cu};
 use crate::helpers::elem;
@@ -31,7 +31,13 @@ pub(super) struct WarpSoftmaxState {
 impl WarpSoftmaxState {
     /// Initialize one `(m, l)` register pair per row owned by this lane in `gs` (`gs.rows` matches `go.rows`
     /// identically when `score.lanes_n == 1 && out.lanes_n == 1`).
-    pub(super) fn init(c: &mut Cfg, gs: &Geometry, tile: TileRows, sinks: Option<Local>) -> Self {
+    pub(super) fn init(
+        c: &mut Cfg,
+        gs: &Geometry,
+        tile: TileRows,
+        sink: AttentionSink,
+        sinks: Option<Local>,
+    ) -> Self {
         let rows = c.emit(|e| {
             let mut coords = Vec::new();
             let _ = gs.row_values(e, |_, row| {
@@ -48,10 +54,7 @@ impl WarpSoftmaxState {
                 Some(sinks_buf) => {
                     let logit = c.emit(|e| {
                         let h = tile.head(e, row);
-                        e.let_(
-                            Ty::F32,
-                            Rvalue::Use(crate::helpers::copy(elem(sinks_buf, h))),
-                        )
+                        sink.read(e, sinks_buf, h)
                     });
                     (op(logit), f32c(1.0))
                 }

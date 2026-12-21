@@ -621,7 +621,7 @@ fn the_fragment_selected_attention_validates_preconditions_and_verifies_ir() {
             64,
             (32, 16),
             kg::QOperand::Staged,
-            kg::AttentionSink::PerHead,
+            kg::AttentionSink::PerHead(kg::KvLane::F32),
         ),
         (
             12,

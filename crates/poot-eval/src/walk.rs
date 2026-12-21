@@ -11,8 +11,8 @@ use std::sync::Arc;
 use poot_graph_ir::TraceLimits;
 use poot_graph_ir::decompose::{Decomposition, decompose};
 use poot_graph_ir::{
-    Atom, ComputedConst, Eqn, Graph, OpClass, OpKind, OperandPrecision, ScanAttrs, TensorType,
-    ValueId, ValueTable,
+    Atom, ComputedConst, Eqn, Graph, OpClass, OpKind, OperandPrecision, ScanAttrs, ScanOutput,
+    TensorType, ValueId, ValueTable,
 };
 
 use crate::observer::{EvalObserver, Publication};
@@ -200,49 +200,78 @@ fn side_output_definition(g: &Graph, eqn: &Eqn) -> Option<Eqn> {
         }
         OpKind::SiblingContraction {
             kind,
+            prologue,
             output: output @ poot_graph_ir::SiblingOutput::Separate { epilogues },
             precision,
         } => {
             let sibling = index.checked_add(1)?;
             let siblings = output.siblings();
-            let head_ops = kind.head_operands(siblings);
-            let weight_range = kind.sibling_weight_range(siblings, sibling)?;
+            let pro_ops = poot_graph_ir::ContractionHead::prologue_operands(prologue.as_deref());
+            let head_ops = kind.head_operands_with_prologue(siblings, prologue.as_deref());
+            let weight_range =
+                kind.sibling_weight_range_with_prologue(siblings, sibling, prologue.as_deref())?;
             let extra_range = output.separate_extra_range(head_ops, sibling)?;
-            let mut inputs = Vec::with_capacity(2 + weight_range.len() + extra_range.len());
-            inputs.push(*producer.inputs.first()?);
-            if let Some(ids_pos) = kind.ids_operand(siblings) {
+            let mut inputs =
+                Vec::with_capacity(pro_ops + 1 + weight_range.len() + extra_range.len());
+            inputs.extend_from_slice(producer.inputs.get(..pro_ops)?);
+            if let Some(ids_pos) = kind.ids_operand_with_prologue(siblings, prologue.as_deref()) {
                 inputs.push(*producer.inputs.get(ids_pos)?);
             }
             inputs.extend_from_slice(producer.inputs.get(weight_range)?);
             inputs.extend_from_slice(producer.inputs.get(extra_range)?);
-            let op = match (kind, epilogues.get(sibling)?.as_ref()) {
-                (poot_graph_ir::SiblingKind::Dense { weight }, None) => OpKind::DenseContraction {
-                    weight: *weight,
-                    precision: *precision,
-                },
-                (poot_graph_ir::SiblingKind::Dense { weight }, Some(region)) => {
+            let op = match (kind, epilogues.get(sibling)?.as_ref(), prologue) {
+                (poot_graph_ir::SiblingKind::Dense { weight }, None, None) => {
+                    OpKind::DenseContraction {
+                        weight: *weight,
+                        precision: *precision,
+                    }
+                }
+                (poot_graph_ir::SiblingKind::Dense { weight }, None, Some(pro)) => {
                     OpKind::ContractionEpilogue {
                         head: poot_graph_ir::ContractionHead::Dense {
                             weight: *weight,
                             precision: *precision,
                         },
+                        prologue: Some(pro.clone()),
+                        region: poot_graph_ir::ContractionHead::identity_epilogue(),
+                    }
+                }
+                (poot_graph_ir::SiblingKind::Dense { weight }, Some(region), pro) => {
+                    OpKind::ContractionEpilogue {
+                        head: poot_graph_ir::ContractionHead::Dense {
+                            weight: *weight,
+                            precision: *precision,
+                        },
+                        prologue: pro.clone(),
                         region: region.clone(),
                     }
                 }
-                (poot_graph_ir::SiblingKind::Packed { descriptors }, None) => {
+                (poot_graph_ir::SiblingKind::Packed { descriptors }, None, None) => {
                     OpKind::PackedContraction {
                         descriptor: *descriptors.get(sibling)?,
                         rows: poot_graph_ir::ContractionRows::Blocks(1),
                         precision: *precision,
                     }
                 }
-                (poot_graph_ir::SiblingKind::Packed { descriptors }, Some(region)) => {
+                (poot_graph_ir::SiblingKind::Packed { descriptors }, None, Some(pro)) => {
                     OpKind::ContractionEpilogue {
                         head: poot_graph_ir::ContractionHead::Packed {
                             descriptor: *descriptors.get(sibling)?,
                             rows: poot_graph_ir::ContractionRows::Blocks(1),
                             precision: *precision,
                         },
+                        prologue: Some(pro.clone()),
+                        region: poot_graph_ir::ContractionHead::identity_epilogue(),
+                    }
+                }
+                (poot_graph_ir::SiblingKind::Packed { descriptors }, Some(region), pro) => {
+                    OpKind::ContractionEpilogue {
+                        head: poot_graph_ir::ContractionHead::Packed {
+                            descriptor: *descriptors.get(sibling)?,
+                            rows: poot_graph_ir::ContractionRows::Blocks(1),
+                            precision: *precision,
+                        },
+                        prologue: pro.clone(),
                         region: region.clone(),
                     }
                 }
@@ -251,6 +280,7 @@ fn side_output_definition(g: &Graph, eqn: &Eqn) -> Option<Eqn> {
                         descriptors,
                         experts,
                     },
+                    None,
                     None,
                 ) => OpKind::PackedContraction {
                     descriptor: *descriptors.get(sibling)?,
@@ -262,13 +292,31 @@ fn side_output_definition(g: &Graph, eqn: &Eqn) -> Option<Eqn> {
                         descriptors,
                         experts,
                     },
-                    Some(region),
+                    None,
+                    Some(pro),
                 ) => OpKind::ContractionEpilogue {
                     head: poot_graph_ir::ContractionHead::Packed {
                         descriptor: *descriptors.get(sibling)?,
                         rows: poot_graph_ir::ContractionRows::per_row(*experts),
                         precision: *precision,
                     },
+                    prologue: Some(pro.clone()),
+                    region: poot_graph_ir::ContractionHead::identity_epilogue(),
+                },
+                (
+                    poot_graph_ir::SiblingKind::PackedIndexed {
+                        descriptors,
+                        experts,
+                    },
+                    Some(region),
+                    pro,
+                ) => OpKind::ContractionEpilogue {
+                    head: poot_graph_ir::ContractionHead::Packed {
+                        descriptor: *descriptors.get(sibling)?,
+                        rows: poot_graph_ir::ContractionRows::per_row(*experts),
+                        precision: *precision,
+                    },
+                    prologue: pro.clone(),
                     region: region.clone(),
                 },
             };
@@ -279,6 +327,24 @@ fn side_output_definition(g: &Graph, eqn: &Eqn) -> Option<Eqn> {
                 layer: eqn.layer,
             })
         }
+        OpKind::StableRank(attrs) if index == 0 => {
+            let k = attrs.top_k?;
+            Some(Eqn {
+                op: OpKind::ArgTopK { k },
+                inputs: vec![Atom::Value(producer.out)],
+                out: eqn.out,
+                layer: eqn.layer,
+            })
+        }
+        OpKind::Scan(attrs) if index == 0 && attrs.output == ScanOutput::SplitY => Some(Eqn {
+            op: OpKind::Scan(ScanAttrs {
+                output: ScanOutput::StateOnly,
+                ..*attrs
+            }),
+            inputs: producer.inputs.clone(),
+            out: eqn.out,
+            layer: eqn.layer,
+        }),
         _ => None,
     }
 }
@@ -857,6 +923,10 @@ fn evaluate_scan(
             op: "scan",
             detail: error.to_string(),
         })?;
+    let packed_op = OpKind::Scan(ScanAttrs {
+        output: ScanOutput::Packed,
+        ..*attrs
+    });
     let sequence = attrs.family.sequence_operands();
     let state_at = attrs.family.operands() - 1;
     let mut state = operands[state_at].clone();
@@ -876,7 +946,7 @@ fn evaluate_scan(
             });
         }
         let decomposition = decompositions
-            .get(&eqn.op, window_types)
+            .get(&packed_op, window_types)
             .map_err(|source| EvalError::Decomposition {
                 eqn: eqn.out,
                 op: "scan",
@@ -889,11 +959,19 @@ fn evaluate_scan(
             })?;
         let packed = run_decomposition(&decomposition, window, idx, opts, decompositions)?;
         let len = end - start;
-        parts.push(packed.slice(2, 0, len)?);
+        if attrs.output != ScanOutput::StateOnly {
+            parts.push(packed.slice(2, 0, len)?);
+        }
         state = packed.slice(2, len, len + layout.state_rows)?;
     }
-    parts.push(state);
-    Value::concat(&parts.iter().collect::<Vec<_>>(), 2)
+    match attrs.output {
+        ScanOutput::Packed => {
+            parts.push(state);
+            Value::concat(&parts.iter().collect::<Vec<_>>(), 2)
+        }
+        ScanOutput::SplitY => Value::concat(&parts.iter().collect::<Vec<_>>(), 2),
+        ScanOutput::StateOnly => Ok(state),
+    }
 }
 
 /// `error`, raised inside `composite`'s decomposition, with every equation or value id it carries

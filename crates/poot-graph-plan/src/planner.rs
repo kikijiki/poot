@@ -238,7 +238,7 @@ mod block_top_k;
 mod cast;
 mod choice;
 mod elementwise;
-mod gemv_geometry;
+pub(crate) mod gemv_geometry;
 mod matmul;
 mod moe;
 mod movement;
@@ -692,10 +692,14 @@ fn plan_eqn_policy(
             ) => crate::predicates::attention_watchdog_work(&run.spec, caps),
             _ => None,
         };
-        // An in-place movement (a donated update's window, a paged row scatter) writes only the units it
-        // launches over, never the whole output it lands in: it weighs what it writes.
+        // An in-place movement (a donated update's window, a paged row scatter) or a multi-arm
+        // post-projection row kernel writes only the units it launches over, never the whole state
+        // buffer it lands in: it weighs what it launches.
         let in_place_work = match &planned.choice {
             KernelChoice::Generated(KernelRequest::Movement(spec)) if spec.op.writes_in_place() => {
+                Some(dispatches.launched_threads())
+            }
+            KernelChoice::Generated(KernelRequest::Row(RowSpec::FusedArms(_))) => {
                 Some(dispatches.launched_threads())
             }
             _ => None,
@@ -848,14 +852,14 @@ pub(crate) fn operand_demand(g: GraphTables<'_>, eqn: &Eqn, position: usize) -> 
         elementwise_ops!() => elementwise::layout_demand(g, eqn, *value),
         movement_ops!() => movement::layout_demand(g, eqn, *value),
         moe_ops!() => moe::layout_demand(eqn, position, *value),
-        // These read their operands flat: a contraction, an attention, a scan, a selection, a cast, a sampler,
-        // a packed payload and a side output's region.
-        packed_ops!()
-        | imported_ops!()
-        | matmul_ops!()
+        packed_ops!() => packed::layout_demand(g, eqn, position, *value),
+        imported_ops!() => packed_dequant::layout_demand(g, eqn, position, *value),
+        sibling_ops!() => sibling::layout_demand(g, eqn, position, *value),
+        // These read their operands flat: a matmul, an attention, a scan, a selection, a cast, a sampler,
+        // and a side output's region.
+        matmul_ops!()
         | attention_ops!()
         | scan_ops!()
-        | sibling_ops!()
         | block_top_k_ops!()
         | stable_rank_ops!()
         | cast_ops!()

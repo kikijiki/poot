@@ -1,23 +1,52 @@
 //! Planning for [`OpKind::SiblingContraction`] (`ContractionSpec::SiblingGemv`, POOT-1756).
 
 use super::gemv_geometry::{
-    GemvSite, NO_GEOMETRY, dense_sibling_combined_launch, dense_sibling_separate_launch,
-    packed_sibling_combined_geometry, packed_sibling_separate_geometry,
+    GemvSite, NO_GEOMETRY, build_gemv_prologue, dense_sibling_combined_launch,
+    dense_sibling_separate_launch, packed_sibling_combined_geometry,
+    packed_sibling_separate_geometry,
 };
 use super::{
-    Atom, Capability, ContractionSpec, DType, KernelRequest, OpKind, PlanError, Planned, kg, matmul,
+    Atom, Capability, ContractionHead, ContractionSpec, DType, Eqn, KernelRequest, OpKind,
+    PlanError, Planned, ValueId, kg, matmul,
 };
 use crate::device_validation::ResourceRefusal;
 use crate::packed_block_float::{
     PACKED_LOWERING, PackedKernelOpKind, admit_packed, check_source_addressable,
 };
-use crate::planner::{PlanCtx, StorageDtypes, finalize};
+use crate::planner::{GraphTables, PlanCtx, StorageDtypes, finalize};
+use crate::predicates::LayoutDemand;
 use crate::storage_analysis::dense_contraction_weight_storage;
 use crate::types::{StorageKind, ValueStorage};
 use poot_graph_ir::{
     ActivationQuant, OperandPrecision, SiblingKind, SiblingOutput, q8_1_row_words,
 };
 use poot_target::{Backend, DeviceCaps};
+
+/// Layout demand for [`OpKind::SiblingContraction`]:
+/// - prologue F32 leaves read through arbitrary views;
+/// - operand 0 (`activation`) of an exact `PackedIndexed` `Combined` sibling contraction admits a
+///   2-D stride-0 broadcast view (`strides == [0, 1]`, `offset == 0`);
+/// - all other operands read flat.
+pub(super) fn layout_demand(
+    g: GraphTables<'_>,
+    eqn: &Eqn,
+    position: usize,
+    value: ValueId,
+) -> LayoutDemand {
+    match &eqn.op {
+        OpKind::SiblingContraction {
+            prologue: Some(pro),
+            ..
+        } if position < pro.n_inputs && g.aval(value).dtype == DType::F32 => LayoutDemand::Any,
+        OpKind::SiblingContraction {
+            kind: SiblingKind::PackedIndexed { .. },
+            prologue: None,
+            output: SiblingOutput::Combined { .. },
+            precision: OperandPrecision::Exact,
+        } if position == 0 => LayoutDemand::RowBroadcastOrDense,
+        _ => LayoutDemand::Dense,
+    }
+}
 
 /// `SiblingContraction` produces F32 outputs and reads no E4M3FN value.
 pub(super) fn admits_dtypes(dtypes: StorageDtypes) -> Result<(), Capability> {
@@ -40,6 +69,7 @@ pub(super) fn plan(
     let site = ctx.site(backend);
     let OpKind::SiblingContraction {
         kind,
+        prologue,
         output,
         precision,
     } = &eqn.op
@@ -50,12 +80,18 @@ pub(super) fn plan(
         precision,
         OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1)
     ) {
+        if prologue.is_some() {
+            return Err(site.refuse(Capability::DtypeLowering));
+        }
         return plan_q8_1(ctx, kind, output, backend, caps);
     }
     if !precision.is_exact() {
         return Err(site.refuse(Capability::DtypeLowering));
     }
     let is_indexed = matches!(kind, SiblingKind::PackedIndexed { .. });
+    if is_indexed && prologue.is_some() {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
     if is_indexed && matches!(output, SiblingOutput::Separate { .. }) {
         return Err(
             site.refuse(Capability::KernelGen(kg::KernelGenError::Unsupported {
@@ -88,46 +124,101 @@ pub(super) fn plan(
         }
         1
     };
-    let Some(Atom::Value(activation)) = eqn.inputs.first() else {
-        return Err(site.refuse(Capability::DtypeLowering));
-    };
-    let act_aval = g.aval(*activation);
-    if act_aval.dtype != DType::F32 {
-        return Err(site.refuse(Capability::DtypeLowering));
-    }
-    let Some(&k) = act_aval.shape.last() else {
-        return Err(site.refuse(Capability::DtypeLowering));
-    };
-    let act_numel = act_aval
-        .shape
-        .iter()
-        .copied()
-        .try_fold(1usize, usize::checked_mul)
-        .ok_or_else(|| {
-            site.refuse(Capability::ElementCountOverflow {
-                shape: act_aval.shape.clone(),
-            })
-        })?;
-    if is_indexed {
-        if act_aval.shape.as_slice() != [m_rows, k] || k == 0 {
-            return Err(
-                site.refuse(Capability::KernelGen(kg::KernelGenError::Unsupported {
-                    request: "sibling_gemv",
-                    reason: "an indexed packed sibling contraction requires rank-2 [M, K] activation",
-                })),
-            );
-        }
-    } else if act_aval.shape.len() < 2 || k == 0 || act_numel != k {
-        return Err(
-            site.refuse(Capability::KernelGen(kg::KernelGenError::Unsupported {
-                request: "sibling_gemv",
-                reason: "a sibling contraction requires an M == 1 activation vector",
-            })),
-        );
-    }
-
+    let pro_ops = ContractionHead::prologue_operands(prologue.as_deref());
     let siblings = output.siblings();
-    let head_ops = kind.head_operands(siblings);
+    let head_ops = kind.head_operands_with_prologue(siblings, prologue.as_deref());
+    let (k, act_max_len, broadcast_activation) = match prologue.as_deref() {
+        Some(pro) => {
+            let k = match kind {
+                SiblingKind::Dense { .. } => {
+                    let Some(Atom::Value(w0)) = eqn.inputs.get(pro_ops) else {
+                        return Err(site.refuse(Capability::DtypeLowering));
+                    };
+                    let &[_, k] = g.aval(*w0).shape.as_slice() else {
+                        return Err(site.refuse(Capability::DtypeLowering));
+                    };
+                    k
+                }
+                SiblingKind::Packed { descriptors }
+                | SiblingKind::PackedIndexed { descriptors, .. } => descriptors
+                    .first()
+                    .map(|d| d.shape()[1])
+                    .ok_or_else(|| site.refuse(Capability::DtypeLowering))?,
+            };
+            if k == 0 {
+                return Err(site.refuse(Capability::DtypeLowering));
+            }
+            let max_pro_leaf: u64 = eqn
+                .inputs
+                .iter()
+                .take(pro.n_inputs)
+                .filter_map(|atom| match atom {
+                    Atom::Value(id) => Some(
+                        g.aval(*id)
+                            .shape
+                            .iter()
+                            .map(|&d| d as u64)
+                            .fold(1u64, u64::saturating_mul),
+                    ),
+                    Atom::Lit(_) => None,
+                })
+                .max()
+                .unwrap_or(k as u64);
+            (k, max_pro_leaf.max(k as u64), false)
+        }
+        None => {
+            let Some(Atom::Value(activation)) = eqn.inputs.first() else {
+                return Err(site.refuse(Capability::DtypeLowering));
+            };
+            let act_aval = g.aval(*activation);
+            if act_aval.dtype != DType::F32 {
+                return Err(site.refuse(Capability::DtypeLowering));
+            }
+            let Some(&k) = act_aval.shape.last() else {
+                return Err(site.refuse(Capability::DtypeLowering));
+            };
+            let act_numel = act_aval
+                .shape
+                .iter()
+                .copied()
+                .try_fold(1usize, usize::checked_mul)
+                .ok_or_else(|| {
+                    site.refuse(Capability::ElementCountOverflow {
+                        shape: act_aval.shape.clone(),
+                    })
+                })?;
+            if is_indexed {
+                if act_aval.shape.as_slice() != [m_rows, k] || k == 0 {
+                    return Err(
+                        site.refuse(Capability::KernelGen(kg::KernelGenError::Unsupported {
+                            request: "sibling_gemv",
+                            reason: "an indexed packed sibling contraction requires rank-2 [M, K] activation",
+                        })),
+                    );
+                }
+            } else if act_aval.shape.len() < 2 || k == 0 || act_numel != k {
+                return Err(
+                    site.refuse(Capability::KernelGen(kg::KernelGenError::Unsupported {
+                        request: "sibling_gemv",
+                        reason: "a sibling contraction requires an M == 1 activation vector",
+                    })),
+                );
+            }
+            let broadcast = is_indexed
+                && m_rows > 1
+                && ctx
+                    .views
+                    .get(activation)
+                    .is_some_and(|view| view.layout.strides.first().copied() == Some(0));
+            let act_len = if broadcast {
+                k as u64
+            } else {
+                act_numel as u64
+            };
+            (k, act_len, broadcast)
+        }
+    };
+
     let (weights, ns, weight_max_len): (kg::SiblingGemvWeights, Vec<usize>, u64) = match kind {
         SiblingKind::Dense { weight: dtype } => {
             let storage_kind = match dtype {
@@ -139,7 +230,7 @@ pub(super) fn plan(
             let mut ns = Vec::with_capacity(siblings);
             let mut max_len = 0u64;
             for s in 0..siblings {
-                let Some(Atom::Value(w_id)) = eqn.inputs.get(1 + s) else {
+                let Some(Atom::Value(w_id)) = eqn.inputs.get(pro_ops + s) else {
                     return Err(site.refuse(Capability::DtypeLowering));
                 };
                 let &[n_s, k_s] = g.aval(*w_id).shape.as_slice() else {
@@ -196,7 +287,7 @@ pub(super) fn plan(
                 return Err(site.refuse(Capability::DtypeLowering));
             }
             let ids_pos = kind
-                .ids_operand(siblings)
+                .ids_operand_with_prologue(siblings, prologue.as_deref())
                 .ok_or_else(|| site.refuse(Capability::DtypeLowering))?;
             let Some(Atom::Value(ids_val)) = eqn.inputs.get(ids_pos) else {
                 return Err(site.refuse(Capability::IndexOperand));
@@ -244,6 +335,7 @@ pub(super) fn plan(
                     format,
                     experts: *experts,
                     m: m_rows,
+                    broadcast_activation,
                 },
                 ns,
                 max_len,
@@ -378,11 +470,26 @@ pub(super) fn plan(
         }
     };
 
+    let kg_prologue = match (prologue.as_deref(), schedule) {
+        (Some(pro), kg::Schedule::Gemv { width, .. }) => Some(Box::new(build_gemv_prologue(
+            site,
+            ctx,
+            pro,
+            k,
+            width as usize,
+            backend,
+            caps,
+        )?)),
+        (Some(_), _) => return Err(site.refuse(Capability::DtypeLowering)),
+        (None, _) => None,
+    };
+
     let spec = kg::SiblingGemvSpec {
         weights,
         mode,
         schedule,
         k,
+        prologue: kg_prologue,
     };
     let extra_max_len: u64 = eqn
         .inputs
@@ -407,7 +514,7 @@ pub(super) fn plan(
         .unwrap_or(0);
     let meta_len = spec.metadata().len() as u64;
     let longest = [
-        act_numel as u64,
+        act_max_len,
         m_rows as u64,
         weight_max_len,
         extra_max_len,

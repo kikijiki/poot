@@ -37,9 +37,12 @@ mod operand_precision;
 mod packed;
 mod packed_bind;
 mod pool;
+mod prologue;
 mod quantize_activations;
 mod range_check;
 mod routed_experts;
+mod row_sink;
+mod scan_split;
 mod selection;
 mod sharding;
 mod sibling;
@@ -58,6 +61,7 @@ pub(crate) fn with_eqns(g: &Graph, eqns: Vec<Eqn>) -> Result<Graph, EditError> {
 
 pub(crate) use attention_match::canonicalize_with_declines;
 pub(crate) use budget::GraphBudget;
+pub(crate) use dtype_widen::fold_narrow_attention_sinks;
 pub(crate) use fuse::fuse_contraction_epilogues;
 pub(crate) use group_expert_rows::{choose_grouped_block, group_expert_rows};
 pub(crate) use guard_witness::first_unobserved_clamp;
@@ -75,9 +79,12 @@ pub(crate) use packed::{recognize_packed_contractions, recognize_packed_row_gath
 pub use packed_bind::{PackedBindError, WeightFormats, bind_packed_weights};
 pub use pool::{EXPERT_POOL, EXPERT_POOL_MAP, PoolSite, PooledWeight, routed_step_demand};
 pub(crate) use pool::{PoolError, pool_experts};
+pub(crate) use prologue::fuse_contraction_prologues;
 pub(crate) use quantize_activations::{quantize_activations, quantize_activations_in_edit};
 pub(crate) use range_check::check_f16_ranges;
-pub(crate) use selection::form_selection;
+pub(crate) use row_sink::fuse_row_rotary_sinks;
+pub(crate) use scan_split::optimize_scans;
+pub(crate) use selection::{form_selection, fuse_stable_rank_top_k};
 pub(crate) use sharding::expand_ranks;
 pub use sharding::{ShardRule, shard};
 pub(crate) use sibling::fuse_sibling_contractions;

@@ -437,7 +437,7 @@ fn a_sink_joins_the_softmax_and_no_value_sum() {
     let decode = with_lanes(
         kg::AttentionSpec {
             kv: poot_kernelgen::KvLane::F32,
-            sink: kg::AttentionSink::PerHead,
+            sink: kg::AttentionSink::PerHead(kg::KvLane::F32),
             ..spec(2, 4, 2, 1, 13, 8)
         },
         64,
@@ -459,7 +459,7 @@ fn a_sink_joins_the_softmax_and_no_value_sum() {
 
     let prefill = kg::AttentionSpec {
         kv: poot_kernelgen::KvLane::F32,
-        sink: kg::AttentionSink::PerHead,
+        sink: kg::AttentionSink::PerHead(kg::KvLane::F32),
         ..spec(1, 4, 2, 6, 6, 8)
     };
     let operands = Operands::new(&prefill, additive_mask(1, 6, 6, None)).with_sinks(4);
@@ -473,7 +473,7 @@ fn a_sink_joins_the_softmax_and_no_value_sum() {
 fn a_sink_row_with_no_visible_key_is_zero() {
     let sunk = kg::AttentionSpec {
         kv: poot_kernelgen::KvLane::F32,
-        sink: kg::AttentionSink::PerHead,
+        sink: kg::AttentionSink::PerHead(kg::KvLane::F32),
         ..spec(2, 2, 1, 1, 6, 8)
     };
     let operands = Operands::new(&sunk, additive_mask(2, 1, 6, Some(&[0, 6]))).with_sinks(2);
@@ -914,7 +914,7 @@ fn split_kv_decode_matches_the_reference() {
 fn a_sink_under_split_kv_is_counted_once() {
     let base = kg::AttentionSpec {
         kv: poot_kernelgen::KvLane::F32,
-        sink: kg::AttentionSink::PerHead,
+        sink: kg::AttentionSink::PerHead(kg::KvLane::F32),
         ..with_lanes(spec(2, 3, 1, 1, 41, 8), LANES)
     };
     let split = with_splits(base, LANES, 4);
@@ -1693,7 +1693,7 @@ fn matrix_cell(
             kg::KeyBound::Static
         },
         sink: if variant.sink {
-            kg::AttentionSink::PerHead
+            kg::AttentionSink::PerHead(kg::KvLane::F32)
         } else {
             kg::AttentionSink::Absent
         },
@@ -2174,7 +2174,7 @@ fn a_tiled_prefill_into_a_cache_never_reads_a_key_no_row_sees() {
 fn a_tiled_sink_and_softcap_match_the_reference() {
     let l = 11;
     let base = kg::AttentionSpec {
-        sink: kg::AttentionSink::PerHead,
+        sink: kg::AttentionSink::PerHead(kg::KvLane::F32),
         score: kg::ScoreTransform::ScaleSoftcap {
             scale_bits: 0.7f32.to_bits(),
             cap_bits: 1.5f32.to_bits(),

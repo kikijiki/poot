@@ -1057,7 +1057,7 @@ fn a_state_window_commits_from_its_offset_on_wgpu() {
 }
 
 /// SC-008: a prefill fixture whose dispatch count exceeds one submit's budget (the dispatch bound of
-/// `poot_executor::FlushPolicy`; a 64-layer model crosses it on dispatch count alone, cheaper to build than
+/// `poot_executor::FlushPolicy`; a 96-layer model crosses it on dispatch count alone, cheaper to build than
 /// crossing the work bound by growing the prompt - the CPU oracle below evaluates the raw, unfused
 /// graph, so a longer prompt costs it quadratically) splits into several real `submit_cached` calls,
 /// and its output still matches the CPU oracle (the split is a host-side batching detail, never a
@@ -1073,7 +1073,7 @@ fn many_layer_prefill_splits_submits_by_dispatch_count_and_matches_the_oracle() 
     // independent of per-dispatch size, and each layer contributes a roughly fixed equation count -
     // cheaper to cross than the work bound by growing `n` (the CPU oracle below evaluates the raw,
     // unfused graph, so its cost would grow with any larger prompt length).
-    let cfg = dense().dims(16, 32, 64);
+    let cfg = dense().dims(16, 32, 96);
     let n = 8;
     let cap = n;
     let prefill_g = prefill_graph(&cfg, n, cap);

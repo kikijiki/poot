@@ -4,11 +4,356 @@
 use super::{
     Atom, DType, EditError, ElementwiseBinOp, ElementwiseUnOp, Eqn, FUSABLE_FLOAT_UNARY_OPS, Graph,
     HashMap, HashSet, OpKind, RedOp, Scalar, Storage, TensorType, ValueId, ValueMeta, ValueTable,
-    collapse_reshape_chains, dce, epilogue_head, is_fusable, with_eqns,
+    broadcasts_to, collapse_reshape_chains, dce, epilogue_head, is_fusable, is_row_candidate,
+    with_eqns,
 };
 
-fn shape_numel(shape: &[usize]) -> usize {
+pub(super) fn shape_numel(shape: &[usize]) -> usize {
     shape.iter().product()
+}
+
+fn non_unit_dims_eq(a: &[usize], b: &[usize]) -> bool {
+    a.iter()
+        .copied()
+        .filter(|&d| d != 1)
+        .eq(b.iter().copied().filter(|&d| d != 1))
+}
+
+/// Target shape for an external F32 operand `ext` of shape `ext_shape` used by a trailing scalar
+/// pointwise step at `cur_shape` after a `keepdim=false` last-axis reduction whose leading shape is
+/// `reduce_lead` (`kd_shape == reduce_lead ++ [1]`).
+///
+/// Returns `None` if `ext` cannot be aligned with exact broadcast semantics, `Some(None)` if `ext`
+/// already broadcasts identically into `kd_shape` without a `Reshape`, or `Some(Some(shape))` for
+/// the equal-numel `Reshape` shape that aligns `ext` into `kd_shape` with `col_stride == 0`.
+fn trailing_scalar_ext_shape(
+    ext_shape: &[usize],
+    cur_shape: &[usize],
+    reduce_lead: &[usize],
+    kd_shape: &[usize],
+) -> Option<Option<Vec<usize>>> {
+    if !broadcasts_to(ext_shape, cur_shape) {
+        return None;
+    }
+    let ext_numel = shape_numel(ext_shape);
+    if ext_numel == 0 {
+        return None;
+    }
+    if ext_numel == 1 {
+        return if ext_shape.len() <= kd_shape.len() {
+            Some(None)
+        } else {
+            Some(Some(vec![1]))
+        };
+    }
+    if cur_shape == reduce_lead {
+        let mut target = ext_shape.to_vec();
+        target.push(1);
+        return Some(Some(target));
+    }
+    if ext_numel == shape_numel(cur_shape) {
+        return if ext_shape == kd_shape {
+            Some(None)
+        } else {
+            Some(Some(kd_shape.to_vec()))
+        };
+    }
+    None
+}
+
+/// Canonicalize fusable last-axis F32 `Reduce { keepdim: false }` into
+/// `Reshape(L, Reduce { keepdim: true })`, and hoist the trailing `Reshape` below any single-use
+/// unpinned trailing scalar pointwise chain (including across single-use equal-numel `Reshape`
+/// boundaries and absorbing external shape-`L` operands such as residual or shared-expert adds via
+/// zero-dispatch `[.., 1]` reshapes), so `fuse` admits `mean_streams`, `router::by_slot`,
+/// `group_eligible`, `hash_routes`, and MoE combine + residual add into `OpKind::FusedRow`.
+/// Standalone `Reduce` equations with neither a fusable producer nor a fusable trailing scalar
+/// consumer are left untouched.
+pub(super) fn canonicalize_keepdim_false_reduces(g: &Graph) -> Result<Graph, EditError> {
+    let n_vals = g.values().len();
+    let mut producer: ValueTable<Option<usize>> = ValueTable::filled(n_vals, None);
+    let mut readers: ValueTable<Vec<usize>> = ValueTable::filled(n_vals, Vec::new());
+    let mut strided_views: HashSet<ValueId> = HashSet::new();
+    for (e, eqn) in g.eqns().iter().enumerate() {
+        producer[eqn.out] = Some(e);
+        let is_expanding_bcast = matches!(eqn.op, OpKind::Broadcast { .. })
+            && matches!(eqn.inputs.as_slice(), [Atom::Value(src)]
+                if shape_numel(&g.aval(*src).shape) != shape_numel(&g.aval(eqn.out).shape));
+        if matches!(eqn.op, OpKind::Transpose { .. } | OpKind::Slice { .. }) || is_expanding_bcast {
+            strided_views.insert(eqn.out);
+        }
+        for o in &eqn.inputs {
+            if let Atom::Value(v) = o
+                && readers[*v].last() != Some(&e)
+            {
+                readers[*v].push(e);
+            }
+        }
+    }
+    let pinned: HashSet<ValueId> = g.pinned_values().collect();
+    let mut out = g.edit();
+    let mut replacements: HashMap<usize, Vec<Eqn>> = HashMap::new();
+    let mut claimed: HashSet<usize> = HashSet::new();
+
+    for (idx, eqn) in g.eqns().iter().enumerate() {
+        if claimed.contains(&idx) {
+            continue;
+        }
+        let OpKind::Reduce {
+            op,
+            axis,
+            keepdim: false,
+        } = eqn.op
+        else {
+            continue;
+        };
+        let Some(Atom::Value(input)) = eqn.inputs.first().copied() else {
+            continue;
+        };
+        let input_aval = g.aval(input);
+        let reduce_out_aval = g.aval(eqn.out);
+        if input_aval.dtype != DType::F32
+            || reduce_out_aval.dtype != DType::F32
+            || axis + 1 != input_aval.shape.len()
+        {
+            continue;
+        }
+        let has_producer = producer[input]
+            .is_some_and(|pe| !pinned.contains(&input) && is_row_candidate(g, &g.eqns()[pe]));
+        // Respect an explicit unpinned `Reshape` preserving the reduction's last axis directly over
+        // an unpinned fusable pointwise producer: callers place that reshape alias as a barrier to
+        // keep the reduction serial (`ReduceLast`, `Unfused`) rather than parallel (`FusedRow`,
+        // `Reassociating`).
+        let explicit_serial_barrier = !has_producer
+            && producer[input].is_some_and(|pe| {
+                !pinned.contains(&input)
+                    && matches!(g.eqns()[pe].op, OpKind::Reshape { .. })
+                    && matches!(g.eqns()[pe].inputs.as_slice(), [Atom::Value(src)]
+                        if !pinned.contains(src)
+                            && g.aval(*src).shape.last() == input_aval.shape.last()
+                            && producer[*src].is_some_and(|spe| is_row_candidate(g, &g.eqns()[spe])))
+            });
+        if explicit_serial_barrier {
+            continue;
+        }
+        let Ok(kd_aval) = OpKind::Reduce {
+            op,
+            axis,
+            keepdim: true,
+        }
+        .infer(std::slice::from_ref(input_aval)) else {
+            continue;
+        };
+        let reduce_lead = &reduce_out_aval.shape;
+        let reduce_numel = shape_numel(reduce_lead);
+        if reduce_numel == 0 {
+            continue;
+        }
+
+        let committed_before = out.values().len();
+        let reduce_kd_id = out.push_value(ValueMeta::new(kd_aval.clone(), Storage::Device, None));
+        let reduce_kd_eqn = Eqn {
+            op: OpKind::Reduce {
+                op,
+                axis,
+                keepdim: true,
+            },
+            inputs: eqn.inputs.clone(),
+            out: reduce_kd_id,
+            layer: eqn.layer,
+        };
+        let mut chain_steps: Vec<(usize, Vec<Eqn>)> = vec![(idx, vec![reduce_kd_eqn])];
+        let mut dropped_reshapes: Vec<usize> = Vec::new();
+        let mut pending_reshapes: Vec<usize> = Vec::new();
+        let mut absorbed_pointwise = 0usize;
+
+        let mut cur_orig_out = eqn.out;
+        let mut cur_shape = reduce_lead.clone();
+        let mut cur_kd_id = reduce_kd_id;
+        let mut last_committed_orig_out = eqn.out;
+        let mut last_committed_kd_id = reduce_kd_id;
+        let mut last_committed_layer = eqn.layer;
+
+        let allow_ext_or_reshape = has_producer || reduce_numel > 1;
+        while readers[cur_orig_out].len() == 1 && !pinned.contains(&cur_orig_out) {
+            let c_idx = readers[cur_orig_out][0];
+            if claimed.contains(&c_idx) {
+                break;
+            }
+            let c_eqn = &g.eqns()[c_idx];
+            if allow_ext_or_reshape
+                && matches!(c_eqn.op, OpKind::Reshape { .. })
+                && matches!(c_eqn.inputs.as_slice(), [Atom::Value(src)] if *src == cur_orig_out)
+                && g.aval(c_eqn.out).dtype == DType::F32
+                && shape_numel(&g.aval(c_eqn.out).shape) == reduce_numel
+            {
+                pending_reshapes.push(c_idx);
+                cur_orig_out = c_eqn.out;
+                cur_shape = g.aval(c_eqn.out).shape.clone();
+                continue;
+            }
+            if !is_fusable(g, c_eqn)
+                || matches!(c_eqn.op, OpKind::Select)
+                || g.aval(c_eqn.out).dtype != DType::F32
+                || g.aval(c_eqn.out).shape != cur_shape
+            {
+                break;
+            }
+            if !allow_ext_or_reshape
+                && !c_eqn.inputs.iter().all(|op| {
+                    matches!(op, Atom::Lit(_)) || matches!(op, Atom::Value(v) if *v == cur_orig_out)
+                })
+            {
+                break;
+            }
+
+            let step_vals_before = out.values().len();
+            let mut pre_reshapes: Vec<Eqn> = Vec::new();
+            let mut ext_reshaped: HashMap<ValueId, ValueId> = HashMap::new();
+            let mut new_inputs: Vec<Atom> = Vec::with_capacity(c_eqn.inputs.len());
+            let mut op_types: Vec<TensorType> = Vec::with_capacity(c_eqn.inputs.len());
+            let mut ok = true;
+
+            for operand in &c_eqn.inputs {
+                match operand {
+                    Atom::Lit(s) => {
+                        new_inputs.push(Atom::Lit(*s));
+                        op_types.push(s.ty());
+                    }
+                    Atom::Value(v) if *v == cur_orig_out => {
+                        new_inputs.push(Atom::Value(cur_kd_id));
+                        op_types.push(kd_aval.clone());
+                    }
+                    Atom::Value(ext) => {
+                        let ext_aval = g.aval(*ext);
+                        if ext_aval.dtype != DType::F32 {
+                            ok = false;
+                            break;
+                        }
+                        if let Some(&cached) = ext_reshaped.get(ext) {
+                            new_inputs.push(Atom::Value(cached));
+                            op_types.push(out.values()[cached].aval.clone());
+                            continue;
+                        }
+                        let Some(target_shape) = trailing_scalar_ext_shape(
+                            &ext_aval.shape,
+                            &cur_shape,
+                            reduce_lead,
+                            &kd_aval.shape,
+                        ) else {
+                            ok = false;
+                            break;
+                        };
+                        match target_shape {
+                            None => {
+                                new_inputs.push(Atom::Value(*ext));
+                                op_types.push(ext_aval.clone());
+                            }
+                            Some(shape) => {
+                                if strided_views.contains(ext)
+                                    && !non_unit_dims_eq(&ext_aval.shape, &shape)
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                let r_op = OpKind::Reshape {
+                                    shape: shape.clone(),
+                                };
+                                let expected = TensorType::new(shape, DType::F32);
+                                if r_op.infer(std::slice::from_ref(ext_aval)).as_ref()
+                                    != Ok(&expected)
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                let r_id = out.push_value(ValueMeta::new(
+                                    expected.clone(),
+                                    Storage::Device,
+                                    None,
+                                ));
+                                pre_reshapes.push(Eqn {
+                                    op: r_op,
+                                    inputs: vec![Atom::Value(*ext)],
+                                    out: r_id,
+                                    layer: c_eqn.layer,
+                                });
+                                ext_reshaped.insert(*ext, r_id);
+                                new_inputs.push(Atom::Value(r_id));
+                                op_types.push(expected);
+                            }
+                        }
+                    }
+                }
+            }
+            if !ok || c_eqn.op.infer(&op_types).as_ref() != Ok(&kd_aval) {
+                out.truncate_values(step_vals_before);
+                break;
+            }
+            let next_kd = out.push_value(ValueMeta::new(kd_aval.clone(), Storage::Device, None));
+            pre_reshapes.push(Eqn {
+                op: c_eqn.op.clone(),
+                inputs: new_inputs,
+                out: next_kd,
+                layer: c_eqn.layer,
+            });
+            dropped_reshapes.append(&mut pending_reshapes);
+            chain_steps.push((c_idx, pre_reshapes));
+            absorbed_pointwise += 1;
+            last_committed_orig_out = c_eqn.out;
+            last_committed_kd_id = next_kd;
+            last_committed_layer = c_eqn.layer;
+            cur_orig_out = c_eqn.out;
+            cur_kd_id = next_kd;
+        }
+
+        if !has_producer && absorbed_pointwise == 0 {
+            out.truncate_values(committed_before);
+            continue;
+        }
+        let target_aval = g.aval(last_committed_orig_out);
+        let reshape_op = OpKind::Reshape {
+            shape: target_aval.shape.clone(),
+        };
+        if reshape_op.infer(std::slice::from_ref(&kd_aval)).as_ref() != Ok(target_aval) {
+            out.truncate_values(committed_before);
+            continue;
+        }
+        claimed.insert(idx);
+        for r_idx in dropped_reshapes {
+            claimed.insert(r_idx);
+            replacements.insert(r_idx, Vec::new());
+        }
+        let last_pos = chain_steps.len() - 1;
+        for (pos, (e_idx, mut eqns)) in chain_steps.into_iter().enumerate() {
+            claimed.insert(e_idx);
+            if pos == last_pos {
+                eqns.push(Eqn {
+                    op: reshape_op.clone(),
+                    inputs: vec![Atom::Value(last_committed_kd_id)],
+                    out: last_committed_orig_out,
+                    layer: last_committed_layer,
+                });
+            }
+            replacements.insert(e_idx, eqns);
+        }
+    }
+
+    if replacements.is_empty() {
+        return Ok(g.clone());
+    }
+    out.set_eqns(
+        g.eqns()
+            .iter()
+            .enumerate()
+            .flat_map(|(e_idx, eqn)| {
+                replacements
+                    .get(&e_idx)
+                    .cloned()
+                    .unwrap_or_else(|| vec![eqn.clone()])
+            })
+            .collect(),
+    );
+    out.commit()
 }
 
 fn is_fusable_in_values(values: &ValueTable<ValueMeta>, eqn: &Eqn) -> bool {
@@ -417,7 +762,10 @@ pub(super) fn pull_pointwise_across_equal_numel_views(
                                     best_view = Some((prio, s_p, anchor));
                                 }
                             }
-                        } else if let Some(&anchor) = anchor_of.get(v) {
+                        } else if !pinned.contains(v)
+                            && orig_uses.get(v).copied().unwrap_or(0) == 1
+                            && let Some(&anchor) = anchor_of.get(v)
+                        {
                             max_direct_prio =
                                 max_direct_prio.max(anchor.fuse_priority(orig_out_aval.dtype));
                         }
@@ -642,16 +990,22 @@ fn push_pointwise_across_equal_numel_views(g: &Graph) -> Result<Graph, EditError
         if s_p == s_c {
             continue;
         }
-        let feeds_fusable = consumers[v_view]
-            .iter()
-            .any(|&r| is_fusable(g, &g.eqns()[r]));
+        let tree_dtype = g.aval(tree_exit).dtype;
+        let feeds_fusable = consumers[v_view].iter().any(|&r| {
+            let r_eqn = &g.eqns()[r];
+            is_fusable(g, r_eqn)
+                || (tree_dtype == DType::F32
+                    && s_p.last() == Some(&1)
+                    && s_c.last().copied().unwrap_or(0) > 1
+                    && g.aval(r_eqn.out).dtype == DType::F32
+                    && matches!(r_eqn.op, OpKind::Reduce { axis, .. } if axis + 1 == s_c.len()))
+        });
         if !feeds_fusable {
             continue;
         }
         let Some(exit_idx) = producer[tree_exit] else {
             continue;
         };
-        let tree_dtype = g.aval(tree_exit).dtype;
         if claimed.contains(&exit_idx)
             || !is_equal_shape_pointwise_in_values(g.values(), &g.eqns()[exit_idx], false)
             || g.aval(g.eqns()[exit_idx].out).dtype != tree_dtype

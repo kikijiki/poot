@@ -1113,11 +1113,18 @@ impl Device for InterpDevice {
                         .collect();
                     let written = run_over_bytes(body, *workgroups, &bound)
                         .map_err(|e| InterpError(e.to_string()))?;
-                    let (out_buf, out_offset, _) =
-                        args.last().expect("a dispatch writes an output");
-                    let bytes = written.last().expect("the output");
-                    out_buf.region.bytes.lock().unwrap()[*out_offset..*out_offset + bytes.len()]
-                        .copy_from_slice(bytes);
+                    for ((out_buf, out_offset, _), (param, bytes)) in
+                        args.iter().zip(body.params().zip(&written))
+                    {
+                        if matches!(
+                            body.local_ty(param),
+                            poot_kernel_ir::Ty::Ref { mutable: true, .. }
+                        ) {
+                            out_buf.region.bytes.lock().unwrap()
+                                [*out_offset..*out_offset + bytes.len()]
+                                .copy_from_slice(bytes);
+                        }
+                    }
                 }
                 InterpOp::Copy { src, offset, dst } => {
                     let len = dst.elems * dst.storage.element().byte_width();

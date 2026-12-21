@@ -1,13 +1,14 @@
 //! Packed block-float / dense reader equation planning: the dense contraction (BF16 and F32 weights), the
 //! packed BF16 and E4M3FN row gathers, and the i8 pack/unpack pair.
 
+use super::gemv_geometry::build_gemv_prologue;
 use super::matmul::DenseTiledBody;
 use super::{
     Capability, ContractionHead, ContractionSpec, DType, Eqn, ImportedKernel, KernelRequest,
     OpKind, PlanError, Planned, ValueId, WeightLayout, kg, matmul, value_ids,
 };
 use crate::planner::{GraphTables, PlanCtx, StorageDtypes, finalize};
-use crate::predicates::dense_decode_gemv_in;
+use crate::predicates::{LayoutDemand, dense_decode_gemv_in};
 use crate::refusal::Site;
 use crate::storage_analysis::dense_contraction_weight_storage;
 use crate::types::{StorageKind, ValueStorage};
@@ -31,6 +32,26 @@ pub(super) fn admits_dtypes(op: &OpKind, dtypes: StorageDtypes) -> Result<(), Ca
         }
         _ => dtypes.refuse_unwired(),
     }
+}
+
+/// Layout demand for packed-reader ops: prologue F32 leaves read through arbitrary views; all other
+/// operands read flat.
+pub(super) fn layout_demand(
+    g: GraphTables<'_>,
+    eqn: &Eqn,
+    position: usize,
+    value: ValueId,
+) -> LayoutDemand {
+    if let OpKind::ContractionEpilogue {
+        prologue: Some(pro),
+        ..
+    } = &eqn.op
+        && position < pro.n_inputs
+        && g.aval(value).dtype == DType::F32
+    {
+        return LayoutDemand::Any;
+    }
+    LayoutDemand::Dense
 }
 
 /// The dense contractions, the ops whose activation may be stored in its fragment dtype (POOT-1448).
@@ -85,7 +106,13 @@ pub(super) fn dense_cost_shapes(
     let out_shape = &g.aval(eqn.out).shape;
     let out_numel: usize = out_shape.iter().product();
     let ids = value_ids(eqn);
-    let k = g.aval(ids[1]).shape[1];
+    let weight_pos = match &eqn.op {
+        OpKind::ContractionEpilogue { prologue, .. } => {
+            ContractionHead::prologue_operands(prologue.as_deref())
+        }
+        _ => 1,
+    };
+    let k = g.aval(ids[weight_pos]).shape[1];
     if let OpKind::GroupedDenseContraction { groups, .. } = eqn.op {
         return Some((
             kg::TiledShape {
@@ -122,8 +149,14 @@ pub(super) fn plan(
     let precision = eqn.op.operand_precision().unwrap_or_default();
     // The fragment dtype the activation is stored in, when the planner stored it narrow (POOT-1448): read as stored
     // by the tiled body, which needs native two-byte elements for it.
-    let activation_stored = match ids.first() {
-        Some(&activation) if is_dense_contraction(&eqn.op) => match g.aval(activation).dtype {
+    let activation_stored = match (&eqn.op, ids.first()) {
+        (
+            OpKind::ContractionEpilogue {
+                prologue: Some(_), ..
+            },
+            _,
+        ) => None,
+        (_, Some(&activation)) if is_dense_contraction(&eqn.op) => match g.aval(activation).dtype {
             DType::BF16 | DType::F16 if !caps.native_two_byte_floats => {
                 return Err(site.refuse(Capability::DtypeLowering));
             }
@@ -193,6 +226,7 @@ pub(super) fn plan(
                         k,
                         n,
                         epilogue: None,
+                        prologue: None,
                     },
                 )?
             } else {
@@ -215,6 +249,7 @@ pub(super) fn plan(
         // the epilogue to the head's f32 result before the store.
         OpKind::ContractionEpilogue {
             head: head @ ContractionHead::Dense { weight: dtype, .. },
+            prologue,
             region,
         } => {
             let storage = match dtype {
@@ -223,7 +258,8 @@ pub(super) fn plan(
                     .ok_or_else(|| site.refuse(Capability::DtypeLowering))?,
             };
             let weight = ValueStorage::new(storage).buffer_storage();
-            let k = shape(ids[1])[1];
+            let pro_ops = ContractionHead::prologue_operands(prologue.as_deref());
+            let k = shape(ids[pro_ops])[1];
             let n = out_shape[out_shape.len() - 1];
             let tiled = dense_tiled_shape(
                 precision,
@@ -234,20 +270,36 @@ pub(super) fn plan(
             // A narrowed read never takes the Gemv: it runs on a matrix unit or is refused (POOT-1476).
             let gemv = dense_decode_gemv_in(eqn, out_shape, out_numel, site.gemv_cols_pin(), caps)
                 .filter(|_| precision.is_exact());
-            let epilogue = matmul::epilogue_of(
-                site,
-                ctx,
-                head.operands(),
-                region,
-                // The tiled body stores a narrowed output into a buffer of native two-byte elements.
-                gemv.is_none() && caps.native_two_byte_floats,
-            )?;
+            let head_operands = head.operands_with_prologue(prologue.as_deref());
+            let epilogue = if prologue.is_some() && ContractionHead::is_identity_epilogue(region) {
+                None
+            } else {
+                Some(matmul::epilogue_of(
+                    site,
+                    ctx,
+                    head_operands,
+                    region,
+                    // The tiled body stores a narrowed output into a buffer of native two-byte elements.
+                    gemv.is_none() && caps.native_two_byte_floats,
+                )?)
+            };
             if let Some(launch) = gemv {
                 if activation_stored.is_some() {
                     return Err(site.refuse(Capability::DtypeLowering));
                 }
                 let schedule = launch.schedule(backend, k);
-                let epilogue = Some(epilogue);
+                let kg_prologue = match prologue.as_deref() {
+                    Some(pro) => Some(Box::new(build_gemv_prologue(
+                        site,
+                        ctx,
+                        pro,
+                        k,
+                        launch.width as usize,
+                        backend,
+                        caps,
+                    )?)),
+                    None => None,
+                };
                 dense_gemv(
                     site,
                     backend,
@@ -258,9 +310,13 @@ pub(super) fn plan(
                         k,
                         n,
                         epilogue,
+                        prologue: kg_prologue,
                     },
                 )?
             } else {
+                if prologue.is_some() {
+                    return Err(site.refuse(Capability::DtypeLowering));
+                }
                 matmul::dense_tiled_plan(
                     site,
                     backend,
@@ -268,7 +324,7 @@ pub(super) fn plan(
                     tiled,
                     DenseTiledBody {
                         weight: kg::DenseTiledWeight::Nk(weight),
-                        epilogue: Some(epilogue),
+                        epilogue,
                         precision,
                         activation_stored,
                     },
@@ -394,6 +450,7 @@ struct DenseGemv {
     k: usize,
     n: usize,
     epilogue: Option<kg::Epilogue>,
+    prologue: Option<Box<kg::GemvPrologue>>,
 }
 
 /// The dense decode GEMV over an `[N, K]` weight held in `weight` storage, with `epilogue` applied to each column's
@@ -411,6 +468,7 @@ fn dense_gemv(
         k,
         n,
         epilogue,
+        prologue,
     } = gemv;
     // The longest binding: the `[N, K]` weight counted in elements (at least its words), above the `K` activation,
     // the `N` output, an epilogue leaf of at most `N` and the two metadata words.
@@ -427,6 +485,7 @@ fn dense_gemv(
             k,
             n,
             epilogue,
+            prologue,
         }),
         backend,
         caps,

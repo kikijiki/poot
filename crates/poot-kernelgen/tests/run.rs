@@ -2333,6 +2333,7 @@ fn epilogue_bodies_compile_to_valid_spirv_and_nvptx() {
                 k: 8,
                 n: 5,
                 epilogue: Some(chain_epilogue(Ty::F32, &[1, 5])),
+                prologue: None,
             }),
         ),
     ];

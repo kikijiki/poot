@@ -377,6 +377,24 @@ fn equation_range(
                 .unwrap_or(IndexRange::I32),
             _ => IndexRange::I32,
         },
+        OpKind::SideOutput { index: 0, .. } => match inputs.first() {
+            Some(Atom::Value(id))
+                if defs[*id].is_some_and(|at| {
+                    matches!(
+                        &graph.eqns()[at].op,
+                        OpKind::StableRank(attrs) if attrs.top_k.is_some()
+                    )
+                }) =>
+            {
+                graph
+                    .aval(*id)
+                    .shape
+                    .last()
+                    .and_then(|&extent| IndexRange::below(extent))
+                    .unwrap_or(IndexRange::I32)
+            }
+            _ => IndexRange::I32,
+        },
         // The padded order holds rows and the sentinel `rows`; the tile words hold buckets `0..=experts`.
         OpKind::ExpertGroup { experts, .. } => match inputs.first() {
             Some(Atom::Value(id)) => graph

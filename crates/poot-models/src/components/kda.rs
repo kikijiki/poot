@@ -250,10 +250,7 @@ pub fn kda(
                 s_out: next_s,
                 ..
             } = b.scan(
-                ScanAttrs {
-                    family: ScanFamily::Kda,
-                    chunk: 1,
-                },
+                ScanAttrs::new(ScanFamily::Kda, 1),
                 &[at(q_f)?, at(k_f)?, at(v_f)?, at(g_f)?, at(beta_f)?, cur_s],
             )?;
             cur_s = next_s;
@@ -271,10 +268,7 @@ pub fn kda(
         let ScanResult {
             y: o, s_out: next, ..
         } = b.scan(
-            ScanAttrs {
-                family: ScanFamily::Kda,
-                chunk: 1,
-            },
+            ScanAttrs::new(ScanFamily::Kda, 1),
             &[
                 fold(q)?,
                 fold(k)?,

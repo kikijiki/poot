@@ -23,10 +23,10 @@ use crate::attention::{
 };
 use crate::block_top_k::{BlockTopKSpec, block_top_k_body};
 use crate::contraction::{
-    DenseTiledWeight, Epilogue, FragmentBlocks, FragmentOperand, GemvActivation, Schedule,
-    SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights, StagedWeight, TiledExtents, TiledRead,
-    dense_contraction, dense_tiled_contraction, fragment_tile_program, indexed_contraction,
-    scalar_transposed_tile_program, sibling_contraction,
+    DenseTiledWeight, Epilogue, FragmentBlocks, FragmentOperand, GemvActivation, GemvPrologue,
+    Schedule, SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights, StagedWeight, TiledExtents,
+    TiledRead, dense_contraction, dense_tiled_contraction, fragment_tile_program,
+    indexed_contraction, scalar_transposed_tile_program, sibling_contraction,
 };
 use crate::data_movement::{
     LaneStorage, MovementOp, MovementRead, MovementSpec, UpdateIndex, UpdateSliceAxisChunk,
@@ -54,7 +54,7 @@ use crate::matmul::{
 };
 use crate::packed::{
     PackedKernelSpec, PackedQ8_1Contraction, QuantizeActivationQ8_1Spec, SiblingQ8_1Spec,
-    generate_packed_q8_1, generate_sibling_q8_1, packed_contraction, packed_kernel,
+    generate_packed_q8_1, generate_sibling_q8_1, packed_contraction_with_gemv_opts, packed_kernel,
     quantize_activation_q8_1_body,
 };
 use crate::reduce::reduce_last_dt;

@@ -310,11 +310,26 @@ pub(crate) fn dense_contraction_weight_storage(dtype: DType) -> Option<StorageKi
 fn packed_weight_reads(eqn: &Eqn) -> Vec<(ValueId, usize, StorageKind)> {
     let candidates: Vec<(DType, usize)> = match &eqn.op {
         OpKind::DenseRowGather { source } => vec![(*source, 0)],
+        OpKind::ContractionEpilogue {
+            head: poot_graph_ir::ContractionHead::Dense { weight, .. },
+            prologue,
+            ..
+        } => {
+            let weight_pos = poot_graph_ir::ContractionHead::prologue_operands(prologue.as_deref());
+            vec![(*weight, weight_pos)]
+        }
         OpKind::SiblingContraction {
             kind: poot_graph_ir::SiblingKind::Dense { weight },
+            prologue,
             output,
             ..
-        } => (0..output.siblings()).map(|s| (*weight, 1 + s)).collect(),
+        } => {
+            let weight_start =
+                poot_graph_ir::ContractionHead::prologue_operands(prologue.as_deref());
+            (0..output.siblings())
+                .map(|s| (*weight, weight_start + s))
+                .collect()
+        }
         op => match op.dense_weight() {
             Some(dtype) => vec![(dtype, 1)],
             None => Vec::new(),

@@ -6,7 +6,10 @@ use poot_target::{BufferStorage, RoundingConversions};
 
 use super::Schedule;
 use super::epilogue::{BoundEpilogue, Epilogue};
-use super::gemv::{GemvLaunch, GemvParams, Phased, RunAt, gemv_body};
+use super::gemv::{
+    ActivationSource, GemvLaunch, GemvParams, GemvPrologueEmit, Phased, RunAt, gemv_body,
+};
+use super::prologue::GemvPrologue;
 use super::tiled::{TiledBody, TiledExtents, TiledLaunch, TiledWeight, tiled_body};
 use crate::KernelGenError;
 use crate::emit::{Emit, bin, copy};
@@ -60,13 +63,19 @@ impl DenseTiledWeight {
 /// column's contiguous weight row through [`WeightLane::emit_run`]. The weight is `[N, K]` by construction: a
 /// `[K, N]` weight would be read at a stride of `N` elements per lane, the access pattern card 035 removed, so
 /// the request cannot name that orientation. An `M > 1` schedule is [`dense_tiled_contraction`]'s.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dense contraction takes name, weight storage, schedule, K, optional epilogue, optional prologue, conversions, and LDS cap"
+)]
 pub(crate) fn dense_contraction(
     name: &str,
     weight: BufferStorage,
     schedule: Schedule,
     k: usize,
     epilogue: Option<&Epilogue>,
+    prologue: Option<&GemvPrologue>,
     conversions: RoundingConversions,
+    lds_bytes: u32,
 ) -> Result<Body, KernelGenError> {
     let lane = WeightLane::of("dense_contraction", weight)?;
     if let Some(epilogue) = epilogue {
@@ -87,7 +96,9 @@ pub(crate) fn dense_contraction(
             GemvLaunch::new(width, cols, unroll, activation, rows, depth)?,
             k,
             epilogue,
+            prologue,
             conversions,
+            lds_bytes,
         ),
         Schedule::RegisterTiled { .. } | Schedule::FragmentTiled { .. } => {
             Err(KernelGenError::Unsupported {
@@ -245,33 +256,64 @@ pub(super) fn row_run_start(e: &mut Emit, row: Local, k0: Local, k: Local) -> Lo
 /// Gemv loop nest with a dense run read. Weight row `n` starts at element `n * K`, so with `K` a multiple of
 /// the lane's elements per word every run of a whole number of words starts on a word boundary and loads
 /// whole words; a run that does not (an odd `K`, or the one-element tail) reads element by element.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dense GEMV takes name, weight lane, launch, K, optional epilogue, optional prologue, conversions, and LDS cap"
+)]
 fn dense_gemv(
     name: &str,
     lane: WeightLane,
     launch: GemvLaunch,
     k: usize,
     epilogue: Option<&Epilogue>,
+    prologue: Option<&GemvPrologue>,
     conversions: RoundingConversions,
+    lds_bytes: u32,
 ) -> Result<Body, KernelGenError> {
     let leaf_count = epilogue.map_or(0, Epilogue::leaf_count);
     let lanes = match epilogue {
         Some(epilogue) => epilogue.lanes("dense_contraction")?,
         None => Vec::new(),
     };
-    let mut params = vec![
-        ld(Ty::Unit, false),
-        ld(slice_f32(false), false),
-        lane.param(),
-    ];
+    let mut params = vec![ld(Ty::Unit, false)];
+    let (pro_lanes, pro_lds, activation) = match prologue {
+        Some(pro) => {
+            let p_lanes = pro.validate(k, launch.width, "dense_contraction")?;
+            let existing_arrays = if launch.lanes_per_col() == 1 {
+                0
+            } else {
+                launch.rows
+            };
+            let lds = pro.plan_lds(
+                existing_arrays,
+                launch.width,
+                lds_bytes,
+                "dense_contraction",
+            )?;
+            GemvPrologue::push_leaf_params(&p_lanes, &mut params);
+            let act = ActivationSource::Lds(lds.act_array);
+            (Some(p_lanes), Some(lds), act)
+        }
+        None => {
+            params.push(ld(slice_f32(false), false));
+            (None, None, ActivationSource::Global(local(1)))
+        }
+    };
+    let weight = local(params.len() as u32);
+    params.push(lane.param());
+    let leaves_start = params.len() as u32;
     if let Some(epilogue) = epilogue {
         params.extend(lanes.iter().map(|&lane| epilogue.leaf_param(lane)));
     }
+    let metadata = local(params.len() as u32);
     params.push(ld(slice_dtype(Ty::U32, false), false));
+    let out = local(params.len() as u32);
     params.push(ld(slice_f32(true), true));
+    let param_count = (params.len() - 1) as u32;
     let al = Alloc::new(params);
-    let (activation, weight) = (local(1), local(2));
-    let leaves: Vec<Local> = (0..leaf_count).map(|j| local(3 + j as u32)).collect();
-    let (metadata, out) = (local(3 + leaf_count as u32), local(4 + leaf_count as u32));
+    let leaves: Vec<Local> = (0..leaf_count)
+        .map(|j| local(leaves_start + j as u32))
+        .collect();
     let per_word = lane.per_word();
     let rows_aligned = k.is_multiple_of(per_word);
     let word_aligned = |count: usize| rows_aligned && count.is_multiple_of(per_word);
@@ -296,12 +338,21 @@ fn dense_gemv(
         leaves: &leaves,
         lanes: &lanes,
     });
-    Ok(gemv_body(
+    let pro_emit = match (prologue, &pro_lanes, pro_lds) {
+        (Some(pro), Some(p_lanes), Some(lds)) => Some(GemvPrologueEmit {
+            prologue: pro,
+            lanes: p_lanes,
+            lds,
+        }),
+        _ => None,
+    };
+    gemv_body(
         name,
         GemvParams {
             al,
-            count: 3 + leaf_count as u32 + 1,
+            count: param_count,
             activation,
+            prologue: pro_emit,
             metadata,
             out,
         },
@@ -309,7 +360,7 @@ fn dense_gemv(
         conversions,
         epilogue,
         read,
-    ))
+    )
 }
 
 /// The cost of one trip of a dense decode Gemv `schedule` over a `weight` buffer, read off the body it generates
@@ -375,7 +426,9 @@ pub(crate) fn dense_gemv_body_cost(
             one_lane,
             unroll as usize,
             None,
+            None,
             caps.rounding_conversions,
+            caps.lds_bytes,
         )?;
         let weight_stride = f64::from(unroll) * f64::from(bits) / 8.0;
         let activation_stride = f64::from(unroll) * size_of::<f32>() as f64;

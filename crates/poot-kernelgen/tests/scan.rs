@@ -38,6 +38,8 @@ fn spec(fixture: &ScanFixture, state_cols: usize, row_split: usize) -> ScanSpec 
         width: fixture.width,
         cols: state_cols * row_split,
         row_split,
+        qk_repeat: poot_graph_ir::ScanQkRepeat::None,
+        split_state: false,
     }
 }
 

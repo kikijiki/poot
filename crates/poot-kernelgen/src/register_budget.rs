@@ -204,7 +204,7 @@ fn fragment_spec((br, bc, lanes, score, out, q): FragmentTiling) -> AttentionSpe
 /// head, a sliding window and a live length bound. The planner chooses a tiling without looking at them, so a tiling
 /// it holds must fit the file with them too.
 fn with_row_state(mut spec: AttentionSpec) -> AttentionSpec {
-    spec.sink = AttentionSink::PerHead;
+    spec.sink = AttentionSink::PerHead(crate::KvLane::F32);
     spec.mask = MaskKind::Causal { window: Some(4096) };
     spec.bound = KeyBound::Live;
     spec
@@ -1358,6 +1358,8 @@ fn the_gemv_geometries_within_the_register_budget_spill_no_register() {
                         meta: vec![k, n],
                         precision: poot_graph_ir::OperandPrecision::Exact,
                         activation_stored: None,
+                        broadcast_activation: false,
+                        prologue: None,
                     })),
                 ));
             }
@@ -1374,6 +1376,7 @@ fn the_gemv_geometries_within_the_register_budget_spill_no_register() {
                     k: k as usize,
                     n: n as usize,
                     epilogue: None,
+                    prologue: None,
                 }),
             ));
         }
@@ -1503,6 +1506,7 @@ fn the_sibling_gemv_schedules_at_real_qwen_dimensions_spill_no_register() {
                     ns: vec![2048, 1024, 1024],
                     epilogues: vec![None, None, None],
                 },
+                prologue: None,
             },
         ));
         cases.push((
@@ -1518,6 +1522,7 @@ fn the_sibling_gemv_schedules_at_real_qwen_dimensions_spill_no_register() {
                     n: 3072,
                     epilogue: swiglu(3072),
                 },
+                prologue: None,
             },
         ));
     }
@@ -1536,6 +1541,7 @@ fn the_sibling_gemv_schedules_at_real_qwen_dimensions_spill_no_register() {
                         ns: vec![4096, 1024, 1024],
                         epilogues: vec![None, None, None],
                     },
+                    prologue: None,
                 },
             ));
             cases.push((
@@ -1551,6 +1557,7 @@ fn the_sibling_gemv_schedules_at_real_qwen_dimensions_spill_no_register() {
                         n: 9728,
                         epilogue: swiglu(9728),
                     },
+                    prologue: None,
                 },
             ));
         }
@@ -1767,6 +1774,8 @@ fn packed_gemv_scalar_activation_merges_to_global_load_b128_on_gfx1151() {
             meta: vec![2560, 4096],
             precision: poot_graph_ir::OperandPrecision::Exact,
             activation_stored: None,
+            broadcast_activation: false,
+            prologue: None,
         }));
         let mut body = crate::generate(&request, &caps, &limits).unwrap().body;
         body.name = format!("q4_k_scalar_u{unroll}_b128_check");

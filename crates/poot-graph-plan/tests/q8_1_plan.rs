@@ -636,6 +636,7 @@ fn grouped_indexed_epilogue_split_k_and_sibling_compile_under_q8_1() {
                 kind: SiblingKind::Packed {
                     descriptors: vec![d0, d1],
                 },
+                prologue: None,
                 output: SiblingOutput::Separate {
                     epilogues: vec![None, None],
                 },

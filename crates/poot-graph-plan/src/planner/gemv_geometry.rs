@@ -22,14 +22,21 @@
 //! an unmeasured one's are priors and its plan says so. Register residency (a unit holds fewer workgroups when a lane's
 //! registers fill the file) is not modelled.
 
-use poot_kernelgen::{GemvRows, LoadDepth, PackedRunSharing, WarpLaneMap};
+use poot_graph_ir::{Atom, RedOp, RowRegion, RowStep};
+use poot_kernelgen::{
+    GemvBodyCost, GemvPrologue, GemvRows, LoadDepth, PackedRunSharing, WarpLaneMap,
+};
 use poot_quant::WeightFormat;
 use poot_target::calibration::GemvDevice;
 use poot_target::{Backend, BufferStorage, DeviceCaps, Queried, SubgroupSupport};
 
+use crate::kernel_mapping::{
+    check_widening_step, float_region_leaf_storage, map_fused_input, map_fused_op, map_row_value,
+};
+use crate::planner::PlanCtx;
 use crate::predicates::{GemvLaunch, gemv_launch};
 use crate::refusal::Site;
-use crate::{Capability, PlanError};
+use crate::{Capability, PlanError, value_ids};
 
 /// The refusal of a launch no geometry of which fits: with no workgroup limit it is every geometry exceeding the lane's
 /// registers.
@@ -96,19 +103,25 @@ pub(crate) fn gcd_extents(ns: &[usize]) -> usize {
 }
 
 /// Modelled cycles of a Gemv `geometry` launching `workgroups` workgroups of depth `k` with trips costing `body` on
-/// `device`, `units` compute units.
-fn modelled_cycles_for_workgroups(
+/// `device`, `units` compute units, with optional LDS occupancy cap (`lds_bytes` per workgroup out of `cap_lds_bytes`).
+fn modelled_cycles_for_workgroups_with_lds(
     geometry: &Geometry,
     workgroups: usize,
     k: usize,
     body: &poot_kernelgen::GemvBodyCost,
+    lds_bytes: u64,
+    cap_lds_bytes: u64,
     (device, units, warp): (GemvDevice, u32, u32),
 ) -> f64 {
     let lanes_per_col = geometry.width / geometry.cols;
     let trips = k.div_ceil(lanes_per_col as usize * geometry.run as usize) as f64;
-    // A unit holds whole workgroups: `resident_lanes / width` of them (at least one), so the grid runs in as many
-    // rounds as it takes at that residency, and the busiest unit of a round holds the ceiling of an even share.
-    let per_unit = (device.resident_lanes / geometry.width).max(1) as usize;
+    let per_unit_lanes = (device.resident_lanes / geometry.width).max(1) as usize;
+    let per_unit_lds = if lds_bytes == 0 || cap_lds_bytes == 0 {
+        usize::MAX
+    } else {
+        (cap_lds_bytes / lds_bytes).max(1) as usize
+    };
+    let per_unit = per_unit_lanes.min(per_unit_lds).max(1);
     let rounds = workgroups.div_ceil(units as usize * per_unit).max(1);
     let busiest = workgroups.div_ceil(rounds).div_ceil(units as usize);
     let warps_per_unit = (busiest * geometry.width as usize) as f64 / f64::from(warp);
@@ -119,14 +132,23 @@ fn modelled_cycles_for_workgroups(
     let issue = warps_per_unit * f64::from(body.warp_instructions) / device.issue_per_cycle;
     let service = warps_per_unit * lines / device.l1_lines_per_cycle;
     let work = issue.max(service);
-    // One warp's own chain is serial with its latency; the other resident warps issue meanwhile, so the latency arm is
-    // not multiplied by the unit's warps: it is the warp's dependent instructions after the load, shared over the
-    // `depth` trips a lane keeps in flight.
     let chain = (device.dram_latency_cycles
         + f64::from(body.warp_instructions) * device.dependent_issue_cycles)
         / f64::from(geometry.depth);
     let trip = work.max(chain);
     device.dispatch_cycles + rounds as f64 * trips * trip
+}
+
+/// Modelled cycles of a Gemv `geometry` launching `workgroups` workgroups of depth `k` with trips costing `body` on
+/// `device`, `units` compute units.
+fn modelled_cycles_for_workgroups(
+    geometry: &Geometry,
+    workgroups: usize,
+    k: usize,
+    body: &poot_kernelgen::GemvBodyCost,
+    device_facts: (GemvDevice, u32, u32),
+) -> f64 {
+    modelled_cycles_for_workgroups_with_lds(geometry, workgroups, k, body, 0, 0, device_facts)
 }
 
 /// The modelled cycles of a Gemv `geometry` over `site` with trips costing `body` on `device`, `units` compute units.
@@ -496,6 +518,271 @@ pub(crate) fn dense_sibling_combined_launch(
         )
         .ok()?;
     Some(launch)
+}
+
+/// Planned GEMV consumer parameters used by the prologue-fusion cost model.
+#[derive(Clone, Debug)]
+pub(crate) struct PrologueConsumerPlan {
+    pub(crate) launch: GemvLaunch,
+    pub(crate) workgroups: usize,
+    pub(crate) existing_lds_arrays: usize,
+    pub(crate) body: GemvBodyCost,
+}
+
+/// Summary of the candidate single-row prologue for the joint `GemvDevice` cost model.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PrologueWorkSummary {
+    /// Reduction width `K`.
+    pub(crate) k: usize,
+    /// Sum of distinct external leaf byte footprints read by the prologue.
+    pub(crate) input_bytes: usize,
+    /// Number of `RowStep::Reduce` steps in the prologue.
+    pub(crate) n_reduces: usize,
+    /// Number of `RowStep::Pointwise` steps in the prologue.
+    pub(crate) n_pointwise: usize,
+}
+
+/// Whether `backend` and `caps` admit `SubgroupShuffleXor` reductions inside a GEMV prologue of
+/// `width` lanes (matching `row_parallel_schedule`).
+pub(crate) fn prologue_uses_subgroup_reduce(
+    backend: Backend,
+    caps: &DeviceCaps,
+    width: usize,
+) -> bool {
+    let support = poot_codegen::capability(backend.into());
+    let collective = poot_kernel_ir::COLLECTIVE_LANES as usize;
+    let max_sg_width = collective * collective;
+    let subgroup_ok = matches!(
+        caps.subgroup,
+        Queried::Known(SubgroupSupport::Present { min_size, max_size })
+            if support.subgroup_shuffle
+                && min_size >= poot_kernel_ir::COLLECTIVE_LANES
+                && (max_size as usize).is_power_of_two()
+                && width >= (max_size as usize).max(collective)
+    );
+    subgroup_ok && width >= collective && width <= max_sg_width && width.is_power_of_two()
+}
+
+/// Build the kernelgen [`GemvPrologue`] for a single-row [`RowRegion`] attached to `ctx.eqn`.
+pub(super) fn build_gemv_prologue(
+    site: Site<'_>,
+    ctx: &PlanCtx<'_>,
+    pro: &RowRegion,
+    k: usize,
+    width: usize,
+    backend: Backend,
+    caps: &DeviceCaps,
+) -> Result<GemvPrologue, PlanError> {
+    let PlanCtx {
+        g,
+        eqn,
+        views,
+        const_lanes,
+        ..
+    } = *ctx;
+    let ids = value_ids(eqn);
+    if !pro.side_outputs.is_empty() || pro.narrowed_output().is_some() || ids.len() < pro.n_inputs {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
+    let leaf_ids = &ids[..pro.n_inputs];
+    // Reject any literal operand inside the prologue prefix.
+    if eqn.inputs.len() < pro.n_inputs
+        || eqn.inputs[..pro.n_inputs]
+            .iter()
+            .any(|atom| !matches!(atom, Atom::Value(_)))
+    {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
+    let steps = pro
+        .steps
+        .iter()
+        .map(|st| {
+            Ok(match st {
+                RowStep::Pointwise { op, inputs } => {
+                    check_widening_step(site, *op, inputs, |id| id.index() < pro.n_inputs)?;
+                    poot_kernelgen::RowOp::Pointwise {
+                        op: map_fused_op(site, *op)?,
+                        inputs: inputs
+                            .iter()
+                            .map(|o| map_fused_input(site, o, pro.n_inputs))
+                            .collect::<Result<Vec<_>, PlanError>>()?,
+                    }
+                }
+                RowStep::Reduce { op, input } => poot_kernelgen::RowOp::Reduce {
+                    op: match op {
+                        RedOp::Sum => poot_kernelgen::RowReduce::Sum,
+                        RedOp::Max => poot_kernelgen::RowReduce::Max,
+                    },
+                    input: map_fused_input(site, input, pro.n_inputs)?,
+                },
+                RowStep::Reshape { .. }
+                | RowStep::Rope { .. }
+                | RowStep::WriteSlice { .. }
+                | RowStep::ScatterRows { .. } => {
+                    return Err(site.refuse(Capability::DtypeLowering));
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, PlanError>>()?;
+    let leaf_storage = leaf_ids
+        .iter()
+        .enumerate()
+        .map(|(j, &id)| {
+            let packed = const_lanes.packed(j);
+            float_region_leaf_storage(site, g.aval(id).dtype, packed)
+        })
+        .collect::<Result<Vec<_>, PlanError>>()?;
+    let leaves = leaf_ids
+        .iter()
+        .map(|&id| {
+            let shape = g.aval(id).shape.clone();
+            let layout = views
+                .get(&id)
+                .map(|view| view.layout.clone())
+                .unwrap_or_else(|| poot_kernelgen::Layout::contiguous(&shape));
+            poot_kernelgen::ViewOperand { shape, layout }
+        })
+        .collect();
+    let kernel = poot_kernelgen::RowKernel {
+        n_leaves: pro.n_inputs,
+        leaf_storage,
+        n_cols: k,
+        steps,
+        output: map_row_value(pro.output, pro.n_inputs),
+        side_outputs: Vec::new(),
+    };
+    Ok(GemvPrologue {
+        kernel,
+        leaves,
+        subgroup_reduce: prologue_uses_subgroup_reduce(backend, caps, width),
+    })
+}
+
+/// Joint `GemvDevice` cycle comparison deciding whether folding `summary` into every consumer in
+/// `consumers` beats running a standalone `FusedRow` plus the unfused GEMV consumer(s).
+///
+/// Accounts for:
+/// - Eliminating the standalone `FusedRow` dispatch (`device.dispatch_cycles` + global read/write),
+/// - Eliminating global `Stream::Activation` L1 cache-line requests inside each consumer's `K` loop
+///   via [`GemvBodyCost::without_activation_loads`],
+/// - LDS occupancy throttling (`(caps.lds_bytes / total_lds).max(1)`) from staging `act_lds[0..K]`,
+/// - Per-round redundant prologue reads, ALU, and barriers across all rounds on the busiest CU.
+pub(crate) fn prologue_fusion_wins(
+    summary: PrologueWorkSummary,
+    consumers: &[PrologueConsumerPlan],
+    backend: Backend,
+    caps: &DeviceCaps,
+) -> bool {
+    const CACHE_LINE_BYTES: f64 = 128.0;
+    const PROLOGUE_BARRIER_CYCLES: f64 = 40.0;
+
+    if consumers.is_empty() || summary.k == 0 {
+        return false;
+    }
+    let device = caps.gemm_launch().calibrated.figures().packed_gemv;
+    let units = caps.compute_units.known().map_or(1, |u| u.max(1));
+    let warp = warp_lanes(caps);
+    let cap_lds = u64::from(caps.lds_bytes);
+    let act_lds_bytes = (summary.k as u64).saturating_mul(size_of::<f32>() as u64);
+
+    let input_lines = (summary.input_bytes as f64 / CACHE_LINE_BYTES)
+        .ceil()
+        .max(1.0);
+    let output_lines = ((summary.k * size_of::<f32>()) as f64 / CACHE_LINE_BYTES)
+        .ceil()
+        .max(1.0);
+    let step_insts = ((summary.n_reduces.max(1) + 1) * (summary.n_pointwise + 2)) as f64;
+    let barriers = (summary.n_reduces as f64 * 2.0 + 1.0) * PROLOGUE_BARRIER_CYCLES;
+
+    // Baseline: standalone FusedRow dispatch (1 workgroup on 1 CU) + all unfused GEMV consumers.
+    let row_width = consumers[0].launch.width as usize;
+    let row_warps = (row_width as f64 / f64::from(warp)).max(1.0);
+    let standalone_row_cycles = device.dispatch_cycles
+        + device.dram_latency_cycles
+        + (input_lines + output_lines) / device.l1_lines_per_cycle
+        + row_warps * (summary.k.div_ceil(row_width) as f64 * step_insts) / device.issue_per_cycle
+        + barriers;
+
+    let mut baseline_cycles = standalone_row_cycles;
+    let mut fused_cycles = 0.0f64;
+
+    for (idx, consumer) in consumers.iter().enumerate() {
+        let width = consumer.launch.width as usize;
+        let existing_lds = (consumer.existing_lds_arrays as u64)
+            .saturating_mul(width as u64)
+            .saturating_mul(size_of::<f32>() as u64);
+        let extra_red_lds =
+            if consumer.existing_lds_arrays == 0 && summary.n_reduces > 0 && width > 1 {
+                let red_len = if prologue_uses_subgroup_reduce(backend, caps, width) {
+                    (width / poot_kernel_ir::COLLECTIVE_LANES as usize).max(1)
+                } else {
+                    width
+                };
+                (red_len as u64).saturating_mul(size_of::<f32>() as u64)
+            } else {
+                0
+            };
+        let total_lds = existing_lds
+            .saturating_add(act_lds_bytes)
+            .saturating_add(extra_red_lds);
+        if total_lds > cap_lds {
+            return false;
+        }
+        let geom = Geometry {
+            width: consumer.launch.width,
+            cols: consumer.launch.cols,
+            rows: consumer.launch.rows.get(),
+            run: consumer.launch.unroll,
+            depth: consumer.launch.depth.get(),
+        };
+        let base_gemv = modelled_cycles_for_workgroups_with_lds(
+            &geom,
+            consumer.workgroups,
+            summary.k,
+            &consumer.body,
+            existing_lds,
+            cap_lds,
+            (device, units, warp),
+        );
+        baseline_cycles += base_gemv;
+
+        let fused_body = consumer.body.without_activation_loads();
+        let fused_gemv = modelled_cycles_for_workgroups_with_lds(
+            &geom,
+            consumer.workgroups,
+            summary.k,
+            &fused_body,
+            total_lds,
+            cap_lds,
+            (device, units, warp),
+        );
+
+        let per_unit_lanes = (device.resident_lanes / geom.width).max(1) as usize;
+        let per_unit_lds = (cap_lds / total_lds.max(1)).max(1) as usize;
+        let per_unit = per_unit_lanes.min(per_unit_lds).max(1);
+        let rounds = consumer
+            .workgroups
+            .div_ceil(units as usize * per_unit)
+            .max(1);
+        let busiest = consumer
+            .workgroups
+            .div_ceil(rounds)
+            .div_ceil(units as usize);
+        let pro_warps_per_unit = (busiest * width) as f64 / f64::from(warp);
+        let pro_service_per_round = (busiest as f64 * input_lines) / device.l1_lines_per_cycle;
+        let pro_issue_per_round = pro_warps_per_unit
+            * (summary.k.div_ceil(width) as f64 * step_insts)
+            / device.issue_per_cycle;
+        let pro_round_cycles = pro_service_per_round.max(pro_issue_per_round) + barriers;
+        let cold_dram = if idx == 0 {
+            device.dram_latency_cycles
+        } else {
+            0.0
+        };
+        fused_cycles += fused_gemv + rounds as f64 * pro_round_cycles + cold_dram;
+    }
+
+    fused_cycles < baseline_cycles
 }
 
 /// The launch of `geometry`.

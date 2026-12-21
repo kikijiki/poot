@@ -351,6 +351,7 @@ fn unit_axis_witness_reduces_and_equal_numel_reshapes_fuse_and_match_cpu_oracle(
             if let OpKind::ContractionEpilogue {
                 head: ContractionHead::Dense { .. } | ContractionHead::MatMul { .. },
                 region,
+                ..
             } = &eqn.op
                 && region.steps.len() >= 2
             {

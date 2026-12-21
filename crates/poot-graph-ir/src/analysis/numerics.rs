@@ -125,6 +125,9 @@ fn op_baseline_numerics(op: &OpKind, out_dtype: DType) -> NumericsProperty {
     match op {
         OpKind::Fused(_)
         | OpKind::FusedRow(_)
+        | OpKind::ContractionEpilogue {
+            prologue: Some(_), ..
+        }
         | OpKind::Attention(_)
         | OpKind::Rope { .. }
         | OpKind::Scan(_)
@@ -155,7 +158,7 @@ fn op_baseline_numerics(op: &OpKind, out_dtype: DType) -> NumericsProperty {
         // floats in a device-defined order, and a float elementwise chain is another device-executed
         // arithmetic path, so none of them is bit-exact against the CPU oracle.
         OpKind::MatMul { .. }
-        | OpKind::ContractionEpilogue { .. }
+        | OpKind::ContractionEpilogue { prologue: None, .. }
         | OpKind::Reduce { .. }
         | OpKind::SampleToken { .. } => NumericsProperty::Unfused,
         OpKind::Binary(_) | OpKind::Unary(_)

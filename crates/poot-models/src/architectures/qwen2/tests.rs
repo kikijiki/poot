@@ -181,14 +181,20 @@ fn rope_fusion_collapses_every_rope_in_the_decode_graph() {
         )
         .unwrap();
     let fused = compiled(&g).unwrap();
-    let ropes: Vec<usize> = fused
-        .eqns()
-        .iter()
-        .filter_map(|e| match e.op {
-            OpKind::Rope { rot } => Some(rot),
-            _ => None,
-        })
-        .collect();
+    let mut ropes: Vec<usize> = Vec::new();
+    for e in fused.eqns() {
+        match &e.op {
+            OpKind::Rope { rot } => ropes.push(*rot),
+            OpKind::FusedRow(r) => {
+                for step in &r.steps {
+                    if let poot_graph_ir::RowStep::Rope { rot, .. } = step {
+                        ropes.push(*rot);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     assert_eq!(ropes.len(), 2 * layers, "one fused Rope per q/k per layer");
     // qwen2 is full-rotary, so every Rope covers the whole head dim.
     assert!(

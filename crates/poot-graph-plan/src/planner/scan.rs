@@ -8,7 +8,7 @@
 
 use super::{Capability, KernelRequest, OpKind, PlanError, Planned, value_ids};
 use crate::planner::{PlanCtx, StorageDtypes};
-use poot_graph_ir::{ScanFamily, ScanLayout};
+use poot_graph_ir::{ScanFamily, ScanLayout, ScanOutput, ScanQkRepeat};
 use poot_kernelgen::{ScanKernel, ScanSpec};
 use poot_target::{Backend, DeviceCaps};
 
@@ -114,7 +114,12 @@ pub(super) fn plan(
     let layout = attrs
         .layout(&operand_types)
         .map_err(|e| site.refuse(Capability::OpLayout(e)))?;
+    if attrs.output == ScanOutput::StateOnly {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
     if attrs.family == ScanFamily::DeltaRule
+        && attrs.output == ScanOutput::Packed
+        && attrs.qk_repeat == ScanQkRepeat::None
         && let Some(chunked_plan) = chunked::try_plan(site, &layout, backend, caps)?
     {
         return Ok(chunked_plan);
@@ -126,6 +131,7 @@ pub(super) fn plan(
             lds_bytes: caps.lds_bytes,
         })
     })?;
+    let split_state = attrs.output == ScanOutput::SplitY;
     let spec = ScanSpec {
         kernel: match attrs.family {
             ScanFamily::DeltaRule => ScanKernel::DeltaRule,
@@ -138,10 +144,22 @@ pub(super) fn plan(
         width: layout.width,
         cols: state_cols.min(layout.width) * split,
         row_split: split,
+        qk_repeat: attrs.qk_repeat,
+        split_state,
     };
-    let out_elems = (layout.heads as u64)
-        .saturating_mul((layout.len as u64).saturating_add(rows as u64))
-        .saturating_mul(layout.width as u64);
+    let out_elems = if split_state {
+        let y_elems = (layout.heads as u64)
+            .saturating_mul(layout.len as u64)
+            .saturating_mul(layout.width as u64);
+        let state_elems = (layout.heads as u64)
+            .saturating_mul(rows as u64)
+            .saturating_mul(layout.width as u64);
+        y_elems.max(state_elems)
+    } else {
+        (layout.heads as u64)
+            .saturating_mul((layout.len as u64).saturating_add(rows as u64))
+            .saturating_mul(layout.width as u64)
+    };
     let longest = operand_types
         .iter()
         .map(|aval| {

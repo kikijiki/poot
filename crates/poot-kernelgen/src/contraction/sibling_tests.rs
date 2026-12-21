@@ -347,6 +347,7 @@ fn separate_dense_sibling_gemv_matches_single_gemv_to_bits() {
                             ns: ns.to_vec(),
                             epilogues: epilogues.clone(),
                         },
+                        prologue: None,
                     };
                     let req =
                         KernelRequest::Contraction(ContractionSpec::SiblingGemv(spec.clone()));
@@ -393,6 +394,7 @@ fn separate_dense_sibling_gemv_matches_single_gemv_to_bits() {
                             k,
                             n: ns[s],
                             epilogue: epilogues[s].clone(),
+                            prologue: None,
                         });
                         let single = generate(&single_req, &caps, &limits).unwrap().body;
                         let mut sbuf =
@@ -483,6 +485,7 @@ fn separate_packed_sibling_gemv_matches_single_packed_gemv_to_bits() {
                         ns: ns.to_vec(),
                         epilogues: epilogues.clone(),
                     },
+                    prologue: None,
                 };
                 let req = KernelRequest::Contraction(ContractionSpec::SiblingGemv(spec.clone()));
                 let generated = generate(&req, &caps, &limits).unwrap();
@@ -530,6 +533,8 @@ fn separate_packed_sibling_gemv_matches_single_packed_gemv_to_bits() {
                             meta: vec![k as u32, ns[s] as u32],
                             precision: poot_graph_ir::OperandPrecision::Exact,
                             activation_stored: None,
+                            broadcast_activation: false,
+                            prologue: None,
                         }));
                     let single = generate(&single_req, &caps, &limits).unwrap().body;
                     let mut sbuf =
@@ -603,6 +608,7 @@ fn combined_dense_and_packed_sibling_gemv_matches_single_gemvs_to_bits() {
                     k,
                     n,
                     epilogue: None,
+                    prologue: None,
                 });
                 let single = generate(&single_req, &caps, &limits).unwrap().body;
                 let mut bufs = [
@@ -633,6 +639,7 @@ fn combined_dense_and_packed_sibling_gemv_matches_single_gemvs_to_bits() {
                     n,
                     epilogue: swiglu_combined_epilogue(n),
                 },
+                prologue: None,
             };
             let req_swi =
                 KernelRequest::Contraction(ContractionSpec::SiblingGemv(spec_swi.clone()));
@@ -669,6 +676,7 @@ fn combined_dense_and_packed_sibling_gemv_matches_single_gemvs_to_bits() {
                     n,
                     epilogue: biased_swiglu_combined_epilogue(n),
                 },
+                prologue: None,
             };
             let gen_bias = generate(
                 &KernelRequest::Contraction(ContractionSpec::SiblingGemv(spec_bias.clone())),
@@ -711,6 +719,7 @@ fn combined_dense_and_packed_sibling_gemv_matches_single_gemvs_to_bits() {
                     n,
                     epilogue: three_way_combined_epilogue(n),
                 },
+                prologue: None,
             };
             let gen_3 = generate(
                 &KernelRequest::Contraction(ContractionSpec::SiblingGemv(spec_3.clone())),
@@ -765,6 +774,7 @@ fn combined_dense_and_packed_sibling_gemv_matches_single_gemvs_to_bits() {
                 n: out_n,
                 epilogue: swiglu_combined_epilogue(out_n),
             },
+            prologue: None,
         };
         let generated = generate(
             &KernelRequest::Contraction(ContractionSpec::SiblingGemv(spec.clone())),
@@ -799,6 +809,8 @@ fn combined_dense_and_packed_sibling_gemv_matches_single_gemvs_to_bits() {
                     meta: vec![pk as u32, out_n as u32],
                     precision: poot_graph_ir::OperandPrecision::Exact,
                     activation_stored: None,
+                    broadcast_activation: false,
+                    prologue: None,
                 }));
             let single = generate(&single_req, &caps, &limits).unwrap().body;
             let mut sbuf = [
@@ -909,6 +921,7 @@ fn sibling_gemv_compiles_to_valid_spirv_and_narrowed_nvptx_at_real_qwen_dimensio
                     ns: vec![2048, 1024, 1024],
                     epilogues: vec![None, None, None],
                 },
+                prologue: None,
             })),
         ),
         (
@@ -922,6 +935,7 @@ fn sibling_gemv_compiles_to_valid_spirv_and_narrowed_nvptx_at_real_qwen_dimensio
                     n: 3072,
                     epilogue: swiglu_combined_epilogue(3072),
                 },
+                prologue: None,
             })),
         ),
         (
@@ -934,6 +948,7 @@ fn sibling_gemv_compiles_to_valid_spirv_and_narrowed_nvptx_at_real_qwen_dimensio
                     ns: vec![4096, 1024, 1024],
                     epilogues: vec![None, None, None],
                 },
+                prologue: None,
             })),
         ),
         (
@@ -947,6 +962,7 @@ fn sibling_gemv_compiles_to_valid_spirv_and_narrowed_nvptx_at_real_qwen_dimensio
                     n: 9728,
                     epilogue: swiglu_combined_epilogue(9728),
                 },
+                prologue: None,
             })),
         ),
     ];
@@ -992,6 +1008,7 @@ fn sibling_gemv_compiles_to_valid_spirv_and_narrowed_nvptx_at_real_qwen_dimensio
                     ns: vec![2048, 1024],
                     epilogues: vec![None, None],
                 },
+                prologue: None,
             })),
         ),
         (
@@ -1004,6 +1021,7 @@ fn sibling_gemv_compiles_to_valid_spirv_and_narrowed_nvptx_at_real_qwen_dimensio
                     ns: vec![4096, 4096, 32, 32],
                     epilogues: vec![None, None, None, None],
                 },
+                prologue: None,
             })),
         ),
         (
@@ -1023,6 +1041,7 @@ fn sibling_gemv_compiles_to_valid_spirv_and_narrowed_nvptx_at_real_qwen_dimensio
                         None,
                     ],
                 },
+                prologue: None,
             })),
         ),
         (
@@ -1042,6 +1061,7 @@ fn sibling_gemv_compiles_to_valid_spirv_and_narrowed_nvptx_at_real_qwen_dimensio
                         None,
                     ],
                 },
+                prologue: None,
             })),
         ),
     ];

@@ -23,7 +23,7 @@ use poot_target::{BufferStorage, RoundingConversions};
 
 use super::Schedule;
 use super::epilogue::{BoundEpilogue, Epilogue};
-use super::gemv::{GemvLaunch, GemvParams, RunAt, RunRead, gemv_body};
+use super::gemv::{ActivationSource, GemvLaunch, GemvParams, RunAt, RunRead, gemv_body};
 use super::tiled::{
     ExpertStep, GroupedRows, TiledBody, TiledExtents, TiledLaunch, TiledWeight, tiled_body,
 };
@@ -317,12 +317,13 @@ fn indexed_gemv(
         leaves: &leaves,
         lanes: &lanes,
     });
-    Ok(gemv_body(
+    gemv_body(
         name,
         GemvParams {
             al,
             count: 4 + leaf_count as u32 + 1,
-            activation,
+            activation: ActivationSource::Global(activation),
+            prologue: None,
             metadata,
             out,
         },
@@ -330,7 +331,7 @@ fn indexed_gemv(
         conversions,
         epilogue,
         read,
-    ))
+    )
 }
 
 /// The tiled indexed contraction (prefill, many rows): [`tiled_body`] over the grouping's padded positions in one

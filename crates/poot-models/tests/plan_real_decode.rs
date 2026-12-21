@@ -112,9 +112,11 @@ fn real_decode_graph(dense: poot_models::test_support::dense::Dense, cap: usize)
 /// POOT-1572: -1 on both, the `[rows]` prefix of the position slot is a view the executor binds at the slot's start.
 /// POOT-1754: -24 on both (-1/layer), closed-diamond contraction epilogues fold `silu` into each layer's gate projection.
 /// POOT-1756: -72 on both (-3/layer: `q/k/v` -2/layer, `gate/up` -1/layer), horizontal sibling contraction fusion.
+/// Multi-arm post-projection RoPE + in-place KV writes (-3/layer = -72) and cost-scored pre-projection
+/// RMSNorm GEMV prologues (-2/layer = -48) bring Qwen2.5-0.5B to 150 dispatches/token.
 const QWEN2_0_5B_DISPATCHES: Dispatches = Dispatches {
-    with_channels: 270,
-    without: 270,
+    with_channels: 150,
+    without: 150,
 };
 
 /// Dispatches per token of the 28-layer Qwen3-0.6B real-config decode graph (the legacy tracer planned 539).
@@ -124,9 +126,11 @@ const QWEN2_0_5B_DISPATCHES: Dispatches = Dispatches {
 /// POOT-1572: 482 on both, the position prefix is a view as for Qwen2.5 above.
 /// POOT-1754: 454 on both (-28 = -1/layer), closed-diamond contraction epilogues fold `silu` into each layer's gate projection.
 /// POOT-1756: 370 on both (-84 = -3/layer: `q/k/v` -2/layer, `gate/up` -1/layer), horizontal sibling contraction fusion.
+/// Multi-arm post-projection QK-norm + RoPE + in-place KV writes (-5/layer = -140) and cost-scored
+/// pre-projection RMSNorm GEMV prologues (-2/layer = -56) bring Qwen3-0.6B to 174 dispatches/token.
 const QWEN3_0_6B_DISPATCHES: Dispatches = Dispatches {
-    with_channels: 370,
-    without: 370,
+    with_channels: 174,
+    without: 174,
 };
 
 /// The dispatch pin of a decode graph by whether the target carries DRAM channel data (the legalizer pads the
@@ -149,7 +153,7 @@ impl Dispatches {
 /// minus the one the in-place write does not need, plus the one gather of the step's rows of the block table
 /// (shared by every layer's attention). Before attention read the pools in place this was 96 more (one gather and
 /// one transpose per layer and per K and V).
-const QWEN2_0_5B_PAGED_DISPATCHES: usize = 271;
+const QWEN2_0_5B_PAGED_DISPATCHES: usize = 151;
 
 /// Dispatches `program` runs per step: every planned equation but the free ones (an alias, a strided view, or a side-output projection).
 fn dispatches(program: &Program) -> usize {
@@ -243,12 +247,8 @@ fn a_paged_decode_of_the_real_qwen2_config_dispatches_no_gather_or_transpose_of_
             vec![KeyLayout::Paged { block: KV_BLOCK }; layers],
             "{backend:?}: every layer's attention reads its pools in place"
         );
-        let written: std::collections::HashSet<ValueId> = graph
-            .eqns()
-            .iter()
-            .filter(|eqn| matches!(eqn.op, OpKind::ScatterUpdate))
-            .map(|eqn| eqn.out)
-            .collect();
+        let written: std::collections::HashSet<ValueId> =
+            program.state_commit().inplace.keys().copied().collect();
         assert_eq!(
             written.len(),
             2 * layers,

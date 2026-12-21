@@ -105,35 +105,56 @@ pub(crate) fn bf16_const_lane(
 /// a contraction activation or a row-gather index read through this table would be a const uploaded as
 /// two-byte words for a kernel that reads four-byte ones.
 fn packed_bf16_reader(op: &OpKind, position: usize) -> bool {
-    let weight = (op.dense_weight().is_some()
-        || matches!(
-            op,
-            OpKind::IndexedMatMul { .. }
-                | OpKind::ContractionEpilogue {
-                    head: ContractionHead::Indexed { .. },
-                    ..
-                }
-        ))
-        && position == 1;
-    weight
-        || match op {
-            OpKind::DenseRowGather { .. } | OpKind::Cast { to: DType::F32 } => position == 0,
-            OpKind::FusedRow(region) => region.widens_input(LocalId::new(position)),
-            // Operands `0..OPERANDS` are the head's; the region's local `n` is operand `OPERANDS + n - 1`.
-            OpKind::ContractionEpilogue { head, region } => position
-                .checked_sub(head.operands() - 1)
-                .is_some_and(|local| local >= 1 && region.widens_input(LocalId::new(local))),
-            OpKind::SiblingContraction { kind, output, .. } => {
-                let siblings = output.siblings();
-                let head_ops = kind.head_operands(siblings);
-                (matches!(kind, poot_graph_ir::SiblingKind::Dense { .. })
-                    && (1..=siblings).contains(&position))
-                    || output
-                        .extra_input_at(head_ops, position)
-                        .is_some_and(|(_, region, local)| region.widens_input(local))
+    match op {
+        OpKind::DenseContraction { .. }
+        | OpKind::GroupedDenseContraction { .. }
+        | OpKind::IndexedMatMul { .. } => position == 1,
+        OpKind::DenseRowGather { .. } | OpKind::Cast { to: DType::F32 } => position == 0,
+        OpKind::FusedRow(region) => region.widens_input(LocalId::new(position)),
+        OpKind::ContractionEpilogue {
+            head,
+            prologue,
+            region,
+        } => {
+            let pro_ops = ContractionHead::prologue_operands(prologue.as_deref());
+            if let Some(pro) = prologue.as_deref()
+                && position < pro_ops
+            {
+                return pro.widens_input(LocalId::new(position));
             }
-            _ => false,
+            let is_weight = matches!(
+                head,
+                ContractionHead::Dense { .. } | ContractionHead::Indexed { .. }
+            ) && position == pro_ops;
+            let head_ops = head.operands_with_prologue(prologue.as_deref());
+            let is_epilogue_widen = position
+                .checked_sub(head_ops - 1)
+                .is_some_and(|local| local >= 1 && region.widens_input(LocalId::new(local)));
+            is_weight || is_epilogue_widen
         }
+        OpKind::SiblingContraction {
+            kind,
+            prologue,
+            output,
+            ..
+        } => {
+            let pro_ops = ContractionHead::prologue_operands(prologue.as_deref());
+            if let Some(pro) = prologue.as_deref()
+                && position < pro_ops
+            {
+                return pro.widens_input(LocalId::new(position));
+            }
+            let siblings = output.siblings();
+            let head_ops = kind.head_operands_with_prologue(siblings, prologue.as_deref());
+            (matches!(kind, poot_graph_ir::SiblingKind::Dense { .. })
+                && (pro_ops..(pro_ops + siblings)).contains(&position))
+                || output
+                    .extra_input_at(head_ops, position)
+                    .is_some_and(|(_, region, local)| region.widens_input(local))
+        }
+        OpKind::Attention(attrs) => attrs.sink_operand_index() == Some(position),
+        _ => false,
+    }
 }
 
 /// Card 380 and card 381: true if every consumer of `id` reads it through
@@ -173,6 +194,94 @@ pub(crate) fn bf16_const_feeds_only_packed_readers(g: &Graph, views: &Views, id:
         }
     }
     consumed
+}
+
+/// Equation-table check matching [`bf16_const_feeds_only_packed_readers`] for a flat (non-view)
+/// BF16 constant read by an op whose planner only holds [`crate::predicates::GraphTables`].
+pub(crate) fn bf16_const_eqns_only_packed(
+    g: crate::predicates::GraphTables<'_>,
+    id: ValueId,
+) -> bool {
+    let mut consumed = false;
+    for eqn in g.eqns {
+        for (position, operand) in eqn.inputs.iter().enumerate() {
+            if !matches!(operand, Atom::Value(value) if *value == id) {
+                continue;
+            }
+            consumed = true;
+            if !packed_bf16_reader(&eqn.op, position) {
+                return false;
+            }
+        }
+    }
+    consumed
+}
+
+/// Fold a widening `Cast { to: F32 }` of a narrow (`BF16` or `F16`) per-head sink operand directly
+/// into [`OpKind::Attention`], so the attention kernel widens the sink on load instead of launching
+/// a standalone cast. Any target that cannot lower a narrow non-const sink reverts this rewrite
+/// without reverting `flash_attention`.
+pub(crate) fn fold_narrow_attention_sinks(g: &Graph) -> Result<Graph, EditError> {
+    let mut producer: ValueTable<Option<usize>> = ValueTable::filled(g.values().len(), None);
+    for (i, eqn) in g.eqns().iter().enumerate() {
+        producer[eqn.out] = Some(i);
+    }
+    let pinned: HashSet<ValueId> = g.liveness_roots().collect();
+    let mut changed = false;
+    let eqns: Vec<Eqn> = g
+        .eqns()
+        .iter()
+        .map(|eqn| {
+            let OpKind::Attention(attrs) = &eqn.op else {
+                return eqn.clone();
+            };
+            let Some(sink_pos) = attrs.sink_operand_index() else {
+                return eqn.clone();
+            };
+            let Some(Atom::Value(q_id)) = eqn.inputs.first() else {
+                return eqn.clone();
+            };
+            if g.aval(*q_id).dtype != DType::F32 {
+                return eqn.clone();
+            }
+            let Some(Atom::Value(sink_val)) = eqn.inputs.get(sink_pos) else {
+                return eqn.clone();
+            };
+            let Some(cast_idx) = producer[*sink_val] else {
+                return eqn.clone();
+            };
+            let cast_eqn = &g.eqns()[cast_idx];
+            let (OpKind::Cast { to: DType::F32 }, [Atom::Value(src)]) =
+                (&cast_eqn.op, cast_eqn.inputs.as_slice())
+            else {
+                return eqn.clone();
+            };
+            if !matches!(g.aval(*src).dtype, DType::F16 | DType::BF16) || pinned.contains(src) {
+                return eqn.clone();
+            }
+            let mut rewritten = eqn.clone();
+            rewritten.inputs[sink_pos] = Atom::Value(*src);
+            let in_types: Vec<TensorType> = rewritten
+                .inputs
+                .iter()
+                .map(|atom| match atom {
+                    Atom::Value(v) => g.aval(*v).clone(),
+                    Atom::Lit(s) => s.ty(),
+                })
+                .collect();
+            if rewritten.op.infer(&in_types).ok().as_ref() == Some(g.aval(eqn.out)) {
+                changed = true;
+                rewritten
+            } else {
+                eqn.clone()
+            }
+        })
+        .collect();
+    if changed {
+        crate::passes::with_eqns(g, eqns)
+    } else {
+        Ok(g.clone())
+    }
 }
 
 /// A rewritten equation's operand map, keyed by the `ValueId` it reads: which equation index

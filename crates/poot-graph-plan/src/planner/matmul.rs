@@ -597,8 +597,12 @@ pub(super) fn plan(
         }
         OpKind::ContractionEpilogue {
             head: head @ ContractionHead::MatMul { .. },
+            prologue,
             region,
         } => {
+            if prologue.is_some() {
+                return Err(site.refuse(Capability::DtypeLowering));
+            }
             // The head's operands and result share one dtype (the fuse rule's contract), and the generated
             // serial kernel is the lowering: it rounds the f32 accumulator through that dtype before the
             // epilogue reads it, as the unfused program's store does.

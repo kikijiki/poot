@@ -122,10 +122,18 @@ fn bf16_prefill_and_decode_graphs_plan_on_wgpu_and_rocm() {
                 "{what} on {backend:?}: a BF16 MatMul survived the dense fold"
             );
             assert!(
-                prepared
-                    .eqns()
-                    .iter()
-                    .any(|e| matches!(e.op, OpKind::DenseContraction { .. })),
+                prepared.eqns().iter().any(|e| matches!(
+                    e.op,
+                    OpKind::DenseContraction { .. }
+                        | OpKind::ContractionEpilogue {
+                            head: poot_graph_ir::ContractionHead::Dense { .. },
+                            ..
+                        }
+                        | OpKind::SiblingContraction {
+                            kind: poot_graph_ir::SiblingKind::Dense { .. },
+                            ..
+                        }
+                )),
                 "{what} on {backend:?}: the BF16 projections must fold into DenseContractions"
             );
             assert!(

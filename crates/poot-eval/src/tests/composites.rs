@@ -413,6 +413,7 @@ fn contraction_epilogue_composite_is_the_traced_matmul_then_chain() {
         head: ContractionHead::MatMul {
             precision: poot_graph_ir::OperandPrecision::Exact,
         },
+        prologue: None,
         region,
     };
     assert_composite_matches_chain("contraction_epilogue", op, &inputs, |b, t| {
@@ -757,6 +758,7 @@ fn a_narrow_head_rounds_before_its_residual_in_the_composite_and_the_chain() {
             head: ContractionHead::MatMul {
                 precision: poot_graph_ir::OperandPrecision::Exact,
             },
+            prologue: None,
             region: one_step_region(ElementwiseBinOp::Add),
         };
         let composite = evaluate(&one_equation(op, &inputs)).unwrap();
@@ -811,6 +813,7 @@ fn every_step_of_a_narrow_epilogue_rounds_through_the_head_dtype() {
         head: ContractionHead::MatMul {
             precision: poot_graph_ir::OperandPrecision::Exact,
         },
+        prologue: None,
         region,
     };
     // Inputs: A = [1], B = [1] (head 1.0), then the leaf `tie` read by both steps.

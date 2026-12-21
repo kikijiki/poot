@@ -14,20 +14,21 @@
 //! out)` (activation is `eqn.inputs[0]`, the carrier is `eqn.inputs[1]`). A standalone `PackedDequant`
 //! has no kernel: nothing materializes a packed weight.
 
-use super::gemv_geometry::{GemvSite, NO_GEOMETRY, packed_gemv_geometry};
+use super::gemv_geometry::{GemvSite, NO_GEOMETRY, build_gemv_prologue, packed_gemv_geometry};
 use super::matmul::TiledDispatch;
 use super::{
     Binding, BodyLimits, Capability, ContractionHead, ContractionSpec, DType, Eqn, FusedRegion,
     KernelRequest, OpKind, PackedRequest, PlanError, Planned, PlannedDispatch, ScratchId, Sink,
-    Source, matmul, value_ids,
+    Source, ValueId, matmul, value_ids,
 };
 use crate::device_validation::ResourceRefusal;
 use crate::planner::{GraphTables, PlanCtx, finalize};
-use crate::predicates::{IndexedRows, gemv_wins, packed_contraction_m_per_block};
+use crate::predicates::{IndexedRows, LayoutDemand, gemv_wins, packed_contraction_m_per_block};
 use crate::refusal::{Pins, Site};
 use crate::types::ScratchDecl;
 use poot_graph_ir::{
     ActivationQuant, ContractionRows, ExpertGrouping, ExpertRows, FragmentDtype, OperandPrecision,
+    RowRegion,
 };
 use poot_kernelgen::{
     PackedContraction, PackedKernelOp, PackedKernelSpec, PackedQ8_1Contraction, PackedRows,
@@ -35,6 +36,49 @@ use poot_kernelgen::{
     WeightLayout,
 };
 use poot_target::{Backend, DeviceCaps};
+
+/// Layout demand for packed ops:
+/// - prologue F32 leaves read through arbitrary views;
+/// - operand 0 (`activation`) of an exact per-row indexed packed GEMV admits a 2-D stride-0
+///   broadcast view (`strides == [0, 1]`, `offset == 0`) so `[1, k, K] -> [k, K]` needs no copy;
+/// - all other operands read flat.
+pub(super) fn layout_demand(
+    g: GraphTables<'_>,
+    eqn: &Eqn,
+    position: usize,
+    value: ValueId,
+) -> LayoutDemand {
+    match &eqn.op {
+        OpKind::ContractionEpilogue {
+            prologue: Some(pro),
+            ..
+        } if position < pro.n_inputs && g.aval(value).dtype == DType::F32 => LayoutDemand::Any,
+        OpKind::PackedContraction {
+            rows:
+                ContractionRows::Indexed {
+                    rows: ExpertRows::PerRow,
+                    ..
+                },
+            precision: OperandPrecision::Exact,
+            ..
+        }
+        | OpKind::ContractionEpilogue {
+            head:
+                ContractionHead::Packed {
+                    rows:
+                        ContractionRows::Indexed {
+                            rows: ExpertRows::PerRow,
+                            ..
+                        },
+                    precision: OperandPrecision::Exact,
+                    ..
+                },
+            prologue: None,
+            ..
+        } if position == 0 => LayoutDemand::RowBroadcastOrDense,
+        _ => LayoutDemand::Dense,
+    }
+}
 
 /// Plan one imported packed equation. A descriptor card 542a's table does not admit for this op is
 /// refused with `Capability::PackedLowering`; a standalone `PackedDequant`, which no kernel lowers, with
@@ -55,7 +99,16 @@ pub(super) fn plan(
             descriptor,
             rows,
             precision,
-        } => try_plan_contraction(ctx, backend, caps, *descriptor, *rows, *precision, None),
+        } => try_plan_contraction(
+            ctx,
+            backend,
+            caps,
+            *descriptor,
+            *rows,
+            *precision,
+            None,
+            None,
+        ),
         // A packed contraction followed by its pointwise epilogue (`fuse_contraction_epilogues`): the same
         // Gemv as above with the epilogue applied to each column's sum before its store.
         OpKind::ContractionEpilogue {
@@ -65,6 +118,7 @@ pub(super) fn plan(
                     rows,
                     precision,
                 },
+            prologue,
             region,
         } => try_plan_contraction(
             ctx,
@@ -73,6 +127,7 @@ pub(super) fn plan(
             *descriptor,
             *rows,
             *precision,
+            prologue.as_deref(),
             Some(region),
         ),
         OpKind::PackedRowGather { descriptor } => {
@@ -162,6 +217,10 @@ fn try_plan_row_gather(
 /// `DispatchSizeOverflow` naming the equation, before any dispatch - no widening ever touches this arm
 /// (a packed contraction request owns its launch, `LaunchOwnership::OwnsLaunch`), since widening the baked
 /// 64-lane workgroup would corrupt the fixed-size LDS tile regardless of the grid.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "packed contraction planning takes ctx, backend, caps, descriptor, rows, precision, optional prologue, and optional epilogue"
+)]
 fn try_plan_contraction(
     ctx: &PlanCtx<'_>,
     backend: Backend,
@@ -169,12 +228,16 @@ fn try_plan_contraction(
     descriptor: poot_quant::PackedWeight,
     rows: ContractionRows,
     precision: OperandPrecision,
+    prologue: Option<&RowRegion>,
     epilogue: Option<&FusedRegion>,
 ) -> Result<Planned, PlanError> {
     if matches!(
         precision,
         OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1)
     ) {
+        if prologue.is_some() {
+            return Err(ctx.site(backend).refuse(Capability::DtypeLowering));
+        }
         return try_plan_q8_1_contraction(ctx, backend, caps, descriptor, rows, epilogue);
     }
     let PlanCtx {
@@ -199,24 +262,35 @@ fn try_plan_contraction(
     let ids = value_ids(eqn);
     // The fragment dtype the activation is stored in, when the planner stored it narrow (POOT-1448, POOT-1339):
     // read as stored by the tiled body, which needs native two-byte elements for it.
-    let activation_stored = match ids.first() {
-        Some(&activation) => match g.aval(activation).dtype {
-            DType::BF16 | DType::F16 if !caps.native_two_byte_floats => {
-                return Err(site.refuse(Capability::DtypeLowering));
-            }
-            DType::BF16 => Some(FragmentDtype::Bf16),
-            DType::F16 => Some(FragmentDtype::F16),
-            _ => None,
-        },
-        None => None,
+    let activation_stored = if prologue.is_some() {
+        None
+    } else {
+        match ids.first() {
+            Some(&activation) => match g.aval(activation).dtype {
+                DType::BF16 | DType::F16 if !caps.native_two_byte_floats => {
+                    return Err(site.refuse(Capability::DtypeLowering));
+                }
+                DType::BF16 => Some(FragmentDtype::Bf16),
+                DType::F16 => Some(FragmentDtype::F16),
+                _ => None,
+            },
+            None => None,
+        }
     };
     if activation_stored.is_some() && precision.fragment_dtype() != activation_stored {
         return Err(site.refuse(Capability::DtypeLowering));
     }
     let (schedule, split_k, launches) = match rows {
         ContractionRows::Blocks(blocks) => {
+            if prologue.is_some() && blocks != 1 {
+                return Err(site.refuse(Capability::DtypeLowering));
+            }
             let out_per_block = out / blocks;
-            let m_per_block = packed_contraction_m_per_block(g, eqn, descriptor, blocks);
+            let m_per_block = if prologue.is_some() {
+                1
+            } else {
+                packed_contraction_m_per_block(g, eqn, descriptor, blocks)
+            };
             let rows = blocks * m_per_block;
             let tiled = packed_blocks_shape(
                 descriptor,
@@ -260,6 +334,9 @@ fn try_plan_contraction(
                 };
                 (schedule, 1, vec![launch])
             } else {
+                if prologue.is_some() {
+                    return Err(site.refuse(Capability::DtypeLowering));
+                }
                 let (tiling, split_k, dispatches) =
                     matmul::register_tiled_launch_split_k(site, tiled, caps)?;
                 let launches = dispatches
@@ -270,6 +347,9 @@ fn try_plan_contraction(
             }
         }
         ContractionRows::Indexed { experts, rows } => {
+            if prologue.is_some() {
+                return Err(site.refuse(Capability::DtypeLowering));
+            }
             let (schedule, launches) = plan_indexed(
                 site,
                 g,
@@ -283,26 +363,61 @@ fn try_plan_contraction(
             (schedule, 1, launches)
         }
     };
+    let head_operands = ContractionHead::Packed {
+        descriptor,
+        rows,
+        precision,
+    }
+    .operands_with_prologue(prologue);
+    let broadcast_activation = matches!(
+        (rows, schedule),
+        (
+            ContractionRows::Indexed {
+                rows: ExpertRows::PerRow,
+                ..
+            },
+            Schedule::Gemv { .. }
+        )
+    ) && prologue.is_none()
+        && ids.first().is_some_and(|&act_id| {
+            let shape = &g.aval(act_id).shape;
+            shape.len() == 2
+                && shape[0] > 1
+                && ctx
+                    .views
+                    .get(&act_id)
+                    .is_some_and(|view| view.layout.strides.first().copied() == Some(0))
+        });
+    let kg_prologue = match (prologue, schedule) {
+        (Some(pro), Schedule::Gemv { width, .. }) => Some(Box::new(build_gemv_prologue(
+            site,
+            ctx,
+            pro,
+            k,
+            width as usize,
+            backend,
+            caps,
+        )?)),
+        (Some(_), _) => return Err(site.refuse(Capability::DtypeLowering)),
+        (None, _) => None,
+    };
     let epilogue = match epilogue {
+        Some(region) if prologue.is_some() && ContractionHead::is_identity_epilogue(region) => None,
         // Both schedules carry the epilogue (the Gemv in its column store, the tiled body in the shared tiled
         // epilogue), so the fuse rule forms one over every packed head (`epilogue_head_lowers`). Only the tiled
         // body stores a narrowed output, into a buffer of native two-byte elements.
         Some(region) => Some(matmul::epilogue_of(
             site,
             ctx,
-            ContractionHead::Packed {
-                descriptor,
-                rows,
-                precision,
-            }
-            .operands(),
+            head_operands,
             region,
             !matches!(schedule, Schedule::Gemv { .. }) && caps.native_two_byte_floats,
         )?),
         None => None,
     };
     let request = |PackedLaunch { grid, meta }: PackedLaunch,
-                   epilogue: Option<poot_kernelgen::Epilogue>| {
+                   epilogue: Option<poot_kernelgen::Epilogue>,
+                   prologue: Option<Box<poot_kernelgen::GemvPrologue>>| {
         KernelRequest::Contraction(ContractionSpec::Packed(PackedContraction {
             format,
             rows: match rows {
@@ -315,14 +430,16 @@ fn try_plan_contraction(
             meta,
             precision,
             activation_stored,
+            broadcast_activation,
+            prologue,
         }))
     };
     // The longest binding a dispatch makes: each weight source at its uploaded word count (the guard word
     // included; multiplied by `experts` for an indexed expert stack), every other value operand (the
     // activation, row ids/grouping, and any epilogue leaves) at its element count, the output (or Split-K
     // partial scratch) and the metadata.
-    let lead = rows.leading_operands();
-    let head_operands = lead + descriptor.sources().len();
+    let pro_ops = ContractionHead::prologue_operands(prologue);
+    let lead = pro_ops + rows.leading_operands() - 1;
     let carriers = lead..head_operands;
     let stack_experts: u64 = match rows {
         ContractionRows::Blocks(_) => 1,
@@ -332,7 +449,13 @@ fn try_plan_contraction(
         .into_iter()
         .enumerate()
         .filter(|(position, _)| !carriers.contains(position))
-        .map(|(_, id)| g.aval(id).shape.iter().map(|&d| d as u64).product())
+        .map(|(position, id)| {
+            if position == 0 && broadcast_activation {
+                k as u64
+            } else {
+                g.aval(id).shape.iter().map(|&d| d as u64).product()
+            }
+        })
         .collect();
     let out_or_partial = (out_numel as u64).saturating_mul(split_k as u64);
     let longest = |meta: &[u32]| -> u64 {
@@ -361,7 +484,7 @@ fn try_plan_contraction(
                 let longest = longest(&launch.meta);
                 Ok(Planned::generated_dispatch_bounded(
                     site,
-                    request(launch, None),
+                    request(launch, None, None),
                     backend,
                     caps,
                     longest,
@@ -389,7 +512,13 @@ fn try_plan_contraction(
         match <[PackedLaunch; 1]>::try_from(launches) {
             Ok([launch]) => {
                 let longest = longest(&launch.meta);
-                Planned::generated_bounded(site, request(launch, epilogue), backend, caps, longest)?
+                Planned::generated_bounded(
+                    site,
+                    request(launch, epilogue, kg_prologue),
+                    backend,
+                    caps,
+                    longest,
+                )?
             }
             Err(launches) => Planned::split(
                 launches
@@ -398,7 +527,7 @@ fn try_plan_contraction(
                         let longest = longest(&launch.meta);
                         Planned::generated_dispatch_bounded(
                             site,
-                            request(launch, epilogue.clone()),
+                            request(launch, epilogue.clone(), kg_prologue.clone()),
                             backend,
                             caps,
                             longest,

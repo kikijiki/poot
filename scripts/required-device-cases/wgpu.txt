@@ -347,6 +347,7 @@ poot-wgpu-device::device_timing	wgpu_dispatch_times_keep_their_plan_labels_acros
 poot-wgpu-device::device_timing	wgpu_replays_report_their_host_cost
 poot-wgpu-device::flush_policy	a_cut_replay_keeps_two_submits_in_flight
 poot-wgpu-device::flush_policy	a_stage_is_one_submit_without_a_watchdog_budget_and_cut_with_one
+poot-wgpu-device::gemv_prologue	wgpu_gemv_prologue_and_broadcast_indexed_match_oracle
 poot-wgpu-device::graph	dense_gemv::a_contraction_keeps_its_lds_width_through_the_planner_on_wgpu
 poot-wgpu-device::graph	dense_gemv::the_dense_gemv_meets_tier_2_in_every_lane_and_launch_on_wgpu
 poot-wgpu-device::graph	epilogue::a_dense_bf16_weight_epilogue_matches_the_oracle_on_wgpu

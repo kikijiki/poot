@@ -31,6 +31,8 @@ fn packed(format: WeightFormat, rows: kg::PackedRows) -> kg::KernelRequest {
         meta: vec![256, 256],
         precision: poot_graph_ir::OperandPrecision::Exact,
         activation_stored: None,
+        broadcast_activation: false,
+        prologue: None,
     }))
 }
 
@@ -41,6 +43,7 @@ fn dense(weight: BufferStorage) -> kg::KernelRequest {
         k: 256,
         n: 256,
         epilogue: None,
+        prologue: None,
     })
 }
 

@@ -441,6 +441,7 @@ fn matmul_contraction_epilogue_indexed_matmul_evaluate() {
                 head: ContractionHead::MatMul {
                     precision: poot_graph_ir::OperandPrecision::Exact,
                 },
+                prologue: None,
                 region: FusedRegion {
                     n_inputs: 2,
                     steps: vec![FusedStep {

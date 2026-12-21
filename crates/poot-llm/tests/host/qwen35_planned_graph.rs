@@ -130,22 +130,46 @@ fn qwen35_wgpu_prepared_graph_holds_no_widened_lm_head_weight() {
         "a widened or retyped head weight is the F32 copy this card exists to remove"
     );
 
-    // Exactly one contraction reads the head constant directly, with no transpose (a second full-size
-    // buffer; card 258 tripped the iGPU watchdog with that dispatch shape).
+    // Exactly one contraction reads the head constant directly (either standalone `DenseContraction`
+    // or `ContractionEpilogue` with `final_norm` fused as its single-row reduction prologue), with no
+    // transpose (a second full-size buffer; card 258 tripped the iGPU watchdog with that dispatch shape).
     let readers = prepared
         .eqns()
         .iter()
-        .filter(|eqn| operand_value(eqn, 1) == Some(prepared_head))
+        .filter(|eqn| {
+            eqn.inputs
+                .iter()
+                .any(|a| matches!(a, Atom::Value(v) if *v == prepared_head))
+        })
         .collect::<Vec<_>>();
     assert_eq!(readers.len(), 1, "one equation reads the head weight");
-    assert_eq!(
-        readers[0].op,
-        OpKind::DenseContraction {
-            weight: DType::BF16,
-            precision: poot_graph_ir::OperandPrecision::Exact
-        },
-        "the head is a BF16 contraction over the checkpoint constant, not a copy of it"
-    );
+    match &readers[0].op {
+        OpKind::DenseContraction { weight, precision } => {
+            assert_eq!(operand_value(readers[0], 1), Some(prepared_head));
+            assert_eq!(
+                (*weight, *precision),
+                (DType::BF16, poot_graph_ir::OperandPrecision::Exact),
+                "the head is a BF16 contraction over the checkpoint constant, not a copy of it"
+            );
+        }
+        OpKind::ContractionEpilogue { head, prologue, .. } => {
+            let weight_pos = 1 + prologue
+                .as_ref()
+                .map_or(0, |p| p.n_inputs.saturating_sub(1));
+            assert_eq!(operand_value(readers[0], weight_pos), Some(prepared_head));
+            assert_eq!(
+                *head,
+                poot_graph_ir::ContractionHead::Dense {
+                    weight: DType::BF16,
+                    precision: poot_graph_ir::OperandPrecision::Exact,
+                },
+                "the head is a BF16 contraction over the checkpoint constant, not a copy of it"
+            );
+        }
+        other => panic!(
+            "the head must be a BF16 dense contraction over the checkpoint constant, got {other:?}"
+        ),
+    }
     assert!(
         !prepared.eqns().iter().any(|eqn| {
             matches!(eqn.op, OpKind::Transpose { .. })

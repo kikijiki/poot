@@ -33,6 +33,7 @@ fn interpret(scores: &[Vec<f32>], eligible: Option<&[Vec<f32>]>) -> Vec<Vec<f32>
         rows: scores.len(),
         experts,
         masked: eligible.is_some(),
+        top_k: None,
     };
     let generated = generate(
         &KernelRequest::StableRank(spec.clone()),
@@ -195,6 +196,7 @@ fn the_kernel_lowers_to_spirv_and_ptx() {
                 rows: 3,
                 experts: 300,
                 masked,
+                top_k: None,
             }),
             &poot_test_util::device_caps::wgpu_rdna3_igpu(),
             &limits(),
@@ -236,6 +238,7 @@ fn the_spec_names_its_lanes_and_workgroup_memory() {
         rows: 1,
         experts,
         masked: false,
+        top_k: None,
     };
     assert_eq!((spec(1).lanes(), spec(1).lds_bytes()), (1, 16));
     assert_eq!((spec(5).lanes(), spec(5).lds_bytes()), (4, 64));
@@ -255,6 +258,7 @@ fn an_extent_no_rank_can_name_is_refused() {
                 rows,
                 experts,
                 masked: false,
+                top_k: None,
             }),
             &poot_test_util::device_caps::wgpu_rdna3_igpu(),
             &limits(),

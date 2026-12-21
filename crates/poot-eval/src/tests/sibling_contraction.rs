@@ -503,6 +503,7 @@ fn separate_dense_2_3_4_way_sibling_contractions_match_primitive_chains_to_bits(
                 .equation(
                     OpKind::SiblingContraction {
                         kind: SiblingKind::Dense { weight: weight_dt },
+                        prologue: None,
                         output: SiblingOutput::Separate { epilogues },
                         precision: OperandPrecision::Exact,
                     },
@@ -573,6 +574,7 @@ fn separate_dense_2_3_4_way_sibling_contractions_match_primitive_chains_to_bits(
                     .equation(
                         OpKind::SiblingContraction {
                             kind: SiblingKind::Dense { weight: weight_dt },
+                            prologue: None,
                             output: SiblingOutput::Separate {
                                 epilogues: vec![Some(bias_add_region(DType::BF16)), None],
                             },
@@ -734,6 +736,7 @@ fn separate_packed_2_3_4_way_sibling_contractions_match_single_siblings_to_bits(
                 .equation(
                     OpKind::SiblingContraction {
                         kind: SiblingKind::Packed { descriptors },
+                        prologue: None,
                         output: SiblingOutput::Separate { epilogues },
                         precision: OperandPrecision::Exact,
                     },
@@ -975,6 +978,7 @@ fn combined_dense_and_packed_glu_and_3way_match_primitive_chains_to_bits() {
             let (comp_g, comp_in) = super::composites::one_equation(
                 OpKind::SiblingContraction {
                     kind: SiblingKind::Dense { weight: weight_dt },
+                    prologue: None,
                     output: SiblingOutput::Combined { siblings, region },
                     precision: OperandPrecision::Exact,
                 },
@@ -1026,6 +1030,7 @@ fn combined_dense_and_packed_glu_and_3way_match_primitive_chains_to_bits() {
                         kind: SiblingKind::Packed {
                             descriptors: vec![p0.weight(), p1.weight()],
                         },
+                        prologue: None,
                         output: SiblingOutput::Combined {
                             siblings: 2,
                             region: region.clone(),

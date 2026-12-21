@@ -284,6 +284,7 @@ fn a_contraction_epilogue_reads_its_head_operands_as_declared() {
         let epilogue = evaluate(&one_equation(
             OpKind::ContractionEpilogue {
                 head: ContractionHead::MatMul { precision },
+                prologue: None,
                 region: region.clone(),
             },
             &[x.clone(), w.clone(), bias.clone()],

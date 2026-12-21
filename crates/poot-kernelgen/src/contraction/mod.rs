@@ -17,6 +17,7 @@ mod indexed;
 #[cfg(test)]
 mod invariant;
 mod probe;
+mod prologue;
 mod sibling;
 mod tiled;
 
@@ -36,13 +37,16 @@ pub(crate) use dense::{
 };
 pub(crate) use epilogue::{BoundEpilogue, emit_combined_epilogue, emit_epilogue};
 pub use epilogue::{Epilogue, EpilogueInput, EpilogueLeaf, EpilogueStep};
-pub(crate) use gemv::{GemvLaunch, GemvParams, Phased, RunAt, RunRead, gemv_body};
+pub(crate) use gemv::{
+    ActivationSource, GemvLaunch, GemvParams, GemvPrologueEmit, Phased, RunAt, RunRead, gemv_body,
+};
 pub use gemv_cost::{GemvBodyCost, WarpLaneMap};
 pub(crate) use indexed::{
     META_EXPERTS, META_N, META_PACKED_SLAB_WORDS, RowExpert, emit_poison, emit_row_expert,
     indexed_contraction,
 };
 pub use probe::{Feasibility, SpillCheck};
+pub use prologue::GemvPrologue;
 pub(crate) use sibling::sibling_contraction;
 pub use sibling::{SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights};
 #[cfg(any(test, feature = "test-support"))]

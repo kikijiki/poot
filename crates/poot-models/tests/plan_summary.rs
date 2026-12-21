@@ -856,8 +856,8 @@ fn literal_launch_counts() {
     let registry = registry();
     let corpus = corpus(&registry);
     for (name, launches) in [
-        ("parity.qwen2.decode", 28usize),
-        ("parity.qwen3.decode", 32),
+        ("parity.qwen2.decode", 17usize),
+        ("parity.qwen3.decode", 17),
     ] {
         let graph = corpus
             .iter()

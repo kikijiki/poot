@@ -1,4 +1,4 @@
-use poot_graph_ir::{FusedOp, FusedOperand, FusedStep, LocalId};
+use poot_graph_ir::{FusedOp, FusedOperand, FusedStep, LocalId, TensorType, ValueMeta};
 
 use super::fuse::{is_i32_pointwise, lone_pointwise_region};
 use super::{
@@ -169,6 +169,34 @@ fn widen_row_input(region: &mut RowRegion, input: LocalId, to: DType) {
             RowStep::Reduce { input: reduced, .. } => {
                 *reduced = widened_operand(reduced, input, n);
             }
+            RowStep::Reshape { input: src, .. } => {
+                *src = widened_local(*src, input, n);
+            }
+            RowStep::Rope {
+                input: src,
+                cos,
+                sin,
+                ..
+            } => {
+                *src = widened_local(*src, input, n);
+                *cos = widened_local(*cos, input, n);
+                *sin = widened_local(*sin, input, n);
+            }
+            RowStep::WriteSlice {
+                base,
+                update,
+                index,
+                ..
+            } => {
+                *base = widened_local(*base, input, n);
+                *update = widened_local(*update, input, n);
+                *index = widened_operand(index, input, n);
+            }
+            RowStep::ScatterRows { base, src, slots } => {
+                *base = widened_local(*base, input, n);
+                *src = widened_local(*src, input, n);
+                *slots = widened_local(*slots, input, n);
+            }
         }
     }
     region.steps.insert(
@@ -238,9 +266,11 @@ fn fold_one_index_cast(g: &Graph) -> Option<GraphEdit> {
     })
 }
 
-/// The cast `cast` as the last step of its producer, which then writes the cast's value. When the value's
-/// one reader is a float pointwise equation of the same shape, the region joins it: one kernel computes the
-/// exact words, converts them and runs the arithmetic that reads them.
+/// The cast `cast` as the last step of its producer (directly or across single-use unpinned
+/// `Reshape` boundaries, since `Reshape` commutes with `Cast`), which then writes the cast's value.
+/// When the value's one reader (directly or across single-use unpinned `Reshape`s) is a float
+/// pointwise equation, the region joins it: one kernel computes the exact words, converts them and
+/// runs the arithmetic that reads them.
 fn fold_into_producer(
     g: &Graph,
     cast: usize,
@@ -251,10 +281,24 @@ fn fold_into_producer(
     let Atom::Value(source) = g.eqns()[cast].inputs[0] else {
         return None;
     };
-    let p = producer[source]?;
-    if readers[source].len() != 1 || pinned.contains(&source) {
-        return None;
-    }
+    let mut pre_reshapes: Vec<usize> = Vec::new();
+    let mut cur = source;
+    let p = loop {
+        if readers[cur].len() != 1 || pinned.contains(&cur) {
+            return None;
+        }
+        let prod = producer[cur]?;
+        let prod_eqn = &g.eqns()[prod];
+        if matches!(prod_eqn.op, OpKind::Reshape { .. })
+            && let [Atom::Value(prev)] = prod_eqn.inputs.as_slice()
+            && g.aval(*prev).dtype == DType::I32
+        {
+            pre_reshapes.push(prod);
+            cur = *prev;
+            continue;
+        }
+        break prod;
+    };
     let produced = &g.eqns()[p];
     if g.aval(produced.out).dtype != DType::I32 {
         return None;
@@ -284,35 +328,199 @@ fn fold_into_producer(
     });
     region.output = LocalId::new(region.n_inputs + region.steps.len() - 1);
     let cast_out = g.eqns()[cast].out;
+    let prod_shape = g.aval(cur).shape.clone();
+
+    let mut folded = g.edit();
+    let mut post_reshapes: Vec<usize> = Vec::new();
+    let mut fwd_val = cast_out;
+    let mut joined: Option<(usize, Vec<Eqn>, Eqn)> = None;
+    while !pinned.contains(&fwd_val) && readers[fwd_val].len() == 1 {
+        let reader = readers[fwd_val][0];
+        let reader_eqn = &g.eqns()[reader];
+        if matches!(reader_eqn.op, OpKind::Reshape { .. })
+            && matches!(reader_eqn.inputs.as_slice(), [Atom::Value(src)] if *src == fwd_val)
+        {
+            post_reshapes.push(reader);
+            fwd_val = reader_eqn.out;
+            continue;
+        }
+        if g.aval(reader_eqn.out).shape == prod_shape {
+            joined = join_reader(g, reader, fwd_val, &region, &leaves)
+                .map(|(r, merged)| (r, Vec::new(), merged));
+        } else {
+            joined = join_reader_reshaped(
+                &mut folded,
+                g,
+                producer,
+                reader,
+                fwd_val,
+                &region,
+                &leaves,
+                &prod_shape,
+            );
+        }
+        break;
+    }
+
+    if let Some((reader, leaf_reshapes, merged)) = joined {
+        let mut removed: HashSet<usize> = HashSet::from([p, cast]);
+        removed.extend(pre_reshapes);
+        removed.extend(post_reshapes);
+        let mut eqns: Vec<Eqn> = Vec::with_capacity(g.eqns().len() + leaf_reshapes.len());
+        for (idx, eqn) in g.eqns().iter().enumerate() {
+            if idx == reader {
+                eqns.extend(leaf_reshapes.iter().cloned());
+                eqns.push(merged.clone());
+            } else if !removed.contains(&idx) {
+                eqns.push(eqn.clone());
+            }
+        }
+        folded.set_eqns(eqns);
+        return Some(folded);
+    }
+
     let mut eqns = g.eqns().to_vec();
     let mut removed = vec![cast];
-    let joined = match readers[cast_out].as_slice() {
-        [reader] if !pinned.contains(&cast_out) => {
-            join_reader(g, *reader, cast_out, &region, &leaves)
-        }
-        _ => None,
-    };
-    match joined {
-        Some((reader, merged)) => {
-            eqns[reader] = merged;
-            removed.push(p);
-        }
-        None => {
-            eqns[p] = Eqn {
-                op: OpKind::Fused(region),
-                inputs: leaves,
-                out: cast_out,
-                layer: produced.layer,
-            };
-        }
+    if let Some(&last_pre) = pre_reshapes.first() {
+        folded.set_value_dtype(cur, DType::F32);
+        eqns[p] = Eqn {
+            op: OpKind::Fused(region),
+            inputs: leaves,
+            out: cur,
+            layer: produced.layer,
+        };
+        eqns[last_pre] = Eqn {
+            op: OpKind::Reshape {
+                shape: g.aval(cast_out).shape.clone(),
+            },
+            inputs: vec![Atom::Value(cur)],
+            out: cast_out,
+            layer: g.eqns()[last_pre].layer,
+        };
+        removed.extend(&pre_reshapes[1..]);
+    } else {
+        eqns[p] = Eqn {
+            op: OpKind::Fused(region),
+            inputs: leaves,
+            out: cast_out,
+            layer: produced.layer,
+        };
     }
     removed.sort_unstable();
     for index in removed.into_iter().rev() {
         eqns.remove(index);
     }
-    let mut folded = g.edit();
     folded.set_eqns(eqns);
     Some(folded)
+}
+
+/// Like [`join_reader`], when `producer` ran at `prod_shape` and reached `reader` (at `target_shape`)
+/// through equal-numel `Reshape` boundaries: reshape each `prod_shape` leaf of `producer` to
+/// `target_shape` (leaving scalar/unit leaves as-is) and inline `producer` into `reader` when the
+/// merged region infers identically to `reader`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "carries graph edit state, producer table, and both regions to align across reshape"
+)]
+fn join_reader_reshaped(
+    folded: &mut GraphEdit,
+    g: &Graph,
+    producer_of: &ValueTable<Option<usize>>,
+    reader: usize,
+    value: ValueId,
+    producer: &FusedRegion,
+    producer_leaves: &[Atom],
+    prod_shape: &[usize],
+) -> Option<(usize, Vec<Eqn>, Eqn)> {
+    let eqn = &g.eqns()[reader];
+    if !reads_float_pointwise(g, eqn) {
+        return None;
+    }
+    let target_aval = g.aval(eqn.out);
+    let target_shape = &target_aval.shape;
+    if g.aval(value).shape != *target_shape {
+        return None;
+    }
+    let prod_numel: usize = prod_shape.iter().product();
+    let target_numel: usize = target_shape.iter().product();
+    if prod_numel == 0 || prod_numel != target_numel {
+        return None;
+    }
+    let committed_vals = folded.values().len();
+    let mut leaf_reshapes: Vec<Eqn> = Vec::new();
+    let mut reshaped_map: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut aligned_leaves: Vec<Atom> = Vec::with_capacity(producer_leaves.len());
+    for leaf in producer_leaves {
+        match leaf {
+            Atom::Lit(s) => aligned_leaves.push(Atom::Lit(*s)),
+            Atom::Value(v) => {
+                let v_aval = g.aval(*v);
+                let v_numel: usize = v_aval.shape.iter().product();
+                if v_aval.shape == *target_shape
+                    || (v_numel == 1 && v_aval.shape.len() <= target_shape.len())
+                {
+                    aligned_leaves.push(Atom::Value(*v));
+                } else if v_aval.shape == *prod_shape {
+                    if let Some(&cached) = reshaped_map.get(v) {
+                        aligned_leaves.push(Atom::Value(cached));
+                        continue;
+                    }
+                    let is_strided = producer_of[*v].is_some_and(|p_idx| {
+                        let p_eqn = &g.eqns()[p_idx];
+                        matches!(p_eqn.op, OpKind::Transpose { .. } | OpKind::Slice { .. })
+                            || (matches!(p_eqn.op, OpKind::Broadcast { .. })
+                                && matches!(p_eqn.inputs.as_slice(), [Atom::Value(src)]
+                                    if g.aval(*src).shape.iter().product::<usize>() != v_numel))
+                    });
+                    if is_strided {
+                        folded.truncate_values(committed_vals);
+                        return None;
+                    }
+                    let r_op = OpKind::Reshape {
+                        shape: target_shape.clone(),
+                    };
+                    let expected = TensorType::new(target_shape.clone(), v_aval.dtype);
+                    if r_op.infer(std::slice::from_ref(v_aval)).as_ref() != Ok(&expected) {
+                        folded.truncate_values(committed_vals);
+                        return None;
+                    }
+                    let r_id = folded.push_value(ValueMeta::new(expected, Storage::Device, None));
+                    leaf_reshapes.push(Eqn {
+                        op: r_op,
+                        inputs: vec![Atom::Value(*v)],
+                        out: r_id,
+                        layer: eqn.layer,
+                    });
+                    reshaped_map.insert(*v, r_id);
+                    aligned_leaves.push(Atom::Value(r_id));
+                } else {
+                    folded.truncate_values(committed_vals);
+                    return None;
+                }
+            }
+        }
+    }
+    let Some((reader, merged)) = join_reader(g, reader, value, producer, &aligned_leaves) else {
+        folded.truncate_values(committed_vals);
+        return None;
+    };
+    let OpKind::Fused(merged_reg) = &merged.op else {
+        folded.truncate_values(committed_vals);
+        return None;
+    };
+    let in_tys: Vec<TensorType> = merged
+        .inputs
+        .iter()
+        .map(|a| match a {
+            Atom::Value(v) => folded.values()[*v].aval.clone(),
+            Atom::Lit(s) => s.ty(),
+        })
+        .collect();
+    if merged_reg.infer(&in_tys).as_ref() != Ok(target_aval) {
+        folded.truncate_values(committed_vals);
+        return None;
+    }
+    Some((reader, leaf_reshapes, merged))
 }
 
 /// `reader` with the region `producer` (over `producer_leaves`, writing `value`) inlined: the reader's one

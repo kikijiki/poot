@@ -202,7 +202,16 @@ fn optimize_preserves_results_over_random_configs() {
         let gd = trace(&m, 1, 1, cap);
         let ogd = compiled(&gd).unwrap();
         assert!(count(&ogd, |op| matches!(op, OpKind::Attention(_))) > 0);
-        assert!(count(&ogd, |op| matches!(op, OpKind::Rope { .. })) > 0);
+        assert!(
+            count(&ogd, |op| match op {
+                OpKind::Rope { .. } => true,
+                OpKind::FusedRow(r) => r
+                    .steps
+                    .iter()
+                    .any(|s| matches!(s, poot_graph_ir::RowStep::Rope { .. })),
+                _ => false,
+            }) > 0
+        );
         assert!(
             count(&ogd, |op| matches!(
                 op,
@@ -367,8 +376,8 @@ fn dispatch_count_regression_on_real_qwen2_decode_configs() {
 
 /// Dispatch counts of the real-config decode graphs at capacity 64, F32 weights, as `compile` prepares them for the
 /// representative GPU target (its dense contraction fold, sibling contraction fusion, and KV-stride legalization included).
-const PIN_QWEN2: usize = 271;
-const PIN_QWEN3: usize = 371;
+const PIN_QWEN2: usize = 150;
+const PIN_QWEN3: usize = 174;
 
 #[test]
 fn flash_default_cuts_prefill_dispatch_count() {

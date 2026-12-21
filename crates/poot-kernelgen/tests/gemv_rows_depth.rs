@@ -59,6 +59,7 @@ fn interpret(storage: BufferStorage, k: usize, rows: u32, depth: u32) -> Vec<u32
         k,
         n: N,
         epilogue: None,
+        prologue: None,
     });
     let limits = kg::BodyLimits {
         max_instructions: std::num::NonZeroUsize::new(1 << 20).unwrap(),

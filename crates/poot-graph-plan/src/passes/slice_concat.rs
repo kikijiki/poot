@@ -19,16 +19,18 @@ use poot_graph_ir::{Atom, EditError, Eqn, Graph, ValueId};
 
 use super::with_eqns;
 
-/// Rewrite every `Slice` of a `Concat` whose range lies in one part into a read of that part.
+/// Rewrite every `Slice` of a `Concat` whose range lies in one part into a read of that part, and
+/// eliminate 1-input identity `Concat` equations (forwarding unpinned outputs directly to their
+/// sole operand and rewriting pinned outputs to a zero-dispatch identity `Reshape`).
 pub(crate) fn slice_of_concat(g: &Graph) -> Result<Graph, EditError> {
     let pinned: HashSet<ValueId> = g.pinned_values().collect();
     let concats: HashMap<ValueId, &Eqn> = g
         .eqns()
         .iter()
-        .filter(|eqn| matches!(eqn.op, OpKind::Concat { .. }))
+        .filter(|eqn| matches!(eqn.op, OpKind::Concat { .. }) && eqn.inputs.len() > 1)
         .map(|eqn| (eqn.out, eqn))
         .collect();
-    // A slice that became its part: its readers read the part.
+    // A slice or 1-input concat that became its source: its readers read the source.
     let mut forwarded: HashMap<ValueId, ValueId> = HashMap::new();
     let mut eqns: Vec<Eqn> = Vec::with_capacity(g.eqns().len());
     for eqn in g.eqns() {
@@ -38,6 +40,17 @@ pub(crate) fn slice_of_concat(g: &Graph) -> Result<Graph, EditError> {
                 *value = forwarded.get(value).copied().unwrap_or(*value);
             }
         }
+        if let (OpKind::Concat { .. }, [Atom::Value(source)]) = (&eqn.op, eqn.inputs.as_slice()) {
+            if !pinned.contains(&eqn.out) {
+                forwarded.insert(eqn.out, *source);
+                continue;
+            }
+            eqn.op = OpKind::Reshape {
+                shape: g.aval(eqn.out).shape.clone(),
+            };
+            eqns.push(eqn);
+            continue;
+        }
         if let (OpKind::Slice { axis, start, end }, [Atom::Value(source)]) =
             (&eqn.op, eqn.inputs.as_slice())
             && let Some(concat) = concats.get(source)
@@ -46,6 +59,7 @@ pub(crate) fn slice_of_concat(g: &Graph) -> Result<Graph, EditError> {
             && start < end
             && let Some((part, from)) = part_containing(g, concat, *axis, *start..*end)
         {
+            let part = forwarded.get(&part).copied().unwrap_or(part);
             let whole = g.aval(part).shape[*axis] == end - start;
             if !whole {
                 eqn.op = OpKind::Slice {

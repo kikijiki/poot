@@ -4,11 +4,12 @@ use super::{
     AttentionCombineSpec, AttentionRows, AttentionSpec, BinOp, BlockTopKSpec, Body, BufferStorage,
     DeltaChunkSpec, DeltaChunkStage, DenseTiledWeight, DeviceCaps, ELEMENTWISE_2D_WORKGROUP_SIZE,
     ElementKind, Epilogue, FragmentDtype, FragmentOperand, FusedInput, FusedKernel, GemvActivation,
-    KernelGenError, LaneStorage, Layout, MovementSpec, OperandPrecision, PackedKernelSpec,
-    PackedQ8_1Contraction, QuantizeActivationQ8_1Spec, RowKernel, Rvalue, ScanSpec, Schedule,
-    SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights, SiblingQ8_1Spec, StableRankSpec,
-    Statement, Ty, WeightFormat, WeightLayout, WmmaDtype, WmmaShape, with,
+    GemvPrologue, KernelGenError, LaneStorage, Layout, MovementSpec, OperandPrecision,
+    PackedKernelSpec, PackedQ8_1Contraction, QuantizeActivationQ8_1Spec, RowKernel, Rvalue,
+    ScanSpec, Schedule, SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights, SiblingQ8_1Spec,
+    StableRankSpec, Statement, Ty, WeightFormat, WeightLayout, WmmaDtype, WmmaShape, with,
 };
+use crate::fused::{LeafId, RowOp, RowValue};
 
 /// A launch: the total thread grid `[x, y, z]` and the optional read-only `u32` metadata buffer a body
 /// takes between its data inputs and its output (param order `[data inputs.., meta, out]`).
@@ -442,12 +443,16 @@ impl KernelRequest {
                 k,
                 n,
                 epilogue,
+                prologue,
             }) => {
                 let launch = schedule_label(schedule);
                 let epilogue = epilogue.as_ref().map_or_else(String::new, |epilogue| {
                     format!(":epilogue{}", epilogue.steps.len())
                 });
-                format!("contraction:dense_gemv:{weight}:{launch}:{k}x{n}{epilogue}")
+                let pro = prologue.as_ref().map_or_else(String::new, |pro| {
+                    format!(":prologue{}", pro.kernel.steps.len())
+                });
+                format!("contraction:dense_gemv:{weight}:{launch}:{k}x{n}{epilogue}{pro}")
             }
             Self::Contraction(ContractionSpec::Packed(packed)) => {
                 let epilogue = packed
@@ -456,12 +461,15 @@ impl KernelRequest {
                     .map_or_else(String::new, |epilogue| {
                         format!(":epilogue{}", epilogue.steps.len())
                     });
+                let pro = packed.prologue.as_ref().map_or_else(String::new, |pro| {
+                    format!(":prologue{}", pro.kernel.steps.len())
+                });
                 let shape = match packed.meta.as_slice() {
                     [k, n, ..] => format!("{k}x{n}"),
                     _ => "?".to_string(),
                 };
                 format!(
-                    "contraction:packed:{:?}:{:?}:{}:{shape}{epilogue}",
+                    "contraction:packed:{:?}:{:?}:{}:{shape}{epilogue}{pro}",
                     packed.format,
                     packed.rows,
                     schedule_label(&packed.schedule)
@@ -471,11 +479,16 @@ impl KernelRequest {
                 let weight = match spec.weights {
                     SiblingGemvWeights::Dense(storage) => format!("{storage}"),
                     SiblingGemvWeights::Packed(format) => format!("{format:?}"),
-                    SiblingGemvWeights::PackedIndexed { format, experts, m } => {
+                    SiblingGemvWeights::PackedIndexed {
+                        format, experts, m, ..
+                    } => {
                         format!("{format:?}:e{experts}:m{m}")
                     }
                 };
                 let launch = schedule_label(&spec.schedule);
+                let pro = spec.prologue.as_ref().map_or_else(String::new, |pro| {
+                    format!(":prologue{}", pro.kernel.steps.len())
+                });
                 match &spec.mode {
                     SiblingGemvMode::Separate { ns, epilogues } => {
                         let ns_label = ns
@@ -490,7 +503,7 @@ impl KernelRequest {
                             String::new()
                         };
                         format!(
-                            "contraction:sibling_gemv:separate:{weight}:{launch}:{}x({ns_label}){epilogue}",
+                            "contraction:sibling_gemv:separate:{weight}:{launch}:{}x({ns_label}){epilogue}{pro}",
                             spec.k
                         )
                     }
@@ -499,7 +512,7 @@ impl KernelRequest {
                         n,
                         epilogue,
                     } => format!(
-                        "contraction:sibling_gemv:combined{siblings}:{weight}:{launch}:{}x{n}:epilogue{}",
+                        "contraction:sibling_gemv:combined{siblings}:{weight}:{launch}:{}x{n}:epilogue{}{pro}",
                         spec.k,
                         epilogue.steps.len()
                     ),
@@ -556,8 +569,8 @@ impl KernelRequest {
             Self::Row(RowSpec::ReduceLast { workgroup, .. }) => elementwise(workgroup.lanes()),
             Self::Movement(spec) => elementwise(spec.fold.width),
             Self::Rope(spec) => elementwise(spec.workgroup.lanes()),
-            Self::TopK(spec) => elementwise(spec.workgroup.lanes()),
-            Self::Row(RowSpec::Fused { .. })
+            Self::TopK(_)
+            | Self::Row(RowSpec::Fused { .. } | RowSpec::FusedArms(_))
             | Self::Contraction(_)
             | Self::Attention(_)
             | Self::AttentionRows(_)
@@ -578,6 +591,7 @@ impl KernelRequest {
     pub fn side_writes(&self) -> usize {
         match self {
             Self::Row(RowSpec::Fused { kernel, .. }) => kernel.side_outputs.len(),
+            Self::Row(RowSpec::FusedArms(spec)) => spec.arms.len().saturating_sub(1),
             Self::Contraction(ContractionSpec::SiblingGemv(spec)) => match &spec.mode {
                 SiblingGemvMode::Separate { ns, .. } => ns.len().saturating_sub(1),
                 SiblingGemvMode::Combined { .. } => 0,
@@ -586,6 +600,8 @@ impl KernelRequest {
                 SiblingGemvMode::Separate { ns, .. } => ns.len().saturating_sub(1),
                 SiblingGemvMode::Combined { .. } => 0,
             },
+            Self::StableRank(spec) => usize::from(spec.top_k.is_some()),
+            Self::Scan(spec) => usize::from(spec.split_state),
             _ => 0,
         }
     }
@@ -861,6 +877,99 @@ impl Default for RowSchedule {
     }
 }
 
+/// Start coordinate of [`KernelRowSink::WriteSlice`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KernelSliceIndex {
+    /// Compile-time constant coordinate along `axis`.
+    Static(usize),
+    /// Runtime 0-D `I32` buffer at bound read parameter index `LeafId`.
+    Runtime(LeafId),
+}
+
+/// Half-split rotary position embedding applied inside a [`RowArmSpec`].
+#[derive(Clone, Debug, Hash)]
+pub struct KernelRowRotary {
+    /// Even number of leading channels rotated (`2 <= rot <= n_cols`).
+    pub rot: usize,
+    /// Bound read parameter index of `cos` (`0..n_reads`).
+    pub cos_read: LeafId,
+    /// Bound read parameter index of `sin` (`0..n_reads`).
+    pub sin_read: LeafId,
+}
+
+/// Destination write semantics of one [`RowArmSpec`].
+#[derive(Clone, Debug, Hash)]
+pub enum KernelRowSink {
+    /// Dense contiguous row-major write of `num_rows * n_cols` elements in `out_ty`.
+    Dense {
+        /// Element type of this arm's output buffer (`Ty::F32`, `Ty::F16`, or `Ty::BF16`).
+        out_ty: Ty,
+    },
+    /// In-place single-position `DynamicUpdateSlice` into a donated state buffer of shape `base_shape`
+    /// along `axis` (`axis < base_shape.len() - 1`, `post_shape[axis] == 1`).
+    WriteSlice {
+        /// Element type of the donated state buffer (`Ty::F32`, `Ty::F16`, or `Ty::BF16`).
+        out_ty: Ty,
+        /// Full logical shape of the donated state buffer.
+        base_shape: Vec<usize>,
+        /// Updated axis (`< base_shape.len() - 1`).
+        axis: usize,
+        /// Position along `axis` (static constant or runtime `I32` scalar read parameter).
+        index: KernelSliceIndex,
+    },
+    /// In-place `T = 1` paged `ScatterUpdate` into a donated state pool `[pool_rows, ..rest, n_cols]`
+    /// at `slots[0]`.
+    ScatterRows {
+        /// Element type of the donated state pool (`Ty::F32`, `Ty::F16`, or `Ty::BF16`).
+        out_ty: Ty,
+        /// Number of rows in the state pool (`base_shape[0]`).
+        pool_rows: usize,
+        /// Bound `I32` read parameter index of `slots` (`[1]`).
+        slots_read: LeafId,
+    },
+}
+
+/// One independent row arm inside [`RowArmsSpec`]: optional row steps, optional half-split RoPE,
+/// and either a dense store or an in-place state-write sink.
+#[derive(Clone, Debug, Hash)]
+pub struct RowArmSpec {
+    /// Pre-post logical row shape of this arm (last axis == `RowArmsSpec::n_cols`).
+    pub row_shape: Vec<usize>,
+    /// Number of rows owned by this arm (`product(row_shape) / n_cols`).
+    pub num_rows: usize,
+    /// Steps computing this arm's pre-rotary row value in `f32`.
+    pub steps: Vec<RowOp>,
+    /// Pre-rotary row value produced by this arm (a read parameter leaf or a step in `steps`).
+    pub value: RowValue,
+    /// Post-reshape logical shape used for `cos`/`sin` broadcast and sink indexing (same `numel` and last axis `n_cols`).
+    pub post_shape: Vec<usize>,
+    /// Optional half-split rotary embedding applied in LDS before writing.
+    pub rotary: Option<KernelRowRotary>,
+    /// Destination buffer write semantics.
+    pub sink: KernelRowSink,
+}
+
+/// Multi-arm row-wise fused kernel with optional per-arm rotary embedding and in-place state-write
+/// sinks. Workgroups partition the concatenated rows of `arms`, with `arms` ordered in write-parameter
+/// order (side outputs first, primary output last).
+#[derive(Clone, Debug, Hash)]
+pub struct RowArmsSpec {
+    /// Common last-axis row width `D` across all arms.
+    pub n_cols: usize,
+    /// Number of bound read parameters (`0..n_reads`; donated sink bases are omitted).
+    pub n_reads: usize,
+    /// Storage of each bound read parameter (`f32`, `bf16_packed`, or `i32`).
+    pub read_storage: Vec<BufferStorage>,
+    /// Logical shape and physical layout of each bound read parameter.
+    pub read_views: Vec<ViewOperand>,
+    /// Arms in write-parameter order: side outputs first, primary output last.
+    pub arms: Vec<RowArmSpec>,
+    /// Workgroup width `w` (lanes per row).
+    pub width: usize,
+    /// Whether subgroup shuffle reductions are enabled for reduction arms.
+    pub subgroup_reduce: bool,
+}
+
 /// A row-wise fused region or a last-axis reduction.
 #[derive(Clone, Debug, Hash)]
 pub enum RowSpec {
@@ -880,6 +989,8 @@ pub enum RowSpec {
         /// Fast-path schedule knobs (subgroup reduction, vector read width, register cache ceiling).
         schedule: RowSchedule,
     },
+    /// Multi-arm row-wise fused region with optional per-arm rotary embedding and in-place state sinks.
+    FusedArms(RowArmsSpec),
     /// A last-axis reduction over `cols`, one thread per output element.
     ReduceLast {
         /// The element type reduced.
@@ -951,6 +1062,7 @@ pub enum ContractionSpec {
     ///     k: 896,
     ///     n: 4864,
     ///     epilogue: None,
+    ///     prologue: None,
     /// };
     /// ```
     ///
@@ -974,6 +1086,7 @@ pub enum ContractionSpec {
     ///     k: 896,
     ///     n: 4864,
     ///     epilogue: None,
+    ///     prologue: None,
     /// };
     /// ```
     DenseGemv {
@@ -987,6 +1100,8 @@ pub enum ContractionSpec {
         n: usize,
         /// Pointwise steps applied to each column's sum before the store, if any.
         epilogue: Option<Epilogue>,
+        /// Optional single-row reduction prologue run into workgroup shared memory before the `K` loop.
+        prologue: Option<Box<GemvPrologue>>,
     },
     /// Decode attention `scores @ V`: an LDS-parallel reduction over `cap`, `width` lanes per output.
     AttnScoresVGemv {
@@ -1202,6 +1317,11 @@ pub struct PackedContraction {
     /// The fragment dtype the activation buffer holds its values in, when the planner stored the activation narrow
     /// because every reader narrows it to that dtype (POOT-1448, POOT-1339); `None` for an f32 activation.
     pub activation_stored: Option<FragmentDtype>,
+    /// When `true` on an indexed GEMV, the activation buffer holds one `[1, K]` token row shared across
+    /// all `M` routed rows (`strides == [0, 1]`), so every row reads from offset `0`.
+    pub broadcast_activation: bool,
+    /// Optional single-row reduction prologue run into workgroup shared memory before the `K` loop.
+    pub prologue: Option<Box<GemvPrologue>>,
 }
 
 /// How a [`PackedContraction`]'s output rows meet the packed weight's rows.

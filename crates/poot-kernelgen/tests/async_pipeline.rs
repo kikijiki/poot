@@ -416,6 +416,8 @@ fn sc301_sm120_dense_contraction_selects_double_async_with_2cta_lds_and_ptx() {
             meta: vec![2560, 4096, 512, 1, 0],
             precision: OperandPrecision::Narrow(FragmentDtype::Bf16),
             activation_stored: Some(FragmentDtype::Bf16),
+            broadcast_activation: false,
+            prologue: None,
         }));
     assert!(
         packed_async_req.display_label().contains(":async:"),

@@ -27,7 +27,7 @@ use crate::attention::{count_to, local_op, ubin, uc};
 use crate::block_top_k::{select, ubin32};
 use crate::data_movement::Cfg;
 use crate::emit::{c32, cu};
-use crate::helpers::{copy, elem, ld, slice_f32};
+use crate::helpers::{copy, elem, ld, slice_dtype, slice_f32};
 use crate::order_key::order_key;
 
 /// The most lanes a workgroup of this kernel has.
@@ -54,6 +54,8 @@ pub struct StableRankSpec {
     pub experts: usize,
     /// Whether an eligibility operand ranks the eligible elements first.
     pub masked: bool,
+    /// When `Some(k)`, also writes the top-`k` sorted indices `[rows, k]` (`I32`) as side write 0.
+    pub top_k: Option<usize>,
 }
 
 impl StableRankSpec {
@@ -99,6 +101,16 @@ fn validate(spec: &StableRankSpec) -> Result<(), KernelGenError> {
             what: "experts".to_string(),
             value: spec.experts,
             bound: MAX_EXPERTS,
+        });
+    }
+    if let Some(k) = spec.top_k
+        && k > spec.experts
+    {
+        return Err(KernelGenError::ExceedsBound {
+            generator: GENERATOR,
+            what: "top_k".to_string(),
+            value: k,
+            bound: spec.experts,
         });
     }
     Ok(())
@@ -175,6 +187,7 @@ pub(crate) fn stable_rank_body(
         rows,
         experts,
         masked,
+        top_k,
     } = *spec;
     let padded = spec.padded();
     let lanes = spec.lanes();
@@ -182,6 +195,15 @@ pub(crate) fn stable_rank_body(
     if masked {
         params.push(ld(slice_f32(false), false));
     }
+    let out_topk = top_k.map(|k| {
+        params.push(ld(slice_dtype(Ty::I32, true), true));
+        (
+            poot_kernel_ir::Local {
+                index: params.len() as u32 - 1,
+            },
+            k,
+        )
+    });
     params.push(ld(slice_f32(true), true));
     let scores = poot_kernel_ir::Local { index: 1 };
     let eligible = masked.then_some(poot_kernel_ir::Local { index: 2 });
@@ -302,6 +324,28 @@ pub(crate) fn stable_rank_body(
                     },
                 );
                 c.assign(elem(out, at), Rvalue::Use(local_op(rank)));
+                if let Some((topk_buf, k)) = out_topk {
+                    let in_topk = c.bin(Ty::Bool, BinOp::Lt, local_op(position), c32(k as u32));
+                    c.if_then(in_topk, |c| {
+                        let topk_base = uc(c, BinOp::Mul, row, k);
+                        let pos_usize = c.let_(
+                            Ty::Usize,
+                            Rvalue::Cast {
+                                to: Ty::Usize,
+                                operand: local_op(position),
+                            },
+                        );
+                        let topk_at = ubin(c, BinOp::Add, topk_base, pos_usize);
+                        let idx_i32 = c.let_(
+                            Ty::I32,
+                            Rvalue::Cast {
+                                to: Ty::I32,
+                                operand: local_op(index),
+                            },
+                        );
+                        c.assign(elem(topk_buf, topk_at), Rvalue::Use(local_op(idx_i32)));
+                    });
+                }
             });
         });
     });

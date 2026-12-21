@@ -104,6 +104,10 @@ pub(super) fn plan(
     };
     let (lanes, walk) = attention_key_walk((dk, dv, shared_dim), *n_rep, kv.bytes(), backend, caps)
         .map_err(|missing| site.refuse(missing))?;
+    let sink_spec = match sink {
+        SinkOperand::Absent => AttentionSink::Absent,
+        SinkOperand::PerHead => sink_lane(g, &site, *ids.last().expect("sink operand"), caps)?,
+    };
     let streaming = AttentionSpec {
         kv,
         batch,
@@ -120,10 +124,7 @@ pub(super) fn plan(
             KvBound::Capacity => KeyBound::Static,
             KvBound::Live => KeyBound::Live,
         },
-        sink: match sink {
-            SinkOperand::Absent => AttentionSink::Absent,
-            SinkOperand::PerHead => AttentionSink::PerHead,
-        },
+        sink: sink_spec,
         schedule: AttentionSchedule::Streaming { lanes, walk },
         precision: *precision,
     };
@@ -505,6 +506,36 @@ fn kv_lane(site: &Site<'_>, dtypes: &[DType], caps: &DeviceCaps) -> Result<KvLan
         (DType::F32, _) => Ok(KvLane::F32),
         (DType::F16, _) => Ok(KvLane::F16),
         (DType::BF16, true) => Ok(KvLane::Bf16),
+        _ => Err(site.refuse(Capability::DtypeLowering)),
+    }
+}
+
+/// The lane the kernel reads a per-head sink operand through: `F32`, `F16`, native `BF16`, or
+/// packed `BF16` words for BF16 weight constants (`BufferStorage::bf16_packed`).
+fn sink_lane(
+    g: GraphTables<'_>,
+    site: &Site<'_>,
+    sink_id: poot_graph_ir::ValueId,
+    caps: &DeviceCaps,
+) -> Result<AttentionSink, PlanError> {
+    match g.aval(sink_id).dtype {
+        DType::F32 => Ok(AttentionSink::PerHead(KvLane::F32)),
+        DType::F16 => Ok(AttentionSink::PerHead(KvLane::F16)),
+        DType::BF16 => {
+            if g.values[sink_id].storage.holds_weight_bytes() {
+                if !caps.native_two_byte_floats
+                    || crate::passes::dtype_widen::bf16_const_eqns_only_packed(g, sink_id)
+                {
+                    return Ok(AttentionSink::PerHeadBf16Packed);
+                }
+                return Ok(AttentionSink::PerHead(KvLane::Bf16));
+            }
+            if caps.native_two_byte_floats {
+                Ok(AttentionSink::PerHead(KvLane::Bf16))
+            } else {
+                Err(site.refuse(Capability::DtypeLowering))
+            }
+        }
         _ => Err(site.refuse(Capability::DtypeLowering)),
     }
 }

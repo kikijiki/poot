@@ -108,15 +108,52 @@ pub struct StateCommitPlan {
     pub preserve_output: bool,
 }
 
-fn update_base(eqn: &poot_graph_ir::Eqn) -> Option<ValueId> {
-    if !matches!(
-        eqn.op,
-        OpKind::DynamicUpdateSlice { .. } | OpKind::ScatterUpdate
-    ) {
-        return None;
-    }
-    match eqn.inputs.first() {
-        Some(Atom::Value(base)) => Some(*base),
+/// Resolve an equation that writes an overlapping state update in place: returns
+/// `(writer_eqn_idx, base_value, base_operand_position, mandatory_inplace)`.
+///
+/// Covers standalone `DynamicUpdateSlice` (optional in-place) and `ScatterUpdate` (mandatory
+/// in-place), as well as `FusedRow` outputs and `SideOutput` projections backed by a
+/// `RowStep::WriteSlice` or `RowStep::ScatterRows` sink (mandatory in-place, executing at the
+/// parent `FusedRow` equation index).
+fn sink_writer(
+    g: &Graph,
+    producer_idx: usize,
+    defined_at: &HashMap<ValueId, usize>,
+) -> Option<(usize, ValueId, usize, bool)> {
+    let eqn = &g.eqns()[producer_idx];
+    match &eqn.op {
+        OpKind::DynamicUpdateSlice { .. } => match eqn.inputs.first() {
+            Some(Atom::Value(base)) => Some((producer_idx, *base, 0, false)),
+            _ => None,
+        },
+        OpKind::ScatterUpdate => match eqn.inputs.first() {
+            Some(Atom::Value(base)) => Some((producer_idx, *base, 0, true)),
+            _ => None,
+        },
+        OpKind::FusedRow(region) => {
+            let base_local = region.output_sink_base()?;
+            let pos = base_local.index();
+            match eqn.inputs.get(pos) {
+                Some(Atom::Value(base)) => Some((producer_idx, *base, pos, true)),
+                _ => None,
+            }
+        }
+        OpKind::SideOutput { index, .. } => {
+            let [Atom::Value(region_out)] = eqn.inputs.as_slice() else {
+                return None;
+            };
+            let &parent_idx = defined_at.get(region_out)?;
+            let parent = &g.eqns()[parent_idx];
+            let OpKind::FusedRow(region) = &parent.op else {
+                return None;
+            };
+            let base_local = region.side_output_sink_base(*index)?;
+            let pos = base_local.index();
+            match parent.inputs.get(pos) {
+                Some(Atom::Value(base)) => Some((parent_idx, *base, pos, true)),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -164,14 +201,15 @@ pub(crate) fn state_commit_from_aliases(
     }
 
     let commit = commit_from_roots(g, &roots, &producers, &defined_at, allow_inline);
-    // `ScatterUpdate`'s kernel writes only the named rows into its output buffer, so the output must be
-    // the base's own state buffer: an undonated scatter would leave every unnamed row unwritten.
-    if let Some(scatter) = g
-        .eqns()
-        .iter()
-        .find(|eqn| eqn.op == OpKind::ScatterUpdate && !commit.inplace.contains_key(&eqn.out))
-    {
-        return Err(PlanError::ScatterNotInPlace { value: scatter.out });
+    // `ScatterUpdate` and `FusedRow` state-write sinks write only the updated slice/rows into
+    // their output buffer, so the output must be the base's own donated state buffer: an
+    // undonated write would leave every untouched element unwritten.
+    for (eqn_idx, eqn) in g.eqns().iter().enumerate() {
+        if let Some((_, _, _, true)) = sink_writer(g, eqn_idx, &defined_at)
+            && !commit.inplace.contains_key(&eqn.out)
+        {
+            return Err(PlanError::ScatterNotInPlace { value: eqn.out });
+        }
     }
     Ok(commit)
 }
@@ -241,16 +279,21 @@ fn commit_from_roots(
             .all(|(other_idx, &root)| other_idx == edge_idx || root != state_input);
         let input_is_not_observed = !observed_roots.contains(&state_input);
         let can_donate = producers.get(&state_root).is_some_and(|&producer_idx| {
-            let producer = &g.eqns()[producer_idx];
-            let paired_base = update_base(producer).is_some_and(|base| roots[base] == state_input);
-            let independent_update_inputs = value_ids(producer)
-                .into_iter()
-                .skip(1)
-                .all(|value| roots[value] != state_input);
+            let Some((writer_idx, base, base_pos, _)) = sink_writer(g, producer_idx, defined_at)
+            else {
+                return false;
+            };
+            let writer = &g.eqns()[writer_idx];
+            let paired_base = roots[base] == state_input;
+            let independent_update_inputs =
+                writer.inputs.iter().enumerate().all(|(pos, operand)| {
+                    pos == base_pos
+                        || !matches!(operand, Atom::Value(value) if roots[*value] == state_input)
+                });
             let unique_state_source = root_counts.get(&state_root) == Some(&1);
             let input_dead_after_update = last_read_of_root
                 .get(&state_input)
-                .is_none_or(|&last| last <= producer_idx);
+                .is_none_or(|&last| last <= writer_idx);
 
             paired_base
                 && independent_update_inputs

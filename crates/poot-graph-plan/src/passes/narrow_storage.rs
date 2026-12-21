@@ -103,17 +103,21 @@ fn narrowing_producer(op: &OpKind, dtype: DType) -> Option<OpKind> {
         OpKind::FusedRow(region) if region.narrowed_output().is_none() => {
             OpKind::FusedRow(region.clone().narrowing_output(dtype))
         }
-        OpKind::ContractionEpilogue { head, region } if region.narrowed_output().is_none() => {
-            OpKind::ContractionEpilogue {
-                head: *head,
-                region: region.clone().narrowing_output(dtype),
-            }
-        }
+        OpKind::ContractionEpilogue {
+            head,
+            prologue,
+            region,
+        } if region.narrowed_output().is_none() => OpKind::ContractionEpilogue {
+            head: *head,
+            prologue: prologue.clone(),
+            region: region.clone().narrowing_output(dtype),
+        },
         OpKind::DenseContraction { weight, precision } => OpKind::ContractionEpilogue {
             head: ContractionHead::Dense {
                 weight: *weight,
                 precision: *precision,
             },
+            prologue: None,
             region: FusedRegion {
                 n_inputs: 1,
                 steps: Vec::new(),
@@ -132,6 +136,7 @@ fn narrowing_producer(op: &OpKind, dtype: DType) -> Option<OpKind> {
                 rows: *rows,
                 precision: *precision,
             },
+            prologue: None,
             region: FusedRegion {
                 n_inputs: 1,
                 steps: Vec::new(),

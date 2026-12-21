@@ -422,6 +422,7 @@ fn the_scalar_contraction_bodies_equal_the_exact_host_product() {
             k,
             n,
             epilogue: None,
+            prologue: None,
         });
         let generated = kg::generate(&request, &caps, &LIMITS).unwrap();
         let workgroup = generated.body.workgroup_size[0];

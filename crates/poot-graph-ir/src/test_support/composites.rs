@@ -59,9 +59,7 @@ pub fn stable_rank(
     scores: Traced,
     eligible: Option<Traced>,
 ) -> Result<Traced, BuilderError> {
-    let attrs = StableRankAttrs {
-        masked: eligible.is_some(),
-    };
+    let attrs = StableRankAttrs::new(eligible.is_some());
     let mut inputs = vec![b.operand(scores)?];
     if let Some(eligible) = eligible {
         inputs.push(b.operand(eligible)?);

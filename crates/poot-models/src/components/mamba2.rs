@@ -219,10 +219,7 @@ pub fn mamba2(
                 s_out: next_s,
                 ..
             } = b.scan(
-                ScanAttrs {
-                    family: ScanFamily::Ssd,
-                    chunk: 1,
-                },
+                ScanAttrs::new(ScanFamily::Ssd, 1),
                 &[at(x_f)?, at(b_f)?, at(c_f)?, at(delta_f)?, a_f, d_f, cur_s],
             )?;
             cur_s = next_s;
@@ -237,10 +234,7 @@ pub fn mamba2(
             s_out: state_out,
             ..
         } = b.scan(
-            ScanAttrs {
-                family: ScanFamily::Ssd,
-                chunk: SSD_CHUNK,
-            },
+            ScanAttrs::new(ScanFamily::Ssd, SSD_CHUNK),
             &[
                 fold(x_heads)?,
                 fold(b_heads)?,

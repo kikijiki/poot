@@ -117,8 +117,8 @@ fn eligibility_is_the_class_eligible_at_least_one() {
 /// The typing rule: F32 operands, a last axis of at least one element, and an eligibility of the scores' shape.
 #[test]
 fn the_typing_rule_refuses_what_it_cannot_rank() {
-    let unmasked = OpKind::StableRank(StableRankAttrs { masked: false });
-    let masked = OpKind::StableRank(StableRankAttrs { masked: true });
+    let unmasked = OpKind::StableRank(StableRankAttrs::new(false));
+    let masked = OpKind::StableRank(StableRankAttrs::new(true));
     let f32t = |shape: &[usize]| TensorType::f32(shape.to_vec());
     assert_eq!(unmasked.infer(&[f32t(&[3, 8])]).unwrap(), f32t(&[3, 8]));
     assert_eq!(

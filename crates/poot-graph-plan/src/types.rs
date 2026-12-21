@@ -344,6 +344,12 @@ impl Binding {
         }
     }
 
+    /// Attach `side_writes` side-output write parameters to an explicit read/write binding.
+    pub(crate) fn with_side_writes(mut self, side_writes: usize) -> Self {
+        self.side_writes = side_writes;
+        self
+    }
+
     /// Attach `tile_scratch` trailing tile-local mutable scratch parameters (AIE `aie.buffer`s with no host
     /// binding) after the output parameter.
     pub(crate) fn with_tile_scratch(mut self, tile_scratch: usize) -> Self {

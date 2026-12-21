@@ -383,6 +383,8 @@ fn nvptx_index_width_narrows_attention_and_scan_and_preserves_safety_for_large_o
             meta: vec![256, 256],
             precision: OperandPrecision::Exact,
             activation_stored: None,
+            broadcast_activation: false,
+            prologue: None,
         }));
     assert_eq!(poot_kernelgen::index_bound(&indexed_req), None);
 
@@ -400,6 +402,8 @@ fn nvptx_index_width_narrows_attention_and_scan_and_preserves_safety_for_large_o
             meta: vec![256, 256],
             precision: OperandPrecision::Exact,
             activation_stored: None,
+            broadcast_activation: false,
+            prologue: None,
         }));
     assert_eq!(poot_kernelgen::index_bound(&planar_req), None);
 

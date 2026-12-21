@@ -16,10 +16,11 @@ use super::source::Source;
 use crate::KernelGenError;
 use crate::PackedRows;
 use crate::contraction::{
-    BoundEpilogue, Epilogue, EpilogueInput, GemvActivation, GemvBodyCost, GemvLaunch, GemvParams,
-    GemvRows, LoadDepth, META_PACKED_SLAB_WORDS, Phased, RunAt, RunRead, Schedule, SiblingGemvMode,
-    SiblingGemvSpec, SiblingGemvWeights, StagedWeight, TiledBody, TiledExtents, TiledLaunch,
-    TiledRead, TiledWeight, gemv_body, sibling_contraction, tiled_body,
+    ActivationSource, BoundEpilogue, Epilogue, EpilogueInput, GemvActivation, GemvBodyCost,
+    GemvLaunch, GemvParams, GemvPrologue, GemvPrologueEmit, GemvRows, LoadDepth,
+    META_PACKED_SLAB_WORDS, Phased, RunAt, RunRead, Schedule, SiblingGemvMode, SiblingGemvSpec,
+    SiblingGemvWeights, StagedWeight, TiledBody, TiledExtents, TiledLaunch, TiledRead, TiledWeight,
+    gemv_body, sibling_contraction, tiled_body,
 };
 use crate::emit::{Emit, bin, copy, cu, emit_read_meta};
 use crate::helpers::{Alloc, WeightLayout, elem, guard, ld, local, slice_dtype, slice_f32};
@@ -163,8 +164,10 @@ pub fn packed_gemv_body_cost(
             Some(unroll as usize),
             &[],
             None,
+            None,
             PackedRows::Blocks,
             caps.rounding_conversions,
+            caps.lds_bytes,
         )?;
         let weight_stride = f64::from(unroll) * f64::from(packed_value_bits(format)) / 8.0;
         let activation_stride = f64::from(unroll) * size_of::<f32>() as f64;
@@ -276,6 +279,7 @@ pub(crate) fn packed_sibling_gemv_body_cost(
                 },
                 schedule: one_lane,
                 k: unroll as usize,
+                prologue: None,
             },
             caps,
         )?;
@@ -455,6 +459,27 @@ pub(crate) fn packed_contraction(
     read: TiledRead,
     lds_bytes: u32,
 ) -> Result<Body, KernelGenError> {
+    packed_contraction_with_gemv_opts(
+        name, format, schedule, meta, epilogue, rows, read, lds_bytes, false, None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "contraction recipe, schedule, epilogue, read contract, hardware LDS cap, broadcast activation, and optional prologue"
+)]
+pub(crate) fn packed_contraction_with_gemv_opts(
+    name: &str,
+    format: WeightFormat,
+    schedule: Schedule,
+    meta: &[u32],
+    epilogue: Option<&Epilogue>,
+    rows: PackedRows,
+    read: TiledRead,
+    lds_bytes: u32,
+    broadcast_activation: bool,
+    prologue: Option<&GemvPrologue>,
+) -> Result<Body, KernelGenError> {
     let TiledRead {
         precision,
         activation_stored,
@@ -489,20 +514,41 @@ pub(crate) fn packed_contraction(
             if let Some(epilogue) = epilogue {
                 epilogue.refuse_narrow_store(GENERATOR)?;
             }
+            if broadcast_activation && rows != PackedRows::Indexed {
+                return Err(KernelGenError::Unsupported {
+                    request: GENERATOR,
+                    reason: "broadcast activation applies only to indexed packed Gemv",
+                });
+            }
+            if prologue.is_some() && rows == PackedRows::Indexed {
+                return Err(KernelGenError::Unsupported {
+                    request: GENERATOR,
+                    reason: "indexed packed Gemv does not accept a single-row prologue",
+                });
+            }
             contraction_gemv(
                 name,
                 format,
-                GemvLaunch::new(width, cols, unroll, activation, lane_rows, depth)?,
+                GemvLaunch::new(width, cols, unroll, activation, lane_rows, depth)?
+                    .with_broadcast_activation(broadcast_activation),
                 meta.first().map(|&k| k as usize),
                 meta.get(META_PACKED_SLAB_WORDS..).unwrap_or(&[]),
                 epilogue,
+                prologue,
                 rows,
                 conversions,
+                lds_bytes,
             )
         }
         Schedule::RegisterTiled { .. } | Schedule::FragmentTiled { .. }
             if rows == PackedRows::Indexed =>
         {
+            if broadcast_activation || prologue.is_some() {
+                return Err(KernelGenError::Unsupported {
+                    request: GENERATOR,
+                    reason: "tiled indexed packed contraction does not accept broadcast activation or GEMV prologue",
+                });
+            }
             let extents = TiledExtents::of_meta(GENERATOR, meta)?;
             super::indexed::indexed_register_tiled(
                 name,
@@ -515,6 +561,12 @@ pub(crate) fn packed_contraction(
             )
         }
         Schedule::RegisterTiled { .. } | Schedule::FragmentTiled { .. } => {
+            if broadcast_activation || prologue.is_some() {
+                return Err(KernelGenError::Unsupported {
+                    request: GENERATOR,
+                    reason: "tiled packed contraction does not accept broadcast activation or GEMV prologue",
+                });
+            }
             let extents = TiledExtents::of_meta_split_k(GENERATOR, meta)?;
             if extents.split_k > 1 && epilogue.is_some() {
                 return Err(KernelGenError::Unsupported {
@@ -769,7 +821,7 @@ impl RunRead for PlanarGemvRead<'_> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Gemv front end takes body name, format, launch, known K, slab strides, epilogue, row mode, and conversions"
+    reason = "Gemv front end takes body name, format, launch, known K, slab strides, epilogue, optional prologue, row mode, conversions, and LDS cap"
 )]
 fn contraction_gemv(
     name: &str,
@@ -778,8 +830,10 @@ fn contraction_gemv(
     k_known: Option<usize>,
     slab_strides: &[u32],
     epilogue: Option<&Epilogue>,
+    prologue: Option<&GemvPrologue>,
     rows: PackedRows,
     conversions: RoundingConversions,
+    lds_bytes: u32,
 ) -> Result<Body, KernelGenError> {
     let descriptor = format.descriptor();
     if let OperandStorage::Planar(_) = descriptor.storage {
@@ -790,8 +844,10 @@ fn contraction_gemv(
             k_known,
             slab_strides,
             epilogue,
+            prologue,
             rows,
             conversions,
+            lds_bytes,
         );
     }
     let plan = DecodePlan::of(&descriptor)?.on(conversions);
@@ -800,36 +856,69 @@ fn contraction_gemv(
         Some(epilogue) => epilogue.lanes("packed_contraction")?,
         None => Vec::new(),
     };
-    let lead = rows.leading_params();
-    let mut params = vec![ld(Ty::Unit, false), ld(slice_f32(false), false)];
-    if rows == PackedRows::Indexed {
+    let mut params = vec![ld(Ty::Unit, false)];
+    let (pro_lanes, pro_lds, activation) = match prologue {
+        Some(pro) => {
+            let k_val = k_known.unwrap_or(pro.kernel.n_cols);
+            let p_lanes = pro.validate(k_val, launch.width, "packed_contraction")?;
+            let existing_arrays = if launch.lanes_per_col() == 1 {
+                0
+            } else {
+                launch.rows
+            };
+            let lds = pro.plan_lds(
+                existing_arrays,
+                launch.width,
+                lds_bytes,
+                "packed_contraction",
+            )?;
+            GemvPrologue::push_leaf_params(&p_lanes, &mut params);
+            let act = ActivationSource::Lds(lds.act_array);
+            (Some(p_lanes), Some(lds), act)
+        }
+        None => {
+            params.push(ld(slice_f32(false), false));
+            (None, None, ActivationSource::Global(local(1)))
+        }
+    };
+    let ids_local = (rows == PackedRows::Indexed).then(|| {
+        let id_l = local(params.len() as u32);
         params.push(ld(slice_dtype(Ty::I32, false), false));
-    }
+        id_l
+    });
+    let words = local(params.len() as u32);
     params.push(ld(slice_dtype(Ty::U32, false), false));
+    let leaves_start = params.len() as u32;
     if let Some(epilogue) = epilogue {
         params.extend(lanes.iter().map(|&lane| epilogue.leaf_param(lane)));
     }
+    let metadata = local(params.len() as u32);
     params.push(ld(slice_dtype(Ty::U32, false), false));
+    let out = local(params.len() as u32);
     params.push(ld(slice_f32(true), true));
+    let param_count = (params.len() - 1) as u32;
     let al = Alloc::new(params);
-    let activation = local(1);
-    let words = local(lead);
     let leaves: Vec<Local> = (0..leaf_count)
-        .map(|j| local(lead + 1 + j as u32))
+        .map(|j| local(leaves_start + j as u32))
         .collect();
-    let (metadata, out) = (
-        local(lead + 1 + leaf_count as u32),
-        local(lead + 2 + leaf_count as u32),
-    );
-    let selection = (rows == PackedRows::Indexed).then(|| ExpertRows {
-        ids: local(2),
+    let selection = ids_local.map(|ids| ExpertRows {
+        ids,
         metadata,
         slab_strides,
     });
+    let pro_emit = match (prologue, &pro_lanes, pro_lds) {
+        (Some(pro), Some(p_lanes), Some(lds)) => Some(GemvPrologueEmit {
+            prologue: pro,
+            lanes: p_lanes,
+            lds,
+        }),
+        _ => None,
+    };
     let gemv_params = GemvParams {
         al,
-        count: lead + 2 + leaf_count as u32,
+        count: param_count,
         activation,
+        prologue: pro_emit,
         metadata,
         out,
     };
@@ -851,7 +940,7 @@ fn contraction_gemv(
                 selection: Some(selection),
                 selected: None,
             },
-        ),
+        )?,
         None => gemv_body(
             name,
             gemv_params,
@@ -873,7 +962,7 @@ fn contraction_gemv(
                     )
                 },
             },
-        ),
+        )?,
     };
     body.constant_tables = plan.constant_tables();
     Ok(body)
@@ -887,7 +976,7 @@ fn contraction_gemv(
 /// selected expert's slab (hoisted once per lane before the `K` loop).
 #[expect(
     clippy::too_many_arguments,
-    reason = "planar Gemv front end takes body name, format, launch, known K, slab strides, epilogue, row mode, and conversions"
+    reason = "planar Gemv front end takes body name, format, launch, known K, slab strides, epilogue, optional prologue, row mode, conversions, and LDS cap"
 )]
 fn contraction_gemv_planar(
     name: &str,
@@ -896,8 +985,10 @@ fn contraction_gemv_planar(
     k_known: Option<usize>,
     slab_strides: &[u32],
     epilogue: Option<&Epilogue>,
+    prologue: Option<&GemvPrologue>,
     rows: PackedRows,
     conversions: RoundingConversions,
+    lds_bytes: u32,
 ) -> Result<Body, KernelGenError> {
     let descriptor = format.descriptor();
     let plan = PlanarPlan::of(&descriptor)?.on(conversions).with_k(k_known);
@@ -907,29 +998,56 @@ fn contraction_gemv_planar(
         Some(epilogue) => epilogue.lanes("packed_contraction")?,
         None => Vec::new(),
     };
-    let lead = rows.leading_params();
-    let mut params = vec![ld(Ty::Unit, false), ld(slice_f32(false), false)];
-    if rows == PackedRows::Indexed {
+    let mut params = vec![ld(Ty::Unit, false)];
+    let (pro_lanes, pro_lds, activation) = match prologue {
+        Some(pro) => {
+            let k_val = k_known.unwrap_or(pro.kernel.n_cols);
+            let p_lanes = pro.validate(k_val, launch.width, "packed_contraction")?;
+            let existing_arrays = if launch.lanes_per_col() == 1 {
+                0
+            } else {
+                launch.rows
+            };
+            let lds = pro.plan_lds(
+                existing_arrays,
+                launch.width,
+                lds_bytes,
+                "packed_contraction",
+            )?;
+            GemvPrologue::push_leaf_params(&p_lanes, &mut params);
+            let act = ActivationSource::Lds(lds.act_array);
+            (Some(p_lanes), Some(lds), act)
+        }
+        None => {
+            params.push(ld(slice_f32(false), false));
+            (None, None, ActivationSource::Global(local(1)))
+        }
+    };
+    let ids_local = (rows == PackedRows::Indexed).then(|| {
+        let id_l = local(params.len() as u32);
         params.push(ld(slice_dtype(Ty::I32, false), false));
-    }
+        id_l
+    });
+    let words_start = params.len() as u32;
     for _ in 0..n {
         params.push(ld(slice_dtype(Ty::U32, false), false));
     }
+    let leaves_start = params.len() as u32;
     if let Some(epilogue) = epilogue {
         params.extend(lanes.iter().map(|&lane| epilogue.leaf_param(lane)));
     }
+    let metadata = local(params.len() as u32);
     params.push(ld(slice_dtype(Ty::U32, false), false));
+    let out = local(params.len() as u32);
     params.push(ld(slice_f32(true), true));
+    let param_count = (params.len() - 1) as u32;
     let al = Alloc::new(params);
-    let activation = local(1);
-    let words: Vec<Local> = (0..n as u32).map(|idx| local(lead + idx)).collect();
+    let words: Vec<Local> = (0..n as u32).map(|idx| local(words_start + idx)).collect();
     let leaves: Vec<Local> = (0..leaf_count)
-        .map(|j| local(lead + (n + j) as u32))
+        .map(|j| local(leaves_start + j as u32))
         .collect();
-    let metadata = local(lead + (n + leaf_count) as u32);
-    let out = local(lead + 1 + (n + leaf_count) as u32);
-    let selection = (rows == PackedRows::Indexed).then(|| ExpertRows {
-        ids: local(2),
+    let selection = ids_local.map(|ids| ExpertRows {
+        ids,
         metadata,
         slab_strides,
     });
@@ -942,12 +1060,21 @@ fn contraction_gemv_planar(
         selected: None,
         selected_sources: Vec::new(),
     };
-    Ok(gemv_body(
+    let pro_emit = match (prologue, &pro_lanes, pro_lds) {
+        (Some(pro), Some(p_lanes), Some(lds)) => Some(GemvPrologueEmit {
+            prologue: pro,
+            lanes: p_lanes,
+            lds,
+        }),
+        _ => None,
+    };
+    gemv_body(
         name,
         GemvParams {
             al,
-            count: lead + 1 + (n + leaf_count) as u32,
+            count: param_count,
             activation,
+            prologue: pro_emit,
             metadata,
             out,
         },
@@ -959,7 +1086,7 @@ fn contraction_gemv_planar(
             lanes: &lanes,
         }),
         read,
-    ))
+    )
 }
 
 /// `out[row, col] = sum over k of activation[row, k] * decode(weight_row(row, col), k)`, `M > 1`:

@@ -991,7 +991,8 @@ fn every_candidates_planned_bytes_equal_a_real_preparation_without_reading_weigh
 /// `FusedRow`, removing materialized reduction intermediates from the arena: `Activation` 972180 -> 910740,
 /// 486244 -> 455524 and 243648 -> 228288 at four, two and one rows. Weight-absorbed MLA removes the expanded
 /// per-head K and V activations on decode and short chunks: `Activation` 910740 -> 831988, 455524 -> 416628 and
-/// 228288 -> 208580.
+/// 228288 -> 208580. POOT-1392 folds single-row decode reduction prologues into consuming GEMVs,
+/// removing the 16-byte single-row intermediate at one row: `Activation` 208580 -> 208564.
 ///
 /// Mutation: size a dense weight from `shape[..1]` in `WeightResidency::upload`'s size-only path; `Weight`
 /// is no longer 5216 and this row goes red.
@@ -1020,7 +1021,7 @@ fn the_planned_footprints_match_the_numbers_the_full_load_pass_produced() {
         (
             1,
             64,
-            "Activation=208580 Input=75492 Meta=15764 State=3136 Weight=5216",
+            "Activation=208564 Input=75492 Meta=15764 State=3136 Weight=5216",
         ),
     ];
     let domain = candidates(&handle, &args);

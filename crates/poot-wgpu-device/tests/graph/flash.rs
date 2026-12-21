@@ -1963,7 +1963,8 @@ fn assert_sink_attention_matches_the_oracle(label: &str, rows: usize, cap: usize
     let g = b.finish(y).unwrap();
     let choice = compiled_choice(&g, &target, |op| matches!(op, OpKind::Attention(_)));
     assert!(
-        generated_attention(&choice).is_some_and(|spec| spec.sink == kg::AttentionSink::PerHead),
+        generated_attention(&choice)
+            .is_some_and(|spec| spec.sink == kg::AttentionSink::PerHead(kg::KvLane::F32)),
         "{label}: {choice:?}"
     );
     // Row `i` sees the keys up to `cap - rows + i` (a prefill into a cache; a decode row sees all but its tail).

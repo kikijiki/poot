@@ -66,11 +66,12 @@ pub use request::{
     CastSpec, CollapsedBroadcast, ConcatCut, ConcatInputCut, ContractionSpec,
     DenseTiledContraction, ErrorBound, ExpertGroupSpec, ExpertGroupStage, Fold, FragmentUse,
     GatherCut, Generated, GreedyPickCut, GreedyPickSpec, IndexedContraction, KernelLaunch,
-    KernelRequest, KernelRequirements, LaunchOwnership, MatmulShapes, NumericalContract,
-    PackedContraction, PackedRequest, PackedRows, PointwiseForm, PointwiseSpec, RopeKernelSpec,
-    RowSchedule, RowSpec, SerializedAccess, SerializedBinding, SerializedGenerated, SliceCut,
-    SliceGeom, TopKSpec, Transpose2dGeom, TransposeTileAxis, UnmeasurableLds, ViewOperand,
-    Workgroup, fold_groups, generate, index_bound, packed_threads, serialized_schedule,
+    KernelRequest, KernelRequirements, KernelRowRotary, KernelRowSink, KernelSliceIndex,
+    LaunchOwnership, MatmulShapes, NumericalContract, PackedContraction, PackedRequest, PackedRows,
+    PointwiseForm, PointwiseSpec, RopeKernelSpec, RowArmSpec, RowArmsSpec, RowSchedule, RowSpec,
+    SerializedAccess, SerializedBinding, SerializedGenerated, SliceCut, SliceGeom, TopKSpec,
+    Transpose2dGeom, TransposeTileAxis, UnmeasurableLds, ViewOperand, Workgroup, fold_groups,
+    generate, index_bound, packed_threads, serialized_schedule,
 };
 pub use scan::{
     DELTA_CHUNK_MAX_DIM, DELTA_CHUNK_MIN_LDS_BYTES, DELTA_CHUNK_MIN_WORKGROUP, DELTA_CHUNK_SIZE,
@@ -82,9 +83,9 @@ pub use stable_rank::StableRankSpec;
 pub use contraction::{
     AieContractionSchedule, AieMultiply, ContractionTiling, DenseTiledWeight, Epilogue,
     EpilogueInput, EpilogueLeaf, EpilogueStep, FRAGMENT, Feasibility, FragmentBlocks,
-    FragmentOperand, GemvActivation, GemvBodyCost, GemvRows, GemvShape, LoadDepth, RegisterTiling,
-    RunLength, Schedule, Selection, SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights,
-    SpillCheck, StagedWeight, TileSize, TiledRows, TiledShape, WarpLaneMap,
+    FragmentOperand, GemvActivation, GemvBodyCost, GemvPrologue, GemvRows, GemvShape, LoadDepth,
+    RegisterTiling, RunLength, Schedule, Selection, SiblingGemvMode, SiblingGemvSpec,
+    SiblingGemvWeights, SpillCheck, StagedWeight, TileSize, TiledRows, TiledShape, WarpLaneMap,
     aie_contraction_schedule,
 };
 pub use data_movement::{

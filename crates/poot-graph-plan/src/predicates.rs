@@ -113,6 +113,10 @@ pub(crate) enum LayoutDemand {
     /// its root at exactly its first element (its [`ViewBinding`] has no residual offset): the consumer's kernel is
     /// the one it plans for a materialized value, bound at an offset.
     Dense,
+    /// Row-major from the base it is bound at, or a 2-D stride-0 broadcast of one `[1, K]` token row
+    /// (`strides == [0, 1]`, `offset == 0`) consumed by an indexed decode GEMV (`PackedContraction(Indexed)` or
+    /// `SiblingContraction(PackedIndexed)`).
+    RowBroadcastOrDense,
     /// The indexed contraction's stacked weight `[E, K, N]`: row-major, or the checkpoint's `[E, N, K]` transpose
     /// of it, which the contraction reads in place.
     IndexedWeight,
@@ -138,6 +142,15 @@ impl LayoutDemand {
                         .unwrap_or(true)
             }
             LayoutDemand::Dense => layout.offset == 0 && is_dense_view(&layout.strides, shape),
+            LayoutDemand::RowBroadcastOrDense => {
+                layout.offset == 0
+                    && (is_dense_view(&layout.strides, shape)
+                        || (shape.len() == 2
+                            && !shape.contains(&0)
+                            && layout.strides.len() == 2
+                            && layout.strides[0] == 0
+                            && (shape[1] == 1 || layout.strides[1] == 1)))
+            }
             // The stacked weight is a const read from its base: no bound, no residual.
             LayoutDemand::IndexedWeight => {
                 view.bound == 0

@@ -97,10 +97,7 @@ impl ScanFixture {
     }
 
     fn attrs(&self) -> ScanAttrs {
-        ScanAttrs {
-            family: self.family,
-            chunk: self.chunk,
-        }
+        ScanAttrs::new(self.family, self.chunk)
     }
 
     /// The operand names and shapes, in the family's operand order; the last is the state.

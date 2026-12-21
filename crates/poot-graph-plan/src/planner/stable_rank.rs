@@ -41,6 +41,7 @@ pub(super) fn plan(
         rows: out.numel() / experts,
         experts,
         masked: attrs.masked,
+        top_k: attrs.top_k,
     };
     let lanes = spec.lanes();
     let fits = caps.max_workgroup_size[0] as usize >= lanes

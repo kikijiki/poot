@@ -399,10 +399,7 @@ fn a_long_prefill_equals_the_independent_recurrence_with_no_length_ceiling() {
 /// An ill-typed scan is refused at trace time by the typing rule, naming what is wrong.
 #[test]
 fn an_ill_typed_scan_is_refused_by_inference() {
-    let attrs = ScanAttrs {
-        family: ScanFamily::Ssd,
-        chunk: 4,
-    };
+    let attrs = ScanAttrs::new(ScanFamily::Ssd, 4);
     let f = |shape: &[usize]| TensorType::f32(shape.to_vec());
     let ok = [
         f(&[1, 2, 6, 3]),

@@ -61,6 +61,7 @@ pub(super) fn plan(
         OpKind::IndexedMatMul { .. } => plan_indexed(site, g, eqn, backend, views, caps, None)?,
         OpKind::ContractionEpilogue {
             head: head @ ContractionHead::Indexed { .. },
+            prologue: _,
             region,
         } => {
             let epilogue = matmul::epilogue_of(
@@ -74,9 +75,8 @@ pub(super) fn plan(
             plan_indexed(site, g, eqn, backend, views, caps, Some(epilogue))?
         }
         OpKind::ArgTopK { k } => {
-            // spec 136 P2: rank[..,E] -> [..,k] expert ids, one thread per output element, a naive
-            // serial scan over E per thread (FR-003; routing is not the hot path, no perf work here).
-            // `e` and `k` are both baked (trace-time constants); F32-only (fork c), so no `dt`/`fty`.
+            // Workgroup-parallel batched rank inversion: one workgroup per row stages chunks of
+            // `rank` in LDS (`min(e, 256) * 4` bytes) and extracts the `k` indices in parallel.
             let rank_shape = shape(ids[0]);
             let Some(&e) = rank_shape.last() else {
                 return Err(site.refuse(Capability::OperandRank {
@@ -85,13 +85,20 @@ pub(super) fn plan(
                     min: 1,
                 }));
             };
+            let fits_wide = caps.max_workgroup_size[0] as usize >= 256
+                && caps.max_workgroup_invocations as usize >= 256;
+            let workgroup = if e > kg::Workgroup::NARROW_LANES && fits_wide {
+                kg::Workgroup::Wide
+            } else {
+                kg::Workgroup::Narrow
+            };
             Planned::generated(
                 site,
                 KernelRequest::TopK(TopKSpec {
                     e,
                     k: *k,
                     numel: out_numel,
-                    workgroup: kg::Workgroup::for_threads(out_numel, caps),
+                    workgroup,
                 }),
                 backend,
                 caps,

@@ -88,12 +88,14 @@ impl LayerCost {
 /// The budget of each reference target's layer, by the target's id.
 fn budget(target: &str) -> LayerCost {
     // The seven BF16 projections of a layer are 31.46 MB of it; the rest are activations and the live keys
-    // and values. Horizontal sibling contraction fusion saves 3 dispatches/layer (`q/k/v` -2, `gate/up` -1)
-    // and 24,576 bytes/layer (two fewer `1024 * 4` normed-attn reads, one fewer `1024 * 4` normed-mlp read,
-    // and the unmaterialized `3072 * 4` `silu(gate)` intermediate).
+    // and values. Horizontal sibling contraction fusion, multi-arm post-projection row/RoPE/in-place KV
+    // state-write fusion (-5 dispatches/layer), and cost-scored single-row reduction prologues into decode
+    // GEMVs (-2 dispatches/layer on SPIR-V/Vulkan/PTX, -1 dispatch/layer on AMDGCN where the 768-WG BF16
+    // Gate+Up combined GEMV declines redundant prologue work) bring each layer to 7-8 launches.
     let (dispatches, bytes_read) = match target {
-        "spirv_vulkan" | "vulkan" | "amd_gcn" => (14, 31_764_304),
-        "nvptx" => (14, 31_905_744),
+        "spirv_vulkan" | "vulkan" => (7, 31_738_700),
+        "amd_gcn" => (8, 31_742_796),
+        "nvptx" => (7, 31_880_140),
         other => panic!("no decode budget for the reference target {other}"),
     };
     LayerCost {

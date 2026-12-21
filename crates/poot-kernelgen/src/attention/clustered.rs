@@ -345,7 +345,7 @@ pub(super) fn clustered_body(
         let walk_keys = |c: &mut Cfg| {
             // The sink is the row's initial state, held by exactly one cluster of one workgroup of the row.
             if let Some(sinks) = walk.params.sinks {
-                emit_sink(c, &walk, sinks);
+                emit_sink(c, &walk, spec.sink, sinks);
             }
             emit_key_loop(c, &walk);
             emit_publish(c, &walk);
@@ -504,10 +504,7 @@ fn declare_params(spec: &AttentionSpec) -> (Vec<LocalDecl>, Params) {
         KeyBound::Static => None,
         KeyBound::Live => Some(next_param(ld(slice_dtype(Ty::I32, false), false))),
     };
-    let sinks = match sink {
-        AttentionSink::Absent => None,
-        AttentionSink::PerHead => Some(next_param(ld(slice_f32(false), false))),
-    };
+    let sinks = sink.param().map(&mut next_param);
     let out = next_param(ld(slice_f32(true), true));
     let operands = Params {
         q: Local { index: 1 },
@@ -852,7 +849,7 @@ struct Walk<'a> {
 
 /// Seed each head's state with its sink logit and unit mass, in the one cluster of the one workgroup of the row
 /// that holds the sink.
-fn emit_sink(c: &mut Cfg, walk: &Walk<'_>, sinks: Local) {
+fn emit_sink(c: &mut Cfg, walk: &Walk<'_>, sink: AttentionSink, sinks: Local) {
     let cluster_id = walk.runs.cluster_id;
     let holds_sink = {
         let first_cluster = c.bin(Ty::Bool, BinOp::Eq, local_op(cluster_id), cu(0));
@@ -866,7 +863,7 @@ fn emit_sink(c: &mut Cfg, walk: &Walk<'_>, sinks: Local) {
     };
     c.if_then(holds_sink, |c| {
         for head in &walk.heads {
-            let logit = c.let_(Ty::F32, Rvalue::Use(copy(elem(sinks, head.index))));
+            let logit = c.emit(|e| sink.read(e, sinks, head.index));
             set(c, head.m, logit);
             c.assign(Place::local(head.l), Rvalue::Use(f32c(1.0)));
         }

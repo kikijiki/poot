@@ -387,6 +387,14 @@ impl Graph {
                     region_at[eqn.out] = Some(i);
                     projected[i] = vec![false; output.side_output_count()];
                 }
+                OpKind::StableRank(attrs) if attrs.side_output_count() > 0 => {
+                    region_at[eqn.out] = Some(i);
+                    projected[i] = vec![false; attrs.side_output_count()];
+                }
+                OpKind::Scan(attrs) if attrs.side_output_count() > 0 => {
+                    region_at[eqn.out] = Some(i);
+                    projected[i] = vec![false; attrs.side_output_count()];
+                }
                 OpKind::SideOutput { index, ty } => {
                     let producer = match eqn.inputs.as_slice() {
                         [Atom::Value(v)] => region_at[*v],
@@ -399,11 +407,13 @@ impl Graph {
                         }
                         OpKind::SiblingContraction {
                             kind,
+                            prologue,
                             output,
                             precision,
                         } => sibling_output_types(
                             &operand_types(&self.eqns[producer]),
                             kind,
+                            prologue.as_deref(),
                             output,
                             precision,
                         )
@@ -415,6 +425,12 @@ impl Graph {
                                 outs
                             }
                         }),
+                        OpKind::StableRank(attrs) => {
+                            attrs.side_output_types(&operand_types(&self.eqns[producer]))
+                        }
+                        OpKind::Scan(attrs) => {
+                            attrs.side_output_types(&operand_types(&self.eqns[producer]))
+                        }
                         _ => return Err(fail(SideOutputReason::NotARegionResult)),
                     }
                     .map_err(|source| {

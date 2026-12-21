@@ -1411,6 +1411,7 @@ mod tests {
                     format,
                     experts: EXPERTS,
                     m: rows,
+                    broadcast_activation: false,
                 },
                 mode: SiblingGemvMode::Combined {
                     siblings: 2,
@@ -1419,6 +1420,7 @@ mod tests {
                 },
                 schedule: sib_schedule,
                 k,
+                prologue: None,
             };
             let sib_body = sibling_contraction("indexed_sibling_vec", &spec, &caps).unwrap();
             sib_body.verify().unwrap();

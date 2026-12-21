@@ -139,7 +139,10 @@ fn expectations() -> Vec<(&'static str, Vec<Admits>)> {
         ("attention", narrow_kv(4)),
         ("attention", narrow_kv(4)),
         ("attention", narrow_kv(4)),
-        ("attention", narrow_kv(5)),
+        (
+            "attention",
+            vec![Nothing, NARROW_STORE, NARROW_STORE, Nothing, NARROW_STORE],
+        ),
         ("attention", narrow_kv(4)),
         ("attention", narrow_kv(5)),
         ("rope", rigid(3)),

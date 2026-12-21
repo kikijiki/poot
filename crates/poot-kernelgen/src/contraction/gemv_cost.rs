@@ -122,6 +122,22 @@ impl GemvBodyCost {
         })
     }
 
+    /// Return a copy of this trip cost with global `Stream::Activation` loads removed
+    /// (used when a workgroup prologue stages the activation row in LDS).
+    pub fn without_activation_loads(&self) -> Self {
+        Self {
+            warp_instructions: self.warp_instructions,
+            loads: self
+                .loads
+                .iter()
+                .copied()
+                .filter(|load| load.stream != Stream::Activation)
+                .collect(),
+            weight_stride_bytes: self.weight_stride_bytes,
+            activation_stride_bytes: self.activation_stride_bytes,
+        }
+    }
+
     /// The cache lines the warp's loads of one trip touch under `lanes`.
     ///
     /// A load of `bytes` per lane at a lane stride of `stride` bytes spans `(lanes - 1) * stride + bytes` bytes over the

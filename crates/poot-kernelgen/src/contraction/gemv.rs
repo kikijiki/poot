@@ -9,24 +9,42 @@ use poot_kernel_ir::{
 };
 
 use super::epilogue::{BoundEpilogue, emit_epilogue};
+use super::prologue::{GemvPrologue, PrologueLdsPlan, emit_gemv_prologue};
 use super::{GemvActivation, GemvRows, LoadDepth};
 use crate::KernelGenError;
 use crate::emit::{Emit, bin, c32, copy, cu, emit_read_meta};
-use crate::helpers::{Alloc, elem, guard};
+use crate::helpers::{Alloc, WeightLane, elem, guard};
 use poot_target::RoundingConversions;
+
+/// Where a GEMV `K` loop reads its `F32` activation row from.
+#[derive(Clone, Copy)]
+pub(crate) enum ActivationSource {
+    /// Global buffer parameter (`&[f32]`).
+    Global(Local),
+    /// Workgroup shared-memory array (`act_lds[0..K]`) populated by a [`GemvPrologue`].
+    Lds(u8),
+}
+
+/// Validated workgroup prologue state handed to [`gemv_body`].
+pub(crate) struct GemvPrologueEmit<'a> {
+    pub(crate) prologue: &'a GemvPrologue,
+    pub(crate) lanes: &'a [WeightLane],
+    pub(crate) lds: PrologueLdsPlan,
+}
 
 /// A [`super::Schedule::Gemv`]'s launch shape, checked once before emission: every extent at least one,
 /// `width` a multiple of `cols`, so each column group owns exactly `width / cols` lanes, and a vector activation
 /// read only over runs of whole groups.
 #[derive(Clone, Copy)]
 pub(crate) struct GemvLaunch {
-    pub(super) width: usize,
+    pub(crate) width: usize,
     pub(super) cols: usize,
     pub(super) unroll: usize,
     pub(super) activation: GemvActivation,
-    pub(super) rows: usize,
+    pub(crate) rows: usize,
     pub(super) depth: usize,
     pub(super) partial_tail: bool,
+    pub(super) broadcast_activation: bool,
 }
 
 /// The lanes of one [`GemvActivation::Vec4`] group read.
@@ -82,6 +100,7 @@ impl GemvLaunch {
             rows: rows.get() as usize,
             depth: depth.get() as usize,
             partial_tail: true,
+            broadcast_activation: false,
         })
     }
 
@@ -95,8 +114,15 @@ impl GemvLaunch {
         self
     }
 
+    /// Read activation row `0` (`act_row_base = 0`) for every output row `m` when the activation is
+    /// a stride-0 broadcast of a single `[1, K]` token row.
+    pub(crate) fn with_broadcast_activation(mut self, broadcast: bool) -> Self {
+        self.broadcast_activation = broadcast;
+        self
+    }
+
     /// Lanes that share one output column.
-    pub(super) fn lanes_per_col(self) -> usize {
+    pub(crate) fn lanes_per_col(self) -> usize {
         self.width / self.cols
     }
 }
@@ -161,12 +187,13 @@ where
     }
 }
 
-/// The parameters of a Gemv body: its locals with the parameters declared, how many are parameters, and the three
-/// the loop nest itself reads and writes.
-pub(crate) struct GemvParams {
+/// The parameters of a Gemv body: its locals with the parameters declared, how many are parameters, the
+/// activation source (global buffer or LDS array), optional workgroup prologue, metadata, and output.
+pub(crate) struct GemvParams<'a> {
     pub(crate) al: Alloc,
     pub(crate) count: u32,
-    pub(crate) activation: Local,
+    pub(crate) activation: ActivationSource,
+    pub(crate) prologue: Option<GemvPrologueEmit<'a>>,
     pub(crate) metadata: Local,
     pub(crate) out: Local,
 }
@@ -206,16 +233,17 @@ pub(super) fn zero(ty: &Ty) -> Constant {
 /// that sum (at output element `store_col`) before the store.
 pub(crate) fn gemv_body<R: RunRead>(
     name: &str,
-    params: GemvParams,
+    params: GemvParams<'_>,
     launch: GemvLaunch,
     conversions: RoundingConversions,
     epilogue: Option<BoundEpilogue>,
     mut read: R,
-) -> Body {
+) -> Result<Body, KernelGenError> {
     let GemvParams {
         mut al,
         count: param_count,
         activation,
+        prologue,
         metadata,
         out,
     } = params;
@@ -242,8 +270,35 @@ pub(crate) fn gemv_body<R: RunRead>(
         },
     };
 
-    let (mut frame, mut init_stmts) =
-        emit_lane_setup(&mut al, LaneIds { group, lane }, launch, metadata, out);
+    let mut blocks = vec![bb0, bb1];
+    let extra_lds_decls = match prologue {
+        Some(pro_emit) => {
+            emit_gemv_prologue(
+                pro_emit.prologue,
+                pro_emit.lanes,
+                &mut al,
+                &mut blocks,
+                lane,
+                width,
+                &pro_emit.lds,
+                conversions,
+            )?;
+            pro_emit.lds.extra_decls
+        }
+        None => Vec::new(),
+    };
+
+    let setup_idx = blocks.len() as u32;
+    let single_row_activation =
+        launch.broadcast_activation || matches!(activation, ActivationSource::Lds(_));
+    let (mut frame, mut init_stmts) = emit_lane_setup(
+        &mut al,
+        LaneIds { group, lane },
+        launch,
+        single_row_activation,
+        metadata,
+        out,
+    );
     {
         let mut read_setup = Emit::new(&mut al);
         let read_poison = read.setup(
@@ -261,25 +316,23 @@ pub(crate) fn gemv_body<R: RunRead>(
     }
     let run = RunLoop::new(&mut al, &frame, launch, activation, &mut init_stmts);
 
-    let layout = LoopBlocks::of(ahead, launch.partial_tail);
+    let layout = LoopBlocks::of(setup_idx + 1, ahead, launch.partial_tail);
     // The carried runs are declared by the prologue's first load, and zeroed in the block before it.
     let mut carried = CarriedRuns::default();
     let prologue_blocks = emit_prologue(&mut al, &run, &mut read, &mut carried, layout);
     init_stmts.extend(carried.zeroes(&al));
-    let bb2 = BasicBlock {
+    blocks.push(BasicBlock {
         statements: init_stmts,
         terminator: Terminator::Goto {
             target: BlockId {
                 index: if ahead == 0 {
                     layout.head
                 } else {
-                    PROLOGUE_START
+                    layout.prologue_start
                 },
             },
         },
-    };
-
-    let mut blocks = vec![bb0, bb1, bb2];
+    });
     blocks.extend(prologue_blocks);
     blocks.extend(emit_full_runs(&mut al, &run, &mut read, &carried, layout));
     if launch.partial_tail {
@@ -319,7 +372,7 @@ pub(crate) fn gemv_body<R: RunRead>(
 
     let mut body = Body::new(name, param_count, al.locals, blocks);
     body.workgroup_size = [width as u32, 1, 1];
-    body.workgroup_locals = if lanes_per_col == 1 {
+    let mut workgroup_locals = if lanes_per_col == 1 {
         Vec::new()
     } else {
         (0..rows)
@@ -329,7 +382,9 @@ pub(crate) fn gemv_body<R: RunRead>(
             })
             .collect()
     };
-    body
+    workgroup_locals.extend(extra_lds_decls);
+    body.workgroup_locals = workgroup_locals;
+    Ok(body)
 }
 
 /// The workgroup and lane thread ids.
@@ -350,8 +405,9 @@ struct GemvLane {
     group_base: Local,
     /// The weight rows the lane accumulates, each clamped to the last real one.
     weight_rows: Vec<Local>,
-    /// The first element of the rows' activation row.
-    act_row_base: Local,
+    /// The first element of the rows' activation row, or `None` when every row reads row `0`
+    /// (stride-0 broadcast activation or single-row LDS prologue).
+    act_row_base: Option<Local>,
     /// What each partial adds before it is published: NaN when the rows straddle two activation rows.
     poison: Option<Local>,
     /// The lane's slot in each row's workgroup array, when several sub-lanes reduce through LDS.
@@ -365,6 +421,7 @@ fn emit_lane_setup(
     al: &mut Alloc,
     LaneIds { group, lane }: LaneIds,
     launch: GemvLaunch,
+    single_row_activation: bool,
     metadata: Local,
     out: Local,
 ) -> (GemvLane, Vec<Statement>) {
@@ -412,14 +469,16 @@ fn emit_lane_setup(
             )
         })
         .collect();
-    let b = bin(
-        &mut setup,
-        Ty::Usize,
-        BinOp::Div,
-        copy(weight_rows[0]),
-        copy(out_per_block),
-    );
-    let act_row_base = bin(&mut setup, Ty::Usize, BinOp::Mul, copy(b), copy(k));
+    let act_row_base = (!single_row_activation).then(|| {
+        let b = bin(
+            &mut setup,
+            Ty::Usize,
+            BinOp::Div,
+            copy(weight_rows[0]),
+            copy(out_per_block),
+        );
+        bin(&mut setup, Ty::Usize, BinOp::Mul, copy(b), copy(k))
+    });
     // The rows share the activation row of the first, which holds only while they lie in one block.
     let poison = (rows > 1).then(|| {
         let remainder = bin(
@@ -490,7 +549,7 @@ fn emit_lane_setup(
 struct RunLoop<'a> {
     frame: &'a GemvLane,
     launch: GemvLaunch,
-    activation: Local,
+    activation: ActivationSource,
     /// One running sum per row.
     partials: Vec<Local>,
     k0: Local,
@@ -502,7 +561,7 @@ impl<'a> RunLoop<'a> {
         al: &mut Alloc,
         frame: &'a GemvLane,
         launch: GemvLaunch,
-        activation: Local,
+        activation: ActivationSource,
         init_stmts: &mut Vec<Statement>,
     ) -> Self {
         let partials: Vec<Local> = (0..launch.rows).map(|_| al.add(Ty::F32, true)).collect();
@@ -592,27 +651,37 @@ impl<'a> RunLoop<'a> {
                 read.decode(e, self.at(row_index, row, self.k0, count), state)
             })
             .collect();
-        let act_base = bin(
-            e,
-            Ty::Usize,
-            BinOp::Add,
-            copy(self.frame.act_row_base),
-            copy(self.k0),
-        );
-        // The vector groups are read before the run's products; a scalar run reads each value as it meets it.
-        let grouped: Option<Vec<Local>> = (self.launch.activation == GemvActivation::Vec4
-            && count == self.launch.unroll)
-            .then(|| emit_activation_groups(e, self.activation, act_base, count));
+        let act_base = match self.frame.act_row_base {
+            Some(row_base) => bin(e, Ty::Usize, BinOp::Add, copy(row_base), copy(self.k0)),
+            None => self.k0,
+        };
+        let grouped: Option<Vec<Local>> = match self.activation {
+            ActivationSource::Global(act_local)
+                if self.launch.activation == GemvActivation::Vec4
+                    && count == self.launch.unroll =>
+            {
+                Some(emit_activation_groups(e, act_local, act_base, count))
+            }
+            _ => None,
+        };
         let mut sums = self.partials.clone();
         for j in 0..count {
-            let act = match &grouped {
-                Some(acts) => acts[j],
-                None => {
+            let act = match (&grouped, self.activation) {
+                (Some(acts), _) => acts[j],
+                (None, ActivationSource::Global(act_local)) => {
                     let act_idx = bin(e, Ty::Usize, BinOp::Add, copy(act_base), cu(j));
                     e.let_(
                         Ty::F32,
-                        Rvalue::Use(Operand::Copy(elem(self.activation, act_idx))),
+                        Rvalue::Use(Operand::Copy(elem(act_local, act_idx))),
                     )
+                }
+                (None, ActivationSource::Lds(array)) => {
+                    let act_idx = if j == 0 {
+                        act_base
+                    } else {
+                        bin(e, Ty::Usize, BinOp::Add, copy(act_base), cu(j))
+                    };
+                    e.read_lds(Ty::F32, array, copy(act_idx))
                 }
             };
             for (sum, row_values) in sums.iter_mut().zip(&values) {
@@ -675,13 +744,12 @@ pub(super) fn emit_activation_groups(
         .collect()
 }
 
-/// The first block of the prologue: blocks 0 to 2 are the thread ids and the setup.
-const PROLOGUE_START: u32 = 3;
-
 /// Where the loop's blocks sit: after the setup, `ahead` prologue steps of two blocks (guard, load), the loop
 /// head, a prefetch guard and load when the pipeline is deeper than one trip, the body, the tail and the fold.
 #[derive(Clone, Copy)]
 struct LoopBlocks {
+    /// First block of the prefetch prologue (`setup_idx + 1`).
+    prologue_start: u32,
     /// The runs in flight past the current one, `depth - 1`.
     ahead: usize,
     head: u32,
@@ -694,8 +762,8 @@ struct LoopBlocks {
 }
 
 impl LoopBlocks {
-    fn of(ahead: usize, partial_tail: bool) -> Self {
-        let head = PROLOGUE_START + 2 * ahead as u32;
+    fn of(prologue_start: u32, ahead: usize, partial_tail: bool) -> Self {
+        let head = prologue_start + 2 * ahead as u32;
         let (body, prefetch) = if ahead == 0 {
             (head + 1, None)
         } else {
@@ -707,6 +775,7 @@ impl LoopBlocks {
             (body + 1, body + 1, body + 1)
         };
         Self {
+            prologue_start,
             ahead,
             head,
             prefetch,
@@ -780,11 +849,16 @@ fn emit_prologue<R: RunRead>(
     carried: &mut CarriedRuns,
     layout: LoopBlocks,
 ) -> Vec<BasicBlock> {
-    let LoopBlocks { ahead, head, .. } = layout;
+    let LoopBlocks {
+        prologue_start,
+        ahead,
+        head,
+        ..
+    } = layout;
     let (k0, unroll, trip_stride) = (run.k0, run.launch.unroll, run.trip_stride());
     let mut prologue_blocks = Vec::new();
     for step in 0..ahead {
-        let guard_idx = PROLOGUE_START + 2 * step as u32;
+        let guard_idx = prologue_start + 2 * step as u32;
         let next = if step + 1 < ahead {
             guard_idx + 2
         } else {

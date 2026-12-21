@@ -620,12 +620,20 @@ mod tests {
                 .iter()
                 .filter(|decline| matches!(decline.reason, FusionDeclineReason::Rope(_)))
                 .count();
-            let ropes = program
+            let ropes: usize = program
                 .graph()
                 .eqns()
                 .iter()
-                .filter(|eqn| matches!(eqn.op, OpKind::Rope { .. }))
-                .count();
+                .map(|eqn| match &eqn.op {
+                    OpKind::Rope { .. } => 1,
+                    OpKind::FusedRow(r) => r
+                        .steps
+                        .iter()
+                        .filter(|s| matches!(s, poot_graph_ir::RowStep::Rope { .. }))
+                        .count(),
+                    _ => 0,
+                })
+                .sum();
             (ropes, rope_declines)
         };
         let (index, store, reference_store) = gguf_case();

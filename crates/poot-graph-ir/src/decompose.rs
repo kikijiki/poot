@@ -14,7 +14,8 @@ use crate::error::BuilderError;
 use crate::graph::{Atom, Graph, ValueId};
 use crate::op::{
     ContractionHead, ContractionRows, FusedOperand, FusedRegion, KeyLayout, KvBound, MaskOperand,
-    OpKind, RowRegion, RowStep, ScanFamily, SiblingKind, SiblingOutput, SinkOperand,
+    OpKind, RowRegion, RowStep, ScanFamily, ScanOutput, ScanQkRepeat, SiblingKind, SiblingOutput,
+    SinkOperand,
 };
 use crate::ops;
 use crate::packed_source::packed_source_constants;
@@ -71,14 +72,26 @@ pub fn decompose(
     let carrier_names: Vec<Option<String>> = match op {
         OpKind::PackedContraction {
             descriptor, rows, ..
+        } => {
+            let start = rows.leading_operands();
+            let names: Vec<String> = packed_source_constants("operand", *descriptor)
+                .into_iter()
+                .map(|(name, _)| name.as_str().to_owned())
+                .collect();
+            (0..operands.len())
+                .map(|pos| pos.checked_sub(start).and_then(|i| names.get(i)).cloned())
+                .collect()
         }
-        | OpKind::ContractionEpilogue {
+        OpKind::ContractionEpilogue {
             head: ContractionHead::Packed {
                 descriptor, rows, ..
             },
+            prologue,
             ..
         } => {
-            let start = rows.leading_operands();
+            let start = ContractionHead::prologue_operands(prologue.as_deref())
+                + rows.leading_operands()
+                - 1;
             let names: Vec<String> = packed_source_constants("operand", *descriptor)
                 .into_iter()
                 .map(|(name, _)| name.as_str().to_owned())
@@ -90,10 +103,11 @@ pub fn decompose(
         OpKind::SiblingContraction {
             kind:
                 SiblingKind::Packed { descriptors } | SiblingKind::PackedIndexed { descriptors, .. },
+            prologue,
             ..
         } => {
             let mut names = vec![None; operands.len()];
-            let mut cursor = 1usize;
+            let mut cursor = ContractionHead::prologue_operands(prologue.as_deref());
             for (s, descriptor) in descriptors.iter().enumerate() {
                 for (name, _) in packed_source_constants(&format!("operand.s{s}"), *descriptor) {
                     if let Some(slot) = names.get_mut(cursor) {
@@ -167,6 +181,7 @@ pub fn decompose(
                     ops::causal_mask_from_pos(&b, mask, lk, window)?
                 }
             };
+            let sinks = sinks.map(|s| widened(&b, s, dtype)).transpose()?;
             ops::attention_over_keys(
                 &b,
                 ops::MaskedAttention {
@@ -230,15 +245,20 @@ pub fn decompose(
         OpKind::Scan(attrs) => {
             // The definition unrolls one chunk body per chunk; the CPU oracle never evaluates it whole but one
             // chunk window at a time (`poot_eval`), so the sequence length has no ceiling there.
-            if attrs.layout(operands).is_err() {
+            let Ok(layout) = attrs.layout(operands) else {
                 return Ok(None);
-            }
-            match (attrs.family, inputs.as_slice()) {
+            };
+            let expand_qk = |x: Traced| match attrs.qk_repeat {
+                ScanQkRepeat::None => Ok(x),
+                ScanQkRepeat::Grouped(n_rep) => ops::repeat_kv(&b, x, n_rep),
+                ScanQkRepeat::Tiled(n_rep) => ops::repeat_kv_tiled(&b, x, n_rep),
+            };
+            let packed = match (attrs.family, inputs.as_slice()) {
                 (ScanFamily::DeltaRule, &[q, k, v, g, beta, s_in]) => ops::scan_delta_rule_packed(
                     &b,
                     ops::DeltaRuleInputs {
-                        q,
-                        k,
+                        q: expand_qk(q)?,
+                        k: expand_qk(k)?,
                         v,
                         g,
                         beta,
@@ -247,7 +267,7 @@ pub fn decompose(
                     attrs.chunk,
                 )?,
                 (ScanFamily::Kda, &[q, k, v, g, beta, s_in]) => {
-                    ops::scan_kda_packed(&b, q, k, v, g, beta, s_in)?
+                    ops::scan_kda_packed(&b, expand_qk(q)?, expand_qk(k)?, v, g, beta, s_in)?
                 }
                 (ScanFamily::Ssd, &[x, b_in, c_in, delta, a, d, h_in]) => ops::scan_ssd_packed(
                     &b,
@@ -263,11 +283,21 @@ pub fn decompose(
                     attrs.chunk,
                 )?,
                 _ => return Ok(None),
+            };
+            match attrs.output {
+                ScanOutput::Packed => packed,
+                ScanOutput::SplitY => b.slice(packed, 2, 0, layout.len)?,
+                ScanOutput::StateOnly => {
+                    b.slice(packed, 2, layout.len, layout.len + layout.state_rows)?
+                }
             }
         }
-        OpKind::ContractionEpilogue { head, region } => {
-            let (head_operands, extras) = inputs.split_at(head.operands());
-            let staged = contraction_epilogue(&b, *head, region, head_operands, extras);
+        OpKind::ContractionEpilogue {
+            head,
+            prologue,
+            region,
+        } => {
+            let staged = contraction_epilogue(&b, *head, prologue.as_deref(), region, &inputs);
             match ill_typed_is_none(staged)? {
                 Some(result) => result,
                 None => return Ok(None),
@@ -275,10 +305,12 @@ pub fn decompose(
         }
         OpKind::SiblingContraction {
             kind,
+            prologue,
             output,
             precision,
         } => {
-            let staged = sibling_contraction(&b, kind, output, *precision, &inputs);
+            let staged =
+                sibling_contraction(&b, kind, prologue.as_deref(), output, *precision, &inputs);
             match ill_typed_is_none(staged)? {
                 Some(result) => result,
                 None => return Ok(None),
@@ -537,21 +569,37 @@ fn fused(
     commit_region(b, inputs, |plan, locals| stage_region(plan, locals, region))
 }
 
-/// A contraction epilogue: the head op over `head_operands`, then `region` over the head's result (local 0)
-/// and the `extras` (locals `1..`). The head is an equation of the same plan, so the whole composite commits
-/// as one append.
+/// A contraction epilogue: optional single-row prologue, then the head op over its operands, then `region`
+/// over the head's result (local 0) and the `extras` (locals `1..`).
 fn contraction_epilogue(
     b: &Builder,
     head: ContractionHead,
+    prologue: Option<&RowRegion>,
     region: &FusedRegion,
-    head_operands: &[Traced],
-    extras: &[Traced],
+    inputs: &[Traced],
 ) -> Result<Option<Traced>, BuilderError> {
+    let pro_ops = ContractionHead::prologue_operands(prologue);
+    let head_ops = head.operands_with_prologue(prologue);
+    let Some(pro_slice) = inputs.get(..pro_ops) else {
+        return Ok(None);
+    };
+    let Some(tail_head) = inputs.get(pro_ops..head_ops) else {
+        return Ok(None);
+    };
+    let Some(extras) = inputs.get(head_ops..) else {
+        return Ok(None);
+    };
+    let activation = match prologue {
+        None => pro_slice[0],
+        Some(pro) => match fused_row(b, pro, pro_slice)? {
+            Some(act) => act,
+            None => return Ok(None),
+        },
+    };
     let mut plan = b.append_plan(0)?;
-    let operands = head_operands
-        .iter()
-        .map(|operand| Atom::Value(operand.id()))
-        .collect();
+    let mut operands = Vec::with_capacity(head.operands());
+    operands.push(Atom::Value(activation.id()));
+    operands.extend(tail_head.iter().map(|operand| Atom::Value(operand.id())));
     let mut locals = vec![plan.equation(head.op(), operands)?];
     locals.extend_from_slice(extras);
     let Some(result) = stage_region(&mut plan, &mut locals, region)? else {
@@ -563,22 +611,32 @@ fn contraction_epilogue(
 }
 
 /// Decompose one [`OpKind::SiblingContraction`] into primitive equations:
+/// - optional single-row prologue producing the shared activation,
 /// - `Separate`: sibling `0`'s primitive contraction chain, plus `epilogues[0]` if present.
 /// - `Combined`: all `S` siblings' primitive contraction chains, then `region` over `[head_0..head_{S-1}, extras..]`.
 fn sibling_contraction(
     b: &Builder,
     kind: &SiblingKind,
+    prologue: Option<&RowRegion>,
     output: &SiblingOutput,
     precision: OperandPrecision,
     inputs: &[Traced],
 ) -> Result<Option<Traced>, BuilderError> {
-    let Some(&activation) = inputs.first() else {
+    let pro_ops = ContractionHead::prologue_operands(prologue);
+    let Some(pro_slice) = inputs.get(..pro_ops) else {
         return Ok(None);
     };
+    let activation = match prologue {
+        None => pro_slice[0],
+        Some(pro) => match fused_row(b, pro, pro_slice)? {
+            Some(act) => act,
+            None => return Ok(None),
+        },
+    };
     let siblings = output.siblings();
-    let head_ops = kind.head_operands(siblings);
+    let head_ops = kind.head_operands_with_prologue(siblings, prologue);
     let stage_head = |s: usize| -> Result<Option<Traced>, BuilderError> {
-        let Some(range) = kind.sibling_weight_range(siblings, s) else {
+        let Some(range) = kind.sibling_weight_range_with_prologue(siblings, s, prologue) else {
             return Ok(None);
         };
         let Some(weights) = inputs.get(range) else {
@@ -629,7 +687,7 @@ fn sibling_contraction(
                 let Some(&descriptor) = descriptors.get(s) else {
                     return Ok(None);
                 };
-                let Some(ids_pos) = kind.ids_operand(siblings) else {
+                let Some(ids_pos) = kind.ids_operand_with_prologue(siblings, prologue) else {
                     return Ok(None);
                 };
                 let Some(&ids) = inputs.get(ids_pos) else {
@@ -693,37 +751,217 @@ fn sibling_contraction(
     }
 }
 
-/// A row region's steps as equations: pointwise steps in place, each reduction a keepdim `Reduce` over
-/// the region's row axis.
+/// A row region's steps as primitive equations: pointwise steps in place, each reduction a keepdim
+/// `Reduce` over the region's row axis, and any post-projection reshape, rotary embedding, or state-write
+/// sink lowered to its primitive op or `ops::rope_partial`.
 fn fused_row(
     b: &Builder,
     region: &RowRegion,
     inputs: &[Traced],
 ) -> Result<Option<Traced>, BuilderError> {
-    commit_region(b, inputs, |plan, locals| {
-        for step in &region.steps {
-            let (op, step_operands) = match step {
-                RowStep::Pointwise { op, inputs } => (op.kind(), inputs.as_slice()),
-                RowStep::Reduce { op, input } => (
+    if !region.has_post_ops() {
+        return commit_region(b, inputs, |plan, locals| {
+            for step in &region.steps {
+                let (op, step_operands) = match step {
+                    RowStep::Pointwise { op, inputs } => (op.kind(), inputs.as_slice()),
+                    RowStep::Reduce { op, input } => (
+                        OpKind::Reduce {
+                            op: *op,
+                            axis: region.axis,
+                            keepdim: true,
+                        },
+                        std::slice::from_ref(input),
+                    ),
+                    RowStep::Reshape { .. }
+                    | RowStep::Rope { .. }
+                    | RowStep::WriteSlice { .. }
+                    | RowStep::ScatterRows { .. } => {
+                        unreachable!("checked !region.has_post_ops() above")
+                    }
+                };
+                let mut operands = Vec::with_capacity(step_operands.len());
+                for operand in step_operands {
+                    let Some(operand) = region_operand(plan, locals, operand)? else {
+                        return Ok(None);
+                    };
+                    operands.push(operand);
+                }
+                locals.push(plan.equation(op, operands)?);
+            }
+            Ok(locals.get(region.output.index()).copied())
+        });
+    }
+
+    // Mark only the steps transitively reachable from `region.output`, so projecting one arm of a
+    // multi-arm region emits only that arm's primitive graph.
+    let n = region.n_inputs;
+    let mut needed = vec![false; region.steps.len()];
+    let mut worklist = Vec::new();
+    if let Some(step_idx) = region.output.index().checked_sub(n)
+        && step_idx < region.steps.len()
+    {
+        needed[step_idx] = true;
+        worklist.push(step_idx);
+    }
+    let visit_local = |id: crate::op::LocalId, needed: &mut [bool], worklist: &mut Vec<usize>| {
+        if let Some(idx) = id.index().checked_sub(n)
+            && idx < needed.len()
+            && !needed[idx]
+        {
+            needed[idx] = true;
+            worklist.push(idx);
+        }
+    };
+    while let Some(step_idx) = worklist.pop() {
+        match &region.steps[step_idx] {
+            RowStep::Pointwise { inputs, .. } => {
+                for operand in inputs {
+                    if let FusedOperand::Local(id) = operand {
+                        visit_local(*id, &mut needed, &mut worklist);
+                    }
+                }
+            }
+            RowStep::Reduce { input, .. } => {
+                if let FusedOperand::Local(id) = input {
+                    visit_local(*id, &mut needed, &mut worklist);
+                }
+            }
+            RowStep::Reshape { input, .. } => visit_local(*input, &mut needed, &mut worklist),
+            RowStep::Rope {
+                input, cos, sin, ..
+            } => {
+                visit_local(*input, &mut needed, &mut worklist);
+                visit_local(*cos, &mut needed, &mut worklist);
+                visit_local(*sin, &mut needed, &mut worklist);
+            }
+            RowStep::WriteSlice {
+                base,
+                update,
+                index,
+                ..
+            } => {
+                visit_local(*base, &mut needed, &mut worklist);
+                visit_local(*update, &mut needed, &mut worklist);
+                if let FusedOperand::Local(id) = index {
+                    visit_local(*id, &mut needed, &mut worklist);
+                }
+            }
+            RowStep::ScatterRows { base, src, slots } => {
+                visit_local(*base, &mut needed, &mut worklist);
+                visit_local(*src, &mut needed, &mut worklist);
+                visit_local(*slots, &mut needed, &mut worklist);
+            }
+        }
+    }
+
+    let mut locals: Vec<Option<Traced>> = Vec::with_capacity(n + region.steps.len());
+    locals.extend(inputs.iter().copied().map(Some));
+    locals.resize(n + region.steps.len(), None);
+
+    let emit_prim = |op: OpKind, operands: Vec<Atom>| -> Result<Traced, BuilderError> {
+        let mut plan = b.append_plan(0)?;
+        let res = plan.equation(op, operands)?;
+        plan.declare_result(res)?;
+        let mut prepared = b.preflight_append(plan)?;
+        b.commit_append(&mut prepared)
+    };
+    let resolve_operand = |operand: &FusedOperand, locals: &[Option<Traced>]| -> Option<Atom> {
+        match operand {
+            FusedOperand::Local(id) => locals
+                .get(id.index())
+                .copied()
+                .flatten()
+                .map(|t| Atom::Value(t.id())),
+            FusedOperand::Lit(scalar) => Some(Atom::Lit(*scalar)),
+            FusedOperand::PackLane { .. } => None,
+        }
+    };
+
+    for (j, step) in region.steps.iter().enumerate() {
+        if !needed[j] {
+            continue;
+        }
+        let value = match step {
+            RowStep::Pointwise { op, inputs } => {
+                let mut operands = Vec::with_capacity(inputs.len());
+                for operand in inputs {
+                    let Some(atom) = resolve_operand(operand, &locals) else {
+                        return Ok(None);
+                    };
+                    operands.push(atom);
+                }
+                emit_prim(op.kind(), operands)?
+            }
+            RowStep::Reduce { op, input } => {
+                let Some(atom) = resolve_operand(input, &locals) else {
+                    return Ok(None);
+                };
+                emit_prim(
                     OpKind::Reduce {
                         op: *op,
                         axis: region.axis,
                         keepdim: true,
                     },
-                    std::slice::from_ref(input),
-                ),
-            };
-            let mut operands = Vec::with_capacity(step_operands.len());
-            for operand in step_operands {
-                let Some(operand) = region_operand(plan, locals, operand)? else {
+                    vec![atom],
+                )?
+            }
+            RowStep::Reshape { input, shape } => {
+                let Some(x) = locals.get(input.index()).copied().flatten() else {
                     return Ok(None);
                 };
-                operands.push(operand);
+                b.reshape(x, shape.clone())?
             }
-            locals.push(plan.equation(op, operands)?);
-        }
-        Ok(locals.get(region.output.index()).copied())
-    })
+            RowStep::Rope {
+                input,
+                cos,
+                sin,
+                rot,
+            } => {
+                let (Some(x), Some(cos), Some(sin)) = (
+                    locals.get(input.index()).copied().flatten(),
+                    locals.get(cos.index()).copied().flatten(),
+                    locals.get(sin.index()).copied().flatten(),
+                ) else {
+                    return Ok(None);
+                };
+                let shape = b.aval(x)?.shape;
+                let Some(last) = shape.len().checked_sub(1) else {
+                    return Ok(None);
+                };
+                ops::rope_partial(b, x, cos, sin, shape[last], *rot, last)?
+            }
+            RowStep::WriteSlice {
+                base,
+                update,
+                index,
+                axis,
+            } => {
+                let (Some(base), Some(update), Some(idx_atom)) = (
+                    locals.get(base.index()).copied().flatten(),
+                    locals.get(update.index()).copied().flatten(),
+                    resolve_operand(index, &locals),
+                ) else {
+                    return Ok(None);
+                };
+                emit_prim(
+                    OpKind::DynamicUpdateSlice { axis: *axis },
+                    vec![Atom::Value(base.id()), Atom::Value(update.id()), idx_atom],
+                )?
+            }
+            RowStep::ScatterRows { base, src, slots } => {
+                let (Some(base), Some(src), Some(slots)) = (
+                    locals.get(base.index()).copied().flatten(),
+                    locals.get(src.index()).copied().flatten(),
+                    locals.get(slots.index()).copied().flatten(),
+                ) else {
+                    return Ok(None);
+                };
+                b.scatter_update(base, src, slots)?
+            }
+        };
+        locals[n + j] = Some(value);
+    }
+    Ok(locals.get(region.output.index()).copied().flatten())
 }
 
 #[cfg(test)]
@@ -1050,6 +1288,7 @@ pub(crate) mod tests {
                     head: ContractionHead::MatMul {
                         precision: crate::precision::OperandPrecision::Exact,
                     },
+                    prologue: None,
                     region: bias_residual_region(),
                 },
                 vec![f32(&[2, 3]), f32(&[3, 4]), f32(&[4]), f32(&[2, 4])],
@@ -1059,6 +1298,7 @@ pub(crate) mod tests {
                     kind: SiblingKind::Dense {
                         weight: DType::BF16,
                     },
+                    prologue: None,
                     output: SiblingOutput::Separate {
                         epilogues: vec![
                             Some(FusedRegion {
@@ -1087,6 +1327,7 @@ pub(crate) mod tests {
                     kind: SiblingKind::Packed {
                         descriptors: vec![packed, packed],
                     },
+                    prologue: None,
                     output: SiblingOutput::Combined {
                         siblings: 2,
                         region: f32_region.clone(),
@@ -1187,10 +1428,7 @@ pub(crate) mod tests {
                 vec![f32(&[1, 2, 3, 8]), f32(&[3, 4]), f32(&[3, 4])],
             ),
             (
-                OpKind::Scan(crate::op::ScanAttrs {
-                    family: ScanFamily::DeltaRule,
-                    chunk: 4,
-                }),
+                OpKind::Scan(crate::op::ScanAttrs::new(ScanFamily::DeltaRule, 4)),
                 vec![
                     f32(&[1, 2, 6, 3]),
                     f32(&[1, 2, 6, 3]),
@@ -1201,10 +1439,7 @@ pub(crate) mod tests {
                 ],
             ),
             (
-                OpKind::Scan(crate::op::ScanAttrs {
-                    family: ScanFamily::Ssd,
-                    chunk: 4,
-                }),
+                OpKind::Scan(crate::op::ScanAttrs::new(ScanFamily::Ssd, 4)),
                 vec![
                     f32(&[1, 2, 7, 3]),
                     f32(&[1, 2, 7, 5]),
@@ -1237,11 +1472,11 @@ pub(crate) mod tests {
                 vec![f32(&[2, 1, 3, 6]), typed(&[2, 3], i32)],
             ),
             (
-                OpKind::StableRank(crate::op::StableRankAttrs { masked: false }),
+                OpKind::StableRank(crate::op::StableRankAttrs::new(false)),
                 vec![f32(&[2, 5])],
             ),
             (
-                OpKind::StableRank(crate::op::StableRankAttrs { masked: true }),
+                OpKind::StableRank(crate::op::StableRankAttrs::new(true)),
                 vec![f32(&[2, 5]), f32(&[2, 5])],
             ),
             (
@@ -1353,6 +1588,7 @@ pub(crate) mod tests {
             head: ContractionHead::MatMul {
                 precision: crate::precision::OperandPrecision::Exact,
             },
+            prologue: None,
             region: bias_residual_region(),
         };
         let wide_bias = [f32(&[2, 3]), f32(&[3, 4]), f32(&[5]), f32(&[2, 4])];

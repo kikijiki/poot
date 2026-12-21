@@ -8,15 +8,16 @@ use super::{
 use crate::kernel_mapping::{
     check_widening_step, float_region_leaf_storage, map_fused_input, map_fused_input_i32,
     map_fused_local, map_fused_op, map_fused_op_i32, map_mixed_input_i32, map_pointwise_step,
-    map_row_value, map_unary, narrowing_store_op,
+    map_unary, narrowing_store_op,
 };
 use crate::planner::{GraphTables, Layout, PlanCtx, StorageDtypes};
 use crate::predicates::{
     ELEMENTWISE_2D_WIDTH, LayoutDemand, elementwise_fold, row_parallel_schedule,
 };
 use crate::refusal::Site;
+use crate::{Binding, Sink, Source};
 use poot_graph_ir::LocalId;
-use poot_graph_ir::{FusedOp, FusedOperand};
+use poot_graph_ir::{FusedOp, FusedOperand, RowRegion};
 
 /// Whether this family lowers `op` over these storage dtypes. A packed E4M3FN payload is never an
 /// elementwise operand; a 2-byte float output is wired for the pointwise and reduce bodies but not for the
@@ -26,9 +27,15 @@ pub(super) fn admits_dtypes(op: &OpKind, dtypes: StorageDtypes) -> Result<(), Ca
         return Err(Capability::E4m3Storage);
     }
     match op {
-        // A row or pointwise region whose last step narrows its f32 result stores a two-byte float (POOT-1448); its
+        // A row or pointwise region whose last step narrows its f32 result stores a two-byte float (POOT-1448),
+        // and a row region whose primary output writes into a half-dtype state sink narrows on store; its
         // lowering decides whether the target has the store.
-        OpKind::FusedRow(region) if region.narrowed_output() == Some(dtypes.out) => Ok(()),
+        OpKind::FusedRow(region)
+            if region.narrowed_output() == Some(dtypes.out)
+                || region.output_sink_base().is_some() =>
+        {
+            Ok(())
+        }
         OpKind::Fused(region) if region.narrowed_output() == Some(dtypes.out) => Ok(()),
         OpKind::Rope { .. } | OpKind::Fused(_) | OpKind::FusedRow(_) if dtypes.out_is_half() => {
             Err(Capability::DtypeLowering)
@@ -64,6 +71,129 @@ fn leaf_ty_of(site: Site<'_>, dtype: DType) -> Result<kg::LeafTy, PlanError> {
         DType::F16 => Ok(kg::LeafTy::F16),
         _ => Err(site.refuse(Capability::DtypeLowering)),
     }
+}
+
+/// Lower a [`poot_graph_ir::RowRegion`]'s steps, output, and side outputs into [`kg::RowOp`]s.
+///
+/// Any leaf read by a per-row scalar step (`shape[axis] == 1` while `n_cols > 1`) is hoisted into a
+/// leading [`kg::RowOp::ScalarLeaf`] step so `RowKernel::kinds` keeps those steps classified as
+/// `RowKind::Scalar` instead of widening them to full-row writes. Regions with no such leaf emit
+/// the original steps with zero renumbering.
+fn lower_row_steps(
+    site: Site<'_>,
+    region: &poot_graph_ir::RowRegion,
+    operand_types: &[poot_graph_ir::TensorType],
+    n_cols: usize,
+    stores_narrow: bool,
+) -> Result<(Vec<kg::RowOp>, kg::RowValue, Vec<kg::RowValue>), PlanError> {
+    let local_tys = region
+        .local_types(operand_types)
+        .map_err(|_| site.refuse(Capability::RowRegionWithoutReduction))?;
+    let mut scalar_leaf_step: Vec<Option<usize>> = vec![None; region.n_inputs];
+    let mut steps: Vec<kg::RowOp> = Vec::new();
+    if n_cols > 1 {
+        let mut mark_scalar_leaf = |id: LocalId| {
+            let idx = id.index();
+            if idx < region.n_inputs && scalar_leaf_step[idx].is_none() {
+                let leaf_shape = &operand_types[idx].shape;
+                if leaf_shape.last().copied().unwrap_or(1) == 1 {
+                    let step_idx = steps.len();
+                    scalar_leaf_step[idx] = Some(step_idx);
+                    steps.push(kg::RowOp::ScalarLeaf {
+                        leaf: kg::LeafId::new(idx),
+                    });
+                }
+            }
+        };
+        for (j, st) in region.steps.iter().enumerate() {
+            let is_scalar_step = local_tys[region.n_inputs + j]
+                .shape
+                .last()
+                .copied()
+                .unwrap_or(1)
+                == 1;
+            if is_scalar_step && let RowStep::Pointwise { inputs, .. } = st {
+                for operand in inputs {
+                    if let FusedOperand::Local(id) = operand {
+                        mark_scalar_leaf(*id);
+                    }
+                }
+            }
+        }
+        if region.output.index() < region.n_inputs {
+            mark_scalar_leaf(region.output);
+        }
+        for &side in &region.side_outputs {
+            if side.index() < region.n_inputs {
+                mark_scalar_leaf(side);
+            }
+        }
+    }
+    let prefix = steps.len();
+    let map_input = |o: &FusedOperand| -> Result<kg::FusedInput, PlanError> {
+        match o {
+            FusedOperand::Local(id) if id.index() < region.n_inputs => {
+                if let Some(step_idx) = scalar_leaf_step[id.index()] {
+                    Ok(kg::FusedInput::Step(kg::StepId::new(step_idx)))
+                } else {
+                    Ok(kg::FusedInput::Leaf(kg::LeafId::new(id.index())))
+                }
+            }
+            FusedOperand::Local(id) => Ok(kg::FusedInput::Step(kg::StepId::new(
+                prefix + (id.index() - region.n_inputs),
+            ))),
+            other => map_fused_input(site, other, region.n_inputs),
+        }
+    };
+    let map_value = |id: LocalId| -> kg::RowValue {
+        if id.index() < region.n_inputs {
+            if let Some(step_idx) = scalar_leaf_step[id.index()] {
+                kg::RowValue::Step(kg::StepId::new(step_idx))
+            } else {
+                kg::RowValue::Leaf(kg::LeafId::new(id.index()))
+            }
+        } else {
+            kg::RowValue::Step(kg::StepId::new(prefix + (id.index() - region.n_inputs)))
+        }
+    };
+    let narrowed = region.narrowed_output();
+    let last_step = region.steps.len().checked_sub(1);
+    for (j, st) in region.steps.iter().enumerate() {
+        let lowered = match st {
+            RowStep::Pointwise { op, inputs } => kg::RowOp::Pointwise {
+                op: match narrowed {
+                    Some(to) if Some(j) == last_step => {
+                        narrowing_store_op(site, to, stores_narrow)?
+                    }
+                    _ => {
+                        check_widening_step(site, *op, inputs, |id| id.index() < region.n_inputs)?;
+                        map_fused_op(site, *op)?
+                    }
+                },
+                inputs: inputs
+                    .iter()
+                    .map(&map_input)
+                    .collect::<Result<Vec<_>, PlanError>>()?,
+            },
+            RowStep::Reduce { op, input } => kg::RowOp::Reduce {
+                op: match op {
+                    RedOp::Sum => kg::RowReduce::Sum,
+                    RedOp::Max => kg::RowReduce::Max,
+                },
+                input: map_input(input)?,
+            },
+            RowStep::Reshape { .. }
+            | RowStep::Rope { .. }
+            | RowStep::WriteSlice { .. }
+            | RowStep::ScatterRows { .. } => {
+                unreachable!("regions with post-ops route through plan_fused_row_arms")
+            }
+        };
+        steps.push(lowered);
+    }
+    let output = map_value(region.output);
+    let side_outputs = region.side_outputs.iter().copied().map(map_value).collect();
+    Ok((steps, output, side_outputs))
 }
 
 /// Plan one elementwise-family equation (Binary/Select/Unary/Rope/Reduce/Fused/FusedRow).
@@ -419,45 +549,13 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
             }))?
         }
         OpKind::FusedRow(region) => {
+            if region.has_post_ops() {
+                return plan_fused_row_arms(ctx, site, region, lowering, &layout_of);
+            }
             // A last step that narrows the region's f32 result is the body's narrow store (POOT-1448), which needs
             // native two-byte elements.
-            let narrowed = region.narrowed_output();
             let stores_narrow =
                 matches!(lowering, Lowering::Gpu { caps, .. } if caps.native_two_byte_floats);
-            let last_step = region.steps.len().checked_sub(1);
-            let steps = region
-                .steps
-                .iter()
-                .enumerate()
-                .map(|(j, st)| {
-                    Ok(match st {
-                        RowStep::Pointwise { op, inputs } => kg::RowOp::Pointwise {
-                            op: match narrowed {
-                                Some(to) if Some(j) == last_step => {
-                                    narrowing_store_op(site, to, stores_narrow)?
-                                }
-                                _ => {
-                                    check_widening_step(site, *op, inputs, |id| {
-                                        id.index() < region.n_inputs
-                                    })?;
-                                    map_fused_op(site, *op)?
-                                }
-                            },
-                            inputs: inputs
-                                .iter()
-                                .map(|o| map_fused_input(site, o, region.n_inputs))
-                                .collect::<Result<Vec<_>, PlanError>>()?,
-                        },
-                        RowStep::Reduce { op, input } => kg::RowOp::Reduce {
-                            op: match op {
-                                RedOp::Sum => kg::RowReduce::Sum,
-                                RedOp::Max => kg::RowReduce::Max,
-                            },
-                            input: map_fused_input(site, input, region.n_inputs)?,
-                        },
-                    })
-                })
-                .collect::<Result<Vec<_>, PlanError>>()?;
             let leaf_storage = ids
                 .iter()
                 .enumerate()
@@ -488,17 +586,15 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
                 return Err(site.refuse(Capability::DtypeLowering));
             }
             let n_cols = row_shape[region.axis];
+            let (steps, output, side_outputs) =
+                lower_row_steps(site, region, &operand_types, n_cols, stores_narrow)?;
             let kernel = kg::RowKernel {
                 n_leaves: region.n_inputs,
                 leaf_storage,
                 n_cols,
                 steps,
-                output: map_row_value(region.output, region.n_inputs),
-                side_outputs: region
-                    .side_outputs
-                    .iter()
-                    .map(|&side| map_row_value(side, region.n_inputs))
-                    .collect(),
+                output,
+                side_outputs,
             };
             let numel = row_shape.iter().product::<usize>().max(1);
             let num_rows = (numel / n_cols.max(1)).max(1);
@@ -544,4 +640,411 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
         | sampling_ops!() => unreachable!("plan_eqn routes only elementwise ops here"),
     };
     Ok(planned)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArmReadKind {
+    Float,
+    IndexI32,
+}
+
+/// Element type of a `FusedRow` state-write sink buffer on `caps`: F32 and F16 everywhere, BF16
+/// where the device supports native two-byte floats (matching `movement::admits_dtypes`).
+fn sink_store_ty(
+    site: Site<'_>,
+    dtype: DType,
+    caps: &poot_target::DeviceCaps,
+) -> Result<poot_kernel_ir::Ty, PlanError> {
+    match dtype {
+        DType::F32 => Ok(poot_kernel_ir::Ty::F32),
+        DType::F16 => Ok(poot_kernel_ir::Ty::F16),
+        DType::BF16 if caps.native_two_byte_floats => Ok(poot_kernel_ir::Ty::BF16),
+        _ => Err(site.refuse(Capability::DtypeLowering)),
+    }
+}
+
+/// Plan a multi-arm / post-projection [`OpKind::FusedRow`] region carrying `RowStep::Reshape`,
+/// `RowStep::Rope`, `RowStep::WriteSlice`, or `RowStep::ScatterRows` steps via
+/// [`RowSpec::FusedArms`], binding only live read operands (omitting donated state `base` buffers).
+fn plan_fused_row_arms(
+    ctx: &PlanCtx<'_>,
+    site: Site<'_>,
+    region: &RowRegion,
+    lowering: Lowering<'_>,
+    layout_of: &dyn Fn(ValueId) -> Layout,
+) -> Result<Planned, PlanError> {
+    let Lowering::Gpu { backend, caps } = lowering else {
+        return Err(site.refuse(Capability::GpuOnly));
+    };
+    let PlanCtx {
+        g,
+        eqn,
+        const_lanes,
+        ..
+    } = *ctx;
+    let operand_types: Vec<_> = eqn
+        .inputs
+        .iter()
+        .map(|operand| match operand {
+            Atom::Value(v) => g.aval(*v).clone(),
+            Atom::Lit(scalar) => scalar.ty(),
+        })
+        .collect();
+    let locals = region
+        .local_types(&operand_types)
+        .map_err(|_| site.refuse(Capability::RowRegionWithoutReduction))?;
+
+    // Build a compact read-parameter table over only the equation operands actually read by the
+    // kernel (omitting donated sink `base` buffers).
+    let mut orig_to_read: std::collections::HashMap<usize, kg::LeafId> =
+        std::collections::HashMap::new();
+    let mut reads: Vec<Source> = Vec::new();
+    let mut read_storage: Vec<poot_target::BufferStorage> = Vec::new();
+    let mut read_views: Vec<ViewOperand> = Vec::new();
+
+    // Map equation input position (which may include literals) to dense `value_ids(eqn)` index.
+    let mut input_to_val_idx: Vec<Option<(usize, ValueId)>> = Vec::with_capacity(eqn.inputs.len());
+    let mut val_cursor = 0usize;
+    for operand in &eqn.inputs {
+        match operand {
+            Atom::Value(v) => {
+                input_to_val_idx.push(Some((val_cursor, *v)));
+                val_cursor += 1;
+            }
+            Atom::Lit(_) => input_to_val_idx.push(None),
+        }
+    }
+
+    let mut bind_read = |orig_pos: usize, kind: ArmReadKind| -> Result<kg::LeafId, PlanError> {
+        if let Some(&leaf) = orig_to_read.get(&orig_pos) {
+            return Ok(leaf);
+        }
+        let Some(&(val_idx, val_id)) = input_to_val_idx.get(orig_pos).and_then(Option::as_ref)
+        else {
+            return Err(site.refuse(Capability::IndexOperand));
+        };
+        let aval = g.aval(val_id);
+        let storage = match kind {
+            ArmReadKind::IndexI32 => {
+                if aval.dtype != DType::I32 {
+                    return Err(site.refuse(Capability::IndexOperand));
+                }
+                poot_target::BufferStorage::i32()
+            }
+            ArmReadKind::Float => {
+                float_region_leaf_storage(site, aval.dtype, const_lanes.packed(orig_pos))?
+            }
+        };
+        let leaf = kg::LeafId::new(reads.len());
+        orig_to_read.insert(orig_pos, leaf);
+        reads.push(Source::Operand(val_idx));
+        read_storage.push(storage);
+        read_views.push(ViewOperand {
+            shape: aval.shape.clone(),
+            layout: layout_of(val_id),
+        });
+        Ok(leaf)
+    };
+
+    // Arms follow write-parameter order: side outputs first, primary output last.
+    let output_locals: Vec<LocalId> = region
+        .side_outputs
+        .iter()
+        .copied()
+        .chain(std::iter::once(region.output))
+        .collect();
+    let mut common_cols: Option<usize> = None;
+    let mut arms: Vec<kg::RowArmSpec> = Vec::with_capacity(output_locals.len());
+
+    for out_local in output_locals {
+        let mut cur = out_local;
+        let step_of = |id: LocalId| -> Option<&RowStep> {
+            region.steps.get(id.index().checked_sub(region.n_inputs)?)
+        };
+
+        // 1. Optional state-write sink at the tail of this arm.
+        let (sink, expected_sink_rows) = match step_of(cur) {
+            Some(RowStep::WriteSlice {
+                base,
+                update,
+                index,
+                axis,
+            }) => {
+                if base.index() >= region.n_inputs {
+                    return Err(site.refuse(Capability::RowRegionWithoutReduction));
+                }
+                let base_ty = &locals[base.index()];
+                let update_ty = &locals[update.index()];
+                let out_ty = sink_store_ty(site, base_ty.dtype, caps)?;
+                let base_rank = base_ty.shape.len();
+                if base_rank < 2 || *axis >= base_rank - 1 || update_ty.shape[*axis] != 1 {
+                    return Err(site.refuse(Capability::RowRegionWithoutReduction));
+                }
+                let slice_index = match index {
+                    FusedOperand::Lit(Scalar::I32(k)) => {
+                        let Ok(s) = usize::try_from(*k) else {
+                            return Err(site.refuse(Capability::IndexOperand));
+                        };
+                        kg::KernelSliceIndex::Static(s)
+                    }
+                    FusedOperand::Local(id) if id.index() < region.n_inputs => {
+                        kg::KernelSliceIndex::Runtime(bind_read(id.index(), ArmReadKind::IndexI32)?)
+                    }
+                    _ => return Err(site.refuse(Capability::IndexOperand)),
+                };
+                let outer: usize = base_ty.shape[..*axis].iter().product();
+                let inner: usize = base_ty.shape[*axis + 1..base_rank - 1].iter().product();
+                cur = *update;
+                (
+                    kg::KernelRowSink::WriteSlice {
+                        out_ty,
+                        base_shape: base_ty.shape.clone(),
+                        axis: *axis,
+                        index: slice_index,
+                    },
+                    Some(outer * inner),
+                )
+            }
+            Some(RowStep::ScatterRows { base, src, slots }) => {
+                if base.index() >= region.n_inputs || slots.index() >= region.n_inputs {
+                    return Err(site.refuse(Capability::RowRegionWithoutReduction));
+                }
+                let base_ty = &locals[base.index()];
+                let src_ty = &locals[src.index()];
+                let out_ty = sink_store_ty(site, base_ty.dtype, caps)?;
+                if base_ty.shape.len() < 2 || src_ty.shape.first() != Some(&1) {
+                    return Err(site.refuse(Capability::RowRegionWithoutReduction));
+                }
+                let slots_read = bind_read(slots.index(), ArmReadKind::IndexI32)?;
+                let slot_rows: usize = base_ty.shape[1..base_ty.shape.len() - 1].iter().product();
+                cur = *src;
+                (
+                    kg::KernelRowSink::ScatterRows {
+                        out_ty,
+                        pool_rows: base_ty.shape[0],
+                        slots_read,
+                    },
+                    Some(slot_rows),
+                )
+            }
+            _ => {
+                if locals[out_local.index()].dtype != DType::F32 {
+                    return Err(site.refuse(Capability::DtypeLowering));
+                }
+                (
+                    kg::KernelRowSink::Dense {
+                        out_ty: poot_kernel_ir::Ty::F32,
+                    },
+                    None,
+                )
+            }
+        };
+
+        // 2. Optional post-rotary reshape (e.g. [1, Hkv, 1, D] -> [1, Hkv, D] for paged scatter).
+        if let Some(RowStep::Reshape { input, .. }) = step_of(cur) {
+            cur = *input;
+        }
+        let post_shape = locals[cur.index()].shape.clone();
+
+        // 3. Optional half-split rotary embedding.
+        let rotary = if let Some(RowStep::Rope {
+            input,
+            cos,
+            sin,
+            rot,
+        }) = step_of(cur)
+        {
+            if cos.index() >= region.n_inputs || sin.index() >= region.n_inputs {
+                return Err(site.refuse(Capability::RowRegionWithoutReduction));
+            }
+            let cos_read = bind_read(cos.index(), ArmReadKind::Float)?;
+            let sin_read = bind_read(sin.index(), ArmReadKind::Float)?;
+            cur = *input;
+            Some(kg::KernelRowRotary {
+                rot: *rot,
+                cos_read,
+                sin_read,
+            })
+        } else {
+            None
+        };
+
+        // 4. Optional pre-rotary reshape (e.g. [1, 1, Hq, D] -> [1, Hq, 1, D] after q_norm).
+        if let Some(RowStep::Reshape { input, .. }) = step_of(cur) {
+            cur = *input;
+        }
+
+        // 5. Validate pre-post row geometry and collect this arm's pointwise/reduction subgraph.
+        let val_ty = &locals[cur.index()];
+        if val_ty.dtype != DType::F32 || val_ty.shape.len() < 2 {
+            return Err(site.refuse(Capability::DtypeLowering));
+        }
+        let d = *val_ty.shape.last().expect("rank >= 2");
+        if d == 0 || post_shape.last() != Some(&d) {
+            return Err(site.refuse(Capability::RowRegionWithoutReduction));
+        }
+        match common_cols {
+            Some(cols) if cols != d => {
+                return Err(site.refuse(Capability::RowRegionWithoutReduction));
+            }
+            None => common_cols = Some(d),
+            _ => {}
+        }
+        let row_shape = val_ty.shape.clone();
+        let num_rows: usize = row_shape[..row_shape.len() - 1].iter().product();
+        if num_rows == 0 || expected_sink_rows.is_some_and(|exp| exp != num_rows) {
+            return Err(site.refuse(Capability::RowRegionWithoutReduction));
+        }
+
+        let mut needed = vec![false; region.steps.len()];
+        let mut stack = Vec::new();
+        if let Some(idx) = cur.index().checked_sub(region.n_inputs) {
+            needed[idx] = true;
+            stack.push(idx);
+        }
+        while let Some(idx) = stack.pop() {
+            match &region.steps[idx] {
+                RowStep::Pointwise { inputs, .. } => {
+                    for operand in inputs {
+                        if let FusedOperand::Local(id) = operand
+                            && let Some(dep) = id.index().checked_sub(region.n_inputs)
+                            && !needed[dep]
+                        {
+                            needed[dep] = true;
+                            stack.push(dep);
+                        }
+                    }
+                }
+                RowStep::Reduce { input, .. } => {
+                    if let FusedOperand::Local(id) = input
+                        && let Some(dep) = id.index().checked_sub(region.n_inputs)
+                        && !needed[dep]
+                    {
+                        needed[dep] = true;
+                        stack.push(dep);
+                    }
+                }
+                RowStep::Reshape { .. }
+                | RowStep::Rope { .. }
+                | RowStep::WriteSlice { .. }
+                | RowStep::ScatterRows { .. } => {
+                    return Err(site.refuse(Capability::RowRegionWithoutReduction));
+                }
+            }
+        }
+
+        let mut step_remap: Vec<Option<kg::StepId>> = vec![None; region.steps.len()];
+        let mut arm_steps: Vec<kg::RowOp> = Vec::new();
+        for (j, step) in region.steps.iter().enumerate() {
+            if !needed[j] {
+                continue;
+            }
+            let map_op_input =
+                |o: &FusedOperand,
+                 bind_read: &mut dyn FnMut(usize, ArmReadKind) -> Result<kg::LeafId, PlanError>|
+                 -> Result<kg::FusedInput, PlanError> {
+                    match o {
+                        FusedOperand::Local(id) if id.index() < region.n_inputs => Ok(
+                            kg::FusedInput::Leaf(bind_read(id.index(), ArmReadKind::Float)?),
+                        ),
+                        FusedOperand::Local(id) => {
+                            let mapped =
+                                step_remap[id.index() - region.n_inputs].ok_or_else(|| {
+                                    site.refuse(Capability::RowRegionWithoutReduction)
+                                })?;
+                            Ok(kg::FusedInput::Step(mapped))
+                        }
+                        FusedOperand::Lit(Scalar::F32(v)) => Ok(kg::FusedInput::Lit(*v)),
+                        FusedOperand::Lit(Scalar::I32(v)) => Ok(kg::FusedInput::Lit(*v as f32)),
+                        FusedOperand::PackLane { .. } => Err(site.refuse(Capability::FusedStep(
+                            crate::refusal::FusedStepGap::PackedLaneInFloatRegion,
+                        ))),
+                    }
+                };
+            let mapped_step = match step {
+                RowStep::Pointwise { op, inputs } => {
+                    check_widening_step(site, *op, inputs, |id| id.index() < region.n_inputs)?;
+                    let k_op = map_fused_op(site, *op)?;
+                    let k_inputs = inputs
+                        .iter()
+                        .map(|o| map_op_input(o, &mut bind_read))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    kg::RowOp::Pointwise {
+                        op: k_op,
+                        inputs: k_inputs,
+                    }
+                }
+                RowStep::Reduce { op, input } => kg::RowOp::Reduce {
+                    op: match op {
+                        RedOp::Sum => kg::RowReduce::Sum,
+                        RedOp::Max => kg::RowReduce::Max,
+                    },
+                    input: map_op_input(input, &mut bind_read)?,
+                },
+                RowStep::Reshape { .. }
+                | RowStep::Rope { .. }
+                | RowStep::WriteSlice { .. }
+                | RowStep::ScatterRows { .. } => {
+                    unreachable!("rejected above during reachability walk")
+                }
+            };
+            step_remap[j] = Some(kg::StepId::new(arm_steps.len()));
+            arm_steps.push(mapped_step);
+        }
+
+        let value = if cur.index() < region.n_inputs {
+            kg::RowValue::Leaf(bind_read(cur.index(), ArmReadKind::Float)?)
+        } else {
+            let mapped = step_remap[cur.index() - region.n_inputs]
+                .ok_or_else(|| site.refuse(Capability::RowRegionWithoutReduction))?;
+            kg::RowValue::Step(mapped)
+        };
+
+        arms.push(kg::RowArmSpec {
+            row_shape,
+            num_rows,
+            steps: arm_steps,
+            value,
+            post_shape,
+            rotary,
+            sink,
+        });
+    }
+
+    let n_cols = common_cols.ok_or_else(|| site.refuse(Capability::RowRegionWithoutReduction))?;
+    let wg_limit = (caps.max_workgroup_size[0] as usize)
+        .min(caps.max_workgroup_invocations as usize)
+        .max(1);
+    let desired_w = n_cols.next_power_of_two().clamp(32, 256).min(wg_limit);
+    let width = 1usize << (usize::BITS - 1 - desired_w.leading_zeros());
+    let support = poot_codegen::capability(backend.into());
+    let collective = poot_kernel_ir::COLLECTIVE_LANES as usize;
+    let subgroup_reduce = matches!(
+        caps.subgroup,
+        poot_target::Queried::Known(poot_target::SubgroupSupport::Present { min_size, max_size })
+            if support.subgroup_shuffle
+                && min_size >= poot_kernel_ir::COLLECTIVE_LANES
+                && (max_size as usize).is_power_of_two()
+                && width >= (max_size as usize).max(collective)
+                && width <= collective * collective
+                && width.is_power_of_two()
+    );
+
+    let spec = kg::RowArmsSpec {
+        n_cols,
+        n_reads: reads.len(),
+        read_storage,
+        read_views,
+        arms,
+        width,
+        subgroup_reduce,
+    };
+    let dispatch = Planned::generated_dispatch(
+        site,
+        KernelRequest::Row(RowSpec::FusedArms(spec)),
+        backend,
+        caps,
+    )?;
+    let binding = Binding::new(reads, Sink::Out).with_side_writes(region.side_outputs.len());
+    Planned::split(vec![dispatch.bound(binding)])
 }

@@ -413,10 +413,44 @@ pub enum KeyBound {
 pub enum AttentionSink {
     /// No sink.
     Absent,
-    /// An `F32 [Hq]` parameter, the last before `out`, holds the sink logit of each head. It is the initial
-    /// running state of the row's first lane (of its first split): `m = sink`, `l = 1` (`exp(sink - m)`),
-    /// `o = 0`, so admitting the keys, the lane combine and the split combine need no sink case of their own.
-    PerHead,
+    /// A `[Hq]` parameter in the named element lane (`F32`, `F16`, or native `Bf16`), the last before `out`,
+    /// holding the sink logit of each head. It is the initial running state of the row's first lane (of its
+    /// first split): `m = sink`, `l = 1` (`exp(sink - m)`), `o = 0`, so admitting the keys, the lane combine
+    /// and the split combine need no sink case of their own.
+    PerHead(KvLane),
+    /// A `[Hq]` BF16 constant stored in packed `u32` words (two BF16 elements per word, matching
+    /// [`poot_target::BufferStorage::bf16_packed`]), widened in-register on load.
+    PerHeadBf16Packed,
+}
+
+impl AttentionSink {
+    /// Parameter declaration for the sink buffer, or `None` when absent.
+    pub(crate) fn param(self) -> Option<LocalDecl> {
+        match self {
+            Self::Absent => None,
+            Self::PerHead(lane) => Some(lane.param()),
+            Self::PerHeadBf16Packed => Some(crate::helpers::WeightLane::Bf16Packed.param()),
+        }
+    }
+
+    /// Load the sink logit of query head `head` from `sinks` as an `F32` local.
+    pub(crate) fn read(
+        self,
+        e: &mut crate::emit::Emit,
+        sinks: poot_kernel_ir::Local,
+        head: poot_kernel_ir::Local,
+    ) -> poot_kernel_ir::Local {
+        match self {
+            Self::Absent => unreachable!("AttentionSink::read called without a sink"),
+            Self::PerHead(lane) => lane.read(e, sinks, head),
+            Self::PerHeadBf16Packed => crate::helpers::WeightLane::Bf16Packed.emit_elem(
+                e,
+                poot_target::RoundingConversions::NONE,
+                sinks,
+                head,
+            ),
+        }
+    }
 }
 
 /// How the lanes of a clustered key walk ([`AttentionSchedule::Streaming`], [`AttentionSchedule::SplitKv`]) divide

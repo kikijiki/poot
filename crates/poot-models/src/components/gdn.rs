@@ -504,10 +504,7 @@ fn gdn_scan(
                 s_out: next_s,
                 ..
             } = b.scan(
-                ScanAttrs {
-                    family: ScanFamily::DeltaRule,
-                    chunk: 1,
-                },
+                ScanAttrs::new(ScanFamily::DeltaRule, 1),
                 &[at(q_f)?, at(k_f)?, at(v_f)?, at(g_f)?, at(beta_f)?, cur_s],
             )?;
             cur_s = next_s;
@@ -529,10 +526,7 @@ fn gdn_scan(
         let ScanResult {
             y: o, s_out: next, ..
         } = b.scan(
-            ScanAttrs {
-                family: ScanFamily::DeltaRule,
-                chunk: c,
-            },
+            ScanAttrs::new(ScanFamily::DeltaRule, c),
             &[
                 fold(q)?,
                 fold(k)?,

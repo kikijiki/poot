@@ -181,8 +181,14 @@ pub(crate) enum Rewrite {
     FuseContractionEpilogues,
     /// `fuse_sibling_contractions`: fuse sibling decode GEMVs sharing one activation into one launch.
     FuseSiblingContractions,
+    /// `fuse_contraction_prologues`: fold single-row reductions into consuming decode GEMV prologues.
+    FuseContractionPrologues,
     /// `fuse_index_casts`: fold an index cast into the kernel step that reads or writes the word.
     FuseIndexCasts,
+    /// `optimize_scans`: fold GQA `q`/`k` repeats and split `y`/`s_out` outputs on streaming scans.
+    OptimizeScans,
+    /// `fuse_row_rotary_sinks`: fold post-projection row norms, rotary embeddings, and in-place KV sinks.
+    FuseRowRotarySinks,
     /// `store_narrowed_activations`: store a narrow-read value narrow, rounded by the region that computes it.
     StoreNarrowedActivations,
     /// The check that no constant a pass reverted back exceeds the device's single-buffer limit.
@@ -208,7 +214,10 @@ impl Target {
                 | Rewrite::GroupExpertRows
                 | Rewrite::FuseContractionEpilogues
                 | Rewrite::FuseSiblingContractions
+                | Rewrite::FuseContractionPrologues
                 | Rewrite::FuseIndexCasts
+                | Rewrite::OptimizeScans
+                | Rewrite::FuseRowRotarySinks
                 | Rewrite::StoreNarrowedActivations
                 | Rewrite::RecheckConstants,
             ) => Some(KernelLowering {
@@ -224,7 +233,10 @@ impl Target {
                 | Rewrite::GroupExpertRows
                 | Rewrite::FuseContractionEpilogues
                 | Rewrite::FuseSiblingContractions
+                | Rewrite::FuseContractionPrologues
                 | Rewrite::FuseIndexCasts
+                | Rewrite::OptimizeScans
+                | Rewrite::FuseRowRotarySinks
                 | Rewrite::StoreNarrowedActivations
                 | Rewrite::RecheckConstants,
             ) => None,
@@ -1063,6 +1075,10 @@ fn front_end<'t>(
         declines.extend(declined);
         Ok(fused)
     })?;
+    pipeline.run(
+        "fold_narrow_attention_sinks",
+        transform::fold_narrow_attention_sinks,
+    )?;
     // The selection composites are required, not an optimization: the composition they replace is quadratic
     // in the block count and has no device lowering, so a target that cannot plan the composite refuses the
     // composite itself, with its own typed refusal, and never falls back to the rank chain.
@@ -1250,6 +1266,15 @@ pub(crate) fn run_passes(
         "collapse_reshape_chains",
         transform::collapse_reshape_chains,
     )?;
+    if target.row_outputs() == transform::RowOutputs::Multiple {
+        pipeline.run("fuse_stable_rank_top_k", transform::fuse_stable_rank_top_k)?;
+    }
+    if let Some((_, caps)) = lowers(Rewrite::OptimizeScans) {
+        pipeline.run("optimize_scans", |g| {
+            transform::optimize_scans(g, caps, options.matmul_precision)
+        })?;
+        pipeline.run("dce_after_optimize_scans", transform::dce)?;
+    }
     // The contraction epilogue rule runs on the typed, dtype-prepared graph, right before `fuse` would claim
     // the same pointwise chains for a standalone region: a head fuses only where its planned request's generator
     // carries an epilogue (`epilogue_head_lowers`), so no head trades a faster schedule for it. Like `fuse`.
@@ -1285,6 +1310,17 @@ pub(crate) fn run_passes(
     // the concat goes when its last reader does.
     pipeline.run("slice_of_concat", transform::slice_of_concat)?;
     pipeline.run("dce_after_slice_of_concat", transform::dce)?;
+    if let Some((backend, caps)) = lowers(Rewrite::FuseContractionPrologues) {
+        let limits = options.limits.body();
+        pipeline.run("fuse_contraction_prologues", |g| {
+            transform::fuse_contraction_prologues(g, backend, caps, limits)
+        })?;
+    }
+    if let Some((_, caps)) = lowers(Rewrite::FuseRowRotarySinks) {
+        pipeline.run("fuse_row_rotary_sinks", |g| {
+            transform::fuse_row_rotary_sinks(g, caps)
+        })?;
+    }
     // POOT-1448: a value whose every reader narrows it is stored narrow, rounded once by the region that computes
     // it, on the final regions (after every fusion). It probes the planner before it commits each value, so its
     // graph is final: a value the target cannot store narrow stays f32, and nothing is reverted.
@@ -2441,13 +2477,16 @@ mod tests {
     }
 
     /// Every [`Rewrite`]. The exhaustive `match` fails to compile when a rewrite is added without a row here.
-    fn every_rewrite() -> [Rewrite; 7] {
+    fn every_rewrite() -> [Rewrite; 10] {
         let all = [
             Rewrite::FitToLimits,
             Rewrite::GroupExpertRows,
             Rewrite::FuseContractionEpilogues,
             Rewrite::FuseSiblingContractions,
+            Rewrite::FuseContractionPrologues,
             Rewrite::FuseIndexCasts,
+            Rewrite::OptimizeScans,
+            Rewrite::FuseRowRotarySinks,
             Rewrite::StoreNarrowedActivations,
             Rewrite::RecheckConstants,
         ];
@@ -2457,7 +2496,10 @@ mod tests {
                 | Rewrite::GroupExpertRows
                 | Rewrite::FuseContractionEpilogues
                 | Rewrite::FuseSiblingContractions
+                | Rewrite::FuseContractionPrologues
                 | Rewrite::FuseIndexCasts
+                | Rewrite::OptimizeScans
+                | Rewrite::FuseRowRotarySinks
                 | Rewrite::StoreNarrowedActivations
                 | Rewrite::RecheckConstants => {}
             }

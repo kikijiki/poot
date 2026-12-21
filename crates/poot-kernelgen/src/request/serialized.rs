@@ -424,6 +424,10 @@ pub(super) fn serialized_row(spec: &RowSpec) -> Result<Scheduled, KernelGenError
                 accesses,
             })
         }
+        RowSpec::FusedArms(_) => Err(unsupported(
+            GENERATOR,
+            "multi-arm post-projection row rotary/sink kernels are GPU-only",
+        )),
         RowSpec::ReduceLast { .. } => Err(unsupported(
             GENERATOR,
             "only an F32 last-axis reduction has an AIE schedule",

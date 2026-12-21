@@ -51,6 +51,44 @@ impl ScanFamily {
     }
 }
 
+/// How query and key heads map onto value heads in [`OpKind::Scan`](crate::OpKind::Scan).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
+pub enum ScanQkRepeat {
+    /// One query/key head per value head (`H_qk == H`).
+    #[default]
+    None,
+    /// Grouped GQA repeat (`ops::repeat_kv`, `[k0, k0, k1, k1, ...]`): value head `h` reads
+    /// query/key head `h / n_rep`.
+    Grouped(usize),
+    /// Tiled GQA repeat (`ops::repeat_kv_tiled`, `[k0, k1, k0, k1, ...]`): value head `h` reads
+    /// query/key head `h % H_qk`.
+    Tiled(usize),
+}
+
+impl ScanQkRepeat {
+    /// The repeat factor `H_v / H_qk` (`1` when [`Self::None`]).
+    pub const fn factor(self) -> usize {
+        match self {
+            Self::None => 1,
+            Self::Grouped(n) | Self::Tiled(n) => n,
+        }
+    }
+}
+
+/// Which outputs [`OpKind::Scan`](crate::OpKind::Scan) writes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
+pub enum ScanOutput {
+    /// One packed `[1, H, L + state_rows, W]` output (`0` side outputs).
+    #[default]
+    Packed,
+    /// Sequence output `y [1, H, L, W]` as the primary output, and carried state
+    /// `s_out [1, H, state_rows, W]` as `SideOutput(0)`.
+    SplitY,
+    /// Carried state `s_out [1, H, state_rows, W]` alone (`0` side outputs; oracle definition of
+    /// `SplitY`'s side output).
+    StateOnly,
+}
+
 /// The attributes of [`OpKind::Scan`](crate::OpKind::Scan).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct ScanAttrs {
@@ -59,6 +97,12 @@ pub struct ScanAttrs {
     /// The chunk length (a power of two) of the reference decomposition. A device schedule is free to
     /// differ; the semantics do not depend on it beyond rounding.
     pub chunk: usize,
+    /// How query and key heads repeat onto value heads (`DeltaRule` and `Kda` only; `Ssd` requires
+    /// [`ScanQkRepeat::None`]).
+    pub qk_repeat: ScanQkRepeat,
+    /// Whether `y` and `s_out` are packed into one tensor or split across the primary output and
+    /// `SideOutput(0)`.
+    pub output: ScanOutput,
 }
 
 /// The row layout of a scan's packed result `[1, heads, len + state_rows, width]`: the sequence output
@@ -76,6 +120,57 @@ pub struct ScanLayout {
 }
 
 impl ScanAttrs {
+    /// Default packed scan attributes with unrepeated heads.
+    pub const fn new(family: ScanFamily, chunk: usize) -> Self {
+        Self {
+            family,
+            chunk,
+            qk_repeat: ScanQkRepeat::None,
+            output: ScanOutput::Packed,
+        }
+    }
+
+    /// Number of [`OpKind::SideOutput`](crate::OpKind::SideOutput) projections paired with this scan.
+    pub const fn side_output_count(&self) -> usize {
+        matches!(self.output, ScanOutput::SplitY) as usize
+    }
+
+    /// Declared side-output types for operands `ins`.
+    pub fn side_output_types(&self, ins: &[TensorType]) -> Result<Vec<TensorType>, ShapeError> {
+        let layout = self.layout(ins)?;
+        match self.output {
+            ScanOutput::SplitY => Ok(vec![TensorType::f32(layout.state_shape())]),
+            ScanOutput::Packed | ScanOutput::StateOnly => Ok(Vec::new()),
+        }
+    }
+
+    /// Primary output type inferred for operands `ins`.
+    pub(super) fn infer(&self, ins: &[TensorType]) -> Result<TensorType, ShapeError> {
+        let layout = self.layout(ins)?;
+        let shape = match self.output {
+            ScanOutput::Packed => layout.packed_shape(),
+            ScanOutput::SplitY => layout.y_shape(),
+            ScanOutput::StateOnly => layout.state_shape(),
+        };
+        Ok(TensorType::new(shape, DType::F32))
+    }
+
+    /// Short display name for graph dumps.
+    pub(super) fn base_name(&self) -> String {
+        let mut s = format!("scan {} chunk={}", self.family.name(), self.chunk);
+        match self.qk_repeat {
+            ScanQkRepeat::None => {}
+            ScanQkRepeat::Grouped(n) => s.push_str(&format!(" qk_rep=grouped({n})")),
+            ScanQkRepeat::Tiled(n) => s.push_str(&format!(" qk_rep=tiled({n})")),
+        }
+        match self.output {
+            ScanOutput::Packed => {}
+            ScanOutput::SplitY => s.push_str(" split_state"),
+            ScanOutput::StateOnly => s.push_str(" state_only"),
+        }
+        s
+    }
+
     /// The layout the operand types `ins` imply, or why they are not a scan of this family.
     pub fn layout(&self, ins: &[TensorType]) -> Result<ScanLayout, ShapeError> {
         let bad = ShapeError::Scan;
@@ -89,18 +184,37 @@ impl ScanAttrs {
                 shape: first.shape.clone(),
             }));
         }
-        let (h, l, w) = (first.shape[1], first.shape[2], first.shape[3]);
-        if h == 0 || l == 0 || w == 0 || !self.chunk.is_power_of_two() {
+        let (h_first, l, w) = (first.shape[1], first.shape[2], first.shape[3]);
+        if h_first == 0 || l == 0 || w == 0 || !self.chunk.is_power_of_two() {
             return Err(bad(ScanReason::Extents {
                 shape: first.shape.clone(),
                 chunk: self.chunk,
             }));
         }
+        let rep = match (self.family, self.qk_repeat) {
+            (_, ScanQkRepeat::None) => 1,
+            (
+                ScanFamily::DeltaRule | ScanFamily::Kda,
+                ScanQkRepeat::Grouped(n) | ScanQkRepeat::Tiled(n),
+            ) if n >= 2 => n,
+            _ => {
+                return Err(bad(ScanReason::Extents {
+                    shape: first.shape.clone(),
+                    chunk: self.chunk,
+                }));
+            }
+        };
+        let Some(h) = h_first.checked_mul(rep) else {
+            return Err(bad(ScanReason::Extents {
+                shape: first.shape.clone(),
+                chunk: self.chunk,
+            }));
+        };
         let (state_rows, expected): (usize, Vec<(&str, Vec<usize>)>) = match self.family {
             ScanFamily::DeltaRule => (
                 w,
                 vec![
-                    ("k", vec![1, h, l, w]),
+                    ("k", vec![1, h_first, l, w]),
                     ("v", vec![1, h, l, w]),
                     ("g", vec![1, h, l, 1]),
                     ("beta", vec![1, h, l, 1]),
@@ -110,7 +224,7 @@ impl ScanAttrs {
             ScanFamily::Kda => (
                 w,
                 vec![
-                    ("k", vec![1, h, l, w]),
+                    ("k", vec![1, h_first, l, w]),
                     ("v", vec![1, h, l, w]),
                     ("g", vec![1, h, l, w]),
                     ("beta", vec![1, h, l, 1]),
@@ -157,6 +271,16 @@ impl ScanLayout {
     /// The packed result's shape.
     pub fn packed_shape(&self) -> Vec<usize> {
         vec![1, self.heads, self.len + self.state_rows, self.width]
+    }
+
+    /// The sequence output's shape (`y`).
+    pub fn y_shape(&self) -> Vec<usize> {
+        vec![1, self.heads, self.len, self.width]
+    }
+
+    /// The carried state's shape (`s_out`).
+    pub fn state_shape(&self) -> Vec<usize> {
+        vec![1, self.heads, self.state_rows, self.width]
     }
 
     /// The packed rows holding the sequence output `y`.

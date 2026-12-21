@@ -1016,10 +1016,15 @@ fn a_sink_attention_types_over_per_head_logits_and_refuses_each_disagreement() {
             ..
         })
     ));
-    let mut bf16 = ok.clone();
-    bf16[4] = TensorType::new(vec![4], DType::BF16);
+    for narrow in [DType::BF16, DType::F16] {
+        let mut narrow_sinks = ok.clone();
+        narrow_sinks[4] = TensorType::new(vec![4], narrow);
+        assert_eq!(op.infer(&narrow_sinks).unwrap(), f(&[2, 4, 1, 8]));
+    }
+    let mut bad_dtype = ok.clone();
+    bad_dtype[4] = TensorType::new(vec![4], DType::I32);
     assert!(matches!(
-        op.infer(&bf16),
+        op.infer(&bad_dtype),
         Err(ShapeError::AttentionDtype {
             operand: "sinks",
             ..
@@ -1614,6 +1619,7 @@ fn each_shape_failure_class_has_its_own_variant() {
         head: ContractionHead::MatMul {
             precision: crate::precision::OperandPrecision::Exact,
         },
+        prologue: None,
         region: one_step_fused(
             2,
             FusedOp::Binary(ElementwiseBinOp::Add),
@@ -2152,6 +2158,7 @@ fn non_packed_ops_reject_quantized_activation_precision() {
         "MatMul",
         OpKind::ContractionEpilogue {
             head: ContractionHead::MatMul { precision: q8_1 },
+            prologue: None,
             region: identity_region.clone(),
         }
         .infer(&[f(&[2, 32]), f(&[32, 4])]),
@@ -2163,6 +2170,7 @@ fn non_packed_ops_reject_quantized_activation_precision() {
                 weight: DType::BF16,
                 precision: q8_1,
             },
+            prologue: None,
             region: identity_region.clone(),
         }
         .infer(&[f(&[2, 32]), TensorType::new(vec![4, 32], DType::BF16)]),
@@ -2174,6 +2182,7 @@ fn non_packed_ops_reject_quantized_activation_precision() {
                 rows: ExpertRows::PerRow,
                 precision: q8_1,
             },
+            prologue: None,
             region: identity_region,
         }
         .infer(&[
@@ -2189,6 +2198,7 @@ fn non_packed_ops_reject_quantized_activation_precision() {
             kind: SiblingKind::Dense {
                 weight: DType::BF16,
             },
+            prologue: None,
             output: SiblingOutput::Separate {
                 epilogues: vec![None, None],
             },
@@ -2227,6 +2237,7 @@ fn packed_indexed_sibling_contraction_infer_checks_shapes_ids_and_precision() {
     };
     let op = OpKind::SiblingContraction {
         kind: kind.clone(),
+        prologue: None,
         output: SiblingOutput::Combined {
             siblings: 2,
             region: region.clone(),
@@ -2250,6 +2261,7 @@ fn packed_indexed_sibling_contraction_infer_checks_shapes_ids_and_precision() {
     let q8_1 = OperandPrecision::QuantizedActivation(crate::ActivationQuant::Q8_1);
     let bad_prec = OpKind::SiblingContraction {
         kind,
+        prologue: None,
         output: SiblingOutput::Combined {
             siblings: 2,
             region,

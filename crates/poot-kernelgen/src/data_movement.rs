@@ -2,9 +2,7 @@
 //! ([`movement_body`]), and the two index-extraction and rotation bodies that are not copies.
 
 use crate::KernelGenError;
-use crate::helpers::{
-    Alloc, copy, elem, guard, ld, local, row_major_strides, slice_dtype, slice_f32,
-};
+use crate::helpers::{Alloc, copy, elem, guard, ld, local, row_major_strides, slice_dtype};
 use poot_kernel_ir::{
     BasicBlock, BinOp, BlockId, Body, Constant, IndexAxis, Local, Operand, Place, Rvalue,
     Statement, Terminator, Ty, UnOp,

@@ -65,9 +65,8 @@ use self::layout::{
     vec_lanes_for,
 };
 use super::{
-    AttentionMicro, AttentionSchedule, AttentionSink, AttentionSpec, GENERATOR, KeyBound,
-    KeyLayout, KvLane, LaneTile, MaskKind, QOperand, WaveTile, count, count_to, emit_score,
-    f32_array, f32c, local_op,
+    AttentionMicro, AttentionSchedule, AttentionSpec, GENERATOR, KeyBound, KeyLayout, KvLane,
+    LaneTile, MaskKind, QOperand, WaveTile, count, count_to, emit_score, f32_array, f32c, local_op,
 };
 use crate::KernelGenError;
 use crate::data_movement::Cfg;
@@ -418,10 +417,7 @@ pub(super) fn tiled_body(
         KeyBound::Live => Some(next_param(ld(slice_dtype(Ty::I32, false), false))),
         KeyBound::Static => None,
     };
-    let sinks = match sink {
-        AttentionSink::PerHead => Some(next_param(ld(slice_f32(false), false))),
-        AttentionSink::Absent => None,
-    };
+    let sinks = sink.param().map(&mut next_param);
     let out = next_param(ld(slice_f32(true), true));
     let (q, k, v, mask) = (
         Local { index: 1 },
@@ -513,8 +509,7 @@ pub(super) fn tiled_body(
                         None => (f32c(f32::NEG_INFINITY), f32c(0.0)),
                         Some(sinks) => {
                             let h = tile.head(e, r);
-                            let logit =
-                                e.let_(Ty::F32, Rvalue::Use(crate::helpers::copy(elem(sinks, h))));
+                            let logit = sink.read(e, sinks, h);
                             (op(logit), f32c(1.0))
                         }
                     };
@@ -533,7 +528,7 @@ pub(super) fn tiled_body(
         let keys = key_range(c, (tile, mask, len), (mask_kind, lk, bc));
         let (gs, go) = c.emit(|e| (score_grid.geometry(e, lane), out_grid.geometry(e, lane)));
         let mut warp_softmax =
-            warp_row_softmax.then(|| WarpSoftmaxState::init(c, &gs, tile, sinks));
+            warp_row_softmax.then(|| WarpSoftmaxState::init(c, &gs, tile, sink, sinks));
         // A held Q is staged through the key/value array a chunk of channels at a time, each wave loading its A
         // fragments of the chunk's depth steps before the next chunk overwrites it.
         let held = match tiles.q {

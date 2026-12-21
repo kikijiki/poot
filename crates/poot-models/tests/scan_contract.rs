@@ -128,33 +128,50 @@ fn results_have_distinct_buffers_and_s_out_is_committed() {
         for (name, target) in targets() {
             let program = compiled(&fixture.graph().graph, &target).unwrap();
             let graph = program.graph();
-            let packed = graph
+            let scan_eqn = graph
                 .eqns()
                 .iter()
                 .find(|e| matches!(e.op, OpKind::Scan(_)))
-                .unwrap()
-                .out;
+                .unwrap();
+            let scan_out = scan_eqn.out;
             let y = graph.result();
             let (s_in, s_out) = graph.state().next().unwrap();
             let plan = program.buffer_plan();
-            let slots = [packed, y, s_out].map(|v| plan.slot(v));
             let label = format!("{:?} {name}", fixture.family);
-            assert!(
-                slots.iter().all(Option::is_some),
-                "{label}: every result is arena-backed: {slots:?}"
+            let split_state = matches!(
+                scan_eqn.op,
+                OpKind::Scan(attrs) if attrs.output == poot_graph_ir::ScanOutput::SplitY
             );
-            assert_ne!(
-                slots[0], slots[1],
-                "{label}: y does not alias the packed result"
-            );
-            assert_ne!(
-                slots[0], slots[2],
-                "{label}: s_out does not alias the packed result"
-            );
-            assert_ne!(
-                slots[1], slots[2],
-                "{label}: y and s_out are distinct buffers"
-            );
+            if split_state {
+                assert_eq!(scan_out, y, "{label}: split-state scan writes y directly");
+                assert!(
+                    plan.slot(y).is_some() && plan.slot(s_out).is_some(),
+                    "{label}: y and s_out are arena-backed"
+                );
+                assert_ne!(
+                    plan.slot(y),
+                    plan.slot(s_out),
+                    "{label}: y and s_out are distinct buffers"
+                );
+            } else {
+                let slots = [scan_out, y, s_out].map(|v| plan.slot(v));
+                assert!(
+                    slots.iter().all(Option::is_some),
+                    "{label}: every result is arena-backed: {slots:?}"
+                );
+                assert_ne!(
+                    slots[0], slots[1],
+                    "{label}: y does not alias the packed result"
+                );
+                assert_ne!(
+                    slots[0], slots[2],
+                    "{label}: s_out does not alias the packed result"
+                );
+                assert_ne!(
+                    slots[1], slots[2],
+                    "{label}: y and s_out are distinct buffers"
+                );
+            }
             assert!(
                 program
                     .state_commit()

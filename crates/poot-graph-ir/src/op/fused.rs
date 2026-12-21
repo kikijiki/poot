@@ -306,7 +306,8 @@ pub(super) fn pack_lane_ty(
 }
 
 /// One step of a row-wise fused region ([`RowRegion`]): a pointwise op (a Map over the row, or a Scalar
-/// op on per-row reduction results - the synthesizer tells them apart by shape) or a last-axis reduction.
+/// op on per-row reduction results - the synthesizer tells them apart by shape), a last-axis reduction, or
+/// a post-projection row reshape, half-split rotary embedding, or in-place state-write sink.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum RowStep {
     /// A pointwise step.
@@ -322,6 +323,46 @@ pub enum RowStep {
         op: RedOp,
         /// The row value reduced.
         input: FusedOperand,
+    },
+    /// Equal-numel reshape of a row local preserving the last-axis row width `D`.
+    Reshape {
+        /// The reshaped row local.
+        input: LocalId,
+        /// Target shape (same element count and last extent `D`).
+        shape: Vec<usize>,
+    },
+    /// Half-split rotary position embedding (`OpKind::Rope { rot }`) over the leading `rot` channels.
+    Rope {
+        /// The rotated row local.
+        input: LocalId,
+        /// Cosine table external input.
+        cos: LocalId,
+        /// Sine table external input.
+        sin: LocalId,
+        /// Even number of leading rotated channels (`2 <= rot <= D`).
+        rot: usize,
+    },
+    /// In-place single-position slice update into carried state `base` along `axis` at `index`
+    /// (`OpKind::DynamicUpdateSlice` semantics, including F32 -> BF16/F16 narrowing on store).
+    WriteSlice {
+        /// Carried state base (external input `LocalId`).
+        base: LocalId,
+        /// Row tensor to write (unit extent along `axis`, last extent `D`).
+        update: LocalId,
+        /// Start coordinate along `axis` (0-D `I32` external input or `Scalar::I32` literal).
+        index: FusedOperand,
+        /// Axis of `base` updated at `index`.
+        axis: usize,
+    },
+    /// In-place single-row paged scatter into carried state `base` at `slots` (`OpKind::ScatterUpdate`
+    /// semantics, including F32 -> BF16/F16 narrowing on store).
+    ScatterRows {
+        /// Carried state pool `[Pool, ..rest, D]` (external input `LocalId`).
+        base: LocalId,
+        /// Row tensor `[1, ..rest, D]` written into the pool.
+        src: LocalId,
+        /// `[1]` `I32` slot index vector (external input `LocalId`).
+        slots: LocalId,
     },
 }
 
@@ -386,10 +427,78 @@ impl RowRegion {
                     keepdim: true,
                 }
                 .infer(&[ty_of(input, &locals)?])?,
+                RowStep::Reshape { input, shape } => OpKind::Reshape {
+                    shape: shape.clone(),
+                }
+                .infer(&[local_ty(&locals, *input)?.clone()])?,
+                RowStep::Rope {
+                    input,
+                    cos,
+                    sin,
+                    rot,
+                } => OpKind::Rope { rot: *rot }.infer(&[
+                    local_ty(&locals, *input)?.clone(),
+                    local_ty(&locals, *cos)?.clone(),
+                    local_ty(&locals, *sin)?.clone(),
+                ])?,
+                RowStep::WriteSlice {
+                    base,
+                    update,
+                    index,
+                    axis,
+                } => OpKind::DynamicUpdateSlice { axis: *axis }.infer(&[
+                    local_ty(&locals, *base)?.clone(),
+                    local_ty(&locals, *update)?.clone(),
+                    ty_of(index, &locals)?,
+                ])?,
+                RowStep::ScatterRows { base, src, slots } => OpKind::ScatterUpdate.infer(&[
+                    local_ty(&locals, *base)?.clone(),
+                    local_ty(&locals, *src)?.clone(),
+                    local_ty(&locals, *slots)?.clone(),
+                ])?,
             };
             locals.push(ty);
         }
         Ok(locals)
+    }
+
+    /// Whether this row region carries any post-projection reshape, rotary embedding, or in-place
+    /// state-write sink step.
+    pub fn has_post_ops(&self) -> bool {
+        self.steps.iter().any(|step| {
+            matches!(
+                step,
+                RowStep::Reshape { .. }
+                    | RowStep::Rope { .. }
+                    | RowStep::WriteSlice { .. }
+                    | RowStep::ScatterRows { .. }
+            )
+        })
+    }
+
+    /// The external `base` state input donated to `local` when `local` is defined by an in-place
+    /// [`RowStep::WriteSlice`] or [`RowStep::ScatterRows`] step; `None` otherwise.
+    pub fn sink_base(&self, local: LocalId) -> Option<LocalId> {
+        let step = self.steps.get(local.index().checked_sub(self.n_inputs)?)?;
+        match step {
+            RowStep::WriteSlice { base, .. } | RowStep::ScatterRows { base, .. } => Some(*base),
+            RowStep::Pointwise { .. }
+            | RowStep::Reduce { .. }
+            | RowStep::Reshape { .. }
+            | RowStep::Rope { .. } => None,
+        }
+    }
+
+    /// The external `base` state input donated to the region's primary output, if any.
+    pub fn output_sink_base(&self) -> Option<LocalId> {
+        self.sink_base(self.output)
+    }
+
+    /// The external `base` state input donated to side output `index`, if any.
+    pub fn side_output_sink_base(&self, index: usize) -> Option<LocalId> {
+        self.side_outputs
+            .get(index)
+            .and_then(|&local| self.sink_base(local))
     }
 
     /// The shape of the region's rows over the input types `ins`: what its first reduction reads, the full

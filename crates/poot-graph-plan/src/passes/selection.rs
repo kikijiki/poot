@@ -72,6 +72,78 @@ pub(crate) fn form_selection(g: &Graph) -> Result<Graph, EditError> {
     }
 }
 
+/// Fuse a downstream [`OpKind::ArgTopK`] into the [`OpKind::StableRank`] that feeds it, publishing
+/// the top-`k` indices as `SideOutput(0)` of the rank kernel and eliminating the `ArgTopK` launch.
+///
+/// Only called on targets whose row/multi-output kernels support side outputs (`RowOutputs::Multiple`).
+pub(crate) fn fuse_stable_rank_top_k(g: &Graph) -> Result<Graph, EditError> {
+    let producers = producer_map(g);
+    let mut attached: HashMap<usize, (usize, usize)> = HashMap::new();
+    for (eqn_idx, eqn) in g.eqns().iter().enumerate() {
+        let (OpKind::ArgTopK { k }, [Atom::Value(rank_val)]) = (&eqn.op, eqn.inputs.as_slice())
+        else {
+            continue;
+        };
+        if *k == 0 {
+            continue;
+        }
+        let Some(&rank_idx) = producers.get(rank_val) else {
+            continue;
+        };
+        let OpKind::StableRank(attrs) = g.eqns()[rank_idx].op else {
+            continue;
+        };
+        if attrs.top_k.is_some() || attached.contains_key(&rank_idx) {
+            continue;
+        }
+        let Some(&experts) = g.aval(*rank_val).shape.last() else {
+            continue;
+        };
+        if *k > experts {
+            continue;
+        }
+        attached.insert(rank_idx, (eqn_idx, *k));
+    }
+    if attached.is_empty() {
+        return Ok(g.clone());
+    }
+    let arg_to_rank: HashMap<usize, ValueId> = attached
+        .iter()
+        .map(|(&rank_idx, &(arg_idx, _))| (arg_idx, g.eqns()[rank_idx].out))
+        .collect();
+    let eqns = g
+        .eqns()
+        .iter()
+        .enumerate()
+        .map(|(i, eqn)| {
+            if let Some(&(_, k)) = attached.get(&i)
+                && let OpKind::StableRank(attrs) = eqn.op
+            {
+                return Eqn {
+                    op: OpKind::StableRank(StableRankAttrs {
+                        top_k: Some(k),
+                        ..attrs
+                    }),
+                    ..eqn.clone()
+                };
+            }
+            if let Some(&rank_val) = arg_to_rank.get(&i) {
+                return Eqn {
+                    op: OpKind::SideOutput {
+                        index: 0,
+                        ty: g.aval(eqn.out).clone(),
+                    },
+                    inputs: vec![Atom::Value(rank_val)],
+                    out: eqn.out,
+                    layer: eqn.layer,
+                };
+            }
+            eqn.clone()
+        })
+        .collect();
+    with_eqns(g, eqns)
+}
+
 /// `eqn` as the composite its composition defines, or `None` when it is not the root of one.
 fn recognize(g: &Graph, producers: &HashMap<ValueId, usize>, eqn: &Eqn) -> Option<Eqn> {
     match &eqn.op {
@@ -319,7 +391,7 @@ fn stable_rank(
         composite(
             g,
             root,
-            OpKind::StableRank(StableRankAttrs { masked }),
+            OpKind::StableRank(StableRankAttrs::new(masked)),
             bound.into_iter().map(Atom::Value).collect(),
         )
     };
@@ -854,7 +926,7 @@ mod tests {
             let (traced, inputs) = rank_graph(masked);
             assert!(stable_ranks(&traced).is_empty());
             let formed = compiled(&traced).unwrap();
-            assert_eq!(stable_ranks(&formed), [StableRankAttrs { masked }]);
+            assert_eq!(stable_ranks(&formed), [StableRankAttrs::new(masked)]);
             assert_eq!(
                 count(&formed, |op| matches!(op, OpKind::Reduce { .. })),
                 0,

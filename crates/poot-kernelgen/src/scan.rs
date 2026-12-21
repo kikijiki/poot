@@ -20,6 +20,7 @@
 //! rows `..len` the sequence output, rows `len..` the final state. Parameters: the family's operands in
 //! `OpKind::Scan` order, then `out`.
 
+use poot_graph_ir::ScanQkRepeat;
 use poot_kernel_ir::{BinOp, Body, IndexAxis, MathOp, Operand, Place, Rvalue, Ty};
 
 use crate::KernelGenError;
@@ -79,6 +80,12 @@ pub struct ScanSpec {
     /// rule and one for SSD. The split reassociates each dot product, so its result differs from the
     /// unsplit one in f32 rounding only.
     pub row_split: usize,
+    /// How query and key heads map onto value heads (`DeltaRule` and `Kda` only; `Ssd` requires
+    /// [`ScanQkRepeat::None`]).
+    pub qk_repeat: ScanQkRepeat,
+    /// When `true`, writes `s_out [1, H, rows, width]` to side write 0 and `y [1, H, len, width]`
+    /// to the primary output instead of one packed `[1, H, len + rows, width]` tensor.
+    pub split_state: bool,
 }
 
 impl ScanSpec {
@@ -157,6 +164,27 @@ fn validate(spec: &ScanSpec) -> Result<(), KernelGenError> {
             bound: spec.width,
         });
     }
+    match (spec.kernel, spec.qk_repeat) {
+        (_, ScanQkRepeat::None) => {}
+        (
+            ScanKernel::DeltaRule | ScanKernel::Kda,
+            ScanQkRepeat::Grouped(rep) | ScanQkRepeat::Tiled(rep),
+        ) if rep >= 2 && spec.heads.is_multiple_of(rep) => {}
+        (ScanKernel::Ssd, _) => {
+            return Err(KernelGenError::Unsupported {
+                request: GENERATOR,
+                reason: "SSD scan does not support qk_repeat",
+            });
+        }
+        (_, ScanQkRepeat::Grouped(rep) | ScanQkRepeat::Tiled(rep)) => {
+            return Err(KernelGenError::NotDivisible {
+                generator: GENERATOR,
+                dim: "heads".to_string(),
+                value: spec.heads,
+                divisor: rep.max(2),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -199,11 +227,19 @@ pub(crate) fn scan_body(
     for _ in 0..kernel.operands() {
         params.push(ld(slice_f32(false), false));
     }
+    let out_state = spec.split_state.then(|| {
+        params.push(ld(slice_f32(true), true));
+        poot_kernel_ir::Local {
+            index: params.len() as u32 - 1,
+        }
+    });
     params.push(ld(slice_f32(true), true));
     let input = |i: usize| poot_kernel_ir::Local {
         index: i as u32 + 1,
     };
-    let out = input(kernel.operands());
+    let out = poot_kernel_ir::Local {
+        index: params.len() as u32 - 1,
+    };
     let state_in = input(kernel.operands() - 1);
     let mut c = Cfg::new(params);
 
@@ -216,6 +252,7 @@ pub(crate) fn scan_body(
     let operands = Operands {
         inputs: (0..kernel.operands() - 1).map(input).collect(),
         state_in,
+        out_state,
         out,
     };
     c.if_then(in_range, |c| {
@@ -259,10 +296,12 @@ pub(crate) fn scan_body(
     Ok(body)
 }
 
-/// The kernel's parameters: the family's operands, the carried-state operand (the last of them) and `out`.
+/// The kernel's parameters: the family's operands, the carried-state operand (the last of them),
+/// an optional side-output state buffer (when `split_state` is set), and `out`.
 struct Operands {
     inputs: Vec<poot_kernel_ir::Local>,
     state_in: poot_kernel_ir::Local,
+    out_state: Option<poot_kernel_ir::Local>,
     out: poot_kernel_ir::Local,
 }
 
@@ -296,17 +335,36 @@ fn scan_column(
     let Operands {
         inputs,
         state_in,
+        out_state,
         out,
     } = ops;
-    let (state_in, out) = (*state_in, *out);
+    let (state_in, out_state, out) = (*state_in, *out_state, *out);
     let input = |i: usize| inputs[i];
-    // The packed result's per-head origin and the carried state's rows within it.
-    let out_base = uc(c, BinOp::Mul, h, (len + rows) * width);
+    let qk_h = match spec.qk_repeat {
+        ScanQkRepeat::None => h,
+        ScanQkRepeat::Grouped(rep) => uc(c, BinOp::Div, h, rep),
+        ScanQkRepeat::Tiled(rep) => uc(c, BinOp::Rem, h, spec.heads / rep),
+    };
+    // Output origins: separate `[1, H, len, width]` + `[1, H, rows, width]` when split, or one
+    // packed `[1, H, len + rows, width]` buffer.
+    let y_stride = if out_state.is_some() {
+        len * width
+    } else {
+        (len + rows) * width
+    };
+    let out_base = uc(c, BinOp::Mul, h, y_stride);
+    let state_out_base = out_state.map(|_| uc(c, BinOp::Mul, h, rows * width));
     let state_at = |c: &mut Cfg, r: poot_kernel_ir::Local| {
-        let row = uc(c, BinOp::Add, r, len);
-        let row = uc(c, BinOp::Mul, row, width);
-        let at = ubin(c, BinOp::Add, out_base, row);
-        ubin(c, BinOp::Add, at, col)
+        if let Some(base) = state_out_base {
+            let row = uc(c, BinOp::Mul, r, width);
+            let at = ubin(c, BinOp::Add, base, row);
+            ubin(c, BinOp::Add, at, col)
+        } else {
+            let row = uc(c, BinOp::Add, r, len);
+            let row = uc(c, BinOp::Mul, row, width);
+            let at = ubin(c, BinOp::Add, out_base, row);
+            ubin(c, BinOp::Add, at, col)
+        }
     };
     // Load this lane's share of the state column.
     my_rows(c, spec, lane, |c, r| {
@@ -323,12 +381,19 @@ fn scan_column(
             let head = uc(c, BinOp::Mul, h, len);
             ubin(c, BinOp::Add, head, t)
         };
+        let qk_pos = if spec.qk_repeat == ScanQkRepeat::None {
+            pos
+        } else {
+            let head = uc(c, BinOp::Mul, qk_h, len);
+            ubin(c, BinOp::Add, head, t)
+        };
         let o_acc = match kernel {
             ScanKernel::DeltaRule | ScanKernel::Kda => delta_rule_step(
                 c,
                 spec,
                 [input(0), input(1), input(2), input(3), input(4)],
                 pos,
+                qk_pos,
                 col,
                 lane,
             ),
@@ -359,13 +424,14 @@ fn scan_column(
             }
         });
     });
-    // Publish the state column into the packed result's trailing rows.
+    // Publish the state column into the side-output state buffer or packed trailing rows.
+    let state_dst = out_state.unwrap_or(out);
     guarded(c, masked, |c| {
         my_rows(c, spec, lane, |c, r| {
             let slot = state_slot(c, spec, r, lane);
             let s = lds_read(c, STATE, slot);
             let at = state_at(c, r);
-            c.assign(elem(out, at), Rvalue::Use(local_op(s)));
+            c.assign(elem(state_dst, at), Rvalue::Use(local_op(s)));
         });
     });
 }
@@ -445,6 +511,7 @@ fn delta_rule_step(
     spec: &ScanSpec,
     ops: [poot_kernel_ir::Local; 5],
     pos: poot_kernel_ir::Local,
+    qk_pos: poot_kernel_ir::Local,
     col: poot_kernel_ir::Local,
     lane: Lane,
 ) -> poot_kernel_ir::Local {
@@ -453,15 +520,20 @@ fn delta_rule_step(
     let d = spec.rows;
     let plane = spec.row_split * spec.state_cols();
     let row = uc(c, BinOp::Mul, pos, d);
+    let qk_row = if spec.qk_repeat == ScanQkRepeat::None {
+        row
+    } else {
+        uc(c, BinOp::Mul, qk_pos, d)
+    };
     // The head's one decay, hoisted; a per-channel decay is read at each row.
     let head_decay = (!channel).then(|| {
         let g_t = c.let_(Ty::F32, Rvalue::Use(copy(elem(g, pos))));
         c.let_(Ty::F32, Rvalue::MathUnary(MathOp::Exp, local_op(g_t)))
     });
-    let decay_of = |c: &mut Cfg, ki: poot_kernel_ir::Local| match head_decay {
+    let decay_of = |c: &mut Cfg, gi: poot_kernel_ir::Local| match head_decay {
         Some(decay) => decay,
         None => {
-            let g_r = c.let_(Ty::F32, Rvalue::Use(copy(elem(g, ki))));
+            let g_r = c.let_(Ty::F32, Rvalue::Use(copy(elem(g, gi))));
             c.let_(Ty::F32, Rvalue::MathUnary(MathOp::Exp, local_op(g_r)))
         }
     };
@@ -471,9 +543,10 @@ fn delta_rule_step(
     my_rows(c, spec, lane, |c, r| {
         let slot = state_slot(c, spec, r, lane);
         let s = lds_read(c, STATE, slot);
-        let ki = ubin(c, BinOp::Add, row, r);
-        let decay = decay_of(c, ki);
+        let gi = ubin(c, BinOp::Add, row, r);
+        let decay = decay_of(c, gi);
         let s = fbin(c, BinOp::Mul, s, decay);
+        let ki = ubin(c, BinOp::Add, qk_row, r);
         let kr = c.let_(Ty::F32, Rvalue::Use(copy(elem(k, ki))));
         let term = fbin(c, BinOp::Mul, kr, s);
         let sum = fbin(c, BinOp::Add, kv_part, term);
@@ -490,9 +563,10 @@ fn delta_rule_step(
     my_rows(c, spec, lane, |c, r| {
         let slot = state_slot(c, spec, r, lane);
         let s = lds_read(c, STATE, slot);
-        let ki = ubin(c, BinOp::Add, row, r);
-        let decay = decay_of(c, ki);
+        let gi = ubin(c, BinOp::Add, row, r);
+        let decay = decay_of(c, gi);
         let s = fbin(c, BinOp::Mul, s, decay);
+        let ki = ubin(c, BinOp::Add, qk_row, r);
         let kr = c.let_(Ty::F32, Rvalue::Use(copy(elem(k, ki))));
         let bump = fbin(c, BinOp::Mul, kr, delta);
         let s_new = fbin(c, BinOp::Add, s, bump);

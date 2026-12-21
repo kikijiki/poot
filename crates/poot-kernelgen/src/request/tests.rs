@@ -39,6 +39,7 @@ fn display_labels_name_the_family_form_and_dense_gemv_shape() {
                 k: 896,
                 n: 4864,
                 epilogue: None,
+                prologue: None,
             }),
             format!(
                 "contraction:dense_gemv:{}:w256c4u4:896x4864",
@@ -84,6 +85,8 @@ fn display_labels_name_the_family_form_and_dense_gemv_shape() {
                 meta: vec![5120, 17408],
                 precision: poot_graph_ir::OperandPrecision::Exact,
                 activation_stored: None,
+                broadcast_activation: false,
+                prologue: None,
             })),
             "contraction:packed:Q5_K:Blocks:w128c2u1:5120x17408".to_string(),
         ),
@@ -301,6 +304,7 @@ fn epilogue_bodies_read_a_packed_bf16_bias_as_its_widened_values() {
                     k,
                     n,
                     epilogue: Some(epilogue(storage)),
+                    prologue: None,
                 },
                 weight_values.clone(),
             ),
@@ -449,6 +453,7 @@ fn dense_contraction_bodies_read_a_packed_f16_weight_as_its_decoded_values() {
                     k,
                     n,
                     epilogue: None,
+                    prologue: None,
                 },
                 _ => dense_tiled(
                     DenseTiledWeight::Nk(weight),
@@ -513,6 +518,7 @@ fn a_dense_contraction_over_an_unread_weight_storage_is_unsupported() {
             k: 8,
             n: 4,
             epilogue: None,
+            prologue: None,
         });
         match generate(&request, &caps, &roomy()) {
             Err(KernelGenError::Unsupported { request, .. }) => {
@@ -595,6 +601,7 @@ fn the_dense_gemv_matches_a_host_dot_product_in_every_lane_and_launch() {
                     k,
                     n,
                     epilogue: None,
+                    prologue: None,
                 });
                 let got = interpret(&request, buffer, &activation, n);
                 for (col, &value) in got.iter().enumerate() {

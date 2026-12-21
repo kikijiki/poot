@@ -338,6 +338,7 @@ fn parse_candidate(
                     weight: dtype,
                     precision,
                 },
+            prologue: None,
             region,
         } if precision.is_exact() => {
             if !region.pack.is_empty() || region.narrowed_output().is_some() {
@@ -365,6 +366,7 @@ fn parse_candidate(
                     rows: ContractionRows::Blocks(1),
                     precision,
                 },
+            prologue: None,
             region,
         } if precision.is_exact() => {
             if !region.pack.is_empty() || region.narrowed_output().is_some() {
@@ -404,6 +406,7 @@ fn parse_candidate(
                         },
                     precision,
                 },
+            prologue: None,
             region,
         } if precision.is_exact() => {
             if !region.pack.is_empty() || region.narrowed_output().is_some() {
@@ -814,6 +817,7 @@ fn fuse_combined_siblings(
             inputs.extend(combined_extras.iter().copied().map(Atom::Value));
             let op = OpKind::SiblingContraction {
                 kind,
+                prologue: None,
                 output: SiblingOutput::Combined {
                     siblings: 2,
                     region: combined_region,
@@ -1115,6 +1119,7 @@ fn build_separate_equations(g: &Graph, members: &[&Candidate]) -> Option<Vec<Eqn
 
     let op = OpKind::SiblingContraction {
         kind,
+        prologue: None,
         output: SiblingOutput::Separate { epilogues },
         precision: OperandPrecision::Exact,
     };

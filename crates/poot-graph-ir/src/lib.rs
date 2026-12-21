@@ -55,8 +55,8 @@ pub use op::{
     ElementwiseUnOp, ExpertGrouping, ExpertRows, FusedOp, FusedOperand, FusedRegion, FusedStep,
     KeyLayout, KvBound, LaneId, LocalId, MASKED_LOGIT, MAX_SIBLINGS, MIN_SIBLINGS, MaskOperand,
     OpClass, OpKind, RedOp, RowRegion, RowStep, SampleRule, ScanAttrs, ScanFamily, ScanLayout,
-    SelectedAttentionAttrs, SiblingKind, SiblingOutput, SinkOperand, StableRankAttrs, gumbel_noise,
-    random_uniform_at,
+    ScanOutput, ScanQkRepeat, SelectedAttentionAttrs, SiblingKind, SiblingOutput, SinkOperand,
+    StableRankAttrs, gumbel_noise, random_uniform_at,
 };
 pub use packed_source::{PackedSourceName, packed_source_type, packed_stack_source_type};
 pub use precision::{

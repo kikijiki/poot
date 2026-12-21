@@ -2,7 +2,11 @@
 
 use std::ops::Range;
 
-use super::{DType, FusedRegion, LocalId, OpKind, OperandPrecision, PackedWeight, ShapeError};
+use super::{
+    DType, FusedRegion, LocalId, OpKind, OperandPrecision, PackedWeight, RowRegion, ShapeError,
+    TensorType, arity, infer_dense_contraction, infer_packed_contraction, reject_i32_region,
+};
+use crate::precision::ActivationQuant;
 
 /// Whether an [`OpKind`] is defined directly or by its decomposition into primitives (see
 /// [`OpKind::class`]).
@@ -284,7 +288,341 @@ pub enum ContractionHead {
     },
 }
 
+/// Validate a single-row [`RowRegion`] prologue attached to a contraction and infer its virtual `M == 1`
+/// activation type (`F32`, rank >= 1, last extent `K > 0`, `numel == K`, empty `side_outputs`, exact precision).
+fn infer_prologue_activation(
+    ins: &[TensorType],
+    pro: &RowRegion,
+    precision: OperandPrecision,
+    op_name: &'static str,
+) -> Result<TensorType, ShapeError> {
+    if matches!(precision, OperandPrecision::QuantizedActivation(_)) {
+        return Err(ShapeError::PrecisionOp {
+            op: op_name,
+            precision,
+        });
+    }
+    if !precision.is_exact() {
+        return Err(ShapeError::PrecisionOp {
+            op: op_name,
+            precision,
+        });
+    }
+    if !pro.side_outputs.is_empty() || pro.n_inputs == 0 || ins.len() < pro.n_inputs {
+        return Err(ShapeError::ContractionEpilogueRegion { packed: false });
+    }
+    let out = reject_i32_region(op_name, pro.infer(&ins[..pro.n_inputs])?)?;
+    if out.dtype != DType::F32 {
+        return Err(ShapeError::DtypeOp {
+            op: op_name,
+            dtype: out.dtype,
+        });
+    }
+    let Some(&k) = out.shape.last() else {
+        return Err(ShapeError::ContractionEpilogueRegion { packed: false });
+    };
+    let numel = out
+        .shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .unwrap_or(0);
+    if k == 0 || numel != k {
+        return Err(ShapeError::ContractionEpilogueRegion { packed: false });
+    }
+    Ok(out)
+}
+
+/// [`OpKind::ContractionEpilogue`]: optional single-row prologue, then head over its operands, then the
+/// pointwise region over the head's output shape.
+pub(super) fn infer_contraction_epilogue(
+    ins: &[TensorType],
+    head: &ContractionHead,
+    prologue: Option<&RowRegion>,
+    region: &FusedRegion,
+) -> Result<TensorType, ShapeError> {
+    let pro_ops = ContractionHead::prologue_operands(prologue);
+    let head_operands = pro_ops + head.operands() - 1;
+    arity(ins, head_operands + region.n_inputs.saturating_sub(1))?;
+    if !region.pack.is_empty() || !region.reads_input(LocalId::new(0)) {
+        return Err(ShapeError::ContractionEpilogueRegion {
+            packed: !region.pack.is_empty(),
+        });
+    }
+    let head_ty = match prologue {
+        None => head.op().infer(&ins[..head_operands])?,
+        Some(pro) => {
+            if matches!(head, ContractionHead::Indexed { .. }) {
+                return Err(ShapeError::ContractionEpilogueRegion { packed: false });
+            }
+            let act_ty =
+                infer_prologue_activation(ins, pro, head.precision(), "ContractionEpilogue")?;
+            let mut virtual_head = Vec::with_capacity(head.operands());
+            virtual_head.push(act_ty);
+            virtual_head.extend_from_slice(&ins[pro_ops..head_operands]);
+            head.op().infer(&virtual_head)?
+        }
+    };
+    let mut region_ins = vec![head_ty.clone()];
+    region_ins.extend_from_slice(&ins[head_operands..]);
+    let out = region.infer(&region_ins)?;
+    if out.shape != head_ty.shape {
+        return Err(ShapeError::EpilogueShape {
+            head: head_ty.shape,
+            region: out.shape,
+        });
+    }
+    Ok(out)
+}
+
+/// Infer all output types of a [`OpKind::SiblingContraction`]: `[out_0, out_1, .., out_{S-1}]` for
+/// [`SiblingOutput::Separate`] and `[out]` for [`SiblingOutput::Combined`].
+pub(crate) fn sibling_output_types(
+    ins: &[TensorType],
+    kind: &SiblingKind,
+    prologue: Option<&RowRegion>,
+    output: &SiblingOutput,
+    precision: &OperandPrecision,
+) -> Result<Vec<TensorType>, ShapeError> {
+    let precision_ok = precision.is_exact()
+        || (prologue.is_none()
+            && matches!(
+                (kind, precision),
+                (
+                    SiblingKind::Packed { .. },
+                    OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1),
+                )
+            ));
+    if !precision_ok {
+        return Err(ShapeError::SiblingContractionPrecision { actual: *precision });
+    }
+    let siblings = output.siblings();
+    if !(MIN_SIBLINGS..=MAX_SIBLINGS).contains(&siblings) {
+        return Err(ShapeError::SiblingContractionCount { siblings });
+    }
+    if let SiblingKind::Packed { descriptors } | SiblingKind::PackedIndexed { descriptors, .. } =
+        kind
+    {
+        if descriptors.len() != siblings {
+            return Err(ShapeError::SiblingContractionDescriptors {
+                expected: siblings,
+                actual: descriptors.len(),
+            });
+        }
+        let first_format = descriptors[0].format();
+        let first_k = descriptors[0].shape()[1];
+        for desc in &descriptors[1..] {
+            if desc.format() != first_format || desc.shape()[1] != first_k {
+                return Err(ShapeError::SiblingContractionFormat {
+                    expected_format: first_format,
+                    expected_k: first_k,
+                    actual_format: desc.format(),
+                    actual_k: desc.shape()[1],
+                });
+            }
+        }
+    }
+    match output {
+        SiblingOutput::Separate { epilogues } => {
+            for region in epilogues.iter().flatten() {
+                if region.n_inputs == 0
+                    || !region.pack.is_empty()
+                    || !region.reads_input(LocalId::new(0))
+                {
+                    return Err(ShapeError::SiblingContractionRegion {
+                        packed: !region.pack.is_empty(),
+                    });
+                }
+            }
+        }
+        SiblingOutput::Combined { siblings, region } => {
+            if region.n_inputs < *siblings
+                || !region.pack.is_empty()
+                || !(0..*siblings).all(|s| region.reads_input(LocalId::new(s)))
+            {
+                return Err(ShapeError::SiblingContractionRegion {
+                    packed: !region.pack.is_empty(),
+                });
+            }
+        }
+    }
+    let pro_ops = ContractionHead::prologue_operands(prologue);
+    let head_ops = kind.head_operands_with_prologue(siblings, prologue);
+    let extra_ops = output.extra_operands();
+    arity(ins, head_ops + extra_ops)?;
+
+    let act_ty = match prologue {
+        None => ins[0].clone(),
+        Some(pro) => {
+            if matches!(kind, SiblingKind::PackedIndexed { .. }) {
+                return Err(ShapeError::SiblingContractionRegion { packed: false });
+            }
+            infer_prologue_activation(ins, pro, *precision, "SiblingContraction")?
+        }
+    };
+
+    let mut head_tys = Vec::with_capacity(siblings);
+    for s in 0..siblings {
+        let range = kind
+            .sibling_weight_range_with_prologue(siblings, s, prologue)
+            .ok_or(ShapeError::SiblingContractionCount { siblings })?;
+        let head_ty = match kind {
+            SiblingKind::Dense { weight } => {
+                let pair = [act_ty.clone(), ins[range.start].clone()];
+                infer_dense_contraction(&pair, weight, precision)?
+            }
+            SiblingKind::Packed { descriptors } => {
+                let mut sub = Vec::with_capacity(1 + range.len());
+                sub.push(act_ty.clone());
+                sub.extend_from_slice(&ins[range]);
+                infer_packed_contraction(
+                    &sub,
+                    &descriptors[s],
+                    &ContractionRows::Blocks(1),
+                    precision,
+                )?
+            }
+            SiblingKind::PackedIndexed {
+                descriptors,
+                experts,
+            } => {
+                let ids_pos = kind
+                    .ids_operand_with_prologue(siblings, prologue)
+                    .ok_or(ShapeError::SiblingContractionCount { siblings })?;
+                let mut sub = Vec::with_capacity(2 + range.len());
+                sub.push(act_ty.clone());
+                sub.push(ins[ids_pos].clone());
+                sub.extend_from_slice(&ins[range]);
+                infer_packed_contraction(
+                    &sub,
+                    &descriptors[s],
+                    &ContractionRows::per_row(*experts),
+                    precision,
+                )?
+            }
+        };
+        if !matches!(kind, SiblingKind::PackedIndexed { .. }) {
+            let leading: usize = head_ty.shape[..head_ty.shape.len().saturating_sub(1)]
+                .iter()
+                .product();
+            if leading != 1 {
+                let mut expected = vec![1; head_ty.shape.len().saturating_sub(1)];
+                if let Some(&n) = head_ty.shape.last() {
+                    expected.push(n);
+                }
+                return Err(ShapeError::SiblingContractionShape {
+                    expected,
+                    actual: head_ty.shape,
+                });
+            }
+        }
+        head_tys.push(head_ty);
+    }
+
+    let _ = pro_ops;
+    match output {
+        SiblingOutput::Separate { epilogues } => {
+            let mut outs = Vec::with_capacity(siblings);
+            for (s, (head_ty, epilogue)) in head_tys.into_iter().zip(epilogues).enumerate() {
+                let out_ty = match epilogue {
+                    None => head_ty,
+                    Some(region) => {
+                        let extra_range = output.separate_extra_range(head_ops, s).unwrap_or(0..0);
+                        let mut region_ins = Vec::with_capacity(1 + extra_range.len());
+                        region_ins.push(head_ty.clone());
+                        region_ins.extend_from_slice(&ins[extra_range]);
+                        let out = region.infer(&region_ins)?;
+                        if out.shape != head_ty.shape {
+                            return Err(ShapeError::EpilogueShape {
+                                head: head_ty.shape,
+                                region: out.shape,
+                            });
+                        }
+                        if out.dtype != DType::F32 {
+                            return Err(ShapeError::DtypeOp {
+                                op: "SiblingContraction",
+                                dtype: out.dtype,
+                            });
+                        }
+                        out
+                    }
+                };
+                outs.push(out_ty);
+            }
+            Ok(outs)
+        }
+        SiblingOutput::Combined { region, .. } => {
+            let first_shape = head_tys[0].shape.clone();
+            for head_ty in &head_tys[1..] {
+                if head_ty.shape != first_shape {
+                    return Err(ShapeError::SiblingContractionShape {
+                        expected: first_shape,
+                        actual: head_ty.shape.clone(),
+                    });
+                }
+            }
+            let mut region_ins = head_tys;
+            region_ins.extend_from_slice(&ins[head_ops..]);
+            let out = region.infer(&region_ins)?;
+            if out.shape != first_shape {
+                return Err(ShapeError::EpilogueShape {
+                    head: first_shape,
+                    region: out.shape,
+                });
+            }
+            if out.dtype != DType::F32 {
+                return Err(ShapeError::DtypeOp {
+                    op: "SiblingContraction",
+                    dtype: out.dtype,
+                });
+            }
+            Ok(vec![out])
+        }
+    }
+}
+
+/// [`OpKind::SiblingContraction`]: primary output type (`out_0` for `Separate`, combined output for `Combined`).
+pub(super) fn infer_sibling_contraction(
+    ins: &[TensorType],
+    kind: &SiblingKind,
+    prologue: Option<&RowRegion>,
+    output: &SiblingOutput,
+    precision: &OperandPrecision,
+) -> Result<TensorType, ShapeError> {
+    let mut outs = sibling_output_types(ins, kind, prologue, output, precision)?;
+    Ok(outs.swap_remove(0))
+}
+
 impl ContractionHead {
+    /// Number of leading operands consumed to produce the contraction's activation: `pro.n_inputs` when a
+    /// single-row prologue is attached, or `1` for an ordinary activation operand.
+    pub fn prologue_operands(prologue: Option<&RowRegion>) -> usize {
+        prologue.map_or(1, |pro| pro.n_inputs)
+    }
+
+    /// The identity 0-step pointwise epilogue (`local 0 -> local 0`), used when attaching a workgroup prologue to a
+    /// contraction that has no trailing pointwise chain.
+    pub fn identity_epilogue() -> FusedRegion {
+        FusedRegion {
+            n_inputs: 1,
+            steps: Vec::new(),
+            output: LocalId::new(0),
+            pack: Vec::new(),
+        }
+    }
+
+    /// Whether `region` is the identity 0-step epilogue (`n_inputs == 1`, no steps, output local 0, no pack).
+    pub fn is_identity_epilogue(region: &FusedRegion) -> bool {
+        region.n_inputs == 1
+            && region.steps.is_empty()
+            && region.output == LocalId::new(0)
+            && region.pack.is_empty()
+    }
+
+    /// Total head operands including any attached single-row `prologue`.
+    pub fn operands_with_prologue(self, prologue: Option<&RowRegion>) -> usize {
+        Self::prologue_operands(prologue) + self.operands() - 1
+    }
+
     /// The number of operands the head reads: its activation and its weight, which for a packed weight is one
     /// carrier per source role of its descriptor, and for an indexed head the weight and the row ids.
     pub fn operands(self) -> usize {
@@ -403,6 +741,37 @@ impl SiblingKind {
             Self::PackedIndexed { .. } => Some(1 + self.weight_operands(siblings)),
             Self::Dense { .. } | Self::Packed { .. } => None,
         }
+    }
+
+    /// Total head operands preceding epilogue extra inputs, accounting for an optional `prologue`.
+    pub fn head_operands_with_prologue(
+        &self,
+        siblings: usize,
+        prologue: Option<&RowRegion>,
+    ) -> usize {
+        ContractionHead::prologue_operands(prologue) + self.head_operands(siblings) - 1
+    }
+
+    /// Equation operand index of the per-row expert `ids` tensor for `PackedIndexed`, accounting for `prologue`.
+    pub fn ids_operand_with_prologue(
+        &self,
+        siblings: usize,
+        prologue: Option<&RowRegion>,
+    ) -> Option<usize> {
+        let shift = ContractionHead::prologue_operands(prologue) - 1;
+        self.ids_operand(siblings).map(|pos| pos + shift)
+    }
+
+    /// Equation operand range holding sibling `sibling`'s weight source(s), accounting for an optional `prologue`.
+    pub fn sibling_weight_range_with_prologue(
+        &self,
+        siblings: usize,
+        sibling: usize,
+        prologue: Option<&RowRegion>,
+    ) -> Option<Range<usize>> {
+        let shift = ContractionHead::prologue_operands(prologue) - 1;
+        self.sibling_weight_range(siblings, sibling)
+            .map(|r| (r.start + shift)..(r.end + shift))
     }
 
     /// Equation operand range (`1..` after `activation` at `0`) holding sibling `sibling`'s weight source(s).
@@ -582,6 +951,7 @@ mod tests {
             kind: SiblingKind::Dense {
                 weight: DType::BF16,
             },
+            prologue: None,
             output: SiblingOutput::Separate {
                 epilogues: vec![None, None],
             },
@@ -598,6 +968,7 @@ mod tests {
                 kind: SiblingKind::Dense {
                     weight: DType::BF16,
                 },
+                prologue: None,
                 output: SiblingOutput::Separate {
                     epilogues: vec![None; bad_count],
                 },
@@ -618,6 +989,7 @@ mod tests {
             kind: SiblingKind::Packed {
                 descriptors: vec![q4],
             },
+            prologue: None,
             output: SiblingOutput::Separate {
                 epilogues: vec![None, None],
             },
@@ -635,6 +1007,7 @@ mod tests {
             kind: SiblingKind::Packed {
                 descriptors: vec![q4, q6],
             },
+            prologue: None,
             output: SiblingOutput::Separate {
                 epilogues: vec![None, None],
             },
@@ -661,6 +1034,7 @@ mod tests {
             kind: SiblingKind::Dense {
                 weight: DType::BF16,
             },
+            prologue: None,
             output: SiblingOutput::Separate {
                 epilogues: vec![None, None],
             },
@@ -675,6 +1049,7 @@ mod tests {
             kind: SiblingKind::Dense {
                 weight: DType::BF16,
             },
+            prologue: None,
             output: SiblingOutput::Combined {
                 siblings: 2,
                 region: combined_mul_region(2),
@@ -691,6 +1066,7 @@ mod tests {
             kind: SiblingKind::Dense {
                 weight: DType::BF16,
             },
+            prologue: None,
             output: SiblingOutput::Combined {
                 siblings: 2,
                 region: FusedRegion {
@@ -725,6 +1101,7 @@ mod tests {
                     kind: SiblingKind::Dense {
                         weight: DType::BF16,
                     },
+                    prologue: None,
                     output: SiblingOutput::Separate {
                         epilogues: vec![None, None],
                     },
@@ -809,6 +1186,7 @@ mod tests {
                     kind: SiblingKind::Dense {
                         weight: DType::BF16,
                     },
+                    prologue: None,
                     output: SiblingOutput::Combined {
                         siblings: 2,
                         region: combined_mul_region(2),

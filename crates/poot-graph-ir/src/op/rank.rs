@@ -16,6 +16,43 @@ pub struct BlockTopKAttrs {
 pub struct StableRankAttrs {
     /// Whether a second operand, the eligibility, ranks the eligible elements before the ineligible ones.
     pub masked: bool,
+    /// When `Some(k)`, the op also publishes the top-`k` sorted indices `[..leading, k]` (`I32`) as
+    /// `SideOutput(0)`, matching `ArgTopK { k }` over the rank output.
+    pub top_k: Option<usize>,
+}
+
+impl StableRankAttrs {
+    /// Attributes without a fused top-`k` side output.
+    pub const fn new(masked: bool) -> Self {
+        Self {
+            masked,
+            top_k: None,
+        }
+    }
+
+    /// Number of [`OpKind::SideOutput`](crate::OpKind::SideOutput) projections paired with this op.
+    pub const fn side_output_count(&self) -> usize {
+        self.top_k.is_some() as usize
+    }
+
+    /// Declared side-output types for operands `ins`.
+    pub fn side_output_types(&self, ins: &[TensorType]) -> Result<Vec<TensorType>, ShapeError> {
+        let primary = infer_stable_rank(ins, self)?;
+        let Some(k) = self.top_k else {
+            return Ok(Vec::new());
+        };
+        let mut shape = primary.shape;
+        *shape.last_mut().expect("inferred rank has a last axis") = k;
+        Ok(vec![TensorType::new(shape, DType::I32)])
+    }
+
+    /// Short display name for graph dumps.
+    pub(super) fn base_name(&self) -> String {
+        match self.top_k {
+            None => format!("stable_rank masked={}", self.masked),
+            Some(k) => format!("stable_rank masked={} top_k={k}", self.masked),
+        }
+    }
 }
 
 /// The two halves of a [`OpKind::BlockTopK`](crate::OpKind::BlockTopK) result `[R, 1, T, K + NB]`.
@@ -142,7 +179,7 @@ pub(super) fn infer_stable_rank(
             });
         }
     }
-    match scores.shape.last() {
+    let extent = match scores.shape.last() {
         None => {
             return Err(ShapeError::RankTooLow {
                 op: "StableRank",
@@ -152,7 +189,12 @@ pub(super) fn infer_stable_rank(
             });
         }
         Some(0) => return Err(ShapeError::StableRankNoExperts),
-        Some(_) => {}
+        Some(&e) => e,
+    };
+    if let Some(k) = attrs.top_k
+        && k > extent
+    {
+        return Err(ShapeError::TopK { k, extent });
     }
     if let Some(eligible) = ins.get(1)
         && eligible.shape != scores.shape

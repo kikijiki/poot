@@ -1109,6 +1109,8 @@ mod tests {
                 meta: vec![32, 4],
                 precision: poot_graph_ir::OperandPrecision::Exact,
                 activation_stored: None,
+                broadcast_activation: false,
+                prologue: None,
             }))
         };
         // The register tilings of a short and a long contraction: two lane grids and register tiles.
@@ -1168,6 +1170,8 @@ mod tests {
                 width: 8,
                 cols: 16,
                 row_split,
+                qk_repeat: poot_graph_ir::ScanQkRepeat::None,
+                split_state: false,
             })
         };
 

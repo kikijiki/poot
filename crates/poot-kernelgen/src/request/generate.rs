@@ -14,9 +14,10 @@ use super::{
     f32_to_e4m3fn_packed, fold_groups, fused_i32_views_grid, fused_i32_views_grid_pack,
     fused_row_parallel_views, fused_views, fused_views_vec4, generate_packed_q8_1,
     generate_sibling_q8_1, indexed_contraction, matmul_batched_accumulate_grid,
-    matmul_batched_dt_grid, matmul_batched_epilogue_dt_grid, movement_body, packed_contraction,
-    packed_kernel, pointwise_size, quantize_activation_q8_1_body, reduce_last_dt, rope_dt,
-    row_size, scan_body, sibling_contraction, stable_rank_body,
+    matmul_batched_dt_grid, matmul_batched_epilogue_dt_grid, movement_body,
+    packed_contraction_with_gemv_opts, packed_kernel, pointwise_size,
+    quantize_activation_q8_1_body, reduce_last_dt, rope_dt, row_size, scan_body,
+    sibling_contraction, stable_rank_body,
 };
 
 pub(super) fn leaf_shapes(leaves: &[ViewOperand]) -> Vec<&[usize]> {
@@ -144,13 +145,20 @@ pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
         KernelRequest::Contraction(ContractionSpec::DenseGemv {
             weight,
             schedule: Schedule::Gemv { width, unroll, .. },
+            k,
+            prologue,
             ..
-        }) => Some(poot_kernel_ir::IndexBound {
-            scale: crate::helpers::WeightLane::of("index_bound", *weight)
-                .ok()?
-                .per_word() as u32,
-            slack: gemv_slack(*width, *unroll)?,
-        }),
+        }) => {
+            let pro_slack = prologue
+                .as_ref()
+                .map_or(0u32, |_| u32::try_from(*k).unwrap_or(u32::MAX));
+            Some(poot_kernel_ir::IndexBound {
+                scale: crate::helpers::WeightLane::of("index_bound", *weight)
+                    .ok()?
+                    .per_word() as u32,
+                slack: gemv_slack(*width, *unroll)?.checked_add(pro_slack)?,
+            })
+        }
         KernelRequest::Contraction(ContractionSpec::DenseTiled(DenseTiledContraction {
             weight,
             schedule,
@@ -179,12 +187,18 @@ pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
             format,
             rows: PackedRows::Blocks | PackedRows::Indexed,
             schedule: Schedule::Gemv { width, unroll, .. },
+            prologue,
             ..
         })) => {
             let format_slack = packed_format_slack(*format)?;
+            let pro_slack = prologue
+                .as_ref()
+                .map_or(0u32, |p| u32::try_from(p.kernel.n_cols).unwrap_or(u32::MAX));
             Some(poot_kernel_ir::IndexBound {
                 scale: 1,
-                slack: gemv_slack(*width, *unroll)?.checked_add(format_slack)?,
+                slack: gemv_slack(*width, *unroll)?
+                    .checked_add(format_slack)?
+                    .checked_add(pro_slack)?,
             })
         }
         KernelRequest::Contraction(ContractionSpec::Packed(PackedContraction {
@@ -230,11 +244,16 @@ pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
                 SiblingGemvMode::Separate { .. } => u32::try_from(spec.workgroups()?).ok()?,
                 SiblingGemvMode::Combined { .. } => 0,
             };
+            let pro_slack = spec
+                .prologue
+                .as_ref()
+                .map_or(0u32, |_| u32::try_from(spec.k).unwrap_or(u32::MAX));
             Some(poot_kernel_ir::IndexBound {
                 scale,
                 slack: gemv_slack(width, unroll)?
                     .checked_add(block_slack)?
-                    .checked_add(wg_slack)?,
+                    .checked_add(wg_slack)?
+                    .checked_add(pro_slack)?,
             })
         }
         KernelRequest::Attention(spec) => attention_bound(spec),
@@ -323,6 +342,7 @@ pub(super) fn recipe_size(req: &KernelRequest) -> Option<BodySize> {
             schedule,
             ..
         }) => Some(row_size(kernel, row_shape.len(), *width, *schedule)),
+        KernelRequest::Row(RowSpec::FusedArms(spec)) => Some(crate::fused::row_arms_size(spec)),
         _ => None,
     }
 }
@@ -365,10 +385,23 @@ pub(super) fn build(req: &KernelRequest, caps: &DeviceCaps) -> Result<Generated,
             )?;
             with(spec.workgroup.shape(body), KernelLaunch::flat(spec.numel))
         }
-        KernelRequest::TopK(spec) => with(
-            spec.workgroup.shape(arg_top_k_dt(ENTRY, spec.e, spec.k)),
-            KernelLaunch::flat(spec.numel),
-        ),
+        KernelRequest::TopK(spec) => {
+            let rows = spec.numel.checked_div(spec.k).unwrap_or(0);
+            let (x, y) = fold_groups(rows.max(1), caps.max_grid[0]);
+            let cap_wg = caps
+                .max_workgroup_invocations
+                .min(caps.max_workgroup_size[0]) as usize;
+            let wg = spec
+                .e
+                .next_power_of_two()
+                .clamp(32, spec.workgroup.lanes())
+                .min(cap_wg)
+                .max(1);
+            with(
+                arg_top_k_dt(ENTRY, spec.e, spec.k, rows, wg, x),
+                KernelLaunch::grid([(x * wg) as u32, y as u32, 1]),
+            )
+        }
         KernelRequest::ExpertGroup(spec) => match spec.stage {
             super::ExpertGroupStage::Single => with(
                 expert_group(ENTRY, spec.experts, spec.block),
@@ -525,6 +558,18 @@ pub(super) fn row(spec: &RowSpec, caps: &DeviceCaps) -> Result<Generated, Kernel
             )?;
             with(body, KernelLaunch::grid([(x * width) as u32, y as u32, 1]))
         }
+        RowSpec::FusedArms(spec) => {
+            let total_rows: usize = spec
+                .arms
+                .iter()
+                .map(|arm| arm.num_rows)
+                .sum::<usize>()
+                .max(1);
+            let (x, y) = fold_groups(total_rows, caps.max_grid[0]);
+            let body = crate::fused::fused_row_arms(ENTRY, spec, x, caps.rounding_conversions)?;
+            let threads_x = x.saturating_mul(spec.width);
+            with(body, KernelLaunch::grid([threads_x as u32, y as u32, 1]))
+        }
         RowSpec::ReduceLast {
             dt,
             op,
@@ -618,6 +663,7 @@ pub(super) fn contraction(
             k,
             n,
             epilogue,
+            prologue,
         } => {
             schedule.require_gemv_registers(
                 StagedWeight::Dense {
@@ -632,7 +678,9 @@ pub(super) fn contraction(
                 *schedule,
                 *k,
                 epilogue.as_ref(),
+                prologue.as_deref(),
                 caps.rounding_conversions,
+                caps.lds_bytes,
             )?;
             let threads = schedule.grid_threads(1, 1, *n);
             with(
@@ -652,6 +700,8 @@ pub(super) fn contraction(
             meta,
             precision,
             activation_stored,
+            broadcast_activation,
+            prologue,
         }) => {
             require_async_support(*schedule, "packed_contraction")?;
             schedule.require_gemv_registers(
@@ -659,7 +709,7 @@ pub(super) fn contraction(
                 caps,
                 "packed_contraction",
             )?;
-            let body = packed_contraction(
+            let body = packed_contraction_with_gemv_opts(
                 "packed_contraction",
                 *format,
                 *schedule,
@@ -672,6 +722,8 @@ pub(super) fn contraction(
                     conversions: caps.rounding_conversions,
                 },
                 caps.lds_bytes,
+                *broadcast_activation,
+                prologue.as_deref(),
             )?;
             with(
                 body,

@@ -228,6 +228,8 @@ fn planar_narrow_and_multi_word_runs_match_decode_row_parity() {
             meta: meta.clone(),
             precision: OperandPrecision::Exact,
             activation_stored: None,
+            broadcast_activation: false,
+            prologue: None,
         }));
         let generated = generate(&req, &caps, &limits).unwrap();
         let mut buffers = vec![Buffer::from_f32s(&x)];
@@ -281,6 +283,8 @@ fn planar_narrow_and_multi_word_runs_match_decode_row_parity() {
             meta: idx_meta.clone(),
             precision: OperandPrecision::Exact,
             activation_stored: None,
+            broadcast_activation: false,
+            prologue: None,
         }));
         let idx_gen = generate(&idx_req, &caps, &limits).unwrap();
         let mut idx_bufs = vec![Buffer::from_f32s(&x_m), Buffer::from_i32s(&ids)];
@@ -384,6 +388,8 @@ fn planar_narrow_and_multi_word_runs_match_decode_row_parity() {
             meta: meta.clone(),
             precision: OperandPrecision::Exact,
             activation_stored: None,
+            broadcast_activation: false,
+            prologue: None,
         }));
         let generated = generate(&req, &caps, &limits).unwrap();
         let mut buffers = vec![Buffer::from_f32s(&x)];
@@ -439,6 +445,8 @@ fn e2m1_count32_body_uses_aligned_runs_without_funnel_shifts_or_in_loop_expert_s
         meta: vec![2880, 5760],
         precision: OperandPrecision::Exact,
         activation_stored: None,
+        broadcast_activation: false,
+        prologue: None,
     }));
     let plain = generate(&plain_req, &caps, &limits).unwrap().body;
     // The full-run loop body is the first loop block sequence (before the tail loop).
@@ -516,6 +524,8 @@ fn e2m1_count32_body_uses_aligned_runs_without_funnel_shifts_or_in_loop_expert_s
         meta: idx_meta,
         precision: OperandPrecision::Exact,
         activation_stored: None,
+        broadcast_activation: false,
+        prologue: None,
     }));
     let indexed = generate(&idx_req, &caps, &limits).unwrap().body;
     let idx_body = &indexed.blocks[4];
@@ -705,6 +715,8 @@ fn hoisted_indexed_and_sibling_gemvs_compile_to_32bit_nvptx_without_loop_div() {
         meta: q6_meta,
         precision: OperandPrecision::Exact,
         activation_stored: None,
+        broadcast_activation: false,
+        prologue: None,
     }));
 
     // 2. E2m1Row32 [32, 5760, 2880], M = 4 (gpt-oss-20b shape).
@@ -728,6 +740,8 @@ fn hoisted_indexed_and_sibling_gemvs_compile_to_32bit_nvptx_without_loop_div() {
         meta: mxfp4_meta,
         precision: OperandPrecision::Exact,
         activation_stored: None,
+        broadcast_activation: false,
+        prologue: None,
     }));
 
     // 3. PackedIndexed Combined SiblingGemv Q6_K [256, 512, 2048], M = 8 (qwen4-35b-a3b-q6 Gate+Up+SwiGLU).
@@ -736,6 +750,7 @@ fn hoisted_indexed_and_sibling_gemvs_compile_to_32bit_nvptx_without_loop_div() {
             format: WeightFormat::Q6_K,
             experts: 256,
             m: 8,
+            broadcast_activation: false,
         },
         mode: SiblingGemvMode::Combined {
             siblings: 2,
@@ -744,6 +759,7 @@ fn hoisted_indexed_and_sibling_gemvs_compile_to_32bit_nvptx_without_loop_div() {
         },
         schedule: schedule_q6k,
         k: 2048,
+        prologue: None,
     }));
 
     // 4. PackedIndexed Combined SiblingGemv E2m1Row32 [32, 5760, 2880], M = 4.
@@ -752,6 +768,7 @@ fn hoisted_indexed_and_sibling_gemvs_compile_to_32bit_nvptx_without_loop_div() {
             format: WeightFormat::E2m1Row32,
             experts: 32,
             m: 4,
+            broadcast_activation: false,
         },
         mode: SiblingGemvMode::Combined {
             siblings: 2,
@@ -760,6 +777,7 @@ fn hoisted_indexed_and_sibling_gemvs_compile_to_32bit_nvptx_without_loop_div() {
         },
         schedule: schedule_mxfp4,
         k: 2880,
+        prologue: None,
     }));
 
     // 5. Dense Indexed GEMV BF16 [32, 5760, 2880], M = 4.
@@ -831,6 +849,7 @@ fn hoisted_indexed_and_sibling_gemvs_compile_to_32bit_nvptx_without_loop_div() {
             format: WeightFormat::Q6_K,
             experts: 256,
             m: 8,
+            broadcast_activation: false,
         },
         mode: SiblingGemvMode::Combined {
             siblings: 2,
@@ -846,6 +865,7 @@ fn hoisted_indexed_and_sibling_gemvs_compile_to_32bit_nvptx_without_loop_div() {
             depth: LoadDepth::ONE,
         },
         k: 2048,
+        prologue: None,
     }));
     let spv_body = generate(&spv_req, &spirv_caps, &limits).unwrap().body;
     let spv_dir = std::env::temp_dir().join("poot-kernelgen-moe-gemv-planar-spv");
@@ -921,7 +941,12 @@ fn packed_indexed_combined_sibling_gemv_matches_oracle_including_nan_poison() {
                 depth: LoadDepth::new(depth).unwrap(),
             };
             let spec = SiblingGemvSpec {
-                weights: SiblingGemvWeights::PackedIndexed { format, experts, m },
+                weights: SiblingGemvWeights::PackedIndexed {
+                    format,
+                    experts,
+                    m,
+                    broadcast_activation: false,
+                },
                 mode: SiblingGemvMode::Combined {
                     siblings: 2,
                     n,
@@ -929,6 +954,7 @@ fn packed_indexed_combined_sibling_gemv_matches_oracle_including_nan_poison() {
                 },
                 schedule,
                 k,
+                prologue: None,
             };
             let meta = spec.metadata();
             let req = KernelRequest::Contraction(ContractionSpec::SiblingGemv(spec));

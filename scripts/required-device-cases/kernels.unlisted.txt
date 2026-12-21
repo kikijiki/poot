@@ -33,6 +33,8 @@ poot-kernelgen::f16_matmul_probe	f16_matmul_compiles_valid_spirv_and_matches_cpu
 poot-kernelgen::fragment_lds_probe	fragment_probes_match_the_host_reference_on_rocm	kernelgen `fragment_lds_probe` test binary dispatch row; no named device case
 poot-kernelgen::fragment_lds_probe	fragment_probes_match_the_host_reference_on_vulkan	kernelgen `fragment_lds_probe` test binary dispatch row; no named device case
 poot-kernelgen::packed_contraction_movement	the_movement_bank_matches_the_reference_on_rocm	kernelgen `packed_contraction_movement` test binary dispatch row; no named device case
+poot-kernelgen::row_rotary_sink_device	row_rotary_sink_device_rocm	kernelgen `row_rotary_sink_device` test binary dispatch row; no named device case
+poot-kernelgen::row_rotary_sink_device	row_rotary_sink_device_vulkan	kernelgen `row_rotary_sink_device` test binary dispatch row; no named device case
 poot-kernelgen::run	attention_decode_validates_and_matches_cpu	kernelgen `run` test binary dispatch row; no named device case
 poot-kernelgen::run	attention_prefill_validates_and_matches_cpu	kernelgen `run` test binary dispatch row; no named device case
 poot-kernelgen::run	attn_scores_v_gemv_lds_matches_naive_batched_matmul	kernelgen `run` test binary dispatch row; no named device case

@@ -1089,6 +1089,7 @@ mod q8_1_tests {
                     kind: SiblingKind::Packed {
                         descriptors: vec![d0, d1],
                     },
+                    prologue: None,
                     output: SiblingOutput::Separate {
                         epilogues: vec![None, None],
                     },
@@ -1204,6 +1205,7 @@ mod q8_1_tests {
                         rows: ContractionRows::Blocks(1),
                         precision: OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1),
                     },
+                    prologue: None,
                     region,
                 },
                 ops,

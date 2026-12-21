@@ -24,8 +24,8 @@ pub use kernel::{
     PackedKernelOp, PackedKernelSpec, PackedRunSharing, packed_gemv_body_cost, packed_run_sharing,
 };
 pub(crate) use kernel::{
-    PackedSiblingPlan, PackedSiblingReader, packed_contraction, packed_kernel,
-    packed_sibling_gemv_body_cost, packed_value_bits,
+    PackedSiblingPlan, PackedSiblingReader, packed_contraction, packed_contraction_with_gemv_opts,
+    packed_kernel, packed_sibling_gemv_body_cost, packed_value_bits,
 };
 pub use q8_1::{
     PackedQ8_1Contraction, Q8_1Schedule, Q8_1Shape, QuantizeActivationQ8_1Spec, SiblingQ8_1Spec,
@@ -4647,6 +4647,8 @@ mod row_gather_index_width_tests {
                 activation_stored: None,
                 grid: [(out_rows.div_ceil(4) * 32) as u32, 1, 1],
                 meta: vec![k as u32, out_rows as u32, 1, 0, 0],
+                broadcast_activation: false,
+                prologue: None,
             }));
         let gemv = generate(&gemv_req, &caps, &limits).unwrap().body;
         let tiled = packed_contraction(

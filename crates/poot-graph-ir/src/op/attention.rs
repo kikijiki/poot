@@ -77,6 +77,19 @@ impl AttentionAttrs {
             precision: OperandPrecision::Exact,
         }
     }
+
+    /// Operand index of the per-head sink logits when [`Self::sink`] is [`SinkOperand::PerHead`].
+    pub const fn sink_operand_index(&self) -> Option<usize> {
+        match self.sink {
+            SinkOperand::Absent => None,
+            SinkOperand::PerHead => {
+                let extra_key =
+                    matches!(self.key, KeyLayout::Split { .. } | KeyLayout::Paged { .. }) as usize;
+                let live = matches!(self.bound, KvBound::Live) as usize;
+                Some(4 + extra_key + live)
+            }
+        }
+    }
 }
 
 /// Whether [`AttentionAttrs`]'s softmax includes a sink: one position-independent logit per query head that
@@ -208,6 +221,7 @@ pub(super) fn infer_attention(
     for (operand, t) in [("k", k), ("v", v)]
         .into_iter()
         .chain(shared.map(|t| ("k_shared", t)))
+        .chain(sinks.map(|t| ("sinks", t)))
     {
         if !stored_kv_reads_as(t.dtype, q.dtype) {
             return Err(ShapeError::AttentionDtype {
@@ -217,18 +231,12 @@ pub(super) fn infer_attention(
             });
         }
     }
-    for (operand, t) in additive
-        .then_some(("mask", mask))
-        .into_iter()
-        .chain(sinks.map(|t| ("sinks", t)))
-    {
-        if t.dtype != q.dtype {
-            return Err(ShapeError::AttentionDtype {
-                operand,
-                expected: q.dtype,
-                actual: t.dtype,
-            });
-        }
+    if additive && mask.dtype != q.dtype {
+        return Err(ShapeError::AttentionDtype {
+            operand: "mask",
+            expected: q.dtype,
+            actual: mask.dtype,
+        });
     }
     if let Some(read) = read
         && read.dtype != DType::I32

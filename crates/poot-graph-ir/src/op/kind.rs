@@ -236,6 +236,9 @@ pub enum OpKind {
     ContractionEpilogue {
         /// The contraction that produces local 0.
         head: ContractionHead,
+        /// Optional single-row reduction region evaluated in the GEMV workgroup prologue into shared memory.
+        /// When `Some(pro)`, operands `0..pro.n_inputs` feed `pro` in place of the single activation operand.
+        prologue: Option<Box<RowRegion>>,
         /// The pointwise chain applied to the head's result.
         region: FusedRegion,
     },
@@ -261,6 +264,9 @@ pub enum OpKind {
     SiblingContraction {
         /// The shared dense dtype or per-sibling packed descriptors.
         kind: SiblingKind,
+        /// Optional single-row reduction region evaluated in the GEMV workgroup prologue into shared memory.
+        /// When `Some(pro)`, operands `0..pro.n_inputs` feed `pro` in place of the single activation operand.
+        prologue: Option<Box<RowRegion>>,
         /// Whether the siblings publish separate outputs (`SideOutput`) or combine in registers.
         output: SiblingOutput,
         /// How the activation and weights are read (exact only for decode GEMV).

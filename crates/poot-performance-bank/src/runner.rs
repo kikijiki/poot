@@ -1241,10 +1241,7 @@ fn ssd_scan(bank: &Value, case: &Value) -> Result<Prepared, String> {
     ];
     let scan = b
         .scan(
-            poot_graph_ir::ScanAttrs {
-                family: poot_graph_ir::ScanFamily::Ssd,
-                chunk: 64,
-            },
+            poot_graph_ir::ScanAttrs::new(poot_graph_ir::ScanFamily::Ssd, 64),
             &operands,
         )
         .unwrap();
@@ -1344,10 +1341,7 @@ fn delta_rule_scan(bank: &Value, case: &Value) -> Result<Prepared, String> {
     ];
     let scan = b
         .scan(
-            poot_graph_ir::ScanAttrs {
-                family: poot_graph_ir::ScanFamily::DeltaRule,
-                chunk: 64,
-            },
+            poot_graph_ir::ScanAttrs::new(poot_graph_ir::ScanFamily::DeltaRule, 64),
             &operands,
         )
         .unwrap();
