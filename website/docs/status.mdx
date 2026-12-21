@@ -13,10 +13,10 @@ import StatusView from "@site/src/components/status/StatusView";
 
 ## Known limitations
 
-- Behind llama.cpp on the same backend on decode in every pair, from 1.04x to 1.8x slower.
-- Behind on first token in 32 of 42 cells, up to 3.5x slower.
-- Ahead of llama.cpp on first token on qwen4-35b-a3b-q6 (RTX PRO 6000 PTX) and the small qwen3 rows (RTX PRO 6000 PTX, Strix Halo ROCm); never against a different backend.
-- Holds up to 1.3x the GPU memory of llama.cpp at inference.
+- Behind llama.cpp on the same backend on decode in 28 of 42 cells, up to 1.5x slower (ahead in 14 cells, down to 0.95x).
+- Behind on first token in 20 of 42 cells, up to 2.0x slower.
+- Ahead of llama.cpp on first token in 22 of 42 cells across all three backend pairs (RTX PRO 6000 PTX, Strix Halo ROCm and Strix Halo Vulkan) and all five models; never against a different backend.
+- Holds up to 1.02x the GPU memory of llama.cpp at inference (lower in 11 of 14 cells).
 - The benchmark grid is two machines and five models, with llama.cpp as the reference.
 - There is no compatibility guarantee: APIs and formats change without notice.
 - Benchmark cells that fail the noise contract are marked unverified and never counted.

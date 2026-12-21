@@ -1991,7 +1991,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -2046,6 +2046,81 @@
     },
     {
      "backend": "rocm",
+     "band": 0.001,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:428e1b08875358e77c6ea94dbbac24c0ddc0f7dd68b1f869ee66ac611c86d250",
+      "compute_dtype": "f32",
+      "driver_version": "hsa 1.18 amdgcn-amd-amdhsa--gfx1151",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 50.093,
+       "median": 50.073,
+       "min": 50.009,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 1153.603,
+       "median": 1147.372,
+       "min": 1132.059,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 19.997,
+       "median": 19.971,
+       "min": 19.963,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 113.068,
+       "median": 111.559,
+       "min": 110.957,
+       "n": 5
+      }
+     },
+     "model": "gpt-oss-20b",
+     "precision": "e2m1row32",
+     "repeats": 5,
+     "series": "poot (ROCm)",
+     "set": "2026-12-21-strix-halo-ec265c456-gpt-oss-20b-poot-rocm",
+     "spread": {
+      "decode_tok_s": {
+       "max": 50.073,
+       "min": 50.073
+      },
+      "prefill_tok_s": {
+       "max": 1147.372,
+       "min": 1147.372
+      },
+      "tpot_ms": {
+       "max": 19.971,
+       "min": 19.971
+      },
+      "ttft_ms": {
+       "max": 111.559,
+       "min": 111.559
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "rocm",
      "band": 0.01,
      "cells": {
       "unverified": 0,
@@ -2066,7 +2141,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -2121,6 +2196,81 @@
     },
     {
      "backend": "rocm",
+     "band": 0.001,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:428e1b08875358e77c6ea94dbbac24c0ddc0f7dd68b1f869ee66ac611c86d250",
+      "compute_dtype": "f32",
+      "driver_version": "hsa 1.18 amdgcn-amd-amdhsa--gfx1151",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 49.438,
+       "median": 49.378,
+       "min": 49.345,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 2147.32,
+       "median": 2128.998,
+       "min": 2103.539,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 20.265,
+       "median": 20.252,
+       "min": 20.227,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 973.597,
+       "median": 961.955,
+       "min": 953.747,
+       "n": 5
+      }
+     },
+     "model": "gpt-oss-20b",
+     "precision": "e2m1row32",
+     "repeats": 5,
+     "series": "poot (ROCm)",
+     "set": "2026-12-21-strix-halo-ec265c456-gpt-oss-20b-poot-rocm",
+     "spread": {
+      "decode_tok_s": {
+       "max": 49.378,
+       "min": 49.378
+      },
+      "prefill_tok_s": {
+       "max": 2128.998,
+       "min": 2128.998
+      },
+      "tpot_ms": {
+       "max": 20.252,
+       "min": 20.252
+      },
+      "ttft_ms": {
+       "max": 961.955,
+       "min": 961.955
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "rocm",
      "band": 0.01,
      "cells": {
       "unverified": 0,
@@ -2141,7 +2291,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -2306,6 +2456,192 @@
      "verified": true
     },
     {
+     "backend": "rocm",
+     "band": 0.001,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:428e1b08875358e77c6ea94dbbac24c0ddc0f7dd68b1f869ee66ac611c86d250",
+      "compute_dtype": "f32",
+      "driver_version": "hsa 1.18 amdgcn-amd-amdhsa--gfx1151",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 47.763,
+       "median": 47.745,
+       "min": 47.712,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 9990.93,
+       "median": 9743.635,
+       "min": 9717.37,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 408993792,
+       "median": 408993792,
+       "min": 408993792,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 1242779648,
+       "median": 1241346048,
+       "min": 1241255936,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 13015040000,
+       "median": 13014794240,
+       "min": 13014548480,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 1308753920,
+       "median": 1242222592,
+       "min": 1242132480,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 13638451200,
+       "median": 13638418432,
+       "min": 13638385664,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 1963.156,
+       "median": 1947.126,
+       "min": 1929.972,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 570765312,
+       "median": 547840000,
+       "min": 547749888,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 672280576,
+       "median": 627273728,
+       "min": 627273728,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 20.959,
+       "median": 20.945,
+       "min": 20.937,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 4244.622,
+       "median": 4207.227,
+       "min": 4172.873,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 12602998272,
+       "median": 12602998272,
+       "min": 12602998272,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 149588652,
+       "median": 149588652,
+       "min": 149588652,
+       "n": 5
+      }
+     },
+     "model": "gpt-oss-20b",
+     "over_sweep": true,
+     "precision": "e2m1row32",
+     "repeats": 5,
+     "series": "poot (ROCm)",
+     "set": "2026-12-21-strix-halo-ec265c456-gpt-oss-20b-poot-rocm",
+     "spread": {
+      "decode_tok_s": {
+       "max": 47.745,
+       "min": 47.745
+      },
+      "energy_j": {
+       "max": 9743.635,
+       "min": 9743.635
+      },
+      "kv_bytes": {
+       "max": 408993792,
+       "min": 408993792
+      },
+      "load_rss_bytes": {
+       "max": 1241346048,
+       "min": 1241346048
+      },
+      "load_vram_bytes": {
+       "max": 13014794240,
+       "min": 13014794240
+      },
+      "peak_rss_bytes": {
+       "max": 1242222592,
+       "min": 1242222592
+      },
+      "peak_vram_bytes": {
+       "max": 13638418432,
+       "min": 13638418432
+      },
+      "prefill_tok_s": {
+       "max": 1947.126,
+       "min": 1947.126
+      },
+      "rss_anon_bytes": {
+       "max": 547840000,
+       "min": 547840000
+      },
+      "rss_file_bytes": {
+       "max": 627273728,
+       "min": 627273728
+      },
+      "staging_bytes": {
+       "max": 0,
+       "min": 0
+      },
+      "tpot_ms": {
+       "max": 20.945,
+       "min": 20.945
+      },
+      "ttft_ms": {
+       "max": 4207.227,
+       "min": 4207.227
+      },
+      "weights_bytes": {
+       "max": 12602998272,
+       "min": 12602998272
+      },
+      "workspace_bytes": {
+       "max": 149588652,
+       "min": 149588652
+      }
+     },
+     "verified": true
+    },
+    {
      "backend": "vulkan",
      "band": 0.016,
      "cells": {
@@ -2327,7 +2663,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -2382,6 +2718,81 @@
     },
     {
      "backend": "vulkan",
+     "band": 0.009,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:428e1b08875358e77c6ea94dbbac24c0ddc0f7dd68b1f869ee66ac611c86d250",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 48.185,
+       "median": 48.009,
+       "min": 47.894,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 762.881,
+       "median": 743.533,
+       "min": 738.237,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 20.88,
+       "median": 20.829,
+       "min": 20.753,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 173.386,
+       "median": 172.151,
+       "min": 167.785,
+       "n": 5
+      }
+     },
+     "model": "gpt-oss-20b",
+     "precision": "e2m1row32",
+     "repeats": 5,
+     "series": "poot (Vulkan)",
+     "set": "2026-12-21-strix-halo-ec265c456-gpt-oss-20b-poot-vulkan",
+     "spread": {
+      "decode_tok_s": {
+       "max": 48.009,
+       "min": 48.009
+      },
+      "prefill_tok_s": {
+       "max": 743.533,
+       "min": 743.533
+      },
+      "tpot_ms": {
+       "max": 20.829,
+       "min": 20.829
+      },
+      "ttft_ms": {
+       "max": 172.151,
+       "min": 172.151
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "vulkan",
      "band": 0.016,
      "cells": {
       "unverified": 0,
@@ -2402,7 +2813,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -2457,6 +2868,81 @@
     },
     {
      "backend": "vulkan",
+     "band": 0.009,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:428e1b08875358e77c6ea94dbbac24c0ddc0f7dd68b1f869ee66ac611c86d250",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 47.528,
+       "median": 47.435,
+       "min": 47.332,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 1460.536,
+       "median": 1452.127,
+       "min": 1437.085,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 21.128,
+       "median": 21.081,
+       "min": 21.04,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 1425.107,
+       "median": 1410.345,
+       "min": 1402.225,
+       "n": 5
+      }
+     },
+     "model": "gpt-oss-20b",
+     "precision": "e2m1row32",
+     "repeats": 5,
+     "series": "poot (Vulkan)",
+     "set": "2026-12-21-strix-halo-ec265c456-gpt-oss-20b-poot-vulkan",
+     "spread": {
+      "decode_tok_s": {
+       "max": 47.435,
+       "min": 47.435
+      },
+      "prefill_tok_s": {
+       "max": 1452.127,
+       "min": 1452.127
+      },
+      "tpot_ms": {
+       "max": 21.081,
+       "min": 21.081
+      },
+      "ttft_ms": {
+       "max": 1410.345,
+       "min": 1410.345
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "vulkan",
      "band": 0.016,
      "cells": {
       "unverified": 0,
@@ -2477,7 +2963,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -2642,6 +3128,192 @@
      "verified": true
     },
     {
+     "backend": "vulkan",
+     "band": 0.009,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:428e1b08875358e77c6ea94dbbac24c0ddc0f7dd68b1f869ee66ac611c86d250",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 45.624,
+       "median": 45.569,
+       "min": 45.524,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 11700.6,
+       "median": 11547.135,
+       "min": 11511.435,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 408993792,
+       "median": 408993792,
+       "min": 408993792,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 941780992,
+       "median": 941707264,
+       "min": 941703168,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 12655067136,
+       "median": 12654850048,
+       "min": 12654731264,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 955617280,
+       "median": 881958912,
+       "min": 881954816,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 13205364736,
+       "median": 13205299200,
+       "min": 13205274624,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 1289.023,
+       "median": 1283.811,
+       "min": 1279.343,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 235220992,
+       "median": 225927168,
+       "min": 225923072,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 722587648,
+       "median": 656031744,
+       "min": 656031744,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 21.967,
+       "median": 21.945,
+       "min": 21.918,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 6403.287,
+       "median": 6381.0,
+       "min": 6355.2,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 12602998272,
+       "median": 12602998272,
+       "min": 12602998272,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 145713868,
+       "median": 145713868,
+       "min": 145713868,
+       "n": 5
+      }
+     },
+     "model": "gpt-oss-20b",
+     "over_sweep": true,
+     "precision": "e2m1row32",
+     "repeats": 5,
+     "series": "poot (Vulkan)",
+     "set": "2026-12-21-strix-halo-ec265c456-gpt-oss-20b-poot-vulkan",
+     "spread": {
+      "decode_tok_s": {
+       "max": 45.569,
+       "min": 45.569
+      },
+      "energy_j": {
+       "max": 11547.135,
+       "min": 11547.135
+      },
+      "kv_bytes": {
+       "max": 408993792,
+       "min": 408993792
+      },
+      "load_rss_bytes": {
+       "max": 941707264,
+       "min": 941707264
+      },
+      "load_vram_bytes": {
+       "max": 12654850048,
+       "min": 12654850048
+      },
+      "peak_rss_bytes": {
+       "max": 881958912,
+       "min": 881958912
+      },
+      "peak_vram_bytes": {
+       "max": 13205299200,
+       "min": 13205299200
+      },
+      "prefill_tok_s": {
+       "max": 1283.811,
+       "min": 1283.811
+      },
+      "rss_anon_bytes": {
+       "max": 225927168,
+       "min": 225927168
+      },
+      "rss_file_bytes": {
+       "max": 656031744,
+       "min": 656031744
+      },
+      "staging_bytes": {
+       "max": 0,
+       "min": 0
+      },
+      "tpot_ms": {
+       "max": 21.945,
+       "min": 21.945
+      },
+      "ttft_ms": {
+       "max": 6381.0,
+       "min": 6381.0
+      },
+      "weights_bytes": {
+       "max": 12602998272,
+       "min": 12602998272
+      },
+      "workspace_bytes": {
+       "max": 145713868,
+       "min": 145713868
+      }
+     },
+     "verified": true
+    },
+    {
      "backend": "wgpu",
      "band": 0.022,
      "cells": {
@@ -2663,7 +3335,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -2718,6 +3390,81 @@
     },
     {
      "backend": "wgpu",
+     "band": 0.019,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:428e1b08875358e77c6ea94dbbac24c0ddc0f7dd68b1f869ee66ac611c86d250",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 36.771,
+       "median": 36.663,
+       "min": 36.519,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 324.455,
+       "median": 318.903,
+       "min": 313.567,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 27.383,
+       "median": 27.276,
+       "min": 27.195,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 408.207,
+       "median": 401.376,
+       "min": 394.508,
+       "n": 5
+      }
+     },
+     "model": "gpt-oss-20b",
+     "precision": "e2m1row32",
+     "repeats": 5,
+     "series": "poot (wgpu)",
+     "set": "2026-12-21-strix-halo-ec265c456-gpt-oss-20b-poot-wgpu",
+     "spread": {
+      "decode_tok_s": {
+       "max": 36.663,
+       "min": 36.663
+      },
+      "prefill_tok_s": {
+       "max": 318.903,
+       "min": 318.903
+      },
+      "tpot_ms": {
+       "max": 27.276,
+       "min": 27.276
+      },
+      "ttft_ms": {
+       "max": 401.376,
+       "min": 401.376
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "wgpu",
      "band": 0.022,
      "cells": {
       "unverified": 0,
@@ -2738,7 +3485,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -2793,6 +3540,81 @@
     },
     {
      "backend": "wgpu",
+     "band": 0.019,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:428e1b08875358e77c6ea94dbbac24c0ddc0f7dd68b1f869ee66ac611c86d250",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 36.162,
+       "median": 35.779,
+       "min": 35.49,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 694.817,
+       "median": 688.282,
+       "min": 683.553,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 28.177,
+       "median": 27.949,
+       "min": 27.653,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 2996.11,
+       "median": 2975.525,
+       "min": 2947.537,
+       "n": 5
+      }
+     },
+     "model": "gpt-oss-20b",
+     "precision": "e2m1row32",
+     "repeats": 5,
+     "series": "poot (wgpu)",
+     "set": "2026-12-21-strix-halo-ec265c456-gpt-oss-20b-poot-wgpu",
+     "spread": {
+      "decode_tok_s": {
+       "max": 35.779,
+       "min": 35.779
+      },
+      "prefill_tok_s": {
+       "max": 688.282,
+       "min": 688.282
+      },
+      "tpot_ms": {
+       "max": 27.949,
+       "min": 27.949
+      },
+      "ttft_ms": {
+       "max": 2975.525,
+       "min": 2975.525
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "wgpu",
      "band": 0.022,
      "cells": {
       "unverified": 0,
@@ -2813,7 +3635,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -2973,6 +3795,192 @@
       "workspace_bytes": {
        "max": 138786172,
        "min": 138786172
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "wgpu",
+     "band": 0.019,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:428e1b08875358e77c6ea94dbbac24c0ddc0f7dd68b1f869ee66ac611c86d250",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 34.628,
+       "median": 34.517,
+       "min": 34.391,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 20547.234,
+       "median": 20372.963,
+       "min": 20370.125,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 408993792,
+       "median": 408993792,
+       "min": 408993792,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 946839552,
+       "median": 946421760,
+       "min": 946413568,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 13095141376,
+       "median": 13044867072,
+       "min": 13042712576,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 957739008,
+       "median": 886300672,
+       "min": 886292480,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 13437603840,
+       "median": 13355728896,
+       "min": 13353938944,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 617.098,
+       "median": 610.724,
+       "min": 604.141,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 235438080,
+       "median": 225918976,
+       "min": 225910784,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 723238912,
+       "median": 660381696,
+       "min": 660381696,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 37484,
+       "median": 37484,
+       "min": 37484,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 29.077,
+       "median": 28.971,
+       "min": 28.878,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 13559.747,
+       "median": 13413.59,
+       "min": 13275.031,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 12602998272,
+       "median": 12602998272,
+       "min": 12602998272,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 143615852,
+       "median": 143615852,
+       "min": 143615852,
+       "n": 5
+      }
+     },
+     "model": "gpt-oss-20b",
+     "over_sweep": true,
+     "precision": "e2m1row32",
+     "repeats": 5,
+     "series": "poot (wgpu)",
+     "set": "2026-12-21-strix-halo-ec265c456-gpt-oss-20b-poot-wgpu",
+     "spread": {
+      "decode_tok_s": {
+       "max": 34.517,
+       "min": 34.517
+      },
+      "energy_j": {
+       "max": 20372.963,
+       "min": 20372.963
+      },
+      "kv_bytes": {
+       "max": 408993792,
+       "min": 408993792
+      },
+      "load_rss_bytes": {
+       "max": 946421760,
+       "min": 946421760
+      },
+      "load_vram_bytes": {
+       "max": 13044867072,
+       "min": 13044867072
+      },
+      "peak_rss_bytes": {
+       "max": 886300672,
+       "min": 886300672
+      },
+      "peak_vram_bytes": {
+       "max": 13355728896,
+       "min": 13355728896
+      },
+      "prefill_tok_s": {
+       "max": 610.724,
+       "min": 610.724
+      },
+      "rss_anon_bytes": {
+       "max": 225918976,
+       "min": 225918976
+      },
+      "rss_file_bytes": {
+       "max": 660381696,
+       "min": 660381696
+      },
+      "staging_bytes": {
+       "max": 37484,
+       "min": 37484
+      },
+      "tpot_ms": {
+       "max": 28.971,
+       "min": 28.971
+      },
+      "ttft_ms": {
+       "max": 13413.59,
+       "min": 13413.59
+      },
+      "weights_bytes": {
+       "max": 12602998272,
+       "min": 12602998272
+      },
+      "workspace_bytes": {
+       "max": 143615852,
+       "min": 143615852
       }
      },
      "verified": true
@@ -3731,7 +4739,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -3780,6 +4788,81 @@
       "ttft_ms": {
        "max": 18.808,
        "min": 18.808
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "rocm",
+     "band": 0.004,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:657f40994c742ac285bcb84d1dd97f72a054b5e9ea370833ad6a8f78fefab5d6",
+      "compute_dtype": "f32",
+      "driver_version": "hsa 1.18 amdgcn-amd-amdhsa--gfx1151",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 131.665,
+       "median": 131.228,
+       "min": 131.143,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 7027.218,
+       "median": 7008.23,
+       "min": 6965.797,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 7.625,
+       "median": 7.62,
+       "min": 7.595,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 18.375,
+       "median": 18.264,
+       "min": 18.215,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (ROCm)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-0.6b-poot-rocm",
+     "spread": {
+      "decode_tok_s": {
+       "max": 131.228,
+       "min": 131.228
+      },
+      "prefill_tok_s": {
+       "max": 7008.23,
+       "min": 7008.23
+      },
+      "tpot_ms": {
+       "max": 7.62,
+       "min": 7.62
+      },
+      "ttft_ms": {
+       "max": 18.264,
+       "min": 18.264
       }
      },
      "verified": true
@@ -3956,7 +5039,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -4005,6 +5088,81 @@
       "ttft_ms": {
        "max": 211.186,
        "min": 211.186
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "rocm",
+     "band": 0.004,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:657f40994c742ac285bcb84d1dd97f72a054b5e9ea370833ad6a8f78fefab5d6",
+      "compute_dtype": "f32",
+      "driver_version": "hsa 1.18 amdgcn-amd-amdhsa--gfx1151",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 115.554,
+       "median": 115.468,
+       "min": 115.201,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 8855.901,
+       "median": 8795.297,
+       "min": 8771.445,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 8.681,
+       "median": 8.66,
+       "min": 8.654,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 233.485,
+       "median": 232.852,
+       "min": 231.258,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (ROCm)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-0.6b-poot-rocm",
+     "spread": {
+      "decode_tok_s": {
+       "max": 115.468,
+       "min": 115.468
+      },
+      "prefill_tok_s": {
+       "max": 8795.297,
+       "min": 8795.297
+      },
+      "tpot_ms": {
+       "max": 8.66,
+       "min": 8.66
+      },
+      "ttft_ms": {
+       "max": 232.852,
+       "min": 232.852
       }
      },
      "verified": true
@@ -4343,7 +5501,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -4503,6 +5661,192 @@
       "workspace_bytes": {
        "max": 491590504,
        "min": 491590504
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "rocm",
+     "band": 0.004,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:657f40994c742ac285bcb84d1dd97f72a054b5e9ea370833ad6a8f78fefab5d6",
+      "compute_dtype": "f32",
+      "driver_version": "hsa 1.18 amdgcn-amd-amdhsa--gfx1151",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 86.86,
+       "median": 86.687,
+       "min": 86.549,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 3255.941,
+       "median": 3230.476,
+       "min": 3062.198,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 954318848,
+       "median": 954318848,
+       "min": 954318848,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 534966272,
+       "median": 534806528,
+       "min": 534704128,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 1395949568,
+       "median": 1395826688,
+       "min": 1395822592,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 535691264,
+       "median": 535609344,
+       "min": 535539712,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 2457653248,
+       "median": 2457628672,
+       "min": 2457616384,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 6558.959,
+       "median": 6516.582,
+       "min": 6485.957,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 441581568,
+       "median": 441499648,
+       "min": 441446400,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 27000832,
+       "median": 27000832,
+       "min": 26984448,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 11.554,
+       "median": 11.536,
+       "min": 11.513,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 1263.036,
+       "median": 1257.101,
+       "min": 1248.979,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 1192099840,
+       "median": 1192099840,
+       "min": 1192099840,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 38283704,
+       "median": 38283704,
+       "min": 38283704,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "over_sweep": true,
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (ROCm)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-0.6b-poot-rocm",
+     "spread": {
+      "decode_tok_s": {
+       "max": 86.687,
+       "min": 86.687
+      },
+      "energy_j": {
+       "max": 3230.476,
+       "min": 3230.476
+      },
+      "kv_bytes": {
+       "max": 954318848,
+       "min": 954318848
+      },
+      "load_rss_bytes": {
+       "max": 534806528,
+       "min": 534806528
+      },
+      "load_vram_bytes": {
+       "max": 1395826688,
+       "min": 1395826688
+      },
+      "peak_rss_bytes": {
+       "max": 535609344,
+       "min": 535609344
+      },
+      "peak_vram_bytes": {
+       "max": 2457628672,
+       "min": 2457628672
+      },
+      "prefill_tok_s": {
+       "max": 6516.582,
+       "min": 6516.582
+      },
+      "rss_anon_bytes": {
+       "max": 441499648,
+       "min": 441499648
+      },
+      "rss_file_bytes": {
+       "max": 27000832,
+       "min": 27000832
+      },
+      "staging_bytes": {
+       "max": 0,
+       "min": 0
+      },
+      "tpot_ms": {
+       "max": 11.536,
+       "min": 11.536
+      },
+      "ttft_ms": {
+       "max": 1257.101,
+       "min": 1257.101
+      },
+      "weights_bytes": {
+       "max": 1192099840,
+       "min": 1192099840
+      },
+      "workspace_bytes": {
+       "max": 38283704,
+       "min": 38283704
       }
      },
      "verified": true
@@ -4679,7 +6023,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -4728,6 +6072,81 @@
       "ttft_ms": {
        "max": 33.891,
        "min": 33.891
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "vulkan",
+     "band": 0.021,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:657f40994c742ac285bcb84d1dd97f72a054b5e9ea370833ad6a8f78fefab5d6",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 109.553,
+       "median": 108.976,
+       "min": 108.429,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 6876.313,
+       "median": 6863.648,
+       "min": 6794.597,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 9.223,
+       "median": 9.176,
+       "min": 9.128,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 18.838,
+       "median": 18.649,
+       "min": 18.615,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (Vulkan)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-0.6b-poot-vulkan",
+     "spread": {
+      "decode_tok_s": {
+       "max": 108.976,
+       "min": 108.976
+      },
+      "prefill_tok_s": {
+       "max": 6863.648,
+       "min": 6863.648
+      },
+      "tpot_ms": {
+       "max": 9.176,
+       "min": 9.176
+      },
+      "ttft_ms": {
+       "max": 18.649,
+       "min": 18.649
       }
      },
      "verified": true
@@ -4904,7 +6323,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -4953,6 +6372,81 @@
       "ttft_ms": {
        "max": 435.91,
        "min": 435.91
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "vulkan",
+     "band": 0.021,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:657f40994c742ac285bcb84d1dd97f72a054b5e9ea370833ad6a8f78fefab5d6",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 99.184,
+       "median": 98.871,
+       "min": 98.21,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 9626.597,
+       "median": 9586.985,
+       "min": 9566.644,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 10.182,
+       "median": 10.114,
+       "min": 10.082,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 214.077,
+       "median": 213.623,
+       "min": 212.744,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (Vulkan)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-0.6b-poot-vulkan",
+     "spread": {
+      "decode_tok_s": {
+       "max": 98.871,
+       "min": 98.871
+      },
+      "prefill_tok_s": {
+       "max": 9586.985,
+       "min": 9586.985
+      },
+      "tpot_ms": {
+       "max": 10.114,
+       "min": 10.114
+      },
+      "ttft_ms": {
+       "max": 213.623,
+       "min": 213.623
       }
      },
      "verified": true
@@ -5291,7 +6785,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -5451,6 +6945,192 @@
       "workspace_bytes": {
        "max": 495670728,
        "min": 495670728
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "vulkan",
+     "band": 0.021,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:657f40994c742ac285bcb84d1dd97f72a054b5e9ea370833ad6a8f78fefab5d6",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 76.655,
+       "median": 76.558,
+       "min": 75.937,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 3284.065,
+       "median": 3270.486,
+       "min": 3252.88,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 954318848,
+       "median": 954318848,
+       "min": 954318848,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 205991936,
+       "median": 205979648,
+       "min": 205910016,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 1230409728,
+       "median": 1229320192,
+       "min": 1229320192,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 213450752,
+       "median": 146452480,
+       "min": 146391040,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 2208559104,
+       "median": 2208546816,
+       "min": 2208546816,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 5312.933,
+       "median": 5307.386,
+       "min": 5303.943,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 96698368,
+       "median": 91013120,
+       "min": 90951680,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 116752384,
+       "median": 55439360,
+       "min": 55439360,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 13.169,
+       "median": 13.062,
+       "min": 13.046,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 1544.511,
+       "median": 1543.509,
+       "min": 1541.898,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 1192099840,
+       "median": 1192099840,
+       "min": 1192099840,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 42422968,
+       "median": 42422968,
+       "min": 42422968,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "over_sweep": true,
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (Vulkan)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-0.6b-poot-vulkan",
+     "spread": {
+      "decode_tok_s": {
+       "max": 76.558,
+       "min": 76.558
+      },
+      "energy_j": {
+       "max": 3270.486,
+       "min": 3270.486
+      },
+      "kv_bytes": {
+       "max": 954318848,
+       "min": 954318848
+      },
+      "load_rss_bytes": {
+       "max": 205979648,
+       "min": 205979648
+      },
+      "load_vram_bytes": {
+       "max": 1229320192,
+       "min": 1229320192
+      },
+      "peak_rss_bytes": {
+       "max": 146452480,
+       "min": 146452480
+      },
+      "peak_vram_bytes": {
+       "max": 2208546816,
+       "min": 2208546816
+      },
+      "prefill_tok_s": {
+       "max": 5307.386,
+       "min": 5307.386
+      },
+      "rss_anon_bytes": {
+       "max": 91013120,
+       "min": 91013120
+      },
+      "rss_file_bytes": {
+       "max": 55439360,
+       "min": 55439360
+      },
+      "staging_bytes": {
+       "max": 0,
+       "min": 0
+      },
+      "tpot_ms": {
+       "max": 13.062,
+       "min": 13.062
+      },
+      "ttft_ms": {
+       "max": 1543.509,
+       "min": 1543.509
+      },
+      "weights_bytes": {
+       "max": 1192099840,
+       "min": 1192099840
+      },
+      "workspace_bytes": {
+       "max": 42422968,
+       "min": 42422968
       }
      },
      "verified": true
@@ -5627,7 +7307,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -5676,6 +7356,81 @@
       "ttft_ms": {
        "max": 35.341,
        "min": 35.341
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "wgpu",
+     "band": 0.018,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:657f40994c742ac285bcb84d1dd97f72a054b5e9ea370833ad6a8f78fefab5d6",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 105.524,
+       "median": 104.98,
+       "min": 103.747,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 3931.367,
+       "median": 3923.054,
+       "min": 3839.372,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 9.639,
+       "median": 9.526,
+       "min": 9.477,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 33.339,
+       "median": 32.628,
+       "min": 32.559,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (wgpu)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-0.6b-poot-wgpu",
+     "spread": {
+      "decode_tok_s": {
+       "max": 104.98,
+       "min": 104.98
+      },
+      "prefill_tok_s": {
+       "max": 3923.054,
+       "min": 3923.054
+      },
+      "tpot_ms": {
+       "max": 9.526,
+       "min": 9.526
+      },
+      "ttft_ms": {
+       "max": 32.628,
+       "min": 32.628
       }
      },
      "verified": true
@@ -5852,7 +7607,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -5901,6 +7656,81 @@
       "ttft_ms": {
        "max": 481.139,
        "min": 481.139
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "wgpu",
+     "band": 0.018,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:657f40994c742ac285bcb84d1dd97f72a054b5e9ea370833ad6a8f78fefab5d6",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 96.278,
+       "median": 95.44,
+       "min": 95.17,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 4694.665,
+       "median": 4619.186,
+       "min": 4552.999,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 10.508,
+       "median": 10.478,
+       "min": 10.387,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 449.813,
+       "median": 443.368,
+       "min": 436.24,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (wgpu)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-0.6b-poot-wgpu",
+     "spread": {
+      "decode_tok_s": {
+       "max": 95.44,
+       "min": 95.44
+      },
+      "prefill_tok_s": {
+       "max": 4619.186,
+       "min": 4619.186
+      },
+      "tpot_ms": {
+       "max": 10.478,
+       "min": 10.478
+      },
+      "ttft_ms": {
+       "max": 443.368,
+       "min": 443.368
       }
      },
      "verified": true
@@ -6239,7 +8069,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -6399,6 +8229,192 @@
       "workspace_bytes": {
        "max": 491476424,
        "min": 491476424
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "wgpu",
+     "band": 0.018,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:657f40994c742ac285bcb84d1dd97f72a054b5e9ea370833ad6a8f78fefab5d6",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 74.067,
+       "median": 73.008,
+       "min": 72.63,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 5017.481,
+       "median": 4845.528,
+       "min": 4793.288,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 954318848,
+       "median": 954318848,
+       "min": 954318848,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 227598336,
+       "median": 227479552,
+       "min": 227364864,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 1518133248,
+       "median": 1484578816,
+       "min": 1353347072,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 167542784,
+       "median": 167424000,
+       "min": 167309312,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 2472964096,
+       "median": 2428932096,
+       "min": 2227253248,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 2839.27,
+       "median": 2774.753,
+       "min": 2748.957,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 107835392,
+       "median": 107773952,
+       "min": 107708416,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 59768832,
+       "median": 59600896,
+       "min": 59600896,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 16088,
+       "median": 16088,
+       "min": 16088,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 13.768,
+       "median": 13.697,
+       "min": 13.501,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 2980.039,
+       "median": 2952.335,
+       "min": 2885.249,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 1192099840,
+       "median": 1192099840,
+       "min": 1192099840,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 40325816,
+       "median": 40325816,
+       "min": 40325816,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "over_sweep": true,
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (wgpu)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-0.6b-poot-wgpu",
+     "spread": {
+      "decode_tok_s": {
+       "max": 73.008,
+       "min": 73.008
+      },
+      "energy_j": {
+       "max": 4845.528,
+       "min": 4845.528
+      },
+      "kv_bytes": {
+       "max": 954318848,
+       "min": 954318848
+      },
+      "load_rss_bytes": {
+       "max": 227479552,
+       "min": 227479552
+      },
+      "load_vram_bytes": {
+       "max": 1484578816,
+       "min": 1484578816
+      },
+      "peak_rss_bytes": {
+       "max": 167424000,
+       "min": 167424000
+      },
+      "peak_vram_bytes": {
+       "max": 2428932096,
+       "min": 2428932096
+      },
+      "prefill_tok_s": {
+       "max": 2774.753,
+       "min": 2774.753
+      },
+      "rss_anon_bytes": {
+       "max": 107773952,
+       "min": 107773952
+      },
+      "rss_file_bytes": {
+       "max": 59600896,
+       "min": 59600896
+      },
+      "staging_bytes": {
+       "max": 16088,
+       "min": 16088
+      },
+      "tpot_ms": {
+       "max": 13.697,
+       "min": 13.697
+      },
+      "ttft_ms": {
+       "max": 2952.335,
+       "min": 2952.335
+      },
+      "weights_bytes": {
+       "max": 1192099840,
+       "min": 1192099840
+      },
+      "workspace_bytes": {
+       "max": 40325816,
+       "min": 40325816
       }
      },
      "verified": true
@@ -7157,7 +9173,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -7206,6 +9222,81 @@
       "ttft_ms": {
        "max": 79.966,
        "min": 79.966
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "rocm",
+     "band": 0.001,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:45f29d5ff2e2428b6327f9149877aa347561e2d004d0198c7e68cae542ecd683",
+      "compute_dtype": "f32",
+      "driver_version": "hsa 1.18 amdgcn-amd-amdhsa--gfx1151",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 27.301,
+       "median": 27.297,
+       "min": 27.248,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 1633.411,
+       "median": 1626.117,
+       "min": 1613.558,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 36.699,
+       "median": 36.634,
+       "min": 36.629,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 79.328,
+       "median": 78.715,
+       "min": 78.364,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (ROCm)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-poot-rocm",
+     "spread": {
+      "decode_tok_s": {
+       "max": 27.297,
+       "min": 27.297
+      },
+      "prefill_tok_s": {
+       "max": 1626.117,
+       "min": 1626.117
+      },
+      "tpot_ms": {
+       "max": 36.634,
+       "min": 36.634
+      },
+      "ttft_ms": {
+       "max": 78.715,
+       "min": 78.715
       }
      },
      "verified": true
@@ -7382,7 +9473,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -7431,6 +9522,81 @@
       "ttft_ms": {
        "max": 882.762,
        "min": 882.762
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "rocm",
+     "band": 0.001,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:45f29d5ff2e2428b6327f9149877aa347561e2d004d0198c7e68cae542ecd683",
+      "compute_dtype": "f32",
+      "driver_version": "hsa 1.18 amdgcn-amd-amdhsa--gfx1151",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 26.403,
+       "median": 26.383,
+       "min": 26.365,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 2138.256,
+       "median": 2126.675,
+       "min": 2121.033,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 37.929,
+       "median": 37.903,
+       "min": 37.875,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 965.567,
+       "median": 963.006,
+       "min": 957.79,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (ROCm)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-poot-rocm",
+     "spread": {
+      "decode_tok_s": {
+       "max": 26.383,
+       "min": 26.383
+      },
+      "prefill_tok_s": {
+       "max": 2126.675,
+       "min": 2126.675
+      },
+      "tpot_ms": {
+       "max": 37.903,
+       "min": 37.903
+      },
+      "ttft_ms": {
+       "max": 963.006,
+       "min": 963.006
       }
      },
      "verified": true
@@ -7769,7 +9935,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -7929,6 +10095,192 @@
       "workspace_bytes": {
        "max": 1149959180,
        "min": 1149959180
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "rocm",
+     "band": 0.001,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:45f29d5ff2e2428b6327f9149877aa347561e2d004d0198c7e68cae542ecd683",
+      "compute_dtype": "f32",
+      "driver_version": "hsa 1.18 amdgcn-amd-amdhsa--gfx1151",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 24.004,
+       "median": 23.995,
+       "min": 23.971,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 12838.416,
+       "median": 12752.055,
+       "min": 12692.307,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 1226981376,
+       "median": 1226981376,
+       "min": 1226981376,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 526983168,
+       "median": 526938112,
+       "min": 526921728,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 8400474112,
+       "median": 8400474112,
+       "min": 8400474112,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 673808384,
+       "median": 577339392,
+       "min": 577282048,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 9774616576,
+       "median": 9774592000,
+       "min": 9774583808,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 1739.203,
+       "median": 1724.694,
+       "min": 1711.7,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 483106816,
+       "median": 483061760,
+       "min": 483045376,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 149512192,
+       "median": 27127808,
+       "min": 27127808,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 41.718,
+       "median": 41.676,
+       "min": 41.66,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 4785.886,
+       "median": 4749.827,
+       "min": 4710.205,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 8044936192,
+       "median": 8044936192,
+       "min": 8044936192,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 62960540,
+       "median": 62960540,
+       "min": 62960540,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b",
+     "over_sweep": true,
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (ROCm)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-poot-rocm",
+     "spread": {
+      "decode_tok_s": {
+       "max": 23.995,
+       "min": 23.995
+      },
+      "energy_j": {
+       "max": 12752.055,
+       "min": 12752.055
+      },
+      "kv_bytes": {
+       "max": 1226981376,
+       "min": 1226981376
+      },
+      "load_rss_bytes": {
+       "max": 526938112,
+       "min": 526938112
+      },
+      "load_vram_bytes": {
+       "max": 8400474112,
+       "min": 8400474112
+      },
+      "peak_rss_bytes": {
+       "max": 577339392,
+       "min": 577339392
+      },
+      "peak_vram_bytes": {
+       "max": 9774592000,
+       "min": 9774592000
+      },
+      "prefill_tok_s": {
+       "max": 1724.694,
+       "min": 1724.694
+      },
+      "rss_anon_bytes": {
+       "max": 483061760,
+       "min": 483061760
+      },
+      "rss_file_bytes": {
+       "max": 27127808,
+       "min": 27127808
+      },
+      "staging_bytes": {
+       "max": 0,
+       "min": 0
+      },
+      "tpot_ms": {
+       "max": 41.676,
+       "min": 41.676
+      },
+      "ttft_ms": {
+       "max": 4749.827,
+       "min": 4749.827
+      },
+      "weights_bytes": {
+       "max": 8044936192,
+       "min": 8044936192
+      },
+      "workspace_bytes": {
+       "max": 62960540,
+       "min": 62960540
       }
      },
      "verified": true
@@ -8180,7 +10532,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -8229,6 +10581,81 @@
       "ttft_ms": {
        "max": 200.235,
        "min": 200.235
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "vulkan",
+     "band": 0.003,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:45f29d5ff2e2428b6327f9149877aa347561e2d004d0198c7e68cae542ecd683",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 25.632,
+       "median": 25.608,
+       "min": 25.603,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 1605.145,
+       "median": 1597.521,
+       "min": 1588.99,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 39.057,
+       "median": 39.05,
+       "min": 39.014,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 80.554,
+       "median": 80.124,
+       "min": 79.744,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (Vulkan)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-poot-vulkan",
+     "spread": {
+      "decode_tok_s": {
+       "max": 25.608,
+       "min": 25.608
+      },
+      "prefill_tok_s": {
+       "max": 1597.521,
+       "min": 1597.521
+      },
+      "tpot_ms": {
+       "max": 39.05,
+       "min": 39.05
+      },
+      "ttft_ms": {
+       "max": 80.124,
+       "min": 80.124
       }
      },
      "verified": true
@@ -8480,7 +10907,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -8529,6 +10956,81 @@
       "ttft_ms": {
        "max": 3007.407,
        "min": 3007.407
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "vulkan",
+     "band": 0.003,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:45f29d5ff2e2428b6327f9149877aa347561e2d004d0198c7e68cae542ecd683",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 24.865,
+       "median": 24.856,
+       "min": 24.828,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 1802.663,
+       "median": 1791.637,
+       "min": 1783.036,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 40.278,
+       "median": 40.232,
+       "min": 40.216,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 1148.603,
+       "median": 1143.088,
+       "min": 1136.097,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (Vulkan)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-poot-vulkan",
+     "spread": {
+      "decode_tok_s": {
+       "max": 24.856,
+       "min": 24.856
+      },
+      "prefill_tok_s": {
+       "max": 1791.637,
+       "min": 1791.637
+      },
+      "tpot_ms": {
+       "max": 40.232,
+       "min": 40.232
+      },
+      "ttft_ms": {
+       "max": 1143.088,
+       "min": 1143.088
       }
      },
      "verified": true
@@ -9053,7 +11555,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -9213,6 +11715,192 @@
       "workspace_bytes": {
        "max": 1154104412,
        "min": 1154104412
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "vulkan",
+     "band": 0.003,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:45f29d5ff2e2428b6327f9149877aa347561e2d004d0198c7e68cae542ecd683",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 22.712,
+       "median": 22.7,
+       "min": 22.676,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 13424.0,
+       "median": 13396.144,
+       "min": 13386.608,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 1226981376,
+       "median": 1226981376,
+       "min": 1226981376,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 216780800,
+       "median": 216739840,
+       "min": 215126016,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 8101171200,
+       "median": 8101068800,
+       "min": 8099745792,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 223875072,
+       "median": 217677824,
+       "min": 216068096,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 9390125056,
+       "median": 9390125056,
+       "min": 9390125056,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 1309.296,
+       "median": 1282.168,
+       "min": 1270.442,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 162365440,
+       "median": 162103296,
+       "min": 160493568,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 61509632,
+       "median": 55574528,
+       "min": 55574528,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 44.1,
+       "median": 44.053,
+       "min": 44.03,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 6448.148,
+       "median": 6389.179,
+       "min": 6256.8,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 8044936192,
+       "median": 8044936192,
+       "min": 8044936192,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 74954860,
+       "median": 74954860,
+       "min": 74954860,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b",
+     "over_sweep": true,
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (Vulkan)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-poot-vulkan",
+     "spread": {
+      "decode_tok_s": {
+       "max": 22.7,
+       "min": 22.7
+      },
+      "energy_j": {
+       "max": 13396.144,
+       "min": 13396.144
+      },
+      "kv_bytes": {
+       "max": 1226981376,
+       "min": 1226981376
+      },
+      "load_rss_bytes": {
+       "max": 216739840,
+       "min": 216739840
+      },
+      "load_vram_bytes": {
+       "max": 8101068800,
+       "min": 8101068800
+      },
+      "peak_rss_bytes": {
+       "max": 217677824,
+       "min": 217677824
+      },
+      "peak_vram_bytes": {
+       "max": 9390125056,
+       "min": 9390125056
+      },
+      "prefill_tok_s": {
+       "max": 1282.168,
+       "min": 1282.168
+      },
+      "rss_anon_bytes": {
+       "max": 162103296,
+       "min": 162103296
+      },
+      "rss_file_bytes": {
+       "max": 55574528,
+       "min": 55574528
+      },
+      "staging_bytes": {
+       "max": 0,
+       "min": 0
+      },
+      "tpot_ms": {
+       "max": 44.053,
+       "min": 44.053
+      },
+      "ttft_ms": {
+       "max": 6389.179,
+       "min": 6389.179
+      },
+      "weights_bytes": {
+       "max": 8044936192,
+       "min": 8044936192
+      },
+      "workspace_bytes": {
+       "max": 74954860,
+       "min": 74954860
       }
      },
      "verified": true
@@ -9464,7 +12152,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -9513,6 +12201,81 @@
       "ttft_ms": {
        "max": 242.06,
        "min": 242.06
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "wgpu",
+     "band": 0.006,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:45f29d5ff2e2428b6327f9149877aa347561e2d004d0198c7e68cae542ecd683",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 24.599,
+       "median": 24.596,
+       "min": 24.546,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 601.254,
+       "median": 588.491,
+       "min": 587.432,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 40.74,
+       "median": 40.657,
+       "min": 40.652,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 217.898,
+       "median": 217.505,
+       "min": 212.889,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (wgpu)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-poot-wgpu",
+     "spread": {
+      "decode_tok_s": {
+       "max": 24.596,
+       "min": 24.596
+      },
+      "prefill_tok_s": {
+       "max": 588.491,
+       "min": 588.491
+      },
+      "tpot_ms": {
+       "max": 40.657,
+       "min": 40.657
+      },
+      "ttft_ms": {
+       "max": 217.505,
+       "min": 217.505
       }
      },
      "verified": true
@@ -9764,7 +12527,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -9813,6 +12576,81 @@
       "ttft_ms": {
        "max": 3090.982,
        "min": 3090.982
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "wgpu",
+     "band": 0.006,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:45f29d5ff2e2428b6327f9149877aa347561e2d004d0198c7e68cae542ecd683",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 23.772,
+       "median": 23.758,
+       "min": 23.717,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 757.144,
+       "median": 745.148,
+       "min": 740.98,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 42.164,
+       "median": 42.092,
+       "min": 42.066,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 2763.906,
+       "median": 2748.448,
+       "min": 2704.902,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (wgpu)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-poot-wgpu",
+     "spread": {
+      "decode_tok_s": {
+       "max": 23.758,
+       "min": 23.758
+      },
+      "prefill_tok_s": {
+       "max": 745.148,
+       "min": 745.148
+      },
+      "tpot_ms": {
+       "max": 42.092,
+       "min": 42.092
+      },
+      "ttft_ms": {
+       "max": 2748.448,
+       "min": 2748.448
       }
      },
      "verified": true
@@ -10337,7 +13175,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -10497,6 +13335,192 @@
       "workspace_bytes": {
        "max": 1149910108,
        "min": 1149910108
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "wgpu",
+     "band": 0.006,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:45f29d5ff2e2428b6327f9149877aa347561e2d004d0198c7e68cae542ecd683",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 21.852,
+       "median": 21.835,
+       "min": 21.794,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 21484.95,
+       "median": 21360.454,
+       "min": 21355.69,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 1226981376,
+       "median": 1226981376,
+       "min": 1226981376,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 228089856,
+       "median": 228065280,
+       "min": 226496512,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 10573811712,
+       "median": 10573811712,
+       "min": 10573811712,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 237928448,
+       "median": 168022016,
+       "min": 166440960,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 10481176576,
+       "median": 10481176576,
+       "min": 10481176576,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 584.353,
+       "median": 575.73,
+       "min": 573.742,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 117288960,
+       "median": 108122112,
+       "min": 106541056,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 120639488,
+       "median": 59899904,
+       "min": 59899904,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 25648,
+       "median": 25648,
+       "min": 25648,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 45.884,
+       "median": 45.797,
+       "min": 45.762,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 14278.201,
+       "median": 14228.891,
+       "min": 14018.926,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 8044936192,
+       "median": 8044936192,
+       "min": 8044936192,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 72857708,
+       "median": 72857708,
+       "min": 72857708,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b",
+     "over_sweep": true,
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (wgpu)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-poot-wgpu",
+     "spread": {
+      "decode_tok_s": {
+       "max": 21.835,
+       "min": 21.835
+      },
+      "energy_j": {
+       "max": 21360.454,
+       "min": 21360.454
+      },
+      "kv_bytes": {
+       "max": 1226981376,
+       "min": 1226981376
+      },
+      "load_rss_bytes": {
+       "max": 228065280,
+       "min": 228065280
+      },
+      "load_vram_bytes": {
+       "max": 10573811712,
+       "min": 10573811712
+      },
+      "peak_rss_bytes": {
+       "max": 168022016,
+       "min": 168022016
+      },
+      "peak_vram_bytes": {
+       "max": 10481176576,
+       "min": 10481176576
+      },
+      "prefill_tok_s": {
+       "max": 575.73,
+       "min": 575.73
+      },
+      "rss_anon_bytes": {
+       "max": 108122112,
+       "min": 108122112
+      },
+      "rss_file_bytes": {
+       "max": 59899904,
+       "min": 59899904
+      },
+      "staging_bytes": {
+       "max": 25648,
+       "min": 25648
+      },
+      "tpot_ms": {
+       "max": 45.797,
+       "min": 45.797
+      },
+      "ttft_ms": {
+       "max": 14228.891,
+       "min": 14228.891
+      },
+      "weights_bytes": {
+       "max": 8044936192,
+       "min": 8044936192
+      },
+      "workspace_bytes": {
+       "max": 72857708,
+       "min": 72857708
       }
      },
      "verified": true
@@ -11255,7 +14279,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -11304,6 +14328,81 @@
       "ttft_ms": {
        "max": 71.65,
        "min": 71.65
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "rocm",
+     "band": 0.004,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:a94fd97793e5a1224e9cea51bd26a4bec8e76889cf931770032408051e2844b6",
+      "compute_dtype": "f32",
+      "driver_version": "hsa 1.18 amdgcn-amd-amdhsa--gfx1151",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 71.475,
+       "median": 71.438,
+       "min": 71.364,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 2315.545,
+       "median": 2286.167,
+       "min": 2194.841,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 14.013,
+       "median": 13.998,
+       "min": 13.991,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 58.319,
+       "median": 55.989,
+       "min": 55.279,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b-q4km",
+     "precision": "q4_k",
+     "repeats": 5,
+     "series": "poot (ROCm)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-q4km-poot-rocm",
+     "spread": {
+      "decode_tok_s": {
+       "max": 71.438,
+       "min": 71.438
+      },
+      "prefill_tok_s": {
+       "max": 2286.167,
+       "min": 2286.167
+      },
+      "tpot_ms": {
+       "max": 13.998,
+       "min": 13.998
+      },
+      "ttft_ms": {
+       "max": 55.989,
+       "min": 55.989
       }
      },
      "verified": true
@@ -11480,7 +14579,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -11529,6 +14628,81 @@
       "ttft_ms": {
        "max": 1253.178,
        "min": 1253.178
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "rocm",
+     "band": 0.004,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:a94fd97793e5a1224e9cea51bd26a4bec8e76889cf931770032408051e2844b6",
+      "compute_dtype": "f32",
+      "driver_version": "hsa 1.18 amdgcn-amd-amdhsa--gfx1151",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 65.795,
+       "median": 65.75,
+       "min": 65.608,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 2402.676,
+       "median": 2391.247,
+       "min": 2358.147,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 15.242,
+       "median": 15.209,
+       "min": 15.199,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 868.479,
+       "median": 856.457,
+       "min": 852.383,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b-q4km",
+     "precision": "q4_k",
+     "repeats": 5,
+     "series": "poot (ROCm)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-q4km-poot-rocm",
+     "spread": {
+      "decode_tok_s": {
+       "max": 65.75,
+       "min": 65.75
+      },
+      "prefill_tok_s": {
+       "max": 2391.247,
+       "min": 2391.247
+      },
+      "tpot_ms": {
+       "max": 15.209,
+       "min": 15.209
+      },
+      "ttft_ms": {
+       "max": 856.457,
+       "min": 856.457
       }
      },
      "verified": true
@@ -11867,7 +15041,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -12027,6 +15201,192 @@
       "workspace_bytes": {
        "max": 1510938460,
        "min": 1510938460
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "rocm",
+     "band": 0.004,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:a94fd97793e5a1224e9cea51bd26a4bec8e76889cf931770032408051e2844b6",
+      "compute_dtype": "f32",
+      "driver_version": "hsa 1.18 amdgcn-amd-amdhsa--gfx1151",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 52.682,
+       "median": 52.632,
+       "min": 52.543,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 8680.977,
+       "median": 8603.308,
+       "min": 8555.912,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 1226981376,
+       "median": 1226981376,
+       "min": 1226981376,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 506322944,
+       "median": 505516032,
+       "min": 504791040,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 2885099520,
+       "median": 2883002368,
+       "min": 2882998272,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 514912256,
+       "median": 514818048,
+       "min": 514797568,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 4257148928,
+       "median": 4257128448,
+       "min": 4257124352,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 1866.081,
+       "median": 1856.372,
+       "min": 1844.318,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 415113216,
+       "median": 415109120,
+       "min": 415088640,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 32694272,
+       "median": 32600064,
+       "min": 32600064,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 19.032,
+       "median": 19.0,
+       "min": 18.982,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 4441.75,
+       "median": 4412.909,
+       "min": 4389.948,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 2491324916,
+       "median": 2491324916,
+       "min": 2491324916,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 62961444,
+       "median": 62961444,
+       "min": 62961444,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b-q4km",
+     "over_sweep": true,
+     "precision": "q4_k",
+     "repeats": 5,
+     "series": "poot (ROCm)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-q4km-poot-rocm",
+     "spread": {
+      "decode_tok_s": {
+       "max": 52.632,
+       "min": 52.632
+      },
+      "energy_j": {
+       "max": 8603.308,
+       "min": 8603.308
+      },
+      "kv_bytes": {
+       "max": 1226981376,
+       "min": 1226981376
+      },
+      "load_rss_bytes": {
+       "max": 505516032,
+       "min": 505516032
+      },
+      "load_vram_bytes": {
+       "max": 2883002368,
+       "min": 2883002368
+      },
+      "peak_rss_bytes": {
+       "max": 514818048,
+       "min": 514818048
+      },
+      "peak_vram_bytes": {
+       "max": 4257128448,
+       "min": 4257128448
+      },
+      "prefill_tok_s": {
+       "max": 1856.372,
+       "min": 1856.372
+      },
+      "rss_anon_bytes": {
+       "max": 415109120,
+       "min": 415109120
+      },
+      "rss_file_bytes": {
+       "max": 32600064,
+       "min": 32600064
+      },
+      "staging_bytes": {
+       "max": 0,
+       "min": 0
+      },
+      "tpot_ms": {
+       "max": 19.0,
+       "min": 19.0
+      },
+      "ttft_ms": {
+       "max": 4412.909,
+       "min": 4412.909
+      },
+      "weights_bytes": {
+       "max": 2491324916,
+       "min": 2491324916
+      },
+      "workspace_bytes": {
+       "max": 62961444,
+       "min": 62961444
       }
      },
      "verified": true
@@ -12203,7 +15563,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -12252,6 +15612,81 @@
       "ttft_ms": {
        "max": 142.859,
        "min": 142.859
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "vulkan",
+     "band": 0.015,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:a94fd97793e5a1224e9cea51bd26a4bec8e76889cf931770032408051e2844b6",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 72.346,
+       "median": 72.249,
+       "min": 71.93,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 1883.003,
+       "median": 1873.478,
+       "min": 1820.215,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 13.902,
+       "median": 13.841,
+       "min": 13.823,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 70.321,
+       "median": 68.322,
+       "min": 67.977,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b-q4km",
+     "precision": "q4_k",
+     "repeats": 5,
+     "series": "poot (Vulkan)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-q4km-poot-vulkan",
+     "spread": {
+      "decode_tok_s": {
+       "max": 72.249,
+       "min": 72.249
+      },
+      "prefill_tok_s": {
+       "max": 1873.478,
+       "min": 1873.478
+      },
+      "tpot_ms": {
+       "max": 13.841,
+       "min": 13.841
+      },
+      "ttft_ms": {
+       "max": 68.322,
+       "min": 68.322
       }
      },
      "verified": true
@@ -12428,7 +15863,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -12477,6 +15912,81 @@
       "ttft_ms": {
        "max": 2371.281,
        "min": 2371.281
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "vulkan",
+     "band": 0.015,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:a94fd97793e5a1224e9cea51bd26a4bec8e76889cf931770032408051e2844b6",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 66.459,
+       "median": 66.024,
+       "min": 65.675,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 1797.144,
+       "median": 1790.486,
+       "min": 1773.377,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 15.226,
+       "median": 15.146,
+       "min": 15.047,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 1154.859,
+       "median": 1143.823,
+       "min": 1139.586,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b-q4km",
+     "precision": "q4_k",
+     "repeats": 5,
+     "series": "poot (Vulkan)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-q4km-poot-vulkan",
+     "spread": {
+      "decode_tok_s": {
+       "max": 66.024,
+       "min": 66.024
+      },
+      "prefill_tok_s": {
+       "max": 1790.486,
+       "min": 1790.486
+      },
+      "tpot_ms": {
+       "max": 15.146,
+       "min": 15.146
+      },
+      "ttft_ms": {
+       "max": 1143.823,
+       "min": 1143.823
       }
      },
      "verified": true
@@ -12815,7 +16325,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -12975,6 +16485,192 @@
       "workspace_bytes": {
        "max": 1515076716,
        "min": 1515076716
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "vulkan",
+     "band": 0.015,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:a94fd97793e5a1224e9cea51bd26a4bec8e76889cf931770032408051e2844b6",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 53.185,
+       "median": 52.997,
+       "min": 52.904,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 10222.128,
+       "median": 10136.181,
+       "min": 10088.84,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 1226981376,
+       "median": 1226981376,
+       "min": 1226981376,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 189231104,
+       "median": 142524416,
+       "min": 142426112,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 2549010432,
+       "median": 2548854784,
+       "min": 2548690944,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 150618112,
+       "median": 150532096,
+       "min": 150134784,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 3838226432,
+       "median": 3838210048,
+       "min": 3838210048,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 1278.43,
+       "median": 1256.699,
+       "min": 1250.652,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 89563136,
+       "median": 89481216,
+       "min": 89083904,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 61054976,
+       "median": 61050880,
+       "min": 61050880,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 18.902,
+       "median": 18.869,
+       "min": 18.802,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 6550.185,
+       "median": 6518.663,
+       "min": 6407.858,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 2491324916,
+       "median": 2491324916,
+       "min": 2491324916,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 74955156,
+       "median": 74955156,
+       "min": 74955156,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b-q4km",
+     "over_sweep": true,
+     "precision": "q4_k",
+     "repeats": 5,
+     "series": "poot (Vulkan)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-q4km-poot-vulkan",
+     "spread": {
+      "decode_tok_s": {
+       "max": 52.997,
+       "min": 52.997
+      },
+      "energy_j": {
+       "max": 10136.181,
+       "min": 10136.181
+      },
+      "kv_bytes": {
+       "max": 1226981376,
+       "min": 1226981376
+      },
+      "load_rss_bytes": {
+       "max": 142524416,
+       "min": 142524416
+      },
+      "load_vram_bytes": {
+       "max": 2548854784,
+       "min": 2548854784
+      },
+      "peak_rss_bytes": {
+       "max": 150532096,
+       "min": 150532096
+      },
+      "peak_vram_bytes": {
+       "max": 3838210048,
+       "min": 3838210048
+      },
+      "prefill_tok_s": {
+       "max": 1256.699,
+       "min": 1256.699
+      },
+      "rss_anon_bytes": {
+       "max": 89481216,
+       "min": 89481216
+      },
+      "rss_file_bytes": {
+       "max": 61050880,
+       "min": 61050880
+      },
+      "staging_bytes": {
+       "max": 0,
+       "min": 0
+      },
+      "tpot_ms": {
+       "max": 18.869,
+       "min": 18.869
+      },
+      "ttft_ms": {
+       "max": 6518.663,
+       "min": 6518.663
+      },
+      "weights_bytes": {
+       "max": 2491324916,
+       "min": 2491324916
+      },
+      "workspace_bytes": {
+       "max": 74955156,
+       "min": 74955156
       }
      },
      "verified": true
@@ -13151,7 +16847,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -13200,6 +16896,81 @@
       "ttft_ms": {
        "max": 155.664,
        "min": 155.664
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "wgpu",
+     "band": 0.019,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:a94fd97793e5a1224e9cea51bd26a4bec8e76889cf931770032408051e2844b6",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 69.707,
+       "median": 68.952,
+       "min": 66.688,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 927.751,
+       "median": 926.153,
+       "min": 913.632,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 14.995,
+       "median": 14.503,
+       "min": 14.346,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 140.1,
+       "median": 138.206,
+       "min": 137.968,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b-q4km",
+     "precision": "q4_k",
+     "repeats": 5,
+     "series": "poot (wgpu)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-q4km-poot-wgpu",
+     "spread": {
+      "decode_tok_s": {
+       "max": 68.952,
+       "min": 68.952
+      },
+      "prefill_tok_s": {
+       "max": 926.153,
+       "min": 926.153
+      },
+      "tpot_ms": {
+       "max": 14.503,
+       "min": 14.503
+      },
+      "ttft_ms": {
+       "max": 138.206,
+       "min": 138.206
       }
      },
      "verified": true
@@ -13376,7 +17147,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -13425,6 +17196,81 @@
       "ttft_ms": {
        "max": 2476.522,
        "min": 2476.522
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "wgpu",
+     "band": 0.019,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:a94fd97793e5a1224e9cea51bd26a4bec8e76889cf931770032408051e2844b6",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 63.397,
+       "median": 61.748,
+       "min": 60.316,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 922.265,
+       "median": 914.66,
+       "min": 887.984,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 16.579,
+       "median": 16.195,
+       "min": 15.774,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 2306.347,
+       "median": 2239.084,
+       "min": 2220.62,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b-q4km",
+     "precision": "q4_k",
+     "repeats": 5,
+     "series": "poot (wgpu)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-q4km-poot-wgpu",
+     "spread": {
+      "decode_tok_s": {
+       "max": 61.748,
+       "min": 61.748
+      },
+      "prefill_tok_s": {
+       "max": 914.66,
+       "min": 914.66
+      },
+      "tpot_ms": {
+       "max": 16.195,
+       "min": 16.195
+      },
+      "ttft_ms": {
+       "max": 2239.084,
+       "min": 2239.084
       }
      },
      "verified": true
@@ -13763,7 +17609,7 @@
       "rustc_version": "rustc 1.101.0-nightly (ea137335b 2026-10-05)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -13923,6 +17769,192 @@
       "workspace_bytes": {
        "max": 1510882412,
        "min": 1510882412
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "wgpu",
+     "band": 0.019,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:a94fd97793e5a1224e9cea51bd26a4bec8e76889cf931770032408051e2844b6",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 50.248,
+       "median": 50.138,
+       "min": 50.09,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 16890.694,
+       "median": 16779.794,
+       "min": 16581.183,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 1226981376,
+       "median": 1226981376,
+       "min": 1226981376,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 147304448,
+       "median": 147292160,
+       "min": 147275776,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 2994065408,
+       "median": 2994065408,
+       "min": 2994065408,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 164270080,
+       "median": 164057088,
+       "min": 163733504,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 4119838720,
+       "median": 4119822336,
+       "min": 4119793664,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 638.807,
+       "median": 635.673,
+       "min": 609.877,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 98889728,
+       "median": 98676736,
+       "min": 98353152,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 65380352,
+       "median": 65380352,
+       "min": 65380352,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 25356,
+       "median": 25356,
+       "min": 25356,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 19.964,
+       "median": 19.945,
+       "min": 19.901,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 13432.22,
+       "median": 12887.125,
+       "min": 12823.902,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 2491324916,
+       "median": 2491324916,
+       "min": 2491324916,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 72858004,
+       "median": 72858004,
+       "min": 72858004,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b-q4km",
+     "over_sweep": true,
+     "precision": "q4_k",
+     "repeats": 5,
+     "series": "poot (wgpu)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen3-4b-q4km-poot-wgpu",
+     "spread": {
+      "decode_tok_s": {
+       "max": 50.138,
+       "min": 50.138
+      },
+      "energy_j": {
+       "max": 16779.794,
+       "min": 16779.794
+      },
+      "kv_bytes": {
+       "max": 1226981376,
+       "min": 1226981376
+      },
+      "load_rss_bytes": {
+       "max": 147292160,
+       "min": 147292160
+      },
+      "load_vram_bytes": {
+       "max": 2994065408,
+       "min": 2994065408
+      },
+      "peak_rss_bytes": {
+       "max": 164057088,
+       "min": 164057088
+      },
+      "peak_vram_bytes": {
+       "max": 4119822336,
+       "min": 4119822336
+      },
+      "prefill_tok_s": {
+       "max": 635.673,
+       "min": 635.673
+      },
+      "rss_anon_bytes": {
+       "max": 98676736,
+       "min": 98676736
+      },
+      "rss_file_bytes": {
+       "max": 65380352,
+       "min": 65380352
+      },
+      "staging_bytes": {
+       "max": 25356,
+       "min": 25356
+      },
+      "tpot_ms": {
+       "max": 19.945,
+       "min": 19.945
+      },
+      "ttft_ms": {
+       "max": 12887.125,
+       "min": 12887.125
+      },
+      "weights_bytes": {
+       "max": 2491324916,
+       "min": 2491324916
+      },
+      "workspace_bytes": {
+       "max": 72858004,
+       "min": 72858004
       }
      },
      "verified": true
@@ -14391,7 +18423,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -14451,6 +18483,81 @@
       "unverified": 0,
       "verified": 1
      },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:bc7103c37f5fe62afaa7d9c88724ba7cd2c199b03b15833fa215f1111c170e00",
+      "compute_dtype": "f32",
+      "driver_version": "hsa 1.18 amdgcn-amd-amdhsa--gfx1151",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 39.752,
+       "median": 39.725,
+       "min": 39.677,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 782.22,
+       "median": 780.813,
+       "min": 779.618,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 25.204,
+       "median": 25.173,
+       "min": 25.156,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 164.183,
+       "median": 163.932,
+       "min": 163.637,
+       "n": 5
+      }
+     },
+     "model": "qwen4-35b-a3b-q6",
+     "precision": "q6_k",
+     "repeats": 5,
+     "series": "poot (ROCm)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen4-35b-a3b-q6-poot-rocm",
+     "spread": {
+      "decode_tok_s": {
+       "max": 39.725,
+       "min": 39.725
+      },
+      "prefill_tok_s": {
+       "max": 780.813,
+       "min": 780.813
+      },
+      "tpot_ms": {
+       "max": 25.173,
+       "min": 25.173
+      },
+      "ttft_ms": {
+       "max": 163.932,
+       "min": 163.932
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "rocm",
+     "band": 0.002,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
      "date": "2026-12-18",
      "framework": "poot",
      "host_labels": [
@@ -14466,7 +18573,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -14631,6 +18738,192 @@
      "verified": true
     },
     {
+     "backend": "rocm",
+     "band": 0.002,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:bc7103c37f5fe62afaa7d9c88724ba7cd2c199b03b15833fa215f1111c170e00",
+      "compute_dtype": "f32",
+      "driver_version": "hsa 1.18 amdgcn-amd-amdhsa--gfx1151",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 38.422,
+       "median": 38.404,
+       "min": 38.387,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 13750.013,
+       "median": 12974.765,
+       "min": 12929.952,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 247243240,
+       "median": 247243240,
+       "min": 247243240,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 688021504,
+       "median": 679575552,
+       "min": 674390016,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 30110986240,
+       "median": 30110978048,
+       "min": 30110932992,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 704323584,
+       "median": 698580992,
+       "min": 689463296,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 30624370688,
+       "median": 30624366592,
+       "min": 30624329728,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 1000.892,
+       "median": 995.516,
+       "min": 990.678,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 599961600,
+       "median": 594219008,
+       "min": 585101312,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 37253120,
+       "median": 37253120,
+       "min": 37253120,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 26.051,
+       "median": 26.039,
+       "min": 26.027,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 8269.088,
+       "median": 8228.896,
+       "min": 8184.697,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 28984482948,
+       "median": 28984482948,
+       "min": 28984482948,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 295013668,
+       "median": 295013668,
+       "min": 295013668,
+       "n": 5
+      }
+     },
+     "model": "qwen4-35b-a3b-q6",
+     "over_sweep": true,
+     "precision": "q6_k",
+     "repeats": 5,
+     "series": "poot (ROCm)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen4-35b-a3b-q6-poot-rocm",
+     "spread": {
+      "decode_tok_s": {
+       "max": 38.404,
+       "min": 38.404
+      },
+      "energy_j": {
+       "max": 12974.765,
+       "min": 12974.765
+      },
+      "kv_bytes": {
+       "max": 247243240,
+       "min": 247243240
+      },
+      "load_rss_bytes": {
+       "max": 679575552,
+       "min": 679575552
+      },
+      "load_vram_bytes": {
+       "max": 30110978048,
+       "min": 30110978048
+      },
+      "peak_rss_bytes": {
+       "max": 698580992,
+       "min": 698580992
+      },
+      "peak_vram_bytes": {
+       "max": 30624366592,
+       "min": 30624366592
+      },
+      "prefill_tok_s": {
+       "max": 995.516,
+       "min": 995.516
+      },
+      "rss_anon_bytes": {
+       "max": 594219008,
+       "min": 594219008
+      },
+      "rss_file_bytes": {
+       "max": 37253120,
+       "min": 37253120
+      },
+      "staging_bytes": {
+       "max": 0,
+       "min": 0
+      },
+      "tpot_ms": {
+       "max": 26.039,
+       "min": 26.039
+      },
+      "ttft_ms": {
+       "max": 8228.896,
+       "min": 8228.896
+      },
+      "weights_bytes": {
+       "max": 28984482948,
+       "min": 28984482948
+      },
+      "workspace_bytes": {
+       "max": 295013668,
+       "min": 295013668
+      }
+     },
+     "verified": true
+    },
+    {
      "backend": "vulkan",
      "band": 0.011,
      "cells": {
@@ -14652,7 +18945,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -14707,6 +19000,81 @@
     },
     {
      "backend": "vulkan",
+     "band": 0.018,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:bc7103c37f5fe62afaa7d9c88724ba7cd2c199b03b15833fa215f1111c170e00",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 47.813,
+       "median": 47.801,
+       "min": 47.404,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 610.932,
+       "median": 600.611,
+       "min": 587.05,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 21.095,
+       "median": 20.92,
+       "min": 20.915,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 218.039,
+       "median": 213.116,
+       "min": 209.516,
+       "n": 5
+      }
+     },
+     "model": "qwen4-35b-a3b-q6",
+     "precision": "q6_k",
+     "repeats": 5,
+     "series": "poot (Vulkan)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen4-35b-a3b-q6-poot-vulkan",
+     "spread": {
+      "decode_tok_s": {
+       "max": 47.801,
+       "min": 47.801
+      },
+      "prefill_tok_s": {
+       "max": 600.611,
+       "min": 600.611
+      },
+      "tpot_ms": {
+       "max": 20.92,
+       "min": 20.92
+      },
+      "ttft_ms": {
+       "max": 213.116,
+       "min": 213.116
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "vulkan",
      "band": 0.011,
      "cells": {
       "unverified": 0,
@@ -14727,7 +19095,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -14892,6 +19260,192 @@
      "verified": true
     },
     {
+     "backend": "vulkan",
+     "band": 0.018,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:bc7103c37f5fe62afaa7d9c88724ba7cd2c199b03b15833fa215f1111c170e00",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 45.574,
+       "median": 45.462,
+       "min": 45.238,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 13437.655,
+       "median": 13309.458,
+       "min": 13221.024,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 247243240,
+       "median": 247243240,
+       "min": 247243240,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 326672384,
+       "median": 309354496,
+       "min": 306720768,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 29105885184,
+       "median": 29105684480,
+       "min": 29105676288,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 349339648,
+       "median": 347537408,
+       "min": 344289280,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 29684957184,
+       "median": 29682831360,
+       "min": 29682806784,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 834.05,
+       "median": 830.931,
+       "min": 828.53,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 282787840,
+       "median": 280985600,
+       "min": 277737472,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 66551808,
+       "median": 66551808,
+       "min": 66551808,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 22.106,
+       "median": 21.997,
+       "min": 21.942,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 9887.393,
+       "median": 9858.824,
+       "min": 9821.951,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 28984482948,
+       "median": 28984482948,
+       "min": 28984482948,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 298950156,
+       "median": 298950156,
+       "min": 298950156,
+       "n": 5
+      }
+     },
+     "model": "qwen4-35b-a3b-q6",
+     "over_sweep": true,
+     "precision": "q6_k",
+     "repeats": 5,
+     "series": "poot (Vulkan)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen4-35b-a3b-q6-poot-vulkan",
+     "spread": {
+      "decode_tok_s": {
+       "max": 45.462,
+       "min": 45.462
+      },
+      "energy_j": {
+       "max": 13309.458,
+       "min": 13309.458
+      },
+      "kv_bytes": {
+       "max": 247243240,
+       "min": 247243240
+      },
+      "load_rss_bytes": {
+       "max": 309354496,
+       "min": 309354496
+      },
+      "load_vram_bytes": {
+       "max": 29105684480,
+       "min": 29105684480
+      },
+      "peak_rss_bytes": {
+       "max": 347537408,
+       "min": 347537408
+      },
+      "peak_vram_bytes": {
+       "max": 29682831360,
+       "min": 29682831360
+      },
+      "prefill_tok_s": {
+       "max": 830.931,
+       "min": 830.931
+      },
+      "rss_anon_bytes": {
+       "max": 280985600,
+       "min": 280985600
+      },
+      "rss_file_bytes": {
+       "max": 66551808,
+       "min": 66551808
+      },
+      "staging_bytes": {
+       "max": 0,
+       "min": 0
+      },
+      "tpot_ms": {
+       "max": 21.997,
+       "min": 21.997
+      },
+      "ttft_ms": {
+       "max": 9858.824,
+       "min": 9858.824
+      },
+      "weights_bytes": {
+       "max": 28984482948,
+       "min": 28984482948
+      },
+      "workspace_bytes": {
+       "max": 298950156,
+       "min": 298950156
+      }
+     },
+     "verified": true
+    },
+    {
      "backend": "wgpu",
      "band": 0.017,
      "cells": {
@@ -14913,7 +19467,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -14968,6 +19522,81 @@
     },
     {
      "backend": "wgpu",
+     "band": 0.011,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:bc7103c37f5fe62afaa7d9c88724ba7cd2c199b03b15833fa215f1111c170e00",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 32.745,
+       "median": 32.62,
+       "min": 32.23,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 249.718,
+       "median": 247.937,
+       "min": 246.07,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 31.027,
+       "median": 30.656,
+       "min": 30.539,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 520.177,
+       "median": 516.26,
+       "min": 512.578,
+       "n": 5
+      }
+     },
+     "model": "qwen4-35b-a3b-q6",
+     "precision": "q6_k",
+     "repeats": 5,
+     "series": "poot (wgpu)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen4-35b-a3b-q6-poot-wgpu",
+     "spread": {
+      "decode_tok_s": {
+       "max": 32.62,
+       "min": 32.62
+      },
+      "prefill_tok_s": {
+       "max": 247.937,
+       "min": 247.937
+      },
+      "tpot_ms": {
+       "max": 30.656,
+       "min": 30.656
+      },
+      "ttft_ms": {
+       "max": 516.26,
+       "min": 516.26
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "wgpu",
      "band": 0.017,
      "cells": {
       "unverified": 0,
@@ -14988,7 +19617,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -15151,6 +19780,192 @@
       }
      },
      "verified": true
+    },
+    {
+     "backend": "wgpu",
+     "band": 0.011,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:bc7103c37f5fe62afaa7d9c88724ba7cd2c199b03b15833fa215f1111c170e00",
+      "compute_dtype": "f32",
+      "driver_version": "radv Mesa 26.3.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 29.46,
+       "median": 29.314,
+       "min": 28.978,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 20341.904,
+       "median": 20180.559,
+       "min": 20082.219,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 247243240,
+       "median": 247243240,
+       "min": 247243240,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 318210048,
+       "median": 316776448,
+       "min": 314662912,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 29346938880,
+       "median": 29279830016,
+       "min": 29279830016,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 383967232,
+       "median": 376848384,
+       "min": 374558720,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 29739675648,
+       "median": 29739638784,
+       "min": 29739458560,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 507.218,
+       "median": 496.478,
+       "min": 489.979,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 313417728,
+       "median": 306298880,
+       "min": 304054272,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 70549504,
+       "median": 70549504,
+       "min": 70504448,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 154488,
+       "median": 154488,
+       "min": 154488,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 34.509,
+       "median": 34.113,
+       "min": 33.944,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 16719.074,
+       "median": 16500.215,
+       "min": 16150.846,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 28984482948,
+       "median": 28984482948,
+       "min": 28984482948,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 279927612,
+       "median": 279927612,
+       "min": 279927612,
+       "n": 5
+      }
+     },
+     "model": "qwen4-35b-a3b-q6",
+     "over_sweep": true,
+     "precision": "q6_k",
+     "repeats": 5,
+     "series": "poot (wgpu)",
+     "set": "2026-12-21-strix-halo-ec265c456-qwen4-35b-a3b-q6-poot-wgpu",
+     "spread": {
+      "decode_tok_s": {
+       "max": 29.314,
+       "min": 29.314
+      },
+      "energy_j": {
+       "max": 20180.559,
+       "min": 20180.559
+      },
+      "kv_bytes": {
+       "max": 247243240,
+       "min": 247243240
+      },
+      "load_rss_bytes": {
+       "max": 316776448,
+       "min": 316776448
+      },
+      "load_vram_bytes": {
+       "max": 29279830016,
+       "min": 29279830016
+      },
+      "peak_rss_bytes": {
+       "max": 376848384,
+       "min": 376848384
+      },
+      "peak_vram_bytes": {
+       "max": 29739638784,
+       "min": 29739638784
+      },
+      "prefill_tok_s": {
+       "max": 496.478,
+       "min": 496.478
+      },
+      "rss_anon_bytes": {
+       "max": 306298880,
+       "min": 306298880
+      },
+      "rss_file_bytes": {
+       "max": 70549504,
+       "min": 70549504
+      },
+      "staging_bytes": {
+       "max": 154488,
+       "min": 154488
+      },
+      "tpot_ms": {
+       "max": 34.113,
+       "min": 34.113
+      },
+      "ttft_ms": {
+       "max": 16500.215,
+       "min": 16500.215
+      },
+      "weights_bytes": {
+       "max": 28984482948,
+       "min": 28984482948
+      },
+      "workspace_bytes": {
+       "max": 279927612,
+       "min": 279927612
+      }
+     },
+     "verified": true
     }
    ]
   },
@@ -15234,6 +20049,12 @@
      "driver": "595.91.07",
      "kernel": "6.8.0-147-generic",
      "label": "AMD EPYC 9555 64-Core Processor"
+    },
+    {
+     "cpu": "Intel(R) Xeon(R) 6952P",
+     "driver": "595.91.07",
+     "kernel": "6.8.0-147-generic",
+     "label": "Intel(R) Xeon(R) 6952P"
     },
     {
      "cpu": "AMD EPYC 9355P 32-Core Processor",
@@ -16497,7 +21318,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -16546,6 +21367,81 @@
       "ttft_ms": {
        "max": 29.397,
        "min": 29.397
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.018,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "Intel(R) Xeon(R) 6952P"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:428e1b08875358e77c6ea94dbbac24c0ddc0f7dd68b1f869ee66ac611c86d250",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 193.592,
+       "median": 193.202,
+       "min": 192.06,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 4611.74,
+       "median": 4605.076,
+       "min": 4591.19,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 5.207,
+       "median": 5.176,
+       "min": 5.166,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 27.879,
+       "median": 27.795,
+       "min": 27.755,
+       "n": 5
+      }
+     },
+     "model": "gpt-oss-20b",
+     "precision": "e2m1row32",
+     "repeats": 5,
+     "series": "poot (PTX)",
+     "set": "2026-12-21-rtx-pro-6000-blackwell-gpt-oss-20b-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 193.202,
+       "min": 193.202
+      },
+      "prefill_tok_s": {
+       "max": 4605.076,
+       "min": 4605.076
+      },
+      "tpot_ms": {
+       "max": 5.176,
+       "min": 5.176
+      },
+      "ttft_ms": {
+       "max": 27.795,
+       "min": 27.795
       }
      },
      "verified": true
@@ -16647,7 +21543,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -16696,6 +21592,81 @@
       "ttft_ms": {
        "max": 235.645,
        "min": 235.645
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.018,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "Intel(R) Xeon(R) 6952P"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:428e1b08875358e77c6ea94dbbac24c0ddc0f7dd68b1f869ee66ac611c86d250",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 188.477,
+       "median": 187.929,
+       "min": 187.33,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 12051.625,
+       "median": 11966.782,
+       "min": 11783.721,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 5.338,
+       "median": 5.321,
+       "min": 5.306,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 173.799,
+       "median": 171.14,
+       "min": 169.936,
+       "n": 5
+      }
+     },
+     "model": "gpt-oss-20b",
+     "precision": "e2m1row32",
+     "repeats": 5,
+     "series": "poot (PTX)",
+     "set": "2026-12-21-rtx-pro-6000-blackwell-gpt-oss-20b-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 187.929,
+       "min": 187.929
+      },
+      "prefill_tok_s": {
+       "max": 11966.782,
+       "min": 11966.782
+      },
+      "tpot_ms": {
+       "max": 5.321,
+       "min": 5.321
+      },
+      "ttft_ms": {
+       "max": 171.14,
+       "min": 171.14
       }
      },
      "verified": true
@@ -16908,7 +21879,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -17068,6 +22039,192 @@
       "workspace_bytes": {
        "max": 149541980,
        "min": 149541980
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.018,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "Intel(R) Xeon(R) 6952P"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:428e1b08875358e77c6ea94dbbac24c0ddc0f7dd68b1f869ee66ac611c86d250",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 182.16,
+       "median": 181.899,
+       "min": 180.907,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 12843.534,
+       "median": 10047.266,
+       "min": 9857.548,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 408944640,
+       "median": 408944640,
+       "min": 408944640,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 1216294912,
+       "median": 1202036736,
+       "min": 1201872896,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 13442940928,
+       "median": 13442940928,
+       "min": 13442940928,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 1262403584,
+       "median": 1202876416,
+       "min": 1202700288,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 14063697920,
+       "median": 14063697920,
+       "min": 14063697920,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 11815.794,
+       "median": 11744.173,
+       "min": 11699.247,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 266547200,
+       "median": 245944320,
+       "min": 245768192,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 721268736,
+       "median": 680108032,
+       "min": 680108032,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 5.528,
+       "median": 5.498,
+       "min": 5.49,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 700.216,
+       "median": 697.537,
+       "min": 693.309,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 12602998272,
+       "median": 12602998272,
+       "min": 12602998272,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 149503324,
+       "median": 149503324,
+       "min": 149503324,
+       "n": 5
+      }
+     },
+     "model": "gpt-oss-20b",
+     "over_sweep": true,
+     "precision": "e2m1row32",
+     "repeats": 5,
+     "series": "poot (PTX)",
+     "set": "2026-12-21-rtx-pro-6000-blackwell-gpt-oss-20b-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 181.899,
+       "min": 181.899
+      },
+      "energy_j": {
+       "max": 10047.266,
+       "min": 10047.266
+      },
+      "kv_bytes": {
+       "max": 408944640,
+       "min": 408944640
+      },
+      "load_rss_bytes": {
+       "max": 1202036736,
+       "min": 1202036736
+      },
+      "load_vram_bytes": {
+       "max": 13442940928,
+       "min": 13442940928
+      },
+      "peak_rss_bytes": {
+       "max": 1202876416,
+       "min": 1202876416
+      },
+      "peak_vram_bytes": {
+       "max": 14063697920,
+       "min": 14063697920
+      },
+      "prefill_tok_s": {
+       "max": 11744.173,
+       "min": 11744.173
+      },
+      "rss_anon_bytes": {
+       "max": 245944320,
+       "min": 245944320
+      },
+      "rss_file_bytes": {
+       "max": 680108032,
+       "min": 680108032
+      },
+      "staging_bytes": {
+       "max": 0,
+       "min": 0
+      },
+      "tpot_ms": {
+       "max": 5.498,
+       "min": 5.498
+      },
+      "ttft_ms": {
+       "max": 697.537,
+       "min": 697.537
+      },
+      "weights_bytes": {
+       "max": 12602998272,
+       "min": 12602998272
+      },
+      "workspace_bytes": {
+       "max": 149503324,
+       "min": 149503324
       }
      },
      "verified": true
@@ -19160,7 +24317,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -19209,6 +24366,81 @@
       "ttft_ms": {
        "max": 4.256,
        "min": 4.256
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.017,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "Intel(R) Xeon(R) 6952P"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:657f40994c742ac285bcb84d1dd97f72a054b5e9ea370833ad6a8f78fefab5d6",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 670.181,
+       "median": 669.946,
+       "min": 660.641,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 30880.02,
+       "median": 30831.546,
+       "min": 30644.362,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 1.514,
+       "median": 1.493,
+       "min": 1.492,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 4.177,
+       "median": 4.152,
+       "min": 4.145,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (PTX)",
+     "set": "2026-12-21-rtx-pro-6000-blackwell-qwen3-0.6b-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 669.946,
+       "min": 669.946
+      },
+      "prefill_tok_s": {
+       "max": 30831.546,
+       "min": 30831.546
+      },
+      "tpot_ms": {
+       "max": 1.493,
+       "min": 1.493
+      },
+      "ttft_ms": {
+       "max": 4.152,
+       "min": 4.152
       }
      },
      "verified": true
@@ -19685,7 +24917,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -19734,6 +24966,81 @@
       "ttft_ms": {
        "max": 25.428,
        "min": 25.428
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.017,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "Intel(R) Xeon(R) 6952P"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:657f40994c742ac285bcb84d1dd97f72a054b5e9ea370833ad6a8f78fefab5d6",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 588.812,
+       "median": 587.709,
+       "min": 578.516,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 83173.13,
+       "median": 83038.266,
+       "min": 79762.405,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 1.729,
+       "median": 1.702,
+       "min": 1.698,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 25.676,
+       "median": 24.663,
+       "min": 24.623,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (PTX)",
+     "set": "2026-12-21-rtx-pro-6000-blackwell-qwen3-0.6b-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 587.709,
+       "min": 587.709
+      },
+      "prefill_tok_s": {
+       "max": 83038.266,
+       "min": 83038.266
+      },
+      "tpot_ms": {
+       "max": 1.702,
+       "min": 1.702
+      },
+      "ttft_ms": {
+       "max": 24.663,
+       "min": 24.663
       }
      },
      "verified": true
@@ -20696,7 +26003,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -20856,6 +26163,192 @@
       "workspace_bytes": {
        "max": 99581160,
        "min": 99581160
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.017,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "Intel(R) Xeon(R) 6952P"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:657f40994c742ac285bcb84d1dd97f72a054b5e9ea370833ad6a8f78fefab5d6",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 448.421,
+       "median": 447.271,
+       "min": 446.979,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 3697.946,
+       "median": 2643.469,
+       "min": 2509.516,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 954204160,
+       "median": 954204160,
+       "min": 954204160,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 482594816,
+       "median": 468598784,
+       "min": 468414464,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 1816330240,
+       "median": 1816330240,
+       "min": 1814233088,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 542056448,
+       "median": 473751552,
+       "min": 473559040,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 3520659456,
+       "median": 2946695168,
+       "min": 2946695168,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 68784.393,
+       "median": 68320.419,
+       "min": 67793.558,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 144027648,
+       "median": 114888704,
+       "min": 114696192,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 123887616,
+       "median": 82042880,
+       "min": 82038784,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 2.237,
+       "median": 2.236,
+       "min": 2.23,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 120.837,
+       "median": 119.906,
+       "min": 119.097,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 1192099840,
+       "median": 1192099840,
+       "min": 1192099840,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 99577064,
+       "median": 99577064,
+       "min": 99577064,
+       "n": 5
+      }
+     },
+     "model": "qwen3-0.6b",
+     "over_sweep": true,
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (PTX)",
+     "set": "2026-12-21-rtx-pro-6000-blackwell-qwen3-0.6b-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 447.271,
+       "min": 447.271
+      },
+      "energy_j": {
+       "max": 2643.469,
+       "min": 2643.469
+      },
+      "kv_bytes": {
+       "max": 954204160,
+       "min": 954204160
+      },
+      "load_rss_bytes": {
+       "max": 468598784,
+       "min": 468598784
+      },
+      "load_vram_bytes": {
+       "max": 1816330240,
+       "min": 1816330240
+      },
+      "peak_rss_bytes": {
+       "max": 473751552,
+       "min": 473751552
+      },
+      "peak_vram_bytes": {
+       "max": 2946695168,
+       "min": 2946695168
+      },
+      "prefill_tok_s": {
+       "max": 68320.419,
+       "min": 68320.419
+      },
+      "rss_anon_bytes": {
+       "max": 114888704,
+       "min": 114888704
+      },
+      "rss_file_bytes": {
+       "max": 82042880,
+       "min": 82042880
+      },
+      "staging_bytes": {
+       "max": 0,
+       "min": 0
+      },
+      "tpot_ms": {
+       "max": 2.236,
+       "min": 2.236
+      },
+      "ttft_ms": {
+       "max": 119.906,
+       "min": 119.906
+      },
+      "weights_bytes": {
+       "max": 1192099840,
+       "min": 1192099840
+      },
+      "workspace_bytes": {
+       "max": 99577064,
+       "min": 99577064
       }
      },
      "verified": true
@@ -24931,7 +30424,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -24980,6 +30473,81 @@
       "ttft_ms": {
        "max": 15.16,
        "min": 15.16
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.0,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "Intel(R) Xeon(R) 6952P"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:45f29d5ff2e2428b6327f9149877aa347561e2d004d0198c7e68cae542ecd683",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 152.573,
+       "median": 152.49,
+       "min": 152.013,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 8938.328,
+       "median": 8932.559,
+       "min": 8919.524,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 6.578,
+       "median": 6.558,
+       "min": 6.554,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 14.351,
+       "median": 14.33,
+       "min": 14.32,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (PTX)",
+     "set": "2026-12-21-rtx-pro-6000-blackwell-qwen3-4b-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 152.49,
+       "min": 152.49
+      },
+      "prefill_tok_s": {
+       "max": 8932.559,
+       "min": 8932.559
+      },
+      "tpot_ms": {
+       "max": 6.558,
+       "min": 6.558
+      },
+      "ttft_ms": {
+       "max": 14.33,
+       "min": 14.33
       }
      },
      "verified": true
@@ -25306,7 +30874,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -25355,6 +30923,81 @@
       "ttft_ms": {
        "max": 104.092,
        "min": 104.092
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.0,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "Intel(R) Xeon(R) 6952P"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:45f29d5ff2e2428b6327f9149877aa347561e2d004d0198c7e68cae542ecd683",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 145.747,
+       "median": 145.74,
+       "min": 145.006,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 21561.328,
+       "median": 21217.23,
+       "min": 21209.197,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 6.896,
+       "median": 6.862,
+       "min": 6.861,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 96.562,
+       "median": 96.525,
+       "min": 94.985,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b",
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (PTX)",
+     "set": "2026-12-21-rtx-pro-6000-blackwell-qwen3-4b-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 145.74,
+       "min": 145.74
+      },
+      "prefill_tok_s": {
+       "max": 21217.23,
+       "min": 21217.23
+      },
+      "tpot_ms": {
+       "max": 6.862,
+       "min": 6.862
+      },
+      "ttft_ms": {
+       "max": 96.525,
+       "min": 96.525
       }
      },
      "verified": true
@@ -26005,7 +31648,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -26165,6 +31808,192 @@
       "workspace_bytes": {
        "max": 108166076,
        "min": 108166076
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.0,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "Intel(R) Xeon(R) 6952P"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:45f29d5ff2e2428b6327f9149877aa347561e2d004d0198c7e68cae542ecd683",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 133.632,
+       "median": 133.584,
+       "min": 133.385,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 10498.49,
+       "median": 9333.451,
+       "min": 9284.467,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 1226833920,
+       "median": 1226833920,
+       "min": 1226833920,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 504172544,
+       "median": 489881600,
+       "min": 489877504,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 8816623616,
+       "median": 8816623616,
+       "min": 8816623616,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 555474944,
+       "median": 540516352,
+       "min": 540508160,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 10244784128,
+       "median": 10244784128,
+       "min": 10244784128,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 19152.068,
+       "median": 19144.857,
+       "min": 19144.142,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 183357440,
+       "median": 181665792,
+       "min": 181657600,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 123473920,
+       "median": 82096128,
+       "min": 82067456,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 7.497,
+       "median": 7.486,
+       "min": 7.483,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 427.912,
+       "median": 427.896,
+       "min": 427.734,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 8044936192,
+       "median": 8044936192,
+       "min": 8044936192,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 108161980,
+       "median": 108161980,
+       "min": 108161980,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b",
+     "over_sweep": true,
+     "precision": "bf16",
+     "repeats": 5,
+     "series": "poot (PTX)",
+     "set": "2026-12-21-rtx-pro-6000-blackwell-qwen3-4b-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 133.584,
+       "min": 133.584
+      },
+      "energy_j": {
+       "max": 9333.451,
+       "min": 9333.451
+      },
+      "kv_bytes": {
+       "max": 1226833920,
+       "min": 1226833920
+      },
+      "load_rss_bytes": {
+       "max": 489881600,
+       "min": 489881600
+      },
+      "load_vram_bytes": {
+       "max": 8816623616,
+       "min": 8816623616
+      },
+      "peak_rss_bytes": {
+       "max": 540516352,
+       "min": 540516352
+      },
+      "peak_vram_bytes": {
+       "max": 10244784128,
+       "min": 10244784128
+      },
+      "prefill_tok_s": {
+       "max": 19144.857,
+       "min": 19144.857
+      },
+      "rss_anon_bytes": {
+       "max": 181665792,
+       "min": 181665792
+      },
+      "rss_file_bytes": {
+       "max": 82096128,
+       "min": 82096128
+      },
+      "staging_bytes": {
+       "max": 0,
+       "min": 0
+      },
+      "tpot_ms": {
+       "max": 7.486,
+       "min": 7.486
+      },
+      "ttft_ms": {
+       "max": 427.896,
+       "min": 427.896
+      },
+      "weights_bytes": {
+       "max": 8044936192,
+       "min": 8044936192
+      },
+      "workspace_bytes": {
+       "max": 108161980,
+       "min": 108161980
       }
      },
      "verified": true
@@ -28453,7 +34282,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -28502,6 +34331,81 @@
       "ttft_ms": {
        "max": 16.952,
        "min": 16.952
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.005,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "Intel(R) Xeon(R) 6952P"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:a94fd97793e5a1224e9cea51bd26a4bec8e76889cf931770032408051e2844b6",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 295.997,
+       "median": 295.651,
+       "min": 295.275,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 8322.486,
+       "median": 8313.164,
+       "min": 8311.152,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 3.387,
+       "median": 3.382,
+       "min": 3.378,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 15.401,
+       "median": 15.397,
+       "min": 15.38,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b-q4km",
+     "precision": "q4_k",
+     "repeats": 5,
+     "series": "poot (PTX)",
+     "set": "2026-12-21-rtx-pro-6000-blackwell-qwen3-4b-q4km-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 295.651,
+       "min": 295.651
+      },
+      "prefill_tok_s": {
+       "max": 8313.164,
+       "min": 8313.164
+      },
+      "tpot_ms": {
+       "max": 3.382,
+       "min": 3.382
+      },
+      "ttft_ms": {
+       "max": 15.397,
+       "min": 15.397
       }
      },
      "verified": true
@@ -28828,7 +34732,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 2048,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -28877,6 +34781,81 @@
       "ttft_ms": {
        "max": 124.173,
        "min": 124.173
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.005,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "Intel(R) Xeon(R) 6952P"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:a94fd97793e5a1224e9cea51bd26a4bec8e76889cf931770032408051e2844b6",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 2048,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 274.633,
+       "median": 273.217,
+       "min": 272.603,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 18095.451,
+       "median": 18093.899,
+       "min": 17797.783,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 3.668,
+       "median": 3.66,
+       "min": 3.641,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 115.071,
+       "median": 113.187,
+       "min": 113.178,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b-q4km",
+     "precision": "q4_k",
+     "repeats": 5,
+     "series": "poot (PTX)",
+     "set": "2026-12-21-rtx-pro-6000-blackwell-qwen3-4b-q4km-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 273.217,
+       "min": 273.217
+      },
+      "prefill_tok_s": {
+       "max": 18093.899,
+       "min": 18093.899
+      },
+      "tpot_ms": {
+       "max": 3.66,
+       "min": 3.66
+      },
+      "ttft_ms": {
+       "max": 113.187,
+       "min": 113.187
       }
      },
      "verified": true
@@ -29527,7 +35506,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -29687,6 +35666,192 @@
       "workspace_bytes": {
        "max": 108165940,
        "min": 108165940
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.005,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "Intel(R) Xeon(R) 6952P"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:a94fd97793e5a1224e9cea51bd26a4bec8e76889cf931770032408051e2844b6",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 236.008,
+       "median": 235.017,
+       "min": 234.768,
+       "n": 5
+      },
+      "energy_j": {
+       "max": 9306.418,
+       "median": 7578.259,
+       "min": 7532.572,
+       "n": 5
+      },
+      "kv_bytes": {
+       "max": 1226833920,
+       "median": 1226833920,
+       "min": 1226833920,
+       "n": 5
+      },
+      "load_rss_bytes": {
+       "max": 480157696,
+       "median": 457162752,
+       "min": 457064448,
+       "n": 5
+      },
+      "load_vram_bytes": {
+       "max": 3301113856,
+       "median": 3301113856,
+       "min": 3301113856,
+       "n": 5
+      },
+      "peak_rss_bytes": {
+       "max": 542101504,
+       "median": 481071104,
+       "min": 478429184,
+       "n": 5
+      },
+      "peak_vram_bytes": {
+       "max": 4729274368,
+       "median": 4729274368,
+       "min": 4729274368,
+       "n": 5
+      },
+      "prefill_tok_s": {
+       "max": 16271.639,
+       "median": 16268.393,
+       "min": 16265.704,
+       "n": 5
+      },
+      "rss_anon_bytes": {
+       "max": 136978432,
+       "median": 116625408,
+       "min": 113983488,
+       "n": 5
+      },
+      "rss_file_bytes": {
+       "max": 128626688,
+       "median": 87699456,
+       "min": 87621632,
+       "n": 5
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0,
+       "min": 0,
+       "n": 5
+      },
+      "tpot_ms": {
+       "max": 4.26,
+       "median": 4.255,
+       "min": 4.237,
+       "n": 5
+      },
+      "ttft_ms": {
+       "max": 503.636,
+       "median": 503.553,
+       "min": 503.453,
+       "n": 5
+      },
+      "weights_bytes": {
+       "max": 2491324916,
+       "median": 2491324916,
+       "min": 2491324916,
+       "n": 5
+      },
+      "workspace_bytes": {
+       "max": 108161844,
+       "median": 108161844,
+       "min": 108161844,
+       "n": 5
+      }
+     },
+     "model": "qwen3-4b-q4km",
+     "over_sweep": true,
+     "precision": "q4_k",
+     "repeats": 5,
+     "series": "poot (PTX)",
+     "set": "2026-12-21-rtx-pro-6000-blackwell-qwen3-4b-q4km-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 235.017,
+       "min": 235.017
+      },
+      "energy_j": {
+       "max": 7578.259,
+       "min": 7578.259
+      },
+      "kv_bytes": {
+       "max": 1226833920,
+       "min": 1226833920
+      },
+      "load_rss_bytes": {
+       "max": 457162752,
+       "min": 457162752
+      },
+      "load_vram_bytes": {
+       "max": 3301113856,
+       "min": 3301113856
+      },
+      "peak_rss_bytes": {
+       "max": 481071104,
+       "min": 481071104
+      },
+      "peak_vram_bytes": {
+       "max": 4729274368,
+       "min": 4729274368
+      },
+      "prefill_tok_s": {
+       "max": 16268.393,
+       "min": 16268.393
+      },
+      "rss_anon_bytes": {
+       "max": 116625408,
+       "min": 116625408
+      },
+      "rss_file_bytes": {
+       "max": 87699456,
+       "min": 87699456
+      },
+      "staging_bytes": {
+       "max": 0,
+       "min": 0
+      },
+      "tpot_ms": {
+       "max": 4.255,
+       "min": 4.255
+      },
+      "ttft_ms": {
+       "max": 503.553,
+       "min": 503.553
+      },
+      "weights_bytes": {
+       "max": 2491324916,
+       "min": 2491324916
+      },
+      "workspace_bytes": {
+       "max": 108161844,
+       "min": 108161844
       }
      },
      "verified": true
@@ -30084,7 +36249,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 128,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -30133,6 +36298,81 @@
       "ttft_ms": {
        "max": 48.796,
        "min": 48.796
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.076,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "Intel(R) Xeon(R) 6952P"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:bc7103c37f5fe62afaa7d9c88724ba7cd2c199b03b15833fa215f1111c170e00",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 128,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 123.566,
+       "median": 119.442,
+       "min": 118.505,
+       "n": 10
+      },
+      "prefill_tok_s": {
+       "max": 2755.099,
+       "median": 2674.915,
+       "min": 2628.329,
+       "n": 10
+      },
+      "tpot_ms": {
+       "max": 8.438,
+       "median": 8.372,
+       "min": 8.093,
+       "n": 10
+      },
+      "ttft_ms": {
+       "max": 48.7,
+       "median": 47.861,
+       "min": 46.459,
+       "n": 10
+      }
+     },
+     "model": "qwen4-35b-a3b-q6",
+     "precision": "q6_k",
+     "repeats": 10,
+     "series": "poot (PTX)",
+     "set": "2026-12-21-rtx-pro-6000-blackwell-qwen4-35b-a3b-q6-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 119.442,
+       "min": 119.442
+      },
+      "prefill_tok_s": {
+       "max": 2674.915,
+       "min": 2674.915
+      },
+      "tpot_ms": {
+       "max": 8.372,
+       "min": 8.372
+      },
+      "ttft_ms": {
+       "max": 47.861,
+       "min": 47.861
       }
      },
      "verified": true
@@ -30531,7 +36771,7 @@
       "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
      },
      "isl": 8192,
-     "latest": true,
+     "latest": false,
      "memory_scope": "inference",
      "metrics": {
       "decode_tok_s": {
@@ -30691,6 +36931,192 @@
       "workspace_bytes": {
        "max": 371729772,
        "min": 371729772
+      }
+     },
+     "verified": true
+    },
+    {
+     "backend": "ptx",
+     "band": 0.076,
+     "cells": {
+      "unverified": 0,
+      "verified": 1
+     },
+     "date": "2026-12-21",
+     "framework": "poot",
+     "host_labels": [
+      "Intel(R) Xeon(R) 6952P"
+     ],
+     "hosts": 1,
+     "identity": {
+      "adapter": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "build_sha": "ec265c4565533bb2f938afe1869a2299369d016d",
+      "checkpoint_digest": "blake3:bc7103c37f5fe62afaa7d9c88724ba7cd2c199b03b15833fa215f1111c170e00",
+      "compute_dtype": "f32",
+      "driver_version": "cuda 13.2",
+      "rustc_version": "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)"
+     },
+     "isl": 8192,
+     "latest": true,
+     "memory_scope": "inference",
+     "metrics": {
+      "decode_tok_s": {
+       "max": 120.935,
+       "median": 116.701,
+       "min": 114.877,
+       "n": 10
+      },
+      "energy_j": {
+       "max": 30421.308,
+       "median": 23330.122,
+       "min": 22189.765,
+       "n": 10
+      },
+      "kv_bytes": {
+       "max": 247222760,
+       "median": 247222760.0,
+       "min": 247222760,
+       "n": 10
+      },
+      "load_rss_bytes": {
+       "max": 643018752,
+       "median": 633118720.0,
+       "min": 629260288,
+       "n": 10
+      },
+      "load_vram_bytes": {
+       "max": 30532632576,
+       "median": 30532632576.0,
+       "min": 30532632576,
+       "n": 10
+      },
+      "peak_rss_bytes": {
+       "max": 734932992,
+       "median": 692244480.0,
+       "min": 689901568,
+       "n": 10
+      },
+      "peak_vram_bytes": {
+       "max": 31044337664,
+       "median": 31044337664.0,
+       "min": 31044337664,
+       "n": 10
+      },
+      "prefill_tok_s": {
+       "max": 6232.86,
+       "median": 6138.297,
+       "min": 5654.205,
+       "n": 10
+      },
+      "rss_anon_bytes": {
+       "max": 342548480,
+       "median": 321622016.0,
+       "min": 319270912,
+       "n": 10
+      },
+      "rss_file_bytes": {
+       "max": 135577600,
+       "median": 93892608.0,
+       "min": 93892608,
+       "n": 10
+      },
+      "staging_bytes": {
+       "max": 0,
+       "median": 0.0,
+       "min": 0,
+       "n": 10
+      },
+      "tpot_ms": {
+       "max": 8.705,
+       "median": 8.569,
+       "min": 8.269,
+       "n": 10
+      },
+      "ttft_ms": {
+       "max": 1448.833,
+       "median": 1334.572,
+       "min": 1314.324,
+       "n": 10
+      },
+      "weights_bytes": {
+       "max": 28984482948,
+       "median": 28984482948.0,
+       "min": 28984482948,
+       "n": 10
+      },
+      "workspace_bytes": {
+       "max": 294763824,
+       "median": 294763824.0,
+       "min": 294763824,
+       "n": 10
+      }
+     },
+     "model": "qwen4-35b-a3b-q6",
+     "over_sweep": true,
+     "precision": "q6_k",
+     "repeats": 10,
+     "series": "poot (PTX)",
+     "set": "2026-12-21-rtx-pro-6000-blackwell-qwen4-35b-a3b-q6-poot",
+     "spread": {
+      "decode_tok_s": {
+       "max": 116.701,
+       "min": 116.701
+      },
+      "energy_j": {
+       "max": 23330.122,
+       "min": 23330.122
+      },
+      "kv_bytes": {
+       "max": 247222760.0,
+       "min": 247222760.0
+      },
+      "load_rss_bytes": {
+       "max": 633118720.0,
+       "min": 633118720.0
+      },
+      "load_vram_bytes": {
+       "max": 30532632576.0,
+       "min": 30532632576.0
+      },
+      "peak_rss_bytes": {
+       "max": 692244480.0,
+       "min": 692244480.0
+      },
+      "peak_vram_bytes": {
+       "max": 31044337664.0,
+       "min": 31044337664.0
+      },
+      "prefill_tok_s": {
+       "max": 6138.297,
+       "min": 6138.297
+      },
+      "rss_anon_bytes": {
+       "max": 321622016.0,
+       "min": 321622016.0
+      },
+      "rss_file_bytes": {
+       "max": 93892608.0,
+       "min": 93892608.0
+      },
+      "staging_bytes": {
+       "max": 0.0,
+       "min": 0.0
+      },
+      "tpot_ms": {
+       "max": 8.569,
+       "min": 8.569
+      },
+      "ttft_ms": {
+       "max": 1334.572,
+       "min": 1334.572
+      },
+      "weights_bytes": {
+       "max": 28984482948.0,
+       "min": 28984482948.0
+      },
+      "workspace_bytes": {
+       "max": 294763824.0,
+       "min": 294763824.0
       }
      },
      "verified": true

@@ -44,26 +44,29 @@ class ChangedClaimTests(unittest.TestCase):
         self.assertTrue(any(f.startswith(claim) for f in fails), fails)
 
     def test_a_changed_decode_bound_fails(self):
-        self.assert_red(stated("from 1.04x", "from 1.05x"), "decode-low")
-        self.assert_red(stated("to 1.8x slower", "to 1.9x slower"), "decode-high")
+        self.assert_red(stated("in 28 of 42 cells, up to 1.5x", "in 27 of 42 cells, up to 1.5x"), "decode-behind-cells")
+        self.assert_red(stated("up to 1.5x slower", "up to 1.6x slower"), "decode-high")
+        self.assert_red(stated("ahead in 14 cells", "ahead in 15 cells"), "decode-ahead-cells")
+        self.assert_red(stated("down to 0.95x", "down to 0.96x"), "decode-low")
 
     def test_a_changed_first_token_count_or_max_fails(self):
-        self.assert_red(stated("in 32 of 42", "in 31 of 42"), "first-token-behind-cells")
-        self.assert_red(stated("in 32 of 42", "in 32 of 41"), "first-token-cells")
-        self.assert_red(stated("up to 3.5x slower", "up to 3.6x slower"), "first-token-max")
+        self.assert_red(stated("in 20 of 42", "in 19 of 42"), "first-token-behind-cells")
+        self.assert_red(stated("in 20 of 42", "in 20 of 41"), "first-token-cells")
+        self.assert_red(stated("up to 2.0x slower", "up to 2.1x slower"), "first-token-max")
 
     def test_a_changed_gap_number_fails_even_though_it_was_declared(self):
-        gap = {"first-token-max": {"claim": "first-token-max", "stated": "2.1", "derived": "3.5"}}
-        fails = failures(stated("up to 3.5x slower", "up to 4.0x slower"), gaps=gap)
+        gap = {"first-token-max": {"claim": "first-token-max", "stated": "1.5", "derived": "2.0"}}
+        fails = failures(stated("up to 2.0x slower", "up to 2.5x slower"), gaps=gap)
         self.assertTrue(any("review the entry" in f for f in fails), fails)
 
     def test_the_gap_fails_when_the_prose_is_fixed_to_the_data(self):
-        gap = {"first-token-max": {"claim": "first-token-max", "stated": "2.1", "derived": "3.5"}}
+        gap = {"first-token-max": {"claim": "first-token-max", "stated": "1.5", "derived": "2.0"}}
         fails = failures(LIMITATIONS, gaps=gap)
         self.assertTrue(any("delete the entry" in f for f in fails), fails)
 
     def test_a_changed_memory_or_grid_number_fails(self):
-        self.assert_red(stated("up to 1.3x", "up to 1.4x"), "memory-max")
+        self.assert_red(stated("up to 1.02x", "up to 1.05x"), "memory-max")
+        self.assert_red(stated("lower in 11 of 14 cells", "lower in 10 of 14 cells"), "memory-lower-cells")
         self.assert_red(stated("two machines", "three machines"), "grid-machines")
         self.assert_red(stated("five models", "four models"), "grid-models")
 
@@ -105,8 +108,10 @@ class PageSectionTests(unittest.TestCase):
             {
                 "works-grid-machines",
                 "works-grid-models",
-                "building-decode-behind-everywhere",
+                "building-decode-ahead",
+                "building-decode-behind",
                 "building-vram-lower",
+                "building-vram-max",
                 "building-first-token-ahead",
                 "building-rss-lower-everywhere",
                 "building-grid-machines",

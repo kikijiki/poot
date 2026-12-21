@@ -60,21 +60,21 @@ describe("committed benchmark summary", () => {
     expect(summary.pairs).toBe(42);
     expect(summary.overall).not.toBeNull();
     expect(summary.overall!.decode.count).toBe(42);
-    expect(summary.overall!.decode.behindCount).toBe(42);
-    expect(summary.overall!.decode.aheadCount).toBe(0);
-    expect(formatRatio(summary.overall!.decode.min)).toBe("1.04x");
-    expect(summary.overall!.decode.max).toBeCloseTo(1.8254, 3);
+    expect(summary.overall!.decode.behindCount).toBe(28);
+    expect(summary.overall!.decode.aheadCount).toBe(14);
+    expect(formatRatio(summary.overall!.decode.min)).toBe("0.95x");
+    expect(summary.overall!.decode.max).toBeCloseTo(1.5448, 3);
 
     expect(summary.overall!.ttft.count).toBe(42);
-    expect(summary.overall!.ttft.aheadCount).toBe(10);
-    expect(summary.overall!.ttft.behindCount).toBe(32);
+    expect(summary.overall!.ttft.aheadCount).toBe(22);
+    expect(summary.overall!.ttft.behindCount).toBe(20);
     expect(formatRatio(summary.overall!.ttft.min)).toBe("0.25x");
-    expect(summary.overall!.ttft.max).toBeCloseTo(3.4512, 3);
+    expect(summary.overall!.ttft.max).toBeCloseTo(1.9998, 3);
 
     expect(summary.overall!.vram).not.toBeNull();
     expect(summary.overall!.vram!.count).toBe(14);
-    expect(summary.overall!.vram!.aheadCount).toBe(4);
-    expect(summary.overall!.vram!.max).toBeCloseTo(1.3495, 3);
+    expect(summary.overall!.vram!.aheadCount).toBe(11);
+    expect(summary.overall!.vram!.max).toBeCloseTo(1.0152, 3);
 
     expect(summary.overall!.rss).not.toBeNull();
     expect(summary.overall!.rss!.count).toBe(14);
@@ -87,25 +87,30 @@ describe("committed benchmark summary", () => {
     expect(summary.backends.map((b) => b.label)).toEqual(["Vulkan", "ROCm", "PTX / CUDA"]);
     for (const b of summary.backends) {
       expect(b.pairs).toBe(14);
-      expect(b.decode.behindCount).toBe(14);
     }
 
     const cuda = summary.backends.find((b) => b.key === "cuda")!;
-    expect(cuda.ttft.aheadCount).toBe(5);
-    expect(cuda.ttft.behindCount).toBe(9);
+    expect(cuda.decode.aheadCount).toBe(2);
+    expect(cuda.decode.behindCount).toBe(12);
+    expect(cuda.ttft.aheadCount).toBe(7);
+    expect(cuda.ttft.behindCount).toBe(7);
     expect(cuda.vram!.aheadCount).toBe(4);
     expect(cuda.vram!.count).toBe(5);
 
     const rocm = summary.backends.find((b) => b.key === "rocm")!;
-    expect(rocm.ttft.aheadCount).toBe(5);
-    expect(rocm.ttft.behindCount).toBe(9);
-    expect(rocm.vram!.aheadCount).toBe(0);
+    expect(rocm.decode.aheadCount).toBe(10);
+    expect(rocm.decode.behindCount).toBe(4);
+    expect(rocm.ttft.aheadCount).toBe(8);
+    expect(rocm.ttft.behindCount).toBe(6);
+    expect(rocm.vram!.aheadCount).toBe(3);
     expect(rocm.vram!.count).toBe(5);
 
     const vulkan = summary.backends.find((b) => b.key === "vulkan")!;
-    expect(vulkan.ttft.aheadCount).toBe(0);
-    expect(vulkan.ttft.behindCount).toBe(14);
-    expect(vulkan.vram!.aheadCount).toBe(0);
+    expect(vulkan.decode.aheadCount).toBe(2);
+    expect(vulkan.decode.behindCount).toBe(12);
+    expect(vulkan.ttft.aheadCount).toBe(7);
+    expect(vulkan.ttft.behindCount).toBe(7);
+    expect(vulkan.vram!.aheadCount).toBe(4);
     expect(vulkan.vram!.count).toBe(4);
   });
 

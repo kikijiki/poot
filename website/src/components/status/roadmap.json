@@ -386,7 +386,7 @@
       "col": "building",
       "scopeTag": "PTX / ROCm / Vulkan",
       "title": "Performance: decode, prefill and memory",
-      "line": "Behind llama.cpp on the same backend on decode everywhere; ahead of it on first token on qwen4-35b-a3b-q6 and the small qwen3 models; GPU memory lower on the RTX PRO 6000 PTX qwen3 and gpt-oss-20b rows and higher elsewhere; host memory lower everywhere.",
+      "line": "Ahead of llama.cpp on the same backend on decode in 14 of 42 cells and behind in 28; ahead on first token in 22 of 42 cells across all three backend pairs; GPU memory lower in 11 of 14 cells (within 1.02x elsewhere); host memory lower everywhere.",
       "doc": "/docs/performance"
     },
     {

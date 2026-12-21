@@ -167,11 +167,15 @@ def _name(c):
 
 
 def claim_decode(m, cs, performance):
+    behind = [c for c in cs if c.decode_ratio > 1]
+    ahead = [c for c in cs if c.decode_ratio < 1]
     low, high = min(cs, key=lambda c: c.decode_ratio), max(cs, key=lambda c: c.decode_ratio)
     return [
-        Check("decode-every-pair-behind", "every pair", "every pair" if low.decode_ratio > 1 else f"{_name(low)} is ahead", low.decode_ratio > 1, f"min decode ratio {low.decode_ratio:.4f} > 1"),
-        _number("decode-low", m[1], low.decode_ratio, f"min decode ratio over {len(cs)} cells: {_name(low)}"),
-        _number("decode-high", m[2], high.decode_ratio, f"max decode ratio over {len(cs)} cells: {_name(high)}"),
+        _count("decode-behind-cells", m[1], len(behind), f"cells with decode ratio above 1, of {len(cs)}"),
+        _count("decode-cells", m[2], len(cs), "paired cells"),
+        _number("decode-high", m[3], high.decode_ratio, f"max decode ratio over {len(cs)} cells: {_name(high)}"),
+        _count("decode-ahead-cells", m[4], len(ahead), f"cells with decode ratio below 1, of {len(cs)}"),
+        _number("decode-low", m[5], low.decode_ratio, f"min decode ratio over {len(cs)} cells: {_name(low)}"),
     ]
 
 
@@ -185,10 +189,12 @@ def claim_first_token(m, cs, performance):
     ]
 
 
-AHEAD_MODELS = {"qwen3-0.6b", "qwen3-4b", "qwen3-4b-q4km", "qwen4-35b-a3b-q6"}
-AHEAD_ON = {("nvidia-rtx-pro-6000-blackwell", "cuda"), ("amd-radeon-8060s-graphics", "rocm")}
-VRAM_LOWER_MODELS = {"gpt-oss-20b", "qwen3-0.6b", "qwen3-4b", "qwen3-4b-q4km"}
-VRAM_LOWER_ON = {("nvidia-rtx-pro-6000-blackwell", "cuda")}
+AHEAD_MODELS = {"gpt-oss-20b", "qwen3-0.6b", "qwen3-4b", "qwen3-4b-q4km", "qwen4-35b-a3b-q6"}
+AHEAD_ON = {
+    ("nvidia-rtx-pro-6000-blackwell", "cuda"),
+    ("amd-radeon-8060s-graphics", "rocm"),
+    ("amd-radeon-8060s-graphics", "vulkan"),
+}
 
 
 def claim_ahead(m, cs, performance):
@@ -197,13 +203,30 @@ def claim_ahead(m, cs, performance):
     models = {c.model for c in ahead}
     ok = where == AHEAD_ON and models == AHEAD_MODELS
     derived = f"ahead on {sorted(where)} models {sorted(models)}"
-    return [Check("first-token-ahead", "qwen4-35b-a3b-q6 (RTX PRO 6000 PTX) and small qwen3 rows on RTX PRO 6000 PTX and Strix Halo ROCm only", derived, ok, f"{len(ahead)} cells with first-token ratio below 1: " + "; ".join(_name(c) for c in ahead))]
+    return [
+        _count("first-token-ahead-cells", m[1], len(ahead), f"cells with first-token ratio below 1, of {len(cs)}"),
+        _count("first-token-ahead-total", m[2], len(cs), "paired cells"),
+        _word_count("first-token-ahead-pairs", m[3], len(where), f"backend pairs with first-token ratio below 1: {sorted(where)}"),
+        _word_count("first-token-ahead-models", m[4], len(models), f"models with first-token ratio below 1: {sorted(models)}"),
+        Check(
+            "first-token-ahead",
+            "all three backend pairs (RTX PRO 6000 PTX, Strix Halo ROCm and Strix Halo Vulkan) and all five models",
+            derived,
+            ok,
+            f"{len(ahead)} cells with first-token ratio below 1: " + "; ".join(_name(c) for c in ahead),
+        ),
+    ]
 
 
 def claim_memory(m, cs, performance):
     rows = [c for c in cs if c.vram_ratio is not None and c.memory_scope == "inference"]
+    lower = [c for c in rows if c.vram_ratio < 1]
     worst = _worst(rows, lambda c: c.vram_ratio)
-    return [_number("memory-max", m[1], worst.vram_ratio, f"max peak-VRAM ratio over {len(rows)} cells with both recorded: {_name(worst)}")]
+    return [
+        _number("memory-max", m[1], worst.vram_ratio, f"max peak-VRAM ratio over {len(rows)} cells with both recorded: {_name(worst)}"),
+        _count("memory-lower-cells", m[2], len(lower), f"inference VRAM cells below 1, of {len(rows)}"),
+        _count("memory-cells", m[3], len(rows), "inference VRAM cells with both recorded"),
+    ]
 
 
 def _grid_counts(prefix, m, performance):
@@ -227,45 +250,25 @@ def claim_building_grid(m, cs, performance):
 
 
 def claim_building_summary(m, cs, performance):
-    low_decode = min(cs, key=lambda c: c.decode_ratio)
+    dec_ahead = [c for c in cs if c.decode_ratio < 1]
+    dec_behind = [c for c in cs if c.decode_ratio > 1]
+    ttft_ahead = [c for c in cs if c.ttft_ratio < 1]
+    ttft_where = {(c.hardware, c.pair) for c in ttft_ahead}
     vram_rows = [c for c in cs if c.vram_ratio is not None and c.memory_scope == "inference"]
     lower_vram = [c for c in vram_rows if c.vram_ratio < 1]
-    higher_vram = [c for c in vram_rows if c.vram_ratio > 1]
-    lower_vram_where = {(c.hardware, c.pair) for c in lower_vram}
-    lower_vram_models = {c.model for c in lower_vram}
-    vram_ok = (
-        bool(lower_vram)
-        and bool(higher_vram)
-        and lower_vram_where == VRAM_LOWER_ON
-        and lower_vram_models == VRAM_LOWER_MODELS
-    )
+    worst_vram = _worst(vram_rows, lambda c: c.vram_ratio)
     rss_rows = [c for c in cs if c.rss_ratio is not None and c.memory_scope == "inference"]
     high_rss = max(rss_rows, key=lambda c: c.rss_ratio)
-    ahead = [c for c in cs if c.ttft_ratio < 1]
-    ahead_models = {c.model for c in ahead}
     return [
-        Check(
-            "building-decode-behind-everywhere",
-            "behind everywhere",
-            "behind everywhere" if low_decode.decode_ratio > 1 else f"{_name(low_decode)} is ahead",
-            low_decode.decode_ratio > 1,
-            f"min decode ratio over {len(cs)} cells: {low_decode.decode_ratio:.4f} ({_name(low_decode)})",
-        ),
-        Check(
-            "building-vram-lower",
-            "lower on RTX PRO 6000 PTX qwen3 and gpt-oss-20b rows and higher elsewhere",
-            f"lower on {sorted(lower_vram_where)} models {sorted(lower_vram_models)}, higher on {len(higher_vram)} of {len(vram_rows)}",
-            vram_ok,
-            f"{len(lower_vram)} of {len(vram_rows)} inference VRAM cells below 1: "
-            + "; ".join(f"{_name(c)} ({c.vram_ratio:.4f}x)" for c in lower_vram),
-        ),
-        Check(
-            "building-first-token-ahead",
-            "ahead on qwen4-35b-a3b-q6 and small qwen3 models only",
-            f"ahead on models {sorted(ahead_models)}",
-            bool(ahead) and ahead_models == AHEAD_MODELS,
-            f"{len(ahead)} cells with first-token ratio below 1: models {sorted(ahead_models)}",
-        ),
+        _count("building-decode-ahead", m[1], len(dec_ahead), f"cells with decode ratio below 1, of {len(cs)}"),
+        _count("building-decode-cells", m[2], len(cs), "paired cells"),
+        _count("building-decode-behind", m[3], len(dec_behind), f"cells with decode ratio above 1, of {len(cs)}"),
+        _count("building-first-token-ahead", m[4], len(ttft_ahead), f"cells with first-token ratio below 1, of {len(cs)}"),
+        _count("building-first-token-cells", m[5], len(cs), "paired cells"),
+        _word_count("building-first-token-pairs", m[6], len(ttft_where), f"backend pairs with first-token ratio below 1: {sorted(ttft_where)}"),
+        _count("building-vram-lower", m[7], len(lower_vram), f"inference VRAM cells below 1, of {len(vram_rows)}"),
+        _count("building-vram-cells", m[8], len(vram_rows), "inference VRAM cells with both recorded"),
+        _number("building-vram-max", m[9], worst_vram.vram_ratio, f"max peak-VRAM ratio over {len(vram_rows)} cells: {_name(worst_vram)}"),
         Check(
             "building-rss-lower-everywhere",
             "lower everywhere",
@@ -278,10 +281,10 @@ def claim_building_summary(m, cs, performance):
 
 # (limitation line pattern, derivation). The pattern's groups are the stated numbers.
 CLAIMS = [
-    (re.compile(r"^Behind llama\.cpp on the same backend on decode in every pair, from (\d+\.\d+)x to (\d+\.\d+)x slower\.$"), claim_decode),
+    (re.compile(r"^Behind llama\.cpp on the same backend on decode in (\d+) of (\d+) cells, up to (\d+\.\d+)x slower \(ahead in (\d+) cells, down to (\d+\.\d+)x\)\.$"), claim_decode),
     (re.compile(r"^Behind on first token in (\d+) of (\d+) cells, up to (\d+\.\d+)x slower\.$"), claim_first_token),
-    (re.compile(r"^Ahead of llama\.cpp on first token on qwen4-35b-a3b-q6 \(RTX PRO 6000 PTX\) and the small qwen3 rows \(RTX PRO 6000 PTX, Strix Halo ROCm\); never against a different backend\.$"), claim_ahead),
-    (re.compile(r"^Holds up to (\d+\.\d+)x the GPU memory of llama\.cpp at inference\.$"), claim_memory),
+    (re.compile(r"^Ahead of llama\.cpp on first token in (\d+) of (\d+) cells across all (\w+) backend pairs \(RTX PRO 6000 PTX, Strix Halo ROCm and Strix Halo Vulkan\) and all (\w+) models; never against a different backend\.$"), claim_ahead),
+    (re.compile(r"^Holds up to (\d+\.\d+)x the GPU memory of llama\.cpp at inference \(lower in (\d+) of (\d+) cells\)\.$"), claim_memory),
     (re.compile(r"^The benchmark grid is (\w+) machines and (\w+) models, with llama\.cpp as the reference\.$"), claim_grid),
 ]
 
@@ -297,9 +300,9 @@ SECTION_CLAIMS = {
         (
             re.compile(
                 r"^\*\*\[Performance: decode, prefill and memory\]\(/docs/performance\)\*\* - "
-                r"Behind llama\.cpp on the same backend on decode everywhere; "
-                r"ahead of it on first token on qwen4-35b-a3b-q6 and the small qwen3 models; "
-                r"GPU memory lower on the RTX PRO 6000 PTX qwen3 and gpt-oss-20b rows and higher elsewhere; "
+                r"Ahead of llama\.cpp on the same backend on decode in (\d+) of (\d+) cells and behind in (\d+); "
+                r"ahead on first token in (\d+) of (\d+) cells across all (\w+) backend pairs; "
+                r"GPU memory lower in (\d+) of (\d+) cells \(within (\d+\.\d+)x elsewhere\); "
                 r"host memory lower everywhere\.$"
             ),
             claim_building_summary,
