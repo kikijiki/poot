@@ -7,23 +7,35 @@ export const MS: Unit = { suffix: "ms", scale: 1, digits: 1 };
 export const GIB: Unit = { suffix: "GiB", scale: 1 / 2 ** 30, digits: 2 };
 export const JOULE: Unit = { suffix: "J", scale: 1, digits: 0 };
 
-// The charts of the page, in order. A chart is drawn only when every hardware entry has data for its metric (see commonMetrics).
-// A `wholeRun` metric (memory peaks, energy) is one value per run, not per input length: it is one bar per series, with no input
-// axis. End-to-end time exists only for the 128-token runs (see perf_page.py).
-export const CHART_METRICS: { key: PointMetric; title: string; wholeRun?: true }[] = [
+export type ChartMetricDef = {
+  key: PointMetric;
+  title: string;
+  wholeRun?: true;
+};
+
+// The 4 speed and latency metrics rendered across side-by-side backend columns,
+// switchable globally between Bars (default) and Lines views.
+export const SPEED_METRICS: readonly ChartMetricDef[] = [
   { key: "decode_tok_s", title: "Decode tok/s" },
   { key: "prefill_tok_s", title: "Prefill tok/s" },
   { key: "ttft_ms", title: "Time to first token" },
   { key: "e2e_ms", title: "End-to-end (128 tokens)" },
-  { key: "peak_rss_bytes", title: "Host memory (RSS) at inference", wholeRun: true },
+];
+
+// The compact Memory & Energy whole-run metrics rendered at the bottom of the page.
+// Engine-reported GPU weights (weights_bytes) are intentionally excluded from rendered charts.
+export const FOOTPRINT_METRICS: readonly ChartMetricDef[] = [
   { key: "peak_vram_bytes", title: "GPU memory at inference", wholeRun: true },
-  { key: "weights_bytes", title: "GPU weights (engine-reported)", wholeRun: true },
-  { key: "kv_bytes", title: "GPU KV cache and state (engine-reported)", wholeRun: true },
-  { key: "workspace_bytes", title: "GPU workspace (engine-reported)", wholeRun: true },
+  { key: "peak_rss_bytes", title: "Host memory (RSS) at inference", wholeRun: true },
+  { key: "kv_bytes", title: "GPU KV cache and state", wholeRun: true },
+  { key: "workspace_bytes", title: "GPU workspace", wholeRun: true },
   { key: "energy_j", title: "Energy (whole run)", wholeRun: true },
 ];
 
-// The whole-run memory metrics: peaks measured after the load and warmup.
+// All rendered chart metrics of the page, in order. A metric is drawn only when every
+// hardware entry has data for it (see commonMetrics).
+export const CHART_METRICS: ChartMetricDef[] = [...SPEED_METRICS, ...FOOTPRINT_METRICS];
+
 // The charts of the serve section, over the number of requests in flight: aggregate throughput, then what each request waited.
 export const SERVE_CHARTS: { key: PointMetric; title: string }[] = [
   { key: "output_tok_s", title: "Aggregate output tok/s" },
@@ -35,7 +47,7 @@ export const MEMORY_METRICS: PointMetric[] = ["peak_rss_bytes", "peak_vram_bytes
 
 export type MetricInfo = { key: PointMetric; label: string; unit: Unit; higherIsBetter: boolean };
 
-// Every measured quantity, for table columns and tooltips.
+// Every measured quantity, for tooltips and labels.
 export const POINT_METRICS: MetricInfo[] = [
   { key: "decode_tok_s", label: "Decode", unit: TOK_S, higherIsBetter: true },
   { key: "output_tok_s", label: "Aggregate output", unit: TOK_S, higherIsBetter: true },
@@ -67,6 +79,33 @@ export function num(value: number, unit: Unit): string {
   return v >= 1000 ? Math.round(v).toLocaleString("en-US") : v.toFixed(unit.digits);
 }
 
+// Human-readable duration for bar readouts and tooltips: switches from ms to s at 1000 ms.
+export function formatDurationHuman(ms: number): string {
+  if (!Number.isFinite(ms)) return "n/a";
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+  if (ms >= 100) return `${Math.round(ms)} ms`;
+  return `${ms.toFixed(1)} ms`;
+}
+
+// Compact duration for axis ticks and range bounds.
+export function formatDurationCompact(ms: number): string {
+  if (!Number.isFinite(ms)) return "n/a";
+  if (ms === 0) return "0";
+  if (ms >= 1000) {
+    const s = ms / 1000;
+    return `${Number.isInteger(s) ? String(s) : s.toFixed(1)} s`;
+  }
+  if (ms >= 100) return `${Math.round(ms)} ms`;
+  return `${ms.toFixed(1)} ms`;
+}
+
+// Crisp single-value readout for horizontal bars.
+export function formatBarValue(value: number, metric: PointMetric): string {
+  const unit = metricInfo(metric).unit;
+  if (unit === MS) return formatDurationHuman(value);
+  return `${num(value, unit)} ${unit.suffix}`;
+}
+
 export function range(stat: { min: number; max: number }, unit: Unit): string {
   return `${num(stat.min, unit)} to ${num(stat.max, unit)}`;
 }
@@ -75,31 +114,65 @@ export function hostCount(hosts: number): string {
   return `${hosts} ${hosts === 1 ? "host" : "hosts"}`;
 }
 
-// A series is a framework on one backend. Its colour is fixed by that pair alone, the same on every hardware, model and column,
-// never by position or by which series are on screen. Slot n is --series-n of performance.module.css.
-export const SERIES_SLOTS: Readonly<Record<string, number>> = {
-  "poot ptx": 1,
-  "poot rocm": 2,
-  "poot vulkan": 3,
-  "poot wgpu": 4,
-  "llamacpp cuda": 5,
-  "llamacpp vulkan": 6,
-  "candle cuda": 7,
-  "transformers cuda": 8,
-  "llamacpp rocm": 9,
+// One consistent color token per framework across every backend, hardware, and model.
+// Backends are separated into their own columns, so framework colors never vary by backend.
+export const FRAMEWORK_COLORS: Readonly<Record<string, string>> = {
+  poot: "var(--color-poot)",
+  llamacpp: "var(--color-llamacpp)",
+  candle: "var(--color-candle)",
+  transformers: "var(--color-transformers)",
 };
 
-// The slot of a pair that has no entry above: neutral, so a new pair is visibly unassigned instead of borrowing another's colour.
-const UNASSIGNED_SLOT = 10;
+const UNASSIGNED_COLOR = "var(--color-other)";
 
-// poot is compared with llama.cpp only on the same backend API: these are the pairs. The legend and the charts keep a pair's two
+export const FRAMEWORK_LABELS: Readonly<Record<string, string>> = {
+  poot: "poot",
+  llamacpp: "llama.cpp",
+  candle: "candle",
+  transformers: "transformers",
+};
+
+const FRAMEWORK_ORDER = ["poot", "llamacpp", "candle", "transformers"];
+
+export function seriesFramework(id: string): string {
+  const sep = id.indexOf(" ");
+  return sep < 0 ? id : id.slice(0, sep);
+}
+
+export function seriesBackend(id: string): string {
+  const sep = id.indexOf(" ");
+  return sep < 0 ? "" : id.slice(sep + 1);
+}
+
+export function frameworkLabel(framework: string): string {
+  return FRAMEWORK_LABELS[framework] ?? framework;
+}
+
+export function engineShortName(id: string): string {
+  return frameworkLabel(seriesFramework(id));
+}
+
+export function frameworkColor(framework: string): string {
+  return FRAMEWORK_COLORS[framework] ?? UNASSIGNED_COLOR;
+}
+
+export function seriesColor(id: string): string {
+  return frameworkColor(seriesFramework(id));
+}
+
+export function frameworkRank(framework: string): number {
+  const idx = FRAMEWORK_ORDER.indexOf(framework);
+  return idx < 0 ? FRAMEWORK_ORDER.length : idx;
+}
+
+// poot is compared with llama.cpp only on the same backend API: these are the pairs. The columns and charts keep a pair's two
 // series together, poot first; poot's CUDA driver path is PTX, so PTX pairs with llama.cpp's CUDA backend. A series in no pair (poot
 // wgpu, candle, transformers) is an extra, drawn after the pairs.
 export type BackendPair = { key: string; label: string; poot: string; llamacpp: string };
 export const BACKEND_PAIRS: readonly BackendPair[] = [
   { key: "vulkan", label: "Vulkan", poot: "poot vulkan", llamacpp: "llamacpp vulkan" },
   { key: "rocm", label: "ROCm / HIP", poot: "poot rocm", llamacpp: "llamacpp rocm" },
-  { key: "cuda", label: "CUDA (PTX)", poot: "poot ptx", llamacpp: "llamacpp cuda" },
+  { key: "cuda", label: "PTX / CUDA", poot: "poot ptx", llamacpp: "llamacpp cuda" },
 ];
 
 // The pair a series belongs to, if any.
@@ -107,22 +180,21 @@ export function seriesPair(id: string): BackendPair | undefined {
   return BACKEND_PAIRS.find((p) => p.poot === id || p.llamacpp === id);
 }
 
-// The chart order: the pairs in `BACKEND_PAIRS` order with poot before llama.cpp, then the extras by slot.
+// The chart order: the pairs in BACKEND_PAIRS order with poot before llama.cpp, then the extras by framework rank.
 export function seriesRank(id: string): number {
   const at = BACKEND_PAIRS.findIndex((p) => p.poot === id || p.llamacpp === id);
-  return at < 0 ? BACKEND_PAIRS.length * 2 + seriesSlot(id) : at * 2 + (BACKEND_PAIRS[at].poot === id ? 0 : 1);
+  if (at >= 0) return at * 2 + (BACKEND_PAIRS[at].poot === id ? 0 : 1);
+  return BACKEND_PAIRS.length * 2 + frameworkRank(seriesFramework(id));
 }
 
 export function seriesId(framework: string, backend: string): string {
   return `${framework} ${backend}`;
 }
 
-export function seriesSlot(id: string): number {
-  return SERIES_SLOTS[id] ?? UNASSIGNED_SLOT;
-}
-
-export function seriesColor(id: string): string {
-  return `var(--series-${seriesSlot(id)})`;
+export function hardwareShortLabel(label: string): string {
+  return label
+    .replace("NVIDIA ", "")
+    .replace("AMD Radeon 8060S Graphics", "AMD Radeon 8060S (Strix Halo)");
 }
 
 export function shortSha(sha?: string): string {

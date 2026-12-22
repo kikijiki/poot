@@ -1,275 +1,145 @@
-/* Chart palette: the site theme (ink and surface purples, coral primary, mint accent), one fixed slot per series
-   (see format.ts). Surfaces and lines come from the theme tokens in css/custom.css. */
+/* Performance page styles matching the site palette (coral on warm ink) with one fixed,
+   WCAG-verified color token per framework across every backend column. */
 .root {
   color-scheme: light;
   --surface: #fffcfc;
+  --surface-subtle: #f8f0f2;
+  --surface-hover: #f2e5e9;
   --text-primary: #1f1620;
   --text-secondary: #54454f;
-  --text-muted: #75666f;
+  --text-muted: #6c5d67;
   --grid: #ece1e5;
   --border: #e4d7dd;
-  --series-1: #d1344f;
-  --series-2: #0f9d8a;
-  --series-3: #7a5cc7;
-  --series-4: #d98a00;
-  --series-5: #2e7bd6;
-  --series-6: #3a9a3a;
-  --series-7: #b0623a;
-  --series-8: #5d6b85;
-  --series-9: #c4478f;
-  --series-10: #8a8590;
-  margin: 1.5rem 0;
+  --border-strong: #d4c1ca;
+  --primary: #d1344f;
+  --primary-border: rgba(209, 52, 79, 0.36);
+
+  /* One exact consistent color per framework across all backends (Light theme, WCAG AA verified) */
+  --color-poot: #d1344f;
+  --color-llamacpp: #0e7490;
+  --color-candle: #b45309;
+  --color-transformers: #6d48b8;
+  --color-other: #645968;
+
+  /* High-contrast text accents for small delta readouts */
+  --delta-poot: #9c1d35;
+  --delta-llama: #0b5d73;
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  margin: 1rem 0 1.5rem;
 }
 
 :global([data-theme='dark']) .root {
   color-scheme: dark;
-  --surface: var(--poot-surface);
+  --surface: var(--poot-surface, #241c2b);
+  --surface-subtle: #2c2235;
+  --surface-hover: #352940;
   --text-primary: #f3eaf0;
   --text-secondary: #cdbfcb;
   --text-muted: #a898a6;
-  --grid: #3a2f44;
+  --grid: #362b40;
   --border: #3a2f44;
-  --series-1: #ff8fa3;
-  --series-2: #5eead4;
-  --series-3: #b79cff;
-  --series-4: #ffc15e;
-  --series-5: #6fb4ff;
-  --series-6: #8bd17c;
-  --series-7: #ffb38a;
-  --series-8: #9db0d6;
-  --series-9: #f08fc6;
-  --series-10: #a79fb0;
+  --border-strong: #4e405b;
+  --primary: #ff8fa3;
+  --primary-border: rgba(255, 143, 163, 0.42);
+
+  /* One exact consistent color per framework across all backends (Dark theme, WCAG AA verified) */
+  --color-poot: #ff7a93;
+  --color-llamacpp: #5eead4;
+  --color-candle: #f5b841;
+  --color-transformers: #b79cff;
+  --color-other: #a898a6;
+
+  --delta-poot: #ffa8b8;
+  --delta-llama: #7df2df;
 }
 
-.pickerLabel {
+/* ============================================================
+   Top Controls Bar (Hardware, Model, Bars | Lines, Compare)
+   ============================================================ */
+.controlsBar {
+  align-items: center;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.85rem;
+  justify-content: space-between;
+  margin-bottom: 0.8rem;
+  padding: 0.56rem 0.8rem;
+}
+
+.controlsLeft {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.48rem 0.85rem;
+  min-width: 0;
+}
+
+.controlGroup {
+  align-items: center;
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.42rem;
+  max-width: 100%;
+}
+
+.controlLabel {
   color: var(--text-muted);
-  font-size: 0.75rem;
-  letter-spacing: 0.02em;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
   text-transform: uppercase;
 }
 
-.charts {
-  display: grid;
-  gap: 0.8rem;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin-bottom: 0.8rem;
-}
-
-@media (max-width: 1200px) {
-  .charts {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 700px) {
-  .charts {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.charts > .frame {
-  margin: 0;
-}
-
-.frameSub {
-  color: var(--text-muted);
-  font-size: 0.75rem;
-  margin-bottom: 0.2rem;
-}
-
-.frameNote {
-  color: var(--text-muted);
-  font-size: 0.72rem;
-  margin-top: 0.3rem;
-}
-
-.valueTextMuted {
-  fill: var(--text-muted);
-  font-size: 12px;
-  font-style: italic;
-  font-variant-numeric: tabular-nums;
-}
-
-.swatch {
-  border-radius: 2px;
-  display: inline-block;
-  height: 0.7rem;
-  margin-right: 0.4rem;
-  width: 0.7rem;
-}
-
-.frame {
-  background: var(--surface);
+.segGroup {
+  align-items: center;
+  background: var(--surface-subtle);
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
-  margin: 1rem 0;
-  padding: 0.9rem 1rem 0.75rem;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  gap: 0.16rem;
+  max-width: 100%;
+  padding: 0.14rem;
 }
 
-.frameTitle {
-  color: var(--text-primary);
-  font-size: 1rem;
-  font-weight: 600;
-  margin: 0;
-}
-
-.select {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 0.3rem;
-  color: var(--text-primary);
-  font: inherit;
-  font-size: 0.8rem;
-  padding: 0.15rem 0.35rem;
-}
-
-.legend {
-  color: var(--text-secondary);
-  display: flex;
-  flex-direction: column;
-  font-size: 0.8rem;
-  gap: 0.2rem;
-  margin: 0.4rem 0 0.2rem;
-}
-
-.legendGroup {
-  align-items: baseline;
-  display: flex;
+.segGroupWrap {
   flex-wrap: wrap;
-  gap: 0.15rem 1rem;
 }
 
-.legendTitle {
-  color: var(--text-muted);
-  font-weight: 600;
-}
-
-.notRun {
-  color: var(--text-muted);
-  font-style: italic;
-}
-
-.swatchGap {
-  border: 2px dashed;
-  border-radius: 2px;
-  display: inline-block;
-  height: 0.7rem;
-  margin-right: 0.4rem;
-  width: 0.7rem;
-}
-
-.plot {
-  overflow-x: clip;
-  position: relative;
-  width: 100%;
-}
-
-.svg {
-  display: block;
-  font-family: var(--ifm-font-family-base);
-  overflow: visible;
-}
-
-.axisText {
-  fill: var(--text-muted);
-  font-size: 11px;
-}
-
-.labelText {
-  fill: var(--text-secondary);
-  font-size: 12px;
-}
-
-.groupText {
-  fill: var(--text-primary);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.valueText {
-  fill: var(--text-primary);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-}
-
-.gridLine {
-  stroke: var(--grid);
-  stroke-width: 1;
-}
-
-.whisker {
-  stroke: var(--text-secondary);
-  stroke-width: 1.5;
-}
-
-/* A range whisker of a line chart is drawn in its series colour: a grey one reads as a stray axis line. */
-.whiskerSeries {
-  opacity: 0.55;
-  stroke-width: 1.5;
-}
-
-.tooltip {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 0.35rem;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
-  color: var(--text-primary);
-  font-size: 0.75rem;
-  line-height: 1.35;
-  padding: 0.35rem 0.55rem;
+.segBtn {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.77rem;
+  line-height: 1.3;
+  padding: 0.2rem 0.46rem;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
   white-space: nowrap;
 }
 
-.tooltipTitle {
-  font-weight: 600;
-  margin-bottom: 0.2rem;
+.segBtnMono {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.74rem;
 }
 
-.tooltipRow {
-  align-items: center;
-  display: flex;
-  gap: 0.75rem;
+.segBtn:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
 }
 
-.tooltipRow .swatch {
-  flex: none;
-  margin-right: 0;
-}
-
-.tooltipLabel {
-  flex: 1;
-}
-
-.tooltipValue {
-  font-variant-numeric: tabular-nums;
-  text-align: right;
-}
-
-.sentence {
-  color: var(--text-secondary);
-}
-
-/* The controls of the page: the top row holds the pickers of a single column on the left and the Compare switch on the right. */
-.top {
-  align-items: center;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem 1rem;
-  justify-content: space-between;
-  margin-bottom: 0.8rem;
-}
-
-.knobs {
-  align-items: center;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem 1.2rem;
-}
-
-.knob {
-  align-items: center;
-  display: inline-flex;
-  gap: 0.5rem;
+.segBtnActive {
+  background: var(--surface);
+  border-color: var(--primary-border);
+  color: var(--text-primary);
+  font-weight: 650;
 }
 
 .switch {
@@ -277,15 +147,571 @@
   color: var(--text-secondary);
   cursor: pointer;
   display: inline-flex;
-  font-size: 0.85rem;
+  font-size: 0.82rem;
   gap: 0.4rem;
   margin-left: auto;
+  user-select: none;
 }
 
-/* Comparison: both columns are spans of one grid (each column's rows are subgrid rows), so row n holds the same kind of chart on both sides
-   at one height. An empty `.slot` keeps a row when a side lacks that chart. */
+.knobs {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  margin-bottom: 0.65rem;
+}
+
+.knob {
+  align-items: center;
+  display: inline-flex;
+  gap: 0.45rem;
+}
+
+.select {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.8rem;
+  max-width: 100%;
+  padding: 0.22rem 0.45rem;
+}
+
+/* ============================================================
+   Framework Color Key Bar & Not-Run Notice
+   ============================================================ */
+.keyBar {
+  align-items: center;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.1rem;
+  justify-content: space-between;
+  margin-bottom: 0.8rem;
+  padding: 0.48rem 0.85rem;
+}
+
+.keyItems {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.05rem;
+}
+
+.keyItem {
+  align-items: center;
+  color: var(--text-primary);
+  display: inline-flex;
+  font-size: 0.82rem;
+  gap: 0.38rem;
+  white-space: nowrap;
+}
+
+.keySwatch {
+  border-radius: 3px;
+  display: inline-block;
+  flex: none;
+  height: 11px;
+  width: 11px;
+}
+
+.keyName {
+  font-weight: 650;
+}
+
+.keyNote {
+  color: var(--text-muted);
+  font-size: 0.76rem;
+}
+
+.notRunBanner {
+  align-items: center;
+  background: var(--surface-subtle);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 0.78rem;
+  gap: 0.45rem 1rem;
+  margin-bottom: 0.8rem;
+  padding: 0.46rem 0.78rem;
+}
+
+.notRunItem {
+  align-items: center;
+  display: inline-flex;
+  gap: 0.45rem;
+}
+
+.swatchGap {
+  border: 2px dashed;
+  border-radius: 2px;
+  display: inline-block;
+  flex: none;
+  height: 0.7rem;
+  width: 0.7rem;
+}
+
+/* ============================================================
+   V3-Style Per-Metric Row Containers + V2 Backend Columns
+   ============================================================ */
+.sections {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.metricSection {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  min-width: 0;
+  padding: 0.82rem 0.92rem 0.9rem;
+}
+
+.sectionHead {
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+  margin-bottom: 0.72rem;
+  padding-bottom: 0.52rem;
+}
+
+.sectionTitleRow {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.48rem 0.62rem;
+}
+
+.sectionTitle {
+  color: var(--text-primary);
+  font-size: 1.02rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  margin: 0;
+}
+
+.sectionUnit {
+  color: var(--text-muted);
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.76rem;
+}
+
+.dirCue {
+  align-items: center;
+  display: inline-flex;
+  font-size: 0.75rem;
+  font-weight: 650;
+  gap: 0.24rem;
+}
+
+.dirCueHigher {
+  color: var(--delta-llama);
+}
+
+.dirCueLower {
+  color: var(--delta-poot);
+}
+
+.dirIcon {
+  align-items: center;
+  display: inline-flex;
+  flex: none;
+}
+
+.sectionSub {
+  color: var(--text-muted);
+  font-size: 0.76rem;
+}
+
+.colGrid {
+  display: grid;
+  gap: 0.72rem;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.colGridTwo {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.colGridOne {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (max-width: 1080px) {
+  .colGrid,
+  .colGridTwo {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.cell {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 0.66rem 0.76rem 0.64rem;
+}
+
+.cellHead {
+  align-items: baseline;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.55rem;
+  justify-content: space-between;
+  margin-bottom: 0.42rem;
+}
+
+.cellBackend {
+  color: var(--text-primary);
+  font-size: 0.86rem;
+  font-weight: 700;
+  margin: 0;
+}
+
+.cellMeta {
+  color: var(--text-muted);
+  font-size: 0.72rem;
+}
+
+.emptyNote,
+.colNote {
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  margin-top: 0.35rem;
+}
+
+/* ============================================================
+   R1 Independent-Scale Horizontal Paired Bars per Context Length
+   ============================================================ */
+.islList {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.54rem;
+}
+
+.islBlock {
+  background: var(--surface-subtle);
+  border: 1px solid var(--grid);
+  border-radius: var(--radius-sm);
+  padding: 0.44rem 0.56rem 0.46rem;
+}
+
+.islHead {
+  align-items: baseline;
+  display: flex;
+  gap: 0.4rem;
+  justify-content: space-between;
+  margin-bottom: 0.3rem;
+}
+
+.islLabel {
+  color: var(--text-secondary);
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.islScale {
+  color: var(--text-muted);
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.68rem;
+}
+
+.islDelta {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.7rem;
+  font-weight: 650;
+}
+
+.islDeltaPoot {
+  color: var(--delta-poot);
+}
+
+.islDeltaLlama {
+  color: var(--delta-llama);
+}
+
+.islDeltaTie {
+  color: var(--text-muted);
+}
+
+.barRows {
+  display: flex;
+  flex-direction: column;
+  gap: 0.24rem;
+}
+
+.barRow {
+  align-items: center;
+  border-radius: 4px;
+  cursor: default;
+  display: grid;
+  gap: 0.44rem;
+  grid-template-columns: 78px minmax(44px, 1fr) 88px;
+  padding: 0.08rem 0.16rem;
+  position: relative;
+}
+
+.barRow:hover {
+  background: var(--surface-hover);
+}
+
+.barEng {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.barEngPoot {
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
+.barTrack {
+  background: color-mix(in srgb, var(--border) 55%, transparent);
+  border-radius: 3px;
+  height: 13px;
+  overflow: hidden;
+  position: relative;
+}
+
+.barFill {
+  border-radius: 3px;
+  height: 100%;
+  min-width: 3px;
+  transition: width 0.14s ease;
+}
+
+.barFillUnverified {
+  border: 1px dashed;
+  opacity: 0.45;
+}
+
+.barVal {
+  color: var(--text-primary);
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.73rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* ============================================================
+   Compact Memory & Energy Section
+   ============================================================ */
+.memList {
+  display: flex;
+  flex-direction: column;
+  gap: 0.46rem;
+}
+
+.memGroup {
+  border-bottom: 1px solid var(--grid);
+  padding-bottom: 0.4rem;
+}
+
+.memGroup:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.memHead {
+  align-items: baseline;
+  display: flex;
+  gap: 0.4rem;
+  justify-content: space-between;
+  margin-bottom: 0.2rem;
+}
+
+.memTitle {
+  color: var(--text-secondary);
+  font-size: 0.74rem;
+  font-weight: 650;
+}
+
+.memUnit {
+  color: var(--text-muted);
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.67rem;
+}
+
+.memRows {
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+}
+
+.memRow {
+  align-items: center;
+  border-radius: 3px;
+  cursor: default;
+  display: grid;
+  gap: 0.42rem;
+  grid-template-columns: 78px minmax(40px, 1fr) auto;
+  padding: 0.06rem 0.14rem;
+  position: relative;
+}
+
+.memRow:hover {
+  background: var(--surface-hover);
+}
+
+.memTrack {
+  background: color-mix(in srgb, var(--border) 55%, transparent);
+  border-radius: 3px;
+  height: 9px;
+  overflow: hidden;
+}
+
+.memFill {
+  border-radius: 3px;
+  height: 100%;
+  min-width: 3px;
+}
+
+.memVal {
+  color: var(--text-primary);
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  min-width: 3.4rem;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.memNote {
+  color: var(--text-muted);
+  font-family: var(--ifm-font-family-base);
+  font-size: 0.68rem;
+  font-weight: 400;
+}
+
+/* ============================================================
+   Line Charts & Tooltips (Y-sorted)
+   ============================================================ */
+.lineWrap {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.plot {
+  min-width: 0;
+  overflow-x: clip;
+  position: relative;
+  width: 100%;
+}
+
+.axisText {
+  fill: var(--text-muted);
+  font-size: 11px;
+}
+
+.swatch {
+  border-radius: 2px;
+  display: inline-block;
+  flex: none;
+  height: 0.7rem;
+  margin-right: 0.4rem;
+  width: 0.7rem;
+}
+
+.tooltip {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+  color: var(--text-primary);
+  font-size: 0.75rem;
+  line-height: 1.38;
+  padding: 0.42rem 0.62rem;
+  white-space: nowrap;
+}
+
+.tooltipTitle {
+  border-bottom: 1px solid var(--grid);
+  font-weight: 700;
+  margin-bottom: 0.24rem;
+  padding-bottom: 0.2rem;
+}
+
+.tooltipRow {
+  align-items: center;
+  display: flex;
+  gap: 0.65rem;
+  padding: 0.06rem 0;
+}
+
+.tooltipRow .swatch {
+  margin-right: 0;
+}
+
+.tooltipLabel {
+  color: var(--text-secondary);
+  flex: 1;
+}
+
+.tooltipLabelPoot {
+  color: var(--text-primary);
+  font-weight: 650;
+}
+
+.tooltipValue {
+  font-family: var(--ifm-font-family-monospace);
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+  text-align: right;
+}
+
+.barPopover {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  bottom: calc(100% + 6px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+  color: var(--text-primary);
+  font-size: 0.74rem;
+  left: 50%;
+  padding: 0.4rem 0.6rem;
+  pointer-events: none;
+  position: absolute;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  z-index: 20;
+}
+
+.barPopoverSub {
+  color: var(--text-muted);
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.67rem;
+  margin-top: 0.16rem;
+}
+
+.sentence {
+  color: var(--text-secondary);
+}
+
+/* ============================================================
+   Compare Mode (2 side-by-side columns)
+   ============================================================ */
 .sides {
-  column-gap: 1.2rem;
+  column-gap: 1.1rem;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   row-gap: 0.8rem;
@@ -295,49 +721,47 @@
   min-width: 0;
 }
 
-.sides > .column {
-  display: grid;
-  grid-row: span var(--rows);
+.sides .colGrid,
+.sides .colGridTwo {
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: subgrid;
 }
 
-.sides > .column > .knobs,
-.sides > .column > .legend {
-  margin: 0;
+.slot {
+  display: none;
 }
 
-.chartsHalf {
-  display: contents;
-}
-
-.chartsHalf > .frame {
-  margin: 0;
-}
-
-/* Sides stacked: each column is its own flow again. */
-@media (max-width: 700px) {
+@media (max-width: 900px) {
   .sides {
     grid-template-columns: minmax(0, 1fr);
-    row-gap: 1.2rem;
+    row-gap: 1.1rem;
+  }
+}
+
+@media (max-width: 560px) {
+  .metricSection {
+    padding: 0.65rem 0.68rem 0.72rem;
   }
 
-  .sides > .column {
-    display: block;
-    grid-row: auto;
+  .cell {
+    padding: 0.56rem 0.58rem;
   }
 
-  .sides > .column > .knobs {
-    margin-bottom: 0.6rem;
+  .barRow {
+    gap: 0.34rem;
+    grid-template-columns: 68px minmax(40px, 1fr) 82px;
   }
 
-  .chartsHalf {
-    display: grid;
-    gap: 0.8rem;
-    margin: 0.8rem 0;
+  .memRow {
+    gap: 0.34rem;
+    grid-template-columns: 68px minmax(36px, 1fr) auto;
   }
 
-  .slot {
-    display: none;
+  .controlsBar {
+    padding: 0.54rem 0.65rem;
+  }
+
+  .segBtn {
+    font-size: 0.74rem;
+    padding: 0.2rem 0.44rem;
   }
 }

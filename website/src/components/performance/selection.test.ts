@@ -1,8 +1,50 @@
 import { describe, expect, test } from "bun:test";
 import data from "../../data/performance.json";
-import { SERIES_SLOTS, seriesColor } from "./format";
-import { CHART_METRICS, MS, TOK_S, metricInfo } from "./format";
-import { legendGroups, legendSeries, NO_DATA, rowsAt, selectServePoints, serveLines, serveRowsAt, chartMetrics, commonMetrics, runBars, defaultSecond, yTop, defaultHardware, defaultModel, modelSize, fromQuery, options, pointSeries, resolve, selectPoints, seriesLines, toQuery } from "./selection";
+import {
+  CHART_METRICS,
+  FOOTPRINT_METRICS,
+  FRAMEWORK_COLORS,
+  MS,
+  SPEED_METRICS,
+  TOK_S,
+  frameworkColor,
+  metricInfo,
+  seriesColor,
+  seriesFramework,
+} from "./format";
+import {
+  DEFAULT_CHART_VIEW,
+  NO_DATA,
+  activeFrameworks,
+  backendColumns,
+  chartMetrics,
+  commonMetrics,
+  contextBarGroups,
+  defaultHardware,
+  defaultModel,
+  defaultSecond,
+  footprintMetricKeys,
+  formatPairDelta,
+  fromQuery,
+  legendGroups,
+  legendSeries,
+  metricStat,
+  modelSize,
+  options,
+  pointSeries,
+  resolve,
+  resolveChartView,
+  rowsAt,
+  runBars,
+  selectPoints,
+  selectServePoints,
+  seriesLines,
+  serveLines,
+  serveRowsAt,
+  speedMetricViews,
+  toQuery,
+  yTop,
+} from "./selection";
 import type { Hardware, NotRun, PerformanceData, Point, Stat } from "./types";
 
 const stat = (median: number): Stat => ({ median, min: median * 0.99, max: median * 1.01, n: 5 });
@@ -63,14 +105,15 @@ describe("defaults", () => {
     expect(defaultHardware({ ...report, hardware: [a100] }).id).toBe("a100");
   });
 
-  test("the selection has no host: one hardware choice per GPU model, hosts only inform the point", () => {
-    expect(Object.keys(sel({})).sort()).toEqual(["hw", "model"]);
+  test("the selection has no host, defaults to Bars view, and keeps default URL clean", () => {
+    expect(Object.keys(sel({})).sort()).toEqual(["hw", "model", "view"]);
+    expect(sel({}).view).toBe("bars");
     expect(toQuery(sel({}))).toBe("hw=amd-radeon-8060s-graphics&model=m1");
     expect(fromQuery("hw=a100&host=h2&model=n1")).not.toHaveProperty("host");
   });
 
-  test("the default selection is Strix Halo and its first model", () => {
-    expect(sel({})).toEqual({ hw: "amd-radeon-8060s-graphics", model: "m1" });
+  test("the default selection is Strix Halo, its first model, and Bars view", () => {
+    expect(sel({})).toEqual({ hw: "amd-radeon-8060s-graphics", model: "m1", view: DEFAULT_CHART_VIEW });
   });
 });
 
@@ -98,12 +141,44 @@ describe("one model at a time", () => {
 describe("charts", () => {
   const withMetrics = (model: string, metrics: Point["metrics"], isl = 128, backend = "ptx") => poot(model, isl, 1, undefined, { metrics }, backend);
   const reportOf = (...hardware: Hardware[]): PerformanceData => ({ ...report, hardware });
-  const all: Point["metrics"] = { peak_rss_bytes: stat(1), ttft_ms: stat(2), decode_tok_s: stat(3), e2e_ms: stat(4), energy_j: stat(5), peak_vram_bytes: stat(6), prefill_tok_s: stat(7) };
+  const all: Point["metrics"] = {
+    peak_rss_bytes: stat(1),
+    ttft_ms: stat(2),
+    decode_tok_s: stat(3),
+    e2e_ms: stat(4),
+    energy_j: stat(5),
+    peak_vram_bytes: stat(6),
+    prefill_tok_s: stat(7),
+    weights_bytes: stat(8),
+  };
   const full = hw("full", [withMetrics("m", all)]);
 
-  test("every metric all hardware entries have is charted, in the page's order", () => {
+  test("every metric all hardware entries have is charted in order, with weights_bytes excluded", () => {
     const r = reportOf(full, hw("full2", [withMetrics("m", all)]));
-    expect(chartMetrics(r, selectPoints(full, { hw: "full", model: "m" }))).toEqual(["decode_tok_s", "prefill_tok_s", "ttft_ms", "e2e_ms", "peak_rss_bytes", "peak_vram_bytes", "energy_j"]);
+    expect(chartMetrics(r, selectPoints(full, { hw: "full", model: "m" }))).toEqual([
+      "decode_tok_s",
+      "prefill_tok_s",
+      "ttft_ms",
+      "e2e_ms",
+      "peak_vram_bytes",
+      "peak_rss_bytes",
+      "energy_j",
+    ]);
+  });
+
+  test("weights_bytes is excluded from CHART_METRICS, FOOTPRINT_METRICS, commonMetrics, and chartMetrics", () => {
+    const committed = data as unknown as PerformanceData;
+    expect(CHART_METRICS.map((m) => m.key)).not.toContain("weights_bytes");
+    expect(FOOTPRINT_METRICS.map((m) => m.key)).not.toContain("weights_bytes");
+    expect(commonMetrics(committed)).not.toContain("weights_bytes");
+    for (const h of committed.hardware) {
+      const models = options(committed, { hw: h.id }).models;
+      for (const model of models) {
+        const pts = selectPoints(h, { hw: h.id, model });
+        expect(chartMetrics(committed, pts)).not.toContain("weights_bytes");
+        expect(footprintMetricKeys(chartMetrics(committed, pts))).not.toContain("weights_bytes");
+      }
+    }
   });
 
   test("a metric one hardware entry lacks is charted on none, and appears once that hardware has it", () => {
@@ -130,17 +205,48 @@ describe("charts", () => {
       withMetrics("m", { peak_rss_bytes: stat(20) }, 128, "rocm"),
       withMetrics("m", { decode_tok_s: stat(1) }, 128, "vulkan"),
     ];
-    expect(runBars(points, "peak_rss_bytes").map((b) => [b.label, b.value])).toEqual([["poot (rocm)", 20], ["poot (ptx)", 30]]);
-    expect(CHART_METRICS.filter((m) => m.wholeRun).map((m) => m.key)).toEqual(["peak_rss_bytes", "peak_vram_bytes", "weights_bytes", "kv_bytes", "workspace_bytes", "energy_j"]);
+    expect(runBars(points, "peak_rss_bytes").map((b) => [b.label, b.value])).toEqual([
+      ["poot (rocm)", 20],
+      ["poot (ptx)", 30],
+    ]);
+    expect(CHART_METRICS.filter((m) => m.wholeRun).map((m) => m.key)).toEqual([
+      "peak_vram_bytes",
+      "peak_rss_bytes",
+      "kv_bytes",
+      "workspace_bytes",
+      "energy_j",
+    ]);
   });
 
-  test("the engine-reported memory classes are charted only for the hardware whose runs recorded them", () => {
+  test("the engine-reported KV and workspace memory classes are charted only when recorded on all hardware (weights excluded)", () => {
     const GiB = 2 ** 30;
     const classes = { weights_bytes: stat(GiB), kv_bytes: stat(GiB / 4), workspace_bytes: stat(GiB / 8) };
     const recorded = hw("full", [withMetrics("m", { decode_tok_s: stat(1), ...classes })]);
     const stored = hw("old", [withMetrics("m", { decode_tok_s: stat(1) })]);
-    expect(commonMetrics(reportOf(recorded))).toEqual(["decode_tok_s", "weights_bytes", "kv_bytes", "workspace_bytes"]);
+    expect(commonMetrics(reportOf(recorded))).toEqual(["decode_tok_s", "kv_bytes", "workspace_bytes"]);
     expect(commonMetrics(reportOf(recorded, stored))).toEqual(["decode_tok_s"]);
+  });
+
+  test("e2e_ms derives ttft_ms + 128 * tpot_ms when e2e_ms is absent, so all 4 speed metrics render on committed data", () => {
+    const curvePt = withMetrics("m", { ttft_ms: stat(100), tpot_ms: stat(10) });
+    expect(metricStat(curvePt, "e2e_ms")?.median).toBeCloseTo(1380, 6);
+    const directPt = withMetrics("m", { ttft_ms: stat(100), tpot_ms: stat(10), e2e_ms: stat(1500) });
+    expect(metricStat(directPt, "e2e_ms")?.median).toBe(1500);
+
+    const committed = data as unknown as PerformanceData;
+    const common = commonMetrics(committed);
+    expect(SPEED_METRICS.map((m) => m.key).every((k) => common.includes(k))).toBe(true);
+    expect(common).toEqual([
+      "decode_tok_s",
+      "prefill_tok_s",
+      "ttft_ms",
+      "e2e_ms",
+      "peak_vram_bytes",
+      "peak_rss_bytes",
+      "kv_bytes",
+      "workspace_bytes",
+      "energy_j",
+    ]);
   });
 
   test("a memory bar says it includes the load only when the run has no load boundary", () => {
@@ -148,7 +254,10 @@ describe("charts", () => {
     const split = withMetrics("m", { peak_rss_bytes: stat(6 * GiB), load_rss_bytes: stat(26 * GiB) });
     const lifetime = withMetrics("m", { peak_rss_bytes: stat(53 * GiB) }, 128, "rocm");
     lifetime.memory_scope = "includes_load";
-    expect(runBars([split, lifetime], "peak_rss_bytes").map((b) => [b.label, b.note])).toEqual([["poot (rocm)", "includes load"], ["poot (ptx)", null]]);
+    expect(runBars([split, lifetime], "peak_rss_bytes").map((b) => [b.label, b.note])).toEqual([
+      ["poot (rocm)", "includes load"],
+      ["poot (ptx)", null],
+    ]);
     expect(runBars([withMetrics("m", { energy_j: stat(1) })], "energy_j").map((b) => b.note)).toEqual([null]);
   });
 
@@ -163,18 +272,123 @@ describe("charts", () => {
   });
 });
 
+describe("Bars | Lines chart view toggle", () => {
+  const fourSpeed = SPEED_METRICS.map((m) => m.key);
+
+  test("defaults to Bars and resolves lines vs bars cleanly", () => {
+    expect(resolveChartView(undefined)).toBe("bars");
+    expect(resolveChartView("bars")).toBe("bars");
+    expect(resolveChartView("lines")).toBe("lines");
+    expect(resolveChartView("table")).toBe("bars");
+    expect(resolveChartView("bogus")).toBe("bars");
+  });
+
+  test("switches all 4 speed metrics (Decode, Prefill, TTFT, E2E) together between Bars and Lines", () => {
+    const barsViews = speedMetricViews(fourSpeed, "bars");
+    expect(barsViews.map((v) => [v.key, v.view])).toEqual([
+      ["decode_tok_s", "bars"],
+      ["prefill_tok_s", "bars"],
+      ["ttft_ms", "bars"],
+      ["e2e_ms", "bars"],
+    ]);
+
+    const linesViews = speedMetricViews(fourSpeed, "lines");
+    expect(linesViews.map((v) => [v.key, v.view])).toEqual([
+      ["decode_tok_s", "lines"],
+      ["prefill_tok_s", "lines"],
+      ["ttft_ms", "lines"],
+      ["e2e_ms", "lines"],
+    ]);
+  });
+
+  test("persists non-default view=lines in URL query and omits default bars", () => {
+    const defaultSel = sel({ hw: "a100", model: "n2" });
+    expect(toQuery(defaultSel)).toBe("hw=a100&model=n2");
+    expect(resolve(report, fromQuery(toQuery(defaultSel))).view).toBe("bars");
+
+    const linesSel = sel({ hw: "a100", model: "n2", view: "lines" });
+    expect(toQuery(linesSel)).toBe("hw=a100&model=n2&view=lines");
+    expect(resolve(report, fromQuery(toQuery(linesSel)))).toEqual(linesSel);
+  });
+});
+
 describe("URL round trip", () => {
   test("a selection survives the query string", () => {
     const s = sel({ hw: "a100", model: "n2" });
     expect(resolve(report, fromQuery(toQuery(s)))).toEqual(s);
   });
 
-  test("the URL has hardware and model only: no metrics, no host, no scenario, no view", () => {
+  test("the default URL has hardware and model only: no metrics, no host, no scenario, no default view", () => {
     expect([...new URLSearchParams(toQuery(sel({}))).keys()]).toEqual(["hw", "model"]);
   });
 
   test("a query with unknown values or the dropped parameters resolves to the defaults", () => {
     expect(resolve(report, fromQuery("hw=zzz&metrics=bogus&host=h&view=table&model=x"))).toEqual(sel({}));
+  });
+});
+
+describe("backend columns and independent per-context bars", () => {
+  test("groups Strix Halo into ROCm / HIP, Vulkan, wgpu and RTX PRO 6000 into PTX / CUDA", () => {
+    const committed = data as unknown as PerformanceData;
+    const strixHw = committed.hardware.find((h) => h.id === "amd-radeon-8060s-graphics")!;
+    const strixCols = backendColumns(selectPoints(strixHw, { hw: strixHw.id, model: "qwen3-4b" }), strixHw.not_run, "qwen3-4b");
+    expect(strixCols.map((c) => c.key)).toEqual(["rocm", "vulkan", "wgpu"]);
+    expect(strixCols.map((c) => c.label)).toEqual(["ROCm / HIP", "Vulkan", "wgpu"]);
+    expect(strixCols[0].seriesIds).toEqual(["poot rocm", "llamacpp rocm"]);
+    expect(strixCols[1].seriesIds).toEqual(["poot vulkan", "llamacpp vulkan"]);
+    expect(strixCols[2].seriesIds).toEqual(["poot wgpu"]);
+
+    const rtxHw = committed.hardware.find((h) => h.id === "nvidia-rtx-pro-6000-blackwell")!;
+    const rtxCols = backendColumns(selectPoints(rtxHw, { hw: rtxHw.id, model: "qwen3-4b" }), rtxHw.not_run, "qwen3-4b");
+    expect(rtxCols.map((c) => c.key)).toEqual(["cuda"]);
+    expect(rtxCols[0].label).toBe("PTX / CUDA");
+    expect(rtxCols[0].seriesIds).toEqual(["poot ptx", "llamacpp cuda", "candle cuda", "transformers cuda"]);
+  });
+
+  test("preserves not-run entries on gpt-oss-20b on RTX PRO 6000", () => {
+    const committed = data as unknown as PerformanceData;
+    const rtxHw = committed.hardware.find((h) => h.id === "nvidia-rtx-pro-6000-blackwell")!;
+    const cols = backendColumns(selectPoints(rtxHw, { hw: rtxHw.id, model: "gpt-oss-20b" }), rtxHw.not_run, "gpt-oss-20b");
+    expect(cols).toHaveLength(1);
+    expect(cols[0].notRun.map((n) => n.framework)).toEqual(["transformers"]);
+  });
+
+  test("scales each context length independently to its own max across backends", () => {
+    const pts = [
+      point({ framework: "poot", backend: "rocm", model: "q", isl: 128, extra: { metrics: { ttft_ms: stat(20) } } }),
+      point({ framework: "llamacpp", backend: "rocm", model: "q", isl: 128, extra: { metrics: { ttft_ms: stat(40) } } }),
+      point({ framework: "poot", backend: "rocm", model: "q", isl: 8192, extra: { metrics: { ttft_ms: stat(2000) } } }),
+      point({ framework: "llamacpp", backend: "rocm", model: "q", isl: 8192, extra: { metrics: { ttft_ms: stat(4000) } } }),
+    ];
+    const [rocmCol] = backendColumns(pts, [], "q");
+    const groups = contextBarGroups(pts, "ttft_ms", rocmCol, pts);
+    expect(groups.map((g) => g.isl)).toEqual([128, 8192]);
+    // 128 tok scales against 40 ms (not 4000 ms), so poot is 50% and llama.cpp is 100%
+    expect(groups[0].maxValue).toBe(40);
+    expect(groups[0].entries.map((e) => Math.round(e.pct))).toEqual([50, 100]);
+    // 8192 tok scales against 4000 ms independently
+    expect(groups[1].maxValue).toBe(4000);
+    expect(groups[1].entries.map((e) => Math.round(e.pct))).toEqual([50, 100]);
+    expect(groups[0].delta?.winner).toBe("poot");
+  });
+
+  test("formatPairDelta handles higher-is-better and lower-is-better directions cleanly", () => {
+    expect(formatPairDelta(120, 100, true)?.winner).toBe("poot");
+    expect(formatPairDelta(80, 100, true)?.winner).toBe("llama");
+    expect(formatPairDelta(101, 100, true)?.winner).toBe("tie");
+    expect(formatPairDelta(50, 100, false)?.winner).toBe("poot");
+    expect(formatPairDelta(150, 100, false)?.winner).toBe("llama");
+    expect(formatPairDelta(101, 100, false)?.winner).toBe("tie");
+  });
+
+  test("activeFrameworks lists distinct frameworks in display order", () => {
+    const pts = [
+      point({ framework: "transformers", backend: "cuda", model: "q", isl: 128, decode: 10 }),
+      point({ framework: "llamacpp", backend: "cuda", model: "q", isl: 128, decode: 20 }),
+      point({ framework: "poot", backend: "ptx", model: "q", isl: 128, decode: 30 }),
+      point({ framework: "candle", backend: "cuda", model: "q", isl: 128, decode: 15 }),
+    ];
+    expect(activeFrameworks(pts).map((f) => f.label)).toEqual(["poot", "llama.cpp", "candle", "transformers"]);
   });
 });
 
@@ -209,7 +423,6 @@ describe("points aggregated over hosts", () => {
     const lines = seriesLines(selectPoints(merged, resolve({ ...report, hardware: [merged] }, {})), "decode_tok_s");
     expect(lines.map((l) => l.points.length)).toEqual([1, 1]);
   });
-
 });
 
 describe("default model", () => {
@@ -265,7 +478,7 @@ describe("comparison mode", () => {
 
   test("the second column resolves on its own and a model stays when its new hardware has it", () => {
     const s = resolve(cmp, { hw: "g1", model: "a", b: { hw: "g2", model: "b" } });
-    expect(s).toEqual({ hw: "g1", model: "a", b: { hw: "g2", model: "a" } });
+    expect(s).toEqual({ hw: "g1", model: "a", view: "bars", b: { hw: "g2", model: "a" } });
     expect(resolve(cmp, { hw: "g2", model: "a" }).b).toBeUndefined();
   });
 
@@ -291,22 +504,59 @@ describe("comparison mode", () => {
 
   test("a metric missing in one column adds nothing to the shared range", () => {
     const withTtft = poot("m", 128, 10, undefined, { metrics: { decode_tok_s: stat(10), ttft_ms: stat(500) } });
-    expect(yTop([seriesLines([withTtft], "ttft_ms"), seriesLines([poot("m", 128, 10)], "ttft_ms")], 1)).toBe(yTop([seriesLines([withTtft], "ttft_ms")], 1));
+    expect(yTop([seriesLines([withTtft], "ttft_ms"), seriesLines([poot("m", 128, 10)], "ttft_ms")], 1)).toBe(
+      yTop([seriesLines([withTtft], "ttft_ms")], 1),
+    );
   });
 });
 
-describe("series colours", () => {
-  const pairs = [...new Set((data as unknown as PerformanceData).hardware.flatMap((h) => h.points.map(pointSeries)))];
+describe("consistent framework colors", () => {
+  const committed = data as unknown as PerformanceData;
+  const allSeries = [...new Set(committed.hardware.flatMap((h) => h.points.map(pointSeries)))];
 
-  test("every framework and backend pair of the committed data has its own slot", () => {
-    expect(pairs.filter((id) => !(id in SERIES_SLOTS))).toEqual([]);
-    expect(new Set(Object.values(SERIES_SLOTS)).size).toBe(Object.keys(SERIES_SLOTS).length);
+  test("every framework in the committed data has a registered color token", () => {
+    const frameworks = [...new Set(allSeries.map(seriesFramework))];
+    expect(frameworks.filter((fw) => !(fw in FRAMEWORK_COLORS))).toEqual([]);
+    expect(new Set(Object.values(FRAMEWORK_COLORS)).size).toBe(Object.keys(FRAMEWORK_COLORS).length);
   });
 
-  test("a colour depends on the pair alone", () => {
-    expect(seriesColor("poot ptx")).toBe("var(--series-1)");
-    expect(seriesColor("poot rocm")).not.toBe(seriesColor("poot ptx"));
-    expect(seriesColor("llamacpp cuda")).not.toBe(seriesColor("llamacpp vulkan"));
+  test("every poot series shares one identical color token regardless of backend", () => {
+    const pootBackends = ["poot rocm", "poot vulkan", "poot wgpu", "poot ptx"];
+    const tokens = new Set(pootBackends.map(seriesColor));
+    expect(tokens.size).toBe(1);
+    expect(seriesColor("poot rocm")).toBe("var(--color-poot)");
+    expect(seriesColor("poot vulkan")).toBe(seriesColor("poot rocm"));
+    expect(seriesColor("poot wgpu")).toBe(seriesColor("poot rocm"));
+    expect(seriesColor("poot ptx")).toBe(seriesColor("poot rocm"));
+  });
+
+  test("every llama.cpp series shares one identical color token regardless of backend", () => {
+    const llamaBackends = ["llamacpp rocm", "llamacpp vulkan", "llamacpp cuda"];
+    const tokens = new Set(llamaBackends.map(seriesColor));
+    expect(tokens.size).toBe(1);
+    expect(seriesColor("llamacpp rocm")).toBe("var(--color-llamacpp)");
+    expect(seriesColor("llamacpp vulkan")).toBe(seriesColor("llamacpp rocm"));
+    expect(seriesColor("llamacpp cuda")).toBe(seriesColor("llamacpp rocm"));
+  });
+
+  test("distinct frameworks use distinct color tokens and match across every committed series", () => {
+    expect(frameworkColor("poot")).not.toBe(frameworkColor("llamacpp"));
+    expect(frameworkColor("poot")).not.toBe(frameworkColor("candle"));
+    expect(frameworkColor("poot")).not.toBe(frameworkColor("transformers"));
+    expect(frameworkColor("llamacpp")).not.toBe(frameworkColor("candle"));
+    expect(frameworkColor("llamacpp")).not.toBe(frameworkColor("transformers"));
+    expect(frameworkColor("candle")).not.toBe(frameworkColor("transformers"));
+
+    const byFramework = new Map<string, Set<string>>();
+    for (const id of allSeries) {
+      const fw = seriesFramework(id);
+      const set = byFramework.get(fw) ?? new Set<string>();
+      set.add(seriesColor(id));
+      byFramework.set(fw, set);
+    }
+    for (const [, colors] of byFramework) {
+      expect(colors.size).toBe(1);
+    }
   });
 });
 
@@ -509,7 +759,11 @@ describe("serve-throughput points", () => {
   test("each framework and backend is one line over the concurrency, in ascending order", () => {
     const lines = serveLines(selectServePoints(served, side), "output_tok_s");
     expect(lines.map((l) => l.id)).toEqual(["poot ptx", "llamacpp ptx"]);
-    expect(lines[0].points.map((p) => [p.concurrency, p.stat.median])).toEqual([[1, 120], [4, 400], [16, 900]]);
+    expect(lines[0].points.map((p) => [p.concurrency, p.stat.median])).toEqual([
+      [1, 120],
+      [4, 400],
+      [16, 900],
+    ]);
     expect(lines[1].points.map((p) => p.concurrency)).toEqual([1, 4]);
   });
 

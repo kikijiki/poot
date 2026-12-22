@@ -1,9 +1,10 @@
 import React from "react";
-import { seriesColor } from "./format";
+import { seriesColor, seriesFramework } from "./format";
 import styles from "./performance.module.css";
 import type { TipRow } from "./selection";
 
-// The body of a chart tooltip: an optional title and one row per series (swatch, label, value). The chart places it.
+// The body of a chart tooltip: an optional title and one row per series (swatch, label, value),
+// ordered top-to-bottom to match the plotted Y positions.
 export default function Tooltip(props: { title?: string; rows: TipRow[] }) {
   return (
     <div className={styles.tooltip}>
@@ -11,7 +12,7 @@ export default function Tooltip(props: { title?: string; rows: TipRow[] }) {
       {props.rows.map((r) => (
         <div key={r.id} className={styles.tooltipRow}>
           <span className={styles.swatch} style={{ background: seriesColor(r.id) }} />
-          <span className={styles.tooltipLabel}>{r.label}</span>
+          <span className={`${styles.tooltipLabel} ${seriesFramework(r.id) === "poot" ? styles.tooltipLabelPoot : ""}`}>{r.label}</span>
           <span className={styles.tooltipValue}>{r.value}</span>
         </div>
       ))}
