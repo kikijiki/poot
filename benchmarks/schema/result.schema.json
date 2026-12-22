@@ -13,6 +13,7 @@
         "rss_bytes": { "type": ["integer", "null"], "minimum": 0 },
         "rss_anon_bytes": { "type": ["integer", "null"], "minimum": 0 },
         "rss_file_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "rss_shmem_bytes": { "type": ["integer", "null"], "minimum": 0 },
         "vram_bytes": { "type": ["integer", "null"], "minimum": 0 },
         "gtt_bytes": { "type": ["integer", "null"], "minimum": 0 }
       }
@@ -145,12 +146,14 @@
     "decode_tok_s_stdev": { "type": "number", "minimum": 0 },
     "peak_vram_bytes": { "type": "integer", "description": "Peak GPU memory used during the runner's lifetime, from the harness NVML/nvidia-smi sampler (external, uniform across frameworks). Omitted when unavailable. On an AMD GPU it is the sum of amdgpu sysfs mem_info_vram_used and mem_info_gtt_used (the GTT pool is the system memory a unified-memory APU holds), see peak_gtt_bytes." },
     "mem_available_before_bytes": { "type": "integer", "minimum": 0, "description": "Host MemAvailable from /proc/meminfo immediately before the cell started." },
+    "mem_available_min_bytes": { "type": "integer", "minimum": 0, "description": "Lowest host MemAvailable from /proc/meminfo sampled while the cell ran (mem_available_before_bytes minus this figure is the peak system-wide non-reclaimable memory footprint, including unified-memory GTT and host anonymous allocations while excluding reclaimable page cache)." },
     "mem_available_after_bytes": { "type": "integer", "minimum": 0, "description": "Host MemAvailable from /proc/meminfo immediately after the cell finished." },
     "vram_baseline_bytes": { "type": "integer", "description": "GPU memory used just before the runner started (other processes), subtracted is left to the report; recorded raw." },
     "peak_gtt_bytes": { "type": "integer", "description": "Peak GTT (system memory mapped for the GPU) in use, from amdgpu sysfs mem_info_gtt_used; a component of peak_vram_bytes on AMD GPUs. Omitted on NVIDIA." },
-    "peak_rss_bytes": { "type": "integer", "description": "Peak process resident set size during the runner's lifetime, from /proc (external)." },
-    "peak_rss_anon_bytes": { "type": "integer", "description": "Peak anonymous resident memory (RssAnon of /proc/<pid>/status, summed over the runner's process tree) during the runner's lifetime: heap, allocator arenas, staging buffers. With peak_rss_file_bytes it splits peak_rss_bytes by what backs the pages; the two peaks need not fall on the same tick." },
-    "peak_rss_file_bytes": { "type": "integer", "description": "Peak file-backed resident memory (RssFile, summed over the process tree) during the runner's lifetime: a mapped checkpoint, shared libraries. Pages the kernel can drop and re-read." },
+    "peak_rss_bytes": { "type": "integer", "minimum": 0, "description": "Peak process resident set size (VmRSS = RssAnon + RssFile + RssShmem) during the runner's lifetime, from /proc (external)." },
+    "peak_rss_anon_bytes": { "type": "integer", "minimum": 0, "description": "Peak anonymous resident memory (RssAnon of /proc/<pid>/status, summed over the runner's process tree) during the runner's lifetime: heap, allocator arenas, staging buffers. With peak_rss_file_bytes and peak_rss_shmem_bytes it splits peak_rss_bytes by what backs the pages; the peaks need not fall on the same tick." },
+    "peak_rss_file_bytes": { "type": "integer", "minimum": 0, "description": "Peak file-backed resident memory (RssFile, summed over the process tree) during the runner's lifetime: a mapped checkpoint, shared libraries. Pages read only through positional pread stay in the kernel page cache and never enter RssFile." },
+    "peak_rss_shmem_bytes": { "type": "integer", "minimum": 0, "description": "Peak shared-memory resident pages (RssShmem of /proc/<pid>/status, summed over the process tree) during the runner's lifetime: driver/IPC/tmpfs mappings." },
     "memory_phases": {
       "type": "object",
       "description": "Exact memory phases of a run whose runner printed both marks (POOT_BENCH_MARK load_end / warmup_end, unix seconds). The observer keeps every sampler tick with its wall-clock time and cuts it at the runner's own marks: load = up to load_end, inference = after the first warmup generation (warmup_end). Each part holds the peaks of that part alone. Absent for a run without both marks.",

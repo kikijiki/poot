@@ -98,10 +98,10 @@ class MemoryPhasesTest(unittest.TestCase):
         self.assertIsNone(phases.inferred_phases({"util_series": series([1.0])}, 0))
 
 
-def tick(t, rss_gib, anon_gib=0.0, file_gib=0.0, vram_gib=None, gtt_gib=None):
+def tick(t, rss_gib, anon_gib=0.0, file_gib=0.0, vram_gib=None, gtt_gib=None, shmem_gib=0.0):
     """One sampler tick at wall-clock `t` with the host memory given in GiB."""
     gib = lambda x: None if x is None else int(x * GIB)
-    return phases.Sample(t, gib(vram_gib), gib(gtt_gib), phases.HostMemory(gib(rss_gib), gib(anon_gib), gib(file_gib), 0))
+    return phases.Sample(t, gib(vram_gib), gib(gtt_gib), phases.HostMemory(gib(rss_gib), gib(anon_gib), gib(file_gib), gib(shmem_gib)))
 
 
 # A load that reads 26 GiB (file-backed) before 100.0, a warmup that spikes to 9 GiB until 110.0, then 6 GiB of inference.
@@ -119,14 +119,27 @@ class ExactPhasesTest(unittest.TestCase):
     def test_the_load_is_everything_up_to_load_end_and_inference_everything_after_the_warmup(self):
         got = phases.exact_phases(EXACT_TICKS, MARKS, vram_baseline=GIB)
         self.assertEqual(got["load"], {
-            "rss_bytes": 26 * GIB, "rss_anon_bytes": 1 * GIB, "rss_file_bytes": 25 * GIB,
+            "rss_bytes": 26 * GIB, "rss_anon_bytes": 1 * GIB, "rss_file_bytes": 25 * GIB, "rss_shmem_bytes": 0,
             "vram_bytes": 3 * GIB, "gtt_bytes": 1 * GIB,
         })
         # The 9 GiB / 8 GiB-anonymous warmup spike belongs to neither part.
         self.assertEqual(got["inference"], {
-            "rss_bytes": 6 * GIB, "rss_anon_bytes": 5 * GIB, "rss_file_bytes": 1 * GIB,
+            "rss_bytes": 6 * GIB, "rss_anon_bytes": 5 * GIB, "rss_file_bytes": 1 * GIB, "rss_shmem_bytes": 0,
             "vram_bytes": 6 * GIB, "gtt_bytes": 6 * GIB,
         })
+
+    def test_shmem_is_split_across_load_and_inference_alongside_anon_and_file(self):
+        ticks = [
+            tick(99.0, 0.75, anon_gib=0.30, file_gib=0.15, shmem_gib=0.30, vram_gib=29.0),
+            tick(115.0, 0.65, anon_gib=0.30, file_gib=0.10, shmem_gib=0.25, vram_gib=29.5),
+        ]
+        got = phases.exact_phases(ticks, MARKS, vram_baseline=int(0.5 * GIB))
+        self.assertEqual(got["load"]["rss_shmem_bytes"], int(0.30 * GIB))
+        self.assertEqual(got["inference"]["rss_shmem_bytes"], int(0.25 * GIB))
+        self.assertEqual(
+            got["inference"]["rss_anon_bytes"] + got["inference"]["rss_file_bytes"] + got["inference"]["rss_shmem_bytes"],
+            got["inference"]["rss_bytes"],
+        )
 
     def test_a_tick_exactly_on_a_mark_stays_with_the_part_that_ends(self):
         on_marks = [tick(100.0, 26.0), tick(110.0, 9.0), tick(111.0, 6.0)]

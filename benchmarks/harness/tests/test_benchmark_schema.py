@@ -132,6 +132,24 @@ class ResultSchemaTests(unittest.TestCase):
         self.assertNotEqual(self.errors(poot_row(page_cache={**warm, "major_faults": -1})), [])
         self.assertNotEqual(self.errors(poot_row(page_cache=without(warm, "bytes"))), [])
 
+    def test_optional_shmem_and_live_mem_available_fields_validate_while_legacy_phases_remain_valid(self):
+        legacy_phase = {"rss_bytes": 100, "rss_anon_bytes": 60, "rss_file_bytes": 40, "vram_bytes": 200, "gtt_bytes": None}
+        self.assertEqual(self.errors(poot_row(memory_phases={"load": legacy_phase, "inference": legacy_phase})), [])
+
+        full_phase = {**legacy_phase, "rss_shmem_bytes": 20}
+        row = poot_row(
+            peak_rss_shmem_bytes=20,
+            mem_available_before_bytes=1000,
+            mem_available_min_bytes=600,
+            mem_available_after_bytes=990,
+            memory_phases={"load": full_phase, "inference": full_phase},
+        )
+        self.assertEqual(self.errors(row), [])
+        self.assertNotEqual(self.errors(poot_row(mem_available_min_bytes=-1)), [])
+        self.assertNotEqual(self.errors(poot_row(peak_rss_shmem_bytes=-1)), [])
+        bad_phase = {**legacy_phase, "rss_shmem_bytes": -1}
+        self.assertNotEqual(self.errors(poot_row(memory_phases={"load": bad_phase, "inference": full_phase})), [])
+
 
 if __name__ == "__main__":
     unittest.main()

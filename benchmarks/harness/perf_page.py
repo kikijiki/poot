@@ -200,8 +200,9 @@ def cell_record(set_name, date, rows, policy, known=None):
         # One repeat without a boundary would mix two meanings in one median, so the whole cell keeps the lifetime peak.
         for key, part, field in (("peak_rss_bytes", "inference", "rss_bytes"), ("peak_vram_bytes", "inference", "vram_bytes"),
                                  ("load_rss_bytes", "load", "rss_bytes"), ("load_vram_bytes", "load", "vram_bytes"),
-                                 ("rss_anon_bytes", "inference", "rss_anon_bytes"), ("rss_file_bytes", "inference", "rss_file_bytes")):
-            # A stored row's inferred split has no anon/file figures; a run with the marks has them.
+                                 ("rss_anon_bytes", "inference", "rss_anon_bytes"), ("rss_file_bytes", "inference", "rss_file_bytes"),
+                                 ("rss_shmem_bytes", "inference", "rss_shmem_bytes")):
+            # A stored row's inferred split has no anon/file/shmem figures; a run with the marks has them.
             metrics[key] = _stat([s[part].get(field) for s in split])
     for key in MEMORY_CLASS_METRICS:
         metrics[key] = _stat([(row.get("memory_classes") or {}).get(key) for row in rows])
@@ -355,7 +356,7 @@ def collect_kernels(bank_root=None):
 # length its rows record. The scenario names stay internal to this module.
 CURVE_METRICS = ("decode_tok_s", "ttft_ms", "tpot_ms", "prefill_tok_s")
 CELL_LEVEL_METRICS = ("peak_vram_bytes", "peak_rss_bytes", "load_vram_bytes", "load_rss_bytes", "rss_anon_bytes", "rss_file_bytes",
-                      *MEMORY_CLASS_METRICS, "energy_j")
+                      "rss_shmem_bytes", *MEMORY_CLASS_METRICS, "energy_j")
 # Decode throughput, time per output token and end-to-end time depend on how many tokens are generated, so a point carries them
 # only when its run generated DECODE_GEN_TOKENS, the length of every decode series (a context sweep and the short run). The
 # 1000-token prefill run generates 32 tokens: it feeds prefill, first-token time and memory, never a decode series.

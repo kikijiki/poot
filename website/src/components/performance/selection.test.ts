@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import data from "../../data/performance.json";
 import { SERIES_SLOTS, seriesColor } from "./format";
-import { CHART_METRICS, MS, TOK_S } from "./format";
+import { CHART_METRICS, MS, TOK_S, metricInfo } from "./format";
 import { legendGroups, legendSeries, NO_DATA, rowsAt, selectServePoints, serveLines, serveRowsAt, chartMetrics, commonMetrics, runBars, defaultSecond, yTop, defaultHardware, defaultModel, modelSize, fromQuery, options, pointSeries, resolve, selectPoints, seriesLines, toQuery } from "./selection";
 import type { Hardware, NotRun, PerformanceData, Point, Stat } from "./types";
 
@@ -150,6 +150,16 @@ describe("charts", () => {
     lifetime.memory_scope = "includes_load";
     expect(runBars([split, lifetime], "peak_rss_bytes").map((b) => [b.label, b.note])).toEqual([["poot (rocm)", "includes load"], ["poot (ptx)", null]]);
     expect(runBars([withMetrics("m", { energy_j: stat(1) })], "energy_j").map((b) => b.note)).toEqual([null]);
+  });
+
+  test("host memory chart and metric labels explicitly identify process RSS and cover anon, file and shmem backing", () => {
+    const rssChart = CHART_METRICS.find((m) => m.key === "peak_rss_bytes");
+    expect(rssChart?.title).toBe("Host memory (RSS) at inference");
+    expect(metricInfo("peak_rss_bytes").label).toBe("Host memory (RSS) at inference");
+    expect(metricInfo("load_rss_bytes").label).toBe("Host memory (RSS) while loading");
+    expect(metricInfo("rss_anon_bytes").label).toContain("anonymous");
+    expect(metricInfo("rss_file_bytes").label).toContain("file-backed");
+    expect(metricInfo("rss_shmem_bytes").label).toContain("shared");
   });
 });
 

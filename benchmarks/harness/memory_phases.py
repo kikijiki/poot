@@ -94,8 +94,9 @@ def parse_mark(line):
 def exact_phases(samples, marks, vram_baseline):
     """`{"load": {...}, "inference": {...}}` from the sampler's own ticks and the runner's marks, or None when a mark is
     missing, they are out of order, or either part has no tick. Each part holds the peaks of `rss_bytes`, `rss_anon_bytes`,
-    `rss_file_bytes`, `vram_bytes` (less the device use before the run, as the lifetime peak is) and `gtt_bytes`. The peaks
-    of one part need not fall on the same tick, so anon + file can sit above the part's `rss_bytes`."""
+    `rss_file_bytes`, `rss_shmem_bytes`, `vram_bytes` (less the device use before the run, as the lifetime peak is) and
+    `gtt_bytes`. The peaks of one part need not fall on the same tick, so anon + file + shmem can sit above the part's
+    `rss_bytes`."""
     load_end, warmup_end = marks.get(LOAD_END), marks.get(WARMUP_END)
     if load_end is None or warmup_end is None or warmup_end < load_end:
         return None
@@ -115,6 +116,7 @@ def exact_phases(samples, marks, vram_baseline):
             "rss_bytes": peak(h.rss for h in hosts),
             "rss_anon_bytes": peak(h.anon for h in hosts),
             "rss_file_bytes": peak(h.file for h in hosts),
+            "rss_shmem_bytes": peak(h.shmem for h in hosts),
             "vram_bytes": None if vram is None else max(0, vram - (vram_baseline or 0)),
             "gtt_bytes": peak(s.gtt for s in part),
         }

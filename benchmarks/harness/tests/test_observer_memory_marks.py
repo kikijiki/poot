@@ -86,6 +86,46 @@ class MemoryMarksTest(unittest.TestCase):
         # The marks are in 1970: no tick falls in either part, so there is no split to report.
         self.assertIsNone(got["memory_phases"])
 
+    def test_shmem_backing_and_live_mem_available_minimum_are_sampled_during_the_run(self):
+        # Hold 64 MB of anonymous MAP_SHARED memory (counted in RssShmem on Linux) plus 128 MB anonymous heap
+        # during inference, then free both before exiting so mem_available_after rebounds while mem_available_min
+        # captures the live physical memory drop during execution.
+        script = textwrap.dedent(
+            """
+            import mmap, sys, time
+
+            def mark(event):
+                print(f"POOT_BENCH_MARK {event} {time.time():.6f}", file=sys.stderr, flush=True)
+
+            time.sleep(0.15)
+            mark("load_end")
+            mark("warmup_end")
+            shared = mmap.mmap(-1, 64 * 1024 * 1024, flags=mmap.MAP_SHARED | mmap.MAP_ANONYMOUS)
+            for off in range(0, 64 * 1024 * 1024, 4096):
+                shared[off] = 1
+            anon = bytearray(128 * 1024 * 1024)
+            anon[::4096] = b"x" * len(anon[::4096])
+            time.sleep(0.25)
+            shared.close()
+            del anon
+            time.sleep(0.15)
+            print("{}")
+            """
+        )
+        got = observer.run_observed([sys.executable, "-c", script], interval_s=0.02)
+        self.assertIsNotNone(got["peak_rss_shmem_bytes"])
+        self.assertGreaterEqual(got["peak_rss_shmem_bytes"], 48 * MB)
+        phases = got["memory_phases"]
+        self.assertIsNotNone(phases)
+        self.assertGreaterEqual(phases["inference"]["rss_shmem_bytes"], 48 * MB)
+        self.assertLess(phases["load"]["rss_shmem_bytes"], 16 * MB)
+        self.assertIsNotNone(got["mem_available_min_bytes"])
+        self.assertLessEqual(got["mem_available_min_bytes"], got["mem_available_before_bytes"])
+        self.assertLessEqual(got["mem_available_min_bytes"], got["mem_available_after_bytes"])
+        # The live drop during inference exceeds 96 MB even though the buffers were freed before exit.
+        live_drop = got["mem_available_before_bytes"] - got["mem_available_min_bytes"]
+        self.assertGreater(live_drop, 96 * MB)
+
 
 if __name__ == "__main__":
     unittest.main()

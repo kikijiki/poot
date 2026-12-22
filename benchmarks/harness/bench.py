@@ -813,6 +813,7 @@ def run_cell(model, scen, fw, fw_cfg, runners, models_dir, suite, interval_ms, o
 
 _OBSERVER_RESULT_FIELDS = (
     "mem_available_before_bytes",
+    "mem_available_min_bytes",
     "mem_available_after_bytes",
     "peak_vram_bytes",
     "vram_baseline_bytes",
@@ -820,6 +821,7 @@ _OBSERVER_RESULT_FIELDS = (
     "peak_rss_bytes",
     "peak_rss_anon_bytes",
     "peak_rss_file_bytes",
+    "peak_rss_shmem_bytes",
     "memory_phases",
     "gpu_util_mean_pct",
     "gpu_util_peak_pct",
@@ -1690,7 +1692,8 @@ def render_report(env, rows):
     lines += ["---", "",
               "_Memory numbers come from one external sampler (total device VRAM, process-tree RSS) under "
               "the one-engine-per-GPU assumption. Memory is the peak at inference, after the model is loaded and the warmup "
-              "request has run, cut from the 1 Hz trace stored with the run; the load peak is in parentheses, and \"incl. load\" "
+              "request has run, cut at the runner's load and warmup marks (or inferred from the 1 Hz trace when a runner prints none); "
+              "the load peak is in parentheses, and \"incl. load\" "
               "marks a run whose trace shows no load boundary (its lifetime peak). Peak power W and energy Wh come from the same sampler "
               "(NVML board power draw, or amdgpu hwmon power on AMD, integrated over wall-clock time); omitted when the device exposes none. "
               "Timing comes from each runner. Cells with a precision or "

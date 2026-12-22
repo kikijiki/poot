@@ -11,7 +11,7 @@ can subtract it or not.
 
 On an AMD device (named by the runner's reported GPU) the same quantities come from the amdgpu sysfs files
 (VRAM+GTT used, gpu_busy_percent, hwmon power1_average). Otherwise prefers pynvml, falls back to `nvidia-smi`. Host memory
-is the sum over the runner's process tree from /proc/<pid>/status (VmRSS split into RssAnon and RssFile); psutil only meters
+is the sum over the runner's process tree from /proc/<pid>/status (VmRSS split into RssAnon, RssFile and RssShmem); psutil only meters
 CPU. With no GPU (e.g. the dev Arc or a CPU box) VRAM is None and only RSS is reported.
 
 A runner may print marks (`POOT_BENCH_MARK load_end|warmup_end <unix seconds>`, see memory_phases.py). The sampler keeps every
@@ -318,6 +318,8 @@ def _empty_sample_result(baseline_vram):
         "peak_rss_bytes": None,
         "peak_rss_anon_bytes": None,
         "peak_rss_file_bytes": None,
+        "peak_rss_shmem_bytes": None,
+        "mem_available_min_bytes": None,
         "memory_samples": None,
         "gpu_util_mean_pct": None,
         "gpu_util_peak_pct": None,
@@ -361,7 +363,8 @@ def _sampler_worker(device, gpu_index, interval_s, stop, result_conn):
             raise RuntimeError(f"unexpected sampler command: {command[0]}")
         pid = command[1]
 
-        peak = {"vram": baseline_vram or 0, "gtt": 0, "rss": 0, "anon": 0, "file": 0, "n": 0, "power_w": 0.0}
+        peak = {"vram": baseline_vram or 0, "gtt": 0, "rss": 0, "anon": 0, "file": 0, "shmem": 0, "n": 0, "power_w": 0.0}
+        mem_avail_min = _mem_available_bytes()
         gpu_acc = {"sum": 0.0, "n": 0, "peak": 0}
         cpu_acc = {"sum": 0.0, "n": 0, "peak": 0.0}
         energy_acc = {"joules": 0.0, "n": 0, "last_t": None}
@@ -386,6 +389,10 @@ def _sampler_worker(device, gpu_index, interval_s, stop, result_conn):
                 peak["rss"] = max(peak["rss"], host.rss)
                 peak["anon"] = max(peak["anon"], host.anon)
                 peak["file"] = max(peak["file"], host.file)
+                peak["shmem"] = max(peak["shmem"], host.shmem)
+            avail = _mem_available_bytes()
+            if avail is not None:
+                mem_avail_min = avail if mem_avail_min is None else min(mem_avail_min, avail)
             if stop.is_set():
                 break
 
@@ -444,6 +451,8 @@ def _sampler_worker(device, gpu_index, interval_s, stop, result_conn):
                     "peak_rss_bytes": peak["rss"] or None,
                     "peak_rss_anon_bytes": peak["anon"] or None,
                     "peak_rss_file_bytes": peak["file"] or None,
+                    "peak_rss_shmem_bytes": peak["shmem"] or None,
+                    "mem_available_min_bytes": mem_avail_min,
                     "memory_samples": samples,
                     "gpu_util_mean_pct": (
                         gpu_acc["sum"] / gpu_acc["n"] if gpu_acc["n"] else None
@@ -911,13 +920,16 @@ def run_observed(cmd, env=None, cwd=None, device=None, gpu_index=0, interval_s=0
         err += f"\n[observer] killed after {timeout_s}s timeout"
 
     samples = sample_result.pop("memory_samples")
+    mem_available_after = _mem_available_bytes()
+    candidates = [x for x in (mem_available_before, sample_result.get("mem_available_min_bytes"), mem_available_after) if x is not None]
+    sample_result["mem_available_min_bytes"] = min(candidates) if candidates else None
     return {
         "stdout": out,
         "stderr": err,
         "returncode": proc.returncode,
         "timed_out": timed_out,
         "mem_available_before_bytes": mem_available_before,
-        "mem_available_after_bytes": _mem_available_bytes(),
+        "mem_available_after_bytes": mem_available_after,
         "sampler_interval_ms": interval_s * 1000.0,
         "memory_marks": marks,
         "memory_phases": memory_phases.exact_phases(samples or [], marks, sample_result["vram_baseline_bytes"]),
