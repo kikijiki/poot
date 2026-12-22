@@ -5,9 +5,9 @@
       "file": "capture-replay.png",
       "width": 2400,
       "height": 1270,
-      "sha256": "23638d180a8dddc2f62d01e2689a01eb615e50239546d2647383016c8328521f",
+      "sha256": "55e3e22d9395835fc420b808c0de136a6144fc9a72cae6421e03383ae878f4e3",
       "source": "website/diagrams/capture-replay.svg",
-      "sourceSha256": "665c1dfad433c370c348619dabe3090e30fdb51280e1603afa37d5d2d81e025f",
+      "sourceSha256": "47a44386ce920a0b57f99efa1c07eecd6db720430214b04251e9b48aafc2f42b",
       "alt": "Capture the decode step once and replay it every token, one host call per token"
     },
     {
@@ -15,9 +15,9 @@
       "file": "compilation-pipeline.png",
       "width": 2400,
       "height": 2350,
-      "sha256": "61b26e8095e25b0b478869f200eb025d593301ad81d7b74a374ec76d8e5332f3",
+      "sha256": "7a81a39e1edcf1c54d17428fb8527898744a4f4a9b901fa3c32e303a209983c4",
       "source": "website/diagrams/compilation-pipeline.svg",
-      "sourceSha256": "22abe3a8815a93bf34de58ba421b70264b57b5fca6e123103349952c6e25d8ce",
+      "sourceSha256": "cc2e5bbcca3e453cc8a23b99bfdd1390877b68b6c5eb8bac294ebea9ba186734",
       "alt": "From model code to GPU: graph IR, graph passes, kernel planning, one shared LLVM emitter, four backends"
     },
     {
@@ -25,9 +25,9 @@
       "file": "model-tracing.png",
       "width": 2400,
       "height": 1470,
-      "sha256": "0f141deeda4a955fa68485c0c186a2fded4bfda872987042fe59b080ec2d41d0",
+      "sha256": "11bc82be503f0d6bad66167a36b843ab2379d5320b42daacc8f7093f1e1b4e41",
       "source": "website/diagrams/model-tracing.svg",
-      "sourceSha256": "bc9691eb596c89aa076364581c2c0a2b49fec6b5239e24c3e72082d5de38c81d",
+      "sourceSha256": "cef797aad9a4a4a2f2acc68def459bed44ff676398090e709f4c1ff3aa73c0dc",
       "alt": "A model is a Rust function: the builder records every call into a flat graph IR"
     },
     {
@@ -35,9 +35,9 @@
       "file": "npu-width-split.png",
       "width": 2400,
       "height": 1240,
-      "sha256": "bb493901d5a1ea077723ca0bd0d20cc1d1240c0e6dbdd5bbd367234fcaeb722a",
+      "sha256": "db4db8d977e2ee3d66f90a278734e444a2d01c66a935d9873e9e6f2db70889e7",
       "source": "website/diagrams/npu-width-split.svg",
-      "sourceSha256": "0746b70255257384423f9d04c3ca80b6ade048a8eecf23f9546264eb541564be",
+      "sourceSha256": "dfc6442071eb5535537c1bdbdfb7ea5f1dc47c45a70ff916d8735f9b542c817e",
       "alt": "Width split: prompt pieces of at least --wide-from tokens run on the wide NPU, the last token and every decode step run on the narrow device, and both read shared KV state"
     },
     {
@@ -45,9 +45,9 @@
       "file": "rust-kernels.png",
       "width": 2400,
       "height": 1374,
-      "sha256": "9e21ce04d49ed444afe4794a496e5f54fc1151d87fe6627eb2d1514f16c0a3b0",
+      "sha256": "25508d897d0b24b12c24d1bbc6ede80d23df564b87c2c1aaf2b738916a8b1d11",
       "source": "website/diagrams/rust-kernels.svg",
-      "sourceSha256": "e47bd791e942e7efe3445a335f1ae22d10b075d42ab6068f9cab06c19090a150",
+      "sourceSha256": "566f8fde71a104138d1e1a09d1b863d83f8b2b5fc628675a8982316e5a8d759c",
       "alt": "One Rust kernel compiled to SPIR-V, PTX and AMDGCN"
     }
   ]

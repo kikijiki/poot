@@ -65,7 +65,7 @@ function FixedView(): React.ReactElement {
           fontFamily={FONT}
           fontSize={11.5}
           fontWeight={700}
-          fill="var(--diag-text)"
+          fill="var(--diag-ink)"
         >
           K/V allocation: cap = {MAX_SEQ} positions (pre-allocated)
         </text>
@@ -75,14 +75,22 @@ function FixedView(): React.ReactElement {
           return (
             <g key={i}>
               <rect
+                x={x + 2}
+                y={28 + 2}
+                width={CELL_W}
+                height={CELL_H}
+                rx={5}
+                fill="#111111"
+              />
+              <rect
                 x={x}
                 y={28}
                 width={CELL_W}
                 height={CELL_H}
                 rx={5}
-                fill={filled ? "var(--diag-teal-bg)" : "var(--diag-panel)"}
-                stroke={filled ? "var(--diag-teal-border)" : "var(--diag-border-strong)"}
-                strokeWidth={1.6}
+                fill={filled ? "#9be7ff" : "#ffffff"}
+                stroke="#111111"
+                strokeWidth={2}
               />
               {filled && (
                 <text
@@ -92,7 +100,7 @@ function FixedView(): React.ReactElement {
                   fontFamily={FONT}
                   fontSize={10.5}
                   fontWeight={700}
-                  fill="var(--diag-text)"
+                  fill="#111111"
                 >
                   {i}
                 </text>
@@ -107,16 +115,16 @@ function FixedView(): React.ReactElement {
           y1={70}
           x2={filledEnd}
           y2={70}
-          stroke="var(--diag-teal-border)"
-          strokeWidth={2}
+          stroke="var(--diag-ink)"
+          strokeWidth={2.5}
         />
         <line
           x1={emptyStart}
           y1={70}
           x2={totalEnd}
           y2={70}
-          stroke="var(--diag-text-muted)"
-          strokeWidth={1.6}
+          stroke="var(--diag-sub)"
+          strokeWidth={2}
           strokeDasharray="4 3"
         />
         <text
@@ -126,7 +134,7 @@ function FixedView(): React.ReactElement {
           fontFamily={FONT}
           fontSize={10.5}
           fontWeight={700}
-          fill="var(--diag-text)"
+          fill="var(--diag-ink)"
         >
           {ACTUAL_TOKENS} filled
         </text>
@@ -136,7 +144,7 @@ function FixedView(): React.ReactElement {
           textAnchor="middle"
           fontFamily={FONT}
           fontSize={10.5}
-          fill="var(--diag-text-muted)"
+          fill="var(--diag-sub)"
         >
           {MAX_SEQ - ACTUAL_TOKENS} empty (still allocated)
         </text>
@@ -149,7 +157,7 @@ function FixedView(): React.ReactElement {
           fontFamily={FONT}
           fontSize={11}
           fontWeight={700}
-          fill="var(--diag-text)"
+          fill="var(--diag-ink)"
         >
           Additive mask: positions past pos receive -inf before softmax
         </text>
@@ -159,14 +167,22 @@ function FixedView(): React.ReactElement {
           return (
             <g key={i}>
               <rect
+                x={x + 2}
+                y={122 + 2}
+                width={CELL_W}
+                height={CELL_H}
+                rx={5}
+                fill="#111111"
+              />
+              <rect
                 x={x}
                 y={122}
                 width={CELL_W}
                 height={CELL_H}
                 rx={5}
-                fill={valid ? "var(--diag-green-bg)" : "var(--diag-rose-bg)"}
-                stroke={valid ? "var(--diag-green-border)" : "var(--diag-rose-border)"}
-                strokeWidth={1.6}
+                fill={valid ? "#c4f1a4" : "#ffb3c7"}
+                stroke="#111111"
+                strokeWidth={2}
               />
               <text
                 x={x + CELL_W / 2}
@@ -175,7 +191,7 @@ function FixedView(): React.ReactElement {
                 fontFamily={FONT}
                 fontSize={9.5}
                 fontWeight={700}
-                fill="var(--diag-text)"
+                fill="#111111"
               >
                 {valid ? "0" : "-inf"}
               </text>
@@ -194,12 +210,12 @@ function FixedView(): React.ReactElement {
 
 function PagedView(): React.ReactElement {
   const blocks = [
-    { id: 0, label: "Block 0", fill: "var(--diag-green-bg)", stroke: "var(--diag-green-border)", note: "shared prefix" },
-    { id: 1, label: "Block 1", fill: "var(--diag-teal-bg)", stroke: "var(--diag-teal-border)", note: "seq A" },
-    { id: 2, label: "Block 2", fill: "var(--diag-purple-bg)", stroke: "var(--diag-purple-border)", note: "seq B" },
-    { id: 3, label: "Block 3", fill: "var(--diag-panel)", stroke: "var(--diag-border-strong)", note: "free" },
-    { id: 4, label: "Block 4", fill: "var(--diag-panel)", stroke: "var(--diag-border-strong)", note: "free" },
-    { id: 5, label: "Block 5", fill: "var(--diag-panel)", stroke: "var(--diag-border-strong)", note: "free" },
+    { id: 0, label: "Block 0", fill: "#c4f1a4", note: "shared prefix" },
+    { id: 1, label: "Block 1", fill: "#9be7ff", note: "seq A" },
+    { id: 2, label: "Block 2", fill: "#d3b8ff", note: "seq B" },
+    { id: 3, label: "Block 3", fill: "#ffffff", note: "free" },
+    { id: 4, label: "Block 4", fill: "#ffffff", note: "free" },
+    { id: 5, label: "Block 5", fill: "#ffffff", note: "free" },
   ];
   const BW = 88;
   const BH = 54;
@@ -232,7 +248,7 @@ function PagedView(): React.ReactElement {
             markerHeight="5"
             orient="auto"
           >
-            <path d="M0 0 L10 5 L0 10 z" fill="var(--diag-line)" />
+            <path d="M0 0 L10 5 L0 10 z" fill="var(--diag-ink)" />
           </marker>
         </defs>
 
@@ -243,7 +259,7 @@ function PagedView(): React.ReactElement {
           fontFamily={FONT}
           fontSize={11.5}
           fontWeight={700}
-          fill="var(--diag-text)"
+          fill="var(--diag-ink)"
         >
           Shared block pool: {BLOCK_SIZE} tokens/block
         </text>
@@ -252,14 +268,22 @@ function PagedView(): React.ReactElement {
           return (
             <g key={b.id}>
               <rect
+                x={x + 3}
+                y={28 + 3}
+                width={BW}
+                height={BH}
+                rx={7}
+                fill="#111111"
+              />
+              <rect
                 x={x}
                 y={28}
                 width={BW}
                 height={BH}
                 rx={7}
                 fill={b.fill}
-                stroke={b.stroke}
-                strokeWidth={1.6}
+                stroke="#111111"
+                strokeWidth={2.2}
               />
               <text
                 x={x + BW / 2}
@@ -268,7 +292,7 @@ function PagedView(): React.ReactElement {
                 fontFamily={FONT}
                 fontSize={10.5}
                 fontWeight={700}
-                fill="var(--diag-text)"
+                fill="#111111"
               >
                 {b.label}
               </text>
@@ -278,7 +302,7 @@ function PagedView(): React.ReactElement {
                 textAnchor="middle"
                 fontFamily={FONT}
                 fontSize={9.5}
-                fill="var(--diag-text-sub)"
+                fill="#222222"
               >
                 {b.note}
               </text>
@@ -293,7 +317,7 @@ function PagedView(): React.ReactElement {
           fontFamily={FONT}
           fontSize={10.5}
           fontWeight={700}
-          fill="var(--diag-text)"
+          fill="var(--diag-ink)"
         >
           Seq A table:
         </text>
@@ -307,10 +331,18 @@ function PagedView(): React.ReactElement {
                 y1={109}
                 x2={targetX}
                 y2={28 + BH + 5}
-                stroke="var(--diag-line)"
-                strokeWidth={1.6}
+                stroke="var(--diag-ink)"
+                strokeWidth={1.8}
                 strokeDasharray="4 3"
                 markerEnd="url(#kvArrow)"
+              />
+              <rect
+                x={x + 2.5}
+                y={110 + 2.5}
+                width={68}
+                height={28}
+                rx={5}
+                fill="#111111"
               />
               <rect
                 x={x}
@@ -318,9 +350,9 @@ function PagedView(): React.ReactElement {
                 width={68}
                 height={28}
                 rx={5}
-                fill="var(--diag-amber-bg)"
-                stroke="var(--diag-amber-border)"
-                strokeWidth={1.6}
+                fill="#ffe066"
+                stroke="#111111"
+                strokeWidth={2}
               />
               <text
                 x={x + 34}
@@ -329,7 +361,7 @@ function PagedView(): React.ReactElement {
                 fontFamily={FONT}
                 fontSize={10}
                 fontWeight={700}
-                fill="var(--diag-text)"
+                fill="#111111"
               >
                 -&gt; blk {physBlock}
               </text>
@@ -344,7 +376,7 @@ function PagedView(): React.ReactElement {
           fontFamily={FONT}
           fontSize={10.5}
           fontWeight={700}
-          fill="var(--diag-text)"
+          fill="var(--diag-ink)"
         >
           Seq B table:
         </text>
@@ -358,10 +390,18 @@ function PagedView(): React.ReactElement {
                 y1={165}
                 x2={targetX}
                 y2={28 + BH + 5}
-                stroke="var(--diag-line)"
-                strokeWidth={1.6}
+                stroke="var(--diag-ink)"
+                strokeWidth={1.8}
                 strokeDasharray="4 3"
                 markerEnd="url(#kvArrow)"
+              />
+              <rect
+                x={x + 2.5}
+                y={166 + 2.5}
+                width={68}
+                height={28}
+                rx={5}
+                fill="#111111"
               />
               <rect
                 x={x}
@@ -369,9 +409,9 @@ function PagedView(): React.ReactElement {
                 width={68}
                 height={28}
                 rx={5}
-                fill="var(--diag-amber-bg)"
-                stroke="var(--diag-amber-border)"
-                strokeWidth={1.6}
+                fill="#ffe066"
+                stroke="#111111"
+                strokeWidth={2}
               />
               <text
                 x={x + 34}
@@ -380,7 +420,7 @@ function PagedView(): React.ReactElement {
                 fontFamily={FONT}
                 fontSize={10}
                 fontWeight={700}
-                fill="var(--diag-text)"
+                fill="#111111"
               >
                 -&gt; blk {physBlock}
               </text>
@@ -390,14 +430,22 @@ function PagedView(): React.ReactElement {
 
         {/* Shared prefix badge */}
         <rect
+          x={PAD + 306 + 2.5}
+          y={140 + 2.5}
+          width={254}
+          height={46}
+          rx={7}
+          fill="#111111"
+        />
+        <rect
           x={PAD + 306}
           y={140}
           width={254}
           height={46}
           rx={7}
-          fill="var(--diag-green-bg)"
-          stroke="var(--diag-green-border)"
-          strokeWidth={1.6}
+          fill="#c4f1a4"
+          stroke="#111111"
+          strokeWidth={2}
         />
         <text
           x={PAD + 433}
@@ -406,7 +454,7 @@ function PagedView(): React.ReactElement {
           fontFamily={FONT}
           fontSize={10.5}
           fontWeight={700}
-          fill="var(--diag-text)"
+          fill="#111111"
         >
           Block 0 shared across Seq A &amp; B
         </text>
@@ -416,7 +464,7 @@ function PagedView(): React.ReactElement {
           textAnchor="middle"
           fontFamily={FONT}
           fontSize={9.5}
-          fill="var(--diag-text-sub)"
+          fill="#222222"
         >
           zero duplicate prefix KV memory
         </text>

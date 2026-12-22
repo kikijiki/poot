@@ -10,32 +10,31 @@ type Bar = {
   start: number;
   end: number;
   fill: string;
-  stroke: string;
 };
 
-const REQ_TONE = {
-  A: { fill: "var(--diag-teal-bg)", stroke: "var(--diag-teal-border)" },
-  B: { fill: "var(--diag-green-bg)", stroke: "var(--diag-green-border)" },
-  C: { fill: "var(--diag-rose-bg)", stroke: "var(--diag-rose-border)" },
-  D: { fill: "var(--diag-amber-bg)", stroke: "var(--diag-amber-border)" },
-  E: { fill: "var(--diag-purple-bg)", stroke: "var(--diag-purple-border)" },
+const REQ_FILL = {
+  A: "#9be7ff",
+  B: "#c4f1a4",
+  C: "#ffb3c7",
+  D: "#ffe066",
+  E: "#d3b8ff",
 };
 
 const STATIC_SLOTS: Bar[] = [
-  { slot: 0, label: "A", start: 0, end: 12, ...REQ_TONE.A },
-  { slot: 1, label: "B", start: 0, end: 6, ...REQ_TONE.B },
-  { slot: 2, label: "C", start: 0, end: 18, ...REQ_TONE.C },
+  { slot: 0, label: "A", start: 0, end: 12, fill: REQ_FILL.A },
+  { slot: 1, label: "B", start: 0, end: 6, fill: REQ_FILL.B },
+  { slot: 2, label: "C", start: 0, end: 18, fill: REQ_FILL.C },
   // In static batching: batch 1 runs until step 18 (slowest), then batch 2 starts
-  { slot: 0, label: "D", start: 18, end: 30, ...REQ_TONE.D },
-  { slot: 1, label: "E", start: 18, end: 40, ...REQ_TONE.E },
+  { slot: 0, label: "D", start: 18, end: 30, fill: REQ_FILL.D },
+  { slot: 1, label: "E", start: 18, end: 40, fill: REQ_FILL.E },
 ];
 
 const CONTINUOUS_SLOTS: Bar[] = [
-  { slot: 0, label: "A", start: 0, end: 12, ...REQ_TONE.A },
-  { slot: 1, label: "B", start: 0, end: 6, ...REQ_TONE.B },
-  { slot: 2, label: "C", start: 0, end: 18, ...REQ_TONE.C },
-  { slot: 1, label: "D", start: 6, end: 22, ...REQ_TONE.D }, // B finishes at 6 -> D takes slot 1
-  { slot: 0, label: "E", start: 12, end: 28, ...REQ_TONE.E }, // A finishes at 12 -> E takes slot 0
+  { slot: 0, label: "A", start: 0, end: 12, fill: REQ_FILL.A },
+  { slot: 1, label: "B", start: 0, end: 6, fill: REQ_FILL.B },
+  { slot: 2, label: "C", start: 0, end: 18, fill: REQ_FILL.C },
+  { slot: 1, label: "D", start: 6, end: 22, fill: REQ_FILL.D }, // B finishes at 6 -> D takes slot 1
+  { slot: 0, label: "E", start: 12, end: 28, fill: REQ_FILL.E }, // A finishes at 12 -> E takes slot 0
 ];
 
 const N_SLOTS = 3;
@@ -97,19 +96,27 @@ function BatchChart({ mode }: { mode: Mode }): React.ReactElement {
         fontFamily={FONT}
         fontSize={11.5}
         fontWeight={700}
-        fill="var(--diag-text)"
+        fill="var(--diag-ink)"
       >
         Finish step: t = {maxT}
       </text>
+      <rect
+        x={badgeX + 2.5}
+        y={6 + 2.5}
+        width={badgeW}
+        height={24}
+        rx={5}
+        fill="#111111"
+      />
       <rect
         x={badgeX}
         y={6}
         width={badgeW}
         height={24}
         rx={5}
-        fill={util > 80 ? "var(--diag-green-bg)" : "var(--diag-amber-bg)"}
-        stroke={util > 80 ? "var(--diag-green-border)" : "var(--diag-amber-border)"}
-        strokeWidth={1.6}
+        fill={util > 80 ? "#c4f1a4" : "#ffe066"}
+        stroke="#111111"
+        strokeWidth={2}
       />
       <text
         x={badgeX + badgeW / 2}
@@ -118,7 +125,7 @@ function BatchChart({ mode }: { mode: Mode }): React.ReactElement {
         fontFamily={FONT}
         fontSize={10.5}
         fontWeight={700}
-        fill="var(--diag-text)"
+        fill="#111111"
       >
         {util}% slot util
       </text>
@@ -133,7 +140,7 @@ function BatchChart({ mode }: { mode: Mode }): React.ReactElement {
           fontFamily={FONT}
           fontSize={10.5}
           fontWeight={700}
-          fill="var(--diag-text)"
+          fill="var(--diag-ink)"
         >
           slot {s}
         </text>
@@ -149,8 +156,8 @@ function BatchChart({ mode }: { mode: Mode }): React.ReactElement {
                 y1={PAD.top - 4}
                 x2={PAD.left + t * T_SCALE}
                 y2={PAD.top + N_SLOTS * (SLOT_H + SLOT_GAP) - SLOT_GAP + 2}
-                stroke="var(--diag-border-strong)"
-                strokeOpacity={0.55}
+                stroke="var(--diag-ink)"
+                strokeOpacity={0.28}
                 strokeWidth={1.2}
                 strokeDasharray="3 3"
               />
@@ -161,7 +168,7 @@ function BatchChart({ mode }: { mode: Mode }): React.ReactElement {
                 fontFamily={FONT}
                 fontSize={9.5}
                 fontWeight={600}
-                fill="var(--diag-text-muted)"
+                fill="var(--diag-sub)"
               >
                 {t}
               </text>
@@ -182,9 +189,9 @@ function BatchChart({ mode }: { mode: Mode }): React.ReactElement {
               width={w}
               height={SLOT_H}
               rx={5}
-              fill="var(--diag-panel)"
-              stroke="var(--diag-border-strong)"
-              strokeWidth={1.4}
+              fill="#ffffff"
+              stroke="#111111"
+              strokeWidth={1.6}
               strokeDasharray="4 3"
             />
             <text
@@ -193,7 +200,7 @@ function BatchChart({ mode }: { mode: Mode }): React.ReactElement {
               textAnchor="middle"
               fontFamily={FONT}
               fontSize={9.5}
-              fill="var(--diag-text-muted)"
+              fill="#333333"
             >
               idle
             </text>
@@ -209,14 +216,22 @@ function BatchChart({ mode }: { mode: Mode }): React.ReactElement {
         return (
           <g key={`${r.label}-${i}`}>
             <rect
+              x={x + 2.5}
+              y={y + 2.5}
+              width={w}
+              height={SLOT_H}
+              rx={5}
+              fill="#111111"
+            />
+            <rect
               x={x}
               y={y}
               width={w}
               height={SLOT_H}
               rx={5}
               fill={r.fill}
-              stroke={r.stroke}
-              strokeWidth={1.6}
+              stroke="#111111"
+              strokeWidth={2}
             />
             <text
               x={x + w / 2}
@@ -225,7 +240,7 @@ function BatchChart({ mode }: { mode: Mode }): React.ReactElement {
               fontFamily={FONT}
               fontSize={11}
               fontWeight={700}
-              fill="var(--diag-text)"
+              fill="#111111"
             >
               req {r.label}
             </text>
@@ -241,7 +256,7 @@ function BatchChart({ mode }: { mode: Mode }): React.ReactElement {
         fontFamily={FONT}
         fontSize={10}
         fontWeight={600}
-        fill="var(--diag-text-muted)"
+        fill="var(--diag-sub)"
       >
         decode token step
       </text>

@@ -19,7 +19,7 @@ const STRATEGIES: Strategy[] = [
       "One dispatch per primitive eqn, per token: over a thousand for a 24-layer decoder (illustrative count).",
     dispatches: 1400,
     hostCalls: 1400,
-    fill: "var(--diag-fill-rose)",
+    fill: "#ffb3c7",
     activeBtnClass: styles.neoBtnActiveRed,
   },
   {
@@ -29,7 +29,7 @@ const STRATEGIES: Strategy[] = [
       "Pointwise, reduction, and flash-attention fusion: tens of dispatches (illustrative count).",
     dispatches: 80,
     hostCalls: 80,
-    fill: "var(--diag-fill-amber)",
+    fill: "#ffe066",
     activeBtnClass: styles.neoBtnActive,
   },
   {
@@ -39,7 +39,7 @@ const STRATEGIES: Strategy[] = [
       "Illustrative native replay: one graph launch for the recorded dispatch sequence on PTX. ROCm replays AQL packets; raw Vulkan resubmits recorded command buffers, one fence wait per submission; wgpu re-encodes cached dispatches and may split submissions. Full token steps also update inputs and read outputs.",
     dispatches: 80,
     hostCalls: 1,
-    fill: "var(--diag-fill-green)",
+    fill: "#c4f1a4",
     activeBtnClass: styles.neoBtnActiveBlue,
   },
 ];

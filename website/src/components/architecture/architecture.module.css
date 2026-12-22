@@ -1,45 +1,17 @@
-/* Architecture diagrams and interactive widgets styled to match the poot site palette
-   (warm ink dark mode and soft blush-white light mode). */
+/* Neo-brutalist architecture diagrams and interactive widgets (matching website/diagrams/*.svg) */
 
 .diagramCard {
   --diag-bg: #f8f0f2;
-  --diag-panel: #fffcfc;
-  --diag-surface-hover: #f2e5e9;
-  --diag-border: #dfd1d8;
-  --diag-border-strong: #c8b4be;
-  --diag-line: #6c5d67;
-  --diag-text: #1f1620;
-  --diag-text-sub: #4c3d47;
-  --diag-text-muted: #6c5d67;
-  --diag-bar-track: #ece1e5;
-  --diag-shadow: 0 2px 8px rgba(31, 22, 32, 0.06);
-
-  --diag-teal-bg: #e6f6fb;
-  --diag-teal-border: #0e7490;
-  --diag-green-bg: #e7f7ed;
-  --diag-green-border: #15803d;
-  --diag-purple-bg: #f1ebfe;
-  --diag-purple-border: #6d48b8;
-  --diag-amber-bg: #fdf3dc;
-  --diag-amber-border: #b45309;
-  --diag-rose-bg: #fdecef;
-  --diag-rose-border: #d1344f;
-  --diag-neutral-bg: #fffcfc;
-  --diag-neutral-border: #c8b4be;
-
-  --diag-fill-teal: #0e7490;
-  --diag-fill-green: #15803d;
-  --diag-fill-purple: #6d48b8;
-  --diag-fill-amber: #b45309;
-  --diag-fill-rose: #d1344f;
-
+  --diag-ink: #111111;
+  --diag-sub: #333333;
+  --diag-shadow: #111111;
   margin: 1.75rem 0;
   padding: 1.25rem 1.35rem;
   background: var(--diag-bg);
-  color: var(--diag-text);
-  border: 1px solid var(--diag-border);
-  border-radius: 10px;
-  box-shadow: var(--diag-shadow);
+  color: var(--diag-ink);
+  border: 2.5px solid #111111;
+  border-radius: 12px;
+  box-shadow: 6px 6px 0 var(--diag-shadow);
   font-family: var(--ifm-font-family-monospace);
   font-size: 0.85rem;
   box-sizing: border-box;
@@ -48,35 +20,9 @@
 
 :global([data-theme='dark']) .diagramCard {
   --diag-bg: var(--poot-surface, #241c2b);
-  --diag-panel: #1d1624;
-  --diag-surface-hover: #352940;
-  --diag-border: #3a2f44;
-  --diag-border-strong: #534461;
-  --diag-line: #a898a6;
-  --diag-text: #f3eaf0;
-  --diag-text-sub: #d4c6d1;
-  --diag-text-muted: #a898a6;
-  --diag-bar-track: #32273c;
-  --diag-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
-
-  --diag-teal-bg: #17303d;
-  --diag-teal-border: #48b8cf;
-  --diag-green-bg: #173327;
-  --diag-green-border: #4ade80;
-  --diag-purple-bg: #2b2144;
-  --diag-purple-border: #b79cff;
-  --diag-amber-bg: #382b18;
-  --diag-amber-border: #f5b841;
-  --diag-rose-bg: #3a1d2b;
-  --diag-rose-border: #ff8fa3;
-  --diag-neutral-bg: #2c2235;
-  --diag-neutral-border: #534461;
-
-  --diag-fill-teal: #5eead4;
-  --diag-fill-green: #4ade80;
-  --diag-fill-purple: #b79cff;
-  --diag-fill-amber: #f5b841;
-  --diag-fill-rose: #ff7a93;
+  --diag-ink: #f3eaf0;
+  --diag-sub: #cdbfcb;
+  --diag-shadow: #0b080f;
 }
 
 .diagramHeader {
@@ -89,66 +35,60 @@
 }
 
 .diagramTitle {
-  font-size: 1.02rem;
+  font-size: 1.05rem;
   font-weight: 700;
-  color: var(--diag-text);
+  color: var(--diag-ink);
   line-height: 1.3;
 }
 
 .diagramSubtitle {
   font-size: 0.78rem;
-  color: var(--diag-text-sub);
+  color: var(--diag-sub);
   margin-top: 0.2rem;
   line-height: 1.4;
 }
 
 .diagramFooter {
   font-size: 0.74rem;
-  color: var(--diag-text-muted);
+  color: var(--diag-sub);
   margin-top: 0.85rem;
   line-height: 1.45;
   text-align: center;
 }
 
 .diagramFooter code {
-  background: var(--diag-panel);
-  color: var(--diag-text);
-  border: 1px solid var(--diag-border-strong);
+  background: #ffffff;
+  color: #111111;
+  border: 1.5px solid #111111;
   border-radius: 4px;
   padding: 0.05rem 0.3rem;
   font-size: 0.73rem;
 }
 
-/* Shared semantic colour fills */
+/* Shared neo-brutalist colour fills (matching website/diagrams/*.svg) */
 
 .fillTeal {
-  background: var(--diag-teal-bg);
-  border-color: var(--diag-teal-border);
+  background: #9be7ff;
 }
 
 .fillBlue {
-  background: var(--diag-green-bg);
-  border-color: var(--diag-green-border);
+  background: #c4f1a4;
 }
 
 .fillPurple {
-  background: var(--diag-purple-bg);
-  border-color: var(--diag-purple-border);
+  background: #d3b8ff;
 }
 
 .fillAmber {
-  background: var(--diag-amber-bg);
-  border-color: var(--diag-amber-border);
+  background: #ffe066;
 }
 
 .fillRed {
-  background: var(--diag-rose-bg);
-  border-color: var(--diag-rose-border);
+  background: #ffb3c7;
 }
 
 .fillGrey {
-  background: var(--diag-neutral-bg);
-  border-color: var(--diag-neutral-border);
+  background: #ffffff;
 }
 
 /* Controls: tabs and buttons inside diagram cards */
@@ -156,7 +96,7 @@
 .controlRow {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem;
+  gap: 0.55rem;
   justify-content: center;
   align-items: center;
   margin-bottom: 1rem;
@@ -164,53 +104,55 @@
 
 .neoBtn {
   font-family: var(--ifm-font-family-monospace);
-  font-size: 0.79rem;
+  font-size: 0.8rem;
   font-weight: 600;
-  color: var(--diag-text-sub);
-  background: var(--diag-panel);
-  border: 1px solid var(--diag-border-strong);
-  border-radius: 7px;
-  padding: 0.36rem 0.8rem;
+  color: #111111;
+  background: #ffffff;
+  border: 2px solid #111111;
+  border-radius: 8px;
+  box-shadow: 3px 3px 0 #111111;
+  padding: 0.38rem 0.85rem;
   cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  transition: transform 0.1s ease, box-shadow 0.1s ease, background 0.12s ease;
 }
 
 .neoBtn:hover:not(:disabled) {
-  background: var(--diag-surface-hover);
-  color: var(--diag-text);
+  transform: translate(-1px, -1px);
+  box-shadow: 4px 4px 0 #111111;
 }
 
 .neoBtn:disabled {
-  opacity: 0.42;
+  opacity: 0.45;
   cursor: default;
+  box-shadow: 2px 2px 0 #111111;
 }
 
 .neoBtnActive {
-  background: var(--diag-amber-bg);
-  border-color: var(--diag-amber-border);
-  color: var(--diag-text);
+  background: #ffe066;
   font-weight: 700;
+  transform: translate(1px, 1px);
+  box-shadow: 2px 2px 0 #111111;
 }
 
 .neoBtnActiveTeal {
-  background: var(--diag-teal-bg);
-  border-color: var(--diag-teal-border);
-  color: var(--diag-text);
+  background: #9be7ff;
   font-weight: 700;
+  transform: translate(1px, 1px);
+  box-shadow: 2px 2px 0 #111111;
 }
 
 .neoBtnActiveBlue {
-  background: var(--diag-green-bg);
-  border-color: var(--diag-green-border);
-  color: var(--diag-text);
+  background: #c4f1a4;
   font-weight: 700;
+  transform: translate(1px, 1px);
+  box-shadow: 2px 2px 0 #111111;
 }
 
 .neoBtnActiveRed {
-  background: var(--diag-rose-bg);
-  border-color: var(--diag-rose-border);
-  color: var(--diag-text);
+  background: #ffb3c7;
   font-weight: 700;
+  transform: translate(1px, 1px);
+  box-shadow: 2px 2px 0 #111111;
 }
 
 /* Pipeline and Backend box-and-arrow diagrams */
@@ -228,16 +170,17 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  width: 390px;
+  width: 380px;
   max-width: 100%;
   box-sizing: border-box;
-  padding: 0.62rem 1rem;
-  border-radius: 8px;
-  border: 1.5px solid var(--diag-border-strong);
-  color: var(--diag-text) !important;
+  padding: 0.6rem 1rem;
+  border-radius: 10px;
+  border: 2.5px solid #111111;
+  box-shadow: 4px 4px 0 #111111;
+  color: #111111 !important;
   text-decoration: none !important;
   text-align: center;
-  transition: transform 0.12s ease, filter 0.12s ease, box-shadow 0.12s ease;
+  transition: transform 0.1s ease, box-shadow 0.1s ease;
   cursor: pointer;
 }
 
@@ -247,53 +190,53 @@
 
 .layerBox:hover,
 .layerBoxActive {
-  transform: translateY(-1px);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
-  color: var(--diag-text) !important;
+  transform: translate(-1.5px, -1.5px);
+  box-shadow: 6px 6px 0 #111111;
+  color: #111111 !important;
 }
 
 .layerBoxStatic:hover {
   transform: none;
-  box-shadow: none;
+  box-shadow: 4px 4px 0 #111111;
 }
 
 .layerLabel {
   font-weight: 700;
-  font-size: 0.87rem;
-  color: var(--diag-text);
+  font-size: 0.88rem;
+  color: #111111;
 }
 
 .layerSublabel {
   font-size: 0.74rem;
-  color: var(--diag-text-sub);
+  color: #222222;
   margin-top: 2px;
   line-height: 1.35;
 }
 
 .arrow {
-  width: 2px;
-  height: 20px;
-  background: var(--diag-line);
+  width: 3px;
+  height: 22px;
+  background: var(--diag-ink);
   position: relative;
-  margin-bottom: 5px;
+  margin-bottom: 4px;
 }
 
 .arrow::after {
   content: "";
   position: absolute;
-  bottom: -5px;
+  bottom: -6px;
   left: 50%;
   transform: translateX(-50%);
-  border-left: 5px solid transparent;
-  border-right: 5px solid transparent;
-  border-top: 7px solid var(--diag-line);
+  border-left: 6px solid transparent;
+  border-right: 6px solid transparent;
+  border-top: 8px solid var(--diag-ink);
 }
 
 .forkRow {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 0.75rem 0.9rem;
+  gap: 0.8rem 1rem;
   width: 100%;
   max-width: 100%;
 }
@@ -314,12 +257,12 @@
 
 .legend {
   display: flex;
-  gap: 0.85rem 1.3rem;
+  gap: 0.9rem 1.35rem;
   justify-content: center;
-  margin-top: 1.15rem;
+  margin-top: 1.25rem;
   font-size: 0.75rem;
   font-weight: 600;
-  color: var(--diag-text-sub);
+  color: var(--diag-ink);
   flex-wrap: wrap;
 }
 
@@ -331,10 +274,11 @@
 
 .legendSwatch {
   display: inline-block;
-  width: 12px;
-  height: 12px;
+  width: 13px;
+  height: 13px;
   border-radius: 3px;
-  border: 1.5px solid var(--diag-border-strong);
+  border: 2px solid #111111;
+  box-shadow: 2px 2px 0 #111111;
   flex-shrink: 0;
 }
 
@@ -342,14 +286,15 @@
 
 .timelinePanel {
   padding: 1rem 1.1rem;
-  background: var(--diag-panel);
-  border: 1px solid var(--diag-border);
-  border-radius: 8px;
+  background: #ffffff;
+  border: 2.5px solid #111111;
+  border-radius: 10px;
+  box-shadow: 4px 4px 0 #111111;
 }
 
 .timelineDesc {
   font-size: 0.8rem;
-  color: var(--diag-text-sub);
+  color: #222222;
   margin-bottom: 1rem;
   line-height: 1.45;
 }
@@ -366,23 +311,23 @@
   width: 195px;
   font-size: 0.78rem;
   font-weight: 700;
-  color: var(--diag-text);
+  color: #111111;
   flex-shrink: 0;
 }
 
 .timelineBar {
   flex: 1 1 140px;
-  height: 18px;
-  background: var(--diag-bar-track);
-  border: 1px solid var(--diag-border-strong);
-  border-radius: 4px;
+  height: 20px;
+  background: #f3ead0;
+  border: 2px solid #111111;
+  border-radius: 5px;
   overflow: hidden;
   box-sizing: border-box;
 }
 
 .timelineBarFill {
   height: 100%;
-  border-radius: 3px;
+  border-right: 2px solid #111111;
   box-sizing: border-box;
   transition: width 0.25s ease;
 }
@@ -391,7 +336,7 @@
   width: 56px;
   font-size: 0.84rem;
   font-weight: 700;
-  color: var(--diag-text);
+  color: #111111;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
@@ -402,19 +347,21 @@
   display: inline-block;
   font-size: 0.76rem;
   font-weight: 700;
-  color: var(--diag-text);
-  background: var(--diag-teal-bg);
-  border: 1px solid var(--diag-teal-border);
+  color: #111111;
+  background: #9be7ff;
+  border: 2px solid #111111;
   border-radius: 6px;
-  padding: 0.22rem 0.62rem;
+  box-shadow: 2px 2px 0 #111111;
+  padding: 0.2rem 0.6rem;
   margin-bottom: 0.75rem;
   max-width: 100%;
   overflow-wrap: anywhere;
 }
 
 .kernelCodeFrame {
-  border: 1px solid var(--diag-border-strong);
+  border: 2px solid #111111;
   border-radius: 8px;
+  box-shadow: 4px 4px 0 #111111;
   overflow: hidden;
   margin-bottom: 0.85rem;
 }
@@ -426,10 +373,11 @@
 
 .kernelNoteBox {
   font-size: 0.78rem;
-  color: var(--diag-text);
-  background: var(--diag-panel);
-  border: 1px solid var(--diag-border-strong);
+  color: #111111;
+  background: #ffe066;
+  border: 2px solid #111111;
   border-radius: 8px;
+  box-shadow: 3px 3px 0 #111111;
   padding: 0.55rem 0.8rem;
   line-height: 1.45;
 }
@@ -442,32 +390,26 @@
 }
 
 .stepDot {
-  width: 12px;
-  height: 12px;
+  width: 14px;
+  height: 14px;
   border-radius: 4px;
-  border: 1px solid var(--diag-border-strong);
-  background: var(--diag-panel);
+  border: 2px solid #111111;
+  background: #ffffff;
+  box-shadow: 2px 2px 0 #111111;
   cursor: pointer;
   padding: 0;
-  transition: background 0.12s ease, border-color 0.12s ease;
 }
 
 .stepDotActive {
-  background: var(--diag-rose-bg);
-  border-color: var(--diag-rose-border);
-}
-
-.stepStatusLabel {
-  font-size: 0.82rem;
-  font-weight: 700;
-  color: var(--diag-text);
-  min-width: 220px;
-  text-align: center;
+  background: #ffb3c7;
+  transform: translate(1px, 1px);
+  box-shadow: 1px 1px 0 #111111;
 }
 
 @media (max-width: 600px) {
   .diagramCard {
     padding: 0.95rem 0.85rem;
+    box-shadow: 4px 4px 0 #111111;
   }
 
   .forkBranch {
