@@ -33,8 +33,8 @@ use poot_llm::driver::error::{DriverError, Unsupported};
 use poot_llm::driver::placement::{BalanceError, LayerBytes, Placement, balance_layers};
 use poot_llm::driver::{
     AdmittedKvLayout, BackendChoice, DraftPolicy, Driver, DriverCaps, DriverOptions, EncodeShapes,
-    EntrySuffix, ModelHandle, PlannedPrograms, PoolShape, PreparedSetLimits, Serving,
-    ServingShapes, Warm,
+    EntrySuffix, HostedResidency, ModelHandle, PlannedPrograms, PoolShape, PreparedSetLimits,
+    Serving, ServingShapes, Warm,
 };
 use poot_models::io::ModelSchema;
 use poot_models::model::KvDtype;
@@ -73,6 +73,8 @@ pub(crate) struct EngineArgs {
     pub(crate) embeds: bool,
     /// Pool rows per routed selection when experts are paged ([`Driver::with_expert_pool`]).
     pub(crate) expert_pool: Option<NonZeroUsize>,
+    /// Residency policy for off-device `HOSTED_ROWS` weight tables ([`Driver::with_hosted_residency`]).
+    pub(crate) hosted_residency: HostedResidency,
     /// The KV cache dtype the operator asked for ([`DriverOptions::kv_dtype`]); `None` takes the model's
     /// preference or the engine default.
     pub(crate) kv_dtype: Option<KvDtype>,
@@ -92,6 +94,7 @@ impl EngineArgs {
             chain: None,
             embeds: false,
             expert_pool: None,
+            hosted_residency: HostedResidency::default(),
             kv_dtype: None,
             matmul_precision: None,
             check_ranges: false,
@@ -133,6 +136,13 @@ impl EngineArgs {
     pub(crate) fn with_expert_pool(self, expert_pool: Option<NonZeroUsize>) -> Self {
         Self {
             expert_pool,
+            ..self
+        }
+    }
+
+    pub(crate) fn with_hosted_residency(self, hosted_residency: HostedResidency) -> Self {
+        Self {
+            hosted_residency,
             ..self
         }
     }
@@ -943,7 +953,9 @@ fn fit_and_prepare(
         planned_for, chosen,
         "the fit chose the candidate planned last"
     );
-    let driver = launch.driver(plan)?;
+    let driver = launch
+        .driver(plan)?
+        .with_hosted_residency(args.hosted_residency);
     let rows = [chosen.rows];
     let prepare_started = Instant::now();
     let driver = match workload {

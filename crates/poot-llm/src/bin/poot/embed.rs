@@ -7,7 +7,6 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::ValueEnum;
-use poot_llm::driver::open_executor;
 use poot_llm::encoders::{CrossEncoder, SentenceEncoder};
 
 use crate::DeviceArgs;
@@ -49,7 +48,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
         texts,
         device,
     } = args;
-    let executor = open_executor(device.backend)?;
+    let executor = device.open_executor()?;
     let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
     match mode {
         Mode::Similarity => {

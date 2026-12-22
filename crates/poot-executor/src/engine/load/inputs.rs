@@ -210,7 +210,6 @@ impl<D: Device> EntryLoader<'_, D> {
                             .loaded
                             .binder
                             .hosted_table(id, source, &meta.aval, storage)?;
-                        self.loaded.binder.release_hosted(&table);
                         let name = format!("hosted rows {source}");
                         let (buffer, elems, storage) = match table.packed_words(&meta.aval) {
                             // A packed carrier is `u32` words whatever the slot's declared I8 type.

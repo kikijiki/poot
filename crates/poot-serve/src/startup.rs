@@ -87,6 +87,7 @@ pub(crate) fn engine_args(config: &ServeConfig, draft: DraftPolicy) -> EngineArg
         .with_placement(config.placement_spec())
         .with_decode_chain_steps(config.decode_chain_steps)
         .with_expert_pool(config.expert_pool)
+        .with_hosted_residency(config.hosted_residency())
         .with_kv_dtype(config.kv_dtype)
         .with_matmul_precision(config.matmul_precision)
         .with_check_ranges(config.check_ranges)
@@ -329,6 +330,7 @@ fn spawn_engine(
                 model = plan.model,
                 rows = plan.rows(),
                 chain = plan.caps.chain.map(std::num::NonZeroUsize::get),
+                hosted_weights = %driver.hosted_residency(),
                 workload = ?plan.workload,
                 budget = ?plan.budget.devices,
                 host_staging_bytes = plan.budget.planned_host_staging_bytes,
@@ -486,7 +488,15 @@ pub(crate) fn run() -> Result<()> {
     // The vision towers open first, so the engine fits its workload to the memory the towers left.
     let images = model
         .front_end()
-        .map(|_| spawn_image_front_end(&mut workers, &health, Arc::clone(&model), config.backend))
+        .map(|_| {
+            spawn_image_front_end(
+                &mut workers,
+                &health,
+                Arc::clone(&model),
+                config.backend,
+                config.hosted_residency(),
+            )
+        })
         .transpose()?;
     let args = engine_args(&config, draft);
     let StartedEngine {

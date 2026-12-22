@@ -532,6 +532,12 @@ impl Executor for Counting {
     fn free_memory_bytes(&self) -> Option<u64> {
         self.inner.free_memory_bytes()
     }
+    fn set_hosted_residency(&mut self, residency: poot_executor::HostedResidency) {
+        self.inner.set_hosted_residency(residency);
+    }
+    fn hosted_residency(&self) -> poot_executor::HostedResidency {
+        self.inner.hosted_residency()
+    }
     fn load_weights(
         &mut self,
         store: Arc<WeightStore>,

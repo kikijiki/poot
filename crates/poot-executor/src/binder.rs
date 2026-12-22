@@ -31,6 +31,7 @@ use poot_tensor::{DType, HostView};
 use poot_weights::{HandleFormat, WeightId, WeightMap, WeightView};
 
 use crate::error::{BindError, DeviceLoadError, ExecError, SourceCut, UnsupportedProgram};
+use crate::hosted_residency::{HostedByteSpan, ResolvedHostedResidency};
 use crate::lanes::{EncodeError, Encoding, first_non_finite_f16, first_past_f16_range};
 
 /// A position in an entry's `locals`: the buffers the entry owns outright. Distinct from an arena slot, a weight,
@@ -1167,24 +1168,91 @@ impl WeightBinder {
         })
     }
 
-    /// Drop the page cache of `table`'s stored bytes (POOT-1424): nothing of a hosted table is read at load,
-    /// so only pages cached before it (a warm file) remain. Runtime row gathers fault their pages back on
-    /// demand and the kernel evicts them freely. Advisory; the bytes any later read returns do not change.
-    pub(crate) fn release_hosted(&self, table: &HostedTable) {
-        for run in &table.runs {
-            match (self.store.get(run.key.as_str()), table.kind) {
-                (Some(WeightEntry::Dense(entry)), RowKind::Dense { .. }) => {
-                    let row_bytes = entry.bytes().len() / entry.shape()[0];
-                    entry
-                        .bytes()
-                        .evict(run.rows.start * row_bytes..run.rows.end * row_bytes);
-                }
-                (Some(WeightEntry::Packed(payload)), RowKind::Packed { role, row_bytes }) => {
-                    payload.evict(role, run.rows.start * row_bytes..run.rows.end * row_bytes);
-                }
-                _ => unreachable!("load_weights checked every mapped key against this store"),
+    /// Every stored byte run of `tables` in this store, for [`HostedResidency`](crate::HostedResidency)
+    /// accounting, pre-population and eviction.
+    pub(crate) fn hosted_spans<'a>(
+        &self,
+        tables: impl IntoIterator<Item = &'a HostedTable>,
+    ) -> Vec<HostedByteSpan> {
+        let mut spans = Vec::new();
+        for table in tables {
+            for run in &table.runs {
+                let generation = self
+                    .store
+                    .generation(run.key.as_str())
+                    .expect("load_weights checked every mapped key against this store");
+                let (role, row_bytes) = match (self.store.get(run.key.as_str()), table.kind) {
+                    (Some(WeightEntry::Dense(entry)), RowKind::Dense { .. }) => {
+                        (None, entry.bytes().len() / entry.shape()[0])
+                    }
+                    (Some(_), RowKind::Packed { role, row_bytes }) => (Some(role), row_bytes),
+                    _ => unreachable!("load_weights checked every mapped key against this store"),
+                };
+                spans.push(HostedByteSpan {
+                    key: run.key.clone(),
+                    generation,
+                    role,
+                    bytes: run.rows.start * row_bytes..run.rows.end * row_bytes,
+                });
             }
         }
+        spans
+    }
+
+    /// Pre-populate clean read-only file-backed PTEs for `span` (`HostedResidency::Resident`).
+    pub(crate) fn populate_hosted_span(&self, span: &HostedByteSpan) {
+        match (self.store.get(span.key.as_str()), span.role) {
+            (Some(WeightEntry::Dense(entry)), None) => entry.bytes().populate(span.bytes.clone()),
+            (Some(WeightEntry::Packed(payload)), Some(role)) => {
+                payload.populate(role, span.bytes.clone());
+            }
+            _ => unreachable!("hosted_spans derived span from this store"),
+        }
+    }
+
+    /// Drop the page-cache pages of `span` (`HostedResidency::Stream`, POOT-1424). Advisory; the bytes
+    /// any later read returns do not change.
+    pub(crate) fn evict_hosted_span(&self, span: &HostedByteSpan) {
+        match (self.store.get(span.key.as_str()), span.role) {
+            (Some(WeightEntry::Dense(entry)), None) => entry.bytes().evict(span.bytes.clone()),
+            (Some(WeightEntry::Packed(payload)), Some(role)) => {
+                payload.evict(role, span.bytes.clone());
+            }
+            _ => unreachable!("hosted_spans derived span from this store"),
+        }
+    }
+
+    /// Check once per distinct mapped file (`StoredBytes::same_region`) that no checkpoint file read by
+    /// any of `tables` changed since it was mapped (ADR-0103). Used at entry bind and as the single
+    /// deduplicated pre-step `fstat` check per step in `Resident` mode.
+    pub(crate) fn check_hosted_sources<'a>(
+        &self,
+        tables: impl IntoIterator<Item = &'a HostedTable>,
+    ) -> Result<(), DeviceLoadError> {
+        let mut checked: Vec<&poot_quant::StoredBytes> = Vec::new();
+        for table in tables {
+            for run in &table.runs {
+                match (self.store.get(run.key.as_str()), table.kind) {
+                    (Some(WeightEntry::Dense(entry)), RowKind::Dense { .. }) => {
+                        let bytes = entry.bytes();
+                        if !checked.iter().any(|seen| seen.same_region(bytes)) {
+                            bytes.check_unchanged()?;
+                            checked.push(bytes);
+                        }
+                    }
+                    (Some(WeightEntry::Packed(payload)), RowKind::Packed { .. }) => {
+                        for bytes in payload.stored() {
+                            if !checked.iter().any(|seen| seen.same_region(bytes)) {
+                                bytes.check_unchanged()?;
+                                checked.push(bytes);
+                            }
+                        }
+                    }
+                    _ => unreachable!("load_weights checked every mapped key against this store"),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `Ok` when no file `table`'s rows are read from changed since it was mapped.
@@ -1203,16 +1271,24 @@ impl WeightBinder {
     ///
     /// An id outside the table is a typed [`BindError`] before a byte is returned, so nothing is written for a
     /// step that names a row the table lacks.
+    ///
+    /// In [`ResolvedHostedResidency::Stream`] mode, runs pre/post `check_table_sources`, `prefetch`
+    /// (`POSIX_FADV_WILLNEED`) and positional `pread` (`read_at` / `read_verified`). In
+    /// [`ResolvedHostedResidency::Resident`] mode (after the step's deduplicated pre-step
+    /// [`Self::check_hosted_sources`]), copies row bytes directly from the private mapping into `stored`
+    /// first and validates deferred block scales on `stored` ([`poot_quant::PackedPayload::slice_verified`]).
     pub(crate) fn gather_rows(
         &self,
         table: &HostedTable,
         ids: &[i32],
         storage: BufferStorage,
+        mode: ResolvedHostedResidency,
     ) -> Result<HostedBytes, ExecError> {
-        // ADR-0103 amendment: no page of a changed file is read, and the rows read are the validated bytes
-        // only if the file did not change while they were read. The check is of the files this table reads: a
-        // step gathers on every decode token, and a walk over every weight of the store costs milliseconds.
-        self.check_table_sources(table)?;
+        if mode == ResolvedHostedResidency::Stream {
+            // ADR-0103 amendment: no page of a changed file is read, and the rows read are the validated
+            // bytes only if the file did not change while they were read.
+            self.check_table_sources(table)?;
+        }
         let total: usize = table.runs.iter().map(|run| run.rows.len()).sum();
         debug_assert_eq!(total, table.rows);
         // Every id is checked before any row is read, and each row's place is resolved once.
@@ -1237,20 +1313,23 @@ impl WeightBinder {
                 rows: total,
             })?);
         }
-        // Hashed ids have no locality: ask the kernel for every row's pages at once, so the reads of a cold table
-        // overlap on the disk instead of queueing one behind the other.
-        for &(run, stored_row) in &located {
-            match (self.store.get(run.key.as_str()), table.kind) {
-                (Some(WeightEntry::Dense(entry)), RowKind::Dense { .. }) => {
-                    let row_bytes = entry.bytes().len() / entry.shape()[0];
-                    entry
-                        .bytes()
-                        .prefetch(stored_row * row_bytes..(stored_row + 1) * row_bytes);
+        if mode == ResolvedHostedResidency::Stream {
+            // Hashed ids have no locality: ask the kernel for every row's pages at once, so the reads of a
+            // cold table overlap on the disk instead of queueing one behind the other.
+            for &(run, stored_row) in &located {
+                match (self.store.get(run.key.as_str()), table.kind) {
+                    (Some(WeightEntry::Dense(entry)), RowKind::Dense { .. }) => {
+                        let row_bytes = entry.bytes().len() / entry.shape()[0];
+                        entry
+                            .bytes()
+                            .prefetch(stored_row * row_bytes..(stored_row + 1) * row_bytes);
+                    }
+                    (Some(WeightEntry::Packed(payload)), RowKind::Packed { role, row_bytes }) => {
+                        payload
+                            .prefetch(role, stored_row * row_bytes..(stored_row + 1) * row_bytes);
+                    }
+                    _ => unreachable!("load_weights checked every mapped key against this store"),
                 }
-                (Some(WeightEntry::Packed(payload)), RowKind::Packed { role, row_bytes }) => {
-                    payload.prefetch(role, stored_row * row_bytes..(stored_row + 1) * row_bytes);
-                }
-                _ => unreachable!("load_weights checked every mapped key against this store"),
             }
         }
         let mut stored = Vec::new();
@@ -1258,40 +1337,47 @@ impl WeightBinder {
             match (self.store.get(run.key.as_str()), table.kind) {
                 (Some(WeightEntry::Dense(entry)), RowKind::Dense { .. }) => {
                     let row_bytes = entry.bytes().len() / entry.shape()[0];
+                    let range = stored_row * row_bytes..(stored_row + 1) * row_bytes;
                     let at = stored.len();
                     stored.resize(at + row_bytes, 0);
-                    entry
-                        .bytes()
-                        .read_at(
-                            stored_row * row_bytes..(stored_row + 1) * row_bytes,
-                            &mut stored[at..],
-                        )
-                        .map_err(|source| DeviceLoadError::WeightRead {
-                            name: table.name.clone(),
-                            source,
-                        })?;
+                    let res = match mode {
+                        ResolvedHostedResidency::Stream => {
+                            entry.bytes().read_at(range, &mut stored[at..])
+                        }
+                        ResolvedHostedResidency::Resident => {
+                            entry.bytes().copy_slice(range, &mut stored[at..])
+                        }
+                    };
+                    res.map_err(|source| DeviceLoadError::WeightRead {
+                        name: table.name.clone(),
+                        source,
+                    })?;
                 }
                 (Some(WeightEntry::Packed(payload)), RowKind::Packed { role, row_bytes }) => {
-                    // A deferred payload's stored values are checked as the row is read (ADR-0103
-                    // amendment of 2026-10-27): a hosted row is content-checked like an uploaded one.
+                    // A deferred payload's stored values are checked on the private `stored` copy (ADR-0103
+                    // amendment of 2026-10-27): a hosted row is content-checked like an uploaded one in
+                    // both `Stream` (`read_verified`) and `Resident` (`slice_verified`) modes.
+                    let range = stored_row * row_bytes..(stored_row + 1) * row_bytes;
                     let at = stored.len();
                     stored.resize(at + row_bytes, 0);
-                    payload
-                        .read_verified(
-                            role,
-                            stored_row * row_bytes..(stored_row + 1) * row_bytes,
-                            &mut stored[at..],
-                        )
-                        .map_err(|error| match error {
-                            PayloadReadError::Read(source) => DeviceLoadError::WeightRead {
-                                name: table.name.clone(),
-                                source,
-                            },
-                            PayloadReadError::Content(source) => DeviceLoadError::WeightContent {
-                                name: table.name.clone(),
-                                source,
-                            },
-                        })?;
+                    let res = match mode {
+                        ResolvedHostedResidency::Stream => {
+                            payload.read_verified(role, range, &mut stored[at..])
+                        }
+                        ResolvedHostedResidency::Resident => {
+                            payload.slice_verified(role, range, &mut stored[at..])
+                        }
+                    };
+                    res.map_err(|error| match error {
+                        PayloadReadError::Read(source) => DeviceLoadError::WeightRead {
+                            name: table.name.clone(),
+                            source,
+                        },
+                        PayloadReadError::Content(source) => DeviceLoadError::WeightContent {
+                            name: table.name.clone(),
+                            source,
+                        },
+                    })?;
                 }
                 _ => unreachable!("load_weights checked every mapped key against this store"),
             }
@@ -1317,8 +1403,10 @@ impl WeightBinder {
             }
             RowKind::Packed { .. } => crate::lanes::encode_words(&stored),
         };
-        // The same check after the reads: a file modified while its rows were read is refused, not encoded.
-        self.check_table_sources(table)?;
+        if mode == ResolvedHostedResidency::Stream {
+            // The same check after the reads: a file modified while its rows were read is refused, not encoded.
+            self.check_table_sources(table)?;
+        }
         Ok(encoded)
     }
 }

@@ -10,11 +10,13 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::parser::ValueSource;
+use clap::{Arg, ArgAction, ArgMatches, Args, Command as ClapCommand, FromArgMatches, Parser};
 use poot_executor::DetailedTiming;
-use poot_llm::driver::MatmulPrecision;
 use poot_llm::driver::error::InvalidOptions;
-use poot_llm::driver::{BackendChoice, LoadOptions, UnknownBackend, WidthSplit};
+use poot_llm::driver::{
+    BackendChoice, HostedResidency, LoadOptions, MatmulPrecision, UnknownBackend, WidthSplit,
+};
 use poot_models::model::{KvDtype, UnknownKvDtype};
 use poot_target::{NotAPowerOfTwo, StepWidths};
 use poot_text::ChatTemplateOverride;
@@ -84,6 +86,61 @@ pub(crate) struct PromptLookup {
 pub(crate) struct DraftModel {
     pub(crate) path: String,
     pub(crate) k: NonZeroUsize,
+}
+
+/// CLI flags governing off-device hosted weight-table residency (`--hosted-weights` and `--low-ram`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HostedWeightsArgs {
+    residency: HostedResidency,
+}
+
+impl HostedWeightsArgs {
+    pub(crate) const fn residency(self) -> HostedResidency {
+        self.residency
+    }
+}
+
+impl FromArgMatches for HostedWeightsArgs {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        let explicit = (matches.value_source("hosted_weights") == Some(ValueSource::CommandLine))
+            .then(|| {
+                *matches
+                    .get_one::<HostedResidency>("hosted_weights")
+                    .expect("hosted_weights has a default value")
+            });
+        let low_ram = matches.get_flag("low_ram");
+        HostedResidency::resolve_cli(explicit, low_ram)
+            .map(|residency| Self { residency })
+            .map_err(|err| clap::Error::raw(clap::error::ErrorKind::ArgumentConflict, err))
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+impl Args for HostedWeightsArgs {
+    fn augment_args(cmd: ClapCommand) -> ClapCommand {
+        cmd.arg(
+            Arg::new("hosted_weights")
+                .long("hosted-weights")
+                .value_name("POLICY")
+                .default_value("auto")
+                .value_parser(clap::value_parser!(HostedResidency))
+                .help("How off-device hosted weight tables use host memory: `auto` (pre-populate clean file-backed pages in RAM when host and cgroup memory headroom fit, else `stream`), `resident` (always pre-populate clean file-backed pages at load and gather rows from the mapping), or `stream` (drop the table's page cache at load and stream touched rows per step by positional file reads)"),
+        )
+        .arg(
+            Arg::new("low_ram")
+                .long("low-ram")
+                .action(ArgAction::SetTrue)
+                .help("Shorthand for `--hosted-weights stream`: keep off-device hosted weight tables out of resident host memory. Refused with `--hosted-weights resident` or `--hosted-weights auto`"),
+        )
+    }
+
+    fn augment_args_for_update(cmd: ClapCommand) -> ClapCommand {
+        Self::augment_args(cmd)
+    }
 }
 
 /// Where the served model runs: the one default device of the backend, or a group of GPUs the operator
@@ -221,6 +278,8 @@ pub(crate) struct ServeConfig {
     /// and below the model's expert count; a model with no routed experts is refused at startup.
     #[arg(long, value_name = "ROWS", value_parser = parse_expert_pool)]
     pub(crate) expert_pool: Option<NonZeroUsize>,
+    #[command(flatten)]
+    pub(crate) hosted_weights: HostedWeightsArgs,
     /// The dtype the KV cache stores: f16, bf16 or f32 (the exact reference, twice the bytes). Without it the
     /// model's own preference applies, else f16. Attention computes in f32 whichever is stored.
     #[arg(long, value_name = "DTYPE", value_parser = parse_kv_dtype)]
@@ -404,6 +463,11 @@ impl ServeConfig {
             mmproj: self.mmproj.clone(),
             ..LoadOptions::default()
         }
+    }
+
+    /// The resolved off-device hosted weight-table residency policy (`--hosted-weights` / `--low-ram`).
+    pub(crate) const fn hosted_residency(&self) -> HostedResidency {
+        self.hosted_weights.residency()
     }
 
     /// The LoRA administration policy for a listener bound to `listener_ip`: the key `--lora-admin-key-file`

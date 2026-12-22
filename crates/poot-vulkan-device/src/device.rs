@@ -202,6 +202,10 @@ impl Device for VulkanDevice {
         self.ctx.memory_topology()
     }
 
+    fn unified_memory(&self) -> bool {
+        self.ctx.memory_topology().domain == poot_target::MemoryDomain::Host
+    }
+
     fn copy_mechanism(&mut self) -> poot_executor::CopyMechanism<'_, Self::Error> {
         poot_executor::CopyMechanism::Native
     }

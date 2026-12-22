@@ -600,6 +600,33 @@ impl PackedPayload {
         source
             .read_at(range.clone(), out)
             .map_err(PayloadReadError::Read)?;
+        self.verify_copied(source, range, out, StoredBytes::read_at)
+    }
+
+    /// Copy `range` of `role`'s source bytes from the private file mapping into `out` FIRST
+    /// ([`StoredBytes::copy_slice`]), and then check the stored values of a [`Self::content_pending`]
+    /// payload on `out` (zero TOCTOU between block-scale validation and device staging, zero `pread` or
+    /// `fadvise` syscalls). Panics if `role` is not one of this payload's sources.
+    pub fn slice_verified(
+        &self,
+        role: SourceRole,
+        range: std::ops::Range<usize>,
+        out: &mut [u8],
+    ) -> Result<(), PayloadReadError> {
+        let source = &self.source(role).bytes;
+        source
+            .copy_slice(range.clone(), out)
+            .map_err(PayloadReadError::Read)?;
+        self.verify_copied(source, range, out, StoredBytes::copy_slice)
+    }
+
+    fn verify_copied(
+        &self,
+        source: &StoredBytes,
+        range: std::ops::Range<usize>,
+        out: &[u8],
+        read_edge: impl Fn(&StoredBytes, std::ops::Range<usize>, &mut [u8]) -> Result<(), ReadError>,
+    ) -> Result<(), PayloadReadError> {
         let Content::Deferred = self.content else {
             return Ok(());
         };
@@ -616,7 +643,7 @@ impl PackedPayload {
             self.check_blocks(blocks, first, &out[first - range.start..last - range.start])?;
         }
         // The block a range starts or ends inside is checked on its own copy: the part outside the range is
-        // read beside the part in `out`.
+        // read beside the part already copied into `out`.
         let mut edges = Vec::with_capacity(2);
         if !range.start.is_multiple_of(block) {
             edges.push(range.start / block * block);
@@ -628,13 +655,10 @@ impl PackedPayload {
         for start in edges {
             let end = start + block;
             let (lo, hi) = (range.start.max(start), range.end.min(end));
-            source
-                .read_at(start..lo, &mut copy[..lo - start])
+            read_edge(source, start..lo, &mut copy[..lo - start])
                 .map_err(PayloadReadError::Read)?;
             copy[lo - start..hi - start].copy_from_slice(&out[lo - range.start..hi - range.start]);
-            source
-                .read_at(hi..end, &mut copy[hi - start..])
-                .map_err(PayloadReadError::Read)?;
+            read_edge(source, hi..end, &mut copy[hi - start..]).map_err(PayloadReadError::Read)?;
             self.check_blocks(blocks, start, &copy)?;
         }
         Ok(())
@@ -650,6 +674,12 @@ impl PackedPayload {
     /// ([`StoredBytes::prefetch`]). Panics if `role` is not one of this payload's sources.
     pub fn prefetch(&self, role: SourceRole, range: std::ops::Range<usize>) {
         self.source(role).bytes.prefetch(range);
+    }
+
+    /// Pre-populate clean read-only file-backed PTEs for `range` of `role`'s source bytes
+    /// ([`StoredBytes::populate`]). Panics if `role` is not one of this payload's sources.
+    pub fn populate(&self, role: SourceRole, range: std::ops::Range<usize>) {
+        self.source(role).bytes.populate(range);
     }
 
     fn block_check(&self) -> Result<std::sync::Arc<ContentCheck>, PackedWeightError> {
@@ -685,7 +715,7 @@ impl PackedPayload {
     }
 
     /// Every source's owner, in [`PackedWeight::sources`] order.
-    pub(crate) fn stored(&self) -> impl Iterator<Item = &StoredBytes> {
+    pub fn stored(&self) -> impl Iterator<Item = &StoredBytes> {
         self.sources.iter().map(|source| &source.bytes)
     }
 

@@ -63,8 +63,8 @@ use poot_llm::driver::identity::{resident_precision, RunIdentity};
 use poot_llm::driver::MatmulPrecision;
 use poot_llm::driver::{
     open_executor, open_timed_executor, AdmittedKvLayout, BackendChoice, Driver, DriverOptions,
-    DriverStats, EntrySuffix, GenerateRequest, ModelHandle, PhaseTiming, PreparedSetLimits,
-    Serving, ServingShapes, Warm,
+    DriverStats, EntrySuffix, GenerateRequest, HostedResidency, ModelHandle, PhaseTiming,
+    PreparedSetLimits, Serving, ServingShapes, Warm,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::model::KvDtype;
@@ -246,6 +246,8 @@ struct Config {
     /// validation fault naming the op and layer. A debugging mode (witness reductions and a readback per step),
     /// never part of a measurement.
     check_ranges: bool,
+    /// Off-device `HOSTED_ROWS` weight-table residency policy (`--hosted-weights` / `--low-ram`).
+    hosted_residency: HostedResidency,
     /// Artifacts the cache directory held before this process opened anything (`None`: no directory named).
     artifact_entries_at_start: Option<u64>,
 }
@@ -260,7 +262,7 @@ enum Invocation {
 /// Options that take a value and switches that do not. Everything else is an error: a flag the runner
 /// ignores would report a measurement the caller did not ask for. `--synthetic` is part of the suite's
 /// runner contract (the harness passes it to every runner); decode-curve contexts are always synthetic.
-const VALUE_FLAGS: [&str; 16] = [
+const VALUE_FLAGS: [&str; 17] = [
     "--roofline-fit",
     "--model-dir",
     "--gguf",
@@ -277,9 +279,11 @@ const VALUE_FLAGS: [&str; 16] = [
     "--prepared-state",
     "--kv-dtype",
     "--matmul-precision",
+    "--hosted-weights",
 ];
-const SWITCHES: [&str; 7] = [
+const SWITCHES: [&str; 8] = [
     "--check-ranges",
+    "--low-ram",
     "--roofline",
     "--prefill",
     "--json",
@@ -379,6 +383,13 @@ fn parse_args(args: &[String]) -> anyhow::Result<Invocation> {
             })
             .transpose()?,
         check_ranges: switches.contains("--check-ranges"),
+        hosted_residency: HostedResidency::resolve_cli(
+            values
+                .get("--hosted-weights")
+                .map(|name| name.parse::<HostedResidency>())
+                .transpose()?,
+            switches.contains("--low-ram"),
+        )?,
         artifact_entries_at_start: poot_codegen::CacheEnv::from_env().explicit_dir_entries(),
     };
 
@@ -715,6 +726,7 @@ struct DriverRecipe {
     kv_dtype: Option<KvDtype>,
     matmul_precision: Option<MatmulPrecision>,
     check_ranges: bool,
+    hosted_residency: HostedResidency,
     roofline: bool,
 }
 
@@ -887,8 +899,9 @@ impl DriverCell {
             ..options
         };
         let executor = self.executor.take().expect("checked above");
-        let driver =
-            Driver::new(Arc::clone(&self.handle), executor, options).context("open the driver")?;
+        let driver = Driver::new(Arc::clone(&self.handle), executor, options)
+            .context("open the driver")?
+            .with_hosted_residency(self.recipe.hosted_residency);
         let driver = if self.recipe.roofline {
             driver.with_phase_timing()
         } else {
@@ -1162,6 +1175,7 @@ fn open_driver_on(
             kv_dtype: config.kv_dtype,
             matmul_precision: config.matmul_precision,
             check_ranges: config.check_ranges,
+            hosted_residency: config.hosted_residency,
             roofline: config.roofline,
         },
         executor: Some(executor),
@@ -1926,6 +1940,13 @@ fn main() -> anyhow::Result<()> {
     if let Some(reason) = non_release_build(BUILD.profile, cfg!(debug_assertions)) {
         anyhow::bail!(reason);
     }
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .try_init();
     println!("{}", run(&config)?);
     Ok(())
 }
@@ -3141,6 +3162,35 @@ mod tests {
         // The range detector is a debugging switch: off unless asked for.
         assert!(!defaults.check_ranges);
         assert!(config(&["--check-ranges"]).check_ranges);
+        // Hosted-table residency defaults to `auto`, accepts `auto|resident|stream` and `--low-ram`,
+        // and rejects `--low-ram` combined with `--hosted-weights resident` or `--hosted-weights auto`.
+        assert_eq!(defaults.hosted_residency, HostedResidency::Auto);
+        assert_eq!(
+            config(&["--hosted-weights", "auto"]).hosted_residency,
+            HostedResidency::Auto
+        );
+        assert_eq!(
+            config(&["--hosted-weights", "resident"]).hosted_residency,
+            HostedResidency::Resident
+        );
+        assert_eq!(
+            config(&["--hosted-weights", "stream"]).hosted_residency,
+            HostedResidency::Stream
+        );
+        assert_eq!(
+            config(&["--low-ram"]).hosted_residency,
+            HostedResidency::Stream
+        );
+        assert_eq!(
+            config(&["--low-ram", "--hosted-weights", "stream"]).hosted_residency,
+            HostedResidency::Stream
+        );
+        assert!(parse_error(&["--low-ram", "--hosted-weights", "resident"])
+            .contains("--low-ram cannot be used with --hosted-weights resident"));
+        assert!(parse_error(&["--low-ram", "--hosted-weights", "auto"])
+            .contains("--low-ram cannot be used with --hosted-weights auto"));
+        assert!(parse_error(&["--hosted-weights", "mmap"])
+            .contains("expected auto, resident or stream"));
 
         assert!(matches!(
             config(&["--gguf", "/m/model.gguf"]).weights,

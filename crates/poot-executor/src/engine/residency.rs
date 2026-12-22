@@ -5,6 +5,7 @@ use crate::device::{Device, WeightUpload};
 use crate::engine::alloc::{allocate_native, element_count};
 use crate::engine::device_error;
 use crate::error::{DeviceLoadError, ExecError};
+use crate::hosted_residency::HostedPopulation;
 use crate::{HostMemory, LoadMemory};
 use poot_graph_ir::{ValueBound, ValueId, ValueMeta};
 use poot_quant::SourceRole;
@@ -132,6 +133,8 @@ pub(super) struct WeightResidency<D: Device> {
     bytes_read: u64,
     /// The host's resident memory at open and after the latest upload ([`crate::ExecutorStats::load_memory`]).
     load_memory: LoadMemory,
+    /// Distinct hosted-table byte intervals pre-populated into `RssFile` PTEs on this engine.
+    hosted_population: HostedPopulation,
 }
 
 impl<D: Device> WeightResidency<D> {
@@ -143,7 +146,16 @@ impl<D: Device> WeightResidency<D> {
                 opened: HostMemory::now(),
                 uploaded: None,
             },
+            hosted_population: HostedPopulation::default(),
         }
+    }
+
+    pub(super) fn hosted_population(&self) -> &HostedPopulation {
+        &self.hosted_population
+    }
+
+    pub(super) fn hosted_population_mut(&mut self) -> &mut HostedPopulation {
+        &mut self.hosted_population
     }
 
     /// Forget the uploads nothing holds any more.

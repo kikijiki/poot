@@ -28,6 +28,7 @@ mod engine;
 mod error;
 mod handle;
 mod host_memory;
+mod hosted_residency;
 mod kernel_registers;
 mod lanes;
 mod shared_kernels;
@@ -54,6 +55,7 @@ pub use error::{
 };
 pub use handle::{EntryId, ExecutableId};
 pub use host_memory::{HostMemory, LoadMemory};
+pub use hosted_residency::{HostedResidency, HostedResidencyConflict, UnknownHostedResidency};
 pub use kernel_registers::{KernelRegisters, KernelRegistersError, device_facts};
 use poot_runtime_common::{BufferRole, DeviceIdentity, MemoryCounterSnapshot};
 use poot_tensor::{HostTensor, HostView};
@@ -507,6 +509,11 @@ pub trait Executor {
     fn compile_options(&self, limits: CompileLimits) -> CompileOptions {
         CompileOptions::new(limits).with_device(self.device_options(limits))
     }
+    /// Configure how off-device `HOSTED_ROWS` weight tables use host memory when entries bind
+    /// ([`HostedResidency`]; default [`HostedResidency::Auto`]).
+    fn set_hosted_residency(&mut self, residency: HostedResidency);
+    /// The configured [`HostedResidency`] policy of this executor.
+    fn hosted_residency(&self) -> HostedResidency;
     /// A new executable over `store`, its consts bound by `weights`. Records both and uploads
     /// nothing: a weight's device lane is a per-program planning decision, so upload happens at
     /// `add_entry`, through the engine's residency map keyed by (store generation, stored byte

@@ -77,8 +77,9 @@ use crate::handle::Table;
 use crate::step::{Enqueued, StepLifecycle, StepMeasurement, StepTimer, coverage_of, run_step};
 use crate::{
     ChainFeed, ChainOutputs, ChainStep, DeviceMemory, DeviceTimingUnmeasured, EntryId,
-    ExecutableId, Executor, ExecutorStats, HostAdmission, HostSync, LateInputs, NoLate,
-    OutputSource, RegionLoader, StageStats, StateScope, StepInputs, StepOutputs, TimingOptions,
+    ExecutableId, Executor, ExecutorStats, HostAdmission, HostSync, HostedResidency, LateInputs,
+    NoLate, OutputSource, RegionLoader, StageStats, StateScope, StepInputs, StepOutputs,
+    TimingOptions,
 };
 
 use admission::Demand;
@@ -422,6 +423,8 @@ pub struct Coordinator {
     counters: Vec<DeviceCounters>,
     /// The timing of the coordinator's steps; its engines record none of their own.
     timer: StepTimer,
+    /// Residency policy for off-device `HOSTED_ROWS` weight tables across all parts.
+    hosted_residency: HostedResidency,
 }
 
 impl Coordinator {
@@ -497,6 +500,7 @@ impl Coordinator {
             devices: ids,
             counters,
             timer: StepTimer::new(target, timing),
+            hosted_residency: HostedResidency::default(),
         })
     }
 
@@ -921,6 +925,17 @@ impl Executor for Coordinator {
             .collect::<Option<Vec<_>>>()?
             .into_iter()
             .min()
+    }
+
+    fn set_hosted_residency(&mut self, residency: HostedResidency) {
+        self.hosted_residency = residency;
+        for part in &mut self.parts {
+            part.set_hosted_residency(residency);
+        }
+    }
+
+    fn hosted_residency(&self) -> HostedResidency {
+        self.hosted_residency
     }
 
     fn load_weights(

@@ -11,7 +11,7 @@ pub(crate) use inputs::SharedBytes;
 pub(in crate::engine) use inputs::new_shared_bytes;
 
 use crate::binder::BoundSlot;
-use crate::device::Device;
+use crate::device::{Device, WeightUpload};
 use crate::engine::alloc::allocate_native;
 use crate::engine::kernels::KernelTable;
 use crate::engine::load::pools::entry_hosted;
@@ -20,6 +20,9 @@ use crate::engine::program::{
 };
 use crate::engine::residency::WeightResidency;
 use crate::error::ExecError;
+use crate::hosted_residency::{
+    HostedPopulation, HostedResidency, ResolvedHostedResidency, probe_and_decide_auto,
+};
 use poot_graph_ir::{BoundaryId, SlotKey};
 use poot_graph_plan::staged::{Link, StageId, StagedProgram, SyncPoint, Transfer};
 use poot_graph_plan::{HostedGather, Program};
@@ -106,6 +109,8 @@ pub(super) struct EntryLoader<'a, D: Device> {
     /// The executable the entry belongs to: its weights, carried state and resident buffers grow as the
     /// stages declare them.
     pub(super) loaded: &'a mut Loaded<D>,
+    /// Policy governing how `HOSTED_ROWS` tables use host memory at bind and inference.
+    pub(super) hosted_residency: HostedResidency,
 }
 
 impl<D: Device> EntryLoader<'_, D> {
@@ -150,6 +155,7 @@ impl<D: Device> EntryLoader<'_, D> {
         for &(id, stage) in &part.stages {
             self.load_stage(id, stage, part, &mut build)?;
         }
+        let hosted_mode = self.prepare_hosted_tables(&build.hosted_slots)?;
         let hosted = entry_hosted(part, &build)?;
         let syncs = self.entry_syncs(part, &build, &hosted)?;
         let EntryBuild {
@@ -190,6 +196,7 @@ impl<D: Device> EntryLoader<'_, D> {
             slot_bound: Vec::with_capacity(slots.len()),
             slots,
             hosted_slots,
+            hosted_mode,
             hosted,
             output,
             output_bytes,
@@ -203,5 +210,123 @@ impl<D: Device> EntryLoader<'_, D> {
             imports,
             outgoing,
         })
+    }
+
+    /// Resolve [`HostedResidency`] after every device weight, pool, state and arena buffer of the entry
+    /// has been allocated on `self.device`, and pre-populate (`Resident`) or evict (`Stream`) the entry's
+    /// distinct hosted-table byte ranges.
+    ///
+    /// On a [`WeightUpload::SizeOnly`] planning device, no file pages are touched and nothing is logged.
+    fn prepare_hosted_tables(
+        &mut self,
+        hosted_slots: &[HostedSlot],
+    ) -> Result<ResolvedHostedResidency, ExecError> {
+        let fallback_mode = match self.hosted_residency {
+            HostedResidency::Stream => ResolvedHostedResidency::Stream,
+            HostedResidency::Auto | HostedResidency::Resident => ResolvedHostedResidency::Resident,
+        };
+        if hosted_slots.is_empty() || matches!(self.device.weight_upload(), WeightUpload::SizeOnly)
+        {
+            return Ok(fallback_mode);
+        }
+        self.loaded
+            .binder
+            .check_hosted_sources(hosted_slots.iter().map(|slot| &slot.table))?;
+        let all_spans = self
+            .loaded
+            .binder
+            .hosted_spans(hosted_slots.iter().map(|slot| &slot.table));
+        let (hosted_table_bytes, distinct_spans) = HostedPopulation::distinct_spans(&all_spans);
+        let (hosted_new_bytes, unpopulated_spans) = self
+            .residency
+            .hosted_population()
+            .unpopulated(&distinct_spans);
+
+        match self.hosted_residency {
+            HostedResidency::Resident => {
+                if !unpopulated_spans.is_empty() {
+                    tracing::info!(
+                        policy = "resident",
+                        mode = "resident",
+                        hosted_table_bytes,
+                        hosted_new_bytes,
+                        "hosted weights residency"
+                    );
+                    for span in &unpopulated_spans {
+                        self.loaded.binder.populate_hosted_span(span);
+                    }
+                    self.residency
+                        .hosted_population_mut()
+                        .mark_populated(&unpopulated_spans);
+                    self.loaded.evicted_hosted.mark_evicted(&unpopulated_spans);
+                }
+                Ok(ResolvedHostedResidency::Resident)
+            }
+            HostedResidency::Stream => {
+                let (evicted_bytes, to_evict) =
+                    self.loaded.evicted_hosted.unpopulated(&distinct_spans);
+                if !to_evict.is_empty() {
+                    tracing::info!(
+                        policy = "stream",
+                        mode = "stream",
+                        hosted_table_bytes,
+                        evicted_bytes,
+                        "hosted weights residency"
+                    );
+                    for span in &to_evict {
+                        self.loaded.binder.evict_hosted_span(span);
+                    }
+                    self.loaded.evicted_hosted.mark_populated(&to_evict);
+                }
+                self.residency
+                    .hosted_population_mut()
+                    .mark_evicted(&distinct_spans);
+                Ok(ResolvedHostedResidency::Stream)
+            }
+            HostedResidency::Auto => {
+                if unpopulated_spans.is_empty() {
+                    return Ok(ResolvedHostedResidency::Resident);
+                }
+                // Every device weight upload, pool table, state buffer and arena slot of this entry has
+                // already been allocated on `self.device` (and unified-memory weight uploads have already
+                // dropped their staged page cache), so `uma_pending_device_bytes` at this decision point
+                // is `0`.
+                let decision =
+                    probe_and_decide_auto(self.device.unified_memory(), 0, hosted_new_bytes);
+                tracing::info!(
+                    policy = "auto",
+                    mode = decision.mode.name(),
+                    unified_memory = self.device.unified_memory(),
+                    hosted_table_bytes,
+                    hosted_new_bytes,
+                    effective_avail_bytes = ?decision.effective_avail,
+                    uma_pending_device_bytes = decision.uma_pending_bytes,
+                    safety_headroom_bytes = decision.safety_headroom,
+                    "hosted weights residency"
+                );
+                match decision.mode {
+                    ResolvedHostedResidency::Resident => {
+                        for span in &unpopulated_spans {
+                            self.loaded.binder.populate_hosted_span(span);
+                        }
+                        self.residency
+                            .hosted_population_mut()
+                            .mark_populated(&unpopulated_spans);
+                        self.loaded.evicted_hosted.mark_evicted(&unpopulated_spans);
+                    }
+                    ResolvedHostedResidency::Stream => {
+                        let (_, to_evict) = self.loaded.evicted_hosted.unpopulated(&distinct_spans);
+                        for span in &to_evict {
+                            self.loaded.binder.evict_hosted_span(span);
+                        }
+                        self.loaded.evicted_hosted.mark_populated(&to_evict);
+                        self.residency
+                            .hosted_population_mut()
+                            .mark_evicted(&distinct_spans);
+                    }
+                }
+                Ok(decision.mode)
+            }
+        }
     }
 }

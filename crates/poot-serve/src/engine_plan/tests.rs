@@ -479,6 +479,12 @@ impl Executor for Probe {
     fn free_memory_bytes(&self) -> Option<u64> {
         self.inner.free_memory_bytes()
     }
+    fn set_hosted_residency(&mut self, residency: poot_executor::HostedResidency) {
+        self.inner.set_hosted_residency(residency);
+    }
+    fn hosted_residency(&self) -> poot_executor::HostedResidency {
+        self.inner.hosted_residency()
+    }
     fn load_weights(
         &mut self,
         store: Arc<WeightStore>,
@@ -617,6 +623,7 @@ fn args(backend: BackendChoice) -> EngineArgs {
         chain: None,
         embeds: false,
         expert_pool: None,
+        hosted_residency: poot_executor::HostedResidency::default(),
         kv_dtype: None,
         matmul_precision: None,
         check_ranges: false,
@@ -1650,6 +1657,42 @@ fn the_kv_dtype_flag_is_the_dtype_the_started_driver_runs() {
         .expect_err("an unknown dtype is a startup error")
         .to_string();
     assert!(refused.contains("accepted: f16, bf16, f32"), "{refused}");
+}
+
+/// POOT-1770: `--hosted-weights` and `--low-ram` wire through `ServeConfig`, `engine_args` and
+/// `EnginePlan::build` onto the started serving driver's executor.
+///
+/// Mutation: drop `.with_hosted_residency(args.hosted_residency)` in `fit_and_prepare`; the started driver
+/// stays at `HostedResidency::Auto` and the `Resident` / `Stream` rows go red.
+#[test]
+fn the_hosted_weights_and_low_ram_flags_reach_the_started_driver() {
+    use poot_llm::driver::HostedResidency;
+
+    for (flags, want) in [
+        (&["poot-serve"][..], HostedResidency::Auto),
+        (
+            &["poot-serve", "--hosted-weights", "resident"][..],
+            HostedResidency::Resident,
+        ),
+        (
+            &["poot-serve", "--hosted-weights", "stream"][..],
+            HostedResidency::Stream,
+        ),
+        (&["poot-serve", "--low-ram"][..], HostedResidency::Stream),
+        (
+            &["poot-serve", "--low-ram", "--hosted-weights", "stream"][..],
+            HostedResidency::Stream,
+        ),
+    ] {
+        let config = ServeConfig::try_parse_from(flags).expect("the flags parse");
+        let args = crate::startup::engine_args(&config, DraftPolicy::Off);
+        let handle = dense_model_of(1024);
+        let health = EngineHealth::starting();
+        let (executor, _) = probe(spirv_target(), 0);
+        let (result, _) = build_with(&args, &handle, executor, roomy, &health);
+        let started = result.unwrap_or_else(|error| panic!("{flags:?}: {error}"));
+        assert_eq!(started.driver.hosted_residency(), want, "{flags:?}");
+    }
 }
 
 /// POOT-1475: `--check-ranges` is the range detector every program of the started engine's driver compiles with,

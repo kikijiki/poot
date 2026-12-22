@@ -50,6 +50,7 @@ impl<D: Device> Engine<D> {
             kernels: &mut self.kernels,
             residency: &mut self.residency,
             loaded,
+            hosted_residency: self.hosted_residency,
         };
         let loaded_entry = loader.load_entry(part).and_then(|entry| {
             loader.loaded.binder.check_sources()?;

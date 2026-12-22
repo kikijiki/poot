@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 
 use poot_executor::{
     Coordinator, CoordinatorDevice, DetailedTiming, Device, DeviceError, DeviceGroup, Engine,
-    ExecError, Executor, TimingOptions,
+    ExecError, Executor, HostedResidency, TimingOptions,
 };
 use poot_graph_plan::Capability;
 use poot_graph_plan::multi_device::DomainKey;
@@ -172,10 +172,13 @@ fn engine<D: poot_executor::Device + 'static>(
     timing: Timing,
 ) -> Result<Box<dyn Executor>, DriverError> {
     Ok(match timing {
-        Timing::Counters => Box::new(Engine::new(device)),
+        Timing::Counters => {
+            Box::new(Engine::new(device).with_hosted_residency(HostedResidency::default()))
+        }
         Timing::Detailed(detail) => Box::new(
             Engine::with_timing(device, TimingOptions::Detailed(detail))
-                .map_err(InvalidOptions::DeviceTimingUnmeasured)?,
+                .map_err(InvalidOptions::DeviceTimingUnmeasured)?
+                .with_hosted_residency(HostedResidency::default()),
         ),
     })
 }

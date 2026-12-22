@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use base64::Engine as _;
 use poot_llm::FrontEndSession;
 use poot_llm::driver::DriverOptions;
-use poot_llm::driver::{BackendChoice, ModelHandle, open_executor};
+use poot_llm::driver::{BackendChoice, HostedResidency, ModelHandle, open_executor};
 use poot_models::multimodal::front_end::{ChatTurn, FrontEndError, Prepared};
 
 use crate::api::{ApiError, Refused};
@@ -127,10 +127,13 @@ pub(crate) fn spawn_image_front_end(
     health: &EngineHealth,
     model: Arc<ModelHandle>,
     backend: BackendChoice,
+    hosted_residency: HostedResidency,
 ) -> Result<ImageClient> {
     spawn_vision_thread(workers, health, IMAGE_PREPARE_DEADLINE, move || {
         let session = FrontEndSession::open(model, |_, positions| {
-            Ok::<_, anyhow::Error>((open_executor(backend)?, DriverOptions::tower(positions)))
+            let mut executor = open_executor(backend)?;
+            executor.set_hosted_residency(hosted_residency);
+            Ok::<_, anyhow::Error>((executor, DriverOptions::tower(positions)))
         })?
         .context("the model takes no images")?;
         Ok(Box::new(session))

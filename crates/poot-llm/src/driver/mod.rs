@@ -99,6 +99,7 @@ use poot_executor::{
     DeviceGroup, EntryId, ExecError, ExecutableId, Executor, HostSync, LateInputs, NoSync,
     StepInputs,
 };
+pub use poot_executor::{HostedResidency, HostedResidencyConflict, UnknownHostedResidency};
 use poot_graph_ir::ForwardSlotMap;
 pub use poot_graph_ir::MatmulPrecision;
 use poot_graph_ir::{BoundaryId, Graph, SlotKey, StatePolicy, StateRole, StateRows};
@@ -704,9 +705,21 @@ impl Driver<Unprepared> {
         self.settings.time_phases = true;
         self
     }
+
+    /// Configure how off-device `HOSTED_ROWS` weight tables use host memory when entries bind
+    /// ([`HostedResidency`]; default [`HostedResidency::Auto`]).
+    #[must_use]
+    pub fn with_hosted_residency(mut self, residency: HostedResidency) -> Self {
+        self.runtime.executor.set_hosted_residency(residency);
+        self
+    }
 }
 
 impl<S: State> Driver<S> {
+    /// The configured [`HostedResidency`] policy of this driver's executor.
+    pub fn hosted_residency(&self) -> HostedResidency {
+        self.runtime.executor.hosted_residency()
+    }
     /// The features this driver has by construction and by what it has learned: its draft policy and
     /// placement, the recurrent state of its prepared entries, the layout it serves.
     fn features(&self) -> FeatureSet {

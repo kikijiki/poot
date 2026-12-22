@@ -25,8 +25,9 @@
 //! 5. The load path never touches the mapping: it reads by `pread` ([`MappedFile::read_at`], safe code),
 //!    so a truncated file is a typed short-read error, not `SIGBUS`, and no page of the checkpoint is
 //!    counted in this process's `RssFile` while it loads. [`MappedFile::evict`] is a
-//!    `posix_fadvise(POSIX_FADV_DONTNEED)` on the descriptor: advice about the page cache, which changes no
-//!    byte any slice or read observes.
+//!    `posix_fadvise(POSIX_FADV_DONTNEED)` on the descriptor and [`MappedFile::populate`] pre-populates
+//!    read-only PTEs of the private mapping (`MADV_POPULATE_READ`, falling back to `MADV_WILLNEED`):
+//!    advice and page-table pre-faulting, which change no byte any slice or read observes.
 //!
 //! `MappedFile` is `Send + Sync` through the auto traits (`memmap2::Mmap` and `File` are); there is no
 //! `unsafe impl`.
@@ -155,6 +156,80 @@ impl MappedFile {
         self.advise_cache(range, libc::POSIX_FADV_WILLNEED);
     }
 
+    /// Pre-populate read-only PTEs for `range` of the private file mapping so later runtime slice copies
+    /// hit resident `RssFile` pages without minor page-fault traps. Ranges of at least 64 MiB are split
+    /// across up to 8 scoped worker threads in page-aligned chunks. Advisory: falls back to
+    /// `MADV_WILLNEED` when `MADV_POPULATE_READ` is unsupported (`EINVAL`) and ignores refusals.
+    pub(super) fn populate(&self, range: Range<usize>) {
+        const PARALLEL_POPULATE_MIN_BYTES: usize = 64 << 20;
+        const MAX_POPULATE_THREADS: usize = 8;
+        const POPULATE_CHUNK_ALIGN: usize = 1 << 20;
+
+        let end = range.end.min(self.map.len());
+        let start = range.start.min(end);
+        if start >= end {
+            return;
+        }
+        self.advise_cache(start..end, libc::POSIX_FADV_WILLNEED);
+        let page_size = os_page_size();
+        let page_start = start / page_size * page_size;
+        let aligned_len = end - page_start;
+        if aligned_len < PARALLEL_POPULATE_MIN_BYTES {
+            self.populate_chunk(page_start..end);
+            return;
+        }
+        let chunk_align = POPULATE_CHUNK_ALIGN.max(page_size);
+        let threads = (aligned_len / (16 << 20)).clamp(2, MAX_POPULATE_THREADS);
+        let part = aligned_len.div_ceil(threads).next_multiple_of(chunk_align);
+        std::thread::scope(|scope| {
+            let mut cursor = page_start;
+            while cursor < end {
+                let chunk_end = (cursor + part).min(end);
+                let chunk = cursor..chunk_end;
+                scope.spawn(move || self.populate_chunk(chunk));
+                cursor = chunk_end;
+            }
+        });
+    }
+
+    fn populate_chunk(&self, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        // SAFETY: invariants 1-5 of the module docs. `range.start` is page-aligned and
+        // `range.end <= self.map.len()`, so `[ptr, ptr + range.len())` lies inside this read-only
+        // `MAP_PRIVATE` mapping for the duration of the call, and `madvise` only populates or advises
+        // read-only file-backed PTEs without modifying any mapped byte.
+        let ptr = unsafe { self.map.as_ptr().add(range.start) }
+            .cast_mut()
+            .cast::<libc::c_void>();
+        #[cfg(target_os = "linux")]
+        {
+            let mut populated = false;
+            for _ in 0..4 {
+                // SAFETY: `ptr` and `range.len()` are page-aligned and in-bounds of `self.map`.
+                let rc = unsafe { libc::madvise(ptr, range.len(), libc::MADV_POPULATE_READ) };
+                if rc == 0 {
+                    populated = true;
+                    break;
+                }
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            }
+            if !populated {
+                // SAFETY: same valid in-bounds mapping range; graceful fallback when `MADV_POPULATE_READ`
+                // returns `EINVAL` (older kernel or unsupported backing filesystem) or fails.
+                let _ = unsafe { libc::madvise(ptr, range.len(), libc::MADV_WILLNEED) };
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: same valid in-bounds mapping range on non-Linux Unix targets.
+            let _ = unsafe { libc::madvise(ptr, range.len(), libc::MADV_WILLNEED) };
+        }
+    }
+
     fn advise_cache(&self, range: Range<usize>, advice: libc::c_int) {
         let (Ok(offset), Ok(len)) = (
             libc::off_t::try_from(range.start),
@@ -166,4 +241,13 @@ impl MappedFile {
         // `File` this value owns) and three integers; it reads and writes no memory of this process.
         let _ = unsafe { libc::posix_fadvise(self.file.as_raw_fd(), offset, len, advice) };
     }
+}
+
+fn os_page_size() -> usize {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and is thread-safe.
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(raw)
+        .ok()
+        .filter(|&size| size > 0 && size.is_power_of_two())
+        .unwrap_or(4096)
 }

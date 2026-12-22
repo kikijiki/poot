@@ -1010,15 +1010,15 @@ fn a_hosted_gather_is_filled_with_the_stored_rows_of_the_ids() {
     }
 }
 
-/// POOT-1424: a hosted table in a mapped checkpoint stays out of the device and out of the page cache. The
-/// file was just written, so every page of it is cached (the control); `add_entry` plans no upload for the
-/// table, so the device's `Weight` bytes stay below it and `hosted_table_bytes` counts it, and the table's
-/// pages are dropped. A step then gathers its row from the file and
-/// writes the table's stored row.
+/// POOT-1424 / POOT-1770: a hosted table in a mapped checkpoint never uploads as a device `Weight`. Under
+/// `HostedResidency::Stream`, `add_entry` evicts the table's page cache (`POSIX_FADV_DONTNEED`) and runtime
+/// row gathers read only the touched rows via `pread`. Under `HostedResidency::Resident`, `add_entry`
+/// pre-populates the evicted file back into clean file-backed PTEs (`MADV_POPULATE_READ`) and gathers the
+/// exact same stored row bytes directly from the mapping with zero `pread` calls.
 ///
-/// Mutation: allocate the table as a `Weight` in the `HOSTED_ROWS` branch of `EntryLoader::load_entry`; the
-/// `Weight` counter reaches the table's size and the first assert goes red. Drop the
-/// `release_hosted` call; the cached-pages assert goes red.
+/// Mutations: allocate the table as a `Weight` in the `HOSTED_ROWS` branch of `EntryLoader::load_entry`
+/// (`Weight` bytes reach `table_bytes`); skip eviction in `Stream` (the cached-pages assert goes red);
+/// skip population or use `read_at` in `Resident` (the populated-pages or `bytes_read == 0` assert goes red).
 #[test]
 fn a_hosted_table_uploads_nothing_and_leaves_the_page_cache() {
     const ROWS: usize = 16384;
@@ -1045,16 +1045,19 @@ fn a_hosted_table_uploads_nothing_and_leaves_the_page_cache() {
         &weights,
         vec![(embed, WeightView::Stored(WeightKey::from("e0")))],
     );
-    let (mut engine, program) = hosted_embed(ROWS, 1);
-    let exe = engine.load_weights(weights, mapping, None).unwrap();
+    let (engine, program) = hosted_embed(ROWS, 1);
+    let mut stream_engine = engine.with_hosted_residency(crate::HostedResidency::Stream);
+    let exe = stream_engine
+        .load_weights(Arc::clone(&weights), Arc::clone(&mapping), None)
+        .unwrap();
     let (cached, pages) = poot_test_util::cached_pages(&path);
     assert!(
         cached * 10 > pages * 9,
         "control: the written file is cached ({cached} of {pages} pages)"
     );
 
-    let entry = engine.add_entry(exe, &program).unwrap();
-    let stats = engine.stats();
+    let entry = stream_engine.add_entry(exe, &program).unwrap();
+    let stats = stream_engine.stats();
     let weight_bytes: u64 = stats
         .memory
         .iter()
@@ -1069,14 +1072,255 @@ fn a_hosted_table_uploads_nothing_and_leaves_the_page_cache() {
     let (left, pages) = poot_test_util::cached_pages(&path);
     assert!(
         left * 10 < pages,
-        "the hosted table left the page cache ({left} of {pages} pages remain)"
+        "under Stream the hosted table left the page cache ({left} of {pages} pages remain)"
     );
 
-    step_tokens(&mut engine, exe, entry, &[ROWS as i32 - 1]);
+    step_tokens(&mut stream_engine, exe, entry, &[ROWS as i32 - 1]);
     assert!(
-        written(&engine).contains(&&fill[(ROWS - 1) * K * 4..]),
-        "the step wrote the table's last row"
+        written(&stream_engine).contains(&&fill[(ROWS - 1) * K * 4..]),
+        "the Stream step wrote the table's last row"
     );
+    assert!(mapped.bytes_read() > 0, "Stream gathers read through pread");
+
+    // Now map a fresh descriptor of the evicted file and bind under `HostedResidency::Resident`: `add_entry`
+    // pre-populates all pages and `step` copies the identical row with zero `pread` syscalls.
+    mapped.evict(0..table_bytes);
+    let (cold_before, pages) = poot_test_util::cached_pages(&path);
+    assert!(
+        cold_before * 10 < pages,
+        "control: evicted before Resident bind ({cold_before} of {pages} pages)"
+    );
+    let res_mapped = StoredBytes::map(std::fs::File::open(&path).unwrap()).unwrap();
+    let res_dense = DenseWeight::try_new(
+        DType::F32,
+        vec![ROWS, K],
+        res_mapped.slice(0..table_bytes).unwrap(),
+    )
+    .unwrap();
+    let res_weights = store(vec![("e0", WeightEntry::Dense(res_dense))]);
+    let res_map = map(
+        &res_weights,
+        vec![(embed, WeightView::Stored(WeightKey::from("e0")))],
+    );
+    let mut res_engine =
+        Engine::new(Recorder::default()).with_hosted_residency(crate::HostedResidency::Resident);
+    let res_exe = res_engine.load_weights(res_weights, res_map, None).unwrap();
+    let res_entry = res_engine.add_entry(res_exe, &program).unwrap();
+    let (populated, pages) = poot_test_util::cached_pages(&path);
+    assert_eq!(
+        populated, pages,
+        "under Resident the hosted table was pre-populated ({populated} of {pages} pages)"
+    );
+    step_tokens(&mut res_engine, res_exe, res_entry, &[ROWS as i32 - 1]);
+    assert!(
+        written(&res_engine).contains(&&fill[(ROWS - 1) * K * 4..]),
+        "the Resident step wrote the exact same last row"
+    );
+    assert_eq!(
+        res_mapped.bytes_read(),
+        0,
+        "Resident bind and step perform zero pread syscalls"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// POOT-1770: `HostedResidency::Resident` and `HostedResidency::Stream` produce bit-identical device writes
+/// across dense and deferred `Q8_0` hosted tables for both step-input (bind-time) and device-computed
+/// (sync-time) row gathers, while `Resident` issues zero `pread` calls.
+#[test]
+fn resident_and_stream_hosted_gathers_are_bit_identical_for_bind_and_sync() {
+    let embed = WeightId::model(WeightRole::Embed);
+    let ids = [5i32, 1, 7, 0, 3, 6];
+
+    // 1. Deferred Q8_0 bind-time hosted gather over a mapped file.
+    let q8_good = poot_quant::test_support::packed::random_payload(WeightFormat::Q8_0, [8, K], 41);
+    let q8_raw = q8_good.bytes(SourceRole::Blocks).to_vec();
+    let q8_path = poot_test_util::unique_temp_path("hosted_q8_parity.bin");
+    std::fs::write(&q8_path, &q8_raw).unwrap();
+
+    let run_q8 = |policy: crate::HostedResidency| -> (Vec<Vec<u8>>, u64) {
+        let mapped = StoredBytes::map(std::fs::File::open(&q8_path).unwrap()).unwrap();
+        let deferred = PackedPayload::try_new_deferred(
+            q8_good.weight(),
+            [(SourceRole::Blocks, mapped.clone())],
+        )
+        .unwrap();
+        let weights = store(vec![("e0", WeightEntry::Packed(Arc::new(deferred)))]);
+        let mapping = map(
+            &weights,
+            vec![(embed, WeightView::Stored(WeightKey::from("e0")))],
+        );
+        let (engine, program) = hosted_packed_embed(WeightFormat::Q8_0, 8, ids.len());
+        let mut engine = engine.with_hosted_residency(policy);
+        let exe = engine.load_weights(weights, mapping, None).unwrap();
+        let entry = engine.add_entry(exe, &program).unwrap();
+        let before = engine.device().writes.len();
+        step_tokens(&mut engine, exe, entry, &ids);
+        let step_writes: Vec<Vec<u8>> = engine.device().writes[before..]
+            .iter()
+            .map(|(_, bytes)| bytes.clone())
+            .collect();
+        (step_writes, mapped.bytes_read())
+    };
+
+    let (res_writes, res_pread) = run_q8(crate::HostedResidency::Resident);
+    let (stream_writes, stream_pread) = run_q8(crate::HostedResidency::Stream);
+    assert_eq!(
+        res_writes, stream_writes,
+        "Q8_0 bind writes must be bit-identical"
+    );
+    assert_eq!(
+        res_pread, 0,
+        "Resident Q8_0 gather must issue 0 pread bytes"
+    );
+    assert!(stream_pread > 0, "Stream Q8_0 gather must read via pread");
+    let _ = std::fs::remove_file(&q8_path);
+
+    // 2. Device-indexed (sync-time) hosted gather over a mapped file.
+    let sync_ids = [4i32, 0, 5, 2];
+    let sync_path = poot_test_util::unique_temp_path("hosted_sync_parity.bin");
+    let dense_weights = mapped_store(
+        &sync_path,
+        &[
+            ("w.embed".to_string(), f32_entry(vec![6, K], 11)),
+            ("scale".to_string(), f32_entry(vec![K], 22)),
+        ],
+    );
+    let sync_map = map(
+        &dense_weights,
+        vec![
+            (
+                WeightId::model(WeightRole::Embed),
+                WeightView::Stored(WeightKey::from("w.embed")),
+            ),
+            (
+                WeightId::model(WeightRole::Head),
+                WeightView::Stored(WeightKey::from("scale")),
+            ),
+        ],
+    );
+    let run_sync = |policy: crate::HostedResidency| -> Vec<Vec<u8>> {
+        let (engine, program) = hosted_device_indexed(6, sync_ids.len(), &sync_ids);
+        let mut engine = engine.with_hosted_residency(policy);
+        let exe = engine
+            .load_weights(Arc::clone(&dense_weights), Arc::clone(&sync_map), None)
+            .unwrap();
+        let entry = engine.add_entry(exe, &program).unwrap();
+        let before = engine.device().writes.len();
+        let tokens = [3i32, 1, 4, 1];
+        let shape = [tokens.len()];
+        let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let mut inputs = StepInputs::new();
+        inputs.push(
+            SlotKey::new(Slot::Token, None),
+            &shape,
+            poot_tensor::HostView::new(DType::I32, tokens.len(), &bytes).unwrap(),
+        );
+        engine.step(exe, entry, &inputs, &mut NoSync).unwrap();
+        engine.device().writes[before..]
+            .iter()
+            .map(|(_, b)| b.clone())
+            .collect()
+    };
+    assert_eq!(
+        run_sync(crate::HostedResidency::Resident),
+        run_sync(crate::HostedResidency::Stream),
+        "sync-time hosted gather writes must be bit-identical"
+    );
+    let _ = std::fs::remove_file(&sync_path);
+}
+
+/// POOT-1770 / ADR-0103 safety in `HostedResidency::Resident`:
+/// (a) non-finite (`NaN` and `-Inf`) `Q8_0` block scales in a mapped hosted table are refused as
+///     `DeviceLoadError::WeightContent` at the step that reads the bad row (writing nothing to the device),
+///     while steps reading finite rows succeed with zero `pread`s; and
+/// (b) mid-session in-place modification (`modify_in_place` and truncation) of a mapped hosted checkpoint
+///     file after step 1 is refused at step 2 with `DeviceLoadError::SourceChanged` via the deduplicated
+///     pre-step `fstat` check (writing nothing and never `SIGBUS`ing on truncation).
+#[test]
+fn resident_mode_enforces_adr_0103_q8_0_scale_finiteness_and_mid_session_source_changed() {
+    let embed = WeightId::model(WeightRole::Embed);
+
+    // (a) Bad NaN/Inf Q8_0 scales in a mapped file under Resident mode.
+    let good = poot_quant::test_support::packed::random_payload(WeightFormat::Q8_0, [4, K], 29);
+    let row_bytes = good.weight().source_shape(SourceRole::Blocks)[1];
+    let mut raw = good.bytes(SourceRole::Blocks).to_vec();
+    raw[row_bytes..row_bytes + 2].copy_from_slice(&0x7e00u16.to_le_bytes()); // row 1: NaN
+    raw[2 * row_bytes..2 * row_bytes + 2].copy_from_slice(&0xfc00u16.to_le_bytes()); // row 2: -Inf
+    let q8_path = poot_test_util::unique_temp_path("resident_bad_q8.bin");
+    std::fs::write(&q8_path, &raw).unwrap();
+    let q8_mapped = StoredBytes::map(std::fs::File::open(&q8_path).unwrap()).unwrap();
+    let deferred =
+        PackedPayload::try_new_deferred(good.weight(), [(SourceRole::Blocks, q8_mapped.clone())])
+            .unwrap();
+    let weights = store(vec![("e0", WeightEntry::Packed(Arc::new(deferred)))]);
+    let mapping = map(
+        &weights,
+        vec![(embed, WeightView::Stored(WeightKey::from("e0")))],
+    );
+    let (engine, program) = hosted_packed_embed(WeightFormat::Q8_0, 4, 2);
+    let mut engine = engine.with_hosted_residency(crate::HostedResidency::Resident);
+    let exe = engine.load_weights(weights, mapping, None).unwrap();
+    let entry = engine.add_entry(exe, &program).unwrap();
+
+    // Finite rows [0, 3] succeed with zero pread calls.
+    step_tokens(&mut engine, exe, entry, &[0, 3]);
+    assert_eq!(q8_mapped.bytes_read(), 0);
+
+    // Both NaN (row 1) and -Inf (row 2) fail closed with WeightContent and write nothing.
+    for bad in [[0i32, 1], [3i32, 2]] {
+        let writes_before = engine.device().writes.len();
+        let bytes: Vec<u8> = bad.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let mut inputs = StepInputs::new();
+        inputs.push(
+            SlotKey::new(Slot::Token, None),
+            &[1, 2],
+            poot_tensor::HostView::new(DType::I32, 2, &bytes).unwrap(),
+        );
+        match engine.step(exe, entry, &inputs, &mut NoSync) {
+            Err(ExecError::Load(error)) => {
+                assert!(
+                    matches!(*error, DeviceLoadError::WeightContent { .. }),
+                    "{bad:?}: {error:?}"
+                );
+            }
+            other => panic!(
+                "expected WeightContent for {bad:?}, got {:?}",
+                other.map(drop)
+            ),
+        }
+        assert_eq!(
+            engine.device().writes.len(),
+            writes_before,
+            "no bytes written on WeightContent refusal for {bad:?}"
+        );
+    }
+
+    // (b) Mid-session in-place modification after step 1 triggers SourceChanged at step 2 in Resident mode.
+    modify_in_place(&q8_path);
+    let writes_before = engine.device().writes.len();
+    let ok_bytes: Vec<u8> = [0i32, 3].iter().flat_map(|t| t.to_le_bytes()).collect();
+    let mut ok_inputs = StepInputs::new();
+    ok_inputs.push(
+        SlotKey::new(Slot::Token, None),
+        &[1, 2],
+        poot_tensor::HostView::new(DType::I32, 2, &ok_bytes).unwrap(),
+    );
+    match engine.step(exe, entry, &ok_inputs, &mut NoSync) {
+        Err(ExecError::Load(error)) => {
+            assert!(
+                matches!(*error, DeviceLoadError::SourceChanged(_)),
+                "expected SourceChanged after mid-session modify_in_place, got {error:?}"
+            );
+        }
+        other => panic!("expected SourceChanged, got {:?}", other.map(drop)),
+    }
+    assert_eq!(
+        engine.device().writes.len(),
+        writes_before,
+        "no bytes written after mid-session SourceChanged"
+    );
+    let _ = std::fs::remove_file(&q8_path);
 }
 
 /// POOT-1416 (ADR-0103 amendment of 2026-10-27): a hosted gather of a deferred packed table checks the

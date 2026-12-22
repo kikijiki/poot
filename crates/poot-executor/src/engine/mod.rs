@@ -62,8 +62,8 @@ use crate::step::{StepTimer, run_step};
 use crate::timing::TimingOptions;
 use crate::{
     ChainFeed, ChainOutputs, ChainStep, DeviceMemory, DeviceTimingUnmeasured, EntryId,
-    ExecutableId, Executor, ExecutorStats, HostSync, LateInputs, NoLate, OutputSource,
-    RegionLoader, StateScope, StepInputs, StepOutputs,
+    ExecutableId, Executor, ExecutorStats, HostSync, HostedResidency, LateInputs, NoLate,
+    OutputSource, RegionLoader, StateScope, StepInputs, StepOutputs,
 };
 use poot_graph_plan::CompileLimits;
 use poot_graph_plan::multi_device::ResidencyPlan;
@@ -94,6 +94,8 @@ pub struct Engine<D: Device> {
     /// the device's own [`crate::DeviceTime`]; the host-wall partition is always recorded (it costs only
     /// `Instant::now()` calls, never an extra device synchronization).
     timer: StepTimer,
+    /// Residency policy for off-device `HOSTED_ROWS` weight tables.
+    hosted_residency: HostedResidency,
 }
 
 pub(crate) fn device_error<E: std::error::Error + Send + Sync + 'static>(
@@ -135,7 +137,15 @@ impl<D: Device> Engine<D> {
             execution: Execution::new(device),
             id: DeviceId(0),
             timer: StepTimer::new(target, timing),
+            hosted_residency: HostedResidency::default(),
         }
+    }
+
+    /// Configure how off-device `HOSTED_ROWS` weight tables use host memory when entries bind.
+    #[must_use]
+    pub fn with_hosted_residency(mut self, residency: HostedResidency) -> Self {
+        self.hosted_residency = residency;
+        self
     }
 
     /// This engine resolves kernels through `kernels`, shared with the other engines built over it: a
@@ -246,6 +256,14 @@ impl<D: Device> Executor for Engine<D> {
 
     fn device_options(&self, limits: CompileLimits) -> poot_graph_plan::DeviceOptions {
         poot_graph_plan::DeviceOptions::single(self.id, self.device_facts(limits))
+    }
+
+    fn set_hosted_residency(&mut self, residency: HostedResidency) {
+        self.hosted_residency = residency;
+    }
+
+    fn hosted_residency(&self) -> HostedResidency {
+        self.hosted_residency
     }
 
     fn load_weights(

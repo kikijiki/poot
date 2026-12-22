@@ -942,3 +942,49 @@ fn the_decode_chain_steps_flag_reaches_engine_args_and_refuses_bad_values_and_co
         assert!(refused.contains(expected), "{flags:?}: {refused}");
     }
 }
+
+/// POOT-1770: `--hosted-weights` defaults to `auto`, accepts `auto|resident|stream`, treats `--low-ram`
+/// (alone or with `--hosted-weights stream`) as `stream`, and refuses `--low-ram` combined with
+/// `--hosted-weights resident` or `--hosted-weights auto` at CLI parse time.
+#[test]
+fn hosted_weights_and_low_ram_flags_parse_into_engine_args_and_refuse_conflicts() {
+    use poot_llm::driver::HostedResidency;
+
+    for (flags, expected) in [
+        (&[][..], HostedResidency::Auto),
+        (&["--hosted-weights", "auto"], HostedResidency::Auto),
+        (&["--hosted-weights", "resident"], HostedResidency::Resident),
+        (&["--hosted-weights", "stream"], HostedResidency::Stream),
+        (&["--low-ram"], HostedResidency::Stream),
+        (
+            &["--low-ram", "--hosted-weights", "stream"],
+            HostedResidency::Stream,
+        ),
+    ] {
+        let parsed = config(flags);
+        assert_eq!(parsed.hosted_residency(), expected, "{flags:?}");
+        assert_eq!(
+            engine_args(&parsed, DraftPolicy::Off).hosted_residency,
+            expected,
+            "{flags:?}"
+        );
+    }
+
+    for (flags, expected) in [
+        (
+            &["--low-ram", "--hosted-weights", "resident"][..],
+            "--low-ram cannot be used with --hosted-weights resident",
+        ),
+        (
+            &["--low-ram", "--hosted-weights", "auto"],
+            "--low-ram cannot be used with --hosted-weights auto",
+        ),
+        (
+            &["--hosted-weights", "mmap"],
+            "expected auto, resident or stream",
+        ),
+    ] {
+        let refused = parse(flags).expect_err(&format!("{flags:?} must fail at parse"));
+        assert!(refused.contains(expected), "{flags:?}: {refused}");
+    }
+}

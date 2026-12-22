@@ -207,6 +207,10 @@ impl Device for WgpuDevice {
         self.ctx.memory_topology()
     }
 
+    fn unified_memory(&self) -> bool {
+        self.ctx.memory_topology().domain == poot_target::MemoryDomain::Host
+    }
+
     /// A buffer over the dma-buf another device exported, bound with no copy ([`WgpuContext::import_dma_buf`]).
     fn import(
         &mut self,

@@ -158,7 +158,10 @@ fn help_lists_the_accepted_flags_and_not_the_missing_ones() {
         "--seed",
         "--reverse-prompt",
         "--ignore-eos",
+        "--matmul-precision",
         "--backend",
+        "--hosted-weights",
+        "--low-ram",
         "--show-timings",
         "--no-show-timings",
         "--verbose",
@@ -198,4 +201,73 @@ fn an_unknown_backend_is_refused_naming_the_accepted_ones() {
         "{}",
         stderr(&output)
     );
+}
+
+/// `--hosted-weights` and `--low-ram` parse at the process boundary across `generate`, `caption` and `embed`,
+/// and passing `--low-ram` together with `--hosted-weights resident` fails cleanly in the CLI parser before
+/// any device or checkpoint opens.
+#[test]
+fn low_ram_conflicts_with_hosted_weights_resident_at_cli_parse() {
+    let conflict = poot_generate(&[
+        "-m",
+        "/nonexistent",
+        "-p",
+        "hi",
+        "--low-ram",
+        "--hosted-weights",
+        "resident",
+    ]);
+    assert!(!conflict.status.success());
+    assert!(
+        stderr(&conflict).contains("--low-ram cannot be used with --hosted-weights resident"),
+        "{}",
+        stderr(&conflict)
+    );
+
+    let unknown = poot_generate(&[
+        "-m",
+        "/nonexistent",
+        "-p",
+        "hi",
+        "--hosted-weights",
+        "bogus",
+    ]);
+    assert!(!unknown.status.success());
+    assert!(
+        stderr(&unknown).contains("expected auto, resident or stream"),
+        "{}",
+        stderr(&unknown)
+    );
+
+    // Valid `--low-ram` and `--low-ram --hosted-weights stream` pass CLI parsing and only fail on device/model open.
+    for valid in [
+        &[
+            "-m",
+            "/nonexistent",
+            "-p",
+            "hi",
+            "--low-ram",
+            "--backend",
+            "rocm",
+        ][..],
+        &[
+            "-m",
+            "/nonexistent",
+            "-p",
+            "hi",
+            "--low-ram",
+            "--hosted-weights",
+            "stream",
+            "--backend",
+            "rocm",
+        ][..],
+    ] {
+        let out = poot_generate(valid);
+        assert!(!out.status.success());
+        let msg = stderr(&out);
+        assert!(
+            !msg.contains("cannot be used with") && !msg.contains("unknown hosted-weights"),
+            "{valid:?} failed in CLI parser: {msg}"
+        );
+    }
 }

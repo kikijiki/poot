@@ -326,6 +326,21 @@ impl StoredBytes {
         }
     }
 
+    /// Copy `range` of this view (relative to it) directly from the private mapping (or owned heap buffer)
+    /// into `out` (`out.len() == range.len()`), with zero file-read syscalls. A range outside the view is
+    /// [`ReadError::Range`]. The caller has checked [`Self::check_unchanged`] at its boundary (ADR-0103).
+    pub fn copy_slice(&self, range: Range<usize>, out: &mut [u8]) -> Result<(), ReadError> {
+        assert_eq!(out.len(), range.len(), "the output is the range's length");
+        if range.start > range.end || range.end > self.len() {
+            return Err(ReadError::Range(SliceError {
+                range,
+                len: self.len(),
+            }));
+        }
+        out.copy_from_slice(&self.as_slice()[range]);
+        Ok(())
+    }
+
     /// The view's bytes as an [`std::io::Read`], by positional reads of the same descriptor (the same inode
     /// the mapping and every later read use), so hashing a mapped checkpoint maps none of it in.
     pub fn reader(&self) -> StoredReader<'_> {
@@ -357,6 +372,17 @@ impl StoredBytes {
             let end = (self.range.start + range.end).min(file_len);
             let start = (self.range.start + range.start).min(end);
             mapped.prefetch(start..end);
+        }
+    }
+
+    /// Pre-populate clean read-only file-backed PTEs for `range` of this view (relative to it; clamped to
+    /// the view) via `POSIX_FADV_WILLNEED` and `MADV_POPULATE_READ` (falling back to `MADV_WILLNEED`).
+    /// Advisory, a no-op on an owned region.
+    pub fn populate(&self, range: Range<usize>) {
+        if let Region::Mapped(mapped) = &*self.region {
+            let end = range.end.min(self.len());
+            let start = range.start.min(end);
+            mapped.populate(self.range.start + start..self.range.start + end);
         }
     }
 
@@ -553,5 +579,54 @@ mod tests {
         };
         let mut out = vec![0u8; len];
         assert_eq!(read_split(&mut out, 0, 4, failing), Err(2 << 20));
+    }
+
+    /// `populate` pre-faults evicted mapped pages back into the cache (including >= 64 MiB multi-threaded
+    /// ranges), and `copy_slice` copies directly from the mapping without touching `bytes_read` (`pread`),
+    /// refusing out-of-bounds ranges as `ReadError::Range`.
+    #[test]
+    fn populate_prefaults_mapped_pages_and_copy_slice_reads_without_pread() {
+        const LEN: usize = 68 << 20; // >= 64 MiB to exercise the parallel chunked populate path
+        let path = poot_test_util::unique_temp_path("populate_copy_slice.bin");
+        let mut bytes = vec![0u8; LEN];
+        for (idx, slot) in bytes.iter_mut().step_by(4096).enumerate() {
+            *slot = ((idx * 37 + 11) % 251) as u8;
+        }
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            std::io::Write::write_all(&mut &file, &bytes).unwrap();
+            file.sync_all().unwrap();
+        }
+        let whole = StoredBytes::map(File::open(&path).unwrap()).unwrap();
+        whole.evict(0..LEN);
+        let (after_evict, pages) = poot_test_util::cached_pages(&path);
+        assert!(
+            after_evict * 10 < pages,
+            "control: evict dropped the file cache ({after_evict} of {pages} pages)"
+        );
+
+        whole.populate(0..LEN);
+        let (after_populate, pages) = poot_test_util::cached_pages(&path);
+        assert_eq!(
+            after_populate, pages,
+            "populate faulted every page into the cache ({after_populate} of {pages})"
+        );
+        assert_eq!(
+            whole.bytes_read(),
+            0,
+            "populate and mapping access perform zero pread calls"
+        );
+
+        let view = whole.slice(4096..16384).unwrap();
+        let mut copied = vec![0u8; 4096];
+        view.copy_slice(4096..8192, &mut copied).unwrap();
+        assert_eq!(&copied[..], &bytes[8192..12288]);
+        assert_eq!(whole.bytes_read(), 0);
+        assert!(matches!(
+            view.copy_slice(8192..16384, &mut [0u8; 8192]),
+            Err(ReadError::Range(_))
+        ));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

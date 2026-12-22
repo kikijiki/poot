@@ -558,12 +558,18 @@ poot-executor	poot-executor	model-free	engine::weight_source_tests::load_weights
 poot-executor	poot-executor	model-free	engine::weight_source_tests::packed_row_views_upload_whole_block_rows
 poot-executor	poot-executor	model-free	engine::weight_source_tests::re_chaining_entries_with_a_different_feed_records_a_distinct_copy_link
 poot-executor	poot-executor	model-free	engine::weight_source_tests::replacing_one_adapter_changes_neither_the_retained_entry_nor_its_resources
+poot-executor	poot-executor	model-free	engine::weight_source_tests::resident_and_stream_hosted_gathers_are_bit_identical_for_bind_and_sync
+poot-executor	poot-executor	model-free	engine::weight_source_tests::resident_mode_enforces_adr_0103_q8_0_scale_finiteness_and_mid_session_source_changed
 poot-executor	poot-executor	model-free	engine::weight_source_tests::shared_base_uploads_count_once_and_each_generation_stays_distinct_and_live
 poot-executor	poot-executor	model-free	engine::weight_source_tests::the_host_seeds_one_row_of_a_carried_state
 poot-executor	poot-executor	model-free	engine::weight_source_tests::the_host_writes_a_range_of_a_block_table_row_inside_its_declared_range
 poot-executor	poot-executor	model-free	host_memory::tests::a_status_text_is_read_in_bytes
 poot-executor	poot-executor	model-free	host_memory::tests::a_status_without_a_field_is_none
 poot-executor	poot-executor	model-free	host_memory::tests::the_live_reading_sees_anonymous_memory_the_process_touches
+poot-executor	poot-executor	model-free	hosted_residency::tests::auto_headroom_covers_uma_discrete_boundaries_and_scaling
+poot-executor	poot-executor	model-free	hosted_residency::tests::cgroup_v2_limits_cap_effective_avail_and_malformed_or_missing_cgroups_handle_cleanly
+poot-executor	poot-executor	model-free	hosted_residency::tests::hosted_population_deduplicates_overlaps_and_tracks_eviction
+poot-executor	poot-executor	model-free	hosted_residency::tests::hosted_residency_round_trips_and_resolves_cli_combinations
 poot-executor	poot-executor	model-free	lanes::tests::a_bf16_weight_has_no_encoding_into_the_f16_lane
 poot-executor	poot-executor	model-free	lanes::tests::a_bf16_weight_past_the_f16_range_is_found_by_index
 poot-executor	poot-executor	model-free	lanes::tests::a_host_bf16_view_lands_only_in_the_native_bf16_lane
@@ -3277,6 +3283,7 @@ poot-llm	poot-llm::add_a_model	model-free	vlm_rows::the_lowered_images_tags_are_
 poot-llm	poot-llm::add_a_model	model-free	vlm_rows::what_the_family_cannot_take_is_refused_as_the_clients
 poot-llm	poot-llm::bf16_load_rss_gate	checkpoint	resident_load_of_a_real_bf16_checkpoint_peaks_under_one_point_five_x_file_size
 poot-llm	poot-llm::bin/poot	model-free	generate::tests::a_single_turn_takes_one_turn_and_reads_no_further
+poot-llm	poot-llm::bin/poot	model-free	generate::tests::hosted_weights_and_low_ram_flags_parse_and_reject_conflicts
 poot-llm	poot-llm::bin/poot	model-free	generate::tests::matmul_precision_flag_accepts_q8_1_and_rejects_unknown_policies
 poot-llm	poot-llm::bin/poot	model-free	generate::tests::the_prompt_is_the_first_turn_and_each_nonblank_stdin_line_the_next
 poot-llm	poot-llm::gguf_load_rss	checkpoint	model_handle_load_gguf_peaks_near_one_x_file_size
@@ -3316,6 +3323,7 @@ poot-llm	poot-llm::host	model-free	poot_generate_cli::a_flag_poot_lacks_and_a_po
 poot-llm	poot-llm::host	model-free	poot_generate_cli::a_run_without_a_prompt_is_refused
 poot-llm	poot-llm::host	model-free	poot_generate_cli::an_unknown_backend_is_refused_naming_the_accepted_ones
 poot-llm	poot-llm::host	model-free	poot_generate_cli::help_lists_the_accepted_flags_and_not_the_missing_ones
+poot-llm	poot-llm::host	model-free	poot_generate_cli::low_ram_conflicts_with_hosted_weights_resident_at_cli_parse
 poot-llm	poot-llm::host	model-free	poot_generate_cli::rocm_is_refused_only_by_the_device_open
 poot-llm	poot-llm::host	model-free	prepared_budgets::a_failed_load_after_reservation_leaves_the_counters_where_they_were
 poot-llm	poot-llm::host	model-free	prepared_budgets::a_new_schema_compiles_once_and_a_warmed_set_never_compiles_again
@@ -5313,6 +5321,7 @@ poot-quant	poot-quant	model-free	scalar::tests::a_signed_power_of_two_is_the_sig
 poot-quant	poot-quant	model-free	scalar::tests::e2m1_codes_are_the_ocp_values_with_negative_zero
 poot-quant	poot-quant	model-free	scalar::tests::e8m0_edges_are_the_ocp_values
 poot-quant	poot-quant	model-free	stored::tests::equality_is_content_and_debug_hides_the_bytes
+poot-quant	poot-quant	model-free	stored::tests::populate_prefaults_mapped_pages_and_copy_slice_reads_without_pread
 poot-quant	poot-quant	model-free	stored::tests::read_at_reads_the_file_counts_once_and_reports_a_truncation
 poot-quant	poot-quant	model-free	stored::tests::read_split_covers_the_range_exactly_and_reports_the_first_failure
 poot-quant	poot-quant	model-free	stored::tests::slices_are_views_relative_to_their_parent_and_bounded_by_it
@@ -5362,6 +5371,7 @@ poot-quant	poot-quant::packed_linear	model-free	packed_weight_try_new_accepts_ev
 poot-quant	poot-quant::packed_linear	model-free	packed_weight_try_new_rejects_a_dense_format
 poot-quant	poot-quant::packed_linear	model-free	packed_weight_try_new_rejects_a_partial_block
 poot-quant	poot-quant::packed_linear	model-free	packed_weight_try_new_rejects_a_zero_extent
+poot-quant	poot-quant::packed_linear	model-free	slice_verified_matches_read_verified_without_pread_and_refuses_non_finite_q8_0_scales
 poot-rocm-device	poot-rocm-device	model-free	device::tests::copies_take_no_dispatch_index_and_no_dispatch_time
 poot-rocm-device	poot-rocm-device::abort_fault	device	abort_returns_the_loss_its_drain_finds
 poot-rocm-device	poot-rocm-device::attention	device	a_declined_live_attention_graph_runs_as_primitives_on_rocm
@@ -5723,6 +5733,7 @@ poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::rows_and_ma
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::startup_reads_the_weights_once_however_many_candidates_it_plans
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::startup_resolves_each_distinct_kernel_once_however_many_candidates_it_plans
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::the_check_ranges_flag_is_the_detector_the_started_driver_compiles_with
+poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::the_hosted_weights_and_low_ram_flags_reach_the_started_driver
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::the_kv_dtype_flag_is_the_dtype_the_started_driver_runs
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::the_memory_gauge_counts_a_shared_host_memory_once
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::the_planned_footprints_match_the_numbers_the_full_load_pass_produced
@@ -5763,6 +5774,7 @@ poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::detailed_timing_
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::device_timing_opens_a_timed_device_group
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::flags_set_their_fields
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::former_mode_variables_have_no_effect_and_the_typed_flags_do
+poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::hosted_weights_and_low_ram_flags_parse_into_engine_args_and_refuse_conflicts
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::legacy_profile_is_refused_on_every_backend
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::rows_and_max_seq_are_positive_whole_numbers
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::the_admin_key_file_sets_the_bearer_key_and_rejects_a_wrong_one

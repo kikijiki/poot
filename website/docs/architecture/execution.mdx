@@ -50,6 +50,11 @@ A program with a gather-only table needs the host every step, so its decode does
 chain for it when the entries are prepared. The executor's `hosted_rows`, `hosted_bytes` and `hosted_table_bytes` counters report
 the rows copied, the stored bytes they wrote, and the mapped bytes of the hosted tables that are not device memory.
 
+By default (`--hosted-weights auto`), when available host and cgroup memory cover the unpopulated hosted tables, device allocations
+and safety headroom, the engine pre-populates clean file-backed pages at bind (`resident`) and copies rows directly from the
+mapping. When headroom is tight or under `--low-ram` (`stream`), it drops the table's page cache at bind and reads only the
+touched rows per step by positional file reads.
+
 ## Loading and activation memory
 
 A checkpoint is read once, by the upload that stages it for the device. Each tensor is read with positional reads into pinned

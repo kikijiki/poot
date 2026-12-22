@@ -64,6 +64,9 @@ cargo run -p poot-llm --release --features cli --bin poot -- \
 | `-s`, `--seed`                            | Sampling seed. Default: a fresh one per run.                                                           |
 | `-r`, `--reverse-prompt`                  | Stop at a string (repeatable).                                                                         |
 | `--ignore-eos`                            | Generate through the end-of-sequence token.                                                            |
+| `--matmul-precision POLICY`               | Contraction and attention operand precision: `exact`, `narrow` or `q8_1`.                              |
+| `--hosted-weights POLICY`                 | Off-device hosted weight-table residency: `auto` (default), `resident` or `stream`.                    |
+| `--low-ram`                               | Shorthand for `--hosted-weights stream` (refused with `--hosted-weights resident` or `--hosted-weights auto`). |
 | `--show-timings`, `--no-show-timings`     | Prefill and decode tokens per second on stderr. On by default; `--no-show-timings` turns it off.       |
 | `-v`, `--verbose`                         | Log what the run does.                                                                                 |
 
@@ -73,7 +76,7 @@ A model that ships a chat template answers the prompt as a user turn of it and p
 - A template value with no jinja syntax (`chatml`), an unreadable file or a template that does not compile is refused before the checkpoint is read. A template that fails to render is an error, never a fallback format.
 - `--chat-template` and `--chat-template-file` do not combine with each other or with `--no-chat-template`.
 
-`poot` is one binary with three commands, `generate`, `caption` and `embed`, each taking `--backend`.
+`poot` is one binary with three commands, `generate`, `caption` and `embed`, each taking `--backend`, `--hosted-weights` and `--low-ram`.
 
 ## Backends
 

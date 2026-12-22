@@ -5,6 +5,7 @@ use crate::device::{Device, LaunchKind};
 use crate::engine::residency::ResidentWeight;
 use crate::error::ExecError;
 use crate::handle::Table;
+use crate::hosted_residency::{HostedPopulation, ResolvedHostedResidency};
 use crate::{ChainFeed, EntryId, SiteIdentity, TableIdentity};
 use poot_graph_ir::{BoundaryId, SlotKey, StateRole, TensorType};
 use poot_graph_plan::IndexSource;
@@ -63,6 +64,9 @@ pub(super) struct Loaded<D: Device> {
     /// homes, allocated at load. A coordinator keeps its executables' plans itself and hands each engine
     /// the homes it holds.
     pub(super) residency: Option<Arc<ResidencyPlan>>,
+    /// Distinct hosted-table byte ranges already evicted for this executable under `Stream` mode, so
+    /// multi-entry preparation on one executable evicts each range once.
+    pub(super) evicted_hosted: HostedPopulation,
 }
 
 impl<D: Device> Loaded<D> {
@@ -77,6 +81,7 @@ impl<D: Device> Loaded<D> {
             state: Vec::new(),
             resident: Vec::new(),
             needs_reset: false,
+            evicted_hosted: HostedPopulation::default(),
         }
     }
 }
@@ -174,6 +179,8 @@ pub(super) struct Entry<D: Device> {
     /// The [`HOSTED_ROWS`](poot_graph_plan::HOSTED_ROWS) buffers of the entry's hosted gathers, filled by the engine from the checkpoint
     /// mapping, never supplied by the caller.
     pub(super) hosted_slots: Vec<HostedSlot>,
+    /// Concrete hosted-table residency mode (`Resident` vs `Stream`) resolved when this entry loaded.
+    pub(super) hosted_mode: ResolvedHostedResidency,
     /// The hosted gather sites the entry runs: each copies the stored rows its ids name into its slots, at
     /// bind time or at a host sync.
     pub(super) hosted: Vec<EntryHosted>,
@@ -290,7 +297,7 @@ pub(super) fn gather_hosted<D: Device>(
         .iter()
         .map(|&slot| {
             let slot = &entry.hosted_slots[slot];
-            let bytes = binder.gather_rows(&slot.table, ids, slot.storage)?;
+            let bytes = binder.gather_rows(&slot.table, ids, slot.storage, entry.hosted_mode)?;
             Ok((slot.buffer, bytes))
         })
         .collect()

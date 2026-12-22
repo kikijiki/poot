@@ -11,7 +11,6 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use poot_llm::driver::{
     AdmittedKvLayout, Driver, DriverOptions, GenerateRequest, LoadOptions, ModelHandle,
-    open_executor,
 };
 use poot_llm::{Apng, ApngError, FrontEndSession, GenerationControl, Sampler, decode_image};
 use poot_models::multimodal::front_end::{ChatTurn, Media, Video};
@@ -52,7 +51,6 @@ pub(crate) fn run(args: Args) -> Result<()> {
         max_new,
         device,
     } = args;
-    let choice = device.backend;
 
     let load_options = LoadOptions {
         mmproj,
@@ -63,7 +61,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
             .context("load the checkpoint")?,
     );
     let mut session = FrontEndSession::open(Arc::clone(&handle), |_, positions| {
-        Ok::<_, anyhow::Error>((open_executor(choice)?, DriverOptions::tower(positions)))
+        Ok::<_, anyhow::Error>((device.open_executor()?, DriverOptions::tower(positions)))
     })
     .context("open the vision towers")?
     .context("the checkpoint is not a vision-language model: its family has no front end")?;
@@ -105,7 +103,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
         NonZeroUsize::new(TEXT_CAPACITY).expect("nonzero"),
         NonZeroUsize::new(TEXT_PREFILL_CHUNK).expect("nonzero"),
     );
-    let mut text = Driver::new(handle, open_executor(choice)?, options)
+    let mut text = Driver::new(handle, device.open_executor()?, options)
         .context("open the text decoder")?
         .serve(AdmittedKvLayout::Contiguous);
     let generation = text

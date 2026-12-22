@@ -7,6 +7,7 @@ use crate::engine::executables::Executables;
 use crate::engine::execution::{Execution, host_write};
 use crate::engine::program::gather_hosted;
 use crate::error::{BindError, ExecError};
+use crate::hosted_residency::ResolvedHostedResidency;
 use crate::{EntryId, ExecutableId, LateInputs, StepInputs};
 use poot_graph_ir::{Slot, SlotKey};
 use poot_graph_plan::IndexSource;
@@ -95,6 +96,14 @@ impl<D: Device> Execution<D> {
                 key: e.slots[missing].key.clone(),
             }
             .into());
+        }
+        // ADR-0103: in `Resident` mode, check every hosted table's mapped checkpoint file once per step
+        // (deduplicated per mapped file via `StoredBytes::same_region`) before any bind-time or sync-time
+        // row gather of the step reads the mapping.
+        if e.hosted_mode == ResolvedHostedResidency::Resident && !e.hosted_slots.is_empty() {
+            loaded
+                .binder
+                .check_hosted_sources(e.hosted_slots.iter().map(|slot| &slot.table))?;
         }
         let (mut hosted_rows, mut hosted_bytes) = (0u64, 0u64);
         let mut hosted_writes = Vec::new();

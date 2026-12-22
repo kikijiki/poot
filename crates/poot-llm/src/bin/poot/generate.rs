@@ -32,7 +32,7 @@ use anyhow::{Context, Result};
 use clap::ArgGroup;
 use poot_llm::driver::{
     ChatOptions, ChatSession, Generation, GenerationTiming, MatmulPrecision, ModelHandle,
-    PhaseTiming, Sampling, TextRequest, generate_text, open_executor,
+    PhaseTiming, Sampling, TextRequest, generate_text,
 };
 use poot_models::registry::Registry;
 use poot_text::ChatTemplateOverride;
@@ -332,7 +332,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
     let model_path = model_path_or_env(args.model.as_deref())?;
 
     // A host without the device fails before the model loads.
-    let executor = open_executor(args.device.backend)?;
+    let executor = args.device.open_executor()?;
     tracing::info!(model_path = %model_path.display(), "loading model");
     let registry = Registry::builtin()?;
     let handle = Arc::new(ModelHandle::load(
@@ -444,5 +444,62 @@ mod tests {
                 .expect_err("unknown policy rejected")
                 .to_string();
         assert!(err.contains("expected exact, narrow, or q8_1"), "{err}");
+    }
+
+    #[test]
+    fn hosted_weights_and_low_ram_flags_parse_and_reject_conflicts() {
+        use clap::Parser;
+        use poot_llm::driver::HostedResidency;
+
+        #[derive(Debug, clap::Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: Args,
+        }
+
+        let parse_residency = |extra: &[&str]| -> Result<HostedResidency, String> {
+            let mut argv = vec!["poot-generate", "-p", "hi"];
+            argv.extend_from_slice(extra);
+            Wrapper::try_parse_from(argv)
+                .map(|w| w.args.device.hosted.residency())
+                .map_err(|e| e.to_string())
+        };
+
+        assert_eq!(parse_residency(&[]), Ok(HostedResidency::Auto));
+        assert_eq!(
+            parse_residency(&["--hosted-weights", "auto"]),
+            Ok(HostedResidency::Auto)
+        );
+        assert_eq!(
+            parse_residency(&["--hosted-weights", "resident"]),
+            Ok(HostedResidency::Resident)
+        );
+        assert_eq!(
+            parse_residency(&["--hosted-weights", "stream"]),
+            Ok(HostedResidency::Stream)
+        );
+        assert_eq!(parse_residency(&["--low-ram"]), Ok(HostedResidency::Stream));
+        assert_eq!(
+            parse_residency(&["--low-ram", "--hosted-weights", "stream"]),
+            Ok(HostedResidency::Stream)
+        );
+
+        let conflict_res =
+            parse_residency(&["--low-ram", "--hosted-weights", "resident"]).unwrap_err();
+        assert!(
+            conflict_res.contains("--low-ram cannot be used with --hosted-weights resident"),
+            "{conflict_res}"
+        );
+        let conflict_auto =
+            parse_residency(&["--low-ram", "--hosted-weights", "auto"]).unwrap_err();
+        assert!(
+            conflict_auto.contains("--low-ram cannot be used with --hosted-weights auto"),
+            "{conflict_auto}"
+        );
+        let unknown = parse_residency(&["--hosted-weights", "mmap"]).unwrap_err();
+        assert!(
+            unknown.contains("expected auto, resident or stream"),
+            "{unknown}"
+        );
     }
 }

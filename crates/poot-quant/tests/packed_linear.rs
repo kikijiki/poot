@@ -778,3 +778,80 @@ fn gather_rows_moves_whole_stored_rows_of_every_block_format() {
         Err(PackedWeightError::RowGatherStorage { .. })
     ));
 }
+
+/// POOT-1770 / ADR-0103: `PackedPayload::slice_verified` copies from the `MAP_PRIVATE` mapping into the
+/// caller's buffer FIRST (with zero `pread` calls) and checks deferred `Q8_0` block finiteness on that
+/// private buffer, matching `read_verified` byte-for-byte on finite rows and refusing `NaN`/`Inf` scales
+/// on whole and partial-block slices.
+#[test]
+fn slice_verified_matches_read_verified_without_pread_and_refuses_non_finite_q8_0_scales() {
+    let weight = PackedWeight::try_new(WeightFormat::Q8_0, [4, 64]).unwrap();
+    let row_bytes = weight.source_shape(SourceRole::Blocks)[1]; // 2 blocks * 34 = 68 bytes
+    let good = poot_quant::test_support::packed::random_payload(WeightFormat::Q8_0, [4, 64], 19);
+    let mut raw = good.bytes(SourceRole::Blocks).to_vec();
+    // Corrupt row 1 block 0 with NaN (0x7e00) and row 2 block 1 with -Inf (0xfc00).
+    raw[row_bytes..row_bytes + 2].copy_from_slice(&0x7e00u16.to_le_bytes());
+    raw[2 * row_bytes + 34..2 * row_bytes + 36].copy_from_slice(&0xfc00u16.to_le_bytes());
+
+    let path = poot_test_util::unique_temp_path("slice_verified_q8_0.bin");
+    std::fs::write(&path, &raw).unwrap();
+    let mapped = StoredBytes::map(std::fs::File::open(&path).unwrap()).unwrap();
+    let payload =
+        PackedPayload::try_new_deferred(weight, [(SourceRole::Blocks, mapped.clone())]).unwrap();
+
+    for finite_row in [0usize, 3] {
+        let range = finite_row * row_bytes..(finite_row + 1) * row_bytes;
+        let before = mapped.bytes_read();
+        let mut from_slice = vec![0u8; row_bytes];
+        payload
+            .slice_verified(SourceRole::Blocks, range.clone(), &mut from_slice)
+            .unwrap();
+        assert_eq!(
+            mapped.bytes_read(),
+            before,
+            "slice_verified must not issue pread"
+        );
+
+        let mut from_pread = vec![0u8; row_bytes];
+        payload
+            .read_verified(SourceRole::Blocks, range, &mut from_pread)
+            .unwrap();
+        assert_eq!(mapped.bytes_read(), before + row_bytes as u64);
+        assert_eq!(from_slice, from_pread);
+    }
+
+    // Whole-row NaN and -Inf scales are refused.
+    for bad_row in [1usize, 2] {
+        let range = bad_row * row_bytes..(bad_row + 1) * row_bytes;
+        let mut buf = vec![0u8; row_bytes];
+        let err = payload
+            .slice_verified(SourceRole::Blocks, range, &mut buf)
+            .expect_err("non-finite Q8_0 scale must be refused");
+        assert!(
+            matches!(
+                err,
+                poot_quant::PayloadReadError::Content(PackedWeightError::NonFiniteField {
+                    format: WeightFormat::Q8_0,
+                    ..
+                })
+            ),
+            "{err:?}"
+        );
+    }
+
+    // Mid-block edge slice straddling finite row 0 block 1 and NaN row 1 block 0 is also refused.
+    let mut edge = vec![0u8; 20];
+    let edge_err = payload
+        .slice_verified(
+            SourceRole::Blocks,
+            (row_bytes - 10)..(row_bytes + 10),
+            &mut edge,
+        )
+        .expect_err("edge block with NaN scale must be refused");
+    assert!(matches!(
+        edge_err,
+        poot_quant::PayloadReadError::Content(PackedWeightError::NonFiniteField { .. })
+    ));
+
+    let _ = std::fs::remove_file(&path);
+}
