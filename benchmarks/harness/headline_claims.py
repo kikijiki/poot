@@ -258,7 +258,7 @@ def claim_building_summary(m, cs, performance):
     lower_vram = [c for c in vram_rows if c.vram_ratio < 1]
     worst_vram = _worst(vram_rows, lambda c: c.vram_ratio)
     rss_rows = [c for c in cs if c.rss_ratio is not None and c.memory_scope == "inference"]
-    high_rss = max(rss_rows, key=lambda c: c.rss_ratio)
+    lower_rss = [c for c in rss_rows if c.rss_ratio < 1]
     return [
         _count("building-decode-ahead", m[1], len(dec_ahead), f"cells with decode ratio below 1, of {len(cs)}"),
         _count("building-decode-cells", m[2], len(cs), "paired cells"),
@@ -269,13 +269,8 @@ def claim_building_summary(m, cs, performance):
         _count("building-vram-lower", m[7], len(lower_vram), f"inference VRAM cells below 1, of {len(vram_rows)}"),
         _count("building-vram-cells", m[8], len(vram_rows), "inference VRAM cells with both recorded"),
         _number("building-vram-max", m[9], worst_vram.vram_ratio, f"max peak-VRAM ratio over {len(vram_rows)} cells: {_name(worst_vram)}"),
-        Check(
-            "building-rss-lower-everywhere",
-            "lower everywhere",
-            "lower everywhere" if high_rss.rss_ratio < 1 else f"{_name(high_rss)} is at {high_rss.rss_ratio:.4f}x",
-            high_rss.rss_ratio < 1,
-            f"max inference host-RSS ratio over {len(rss_rows)} cells: {high_rss.rss_ratio:.4f} ({_name(high_rss)})",
-        ),
+        _count("building-rss-lower", m[10], len(lower_rss), f"inference host-RSS cells below 1, of {len(rss_rows)}"),
+        _count("building-rss-cells", m[11], len(rss_rows), "inference host-RSS cells with both recorded"),
     ]
 
 
@@ -303,7 +298,7 @@ SECTION_CLAIMS = {
                 r"Ahead of llama\.cpp on the same backend on decode in (\d+) of (\d+) cells and behind in (\d+); "
                 r"ahead on first token in (\d+) of (\d+) cells across all (\w+) backend pairs; "
                 r"GPU memory lower in (\d+) of (\d+) cells \(within (\d+\.\d+)x elsewhere\); "
-                r"host memory lower everywhere\.$"
+                r"host memory lower in (\d+) of (\d+) cells\.$"
             ),
             claim_building_summary,
         ),

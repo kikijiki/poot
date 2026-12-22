@@ -14,8 +14,8 @@ import StatusView from "@site/src/components/status/StatusView";
 ## Known limitations
 
 - Behind llama.cpp on the same backend on decode in 28 of 42 cells, up to 1.5x slower (ahead in 14 cells, down to 0.95x).
-- Behind on first token in 20 of 42 cells, up to 2.0x slower.
-- Ahead of llama.cpp on first token in 22 of 42 cells across all three backend pairs (RTX PRO 6000 PTX, Strix Halo ROCm and Strix Halo Vulkan) and all five models; never against a different backend.
+- Behind on first token in 19 of 42 cells, up to 2.0x slower.
+- Ahead of llama.cpp on first token in 23 of 42 cells across all three backend pairs (RTX PRO 6000 PTX, Strix Halo ROCm and Strix Halo Vulkan) and all five models; never against a different backend.
 - Holds up to 1.02x the GPU memory of llama.cpp at inference (lower in 11 of 14 cells).
 - The benchmark grid is two machines and five models, with llama.cpp as the reference.
 - There is no compatibility guarantee: APIs and formats change without notice.

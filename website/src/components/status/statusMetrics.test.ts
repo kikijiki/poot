@@ -66,8 +66,8 @@ describe("committed benchmark summary", () => {
     expect(summary.overall!.decode.max).toBeCloseTo(1.5448, 3);
 
     expect(summary.overall!.ttft.count).toBe(42);
-    expect(summary.overall!.ttft.aheadCount).toBe(22);
-    expect(summary.overall!.ttft.behindCount).toBe(20);
+    expect(summary.overall!.ttft.aheadCount).toBe(23);
+    expect(summary.overall!.ttft.behindCount).toBe(19);
     expect(formatRatio(summary.overall!.ttft.min)).toBe("0.25x");
     expect(summary.overall!.ttft.max).toBeCloseTo(1.9998, 3);
 
@@ -78,8 +78,8 @@ describe("committed benchmark summary", () => {
 
     expect(summary.overall!.rss).not.toBeNull();
     expect(summary.overall!.rss!.count).toBe(14);
-    expect(summary.overall!.rss!.aheadCount).toBe(14);
-    expect(summary.overall!.rss!.behindCount).toBe(0);
+    expect(summary.overall!.rss!.aheadCount).toBe(12);
+    expect(summary.overall!.rss!.behindCount).toBe(2);
   });
 
   test("derives per-backend paired summaries for Vulkan, ROCm, and PTX / CUDA", () => {
@@ -92,8 +92,8 @@ describe("committed benchmark summary", () => {
     const cuda = summary.backends.find((b) => b.key === "cuda")!;
     expect(cuda.decode.aheadCount).toBe(2);
     expect(cuda.decode.behindCount).toBe(12);
-    expect(cuda.ttft.aheadCount).toBe(7);
-    expect(cuda.ttft.behindCount).toBe(7);
+    expect(cuda.ttft.aheadCount).toBe(8);
+    expect(cuda.ttft.behindCount).toBe(6);
     expect(cuda.vram!.aheadCount).toBe(4);
     expect(cuda.vram!.count).toBe(5);
 

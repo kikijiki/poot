@@ -50,10 +50,11 @@ A program with a gather-only table needs the host every step, so its decode does
 chain for it when the entries are prepared. The executor's `hosted_rows`, `hosted_bytes` and `hosted_table_bytes` counters report
 the rows copied, the stored bytes they wrote, and the mapped bytes of the hosted tables that are not device memory.
 
-By default (`--hosted-weights auto`), when available host and cgroup memory cover the unpopulated hosted tables, device allocations
-and safety headroom, the engine pre-populates clean file-backed pages at bind (`resident`) and copies rows directly from the
-mapping. When headroom is tight or under `--low-ram` (`stream`), it drops the table's page cache at bind and reads only the
-touched rows per step by positional file reads.
+By default (`--hosted-weights auto`), the engine checks host headroom after device weights, KV state and arenas are allocated. On Linux it takes the smaller of `/proc/meminfo` `MemAvailable` and any active cgroup v2 `memory.max - memory.current` limit, and compares it against the unpopulated hosted table bytes plus any pending unified-memory device bytes and `max(8 GiB, MemTotal / 16)` safety headroom.
+
+When headroom fits (or under `--hosted-weights resident`), the engine pre-populates clean read-only file-backed pages (`MADV_POPULATE_READ`, falling back to `MADV_WILLNEED`) in parallel at bind. Each step runs one deduplicated file-metadata source check and copies needed rows directly from the private mapping into a host buffer before validating packed block scales, eliminating per-row file syscalls while keeping the `RssFile` pages kernel-reclaimable without swap.
+
+When headroom is tight or under `--low-ram` (`--hosted-weights stream`), the engine drops the table's page cache at bind (`POSIX_FADV_DONTNEED`) and reads only the touched rows per step with positional file reads, keeping host RSS under 1 GiB at the cost of per-row I/O on cold pages.
 
 ## Loading and activation memory
 

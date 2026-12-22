@@ -50,8 +50,8 @@ class ChangedClaimTests(unittest.TestCase):
         self.assert_red(stated("down to 0.95x", "down to 0.96x"), "decode-low")
 
     def test_a_changed_first_token_count_or_max_fails(self):
-        self.assert_red(stated("in 20 of 42", "in 19 of 42"), "first-token-behind-cells")
-        self.assert_red(stated("in 20 of 42", "in 20 of 41"), "first-token-cells")
+        self.assert_red(stated("in 19 of 42", "in 18 of 42"), "first-token-behind-cells")
+        self.assert_red(stated("in 19 of 42", "in 19 of 41"), "first-token-cells")
         self.assert_red(stated("up to 2.0x slower", "up to 2.1x slower"), "first-token-max")
 
     def test_a_changed_gap_number_fails_even_though_it_was_declared(self):
@@ -113,7 +113,8 @@ class PageSectionTests(unittest.TestCase):
                 "building-vram-lower",
                 "building-vram-max",
                 "building-first-token-ahead",
-                "building-rss-lower-everywhere",
+                "building-rss-lower",
+                "building-rss-cells",
                 "building-grid-machines",
                 "building-grid-models",
             }
@@ -151,7 +152,7 @@ class PageSectionTests(unittest.TestCase):
                 if p["framework"] == "poot" and "peak_rss_bytes" in p["metrics"]:
                     p["metrics"]["peak_rss_bytes"]["median"] *= 10.0
         _, fails_rss = hc.run_page(data_rss, self.STATUS_TEXT, GAPS, roadmap=self.ROADMAP)
-        self.assertTrue(any(f.startswith("building-rss-lower-everywhere:") for f in fails_rss), fails_rss)
+        self.assertTrue(any(f.startswith("building-rss-lower:") for f in fails_rss), fails_rss)
 
     def test_uncovered_performance_claim_outside_known_limitations_fails(self):
         extra = copy.deepcopy(self.ROADMAP)

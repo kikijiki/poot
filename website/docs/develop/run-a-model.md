@@ -74,6 +74,7 @@ A model that ships a chat template answers the prompt as a user turn of it and p
 
 - Unlike llama-cli there are no `-sys`, `-cnv` or `-st` short forms and no built-in template names.
 - A template value with no jinja syntax (`chatml`), an unreadable file or a template that does not compile is refused before the checkpoint is read. A template that fails to render is an error, never a fallback format.
+- `--hosted-weights auto` (the default) keeps large off-device lookup tables resident as clean file-backed pages when RAM headroom allows, and falls back to streaming on tight hosts or memory-capped containers. Pass `--low-ram` (`--hosted-weights stream`) when you want to leave host RAM free for other applications.
 - `--chat-template` and `--chat-template-file` do not combine with each other or with `--no-chat-template`.
 
 `poot` is one binary with three commands, `generate`, `caption` and `embed`, each taking `--backend`, `--hosted-weights` and `--low-ram`.
