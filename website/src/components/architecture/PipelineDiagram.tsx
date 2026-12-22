@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import Link from "@docusaurus/Link";
 import styles from "./architecture.module.css";
 
 type Layer = {
@@ -18,35 +19,35 @@ const STEPS: Step[] = [
     id: "model",
     label: "Model definition",
     sublabel: "Rust tracer fns over Builder + ops::*",
-    href: "./tracing",
+    href: "/docs/architecture/tracing",
     color: "model",
   },
   {
     id: "tracer",
     label: "Builder",
     sublabel: "records SSA eqns into graph",
-    href: "./tracing",
+    href: "/docs/architecture/tracing",
     color: "model",
   },
   {
     id: "graph",
     label: "Graph IR",
     sublabel: "flat SSA of primitive eqns",
-    href: "./graph-ir",
+    href: "/docs/architecture/graph-ir",
     color: "ir",
   },
   {
     id: "optimize",
     label: "compile(graph, target, options)",
     sublabel: "passes, packed claims, legalization, planning",
-    href: "./fusion",
+    href: "/docs/architecture/fusion",
     color: "ir",
   },
   {
     id: "plan",
     label: "Program",
     sublabel: "equation plans, storage, slots and numerics",
-    href: "./fusion",
+    href: "/docs/architecture/fusion",
     color: "ir",
   },
   {
@@ -55,14 +56,14 @@ const STEPS: Step[] = [
         id: "pootc",
         label: "pootc",
         sublabel: "#[kernel] fn -> Stable MIR -> kernel IR",
-        href: "./kernel-import",
+        href: "/docs/architecture/kernel-import",
         color: "compile",
       },
       {
         id: "kernelgen",
         label: "poot-kernelgen",
         sublabel: "kernel IR synthesized from shapes",
-        href: "./fusion",
+        href: "/docs/architecture/fusion",
         color: "compile",
       },
     ],
@@ -71,7 +72,7 @@ const STEPS: Step[] = [
     id: "codegen",
     label: "poot-codegen",
     sublabel: "kernel IR -> LLVM IR (one shared emitter)",
-    href: "./backends",
+    href: "/docs/architecture/backends",
     color: "compile",
   },
   {
@@ -80,21 +81,21 @@ const STEPS: Step[] = [
         id: "spirv",
         label: "SPIR-V",
         sublabel: "llc, wgpu / raw Vulkan (ash)",
-        href: "./backends",
+        href: "/docs/architecture/backends",
         color: "runtime",
       },
       {
         id: "ptx",
         label: "PTX",
         sublabel: "llc, cudarc / CUDA graph",
-        href: "./backends",
+        href: "/docs/architecture/backends",
         color: "runtime",
       },
       {
         id: "rocm",
         label: "HSACO",
         sublabel: "ROCm clang, raw HSA / AQL",
-        href: "./backends",
+        href: "/docs/architecture/backends",
         color: "runtime",
       },
     ],
@@ -103,7 +104,7 @@ const STEPS: Step[] = [
     id: "executor",
     label: "Backend executors",
     sublabel: "one Engine over a per-backend Device: native replay or cached encoding",
-    href: "./execution",
+    href: "/docs/architecture/execution",
     color: "runtime",
   },
 ];
@@ -129,8 +130,8 @@ function LayerBox({
   onHover: (id: string | null) => void;
 }) {
   return (
-    <a
-      href={layer.href}
+    <Link
+      to={layer.href ?? "/docs/architecture"}
       className={`${styles.layerBox} ${COLOR_CLASS[layer.color]} ${active ? styles.layerBoxActive : ""}`}
       onMouseEnter={() => onHover(layer.id)}
       onMouseLeave={() => onHover(null)}
@@ -139,7 +140,7 @@ function LayerBox({
       {layer.sublabel && (
         <span className={styles.layerSublabel}>{layer.sublabel}</span>
       )}
-    </a>
+    </Link>
   );
 }
 

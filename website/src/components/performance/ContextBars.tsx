@@ -38,10 +38,10 @@ export default function ContextBars(props: {
             {g.delta ? (
               <span
                 className={`${styles.islDelta} ${
-                  g.delta.winner === "poot"
-                    ? styles.islDeltaPoot
-                    : g.delta.winner === "llama"
-                      ? styles.islDeltaLlama
+                  g.delta.outcome === "ahead"
+                    ? styles.islDeltaAhead
+                    : g.delta.outcome === "behind"
+                      ? styles.islDeltaBehind
                       : styles.islDeltaTie
                 }`}
               >

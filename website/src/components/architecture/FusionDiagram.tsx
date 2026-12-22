@@ -43,11 +43,11 @@ const EDGES: Edge[] = [
   { from: "div", to: "pv" },
 ];
 
-const GROUP_FILL: Record<Group, string> = {
-  none: "#ffffff",
-  pointwise: "#9be7ff",
-  reduction: "#ffe066",
-  flash: "#c4f1a4",
+const GROUP_STYLE: Record<Group, { fill: string; stroke: string }> = {
+  none: { fill: "var(--diag-neutral-bg)", stroke: "var(--diag-neutral-border)" },
+  pointwise: { fill: "var(--diag-teal-bg)", stroke: "var(--diag-teal-border)" },
+  reduction: { fill: "var(--diag-amber-bg)", stroke: "var(--diag-amber-border)" },
+  flash: { fill: "var(--diag-green-bg)", stroke: "var(--diag-green-border)" },
 };
 
 const FONT = "var(--ifm-font-family-monospace)";
@@ -128,7 +128,7 @@ export default function FusionDiagram(): React.ReactElement {
                 markerHeight="5.5"
                 orient="auto"
               >
-                <path d="M0 0 L10 5 L0 10 z" fill="#111111" />
+                <path d="M0 0 L10 5 L0 10 z" fill="var(--diag-line)" />
               </marker>
             </defs>
             {EDGES.map((e) => {
@@ -163,17 +163,17 @@ export default function FusionDiagram(): React.ReactElement {
                   y1={y1}
                   x2={x2}
                   y2={y2}
-                  stroke="#111111"
-                  strokeWidth={active ? 3 : 2}
+                  stroke="var(--diag-line)"
+                  strokeWidth={active ? 2.5 : 1.75}
                   markerEnd="url(#fusionArrow)"
                 />
               );
             })}
             {NODES.map((n) => {
               const active = hovered === n.id;
-              const x = nodeX(n.col) - (active ? 1 : 0);
+              const x = nodeX(n.col);
               const y = nodeY(n.row) - (active ? 1 : 0);
-              const sh = active ? 5 : 4;
+              const style = GROUP_STYLE[n.group];
               return (
                 <g
                   key={n.id}
@@ -182,22 +182,14 @@ export default function FusionDiagram(): React.ReactElement {
                   style={{ cursor: "default" }}
                 >
                   <rect
-                    x={nodeX(n.col) + sh}
-                    y={nodeY(n.row) + sh}
-                    width={CELL_W}
-                    height={CELL_H}
-                    rx={8}
-                    fill="#111111"
-                  />
-                  <rect
                     x={x}
                     y={y}
                     width={CELL_W}
                     height={CELL_H}
                     rx={8}
-                    fill={GROUP_FILL[n.group]}
-                    stroke="#111111"
-                    strokeWidth={2.5}
+                    fill={style.fill}
+                    stroke={style.stroke}
+                    strokeWidth={active ? 2.4 : 1.6}
                   />
                   <text
                     x={x + CELL_W / 2}
@@ -206,7 +198,7 @@ export default function FusionDiagram(): React.ReactElement {
                     fontFamily={FONT}
                     fontSize={12.5}
                     fontWeight={700}
-                    fill="#111111"
+                    fill="var(--diag-text)"
                   >
                     {n.label}
                   </text>
@@ -216,7 +208,7 @@ export default function FusionDiagram(): React.ReactElement {
                     textAnchor="middle"
                     fontFamily={FONT}
                     fontSize={10.5}
-                    fill="#222222"
+                    fill="var(--diag-text-sub)"
                   >
                     {n.sublabel}
                   </text>
@@ -259,22 +251,14 @@ export default function FusionDiagram(): React.ReactElement {
             }}
           >
             <rect
-              x={fusedX + 5}
-              y={fusedY + 5}
-              width={FUSED_W}
-              height={FUSED_H}
-              rx={10}
-              fill="#111111"
-            />
-            <rect
               x={fusedX}
               y={fusedY}
               width={FUSED_W}
               height={FUSED_H}
               rx={10}
-              fill={GROUP_FILL.flash}
-              stroke="#111111"
-              strokeWidth={2.5}
+              fill={GROUP_STYLE.flash.fill}
+              stroke={GROUP_STYLE.flash.stroke}
+              strokeWidth={2}
             />
             <text
               x={fusedX + FUSED_W / 2}
@@ -283,7 +267,7 @@ export default function FusionDiagram(): React.ReactElement {
               fontFamily={FONT}
               fontSize={13.5}
               fontWeight={700}
-              fill="#111111"
+              fill="var(--diag-text)"
             >
               FlashAttention dispatch
             </text>
@@ -293,7 +277,7 @@ export default function FusionDiagram(): React.ReactElement {
               textAnchor="middle"
               fontFamily={FONT}
               fontSize={11}
-              fill="#222222"
+              fill="var(--diag-text-sub)"
             >
               one eqn, one dispatch
             </text>
@@ -304,7 +288,7 @@ export default function FusionDiagram(): React.ReactElement {
               fontFamily={FONT}
               fontSize={10.5}
               fontWeight={700}
-              fill="#111111"
+              fill="var(--diag-text)"
             >
               replaces 9 primitive eqns
             </text>

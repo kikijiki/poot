@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from "react";
+import Link from "@docusaurus/Link";
 import styles from "./architecture.module.css";
 
 type Entry = {
@@ -400,9 +401,9 @@ export default function GlossaryComponent(): React.ReactElement {
                 <span className={styles.glossaryTerm}>{entry.term}</span>
                 <span className={styles.glossaryDef}>{entry.def}</span>
                 {entry.see && (
-                  <a className={styles.glossaryLink} href={`./${entry.see}`}>
+                  <Link className={styles.glossaryLink} to={`/docs/architecture/${entry.see}`}>
                     see {entry.see.replace("-", " ")}
-                  </a>
+                  </Link>
                 )}
               </div>
             ))}

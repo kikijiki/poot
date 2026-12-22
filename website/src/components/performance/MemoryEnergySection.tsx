@@ -6,28 +6,26 @@ import styles from "./performance.module.css";
 import type { Point, PointMetric } from "./types";
 
 // Compact backend-grouped Memory & Energy section at the bottom of the Performance page.
-// Scales each metric across all backend columns (and across both sides in compare mode),
+// Scales each metric within each hardware entry (and across both models in compare mode),
 // preserves the "Host memory (RSS) at inference" label and "includes load" notes, and excludes GPU weights.
 export default function MemoryEnergySection(props: {
-  points: Point[];
-  scalePoints?: Point[];
+  scalePointsByHw: Map<string, Point[]>;
   metrics: PointMetric[];
   columns: BackendColumn[];
 }) {
-  const { points, scalePoints = points, metrics, columns } = props;
+  const { scalePointsByHw, metrics, columns } = props;
   const [hovered, setHovered] = useState<{ colKey: string; metric: PointMetric; bar: Bar } | null>(null);
 
   const defs = FOOTPRINT_METRICS.filter((m) => metrics.includes(m.key));
   if (defs.length === 0 || columns.length === 0) return null;
 
-  const allBarsByMetric = new Map<PointMetric, Bar[]>();
-  const maxByMetric = new Map<PointMetric, number>();
-  for (const def of defs) {
-    const colBars = runBars(points, def.key);
-    const scaleBars = runBars(scalePoints, def.key);
-    allBarsByMetric.set(def.key, colBars);
-    const mx = Math.max(0, ...scaleBars.map((b) => b.value));
-    maxByMetric.set(def.key, mx > 0 ? mx : 1);
+  const maxByHwMetric = new Map<string, number>();
+  for (const [hwId, hwPts] of scalePointsByHw) {
+    for (const def of defs) {
+      const scaleBars = runBars(hwPts, def.key);
+      const mx = Math.max(0, ...scaleBars.map((b) => b.value));
+      maxByHwMetric.set(`${hwId}:${def.key}`, mx > 0 ? mx : 1);
+    }
   }
 
   return (
@@ -36,19 +34,21 @@ export default function MemoryEnergySection(props: {
       title="Memory & Energy"
       unitText="GiB / J"
       higherIsBetter={false}
-      subtitle="Whole-run peaks after load and warmup. Bars scale per metric across backends."
+      subtitle="Whole-run peaks after load and warmup. Bars scale per metric within each hardware."
       columns={columns}
       renderColumn={(col) => {
-        const hasUnverified = defs.some((def) =>
-          (allBarsByMetric.get(def.key) ?? []).some((b) => col.seriesIds.includes(b.id) && !b.verified),
-        );
+        const barsByMetric = new Map<PointMetric, Bar[]>();
+        for (const def of defs) {
+          barsByMetric.set(def.key, runBars(col.points, def.key, col.seriesIds));
+        }
+        const hasUnverified = defs.some((def) => (barsByMetric.get(def.key) ?? []).some((b) => !b.verified));
         return (
           <div className={styles.memList}>
             {defs.map((def) => {
               const info = metricInfo(def.key);
-              const bars = (allBarsByMetric.get(def.key) ?? []).filter((b) => col.seriesIds.includes(b.id));
+              const bars = barsByMetric.get(def.key) ?? [];
               if (bars.length === 0) return null;
-              const maxVal = maxByMetric.get(def.key) ?? 1;
+              const maxVal = maxByMetric(maxByHwMetric, col.hwId, def.key, bars);
               return (
                 <div key={def.key} className={styles.memGroup}>
                   <div className={styles.memHead}>
@@ -111,4 +111,11 @@ export default function MemoryEnergySection(props: {
       }}
     />
   );
+}
+
+function maxByMetric(maxByHwMetric: Map<string, number>, hwId: string, metric: PointMetric, bars: Bar[]): number {
+  const fromHw = maxByHwMetric.get(`${hwId}:${metric}`);
+  if (fromHw && fromHw > 0) return fromHw;
+  const local = Math.max(0, ...bars.map((b) => b.value));
+  return local > 0 ? local : 1;
 }

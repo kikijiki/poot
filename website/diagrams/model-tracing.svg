@@ -2,22 +2,22 @@
   <title>A model is a Rust function</title>
   <desc>A model is a Rust function: the builder records every call into a flat graph IR</desc>
   <style>
-    text { font-family: "DejaVu Sans Mono", monospace; fill: #111111; }
-    .bg { fill: #fff6d6; }
-    .box { stroke: #111111; stroke-width: 3; filter: drop-shadow(6px 6px 0 #111111); }
-    .teal { fill: #9be7ff; } .blue { fill: #c4f1a4; } .purple { fill: #d3b8ff; }
-    .amber { fill: #ffe066; } .red { fill: #ffb3c7; } .grey { fill: #ffffff; }
-    .link { stroke: #111111; stroke-width: 3; fill: none; }
-    .head { fill: #111111; }
-    .title { font-size: 24px; font-weight: 700; }
-    .sub { font-size: 14px; fill: #333333; }
+    text { font-family: "DejaVu Sans Mono", monospace; fill: #f3eaf0; }
+    .bg { fill: #1a1420; }
+    .box { stroke-width: 2; }
+    .teal { fill: #17303d; stroke: #48b8cf; } .blue { fill: #173327; stroke: #4ade80; } .purple { fill: #2b2144; stroke: #b79cff; }
+    .amber { fill: #382b18; stroke: #f5b841; } .red { fill: #3a1d2b; stroke: #ff8fa3; } .grey { fill: #241c2b; stroke: #534461; }
+    .link { stroke: #a898a6; stroke-width: 2.2; fill: none; }
+    .head { fill: #a898a6; }
+    .title { font-size: 24px; font-weight: 700; fill: #f3eaf0; }
+    .sub { font-size: 14px; fill: #cdbfcb; }
     .h { font-size: 15px; font-weight: 700; text-anchor: middle; }
     .l { font-size: 15px; font-weight: 700; }
-    .d { font-size: 12px; fill: #222222; text-anchor: middle; }
-    .n { font-size: 12px; fill: #222222; }
+    .d { font-size: 12px; fill: #d4c6d1; text-anchor: middle; }
+    .n { font-size: 12px; fill: #d4c6d1; }
     .m { font-size: 15px; text-anchor: middle; }
-    .code { font-size: 14px; }
-    .tx-teal, .tx-blue, .tx-purple, .tx-amber, .tx-red { fill: #111111; }
+    .code { font-size: 14px; fill: #f3eaf0; }
+    .tx-teal, .tx-blue, .tx-purple, .tx-amber, .tx-red { fill: #f3eaf0; }
   </style>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.5" markerHeight="4.5" orient="auto">

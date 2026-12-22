@@ -13,8 +13,8 @@ export type ChartMetricDef = {
   wholeRun?: true;
 };
 
-// The 4 speed and latency metrics rendered across side-by-side backend columns,
-// switchable globally between Bars (default) and Lines views.
+// The 4 speed and latency metrics rendered as independent-scale horizontal bars
+// across side-by-side backend-hardware columns.
 export const SPEED_METRICS: readonly ChartMetricDef[] = [
   { key: "decode_tok_s", title: "Decode tok/s" },
   { key: "prefill_tok_s", title: "Prefill tok/s" },
@@ -195,6 +195,17 @@ export function hardwareShortLabel(label: string): string {
   return label
     .replace("NVIDIA ", "")
     .replace("AMD Radeon 8060S Graphics", "AMD Radeon 8060S (Strix Halo)");
+}
+
+// Concise hardware tag shown inside each backend column header (e.g. "ROCm (Strix Halo)", "PTX / CUDA (Blackwell)").
+export function hardwareTag(id: string, label: string): string {
+  if (id === "amd-radeon-8060s-graphics") return "Strix Halo";
+  if (id === "nvidia-rtx-pro-6000-blackwell") return "Blackwell";
+  return label
+    .replace(/^NVIDIA\s+/i, "")
+    .replace(/^AMD\s+/i, "")
+    .replace(/\s+Graphics$/i, "")
+    .trim();
 }
 
 export function shortSha(sha?: string): string {

@@ -1,4 +1,5 @@
 import React from "react";
+import Link from "@docusaurus/Link";
 import styles from "./architecture.module.css";
 
 type Tone = "teal" | "blue" | "purple" | "amber" | "red" | "grey";
@@ -28,10 +29,10 @@ const TONE_CLASS: Record<Tone, string> = {
 function Box({ layer, href }: { layer: Layer; href?: string }) {
   if (href) {
     return (
-      <a href={href} className={`${styles.layerBox} ${TONE_CLASS[layer.tone]}`}>
+      <Link to={href} className={`${styles.layerBox} ${TONE_CLASS[layer.tone]}`}>
         <span className={styles.layerLabel}>{layer.label}</span>
         <span className={styles.layerSublabel}>{layer.sublabel}</span>
-      </a>
+      </Link>
     );
   }
   return (
@@ -60,7 +61,7 @@ export default function BackendDiagram(): React.ReactElement {
             sublabel: "one source for every backend",
             tone: "blue",
           }}
-          href="./kernel-import"
+          href="/docs/architecture/kernel-import"
         />
         <div className={styles.arrow} />
         <Box
@@ -85,7 +86,7 @@ export default function BackendDiagram(): React.ReactElement {
             sublabel: "one Engine over a per-backend Device",
             tone: "teal",
           }}
-          href="./execution"
+          href="/docs/architecture/execution"
         />
       </div>
     </div>

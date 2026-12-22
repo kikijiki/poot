@@ -48,11 +48,11 @@ const EDGES: Edge[] = [
   { from: "v", to: "out" },
 ];
 
-const CAT_FILL: Record<Category, string> = {
-  matmul: "#c4f1a4",
-  reduce: "#ffe066",
-  elemwise: "#9be7ff",
-  io: "#ffffff",
+const CAT_STYLE: Record<Category, { fill: string; stroke: string }> = {
+  matmul: { fill: "var(--diag-green-bg)", stroke: "var(--diag-green-border)" },
+  reduce: { fill: "var(--diag-amber-bg)", stroke: "var(--diag-amber-border)" },
+  elemwise: { fill: "var(--diag-teal-bg)", stroke: "var(--diag-teal-border)" },
+  io: { fill: "var(--diag-neutral-bg)", stroke: "var(--diag-neutral-border)" },
 };
 
 const CAT_SWATCH: Record<Category, string> = {
@@ -114,7 +114,7 @@ export default function GraphDagDiagram(): React.ReactElement {
             markerHeight="5.5"
             orient="auto"
           >
-            <path d="M0 0 L10 5 L0 10 z" fill="#111111" />
+            <path d="M0 0 L10 5 L0 10 z" fill="var(--diag-line)" />
           </marker>
         </defs>
 
@@ -151,8 +151,8 @@ export default function GraphDagDiagram(): React.ReactElement {
               y1={y1}
               x2={x2}
               y2={y2}
-              stroke="#111111"
-              strokeWidth={active ? 3.2 : 2}
+              stroke="var(--diag-line)"
+              strokeWidth={active ? 2.5 : 1.75}
               markerEnd="url(#dagArrow)"
             />
           );
@@ -161,9 +161,8 @@ export default function GraphDagDiagram(): React.ReactElement {
         {/* Nodes */}
         {NODES.map((n) => {
           const active = hovered === n.id;
-          const sh = active ? 5 : 4;
-          const dx = active ? -1 : 0;
           const dy = active ? -1 : 0;
+          const tone = CAT_STYLE[n.category];
           return (
             <g
               key={n.id}
@@ -172,41 +171,33 @@ export default function GraphDagDiagram(): React.ReactElement {
               style={{ cursor: "default" }}
             >
               <rect
-                x={n.x + sh}
-                y={n.y + sh}
-                width={W}
-                height={H}
-                rx={R}
-                fill="#111111"
-              />
-              <rect
-                x={n.x + dx}
+                x={n.x}
                 y={n.y + dy}
                 width={W}
                 height={H}
                 rx={R}
-                fill={CAT_FILL[n.category]}
-                stroke="#111111"
-                strokeWidth={2.5}
+                fill={tone.fill}
+                stroke={tone.stroke}
+                strokeWidth={active ? 2.4 : 1.6}
               />
               <text
-                x={n.x + dx + W / 2}
+                x={n.x + W / 2}
                 y={n.y + dy + H / 2 - 5}
                 textAnchor="middle"
                 fontFamily={FONT}
                 fontSize={12}
                 fontWeight={700}
-                fill="#111111"
+                fill="var(--diag-text)"
               >
                 {n.label}
               </text>
               <text
-                x={n.x + dx + W / 2}
+                x={n.x + W / 2}
                 y={n.y + dy + H / 2 + 11}
                 textAnchor="middle"
                 fontFamily={FONT}
                 fontSize={10.5}
-                fill="#222222"
+                fill="var(--diag-text-sub)"
               >
                 {n.shape}
               </text>
