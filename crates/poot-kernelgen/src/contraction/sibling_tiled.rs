@@ -937,34 +937,21 @@ pub(crate) fn sibling_tiled_contraction(
     debug_assert_eq!(blocks.len() as u32, post_loop);
 
     // --- post-loop drain and finish (shared across all siblings) ---
-    if launch.alias_pool() {
-        let drain_idx = blocks.len() as u32 + 1;
-        blocks.push(BasicBlock {
-            statements: Vec::new(),
-            terminator: barrier(drain_idx),
-        });
-    }
-    let finish_idx = blocks.len() as u32 + 1;
-    let mut drain_e = Emit::new(&mut al);
-    micro.spill(&mut drain_e, &geometry, &acc, scratch);
-    blocks.push(BasicBlock {
-        statements: drain_e.take(),
-        terminator: if launch.alias_pool() || micro.needs_spill() {
-            barrier(finish_idx)
-        } else {
-            goto(finish_idx)
-        },
-    });
-
-    let mut finish_e = Emit::new(&mut al);
-    let elements = micro.elements(&mut finish_e, &geometry, acc, scratch);
+    let (drain_blocks, elements) = micro.drain_elements(
+        &mut al,
+        &geometry,
+        acc,
+        scratch,
+        launch.alias_pool(),
+        post_loop,
+    );
     let mut cells: Vec<(Coord, Local)> = Vec::new();
     elements.for_each(|coord, val| cells.push((coord, val)));
-    let store_dispatch_start = blocks.len() as u32 + 1;
-    blocks.push(BasicBlock {
-        statements: finish_e.take(),
-        terminator: goto(store_dispatch_start),
-    });
+    blocks.extend(drain_blocks);
+    debug_assert_eq!(
+        blocks.len() as u32,
+        post_loop + micro.drain_block_count(launch.alias_pool())
+    );
 
     // --- per-sibling epilogue + guarded store dispatch -> shared Return ---
     let return_idx = emit_sibling_dispatch(

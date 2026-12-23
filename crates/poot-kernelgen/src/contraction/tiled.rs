@@ -267,9 +267,7 @@ pub(crate) fn tiled_body(
         SINGLE_PIPELINE_BLOCKS
     };
     let post_loop = PROLOGUE + pipeline_blocks;
-    let drain_block = post_loop + u32::from(launch.alias_pool());
-    let finish_block = drain_block + 1;
-    let stores_start = finish_block + 1;
+    let stores_start = post_loop + micro.drain_block_count(launch.alias_pool());
     let ret = stores_start + 2 * micro.accumulators() as u32;
     let n_inputs = (params.len() - 1) as u32;
     let scratch = if launch.alias_pool() {
@@ -446,25 +444,18 @@ pub(crate) fn tiled_body(
         emit_pipeline(&mut al, &rounds, &mut weight, &mut dot, kt, post_loop)
     };
 
-    // --- post-loop drain and finish: when an `Opaque` fragment aliases its scratch over the dead operand
-    // tiles, `PRE_DRAIN` synchronizes the final `K`-loop operand reads before `DRAIN` writes scratch, then
-    // `DRAIN` spills and synchronizes before `FINISH` reads elements back; non-spilling tiles omit `PRE_DRAIN` ---
-    let mut drain = Emit::new(&mut al);
-    micro.spill(&mut drain, &geometry, &acc, scratch);
-    let drain = BasicBlock {
-        statements: drain.take(),
-        terminator: if launch.alias_pool() || micro.needs_spill() {
-            barrier(finish_block)
-        } else {
-            goto(finish_block)
-        },
-    };
-    let mut finish = Emit::new(&mut al);
-    let elements = micro.elements(&mut finish, &geometry, acc, scratch);
-    let finish = BasicBlock {
-        statements: finish.take(),
-        terminator: goto(stores_start),
-    };
+    // --- post-loop drain and finish: `Opaque` fragments synchronize the final `K`-loop operand reads
+    // (`PRE_DRAIN`) and drain one 16x16 fragment per wave at a time through `SHARED_POOL_ARRAY` with
+    // workgroup barriers separating each store, read, and subsequent overwrite; non-spilling tiles keep
+    // the zero-scratch, zero-barrier `elements` path ---
+    let (drain_blocks, elements) = micro.drain_elements(
+        &mut al,
+        &geometry,
+        acc,
+        scratch,
+        launch.alias_pool(),
+        post_loop,
+    );
 
     let mut blocks_out = vec![
         thread_index(gx, IndexAxis::GroupX, GROUP_Y),
@@ -473,13 +464,7 @@ pub(crate) fn tiled_body(
         setup_block,
     ];
     blocks_out.extend(pipeline);
-    if launch.alias_pool() {
-        blocks_out.push(BasicBlock {
-            statements: vec![],
-            terminator: barrier(drain_block),
-        });
-    }
-    blocks_out.extend([drain, finish]);
+    blocks_out.extend(drain_blocks);
     debug_assert_eq!(blocks_out.len() as u32, stores_start);
     let stores = emit_stores(
         &mut al,
@@ -1981,23 +1966,22 @@ mod tests {
         assert_eq!(held_registers(statements, &locals), 1 + 4 + 1);
     }
 
-    /// POOT-1757 (SC-001 & SC-002): an `Opaque` `128 x 128` `d32` `F16` `FragmentTiled` body aliases its `f32`
-    /// scratch over the dead operand tiles in one `Ty::U32` LDS pool (`65,536` B <= RADV's `65,536` B limit, down
-    /// from `86,016` B), separates the final `K`-loop operand reads (`FIRST_MULTIPLY` / `MULTIPLY`) from `DRAIN`'s
-    /// scratch writes with an explicit `PRE_DRAIN` workgroup barrier, and stages `F32 -> F16` with a direct
-    /// `Rvalue::Cast` (no 47-statement software `round_f16_magnitude` bit-manipulation under
-    /// `RoundingConversions::NONE`).
+    /// POOT-1757 & POOT-1780 (SC-001 & SC-002): every `Opaque` `FragmentTiled` body aliases its 1-fragment-per-wave
+    /// drain scratch (`owners * 256` u32 words = `8,192` B for `8` waves) over the dead operand tiles in one
+    /// `Ty::U32` LDS pool (`20,480` B on `4x2x2x4r4d32`, `23,040` B on `2x4x1x2r4d64`, `15,360` B on `4x2x2x2r4d32`),
+    /// separates the final `K`-loop operand reads (`FIRST_MULTIPLY` / `MULTIPLY`) from the first fragment store with
+    /// an explicit `PRE_DRAIN` workgroup barrier, drains one 16x16 fragment per wave at a time with inter-fragment
+    /// barriers, and stages `F32 -> F16` with a direct `Rvalue::Cast` under `RoundingConversions::NONE`.
     ///
     /// Mutations:
-    /// 1. Disable scratch LDS aliasing (`staged + scratch` in `lds_bytes` / separate arrays): LDS grows to
-    ///    `86,016` B and the `<= 65,536` B assertions fail.
-    /// 2. Drop the `PRE_DRAIN` barrier (`goto(DRAIN)` instead of `barrier(DRAIN)`): the barrier soundness
-    ///    assertion fails.
+    /// 1. Revert `drain_scratch_words` to `tile.rows * tile.cols * 256` or gate `aliases_scratch` on
+    ///    `device_lds_bytes` overflow: LDS byte assertions fail.
+    /// 2. Drop the `PRE_DRAIN` barrier or inter-fragment WAR barrier: barrier soundness assertions fail.
     #[test]
     fn opaque_fragment_aliases_scratch_lds_and_inserts_pre_drain_barrier() {
         use crate::contraction::{RunLength, TileSize};
         use crate::microtile::FragmentTile;
-        use poot_target::{FragmentLayout, RoundingConversions};
+        use poot_target::{FragmentLayout, LaneMap, RoundingConversions};
 
         let micro = MicroTile::Fragment(FragmentTile {
             dtype: FragmentDtype::F16,
@@ -2007,21 +1991,25 @@ mod tests {
         });
         assert!(
             aliases_scratch((4, 2), micro, 65_536),
-            "128x128 Opaque F16 overflows 65,536 B unaliased and must alias"
+            "128x128 Opaque F16 must alias drain scratch onto SHARED_POOL_ARRAY"
         );
-        // Smaller tiles (`64x128` on 49,152 B NVPTX LDS) fit at kappa unaliased and keep separate arrays.
+        // Even smaller Opaque tiles alias onto SHARED_POOL_ARRAY so LDS matches Declared; Declared never aliases.
+        assert!(
+            aliases_scratch((2, 2), micro, 49_152),
+            "64x128 Opaque F16 must also alias drain scratch onto SHARED_POOL_ARRAY"
+        );
         assert!(
             !aliases_scratch(
-                (2, 2),
+                (4, 2),
                 MicroTile::Fragment(FragmentTile {
                     dtype: FragmentDtype::F16,
-                    layout: FragmentLayout::Opaque,
+                    layout: FragmentLayout::Declared(LaneMap::Rdna3),
                     rows: 2,
                     cols: 4,
                 }),
-                49_152,
+                65_536,
             ),
-            "64x128 on 49,152 B fits unaliased at kappa and must not alias"
+            "Declared layouts need no drain scratch and must not alias"
         );
         let shape = LaunchShape {
             owners: (4, 2),
@@ -2033,15 +2021,41 @@ mod tests {
         assert_eq!(shape.micro.output_tile(4, 2), (128, 128));
         assert_eq!(
             lds_bytes(shape),
-            65_536,
-            "128x128 d32 Opaque F16 FragmentTiled must alias to 65,536 B (was 86,016 B)"
+            20_480,
+            "4x2x2x4r4d32 Opaque F16 FragmentTiled must alias to 20,480 B (was 65,536 B)"
         );
         let d64 = LaunchShape { depth: 64, ..shape };
         assert_eq!(
             lds_bytes(d64),
-            65_536,
-            "128x128 d64 Opaque F16 FragmentTiled must alias to 65,536 B (was 102,400 B)"
+            36_864,
+            "4x2x2x4r4d64 Opaque F16 FragmentTiled must alias to 36,864 B (was 65,536 B)"
         );
+        let shape_2x4_1x2_d64 = LaunchShape {
+            owners: (2, 4),
+            micro: MicroTile::Fragment(FragmentTile {
+                dtype: FragmentDtype::F16,
+                layout: FragmentLayout::Opaque,
+                rows: 1,
+                cols: 2,
+            }),
+            depth: 64,
+            alias_scratch: true,
+            pipeline: crate::StagePipeline::Single,
+        };
+        assert_eq!(lds_bytes(shape_2x4_1x2_d64), 23_040);
+        let shape_4x2_2x2_d32 = LaunchShape {
+            owners: (4, 2),
+            micro: MicroTile::Fragment(FragmentTile {
+                dtype: FragmentDtype::F16,
+                layout: FragmentLayout::Opaque,
+                rows: 2,
+                cols: 2,
+            }),
+            depth: 32,
+            alias_scratch: true,
+            pipeline: crate::StagePipeline::Single,
+        };
+        assert_eq!(lds_bytes(shape_4x2_2x2_d32), 15_360);
 
         let schedule = Schedule::FragmentTiled {
             waves_m: TileSize::new(4).unwrap(),
@@ -2111,18 +2125,18 @@ mod tests {
         );
         body.verify().expect("body verifies");
 
-        // Single aliased U32 pool of 16,384 words = 65,536 B.
+        // Single aliased U32 pool of 5,120 words = 20,480 B (matching Declared LDS identically).
         assert_eq!(body.workgroup_locals.len(), 1);
         assert_eq!(body.workgroup_locals[0].elem_ty, Ty::U32);
-        assert_eq!(body.workgroup_locals[0].len, 16_384);
+        assert_eq!(body.workgroup_locals[0].len, 5_120);
         let measured = crate::BodyUse::measure(&body).expect("measurable LDS");
-        assert_eq!(measured.lds_bytes, 65_536);
+        assert_eq!(measured.lds_bytes, 20_480);
 
         let post_loop = PROLOGUE + SINGLE_PIPELINE_BLOCKS;
-        let drain_alias = post_loop + 1;
-        let finish_alias = drain_alias + 1;
+        let first_store = post_loop + 1;
         // Post-K-loop barrier soundness: both K-loop exits go to PRE_DRAIN, PRE_DRAIN is a workgroup barrier
-        // targeting DRAIN, and DRAIN spills into array 0 followed by a barrier targeting FINISH.
+        // targeting the first fragment store, and each of the 8 fragments does WmmaStoreLds -> Barrier ->
+        // 8 scalar reads -> Barrier (or Goto after the final fragment).
         for exit_block in [FIRST_MULTIPLY, MULTIPLY] {
             let Terminator::SwitchInt { targets, .. } =
                 &body.blocks[exit_block as usize].terminator
@@ -2137,31 +2151,74 @@ mod tests {
         assert_eq!(
             body.blocks[post_loop as usize].terminator,
             Terminator::Barrier {
-                target: BlockId { index: drain_alias },
+                target: BlockId { index: first_store },
             },
-            "PRE_DRAIN must synchronize all waves before DRAIN overwrites the aliased LDS pool"
+            "PRE_DRAIN must synchronize all waves before fragment 0 overwrites the aliased LDS pool"
         );
-        assert!(
-            body.blocks[drain_alias as usize]
+        let n_frags = 8u32;
+        for f in 0..n_frags {
+            let store_bb = first_store + 2 * f;
+            let read_bb = store_bb + 1;
+            let next_bb = read_bb + 1;
+            let store_count = body.blocks[store_bb as usize]
                 .statements
                 .iter()
-                .any(|s| matches!(
-                    s,
-                    Statement::WmmaStoreLds {
-                        array: SHARED_POOL_ARRAY,
-                        ..
-                    }
-                )),
-            "DRAIN must spill accumulators into the shared LDS pool"
-        );
-        assert_eq!(
-            body.blocks[drain_alias as usize].terminator,
-            Terminator::Barrier {
-                target: BlockId {
-                    index: finish_alias
+                .filter(|s| {
+                    matches!(
+                        s,
+                        Statement::WmmaStoreLds {
+                            array: SHARED_POOL_ARRAY,
+                            stride: 16,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(
+                store_count, 1,
+                "fragment {f} store block must emit exactly one WmmaStoreLds into SHARED_POOL_ARRAY"
+            );
+            assert_eq!(
+                body.blocks[store_bb as usize].terminator,
+                Terminator::Barrier {
+                    target: BlockId { index: read_bb },
                 },
-            }
-        );
+                "fragment {f} store block must synchronize before scalar element reads"
+            );
+            let read_count = body.blocks[read_bb as usize]
+                .statements
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s,
+                        Statement::Assign(
+                            _,
+                            Rvalue::WorkgroupLocalRead {
+                                array: SHARED_POOL_ARRAY,
+                                ..
+                            }
+                        )
+                    )
+                })
+                .count();
+            assert_eq!(
+                read_count, 8,
+                "fragment {f} read block must read this lane's 8 elements from SHARED_POOL_ARRAY"
+            );
+            let want_term = if f + 1 < n_frags {
+                Terminator::Barrier {
+                    target: BlockId { index: next_bb },
+                }
+            } else {
+                Terminator::Goto {
+                    target: BlockId { index: next_bb },
+                }
+            };
+            assert_eq!(
+                body.blocks[read_bb as usize].terminator, want_term,
+                "fragment {f} read block terminator must prevent WAR hazard before next store"
+            );
+        }
 
         // Direct F16 staging cast (no 47-op software round_f16_magnitude bit-manipulation in PROLOGUE/USE).
         for block_idx in [PROLOGUE, USE] {

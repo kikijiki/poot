@@ -17,8 +17,8 @@ pub(in super::super) struct LaunchShape {
     pub(in super::super) micro: MicroTile,
     /// The `K` values one barrier round stages: a whole number of `micro`'s steps.
     pub(in super::super) depth: usize,
-    /// Whether `Opaque` fragment scratch aliases the dead operand tiles via one packed `Ty::U32` pool
-    /// (enabled only when even the shallowest `kappa` depth overflows the device's LDS budget unaliased).
+    /// Whether `Opaque` fragment drain scratch aliases the dead operand tiles via one packed `Ty::U32` pool
+    /// (enabled for every `FragmentLayout::Opaque` contraction tile).
     pub(in super::super) alias_scratch: bool,
     /// Shared-memory staging pipeline depth (`Single` 1x LDS or `DoubleAsync` 2-stage ring).
     pub(in super::super) pipeline: StagePipeline,
@@ -97,37 +97,24 @@ impl StagedTile {
     }
 }
 
-/// Unaliased workgroup-local bytes (`staged + scratch`) for `(owners, micro, depth)`.
-const fn unaliased_lds_bytes(owners: (usize, usize), micro: MicroTile, depth: usize) -> usize {
-    let (tile_rows, tile_cols) = micro.output_tile(owners.0, owners.1);
-    let major = micro.staged_major();
-    let a_stride = micro.staged_stride(major, tile_rows, depth);
-    let b_stride = micro.staged_stride(major, tile_cols, depth);
-    let (a_rows, b_rows) = match major {
-        StagedMajor::K => (depth, depth),
-        StagedMajor::X => (tile_rows, tile_cols),
-    };
-    let staged = (a_rows * a_stride + b_rows * b_stride) * micro.staged_elem_bytes();
-    let scratch = micro.scratch_words(owners.0 * owners.1) * std::mem::size_of::<f32>();
-    staged + scratch
-}
-
-/// Whether `Opaque` fragment scratch must alias dead operand tiles on a device with `device_lds_bytes`:
-/// enabled only when even minimum step depth (`micro.kappa()`) overflows `device_lds_bytes` unaliased (so
-/// existing NVPTX / smaller-tile layouts and kernels remain unchanged while `128x128` fits 64 KiB Vulkan LDS).
+/// Whether `Opaque` fragment drain scratch aliases dead operand tiles in `SHARED_POOL_ARRAY`:
+/// always enabled for `FragmentLayout::Opaque` contractions (`a_tile.len` and `b_tile.len` are always even for
+/// `MicroTile::Fragment`, and 1-fragment-per-wave draining needs at most `owners * 256` `u32` words).
 pub(in super::super) const fn aliases_scratch(
-    owners: (usize, usize),
+    _owners: (usize, usize),
     micro: MicroTile,
-    device_lds_bytes: usize,
+    _device_lds_bytes: usize,
 ) -> bool {
-    micro.needs_spill() && unaliased_lds_bytes(owners, micro, micro.kappa()) > device_lds_bytes
+    micro.needs_spill()
 }
 
 /// The workgroup-local bytes one workgroup of `shape` needs:
 /// - when `shape.pipeline == StagePipeline::DoubleAsync`, a 2-stage packed `Ty::U32` shared pool holding
-///   `2 * (a.len + b.len)` elements (aliased with optional `Opaque` scratch after the `K`-loop exits);
-/// - when `shape.alias_scratch` is set, the scratch aliases over the dead operand tiles (`max(staged, scratch)`);
-/// - otherwise the two operand tiles and optional `Opaque` scratch sit side by side.
+///   `2 * (a.len + b.len)` elements (aliased with optional `Opaque` 1-fragment-per-wave drain scratch after the
+///   `K`-loop exits);
+/// - when `shape.alias_scratch` is set, the 1-fragment-per-wave drain scratch aliases over the dead operand
+///   tiles (`max(staged, drain_scratch)`);
+/// - otherwise the two operand tiles and optional `Opaque` drain scratch sit side by side.
 pub(in super::super) const fn lds_bytes(shape: LaunchShape) -> usize {
     let [a, b] = shape.tiles();
     let stages = match shape.pipeline {
@@ -135,8 +122,10 @@ pub(in super::super) const fn lds_bytes(shape: LaunchShape) -> usize {
         StagePipeline::DoubleAsync => 2,
     };
     let staged = (a.len + b.len) * shape.micro.staged_elem_bytes() * stages;
-    let scratch =
-        shape.micro.scratch_words(shape.owners.0 * shape.owners.1) * std::mem::size_of::<f32>();
+    let scratch = shape
+        .micro
+        .drain_scratch_words(shape.owners.0 * shape.owners.1)
+        * std::mem::size_of::<f32>();
     if shape.alias_scratch || matches!(shape.pipeline, StagePipeline::DoubleAsync) {
         if staged > scratch { staged } else { scratch }
     } else {
@@ -474,7 +463,8 @@ impl TiledLaunch {
 }
 
 /// The LDS arrays:
-/// - when `shape.alias_scratch`, one `Ty::U32` word pool of `max((a_tile.len + b_tile.len) / 2, scratch_words)` words;
+/// - when `shape.alias_scratch` or `StagePipeline::DoubleAsync`, one `Ty::U32` word pool of
+///   `max(stages * (a_tile.len + b_tile.len) / 2, drain_scratch_words)` words;
 /// - else when `packed_lds`, `[activation, weight]` of `Ty::U32` (`len / 2` words each) plus optional `Ty::F32` scratch;
 /// - else `[activation, weight]` of `staged_ty` followed by an `f32` scratch array when `spills` (`Opaque` fragment).
 pub(in super::super) fn workgroup_locals(
@@ -492,7 +482,7 @@ pub(in super::super) fn workgroup_locals(
             StagePipeline::DoubleAsync => 2,
         };
         let staged_words = stages * (a_tile.len + b_tile.len) / 2;
-        let scratch_words = micro.scratch_words(shape.owners.0 * shape.owners.1);
+        let scratch_words = micro.drain_scratch_words(shape.owners.0 * shape.owners.1);
         return vec![WorkgroupLocalDecl {
             elem_ty: Ty::U32,
             len: staged_words.max(scratch_words) as u32,
@@ -520,7 +510,7 @@ pub(in super::super) fn workgroup_locals(
     if spills {
         locals.push(WorkgroupLocalDecl {
             elem_ty: Ty::F32,
-            len: micro.scratch_words(shape.owners.0 * shape.owners.1) as u32,
+            len: micro.drain_scratch_words(shape.owners.0 * shape.owners.1) as u32,
         });
     }
     locals

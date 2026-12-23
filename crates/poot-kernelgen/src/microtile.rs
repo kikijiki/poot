@@ -510,6 +510,27 @@ impl MicroTile {
         }
     }
 
+    /// The `f32`/`u32` words of workgroup scratch a workgroup of `owners` owners needs to drain an `Opaque`
+    /// accumulator one 16x16 fragment per wave at a time ([`Self::drain_elements`]): one 16x16 tile (`256` words,
+    /// `1,024` B) per wave for `Opaque`, none otherwise.
+    pub(crate) const fn drain_scratch_words(self, owners: usize) -> usize {
+        if self.needs_spill() {
+            owners * FRAGMENT_EDGE * FRAGMENT_EDGE
+        } else {
+            0
+        }
+    }
+
+    /// Number of basic blocks [`Self::drain_elements`] appends before jumping to the caller's store chain.
+    pub(crate) const fn drain_block_count(self, alias_pool: bool) -> u32 {
+        match self {
+            Self::Fragment(tile) if self.needs_spill() => {
+                (if alias_pool { 1 } else { 0 }) + 2 * tile.fragments() as u32
+            }
+            _ => 2,
+        }
+    }
+
     /// The owner map of lane `lane` in a grid of `owners_m x owners_n` owners (owner `o` is grid row `o / owners_n`,
     /// column `o % owners_n`; a scalar lane is its own owner, a fragment's owner is the wave `lane / 32`), emitted
     /// into `e`.
@@ -888,6 +909,194 @@ impl MicroTile {
                 }
             }
         }
+    }
+
+    /// Drain `acc` after a contraction's `K` loop exits into [`Elements`], emitting basic blocks starting at
+    /// `start_block` and terminating at `start_block + self.drain_block_count(alias_pool)`:
+    /// - For `FragmentLayout::Opaque`, emits an optional `PRE_DRAIN` workgroup barrier (when `alias_pool` aliases
+    ///   scratch over `SHARED_POOL_ARRAY`) followed by one `16x16` fragment `(fi, fj)` per wave at a time into
+    ///   wave-disjoint slice `wave.index * 256 .. (wave.index + 1) * 256`: `WmmaStoreLds` -> `Barrier` -> scalar
+    ///   element reads of this lane's `8` owned elements -> `Barrier` before the next fragment overwrites
+    ///   `wave.index * 256` (and `Goto` after the final fragment).
+    /// - For `!self.needs_spill()` (`Scalar` and `FragmentLayout::Declared`), emits zero `PRE_DRAIN` or barrier
+    ///   blocks and keeps the zero-scratch [`Self::elements`] path unchanged.
+    pub(crate) fn drain_elements(
+        self,
+        al: &mut Alloc,
+        g: &Geometry,
+        acc: Acc,
+        scratch: Option<ScratchLds>,
+        alias_pool: bool,
+        start_block: u32,
+    ) -> (Vec<BasicBlock>, Elements) {
+        let next_after = start_block + self.drain_block_count(alias_pool);
+        if !self.needs_spill() {
+            let finish_block = start_block + 1;
+            let drain = BasicBlock {
+                statements: Vec::new(),
+                terminator: Terminator::Goto {
+                    target: BlockId {
+                        index: finish_block,
+                    },
+                },
+            };
+            let mut finish_e = Emit::new(al);
+            let elements = self.elements(&mut finish_e, g, acc, scratch);
+            let finish = BasicBlock {
+                statements: finish_e.take(),
+                terminator: Terminator::Goto {
+                    target: BlockId { index: next_after },
+                },
+            };
+            return (vec![drain, finish], elements);
+        }
+
+        let Self::Fragment(tile) = self else {
+            unreachable!("only a fragment tile needs spill");
+        };
+        let wave = g.wave.as_ref().expect("a fragment geometry has a wave");
+        let scratch = scratch.expect("an opaque fragment drains through a scratch array");
+        let rows = tile.rows as usize;
+        let cols = tile.cols as usize;
+        let n_frags = tile.fragments();
+        let mut blocks = Vec::with_capacity(self.drain_block_count(alias_pool) as usize);
+
+        if alias_pool {
+            let first_store = start_block + 1;
+            blocks.push(BasicBlock {
+                statements: Vec::new(),
+                terminator: Terminator::Barrier {
+                    target: BlockId { index: first_store },
+                },
+            });
+        }
+
+        let mut values: Vec<Option<Local>> = vec![None; rows * FragmentTile::ELEMENTS * cols];
+        let mut wave_base: Option<Local> = None;
+        let mut lane_base: Option<Local> = None;
+
+        for fi in 0..rows {
+            for fj in 0..cols {
+                let frag_idx = fi * cols + fj;
+                let store_block_idx = start_block + blocks.len() as u32;
+                let read_block_idx = store_block_idx + 1;
+                let after_read_idx = read_block_idx + 1;
+
+                let mut store_e = Emit::new(al);
+                let base = *wave_base.get_or_insert_with(|| {
+                    bin(
+                        &mut store_e,
+                        Ty::Usize,
+                        BinOp::Mul,
+                        copy(wave.index),
+                        cu(FRAGMENT_EDGE * FRAGMENT_EDGE),
+                    )
+                });
+                store_e.push(Statement::WmmaStoreLds {
+                    dtype: tile.wmma_dtype(),
+                    shape: FragmentTile::shape(),
+                    array: scratch.array,
+                    base: copy(base),
+                    major: FragmentMajor::Row,
+                    stride: FRAGMENT_EDGE as u32,
+                    src: acc.cells[frag_idx],
+                });
+                blocks.push(BasicBlock {
+                    statements: store_e.take(),
+                    terminator: Terminator::Barrier {
+                        target: BlockId {
+                            index: read_block_idx,
+                        },
+                    },
+                });
+
+                let mut read_e = Emit::new(al);
+                let lbase = *lane_base.get_or_insert_with(|| {
+                    let half_row = bin(
+                        &mut read_e,
+                        Ty::Usize,
+                        BinOp::Mul,
+                        copy(wave.half),
+                        cu(FRAGMENT_EDGE),
+                    );
+                    let within = bin(
+                        &mut read_e,
+                        Ty::Usize,
+                        BinOp::Add,
+                        copy(half_row),
+                        copy(wave.column),
+                    );
+                    bin(&mut read_e, Ty::Usize, BinOp::Add, copy(base), copy(within))
+                });
+                for ev in 0..FragmentTile::ELEMENTS {
+                    let idx = if ev == 0 {
+                        lbase
+                    } else {
+                        bin(
+                            &mut read_e,
+                            Ty::Usize,
+                            BinOp::Add,
+                            copy(lbase),
+                            cu(2 * ev * FRAGMENT_EDGE),
+                        )
+                    };
+                    let value = read_e.fresh(Ty::F32, true);
+                    if scratch.as_u32 {
+                        let word = read_e.read_lds(Ty::U32, scratch.array, copy(idx));
+                        read_e.assign(
+                            Place::local(value),
+                            Rvalue::Bitcast {
+                                to: Ty::F32,
+                                operand: copy(word),
+                            },
+                        );
+                    } else {
+                        read_e.assign(
+                            Place::local(value),
+                            Rvalue::WorkgroupLocalRead {
+                                idx: copy(idx),
+                                array: scratch.array,
+                            },
+                        );
+                    }
+                    values[(fi * FragmentTile::ELEMENTS + ev) * cols + fj] = Some(value);
+                }
+                let terminator = if frag_idx + 1 < n_frags {
+                    Terminator::Barrier {
+                        target: BlockId {
+                            index: after_read_idx,
+                        },
+                    }
+                } else {
+                    Terminator::Goto {
+                        target: BlockId {
+                            index: after_read_idx,
+                        },
+                    }
+                };
+                blocks.push(BasicBlock {
+                    statements: read_e.take(),
+                    terminator,
+                });
+            }
+        }
+        debug_assert_eq!(start_block + blocks.len() as u32, next_after);
+
+        let coords = g
+            .rows
+            .iter()
+            .flat_map(|&row| g.cols.iter().map(move |&col| Coord { row, col }));
+        let elements = Elements {
+            cells: coords
+                .zip(
+                    values
+                        .into_iter()
+                        .map(|v| v.expect("every fragment element was drained")),
+                )
+                .collect(),
+            per_row: g.cols.len(),
+        };
+        (blocks, elements)
     }
 
     /// Store every fragment of an `Opaque` accumulator to its tile of the workgroup `scratch` array
@@ -1583,16 +1792,19 @@ mod tests {
         let nvptx = tile(FragmentLayout::Declared(LaneMap::NvptxM16N8K16));
         assert!(!nvptx.needs_spill());
         assert_eq!(nvptx.scratch_words(4), 0);
+        assert_eq!(nvptx.drain_scratch_words(4), 0);
         assert_eq!(nvptx.row_owners(2), 8);
 
         let rdna3 = tile(FragmentLayout::Declared(LaneMap::Rdna3));
         assert!(!rdna3.needs_spill());
         assert_eq!(rdna3.scratch_words(4), 0);
+        assert_eq!(rdna3.drain_scratch_words(4), 0);
         assert_eq!(rdna3.row_owners(2), 32);
 
         let opaque = tile(FragmentLayout::Opaque);
         assert!(opaque.needs_spill());
         assert_eq!(opaque.scratch_words(4), 4 * 2 * 4 * 16 * 16);
+        assert_eq!(opaque.drain_scratch_words(4), 4 * 16 * 16);
         assert_eq!(opaque.row_owners(2), 32);
     }
 }
