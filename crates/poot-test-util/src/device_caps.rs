@@ -11,7 +11,7 @@ use poot_target::{
     AMD_RADV_SAFE_MAX_BUFFER_BYTES, Backend, CooperativeLaunch, CooperativeMatrixConfig,
     DeviceCaps, E4m3Storage, FragmentConfig, FragmentDtype, FragmentLayout, FragmentShape,
     MatrixUnits, Queried, RegisterFile, RoundingConversions, STRIX_HALO_COMPUTE_UNITS,
-    ShaderFeatures, SubgroupSupport,
+    ShaderFeatures, SubgroupSupport, TwoByteFloats,
 };
 use std::num::NonZeroU64;
 
@@ -80,7 +80,7 @@ pub fn wgpu_rdna3_igpu() -> DeviceCaps {
         dram_channels: Some(DramChannels::STRIX_HALO),
         shader_features: ShaderFeatures::ALL,
         e4m3_storage: E4m3Storage::PackedLanes,
-        native_two_byte_floats: false,
+        two_byte_floats: TwoByteFloats::NONE,
         rounding_conversions: RoundingConversions::NONE,
         // wgpu-core raises RADV's 4 to the WebGPU floor of 32 ([`vulkan_rdna3_igpu`] keeps the raw 4).
         storage_offset_align: NonZeroU64::new(32).unwrap(),
@@ -114,6 +114,9 @@ pub fn vulkan_rdna3_igpu() -> DeviceCaps {
         )),
         // RADV's own `minStorageBufferOffsetAlignment`: raw Vulkan is not raised to wgpu's floor.
         storage_offset_align: NonZeroU64::new(4).unwrap(),
+        // Raw Vulkan enables `storageBuffer16BitAccess` and `shaderFloat16` on RADV, unlocking native F16
+        // storage buffers while keeping BF16 refused/packed (POOT-1778).
+        two_byte_floats: TwoByteFloats::F16_ONLY,
         ..wgpu_rdna3_igpu()
     }
 }

@@ -83,7 +83,7 @@ pub(crate) fn bf16_const_lane(
     target: &Target,
 ) -> Bf16ConstLane {
     match target {
-        Target::Gpu { caps, .. } if !caps.native_two_byte_floats => Bf16ConstLane::Packed,
+        Target::Gpu { caps, .. } if !caps.two_byte_floats.bf16 => Bf16ConstLane::Packed,
         Target::Gpu { .. } if bf16_const_feeds_only_packed_readers(g, views, id) => {
             Bf16ConstLane::Packed
         }

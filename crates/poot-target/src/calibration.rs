@@ -7,8 +7,9 @@
 //! records that it did ([`Calibrated`]).
 
 use crate::{
-    AMD_RADV_SAFE_MAX_BUFFER_BYTES, ATTENTION_CHUNK_WORK, DeviceCaps, KnownMiscompiles,
-    PACKED_TILED_CHUNK_WORK, Queried, RegisterBudget, SubgroupSupport, WatchdogBudget,
+    AMD_RADV_SAFE_MAX_BUFFER_BYTES, ATTENTION_CHUNK_WORK, DeviceCaps, FRAGMENT_TILED_CHUNK_WORK,
+    KnownMiscompiles, PACKED_TILED_CHUNK_WORK, Queried, RegisterBudget, SubgroupSupport,
+    WatchdogBudget,
 };
 
 /// The lane-grid edge of the narrow register-tiled schedule: 64 lanes, one wave64, the widest workgroup every
@@ -186,6 +187,27 @@ pub const STRIX_HALO_HSA_COST_RATIOS: CostRatios = CostRatios {
     gemv_dot: None,
 };
 
+/// The cost model's ratios on Strix Halo behind RADV (raw Vulkan, POOT-1775 / POOT-1778).
+///
+/// The scalar tile ratios (`lds_read`, `staged_value`) and `direct_value` (`7.6`, measured behind RADV by
+/// POOT-1489) stay at [`PORTABLE_COST_RATIOS`] because POOT-1494 did not identify scalar staging behind RADV
+/// and dense `Q8_0:Blocks` (`[1024, 8192, 2048]`) already chooses within 1.2% of optimal (`2526 us` vs `2495 us`).
+/// The grouped-fragment round cost (`519.0`) and grouping scan step cost (`2.37`) are fitted by relative least
+/// squares on live Strix Halo raw Vulkan (`poot-vulkan-device` `vulkan_calibrate_radv_fragment_tiled_d32_vs_d64`,
+/// `F16` narrowed/stored activation): dense `Q8_0:Blocks` sets the unit `a = 2.960e-3 us/(FMA issue * K)`,
+/// `expert_group` over `256` experts and `8192` routed rows measures `229.6 us / 32768 steps = 0.00701 us/step`
+/// (`2.37` FMA issues), and grouped `Q6_K:Indexed` `d64` (`fragment_tiled2x4x1x2r4d64`) beats `d32`
+/// (`fragment_tiled2x4x1x4r4d32`) on both `[8192, 512, 2048]` (`2616.5 us` vs `3401.6 us`, 1.30x) and
+/// `[8192, 2048, 512]` (`2840.4 us` vs `3890.2 us`, 1.37x).
+pub const STRIX_HALO_VULKAN_COST_RATIOS: CostRatios = CostRatios {
+    lds_read: PORTABLE_COST_RATIOS.lds_read,
+    staged_value: PORTABLE_COST_RATIOS.staged_value,
+    direct_value: PORTABLE_COST_RATIOS.direct_value,
+    fragment_round: Some(519.0),
+    group_scan: Some(2.37),
+    gemv_dot: None,
+};
+
 /// The Gemv's direct value on the RTX PRO 6000 Blackwell Server (sm_120), identified by `calibrate-launch indexed` on
 /// that part (POOT-1490): the centre of the range in which the model's Gemv-versus-grouped choices are never slower
 /// than the retired 32-row switch, 11.9 to 16.8. It is not [`PORTABLE_COST_RATIOS`]'s 7.6, which lies below the range.
@@ -344,13 +366,14 @@ impl PerfCalibration {
         llc_bytes: Some(STRIX_HALO_LLC_BYTES),
     };
 
-    /// Strix Halo (gfx1151) behind RADV (wgpu, raw Vulkan): the same silicon and Gemv figures, but the cost ratios
-    /// `calibrate-launch` could not identify behind RADV (POOT-1494) are spelled as [`Self::PORTABLE`]'s.
+    /// Strix Halo (gfx1151) behind RADV (wgpu, raw Vulkan): the same silicon and Gemv figures, with the
+    /// RADV-measured grouped-fragment ratios ([`STRIX_HALO_VULKAN_COST_RATIOS`], POOT-1775 / POOT-1778) and
+    /// [`Self::PORTABLE`]'s scalar tile ratios.
     pub const STRIX_HALO_VULKAN: Self = Self {
         dense_gemv_cols: STRIX_HALO_DENSE_GEMV_COLS,
         packed_gemv: STRIX_HALO_GEMV_DEVICE,
         lds_gemv_width: STRIX_HALO_LDS_GEMV_WIDTH,
-        cost: Self::PORTABLE.cost,
+        cost: STRIX_HALO_VULKAN_COST_RATIOS,
         attention_key_blocks: &STRIX_HALO_ATTENTION_KEY_BLOCKS,
         attention_split_min_steps: PORTABLE_ATTENTION_SPLIT_MIN_STEPS,
         llc_bytes: Some(STRIX_HALO_LLC_BYTES),
@@ -636,6 +659,7 @@ impl Calibration {
         watchdog_budget: Some(WatchdogBudget {
             scatter_update_work: 1_000_000,
             packed_tiled_work: PACKED_TILED_CHUNK_WORK,
+            fragment_tiled_work: FRAGMENT_TILED_CHUNK_WORK,
             // Measured on Strix Halo behind RADV only (POOT-1313); another RADV or display-attached device has
             // no calibration, so no `watchdog_budget` and an unsplit 8192-token prefill.
             attention_work: ATTENTION_CHUNK_WORK,
@@ -940,6 +964,16 @@ mod tests {
             source: "POOT-1547, the same corpus: the expert-grouping dispatch (one workgroup, 2 scans of the rows per bucket a lane owns) measured 0.0468 us per scan step over the packed rows whatever the block, which is 61.4 FMA issues at the unit the scalar fit sets (least squares, fit_fragment_cost.py)",
         },
         Provenance {
+            name: "STRIX_HALO_VULKAN_FRAGMENT_ROUND_COST",
+            value: 519.0,
+            source: "POOT-1775/POOT-1778 live Strix Halo RADV calibration (poot-vulkan-device vulkan_calibrate_radv_fragment_tiled_d32_vs_d64, F16 narrowed/stored activation): relative least squares over 16 grouped Q6_K:Indexed rows ([8192, 512, 2048] and [8192, 2048, 512], 256 experts) at the RADV dense Q8_0:Blocks unit a = 2.960e-3 us/(FMA issue * K); d64 (2616.5 us, 2840.4 us) beats d32 (3401.6 us, 3890.2 us) by 1.30x-1.37x",
+        },
+        Provenance {
+            name: "STRIX_HALO_VULKAN_GROUP_SCAN_COST",
+            value: 2.37,
+            source: "POOT-1775/POOT-1778 live Strix Halo RADV calibration (same run as STRIX_HALO_VULKAN_FRAGMENT_ROUND_COST): expert_group over 256 experts and 8192 routed rows measured 229.6 us across 32768 scan steps (0.00701 us/step), which is 2.37 FMA issues at the RADV unit a = 2.960e-3 us/(FMA issue * K)",
+        },
+        Provenance {
             name: "SM_120_DIRECT_VALUE_COST",
             value: 14.15,
             source: "POOT-1490 calibrate-launch indexed on one RTX PRO 6000 Blackwell Server (sm_120, secure pod, 88 cells, 176 rows): the direct values at which the model's choices are never slower than the retired 32-row switch (within 5 %) and within 5 % of the best mean regret are 11.9 to 16.8; the geometric centre. Mean regret against the faster schedule 1.056 against the retired switch's 1.177. An RTX 4090 (sm_89) gave 7.6 to 11.9, so the figure moves between parts and this one is that part's; receipts/1490-cuda-sweep/",
@@ -1207,10 +1241,33 @@ mod tests {
             "the prior identifies neither the fragment round, the grouping nor the dot cost"
         );
         assert_eq!(hsa.gemv_dot, None, "gfx1151 identified no dot cost");
+        let vulkan = PerfCalibration::STRIX_HALO_VULKAN.cost;
         assert_eq!(
-            PerfCalibration::STRIX_HALO_VULKAN.cost,
-            portable,
-            "RADV borrows the prior"
+            (
+                vulkan.lds_read,
+                vulkan.staged_value,
+                vulkan.direct_value,
+                vulkan.gemv_dot
+            ),
+            (
+                portable.lds_read,
+                portable.staged_value,
+                portable.direct_value,
+                None
+            ),
+            "RADV keeps the portable scalar ratios and its POOT-1489 direct value"
+        );
+        assert_provenance(
+            "STRIX_HALO_VULKAN_FRAGMENT_ROUND_COST",
+            vulkan
+                .fragment_round
+                .expect("gfx1151 behind RADV identified the fragment round"),
+        );
+        assert_provenance(
+            "STRIX_HALO_VULKAN_GROUP_SCAN_COST",
+            vulkan
+                .group_scan
+                .expect("gfx1151 behind RADV identified the grouping scan"),
         );
         // sm_120 identified the direct value only: the other two ratios are the prior's.
         let sm_120 = PerfCalibration::SM_120.cost;
@@ -1326,6 +1383,8 @@ mod tests {
             "STRIX_HALO_HSA_DIRECT_VALUE_COST",
             "STRIX_HALO_HSA_FRAGMENT_ROUND_COST",
             "STRIX_HALO_HSA_GROUP_SCAN_COST",
+            "STRIX_HALO_VULKAN_FRAGMENT_ROUND_COST",
+            "STRIX_HALO_VULKAN_GROUP_SCAN_COST",
             "SM_120_DIRECT_VALUE_COST",
             "SM_89_DIRECT_VALUE_COST",
             "SM_89_GEMV_DOT_COST",
@@ -1414,20 +1473,25 @@ mod tests {
         }
     }
 
-    /// The cost ratios follow the backend they were identified on, not the silicon (POOT-1489): gfx1151 through HSA has
-    /// the ratios `calibrate-launch` identified on ROCm, gfx1151 behind RADV keeps the portable prior (its ratios
-    /// moved 38 % between two runs, POOT-1494), and every other figure of the two entries is the same device's.
-    /// Mutation: resolve `STRIX_HALO_HSA` for the Vulkan identity; the prior row goes red.
+    /// The cost ratios follow the backend they were identified on, not the silicon (POOT-1489, POOT-1778):
+    /// gfx1151 through HSA has the ROCm-identified ratios, gfx1151 behind RADV keeps the portable scalar ratios
+    /// with its RADV-calibrated grouped-fragment ratios (`STRIX_HALO_VULKAN_COST_RATIOS`), and every other figure
+    /// of the two entries is the same device's.
+    /// Mutation: resolve `STRIX_HALO_HSA` or `PORTABLE_COST_RATIOS` for the Vulkan identity; the assertions go red.
     #[test]
     fn the_cost_ratios_follow_the_backend_that_measured_them() {
         let hsa = Calibrated::of_hsa_arch(crate::AmdArch::gfx1151()).figures();
         let vulkan = Calibrated::of_vulkan_device(VENDOR_AMD, "AMD Radeon 8060S (RADV STRIX_HALO)")
             .figures();
-        assert_ne!(hsa.cost, vulkan.cost, "the two backends share one entry");
+        assert_ne!(hsa.cost, vulkan.cost, "the two backends have separate fits");
         assert_eq!(
+            vulkan.cost, STRIX_HALO_VULKAN_COST_RATIOS,
+            "RADV carries its measured grouped-fragment ratios"
+        );
+        assert_ne!(
             vulkan.cost,
             PerfCalibration::PORTABLE.cost,
-            "RADV keeps the prior"
+            "RADV no longer falls back to uncalibrated PORTABLE_COST_RATIOS"
         );
         assert_eq!(
             PerfCalibration {

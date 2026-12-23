@@ -375,9 +375,14 @@ impl VulkanContext {
             }),
             dram_channels,
             shader_features: features.shader_features(),
-            // SPIR-V holds E4M3FN in packed lanes and has no native two-byte float lane on any Vulkan device.
+            // SPIR-V holds E4M3FN in packed lanes and refuses `Ty::BF16`; native `F16` storage buffers
+            // require both `storageBuffer16BitAccess` and `shaderFloat16` (POOT-1778).
             e4m3_storage: poot_target::E4m3Storage::PackedLanes,
-            native_two_byte_floats: false,
+            two_byte_floats: if features.native_f16_storage() {
+                poot_target::TwoByteFloats::F16_ONLY
+            } else {
+                poot_target::TwoByteFloats::NONE
+            },
             rounding_conversions: poot_target::RoundingConversions::NONE,
             storage_offset_align: NonZeroU64::new(props.limits.min_storage_buffer_offset_alignment)
                 .unwrap_or(NonZeroU64::MIN),

@@ -464,9 +464,12 @@ fn default_narrow_preserves_f16_and_matching_packed_words_stage_directly() {
         .expect("sm120 DenseContraction");
     assert_eq!(sm120_prec, OperandPrecision::Narrow(FragmentDtype::F16));
 
-    // 2. RADV Vulkan (F16-only cooperative matrix, native_two_byte_floats = false): picks F16.
+    // 2. RADV Vulkan (F16-only cooperative matrix, two_byte_floats = F16_ONLY): picks F16.
     let radv_caps = poot_test_util::device_caps::vulkan_rdna3_igpu();
-    assert!(!radv_caps.native_two_byte_floats);
+    assert_eq!(
+        radv_caps.two_byte_floats,
+        poot_target::TwoByteFloats::F16_ONLY
+    );
     let radv_target = Target::Gpu {
         backend: Backend::SpirvVulkan,
         caps: radv_caps,

@@ -380,7 +380,7 @@ fn mock_context(fail_at: Option<FailPoint>) -> (VulkanContext, Arc<MockDispatch>
                 dram_channels: None,
                 shader_features: poot_target::ShaderFeatures::default(),
                 e4m3_storage: poot_target::E4m3Storage::None,
-                native_two_byte_floats: false,
+                two_byte_floats: poot_target::TwoByteFloats::NONE,
                 rounding_conversions: poot_target::RoundingConversions::NONE,
                 storage_offset_align: std::num::NonZeroU64::new(256).unwrap(),
                 perf_calibration: poot_target::calibration::Calibrated::Portable,

@@ -218,7 +218,7 @@ impl DonationContext {
 fn sink_dtype_supported(dtype: DType, caps: &DeviceCaps) -> bool {
     match dtype {
         DType::F32 | DType::F16 => true,
-        DType::BF16 => caps.native_two_byte_floats,
+        DType::BF16 => caps.two_byte_floats.bf16,
         _ => false,
     }
 }

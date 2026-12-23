@@ -267,11 +267,9 @@ fn try_plan_contraction(
     } else {
         match ids.first() {
             Some(&activation) => match g.aval(activation).dtype {
-                DType::BF16 | DType::F16 if !caps.native_two_byte_floats => {
-                    return Err(site.refuse(Capability::DtypeLowering));
-                }
-                DType::BF16 => Some(FragmentDtype::Bf16),
-                DType::F16 => Some(FragmentDtype::F16),
+                DType::BF16 if caps.two_byte_floats.bf16 => Some(FragmentDtype::Bf16),
+                DType::F16 if caps.two_byte_floats.f16 => Some(FragmentDtype::F16),
+                DType::BF16 | DType::F16 => return Err(site.refuse(Capability::DtypeLowering)),
                 _ => None,
             },
             None => None,
@@ -411,7 +409,11 @@ fn try_plan_contraction(
             ctx,
             head_operands,
             region,
-            !matches!(schedule, Schedule::Gemv { .. }) && caps.native_two_byte_floats,
+            if !matches!(schedule, Schedule::Gemv { .. }) {
+                caps.two_byte_floats
+            } else {
+                poot_target::TwoByteFloats::NONE
+            },
         )?),
         None => None,
     };
@@ -870,7 +872,8 @@ pub(super) fn runs_quantized_activation(
     };
     match g.aval(act_id).dtype {
         DType::F32 => {}
-        DType::BF16 | DType::F16 if caps.native_two_byte_floats => {}
+        DType::BF16 if caps.two_byte_floats.bf16 => {}
+        DType::F16 if caps.two_byte_floats.f16 => {}
         _ => return false,
     }
     match rows {
@@ -938,8 +941,8 @@ fn try_plan_quantize_q8_1(
     let x_aval = g.aval(x_id);
     let input_ty = match x_aval.dtype {
         DType::F32 => poot_kernel_ir::Ty::F32,
-        DType::BF16 if caps.native_two_byte_floats => poot_kernel_ir::Ty::BF16,
-        DType::F16 if caps.native_two_byte_floats => poot_kernel_ir::Ty::F16,
+        DType::BF16 if caps.two_byte_floats.bf16 => poot_kernel_ir::Ty::BF16,
+        DType::F16 if caps.two_byte_floats.f16 => poot_kernel_ir::Ty::F16,
         _ => return Err(site.refuse(Capability::DtypeLowering)),
     };
     let Some((&k, leading)) = x_aval.shape.split_last() else {
@@ -1191,7 +1194,7 @@ fn try_plan_q8_1_contraction(
             ctx,
             head_operands,
             region,
-            caps.native_two_byte_floats,
+            caps.two_byte_floats,
         )?),
         None => None,
     };
@@ -1806,6 +1809,187 @@ mod tests {
         });
         assert_eq!(unbudgeted.len(), 1);
         assert_eq!(unbudgeted[0].1[4], 0);
+    }
+
+    /// POOT-1775 / POOT-1778 SC-002 + SC-003 (GPU-free): on Strix Halo raw Vulkan (`vulkan_rdna3_igpu`),
+    /// `WatchdogBudget::fragment_tiled_work` (`128e9`) keeps `M=1024` `FragmentTiled` `Q6_K:Indexed`
+    /// (`8192` routed rows, `256` experts, `[512, 2048]` and `[2048, 512]`) and dense `Q8_0:Blocks`
+    /// (`[8192, 2048]`, `[4096, 2048]`, `[2048, 4096]`) unsplit (`1` dispatch per contraction), while
+    /// scalar `RegisterTiled` (`MatmulPrecision::Exact`) on `[1024, 8192, 2048]` (`17.2e9 > 8e9`) still
+    /// splits at `packed_tiled_work`, and an oversized `FragmentTiled` contraction (`> 128e9` MACs) splits
+    /// at `fragment_tiled_work`. Calibrated `STRIX_HALO_VULKAN` `CostRatios` select `d64`
+    /// (`fragment_tiled2x4x1x2r4d64`) over `d32` on grouped `Q6_K:Indexed`.
+    /// Mutation: use `packed_tiled_work` for `FragmentTiled` or `PORTABLE_COST_RATIOS` on
+    /// `STRIX_HALO_VULKAN`; the unsplit count or `d64` depth assertions go red.
+    #[test]
+    fn radv_fragment_tiled_contractions_stay_unsplit_and_select_d64_on_grouped_q6k() {
+        use poot_graph_ir::{ContractionRows, OperandPrecision};
+        use poot_tensor::DType;
+        let caps = poot_test_util::device_caps::vulkan_rdna3_igpu();
+        let target = Target::Gpu {
+            backend: Backend::SpirvVulkan,
+            caps,
+        };
+        let narrow = CompileOptions::new(crate::CompileLimits::STANDARD)
+            .with_matmul_precision(poot_graph_ir::MatmulPrecision::Narrow);
+        let exact = CompileOptions::new(crate::CompileLimits::STANDARD)
+            .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact);
+
+        // 1. Grouped Q6_K:Indexed at M=8192 routed rows (1024 tokens * top_k=8), 256 experts:
+        //    unsplit (1 dispatch) and selects d64 (fragment_tiled2x4x1x2r4d64).
+        let experts = 256usize;
+        let routed_rows = 8192usize;
+        for (n, k) in [(512usize, 2048usize), (2048usize, 512usize)] {
+            let desc = PackedWeight::try_new(WeightFormat::Q6_K, [n, k]).unwrap();
+            let b = Builder::for_tests();
+            let x = b
+                .slot_named(Slot::Activation, "x", TensorType::f32(vec![routed_rows, k]))
+                .unwrap();
+            let ids = b
+                .slot_named_ranged(
+                    Slot::Activation,
+                    "ids",
+                    TensorType::new(vec![routed_rows], DType::I32),
+                    poot_graph_ir::IndexRange::below(experts).unwrap(),
+                )
+                .unwrap();
+            let mut operands = vec![
+                poot_graph_ir::Atom::Value(x.id()),
+                poot_graph_ir::Atom::Value(ids.id()),
+            ];
+            for ((name, _), role) in poot_graph_ir::packed_source_constants("moe.w", desc)
+                .into_iter()
+                .zip(desc.sources())
+            {
+                let carrier = b
+                    .constant(
+                        name.as_str(),
+                        poot_graph_ir::packed_stack_source_type(desc, experts, role),
+                    )
+                    .unwrap();
+                operands.push(poot_graph_ir::Atom::Value(carrier.id()));
+            }
+            let mut plan_builder = b.append_plan(0).unwrap();
+            let out = plan_builder
+                .equation(
+                    OpKind::PackedContraction {
+                        descriptor: desc,
+                        rows: ContractionRows::per_row(experts),
+                        precision: OperandPrecision::Exact,
+                    },
+                    operands,
+                )
+                .unwrap();
+            plan_builder.declare_result(out).unwrap();
+            let mut prepared = b.preflight_append(plan_builder).unwrap();
+            let out = b.commit_append(&mut prepared).unwrap();
+            let program = compile(&b.finish(out).unwrap(), &target, &narrow).unwrap();
+            let (eqn, plan) = program
+                .planned()
+                .find(|(e, _)| matches!(e.op, OpKind::PackedContraction { .. }))
+                .expect("packed indexed contraction planned");
+            assert_eq!(
+                plan.dispatches().len(),
+                1,
+                "Q6_K:Indexed [{routed_rows}, {n}, {k}] must stay unsplit under fragment_tiled_work"
+            );
+            let KernelChoice::Generated(KernelRequest::Contraction(ContractionSpec::Packed(spec))) =
+                program.kernel_choice(eqn)
+            else {
+                panic!("expected packed contraction");
+            };
+            match spec.schedule {
+                Schedule::FragmentTiled {
+                    waves_m,
+                    waves_n,
+                    tile,
+                    depth,
+                    ..
+                } => {
+                    assert_eq!(
+                        (waves_m.get(), waves_n.get(), tile.rows, tile.cols, depth),
+                        (2, 4, 1, 2, 64),
+                        "Q6_K:Indexed [{routed_rows}, {n}, {k}] must select fragment_tiled2x4x1x2r4d64"
+                    );
+                }
+                other => panic!("expected FragmentTiled d64, got {other:?}"),
+            }
+        }
+
+        // 2. Dense Q8_0:Blocks at M=1024 stay unsplit under Narrow (FragmentTiled), while Exact
+        //    (scalar RegisterTiled) on [1024, 8192, 2048] (17.2e9 MACs > 8e9) still splits.
+        for (n, k) in [(8192usize, 2048usize), (4096, 2048), (2048, 4096)] {
+            let desc = PackedWeight::try_new(WeightFormat::Q8_0, [n, k]).unwrap();
+            let b = Builder::for_tests();
+            let x = b
+                .slot_named(Slot::Activation, "x", TensorType::f32(vec![1024, k]))
+                .unwrap();
+            let out = poot_graph_ir::test_support::packed_graphs::packed_linear(
+                &b, x, "layer", desc, None, None,
+            )
+            .unwrap();
+            let g = b.finish(out).unwrap();
+            let program = compile(&g, &target, &narrow).unwrap();
+            let (eqn, plan) = program
+                .planned()
+                .find(|(e, _)| matches!(e.op, OpKind::PackedContraction { .. }))
+                .expect("Q8_0 contraction planned");
+            assert_eq!(
+                plan.dispatches().len(),
+                1,
+                "Q8_0:Blocks [1024, {n}, {k}] FragmentTiled must stay unsplit"
+            );
+            let KernelChoice::Generated(KernelRequest::Contraction(ContractionSpec::Packed(spec))) =
+                program.kernel_choice(eqn)
+            else {
+                panic!("expected packed contraction");
+            };
+            assert!(
+                matches!(spec.schedule, Schedule::FragmentTiled { .. }),
+                "expected FragmentTiled on Q8_0:Blocks [1024, {n}, {k}]"
+            );
+
+            if (n, k) == (8192, 2048) {
+                let exact_prog = compile(&g, &target, &exact).unwrap();
+                let (e_eqn, e_plan) = exact_prog
+                    .planned()
+                    .find(|(e, _)| matches!(e.op, OpKind::PackedContraction { .. }))
+                    .expect("Exact Q8_0 contraction planned");
+                let KernelChoice::Generated(KernelRequest::Contraction(ContractionSpec::Packed(
+                    e_spec,
+                ))) = exact_prog.kernel_choice(e_eqn)
+                else {
+                    panic!("expected packed contraction");
+                };
+                assert!(matches!(e_spec.schedule, Schedule::RegisterTiled { .. }));
+                assert!(
+                    e_plan.dispatches().len() > 1,
+                    "scalar RegisterTiled [1024, 8192, 2048] (17.2e9 MACs) must still split at packed_tiled_work"
+                );
+            }
+        }
+
+        // 3. A FragmentTiled contraction exceeding fragment_tiled_work (128e9 MACs) splits at it.
+        {
+            let desc = PackedWeight::try_new(WeightFormat::Q8_0, [8192, 4096]).unwrap();
+            let b = Builder::for_tests();
+            let x = b
+                .slot_named(Slot::Activation, "x", TensorType::f32(vec![8192, 4096]))
+                .unwrap();
+            let out = poot_graph_ir::test_support::packed_graphs::packed_linear(
+                &b, x, "huge", desc, None, None,
+            )
+            .unwrap();
+            let program = compile(&b.finish(out).unwrap(), &target, &narrow).unwrap();
+            let (_, plan) = program
+                .planned()
+                .find(|(e, _)| matches!(e.op, OpKind::PackedContraction { .. }))
+                .expect("huge Q8_0 contraction planned");
+            assert!(
+                plan.dispatches().len() > 1,
+                "FragmentTiled over 128e9 MACs (2.75e11) must split at fragment_tiled_work"
+            );
+        }
     }
 
     /// Builds a `[blocks, m_per_block, k]` block-diagonal activation against a `[blocks*out_per_block,

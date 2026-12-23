@@ -635,8 +635,8 @@ fn narrow_bf16_and_f16_attention_sinks_eliminate_cast_and_match_eval() {
         false,
     );
     for (target_label, target) in gpu_targets() {
-        let native_2b = matches!(target, Target::Gpu { caps, .. } if caps.native_two_byte_floats);
-        if !native_2b {
+        let native_bf16 = matches!(target, Target::Gpu { caps, .. } if caps.two_byte_floats.bf16);
+        if !native_bf16 {
             continue;
         }
         let program = compile_with(&non_const_g, &target, MatmulPrecision::Exact);

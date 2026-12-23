@@ -303,9 +303,12 @@ pub enum SubgroupSupport {
 pub struct WatchdogBudget {
     /// Output elements for an unchunked scatter-update / dynamic-update-slice dispatch (card 159).
     pub scatter_update_work: u64,
-    /// Multiply-accumulates (`rows * out * K`) for an unsplit packed tiled contraction. Above it the plan is
-    /// several dispatches over disjoint tile ranges (POOT-1263).
+    /// Multiply-accumulates (`rows * out * K`) for an unsplit scalar register-tiled packed contraction.
+    /// Above it the plan is several dispatches over disjoint tile ranges (POOT-1263).
     pub packed_tiled_work: u64,
+    /// Multiply-accumulates (`rows * out * K`) for an unsplit matrix-unit (`Schedule::FragmentTiled`)
+    /// contraction. Above it the plan is several dispatches over disjoint tile ranges (POOT-1778).
+    pub fragment_tiled_work: u64,
     /// Key-value multiply-accumulates (`rows * keys * (dk + dv)`) for an unsplit streaming attention. Above it
     /// the plan is several dispatches over disjoint runs of rows (POOT-1313).
     pub attention_work: u64,
@@ -346,6 +349,47 @@ impl ShaderFeatures {
         float64: true,
         integer_dot_product: true,
     };
+}
+
+/// Native two-byte float storage and lane support per dtype (POOT-1778).
+///
+/// Raw Vulkan devices with `storageBuffer16BitAccess` and `shaderFloat16` support native `F16` (`half`)
+/// storage buffers and elementwise/narrowing lanes (`Self::F16_ONLY`) while `CodegenTarget::SpirvVulkan`
+/// refuses `Ty::BF16`. ROCm and PTX support both (`Self::BOTH`); wgpu keeps `Self::NONE`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct TwoByteFloats {
+    /// Native `F16` (`half`) storage buffers and lanes.
+    pub f16: bool,
+    /// Native `BF16` (`bfloat`) storage buffers and lanes.
+    pub bf16: bool,
+}
+
+impl TwoByteFloats {
+    /// Neither `F16` nor `BF16` native two-byte float storage.
+    pub const NONE: Self = Self {
+        f16: false,
+        bf16: false,
+    };
+
+    /// Native `F16` storage only (`BF16` remains packed or refused).
+    pub const F16_ONLY: Self = Self {
+        f16: true,
+        bf16: false,
+    };
+
+    /// Native `F16` and `BF16` storage.
+    pub const BOTH: Self = Self {
+        f16: true,
+        bf16: true,
+    };
+
+    /// Whether this device natively supports two-byte float storage for `dtype`.
+    pub const fn supports(self, dtype: FragmentDtype) -> bool {
+        match dtype {
+            FragmentDtype::F16 => self.f16,
+            FragmentDtype::Bf16 => self.bf16,
+        }
+    }
 }
 
 /// How a device holds an E4M3FN tensor.
@@ -438,10 +482,10 @@ pub struct DeviceCaps {
     /// How the device holds E4M3FN tensors. Without storage only the packed-lane row gather reads an E4M3FN
     /// table.
     pub e4m3_storage: E4m3Storage,
-    /// Whether the device holds F16 and BF16 values in native two-byte lanes. SPIR-V has none: its two-byte
-    /// floats live as packed `u32` words, so a BF16 const is always packed there and the two-byte elementwise
-    /// bodies do not exist.
-    pub native_two_byte_floats: bool,
+    /// Per-dtype native two-byte float storage and lane capability (`F16` and `BF16`, POOT-1778).
+    /// ROCm and PTX report `BOTH`, wgpu reports `NONE`, and raw Vulkan reports `F16_ONLY` when the
+    /// device enables `storageBuffer16BitAccess` and `shaderFloat16` (`BF16` stays packed/refused on SPIR-V).
+    pub two_byte_floats: TwoByteFloats,
     /// The fragment dtypes whose rounding from f32 the device's code generator keeps as a conversion instruction
     /// (POOT-1458): a generated body rounds an operand to such a dtype with two casts, and to any other in integer
     /// arithmetic. None on SPIR-V; f16 on AMDGPU and NVPTX.
@@ -509,6 +553,16 @@ impl DeviceCaps {
 /// projection split on this box (`a_packed_tiled_contraction_over_the_watchdog_budget_matches_the_oracle_on_wgpu`);
 /// the full 2048-token forward was not run. It is not tuned: a slower body or device wants a smaller value.
 pub const PACKED_TILED_CHUNK_WORK: u64 = 8_000_000_000;
+
+/// POOT-1778: multiply-accumulates one cooperative-matrix (`Schedule::FragmentTiled`) contraction dispatch
+/// may carry on a device with the display watchdog ([`WatchdogBudget::fragment_tiled_work`]).
+///
+/// Calibration, Strix Halo behind RADV: cooperative-matrix `[1024, 2048] x [8192, 2048]^T` (`1.72e10` MACs)
+/// runs in `~2.2 ms` (`~7.8e12` MACs/s), so `1.28e11` MACs bounds a single cooperative-matrix dispatch to
+/// `~16-25 ms`, at least 60x below the `~1.5 s` RADV display-watchdog window while keeping `M=1024`
+/// `Q6_K:Indexed` and dense `Q8_0` contractions unsplit. Scalar `Schedule::RegisterTiled` contractions keep
+/// [`PACKED_TILED_CHUNK_WORK`].
+pub const FRAGMENT_TILED_CHUNK_WORK: u64 = 128_000_000_000;
 
 /// POOT-1313: key-value multiply-accumulates (`rows * keys * (dk + dv)`, the keys a row considers bounded by
 /// the cache length or its sliding window) one streaming-attention dispatch may carry on a device with the
@@ -580,7 +634,7 @@ impl DeviceCaps {
             shader_features: ShaderFeatures::ALL,
             // HSA has no E4M3FN tensor storage: the packed-lane row gather is the only reader.
             e4m3_storage: E4m3Storage::None,
-            native_two_byte_floats: true,
+            two_byte_floats: TwoByteFloats::BOTH,
             rounding_conversions: RoundingConversions::F16,
             storage_offset_align: RAW_POINTER_BINDING_ALIGN,
             // The arch is the live agent's to say ([`calibration::Calibrated::of_hsa_arch`]); a device with no
@@ -615,7 +669,7 @@ impl DeviceCaps {
             dram_channels: None,
             shader_features: ShaderFeatures::ALL,
             e4m3_storage: E4m3Storage::Native,
-            native_two_byte_floats: true,
+            two_byte_floats: TwoByteFloats::BOTH,
             rounding_conversions: RoundingConversions::F16,
             storage_offset_align: RAW_POINTER_BINDING_ALIGN,
             // sm_80 is not a measured device ([`calibration::Calibrated::of_cuda_compute_capability`]).

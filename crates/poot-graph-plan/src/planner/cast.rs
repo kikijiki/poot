@@ -99,7 +99,7 @@ pub(super) fn plan(
                 // SPIR-V has no bf16 type: a device without native two-byte lanes has no native bf16 cast
                 // body (a packed const's widening below is the one bf16 reader it has), so the pair is
                 // refused here by name instead of failing in code generation.
-                (DType::F32, DType::BF16) if !caps.native_two_byte_floats => {
+                (DType::F32, DType::BF16) if !caps.two_byte_floats.bf16 => {
                     return Err(site.refuse(Capability::DtypeLowering));
                 }
                 (DType::F32, DType::BF16) => cast(CastSpec::F32ToBf16 { numel: out_numel })?,
@@ -116,7 +116,7 @@ pub(super) fn plan(
                     None,
                     [out_numel as u32, 1, 1],
                 )?,
-                (DType::BF16, DType::F32) if !caps.native_two_byte_floats => {
+                (DType::BF16, DType::F32) if !caps.two_byte_floats.bf16 => {
                     return Err(site.refuse(Capability::DtypeLowering));
                 }
                 (DType::BF16, DType::F32) => cast(CastSpec::Bf16ToF32 { numel: out_numel })?,
