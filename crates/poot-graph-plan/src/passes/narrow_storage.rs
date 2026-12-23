@@ -101,6 +101,66 @@ pub(crate) fn store_narrowed_activations(
     Ok(graph)
 }
 
+/// Predict which `F32` graph values [`store_narrowed_activations`] will narrow on `caps`, so passes running
+/// earlier in the pipeline (such as [`super::sibling::fuse_sibling_contractions`]) score candidate tilings and
+/// `StagePipeline::DoubleAsync` eligibility against the post-narrowing stored activation dtype.
+pub(super) fn predicted_narrow_activations(
+    g: &Graph,
+    caps: &poot_target::DeviceCaps,
+) -> HashMap<ValueId, poot_graph_ir::FragmentDtype> {
+    let pinned: HashSet<ValueId> = g.pinned_values().collect();
+    let mut reads: HashMap<ValueId, Vec<(usize, usize)>> = HashMap::new();
+    let mut producer_eqn: HashMap<ValueId, usize> = HashMap::new();
+    for (e, eqn) in g.eqns().iter().enumerate() {
+        producer_eqn.insert(eqn.out, e);
+        if matches!(eqn.op, OpKind::SideOutput { .. }) {
+            continue;
+        }
+        for (position, operand) in eqn.inputs.iter().enumerate() {
+            if let Atom::Value(value) = operand {
+                reads.entry(*value).or_default().push((e, position));
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for e in 0..g.eqns().len() {
+        let eqn = &g.eqns()[e];
+        let value = eqn.out;
+        if g.aval(value).dtype != DType::F32 || pinned.contains(&value) {
+            continue;
+        }
+        let Some(readers) = reads.get(&value) else {
+            continue;
+        };
+        let Some(dtype) = narrowing_dtype(g, readers) else {
+            continue;
+        };
+        let frag = match dtype {
+            DType::F16 if caps.two_byte_floats.f16 => poot_graph_ir::FragmentDtype::F16,
+            DType::BF16 if caps.two_byte_floats.bf16 => poot_graph_ir::FragmentDtype::Bf16,
+            _ => continue,
+        };
+        let producer_ok = if let OpKind::SideOutput { index, .. } = &eqn.op {
+            let [Atom::Value(parent_val)] = eqn.inputs.as_slice() else {
+                continue;
+            };
+            producer_eqn.get(parent_val).is_some_and(|&parent_idx| {
+                narrowing_sibling_output(&g.eqns()[parent_idx].op, index + 1, dtype).is_some()
+            })
+        } else {
+            narrowing_producer(&eqn.op, dtype).is_some()
+                || matches!(
+                    eqn.op,
+                    OpKind::Binary(_) | OpKind::Unary(_) | OpKind::Select
+                )
+        };
+        if producer_ok {
+            out.insert(value, frag);
+        }
+    }
+    out
+}
+
 /// The one dtype every read in `readers` narrows its value to, if each is the activation operand of a dense,
 /// packed, or separate tiled sibling contraction whose precision narrows it
 /// ([`poot_graph_ir::OperandPrecision::stored_activation`]) and all agree.

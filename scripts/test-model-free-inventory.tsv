@@ -807,6 +807,7 @@ poot-graph-ir	poot-graph-ir	model-free	index_guard::tests::the_declared_witness_
 poot-graph-ir	poot-graph-ir	model-free	index_guard::tests::the_emitter_orders_its_equations_and_surfaces_a_refusing_sink
 poot-graph-ir	poot-graph-ir	model-free	op::contraction::tests::check_side_outputs_pairs_separate_siblings_and_refuses_combined_or_mismatched_sides
 poot-graph-ir	poot-graph-ir	model-free	op::contraction::tests::sibling_contraction_infer_checks_precision_count_format_shape_and_region
+poot-graph-ir	poot-graph-ir	model-free	op::contraction::tests::sibling_contraction_separate_admits_narrow_m_gt_1_and_per_sibling_narrow_outputs
 poot-graph-ir	poot-graph-ir	model-free	op::tests::a_causal_attention_types_over_query_positions_and_refuses_each_disagreement
 poot-graph-ir	poot-graph-ir	model-free	op::tests::a_matmul_stores_its_first_operands_dtype
 poot-graph-ir	poot-graph-ir	model-free	op::tests::a_paged_attention_types_over_pools_and_a_block_table_and_refuses_each_disagreement
@@ -1731,6 +1732,11 @@ poot-graph-plan	poot-graph-plan::row_rotary_sink	model-free	undonatable_fused_ro
 poot-graph-plan	poot-graph-plan::sibling_contraction_plan	model-free	metamorphic_sibling_permutations_fuse_to_identical_dispatches_and_bits
 poot-graph-plan	poot-graph-plan::sibling_contraction_plan	model-free	near_misses_refuse_cleanly_without_cycles_or_drift
 poot-graph-plan	poot-graph-plan::sibling_contraction_plan	model-free	qkv_and_glu_fuse_with_oracle_parity_and_conserve_weight_residency_bytes
+poot-graph-plan	poot-graph-plan::sibling_tiled_plan	model-free	gdn_q8_0_shared_projections_fuse_all_four_with_zero_standalone_2048x32_dispatches
+poot-graph-plan	poot-graph-plan::sibling_tiled_plan	model-free	hyper_connections_8192x256_and_8192x4_fuse_into_sibling_tiled_with_independent_narrow_outputs
+poot-graph-plan	poot-graph-plan::sibling_tiled_plan	model-free	sibling_tiled_graphs_evaluate_bit_for_bit_identically_to_declared_oracle
+poot-graph-plan	poot-graph-plan::sibling_tiled_plan	model-free	sibling_tiled_honours_watchdog_budget_tile_chunking
+poot-graph-plan	poot-graph-plan::sibling_tiled_plan	model-free	sibling_tiled_refusals_max_siblings_split_and_split_k_preservation
 poot-graph-plan	poot-graph-plan::strided_nonkeepdim_reduce	model-free	column_sliced_reduce_materializes_coalesced_copy_instead_of_uncoalesced_strided_read
 poot-graph-plan	poot-graph-plan::strided_nonkeepdim_reduce	model-free	sc001_mean_streams_compiles_to_one_multi_row_fused_row_and_is_bit_exact
 poot-graph-plan	poot-graph-plan::strided_nonkeepdim_reduce	model-free	sc002_router_by_slot_compiles_to_one_parallel_fused_row
@@ -2389,6 +2395,11 @@ poot-kernelgen	poot-kernelgen::selected_attention	model-free	the_fragment_select
 poot-kernelgen	poot-kernelgen::selected_attention	model-free	the_kernel_attends_over_exactly_the_selected_blocks
 poot-kernelgen	poot-kernelgen::selected_attention	model-free	the_kernel_lowers_to_spirv_and_ptx
 poot-kernelgen	poot-kernelgen::selected_attention	model-free	the_walk_serves_every_group_size_and_head_width
+poot-kernelgen	poot-kernelgen::sibling_tiled	device	sibling_tiled_rocm_parity
+poot-kernelgen	poot-kernelgen::sibling_tiled	device	sibling_tiled_vulkan_parity
+poot-kernelgen	poot-kernelgen::sibling_tiled	device	sibling_tiled_wgpu_parity
+poot-kernelgen	poot-kernelgen::sibling_tiled	model-free	sibling_tiled_codegen_all_backends
+poot-kernelgen	poot-kernelgen::sibling_tiled	model-free	sibling_tiled_interp_parity
 poot-kernelgen	poot-kernelgen::stable_rank	model-free	an_extent_no_rank_can_name_is_refused
 poot-kernelgen	poot-kernelgen::stable_rank	model-free	rows_are_independent
 poot-kernelgen	poot-kernelgen::stable_rank	model-free	the_kernel_lowers_to_spirv_and_ptx

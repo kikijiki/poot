@@ -1812,15 +1812,15 @@ mod tests {
     }
 
     /// POOT-1775 / POOT-1778 SC-002 + SC-003 (GPU-free): on Strix Halo raw Vulkan (`vulkan_rdna3_igpu`),
-    /// `WatchdogBudget::fragment_tiled_work` (`128e9`) keeps `M=1024` `FragmentTiled` `Q6_K:Indexed`
-    /// (`8192` routed rows, `256` experts, `[512, 2048]` and `[2048, 512]`) and dense `Q8_0:Blocks`
-    /// (`[8192, 2048]`, `[4096, 2048]`, `[2048, 4096]`) unsplit (`1` dispatch per contraction), while
+    /// `WatchdogBudget::fragment_tiled_work` (`128e9`) keeps `M=1024` `FragmentTiled` `Q6_K` (`Indexed`,
+    /// `8192` routed rows, `256` experts, `[512, 2048]` and `[2048, 512]`) and dense `Q8_0` (`Blocks`,
+    /// `[8192, 2048]`, `[4096, 2048]`, `[2048, 4096]`) unsplit (`1` dispatch per contraction), while
     /// scalar `RegisterTiled` (`MatmulPrecision::Exact`) on `[1024, 8192, 2048]` (`17.2e9 > 8e9`) still
     /// splits at `packed_tiled_work`, and an oversized `FragmentTiled` contraction (`> 128e9` MACs) splits
-    /// at `fragment_tiled_work`. Calibrated `STRIX_HALO_VULKAN` `CostRatios` select `d64`
-    /// (`fragment_tiled2x4x1x2r4d64`) over `d32` on grouped `Q6_K:Indexed`.
+    /// at `fragment_tiled_work`. Calibrated `STRIX_HALO_VULKAN` `CostRatios` select depth `64`
+    /// over depth `32` on grouped `Q6_K` (`Indexed`).
     /// Mutation: use `packed_tiled_work` for `FragmentTiled` or `PORTABLE_COST_RATIOS` on
-    /// `STRIX_HALO_VULKAN`; the unsplit count or `d64` depth assertions go red.
+    /// `STRIX_HALO_VULKAN`; the unsplit count or depth `64` assertions go red.
     #[test]
     fn radv_fragment_tiled_contractions_stay_unsplit_and_select_d64_on_grouped_q6k() {
         use poot_graph_ir::{ContractionRows, OperandPrecision};

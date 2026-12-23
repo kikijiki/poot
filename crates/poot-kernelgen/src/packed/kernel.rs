@@ -296,6 +296,15 @@ pub(crate) fn packed_sibling_gemv_body_cost(
     cost
 }
 
+/// Coordinates and extents of one tiled packed weight run emitted by [`PackedSiblingPlan::emit_tiled_run`].
+pub(crate) struct TiledPackedRun {
+    pub(crate) row: Local,
+    pub(crate) k0: Local,
+    pub(crate) count: usize,
+    pub(crate) k: Local,
+    pub(crate) weight_rows: Local,
+}
+
 /// Shared descriptor-driven decode plan for a packed [`SiblingGemvSpec`], serving one [`RunRead`] per sibling weight.
 pub(crate) enum PackedSiblingPlan {
     Blocks(DecodePlan),
@@ -342,25 +351,22 @@ impl PackedSiblingPlan {
         }
     }
 
-    /// Emit a tiled weight run (`count` consecutive `K` values of `row`) reading from `source_params`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "tiled weight run takes emitter, source buffers, row, k0, count, k, and weight_rows"
-    )]
+    /// Emit a tiled weight run reading from `source_params`.
     pub(crate) fn emit_tiled_run(
         &self,
         e: &mut Emit,
         source_params: &[Local],
-        row: Local,
-        k0: Local,
-        count: usize,
-        k: Local,
-        weight_rows: Local,
+        run: TiledPackedRun,
     ) -> Vec<Local> {
         match self {
-            Self::Blocks(plan) => {
-                plan.emit_run(e, Source::plain(source_params[0]), row, k0, count, k)
-            }
+            Self::Blocks(plan) => plan.emit_run(
+                e,
+                Source::plain(source_params[0]),
+                run.row,
+                run.k0,
+                run.count,
+                run.k,
+            ),
             Self::Planar(plan) => {
                 let sources: Vec<Source> =
                     source_params.iter().copied().map(Source::plain).collect();
@@ -368,12 +374,12 @@ impl PackedSiblingPlan {
                     e,
                     PlanarRow {
                         src: &sources,
-                        o: row,
-                        k_total: k,
-                        out_total: weight_rows,
+                        o: run.row,
+                        k_total: run.k,
+                        out_total: run.weight_rows,
                     },
-                    k0,
-                    count,
+                    run.k0,
+                    run.count,
                 )
             }
         }

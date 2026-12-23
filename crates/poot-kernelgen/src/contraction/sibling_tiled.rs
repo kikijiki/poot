@@ -38,7 +38,7 @@ use crate::KernelGenError;
 use crate::emit::{Emit, bin, copy, cu, emit_read_meta};
 use crate::helpers::{Alloc, WeightLane, WeightLayout, elem, guard, ld, local, slice_dtype};
 use crate::microtile::{Coord, MicroTile, ScratchLds, StagePipeline};
-use crate::packed::PackedSiblingPlan;
+use crate::packed::{PackedSiblingPlan, TiledPackedRun};
 use crate::precision::{ProductRead, store_value, stored_ty};
 
 const GENERATOR: &str = "sibling_tiled";
@@ -604,7 +604,17 @@ pub(crate) fn sibling_tiled_contraction(
                                    count: usize,
                                    k: Local,
                                    weight_rows: Local| {
-                        plan.emit_tiled_run(e, w_params, row, k0, count, k, weight_rows)
+                        plan.emit_tiled_run(
+                            e,
+                            w_params,
+                            TiledPackedRun {
+                                row,
+                                k0,
+                                count,
+                                k,
+                                weight_rows,
+                            },
+                        )
                     };
                     let mut weight = TiledWeight::Rows(&mut run);
                     stage_weight_round(&rounds, &mut weight, &mut e, round)
@@ -1105,13 +1115,11 @@ fn emit_sibling_dispatch(
     merge_block
 }
 
-/// Split one sibling-0 weight-staging statement list into `(addr_stmts, load_stmts, consume_stmts)` where:
-/// - `addr_stmts` contains pure address arithmetic independent of the weight buffer parameter(s),
-/// - `load_stmts` contains only global memory reads from `w0_params`, and
-/// - `consume_stmts` decodes the loaded values and is 100% independent of `w0_params`.
-///
-/// Returns `None` if `consume_stmts` reads `w0_params` (e.g. data-dependent indirection) or if any load result
-/// is consumed inside `addr_stmts`/`load_stmts`.
+// Split one sibling-0 weight-staging statement list into (address, load, consume) stages where:
+// - address statements contain pure address arithmetic independent of the weight buffer parameter(s),
+// - load statements contain only global memory reads from `w0_params`, and
+// - consume statements decode the loaded values and are 100% independent of `w0_params`.
+// Returns `None` if consume reads `w0_params` or if any load result is consumed before decode.
 fn split_weight_loads(
     stmts: Vec<Statement>,
     w0_params: &[Local],

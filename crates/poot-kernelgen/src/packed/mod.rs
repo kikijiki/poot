@@ -24,8 +24,9 @@ pub use kernel::{
     PackedKernelOp, PackedKernelSpec, PackedRunSharing, packed_gemv_body_cost, packed_run_sharing,
 };
 pub(crate) use kernel::{
-    PackedSiblingPlan, PackedSiblingReader, packed_contraction, packed_contraction_with_gemv_opts,
-    packed_kernel, packed_sibling_gemv_body_cost, packed_value_bits,
+    PackedSiblingPlan, PackedSiblingReader, TiledPackedRun, packed_contraction,
+    packed_contraction_with_gemv_opts, packed_kernel, packed_sibling_gemv_body_cost,
+    packed_value_bits,
 };
 pub use q8_1::{
     PackedQ8_1Contraction, Q8_1Schedule, Q8_1Shape, QuantizeActivationQ8_1Spec, SiblingQ8_1Spec,

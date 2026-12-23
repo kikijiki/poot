@@ -560,7 +560,7 @@ pub const PACKED_TILED_CHUNK_WORK: u64 = 8_000_000_000;
 /// Calibration, Strix Halo behind RADV: cooperative-matrix `[1024, 2048] x [8192, 2048]^T` (`1.72e10` MACs)
 /// runs in `~2.2 ms` (`~7.8e12` MACs/s), so `1.28e11` MACs bounds a single cooperative-matrix dispatch to
 /// `~16-25 ms`, at least 60x below the `~1.5 s` RADV display-watchdog window while keeping `M=1024`
-/// `Q6_K:Indexed` and dense `Q8_0` contractions unsplit. Scalar `Schedule::RegisterTiled` contractions keep
+/// grouped `Q6_K` and dense `Q8_0` contractions unsplit. Scalar `Schedule::RegisterTiled` contractions keep
 /// [`PACKED_TILED_CHUNK_WORK`].
 pub const FRAGMENT_TILED_CHUNK_WORK: u64 = 128_000_000_000;
 

@@ -1338,6 +1338,7 @@ fn parse_tiled_candidate(
     eqn: &Eqn,
     backend: Backend,
     caps: &DeviceCaps,
+    predicted_narrow: &HashMap<ValueId, FragmentDtype>,
 ) -> Option<TiledCandidate> {
     let out_aval = g.aval(eqn.out);
     if out_aval.dtype != DType::F32 || out_aval.shape.len() < 2 {
@@ -1499,7 +1500,7 @@ fn parse_tiled_candidate(
     };
 
     let activation_stored = match act_aval.dtype {
-        DType::F32 => None,
+        DType::F32 => predicted_narrow.get(&activation).copied(),
         DType::F16 if caps.two_byte_floats.f16 => Some(FragmentDtype::F16),
         DType::BF16 if caps.two_byte_floats.bf16 => Some(FragmentDtype::Bf16),
         _ => return None,
@@ -1543,6 +1544,16 @@ fn single_tiled_plan(
         activation_stored: cand.activation_stored,
     };
     let tiling = RegisterTiling::tiling_of(shape, caps, feasibility)?;
+    if matches!(
+        tiling.schedule(),
+        poot_kernelgen::Schedule::FragmentTiled {
+            pipeline: poot_kernelgen::StagePipeline::DoubleAsync,
+            ..
+        }
+    ) {
+        // Never degrade a 2-stage cp.async DoubleAsync contraction down to Single-stage SiblingTiled.
+        return None;
+    }
     let (edge_m, edge_n) = tiling.output_tile();
     let base_tiles = cand
         .m
@@ -1685,11 +1696,13 @@ fn fuse_tiled_siblings(
     let n_eqns = g.eqns().len();
     let run_ids = contiguous_layer_runs(g);
     let feasibility = feedback_feasibility(feedback);
+    let predicted_narrow = super::narrow_storage::predicted_narrow_activations(g, caps);
 
     let mut buckets: HashMap<TiledBucketKey, Vec<TiledCandidate>> = HashMap::new();
     let mut bucket_order: Vec<TiledBucketKey> = Vec::new();
     for (idx, eqn) in g.eqns().iter().enumerate() {
-        let Some(cand) = parse_tiled_candidate(g, idx, eqn, backend, caps) else {
+        let Some(cand) = parse_tiled_candidate(g, idx, eqn, backend, caps, &predicted_narrow)
+        else {
             continue;
         };
         let key = TiledBucketKey {

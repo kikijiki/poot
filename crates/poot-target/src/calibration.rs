@@ -191,13 +191,12 @@ pub const STRIX_HALO_HSA_COST_RATIOS: CostRatios = CostRatios {
 ///
 /// The scalar tile ratios (`lds_read`, `staged_value`) and `direct_value` (`7.6`, measured behind RADV by
 /// POOT-1489) stay at [`PORTABLE_COST_RATIOS`] because POOT-1494 did not identify scalar staging behind RADV
-/// and dense `Q8_0:Blocks` (`[1024, 8192, 2048]`) already chooses within 1.2% of optimal (`2526 us` vs `2495 us`).
+/// and dense `Q8_0` (`Blocks`, `[1024, 8192, 2048]`) already chooses within 1.2% of optimal (`2526 us` vs `2495 us`).
 /// The grouped-fragment round cost (`519.0`) and grouping scan step cost (`2.37`) are fitted by relative least
-/// squares on live Strix Halo raw Vulkan (`poot-vulkan-device` `vulkan_calibrate_radv_fragment_tiled_d32_vs_d64`,
-/// `F16` narrowed/stored activation): dense `Q8_0:Blocks` sets the unit `a = 2.960e-3 us/(FMA issue * K)`,
-/// `expert_group` over `256` experts and `8192` routed rows measures `229.6 us / 32768 steps = 0.00701 us/step`
-/// (`2.37` FMA issues), and grouped `Q6_K:Indexed` `d64` (`fragment_tiled2x4x1x2r4d64`) beats `d32`
-/// (`fragment_tiled2x4x1x4r4d32`) on both `[8192, 512, 2048]` (`2616.5 us` vs `3401.6 us`, 1.30x) and
+/// squares on live Strix Halo raw Vulkan (`F16` narrowed/stored activation): dense `Q8_0` (`Blocks`) sets the
+/// unit `a = 2.960e-3 us/(FMA issue * K)`, `expert_group` over `256` experts and `8192` routed rows measures
+/// `229.6 us / 32768 steps = 0.00701 us/step` (`2.37` FMA issues), and grouped `Q6_K` (`Indexed`) depth `64`
+/// beats depth `32` on both `[8192, 512, 2048]` (`2616.5 us` vs `3401.6 us`, 1.30x) and
 /// `[8192, 2048, 512]` (`2840.4 us` vs `3890.2 us`, 1.37x).
 pub const STRIX_HALO_VULKAN_COST_RATIOS: CostRatios = CostRatios {
     lds_read: PORTABLE_COST_RATIOS.lds_read,
