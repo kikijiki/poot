@@ -522,6 +522,7 @@ fn sc001_opaque_drain_aliases_lds_to_declared_footprint() {
                 m_rows: m,
                 ns: sib_ns.clone(),
                 epilogues: vec![None, None],
+                combined: None,
                 precision: OperandPrecision::Narrow(FragmentDtype::F16),
                 activation_stored: None,
                 grid: sib_grid,
@@ -876,6 +877,7 @@ fn sc002_opaque_per_fragment_drain_interp_and_spirv_val() {
             m_rows: m,
             ns: ns.clone(),
             epilogues: vec![None; ns.len()],
+            combined: None,
             precision: OperandPrecision::Narrow(FragmentDtype::F16),
             activation_stored: None,
             grid: [(tiles * tiling.workgroup_lanes()) as u32, 1, 1],
@@ -922,6 +924,7 @@ fn sc002_opaque_per_fragment_drain_interp_and_spirv_val() {
                     }
                     expected.push(host_matmul_nk_f16(m, n_s, k, &act, &deq));
                 }
+                SiblingTiledWeights::PackedIndexed { .. } => unreachable!(),
             }
         }
         args.push(InterpBuffer::from_u32s(&meta));
@@ -1437,6 +1440,7 @@ fn sc002_opaque_per_fragment_drain_vulkan_device() {
             m_rows: m,
             ns: ns.clone(),
             epilogues: vec![None; ns.len()],
+            combined: None,
             precision: OperandPrecision::Narrow(FragmentDtype::F16),
             activation_stored: None,
             grid,
@@ -1498,6 +1502,7 @@ fn sc002_opaque_per_fragment_drain_vulkan_device() {
                     }
                     expected.push(host_matmul_nk_f16(m, n_s, k, &act, &deq));
                 }
+                SiblingTiledWeights::PackedIndexed { .. } => unreachable!(),
             }
         }
         let m_buf = upload(

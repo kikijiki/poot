@@ -422,12 +422,16 @@ fn ptx_bf16() -> Target {
     Target::Gpu { backend, caps }
 }
 
-/// Every planned `PackedContraction` in `program`, as `(rows, activation_stored, is_fragment)`.
+/// Every planned `PackedContraction` or `PackedIndexed` `SiblingTiled` in `program`, as
+/// `(rows, activation_stored, is_fragment)`.
 fn packed_contraction_plans(
     program: &Program,
 ) -> Vec<(poot_kernelgen::PackedRows, Option<FragmentDtype>, bool)> {
     use crate::KernelChoice;
-    use poot_kernelgen::{ContractionSpec, KernelRequest, PackedContraction, Schedule};
+    use poot_kernelgen::{
+        ContractionSpec, KernelRequest, PackedContraction, PackedRows, Schedule, SiblingTiledSpec,
+        SiblingTiledWeights,
+    };
     program
         .planned()
         .filter_map(|(eqn, _)| match program.kernel_choice(eqn) {
@@ -440,6 +444,18 @@ fn packed_contraction_plans(
                 },
             ))) => Some((
                 *rows,
+                *activation_stored,
+                matches!(schedule, Schedule::FragmentTiled { .. }),
+            )),
+            KernelChoice::Generated(KernelRequest::Contraction(ContractionSpec::SiblingTiled(
+                SiblingTiledSpec {
+                    weights: SiblingTiledWeights::PackedIndexed { .. },
+                    schedule,
+                    activation_stored,
+                    ..
+                },
+            ))) => Some((
+                PackedRows::Indexed,
                 *activation_stored,
                 matches!(schedule, Schedule::FragmentTiled { .. }),
             )),
@@ -821,26 +837,54 @@ fn packed_indexed_activations_are_stored_narrow_when_native_two_byte_floats() {
 
     for format in [WeightFormat::Q8_0, WeightFormat::Q4_K] {
         let (g, inputs) = packed_indexed_graph(format, M);
-        for (label, target, expected_dtype, expected_frag) in [
-            ("rocm-bf16", rocm_bf16(), DType::BF16, FragmentDtype::Bf16),
-            ("rocm-f16", rocm_f16(), DType::F16, FragmentDtype::F16),
-            ("ptx-bf16", ptx_bf16(), DType::BF16, FragmentDtype::Bf16),
-            ("ptx-f16", ptx_f16(), DType::F16, FragmentDtype::F16),
+        for (label, target, expected_dtype, expected_frag, expected_gated_op, expected_plans) in [
+            (
+                "rocm-bf16",
+                rocm_bf16(),
+                DType::BF16,
+                FragmentDtype::Bf16,
+                "sibling_contraction",
+                2usize,
+            ),
+            (
+                "rocm-f16",
+                rocm_f16(),
+                DType::F16,
+                FragmentDtype::F16,
+                "sibling_contraction",
+                2usize,
+            ),
+            (
+                "ptx-bf16",
+                ptx_bf16(),
+                DType::BF16,
+                FragmentDtype::Bf16,
+                "contraction_epilogue",
+                3usize,
+            ),
+            (
+                "ptx-f16",
+                ptx_f16(),
+                DType::F16,
+                FragmentDtype::F16,
+                "contraction_epilogue",
+                3usize,
+            ),
         ] {
             let narrowed = compiled(&g, &target, MatmulPrecision::Narrow);
             assert_eq!(
                 narrow_values(&narrowed),
                 vec![
                     ("fused_row".to_string(), expected_dtype),
-                    ("contraction_epilogue".to_string(), expected_dtype),
+                    (expected_gated_op.to_string(), expected_dtype),
                 ],
-                "{format:?} {label}: norm and indexed packed epilogue are stored narrow"
+                "{format:?} {label}: norm and gated MoE intermediate are stored narrow"
             );
             let plans = packed_contraction_plans(&narrowed);
             assert_eq!(
                 plans.len(),
-                3,
-                "{format:?} {label}: gate, up, down indexed projections"
+                expected_plans,
+                "{format:?} {label}: expected {expected_plans} indexed plans"
             );
             for (rows, stored, is_fragment) in &plans {
                 assert_eq!(*rows, PackedRows::Indexed, "{format:?} {label}");
@@ -1012,12 +1056,12 @@ fn vulkan_f16_only_stores_f16_activations_and_refuses_bf16_narrow_storage() {
         narrow_values(&indexed_vk),
         vec![
             ("fused_row".to_string(), DType::F16),
-            ("contraction_epilogue".to_string(), DType::F16),
+            ("sibling_contraction".to_string(), DType::F16),
         ],
-        "Q6_K Indexed: Vulkan F16_ONLY narrows norm and gated epilogue to F16"
+        "Q6_K Indexed: Vulkan F16_ONLY narrows norm and combined gate+up sibling contraction to F16"
     );
     let idx_plans = packed_contraction_plans(&indexed_vk);
-    assert_eq!(idx_plans.len(), 3);
+    assert_eq!(idx_plans.len(), 2);
     for (rows, stored, is_frag) in idx_plans {
         assert_eq!(rows, PackedRows::Indexed);
         assert_eq!(stored, Some(FragmentDtype::F16));

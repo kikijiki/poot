@@ -37,8 +37,8 @@ use self::async_ring::{
     AsyncSlotCtx, emit_a_async_slots, emit_async_ring_pipeline, emit_b_async_slots,
 };
 pub(super) use layout::{
-    ColumnBlock, LaunchShape, StagedTile, aliases_scratch, async_copy_width, lds_bytes,
-    stages_evenly, workgroup_locals,
+    ColumnBlock, LaunchShape, StagedTile, aliases_scratch, async_copy_width, combined_lds_bytes,
+    combined_workgroup_locals, lds_bytes, stages_evenly, workgroup_locals,
 };
 pub(crate) use layout::{TiledExtents, TiledLaunch};
 use staging::stage_round;
@@ -969,7 +969,7 @@ pub(super) fn emit_run_slots(
 
 /// [`emit_run_slots`] with an optional compile-time `row_divisor` (`>= 1`): when `row_divisor > 1`,
 /// divides the resolved row index by `cu(row_divisor)` in `SETUP` before clamping to `max_source_row`.
-fn emit_run_slots_with_divisor(
+pub(super) fn emit_run_slots_with_divisor(
     setup: &mut Emit,
     lanes: LaneSlots,
     staged: StagedTile,

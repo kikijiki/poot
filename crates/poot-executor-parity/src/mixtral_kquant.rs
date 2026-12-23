@@ -674,6 +674,23 @@ fn assert_compiled_moe_path(
                 assert_eq!(*chosen_fmt, format, "{label}: wrong sibling format planned");
                 gemv_projections += *siblings;
             }
+            KernelChoice::Generated(KernelRequest::Contraction(ContractionSpec::SiblingTiled(
+                poot_kernelgen::SiblingTiledSpec {
+                    weights:
+                        poot_kernelgen::SiblingTiledWeights::PackedIndexed {
+                            format: chosen_fmt, ..
+                        },
+                    schedule: Schedule::RegisterTiled { .. } | Schedule::FragmentTiled { .. },
+                    ns,
+                    ..
+                },
+            ))) => {
+                assert_eq!(
+                    *chosen_fmt, format,
+                    "{label}: wrong sibling tiled format planned"
+                );
+                tiled_projections += ns.len();
+            }
             _ => {}
         }
     }

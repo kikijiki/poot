@@ -1310,6 +1310,7 @@ pub(crate) fn run_passes(
                 backend,
                 caps,
                 options.register_feedback.as_ref(),
+                options.tiling_pin,
             )
         })?;
     }

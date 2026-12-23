@@ -2222,6 +2222,7 @@ fn packed_indexed_sibling_contraction_infer_checks_shapes_ids_and_precision() {
     let kind = SiblingKind::PackedIndexed {
         descriptors: vec![desc, desc],
         experts,
+        rows: crate::ExpertRows::PerRow,
     };
     let region = FusedRegion {
         n_inputs: 2,

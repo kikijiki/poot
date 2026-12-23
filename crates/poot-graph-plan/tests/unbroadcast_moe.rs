@@ -467,7 +467,7 @@ fn sc001_routed_moe_prefill_unbroadcasts_and_narrows_across_reshape() {
 
             let mut routed_gate_up_f16 = 0usize;
             for (eqn, _) in program.planned() {
-                let rows_mode = match &eqn.op {
+                let rows_and_count = match &eqn.op {
                     OpKind::PackedContraction {
                         rows: ContractionRows::Indexed { rows, .. },
                         ..
@@ -479,10 +479,17 @@ fn sc001_routed_moe_prefill_unbroadcasts_and_narrows_across_reshape() {
                                 ..
                             },
                         ..
-                    } => Some(*rows),
+                    } => Some((*rows, 1usize)),
+                    OpKind::SiblingContraction {
+                        kind:
+                            poot_graph_ir::SiblingKind::PackedIndexed {
+                                descriptors, rows, ..
+                            },
+                        ..
+                    } => Some((*rows, descriptors.len())),
                     _ => None,
                 };
-                if let Some(rows_mode) = rows_mode
+                if let Some((rows_mode, proj_count)) = rows_and_count
                     && rows_mode.row_divisor() == top_k
                 {
                     assert_eq!(
@@ -503,12 +510,31 @@ fn sc001_routed_moe_prefill_unbroadcasts_and_narrows_across_reshape() {
                                     schedule: Schedule::FragmentTiled { .. },
                                     ..
                                 })
-                            ))
+                                | ContractionSpec::SiblingTiled(poot_kernelgen::SiblingTiledSpec {
+                                    weights: poot_kernelgen::SiblingTiledWeights::PackedIndexed {
+                                        ..
+                                    },
+                                    activation_stored: Some(FragmentDtype::F16),
+                                    schedule: Schedule::FragmentTiled { .. },
+                                    ..
+                                })
+                            )) if match program.kernel_choice(eqn) {
+                                KernelChoice::Generated(KernelRequest::Contraction(
+                                    ContractionSpec::SiblingTiled(s),
+                                )) => matches!(
+                                    s.weights,
+                                    poot_kernelgen::SiblingTiledWeights::PackedIndexed {
+                                        act_row_divisor: d,
+                                        ..
+                                    } if d == top_k
+                                ),
+                                _ => true,
+                            }
                         ),
                         "{label} k={top_k}: routed gate/up must plan FragmentTiled with activation_stored=Some(F16), got {:?}",
                         program.kernel_choice(eqn)
                     );
-                    routed_gate_up_f16 += 1;
+                    routed_gate_up_f16 += proj_count;
                 }
             }
             assert_eq!(

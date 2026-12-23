@@ -1793,3 +1793,339 @@ fn packed_gemv_scalar_activation_merges_to_global_load_b128_on_gfx1151() {
         );
     }
 }
+
+/// POOT-1790 SC-001: grouped indexed MoE `SiblingTiled` (`Combined` in-register SwiGLU -> `F16` and
+/// `Separate` `gate + up`) over `Q6_K` (`M = 8192, K = 2048, N = 512, E = 256, act_row_divisor = 8`,
+/// `F16` `activation_stored`) spills zero VGPRs on `gfx1151`, fits within `<= 32,768` B LDS (`>= 2`
+/// WGs/CU on both `gfx1151` and `POOT-1780`-aliased `SpirvVulkan`), lowers to `v_wmma_f32_16x16x16_f16`,
+/// and validates cleanly through `SpirvVulkan` (`spirv-val`) and `Nvptx`; while an over-budget dual-accumulator
+/// `Combined` schedule (`2x4` waves with `2x4 + 2x4` fragments = `128` accumulator VGPRs + staging registers)
+/// is refused by `runs_over_combined` and spills VGPRs when compiled directly on `gfx1151`.
+#[test]
+fn the_grouped_indexed_sibling_tiled_schedules_spill_no_register_on_gfx1151() {
+    use std::num::NonZeroUsize;
+
+    use poot_codegen::compile as codegen_compile;
+    use poot_graph_ir::{ExpertGrouping, FragmentDtype, OperandPrecision};
+    use poot_kernel_ir::{BinOp, MathOp, Ty, UnOp};
+    use poot_quant::{PackedWeight, WeightFormat};
+    use poot_target::{FragmentLayout, LaneMap};
+    use poot_test_util::device_caps::{default_caps_for, vulkan_rdna3_igpu};
+
+    use crate::{
+        BodyLimits, BodyUse, ContractionSpec, Epilogue, EpilogueInput as In, EpilogueStep as Step,
+        Feasibility, FloatOp, FragmentTile, FusedScalarOp as Op, KernelRequest, RunLength,
+        Schedule, SiblingTiledSpec, SiblingTiledWeights, StagePipeline, StagedWeight, TileSize,
+        TiledRows, TiledShape,
+    };
+
+    let rocm_caps = gfx1151_caps();
+    let vk_caps = vulkan_rdna3_igpu();
+    let ptx_caps = default_caps_for(Backend::Nvptx);
+    let limits = BodyLimits {
+        max_instructions: NonZeroUsize::new(1 << 22).unwrap(),
+        max_locals: NonZeroUsize::new(1 << 18).unwrap(),
+    };
+
+    let m = 8192usize;
+    let k = 2048usize;
+    let n = 512usize;
+    let experts = 256usize;
+    let divisor = 8usize;
+    let format = WeightFormat::Q6_K;
+    let desc = PackedWeight::try_new(format, [n, k]).unwrap();
+    let slab_words: Vec<u32> = desc
+        .sources()
+        .into_iter()
+        .map(|role| (desc.slab_bytes(role) / 4) as u32)
+        .collect();
+
+    let swiglu_f16 = Epilogue {
+        dt: Ty::F32,
+        out_shape: vec![m, n],
+        leaves: Vec::new(),
+        steps: vec![
+            Step {
+                op: FloatOp::new(Op::Unary(UnOp::Neg)).unwrap(),
+                inputs: vec![In::Head],
+            },
+            Step {
+                op: FloatOp::new(Op::Math(MathOp::Exp)).unwrap(),
+                inputs: vec![In::Step(0)],
+            },
+            Step {
+                op: FloatOp::new(Op::Binary(BinOp::Add)).unwrap(),
+                inputs: vec![In::Step(1), In::Lit(1.0)],
+            },
+            Step {
+                op: FloatOp::new(Op::Binary(BinOp::Div)).unwrap(),
+                inputs: vec![In::Head, In::Step(2)],
+            },
+            Step {
+                op: FloatOp::new(Op::Binary(BinOp::Mul)).unwrap(),
+                inputs: vec![In::Step(3), In::Sibling(1)],
+            },
+            Step {
+                op: FloatOp::new(Op::Narrow(FragmentDtype::F16)).unwrap(),
+                inputs: vec![In::Step(4)],
+            },
+        ],
+        output: In::Step(5),
+    };
+
+    let shape = TiledShape {
+        blocks: 1,
+        m_per_block: m,
+        out_per_block: n,
+        k,
+        layout: WeightLayout::Nk,
+        rows: TiledRows::Grouped {
+            groups: experts + 1,
+            block: 32,
+        },
+        narrowed: Some(FragmentDtype::F16),
+        weight: StagedWeight::Packed(format),
+        activation_stored: Some(FragmentDtype::F16),
+    };
+
+    let chosen_rocm =
+        RegisterTiling::combined_sibling_tiling(shape, 2, &rocm_caps, Feasibility::Model)
+            .expect("ROCm combined sibling tiling");
+    let chosen_vk = RegisterTiling::combined_sibling_tiling(shape, 2, &vk_caps, Feasibility::Model)
+        .expect("Vulkan combined sibling tiling");
+    eprintln!(
+        "chosen combined tiling: rocm={:?}, vulkan={:?}",
+        chosen_rocm.schedule(),
+        chosen_vk.schedule()
+    );
+
+    let make_tiling = |owners: (u32, u32),
+                       frag: (u32, u32),
+                       depth: usize,
+                       layout: FragmentLayout|
+     -> RegisterTiling {
+        RegisterTiling::of(Schedule::FragmentTiled {
+            waves_m: TileSize::new(owners.0).unwrap(),
+            waves_n: TileSize::new(owners.1).unwrap(),
+            tile: FragmentTile {
+                dtype: FragmentDtype::F16,
+                layout,
+                rows: frag.0,
+                cols: frag.1,
+            },
+            run: RunLength::dividing(k),
+            depth: depth as u32,
+            pipeline: StagePipeline::Single,
+        })
+        .unwrap()
+    };
+
+    let build_meta = |edge_m: usize, total_tiles: usize| -> Vec<u32> {
+        let positions = ExpertGrouping {
+            rows: m,
+            experts,
+            block: edge_m,
+        }
+        .positions();
+        let mut meta = vec![
+            k as u32,
+            m as u32,
+            total_tiles as u32,
+            0,
+            total_tiles as u32,
+            positions as u32,
+            experts as u32,
+        ];
+        meta.extend_from_slice(&slab_words);
+        meta.extend_from_slice(&slab_words);
+        meta
+    };
+
+    // Candidate schedules on gfx1151:
+    // - Combined A1: 2x4 waves, 1x1 + 1x1 dual fragments, d=64 (16 acc VGPRs, 23,040 B LDS)
+    // - Combined A2: 2x4 waves, 1x2 + 1x2 dual fragments, d=32 (32 acc VGPRs, 23,040 B LDS)
+    // - Combined A3: 2x4 waves, 1x1 + 1x1 dual fragments, d=32 (16 acc VGPRs, 12,800 B LDS)
+    // - Separate B:  2x4 waves, 1x2 fragment,             d=64 (16 acc VGPRs, 23,040 B LDS)
+    let candidates = [
+        ("combined_2x2_1x1_d64", (2, 2), (1, 1), 64, true),
+        ("combined_2x4_1x1_d64", (2, 4), (1, 1), 64, true),
+        ("combined_4x2_1x1_d64", (4, 2), (1, 1), 64, true),
+        ("combined_2x4_1x2_d32", (2, 4), (1, 2), 32, true),
+        ("combined_2x4_1x1_d32", (2, 4), (1, 1), 32, true),
+        ("separate_2x4_1x2_d64", (2, 4), (1, 2), 64, false),
+    ];
+
+    for (label, owners, frag, depth, is_combined) in candidates {
+        let rocm_tiling = make_tiling(
+            owners,
+            frag,
+            depth,
+            FragmentLayout::Declared(LaneMap::Rdna3),
+        );
+        let (edge_m, edge_n) = rocm_tiling.output_tile();
+        let cand_shape = TiledShape {
+            rows: TiledRows::Grouped {
+                groups: experts + 1,
+                block: edge_m,
+            },
+            ..shape
+        };
+        if is_combined {
+            assert!(
+                rocm_tiling.runs_over_combined(cand_shape, 2, &rocm_caps),
+                "{label}: expected runs_over_combined=true on gfx1151"
+            );
+        } else {
+            assert!(
+                rocm_tiling.runs_over(cand_shape, &rocm_caps),
+                "{label}: expected runs_over=true on gfx1151"
+            );
+        }
+        let grid_m_tiles = ExpertGrouping {
+            rows: m,
+            experts,
+            block: edge_m,
+        }
+        .positions()
+            / edge_m;
+        let n_tiles = if is_combined {
+            n.div_ceil(edge_n)
+        } else {
+            2 * n.div_ceil(edge_n)
+        };
+        let total_tiles = grid_m_tiles * n_tiles;
+        let meta = build_meta(edge_m, total_tiles);
+
+        let build_req = |tiling: RegisterTiling| {
+            KernelRequest::Contraction(ContractionSpec::SiblingTiled(SiblingTiledSpec {
+                weights: SiblingTiledWeights::PackedIndexed {
+                    format,
+                    experts,
+                    act_row_divisor: divisor,
+                },
+                schedule: tiling.schedule(),
+                k,
+                m_rows: m,
+                ns: vec![n, n],
+                epilogues: if is_combined {
+                    Vec::new()
+                } else {
+                    vec![None, None]
+                },
+                combined: is_combined.then(|| swiglu_f16.clone()),
+                precision: OperandPrecision::Narrow(FragmentDtype::F16),
+                activation_stored: Some(FragmentDtype::F16),
+                grid: [(total_tiles * tiling.workgroup_lanes()) as u32, 1, 1],
+                meta: meta.clone(),
+            }))
+        };
+
+        // 1. ROCm gfx1151 HSACO audit: zero spilled VGPRs, <= 32,768 B LDS, WMMA instructions emitted.
+        let rocm_req = build_req(rocm_tiling);
+        let mut rocm_body = crate::generate(&rocm_req, &rocm_caps, &limits)
+            .unwrap_or_else(|e| panic!("{label} rocm generate: {e}"))
+            .body;
+        rocm_body.name = format!("poot1790_{label}_rocm");
+        let rocm_lds = BodyUse::measure(&rocm_body).unwrap().lds_bytes;
+        assert!(
+            rocm_lds <= 32_768,
+            "{label} rocm: expected <= 32,768 B LDS for >= 2 WG/CU co-residency, got {rocm_lds}"
+        );
+        if let Some(hsaco) = compiled_code_object(&rocm_body) {
+            if let Some((used_vgprs, spilled)) = vgprs(&hsaco) {
+                eprintln!(
+                    "{label} (gfx1151): {used_vgprs} VGPRs, {spilled} spilled, {rocm_lds} B LDS"
+                );
+                assert_eq!(
+                    spilled, 0,
+                    "{label}: spilled {spilled} VGPRs ({used_vgprs} VGPRs)"
+                );
+            }
+            if let Some(isa) = disassembly(&hsaco) {
+                let wmma_count = isa.matches("v_wmma_f32_16x16x16_f16").count();
+                assert!(
+                    wmma_count > 0,
+                    "{label}: expected v_wmma_f32_16x16x16_f16 in gfx1151 ISA:\n{isa}"
+                );
+            }
+        }
+
+        // 2. Vulkan SpirvVulkan (`spirv-val` + aliased Opaque <= 32,768 B LDS) & Nvptx codegen audit.
+        let vk_tiling = make_tiling(owners, frag, depth, FragmentLayout::Opaque);
+        let vk_req = build_req(vk_tiling);
+        let mut vk_body = crate::generate(&vk_req, &vk_caps, &limits)
+            .unwrap_or_else(|e| panic!("{label} vulkan generate: {e}"))
+            .body;
+        vk_body.name = format!("poot1790_{label}_vk");
+        let vk_lds = BodyUse::measure(&vk_body).unwrap().lds_bytes;
+        assert_eq!(
+            vk_lds, rocm_lds,
+            "{label} vulkan: POOT-1780 aliased Opaque drain must match ROCm LDS ({rocm_lds} B)"
+        );
+        let dir = std::env::temp_dir()
+            .join("poot-kernelgen-unit-test")
+            .join(&vk_body.name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spv_out = artifact_path(&dir, &vk_body.name, CodegenTarget::SpirvVulkan);
+        codegen_compile(&vk_body, CodegenTarget::SpirvVulkan, &spv_out)
+            .unwrap_or_else(|e| panic!("{label} SpirvVulkan compile/spirv-val failed: {e}"));
+
+        let ptx_req = build_req(vk_tiling);
+        let mut ptx_body = crate::generate(&ptx_req, &ptx_caps, &limits)
+            .unwrap_or_else(|e| panic!("{label} ptx generate: {e}"))
+            .body;
+        ptx_body.name = format!("poot1790_{label}_ptx");
+        let ptx_out = artifact_path(&dir, &ptx_body.name, CodegenTarget::Nvptx);
+        codegen_compile(&ptx_body, CodegenTarget::Nvptx, &ptx_out)
+            .unwrap_or_else(|e| panic!("{label} Nvptx compile failed: {e}"));
+    }
+
+    // 3. SC-001 mutation proof: an over-budget dual-accumulator Combined schedule (2x4 waves with
+    //    2x4 + 2x4 = 16 fragments/wave = 128 accumulator VGPRs + staging registers, still within
+    //    64 KiB LDS at d=16: 64*24*2 + 2*256*24*2 = 27,648 B) is refused by `runs_over_combined`,
+    //    and spills VGPRs when compiled directly on `gfx1151`.
+    let over_tiling = make_tiling((2, 4), (2, 4), 16, FragmentLayout::Declared(LaneMap::Rdna3));
+    assert!(
+        !over_tiling.runs_over_combined(shape, 2, &rocm_caps),
+        "over-budget 2x4x(2x4+2x4) Combined schedule must be refused by runs_over_combined"
+    );
+    let (over_m, over_n) = over_tiling.output_tile();
+    let over_grid_m = ExpertGrouping {
+        rows: m,
+        experts,
+        block: over_m,
+    }
+    .positions()
+        / over_m;
+    let over_tiles = over_grid_m * n.div_ceil(over_n);
+    let over_req = KernelRequest::Contraction(ContractionSpec::SiblingTiled(SiblingTiledSpec {
+        weights: SiblingTiledWeights::PackedIndexed {
+            format,
+            experts,
+            act_row_divisor: divisor,
+        },
+        schedule: over_tiling.schedule(),
+        k,
+        m_rows: m,
+        ns: vec![n, n],
+        epilogues: Vec::new(),
+        combined: Some(swiglu_f16),
+        precision: OperandPrecision::Narrow(FragmentDtype::F16),
+        activation_stored: Some(FragmentDtype::F16),
+        grid: [(over_tiles * over_tiling.workgroup_lanes()) as u32, 1, 1],
+        meta: build_meta(over_m, over_tiles),
+    }));
+    let mut over_body = crate::generate(&over_req, &rocm_caps, &limits)
+        .unwrap()
+        .body;
+    over_body.name = "poot1790_over_budget_combined_2x4_2x4_d16".to_string();
+    if let Some((used_vgprs, spilled)) = compiled_registers(&over_body) {
+        eprintln!(
+            "over_budget_combined_2x4_2x4_d16 (gfx1151): {used_vgprs} VGPRs, {spilled} spilled"
+        );
+        assert!(
+            spilled > 0,
+            "expected over-budget 2x4x(2x4+2x4) Combined Q6_K schedule to spill on gfx1151, got {used_vgprs} VGPRs, 0 spilled"
+        );
+    }
+}

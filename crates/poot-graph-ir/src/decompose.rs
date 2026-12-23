@@ -683,6 +683,7 @@ fn sibling_contraction(
             SiblingKind::PackedIndexed {
                 descriptors,
                 experts,
+                rows,
             } => {
                 let Some(&descriptor) = descriptors.get(s) else {
                     return Ok(None);
@@ -702,7 +703,10 @@ fn sibling_contraction(
                 let res = plan.equation(
                     OpKind::PackedContraction {
                         descriptor,
-                        rows: ContractionRows::per_row(*experts),
+                        rows: ContractionRows::Indexed {
+                            experts: *experts,
+                            rows: *rows,
+                        },
                         precision,
                     },
                     ops,

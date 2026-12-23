@@ -492,9 +492,9 @@ fn vulkan_narrow_f16_activation_storage_runs_and_matches_oracle_while_bf16_is_re
             narrow_stored_values(program),
             vec![
                 ("fused_row".to_string(), DType::F16),
-                ("contraction_epilogue".to_string(), DType::F16),
+                ("sibling_contraction".to_string(), DType::F16),
             ],
-            "grouped Indexed Q6_K: norm and gated epilogue must store F16 on raw Vulkan"
+            "grouped Indexed Q6_K: norm and combined gate+up sibling contraction must store F16 on raw Vulkan"
         );
         let indexed_plans: Vec<_> = program
             .planned()
@@ -506,10 +506,22 @@ fn vulkan_narrow_f16_activation_storage_runs_and_matches_oracle_while_bf16_is_re
                     spec.activation_stored,
                     matches!(spec.schedule, Schedule::FragmentTiled { .. }),
                 )),
+                KernelChoice::Generated(KernelRequest::Contraction(
+                    ContractionSpec::SiblingTiled(poot_kernelgen::SiblingTiledSpec {
+                        weights: poot_kernelgen::SiblingTiledWeights::PackedIndexed { .. },
+                        activation_stored,
+                        schedule,
+                        ..
+                    }),
+                )) => Some((
+                    PackedRows::Indexed,
+                    *activation_stored,
+                    matches!(schedule, Schedule::FragmentTiled { .. }),
+                )),
                 _ => None,
             })
             .collect();
-        assert_eq!(indexed_plans.len(), 3);
+        assert_eq!(indexed_plans.len(), 2);
         for (rows, stored, is_frag) in indexed_plans {
             assert_eq!(rows, PackedRows::Indexed);
             assert_eq!(stored, Some(FragmentDtype::F16));

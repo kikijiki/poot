@@ -1067,7 +1067,7 @@ impl RegisterTiling {
             .into_iter()
             .filter_map(|tiling| {
                 let (edge_m, edge_n) = tiling.output_tile();
-                let m_tiles = shape.m_per_block.div_ceil(edge_m);
+                let m_tiles = shape.working_row_tiles(edge_m);
                 let total_n_tiles = ns
                     .iter()
                     .try_fold(0usize, |acc, &n_s| acc.checked_add(n_s.div_ceil(edge_n)))?;
@@ -1120,6 +1120,259 @@ impl RegisterTiling {
         let tile_cost = ContractionCost::tiled_for_tiles(self, shape, total_tiles, caps);
         let one_wave_cost = ContractionCost::tiled_for_tiles(self, shape, 1, caps);
         tile_cost + 0.01 * one_wave_cost
+    }
+
+    /// CU-wave-quantized modelled time of launching `total_tiles` workgroups of a co-located `Combined`
+    /// tiled sibling contraction (`siblings` equal-`N` siblings) under `self` on `caps`.
+    pub fn combined_tiled_wave_cost(
+        self,
+        shape: TiledShape,
+        siblings: usize,
+        total_tiles: usize,
+        caps: &poot_target::DeviceCaps,
+    ) -> f64 {
+        let tile_cost =
+            ContractionCost::combined_tiled_for_tiles(self, shape, siblings, total_tiles, caps);
+        let one_wave_cost =
+            ContractionCost::combined_tiled_for_tiles(self, shape, siblings, 1, caps);
+        tile_cost + 0.01 * one_wave_cost
+    }
+
+    /// Whether `caps` runs `self` over `shape` as a co-located `Combined` tiled sibling contraction of
+    /// `siblings` equal-`N` accumulators under the register model (`Bound::HeldShare`) and LDS cap.
+    pub fn runs_over_combined(
+        self,
+        shape: TiledShape,
+        siblings: usize,
+        caps: &poot_target::DeviceCaps,
+    ) -> bool {
+        if !(poot_graph_ir::MIN_SIBLINGS..=poot_graph_ir::MAX_SIBLINGS).contains(&siblings)
+            || matches!(self.pipeline, StagePipeline::DoubleAsync)
+        {
+            return false;
+        }
+        let mut sibling_caps = *caps;
+        sibling_caps.async_global_to_lds = false;
+        let Some(runs) = RunRegisters::of(shape, self.run) else {
+            return false;
+        };
+        self.runs_on_combined(shape, siblings, &sibling_caps, runs, Bound::HeldShare)
+            && shape.admits_tile_rows(self.output_tile().0)
+    }
+
+    /// Choose the cheapest single-stage [`RegisterTiling`] for a co-located `Combined` [`SiblingTiledSpec`]
+    /// over `siblings` (`2..=8`) equal-`N` siblings (`shape.out_per_block == N`), enforcing multi-accumulator
+    /// register and multi-`B`-tile LDS bounds and respecting `feasibility` (including compiled `RegisterFeedback`).
+    pub fn combined_sibling_tiling(
+        shape: TiledShape,
+        siblings: usize,
+        caps: &poot_target::DeviceCaps,
+        feasibility: Feasibility<'_>,
+    ) -> Option<Self> {
+        if !(poot_graph_ir::MIN_SIBLINGS..=poot_graph_ir::MAX_SIBLINGS).contains(&siblings)
+            || shape.out_per_block == 0
+        {
+            return None;
+        }
+        let mut sibling_caps = *caps;
+        sibling_caps.async_global_to_lds = false;
+        let bound = match feasibility {
+            Feasibility::Model => Bound::HeldShare,
+            Feasibility::Compiled(_) => Bound::Lane,
+        };
+        let launch = sibling_caps.gemm_launch();
+        let run = RunLength::dividing(shape.k);
+        let runs = RunRegisters::of(shape, run)?;
+        let narrowed = shape.narrowed.is_some();
+
+        let mut candidates: Vec<Self> = Vec::new();
+        if !narrowed {
+            for lanes in [launch.register_lane_edge, launch.register_lane_edge_wide] {
+                for rows in LANE_ROWS {
+                    for cols in LANE_COLS {
+                        let tiling = Self::scalar(
+                            TileSize(lanes),
+                            LaneRows(rows),
+                            MicroCols::new(cols),
+                            run,
+                        );
+                        if tiling.runs_on_combined(shape, siblings, &sibling_caps, runs, bound)
+                            && shape.admits_tile_rows(tiling.output_tile().0)
+                        {
+                            candidates.push(tiling);
+                        }
+                    }
+                }
+            }
+        } else if let Some((dtype, (layout, waves))) = shape
+            .narrowed
+            .and_then(|dt| Some((dt, Self::fragment_config(dt, &sibling_caps)?)))
+        {
+            let fill_wgs = sibling_caps.gemm_launch().fill_workgroups_per_unit.max(1) as usize;
+            let per_cu_lds = sibling_caps
+                .lds_bytes_per_compute_unit
+                .known()
+                .unwrap_or(u64::from(sibling_caps.lds_bytes)) as usize;
+            let co_resident_lds = per_cu_lds / fill_wgs;
+
+            for (waves_m, waves_n) in WAVE_GRIDS {
+                if waves_m * waves_n > waves {
+                    continue;
+                }
+                for rows in WAVE_FRAGMENTS {
+                    for cols in WAVE_FRAGMENTS {
+                        let base = Self {
+                            owners_m: TileSize(waves_m),
+                            owners_n: TileSize(waves_n),
+                            micro: MicroTile::Fragment(FragmentTile {
+                                dtype,
+                                layout,
+                                rows,
+                                cols,
+                            }),
+                            run,
+                            depth: FRAGMENT_DEPTHS[0],
+                            pipeline: StagePipeline::Single,
+                        };
+                        if !shape.admits_tile_rows(base.output_tile().0) {
+                            continue;
+                        }
+                        match bound {
+                            Bound::HeldShare => {
+                                let mut deepest: Option<Self> = None;
+                                for &depth in Self::whole_request_depths(shape).iter().rev() {
+                                    let cand = Self { depth, ..base };
+                                    if cand.runs_on_combined(
+                                        shape,
+                                        siblings,
+                                        &sibling_caps,
+                                        runs,
+                                        Bound::HeldShare,
+                                    ) {
+                                        deepest = Some(cand);
+                                        break;
+                                    }
+                                }
+                                if let Some(d_tiling) = deepest {
+                                    candidates.push(d_tiling);
+                                    let wg_lds = tiled::combined_lds_bytes(
+                                        d_tiling.launch_shape(sibling_caps.lds_bytes as usize),
+                                        siblings,
+                                    );
+                                    if wg_lds > co_resident_lds {
+                                        for &depth in Self::whole_request_depths(shape).iter().rev()
+                                        {
+                                            if depth >= d_tiling.depth {
+                                                continue;
+                                            }
+                                            let alt = Self { depth, ..d_tiling };
+                                            let alt_lds = tiled::combined_lds_bytes(
+                                                alt.launch_shape(sibling_caps.lds_bytes as usize),
+                                                siblings,
+                                            );
+                                            if alt_lds <= co_resident_lds
+                                                && alt.runs_on_combined(
+                                                    shape,
+                                                    siblings,
+                                                    &sibling_caps,
+                                                    runs,
+                                                    Bound::HeldShare,
+                                                )
+                                            {
+                                                candidates.push(alt);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Bound::Lane => {
+                                for &depth in Self::whole_request_depths(shape).iter().rev() {
+                                    let cand = Self { depth, ..base };
+                                    if cand.runs_on_combined(
+                                        shape,
+                                        siblings,
+                                        &sibling_caps,
+                                        runs,
+                                        Bound::Lane,
+                                    ) {
+                                        candidates.push(cand);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if candidates.is_empty() {
+                for (waves_m, waves_n) in WAVE_GRIDS {
+                    if waves_m * waves_n > waves {
+                        continue;
+                    }
+                    for rows in WAVE_FRAGMENTS {
+                        for cols in WAVE_FRAGMENTS {
+                            let cand = Self {
+                                owners_m: TileSize(waves_m),
+                                owners_n: TileSize(waves_n),
+                                micro: MicroTile::Fragment(FragmentTile {
+                                    dtype,
+                                    layout,
+                                    rows,
+                                    cols,
+                                }),
+                                run,
+                                depth: FRAGMENT_LANES / 2,
+                                pipeline: StagePipeline::Single,
+                            };
+                            if shape.admits_tile_rows(cand.output_tile().0)
+                                && cand.runs_on_combined(
+                                    shape,
+                                    siblings,
+                                    &sibling_caps,
+                                    runs,
+                                    bound,
+                                )
+                            {
+                                candidates.push(cand);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<(f64, Self)> = candidates
+            .into_iter()
+            .filter_map(|tiling| {
+                let (edge_m, edge_n) = tiling.output_tile();
+                let m_tiles = shape.working_row_tiles(edge_m);
+                let n_tiles = shape.out_per_block.div_ceil(edge_n);
+                let total_tiles = shape.blocks.checked_mul(m_tiles)?.checked_mul(n_tiles)?;
+                let cost = ContractionCost::combined_tiled_for_tiles(
+                    tiling,
+                    shape,
+                    siblings,
+                    total_tiles,
+                    &sibling_caps,
+                );
+                Some((cost, tiling))
+            })
+            .collect();
+        ranked.sort_by(|(a_cost, a), (b_cost, b)| {
+            same_cost(*a_cost, *b_cost)
+                .then(b.depth().cmp(&a.depth()))
+                .then(b.outputs_per_tile().cmp(&a.outputs_per_tile()))
+        });
+        match feasibility {
+            Feasibility::Model => ranked.into_iter().next().map(|(_, t)| t),
+            Feasibility::Compiled(check) => ranked
+                .into_iter()
+                .find(|&(_, tiling)| {
+                    probe::combined_sibling_probe_body(shape, tiling, siblings, &sibling_caps)
+                        .is_ok_and(|body| check.holds(&body))
+                })
+                .map(|(_, t)| t),
+        }
     }
 
     /// The schedule of a contraction (POOT-1505): the cheapest, by the
@@ -1338,6 +1591,58 @@ impl RegisterTiling {
             lane_runs(cols) * runs.weight
         };
         self.accumulator_registers() + act_regs + wt_regs
+    }
+
+    pub(crate) fn combined_accumulator_registers(self, siblings: usize) -> u32 {
+        (siblings as u32).saturating_mul(self.accumulator_registers())
+    }
+
+    fn combined_loop_registers(self, runs: RunRegisters, siblings: usize) -> u32 {
+        let lanes = self.workgroup_lanes();
+        let (rows, cols) = self.output_tile();
+        let run = self.run.get() as usize;
+        let lane_runs = |extent: usize| (extent * self.depth).div_ceil(lanes).div_ceil(run) as u32;
+        let act_regs = lane_runs(rows).saturating_mul(runs.activation);
+        let wt_regs = (siblings as u32)
+            .saturating_mul(lane_runs(cols))
+            .saturating_mul(runs.weight);
+        self.combined_accumulator_registers(siblings)
+            .saturating_add(act_regs)
+            .saturating_add(wt_regs)
+    }
+
+    fn runs_on_combined(
+        self,
+        shape: TiledShape,
+        siblings: usize,
+        caps: &poot_target::DeviceCaps,
+        runs: RunRegisters,
+        bound: Bound,
+    ) -> bool {
+        if matches!(self.pipeline, StagePipeline::DoubleAsync) || shape.layout != WeightLayout::Nk {
+            return false;
+        }
+        let lane_count = self.workgroup_lanes();
+        let budget = caps.gemm_launch().register_budget;
+        let launch = self.launch_shape(caps.lds_bytes as usize);
+        let lds_cap = caps.lds_bytes as usize;
+        u32::try_from(lane_count).is_ok_and(|lanes| match bound {
+            Bound::HeldShare => {
+                self.combined_accumulator_registers(siblings) <= budget.accumulators(lanes)
+                    && self.combined_loop_registers(runs, siblings) <= budget.loop_registers(lanes)
+            }
+            Bound::Lane => {
+                self.combined_loop_registers(runs, siblings) <= budget.lane_registers(lanes)
+            }
+        }) && lane_count <= caps.max_workgroup_invocations as usize
+            && lane_count <= caps.max_workgroup_size[0] as usize
+            && tiled::combined_lds_bytes(launch, siblings) <= lds_cap
+            && tiled::stages_evenly(
+                launch,
+                self.run.get() as usize,
+                shape.layout,
+                shape.out_per_block,
+            )
     }
 
     /// Whether `caps` runs this tiling over `shape`: its workgroup fits, a lane's accumulators fit its register

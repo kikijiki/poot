@@ -386,6 +386,53 @@ impl PackedSiblingPlan {
         }
     }
 
+    /// Emit a tiled weight run reading from `source_params` relative to per-source expert slab word
+    /// offsets `slab_words` (with proven bit alignments `slab_align_bits`, defaulting to `32`).
+    pub(crate) fn emit_tiled_indexed_run(
+        &self,
+        e: &mut Emit,
+        source_params: &[Local],
+        slab_words: &[Local],
+        slab_align_bits: &[u32],
+        run: TiledPackedRun,
+    ) -> Vec<Local> {
+        match self {
+            Self::Blocks(plan) => {
+                let align = slab_align_bits.first().copied().unwrap_or(32);
+                plan.emit_run(
+                    e,
+                    Source::in_slab(source_params[0], slab_words[0], align),
+                    run.row,
+                    run.k0,
+                    run.count,
+                    run.k,
+                )
+            }
+            Self::Planar(plan) => {
+                let sources: Vec<Source> = source_params
+                    .iter()
+                    .zip(slab_words)
+                    .enumerate()
+                    .map(|(i, (&words, &slab))| {
+                        let align = slab_align_bits.get(i).copied().unwrap_or(32);
+                        Source::in_slab(words, slab, align)
+                    })
+                    .collect();
+                plan.emit_run(
+                    e,
+                    PlanarRow {
+                        src: &sources,
+                        o: run.row,
+                        k_total: run.k,
+                        out_total: run.weight_rows,
+                    },
+                    run.k0,
+                    run.count,
+                )
+            }
+        }
+    }
+
     /// Resolve per-lane expert selection once before the `K` loop for an indexed packed sibling
     /// contraction, returning `(m, poison, readers)` with all `siblings` sharing the hoisted
     /// within-expert rows, `N`, and per-source slab word offsets.

@@ -235,23 +235,28 @@ pub(super) fn predicted_narrow_activations(
 fn narrowing_dtype(g: &Graph, readers: &[(usize, usize)]) -> Option<DType> {
     let mut dtypes = readers.iter().map(|&(e, position)| {
         let op = &g.eqns()[e].op;
-        let contraction = matches!(
-            op,
+        let contraction = match op {
             OpKind::DenseContraction { .. }
-                | OpKind::GroupedDenseContraction { .. }
-                | OpKind::PackedContraction { .. }
-                | OpKind::ContractionEpilogue {
-                    head: ContractionHead::Dense { .. } | ContractionHead::Packed { .. },
-                    prologue: None,
-                    ..
-                }
-                | OpKind::SiblingContraction {
-                    kind: SiblingKind::Dense { .. } | SiblingKind::Packed { .. },
-                    prologue: None,
-                    output: SiblingOutput::Separate { .. },
-                    ..
-                }
-        );
+            | OpKind::GroupedDenseContraction { .. }
+            | OpKind::PackedContraction { .. }
+            | OpKind::ContractionEpilogue {
+                head: ContractionHead::Dense { .. } | ContractionHead::Packed { .. },
+                prologue: None,
+                ..
+            }
+            | OpKind::SiblingContraction {
+                kind: SiblingKind::Dense { .. } | SiblingKind::Packed { .. },
+                prologue: None,
+                output: SiblingOutput::Separate { .. },
+                ..
+            } => true,
+            OpKind::SiblingContraction {
+                kind: SiblingKind::PackedIndexed { rows, .. },
+                prologue: None,
+                ..
+            } if rows.grouped_block().is_some() => true,
+            _ => false,
+        };
         (contraction && position == 0)
             .then(|| op.operand_precision()?.stored_activation())
             .flatten()
@@ -260,37 +265,66 @@ fn narrowing_dtype(g: &Graph, readers: &[(usize, usize)]) -> Option<DType> {
     dtypes.all(|dtype| dtype == Some(first)).then_some(first)
 }
 
-/// Rewrite sibling `sibling` of a `Separate` `SiblingContraction` (`prologue: None`) so its epilogue
-/// stores narrowed `dtype`. Returns `None` if `op` is not such a sibling contraction or that sibling's
+/// Rewrite sibling `sibling` of a `Separate` `SiblingContraction` (`prologue: None`) or output `0`
+/// of a grouped `PackedIndexed` `Combined` `SiblingContraction` (`prologue: None`) so its epilogue
+/// stores narrowed `dtype`. Returns `None` if `op` is not such a sibling contraction or that output's
 /// epilogue already narrows or packs its output.
 fn narrowing_sibling_output(op: &OpKind, sibling: usize, dtype: DType) -> Option<OpKind> {
     let OpKind::SiblingContraction {
-        kind: kind @ (SiblingKind::Dense { .. } | SiblingKind::Packed { .. }),
+        kind,
         prologue: None,
-        output: SiblingOutput::Separate { epilogues },
+        output,
         precision,
     } = op
     else {
         return None;
     };
-    let slot = epilogues.get(sibling)?;
-    let new_region = match slot {
-        None => ContractionHead::identity_epilogue().narrowing_output(dtype),
-        Some(region) if region.narrowed_output().is_none() && region.pack.is_empty() => {
-            region.clone().narrowing_output(dtype)
+    let is_grouped_indexed = matches!(
+        kind,
+        SiblingKind::PackedIndexed { rows, .. } if rows.grouped_block().is_some()
+    );
+    match output {
+        SiblingOutput::Separate { epilogues }
+            if matches!(kind, SiblingKind::Dense { .. } | SiblingKind::Packed { .. })
+                || is_grouped_indexed =>
+        {
+            let slot = epilogues.get(sibling)?;
+            let new_region = match slot {
+                None => ContractionHead::identity_epilogue().narrowing_output(dtype),
+                Some(region) if region.narrowed_output().is_none() && region.pack.is_empty() => {
+                    region.clone().narrowing_output(dtype)
+                }
+                Some(_) => return None,
+            };
+            let mut new_epilogues = epilogues.clone();
+            new_epilogues[sibling] = Some(new_region);
+            Some(OpKind::SiblingContraction {
+                kind: kind.clone(),
+                prologue: None,
+                output: SiblingOutput::Separate {
+                    epilogues: new_epilogues,
+                },
+                precision: *precision,
+            })
         }
-        Some(_) => return None,
-    };
-    let mut new_epilogues = epilogues.clone();
-    new_epilogues[sibling] = Some(new_region);
-    Some(OpKind::SiblingContraction {
-        kind: kind.clone(),
-        prologue: None,
-        output: SiblingOutput::Separate {
-            epilogues: new_epilogues,
-        },
-        precision: *precision,
-    })
+        SiblingOutput::Combined { siblings, region }
+            if sibling == 0
+                && is_grouped_indexed
+                && region.narrowed_output().is_none()
+                && region.pack.is_empty() =>
+        {
+            Some(OpKind::SiblingContraction {
+                kind: kind.clone(),
+                prologue: None,
+                output: SiblingOutput::Combined {
+                    siblings: *siblings,
+                    region: region.clone().narrowing_output(dtype),
+                },
+                precision: *precision,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The producer `op` with its result narrowed to `dtype` by a final `Cast`: a pointwise, row or epilogue region

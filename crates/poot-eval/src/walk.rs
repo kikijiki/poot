@@ -279,25 +279,33 @@ fn side_output_definition(g: &Graph, eqn: &Eqn) -> Option<Eqn> {
                     poot_graph_ir::SiblingKind::PackedIndexed {
                         descriptors,
                         experts,
+                        rows,
                     },
                     None,
                     None,
                 ) => OpKind::PackedContraction {
                     descriptor: *descriptors.get(sibling)?,
-                    rows: poot_graph_ir::ContractionRows::per_row(*experts),
+                    rows: poot_graph_ir::ContractionRows::Indexed {
+                        experts: *experts,
+                        rows: *rows,
+                    },
                     precision: *precision,
                 },
                 (
                     poot_graph_ir::SiblingKind::PackedIndexed {
                         descriptors,
                         experts,
+                        rows,
                     },
                     None,
                     Some(pro),
                 ) => OpKind::ContractionEpilogue {
                     head: poot_graph_ir::ContractionHead::Packed {
                         descriptor: *descriptors.get(sibling)?,
-                        rows: poot_graph_ir::ContractionRows::per_row(*experts),
+                        rows: poot_graph_ir::ContractionRows::Indexed {
+                            experts: *experts,
+                            rows: *rows,
+                        },
                         precision: *precision,
                     },
                     prologue: Some(pro.clone()),
@@ -307,13 +315,17 @@ fn side_output_definition(g: &Graph, eqn: &Eqn) -> Option<Eqn> {
                     poot_graph_ir::SiblingKind::PackedIndexed {
                         descriptors,
                         experts,
+                        rows,
                     },
                     Some(region),
                     pro,
                 ) => OpKind::ContractionEpilogue {
                     head: poot_graph_ir::ContractionHead::Packed {
                         descriptor: *descriptors.get(sibling)?,
-                        rows: poot_graph_ir::ContractionRows::per_row(*experts),
+                        rows: poot_graph_ir::ContractionRows::Indexed {
+                            experts: *experts,
+                            rows: *rows,
+                        },
                         precision: *precision,
                     },
                     prologue: pro.clone(),

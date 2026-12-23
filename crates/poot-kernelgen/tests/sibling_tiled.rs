@@ -19,7 +19,7 @@ use poot_codegen::{
     CodegenTarget, artifact_path, compile as codegen_compile, compile_kernel, kernel_handle,
 };
 use poot_eval::round_to_fragment;
-use poot_graph_ir::{FragmentDtype, OperandPrecision};
+use poot_graph_ir::{ExpertGrouping, FragmentDtype, OperandPrecision};
 use poot_kernel_ir::interp::{Buffer as InterpBuffer, run as interp_run};
 use poot_kernel_ir::{BinOp, Body, MathOp, Ty, UnOp};
 use poot_kernelgen::{
@@ -270,6 +270,13 @@ fn host_sibling_ref(
 fn assert_tier2_close(label: &str, got: &[f32], want: &[f32], abs_tol: f32, rel_tol: f32) {
     assert_eq!(got.len(), want.len(), "{label}: length mismatch");
     for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+        if w.is_nan() {
+            assert!(
+                g.is_nan(),
+                "{label}[{i}]: expected NaN on invalid expert row, got {g}"
+            );
+            continue;
+        }
         assert!(g.is_finite(), "{label}[{i}]: non-finite got={g}");
         let diff = (g - w).abs();
         let bound = abs_tol + rel_tol * w.abs();
@@ -277,6 +284,403 @@ fn assert_tier2_close(label: &str, got: &[f32], want: &[f32], abs_tol: f32, rel_
             diff <= bound,
             "{label}[{i}]: got={g} want={w} diff={diff} > bound={bound}"
         );
+    }
+}
+
+fn build_expert_grouping_words(ids: &[i32], experts: usize, block: usize) -> Vec<u32> {
+    let rows = ids.len();
+    let layout = ExpertGrouping {
+        rows,
+        experts,
+        block,
+    };
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); experts + 1];
+    for (r, &id) in ids.iter().enumerate() {
+        let b = if id >= 0 && (id as usize) < experts {
+            id as usize
+        } else {
+            experts
+        };
+        buckets[b].push(r as u32);
+    }
+    let sentinel = rows as u32;
+    let mut positions = Vec::with_capacity(layout.positions());
+    let mut tile_buckets = Vec::with_capacity(layout.tiles());
+    for (b, bucket_rows) in buckets.into_iter().enumerate() {
+        if bucket_rows.is_empty() {
+            continue;
+        }
+        let tiles_needed = bucket_rows.len().div_ceil(block);
+        positions.extend_from_slice(&bucket_rows);
+        positions.resize(
+            positions.len() + tiles_needed * block - bucket_rows.len(),
+            sentinel,
+        );
+        tile_buckets.resize(tile_buckets.len() + tiles_needed, b as u32);
+    }
+    assert!(positions.len() <= layout.positions());
+    positions.resize(layout.positions(), sentinel);
+    tile_buckets.resize(layout.tiles(), experts as u32);
+    positions.extend(tile_buckets);
+    positions
+}
+
+fn combined_swiglu_epilogue(m: usize, n: usize, store: Option<FragmentDtype>) -> Epilogue {
+    let mut steps = vec![
+        EpilogueStep {
+            op: FloatOp::new(FusedScalarOp::Unary(UnOp::Neg)).unwrap(),
+            inputs: vec![EpilogueInput::Head],
+        },
+        EpilogueStep {
+            op: FloatOp::new(FusedScalarOp::Math(MathOp::Exp)).unwrap(),
+            inputs: vec![EpilogueInput::Step(0)],
+        },
+        EpilogueStep {
+            op: FloatOp::new(FusedScalarOp::Binary(BinOp::Add)).unwrap(),
+            inputs: vec![EpilogueInput::Step(1), EpilogueInput::Lit(1.0)],
+        },
+        EpilogueStep {
+            op: FloatOp::new(FusedScalarOp::Binary(BinOp::Div)).unwrap(),
+            inputs: vec![EpilogueInput::Head, EpilogueInput::Step(2)],
+        },
+        EpilogueStep {
+            op: FloatOp::new(FusedScalarOp::Binary(BinOp::Mul)).unwrap(),
+            inputs: vec![EpilogueInput::Step(3), EpilogueInput::Sibling(1)],
+        },
+    ];
+    let output = if let Some(dt) = store {
+        steps.push(EpilogueStep {
+            op: FloatOp::new(FusedScalarOp::Narrow(dt)).unwrap(),
+            inputs: vec![EpilogueInput::Step(4)],
+        });
+        EpilogueInput::Step(5)
+    } else {
+        EpilogueInput::Step(4)
+    };
+    Epilogue {
+        dt: Ty::F32,
+        out_shape: vec![m, n],
+        leaves: Vec::new(),
+        steps,
+        output,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "grouped indexed test fixture helper takes explicit dimensions and precision knobs"
+)]
+fn build_packed_indexed_fixture(
+    caps: &DeviceCaps,
+    tokens: usize,
+    divisor: usize,
+    experts: usize,
+    k: usize,
+    ns: &[usize],
+    format: WeightFormat,
+    precision: OperandPrecision,
+    act_stored: Option<FragmentDtype>,
+    combined_store: Option<Option<FragmentDtype>>,
+    force_scalar: bool,
+) -> Fixture {
+    let m = tokens * divisor;
+    let is_combined = combined_store.is_some();
+    let narrowed = if force_scalar {
+        None
+    } else {
+        precision.fragment_dtype()
+    };
+    let tiling = if is_combined {
+        assert_eq!(ns.len(), 2);
+        assert_eq!(ns[0], ns[1]);
+        [32usize, 16, 64, 8]
+            .into_iter()
+            .find_map(|block| {
+                let probe_shape = TiledShape {
+                    blocks: 1,
+                    m_per_block: m,
+                    out_per_block: ns[0],
+                    k,
+                    layout: WeightLayout::Nk,
+                    rows: TiledRows::Grouped {
+                        groups: experts + 1,
+                        block,
+                    },
+                    narrowed,
+                    weight: StagedWeight::Packed(format),
+                    activation_stored: act_stored,
+                };
+                RegisterTiling::combined_sibling_tiling(probe_shape, 2, caps, Feasibility::Model)
+            })
+            .expect("combined_sibling_tiling must exist")
+    } else {
+        [32usize, 16, 64, 8]
+            .into_iter()
+            .find_map(|block| {
+                let rep_shape = TiledShape {
+                    blocks: 1,
+                    m_per_block: m,
+                    out_per_block: ns.iter().sum(),
+                    k,
+                    layout: WeightLayout::Nk,
+                    rows: TiledRows::Grouped {
+                        groups: experts + 1,
+                        block,
+                    },
+                    narrowed,
+                    weight: StagedWeight::Packed(format),
+                    activation_stored: act_stored,
+                };
+                RegisterTiling::sibling_tiling(rep_shape, ns, caps, Feasibility::Model)
+            })
+            .expect("sibling_tiling must exist")
+    };
+    let schedule = tiling.schedule();
+    let (edge_m, edge_n) = schedule.output_tile().unwrap();
+
+    // Leave expert 1 completely unpicked so sentinel empty tiles exist, and place invalid expert IDs
+    // (-1 and experts as i32) on two routed rows to verify NaN row poisoning while valid rows match.
+    let ids: Vec<i32> = (0..m)
+        .map(|r| {
+            if r == 3 {
+                -1
+            } else if r + 1 == m {
+                experts as i32
+            } else {
+                match r % 3 {
+                    0 => 0,
+                    1 => (2 % experts) as i32,
+                    _ => (3 % experts) as i32,
+                }
+            }
+        })
+        .collect();
+    let group_words = build_expert_grouping_words(&ids, experts, edge_m);
+    let grouping = ExpertGrouping {
+        rows: m,
+        experts,
+        block: edge_m,
+    };
+    let grid_m_tiles = grouping.tiles();
+    let n_tiles = if is_combined {
+        ns[0].div_ceil(edge_n)
+    } else {
+        ns.iter().map(|&n| n.div_ceil(edge_n)).sum::<usize>()
+    };
+    let total_tiles = grid_m_tiles * n_tiles;
+
+    let raw_act = fill_f32(tokens * k, 31, 0.35);
+    let (act_storage, act_bytes, act_ref) = match act_stored {
+        None => (BufferStorage::f32(), encode_f32_bytes(&raw_act), raw_act),
+        Some(FragmentDtype::F16) => {
+            let words: Vec<u16> = raw_act
+                .iter()
+                .map(|&v| poot_tensor::float::f32_to_f16(v))
+                .collect();
+            let decoded: Vec<f32> = words
+                .iter()
+                .map(|&w| poot_tensor::float::f16_to_f32(w))
+                .collect();
+            (BufferStorage::f16(), encode_u16_bytes(&words), decoded)
+        }
+        Some(FragmentDtype::Bf16) => {
+            let words: Vec<u16> = raw_act
+                .iter()
+                .map(|&v| poot_tensor::float::f32_to_bf16(v))
+                .collect();
+            let decoded: Vec<f32> = words
+                .iter()
+                .map(|&w| poot_tensor::float::bf16_to_f32(w))
+                .collect();
+            (BufferStorage::bf16(), encode_u16_bytes(&words), decoded)
+        }
+    };
+
+    let mut extra_reads: Vec<(BufferStorage, Vec<u8>)> = Vec::new();
+    let mut slab_words: Vec<u32> = Vec::new();
+    // weights_deq[s][e] = [n_s * k] f32
+    let mut weights_deq: Vec<Vec<Vec<f32>>> = Vec::with_capacity(ns.len());
+    let d_q6_bits = poot_tensor::float::f32_to_f16(1.0 / 512.0).to_le_bytes();
+    for (s, &n_s) in ns.iter().enumerate() {
+        let mut per_exp_payloads = Vec::with_capacity(experts);
+        let mut per_exp_deq = Vec::with_capacity(experts);
+        for e in 0..experts {
+            let base = poot_quant::test_support::packed::prescribed_scale_payload(
+                format,
+                [n_s, k],
+                700 + s as u64 * 101 + e as u64 * 13,
+            );
+            let payload = if format == WeightFormat::Q6_K {
+                let desc = base.weight();
+                let srcs: Vec<_> = desc
+                    .sources()
+                    .into_iter()
+                    .map(|role| {
+                        let mut bytes = base.bytes(role).to_vec();
+                        for blk in bytes.as_chunks_mut::<210>().0 {
+                            blk[208..210].copy_from_slice(&d_q6_bits);
+                        }
+                        (role, poot_quant::StoredBytes::from(bytes))
+                    })
+                    .collect();
+                PackedPayload::try_new(desc, srcs).unwrap()
+            } else {
+                base
+            };
+            let mut deq = vec![0.0f32; n_s * k];
+            for row in 0..n_s {
+                payload
+                    .decode_row(row, &mut deq[row * k..(row + 1) * k])
+                    .unwrap();
+            }
+            per_exp_payloads.push(payload);
+            per_exp_deq.push(deq);
+        }
+        let desc = per_exp_payloads[0].weight();
+        for role in desc.sources() {
+            let slab = desc.slab_bytes(role);
+            slab_words.push((slab / 4) as u32);
+            let mut stacked_bytes = Vec::with_capacity(slab * experts);
+            for (e, payload) in per_exp_payloads.iter().enumerate() {
+                stacked_bytes.extend_from_slice(payload.bytes(role));
+                stacked_bytes.resize((e + 1) * slab, 0);
+            }
+            let words = poot_quant::packed_source_words(&stacked_bytes);
+            extra_reads.push((BufferStorage::i32(), encode_u32_bytes(&words)));
+        }
+        weights_deq.push(per_exp_deq);
+    }
+    // `groups` buffer immediately follows the stacked weight carriers.
+    extra_reads.push((BufferStorage::i32(), encode_u32_bytes(&group_words)));
+
+    let dot_row = |s: usize, r: usize, c: usize| -> f32 {
+        let eid = ids[r];
+        if eid < 0 || (eid as usize) >= experts {
+            return f32::NAN;
+        }
+        let act_row = r / divisor;
+        let w = &weights_deq[s][eid as usize][c * k..(c + 1) * k];
+        let mut acc = 0.0f64;
+        for kk in 0..k {
+            let a = round_prec(precision, act_stored, act_ref[act_row * k + kk]) as f64;
+            let b = round_prec(precision, None, w[kk]) as f64;
+            acc += a * b;
+        }
+        acc as f32
+    };
+
+    let (epilogues, combined, outputs) = if let Some(store_dt) = combined_store {
+        let n = ns[0];
+        let ep = combined_swiglu_epilogue(m, n, store_dt);
+        let mut expected = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let g = dot_row(0, r, c);
+                let u = dot_row(1, r, c);
+                let mut v = if g.is_nan() || u.is_nan() {
+                    f32::NAN
+                } else {
+                    silu_f32(g) * u
+                };
+                if let Some(dt) = store_dt
+                    && !v.is_nan()
+                {
+                    v = round_to_fragment(dt, v);
+                }
+                expected[r * n + c] = v;
+            }
+        }
+        let out_st = match store_dt {
+            None => BufferStorage::f32(),
+            Some(FragmentDtype::F16) => BufferStorage::f16(),
+            Some(FragmentDtype::Bf16) => BufferStorage::bf16(),
+        };
+        (Vec::new(), Some(ep), vec![(out_st, m * n, expected)])
+    } else {
+        let bias0 = fill_f32(ns[0], 911, 0.2);
+        extra_reads.push((BufferStorage::f32(), encode_f32_bytes(&bias0)));
+        let store0 = if act_stored == Some(FragmentDtype::F16) {
+            Some(FragmentDtype::F16)
+        } else {
+            None
+        };
+        let ep0 = bias_silu_epilogue(m, ns[0], None, store0);
+        let mut out_vec = Vec::with_capacity(ns.len());
+        for (s, &n_s) in ns.iter().enumerate() {
+            let mut expected = vec![0.0f32; m * n_s];
+            for r in 0..m {
+                for c in 0..n_s {
+                    let mut v = dot_row(s, r, c);
+                    if s == 0 && !v.is_nan() {
+                        v = silu_f32(v + bias0[c]);
+                        if let Some(dt) = store0 {
+                            v = round_to_fragment(dt, v);
+                        }
+                    }
+                    expected[r * n_s + c] = v;
+                }
+            }
+            let st = if s == 0 {
+                match store0 {
+                    Some(FragmentDtype::F16) => BufferStorage::f16(),
+                    Some(FragmentDtype::Bf16) => BufferStorage::bf16(),
+                    None => BufferStorage::f32(),
+                }
+            } else {
+                BufferStorage::f32()
+            };
+            out_vec.push((st, m * n_s, expected));
+        }
+        let mut eps = vec![None; ns.len()];
+        eps[0] = Some(ep0);
+        (eps, None, out_vec)
+    };
+
+    let mut meta = vec![
+        k as u32,
+        m as u32,
+        total_tiles as u32,
+        0u32,
+        total_tiles as u32,
+        grouping.positions() as u32,
+        experts as u32,
+    ];
+    meta.extend_from_slice(&slab_words);
+
+    let wg_lanes = tiling.workgroup_lanes();
+    let spec = SiblingTiledSpec {
+        weights: SiblingTiledWeights::PackedIndexed {
+            format,
+            experts,
+            act_row_divisor: divisor,
+        },
+        schedule,
+        k,
+        m_rows: m,
+        ns: ns.to_vec(),
+        epilogues,
+        combined,
+        precision,
+        activation_stored: act_stored,
+        grid: [(total_tiles * wg_lanes) as u32, 1, 1],
+        meta,
+    };
+    let generated = generate(
+        &KernelRequest::Contraction(ContractionSpec::SiblingTiled(spec.clone())),
+        caps,
+        &LIMITS,
+    )
+    .expect("generate PackedIndexed SiblingTiled");
+    generated.body.verify().expect("body.verify()");
+
+    Fixture {
+        spec,
+        body: generated.body,
+        act_storage,
+        act_bytes,
+        extra_reads,
+        outputs,
+        total_tiles,
     }
 }
 
@@ -603,6 +1007,7 @@ fn build_fixture(
         precision,
         activation_stored: act_stored,
         epilogues,
+        combined: None,
         grid: [(total_tiles * wg_lanes) as u32, 1, 1],
         meta: default_meta,
     };
@@ -625,10 +1030,19 @@ fn build_fixture(
     }
 }
 
-fn interp_buffer_from(storage: BufferStorage, bytes: &[u8]) -> InterpBuffer {
+fn interp_buffer_from(storage: BufferStorage, param_ty: &Ty, bytes: &[u8]) -> InterpBuffer {
     match storage.element() {
         ElementKind::F32 => InterpBuffer::from_f32s(&decode_f32_bytes(bytes)),
-        ElementKind::I32 => InterpBuffer::from_u32s(&bytes_to_u32_words(bytes)),
+        ElementKind::I32 => {
+            let words = bytes_to_u32_words(bytes);
+            if matches!(param_ty, Ty::Ref { pointee, .. } if matches!(pointee.as_ref(), Ty::Slice(elem) if **elem == Ty::I32))
+            {
+                let signed: Vec<i32> = words.into_iter().map(|w| w as i32).collect();
+                InterpBuffer::from_i32s(&signed)
+            } else {
+                InterpBuffer::from_u32s(&words)
+            }
+        }
         ElementKind::F16 => InterpBuffer::from_halves(Ty::F16, &decode_f16_bytes(bytes)),
         ElementKind::Bf16 => InterpBuffer::from_halves(Ty::BF16, &decode_bf16_bytes(bytes)),
         other => panic!("unexpected interp storage element {other:?}"),
@@ -666,18 +1080,24 @@ fn run_interp_fixture(label: &str, fx: &Fixture, x_groups_cap: usize, chunks: us
         let chunk_tiles = end - start;
         let x_groups = chunk_tiles.min(x_groups_cap.max(1));
         let y_groups = chunk_tiles.div_ceil(x_groups);
-        let meta = vec![
-            fx.spec.k as u32,
-            fx.spec.m_rows as u32,
-            x_groups as u32,
-            start as u32,
-            end as u32,
-        ];
+        let mut meta = fx.spec.meta.clone();
+        meta[2] = x_groups as u32;
+        meta[3] = start as u32;
+        meta[4] = end as u32;
         // Binding order: [act, extra_reads.., meta, side_out_1.., out_0].
+        // Local 0 is the unit return place; parameters start at local 1.
         let mut args: Vec<InterpBuffer> = Vec::new();
-        args.push(interp_buffer_from(fx.act_storage, &fx.act_bytes));
-        for (storage, bytes) in &fx.extra_reads {
-            args.push(interp_buffer_from(*storage, bytes));
+        args.push(interp_buffer_from(
+            fx.act_storage,
+            &fx.body.locals[1].ty,
+            &fx.act_bytes,
+        ));
+        for (idx, (storage, bytes)) in fx.extra_reads.iter().enumerate() {
+            args.push(interp_buffer_from(
+                *storage,
+                &fx.body.locals[2 + idx].ty,
+                bytes,
+            ));
         }
         args.push(InterpBuffer::from_u32s(&meta));
         let mut temp_outs: Vec<InterpBuffer> = Vec::with_capacity(out_bufs.len());
@@ -829,6 +1249,40 @@ fn sibling_tiled_interp_parity() {
         );
         run_interp_fixture(label, &fx, 2, 2);
     }
+
+    // 6. Grouped PackedIndexed Q6_K (Combined SwiGLU -> F16 and Separate [64, 32] with NaN invalid rows).
+    //    `poot-kernel-ir::interp` executes scalar `RegisterTiled` bodies (`force_scalar = true`);
+    //    `FragmentTiled` WMMA bodies run on real hardware in `sibling_tiled_vulkan_parity` and
+    //    `sibling_tiled_rocm_parity`.
+    let fx_comb = build_packed_indexed_fixture(
+        &rocm_caps,
+        9,
+        4,
+        4,
+        256,
+        &[64, 64],
+        WeightFormat::Q6_K,
+        OperandPrecision::Narrow(FragmentDtype::F16),
+        Some(FragmentDtype::F16),
+        Some(Some(FragmentDtype::F16)),
+        true,
+    );
+    run_interp_fixture("packed_indexed_q6_k_combined_frag_f16", &fx_comb, 2, 2);
+
+    let fx_sep = build_packed_indexed_fixture(
+        &rocm_caps,
+        9,
+        4,
+        4,
+        256,
+        &[64, 32],
+        WeightFormat::Q4_K,
+        OperandPrecision::Exact,
+        None,
+        None,
+        true,
+    );
+    run_interp_fixture("packed_indexed_q4_k_separate_exact", &fx_sep, 2, 2);
 }
 
 /// Compile `SiblingTiled` (`FragmentTiled` and `RegisterTiled`, Dense & Packed, with independent F16/F32
@@ -910,6 +1364,46 @@ fn sibling_tiled_codegen_all_backends() {
         codegen_compile(&fx.body, target, &out)
             .unwrap_or_else(|e| panic!("{label}: codegen failed: {e:?}"));
     }
+
+    // Grouped PackedIndexed Combined SwiGLU -> F16 across SpirvVulkan, AmdGcn(gfx1151), and Nvptx.
+    for (label, caps, target) in [
+        (
+            "vulkan_q6_k_indexed_combined",
+            vulkan_rdna3_igpu(),
+            CodegenTarget::SpirvVulkan,
+        ),
+        (
+            "rocm_q6_k_indexed_combined",
+            default_caps_for(Backend::AmdGcn(AmdArch::gfx1151())),
+            CodegenTarget::AmdGcn(AmdArch::gfx1151()),
+        ),
+        (
+            "nvptx_q6_k_indexed_combined",
+            {
+                let mut c = default_caps_for(Backend::Nvptx);
+                c.matrix_units = Queried::Known(poot_target::MatrixUnits::nvidia((8, 0)));
+                c
+            },
+            CodegenTarget::Nvptx,
+        ),
+    ] {
+        let fx = build_packed_indexed_fixture(
+            &caps,
+            16,
+            4,
+            4,
+            256,
+            &[64, 64],
+            WeightFormat::Q6_K,
+            OperandPrecision::Narrow(FragmentDtype::F16),
+            Some(FragmentDtype::F16),
+            Some(Some(FragmentDtype::F16)),
+            false,
+        );
+        let out = artifact_path(&dir, label, target);
+        codegen_compile(&fx.body, target, &out)
+            .unwrap_or_else(|e| panic!("{label}: codegen failed: {e:?}"));
+    }
 }
 
 /// SC-002 (wgpu): real GPU execution via `WgpuContext` (`open_or_skip`), testing Dense `BF16` & `F16` and
@@ -964,13 +1458,10 @@ fn sibling_tiled_wgpu_parity() {
         while start < total {
             let end = (start + chunk_size).min(total);
             let chunk_tiles = end - start;
-            let meta = vec![
-                fx.spec.k as u32,
-                fx.spec.m_rows as u32,
-                chunk_tiles as u32,
-                start as u32,
-                end as u32,
-            ];
+            let mut meta = fx.spec.meta.clone();
+            meta[2] = chunk_tiles as u32;
+            meta[3] = start as u32;
+            meta[4] = end as u32;
             let meta_buf = upload(
                 BufferRole::Input,
                 BufferStorage::i32(),
@@ -1083,6 +1574,22 @@ fn sibling_tiled_wgpu_parity() {
         true,
     );
     run_case("packed_q4_k_exact", &fx, 1);
+
+    // 5. Grouped PackedIndexed Q6_K Combined SwiGLU -> F32 (Exact scalar RegisterTiled on wgpu).
+    let fx = build_packed_indexed_fixture(
+        &caps,
+        12,
+        4,
+        4,
+        256,
+        &[64, 64],
+        WeightFormat::Q6_K,
+        OperandPrecision::Exact,
+        None,
+        Some(None),
+        true,
+    );
+    run_case("wgpu_q6_k_indexed_combined_exact", &fx, 2);
 }
 
 /// SC-002 (raw Vulkan with `POOT_VULKAN_VALIDATION=1`): `FragmentTiled` (cooperative matrix F16) and
@@ -1138,13 +1645,10 @@ fn sibling_tiled_vulkan_parity() {
         while start < total {
             let end = (start + chunk_size).min(total);
             let chunk_tiles = end - start;
-            let meta = vec![
-                fx.spec.k as u32,
-                fx.spec.m_rows as u32,
-                chunk_tiles as u32,
-                start as u32,
-                end as u32,
-            ];
+            let mut meta = fx.spec.meta.clone();
+            meta[2] = chunk_tiles as u32;
+            meta[3] = start as u32;
+            meta[4] = end as u32;
             let meta_buf = upload(
                 BufferRole::Input,
                 BufferStorage::i32(),
@@ -1258,6 +1762,37 @@ fn sibling_tiled_vulkan_parity() {
         false,
     );
     run_case("vk_q4_k_frag_f16", &fx, 1);
+
+    // 5. Grouped PackedIndexed Q6_K Combined SwiGLU -> F16 and Separate [64, 32] (FragmentTiled F16 + F16 act).
+    let fx = build_packed_indexed_fixture(
+        &caps,
+        17,
+        4,
+        4,
+        256,
+        &[64, 64],
+        WeightFormat::Q6_K,
+        OperandPrecision::Narrow(FragmentDtype::F16),
+        Some(FragmentDtype::F16),
+        Some(Some(FragmentDtype::F16)),
+        false,
+    );
+    run_case("vk_q6_k_indexed_combined_frag_f16", &fx, 2);
+
+    let fx = build_packed_indexed_fixture(
+        &caps,
+        17,
+        4,
+        4,
+        256,
+        &[64, 32],
+        WeightFormat::Q6_K,
+        OperandPrecision::Narrow(FragmentDtype::F16),
+        Some(FragmentDtype::F16),
+        None,
+        false,
+    );
+    run_case("vk_q6_k_indexed_separate_frag_f16", &fx, 2);
 }
 
 /// SC-002 (ROCm `gfx1151`): `FragmentTiled` (RDNA3 WMMA `F16` and `BF16`) and `RegisterTiled` (`Exact`)
@@ -1333,13 +1868,10 @@ fn sibling_tiled_rocm_parity() {
         while start < total {
             let end = (start + chunk_size).min(total);
             let chunk_tiles = end - start;
-            let meta = vec![
-                fx.spec.k as u32,
-                fx.spec.m_rows as u32,
-                chunk_tiles as u32,
-                start as u32,
-                end as u32,
-            ];
+            let mut meta = fx.spec.meta.clone();
+            meta[2] = chunk_tiles as u32;
+            meta[3] = start as u32;
+            meta[4] = end as u32;
             let meta_buf = upload(
                 BufferRole::Input,
                 BufferStorage::i32(),
@@ -1482,4 +2014,35 @@ fn sibling_tiled_rocm_parity() {
         false,
     );
     run_case("rocm_q4_k_frag_f16", &fx, 1);
+
+    // 6. Grouped PackedIndexed Q6_K Combined SwiGLU -> F16 and Separate [64, 32] (FragmentTiled F16 + F16 act).
+    let fx = build_packed_indexed_fixture(
+        &caps,
+        17,
+        4,
+        4,
+        256,
+        &[64, 64],
+        WeightFormat::Q6_K,
+        OperandPrecision::Narrow(FragmentDtype::F16),
+        Some(FragmentDtype::F16),
+        Some(Some(FragmentDtype::F16)),
+        false,
+    );
+    run_case("rocm_q6_k_indexed_combined_frag_f16", &fx, 2);
+
+    let fx = build_packed_indexed_fixture(
+        &caps,
+        17,
+        4,
+        4,
+        256,
+        &[64, 32],
+        WeightFormat::Q6_K,
+        OperandPrecision::Narrow(FragmentDtype::F16),
+        Some(FragmentDtype::F16),
+        None,
+        false,
+    );
+    run_case("rocm_q6_k_indexed_separate_frag_f16", &fx, 2);
 }

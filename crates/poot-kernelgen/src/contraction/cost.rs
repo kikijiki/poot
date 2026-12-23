@@ -177,6 +177,50 @@ impl ContractionCost {
         total_tiles: usize,
         caps: &poot_target::DeviceCaps,
     ) -> f64 {
+        let wg_lds = super::tiled::lds_bytes(tiling.launch_shape(caps.lds_bytes as usize));
+        Self::sibling_occupancy_with_lds(tiling, total_tiles, wg_lds, caps)
+    }
+
+    /// The modelled time of a co-located `Combined` tiled sibling contraction (`siblings` equal-`N`
+    /// accumulators sharing one staged `A` tile and `siblings` staged `B` tiles) over `total_tiles`
+    /// workgroups on `caps`.
+    pub(super) fn combined_tiled_for_tiles(
+        tiling: RegisterTiling,
+        shape: TiledShape,
+        siblings: usize,
+        total_tiles: usize,
+        caps: &poot_target::DeviceCaps,
+    ) -> f64 {
+        let ratios = caps.gemm_launch().calibrated.figures().cost;
+        let mut terms = Self::tiled_terms(tiling, shape, caps);
+        let sibs = siblings as f64;
+        let (tile_rows, tile_cols) = tiling.output_tile();
+        let lane_count = tiling.workgroup_lanes() as f64;
+        terms.fma *= sibs;
+        terms.staged_per_lane = (tile_rows as f64 + sibs * tile_cols as f64) / lane_count;
+        terms.lds_reads = match tiling.micro {
+            MicroTile::Scalar { rows, cols } => {
+                f64::from(rows.get()) + sibs * f64::from(cols.get())
+            }
+            MicroTile::Fragment(tile) => {
+                let kappa = tiling.micro.kappa() as f64;
+                (f64::from(tile.rows) + sibs * f64::from(tile.cols)) * FRAGMENT_LOAD_READS / kappa
+            }
+        };
+        let wg_lds = super::tiled::combined_lds_bytes(
+            tiling.launch_shape(caps.lds_bytes as usize),
+            siblings,
+        );
+        terms.occupancy = Self::sibling_occupancy_with_lds(tiling, total_tiles, wg_lds, caps);
+        terms.modelled_time(ratios)
+    }
+
+    fn sibling_occupancy_with_lds(
+        tiling: RegisterTiling,
+        total_tiles: usize,
+        wg_lds: usize,
+        caps: &poot_target::DeviceCaps,
+    ) -> f64 {
         let launch = caps.gemm_launch();
         let units = caps.compute_units.known().map_or(1, |u| u.max(1)) as usize;
         let saturating_lanes = launch.saturating_lanes.max(1) as usize;
@@ -186,7 +230,6 @@ impl ContractionCost {
             .lds_bytes_per_compute_unit
             .known()
             .unwrap_or(u64::from(caps.lds_bytes)) as usize;
-        let wg_lds = super::tiled::lds_bytes(tiling.launch_shape(caps.lds_bytes as usize));
         let lds_wgs_per_cu = per_cu_lds
             .checked_div(wg_lds)
             .map_or(usize::MAX, |wgs| wgs.max(1));

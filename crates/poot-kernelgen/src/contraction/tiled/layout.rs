@@ -75,8 +75,8 @@ impl LaunchShape {
 /// One operand's staged tile: `edge` output rows (activation) or columns (weight) by the round's depth.
 #[derive(Clone, Copy)]
 pub(in super::super) struct StagedTile {
-    pub(super) major: StagedMajor,
-    pub(super) stride: usize,
+    pub(in super::super) major: StagedMajor,
+    pub(in super::super) stride: usize,
     /// Elements of one part's array.
     pub(in super::super) len: usize,
 }
@@ -116,12 +116,18 @@ pub(in super::super) const fn aliases_scratch(
 ///   tiles (`max(staged, drain_scratch)`);
 /// - otherwise the two operand tiles and optional `Opaque` drain scratch sit side by side.
 pub(in super::super) const fn lds_bytes(shape: LaunchShape) -> usize {
+    combined_lds_bytes(shape, 1)
+}
+
+/// Workgroup-local bytes for a co-located `Combined` tiled contraction staging `1` activation tile `A` and
+/// `siblings` equal-`N` weight tiles `B_0..B_{siblings-1}` simultaneously.
+pub(in super::super) const fn combined_lds_bytes(shape: LaunchShape, siblings: usize) -> usize {
     let [a, b] = shape.tiles();
     let stages = match shape.pipeline {
         StagePipeline::Single => 1,
         StagePipeline::DoubleAsync => 2,
     };
-    let staged = (a.len + b.len) * shape.micro.staged_elem_bytes() * stages;
+    let staged = (a.len + siblings * b.len) * shape.micro.staged_elem_bytes() * stages;
     let scratch = shape
         .micro
         .drain_scratch_words(shape.owners.0 * shape.owners.1)
@@ -472,6 +478,16 @@ pub(in super::super) fn workgroup_locals(
     packed_lds: bool,
     spills: bool,
 ) -> Vec<WorkgroupLocalDecl> {
+    combined_workgroup_locals(shape, 1, packed_lds, spills)
+}
+
+/// LDS array declarations for `1` staged activation tile `A` and `siblings` staged weight tiles `B_0..B_{siblings-1}`.
+pub(in super::super) fn combined_workgroup_locals(
+    shape: LaunchShape,
+    siblings: usize,
+    packed_lds: bool,
+    spills: bool,
+) -> Vec<WorkgroupLocalDecl> {
     let micro = shape.micro;
     let [a_tile, b_tile] = shape.tiles();
     if shape.alias_scratch || matches!(shape.pipeline, StagePipeline::DoubleAsync) {
@@ -481,7 +497,7 @@ pub(in super::super) fn workgroup_locals(
             StagePipeline::Single => 1,
             StagePipeline::DoubleAsync => 2,
         };
-        let staged_words = stages * (a_tile.len + b_tile.len) / 2;
+        let staged_words = stages * (a_tile.len + siblings * b_tile.len) / 2;
         let scratch_words = micro.drain_scratch_words(shape.owners.0 * shape.owners.1);
         return vec![WorkgroupLocalDecl {
             elem_ty: Ty::U32,
@@ -491,16 +507,16 @@ pub(in super::super) fn workgroup_locals(
     let mut locals: Vec<WorkgroupLocalDecl> = if packed_lds {
         debug_assert_eq!(a_tile.len % 2, 0, "fragment tile length is even");
         debug_assert_eq!(b_tile.len % 2, 0, "fragment tile length is even");
-        [a_tile.len / 2, b_tile.len / 2]
-            .into_iter()
+        std::iter::once(a_tile.len / 2)
+            .chain(std::iter::repeat_n(b_tile.len / 2, siblings))
             .map(|len| WorkgroupLocalDecl {
                 elem_ty: Ty::U32,
                 len: len as u32,
             })
             .collect()
     } else {
-        [a_tile.len, b_tile.len]
-            .into_iter()
+        std::iter::once(a_tile.len)
+            .chain(std::iter::repeat_n(b_tile.len, siblings))
             .map(|len| WorkgroupLocalDecl {
                 elem_ty: micro.staged_ty(),
                 len: len as u32,

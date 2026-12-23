@@ -32,6 +32,7 @@ pub use q8_1::{
     PackedQ8_1Contraction, Q8_1Schedule, Q8_1Shape, QuantizeActivationQ8_1Spec, SiblingQ8_1Spec,
 };
 pub(crate) use q8_1::{generate_packed_q8_1, generate_sibling_q8_1, quantize_activation_q8_1_body};
+pub(crate) use source::PieceAlignment;
 
 #[cfg(test)]
 mod float_decode_tests {

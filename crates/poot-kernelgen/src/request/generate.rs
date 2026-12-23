@@ -265,6 +265,7 @@ pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
                     0u32,
                 ),
                 SiblingTiledWeights::Packed(format) => (1u32, packed_format_slack(format)?),
+                SiblingTiledWeights::PackedIndexed { .. } => return None,
             };
             let scale = if spec.grid[1] > 1 {
                 base_scale.max(3)
@@ -273,16 +274,30 @@ pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
             };
             let tiling = crate::RegisterTiling::of(spec.schedule)?;
             let (_, edge_n) = tiling.output_tile();
-            let total_n_tiles: u32 = spec
-                .ns
-                .iter()
-                .try_fold(0usize, |acc, &n_s| acc.checked_add(n_s.div_ceil(edge_n)))
-                .and_then(|v| u32::try_from(v).ok())?;
+            let (total_n_tiles, extra_b_lds): (u32, u32) = if spec.combined.is_some() {
+                let n_0 = spec.ns.first().copied()?;
+                let extra_sibs = spec.ns.len().saturating_sub(1);
+                let extra_elems = extra_sibs
+                    .checked_mul(edge_n)?
+                    .checked_mul(tiling.depth().checked_add(16)?)?;
+                (
+                    u32::try_from(n_0.div_ceil(edge_n)).ok()?,
+                    u32::try_from(extra_elems).ok()?,
+                )
+            } else {
+                let tiles = spec
+                    .ns
+                    .iter()
+                    .try_fold(0usize, |acc, &n_s| acc.checked_add(n_s.div_ceil(edge_n)))
+                    .and_then(|v| u32::try_from(v).ok())?;
+                (tiles, 0u32)
+            };
             Some(poot_kernel_ir::IndexBound {
                 scale,
                 slack: tiled_slack(spec.schedule)?
                     .checked_add(format_slack)?
-                    .checked_add(total_n_tiles)?,
+                    .checked_add(total_n_tiles)?
+                    .checked_add(extra_b_lds)?,
             })
         }
         KernelRequest::Attention(spec) => attention_bound(spec),

@@ -811,6 +811,49 @@ impl MicroTile {
         }
     }
 
+    /// `accs[s] += A[:, k..k + kappa] * B_s[k..k + kappa, :]` for all `s in 0..accs.len()`: loads `A` from
+    /// workgroup memory once per `kappa` step and multiplies against each sibling's staged `bs[s]` tile.
+    pub(crate) fn step_siblings(
+        self,
+        e: &mut Emit,
+        g: &Geometry,
+        accs: &mut [Acc],
+        a: Staged,
+        bs: &[Staged],
+        k: usize,
+    ) {
+        debug_assert_eq!(accs.len(), bs.len());
+        match self {
+            Self::Scalar { .. } => {
+                let read = |e: &mut Emit, operand: Staged, at: Local| {
+                    debug_assert_eq!(operand.major, StagedMajor::K, "a scalar tile reads K-major");
+                    let idx = bin(
+                        e,
+                        Ty::Usize,
+                        BinOp::Add,
+                        cu(operand.offset + k * operand.stride),
+                        copy(at),
+                    );
+                    e.read_lds(Ty::F32, operand.array, copy(idx))
+                };
+                let a_vals: Vec<Local> = g.rows.iter().map(|&row| read(e, a, row)).collect();
+                for (acc, &b) in accs.iter_mut().zip(bs) {
+                    let b_vals: Vec<Local> = g.cols.iter().map(|&col| read(e, b, col)).collect();
+                    for (i, &a_val) in a_vals.iter().enumerate() {
+                        for (j, &b_val) in b_vals.iter().enumerate() {
+                            let cell = acc.cells[i * b_vals.len() + j];
+                            e.assign(
+                                Place::local(cell),
+                                Rvalue::MulAdd(copy(a_val), copy(b_val), copy(cell)),
+                            );
+                        }
+                    }
+                }
+            }
+            Self::Fragment(tile) => tile.step_siblings(e, g, accs, a, bs, cu(k)),
+        }
+    }
+
     /// The accumulator's elements with their tile coordinates. A scalar accumulator is read in place; a `Declared`
     /// fragment's registers are read element by element under the lane map; an `Opaque` fragment's are read back
     /// from the `scratch` array [`Self::spill`] filled, after the schedule's barrier.
@@ -1458,6 +1501,24 @@ impl FragmentTile {
         let a_frags = self.load(e, WmmaMat::A, a, wave.row_origin, ka);
         let b_frags = self.load(e, WmmaMat::B, b, wave.col_origin, kb);
         self.multiply(e, acc, &a_frags, &b_frags);
+    }
+
+    /// Load `A` fragments once at `k` and multiply against each sibling's `B_s` fragments into `accs[s]`.
+    fn step_siblings(
+        self,
+        e: &mut Emit,
+        g: &Geometry,
+        accs: &mut [Acc],
+        a: Staged,
+        bs: &[Staged],
+        k: Operand,
+    ) {
+        let wave = g.wave.as_ref().expect("a fragment geometry has a wave");
+        let a_frags = self.load(e, WmmaMat::A, a, wave.row_origin, k.clone());
+        for (acc, &b) in accs.iter_mut().zip(bs) {
+            let b_frags = self.load(e, WmmaMat::B, b, wave.col_origin, k.clone());
+            self.multiply(e, acc, &a_frags, &b_frags);
+        }
     }
 
     /// The wave's operand fragments of `mat` at staged depth `k` of `operand`: one per fragment row (A) or column

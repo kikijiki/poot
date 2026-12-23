@@ -228,7 +228,7 @@ fn moe_gate_up_swiglu_fuses_into_packed_indexed_combined_sibling_and_matches_ora
                 matches!(
                     &sib_eqn.op,
                     OpKind::SiblingContraction {
-                        kind: SiblingKind::PackedIndexed { descriptors, experts: e },
+                        kind: SiblingKind::PackedIndexed { descriptors, experts: e, .. },
                         prologue: None,
                         output: SiblingOutput::Combined { siblings: 2, .. },
                         precision: OperandPrecision::Exact,
@@ -463,6 +463,7 @@ fn packed_indexed_sibling_near_misses_do_not_fuse_and_separate_is_refused() {
                 kind: SiblingKind::PackedIndexed {
                     descriptors: vec![desc, desc],
                     experts,
+                    rows: poot_graph_ir::ExpertRows::PerRow,
                 },
                 prologue: None,
                 output: SiblingOutput::Separate {

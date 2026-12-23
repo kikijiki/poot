@@ -142,3 +142,104 @@ pub(crate) fn probe_body(
         }
     }
 }
+
+/// Probe body for a co-located `Combined` [`super::SiblingTiledSpec`] over `siblings` equal-`N`
+/// accumulators, compiled by `RegisterFeedback` to verify zero register spills.
+pub(crate) fn combined_sibling_probe_body(
+    shape: TiledShape,
+    tiling: RegisterTiling,
+    siblings: usize,
+    caps: &poot_target::DeviceCaps,
+) -> Result<Body, KernelGenError> {
+    let precision = precision_of(shape);
+    let schedule = tiling.schedule();
+    let k = shape.k.max(1);
+    let n = shape.out_per_block.max(1);
+    let m = shape.m_per_block.max(1);
+    let name = format!(
+        "register_probe_combined{siblings}_{:?}_{:?}_{k}x{n}_{:?}",
+        shape.weight, precision, schedule
+    )
+    .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+    let grouped_experts = match shape.rows {
+        TiledRows::Grouped { groups, .. } => Some(groups.saturating_sub(1).max(1)),
+        TiledRows::Dense => None,
+    };
+    let weights = match (shape.weight, grouped_experts) {
+        (StagedWeight::Packed(format), Some(experts)) => {
+            super::SiblingTiledWeights::PackedIndexed {
+                format,
+                experts,
+                act_row_divisor: 1,
+            }
+        }
+        (StagedWeight::Packed(format), None) => super::SiblingTiledWeights::Packed(format),
+        (StagedWeight::Dense { bits: 16 } | StagedWeight::DenseStored(FragmentDtype::Bf16), _) => {
+            super::SiblingTiledWeights::Dense(BufferStorage::bf16_packed())
+        }
+        (StagedWeight::DenseStored(FragmentDtype::F16), _) => {
+            super::SiblingTiledWeights::Dense(BufferStorage::f16_packed())
+        }
+        (StagedWeight::Dense { .. }, _) => super::SiblingTiledWeights::Dense(BufferStorage::f32()),
+    };
+    let mut steps = Vec::with_capacity(siblings.saturating_sub(1));
+    for s in 1..siblings {
+        let lhs = if s == 1 {
+            super::EpilogueInput::Head
+        } else {
+            super::EpilogueInput::Step(s - 2)
+        };
+        steps.push(super::EpilogueStep {
+            op: crate::FloatOp::new(crate::FusedScalarOp::Binary(poot_kernel_ir::BinOp::Mul))
+                .expect("float Mul"),
+            inputs: vec![lhs, super::EpilogueInput::Sibling(s)],
+        });
+    }
+    let output = if steps.is_empty() {
+        super::EpilogueInput::Head
+    } else {
+        super::EpilogueInput::Step(steps.len() - 1)
+    };
+    let epilogue = super::Epilogue {
+        dt: poot_kernel_ir::Ty::F32,
+        out_shape: vec![m, n],
+        leaves: Vec::new(),
+        steps,
+        output,
+    };
+    let mut meta = vec![k as u32, m as u32, 1, 0, 1];
+    if let super::SiblingTiledWeights::PackedIndexed {
+        format, experts, ..
+    } = weights
+    {
+        let (edge_m, _) = tiling.output_tile();
+        let positions = poot_graph_ir::ExpertGrouping {
+            rows: m,
+            experts,
+            block: edge_m,
+        }
+        .positions()
+        .max(edge_m);
+        meta.push(positions as u32);
+        meta.push(experts as u32);
+        let sources_per = match format.descriptor().storage {
+            poot_quant::OperandStorage::Blocks(_) => 1,
+            poot_quant::OperandStorage::Planar(l) => l.operands.len(),
+        };
+        meta.resize(meta.len() + siblings * sources_per, 0);
+    }
+    let spec = super::SiblingTiledSpec {
+        weights,
+        schedule,
+        k,
+        m_rows: m,
+        ns: vec![n; siblings],
+        epilogues: Vec::new(),
+        combined: Some(epilogue),
+        precision,
+        activation_stored: shape.activation_stored,
+        grid: [tiling.workgroup_lanes() as u32, 1, 1],
+        meta,
+    };
+    super::sibling_tiled_contraction(&name, &spec, caps)
+}

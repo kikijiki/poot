@@ -1509,11 +1509,14 @@ impl OpKind {
                     SiblingKind::PackedIndexed {
                         descriptors,
                         experts,
+                        rows,
                     } => match descriptors.first() {
-                        Some(first) => {
-                            format!("{:?} experts={experts}", first.format()).to_lowercase()
-                        }
-                        None => format!("packed experts={experts}"),
+                        Some(first) => format!(
+                            "{} experts={experts}{}",
+                            format!("{:?}", first.format()).to_lowercase(),
+                            rows.label()
+                        ),
+                        None => format!("packed experts={experts}{}", rows.label()),
                     },
                 };
                 let base = match output {

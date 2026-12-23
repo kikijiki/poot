@@ -128,7 +128,7 @@ impl ExpertRows {
     ///
     /// # Errors
     /// [`ShapeError::ExpertRowDivisor`] when a repeated variant carries `divisor < 2` or `T * divisor` overflows.
-    pub(crate) fn routed_rows(self, act_rows: usize) -> Result<usize, ShapeError> {
+    pub fn routed_rows(self, act_rows: usize) -> Result<usize, ShapeError> {
         match self {
             Self::PerRow | Self::Grouped { .. } => Ok(act_rows),
             Self::PerRowRepeated { divisor } | Self::GroupedRepeated { divisor, .. } => {
@@ -474,9 +474,17 @@ pub(crate) fn sibling_output_types(
     output: &SiblingOutput,
     precision: &OperandPrecision,
 ) -> Result<Vec<TensorType>, ShapeError> {
+    let is_grouped_indexed = matches!(
+        kind,
+        SiblingKind::PackedIndexed { rows, .. } if rows.grouped_block().is_some()
+    );
     let allows_tiled_separate = prologue.is_none()
         && matches!(output, SiblingOutput::Separate { .. })
-        && matches!(kind, SiblingKind::Dense { .. } | SiblingKind::Packed { .. });
+        && (matches!(kind, SiblingKind::Dense { .. } | SiblingKind::Packed { .. })
+            || is_grouped_indexed);
+    let allows_tiled_combined = prologue.is_none()
+        && matches!(output, SiblingOutput::Combined { .. })
+        && is_grouped_indexed;
     let precision_ok = precision.is_exact()
         || (prologue.is_none()
             && matches!(
@@ -486,7 +494,8 @@ pub(crate) fn sibling_output_types(
                     OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1),
                 )
             ))
-        || (allows_tiled_separate && matches!(precision, OperandPrecision::Narrow(_)));
+        || ((allows_tiled_separate || allows_tiled_combined)
+            && matches!(precision, OperandPrecision::Narrow(_)));
     if !precision_ok {
         return Err(ShapeError::SiblingContractionPrecision { actual: *precision });
     }
@@ -579,6 +588,7 @@ pub(crate) fn sibling_output_types(
             SiblingKind::PackedIndexed {
                 descriptors,
                 experts,
+                rows,
             } => {
                 let ids_pos = kind
                     .ids_operand_with_prologue(siblings, prologue)
@@ -590,7 +600,10 @@ pub(crate) fn sibling_output_types(
                 infer_packed_contraction(
                     &sub,
                     &descriptors[s],
-                    &ContractionRows::per_row(*experts),
+                    &ContractionRows::Indexed {
+                        experts: *experts,
+                        rows: *rows,
+                    },
                     precision,
                 )?
             }
@@ -672,7 +685,12 @@ pub(crate) fn sibling_output_types(
                     region: out.shape,
                 });
             }
-            if out.dtype != DType::F32 {
+            let expected_dtype = if allows_tiled_combined {
+                region.narrowed_output().unwrap_or(DType::F32)
+            } else {
+                DType::F32
+            };
+            if out.dtype != expected_dtype {
                 return Err(ShapeError::DtypeOp {
                     op: "SiblingContraction",
                     dtype: out.dtype,
@@ -808,12 +826,15 @@ pub enum SiblingKind {
     },
     /// Each sibling has its own expert-stacked [`PackedWeight`] descriptor and `descriptor.sources()` I8 byte
     /// carriers (`[experts, slab_bytes]`), all sharing one [`poot_quant::WeightFormat`], one contracting extent
-    /// `K`, one `experts` count, and per-row expert ids `ids [M]` (`I32`) at operand `1 + weight_operands`.
+    /// `K`, one `experts` count, and shared expert `ids` / [`OpKind::ExpertGroup`] grouping (`I32`) at operand
+    /// `1 + weight_operands` interpreted according to `rows`.
     PackedIndexed {
         /// One descriptor per sibling, in sibling order `0..S`.
         descriptors: Vec<PackedWeight>,
-        /// Number of experts stacked in every sibling's table; `ids[m]` indexes `0..experts`.
+        /// Number of experts stacked in every sibling's table; row ids index `0..experts`.
         experts: usize,
+        /// How each row names its expert (`PerRow` / `PerRowRepeated` or block-aligned `Grouped` / `GroupedRepeated`).
+        rows: ExpertRows,
     },
 }
 
@@ -1398,11 +1419,12 @@ mod tests {
             Ok(TensorType::f32(vec![4, 64]))
         );
 
-        // PackedIndexed refuses Narrow.
+        // PerRow PackedIndexed refuses Narrow.
         let indexed_narrow = OpKind::SiblingContraction {
             kind: SiblingKind::PackedIndexed {
                 descriptors: vec![q4_0, q4_0],
                 experts: 4,
+                rows: super::ExpertRows::PerRow,
             },
             prologue: None,
             output: SiblingOutput::Separate {

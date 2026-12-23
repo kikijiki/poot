@@ -564,24 +564,42 @@ impl KernelRequest {
                 let weight = match spec.weights {
                     SiblingTiledWeights::Dense(storage) => format!("{storage}"),
                     SiblingTiledWeights::Packed(format) => format!("{format:?}"),
+                    SiblingTiledWeights::PackedIndexed { format, .. } => {
+                        format!("{format:?}:Indexed")
+                    }
                 };
                 let launch = schedule_label(&spec.schedule);
-                let ns_label = spec
-                    .ns
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("+");
-                let steps: usize = spec.epilogues.iter().flatten().map(|e| e.steps.len()).sum();
-                let epilogue = if steps > 0 {
-                    format!(":epilogue{steps}")
+                if let Some(combined_ep) = &spec.combined {
+                    let siblings = spec.ns.len();
+                    let n_0 = spec.ns.first().copied().unwrap_or(0);
+                    let steps = combined_ep.steps.len();
+                    let epilogue = if steps > 0 {
+                        format!(":epilogue{steps}")
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "contraction:sibling_tiled:combined{siblings}:{weight}:{launch}:{}x{n_0}{epilogue}",
+                        spec.k
+                    )
                 } else {
-                    String::new()
-                };
-                format!(
-                    "contraction:sibling_tiled:{weight}:{launch}:{}x({ns_label}){epilogue}",
-                    spec.k
-                )
+                    let ns_label = spec
+                        .ns
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("+");
+                    let steps: usize = spec.epilogues.iter().flatten().map(|e| e.steps.len()).sum();
+                    let epilogue = if steps > 0 {
+                        format!(":epilogue{steps}")
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "contraction:sibling_tiled:{weight}:{launch}:{}x({ns_label}){epilogue}",
+                        spec.k
+                    )
+                }
             }
             Self::Contraction(spec) => format!("contraction:{}", spec.form()),
             Self::DeltaChunk(spec) => {
@@ -645,7 +663,11 @@ impl KernelRequest {
                 SiblingGemvMode::Combined { .. } => 0,
             },
             Self::Contraction(ContractionSpec::SiblingTiled(spec)) => {
-                spec.ns.len().saturating_sub(1)
+                if spec.combined.is_some() {
+                    0
+                } else {
+                    spec.ns.len().saturating_sub(1)
+                }
             }
             Self::StableRank(spec) => usize::from(spec.top_k.is_some()),
             Self::Scan(spec) => usize::from(spec.split_state),
