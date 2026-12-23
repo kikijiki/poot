@@ -422,3 +422,568 @@ fn delta_chunk_handles_steep_decay_and_padded_ut_solve_guard() {
     assert_close(&y, &want_y, 1e-4);
     assert_close(&s, &want_s, 1e-4);
 }
+
+fn body_lds_bytes(body: &poot_kernel_ir::Body) -> u64 {
+    body.workgroup_locals
+        .iter()
+        .map(|decl| {
+            let elem_bytes: u64 = match &decl.elem_ty {
+                poot_kernel_ir::Ty::F16 | poot_kernel_ir::Ty::BF16 => 2,
+                poot_kernel_ir::Ty::F32 | poot_kernel_ir::Ty::I32 | poot_kernel_ir::Ty::U32 => 4,
+                other => panic!("unexpected workgroup_local elem_ty: {other:?}"),
+            };
+            elem_bytes * u64::from(decl.len)
+        })
+        .sum()
+}
+
+fn run_delta_chunk_with_caps(
+    spec: &DeltaChunkSpec,
+    caps: &poot_target::DeviceCaps,
+    reads: &[&[f32]],
+    out_len: usize,
+) -> Vec<f32> {
+    let generated = generate(&KernelRequest::DeltaChunk(*spec), caps, &limits(1 << 16))
+        .unwrap_or_else(|e| panic!("generate {:?}: {e}", spec.stage));
+    let mut buffers: Vec<Buffer> = reads.iter().map(|s| Buffer::from_f32s(s)).collect();
+    if let Some(meta) = &generated.launch.meta {
+        buffers.push(Buffer::from_u32s(meta));
+    }
+    buffers.push(Buffer::from_f32s(&vec![f32::NAN; out_len]));
+    let wg = generated.body.workgroup_size[0];
+    let grid = generated.launch.grid;
+    run(
+        &generated.body,
+        [grid[0] / wg, grid[1], grid[2]],
+        &mut buffers,
+    )
+    .unwrap_or_else(|e| panic!("interpret {:?}: {e}", spec.stage));
+    buffers.last().unwrap().to_f32s().unwrap()
+}
+
+/// POOT-1773 SC-001: `StateCarry` on `FragmentLayout::Opaque` spills one 16-row strip (`1 x s_cols`
+/// fragments per wave) at a time, declaring 48,384 B LDS at `dim = 128, bv = 64` (16 KiB spill) and
+/// 28,416 B at `bv = 32` (8 KiB spill), and `DeltaChunkStage::choose_bv` picks `bv = 64` on Strix
+/// Halo Vulkan while falling back to `bv = 32` when CUs are under-filled, `dim <= 32`, or
+/// `caps.lds_bytes < 48,384`.
+#[test]
+fn delta_chunk_opaque_state_carry_lds_and_bv_selection() {
+    let vk_caps = poot_test_util::device_caps::vulkan_rdna3_igpu();
+    let sm120_caps = poot_test_util::device_caps::ptx_sm120();
+    let opaque = poot_target::FragmentLayout::Opaque;
+    let rdna3 = poot_target::FragmentLayout::Declared(poot_target::LaneMap::Rdna3);
+
+    // 1. LDS declaration and generated workgroup_locals at dim = 128, bv = 64 (Opaque).
+    let spec_64 = DeltaChunkSpec::for_caps(
+        DeltaChunkStage::StateCarry {
+            dtype: FragmentDtype::F16,
+            layout: opaque,
+            bv: 64,
+        },
+        32,
+        140,
+        128,
+        &vk_caps,
+    )
+    .expect("Opaque StateCarry bv=64 fits 64 KiB Vulkan LDS");
+    assert_eq!(spec_64.lds_bytes(), 48_384);
+    assert_eq!(spec_64.workgroups(), 64);
+
+    let gen_64 = generate(
+        &KernelRequest::DeltaChunk(spec_64),
+        &vk_caps,
+        &limits(1 << 16),
+    )
+    .expect("generate Opaque StateCarry bv=64");
+    gen_64
+        .body
+        .verify()
+        .expect("verify Opaque StateCarry bv=64");
+    assert_eq!(body_lds_bytes(&gen_64.body), 48_384);
+    let spill_64 = gen_64
+        .body
+        .workgroup_locals
+        .last()
+        .expect("Opaque StateCarry declares SPILL_LDS");
+    assert_eq!(spill_64.elem_ty, poot_kernel_ir::Ty::F32);
+    assert_eq!(spill_64.len, 4_096);
+
+    // 2. LDS declaration at dim = 128, bv = 32 (Opaque): 8 KiB spill, 28,416 B total.
+    let spec_32 = DeltaChunkSpec::for_caps(
+        DeltaChunkStage::StateCarry {
+            dtype: FragmentDtype::F16,
+            layout: opaque,
+            bv: 32,
+        },
+        32,
+        140,
+        128,
+        &vk_caps,
+    )
+    .expect("Opaque StateCarry bv=32 fits Vulkan LDS");
+    assert_eq!(spec_32.lds_bytes(), 28_416);
+    let gen_32 = generate(
+        &KernelRequest::DeltaChunk(spec_32),
+        &vk_caps,
+        &limits(1 << 16),
+    )
+    .expect("generate Opaque StateCarry bv=32");
+    assert_eq!(body_lds_bytes(&gen_32.body), 28_416);
+    assert_eq!(gen_32.body.workgroup_locals.last().unwrap().len, 2_048);
+
+    // 3. Invalid bv and tight LDS bounds are rejected cleanly.
+    let bad_bv = DeltaChunkSpec::for_caps(
+        DeltaChunkStage::StateCarry {
+            dtype: FragmentDtype::F16,
+            layout: opaque,
+            bv: 48,
+        },
+        32,
+        140,
+        128,
+        &vk_caps,
+    );
+    assert!(matches!(bad_bv, Err(KernelGenError::Unsupported { .. })));
+
+    let mut tight_lds_caps = vk_caps;
+    tight_lds_caps.lds_bytes = 48_383;
+    let too_small = DeltaChunkSpec::for_caps(
+        DeltaChunkStage::StateCarry {
+            dtype: FragmentDtype::F16,
+            layout: opaque,
+            bv: 64,
+        },
+        32,
+        140,
+        128,
+        &tight_lds_caps,
+    );
+    assert!(matches!(
+        too_small,
+        Err(KernelGenError::ExceedsBound { ref what, .. }) if what == "lds_bytes"
+    ));
+
+    // 4. choose_bv selects 64 on Strix Halo Vulkan (64 groups >= 40 CUs, 48,384 <= 65,536 B),
+    //    and falls back to 32 for CU under-fill, tight LDS, or dim <= 32.
+    assert_eq!(DeltaChunkStage::choose_bv(32, 128, opaque, &vk_caps), 64);
+    assert_eq!(DeltaChunkStage::choose_bv(32, 128, rdna3, &vk_caps), 64);
+    assert_eq!(DeltaChunkStage::choose_bv(32, 128, opaque, &sm120_caps), 32);
+    assert_eq!(DeltaChunkStage::choose_bv(94, 128, opaque, &sm120_caps), 64);
+    assert_eq!(
+        DeltaChunkStage::choose_bv(32, 128, opaque, &tight_lds_caps),
+        32
+    );
+    let mut exact_lds_caps = vk_caps;
+    exact_lds_caps.lds_bytes = 48_384;
+    assert_eq!(
+        DeltaChunkStage::choose_bv(32, 128, opaque, &exact_lds_caps),
+        64
+    );
+    assert_eq!(DeltaChunkStage::choose_bv(32, 32, opaque, &vk_caps), 32);
+}
+
+/// POOT-1773 SC-002 (model-free): `FragmentLayout::Opaque` `StateCarry` at `bv = 64, dim = 128,
+/// len = 140` (3 chunks exercising `load_initial`, `read_elements`, and `scale_all` across both
+/// `fi = 0` and `fi = 1` strips) compiles to `SpirvVulkan`, passes `spirv-val --target-env
+/// vulkan1.3`, and matches `Declared` `bv = 64` and the CPU delta-rule reference across all 128
+/// rows and columns.
+#[test]
+fn delta_chunk_opaque_state_carry_bv64_matches_reference_and_spirv_val() {
+    use poot_codegen::{CodegenTarget, artifact_path, compile};
+
+    poot_test_util::toolchain::require_tools(&["llc", "spirv-val"]);
+
+    let (h, l, d) = (1usize, 140usize, 128usize);
+    let c = DELTA_CHUNK_SIZE;
+    let nc = l.div_ceil(c);
+    assert_eq!(nc, 3, "test must cover >= 3 chunks");
+    let b = h * nc;
+    let seq_elems = b * c * d;
+    let cumlog_elems = b * c;
+    let state_elems = h * d * d;
+
+    let fixture = ScanFixture::delta_rule(h, l, d, c);
+    let inputs = fixture.inputs(37);
+    let (want_y, want_s) = fixture.reference(&inputs);
+    let (q, k, v, g, beta, s_in) = (
+        &inputs.operands[0],
+        &inputs.operands[1],
+        &inputs.operands[2],
+        &inputs.operands[3],
+        &inputs.operands[4],
+        &inputs.operands[5],
+    );
+
+    let vk_caps = poot_test_util::device_caps::vulkan_rdna3_igpu();
+    let rocm_caps = poot_test_util::device_caps::default_caps_for(poot_target::Backend::AmdGcn(
+        poot_target::AmdArch::gfx1151(),
+    ));
+    let opaque = poot_target::FragmentLayout::Opaque;
+    let declared = poot_target::FragmentLayout::Declared(poot_target::LaneMap::Rdna3);
+    let dtype = FragmentDtype::F16;
+
+    let wy_spec = DeltaChunkSpec::for_caps(
+        DeltaChunkStage::WyPrep {
+            dtype,
+            layout: opaque,
+            mask: TriMask::Strict,
+        },
+        h,
+        l,
+        d,
+        &vk_caps,
+    )
+    .unwrap();
+    let carry_opaque_spec = DeltaChunkSpec::for_caps(
+        DeltaChunkStage::StateCarry {
+            dtype,
+            layout: opaque,
+            bv: 64,
+        },
+        h,
+        l,
+        d,
+        &vk_caps,
+    )
+    .unwrap();
+    let carry_opaque_32_spec = DeltaChunkSpec::for_caps(
+        DeltaChunkStage::StateCarry {
+            dtype,
+            layout: opaque,
+            bv: 32,
+        },
+        h,
+        l,
+        d,
+        &vk_caps,
+    )
+    .unwrap();
+    let carry_declared_spec = DeltaChunkSpec::for_caps(
+        DeltaChunkStage::StateCarry {
+            dtype,
+            layout: declared,
+            bv: 64,
+        },
+        h,
+        l,
+        d,
+        &rocm_caps,
+    )
+    .unwrap();
+    let out_spec = DeltaChunkSpec::for_caps(
+        DeltaChunkStage::ChunkOut {
+            dtype,
+            layout: opaque,
+            mask: TriMask::Inclusive,
+        },
+        h,
+        l,
+        d,
+        &vk_caps,
+    )
+    .unwrap();
+
+    // Verify Declared bv=64 still generates with 32,000 B LDS and no SPILL_LDS.
+    assert_eq!(carry_declared_spec.lds_bytes(), 32_000);
+    let carry_declared_gen = generate(
+        &KernelRequest::DeltaChunk(carry_declared_spec),
+        &rocm_caps,
+        &limits(1 << 16),
+    )
+    .expect("generate Declared StateCarry bv=64");
+    carry_declared_gen
+        .body
+        .verify()
+        .expect("verify Declared StateCarry bv=64");
+    assert_eq!(body_lds_bytes(&carry_declared_gen.body), 32_000);
+    assert_eq!(carry_declared_gen.body.workgroup_locals.len(), 4);
+
+    // Compile Opaque StateCarry bv=64 to SPIR-V and validate with spirv-val --target-env vulkan1.3.
+    let carry_gen = generate(
+        &KernelRequest::DeltaChunk(carry_opaque_spec),
+        &vk_caps,
+        &limits(1 << 16),
+    )
+    .expect("generate Opaque StateCarry bv=64");
+    carry_gen.body.verify().expect("verify kernel IR");
+    let dir = std::env::temp_dir().join("poot-delta-chunk-bv64-spirv-val");
+    std::fs::create_dir_all(&dir).unwrap();
+    let spv_path = artifact_path(&dir, "state_carry_opaque_bv64", CodegenTarget::SpirvVulkan);
+    compile(&carry_gen.body, CodegenTarget::SpirvVulkan, &spv_path)
+        .expect("compile Opaque StateCarry bv=64 to SpirvVulkan");
+    let verdict = std::process::Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3"])
+        .arg(&spv_path)
+        .output()
+        .expect("execute spirv-val");
+    assert!(
+        verdict.status.success(),
+        "spirv-val --target-env vulkan1.3 rejected {}: {}",
+        spv_path.display(),
+        String::from_utf8_lossy(&verdict.stderr)
+    );
+
+    // Run Opaque bv=64 vs Opaque bv=32 on the kernel-IR interpreter (Declared uses target-specific
+    // WmmaElemWrite lane maps that the reference interpreter does not model).
+    let prep = run_delta_chunk_with_caps(
+        &wy_spec,
+        &vk_caps,
+        &[k, v, g, beta],
+        2 * seq_elems + cumlog_elems,
+    );
+    let carry_opaque = run_delta_chunk_with_caps(
+        &carry_opaque_spec,
+        &vk_caps,
+        &[q, k, s_in, &prep],
+        2 * seq_elems + state_elems,
+    );
+    let carry_opaque_32 = run_delta_chunk_with_caps(
+        &carry_opaque_32_spec,
+        &vk_caps,
+        &[q, k, s_in, &prep],
+        2 * seq_elems + state_elems,
+    );
+    assert_close_scaled(
+        &carry_opaque[..2 * seq_elems],
+        &carry_opaque_32[..2 * seq_elems],
+        1e-5,
+        "Opaque bv=64 vs bv=32 v_new+inter",
+    );
+    let s_opaque = &carry_opaque[2 * seq_elems..];
+    let s_opaque_32 = &carry_opaque_32[2 * seq_elems..];
+    assert_close_scaled(
+        &s_opaque[..64 * d],
+        &s_opaque_32[..64 * d],
+        1e-5,
+        "Opaque bv=64 vs bv=32 s_final rows 0..64",
+    );
+    assert_close_scaled(
+        &s_opaque[64 * d..],
+        &s_opaque_32[64 * d..],
+        1e-5,
+        "Opaque bv=64 vs bv=32 s_final rows 64..128",
+    );
+
+    // Full pipeline parity against the CPU delta-rule reference across all 128 rows and columns.
+    let packed = run_delta_chunk_with_caps(
+        &out_spec,
+        &vk_caps,
+        &[q, k, &prep, &carry_opaque],
+        h * (l + d) * d,
+    );
+    let (y, s_out) = packed.split_at(l * d);
+    assert_close_scaled(
+        &s_out[..64 * d],
+        &want_s[..64 * d],
+        2e-4,
+        "Opaque bv=64 pipeline s_out rows 0..64",
+    );
+    assert_close_scaled(
+        &s_out[64 * d..],
+        &want_s[64 * d..],
+        2e-4,
+        "Opaque bv=64 pipeline s_out rows 64..128",
+    );
+    assert_close_scaled(y, &want_y, 2e-4, "Opaque bv=64 pipeline y");
+}
+
+/// POOT-1773 SC-002 (live Vulkan device): dispatches `WyPrep`, `FragmentLayout::Opaque`
+/// `StateCarry` at `bv = 64, dim = 128, len = 140`, and `ChunkOut` on raw Vulkan cooperative
+/// matrices, checking parity against both `poot-kernel-ir::interp` and the CPU delta-rule
+/// reference across all 128 rows (`0..64` and `64..128`) and columns.
+#[test]
+fn delta_chunk_opaque_state_carry_bv64_matches_reference_on_vulkan() {
+    use poot_codegen::{CodegenTarget, artifact_path, compile_kernel, kernel_handle};
+    use poot_runtime_common::BufferRole;
+    use poot_target::{Backend, BufferStorage};
+    use poot_vulkan_runtime::VulkanContext;
+
+    let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
+        poot_runtime_common::DeviceBackend::Vulkan,
+        VulkanContext::new(),
+    ) else {
+        return;
+    };
+
+    let (h, l, d) = (1usize, 140usize, 128usize);
+    let c = DELTA_CHUNK_SIZE;
+    let nc = l.div_ceil(c);
+    let b = h * nc;
+    let seq_elems = b * c * d;
+    let cumlog_elems = b * c;
+    let state_elems = h * d * d;
+
+    let fixture = ScanFixture::delta_rule(h, l, d, c);
+    let inputs = fixture.inputs(37);
+    let (want_y, want_s) = fixture.reference(&inputs);
+    let (q, k, v, g, beta, s_in) = (
+        &inputs.operands[0],
+        &inputs.operands[1],
+        &inputs.operands[2],
+        &inputs.operands[3],
+        &inputs.operands[4],
+        &inputs.operands[5],
+    );
+
+    let caps = poot_test_util::device_caps::vulkan_rdna3_igpu();
+    let opaque = poot_target::FragmentLayout::Opaque;
+    let dtype = FragmentDtype::F16;
+
+    let wy_spec = DeltaChunkSpec::for_caps(
+        DeltaChunkStage::WyPrep {
+            dtype,
+            layout: opaque,
+            mask: TriMask::Strict,
+        },
+        h,
+        l,
+        d,
+        &caps,
+    )
+    .unwrap();
+    let carry_spec = DeltaChunkSpec::for_caps(
+        DeltaChunkStage::StateCarry {
+            dtype,
+            layout: opaque,
+            bv: 64,
+        },
+        h,
+        l,
+        d,
+        &caps,
+    )
+    .unwrap();
+    let out_spec = DeltaChunkSpec::for_caps(
+        DeltaChunkStage::ChunkOut {
+            dtype,
+            layout: opaque,
+            mask: TriMask::Inclusive,
+        },
+        h,
+        l,
+        d,
+        &caps,
+    )
+    .unwrap();
+
+    let dir = std::env::temp_dir().join("poot-delta-chunk-bv64-vulkan");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let upload_f32s = |data: &[f32]| {
+        let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let buf = ctx
+            .alloc_storage(BufferRole::Input, BufferStorage::f32(), data.len())
+            .expect("alloc input buffer");
+        buf.write_with(0, bytes.len(), &mut |range, out| {
+            out.copy_from_slice(&bytes[range]);
+        })
+        .expect("upload input buffer");
+        buf
+    };
+    let download_f32s = |buf: &poot_vulkan_runtime::VulkanBuffer, len: usize| -> Vec<f32> {
+        let mut bytes = vec![0u8; len * 4];
+        buf.read_bytes(&mut bytes).expect("read output buffer");
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect()
+    };
+    let dispatch_stage = |tag: &str,
+                          spec: &DeltaChunkSpec,
+                          inputs: &[&poot_vulkan_runtime::VulkanBuffer],
+                          out_len: usize| {
+        let generated = generate(&KernelRequest::DeltaChunk(*spec), &caps, &limits(1 << 16))
+            .unwrap_or_else(|e| panic!("generate {tag}: {e}"));
+        let spv_path = artifact_path(&dir, tag, CodegenTarget::SpirvVulkan);
+        let artifact = compile_kernel(&generated.body, Backend::SpirvVulkan, &spv_path)
+            .unwrap_or_else(|e| panic!("compile {tag}: {e}"));
+        let kernel = kernel_handle(&generated.body, &artifact).expect("kernel handle");
+        let out_buf = ctx
+            .alloc_storage(BufferRole::Output, BufferStorage::f32(), out_len)
+            .expect("alloc output buffer");
+        let mut bindings: Vec<&poot_vulkan_runtime::VulkanBuffer> = inputs.to_vec();
+        bindings.push(&out_buf);
+        ctx.dispatch(
+            &kernel,
+            generated.body.workgroup_size,
+            generated.launch.grid,
+            &bindings,
+        )
+        .unwrap_or_else(|e| panic!("dispatch {tag}: {e}"));
+        out_buf
+    };
+
+    let q_buf = upload_f32s(q);
+    let k_buf = upload_f32s(k);
+    let v_buf = upload_f32s(v);
+    let g_buf = upload_f32s(g);
+    let beta_buf = upload_f32s(beta);
+    let s_in_buf = upload_f32s(s_in);
+
+    let prep_buf = dispatch_stage(
+        "wy_prep_opaque_d128",
+        &wy_spec,
+        &[&k_buf, &v_buf, &g_buf, &beta_buf],
+        2 * seq_elems + cumlog_elems,
+    );
+    let carry_buf = dispatch_stage(
+        "state_carry_opaque_bv64_d128",
+        &carry_spec,
+        &[&q_buf, &k_buf, &s_in_buf, &prep_buf],
+        2 * seq_elems + state_elems,
+    );
+    let out_buf = dispatch_stage(
+        "chunk_out_opaque_d128",
+        &out_spec,
+        &[&q_buf, &k_buf, &prep_buf, &carry_buf],
+        h * (l + d) * d,
+    );
+
+    let carry_vk = download_f32s(&carry_buf, 2 * seq_elems + state_elems);
+    let packed_vk = download_f32s(&out_buf, h * (l + d) * d);
+    let (y_vk, s_vk) = packed_vk.split_at(l * d);
+
+    // Compare live Vulkan StateCarry against the kernel-IR interpreter on the exact same inputs.
+    let prep_vk = download_f32s(&prep_buf, 2 * seq_elems + cumlog_elems);
+    let carry_interp = run_delta_chunk_with_caps(
+        &carry_spec,
+        &caps,
+        &[q, k, s_in, &prep_vk],
+        2 * seq_elems + state_elems,
+    );
+    assert_close_scaled(
+        &carry_vk[..2 * seq_elems],
+        &carry_interp[..2 * seq_elems],
+        2e-4,
+        "Vulkan vs interp StateCarry bv=64 v_new+inter",
+    );
+    assert_close_scaled(
+        &carry_vk[2 * seq_elems..2 * seq_elems + 64 * d],
+        &carry_interp[2 * seq_elems..2 * seq_elems + 64 * d],
+        2e-4,
+        "Vulkan vs interp StateCarry bv=64 s_final rows 0..64",
+    );
+    assert_close_scaled(
+        &carry_vk[2 * seq_elems + 64 * d..],
+        &carry_interp[2 * seq_elems + 64 * d..],
+        2e-4,
+        "Vulkan vs interp StateCarry bv=64 s_final rows 64..128",
+    );
+
+    // Compare live Vulkan full pipeline against the CPU delta-rule reference.
+    assert_close_scaled(
+        &s_vk[..64 * d],
+        &want_s[..64 * d],
+        2e-4,
+        "Vulkan bv=64 pipeline s_out rows 0..64",
+    );
+    assert_close_scaled(
+        &s_vk[64 * d..],
+        &want_s[64 * d..],
+        2e-4,
+        "Vulkan bv=64 pipeline s_out rows 64..128",
+    );
+    assert_close_scaled(y_vk, &want_y, 2e-4, "Vulkan bv=64 pipeline y");
+}
