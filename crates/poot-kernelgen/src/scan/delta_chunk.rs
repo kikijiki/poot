@@ -67,7 +67,7 @@ const SOLVE_FLOATS: usize = DELTA_CHUNK_SIZE * T_STRIDE;
 const OPAQUE_SPILL_FLOATS: usize = (WAVES_M * WAVES_N) * 2 * FRAG_EDGE * FRAG_EDGE;
 
 /// Minimum workgroup-local memory (bytes) required by [`DeltaChunkStage::WyPrep`] on `Declared`
-/// matrix-unit targets (`Opaque` targets check their larger `spec.lds_bytes()` in `for_caps`).
+/// matrix-unit targets (`Opaque` targets check their larger `spec.lds_bytes()` in `for_caps_with`).
 pub const DELTA_CHUNK_MIN_LDS_BYTES: u64 = ((SOLVE_FLOATS + 64 + 64 + 128) * 4
     + (DELTA_CHUNK_SIZE * STRIDE_64 + 32 * STRIDE_64) * 2)
     as u64;
@@ -195,19 +195,6 @@ pub struct DeltaChunkSpec {
 const GENERATOR: &str = "delta_chunk_body";
 
 impl DeltaChunkSpec {
-    /// Construct a [`DeltaChunkSpec`] with `ScanQkRepeat::None` and packed output (`split_state = false`),
-    /// folded to fit `caps.max_grid`, `u32` thread extents, and `caps.lds_bytes`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn for_caps(
-        stage: DeltaChunkStage,
-        heads: usize,
-        len: usize,
-        dim: usize,
-        caps: &DeviceCaps,
-    ) -> Result<Self, KernelGenError> {
-        Self::for_caps_with(stage, heads, len, dim, ScanQkRepeat::None, false, caps)
-    }
-
     /// Construct a [`DeltaChunkSpec`] with explicit `qk_repeat` and `split_state`, folded to fit
     /// `caps.max_grid`, `u32` thread extents, and `caps.lds_bytes`.
     pub fn for_caps_with(

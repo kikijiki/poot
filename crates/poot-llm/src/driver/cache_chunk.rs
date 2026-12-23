@@ -194,27 +194,30 @@ pub(crate) fn profile_of_program(
         let g = stage.graph();
         for eqn in g.eqns() {
             let found = match &eqn.op {
-                OpKind::IndexedMatMul { .. }
+                OpKind::IndexedMatMul { rows, .. }
                 | OpKind::ContractionEpilogue {
-                    head: ContractionHead::Indexed { .. },
+                    head: ContractionHead::Indexed { rows, .. },
                     ..
                 } => {
-                    let x_rows = first_dim(g, eqn.inputs.first());
+                    let x_rows = first_dim(g, eqn.inputs.first())
+                        .and_then(|r| r.checked_mul(rows.row_divisor()));
                     let experts = first_dim(g, eqn.inputs.get(1));
                     x_rows.zip(experts)
                 }
                 OpKind::PackedContraction {
-                    rows: ContractionRows::Indexed { experts, .. },
+                    rows: ContractionRows::Indexed { experts, rows },
                     ..
                 }
                 | OpKind::ContractionEpilogue {
                     head:
                         ContractionHead::Packed {
-                            rows: ContractionRows::Indexed { experts, .. },
+                            rows: ContractionRows::Indexed { experts, rows },
                             ..
                         },
                     ..
-                } => first_dim(g, eqn.inputs.first()).map(|x_rows| (x_rows, *experts)),
+                } => first_dim(g, eqn.inputs.first())
+                    .and_then(|r| r.checked_mul(rows.row_divisor()))
+                    .map(|x_rows| (x_rows, *experts)),
                 OpKind::ExpertGroup { experts, .. } => {
                     first_dim(g, eqn.inputs.first()).map(|id_rows| (id_rows, *experts))
                 }

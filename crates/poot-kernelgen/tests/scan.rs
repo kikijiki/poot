@@ -24,6 +24,24 @@ fn limits(max_instructions: usize) -> BodyLimits {
     }
 }
 
+fn spec_for_caps(
+    stage: DeltaChunkStage,
+    heads: usize,
+    len: usize,
+    dim: usize,
+    caps: &poot_target::DeviceCaps,
+) -> Result<DeltaChunkSpec, KernelGenError> {
+    DeltaChunkSpec::for_caps_with(
+        stage,
+        heads,
+        len,
+        dim,
+        poot_graph_ir::ScanQkRepeat::None,
+        false,
+        caps,
+    )
+}
+
 /// A request for `state_cols` state columns per workgroup, each shared by `row_split` lanes.
 fn spec(fixture: &ScanFixture, state_cols: usize, row_split: usize) -> ScanSpec {
     ScanSpec {
@@ -259,7 +277,7 @@ fn run_chunked_pipeline_interp_with_inputs(
     let layout = poot_target::FragmentLayout::Opaque;
     let dtype = FragmentDtype::F16;
     let bv = DeltaChunkStage::choose_bv(h, d, layout, &caps);
-    let mk = |stage| DeltaChunkSpec::for_caps(stage, h, l, d, &caps).unwrap();
+    let mk = |stage| spec_for_caps(stage, h, l, d, &caps).unwrap();
 
     let prep = run_delta_chunk(
         &mk(DeltaChunkStage::WyPrep {
@@ -334,9 +352,8 @@ fn delta_chunk_folds_x_groups_without_u32_thread_wrap() {
     };
     // 256 heads * 65_536 chunks = 16_777_216 workgroups (1 << 24); * 256 threads == 2^32,
     // which would overflow u32 unless max_x is clamped to u32::MAX / lanes.
-    let spec =
-        DeltaChunkSpec::for_caps(nvptx_stage, 256, 65_536 * DELTA_CHUNK_SIZE, 128, &huge_caps)
-            .expect("large launch folds cleanly onto Y");
+    let spec = spec_for_caps(nvptx_stage, 256, 65_536 * DELTA_CHUNK_SIZE, 128, &huge_caps)
+        .expect("large launch folds cleanly onto Y");
     assert_eq!(spec.workgroups(), 1usize << 24);
     assert!(spec.x_groups <= (u32::MAX / 256) as usize);
     let generated = generate(
@@ -358,8 +375,8 @@ fn delta_chunk_folds_x_groups_without_u32_thread_wrap() {
         layout: poot_target::FragmentLayout::Opaque,
         mask: TriMask::Strict,
     };
-    let spec_wide = DeltaChunkSpec::for_caps(vk_stage, 48, 4096, 128, &wide_caps).unwrap();
-    let spec_narrow = DeltaChunkSpec::for_caps(vk_stage, 48, 4096, 128, &narrow_caps).unwrap();
+    let spec_wide = spec_for_caps(vk_stage, 48, 4096, 128, &wide_caps).unwrap();
+    let spec_narrow = spec_for_caps(vk_stage, 48, 4096, 128, &narrow_caps).unwrap();
     assert_ne!(spec_wide.x_groups, spec_narrow.x_groups);
     let hash_of = |s: &DeltaChunkSpec| {
         let mut hasher = DefaultHasher::new();
@@ -385,7 +402,7 @@ fn delta_chunk_handles_steep_decay_and_padded_ut_solve_guard() {
     let seq_elems = b * c * fixture.width;
     let cumlog_elems = b * c;
     let caps = poot_test_util::device_caps::vulkan_rdna3_igpu();
-    let wy_spec = DeltaChunkSpec::for_caps(
+    let wy_spec = spec_for_caps(
         DeltaChunkStage::WyPrep {
             dtype: FragmentDtype::F16,
             layout: poot_target::FragmentLayout::Opaque,
@@ -474,7 +491,7 @@ fn delta_chunk_opaque_state_carry_lds_and_bv_selection() {
     let rdna3 = poot_target::FragmentLayout::Declared(poot_target::LaneMap::Rdna3);
 
     // 1. LDS declaration and generated workgroup_locals at dim = 128, bv = 64 (Opaque).
-    let spec_64 = DeltaChunkSpec::for_caps(
+    let spec_64 = spec_for_caps(
         DeltaChunkStage::StateCarry {
             dtype: FragmentDtype::F16,
             layout: opaque,
@@ -509,7 +526,7 @@ fn delta_chunk_opaque_state_carry_lds_and_bv_selection() {
     assert_eq!(spill_64.len, 4_096);
 
     // 2. LDS declaration at dim = 128, bv = 32 (Opaque): 8 KiB spill, 28,416 B total.
-    let spec_32 = DeltaChunkSpec::for_caps(
+    let spec_32 = spec_for_caps(
         DeltaChunkStage::StateCarry {
             dtype: FragmentDtype::F16,
             layout: opaque,
@@ -532,7 +549,7 @@ fn delta_chunk_opaque_state_carry_lds_and_bv_selection() {
     assert_eq!(gen_32.body.workgroup_locals.last().unwrap().len, 2_048);
 
     // 3. Invalid bv and tight LDS bounds are rejected cleanly.
-    let bad_bv = DeltaChunkSpec::for_caps(
+    let bad_bv = spec_for_caps(
         DeltaChunkStage::StateCarry {
             dtype: FragmentDtype::F16,
             layout: opaque,
@@ -547,7 +564,7 @@ fn delta_chunk_opaque_state_carry_lds_and_bv_selection() {
 
     let mut tight_lds_caps = vk_caps;
     tight_lds_caps.lds_bytes = 48_383;
-    let too_small = DeltaChunkSpec::for_caps(
+    let too_small = spec_for_caps(
         DeltaChunkStage::StateCarry {
             dtype: FragmentDtype::F16,
             layout: opaque,
@@ -622,7 +639,7 @@ fn delta_chunk_opaque_state_carry_bv64_matches_reference_and_spirv_val() {
     let declared = poot_target::FragmentLayout::Declared(poot_target::LaneMap::Rdna3);
     let dtype = FragmentDtype::F16;
 
-    let wy_spec = DeltaChunkSpec::for_caps(
+    let wy_spec = spec_for_caps(
         DeltaChunkStage::WyPrep {
             dtype,
             layout: opaque,
@@ -634,7 +651,7 @@ fn delta_chunk_opaque_state_carry_bv64_matches_reference_and_spirv_val() {
         &vk_caps,
     )
     .unwrap();
-    let carry_opaque_spec = DeltaChunkSpec::for_caps(
+    let carry_opaque_spec = spec_for_caps(
         DeltaChunkStage::StateCarry {
             dtype,
             layout: opaque,
@@ -646,7 +663,7 @@ fn delta_chunk_opaque_state_carry_bv64_matches_reference_and_spirv_val() {
         &vk_caps,
     )
     .unwrap();
-    let carry_opaque_32_spec = DeltaChunkSpec::for_caps(
+    let carry_opaque_32_spec = spec_for_caps(
         DeltaChunkStage::StateCarry {
             dtype,
             layout: opaque,
@@ -658,7 +675,7 @@ fn delta_chunk_opaque_state_carry_bv64_matches_reference_and_spirv_val() {
         &vk_caps,
     )
     .unwrap();
-    let carry_declared_spec = DeltaChunkSpec::for_caps(
+    let carry_declared_spec = spec_for_caps(
         DeltaChunkStage::StateCarry {
             dtype,
             layout: declared,
@@ -670,7 +687,7 @@ fn delta_chunk_opaque_state_carry_bv64_matches_reference_and_spirv_val() {
         &rocm_caps,
     )
     .unwrap();
-    let out_spec = DeltaChunkSpec::for_caps(
+    let out_spec = spec_for_caps(
         DeltaChunkStage::ChunkOut {
             dtype,
             layout: opaque,
@@ -829,7 +846,7 @@ fn delta_chunk_opaque_state_carry_bv64_matches_reference_on_vulkan() {
     let opaque = poot_target::FragmentLayout::Opaque;
     let dtype = FragmentDtype::F16;
 
-    let wy_spec = DeltaChunkSpec::for_caps(
+    let wy_spec = spec_for_caps(
         DeltaChunkStage::WyPrep {
             dtype,
             layout: opaque,
@@ -841,7 +858,7 @@ fn delta_chunk_opaque_state_carry_bv64_matches_reference_on_vulkan() {
         &caps,
     )
     .unwrap();
-    let carry_spec = DeltaChunkSpec::for_caps(
+    let carry_spec = spec_for_caps(
         DeltaChunkStage::StateCarry {
             dtype,
             layout: opaque,
@@ -853,7 +870,7 @@ fn delta_chunk_opaque_state_carry_bv64_matches_reference_on_vulkan() {
         &caps,
     )
     .unwrap();
-    let out_spec = DeltaChunkSpec::for_caps(
+    let out_spec = spec_for_caps(
         DeltaChunkStage::ChunkOut {
             dtype,
             layout: opaque,

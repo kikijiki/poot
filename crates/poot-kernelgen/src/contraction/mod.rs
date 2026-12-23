@@ -1021,7 +1021,49 @@ impl RegisterTiling {
         }
         let mut sibling_caps = *caps;
         sibling_caps.async_global_to_lds = false;
-        let mut ranked: Vec<(f64, Self)> = Self::prefiltered(shape, &sibling_caps, feasibility)
+        let mut candidates = Self::prefiltered(shape, &sibling_caps, feasibility);
+        if matches!(feasibility, Feasibility::Model) {
+            // `fragment_depth` picks only the deepest whole-request depth (`d = 64` on 16-bit weights), which on
+            // `128x128` requires `36,864` B LDS (`> 32,768` B = 1 WG/CU on 64 KiB per-CU LDS). Include any
+            // shallower whole-request depth (`d = 32` -> `20,480` B LDS = 3 WGs/CU) that restores
+            // `fill_workgroups_per_unit` LDS co-residency so `ContractionCost` weighs `128x128 d=32` against
+            // narrower `d=64` tiles.
+            let fill_wgs = sibling_caps.gemm_launch().fill_workgroups_per_unit.max(1) as usize;
+            let per_cu_lds = sibling_caps
+                .lds_bytes_per_compute_unit
+                .known()
+                .unwrap_or(u64::from(sibling_caps.lds_bytes)) as usize;
+            let co_resident_lds = per_cu_lds / fill_wgs;
+            let run = RunLength::dividing(shape.k);
+            let runs = RunRegisters::of(shape, run);
+            let mut extras = Vec::new();
+            for &tiling in &candidates {
+                if !matches!(tiling.micro, MicroTile::Fragment(_)) {
+                    continue;
+                }
+                let wg_lds = tiled::lds_bytes(tiling.launch_shape(sibling_caps.lds_bytes as usize));
+                if wg_lds <= co_resident_lds {
+                    continue;
+                }
+                for &depth in Self::whole_request_depths(shape).iter().rev() {
+                    if depth >= tiling.depth {
+                        continue;
+                    }
+                    let alt = Self { depth, ..tiling };
+                    let alt_lds =
+                        tiled::lds_bytes(alt.launch_shape(sibling_caps.lds_bytes as usize));
+                    if alt_lds <= co_resident_lds
+                        && runs
+                            .is_some_and(|r| alt.runs_on(shape, &sibling_caps, r, Bound::HeldShare))
+                    {
+                        extras.push(alt);
+                        break;
+                    }
+                }
+            }
+            candidates.extend(extras);
+        }
+        let mut ranked: Vec<(f64, Self)> = candidates
             .into_iter()
             .filter_map(|tiling| {
                 let (edge_m, edge_n) = tiling.output_tile();
@@ -2470,7 +2512,9 @@ mod tests {
             assert_eq!(t.output_tile(), (64, 128), "{t:?}");
         }
 
-        // 3. Bf16 M=1024, K=2048, ns=[8192, 2048] (B footprint >> A footprint -> 128x64, 27,648 B).
+        // 3. Bf16 M=1024, K=2048, ns=[8192, 2048] steps 128x128 from d=64 (36,864 B, 1 WG/CU) to d=32
+        //    (20,480 B <= 32,768 B, 3 WGs/CU), while M=512, ns=[1024, 256] (40 WGs at 128x128, B > A) picks
+        //    128x64 (80 WGs, 27,648 B) over 64x128.
         {
             let sh = TiledShape {
                 blocks: 1,
@@ -2491,7 +2535,24 @@ mod tests {
                 lds <= half_lds,
                 "Bf16 [8192, 2048] must use <= {half_lds} B LDS for 2-WG/CU residency, got {lds} ({t:?})"
             );
-            assert_eq!(t.output_tile(), (128, 64), "{t:?}");
+            assert_eq!(t.output_tile(), (128, 128), "{t:?}");
+            assert_eq!(t.depth(), 32, "{t:?}");
+
+            let sh_tie = TiledShape {
+                m_per_block: 512,
+                out_per_block: 1280,
+                ..sh
+            };
+            let t_tie = RegisterTiling::sibling_tiling(
+                sh_tie,
+                &[1024, 256],
+                &rocm_caps,
+                Feasibility::Model,
+            )
+            .expect("rocm bf16 [1024, 256] tiling");
+            let tie_lds = tiled::lds_bytes(t_tie.launch_shape(rocm_caps.lds_bytes as usize));
+            assert!(tie_lds <= half_lds, "tie LDS={tie_lds}");
+            assert_eq!(t_tie.output_tile(), (128, 64), "{t_tie:?}");
         }
 
         // 4. Q8_0 GDN M=1024, K=2048, ns=[8192, 4096, 32, 32] stays on 128x128 d=32 (20,480 B LDS).
@@ -2547,8 +2608,9 @@ mod tests {
             assert_eq!(
                 t.output_tile(),
                 (128, 128),
-                "with 128 KiB per-CU LDS, 36,864 B fits 3 WGs/CU so 128x128 wins: {t:?}"
+                "with 128 KiB per-CU LDS, 36,864 B fits 3 WGs/CU so 128x128 d=64 wins: {t:?}"
             );
+            assert_eq!(t.depth(), 64, "{t:?}");
         }
     }
 }
