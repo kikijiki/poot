@@ -268,6 +268,9 @@ pub(super) fn emit_selected_single_walk(
     let cursors: Vec<Local> = (0..sel.queries.len())
         .map(|_| c.var(Ty::Usize, Rvalue::Use(cu(0))))
         .collect();
+    let head_blks: Vec<Local> = (0..sel.queries.len())
+        .map(|_| c.var(Ty::Usize, Rvalue::Use(cu(max_blocks))))
+        .collect();
     let tail_rems: Vec<Local> = sel
         .queries
         .iter()
@@ -280,6 +283,75 @@ pub(super) fn emit_selected_single_walk(
     let prev_blk = c.var(Ty::Usize, Rvalue::Use(cu(0)));
     let more = c.var(Ty::Bool, Rvalue::Use(Operand::Const(Constant::Bool(true))));
     let dummy_k0 = c.usize_const(0);
+
+    // Advance one query's cursor until its next valid, causal, in-range, strictly increasing block is cached
+    // in `head_blks[b]`, or `max_blocks` once exhausted. Each valid `ids` entry is loaded at most once.
+    let refill_head = |c: &mut Cfg, q: &QueryStream, cursor: Local, head: Local| {
+        let searching = c.var(Ty::Bool, Rvalue::Use(op(q.active)));
+        c.assign(Place::local(head), Rvalue::Use(cu(max_blocks)));
+        c.while_(
+            |c| {
+                c.emit(|e| {
+                    let cur_b = e.let_(Ty::Usize, Rvalue::Use(op(cursor)));
+                    let in_k = bin(e, Ty::Bool, BinOp::Lt, op(cur_b), cu(k));
+                    bin(e, Ty::Bool, BinOp::BitAnd, op(searching), op(in_k))
+                })
+            },
+            |c| {
+                c.emit(|e| {
+                    let zero_i32 = Operand::Const(Constant::I32(0));
+                    let cur_b = e.let_(Ty::Usize, Rvalue::Use(op(cursor)));
+                    let id_at = uu(e, BinOp::Add, q.ids_row, cur_b);
+                    let raw_id = e.let_(
+                        Ty::I32,
+                        Rvalue::Use(crate::helpers::copy(elem(sel.ids, id_at))),
+                    );
+                    let id_nonneg = bin(e, Ty::Bool, BinOp::Ge, op(raw_id), zero_i32.clone());
+                    let id_clamped_i32 = bin(e, Ty::I32, BinOp::Max, op(raw_id), zero_i32);
+                    let id_clamped = e.let_(
+                        Ty::Usize,
+                        Rvalue::Cast {
+                            to: Ty::Usize,
+                            operand: op(id_clamped_i32),
+                        },
+                    );
+                    let id_in_range = bin(e, Ty::Bool, BinOp::Lt, op(id_clamped), cu(max_blocks));
+                    let safe_id = select(e, Ty::Usize, id_in_range, op(id_clamped), cu(0));
+                    let id_start = un(e, BinOp::Mul, safe_id, ratio);
+                    let id_causal = bin(e, Ty::Bool, BinOp::Le, op(id_start), op(q.pos));
+                    let had_prev = e.let_(Ty::Bool, Rvalue::Use(op(has_prev)));
+                    let last_b = e.let_(Ty::Usize, Rvalue::Use(op(prev_blk)));
+                    let gt_prev = bin(e, Ty::Bool, BinOp::Gt, op(id_clamped), op(last_b));
+                    let fresh = select(
+                        e,
+                        Ty::Bool,
+                        had_prev,
+                        op(gt_prev),
+                        Operand::Const(Constant::Bool(true)),
+                    );
+                    let v0 = bin(e, Ty::Bool, BinOp::BitAnd, op(id_nonneg), op(id_in_range));
+                    let v1 = bin(e, Ty::Bool, BinOp::BitAnd, op(id_causal), op(fresh));
+                    let valid = bin(e, Ty::Bool, BinOp::BitAnd, op(v0), op(v1));
+                    let next_cur = un(e, BinOp::Add, cur_b, 1);
+                    e.assign(Place::local(cursor), Rvalue::Use(op(next_cur)));
+                    let next_head = select(e, Ty::Usize, valid, op(id_clamped), cu(max_blocks));
+                    e.assign(Place::local(head), Rvalue::Use(op(next_head)));
+                    let keep = select(
+                        e,
+                        Ty::Bool,
+                        valid,
+                        Operand::Const(Constant::Bool(false)),
+                        Operand::Const(Constant::Bool(true)),
+                    );
+                    e.assign(Place::local(searching), Rvalue::Use(op(keep)));
+                });
+            },
+        );
+    };
+
+    for (b, q) in sel.queries.iter().enumerate() {
+        refill_head(c, q, cursors[b], head_blks[b]);
+    }
 
     c.while_(
         |c| c.emit(|e| e.let_(Ty::Bool, Rvalue::Use(op(more)))),
@@ -296,146 +368,10 @@ pub(super) fn emit_selected_single_walk(
                 |c| {
                     let need_pop = c.bin(Ty::Bool, BinOp::Eq, op(cur_blk), cu(max_blocks));
                     c.if_then(need_pop, |c| {
-                        // Advance each query cursor past any invalid, non-causal, out-of-range, or already-emitted
-                        // slot so sparse `-1` holes or masked entries inside `0..k` never stall later valid blocks.
-                        for (b, q) in sel.queries.iter().enumerate() {
-                            c.while_(
-                                |c| {
-                                    c.emit(|e| {
-                                        let zero_i32 = Operand::Const(Constant::I32(0));
-                                        let cur_b = e.let_(Ty::Usize, Rvalue::Use(op(cursors[b])));
-                                        let in_k = bin(e, Ty::Bool, BinOp::Lt, op(cur_b), cu(k));
-                                        let has_slot =
-                                            bin(e, Ty::Bool, BinOp::BitAnd, op(q.active), op(in_k));
-                                        let safe_slot =
-                                            select(e, Ty::Usize, has_slot, op(cur_b), cu(0));
-                                        let id_at = uu(e, BinOp::Add, q.ids_row, safe_slot);
-                                        let raw_id = e.let_(
-                                            Ty::I32,
-                                            Rvalue::Use(crate::helpers::copy(elem(sel.ids, id_at))),
-                                        );
-                                        let id_nonneg = bin(
-                                            e,
-                                            Ty::Bool,
-                                            BinOp::Ge,
-                                            op(raw_id),
-                                            zero_i32.clone(),
-                                        );
-                                        let id_clamped_i32 =
-                                            bin(e, Ty::I32, BinOp::Max, op(raw_id), zero_i32);
-                                        let id_clamped = e.let_(
-                                            Ty::Usize,
-                                            Rvalue::Cast {
-                                                to: Ty::Usize,
-                                                operand: op(id_clamped_i32),
-                                            },
-                                        );
-                                        let id_in_range = bin(
-                                            e,
-                                            Ty::Bool,
-                                            BinOp::Lt,
-                                            op(id_clamped),
-                                            cu(max_blocks),
-                                        );
-                                        let safe_id = select(
-                                            e,
-                                            Ty::Usize,
-                                            id_in_range,
-                                            op(id_clamped),
-                                            cu(0),
-                                        );
-                                        let id_start = un(e, BinOp::Mul, safe_id, ratio);
-                                        let id_causal =
-                                            bin(e, Ty::Bool, BinOp::Le, op(id_start), op(q.pos));
-                                        let had_prev = e.let_(Ty::Bool, Rvalue::Use(op(has_prev)));
-                                        let last_b = e.let_(Ty::Usize, Rvalue::Use(op(prev_blk)));
-                                        let gt_prev =
-                                            bin(e, Ty::Bool, BinOp::Gt, op(id_clamped), op(last_b));
-                                        let fresh = select(
-                                            e,
-                                            Ty::Bool,
-                                            had_prev,
-                                            op(gt_prev),
-                                            Operand::Const(Constant::Bool(true)),
-                                        );
-                                        let v0 = bin(
-                                            e,
-                                            Ty::Bool,
-                                            BinOp::BitAnd,
-                                            op(id_nonneg),
-                                            op(id_in_range),
-                                        );
-                                        let v1 = bin(
-                                            e,
-                                            Ty::Bool,
-                                            BinOp::BitAnd,
-                                            op(id_causal),
-                                            op(fresh),
-                                        );
-                                        let id_valid =
-                                            bin(e, Ty::Bool, BinOp::BitAnd, op(v0), op(v1));
-                                        let not_valid = select(
-                                            e,
-                                            Ty::Bool,
-                                            id_valid,
-                                            Operand::Const(Constant::Bool(false)),
-                                            Operand::Const(Constant::Bool(true)),
-                                        );
-                                        bin(e, Ty::Bool, BinOp::BitAnd, op(has_slot), op(not_valid))
-                                    })
-                                },
-                                |c| {
-                                    c.emit(|e| {
-                                        let cur_b = e.let_(Ty::Usize, Rvalue::Use(op(cursors[b])));
-                                        let next_cur = un(e, BinOp::Add, cur_b, 1);
-                                        e.assign(
-                                            Place::local(cursors[b]),
-                                            Rvalue::Use(op(next_cur)),
-                                        );
-                                    });
-                                },
-                            );
-                        }
-                        c.emit(|e| {
-                            let zero_i32 = Operand::Const(Constant::I32(0));
+                        let id_hits = c.emit(|e| {
                             let mut peeked = Vec::with_capacity(sel.queries.len());
                             for (b, q) in sel.queries.iter().enumerate() {
-                                let cur_b = e.let_(Ty::Usize, Rvalue::Use(op(cursors[b])));
-                                let in_k = bin(e, Ty::Bool, BinOp::Lt, op(cur_b), cu(k));
-                                let has_slot =
-                                    bin(e, Ty::Bool, BinOp::BitAnd, op(q.active), op(in_k));
-                                let safe_slot = select(e, Ty::Usize, has_slot, op(cur_b), cu(0));
-                                let id_at = uu(e, BinOp::Add, q.ids_row, safe_slot);
-                                let raw_id = e.let_(
-                                    Ty::I32,
-                                    Rvalue::Use(crate::helpers::copy(elem(sel.ids, id_at))),
-                                );
-                                let id_nonneg =
-                                    bin(e, Ty::Bool, BinOp::Ge, op(raw_id), zero_i32.clone());
-                                let id_clamped_i32 =
-                                    bin(e, Ty::I32, BinOp::Max, op(raw_id), zero_i32.clone());
-                                let id_clamped = e.let_(
-                                    Ty::Usize,
-                                    Rvalue::Cast {
-                                        to: Ty::Usize,
-                                        operand: op(id_clamped_i32),
-                                    },
-                                );
-                                let id_in_range =
-                                    bin(e, Ty::Bool, BinOp::Lt, op(id_clamped), cu(max_blocks));
-                                let safe_id =
-                                    select(e, Ty::Usize, id_in_range, op(id_clamped), cu(0));
-                                let id_start = un(e, BinOp::Mul, safe_id, ratio);
-                                let id_causal =
-                                    bin(e, Ty::Bool, BinOp::Le, op(id_start), op(q.pos));
-                                let valid_0 =
-                                    bin(e, Ty::Bool, BinOp::BitAnd, op(has_slot), op(id_nonneg));
-                                let valid_1 =
-                                    bin(e, Ty::Bool, BinOp::BitAnd, op(id_in_range), op(id_causal));
-                                let id_valid =
-                                    bin(e, Ty::Bool, BinOp::BitAnd, op(valid_0), op(valid_1));
-                                let id_cand =
-                                    select(e, Ty::Usize, id_valid, op(id_clamped), cu(max_blocks));
+                                let head_b = e.let_(Ty::Usize, Rvalue::Use(op(head_blks[b])));
                                 let tail_rem_b = e.let_(Ty::Bool, Rvalue::Use(op(tail_rems[b])));
                                 let tail_cand = select(
                                     e,
@@ -444,19 +380,18 @@ pub(super) fn emit_selected_single_walk(
                                     op(q.tail_block),
                                     cu(max_blocks),
                                 );
-                                let next_b = uu(e, BinOp::Min, id_cand, tail_cand);
-                                peeked.push((cur_b, id_valid, id_clamped, tail_rem_b, next_b));
+                                let next_b = uu(e, BinOp::Min, head_b, tail_cand);
+                                peeked.push((head_b, tail_rem_b, next_b));
                             }
-                            let mut min_blk = peeked[0].4;
-                            for &(_, _, _, _, next_b) in &peeked[1..] {
+                            let mut min_blk = peeked[0].2;
+                            for &(_, _, next_b) in &peeked[1..] {
                                 min_blk = uu(e, BinOp::Min, min_blk, next_b);
                             }
                             let found = bin(e, Ty::Bool, BinOp::Lt, op(min_blk), cu(max_blocks));
                             let mut mask =
                                 e.let_(Ty::U32, Rvalue::Use(Operand::Const(Constant::U32(0))));
-                            for (b, &(cur_b, id_valid, id_clamped, tail_rem_b, next_b)) in
-                                peeked.iter().enumerate()
-                            {
+                            let mut id_hits = Vec::with_capacity(sel.queries.len());
+                            for (b, &(head_b, tail_rem_b, next_b)) in peeked.iter().enumerate() {
                                 let eq_min = bin(e, Ty::Bool, BinOp::Eq, op(next_b), op(min_blk));
                                 let matched =
                                     bin(e, Ty::Bool, BinOp::BitAnd, op(found), op(eq_min));
@@ -469,15 +404,9 @@ pub(super) fn emit_selected_single_walk(
                                 );
                                 mask = select(e, Ty::U32, matched, op(with_bit), op(mask));
 
-                                let id_eq =
-                                    bin(e, Ty::Bool, BinOp::Eq, op(id_clamped), op(min_blk));
-                                let id_hit_0 =
-                                    bin(e, Ty::Bool, BinOp::BitAnd, op(found), op(id_valid));
-                                let id_hit =
-                                    bin(e, Ty::Bool, BinOp::BitAnd, op(id_hit_0), op(id_eq));
-                                let cur_inc = un(e, BinOp::Add, cur_b, 1);
-                                let next_cur = select(e, Ty::Usize, id_hit, op(cur_inc), op(cur_b));
-                                e.assign(Place::local(cursors[b]), Rvalue::Use(op(next_cur)));
+                                let id_eq = bin(e, Ty::Bool, BinOp::Eq, op(head_b), op(min_blk));
+                                let id_hit = bin(e, Ty::Bool, BinOp::BitAnd, op(found), op(id_eq));
+                                id_hits.push(id_hit);
 
                                 let tail_eq = bin(
                                     e,
@@ -511,7 +440,13 @@ pub(super) fn emit_selected_single_walk(
                             let next_prev = select(e, Ty::Usize, found, op(min_blk), op(old_prev));
                             e.assign(Place::local(has_prev), Rvalue::Use(op(next_has_prev)));
                             e.assign(Place::local(prev_blk), Rvalue::Use(op(next_prev)));
+                            id_hits
                         });
+                        for (b, (q, id_hit)) in sel.queries.iter().zip(id_hits).enumerate() {
+                            c.if_then(id_hit, |c| {
+                                refill_head(c, q, cursors[b], head_blks[b]);
+                            });
+                        }
                     });
                     let has_cur = c.bin(Ty::Bool, BinOp::Lt, op(cur_blk), cu(max_blocks));
                     c.if_then(has_cur, |c| {

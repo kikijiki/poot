@@ -840,8 +840,9 @@ const VECTOR_LOAD_BYTES: usize = 16;
 /// registers across the key loop: while they exceed the lane's held share of the register file, the cluster doubles
 /// and the run halves, until the cluster is a full 32 lanes; a state that exceeds the lane's whole file is refused
 /// ([`Capability::AttentionRegisters`]). The workgroup is the lanes that saturate a compute unit
-/// at [`DeviceCaps::gemm_launch`]'s residency (two workgroups resident), in whole subgroups, halved while the end
-/// combine of the clusters (`clusters * n_rep * (dv + 2)` words) exceeds the device's workgroup memory.
+/// at [`DeviceCaps::gemm_launch`]'s residency (two workgroups resident), in whole subgroups, halved while the
+/// batched end combine of the clusters ([`poot_kernelgen::AttentionSpec::clustered_combine_lds_bytes`]) exceeds
+/// the device's workgroup memory.
 pub(crate) fn attention_key_walk(
     (dk, dv, shared_dim): (usize, usize, usize),
     n_rep: usize,
@@ -898,7 +899,8 @@ pub(crate) fn attention_key_walk(
     }
 
     let lds_bytes = caps.lds_bytes as usize;
-    let combine_bytes = |lanes: usize| 4 * (lanes / cluster) * n_rep * (dv + 2);
+    let combine_bytes =
+        |lanes: usize| kg::AttentionSpec::clustered_combine_lds_bytes(lanes / cluster, n_rep, dv);
     let subgroup = max_size as usize;
     let mut lanes = lanes as usize;
     while combine_bytes(lanes) > lds_bytes {
@@ -1398,14 +1400,38 @@ fn attention_tiling_of(
             let two_wg_lds_cap = (per_cu_lds / fill).min(caps.lds_bytes as usize);
             let needs_co_residency = lanes.saturating_mul(fill) <= launch.saturating_lanes as usize;
             let co_resident = usize::from(!needs_co_residency || lds <= two_wg_lds_cap);
-            // Larger ranks first; a fragment tiling's width counts down (the narrowest wins), unchunked staging
-            // wins ahead of chunked staging, 2-WG/CU LDS co-residency (for workgroups narrower than saturating
-            // CU width) ranks ahead of wider `bc`, `DoubleAsync` ranks ahead of `Single` at equal tile shape, and
-            // among chunked stagings the fewest passes win. Among the micro-tiles of one register tiling the fewest
-            // LDS reads per lane and key block win, then the narrower tiles: the pairs the workgroup memory
-            // rejects are not candidates.
-            let rank = match fragment {
-                Some(_) => (
+            let resident_wgs = (per_cu_lds / lds).max(1);
+            let resident_lanes = resident_wgs
+                .saturating_mul(lanes)
+                .min(launch.saturating_lanes as usize);
+            // Half-WG residency granularity (`2 * per_cu_lds / lds`, capped at 6 WGs/WGP = 3 WG/CU)
+            // reflects shared-WGP LDS packing on RDNA3 without over-chunking small head dims.
+            let wgp_wgs = (per_cu_lds.saturating_mul(2) / lds).clamp(1, 6);
+            // Larger ranks first; for non-selected fragment tilings the narrowest workgroup wins at equal
+            // rows, unchunked staging wins ahead of chunked staging, 2-WG/CU LDS co-residency ranks ahead
+            // of wider `bc`, and `DoubleAsync` ranks ahead of `Single`. For block-selected (`SelectedAttention`)
+            // fragment tilings on Declared matrix units, `is_async` stays first (preserving NVIDIA `DoubleAsync`),
+            // then co-resident saturation (`resident_lanes` up to `saturating_lanes`, then shared-WGP LDS packing
+            // `wgp_wgs`) unlocks 128-lane `bc = 64` 2-WG/CU+ schedules on RDNA3.5 while keeping Vulkan Opaque
+            // unchunked `bc = 32` co-resident.
+            let rank = match (fragment, selected) {
+                (Some(config), true)
+                    if matches!(config.layout, poot_target::FragmentLayout::Declared(_)) =>
+                {
+                    (
+                        rows,
+                        is_async,
+                        co_resident,
+                        resident_lanes,
+                        wgp_wgs,
+                        unchunked,
+                        bc,
+                        usize::from(q == QOperand::Held),
+                        usize::MAX - chunk_passes,
+                        k_chunk_rank,
+                    )
+                }
+                (Some(_), _) => (
                     rows,
                     usize::MAX - lanes,
                     unchunked,
@@ -1415,8 +1441,9 @@ fn attention_tiling_of(
                     usize::from(q == QOperand::Held),
                     usize::MAX - chunk_passes,
                     k_chunk_rank,
+                    0,
                 ),
-                None => (
+                (None, _) => (
                     lanes,
                     rows,
                     1,
@@ -1425,6 +1452,7 @@ fn attention_tiling_of(
                     bc,
                     0,
                     usize::MAX - attention_lds_reads(micro, spec, bc),
+                    0,
                     0,
                 ),
             };

@@ -59,8 +59,8 @@ use poot_kernel_ir::{
 };
 
 use self::async_ring::{
-    WarpSoftmaxState, emit_double_async_walk, emit_single_warp_softmax_walk, fast_weight,
-    row_inv_sum, safe_max, stage_p_elements,
+    WarpSoftmaxState, emit_double_async_walk, emit_publish_row_reduce,
+    emit_single_warp_softmax_walk, fast_weight, row_inv_sum, safe_max, stage_p_elements,
 };
 pub(super) use self::layout::lds_bytes;
 use self::layout::{
@@ -350,6 +350,7 @@ pub(super) fn tiled_body(
         packed_p: _,
         packed_v: _,
         warp_row_softmax,
+        warp_reduce_lds: _,
         async_v: _,
         single_pipelined_v: _,
         alias_scratch_in_kv: _,
@@ -859,7 +860,7 @@ fn emit_key_block(
 ) {
     let mut s = emit_stage_and_score_keys(c, walk, block_keys, k0);
     emit_hide_unseen(c, walk, k0, &mut s);
-    c.emit(|e| s.row_reduce(e, BinOp::Max).publish(e, &walk.gs, RED_ARRAY));
+    emit_publish_row_reduce(c, walk, &mut s, BinOp::Max, RED_ARRAY);
     c.barrier();
     let v_first_stage = StageKeys {
         keys: block_keys,
@@ -886,7 +887,7 @@ fn emit_key_block(
             walk.lane,
             walk.scratch,
         );
-        let owners = gs.row_owners();
+        let owners = walk.layout.red_owners();
         count(c, op(lane), tile_rows, lanes, |c, r| {
             c.emit(|e| {
                 let (old, new) = running_max(e, r, owners);
@@ -1299,7 +1300,7 @@ fn emit_weigh_and_stage_values(
     let (tiles, conversions) = (walk.tiles, walk.conversions);
     let BlockWalk { gs, go, .. } = walk;
     let lane = walk.lane;
-    let owners = gs.row_owners();
+    let owners = walk.layout.red_owners();
     emit_stage_value_chunk(c, walk, stage);
     // One lane per row folds the published partial maxima into the row's running maximum and publishes the
     // new maximum and the factor the row's state is rescaled by, so that the `rows x owners` partials are
@@ -1321,7 +1322,9 @@ fn emit_weigh_and_stage_values(
         s.map_rows(e, &maxima, |e, _, m_safe, value| {
             fast_weight(e, value, m_safe)
         });
-        s.row_reduce(e, BinOp::Add).publish(e, gs, RED_ARRAY);
+    });
+    emit_publish_row_reduce(c, walk, &mut s, BinOp::Add, RED_ARRAY);
+    c.emit(|e| {
         stage_p_elements(e, s, tiles.p, out_grid.micro, precision, conversions);
         go.row_values(e, |e, row| e.read_lds(Ty::F32, ALPHA_ARRAY, op(row)))
     })
@@ -1361,7 +1364,7 @@ fn emit_accumulate_output(
         ..
     } = walk.layout;
     let (tiles, go, lane) = (walk.tiles, &walk.go, walk.lane);
-    let owners = walk.gs.row_owners();
+    let owners = walk.layout.red_owners();
     product(c, out_grid.micro, go, acc_o, (tiles.p, tiles.v), v_chunk);
     for j0 in (v_chunk..bc).step_by(v_chunk) {
         c.barrier();

@@ -21,10 +21,10 @@
 //! visited range loads nothing and scores `-inf` rather than leaving the loop (its few address reads, of a slot
 //! map or a mask word, use the range's first key).
 //!
-//! One workgroup-memory pass ends the walk. Each lane publishes its accumulator runs, and the cluster its
-//! `(m, l)`, into a `[cluster][head][dv + 2]` slab; one barrier; then the lanes, over `(head, channel)`, merge the
-//! clusters in cluster order with the `(m, l)` algebra and write the normalized output row (streaming), or the
-//! unnormalized partial state a split-KV stage one hands to its combine.
+//! One or more workgroup-memory passes end the walk. Each cluster publishes its `(m, l)` metadata for all
+//! `n_rep` heads once into `[cluster][head][2]`, then streams `head_batch` heads per pass through a bounded
+//! `[cluster][head_batch][dv]` accumulator merge buffer (`<= 16 KiB` whenever one head fits), with barriers
+//! separating publish and merge so multi-head wide-`dv` decode kernels stay co-resident on the CU.
 
 use poot_kernel_ir::{
     BinOp, Body, Constant, IndexAxis, Local, LocalDecl, Operand, Place, Rvalue, Ty,
@@ -38,6 +38,49 @@ use crate::KernelGenError;
 use crate::data_movement::Cfg;
 use crate::emit::cu;
 use crate::helpers::{copy, elem, ld, slice_dtype, slice_f32};
+
+/// Target LDS ceiling (bytes) for batched post-walk head accumulator merges in clustered attention, keeping
+/// `n_rep = 8, dv = 256, clusters = 4` well under the 32 KiB 2-WG/CU threshold (4 WG/CU at `<= 16 KiB`).
+const CLUSTERED_LDS_TARGET_BYTES: usize = 16_384;
+
+/// Workgroup-local array holding `[clusters][head_batch][dv]` `f32` value-sum accumulators for the active pass.
+const O_LDS_ARRAY: u8 = 0;
+/// Workgroup-local array holding `[clusters][n_rep][2]` `f32` `(m, l)` metadata published once before merging.
+const ML_LDS_ARRAY: u8 = 1;
+
+/// Largest head count in `1..=n_rep` whose `[clusters][head_batch][dv]` accumulator buffer plus
+/// `[clusters][n_rep][2]` `(m, l)` metadata fits [`CLUSTERED_LDS_TARGET_BYTES`] (using all `n_rep` heads
+/// in one pass when they fit, else the largest power of two that fits, or `1` when even one head exceeds
+/// the target). Power-of-two batching keeps LDS monotonic as `lanes` halves and divides even GQA groups.
+pub(crate) fn clustered_head_batch(clusters: usize, n_rep: usize, dv: usize) -> usize {
+    if n_rep <= 1 {
+        return n_rep.max(1);
+    }
+    let meta_bytes = 4usize
+        .saturating_mul(2)
+        .saturating_mul(clusters)
+        .saturating_mul(n_rep);
+    let per_head_bytes = 4usize.saturating_mul(clusters).saturating_mul(dv);
+    if per_head_bytes == 0 {
+        return n_rep;
+    }
+    let full_bytes = meta_bytes.saturating_add(per_head_bytes.saturating_mul(n_rep));
+    if full_bytes <= CLUSTERED_LDS_TARGET_BYTES {
+        return n_rep;
+    }
+    let max_heads = CLUSTERED_LDS_TARGET_BYTES.saturating_sub(meta_bytes) / per_head_bytes;
+    if max_heads <= 1 {
+        1
+    } else {
+        (1usize << (usize::BITS - 1 - max_heads.leading_zeros())).min(n_rep)
+    }
+}
+
+/// Exact workgroup-memory bytes declared by a clustered attention body (`body.workgroup_locals` total).
+pub(crate) fn clustered_lds_bytes(clusters: usize, n_rep: usize, dv: usize) -> usize {
+    let head_batch = clustered_head_batch(clusters, n_rep, dv);
+    4 * (clusters * head_batch * dv + 2 * clusters * n_rep)
+}
 
 /// Where a row's keys and values start in their operands.
 #[derive(Clone, Copy)]
@@ -348,9 +391,17 @@ pub(super) fn clustered_body(
                 emit_sink(c, &walk, spec.sink, sinks);
             }
             emit_key_loop(c, &walk);
-            emit_publish(c, &walk);
-            c.barrier();
-            emit_merge(c, &walk);
+            emit_publish_ml(c, &walk);
+            let head_batch = extents.head_batch;
+            for b0 in (0..spec.n_rep).step_by(head_batch) {
+                let batch_end = (b0 + head_batch).min(spec.n_rep);
+                emit_publish_o_batch(c, &walk, b0..batch_end);
+                c.barrier();
+                emit_merge_batch(c, &walk, b0..batch_end);
+                if batch_end < spec.n_rep {
+                    c.barrier();
+                }
+            }
         };
         match share {
             None => walk_keys(c),
@@ -360,7 +411,10 @@ pub(super) fn clustered_body(
 
     let mut body = c.finish(name);
     body.workgroup_size = [extents.lanes as u32, 1, 1];
-    body.workgroup_locals = vec![f32_array(extents.clusters * spec.n_rep * extents.slab)];
+    body.workgroup_locals = vec![
+        f32_array(extents.clusters * extents.head_batch * spec.dv),
+        f32_array(extents.clusters * spec.n_rep * 2),
+    ];
     Ok(body)
 }
 
@@ -383,8 +437,10 @@ struct Extents<'a> {
     /// The key channels the shared part holds, and the channels each head's own part holds.
     shared_dim: usize,
     head_dim: usize,
-    /// The words of one `[cluster][head][o (dv), m, l]` slab of the end combine.
+    /// The words of one `[o (dv), m, l]` partial-state slab in global SplitKv scratch.
     slab: usize,
+    /// Heads merged per LDS pass through `O_LDS_ARRAY` (`[clusters][head_batch][dv]`).
+    head_batch: usize,
     /// Every lane of a cluster lies inside `dk` (`cluster * run <= dk`).
     all_key_live: bool,
     /// Every lane of a cluster lies inside `dv` (`cluster * run <= dv`).
@@ -414,6 +470,7 @@ impl<'a> Extents<'a> {
             AttentionSchedule::Tiled { .. } => unreachable!("the tiled schedule has its own body"),
         };
         let KeyWalk { cluster, run } = walk;
+        let clusters = lanes / cluster;
         let mask_heads = match mask_kind {
             MaskKind::Broadcast | MaskKind::Causal { .. } | MaskKind::Blocks { .. } => 1,
             MaskKind::PerHead => hq,
@@ -427,13 +484,14 @@ impl<'a> Extents<'a> {
             lanes,
             cluster,
             run,
-            clusters: lanes / cluster,
+            clusters,
             grid,
             hkv: hq / n_rep,
             mask_heads,
             shared_dim,
             head_dim: dk - shared_dim,
             slab: dv + 2,
+            head_batch: clustered_head_batch(clusters, n_rep, dv),
             all_key_live: cluster * run <= dk,
             all_value_live: cluster * run <= dv,
         }
@@ -1263,32 +1321,43 @@ fn emit_softmax_step(
     emit_fold_score(c, head, s, value_run);
 }
 
-/// Publish the lane's accumulator runs, and the cluster's `(m, l)` (the same on every lane of it), into the
-/// cluster's slab of each head. The one barrier follows: every lane reaches it exactly once.
-fn emit_publish(c: &mut Cfg, walk: &Walk<'_>) {
-    let AttentionSpec { n_rep, dv, .. } = *walk.extents.spec;
-    let slab = walk.extents.slab;
+/// Publish each cluster's `(m, l)` metadata (identical on every lane of the cluster) for all `n_rep` heads
+/// once into `ML_LDS_ARRAY` (`[clusters][n_rep][2]`).
+fn emit_publish_ml(c: &mut Cfg, walk: &Walk<'_>) {
+    let n_rep = walk.extents.spec.n_rep;
+    let LaneRuns { cluster_id, j, .. } = walk.runs;
+    let first_lane = c.bin(Ty::Bool, BinOp::Eq, local_op(j), cu(0));
+    c.if_then(first_lane, |c| {
+        let by_cluster = uc(c, BinOp::Mul, cluster_id, n_rep);
+        for (r, head) in walk.heads.iter().enumerate() {
+            let by_head = uc(c, BinOp::Add, by_cluster, r);
+            let ml_base = uc(c, BinOp::Mul, by_head, 2);
+            super::lds_write(c, ML_LDS_ARRAY, ml_base, local_op(head.m));
+            let l_at = uc(c, BinOp::Add, ml_base, 1);
+            super::lds_write(c, ML_LDS_ARRAY, l_at, local_op(head.l));
+        }
+    });
+}
+
+/// Publish the lane's accumulator runs for heads `batch` into `O_LDS_ARRAY` (`[clusters][head_batch][dv]`).
+fn emit_publish_o_batch(c: &mut Cfg, walk: &Walk<'_>, batch: std::ops::Range<usize>) {
+    let dv = walk.extents.spec.dv;
+    let head_batch = walk.extents.head_batch;
     let LaneRuns {
         cluster_id,
-        j,
         value_start,
         value_live,
         ..
     } = walk.runs;
-    let heads = &walk.heads;
-    let slabs: Vec<Local> = (0..n_rep)
-        .map(|r| {
-            let by_cluster = uc(c, BinOp::Mul, cluster_id, n_rep);
-            let by_head = uc(c, BinOp::Add, by_cluster, r);
-            uc(c, BinOp::Mul, by_head, slab)
-        })
-        .collect();
     let write_o = |c: &mut Cfg| {
-        for (head, &slab_start) in heads.iter().zip(&slabs) {
-            let start = ubin(c, BinOp::Add, slab_start, value_start);
+        let by_cluster = uc(c, BinOp::Mul, cluster_id, head_batch);
+        for (slot, head) in walk.heads[batch.clone()].iter().enumerate() {
+            let by_slot = uc(c, BinOp::Add, by_cluster, slot);
+            let o_slab = uc(c, BinOp::Mul, by_slot, dv);
+            let start = ubin(c, BinOp::Add, o_slab, value_start);
             for (channel, &o) in head.o.iter().enumerate() {
                 let at = uc(c, BinOp::Add, start, channel);
-                super::lds_write(c, 0, at, local_op(o));
+                super::lds_write(c, O_LDS_ARRAY, at, local_op(o));
             }
         }
     };
@@ -1297,29 +1366,18 @@ fn emit_publish(c: &mut Cfg, walk: &Walk<'_>) {
     } else {
         c.if_then(value_live, write_o);
     }
-    let first_lane = c.bin(Ty::Bool, BinOp::Eq, local_op(j), cu(0));
-    c.if_then(first_lane, |c| {
-        for (head, &slab_start) in heads.iter().zip(&slabs) {
-            let m_at = uc(c, BinOp::Add, slab_start, dv);
-            super::lds_write(c, 0, m_at, local_op(head.m));
-            let l_at = uc(c, BinOp::Add, slab_start, dv + 1);
-            super::lds_write(c, 0, l_at, local_op(head.l));
-        }
-    });
 }
 
-/// The merge of the clusters, outer over the group's `n_rep` heads and inner over each head's `dv` channels
-/// strided across `lanes`. `big_m` is the maximum of the clusters' maxima; a cluster whose maximum is `-inf`
-/// saw no unmasked key and weighs zero, so no `-inf - -inf` is formed. Computing the cluster weights and
-/// `denominator` once per head avoids integer division/modulo on `(head, channel)` and shares the weights when
-/// `dv > lanes`.
-fn emit_merge(c: &mut Cfg, walk: &Walk<'_>) {
+/// Merge the clusters for heads `batch`, reading `(m, l)` from `ML_LDS_ARRAY` (`[clusters][n_rep][2]`) and
+/// `o` from `O_LDS_ARRAY` (`[clusters][head_batch][dv]`), and store each head's output or SplitKv partial.
+fn emit_merge_batch(c: &mut Cfg, walk: &Walk<'_>, batch: std::ops::Range<usize>) {
     let spec = walk.extents.spec;
     let AttentionSpec { n_rep, lq, dv, .. } = *spec;
     let Extents {
         lanes,
         clusters,
         slab,
+        head_batch,
         grid,
         ..
     } = walk.extents;
@@ -1327,11 +1385,23 @@ fn emit_merge(c: &mut Cfg, walk: &Walk<'_>) {
     let (lane, split, share) = (walk.runs.lane, walk.split, walk.split_share);
     let out = walk.params.out;
     let first_row = walk.heads[0].row;
-    count(c, cu(0), n_rep, 1, |c, r| {
-        let slab_of = |c: &mut Cfg, cl: Local| {
+    let b0 = batch.start;
+    let batch_len = batch.len();
+    count(c, cu(0), batch_len, 1, |c, slot| {
+        let r = if b0 == 0 {
+            slot
+        } else {
+            uc(c, BinOp::Add, slot, b0)
+        };
+        let ml_of = |c: &mut Cfg, cl: Local| {
             let by_cluster = uc(c, BinOp::Mul, cl, n_rep);
             let by_head = ubin(c, BinOp::Add, by_cluster, r);
-            uc(c, BinOp::Mul, by_head, slab)
+            uc(c, BinOp::Mul, by_head, 2)
+        };
+        let o_of = |c: &mut Cfg, cl: Local| {
+            let by_cluster = uc(c, BinOp::Mul, cl, head_batch);
+            let by_slot = ubin(c, BinOp::Add, by_cluster, slot);
+            uc(c, BinOp::Mul, by_slot, dv)
         };
         let row = {
             let by_head = uc(c, BinOp::Mul, r, lq);
@@ -1399,18 +1469,21 @@ fn emit_merge(c: &mut Cfg, walk: &Walk<'_>) {
         };
 
         if clusters <= 16 {
-            let slab_starts: Vec<Local> = (0..clusters)
+            let ml_starts: Vec<Local> = (0..clusters)
                 .map(|cl| {
                     let cl_loc = c.usize_const(cl);
-                    slab_of(c, cl_loc)
+                    ml_of(c, cl_loc)
                 })
                 .collect();
-            let maxima: Vec<Local> = slab_starts
-                .iter()
-                .map(|&start| {
-                    let at = uc(c, BinOp::Add, start, dv);
-                    super::lds_read(c, 0, at)
+            let o_starts: Vec<Local> = (0..clusters)
+                .map(|cl| {
+                    let cl_loc = c.usize_const(cl);
+                    o_of(c, cl_loc)
                 })
+                .collect();
+            let maxima: Vec<Local> = ml_starts
+                .iter()
+                .map(|&ml_base| super::lds_read(c, ML_LDS_ARRAY, ml_base))
                 .collect();
             let mut big_m = maxima[0];
             for &m_cl in &maxima[1..] {
@@ -1421,9 +1494,9 @@ fn emit_merge(c: &mut Cfg, walk: &Walk<'_>) {
                 .map(|&m_cl| emit_safe_exp_below(c, m_cl, big_m))
                 .collect();
             let denominator = zero(c);
-            for (&start, &w) in slab_starts.iter().zip(&weights) {
-                let l_at = uc(c, BinOp::Add, start, dv + 1);
-                let l_cl = super::lds_read(c, 0, l_at);
+            for (&ml_base, &w) in ml_starts.iter().zip(&weights) {
+                let l_at = uc(c, BinOp::Add, ml_base, 1);
+                let l_cl = super::lds_read(c, ML_LDS_ARRAY, l_at);
                 let next = c.let_(
                     Ty::F32,
                     Rvalue::MulAdd(local_op(l_cl), local_op(w), local_op(denominator)),
@@ -1432,9 +1505,9 @@ fn emit_merge(c: &mut Cfg, walk: &Walk<'_>) {
             }
             count(c, local_op(lane), dv, lanes, |c, channel| {
                 let acc = zero(c);
-                for (&start, &w) in slab_starts.iter().zip(&weights) {
-                    let o_at = ubin(c, BinOp::Add, start, channel);
-                    let o_cl = super::lds_read(c, 0, o_at);
+                for (&o_base, &w) in o_starts.iter().zip(&weights) {
+                    let o_at = ubin(c, BinOp::Add, o_base, channel);
+                    let o_cl = super::lds_read(c, O_LDS_ARRAY, o_at);
                     let next = c.let_(
                         Ty::F32,
                         Rvalue::MulAdd(local_op(o_cl), local_op(w), local_op(acc)),
@@ -1446,22 +1519,18 @@ fn emit_merge(c: &mut Cfg, walk: &Walk<'_>) {
         } else {
             let big_m = c.var(Ty::F32, Rvalue::Use(f32c(f32::NEG_INFINITY)));
             count(c, cu(0), clusters, 1, |c, cl| {
-                let at = {
-                    let start = slab_of(c, cl);
-                    uc(c, BinOp::Add, start, dv)
-                };
-                let m_cl = super::lds_read(c, 0, at);
+                let ml_base = ml_of(c, cl);
+                let m_cl = super::lds_read(c, ML_LDS_ARRAY, ml_base);
                 let next = fbin(c, BinOp::Max, big_m, m_cl);
                 set(c, big_m, next);
             });
             let denominator = zero(c);
             count(c, cu(0), clusters, 1, |c, cl| {
-                let start = slab_of(c, cl);
-                let m_at = uc(c, BinOp::Add, start, dv);
-                let m_cl = super::lds_read(c, 0, m_at);
+                let ml_base = ml_of(c, cl);
+                let m_cl = super::lds_read(c, ML_LDS_ARRAY, ml_base);
                 let w = emit_safe_exp_below(c, m_cl, big_m);
-                let l_at = uc(c, BinOp::Add, start, dv + 1);
-                let l_cl = super::lds_read(c, 0, l_at);
+                let l_at = uc(c, BinOp::Add, ml_base, 1);
+                let l_cl = super::lds_read(c, ML_LDS_ARRAY, l_at);
                 let next = c.let_(
                     Ty::F32,
                     Rvalue::MulAdd(local_op(l_cl), local_op(w), local_op(denominator)),
@@ -1471,12 +1540,12 @@ fn emit_merge(c: &mut Cfg, walk: &Walk<'_>) {
             count(c, local_op(lane), dv, lanes, |c, channel| {
                 let acc = zero(c);
                 count(c, cu(0), clusters, 1, |c, cl| {
-                    let start = slab_of(c, cl);
-                    let m_at = uc(c, BinOp::Add, start, dv);
-                    let m_cl = super::lds_read(c, 0, m_at);
+                    let ml_base = ml_of(c, cl);
+                    let m_cl = super::lds_read(c, ML_LDS_ARRAY, ml_base);
                     let w = emit_safe_exp_below(c, m_cl, big_m);
-                    let o_at = ubin(c, BinOp::Add, start, channel);
-                    let o_cl = super::lds_read(c, 0, o_at);
+                    let o_base = o_of(c, cl);
+                    let o_at = ubin(c, BinOp::Add, o_base, channel);
+                    let o_cl = super::lds_read(c, O_LDS_ARRAY, o_at);
                     let next = c.let_(
                         Ty::F32,
                         Rvalue::MulAdd(local_op(o_cl), local_op(w), local_op(acc)),

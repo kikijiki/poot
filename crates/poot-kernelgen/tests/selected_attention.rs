@@ -332,6 +332,77 @@ fn the_walk_serves_every_group_size_and_head_width() {
             assert_matches_reference(&format!("{} split", case.label), &case, 64, Some(3));
         }
     }
+
+    // POOT-1788 SC-001: n_rep = 8, dv = 256, lanes = 128, cluster = 32 (clusters = 4) batches post-walk head
+    // merges within <= 16,384 B of LDS (8,448 B at head_batch = 2, eliminating the 33,024 B > 32 KiB overrun)
+    // and matches the f64 reference for both Streaming and SplitKv.
+    let sc001_case = Case {
+        label: "sc001_clustered_d256_nrep8_l128".into(),
+        batch: 1,
+        hq: 16,
+        n_rep: 8,
+        lq: pos.len(),
+        lk,
+        d: 256,
+        ratio,
+        k,
+        ids: poot_graph_ir::test_support::selected_attention::selected_ids(
+            &pos,
+            blocks,
+            ratio,
+            k,
+            1 << 20,
+        ),
+        pos,
+    };
+    for splits in [None, Some(3usize)] {
+        let spec = kg::AttentionSpec {
+            kv: kg::KvLane::F32,
+            batch: sc001_case.batch,
+            hq: sc001_case.hq,
+            n_rep: sc001_case.n_rep,
+            lq: sc001_case.lq,
+            lk: sc001_case.lk,
+            dk: 256,
+            dv: 256,
+            key: poot_graph_ir::KeyLayout::Single,
+            score: kg::ScoreTransform::Scale {
+                scale_bits: (1.0 / 16.0f32).to_bits(),
+            },
+            mask: kg::MaskKind::Blocks { ratio, k },
+            bound: kg::KeyBound::Static,
+            sink: kg::AttentionSink::Absent,
+            schedule: match splits {
+                None => kg::AttentionSchedule::Streaming {
+                    lanes: 128,
+                    walk: walk_for(256),
+                },
+                Some(splits) => kg::AttentionSchedule::SplitKv {
+                    lanes: 128,
+                    splits,
+                    min_units: 1,
+                    walk: walk_for(256),
+                },
+            },
+            precision: poot_graph_ir::OperandPrecision::Exact,
+        };
+        let lds = spec.clustered_lds_bytes().expect("clustered LDS");
+        assert!(
+            lds <= 16_384,
+            "SC-001: expected clustered LDS <= 16,384 B, got {lds}"
+        );
+        assert_eq!(lds, 8_448);
+        assert_eq!(spec.clustered_head_batch(), Some(2));
+        let generated = generate_request(&spec);
+        let measured = kg::BodyUse::measure(&generated.body).expect("measure clustered LDS");
+        assert_eq!(measured.lds_bytes, lds as u64);
+        assert_matches_reference(
+            &format!("{} splits={splits:?}", sc001_case.label),
+            &sc001_case,
+            128,
+            splits,
+        );
+    }
 }
 
 /// The stored key extent past the last block (a cache padded off the channel period stores one position
@@ -577,8 +648,9 @@ fn the_fragment_selected_attention_validates_preconditions_and_verifies_ir() {
     );
 
     // Valid multi-query br = 2 (n_rep = 8, d = 256, bc = 32, lanes = 64) verifies IR on both Declared and
-    // Opaque, aliasing Opaque spill scratch onto KV_ARRAY (32_768 B, 10 locals, 0 dedicated scratch).
-    for layout in [declared, opaque] {
+    // Opaque: Declared(Rdna3) shrinks RED_ARRAY 16x via in-wave SubgroupShuffleXor (30,848 B), while Opaque
+    // aliases spill scratch onto KV_ARRAY (32,768 B, 10 locals, 0 dedicated scratch).
+    for (layout, expected_lds) in [(declared, 30_848usize), (opaque, 32_768usize)] {
         let qwen4 = make_spec(
             2,
             32,
@@ -588,7 +660,7 @@ fn the_fragment_selected_attention_validates_preconditions_and_verifies_ir() {
             (FragmentDtype::F16, layout, kg::QOperand::Staged),
             (256, 32),
         );
-        assert_eq!(qwen4.tiled_lds_bytes().unwrap().unwrap(), 32_768);
+        assert_eq!(qwen4.tiled_lds_bytes().unwrap().unwrap(), expected_lds);
         let generated = try_gen(&qwen4).expect("br=2 Qwen4 QSA generates");
         generated.body.verify().expect("br=2 Qwen4 QSA verifies");
         assert_eq!(generated.body.workgroup_locals.len(), 10);
@@ -597,6 +669,53 @@ fn the_fragment_selected_attention_validates_preconditions_and_verifies_ir() {
             poot_kernel_ir::Ty::U32
         );
     }
+
+    // POOT-1788 SC-002: StagePipeline::Single SelectedAttention with warp_row_softmax == true (Declared
+    // layout with waves_n == 1) declares zero softmax LDS arrays (only [KV, P, (Q), cand, cand_mask]).
+    for (br, bc, lanes, q_op, expected_locals) in [
+        (2usize, 32usize, 32usize, kg::QOperand::Staged, 5usize),
+        (2, 32, 32, kg::QOperand::Held, 4),
+        (4, 32, 64, kg::QOperand::Staged, 5),
+        (4, 16, 64, kg::QOperand::Held, 4),
+    ] {
+        let wrs = make_spec(
+            br,
+            bc,
+            lanes,
+            8,
+            64,
+            (FragmentDtype::F16, declared, q_op),
+            (64, bc),
+        );
+        let generated = try_gen(&wrs).expect("warp_row_softmax SelectedAttention generates");
+        generated
+            .body
+            .verify()
+            .expect("warp_row_softmax SelectedAttention verifies");
+        assert_eq!(
+            generated.body.workgroup_locals.len(),
+            expected_locals,
+            "warp_row_softmax br={br} bc={bc} lanes={lanes} {q_op:?} must omit all 5 softmax LDS arrays: {:?}",
+            generated.body.workgroup_locals
+        );
+    }
+
+    // POOT-1788 SC-002: RDNA3.5 128-lane bc = 64 (64, 16) Qwen4 QSA schedule stays at 24,064 B <= 32 KiB.
+    let qwen4_128 = make_spec(
+        2,
+        64,
+        128,
+        8,
+        256,
+        (FragmentDtype::F16, declared, kg::QOperand::Staged),
+        (64, 16),
+    );
+    assert_eq!(qwen4_128.tiled_lds_bytes().unwrap().unwrap(), 24_064);
+    let qwen4_128_gen = try_gen(&qwen4_128).expect("br=2 bc=64 l=128 Qwen4 QSA generates");
+    qwen4_128_gen
+        .body
+        .verify()
+        .expect("br=2 bc=64 l=128 Qwen4 QSA verifies");
 
     let mut scalar_blocks = make_spec(
         1,
@@ -1546,6 +1665,182 @@ fn the_fragment_selected_attention_br_gt_1_matches_reference_on_vulkan() {
             );
         }
     }
+
+    // POOT-1788 SC-001 on live Vulkan: batched clustered Streaming and SplitKv at n_rep = 8, dv = 256,
+    // lanes = 128, cluster = 32 (8,448 B <= 16,384 B LDS) match the f64 reference.
+    let (sc001_case, _, _, _) = sc002_cases(256).into_iter().next().unwrap();
+    let [sq, sk, sv] = sc001_case.operands(71);
+    let swant = sc001_case.reference(&sq, &sk, &sv);
+    let vk_upload_buf = |role: BufferRole, storage: BufferStorage, elems: usize, bytes: &[u8]| {
+        let buf = ctx.alloc_storage(role, storage, elems).unwrap();
+        buf.write_with(0, bytes.len(), &mut |range, out| {
+            out.copy_from_slice(&bytes[range]);
+        })
+        .unwrap();
+        buf
+    };
+    let sq_buf = vk_upload_buf(
+        BufferRole::Input,
+        BufferStorage::f32(),
+        sq.len(),
+        &encode_f32_bytes(&sq),
+    );
+    let sk_buf = vk_upload_buf(
+        BufferRole::Input,
+        BufferStorage::f32(),
+        sk.len(),
+        &encode_f32_bytes(&sk),
+    );
+    let sv_buf = vk_upload_buf(
+        BufferRole::Input,
+        BufferStorage::f32(),
+        sv.len(),
+        &encode_f32_bytes(&sv),
+    );
+    let sids_buf = vk_upload_buf(
+        BufferRole::Input,
+        BufferStorage::i32(),
+        sc001_case.ids.len(),
+        &encode_i32_bytes(&sc001_case.ids),
+    );
+    let spos_buf = vk_upload_buf(
+        BufferRole::Input,
+        BufferStorage::i32(),
+        sc001_case.pos.len(),
+        &encode_i32_bytes(&sc001_case.pos),
+    );
+    let sout_elems = sc001_case.batch * sc001_case.hq * sc001_case.lq * sc001_case.d;
+    for splits in [None, Some(3usize)] {
+        let spec = kg::AttentionSpec {
+            kv: kg::KvLane::F32,
+            batch: sc001_case.batch,
+            hq: sc001_case.hq,
+            n_rep: sc001_case.n_rep,
+            lq: sc001_case.lq,
+            lk: sc001_case.lk,
+            dk: 256,
+            dv: 256,
+            key: poot_graph_ir::KeyLayout::Single,
+            score: kg::ScoreTransform::Scale {
+                scale_bits: sc001_case.scale().to_bits(),
+            },
+            mask: kg::MaskKind::Blocks {
+                ratio: sc001_case.ratio,
+                k: sc001_case.k,
+            },
+            bound: kg::KeyBound::Static,
+            sink: kg::AttentionSink::Absent,
+            schedule: match splits {
+                None => kg::AttentionSchedule::Streaming {
+                    lanes: 128,
+                    walk: walk_for(256),
+                },
+                Some(s) => kg::AttentionSchedule::SplitKv {
+                    lanes: 128,
+                    splits: s,
+                    min_units: 1,
+                    walk: walk_for(256),
+                },
+            },
+            precision: poot_graph_ir::OperandPrecision::Exact,
+        };
+        assert!(spec.clustered_lds_bytes().unwrap() <= 16_384);
+        let generated = kg::generate(
+            &kg::KernelRequest::Attention(spec.clone()),
+            &caps,
+            &limits(),
+        )
+        .expect("generate vulkan clustered");
+        let tag = match splits {
+            None => "sc001_clustered_streaming",
+            Some(_) => "sc001_clustered_splitkv",
+        };
+        let artifact = compile_kernel(
+            &generated.body,
+            Backend::SpirvVulkan,
+            &dir.join(format!("{tag}.spv")),
+        )
+        .expect("compile clustered spirv");
+        let kernel = kernel_handle(&generated.body, &artifact).expect("clustered handle");
+        let got = match splits {
+            None => {
+                let out_buf = ctx
+                    .alloc_storage(BufferRole::Output, BufferStorage::f32(), sout_elems)
+                    .unwrap();
+                ctx.dispatch(
+                    &kernel,
+                    generated.body.workgroup_size,
+                    generated.launch.grid,
+                    &[&sq_buf, &sk_buf, &sv_buf, &sids_buf, &spos_buf, &out_buf],
+                )
+                .expect("vulkan clustered streaming dispatch");
+                let mut out_bytes = vec![0u8; sout_elems * 4];
+                out_buf.read_bytes(&mut out_bytes).unwrap();
+                decode_f32_bytes(&out_bytes)
+            }
+            Some(_) => {
+                let partial_elems = spec.partial_elems().unwrap();
+                let partial_buf = ctx
+                    .alloc_storage(BufferRole::Output, BufferStorage::f32(), partial_elems)
+                    .unwrap();
+                ctx.dispatch(
+                    &kernel,
+                    generated.body.workgroup_size,
+                    generated.launch.grid,
+                    &[
+                        &sq_buf,
+                        &sk_buf,
+                        &sv_buf,
+                        &sids_buf,
+                        &spos_buf,
+                        &partial_buf,
+                    ],
+                )
+                .expect("vulkan clustered split stage1 dispatch");
+                let combine_spec = kg::AttentionCombineSpec::of(&spec).unwrap();
+                let combine_gen = kg::generate(
+                    &kg::KernelRequest::AttentionCombine(combine_spec),
+                    &caps,
+                    &limits(),
+                )
+                .unwrap();
+                let combine_art = compile_kernel(
+                    &combine_gen.body,
+                    Backend::SpirvVulkan,
+                    &dir.join("sc001_clustered_combine.spv"),
+                )
+                .unwrap();
+                let combine_kernel = kernel_handle(&combine_gen.body, &combine_art).unwrap();
+                let out_buf = ctx
+                    .alloc_storage(BufferRole::Output, BufferStorage::f32(), sout_elems)
+                    .unwrap();
+                ctx.dispatch(
+                    &combine_kernel,
+                    combine_gen.body.workgroup_size,
+                    combine_gen.launch.grid,
+                    &[&partial_buf, &out_buf],
+                )
+                .expect("vulkan clustered combine dispatch");
+                let mut out_bytes = vec![0u8; sout_elems * 4];
+                out_buf.read_bytes(&mut out_bytes).unwrap();
+                decode_f32_bytes(&out_bytes)
+            }
+        };
+        assert_eq!(got.len(), swant.len());
+        for (i, (&g, &w)) in got.iter().zip(&swant).enumerate() {
+            let q_idx = (i / sc001_case.d) % sc001_case.lq;
+            if q_idx == 4 {
+                if splits.is_none() {
+                    assert_eq!(g, 0.0, "vulkan {tag} empty q4 elem {i}");
+                }
+                continue;
+            }
+            assert!(
+                g.is_finite() && (f64::from(g) - w).abs() <= 1e-5 * (1.0 + w.abs()),
+                "vulkan {tag} elem {i}: got {g}, want {w}"
+            );
+        }
+    }
 }
 
 /// POOT-1774 SC-002 on live ROCm (`gfx1151`, `Declared(LaneMap::Rdna3)`): verifies `br = 2` parity against
@@ -1710,6 +2005,330 @@ fn the_fragment_selected_attention_br_gt_1_matches_reference_on_rocm() {
                 &want,
                 Some(&br1_out),
                 empty_q,
+            );
+
+            // POOT-1788 SC-002 on live ROCm: verify warp_row_softmax (waves_n == 1, zero softmax LDS)
+            // across overlapping, disjoint, partial-budget, and empty/tail selections.
+            let wrs_lanes = if br == 4 { 64 } else { 32 };
+            let wrs_spec = fragment_selected_spec(
+                &case,
+                br,
+                bc,
+                wrs_lanes,
+                poot_target::FragmentLayout::Declared(poot_target::LaneMap::Rdna3),
+                kg::QOperand::Staged,
+                (d, bc),
+            );
+            let wrs_out = run_rocm(
+                &format!("{}_wrs_br{br}_l{wrs_lanes}", case.label),
+                &wrs_spec,
+                &case,
+                &q,
+                &k,
+                &v,
+            );
+            check_sc002_output(
+                &format!("rocm wrs {}", case.label),
+                &case,
+                &wrs_out,
+                &want,
+                Some(&br1_out),
+                empty_q,
+            );
+
+            // POOT-1788 SC-002 on live ROCm: verify the 128-lane bc = 64 (64, 16) Declared(Rdna3)
+            // schedule (24,064 B <= 32,768 B) at d = 256 across all adversarial cases.
+            if d == 256 {
+                let fast_spec = fragment_selected_spec(
+                    &case,
+                    br,
+                    64,
+                    128,
+                    poot_target::FragmentLayout::Declared(poot_target::LaneMap::Rdna3),
+                    kg::QOperand::Staged,
+                    (64, 16),
+                );
+                assert_eq!(fast_spec.tiled_lds_bytes().unwrap().unwrap(), 24_064);
+                let fast_out = run_rocm(
+                    &format!("{}_fast_bc64_l128", case.label),
+                    &fast_spec,
+                    &case,
+                    &q,
+                    &k,
+                    &v,
+                );
+                if let Ok(out) = std::process::Command::new("llvm-readelf")
+                    .args(["--notes"])
+                    .arg(dir.join(format!("{}_fast_bc64_l128.hsaco", case.label)))
+                    .output()
+                    && out.status.success()
+                {
+                    let notes = String::from_utf8_lossy(&out.stdout);
+                    let parse_note = |key: &str| -> usize {
+                        notes
+                            .lines()
+                            .find(|l| l.contains(key))
+                            .and_then(|l| l.split(':').nth(1))
+                            .and_then(|s| s.trim().parse().ok())
+                            .unwrap_or_else(|| panic!("missing {key} in HSACO notes"))
+                    };
+                    let grp = parse_note(".group_segment_fixed_size:");
+                    let priv_sz = parse_note(".private_segment_fixed_size:");
+                    assert_eq!(grp, 24_064, "ROCm fast SelectedAttention group LDS");
+                    assert_eq!(priv_sz, 0, "ROCm fast SelectedAttention must not spill");
+                }
+                check_sc002_output(
+                    &format!("rocm fast {}", case.label),
+                    &case,
+                    &fast_out,
+                    &want,
+                    Some(&br1_out),
+                    empty_q,
+                );
+            }
+        }
+    }
+
+    // POOT-1788 SC-001 on live ROCm: batched clustered Streaming and SplitKv at n_rep = 8, dv = 256,
+    // lanes = 128, cluster = 32 declare <= 16,384 B of LDS (8,448 B) and match the f64 reference.
+    let (sc001_case, _, _, _) = sc002_cases(256).into_iter().next().unwrap();
+    let [sq, sk, sv] = sc001_case.operands(89);
+    let swant = sc001_case.reference(&sq, &sk, &sv);
+    let f32_elements = [
+        BufferStorage::f32().element(),
+        BufferStorage::f32().element(),
+        BufferStorage::f32().element(),
+        BufferStorage::i32().element(),
+        BufferStorage::i32().element(),
+        BufferStorage::f32().element(),
+    ];
+    let upload_f32 = |role: BufferRole, storage: BufferStorage, elems: usize, bytes: &[u8]| {
+        let buf = ctx.allocate(role, storage, elems).unwrap();
+        ctx.write_with(&buf, 0, bytes.len(), &mut |range, out| {
+            out.copy_from_slice(&bytes[range]);
+        })
+        .unwrap();
+        buf
+    };
+    let sq_buf = upload_f32(
+        BufferRole::Input,
+        BufferStorage::f32(),
+        sq.len(),
+        &encode_f32_bytes(&sq),
+    );
+    let sk_buf = upload_f32(
+        BufferRole::Input,
+        BufferStorage::f32(),
+        sk.len(),
+        &encode_f32_bytes(&sk),
+    );
+    let sv_buf = upload_f32(
+        BufferRole::Input,
+        BufferStorage::f32(),
+        sv.len(),
+        &encode_f32_bytes(&sv),
+    );
+    let sids_buf = upload_f32(
+        BufferRole::Input,
+        BufferStorage::i32(),
+        sc001_case.ids.len(),
+        &encode_i32_bytes(&sc001_case.ids),
+    );
+    let spos_buf = upload_f32(
+        BufferRole::Input,
+        BufferStorage::i32(),
+        sc001_case.pos.len(),
+        &encode_i32_bytes(&sc001_case.pos),
+    );
+    let sout_elems = sc001_case.batch * sc001_case.hq * sc001_case.lq * sc001_case.d;
+    for splits in [None, Some(3usize)] {
+        let spec = kg::AttentionSpec {
+            kv: kg::KvLane::F32,
+            batch: sc001_case.batch,
+            hq: sc001_case.hq,
+            n_rep: sc001_case.n_rep,
+            lq: sc001_case.lq,
+            lk: sc001_case.lk,
+            dk: 256,
+            dv: 256,
+            key: poot_graph_ir::KeyLayout::Single,
+            score: kg::ScoreTransform::Scale {
+                scale_bits: sc001_case.scale().to_bits(),
+            },
+            mask: kg::MaskKind::Blocks {
+                ratio: sc001_case.ratio,
+                k: sc001_case.k,
+            },
+            bound: kg::KeyBound::Static,
+            sink: kg::AttentionSink::Absent,
+            schedule: match splits {
+                None => kg::AttentionSchedule::Streaming {
+                    lanes: 128,
+                    walk: walk_for(256),
+                },
+                Some(s) => kg::AttentionSchedule::SplitKv {
+                    lanes: 128,
+                    splits: s,
+                    min_units: 1,
+                    walk: walk_for(256),
+                },
+            },
+            precision: poot_graph_ir::OperandPrecision::Exact,
+        };
+        assert_eq!(spec.clustered_lds_bytes(), Some(8_448));
+        let generated = kg::generate(
+            &kg::KernelRequest::Attention(spec.clone()),
+            &caps,
+            &limits(),
+        )
+        .expect("generate rocm clustered");
+        let tag = match splits {
+            None => "sc001_rocm_streaming",
+            Some(_) => "sc001_rocm_splitkv",
+        };
+        let hsaco_path = dir.join(format!("{tag}.hsaco"));
+        let artifact =
+            compile_kernel(&generated.body, backend, &hsaco_path).expect("compile clustered hsaco");
+        if let Ok(out) = std::process::Command::new("llvm-readelf")
+            .args(["--notes"])
+            .arg(&hsaco_path)
+            .output()
+            && out.status.success()
+        {
+            let notes = String::from_utf8_lossy(&out.stdout);
+            let parse_note = |key: &str| -> usize {
+                notes
+                    .lines()
+                    .find(|l| l.contains(key))
+                    .and_then(|l| l.split(':').nth(1))
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or_else(|| panic!("missing {key} in HSACO notes"))
+            };
+            let grp = parse_note(".group_segment_fixed_size:");
+            let priv_sz = parse_note(".private_segment_fixed_size:");
+            assert!(
+                grp <= 16_384,
+                "SC-001 {tag}: expected group <= 16,384 B, got {grp}"
+            );
+            assert_eq!(grp, 8_448, "SC-001 {tag}: exact batched LDS");
+            assert_eq!(priv_sz, 0, "SC-001 {tag}: zero register spill");
+        }
+        let compiled = kernel_handle(&generated.body, &artifact).expect("clustered handle");
+        let module = ctx.load_hsaco(&compiled).expect("load clustered hsaco");
+        let kernel = ctx
+            .lookup_kernel(&module, compiled.entry_point())
+            .expect("lookup clustered kernel");
+        let got = match splits {
+            None => {
+                let out_buf = ctx
+                    .allocate(BufferRole::Output, BufferStorage::f32(), sout_elems)
+                    .unwrap();
+                let bufs = [&sq_buf, &sk_buf, &sv_buf, &sids_buf, &spos_buf, &out_buf];
+                let slots: Vec<_> = bufs
+                    .iter()
+                    .map(|b| KernargSlot::at_base(b, b.elem_count() as u64))
+                    .collect();
+                let kernarg = ctx.bind_kernarg(&kernel, &slots).unwrap();
+                let wg = generated.body.workgroup_size;
+                let grid = generated.launch.grid;
+                ctx.dispatch(
+                    &kernel,
+                    &kernarg,
+                    &f32_elements,
+                    (grid[0], grid[1], grid[2]),
+                    (wg[0], wg[1], wg[2]),
+                )
+                .expect("rocm clustered streaming dispatch");
+                let mut out_bytes = vec![0u8; sout_elems * 4];
+                ctx.read_bytes(&out_buf, &mut out_bytes).unwrap();
+                decode_f32_bytes(&out_bytes)
+            }
+            Some(_) => {
+                let partial_elems = spec.partial_elems().unwrap();
+                let partial_buf = ctx
+                    .allocate(BufferRole::Output, BufferStorage::f32(), partial_elems)
+                    .unwrap();
+                let bufs = [
+                    &sq_buf,
+                    &sk_buf,
+                    &sv_buf,
+                    &sids_buf,
+                    &spos_buf,
+                    &partial_buf,
+                ];
+                let slots: Vec<_> = bufs
+                    .iter()
+                    .map(|b| KernargSlot::at_base(b, b.elem_count() as u64))
+                    .collect();
+                let kernarg = ctx.bind_kernarg(&kernel, &slots).unwrap();
+                let wg = generated.body.workgroup_size;
+                let grid = generated.launch.grid;
+                ctx.dispatch(
+                    &kernel,
+                    &kernarg,
+                    &f32_elements,
+                    (grid[0], grid[1], grid[2]),
+                    (wg[0], wg[1], wg[2]),
+                )
+                .expect("rocm clustered split stage1 dispatch");
+                let combine_spec = kg::AttentionCombineSpec::of(&spec).unwrap();
+                let combine_gen = kg::generate(
+                    &kg::KernelRequest::AttentionCombine(combine_spec),
+                    &caps,
+                    &limits(),
+                )
+                .unwrap();
+                let combine_art = compile_kernel(
+                    &combine_gen.body,
+                    backend,
+                    &dir.join("sc001_rocm_combine.hsaco"),
+                )
+                .unwrap();
+                let combine_compiled = kernel_handle(&combine_gen.body, &combine_art).unwrap();
+                let combine_mod = ctx.load_hsaco(&combine_compiled).unwrap();
+                let combine_kernel = ctx
+                    .lookup_kernel(&combine_mod, combine_compiled.entry_point())
+                    .unwrap();
+                let out_buf = ctx
+                    .allocate(BufferRole::Output, BufferStorage::f32(), sout_elems)
+                    .unwrap();
+                let cbufs = [&partial_buf, &out_buf];
+                let cslots: Vec<_> = cbufs
+                    .iter()
+                    .map(|b| KernargSlot::at_base(b, b.elem_count() as u64))
+                    .collect();
+                let ckernarg = ctx.bind_kernarg(&combine_kernel, &cslots).unwrap();
+                let cwg = combine_gen.body.workgroup_size;
+                let cgrid = combine_gen.launch.grid;
+                let celem = [
+                    BufferStorage::f32().element(),
+                    BufferStorage::f32().element(),
+                ];
+                ctx.dispatch(
+                    &combine_kernel,
+                    &ckernarg,
+                    &celem,
+                    (cgrid[0], cgrid[1], cgrid[2]),
+                    (cwg[0], cwg[1], cwg[2]),
+                )
+                .expect("rocm clustered combine dispatch");
+                let mut out_bytes = vec![0u8; sout_elems * 4];
+                ctx.read_bytes(&out_buf, &mut out_bytes).unwrap();
+                decode_f32_bytes(&out_bytes)
+            }
+        };
+        assert_eq!(got.len(), swant.len());
+        for (i, (&g, &w)) in got.iter().zip(&swant).enumerate() {
+            let q_idx = (i / sc001_case.d) % sc001_case.lq;
+            if q_idx == 4 {
+                if splits.is_none() {
+                    assert_eq!(g, 0.0, "rocm {tag} empty q4 elem {i}");
+                }
+                continue;
+            }
+            assert!(
+                g.is_finite() && (f64::from(g) - w).abs() <= 1e-5 * (1.0 + w.abs()),
+                "rocm {tag} elem {i}: got {g}, want {w}"
             );
         }
     }

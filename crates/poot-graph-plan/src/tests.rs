@@ -5160,26 +5160,29 @@ fn a_selected_attention_serves_the_heads_of_a_key_value_head_in_one_workgroup() 
         );
     }
 
-    // 2 * 4 * 12 * (256 + 2) bytes: the slabs of the two clusters of a 64-lane workgroup (the wgpu fixture's subgroup).
+    // Batched combine LDS for two clusters of a 64-lane workgroup at n_rep = 12, dv = 256:
+    // head_batch = 4 -> 4 * (2 * 4 * 256 + 2 * 2 * 12) = 8,384 bytes (strictly below 128-lane 8,576 B).
     let wgpu = Backend::SpirvVulkan;
     let with_lds = |lds_bytes: u32| DeviceCaps {
         lds_bytes,
         watchdog_budget: None,
         ..default_caps_for(wgpu)
     };
+    let min_lds = kg::AttentionSpec::clustered_combine_lds_bytes(2, 12, 256) as u32;
+    assert_eq!(min_lds, 8_384);
     let refusal = refusal_of(
-        selected_attention_planned(1024, wgpu, &with_lds(24767)).map(|(plan, _)| plan),
-        "two clusters of 12 heads on 24767 bytes",
+        selected_attention_planned(1024, wgpu, &with_lds(min_lds - 1)).map(|(plan, _)| plan),
+        "two clusters of 12 heads one byte below batched combine LDS",
     );
     assert_eq!(
         refusal.missing,
         Capability::AttentionLds {
             dv: 256,
-            lds_bytes: 24767
+            lds_bytes: min_lds - 1
         }
     );
-    let (_, one_cluster) = selected_attention_planned(1024, wgpu, &with_lds(24768))
-        .expect("24768 bytes hold exactly two clusters of the 12 heads");
+    let (_, one_cluster) = selected_attention_planned(1024, wgpu, &with_lds(min_lds))
+        .expect("min_lds bytes hold exactly two clusters of the 12 heads");
     assert_eq!(
         attention_spec(&one_cluster).schedule,
         kg::AttentionSchedule::Streaming {
@@ -5411,8 +5414,14 @@ fn the_streaming_schedule_records_its_exact_resources() {
             "{}",
             fixture.name
         );
-        let dv = attention_spec(&choice).dv;
-        let lds_bytes = 4 * (lanes / walk.cluster) * n_rep * (dv + 2);
+        let spec = attention_spec(&choice);
+        let lds_bytes = spec.clustered_lds_bytes().expect("clustered schedule");
+        assert_eq!(
+            lds_bytes,
+            kg::AttentionSpec::clustered_combine_lds_bytes(lanes / walk.cluster, n_rep, spec.dv),
+            "{}: clustered_lds_bytes matches combine helper",
+            fixture.name
+        );
         let dispatch = plan.single().expect("one dispatch");
         let used = kg::BodyUse::measure(dispatch.body()).expect("measurable workgroup memory");
         assert_eq!(used.lds_bytes, lds_bytes as u64, "{}: LDS", fixture.name);
