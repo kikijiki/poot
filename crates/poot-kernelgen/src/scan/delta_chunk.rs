@@ -134,12 +134,14 @@ impl DeltaChunkStage {
     }
 
     /// Select the state column tile width `bv` (`32` or `64`) for [`Self::StateCarry`]:
-    /// - `Opaque` targets and `dim <= 32` use `bv = 32` (keeps `Opaque` spill scratch at `16 KiB`);
-    /// - Targets where `heads * ceil(dim / 64)` under-fills `caps.compute_units` (e.g. `96 < 188`
+    /// - `dim <= 32` uses `bv = 32`;
+    /// - Targets where `heads * ceil(dim / 64)` under-fills `caps.compute_units` (e.g. `64 < 188`
     ///   on `sm_120`) use `bv = 32` to double CTA parallelism across SMs;
+    /// - Targets whose `caps.lds_bytes` cannot fit `bv = 64` (e.g. `< 48,384` B on `Opaque` at
+    ///   `dim = 128`) fall back to `bv = 32`;
     /// - Otherwise `bv = 64` halves L2 re-reads of `k_cumdecay`, `Q`, and `K` across column blocks.
     pub fn choose_bv(heads: usize, dim: usize, layout: FragmentLayout, caps: &DeviceCaps) -> u32 {
-        if matches!(layout, FragmentLayout::Opaque) || dim <= 32 {
+        if dim <= 32 {
             return 32;
         }
         if caps
@@ -147,9 +149,23 @@ impl DeltaChunkStage {
             .known()
             .is_some_and(|cu| heads.saturating_mul(dim.div_ceil(64)) < cu as usize)
         {
-            32
-        } else {
+            return 32;
+        }
+        let spec_64 = DeltaChunkSpec {
+            stage: Self::StateCarry {
+                dtype: FragmentDtype::F16,
+                layout,
+                bv: 64,
+            },
+            heads: heads.max(1),
+            len: DELTA_CHUNK_SIZE,
+            dim,
+            x_groups: 1,
+        };
+        if spec_64.lds_bytes() <= u64::from(caps.lds_bytes) {
             64
+        } else {
+            32
         }
     }
 }
@@ -301,9 +317,8 @@ impl DeltaChunkSpec {
                 let vnew_halves = bv_u * STRIDE_64;
                 let g_bytes = DELTA_CHUNK_SIZE * 4;
                 let spill_bytes = if matches!(layout, FragmentLayout::Opaque) {
-                    let s_rows = rows_cov / (WAVES_M * FRAG_EDGE);
                     let s_cols = bv_u / (WAVES_N * FRAG_EDGE);
-                    (WAVES_M * WAVES_N) * s_rows * s_cols * FRAG_EDGE * FRAG_EDGE * 4
+                    (WAVES_M * WAVES_N) * s_cols * FRAG_EDGE * FRAG_EDGE * 4
                 } else {
                     0
                 };
@@ -380,14 +395,14 @@ fn validate(spec: &DeltaChunkSpec) -> Result<(), KernelGenError> {
             bound: DELTA_CHUNK_MAX_DIM,
         });
     }
-    if let DeltaChunkStage::StateCarry { layout, bv, .. } = spec.stage {
-        let ok = bv == 32 || (bv == 64 && !matches!(layout, FragmentLayout::Opaque));
-        if !ok {
-            return Err(KernelGenError::Unsupported {
-                request: GENERATOR,
-                reason: "StateCarry bv must be 32 (or 64 on Declared fragment layouts)",
-            });
-        }
+    if let DeltaChunkStage::StateCarry { bv, .. } = spec.stage
+        && bv != 32
+        && bv != 64
+    {
+        return Err(KernelGenError::Unsupported {
+            request: GENERATOR,
+            reason: "StateCarry bv must be 32 or 64",
+        });
     }
     let workgroups = spec
         .checked_workgroups()

@@ -109,14 +109,13 @@ impl StateAcc {
         }
     }
 
-    fn scratch_base(&self, c: &mut Cfg, fi: usize, fj: usize) -> Local {
-        let frags_per_wave = self.s_rows * self.s_cols;
-        let within = (fi * self.s_cols + fj) * FRAG_EDGE * FRAG_EDGE;
+    fn scratch_base(&self, c: &mut Cfg, fj: usize) -> Local {
+        let within = fj * FRAG_EDGE * FRAG_EDGE;
         let by_wave = uc(
             c,
             BinOp::Mul,
             self.wave,
-            frags_per_wave * FRAG_EDGE * FRAG_EDGE,
+            self.s_cols * FRAG_EDGE * FRAG_EDGE,
         );
         uc(c, BinOp::Add, by_wave, within)
     }
@@ -213,7 +212,7 @@ impl StateAcc {
                 let c_base = ubin(c, BinOp::Add, self.col_origin, self.col_or_tid);
                 for fi in 0..self.s_rows {
                     for fj in 0..self.s_cols {
-                        let base = self.scratch_base(c, fi, fj);
+                        let base = self.scratch_base(c, fj);
                         let dc = uc(c, BinOp::Add, c_base, fj * FRAG_EDGE);
                         let col = ubin(c, BinOp::Add, j0, dc);
                         let col_ok = c.bin(Ty::Bool, BinOp::Lt, local_op(col), cu(dim));
@@ -236,11 +235,9 @@ impl StateAcc {
                             lds_write(c, spill, s_idx, local_op(val));
                         }
                     }
-                }
-                c.barrier();
-                for fi in 0..self.s_rows {
+                    c.barrier();
                     for fj in 0..self.s_cols {
-                        let base = self.scratch_base(c, fi, fj);
+                        let base = self.scratch_base(c, fj);
                         let frag = self.frags[fi * self.s_cols + fj];
                         c.emit(|e| {
                             e.push(Statement::WmmaLoadLds {
@@ -255,8 +252,8 @@ impl StateAcc {
                             });
                         });
                     }
+                    c.barrier();
                 }
-                c.barrier();
             }
         }
     }
@@ -322,9 +319,11 @@ impl StateAcc {
             }
             FragmentLayout::Opaque => {
                 let spill = self.spill_array.expect("Opaque StateAcc has spill_array");
+                let r_base = ubin(c, BinOp::Add, self.row_origin, self.half_or_group);
+                let c_base = ubin(c, BinOp::Add, self.col_origin, self.col_or_tid);
                 for fi in 0..self.s_rows {
                     for fj in 0..self.s_cols {
-                        let base = self.scratch_base(c, fi, fj);
+                        let base = self.scratch_base(c, fj);
                         let frag = self.frags[fi * self.s_cols + fj];
                         c.emit(|e| {
                             e.push(Statement::WmmaStoreLds {
@@ -338,13 +337,9 @@ impl StateAcc {
                             });
                         });
                     }
-                }
-                c.barrier();
-                let r_base = ubin(c, BinOp::Add, self.row_origin, self.half_or_group);
-                let c_base = ubin(c, BinOp::Add, self.col_origin, self.col_or_tid);
-                for fi in 0..self.s_rows {
+                    c.barrier();
                     for fj in 0..self.s_cols {
-                        let base = self.scratch_base(c, fi, fj);
+                        let base = self.scratch_base(c, fj);
                         let dc = uc(c, BinOp::Add, c_base, fj * FRAG_EDGE);
                         for ev in 0..8usize {
                             let dr = uc(c, BinOp::Add, r_base, fi * FRAG_EDGE + 2 * ev);
@@ -356,8 +351,8 @@ impl StateAcc {
                             out.push((dr, dc, val));
                         }
                     }
+                    c.barrier();
                 }
-                c.barrier();
             }
         }
         out
@@ -391,7 +386,7 @@ impl StateAcc {
                 let spill = self.spill_array.expect("Opaque StateAcc has spill_array");
                 for fi in 0..self.s_rows {
                     for fj in 0..self.s_cols {
-                        let base = self.scratch_base(c, fi, fj);
+                        let base = self.scratch_base(c, fj);
                         let frag = self.frags[fi * self.s_cols + fj];
                         c.emit(|e| {
                             e.push(Statement::WmmaStoreLds {
@@ -405,11 +400,9 @@ impl StateAcc {
                             });
                         });
                     }
-                }
-                c.barrier();
-                for fi in 0..self.s_rows {
+                    c.barrier();
                     for fj in 0..self.s_cols {
-                        let base = self.scratch_base(c, fi, fj);
+                        let base = self.scratch_base(c, fj);
                         for ev in 0..8usize {
                             let s_row = uc(c, BinOp::Add, self.half_or_group, 2 * ev);
                             let s_off = uc(c, BinOp::Mul, s_row, FRAG_EDGE);
@@ -420,11 +413,9 @@ impl StateAcc {
                             lds_write(c, spill, s_idx, local_op(scaled));
                         }
                     }
-                }
-                c.barrier();
-                for fi in 0..self.s_rows {
+                    c.barrier();
                     for fj in 0..self.s_cols {
-                        let base = self.scratch_base(c, fi, fj);
+                        let base = self.scratch_base(c, fj);
                         let frag = self.frags[fi * self.s_cols + fj];
                         c.emit(|e| {
                             e.push(Statement::WmmaLoadLds {
@@ -439,8 +430,8 @@ impl StateAcc {
                             });
                         });
                     }
+                    c.barrier();
                 }
-                c.barrier();
             }
         }
     }
@@ -916,7 +907,7 @@ pub(super) fn build_state_carry(
         f32_array(DELTA_CHUNK_SIZE),
     ];
     if needs_spill {
-        let spill_len = (WAVES_M * WAVES_N) * s_rows * s_cols * FRAG_EDGE * FRAG_EDGE;
+        let spill_len = (WAVES_M * WAVES_N) * s_cols * FRAG_EDGE * FRAG_EDGE;
         body.workgroup_locals.push(f32_array(spill_len));
     }
     body
