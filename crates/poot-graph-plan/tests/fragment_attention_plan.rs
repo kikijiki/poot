@@ -595,12 +595,12 @@ fn selected_precision_of(g: &Graph, target: &Target) -> (OperandPrecision, Atten
     (attrs.precision, spec)
 }
 
-/// POOT-1353: a Flash-Next block-selected prefill chunk (`1024` queries, `24` query heads over `2` key/value heads of
-/// width `256`, `512` blocks of `4` selected out of `32768` f16 keys) narrows under `MatmulPrecision::Narrow` to the
-/// 4-wave (`128`-lane) `br == 1, bc == 64` fragment tiling on ROCm (64 KiB LDS, unchunked `(256, 64)`), Raw Vulkan
-/// (64 KiB LDS, opaque scratch, `(256, 32)`), and every rented NVIDIA GPU (48 KiB static `.shared`, opaque scratch,
-/// `(128, 16)` = `49_152` bytes). Also checks a graph traced through `ops::selected_attention` (formed by
-/// `form_selection` before `select_operand_precision`).
+/// POOT-1353 & POOT-1774 (SC-001): a Flash-Next (`n_rep = 12, d = 256`) and Qwen4 (`n_rep = 8, d = 256`)
+/// block-selected prefill chunk narrows under `MatmulPrecision::Narrow` to 2-wave (`64`-lane) unchunked
+/// `(256, 32)` fragment tiling with `lds_bytes <= 32,768` (2 WG/CU, `0` B dedicated scratch on Vulkan) on
+/// Strix Halo ROCm and Raw Vulkan (`br == 1` for `n_rep = 12`, `br == 2` for `n_rep = 8`), while keeping
+/// unchunked `(256, 64)` staging within 48 KiB static `.shared` on every rented NVIDIA GPU. Also checks
+/// small-`lq` fallback to `br == 1` and a graph traced through `ops::selected_attention`.
 #[test]
 fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia_part() {
     let flash_next = selected_attention_graph(
@@ -610,7 +610,7 @@ fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia
         (4, 512),
     );
 
-    // ROCm gfx1151: Declared(LaneMap::Rdna3), 64 KiB LDS -> unchunked (256, 64).
+    // ROCm gfx1151: Declared(LaneMap::Rdna3), 2-WG/CU co-resident unchunked (256, 32) <= 32 KiB.
     let (prec, rocm_spec) = selected_precision_of(&flash_next, &rocm_wmma());
     assert_eq!(prec, OperandPrecision::Narrow(FragmentDtype::F16));
     assert!(
@@ -618,13 +618,14 @@ fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia
             rocm_spec.schedule,
             AttentionSchedule::Tiled {
                 br: 1,
-                bc: 64,
-                lanes: 128,
+                bc: 32,
+                lanes: 64,
                 micro: AttentionMicro::Fragment {
                     dtype: FragmentDtype::F16,
                     layout: FragmentLayout::Declared(LaneMap::Rdna3),
+                    q: QOperand::Staged,
                     k_chunk: 256,
-                    v_chunk: 64,
+                    v_chunk: 32,
                     ..
                 },
             }
@@ -632,9 +633,10 @@ fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia
         "ROCm schedule: {:?}",
         rocm_spec.schedule
     );
-    assert!(rocm_spec.tiled_lds_bytes().unwrap().unwrap() <= 65_536);
+    assert!(rocm_spec.tiled_lds_bytes().unwrap().unwrap() <= 32_768);
 
-    // Raw Vulkan over RADV: Opaque, 64 KiB LDS -> (256, 32).
+    // Raw Vulkan over RADV: Opaque scratch aliases onto KV_ARRAY (0 B dedicated scratch) -> unchunked
+    // (256, 32) <= 32 KiB (2 WG/CU).
     let (prec, vk_spec) = selected_precision_of(&flash_next, &vulkan());
     assert_eq!(prec, OperandPrecision::Narrow(FragmentDtype::F16));
     assert!(
@@ -642,11 +644,12 @@ fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia
             vk_spec.schedule,
             AttentionSchedule::Tiled {
                 br: 1,
-                bc: 64,
-                lanes: 128,
+                bc: 32,
+                lanes: 64,
                 micro: AttentionMicro::Fragment {
                     dtype: FragmentDtype::F16,
                     layout: FragmentLayout::Opaque,
+                    q: QOperand::Staged,
                     k_chunk: 256,
                     v_chunk: 32,
                     ..
@@ -656,10 +659,32 @@ fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia
         "Vulkan schedule: {:?}",
         vk_spec.schedule
     );
-    assert_eq!(vk_spec.tiled_lds_bytes().unwrap().unwrap(), 65_536);
+    assert!(vk_spec.tiled_lds_bytes().unwrap().unwrap() <= 32_768);
+    let vk_program = compile(
+        &flash_next,
+        &vulkan(),
+        &CompileOptions::new(CompileLimits::STANDARD)
+            .with_matmul_precision(MatmulPrecision::Narrow),
+    )
+    .expect("flash_next compiles on Vulkan");
+    let (_, vk_plan) = vk_program
+        .planned()
+        .find(|(eqn, _)| matches!(eqn.op, OpKind::SelectedAttention(_)))
+        .expect("selected attention planned");
+    let vk_body = vk_plan.dispatches()[0].body();
+    assert_eq!(
+        vk_body.workgroup_locals.len(),
+        9,
+        "Opaque br=1 aliases scratch into KV_ARRAY: [KV(u32), P, RED, M, L, NEW_M, ALPHA, Q(u32), cand(i32)]"
+    );
+    assert_eq!(
+        vk_body.workgroup_locals[0].elem_ty,
+        poot_kernel_ir::Ty::U32,
+        "KV_ARRAY is packed u32 so Opaque scratch aliases it"
+    );
 
-    // Every NVIDIA architecture (48 KiB = 49_152 B static shared memory): Declared(NvptxM16N8K16) drops
-    // SCRATCH_ARRAY and shrinks RED_ARRAY to 4 owners/wave -> unchunked (256, 64) = 49_152 B!
+    // Every NVIDIA architecture (48 KiB = 49_152 B static shared memory): Declared(NvptxM16N8K16) unlocks
+    // unchunked DoubleAsync (256, 32) at 64 lanes within 48 KiB static .shared (<= 49_152 B).
     for (name, cc, sms) in [
         ("A100", (8, 0), 108),
         ("RTX 3090", (8, 6), 82),
@@ -682,13 +707,15 @@ fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia
                 ptx_spec.schedule,
                 AttentionSchedule::Tiled {
                     br: 1,
-                    bc: 64,
-                    lanes: 128,
+                    bc: 32,
+                    lanes: 64,
                     micro: AttentionMicro::Fragment {
                         dtype: FragmentDtype::F16,
                         layout: FragmentLayout::Declared(LaneMap::NvptxM16N8K16),
+                        q: QOperand::Staged,
                         k_chunk: 256,
-                        v_chunk: 64,
+                        v_chunk: 32,
+                        pipeline: poot_kernelgen::StagePipeline::DoubleAsync,
                         ..
                     },
                 }
@@ -696,12 +723,95 @@ fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia
             "{name} schedule: {:?}",
             ptx_spec.schedule
         );
-        assert_eq!(
-            ptx_spec.tiled_lds_bytes().unwrap().unwrap(),
-            49_152,
+        assert!(
+            ptx_spec.tiled_lds_bytes().unwrap().unwrap() <= 49_152,
             "{name} static .shared bytes"
         );
     }
+
+    // POOT-1774 SC-001: Qwen4 QSA dimensions (n_rep = 8, dk = dv = 256, lq = 1024, lk = 8196, ratio = 4,
+    // k = 512, kv = F16) select br = 2, bc = 32, lanes = 64, QOperand::Staged, unchunked (256, 32) with
+    // lds_bytes <= 32_768 on both Strix Halo ROCm and Strix Halo Vulkan (0 B dedicated scratch on Vulkan).
+    let qwen4_qsa = selected_attention_graph(
+        OperandPrecision::Exact,
+        (16, 2, 256),
+        (1024, 8196),
+        (4, 512),
+    );
+    for (label, target, expected_layout, expected_locals) in [
+        (
+            "ROCm Qwen4 QSA",
+            rocm_wmma(),
+            FragmentLayout::Declared(LaneMap::Rdna3),
+            10usize,
+        ),
+        (
+            "Vulkan Qwen4 QSA",
+            vulkan(),
+            FragmentLayout::Opaque,
+            10usize,
+        ),
+    ] {
+        let (prec, spec) = selected_precision_of(&qwen4_qsa, &target);
+        assert_eq!(
+            prec,
+            OperandPrecision::Narrow(FragmentDtype::F16),
+            "{label}"
+        );
+        assert!(
+            matches!(
+                spec.schedule,
+                AttentionSchedule::Tiled {
+                    br: 2,
+                    bc: 32,
+                    lanes: 64,
+                    micro: AttentionMicro::Fragment {
+                        dtype: FragmentDtype::F16,
+                        layout,
+                        q: QOperand::Staged,
+                        k_chunk: 256,
+                        v_chunk: 32,
+                        ..
+                    },
+                } if layout == expected_layout
+            ),
+            "{label} schedule: {:?}",
+            spec.schedule
+        );
+        let lds = spec.tiled_lds_bytes().unwrap().unwrap();
+        assert!(
+            lds <= 32_768,
+            "{label}: expected lds <= 32768 (2 WG/CU), got {lds}"
+        );
+        let prog = compile(
+            &qwen4_qsa,
+            &target,
+            &CompileOptions::new(CompileLimits::STANDARD)
+                .with_matmul_precision(MatmulPrecision::Narrow),
+        )
+        .expect("qwen4_qsa compiles");
+        let (_, plan) = prog
+            .planned()
+            .find(|(eqn, _)| matches!(eqn.op, OpKind::SelectedAttention(_)))
+            .expect("selected attention planned");
+        let body = plan.dispatches()[0].body();
+        assert_eq!(
+            body.workgroup_locals.len(),
+            expected_locals,
+            "{label}: expected {expected_locals} locals (0 dedicated scratch): {:?}",
+            body.workgroup_locals
+        );
+    }
+
+    // Small-lq fallback: when br = 2 would drop row_groups below compute_units (20 < 40), br = 1 is kept.
+    let small_qwen4 =
+        selected_attention_graph(OperandPrecision::Exact, (8, 1, 256), (40, 256), (4, 32));
+    let (_, small_spec) = selected_precision_of(&small_qwen4, &rocm_wmma());
+    assert!(
+        matches!(small_spec.schedule, AttentionSchedule::Tiled { br: 1, .. }),
+        "small lq falls back to br=1 to fill all CUs: {:?}",
+        small_spec.schedule
+    );
 
     // Traced composition via `ops::selected_attention`: `form_selection` forms `OpKind::SelectedAttention` and
     // `select_operand_precision` narrows it on the matrix unit.

@@ -977,7 +977,7 @@ pub(super) fn emit_single_warp_softmax_walk(
         c.barrier();
     };
 
-    match walk.selection {
+    match &walk.multi_selection {
         None => {
             count_to(c, op(walk.keys.first), op(walk.keys.end), bc, |c, k0| {
                 let keys = BlockKeys::Dense {
@@ -988,16 +988,8 @@ pub(super) fn emit_single_warp_softmax_walk(
             });
         }
         Some(sel) => {
-            count(c, cu(0), sel.candidates, bc, |c, c0| {
-                let has_any = emit_block_has_any(c, &sel, c0, bc);
-                c.if_then(has_any, |c| {
-                    emit_populate_candidates(c, &sel, (lane, lanes), c0, bc);
-                    c.barrier();
-                    let keys = BlockKeys::Selected {
-                        cand_array: sel.cand_array,
-                    };
-                    run_one(c, keys, c0);
-                });
+            super::emit_selected_single_walk(c, walk, sel, |c, keys, c0| {
+                run_one(c, keys, c0);
             });
         }
     }
