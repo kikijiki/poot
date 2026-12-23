@@ -575,6 +575,33 @@ impl Table {
 }
 
 /// A grouped RMSNorm of `x` (`[.., groups * width]`): each of the `groups` runs of `width` values
+/// is normalized by its own mean square and scaled at `[.., groups, width]`.
+fn grouped_norm_grouped(
+    b: &Builder,
+    x: Traced,
+    scale: &Weight,
+    groups: usize,
+    norm: NormParams,
+) -> Result<Traced, TraceError> {
+    let shape = b.aval(x)?.shape;
+    let width = shape[shape.len() - 1] / groups;
+    let mut grouped = shape[..shape.len() - 1].to_vec();
+    grouped.extend([groups, width]);
+    let normed = ops::rmsnorm_no_weight(b, b.reshape(x, grouped.clone())?, norm.eps())?;
+    let scale = match norm.kind() {
+        NormKind::Rms | NormKind::RmsPlusOne => scale.declare_f32(b)?,
+        NormKind::Layer => return Err(WiringError::GroupedLayerNorm.into()),
+    };
+    let scale = b.broadcast(b.reshape(scale, vec![groups, width])?, grouped)?;
+    let scale = match norm.kind() {
+        NormKind::RmsPlusOne => b.binary_scalar(ElementwiseBinOp::Add, scale, Builder::f32(1.0))?,
+        NormKind::Rms => scale,
+        NormKind::Layer => unreachable!(),
+    };
+    Ok(b.binary(ElementwiseBinOp::Mul, normed, scale)?)
+}
+
+/// A grouped RMSNorm of `x` (`[.., groups * width]`): each of the `groups` runs of `width` values
 /// is normalized by its own mean square, then the whole row is scaled by `norm`'s kind: by `1 + scale`
 /// for the reference model's `Qwen4ExpTextRMSNorm(dim, group_size)`, whose scale has no group structure
 /// and is stored as an offset from one ([`NormKind::RmsPlusOne`]), or by `scale` for a checkpoint that
@@ -587,23 +614,8 @@ pub fn grouped_norm(
     norm: NormParams,
 ) -> Result<Traced, TraceError> {
     let shape = b.aval(x)?.shape;
-    let width = shape[shape.len() - 1] / groups;
-    let mut grouped = shape[..shape.len() - 1].to_vec();
-    grouped.extend([groups, width]);
-    let normed = b.reshape(
-        ops::rmsnorm_no_weight(b, b.reshape(x, grouped)?, norm.eps())?,
-        shape.clone(),
-    )?;
-    let scale = match norm.kind() {
-        NormKind::RmsPlusOne => b.binary_scalar(
-            ElementwiseBinOp::Add,
-            scale.declare_f32(b)?,
-            Builder::f32(1.0),
-        )?,
-        NormKind::Rms => scale.declare_f32(b)?,
-        NormKind::Layer => return Err(WiringError::GroupedLayerNorm.into()),
-    };
-    Ok(b.binary(ElementwiseBinOp::Mul, normed, b.broadcast(scale, shape)?)?)
+    let scaled = grouped_norm_grouped(b, x, scale, groups, norm)?;
+    Ok(b.reshape(scaled, shape)?)
 }
 
 /// The hash ids of one row's `tokens` (`[t]` I32, every id in range) from its `history`
@@ -758,18 +770,13 @@ pub fn ple(
     let looked = w.table.lookup(b, ids)?; // [rows, tokens, heads, head_dim]
     let emb = b.reshape(looked, vec![rows, t, p.spec.embed_dim])?;
 
-    let key = grouped_norm(b, linear(b, emb, &w.key, None)?, &w.key_norm, streams, norm)?;
+    let key = grouped_norm_grouped(b, linear(b, emb, &w.key, None)?, &w.key_norm, streams, norm)?;
     let value = linear(b, emb, &w.value, None)?; // [rows, tokens, width]
-    let query = grouped_norm(b, x, &w.query_norm, streams, norm)?;
+    let query = grouped_norm_grouped(b, x, &w.query_norm, streams, norm)?;
 
-    let grouped = vec![rows, t, streams, width];
     let dot = b.reduce(
         RedOp::Sum,
-        b.binary(
-            ElementwiseBinOp::Mul,
-            b.reshape(key, grouped.clone())?,
-            b.reshape(query, grouped)?,
-        )?,
+        b.binary(ElementwiseBinOp::Mul, key, query)?,
         3,
         true,
     )?; // [rows, tokens, streams, 1]
@@ -1737,5 +1744,115 @@ mod tests {
                 id: id(PleRole::TableScale)
             }
         );
+    }
+
+    /// The unreshaped `grouped_norm` reference: flattens `[.., groups, width]` back to
+    /// `[.., groups * width]` before multiplying by the broadcast scale.
+    fn grouped_norm_unreshaped(
+        b: &Builder,
+        x: Traced,
+        scale: &Weight,
+        groups: usize,
+        norm: NormParams,
+    ) -> Result<Traced, TraceError> {
+        let shape = b.aval(x)?.shape;
+        let width = shape[shape.len() - 1] / groups;
+        let mut grouped = shape[..shape.len() - 1].to_vec();
+        grouped.extend([groups, width]);
+        let normed = b.reshape(
+            ops::rmsnorm_no_weight(b, b.reshape(x, grouped)?, norm.eps())?,
+            shape.clone(),
+        )?;
+        let scale = match norm.kind() {
+            NormKind::RmsPlusOne => b.binary_scalar(
+                ElementwiseBinOp::Add,
+                scale.declare_f32(b)?,
+                Builder::f32(1.0),
+            )?,
+            NormKind::Rms => scale.declare_f32(b)?,
+            NormKind::Layer => return Err(WiringError::GroupedLayerNorm.into()),
+        };
+        Ok(b.binary(ElementwiseBinOp::Mul, normed, b.broadcast(scale, shape)?)?)
+    }
+
+    /// POOT-1772 SC-002 (grouped_norm): `grouped_norm` matches its unreshaped reference bit-for-bit
+    /// (`to_bits`) under `poot_eval::eval` for both `NormKind::Rms` and `NormKind::RmsPlusOne`, and
+    /// compiles into `OpKind::FusedRow` with zero trailing standalone `OpKind::Binary` dispatches.
+    ///
+    /// Mutation: restore the pre-multiply reshape in `grouped_norm`; the compiled plan gains a
+    /// standalone `OpKind::Binary` / pointwise multiply after `OpKind::FusedRow` and this test fails.
+    #[test]
+    fn grouped_norm_matches_unreshaped_oracle_and_fuses_scale_into_fused_row() {
+        use poot_graph_ir::{MatmulPrecision, OpKind, TensorType};
+        use poot_graph_plan::{CompileLimits, CompileOptions, Target, compile};
+        use poot_target::{AmdArch, Backend};
+
+        let (rows, tokens, groups, width) = (2usize, 8usize, 4usize, 16usize);
+        let flat = groups * width;
+        let scale_id = id(PleRole::KeyNorm);
+        let mut fx = Fx::new(0x0017_7203);
+        fx.f32(scale_id, &[flat]);
+        let weight = Weight::new(&fx.map(), scale_id, &[flat]).unwrap();
+        let x_vals = harness::random(rows * tokens * flat, 0x0017_7204);
+
+        let rocm = Target::Gpu {
+            backend: Backend::AmdGcn(AmdArch::gfx1151()),
+            caps: poot_test_util::device_caps::default_caps_for(
+                Backend::AmdGcn(AmdArch::gfx1151()),
+            ),
+        };
+        let vulkan = Target::Gpu {
+            backend: Backend::SpirvVulkan,
+            caps: poot_test_util::device_caps::default_caps_for(Backend::SpirvVulkan),
+        };
+        let opts = CompileOptions::new(CompileLimits::STANDARD)
+            .with_matmul_precision(MatmulPrecision::Exact);
+
+        for (label, kind) in [
+            ("rms", NormKind::Rms),
+            ("rms_plus_one", NormKind::RmsPlusOne),
+        ] {
+            let norm = NormParams::of(kind, 1e-6).unwrap();
+            let trace = |unreshaped: bool| -> poot_graph_ir::Graph {
+                let b = Builder::for_tests();
+                let x = b
+                    .constant("x", TensorType::f32(vec![rows, tokens, flat]))
+                    .unwrap();
+                let out = if unreshaped {
+                    grouped_norm_unreshaped(&b, x, &weight, groups, norm).unwrap()
+                } else {
+                    grouped_norm(&b, x, &weight, groups, norm).unwrap()
+                };
+                b.finish(out).unwrap()
+            };
+            let g_fused = trace(false);
+            let g_ref = trace(true);
+
+            let (got, _) = fx.eval(&g_fused, &[("x", &x_vals)], &[], &[]);
+            let (want, _) = fx.eval(&g_ref, &[("x", &x_vals)], &[], &[]);
+            assert_eq!(bits(&got), bits(&want), "{label}: bitwise parity failed");
+
+            for (target_label, target) in [("rocm", rocm), ("vulkan", vulkan)] {
+                let program = compile(&g_fused, &target, &opts).unwrap();
+                let eqns = program.graph().eqns();
+                let fused_rows = eqns
+                    .iter()
+                    .filter(|eqn| matches!(eqn.op, OpKind::FusedRow(_)))
+                    .count();
+                let binaries: Vec<_> = eqns
+                    .iter()
+                    .filter(|eqn| matches!(eqn.op, OpKind::Binary { .. } | OpKind::Fused(_)))
+                    .map(|eqn| format!("{:?}", eqn.op))
+                    .collect();
+                assert_eq!(
+                    fused_rows, 1,
+                    "{label} on {target_label}: expected 1 FusedRow, got {fused_rows}"
+                );
+                assert!(
+                    binaries.is_empty(),
+                    "{label} on {target_label}: expected zero standalone Binary/Fused dispatches after FusedRow, got {binaries:?}"
+                );
+            }
+        }
     }
 }

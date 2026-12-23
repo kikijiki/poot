@@ -752,3 +752,219 @@ fn the_block_keys_at_depth_are_the_repooled_ones_real_dims() {
     assert_depth_matches("32K", 32768, 32768 - 5, 1, false);
     assert_depth_matches("128K", 131_072, 131_072 - 5, 1, false);
 }
+
+/// The unreshaped `block_scores` reference: 4-D `q @ block_k^T` broadcasting axis 1 from `1 -> heads`.
+fn block_scores_unreshaped(
+    b: &Builder,
+    q: Traced,
+    block_k: Traced,
+    dim: usize,
+) -> Result<Traced, TraceError> {
+    let dots = b.matmul(q, b.transpose(block_k, vec![0, 1, 3, 2])?)?;
+    Ok(b.binary_scalar(
+        ElementwiseBinOp::Mul,
+        b.reduce(RedOp::Sum, ops::relu(b, dots)?, 1, true)?,
+        Scalar::F32(1.0 / (dim as f32).sqrt()),
+    )?)
+}
+
+fn trace_block_scores_graph(
+    rows: usize,
+    heads: usize,
+    tokens: usize,
+    blocks: usize,
+    dim: usize,
+    unreshaped: bool,
+) -> (Graph, poot_graph_ir::ValueId, poot_graph_ir::ValueId) {
+    let b = Builder::for_tests();
+    let q = b
+        .constant("q", TensorType::f32(vec![rows, heads, tokens, dim]))
+        .unwrap();
+    let block_k = b
+        .constant("block_k", TensorType::f32(vec![rows, 1, blocks, dim]))
+        .unwrap();
+    let out = if unreshaped {
+        block_scores_unreshaped(&b, q, block_k, dim).unwrap()
+    } else {
+        block_scores(&b, q, block_k, dim).unwrap()
+    };
+    (b.finish(out).unwrap(), q.id(), block_k.id())
+}
+
+/// POOT-1772 SC-001 (oracle parity): `block_scores` with its rank-3 `[rows, heads * tokens, dim] @
+/// [rows, dim, blocks]` matmul matches the unreshaped 4-D broadcast formula bit-for-bit (`to_bits`)
+/// under `Exact` `poot_eval::eval`, across prefill, decode, and single-head single-token shapes.
+#[test]
+fn block_scores_matches_unreshaped_oracle_bit_for_bit() {
+    use poot_eval::{EvalOptions, Value};
+    use poot_tensor::HostTensor;
+    use std::collections::HashMap;
+
+    for (label, rows, heads, tokens, blocks, dim) in [
+        ("prefill", 2usize, 4usize, 5usize, 6usize, 8usize),
+        ("decode", 1, 4, 1, 6, 8),
+        ("unit", 1, 1, 1, 4, 8),
+    ] {
+        let q_vals = random(rows * heads * tokens * dim, 0x0017_7201);
+        let k_vals = random(rows * blocks * dim, 0x0017_7202);
+        let run = |unreshaped: bool| -> Vec<u32> {
+            let (g, q_id, k_id) =
+                trace_block_scores_graph(rows, heads, tokens, blocks, dim, unreshaped);
+            let mut env = HashMap::new();
+            env.insert(
+                q_id,
+                Value::Host(HostTensor::f32(
+                    vec![rows, heads, tokens, dim],
+                    q_vals.clone(),
+                )),
+            );
+            env.insert(
+                k_id,
+                Value::Host(HostTensor::f32(vec![rows, 1, blocks, dim], k_vals.clone())),
+            );
+            let out = poot_eval::eval(&g, &env, EvalOptions::default())
+                .unwrap()
+                .output
+                .into_host()
+                .unwrap();
+            out.to_f32().unwrap().iter().map(|v| v.to_bits()).collect()
+        };
+        assert_eq!(run(false), run(true), "{label}: bitwise parity failed");
+    }
+}
+
+/// POOT-1772 SC-001 (planner): `block_scores` plans via `BatchedTileable` (`DenseTiled`,
+/// `RegisterTiled` under `Exact` and `FragmentTiled` under `Narrow` on gfx1151) instead of
+/// `MatMulRoute::Serial`, and a compiled Qwen4Exp step graph (prefill and decode) has zero
+/// `contraction:serial` dispatches.
+///
+/// Mutation: revert the `q`/`block_k` reshape in `block_scores` to the 4-D broadcast matmul;
+/// both the standalone `block_scores` assertion and the compiled Qwen4Exp step graph assertion
+/// fail on `contraction:serial`.
+#[test]
+fn block_scores_plans_batched_tiled_without_serial_fallback() {
+    use crate::model::StepSpec;
+    use crate::registry::Registry;
+    use poot_graph_ir::{MatmulPrecision, OpKind};
+    use poot_graph_plan::{CompileLimits, CompileOptions, KernelChoice, Target, compile};
+    use poot_kernelgen::{ContractionSpec, KernelRequest, Schedule};
+    use poot_target::{AmdArch, Backend};
+
+    let rocm = Target::Gpu {
+        backend: Backend::AmdGcn(AmdArch::gfx1151()),
+        caps: poot_test_util::device_caps::default_caps_for(Backend::AmdGcn(AmdArch::gfx1151())),
+    };
+    let vulkan = Target::Gpu {
+        backend: Backend::SpirvVulkan,
+        caps: poot_test_util::device_caps::default_caps_for(Backend::SpirvVulkan),
+    };
+
+    let check_standalone = |label: &str,
+                            tokens: usize,
+                            target: &Target,
+                            precision: MatmulPrecision,
+                            expect_fragment: bool| {
+        let (g, _, _) = trace_block_scores_graph(1, 4, tokens, 32, 128, false);
+        let opts = CompileOptions::new(CompileLimits::STANDARD).with_matmul_precision(precision);
+        let program = compile(&g, target, &opts).unwrap();
+        let mut saw_tiled = false;
+        for (eqn, _) in program.planned() {
+            if !matches!(
+                eqn.op,
+                OpKind::MatMul { .. } | OpKind::ContractionEpilogue { .. }
+            ) {
+                continue;
+            }
+            let choice = program.kernel_choice(eqn);
+            let KernelChoice::Generated(KernelRequest::Contraction(spec)) = choice else {
+                panic!("{label}: expected generated contraction, got {choice:?}");
+            };
+            match spec {
+                ContractionSpec::DenseTiled(tiled) => {
+                    saw_tiled = true;
+                    if expect_fragment {
+                        assert!(
+                            matches!(tiled.schedule, Schedule::FragmentTiled { .. }),
+                            "{label}: expected FragmentTiled under Narrow, got {:?}",
+                            tiled.schedule
+                        );
+                    }
+                }
+                other => panic!(
+                    "{label}: expected BatchedTileable DenseTiled contraction, got {}",
+                    KernelRequest::Contraction(other.clone()).display_label()
+                ),
+            }
+        }
+        assert!(saw_tiled, "{label}: no tiled matmul equation found");
+    };
+
+    check_standalone(
+        "rocm prefill exact",
+        16,
+        &rocm,
+        MatmulPrecision::Exact,
+        false,
+    );
+    check_standalone(
+        "rocm prefill narrow",
+        16,
+        &rocm,
+        MatmulPrecision::Narrow,
+        true,
+    );
+    check_standalone("rocm decode exact", 1, &rocm, MatmulPrecision::Exact, false);
+    check_standalone(
+        "vulkan prefill exact",
+        16,
+        &vulkan,
+        MatmulPrecision::Exact,
+        false,
+    );
+
+    // Full compiled Qwen4Exp step graphs (prefill and decode): zero `contraction:serial`
+    // dispatches anywhere in the model, and the QSA `MatMul` plans as `DenseTiled`.
+    let registry = Registry::builtin().unwrap();
+    let fixture = crate::test_support::families::qwen4exp::fixture();
+    let built = registry.build(&fixture.raw(), &fixture.store).unwrap();
+    for (step_label, tokens) in [("prefill", 4usize), ("decode", 1usize)] {
+        let step = shape(1, tokens, 8);
+        let graph = built
+            .model
+            .trace(&StepSpec::step(step), TraceLimits::for_tests())
+            .unwrap();
+        for (target_label, target) in [("rocm", rocm), ("vulkan", vulkan)] {
+            let opts = CompileOptions::new(CompileLimits::STANDARD)
+                .with_matmul_precision(MatmulPrecision::Exact);
+            let program =
+                poot_graph_plan::test_support::compile_single(&graph, target, &opts).unwrap();
+            let mut tiled_matmuls = 0usize;
+            for (_, _, stage) in program.stages() {
+                for (eqn, _) in stage.planned() {
+                    let choice = stage.kernel_choice(eqn);
+                    if let KernelChoice::Generated(KernelRequest::Contraction(spec))
+                    | KernelChoice::Serialized {
+                        request: KernelRequest::Contraction(spec),
+                        ..
+                    } = choice
+                    {
+                        assert!(
+                            !matches!(spec, ContractionSpec::Serial { .. }),
+                            "qwen4exp {step_label} on {target_label}: unexpected contraction:serial on eqn {:?} ({choice:?})",
+                            eqn.op
+                        );
+                        if matches!(eqn.op, OpKind::MatMul { .. })
+                            && matches!(spec, ContractionSpec::DenseTiled(_))
+                        {
+                            tiled_matmuls += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                tiled_matmuls >= 1,
+                "qwen4exp {step_label} on {target_label}: expected block_scores MatMul to plan as DenseTiled"
+            );
+        }
+    }
+}

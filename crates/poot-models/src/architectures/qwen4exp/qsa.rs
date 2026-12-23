@@ -531,7 +531,13 @@ fn query(
 /// The score of every block for every query: `sum_h ReLU(q . k_block) / sqrt(dim)`, the head axis kept at
 /// one: `[rows, 1, tokens, blocks]`.
 fn block_scores(b: &Builder, q: Traced, block_k: Traced, dim: usize) -> Result<Traced, TraceError> {
-    let dots = b.matmul(q, b.transpose(block_k, vec![0, 1, 3, 2])?)?; // [rows, heads, tokens, blocks]
+    let q_shape = b.aval(q)?.shape;
+    let (rows, heads, tokens, q_dim) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let blocks = b.aval(block_k)?.shape[2];
+    let q_flat = b.reshape(q, vec![rows, heads * tokens, q_dim])?;
+    let k_flat = b.reshape(block_k, vec![rows, blocks, q_dim])?;
+    let dots = b.matmul(q_flat, b.transpose(k_flat, vec![0, 2, 1])?)?; // [rows, heads * tokens, blocks]
+    let dots = b.reshape(dots, vec![rows, heads, tokens, blocks])?;
     Ok(b.binary_scalar(
         ElementwiseBinOp::Mul,
         b.reduce(RedOp::Sum, ops::relu(b, dots)?, 1, true)?,
