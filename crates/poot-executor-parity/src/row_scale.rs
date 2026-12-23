@@ -63,7 +63,15 @@ fn block(name: &'static str, m: usize, read: ScaleRead) -> Fixture {
             Scalar::F32(1.0),
         )
         .unwrap();
-    let activation = b.binary(ElementwiseBinOp::Div, h, scale).unwrap();
+    let scale_for_div = match read {
+        ScaleRead::Direct => scale,
+        ScaleRead::ThroughTransposes => {
+            let row = b.reshape(scale, vec![1, m]).unwrap();
+            let wide = b.broadcast(row, vec![K, m]).unwrap();
+            b.transpose(wide, vec![1, 0]).unwrap()
+        }
+    };
+    let activation = b.binary(ElementwiseBinOp::Div, h, scale_for_div).unwrap();
     let mut out: Option<Traced> = None;
     for p in 0..PROJECTIONS {
         let w = b
