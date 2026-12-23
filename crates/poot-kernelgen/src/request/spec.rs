@@ -467,7 +467,26 @@ impl KernelRequest {
                     format!(":prologue{}", pro.kernel.steps.len())
                 });
                 let shape = match packed.meta.as_slice() {
-                    [k, n, ..] => format!("{k}x{n}"),
+                    [k, n, ..] => {
+                        let n = if packed.rows == PackedRows::Indexed
+                            && matches!(packed.schedule, Schedule::Gemv { .. })
+                        {
+                            let sources = match packed.format.descriptor().storage {
+                                poot_quant::OperandStorage::Blocks(_) => 1usize,
+                                poot_quant::OperandStorage::Planar(layout) => layout.operands.len(),
+                            };
+                            let div = packed
+                                .meta
+                                .get(crate::contraction::META_PACKED_SLAB_WORDS + sources)
+                                .copied()
+                                .filter(|&d| d > 1)
+                                .unwrap_or(1);
+                            n / div
+                        } else {
+                            *n
+                        };
+                        format!("{k}x{n}")
+                    }
                     _ => "?".to_string(),
                 };
                 format!(

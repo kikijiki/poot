@@ -38,6 +38,8 @@ use poot_graph_ir::OperandPrecision;
 /// Gemv reads `K`, `N` and `E` and ignores the rest.
 pub(crate) const META_N: usize = super::tiled::META_OUT_PER_BLOCK;
 pub(crate) const META_EXPERTS: usize = 5;
+/// Optional trailing word on dense indexed contractions: activation row repeat divisor (`>= 2`, omitted when `1`).
+const META_INDEXED_ROW_DIVISOR: usize = 6;
 /// The first word past the shared layout: a packed table's per-source slab strides start here.
 pub(crate) const META_PACKED_SLAB_WORDS: usize = 6;
 
@@ -174,6 +176,18 @@ pub(crate) fn indexed_contraction(
         epilogue.require_f32("indexed_contraction")?;
         epilogue.refuse_narrow_store("indexed_contraction")?;
     }
+    let act_row_divisor = match meta.get(META_INDEXED_ROW_DIVISOR).copied() {
+        None => 1usize,
+        Some(0) => {
+            return Err(KernelGenError::BelowMinimum {
+                generator: "indexed_contraction",
+                what: "act_row_divisor".to_string(),
+                value: 0,
+                min: 1,
+            });
+        }
+        Some(d) => d as usize,
+    };
     match schedule {
         Schedule::Gemv {
             width,
@@ -189,6 +203,7 @@ pub(crate) fn indexed_contraction(
                 GemvLaunch::new(width, cols, unroll, activation, rows, depth)?,
                 layout,
                 lane,
+                act_row_divisor,
                 epilogue,
                 conversions,
             )
@@ -201,6 +216,7 @@ pub(crate) fn indexed_contraction(
                 layout,
                 lane,
                 extents.k,
+                act_row_divisor,
                 epilogue,
                 ProductRead::dense(precision, lane, conversions),
             )
@@ -222,6 +238,7 @@ struct DenseIndexedGemvRead {
     weight: Local,
     ids: Local,
     metadata: Local,
+    act_row_divisor: usize,
     state: Option<DenseIndexedState>,
 }
 
@@ -233,7 +250,21 @@ impl RunRead for DenseIndexedGemvRead {
         k: Local,
         _out_total: Local,
     ) -> Option<Local> {
-        let n = emit_read_meta(e, self.metadata, META_N);
+        let n_meta = emit_read_meta(e, self.metadata, META_N);
+        // When `act_row_divisor > 1`, `metadata[META_N]` holds `N * act_row_divisor` so `gemv_body`
+        // computes activation row `weight_rows[0] / (N * R) = m / R`; recover `N` here for `ids[m]`
+        // and within-expert column `n`.
+        let n = if self.act_row_divisor > 1 {
+            bin(
+                e,
+                Ty::Usize,
+                BinOp::Div,
+                copy(n_meta),
+                cu(self.act_row_divisor),
+            )
+        } else {
+            n_meta
+        };
         let experts = emit_read_meta(e, self.metadata, META_EXPERTS);
         let m = bin(e, Ty::Usize, BinOp::Div, copy(weight_rows[0]), copy(n));
         let cols: Vec<Local> = weight_rows
@@ -280,6 +311,7 @@ fn indexed_gemv(
     launch: GemvLaunch,
     layout: WeightLayout,
     lane: WeightLane,
+    act_row_divisor: usize,
     epilogue: Option<&Epilogue>,
     conversions: RoundingConversions,
 ) -> Result<Body, KernelGenError> {
@@ -310,6 +342,7 @@ fn indexed_gemv(
         weight,
         ids,
         metadata,
+        act_row_divisor,
         state: None,
     };
     let epilogue = epilogue.map(|epilogue| BoundEpilogue {
@@ -338,12 +371,17 @@ fn indexed_gemv(
 /// block of `N` weight rows ([`GroupedRows`]). Each tile reads its expert's slab: an `[N, K]` expert's rows
 /// `expert * N ..` of the stack read as `[E * N, K]` rows, or a `[K, N]` one's slab at `expert * K * N`. Params as
 /// [`indexed_gemv`]'s, the third the grouping.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tiled indexed contraction takes name, launch, layout, weight lane, k, row divisor, epilogue, and read"
+)]
 fn indexed_register_tiled(
     name: &str,
     launch: TiledLaunch,
     layout: WeightLayout,
     lane: WeightLane,
     k: usize,
+    act_row_divisor: usize,
     epilogue: Option<&Epilogue>,
     read: ProductRead,
 ) -> Result<Body, KernelGenError> {
@@ -427,6 +465,7 @@ fn indexed_register_tiled(
         grouped: Some(GroupedRows {
             groups: ids,
             experts_word: META_EXPERTS,
+            act_row_divisor,
             step,
         }),
         read,

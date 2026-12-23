@@ -42,35 +42,121 @@ pub enum ContractionRows {
 
 /// How the rows of an indexed contraction ([`OpKind::IndexedMatMul`], [`ContractionRows::Indexed`]) name the expert
 /// they read: the operand after the activation (and, for a dense stack, the weight) is either the per-row ids or
-/// their block-aligned grouping (POOT-1451).
+/// their block-aligned grouping (POOT-1451), optionally with each activation row repeated `divisor >= 2` times
+/// along the routed row axis (`m` reads `x[m / divisor, :]`, POOT-1782).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum ExpertRows {
-    /// `ids [M]` (I32): row `m` reads expert `ids[m]`.
+    /// `ids [M]` (I32): row `m` reads `x[m, :]` and expert `ids[m]`.
     #[default]
     PerRow,
-    /// An [`OpKind::ExpertGroup`] value of the same `experts` and `block`: row `r` reads the expert of the tile its
-    /// padded position is in, and the result is in row order ([`ExpertGrouping`] has the layout). A compile pass
-    /// forms it for a contraction the planner tiles, so every tile reads one expert's weight.
+    /// An [`OpKind::ExpertGroup`] value of the same `experts` and `block`: row `r` reads `x[r, :]` and the expert
+    /// of the tile its padded position is in, and the result is in row order ([`ExpertGrouping`] has the layout).
+    /// A compile pass forms it for a contraction the planner tiles, so every tile reads one expert's weight.
     Grouped {
         /// The positions of one tile: the output tile rows of the contraction's tiling.
         block: usize,
     },
+    /// `ids [M]` (I32) with repeated activation rows (`x [T, K]`, `M = T * divisor`, `divisor >= 2`):
+    /// routed row `m` reads `x[m / divisor, :]` and expert `ids[m]`.
+    PerRowRepeated {
+        /// Number of consecutive routed rows that read each activation row (`>= 2`).
+        divisor: usize,
+    },
+    /// Block-aligned grouping of `M = T * divisor` routed rows (`x [T, K]`, `divisor >= 2`) in tiles of `block`
+    /// positions: routed row `m` reads `x[m / divisor, :]` and the expert of its tile.
+    GroupedRepeated {
+        /// The positions of one tile: the output tile rows of the contraction's tiling.
+        block: usize,
+        /// Number of consecutive routed rows that read each activation row (`>= 2`).
+        divisor: usize,
+    },
 }
 
 impl ExpertRows {
+    /// Number of consecutive routed output rows reading each activation row (`1` for `PerRow`/`Grouped`,
+    /// `divisor` for `PerRowRepeated`/`GroupedRepeated`).
+    pub const fn row_divisor(self) -> usize {
+        match self {
+            Self::PerRow | Self::Grouped { .. } => 1,
+            Self::PerRowRepeated { divisor } | Self::GroupedRepeated { divisor, .. } => divisor,
+        }
+    }
+
+    /// Whether rows are indexed directly by per-row expert ids (not yet grouped into tiles).
+    pub const fn is_per_row(self) -> bool {
+        matches!(self, Self::PerRow | Self::PerRowRepeated { .. })
+    }
+
+    /// Tile block height when rows are grouped by expert, `None` for per-row ids.
+    pub const fn grouped_block(self) -> Option<usize> {
+        match self {
+            Self::Grouped { block } | Self::GroupedRepeated { block, .. } => Some(block),
+            Self::PerRow | Self::PerRowRepeated { .. } => None,
+        }
+    }
+
+    /// Return this row mode with activation repeat `divisor` (`1` normalizes to `PerRow`/`Grouped`).
+    #[must_use]
+    pub const fn with_divisor(self, divisor: usize) -> Self {
+        match (self, divisor) {
+            (Self::PerRow | Self::PerRowRepeated { .. }, 1) => Self::PerRow,
+            (Self::PerRow | Self::PerRowRepeated { .. }, divisor) => {
+                Self::PerRowRepeated { divisor }
+            }
+            (Self::Grouped { block } | Self::GroupedRepeated { block, .. }, 1) => {
+                Self::Grouped { block }
+            }
+            (Self::Grouped { block } | Self::GroupedRepeated { block, .. }, divisor) => {
+                Self::GroupedRepeated { block, divisor }
+            }
+        }
+    }
+
+    /// Return this row mode grouped into tiles of `block` positions, preserving any repeat divisor.
+    #[must_use]
+    pub const fn with_grouped(self, block: usize) -> Self {
+        match self {
+            Self::PerRow | Self::Grouped { .. } => Self::Grouped { block },
+            Self::PerRowRepeated { divisor } | Self::GroupedRepeated { divisor, .. } => {
+                Self::GroupedRepeated { block, divisor }
+            }
+        }
+    }
+
+    /// Routed output row count `M` from activation row count `T`: `T` when unrepeated, or `T * divisor` when
+    /// repeated (`divisor >= 2` without overflow).
+    ///
+    /// # Errors
+    /// [`ShapeError::ExpertRowDivisor`] when a repeated variant carries `divisor < 2` or `T * divisor` overflows.
+    pub(crate) fn routed_rows(self, act_rows: usize) -> Result<usize, ShapeError> {
+        match self {
+            Self::PerRow | Self::Grouped { .. } => Ok(act_rows),
+            Self::PerRowRepeated { divisor } | Self::GroupedRepeated { divisor, .. } => {
+                if divisor < 2 {
+                    return Err(ShapeError::ExpertRowDivisor { act_rows, divisor });
+                }
+                act_rows
+                    .checked_mul(divisor)
+                    .ok_or(ShapeError::ExpertRowDivisor { act_rows, divisor })
+            }
+        }
+    }
+
     /// The length of the expert operand of `rows` rows over `experts` experts: `rows` ids, or the grouping's words.
     ///
     /// # Errors
     /// [`ShapeError::ExpertGroup`] for a zero block.
     pub(crate) fn operand_len(self, rows: usize, experts: usize) -> Result<usize, ShapeError> {
         match self {
-            Self::PerRow => Ok(rows),
-            Self::Grouped { block: 0 } => Err(ShapeError::ExpertGroup {
-                experts,
-                block: 0,
-                ids: vec![rows],
-            }),
-            Self::Grouped { block } => Ok(ExpertGrouping {
+            Self::PerRow | Self::PerRowRepeated { .. } => Ok(rows),
+            Self::Grouped { block: 0 } | Self::GroupedRepeated { block: 0, .. } => {
+                Err(ShapeError::ExpertGroup {
+                    experts,
+                    block: 0,
+                    ids: vec![rows],
+                })
+            }
+            Self::Grouped { block } | Self::GroupedRepeated { block, .. } => Ok(ExpertGrouping {
                 rows,
                 experts,
                 block,
@@ -79,11 +165,16 @@ impl ExpertRows {
         }
     }
 
-    /// The suffix an op's dump carries: none for per-row ids (the op's name says it all), ` grouped block=B`.
+    /// The suffix an op's dump carries: none for per-row ids (the op's name says it all), ` grouped block=B`,
+    /// or ` repeat=R`.
     pub fn label(self) -> String {
         match self {
             Self::PerRow => String::new(),
             Self::Grouped { block } => format!(" grouped block={block}"),
+            Self::PerRowRepeated { divisor } => format!(" repeat={divisor}"),
+            Self::GroupedRepeated { block, divisor } => {
+                format!(" grouped block={block} repeat={divisor}")
+            }
         }
     }
 }

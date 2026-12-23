@@ -1158,6 +1158,17 @@ pub enum ShapeError {
         ids: Vec<usize>,
     },
 
+    /// A repeated-row indexed contraction needs a divisor of at least 2 and `act_rows * divisor` fitting `usize`.
+    #[error(
+        "repeated expert rows need divisor >= 2 without overflow, got act_rows={act_rows}, divisor={divisor}"
+    )]
+    ExpertRowDivisor {
+        /// Activation row count `T`.
+        act_rows: usize,
+        /// Row repeat divisor `R`.
+        divisor: usize,
+    },
+
     /// The query is not rank-4 `[B, Hq, Lq, D]` with `n_rep` dividing `Hq`.
     #[error(
         "attention q must be rank-4 [B, Hq, Lq, D] with n_rep={n_rep} dividing Hq, got {actual:?}"

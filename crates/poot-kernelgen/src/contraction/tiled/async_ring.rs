@@ -22,6 +22,8 @@ pub(super) struct AsyncSlotCtx<'a> {
     pub(super) tile: &'a GridTile,
     pub(super) grouped_tile: Option<GroupedTile>,
     pub(super) bytes: u8,
+    pub(super) act_row_divisor: usize,
+    pub(super) max_act_row: Local,
 }
 
 /// Direct `AsyncCopyGlobalToLds` slot descriptors for the activation tile under `StagePipeline::DoubleAsync`.
@@ -36,6 +38,8 @@ pub(super) fn emit_a_async_slots(
         tile,
         grouped_tile,
         bytes,
+        act_row_divisor,
+        max_act_row,
     } = ctx;
     debug_assert_eq!(a_tile.major, StagedMajor::X);
     debug_assert_eq!(a_tile.stride % 2, 0);
@@ -122,12 +126,23 @@ pub(super) fn emit_a_async_slots(
                     copy(in_block),
                 ),
             };
+            let act_row = if act_row_divisor > 1 {
+                bin(
+                    setup,
+                    Ty::Usize,
+                    BinOp::Div,
+                    copy(raw_row),
+                    cu(act_row_divisor),
+                )
+            } else {
+                raw_row
+            };
             let clamped_row = bin(
                 setup,
                 Ty::Usize,
                 BinOp::Min,
-                copy(raw_row),
-                copy(tile.max_row),
+                copy(act_row),
+                copy(max_act_row),
             );
             let src_row_base = bin(
                 setup,
@@ -162,6 +177,7 @@ pub(super) fn emit_b_async_slots(
         tile,
         grouped_tile,
         bytes,
+        ..
     } = ctx;
     debug_assert_eq!(b_tile.major, StagedMajor::X);
     debug_assert_eq!(b_tile.stride % 2, 0);

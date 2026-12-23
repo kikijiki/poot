@@ -175,6 +175,8 @@ impl Target {
 pub(crate) enum Rewrite {
     /// `legalize`: split or hoist what exceeds the device's grid, workgroup and buffer limits.
     FitToLimits,
+    /// `unbroadcast_indexed_activations`: fold repeated-row activation broadcasts into indexed contractions.
+    UnbroadcastIndexed,
     /// `group_expert_rows`: block-align an indexed contraction's rows by expert for a tiling target.
     GroupExpertRows,
     /// `fuse_contraction_epilogues`: fold a pointwise tail into the contraction head the generator carries.
@@ -211,6 +213,7 @@ impl Target {
             (
                 Target::Gpu { backend, caps },
                 Rewrite::FitToLimits
+                | Rewrite::UnbroadcastIndexed
                 | Rewrite::GroupExpertRows
                 | Rewrite::FuseContractionEpilogues
                 | Rewrite::FuseSiblingContractions
@@ -230,6 +233,7 @@ impl Target {
             (
                 Target::Npu(_),
                 Rewrite::FitToLimits
+                | Rewrite::UnbroadcastIndexed
                 | Rewrite::GroupExpertRows
                 | Rewrite::FuseContractionEpilogues
                 | Rewrite::FuseSiblingContractions
@@ -1113,6 +1117,41 @@ pub(crate) struct Passed {
     declines: Vec<FusionDecline>,
 }
 
+/// Matrix-unit selection helper for repeated-row indexed contractions (`ExpertRows::PerRowRepeated`),
+/// mirroring `planner::runs_on_matrix_unit`'s `PerRow` arm before `group_expert_rows` runs.
+pub(crate) fn repeated_indexed_runs_on_matrix_unit(
+    graph: &Graph,
+    eqn: &Eqn,
+    target: &Target,
+    views: &crate::predicates::Views,
+    limits: &poot_kernelgen::BodyLimits,
+    feedback: Option<&crate::RegisterFeedback>,
+) -> Option<bool> {
+    let Target::Gpu { backend, caps } = target else {
+        return None;
+    };
+    let shape = match &eqn.op {
+        OpKind::IndexedMatMul {
+            rows: poot_graph_ir::ExpertRows::PerRowRepeated { .. },
+            ..
+        } => planner::grouping_candidate(graph, eqn, views, caps, None),
+        OpKind::PackedContraction {
+            rows:
+                poot_graph_ir::ContractionRows::Indexed {
+                    rows: poot_graph_ir::ExpertRows::PerRowRepeated { .. },
+                    ..
+                },
+            ..
+        } => planner::packed_grouping_candidate(graph, eqn, *backend, caps, *limits, None),
+        _ => return None,
+    };
+    let feasibility = crate::register_feedback::feasibility(feedback);
+    Some(shape.is_some_and(|shape| {
+        poot_kernelgen::RegisterTiling::select(shape, None, caps, feasibility)
+            .is_some_and(poot_kernelgen::Selection::narrows)
+    }))
+}
+
 /// Every pass of [`compile`], from the front end to the graph the planner receives.
 /// `keep_refused_matmuls` is the refusal listing's (`test_support::every_refusal`): a matmul the AIE matrix unit
 /// refuses and that cannot stay exact goes on narrowed, for the planner to refuse, instead of ending the passes.
@@ -1161,6 +1200,16 @@ pub(crate) fn run_passes(
         lower_nonlast_growth(pipeline.graph()),
     )?;
     pipeline.run("lower_nonlast_reduces", lower_nonlast_reduces)?;
+    // POOT-1782: fold repeated-row MoE activation broadcasts into indexed contractions before
+    // `select_operand_precision`, `check_f16_ranges`, and `group_expert_rows`, then drop dead
+    // `Broadcast`/`Reshape` chains so range witnesses inspect `[T, K]` instead of `token_rows`.
+    if lowers(Rewrite::UnbroadcastIndexed).is_some() {
+        pipeline.require(
+            "unbroadcast_indexed_activations",
+            transform::unbroadcast_indexed_activations,
+        )?;
+        pipeline.run("dce_after_unbroadcast_indexed", transform::dce)?;
+    }
     // Card 673: admit every validation witness here, on the unfused graph. `fuse` folds a witness
     // producer chain into one `OpKind::Fused` region the structural classifier does not see through,
     // so the walk must run before it. Every backend reaches this through `compile`; a noncanonical
@@ -1191,6 +1240,16 @@ pub(crate) fn run_passes(
                 |graph, eqn| {
                     if declared {
                         return Ok(true);
+                    }
+                    if let Some(runs) = repeated_indexed_runs_on_matrix_unit(
+                        graph,
+                        eqn,
+                        target,
+                        &views,
+                        &limits,
+                        options.register_feedback.as_ref(),
+                    ) {
+                        return Ok(runs);
                     }
                     let runs = planner::runs_on_matrix_unit(
                         graph,
@@ -2482,9 +2541,10 @@ mod tests {
     }
 
     /// Every [`Rewrite`]. The exhaustive `match` fails to compile when a rewrite is added without a row here.
-    fn every_rewrite() -> [Rewrite; 10] {
+    fn every_rewrite() -> [Rewrite; 11] {
         let all = [
             Rewrite::FitToLimits,
+            Rewrite::UnbroadcastIndexed,
             Rewrite::GroupExpertRows,
             Rewrite::FuseContractionEpilogues,
             Rewrite::FuseSiblingContractions,
@@ -2498,6 +2558,7 @@ mod tests {
         for rewrite in all {
             match rewrite {
                 Rewrite::FitToLimits
+                | Rewrite::UnbroadcastIndexed
                 | Rewrite::GroupExpertRows
                 | Rewrite::FuseContractionEpilogues
                 | Rewrite::FuseSiblingContractions

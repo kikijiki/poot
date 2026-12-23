@@ -163,6 +163,7 @@ pub fn packed_gemv_body_cost(
             launch,
             Some(unroll as usize),
             &[],
+            1,
             None,
             None,
             PackedRows::Blocks,
@@ -532,6 +533,29 @@ pub(crate) fn packed_contraction_with_gemv_opts(
     if let Some(epilogue) = epilogue {
         epilogue.require_f32(GENERATOR)?;
     }
+    let source_count = match format.descriptor().storage {
+        OperandStorage::Planar(_) => PlanarPlan::of(&format.descriptor())?.source_count(),
+        OperandStorage::Blocks(_) => 1,
+    };
+    let act_row_divisor = if rows == PackedRows::Indexed {
+        match meta.get(META_PACKED_SLAB_WORDS + source_count).copied() {
+            None => 1usize,
+            Some(0) => {
+                return Err(KernelGenError::BelowMinimum {
+                    generator: GENERATOR,
+                    what: "act_row_divisor".to_string(),
+                    value: 0,
+                    min: 1,
+                });
+            }
+            Some(d) => d as usize,
+        }
+    } else {
+        1usize
+    };
+    let slab_strides = meta
+        .get(META_PACKED_SLAB_WORDS..(META_PACKED_SLAB_WORDS + source_count))
+        .unwrap_or_else(|| meta.get(META_PACKED_SLAB_WORDS..).unwrap_or(&[]));
     // A packed weight is decoded to f32 inside the nest, so a narrowed precision rounds it: decoded
     // directly to the fragment dtype through the device's rounding (POOT-1458).
     let read = ProductRead {
@@ -575,7 +599,8 @@ pub(crate) fn packed_contraction_with_gemv_opts(
                 GemvLaunch::new(width, cols, unroll, activation, lane_rows, depth)?
                     .with_broadcast_activation(broadcast_activation),
                 meta.first().map(|&k| k as usize),
-                meta.get(META_PACKED_SLAB_WORDS..).unwrap_or(&[]),
+                slab_strides,
+                act_row_divisor,
                 epilogue,
                 prologue,
                 rows,
@@ -598,6 +623,7 @@ pub(crate) fn packed_contraction_with_gemv_opts(
                 format,
                 TiledLaunch::of(schedule, WeightLayout::Nk, precision, extents, lds_bytes)?,
                 extents.k,
+                act_row_divisor,
                 epilogue,
                 read,
                 conversions,
@@ -744,6 +770,7 @@ struct BlockGemvRead<'a> {
     plan: &'a DecodePlan,
     words: Local,
     selection: Option<ExpertRows<'a>>,
+    act_row_divisor: usize,
     selected: Option<SelectedRows>,
 }
 
@@ -756,7 +783,7 @@ impl RunRead for BlockGemvRead<'_> {
         _out_total: Local,
     ) -> Option<Local> {
         let selection = self.selection?;
-        let selected = selection.select_rows(e, weight_rows, 1);
+        let selected = selection.select_rows_with_divisor(e, weight_rows, 1, self.act_row_divisor);
         let poison = selected.poison;
         self.selected = Some(selected);
         Some(poison)
@@ -791,6 +818,7 @@ struct PlanarGemvRead<'a> {
     words: Vec<Local>,
     plain: Vec<Source>,
     selection: Option<ExpertRows<'a>>,
+    act_row_divisor: usize,
     selected: Option<SelectedRows>,
     selected_sources: Vec<Source>,
 }
@@ -804,7 +832,12 @@ impl RunRead for PlanarGemvRead<'_> {
         _out_total: Local,
     ) -> Option<Local> {
         let selection = self.selection?;
-        let selected = selection.select_rows(e, weight_rows, self.words.len());
+        let selected = selection.select_rows_with_divisor(
+            e,
+            weight_rows,
+            self.words.len(),
+            self.act_row_divisor,
+        );
         let poison = selected.poison;
         self.selected_sources = self
             .words
@@ -864,7 +897,7 @@ impl RunRead for PlanarGemvRead<'_> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Gemv front end takes body name, format, launch, known K, slab strides, epilogue, optional prologue, row mode, conversions, and LDS cap"
+    reason = "Gemv front end takes body name, format, launch, known K, slab strides, row divisor, epilogue, optional prologue, row mode, conversions, and LDS cap"
 )]
 fn contraction_gemv(
     name: &str,
@@ -872,6 +905,7 @@ fn contraction_gemv(
     launch: GemvLaunch,
     k_known: Option<usize>,
     slab_strides: &[u32],
+    act_row_divisor: usize,
     epilogue: Option<&Epilogue>,
     prologue: Option<&GemvPrologue>,
     rows: PackedRows,
@@ -886,6 +920,7 @@ fn contraction_gemv(
             launch,
             k_known,
             slab_strides,
+            act_row_divisor,
             epilogue,
             prologue,
             rows,
@@ -981,6 +1016,7 @@ fn contraction_gemv(
                 plan: &plan,
                 words,
                 selection: Some(selection),
+                act_row_divisor,
                 selected: None,
             },
         )?,
@@ -1019,7 +1055,7 @@ fn contraction_gemv(
 /// selected expert's slab (hoisted once per lane before the `K` loop).
 #[expect(
     clippy::too_many_arguments,
-    reason = "planar Gemv front end takes body name, format, launch, known K, slab strides, epilogue, optional prologue, row mode, conversions, and LDS cap"
+    reason = "planar Gemv front end takes body name, format, launch, known K, slab strides, row divisor, epilogue, optional prologue, row mode, conversions, and LDS cap"
 )]
 fn contraction_gemv_planar(
     name: &str,
@@ -1027,6 +1063,7 @@ fn contraction_gemv_planar(
     launch: GemvLaunch,
     k_known: Option<usize>,
     slab_strides: &[u32],
+    act_row_divisor: usize,
     epilogue: Option<&Epilogue>,
     prologue: Option<&GemvPrologue>,
     rows: PackedRows,
@@ -1100,6 +1137,7 @@ fn contraction_gemv_planar(
         words,
         plain,
         selection,
+        act_row_divisor,
         selected: None,
         selected_sources: Vec::new(),
     };

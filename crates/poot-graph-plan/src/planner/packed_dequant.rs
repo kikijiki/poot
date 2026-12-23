@@ -586,22 +586,21 @@ pub(crate) fn packed_grouping_candidate(
 ) -> Option<TiledShape> {
     let OpKind::PackedContraction {
         descriptor,
-        rows:
-            ContractionRows::Indexed {
-                experts,
-                rows: ExpertRows::PerRow,
-            },
+        rows: ContractionRows::Indexed { experts, rows },
         precision,
     } = eqn.op
     else {
         return None;
     };
+    if !rows.is_per_row() {
+        return None;
+    }
     let tables = GraphTables::from(g);
     let site = Site::new(tables, eqn, backend, limits).pinned(Pins {
         indexed_rows: pin,
         ..Pins::default()
     });
-    let m = tables.aval(value_ids(eqn)[0]).shape[0];
+    let m = tables.aval(value_ids(eqn)[0]).shape[0] * rows.row_divisor();
     if matches!(
         precision,
         OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1)
@@ -665,7 +664,8 @@ fn plan_indexed(
         return Err(site.refuse(Capability::IndexOperand));
     }
     let [out, k] = descriptor.shape();
-    let m = g.aval(ids[0]).shape[0];
+    let divisor = rows.row_divisor();
+    let m = g.aval(ids[0]).shape[0] * divisor;
     let overflow = || site.refuse(Capability::DispatchSizeOverflow);
     // The kernel addresses a source by `u32`-word offsets in the backend's index type (`expert * slab_words` plus
     // the in-slab word): a source past `max_word_offset` (2^32 - 1 words, ~16 GiB, on a 32-bit backend) cannot be
@@ -679,8 +679,11 @@ fn plan_indexed(
     for role in descriptor.sources() {
         tail.push(word(descriptor.slab_words(role))?);
     }
-    match rows {
-        ExpertRows::PerRow => {
+    if divisor > 1 {
+        tail.push(word(divisor)?);
+    }
+    match rows.grouped_block() {
+        None => {
             let Some(schedule) =
                 packed_indexed_gemv(site, backend, m, (descriptor, experts, precision), caps)?
             else {
@@ -691,7 +694,8 @@ fn plan_indexed(
                 return Err(site.refuse(Capability::DtypeLowering));
             }
             let threads = word(schedule.grid_threads(1, m, out))?;
-            let mut meta = vec![word(k)?, word(out)?, word(m)?, 0, 0];
+            let out_meta = word(out.checked_mul(divisor).ok_or_else(overflow)?)?;
+            let mut meta = vec![word(k)?, out_meta, word(m)?, 0, 0];
             meta.extend(&tail);
             Ok((
                 schedule,
@@ -701,7 +705,7 @@ fn plan_indexed(
                 }],
             ))
         }
-        ExpertRows::Grouped { block } => {
+        Some(block) => {
             let (tiling, dispatches) = matmul::register_tiled_launch(
                 site,
                 packed_indexed_shape(
@@ -897,17 +901,14 @@ pub(super) fn runs_quantized_activation(
             if experts > descriptor.max_stack_experts(backend.max_word_offset()) {
                 return false;
             }
-            let m = g.aval(act_id).shape[0];
+            let m = g.aval(act_id).shape[0] * rows.row_divisor();
             // Single-row or low-density decode (average <= 1 row per expert) stays bandwidth-bound
             // on the per-row GEMV rather than paying QuantizeActivationQ8_1 + ExpertGroup + tiled padding.
-            if matches!(rows, ExpertRows::PerRow) && (m <= 1 || m <= experts) {
+            if rows.is_per_row() && (m <= 1 || m <= experts) {
                 return false;
             }
             let _ = limits;
-            let block = match rows {
-                ExpertRows::PerRow => 0,
-                ExpertRows::Grouped { block } => block,
-            };
+            let block = rows.grouped_block().unwrap_or(0);
             Q8_1Shape {
                 format,
                 blocks: 1,
@@ -1112,23 +1113,18 @@ fn try_plan_q8_1_contraction(
                 }],
             )
         }
-        ContractionRows::Indexed {
-            rows: ExpertRows::PerRow,
-            ..
-        } => {
-            return Err(site.refuse(Capability::UngroupedExpertRows));
-        }
-        ContractionRows::Indexed {
-            experts,
-            rows: ExpertRows::Grouped { block },
-        } => {
+        ContractionRows::Indexed { experts, rows } => {
+            let Some(block) = rows.grouped_block() else {
+                return Err(site.refuse(Capability::UngroupedExpertRows));
+            };
             if g.aval(ids[1]).dtype != DType::I32 {
                 return Err(site.refuse(Capability::IndexOperand));
             }
             if experts > descriptor.max_stack_experts(backend.max_word_offset()) {
                 return Err(overflow());
             }
-            let m = g.aval(act_id).shape[0];
+            let divisor = rows.row_divisor();
+            let m = g.aval(act_id).shape[0] * divisor;
             let q8_shape = Q8_1Shape {
                 format,
                 blocks: 1,
@@ -1162,7 +1158,7 @@ fn try_plan_q8_1_contraction(
                 .ok_or_else(overflow)?;
             let folded = matmul::folded_tile_grid(site, tiles, schedule.workgroup_lanes(), caps)?;
             let slab_words = descriptor.slab_words(poot_quant::SourceRole::Blocks);
-            let meta = vec![
+            let mut meta = vec![
                 word(k)?,
                 word(out)?,
                 word(padded_positions)?,
@@ -1171,6 +1167,9 @@ fn try_plan_q8_1_contraction(
                 word(experts)?,
                 word(slab_words)?,
             ];
+            if divisor > 1 {
+                meta.push(word(divisor)?);
+            }
             (
                 schedule,
                 1,

@@ -16,7 +16,7 @@
 
 use super::{Atom, EditError, Eqn, Graph, HashMap, OpKind, Storage, ValueId, ValueMeta};
 use poot_graph_ir::{
-    ActivationQuant, ContractionRows, ExpertGrouping, ExpertRows, OperandPrecision, TensorType,
+    ActivationQuant, ContractionRows, ExpertGrouping, OperandPrecision, TensorType,
 };
 use poot_kernelgen::{Q8_1Shape, RegisterTiling, TiledRows, TiledShape};
 use poot_target::DeviceCaps;
@@ -67,23 +67,16 @@ pub(crate) fn choose_grouped_block(
 /// indexed `PackedContraction` (`[x, ids, carriers..]`).
 fn ids_position(op: &OpKind) -> Option<usize> {
     match op {
-        OpKind::IndexedMatMul {
-            rows: ExpertRows::PerRow,
-            ..
-        } => Some(2),
+        OpKind::IndexedMatMul { rows, .. } if rows.is_per_row() => Some(2),
         OpKind::PackedContraction {
-            rows:
-                ContractionRows::Indexed {
-                    rows: ExpertRows::PerRow,
-                    ..
-                },
+            rows: ContractionRows::Indexed { rows, .. },
             ..
-        } => Some(1),
+        } if rows.is_per_row() => Some(1),
         _ => None,
     }
 }
 
-/// `op` reading rows grouped in tiles of `block` positions.
+/// `op` reading rows grouped in tiles of `block` positions, preserving any activation row repeat divisor.
 fn grouped(op: &OpKind, block: usize) -> OpKind {
     let mut op = op.clone();
     match &mut op {
@@ -91,7 +84,7 @@ fn grouped(op: &OpKind, block: usize) -> OpKind {
         | OpKind::PackedContraction {
             rows: ContractionRows::Indexed { rows, .. },
             ..
-        } => *rows = ExpertRows::Grouped { block },
+        } => *rows = rows.with_grouped(block),
         _ => unreachable!("only a per-row indexed contraction is grouped"),
     }
     op

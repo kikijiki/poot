@@ -13,7 +13,6 @@ use crate::predicates::{
 };
 use crate::refusal::Site;
 use crate::types::{Binding, ScratchDecl, ScratchId, Sink, Source};
-use poot_graph_ir::ExpertRows;
 use poot_target::{Backend, BufferStorage, DeviceCaps};
 
 /// Whether this family lowers these storage dtypes: the indexed matmul and the rank inversion are f32/i32
@@ -303,20 +302,19 @@ pub(crate) fn grouping_candidate(
     caps: &DeviceCaps,
     pin: Option<IndexedRows>,
 ) -> Option<kg::TiledShape> {
-    let OpKind::IndexedMatMul {
-        rows: ExpertRows::PerRow,
-        precision,
-    } = eqn.op
-    else {
+    let OpKind::IndexedMatMul { rows, precision } = eqn.op else {
         return None;
     };
+    if !rows.is_per_row() {
+        return None;
+    }
     let tables = GraphTables::from(g);
     let ids = value_ids(eqn);
     if !indexed_matmul_lowers(tables, eqn) {
         return None;
     }
     let (x, w) = (&tables.aval(ids[0]).shape, &tables.aval(ids[1]).shape);
-    let (m, k, experts, n) = (x[0], x[1], w[0], w[2]);
+    let (m, k, experts, n) = (x[0] * rows.row_divisor(), x[1], w[0], w[2]);
     if experts == 0 || pin == Some(IndexedRows::Gemv) {
         return None;
     }
@@ -355,8 +353,17 @@ fn plan_indexed(
     if !indexed_matmul_lowers(g, eqn) {
         return Err(site.refuse(Capability::DtypeLowering));
     }
+    let rows = match &eqn.op {
+        OpKind::IndexedMatMul { rows, .. }
+        | OpKind::ContractionEpilogue {
+            head: ContractionHead::Indexed { rows, .. },
+            ..
+        } => *rows,
+        _ => unreachable!("plan_indexed plans an indexed head"),
+    };
+    let divisor = rows.row_divisor();
     let (x, w) = (g.aval(ids[0]).shape.clone(), g.aval(ids[1]).shape.clone());
-    let (m, k, experts, n) = (x[0], x[1], w[0], w[2]);
+    let (m, k, experts, n) = (x[0] * divisor, x[1], w[0], w[2]);
     let layout = weight_layout(ids[1], views);
     let weight =
         stack_storage(g, views, ids[1]).ok_or_else(|| site.refuse(Capability::DtypeLowering))?;
@@ -369,43 +376,38 @@ fn plan_indexed(
     }
     let overflow = || site.refuse(Capability::DispatchSizeOverflow);
     let word = |extent: usize| u32::try_from(extent).map_err(|_| overflow());
-    let rows = match &eqn.op {
-        OpKind::IndexedMatMul { rows, .. }
-        | OpKind::ContractionEpilogue {
-            head: ContractionHead::Indexed { rows, .. },
-            ..
-        } => *rows,
-        _ => unreachable!("plan_indexed plans an indexed head"),
+    let per_row_gemv = if rows.is_per_row() {
+        let grouped = indexed_tiled_shape(
+            (m, k, n, experts),
+            layout,
+            weight,
+            precision,
+            kg::TiledRows::Grouped {
+                groups: experts + 1,
+                block: 0,
+            },
+        );
+        indexed_gemv_in(m, k, n, caps).filter(|launch| {
+            gemv_wins(
+                site.indexed_rows_pin(),
+                Some(launch.cost_shape(m * n, k)),
+                grouped,
+                caps,
+            )
+        })
+    } else {
+        None
     };
-    let per_row_gemv = match rows {
-        ExpertRows::PerRow => {
-            let grouped = indexed_tiled_shape(
-                (m, k, n, experts),
-                layout,
-                weight,
-                precision,
-                kg::TiledRows::Grouped {
-                    groups: experts + 1,
-                    block: 0,
-                },
-            );
-            indexed_gemv_in(m, k, n, caps).filter(|launch| {
-                gemv_wins(
-                    site.indexed_rows_pin(),
-                    Some(launch.cost_shape(m * n, k)),
-                    grouped,
-                    caps,
-                )
-            })
-        }
-        ExpertRows::Grouped { .. } => None,
-    };
-    let (schedule, dispatches) = match (rows, per_row_gemv) {
-        (ExpertRows::PerRow, Some(launch)) => {
+    let (schedule, dispatches) = match (rows.grouped_block(), per_row_gemv) {
+        (None, Some(launch)) => {
             super::matmul::refuse_unless_exact(site, precision)?;
             let schedule = launch.schedule(backend, k);
             let threads = word(schedule.grid_threads(1, m, n))?;
-            let meta = vec![word(k)?, word(n)?, word(m)?, 0, 0, word(experts)?];
+            let n_meta = word(n.checked_mul(divisor).ok_or_else(overflow)?)?;
+            let mut meta = vec![word(k)?, n_meta, word(m)?, 0, 0, word(experts)?];
+            if divisor > 1 {
+                meta.push(word(divisor)?);
+            }
             (
                 schedule,
                 vec![TiledDispatch {
@@ -414,8 +416,8 @@ fn plan_indexed(
                 }],
             )
         }
-        (ExpertRows::PerRow, None) => return Err(site.refuse(Capability::UngroupedExpertRows)),
-        (ExpertRows::Grouped { block }, _) => {
+        (None, None) => return Err(site.refuse(Capability::UngroupedExpertRows)),
+        (Some(block), _) => {
             let shape = indexed_tiled_shape(
                 (m, k, n, experts),
                 layout,
@@ -428,8 +430,12 @@ fn plan_indexed(
             );
             let (tiling, mut dispatches) = register_tiled_launch(site, shape, caps)?;
             let experts = word(experts)?;
+            let divisor_word = (divisor > 1).then(|| word(divisor)).transpose()?;
             for dispatch in &mut dispatches {
                 dispatch.meta.push(experts);
+                if let Some(d) = divisor_word {
+                    dispatch.meta.push(d);
+                }
             }
             (tiling.schedule(), dispatches)
         }

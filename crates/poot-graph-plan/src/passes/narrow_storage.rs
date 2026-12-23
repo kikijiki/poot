@@ -18,8 +18,63 @@
 use super::{Atom, DType, EditError, Eqn, FusedRegion, Graph, HashMap, HashSet, OpKind, ValueId};
 use poot_graph_ir::{ContractionHead, LocalId, SiblingKind, SiblingOutput, TensorType};
 
+/// Intermediate unpinned `OpKind::Reshape` aliases and transitive non-`Reshape` leaf reads rooted
+/// at one candidate `F32` producer value.
+struct AliasTree {
+    /// Unpinned `OpKind::Reshape` equation indices whose outputs must be retyped alongside the root.
+    reshapes: Vec<usize>,
+    /// All transitive non-`Reshape`, non-`SideOutput` `(eqn_idx, operand_pos)` reads across the tree.
+    leaves: Vec<(usize, usize)>,
+}
+
+/// Walk the alias tree of unpinned `OpKind::Reshape` equations rooted at `root`. Returns `None` if
+/// any intermediate `Reshape` output is pinned or non-`F32`, or if the tree has no leaf readers.
+fn collect_alias_tree(
+    g: &Graph,
+    reads: &HashMap<ValueId, Vec<(usize, usize)>>,
+    pinned: &HashSet<ValueId>,
+    root: ValueId,
+) -> Option<AliasTree> {
+    let mut reshapes = Vec::new();
+    let mut leaves = Vec::new();
+    let mut seen_values = HashSet::new();
+    let mut stack = vec![root];
+    seen_values.insert(root);
+
+    while let Some(val) = stack.pop() {
+        let Some(direct) = reads.get(&val) else {
+            continue;
+        };
+        for &(r_eqn, pos) in direct {
+            if matches!(g.eqns()[r_eqn].op, OpKind::Reshape { .. }) {
+                let alias_out = g.eqns()[r_eqn].out;
+                if pinned.contains(&alias_out) || g.aval(alias_out).dtype != DType::F32 {
+                    return None;
+                }
+                if seen_values.insert(alias_out) {
+                    reshapes.push(r_eqn);
+                    stack.push(alias_out);
+                }
+            } else {
+                leaves.push((r_eqn, pos));
+            }
+        }
+    }
+
+    if leaves.is_empty() {
+        return None;
+    }
+    reshapes.sort_unstable();
+    Some(AliasTree { reshapes, leaves })
+}
+
 /// `g` with every value whose readers all narrow it to one dtype stored in that dtype, where `plans` (whether the
 /// target plans every one of these equations of a graph) admits the rewritten producer and every reader.
+///
+/// Looks through trees of unpinned `OpKind::Reshape` aliases: when every transitive non-`Reshape`,
+/// non-`SideOutput` reader across the whole alias tree narrows to one dtype (and no intermediate
+/// `Reshape` output is pinned), the producer and every intermediate `Reshape` value are retyped
+/// together and probed through `plans`.
 pub(crate) fn store_narrowed_activations(
     g: &Graph,
     plans: impl Fn(&Graph, &[&Eqn]) -> bool,
@@ -47,10 +102,10 @@ pub(crate) fn store_narrowed_activations(
         if graph.aval(value).dtype != DType::F32 || pinned.contains(&value) {
             continue;
         }
-        let Some(readers) = reads.get(&value) else {
+        let Some(tree) = collect_alias_tree(&graph, &reads, &pinned, value) else {
             continue;
         };
-        let Some(dtype) = narrowing_dtype(&graph, readers) else {
+        let Some(dtype) = narrowing_dtype(&graph, &tree.leaves) else {
             continue;
         };
         if let OpKind::SideOutput { index, ty } = &eqn.op {
@@ -72,10 +127,15 @@ pub(crate) fn store_narrowed_activations(
                 ty: TensorType::new(ty.shape.clone(), dtype),
             };
             edit.set_value_dtype(value, dtype);
+            for &r_eqn in &tree.reshapes {
+                let alias_out = graph.eqns()[r_eqn].out;
+                edit.set_value_dtype(alias_out, dtype);
+            }
             let trial = edit.commit()?;
             let probed: Vec<&Eqn> = [parent_idx, e]
                 .into_iter()
-                .chain(readers.iter().map(|&(r, _)| r))
+                .chain(tree.reshapes.iter().copied())
+                .chain(tree.leaves.iter().map(|&(r, _)| r))
                 .map(|i| &trial.eqns()[i])
                 .collect();
             if plans(&trial, &probed) {
@@ -89,9 +149,14 @@ pub(crate) fn store_narrowed_activations(
         let mut edit = graph.edit();
         edit.eqn_mut(e).op = op;
         edit.set_value_dtype(value, dtype);
+        for &r_eqn in &tree.reshapes {
+            let alias_out = graph.eqns()[r_eqn].out;
+            edit.set_value_dtype(alias_out, dtype);
+        }
         let trial = edit.commit()?;
         let probed: Vec<&Eqn> = std::iter::once(e)
-            .chain(readers.iter().map(|&(r, _)| r))
+            .chain(tree.reshapes.iter().copied())
+            .chain(tree.leaves.iter().map(|&(r, _)| r))
             .map(|i| &trial.eqns()[i])
             .collect();
         if plans(&trial, &probed) {
@@ -129,10 +194,10 @@ pub(super) fn predicted_narrow_activations(
         if g.aval(value).dtype != DType::F32 || pinned.contains(&value) {
             continue;
         }
-        let Some(readers) = reads.get(&value) else {
+        let Some(tree) = collect_alias_tree(g, &reads, &pinned, value) else {
             continue;
         };
-        let Some(dtype) = narrowing_dtype(g, readers) else {
+        let Some(dtype) = narrowing_dtype(g, &tree.leaves) else {
             continue;
         };
         let frag = match dtype {
@@ -156,6 +221,9 @@ pub(super) fn predicted_narrow_activations(
         };
         if producer_ok {
             out.insert(value, frag);
+            for &r_eqn in &tree.reshapes {
+                out.insert(g.eqns()[r_eqn].out, frag);
+            }
         }
     }
     out

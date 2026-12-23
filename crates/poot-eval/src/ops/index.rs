@@ -105,14 +105,14 @@ pub(crate) fn row_experts(
     eqn: ValueId,
 ) -> Result<Vec<usize>, EvalError> {
     let block = match select {
-        ExpertRows::PerRow => {
+        ExpertRows::PerRow | ExpertRows::PerRowRepeated { .. } => {
             return index_values(operand)?
                 .into_iter()
                 .enumerate()
                 .map(|(position, value)| index_at(value, position, experts, eqn))
                 .collect();
         }
-        ExpertRows::Grouped { block } => block,
+        ExpertRows::Grouped { block } | ExpertRows::GroupedRepeated { block, .. } => block,
     };
     let fault = |fault| EvalError::ExpertGrouping { eqn, rows, fault };
     let grouping = ExpertGrouping {
