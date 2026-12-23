@@ -25,9 +25,11 @@
 //! Where the unchunked `K` and `V` tiles would exceed the device's workgroup memory alongside an `Opaque`
 //! accumulator scratch (such as 256-wide heads on a 48 KiB static shared-memory ceiling), `K` is staged in
 //! `k_chunk`-channel passes across step 1-2 and `V` in `v_chunk`-key passes across step 3-4. Under a block
-//! selection ([`MaskKind::Blocks`], `br == 1`, POOT-1353), the key/value head's `n_rep` query heads sit in the M
-//! dimension of the fragment tile (padded to a multiple of 16 rows and masked on store); each `bc`-candidate block
-//! skips empty selection runs uniformly before resolving its `bc` candidate indices once into workgroup memory.
+//! selection ([`MaskKind::Blocks`], POOT-1353, POOT-1774), a workgroup packs `br` adjacent query positions
+//! (`1 <= br <= 16`, power of two) times `n_rep` query heads into the M dimension of the fragment tile (padded to
+//! a multiple of 16 rows and masked on store); under `StagePipeline::Single`, `br` monotone register cursors merge
+//! the queries' ascending selected-block streams and unfinished tail blocks into `cand_array` (plus per-candidate
+//! `br`-bit visibility masks in `cand_mask_array` when `br > 1`), exiting the key loop as soon as all cursors finish.
 //!
 //! The two products run on the micro-tile of the schedule ([`AttentionMicro`]): register tiles per lane, or
 //! matrix fragments per wave (POOT-1437). A fragment tile stages Q, K, V and P in the operand dtype, and a `Declared`
@@ -344,6 +346,7 @@ pub(super) fn tiled_body(
         warp_row_softmax,
         async_v: _,
         single_pipelined_v: _,
+        alias_scratch_in_kv: _,
         pipeline: _,
     } = layout;
     let AttentionSpec {
@@ -365,7 +368,7 @@ pub(super) fn tiled_body(
     } = *spec;
     // One staged tile per operand: a narrowed operand is rounded as it is staged (Q, K, V and P).
     let tiles = layout.tiles(dk, dv);
-    let scratch = layout.scratch_array().map(ScratchLds::f32);
+    let scratch = layout.scratch_lds();
     let hkv = hq / n_rep;
     let blocks_per_head = lq.div_ceil(br);
     let shared_dim = match key {
@@ -519,14 +522,59 @@ pub(super) fn tiled_body(
             });
         }
 
-        let selection = match (mask_kind, block_pos, layout.cand_array()) {
-            (MaskKind::Blocks { ratio, k }, Some(pos), Some(cand_array)) => Some(
+        let selection = match (
+            mask_kind,
+            block_pos,
+            layout.cand_array(),
+            layout.is_double_async(),
+        ) {
+            (MaskKind::Blocks { ratio, k }, Some(pos), Some(cand_array), true) => Some(
                 emit_block_selection(c, tile, mask, pos, (ratio, k, lk), cand_array),
             ),
             _ => None,
         };
+        let multi_selection = match (
+            mask_kind,
+            block_pos,
+            layout.cand_array(),
+            layout.is_double_async(),
+        ) {
+            (MaskKind::Blocks { ratio, k }, Some(pos), Some(cand_array), false) => {
+                Some(emit_multi_block_selection(
+                    c,
+                    tile,
+                    mask,
+                    pos,
+                    (ratio, k, lk),
+                    cand_array,
+                    layout.cand_mask_array(),
+                ))
+            }
+            _ => None,
+        };
         let keys = key_range(c, (tile, mask, len), (mask_kind, lk, bc));
         let (gs, go) = c.emit(|e| (score_grid.geometry(e, lane), out_grid.geometry(e, lane)));
+        let row_query_bits = layout.cand_mask_array().map(|_| {
+            c.emit(|e| {
+                gs.row_values(e, |e, r| {
+                    let b = un(e, BinOp::Rem, r, tile.br);
+                    let b_u32 = e.let_(
+                        Ty::U32,
+                        Rvalue::Cast {
+                            to: Ty::U32,
+                            operand: op(b),
+                        },
+                    );
+                    bin(
+                        e,
+                        Ty::U32,
+                        BinOp::Shl,
+                        Operand::Const(Constant::U32(1)),
+                        op(b_u32),
+                    )
+                })
+            })
+        });
         let mut warp_softmax =
             warp_row_softmax.then(|| WarpSoftmaxState::init(c, &gs, tile, sink, sinks));
         // A held Q is staged through the key/value array a chunk of channels at a time, each wave loading its A
@@ -636,10 +684,12 @@ pub(super) fn tiled_body(
             lane,
             keys,
             selection,
+            multi_selection,
             gs,
             go,
             held,
             row_positions,
+            row_query_bits,
             mask_rows,
             addresses: KeyAddresses {
                 read,
@@ -663,7 +713,7 @@ pub(super) fn tiled_body(
         } else if let Some(reg_state) = warp_softmax.as_mut() {
             emit_single_warp_softmax_walk(c, &walk, reg_state, &mut acc_o);
         } else {
-            match selection {
+            match &walk.multi_selection {
                 None => {
                     count_to(c, op(walk.keys.first), op(walk.keys.end), bc, |c, k0| {
                         let keys = BlockKeys::Dense {
@@ -674,16 +724,8 @@ pub(super) fn tiled_body(
                     });
                 }
                 Some(sel) => {
-                    count(c, cu(0), sel.candidates, bc, |c, c0| {
-                        let has_any = emit_block_has_any(c, &sel, c0, bc);
-                        c.if_then(has_any, |c| {
-                            emit_populate_candidates(c, &sel, (lane, lanes), c0, bc);
-                            c.barrier();
-                            let keys = BlockKeys::Selected {
-                                cand_array: sel.cand_array,
-                            };
-                            emit_key_block(c, &walk, keys, c0, &mut acc_o);
-                        });
+                    emit_selected_single_walk(c, &walk, sel, |c, keys, c0| {
+                        emit_key_block(c, &walk, keys, c0, &mut acc_o);
                     });
                 }
             }
@@ -916,6 +958,368 @@ fn emit_populate_candidates(
     });
 }
 
+/// Per-query uniform coordinates for one query sub-tile `b in 0..br` of a `StagePipeline::Single`
+/// block-selected workgroup.
+#[derive(Clone, Copy)]
+struct QueryStream {
+    active: Local,
+    ids_row: Local,
+    pos: Local,
+    tail_block: Local,
+    tail_valid: Local,
+}
+
+/// Uniform coordinates and parameters of a `StagePipeline::Single` block-selected workgroup (`1 <= br <= 16`).
+struct MultiBlockSelection {
+    ids: Local,
+    ratio: usize,
+    k: usize,
+    lk: usize,
+    max_blocks: usize,
+    cand_array: u8,
+    cand_mask_array: Option<u8>,
+    queries: Vec<QueryStream>,
+}
+
+fn emit_multi_block_selection(
+    c: &mut Cfg,
+    tile: TileRows,
+    ids: Local,
+    pos: Local,
+    (ratio, k, lk): (usize, usize, usize),
+    cand_array: u8,
+    cand_mask_array: Option<u8>,
+) -> MultiBlockSelection {
+    let max_blocks = lk.div_ceil(ratio);
+    let queries = c.emit(|e| {
+        (0..tile.br)
+            .map(|b| {
+                let q_i = if b == 0 {
+                    tile.first_row
+                } else {
+                    un(e, BinOp::Add, tile.first_row, b)
+                };
+                let active = bin(e, Ty::Bool, BinOp::Lt, op(q_i), cu(tile.lq));
+                let safe_i = un(e, BinOp::Min, q_i, tile.lq - 1);
+                let qrow = tile.position_index(e, safe_i);
+                let ids_row = un(e, BinOp::Mul, qrow, k);
+                let position = non_negative_index(e, pos, qrow);
+                let next = un(e, BinOp::Add, position, 1);
+                let tail_block = un(e, BinOp::Div, next, ratio);
+                let tail_in_range = bin(e, Ty::Bool, BinOp::Lt, op(tail_block), cu(max_blocks));
+                let safe_tail = select(e, Ty::Usize, tail_in_range, op(tail_block), cu(0));
+                let tail_start = un(e, BinOp::Mul, safe_tail, ratio);
+                let tail_le_pos = bin(e, Ty::Bool, BinOp::Le, op(tail_start), op(position));
+                let tail_ok = bin(
+                    e,
+                    Ty::Bool,
+                    BinOp::BitAnd,
+                    op(tail_in_range),
+                    op(tail_le_pos),
+                );
+                let tail_valid = bin(e, Ty::Bool, BinOp::BitAnd, op(active), op(tail_ok));
+                QueryStream {
+                    active,
+                    ids_row,
+                    pos: position,
+                    tail_block,
+                    tail_valid,
+                }
+            })
+            .collect()
+    });
+    MultiBlockSelection {
+        ids,
+        ratio,
+        k,
+        lk,
+        max_blocks,
+        cand_array,
+        cand_mask_array,
+        queries,
+    }
+}
+
+/// Walk the sorted union of the `br` active queries' ascending selected-block streams and unfinished tail
+/// blocks in tiles of `bc` candidates, holding the `br` monotone cursors in workgroup-uniform registers (zero
+/// cursor LDS) and exiting as soon as every active query is exhausted.
+fn emit_selected_single_walk(
+    c: &mut Cfg,
+    walk: &BlockWalk<'_>,
+    sel: &MultiBlockSelection,
+    mut run_block: impl FnMut(&mut Cfg, BlockKeys, Local),
+) {
+    let bc = walk.layout.bc;
+    let lanes = walk.layout.lanes;
+    let lane = walk.lane;
+    let max_blocks = sel.max_blocks;
+    let ratio = sel.ratio;
+    let k = sel.k;
+    let lk = sel.lk;
+
+    let cursors: Vec<Local> = (0..sel.queries.len())
+        .map(|_| c.var(Ty::Usize, Rvalue::Use(cu(0))))
+        .collect();
+    let tail_rems: Vec<Local> = sel
+        .queries
+        .iter()
+        .map(|q| c.var(Ty::Bool, Rvalue::Use(op(q.tail_valid))))
+        .collect();
+    let cur_blk = c.var(Ty::Usize, Rvalue::Use(cu(max_blocks)));
+    let cur_mask = c.var(Ty::U32, Rvalue::Use(Operand::Const(Constant::U32(0))));
+    let cur_off = c.var(Ty::Usize, Rvalue::Use(cu(0)));
+    let more = c.var(Ty::Bool, Rvalue::Use(Operand::Const(Constant::Bool(true))));
+    let dummy_k0 = c.usize_const(0);
+
+    c.while_(
+        |c| c.emit(|e| e.let_(Ty::Bool, Rvalue::Use(op(more)))),
+        |c| {
+            let filled = c.var(Ty::Usize, Rvalue::Use(cu(0)));
+            let keep_filling = c.var(Ty::Bool, Rvalue::Use(Operand::Const(Constant::Bool(true))));
+            c.while_(
+                |c| {
+                    c.emit(|e| {
+                        let has_room = bin(e, Ty::Bool, BinOp::Lt, op(filled), cu(bc));
+                        bin(e, Ty::Bool, BinOp::BitAnd, op(has_room), op(keep_filling))
+                    })
+                },
+                |c| {
+                    let need_pop = c.bin(Ty::Bool, BinOp::Eq, op(cur_blk), cu(max_blocks));
+                    c.if_then(need_pop, |c| {
+                        c.emit(|e| {
+                            let zero_i32 = Operand::Const(Constant::I32(0));
+                            let mut peeked = Vec::with_capacity(sel.queries.len());
+                            for (b, q) in sel.queries.iter().enumerate() {
+                                let cur_b = e.let_(Ty::Usize, Rvalue::Use(op(cursors[b])));
+                                let in_k = bin(e, Ty::Bool, BinOp::Lt, op(cur_b), cu(k));
+                                let has_slot =
+                                    bin(e, Ty::Bool, BinOp::BitAnd, op(q.active), op(in_k));
+                                let safe_slot = select(e, Ty::Usize, has_slot, op(cur_b), cu(0));
+                                let id_at = uu(e, BinOp::Add, q.ids_row, safe_slot);
+                                let raw_id = e.let_(
+                                    Ty::I32,
+                                    Rvalue::Use(crate::helpers::copy(elem(sel.ids, id_at))),
+                                );
+                                let id_nonneg =
+                                    bin(e, Ty::Bool, BinOp::Ge, op(raw_id), zero_i32.clone());
+                                let id_clamped_i32 =
+                                    bin(e, Ty::I32, BinOp::Max, op(raw_id), zero_i32.clone());
+                                let id_clamped = e.let_(
+                                    Ty::Usize,
+                                    Rvalue::Cast {
+                                        to: Ty::Usize,
+                                        operand: op(id_clamped_i32),
+                                    },
+                                );
+                                let id_in_range =
+                                    bin(e, Ty::Bool, BinOp::Lt, op(id_clamped), cu(max_blocks));
+                                let safe_id =
+                                    select(e, Ty::Usize, id_in_range, op(id_clamped), cu(0));
+                                let id_start = un(e, BinOp::Mul, safe_id, ratio);
+                                let id_causal =
+                                    bin(e, Ty::Bool, BinOp::Le, op(id_start), op(q.pos));
+                                let valid_0 =
+                                    bin(e, Ty::Bool, BinOp::BitAnd, op(has_slot), op(id_nonneg));
+                                let valid_1 =
+                                    bin(e, Ty::Bool, BinOp::BitAnd, op(id_in_range), op(id_causal));
+                                let id_valid =
+                                    bin(e, Ty::Bool, BinOp::BitAnd, op(valid_0), op(valid_1));
+                                let id_cand =
+                                    select(e, Ty::Usize, id_valid, op(id_clamped), cu(max_blocks));
+                                let tail_rem_b = e.let_(Ty::Bool, Rvalue::Use(op(tail_rems[b])));
+                                let tail_cand = select(
+                                    e,
+                                    Ty::Usize,
+                                    tail_rem_b,
+                                    op(q.tail_block),
+                                    cu(max_blocks),
+                                );
+                                let next_b = uu(e, BinOp::Min, id_cand, tail_cand);
+                                peeked.push((cur_b, id_valid, id_clamped, tail_rem_b, next_b));
+                            }
+                            let mut min_blk = peeked[0].4;
+                            for &(_, _, _, _, next_b) in &peeked[1..] {
+                                min_blk = uu(e, BinOp::Min, min_blk, next_b);
+                            }
+                            let found = bin(e, Ty::Bool, BinOp::Lt, op(min_blk), cu(max_blocks));
+                            let mut mask =
+                                e.let_(Ty::U32, Rvalue::Use(Operand::Const(Constant::U32(0))));
+                            for (b, &(cur_b, id_valid, id_clamped, tail_rem_b, next_b)) in
+                                peeked.iter().enumerate()
+                            {
+                                let eq_min = bin(e, Ty::Bool, BinOp::Eq, op(next_b), op(min_blk));
+                                let matched =
+                                    bin(e, Ty::Bool, BinOp::BitAnd, op(found), op(eq_min));
+                                let with_bit = bin(
+                                    e,
+                                    Ty::U32,
+                                    BinOp::BitOr,
+                                    op(mask),
+                                    Operand::Const(Constant::U32(1u32 << b)),
+                                );
+                                mask = select(e, Ty::U32, matched, op(with_bit), op(mask));
+
+                                let id_eq =
+                                    bin(e, Ty::Bool, BinOp::Eq, op(id_clamped), op(min_blk));
+                                let id_hit_0 =
+                                    bin(e, Ty::Bool, BinOp::BitAnd, op(found), op(id_valid));
+                                let id_hit =
+                                    bin(e, Ty::Bool, BinOp::BitAnd, op(id_hit_0), op(id_eq));
+                                let cur_inc = un(e, BinOp::Add, cur_b, 1);
+                                let next_cur = select(e, Ty::Usize, id_hit, op(cur_inc), op(cur_b));
+                                e.assign(Place::local(cursors[b]), Rvalue::Use(op(next_cur)));
+
+                                let tail_eq = bin(
+                                    e,
+                                    Ty::Bool,
+                                    BinOp::Eq,
+                                    op(sel.queries[b].tail_block),
+                                    op(min_blk),
+                                );
+                                let tail_hit =
+                                    bin(e, Ty::Bool, BinOp::BitAnd, op(found), op(tail_eq));
+                                let next_tail_rem = select(
+                                    e,
+                                    Ty::Bool,
+                                    tail_hit,
+                                    Operand::Const(Constant::Bool(false)),
+                                    op(tail_rem_b),
+                                );
+                                e.assign(
+                                    Place::local(tail_rems[b]),
+                                    Rvalue::Use(op(next_tail_rem)),
+                                );
+                            }
+                            e.assign(Place::local(cur_blk), Rvalue::Use(op(min_blk)));
+                            e.assign(Place::local(cur_mask), Rvalue::Use(op(mask)));
+                            e.assign(Place::local(cur_off), Rvalue::Use(cu(0)));
+                            e.assign(Place::local(keep_filling), Rvalue::Use(op(found)));
+                        });
+                    });
+                    let has_cur = c.bin(Ty::Bool, BinOp::Lt, op(cur_blk), cu(max_blocks));
+                    c.if_then(has_cur, |c| {
+                        let (take, block_base) = c.emit(|e| {
+                            let rem_tile = bin(e, Ty::Usize, BinOp::Sub, cu(bc), op(filled));
+                            let rem_blk = bin(e, Ty::Usize, BinOp::Sub, cu(ratio), op(cur_off));
+                            let take = uu(e, BinOp::Min, rem_tile, rem_blk);
+                            let block_base = un(e, BinOp::Mul, cur_blk, ratio);
+                            (take, block_base)
+                        });
+                        count_to(c, op(lane), op(take), lanes, |c, i| {
+                            c.emit(|e| {
+                                let slot = uu(e, BinOp::Add, filled, i);
+                                let off = uu(e, BinOp::Add, cur_off, i);
+                                let key = uu(e, BinOp::Add, block_base, off);
+                                let stored = bin(e, Ty::Bool, BinOp::Lt, op(key), cu(lk));
+                                let key_i32 = e.let_(
+                                    Ty::I32,
+                                    Rvalue::Cast {
+                                        to: Ty::I32,
+                                        operand: op(key),
+                                    },
+                                );
+                                if let Some(cand_mask_array) = sel.cand_mask_array {
+                                    let zero_u32 = Operand::Const(Constant::U32(0));
+                                    let mut key_mask =
+                                        e.let_(Ty::U32, Rvalue::Use(zero_u32.clone()));
+                                    for (b, q) in sel.queries.iter().enumerate() {
+                                        let bit = Operand::Const(Constant::U32(1u32 << b));
+                                        let has_blk = bin(
+                                            e,
+                                            Ty::U32,
+                                            BinOp::BitAnd,
+                                            op(cur_mask),
+                                            bit.clone(),
+                                        );
+                                        let in_blk = bin(
+                                            e,
+                                            Ty::Bool,
+                                            BinOp::Ne,
+                                            op(has_blk),
+                                            zero_u32.clone(),
+                                        );
+                                        let causal =
+                                            bin(e, Ty::Bool, BinOp::Le, op(key), op(q.pos));
+                                        let vis_0 =
+                                            bin(e, Ty::Bool, BinOp::BitAnd, op(in_blk), op(causal));
+                                        let vis =
+                                            bin(e, Ty::Bool, BinOp::BitAnd, op(vis_0), op(stored));
+                                        let with_bit =
+                                            bin(e, Ty::U32, BinOp::BitOr, op(key_mask), bit);
+                                        key_mask =
+                                            select(e, Ty::U32, vis, op(with_bit), op(key_mask));
+                                    }
+                                    let any_vis =
+                                        bin(e, Ty::Bool, BinOp::Ne, op(key_mask), zero_u32);
+                                    let word = select(
+                                        e,
+                                        Ty::I32,
+                                        any_vis,
+                                        op(key_i32),
+                                        Operand::Const(Constant::I32(-1)),
+                                    );
+                                    e.write_lds(sel.cand_array, op(slot), op(word));
+                                    e.write_lds(cand_mask_array, op(slot), op(key_mask));
+                                } else {
+                                    let causal = bin(
+                                        e,
+                                        Ty::Bool,
+                                        BinOp::Le,
+                                        op(key),
+                                        op(sel.queries[0].pos),
+                                    );
+                                    let valid =
+                                        bin(e, Ty::Bool, BinOp::BitAnd, op(stored), op(causal));
+                                    let word = select(
+                                        e,
+                                        Ty::I32,
+                                        valid,
+                                        op(key_i32),
+                                        Operand::Const(Constant::I32(-1)),
+                                    );
+                                    e.write_lds(sel.cand_array, op(slot), op(word));
+                                }
+                            });
+                        });
+                        c.emit(|e| {
+                            let new_filled = uu(e, BinOp::Add, filled, take);
+                            e.assign(Place::local(filled), Rvalue::Use(op(new_filled)));
+                            let new_off = uu(e, BinOp::Add, cur_off, take);
+                            let blk_done = bin(e, Ty::Bool, BinOp::Ge, op(new_off), cu(ratio));
+                            let next_blk =
+                                select(e, Ty::Usize, blk_done, cu(max_blocks), op(cur_blk));
+                            let next_off = select(e, Ty::Usize, blk_done, cu(0), op(new_off));
+                            e.assign(Place::local(cur_blk), Rvalue::Use(op(next_blk)));
+                            e.assign(Place::local(cur_off), Rvalue::Use(op(next_off)));
+                        });
+                    });
+                },
+            );
+            let has_any = c.bin(Ty::Bool, BinOp::Gt, op(filled), cu(0));
+            c.assign(Place::local(more), Rvalue::Use(op(has_any)));
+            c.if_then(has_any, |c| {
+                let pad_start = c.emit(|e| uu(e, BinOp::Add, filled, lane));
+                count_to(c, op(pad_start), cu(bc), lanes, |c, j| {
+                    c.emit(|e| {
+                        e.write_lds(sel.cand_array, op(j), Operand::Const(Constant::I32(-1)));
+                        if let Some(cand_mask_array) = sel.cand_mask_array {
+                            e.write_lds(cand_mask_array, op(j), Operand::Const(Constant::U32(0)));
+                        }
+                    });
+                });
+                c.barrier();
+                run_block(
+                    c,
+                    BlockKeys::Selected {
+                        cand_array: sel.cand_array,
+                    },
+                    dummy_k0,
+                );
+            });
+        },
+    );
+}
+
 /// What every key block of one workgroup's walk reads, uniform over the walk.
 struct BlockWalk<'a> {
     spec: &'a AttentionSpec,
@@ -928,6 +1332,7 @@ struct BlockWalk<'a> {
     lane: Local,
     keys: KeyRange,
     selection: Option<BlockSelection>,
+    multi_selection: Option<MultiBlockSelection>,
     /// The geometry of the score product and of the output product.
     gs: Geometry,
     go: Geometry,
@@ -935,6 +1340,8 @@ struct BlockWalk<'a> {
     held: Option<Vec<HeldA>>,
     /// The score rows' query positions under a causal mask, or their rows of an additive mask.
     row_positions: Option<RowValues>,
+    /// Per-row `1u32 << (row % br)` visibility bitmask for `br > 1` block-selected attention.
+    row_query_bits: Option<RowValues>,
     mask_rows: Option<RowValues>,
     addresses: KeyAddresses,
     operands: KeyOperands,
@@ -962,8 +1369,63 @@ fn emit_key_block(
         lanes: walk.layout.lanes,
         kv: walk.spec.kv,
     };
-    let alphas = emit_weigh_and_stage_values(c, walk, &v_first_stage, s);
-    emit_rescale_output(c, walk, &alphas, acc_o);
+    if walk.layout.alias_scratch_in_kv {
+        // When `Opaque` accumulator scratch aliases onto `KV_ARRAY`, spill/scale/reload `acc_o` through
+        // `KV_ARRAY` before staging `V` into `KV_ARRAY`, with barriers separating every handoff.
+        let TiledLayout {
+            rows: tile_rows,
+            lanes,
+            out: out_grid,
+            ..
+        } = walk.layout;
+        let (tiles, conversions, gs, go, lane, scratch) = (
+            walk.tiles,
+            walk.conversions,
+            &walk.gs,
+            &walk.go,
+            walk.lane,
+            walk.scratch,
+        );
+        let owners = gs.row_owners();
+        count(c, op(lane), tile_rows, lanes, |c, r| {
+            c.emit(|e| {
+                let (old, new) = running_max(e, r, owners);
+                let alpha = rescale(e, old, new);
+                e.write_lds(NEW_M_ARRAY, op(r), op(new));
+                e.write_lds(ALPHA_ARRAY, op(r), op(alpha));
+            });
+        });
+        c.emit(|e| out_grid.micro.spill(e, go, acc_o, scratch));
+        c.barrier();
+        c.emit(|e| {
+            let maxima = gs.row_values(e, |e, row| {
+                let m = e.read_lds(Ty::F32, NEW_M_ARRAY, op(row));
+                safe_max(e, m)
+            });
+            s.map_rows(e, &maxima, |e, _, m_safe, value| {
+                fast_weight(e, value, m_safe)
+            });
+            s.row_reduce(e, BinOp::Add).publish(e, gs, RED_ARRAY);
+            stage_p_elements(
+                e,
+                s,
+                tiles.p,
+                out_grid.micro,
+                walk.spec.precision,
+                conversions,
+            );
+            let alphas = go.row_values(e, |e, row| e.read_lds(Ty::F32, ALPHA_ARRAY, op(row)));
+            out_grid.micro.scale_spilled(e, go, &alphas, scratch);
+        });
+        c.barrier();
+        c.emit(|e| out_grid.micro.reload(e, go, acc_o, scratch));
+        c.barrier();
+        emit_stage_value_chunk(c, walk, &v_first_stage);
+        c.barrier();
+    } else {
+        let alphas = emit_weigh_and_stage_values(c, walk, &v_first_stage, s);
+        emit_rescale_output(c, walk, &alphas, acc_o);
+    }
     emit_accumulate_output(c, walk, block_keys, acc_o);
 }
 
@@ -1193,7 +1655,11 @@ fn emit_stage_and_score_keys(
     };
 
     // An opaque fragment's elements are read back from workgroup memory, once every wave has stored its own.
+    // When scratch aliases onto `KV_ARRAY`, separate the last `K` fragment loads from the `S` spill writes.
     if score_grid.micro.needs_spill() {
+        if walk.layout.alias_scratch_in_kv {
+            c.barrier();
+        }
         let acc_ref = &acc_s;
         c.emit(|e| score_grid.micro.spill(e, gs, acc_ref, scratch));
         c.barrier();
@@ -1216,13 +1682,28 @@ fn emit_stage_and_score_keys(
 }
 
 /// Turn the scores a row cannot see into `-inf`. Under a block selection, a candidate is visible when its resolved
-/// index in `cand_array` is non-negative; otherwise only a block some row cannot see whole hides any.
+/// index in `cand_array` is non-negative (`br == 1`) or its per-query bit in `cand_mask_array` is set (`br > 1`);
+/// otherwise only a block some row cannot see whole hides any.
 fn emit_hide_unseen(c: &mut Cfg, walk: &BlockWalk<'_>, k0: Local, s: &mut Elements) {
-    if let Some(sel) = walk.selection {
+    if let (Some(cand_mask_array), Some(row_query_bits)) =
+        (walk.layout.cand_mask_array(), &walk.row_query_bits)
+    {
+        c.emit(|e| {
+            let zero_u32 = Operand::Const(Constant::U32(0));
+            s.map_rows(e, row_query_bits, |e, coord, bit, value| {
+                let mask = e.read_lds(Ty::U32, cand_mask_array, op(coord.col));
+                let hit = bin(e, Ty::U32, BinOp::BitAnd, op(mask), op(bit));
+                let visible = bin(e, Ty::Bool, BinOp::Ne, op(hit), zero_u32.clone());
+                select(e, Ty::F32, visible, op(value), f32c(f32::NEG_INFINITY))
+            });
+        });
+        return;
+    }
+    if let Some(cand_array) = walk.layout.cand_array() {
         c.emit(|e| {
             let zero_i32 = Operand::Const(Constant::I32(0));
             s.map(e, |e, coord, value| {
-                let raw = e.read_lds(Ty::I32, sel.cand_array, op(coord.col));
+                let raw = e.read_lds(Ty::I32, cand_array, op(coord.col));
                 let visible = bin(e, Ty::Bool, BinOp::Ge, op(raw), zero_i32.clone());
                 select(e, Ty::F32, visible, op(value), f32c(f32::NEG_INFINITY))
             });
@@ -1438,7 +1919,7 @@ fn emit_output(
         c.emit(|e| out_grid.micro.spill(e, go, &acc_o, scratch));
         c.barrier();
     }
-    let selected = walk.selection.is_some();
+    let selected = walk.layout.selected;
     let o = c.emit(|e| {
         let inv_sums = match warp_softmax {
             Some(state) => state.inv_sums(e, go, selected),
@@ -1602,6 +2083,14 @@ enum Strided {
         col: Local,
         groups: usize,
     },
+    /// `width` is a multiple of `lanes` and the order is [`StageOrder::AlongRows`]: each lane visits
+    /// `width / lanes` columns (`lane + col_pass * lanes`), staging a contiguous run of `batch` rows per trip
+    /// along each column so global loads stay coalesced across `lanes` and LDS stores stay packed along rows.
+    ColRuns {
+        lane: Local,
+        row_batches: usize,
+        batch: usize,
+    },
     /// `lanes` is a multiple of `width`: the lane keeps column `col` and steps `rows_per_trip` rows.
     Column {
         row: Local,
@@ -1618,7 +2107,7 @@ impl Strided {
     fn new(
         e: &mut Emit,
         (lane, lanes): (Local, usize),
-        width: usize,
+        (rows, width): (usize, usize),
         (order, batch): (StageOrder, usize),
     ) -> Self {
         if order == StageOrder::AlongRows && lanes.is_multiple_of(width) {
@@ -1627,6 +2116,12 @@ impl Strided {
                 start: un(e, BinOp::Mul, group, batch),
                 col: un(e, BinOp::Rem, lane, width),
                 groups: lanes / width,
+            }
+        } else if order == StageOrder::AlongRows && width.is_multiple_of(lanes) {
+            Self::ColRuns {
+                lane,
+                row_batches: rows / batch,
+                batch,
             }
         } else if lanes.is_multiple_of(width) {
             Self::Column {
@@ -1674,6 +2169,22 @@ impl Strided {
                 };
                 (un(e, BinOp::Add, first_row, u), col)
             }
+            Self::ColRuns {
+                lane,
+                row_batches,
+                batch,
+            } => match first {
+                None => (e.let_(Ty::Usize, Rvalue::Use(cu(u))), lane),
+                Some(first) => {
+                    let batch_idx = un(e, BinOp::Div, first, batch);
+                    let col_pass = un(e, BinOp::Div, batch_idx, row_batches);
+                    let row_batch = un(e, BinOp::Rem, batch_idx, row_batches);
+                    let r0 = un(e, BinOp::Mul, row_batch, batch);
+                    let row = un(e, BinOp::Add, r0, u);
+                    let col_off = un(e, BinOp::Mul, col_pass, lanes);
+                    (row, uu(e, BinOp::Add, lane, col_off))
+                }
+            },
             Self::Column {
                 row,
                 col,
@@ -1768,8 +2279,24 @@ fn stage_strided_tile(
     let per_lane = rows * width_groups / lanes;
     let group_bytes = vec_lanes * elem_bytes;
     let max_batch = (STAGE_BYTES / group_bytes).max(1).min(per_lane);
+    let col_runs = order == StageOrder::AlongRows
+        && !lanes.is_multiple_of(width_groups)
+        && width_groups.is_multiple_of(lanes);
     let need_even_batch = order == StageOrder::AlongRows && tile.packed_u32;
-    let batch = if need_even_batch {
+    let batch = if col_runs {
+        let cap = max_batch.min(rows);
+        if need_even_batch {
+            (2..=cap.max(2))
+                .rev()
+                .find(|b| b.is_multiple_of(2) && rows.is_multiple_of(*b))
+                .expect("packed AlongRows ColRuns staging requires even rows")
+        } else {
+            (1..=cap)
+                .rev()
+                .find(|b| rows.is_multiple_of(*b))
+                .expect("1 divides every count")
+        }
+    } else if need_even_batch {
         (2..=max_batch.max(2))
             .rev()
             .find(|b| b.is_multiple_of(2) && per_lane.is_multiple_of(*b))
@@ -1780,7 +2307,7 @@ fn stage_strided_tile(
             .find(|b| per_lane.is_multiple_of(*b))
             .expect("1 divides every count")
     };
-    let strided = c.emit(|e| Strided::new(e, (lane, lanes), width_groups, (order, batch)));
+    let strided = c.emit(|e| Strided::new(e, (lane, lanes), (rows, width_groups), (order, batch)));
     let emit_batch = |e: &mut Emit, first: Option<Local>| {
         let places: Vec<(Local, Local)> = (0..batch)
             .map(|u| strided.at(e, (lanes, width_groups), first, u))

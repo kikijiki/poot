@@ -1215,8 +1215,9 @@ fn attention_micros(
 /// block and 20.5 at a 64-key one, POOT-1447). The block sets how many barriers and softmax combines a key costs.
 /// A held Q drops the Q fragment loads of every key block (at equal tiling 17.5 against 18.2 ms) and frees its
 /// workgroup memory. A single-row (decode) attention is not tiled; a block-selected prefill (`MaskKind::Blocks`,
-/// POOT-1353) tiles at `br == 1` on a multi-wave matrix unit, packing the `n_rep` query heads of a key/value head
-/// into the M dimension of the fragment tile.
+/// POOT-1353, POOT-1774) tiles on a multi-wave matrix unit (`>= 2` waves), packing up to one 16-row matrix
+/// fragment of `br * n_rep` query rows (`br` power of two in `1..=16`) and preferring 2-WG/CU LDS co-residency
+/// ahead of wider `bc` when `lanes * fill_workgroups_per_unit <= saturating_lanes`.
 pub(crate) fn attention_tiling(
     spec: &poot_kernelgen::AttentionSpec,
     caps: &DeviceCaps,
@@ -1231,16 +1232,7 @@ pub(crate) fn attention_tiling(
     });
     if selected {
         let config = fragment?;
-        let subgroup = config.subgroup as usize;
-        let launch = caps.gemm_launch();
-        let saturating = (launch.saturating_lanes / launch.fill_workgroups_per_unit) as usize;
-        let tile_rows = spec.n_rep.next_multiple_of(config.shape.m as usize);
-        let max_score_waves = (tile_rows / config.shape.m as usize)
-            * (FRAGMENT_KEY_BLOCKS[0] / config.shape.n as usize);
-        let max_out_waves =
-            (tile_rows / config.shape.m as usize) * (spec.dv / config.shape.n as usize);
-        let tile_cap_lanes = max_score_waves.min(max_out_waves) * subgroup;
-        let min_lanes = saturating.min(tile_cap_lanes).max(2 * subgroup);
+        let min_lanes = 2 * config.subgroup as usize;
         return attention_tiling_of(spec, caps, Some(config), min_lanes);
     }
     let registers = attention_tiling_of(spec, caps, None, 0);
@@ -1276,10 +1268,16 @@ fn attention_tiling_of(
         poot_graph_ir::KeyLayout::Single | poot_graph_ir::KeyLayout::Paged { .. } => 0,
     };
     let positions: Vec<usize> = if selected {
-        (spec.n_rep <= TILED_MAX_ROWS)
-            .then_some(1)
-            .into_iter()
-            .collect()
+        let max_br = fragment
+            .map_or(1, |config| (config.shape.m as usize / spec.n_rep).max(1))
+            .min(16);
+        if spec.n_rep <= TILED_MAX_ROWS {
+            std::iter::successors(Some(1usize), |br| Some(br * 2))
+                .take_while(|&br| br <= max_br && br < 2 * spec.lq)
+                .collect()
+        } else {
+            Vec::new()
+        }
     } else {
         std::iter::successors(Some(1usize), |br| Some(br * 2))
             .take_while(|br| br * spec.n_rep <= TILED_MAX_ROWS && *br < 2 * spec.lq)
@@ -1392,16 +1390,26 @@ fn attention_tiling_of(
             } else {
                 caps.lds_bytes as usize
             };
+            let fill = (launch.fill_workgroups_per_unit as usize).max(1);
+            let per_cu_lds = caps
+                .lds_bytes_per_compute_unit
+                .known()
+                .map_or(caps.lds_bytes as usize, |b| b as usize);
+            let two_wg_lds_cap = (per_cu_lds / fill).min(caps.lds_bytes as usize);
+            let needs_co_residency = lanes.saturating_mul(fill) <= launch.saturating_lanes as usize;
+            let co_resident = usize::from(!needs_co_residency || lds <= two_wg_lds_cap);
             // Larger ranks first; a fragment tiling's width counts down (the narrowest wins), unchunked staging
-            // wins ahead of chunked staging, `DoubleAsync` ranks ahead of `Single` at equal tile shape, and among
-            // chunked stagings the fewest passes win. Among the micro-tiles of one register tiling the fewest LDS
-            // reads per lane and key block win, then the narrower tiles: the pairs the workgroup memory rejects
-            // are not candidates.
+            // wins ahead of chunked staging, 2-WG/CU LDS co-residency (for workgroups narrower than saturating
+            // CU width) ranks ahead of wider `bc`, `DoubleAsync` ranks ahead of `Single` at equal tile shape, and
+            // among chunked stagings the fewest passes win. Among the micro-tiles of one register tiling the fewest
+            // LDS reads per lane and key block win, then the narrower tiles: the pairs the workgroup memory
+            // rejects are not candidates.
             let rank = match fragment {
                 Some(_) => (
                     rows,
                     usize::MAX - lanes,
                     unchunked,
+                    co_resident,
                     is_async,
                     bc,
                     usize::from(q == QOperand::Held),
@@ -1411,6 +1419,7 @@ fn attention_tiling_of(
                 None => (
                     lanes,
                     rows,
+                    1,
                     1,
                     0,
                     bc,

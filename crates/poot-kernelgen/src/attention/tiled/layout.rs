@@ -11,7 +11,7 @@ use super::{
 use crate::KernelGenError;
 use crate::emit::Emit;
 use crate::microtile::{
-    FragmentTile, Geometry, LaneRows, MicroCols, MicroTile, StagePipeline, Staged,
+    FragmentTile, Geometry, LaneRows, MicroCols, MicroTile, ScratchLds, StagePipeline, Staged,
 };
 
 /// `K^T` (element `(d, key j)` at `d * (bc + 1) + j`) for the score product, then `V` (element `(j, channel c)`
@@ -74,6 +74,9 @@ pub(crate) struct TiledLayout {
     /// Whether `Single` with `warp_row_softmax` dedicates a separate `V` array within the freed softmax LDS
     /// budget to run a 2-barrier software-pipelined `K`/`V` loop.
     pub(super) single_pipelined_v: bool,
+    /// Whether `FragmentLayout::Opaque` accumulator spill scratch aliases onto `KV_ARRAY` via
+    /// [`ScratchLds::u32`] instead of declaring a separate `f32` scratch array.
+    pub(super) alias_scratch_in_kv: bool,
     /// Shared-memory staging pipeline (`Single` shared KV array or `DoubleAsync` disjoint K + V ring).
     pub(super) pipeline: StagePipeline,
 }
@@ -264,17 +267,17 @@ impl TiledLayout {
         else {
             unreachable!("only a tiled schedule has a tiled layout")
         };
+        let selected = matches!(spec.mask, MaskKind::Blocks { .. });
+        if selected && (br == 0 || !br.is_power_of_two() || br > 16) {
+            return Err(KernelGenError::Unsupported {
+                request: "attention",
+                reason: "a block-selected tiled attention requires power-of-two br in 1..=16",
+            });
+        }
         for (what, value) in [("br", br), ("bc", bc)] {
             if value == 0 {
                 return Err(super::super::bad(what, value, 1));
             }
-        }
-        let selected = matches!(spec.mask, MaskKind::Blocks { .. });
-        if selected && br != 1 {
-            return Err(KernelGenError::Unsupported {
-                request: "attention",
-                reason: "a block-selected tiled attention serves one query position per workgroup (br == 1)",
-            });
         }
         let logical_rows = br * spec.n_rep;
         let rows = match micro {
@@ -386,6 +389,12 @@ impl TiledLayout {
                     });
                 }
                 if matches!(pipeline, StagePipeline::DoubleAsync) {
+                    if selected && br > 1 {
+                        return Err(KernelGenError::Unsupported {
+                            request: "attention",
+                            reason: "async block-selected tiled attention requires br == 1",
+                        });
+                    }
                     if spec.kv.fragment() != Some(dtype) {
                         return Err(KernelGenError::Unsupported {
                             request: "attention_tiled",
@@ -482,6 +491,7 @@ impl TiledLayout {
             warp_row_softmax,
             async_v,
             single_pipelined_v,
+            alias_scratch_in_kv: false,
             pipeline,
         };
         let q_chunk = layout.q_chunk(spec.dk, spec.dv);
@@ -502,9 +512,10 @@ impl TiledLayout {
                 None => true,
                 Some(chunk) => vec_lanes_for(rows, chunk, 0, spec.dk, lanes, 4) >= 2,
             };
-            let v_ok = lanes.is_multiple_of(spec.dv)
+            let v_ok = (lanes.is_multiple_of(spec.dv)
                 && v_chunk.is_multiple_of(lanes / spec.dv)
-                && (v_chunk / (lanes / spec.dv)).is_multiple_of(2);
+                && (v_chunk / (lanes / spec.dv)).is_multiple_of(2))
+                || (spec.dv.is_multiple_of(lanes) && v_chunk.is_multiple_of(2));
             if matches!(pipeline, StagePipeline::DoubleAsync) {
                 if !held_ok {
                     return Err(KernelGenError::Unsupported {
@@ -534,6 +545,12 @@ impl TiledLayout {
                     layout.packed_v = layout.packed_kv;
                 }
             }
+            let scratch_words = layout.score.scratch_words().max(layout.out.scratch_words());
+            layout.alias_scratch_in_kv = matches!(pipeline, StagePipeline::Single)
+                && !layout.has_dedicated_v()
+                && layout.packed_kv
+                && scratch_words > 0
+                && layout.kv_len(spec.dk, spec.dv) / 2 >= scratch_words;
         }
         Ok(layout)
     }
@@ -607,10 +624,21 @@ impl TiledLayout {
         (self.q == QOperand::Staged).then_some(self.fixed_arrays())
     }
 
-    /// The array an `Opaque` fragment accumulator spills to, after a staged Q's; `None` for any other micro-tile.
+    /// The dedicated `f32` array an `Opaque` fragment accumulator spills to, after a staged Q's; `None` when no
+    /// spill is needed or when the spill aliases onto `KV_ARRAY` (`alias_scratch_in_kv`).
     pub(super) fn scratch_array(&self) -> Option<u8> {
-        (self.score.scratch_words().max(self.out.scratch_words()) > 0)
+        (self.score.scratch_words().max(self.out.scratch_words()) > 0 && !self.alias_scratch_in_kv)
             .then(|| self.fixed_arrays() + u8::from(self.q_array().is_some()))
+    }
+
+    /// The workgroup-local scratch descriptor for an `Opaque` fragment accumulator: aliased `u32` words over
+    /// `KV_ARRAY` when `alias_scratch_in_kv` holds, a dedicated `f32` scratch array otherwise, or `None`.
+    pub(super) fn scratch_lds(&self) -> Option<ScratchLds> {
+        if self.alias_scratch_in_kv {
+            Some(ScratchLds::u32(KV_ARRAY))
+        } else {
+            self.scratch_array().map(ScratchLds::f32)
+        }
     }
 
     /// The `I32 [bc]` array holding the resolved key index (or `-1` when masked) of each candidate in the
@@ -623,6 +651,16 @@ impl TiledLayout {
         })
     }
 
+    /// The `U32 [bc]` array holding the per-candidate `br`-bit query visibility mask for multi-query (`br > 1`)
+    /// block-selected attention (`None` for `br == 1` or dense/causal masks).
+    pub(super) fn cand_mask_array(&self) -> Option<u8> {
+        (self.selected && self.br > 1).then(|| {
+            self.cand_array()
+                .expect("selected attention always has cand_array")
+                + 1
+        })
+    }
+
     /// Dedicated V array disjoint from `KV_ARRAY` (`DoubleAsync`, or `Single` with `single_pipelined_v`).
     pub(super) fn v_array_dedicated(&self) -> Option<u8> {
         self.has_dedicated_v().then(|| {
@@ -630,6 +668,7 @@ impl TiledLayout {
                 + u8::from(self.q_array().is_some())
                 + u8::from(self.scratch_array().is_some())
                 + u8::from(self.cand_array().is_some())
+                + u8::from(self.cand_mask_array().is_some())
         })
     }
 
@@ -741,6 +780,12 @@ impl TiledLayout {
         if self.cand_array().is_some() {
             locals.push(WorkgroupLocalDecl {
                 elem_ty: Ty::I32,
+                len: self.bc as u32,
+            });
+        }
+        if self.cand_mask_array().is_some() {
+            locals.push(WorkgroupLocalDecl {
+                elem_ty: Ty::U32,
                 len: self.bc as u32,
             });
         }

@@ -519,20 +519,84 @@ fn the_fragment_selected_attention_validates_preconditions_and_verifies_ir() {
         )
     };
 
-    // Typed refusals on precondition violations.
-    let br_two = make_spec(
-        2,
+    // Typed refusals on precondition violations (FR-005).
+    let br_zero = make_spec(
+        0,
         64,
         128,
-        12,
+        8,
         64,
         (FragmentDtype::F16, opaque, kg::QOperand::Staged),
         (64, 64),
     );
-    assert!(matches!(
-        try_gen(&br_two),
-        Err(kg::KernelGenError::Unsupported { .. })
-    ));
+    assert!(
+        matches!(
+            br_zero.tiled_lds_bytes(),
+            Some(Err(kg::KernelGenError::Unsupported { .. }))
+        ),
+        "br=0 must be refused as Unsupported by TiledLayout::of"
+    );
+    for bad_br in [3usize, 32] {
+        let bad = make_spec(
+            bad_br,
+            64,
+            128,
+            8,
+            64,
+            (FragmentDtype::F16, opaque, kg::QOperand::Staged),
+            (64, 64),
+        );
+        assert!(
+            matches!(try_gen(&bad), Err(kg::KernelGenError::Unsupported { .. })),
+            "br={bad_br} must be refused as Unsupported"
+        );
+    }
+
+    let mut async_br2 = make_spec(
+        2,
+        64,
+        128,
+        8,
+        64,
+        (FragmentDtype::F16, declared, kg::QOperand::Staged),
+        (64, 64),
+    );
+    if let kg::AttentionSchedule::Tiled {
+        micro: kg::AttentionMicro::Fragment { pipeline, .. },
+        ..
+    } = &mut async_br2.schedule
+    {
+        *pipeline = kg::StagePipeline::DoubleAsync;
+    }
+    assert!(
+        matches!(
+            try_gen(&async_br2),
+            Err(kg::KernelGenError::Unsupported { .. })
+        ),
+        "DoubleAsync with br > 1 must be refused as Unsupported"
+    );
+
+    // Valid multi-query br = 2 (n_rep = 8, d = 256, bc = 32, lanes = 64) verifies IR on both Declared and
+    // Opaque, aliasing Opaque spill scratch onto KV_ARRAY (32_768 B, 10 locals, 0 dedicated scratch).
+    for layout in [declared, opaque] {
+        let qwen4 = make_spec(
+            2,
+            32,
+            64,
+            8,
+            256,
+            (FragmentDtype::F16, layout, kg::QOperand::Staged),
+            (256, 32),
+        );
+        assert_eq!(qwen4.tiled_lds_bytes().unwrap().unwrap(), 32_768);
+        let generated = try_gen(&qwen4).expect("br=2 Qwen4 QSA generates");
+        generated.body.verify().expect("br=2 Qwen4 QSA verifies");
+        assert_eq!(generated.body.workgroup_locals.len(), 10);
+        assert_eq!(
+            generated.body.workgroup_locals[0].elem_ty,
+            poot_kernel_ir::Ty::U32
+        );
+    }
 
     let mut scalar_blocks = make_spec(
         1,
@@ -813,8 +877,8 @@ fn the_fragment_selected_attention_lowers_to_wmma_ptx_and_coopmat_spirv() {
     };
     assert_eq!(
         spec.tiled_lds_bytes().unwrap().unwrap(),
-        49_152,
-        "48 KiB static shared memory budget on NVIDIA"
+        32_768,
+        "Opaque spill scratch aliases onto KV_ARRAY (-16384 B -> 32768 B <= 48 KiB)"
     );
     let mut ptx_caps = poot_target::DeviceCaps::ptx_default();
     ptx_caps.matrix_units = poot_target::Queried::Known(poot_target::MatrixUnits::nvidia((8, 9)));
@@ -867,8 +931,8 @@ fn the_fragment_selected_attention_lowers_to_wmma_ptx_and_coopmat_spirv() {
         })
         .sum();
     assert_eq!(
-        shared_bytes, 49_152,
-        "PTX .shared declarations must total 48 KiB (49152 bytes)"
+        shared_bytes, 32_768,
+        "PTX .shared declarations with aliased KV scratch must total 32768 bytes"
     );
 
     let spirv_out = poot_codegen::artifact_path(
@@ -884,7 +948,7 @@ fn the_fragment_selected_attention_lowers_to_wmma_ptx_and_coopmat_spirv() {
         .is_ok()
     {
         let verdict = std::process::Command::new("spirv-val")
-            .args(["--relax-block-layout", "--target-env", "vulkan1.2"])
+            .args(["--relax-block-layout", "--target-env", "vulkan1.3"])
             .arg(&spirv_out)
             .output()
             .unwrap();
@@ -894,5 +958,759 @@ fn the_fragment_selected_attention_lowers_to_wmma_ptx_and_coopmat_spirv() {
             spirv_out.display(),
             String::from_utf8_lossy(&verdict.stderr)
         );
+    }
+
+    // POOT-1774 SC-002: br = 2, n_rep = 8, bc = 32, lanes = 64, dk = dv = 256, Opaque (aliased scratch)
+    // lowers to valid Vulkan 1.3 SPIR-V accepted by spirv-val.
+    let br2_spec = kg::AttentionSpec {
+        kv: kg::KvLane::F16,
+        batch: 1,
+        hq: 16,
+        n_rep: 8,
+        lq: 1024,
+        lk: 8196,
+        dk: 256,
+        dv: 256,
+        key: poot_graph_ir::KeyLayout::Single,
+        score: kg::ScoreTransform::Scale {
+            scale_bits: 0.0625f32.to_bits(),
+        },
+        mask: kg::MaskKind::Blocks { ratio: 4, k: 512 },
+        bound: kg::KeyBound::Static,
+        sink: kg::AttentionSink::Absent,
+        schedule: kg::AttentionSchedule::Tiled {
+            br: 2,
+            bc: 32,
+            lanes: 64,
+            micro: kg::AttentionMicro::Fragment {
+                dtype: poot_target::FragmentDtype::F16,
+                layout: poot_target::FragmentLayout::Opaque,
+                score: kg::WaveTile {
+                    waves_m: 1,
+                    waves_n: 2,
+                    rows: 1,
+                    cols: 1,
+                },
+                out: kg::WaveTile {
+                    waves_m: 1,
+                    waves_n: 2,
+                    rows: 1,
+                    cols: 8,
+                },
+                q: kg::QOperand::Staged,
+                k_chunk: 256,
+                v_chunk: 32,
+                pipeline: kg::StagePipeline::Single,
+            },
+        },
+        precision: poot_graph_ir::OperandPrecision::Narrow(poot_target::FragmentDtype::F16),
+    };
+    assert_eq!(br2_spec.tiled_lds_bytes().unwrap().unwrap(), 32_768);
+    let br2_gen = kg::generate(
+        &kg::KernelRequest::Attention(br2_spec),
+        &poot_test_util::device_caps::vulkan_rdna3_igpu(),
+        &limits(),
+    )
+    .expect("br=2 Opaque selected attention generates");
+    let br2_spv = poot_codegen::artifact_path(
+        &dir,
+        "fragment_selected_attention_br2",
+        CodegenTarget::SpirvVulkan,
+    );
+    compile(&br2_gen.body, CodegenTarget::SpirvVulkan, &br2_spv)
+        .unwrap_or_else(|e| panic!("SpirvVulkan br2: {e}"));
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let verdict = std::process::Command::new("spirv-val")
+            .args(["--relax-block-layout", "--target-env", "vulkan1.3"])
+            .arg(&br2_spv)
+            .output()
+            .unwrap();
+        assert!(
+            verdict.status.success(),
+            "spirv-val rejects br=2 module {}: {}",
+            br2_spv.display(),
+            String::from_utf8_lossy(&verdict.stderr)
+        );
+    }
+}
+
+fn fragment_selected_spec(
+    case: &Case,
+    br: usize,
+    bc: usize,
+    lanes: usize,
+    layout: poot_target::FragmentLayout,
+    q_op: kg::QOperand,
+    (k_chunk, v_chunk): (usize, usize),
+) -> kg::AttentionSpec {
+    let waves = lanes / 32;
+    let tile_rows = (br * case.n_rep).next_multiple_of(16);
+    let waves_m = (tile_rows / 16).min(waves).max(1);
+    let waves_n = (waves / waves_m).max(1);
+    kg::AttentionSpec {
+        kv: kg::KvLane::F16,
+        batch: case.batch,
+        hq: case.hq,
+        n_rep: case.n_rep,
+        lq: case.lq,
+        lk: case.lk,
+        dk: case.d,
+        dv: case.d,
+        key: poot_graph_ir::KeyLayout::Single,
+        score: kg::ScoreTransform::Scale {
+            scale_bits: case.scale().to_bits(),
+        },
+        mask: kg::MaskKind::Blocks {
+            ratio: case.ratio,
+            k: case.k,
+        },
+        bound: kg::KeyBound::Static,
+        sink: kg::AttentionSink::Absent,
+        schedule: kg::AttentionSchedule::Tiled {
+            br,
+            bc,
+            lanes,
+            micro: kg::AttentionMicro::Fragment {
+                dtype: poot_target::FragmentDtype::F16,
+                layout,
+                score: kg::WaveTile {
+                    waves_m,
+                    waves_n,
+                    rows: (tile_rows / (16 * waves_m)).max(1) as u32,
+                    cols: (bc / (16 * waves_n)).max(1) as u32,
+                },
+                out: kg::WaveTile {
+                    waves_m,
+                    waves_n,
+                    rows: (tile_rows / (16 * waves_m)).max(1) as u32,
+                    cols: (case.d / (16 * waves_n)).max(1) as u32,
+                },
+                q: q_op,
+                k_chunk,
+                v_chunk,
+                pipeline: kg::StagePipeline::Single,
+            },
+        },
+        precision: poot_graph_ir::OperandPrecision::Narrow(poot_target::FragmentDtype::F16),
+    }
+}
+
+fn round_f16_slice(values: &[f32]) -> Vec<f32> {
+    values
+        .iter()
+        .map(|&v| poot_tensor::float::f16_to_f32(poot_tensor::float::f32_to_f16(v)))
+        .collect()
+}
+
+fn encode_f16_bytes(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 2);
+    for &v in values {
+        out.extend_from_slice(&poot_tensor::float::f32_to_f16(v).to_le_bytes());
+    }
+    out
+}
+
+fn encode_f32_bytes(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for &v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn encode_i32_bytes(values: &[i32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for &v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn decode_f32_bytes(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect()
+}
+
+/// Comprehensive POOT-1774 SC-002 fixture matrix: overlapping, partially overlapping, 100% disjoint,
+/// empty-query paired with non-empty sibling, shared unfinished tail at differing positions, complete-block
+/// boundary vs unfinished tail, stray/future/wraparound IDs, padded `lk`, `ratio < bc`, `ratio > bc`,
+/// non-divisor `ratio`, and odd `lq`.
+fn sc002_cases(d: usize) -> Vec<(Case, usize, usize, usize)> {
+    // (case, br, bc, lanes)
+    let mut out = Vec::new();
+
+    // 1. Overlapping, partial-overlap, 100% disjoint, empty-query + sibling, shared tail, odd lq = 9, ratio = 4 < bc = 32.
+    let k = 4;
+    let ratio = 4;
+    let lk = 33; // padded off ratio: max_blocks = 9, block 8 has only key 32
+    let pos = vec![
+        9,  // q0: pair 0 (overlapping): blocks 0, 1 + tail block 2 [8, 9]
+        10, // q1: pair 0 (overlapping): blocks 0, 1 + tail block 2 [8, 9, 10]
+        19, // q2: pair 1 (100% disjoint): blocks 0, 2 + tail none (19+1=20)
+        19, // q3: pair 1 (100% disjoint): blocks 1, 3 + tail none
+        3,  // q4: pair 2 (empty query): ids = [-1; 4], pos = 3 -> 0 candidates -> exact 0.0
+        13, // q5: pair 2 (non-empty sibling + stray/future): block 0, future 6, wrap 1<<30 + tail [12, 13]
+        15, // q6: pair 3 (partial overlap + boundary): complete boundary, no tail
+        16, // q7: pair 3 (partial overlap + tail): tail [16]
+        32, // q8: odd tail query (paired with inactive padded q9): block 0, 7 + tail [32] (keys 33..35 past lk)
+    ];
+    let ids = vec![
+        0,
+        1,
+        -1,
+        -1, // q0
+        0,
+        1,
+        -1,
+        -1, // q1
+        0,
+        2,
+        -1,
+        -1, // q2 (disjoint from q3)
+        1,
+        3,
+        -1,
+        -1, // q3 (disjoint from q2)
+        -1,
+        -1,
+        -1,
+        -1, // q4 (truly empty)
+        0,
+        6,
+        1 << 30,
+        -1, // q5 (future + wraparound)
+        0,
+        2,
+        3,
+        -1, // q6
+        1,
+        2,
+        -1,
+        -1, // q7
+        0,
+        7,
+        9,
+        -1, // q8 (stray block 9 >= max_blocks)
+    ];
+    out.push((
+        Case {
+            label: format!("sc002_br2_ratio4_d{d}"),
+            batch: 1,
+            hq: 8,
+            n_rep: 8,
+            lq: pos.len(),
+            lk,
+            d,
+            ratio,
+            k,
+            pos,
+            ids,
+        },
+        2,
+        32,
+        64,
+    ));
+
+    // 2. ratio > bc (ratio = 48, bc = 32): multi-tile block straddling + disjoint + unfinished tail + odd lq = 3.
+    let pos_big = vec![60, 100, 15];
+    let ids_big = vec![
+        0, -1, // q0: block 0 (0..48) + tail block 1 (48..=60)
+        1, -1, // q1: block 1 (48..96) + tail block 2 (96..=100), disjoint from q0's block 0
+        -1, -1, // q2: odd query, tail block 0 (0..=15)
+    ];
+    out.push((
+        Case {
+            label: format!("sc002_br2_ratio48_gt_bc32_d{d}"),
+            batch: 1,
+            hq: 8,
+            n_rep: 8,
+            lq: pos_big.len(),
+            lk: 105,
+            d,
+            ratio: 48,
+            k: 2,
+            pos: pos_big,
+            ids: ids_big,
+        },
+        2,
+        32,
+        64,
+    ));
+
+    // 3. Non-divisor ratio = 6, bc = 32, br = 4, n_rep = 4, odd lq = 5 (tests br = 4 and block straddling tile edge).
+    if d == 64 {
+        let pos_r6 = vec![23, 25, 29, 5, 19];
+        let ids_r6 = vec![
+            0, 2, -1, // q0
+            1, 2, -1, // q1
+            0, 3, -1, // q2
+            -1, -1, -1, // q3: pos=5 -> complete boundary, empty!
+            1, -1, -1, // q4: odd query
+        ];
+        out.push((
+            Case {
+                label: "sc002_br4_ratio6_d64".into(),
+                batch: 1,
+                hq: 4,
+                n_rep: 4,
+                lq: pos_r6.len(),
+                lk: 32,
+                d: 64,
+                ratio: 6,
+                k: 3,
+                pos: pos_r6,
+                ids: ids_r6,
+            },
+            4,
+            32,
+            64,
+        ));
+    }
+
+    out
+}
+
+fn check_sc002_output(
+    label: &str,
+    case: &Case,
+    got: &[f32],
+    want: &[f64],
+    br1: Option<&[f32]>,
+    empty_q: Option<usize>,
+) {
+    assert_eq!(got.len(), want.len(), "{label}: output length");
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        let q_idx = (i / case.d) % case.lq;
+        if empty_q == Some(q_idx) {
+            assert_eq!(g, 0.0, "{label}: empty query q{q_idx} elem {i} != 0.0");
+            continue;
+        }
+        assert!(
+            g.is_finite() && (f64::from(g) - w).abs() <= 2.5e-3 * (1.0 + w.abs()),
+            "{label}: elem {i} (q={q_idx}, ch={}): got {g}, ref {w}",
+            i % case.d
+        );
+        if let Some(br1_out) = br1 {
+            let b1 = br1_out[i];
+            assert!(
+                (g - b1).abs() <= 2.5e-3 * (1.0 + b1.abs()),
+                "{label}: br>1 vs br=1 elem {i} (q={q_idx}): got {g}, br1 {b1}"
+            );
+        }
+    }
+}
+
+/// POOT-1774 SC-002 on `poot-kernel-ir::interp`: verifies Opaque scratch aliasing onto `KV_ARRAY`
+/// (`ColRuns` for `lanes < dv`, both `Staged` and `Held` Q, unchunked and chunked) and `br > 1` sorted-block
+/// union parity against both the independent f64 reference and `br == 1`.
+/// Mutation: ignore `cand_mask_array` in `emit_hide_unseen`; the disjoint pair (q2/q3) goes red.
+#[test]
+fn the_fragment_selected_attention_br_gt_1_matches_reference_in_interp() {
+    let caps = poot_test_util::device_caps::vulkan_rdna3_igpu();
+    let run_interp = |spec: &kg::AttentionSpec, case: &Case, q: &[f32], k: &[f32], v: &[f32]| {
+        let generated = kg::generate(
+            &kg::KernelRequest::Attention(spec.clone()),
+            &caps,
+            &limits(),
+        )
+        .expect("fragment selected attention generates");
+        generated.body.verify().expect("body verifies");
+        let lanes = spec.schedule.lanes() as u32;
+        let groups = [
+            generated.launch.grid[0] / lanes,
+            generated.launch.grid[1],
+            generated.launch.grid[2],
+        ];
+        let mut buffers = vec![
+            Buffer::from_f32s(q),
+            Buffer::from_halves(poot_kernel_ir::Ty::F16, k),
+            Buffer::from_halves(poot_kernel_ir::Ty::F16, v),
+            Buffer::from_i32s(&case.ids),
+            Buffer::from_i32s(&case.pos),
+            Buffer::from_f32s(&vec![f32::NAN; case.batch * case.hq * case.lq * case.d]),
+        ];
+        run(&generated.body, groups, &mut buffers).expect("interp succeeds");
+        (generated.body, buffers[5].to_f32s().unwrap())
+    };
+
+    for d in [64usize, 256] {
+        for (case, br, bc, lanes) in sc002_cases(d) {
+            let [q, k, v] = case.operands(11 + d as u64);
+            let k_r = round_f16_slice(&k);
+            let v_r = round_f16_slice(&v);
+            let want = case.reference(&q, &k_r, &v_r);
+            let empty_q = if case.label.contains("ratio4_") {
+                Some(4)
+            } else if case.label.contains("ratio6") {
+                Some(3)
+            } else {
+                None
+            };
+
+            let br1_spec = fragment_selected_spec(
+                &case,
+                1,
+                bc,
+                lanes,
+                poot_target::FragmentLayout::Opaque,
+                kg::QOperand::Staged,
+                (d, bc),
+            );
+            let (_, br1_out) = run_interp(&br1_spec, &case, &q, &k, &v);
+
+            let configs: Vec<(kg::QOperand, (usize, usize))> = if d == 64 {
+                vec![
+                    (kg::QOperand::Staged, (64, bc)),
+                    (kg::QOperand::Held, (64, bc)),
+                ]
+            } else {
+                vec![
+                    (kg::QOperand::Staged, (256, bc)),
+                    (kg::QOperand::Staged, (128, 16)),
+                ]
+            };
+            for (q_op, chunks) in configs {
+                let spec = fragment_selected_spec(
+                    &case,
+                    br,
+                    bc,
+                    lanes,
+                    poot_target::FragmentLayout::Opaque,
+                    q_op,
+                    chunks,
+                );
+                let (body, got) = run_interp(&spec, &case, &q, &k, &v);
+                assert_eq!(
+                    body.workgroup_locals[0].elem_ty,
+                    poot_kernel_ir::Ty::U32,
+                    "{}: KV_ARRAY must be packed u32",
+                    case.label
+                );
+                check_sc002_output(
+                    &format!("{} {:?} {:?}", case.label, q_op, chunks),
+                    &case,
+                    &got,
+                    &want,
+                    Some(&br1_out),
+                    empty_q,
+                );
+            }
+        }
+    }
+}
+
+/// POOT-1774 SC-002 on live raw Vulkan (`gfx1151`, `FragmentLayout::Opaque` with aliased `KV_ARRAY` scratch):
+/// verifies `br = 2` parity against f64 reference and `br = 1` across `d = 64` and `d = 256` (`<= 32 KiB` LDS).
+#[test]
+fn the_fragment_selected_attention_br_gt_1_matches_reference_on_vulkan() {
+    use poot_codegen::{compile_kernel, kernel_handle};
+    use poot_runtime_common::BufferRole;
+    use poot_target::{Backend, BufferStorage};
+    use poot_vulkan_runtime::VulkanContext;
+
+    let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
+        poot_runtime_common::DeviceBackend::Vulkan,
+        VulkanContext::new(),
+    ) else {
+        return;
+    };
+    let caps = poot_test_util::device_caps::vulkan_rdna3_igpu();
+    let dir = std::env::temp_dir().join("poot-1774-selected-attn-vulkan");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let run_vk =
+        |tag: &str, spec: &kg::AttentionSpec, case: &Case, q: &[f32], k: &[f32], v: &[f32]| {
+            let generated = kg::generate(
+                &kg::KernelRequest::Attention(spec.clone()),
+                &caps,
+                &limits(),
+            )
+            .expect("generate vulkan selected attention");
+            let artifact = compile_kernel(
+                &generated.body,
+                Backend::SpirvVulkan,
+                &dir.join(format!("{tag}.spv")),
+            )
+            .expect("compile spirv");
+            let kernel = kernel_handle(&generated.body, &artifact).expect("kernel handle");
+            let upload = |role: BufferRole, storage: BufferStorage, elems: usize, bytes: &[u8]| {
+                let buf = ctx.alloc_storage(role, storage, elems).unwrap();
+                buf.write_with(0, bytes.len(), &mut |range, out| {
+                    out.copy_from_slice(&bytes[range]);
+                })
+                .unwrap();
+                buf
+            };
+            let q_buf = upload(
+                BufferRole::Input,
+                BufferStorage::f32(),
+                q.len(),
+                &encode_f32_bytes(q),
+            );
+            let k_buf = upload(
+                BufferRole::Input,
+                BufferStorage::f16(),
+                k.len(),
+                &encode_f16_bytes(k),
+            );
+            let v_buf = upload(
+                BufferRole::Input,
+                BufferStorage::f16(),
+                v.len(),
+                &encode_f16_bytes(v),
+            );
+            let ids_buf = upload(
+                BufferRole::Input,
+                BufferStorage::i32(),
+                case.ids.len(),
+                &encode_i32_bytes(&case.ids),
+            );
+            let pos_buf = upload(
+                BufferRole::Input,
+                BufferStorage::i32(),
+                case.pos.len(),
+                &encode_i32_bytes(&case.pos),
+            );
+            let out_elems = case.batch * case.hq * case.lq * case.d;
+            let out_buf = ctx
+                .alloc_storage(BufferRole::Output, BufferStorage::f32(), out_elems)
+                .unwrap();
+            ctx.dispatch(
+                &kernel,
+                generated.body.workgroup_size,
+                generated.launch.grid,
+                &[&q_buf, &k_buf, &v_buf, &ids_buf, &pos_buf, &out_buf],
+            )
+            .expect("vulkan dispatch");
+            let mut out_bytes = vec![0u8; out_elems * 4];
+            out_buf.read_bytes(&mut out_bytes).unwrap();
+            decode_f32_bytes(&out_bytes)
+        };
+
+    for d in [64usize, 256] {
+        for (case, br, bc, lanes) in sc002_cases(d) {
+            let [q, k, v] = case.operands(31 + d as u64);
+            let k_r = round_f16_slice(&k);
+            let v_r = round_f16_slice(&v);
+            let want = case.reference(&q, &k_r, &v_r);
+            let empty_q = if case.label.contains("ratio4_") {
+                Some(4)
+            } else if case.label.contains("ratio6") {
+                Some(3)
+            } else {
+                None
+            };
+            let br1_spec = fragment_selected_spec(
+                &case,
+                1,
+                bc,
+                lanes,
+                poot_target::FragmentLayout::Opaque,
+                kg::QOperand::Staged,
+                (d, bc),
+            );
+            let br2_spec = fragment_selected_spec(
+                &case,
+                br,
+                bc,
+                lanes,
+                poot_target::FragmentLayout::Opaque,
+                kg::QOperand::Staged,
+                (d, bc),
+            );
+            assert!(br2_spec.tiled_lds_bytes().unwrap().unwrap() <= 32_768);
+            let br1_out = run_vk(&format!("{}_br1", case.label), &br1_spec, &case, &q, &k, &v);
+            let br2_out = run_vk(
+                &format!("{}_br{br}", case.label),
+                &br2_spec,
+                &case,
+                &q,
+                &k,
+                &v,
+            );
+            check_sc002_output(
+                &format!("vulkan {}", case.label),
+                &case,
+                &br2_out,
+                &want,
+                Some(&br1_out),
+                empty_q,
+            );
+        }
+    }
+}
+
+/// POOT-1774 SC-002 on live ROCm (`gfx1151`, `Declared(LaneMap::Rdna3)`): verifies `br = 2` parity against
+/// f64 reference and `br = 1` across `d = 64` and `d = 256` (`<= 32 KiB` LDS).
+#[test]
+fn the_fragment_selected_attention_br_gt_1_matches_reference_on_rocm() {
+    use poot_codegen::{compile_kernel, kernel_handle};
+    use poot_rocm_runtime::{KernargSlot, RocmContext, RocmError};
+    use poot_runtime_common::BufferRole;
+    use poot_target::{AmdArch, Backend, BufferStorage};
+
+    let ctx = match RocmContext::new() {
+        Ok(ctx) => ctx,
+        Err(error @ (RocmError::LibraryNotFound(_) | RocmError::NoGpuAgent)) => {
+            poot_runtime_common::device_skip::open_or_skip::<(), _>(
+                poot_runtime_common::DeviceBackend::Rocm,
+                Err(error),
+            );
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    let arch = AmdArch::from_isa_name(ctx.isa_name(), ctx.wavefront()).expect("classify ROCm arch");
+    let backend = Backend::AmdGcn(arch);
+    let caps = poot_test_util::device_caps::default_caps_for(backend);
+    let dir = std::env::temp_dir().join("poot-1774-selected-attn-rocm");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let elements = [
+        BufferStorage::f32().element(),
+        BufferStorage::f16().element(),
+        BufferStorage::f16().element(),
+        BufferStorage::i32().element(),
+        BufferStorage::i32().element(),
+        BufferStorage::f32().element(),
+    ];
+
+    let run_rocm =
+        |tag: &str, spec: &kg::AttentionSpec, case: &Case, q: &[f32], k: &[f32], v: &[f32]| {
+            let generated = kg::generate(
+                &kg::KernelRequest::Attention(spec.clone()),
+                &caps,
+                &limits(),
+            )
+            .expect("generate rocm selected attention");
+            let artifact =
+                compile_kernel(&generated.body, backend, &dir.join(format!("{tag}.hsaco")))
+                    .expect("compile hsaco");
+            let compiled = kernel_handle(&generated.body, &artifact).expect("kernel handle");
+            let module = ctx.load_hsaco(&compiled).expect("load hsaco");
+            let kernel = ctx
+                .lookup_kernel(&module, compiled.entry_point())
+                .expect("lookup kernel");
+            let upload = |role: BufferRole, storage: BufferStorage, elems: usize, bytes: &[u8]| {
+                let buf = ctx.allocate(role, storage, elems).unwrap();
+                ctx.write_with(&buf, 0, bytes.len(), &mut |range, out| {
+                    out.copy_from_slice(&bytes[range]);
+                })
+                .unwrap();
+                buf
+            };
+            let q_buf = upload(
+                BufferRole::Input,
+                BufferStorage::f32(),
+                q.len(),
+                &encode_f32_bytes(q),
+            );
+            let k_buf = upload(
+                BufferRole::Input,
+                BufferStorage::f16(),
+                k.len(),
+                &encode_f16_bytes(k),
+            );
+            let v_buf = upload(
+                BufferRole::Input,
+                BufferStorage::f16(),
+                v.len(),
+                &encode_f16_bytes(v),
+            );
+            let ids_buf = upload(
+                BufferRole::Input,
+                BufferStorage::i32(),
+                case.ids.len(),
+                &encode_i32_bytes(&case.ids),
+            );
+            let pos_buf = upload(
+                BufferRole::Input,
+                BufferStorage::i32(),
+                case.pos.len(),
+                &encode_i32_bytes(&case.pos),
+            );
+            let out_elems = case.batch * case.hq * case.lq * case.d;
+            let out_buf = ctx
+                .allocate(BufferRole::Output, BufferStorage::f32(), out_elems)
+                .unwrap();
+            let buffers = [&q_buf, &k_buf, &v_buf, &ids_buf, &pos_buf, &out_buf];
+            let slots: Vec<_> = buffers
+                .iter()
+                .map(|b| KernargSlot::at_base(b, b.elem_count() as u64))
+                .collect();
+            let kernarg = ctx.bind_kernarg(&kernel, &slots).unwrap();
+            let wg = generated.body.workgroup_size;
+            let grid = generated.launch.grid;
+            ctx.dispatch(
+                &kernel,
+                &kernarg,
+                &elements,
+                (grid[0], grid[1], grid[2]),
+                (wg[0], wg[1], wg[2]),
+            )
+            .expect("rocm dispatch");
+            let mut out_bytes = vec![0u8; out_elems * 4];
+            ctx.read_bytes(&out_buf, &mut out_bytes).unwrap();
+            decode_f32_bytes(&out_bytes)
+        };
+
+    for d in [64usize, 256] {
+        for (case, br, bc, lanes) in sc002_cases(d) {
+            let [q, k, v] = case.operands(51 + d as u64);
+            let k_r = round_f16_slice(&k);
+            let v_r = round_f16_slice(&v);
+            let want = case.reference(&q, &k_r, &v_r);
+            let empty_q = if case.label.contains("ratio4_") {
+                Some(4)
+            } else if case.label.contains("ratio6") {
+                Some(3)
+            } else {
+                None
+            };
+            let br1_spec = fragment_selected_spec(
+                &case,
+                1,
+                bc,
+                lanes,
+                poot_target::FragmentLayout::Declared(poot_target::LaneMap::Rdna3),
+                kg::QOperand::Staged,
+                (d, bc),
+            );
+            let br2_spec = fragment_selected_spec(
+                &case,
+                br,
+                bc,
+                lanes,
+                poot_target::FragmentLayout::Declared(poot_target::LaneMap::Rdna3),
+                kg::QOperand::Staged,
+                (d, bc),
+            );
+            assert!(br2_spec.tiled_lds_bytes().unwrap().unwrap() <= 32_768);
+            let br1_out = run_rocm(&format!("{}_br1", case.label), &br1_spec, &case, &q, &k, &v);
+            let br2_out = run_rocm(
+                &format!("{}_br{br}", case.label),
+                &br2_spec,
+                &case,
+                &q,
+                &k,
+                &v,
+            );
+            check_sc002_output(
+                &format!("rocm {}", case.label),
+                &case,
+                &br2_out,
+                &want,
+                Some(&br1_out),
+                empty_q,
+            );
+        }
     }
 }
