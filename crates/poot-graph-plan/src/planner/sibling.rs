@@ -18,7 +18,7 @@ use crate::predicates::LayoutDemand;
 use crate::storage_analysis::dense_contraction_weight_storage;
 use crate::types::{StorageKind, ValueStorage};
 use poot_graph_ir::{
-    ActivationQuant, OperandPrecision, SiblingKind, SiblingOutput, q8_1_row_words,
+    ActivationQuant, FragmentDtype, OperandPrecision, SiblingKind, SiblingOutput, q8_1_row_words,
 };
 use poot_target::{Backend, DeviceCaps};
 
@@ -48,12 +48,28 @@ pub(super) fn layout_demand(
     }
 }
 
-/// `SiblingContraction` produces F32 outputs and reads no E4M3FN value.
-pub(super) fn admits_dtypes(dtypes: StorageDtypes) -> Result<(), Capability> {
-    dtypes.refuse_unwired()
+/// `SiblingContraction` produces `F32` outputs (or a narrowed two-byte float when sibling `0`'s
+/// separate epilogue narrows its output) and reads no `E4M3FN` value.
+pub(super) fn admits_dtypes(op: &OpKind, dtypes: StorageDtypes) -> Result<(), Capability> {
+    match op {
+        OpKind::SiblingContraction {
+            prologue: None,
+            output: SiblingOutput::Separate { epilogues },
+            ..
+        } if epilogues
+            .first()
+            .and_then(|ep| ep.as_ref()?.narrowed_output())
+            == Some(dtypes.out)
+            && !dtypes.touches_e4m3fn() =>
+        {
+            Ok(())
+        }
+        _ => dtypes.refuse_unwired(),
+    }
 }
 
-/// Plan one [`OpKind::SiblingContraction`] equation onto [`ContractionSpec::SiblingGemv`].
+/// Plan one [`OpKind::SiblingContraction`] equation onto [`ContractionSpec::SiblingGemv`],
+/// [`ContractionSpec::SiblingQ8_1`], or [`ContractionSpec::SiblingTiled`].
 pub(super) fn plan(
     ctx: &PlanCtx<'_>,
     backend: Backend,
@@ -85,10 +101,20 @@ pub(super) fn plan(
         }
         return plan_q8_1(ctx, kind, output, backend, caps);
     }
+    let is_indexed = matches!(kind, SiblingKind::PackedIndexed { .. });
+    let Some(&n_0) = out_shape.last() else {
+        return Err(site.refuse(Capability::DtypeLowering));
+    };
+    let is_tiled_candidate = !is_indexed
+        && prologue.is_none()
+        && matches!(output, SiblingOutput::Separate { .. })
+        && (!precision.is_exact() || (out_shape.len() >= 2 && n_0 > 0 && out_numel > n_0));
+    if is_tiled_candidate {
+        return plan_tiled(ctx, kind, output, *precision, backend, caps);
+    }
     if !precision.is_exact() {
         return Err(site.refuse(Capability::DtypeLowering));
     }
-    let is_indexed = matches!(kind, SiblingKind::PackedIndexed { .. });
     if is_indexed && prologue.is_some() {
         return Err(site.refuse(Capability::DtypeLowering));
     }
@@ -100,9 +126,6 @@ pub(super) fn plan(
             })),
         );
     }
-    let Some(&n_0) = out_shape.last() else {
-        return Err(site.refuse(Capability::DtypeLowering));
-    };
     let m_rows = if is_indexed {
         if out_shape.len() != 2 || n_0 == 0 || out_shape[0] == 0 {
             return Err(
@@ -698,4 +721,297 @@ fn plan_q8_1(
     )?;
     finalize(&mut planned, ctx, backend, caps)?;
     Ok(planned)
+}
+
+/// Plan an `M > 1` (or narrowed) `OpKind::SiblingContraction` (`SiblingOutput::Separate`, `prologue: None`,
+/// `Dense` or `Blocks(1)` `Packed`) onto [`ContractionSpec::SiblingTiled`], honouring `WatchdogBudget`
+/// tile-range chunking (`fragment_tiled_work` / `packed_tiled_work`) and `TwoByteFloats` narrow storage.
+fn plan_tiled(
+    ctx: &PlanCtx<'_>,
+    kind: &SiblingKind,
+    output: &SiblingOutput,
+    precision: OperandPrecision,
+    backend: Backend,
+    caps: &DeviceCaps,
+) -> Result<Planned, PlanError> {
+    let PlanCtx {
+        g,
+        eqn,
+        out_shape,
+        out_numel,
+        ..
+    } = *ctx;
+    let site = ctx.site(backend);
+    let overflow = || site.refuse(Capability::DispatchSizeOverflow);
+    let SiblingOutput::Separate { epilogues } = output else {
+        return Err(site.refuse(Capability::DtypeLowering));
+    };
+    let siblings = epilogues.len();
+    let Some(&n_0) = out_shape.last() else {
+        return Err(site.refuse(Capability::DtypeLowering));
+    };
+    if out_shape.len() < 2 || n_0 == 0 || out_numel == 0 || !out_numel.is_multiple_of(n_0) {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
+    let m_rows = out_numel / n_0;
+    let Some(Atom::Value(activation)) = eqn.inputs.first() else {
+        return Err(site.refuse(Capability::DtypeLowering));
+    };
+    let act_aval = g.aval(*activation);
+    let activation_stored = match act_aval.dtype {
+        DType::BF16 if caps.two_byte_floats.bf16 => Some(FragmentDtype::Bf16),
+        DType::F16 if caps.two_byte_floats.f16 => Some(FragmentDtype::F16),
+        DType::BF16 | DType::F16 => return Err(site.refuse(Capability::DtypeLowering)),
+        DType::F32 => None,
+        _ => return Err(site.refuse(Capability::DtypeLowering)),
+    };
+    if activation_stored.is_some() && precision.fragment_dtype() != activation_stored {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
+    let Some(&k) = act_aval.shape.last() else {
+        return Err(site.refuse(Capability::DtypeLowering));
+    };
+    let act_numel = act_aval
+        .shape
+        .iter()
+        .copied()
+        .try_fold(1usize, usize::checked_mul)
+        .ok_or_else(|| {
+            site.refuse(Capability::ElementCountOverflow {
+                shape: act_aval.shape.clone(),
+            })
+        })?;
+    if act_aval.shape.len() < 2 || k == 0 || act_numel != m_rows.saturating_mul(k) {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
+
+    let (weights, ns, weight_max_len): (kg::SiblingTiledWeights, Vec<usize>, u64) = match kind {
+        SiblingKind::Dense { weight: dtype } => {
+            let storage_kind = match dtype {
+                DType::BF16 => StorageKind::Bf16Packed,
+                other => dense_contraction_weight_storage(*other)
+                    .ok_or_else(|| site.refuse(Capability::DtypeLowering))?,
+            };
+            let storage = ValueStorage::new(storage_kind).buffer_storage();
+            let mut ns = Vec::with_capacity(siblings);
+            let mut max_len = 0u64;
+            for s in 0..siblings {
+                let Some(Atom::Value(w_id)) = eqn.inputs.get(1 + s) else {
+                    return Err(site.refuse(Capability::DtypeLowering));
+                };
+                let &[n_s, k_s] = g.aval(*w_id).shape.as_slice() else {
+                    return Err(site.refuse(Capability::DtypeLowering));
+                };
+                if n_s == 0 || k_s != k {
+                    return Err(site.refuse(Capability::DtypeLowering));
+                }
+                ns.push(n_s);
+                let elems = (n_s as u64).saturating_mul(k_s as u64);
+                let bound_len = if storage == poot_target::BufferStorage::bf16_packed()
+                    || storage == poot_target::BufferStorage::f16_packed()
+                {
+                    elems.div_ceil(2)
+                } else {
+                    elems
+                };
+                max_len = max_len.max(bound_len);
+            }
+            (kg::SiblingTiledWeights::Dense(storage), ns, max_len)
+        }
+        SiblingKind::Packed { descriptors } => {
+            if descriptors.len() != siblings {
+                return Err(site.refuse(Capability::DtypeLowering));
+            }
+            let mut shared_format = None;
+            let mut ns = Vec::with_capacity(siblings);
+            let mut max_len = 0u64;
+            for descriptor in descriptors {
+                let format = admit_packed(
+                    PACKED_LOWERING,
+                    *descriptor,
+                    PackedKernelOpKind::Contraction,
+                    caps,
+                )
+                .map_err(|missing| site.refuse(missing))?;
+                check_source_addressable(*descriptor, backend)
+                    .map_err(|missing| site.refuse(missing))?;
+                if let Some(prev) = shared_format
+                    && prev != format
+                {
+                    return Err(site.refuse(Capability::DtypeLowering));
+                }
+                shared_format = Some(format);
+                let [n_s, k_s] = descriptor.shape();
+                if n_s == 0 || k_s != k {
+                    return Err(site.refuse(Capability::DtypeLowering));
+                }
+                ns.push(n_s);
+                for role in descriptor.sources() {
+                    max_len = max_len.max(descriptor.slab_words(role) as u64 + 1);
+                }
+            }
+            let format = shared_format.ok_or_else(|| site.refuse(Capability::DtypeLowering))?;
+            (kg::SiblingTiledWeights::Packed(format), ns, max_len)
+        }
+        SiblingKind::PackedIndexed { .. } => {
+            return Err(site.refuse(Capability::DtypeLowering));
+        }
+    };
+
+    let total_n = ns
+        .iter()
+        .try_fold(0usize, |acc, &n_s| acc.checked_add(n_s))
+        .ok_or_else(overflow)?;
+    let rep_shape = kg::TiledShape {
+        blocks: 1,
+        m_per_block: m_rows,
+        out_per_block: total_n,
+        k,
+        layout: kg::WeightLayout::Nk,
+        rows: kg::TiledRows::Dense,
+        narrowed: precision.fragment_dtype(),
+        weight: weights.staged(),
+        activation_stored,
+    };
+    let mut sibling_caps = *caps;
+    sibling_caps.async_global_to_lds = false;
+    let tiling = if let Some(pin) = site.tiling_pin() {
+        if !pin.runs_over(rep_shape, &sibling_caps) {
+            return Err(site.refuse(Capability::PinnedTilingNotRunnable {
+                pinned: pin.schedule(),
+            }));
+        }
+        pin
+    } else if let Some(tiling) =
+        kg::RegisterTiling::sibling_tiling(rep_shape, &ns, caps, site.feasibility())
+    {
+        tiling
+    } else if precision.fragment_dtype().is_some() {
+        return Err(site.refuse(Capability::NoMatrixUnitSchedule));
+    } else {
+        return Err(site.refuse(Capability::NoTilingHoldsItsRegisters));
+    };
+
+    let head_ops = kind.head_operands(siblings);
+    let mut kg_epilogues = Vec::with_capacity(siblings);
+    for (s, epilogue) in epilogues.iter().enumerate() {
+        let built = match epilogue {
+            None => None,
+            Some(region) => {
+                let mut sib_out_shape = out_shape.to_vec();
+                if let Some(last) = sib_out_shape.last_mut() {
+                    *last = ns[s];
+                }
+                let leaf_range = output.separate_extra_range(head_ops, s).unwrap_or(0..0);
+                Some(matmul::epilogue_of_slice(
+                    site,
+                    ctx,
+                    region,
+                    matmul::EpilogueSlice {
+                        n_heads: 1,
+                        out_shape: &sib_out_shape,
+                        odt: DType::F32,
+                        leaf_range,
+                        stores_narrow: caps.two_byte_floats,
+                    },
+                )?)
+            }
+        };
+        kg_epilogues.push(built);
+    }
+
+    let (tile_rows, tile_cols) = tiling.output_tile();
+    let m_tiles = m_rows.div_ceil(tile_rows);
+    let total_n_tiles = ns
+        .iter()
+        .try_fold(0usize, |acc, &n_s| acc.checked_add(n_s.div_ceil(tile_cols)))
+        .ok_or_else(overflow)?;
+    let total_tiles = m_tiles.checked_mul(total_n_tiles).ok_or_else(overflow)?;
+    let mut per_dispatch = matmul::tiles_per_dispatch(
+        total_tiles,
+        tile_rows * tile_cols,
+        k,
+        tiling.schedule(),
+        caps,
+    );
+    if let Some(ceiling) = caps.known_miscompiles.tiled_gemm_max_workgroups {
+        per_dispatch = per_dispatch.min((ceiling as usize).saturating_sub(1).max(1));
+    }
+    let per_dispatch = matmul::wave_aligned_chunk(
+        total_tiles,
+        per_dispatch,
+        caps.compute_units.known().map_or(1, |units| units as usize),
+        caps.max_grid[0].max(1) as usize,
+    );
+
+    let k_u32 = u32::try_from(k).map_err(|_| overflow())?;
+    let m_u32 = u32::try_from(m_rows).map_err(|_| overflow())?;
+    let extra_max_len: u64 = eqn
+        .inputs
+        .iter()
+        .skip(head_ops)
+        .filter_map(|atom| match atom {
+            Atom::Value(id) => Some(
+                g.aval(*id)
+                    .shape
+                    .iter()
+                    .map(|&d| d as u64)
+                    .fold(1u64, u64::saturating_mul),
+            ),
+            Atom::Lit(_) => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let out_max_len: u64 = ns
+        .iter()
+        .map(|&n| (m_rows as u64).saturating_mul(n as u64))
+        .max()
+        .unwrap_or(0);
+    let longest = [
+        act_numel as u64,
+        weight_max_len,
+        extra_max_len,
+        out_max_len,
+        5,
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+
+    let mut chunks = Vec::new();
+    for tile_offset in (0..total_tiles).step_by(per_dispatch.max(1)) {
+        let count = (total_tiles - tile_offset).min(per_dispatch);
+        let tile_end = tile_offset + count;
+        let matmul::FoldedTileGrid { x_groups, grid } =
+            matmul::folded_tile_grid(site, count, tiling.workgroup_lanes(), caps)?;
+        let offset_u32 = u32::try_from(tile_offset).map_err(|_| overflow())?;
+        let end_u32 = u32::try_from(tile_end).map_err(|_| overflow())?;
+        let meta = vec![k_u32, m_u32, x_groups, offset_u32, end_u32];
+        chunks.push(KernelRequest::Contraction(ContractionSpec::SiblingTiled(
+            kg::SiblingTiledSpec {
+                weights,
+                schedule: tiling.schedule(),
+                k,
+                m_rows,
+                ns: ns.clone(),
+                epilogues: kg_epilogues.clone(),
+                precision,
+                activation_stored,
+                grid,
+                meta,
+            },
+        )));
+    }
+
+    match <[KernelRequest; 1]>::try_from(chunks) {
+        Ok([request]) => Planned::generated_bounded(site, request, backend, caps, longest),
+        Err(requests) => Planned::split(
+            requests
+                .into_iter()
+                .map(|request| {
+                    Planned::generated_dispatch_bounded(site, request, backend, caps, longest)
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+    }
 }

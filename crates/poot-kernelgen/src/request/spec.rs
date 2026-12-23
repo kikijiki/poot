@@ -7,7 +7,8 @@ use super::{
     GemvPrologue, KernelGenError, LaneStorage, Layout, MovementSpec, OperandPrecision,
     PackedKernelSpec, PackedQ8_1Contraction, QuantizeActivationQ8_1Spec, RowKernel, Rvalue,
     ScanSpec, Schedule, SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights, SiblingQ8_1Spec,
-    StableRankSpec, Statement, Ty, WeightFormat, WeightLayout, WmmaDtype, WmmaShape, with,
+    SiblingTiledSpec, SiblingTiledWeights, StableRankSpec, Statement, Ty, WeightFormat,
+    WeightLayout, WmmaDtype, WmmaShape, with,
 };
 use crate::fused::{LeafId, RowOp, RowValue};
 
@@ -413,6 +414,7 @@ impl KernelRequest {
             Self::Contraction(ContractionSpec::DenseTiled(spec)) => Some(spec.schedule),
             Self::Contraction(ContractionSpec::Packed(spec)) => Some(spec.schedule),
             Self::Contraction(ContractionSpec::Indexed(spec)) => Some(spec.schedule),
+            Self::Contraction(ContractionSpec::SiblingTiled(spec)) => Some(spec.schedule),
             _ => None,
         };
         let fragments = matches!(contraction, Some(Schedule::FragmentTiled { .. }))
@@ -539,6 +541,29 @@ impl KernelRequest {
             Self::Contraction(ContractionSpec::SiblingQ8_1(spec)) => {
                 format!("contraction:sibling_q8_1:{:?}:k{}", spec.format, spec.k)
             }
+            Self::Contraction(ContractionSpec::SiblingTiled(spec)) => {
+                let weight = match spec.weights {
+                    SiblingTiledWeights::Dense(storage) => format!("{storage}"),
+                    SiblingTiledWeights::Packed(format) => format!("{format:?}"),
+                };
+                let launch = schedule_label(&spec.schedule);
+                let ns_label = spec
+                    .ns
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("+");
+                let steps: usize = spec.epilogues.iter().flatten().map(|e| e.steps.len()).sum();
+                let epilogue = if steps > 0 {
+                    format!(":epilogue{steps}")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "contraction:sibling_tiled:{weight}:{launch}:{}x({ns_label}){epilogue}",
+                    spec.k
+                )
+            }
             Self::Contraction(spec) => format!("contraction:{}", spec.form()),
             Self::DeltaChunk(spec) => {
                 let stage = match spec.stage {
@@ -600,6 +625,9 @@ impl KernelRequest {
                 SiblingGemvMode::Separate { ns, .. } => ns.len().saturating_sub(1),
                 SiblingGemvMode::Combined { .. } => 0,
             },
+            Self::Contraction(ContractionSpec::SiblingTiled(spec)) => {
+                spec.ns.len().saturating_sub(1)
+            }
             Self::StableRank(spec) => usize::from(spec.top_k.is_some()),
             Self::Scan(spec) => usize::from(spec.split_state),
             _ => 0,
@@ -1153,6 +1181,9 @@ pub enum ContractionSpec {
     /// Horizontal `Q8_1` sibling contraction (`M == 1`) over `S` (`2..=8`) integer packed weights sharing one
     /// `Q8_1` activation vector ([`SiblingQ8_1Spec`], POOT-1762).
     SiblingQ8_1(SiblingQ8_1Spec),
+    /// Horizontal tiled `M > 1` multi-projection sibling contraction over `S` (`2..=8`) separate resident weights
+    /// sharing one `[m_rows, K]` activation ([`SiblingTiledSpec`], POOT-1776 / POOT-1779).
+    SiblingTiled(SiblingTiledSpec),
 }
 
 /// How one run of an AIE core's matrix-unit contraction loads its starting accumulator and stores its result.
@@ -1245,6 +1276,7 @@ impl ContractionSpec {
             Self::AttnScoresVGemv { .. }
             | Self::SiblingGemv(_)
             | Self::SiblingQ8_1(_)
+            | Self::SiblingTiled(_)
             | Self::Accumulate { .. }
             | Self::AieScalarTransposed { .. }
             | Self::AieFragment(_) => false,
@@ -1263,6 +1295,7 @@ impl ContractionSpec {
             Self::Indexed(_) => "indexed",
             Self::SiblingGemv(_) => "sibling_gemv",
             Self::SiblingQ8_1(_) => "sibling_q8_1",
+            Self::SiblingTiled(_) => "sibling_tiled",
             Self::Accumulate { .. } => "accumulate",
             Self::AieScalarTransposed { .. } => "aie_scalar_transposed",
             Self::AieFragment(_) => "aie_fragment",

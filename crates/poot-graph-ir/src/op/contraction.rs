@@ -383,6 +383,9 @@ pub(crate) fn sibling_output_types(
     output: &SiblingOutput,
     precision: &OperandPrecision,
 ) -> Result<Vec<TensorType>, ShapeError> {
+    let allows_tiled_separate = prologue.is_none()
+        && matches!(output, SiblingOutput::Separate { .. })
+        && matches!(kind, SiblingKind::Dense { .. } | SiblingKind::Packed { .. });
     let precision_ok = precision.is_exact()
         || (prologue.is_none()
             && matches!(
@@ -391,7 +394,8 @@ pub(crate) fn sibling_output_types(
                     SiblingKind::Packed { .. },
                     OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1),
                 )
-            ));
+            ))
+        || (allows_tiled_separate && matches!(precision, OperandPrecision::Narrow(_)));
     if !precision_ok {
         return Err(ShapeError::SiblingContractionPrecision { actual: *precision });
     }
@@ -504,7 +508,14 @@ pub(crate) fn sibling_output_types(
             let leading: usize = head_ty.shape[..head_ty.shape.len().saturating_sub(1)]
                 .iter()
                 .product();
-            if leading != 1 {
+            let admits_multi_row = allows_tiled_separate
+                && !matches!(precision, OperandPrecision::QuantizedActivation(_));
+            let shape_ok = if admits_multi_row {
+                leading >= 1
+            } else {
+                leading == 1
+            };
+            if !shape_ok {
                 let mut expected = vec![1; head_ty.shape.len().saturating_sub(1)];
                 if let Some(&n) = head_ty.shape.last() {
                     expected.push(n);
@@ -537,7 +548,8 @@ pub(crate) fn sibling_output_types(
                                 region: out.shape,
                             });
                         }
-                        if out.dtype != DType::F32 {
+                        let expected_dtype = region.narrowed_output().unwrap_or(DType::F32);
+                        if out.dtype != expected_dtype {
                             return Err(ShapeError::DtypeOp {
                                 op: "SiblingContraction",
                                 dtype: out.dtype,
@@ -946,8 +958,8 @@ mod tests {
         let w0 = TensorType::new(vec![64, 256], DType::BF16);
         let w1 = TensorType::new(vec![32, 256], DType::BF16);
 
-        // Exact precision is required for decode GEMV sibling contractions.
-        let narrowed = OpKind::SiblingContraction {
+        // Separate Dense/Packed with prologue: None admits Narrow and M > 1.
+        let narrowed_sep = OpKind::SiblingContraction {
             kind: SiblingKind::Dense {
                 weight: DType::BF16,
             },
@@ -957,8 +969,40 @@ mod tests {
             },
             precision: OperandPrecision::Narrow(FragmentDtype::Bf16),
         };
+        assert_eq!(
+            narrowed_sep.infer(&[act.clone(), w0.clone(), w1.clone()]),
+            Ok(TensorType::f32(vec![1, 64]))
+        );
+        let prefill_act_f16 = TensorType::new(vec![8, 256], DType::F16);
+        let narrowed_sep_f16 = OpKind::SiblingContraction {
+            kind: SiblingKind::Dense {
+                weight: DType::BF16,
+            },
+            prologue: None,
+            output: SiblingOutput::Separate {
+                epilogues: vec![None, None],
+            },
+            precision: OperandPrecision::Narrow(FragmentDtype::F16),
+        };
+        assert_eq!(
+            narrowed_sep_f16.infer(&[prefill_act_f16, w0.clone(), w1.clone()]),
+            Ok(TensorType::f32(vec![8, 64]))
+        );
+
+        // Combined mode refuses Narrow precision.
+        let narrowed_combined = OpKind::SiblingContraction {
+            kind: SiblingKind::Dense {
+                weight: DType::BF16,
+            },
+            prologue: None,
+            output: SiblingOutput::Combined {
+                siblings: 2,
+                region: combined_mul_region(2),
+            },
+            precision: OperandPrecision::Narrow(FragmentDtype::Bf16),
+        };
         assert!(matches!(
-            narrowed.infer(&[act.clone(), w0.clone(), w1.clone()]),
+            narrowed_combined.infer(&[act.clone(), w0.clone(), w0.clone()]),
             Err(ShapeError::SiblingContractionPrecision { .. })
         ));
 
@@ -1028,7 +1072,7 @@ mod tests {
             })
         ));
 
-        // M != 1 and unequal N in Combined mode both fail SiblingContractionShape.
+        // M > 1 succeeds for Separate Dense/Packed with prologue: None, while Combined refuses M > 1 and unequal N.
         let prefill_act = TensorType::f32(vec![2, 256]);
         let valid_sep = OpKind::SiblingContraction {
             kind: SiblingKind::Dense {
@@ -1040,10 +1084,10 @@ mod tests {
             },
             precision: OperandPrecision::Exact,
         };
-        assert!(matches!(
-            valid_sep.infer(&[prefill_act, w0.clone(), w1.clone()]),
-            Err(ShapeError::SiblingContractionShape { .. })
-        ));
+        assert_eq!(
+            valid_sep.infer(&[prefill_act.clone(), w0.clone(), w1.clone()]),
+            Ok(TensorType::f32(vec![2, 64]))
+        );
 
         let combined_op = OpKind::SiblingContraction {
             kind: SiblingKind::Dense {
@@ -1056,6 +1100,10 @@ mod tests {
             },
             precision: OperandPrecision::Exact,
         };
+        assert!(matches!(
+            combined_op.infer(&[prefill_act, w0.clone(), w0.clone()]),
+            Err(ShapeError::SiblingContractionShape { .. })
+        ));
         assert!(matches!(
             combined_op.infer(&[act.clone(), w0.clone(), w1.clone()]),
             Err(ShapeError::SiblingContractionShape { .. })
@@ -1231,5 +1279,191 @@ mod tests {
                 }
             ))
         ));
+    }
+
+    #[test]
+    fn sibling_contraction_separate_admits_narrow_m_gt_1_and_per_sibling_narrow_outputs() {
+        let act = TensorType::new(vec![4, 256], DType::F16);
+        let q4_0 = PackedWeight::try_new(WeightFormat::Q4_K, [64, 256]).unwrap();
+        let q4_1 = PackedWeight::try_new(WeightFormat::Q4_K, [4, 256]).unwrap();
+        let mut packed_ins = vec![act.clone()];
+        for (i, d) in [q4_0, q4_1].into_iter().enumerate() {
+            for (_, ty) in packed_source_constants(&format!("s{i}"), d) {
+                packed_ins.push(ty);
+            }
+        }
+        let packed_narrow = OpKind::SiblingContraction {
+            kind: SiblingKind::Packed {
+                descriptors: vec![q4_0, q4_1],
+            },
+            prologue: None,
+            output: SiblingOutput::Separate {
+                epilogues: vec![None, None],
+            },
+            precision: OperandPrecision::Narrow(FragmentDtype::F16),
+        };
+        assert_eq!(
+            packed_narrow.infer(&packed_ins),
+            Ok(TensorType::f32(vec![4, 64]))
+        );
+
+        // PackedIndexed refuses Narrow.
+        let indexed_narrow = OpKind::SiblingContraction {
+            kind: SiblingKind::PackedIndexed {
+                descriptors: vec![q4_0, q4_0],
+                experts: 4,
+            },
+            prologue: None,
+            output: SiblingOutput::Separate {
+                epilogues: vec![None, None],
+            },
+            precision: OperandPrecision::Narrow(FragmentDtype::F16),
+        };
+        assert!(matches!(
+            indexed_narrow.infer(&packed_ins),
+            Err(ShapeError::SiblingContractionPrecision { .. })
+        ));
+
+        // prologue.is_some() refuses Narrow.
+        let pro = crate::RowRegion {
+            axis: 1,
+            n_inputs: 1,
+            steps: Vec::new(),
+            output: LocalId::new(0),
+            side_outputs: Vec::new(),
+        };
+        let pro_narrow = OpKind::SiblingContraction {
+            kind: SiblingKind::Dense {
+                weight: DType::BF16,
+            },
+            prologue: Some(Box::new(pro)),
+            output: SiblingOutput::Separate {
+                epilogues: vec![None, None],
+            },
+            precision: OperandPrecision::Narrow(FragmentDtype::F16),
+        };
+        assert!(matches!(
+            pro_narrow.infer(&[
+                TensorType::f32(vec![1, 256]),
+                TensorType::new(vec![64, 256], DType::BF16),
+                TensorType::new(vec![4, 256], DType::BF16),
+            ]),
+            Err(ShapeError::SiblingContractionPrecision { .. })
+        ));
+
+        // Per-sibling independent narrow output dtypes (F16 primary, F32 side 0, BF16 side 1).
+        let b = Builder::for_tests();
+        let x = b
+            .constant("x", TensorType::new(vec![8, 16], DType::F16))
+            .unwrap();
+        let w0 = b
+            .constant("w0", TensorType::new(vec![32, 16], DType::BF16))
+            .unwrap();
+        let w1 = b
+            .constant("w1", TensorType::new(vec![4, 16], DType::BF16))
+            .unwrap();
+        let w2 = b
+            .constant("w2", TensorType::new(vec![12, 16], DType::BF16))
+            .unwrap();
+        let narrow_to =
+            |to: DType| crate::ContractionHead::identity_epilogue().narrowing_output(to);
+        let mut plan = b.append_plan(0).unwrap();
+        let s0 = plan
+            .equation(
+                OpKind::SiblingContraction {
+                    kind: SiblingKind::Dense {
+                        weight: DType::BF16,
+                    },
+                    prologue: None,
+                    output: SiblingOutput::Separate {
+                        epilogues: vec![
+                            Some(narrow_to(DType::F16)),
+                            None,
+                            Some(narrow_to(DType::BF16)),
+                        ],
+                    },
+                    precision: OperandPrecision::Narrow(FragmentDtype::F16),
+                },
+                vec![
+                    Atom::Value(x.id()),
+                    Atom::Value(w0.id()),
+                    Atom::Value(w1.id()),
+                    Atom::Value(w2.id()),
+                ],
+            )
+            .unwrap();
+        let s1 = plan
+            .equation(
+                OpKind::SideOutput {
+                    index: 0,
+                    ty: TensorType::f32(vec![8, 4]),
+                },
+                vec![Atom::Value(s0.id())],
+            )
+            .unwrap();
+        let s2 = plan
+            .equation(
+                OpKind::SideOutput {
+                    index: 1,
+                    ty: TensorType::new(vec![8, 12], DType::BF16),
+                },
+                vec![Atom::Value(s0.id())],
+            )
+            .unwrap();
+        let c0 = plan
+            .equation(OpKind::Cast { to: DType::F32 }, vec![Atom::Value(s0.id())])
+            .unwrap();
+        let c2 = plan
+            .equation(OpKind::Cast { to: DType::F32 }, vec![Atom::Value(s2.id())])
+            .unwrap();
+        let r0 = plan
+            .equation(
+                OpKind::Reduce {
+                    op: crate::RedOp::Sum,
+                    axis: 1,
+                    keepdim: false,
+                },
+                vec![Atom::Value(c0.id())],
+            )
+            .unwrap();
+        let r1 = plan
+            .equation(
+                OpKind::Reduce {
+                    op: crate::RedOp::Sum,
+                    axis: 1,
+                    keepdim: false,
+                },
+                vec![Atom::Value(s1.id())],
+            )
+            .unwrap();
+        let r2 = plan
+            .equation(
+                OpKind::Reduce {
+                    op: crate::RedOp::Sum,
+                    axis: 1,
+                    keepdim: false,
+                },
+                vec![Atom::Value(c2.id())],
+            )
+            .unwrap();
+        let sum01 = plan
+            .equation(
+                OpKind::Binary(ElementwiseBinOp::Add),
+                vec![Atom::Value(r0.id()), Atom::Value(r1.id())],
+            )
+            .unwrap();
+        let total = plan
+            .equation(
+                OpKind::Binary(ElementwiseBinOp::Add),
+                vec![Atom::Value(sum01.id()), Atom::Value(r2.id())],
+            )
+            .unwrap();
+        plan.declare_result(total).unwrap();
+        let mut prep = b.preflight_append(plan).unwrap();
+        let out = b.commit_append(&mut prep).unwrap();
+        let g = b.finish(out).unwrap();
+        assert_eq!(g.aval(s0.id()), &TensorType::new(vec![8, 32], DType::F16));
+        assert_eq!(g.aval(s1.id()), &TensorType::f32(vec![8, 4]));
+        assert_eq!(g.aval(s2.id()), &TensorType::new(vec![8, 12], DType::BF16));
     }
 }

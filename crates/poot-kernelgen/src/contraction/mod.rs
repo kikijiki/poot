@@ -19,6 +19,7 @@ mod invariant;
 mod probe;
 mod prologue;
 mod sibling;
+mod sibling_tiled;
 mod tiled;
 
 pub use aie::{
@@ -49,6 +50,8 @@ pub use probe::{Feasibility, SpillCheck};
 pub use prologue::GemvPrologue;
 pub(crate) use sibling::sibling_contraction;
 pub use sibling::{SiblingGemvMode, SiblingGemvSpec, SiblingGemvWeights};
+pub(crate) use sibling_tiled::sibling_tiled_contraction;
+pub use sibling_tiled::{SiblingTiledSpec, SiblingTiledWeights};
 #[cfg(any(test, feature = "test-support"))]
 pub use {
     cost::CostTerms,
@@ -1002,6 +1005,67 @@ impl RegisterTiling {
         feasibility: Feasibility<'_>,
     ) -> Option<Self> {
         Self::cheapest(shape, caps, feasibility).map(|(_, tiling)| tiling)
+    }
+
+    /// Choose the cheapest single-stage [`RegisterTiling`] for a horizontal [`SiblingTiledSpec`] over siblings of
+    /// widths `ns` (`2..=8`), scoring every candidate by its exact fused tile count
+    /// `m_tiles * sum_s ceil(N_s / edge_n)` and respecting `feasibility` (including compiled `RegisterFeedback`).
+    pub fn sibling_tiling(
+        shape: TiledShape,
+        ns: &[usize],
+        caps: &poot_target::DeviceCaps,
+        feasibility: Feasibility<'_>,
+    ) -> Option<Self> {
+        if ns.is_empty() || ns.contains(&0) {
+            return None;
+        }
+        let mut sibling_caps = *caps;
+        sibling_caps.async_global_to_lds = false;
+        let mut ranked: Vec<(f64, Self)> = Self::prefiltered(shape, &sibling_caps, feasibility)
+            .into_iter()
+            .filter_map(|tiling| {
+                let (edge_m, edge_n) = tiling.output_tile();
+                let m_tiles = shape.m_per_block.div_ceil(edge_m);
+                let total_n_tiles = ns
+                    .iter()
+                    .try_fold(0usize, |acc, &n_s| acc.checked_add(n_s.div_ceil(edge_n)))?;
+                let total_tiles = m_tiles.checked_mul(total_n_tiles)?;
+                let cost =
+                    ContractionCost::tiled_for_tiles(tiling, shape, total_tiles, &sibling_caps);
+                Some((cost, tiling))
+            })
+            .collect();
+        ranked.sort_by(|(a_cost, a), (b_cost, b)| {
+            same_cost(*a_cost, *b_cost)
+                .then(b.depth().cmp(&a.depth()))
+                .then(b.outputs_per_tile().cmp(&a.outputs_per_tile()))
+        });
+        match feasibility {
+            Feasibility::Model => ranked.into_iter().next().map(|(_, t)| t),
+            Feasibility::Compiled(check) => ranked
+                .into_iter()
+                .find(|&(_, tiling)| {
+                    probe::probe_body(shape, tiling, &sibling_caps)
+                        .is_ok_and(|body| check.holds(&body))
+                })
+                .map(|(_, t)| t),
+        }
+    }
+
+    /// CU-wave-quantized modelled time of launching `total_tiles` workgroups of `self` on `caps` (plus a small
+    /// per-dispatch launch/activation-stream term), in the same unit across different tilings and across
+    /// separate vs fused `SiblingTiled` launches.
+    pub fn tiled_wave_cost(
+        self,
+        shape: TiledShape,
+        total_tiles: usize,
+        caps: &poot_target::DeviceCaps,
+    ) -> f64 {
+        let units = caps.compute_units.known().map_or(1, |u| u.max(1)) as usize;
+        let quantized_tiles = total_tiles.div_ceil(units).saturating_mul(units);
+        let tile_cost = ContractionCost::tiled_for_tiles(self, shape, quantized_tiles, caps);
+        let one_wave_cost = ContractionCost::tiled_for_tiles(self, shape, 1, caps);
+        tile_cost + 0.01 * one_wave_cost
     }
 
     /// The schedule of a contraction (POOT-1505): the cheapest, by the

@@ -16,7 +16,7 @@ use crate::microtile::MicroTile;
 use crate::precision::{ProductRead, stored_ty};
 
 /// One value a round stages: the LDS array, the slot in it and the value written there.
-pub(super) type StagedWrite = (u8, Local, Local);
+pub(in super::super) type StagedWrite = (u8, Local, Local);
 
 /// Stage round `round`: every lane loads its activation runs and reads or decodes its weight slots. The values and
 /// the LDS slots they are written to come back, so a pipelined round writes them after its dot.
@@ -27,6 +27,38 @@ pub(super) fn stage_round(
     round: Local,
 ) -> Vec<StagedWrite> {
     let mut writes = Vec::new();
+    let kt_base = round_kt_base(rounds, load, round);
+    stage_activation(rounds, load, kt_base, &mut writes);
+    stage_weight_at(rounds, weight, load, kt_base, &mut writes);
+    writes
+}
+
+/// Stage only the activation tile of round `round`.
+pub(in super::super) fn stage_activation_round(
+    rounds: &Rounds,
+    load: &mut Emit,
+    round: Local,
+) -> Vec<StagedWrite> {
+    let mut writes = Vec::new();
+    let kt_base = round_kt_base(rounds, load, round);
+    stage_activation(rounds, load, kt_base, &mut writes);
+    writes
+}
+
+/// Stage only the weight tile of round `round`.
+pub(in super::super) fn stage_weight_round(
+    rounds: &Rounds,
+    weight: &mut TiledWeight<'_>,
+    load: &mut Emit,
+    round: Local,
+) -> Vec<StagedWrite> {
+    let mut writes = Vec::new();
+    let kt_base = round_kt_base(rounds, load, round);
+    stage_weight_at(rounds, weight, load, kt_base, &mut writes);
+    writes
+}
+
+fn round_kt_base(rounds: &Rounds, load: &mut Emit, round: Local) -> Local {
     let read_round = bin(
         load,
         Ty::Usize,
@@ -34,30 +66,37 @@ pub(super) fn stage_round(
         copy(round),
         copy(rounds.tile.last_round),
     );
-    let kt_base = bin(
+    bin(
         load,
         Ty::Usize,
         BinOp::Mul,
         copy(read_round),
         cu(rounds.launch.shape.depth),
-    );
-    stage_activation(rounds, load, kt_base, &mut writes);
+    )
+}
+
+fn stage_weight_at(
+    rounds: &Rounds,
+    weight: &mut TiledWeight<'_>,
+    load: &mut Emit,
+    kt_base: Local,
+    writes: &mut Vec<StagedWrite>,
+) {
     match weight {
         TiledWeight::Rows(weight_run) => {
-            stage_row_weight(rounds, &mut **weight_run, load, kt_base, &mut writes);
+            stage_row_weight(rounds, &mut **weight_run, load, kt_base, writes);
         }
         TiledWeight::PackedWords { weight, word_align } => {
-            stage_packed_word_weight(rounds, *weight, *word_align, load, kt_base, &mut writes);
+            stage_packed_word_weight(rounds, *weight, *word_align, load, kt_base, writes);
         }
         TiledWeight::Columns { weight, lane } => {
-            stage_column_weight(rounds, (*weight, *lane), load, kt_base, &mut writes);
+            stage_column_weight(rounds, (*weight, *lane), load, kt_base, writes);
         }
     }
-    writes
 }
 
 /// Write one round's staged values into workgroup memory.
-pub(super) fn write_staged(e: &mut Emit, writes: &[StagedWrite]) {
+pub(in super::super) fn write_staged(e: &mut Emit, writes: &[StagedWrite]) {
     for &(array, slot, value) in writes {
         e.write_lds(array, copy(slot), copy(value));
     }

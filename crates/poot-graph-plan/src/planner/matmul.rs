@@ -713,7 +713,7 @@ const SPLIT_K_MIN_MACS: u64 = 131_072;
 ///   `SPLIT_K_MIN_K_PER_SLICE` elements, and
 /// - the `[split_k, out_numel]` FP32 scratch buffer and both stage grids fit the device's limits without
 ///   crossing `tiled_gemm_max_workgroups` or a watchdog dispatch split.
-fn choose_split_k(
+pub(crate) fn choose_split_k(
     shape: kg::TiledShape,
     tiling: kg::RegisterTiling,
     base_tiles: usize,
@@ -1056,7 +1056,7 @@ pub(super) fn refuse_unless_exact(
 /// [`poot_target::WatchdogBudget::packed_tiled_work`] for scalar `Schedule::RegisterTiled`; one tile is
 /// `tile_outputs * k` MACs, `tile_outputs` the outputs one workgroup computes), and at least one; a chunk that
 /// folds is whole rows of the X grid.
-fn tiles_per_dispatch(
+pub(super) fn tiles_per_dispatch(
     tiles: usize,
     tile_outputs: usize,
     k: usize,
@@ -1090,7 +1090,12 @@ fn tiles_per_dispatch(
 /// takes the same two waves with both full, so the split that fills every wave but the last costs the least. A
 /// bound within one wave, or a chunk that folds onto several grid rows of `row` tiles (a whole number of them, see
 /// [`tiles_per_dispatch`]), is left as it is.
-fn wave_aligned_chunk(tiles: usize, max_per_dispatch: usize, units: usize, row: usize) -> usize {
+pub(super) fn wave_aligned_chunk(
+    tiles: usize,
+    max_per_dispatch: usize,
+    units: usize,
+    row: usize,
+) -> usize {
     let units = units.max(1);
     if max_per_dispatch >= tiles || max_per_dispatch <= units {
         return max_per_dispatch;

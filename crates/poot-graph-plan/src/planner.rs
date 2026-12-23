@@ -257,7 +257,7 @@ pub(crate) use gemv_geometry::{
     GemvSite, dense_sibling_combined_launch, dense_sibling_separate_launch,
     packed_sibling_combined_geometry, packed_sibling_separate_geometry,
 };
-pub(crate) use matmul::epilogue_head_lowers;
+pub(crate) use matmul::{choose_split_k, epilogue_head_lowers};
 pub(crate) use moe::grouping_candidate;
 pub(crate) use packed_dequant::packed_grouping_candidate;
 
@@ -826,7 +826,7 @@ fn admit_dtypes(op: &OpKind, dtypes: StorageDtypes, caps: &DeviceCaps) -> Result
         matmul_ops!() => matmul::admits_dtypes(dtypes),
         attention_ops!() => attention::admits_dtypes(dtypes),
         scan_ops!() => scan::admits_dtypes(dtypes),
-        sibling_ops!() => sibling::admits_dtypes(dtypes),
+        sibling_ops!() => sibling::admits_dtypes(op, dtypes),
         block_top_k_ops!() => block_top_k::admits_dtypes(dtypes),
         stable_rank_ops!() => stable_rank::admits_dtypes(dtypes),
         sampling_ops!() => sampling::admits_dtypes(dtypes),

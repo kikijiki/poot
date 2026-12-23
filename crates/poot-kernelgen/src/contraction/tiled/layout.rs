@@ -57,13 +57,13 @@ pub(in super::super) const fn async_copy_width(
 }
 
 impl LaunchShape {
-    pub(super) const fn lane_count(self) -> usize {
+    pub(in super::super) const fn lane_count(self) -> usize {
         self.owners.0 * self.owners.1 * self.micro.owner_lanes()
     }
 
     /// The `(activation, weight)` staged tiles: the output tile rows and columns, and the stride, major and
     /// element count of each. Both are staged in the micro-tile's major, whatever the weight's global order.
-    pub(super) const fn tiles(self) -> [StagedTile; 2] {
+    pub(in super::super) const fn tiles(self) -> [StagedTile; 2] {
         let (tile_rows, tile_cols) = self.micro.output_tile(self.owners.0, self.owners.1);
         [
             StagedTile::of(self, tile_rows),
@@ -74,11 +74,11 @@ impl LaunchShape {
 
 /// One operand's staged tile: `edge` output rows (activation) or columns (weight) by the round's depth.
 #[derive(Clone, Copy)]
-pub(super) struct StagedTile {
+pub(in super::super) struct StagedTile {
     pub(super) major: StagedMajor,
     pub(super) stride: usize,
     /// Elements of one part's array.
-    pub(super) len: usize,
+    pub(in super::super) len: usize,
 }
 
 impl StagedTile {
@@ -265,14 +265,14 @@ impl TiledExtents {
 /// A tiled schedule's launch shape, checked once before emission ([`stages_evenly`]).
 #[derive(Clone, Copy)]
 pub(crate) struct TiledLaunch {
-    pub(super) shape: LaunchShape,
-    pub(super) run: usize,
+    pub(in super::super) shape: LaunchShape,
+    pub(in super::super) run: usize,
     pub(super) layout: WeightLayout,
     /// How a `[K, N]` weight tile is staged per slot.
     pub(super) columns: ColumnBlock,
     /// Whether `K` is a whole number of rounds: then no run, element or round of the loop reaches past `K` but the
     /// one past the last that the pipeline issues and never uses, and the body emits no tail mask or clamp.
-    pub(super) whole_rounds: bool,
+    pub(in super::super) whole_rounds: bool,
     /// Power-of-two element alignment guaranteed to divide `K` (capped at 8).
     pub(super) k_align: usize,
     /// Power-of-two element alignment guaranteed to divide `out_per_block` (capped at 8).
@@ -386,7 +386,7 @@ impl TiledLaunch {
     /// Consecutive `K` values covered by one staged activation (`A`) run slot; widens to 8 when the
     /// activation is stored in a 16-bit dtype (`activation_stored_16bit == true`) so both global loads and
     /// packed LDS stores coalesce to 16-byte transfers.
-    pub(super) const fn a_stage_run(self, activation_stored_16bit: bool) -> usize {
+    pub(in super::super) const fn a_stage_run(self, activation_stored_16bit: bool) -> usize {
         let (edge_m, _) = self
             .shape
             .micro
@@ -401,7 +401,7 @@ impl TiledLaunch {
     /// Consecutive `K` values covered by one staged `[N, K]` weight (`B`) run slot; widens to 8 for 16-bit
     /// stored weights (`Bf16Packed`/`F16Packed`, `weight_stored_16bit == true`) so both global loads and packed
     /// LDS stores coalesce to 16-byte (`v4.u32` / `b128`) transfers.
-    pub(super) const fn b_stage_run(self, weight_stored_16bit: bool) -> usize {
+    pub(in super::super) const fn b_stage_run(self, weight_stored_16bit: bool) -> usize {
         let (_, edge_n) = self
             .shape
             .micro
@@ -451,12 +451,12 @@ impl TiledLaunch {
 
     /// Whether operands live in the single packed `Ty::U32` `SHARED_POOL_ARRAY` (either `alias_scratch` or
     /// `StagePipeline::DoubleAsync`).
-    pub(super) const fn uses_shared_pool(self) -> bool {
+    pub(in super::super) const fn uses_shared_pool(self) -> bool {
         self.shape.alias_scratch || self.is_double_async()
     }
 
     /// Whether `Opaque` accumulator scratch aliases `SHARED_POOL_ARRAY` and needs a pre-drain barrier.
-    pub(super) const fn alias_pool(self) -> bool {
+    pub(in super::super) const fn alias_pool(self) -> bool {
         self.shape.alias_scratch || (self.is_double_async() && self.shape.micro.needs_spill())
     }
 
@@ -477,7 +477,7 @@ impl TiledLaunch {
 /// - when `shape.alias_scratch`, one `Ty::U32` word pool of `max((a_tile.len + b_tile.len) / 2, scratch_words)` words;
 /// - else when `packed_lds`, `[activation, weight]` of `Ty::U32` (`len / 2` words each) plus optional `Ty::F32` scratch;
 /// - else `[activation, weight]` of `staged_ty` followed by an `f32` scratch array when `spills` (`Opaque` fragment).
-pub(super) fn workgroup_locals(
+pub(in super::super) fn workgroup_locals(
     shape: LaunchShape,
     packed_lds: bool,
     spills: bool,

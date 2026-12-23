@@ -810,7 +810,8 @@ fn near_misses_refuse_cleanly_without_cycles_or_drift() {
         );
     }
 
-    // Case 5: Prefill `M > 1` (`[2, K]`).
+    // Case 5: Prefill `M > 1` (`[2, K]`): `Separate` fuses into `SiblingTiled` (POOT-1776), while `Combined`
+    // (SwiGLU at `M > 1`) remains out of scope and refuses `SiblingOutput::Combined`.
     {
         let b = Builder::for_tests();
         let mut bound = HashMap::new();
@@ -825,13 +826,73 @@ fn near_misses_refuse_cleanly_without_cycles_or_drift() {
         let p2 = trace_dense_proj(&b, x, "w2", [n, k], (DType::BF16, false), 843, &mut bound);
         let out = b.concat(1, &[p1, p2]).unwrap();
         let g = b.finish(out).unwrap();
+        let want = eval_bits("m>1 separate traced", &g, &bound);
         let prog = compile_gpu(&g, backend);
+        let sib = prog
+            .planned()
+            .find(|(e, _)| matches!(e.op, OpKind::SiblingContraction { .. }))
+            .expect("M > 1 Separate siblings fuse into SiblingContraction");
         assert!(
-            prog.graph()
-                .eqns()
-                .iter()
-                .all(|e| !matches!(e.op, OpKind::SiblingContraction { .. })),
-            "M > 1 prefill contractions must stay tiled GEMM, not SiblingContraction"
+            matches!(
+                prog.kernel_choice(sib.0),
+                poot_graph_plan::KernelChoice::Generated(
+                    poot_kernelgen::KernelRequest::Contraction(
+                        poot_kernelgen::ContractionSpec::SiblingTiled(_)
+                    )
+                )
+            ),
+            "M > 1 SiblingContraction must lower to ContractionSpec::SiblingTiled"
+        );
+        assert_eq!(
+            eval_bits("m>1 separate compiled", prog.graph(), &bound),
+            want
+        );
+
+        // M > 1 Combined (SwiGLU) must refuse `SiblingOutput::Combined`.
+        let b2 = Builder::for_tests();
+        let mut bound2 = HashMap::new();
+        let x2 = b2
+            .slot_named(Slot::Activation, "x", TensorType::f32(vec![2, k]))
+            .unwrap();
+        bound2.insert(
+            x2.id(),
+            Value::Host(HostTensor::f32(vec![2, k], f32_values(2 * k, 844, 1.0))),
+        );
+        let gate = trace_dense_proj(
+            &b2,
+            x2,
+            "wg",
+            [n, k],
+            (DType::BF16, false),
+            845,
+            &mut bound2,
+        );
+        let up = trace_dense_proj(
+            &b2,
+            x2,
+            "wu",
+            [n, k],
+            (DType::BF16, false),
+            846,
+            &mut bound2,
+        );
+        let glu = ops::swiglu(&b2, gate, up).unwrap();
+        let g2 = b2.finish(glu).unwrap();
+        let want2 = eval_bits("m>1 combined traced", &g2, &bound2);
+        let prog2 = compile_gpu(&g2, backend);
+        assert!(
+            prog2.graph().eqns().iter().all(|e| !matches!(
+                e.op,
+                OpKind::SiblingContraction {
+                    output: SiblingOutput::Combined { .. },
+                    ..
+                }
+            )),
+            "M > 1 GLU must not emit SiblingOutput::Combined"
+        );
+        assert_eq!(
+            eval_bits("m>1 combined compiled", prog2.graph(), &bound2),
+            want2
         );
     }
 
