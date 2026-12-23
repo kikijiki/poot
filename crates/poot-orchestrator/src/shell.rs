@@ -67,7 +67,7 @@ impl PodTools {
     };
 }
 
-/// One model's `run-sweep.sh` invocation on the pod: its result sets are `<run_id>` (one repeat) or
+/// One model's sweep invocation on the pod: its result sets are `<run_id>` (one repeat) or
 /// `<run_id>-r1 ..`, under the harness's results directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SweepSpec<'a> {
@@ -80,6 +80,14 @@ pub(crate) struct SweepSpec<'a> {
     /// Repeats (1-based) whose sets are already local: not run again.
     pub(crate) skip_repeats: &'a [u32],
     pub(crate) log_file: &'a str,
+    /// Optional explicit poot backend (`ptx`, `vulkan`, `rocm`).
+    pub(crate) backend: Option<&'a str>,
+    /// Optional framework selector (`poot`, `llamacpp`, `vllm`).
+    pub(crate) framework: Option<&'a str>,
+    /// Optional concurrency level selector for serving scenarios.
+    pub(crate) concurrency: Option<u32>,
+    /// When true, execute `/root/poot-orchestrator bench-worker` directly in Rust (zero Python runner scripts).
+    pub(crate) native_serve: bool,
 }
 
 /// Long pod-side work launched detached in `tmux` by [`PodOp::StartDetached`] (design 9.2).
@@ -381,18 +389,57 @@ fn render_detached_inner(tools: &PodTools, job: &Detached<'_>) -> (String, Strin
             };
             let bench_q = shell_quote(tools.benchmarks_dir);
             let models_q = shell_quote(spec.models_root);
-            (
-                format!(
-                    "{path}; mkdir -p {bench_q} {models_q} && cd {bench_q} && MODELS_DIR={models_q} POOT_BENCH_IMAGE_DIGEST={} POOT_BENCH_POOT_BIN={} ./run-sweep.sh --model {} --scenario {} --run-id {} --repeats {}{skip} --skip-unsupported",
-                    shell_quote(spec.image_digest),
-                    shell_quote(tools.runner),
-                    shell_quote(spec.model),
-                    shell_quote(spec.scenario),
-                    shell_quote(spec.run_id),
-                    spec.repeats,
-                ),
-                spec.log_file.to_string(),
-            )
+            if spec.native_serve {
+                let backend_flag = spec
+                    .backend
+                    .map(|b| format!(" --backend {}", shell_quote(b)))
+                    .unwrap_or_else(|| " --backend 'ptx'".to_string());
+                let fw_flag = spec
+                    .framework
+                    .map(|fw| format!(" --framework {}", shell_quote(fw)))
+                    .unwrap_or_default();
+                let conc_flag = spec
+                    .concurrency
+                    .map(|c| format!(" --concurrency {c}"))
+                    .unwrap_or_default();
+                let results_path = format!("{}/results", tools.benchmarks_dir);
+                let manifest_path = format!("{}/manifest.toml", tools.benchmarks_dir);
+                (
+                    format!(
+                        "{path}; mkdir -p {bench_q} {models_q} {} && POOT_BENCH_IMAGE_DIGEST={} POOT_SERVE_BIN='/root/poot-serve' /root/poot-orchestrator bench-worker --manifest {} --models-dir {models_q} --results-dir {} --model {} --scenario {} --run-id {} --repeats {}{skip}{backend_flag}{fw_flag}{conc_flag} --poot-serve-bin '/root/poot-serve'",
+                        shell_quote(&results_path),
+                        shell_quote(spec.image_digest),
+                        shell_quote(&manifest_path),
+                        shell_quote(&results_path),
+                        shell_quote(spec.model),
+                        shell_quote(spec.scenario),
+                        shell_quote(spec.run_id),
+                        spec.repeats,
+                    ),
+                    spec.log_file.to_string(),
+                )
+            } else {
+                let backend_env = spec
+                    .backend
+                    .map(|b| format!(" POOT_BENCH_BACKEND={}", shell_quote(b)))
+                    .unwrap_or_default();
+                let fw_flag = spec
+                    .framework
+                    .map(|fw| format!(" --framework {}", shell_quote(fw)))
+                    .unwrap_or_default();
+                (
+                    format!(
+                        "{path}; mkdir -p {bench_q} {models_q} && cd {bench_q} && MODELS_DIR={models_q} POOT_BENCH_IMAGE_DIGEST={} POOT_BENCH_POOT_BIN={}{backend_env} ./run-sweep.sh --model {} --scenario {} --run-id {} --repeats {}{skip}{fw_flag} --skip-unsupported",
+                        shell_quote(spec.image_digest),
+                        shell_quote(tools.runner),
+                        shell_quote(spec.model),
+                        shell_quote(spec.scenario),
+                        shell_quote(spec.run_id),
+                        spec.repeats,
+                    ),
+                    spec.log_file.to_string(),
+                )
+            }
         }
         Detached::Exec { cmd, log_file } => ((*cmd).to_string(), (*log_file).to_string()),
     }
@@ -536,7 +583,8 @@ pub(crate) fn render_prepare_bench(
     let dir = shell_quote(tools.benchmarks_dir);
     format!(
         "set -e; printf '%s  %s\\n' {} {runner} | sha256sum -c --status - || exit {PREPARE_STALE_EXIT}; \
-         chmod +x {runner}; mkdir -p {dir}; tar -xf {} -C {dir}; chmod +x {dir}/run-sweep.sh",
+         chmod +x {runner}; chmod +x /root/poot-orchestrator /root/poot-serve 2>/dev/null || true; \
+         mkdir -p {dir}; tar -xf {} -C {dir}; chmod +x {dir}/run-sweep.sh",
         shell_quote(runner_sha256),
         shell_quote(harness_bundle),
     )
@@ -969,6 +1017,10 @@ mod tests {
                 repeats: 1,
                 skip_repeats: skip,
                 log_file: "/tmp/sweep.log",
+                backend: None,
+                framework: None,
+                concurrency: None,
+                native_serve: false,
             }),
         });
         let RenderedOp::Ssh(sweep_cmd) = &rendered else {
@@ -2169,6 +2221,10 @@ esac
             repeats: 2,
             skip_repeats: &[1],
             log_file: &log_str,
+            backend: None,
+            framework: None,
+            concurrency: None,
+            native_serve: false,
         };
         let start = render_start_detached(&tools, &session, &Detached::Sweep(spec));
         let out = std::process::Command::new(posix_shell())
@@ -2352,5 +2408,40 @@ esac
             bench_before,
             "a stale runner must not re-unpack the bundle"
         );
+    }
+
+    #[test]
+    fn native_serve_sweep_renders_rust_bench_worker_with_zero_python_invocations() {
+        let rendered = render_op_command(&PodOp::StartDetached {
+            session: "sweep-serve",
+            job: Detached::Sweep(SweepSpec {
+                models_root: "/workspace/models",
+                image_digest: "sha256:1234",
+                model: "qwen4-35b-a3b-q6",
+                scenario: "real-usage-serve",
+                run_id: "run-9-qwen4",
+                repeats: 3,
+                skip_repeats: &[1],
+                log_file: "/tmp/serve.log",
+                backend: Some("ptx"),
+                framework: Some("poot"),
+                concurrency: Some(1),
+                native_serve: true,
+            }),
+        });
+        let RenderedOp::Ssh(cmd) = rendered else {
+            panic!("expected Ssh command");
+        };
+        assert!(
+            cmd.contains("/root/poot-orchestrator bench-worker"),
+            "must invoke Rust bench-worker: {cmd}"
+        );
+        assert!(
+            !cmd.contains("run-sweep.sh") && !cmd.contains("python"),
+            "native_serve sweep must not invoke run-sweep.sh or python: {cmd}"
+        );
+        assert!(cmd.contains("--concurrency 1"), "{cmd}");
+        assert!(cmd.contains("--framework") && cmd.contains("poot"), "{cmd}");
+        assert!(cmd.contains("--backend") && cmd.contains("ptx"), "{cmd}");
     }
 }

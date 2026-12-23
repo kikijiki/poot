@@ -1,10 +1,42 @@
 import React from 'react';
-import type {Overview as OverviewData, Pod, RunView, State} from '../api';
+import type {LiveBenchProgress, Overview as OverviewData, Pod, RunView, State} from '../api';
 import {bucketRuns, formatAgo, formatClock, formatDuration, formatUsd, isLivePod, podPill, podRun, runGpu, runPill, runTitle, setsProgress, shortId} from '../model';
 import {Async, Empty, Kpi, Pill, ProgressBar} from '../ui';
 import type {Loadable} from '../ui';
 
 type Open = (runId: string) => void;
+
+const GIB = 1024 * 1024 * 1024;
+
+function formatLiveHeadline(lp: LiveBenchProgress): string {
+  const bits: string[] = [`[${lp.target}] ${lp.phase}`];
+  if (lp.framework) bits.push(lp.concurrency ? `${lp.framework} c=${lp.concurrency}` : lp.framework);
+  bits.push(`r ${lp.repeat_current}/${lp.repeat_total}`);
+  if (lp.step_current != null && lp.step_total != null) {
+    const unit = lp.step_unit ?? 'step';
+    bits.push(`${unit} ${lp.step_current}/${lp.step_total}${lp.current_isl ? ` (isl=${lp.current_isl})` : ''}`);
+  }
+  const th = lp.thermal;
+  if (th?.gpu_c != null) {
+    bits.push(th.gpu_limit_c != null ? `GPU ${th.gpu_c.toFixed(0)}/${th.gpu_limit_c.toFixed(0)}C` : `GPU ${th.gpu_c.toFixed(0)}C`);
+  }
+  if (th?.cpu_c != null && lp.phase === 'cooling') {
+    bits.push(th.cpu_limit_c != null ? `CPU ${th.cpu_c.toFixed(0)}/${th.cpu_limit_c.toFixed(0)}C` : `CPU ${th.cpu_c.toFixed(0)}C`);
+  }
+  const lat = lp.latest;
+  if (lat?.tok_s != null) bits.push(`${lat.tok_s.toFixed(1)} tok/s`);
+  if (lat?.ttft_ms != null) bits.push(`TTFT ${lat.ttft_ms.toFixed(0)}ms`);
+  if (lat?.vm_rss_bytes != null) {
+    const tot = (lat.vm_rss_bytes / GIB).toFixed(1);
+    if (lat.rss_anon_bytes != null && lat.rss_file_bytes != null) {
+      bits.push(`RSS ${tot}GiB (${(lat.rss_anon_bytes / GIB).toFixed(1)} anon / ${(lat.rss_file_bytes / GIB).toFixed(1)} file)`);
+    } else {
+      bits.push(`RSS ${tot}GiB`);
+    }
+  }
+  if (lp.contention?.contended) bits.push('CONTENDED');
+  return bits.join(' · ');
+}
 
 function RunLink(props: {run: RunView; pods: Pod[]; onOpen: Open}) {
   return (
@@ -31,13 +63,28 @@ function RunningTable(props: {runs: RunView[]; pods: Pod[]; now: number; onOpen:
         <tbody>
           {props.runs.map((r) => {
             const p = setsProgress(r);
+            const lp = r.live_progress;
+            const liveBar =
+              lp && lp.step_current != null && lp.step_total != null && lp.step_total > 0 ? (
+                <ProgressBar done={lp.step_current} total={lp.step_total} label={formatLiveHeadline(lp)} />
+              ) : null;
             return (
               <tr key={r.id}>
                 <td data-label="Run">
                   <Pill spec={runPill(r)} /> <RunLink run={r} pods={props.pods} onOpen={props.onOpen} />
                 </td>
                 <td data-label="GPU">{runGpu(r, props.pods)}</td>
-                <td data-label="Progress">{p ? <ProgressBar done={p.done} total={p.total} label={`${p.done}/${p.total} sets`} /> : <span className="muted">{r.progress ?? r.status}</span>}</td>
+                <td data-label="Progress">
+                  {liveBar ? (
+                    liveBar
+                  ) : lp ? (
+                    <span className="mono">{formatLiveHeadline(lp)}</span>
+                  ) : p ? (
+                    <ProgressBar done={p.done} total={p.total} label={`${p.done}/${p.total} sets`} />
+                  ) : (
+                    <span className="muted">{r.progress ?? r.status}</span>
+                  )}
+                </td>
                 <td data-label="Cost (est.)" className="n">{formatUsd(r.cost_usd)}</td>
                 <td data-label="Started / left">
                   {formatClock(r.created_at)}

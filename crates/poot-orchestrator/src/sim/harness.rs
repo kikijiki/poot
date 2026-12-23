@@ -1844,6 +1844,10 @@ mod tests {
                 repeats: 1,
                 skip_repeats: &skip,
                 log_file: "/tmp/sweep.log",
+                backend: None,
+                framework: None,
+                concurrency: None,
+                native_serve: false,
             };
             shell
                 .run(

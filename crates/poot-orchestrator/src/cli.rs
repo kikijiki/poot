@@ -153,6 +153,16 @@ pub(crate) enum Command {
     /// Submit a sweep plan to the pool and follow it: build the runner, pin the image, commit one bench job
     /// per model and follow their logs (the scheduler service leases the pods and runs the sweeps).
     Run(RunArgs),
+    /// Run a benchmark scenario locally on this host (e.g. Strix Halo) under `/tmp/poot-gpu.lock`, recording
+    /// attempts and streaming live phase, thermals, RSS, and rolling ETA to `state.db`, `status`, and `:8787`.
+    /// Never reads `RUNPOD_API_KEY` or requires `--budget-usd`.
+    Local(LocalArgs),
+    /// Execute one persistent-server benchmark cell (`poot-serve`, `llama-server`, `vllm`) in Rust and print
+    /// its runner JSON line on stdout (used by `benchmarks/runners.toml` `serve_cmd`).
+    ServeCell(ServeCellArgs),
+    /// Internal on-pod Rust worker invoked by `Detached::Sweep` for serving scenarios (zero Python runner scripts).
+    #[command(hide = true)]
+    BenchWorker(BenchWorkerArgs),
     /// Terminate orphaned pods of this state database's prefix not tied to an in-progress run, or list pods
     /// not owned by this state database (`--list-foreign`). Safe to run anytime.
     Reap(ReapArgs),
@@ -586,10 +596,19 @@ pub(crate) struct RunArgs {
     #[arg(long, default_value = "HEAD")]
     pub(crate) git_ref: String,
     /// comma-separated model ids (default: all poot-supported in manifest.toml).
-    #[arg(long)]
+    #[arg(long, visible_alias = "model")]
     pub(crate) models: Option<String>,
     #[arg(long, default_value = "decode-curve")]
     pub(crate) scenario: String,
+    /// Optional explicit poot backend override (`ptx`, `vulkan`, `rocm`, `wgpu`).
+    #[arg(long)]
+    pub(crate) backend: Option<String>,
+    /// Optional framework filter for single-cell or targeted sweeps (`poot`, `llamacpp`, `vllm`).
+    #[arg(long)]
+    pub(crate) framework: Option<String>,
+    /// Optional single concurrency level filter for serving scenarios (e.g. `1` or `4`).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) concurrency: Option<u32>,
     /// comma-separated RunPod GPU type ids to try in order. All are sm_86 (the bench image's CUDA arch)
     /// with 24 GB; RTX 3090 is primary for comparability, A5000 the SECURE-cloud fallback.
     #[arg(long, default_value = "NVIDIA GeForce RTX 3090,NVIDIA RTX A5000")]
@@ -648,9 +667,12 @@ pub(crate) struct RunArgs {
     /// `bench compare` baseline needs 5.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     pub(crate) repeats: u32,
-    /// skip building the poot runner; use this prebuilt binary.
+    /// skip building the poot runner; use this prebuilt binary (for serving scenarios, a `poot-serve` path here is also accepted).
     #[arg(long)]
     pub(crate) poot_bin: Option<String>,
+    /// skip building `poot-serve` for serving scenarios; upload this prebuilt `poot-serve` binary to the pod.
+    #[arg(long)]
+    pub(crate) poot_serve_bin: Option<String>,
     /// build + validate config, but do not touch RunPod.
     #[arg(long)]
     pub(crate) dry_run: bool,
@@ -689,6 +711,130 @@ pub(crate) struct ReapArgs {
     /// pods), and delete nothing.
     #[arg(long, conflicts_with = "all")]
     pub(crate) list_foreign: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub(crate) struct LocalArgs {
+    /// Path to `benchmarks/manifest.toml` (defaults to `<repo>/benchmarks/manifest.toml`).
+    #[arg(long, value_name = "PATH")]
+    pub(crate) manifest: Option<std::path::PathBuf>,
+    /// Model weights directory (defaults to `$POOT_MODELS_DIR` or manifest `models_dir`).
+    #[arg(long, value_name = "DIR")]
+    pub(crate) models_dir: Option<std::path::PathBuf>,
+    /// Results root directory (defaults to `$POOT_BENCH_RESULTS` or `<repo>/benchmarks/results`).
+    #[arg(long, value_name = "DIR")]
+    pub(crate) results_dir: Option<std::path::PathBuf>,
+    /// Comma-separated model id(s) to benchmark locally.
+    #[arg(long, visible_alias = "model")]
+    pub(crate) models: Option<String>,
+    /// Scenario id from `manifest.toml` (`real-usage-serve`, `serve-throughput`, `decode-curve`, ...).
+    #[arg(long, default_value = "real-usage-serve")]
+    pub(crate) scenario: String,
+    /// Backend for `poot` (`rocm`, `vulkan`, `wgpu`, `ptx`).
+    #[arg(long, default_value = "rocm")]
+    pub(crate) backend: String,
+    /// Comma-separated framework filter (`poot`, `llamacpp`, `vllm`).
+    #[arg(long)]
+    pub(crate) framework: Option<String>,
+    /// Optional single concurrency level filter for serving scenarios (`1` or `4`).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) concurrency: Option<u32>,
+    /// Number of repeats to run (1 records a snapshot; 5 for a verified compare band).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) repeats: u32,
+    /// Optional override for timed request count on serving scenarios.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) requests: Option<u32>,
+    /// Optional override for warmup request count on serving scenarios.
+    #[arg(long)]
+    pub(crate) warmup_requests: Option<u32>,
+    /// Optional override for generated output tokens per request on serving scenarios (`>= 2`).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(2..))]
+    pub(crate) output_tokens: Option<u32>,
+    /// Optional comma-separated prompt token lengths override for `real-usage-serve` (e.g. `512,1024,2048,4096`).
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) prompt_lengths: Vec<u32>,
+    /// Optional prebuilt `poot-bench-runner` (or `poot-serve` for serving scenarios).
+    #[arg(long, value_name = "PATH")]
+    pub(crate) poot_bin: Option<std::path::PathBuf>,
+    /// Optional prebuilt `poot-serve` executable path.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) poot_serve_bin: Option<std::path::PathBuf>,
+    /// Optional `llama-server` executable path (defaults to `$LLAMA_SERVER_BIN` or `llama-server` on `PATH`).
+    #[arg(long, value_name = "PATH")]
+    pub(crate) llama_server_bin: Option<std::path::PathBuf>,
+    /// Optional explicit run directory stem.
+    #[arg(long)]
+    pub(crate) run_id: Option<String>,
+    /// Skip acquiring `/tmp/poot-gpu.lock` and `/tmp/poot-heavy.lock` (default: locks are acquired).
+    #[arg(long)]
+    pub(crate) no_hold_locks: bool,
+    /// Thermal cooldown timeout in seconds before aborting with `thermal-never-cooled`.
+    #[arg(long, default_value_t = 900)]
+    pub(crate) thermal_timeout_s: u64,
+    /// Quiet-host wait timeout in seconds before aborting.
+    #[arg(long, default_value_t = 120)]
+    pub(crate) quiet_wait_s: u64,
+}
+
+#[derive(Args, Debug, Clone)]
+pub(crate) struct ServeCellArgs {
+    #[arg(long)]
+    pub(crate) framework: String,
+    #[arg(long)]
+    pub(crate) server_bin: String,
+    #[arg(long)]
+    pub(crate) model_dir: std::path::PathBuf,
+    #[arg(long)]
+    pub(crate) precision: String,
+    #[arg(long, default_value = "ptx")]
+    pub(crate) backend: String,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) concurrency: u32,
+    #[arg(long)]
+    pub(crate) prompt_tokens: Option<u32>,
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) prompt_lengths: Vec<u32>,
+    #[arg(long, default_value = "completions")]
+    pub(crate) endpoint: String,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(2..))]
+    pub(crate) output_tokens: u32,
+    #[arg(long)]
+    pub(crate) warmup_requests: u32,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) requests: u32,
+    #[arg(long, default_value_t = 0.85)]
+    pub(crate) gpu_mem_util: f64,
+    #[arg(long)]
+    pub(crate) override_tensor: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub(crate) struct BenchWorkerArgs {
+    #[arg(long)]
+    pub(crate) manifest: std::path::PathBuf,
+    #[arg(long)]
+    pub(crate) models_dir: std::path::PathBuf,
+    #[arg(long)]
+    pub(crate) results_dir: std::path::PathBuf,
+    #[arg(long)]
+    pub(crate) model: String,
+    #[arg(long)]
+    pub(crate) scenario: String,
+    #[arg(long, default_value = "ptx")]
+    pub(crate) backend: String,
+    #[arg(long)]
+    pub(crate) framework: Option<String>,
+    #[arg(long)]
+    pub(crate) concurrency: Option<u32>,
+    #[arg(long)]
+    pub(crate) run_id: String,
+    #[arg(long, default_value_t = 1)]
+    pub(crate) repeats: u32,
+    #[arg(long)]
+    pub(crate) skip_repeats: Option<String>,
+    #[arg(long)]
+    pub(crate) poot_serve_bin: Option<std::path::PathBuf>,
 }
 
 #[cfg(test)]
@@ -1161,5 +1307,67 @@ mod tests {
             .is_err(),
             "--plan and --gpu-class must conflict"
         );
+    }
+
+    #[test]
+    fn local_needs_no_budget_and_run_accepts_single_cell_and_prebuilt_flags() {
+        let Command::Local(loc) = Cli::try_parse_from([
+            "poot-orchestrator",
+            "local",
+            "--model",
+            "qwen4-35b-a3b-q6",
+            "--scenario",
+            "real-usage-serve",
+            "--backend",
+            "rocm",
+            "--framework",
+            "poot,llamacpp",
+            "--concurrency",
+            "1",
+            "--poot-serve-bin",
+            "/tmp/poot-serve",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected local command");
+        };
+        assert_eq!(loc.models.as_deref(), Some("qwen4-35b-a3b-q6"));
+        assert_eq!(loc.scenario, "real-usage-serve");
+        assert_eq!(loc.backend, "rocm");
+        assert_eq!(loc.framework.as_deref(), Some("poot,llamacpp"));
+        assert_eq!(loc.concurrency, Some(1));
+
+        let Command::Run(run_cell) = Cli::try_parse_from([
+            "poot-orchestrator",
+            "run",
+            "--budget-usd",
+            "4.0",
+            "--max-price-per-hour",
+            "1.5",
+            "--model",
+            "qwen4-35b-a3b-q6",
+            "--scenario",
+            "real-usage-serve",
+            "--backend",
+            "ptx",
+            "--framework",
+            "poot",
+            "--concurrency",
+            "1",
+            "--poot-bin",
+            "/tmp/poot-serve",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert_eq!(run_cell.models.as_deref(), Some("qwen4-35b-a3b-q6"));
+        assert_eq!(run_cell.scenario, "real-usage-serve");
+        assert_eq!(run_cell.backend.as_deref(), Some("ptx"));
+        assert_eq!(run_cell.framework.as_deref(), Some("poot"));
+        assert_eq!(run_cell.concurrency, Some(1));
+        assert_eq!(run_cell.poot_bin.as_deref(), Some("/tmp/poot-serve"));
     }
 }

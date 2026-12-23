@@ -25,7 +25,9 @@ mod run;
 mod state_reset;
 mod watchdog;
 
-use build::{build_poot_runner, patchelf_for_pod};
+use build::{
+    build_poot_runner, build_workspace_pod_binary, patchelf_for_pod, patchelf_named_for_pod,
+};
 pub(crate) use commands::*;
 pub(crate) use exec::*;
 pub(crate) use pods::*;

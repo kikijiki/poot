@@ -56,6 +56,7 @@ except ModuleNotFoundError:  # pragma: no cover
 try:
     from . import device_locks
     from . import host_load
+    from . import live_progress
     from . import short_pass
     from . import known_unverified
     from . import memory_phases
@@ -78,6 +79,7 @@ try:
 except ImportError:  # direct `python harness/bench.py` execution
     import device_locks
     import host_load
+    import live_progress
     import short_pass
     import known_unverified
     import memory_phases
@@ -552,9 +554,14 @@ def resolve_cmd(runner, subst, field="cmd"):
     """The argv of `runner` under `field` (`cmd`, or `serve_cmd` for a serve cell) with its placeholders filled."""
     binary = resolve_binary(runner)
     serve_binary = resolve_binary(runner, "serve_bin")
+    orch_binary = os.environ.get("POOT_ORCHESTRATOR_BIN") or "poot-orchestrator"
     out = []
     for tok in runner[field]:
-        t = tok.replace("{bin}", binary or "").replace("{serve_bin}", serve_binary or "")
+        t = (
+            tok.replace("{bin}", binary or "")
+            .replace("{serve_bin}", serve_binary or "")
+            .replace("{orchestrator_bin}", orch_binary)
+        )
         for k, v in subst.items():
             t = t.replace("{" + k + "}", str(v))
         out.append(t)
@@ -582,13 +589,14 @@ def _predict_increment(points, x):
     return max(total, pts[-1][1])
 
 
-def _curve_progress(fw, isls):
+def _curve_progress(fw, isls, progress=None):
     """Callback for the observer's live stream: runners print `isl=<N> done ...` per context length; this
     reports progress (k/total, elapsed) and an ETA for the remaining context lengths. The ETA needs three finished
     points: one cannot separate the fixed cost from the growth with context, and two give a straight line that
     underestimates a curve which bends upward. It fits the cost of a point as a polynomial in the ISL (see
     `_predict_increment`)."""
-    start = time.time()
+    now_fn = progress.now_mono if progress is not None else time.time
+    start = now_fn()
     done = []     # (isl, cumulative_elapsed_s)
     points = []   # (isl, seconds this point took)
     total = len(isls)
@@ -600,7 +608,7 @@ def _curve_progress(fw, isls):
         isl = int(m.group(1))
         if any(d[0] == isl for d in done):   # dedupe: a runner may echo the line on both streams
             return
-        el = time.time() - start
+        el = now_fn() - start
         points.append((isl, max(el - (done[-1][1] if done else 0.0), 1e-6)))
         done.append((isl, el))
         remaining = [s for s in isls if s not in {d[0] for d in done}]
@@ -608,6 +616,18 @@ def _curve_progress(fw, isls):
         if remaining and len(points) >= 3:
             est = sum(_predict_increment(points, s) for s in remaining)
             eta = f", eta ~{est / 60:.1f}m"
+        if progress is not None:
+            rem_est = live_progress.estimate_isl_curve_eta(points, remaining)
+            progress.emit(
+                "measuring",
+                phase_detail=f"isl {isl} done ({len(done)}/{total})",
+                step_unit="isl",
+                step_current=len(done),
+                step_total=total,
+                current_isl=isl,
+                current_cell_remaining_override=rem_est,
+                step_elapsed_secs=el,
+            )
         print(f"      [progress] {fw}: isl {isl} done ({len(done)}/{total}), elapsed {el / 60:.1f}m{eta}",
               file=sys.stderr, flush=True)
 
@@ -624,7 +644,7 @@ def model_path(models_dir, model):
 
 
 def run_cell(model, scen, fw, fw_cfg, runners, models_dir, suite, interval_ms, overrides=None,
-             device=None, diagnostic=False):
+             device=None, diagnostic=False, progress=None):
     """Run one cell and return its result row.
 
     `device` names the accelerator the cell runs on (env capture); it and the backend are part of the row's
@@ -695,6 +715,8 @@ def run_cell(model, scen, fw, fw_cfg, runners, models_dir, suite, interval_ms, o
         cmd.append("--profile")
     if fw == "llamacpp" and fw_cfg.get("override_tensor"):
         cmd += ["--override-tensor", fw_cfg["override_tensor"]]
+    if served and scen.get("prompt_lengths"):
+        cmd += ["--prompt-lengths", ",".join(str(x) for x in scen["prompt_lengths"])]
     curve = is_curve(scen)
     on_line = None
     if curve:
@@ -708,15 +730,28 @@ def run_cell(model, scen, fw, fw_cfg, runners, models_dir, suite, interval_ms, o
         # poot's runner takes the knob: it is poot's driver option, the baselines chunk on their own.
         if fw == "poot" and scen.get("prefill_chunk") is not None:
             cmd += ["--prefill-chunk", str(scen["prefill_chunk"])]
-        on_line = _curve_progress(fw, isls)
+        on_line = _curve_progress(fw, isls, progress=progress)
     # The page cache is an explicit condition of every cell, identical whichever engine ran before: the weights are
     # read to the end first (POOT-1510), and the major faults the cell's process tree takes are recorded beside it.
     if model.get("local_dir"):
+        if progress is not None:
+            progress.emit("cache_warmup", phase_detail=f"warming {Path(model_dir).name}")
         try:
             base["page_cache"] = page_cache.warm(model_dir)
         except page_cache.WarmRefusal as refusal:
             return {**base, "status": "unsupported", "reason": f"page cache not warmed ({refusal})",
                     "caveats": _caveats(model, fw_cfg)}
+    if progress is not None:
+        if curve:
+            isls = list(scen.get("isl", []))
+            progress.emit("measuring", phase_detail=f"isl 0/{len(isls)}", step_unit="isl",
+                          step_current=0, step_total=len(isls), current_isl=isls[0] if isls else None)
+        elif served:
+            progress.emit("server_load", phase_detail="starting server", step_unit="request",
+                          step_current=0, step_total=scen.get("requests", 1))
+        else:
+            progress.emit("measuring", phase_detail="running iterations", step_unit="iter",
+                          step_current=0, step_total=subst["iters"])
     faults_before = page_cache.children_major_faults()
     obs = run_observed(cmd, device=device, interval_s=interval_ms / 1000.0, on_line=on_line)
     if "page_cache" in base:
@@ -954,9 +989,26 @@ def cmd_run(args):
         _run_repeats(args, manifest, runners, suite, models_dir, results_root, run_id)
 
 
+def _selected_cells(args, manifest):
+    selected = []
+    for model, scen, fw, fw_cfg in cells(manifest):
+        if args.framework and fw != args.framework:
+            continue
+        if args.model and model["id"] != args.model:
+            continue
+        if args.scenario and scen["id"] != args.scenario:
+            continue
+        if args.skip_unsupported and not is_supported(fw_cfg):
+            continue
+        selected.append((model, scen, fw, fw_cfg))
+    return selected
+
+
 def _run_repeats(args, manifest, runners, suite, models_dir, results_root, run_id):
     skipped = {int(n) for n in args.skip_repeats.split(",") if n.strip()} if args.skip_repeats else set()
     deterministic_failures = {}
+    selected_count = max(len(_selected_cells(args, manifest)), 1)
+    tracker = None
     for repeat in range(1, args.repeats + 1):
         if repeat in skipped:
             # A resumed sweep: this repeat's set was gathered from an earlier pod; it stays one set with the rest.
@@ -966,6 +1018,8 @@ def _run_repeats(args, manifest, runners, suite, models_dir, results_root, run_i
         try:
             require_gpu(env)
         except NoGpuError as e:
+            if tracker is not None:
+                tracker.emit("failed", phase_detail=str(e))
             sys.exit(f"bench run: repeat {repeat}/{args.repeats}: {e}")
         # A poot-only run names its backend: two backends on one machine are two sets of the same date and model.
         backend = os.environ.get("POOT_BENCH_BACKEND", "ptx") if args.framework == "poot" else None
@@ -973,9 +1027,21 @@ def _run_repeats(args, manifest, runners, suite, models_dir, results_root, run_i
         # One repeat is the run itself. Several are one run directory each (`<run-id>-r1` ...): each is a valid
         # input to `compare`, which counts one run per repeat of a cell.
         repeat_id = run_id if args.repeats == 1 else f"{run_id}-r{repeat}"
+        repeat_dir = results_root / repeat_id
+        if tracker is None:
+            tracker = live_progress.ProgressTracker(
+                results_root=results_root,
+                run_id=run_id,
+                repeat_total=args.repeats,
+                cell_total=selected_count,
+            )
+        tracker.begin_repeat(repeat, repeat_dir)
         print(f"[run] repeat {repeat}/{args.repeats}: {repeat_id}", file=sys.stderr, flush=True)
-        _run_matrix(args, manifest, runners, suite, models_dir, env, results_root / repeat_id,
-                    deterministic_failures=deterministic_failures)
+        _run_matrix(args, manifest, runners, suite, models_dir, env, repeat_dir,
+                    deterministic_failures=deterministic_failures, progress=tracker)
+        tracker.finish_repeat()
+    if tracker is not None:
+        tracker.emit("done", phase_detail="all repeats complete")
 
 
 def cmd_quiet(args):
@@ -994,7 +1060,7 @@ def _is_quiet_host_load(load):
     return load.get("quiet", True) and not load.get("contended", False)
 
 
-def run_quiet_cell(run_once, quiet_wait_s, gate=None, lock_paths=()):
+def run_quiet_cell(run_once, quiet_wait_s, gate=None, lock_paths=(), progress=None):
     """Run one cell on a quiet, cool host (POOT-1523, POOT-1508), for every framework and backend alike.
 
     Before each attempt the host must be cool (`gate`, the thermal start gate) and quiet (`host_load.wait_quiet`);
@@ -1016,21 +1082,36 @@ def run_quiet_cell(run_once, quiet_wait_s, gate=None, lock_paths=()):
     while True:
         waited = None
         if gate is not None and gate.available():
-            waited = gate.wait()
+            if progress is not None:
+                def _on_thermal_poll(poll):
+                    progress.update_thermal(poll["reading"], poll["rules"])
+                    hot_desc = ", ".join(poll["hot"]) if poll["hot"] else "cool"
+                    progress.emit("cooling", phase_detail=f"thermal gate ({hot_desc})")
+                waited = gate.wait(on_poll=_on_thermal_poll)
+            else:
+                waited = gate.wait()
             if not waited["cooled"]:
                 load = {}
                 row = {"status": "error", "failure": thermal.NEVER_COOLED, "reason": gate.refusal(waited)}
                 thermal_row = {"available": True, "limits": gate.rules, "waited_s": waited["waited_s"],
                                "start": {k: v for k, v in waited["reading"].items() if k.endswith("_c")}}
                 break
+        if progress is not None:
+            progress.emit("quiet_wait", phase_detail="waiting for quiet host")
         quiet, _, probe = host_load.wait_quiet(quiet_wait_s)
+        if progress is not None:
+            progress.update_contention(probe, discarded_attempts=len(discarded))
         if not quiet:
             load = probe
             row = {"status": "error", "reason": f"host not quiet before the run: {_load_summary(probe)}"}
             break
+        if progress is not None and lock_paths:
+            progress.emit("locking", phase_detail="acquiring device locks")
         with device_locks.held(lock_paths):
             if gate is not None and gate.available():
                 cool, reading = gate.check()
+                if progress is not None:
+                    progress.update_thermal(reading, gate.rules)
                 if not cool:
                     requeued += 1
                     if requeued > host_load.MAX_DISCARDS:
@@ -1055,6 +1136,8 @@ def run_quiet_cell(run_once, quiet_wait_s, gate=None, lock_paths=()):
         if load.get("quiet", True) and not uncovered:
             break
         discarded.append({**_load_summary(load), **({"uncovered_short_passes": uncovered} if uncovered else {})})
+        if progress is not None:
+            progress.update_contention(load, discarded_attempts=len(discarded))
         if _is_quiet_host_load(load) and uncovered:
             if short_pass.has_deterministic_uncovered(row):
                 row = {
@@ -1098,7 +1181,7 @@ def _load_summary(load):
                                      "loadavg_end") if k in load}
 
 
-def _run_matrix(args, manifest, runners, suite, models_dir, env, run_dir, deterministic_failures=None):
+def _run_matrix(args, manifest, runners, suite, models_dir, env, run_dir, deterministic_failures=None, progress=None):
     """Run the selected cells once and write the run directory: env.json, results.jsonl and report.md."""
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "env.json").write_text(json.dumps(env, indent=2))
@@ -1107,24 +1190,31 @@ def _run_matrix(args, manifest, runners, suite, models_dir, env, run_dir, determ
     rows = []
     gate = thermal.Gate(timeout_s=args.thermal_timeout_s)
     lock_paths = device_locks.ORDER if args.hold_locks else ()
+    selected = _selected_cells(args, manifest)
+    if progress is not None:
+        progress.cell_total = max(len(selected), 1)
+        progress.emit("starting", phase_detail=f"starting {run_dir.name}")
     with open(results_path, "w") as out:
-        for model, scen, fw, fw_cfg in cells(manifest):
-            if args.framework and fw != args.framework:
-                continue
-            if args.model and model["id"] != args.model:
-                continue
-            if args.scenario and scen["id"] != args.scenario:
-                continue
-            if args.skip_unsupported and not is_supported(fw_cfg):
-                continue
+        for cell_idx, (model, scen, fw, fw_cfg) in enumerate(selected, 1):
             label = f"{model['id']} / {scen['id']}{f' x{scen['concurrency']}' if is_serve(scen) else ''} / {fw}"
             print(f"[run] {label} ...", file=sys.stderr, flush=True)
+            req_backend = os.environ.get("POOT_BENCH_BACKEND", "ptx") if fw in receipts.BUILD_IDENTITY_FRAMEWORKS else None
+            if progress is not None:
+                progress.begin_cell(
+                    cell_idx,
+                    model=model["id"],
+                    scenario=scen["id"],
+                    framework=fw,
+                    backend=req_backend,
+                    concurrency=scen.get("concurrency") if is_serve(scen) else None,
+                )
             def run_once():
+                extra = {"progress": progress} if progress is not None else {}
                 return run_cell(model, scen, fw, fw_cfg, runners, models_dir, suite,
                                 interval_ms=args.sample_interval_ms, device=env["gpu_name"],
                                 overrides={"gen_tokens": args.gen_tokens, "warmup": args.warmup,
                                            "iters": args.iters},
-                                diagnostic=args.diagnostic)
+                                diagnostic=args.diagnostic, **extra)
             identity = {"framework": fw, "model": model["id"], "scenario": scen["id"],
                         "precision": fw_cfg.get("precision", model.get("match_precision", ""))}
             if is_serve(scen):
@@ -1138,7 +1228,11 @@ def _run_matrix(args, manifest, runners, suite, models_dir, env, run_dir, determ
                 }
             else:
                 try:
-                    row = run_once() if not is_supported(fw_cfg) else run_quiet_cell(run_once, args.quiet_wait_s, gate, lock_paths)
+                    row = (
+                        run_once()
+                        if not is_supported(fw_cfg)
+                        else run_quiet_cell(run_once, args.quiet_wait_s, gate, lock_paths, progress=progress)
+                    )
                     row = {**identity, **row}  # a cell refused before it ran (not quiet, never cooled) still names itself
                 except Exception as exc:  # one cell's failure is that cell's error row, never the whole sweep's end
                     row = {**identity, "status": "error", "reason": f"harness exception: {exc!r}"[:1200]}
@@ -1152,6 +1246,9 @@ def _run_matrix(args, manifest, runners, suite, models_dir, env, run_dir, determ
             out.write(json.dumps(row) + "\n")
             out.flush()
             rows.append(row)
+            if progress is not None:
+                progress.finish_cell(row)
+                progress.emit("measuring", phase_detail=f"completed {label} ({row['status']})")
             print(f"      -> {row['status']}"
                   + (f"  {row.get('output_tok_s' if is_serve(scen) else 'decode_tok_s','?')} tok/s" if row["status"] == "ok" else
                      f"  ({row.get('reason','')[:60]})"), file=sys.stderr)

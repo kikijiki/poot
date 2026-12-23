@@ -4789,6 +4789,7 @@ poot-orchestrator	poot-orchestrator	model-free	cli::tests::exec_data_center_flag
 poot-orchestrator	poot-orchestrator	model-free	cli::tests::exec_max_cmd_parses_defaults_and_refuses
 poot-orchestrator	poot-orchestrator	model-free	cli::tests::exec_refuses_a_gpu_count_of_zero
 poot-orchestrator	poot-orchestrator	model-free	cli::tests::halt_takes_one_mode
+poot-orchestrator	poot-orchestrator	model-free	cli::tests::local_needs_no_budget_and_run_accepts_single_cell_and_prebuilt_flags
 poot-orchestrator	poot-orchestrator	model-free	cli::tests::parse_data_center_id_accepts_and_rejects
 poot-orchestrator	poot-orchestrator	model-free	cli::tests::plan_and_run_plan_flags_parse_cleanly
 poot-orchestrator	poot-orchestrator	model-free	cli::tests::reap_list_foreign_parses_and_conflicts_with_all
@@ -4817,6 +4818,7 @@ poot-orchestrator	poot-orchestrator	model-free	db::views::tests::a_class_without
 poot-orchestrator	poot-orchestrator	model-free	db::views::tests::a_plan_without_a_wait_row_or_a_queued_job_has_none
 poot-orchestrator	poot-orchestrator	model-free	db::views::tests::exec_plan_dashboard_view_exposes_command_and_running_status
 poot-orchestrator	poot-orchestrator	model-free	db::views::tests::replacements_are_counted_from_job_attempts
+poot-orchestrator	poot-orchestrator	model-free	gather::partial::tests::mirror_command_captures_live_progress_json_even_before_first_result_row
 poot-orchestrator	poot-orchestrator	model-free	gather::partial::tests::the_mirror_command_runs_in_a_real_shell_and_its_frames_parse
 poot-orchestrator	poot-orchestrator	model-free	gather::tests::a_gathered_set_is_committed_under_the_canonical_name
 poot-orchestrator	poot-orchestrator	model-free	gather::tests::a_local_set_is_found_by_its_pod_name
@@ -4846,6 +4848,10 @@ poot-orchestrator	poot-orchestrator	model-free	manifest::tests::parse_manifest_r
 poot-orchestrator	poot-orchestrator	model-free	plan::tests::expected_start_formula_matches_design_section_7_worked_example
 poot-orchestrator	poot-orchestrator	model-free	plan::tests::load_plan_file_rejects_invalid_gpu_class_zero_repeats_and_nonpositive_budget
 poot-orchestrator	poot-orchestrator	model-free	plan::tests::sc020_plan_from_empty_results_lists_every_required_cell_and_simulates_without_reading_key
+poot-orchestrator	poot-orchestrator	model-free	progress::tests::atomic_write_round_trips_progress_and_leaves_no_tmp_files
+poot-orchestrator	poot-orchestrator	model-free	progress::tests::curve_eta_extrapolates_superlinear_context_growth_and_never_drops_below_last_point
+poot-orchestrator	poot-orchestrator	model-free	progress::tests::discover_active_local_filters_dead_pids_terminal_runs_and_known_db_plans
+poot-orchestrator	poot-orchestrator	model-free	progress::tests::step_eta_combines_remaining_steps_cells_and_repeats
 poot-orchestrator	poot-orchestrator	model-free	runpod::intents::tests::a_late_list_that_shows_the_pod_adopts_it
 poot-orchestrator	poot-orchestrator	model-free	runpod::intents::tests::an_intent_is_absent_only_after_two_spaced_lists_without_it
 poot-orchestrator	poot-orchestrator	model-free	runpod::spend::tests::a_402_latches_an_account_wide_halt
@@ -4898,6 +4904,7 @@ poot-orchestrator	poot-orchestrator	model-free	scheduler::decide::tests::capacit
 poot-orchestrator	poot-orchestrator	model-free	scheduler::decide::tests::decide_defers_give_up_while_class_pod_is_booting_or_idle_and_cancels_once_boot_fails
 poot-orchestrator	poot-orchestrator	model-free	scheduler::decide::tests::decide_grants_idle_pod_to_bench_before_exec_and_expires_idle_after_ttl
 poot-orchestrator	poot-orchestrator	model-free	scheduler::decide::tests::decide_refuses_idle_pod_on_every_shape_or_unknown_price_mismatch
+poot-orchestrator	poot-orchestrator	model-free	scheduler::decide::tests::local_class_jobs_never_trigger_pod_creation_or_cloud_leases
 poot-orchestrator	poot-orchestrator	model-free	scheduler::decide::tests::per_state_deadlines_and_lease_expiry_are_separate_clocks
 poot-orchestrator	poot-orchestrator	model-free	scheduler::decide::tests::the_backoff_grows_by_half_each_pass_and_stops_at_five_minutes
 poot-orchestrator	poot-orchestrator	model-free	scheduler::engine::tests::a_lagging_balance_is_polled_until_it_catches_up_inside_the_window
@@ -4906,6 +4913,17 @@ poot-orchestrator	poot-orchestrator	model-free	scheduler::engine::tests::an_unre
 poot-orchestrator	poot-orchestrator	model-free	scheduler::engine::tests::an_unreadable_balance_past_the_settle_window_is_given_up_without_a_halt
 poot-orchestrator	poot-orchestrator	model-free	scheduler::leader::tests::leader_election_enforces_live_dead_and_unknown_rules
 poot-orchestrator	poot-orchestrator	model-free	scheduler::transfers::tests::finding3_local_transfer_pool_prunes_finished_and_cancels_pod
+poot-orchestrator	poot-orchestrator	model-free	serve_bench::adapters::tests::llamacpp_backend_detector_identifies_rocm_cuda_vulkan_and_rejects_cpu_fallback
+poot-orchestrator	poot-orchestrator	model-free	serve_bench::adapters::tests::resolve_gguf_picks_first_shard_of_split_set
+poot-orchestrator	poot-orchestrator	model-free	serve_bench::adapters::tests::server_argv_sets_exact_slots_context_and_engine_flags
+poot-orchestrator	poot-orchestrator	model-free	serve_bench::client::tests::failed_or_truncated_requests_are_never_silently_dropped
+poot-orchestrator	poot-orchestrator	model-free	serve_bench::client::tests::real_usage_sse_client_measures_ttft_itl_and_tail_percentiles_at_c1_and_c4
+poot-orchestrator	poot-orchestrator	model-free	serve_bench::corpus::tests::real_usage_corpus_meets_entropy_ngram_and_prefix_uniqueness_across_varied_lengths
+poot-orchestrator	poot-orchestrator	model-free	serve_bench::corpus::tests::retired_eighty_word_pool_mutation_turns_corpus_quality_gate_red
+poot-orchestrator	poot-orchestrator	model-free	serve_bench::observer::tests::exact_memory_phases_cuts_load_staging_from_steady_state_inference
+poot-orchestrator	poot-orchestrator	model-free	serve_bench::observer::tests::process_tree_proc_sums_parent_and_child_rss_anon_and_file_separately
+poot-orchestrator	poot-orchestrator	model-free	serve_bench::observer::tests::strix_halo_large_model_guard_refuses_when_mem_available_is_below_48_gib
+poot-orchestrator	poot-orchestrator	model-free	serve_bench::tests::percentile_summary_omits_tail_below_twenty_samples_and_interpolates_at_twenty
 poot-orchestrator	poot-orchestrator	model-free	shell::tests::detached_convert_uses_the_exact_venv_and_creates_the_outfile_dir
 poot-orchestrator	poot-orchestrator	model-free	shell::tests::detached_download_resolves_hf_on_its_path_and_creates_the_destination
 poot-orchestrator	poot-orchestrator	model-free	shell::tests::detached_sweep_runs_the_harness_with_the_exact_environment
@@ -4914,6 +4932,7 @@ poot-orchestrator	poot-orchestrator	model-free	shell::tests::list_complete_sets_
 poot-orchestrator	poot-orchestrator	model-free	shell::tests::measure_uplink_follows_302_redirect_with_range_206_and_fails_without_location_flag
 poot-orchestrator	poot-orchestrator	model-free	shell::tests::measure_uplink_hung_before_payload_exits_28
 poot-orchestrator	poot-orchestrator	model-free	shell::tests::measure_uplink_slow_streaming_body_at_max_time_reports_throughput_instead_of_rc28
+poot-orchestrator	poot-orchestrator	model-free	shell::tests::native_serve_sweep_renders_rust_bench_worker_with_zero_python_invocations
 poot-orchestrator	poot-orchestrator	model-free	shell::tests::parse_ssh_reply_handles_health_uplink_and_session_states
 poot-orchestrator	poot-orchestrator	model-free	shell::tests::prepare_bench_unpacks_the_bundle_and_refuses_a_stale_runner
 poot-orchestrator	poot-orchestrator	model-free	shell::tests::probe_health_succeeds_without_workspace_dir_via_real_sh

@@ -186,6 +186,11 @@ pub(super) enum RunnerBuildShaError {
         embedded: String,
         expected: String,
     },
+    #[error(
+        "cargo did not report a `{bin_name}` executable for {}",
+        manifest.display()
+    )]
+    MissingCargoExecutable { bin_name: String, manifest: PathBuf },
 }
 
 /// Run `<bin> --version` and verify its embedded `build_sha` matches `expected_full_sha`.
@@ -290,24 +295,97 @@ pub(super) fn runner_executable(cargo_messages: &str, manifest: &Path) -> Result
 /// `--poot-bin` go through here (a `--poot-bin` that skipped it broke run-1781808494). Without
 /// `patchelf` there is no binary to upload, so this refuses.
 pub(super) fn patchelf_for_pod(src: &Path, scratch: &Scratch) -> Result<PathBuf> {
+    patchelf_named_for_pod(src, &scratch.runner())
+}
+
+/// Copy `src` to `dest_in_scratch` and patch its dynamic loader to `/lib64/ld-linux-x86-64.so.2`.
+pub(super) fn patchelf_named_for_pod(src: &Path, dest_in_scratch: &Path) -> Result<PathBuf> {
     if !src.exists() {
-        bail!("poot runner not found: {}", src.display());
+        bail!("binary not found: {}", src.display());
     }
     if !which("patchelf") {
         bail!(
-            "patchelf not found: the runner would keep the nix loader and fail on the pod with rc 127 \
+            "patchelf not found: the binary would keep the nix loader and fail on the pod with rc 127 \
              (install patchelf, or enter the devshell that provides it)"
         );
     }
-    let pod_bin = scratch.runner();
-    std::fs::copy(src, &pod_bin)?;
+    std::fs::copy(src, dest_in_scratch)?;
     sh(
         std::process::Command::new("patchelf")
             .args(["--set-interpreter", "/lib64/ld-linux-x86-64.so.2"])
-            .arg(&pod_bin),
+            .arg(dest_in_scratch),
         "patchelf",
     )?;
-    Ok(pod_bin)
+    Ok(dest_in_scratch.to_path_buf())
+}
+
+/// Cross-build a workspace binary (`poot-serve` or `poot-orchestrator`) for Ubuntu 24.04 (`glibc 2.39`)
+/// and patch its ELF interpreter for pod execution.
+pub(super) fn build_workspace_pod_binary(
+    pkg_name: &str,
+    bin_name: &str,
+    git_ref: &str,
+    sha: &str,
+    scratch: &Scratch,
+) -> Result<PathBuf> {
+    let repo = repo_root()?;
+    let head = sh(
+        std::process::Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(&repo),
+        "git rev-parse HEAD",
+    )?
+    .trim()
+    .to_string();
+    let worktree = if git_ref == "HEAD" || sha == head {
+        None
+    } else {
+        let wt = scratch.path().join(format!("worktree-{bin_name}"));
+        Some(Worktree::add(&repo, wt, sha)?)
+    };
+    let build_repo = worktree.as_ref().map_or(repo, |wt| wt.path.clone());
+    let use_zig = has_zigbuild();
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.args(runner_build_args(use_zig))
+        .args(["-p", pkg_name, "--bin", bin_name])
+        .env_remove("POOT_BUILD_SHA")
+        .env_remove("POOT_CHECKOUT_ROOT")
+        .current_dir(&build_repo);
+    log(format!(
+        "building {bin_name} (release, zigbuild={use_zig}) in {}...",
+        build_repo.display()
+    ));
+    let messages = sh(&mut cmd, &format!("cargo build -p {pkg_name}"))?;
+    let pkg_manifest = build_repo
+        .join("crates")
+        .join(pkg_name)
+        .join("Cargo.toml")
+        .canonicalize()
+        .with_context(|| format!("resolve crates/{pkg_name}/Cargo.toml"))?;
+    let mut executable = None;
+    for message in messages
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+    {
+        if message["reason"] != "compiler-artifact" || message["target"]["name"] != bin_name {
+            continue;
+        }
+        let is_bin = message["target"]["kind"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|k| k == "bin"));
+        let same_pkg = message["manifest_path"]
+            .as_str()
+            .and_then(|p| Path::new(p).canonicalize().ok())
+            .is_some_and(|p| p == pkg_manifest);
+        if let (true, true, Some(path)) = (is_bin, same_pkg, message["executable"].as_str()) {
+            executable = Some(PathBuf::from(path));
+        }
+    }
+    let built = executable.ok_or_else(|| RunnerBuildShaError::MissingCargoExecutable {
+        bin_name: bin_name.to_string(),
+        manifest: pkg_manifest,
+    })?;
+    patchelf_named_for_pod(&built, &scratch.path().join(bin_name))
 }
 
 pub(super) fn which(name: &str) -> bool {

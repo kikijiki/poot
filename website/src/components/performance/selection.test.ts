@@ -28,6 +28,7 @@ import {
   formatPairDelta,
   fromQuery,
   hardwareBackendColumns,
+  hostRssBreakdown,
   metricStat,
   modelPointsByHardware,
   modelSize,
@@ -506,5 +507,21 @@ describe("serve-throughput points", () => {
 
   test("a metric no serve point carries has no line", () => {
     expect(serveLines(selectServePoints(served, "m1"), "decode_tok_s")).toEqual([]);
+  });
+
+  test("hostRssBreakdown surfaces private (anon) vs reclaimable (file) GiB on peak_rss_bytes bars only", () => {
+    const GIB = 1024 ** 3;
+    const pt = poot("qwen4-35b-a3b-q6", 8192, 50, 800, {
+      metrics: {
+        peak_rss_bytes: stat(21.5 * GIB),
+        rss_anon_bytes: stat(1.12 * GIB),
+        rss_file_bytes: stat(20.38 * GIB),
+        peak_vram_bytes: stat(1.0 * GIB),
+      },
+    });
+    expect(hostRssBreakdown(pt, "peak_rss_bytes")).toBe("private (anon) 1.12 GiB, reclaimable (file) 20.38 GiB");
+    expect(hostRssBreakdown(pt, "peak_vram_bytes")).toBeNull();
+    const bars = runBars([pt], "peak_rss_bytes");
+    expect(bars[0].rssBreakdown).toBe("private (anon) 1.12 GiB, reclaimable (file) 20.38 GiB");
   });
 });

@@ -190,3 +190,64 @@ test('Plan renders manifest GPU classes, assigned models, E[start], submitted pl
   assert.match(empty, /No manifest GPU classes loaded/);
   assert.match(empty, /No submitted plans yet/);
 });
+
+test('Overview and RunDetail render structured live progress, thermals, anon/file Host RSS, and rolling ETA for local and RunPod runs', () => {
+  const localRun = {
+    ...RUNS[0],
+    id: 'local-1798034400-4242',
+    pod_id: null,
+    gpu_types: 'AMD Radeon 8060S',
+    status: 'running',
+    eta_secs: 95,
+    cost_usd: 0,
+    live_progress: {
+      schema_version: 1,
+      run_id: '2026-12-23-radeon-8060s-qwen4-35b-a3b-q6-rocm-140000',
+      plan_id: 'local-1798034400-4242',
+      target: 'local' as const,
+      pid: 4242,
+      started_at_utc: '2026-12-23T14:00:00Z',
+      updated_at_utc: '2026-12-23T14:01:12Z',
+      elapsed_secs: 72,
+      eta_secs: 95,
+      phase: 'measuring',
+      phase_detail: 'request 6/20 (prompt=2048 tok)',
+      model: 'qwen4-35b-a3b-q6',
+      scenario: 'real-usage-serve',
+      framework: 'poot',
+      backend: 'rocm',
+      concurrency: 1,
+      repeat_current: 1,
+      repeat_total: 1,
+      cell_current: 1,
+      cell_total: 2,
+      step_unit: 'request',
+      step_current: 6,
+      step_total: 20,
+      current_isl: 2048,
+      thermal: {gpu_c: 61.4, gpu_limit_c: 65.0, cpu_c: 63.2, cpu_limit_c: 67.0, throttled: false},
+      latest: {
+        tok_s: 52.8,
+        ttft_ms: 284.5,
+        itl_p50_ms: 18.4,
+        vm_rss_bytes: 24 * 1024 * 1024 * 1024,
+        rss_anon_bytes: 1.2 * 1024 * 1024 * 1024,
+        rss_file_bytes: 22.8 * 1024 * 1024 * 1024,
+      },
+      contention: {cpu_foreign_pct: 1.2, contended: false, discarded_attempts: 0},
+    },
+  };
+
+  const ov = html(<Overview state={ready({runs: [localRun], pods: []})} overview={ready(OVERVIEW)} now={NOW} onOpen={noop} onRetry={noop} />);
+  assert.match(ov, /\[local\] measuring/);
+  assert.match(ov, /request 6\/20/);
+  assert.match(ov, /GPU 61\/65C/);
+  assert.match(ov, /52\.8 tok\/s/);
+  assert.match(ov, /1\.2 anon \/ 22\.8 file/);
+
+  const detail = html(<RunDetail run={localRun} pods={[]} logfiles={[]} tab="summary" sub="charts" now={NOW} onTab={noop} onSub={noop} />);
+  assert.match(detail, /Live phase &amp; telemetry \(local\)/);
+  assert.match(detail, /1\.20 GiB private anon \/ 22\.80 GiB reclaimable file/);
+  assert.match(detail, /GPU 61\.4C \/ 65C limit/);
+  assert.match(detail, /ITL p50 18\.40 ms/);
+});

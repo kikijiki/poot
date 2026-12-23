@@ -27,6 +27,63 @@ export type CapacityWait = {
   price_cap: number | null;
 };
 
+export type LiveThermalSnapshot = {
+  gpu_c?: number | null;
+  gpu_limit_c?: number | null;
+  cpu_c?: number | null;
+  cpu_limit_c?: number | null;
+  sclk_mhz?: number | null;
+  throttled?: boolean;
+};
+
+export type LiveLatestMetrics = {
+  tok_s?: number | null;
+  ttft_ms?: number | null;
+  itl_p50_ms?: number | null;
+  vm_rss_bytes?: number | null;
+  rss_anon_bytes?: number | null;
+  rss_file_bytes?: number | null;
+  vram_bytes?: number | null;
+  mem_available_bytes?: number | null;
+};
+
+export type LiveContentionSnapshot = {
+  cpu_foreign_pct?: number | null;
+  gpu_foreign?: boolean;
+  contended?: boolean;
+  discarded_attempts?: number;
+};
+
+export type LiveBenchProgress = {
+  schema_version: number;
+  run_id: string;
+  plan_id?: string | null;
+  target: 'local' | 'runpod';
+  pid?: number | null;
+  started_at_utc: string;
+  updated_at_utc: string;
+  elapsed_secs: number;
+  eta_secs?: number | null;
+  phase: string;
+  phase_detail?: string | null;
+  model?: string | null;
+  scenario?: string | null;
+  framework?: string | null;
+  backend?: string | null;
+  concurrency?: number | null;
+  repeat_current: number;
+  repeat_total: number;
+  cell_current: number;
+  cell_total: number;
+  step_unit?: string | null;
+  step_current?: number | null;
+  step_total?: number | null;
+  current_isl?: number | null;
+  thermal?: LiveThermalSnapshot;
+  latest?: LiveLatestMetrics;
+  contention?: LiveContentionSnapshot;
+};
+
 export type RunView = {
   id: string;
   // `sweep` (a benchmark run) or `exec` (a command on a pod: a log, never result sets).
@@ -49,7 +106,7 @@ export type RunView = {
   // Sets gathered of the sets the sweep will gather (repeats x models); sweeps only.
   sets_done?: number;
   sets_total?: number;
-  // Seconds left, extrapolated from the sets gathered; only while the run has not ended and has a rate.
+  // Seconds left, extrapolated from the sets gathered or live sub-cell progress.
   eta_secs?: number | null;
   wait?: CapacityWait | null;
   // Its pod's accrued cost, estimated as price x lifetime.
@@ -58,6 +115,8 @@ export type RunView = {
   outcome?: Outcome | null;
   // The harness's latest progress line, while the run has not ended.
   progress?: string | null;
+  // Structured live phase, thermals, RSS, throughput, contention, and rolling ETA (`progress.json`).
+  live_progress?: LiveBenchProgress | null;
 };
 
 // A pod (worker), spec 030: its lifecycle is independent of runs.

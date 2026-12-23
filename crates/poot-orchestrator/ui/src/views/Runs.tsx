@@ -1,5 +1,5 @@
 import React, {useMemo, useState} from 'react';
-import type {LogFile, Pod, RunView} from '../api';
+import type {LiveBenchProgress, LogFile, Pod, RunView} from '../api';
 import {useResults} from '../data';
 import {
   filterRuns,
@@ -126,6 +126,67 @@ function ModelTable(props: {run: RunView}) {
   );
 }
 
+const GIB = 1024 * 1024 * 1024;
+
+function LiveProgressPanel(props: {lp: LiveBenchProgress}) {
+  const {lp} = props;
+  const th = lp.thermal;
+  const lat = lp.latest;
+  const thermText = [
+    th?.gpu_c != null
+      ? `GPU ${th.gpu_c.toFixed(1)}C${th.gpu_limit_c != null ? ` / ${th.gpu_limit_c.toFixed(0)}C limit` : ''}`
+      : null,
+    th?.cpu_c != null
+      ? `CPU ${th.cpu_c.toFixed(1)}C${th.cpu_limit_c != null ? ` / ${th.cpu_limit_c.toFixed(0)}C limit` : ''}`
+      : null,
+    th?.throttled ? 'THROTTLED' : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const rssText =
+    lat?.vm_rss_bytes != null
+      ? lat.rss_anon_bytes != null && lat.rss_file_bytes != null
+        ? `${(lat.vm_rss_bytes / GIB).toFixed(2)} GiB (${(lat.rss_anon_bytes / GIB).toFixed(2)} GiB private anon / ${(lat.rss_file_bytes / GIB).toFixed(2)} GiB reclaimable file)`
+        : `${(lat.vm_rss_bytes / GIB).toFixed(2)} GiB`
+      : null;
+  const metricsText = [
+    lat?.tok_s != null ? `${lat.tok_s.toFixed(2)} tok/s` : null,
+    lat?.ttft_ms != null ? `TTFT ${lat.ttft_ms.toFixed(1)} ms` : null,
+    lat?.itl_p50_ms != null ? `ITL p50 ${lat.itl_p50_ms.toFixed(2)} ms` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  return (
+    <div className="live-progress stack">
+      <h3>Live phase &amp; telemetry ({lp.target})</h3>
+      {lp.step_current != null && lp.step_total != null && lp.step_total > 0 ? (
+        <ProgressBar
+          done={lp.step_current}
+          total={lp.step_total}
+          label={`${lp.phase}: ${lp.step_unit ?? 'step'} ${lp.step_current}/${lp.step_total} (repeat ${lp.repeat_current}/${lp.repeat_total})`}
+        />
+      ) : null}
+      <Facts
+        items={[
+          ['Phase', `${lp.phase}${lp.phase_detail ? ` (${lp.phase_detail})` : ''}`],
+          ['Cell', [lp.model, lp.scenario, lp.framework, lp.backend, lp.concurrency ? `c=${lp.concurrency}` : null].filter(Boolean).join(' · ') || null],
+          ['Repeat / Cell', `repeat ${lp.repeat_current}/${lp.repeat_total} · cell ${lp.cell_current}/${lp.cell_total}`],
+          ['Thermals', thermText || null],
+          ['Latest throughput / latency', metricsText || null],
+          ['Host memory (VmRSS)', rssText],
+          ['Rolling ETA', lp.eta_secs != null ? `~${formatDuration(Math.round(lp.eta_secs))}` : null],
+          [
+            'Contention',
+            lp.contention?.contended
+              ? `contended (foreign CPU ${lp.contention.cpu_foreign_pct?.toFixed(1) ?? '?'}%)`
+              : 'quiet',
+          ],
+        ]}
+      />
+    </div>
+  );
+}
+
 function Summary(props: {run: RunView; pods: Pod[]; now: number}) {
   const {run, pods, now} = props;
   const pod = pods.find((p) => p.id === run.pod_id);
@@ -168,6 +229,7 @@ function Summary(props: {run: RunView; pods: Pod[]; now: number}) {
           ['Repeats', run.has_sets ? String(run.repeats) : null],
         ]}
       />
+      {run.live_progress ? <LiveProgressPanel lp={run.live_progress} /> : null}
       {progress ? <ProgressBar done={progress.done} total={progress.total} label={`${progress.done} of ${progress.total} sets gathered`} /> : null}
       {run.progress ? <p className="progress muted mono">{run.progress}</p> : null}
       {run.models.length > 0 ? <ModelTable run={run} /> : null}

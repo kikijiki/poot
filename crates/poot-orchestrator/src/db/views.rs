@@ -131,7 +131,18 @@ impl Db {
                 .map(|p| p.scenario.clone())
                 .or(exec_cmd)
                 .unwrap_or_default(),
-            gpu_types: class.map(|c| c.gpu_types.join(",")).unwrap_or_default(),
+            gpu_types: class.map(|c| c.gpu_types.join(",")).unwrap_or_else(|| {
+                if first.class_id == "local" {
+                    first
+                        .host_identity
+                        .as_ref()
+                        .map(|h| h.gpu_name.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Local host GPU".to_string())
+                } else {
+                    String::new()
+                }
+            }),
             image: class.map(|c| c.image.clone()).unwrap_or_default(),
             status: plan_status(&jobs, backoff_waiting),
             job_ids: jobs.iter().map(|job| job.id.clone()).collect(),

@@ -721,8 +721,8 @@ def _validate_curve_aggregates(curve):
 # ----------------------------------------------------------------------------------------------------------------
 # serve: aggregate throughput of an engine's server under N concurrent streaming requests
 # ----------------------------------------------------------------------------------------------------------------
-def _serve_request_errors(request, prefix, prompt_tokens, output_tokens):
-    """One timed request as the load client saw it: it succeeded, with exactly the requested lengths, and its
+def _serve_request_errors(request, prefix, prompt_tokens, output_tokens, prompt_lengths=None):
+    """One timed request as the load client saw it: it succeeded, with the requested lengths, and its
     first-token and finish times are ordered. A failed request is not judged here (it is counted)."""
     errors = []
     ttft, e2e = request.get("ttft_ms"), request.get("e2e_ms")
@@ -733,8 +733,17 @@ def _serve_request_errors(request, prefix, prompt_tokens, output_tokens):
         errors.append(f"{prefix}e2e_ms must be greater than ttft_ms")
     if request.get("tokens") != output_tokens:
         errors.append(f"{prefix}generated {request.get('tokens')!r} tokens, expected {output_tokens}")
-    if request.get("prompt_tokens") != prompt_tokens:
-        errors.append(f"{prefix}prompt was {request.get('prompt_tokens')!r} tokens, expected {prompt_tokens}")
+    p_toks = request.get("prompt_tokens")
+    if prompt_lengths:
+        max_allowed = max(prompt_lengths)
+        if not (_is_int(p_toks) and 1 <= p_toks <= max_allowed):
+            errors.append(f"{prefix}prompt was {p_toks!r} tokens, expected between 1 and {max_allowed}")
+    elif p_toks != prompt_tokens:
+        errors.append(f"{prefix}prompt was {p_toks!r} tokens, expected {prompt_tokens}")
+    if "itl_ms" in request:
+        itls = request["itl_ms"]
+        if not isinstance(itls, list) or any(not (_is_finite_number(g) and g >= 0) for g in itls):
+            errors.append(f"{prefix}itl_ms must be an array of finite nonnegative numbers")
     return errors
 
 
@@ -771,12 +780,15 @@ def _validate_serve_result(result, scenario, framework):
         got = len(requests) if isinstance(requests, list) else requests
         errors.append(f"requests must hold the {wanted} timed requests; got {got!r}")
         return errors, None
+    prompt_lengths = scenario.get("prompt_lengths") or None
     failed, good = [], []
     for index, request in enumerate(requests):
         if not isinstance(request, dict) or not isinstance(request.get("ok"), bool):
             errors.append(f"requests[{index}] must be an object with a boolean ok")
         elif request["ok"]:
-            problems = _serve_request_errors(request, f"requests[{index}].", prompt_tokens, output_tokens)
+            problems = _serve_request_errors(
+                request, f"requests[{index}].", prompt_tokens, output_tokens, prompt_lengths=prompt_lengths
+            )
             (errors.extend(problems) if problems else good.append(request))
         else:
             failed.append(request.get("error") or "no error stated")
@@ -789,7 +801,8 @@ def _validate_serve_result(result, scenario, framework):
     if not all(_is_finite_positive_number(t) for t in tpots):
         return ["every request's time per output token must be a finite positive number"], None
     total = sum(r["tokens"] for r in good)
-    return [], {
+    all_itls = [gap for r in good for gap in (r.get("itl_ms") or [])]
+    agg = {
         "concurrency": concurrency,
         "requests": wanted,
         "failed_requests": 0,
@@ -799,3 +812,11 @@ def _validate_serve_result(result, scenario, framework):
         "tpot_ms": _summary(tpots),
         "e2e_ms": _summary([r["e2e_ms"] for r in good]),
     }
+    if all_itls:
+        agg["itl_ms"] = _summary(all_itls)
+    if scenario.get("corpus"):
+        agg["corpus"] = scenario["corpus"]
+    if prompt_lengths:
+        agg["prompt_tokens_min"] = min(r["prompt_tokens"] for r in good)
+        agg["prompt_tokens_max"] = max(r["prompt_tokens"] for r in good)
+    return [], agg

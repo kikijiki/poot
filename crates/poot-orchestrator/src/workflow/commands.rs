@@ -145,6 +145,16 @@ pub(crate) fn cmd_status(db: &Db, state_db: &str) -> Result<()> {
 }
 
 pub(crate) fn write_status(db: &Db, state_db: &str, out: &mut impl std::io::Write) -> Result<()> {
+    let results_opt = super::results_dir().ok();
+    write_status_with_results(db, state_db, results_opt.as_deref(), out)
+}
+
+pub(crate) fn write_status_with_results(
+    db: &Db,
+    state_db: &str,
+    results: Option<&std::path::Path>,
+    out: &mut impl std::io::Write,
+) -> Result<()> {
     let state_id = db.state_id()?;
     let pod_prefix = db.pod_owner_prefix()?;
     let attempts = db.recent_attempts(10)?;
@@ -152,6 +162,19 @@ pub(crate) fn write_status(db: &Db, state_db: &str, out: &mut impl std::io::Writ
     let leader = db.scheduler_leader()?;
     let active_jobs = db.active_jobs()?;
     let active_leases = db.active_leases()?;
+    let known_ids: Vec<String> = active_jobs
+        .iter()
+        .flat_map(|j| [j.id.clone(), j.plan_id.clone()])
+        .collect();
+    let standalone_local = results
+        .map(|r| {
+            crate::progress::discover_active_local(
+                r,
+                &known_ids,
+                crate::progress::is_local_pid_alive,
+            )
+        })
+        .unwrap_or_default();
     let write_result = (|| -> std::io::Result<()> {
         // Print the resolved DB path, state id, and pod prefix so a split-state bug or foreign pod is visible.
         writeln!(out, "state db: {state_db}")?;
@@ -180,6 +203,26 @@ pub(crate) fn write_status(db: &Db, state_db: &str, out: &mut impl std::io::Writ
                 job.repeats_gathered,
                 job.repeats,
                 job.attempts_charged,
+            )?;
+            if let Some(res_dir) = results {
+                let live = crate::progress::read_progress_json(res_dir, &job.id)
+                    .or_else(|| crate::progress::read_progress_json(res_dir, &job.plan_id));
+                if let Some(prog) = live {
+                    writeln!(out, "  live: {}", prog.summary_line())?;
+                } else if let Some(txt) = crate::gather::read_progress(res_dir, &job.id)
+                    .or_else(|| crate::gather::read_progress(res_dir, &job.plan_id))
+                {
+                    writeln!(out, "  live: {txt}")?;
+                }
+            }
+        }
+        for prog in &standalone_local {
+            writeln!(
+                out,
+                "local {}  pid={}  {}",
+                prog.run_id,
+                prog.pid.map_or_else(|| "-".to_string(), |p| p.to_string()),
+                prog.summary_line()
             )?;
         }
         for attempt in &attempts {

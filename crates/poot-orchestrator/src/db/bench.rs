@@ -62,6 +62,18 @@ pub(crate) struct BenchJobPayload {
     /// `--extend-set`: the job adds repeats to sets measured elsewhere, so a host of another identity is refused.
     #[serde(default)]
     pub(crate) extend_set: bool,
+    /// Optional explicit poot backend override (`ptx`, `rocm`, `vulkan`, `wgpu`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) backend: Option<String>,
+    /// Optional framework filter (`poot`, `llamacpp`, `vllm`, or comma-separated list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) framework: Option<String>,
+    /// Optional single concurrency level filter for serving scenarios.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) concurrency: Option<u32>,
+    /// True when the scenario is a persistent-server scenario executed directly by `/root/poot-orchestrator bench-worker` on the pod (zero Python runner scripts).
+    #[serde(default)]
+    pub(crate) native_serve: bool,
 
     /// The lease the progress below belongs to; a new lease starts the attempt over.
     #[serde(default)]
@@ -156,6 +168,27 @@ impl BenchJobPayload {
 impl PoolJob {
     pub(crate) fn bench_payload(&self) -> Result<BenchJobPayload> {
         Ok(serde_json::from_str(&self.payload_json)?)
+    }
+}
+
+impl Db {
+    /// Update `repeats_gathered` and `set_id` for a local workstation benchmark job (`class_id = "local"`).
+    pub(crate) fn record_local_job_sets(
+        &self,
+        job_id: &str,
+        set_id: Option<&str>,
+        repeats_gathered: u32,
+        now: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs
+             SET repeats_gathered = ?2,
+                 set_id = COALESCE(?3, set_id),
+                 updated_at = ?4
+             WHERE id = ?1",
+            params![job_id, repeats_gathered, set_id, now],
+        )?;
+        Ok(())
     }
 }
 

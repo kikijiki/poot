@@ -671,6 +671,10 @@ impl Scheduler<'_> {
         let scenario = ctx.payload.scenario.clone();
         let run_id = ctx.stem.clone();
         let repeats = ctx.job.repeats;
+        let backend = ctx.payload.backend.clone();
+        let framework = ctx.payload.framework.clone();
+        let concurrency = ctx.payload.concurrency;
+        let native_serve = ctx.payload.native_serve;
         let spec = SweepSpec {
             models_root: &models_root,
             image_digest: &image_digest,
@@ -680,6 +684,10 @@ impl Scheduler<'_> {
             repeats,
             skip_repeats: &skip,
             log_file: &log_file,
+            backend: backend.as_deref(),
+            framework: framework.as_deref(),
+            concurrency,
+            native_serve,
         };
         pod_op!(
             self,
@@ -899,7 +907,12 @@ impl Scheduler<'_> {
                 Err(e) => Err(anyhow!(e)),
             }
         };
-        if let Err(e) = gather::partial::mirror_partials(read, &ctx.results, &ctx.dirs) {
+        if let Err(e) = gather::partial::mirror_partials_for_job(
+            read,
+            &ctx.results,
+            &ctx.dirs,
+            Some(&ctx.job.id),
+        ) {
             log(format!("  live results paused: {}", format_error_chain(&e)));
         }
     }

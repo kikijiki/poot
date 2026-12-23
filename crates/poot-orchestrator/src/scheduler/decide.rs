@@ -405,6 +405,9 @@ pub(crate) fn decide(
     //    `pod.boot_deadline_at`) or ready in `Idle` to grant the lease on this tick.
     let mut expired_job_ids: HashSet<&str> = HashSet::new();
     for job in &world.jobs {
+        if job.class_id == "local" {
+            continue;
+        }
         if matches!(job.state, JobState::Queued | JobState::Blocked)
             && let Some(give_up_at) = job.give_up_at
             && now_s >= give_up_at
@@ -421,9 +424,12 @@ pub(crate) fn decide(
         }
     }
 
-    // Helper: queued jobs per class (excluding those just cancelled for give-up).
+    // Helper: queued jobs per class (excluding local workstation jobs and those just cancelled for give-up).
     let mut queued_by_class: HashMap<&str, Vec<&PoolJob>> = HashMap::new();
     for job in &world.jobs {
+        if job.class_id == "local" {
+            continue;
+        }
         if job.state == JobState::Queued && !expired_job_ids.contains(job.id.as_str()) {
             queued_by_class
                 .entry(job.class_id.as_str())
@@ -1443,6 +1449,49 @@ mod tests {
             terminated(&actions).as_deref(),
             Some("halt --now"),
             "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn local_class_jobs_never_trigger_pod_creation_or_cloud_leases() {
+        let t0 = 1_800_000_000;
+        let mut local_job = sample_job("local-100-0", JobKind::Bench, t0, 3600);
+        local_job.class_id = "local".to_string();
+        local_job.give_up_at = Some(t0 - 10);
+
+        let mut classes = HashMap::new();
+        classes.insert("local".to_string(), sample_class());
+
+        let mut idle_local_pod = sample_pod(PoolPodState::Idle, t0 - 120);
+        idle_local_pod.class_id = "local".to_string();
+        let mut obs = HashMap::new();
+        obs.insert(
+            idle_local_pod.id.clone(),
+            ObservedPod {
+                status: PodStatus::Running,
+            },
+        );
+
+        let world = WorldSnapshot {
+            halts: vec![],
+            open_intents: vec![],
+            classes,
+            pods: vec![idle_local_pod],
+            leases: vec![],
+            jobs: vec![local_job],
+            operations: vec![],
+            backoffs: HashMap::new(),
+            observed_pods: Some(obs),
+            list_failing_since: None,
+        };
+        let actions = decide(
+            &world,
+            &SchedulerPolicy::default(),
+            Timestamp::from_secs(t0),
+        );
+        assert!(
+            actions.is_empty(),
+            "local workstation jobs must be completely ignored by cloud pool scheduler: {actions:?}"
         );
     }
 }

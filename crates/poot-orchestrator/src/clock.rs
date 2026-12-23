@@ -77,6 +77,10 @@ pub(crate) trait Clock {
     fn now(&self) -> Timestamp;
     /// Monotonic elapsed tick since this clock started (milliseconds).
     fn monotonic(&self) -> Tick;
+    /// Monotonic elapsed microseconds since this clock started.
+    fn monotonic_micros(&self) -> u64 {
+        self.monotonic().as_millis().saturating_mul(1000)
+    }
     /// Wait until `target` (or, for `SimClock`, `min(target, next_world_event)`).
     fn sleep_until(&self, target: Tick);
 
@@ -132,6 +136,10 @@ impl Clock for SystemClock {
 
     fn monotonic(&self) -> Tick {
         Tick::from_millis(u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
+    fn monotonic_micros(&self) -> u64 {
+        u64::try_from(self.0.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 
     #[expect(

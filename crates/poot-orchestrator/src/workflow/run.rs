@@ -31,7 +31,8 @@ use crate::scheduler::decide::{
 };
 
 use super::{
-    Scratch, build_poot_runner, expand_tilde, patchelf_for_pod, repo_root, runpod_api_key, sh,
+    Scratch, build_poot_runner, build_workspace_pod_binary, expand_tilde, patchelf_for_pod,
+    patchelf_named_for_pod, repo_root, runpod_api_key, sh,
 };
 
 /// How often `run` polls SQLite and the job logs while following a submitted plan.
@@ -295,6 +296,9 @@ pub(crate) struct SameRequest {
     pub(crate) class_id: String,
     pub(crate) max_price_per_hour: Option<f64>,
     pub(crate) scenario: String,
+    pub(crate) backend: Option<String>,
+    pub(crate) framework: Option<String>,
+    pub(crate) concurrency: Option<u32>,
     /// `<git-ref>=<short sha>`, the payload's recorded ref.
     pub(crate) git_ref: String,
     pub(crate) results_dir: String,
@@ -318,6 +322,9 @@ impl SameRequest {
             return false;
         };
         payload.scenario == self.scenario
+            && payload.backend == self.backend
+            && payload.framework == self.framework
+            && payload.concurrency == self.concurrency
             && payload.git_ref == self.git_ref
             && payload.results_dir == self.results_dir
             && payload.models_root == self.models_root
@@ -513,6 +520,9 @@ pub(crate) fn plan_file_unfinished_refusal(
             max_price_per_hour: price_by_class.get(class_id.as_str()).copied(),
             class_id,
             scenario,
+            backend: None,
+            framework: None,
+            concurrency: None,
             git_ref: ctx.recorded_git_ref.to_string(),
             results_dir: results_dir_str.clone(),
             models_root: ctx.models_root.to_string(),
@@ -706,6 +716,9 @@ pub(crate) fn cmd_run(db: Db, a: RunArgs) -> Result<()> {
         class_id: class_id.clone(),
         max_price_per_hour: a.max_price_per_hour,
         scenario: a.scenario.clone(),
+        backend: a.backend.clone(),
+        framework: a.framework.clone(),
+        concurrency: a.concurrency,
         git_ref: format!("{}={sha}", a.git_ref),
         results_dir: results_dir.clone(),
         models_root: models_root.to_string(),
@@ -718,25 +731,71 @@ pub(crate) fn cmd_run(db: Db, a: RunArgs) -> Result<()> {
         bail!("{refusal}");
     }
 
-    // Build the poot runner locally, always (cheap; a resume picks up local fixes).
+    let is_native_serve =
+        crate::serve_bench::runner::is_serve_scenario_in_manifest(&manifest_path, &a.scenario)?;
+
     let scratch = Scratch::new("run")?;
-    let poot_bin = match &a.poot_bin {
-        // patchelf a prebuilt binary too: a nix-built one would fail execve on the pod (missing nix loader).
-        Some(p) => patchelf_for_pod(Path::new(p), &scratch)?,
-        None => build_poot_runner(&a.git_ref, &sha, &scratch)?,
+    let (poot_bin, pod_serve_uploads) = if is_native_serve {
+        let serve_override = a.poot_serve_bin.as_deref().or(a.poot_bin.as_deref());
+        let serve_bin = match serve_override {
+            Some(p) => patchelf_named_for_pod(Path::new(p), &scratch.path().join("poot-serve"))?,
+            None => {
+                build_workspace_pod_binary("poot-serve", "poot-serve", &a.git_ref, &sha, &scratch)?
+            }
+        };
+        let orch_bin = build_workspace_pod_binary(
+            "poot-orchestrator",
+            "poot-orchestrator",
+            &a.git_ref,
+            &sha,
+            &scratch,
+        )?;
+        log(format!(
+            "poot-serve: {} | poot-orchestrator worker: {} (ref {} = {sha})",
+            serve_bin.display(),
+            orch_bin.display(),
+            a.git_ref
+        ));
+        let (serve_sha, serve_bytes) = sha256_file(&serve_bin)?;
+        let (orch_sha, orch_bytes) = sha256_file(&orch_bin)?;
+        let extra = vec![
+            UploadSpec {
+                local_path: serve_bin.to_string_lossy().into_owned(),
+                remote_path: "/root/poot-serve".to_string(),
+                sha256: serve_sha,
+                bytes: serve_bytes,
+                patchelf: false,
+            },
+            UploadSpec {
+                local_path: orch_bin.to_string_lossy().into_owned(),
+                remote_path: "/root/poot-orchestrator".to_string(),
+                sha256: orch_sha,
+                bytes: orch_bytes,
+                patchelf: false,
+            },
+        ];
+        // Also populate `PodTools::IMAGE.runner` with `serve_bin` so `PrepareBench`'s SHA-256 check validates the measured server binary!
+        (serve_bin, extra)
+    } else {
+        let bin = match &a.poot_bin {
+            // patchelf a prebuilt binary too: a nix-built one would fail execve on the pod (missing nix loader).
+            Some(p) => patchelf_for_pod(Path::new(p), &scratch)?,
+            None => build_poot_runner(&a.git_ref, &sha, &scratch)?,
+        };
+        log(format!(
+            "poot runner: {} (ref {} = {sha})",
+            bin.display(),
+            a.git_ref
+        ));
+        (bin, Vec::new())
     };
-    log(format!(
-        "poot runner: {} (ref {} = {sha})",
-        poot_bin.display(),
-        a.git_ref
-    ));
 
     if a.dry_run {
         log("--dry-run: built + validated; not touching RunPod. Done.");
         return Ok(());
     }
 
-    // Everything local the scheduler uploads when it leases a job: the runner, the harness bundle and the
+    // Everything local the scheduler uploads when it leases a job: the runner (and serve binaries), the harness bundle and the
     // (vouched) HF token.
     let bundle = harness_bundle(&repo, scratch.path())?;
     let (runner_sha, runner_bytes) = sha256_file(&poot_bin)?;
@@ -757,6 +816,7 @@ pub(crate) fn cmd_run(db: Db, a: RunArgs) -> Result<()> {
             patchelf: false,
         },
     ];
+    uploads.extend(pod_serve_uploads);
     if let Some(token) = hf_token_upload()? {
         uploads.push(token);
     }
@@ -818,6 +878,10 @@ pub(crate) fn cmd_run(db: Db, a: RunArgs) -> Result<()> {
                 .to_string_lossy()
                 .into_owned(),
             extend_set: a.extend_set.is_some(),
+            backend: a.backend.clone(),
+            framework: a.framework.clone(),
+            concurrency: a.concurrency,
+            native_serve: is_native_serve,
             ..BenchJobPayload::default()
         };
         let job = PoolJob {

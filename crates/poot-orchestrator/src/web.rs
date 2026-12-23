@@ -411,7 +411,22 @@ fn state_json_with_manifest(
             }
         }
         if active {
-            if let Some(line) = crate::gather::read_progress(results, &id) {
+            let live_prog = crate::progress::read_progress_json(results, &id).or_else(|| {
+                view.job_ids
+                    .iter()
+                    .find_map(|jid| crate::progress::read_progress_json(results, jid))
+            });
+            if let Some(prog) = live_prog {
+                if let Some(eta) = prog.eta_secs {
+                    run["eta_secs"] = (eta.round() as i64).into();
+                }
+                run["progress"] = prog.summary_line().into();
+                run["live_progress"] = serde_json::to_value(&prog)?;
+            } else if let Some(line) = crate::gather::read_progress(results, &id).or_else(|| {
+                view.job_ids
+                    .iter()
+                    .find_map(|jid| crate::gather::read_progress(results, jid))
+            }) {
                 run["progress"] = line.into();
             }
         } else if matches!(status.split(' ').next(), Some("done" | "incomplete:")) {
@@ -422,6 +437,59 @@ fn state_json_with_manifest(
                 .flat_map(|s| s.rows)
                 .collect();
             run["outcome"] = outcome(&rows).into();
+        }
+    }
+    if let Some(results) = results
+        && let Some(runs_arr) = runs.as_array_mut()
+    {
+        let known_ids: Vec<String> = views
+            .iter()
+            .flat_map(|v| {
+                let mut ids = vec![v.id.clone()];
+                ids.extend(v.job_ids.iter().cloned());
+                ids
+            })
+            .collect();
+        let standalone = crate::progress::discover_active_local(
+            results,
+            &known_ids,
+            crate::progress::is_local_pid_alive,
+        );
+        for prog in standalone {
+            let model_name = prog.model.clone().unwrap_or_else(|| "local".into());
+            runs_arr.insert(
+                0,
+                serde_json::json!({
+                    "id": format!("local-{}", prog.run_id),
+                    "kind": "sweep",
+                    "created_at": prog.started_at_utc,
+                    "updated_at": prog.updated_at_utc,
+                    "git_ref": "local",
+                    "scenario": prog.scenario.clone().unwrap_or_else(|| "bench".into()),
+                    "gpu_types": "Local host GPU",
+                    "image": "",
+                    "status": format!("running ({})", prog.phase.as_str()),
+                    "job_ids": [],
+                    "pod_id": serde_json::Value::Null,
+                    "ssh_host": serde_json::Value::Null,
+                    "ssh_port": serde_json::Value::Null,
+                    "repeats": prog.repeat_total,
+                    "models": [{
+                        "model": model_name,
+                        "setup_done": true,
+                        "sweep_done": false,
+                        "gathered": false,
+                        "pod_run_id": prog.run_id,
+                    }],
+                    "has_sets": true,
+                    "sets_done": prog.repeat_current.saturating_sub(1),
+                    "sets_total": prog.repeat_total,
+                    "eta_secs": prog.eta_secs.map(|s| s.round() as i64),
+                    "cost_usd": 0.0,
+                    "progress": prog.summary_line(),
+                    "live_progress": prog,
+                }),
+            );
         }
     }
     let pods: Vec<_> = checked

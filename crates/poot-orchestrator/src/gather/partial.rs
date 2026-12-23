@@ -15,6 +15,7 @@ pub(crate) const PARTIAL_SUFFIX: &str = ".partial";
 /// Frame markers of [`mirror_command`]'s output, each on a line of its own.
 const BEGIN: &str = "@@poot-partial ";
 const ENV: &str = "@@poot-env";
+const PROGRESS: &str = "@@poot-progress";
 const END: &str = "@@poot-end";
 
 /// The in-progress rows of one set as the pod has them.
@@ -23,15 +24,19 @@ struct PodPartial {
     dir: String,
     rows: Vec<String>,
     env: Option<String>,
+    progress: Option<String>,
 }
 
-/// The shell command that prints, for each of `dirs` that has rows, its `results.jsonl` and `env.json` in frames.
+/// The shell command that prints, for each of `dirs` that has rows or a live `progress.json`, its
+/// `results.jsonl`, `env.json`, and optional `progress.json` in frames.
 /// Each marker is preceded by a newline, so a file without a final newline cannot swallow it.
 pub(crate) fn mirror_command(root: &str, dirs: &[String]) -> String {
     format!(
-        "for d in {}; do f={root}/\"$d\"; [ -s \"$f\"/results.jsonl ] || continue; \
-         printf '\\n{BEGIN}%s\\n' \"$d\"; cat \"$f\"/results.jsonl; printf '\\n{ENV}\\n'; \
-         cat \"$f\"/env.json 2>/dev/null; printf '\\n{END}\\n'; done",
+        "for d in {}; do f={root}/\"$d\"; [ -s \"$f\"/results.jsonl ] || [ -s \"$f\"/progress.json ] || continue; \
+         printf '\\n{BEGIN}%s\\n' \"$d\"; cat \"$f\"/results.jsonl 2>/dev/null; printf '\\n{ENV}\\n'; \
+         cat \"$f\"/env.json 2>/dev/null; \
+         if [ -s \"$f\"/progress.json ]; then printf '\\n{PROGRESS}\\n'; cat \"$f\"/progress.json 2>/dev/null; fi; \
+         printf '\\n{END}\\n'; done",
         dirs.join(" ")
     )
 }
@@ -50,37 +55,59 @@ pub(crate) fn render_frames(sets: &[(String, Vec<String>, Option<String>)]) -> S
 }
 
 /// Parse [`mirror_command`]'s output. A row is kept only if it is a whole JSON line, so a cell the pod is writing
-/// right now cannot leave a torn row; an `env.json` is kept only if it parses.
+/// right now cannot leave a torn row; an `env.json` or `progress.json` is kept only if it parses.
 fn parse_frames(stdout: &str) -> Vec<PodPartial> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Rows,
+        Env,
+        Progress,
+    }
     let mut sets = Vec::new();
     let mut current: Option<PodPartial> = None;
     let mut env = String::new();
-    let mut in_env = false;
+    let mut progress = String::new();
+    let mut section = Section::Rows;
     for line in stdout.lines() {
         if let Some(dir) = line.strip_prefix(BEGIN) {
             current = Some(PodPartial {
                 dir: dir.trim().to_string(),
                 rows: Vec::new(),
                 env: None,
+                progress: None,
             });
             env.clear();
-            in_env = false;
+            progress.clear();
+            section = Section::Rows;
         } else if line == ENV {
-            in_env = true;
+            section = Section::Env;
+        } else if line == PROGRESS {
+            section = Section::Progress;
         } else if line == END {
             if let Some(mut set) = current.take() {
                 set.env = serde_json::from_str::<serde_json::Value>(&env)
                     .ok()
                     .map(|_| env.clone());
+                set.progress = crate::progress::parse_progress_json(&progress)
+                    .and_then(|p| serde_json::to_string_pretty(&p).ok());
                 sets.push(set);
             }
-            in_env = false;
+            section = Section::Rows;
         } else if let Some(set) = current.as_mut() {
-            if in_env {
-                env.push_str(line);
-                env.push('\n');
-            } else if serde_json::from_str::<serde_json::Value>(line).is_ok() {
-                set.rows.push(line.to_string());
+            match section {
+                Section::Env => {
+                    env.push_str(line);
+                    env.push('\n');
+                }
+                Section::Progress => {
+                    progress.push_str(line);
+                    progress.push('\n');
+                }
+                Section::Rows => {
+                    if serde_json::from_str::<serde_json::Value>(line).is_ok() {
+                        set.rows.push(line.to_string());
+                    }
+                }
             }
         }
     }
@@ -107,13 +134,13 @@ pub(crate) fn clear_partial(results: &Path, pod_dir: &str, gpu: Option<&str>) ->
     Ok(())
 }
 
-/// Mirror the rows so far of every one of `dirs` that is not complete locally into its `.partial` directory,
-/// replacing the earlier copy, and drop the mirror of a set that is complete here. `read_frames` asks the pod for
-/// the frames of the sets still open ([`mirror_command`]'s output). Returns the sets mirrored.
-pub(crate) fn mirror_partials<E>(
+/// Mirror open sets and, when `job_id` is supplied, persist the latest non-terminal `progress.json` mirrored off
+/// the pod into the orchestrator's structured progress sidecar (`progress/<job_id>.json` and `.txt`).
+pub(crate) fn mirror_partials_for_job<E>(
     read_frames: impl FnOnce(&[String]) -> std::result::Result<String, E>,
     results: &Path,
     dirs: &[String],
+    job_id: Option<&str>,
 ) -> GatherResult<Vec<String>>
 where
     E: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -141,8 +168,27 @@ where
     let frames =
         read_frames(&open).map_err(|error| GatherError::ReadPartialFrames(error.into()))?;
     let mut mirrored = Vec::new();
+    let mut latest_progress: Option<crate::progress::LiveBenchProgress> = None;
     for set in parse_frames(&frames) {
-        if !open.contains(&set.dir) || set.rows.is_empty() {
+        if !open.contains(&set.dir) {
+            continue;
+        }
+        if let Some(raw_prog) = &set.progress
+            && let Some(mut prog) = crate::progress::parse_progress_json(raw_prog)
+        {
+            prog.target = crate::progress::BenchTarget::Runpod;
+            if let Some(jid) = job_id {
+                prog.plan_id = Some(jid.to_string());
+            }
+            let replace = match &latest_progress {
+                None => true,
+                Some(prev) => prog.updated_at_utc >= prev.updated_at_utc,
+            };
+            if replace {
+                latest_progress = Some(prog);
+            }
+        }
+        if set.rows.is_empty() {
             continue;
         }
         let gpu = set.env.as_deref().and_then(|env| {
@@ -157,6 +203,10 @@ where
         let dir = partial_dir(results, &set.dir, gpu.as_deref())?;
         write_replacing(&dir, &set)?;
         mirrored.push(set.dir);
+    }
+    if let (Some(jid), Some(prog)) = (job_id, latest_progress) {
+        let _ = prog.write_for_run(results, None, jid);
+        let _ = write_progress(results, jid, &prog.summary_line());
     }
     Ok(mirrored)
 }
@@ -294,7 +344,56 @@ mod tests {
                     "{\"status\":\"error\"}".into()
                 ],
                 env: Some("{\"gpu_name\":\"X\"}\n".into()),
+                progress: None,
             }]
         );
+    }
+
+    #[test]
+    fn mirror_command_captures_live_progress_json_even_before_first_result_row() {
+        let root =
+            std::env::temp_dir().join(format!("poot-mirror-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pod_dir = "run-1792632197-3202502-qwen3-0.6b-r1";
+        std::fs::create_dir_all(root.join(pod_dir)).unwrap();
+        let mut p = crate::progress::LiveBenchProgress::new(
+            pod_dir,
+            Some("plan-pod-1".into()),
+            crate::progress::BenchTarget::Runpod,
+            "2026-12-23T14:05:00Z".into(),
+            3,
+            1,
+        );
+        p.phase = crate::progress::BenchPhase::Measuring;
+        p.step_unit = Some("request".into());
+        p.step_current = Some(2);
+        p.step_total = Some(8);
+        p.eta_secs = Some(36.0);
+        p.write_atomic(&root.join(pod_dir).join("progress.json"))
+            .unwrap();
+
+        let dirs = [pod_dir.to_string()];
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(mirror_command(root.to_str().unwrap(), &dirs))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let results_local = root.join("local-results");
+        std::fs::create_dir_all(&results_local).unwrap();
+        let mirrored = mirror_partials_for_job(
+            |_| Ok::<String, std::io::Error>(stdout),
+            &results_local,
+            &dirs,
+            Some("plan-pod-1"),
+        )
+        .unwrap();
+        assert!(mirrored.is_empty());
+        let saved = crate::progress::read_progress_json(&results_local, "plan-pod-1")
+            .expect("mirrored pod progress.json");
+        assert_eq!(saved.phase, crate::progress::BenchPhase::Measuring);
+        assert_eq!(saved.step_current, Some(2));
+        assert_eq!(saved.eta_secs, Some(36.0));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

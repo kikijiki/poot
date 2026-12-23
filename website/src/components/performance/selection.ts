@@ -447,12 +447,41 @@ export function runBars(points: Point[], metric: PointMetric, allowedIds?: strin
     if (!stat) continue;
     const id = pointSeries(p);
     if (allowedIds && !allowedIds.includes(id)) continue;
-    bars.set(id, { id, label: p.series, value: stat.median, verified: p.verified, note: memoryNote(p, metric), point: p });
+    bars.set(id, {
+      id,
+      label: p.series,
+      value: stat.median,
+      verified: p.verified,
+      note: memoryNote(p, metric),
+      rssBreakdown: hostRssBreakdown(p, metric),
+      point: p,
+    });
   }
   return [...bars.values()].sort((a, b) => bySeries(a.id, b.id));
 }
 
-export type Bar = { id: string; label: string; value: number; verified: boolean; note: string | null; point: Point };
+export type Bar = {
+  id: string;
+  label: string;
+  value: number;
+  verified: boolean;
+  note: string | null;
+  rssBreakdown?: string | null;
+  point: Point;
+};
+
+// Host RSS breakdown into private anonymous allocations vs reclaimable file-backed page-cache mappings.
+export function hostRssBreakdown(p: Point, metric: PointMetric): string | null {
+  if (metric !== "peak_rss_bytes") return null;
+  const anon = p.metrics.rss_anon_bytes;
+  const file = p.metrics.rss_file_bytes;
+  if (!anon && !file) return null;
+  const unit = metricInfo("peak_rss_bytes").unit;
+  const parts: string[] = [];
+  if (anon) parts.push(`private (anon) ${num(anon.median, unit)} ${unit.suffix}`);
+  if (file) parts.push(`reclaimable (file) ${num(file.median, unit)} ${unit.suffix}`);
+  return parts.join(", ");
+}
 
 // What a memory bar measures beyond its title: a run with no usable load boundary says its peak includes the load. Null otherwise
 // and for a metric that is not memory.

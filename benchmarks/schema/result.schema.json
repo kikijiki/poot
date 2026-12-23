@@ -225,7 +225,11 @@
         "output_tok_s": { "type": "number", "exclusiveMinimum": 0 },
         "ttft_ms": { "$ref": "#/definitions/nonnegativePercentiles" },
         "tpot_ms": { "$ref": "#/definitions/positivePercentiles" },
-        "e2e_ms": { "$ref": "#/definitions/nonnegativePercentiles" }
+        "itl_ms": { "$ref": "#/definitions/nonnegativePercentiles" },
+        "e2e_ms": { "$ref": "#/definitions/nonnegativePercentiles" },
+        "corpus": { "type": "string" },
+        "prompt_tokens_min": { "type": "integer", "minimum": 1 },
+        "prompt_tokens_max": { "type": "integer", "minimum": 1 }
       }
     },
     "timing_claim": {

@@ -183,6 +183,13 @@ const FAILED_DIR: &str = "failed-results";
 
 /// The directory under `root` holding the complete set the pod calls `pod_dir`, if it is here.
 fn find_set(root: &Path, pod_dir: &str) -> Option<String> {
+    if !pod_dir.is_empty()
+        && !pod_dir.contains('/')
+        && !pod_dir.contains('\\')
+        && files_complete(&root.join(pod_dir))
+    {
+        return Some(pod_dir.to_string());
+    }
     let set = PodSet::parse(pod_dir).ok()?;
     std::fs::read_dir(root)
         .ok()?
@@ -445,10 +452,21 @@ for line in open(sys.argv[2] + "/results.jsonl"):
 
 #[cfg(test)]
 mod tests {
-    use super::partial::{PARTIAL_SUFFIX, mirror_partials, render_frames};
+    use super::partial::{PARTIAL_SUFFIX, mirror_partials_for_job, render_frames};
     use super::*;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+
+    fn mirror_partials<E>(
+        read_frames: impl FnOnce(&[String]) -> std::result::Result<String, E>,
+        results: &Path,
+        dirs: &[String],
+    ) -> GatherResult<Vec<String>>
+    where
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        mirror_partials_for_job(read_frames, results, dirs, None)
+    }
 
     const GPU: &str = "NVIDIA GeForce RTX 3090";
     /// A pod set name as the orchestrator makes it, and the name it is committed under.

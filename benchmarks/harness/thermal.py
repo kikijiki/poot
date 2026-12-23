@@ -109,7 +109,7 @@ class Gate:
     def available(self):
         return bool(self.rules)
 
-    def wait(self):
+    def wait(self, on_poll=None):
         """Poll until every sensor is at or below its start limit or `timeout_s` passed. Holds no lock and takes none.
         Returns `{"cooled", "waited_s", "polls", "reading", "hot"}`."""
         start, polls = self.now(), 0
@@ -118,6 +118,9 @@ class Gate:
             polls += 1
             hot = hot_roles(reading, self.rules)
             waited = self.now() - start
+            if on_poll is not None:
+                on_poll({"reading": reading, "rules": self.rules, "hot": hot,
+                         "waited_s": round(waited, 1), "polls": polls})
             if not hot or waited >= self.timeout_s:
                 return {"cooled": not hot, "waited_s": round(waited, 1), "polls": polls, "reading": reading, "hot": hot}
             self.sleep(self.poll_s)

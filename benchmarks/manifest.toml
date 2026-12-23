@@ -60,11 +60,10 @@ osl = 128                       # decode tokens timed at each ISL (per-token TPO
 synthetic = true                # exactly-ISL random in-vocab tokens: tokenizer-neutral + defeats prefix cache
 
 # serve-throughput (POOT-1334): a server of each engine under streaming requests at fixed concurrency. Each concurrency is
-# its own cell (`bench.cells` yields one per level; a row states its `concurrency`): `requests` timed requests of exactly
+# its own cell (`bench.cells` yields one per level; a row states its `concurrency`): `requests` timed requests of
 # `prompt_tokens` in and `output_tokens` out, issued closed-loop (a finished request is replaced at once, so `concurrency`
-# are in flight until the last is issued), after `warmup_requests` untimed ones at the same concurrency. The load client
-# is the same for every engine (benchmarks/runners/serve), so TTFT and TPOT are measured one way. An engine whose
-# server cannot take part is `unsupported`, with the reason, under `unsupported`.
+# are in flight until the last is issued), after `warmup_requests` untimed ones at the same concurrency. Driven in Rust
+# by `poot-orchestrator`, so TTFT, ITL, and TPOT are measured identically on the client SSE stream.
 [[scenario]]
 id = "serve-throughput"
 kind = "serve"
@@ -73,6 +72,22 @@ prompt_tokens = 128
 output_tokens = 128
 warmup_requests = 8
 requests = 32
+unsupported = { candle = "candle has no server: its runner is a single-stream binary", transformers = "transformers has no server that batches concurrent requests: its runner is single-stream (Hugging Face text-generation-inference is a different engine)" }
+
+# real-usage-serve (POOT-1791, Spec POOT-1792): persistent-server scenario driven natively in Rust by
+# `poot-orchestrator` (`local` and `run`) with deterministic high-entropy non-repeating prose, multi-language code,
+# and technical prompts spanning 512..8192 tokens (`real-usage-v1`), measuring client-observed TTFT p50/p99,
+# ITL p50/p99, aggregate throughput, and steady-state `RssAnon` (private) vs `RssFile` (reclaimable page cache).
+[[scenario]]
+id = "real-usage-serve"
+kind = "serve"
+corpus = "real-usage-v1"
+concurrencies = [1, 4]
+prompt_lengths = [512, 1024, 2048, 4096, 8192]
+prompt_tokens = 8192
+output_tokens = 128
+warmup_requests = 2
+requests = 20
 unsupported = { candle = "candle has no server: its runner is a single-stream binary", transformers = "transformers has no server that batches concurrent requests: its runner is single-stream (Hugging Face text-generation-inference is a different engine)" }
 
 # The large rows (Qwen4-35B-A3B) sweep two contexts: 128 and 8192 tokens.

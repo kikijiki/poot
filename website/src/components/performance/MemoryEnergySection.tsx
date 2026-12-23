@@ -61,7 +61,7 @@ export default function MemoryEnergySection(props: {
                       const color = seriesColor(b.id);
                       const pct = Math.max(2, (b.value / maxVal) * 100);
                       const valText = `${num(b.value, info.unit)} ${info.unit.suffix}`;
-                      const titleText = `${def.title} (${col.label}) -- ${b.label}: ${valText}${b.note ? ` (${b.note})` : ""}${b.verified ? "" : " [unverified]"}`;
+                      const titleText = `${def.title} (${col.label}) -- ${b.label}: ${valText}${b.rssBreakdown ? ` [${b.rssBreakdown}]` : ""}${b.note ? ` (${b.note})` : ""}${b.verified ? "" : " [unverified]"}`;
                       const isHovered = hovered?.colKey === col.key && hovered.metric === def.key && hovered.bar.id === b.id;
                       return (
                         <div
@@ -94,6 +94,7 @@ export default function MemoryEnergySection(props: {
                                 <span className={styles.tooltipLabel}>{b.label}</span>
                                 <span className={styles.tooltipValue}>{valText}</span>
                               </div>
+                              {b.rssBreakdown && <div className={styles.barPopoverSub}>{b.rssBreakdown}</div>}
                               {b.note && <div className={styles.barPopoverSub}>{b.note}</div>}
                               {!b.verified && <div className={styles.barPopoverSub}>unverified: noisy host</div>}
                             </div>

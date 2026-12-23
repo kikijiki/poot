@@ -33,10 +33,13 @@ mod clock;
 mod gather;
 mod hardware;
 mod hf;
+mod local;
 mod logging;
 mod manifest;
 mod plan;
+mod progress;
 mod scheduler;
+mod serve_bench;
 mod shell;
 mod sim;
 mod workflow;
@@ -87,8 +90,15 @@ fn run(cli: Cli) -> Result<()> {
             cli::StateCommand::Reset => cmd_state_reset(&state_db),
         };
     }
+    if let Command::ServeCell(a) = &cli.command {
+        return Ok(local::cmd_serve_cell(a)?);
+    }
+    if let Command::BenchWorker(a) = &cli.command {
+        return Ok(local::cmd_bench_worker(a)?);
+    }
     let db = Db::open(&state_db)?;
     match cli.command {
+        Command::Local(a) => Ok(local::cmd_local(&db, &a)?),
         Command::Reconcile => {
             cmd_reconcile(&db, runpod_api_key().and_then(|key| Ok(RunPod::new(key)?)))
         }
@@ -116,6 +126,9 @@ fn run(cli: Cli) -> Result<()> {
         Command::State(_) => unreachable!("`state` is dispatched before the database is opened"),
         Command::Dev(_) => unreachable!("`dev` is dispatched before the database is opened"),
         Command::Plan(_) => unreachable!("`plan` is dispatched before the database is opened"),
+        Command::ServeCell(_) | Command::BenchWorker(_) => {
+            unreachable!("worker subcommands are dispatched before the database is opened")
+        }
     }
 }
 
