@@ -35,6 +35,11 @@ const FRAGMENT_LOAD_READS: f64 = 2.0;
 /// spread over 32 lanes. The unit runs [`poot_target::FragmentConfig::fma_rate`] times the FMA rate (1 where the
 /// device does not report it: no credit).
 const FRAGMENT_MULTIPLY_FMAS: f64 = 4096.0 / FRAGMENT_LANES as f64;
+/// Fractional barrier/drain stall overhead when a single-stage `SiblingTiled` launch runs below
+/// [`poot_target::calibration::GemmLaunch::fill_workgroups_per_unit`] co-resident workgroups per CU
+/// (`1 + SINGLE_WG_BARRIER_PENALTY * (1 - co_resident / fill_wgs)`): at 1 WG/CU vs 2 WGs/CU, this
+/// charges 1.25x because all waves on the CU stall together at every K-round barrier and epilogue drain.
+const SINGLE_WG_BARRIER_PENALTY: f64 = 0.5;
 
 /// The terms of a tiling's modelled time on a device, before the device's [`CostRatios`] weigh them: one lane's
 /// issues per staged `K` value and the occupancy factor that turns them into the launch's time. Linear in the
@@ -149,6 +154,11 @@ impl ContractionCost {
     /// The modelled time of `shape` under `tiling` with an explicit total workgroup tile count `total_tiles`
     /// (used for horizontal `SiblingTiled` contractions whose column tiles sum across ragged siblings and for
     /// CU-wave-quantized fusion comparisons).
+    ///
+    /// Bounds effective per-CU lane residency by the workgroups that fit per-CU LDS
+    /// (`lds_bytes_per_compute_unit`, falling back to `lds_bytes`), quantizes `total_tiles` to whole CU waves
+    /// when `compute_units` is known, and penalizes single-WG/CU concurrency below `fill_workgroups_per_unit`
+    /// (POOT-1784 / POOT-1785).
     pub(super) fn tiled_for_tiles(
         tiling: RegisterTiling,
         shape: TiledShape,
@@ -156,10 +166,52 @@ impl ContractionCost {
         caps: &poot_target::DeviceCaps,
     ) -> f64 {
         let ratios = caps.gemm_launch().calibrated.figures().cost;
-        let lane_count = tiling.workgroup_lanes() as f64;
         let mut terms = Self::tiled_terms(tiling, shape, caps);
-        terms.occupancy = Self::fill(total_tiles as f64 * lane_count, caps);
+        terms.occupancy = Self::sibling_occupancy(tiling, total_tiles, caps);
         terms.modelled_time(ratios)
+    }
+
+    /// Effective occupancy of launching `total_tiles` single-stage workgroups of `tiling` on `caps`.
+    fn sibling_occupancy(
+        tiling: RegisterTiling,
+        total_tiles: usize,
+        caps: &poot_target::DeviceCaps,
+    ) -> f64 {
+        let launch = caps.gemm_launch();
+        let units = caps.compute_units.known().map_or(1, |u| u.max(1)) as usize;
+        let saturating_lanes = launch.saturating_lanes.max(1) as usize;
+        let fill_wgs = launch.fill_workgroups_per_unit.max(1) as usize;
+        let wg_lanes = tiling.workgroup_lanes().max(1);
+        let per_cu_lds = caps
+            .lds_bytes_per_compute_unit
+            .known()
+            .unwrap_or(u64::from(caps.lds_bytes)) as usize;
+        let wg_lds = super::tiled::lds_bytes(tiling.launch_shape(caps.lds_bytes as usize));
+        let lds_wgs_per_cu = per_cu_lds
+            .checked_div(wg_lds)
+            .map_or(usize::MAX, |wgs| wgs.max(1));
+        let resident_lanes_per_cu = lds_wgs_per_cu
+            .saturating_mul(wg_lanes)
+            .min(saturating_lanes)
+            .max(1);
+        let quantized_tiles = if caps.compute_units.known().is_some() {
+            total_tiles.div_ceil(units).saturating_mul(units)
+        } else {
+            total_tiles
+        };
+        let device_lanes = (units as f64) * (resident_lanes_per_cu as f64);
+        let base_occ = ((quantized_tiles as f64) * (wg_lanes as f64) / device_lanes).max(1.0);
+        let barrier_factor = if caps.compute_units.known().is_some() && fill_wgs > 1 {
+            let launch_wgs_per_cu = (total_tiles as f64) / (units as f64);
+            let co_resident = (lds_wgs_per_cu as f64)
+                .min(launch_wgs_per_cu)
+                .clamp(1.0, fill_wgs as f64);
+            let deficit = 1.0 - co_resident / (fill_wgs as f64);
+            1.0 + SINGLE_WG_BARRIER_PENALTY * deficit
+        } else {
+            1.0
+        };
+        base_occ * barrier_factor
     }
 
     /// The terms [`Self::tiled`] weighs for `shape` under `tiling` on `caps`.

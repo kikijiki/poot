@@ -759,3 +759,129 @@ fn sibling_tiled_honours_watchdog_budget_tile_chunking() {
         "chunks must cover all tiles"
     );
 }
+
+/// SC-002 (POOT-1784 / POOT-1785): On Strix Halo ROCm (`gfx1151`, 40 CUs, 64 KiB LDS),
+/// `SiblingTiled` selects `<= 32,768` B LDS schedules with `>= 80` workgroups (`>= 2` WGs/CU) for:
+/// - `Q8_0` `M = 1024, K = 8192, ns = [256, 4]` (Hyper-Connections `down + inject`: `64x64`, `80` WGs,
+///   `18,432` B LDS instead of `40`-WG 1-WG/CU `128x64`).
+/// - `Bf16` `M = 1024, K = 2048, ns = [512, 128]` (`64x128`, `80` WGs, `27,648` B LDS instead of
+///   `36,864` B `128x128` 1-WG/CU).
+///
+/// Mutation: ignore per-CU LDS co-residency and `fill_workgroups_per_unit` wave-fill in
+/// `ContractionCost::tiled_for_tiles`; `Q8_0` reverts to `40` WGs and `Bf16` reverts to `36,864` B LDS,
+/// failing this test.
+#[test]
+fn sibling_tiled_rocm_selects_co_resident_lds_and_wave_fill_schedules() {
+    let rocm = rocm_wmma_target();
+    let vulkan = vulkan_rdna3_target();
+
+    let total_lds_bytes = |plan: &Plan| -> usize {
+        plan.dispatches()[0]
+            .body()
+            .workgroup_locals
+            .iter()
+            .map(|decl| {
+                let elem_bytes = match decl.elem_ty {
+                    poot_kernel_ir::Ty::F32 | poot_kernel_ir::Ty::I32 | poot_kernel_ir::Ty::U32 => {
+                        4
+                    }
+                    poot_kernel_ir::Ty::F16 | poot_kernel_ir::Ty::BF16 => 2,
+                    ref other => panic!("unexpected workgroup_local elem_ty {other:?}"),
+                };
+                decl.len as usize * elem_bytes
+            })
+            .sum()
+    };
+    let total_workgroups = |plan: &Plan| -> usize {
+        plan.dispatches()
+            .iter()
+            .map(|d| {
+                let grid = d.launch().grid;
+                let wg = d.body().workgroup_size;
+                ((grid[0] / wg[0].max(1)) as usize)
+                    * ((grid[1] / wg[1].max(1)) as usize)
+                    * ((grid[2] / wg[2].max(1)) as usize)
+            })
+            .sum()
+    };
+
+    // 1. Q8_0 M = 1024, K = 8192, ns = [256, 4]
+    {
+        let (m, k) = (1024usize, 8192usize);
+        let b = Builder::for_tests();
+        let x = b
+            .slot_named(Slot::Activation, "x", TensorType::f32(vec![m, k]))
+            .unwrap();
+        let nw = b.constant("nw", TensorType::f32(vec![k])).unwrap();
+        let normed = ops::rmsnorm(&b, x, nw, 1e-6).unwrap();
+        let d0 = packed_dummy_descriptor(WeightFormat::Q8_0, [256, k]);
+        let d1 = packed_dummy_descriptor(WeightFormat::Q8_0, [4, k]);
+        let p0 = packed_linear(&b, normed, "down", d0, None, None).unwrap();
+        let p1 = packed_linear(&b, normed, "inject", d1, None, None).unwrap();
+        let out = b.concat(1, &[p0, p1]).unwrap();
+        let g = b.finish(out).unwrap();
+
+        let prog = compile_with(&g, &rocm, MatmulPrecision::Narrow);
+        let sibs = sibling_tiled_specs(&prog);
+        assert_eq!(sibs.len(), 1, "ROCm Q8_0 [256, 4] must fuse");
+        let (spec, plan) = sibs[0];
+        let lds = total_lds_bytes(plan);
+        let wgs = total_workgroups(plan);
+        assert!(
+            lds <= 32_768,
+            "ROCm Q8_0 [256, 4] LDS must be <= 32,768 B, got {lds} ({:?})",
+            spec.schedule
+        );
+        assert!(
+            wgs >= 80,
+            "ROCm Q8_0 [256, 4] must launch >= 80 WGs (>= 2 WGs/CU), got {wgs} ({:?})",
+            spec.schedule
+        );
+
+        let vk_prog = compile_with(&g, &vulkan, MatmulPrecision::Narrow);
+        assert_eq!(
+            sibling_tiled_specs(&vk_prog).len(),
+            1,
+            "Vulkan Q8_0 [256, 4] must still fuse cleanly"
+        );
+    }
+
+    // 2. Bf16 M = 1024, K = 2048, ns = [512, 128]
+    {
+        let (m, k) = (1024usize, 2048usize);
+        let b = Builder::for_tests();
+        let x = b
+            .slot_named(Slot::Activation, "x", TensorType::f32(vec![m, k]))
+            .unwrap();
+        let nw = b.constant("nw", TensorType::f32(vec![k])).unwrap();
+        let normed = ops::rmsnorm(&b, x, nw, 1e-6).unwrap();
+        let p0 = trace_dense_proj(&b, normed, "w0", [512, k], DType::BF16, 61, None);
+        let p1 = trace_dense_proj(&b, normed, "w1", [128, k], DType::BF16, 62, None);
+        let out = b.concat(1, &[p0, p1]).unwrap();
+        let g = b.finish(out).unwrap();
+
+        let prog = compile_with(&g, &rocm, MatmulPrecision::Narrow);
+        let sibs = sibling_tiled_specs(&prog);
+        assert_eq!(sibs.len(), 1, "ROCm Bf16 [512, 128] must fuse");
+        let (spec, plan) = sibs[0];
+        let lds = total_lds_bytes(plan);
+        let wgs = total_workgroups(plan);
+        assert!(
+            lds <= 32_768,
+            "ROCm Bf16 [512, 128] LDS must be <= 32,768 B, got {lds} ({:?})",
+            spec.schedule
+        );
+        assert!(
+            wgs >= 80,
+            "ROCm Bf16 [512, 128] must launch >= 80 WGs (>= 2 WGs/CU), got {wgs} ({:?})",
+            spec.schedule
+        );
+
+        let vk_prog = compile_with(&g, &vulkan, MatmulPrecision::Narrow);
+        assert_eq!(
+            sibling_tiled_specs(&vk_prog).len(),
+            1,
+            "Vulkan Bf16 [512, 128] must still fuse cleanly"
+        );
+    }
+}
