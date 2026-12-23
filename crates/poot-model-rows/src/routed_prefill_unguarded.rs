@@ -71,7 +71,9 @@ fn prompt() -> TokenStep {
 fn is_tiled(choice: &KernelChoice) -> bool {
     matches!(
         choice,
-        KernelChoice::Generated(KernelRequest::Contraction(ContractionSpec::DenseTiled(_)))
+        KernelChoice::Generated(KernelRequest::Contraction(
+            ContractionSpec::DenseTiled(_) | ContractionSpec::SiblingTiled(_)
+        ))
     )
 }
 
@@ -94,12 +96,20 @@ fn plan(graph: &Graph, target: &Target, experts: usize) -> PlanFacts {
     .expect("the prefill compiles");
     let router_shape = [PROMPT, experts];
     let (mut tiled, mut tiled_routers) = (0, 0);
-    for eqn in program.graph().eqns() {
+    let g = program.graph();
+    for eqn in g.eqns() {
         if is_tiled(program.kernel_choice(eqn)) {
             tiled += 1;
-            if program.graph().aval(eqn.out).shape == router_shape {
+            if g.aval(eqn.out).shape == router_shape {
                 tiled_routers += 1;
             }
+        } else if matches!(eqn.op, poot_graph_ir::OpKind::SideOutput { .. })
+            && g.aval(eqn.out).shape == router_shape
+            && let [poot_graph_ir::Atom::Value(parent_val)] = eqn.inputs.as_slice()
+            && let Some(parent_eqn) = g.eqns().iter().find(|e| e.out == *parent_val)
+            && is_tiled(program.kernel_choice(parent_eqn))
+        {
+            tiled_routers += 1;
         }
     }
     PlanFacts {
