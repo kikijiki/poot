@@ -144,7 +144,12 @@ pub(super) fn stage_p_elements(
 
 /// Subgroup butterfly reduction (`Max` or `Add`) across the `owners` contiguous lanes sharing each row
 /// within a 32-lane subgroup (`owners = 4` on `NvptxM16N8K16`, `owners = 16` on `Rdna3`).
-fn butterfly_reduce(e: &mut Emit, values: &[Local], owners: usize, reduce_op: BinOp) -> Vec<Local> {
+pub(super) fn butterfly_reduce(
+    e: &mut Emit,
+    values: &[Local],
+    owners: usize,
+    reduce_op: BinOp,
+) -> Vec<Local> {
     debug_assert!(owners.is_power_of_two() && owners <= poot_kernel_ir::COLLECTIVE_LANES as usize);
     let mut cur: Vec<Local> = values.to_vec();
     let mut mask = (owners / 2) as u32;
@@ -159,6 +164,77 @@ fn butterfly_reduce(e: &mut Emit, values: &[Local], owners: usize, reduce_op: Bi
         mask /= 2;
     }
     cur
+}
+
+/// Reduce `s` across each lane's owned columns (`reduce_op` = `Max` or `Add`) and publish per-row partials
+/// into `array`. Under `TiledLayout::warp_reduce_lds` (`Declared` fragment schedules with `waves_n > 1`),
+/// each wave first reduces across its `wave_owners` contiguous row-owner lanes with `SubgroupShuffleXor` and
+/// only the row-owner leader (`(lane % 32) % wave_owners == 0`) writes one partial per `(row, wave_n)` into
+/// `array[row * waves_n + wave_n]`.
+pub(super) fn emit_publish_row_reduce(
+    c: &mut Cfg,
+    walk: &BlockWalk<'_>,
+    s: &mut Elements,
+    reduce_op: BinOp,
+    array: u8,
+) {
+    if !walk.layout.warp_reduce_lds {
+        c.emit(|e| s.row_reduce(e, reduce_op).publish(e, &walk.gs, array));
+        return;
+    }
+    let waves_n = walk.layout.score.lanes_n;
+    let total_owners = walk.gs.row_owners();
+    let wave_owners = total_owners / waves_n;
+    let per_row = walk.layout.bc / total_owners;
+    let (row_coords, reduced, wave_col, is_leader) = c.emit(|e| {
+        let mut row_coords = Vec::new();
+        let _ = walk.gs.row_values(e, |_, row| {
+            row_coords.push(row);
+            row
+        });
+        let num_rows = row_coords.len();
+        let mut lane_vals: Vec<Option<Local>> = vec![None; num_rows];
+        let mut idx = 0usize;
+        s.map(e, |e, _, value| {
+            let r = idx / per_row;
+            idx += 1;
+            lane_vals[r] = Some(match lane_vals[r] {
+                None => value,
+                Some(acc) => bin(e, Ty::F32, reduce_op, op(acc), op(value)),
+            });
+            value
+        });
+        let vals: Vec<Local> = lane_vals
+            .into_iter()
+            .map(|v| v.expect("at least one score column per row owner"))
+            .collect();
+        let reduced = butterfly_reduce(e, &vals, wave_owners, reduce_op);
+        let wave = un(
+            e,
+            BinOp::Div,
+            walk.lane,
+            poot_kernel_ir::COLLECTIVE_LANES as usize,
+        );
+        let wave_col = un(e, BinOp::Rem, wave, waves_n);
+        let in_wave = un(
+            e,
+            BinOp::Rem,
+            walk.lane,
+            poot_kernel_ir::COLLECTIVE_LANES as usize,
+        );
+        let in_row = un(e, BinOp::Rem, in_wave, wave_owners);
+        let is_leader = bin(e, Ty::Bool, BinOp::Eq, op(in_row), cu(0));
+        (row_coords, reduced, wave_col, is_leader)
+    });
+    c.if_then(is_leader, |c| {
+        c.emit(|e| {
+            for (row, val) in row_coords.into_iter().zip(reduced) {
+                let by_row = un(e, BinOp::Mul, row, waves_n);
+                let dst = uu(e, BinOp::Add, by_row, wave_col);
+                e.write_lds(array, op(dst), op(val));
+            }
+        });
+    });
 }
 
 /// Register online-softmax update + `acc_o` rescale + `P_ARRAY` staging for `TiledLayout::warp_row_softmax`.
@@ -768,7 +844,7 @@ fn emit_double_async_key_block_lds(
         .expect("LDS-softmax DoubleAsync allocates RED_SUM_ARRAY");
     let (tiles, conversions, gs, go, lane) =
         (walk.tiles, walk.conversions, &walk.gs, &walk.go, walk.lane);
-    let owners = gs.row_owners();
+    let owners = walk.layout.red_owners();
 
     // Barrier 1: wait for K[blk] in K_ARRAY and synchronize previous V_ARRAY/P_ARRAY/M_ARRAY/L_ARRAY.
     c.push(Statement::AsyncWaitGroup { max_pending: 0 });
@@ -779,22 +855,23 @@ fn emit_double_async_key_block_lds(
         c.push(Statement::AsyncCommitGroup);
     }
 
-    let s = emit_score_current_k(c, walk, k0);
-    c.emit(|e| s.row_reduce(e, BinOp::Max).publish(e, gs, RED_ARRAY));
+    let mut s = emit_score_current_k(c, walk, k0);
+    emit_publish_row_reduce(c, walk, &mut s, BinOp::Max, RED_ARRAY);
 
     // Barrier 2: RED_ARRAY maxima visible; every warp has finished reading K_ARRAY.
     c.barrier();
 
-    let alphas = c.emit(|e| {
+    c.emit(|e| {
         let maxima = gs.row_values(e, |e, row| {
             let new_m = running_max(e, row, owners).1;
             safe_max(e, new_m)
         });
-        let mut s = s;
         s.map_rows(e, &maxima, |e, _, m_safe, value| {
             fast_weight(e, value, m_safe)
         });
-        s.row_reduce(e, BinOp::Add).publish(e, gs, red_sum);
+    });
+    emit_publish_row_reduce(c, walk, &mut s, BinOp::Add, red_sum);
+    let alphas = c.emit(|e| {
         stage_p_elements(e, s, tiles.p, out_grid.micro, precision, conversions);
         go.row_values(e, |e, row| {
             let (old, new) = running_max(e, row, owners);

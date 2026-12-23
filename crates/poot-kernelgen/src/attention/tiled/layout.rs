@@ -68,6 +68,11 @@ pub(crate) struct TiledLayout {
     /// (`Declared` layout with `score.waves_n == 1 && out.waves_n == 1`), holding `(m, l)` in registers and
     /// reducing row maxima/sums via subgroup butterfly shuffles with zero softmax LDS arrays.
     pub(super) warp_row_softmax: bool,
+    /// Whether `Declared` fragment schedules with `waves_n > 1` (`!warp_row_softmax`) pre-reduce each wave's
+    /// row maxima and sums via subgroup butterfly shuffles before publishing one partial per `(row, wave_n)` to
+    /// `RED_ARRAY`, shrinking `RED_ARRAY` and cross-warp softmax LDS reads by `wave_owners` (16x on Rdna3, 4x
+    /// on NvptxM16N8K16).
+    pub(super) warp_reduce_lds: bool,
     /// Whether `DoubleAsync` stages `V` untransposed (`[bc][dv + FRAGMENT_PAD]`) via `AsyncCopyGlobalToLds`
     /// and reads it via hardware-transposed fragment loads (`FragmentMajor::Row` for `WmmaMat::B`).
     pub(super) async_v: bool,
@@ -451,15 +456,20 @@ impl TiledLayout {
                 });
             }
         }
-        let (warp_row_softmax, packed_p) = match micro {
+        let (warp_row_softmax, warp_reduce_lds, packed_p) = match micro {
             AttentionMicro::Fragment {
                 layout: FragmentLayout::Declared(lane_map),
                 ..
-            } => (
-                score.lanes_n == 1 && out.lanes_n == 1,
-                matches!(lane_map, LaneMap::NvptxM16N8K16) && (bc + FRAGMENT_PAD).is_multiple_of(2),
-            ),
-            _ => (false, false),
+            } => {
+                let wrs = score.lanes_n == 1 && out.lanes_n == 1;
+                (
+                    wrs,
+                    !wrs,
+                    matches!(lane_map, LaneMap::NvptxM16N8K16)
+                        && (bc + FRAGMENT_PAD).is_multiple_of(2),
+                )
+            }
+            _ => (false, false, false),
         };
         let async_v = matches!(pipeline, StagePipeline::DoubleAsync)
             && spec.dv.is_multiple_of(micro_edge())
@@ -489,6 +499,7 @@ impl TiledLayout {
             packed_p,
             packed_v: false,
             warp_row_softmax,
+            warp_reduce_lds,
             async_v,
             single_pipelined_v,
             alias_scratch_in_kv: false,
@@ -561,6 +572,17 @@ impl TiledLayout {
 
     pub(super) const fn has_dedicated_v(&self) -> bool {
         self.is_double_async() || self.single_pipelined_v
+    }
+
+    /// Number of partials published per tile row into `RED_ARRAY` (and `red_sum_array`): `score.lanes_n`
+    /// (`waves_n`) when each wave pre-reduces its row owners in registers via `warp_reduce_lds`, else
+    /// `score.row_owners()`.
+    pub(super) fn red_owners(&self) -> usize {
+        if self.warp_reduce_lds {
+            self.score.lanes_n
+        } else {
+            self.score.row_owners()
+        }
     }
 
     const fn fixed_arrays(&self) -> u8 {
@@ -764,7 +786,7 @@ impl TiledLayout {
         ];
         if !self.warp_row_softmax {
             locals.extend([
-                f32_array(rows * score.row_owners()),
+                f32_array(rows * self.red_owners()),
                 f32_array(rows),
                 f32_array(rows),
                 f32_array(rows),
@@ -793,7 +815,7 @@ impl TiledLayout {
             locals.push(staged(tiles.v_len, self.packed_v));
         }
         if self.red_sum_array().is_some() {
-            locals.push(f32_array(rows * score.row_owners()));
+            locals.push(f32_array(rows * self.red_owners()));
         }
         locals
     }

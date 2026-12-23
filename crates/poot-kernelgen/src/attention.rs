@@ -64,6 +64,8 @@ use crate::precision::require_exact;
 use poot_graph_ir::{FragmentDtype, OperandPrecision};
 use poot_target::RoundingConversions;
 
+pub(crate) use self::clustered::{clustered_head_batch, clustered_lds_bytes};
+
 mod clustered;
 mod tiled;
 
@@ -274,6 +276,27 @@ impl AttentionSpec {
             AttentionSchedule::Tiled { .. } => Some(tiled::lds_bytes(self)),
             AttentionSchedule::Streaming { .. } | AttentionSchedule::SplitKv { .. } => None,
         }
+    }
+
+    /// The workgroup-memory bytes one workgroup of a clustered ([`AttentionSchedule::Streaming`] or
+    /// [`AttentionSchedule::SplitKv`]) schedule declares (`None` for [`AttentionSchedule::Tiled`]). Matches
+    /// `body.workgroup_locals` identically.
+    pub fn clustered_lds_bytes(&self) -> Option<usize> {
+        let walk = self.schedule.walk()?;
+        let clusters = self.schedule.lanes() / walk.cluster;
+        Some(clustered_lds_bytes(clusters, self.n_rep, self.dv))
+    }
+
+    /// Heads merged per LDS pass for a clustered schedule (`None` for [`AttentionSchedule::Tiled`]).
+    pub fn clustered_head_batch(&self) -> Option<usize> {
+        let walk = self.schedule.walk()?;
+        let clusters = self.schedule.lanes() / walk.cluster;
+        Some(clustered_head_batch(clusters, self.n_rep, self.dv))
+    }
+
+    /// Exact workgroup-memory bytes declared by a clustered schedule for `(clusters, n_rep, dv)`.
+    pub fn clustered_combine_lds_bytes(clusters: usize, n_rep: usize, dv: usize) -> usize {
+        clustered_lds_bytes(clusters, n_rep, dv)
     }
 
     /// Whether the schedule multiplies on matrix fragments, which need their subgroup of lanes ([`AttentionMicro::Fragment`]).

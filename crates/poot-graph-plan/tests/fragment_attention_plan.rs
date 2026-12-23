@@ -595,12 +595,16 @@ fn selected_precision_of(g: &Graph, target: &Target) -> (OperandPrecision, Atten
     (attrs.precision, spec)
 }
 
-/// POOT-1353 & POOT-1774 (SC-001): a Flash-Next (`n_rep = 12, d = 256`) and Qwen4 (`n_rep = 8, d = 256`)
-/// block-selected prefill chunk narrows under `MatmulPrecision::Narrow` to 2-wave (`64`-lane) unchunked
-/// `(256, 32)` fragment tiling with `lds_bytes <= 32,768` (2 WG/CU, `0` B dedicated scratch on Vulkan) on
-/// Strix Halo ROCm and Raw Vulkan (`br == 1` for `n_rep = 12`, `br == 2` for `n_rep = 8`), while keeping
-/// unchunked `(256, 64)` staging within 48 KiB static `.shared` on every rented NVIDIA GPU. Also checks
-/// small-`lq` fallback to `br == 1` and a graph traced through `ops::selected_attention`.
+/// POOT-1353, POOT-1774 & POOT-1788: Flash-Next (`n_rep = 12, d = 256`) and Qwen4 (`n_rep = 8, d = 256`)
+/// block-selected prefill chunks narrow under `MatmulPrecision::Narrow`:
+/// - On Strix Halo ROCm (`Declared(LaneMap::Rdna3)`), in-wave `SubgroupShuffleXor` `RED_ARRAY` pre-reduction
+///   unlocks 4-wave (`128`-lane) `bc = 64` `(64, 16)` fragment tiling within `<= 24,064` B of LDS (`<= 32 KiB`,
+///   2+ WG/CU and 5 WG/WGP, `br == 1` for `n_rep = 12`, `br == 2` for `n_rep = 8`);
+/// - On Raw Vulkan (`Opaque`), scratch aliases onto `KV_ARRAY` (`0` B dedicated scratch) keeping 2-wave
+///   (`64`-lane) unchunked `(256, 32)` within `<= 32,768` B (`2` WG/CU);
+/// - On every rented NVIDIA GPU, `DoubleAsync` stays within `48 KiB` static `.shared`.
+///
+/// Also checks small-`lq` fallback to `br == 1` and a graph traced through `ops::selected_attention`.
 #[test]
 fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia_part() {
     let flash_next = selected_attention_graph(
@@ -610,7 +614,7 @@ fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia
         (4, 512),
     );
 
-    // ROCm gfx1151: Declared(LaneMap::Rdna3), 2-WG/CU co-resident unchunked (256, 32) <= 32 KiB.
+    // ROCm gfx1151: Declared(LaneMap::Rdna3), 4-wave (128-lane) bc=64 (64, 16) within <= 24 KiB (5 WG/WGP).
     let (prec, rocm_spec) = selected_precision_of(&flash_next, &rocm_wmma());
     assert_eq!(prec, OperandPrecision::Narrow(FragmentDtype::F16));
     assert!(
@@ -618,14 +622,14 @@ fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia
             rocm_spec.schedule,
             AttentionSchedule::Tiled {
                 br: 1,
-                bc: 32,
-                lanes: 64,
+                bc: 64,
+                lanes: 128,
                 micro: AttentionMicro::Fragment {
                     dtype: FragmentDtype::F16,
                     layout: FragmentLayout::Declared(LaneMap::Rdna3),
                     q: QOperand::Staged,
-                    k_chunk: 256,
-                    v_chunk: 32,
+                    k_chunk: 64,
+                    v_chunk: 16,
                     ..
                 },
             }
@@ -729,25 +733,40 @@ fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia
         );
     }
 
-    // POOT-1774 SC-001: Qwen4 QSA dimensions (n_rep = 8, dk = dv = 256, lq = 1024, lk = 8196, ratio = 4,
-    // k = 512, kv = F16) select br = 2, bc = 32, lanes = 64, QOperand::Staged, unchunked (256, 32) with
-    // lds_bytes <= 32_768 on both Strix Halo ROCm and Strix Halo Vulkan (0 B dedicated scratch on Vulkan).
+    // POOT-1774 / POOT-1788: Qwen4 QSA dimensions (n_rep = 8, dk = dv = 256, lq = 1024, lk = 8196, ratio = 4,
+    // k = 512, kv = F16) select br = 2, bc = 64, lanes = 128, (64, 16) at 24,064 B LDS on Strix Halo ROCm
+    // (Declared(Rdna3)) and keep br = 2, bc = 32, lanes = 64, unchunked (256, 32) at 32,768 B LDS on Vulkan
+    // (Opaque, 0 B dedicated scratch).
     let qwen4_qsa = selected_attention_graph(
         OperandPrecision::Exact,
         (16, 2, 256),
         (1024, 8196),
         (4, 512),
     );
-    for (label, target, expected_layout, expected_locals) in [
+    for (
+        label,
+        target,
+        expected_bc,
+        expected_lanes,
+        expected_chunks,
+        expected_layout,
+        expected_locals,
+    ) in [
         (
             "ROCm Qwen4 QSA",
             rocm_wmma(),
+            64usize,
+            128usize,
+            (64usize, 16usize),
             FragmentLayout::Declared(LaneMap::Rdna3),
             10usize,
         ),
         (
             "Vulkan Qwen4 QSA",
             vulkan(),
+            32usize,
+            64usize,
+            (256usize, 32usize),
             FragmentLayout::Opaque,
             10usize,
         ),
@@ -763,17 +782,20 @@ fn a_selected_prefill_narrows_to_fragment_tiling_on_rocm_vulkan_and_every_nvidia
                 spec.schedule,
                 AttentionSchedule::Tiled {
                     br: 2,
-                    bc: 32,
-                    lanes: 64,
+                    bc,
+                    lanes,
                     micro: AttentionMicro::Fragment {
                         dtype: FragmentDtype::F16,
                         layout,
                         q: QOperand::Staged,
-                        k_chunk: 256,
-                        v_chunk: 32,
+                        k_chunk,
+                        v_chunk,
                         ..
                     },
-                } if layout == expected_layout
+                } if bc == expected_bc
+                    && lanes == expected_lanes
+                    && (k_chunk, v_chunk) == expected_chunks
+                    && layout == expected_layout
             ),
             "{label} schedule: {:?}",
             spec.schedule
