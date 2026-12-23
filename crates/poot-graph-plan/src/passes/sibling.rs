@@ -19,11 +19,13 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use poot_graph_ir::{
-    Atom, ContractionHead, ContractionRows, EditError, Eqn, ExpertRows, FusedOperand, FusedRegion,
-    FusedStep, Graph, LayerIndex, LocalId, MAX_SIBLINGS, MIN_SIBLINGS, OpKind, OperandPrecision,
-    SiblingKind, SiblingOutput, TensorType, ValueId, ValueTable,
+    Atom, ContractionHead, ContractionRows, EditError, Eqn, ExpertRows, FragmentDtype,
+    FusedOperand, FusedRegion, FusedStep, Graph, LayerIndex, LocalId, MAX_SIBLINGS, MIN_SIBLINGS,
+    OpKind, OperandPrecision, SiblingKind, SiblingOutput, TensorType, ValueId, ValueTable,
 };
-use poot_kernelgen::{StagedWeight, TiledRows, TiledShape, WeightLayout};
+use poot_kernelgen::{
+    Feasibility, RegisterTiling, StagedWeight, TiledRows, TiledShape, WeightLayout,
+};
 use poot_quant::{PackedWeight, WeightFormat};
 use poot_target::{Backend, BufferStorage, DeviceCaps};
 use poot_tensor::DType;
@@ -33,10 +35,11 @@ use crate::packed_block_float::{
     PACKED_LOWERING, PackedKernelOpKind, admit_packed, check_source_addressable,
 };
 use crate::planner::{
-    GemvSite, dense_sibling_combined_launch, dense_sibling_separate_launch,
+    GemvSite, choose_split_k, dense_sibling_combined_launch, dense_sibling_separate_launch,
     packed_sibling_combined_geometry, packed_sibling_separate_geometry,
 };
 use crate::predicates::gemv_wins;
+use crate::register_feedback::{RegisterFeedback, feasibility as feedback_feasibility};
 use crate::storage_analysis::dense_contraction_weight_storage;
 use crate::types::{StorageKind, ValueStorage};
 
@@ -434,14 +437,16 @@ fn parse_candidate(
     })
 }
 
-/// Fuse horizontal decode-GEMV sibling contractions on `g` for `(backend, caps)`.
+/// Fuse horizontal decode-GEMV (`M == 1`) and tiled (`M > 1`) sibling contractions on `g` for `(backend, caps)`.
 pub(crate) fn fuse_sibling_contractions(
     g: &Graph,
     backend: Backend,
     caps: &DeviceCaps,
+    feedback: Option<&RegisterFeedback>,
 ) -> Result<Graph, EditError> {
     let after_combined = fuse_combined_siblings(g, backend, caps)?;
-    fuse_separate_siblings(&after_combined, backend, caps)
+    let after_separate = fuse_separate_siblings(&after_combined, backend, caps)?;
+    fuse_tiled_siblings(&after_separate, backend, caps, feedback)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1249,6 +1254,536 @@ fn fuse_separate_siblings(
                     used[idx] = true;
                 }
                 let anchor = dag.contract(&group_supernodes);
+                fused_supernodes.insert(anchor, emitted);
+            }
+        }
+    }
+
+    if fused_supernodes.is_empty() {
+        return Ok(g.clone());
+    }
+    let order = dag.topological_order();
+    let mut new_eqns = Vec::with_capacity(n_eqns);
+    for supernode in order {
+        if let Some(emitted) = fused_supernodes.remove(&supernode) {
+            new_eqns.extend(emitted);
+        } else {
+            new_eqns.push(g.eqns()[supernode].clone());
+        }
+    }
+    with_eqns(g, new_eqns)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 3: M > 1 Horizontal Tiled Siblings (Separate mode -> ContractionSpec::SiblingTiled)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct TiledCandidate {
+    eqn_idx: usize,
+    out: ValueId,
+    layer: Option<LayerIndex>,
+    activation: ValueId,
+    activation_stored: Option<FragmentDtype>,
+    m: usize,
+    k: usize,
+    n: usize,
+    lead_shape: Vec<usize>,
+    precision: OperandPrecision,
+    weight: CandidateWeight,
+    region: Option<FusedRegion>,
+    extras: Vec<ValueId>,
+}
+
+impl TiledCandidate {
+    fn staged_weight(&self) -> StagedWeight {
+        match &self.weight {
+            CandidateWeight::Dense { storage, .. } => StagedWeight::of_dense(*storage),
+            CandidateWeight::Packed { format, .. } => StagedWeight::Packed(*format),
+            CandidateWeight::PackedIndexed { .. } => {
+                unreachable!("tiled sibling candidates exclude PackedIndexed")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TiledBucketKey {
+    activation: ValueId,
+    layer: Option<LayerIndex>,
+    run_id: usize,
+    k: usize,
+    family: FamilyKey,
+    precision: OperandPrecision,
+    lead_shape: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SingleTiledPlan {
+    wave_cost: f64,
+    fused_base_cost: f64,
+}
+
+fn dense_tiled_storage(dtype: DType) -> Option<BufferStorage> {
+    let kind = match dtype {
+        DType::BF16 => StorageKind::Bf16Packed,
+        other => dense_contraction_weight_storage(other)?,
+    };
+    Some(ValueStorage::new(kind).buffer_storage())
+}
+
+fn parse_tiled_candidate(
+    g: &Graph,
+    eqn_idx: usize,
+    eqn: &Eqn,
+    backend: Backend,
+    caps: &DeviceCaps,
+) -> Option<TiledCandidate> {
+    let out_aval = g.aval(eqn.out);
+    if out_aval.dtype != DType::F32 || out_aval.shape.len() < 2 {
+        return None;
+    }
+    let &n = out_aval.shape.last()?;
+    let out_numel = out_aval
+        .shape
+        .iter()
+        .copied()
+        .try_fold(1usize, usize::checked_mul)?;
+    if n == 0 || out_numel <= n {
+        return None;
+    }
+    let m = out_numel / n;
+
+    let mut input_ids = Vec::with_capacity(eqn.inputs.len());
+    for atom in &eqn.inputs {
+        let Atom::Value(id) = atom else {
+            return None;
+        };
+        input_ids.push(*id);
+    }
+    let &activation = input_ids.first()?;
+    let act_aval = g.aval(activation);
+    if act_aval.shape.len() < 2 {
+        return None;
+    }
+    let &k = act_aval.shape.last()?;
+    let act_numel = act_aval
+        .shape
+        .iter()
+        .copied()
+        .try_fold(1usize, usize::checked_mul)?;
+    if k == 0 || act_numel != m.checked_mul(k)? {
+        return None;
+    }
+    let lead_shape = out_aval.shape[..out_aval.shape.len() - 1].to_vec();
+    if act_aval.shape[..act_aval.shape.len() - 1] != lead_shape[..] {
+        return None;
+    }
+
+    let (precision, weight, head_ops, region) = match &eqn.op {
+        OpKind::DenseContraction {
+            weight: dtype,
+            precision,
+        } if !matches!(precision, OperandPrecision::QuantizedActivation(_)) => {
+            let storage = dense_tiled_storage(*dtype)?;
+            let &w_id = input_ids.get(1)?;
+            if g.aval(w_id).shape.as_slice() != [n, k] {
+                return None;
+            }
+            (
+                *precision,
+                CandidateWeight::Dense {
+                    dtype: *dtype,
+                    storage,
+                    weight: w_id,
+                },
+                2usize,
+                None,
+            )
+        }
+        OpKind::PackedContraction {
+            descriptor,
+            rows: ContractionRows::Blocks(1),
+            precision,
+        } if !matches!(precision, OperandPrecision::QuantizedActivation(_)) => {
+            let format = admit_packed(
+                PACKED_LOWERING,
+                *descriptor,
+                PackedKernelOpKind::Contraction,
+                caps,
+            )
+            .ok()?;
+            check_source_addressable(*descriptor, backend).ok()?;
+            if descriptor.shape() != [n, k] {
+                return None;
+            }
+            let src_len = descriptor.sources().len();
+            let carriers = input_ids.get(1..(1 + src_len))?.to_vec();
+            (
+                *precision,
+                CandidateWeight::Packed {
+                    format,
+                    descriptor: *descriptor,
+                    carriers,
+                },
+                1 + src_len,
+                None,
+            )
+        }
+        OpKind::ContractionEpilogue {
+            head:
+                ContractionHead::Dense {
+                    weight: dtype,
+                    precision,
+                },
+            prologue: None,
+            region,
+        } if !matches!(precision, OperandPrecision::QuantizedActivation(_)) => {
+            if !region.pack.is_empty() || region.narrowed_output().is_some() {
+                return None;
+            }
+            let storage = dense_tiled_storage(*dtype)?;
+            let &w_id = input_ids.get(1)?;
+            if g.aval(w_id).shape.as_slice() != [n, k] {
+                return None;
+            }
+            (
+                *precision,
+                CandidateWeight::Dense {
+                    dtype: *dtype,
+                    storage,
+                    weight: w_id,
+                },
+                2usize,
+                Some(region.clone()),
+            )
+        }
+        OpKind::ContractionEpilogue {
+            head:
+                ContractionHead::Packed {
+                    descriptor,
+                    rows: ContractionRows::Blocks(1),
+                    precision,
+                },
+            prologue: None,
+            region,
+        } if !matches!(precision, OperandPrecision::QuantizedActivation(_)) => {
+            if !region.pack.is_empty() || region.narrowed_output().is_some() {
+                return None;
+            }
+            let format = admit_packed(
+                PACKED_LOWERING,
+                *descriptor,
+                PackedKernelOpKind::Contraction,
+                caps,
+            )
+            .ok()?;
+            check_source_addressable(*descriptor, backend).ok()?;
+            if descriptor.shape() != [n, k] {
+                return None;
+            }
+            let src_len = descriptor.sources().len();
+            let carriers = input_ids.get(1..(1 + src_len))?.to_vec();
+            (
+                *precision,
+                CandidateWeight::Packed {
+                    format,
+                    descriptor: *descriptor,
+                    carriers,
+                },
+                1 + src_len,
+                Some(region.clone()),
+            )
+        }
+        _ => return None,
+    };
+
+    let activation_stored = match act_aval.dtype {
+        DType::F32 => None,
+        DType::F16 if caps.two_byte_floats.f16 => Some(FragmentDtype::F16),
+        DType::BF16 if caps.two_byte_floats.bf16 => Some(FragmentDtype::Bf16),
+        _ => return None,
+    };
+    if activation_stored.is_some() && precision.fragment_dtype() != activation_stored {
+        return None;
+    }
+
+    let extras = input_ids.get(head_ops..)?.to_vec();
+    Some(TiledCandidate {
+        eqn_idx,
+        out: eqn.out,
+        layer: eqn.layer,
+        activation,
+        activation_stored,
+        m,
+        k,
+        n,
+        lead_shape,
+        precision,
+        weight,
+        region,
+        extras,
+    })
+}
+
+fn single_tiled_plan(
+    cand: &TiledCandidate,
+    caps: &DeviceCaps,
+    feasibility: Feasibility<'_>,
+) -> Option<SingleTiledPlan> {
+    let shape = TiledShape {
+        blocks: 1,
+        m_per_block: cand.m,
+        out_per_block: cand.n,
+        k: cand.k,
+        layout: WeightLayout::Nk,
+        rows: TiledRows::Dense,
+        narrowed: cand.precision.fragment_dtype(),
+        weight: cand.staged_weight(),
+        activation_stored: cand.activation_stored,
+    };
+    let tiling = RegisterTiling::tiling_of(shape, caps, feasibility)?;
+    let (edge_m, edge_n) = tiling.output_tile();
+    let base_tiles = cand
+        .m
+        .div_ceil(edge_m)
+        .checked_mul(cand.n.div_ceil(edge_n))?;
+    let split_k = choose_split_k(shape, tiling, base_tiles, caps, false);
+    let total_tiles = base_tiles.checked_mul(split_k)?;
+    let one_wave_cost = tiling.tiled_wave_cost(shape, 1, caps);
+    let wave_cost = if split_k > 1 {
+        // Split-K divides the K-loop work across `split_k` slices and adds a reduction dispatch.
+        tiling.tiled_wave_cost(shape, total_tiles, caps) / (split_k as f64) + 0.05 * one_wave_cost
+    } else {
+        tiling.tiled_wave_cost(shape, total_tiles, caps)
+    };
+    Some(SingleTiledPlan {
+        wave_cost,
+        fused_base_cost: tiling.tiled_wave_cost(shape, base_tiles, caps),
+    })
+}
+
+fn fused_tiled_plan(
+    first: &TiledCandidate,
+    ns: &[usize],
+    caps: &DeviceCaps,
+    feasibility: Feasibility<'_>,
+) -> Option<(usize, f64)> {
+    let total_n = ns
+        .iter()
+        .try_fold(0usize, |acc, &n_s| acc.checked_add(n_s))?;
+    let rep_shape = TiledShape {
+        blocks: 1,
+        m_per_block: first.m,
+        out_per_block: total_n,
+        k: first.k,
+        layout: WeightLayout::Nk,
+        rows: TiledRows::Dense,
+        narrowed: first.precision.fragment_dtype(),
+        weight: first.staged_weight(),
+        activation_stored: first.activation_stored,
+    };
+    let tiling = RegisterTiling::sibling_tiling(rep_shape, ns, caps, feasibility)?;
+    let (edge_m, edge_n) = tiling.output_tile();
+    let m_tiles = first.m.div_ceil(edge_m);
+    let total_n_tiles = ns
+        .iter()
+        .try_fold(0usize, |acc, &n_s| acc.checked_add(n_s.div_ceil(edge_n)))?;
+    let fused_tiles = m_tiles.checked_mul(total_n_tiles)?;
+    u32::try_from(fused_tiles).ok()?;
+    let limit_x = caps.max_grid[0].max(1) as usize;
+    let y_groups = fused_tiles.div_ceil(limit_x);
+    if y_groups > caps.max_grid[1] as usize {
+        return None;
+    }
+    let x_groups = fused_tiles.min(limit_x);
+    u32::try_from(x_groups.checked_mul(tiling.workgroup_lanes())?).ok()?;
+    let mut sibling_caps = *caps;
+    sibling_caps.async_global_to_lds = false;
+    let wave_cost = tiling.tiled_wave_cost(rep_shape, fused_tiles, &sibling_caps);
+    Some((fused_tiles, wave_cost))
+}
+
+fn build_tiled_separate_equations(g: &Graph, members: &[&TiledCandidate]) -> Option<Vec<Eqn>> {
+    let first = members[0];
+    let siblings = members.len();
+    let kind = match &first.weight {
+        CandidateWeight::Dense { dtype, .. } => SiblingKind::Dense { weight: *dtype },
+        CandidateWeight::Packed { .. } => {
+            let mut descriptors = Vec::with_capacity(siblings);
+            for member in members {
+                let CandidateWeight::Packed { descriptor, .. } = &member.weight else {
+                    return None;
+                };
+                descriptors.push(*descriptor);
+            }
+            SiblingKind::Packed { descriptors }
+        }
+        CandidateWeight::PackedIndexed { .. } => return None,
+    };
+
+    let mut inputs = vec![Atom::Value(first.activation)];
+    for member in members {
+        match &member.weight {
+            CandidateWeight::Dense { weight, .. } => inputs.push(Atom::Value(*weight)),
+            CandidateWeight::Packed { carriers, .. } => {
+                inputs.extend(carriers.iter().copied().map(Atom::Value));
+            }
+            CandidateWeight::PackedIndexed { .. } => return None,
+        }
+    }
+    let mut epilogues = Vec::with_capacity(siblings);
+    for member in members {
+        epilogues.push(member.region.clone());
+        inputs.extend(member.extras.iter().copied().map(Atom::Value));
+    }
+
+    let op = OpKind::SiblingContraction {
+        kind,
+        prologue: None,
+        output: SiblingOutput::Separate { epilogues },
+        precision: first.precision,
+    };
+    let operand_types: Vec<TensorType> = inputs
+        .iter()
+        .filter_map(|atom| match atom {
+            Atom::Value(v) => Some(g.aval(*v).clone()),
+            Atom::Lit(_) => None,
+        })
+        .collect();
+    if op.infer(&operand_types).as_ref() != Ok(g.aval(first.out)) {
+        return None;
+    }
+
+    let mut emitted = Vec::with_capacity(siblings);
+    emitted.push(Eqn {
+        op,
+        inputs,
+        out: first.out,
+        layer: first.layer,
+    });
+    for (s, member) in members.iter().enumerate().skip(1) {
+        emitted.push(Eqn {
+            op: OpKind::SideOutput {
+                index: s - 1,
+                ty: g.aval(member.out).clone(),
+            },
+            inputs: vec![Atom::Value(first.out)],
+            out: member.out,
+            layer: first.layer,
+        });
+    }
+    Some(emitted)
+}
+
+fn fuse_tiled_siblings(
+    g: &Graph,
+    backend: Backend,
+    caps: &DeviceCaps,
+    feedback: Option<&RegisterFeedback>,
+) -> Result<Graph, EditError> {
+    let n_eqns = g.eqns().len();
+    let run_ids = contiguous_layer_runs(g);
+    let feasibility = feedback_feasibility(feedback);
+
+    let mut buckets: HashMap<TiledBucketKey, Vec<TiledCandidate>> = HashMap::new();
+    let mut bucket_order: Vec<TiledBucketKey> = Vec::new();
+    for (idx, eqn) in g.eqns().iter().enumerate() {
+        let Some(cand) = parse_tiled_candidate(g, idx, eqn, backend, caps) else {
+            continue;
+        };
+        let key = TiledBucketKey {
+            activation: cand.activation,
+            layer: cand.layer,
+            run_id: run_ids[idx],
+            k: cand.k,
+            family: cand.weight.family(),
+            precision: cand.precision,
+            lead_shape: cand.lead_shape.clone(),
+        };
+        if !buckets.contains_key(&key) {
+            bucket_order.push(key.clone());
+        }
+        buckets.entry(key).or_default().push(cand);
+    }
+
+    bucket_order.retain(|key| buckets.get(key).is_some_and(|b| b.len() >= MIN_SIBLINGS));
+    if bucket_order.is_empty() {
+        return Ok(g.clone());
+    }
+
+    let mut dag = ContractedDag::from_graph(g, &run_ids);
+    let mut fused_supernodes: HashMap<usize, Vec<Eqn>> = HashMap::new();
+
+    for key in bucket_order {
+        let Some(cands) = buckets.get(&key) else {
+            continue;
+        };
+        let single_plans: Vec<Option<SingleTiledPlan>> = cands
+            .iter()
+            .map(|c| single_tiled_plan(c, caps, feasibility))
+            .collect();
+        // Visit wider-N anchors first so wide projections absorb narrow tail siblings regardless of trace order.
+        let mut visit_order: Vec<usize> = (0..cands.len()).collect();
+        visit_order.sort_by(|&a, &b| cands[b].n.cmp(&cands[a].n).then_with(|| a.cmp(&b)));
+        let mut used = vec![false; cands.len()];
+
+        for &start in &visit_order {
+            if used[start] {
+                continue;
+            }
+            let Some(start_plan) = single_plans[start] else {
+                continue;
+            };
+            let mut group_indices = vec![start];
+            let mut group_supernodes = vec![dag.owner(cands[start].eqn_idx)];
+            let mut group_ns = vec![cands[start].n];
+            let mut group_fused_cost = start_plan.fused_base_cost;
+            let mut sum_single_cost = start_plan.wave_cost;
+
+            for &next in &visit_order {
+                if next == start || used[next] || group_indices.len() >= MAX_SIBLINGS {
+                    continue;
+                }
+                let Some(next_plan) = single_plans[next] else {
+                    continue;
+                };
+                let next_super = dag.owner(cands[next].eqn_idx);
+                if !dag.independent_of_group(&group_supernodes, next_super) {
+                    continue;
+                }
+                let mut trial_ns = group_ns.clone();
+                trial_ns.push(cands[next].n);
+                let Some((_trial_tiles, trial_cost)) =
+                    fused_tiled_plan(&cands[start], &trial_ns, caps, feasibility)
+                else {
+                    continue;
+                };
+                if trial_cost < group_fused_cost + next_plan.wave_cost {
+                    group_indices.push(next);
+                    group_supernodes.push(next_super);
+                    group_ns = trial_ns;
+                    group_fused_cost = trial_cost;
+                    sum_single_cost += next_plan.wave_cost;
+                }
+            }
+
+            if group_indices.len() >= MIN_SIBLINGS && group_fused_cost < sum_single_cost {
+                // Restore program order so sibling 0 is the earliest original equation.
+                group_indices.sort_unstable();
+                let ordered_supernodes: Vec<usize> = group_indices
+                    .iter()
+                    .map(|&idx| dag.owner(cands[idx].eqn_idx))
+                    .collect();
+                let members: Vec<&TiledCandidate> =
+                    group_indices.iter().map(|&idx| &cands[idx]).collect();
+                let Some(emitted) = build_tiled_separate_equations(g, &members) else {
+                    continue;
+                };
+                for &idx in &group_indices {
+                    used[idx] = true;
+                }
+                let anchor = dag.contract(&ordered_supernodes);
                 fused_supernodes.insert(anchor, emitted);
             }
         }

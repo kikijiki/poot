@@ -5,8 +5,8 @@ use super::{
     BodyStage, CastSpec, ContractionSpec, DeltaChunkSpec, DenseTiledContraction, DeviceCaps, ENTRY,
     Generated, IndexedContraction, KernelGenError, KernelLaunch, KernelRequest, Layout,
     MovementSpec, PackedContraction, PackedRows, PointwiseForm, PointwiseSpec, RowGrid, RowSpec,
-    ScanSpec, Schedule, SiblingGemvMode, SiblingGemvWeights, StableRankSpec, StagedWeight,
-    TiledExtents, TiledRead, ViewOperand, Workgroup, arg_top_k_dt, attention_body,
+    ScanSpec, Schedule, SiblingGemvMode, SiblingGemvWeights, SiblingTiledWeights, StableRankSpec,
+    StagedWeight, TiledExtents, TiledRead, ViewOperand, Workgroup, arg_top_k_dt, attention_body,
     attention_combine_body, attn_scores_v_gemv_lds, block_top_k_body, cast_bf16_to_f32,
     cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16, cast_i32_to_f32, delta_chunk_body,
     dense_contraction, dense_tiled_contraction, e4m3fn_packed_to_f32, expert_group,
@@ -17,7 +17,7 @@ use super::{
     matmul_batched_dt_grid, matmul_batched_epilogue_dt_grid, movement_body,
     packed_contraction_with_gemv_opts, packed_kernel, pointwise_size,
     quantize_activation_q8_1_body, reduce_last_dt, rope_dt, row_size, scan_body,
-    sibling_contraction, stable_rank_body,
+    sibling_contraction, sibling_tiled_contraction, stable_rank_body,
 };
 
 pub(super) fn leaf_shapes(leaves: &[ViewOperand]) -> Vec<&[usize]> {
@@ -254,6 +254,35 @@ pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
                     .checked_add(block_slack)?
                     .checked_add(wg_slack)?
                     .checked_add(pro_slack)?,
+            })
+        }
+        KernelRequest::Contraction(ContractionSpec::SiblingTiled(spec)) => {
+            let (base_scale, format_slack) = match spec.weights {
+                SiblingTiledWeights::Dense(storage) => (
+                    crate::helpers::WeightLane::of("index_bound", storage)
+                        .ok()?
+                        .per_word() as u32,
+                    0u32,
+                ),
+                SiblingTiledWeights::Packed(format) => (1u32, packed_format_slack(format)?),
+            };
+            let scale = if spec.grid[1] > 1 {
+                base_scale.max(3)
+            } else {
+                base_scale
+            };
+            let tiling = crate::RegisterTiling::of(spec.schedule)?;
+            let (_, edge_n) = tiling.output_tile();
+            let total_n_tiles: u32 = spec
+                .ns
+                .iter()
+                .try_fold(0usize, |acc, &n_s| acc.checked_add(n_s.div_ceil(edge_n)))
+                .and_then(|v| u32::try_from(v).ok())?;
+            Some(poot_kernel_ir::IndexBound {
+                scale,
+                slack: tiled_slack(spec.schedule)?
+                    .checked_add(format_slack)?
+                    .checked_add(total_n_tiles)?,
             })
         }
         KernelRequest::Attention(spec) => attention_bound(spec),
@@ -825,6 +854,16 @@ pub(super) fn contraction(
                 meta: Some(spec.meta.clone()),
             },
         ),
+        ContractionSpec::SiblingTiled(spec) => {
+            let body = sibling_tiled_contraction("sibling_tiled", spec, caps)?;
+            with(
+                body,
+                KernelLaunch {
+                    grid: spec.grid,
+                    meta: Some(spec.meta.clone()),
+                },
+            )
+        }
         ContractionSpec::SiblingGemv(spec) => {
             let body = sibling_contraction(ENTRY, spec, caps)?;
             let threads = spec

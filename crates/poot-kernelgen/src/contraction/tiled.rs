@@ -37,11 +37,12 @@ use self::async_ring::{
     AsyncSlotCtx, emit_a_async_slots, emit_async_ring_pipeline, emit_b_async_slots,
 };
 pub(super) use layout::{
-    ColumnBlock, LaunchShape, aliases_scratch, async_copy_width, lds_bytes, stages_evenly,
+    ColumnBlock, LaunchShape, StagedTile, aliases_scratch, async_copy_width, lds_bytes,
+    stages_evenly, workgroup_locals,
 };
-use layout::{StagedTile, workgroup_locals};
 pub(crate) use layout::{TiledExtents, TiledLaunch};
-use staging::{StagedWrite, stage_round, write_staged};
+use staging::stage_round;
+pub(super) use staging::{StagedWrite, stage_activation_round, stage_weight_round, write_staged};
 
 /// The CFG [`tiled_body`] builds: the `GroupX`, `GroupY` and `LocalX` reads, the setup block, the pipelined `K`
 /// loop (prologue, prefetch check, issue, dot, WAR barrier, decode+write), the drain (an `Opaque` fragment's
@@ -163,7 +164,7 @@ pub(super) fn emit_grouped_row(e: &mut Emit, groups: Local, position: Local) -> 
 }
 
 /// One staged slot of one operand's tile: where its values land in LDS and where they come from.
-struct StagedSlot {
+pub(super) struct StagedSlot {
     /// The slot's first `K` offset within the round.
     k_offset: Local,
     /// The LDS slot of the first value; value `j` of a run is `j` rows (`stride` slots each) further.
@@ -507,7 +508,7 @@ pub(crate) fn tiled_body(
 }
 
 /// A block that reads one thread index into `destination` and goes to block `target`.
-fn thread_index(destination: Local, dim: IndexAxis, target: u32) -> BasicBlock {
+pub(super) fn thread_index(destination: Local, dim: IndexAxis, target: u32) -> BasicBlock {
     BasicBlock {
         statements: vec![],
         terminator: Terminator::ThreadIndexCall {
@@ -535,10 +536,10 @@ const ACTIVATION_ARRAY: u8 = 0;
 /// The LDS array of the staged weight tile (when not aliased into [`SHARED_POOL_ARRAY`]).
 const WEIGHT_ARRAY: u8 = 1;
 /// The dedicated f32 accumulator spill scratch array when `Opaque` fragments fit unaliased.
-const SCRATCH_ARRAY: u8 = 2;
+pub(super) const SCRATCH_ARRAY: u8 = 2;
 /// The single shared `Ty::U32` LDS word pool used when `shape.alias_scratch` aliases `Opaque` scratch over
 /// the dead `[activation, weight]` operand storage after the `K` loop exits.
-const SHARED_POOL_ARRAY: u8 = 0;
+pub(super) const SHARED_POOL_ARRAY: u8 = 0;
 
 /// Where the grid tile's coordinates come from.
 #[derive(Clone, Copy)]
@@ -571,19 +572,19 @@ pub(super) struct GridTile {
     /// The output rows and the blocks they fall in.
     pub(super) rows: Local,
     pub(super) blocks: Local,
-    weight_rows: Local,
+    pub(super) weight_rows: Local,
     pub(super) max_weight_row: Local,
     pub(super) max_row: Local,
     /// With a `K` tail, the start of the last whole run.
-    last_run: Option<Local>,
+    pub(super) last_run: Option<Local>,
     /// The tile rows of a block's grid.
-    tiles_row: Local,
+    pub(super) tiles_row: Local,
     /// The rounds `K` takes, and the last of them.
     pub(super) kt_count: Local,
-    last_round: Local,
+    pub(super) last_round: Local,
     /// The tile's block, and its tile row within it.
     pub(super) block: Local,
-    tile_row: Local,
+    pub(super) tile_row: Local,
     /// The tile's first row and column within its block.
     pub(super) row_base: Local,
     pub(super) col_base: Local,
@@ -921,27 +922,27 @@ fn emit_grouped_tile(setup: &mut Emit, grid: &GridTile, groups: Local) -> Groupe
 
 /// What every staged slot is cut from: the lane, the launch and the slab a `[K, N]` tile reads.
 #[derive(Clone, Copy)]
-struct LaneSlots {
-    l: Local,
-    launch: TiledLaunch,
+pub(super) struct LaneSlots {
+    pub(super) l: Local,
+    pub(super) launch: TiledLaunch,
     /// The weight slab a `[K, N]` tile reads: its block's, or a grouped tile's expert's.
-    b_slab: Local,
+    pub(super) b_slab: Local,
 }
 
 /// Where the runs of one run tile come from.
 #[derive(Clone, Copy)]
-struct RunSource {
+pub(super) struct RunSource {
     /// The tile's rows.
-    edge: usize,
+    pub(super) edge: usize,
     /// The tile's first row in its block.
-    base: Local,
+    pub(super) base: Local,
     /// The block's first buffer row, and the last real one.
-    row0: Local,
-    max_row: Local,
+    pub(super) row0: Local,
+    pub(super) max_row: Local,
     /// The elements of one buffer row, when the slot's source is the row's first element and not the row.
-    row_stride: Option<Local>,
+    pub(super) row_stride: Option<Local>,
     /// A grouping and its last position, when the row is a padded position of the grouping.
-    row_map: Option<(Local, Local)>,
+    pub(super) row_map: Option<(Local, Local)>,
 }
 
 /// The lane's staged runs of one run tile: run `r = q * lane_count + l` is row `r / runs_per_row`, `K` offset
@@ -950,7 +951,7 @@ struct RunSource {
 /// buffer) re-reads a real row: its output is never stored, and each output depends on its own row and column
 /// alone, so no edge needs a mask. Under a `row_map` the row is a padded position, and the run reads the row that
 /// position holds (a sentinel clamps to the last real row like any edge row).
-fn emit_run_slots(
+pub(super) fn emit_run_slots(
     setup: &mut Emit,
     lanes: LaneSlots,
     staged: StagedTile,
@@ -1117,17 +1118,17 @@ fn emit_slab(setup: &mut Emit, tile: &GridTile, index: Local, b_slab: Local) {
 pub(super) struct Rounds {
     pub(super) launch: TiledLaunch,
     pub(super) tile: GridTile,
-    read: ProductRead,
-    activation: Local,
-    a_runs: Vec<StagedSlot>,
-    b_slots: Vec<StagedSlot>,
-    a_async: Option<(u8, AsyncCopyCache)>,
-    b_async: Option<(u8, AsyncCopyCache)>,
-    a_async_slots: Vec<AsyncSlot>,
-    b_async_slots: Vec<AsyncSlot>,
-    b_slab: Local,
+    pub(super) read: ProductRead,
+    pub(super) activation: Local,
+    pub(super) a_runs: Vec<StagedSlot>,
+    pub(super) b_slots: Vec<StagedSlot>,
+    pub(super) a_async: Option<(u8, AsyncCopyCache)>,
+    pub(super) b_async: Option<(u8, AsyncCopyCache)>,
+    pub(super) a_async_slots: Vec<AsyncSlot>,
+    pub(super) b_async_slots: Vec<AsyncSlot>,
+    pub(super) b_slab: Local,
     /// What a grouped tile emitted for its expert, handed to every weight run.
-    step_state: Vec<Local>,
+    pub(super) step_state: Vec<Local>,
 }
 
 impl Rounds {
@@ -1197,14 +1198,14 @@ impl Rounds {
 
 /// A round's dot: the unrolled micro-tile steps over the two staged tiles into the lane's accumulator.
 pub(super) struct Dot<'a> {
-    shape: LaunchShape,
-    packed_lds: bool,
-    geometry: &'a Geometry,
-    acc: &'a mut Acc,
+    pub(super) shape: LaunchShape,
+    pub(super) packed_lds: bool,
+    pub(super) geometry: &'a Geometry,
+    pub(super) acc: &'a mut Acc,
 }
 
 impl Dot<'_> {
-    fn emit(&mut self, dot: &mut Emit) {
+    pub(super) fn emit(&mut self, dot: &mut Emit) {
         let micro = self.shape.micro;
         let [a_tile, b_tile] = self.shape.tiles();
         let (staged_a, staged_b) = if self.shape.alias_scratch {
@@ -1735,13 +1736,13 @@ pub(super) fn zero_init_crossing_locals(
             Ty::U32 => Rvalue::Use(Operand::Const(Constant::U32(0))),
             Ty::F32 => Rvalue::Use(Operand::Const(Constant::F32(0.0))),
             Ty::F64 => Rvalue::Use(Operand::Const(Constant::F64(0.0))),
-            Ty::F16 => Rvalue::FromLowBits {
+            Ty::F16 => Rvalue::Narrow {
                 to: Ty::F16,
-                operand: Operand::Const(Constant::U32(0)),
+                operand: Operand::Const(Constant::F32(0.0)),
             },
-            Ty::BF16 => Rvalue::FromLowBits {
+            Ty::BF16 => Rvalue::Narrow {
                 to: Ty::BF16,
-                operand: Operand::Const(Constant::U32(0)),
+                operand: Operand::Const(Constant::F32(0.0)),
             },
             Ty::Vec { elem, .. } => {
                 let zero_op = match *elem {
@@ -1755,9 +1756,9 @@ pub(super) fn zero_init_crossing_locals(
                         let tmp = al.add(Ty::F16, false);
                         inits.push(Statement::Assign(
                             Place::local(tmp),
-                            Rvalue::FromLowBits {
+                            Rvalue::Narrow {
                                 to: Ty::F16,
-                                operand: Operand::Const(Constant::U32(0)),
+                                operand: Operand::Const(Constant::F32(0.0)),
                             },
                         ));
                         copy(tmp)
@@ -1766,9 +1767,9 @@ pub(super) fn zero_init_crossing_locals(
                         let tmp = al.add(Ty::BF16, false);
                         inits.push(Statement::Assign(
                             Place::local(tmp),
-                            Rvalue::FromLowBits {
+                            Rvalue::Narrow {
                                 to: Ty::BF16,
-                                operand: Operand::Const(Constant::U32(0)),
+                                operand: Operand::Const(Constant::F32(0.0)),
                             },
                         ));
                         copy(tmp)

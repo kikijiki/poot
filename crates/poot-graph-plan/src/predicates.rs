@@ -1524,9 +1524,11 @@ pub(crate) fn is_tileable_matmul_in(g: GraphTables<'_>, eqn: &Eqn) -> bool {
         return false;
     }
     let ids = &value_ids(eqn)[..head_operands];
-    ids.len() == 2
-        && ids.iter().all(|&id| g.aval(id).dtype == DType::F32)
-        && g.aval(ids[1]).shape.len() == 2
+    if ids.len() != 2 || !ids.iter().all(|&id| g.aval(id).dtype == DType::F32) {
+        return false;
+    }
+    let b_shape = &g.aval(ids[1]).shape;
+    b_shape.len() >= 2 && b_shape[..b_shape.len() - 2].iter().all(|&d| d == 1)
 }
 
 /// Does this `MatMul` take the register-tiled GEMM with a weight slab per block (`blocks > 1`)? A

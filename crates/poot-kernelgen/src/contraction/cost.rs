@@ -146,6 +146,22 @@ impl ContractionCost {
         Self::tiled_terms(tiling, shape, caps).modelled_time(ratios)
     }
 
+    /// The modelled time of `shape` under `tiling` with an explicit total workgroup tile count `total_tiles`
+    /// (used for horizontal `SiblingTiled` contractions whose column tiles sum across ragged siblings and for
+    /// CU-wave-quantized fusion comparisons).
+    pub(super) fn tiled_for_tiles(
+        tiling: RegisterTiling,
+        shape: TiledShape,
+        total_tiles: usize,
+        caps: &poot_target::DeviceCaps,
+    ) -> f64 {
+        let ratios = caps.gemm_launch().calibrated.figures().cost;
+        let lane_count = tiling.workgroup_lanes() as f64;
+        let mut terms = Self::tiled_terms(tiling, shape, caps);
+        terms.occupancy = Self::fill(total_tiles as f64 * lane_count, caps);
+        terms.modelled_time(ratios)
+    }
+
     /// The terms [`Self::tiled`] weighs for `shape` under `tiling` on `caps`.
     pub(super) fn tiled_terms(
         tiling: RegisterTiling,

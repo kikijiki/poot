@@ -16,7 +16,7 @@
 //! same, and under an exact policy no reader narrows, so it changes nothing.
 
 use super::{Atom, DType, EditError, Eqn, FusedRegion, Graph, HashMap, HashSet, OpKind, ValueId};
-use poot_graph_ir::{ContractionHead, LocalId};
+use poot_graph_ir::{ContractionHead, LocalId, SiblingKind, SiblingOutput, TensorType};
 
 /// `g` with every value whose readers all narrow it to one dtype stored in that dtype, where `plans` (whether the
 /// target plans every one of these equations of a graph) admits the rewritten producer and every reader.
@@ -28,7 +28,9 @@ pub(crate) fn store_narrowed_activations(
     // Every read of each value: the reading equation's index and the operand position. A side output projection
     // names a value its region writes and reads none of its operand's data (POOT-1456), so it is no reader.
     let mut reads: HashMap<ValueId, Vec<(usize, usize)>> = HashMap::new();
+    let mut producer_eqn: HashMap<ValueId, usize> = HashMap::new();
     for (e, eqn) in g.eqns().iter().enumerate() {
+        producer_eqn.insert(eqn.out, e);
         if matches!(eqn.op, OpKind::SideOutput { .. }) {
             continue;
         }
@@ -51,6 +53,36 @@ pub(crate) fn store_narrowed_activations(
         let Some(dtype) = narrowing_dtype(&graph, readers) else {
             continue;
         };
+        if let OpKind::SideOutput { index, ty } = &eqn.op {
+            let [Atom::Value(parent_val)] = eqn.inputs.as_slice() else {
+                continue;
+            };
+            let Some(&parent_idx) = producer_eqn.get(parent_val) else {
+                continue;
+            };
+            let Some(new_parent_op) =
+                narrowing_sibling_output(&graph.eqns()[parent_idx].op, index + 1, dtype)
+            else {
+                continue;
+            };
+            let mut edit = graph.edit();
+            edit.eqn_mut(parent_idx).op = new_parent_op;
+            edit.eqn_mut(e).op = OpKind::SideOutput {
+                index: *index,
+                ty: TensorType::new(ty.shape.clone(), dtype),
+            };
+            edit.set_value_dtype(value, dtype);
+            let trial = edit.commit()?;
+            let probed: Vec<&Eqn> = [parent_idx, e]
+                .into_iter()
+                .chain(readers.iter().map(|&(r, _)| r))
+                .map(|i| &trial.eqns()[i])
+                .collect();
+            if plans(&trial, &probed) {
+                graph = trial;
+            }
+            continue;
+        }
         let Some(op) = narrowing_producer(&eqn.op, dtype) else {
             continue;
         };
@@ -69,8 +101,9 @@ pub(crate) fn store_narrowed_activations(
     Ok(graph)
 }
 
-/// The one dtype every read in `readers` narrows its value to, if each is the activation operand of a dense or
-/// packed contraction whose precision narrows it ([`poot_graph_ir::OperandPrecision::stored_activation`]) and all agree.
+/// The one dtype every read in `readers` narrows its value to, if each is the activation operand of a dense,
+/// packed, or separate tiled sibling contraction whose precision narrows it
+/// ([`poot_graph_ir::OperandPrecision::stored_activation`]) and all agree.
 fn narrowing_dtype(g: &Graph, readers: &[(usize, usize)]) -> Option<DType> {
     let mut dtypes = readers.iter().map(|&(e, position)| {
         let op = &g.eqns()[e].op;
@@ -81,6 +114,13 @@ fn narrowing_dtype(g: &Graph, readers: &[(usize, usize)]) -> Option<DType> {
                 | OpKind::PackedContraction { .. }
                 | OpKind::ContractionEpilogue {
                     head: ContractionHead::Dense { .. } | ContractionHead::Packed { .. },
+                    prologue: None,
+                    ..
+                }
+                | OpKind::SiblingContraction {
+                    kind: SiblingKind::Dense { .. } | SiblingKind::Packed { .. },
+                    prologue: None,
+                    output: SiblingOutput::Separate { .. },
                     ..
                 }
         );
@@ -92,9 +132,43 @@ fn narrowing_dtype(g: &Graph, readers: &[(usize, usize)]) -> Option<DType> {
     dtypes.all(|dtype| dtype == Some(first)).then_some(first)
 }
 
+/// Rewrite sibling `sibling` of a `Separate` `SiblingContraction` (`prologue: None`) so its epilogue
+/// stores narrowed `dtype`. Returns `None` if `op` is not such a sibling contraction or that sibling's
+/// epilogue already narrows or packs its output.
+fn narrowing_sibling_output(op: &OpKind, sibling: usize, dtype: DType) -> Option<OpKind> {
+    let OpKind::SiblingContraction {
+        kind: kind @ (SiblingKind::Dense { .. } | SiblingKind::Packed { .. }),
+        prologue: None,
+        output: SiblingOutput::Separate { epilogues },
+        precision,
+    } = op
+    else {
+        return None;
+    };
+    let slot = epilogues.get(sibling)?;
+    let new_region = match slot {
+        None => ContractionHead::identity_epilogue().narrowing_output(dtype),
+        Some(region) if region.narrowed_output().is_none() && region.pack.is_empty() => {
+            region.clone().narrowing_output(dtype)
+        }
+        Some(_) => return None,
+    };
+    let mut new_epilogues = epilogues.clone();
+    new_epilogues[sibling] = Some(new_region);
+    Some(OpKind::SiblingContraction {
+        kind: kind.clone(),
+        prologue: None,
+        output: SiblingOutput::Separate {
+            epilogues: new_epilogues,
+        },
+        precision: *precision,
+    })
+}
+
 /// The producer `op` with its result narrowed to `dtype` by a final `Cast`: a pointwise, row or epilogue region
-/// gains the step; a plain dense or packed contraction becomes the epilogue of that one step. `None` for any other op
-/// (a movement, an attention, a gather), whose body has no narrow store, and for a region already narrowing.
+/// gains the step; a plain dense, packed, or separate sibling contraction adds that narrowing step to its
+/// primary output. `None` for any other op (a movement, an attention, a gather), whose body has no narrow store,
+/// and for a region already narrowing.
 fn narrowing_producer(op: &OpKind, dtype: DType) -> Option<OpKind> {
     Some(match op {
         OpKind::Fused(region) if region.narrowed_output().is_none() && region.pack.is_empty() => {
@@ -145,6 +219,7 @@ fn narrowing_producer(op: &OpKind, dtype: DType) -> Option<OpKind> {
             }
             .narrowing_output(dtype),
         },
+        OpKind::SiblingContraction { .. } => return narrowing_sibling_output(op, 0, dtype),
         _ => return None,
     })
 }

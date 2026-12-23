@@ -342,6 +342,43 @@ impl PackedSiblingPlan {
         }
     }
 
+    /// Emit a tiled weight run (`count` consecutive `K` values of `row`) reading from `source_params`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "tiled weight run takes emitter, source buffers, row, k0, count, k, and weight_rows"
+    )]
+    pub(crate) fn emit_tiled_run(
+        &self,
+        e: &mut Emit,
+        source_params: &[Local],
+        row: Local,
+        k0: Local,
+        count: usize,
+        k: Local,
+        weight_rows: Local,
+    ) -> Vec<Local> {
+        match self {
+            Self::Blocks(plan) => {
+                plan.emit_run(e, Source::plain(source_params[0]), row, k0, count, k)
+            }
+            Self::Planar(plan) => {
+                let sources: Vec<Source> =
+                    source_params.iter().copied().map(Source::plain).collect();
+                plan.emit_run(
+                    e,
+                    PlanarRow {
+                        src: &sources,
+                        o: row,
+                        k_total: k,
+                        out_total: weight_rows,
+                    },
+                    k0,
+                    count,
+                )
+            }
+        }
+    }
+
     /// Resolve per-lane expert selection once before the `K` loop for an indexed packed sibling
     /// contraction, returning `(m, poison, readers)` with all `siblings` sharing the hoisted
     /// within-expert rows, `N`, and per-source slab word offsets.

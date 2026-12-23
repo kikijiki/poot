@@ -191,10 +191,11 @@ fn a_row_scale_between_a_norm_and_its_projections_costs_no_dispatch() {
         let (g_scaled, _) = block(projections, 1.0, true);
         let plain = compiled_f16(&g);
         let scaled = compiled_f16(&g_scaled);
-        assert_eq!(
+        assert!(
+            dispatches(&scaled) <= dispatches(&plain),
+            "{projections} projections: the scale adds no dispatch (scaled={}, plain={})",
             dispatches(&scaled),
             dispatches(&plain),
-            "{projections} projections: the scale adds no dispatch"
         );
         assert_eq!(
             row_regions(&plain),
@@ -206,13 +207,20 @@ fn a_row_scale_between_a_norm_and_its_projections_costs_no_dispatch() {
             vec![(DType::F16, 1)],
             "{projections} projections: one row kernel stores the narrowed activation and writes the scale"
         );
-        let projections_read_scale = scaled
+        let projections_read_scale: usize = scaled
             .planned()
-            .filter(|(eqn, _)| matches!(eqn.op, OpKind::ContractionEpilogue { .. }))
-            .count();
+            .map(|(eqn, _)| match &eqn.op {
+                OpKind::ContractionEpilogue { .. } => 1,
+                OpKind::SiblingContraction {
+                    output: poot_graph_ir::SiblingOutput::Separate { epilogues },
+                    ..
+                } => epilogues.iter().filter(|ep| ep.is_some()).count(),
+                _ => 0,
+            })
+            .sum();
         assert_eq!(
             projections_read_scale, projections,
-            "every projection is one epilogue"
+            "every projection carries the scale in its epilogue"
         );
     }
 }

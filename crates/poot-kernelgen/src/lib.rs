@@ -85,8 +85,8 @@ pub use contraction::{
     EpilogueInput, EpilogueLeaf, EpilogueStep, FRAGMENT, Feasibility, FragmentBlocks,
     FragmentOperand, GemvActivation, GemvBodyCost, GemvPrologue, GemvRows, GemvShape, LoadDepth,
     RegisterTiling, RunLength, Schedule, Selection, SiblingGemvMode, SiblingGemvSpec,
-    SiblingGemvWeights, SpillCheck, StagedWeight, TileSize, TiledRows, TiledShape, WarpLaneMap,
-    aie_contraction_schedule,
+    SiblingGemvWeights, SiblingTiledSpec, SiblingTiledWeights, SpillCheck, StagedWeight, TileSize,
+    TiledRows, TiledShape, WarpLaneMap, aie_contraction_schedule,
 };
 pub use data_movement::{
     EXPERT_GROUP_PARALLEL_MIN_ROWS, EXPERT_GROUP_TILE_ROWS, LaneStorage, MovementOp, MovementRead,

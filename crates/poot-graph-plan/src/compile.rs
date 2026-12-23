@@ -1291,7 +1291,12 @@ pub(crate) fn run_passes(
     }
     if let Some((backend, caps)) = lowers(Rewrite::FuseSiblingContractions) {
         pipeline.run("fuse_sibling_contractions", |g| {
-            transform::fuse_sibling_contractions(g, backend, caps)
+            transform::fuse_sibling_contractions(
+                g,
+                backend,
+                caps,
+                options.register_feedback.as_ref(),
+            )
         })?;
     }
     // A target whose row kernels write one row-width value fuses without side outputs or per-row scalar results
