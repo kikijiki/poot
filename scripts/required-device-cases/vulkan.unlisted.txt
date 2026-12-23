@@ -12,6 +12,7 @@ poot-vulkan-runtime	context::select::tests::a_gpu_outranks_a_software_device_lis
 poot-vulkan-runtime	context::select::tests::the_larger_device_local_heap_breaks_a_type_tie	raw Vulkan runtime row; selected by package so none goes unrun
 poot-vulkan-runtime	features::tests::a_device_without_robust_buffer_access_is_refused	raw Vulkan runtime row; selected by package so none goes unrun
 poot-vulkan-runtime	features::tests::integer_dot_product_requires_both_shader_int8_and_dot_product	raw Vulkan runtime row; selected by package so none goes unrun
+poot-vulkan-runtime	features::tests::native_f16_storage_requires_both_storage16_and_shader_float16	raw Vulkan runtime row; selected by package so none goes unrun
 poot-vulkan-runtime	features::tests::the_enabled_core_features_include_robust_buffer_access	raw Vulkan runtime row; selected by package so none goes unrun
 poot-vulkan-runtime	hazards::tests::arena_byte_ranges_separate_disjoint_views_and_catch_war_waw_and_whole_size	raw Vulkan runtime row; selected by package so none goes unrun
 poot-vulkan-runtime	hazards::tests::compute_barrier_preserves_unsynced_compute_writes_for_later_transfer	raw Vulkan runtime row; selected by package so none goes unrun
