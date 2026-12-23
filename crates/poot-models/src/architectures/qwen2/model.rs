@@ -891,18 +891,23 @@ mod tests {
             1,
             "the embedding"
         );
-        assert_eq!(
-            count(|op| matches!(
-                op,
+        let packed_projections: usize = claimed
+            .eqns()
+            .iter()
+            .map(|e| match &e.op {
                 OpKind::PackedContraction { .. }
-                    | OpKind::ContractionEpilogue {
-                        head: ContractionHead::Packed { .. },
-                        ..
-                    }
-            )),
-            15,
-            "14 projections and the head"
-        );
+                | OpKind::ContractionEpilogue {
+                    head: ContractionHead::Packed { .. },
+                    ..
+                } => 1,
+                OpKind::SiblingContraction {
+                    kind: poot_graph_ir::SiblingKind::Packed { descriptors },
+                    ..
+                } => descriptors.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(packed_projections, 15, "14 projections and the head");
         assert_eq!(count(|op| matches!(op, OpKind::PackedDequant { .. })), 0);
 
         let zeros: Vec<Vec<f32>> = claimed

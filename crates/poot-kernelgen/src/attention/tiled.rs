@@ -528,12 +528,7 @@ pub(super) fn tiled_body(
             });
         }
 
-        let selection = match (
-            mask_kind,
-            block_pos,
-            layout.cand_array(),
-            layout.is_double_async(),
-        ) {
+        let selection = match (mask_kind, block_pos, layout.cand_array(), layout.br == 1) {
             (MaskKind::Blocks { ratio, k }, Some(pos), Some(cand_array), true) => Some(
                 emit_block_selection(c, tile, mask, pos, (ratio, k, lk), cand_array),
             ),
@@ -543,9 +538,9 @@ pub(super) fn tiled_body(
             mask_kind,
             block_pos,
             layout.cand_array(),
-            layout.is_double_async(),
+            !layout.is_double_async() && layout.br > 1,
         ) {
-            (MaskKind::Blocks { ratio, k }, Some(pos), Some(cand_array), false) => {
+            (MaskKind::Blocks { ratio, k }, Some(pos), Some(cand_array), true) => {
                 Some(emit_multi_block_selection(
                     c,
                     tile,
@@ -719,19 +714,32 @@ pub(super) fn tiled_body(
         } else if let Some(reg_state) = warp_softmax.as_mut() {
             emit_single_warp_softmax_walk(c, &walk, reg_state, &mut acc_o);
         } else {
-            match &walk.multi_selection {
-                None => {
+            match (walk.selection, &walk.multi_selection) {
+                (Some(sel), _) => {
+                    count(c, cu(0), sel.candidates, bc, |c, c0| {
+                        let has_any = emit_block_has_any(c, &sel, c0, bc);
+                        c.if_then(has_any, |c| {
+                            emit_populate_candidates(c, &sel, (lane, lanes), c0, bc);
+                            c.barrier();
+                            let keys = BlockKeys::Selected {
+                                cand_array: sel.cand_array,
+                            };
+                            emit_key_block(c, &walk, keys, c0, &mut acc_o);
+                        });
+                    });
+                }
+                (None, Some(sel)) => {
+                    emit_selected_single_walk(c, &walk, sel, |c, keys, c0| {
+                        emit_key_block(c, &walk, keys, c0, &mut acc_o);
+                    });
+                }
+                (None, None) => {
                     count_to(c, op(walk.keys.first), op(walk.keys.end), bc, |c, k0| {
                         let keys = BlockKeys::Dense {
                             k0,
                             end: walk.keys.end,
                         };
                         emit_key_block(c, &walk, keys, k0, &mut acc_o);
-                    });
-                }
-                Some(sel) => {
-                    emit_selected_single_walk(c, &walk, sel, |c, keys, c0| {
-                        emit_key_block(c, &walk, keys, c0, &mut acc_o);
                     });
                 }
             }

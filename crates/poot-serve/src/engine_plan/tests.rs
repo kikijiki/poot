@@ -1000,6 +1000,9 @@ fn every_candidates_planned_bytes_equal_a_real_preparation_without_reading_weigh
 /// per-head K and V activations on decode and short chunks: `Activation` 910740 -> 831988, 455524 -> 416628 and
 /// 228288 -> 208580. POOT-1392 folds single-row decode reduction prologues into consuming GEMVs,
 /// removing the 16-byte single-row intermediate at one row: `Activation` 208580 -> 208564.
+/// POOT-1776 fuses multi-token prefill (`M > 1`) shared-activation projections into `SiblingTiled`, dropping `Meta`
+/// (`17684 -> 15584` at 4 and 2 rows, `15764 -> 13964` at 1 row) and co-allocating simultaneous sibling outputs
+/// on the `max_seq` prefill entry (`Activation` `831988 -> 858852`, `416628 -> 430132`, and `208564 -> 215048`).
 ///
 /// Mutation: size a dense weight from `shape[..1]` in `WeightResidency::upload`'s size-only path; `Weight`
 /// is no longer 5216 and this row goes red.
@@ -1018,17 +1021,17 @@ fn the_planned_footprints_match_the_numbers_the_full_load_pass_produced() {
         (
             4,
             64,
-            "Activation=831988 Input=156060 Meta=17684 State=12544 Weight=5216",
+            "Activation=858852 Input=156060 Meta=15584 State=12544 Weight=5216",
         ),
         (
             2,
             64,
-            "Activation=416628 Input=102348 Meta=17684 State=6272 Weight=5216",
+            "Activation=430132 Input=102348 Meta=15584 State=6272 Weight=5216",
         ),
         (
             1,
             64,
-            "Activation=208564 Input=75492 Meta=15764 State=3136 Weight=5216",
+            "Activation=215048 Input=75492 Meta=13964 State=3136 Weight=5216",
         ),
     ];
     let domain = candidates(&handle, &args);

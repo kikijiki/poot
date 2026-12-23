@@ -306,19 +306,36 @@ fn router_choices_are_serial(program: &Program, tokens: usize, experts: usize) -
     let g = program.graph();
     g.eqns()
         .iter()
-        .filter(|eqn| {
-            matches!(
-                eqn.op,
+        .filter_map(|eqn| {
+            if g.aval(eqn.out).shape != [tokens, experts] {
+                return None;
+            }
+            match &eqn.op {
                 OpKind::MatMul { .. }
-                    | OpKind::DenseContraction { .. }
-                    | OpKind::ContractionEpilogue { .. }
-            ) && g.aval(eqn.out).shape == [tokens, experts]
-        })
-        .map(|eqn| {
-            matches!(
-                program.kernel_choice(eqn),
-                KernelChoice::Generated(KernelRequest::Contraction(ContractionSpec::Serial { .. }))
-            )
+                | OpKind::DenseContraction { .. }
+                | OpKind::ContractionEpilogue { .. }
+                | OpKind::SiblingContraction { .. } => Some(matches!(
+                    program.kernel_choice(eqn),
+                    KernelChoice::Generated(KernelRequest::Contraction(
+                        ContractionSpec::Serial { .. }
+                    ))
+                )),
+                OpKind::SideOutput { .. } => {
+                    let [poot_graph_ir::Atom::Value(parent_val)] = eqn.inputs.as_slice() else {
+                        return None;
+                    };
+                    let parent_eqn = g.eqns().iter().find(|e| e.out == *parent_val)?;
+                    matches!(parent_eqn.op, OpKind::SiblingContraction { .. }).then(|| {
+                        matches!(
+                            program.kernel_choice(parent_eqn),
+                            KernelChoice::Generated(KernelRequest::Contraction(
+                                ContractionSpec::Serial { .. }
+                            ))
+                        )
+                    })
+                }
+                _ => None,
+            }
         })
         .collect()
 }

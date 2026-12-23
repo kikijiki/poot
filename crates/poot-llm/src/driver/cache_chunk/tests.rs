@@ -300,6 +300,10 @@ fn fit_prefill_chunk_caps_auto_by_llc_and_preserves_explicit_and_unknown_llc() {
         memory_budget_bytes: Some(big_vram),
         ..poot_test_util::device_caps::vulkan_rdna3_igpu()
     };
+    let vulkan_f32_caps = DeviceCaps {
+        two_byte_floats: poot_target::TwoByteFloats::NONE,
+        ..vulkan_caps
+    };
     let rocm_caps = DeviceCaps {
         memory_budget_bytes: Some(big_vram),
         ..poot_test_util::device_caps::default_caps_for(Backend::AmdGcn(AmdArch::gfx1151()))
@@ -336,17 +340,30 @@ fn fit_prefill_chunk_caps_auto_by_llc_and_preserves_explicit_and_unknown_llc() {
         extract_profile(&programs).unwrap()
     };
     let vulkan_profile = measure_profile(&handle, Backend::SpirvVulkan, vulkan_caps);
+    let vulkan_f32_profile = measure_profile(&handle, Backend::SpirvVulkan, vulkan_f32_caps);
     let rocm_profile = measure_profile(&handle, Backend::AmdGcn(AmdArch::gfx1151()), rocm_caps);
     assert_eq!(vulkan_profile.moe, None);
     assert_eq!(rocm_profile.moe, None);
+    assert_eq!(
+        vulkan_profile.arena_bytes_per_token, rocm_profile.arena_bytes_per_token,
+        "Vulkan F16-narrowed ({}) must match ROCm F16-narrowed ({})",
+        vulkan_profile.arena_bytes_per_token, rocm_profile.arena_bytes_per_token
+    );
     assert!(
-        vulkan_profile.arena_bytes_per_token > rocm_profile.arena_bytes_per_token,
-        "Vulkan F32 ({}) must exceed ROCm F16-narrowed ({})",
-        vulkan_profile.arena_bytes_per_token,
+        vulkan_f32_profile.arena_bytes_per_token > rocm_profile.arena_bytes_per_token,
+        "F32-only SPIR-V ({}) must exceed ROCm F16-narrowed ({})",
+        vulkan_f32_profile.arena_bytes_per_token,
         rocm_profile.arena_bytes_per_token
     );
 
-    // (a) Strix Halo Vulkan (32 MiB LLC, F32): 4B-width selects 512, 27B-width steps down to 256.
+    // (a) Strix Halo 32 MiB LLC without two-byte float storage (F32): 4B-width selects 512, 27B-width steps down to 256.
+    let vulkan_f32_targets = TargetSet::single(
+        DeviceId(0),
+        Target::Gpu {
+            backend: Backend::SpirvVulkan,
+            caps: vulkan_f32_caps,
+        },
+    );
     let vulkan_targets = TargetSet::single(
         DeviceId(0),
         Target::Gpu {
@@ -356,9 +373,9 @@ fn fit_prefill_chunk_caps_auto_by_llc_and_preserves_explicit_and_unknown_llc() {
     );
     let vulkan_auto = fit_prefill_chunk(
         &handle,
-        &vulkan_targets,
-        DeviceOptions::none_for(&vulkan_targets),
-        || observe_target(&vulkan_targets, big_vram),
+        &vulkan_f32_targets,
+        DeviceOptions::none_for(&vulkan_f32_targets),
+        || observe_target(&vulkan_f32_targets, big_vram),
         &options,
         &shapes_of(PROMPTS_2048),
         PrefillChunkPolicy::Auto(&candidates_2048),
@@ -367,14 +384,14 @@ fn fit_prefill_chunk_caps_auto_by_llc_and_preserves_explicit_and_unknown_llc() {
     assert_eq!(
         vulkan_auto.chunk.get(),
         512,
-        "Strix Halo Vulkan 4B F32 auto chunk must equal 512 (profile={vulkan_profile:?})"
+        "Strix Halo 4B F32 auto chunk must equal 512 (profile={vulkan_f32_profile:?})"
     );
 
     let vulkan_27b_auto = fit_prefill_chunk(
         &handle_27b,
-        &vulkan_targets,
-        DeviceOptions::none_for(&vulkan_targets),
-        || observe_target(&vulkan_targets, big_vram),
+        &vulkan_f32_targets,
+        DeviceOptions::none_for(&vulkan_f32_targets),
+        || observe_target(&vulkan_f32_targets, big_vram),
         &options,
         &shapes_of(PROMPTS_2048),
         PrefillChunkPolicy::Auto(&candidates_2048),
@@ -383,7 +400,7 @@ fn fit_prefill_chunk_caps_auto_by_llc_and_preserves_explicit_and_unknown_llc() {
     assert_eq!(
         vulkan_27b_auto.chunk.get(),
         256,
-        "Strix Halo Vulkan 27B F32 auto chunk must step down to 256 via single-slot guard"
+        "Strix Halo 27B F32 auto chunk must step down to 256 via single-slot guard"
     );
 
     // (b) RTX PRO 6000 sm_120 (128 MiB L2, 96 GiB VRAM): Auto at ISL=8192 selects 1024.
