@@ -544,13 +544,11 @@ fn gdn_scan(
         (o, vec![unfold_state(next)?])
     };
 
-    let normed = ops::rmsnorm(b, o, norm_scale, eps)?;
-    let gate = output_gate.apply(b, heads_first(b, z, hv, hd)?)?;
+    let o_t = b.transpose(o, vec![0, 2, 1, 3])?;
+    let normed = ops::rmsnorm(b, o_t, norm_scale, eps)?;
+    let gate = output_gate.apply(b, b.reshape(z, vec![rows, t, hv, hd])?)?;
     let gated = b.binary(ElementwiseBinOp::Mul, normed, gate)?;
-    let flat = b.reshape(
-        b.transpose(gated, vec![0, 2, 1, 3])?,
-        vec![rows, t, value_dim],
-    )?;
+    let flat = b.reshape(gated, vec![rows, t, value_dim])?;
     Ok((flat, states))
 }
 
@@ -1107,6 +1105,532 @@ mod tests {
                 return Err(ParamError::new("gdn_chunk", ConfigReason::Unsupported));
             }
             Ok(Self { chunk, ..self })
+        }
+    }
+
+    /// Reference helper tracing the previous `gdn_scan` order (heads_first before L2 norm,
+    /// heads_first on `z`, and post-gate transpose back to `[rows, t, hv, hd]`) for SC-001
+    /// bit-identity comparison.
+    fn previous_gdn_scan(
+        b: &Builder,
+        inputs: ScanInputs,
+        state: Traced,
+        recurrence: &Recurrence,
+    ) -> Result<(Traced, Traced), TraceError> {
+        let ScanInputs {
+            conv_out,
+            z,
+            beta,
+            g,
+            norm_scale,
+        } = inputs;
+        let Recurrence {
+            dims: d,
+            order,
+            eps,
+            chunk,
+            output_gate,
+            ..
+        } = *recurrence;
+        let shape = b.aval(conv_out)?.shape;
+        let (rows, t) = (shape[0], shape[1]);
+        let (hk, hv, hd) = (d.key_heads, d.value_heads, d.head_dim);
+        let (key_dim, value_dim) = (d.key_dim(), d.value_dim());
+
+        let q = b.slice(conv_out, 2, 0, key_dim)?;
+        let k = b.slice(conv_out, 2, key_dim, 2 * key_dim)?;
+        let v = b.slice(conv_out, 2, 2 * key_dim, d.conv_channels())?;
+        let q = order.expand(
+            b,
+            l2_norm_last(b, heads_first(b, q, hk, hd)?, eps)?,
+            d.n_rep(),
+        )?;
+        let k = order.expand(
+            b,
+            l2_norm_last(b, heads_first(b, k, hk, hd)?, eps)?,
+            d.n_rep(),
+        )?;
+        let v = heads_first(b, v, hv, hd)?;
+        let g = heads_first(b, g, hv, 1)?;
+        let beta = heads_first(b, beta, hv, 1)?;
+
+        let fold = |y: Traced| {
+            if rows == 1 {
+                return Ok::<_, TraceError>(y);
+            }
+            let mut shape = b.aval(y)?.shape;
+            shape.splice(0..2, [1, rows * hv]);
+            Ok::<_, TraceError>(b.reshape(y, shape)?)
+        };
+        let unfold_state = |s: Traced| -> Result<Traced, TraceError> {
+            if rows == 1 {
+                Ok(s)
+            } else {
+                Ok(b.reshape(s, vec![rows, hv, hd, hd])?)
+            }
+        };
+        let c = chunk.min(t.next_power_of_two());
+        let ScanResult {
+            y: o, s_out: next, ..
+        } = b.scan(
+            ScanAttrs::new(ScanFamily::DeltaRule, c),
+            &[
+                fold(q)?,
+                fold(k)?,
+                fold(v)?,
+                fold(g)?,
+                fold(beta)?,
+                fold(state)?,
+            ],
+        )?;
+        let o = if rows == 1 {
+            o
+        } else {
+            b.reshape(o, vec![rows, hv, t, hd])?
+        };
+        let normed = ops::rmsnorm(b, o, norm_scale, eps)?;
+        let gate = output_gate.apply(b, heads_first(b, z, hv, hd)?)?;
+        let gated = b.binary(ElementwiseBinOp::Mul, normed, gate)?;
+        let flat = b.reshape(
+            b.transpose(gated, vec![0, 2, 1, 3])?,
+            vec![rows, t, value_dim],
+        )?;
+        Ok((flat, unfold_state(next)?))
+    }
+
+    /// POOT-1786 SC-001 (bit-identity): `gdn_scan` evaluating `[rows, t, hv, hd]` gated RMSNorm
+    /// over `transpose(o, [0, 2, 1, 3])` (keeping `heads_first(q/k)` before `l2_norm_last` as a
+    /// zero-dispatch `Plan::View`) matches the previous trace order bit-for-bit (`to_bits`) under
+    /// `poot-eval` across `GdnHeadOrder::{Tiled, Grouped}`, `OutputGate::{Silu, Sigmoid}`,
+    /// `rows in {1, 2}`, and `tokens in {1, 64, 128}`.
+    #[test]
+    fn gdn_scan_matches_previous_trace_order_bit_for_bit() {
+        use poot_eval::{EvalOptions, Value, eval};
+        use poot_graph_ir::{Outputs, StateRole};
+        use poot_tensor::HostTensor;
+        use std::collections::HashMap;
+
+        let d = GdnDims::new(2, 4, 4).unwrap();
+        let conv_ch = d.conv_channels();
+        let val_dim = d.value_dim();
+        for order in [GdnHeadOrder::Tiled, GdnHeadOrder::Grouped] {
+            for output_gate in [OutputGate::Silu, OutputGate::Sigmoid] {
+                for rows in [1usize, 2] {
+                    for tokens in [1usize, 64, 128] {
+                        let rec = Recurrence {
+                            dims: d,
+                            order,
+                            eps: EPS,
+                            chunk: DEFAULT_CHUNK,
+                            output_gate,
+                            emit_positions: false,
+                        };
+                        let build = |use_new: bool| {
+                            let b = Builder::for_tests();
+                            let conv_out = b
+                                .slot_named(
+                                    Slot::Activation,
+                                    "conv_out",
+                                    TensorType::f32(vec![rows, tokens, conv_ch]),
+                                )
+                                .unwrap();
+                            let z = b
+                                .slot_named(
+                                    Slot::Activation,
+                                    "z",
+                                    TensorType::f32(vec![rows, tokens, val_dim]),
+                                )
+                                .unwrap();
+                            let beta = b
+                                .slot_named(
+                                    Slot::Activation,
+                                    "beta",
+                                    TensorType::f32(vec![rows, tokens, d.value_heads]),
+                                )
+                                .unwrap();
+                            let g = b
+                                .slot_named(
+                                    Slot::Activation,
+                                    "g",
+                                    TensorType::f32(vec![rows, tokens, d.value_heads]),
+                                )
+                                .unwrap();
+                            let scale = b
+                                .slot_named(
+                                    Slot::Activation,
+                                    "scale",
+                                    TensorType::f32(vec![d.head_dim]),
+                                )
+                                .unwrap();
+                            let state = b
+                                .state_input(
+                                    "state",
+                                    TensorType::f32(vec![
+                                        rows,
+                                        d.value_heads,
+                                        d.head_dim,
+                                        d.head_dim,
+                                    ]),
+                                    StateRole::Recurrent,
+                                )
+                                .unwrap();
+                            let inputs = ScanInputs {
+                                conv_out,
+                                z,
+                                beta,
+                                g,
+                                norm_scale: scale,
+                            };
+                            let (flat, next_state) = if use_new {
+                                let (flat, states) = gdn_scan(&b, inputs, state, &rec).unwrap();
+                                (flat, states[0])
+                            } else {
+                                previous_gdn_scan(&b, inputs, state, &rec).unwrap()
+                            };
+                            let graph = b
+                                .finish(Outputs::new(flat).with_state(&[(state, next_state)]))
+                                .unwrap();
+                            (
+                                graph,
+                                [
+                                    conv_out.id(),
+                                    z.id(),
+                                    beta.id(),
+                                    g.id(),
+                                    scale.id(),
+                                    state.id(),
+                                ],
+                            )
+                        };
+
+                        let (new_g, new_ids) = build(true);
+                        let (old_g, old_ids) = build(false);
+
+                        let conv_vals = oracle::random(rows * tokens * conv_ch, 101);
+                        let z_vals = oracle::random(rows * tokens * val_dim, 102);
+                        let beta_vals: Vec<f32> =
+                            oracle::random(rows * tokens * d.value_heads, 103)
+                                .into_iter()
+                                .map(|v| v.abs() * 0.4 + 0.1)
+                                .collect();
+                        let g_vals: Vec<f32> = oracle::random(rows * tokens * d.value_heads, 104)
+                            .into_iter()
+                            .map(|v| -v.abs() * 0.2 - 0.05)
+                            .collect();
+                        let scale_vals: Vec<f32> =
+                            (0..d.head_dim).map(|i| 0.75 + 0.1 * i as f32).collect();
+                        let state_vals =
+                            oracle::random(rows * d.value_heads * d.head_dim * d.head_dim, 105);
+
+                        let make_inputs = |ids: [poot_graph_ir::ValueId; 6]| {
+                            let mut map = HashMap::new();
+                            map.insert(
+                                ids[0],
+                                Value::from(HostTensor::f32(
+                                    vec![rows, tokens, conv_ch],
+                                    conv_vals.clone(),
+                                )),
+                            );
+                            map.insert(
+                                ids[1],
+                                Value::from(HostTensor::f32(
+                                    vec![rows, tokens, val_dim],
+                                    z_vals.clone(),
+                                )),
+                            );
+                            map.insert(
+                                ids[2],
+                                Value::from(HostTensor::f32(
+                                    vec![rows, tokens, d.value_heads],
+                                    beta_vals.clone(),
+                                )),
+                            );
+                            map.insert(
+                                ids[3],
+                                Value::from(HostTensor::f32(
+                                    vec![rows, tokens, d.value_heads],
+                                    g_vals.clone(),
+                                )),
+                            );
+                            map.insert(
+                                ids[4],
+                                Value::from(HostTensor::f32(vec![d.head_dim], scale_vals.clone())),
+                            );
+                            map.insert(
+                                ids[5],
+                                Value::from(HostTensor::f32(
+                                    vec![rows, d.value_heads, d.head_dim, d.head_dim],
+                                    state_vals.clone(),
+                                )),
+                            );
+                            map
+                        };
+
+                        let new_res =
+                            eval(&new_g, &make_inputs(new_ids), EvalOptions::default()).unwrap();
+                        let old_res =
+                            eval(&old_g, &make_inputs(old_ids), EvalOptions::default()).unwrap();
+
+                        let new_out_bits: Vec<u32> = new_res
+                            .output
+                            .into_host()
+                            .unwrap()
+                            .as_f32()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect();
+                        let old_out_bits: Vec<u32> = old_res
+                            .output
+                            .into_host()
+                            .unwrap()
+                            .as_f32()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect();
+                        assert_eq!(
+                            new_out_bits, old_out_bits,
+                            "flat output bits differ for order={order:?} gate={output_gate:?} rows={rows} tokens={tokens}"
+                        );
+
+                        let new_s_bits: Vec<u32> = new_res.state[0]
+                            .as_host()
+                            .unwrap()
+                            .as_f32()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect();
+                        let old_s_bits: Vec<u32> = old_res.state[0]
+                            .as_host()
+                            .unwrap()
+                            .as_f32()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect();
+                        assert_eq!(
+                            new_s_bits, old_s_bits,
+                            "state bits differ for order={order:?} gate={output_gate:?} rows={rows} tokens={tokens}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// POOT-1786 SC-001 (compiled prefill movement elimination): a compiled `M = 128` `Narrow`
+    /// GDN prefill graph emits `0` `OpKind::Broadcast` dispatches for `q`/`k`, `0` `OpKind::Slice`
+    /// dispatches on `Scan` outputs, and `0` post-scan materialized `OpKind::Transpose` dispatches
+    /// on `z` or `gated` (`o`'s `[0, 2, 1, 3]` transpose is promoted to `Plan::View`), while
+    /// lowering `OpKind::Scan` to the 3-dispatch `DeltaChunk` pipeline with `qk_repeat` and
+    /// `SplitY` (`SideOutput(0)`).
+    ///
+    /// Mutation: restore `heads_first(z)` / post-gate transpose in `gdn_scan`, or skip
+    /// `chunked_eligible` in `optimize_scans`; the movement-dispatch assertions below go red.
+    #[test]
+    fn compiled_gdn_prefill_eliminates_qk_broadcast_scan_slice_and_post_scan_transpose() {
+        use poot_graph_ir::{Atom, MatmulPrecision, OpKind, ScanOutput, ScanQkRepeat};
+        use poot_graph_plan::{CompileLimits, CompileOptions, KernelChoice, Plan, Target, compile};
+        use poot_kernelgen::{DeltaChunkStage, KernelRequest};
+        use poot_target::{AmdArch, Backend};
+        use poot_test_util::device_caps::{default_caps_for, vulkan_rdna3_igpu};
+
+        let (hk, hv, hd, width, kernel, tokens) =
+            (4usize, 8usize, 64usize, 128usize, 4usize, 128usize);
+        let rep = hv / hk;
+        let targets = [
+            (
+                "rocm",
+                Target::Gpu {
+                    backend: Backend::AmdGcn(AmdArch::gfx1151()),
+                    caps: default_caps_for(Backend::AmdGcn(AmdArch::gfx1151())),
+                },
+            ),
+            (
+                "vulkan",
+                Target::Gpu {
+                    backend: Backend::SpirvVulkan,
+                    caps: vulkan_rdna3_igpu(),
+                },
+            ),
+        ];
+
+        for (case_name, order, gate, expected_rep) in [
+            (
+                "tiled_sigmoid",
+                GdnHeadOrder::Tiled,
+                OutputGate::Sigmoid,
+                ScanQkRepeat::Tiled(rep),
+            ),
+            (
+                "grouped_silu",
+                GdnHeadOrder::Grouped,
+                OutputGate::Silu,
+                ScanQkRepeat::Grouped(rep),
+            ),
+        ] {
+            let p = GdnParams::new(hk, hv, hd, kernel, NormParams::new(EPS).unwrap(), order)
+                .unwrap()
+                .with_output_gate(gate);
+            let conv_ch = p.conv_channels();
+            let val_dim = p.value_dim();
+            let mut fx = Fx::new(77);
+            for (role, shape) in [
+                (GdnRole::Qkv, vec![conv_ch, width]),
+                (GdnRole::Z, vec![val_dim, width]),
+                (GdnRole::Beta, vec![hv, width]),
+                (GdnRole::Alpha, vec![hv, width]),
+                (GdnRole::DtBias, vec![hv]),
+                (GdnRole::Conv, vec![conv_ch, 1, kernel]),
+                (GdnRole::A, vec![hv]),
+                (GdnRole::GateNorm, vec![hd]),
+                (GdnRole::Out, vec![width, val_dim]),
+            ] {
+                fx.f32(id(role), &shape);
+            }
+            let w = GdnWeights::new(&fx.map(), 0, width, &p).unwrap();
+            let b = Builder::for_tests();
+            let step = Step::new(&b, step_shape(tokens, tokens + 16, LogitRows::All)).unwrap();
+            let xs = b
+                .slot_named(
+                    Slot::Activation,
+                    "x",
+                    TensorType::f32(vec![1, tokens, width]),
+                )
+                .unwrap();
+            let y = gdn(&b, &step, 0, xs, &w, &p).unwrap();
+            let g = step.finish(b, y).unwrap();
+
+            for (target_name, target) in targets {
+                let program = compile(
+                    &g,
+                    &target,
+                    &CompileOptions::new(CompileLimits::STANDARD)
+                        .with_matmul_precision(MatmulPrecision::Narrow),
+                )
+                .unwrap_or_else(|e| panic!("{case_name} on {target_name}: compile failed: {e:?}"));
+
+                let (scan_idx, scan_eqn, scan_plan) = program
+                    .planned()
+                    .enumerate()
+                    .find_map(|(i, (e, plan))| {
+                        matches!(e.op, OpKind::Scan(_)).then_some((i, e, plan))
+                    })
+                    .expect("compiled GDN layer contains OpKind::Scan");
+                assert!(
+                    matches!(
+                        scan_eqn.op,
+                        OpKind::Scan(a) if a.qk_repeat == expected_rep && a.output == ScanOutput::SplitY
+                    ),
+                    "{case_name} on {target_name}: expected Scan({expected_rep:?}, SplitY), got {:?}",
+                    scan_eqn.op
+                );
+                let Plan::Dispatches(dispatches) = scan_plan else {
+                    panic!("{case_name} on {target_name}: expected Plan::Dispatches for Scan");
+                };
+                assert_eq!(
+                    dispatches.len(),
+                    3,
+                    "{case_name} on {target_name}: expected 3-dispatch DeltaChunk pipeline"
+                );
+                let chunk_out = dispatches
+                    .iter()
+                    .find(|d| {
+                        matches!(
+                            d.choice(),
+                            KernelChoice::Generated(KernelRequest::DeltaChunk(spec))
+                                if matches!(spec.stage, DeltaChunkStage::ChunkOut { .. })
+                        )
+                    })
+                    .expect("ChunkOut dispatch present");
+                assert_eq!(
+                    chunk_out.binding().side_writes(),
+                    1,
+                    "{case_name} on {target_name}: ChunkOut must bind SideOut(0) for s_final"
+                );
+                assert!(
+                    matches!(
+                        chunk_out.choice(),
+                        KernelChoice::Generated(KernelRequest::DeltaChunk(spec))
+                            if spec.split_state && spec.qk_repeat == expected_rep
+                    ),
+                    "{case_name} on {target_name}: unexpected ChunkOut spec {:?}",
+                    chunk_out.choice()
+                );
+
+                // 0 materialized Broadcast dispatches (q/k repeats folded into Scan).
+                let broadcast_dispatches: usize = program
+                    .planned()
+                    .filter(|(e, plan)| {
+                        matches!(e.op, OpKind::Broadcast { .. })
+                            && matches!(plan, Plan::Dispatches(_))
+                    })
+                    .count();
+                assert_eq!(
+                    broadcast_dispatches, 0,
+                    "{case_name} on {target_name}: expected 0 materialized Broadcast dispatches"
+                );
+
+                // 0 Slice equations or dispatches on the Scan output (`y` and `s_out` split directly).
+                let scan_slices: usize = program
+                    .planned()
+                    .filter(|(e, _)| {
+                        matches!(e.op, OpKind::Slice { .. })
+                            && e.inputs.contains(&Atom::Value(scan_eqn.out))
+                    })
+                    .count();
+                assert_eq!(
+                    scan_slices, 0,
+                    "{case_name} on {target_name}: expected 0 Slice consumers of Scan output"
+                );
+
+                // Pre-scan: `q` and `k` `heads_first` transposes stay zero-dispatch `Plan::View`
+                // inputs into `FusedRow(l2_norm_last)` (only `v`, `g`, `beta` materialize pre-scan
+                // transposes).
+                let pre_scan_transpose_dispatches: usize = program
+                    .planned()
+                    .enumerate()
+                    .filter(|(i, (e, plan))| {
+                        *i < scan_idx
+                            && matches!(e.op, OpKind::Transpose { .. })
+                            && matches!(plan, Plan::Dispatches(_))
+                    })
+                    .count();
+                assert_eq!(
+                    pre_scan_transpose_dispatches, 3,
+                    "{case_name} on {target_name}: expected only v/g/beta (3) pre-scan Transpose dispatches (q/k stay Plan::View)"
+                );
+
+                // 0 post-scan materialized Transpose dispatches (no z or gated transpose), and `o`'s
+                // `[0, 2, 1, 3]` transpose is promoted to a zero-dispatch `Plan::View`.
+                let post_scan_transpose_dispatches: usize = program
+                    .planned()
+                    .enumerate()
+                    .filter(|(i, (e, plan))| {
+                        *i > scan_idx
+                            && matches!(e.op, OpKind::Transpose { .. })
+                            && matches!(plan, Plan::Dispatches(_))
+                    })
+                    .count();
+                assert_eq!(
+                    post_scan_transpose_dispatches, 0,
+                    "{case_name} on {target_name}: expected 0 post-scan materialized Transpose dispatches"
+                );
+                let o_transpose_view = program
+                    .planned()
+                    .enumerate()
+                    .any(|(i, (e, plan))| {
+                        i > scan_idx
+                            && matches!(e.op, OpKind::Transpose { ref perm } if perm.as_slice() == [0, 2, 1, 3])
+                            && matches!(plan, Plan::View { .. })
+                    });
+                assert!(
+                    o_transpose_view,
+                    "{case_name} on {target_name}: expected o's [0, 2, 1, 3] transpose to be Plan::View"
+                );
+            }
         }
     }
 }

@@ -19,7 +19,7 @@
 //! `MatmulPrecision::Exact`, single-wave / non-matrix-unit targets, or devices whose subgroup /
 //! scratch / grid / LDS limits do not fit fall back cleanly to streaming `ScanKernel::DeltaRule`.
 
-use poot_graph_ir::{FragmentDtype, MatmulPrecision, ScanLayout};
+use poot_graph_ir::{FragmentDtype, MatmulPrecision, ScanLayout, ScanOutput, ScanQkRepeat};
 use poot_kernel_ir::COLLECTIVE_LANES;
 use poot_kernelgen::{
     DELTA_CHUNK_MAX_DIM, DELTA_CHUNK_MIN_LDS_BYTES, DELTA_CHUNK_MIN_WORKGROUP, DELTA_CHUNK_SIZE,
@@ -61,15 +61,24 @@ fn chunked_fragment_config(caps: &DeviceCaps) -> Option<(FragmentDtype, Fragment
 }
 
 /// Try to lower a `ScanFamily::DeltaRule` equation to the 3-dispatch chunkwise `C = 64` UT/WY
-/// matrix-fragment pipeline. Returns `Ok(None)` when the shape, policy, or device capabilities do
-/// not admit the chunkwise pipeline so the caller falls back to streaming `ScanKernel::DeltaRule`.
+/// matrix-fragment pipeline (supporting `ScanQkRepeat::{None, Grouped, Tiled}` and
+/// `ScanOutput::{Packed, SplitY}`). Returns `Ok(None)` when the shape, policy, or device
+/// capabilities do not admit the chunkwise pipeline so the caller falls back to streaming
+/// `ScanKernel::DeltaRule`.
 pub(super) fn try_plan(
     site: Site<'_>,
     layout: &ScanLayout,
+    qk_repeat: ScanQkRepeat,
+    output: ScanOutput,
     backend: Backend,
     caps: &DeviceCaps,
 ) -> Result<Option<Planned>, PlanError> {
     let (h, l, d) = (layout.heads, layout.len, layout.width);
+    let split_state = match output {
+        ScanOutput::Packed => false,
+        ScanOutput::SplitY => true,
+        ScanOutput::StateOnly => return Ok(None),
+    };
     if l < DELTA_CHUNK_SIZE
         || !(MIN_CHUNKED_DIM..=DELTA_CHUNK_MAX_DIM).contains(&d)
         || site.matmul_precision() != MatmulPrecision::Narrow
@@ -98,11 +107,15 @@ pub(super) fn try_plan(
     let Some(state_elems) = h.checked_mul(d).and_then(|hd| hd.checked_mul(d)) else {
         return Ok(None);
     };
-    let Some(out_elems) = l
-        .checked_add(d)
-        .and_then(|rows| h.checked_mul(rows))
-        .and_then(|hr| hr.checked_mul(d))
-    else {
+    let Some(out_elems) = (if split_state {
+        l.checked_mul(h)
+            .and_then(|hl| hl.checked_mul(d))
+            .map(|y_elems| y_elems.max(state_elems))
+    } else {
+        l.checked_add(d)
+            .and_then(|rows| h.checked_mul(rows))
+            .and_then(|hr| hr.checked_mul(d))
+    }) else {
         return Ok(None);
     };
     if u32::try_from(n_chunks).is_err() {
@@ -136,9 +149,12 @@ pub(super) fn try_plan(
     let s_carry = ScratchId::new(1);
 
     let build_stage = |stage: DeltaChunkStage,
+                       stage_split_state: bool,
                        longest: usize|
      -> Result<Option<PlannedDispatch>, PlanError> {
-        let Ok(spec) = DeltaChunkSpec::for_caps(stage, h, l, d, caps) else {
+        let Ok(spec) =
+            DeltaChunkSpec::for_caps_with(stage, h, l, d, qk_repeat, stage_split_state, caps)
+        else {
             return Ok(None);
         };
         let request = KernelRequest::DeltaChunk(spec);
@@ -157,6 +173,7 @@ pub(super) fn try_plan(
             layout: fragment_layout,
             mask: TriMask::Strict,
         },
+        false,
         prep_elems,
     )?
     else {
@@ -168,6 +185,7 @@ pub(super) fn try_plan(
             layout: fragment_layout,
             bv,
         },
+        false,
         prep_elems.max(carry_elems),
     )?
     else {
@@ -179,11 +197,23 @@ pub(super) fn try_plan(
             layout: fragment_layout,
             mask: TriMask::Inclusive,
         },
+        split_state,
         prep_elems.max(carry_elems).max(out_elems),
     )?
     else {
         return Ok(None);
     };
+
+    let chunk_out_binding = Binding::new(
+        vec![
+            Source::Operand(0),
+            Source::Operand(1),
+            Source::Scratch(s_prep),
+            Source::Scratch(s_carry),
+        ],
+        Sink::Out,
+    )
+    .with_side_writes(usize::from(split_state));
 
     let dispatches = vec![
         wy_prep.bound(Binding::new(
@@ -204,15 +234,7 @@ pub(super) fn try_plan(
             ],
             Sink::Scratch(s_carry),
         )),
-        chunk_out.bound(Binding::new(
-            vec![
-                Source::Operand(0),
-                Source::Operand(1),
-                Source::Scratch(s_prep),
-                Source::Scratch(s_carry),
-            ],
-            Sink::Out,
-        )),
+        chunk_out.bound(chunk_out_binding),
     ];
 
     Planned::pipeline(dispatches, scratch).map(Some)
