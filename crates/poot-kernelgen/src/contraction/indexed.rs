@@ -215,8 +215,7 @@ pub(crate) fn indexed_contraction(
                 TiledLaunch::of(schedule, layout, precision, extents, lds_bytes)?,
                 layout,
                 lane,
-                extents.k,
-                act_row_divisor,
+                (extents.k, act_row_divisor),
                 epilogue,
                 ProductRead::dense(precision, lane, conversions),
             )
@@ -371,17 +370,12 @@ fn indexed_gemv(
 /// block of `N` weight rows ([`GroupedRows`]). Each tile reads its expert's slab: an `[N, K]` expert's rows
 /// `expert * N ..` of the stack read as `[E * N, K]` rows, or a `[K, N]` one's slab at `expert * K * N`. Params as
 /// [`indexed_gemv`]'s, the third the grouping.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "tiled indexed contraction takes name, launch, layout, weight lane, k, row divisor, epilogue, and read"
-)]
 fn indexed_register_tiled(
     name: &str,
     launch: TiledLaunch,
     layout: WeightLayout,
     lane: WeightLane,
-    k: usize,
-    act_row_divisor: usize,
+    (k, act_row_divisor): (usize, usize),
     epilogue: Option<&Epilogue>,
     read: ProductRead,
 ) -> Result<Body, KernelGenError> {

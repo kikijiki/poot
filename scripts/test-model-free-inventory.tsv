@@ -354,6 +354,7 @@ poot-eval	poot-eval	model-free	tests::exact_i32::witness_counts_exactly_the_out_
 poot-eval	poot-eval	model-free	tests::expert_grouping::a_grouped_contraction_is_the_per_row_one_at_every_block
 poot-eval	poot-eval	model-free	tests::expert_grouping::a_grouping_that_is_not_a_partition_is_refused_by_name
 poot-eval	poot-eval	model-free	tests::expert_grouping::an_invalid_id_is_refused_through_the_grouping
+poot-eval	poot-eval	model-free	tests::expert_grouping::repeated_row_indexed_contractions_match_explicit_broadcast_bit_for_bit
 poot-eval	poot-eval	model-free	tests::expert_grouping::the_grouping_pads_each_buckets_rows_to_whole_tiles
 poot-eval	poot-eval	model-free	tests::fuzz_primitives::fuzz_broadcast_correctness
 poot-eval	poot-eval	model-free	tests::fuzz_primitives::fuzz_elementwise_correctness
@@ -855,6 +856,7 @@ poot-graph-ir	poot-graph-ir	model-free	op::tests::packed_indexed_sibling_contrac
 poot-graph-ir	poot-graph-ir	model-free	op::tests::random_uniform_output_is_seed_shape_plus_cols
 poot-graph-ir	poot-graph-ir	model-free	op::tests::random_uniform_rejects_a_non_i32_seed
 poot-graph-ir	poot-graph-ir	model-free	op::tests::reduce_keepdim
+poot-graph-ir	poot-graph-ir	model-free	op::tests::repeated_expert_rows_infer_checks_divisor_and_mismatched_ids
 poot-graph-ir	poot-graph-ir	model-free	op::tests::reshape_rejects_input_or_output_element_count_overflow_without_panicking
 poot-graph-ir	poot-graph-ir	model-free	op::tests::rope_rejects_a_cos_or_sin_dtype_mismatch
 poot-graph-ir	poot-graph-ir	model-free	op::tests::row_region_pack_lane_is_a_typed_error_not_a_panic
@@ -1057,6 +1059,7 @@ poot-graph-plan	poot-graph-plan	model-free	passes::dtype_widen::tests::compile_n
 poot-graph-plan	poot-graph-plan	model-free	passes::fuse::tests::a_producer_read_outside_the_region_does_not_fuse
 poot-graph-plan	poot-graph-plan	model-free	passes::fuse::tests::a_producer_read_twice_inside_one_region_fuses
 poot-graph-plan	poot-graph-plan	model-free	passes::fuse::tests::keepdim_false_reduce_trailing_add_respects_row_outputs_single
+poot-graph-plan	poot-graph-plan	model-free	passes::fuse::tests::multi_layer_residual_side_output_respects_row_outputs_single
 poot-graph-plan	poot-graph-plan	model-free	passes::fuse::tests::recip_tanh_erf_fuse_into_one_region
 poot-graph-plan	poot-graph-plan	model-free	passes::hosted_gather::tests::a_device_indexed_gather_whose_rows_are_the_output_stays_on_the_device
 poot-graph-plan	poot-graph-plan	model-free	passes::hosted_gather::tests::a_gather_by_a_device_computed_index_is_a_device_site
@@ -1497,6 +1500,7 @@ poot-graph-plan	poot-graph-plan	model-free	unit_tests::narrow_activation_storage
 poot-graph-plan	poot-graph-plan	model-free	unit_tests::narrow_activation_storage::packed_decode_gemv_stays_f32_even_when_native_two_byte_floats
 poot-graph-plan	poot-graph-plan	model-free	unit_tests::narrow_activation_storage::packed_indexed_activations_are_stored_narrow_when_native_two_byte_floats
 poot-graph-plan	poot-graph-plan	model-free	unit_tests::narrow_activation_storage::plain_packed_contraction_narrows_its_output_for_narrowed_packed_reader
+poot-graph-plan	poot-graph-plan	model-free	unit_tests::narrow_activation_storage::reshape_alias_tree_narrows_producer_and_aliases_when_all_leaves_narrow
 poot-graph-plan	poot-graph-plan	model-free	unit_tests::narrow_activation_storage::the_narrowed_program_evaluates_bit_for_bit_as_the_declared_one
 poot-graph-plan	poot-graph-plan	model-free	unit_tests::narrow_activation_storage::vulkan_f16_only_stores_f16_activations_and_refuses_bf16_narrow_storage
 poot-graph-plan	poot-graph-plan	model-free	unit_tests::numerical_legality::explicit_narrow_casts_remain_between_contraction_and_epilogue
@@ -1628,6 +1632,9 @@ poot-graph-plan	poot-graph-plan::fuse_glue	model-free	multi_use_direct_operand_d
 poot-graph-plan	poot-graph-plan::fuse_glue	model-free	pointwise_pushes_across_reshape_into_last_axis_reduce
 poot-graph-plan	poot-graph-plan::fuse_glue	model-free	single_input_concat_eliminates_copy_dispatch
 poot-graph-plan	poot-graph-plan::fuse_glue	model-free	small_factor_broadcast_fused_producer_inlines_into_consumer
+poot-graph-plan	poot-graph-plan::fuse_residual_norm	model-free	explicit_one_step_identity_reshape_serial_reduction_barrier_is_preserved
+poot-graph-plan	poot-graph-plan::fuse_residual_norm	model-free	multi_layer_gated_residual_inject_fuses_into_following_grouped_norm_side_output
+poot-graph-plan	poot-graph-plan::fuse_residual_norm	model-free	multi_layer_residual_add_fuses_into_following_rmsnorm_side_output
 poot-graph-plan	poot-graph-plan::fused_row_schedule	model-free	fused_row_decode_schedule_on_ptx_and_rocm_caps
 poot-graph-plan	poot-graph-plan::fused_row_schedule	model-free	fused_row_schedule_respects_vulkan_wgpu_caps_and_lds_fallback
 poot-graph-plan	poot-graph-plan::gemv_cols_pin	model-free	a_pinned_column_count_is_the_one_launched
@@ -1716,6 +1723,8 @@ poot-graph-plan	poot-graph-plan::register_feedback_plan	model-free	a_contraction
 poot-graph-plan	poot-graph-plan::register_feedback_plan	model-free	a_program_planned_with_feedback_names_the_compiler
 poot-graph-plan	poot-graph-plan::register_feedback_plan	model-free	a_tiling_the_compiler_spills_gives_way_to_the_next
 poot-graph-plan	poot-graph-plan::router_scan_attn	model-free	all_backend_codegen_compiles_topk_stable_rank_narrow_sink_and_split_scan
+poot-graph-plan	poot-graph-plan::router_scan_attn	model-free	chunked_delta_scan_gqa_grouped_split_state_matches_eval_across_two_steps
+poot-graph-plan	poot-graph-plan::router_scan_attn	model-free	chunked_delta_scan_gqa_tiled_split_state_matches_eval_across_two_steps
 poot-graph-plan	poot-graph-plan::router_scan_attn	model-free	narrow_bf16_and_f16_attention_sinks_eliminate_cast_and_match_eval
 poot-graph-plan	poot-graph-plan::router_scan_attn	model-free	stable_rank_arg_top_k_fuses_to_side_output_and_matches_eval_bit_exact
 poot-graph-plan	poot-graph-plan::router_scan_attn	model-free	standalone_workgroup_parallel_arg_top_k_matches_eval_across_extents_and_ties
@@ -1737,6 +1746,7 @@ poot-graph-plan	poot-graph-plan::sibling_tiled_plan	model-free	hyper_connections
 poot-graph-plan	poot-graph-plan::sibling_tiled_plan	model-free	sibling_tiled_graphs_evaluate_bit_for_bit_identically_to_declared_oracle
 poot-graph-plan	poot-graph-plan::sibling_tiled_plan	model-free	sibling_tiled_honours_watchdog_budget_tile_chunking
 poot-graph-plan	poot-graph-plan::sibling_tiled_plan	model-free	sibling_tiled_refusals_max_siblings_split_and_split_k_preservation
+poot-graph-plan	poot-graph-plan::sibling_tiled_plan	model-free	sibling_tiled_rocm_selects_co_resident_lds_and_wave_fill_schedules
 poot-graph-plan	poot-graph-plan::strided_nonkeepdim_reduce	model-free	column_sliced_reduce_materializes_coalesced_copy_instead_of_uncoalesced_strided_read
 poot-graph-plan	poot-graph-plan::strided_nonkeepdim_reduce	model-free	sc001_mean_streams_compiles_to_one_multi_row_fused_row_and_is_bit_exact
 poot-graph-plan	poot-graph-plan::strided_nonkeepdim_reduce	model-free	sc002_router_by_slot_compiles_to_one_parallel_fused_row
@@ -1750,6 +1760,8 @@ poot-graph-plan	poot-graph-plan::transform_soundness	model-free	card536a_contrac
 poot-graph-plan	poot-graph-plan::transform_soundness	model-free	card536a_flash_head_dim_is_aware
 poot-graph-plan	poot-graph-plan::transform_soundness	model-free	card536a_rope_commuted_spelling_fuses_like_the_helper
 poot-graph-plan	poot-graph-plan::transform_soundness	model-free	flash_decode_batched_matches_attention_masked
+poot-graph-plan	poot-graph-plan::unbroadcast_moe	model-free	sc001_routed_moe_prefill_unbroadcasts_and_narrows_across_reshape
+poot-graph-plan	poot-graph-plan::unbroadcast_moe	model-free	sc002_repeated_row_indexed_kir_interp_parity_and_sentinels
 poot-graph-plan	poot-graph-plan::unit_indexed_matmul	model-free	compile_staged_keeps_bias_on_device_pools_with_experts_and_folds_in_stages
 poot-graph-plan	poot-graph-plan::unit_indexed_matmul	model-free	compiled_f32_and_bf16_bias_bit_exact_across_gpu_targets
 poot-graph-plan	poot-graph-plan::unit_indexed_matmul	model-free	fail_closed_refusal_and_non_match_cases
@@ -1986,6 +1998,7 @@ poot-kernelgen	poot-kernelgen	model-free	contraction::tests::every_tiled_contrac
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::grouped_rows_count_whole_tiles_per_bucket
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::mismatched_16bit_activation_refuses_direct_async_and_probes_stored_dtype
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::rows_expected_to_touch_fewer_buckets_than_they_have
+poot-kernelgen	poot-kernelgen	model-free	contraction::tests::sibling_tiling_scores_lds_co_residency_and_wave_fill_on_strix_halo
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::the_candidates_are_the_tilings_the_device_runs
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::the_comparison_is_for_grouped_rows_on_a_device_that_tiles_them
 poot-kernelgen	poot-kernelgen	model-free	contraction::tests::the_gemv_beats_a_matrix_unit_at_one_row_and_loses_at_many
@@ -2292,6 +2305,9 @@ poot-kernelgen	poot-kernelgen::moe_gemv_planar	model-free	hoisted_indexed_and_si
 poot-kernelgen	poot-kernelgen::moe_gemv_planar	model-free	packed_indexed_combined_sibling_gemv_matches_oracle_including_nan_poison
 poot-kernelgen	poot-kernelgen::moe_gemv_planar	model-free	planar_narrow_and_multi_word_runs_match_decode_row_parity
 poot-kernelgen	poot-kernelgen::moe_gemv_planar	model-free	planar_run_sharing_gives_mxfp4_factor_run_32_and_keeps_gptq_awq_elementwise
+poot-kernelgen	poot-kernelgen::opaque_drain_alias	device	sc002_opaque_per_fragment_drain_vulkan_device
+poot-kernelgen	poot-kernelgen::opaque_drain_alias	model-free	sc001_opaque_drain_aliases_lds_to_declared_footprint
+poot-kernelgen	poot-kernelgen::opaque_drain_alias	model-free	sc002_opaque_per_fragment_drain_interp_and_spirv_val
 poot-kernelgen	poot-kernelgen::operand_precision_device	device	staged_f16_values_on_wgpu_are_bit_identical_to_the_oracles_round_to_nearest_even
 poot-kernelgen	poot-kernelgen::operand_precision_interp	model-free	a_weight_stored_in_the_fragment_dtype_is_read_at_its_stored_value
 poot-kernelgen	poot-kernelgen::operand_precision_interp	model-free	an_indexed_gemv_refuses_a_narrowed_precision
@@ -4183,6 +4199,8 @@ poot-models	poot-models	model-free	components::ffn::tests::geglu_ffn_matches_an_
 poot-models	poot-models	model-free	components::ffn::tests::plain_mlp_matches_an_f64_exact_gelu_mlp
 poot-models	poot-models	model-free	components::ffn::tests::plain_mlp_with_biases_and_tanh_gelu_matches_an_f64_reference
 poot-models	poot-models	model-free	components::ffn::tests::relu2_mlp_matches_an_f64_squared_relu_mlp
+poot-models	poot-models	model-free	components::gdn::tests::compiled_gdn_prefill_eliminates_qk_broadcast_scan_slice_and_post_scan_transpose
+poot-models	poot-models	model-free	components::gdn::tests::gdn_scan_matches_previous_trace_order_bit_for_bit
 poot-models	poot-models	model-free	components::gdn::tests::params_refuse_heads_that_do_not_divide_and_empty_extents
 poot-models	poot-models	model-free	components::gdn::tests::the_head_order_changes_the_output
 poot-models	poot-models	model-free	components::gdn::tests::the_mixer_matches_the_recurrence_and_continues_across_chunks_for_every_spelling

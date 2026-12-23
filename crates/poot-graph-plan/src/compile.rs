@@ -1117,41 +1117,6 @@ pub(crate) struct Passed {
     declines: Vec<FusionDecline>,
 }
 
-/// Matrix-unit selection helper for repeated-row indexed contractions (`ExpertRows::PerRowRepeated`),
-/// mirroring `planner::runs_on_matrix_unit`'s `PerRow` arm before `group_expert_rows` runs.
-pub(crate) fn repeated_indexed_runs_on_matrix_unit(
-    graph: &Graph,
-    eqn: &Eqn,
-    target: &Target,
-    views: &crate::predicates::Views,
-    limits: &poot_kernelgen::BodyLimits,
-    feedback: Option<&crate::RegisterFeedback>,
-) -> Option<bool> {
-    let Target::Gpu { backend, caps } = target else {
-        return None;
-    };
-    let shape = match &eqn.op {
-        OpKind::IndexedMatMul {
-            rows: poot_graph_ir::ExpertRows::PerRowRepeated { .. },
-            ..
-        } => planner::grouping_candidate(graph, eqn, views, caps, None),
-        OpKind::PackedContraction {
-            rows:
-                poot_graph_ir::ContractionRows::Indexed {
-                    rows: poot_graph_ir::ExpertRows::PerRowRepeated { .. },
-                    ..
-                },
-            ..
-        } => planner::packed_grouping_candidate(graph, eqn, *backend, caps, *limits, None),
-        _ => return None,
-    };
-    let feasibility = crate::register_feedback::feasibility(feedback);
-    Some(shape.is_some_and(|shape| {
-        poot_kernelgen::RegisterTiling::select(shape, None, caps, feasibility)
-            .is_some_and(poot_kernelgen::Selection::narrows)
-    }))
-}
-
 /// Every pass of [`compile`], from the front end to the graph the planner receives.
 /// `keep_refused_matmuls` is the refusal listing's (`test_support::every_refusal`): a matmul the AIE matrix unit
 /// refuses and that cannot stay exact goes on narrowed, for the planner to refuse, instead of ending the passes.
@@ -1240,16 +1205,6 @@ pub(crate) fn run_passes(
                 |graph, eqn| {
                     if declared {
                         return Ok(true);
-                    }
-                    if let Some(runs) = repeated_indexed_runs_on_matrix_unit(
-                        graph,
-                        eqn,
-                        target,
-                        &views,
-                        &limits,
-                        options.register_feedback.as_ref(),
-                    ) {
-                        return Ok(runs);
                     }
                     let runs = planner::runs_on_matrix_unit(
                         graph,

@@ -1428,7 +1428,7 @@ mod tests {
     /// `SplitY` (`SideOutput(0)`).
     ///
     /// Mutation: restore `heads_first(z)` / post-gate transpose in `gdn_scan`, or skip
-    /// `chunked_eligible` in `optimize_scans`; the movement-dispatch assertions below go red.
+    /// chunked prefill scans in `optimize_scans`; the movement-dispatch assertions below go red.
     #[test]
     fn compiled_gdn_prefill_eliminates_qk_broadcast_scan_slice_and_post_scan_transpose() {
         use poot_graph_ir::{Atom, MatmulPrecision, OpKind, ScanOutput, ScanQkRepeat};

@@ -31,6 +31,7 @@ use crate::{
 };
 use poot_graph_ir::Atom;
 use poot_graph_ir::ContractionHead;
+use poot_graph_ir::ContractionRows;
 use poot_graph_ir::ElementwiseBinOp;
 use poot_graph_ir::ElementwiseUnOp;
 use poot_graph_ir::Eqn;
@@ -42,7 +43,6 @@ use poot_graph_ir::RedOp;
 use poot_graph_ir::RowStep;
 use poot_graph_ir::Scalar;
 use poot_graph_ir::ValueId;
-use poot_graph_ir::{ContractionRows, ExpertRows};
 use poot_kernel_ir::BinOp;
 use poot_kernel_ir::Ty;
 use poot_kernelgen as kg;
@@ -492,18 +492,13 @@ pub(crate) fn runs_on_matrix_unit(
     };
     let feasibility = crate::register_feedback::feasibility(feedback);
     let grouped = match &eqn.op {
-        OpKind::IndexedMatMul {
-            rows: ExpertRows::PerRow,
-            ..
-        } => Some(grouping_candidate(g, eqn, views, caps, None)),
+        OpKind::IndexedMatMul { rows, .. } if rows.is_per_row() => {
+            Some(grouping_candidate(g, eqn, views, caps, None))
+        }
         OpKind::PackedContraction {
-            rows:
-                ContractionRows::Indexed {
-                    rows: ExpertRows::PerRow,
-                    ..
-                },
+            rows: ContractionRows::Indexed { rows, .. },
             ..
-        } => Some(packed_grouping_candidate(
+        } if rows.is_per_row() => Some(packed_grouping_candidate(
             g, eqn, *backend, caps, *limits, None,
         )),
         _ => None,

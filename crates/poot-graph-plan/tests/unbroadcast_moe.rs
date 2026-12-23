@@ -161,8 +161,8 @@ fn host_grouping(ids: &[i32], experts: usize, block: usize) -> Vec<i32> {
 /// - `x_flat = reshape(mean, [T, K])` (unpinned `Reshape` alias)
 /// - `shared = (silu(x_flat @ wg_s^T) * (x_flat @ wu_s^T)) @ wd_s^T` (readers on `x_flat`)
 /// - `token_rows = reshape(broadcast(reshape(x_flat, [T, 1, K]), [T, k, K]), [T * k, K])`
-/// - `routed_gate`, `routed_up` (`PackedContraction(Indexed)` over `Q6_K`) reading `token_rows`
-/// - `routed_down` over `silu(routed_gate) * routed_up`, weighted by `weights`, summed over `k`,
+/// - routed gate and up projections (`PackedContraction(Indexed)` over `Q6_K`) reading `token_rows`
+/// - routed down projection over `silu(gate) * up`, weighted by `weights`, summed over `k`,
 ///   and added to `shared` + `router` contribution.
 fn build_routed_moe_prefill_graph(
     tokens: usize,

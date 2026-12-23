@@ -2014,7 +2014,7 @@ mod tests {
     ///
     /// Mutations:
     /// 1. Revert `drain_scratch_words` to `tile.rows * tile.cols * 256` or gate `aliases_scratch` on
-    ///    `device_lds_bytes` overflow: LDS byte assertions fail.
+    ///    LDS capacity overflow: LDS byte assertions fail.
     /// 2. Drop the `PRE_DRAIN` barrier or inter-fragment WAR barrier: barrier soundness assertions fail.
     #[test]
     fn opaque_fragment_aliases_scratch_lds_and_inserts_pre_drain_barrier() {

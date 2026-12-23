@@ -197,6 +197,7 @@ const GENERATOR: &str = "delta_chunk_body";
 impl DeltaChunkSpec {
     /// Construct a [`DeltaChunkSpec`] with `ScanQkRepeat::None` and packed output (`split_state = false`),
     /// folded to fit `caps.max_grid`, `u32` thread extents, and `caps.lds_bytes`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn for_caps(
         stage: DeltaChunkStage,
         heads: usize,

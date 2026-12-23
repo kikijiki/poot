@@ -297,10 +297,6 @@ fn row_groups_of(
 /// Whether merging components `re` and `rp` preserves [`RowGroup::is_legal`]: every non-last
 /// member of `re U rp` is unpinned, and every reader of every member either lies in `re U rp` or
 /// sits strictly after `last = max(re U rp)`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal legality check over disjoint-set component tables"
-)]
 fn merged_row_group_is_legal(
     g: &Graph,
     readers: &ValueTable<Vec<usize>>,
@@ -308,8 +304,7 @@ fn merged_row_group_is_legal(
     ds: &mut DisjointSet,
     members_of: &[Vec<usize>],
     max_member: &[usize],
-    re: usize,
-    rp: usize,
+    (re, rp): (usize, usize),
 ) -> bool {
     let last = max_member[re].max(max_member[rp]);
     for &m in members_of[re].iter().chain(members_of[rp].iter()) {
@@ -338,10 +333,10 @@ fn merged_row_group_is_legal(
 ///    fit one `(L, N)` signature AND the merged component satisfies [`merged_row_group_is_legal`].
 ///
 /// Checking legality before committing each shared-edge union keeps multi-layer residual streams
-/// (where `sum_k` feeds both the next layer's norm and the later `sum_{k+1}` across intervening
-/// contractions) from collapsing into one illegal cyclic component: each local `residual/inject`
-/// fuses cleanly into the immediately following norm with `SideOutput`, while cross-layer edges
-/// spanning non-candidate ops stay separate.
+/// (where one sub-layer's residual sum feeds both the next layer's norm and the following layer's
+/// residual sum across intervening contractions) from collapsing into one illegal cyclic component:
+/// each local `residual/inject` fuses cleanly into the immediately following norm with
+/// `SideOutput`, while cross-layer edges spanning non-candidate ops stay separate.
 fn row_groups_multiple(
     g: &Graph,
     producer: &ValueTable<Option<usize>>,
@@ -464,8 +459,7 @@ fn row_groups_multiple(
                         &mut ds,
                         &members_of,
                         &max_member,
-                        re,
-                        rp,
+                        (re, rp),
                     )
                 {
                     merge(

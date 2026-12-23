@@ -161,16 +161,11 @@ impl Decode {
 /// [`poot_graph_ir::ExpertRows::Grouped`]), the body [`tiled_body`] over the grouped rows ([`GroupedRows`]) that the
 /// dense indexed contraction shares, each tile reading its expert's slab in every source and each staged run
 /// decoding weight row `n` of that slab.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "indexed packed tiled body takes name, format, launch, k, row divisor, epilogue, read, and conversions"
-)]
 pub(super) fn indexed_register_tiled(
     name: &str,
     format: poot_quant::WeightFormat,
     launch: TiledLaunch,
-    k: usize,
-    act_row_divisor: usize,
+    (k, act_row_divisor): (usize, usize),
     epilogue: Option<&Epilogue>,
     read: ProductRead,
     conversions: poot_target::RoundingConversions,

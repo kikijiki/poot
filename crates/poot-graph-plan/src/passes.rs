@@ -144,11 +144,6 @@ pub(crate) mod test_only {
             policy,
             units,
             |graph, eqn| {
-                if let Some(runs) = crate::compile::repeated_indexed_runs_on_matrix_unit(
-                    graph, eqn, target, &views, &limits, None,
-                ) {
-                    return Ok(runs);
-                }
                 crate::planner::runs_on_matrix_unit(graph, eqn, target, &views, &limits, npu, None)
                     .map_err(CompileError::from)
             },

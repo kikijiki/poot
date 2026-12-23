@@ -901,7 +901,7 @@ fn a_link_that_cannot_deliver_is_refused_by_name_never_admitted_on_ptx() {
 /// every step of the live lengths 1024, 5, 400, 1, 1024 must equal the CPU oracle's sum of the two layers.
 ///
 /// Mutation: in `poot-kernelgen`'s `attention_combine_body`, skip the numerator term of split 0 in the combine; the
-/// first step goes red. Publish `grid.splits` instead of `active` from split 0 in `emit_merge`
+/// first step goes red. Publish `grid.splits` instead of `active` from split 0 in `emit_merge_batch`
 /// (`attention/clustered.rs`); the length-5 step goes red.
 /// Deliver zero bytes at the stage boundary (`peer_copy` of `bytes.min(0)`); the first step goes red.
 #[test]
