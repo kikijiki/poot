@@ -1035,10 +1035,24 @@ impl RegisterTiling {
                 Some((cost, tiling))
             })
             .collect();
+        let total_n = ns.iter().copied().try_fold(0usize, usize::checked_add)?;
+        let act_bits = shape
+            .m_per_block
+            .saturating_mul(shape.activation_bits() as usize);
+        let weight_bits = total_n.saturating_mul(shape.weight.bits() as usize);
+        let prefer_tall_m = weight_bits > act_bits;
         ranked.sort_by(|(a_cost, a), (b_cost, b)| {
+            let (am, an) = a.output_tile();
+            let (bm, bn) = b.output_tile();
+            let reuse_tie = if prefer_tall_m {
+                bm.cmp(&am)
+            } else {
+                bn.cmp(&an)
+            };
             same_cost(*a_cost, *b_cost)
                 .then(b.depth().cmp(&a.depth()))
                 .then(b.outputs_per_tile().cmp(&a.outputs_per_tile()))
+                .then(reuse_tie)
         });
         match feasibility {
             Feasibility::Model => ranked.into_iter().next().map(|(_, t)| t),
@@ -1061,9 +1075,7 @@ impl RegisterTiling {
         total_tiles: usize,
         caps: &poot_target::DeviceCaps,
     ) -> f64 {
-        let units = caps.compute_units.known().map_or(1, |u| u.max(1)) as usize;
-        let quantized_tiles = total_tiles.div_ceil(units).saturating_mul(units);
-        let tile_cost = ContractionCost::tiled_for_tiles(self, shape, quantized_tiles, caps);
+        let tile_cost = ContractionCost::tiled_for_tiles(self, shape, total_tiles, caps);
         let one_wave_cost = ContractionCost::tiled_for_tiles(self, shape, 1, caps);
         tile_cost + 0.01 * one_wave_cost
     }
@@ -2352,5 +2364,191 @@ mod tests {
             }),
             "hybrid Narrow(F16) + F16 activation + Bf16Packed weight probe must emit AsyncCopyGlobalToLds"
         );
+    }
+
+    /// SC-002 (POOT-1784 / POOT-1785): `RegisterTiling::sibling_tiling` and `ContractionCost::tiled_for_tiles`
+    /// score per-CU LDS co-residency and `fill_workgroups_per_unit` CU wave-fill across ragged `ns`:
+    /// - `Q8_0` `M=1024, K=8192, ns=[256, 4]` on Strix Halo ROCm selects a `<= 32,768` B LDS schedule with
+    ///   `>= 80` workgroups (`>= 2` WGs/CU on `40` CUs: `64x64`, `18,432` B LDS, `80` WGs) instead of the
+    ///   `40`-WG 1-WG/CU `128x64` schedule.
+    /// - `Bf16` `M=1024, K=2048, ns=[512, 128]` and `ns=[8192, 2048]` on Strix Halo ROCm select `<= 32,768` B
+    ///   LDS schedules (`27,648` B, `>= 2` WGs/CU) instead of the `36,864` B 1-WG/CU `128x128` schedule,
+    ///   breaking equal-cost ties in favor of fewer re-reads of the larger operand (`64x128` vs `128x64`).
+    /// - `Q8_0` GDN `M=1024, K=2048, ns=[8192, 4096, 32, 32]` keeps `128x128` `d=32` (`20,480` B LDS, `784` WGs).
+    /// - Explicit `lds_bytes_per_compute_unit` bounds per-CU residency when `Known`.
+    ///
+    /// Mutation: revert `ContractionCost::tiled_for_tiles` to ignore per-CU LDS co-residency and
+    /// `fill_workgroups_per_unit`; `Q8_0 [256, 4]` reverts to `40` WGs and `Bf16 [512, 128]` reverts to
+    /// `36,864` B LDS (`> 32,768` B), failing this test.
+    #[test]
+    fn sibling_tiling_scores_lds_co_residency_and_wave_fill_on_strix_halo() {
+        use poot_quant::WeightFormat;
+        use poot_target::{AmdArch, Backend, Queried};
+
+        let rocm_caps =
+            poot_test_util::device_caps::default_caps_for(Backend::AmdGcn(AmdArch::gfx1151()));
+        let vk_caps = poot_test_util::device_caps::vulkan_rdna3_igpu();
+        let cu = rocm_caps.compute_units.known().expect("40 CUs") as usize;
+        assert_eq!(cu, 40);
+        let fill_wgs = rocm_caps.gemm_launch().fill_workgroups_per_unit as usize;
+        assert_eq!(fill_wgs, 2);
+        let half_lds = (rocm_caps.lds_bytes as usize) / fill_wgs;
+        assert_eq!(half_lds, 32_768);
+
+        let tiles_of = |t: RegisterTiling, m: usize, ns: &[usize]| -> usize {
+            let (em, en) = t.output_tile();
+            m.div_ceil(em) * ns.iter().map(|&n| n.div_ceil(en)).sum::<usize>()
+        };
+
+        // 1. Q8_0 M=1024, K=8192, ns=[256, 4] (both F16 and F32 activation storage).
+        for act_stored in [Some(FragmentDtype::F16), None] {
+            let sh = TiledShape {
+                blocks: 1,
+                m_per_block: 1024,
+                out_per_block: 260,
+                k: 8192,
+                layout: WeightLayout::Nk,
+                rows: TiledRows::Dense,
+                narrowed: Some(FragmentDtype::F16),
+                weight: StagedWeight::Packed(WeightFormat::Q8_0),
+                activation_stored: act_stored,
+            };
+            let t = RegisterTiling::sibling_tiling(sh, &[256, 4], &rocm_caps, Feasibility::Model)
+                .expect("rocm q8_0 [256, 4] tiling");
+            let lds = tiled::lds_bytes(t.launch_shape(rocm_caps.lds_bytes as usize));
+            let tiles = tiles_of(t, 1024, &[256, 4]);
+            assert!(
+                lds <= half_lds,
+                "Q8_0 [256, 4] act={act_stored:?} must fit 2 WGs/CU LDS (<= {half_lds}), got {lds} ({t:?})"
+            );
+            assert!(
+                tiles >= fill_wgs * cu,
+                "Q8_0 [256, 4] act={act_stored:?} must launch >= {} WGs (>= 2 WGs/CU), got {tiles} ({t:?})",
+                fill_wgs * cu
+            );
+            assert_eq!(t.output_tile(), (64, 64), "act={act_stored:?}: {t:?}");
+            assert_eq!(t.workgroup_lanes(), 128, "act={act_stored:?}: {t:?}");
+
+            // Vulkan still picks a valid FragmentTiled schedule without starving 4-wave >32 KiB WGs.
+            let vt = RegisterTiling::sibling_tiling(sh, &[256, 4], &vk_caps, Feasibility::Model)
+                .expect("vulkan q8_0 [256, 4] tiling");
+            let v_lds = tiled::lds_bytes(vt.launch_shape(vk_caps.lds_bytes as usize));
+            let v_wgs_per_cu = (vk_caps.lds_bytes as usize / v_lds).max(1);
+            assert!(
+                v_wgs_per_cu * vt.workgroup_lanes()
+                    >= vk_caps.gemm_launch().saturating_lanes as usize,
+                "Vulkan Q8_0 [256, 4] must not starve resident lanes per CU: {vt:?} lds={v_lds}"
+            );
+        }
+
+        // 2. Bf16 M=1024, K=2048, ns=[512, 128] (A footprint > B footprint -> 64x128, 27,648 B, 80 WGs).
+        {
+            let sh = TiledShape {
+                blocks: 1,
+                m_per_block: 1024,
+                out_per_block: 640,
+                k: 2048,
+                layout: WeightLayout::Nk,
+                rows: TiledRows::Dense,
+                narrowed: Some(FragmentDtype::F16),
+                weight: StagedWeight::DenseStored(FragmentDtype::Bf16),
+                activation_stored: Some(FragmentDtype::F16),
+            };
+            let t = RegisterTiling::sibling_tiling(sh, &[512, 128], &rocm_caps, Feasibility::Model)
+                .expect("rocm bf16 [512, 128] tiling");
+            let lds = tiled::lds_bytes(t.launch_shape(rocm_caps.lds_bytes as usize));
+            let tiles = tiles_of(t, 1024, &[512, 128]);
+            assert!(
+                lds <= half_lds,
+                "Bf16 [512, 128] must use <= {half_lds} B LDS for 2-WG/CU residency, got {lds} ({t:?})"
+            );
+            assert!(
+                tiles >= fill_wgs * cu,
+                "Bf16 [512, 128] must launch >= {} WGs, got {tiles} ({t:?})",
+                fill_wgs * cu
+            );
+            assert_eq!(t.output_tile(), (64, 128), "{t:?}");
+        }
+
+        // 3. Bf16 M=1024, K=2048, ns=[8192, 2048] (B footprint >> A footprint -> 128x64, 27,648 B).
+        {
+            let sh = TiledShape {
+                blocks: 1,
+                m_per_block: 1024,
+                out_per_block: 10240,
+                k: 2048,
+                layout: WeightLayout::Nk,
+                rows: TiledRows::Dense,
+                narrowed: Some(FragmentDtype::F16),
+                weight: StagedWeight::DenseStored(FragmentDtype::Bf16),
+                activation_stored: Some(FragmentDtype::F16),
+            };
+            let t =
+                RegisterTiling::sibling_tiling(sh, &[8192, 2048], &rocm_caps, Feasibility::Model)
+                    .expect("rocm bf16 [8192, 2048] tiling");
+            let lds = tiled::lds_bytes(t.launch_shape(rocm_caps.lds_bytes as usize));
+            assert!(
+                lds <= half_lds,
+                "Bf16 [8192, 2048] must use <= {half_lds} B LDS for 2-WG/CU residency, got {lds} ({t:?})"
+            );
+            assert_eq!(t.output_tile(), (128, 64), "{t:?}");
+        }
+
+        // 4. Q8_0 GDN M=1024, K=2048, ns=[8192, 4096, 32, 32] stays on 128x128 d=32 (20,480 B LDS).
+        {
+            let sh = TiledShape {
+                blocks: 1,
+                m_per_block: 1024,
+                out_per_block: 8192 + 4096 + 64,
+                k: 2048,
+                layout: WeightLayout::Nk,
+                rows: TiledRows::Dense,
+                narrowed: Some(FragmentDtype::F16),
+                weight: StagedWeight::Packed(WeightFormat::Q8_0),
+                activation_stored: Some(FragmentDtype::F16),
+            };
+            let t = RegisterTiling::sibling_tiling(
+                sh,
+                &[8192, 4096, 32, 32],
+                &rocm_caps,
+                Feasibility::Model,
+            )
+            .expect("rocm gdn tiling");
+            let lds = tiled::lds_bytes(t.launch_shape(rocm_caps.lds_bytes as usize));
+            assert!(lds <= half_lds, "GDN LDS={lds} must stay <= {half_lds}");
+            assert_eq!(t.output_tile(), (128, 128), "{t:?}");
+        }
+
+        // 5. Explicit `lds_bytes_per_compute_unit`: when per-CU LDS is roomy (128 KiB), 36,864 B fits
+        //    3 WGs/CU so 4x2x2x4 (128x128) is no longer LDS-penalized on large tile counts.
+        {
+            let roomy_cu_caps = poot_target::DeviceCaps {
+                lds_bytes_per_compute_unit: Queried::Known(131_072),
+                ..rocm_caps
+            };
+            let sh = TiledShape {
+                blocks: 1,
+                m_per_block: 1024,
+                out_per_block: 10240,
+                k: 2048,
+                layout: WeightLayout::Nk,
+                rows: TiledRows::Dense,
+                narrowed: Some(FragmentDtype::F16),
+                weight: StagedWeight::DenseStored(FragmentDtype::Bf16),
+                activation_stored: Some(FragmentDtype::F16),
+            };
+            let t = RegisterTiling::sibling_tiling(
+                sh,
+                &[8192, 2048],
+                &roomy_cu_caps,
+                Feasibility::Model,
+            )
+            .expect("roomy per-CU LDS tiling");
+            assert_eq!(
+                t.output_tile(),
+                (128, 128),
+                "with 128 KiB per-CU LDS, 36,864 B fits 3 WGs/CU so 128x128 wins: {t:?}"
+            );
+        }
     }
 }

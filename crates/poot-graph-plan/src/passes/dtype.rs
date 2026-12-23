@@ -1,4 +1,4 @@
-use super::{Atom, EditError, Eqn, Graph, OpKind, dce, with_eqns};
+use super::{Atom, EditError, Eqn, Graph, HashMap, HashSet, OpKind, ValueId, dce, with_eqns};
 use poot_graph_ir::ValueTable;
 
 /// A `Transpose` is a pure data no-op (the row-major flat buffer is unchanged) iff its non-unit input dims
@@ -34,41 +34,62 @@ pub(crate) fn collapse_reshape_chains(g: &Graph) -> Result<Graph, EditError> {
     for (i, e) in g.eqns().iter().enumerate() {
         producer[e.out] = Some(i);
     }
+    let pinned: HashSet<ValueId> = g.pinned_values().collect();
     let is_reshape = |i: usize| matches!(g.eqns()[i].op, OpKind::Reshape { .. });
-    let eqns: Vec<Eqn> = g
-        .eqns()
-        .iter()
-        .map(|e| {
-            if !matches!(e.op, OpKind::Reshape { .. }) {
-                return e.clone();
-            }
-            let Atom::Value(orig) = e.inputs[0] else {
-                return e.clone();
-            };
-            // chase through producing reshapes to the earliest equivalent source operand.
-            let mut src = e.inputs[0];
-            let mut cur = orig;
-            loop {
-                match producer[cur] {
-                    Some(p) if is_reshape(p) => {
-                        src = g.eqns()[p].inputs[0];
-                        match src {
-                            Atom::Value(v) => cur = v,
-                            Atom::Lit(_) => break,
-                        }
-                    }
-                    _ => break,
+    let mut alias_of: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut eqns: Vec<Eqn> = Vec::with_capacity(g.eqns().len());
+    for e in g.eqns() {
+        if !matches!(e.op, OpKind::Reshape { .. }) {
+            let mut rewritten = e.clone();
+            for operand in &mut rewritten.inputs {
+                if let Atom::Value(v) = operand
+                    && let Some(&root) = alias_of.get(v)
+                {
+                    *v = root;
                 }
             }
-            if matches!(src, Atom::Value(s) if s == orig) {
-                return e.clone(); // no producing reshape to skip
+            eqns.push(rewritten);
+            continue;
+        }
+        let Atom::Value(orig) = e.inputs[0] else {
+            eqns.push(e.clone());
+            continue;
+        };
+        // Chase through producing reshapes to the earliest equivalent source operand.
+        let mut src = e.inputs[0];
+        let mut cur = orig;
+        loop {
+            match producer[cur] {
+                Some(p) if is_reshape(p) => {
+                    src = g.eqns()[p].inputs[0];
+                    match src {
+                        Atom::Value(v) => cur = v,
+                        Atom::Lit(_) => break,
+                    }
+                }
+                _ => break,
             }
-            Eqn {
-                inputs: vec![src],
-                ..e.clone()
-            }
-        })
-        .collect();
+        }
+        if matches!(src, Atom::Value(s) if s == orig) {
+            // Explicit 1-step Reshape (no producing reshape skipped): preserve intact so
+            // user-traced identity Reshape serial-reduction barriers survive.
+            eqns.push(e.clone());
+            continue;
+        }
+        if let Atom::Value(src_id) = src
+            && !pinned.contains(&e.out)
+            && g.aval(src_id) == g.aval(e.out)
+        {
+            // Synthetic round-trip identity Reshape (S1 -> S2 -> S1): elide and alias
+            // downstream reads straight to `src_id`.
+            alias_of.insert(e.out, src_id);
+            continue;
+        }
+        eqns.push(Eqn {
+            inputs: vec![src],
+            ..e.clone()
+        });
+    }
     dce(&with_eqns(g, eqns)?)
 }
 

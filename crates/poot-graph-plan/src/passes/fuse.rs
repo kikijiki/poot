@@ -294,6 +294,223 @@ fn row_groups_of(
     groups
 }
 
+/// Whether merging components `re` and `rp` preserves [`RowGroup::is_legal`]: every non-last
+/// member of `re U rp` is unpinned, and every reader of every member either lies in `re U rp` or
+/// sits strictly after `last = max(re U rp)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal legality check over disjoint-set component tables"
+)]
+fn merged_row_group_is_legal(
+    g: &Graph,
+    readers: &ValueTable<Vec<usize>>,
+    pinned: &HashSet<ValueId>,
+    ds: &mut DisjointSet,
+    members_of: &[Vec<usize>],
+    max_member: &[usize],
+    re: usize,
+    rp: usize,
+) -> bool {
+    let last = max_member[re].max(max_member[rp]);
+    for &m in members_of[re].iter().chain(members_of[rp].iter()) {
+        let out = g.eqns()[m].out;
+        if m != last && pinned.contains(&out) {
+            return false;
+        }
+        for &reader in &readers[out] {
+            if reader <= last {
+                let rr = ds.find(reader);
+                if rr != re && rr != rp {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Group row candidates into legal multi-output row regions under [`RowOutputs::Multiple`]
+/// (POOT-1456, POOT-1784).
+///
+/// 1. Form single-use connected components seeded from last-axis keepdim reductions (each such
+///    component is a single-sink tree and is automatically legal).
+/// 2. Grow components to a fixpoint over unpinned shared edges `(pe -> e)` only when both ends
+///    fit one `(L, N)` signature AND the merged component satisfies [`merged_row_group_is_legal`].
+///
+/// Checking legality before committing each shared-edge union keeps multi-layer residual streams
+/// (where `sum_k` feeds both the next layer's norm and the later `sum_{k+1}` across intervening
+/// contractions) from collapsing into one illegal cyclic component: each local `residual/inject`
+/// fuses cleanly into the immediately following norm with `SideOutput`, while cross-layer edges
+/// spanning non-candidate ops stay separate.
+fn row_groups_multiple(
+    g: &Graph,
+    producer: &ValueTable<Option<usize>>,
+    readers: &ValueTable<Vec<usize>>,
+    pinned: &HashSet<ValueId>,
+    single_use: impl Fn(ValueId) -> bool,
+) -> Vec<RowGroup> {
+    let n_eqns = g.eqns().len();
+    let candidate = |e: usize| is_row_candidate(g, &g.eqns()[e]);
+    let mut ds = DisjointSet::new(n_eqns);
+    let mut members_of: Vec<Vec<usize>> = (0..n_eqns).map(|e| vec![e]).collect();
+    let mut max_member: Vec<usize> = (0..n_eqns).collect();
+    let mut sig: HashMap<usize, (Vec<usize>, usize)> = HashMap::new();
+    for (e, eqn) in g.eqns().iter().enumerate() {
+        if row_reduce_op(g, eqn).is_some()
+            && let Some(Atom::Value(v)) = eqn.inputs.first()
+        {
+            let s = &g.aval(*v).shape;
+            let k = s.len();
+            sig.insert(e, (s[..k - 1].to_vec(), s[k - 1]));
+        }
+    }
+
+    let merge = |ds: &mut DisjointSet,
+                 members_of: &mut [Vec<usize>],
+                 max_member: &mut [usize],
+                 sig: &mut HashMap<usize, (Vec<usize>, usize)>,
+                 re: usize,
+                 rp: usize,
+                 s: (Vec<usize>, usize)| {
+        ds.union(re, rp);
+        let root = ds.find(re);
+        let other = if root == re { rp } else { re };
+        let moved = std::mem::take(&mut members_of[other]);
+        members_of[root].extend(moved);
+        max_member[root] = max_member[re].max(max_member[rp]);
+        sig.remove(&other);
+        sig.insert(root, s);
+    };
+
+    // Stage 1: single-use connected row-candidate components (always legal single-sink trees).
+    loop {
+        let mut changed = false;
+        for (e, eqn) in g.eqns().iter().enumerate() {
+            if !candidate(e) {
+                continue;
+            }
+            for o in &eqn.inputs {
+                let Atom::Value(v) = o else { continue };
+                if !single_use(*v) {
+                    continue;
+                }
+                let Some(pe) = producer[*v] else { continue };
+                if !candidate(pe) {
+                    continue;
+                }
+                let (re, rp) = (ds.find(e), ds.find(pe));
+                if re == rp {
+                    continue;
+                }
+                let sg = match (sig.get(&re), sig.get(&rp)) {
+                    (Some(a), Some(b)) if a == b => Some(a.clone()),
+                    (Some(_), Some(_)) => None,
+                    (Some(a), None) | (None, Some(a)) => Some(a.clone()),
+                    (None, None) => None,
+                };
+                let Some((l, n)) = sg else { continue };
+                if row_fits(&g.aval(eqn.out).shape, &l, n) && row_fits(&g.aval(*v).shape, &l, n) {
+                    merge(
+                        &mut ds,
+                        &mut members_of,
+                        &mut max_member,
+                        &mut sig,
+                        re,
+                        rp,
+                        (l, n),
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Stage 2: legality-checked multi-output unions over unpinned shared edges.
+    loop {
+        let mut changed = false;
+        for (e, eqn) in g.eqns().iter().enumerate() {
+            if !candidate(e) {
+                continue;
+            }
+            for o in &eqn.inputs {
+                let Atom::Value(v) = o else { continue };
+                if pinned.contains(v) {
+                    continue;
+                }
+                let Some(pe) = producer[*v] else { continue };
+                if !candidate(pe) {
+                    continue;
+                }
+                let (re, rp) = (ds.find(e), ds.find(pe));
+                if re == rp {
+                    continue;
+                }
+                let sg = match (sig.get(&re), sig.get(&rp)) {
+                    (Some(a), Some(b)) if a == b => Some(a.clone()),
+                    (Some(_), Some(_)) => None,
+                    (Some(a), None) | (None, Some(a)) => Some(a.clone()),
+                    (None, None) => None,
+                };
+                let Some((l, n)) = sg else { continue };
+                if row_fits(&g.aval(eqn.out).shape, &l, n)
+                    && row_fits(&g.aval(*v).shape, &l, n)
+                    && merged_row_group_is_legal(
+                        g,
+                        readers,
+                        pinned,
+                        &mut ds,
+                        &members_of,
+                        &max_member,
+                        re,
+                        rp,
+                    )
+                {
+                    merge(
+                        &mut ds,
+                        &mut members_of,
+                        &mut max_member,
+                        &mut sig,
+                        re,
+                        rp,
+                        (l, n),
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut groups: Vec<RowGroup> = Vec::new();
+    for (rep, (lead, cols)) in sig {
+        if ds.find(rep) != rep {
+            continue;
+        }
+        let mut members = std::mem::take(&mut members_of[rep]);
+        if members.len() < 2 {
+            continue;
+        }
+        members.sort_unstable();
+        let group = RowGroup {
+            members,
+            lead,
+            cols,
+        };
+        debug_assert!(
+            group.is_legal(g, readers, pinned),
+            "row_groups_multiple must emit only legal RowGroups"
+        );
+        groups.push(group);
+    }
+    groups.sort_by_key(RowGroup::last);
+    groups
+}
+
 /// The leaf/local layout of a fused region: the external value-operand leaves in first-encounter order, and the
 /// outer-`ValueId` -> region-local map (leaves `0..n_inputs`, then each member's output). Shared by pointwise
 /// and row-wise region building.
@@ -521,24 +738,7 @@ pub(crate) fn fuse(g: &Graph, rows: RowOutputs) -> Result<Graph, EditError> {
     // path between two members (the reachability rule of XLA's multi-output fusion). A group that is not falls
     // back to the single-use grouping of its equations, whose one escaping value is its last member.
     let row_groups: Vec<RowGroup> = match rows {
-        RowOutputs::Multiple => {
-            let shared = |v: ValueId| !pinned.contains(&v);
-            let mut row_groups: Vec<RowGroup> = Vec::new();
-            let mut regroup: HashSet<usize> = HashSet::new();
-            for group in row_groups_of(g, &producer, shared, |_| true) {
-                if group.is_legal(g, &readers, &pinned) {
-                    row_groups.push(group);
-                } else {
-                    regroup.extend(group.members.iter().copied());
-                }
-            }
-            if !regroup.is_empty() {
-                row_groups.extend(row_groups_of(g, &producer, single_use, |e| {
-                    regroup.contains(&e)
-                }));
-            }
-            row_groups
-        }
+        RowOutputs::Multiple => row_groups_multiple(g, &producer, &readers, &pinned, single_use),
         // One row-width output per region: single-use edges, and no region whose result is a per-row scalar.
         RowOutputs::Single => row_groups_of(g, &producer, single_use, |_| true)
             .into_iter()
@@ -1830,6 +2030,59 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e.op, OpKind::Reduce { keepdim: false, .. })),
             "AIE keeps the standalone keepdim=false Reduce: {aie_fused:?}"
+        );
+    }
+
+    /// POOT-1784: a 3-layer residual `Add -> rmsnorm` chain fuses every residual `Add` into the
+    /// next layer's `FusedRow` with `SideOutput` under `RowOutputs::Multiple`, while leaving
+    /// `RowOutputs::Single` (AIE) strictly single-output (`0` `SideOutput`s).
+    #[test]
+    fn multi_layer_residual_side_output_respects_row_outputs_single() {
+        let b = Builder::for_tests();
+        let x0 = b.constant("x", TensorType::f32(vec![1, 4, 8])).unwrap();
+        let mut x = x0;
+        for layer in 0..3 {
+            let nw = b
+                .constant(&format!("nw_{layer}"), TensorType::f32(vec![8]))
+                .unwrap();
+            let normed = poot_graph_ir::ops::rmsnorm(&b, x, nw, 1e-6).unwrap();
+            let w = b
+                .constant(&format!("w_{layer}"), TensorType::f32(vec![8, 8]))
+                .unwrap();
+            let proj = poot_graph_ir::ops::linear(&b, normed, w, None).unwrap();
+            x = b.binary(ElementwiseBinOp::Add, x, proj).unwrap();
+        }
+        let nw_final = b.constant("nw_final", TensorType::f32(vec![8])).unwrap();
+        let out = poot_graph_ir::ops::rmsnorm(&b, x, nw_final, 1e-6).unwrap();
+        let g = b.finish(out).unwrap();
+
+        let multi = fuse(&g, RowOutputs::Multiple).unwrap();
+        assert_eq!(
+            multi
+                .eqns()
+                .iter()
+                .filter(|e| matches!(e.op, OpKind::SideOutput { .. }))
+                .count(),
+            2,
+            "RowOutputs::Multiple emits 2 SideOutputs across 3 layers: {multi:?}"
+        );
+        assert!(
+            multi
+                .eqns()
+                .iter()
+                .all(|e| !matches!(e.op, OpKind::Binary(_) | OpKind::Fused(_))),
+            "RowOutputs::Multiple absorbs every residual Add: {multi:?}"
+        );
+
+        let single = fuse(&g, RowOutputs::Single).unwrap();
+        assert_eq!(
+            single
+                .eqns()
+                .iter()
+                .filter(|e| matches!(e.op, OpKind::SideOutput { .. }))
+                .count(),
+            0,
+            "RowOutputs::Single must not emit SideOutputs: {single:?}"
         );
     }
 }
