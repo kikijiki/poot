@@ -23,7 +23,7 @@ use crate::contraction::{
     Epilogue, GroupedRows, META_EXPERTS, META_N, META_PACKED_SLAB_WORDS, RowExpert, TiledBody,
     TiledLaunch, TiledWeight, emit_poison, emit_row_expert, tiled_body,
 };
-use crate::emit::{Emit, bin, copy, emit_read_meta};
+use crate::emit::{Emit, bin, copy, cu, emit_read_meta};
 use crate::helpers::{ld, local, slice_dtype};
 use crate::precision::{ProductRead, stored_ty};
 
@@ -81,7 +81,24 @@ impl ExpertRows<'_> {
         weight_rows: &[Local],
         sources: usize,
     ) -> SelectedRows {
-        let n = emit_read_meta(e, self.metadata, META_N);
+        self.select_rows_with_divisor(e, weight_rows, sources, 1)
+    }
+
+    /// [`Self::select_rows`] when `metadata[META_N]` holds `N * act_row_divisor` so `gemv_body`
+    /// indexes activation row `m / act_row_divisor`.
+    pub(crate) fn select_rows_with_divisor(
+        self,
+        e: &mut Emit,
+        weight_rows: &[Local],
+        sources: usize,
+        act_row_divisor: usize,
+    ) -> SelectedRows {
+        let n_meta = emit_read_meta(e, self.metadata, META_N);
+        let n = if act_row_divisor > 1 {
+            bin(e, Ty::Usize, BinOp::Div, copy(n_meta), cu(act_row_divisor))
+        } else {
+            n_meta
+        };
         let experts = emit_read_meta(e, self.metadata, META_EXPERTS);
         let m = bin(e, Ty::Usize, BinOp::Div, copy(weight_rows[0]), copy(n));
         let mapped_rows: Vec<Local> = weight_rows
@@ -144,11 +161,16 @@ impl Decode {
 /// [`poot_graph_ir::ExpertRows::Grouped`]), the body [`tiled_body`] over the grouped rows ([`GroupedRows`]) that the
 /// dense indexed contraction shares, each tile reading its expert's slab in every source and each staged run
 /// decoding weight row `n` of that slab.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "indexed packed tiled body takes name, format, launch, k, row divisor, epilogue, read, and conversions"
+)]
 pub(super) fn indexed_register_tiled(
     name: &str,
     format: poot_quant::WeightFormat,
     launch: TiledLaunch,
     k: usize,
+    act_row_divisor: usize,
     epilogue: Option<&Epilogue>,
     read: ProductRead,
     conversions: poot_target::RoundingConversions,
@@ -233,6 +255,7 @@ pub(super) fn indexed_register_tiled(
         grouped: Some(GroupedRows {
             groups: local(2),
             experts_word: META_EXPERTS,
+            act_row_divisor,
             step: &mut slabs,
         }),
         read,

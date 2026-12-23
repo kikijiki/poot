@@ -810,7 +810,7 @@ pub(super) fn infer_packed_contraction(
         } => {
             let ids = &ins[1];
             check_index_dtype("PackedContraction", ids.dtype)?;
-            let &[rows, activation_k] = activation.shape.as_slice() else {
+            let &[act_rows, activation_k] = activation.shape.as_slice() else {
                 return Err(ShapeError::PackedContractionActivation {
                     expected_k,
                     actual: activation.clone(),
@@ -830,6 +830,7 @@ pub(super) fn infer_packed_contraction(
                     actual: ids.rank(),
                 });
             };
+            let rows = expert_rows.routed_rows(act_rows)?;
             let expected = expert_rows.operand_len(rows, experts)?;
             if ids_len != expected {
                 return Err(ShapeError::OperandDim {
@@ -1020,7 +1021,7 @@ fn infer_indexed_matmul(
         expected,
         actual,
     };
-    let &[m, k] = x.shape.as_slice() else {
+    let &[act_rows, k] = x.shape.as_slice() else {
         return Err(rank_error("x", 2, x.rank()));
     };
     let &[experts, w_k, n] = w.shape.as_slice() else {
@@ -1038,6 +1039,7 @@ fn infer_indexed_matmul(
             actual: w_k,
         });
     }
+    let m = rows.routed_rows(act_rows)?;
     let expected = rows.operand_len(m, experts)?;
     if idx_len != expected {
         return Err(ShapeError::OperandDim {

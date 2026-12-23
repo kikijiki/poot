@@ -511,11 +511,28 @@ pub(crate) fn generate_packed_q8_1(
     spec: &PackedQ8_1Contraction,
     caps: &DeviceCaps,
 ) -> Result<Body, KernelGenError> {
+    let act_row_divisor = if spec.rows == PackedRows::Indexed {
+        match spec.meta.get(tiled::META_ROW_DIVISOR).copied() {
+            None => 1usize,
+            Some(0) => {
+                return Err(KernelGenError::BelowMinimum {
+                    generator: "packed_q8_1",
+                    what: "act_row_divisor".to_string(),
+                    value: 0,
+                    min: 1,
+                });
+            }
+            Some(d) => d as usize,
+        }
+    } else {
+        1usize
+    };
     packed_q8_1_tiled_body(
         name,
         spec.format,
         spec.rows,
         spec.schedule,
+        act_row_divisor,
         spec.epilogue.as_ref(),
         caps.rounding_conversions,
     )

@@ -48,6 +48,7 @@ mod sharding;
 mod sibling;
 mod slice_concat;
 pub(crate) mod stage_split;
+mod unbroadcast_indexed;
 mod unit_indexed_matmul;
 mod widen;
 
@@ -91,6 +92,7 @@ pub(crate) use sibling::fuse_sibling_contractions;
 pub(crate) use stage_split::{
     BoundaryDescriptor, CutSite, StageAssignment, StageSplit, StageSplitError, split_stages,
 };
+pub(crate) use unbroadcast_indexed::unbroadcast_indexed_activations;
 pub(crate) use unit_indexed_matmul::fold_unit_indexed_matmuls;
 pub(crate) use widen::{fuse_index_casts, fuse_widening_casts};
 
@@ -142,6 +144,11 @@ pub(crate) mod test_only {
             policy,
             units,
             |graph, eqn| {
+                if let Some(runs) = crate::compile::repeated_indexed_runs_on_matrix_unit(
+                    graph, eqn, target, &views, &limits, None,
+                ) {
+                    return Ok(runs);
+                }
                 crate::planner::runs_on_matrix_unit(graph, eqn, target, &views, &limits, npu, None)
                     .map_err(CompileError::from)
             },

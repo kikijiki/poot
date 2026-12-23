@@ -232,3 +232,271 @@ fn a_grouping_that_is_not_a_partition_is_refused_by_name() {
         "a partition evaluates"
     );
 }
+
+/// POOT-1782 (FR-001): repeated-row `ExpertRows::{PerRowRepeated, GroupedRepeated}` evaluates
+/// bit-for-bit identically to an explicit `Reshape(Broadcast(Reshape(x, [T, 1, K]), [T, R, K]), [T*R, K])`
+/// across dense `IndexedMatMul`, packed `PackedContraction(Indexed)` (`Q6_K`, `Q8_0`), and `Q8_1`
+/// quantized activations for `R in {2, 6, 8}` and both `T == 1` and `T > 1`.
+#[test]
+fn repeated_row_indexed_contractions_match_explicit_broadcast_bit_for_bit() {
+    use poot_graph_ir::{
+        ActivationQuant, Atom, ContractionRows, ExpertRows, OpKind, OperandPrecision,
+        PackedSourceName,
+    };
+    use poot_quant::{PackedPayload, PackedStack, PackedStackComponentRef, WeightFormat};
+    use std::sync::Arc;
+
+    const PK: usize = 256;
+    const PN: usize = 16;
+
+    for divisor in [2usize, 6, 8] {
+        for act_rows in [1usize, 3] {
+            let m = act_rows * divisor;
+            let ids: Vec<i32> = (0..m).map(|r| ((r * 3 + 1) % EXPERTS) as i32).collect();
+            let x_vals: Vec<f32> = (0..act_rows * PK)
+                .map(|i| ((i * 7) % 19) as f32 * 0.125 - 1.0)
+                .collect();
+            let w_vals: Vec<f32> = (0..EXPERTS * PK * PN)
+                .map(|i| ((i * 5) % 13) as f32 * 0.25 - 1.5)
+                .collect();
+
+            // 1. Dense IndexedMatMul: explicit broadcast reference vs PerRowRepeated and GroupedRepeated.
+            let dense_ref = {
+                let b = Builder::for_tests();
+                let x = b
+                    .constant("x", TensorType::f32(vec![act_rows, PK]))
+                    .unwrap();
+                let w = b
+                    .constant("w", TensorType::f32(vec![EXPERTS, PK, PN]))
+                    .unwrap();
+                let id = b
+                    .constant("ids", TensorType::new(vec![m], DType::I32))
+                    .unwrap();
+                let bc = b
+                    .reshape(
+                        b.broadcast(
+                            b.reshape(x, vec![act_rows, 1, PK]).unwrap(),
+                            vec![act_rows, divisor, PK],
+                        )
+                        .unwrap(),
+                        vec![m, PK],
+                    )
+                    .unwrap();
+                let out = b.indexed_matmul(bc, w, id).unwrap();
+                let g = b.finish(out).unwrap();
+                let inputs = HashMap::from([
+                    (
+                        x.id(),
+                        Value::from(HostTensor::f32(vec![act_rows, PK], x_vals.clone())),
+                    ),
+                    (
+                        w.id(),
+                        Value::from(HostTensor::f32(vec![EXPERTS, PK, PN], w_vals.clone())),
+                    ),
+                    (id.id(), Value::from(HostTensor::i32(vec![m], ids.clone()))),
+                ]);
+                bits(
+                    &eval(&g, &inputs, EvalOptions::default())
+                        .unwrap()
+                        .output
+                        .into_host()
+                        .unwrap(),
+                )
+            };
+
+            for grouped in [None, Some(4usize)] {
+                let b = Builder::for_tests();
+                let x = b
+                    .constant("x", TensorType::f32(vec![act_rows, PK]))
+                    .unwrap();
+                let w = b
+                    .constant("w", TensorType::f32(vec![EXPERTS, PK, PN]))
+                    .unwrap();
+                let id = b
+                    .constant("ids", TensorType::new(vec![m], DType::I32))
+                    .unwrap();
+                let (rows_mode, expert_in) = match grouped {
+                    None => (ExpertRows::PerRowRepeated { divisor }, id),
+                    Some(block) => (
+                        ExpertRows::GroupedRepeated { block, divisor },
+                        b.expert_group(id, EXPERTS, block).unwrap(),
+                    ),
+                };
+                let mut plan = b.append_plan(0).unwrap();
+                let out = plan
+                    .equation(
+                        OpKind::IndexedMatMul {
+                            rows: rows_mode,
+                            precision: OperandPrecision::Exact,
+                        },
+                        vec![
+                            Atom::Value(x.id()),
+                            Atom::Value(w.id()),
+                            Atom::Value(expert_in.id()),
+                        ],
+                    )
+                    .unwrap();
+                plan.declare_result(out).unwrap();
+                let mut prep = b.preflight_append(plan).unwrap();
+                let out = b.commit_append(&mut prep).unwrap();
+                let g = b.finish(out).unwrap();
+                let inputs = HashMap::from([
+                    (
+                        x.id(),
+                        Value::from(HostTensor::f32(vec![act_rows, PK], x_vals.clone())),
+                    ),
+                    (
+                        w.id(),
+                        Value::from(HostTensor::f32(vec![EXPERTS, PK, PN], w_vals.clone())),
+                    ),
+                    (id.id(), Value::from(HostTensor::i32(vec![m], ids.clone()))),
+                ]);
+                let got = bits(
+                    &eval(&g, &inputs, EvalOptions::default())
+                        .unwrap()
+                        .output
+                        .into_host()
+                        .unwrap(),
+                );
+                assert_eq!(
+                    got, dense_ref,
+                    "dense divisor={divisor} T={act_rows} grouped={grouped:?}"
+                );
+            }
+
+            // 2. PackedContraction(Indexed) for Q8_0 and Q6_K, Exact and Q8_1.
+            for format in [WeightFormat::Q8_0, WeightFormat::Q6_K] {
+                let owners: Vec<Arc<PackedPayload>> = (0..EXPERTS)
+                    .map(|e| {
+                        Arc::new(poot_quant::test_support::packed::prescribed_scale_payload(
+                            format,
+                            [PN, PK],
+                            41 + 11 * e as u64,
+                        ))
+                    })
+                    .collect();
+                let stack = Arc::new(PackedStack::try_new(owners).unwrap());
+                let desc = stack.weight();
+
+                for precision in [
+                    OperandPrecision::Exact,
+                    OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1),
+                ] {
+                    let run_packed = |explicit_bc: bool, grouped: Option<usize>| {
+                        let b = Builder::for_tests();
+                        let mut inputs = HashMap::new();
+                        let x = b
+                            .constant("x", TensorType::f32(vec![act_rows, PK]))
+                            .unwrap();
+                        inputs.insert(
+                            x.id(),
+                            Value::from(HostTensor::f32(vec![act_rows, PK], x_vals.clone())),
+                        );
+                        let id = b
+                            .constant("ids", TensorType::new(vec![m], DType::I32))
+                            .unwrap();
+                        inputs.insert(id.id(), Value::from(HostTensor::i32(vec![m], ids.clone())));
+                        let carriers: Vec<_> = desc
+                            .sources()
+                            .into_iter()
+                            .map(|role| {
+                                let name = PackedSourceName::new("w", role).to_string();
+                                let c = b
+                                    .constant(
+                                        &name,
+                                        TensorType::new(
+                                            vec![EXPERTS, desc.slab_bytes(role)],
+                                            DType::I8,
+                                        ),
+                                    )
+                                    .unwrap();
+                                inputs.insert(
+                                    c.id(),
+                                    Value::PackedStack(PackedStackComponentRef::new(
+                                        Arc::clone(&stack),
+                                        role,
+                                    )),
+                                );
+                                c
+                            })
+                            .collect();
+                        let act_f32 = if explicit_bc {
+                            b.reshape(
+                                b.broadcast(
+                                    b.reshape(x, vec![act_rows, 1, PK]).unwrap(),
+                                    vec![act_rows, divisor, PK],
+                                )
+                                .unwrap(),
+                                vec![m, PK],
+                            )
+                            .unwrap()
+                        } else {
+                            x
+                        };
+                        let expert_in = match grouped {
+                            None => id,
+                            Some(block) => b.expert_group(id, EXPERTS, block).unwrap(),
+                        };
+                        let mut plan = b.append_plan(0).unwrap();
+                        let act_in = if matches!(
+                            precision,
+                            OperandPrecision::QuantizedActivation(ActivationQuant::Q8_1)
+                        ) {
+                            plan.equation(
+                                OpKind::QuantizeActivationQ8_1,
+                                vec![Atom::Value(act_f32.id())],
+                            )
+                            .unwrap()
+                        } else {
+                            act_f32
+                        };
+                        let rows_mode = match (explicit_bc, grouped) {
+                            (true, None) => ExpertRows::PerRow,
+                            (true, Some(block)) => ExpertRows::Grouped { block },
+                            (false, None) => ExpertRows::PerRowRepeated { divisor },
+                            (false, Some(block)) => ExpertRows::GroupedRepeated { block, divisor },
+                        };
+                        let mut ops = vec![Atom::Value(act_in.id()), Atom::Value(expert_in.id())];
+                        ops.extend(carriers.iter().map(|c| Atom::Value(c.id())));
+                        let out = plan
+                            .equation(
+                                OpKind::PackedContraction {
+                                    descriptor: desc,
+                                    rows: ContractionRows::Indexed {
+                                        experts: EXPERTS,
+                                        rows: rows_mode,
+                                    },
+                                    precision,
+                                },
+                                ops,
+                            )
+                            .unwrap();
+                        plan.declare_result(out).unwrap();
+                        let mut prep = b.preflight_append(plan).unwrap();
+                        let out = b.commit_append(&mut prep).unwrap();
+                        let g = b.finish(out).unwrap();
+                        bits(
+                            &eval(&g, &inputs, EvalOptions::default())
+                                .unwrap()
+                                .output
+                                .into_host()
+                                .unwrap(),
+                        )
+                    };
+
+                    let expected = run_packed(true, None);
+                    assert_eq!(
+                        run_packed(false, None),
+                        expected,
+                        "packed {format:?} {precision:?} divisor={divisor} T={act_rows} PerRow"
+                    );
+                    assert_eq!(
+                        run_packed(false, Some(4)),
+                        expected,
+                        "packed {format:?} {precision:?} divisor={divisor} T={act_rows} Grouped"
+                    );
+                }
+            }
+        }
+    }
+}

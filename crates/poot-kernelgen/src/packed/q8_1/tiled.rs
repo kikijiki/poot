@@ -34,6 +34,7 @@ pub(crate) const META_TILE_OFFSET: usize = 4;
 pub(crate) const META_SPLIT_K: usize = 5;
 pub(crate) const META_EXPERTS: usize = 5;
 pub(crate) const META_SLAB_WORDS: usize = 6;
+pub(crate) const META_ROW_DIVISOR: usize = 7;
 
 /// Workgroup-local array indices for tiled `Q8_1` packed contractions.
 pub(crate) const W_LDS_ARRAY: u8 = 0;
@@ -81,6 +82,7 @@ struct SetupState {
     poison: Option<Local>,
     occupied: Option<Local>,
     groups: Option<Local>,
+    act_row_divisor: usize,
 }
 
 /// Read `metadata[index]` as `Ty::U32`.
@@ -132,6 +134,7 @@ pub(crate) fn packed_q8_1_tiled_body(
     format: WeightFormat,
     rows: PackedRows,
     schedule: Q8_1Schedule,
+    act_row_divisor: usize,
     epilogue: Option<&Epilogue>,
     conversions: RoundingConversions,
 ) -> Result<Body, KernelGenError> {
@@ -210,6 +213,7 @@ pub(crate) fn packed_q8_1_tiled_body(
         &mut setup_e,
         &info,
         rows,
+        act_row_divisor,
         (edge_m, edge_n),
         (gx, gy),
         (words, groups_param, metadata, out),
@@ -519,6 +523,7 @@ fn emit_setup(
     e: &mut Emit,
     info: &Q8_1BlockInfo,
     rows: PackedRows,
+    act_row_divisor: usize,
     (edge_m, edge_n): (usize, usize),
     (gx, gy): (Local, Local),
     (words, groups_param, metadata, out): (Local, Option<Local>, Local, Local),
@@ -787,6 +792,7 @@ fn emit_setup(
                 poison: None,
                 occupied: None,
                 groups: None,
+                act_row_divisor: 1,
             }
         }
         PackedRows::Indexed => {
@@ -887,7 +893,20 @@ fn emit_setup(
             );
             let poison = emit_poison(e, valid_expert);
 
-            let max_row = bin(e, Ty::Usize, BinOp::Sub, copy(m_rows), cu(1));
+            let act_row_divisor = act_row_divisor.max(1);
+            let max_row = if act_row_divisor > 1 {
+                let act_rows_u32 = bin(
+                    e,
+                    Ty::U32,
+                    BinOp::Div,
+                    copy(m_rows_u32),
+                    c32(act_row_divisor as u32),
+                );
+                let act_rows = u32_to_usize(e, act_rows_u32);
+                bin(e, Ty::Usize, BinOp::Sub, copy(act_rows), cu(1))
+            } else {
+                bin(e, Ty::Usize, BinOp::Sub, copy(m_rows), cu(1))
+            };
             let max_weight_row = bin(e, Ty::Usize, BinOp::Sub, copy(out_per_block), cu(1));
             let block_row0 = e.let_(Ty::Usize, Rvalue::Use(cu(0)));
             let block_weight_row0 = e.let_(Ty::Usize, Rvalue::Use(cu(0)));
@@ -916,6 +935,7 @@ fn emit_setup(
                 poison: Some(poison),
                 occupied: Some(occupied),
                 groups: Some(groups),
+                act_row_divisor,
             }
         }
     }
@@ -1067,7 +1087,18 @@ fn emit_stage_q8_1_activation(e: &mut Emit, state: &SetupState, stage: Activatio
                         operand: copy(raw_i32),
                     },
                 );
-                bin(e, Ty::Usize, BinOp::Min, copy(actual), copy(state.max_row))
+                let act_row = if state.act_row_divisor > 1 {
+                    bin(
+                        e,
+                        Ty::Usize,
+                        BinOp::Div,
+                        copy(actual),
+                        cu(state.act_row_divisor),
+                    )
+                } else {
+                    actual
+                };
+                bin(e, Ty::Usize, BinOp::Min, copy(act_row), copy(state.max_row))
             }
             None => {
                 let r_in_blk = bin(

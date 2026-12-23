@@ -116,6 +116,8 @@ pub(crate) struct GroupedRows<'f> {
     pub(crate) groups: Local,
     /// The metadata word holding the expert count `E`.
     pub(crate) experts_word: usize,
+    /// Activation row repeat divisor (`1` for 1:1 rows; `R >= 2` when routed row `m` reads `x[m / R, :]`).
+    pub(crate) act_row_divisor: usize,
     /// What the tile's expert needs from the weight, emitted once and handed to every [`TiledWeight::Rows`] run (a
     /// packed stack's per-source slab offsets; the slab's first row for a dense one).
     pub(crate) step: &'f mut ExpertStep<'f>,
@@ -305,6 +307,19 @@ pub(crate) fn tiled_body(
 
     // A grouped tile: tile `tile_row` of the grouping, whose `edge_m` positions start at `row_base` (the grid's one
     // block; a folded grid's padding workgroup, past it, stores nothing and its reads are clamped in range).
+    let act_row_divisor = grouped.as_ref().map_or(1, |g| g.act_row_divisor).max(1);
+    let max_act_row = if act_row_divisor > 1 {
+        let act_rows = bin(
+            &mut setup,
+            Ty::Usize,
+            BinOp::Div,
+            copy(tile.rows),
+            cu(act_row_divisor),
+        );
+        bin(&mut setup, Ty::Usize, BinOp::Sub, copy(act_rows), cu(1))
+    } else {
+        tile.max_row
+    };
     let grouped_tile = grouped
         .as_ref()
         .map(|grouped| emit_grouped_tile(&mut setup, &tile, grouped.groups));
@@ -318,7 +333,7 @@ pub(crate) fn tiled_body(
     };
 
     let a_runs = if a_async.is_none() {
-        emit_run_slots(
+        emit_run_slots_with_divisor(
             &mut setup,
             lanes,
             a_tile,
@@ -328,10 +343,11 @@ pub(crate) fn tiled_body(
                 edge: edge_m,
                 base: tile.row_base,
                 row0: tile.block_row0,
-                max_row: tile.max_row,
+                max_row: max_act_row,
                 row_stride: Some(tile.k),
                 row_map,
             },
+            act_row_divisor,
         )
     } else {
         Vec::new()
@@ -384,6 +400,8 @@ pub(crate) fn tiled_body(
                 tile: &tile,
                 grouped_tile,
                 bytes,
+                act_row_divisor,
+                max_act_row,
             },
             a_tile,
         ),
@@ -398,6 +416,8 @@ pub(crate) fn tiled_body(
                 tile: &tile,
                 grouped_tile,
                 bytes,
+                act_row_divisor: 1,
+                max_act_row: tile.max_row,
             },
             b_tile,
             b_word_offset,
@@ -944,6 +964,20 @@ pub(super) fn emit_run_slots(
     stage_run: usize,
     from: RunSource,
 ) -> Vec<StagedSlot> {
+    emit_run_slots_with_divisor(setup, lanes, staged, word_offset, stage_run, from, 1)
+}
+
+/// [`emit_run_slots`] with an optional compile-time `row_divisor` (`>= 1`): when `row_divisor > 1`,
+/// divides the resolved row index by `cu(row_divisor)` in `SETUP` before clamping to `max_source_row`.
+fn emit_run_slots_with_divisor(
+    setup: &mut Emit,
+    lanes: LaneSlots,
+    staged: StagedTile,
+    word_offset: usize,
+    stage_run: usize,
+    from: RunSource,
+    row_divisor: usize,
+) -> Vec<StagedSlot> {
     let LaneSlots { l, launch, .. } = lanes;
     let RunSource {
         edge,
@@ -1000,6 +1034,11 @@ pub(super) fn emit_run_slots(
                     emit_grouped_row(setup, groups, position)
                 }
                 None => row,
+            };
+            let row = if row_divisor > 1 {
+                bin(setup, Ty::Usize, BinOp::Div, copy(row), cu(row_divisor))
+            } else {
+                row
             };
             let source_row = bin(
                 setup,

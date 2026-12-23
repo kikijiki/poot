@@ -1177,3 +1177,115 @@ fn vulkan_f16_only_stores_f16_activations_and_refuses_bf16_narrow_storage() {
         }
     }
 }
+
+/// POOT-1782 (FR-003): `store_narrowed_activations` looks through trees of unpinned `OpKind::Reshape`
+/// aliases: when a narrow-capable producer (`FusedRow`, `[1, T, K]`) is read both directly (e.g.,
+/// router `[1, T, K]`) and through one or more unpinned `OpKind::Reshape` aliases (`[T, K]`,
+/// `[T, 1, K]`) by narrowing contractions, both the producer and every intermediate `Reshape` alias
+/// narrow to `DType::F16` with zero extra dispatches and bit-for-bit oracle parity. When any leaf
+/// reader across the alias tree is an `F32` op, or when an intermediate `Reshape` output is pinned,
+/// neither the producer nor its aliases narrow.
+#[test]
+fn reshape_alias_tree_narrows_producer_and_aliases_when_all_leaves_narrow() {
+    let build = |extra_f32_reader_on_alias: bool, pin_alias: bool| {
+        let b = Builder::for_tests();
+        let mut inputs = HashMap::new();
+        let x = b.constant("x", TensorType::f32(vec![1, M, K])).unwrap();
+        inputs.insert(
+            x.id(),
+            Value::Host(HostTensor::f32(vec![1, M, K], values(M * K, 101))),
+        );
+        let norm = b.constant("norm", TensorType::f32(vec![K])).unwrap();
+        inputs.insert(
+            norm.id(),
+            Value::Host(HostTensor::f32(vec![K], values(K, 102))),
+        );
+        let mut weight = |name: &str, rows: usize, cols: usize, seed: u64| {
+            let w = b
+                .constant(name, TensorType::new(vec![rows, cols], DType::BF16))
+                .unwrap();
+            let bits = values(rows * cols, seed)
+                .into_iter()
+                .map(|v| (v.to_bits() >> 16) as u16)
+                .collect();
+            inputs.insert(
+                w.id(),
+                Value::Host(HostTensor::bf16(vec![rows, cols], bits)),
+            );
+            b.transpose(w, vec![1, 0]).unwrap()
+        };
+        let wr = weight("wr", K, K, 103);
+        let wg = weight("wg", F, K, 104);
+        let wu = weight("wu", F, K, 105);
+        let wd = weight("wd", K, F, 106);
+
+        let h = rmsnorm(&b, x, norm, 1e-6).unwrap(); // [1, M, K]
+        let router = b.matmul(h, wr).unwrap(); // direct reader on [1, M, K]
+        let h_flat = b.reshape(h, vec![M, K]).unwrap(); // Reshape alias [M, K]
+        let gate = silu(&b, b.matmul(h_flat, wg).unwrap()).unwrap();
+        let up = b.matmul(h_flat, wu).unwrap();
+        let act = b.binary(ElementwiseBinOp::Mul, gate, up).unwrap();
+        let down = b.matmul(act, wd).unwrap();
+        let down_3d = b.reshape(down, vec![1, M, K]).unwrap();
+        let mut out = b.binary(ElementwiseBinOp::Add, router, down_3d).unwrap();
+        if extra_f32_reader_on_alias {
+            let h_alias_3d = b.reshape(h_flat, vec![1, M, K]).unwrap();
+            out = b.binary(ElementwiseBinOp::Add, out, h_alias_3d).unwrap();
+        }
+        let g = if pin_alias {
+            b.finish(
+                poot_graph_ir::Outputs::new(out)
+                    .with_export(poot_graph_ir::BoundaryId(h_flat.id()), h_flat),
+            )
+            .unwrap()
+        } else {
+            b.finish(out).unwrap()
+        };
+        (g, inputs)
+    };
+
+    // 1. All leaf readers narrow: both FusedRow and Reshape narrow to F16 with bit-exact parity.
+    let (g, inputs) = build(false, false);
+    let program = compiled_f16(&g, &rocm_wmma());
+    let narrowed = narrow_values(&program);
+    assert!(
+        narrowed.contains(&("fused_row".to_string(), DType::F16)),
+        "FusedRow producer must narrow to F16 across Reshape alias: {narrowed:?}"
+    );
+    assert!(
+        narrowed.contains(&("reshape".to_string(), DType::F16)),
+        "intermediate Reshape alias must narrow to F16: {narrowed:?}"
+    );
+    let declared = crate::passes::test_only::with_operand_precision(
+        &g,
+        &rocm_f16(),
+        MatmulPrecision::Narrow,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        output_bits(program.graph(), &inputs),
+        output_bits(&declared, &inputs),
+        "Reshape-narrowed program must evaluate bit-for-bit identically to declared precision"
+    );
+
+    // 2. An F32 leaf reader behind the Reshape alias blocks narrowing of both producer and alias.
+    let (g_f32, _) = build(true, false);
+    let prog_f32 = compiled_f16(&g_f32, &rocm_wmma());
+    let narrowed_f32 = narrow_values(&prog_f32);
+    assert!(
+        !narrowed_f32.contains(&("fused_row".to_string(), DType::F16))
+            && !narrowed_f32.contains(&("reshape".to_string(), DType::F16)),
+        "F32 reader behind Reshape alias must keep producer and alias F32: {narrowed_f32:?}"
+    );
+
+    // 3. A pinned intermediate Reshape alias blocks narrowing of both producer and alias.
+    let (g_pin, _) = build(false, true);
+    let prog_pin = compiled_f16(&g_pin, &rocm_wmma());
+    let narrowed_pin = narrow_values(&prog_pin);
+    assert!(
+        !narrowed_pin.contains(&("fused_row".to_string(), DType::F16))
+            && !narrowed_pin.contains(&("reshape".to_string(), DType::F16)),
+        "pinned Reshape alias must keep producer and alias F32: {narrowed_pin:?}"
+    );
+}

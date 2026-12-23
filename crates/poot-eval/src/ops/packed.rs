@@ -319,7 +319,8 @@ pub(crate) fn evaluate_packed_indexed(
     mut allocated: impl FnMut(),
 ) -> Result<HostTensor, EvalError> {
     let [out, k] = stack.weight().shape();
-    let m = x.shape()[0];
+    let divisor = select.row_divisor();
+    let m = checked_packed_oracle_product(x.shape()[0], divisor, "routed_rows")?;
     let x_view = x.to_f32()?;
     // The activation as the products read it, once; each decoded expert's weight is read through the same precision below.
     let x_read = if precision.is_exact() {
@@ -351,10 +352,11 @@ pub(crate) fn evaluate_packed_indexed(
             super::precision::narrowed_operand(&weight, DType::F32, precision)
         };
         for mm in rows {
+            let x_row = mm / divisor;
             for nn in 0..out {
                 let mut acc = 0.0f32;
                 for kk in 0..k {
-                    acc += x_read[mm * k + kk] * weight_read[nn * k + kk];
+                    acc += x_read[x_row * k + kk] * weight_read[nn * k + kk];
                 }
                 data[mm * out + nn] = acc;
             }
@@ -505,13 +507,15 @@ pub(crate) fn evaluate_packed_indexed_q8_1(
 ) -> Result<HostTensor, EvalError> {
     let x_words = super::i32_lane(x, "packed_contraction")?;
     let [out, k] = stack.weight().shape();
-    let m = x.shape()[0];
+    let divisor = select.row_divisor();
+    let m = checked_packed_oracle_product(x.shape()[0], divisor, "routed_rows")?;
     let w_row = q8_1_row_words(k);
     let selected = super::index::row_experts(ids, select, m, stack.experts(), eqn)?;
     let mut data = vec![0.0f32; checked_packed_oracle_product(m, out, "rows_out")?];
     for (mm, &expert) in selected.iter().enumerate() {
         let owner = stack.owner(expert);
-        let x_row = &x_words[mm * w_row..(mm + 1) * w_row];
+        let x_row_idx = mm / divisor;
+        let x_row = &x_words[x_row_idx * w_row..(x_row_idx + 1) * w_row];
         for nn in 0..out {
             data[mm * out + nn] = dot_packed_row_q8_1(owner, nn, x_row)?;
         }

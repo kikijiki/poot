@@ -2273,3 +2273,135 @@ fn packed_indexed_sibling_contraction_infer_checks_shapes_ids_and_precision() {
         Err(ShapeError::SiblingContractionPrecision { actual: q8_1 })
     );
 }
+
+#[test]
+fn repeated_expert_rows_infer_checks_divisor_and_mismatched_ids() {
+    let experts = 4usize;
+    let k = 64usize;
+    let n = 32usize;
+    let desc = poot_quant::PackedWeight::try_new(poot_quant::WeightFormat::Q8_0, [n, k]).unwrap();
+    let packed_carrier = crate::packed_stack_source_type(desc, experts, desc.sources()[0]);
+
+    for divisor in [2usize, 6, 8] {
+        for act_rows in [1usize, 4] {
+            let m = act_rows * divisor;
+            let dense_per = OpKind::IndexedMatMul {
+                rows: ExpertRows::PerRowRepeated { divisor },
+                precision: OperandPrecision::Exact,
+            };
+            assert_eq!(
+                dense_per.infer(&[
+                    f(&[act_rows, k]),
+                    f(&[experts, k, n]),
+                    TensorType::new(vec![m], DType::I32),
+                ]),
+                Ok(f(&[m, n]))
+            );
+
+            let block = 16usize;
+            let group_len = crate::ExpertGrouping {
+                rows: m,
+                experts,
+                block,
+            }
+            .len();
+            let dense_grp = OpKind::IndexedMatMul {
+                rows: ExpertRows::GroupedRepeated { block, divisor },
+                precision: OperandPrecision::Exact,
+            };
+            assert_eq!(
+                dense_grp.infer(&[
+                    f(&[act_rows, k]),
+                    f(&[experts, k, n]),
+                    TensorType::new(vec![group_len], DType::I32),
+                ]),
+                Ok(f(&[m, n]))
+            );
+
+            let packed_per = OpKind::PackedContraction {
+                descriptor: desc,
+                rows: ContractionRows::Indexed {
+                    experts,
+                    rows: ExpertRows::PerRowRepeated { divisor },
+                },
+                precision: OperandPrecision::Narrow(crate::FragmentDtype::F16),
+            };
+            assert_eq!(
+                packed_per.infer(&[
+                    TensorType::new(vec![act_rows, k], DType::F16),
+                    TensorType::new(vec![m], DType::I32),
+                    packed_carrier.clone(),
+                ]),
+                Ok(f(&[m, n]))
+            );
+
+            let packed_grp = OpKind::PackedContraction {
+                descriptor: desc,
+                rows: ContractionRows::Indexed {
+                    experts,
+                    rows: ExpertRows::GroupedRepeated { block, divisor },
+                },
+                precision: OperandPrecision::Narrow(crate::FragmentDtype::F16),
+            };
+            assert_eq!(
+                packed_grp.infer(&[
+                    TensorType::new(vec![act_rows, k], DType::F16),
+                    TensorType::new(vec![group_len], DType::I32),
+                    packed_carrier.clone(),
+                ]),
+                Ok(f(&[m, n]))
+            );
+
+            // Wrong ids length is refused with OperandDim.
+            assert_eq!(
+                dense_per.infer(&[
+                    f(&[act_rows, k]),
+                    f(&[experts, k, n]),
+                    TensorType::new(vec![m + 1], DType::I32),
+                ]),
+                Err(ShapeError::OperandDim {
+                    op: "IndexedMatMul",
+                    operand: "idx",
+                    dim: 0,
+                    expected: m,
+                    actual: m + 1,
+                })
+            );
+        }
+    }
+
+    // Repeated variants reject divisor < 2.
+    for bad in [0usize, 1] {
+        let op = OpKind::IndexedMatMul {
+            rows: ExpertRows::PerRowRepeated { divisor: bad },
+            precision: OperandPrecision::Exact,
+        };
+        assert_eq!(
+            op.infer(&[
+                f(&[2, k]),
+                f(&[experts, k, n]),
+                TensorType::new(vec![2], DType::I32),
+            ]),
+            Err(ShapeError::ExpertRowDivisor {
+                act_rows: 2,
+                divisor: bad,
+            })
+        );
+    }
+
+    // R == 1 (PerRow) still rejects mismatched activation and ids row counts.
+    assert_eq!(
+        OpKind::indexed_matmul().infer(&[
+            f(&[2, k]),
+            f(&[experts, k, n]),
+            TensorType::new(vec![3], DType::I32),
+        ]),
+        Err(ShapeError::OperandDim {
+            op: "IndexedMatMul",
+            operand: "idx",
+            dim: 0,
+            expected: 2,
+            actual: 3,
+        })
+    );
+}

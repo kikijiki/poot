@@ -65,7 +65,9 @@ pub(crate) fn indexed_matmul(
     eqn: ValueId,
     precision: OperandPrecision,
 ) -> Result<HostTensor, EvalError> {
-    let (m, k, n) = (x.shape()[0], x.shape()[1], w.shape()[2]);
+    let divisor = select.row_divisor();
+    let (act_rows, k, n) = (x.shape()[0], x.shape()[1], w.shape()[2]);
+    let m = act_rows * divisor;
     let experts = w.shape()[0];
     let idx_rows = row_experts(operand, select, m, experts, eqn)?;
     let (x_view, w_view) = (x.to_f32()?, w.to_f32()?);
@@ -81,11 +83,12 @@ pub(crate) fn indexed_matmul(
     if !data.is_empty() {
         oracle_pool().install(|| {
             data.par_chunks_mut(n).enumerate().for_each(|(mm, row)| {
+                let x_row = mm / divisor;
                 let ebase = idx_rows[mm] * k * n;
                 for (nn, out) in row.iter_mut().enumerate() {
                     let mut acc = 0.0f32;
                     for kk in 0..k {
-                        acc += x_read[mm * k + kk] * w_read[ebase + kk * n + nn];
+                        acc += x_read[x_row * k + kk] * w_read[ebase + kk * n + nn];
                     }
                     *out = acc;
                 }
