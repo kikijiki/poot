@@ -59,7 +59,7 @@ fn without_two_byte_elements(target: Target) -> Target {
     let Target::Gpu { backend, mut caps } = target else {
         unreachable!("a GPU target")
     };
-    caps.native_two_byte_floats = false;
+    caps.two_byte_floats = poot_target::TwoByteFloats::NONE;
     Target::Gpu { backend, caps }
 }
 
@@ -623,8 +623,8 @@ fn packed_indexed_graph(
 
 /// POOT-1339 Option A: `store_narrowed_activations` narrows activation inputs for `PackedContraction { rows: Blocks }`
 /// (both `FusedRow` RMSNorm and packed `ContractionEpilogue` gated MLP intermediates) on ROCm and PTX targets where
-/// `caps.native_two_byte_floats == true`, sets `activation_stored: Some(dtype)` on every reading `PackedContraction`,
-/// leaves `caps.native_two_byte_floats == false` and `MatmulPrecision::Exact` and values with an f32 reader untouched,
+/// `caps.two_byte_floats` supports that dtype, sets `activation_stored: Some(dtype)` on every reading `PackedContraction`,
+/// leaves `caps.two_byte_floats == TwoByteFloats::NONE` and `MatmulPrecision::Exact` and values with an f32 reader untouched,
 /// and evaluates bit-for-bit identically to the declared un-narrowed program.
 #[test]
 fn packed_blocks_activations_are_stored_narrow_when_native_two_byte_floats() {
@@ -662,13 +662,13 @@ fn packed_blocks_activations_are_stored_narrow_when_native_two_byte_floats() {
                 assert!(*is_fragment, "{format:?} {label}: FragmentTiled schedule");
             }
 
-            // Target with native_two_byte_floats == false must NOT narrow.
+            // Target with two_byte_floats == NONE must NOT narrow.
             let no_half_target = without_two_byte_elements(target);
             let unnarrowed = compiled(&g, &no_half_target, MatmulPrecision::Narrow);
             assert_eq!(
                 narrow_values(&unnarrowed),
                 Vec::new(),
-                "{format:?} {label}: native_two_byte_floats=false must not narrow"
+                "{format:?} {label}: two_byte_floats=NONE must not narrow"
             );
             for (_, stored, _) in packed_contraction_plans(&unnarrowed) {
                 assert_eq!(
@@ -723,7 +723,7 @@ fn packed_blocks_activations_are_stored_narrow_when_native_two_byte_floats() {
 }
 
 /// POOT-1339 Option A: a plain `PackedContraction` (no fused epilogue) whose output is read only by a narrowed
-/// `PackedContraction` becomes a narrow-storing `ContractionEpilogue` when `caps.native_two_byte_floats == true`,
+/// `PackedContraction` becomes a narrow-storing `ContractionEpilogue` when `caps.two_byte_floats` supports it,
 /// stays f32 when `false`, and evaluates bit-for-bit identically to the declared graph.
 #[test]
 fn plain_packed_contraction_narrows_its_output_for_narrowed_packed_reader() {
@@ -812,7 +812,7 @@ fn plain_packed_contraction_narrows_its_output_for_narrowed_packed_reader() {
 
 /// POOT-1339 Option A: `store_narrowed_activations` narrows activation inputs for `PackedContraction { rows: Indexed }`
 /// (both the `FusedRow` norm feeding `gate`/`up` and the indexed packed `ContractionEpilogue` feeding `down`) on ROCm
-/// and PTX where `caps.native_two_byte_floats == true`, keeps `native_two_byte_floats == false` f32, and matches the
+/// and PTX where `caps.two_byte_floats == TwoByteFloats::BOTH`, keeps `TwoByteFloats::NONE` f32, and matches the
 /// declared un-narrowed graph bit for bit.
 #[test]
 fn packed_indexed_activations_are_stored_narrow_when_native_two_byte_floats() {
@@ -856,7 +856,7 @@ fn packed_indexed_activations_are_stored_narrow_when_native_two_byte_floats() {
             assert_eq!(
                 narrow_values(&unnarrowed),
                 Vec::new(),
-                "{format:?} {label}: native_two_byte_floats=false must not narrow"
+                "{format:?} {label}: two_byte_floats=NONE must not narrow"
             );
             for (_, stored, _) in packed_contraction_plans(&unnarrowed) {
                 assert_eq!(stored, None, "{format:?} {label}");
@@ -879,7 +879,7 @@ fn packed_indexed_activations_are_stored_narrow_when_native_two_byte_floats() {
 }
 
 /// POOT-1339 Option A: `M == 1` decode packed contractions stay `Schedule::Gemv` (exact) and never store activations
-/// narrow even when `caps.native_two_byte_floats == true`.
+/// narrow even when `caps.two_byte_floats == TwoByteFloats::BOTH`.
 #[test]
 fn packed_decode_gemv_stays_f32_even_when_native_two_byte_floats() {
     use poot_quant::WeightFormat;
@@ -904,6 +904,276 @@ fn packed_decode_gemv_stays_f32_even_when_native_two_byte_floats() {
                 assert_eq!(stored, None, "{label}: M=1 activation_stored must be None");
                 assert!(!is_fragment, "{label}: M=1 stays Gemv");
             }
+        }
+    }
+}
+
+/// POOT-1775 / POOT-1778 SC-001: raw Vulkan (`vulkan_rdna3_igpu`, `TwoByteFloats::F16_ONLY`)
+/// enables `store_narrowed_activations` for `F16`-consumed activations and sets
+/// `activation_stored: Some(FragmentDtype::F16)` across dense `Nk`, packed `Blocks`, and grouped
+/// `Indexed` (`Q6_K`) contractions, while wgpu (`TwoByteFloats::NONE`) stays `F32` and native
+/// `BF16` casts, narrow stores, activation reads, and `Select` branches are refused on Vulkan
+/// with `Capability::DtypeLowering` (while `F16` `Select` succeeds and `BF16` constants stay on
+/// `Bf16ConstLane::Packed`).
+/// Mutation: set `two_byte_floats.f16 = false` on `vulkan_rdna3_igpu` or admit `BF16` when
+/// `bf16 == false`; the narrow-storage assertions or BF16 refusal assertions go red.
+#[test]
+fn vulkan_f16_only_stores_f16_activations_and_refuses_bf16_narrow_storage() {
+    use poot_kernelgen::PackedRows;
+    use poot_quant::WeightFormat;
+    use poot_target::TwoByteFloats;
+
+    let vulkan_caps = poot_test_util::device_caps::vulkan_rdna3_igpu();
+    assert_eq!(vulkan_caps.two_byte_floats, TwoByteFloats::F16_ONLY);
+    let vulkan = Target::Gpu {
+        backend: Backend::SpirvVulkan,
+        caps: vulkan_caps,
+    };
+    let wgpu = Target::Gpu {
+        backend: Backend::SpirvVulkan,
+        caps: poot_test_util::device_caps::wgpu_rdna3_igpu(),
+    };
+
+    // 1. Dense Nk transformer block narrows to F16 on raw Vulkan, stays F32 on wgpu.
+    let (dense_g, dense_inputs) = block(false);
+    let dense_vk = compiled(&dense_g, &vulkan, MatmulPrecision::Narrow);
+    assert_eq!(
+        narrow_values(&dense_vk),
+        vec![
+            ("fused_row".to_string(), DType::F16),
+            ("contraction_epilogue".to_string(), DType::F16),
+        ],
+        "Vulkan F16_ONLY narrows dense Nk norm and gated epilogue to F16"
+    );
+    let dense_stored: Vec<_> = dense_vk
+        .planned()
+        .filter_map(|(eqn, _)| match dense_vk.kernel_choice(eqn) {
+            crate::KernelChoice::Generated(poot_kernelgen::KernelRequest::Contraction(
+                poot_kernelgen::ContractionSpec::DenseTiled(spec),
+            )) => Some(spec.activation_stored),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dense_stored, vec![Some(FragmentDtype::F16); 4]);
+    let dense_declared = crate::passes::test_only::with_operand_precision(
+        &dense_g,
+        &vulkan,
+        MatmulPrecision::Narrow,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        output_bits(dense_vk.graph(), &dense_inputs),
+        output_bits(&dense_declared, &dense_inputs),
+        "dense Nk bit-for-bit oracle parity on Vulkan F16_ONLY"
+    );
+    let dense_wgpu = compiled(&dense_g, &wgpu, MatmulPrecision::Narrow);
+    assert_eq!(narrow_values(&dense_wgpu), Vec::new());
+
+    // 2. Packed Blocks (Q8_0, Q4_K) narrow to F16 on raw Vulkan, stay F32 on wgpu.
+    for format in [WeightFormat::Q8_0, WeightFormat::Q4_K] {
+        let (g, inputs) = packed_blocks_graph(format, M, false);
+        let vk = compiled(&g, &vulkan, MatmulPrecision::Narrow);
+        assert_eq!(
+            narrow_values(&vk),
+            vec![
+                ("fused_row".to_string(), DType::F16),
+                ("contraction_epilogue".to_string(), DType::F16),
+            ],
+            "{format:?}: Vulkan F16_ONLY narrows packed Blocks activations to F16"
+        );
+        let plans = packed_contraction_plans(&vk);
+        assert_eq!(plans.len(), 4);
+        for (rows, stored, is_frag) in plans {
+            assert_eq!(rows, PackedRows::Blocks);
+            assert_eq!(stored, Some(FragmentDtype::F16));
+            assert!(is_frag);
+        }
+        let declared = crate::passes::test_only::with_operand_precision(
+            &g,
+            &vulkan,
+            MatmulPrecision::Narrow,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            output_bits(vk.graph(), &inputs),
+            output_bits(&declared, &inputs)
+        );
+
+        let wg = compiled(&g, &wgpu, MatmulPrecision::Narrow);
+        assert_eq!(narrow_values(&wg), Vec::new());
+    }
+
+    // 3. Grouped Indexed (Q6_K) narrows to F16 on raw Vulkan, stays F32 on wgpu.
+    let (indexed_g, indexed_inputs) = packed_indexed_graph(WeightFormat::Q6_K, M);
+    let indexed_vk = compiled(&indexed_g, &vulkan, MatmulPrecision::Narrow);
+    assert_eq!(
+        narrow_values(&indexed_vk),
+        vec![
+            ("fused_row".to_string(), DType::F16),
+            ("contraction_epilogue".to_string(), DType::F16),
+        ],
+        "Q6_K Indexed: Vulkan F16_ONLY narrows norm and gated epilogue to F16"
+    );
+    let idx_plans = packed_contraction_plans(&indexed_vk);
+    assert_eq!(idx_plans.len(), 3);
+    for (rows, stored, is_frag) in idx_plans {
+        assert_eq!(rows, PackedRows::Indexed);
+        assert_eq!(stored, Some(FragmentDtype::F16));
+        assert!(is_frag);
+    }
+    let idx_declared = crate::passes::test_only::with_operand_precision(
+        &indexed_g,
+        &vulkan,
+        MatmulPrecision::Narrow,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        output_bits(indexed_vk.graph(), &indexed_inputs),
+        output_bits(&idx_declared, &indexed_inputs)
+    );
+    let indexed_wgpu = compiled(&indexed_g, &wgpu, MatmulPrecision::Narrow);
+    assert_eq!(narrow_values(&indexed_wgpu), Vec::new());
+
+    // 4. Native BF16 lowering is refused on Vulkan F16_ONLY with Capability::DtypeLowering,
+    //    while native F16 Select succeeds and BF16 const weights stay packed.
+    let opts =
+        CompileOptions::new(CompileLimits::STANDARD).with_matmul_precision(MatmulPrecision::Narrow);
+    let assert_refused_dtype = |g: &Graph, what: &str| match compile(g, &vulkan, &opts) {
+        Err(crate::CompileError::Plan(err)) => match *err {
+            crate::PlanError::Refused(refusal) => {
+                assert_eq!(
+                    refusal.missing,
+                    crate::Capability::DtypeLowering,
+                    "{what}: expected Capability::DtypeLowering"
+                );
+            }
+            other => panic!("{what}: expected PlanError::Refused, got {other:?}"),
+        },
+        other => panic!("{what}: expected DtypeLowering refusal, got {other:?}"),
+    };
+
+    // 4a. F32 -> BF16 cast refused.
+    {
+        let b = Builder::for_tests();
+        let x = b
+            .slot_named(
+                poot_graph_ir::Slot::Activation,
+                "x",
+                TensorType::f32(vec![64]),
+            )
+            .unwrap();
+        let y = b.cast(x, DType::BF16).unwrap();
+        assert_refused_dtype(&b.finish(y).unwrap(), "F32->BF16 cast on Vulkan");
+    }
+
+    // 4b. BF16 Select refused, while F16 Select succeeds on Vulkan F16_ONLY.
+    {
+        let b = Builder::for_tests();
+        let cond = b
+            .slot_named(
+                poot_graph_ir::Slot::Activation,
+                "c",
+                TensorType::new(vec![64], DType::I32),
+            )
+            .unwrap();
+        let a = b
+            .slot_named(
+                poot_graph_ir::Slot::Activation,
+                "a",
+                TensorType::new(vec![64], DType::BF16),
+            )
+            .unwrap();
+        let d = b
+            .slot_named(
+                poot_graph_ir::Slot::Activation,
+                "d",
+                TensorType::new(vec![64], DType::BF16),
+            )
+            .unwrap();
+        let y = b.select(cond, a, d).unwrap();
+        assert_refused_dtype(&b.finish(y).unwrap(), "BF16 Select on Vulkan");
+    }
+    {
+        let b = Builder::for_tests();
+        let cond = b
+            .slot_named(
+                poot_graph_ir::Slot::Activation,
+                "c",
+                TensorType::new(vec![64], DType::I32),
+            )
+            .unwrap();
+        let a = b
+            .slot_named(
+                poot_graph_ir::Slot::Activation,
+                "a",
+                TensorType::new(vec![64], DType::F16),
+            )
+            .unwrap();
+        let d = b
+            .slot_named(
+                poot_graph_ir::Slot::Activation,
+                "d",
+                TensorType::new(vec![64], DType::F16),
+            )
+            .unwrap();
+        let y = b.select(cond, a, d).unwrap();
+        compile(&b.finish(y).unwrap(), &vulkan, &opts)
+            .expect("F16 Select succeeds on Vulkan F16_ONLY");
+    }
+
+    // 4c. FusedRow narrowing output to BF16 is refused by planner even on Vulkan F16_ONLY.
+    {
+        let b = Builder::for_tests();
+        let x = b
+            .slot_named(
+                poot_graph_ir::Slot::Activation,
+                "x",
+                TensorType::f32(vec![16, 64]),
+            )
+            .unwrap();
+        let norm = b.constant("norm", TensorType::f32(vec![64])).unwrap();
+        let h = rmsnorm(&b, x, norm, 1e-6).unwrap();
+        let y = b.cast(h, DType::F32).unwrap();
+        let g = b.finish(y).unwrap();
+        let fused = crate::passes::fuse(&g, crate::passes::RowOutputs::Multiple).unwrap();
+        let row_idx = fused
+            .eqns()
+            .iter()
+            .position(|e| matches!(e.op, OpKind::FusedRow(_)))
+            .expect("rmsnorm fuses to FusedRow");
+        let OpKind::FusedRow(region) = &fused.eqns()[row_idx].op else {
+            unreachable!();
+        };
+        let mut edit = fused.edit();
+        edit.eqn_mut(row_idx).op = OpKind::FusedRow(region.clone().narrowing_output(DType::BF16));
+        let out_id = fused.eqns()[row_idx].out;
+        edit.set_value_dtype(out_id, DType::BF16);
+        let bf16_row = edit.commit().unwrap();
+        let err = crate::planner::test_only::plan_eqn(
+            &bf16_row,
+            &bf16_row.eqns()[row_idx],
+            Backend::SpirvVulkan,
+            &vulkan_caps,
+            &crate::test_support::roomy_body_limits(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, crate::PlanError::Refused(ref r) if r.missing == crate::Capability::DtypeLowering),
+            "BF16 FusedRow narrow store must refuse with DtypeLowering on Vulkan F16_ONLY, got {err:?}"
+        );
+    }
+
+    // 4d. BF16 constant weight remains on Bf16ConstLane::Packed on Vulkan F16_ONLY.
+    for &id in dense_vk.graph().inputs() {
+        if dense_vk.graph().aval(id).dtype == DType::BF16 {
+            assert_eq!(
+                dense_vk.storage().storage(id).buffer_storage(),
+                poot_target::BufferStorage::bf16_packed(),
+                "Vulkan F16_ONLY must keep BF16 constants on Bf16ConstLane::Packed"
+            );
         }
     }
 }

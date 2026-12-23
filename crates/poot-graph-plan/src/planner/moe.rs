@@ -70,7 +70,7 @@ pub(super) fn plan(
                 head.operands(),
                 region,
                 // Only the dense tiled body stores a narrowed output (POOT-1448).
-                false,
+                poot_target::TwoByteFloats::NONE,
             )?;
             plan_indexed(site, g, eqn, backend, views, caps, Some(epilogue))?
         }

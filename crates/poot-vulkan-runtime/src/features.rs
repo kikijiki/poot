@@ -146,6 +146,12 @@ impl DeviceFeatures {
         }
     }
 
+    /// Whether the logical device enables both `storageBuffer16BitAccess` and `shaderFloat16`,
+    /// unlocking native `F16` storage buffers and arithmetic on raw Vulkan (POOT-1778).
+    pub(crate) fn native_f16_storage(&self) -> bool {
+        self.storage_buffer16 && self.shader_float16
+    }
+
     /// Whether `VK_EXT_memory_budget` is enabled on the device, so the heap budget can be queried.
     pub(crate) fn memory_budget(&self) -> bool {
         self.memory_budget
@@ -353,5 +359,35 @@ mod tests {
             ..DeviceFeatures::default()
         };
         assert!(both.shader_features().integer_dot_product);
+    }
+
+    /// POOT-1778 FR-001: `native_f16_storage()` is true if and only if both `storage_buffer16`
+    /// and `shader_float16` are supported and enabled. Mutation: drop either conjunct; the
+    /// single-feature row goes red.
+    #[test]
+    fn native_f16_storage_requires_both_storage16_and_shader_float16() {
+        assert!(!DeviceFeatures::default().native_f16_storage());
+        assert!(
+            !DeviceFeatures {
+                storage_buffer16: true,
+                ..DeviceFeatures::default()
+            }
+            .native_f16_storage()
+        );
+        assert!(
+            !DeviceFeatures {
+                shader_float16: true,
+                ..DeviceFeatures::default()
+            }
+            .native_f16_storage()
+        );
+        assert!(
+            DeviceFeatures {
+                storage_buffer16: true,
+                shader_float16: true,
+                ..DeviceFeatures::default()
+            }
+            .native_f16_storage()
+        );
     }
 }

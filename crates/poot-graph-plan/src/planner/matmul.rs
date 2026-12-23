@@ -134,7 +134,7 @@ pub(super) struct EpilogueSlice<'a> {
     pub(super) out_shape: &'a [usize],
     pub(super) odt: DType,
     pub(super) leaf_range: std::ops::Range<usize>,
-    pub(super) stores_narrow: bool,
+    pub(super) stores_narrow: poot_target::TwoByteFloats,
 }
 
 pub(super) fn epilogue_of(
@@ -142,7 +142,7 @@ pub(super) fn epilogue_of(
     ctx: &PlanCtx<'_>,
     head_operands: usize,
     region: &FusedRegion,
-    stores_narrow: bool,
+    stores_narrow: poot_target::TwoByteFloats,
 ) -> Result<kg::Epilogue, PlanError> {
     epilogue_of_slice(
         site,
@@ -618,7 +618,7 @@ pub(super) fn plan(
                 head.operands(),
                 region,
                 // Only the dense tiled body stores a narrowed output (POOT-1448).
-                false,
+                poot_target::TwoByteFloats::NONE,
             )?;
             // The route the unfused head takes: the generated tiled GEMM stores the epilogue's result per output
             // element, over the shared `[K, N]` weight or, per batch entry, over its own slab.
@@ -741,7 +741,14 @@ fn choose_split_k(
         return 1;
     }
     let (tile_rows, tile_cols) = tiling.output_tile();
-    if tiles_per_dispatch(base_tiles, tile_rows * tile_cols, shape.k, caps) < base_tiles {
+    if tiles_per_dispatch(
+        base_tiles,
+        tile_rows * tile_cols,
+        shape.k,
+        tiling.schedule(),
+        caps,
+    ) < base_tiles
+    {
         return 1;
     }
     let reduce_width = split_k_reduce_width(out_numel, caps);
@@ -991,7 +998,13 @@ fn register_tiled_launch_inner(
     } else {
         shape.k
     };
-    let mut per_dispatch = tiles_per_dispatch(tiles, tile_rows * tile_cols, k_per_tile, caps);
+    let mut per_dispatch = tiles_per_dispatch(
+        tiles,
+        tile_rows * tile_cols,
+        k_per_tile,
+        tiling.schedule(),
+        caps,
+    );
     if let Some(ceiling) = caps.known_miscompiles.tiled_gemm_max_workgroups {
         per_dispatch = per_dispatch.min((ceiling as usize).saturating_sub(1).max(1));
     }
@@ -1037,16 +1050,28 @@ pub(super) fn refuse_unless_exact(
     }
 }
 
-/// How many tiles of a register-tiled contraction one dispatch covers: all of them on a device with no watchdog
-/// budget, else as many as keep a dispatch within `packed_tiled_work` multiply-accumulates (one tile is
-/// `tile_outputs * k` of them, `tile_outputs` the outputs one workgroup computes), and at least one; a chunk that
+/// How many tiles of a tiled contraction one dispatch covers: all of them on a device with no watchdog
+/// budget, else as many as keep a dispatch within the schedule's multiply-accumulate budget
+/// ([`poot_target::WatchdogBudget::fragment_tiled_work`] for matrix-unit `Schedule::FragmentTiled`,
+/// [`poot_target::WatchdogBudget::packed_tiled_work`] for scalar `Schedule::RegisterTiled`; one tile is
+/// `tile_outputs * k` MACs, `tile_outputs` the outputs one workgroup computes), and at least one; a chunk that
 /// folds is whole rows of the X grid.
-fn tiles_per_dispatch(tiles: usize, tile_outputs: usize, k: usize, caps: &DeviceCaps) -> usize {
+fn tiles_per_dispatch(
+    tiles: usize,
+    tile_outputs: usize,
+    k: usize,
+    schedule: poot_kernelgen::Schedule,
+    caps: &DeviceCaps,
+) -> usize {
     let Some(budget) = caps.watchdog_budget else {
         return tiles;
     };
+    let work_budget = match schedule {
+        poot_kernelgen::Schedule::FragmentTiled { .. } => budget.fragment_tiled_work,
+        _ => budget.packed_tiled_work,
+    };
     let per_tile = (tile_outputs * k).max(1) as u64;
-    let within_budget = usize::try_from(budget.packed_tiled_work / per_tile)
+    let within_budget = usize::try_from(work_budget / per_tile)
         .unwrap_or(usize::MAX)
         .clamp(1, tiles.max(1));
     // A chunk that folds onto several grid rows is a whole number of them: the folded grid launches full rows,

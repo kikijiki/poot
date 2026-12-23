@@ -140,7 +140,7 @@ mod packed_lowering_tests {
 
     /// A test table row that lowers on the SPIR-V backend only.
     fn spirv_only(caps: &DeviceCaps) -> bool {
-        !caps.native_two_byte_floats
+        !caps.two_byte_floats.bf16
     }
 
     /// SC-006 (card 542a): a test-only table without the Gemv row yields

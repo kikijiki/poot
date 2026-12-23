@@ -502,7 +502,7 @@ fn kv_lane(site: &Site<'_>, dtypes: &[DType], caps: &DeviceCaps) -> Result<KvLan
     if rest.iter().any(|&dtype| dtype != first) {
         return Err(site.refuse(Capability::DtypeLowering));
     }
-    match (first, caps.native_two_byte_floats) {
+    match (first, caps.two_byte_floats.bf16) {
         (DType::F32, _) => Ok(KvLane::F32),
         (DType::F16, _) => Ok(KvLane::F16),
         (DType::BF16, true) => Ok(KvLane::Bf16),
@@ -523,14 +523,14 @@ fn sink_lane(
         DType::F16 => Ok(AttentionSink::PerHead(KvLane::F16)),
         DType::BF16 => {
             if g.values[sink_id].storage.holds_weight_bytes() {
-                if !caps.native_two_byte_floats
+                if !caps.two_byte_floats.bf16
                     || crate::passes::dtype_widen::bf16_const_eqns_only_packed(g, sink_id)
                 {
                     return Ok(AttentionSink::PerHeadBf16Packed);
                 }
                 return Ok(AttentionSink::PerHead(KvLane::Bf16));
             }
-            if caps.native_two_byte_floats {
+            if caps.two_byte_floats.bf16 {
                 Ok(AttentionSink::PerHead(KvLane::Bf16))
             } else {
                 Err(site.refuse(Capability::DtypeLowering))

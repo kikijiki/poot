@@ -131,9 +131,10 @@ impl WgpuContext {
             memory_budget_bytes: self.memory_budget_bytes,
             dram_channels,
             shader_features: self.shader_features,
-            // SPIR-V holds E4M3FN in packed lanes and has no native two-byte float lane on any Vulkan device.
+            // SPIR-V holds E4M3FN in packed lanes; wgpu keeps WebGPU/naga storage rules with no native
+            // two-byte float buffers.
             e4m3_storage: poot_target::E4m3Storage::PackedLanes,
-            native_two_byte_floats: false,
+            two_byte_floats: poot_target::TwoByteFloats::NONE,
             rounding_conversions: poot_target::RoundingConversions::NONE,
             // The limit of the device as opened: wgpu-core raises every adapter's value to the WebGPU floor and
             // refuses a binding offset that is not a multiple of it.

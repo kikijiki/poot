@@ -211,7 +211,7 @@ fn caps_from_attributes(total_memory: u64, attrs: &CudaAttributes) -> poot_targe
             ) >= (6, 1),
         },
         e4m3_storage: poot_target::E4m3Storage::Native,
-        native_two_byte_floats: true,
+        two_byte_floats: poot_target::TwoByteFloats::BOTH,
         rounding_conversions: poot_target::RoundingConversions::F16,
         // `cuMemAlloc` returns 256-byte aligned memory and the address is a raw pointer: no API rule, so the
         // kernel floor governs.

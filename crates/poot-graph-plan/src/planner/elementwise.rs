@@ -84,7 +84,7 @@ fn lower_row_steps(
     region: &poot_graph_ir::RowRegion,
     operand_types: &[poot_graph_ir::TensorType],
     n_cols: usize,
-    stores_narrow: bool,
+    stores_narrow: poot_target::TwoByteFloats,
 ) -> Result<(Vec<kg::RowOp>, kg::RowValue, Vec<kg::RowValue>), PlanError> {
     let local_tys = region
         .local_types(operand_types)
@@ -322,23 +322,26 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
         }
         OpKind::Select => {
             // The condition leaf is an I32 word; the branches are I32 (exact-I32 form), F32 or a two-byte
-            // float (float form). A two-byte branch is moved as stored, so it needs a native two-byte lane:
-            // SPIR-V has none (its BF16 and F16 values are packed words), so it keeps the typed refusal.
+            // float (float form). A two-byte branch is moved as stored, so it needs a native lane for its
+            // dtype (raw Vulkan supports F16, ROCm/PTX support both, wgpu/AIE support neither).
             let branch = match odt {
                 DType::I32 => kg::LeafTy::I32,
                 DType::F32 => kg::LeafTy::F32,
-                // SPIR-V has no native two-byte lane, and neither has an AIE core.
-                DType::BF16 | DType::F16
+                DType::BF16
                     if matches!(
                         lowering,
-                        Lowering::Gpu { caps, .. } if caps.native_two_byte_floats
+                        Lowering::Gpu { caps, .. } if caps.two_byte_floats.bf16
                     ) =>
                 {
-                    if odt == DType::BF16 {
-                        kg::LeafTy::BF16
-                    } else {
-                        kg::LeafTy::F16
-                    }
+                    kg::LeafTy::BF16
+                }
+                DType::F16
+                    if matches!(
+                        lowering,
+                        Lowering::Gpu { caps, .. } if caps.two_byte_floats.f16
+                    ) =>
+                {
+                    kg::LeafTy::F16
                 }
                 _ => return Err(site.refuse(Capability::DtypeLowering)),
             };
@@ -476,10 +479,12 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
                 .expect("a validated fused region infers");
             let local_dtype = |local: LocalId| locals[local.index()].dtype;
             // A last step that narrows the region's f32 result is the body's narrow store (POOT-1448), which needs
-            // native two-byte elements.
+            // native two-byte storage for that dtype (POOT-1778).
             let narrowed = region.narrowed_output();
-            let stores_narrow =
-                matches!(lowering, Lowering::Gpu { caps, .. } if caps.native_two_byte_floats);
+            let stores_narrow = match lowering {
+                Lowering::Gpu { caps, .. } => caps.two_byte_floats,
+                Lowering::Aie { .. } => poot_target::TwoByteFloats::NONE,
+            };
             let last_step = region.steps.len().checked_sub(1);
             let steps = region
                 .steps
@@ -553,9 +558,11 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
                 return plan_fused_row_arms(ctx, site, region, lowering, &layout_of);
             }
             // A last step that narrows the region's f32 result is the body's narrow store (POOT-1448), which needs
-            // native two-byte elements.
-            let stores_narrow =
-                matches!(lowering, Lowering::Gpu { caps, .. } if caps.native_two_byte_floats);
+            // native two-byte storage for that dtype (POOT-1778).
+            let stores_narrow = match lowering {
+                Lowering::Gpu { caps, .. } => caps.two_byte_floats,
+                Lowering::Aie { .. } => poot_target::TwoByteFloats::NONE,
+            };
             let leaf_storage = ids
                 .iter()
                 .enumerate()
@@ -658,7 +665,7 @@ fn sink_store_ty(
     match dtype {
         DType::F32 => Ok(poot_kernel_ir::Ty::F32),
         DType::F16 => Ok(poot_kernel_ir::Ty::F16),
-        DType::BF16 if caps.native_two_byte_floats => Ok(poot_kernel_ir::Ty::BF16),
+        DType::BF16 if caps.two_byte_floats.bf16 => Ok(poot_kernel_ir::Ty::BF16),
         _ => Err(site.refuse(Capability::DtypeLowering)),
     }
 }

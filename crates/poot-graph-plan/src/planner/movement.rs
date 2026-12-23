@@ -215,7 +215,7 @@ pub(super) fn admits_dtypes(
         op,
         OpKind::ScatterUpdate | OpKind::DynamicUpdateSlice { .. }
     );
-    let bf16_write = write && dtypes.out == DType::BF16 && !caps.native_two_byte_floats;
+    let bf16_write = write && dtypes.out == DType::BF16 && !caps.two_byte_floats.bf16;
     if dtypes.out_is_half() && (collective || bf16_write) {
         return Err(Capability::DtypeLowering);
     }

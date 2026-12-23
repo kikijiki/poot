@@ -394,7 +394,7 @@ pub(super) fn plan(
                                 out_shape: &sib_out_shape,
                                 odt: DType::F32,
                                 leaf_range,
-                                stores_narrow: false,
+                                stores_narrow: poot_target::TwoByteFloats::NONE,
                             },
                         )?)
                     }
@@ -456,7 +456,7 @@ pub(super) fn plan(
                     out_shape,
                     odt: DType::F32,
                     leaf_range: head_ops..eqn.inputs.len(),
-                    stores_narrow: false,
+                    stores_narrow: poot_target::TwoByteFloats::NONE,
                 },
             )?;
             (
@@ -636,7 +636,7 @@ fn plan_q8_1(
                                 out_shape: &sib_out_shape,
                                 odt: DType::F32,
                                 leaf_range,
-                                stores_narrow: false,
+                                stores_narrow: poot_target::TwoByteFloats::NONE,
                             },
                         )?)
                     }
@@ -667,7 +667,7 @@ fn plan_q8_1(
                     out_shape,
                     odt: DType::F32,
                     leaf_range: head_ops..eqn.inputs.len(),
-                    stores_narrow: false,
+                    stores_narrow: poot_target::TwoByteFloats::NONE,
                 },
             )?;
             (

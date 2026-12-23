@@ -157,11 +157,9 @@ pub(super) fn plan(
             _,
         ) => None,
         (_, Some(&activation)) if is_dense_contraction(&eqn.op) => match g.aval(activation).dtype {
-            DType::BF16 | DType::F16 if !caps.native_two_byte_floats => {
-                return Err(site.refuse(Capability::DtypeLowering));
-            }
-            DType::BF16 => Some(FragmentDtype::Bf16),
-            DType::F16 => Some(FragmentDtype::F16),
+            DType::BF16 if caps.two_byte_floats.bf16 => Some(FragmentDtype::Bf16),
+            DType::F16 if caps.two_byte_floats.f16 => Some(FragmentDtype::F16),
+            DType::BF16 | DType::F16 => return Err(site.refuse(Capability::DtypeLowering)),
             _ => None,
         },
         _ => None,
@@ -280,7 +278,11 @@ pub(super) fn plan(
                     head_operands,
                     region,
                     // The tiled body stores a narrowed output into a buffer of native two-byte elements.
-                    gemv.is_none() && caps.native_two_byte_floats,
+                    if gemv.is_none() {
+                        caps.two_byte_floats
+                    } else {
+                        poot_target::TwoByteFloats::NONE
+                    },
                 )?)
             };
             if let Some(launch) = gemv {
