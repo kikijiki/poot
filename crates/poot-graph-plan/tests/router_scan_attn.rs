@@ -18,7 +18,7 @@ use poot_graph_plan::{
 };
 use poot_kernel_ir::Ty;
 use poot_kernel_ir::interp::{Buffer, run};
-use poot_kernelgen::{AttentionSink, KernelRequest, KvLane};
+use poot_kernelgen::{AttentionSink, DeltaChunkStage, KernelRequest, KvLane};
 use poot_target::{AmdArch, Backend};
 use poot_tensor::float::{f32_to_bf16, f32_to_f16};
 use poot_tensor::{DType, HostTensor};
@@ -1058,6 +1058,9 @@ fn all_backend_codegen_compiles_topk_stable_rank_narrow_sink_and_split_scan() {
     );
     let (scan_tiled_g, _) = build_gqa_scan_graph(ScanFamily::DeltaRule, 16, 2, 1, 128, true);
     let (scan_grouped_g, _) = build_gqa_scan_graph(ScanFamily::Kda, 4, 2, 1, 16, false);
+    let (chunked_tiled_d64_g, _) = build_gqa_scan_graph(ScanFamily::DeltaRule, 2, 2, 64, 64, true);
+    let (chunked_grouped_d128_g, _) =
+        build_gqa_scan_graph(ScanFamily::DeltaRule, 2, 2, 64, 128, false);
 
     let codegen_targets = [
         (
@@ -1089,16 +1092,42 @@ fn all_backend_codegen_compiles_topk_stable_rank_narrow_sink_and_split_scan() {
         ),
     ];
 
-    for (tag, g) in [
-        ("stable_rank_topk", &router_g),
-        ("standalone_topk", &topk_g),
-        ("attn_decode_bf16_sink", &attn_decode_bf16),
-        ("attn_prefill_bf16_sink", &attn_prefill_bf16),
-        ("scan_tiled_split_state", &scan_tiled_g),
-        ("scan_grouped_kda_split", &scan_grouped_g),
+    for (tag, g, precision) in [
+        ("stable_rank_topk", &router_g, MatmulPrecision::Exact),
+        ("standalone_topk", &topk_g, MatmulPrecision::Exact),
+        (
+            "attn_decode_bf16_sink",
+            &attn_decode_bf16,
+            MatmulPrecision::Exact,
+        ),
+        (
+            "attn_prefill_bf16_sink",
+            &attn_prefill_bf16,
+            MatmulPrecision::Exact,
+        ),
+        (
+            "scan_tiled_split_state",
+            &scan_tiled_g,
+            MatmulPrecision::Exact,
+        ),
+        (
+            "scan_grouped_kda_split",
+            &scan_grouped_g,
+            MatmulPrecision::Exact,
+        ),
+        (
+            "chunked_delta_tiled_d64_split",
+            &chunked_tiled_d64_g,
+            MatmulPrecision::Narrow,
+        ),
+        (
+            "chunked_delta_grouped_d128_split",
+            &chunked_grouped_d128_g,
+            MatmulPrecision::Narrow,
+        ),
     ] {
         for (backend_name, target, backend, ext) in codegen_targets {
-            let program = compile_with(g, &target, MatmulPrecision::Exact);
+            let program = compile_with(g, &target, precision);
             let mut compiled_any = false;
             for (eqn_idx, (_, plan)) in program.planned().enumerate() {
                 if let Plan::Dispatches(dispatches) = plan {
@@ -1120,4 +1149,291 @@ fn all_backend_codegen_compiles_topk_stable_rank_narrow_sink_and_split_scan() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn verify_chunked_delta_scan_gqa_split_state(tiled: bool) {
+    let tag = if tiled { "tiled" } else { "grouped" };
+    let cases = [
+        (
+            format!("chunked_{tag}_l64_d64"),
+            2usize,
+            2usize,
+            64usize,
+            64usize,
+            true,
+        ),
+        (format!("chunked_{tag}_l100_d64"), 2, 2, 100, 64, false),
+        (format!("chunked_{tag}_l64_d128"), 2, 2, 64, 128, false),
+    ];
+
+    for (label, h_qk, n_rep, len, width, run_interp) in cases {
+        let h = h_qk * n_rep;
+        let (traced, ids) =
+            build_gqa_scan_graph(ScanFamily::DeltaRule, h_qk, n_rep, len, width, tiled);
+        let expected_rep = if tiled {
+            ScanQkRepeat::Tiled(n_rep)
+        } else {
+            ScanQkRepeat::Grouped(n_rep)
+        };
+
+        // Build two distinct steps with nonzero initial state so step 1 carries step 0's `SideOut(0)`.
+        let step_inputs = |step_seed: u64, s_vals: Vec<f32>| {
+            let q_vals = pseudo_f32s(h_qk * len * width, 300 + step_seed * 10 + 1, 0.25);
+            let k_vals = pseudo_f32s(h_qk * len * width, 300 + step_seed * 10 + 2, 0.25);
+            let v_vals = pseudo_f32s(h * len * width, 300 + step_seed * 10 + 3, 0.4);
+            let g_vals: Vec<f32> = pseudo_f32s(h * len, 300 + step_seed * 10 + 4, 0.15)
+                .into_iter()
+                .map(|x| -x.abs() - 0.05)
+                .collect();
+            let beta_vals: Vec<f32> = pseudo_f32s(h * len, 300 + step_seed * 10 + 5, 0.4)
+                .into_iter()
+                .map(|x| x.abs() * 0.5 + 0.1)
+                .collect();
+            let mut map = HashMap::new();
+            map.insert(
+                ids[0],
+                Value::from(HostTensor::f32(vec![1, h_qk, len, width], q_vals.clone())),
+            );
+            map.insert(
+                ids[1],
+                Value::from(HostTensor::f32(vec![1, h_qk, len, width], k_vals.clone())),
+            );
+            map.insert(
+                ids[2],
+                Value::from(HostTensor::f32(vec![1, h, len, width], v_vals.clone())),
+            );
+            map.insert(
+                ids[3],
+                Value::from(HostTensor::f32(vec![1, h, len, 1], g_vals.clone())),
+            );
+            map.insert(
+                ids[4],
+                Value::from(HostTensor::f32(vec![1, h, len, 1], beta_vals.clone())),
+            );
+            map.insert(
+                ids[5],
+                Value::from(HostTensor::f32(vec![1, h, width, width], s_vals.clone())),
+            );
+            (map, [q_vals, k_vals, v_vals, g_vals, beta_vals, s_vals])
+        };
+
+        let init_s = pseudo_f32s(h * width * width, 299, 0.15);
+        let (map0, raw0) = step_inputs(0, init_s.clone());
+        let ref0 = eval(&traced, &map0, EvalOptions::default()).expect("traced eval step 0");
+        let ref0_y = ref0.output.into_host().unwrap().as_f32().unwrap().to_vec();
+        let ref0_s = ref0.state[0].as_host().unwrap().as_f32().unwrap().to_vec();
+
+        let step1 = run_interp.then(|| {
+            let (map1, raw1) = step_inputs(1, ref0_s.clone());
+            let ref1 = eval(&traced, &map1, EvalOptions::default()).expect("traced eval step 1");
+            let ref1_y = ref1.output.into_host().unwrap().as_f32().unwrap().to_vec();
+            let ref1_s = ref1.state[0].as_host().unwrap().as_f32().unwrap().to_vec();
+            (map1, raw1, ref1_y, ref1_s)
+        });
+
+        for (target_label, target) in gpu_targets() {
+            let program = compile_with(&traced, &target, MatmulPrecision::Narrow);
+            let g = program.graph();
+            assert!(
+                !g.eqns()
+                    .iter()
+                    .any(|e| matches!(e.op, OpKind::Broadcast { .. } | OpKind::Slice { .. })),
+                "{label} on {target_label}: no Broadcast or Slice equations may remain"
+            );
+            let (scan_eqn, scan_plan) = program
+                .planned()
+                .find(|(e, _)| matches!(e.op, OpKind::Scan(_)))
+                .expect("Scan eqn present");
+            assert!(
+                matches!(
+                    scan_eqn.op,
+                    OpKind::Scan(a) if a.qk_repeat == expected_rep && a.output == ScanOutput::SplitY
+                ),
+                "{label} on {target_label}: expected Scan({expected_rep:?}, SplitY), got {:?}",
+                scan_eqn.op
+            );
+            assert!(
+                program.planned().any(|(e, plan)| {
+                    matches!(e.op, OpKind::SideOutput { index: 0, .. })
+                        && matches!(plan, Plan::SideOutput { region } if *region == scan_eqn.out)
+                }),
+                "{label} on {target_label}: SideOutput(0) must be planned as Plan::SideOutput"
+            );
+
+            let Plan::Dispatches(dispatches) = scan_plan else {
+                panic!("{label} on {target_label}: expected Plan::Dispatches");
+            };
+
+            if target_label == "wgpu" {
+                // Non-matrix-unit target falls back to 1-dispatch streaming scan with qk_repeat + SplitY.
+                assert_eq!(dispatches.len(), 1, "{label} on wgpu: 1 streaming dispatch");
+                continue;
+            }
+
+            assert_eq!(
+                dispatches.len(),
+                3,
+                "{label} on {target_label}: expected 3-dispatch DeltaChunk pipeline"
+            );
+            assert_eq!(
+                dispatches.scratch().len(),
+                2,
+                "{label} on {target_label}: expected 2 scratch buffers"
+            );
+            assert_eq!(dispatches[0].binding().side_writes(), 0);
+            assert_eq!(dispatches[1].binding().side_writes(), 0);
+            assert_eq!(dispatches[2].binding().side_writes(), 1);
+            for (stage_idx, dispatch) in dispatches.iter().enumerate() {
+                let KernelChoice::Generated(KernelRequest::DeltaChunk(spec)) = dispatch.choice()
+                else {
+                    panic!(
+                        "{label} on {target_label}: dispatch {stage_idx} not DeltaChunk: {:?}",
+                        dispatch.choice()
+                    );
+                };
+                assert_eq!(spec.qk_repeat, expected_rep);
+                assert_eq!(spec.split_state, stage_idx == 2);
+                match stage_idx {
+                    0 => assert!(matches!(spec.stage, DeltaChunkStage::WyPrep { .. })),
+                    1 => assert!(matches!(spec.stage, DeltaChunkStage::StateCarry { .. })),
+                    2 => assert!(matches!(spec.stage, DeltaChunkStage::ChunkOut { .. })),
+                    _ => unreachable!(),
+                }
+            }
+
+            if target_label == "rocm" {
+                let comp0 = eval(g, &map0, EvalOptions::default()).expect("compiled eval step 0");
+                let comp0_y = comp0.output.into_host().unwrap().as_f32().unwrap().to_vec();
+                let comp0_s = comp0.state[0].as_host().unwrap().as_f32().unwrap().to_vec();
+                assert_eq!(
+                    comp0_y.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ref0_y.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{label}: compiled graph step 0 y bit-exact"
+                );
+                assert_eq!(
+                    comp0_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ref0_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{label}: compiled graph step 0 s_out bit-exact"
+                );
+                if let Some((ref map1, _, ref ref1_y, ref ref1_s)) = step1 {
+                    let comp1 =
+                        eval(g, map1, EvalOptions::default()).expect("compiled eval step 1");
+                    let comp1_y = comp1.output.into_host().unwrap().as_f32().unwrap().to_vec();
+                    let comp1_s = comp1.state[0].as_host().unwrap().as_f32().unwrap().to_vec();
+                    assert_eq!(
+                        comp1_y.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        ref1_y.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "{label}: compiled graph step 1 y bit-exact"
+                    );
+                    assert_eq!(
+                        comp1_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        ref1_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "{label}: compiled graph step 1 s_out bit-exact"
+                    );
+                }
+            }
+
+            // Execute the 3 generated DeltaChunk KIR bodies (WyPrep -> StateCarry -> ChunkOut with
+            // SideOut(0) for s_final) through the KIR interpreter across both carried steps on
+            // `vulkan` (`FragmentLayout::Opaque`).
+            if target_label == "vulkan" && run_interp {
+                let run_pipeline_step = |step_raw: &[Vec<f32>; 6], s_in: &[f32]| {
+                    let prep_elems = dispatches.scratch()[0].elems();
+                    let carry_elems = dispatches.scratch()[1].elems();
+                    let mut prep_buf = Buffer::from_f32s(&vec![f32::NAN; prep_elems]);
+                    let mut carry_buf = Buffer::from_f32s(&vec![f32::NAN; carry_elems]);
+                    let mut out_s_buf = Buffer::from_f32s(&vec![f32::NAN; h * width * width]);
+                    let mut out_y_buf = Buffer::from_f32s(&vec![f32::NAN; h * len * width]);
+
+                    let groups_of = |d: &poot_graph_plan::Dispatch| {
+                        let wg = d.body().workgroup_size;
+                        let grid = d.launch().grid;
+                        [grid[0].div_ceil(wg[0]), grid[1].div_ceil(wg[1]), 1]
+                    };
+
+                    // Stage 1: WyPrep(k, v, g, beta -> prep)
+                    let mut wy_bufs = vec![
+                        Buffer::from_f32s(&step_raw[1]),
+                        Buffer::from_f32s(&step_raw[2]),
+                        Buffer::from_f32s(&step_raw[3]),
+                        Buffer::from_f32s(&step_raw[4]),
+                        prep_buf,
+                    ];
+                    run(
+                        dispatches[0].body(),
+                        groups_of(&dispatches[0]),
+                        &mut wy_bufs,
+                    )
+                    .expect("WyPrep KIR interp");
+                    prep_buf = wy_bufs.pop().unwrap();
+
+                    // Stage 2: StateCarry(q, k, s_in, prep -> carry)
+                    let mut sc_bufs = vec![
+                        Buffer::from_f32s(&step_raw[0]),
+                        Buffer::from_f32s(&step_raw[1]),
+                        Buffer::from_f32s(s_in),
+                        prep_buf,
+                        carry_buf,
+                    ];
+                    run(
+                        dispatches[1].body(),
+                        groups_of(&dispatches[1]),
+                        &mut sc_bufs,
+                    )
+                    .expect("StateCarry KIR interp");
+                    carry_buf = sc_bufs.pop().unwrap();
+                    prep_buf = sc_bufs.pop().unwrap();
+
+                    // Stage 3: ChunkOut(q, k, prep, carry -> SideOut(0) s_final, Out y)
+                    let mut co_bufs = vec![
+                        Buffer::from_f32s(&step_raw[0]),
+                        Buffer::from_f32s(&step_raw[1]),
+                        prep_buf,
+                        carry_buf,
+                        out_s_buf,
+                        out_y_buf,
+                    ];
+                    run(
+                        dispatches[2].body(),
+                        groups_of(&dispatches[2]),
+                        &mut co_bufs,
+                    )
+                    .expect("ChunkOut KIR interp");
+                    out_y_buf = co_bufs.pop().unwrap();
+                    out_s_buf = co_bufs.pop().unwrap();
+
+                    (out_y_buf.to_f32s().unwrap(), out_s_buf.to_f32s().unwrap())
+                };
+
+                let (got0_y, got0_s) = run_pipeline_step(&raw0, &init_s);
+                assert_close_scaled(&got0_y, &ref0_y, 1e-4, &format!("{label} step 0 y"));
+                assert_close_scaled(&got0_s, &ref0_s, 1e-4, &format!("{label} step 0 s_out"));
+
+                // Step 1 feeds step 0's `SideOut(0)` state directly back as `s_in`.
+                let (_, ref raw1, ref ref1_y, ref ref1_s) = *step1.as_ref().unwrap();
+                let (got1_y, got1_s) = run_pipeline_step(raw1, &got0_s);
+                assert_close_scaled(&got1_y, ref1_y, 1e-4, &format!("{label} step 1 y"));
+                assert_close_scaled(&got1_s, ref1_s, 1e-4, &format!("{label} step 1 s_out"));
+            }
+        }
+    }
+}
+
+/// POOT-1786 SC-002 (Grouped): chunked `DeltaChunk` (`len >= 64`, `dim in {64, 128}`) with
+/// `ScanQkRepeat::Grouped` and `ScanOutput::SplitY` (`s_final` written via `SideOut(0)`) eliminates
+/// `Broadcast` and `Slice` dispatches and matches `poot-eval` across 2 carried-state steps.
+#[test]
+fn chunked_delta_scan_gqa_grouped_split_state_matches_eval_across_two_steps() {
+    verify_chunked_delta_scan_gqa_split_state(false);
+}
+
+/// POOT-1786 SC-002 (Tiled): chunked `DeltaChunk` (`len >= 64`, `dim in {64, 128}`) with
+/// `ScanQkRepeat::Tiled` and `ScanOutput::SplitY` (`s_final` written via `SideOut(0)`) eliminates
+/// `Broadcast` and `Slice` dispatches and matches `poot-eval` across 2 carried-state steps.
+///
+/// Mutation: map `Tiled` `qk_head` with `h / rep` instead of `h % h_k`, or omit the `SideOut(0)`
+/// write in `ChunkOut`; this test goes red.
+#[test]
+fn chunked_delta_scan_gqa_tiled_split_state_matches_eval_across_two_steps() {
+    verify_chunked_delta_scan_gqa_split_state(true);
 }

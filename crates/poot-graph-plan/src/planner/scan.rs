@@ -8,7 +8,7 @@
 
 use super::{Capability, KernelRequest, OpKind, PlanError, Planned, value_ids};
 use crate::planner::{PlanCtx, StorageDtypes};
-use poot_graph_ir::{ScanFamily, ScanLayout, ScanOutput, ScanQkRepeat};
+use poot_graph_ir::{ScanFamily, ScanLayout, ScanOutput};
 use poot_kernelgen::{ScanKernel, ScanSpec};
 use poot_target::{Backend, DeviceCaps};
 
@@ -118,9 +118,8 @@ pub(super) fn plan(
         return Err(site.refuse(Capability::DtypeLowering));
     }
     if attrs.family == ScanFamily::DeltaRule
-        && attrs.output == ScanOutput::Packed
-        && attrs.qk_repeat == ScanQkRepeat::None
-        && let Some(chunked_plan) = chunked::try_plan(site, &layout, backend, caps)?
+        && let Some(chunked_plan) =
+            chunked::try_plan(site, &layout, attrs.qk_repeat, attrs.output, backend, caps)?
     {
         return Ok(chunked_plan);
     }

@@ -12,7 +12,7 @@
 //! - [`DeltaChunkStage::ChunkOut`]: `QK = Q @ K^T`, in-register causal decay score masking,
 //!   `o = masked_scores @ v_new + inter`, and trailing `s_final` pack into `[1, H, L + D, D]`.
 
-use poot_graph_ir::{FragmentDtype, OperandPrecision};
+use poot_graph_ir::{FragmentDtype, OperandPrecision, ScanQkRepeat};
 use poot_kernel_ir::{
     BinOp, Body, IndexAxis, Local, MathOp, Place, Rvalue, Ty, UnOp, Unrolling, WorkgroupLocalDecl,
 };
@@ -160,6 +160,8 @@ impl DeltaChunkStage {
             heads: heads.max(1),
             len: DELTA_CHUNK_SIZE,
             dim,
+            qk_repeat: ScanQkRepeat::None,
+            split_state: false,
             x_groups: 1,
         };
         if spec_64.lds_bytes() <= u64::from(caps.lds_bytes) {
@@ -181,6 +183,11 @@ pub struct DeltaChunkSpec {
     pub len: usize,
     /// Head width `D` (`1..=128`).
     pub dim: usize,
+    /// How query and key heads map onto value heads (`None`, `Grouped`, or `Tiled`).
+    pub qk_repeat: ScanQkRepeat,
+    /// When `true` (`ScanOutput::SplitY`), `ChunkOut` writes `y [1, H, L, D]` to primary output
+    /// and `s_final [1, H, D, D]` to side write 0 instead of one packed `[1, H, L + D, D]` buffer.
+    pub split_state: bool,
     /// Workgroup columns (`group_x` bound) baked into `workgroup_index` when folding 2-D launches.
     pub x_groups: usize,
 }
@@ -188,8 +195,8 @@ pub struct DeltaChunkSpec {
 const GENERATOR: &str = "delta_chunk_body";
 
 impl DeltaChunkSpec {
-    /// Construct a [`DeltaChunkSpec`] with `x_groups` folded to fit `caps.max_grid`, `u32` thread
-    /// extents, and `caps.lds_bytes`.
+    /// Construct a [`DeltaChunkSpec`] with `ScanQkRepeat::None` and packed output (`split_state = false`),
+    /// folded to fit `caps.max_grid`, `u32` thread extents, and `caps.lds_bytes`.
     pub fn for_caps(
         stage: DeltaChunkStage,
         heads: usize,
@@ -197,11 +204,27 @@ impl DeltaChunkSpec {
         dim: usize,
         caps: &DeviceCaps,
     ) -> Result<Self, KernelGenError> {
+        Self::for_caps_with(stage, heads, len, dim, ScanQkRepeat::None, false, caps)
+    }
+
+    /// Construct a [`DeltaChunkSpec`] with explicit `qk_repeat` and `split_state`, folded to fit
+    /// `caps.max_grid`, `u32` thread extents, and `caps.lds_bytes`.
+    pub fn for_caps_with(
+        stage: DeltaChunkStage,
+        heads: usize,
+        len: usize,
+        dim: usize,
+        qk_repeat: ScanQkRepeat,
+        split_state: bool,
+        caps: &DeviceCaps,
+    ) -> Result<Self, KernelGenError> {
         let mut spec = Self {
             stage,
             heads,
             len,
             dim,
+            qk_repeat,
+            split_state,
             x_groups: 1,
         };
         for (what, value) in [("heads", heads), ("len", len), ("dim", dim)] {
@@ -395,6 +418,19 @@ fn validate(spec: &DeltaChunkSpec) -> Result<(), KernelGenError> {
             bound: DELTA_CHUNK_MAX_DIM,
         });
     }
+    match spec.qk_repeat {
+        ScanQkRepeat::None => {}
+        ScanQkRepeat::Grouped(rep) | ScanQkRepeat::Tiled(rep)
+            if rep >= 2 && spec.heads.is_multiple_of(rep) => {}
+        ScanQkRepeat::Grouped(rep) | ScanQkRepeat::Tiled(rep) => {
+            return Err(KernelGenError::NotDivisible {
+                generator: GENERATOR,
+                dim: "heads".to_string(),
+                value: spec.heads,
+                divisor: rep.max(2),
+            });
+        }
+    }
     if let DeltaChunkStage::StateCarry { bv, .. } = spec.stage
         && bv != 32
         && bv != 64
@@ -501,6 +537,14 @@ fn workgroup_index(c: &mut Cfg, x_groups: usize) -> (Local, Local) {
     (gi, lane)
 }
 
+pub(super) fn qk_head_index(c: &mut Cfg, h: Local, heads: usize, qk_repeat: ScanQkRepeat) -> Local {
+    match qk_repeat {
+        ScanQkRepeat::None => h,
+        ScanQkRepeat::Grouped(rep) => uc(c, BinOp::Div, h, rep),
+        ScanQkRepeat::Tiled(rep) => uc(c, BinOp::Rem, h, heads / rep),
+    }
+}
+
 fn mask_active(c: &mut Cfg, mask: TriMask, col: Local, row: Local) -> Local {
     let op = match mask {
         TriMask::Strict => BinOp::Lt,
@@ -587,9 +631,15 @@ fn build_wy_prep(
     let in_range = c.bin(Ty::Bool, BinOp::Lt, local_op(b), cu(batches));
     c.if_then(in_range, |c| {
         let h = uc(c, BinOp::Div, b, n_chunks);
+        let qk_h = qk_head_index(c, h, spec.heads, spec.qk_repeat);
         let r = uc(c, BinOp::Rem, b, n_chunks);
         let r_base = uc(c, BinOp::Mul, r, DELTA_CHUNK_SIZE);
         let h_len = uc(c, BinOp::Mul, h, len);
+        let qk_h_len = if spec.qk_repeat == ScanQkRepeat::None {
+            h_len
+        } else {
+            uc(c, BinOp::Mul, qk_h, len)
+        };
         let b_c = uc(c, BinOp::Mul, b, DELTA_CHUNK_SIZE);
 
         let geom = c.emit(|e| micro.geometry(e, lane, WAVES_M, WAVES_N));
@@ -665,7 +715,7 @@ fn build_wy_prep(
                     let ok = c.both(t_ok, col_ok);
                     let val = c.var(Ty::F32, Rvalue::Use(f32c(0.0)));
                     c.if_then(ok, |c| {
-                        let pos = ubin(c, BinOp::Add, h_len, t);
+                        let pos = ubin(c, BinOp::Add, qk_h_len, t);
                         let pos_d = uc(c, BinOp::Mul, pos, dim);
                         let idx = ubin(c, BinOp::Add, pos_d, col);
                         let loaded = c.let_(Ty::F32, Rvalue::Use(copy(elem(k_in, idx))));
@@ -1021,7 +1071,7 @@ fn build_wy_prep(
                         let beta_t = lds_read(c, BETA_LDS, row);
                         let g_t = lds_read(c, G_LDS, row);
                         let a_t = c.let_(Ty::F32, Rvalue::MathUnary(MathOp::Exp, local_op(g_t)));
-                        let pos = ubin(c, BinOp::Add, h_len, t);
+                        let pos = ubin(c, BinOp::Add, qk_h_len, t);
                         let pos_d = uc(c, BinOp::Mul, pos, dim);
                         let idx = ubin(c, BinOp::Add, pos_d, col);
                         let k_raw = c.let_(Ty::F32, Rvalue::Use(copy(elem(k_in, idx))));
@@ -1107,7 +1157,11 @@ fn build_chunk_out(
     let seq_elems = batches * DELTA_CHUNK_SIZE * dim;
     let state_elems = heads * dim * dim;
     let d_tiles = dim.div_ceil(DELTA_CHUNK_SIZE);
-    let head_out_elems = (len + dim) * dim;
+    let head_out_elems = if spec.split_state {
+        len * dim
+    } else {
+        (len + dim) * dim
+    };
     let len_out_elems = len * dim;
     let scale = 1.0 / (dim as f32).sqrt();
 
@@ -1120,8 +1174,25 @@ fn build_chunk_out(
     let micro = MicroTile::Fragment(tile);
     let spill_lds = micro.needs_spill().then_some(ScratchLds::f32(SPILL_LDS));
 
-    let mut c = Cfg::new(f32_params(4));
-    let (q_in, k_in, prep_in, carry_in, out) = (param(0), param(1), param(2), param(3), param(4));
+    let params = if spec.split_state {
+        let mut p = Vec::with_capacity(7);
+        p.push(ld(Ty::Unit, false));
+        for _ in 0..4 {
+            p.push(ld(slice_f32(false), false));
+        }
+        p.push(ld(slice_f32(true), true));
+        p.push(ld(slice_f32(true), true));
+        p
+    } else {
+        f32_params(4)
+    };
+    let mut c = Cfg::new(params);
+    let (q_in, k_in, prep_in, carry_in) = (param(0), param(1), param(2), param(3));
+    let (out_state, out) = if spec.split_state {
+        (Some(param(4)), param(5))
+    } else {
+        (None, param(4))
+    };
     let (gi, lane) = workgroup_index(&mut c, x_groups);
     let is_chunk_group = c.bin(Ty::Bool, BinOp::Lt, local_op(gi), cu(batches));
     c.if_else(
@@ -1129,9 +1200,10 @@ fn build_chunk_out(
         |c| {
             let b = gi;
             let h = uc(c, BinOp::Div, b, n_chunks);
+            let qk_h = qk_head_index(c, h, heads, spec.qk_repeat);
             let r = uc(c, BinOp::Rem, b, n_chunks);
             let r_base = uc(c, BinOp::Mul, r, DELTA_CHUNK_SIZE);
-            let h_len = uc(c, BinOp::Mul, h, len);
+            let qk_h_len = uc(c, BinOp::Mul, qk_h, len);
             let b_c = uc(c, BinOp::Mul, b, DELTA_CHUNK_SIZE);
             let h_out_base = uc(c, BinOp::Mul, h, head_out_elems);
 
@@ -1166,7 +1238,7 @@ fn build_chunk_out(
                         let q_val = c.var(Ty::F32, Rvalue::Use(f32c(0.0)));
                         let k_val = c.var(Ty::F32, Rvalue::Use(f32c(0.0)));
                         c.if_then(ok, |c| {
-                            let pos = ubin(c, BinOp::Add, h_len, t);
+                            let pos = ubin(c, BinOp::Add, qk_h_len, t);
                             let pos_d = uc(c, BinOp::Mul, pos, dim);
                             let idx = ubin(c, BinOp::Add, pos_d, col);
                             let ql = c.let_(Ty::F32, Rvalue::Use(copy(elem(q_in, idx))));
@@ -1276,20 +1348,25 @@ fn build_chunk_out(
             });
         },
         |c| {
-            // Trailing workgroups pack `s_final [H, D, D]` into `out[h, L..L+D, 0..D]`.
+            // Trailing workgroups publish `s_final [H, D, D]` into side write 0 (`out_state`) when
+            // split, or pack it into `out[h, L..L+D, 0..D]` when packed.
             let sg = uc(c, BinOp::Sub, gi, batches);
             let sg_base = uc(c, BinOp::Mul, sg, CHUNK_LANES);
             let s_idx = ubin(c, BinOp::Add, sg_base, lane);
             let in_state = c.bin(Ty::Bool, BinOp::Lt, local_op(s_idx), cu(state_elems));
             c.if_then(in_state, |c| {
-                let h = uc(c, BinOp::Div, s_idx, dim * dim);
-                let rem = uc(c, BinOp::Rem, s_idx, dim * dim);
                 let src_idx = uc(c, BinOp::Add, s_idx, 2 * seq_elems);
                 let val = c.let_(Ty::F32, Rvalue::Use(copy(elem(carry_in, src_idx))));
-                let h_base = uc(c, BinOp::Mul, h, head_out_elems);
-                let state_base = uc(c, BinOp::Add, h_base, len_out_elems);
-                let dst_idx = ubin(c, BinOp::Add, state_base, rem);
-                c.assign(elem(out, dst_idx), Rvalue::Use(local_op(val)));
+                if let Some(state_dst) = out_state {
+                    c.assign(elem(state_dst, s_idx), Rvalue::Use(local_op(val)));
+                } else {
+                    let h = uc(c, BinOp::Div, s_idx, dim * dim);
+                    let rem = uc(c, BinOp::Rem, s_idx, dim * dim);
+                    let h_base = uc(c, BinOp::Mul, h, head_out_elems);
+                    let state_base = uc(c, BinOp::Add, h_base, len_out_elems);
+                    let dst_idx = ubin(c, BinOp::Add, state_base, rem);
+                    c.assign(elem(out, dst_idx), Rvalue::Use(local_op(val)));
+                }
             });
         },
     );

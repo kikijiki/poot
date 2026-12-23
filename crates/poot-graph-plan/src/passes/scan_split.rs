@@ -1,14 +1,15 @@
-//! Streaming `Scan` optimizations: GQA `q`/`k` head-repeat folding and split-state output.
+//! `Scan` optimizations: GQA `q`/`k` head-repeat folding and split-state output.
 //!
 //! 1. **GQA `q`/`k` repeat fold**: when `OpKind::Scan` (`DeltaRule` or `Kda`) reads `q` and `k`
 //!    expanded from `[1, H_k, L, W]` to `[1, H, L, W]` by either `ops::repeat_kv` (`Grouped`) or
-//!    `ops::repeat_kv_tiled` (`Tiled`), fold the repeat into [`ScanAttrs::qk_repeat`] so the scan
-//!    kernel indexes `h / rep` or `h % H_k` directly and eliminates both `Broadcast` copies.
-//! 2. **Split-state fold**: when a streaming `OpKind::Scan` (`ScanOutput::Packed`) is consumed
-//!    only by `Slice { axis: 2, start: 0, end: L }` (`y`) and
+//!    `ops::repeat_kv_tiled` (`Tiled`), fold the repeat into [`ScanAttrs::qk_repeat`] so both
+//!    streaming and chunked scan kernels index `h / rep` or `h % H_k` directly and eliminate both
+//!    `Broadcast` copies.
+//! 2. **Split-state fold**: when an `OpKind::Scan` (`ScanOutput::Packed`) is consumed only by
+//!    `Slice { axis: 2, start: 0, end: L }` (`y`) and
 //!    `Slice { axis: 2, start: L, end: L + state_rows }` (`s_out`), rewrite the scan to
-//!    [`ScanOutput::SplitY`] with `s_out` emitted as `SideOutput(0)`, eliminating the non-contiguous
-//!    trailing state slice copy.
+//!    [`ScanOutput::SplitY`] with `s_out` emitted as `SideOutput(0)`, eliminating the packed
+//!    output buffer and both slice copies.
 
 use std::collections::{HashMap, HashSet};
 
@@ -19,13 +20,12 @@ use poot_graph_ir::{
 use poot_target::DeviceCaps;
 use poot_tensor::DType;
 
-/// Rewrite eligible streaming `OpKind::Scan` equations to fold GQA `q`/`k` repeats and split `y` /
-/// `s_out` outputs. Leaves chunked `DeltaRule` prefill scans (`len >= DELTA_CHUNK_SIZE` under
-/// `Narrow` on matrix-unit devices) packed so the chunked matrix-unit pipeline still applies.
+/// Rewrite eligible `OpKind::Scan` equations (both streaming and chunked `DeltaRule`) to fold GQA
+/// `q`/`k` repeats and split `y` / `s_out` outputs.
 pub(crate) fn optimize_scans(
     g: &Graph,
-    caps: &DeviceCaps,
-    precision: MatmulPrecision,
+    _caps: &DeviceCaps,
+    _precision: MatmulPrecision,
 ) -> Result<Graph, EditError> {
     let mut producers: ValueTable<Option<usize>> = ValueTable::filled(g.values().len(), None);
     let mut consumers: ValueTable<Vec<usize>> = ValueTable::filled(g.values().len(), Vec::new());
@@ -61,16 +61,6 @@ pub(crate) fn optimize_scans(
         let Ok(layout) = attrs.layout(&in_types) else {
             continue;
         };
-        // Keep long DeltaRule scans under Narrow on matrix-unit devices in their standard packed
-        // form so `planner::scan::chunked` can lower them to the 3-dispatch UT/WY pipeline.
-        let chunked_eligible = attrs.family == ScanFamily::DeltaRule
-            && layout.len >= poot_kernelgen::DELTA_CHUNK_SIZE
-            && (32..=poot_kernelgen::DELTA_CHUNK_MAX_DIM).contains(&layout.width)
-            && precision == MatmulPrecision::Narrow
-            && caps.matrix_units.known().is_some();
-        if chunked_eligible {
-            continue;
-        }
 
         // Fold 1: GQA q/k repeat into `ScanAttrs::qk_repeat`.
         if matches!(attrs.family, ScanFamily::DeltaRule | ScanFamily::Kda)

@@ -14,7 +14,7 @@ use poot_target::{FragmentLayout, LaneMap, RoundingConversions};
 
 use super::{
     CHUNK_LANES, DELTA_CHUNK_SIZE, DeltaChunkSpec, FRAG_EDGE, FRAG_PAD, STRIDE_32, STRIDE_64,
-    WAVES_M, WAVES_N, extract_elements, f32_params, half_array, param, stage_narrow,
+    WAVES_M, WAVES_N, extract_elements, f32_params, half_array, param, qk_head_index, stage_narrow,
     workgroup_index,
 };
 use crate::attention::{count, f32_array, f32c, fbin, lds_read, lds_write, local_op, ubin, uc};
@@ -579,10 +579,11 @@ pub(super) fn build_state_carry(
     let in_range = c.bin(Ty::Bool, BinOp::Lt, local_op(gi), cu(total_groups));
     c.if_then(in_range, |c| {
         let h = uc(c, BinOp::Div, gi, col_blocks);
+        let qk_h = qk_head_index(c, h, heads, spec.qk_repeat);
         let cb = uc(c, BinOp::Rem, gi, col_blocks);
         let j0 = uc(c, BinOp::Mul, cb, bv);
         let h_nc = uc(c, BinOp::Mul, h, n_chunks);
-        let h_len = uc(c, BinOp::Mul, h, len);
+        let qk_h_len = uc(c, BinOp::Mul, qk_h, len);
         let s_head_base = uc(c, BinOp::Mul, h, dim * dim);
 
         let o_geom = c.emit(|e| o_micro.geometry(e, lane, WAVES_M, WAVES_N));
@@ -719,7 +720,7 @@ pub(super) fn build_state_carry(
                     c.if_then(ok, |c| {
                         let g_t = lds_read(c, G_LDS, row);
                         let a_t = c.let_(Ty::F32, Rvalue::MathUnary(MathOp::Exp, local_op(g_t)));
-                        let pos = ubin(c, BinOp::Add, h_len, t);
+                        let pos = ubin(c, BinOp::Add, qk_h_len, t);
                         let pos_d = uc(c, BinOp::Mul, pos, dim);
                         let idx = ubin(c, BinOp::Add, pos_d, d_col);
                         let q_raw = c.let_(Ty::F32, Rvalue::Use(copy(elem(q_in, idx))));
@@ -816,7 +817,7 @@ pub(super) fn build_state_carry(
                         let g_i = lds_read(c, G_LDS, row);
                         let g_diff = fbin(c, BinOp::Sub, g_last, g_i);
                         let dec = c.let_(Ty::F32, Rvalue::MathUnary(MathOp::Exp, local_op(g_diff)));
-                        let pos = ubin(c, BinOp::Add, h_len, t);
+                        let pos = ubin(c, BinOp::Add, qk_h_len, t);
                         let pos_d = uc(c, BinOp::Mul, pos, dim);
                         let idx = ubin(c, BinOp::Add, pos_d, kd_d);
                         let k_raw = c.let_(Ty::F32, Rvalue::Use(copy(elem(k_in, idx))));
@@ -854,7 +855,7 @@ pub(super) fn build_state_carry(
                         let g_i = lds_read(c, G_LDS, row);
                         let g_diff = fbin(c, BinOp::Sub, g_last, g_i);
                         let dec = c.let_(Ty::F32, Rvalue::MathUnary(MathOp::Exp, local_op(g_diff)));
-                        let pos = ubin(c, BinOp::Add, h_len, t);
+                        let pos = ubin(c, BinOp::Add, qk_h_len, t);
                         let pos_d = uc(c, BinOp::Mul, pos, dim);
                         let idx = ubin(c, BinOp::Add, pos_d, kd_d);
                         let k_raw = c.let_(Ty::F32, Rvalue::Use(copy(elem(k_in, idx))));
