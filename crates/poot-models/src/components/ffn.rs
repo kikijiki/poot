@@ -195,14 +195,19 @@ impl PlainMlpWeights {
     }
 }
 
+/// Squared ReLU (`relu(x)^2`), shared by dense `relu2` MLPs and non-gated `relu2` MoE experts.
+pub(crate) fn relu2(b: &Builder, x: Traced) -> Result<Traced, TraceError> {
+    let relu = ops::relu(b, x)?;
+    Ok(b.binary(ElementwiseBinOp::Mul, relu, relu)?)
+}
+
 /// The non-gated feed-forward block with the squared-ReLU activation, `down(relu(up(x))^2)` over
 /// `[.., width]` (Nemotron-H's `relu2`): the same weights as [`plain_mlp`].
 pub fn relu2_mlp(b: &Builder, x: Traced, w: &PlainMlpWeights) -> Result<Traced, TraceError> {
     let bias = |i: usize| w.bias.as_ref().map(|biases| &biases[i]);
-    let relu = ops::relu(b, linear(b, x, &w.up, bias(0))?)?;
     linear(
         b,
-        b.binary(ElementwiseBinOp::Mul, relu, relu)?,
+        relu2(b, linear(b, x, &w.up, bias(0))?)?,
         &w.down,
         bias(1),
     )

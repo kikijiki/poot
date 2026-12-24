@@ -816,8 +816,9 @@ fn moe_names(source: ConfigSource, routing: &Routing, shared: bool) -> MoeNames 
             prefix: HF_PREFIX,
             router: ".mlp.gate",
             router_bias: biased.then_some(".mlp.gate.e_score_correction_bias"),
+            latent: None,
             shared: shared.then_some(SharedNames {
-                gate: ".mlp.shared_experts.gate_proj",
+                gate: Some(".mlp.shared_experts.gate_proj"),
                 up: ".mlp.shared_experts.up_proj",
                 down: ".mlp.shared_experts.down_proj",
                 scalar_gate: None,
@@ -828,8 +829,9 @@ fn moe_names(source: ConfigSource, routing: &Routing, shared: bool) -> MoeNames 
             prefix: GGUF_PREFIX,
             router: ".ffn_gate_inp",
             router_bias: biased.then_some(".exp_probs_b.bias"),
+            latent: None,
             shared: shared.then_some(SharedNames {
-                gate: ".ffn_gate_shexp",
+                gate: Some(".ffn_gate_shexp"),
                 up: ".ffn_up_shexp",
                 down: ".ffn_down_shexp",
                 scalar_gate: None,

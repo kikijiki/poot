@@ -282,6 +282,12 @@ pub enum MoeRole {
     /// The shared expert's scalar gate: one logit per token, `[1, width]` (or `[width]`), through a
     /// sigmoid (Qwen3-Next).
     SharedGate,
+    /// The input projection into a latent bottleneck before the routed experts, `[latent, width]`
+    /// (Nemotron-3 Super's `fc1_latent_proj`, GGUF `ffn_latent_down`).
+    LatentDown,
+    /// The output projection out of a latent bottleneck after the routed experts, `[width, latent]`
+    /// (Nemotron-3 Super's `fc2_latent_proj`, GGUF `ffn_latent_up`).
+    LatentUp,
 }
 
 /// The weights of multi-head latent attention (DeepSeek). A plain query is [`AttnRole::Q`]; the
@@ -779,6 +785,8 @@ impl MoeRole {
             MoeRole::Shared(proj) => Cow::Owned(format!("moe.shared.{}", proj.spelling())),
             MoeRole::HashTable => Cow::Borrowed("moe.hash_table"),
             MoeRole::SharedGate => Cow::Borrowed("moe.shared_gate"),
+            MoeRole::LatentDown => Cow::Borrowed("moe.latent_down"),
+            MoeRole::LatentUp => Cow::Borrowed("moe.latent_up"),
         }
     }
 }
@@ -819,5 +827,22 @@ impl WeightId {
 impl fmt::Display for WeightId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.const_name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latent_moe_roles_spell_stable_const_names() {
+        assert_eq!(
+            WeightId::layer(1, WeightRole::Moe(MoeRole::LatentDown)).const_name(),
+            "w.l1.moe.latent_down"
+        );
+        assert_eq!(
+            WeightId::layer(1, WeightRole::Moe(MoeRole::LatentUp)).const_name(),
+            "w.l1.moe.latent_up"
+        );
     }
 }

@@ -325,8 +325,9 @@ const HF_NAMES: Names = Names {
         prefix: "model.layers.",
         router: ".mlp.gate",
         router_bias: None,
+        latent: None,
         shared: Some(SharedNames {
-            gate: ".mlp.shared_expert.gate_proj",
+            gate: Some(".mlp.shared_expert.gate_proj"),
             up: ".mlp.shared_expert.up_proj",
             down: ".mlp.shared_expert.down_proj",
             scalar_gate: Some(".mlp.shared_expert_gate"),
@@ -374,8 +375,9 @@ const GGUF_NAMES: Names = Names {
         prefix: "blk.",
         router: ".ffn_gate_inp",
         router_bias: None,
+        latent: None,
         shared: Some(SharedNames {
-            gate: ".ffn_gate_shexp",
+            gate: Some(".ffn_gate_shexp"),
             up: ".ffn_up_shexp",
             down: ".ffn_down_shexp",
             scalar_gate: Some(".ffn_gate_inp_shexp"),

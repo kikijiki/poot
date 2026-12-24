@@ -367,27 +367,20 @@ fn run_local_native_serve(
     Ok((stem, outcome.run_dirs.len() as u32))
 }
 
-fn run_local_harness_bench(
-    repo: &Path,
+fn build_local_harness_command(
+    bench_py: &Path,
     args: &LocalArgs,
     manifest_path: &Path,
     results_dir: &Path,
     plan_id: &str,
     model_list: &[String],
-) -> LocalCmdResult<(Option<String>, u32)> {
-    if model_list.len() > 1 {
-        return Err(LocalCmdError::MultipleModelsForNonServe {
-            scenario: args.scenario.clone(),
-            count: model_list.len(),
-            models: model_list.to_vec(),
-        });
-    }
-    let bench_py = repo.join("benchmarks/harness/bench.py");
+) -> Command {
     let mut cmd = Command::new("python3");
-    cmd.arg(&bench_py)
-        .arg("run")
+    // `--manifest` is a top-level `bench.py` flag before the `run` subcommand.
+    cmd.arg(bench_py)
         .arg("--manifest")
         .arg(manifest_path)
+        .arg("run")
         .arg("--results-dir")
         .arg(results_dir)
         .arg("--scenario")
@@ -419,6 +412,33 @@ fn run_local_harness_bench(
     if let Some(poot_bin) = &args.poot_bin {
         cmd.env("POOT_BENCH_POOT_BIN", poot_bin);
     }
+    cmd
+}
+
+fn run_local_harness_bench(
+    repo: &Path,
+    args: &LocalArgs,
+    manifest_path: &Path,
+    results_dir: &Path,
+    plan_id: &str,
+    model_list: &[String],
+) -> LocalCmdResult<(Option<String>, u32)> {
+    if model_list.len() > 1 {
+        return Err(LocalCmdError::MultipleModelsForNonServe {
+            scenario: args.scenario.clone(),
+            count: model_list.len(),
+            models: model_list.to_vec(),
+        });
+    }
+    let bench_py = repo.join("benchmarks/harness/bench.py");
+    let mut cmd = build_local_harness_command(
+        &bench_py,
+        args,
+        manifest_path,
+        results_dir,
+        plan_id,
+        model_list,
+    );
     let status = cmd.status().map_err(|source| LocalCmdError::SpawnHarness {
         script: bench_py.clone(),
         source,
@@ -451,4 +471,56 @@ fn parse_framework_list(raw: Option<&str>) -> LocalCmdResult<Vec<ServeFramework>
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_harness_command_places_manifest_before_run_subcommand() {
+        let args = LocalArgs {
+            manifest: None,
+            models_dir: Some(PathBuf::from("/tmp/models")),
+            results_dir: Some(PathBuf::from("/tmp/results")),
+            models: Some("llama-3.2-1b".into()),
+            scenario: "decode-curve".into(),
+            backend: "rocm".into(),
+            framework: Some("poot".into()),
+            concurrency: None,
+            repeats: 1,
+            requests: None,
+            warmup_requests: None,
+            output_tokens: None,
+            prompt_lengths: Vec::new(),
+            poot_bin: None,
+            poot_serve_bin: None,
+            llama_server_bin: None,
+            run_id: None,
+            no_hold_locks: false,
+            thermal_timeout_s: 900,
+            quiet_wait_s: 120,
+        };
+        let cmd = build_local_harness_command(
+            Path::new("/repo/benchmarks/harness/bench.py"),
+            &args,
+            Path::new("/repo/benchmarks/manifest.toml"),
+            Path::new("/tmp/results"),
+            "local-1-1",
+            &["llama-3.2-1b".into()],
+        );
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &argv[..4],
+            &[
+                "/repo/benchmarks/harness/bench.py",
+                "--manifest",
+                "/repo/benchmarks/manifest.toml",
+                "run",
+            ]
+        );
+    }
 }

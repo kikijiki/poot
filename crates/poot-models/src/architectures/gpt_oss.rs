@@ -50,6 +50,7 @@ const HF_MOE: MoeNames = MoeNames {
     prefix: "model.layers.",
     router: ".mlp.router",
     router_bias: Some(".mlp.router.bias"),
+    latent: None,
     shared: None,
     experts: &[
         ExpertNames {
@@ -71,6 +72,7 @@ const GGUF_MOE: MoeNames = MoeNames {
     prefix: "blk.",
     router: ".ffn_gate_inp",
     router_bias: Some(".ffn_gate_inp.bias"),
+    latent: None,
     shared: None,
     experts: &[
         ExpertNames {

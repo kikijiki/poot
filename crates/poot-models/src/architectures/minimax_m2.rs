@@ -51,6 +51,7 @@ const HF_MOE: MoeNames = MoeNames {
     prefix: "model.layers.",
     router: ".block_sparse_moe.gate",
     router_bias: Some(".block_sparse_moe.e_score_correction_bias"),
+    latent: None,
     experts: &[
         ExpertNames {
             proj: ExpertProj::Gate,

@@ -78,7 +78,14 @@ pub const FIXTURES: &[FamilyFixtures] = &[
     row(deepseek2::FAMILY, families::deepseek2::fixture, &[]),
     row(deepseek3::FAMILY, families::deepseek3::fixture, &[]),
     row(deepseek32::FAMILY, families::deepseek32::fixture, &[]),
-    row(nemotron_h::FAMILY, families::nemotron_h::fixture, &[]),
+    row(
+        nemotron_h::FAMILY,
+        families::nemotron_h::fixture,
+        &[
+            ("nemotron_h_moe", families::nemotron_h::moe_fixture),
+            ("latent_moe", families::nemotron_h::latent_moe_fixture),
+        ],
+    ),
     row(
         deepseek4::FAMILY,
         families::deepseek4::fixture,

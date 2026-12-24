@@ -780,6 +780,7 @@ const MOE_FUSED: MoeNames = MoeNames {
     prefix: HF_LAYERS,
     router: ".mlp.gate",
     router_bias: None,
+    latent: None,
     shared: Some(MOE_SHARED),
     experts: &[
         ExpertNames {
@@ -803,6 +804,7 @@ const MOE_SPLIT: MoeNames = MoeNames {
     prefix: HF_LAYERS,
     router: ".mlp.gate",
     router_bias: None,
+    latent: None,
     shared: Some(MOE_SHARED),
     experts: &[
         ExpertNames {
@@ -827,7 +829,7 @@ const MOE_SPLIT: MoeNames = MoeNames {
 };
 
 const MOE_SHARED: SharedNames = SharedNames {
-    gate: ".mlp.shared_expert.gate_proj",
+    gate: Some(".mlp.shared_expert.gate_proj"),
     up: ".mlp.shared_expert.up_proj",
     down: ".mlp.shared_expert.down_proj",
     scalar_gate: Some(".mlp.shared_expert_gate"),
@@ -839,8 +841,9 @@ const MOE_GGUF: MoeNames = MoeNames {
     prefix: GGUF_LAYERS,
     router: ".ffn_gate_inp",
     router_bias: None,
+    latent: None,
     shared: Some(SharedNames {
-        gate: ".ffn_gate_shexp",
+        gate: Some(".ffn_gate_shexp"),
         up: ".ffn_up_shexp",
         down: ".ffn_down_shexp",
         scalar_gate: Some(".ffn_gate_inp_shexp"),

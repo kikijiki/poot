@@ -495,16 +495,19 @@ pub(crate) struct MoeNames {
     pub(crate) router: &'static str,
     /// The router's bias tensor, when the family has one.
     pub(crate) router_bias: Option<&'static str>,
-    /// The always-active shared expert's three linear stems, when the family has one.
+    /// Optional latent down and up linear stems (`(down, up)`, e.g. `.mixer.fc1_latent_proj` and
+    /// `.mixer.fc2_latent_proj` or `.ffn_latent_down` and `.ffn_latent_up`).
+    pub(crate) latent: Option<(&'static str, &'static str)>,
+    /// The always-active shared expert's linear stems, when the family has one.
     pub(crate) shared: Option<SharedNames>,
     pub(crate) experts: &'static [ExpertNames],
 }
 
-/// A shared expert's gate, up and down linear stems, relative to `prefix` and the layer index, and
-/// the stem of its scalar gate (`[1, width]` or `[width]`) when the family gates it.
+/// A shared expert's optional gate, up and down linear stems, relative to `prefix` and the layer
+/// index, and the stem of its scalar gate (`[1, width]` or `[width]`) when the family gates it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SharedNames {
-    pub(crate) gate: &'static str,
+    pub(crate) gate: Option<&'static str>,
     pub(crate) up: &'static str,
     pub(crate) down: &'static str,
     pub(crate) scalar_gate: Option<&'static str>,
@@ -630,12 +633,17 @@ pub(crate) fn map_moe_layer_at(
             required(MoeRole::RouterBias, format!("{prefix}{key_layer}{bias}"))?,
         )?;
     }
+    if let Some((down, up)) = names.latent {
+        for (role, stem) in [(MoeRole::LatentDown, down), (MoeRole::LatentUp, up)] {
+            map.map(id(role), required(role, linear(stem))?)?;
+        }
+    }
     if let Some(shared) = names.shared {
-        for (proj, stem) in [
-            (ExpertProj::Gate, shared.gate),
-            (ExpertProj::Up, shared.up),
-            (ExpertProj::Down, shared.down),
-        ] {
+        if let Some(gate) = shared.gate {
+            let role = MoeRole::Shared(ExpertProj::Gate);
+            map.map(id(role), required(role, linear(gate))?)?;
+        }
+        for (proj, stem) in [(ExpertProj::Up, shared.up), (ExpertProj::Down, shared.down)] {
             let role = MoeRole::Shared(proj);
             map.map(id(role), required(role, linear(stem))?)?;
         }

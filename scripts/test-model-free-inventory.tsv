@@ -2804,6 +2804,14 @@ poot-llm	poot-llm	device	driver::device_tests::recorded_mpt_tokens_ptx
 poot-llm	poot-llm	device	driver::device_tests::recorded_mpt_tokens_rocm
 poot-llm	poot-llm	device	driver::device_tests::recorded_mpt_tokens_vulkan
 poot-llm	poot-llm	device	driver::device_tests::recorded_mpt_tokens_wgpu
+poot-llm	poot-llm	device	driver::device_tests::recorded_nemotron_h_latent_moe_tokens_ptx
+poot-llm	poot-llm	device	driver::device_tests::recorded_nemotron_h_latent_moe_tokens_rocm
+poot-llm	poot-llm	device	driver::device_tests::recorded_nemotron_h_latent_moe_tokens_vulkan
+poot-llm	poot-llm	device	driver::device_tests::recorded_nemotron_h_latent_moe_tokens_wgpu
+poot-llm	poot-llm	device	driver::device_tests::recorded_nemotron_h_moe_tokens_ptx
+poot-llm	poot-llm	device	driver::device_tests::recorded_nemotron_h_moe_tokens_rocm
+poot-llm	poot-llm	device	driver::device_tests::recorded_nemotron_h_moe_tokens_vulkan
+poot-llm	poot-llm	device	driver::device_tests::recorded_nemotron_h_moe_tokens_wgpu
 poot-llm	poot-llm	device	driver::device_tests::recorded_nemotron_h_tokens_ptx
 poot-llm	poot-llm	device	driver::device_tests::recorded_nemotron_h_tokens_rocm
 poot-llm	poot-llm	device	driver::device_tests::recorded_nemotron_h_tokens_vulkan
@@ -3999,7 +4007,10 @@ poot-models	poot-models	model-free	architectures::nemotron_h::tests::a_config_ne
 poot-models	poot-models	model-free	architectures::nemotron_h::tests::a_missing_required_tensor_is_named_before_any_trace
 poot-models	poot-models	model-free	architectures::nemotron_h::tests::bf16_and_q8_0_stores_trace_through_the_one_body
 poot-models	poot-models	model-free	architectures::nemotron_h::tests::chunked_prefill_continuing_from_the_carried_state_equals_token_by_token_decode
-poot-models	poot-models	model-free	architectures::nemotron_h::tests::the_family_is_keyed_by_the_hf_model_type_only
+poot-models	poot-models	model-free	architectures::nemotron_h::tests::dense_moe_and_latent_moe_match_independent_f64_reference
+poot-models	poot-models	model-free	architectures::nemotron_h::tests::gguf_equals_the_hf_body_for_dense_moe_and_latent_moe
+poot-models	poot-models	model-free	architectures::nemotron_h::tests::serialized_gguf_with_3d_q4_k_and_q8_0_experts_loads_and_matches_decoded_f32
+poot-models	poot-models	model-free	architectures::nemotron_h::tests::the_family_registers_hf_and_gguf_nemotron_h_and_nemotron_h_moe_keys
 poot-models	poot-models	model-free	architectures::nemotron_h::tests::the_fixture_generates_the_tokens_the_runner_recorded
 poot-models	poot-models	model-free	architectures::nemotron_h::tests::the_step_carries_each_layers_own_state
 poot-models	poot-models	model-free	architectures::nemotron_h::tests::two_rows_do_not_share_state
@@ -4231,6 +4242,7 @@ poot-models	poot-models	model-free	components::kda::tests::two_rows_do_not_share
 poot-models	poot-models	model-free	components::linear::tests::a_weight_of_the_wrong_shape_or_dtype_is_refused_by_id
 poot-models	poot-models	model-free	components::linear::tests::linear_matches_an_f64_reference_and_depends_on_weight_and_bias
 poot-models	poot-models	model-free	components::linear::tests::linear_over_a_packed_handle_is_the_dense_spelling_bound_by_the_transform
+poot-models	poot-models	model-free	components::mamba2::tests::gguf_negated_decay_and_grouped_norm_shapes_match_hf_form
 poot-models	poot-models	model-free	components::mamba2::tests::params_refuse_groups_that_do_not_divide_the_heads
 poot-models	poot-models	model-free	components::mamba2::tests::the_mixer_matches_the_recurrence_and_continues_across_chunks
 poot-models	poot-models	model-free	components::mhc::tests::mhc_head_matches_the_independent_reference
@@ -4253,6 +4265,7 @@ poot-models	poot-models	model-free	components::moe::layout_tests::split_stacks_a
 poot-models	poot-models	model-free	components::moe::layout_tests::the_shared_gate_reads_either_stored_shape_and_needs_a_shared_expert
 poot-models	poot-models	model-free	components::moe::tests::every_packed_expert_is_read
 poot-models	poot-models	model-free	components::moe::tests::every_weight_changes_the_output
+poot-models	poot-models	model-free	components::moe::tests::latent_relu2_moe_with_sigmoid_router_and_shared_expert_matches_f64_reference
 poot-models	poot-models	model-free	components::moe::tests::params_refuse_an_impossible_block
 poot-models	poot-models	model-free	components::moe::tests::the_block_matches_an_f64_reference_over_every_expert_storage
 poot-models	poot-models	model-free	components::moe::tests::the_block_traces_indexed_contractions_over_the_routed_rows_in_row_order
@@ -4460,6 +4473,7 @@ poot-models	poot-models	model-free	registry::tests::gguf_eos_is_the_tokenizer_eo
 poot-models	poot-models	model-free	registry::tests::qwen2_5_eos_is_the_union_of_config_and_generation_config
 poot-models	poot-models	real-dims	architectures::deepseek4::tests::a_real_dims_fp4_expert_projection_equals_the_hand_decoded_column_real_dims
 poot-models	poot-models	real-dims	architectures::deepseek4::tests::a_real_dims_layer_fixture_compiles_for_every_backend_real_dims
+poot-models	poot-models	real-dims	architectures::nemotron_h::tests::nemotron_3_nano_30b_and_super_120b_real_dims_compile_across_reference_targets_real_dims
 poot-models	poot-models	real-dims	architectures::qwen4exp::qsa::tests::the_block_keys_at_depth_are_the_repooled_ones_real_dims
 poot-models	poot-models	real-dims	architectures::qwen4exp::qsa::tests::the_depth_sweep_selects_what_a_full_repool_selects_real_dims
 poot-models	poot-models::aie_qwen_refusals	model-free	an_xdna2_step_of_an_unconfigured_width_is_a_typed_refusal
@@ -4857,6 +4871,7 @@ poot-orchestrator	poot-orchestrator	model-free	image_resolve::tests::parse_image
 poot-orchestrator	poot-orchestrator	model-free	image_resolve::tests::registry_resolver_walks_challenge_token_manifest_and_reads_index_digest
 poot-orchestrator	poot-orchestrator	model-free	image_resolve::tests::resolve_rejects_manifest_without_digest_header
 poot-orchestrator	poot-orchestrator	model-free	image_resolve::tests::the_amd64_manifest_and_the_config_labels_are_read_from_registry_json
+poot-orchestrator	poot-orchestrator	model-free	local::tests::local_harness_command_places_manifest_before_run_subcommand
 poot-orchestrator	poot-orchestrator	model-free	logging::tests::format_error_chain_walks_nested_thiserror_sources
 poot-orchestrator	poot-orchestrator	model-free	manifest::tests::a_model_id_that_reads_as_a_repeat_suffix_is_refused
 poot-orchestrator	poot-orchestrator	model-free	manifest::tests::parse_manifest_reads_committed_gpu_classes_and_rejects_cut_fields
@@ -6592,6 +6607,7 @@ poot-weights	poot-weights	model-free	map::tests::packed_column_views_cut_whole_b
 poot-weights	poot-weights	model-free	map::tests::packed_experts_are_viewed_as_one_stack_that_stays_separate_payloads
 poot-weights	poot-weights	model-free	map::tests::packed_row_views_cut_whole_blocks_without_a_decode
 poot-weights	poot-weights	model-free	map::tests::rank_views_give_each_rank_its_equal_share_of_the_named_axis
+poot-weights	poot-weights	model-free	role::tests::latent_moe_roles_spell_stable_const_names
 poot-wgpu-runtime	poot-wgpu-runtime	device	context::dispatch::step_encode_allocation_tests::dense_decode_replay_allocates_less_than_the_pre_fix_shape_gpu
 poot-wgpu-runtime	poot-wgpu-runtime	device	context::dispatch::step_encode_allocation_tests::dense_decode_replay_creates_no_bind_groups_pipelines_or_length_buffers_gpu
 poot-wgpu-runtime	poot-wgpu-runtime	device	context::dispatch::step_encode_allocation_tests::dense_decode_replay_with_distinct_buffers_matches_exact_expected_gpu

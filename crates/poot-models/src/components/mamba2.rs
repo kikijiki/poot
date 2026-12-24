@@ -15,20 +15,32 @@
 use poot_graph_ir::{
     Builder, ElementwiseBinOp, ElementwiseUnOp, ScanAttrs, ScanFamily, ScanResult, Traced, ops,
 };
+use poot_quant::weights::{WeightKey, WeightStore};
 use poot_tensor::DType;
-use poot_weights::{Mamba2Role, WeightId, WeightMap, WeightRole};
+use poot_weights::{Mamba2Role, WeightId, WeightMap, WeightRole, WeightView};
 
 use super::conv::{ConvParams, ConvWeights, causal_conv};
 use super::linear::{Weight, WeightError, linear};
 use super::norm::{NormParams, norm};
+use super::ple::grouped_norm;
 use super::standard::{ParamError, Step};
-use crate::model::ConfigReason;
-use crate::model::TraceError;
+use crate::model::{ConfigReason, ModelError, TraceError};
+use crate::names::TensorRows;
 
 /// The chunk length of the SSD scan's reference decomposition (a power of two): a sequence of at most this
 /// many positions is one [`ops::ssd_chunk`] call, a longer one is cut into chunks that each continue
 /// from the previous one's state. A device schedule is free to differ.
 const SSD_CHUNK: usize = 64;
+
+/// How a checkpoint stores the per-head SSM decay `A < 0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mamba2Decay {
+    /// `log(-A)` (Hugging Face `A_log`): the decay is `-exp(A_log)`.
+    #[default]
+    ALog,
+    /// The decay `A` itself, already negative (GGUF `ssm_a`).
+    Negated,
+}
 
 /// Checked Mamba2 parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,6 +50,8 @@ pub struct Mamba2Params {
     state: usize,
     groups: usize,
     conv: ConvParams,
+    conv_bias: bool,
+    decay: Mamba2Decay,
     norm: NormParams,
 }
 
@@ -76,8 +90,20 @@ impl Mamba2Params {
             state,
             groups,
             conv,
+            conv_bias: true,
+            decay: Mamba2Decay::ALog,
             norm,
         })
+    }
+
+    /// How the per-head decay is stored in the checkpoint (`A_log` vs negative `ssm_a`).
+    pub fn with_decay(self, decay: Mamba2Decay) -> Self {
+        Self { decay, ..self }
+    }
+
+    /// Whether the causal depthwise conv carries a bias vector (`use_conv_bias`, default `true`).
+    pub fn with_conv_bias(self, conv_bias: bool) -> Self {
+        Self { conv_bias, ..self }
     }
 
     /// The SSM's channel width, `heads * head_dim`.
@@ -124,6 +150,22 @@ impl Mamba2Weights {
         let id = |role| WeightId::layer(layer, WeightRole::Mamba2(role));
         let w = |role, shape: &[usize]| Weight::new(map, id(role), shape);
         let (inner, h) = (p.inner(), p.heads);
+        let head_vec = |role| {
+            w(role, &[h]).or_else(|first| {
+                w(role, &[h, 1])
+                    .or_else(|_| w(role, &[1, h]))
+                    .map_err(|second| match second {
+                        WeightError::Shape { .. } => first,
+                        other => other,
+                    })
+            })
+        };
+        let gate_norm = w(Mamba2Role::GateNorm, &[inner]).or_else(|first| {
+            w(Mamba2Role::GateNorm, &[p.groups, inner / p.groups]).map_err(|second| match second {
+                WeightError::Shape { .. } => first,
+                other => other,
+            })
+        })?;
         Ok(Self {
             z: w(Mamba2Role::Z, &[inner, width])?,
             xbc: w(Mamba2Role::Xbc, &[p.conv_channels(), width])?,
@@ -132,14 +174,107 @@ impl Mamba2Weights {
             conv: ConvWeights::new(
                 map,
                 id(Mamba2Role::Conv),
-                Some(id(Mamba2Role::ConvBias)),
+                (p.conv_bias || map.handle(id(Mamba2Role::ConvBias)).is_some())
+                    .then(|| id(Mamba2Role::ConvBias)),
                 &p.conv,
             )?,
-            a_log: w(Mamba2Role::ALog, &[h])?,
-            d: w(Mamba2Role::D, &[h])?,
-            gate_norm: w(Mamba2Role::GateNorm, &[inner])?,
+            a_log: head_vec(Mamba2Role::ALog)?,
+            d: head_vec(Mamba2Role::D)?,
+            gate_norm,
             out: w(Mamba2Role::Out, &[width, inner])?,
         })
+    }
+}
+
+/// A container's Mamba2 tensor names (layer suffixes; `in_proj` and `out` are linear stems) and
+/// decay storage convention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Mamba2Table {
+    in_proj: &'static str,
+    dt_bias: &'static str,
+    conv: &'static str,
+    conv_bias: &'static str,
+    a: &'static str,
+    d: &'static str,
+    norm: &'static str,
+    out: &'static str,
+    pub(crate) decay: Mamba2Decay,
+}
+
+impl Mamba2Table {
+    /// Hugging Face `NemotronH`: `mixer.in_proj` (`Z | xBC | dt`), `A_log`, `conv1d.bias` controlled
+    /// by `use_conv_bias`.
+    pub(crate) const HF: Self = Self {
+        in_proj: ".mixer.in_proj",
+        dt_bias: ".mixer.dt_bias",
+        conv: ".mixer.conv1d.weight",
+        conv_bias: ".mixer.conv1d.bias",
+        a: ".mixer.A_log",
+        d: ".mixer.D",
+        norm: ".mixer.norm.weight",
+        out: ".mixer.out_proj",
+        decay: Mamba2Decay::ALog,
+    };
+
+    /// llama.cpp GGUF `nemotron_h` / `nemotron_h_moe`: `ssm_in` (`Z | xBC | dt`), negative `ssm_a`,
+    /// optional `ssm_conv1d.bias`.
+    pub(crate) const GGUF: Self = Self {
+        in_proj: ".ssm_in",
+        dt_bias: ".ssm_dt.bias",
+        conv: ".ssm_conv1d.weight",
+        conv_bias: ".ssm_conv1d.bias",
+        a: ".ssm_a",
+        d: ".ssm_d",
+        norm: ".ssm_norm.weight",
+        out: ".ssm_out",
+        decay: Mamba2Decay::Negated,
+    };
+
+    /// Maps layer `layer`'s Mamba2 weights under `{prefix}{layer}` into `rows`.
+    pub(crate) fn map_layer(
+        &self,
+        rows: &mut TensorRows<'_>,
+        store: &WeightStore,
+        params: &Mamba2Params,
+        prefix: &str,
+        layer: usize,
+    ) -> Result<(), ModelError> {
+        let key = |suffix: &str| format!("{prefix}{layer}{suffix}");
+        let z = WeightId::layer(layer, WeightRole::Mamba2(Mamba2Role::Z));
+        let in_proj = rows.linear_key(&key(self.in_proj));
+        if !store.contains(&in_proj) {
+            return Err(rows.missing(z, in_proj));
+        }
+        let inner = params.inner();
+        let conv = params.conv_channels();
+        for (role, range) in [
+            (Mamba2Role::Z, 0..inner),
+            (Mamba2Role::Xbc, inner..inner + conv),
+            (Mamba2Role::Dt, inner + conv..inner + conv + params.heads()),
+        ] {
+            rows.add(
+                WeightId::layer(layer, WeightRole::Mamba2(role)),
+                WeightView::RowRange {
+                    key: WeightKey::from(in_proj.as_str()),
+                    rows: range,
+                },
+            )?;
+        }
+        let at = Some(layer);
+        for (role, suffix) in [
+            (Mamba2Role::DtBias, self.dt_bias),
+            (Mamba2Role::Conv, self.conv),
+            (Mamba2Role::ALog, self.a),
+            (Mamba2Role::D, self.d),
+            (Mamba2Role::GateNorm, self.norm),
+        ] {
+            rows.tensor(WeightRole::Mamba2(role), at, key(suffix))?;
+        }
+        let conv_bias_key = key(self.conv_bias);
+        if params.conv_bias || store.contains(&conv_bias_key) {
+            rows.tensor(WeightRole::Mamba2(Mamba2Role::ConvBias), at, conv_bias_key)?;
+        }
+        rows.linear(WeightRole::Mamba2(Mamba2Role::Out), at, &key(self.out))
     }
 }
 
@@ -193,7 +328,7 @@ pub fn mamba2(
         Ok::<_, TraceError>(b.reshape(y, shape)?)
     };
     let per_head = |weight: &Weight, negate_exp: bool| {
-        let v = weight.declare_f32(b)?;
+        let v = b.reshape(weight.declare_f32(b)?, vec![h])?;
         let v = if negate_exp {
             b.unary(ElementwiseUnOp::Neg, b.unary(ElementwiseUnOp::Exp, v)?)? // A = -exp(A_log)
         } else {
@@ -202,12 +337,13 @@ pub fn mamba2(
         let tiled = b.broadcast(b.reshape(v, vec![1, h, 1, 1])?, vec![rows, h, 1, 1])?;
         Ok::<_, TraceError>(b.reshape(tiled, vec![1, rows * h, 1, 1])?)
     };
+    let is_alog = p.decay == Mamba2Decay::ALog;
     let state =
         step.recurrent_state(b, &format!("mamba2.l{layer}.ssm"), DType::F32, &[h, n, hd])?;
     let y = if step.emits_recurrent() {
         let (x_f, b_f, c_f, delta_f) =
             (fold(x_heads)?, fold(b_heads)?, fold(c_heads)?, fold(delta)?);
-        let a_f = per_head(&w.a_log, true)?;
+        let a_f = per_head(&w.a_log, is_alog)?;
         let d_f = per_head(&w.d, false)?;
         let mut cur_s = fold(state.current())?;
         let mut y_parts = Vec::with_capacity(t);
@@ -240,7 +376,7 @@ pub fn mamba2(
                 fold(b_heads)?,
                 fold(c_heads)?,
                 fold(delta)?,
-                per_head(&w.a_log, true)?,
+                per_head(&w.a_log, is_alog)?,
                 per_head(&w.d, false)?,
                 fold(state.current())?,
             ],
@@ -252,7 +388,12 @@ pub fn mamba2(
     let y = b.reshape(y, vec![rows, h, t, hd])?;
     let y = b.reshape(b.transpose(y, vec![0, 2, 1, 3])?, vec![rows, t, inner])?;
     let gated = b.binary(ElementwiseBinOp::Mul, y, ops::silu(b, z)?)?;
-    linear(b, norm(b, gated, &w.gate_norm, p.norm)?, &w.out, None)
+    let normed = if g == 1 {
+        norm(b, gated, &w.gate_norm, p.norm)?
+    } else {
+        grouped_norm(b, gated, &w.gate_norm, g, p.norm)?
+    };
+    linear(b, normed, &w.out, None)
 }
 
 #[cfg(test)]
@@ -402,12 +543,20 @@ mod tests {
                 }
             }
             let gated: Vec<f64> = y.iter().zip(&z).map(|(y, z)| y * silu(*z)).collect();
-            let inv = 1.0
-                / (gated.iter().map(|v| v * v).sum::<f64>() / INNER as f64 + f64::from(EPS)).sqrt();
-            let normed: Vec<f64> = gated
-                .iter()
-                .zip(&norm_w)
-                .map(|(v, w)| v * inv * f64::from(*w))
+            let gsize = INNER / GROUPS;
+            let normed: Vec<f64> = (0..GROUPS)
+                .flat_map(|grp| {
+                    let slice = &gated[grp * gsize..(grp + 1) * gsize];
+                    let w_slice = &norm_w[grp * gsize..(grp + 1) * gsize];
+                    let inv = 1.0
+                        / (slice.iter().map(|v| v * v).sum::<f64>() / gsize as f64
+                            + f64::from(EPS))
+                        .sqrt();
+                    slice
+                        .iter()
+                        .zip(w_slice)
+                        .map(move |(v, w)| v * inv * f64::from(*w))
+                })
                 .collect();
             out.extend(matvec(&v(Mamba2Role::Out), WIDTH, &normed));
         }
@@ -483,6 +632,75 @@ mod tests {
         assert_eq!(
             Mamba2Params::new(4, 2, 0, 2, 3, norm),
             Err(ParamError::new("ssm_state_size", ConfigReason::Zero))
+        );
+    }
+
+    /// GGUF `nemotron_h` / `nemotron_h_moe` stores `ssm_a` already negated as `[heads, 1]`,
+    /// `ssm_d` as `[heads, 1]`, `ssm_conv1d.weight` as `[conv, kernel]` and `ssm_norm.weight` as
+    /// `[groups, inner / groups]`; it evaluates to the same outputs and states as the HF form.
+    #[test]
+    fn gguf_negated_decay_and_grouped_norm_shapes_match_hf_form() {
+        let hf_fx = fixture();
+        let x = inputs(5);
+        let want = run(&hf_fx, &x, 0, &[]);
+
+        let mut gguf_fx = hf_fx.clone();
+        let neg_a: Vec<f32> = hf_fx
+            .values(id(Mamba2Role::ALog))
+            .into_iter()
+            .map(|a| -a.exp())
+            .collect();
+        gguf_fx.set(id(Mamba2Role::ALog), &[HEADS, 1], neg_a);
+        gguf_fx.set(
+            id(Mamba2Role::D),
+            &[HEADS, 1],
+            hf_fx.values(id(Mamba2Role::D)),
+        );
+        gguf_fx.set(
+            id(Mamba2Role::Conv),
+            &[CONV, KERNEL],
+            hf_fx.values(id(Mamba2Role::Conv)),
+        );
+        gguf_fx.set(
+            id(Mamba2Role::GateNorm),
+            &[GROUPS, INNER / GROUPS],
+            hf_fx.values(id(Mamba2Role::GateNorm)),
+        );
+
+        let p = params().with_decay(Mamba2Decay::Negated);
+        let w = Mamba2Weights::new(&gguf_fx.map(), 0, WIDTH, &p).unwrap();
+        let b = Builder::for_tests();
+        let step = Step::new(&b, step_shape(5, CAP, LogitRows::All)).unwrap();
+        let xs = b
+            .constant("x", poot_graph_ir::TensorType::f32(vec![1, 5, WIDTH]))
+            .unwrap();
+        let y = mamba2(&b, &step, 0, xs, &w, &p).unwrap();
+        let g = step.finish(b, y).unwrap();
+        let zeros: Vec<Vec<f32>> = g
+            .state()
+            .map(|(si, _)| vec![0.0; g.aval(si).numel()])
+            .collect();
+        let state: Vec<&[f32]> = zeros.iter().map(Vec::as_slice).collect();
+        let ids = vec![0; 5];
+        let pos: Vec<i32> = (0..5).collect();
+        let (out, next_state) = gguf_fx.eval(
+            &g,
+            &[("x", &x)],
+            &[(Slot::Token, &ids), (Slot::Pos, &pos)],
+            &state,
+        );
+        oracle::assert_matches_f64(
+            &out,
+            &want.out.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+            1e-6,
+        );
+        oracle::assert_matches_f64(
+            &next_state[1],
+            &want.state[1]
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect::<Vec<_>>(),
+            1e-6,
         );
     }
 }

@@ -112,6 +112,8 @@ poot-llm	driver::device_tests::recorded_llama_tokens_rocm
 poot-llm	driver::device_tests::recorded_minimax_m2_tokens_rocm
 poot-llm	driver::device_tests::recorded_mixtral_tokens_rocm
 poot-llm	driver::device_tests::recorded_mpt_tokens_rocm
+poot-llm	driver::device_tests::recorded_nemotron_h_latent_moe_tokens_rocm
+poot-llm	driver::device_tests::recorded_nemotron_h_moe_tokens_rocm
 poot-llm	driver::device_tests::recorded_nemotron_h_tokens_rocm
 poot-llm	driver::device_tests::recorded_olmo2_tokens_rocm
 poot-llm	driver::device_tests::recorded_olmoe_tokens_rocm

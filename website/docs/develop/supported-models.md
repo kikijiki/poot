@@ -60,6 +60,8 @@ Every registered family's fixture graphs, compiled for each target at the fixtur
 | `minimax_m2/finetune` | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> |
 | `mpt` | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> |
 | `nemotron_h` | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> |
+| `nemotron_h/latent_moe` | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> |
+| `nemotron_h/nemotron_h_moe` | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> |
 | `olmo2` | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> |
 | `olmoe` | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> |
 | `phi3` | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> | <span class="matrix-status matrix-status--yes">Plans</span> |
@@ -241,6 +243,13 @@ The tables above say which graphs plan. These are the checkpoints and configs a 
 - The `mla_use_nope`, `index_kpool_compress` and `index_kpool_always_select_tail` flags are refused when explicitly set the other way. An absent key takes the supported value.
 - A layer is a `linear_attention` or `deepseek_sparse_attention` mixer with a `dense` or `sparse` feed-forward. Any other `layer_types` or `mlp_layer_types` entry is refused.
 - A sparse-attention layer with a nonzero `qk_rope_head_dim` is refused, and so is any `indexer_types` entry other than `full`.
+
+### Nemotron-H and Nemotron-3
+
+- Both Hugging Face (`model_type: "nemotron_h"`) and GGUF (`nemotron_h` and `nemotron_h_moe`) checkpoints load, including Nemotron-3-Nano MoE and Nemotron-3-Super latent MoE (`moe_latent_size`).
+- Multi-token prediction draft blocks (`num_nextn_predict_layers` / `nextn_predict_layers`) are ignored during trunk loading and execution rather than run as built-in MTP draft layers.
+- Heterogeneous per-layer expert counts or top-k arrays (Nemotron Puzzle variants) are refused with a typed config error.
+- Linear projection biases (`use_bias`, `mamba_proj_bias`, `attention_bias`, `mlp_bias`), sliding-window attention, an `mlp_hidden_act` other than `relu2`, or a `mamba_hidden_act` other than `silu` are refused.
 
 ### Phi-3
 

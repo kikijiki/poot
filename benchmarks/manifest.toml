@@ -347,25 +347,44 @@ frameworks.transformers = { support = true, precision = "bf16" }
 frameworks.vllm         = { support = false, reason = "dropped from the standing grid (2026-10-24): too hard to run properly, llama.cpp is the reference" }
 frameworks.llamacpp     = { support = true, precision = "f16", caveat = "GGUF f16 vs bf16" }
 
-# Llama-3.2-1B (card 135a): poot's LlamaForCausalLM tracer, exercised via the GGUF path's llama3 rope_freqs
-# NTK-by-parts rescale and mandatory-BOS handling. Meta license, gated on HF (token + license acceptance).
-# 1B fits any pod. The gate is a fact about the checkpoint, not about poot: the account's access request was
-# not approved as of 2026-09-08, so no framework can download it here and a cell with no local
-# checkpoint is recorded as the tool's own load error.
+# Llama-3.2-1B (card 135a): poot's LlamaForCausalLM tracer (llama3 NTK-by-parts RoPE scaling, tied embedding head,
+# and mandatory-BOS handling). Official `meta-llama/Llama-3.2-1B-Instruct` is gated on HF; `unsloth/Llama-3.2-1B-Instruct`
+# is the ungated BF16 mirror restored at `local_dir = "llama-3.2-1b"` (`unsloth_fixed = true`, `model.safetensors`
+# sha256 1ff795ff6a07e6a68085d206fb84417da2f083f68391c2843cd2b8ac6df8538f).
 [[model]]
 id = "llama-3.2-1b"
 arch = "LlamaForCausalLM"
-hf_repo = "meta-llama/Llama-3.2-1B-Instruct"
+hf_repo = "unsloth/Llama-3.2-1B-Instruct"
 local_dir = "llama-3.2-1b"
 size_class = "small"
-gpu_classes = ["rtx3090"]
+gpu_classes = ["rtx3090", "rtx-pro-6000"]
 group = "dense"
 match_precision = "bf16"
-frameworks.poot         = { precision = "bf16" }
+frameworks.poot         = { precision = "bf16", caveat = "ungated unsloth/Llama-3.2-1B-Instruct mirror of meta-llama/Llama-3.2-1B-Instruct (BF16 safetensors, unsloth_fixed=true)" }
 frameworks.candle       = { support = true, precision = "bf16" }
 frameworks.transformers = { support = true, precision = "bf16" }
 frameworks.vllm         = { support = false, reason = "dropped from the standing grid (2026-10-24): too hard to run properly, llama.cpp is the reference" }
 frameworks.llamacpp     = { support = true, precision = "f16", caveat = "GGUF f16 vs bf16" }
+
+# Llama-3.2-1B-Instruct Q4_K_M (GGUF arch llama, 807.7 MB single file from bartowski/Llama-3.2-1B-Instruct-GGUF,
+# sha256 6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83): exercises GGUF llama3 `rope_freqs.weight`
+# scaling and paired-QK half-split order on the exact file llama.cpp runs.
+[[model]]
+id = "llama-3.2-1b-q4km"
+arch = "llama"
+hf_repo = "bartowski/Llama-3.2-1B-Instruct-GGUF"
+hf_include = ["Llama-3.2-1B-Instruct-Q4_K_M.gguf"]
+local_dir = "llama-3.2-1b-gguf"
+weights_file = "Llama-3.2-1B-Instruct-Q4_K_M.gguf"
+size_class = "small"
+gpu_classes = ["rtx3090", "rtx-pro-6000"]
+group = "dense"
+match_precision = "q4_k_m"
+frameworks.poot         = { precision = "q4_k", caveat = "Q4_K_M stores Q4_K (58.4%), Q6_K (41.6%, including token_embd.weight and half of attn_v/ffn_down), and F32 norms/rope_freqs; dominant dtype is q4_k" }
+frameworks.candle       = { support = false, reason = "not in the standing grid: candle runs only the bf16 rows" }
+frameworks.transformers = { support = false, reason = "not in the standing grid: transformers runs bf16 safetensors rather than this GGUF" }
+frameworks.vllm         = { support = false, reason = "dropped from the standing grid (2026-10-24): too hard to run properly, llama.cpp is the reference" }
+frameworks.llamacpp     = { support = true, precision = "q4_k_m", caveat = "the same quant file as poot" }
 
 # OLMo-2 1B (card 135a): poot's dedicated OLMo-2 tracer (post-norm block + full-dim QK-norm, one of the
 # `uses_special_tracer()` arches). Apache, not gated. 1B fits any pod.
@@ -474,6 +493,24 @@ frameworks.transformers = { support = true, precision = "bf16" }
 frameworks.vllm         = { support = false, reason = "dropped from the standing grid (2026-10-24): too hard to run properly, llama.cpp is the reference" }
 frameworks.candle       = { support = false, reason = "candle-transformers 0.10.2 has no OLMoE (MoE list: mixtral/qwen2_moe/qwen3_moe/deepseek2/granitemoehybrid)" }
 frameworks.llamacpp     = { support = true, precision = "f16", caveat = "OLMoE GGUF support - verify in research" }
+
+# DeepSeek-V2-Lite-Chat (15.7B total / 2.4B active, 27 layers, kv_lora_rank=512 MLA + 64 routed and 2 shared
+# SwiGLU experts top-6, 29.26 GiB BF16 across 4 safetensors shards): exercises weight-absorbed latent-cache MLA
+# decode alongside routed MoE on a real public checkpoint under 20B parameters.
+[[model]]
+id = "deepseek2-lite"
+arch = "DeepseekV2ForCausalLM"
+hf_repo = "deepseek-ai/DeepSeek-V2-Lite-Chat"
+local_dir = "deepseek2-lite"
+size_class = "xl"
+gpu_classes = ["a100-sxm", "rtx-pro-6000"]
+group = "moe"
+match_precision = "bf16"
+frameworks.poot         = { precision = "bf16", caveat = "weight-absorbed MLA latent KV cache [capacity, 1, 576] on decode + 64 routed and 2 shared experts (top-6 softmax)" }
+frameworks.candle       = { support = false, reason = "not in the standing grid: candle runner does not wire DeepseekV2ForCausalLM MLA" }
+frameworks.transformers = { support = false, reason = "DeepSeek-V2-Lite-Chat requires trust_remote_code custom modeling_deepseek.py outside stock transformers" }
+frameworks.vllm         = { support = false, reason = "dropped from the standing grid (2026-10-24): too hard to run properly, llama.cpp is the reference" }
+frameworks.llamacpp     = { support = false, reason = "GGUF conversions of DeepSeek-V2-Lite-Chat are separate checkpoints not staged alongside the BF16 shards" }
 
 [[model]]
 id = "gpt-oss-20b"

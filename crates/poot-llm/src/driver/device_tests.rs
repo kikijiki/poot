@@ -1113,12 +1113,33 @@ const RECORDED: &[RecordedFamily] = &[
             8,
         ],
     },
+    // nemotron_h and Nemotron-3 MoE / latent MoE: tokens are the independent
+    // f64 reference's greedy decode (`nemotron_h::tests::the_fixture_generates_the_tokens_the_runner_recorded`,
+    // smallest top-two logit margins 1.9e-2, 1.2e-2, and 4.1e-2).
     RecordedFamily {
         family: "nemotron_h",
         prompt: &PROMPT,
         tied_head: false,
         tokens: [
-            28, 31, 1, 1, 1, 27, 2, 0, 36, 25, 22, 25, 28, 31, 1, 1, 1, 27, 32, 34, 31, 1, 25, 28,
+            30, 27, 29, 28, 22, 16, 19, 38, 37, 29, 32, 16, 35, 29, 31, 1, 25, 38, 36, 32, 35, 29,
+            14, 27,
+        ],
+    },
+    RecordedFamily {
+        family: "nemotron_h/nemotron_h_moe",
+        prompt: &PROMPT,
+        tied_head: false,
+        tokens: [
+            20, 39, 19, 38, 45, 8, 31, 30, 45, 11, 31, 41, 12, 9, 29, 36, 7, 33, 44, 26, 6, 13, 20,
+            6,
+        ],
+    },
+    RecordedFamily {
+        family: "nemotron_h/latent_moe",
+        prompt: &PROMPT,
+        tied_head: false,
+        tokens: [
+            5, 3, 5, 19, 5, 24, 5, 46, 42, 36, 24, 5, 24, 46, 8, 10, 46, 38, 31, 36, 19, 16, 19, 0,
         ],
     },
     // deepseek4 (POOT-568): tokens are the independent f64 reference's
@@ -1345,6 +1366,8 @@ recorded_family_rows! {
     "deepseek3" => recorded_deepseek3_tokens_wgpu, recorded_deepseek3_tokens_vulkan, recorded_deepseek3_tokens_rocm, recorded_deepseek3_tokens_ptx;
     "deepseek32" => recorded_deepseek32_tokens_wgpu, recorded_deepseek32_tokens_vulkan, recorded_deepseek32_tokens_rocm, recorded_deepseek32_tokens_ptx;
     "nemotron_h" => recorded_nemotron_h_tokens_wgpu, recorded_nemotron_h_tokens_vulkan, recorded_nemotron_h_tokens_rocm, recorded_nemotron_h_tokens_ptx;
+    "nemotron_h/nemotron_h_moe" => recorded_nemotron_h_moe_tokens_wgpu, recorded_nemotron_h_moe_tokens_vulkan, recorded_nemotron_h_moe_tokens_rocm, recorded_nemotron_h_moe_tokens_ptx;
+    "nemotron_h/latent_moe" => recorded_nemotron_h_latent_moe_tokens_wgpu, recorded_nemotron_h_latent_moe_tokens_vulkan, recorded_nemotron_h_latent_moe_tokens_rocm, recorded_nemotron_h_latent_moe_tokens_ptx;
     "deepseek4" => recorded_deepseek4_tokens_wgpu, recorded_deepseek4_tokens_vulkan, recorded_deepseek4_tokens_rocm, recorded_deepseek4_tokens_ptx;
     "qwen3next" => recorded_qwen3next_tokens_wgpu, recorded_qwen3next_tokens_vulkan, recorded_qwen3next_tokens_rocm, recorded_qwen3next_tokens_ptx;
     "qwen4exp" => recorded_qwen4exp_tokens_wgpu, recorded_qwen4exp_tokens_vulkan, recorded_qwen4exp_tokens_rocm, recorded_qwen4exp_tokens_ptx;
@@ -4186,9 +4209,9 @@ fn mixed_step_nemotron_h(choice: BackendChoice) {
         choice,
         "nemotron_h",
         &[
-            vec![22, 27, 8, 38, 26, 41, 37, 26, 10, 33, 19, 22],
-            vec![10, 47, 8, 47, 8, 36, 45, 27, 33, 8, 33, 17],
-            vec![2, 29, 11, 20, 11, 38, 41, 20, 30, 27, 27, 36],
+            vec![22, 20, 38, 26, 37, 38, 36, 32, 41, 42, 26, 32],
+            vec![1, 32, 44, 32, 28, 28, 22, 32, 23, 26, 40, 37],
+            vec![32, 29, 20, 20, 27, 22, 32, 29, 41, 11, 22, 22],
         ],
     );
 }

@@ -45,14 +45,24 @@ pub enum GateUpForm {
     FusedInterleaved,
 }
 
+/// Which feed-forward nonlinearity an expert block applies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ExpertAct {
+    /// A three-projection gated block (`gate` and `up` combined by [`Glu`], then `down`).
+    Glu(Glu),
+    /// A two-projection non-gated squared-ReLU block (`down(relu(up(x))^2)`, Nemotron-H MoE).
+    Relu2,
+}
+
 /// Checked MoE parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MoeParams {
     family: FamilyKey,
     router: RouterParams,
     width: usize,
+    latent: Option<usize>,
     inter: usize,
-    glu: Glu,
+    act: ExpertAct,
     orientation: Orientation,
     gate_up: GateUpForm,
     expert_bias: bool,
@@ -84,8 +94,9 @@ impl MoeParams {
             family,
             router: RouterParams::new(experts, top_k, kind).map_err(as_config)?,
             width,
+            latent: None,
             inter,
-            glu: Glu::Silu,
+            act: ExpertAct::Glu(Glu::Silu),
             orientation: Orientation::OutIn,
             gate_up: GateUpForm::Split,
             expert_bias: false,
@@ -94,8 +105,25 @@ impl MoeParams {
         })
     }
 
+    /// Project the routed-expert branch through a `latent` bottleneck (`[latent, width]` before the
+    /// routed experts and `[width, latent]` after their weighted sum), keeping the router and any
+    /// shared expert on the full `width` (Nemotron-3 Super's latent MoE).
+    pub fn with_latent(self, latent: usize) -> Result<Self, ParamError> {
+        if latent == 0 {
+            return Err(ParamError::new(
+                "moe_latent_size",
+                crate::model::ConfigReason::Zero,
+            ));
+        }
+        Ok(Self {
+            latent: Some(latent),
+            ..self
+        })
+    }
+
     /// An always-active shared expert of `inter` hidden units (the shared experts of DeepSeek
-    /// combined into one gated FFN), added to every token's routed output with no gate.
+    /// combined into one gated FFN, or Nemotron-H's shared `relu2` MLP), added to every token's
+    /// routed output with no gate.
     pub fn with_shared(self, inter: usize) -> Result<Self, ParamError> {
         if inter == 0 {
             return Err(ParamError::new(
@@ -140,9 +168,27 @@ impl MoeParams {
         })
     }
 
-    /// The expert activation (the default is SwiGLU).
+    /// The gated expert activation (the default is SwiGLU).
     pub fn with_glu(self, glu: Glu) -> Self {
-        Self { glu, ..self }
+        Self {
+            act: ExpertAct::Glu(glu),
+            ..self
+        }
+    }
+
+    /// Two-projection non-gated squared-ReLU (`down(relu(up(x))^2)`) routed and shared experts
+    /// (Nemotron-H MoE). Refused when combined with a fused gate-and-up storage layout.
+    pub fn with_relu2(self) -> Result<Self, ParamError> {
+        if self.gate_up != GateUpForm::Split {
+            return Err(ParamError::new(
+                "mlp_hidden_act",
+                crate::model::ConfigReason::Unsupported,
+            ));
+        }
+        Ok(Self {
+            act: ExpertAct::Relu2,
+            ..self
+        })
     }
 
     /// Dense expert stacks stored `[experts, K, out]`.
@@ -200,6 +246,21 @@ impl MoeParams {
     /// How many experts each token selects.
     pub fn top_k(&self) -> usize {
         self.router.top_k()
+    }
+
+    /// The optional latent bottleneck dimension of the routed experts.
+    pub fn latent(&self) -> Option<usize> {
+        self.latent
+    }
+
+    /// Whether the block carries an always-active shared expert.
+    pub fn has_shared(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    /// Input and output width of each routed expert (`latent` when set, else `width`).
+    fn expert_width(&self) -> usize {
+        self.latent.unwrap_or(self.width)
     }
 
     /// Output units of the gate-and-up projection when it is one tensor.
@@ -315,19 +376,28 @@ fn expert_rows(b: &Builder, bias: &Weight, ids: Traced, out: usize) -> Result<Tr
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum GateUp {
+enum ExpertInputs {
     Split {
         gate: ExpertProjection,
         up: ExpertProjection,
     },
     Fused(ExpertProjection),
+    PlainUp(ExpertProjection),
 }
 
-/// The shared expert's gate and up `[inter, width]` and down `[width, inter]` projections, and its
-/// scalar gate when the parameters have one.
+/// Optional latent bottleneck projections around the routed experts (`[latent, width]` down and
+/// `[width, latent]` up).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LatentProj {
+    down: Weight,
+    up: Weight,
+}
+
+/// The shared expert's optional gate (`None` for non-gated `relu2`), up `[inter, width]` and down
+/// `[width, inter]` projections, and its scalar gate when the parameters have one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SharedExpert {
-    gate: Weight,
+    gate: Option<Weight>,
     up: Weight,
     down: Weight,
     /// The gate's one row over the width: `[1, width]` as `nn.Linear(width, 1)` stores it, or
@@ -335,11 +405,12 @@ struct SharedExpert {
     scalar: Option<Weight>,
 }
 
-/// A layer's router and expert projections, and its shared expert when the parameters have one.
+/// A layer's router and expert projections, optional latent bottleneck, and optional shared expert.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MoeWeights {
     router: RouterWeights,
-    gate_up: GateUp,
+    latent: Option<LatentProj>,
+    inputs: ExpertInputs,
     down: ExpertProjection,
     shared: Option<SharedExpert>,
 }
@@ -350,18 +421,38 @@ impl MoeWeights {
         &self.router
     }
 
-    /// Resolves layer `layer`'s router, expert projections and shared expert from `map` and checks
-    /// each shape against `p`; a missing or mis-shaped tensor is a typed [`WeightError`].
+    /// Resolves layer `layer`'s router, optional latent bottleneck, expert projections and shared
+    /// expert from `map` and checks each shape against `p`; a missing or mis-shaped tensor is a
+    /// typed [`WeightError`].
     pub fn new(map: &WeightMap, layer: usize, p: &MoeParams) -> Result<Self, WeightError> {
-        let (width, inter) = (p.width, p.inter);
+        let (width, expert_width, inter) = (p.width, p.expert_width(), p.inter);
         let projection = |proj, out, k| ExpertProjection::new(map, layer, proj, p, out, k);
-        let gate_up = match p.gate_up {
-            GateUpForm::Split => GateUp::Split {
-                gate: projection(ExpertProj::Gate, inter, width)?,
-                up: projection(ExpertProj::Up, inter, width)?,
+        let latent = p
+            .latent
+            .map(|latent| {
+                let w = |role, shape: [usize; 2]| {
+                    Weight::new(map, WeightId::layer(layer, WeightRole::Moe(role)), &shape)
+                };
+                Ok::<_, WeightError>(LatentProj {
+                    down: w(MoeRole::LatentDown, [latent, width])?,
+                    up: w(MoeRole::LatentUp, [width, latent])?,
+                })
+            })
+            .transpose()?;
+        let inputs = match (p.act, p.gate_up) {
+            (ExpertAct::Relu2, GateUpForm::Split) => {
+                ExpertInputs::PlainUp(projection(ExpertProj::Up, inter, expert_width)?)
+            }
+            (ExpertAct::Relu2, GateUpForm::FusedHalves | GateUpForm::FusedInterleaved) => {
+                // Unreachable through `with_relu2`; guard against `with_relu2` followed by `with_gate_up`.
+                ExpertInputs::PlainUp(projection(ExpertProj::Up, inter, expert_width)?)
+            }
+            (ExpertAct::Glu(_), GateUpForm::Split) => ExpertInputs::Split {
+                gate: projection(ExpertProj::Gate, inter, expert_width)?,
+                up: projection(ExpertProj::Up, inter, expert_width)?,
             },
-            GateUpForm::FusedHalves | GateUpForm::FusedInterleaved => {
-                GateUp::Fused(projection(ExpertProj::GateUp, p.fused_out(), width)?)
+            (ExpertAct::Glu(_), GateUpForm::FusedHalves | GateUpForm::FusedInterleaved) => {
+                ExpertInputs::Fused(projection(ExpertProj::GateUp, p.fused_out(), expert_width)?)
             }
         };
         let shared = p
@@ -374,6 +465,10 @@ impl MoeWeights {
                         &shape,
                     )
                 };
+                let gate = match p.act {
+                    ExpertAct::Glu(_) => Some(w(ExpertProj::Gate, [shared_inter, width])?),
+                    ExpertAct::Relu2 => None,
+                };
                 let scalar = p
                     .shared_gate
                     .then(|| {
@@ -383,7 +478,7 @@ impl MoeWeights {
                     })
                     .transpose()?;
                 Ok::<_, WeightError>(SharedExpert {
-                    gate: w(ExpertProj::Gate, [shared_inter, width])?,
+                    gate,
                     up: w(ExpertProj::Up, [shared_inter, width])?,
                     down: w(ExpertProj::Down, [width, shared_inter])?,
                     scalar,
@@ -392,8 +487,9 @@ impl MoeWeights {
             .transpose()?;
         Ok(Self {
             router: RouterWeights::new(map, layer, width, &p.router)?,
-            gate_up,
-            down: projection(ExpertProj::Down, width, inter)?,
+            latent,
+            inputs,
+            down: projection(ExpertProj::Down, expert_width, inter)?,
             shared,
         })
     }
@@ -456,29 +552,42 @@ fn experts_of(
     w: &MoeWeights,
     p: &MoeParams,
 ) -> Result<Traced, TraceError> {
-    let (width, tokens) = (p.width, b.aval(x)?.shape[0]);
+    let (width, expert_width, tokens) = (p.width, p.expert_width(), b.aval(x)?.shape[0]);
     let k = p.top_k();
     let rows = tokens * k;
+
+    let expert_x = match &w.latent {
+        Some(lat) => linear(b, x, &lat.down, None)?,
+        None => x,
+    };
 
     let routed_ids = b.reshape(routes.ids, vec![rows])?;
     // Row `t * k + r` is token `t` at its slot `r`.
     let token_rows = b.reshape(
         b.broadcast(
-            b.reshape(x, vec![tokens, 1, width])?,
-            vec![tokens, k, width],
+            b.reshape(expert_x, vec![tokens, 1, expert_width])?,
+            vec![tokens, k, expert_width],
         )?,
-        vec![rows, width],
+        vec![rows, expert_width],
     )?;
     // The rows stay in row order: grouping them by expert for a tiled contraction is the compiler's
     // (`group_expert_rows`, POOT-1451), which knows the target's tile.
     let (x_rows, ids) = (token_rows, routed_ids);
 
-    let (gate, up) = match &w.gate_up {
-        GateUp::Split { gate, up } => (gate.project(b, x_rows, ids)?, up.project(b, x_rows, ids)?),
-        GateUp::Fused(both) => {
+    let hidden = match (&w.inputs, p.act) {
+        (ExpertInputs::PlainUp(up), ExpertAct::Relu2) => {
+            super::ffn::relu2(b, up.project(b, x_rows, ids)?)?
+        }
+        (ExpertInputs::Split { gate, up }, ExpertAct::Glu(glu_kind)) => glu(
+            b,
+            gate.project(b, x_rows, ids)?,
+            up.project(b, x_rows, ids)?,
+            &glu_kind,
+        )?,
+        (ExpertInputs::Fused(both), ExpertAct::Glu(glu_kind)) => {
             let fused = both.project(b, x_rows, ids)?;
             let inter = p.inter;
-            match p.gate_up {
+            let (gate, up) = match p.gate_up {
                 GateUpForm::FusedInterleaved => {
                     let pairs = b.reshape(fused, vec![rows, inter, 2])?;
                     let part = |i| {
@@ -492,10 +601,11 @@ fn experts_of(
                     b.slice(fused, 1, 0, inter)?,
                     b.slice(fused, 1, inter, 2 * inter)?,
                 ),
-            }
+            };
+            glu(b, gate, up, &glu_kind)?
         }
+        _ => unreachable!("MoeWeights::new pairs ExpertInputs with ExpertAct"),
     };
-    let hidden = glu(b, gate, up, &p.glu)?;
     let out = w.down.project(b, hidden, ids)?;
 
     // Weight each row, then sum each token's `k` rows on the slot axis.
@@ -504,13 +614,23 @@ fn experts_of(
         out,
         b.reshape(routes.weights, vec![rows, 1])?,
     )?;
-    let per_token = b.reshape(weighted, vec![tokens, k, width])?;
-    let y = b.reshape(b.reduce(RedOp::Sum, per_token, 1, false)?, shape.clone())?;
+    let per_token = b.reshape(weighted, vec![tokens, k, expert_width])?;
+    let summed = b.reduce(RedOp::Sum, per_token, 1, false)?;
+    let y = match &w.latent {
+        Some(lat) => b.reshape(linear(b, summed, &lat.up, None)?, shape.clone())?,
+        None => b.reshape(summed, shape.clone())?,
+    };
     match &w.shared {
         Some(shared) => {
-            let gate = linear(b, x, &shared.gate, None)?;
             let up = linear(b, x, &shared.up, None)?;
-            let out = linear(b, glu(b, gate, up, &p.glu)?, &shared.down, None)?;
+            let hidden = match (&shared.gate, p.act) {
+                (Some(gate), ExpertAct::Glu(glu_kind)) => {
+                    glu(b, linear(b, x, gate, None)?, up, &glu_kind)?
+                }
+                (None, ExpertAct::Relu2) => super::ffn::relu2(b, up)?,
+                _ => unreachable!("MoeWeights::new pairs SharedExpert::gate with ExpertAct"),
+            };
+            let out = linear(b, hidden, &shared.down, None)?;
             let out = match &shared.scalar {
                 Some(scalar) => {
                     let row = b.reshape(scalar.declare_f32(b)?, vec![1, width])?;
@@ -842,6 +962,223 @@ mod tests {
             ("moe_intermediate_size", crate::model::ConfigReason::Zero)
         );
         assert!(MoeParams::new(FAMILY, WIDTH, INTER, 4, 4, kind).is_ok());
+        assert_eq!(
+            MoeParams::new(FAMILY, WIDTH, INTER, 4, 2, kind)
+                .unwrap()
+                .with_latent(0),
+            Err(ParamError::new(
+                "moe_latent_size",
+                crate::model::ConfigReason::Zero
+            ))
+        );
+        assert_eq!(
+            MoeParams::new(FAMILY, WIDTH, INTER, 4, 2, kind)
+                .unwrap()
+                .with_gate_up(GateUpForm::FusedHalves)
+                .with_relu2(),
+            Err(ParamError::new(
+                "mlp_hidden_act",
+                crate::model::ConfigReason::Unsupported
+            ))
+        );
+    }
+
+    /// Nemotron-3 latent MoE (`with_relu2`, `with_latent`, shared `relu2`
+    /// expert, and `SigmoidBiasedTopK` router with selection bias, group limit and routed scale)
+    /// matches an independent f64 reference across prefill and decode over dense `[E, out, K]` and
+    /// packed Q8_0 per-expert stacks, and perturbing every weight changes the output.
+    #[test]
+    fn latent_relu2_moe_with_sigmoid_router_and_shared_expert_matches_f64_reference() {
+        use crate::components::router::SigmoidTopK;
+
+        const W: usize = 64;
+        const LAT: usize = 32;
+        const INT: usize = 32;
+        const SH_INT: usize = 32;
+        const EXPS: usize = 4;
+        const GROUPS: usize = 2;
+        const KEEP_GROUPS: usize = 1;
+        const K: usize = 2;
+        const SCALE: f32 = 2.5;
+
+        let p = MoeParams::new(
+            FAMILY,
+            W,
+            INT,
+            EXPS,
+            K,
+            RouterKind::SigmoidBiasedTopK(SigmoidTopK::new()),
+        )
+        .unwrap()
+        .with_router_bias(RouterBias::SelectionOnly)
+        .unwrap()
+        .with_group_limit(GROUPS, KEEP_GROUPS)
+        .unwrap()
+        .with_routed_scale(SCALE)
+        .unwrap()
+        .with_relu2()
+        .unwrap()
+        .with_latent(LAT)
+        .unwrap()
+        .with_shared(SH_INT)
+        .unwrap();
+
+        let make_fx = |packed: bool| {
+            let mut fx = Fx::new(37);
+            fx.f32(id(MoeRole::Router), &[EXPS, W]);
+            fx.f32(id(MoeRole::RouterBias), &[EXPS]);
+            fx.bf16(id(MoeRole::LatentDown), &[LAT, W]);
+            fx.bf16(id(MoeRole::LatentUp), &[W, LAT]);
+            fx.bf16(id(MoeRole::Shared(ExpertProj::Up)), &[SH_INT, W]);
+            fx.bf16(id(MoeRole::Shared(ExpertProj::Down)), &[W, SH_INT]);
+            for (proj, out, k_in) in [(ExpertProj::Up, INT, LAT), (ExpertProj::Down, LAT, INT)] {
+                if packed {
+                    fx.packed_stack(
+                        id(MoeRole::Stack(proj)),
+                        (0..EXPS)
+                            .map(|e| {
+                                poot_quant::test_support::packed::random_payload(
+                                    WeightFormat::Q8_0,
+                                    [out, k_in],
+                                    300 * (proj as u64 + 1) + e as u64,
+                                )
+                            })
+                            .collect(),
+                    );
+                } else {
+                    fx.bf16(id(MoeRole::Stack(proj)), &[EXPS, out, k_in]);
+                }
+            }
+            fx
+        };
+
+        let eval_block = |fx: &Fx, tokens: usize, x: &[f32]| -> Vec<f32> {
+            let map = fx.map();
+            let w = MoeWeights::new(&map, 0, &p).unwrap();
+            let b = Builder::for_tests();
+            let step = Step::new(&b, step_shape(tokens, CAP, LogitRows::All)).unwrap();
+            let xs = b
+                .constant("x", TensorType::f32(vec![1, tokens, W]))
+                .unwrap();
+            let y = moe(&b, &step, 0, xs, None, &w, &p).unwrap();
+            let g = step.finish(b, y).unwrap();
+            let formats = poot_graph_plan::WeightFormats::from_weight_map(&map);
+            let g = poot_graph_plan::bind_packed_weights(&g, &formats).unwrap();
+            let zeros = vec![0; tokens];
+            let pos: Vec<i32> = (0..tokens as i32).collect();
+            fx.eval(
+                &g,
+                &[("x", x)],
+                &[(Slot::Token, &zeros), (Slot::Pos, &pos)],
+                &[],
+            )
+            .0
+        };
+
+        let ref_block = |fx: &Fx, x: &[f32]| -> Vec<f64> {
+            let vals = |role| fx.values(id(role));
+            let router = vals(MoeRole::Router);
+            let rbias = vals(MoeRole::RouterBias);
+            let lat_down = vals(MoeRole::LatentDown);
+            let lat_up = vals(MoeRole::LatentUp);
+            let sh_up = vals(MoeRole::Shared(ExpertProj::Up));
+            let sh_down = vals(MoeRole::Shared(ExpertProj::Down));
+            let exp_up = vals(MoeRole::Stack(ExpertProj::Up));
+            let exp_down = vals(MoeRole::Stack(ExpertProj::Down));
+            let matvec = |w: &[f32], v: &[f64], out: usize, k_in: usize| -> Vec<f64> {
+                (0..out)
+                    .map(|o| (0..k_in).map(|j| v[j] * f64::from(w[o * k_in + j])).sum())
+                    .collect()
+            };
+            let relu2 = |v: f64| {
+                let r = v.max(0.0);
+                r * r
+            };
+            let gsize = EXPS / GROUPS;
+            let mut out = Vec::new();
+            for tok in x.chunks(W) {
+                let v: Vec<f64> = tok.iter().map(|&t| f64::from(t)).collect();
+                let logits = matvec(&router, &v, EXPS, W);
+                let scores: Vec<f64> = logits.iter().map(|&l| 1.0 / (1.0 + (-l).exp())).collect();
+                let biased: Vec<f64> = scores
+                    .iter()
+                    .zip(&rbias)
+                    .map(|(&s, &b)| s + f64::from(b))
+                    .collect();
+                let gscores: Vec<f64> = (0..GROUPS)
+                    .map(|g| {
+                        let mut grp: Vec<f64> = biased[g * gsize..(g + 1) * gsize].to_vec();
+                        grp.sort_by(|a, b| b.total_cmp(a));
+                        grp[0] + grp[1]
+                    })
+                    .collect();
+                let mut gorder: Vec<usize> = (0..GROUPS).collect();
+                gorder.sort_by(|&a, &b| gscores[b].total_cmp(&gscores[a]).then(a.cmp(&b)));
+                let kept_groups = &gorder[..KEEP_GROUPS];
+                let mut eorder: Vec<usize> = (0..EXPS)
+                    .filter(|e| kept_groups.contains(&(e / gsize)))
+                    .collect();
+                eorder.sort_by(|&a, &b| biased[b].total_cmp(&biased[a]).then(a.cmp(&b)));
+                let chosen = &eorder[..K];
+                let denom: f64 = chosen.iter().map(|&e| scores[e]).sum();
+
+                let u_lat = matvec(&lat_down, &v, LAT, W);
+                let mut y_lat = vec![0.0f64; LAT];
+                for &e in chosen {
+                    let w_e = (scores[e] / denom) * f64::from(SCALE);
+                    let u_e = &exp_up[e * INT * LAT..(e + 1) * INT * LAT];
+                    let d_e = &exp_down[e * LAT * INT..(e + 1) * LAT * INT];
+                    let hid: Vec<f64> = matvec(u_e, &u_lat, INT, LAT)
+                        .into_iter()
+                        .map(relu2)
+                        .collect();
+                    for (acc, dv) in y_lat.iter_mut().zip(matvec(d_e, &hid, LAT, INT)) {
+                        *acc += w_e * dv;
+                    }
+                }
+                let mut y = matvec(&lat_up, &y_lat, W, LAT);
+                let sh_hid: Vec<f64> = matvec(&sh_up, &v, SH_INT, W)
+                    .into_iter()
+                    .map(relu2)
+                    .collect();
+                for (acc, sv) in y.iter_mut().zip(matvec(&sh_down, &sh_hid, W, SH_INT)) {
+                    *acc += sv;
+                }
+                out.extend(y);
+            }
+            out
+        };
+
+        let x: Vec<f32> = oracle::random(TOKENS * W, 19)
+            .into_iter()
+            .map(|v| 3.0 * v)
+            .collect();
+        for packed in [false, true] {
+            let fx = make_fx(packed);
+            let want = ref_block(&fx, &x);
+            let got = eval_block(&fx, TOKENS, &x);
+            oracle::assert_matches_f64(&got, &want, 1e-4);
+            for t in 0..TOKENS {
+                let one = &x[t * W..(t + 1) * W];
+                oracle::assert_matches_f64(&eval_block(&fx, 1, one), &ref_block(&fx, one), 1e-4);
+            }
+            if !packed {
+                for role in [
+                    MoeRole::Router,
+                    MoeRole::RouterBias,
+                    MoeRole::LatentDown,
+                    MoeRole::LatentUp,
+                    MoeRole::Stack(ExpertProj::Up),
+                    MoeRole::Stack(ExpertProj::Down),
+                    MoeRole::Shared(ExpertProj::Up),
+                    MoeRole::Shared(ExpertProj::Down),
+                ] {
+                    let mut perturbed = fx.clone();
+                    perturbed.perturb(id(role));
+                    oracle::assert_differs(&eval_block(&perturbed, TOKENS, &x), &got, id(role));
+                }
+            }
+        }
     }
 }
 
