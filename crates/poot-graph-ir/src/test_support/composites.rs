@@ -85,3 +85,23 @@ pub fn selected_attention(
         ],
     )
 }
+
+/// ONE paged `OpKind::SelectedAttention` equation over `q`, the `[S, Hkv, D]` `k` and `v` pools,
+/// `ids [B, 1, Lq, K]`, `pos [B, Lq]`, and block table `read [B, Lk / block]`.
+pub fn selected_attention_paged(
+    b: &Builder,
+    attrs: SelectedAttentionAttrs,
+    [q, k, v, ids, pos, read]: [Traced; 6],
+) -> Result<Traced, BuilderError> {
+    b.emit(
+        OpKind::SelectedAttention(attrs),
+        vec![
+            b.operand(q)?,
+            b.operand(k)?,
+            b.operand(v)?,
+            b.operand(ids)?,
+            b.operand(pos)?,
+            b.operand(read)?,
+        ],
+    )
+}

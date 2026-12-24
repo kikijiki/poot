@@ -1341,6 +1341,10 @@ pub(crate) fn run_passes(
             transform::fuse_row_rotary_sinks(g, caps)
         })?;
     }
+    pipeline.run(
+        "fold_unit_table_gathers",
+        transform::fold_unit_table_gathers,
+    )?;
     // POOT-1448: a value whose every reader narrows it is stored narrow, rounded once by the region that computes
     // it, on the final regions (after every fusion). It probes the planner before it commits each value, so its
     // graph is final: a value the target cannot store narrow stays f32, and nothing is reverted.

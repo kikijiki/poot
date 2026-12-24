@@ -765,8 +765,20 @@ impl Driver<Serving> {
         widths.sort_unstable();
         widths.dedup();
         let hidden = self.hidden_of(ModelRole::Mtp);
-        for &rows in shapes.rows {
+        for rows in self.settings.chunks.row_counts(shapes.rows) {
             for &width in &widths {
+                let logits = if width <= window {
+                    LogitRows::All
+                } else {
+                    LogitRows::Last
+                };
+                if !self
+                    .settings
+                    .chunks
+                    .prepares(rows, shapes.rows, width, logits)
+                {
+                    continue;
+                }
                 self.prepared(EntryKey {
                     chain: 0,
                     role: ModelRole::Mtp,
@@ -1057,38 +1069,68 @@ impl Driver<Serving> {
         let prefilled: Vec<usize> = (0..plans.len())
             .filter(|&i| plans[i].prefill && self.drafts_for(&serving.seqs[&rows[i].seq].inputs))
             .collect();
-        let Some(width) = prefilled.iter().map(|&i| plans[i].feed.len()).max() else {
+        let Some(max_width) = prefilled.iter().map(|&i| plans[i].feed.len()).max() else {
             return Ok(());
         };
-        let key = self.step_entry(
-            ModelRole::Draft,
-            prefilled.len(),
-            width,
-            (false, InputSet::EMPTY),
-            Some(EntrySuffix::GREEDY),
-            None,
-        )?;
-        let mut idle: Vec<Sampler> = prefilled.iter().map(|_| Sampler::greedy()).collect();
-        let mut lanes: Vec<Lane<'_>> = prefilled
-            .iter()
-            .zip(&mut idle)
-            .map(|(&i, sampler)| Lane {
-                seq: rows[i].seq,
-                sampler,
-            })
-            .collect();
-        let silent: Vec<RowPlan> = prefilled
-            .iter()
-            .map(|&i| RowPlan {
-                feed: plans[i].feed.clone(),
-                start: plans[i].start,
-                picks: 0,
-                prefill: true,
-                spec: None,
-                not_speculated: None,
-            })
-            .collect();
-        self.run_plans(&mut lanes, &silent, key)?;
+        let split_by_bucket = self.settings.chunks.bounds_rows(max_width, LogitRows::Last);
+        let groups: Vec<(usize, Vec<usize>)> = if split_by_bucket {
+            let mut by_width: Vec<(usize, Vec<usize>)> = Vec::new();
+            for &i in &prefilled {
+                let w = plans[i].feed.len();
+                match by_width.iter_mut().find(|(held, _)| *held == w) {
+                    Some((_, indices)) => indices.push(i),
+                    None => by_width.push((w, vec![i])),
+                }
+            }
+            by_width
+                .into_iter()
+                .flat_map(|(w, indices)| {
+                    let most = self.widest_role_bucket(
+                        ModelRole::Draft,
+                        ProgramRole::Step,
+                        w,
+                        LogitRows::Last,
+                    );
+                    indices
+                        .chunks(most)
+                        .map(|chunk| (w, chunk.to_vec()))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        } else {
+            vec![(max_width, prefilled.clone())]
+        };
+        for (width, group) in groups {
+            let key = self.step_entry(
+                ModelRole::Draft,
+                group.len(),
+                width,
+                (false, InputSet::EMPTY),
+                Some(EntrySuffix::GREEDY),
+                None,
+            )?;
+            let mut idle: Vec<Sampler> = group.iter().map(|_| Sampler::greedy()).collect();
+            let mut lanes: Vec<Lane<'_>> = group
+                .iter()
+                .zip(&mut idle)
+                .map(|(&i, sampler)| Lane {
+                    seq: rows[i].seq,
+                    sampler,
+                })
+                .collect();
+            let silent: Vec<RowPlan> = group
+                .iter()
+                .map(|&i| RowPlan {
+                    feed: plans[i].feed.clone(),
+                    start: plans[i].start,
+                    picks: 0,
+                    prefill: true,
+                    spec: None,
+                    not_speculated: None,
+                })
+                .collect();
+            self.run_plans(&mut lanes, &silent, key)?;
+        }
         for &i in &prefilled {
             if let Some(state) = self.speculation.seqs.get_mut(&rows[i].seq) {
                 state.valid = plans[i].start + plans[i].feed.len();
@@ -1296,29 +1338,33 @@ impl Driver<Serving> {
                 .iter()
                 .filter(|cover| cover.plan.feed.len() == width)
                 .collect();
-            let seqs: Vec<SeqId> = group.iter().map(|cover| cover.seq).collect();
-            let steps: Vec<RowPlan> = group
-                .iter()
-                .map(|cover| RowPlan {
-                    feed: cover.plan.feed.clone(),
-                    start: cover.plan.start,
-                    picks: cover.plan.picks,
-                    prefill: true,
-                    spec: None,
-                    not_speculated: None,
-                })
-                .collect();
-            let picked =
-                self.run_mtp(&seqs, &steps, width, group.iter().any(|cover| cover.decode))?;
-            for (cover, tokens) in group.iter().zip(picked) {
-                match (cover.next, tokens.first()) {
-                    (Some((len, last)), Some(&draft)) => {
-                        self.speculation
-                            .mtp
-                            .insert(cover.seq, MtpNext { len, last, draft });
-                    }
-                    _ => {
-                        self.speculation.mtp.remove(&cover.seq);
+            let most =
+                self.widest_role_bucket(ModelRole::Mtp, ProgramRole::Draft, width, LogitRows::Last);
+            for chunk in group.chunks(most) {
+                let seqs: Vec<SeqId> = chunk.iter().map(|cover| cover.seq).collect();
+                let steps: Vec<RowPlan> = chunk
+                    .iter()
+                    .map(|cover| RowPlan {
+                        feed: cover.plan.feed.clone(),
+                        start: cover.plan.start,
+                        picks: cover.plan.picks,
+                        prefill: true,
+                        spec: None,
+                        not_speculated: None,
+                    })
+                    .collect();
+                let picked =
+                    self.run_mtp(&seqs, &steps, width, chunk.iter().any(|cover| cover.decode))?;
+                for (cover, tokens) in chunk.iter().zip(picked) {
+                    match (cover.next, tokens.first()) {
+                        (Some((len, last)), Some(&draft)) => {
+                            self.speculation
+                                .mtp
+                                .insert(cover.seq, MtpNext { len, last, draft });
+                        }
+                        _ => {
+                            self.speculation.mtp.remove(&cover.seq);
+                        }
                     }
                 }
             }

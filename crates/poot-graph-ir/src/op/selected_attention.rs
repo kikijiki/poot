@@ -1,7 +1,7 @@
 //! The selected-attention attributes, layout and typing rule.
 
 use super::{
-    DType, DTypeClass, DTypeClassExt, OperandPrecision, ShapeError, TensorType, arity,
+    DType, DTypeClass, DTypeClassExt, KeyLayout, OperandPrecision, ShapeError, TensorType, arity,
     reject_quantized_activation, stored_kv_reads_as,
 };
 
@@ -18,6 +18,9 @@ pub struct SelectedAttentionAttrs {
     pub ratio: usize,
     /// The blocks each query reads: the width of the `ids` operand.
     pub k: usize,
+    /// How the key and value operands are laid out (`Single` dense `[B, Hkv, Lk, D]` or `Paged` `[S, Hkv, D]`
+    /// pools read through a trailing `[B, Lk / block]` I32 block-table operand).
+    pub key: KeyLayout,
     /// How Q, K, V and the probabilities enter the two products.
     pub precision: OperandPrecision,
 }
@@ -30,6 +33,7 @@ impl PartialEq for SelectedAttentionAttrs {
             && self.softcap.map(f32::to_bits) == other.softcap.map(f32::to_bits)
             && self.ratio == other.ratio
             && self.k == other.k
+            && self.key == other.key
             && self.precision == other.precision
     }
 }
@@ -43,6 +47,7 @@ impl std::hash::Hash for SelectedAttentionAttrs {
         self.softcap.map(f32::to_bits).hash(state);
         self.ratio.hash(state);
         self.k.hash(state);
+        self.key.hash(state);
         self.precision.hash(state);
     }
 }
@@ -65,9 +70,14 @@ pub struct SelectedAttentionLayout {
 }
 
 impl SelectedAttentionAttrs {
-    /// The layout `ins` (`[q, k, v, ids, pos]`) imply, or the typing error.
+    /// The layout `ins` (`[q, k, v, ids, pos]`, or `[q, k_pool, v_pool, ids, pos, read]` under
+    /// [`KeyLayout::Paged`]) imply, or the typing error.
     pub fn layout(&self, ins: &[TensorType]) -> Result<SelectedAttentionLayout, ShapeError> {
-        arity(ins, 5)?;
+        let expected_arity = match self.key {
+            KeyLayout::Single => 5,
+            KeyLayout::Paged { .. } | KeyLayout::Split { .. } => 6,
+        };
+        arity(ins, expected_arity)?;
         reject_quantized_activation("SelectedAttention", self.precision)?;
         let (q, k, v, ids, pos) = (&ins[0], &ins[1], &ins[2], &ins[3], &ins[4]);
         if self.ratio == 0 || self.k == 0 {
@@ -114,36 +124,104 @@ impl SelectedAttentionAttrs {
             });
         }
         let hkv = hq / n_rep;
-        let Some(&lk) = k.shape.get(2) else {
-            return Err(ShapeError::AttentionOperand {
-                operand: "k",
-                expected: vec![batch, hkv, lq, dk],
-                actual: k.shape.clone(),
-            });
+        let (lk, dv) = match self.key {
+            KeyLayout::Paged { block } => {
+                let read = &ins[5];
+                if read.dtype != DType::I32 {
+                    return Err(ShapeError::AttentionDtype {
+                        operand: "read",
+                        expected: DType::I32,
+                        actual: read.dtype,
+                    });
+                }
+                let &[rows, blocks] = read.shape.as_slice() else {
+                    return Err(ShapeError::AttentionOperand {
+                        operand: "read",
+                        expected: vec![batch, 1],
+                        actual: read.shape.clone(),
+                    });
+                };
+                if rows != batch || blocks == 0 {
+                    return Err(ShapeError::AttentionOperand {
+                        operand: "read",
+                        expected: vec![batch, blocks.max(1)],
+                        actual: read.shape.clone(),
+                    });
+                }
+                let lk = blocks * block.get();
+                let Some(&slots) = k.shape.first() else {
+                    return Err(ShapeError::AttentionOperand {
+                        operand: "k",
+                        expected: vec![1, hkv, dk],
+                        actual: k.shape.clone(),
+                    });
+                };
+                let k_expected = [slots, hkv, dk];
+                if slots == 0 || k.shape != k_expected {
+                    return Err(ShapeError::AttentionOperand {
+                        operand: "k",
+                        expected: vec![slots.max(1), hkv, dk],
+                        actual: k.shape.clone(),
+                    });
+                }
+                let Some(&dv) = v.shape.get(2) else {
+                    return Err(ShapeError::AttentionOperand {
+                        operand: "v",
+                        expected: vec![slots, hkv, dk],
+                        actual: v.shape.clone(),
+                    });
+                };
+                let v_expected = [slots, hkv, dv];
+                if dv == 0 || v.shape != v_expected {
+                    return Err(ShapeError::AttentionOperand {
+                        operand: "v",
+                        expected: v_expected.to_vec(),
+                        actual: v.shape.clone(),
+                    });
+                }
+                (lk, dv)
+            }
+            KeyLayout::Single => {
+                let Some(&lk) = k.shape.get(2) else {
+                    return Err(ShapeError::AttentionOperand {
+                        operand: "k",
+                        expected: vec![batch, hkv, lq, dk],
+                        actual: k.shape.clone(),
+                    });
+                };
+                let k_expected = [batch, hkv, lk, dk];
+                if k.shape != k_expected {
+                    return Err(ShapeError::AttentionOperand {
+                        operand: "k",
+                        expected: k_expected.to_vec(),
+                        actual: k.shape.clone(),
+                    });
+                }
+                let Some(&dv) = v.shape.get(3) else {
+                    return Err(ShapeError::AttentionOperand {
+                        operand: "v",
+                        expected: vec![batch, hkv, lk, dk],
+                        actual: v.shape.clone(),
+                    });
+                };
+                let v_expected = [batch, hkv, lk, dv];
+                if dv == 0 || lk == 0 || v.shape != v_expected {
+                    return Err(ShapeError::AttentionOperand {
+                        operand: "v",
+                        expected: v_expected.to_vec(),
+                        actual: v.shape.clone(),
+                    });
+                }
+                (lk, dv)
+            }
+            KeyLayout::Split { .. } => {
+                return Err(ShapeError::AttentionOperand {
+                    operand: "k_shared",
+                    expected: vec![batch, hkv, lq, dk],
+                    actual: ins[5].shape.clone(),
+                });
+            }
         };
-        let k_expected = [batch, hkv, lk, dk];
-        if k.shape != k_expected {
-            return Err(ShapeError::AttentionOperand {
-                operand: "k",
-                expected: k_expected.to_vec(),
-                actual: k.shape.clone(),
-            });
-        }
-        let Some(&dv) = v.shape.get(3) else {
-            return Err(ShapeError::AttentionOperand {
-                operand: "v",
-                expected: vec![batch, hkv, lk, dk],
-                actual: v.shape.clone(),
-            });
-        };
-        let v_expected = [batch, hkv, lk, dv];
-        if dv == 0 || lk == 0 || v.shape != v_expected {
-            return Err(ShapeError::AttentionOperand {
-                operand: "v",
-                expected: v_expected.to_vec(),
-                actual: v.shape.clone(),
-            });
-        }
         let ids_expected = [batch, 1, lq, self.k];
         if ids.shape != ids_expected {
             return Err(ShapeError::AttentionOperand {

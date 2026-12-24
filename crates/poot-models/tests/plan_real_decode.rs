@@ -149,11 +149,11 @@ impl Dispatches {
     }
 }
 
-/// Dispatches per token of the same Qwen2.5-0.5B config traced over a paged KV pool: the contiguous decode's
-/// minus the one the in-place write does not need, plus the one gather of the step's rows of the block table
-/// (shared by every layer's attention). Before attention read the pools in place this was 96 more (one gather and
-/// one transpose per layer and per K and V).
-const QWEN2_0_5B_PAGED_DISPATCHES: usize = 151;
+/// Dispatches per token of the same Qwen2.5-0.5B config traced over a paged KV pool (`seqs = 1`):
+/// matches contiguous decode's 150 dispatches because attention reads the K/V pools in place (saving
+/// 96 pool gathers + transposes) and `fold_unit_table_gathers` (POOT-1796) folds the `[0, 1)` gather
+/// of `kv.table` directly into the unit-sequence block table.
+const QWEN2_0_5B_PAGED_DISPATCHES: usize = 150;
 
 /// Dispatches `program` runs per step: every planned equation but the free ones (an alias, a strided view, or a side-output projection).
 fn dispatches(program: &Program) -> usize {

@@ -50,6 +50,7 @@ mod slice_concat;
 pub(crate) mod stage_split;
 mod unbroadcast_indexed;
 mod unit_indexed_matmul;
+mod unit_table_gather;
 mod widen;
 
 /// `g` with its equations replaced by `eqns`, checked through the edit API: the one way a pass that
@@ -94,6 +95,7 @@ pub(crate) use stage_split::{
 };
 pub(crate) use unbroadcast_indexed::unbroadcast_indexed_activations;
 pub(crate) use unit_indexed_matmul::fold_unit_indexed_matmuls;
+pub(crate) use unit_table_gather::fold_unit_table_gathers;
 pub(crate) use widen::{fuse_index_casts, fuse_widening_casts};
 
 pub(crate) use {

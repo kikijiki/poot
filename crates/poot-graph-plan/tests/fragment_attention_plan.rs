@@ -563,6 +563,7 @@ fn selected_attention_graph(
                 softcap: None,
                 ratio,
                 k,
+                key: poot_graph_ir::KeyLayout::Single,
                 precision,
             }),
             [q, key, val, ids, pos]

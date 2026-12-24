@@ -150,6 +150,7 @@ fn expectations() -> Vec<(&'static str, Vec<Admits>)> {
         ("scan delta_rule", rigid(6)),
         ("scan ssd", rigid(7)),
         ("selected_attention", narrow_kv(5)),
+        ("selected_attention", narrow_kv(6)),
         ("block_top_k", rigid(2)),
         ("stable_rank masked=false", rigid(1)),
         ("stable_rank masked=true", rigid(2)),

@@ -352,6 +352,7 @@ fn a_request_refused_for_lack_of_kv_room_publishes_the_prefix_blocks_it_evicted(
                     rows: rows[0],
                     max_seq,
                 },
+                max_seq,
                 DraftPolicy::Off,
                 None,
                 None,

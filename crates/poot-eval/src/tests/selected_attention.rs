@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use poot_graph_ir::test_support::composites;
 use poot_graph_ir::test_support::selected_attention::{Case, cases, fill};
 use poot_graph_ir::{
-    Builder, Outputs, SelectedAttentionAttrs, ShapeError, TensorType, ValueId, ops,
+    Builder, KeyLayout, Outputs, SelectedAttentionAttrs, ShapeError, TensorType, ValueId, ops,
 };
 use poot_tensor::{DType, HostTensor};
 
@@ -27,6 +27,7 @@ fn attrs(case: &Case) -> SelectedAttentionAttrs {
         softcap: None,
         ratio: case.ratio,
         k: case.k,
+        key: KeyLayout::Single,
         precision: poot_graph_ir::OperandPrecision::Exact,
     }
 }
@@ -194,6 +195,7 @@ fn the_typing_rule_refuses_what_it_cannot_read() {
         softcap: None,
         ratio: 4,
         k: 3,
+        key: KeyLayout::Single,
         precision: poot_graph_ir::OperandPrecision::Exact,
     };
     let ok = [
@@ -320,4 +322,258 @@ fn the_definition_attends_over_the_selected_keys_at_depth_real_dims() {
 #[ignore = "minutes on the CPU oracle; run by name with --release: -E 'test(=the_definition_attends_over_the_selected_keys_at_32k_and_128k_real_dims)'"]
 fn the_definition_attends_over_the_selected_keys_at_32k_and_128k_real_dims() {
     assert_definition_at_depths(&[32_768, 131_072]);
+}
+
+/// POOT-1796 SC-002: 6-ary `OpKind::SelectedAttention` with `KeyLayout::Paged { block }` evaluates over
+/// `[pool_slots, Hkv, D]` (`F32` and `F16` KV pools) and `read: [B, Lk / block]` bit-for-bit equal to its
+/// `decompose` definition (`ops::paged_view` + `KeyLayout::Single`), leaving unreferenced pool blocks unread,
+/// and the typing rule refuses malformed `read` shapes/dtypes or non-divisible `Lk`.
+///
+/// Mutation: index `pool` linearly instead of via `read[b, pos / block] * block + (pos % block)` in
+/// `poot-eval` or `decompose`; the scrambled multi-batch output reads poisoned blocks and goes red.
+#[test]
+fn paged_selected_attention_matches_decomposed_paged_view_across_batches_and_f16_pools() {
+    use poot_graph_ir::decompose::decompose;
+    use poot_tensor::float::f32_to_f16;
+    use std::num::NonZeroUsize;
+
+    let (batch, hq, n_rep, lq, lk, d, ratio, k, block) = (2, 4, 2, 3, 16, 8, 4, 3, 4);
+    let block_nz = NonZeroUsize::new(block).unwrap();
+    let hkv = hq / n_rep;
+    let nb = lk / block;
+    let pool_blocks = 9;
+    let pool_slots = pool_blocks * block;
+    let read_table: Vec<i32> = vec![
+        5, 1, 7, 3, // batch 0
+        8, 0, 6, 2, // batch 1 (pool block 4 is unused and poisoned with NaN)
+    ];
+    let pos: Vec<i32> = vec![2, 9, 15, 3, 11, 14];
+    let ids: Vec<i32> = vec![
+        -1, -1, -1, // b0 q0 (pos 2): unfinished block 0 only
+        0, 1, -1, // b0 q1 (pos 9): blocks 0, 1 + tail block 2
+        0, 2, 3, // b0 q2 (pos 15): blocks 0, 2, 3
+        -1, -1, -1, // b1 q0 (pos 3): complete block 0 boundary, 0 selected -> exact 0
+        1, 2, -1, // b1 q1 (pos 11): blocks 1, 2
+        0, 1, 2, // b1 q2 (pos 14): blocks 0, 1, 2 + tail block 3
+    ];
+
+    let q_vals = fill(batch * hq * lq * d, 41);
+    let mut k_pool_f32 = fill(pool_slots * hkv * d, 42);
+    let mut v_pool_f32 = fill(pool_slots * hkv * d, 43);
+    let block_stride = block * hkv * d;
+    for ch in 0..block_stride {
+        k_pool_f32[4 * block_stride + ch] = f32::NAN;
+        v_pool_f32[4 * block_stride + ch] = f32::NAN;
+    }
+
+    let paged_attrs = SelectedAttentionAttrs {
+        n_rep,
+        scale: 1.0 / (d as f32).sqrt(),
+        softcap: None,
+        ratio,
+        k,
+        key: KeyLayout::Paged { block: block_nz },
+        precision: poot_graph_ir::OperandPrecision::Exact,
+    };
+
+    for kv_dtype in [DType::F32, DType::F16] {
+        let b = Builder::for_tests();
+        let q = b
+            .constant("q", TensorType::f32(vec![batch, hq, lq, d]))
+            .unwrap();
+        let k_in = b
+            .constant("k", TensorType::new(vec![pool_slots, hkv, d], kv_dtype))
+            .unwrap();
+        let v_in = b
+            .constant("v", TensorType::new(vec![pool_slots, hkv, d], kv_dtype))
+            .unwrap();
+        let ids_in = b
+            .constant("ids", TensorType::new(vec![batch, 1, lq, k], DType::I32))
+            .unwrap();
+        let pos_in = b
+            .constant("pos", TensorType::new(vec![batch, lq], DType::I32))
+            .unwrap();
+        let read_in = b
+            .constant("read", TensorType::new(vec![batch, nb], DType::I32))
+            .unwrap();
+        let out = composites::selected_attention_paged(
+            &b,
+            paged_attrs.clone(),
+            [q, k_in, v_in, ids_in, pos_in, read_in],
+        )
+        .unwrap();
+        let direct_graph = b.finish(Outputs::new(out)).unwrap();
+
+        let pb = Builder::for_tests();
+        let pq = pb
+            .constant("q", TensorType::f32(vec![batch, hq, lq, d]))
+            .unwrap();
+        let pk_in = pb
+            .constant("k", TensorType::new(vec![pool_slots, hkv, d], kv_dtype))
+            .unwrap();
+        let pv_in = pb
+            .constant("v", TensorType::new(vec![pool_slots, hkv, d], kv_dtype))
+            .unwrap();
+        let pids_in = pb
+            .constant("ids", TensorType::new(vec![batch, 1, lq, k], DType::I32))
+            .unwrap();
+        let ppos_in = pb
+            .constant("pos", TensorType::new(vec![batch, lq], DType::I32))
+            .unwrap();
+        let pread_in = pb
+            .constant("read", TensorType::new(vec![batch, nb], DType::I32))
+            .unwrap();
+        let pk_view = ops::paged_view(&pb, pk_in, pread_in, block_nz).unwrap();
+        let pv_view = ops::paged_view(&pb, pv_in, pread_in, block_nz).unwrap();
+        let pout = ops::selected_attention(
+            &pb,
+            ops::BlockSelectedAttention {
+                q: pq,
+                k: pk_view,
+                v: pv_view,
+                ids: pids_in,
+                pos: ppos_in,
+                n_rep,
+                scale: paged_attrs.scale,
+                softcap: paged_attrs.softcap,
+                ratio,
+                precision: paged_attrs.precision,
+            },
+        )
+        .unwrap();
+        let primitive_graph = pb.finish(Outputs::new(pout)).unwrap();
+
+        assert!(
+            decompose(
+                &poot_graph_ir::OpKind::SelectedAttention(paged_attrs.clone()),
+                &[
+                    TensorType::f32(vec![batch, hq, lq, d]),
+                    TensorType::new(vec![pool_slots, hkv, d], kv_dtype),
+                    TensorType::new(vec![pool_slots, hkv, d], kv_dtype),
+                    TensorType::new(vec![batch, 1, lq, k], DType::I32),
+                    TensorType::new(vec![batch, lq], DType::I32),
+                    TensorType::new(vec![batch, nb], DType::I32),
+                ],
+                poot_graph_ir::TraceLimits::for_tests(),
+            )
+            .unwrap()
+            .is_some()
+        );
+
+        let (k_val, v_val): (Value, Value) = if kv_dtype == DType::F32 {
+            (
+                HostTensor::f32(vec![pool_slots, hkv, d], k_pool_f32.clone()).into(),
+                HostTensor::f32(vec![pool_slots, hkv, d], v_pool_f32.clone()).into(),
+            )
+        } else {
+            let k_f16: Vec<u16> = k_pool_f32.iter().copied().map(f32_to_f16).collect();
+            let v_f16: Vec<u16> = v_pool_f32.iter().copied().map(f32_to_f16).collect();
+            (
+                HostTensor::f16(vec![pool_slots, hkv, d], k_f16).into(),
+                HostTensor::f16(vec![pool_slots, hkv, d], v_f16).into(),
+            )
+        };
+        let inputs: HashMap<ValueId, Value> = HashMap::from([
+            (
+                q.id(),
+                HostTensor::f32(vec![batch, hq, lq, d], q_vals.clone()).into(),
+            ),
+            (k_in.id(), k_val.clone()),
+            (v_in.id(), v_val.clone()),
+            (
+                ids_in.id(),
+                HostTensor::i32(vec![batch, 1, lq, k], ids.clone()).into(),
+            ),
+            (
+                pos_in.id(),
+                HostTensor::i32(vec![batch, lq], pos.clone()).into(),
+            ),
+            (
+                read_in.id(),
+                HostTensor::i32(vec![batch, nb], read_table.clone()).into(),
+            ),
+        ]);
+        let pinputs: HashMap<ValueId, Value> = HashMap::from([
+            (
+                pq.id(),
+                HostTensor::f32(vec![batch, hq, lq, d], q_vals.clone()).into(),
+            ),
+            (pk_in.id(), k_val),
+            (pv_in.id(), v_val),
+            (
+                pids_in.id(),
+                HostTensor::i32(vec![batch, 1, lq, k], ids.clone()).into(),
+            ),
+            (
+                ppos_in.id(),
+                HostTensor::i32(vec![batch, lq], pos.clone()).into(),
+            ),
+            (
+                pread_in.id(),
+                HostTensor::i32(vec![batch, nb], read_table.clone()).into(),
+            ),
+        ]);
+        let got = eval(&direct_graph, &inputs, EvalOptions::default())
+            .unwrap()
+            .output
+            .into_host()
+            .unwrap();
+        let want = eval(&primitive_graph, &pinputs, EvalOptions::default())
+            .unwrap()
+            .output
+            .into_host()
+            .unwrap();
+        for (i, (&g, &w)) in got
+            .as_f32()
+            .unwrap()
+            .iter()
+            .zip(want.as_f32().unwrap())
+            .enumerate()
+        {
+            assert!(
+                g.is_finite(),
+                "{kv_dtype:?} elem {i} read poisoned slot: {g}"
+            );
+            assert_eq!(
+                g.to_bits(),
+                w.to_bits(),
+                "{kv_dtype:?} elem {i}: direct {g} != decomposed {w}"
+            );
+        }
+    }
+
+    // Typing refusals on 6-ary KeyLayout::Paged.
+    let ok = [
+        TensorType::f32(vec![batch, hq, lq, d]),
+        TensorType::f32(vec![pool_slots, hkv, d]),
+        TensorType::f32(vec![pool_slots, hkv, d]),
+        TensorType::new(vec![batch, 1, lq, k], DType::I32),
+        TensorType::new(vec![batch, lq], DType::I32),
+        TensorType::new(vec![batch, nb], DType::I32),
+    ];
+    assert_eq!(paged_attrs.layout(&ok).unwrap().lk, lk);
+    let mut bad_read_dtype = ok.clone();
+    bad_read_dtype[5] = TensorType::f32(vec![batch, nb]);
+    assert!(matches!(
+        paged_attrs.layout(&bad_read_dtype).unwrap_err(),
+        ShapeError::AttentionDtype {
+            operand: "read",
+            ..
+        }
+    ));
+    let mut bad_read_rank = ok.clone();
+    bad_read_rank[5] = TensorType::new(vec![batch * nb], DType::I32);
+    assert!(matches!(
+        paged_attrs.layout(&bad_read_rank).unwrap_err(),
+        ShapeError::AttentionOperand {
+            operand: "read",
+            ..
+        }
+    ));
+    let mut rank4_pool = ok;
+    rank4_pool[1] = TensorType::f32(vec![batch, hkv, lk, d]);
+    assert!(matches!(
+        paged_attrs.layout(&rank4_pool).unwrap_err(),
+        ShapeError::AttentionOperand { operand: "k", .. }
+    ));
 }

@@ -210,7 +210,7 @@ fn block_keys(
     let span = touched * ratio;
     let ratio_i32 = ratio as i32;
 
-    let keys_state = step.blocked_state(
+    let keys_pool = step.blocked_pool(
         b,
         &format!("kv.l{layer}.index_blocks"),
         DType::F32,
@@ -218,7 +218,6 @@ fn block_keys(
         2,
         p.granule,
     )?;
-    let keys_in = keys_state.current();
     let tail_state = step.recurrent_state(
         b,
         &format!("kv.l{layer}.index_tail"),
@@ -264,7 +263,7 @@ fn block_keys(
 
     let emit_positions = step.emits_recurrent();
     let slots = if emit_positions { t } else { 1 };
-    let mut keys_out = Vec::with_capacity(rows);
+    let mut block_writes = Vec::with_capacity(rows);
     let mut tail_out: Vec<Vec<Traced>> = (0..slots).map(|_| Vec::with_capacity(rows)).collect();
     let mut tail_pos_out: Vec<Vec<Traced>> = if sectioned {
         (0..slots).map(|_| Vec::with_capacity(rows)).collect()
@@ -362,49 +361,7 @@ fn block_keys(
                 )?; // [1, 1, touched, dim]
                 (rotated, None)
             };
-        // The write is `touched` blocks long, so a step that ends at the capacity slides it left to stay
-        // in bounds; the blocks it then covers before `first_block` are copied unchanged.
-        let start = b.binary(
-            ElementwiseBinOp::Sub,
-            first_block,
-            b.binary_scalar(
-                ElementwiseBinOp::Max,
-                b.binary_scalar(
-                    ElementwiseBinOp::Sub,
-                    first_block,
-                    Scalar::I32((nb - touched) as i32),
-                )?,
-                Scalar::I32(0),
-            )?,
-        )?;
-        let blocks = b.binary(
-            ElementwiseBinOp::Add,
-            spread(b, start, touched)?,
-            touched_ids,
-        )?;
-        let ahead = b.binary(
-            ElementwiseBinOp::Sub,
-            blocks,
-            spread(b, first_block, touched)?,
-        )?;
-        let is_new = b.broadcast(
-            b.reshape(
-                b.binary_scalar(ElementwiseBinOp::Ge, ahead, Scalar::I32(0))?,
-                vec![1, 1, touched, 1],
-            )?,
-            vec![1, 1, touched, dim],
-        )?;
-        let cache = part(keys_in)?;
-        let written = b.select(
-            is_new,
-            b.gather(
-                block_k,
-                2,
-                b.binary_scalar(ElementwiseBinOp::Max, ahead, Scalar::I32(0))?,
-            )?,
-            b.gather(cache, 2, blocks)?,
-        )?;
-        keys_out.push(b.dynamic_update_slice_dyn(cache, written, start, 2)?);
+        block_writes.push((first_block, block_k));
 
         // Tail slot `j` takes the latest position of residue `j` below `last_idx + 1`, if the
         // prefix wrote one (`reached >= 0`: its key sits `reached` after the step's first); else
@@ -461,9 +418,8 @@ fn block_keys(
             b.concat(0, &parts)?
         })
     };
-    let keys_out = joined(keys_out)?;
     let tail_states: Vec<Traced> = tail_out.into_iter().map(joined).collect::<Result<_, _>>()?;
-    step.carry_blocked(b, keys_state, keys_out)?;
+    let keys_out = step.commit_blocked_blocks(b, keys_pool, touched, &block_writes)?;
     if emit_positions {
         step.carry_recurrent_positions(b, tail_state, &tail_states)?;
     } else {

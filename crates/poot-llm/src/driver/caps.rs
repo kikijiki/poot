@@ -546,26 +546,20 @@ impl Driver<Serving> {
         if self.speculation.draft.is_some() {
             // The draft's prompt pieces run unread and a proposal is one decode step: only that
             // step needs the logits head of a sampled row.
-            for &rows in shapes.rows {
+            for rows in self.settings.chunks.row_counts(shapes.rows) {
                 for &piece in pieces {
+                    let key = self.piece_key(piece);
+                    if !self
+                        .settings
+                        .chunks
+                        .prepares(rows, shapes.rows, key.0, key.1)
+                    {
+                        continue;
+                    }
                     let draft = ModelRole::Draft;
-                    self.prepare_entry(
-                        draft,
-                        kv,
-                        self.piece_key(piece),
-                        rows,
-                        EntrySuffix::GREEDY,
-                        None,
-                    )?;
+                    self.prepare_entry(draft, kv, key, rows, EntrySuffix::GREEDY, None)?;
                     if sampled && piece == Piece::Decode {
-                        self.prepare_entry(
-                            draft,
-                            kv,
-                            self.piece_key(piece),
-                            rows,
-                            EntrySuffix::Logits,
-                            None,
-                        )?;
+                        self.prepare_entry(draft, kv, key, rows, EntrySuffix::Logits, None)?;
                     }
                 }
             }

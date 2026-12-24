@@ -894,7 +894,11 @@ fn kv_caches(g: &Graph, channels: Option<DramChannels>) -> Vec<KvCache> {
                         {
                             readers.push(index);
                         }
-                        OpKind::SelectedAttention(_) if keys_or_values => readers.push(index),
+                        OpKind::SelectedAttention(attrs)
+                            if attrs.key == KeyLayout::Single && keys_or_values =>
+                        {
+                            readers.push(index);
+                        }
                         _ => blocker = blocker.or(Some(index)),
                     }
                 }

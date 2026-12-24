@@ -911,12 +911,24 @@ impl Driver<Serving> {
     /// The most rows a prepared target step entry of `tokens` tokens per row and `logits` holds, at least
     /// one: with none prepared the step is refused when its entry is looked up.
     fn widest_bucket(&self, tokens: usize, logits: LogitRows) -> usize {
+        self.widest_role_bucket(ModelRole::Target, ProgramRole::Step, tokens, logits)
+    }
+
+    /// The most rows a prepared `role`/`program` entry of `tokens` tokens per row and `logits` holds,
+    /// at least one.
+    pub(super) fn widest_role_bucket(
+        &self,
+        role: ModelRole,
+        program: ProgramRole,
+        tokens: usize,
+        logits: LogitRows,
+    ) -> usize {
         self.ledger
             .entries
             .keys()
             .filter(|key| {
-                key.role == ModelRole::Target
-                    && key.program == ProgramRole::Step
+                key.role == role
+                    && key.program == program
                     && key.chain == 0
                     && key.shape.kv == self.state.kv()
                     && key.shape.tokens.get() == tokens
@@ -955,10 +967,17 @@ impl Driver<Serving> {
         }
         // A width split runs the narrow group first: the rows that decode do not wait for a prompt piece.
         groups.sort_by_key(|group| self.row_runs_wide(&plans[group[0]]));
-        let groups: Vec<Vec<usize>> = groups
+        let mut groups: Vec<Vec<usize>> = groups
             .into_iter()
             .flat_map(|group| self.fit_row_buckets(group, plans))
             .collect();
+        groups.sort_by_key(|group| {
+            let first = &plans[group[0]];
+            (
+                self.row_runs_wide(first),
+                first.prefill && first.feed.len() > 1,
+            )
+        });
         let mut parts: Vec<Option<(Lane<'_>, RowPlan)>> =
             lanes.into_iter().zip(plans.drain(..)).map(Some).collect();
         let mut readbacks = Vec::with_capacity(groups.len());

@@ -222,6 +222,161 @@ fn the_kernel_attends_over_exactly_the_selected_blocks() {
         }
     }
     assert_matches_reference(&adversarial.label, &adversarial, 64, None);
+
+    // POOT-1796 SC-002: `KeyLayout::Paged { block }` in both `clustered` (`Streaming` and `SplitKv`)
+    // and `tiled` (`FragmentLayout::Opaque`, `F16` KV) reads the scattered `[pool_slots, Hkv, D]` pool
+    // via `read: [B, nb]` bit-for-bit identically to `KeyLayout::Single`, ignoring poisoned unused blocks.
+    {
+        let block = 8usize;
+        let nb = 4usize;
+        let lk = nb * block;
+        let paged_case = Case {
+            label: "paged_selected_attention_d64".into(),
+            batch: 2,
+            hq: 4,
+            n_rep: 2,
+            lq: 3,
+            lk,
+            d: 64,
+            ratio: 8,
+            k: 3,
+            pos: vec![5, 19, 31, 7, 22, 29],
+            ids: vec![
+                -1, -1, -1, // b0 q0: tail block 0
+                0, 1, -1, // b0 q1: blocks 0, 1 + tail block 2
+                0, 2, 3, // b0 q2: blocks 0, 2, 3
+                -1, -1, -1, // b1 q0: pos 7 complete block 0 boundary -> empty -> 0.0
+                1, 2, -1, // b1 q1: blocks 1, 2
+                0, 1, 2, // b1 q2: blocks 0, 1, 2 + tail block 3
+            ],
+        };
+        let [q, k_contig, v_contig] = paged_case.operands(61);
+        let hkv = paged_case.hkv();
+        let d = paged_case.d;
+        let pool_blocks = 9usize;
+        let pool_slots = pool_blocks * block;
+        let read_table: Vec<i32> = vec![5, 1, 7, 3, 8, 0, 6, 2]; // block 4 unused & poisoned
+        let mut k_pool = vec![f32::NAN; pool_slots * hkv * d];
+        let mut v_pool = vec![f32::NAN; pool_slots * hkv * d];
+        for b in 0..paged_case.batch {
+            for blk in 0..nb {
+                let phys_blk = read_table[b * nb + blk] as usize;
+                for off in 0..block {
+                    let pos_idx = blk * block + off;
+                    let phys_slot = phys_blk * block + off;
+                    for h in 0..hkv {
+                        let src = ((b * hkv + h) * lk + pos_idx) * d;
+                        let dst = (phys_slot * hkv + h) * d;
+                        k_pool[dst..dst + d].copy_from_slice(&k_contig[src..src + d]);
+                        v_pool[dst..dst + d].copy_from_slice(&v_contig[src..src + d]);
+                    }
+                }
+            }
+        }
+        let out_len = paged_case.batch * paged_case.hq * paged_case.lq * d;
+        for splits in [None, Some(3usize)] {
+            let mut case_for_run = paged_case.clone();
+            if splits.is_some() {
+                // Under SplitKv, every causal query has at least its own position selected.
+                case_for_run.ids[9] = 0;
+            }
+            let single_out = interpret(&case_for_run, 64, splits, &q, &k_contig, &v_contig);
+            let paged_spec = kg::AttentionSpec {
+                kv: kg::KvLane::F32,
+                batch: case_for_run.batch,
+                hq: case_for_run.hq,
+                n_rep: case_for_run.n_rep,
+                lq: case_for_run.lq,
+                lk,
+                dk: d,
+                dv: d,
+                key: poot_graph_ir::KeyLayout::Paged {
+                    block: NonZeroUsize::new(block).unwrap(),
+                },
+                score: kg::ScoreTransform::Scale {
+                    scale_bits: (1.0 / (d as f32).sqrt()).to_bits(),
+                },
+                mask: kg::MaskKind::Blocks {
+                    ratio: case_for_run.ratio,
+                    k: case_for_run.k,
+                },
+                bound: kg::KeyBound::Static,
+                sink: kg::AttentionSink::Absent,
+                schedule: match splits {
+                    None => kg::AttentionSchedule::Streaming {
+                        lanes: 64,
+                        walk: walk_for(d),
+                    },
+                    Some(s) => kg::AttentionSchedule::SplitKv {
+                        lanes: 64,
+                        splits: s,
+                        min_units: 1,
+                        walk: walk_for(d),
+                    },
+                },
+                precision: poot_graph_ir::OperandPrecision::Exact,
+            };
+            let generated = generate_request(&paged_spec);
+            let groups = [
+                generated.launch.grid[0] / 64,
+                generated.launch.grid[1],
+                generated.launch.grid[2],
+            ];
+            let paged_out = match splits {
+                None => {
+                    let mut bufs = vec![
+                        Buffer::from_f32s(&q),
+                        Buffer::from_f32s(&k_pool),
+                        Buffer::from_f32s(&v_pool),
+                        Buffer::from_i32s(&case_for_run.ids),
+                        Buffer::from_i32s(&case_for_run.pos),
+                        Buffer::from_i32s(&read_table),
+                        Buffer::from_f32s(&vec![f32::NAN; out_len]),
+                    ];
+                    run(&generated.body, groups, &mut bufs).unwrap();
+                    bufs[6].to_f32s().unwrap()
+                }
+                Some(_) => {
+                    let mut bufs = vec![
+                        Buffer::from_f32s(&q),
+                        Buffer::from_f32s(&k_pool),
+                        Buffer::from_f32s(&v_pool),
+                        Buffer::from_i32s(&case_for_run.ids),
+                        Buffer::from_i32s(&case_for_run.pos),
+                        Buffer::from_i32s(&read_table),
+                        Buffer::from_f32s(&vec![f32::NAN; paged_spec.partial_elems().unwrap()]),
+                    ];
+                    run(&generated.body, groups, &mut bufs).unwrap();
+                    let combine_spec = kg::AttentionCombineSpec::of(&paged_spec).unwrap();
+                    let combine = kg::generate(
+                        &kg::KernelRequest::AttentionCombine(combine_spec),
+                        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+                        &limits(),
+                    )
+                    .unwrap();
+                    let cgroups = [
+                        combine.launch.grid[0] / 64,
+                        combine.launch.grid[1],
+                        combine.launch.grid[2],
+                    ];
+                    let mut cbufs = vec![
+                        std::mem::replace(&mut bufs[6], Buffer::from_f32s(&[])),
+                        Buffer::from_f32s(&vec![f32::NAN; out_len]),
+                    ];
+                    run(&combine.body, cgroups, &mut cbufs).unwrap();
+                    cbufs[1].to_f32s().unwrap()
+                }
+            };
+            for (i, (&g, &w)) in paged_out.iter().zip(&single_out).enumerate() {
+                assert!(g.is_finite(), "paged splits={splits:?} elem {i} is NaN");
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "paged splits={splits:?} elem {i}: got {g}, single {w}"
+                );
+            }
+        }
+    }
 }
 
 /// A block of any size is walked a candidate at a time, however a step of clusters falls across it: blocks of
@@ -1522,6 +1677,103 @@ fn the_fragment_selected_attention_br_gt_1_matches_reference_in_interp() {
                     empty_q,
                 );
             }
+        }
+    }
+
+    // POOT-1796 SC-002: `AttentionSchedule::Tiled` (`FragmentLayout::Opaque`, `F16` KV) with
+    // `KeyLayout::Paged { block: 8 }` matches `KeyLayout::Single` bit for bit across multi-query
+    // `br = 2` tiles, ignoring poisoned unused pool blocks.
+    {
+        let block = 8usize;
+        let nb = 4usize;
+        let lk = nb * block;
+        let paged_case = Case {
+            label: "sc002_paged_tiled_d64".into(),
+            batch: 2,
+            hq: 8,
+            n_rep: 4,
+            lq: 3,
+            lk,
+            d: 64,
+            ratio: 8,
+            k: 3,
+            pos: vec![5, 19, 31, 7, 22, 29],
+            ids: vec![
+                -1, -1, -1, // b0 q0
+                0, 1, -1, // b0 q1
+                0, 2, 3, // b0 q2
+                -1, -1, -1, // b1 q0: empty
+                1, 2, -1, // b1 q1
+                0, 1, 2, // b1 q2
+            ],
+        };
+        let [q, k_contig, v_contig] = paged_case.operands(73);
+        let hkv = paged_case.hkv();
+        let d = paged_case.d;
+        let pool_slots = 9 * block;
+        let read_table: Vec<i32> = vec![5, 1, 7, 3, 8, 0, 6, 2]; // block 4 unused & poisoned
+        let mut k_pool = vec![f32::NAN; pool_slots * hkv * d];
+        let mut v_pool = vec![f32::NAN; pool_slots * hkv * d];
+        for b in 0..paged_case.batch {
+            for blk in 0..nb {
+                let phys_blk = read_table[b * nb + blk] as usize;
+                for off in 0..block {
+                    let pos_idx = blk * block + off;
+                    let phys_slot = phys_blk * block + off;
+                    for h in 0..hkv {
+                        let src = ((b * hkv + h) * lk + pos_idx) * d;
+                        let dst = (phys_slot * hkv + h) * d;
+                        k_pool[dst..dst + d].copy_from_slice(&k_contig[src..src + d]);
+                        v_pool[dst..dst + d].copy_from_slice(&v_contig[src..src + d]);
+                    }
+                }
+            }
+        }
+        let single_spec = fragment_selected_spec(
+            &paged_case,
+            2,
+            32,
+            64,
+            poot_target::FragmentLayout::Opaque,
+            kg::QOperand::Staged,
+            (64, 32),
+        );
+        let (_, single_out) = run_interp(&single_spec, &paged_case, &q, &k_contig, &v_contig);
+        let paged_spec = kg::AttentionSpec {
+            key: poot_graph_ir::KeyLayout::Paged {
+                block: NonZeroUsize::new(block).unwrap(),
+            },
+            ..single_spec
+        };
+        let generated = kg::generate(&kg::KernelRequest::Attention(paged_spec), &caps, &limits())
+            .expect("paged tiled selected attention generates");
+        generated.body.verify().expect("paged tiled body verifies");
+        let groups = [
+            generated.launch.grid[0] / 64,
+            generated.launch.grid[1],
+            generated.launch.grid[2],
+        ];
+        let mut bufs = vec![
+            Buffer::from_f32s(&q),
+            Buffer::from_halves(poot_kernel_ir::Ty::F16, &k_pool),
+            Buffer::from_halves(poot_kernel_ir::Ty::F16, &v_pool),
+            Buffer::from_i32s(&paged_case.ids),
+            Buffer::from_i32s(&paged_case.pos),
+            Buffer::from_i32s(&read_table),
+            Buffer::from_f32s(&vec![
+                f32::NAN;
+                paged_case.batch * paged_case.hq * paged_case.lq * d
+            ]),
+        ];
+        run(&generated.body, groups, &mut bufs).expect("paged tiled interp succeeds");
+        let paged_out = bufs[6].to_f32s().unwrap();
+        for (i, (&g, &w)) in paged_out.iter().zip(&single_out).enumerate() {
+            assert!(g.is_finite(), "paged tiled elem {i} is NaN");
+            assert_eq!(
+                g.to_bits(),
+                w.to_bits(),
+                "paged tiled elem {i}: got {g}, single {w}"
+            );
         }
     }
 }

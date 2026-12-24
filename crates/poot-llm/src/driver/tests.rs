@@ -276,7 +276,7 @@ impl Model for Tiny {
             }
             Variant::Blocked => {
                 let nb = shape.capacity.get() / 4;
-                let blocks = step.blocked_state(
+                let blocks = step.blocked_pool(
                     &b,
                     "toy.index_blocks",
                     DType::F32,
@@ -284,13 +284,26 @@ impl Model for Tiny {
                     2,
                     std::num::NonZeroU32::new(4).unwrap(),
                 )?;
-                let cur = blocks.current();
-                let spread = b.broadcast(
-                    b.reshape(b.slice(seed, 1, out - 1, out)?, vec![rows, 1, 1, 1])?,
-                    vec![rows, 1, nb, 4],
-                )?;
-                let next = b.binary(ElementwiseBinOp::Add, cur, spread)?;
-                step.carry_blocked(&b, blocks, next)?;
+                let mut writes = Vec::with_capacity(rows);
+                for row in 0..rows {
+                    let row_pos = b.reshape(
+                        b.slice(step.pos(), 0, row, row + 1)?,
+                        vec![shape.tokens.get()],
+                    )?;
+                    let first_pos = b.reshape(b.slice(row_pos, 0, 0, 1)?, Vec::new())?;
+                    let first_block = b.binary_scalar(
+                        ElementwiseBinOp::Shr,
+                        first_pos,
+                        poot_graph_ir::Scalar::I32(2),
+                    )?;
+                    let row_seed = b.slice(seed, 0, row, row + 1)?;
+                    let update = b.broadcast(
+                        b.reshape(b.slice(row_seed, 1, out - 1, out)?, vec![1, 1, 1, 1])?,
+                        vec![1, 1, 1, 4],
+                    )?;
+                    writes.push((first_block, update));
+                }
+                let _ = step.commit_blocked_blocks(&b, blocks, 1, &writes)?;
             }
         }
         let mut logits =

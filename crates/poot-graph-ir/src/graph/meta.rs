@@ -116,6 +116,15 @@ impl ValueMeta {
         )
     }
 
+    /// [`Self::boundary_input`] carrying an [`IndexRange`] proven on the uncut graph.
+    pub fn boundary_input_ranged(
+        aval: TensorType,
+        id: BoundaryId,
+        range: Option<IndexRange>,
+    ) -> Self {
+        Self::boundary_input(aval, id).with_range(range)
+    }
+
     /// A slot input keyed `key` and declared at `aval`: for a pass that turns a computed value into an input.
     ///
     /// # Errors

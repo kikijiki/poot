@@ -989,6 +989,7 @@ fn a_block_selected_cache_is_counted_at_its_selected_positions() {
             softcap: None,
             ratio: 4,
             k: 2,
+            key: poot_graph_ir::KeyLayout::Single,
             precision: poot_graph_ir::OperandPrecision::Exact,
         },
         [q, k, v, ids, pos],
@@ -1198,4 +1199,194 @@ fn read_traffic_counts_fused_indexed_contraction_at_active_experts_and_epilogue_
         indexed_staged.read_traffic().weight_bytes,
         2 * per_indexed_expert_bytes + 64
     );
+}
+
+/// POOT-1796 SC-002: `split_stages` preserves proven `IndexRange` facts across stage boundaries on
+/// `I32` tensors (such as a `kv.table` row gathered in stage 0 and read via `ops::paged_view` by
+/// block-selected attention in stage 1), enabling `form_selection` to lower stage 1 directly to
+/// 6-ary `OpKind::SelectedAttention` with `KeyLayout::Paged { block }`, zero `ops::paged_view`
+/// `Gather`/`Transpose` materialization copies, bit-exact oracle equivalence across stages, and
+/// accurate `selected_kv_bytes_per_position` read-traffic accounting.
+///
+/// Mutations:
+/// - Strip `IndexRange` on `ValueMeta::boundary_input_ranged` in `stage_split.rs`; the index-range
+///   proof refuses the stage-1 `SelectedAttention` `read` operand with `OutOfRange`.
+/// - Restrict `passes::selection::selected_attention` to `KeyLayout::Single`; stage 1 falls back to
+///   `ops::paged_view` `Gather` + `Transpose` equations and fails the `KeyLayout::Paged` assertion.
+#[test]
+fn stage_split_preserves_index_range_and_lowers_paged_selected_attention_in_later_stage() {
+    use poot_graph_ir::{IndexRange, KeyLayout, OpKind, OperandPrecision, ops};
+    use std::num::NonZeroUsize;
+
+    let (seqs, rows, hq, hkv, lq, lk, d, block, ratio, k) = (2, 1, 4, 2, 1, 32, 64, 16, 16, 2);
+    let nb = lk / block;
+    let pool_blocks = 6;
+    let pool_slots = pool_blocks * block;
+
+    let b = Builder::for_tests();
+    let seq_rows = b
+        .slot_named_ranged(
+            Slot::Activation,
+            "state_read",
+            TensorType::new(vec![rows], DType::I32),
+            IndexRange::below(seqs).unwrap(),
+        )
+        .unwrap();
+    let kv_table = b
+        .block_table_state(
+            "kv.table",
+            TensorType::new(vec![seqs, nb], DType::I32),
+            IndexRange::below(pool_blocks).unwrap(),
+        )
+        .unwrap();
+    let q_in = b
+        .slot(Slot::Activation, TensorType::f32(vec![rows, hq, lq, d]))
+        .unwrap();
+    let ids_in = b
+        .slot_named_ranged(
+            Slot::Activation,
+            "ids",
+            TensorType::new(vec![rows, 1, lq, k], DType::I32),
+            IndexRange::new(-1, (lk / ratio) as i64).unwrap(),
+        )
+        .unwrap();
+    let pos_in = b
+        .slot_ranged(
+            Slot::Pos,
+            TensorType::new(vec![rows, lq], DType::I32),
+            IndexRange::below(lk).unwrap(),
+        )
+        .unwrap();
+    let k_pool = b
+        .state_input(
+            "kv.l1.k",
+            TensorType::f32(vec![pool_slots, hkv, d]),
+            StateRole::Positional { axis: 0 },
+        )
+        .unwrap();
+    let v_pool = b
+        .state_input(
+            "kv.l1.v",
+            TensorType::f32(vec![pool_slots, hkv, d]),
+            StateRole::Positional { axis: 0 },
+        )
+        .unwrap();
+
+    let (table, w0, q_stage0);
+    {
+        let _s0 = b.layer_scope(0);
+        table = b.gather(kv_table, 0, seq_rows).unwrap();
+        w0 = b.constant("w0", TensorType::f32(vec![1, 1, 1, d])).unwrap();
+        q_stage0 = b.binary(ElementwiseBinOp::Add, q_in, w0).unwrap();
+    }
+    let out;
+    {
+        let _s1 = b.layer_scope(1);
+        let k_view = ops::paged_view(&b, k_pool, table, NonZeroUsize::new(block).unwrap()).unwrap();
+        let v_view = ops::paged_view(&b, v_pool, table, NonZeroUsize::new(block).unwrap()).unwrap();
+        out = ops::selected_attention(
+            &b,
+            ops::BlockSelectedAttention {
+                q: q_stage0,
+                k: k_view,
+                v: v_view,
+                ids: ids_in,
+                pos: pos_in,
+                n_rep: hq / hkv,
+                scale: 1.0 / (d as f32).sqrt(),
+                softcap: None,
+                ratio,
+                precision: OperandPrecision::Exact,
+            },
+        )
+        .unwrap();
+    }
+    let graph = b
+        .finish(poot_graph_ir::Outputs::new(out).with_state(&[
+            (kv_table, kv_table),
+            (k_pool, k_pool),
+            (v_pool, v_pool),
+        ]))
+        .unwrap();
+
+    let program = staged(&graph, pipeline(&[0]), &options());
+    assert_eq!(program.stages().count(), 2);
+    let (_, _, stage1) = program.stages().nth(1).unwrap();
+    let mut saw_paged_selected = false;
+    for eqn in stage1.graph().eqns() {
+        if let OpKind::SelectedAttention(attrs) = &eqn.op {
+            assert_eq!(
+                attrs.key,
+                KeyLayout::Paged {
+                    block: NonZeroUsize::new(block).unwrap()
+                }
+            );
+            assert_eq!(eqn.inputs.len(), 6);
+            saw_paged_selected = true;
+        }
+        assert!(
+            !matches!(eqn.op, OpKind::Gather { .. } | OpKind::Transpose { .. }),
+            "stage 1 must not materialize paged_view Gather/Transpose copies: {:?}",
+            eqn.op
+        );
+    }
+    assert!(
+        saw_paged_selected,
+        "stage 1 must lower to OpKind::SelectedAttention with KeyLayout::Paged"
+    );
+
+    // Read-traffic accounts for K + V at `(hkv * d * 4)` bytes per selected position per layer.
+    let traffic = program.read_traffic();
+    assert_eq!(
+        traffic.selected_kv_bytes_per_position,
+        2 * (hkv * d * 4) as u64
+    );
+
+    // Oracle check: staged execution equals uncut graph evaluation bit for bit.
+    let inputs: HashMap<ValueId, Value> = HashMap::from([
+        (
+            seq_rows.id(),
+            Value::from(HostTensor::i32(vec![rows], vec![1])),
+        ),
+        (
+            kv_table.id(),
+            Value::from(HostTensor::i32(vec![seqs, nb], vec![0, 1, 4, 2])),
+        ),
+        (
+            q_in.id(),
+            Value::from(HostTensor::f32(
+                vec![rows, hq, lq, d],
+                fill(rows * hq * lq * d, 77),
+            )),
+        ),
+        (
+            ids_in.id(),
+            Value::from(HostTensor::i32(vec![rows, 1, lq, k], vec![0, -1])),
+        ),
+        (
+            pos_in.id(),
+            Value::from(HostTensor::i32(vec![rows, lq], vec![21])),
+        ),
+        (
+            k_pool.id(),
+            Value::from(HostTensor::f32(
+                vec![pool_slots, hkv, d],
+                fill(pool_slots * hkv * d, 78),
+            )),
+        ),
+        (
+            v_pool.id(),
+            Value::from(HostTensor::f32(
+                vec![pool_slots, hkv, d],
+                fill(pool_slots * hkv * d, 79),
+            )),
+        ),
+        (
+            w0.id(),
+            Value::from(HostTensor::f32(vec![1, 1, 1, d], fill(d, 80))),
+        ),
+    ]);
+    let whole = uncut(&graph, &inputs);
+    let chained = chain(&graph, &stage_graphs(&program), &inputs, &mut |_, _| None);
+    assert_eq!(bits(&chained.output), bits(&whole.output));
 }

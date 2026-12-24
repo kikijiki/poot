@@ -741,12 +741,13 @@ fn ngram_ids(b: &Builder, step: &Step, layer: usize, p: &PleParams) -> Result<Tr
         .into_iter()
         .map(|parts| b.concat(0, &parts))
         .collect::<Result<_, _>>()?;
+    let out = b.concat(0, &ids)?;
     if emit_positions {
         step.carry_recurrent_positions(b, history, &states)?;
     } else {
         step.carry_recurrent(b, history, states[0])?;
     }
-    Ok(b.concat(0, &ids)?)
+    Ok(out)
 }
 
 /// The PLE layer's contribution to the multi-stream residual `x` (`[rows, tokens, streams *

@@ -22,7 +22,7 @@
 use std::cell::RefCell;
 
 use poot_graph_ir::{
-    Builder, BuilderError, ElementwiseBinOp, Graph, IndexRange, Outputs, Slot, StateRole,
+    Builder, BuilderError, ElementwiseBinOp, Graph, IndexRange, Outputs, Scalar, Slot, StateRole,
     TensorType, Traced, ValidationId, ops,
 };
 use poot_tensor::DType;
@@ -173,20 +173,16 @@ impl RecurrentState {
     }
 }
 
-/// One block-indexed per-sequence state a component continues ([`StateRole::Blocked`]): the carried
-/// pool (`[seqs, ..row_shape]` under [`KvLayout::Paged`], `[rows, ..row_shape]` under
-/// [`KvLayout::Contiguous`]) and the rows this step reads (`[rows, ..row_shape]`).
-#[derive(Clone, Copy, Debug)]
-pub struct BlockedState {
+/// One block-indexed per-sequence state pool ([`StateRole::Blocked`]) updated at block granularity
+/// by [`Step::commit_blocked_blocks`] without materializing a full-row read+copy+scatter under
+/// [`KvLayout::Paged`].
+#[derive(Clone, Debug)]
+pub struct BlockedPool {
     pool: Traced,
-    current: Traced,
-}
-
-impl BlockedState {
-    /// The state the step's rows continue from, `[rows, ..row_shape]`.
-    pub fn current(&self) -> Traced {
-        self.current
-    }
+    row_axis: usize,
+    outer_shape: Vec<usize>,
+    nb: usize,
+    inner_shape: Vec<usize>,
 }
 
 impl Step {
@@ -363,12 +359,10 @@ impl Step {
         Ok(state)
     }
 
-    /// The block-indexed state `name` ([`StateRole::Blocked`]), one `row_shape` row of `dtype` per
-    /// sequence with block entries along `axis` (of the full `[leading, ..row_shape]` value) at
-    /// `ratio` positions per block, as this step's rows continue it (`[rows, ..row_shape]`). Under a
-    /// paged layout the carried value is `[seqs, ..row_shape]`, gathered by `state_read` and written
-    /// back by [`Self::carry_blocked`] through `state_write`.
-    pub fn blocked_state(
+    /// Declare the block-indexed state pool `name` ([`StateRole::Blocked`]) for block-granularity
+    /// updates via [`Self::commit_blocked_blocks`]. `axis` names the block axis of the full
+    /// `[leading, ..row_shape]` state (`1 <= axis <= row_shape.len()`).
+    pub fn blocked_pool(
         &self,
         b: &Builder,
         name: &str,
@@ -376,32 +370,257 @@ impl Step {
         row_shape: &[usize],
         axis: u8,
         ratio: std::num::NonZeroU32,
-    ) -> Result<BlockedState, TraceError> {
-        let state = self.pooled_state(
-            b,
+    ) -> Result<BlockedPool, TraceError> {
+        let axis_idx = usize::from(axis);
+        assert!(
+            axis_idx >= 1 && axis_idx <= row_shape.len(),
+            "BlockedPool axis {axis} out of bounds for row_shape {row_shape:?}"
+        );
+        let row_axis = axis_idx - 1;
+        let leading = match self.shape.kv {
+            KvLayout::Contiguous => self.shape.rows.get(),
+            KvLayout::Paged { seqs, .. } => seqs.get(),
+        };
+        let mut shape = Vec::with_capacity(1 + row_shape.len());
+        shape.push(leading);
+        shape.extend_from_slice(row_shape);
+        let pool = b.state_input(
             name,
-            dtype,
-            row_shape,
+            TensorType::new(shape, dtype),
             StateRole::Blocked { axis, ratio },
         )?;
-        Ok(BlockedState {
-            pool: state.pool,
-            current: state.current,
+        Ok(BlockedPool {
+            pool,
+            row_axis,
+            outer_shape: row_shape[..row_axis].to_vec(),
+            nb: row_shape[row_axis],
+            inner_shape: row_shape[row_axis + 1..].to_vec(),
         })
     }
 
-    /// Carry `next` (`[rows, ..row_shape]`) as the new value of `state`'s sequence rows.
-    pub fn carry_blocked(
+    /// Apply each step row's touched-block window `(first_block, block_updates)` (`touched` blocks
+    /// along `state`'s block axis, `writes.len() == shape.rows`) to `state`, carry the updated pool,
+    /// and return this step's updated sequence rows `[rows, ..row_shape]`.
+    ///
+    /// Under [`KvLayout::Contiguous`], each row updates its contiguous `[1, ..row_shape]` slice via
+    /// `DynamicUpdateSlice` (sliding left at the capacity end and preserving blocks before
+    /// `first_block`). Under [`KvLayout::Paged`], only the `rows * outer * touched` blocks are
+    /// scattered in place into `[seqs * outer * nb, ..inner]` (mapping masked rows
+    /// `state_write[row] < 0` and out-of-range offsets `first_block + k >= nb` to `-1`).
+    pub fn commit_blocked_blocks(
         &self,
         b: &Builder,
-        state: BlockedState,
-        next: Traced,
-    ) -> Result<(), TraceError> {
-        self.commit_pooled(b, state.pool, next)
+        state: BlockedPool,
+        touched: usize,
+        writes: &[(Traced, Traced)],
+    ) -> Result<Traced, TraceError> {
+        let rows = self.shape.rows.get();
+        assert_eq!(
+            writes.len(),
+            rows,
+            "commit_blocked_blocks expects one (first_block, block_updates) pair per step row"
+        );
+        assert!(
+            touched >= 1 && touched <= state.nb,
+            "touched blocks {touched} must lie in 1..={}",
+            state.nb
+        );
+        let touched_ids = b.iota_i32(touched)?;
+        match self.shape.kv {
+            KvLayout::Contiguous => {
+                let block_axis = state.row_axis + 1;
+                let mut bcast_shape =
+                    Vec::with_capacity(2 + state.outer_shape.len() + state.inner_shape.len());
+                bcast_shape.push(1);
+                bcast_shape.extend_from_slice(&state.outer_shape);
+                bcast_shape.push(touched);
+                bcast_shape.extend_from_slice(&state.inner_shape);
+                let mut reshape_mask = vec![1usize; bcast_shape.len()];
+                reshape_mask[block_axis] = touched;
+
+                let mut parts = Vec::with_capacity(rows);
+                for (row, &(first_block, block_k)) in writes.iter().enumerate() {
+                    let cache = if rows == 1 {
+                        state.pool
+                    } else {
+                        b.slice(state.pool, 0, row, row + 1)?
+                    };
+                    let start = b.binary(
+                        ElementwiseBinOp::Sub,
+                        first_block,
+                        b.binary_scalar(
+                            ElementwiseBinOp::Max,
+                            b.binary_scalar(
+                                ElementwiseBinOp::Sub,
+                                first_block,
+                                Scalar::I32((state.nb - touched) as i32),
+                            )?,
+                            Scalar::I32(0),
+                        )?,
+                    )?;
+                    let start_wide = b.broadcast(b.reshape(start, vec![1])?, vec![touched])?;
+                    let first_wide =
+                        b.broadcast(b.reshape(first_block, vec![1])?, vec![touched])?;
+                    let blocks = b.binary(ElementwiseBinOp::Add, start_wide, touched_ids)?;
+                    let ahead = b.binary(ElementwiseBinOp::Sub, blocks, first_wide)?;
+                    let is_new = b.broadcast(
+                        b.reshape(
+                            b.binary_scalar(ElementwiseBinOp::Ge, ahead, Scalar::I32(0))?,
+                            reshape_mask.clone(),
+                        )?,
+                        bcast_shape.clone(),
+                    )?;
+                    let written = b.select(
+                        is_new,
+                        b.gather(
+                            block_k,
+                            block_axis,
+                            b.binary_scalar(ElementwiseBinOp::Max, ahead, Scalar::I32(0))?,
+                        )?,
+                        b.gather(cache, block_axis, blocks)?,
+                    )?;
+                    parts.push(b.dynamic_update_slice_dyn(cache, written, start, block_axis)?);
+                }
+                let next = if rows == 1 {
+                    parts[0]
+                } else {
+                    b.concat(0, &parts)?
+                };
+                self.carry(state.pool, next);
+                Ok(next)
+            }
+            KvLayout::Paged { seqs, .. } => {
+                let state_write = self.state_write(b, seqs.get())?;
+                let outer: usize = state.outer_shape.iter().product();
+                let nb_i32 = state.nb as i32;
+                let mut slot_parts = Vec::with_capacity(rows);
+                let mut upd_parts = Vec::with_capacity(rows);
+                let mut upd_row_shape = Vec::with_capacity(1 + state.inner_shape.len());
+                upd_row_shape.push(outer * touched);
+                upd_row_shape.extend_from_slice(&state.inner_shape);
+
+                for (row, &(first_block, block_k)) in writes.iter().enumerate() {
+                    let write_r = if rows == 1 {
+                        state_write
+                    } else {
+                        b.slice(state_write, 0, row, row + 1)?
+                    };
+                    let row_valid =
+                        b.binary_scalar(ElementwiseBinOp::Ge, write_r, Scalar::I32(0))?;
+                    let clamped_seq =
+                        b.binary_scalar(ElementwiseBinOp::Max, write_r, Scalar::I32(0))?;
+                    let first_wide =
+                        b.broadcast(b.reshape(first_block, vec![1])?, vec![touched])?;
+                    let targets = b.binary(ElementwiseBinOp::Add, first_wide, touched_ids)?;
+                    let ge_zero = b.binary_scalar(ElementwiseBinOp::Ge, targets, Scalar::I32(0))?;
+                    let past_end =
+                        b.binary_scalar(ElementwiseBinOp::Ge, targets, Scalar::I32(nb_i32))?;
+                    let in_bounds = b.binary(
+                        ElementwiseBinOp::Sub,
+                        ge_zero,
+                        b.binary(ElementwiseBinOp::Mul, ge_zero, past_end)?,
+                    )?;
+                    let clamped_target = b.binary(ElementwiseBinOp::Mul, targets, in_bounds)?;
+
+                    let (valid, raw_slot) = if outer == 1 {
+                        let valid = b.binary(
+                            ElementwiseBinOp::Mul,
+                            b.broadcast(row_valid, vec![touched])?,
+                            in_bounds,
+                        )?;
+                        let seq_base = b.broadcast(
+                            b.binary_scalar(
+                                ElementwiseBinOp::Mul,
+                                clamped_seq,
+                                Scalar::I32(nb_i32),
+                            )?,
+                            vec![touched],
+                        )?;
+                        let raw_slot = b.binary(ElementwiseBinOp::Add, seq_base, clamped_target)?;
+                        (valid, raw_slot)
+                    } else {
+                        let outer_ids = b.reshape(b.iota_i32(outer)?, vec![outer, 1])?;
+                        let seq_outer = b.binary(
+                            ElementwiseBinOp::Add,
+                            b.broadcast(
+                                b.reshape(
+                                    b.binary_scalar(
+                                        ElementwiseBinOp::Mul,
+                                        clamped_seq,
+                                        Scalar::I32(outer as i32),
+                                    )?,
+                                    vec![1, 1],
+                                )?,
+                                vec![outer, 1],
+                            )?,
+                            outer_ids,
+                        )?;
+                        let seq_base = b.broadcast(
+                            b.binary_scalar(ElementwiseBinOp::Mul, seq_outer, Scalar::I32(nb_i32))?,
+                            vec![outer, touched],
+                        )?;
+                        let raw_slot = b.reshape(
+                            b.binary(
+                                ElementwiseBinOp::Add,
+                                seq_base,
+                                b.broadcast(
+                                    b.reshape(clamped_target, vec![1, touched])?,
+                                    vec![outer, touched],
+                                )?,
+                            )?,
+                            vec![outer * touched],
+                        )?;
+                        let valid = b.reshape(
+                            b.binary(
+                                ElementwiseBinOp::Mul,
+                                b.broadcast(
+                                    b.reshape(row_valid, vec![1, 1])?,
+                                    vec![outer, touched],
+                                )?,
+                                b.broadcast(
+                                    b.reshape(in_bounds, vec![1, touched])?,
+                                    vec![outer, touched],
+                                )?,
+                            )?,
+                            vec![outer * touched],
+                        )?;
+                        (valid, raw_slot)
+                    };
+                    let slot_r = b.binary(
+                        ElementwiseBinOp::Add,
+                        b.binary(ElementwiseBinOp::Mul, valid, raw_slot)?,
+                        b.binary_scalar(ElementwiseBinOp::Sub, valid, Scalar::I32(1))?,
+                    )?;
+                    slot_parts.push(slot_r);
+                    upd_parts.push(b.reshape(block_k, upd_row_shape.clone())?);
+                }
+
+                let slots = if rows == 1 {
+                    slot_parts[0]
+                } else {
+                    b.concat(0, &slot_parts)?
+                };
+                let updates = if rows == 1 {
+                    upd_parts[0]
+                } else {
+                    b.concat(0, &upd_parts)?
+                };
+
+                let mut flat_pool_shape = Vec::with_capacity(1 + state.inner_shape.len());
+                flat_pool_shape.push(seqs.get() * outer * state.nb);
+                flat_pool_shape.extend_from_slice(&state.inner_shape);
+                let pool_shape = b.aval(state.pool)?.shape;
+                let updated_flat =
+                    b.scatter_update(b.reshape(state.pool, flat_pool_shape)?, updates, slots)?;
+                let updated_pool = b.reshape(updated_flat, pool_shape)?;
+                self.carry(state.pool, updated_pool);
+                Ok(b.gather(updated_pool, 0, self.state_read()?)?)
+            }
+        }
     }
 
-    /// The pooled per-sequence state `name` declared with `role`: [`Self::recurrent_state`],
-    /// [`Self::blocked_state`] and the hidden-state carry differ only in the role the value carries.
+    /// The pooled per-sequence state `name` declared with `role`: [`Self::recurrent_state`] and the
+    /// hidden-state carry differ only in the role the value carries.
     fn pooled_state(
         &self,
         b: &Builder,

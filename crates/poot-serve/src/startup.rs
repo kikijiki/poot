@@ -84,6 +84,7 @@ impl Transport {
 pub(crate) fn engine_args(config: &ServeConfig, draft: DraftPolicy) -> EngineArgs {
     EngineArgs::new(config.backend, draft)
         .with_shape(config.rows, config.max_seq)
+        .with_prefill_chunk(config.prefill_chunk)
         .with_placement(config.placement_spec())
         .with_decode_chain_steps(config.decode_chain_steps)
         .with_expert_pool(config.expert_pool)

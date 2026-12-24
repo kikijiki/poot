@@ -841,3 +841,183 @@ fn qwen3_4b_q4km_strix_halo_decode_curve_workspace_and_vram_stay_under_budget() 
         );
     }
 }
+
+/// POOT-1796 SC-002: `Qwen4-35B-A3B-UD-Q6_K_XL` staged paged decode (`capacity = 8832, rows = 1,
+/// seqs = 1, pool_slots = 8848`) across ROCm, PTX, Vulkan, and wgpu lowers all 10 full-attention
+/// layers in post-sync stages directly to 6-ary `OpKind::SelectedAttention` with
+/// `KeyLayout::Paged { block: 16 }`, emits zero `ops::paged_view` full-capacity KV `Gather` or
+/// `Transpose` copies (matching contiguous decode's transpose count), emits zero
+/// `DynamicUpdateSlice` equations on `StateRole::Blocked` `kv.l*.index_blocks`, and folds all
+/// `[0, 1)` unit-sequence state-table gathers (`gdn.l*.ssm`, `kv.l*.index_blocks`, `kv.l*.index_tail*`).
+///
+/// Mutations:
+/// - Strip `IndexRange` across `split_stages` or restrict `selection::selected_attention` to
+///   `KeyLayout::Single`; paged decode re-introduces 20 `[8832, 2, 256]` `Gather` + `Transpose`
+///   copies and `paged_selected == 10` goes red.
+/// - Disable `fold_unit_table_gathers`; 60 unit-sequence `Gather` dispatches reappear and the
+///   `unit_state_gathers` assertion goes red.
+#[test]
+fn qwen4_35b_a3b_q6_paged_decode_eliminates_paged_view_copies_and_unit_seq_gathers() {
+    use poot_graph_ir::{Atom, KeyLayout, OpKind};
+    use poot_models::model::KvLayout;
+
+    let (handle, set) = handle();
+    let index = set.index();
+    let model = Registry::builtin()
+        .unwrap()
+        .build(&RawConfig::Gguf(&index), handle.store())
+        .unwrap()
+        .model;
+    let formats = WeightFormats::from_weight_map(model.weights());
+
+    let capacity = NonZeroUsize::new(8832).unwrap();
+    let contig_traced = model
+        .trace(
+            &StepSpec::step(StepShape::new(
+                NonZeroUsize::MIN,
+                NonZeroUsize::MIN,
+                capacity,
+            )),
+            poot_graph_ir::TraceLimits::for_tests(),
+        )
+        .unwrap();
+    let contig_bound = poot_graph_plan::bind_packed_weights(&contig_traced, &formats).unwrap();
+
+    let paged_shape =
+        StepShape::new(NonZeroUsize::MIN, NonZeroUsize::MIN, capacity).with_kv(KvLayout::Paged {
+            pool_slots: NonZeroUsize::new(8848).unwrap(),
+            seqs: NonZeroUsize::MIN,
+        });
+    let paged_traced = model
+        .trace(
+            &StepSpec::step(paged_shape),
+            poot_graph_ir::TraceLimits::for_tests(),
+        )
+        .unwrap();
+    let paged_bound = poot_graph_plan::bind_packed_weights(&paged_traced, &formats).unwrap();
+
+    let compile_opts = CompileOptions::new(CompileLimits::STANDARD);
+
+    for (label, tset) in [
+        (
+            "ROCm-StrixHalo",
+            target_set(
+                Backend::AmdGcn(AmdArch::gfx1151()),
+                poot_test_util::device_caps::default_caps_for(Backend::AmdGcn(AmdArch::gfx1151())),
+                STRIX_HALO_96_GIB_BYTES,
+            ),
+        ),
+        (
+            "PTX-Sm120",
+            target_set(
+                Backend::Nvptx,
+                poot_test_util::device_caps::ptx_sm120(),
+                STRIX_HALO_96_GIB_BYTES,
+            ),
+        ),
+        (
+            "Vulkan-StrixHalo",
+            target_set(
+                Backend::SpirvVulkan,
+                poot_test_util::device_caps::vulkan_rdna3_igpu(),
+                STRIX_HALO_96_GIB_BYTES,
+            ),
+        ),
+        (
+            "wgpu-StrixHalo",
+            target_set(
+                Backend::SpirvVulkan,
+                poot_test_util::device_caps::wgpu_rdna3_igpu(),
+                STRIX_HALO_96_GIB_BYTES,
+            ),
+        ),
+    ] {
+        let target = tset.devices()[0].1;
+        let contig_prog =
+            poot_graph_plan::test_support::compile_single(&contig_bound, target, &compile_opts)
+                .unwrap_or_else(|e| {
+                    panic!("{label}: contiguous single-device compile failed: {e}")
+                });
+        let paged_prog =
+            poot_graph_plan::test_support::compile_single(&paged_bound, target, &compile_opts)
+                .unwrap_or_else(|e| panic!("{label}: paged single-device compile failed: {e}"));
+        assert!(
+            paged_prog.stages().count() >= 2,
+            "{label}: hosted w.l1.ple.table GatherRows must split stages before layers 1..39"
+        );
+
+        let contig_transposes: usize = contig_prog
+            .stages()
+            .map(|(_, _, s)| {
+                s.graph()
+                    .eqns()
+                    .iter()
+                    .filter(|e| matches!(e.op, OpKind::Transpose { .. }))
+                    .count()
+            })
+            .sum();
+
+        let mut paged_selected = 0usize;
+        let mut paged_transposes = 0usize;
+        let mut large_gathers = 0usize;
+        let mut dus_count = 0usize;
+        let mut unit_state_gathers = Vec::new();
+        for (_, _, stage) in paged_prog.stages() {
+            let g = stage.graph();
+            for eqn in g.eqns() {
+                match &eqn.op {
+                    OpKind::SelectedAttention(attrs) => {
+                        assert_eq!(
+                            attrs.key,
+                            KeyLayout::Paged {
+                                block: NonZeroUsize::new(16).unwrap()
+                            },
+                            "{label}: SelectedAttention must use KeyLayout::Paged"
+                        );
+                        paged_selected += 1;
+                    }
+                    OpKind::Transpose { .. } => {
+                        paged_transposes += 1;
+                    }
+                    OpKind::DynamicUpdateSlice { .. } => {
+                        dus_count += 1;
+                    }
+                    OpKind::Gather { axis: 0 } => {
+                        if g.aval(eqn.out).numel() >= (1 << 18) {
+                            large_gathers += 1;
+                        }
+                        if let Some(Atom::Value(table_id)) = eqn.inputs.first()
+                            && let Some(name) = g.meta(*table_id).name()
+                            && (name.ends_with(".ssm")
+                                || name.contains(".index_blocks")
+                                || name.contains(".index_tail"))
+                        {
+                            unit_state_gathers.push(name.into_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            paged_selected, 10,
+            "{label}: all 10 full-attention layers must lower to paged SelectedAttention"
+        );
+        assert_eq!(
+            large_gathers, 0,
+            "{label}: paged decode must emit 0 >=1 MiB KV/SSM Gather copies"
+        );
+        assert_eq!(
+            paged_transposes, contig_transposes,
+            "{label}: paged decode must emit 0 extra paged_view Transposes vs contiguous decode"
+        );
+        assert_eq!(
+            dus_count, 0,
+            "{label}: paged StateRole::Blocked must scatter touched blocks directly without DynamicUpdateSlice"
+        );
+        assert!(
+            unit_state_gathers.is_empty(),
+            "{label}: unit-sequence state gathers must fold at seqs=1, left: {unit_state_gathers:?}"
+        );
+    }
+}

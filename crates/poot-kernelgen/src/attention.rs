@@ -409,8 +409,8 @@ pub enum MaskKind {
     /// heads of a key/value head select the same blocks (the ids are per query, not per head), so the
     /// workgroup loads each candidate once for all of them - walking candidates in clusters or, on a matrix
     /// unit (`br == 1`, POOT-1353), packing the `n_rep` heads into the M dimension of a fragment tile and
-    /// staging candidate K/V blocks into workgroup memory. Dense keys and the static bound only; the split
-    /// schedule divides the candidates.
+    /// staging candidate K/V blocks into workgroup memory. Single or paged keys under the static bound; the
+    /// split schedule divides the candidates.
     Blocks {
         /// Positions per block.
         ratio: usize,
@@ -741,10 +741,12 @@ fn validate(spec: &AttentionSpec) -> Result<(), KernelGenError> {
                 return Err(bad(what, value, 1));
             }
         }
-        if spec.key != KeyLayout::Single || spec.bound != KeyBound::Static {
+        if !matches!(spec.key, KeyLayout::Single | KeyLayout::Paged { .. })
+            || spec.bound != KeyBound::Static
+        {
             return Err(KernelGenError::Unsupported {
                 request: "attention",
-                reason: "a block-selected attention reads a dense key under the static bound",
+                reason: "a block-selected attention reads a single or paged key under the static bound",
             });
         }
     }

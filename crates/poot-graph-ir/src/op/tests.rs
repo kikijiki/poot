@@ -2131,6 +2131,7 @@ fn non_packed_ops_reject_quantized_activation_precision() {
         softcap: None,
         ratio: 4,
         k: 1,
+        key: KeyLayout::Single,
         precision: q8_1,
     };
     assert_precision_op(

@@ -440,6 +440,7 @@ poot-eval	poot-eval	model-free	tests::select::float_select_broadcasts_the_condit
 poot-eval	poot-eval	model-free	tests::select::float_select_keeps_a_poisoned_unselected_branch_out_of_the_result
 poot-eval	poot-eval	model-free	tests::select::float_select_passes_the_selected_branch_bits_through
 poot-eval	poot-eval	model-free	tests::select::narrow_select_moves_exact_words_through_movement_ops
+poot-eval	poot-eval	model-free	tests::selected_attention::paged_selected_attention_matches_decomposed_paged_view_across_batches_and_f16_pools
 poot-eval	poot-eval	model-free	tests::selected_attention::selecting_every_block_is_plain_causal_attention
 poot-eval	poot-eval	model-free	tests::selected_attention::the_definition_attends_over_exactly_the_selected_keys
 poot-eval	poot-eval	model-free	tests::selected_attention::the_oracle_refuses_a_selection_it_cannot_expand
@@ -1215,6 +1216,7 @@ poot-graph-plan	poot-graph-plan	model-free	passes::unit_indexed_matmul::tests::n
 poot-graph-plan	poot-graph-plan	model-free	passes::unit_indexed_matmul::tests::observed_reshape_and_cast_intermediates_are_preserved
 poot-graph-plan	poot-graph-plan	model-free	passes::unit_indexed_matmul::tests::standalone_f32_and_bf16_bit_exact_including_neg_zero_and_specials
 poot-graph-plan	poot-graph-plan	model-free	passes::unit_indexed_matmul::tests::two_unit_indexed_matmuls_added_together_preserve_positive_zero
+poot-graph-plan	poot-graph-plan	model-free	passes::unit_table_gather::tests::folds_proven_zero_index_unit_table_gather_and_leaves_wider_ranges_or_exported_states_intact
 poot-graph-plan	poot-graph-plan	model-free	planner::choice::tests::a_debug_only_change_to_a_type_leaves_its_digest_unchanged
 poot-graph-plan	poot-graph-plan	model-free	planner::choice::tests::a_device_too_small_for_the_request_compiles_to_a_typed_refusal
 poot-graph-plan	poot-graph-plan	model-free	planner::choice::tests::a_template_with_a_mutable_read_param_is_a_typed_plan_error
@@ -1280,6 +1282,7 @@ poot-graph-plan	poot-graph-plan	model-free	staged::tests::read_traffic_counts_in
 poot-graph-plan	poot-graph-plan	model-free	staged::tests::read_traffic_counts_packed_indexed_contraction_at_active_experts
 poot-graph-plan	poot-graph-plan	model-free	staged::tests::read_traffic_counts_weight_whole_when_also_densely_streamed
 poot-graph-plan	poot-graph-plan	model-free	staged::tests::stage_metadata_is_linear_in_the_graph_plus_links_not_stages_times_values
+poot-graph-plan	poot-graph-plan	model-free	staged::tests::stage_split_preserves_index_range_and_lowers_paged_selected_attention_in_later_stage
 poot-graph-plan	poot-graph-plan	model-free	staged::tests::unsupported_partitions_are_typed_refusals
 poot-graph-plan	poot-graph-plan	model-free	staged::tests_arena::an_export_keeps_a_buffer_of_its_own_to_the_end_of_the_entry
 poot-graph-plan	poot-graph-plan	model-free	staged::tests_arena::stages_share_the_buffers_of_dead_values
@@ -3388,6 +3391,7 @@ poot-llm	poot-llm::host	model-free	qwen35_planned_graph::qwen35_wgpu_prepared_gr
 poot-llm	poot-llm::host	model-free	qwen4_35b_a3b_budget::qwen3_4b_q4km_strix_halo_decode_curve_workspace_and_vram_stay_under_budget
 poot-llm	poot-llm::host	model-free	qwen4_35b_a3b_budget::qwen4_35b_a3b_q6_decode_curve_workspace_stays_under_budget_across_backends
 poot-llm	poot-llm::host	model-free	qwen4_35b_a3b_budget::qwen4_35b_a3b_q6_engram_hosted_and_plans_across_wgpu_vulkan_rocm_and_ptx
+poot-llm	poot-llm::host	model-free	qwen4_35b_a3b_budget::qwen4_35b_a3b_q6_paged_decode_eliminates_paged_view_copies_and_unit_seq_gathers
 poot-llm	poot-llm::host	model-free	verify_decode::cache_carried_draft_proposals_match_reprefill_cpu
 poot-llm	poot-llm::host	model-free	verify_decode::optimize_preserves_verify_forward_semantics
 poot-llm	poot-llm::host	model-free	verify_decode::paged_decode_matches_contiguous_decode_cpu
@@ -5789,6 +5793,7 @@ poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::an_under_bu
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::an_unknown_budget_refuses_every_candidate
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::each_entry_is_planned_once_per_startup
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::engine_plan_aligns_paged_max_seq_and_domain_to_blocked_state_granule
+poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::engine_plan_selects_budget_and_llc_aware_prefill_chunk_and_steps_chunk_down_before_max_seq_or_rows
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::engine_plan_with_decode_chain_prepares_tied_model_and_refuses_host_fed_encoder_and_group
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::every_candidates_planned_bytes_equal_a_real_preparation_without_reading_weights
 poot-serve	poot-serve::bin/poot-serve	model-free	engine_plan::tests::exported_metrics::a_server_with_no_kv_pool_still_exports_the_kv_series_at_zero
@@ -5848,6 +5853,7 @@ poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::flags_set_their_
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::former_mode_variables_have_no_effect_and_the_typed_flags_do
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::hosted_weights_and_low_ram_flags_parse_into_engine_args_and_refuse_conflicts
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::legacy_profile_is_refused_on_every_backend
+poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::prefill_chunk_flag_reaches_engine_args_and_refuses_non_positive_values
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::rows_and_max_seq_are_positive_whole_numbers
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::the_admin_key_file_sets_the_bearer_key_and_rejects_a_wrong_one
 poot-serve	poot-serve::bin/poot-serve	model-free	tests::config::the_chat_template_flags_become_the_load_override

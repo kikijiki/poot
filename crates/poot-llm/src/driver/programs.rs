@@ -59,6 +59,7 @@ pub struct PlannedPrograms {
     pub(super) options: DriverOptions,
     pub(super) placement: Placement,
     pub(super) pool: Option<NonZeroUsize>,
+    pub(super) single_row_prefill: bool,
     pub(super) programs: HashMap<EntryKey, Arc<StagedProgram>>,
 }
 
@@ -74,10 +75,14 @@ impl std::fmt::Debug for PlannedPrograms {
 impl PlannedPrograms {
     /// The driver scope the record belongs to, as `driver` would build it.
     fn scoped(driver: Driver<Unprepared>, plan: Self) -> Result<Driver<Unprepared>, DriverError> {
-        let mut driver = match plan.pool {
-            Some(slots) => driver.with_expert_pool(slots)?,
-            None => driver,
+        let mut driver = if plan.single_row_prefill {
+            driver.with_single_row_prefill()
+        } else {
+            driver
         };
+        if let Some(slots) = plan.pool {
+            driver = driver.with_expert_pool(slots)?;
+        }
         driver.ledger.programs = Programs::Replay(plan.programs);
         Ok(driver)
     }
@@ -127,11 +132,13 @@ impl<S: State> Driver<S> {
             Programs::Record(recorded) => recorded,
             Programs::Compile | Programs::Replay(_) => HashMap::new(),
         };
+        let single_row_prefill = self.settings.chunks.is_single_row_prefill();
         PlannedPrograms {
             handle: self.handle,
             options: self.settings.options,
             placement,
             pool,
+            single_row_prefill,
             programs,
         }
     }

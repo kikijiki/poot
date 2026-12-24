@@ -683,12 +683,14 @@ impl Driver<Unprepared> {
                 granule,
             },
         )?;
+        let single_row_prefill = self.settings.chunks.is_single_row_prefill();
         self.settings.options.prefill_chunk = chunk;
         let chunks = ChunkPolicy::new(
             chunk,
             self.handle.config().prefill_granule,
             self.settings.options.trace.max_tokens,
-        )?;
+        )?
+        .with_single_row_prefill(single_row_prefill);
         // A width split feeds its wide device only the widths it declares, within the shrunk chunk too.
         self.settings.chunks = match self.runtime.placed.split() {
             Some(_) => Self::split_chunks(
@@ -704,6 +706,15 @@ impl Driver<Unprepared> {
             managers: HashMap::new(),
         });
         Ok(self)
+    }
+
+    /// Prepare and execute multi-token prefill steps (`tokens > 1`, `LogitRows::Last`, outside a wide
+    /// device's declared `StepWidths`) one row at a time (`rows == 1`), while preparing decode
+    /// (`tokens == 1`) and multi-position verify windows (`LogitRows::All`) across `ServingShapes::rows`.
+    #[must_use]
+    pub fn with_single_row_prefill(mut self) -> Self {
+        self.settings.chunks = self.settings.chunks.with_single_row_prefill(true);
+        self
     }
 
     /// Have [`Driver::generate`] report [`Generation::timing`]. Off by default: it snapshots the

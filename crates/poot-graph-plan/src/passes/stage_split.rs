@@ -261,6 +261,7 @@ pub(crate) fn split_stages(
     let ranges = assignment.stage_ranges();
     let state_pairs: Vec<(ValueId, ValueId)> = g.state().collect();
     let mut ledger = WitnessLedger::of(g);
+    let facts = poot_graph_ir::value_ranges(g);
 
     // Which stage defines each value, and which stages read it. A value with no defining equation is
     // a graph input binder: every stage that reads it binds it itself, so it never crosses.
@@ -409,7 +410,14 @@ pub(crate) fn split_stages(
         let mut renumber: HashMap<ValueId, ValueId> = HashMap::with_capacity(used.len());
         for &old in &used {
             let meta = if stage_boundary_inputs[stage].binary_search(&old).is_ok() {
-                ValueMeta::boundary_input(g.aval(old).clone(), BoundaryId(old))
+                let range = (g.aval(old).dtype == poot_tensor::DType::I32)
+                    .then(|| facts[old])
+                    .flatten()
+                    .filter(|&r| {
+                        r != poot_graph_ir::IndexRange::I32
+                            && super::first_unobserved_clamp(g, &facts, old).is_none()
+                    });
+                ValueMeta::boundary_input_ranged(g.aval(old).clone(), BoundaryId(old), range)
             } else {
                 g.values()[old].clone()
             };

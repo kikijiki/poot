@@ -1560,8 +1560,8 @@ impl OpKind {
             OpKind::BlockTopK(attrs) => format!("block_top_k ratio={} k={}", attrs.ratio, attrs.k),
             OpKind::StableRank(attrs) => attrs.base_name(),
             OpKind::SelectedAttention(a) => format!(
-                "selected_attention n_rep={} scale={} softcap={:?} ratio={} k={}",
-                a.n_rep, a.scale, a.softcap, a.ratio, a.k
+                "selected_attention n_rep={} scale={} softcap={:?} ratio={} k={} key={:?}",
+                a.n_rep, a.scale, a.softcap, a.ratio, a.k, a.key
             ),
             OpKind::AllReduce { op, axis } => {
                 format!("all_reduce.{} ax={axis}", format!("{op:?}").to_lowercase())

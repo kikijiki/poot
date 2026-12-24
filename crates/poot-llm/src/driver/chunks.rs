@@ -68,6 +68,9 @@ pub(crate) struct ChunkPolicy {
     granule: NonZeroUsize,
     /// What a width split feeds its two devices; `None` for every other placement.
     wide: Option<SplitFeed>,
+    /// Whether multi-token prefill steps (`width > 1`, `LogitRows::Last`, outside a wide device's
+    /// declared `StepWidths`) prepare and execute one row at a time (`rows == 1`).
+    single_row_prefill: bool,
 }
 
 impl ChunkPolicy {
@@ -92,7 +95,20 @@ impl ChunkPolicy {
             chunk,
             granule,
             wide: None,
+            single_row_prefill: false,
         })
+    }
+
+    /// Enable or disable single-row multi-token prefill preparation and execution.
+    #[must_use]
+    pub(crate) fn with_single_row_prefill(mut self, on: bool) -> Self {
+        self.single_row_prefill = on;
+        self
+    }
+
+    /// Whether single-row multi-token prefill is enabled on this policy.
+    pub(crate) fn is_single_row_prefill(&self) -> bool {
+        self.single_row_prefill
     }
 
     /// This policy under a width split that sends steps of at least `from` tokens to a device whose target
@@ -188,31 +204,42 @@ impl ChunkPolicy {
             .filter(|_| runs_wide(wide.from, width, logits))
     }
 
-    /// Whether a step of `width` tokens per row read at `logits` runs on a wide device that declares widths,
-    /// so how many rows it runs is bound by them too.
-    pub(crate) fn bounds_rows(&self, width: usize, logits: LogitRows) -> bool {
-        self.row_bound(width, logits).is_some()
+    /// Whether a step of `width` tokens per row read at `logits` is bounded to one row by
+    /// `single_row_prefill` (`width > 1 && logits == LogitRows::Last` where no declared wide-device
+    /// `StepWidths` governs the step).
+    fn bounds_to_single_row(&self, width: usize, logits: LogitRows) -> bool {
+        self.single_row_prefill
+            && width > 1
+            && logits == LogitRows::Last
+            && self.row_bound(width, logits).is_none()
     }
 
-    /// The row counts to walk when preparing entries for the buckets `named`: those, and one row under a
-    /// split over a wide device that declares widths, which every declared width runs.
+    /// Whether a step of `width` tokens per row read at `logits` runs on a wide device that declares widths,
+    /// or is a multi-token prefill piece bounded to one row, so how many rows it runs is bounded.
+    pub(crate) fn bounds_rows(&self, width: usize, logits: LogitRows) -> bool {
+        self.row_bound(width, logits).is_some() || self.bounds_to_single_row(width, logits)
+    }
+
+    /// The row counts to walk when preparing entries for the buckets `named`: those, and one row under
+    /// `single_row_prefill` or a split over a wide device that declares widths.
     pub(crate) fn row_counts(&self, named: &[NonZeroUsize]) -> Vec<NonZeroUsize> {
         let mut counts = named.to_vec();
-        if self
-            .wide
-            .as_ref()
-            .is_some_and(|wide| wide.declared.is_some())
-            && !counts.contains(&NonZeroUsize::MIN)
-        {
+        let needs_one = self.single_row_prefill
+            || self
+                .wide
+                .as_ref()
+                .is_some_and(|wide| wide.declared.is_some());
+        if needs_one && !counts.contains(&NonZeroUsize::MIN) {
             counts.insert(0, NonZeroUsize::MIN);
         }
         counts
     }
 
     /// Whether the entry of `rows` rows of `width` tokens each read at `logits` is prepared, for the buckets
-    /// `named`. Where the wide device's widths bound the rows ([`Self::bounds_rows`]) it is one row, or a
-    /// named bucket whose rows times `width` the device declares; everywhere else it is a named bucket. A
-    /// width the device declares for no row count is left to its planner to refuse, at one row.
+    /// `named`. Where `single_row_prefill` bounds a multi-token prefill piece it is one row; where a wide
+    /// device's widths bound the rows ([`Self::row_bound`]) it is one row, or a named bucket whose rows times
+    /// `width` the device declares; everywhere else it is a named bucket. A width the device declares for no
+    /// row count is left to its planner to refuse, at one row.
     pub(crate) fn prepares(
         &self,
         rows: NonZeroUsize,
@@ -220,6 +247,9 @@ impl ChunkPolicy {
         width: usize,
         logits: LogitRows,
     ) -> bool {
+        if self.bounds_to_single_row(width, logits) {
+            return rows == NonZeroUsize::MIN;
+        }
         match self.row_bound(width, logits) {
             Some(declared) => {
                 rows == NonZeroUsize::MIN

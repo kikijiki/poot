@@ -47,8 +47,14 @@ use crate::config::{
 
 /// The fewest positions per sequence the fit will offer.
 const MIN_MAX_SEQ: usize = 128;
-/// The prefill chunk, in tokens, rounded down to the model's granule and capped by the capacity.
-const PREFILL_CHUNK_TOKENS: usize = 128;
+/// The floor to which the memory fit halves a generative candidate's prefill chunk (clamped to the
+/// candidate's initial chunk and `max_seq`, aligned to `prefill_granule`) before shrinking
+/// `max_seq` or `rows`.
+const MIN_PREFILL_CHUNK_TOKENS: usize = 128;
+/// Automatic prefill chunk ceiling when `rows == 1` (no concurrent decode stream to stall).
+const SINGLE_ROW_PREFILL_CHUNK_CEILING: usize = 2048;
+/// Automatic prefill chunk ceiling when `rows > 1` (bounds concurrent decode ITL tail latency).
+const MULTI_ROW_PREFILL_CHUNK_CEILING: usize = 512;
 /// Entries the driver may retain, and the host bytes their programs may retain. Every row count, prefill
 /// piece and adapter generation exists once per sampling head ([`SERVING_HEADS`]).
 const MAX_ENTRIES: usize = 256;
@@ -63,6 +69,8 @@ pub(crate) struct EngineArgs {
     /// Rows to ask the fit for first; `None` takes the default of the workload the model's output asks for.
     pub(crate) rows: Option<NonZeroUsize>,
     pub(crate) max_seq: NonZeroUsize,
+    /// Explicit widest prefill chunk requested by `--prefill-chunk`; `None` selects automatically.
+    pub(crate) prefill_chunk: Option<NonZeroUsize>,
     /// How decode rows propose tokens to verify; `Off` serves one token a step.
     pub(crate) draft: DraftPolicy,
     /// Chained decode depth prepared for eligible decode batches (`ServingShapes::chain`); `None`
@@ -100,6 +108,15 @@ impl EngineArgs {
             check_ranges: false,
             rows: None,
             max_seq: DEFAULT_MAX_SEQ,
+            prefill_chunk: None,
+        }
+    }
+
+    /// Override the widest prefill chunk when `prefill_chunk` is `Some`.
+    pub(crate) fn with_prefill_chunk(self, prefill_chunk: Option<NonZeroUsize>) -> Self {
+        Self {
+            prefill_chunk,
+            ..self
         }
     }
 
@@ -503,6 +520,12 @@ pub(crate) enum StartupError {
     /// `--decode-chain-steps` was passed for an encoder-only model that serves no decode step.
     #[error("--decode-chain-steps applies to generative models; this checkpoint only encodes")]
     ChainOnEncoder,
+    /// `--prefill-chunk` was passed for an encoder-only model that serves no prefill step.
+    #[error("--prefill-chunk applies to generative models; this checkpoint only encodes")]
+    PrefillChunkOnEncoder,
+    /// `--prefill-chunk` exceeds the effective `--max-seq` after model and paged-granule alignment.
+    #[error("--prefill-chunk ({chunk}) exceeds the effective --max-seq ({max_seq})")]
+    PrefillChunkAboveMaxSeq { chunk: usize, max_seq: usize },
 }
 
 impl From<DriverError> for StartupError {
@@ -524,11 +547,13 @@ impl From<CandidatePlanError> for StartupError {
     }
 }
 
-/// One point of the declared search domain: the rows and positions a paged pool is sized for.
+/// One point of the declared search domain: the rows, positions and widest prefill chunk a
+/// candidate plans for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Candidate {
     pub(crate) rows: NonZeroUsize,
     pub(crate) max_seq: NonZeroUsize,
+    pub(crate) prefill_chunk: NonZeroUsize,
 }
 
 impl Candidate {
@@ -539,6 +564,64 @@ impl Candidate {
             max_seqs: self.rows,
         }
     }
+}
+
+/// Ascending power-of-two decode/verify row buckets up to `max_rows`, ending with `max_rows`
+/// (`1 -> [1]`, `2 -> [1, 2]`, `4 -> [1, 2, 4]`, `6 -> [1, 2, 4, 6]`).
+pub(crate) fn row_buckets(max_rows: NonZeroUsize) -> Vec<NonZeroUsize> {
+    let limit = max_rows.get();
+    let mut buckets = Vec::new();
+    let mut r = 1usize;
+    while r < limit {
+        buckets.push(NonZeroUsize::new(r).expect("power of two is nonzero"));
+        let Some(next) = r.checked_mul(2) else {
+            break;
+        };
+        r = next;
+    }
+    buckets.push(max_rows);
+    buckets
+}
+
+/// Align `tokens` down to a positive multiple of `granule` (at least `granule` when
+/// `tokens < granule` so planning reports the driver's typed refusal rather than panicking).
+fn align_chunk_down(tokens: usize, granule: NonZeroUsize) -> NonZeroUsize {
+    let g = granule.get();
+    NonZeroUsize::new((tokens / g).max(1) * g).expect("a granule multiple is nonzero")
+}
+
+/// Descending prefill chunk candidates for one generative `(rows, max_seq)` point: starts from
+/// `explicit_chunk` when set, else the concurrency ceiling (`2048` at `rows == 1`, `512` at
+/// `rows > 1`) capped by `auto_llc_cap` when known, clamped to `max_seq` and aligned down to
+/// `prefill_granule`, then halved down to `MIN_PREFILL_CHUNK_TOKENS` (clamped to the initial chunk)
+/// before `max_seq` or `rows` shrinks.
+fn prefill_chunks_for(
+    rows: NonZeroUsize,
+    max_seq: NonZeroUsize,
+    prefill_granule: NonZeroUsize,
+    explicit_chunk: Option<NonZeroUsize>,
+    auto_llc_cap: Option<NonZeroUsize>,
+) -> Vec<NonZeroUsize> {
+    let raw_top = match explicit_chunk {
+        Some(chunk) => chunk.get(),
+        None => {
+            let concurrency_cap = if rows.get() == 1 {
+                SINGLE_ROW_PREFILL_CHUNK_CEILING
+            } else {
+                MULTI_ROW_PREFILL_CHUNK_CEILING
+            };
+            auto_llc_cap.map_or(concurrency_cap, |llc| concurrency_cap.min(llc.get()))
+        }
+    };
+    let top = align_chunk_down(raw_top.min(max_seq.get()), prefill_granule);
+    let floor = align_chunk_down(MIN_PREFILL_CHUNK_TOKENS.min(top.get()), prefill_granule);
+    let mut chunks = poot_llm::driver::capacity::chunk_candidates(top, prefill_granule);
+    chunks.retain(|&c| c >= floor);
+    if chunks.last().copied() != Some(floor) {
+        chunks.push(floor);
+    }
+    chunks.dedup();
+    chunks
 }
 
 /// Align `asked` to `granule` within `max_positions`: rounds `asked` up to the next multiple of
@@ -560,11 +643,20 @@ fn align_paged_max_seq(
     NonZeroUsize::new(aligned).expect("ceiling is at least one granule")
 }
 
-/// The declared search domain, preferred first: positions halve down to the floor (aligned to
-/// `granule` whenever `max_seq` is) at the requested rows, then the rows halve and positions start
-/// over. Every candidate is checked on its own, so the order is a preference and not a monotonicity
-/// claim.
-fn domain(rows: NonZeroUsize, max_seq: NonZeroUsize, granule: NonZeroUsize) -> Vec<Candidate> {
+/// The declared search domain, preferred first: for a generative workload, `prefill_chunk` halves
+/// down to `MIN_PREFILL_CHUNK_TOKENS` within each `(rows, max_seq)` before `max_seq` halves down to
+/// `MIN_MAX_SEQ` (aligned to `granule` whenever `max_seq` is), and only then do `rows` halve and
+/// restart `max_seq`. Every candidate is checked on its own, so the order is a preference and not a
+/// monotonicity claim.
+fn domain(
+    workload: Workload,
+    granule: NonZeroUsize,
+    prefill_granule: NonZeroUsize,
+    explicit_chunk: Option<NonZeroUsize>,
+    auto_llc_cap: Option<NonZeroUsize>,
+) -> Vec<Candidate> {
+    let (rows, max_seq) = (workload.rows(), workload.max_seq());
+    let generative = matches!(workload, Workload::Generate { .. });
     let g = granule.get();
     let top = max_seq.get();
     let aligned = top >= g && top.is_multiple_of(g);
@@ -576,12 +668,34 @@ fn domain(rows: NonZeroUsize, max_seq: NonZeroUsize, granule: NonZeroUsize) -> V
     let mut candidates = Vec::new();
     let mut r = rows.get();
     loop {
+        let rows_nz = NonZeroUsize::new(r).expect("nonzero");
         let mut s = top;
         loop {
-            candidates.push(Candidate {
-                rows: NonZeroUsize::new(r).expect("nonzero"),
-                max_seq: NonZeroUsize::new(s).expect("nonzero"),
-            });
+            let seq_nz = NonZeroUsize::new(s).expect("nonzero");
+            if generative {
+                for prefill_chunk in prefill_chunks_for(
+                    rows_nz,
+                    seq_nz,
+                    prefill_granule,
+                    explicit_chunk,
+                    auto_llc_cap,
+                ) {
+                    candidates.push(Candidate {
+                        rows: rows_nz,
+                        max_seq: seq_nz,
+                        prefill_chunk,
+                    });
+                }
+            } else {
+                candidates.push(Candidate {
+                    rows: rows_nz,
+                    max_seq: seq_nz,
+                    prefill_chunk: align_chunk_down(
+                        MIN_PREFILL_CHUNK_TOKENS.min(seq_nz.get()),
+                        prefill_granule,
+                    ),
+                });
+            }
             if s <= floor {
                 break;
             }
@@ -601,16 +715,14 @@ fn domain(rows: NonZeroUsize, max_seq: NonZeroUsize, granule: NonZeroUsize) -> V
 fn driver_options(
     handle: &ModelHandle,
     workload: Workload,
+    prefill_chunk: NonZeroUsize,
     draft: DraftPolicy,
     kv_dtype: Option<KvDtype>,
     matmul_precision: Option<MatmulPrecision>,
 ) -> DriverOptions {
     let max_seq = workload.max_seq();
-    // The largest granule multiple within the chunk budget and the capacity, and never below one granule.
-    let granule = handle.config().prefill_granule.get();
-    let chunk =
-        NonZeroUsize::new((PREFILL_CHUNK_TOKENS.min(max_seq.get()) / granule).max(1) * granule)
-            .expect("a granule multiple is nonzero");
+    let granule = handle.config().prefill_granule;
+    let chunk = align_chunk_down(prefill_chunk.get().min(max_seq.get()), granule);
     DriverOptions {
         // An encode step carries every row's tokens at once: the limit covers the widest one, and a
         // generation workload's prefill chunk.
@@ -651,11 +763,11 @@ const SERVING_HEADS: [EntrySuffix; 5] = [
 ];
 
 /// The shapes a generation workload serves: every admitted prefill piece and the decode step, with the
-/// [`SERVING_HEADS`], over the candidate's paged pool. `rows` is the candidate's own row count, held by
-/// the caller so the shapes can borrow it.
+/// [`SERVING_HEADS`], over the candidate's paged pool. `rows` are the candidate's decode/verify row
+/// buckets ([`row_buckets`]), held by the caller so the shapes can borrow them.
 fn shapes_of<'a>(
     candidate: &Candidate,
-    rows: &'a [NonZeroUsize; 1],
+    rows: &'a [NonZeroUsize],
     chain: Option<NonZeroUsize>,
 ) -> ServingShapes<'a> {
     ServingShapes {
@@ -796,6 +908,27 @@ impl EnginePlan {
         if matches!(workload, Workload::Encode { .. }) && args.chain.is_some() {
             return Err(StartupError::ChainOnEncoder);
         }
+        if let Some(chunk) = args.prefill_chunk {
+            if matches!(workload, Workload::Encode { .. }) {
+                return Err(StartupError::PrefillChunkOnEncoder);
+            }
+            let granule = config.prefill_granule.get();
+            if !chunk.get().is_multiple_of(granule) {
+                return Err(StartupError::Driver(
+                    poot_llm::driver::error::InvalidOptions::ChunkNotGranuleAligned {
+                        chunk: chunk.get(),
+                        granule,
+                    }
+                    .into(),
+                ));
+            }
+            if chunk > max_seq {
+                return Err(StartupError::PrefillChunkAboveMaxSeq {
+                    chunk: chunk.get(),
+                    max_seq: max_seq.get(),
+                });
+            }
+        }
         let opened = open(args).map_err(|source| match &args.placement {
             PlacementSpec::Split(split) => StartupError::Split {
                 wide: split.wide,
@@ -920,12 +1053,53 @@ fn fit_and_prepare(
         placement.clone(),
         poot_graph_plan::CompileLimits::STANDARD,
     )?;
+    if matches!(workload, Workload::Generate { .. }) {
+        planner = planner.with_single_row_prefill();
+    }
     if let Some(slots) = args.expert_pool {
         planner = planner.with_expert_pool(slots);
     }
     let mut planning_weight_bytes_read = 0u64;
     let mut planning_kernels_resolved = 0u64;
     let planning_started = Instant::now();
+    let prefill_granule = handle.config().prefill_granule;
+    let auto_llc_cap =
+        if matches!(workload, Workload::Generate { .. }) && args.prefill_chunk.is_none() {
+            let probe_ladder = prefill_chunks_for(
+                NonZeroUsize::MIN,
+                workload.max_seq(),
+                prefill_granule,
+                None,
+                None,
+            );
+            if probe_ladder.len() > 1 {
+                let probe_candidate = Candidate {
+                    rows: workload.rows(),
+                    max_seq: workload.max_seq(),
+                    prefill_chunk: probe_ladder[0],
+                };
+                let probe_rows = row_buckets(probe_candidate.rows);
+                let probe_opts = driver_options(
+                    handle,
+                    workload,
+                    probe_candidate.prefill_chunk,
+                    args.draft.clone(),
+                    args.kv_dtype,
+                    args.matmul_precision,
+                )
+                .with_range_check(args.check_ranges);
+                let probe_shapes = shapes_of(&probe_candidate, &probe_rows, args.chain);
+                let (capped, w_read, k_resolved) =
+                    planner.cap_auto_prefill_chunks(&probe_opts, &probe_shapes, &probe_ladder)?;
+                planning_weight_bytes_read += w_read;
+                planning_kernels_resolved += k_resolved;
+                capped.first().copied()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
     // The programs of the candidate planned last: the search stops at the first candidate that fits, so the
     // chosen one is the last it planned, and each earlier candidate's are dropped as the next is planned.
     let mut compiled: Option<(Candidate, PlannedPrograms)> = None;
@@ -933,14 +1107,22 @@ fn fit_and_prepare(
         Workload::Generate { .. } => handle.paged_capacity_granule(),
         Workload::Encode { .. } => NonZeroUsize::MIN,
     };
+    let search_domain = domain(
+        workload,
+        domain_granule,
+        prefill_granule,
+        args.prefill_chunk,
+        auto_llc_cap,
+    );
     let fit = poot_llm::driver::capacity::fit(
-        &domain(workload.rows(), workload.max_seq(), domain_granule),
+        &search_domain,
         |candidate| {
-            let rows = [candidate.rows];
+            let rows = row_buckets(candidate.rows);
             let carried = carried_inputs(args, handle);
             let options = driver_options(
                 handle,
                 workload.fitted(candidate),
+                candidate.prefill_chunk,
                 args.draft.clone(),
                 args.kv_dtype,
                 args.matmul_precision,
@@ -1000,7 +1182,7 @@ fn fit_and_prepare(
     let driver = launch
         .driver(plan)?
         .with_hosted_residency(args.hosted_residency);
-    let rows = [chosen.rows];
+    let rows = row_buckets(chosen.rows);
     let prepare_started = Instant::now();
     let driver = match workload {
         Workload::Generate { .. } => {

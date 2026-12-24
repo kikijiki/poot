@@ -328,7 +328,7 @@ fn infer_equation(
 /// ```
 ///
 /// ```compile_fail,E0599
-/// use poot_graph_ir::{Builder, SelectedAttentionAttrs, TensorType};
+/// use poot_graph_ir::{Builder, KeyLayout, OperandPrecision, SelectedAttentionAttrs, TensorType};
 /// # use poot_graph_ir::TraceLimits;
 /// # use std::num::{NonZeroU64, NonZeroUsize};
 /// # let n = NonZeroUsize::MIN;
@@ -339,7 +339,7 @@ fn infer_equation(
 /// let kv = b.constant("kv", TensorType::f32(vec![1, 1, 8, 4])).unwrap();
 /// let ids = b.constant("ids", TensorType::f32(vec![1, 1, 1, 2])).unwrap();
 /// let pos = b.constant("pos", TensorType::f32(vec![1, 1])).unwrap();
-/// let attrs = SelectedAttentionAttrs { n_rep: 2, scale: 0.5, softcap: None, ratio: 2, k: 2 };
+/// let attrs = SelectedAttentionAttrs { n_rep: 2, scale: 0.5, softcap: None, ratio: 2, k: 2, key: KeyLayout::Single, precision: OperandPrecision::Exact };
 /// let _ = b.selected_attention(attrs, q, kv, kv, ids, pos);
 /// ```
 pub struct Builder {

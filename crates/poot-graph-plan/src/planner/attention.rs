@@ -201,7 +201,7 @@ fn plan_selected(
         lk: layout.lk,
         dk: layout.dk,
         dv: layout.dv,
-        key: KeyLayout::Single,
+        key: attrs.key,
         score,
         mask: MaskKind::Blocks {
             ratio: attrs.ratio,

@@ -207,12 +207,20 @@ pub fn decompose(
             ops::rope_partial(&b, x, cos, sin, shape[last], *rot, last)?
         }
         OpKind::SelectedAttention(attrs) => {
-            let &[q, k, v, ids, pos] = inputs.as_slice() else {
-                return Ok(None);
-            };
             let dtype = operands[0].dtype;
-            let k = widened(&b, k, dtype)?;
-            let v = widened(&b, v, dtype)?;
+            let (q, k, v, ids, pos) = match (attrs.key, inputs.as_slice()) {
+                (KeyLayout::Single, &[q, k, v, ids, pos]) => {
+                    (q, widened(&b, k, dtype)?, widened(&b, v, dtype)?, ids, pos)
+                }
+                (KeyLayout::Paged { block }, &[q, k, v, ids, pos, table]) => (
+                    q,
+                    widened(&b, ops::paged_view(&b, k, table, block)?, dtype)?,
+                    widened(&b, ops::paged_view(&b, v, table, block)?, dtype)?,
+                    ids,
+                    pos,
+                ),
+                _ => return Ok(None),
+            };
             ops::selected_attention(
                 &b,
                 ops::BlockSelectedAttention {
@@ -1461,6 +1469,7 @@ pub(crate) mod tests {
                     softcap: None,
                     ratio: 2,
                     k: 2,
+                    key: KeyLayout::Single,
                     precision: crate::precision::OperandPrecision::Exact,
                 }),
                 vec![
@@ -1469,6 +1478,27 @@ pub(crate) mod tests {
                     f32(&[2, 2, 6, 8]),
                     typed(&[2, 1, 1, 2], i32),
                     typed(&[2, 1], i32),
+                ],
+            ),
+            (
+                OpKind::SelectedAttention(crate::op::SelectedAttentionAttrs {
+                    n_rep: 2,
+                    scale: 0.5,
+                    softcap: None,
+                    ratio: 2,
+                    k: 2,
+                    key: KeyLayout::Paged {
+                        block: std::num::NonZeroUsize::new(2).unwrap(),
+                    },
+                    precision: crate::precision::OperandPrecision::Exact,
+                }),
+                vec![
+                    f32(&[2, 4, 1, 8]),
+                    f32(&[8, 2, 8]),
+                    f32(&[8, 2, 8]),
+                    typed(&[2, 1, 1, 2], i32),
+                    typed(&[2, 1], i32),
+                    typed(&[2, 3], i32),
                 ],
             ),
             (

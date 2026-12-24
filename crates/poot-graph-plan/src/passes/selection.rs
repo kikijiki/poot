@@ -408,20 +408,33 @@ fn selected_attention(
     attrs: &AttentionAttrs,
 ) -> Option<Eqn> {
     if attrs.mask != MaskOperand::Additive
-        || attrs.key != KeyLayout::Single
+        || !matches!(attrs.key, KeyLayout::Single | KeyLayout::Paged { .. })
         || attrs.bound != KvBound::Capacity
         || attrs.sink != SinkOperand::Absent
     {
         return None;
     }
-    let [
-        Atom::Value(q),
-        Atom::Value(k),
-        Atom::Value(v),
-        Atom::Value(mask),
-    ] = root.inputs[..]
-    else {
-        return None;
+    let (q, k, v, mask, read) = match (attrs.key, root.inputs.as_slice()) {
+        (
+            KeyLayout::Single,
+            &[
+                Atom::Value(q),
+                Atom::Value(k),
+                Atom::Value(v),
+                Atom::Value(mask),
+            ],
+        ) => (q, k, v, mask, None),
+        (
+            KeyLayout::Paged { .. },
+            &[
+                Atom::Value(q),
+                Atom::Value(k),
+                Atom::Value(v),
+                Atom::Value(mask),
+                Atom::Value(read),
+            ],
+        ) => (q, k, v, mask, Some(read)),
+        _ => return None,
     };
     let mask_type = g.aval(mask);
     let &[rows, 1, lq, lk] = mask_type.shape.as_slice() else {
@@ -457,6 +470,7 @@ fn selected_attention(
         softcap: attrs.softcap,
         ratio,
         k: selected,
+        key: attrs.key,
         precision: attrs.precision,
     };
     composite(
@@ -465,6 +479,7 @@ fn selected_attention(
         OpKind::SelectedAttention(selected_attrs),
         [q, k, v, bound[0], bound[1]]
             .into_iter()
+            .chain(read)
             .map(Atom::Value)
             .collect(),
     )
@@ -797,6 +812,7 @@ mod tests {
                     softcap: None,
                     ratio: case.ratio,
                     k: case.k,
+                    key: KeyLayout::Single,
                     precision: poot_graph_ir::OperandPrecision::Exact
                 }],
                 "{}",

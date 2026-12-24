@@ -619,6 +619,7 @@ fn args(backend: BackendChoice) -> EngineArgs {
         placement: PlacementSpec::Single,
         rows: NonZeroUsize::new(4),
         max_seq: NonZeroUsize::new(64).unwrap(),
+        prefill_chunk: None,
         draft: DraftPolicy::Off,
         chain: None,
         embeds: false,
@@ -648,10 +649,18 @@ fn live_total(handle: &Arc<ModelHandle>, candidate: &Candidate) -> u64 {
     let driver = Driver::new(
         Arc::clone(handle),
         Box::new(executor),
-        driver_options(handle, generate(candidate), DraftPolicy::Off, None, None),
+        driver_options(
+            handle,
+            generate(candidate),
+            candidate.prefill_chunk,
+            DraftPolicy::Off,
+            None,
+            None,
+        ),
     )
-    .expect("driver");
-    let rows = [candidate.rows];
+    .expect("driver")
+    .with_single_row_prefill();
+    let rows = row_buckets(candidate.rows);
     let driver = driver
         .prepare(&shapes_of(candidate, &rows, None))
         .expect("the candidate prepares");
@@ -673,7 +682,14 @@ fn candidates(handle: &Arc<ModelHandle>, args: &EngineArgs) -> Vec<Candidate> {
     } else {
         NonZeroUsize::new(args.max_seq.get().min(handle.config().max_positions)).unwrap()
     };
-    domain(args.rows.unwrap(), max_seq, granule)
+    let workload = Workload::of(handle.schema(), args.rows, max_seq);
+    domain(
+        workload,
+        granule,
+        handle.config().prefill_granule,
+        args.prefill_chunk,
+        None,
+    )
 }
 
 /// Build the plan over `executor`, recording which backend choices `open` was called with.
@@ -904,7 +920,8 @@ fn every_candidates_planned_bytes_equal_a_real_preparation_without_reading_weigh
         Placement::Single,
         poot_graph_plan::DeviceOptions::none_for(&probe(spirv_target(), 0).0.target_set()),
     )
-    .unwrap();
+    .unwrap()
+    .with_single_row_prefill();
     let non_staging = |roles: Vec<(BufferRole, u64)>| -> Vec<(BufferRole, u64)> {
         roles
             .into_iter()
@@ -912,10 +929,17 @@ fn every_candidates_planned_bytes_equal_a_real_preparation_without_reading_weigh
             .collect()
     };
     for candidate in candidates(&handle, &args) {
-        let rows = [candidate.rows];
+        let rows = row_buckets(candidate.rows);
         let planned = planner
             .plan(
-                driver_options(&handle, generate(candidate), DraftPolicy::Off, None, None),
+                driver_options(
+                    &handle,
+                    generate(candidate),
+                    candidate.prefill_chunk,
+                    DraftPolicy::Off,
+                    None,
+                    None,
+                ),
                 &shapes_of(&candidate, &rows, None),
                 &[],
             )
@@ -924,9 +948,17 @@ fn every_candidates_planned_bytes_equal_a_real_preparation_without_reading_weigh
         let driver = Driver::new(
             Arc::clone(&handle),
             Box::new(executor),
-            driver_options(&handle, generate(candidate), DraftPolicy::Off, None, None),
+            driver_options(
+                &handle,
+                generate(candidate),
+                candidate.prefill_chunk,
+                DraftPolicy::Off,
+                None,
+                None,
+            ),
         )
-        .unwrap();
+        .unwrap()
+        .with_single_row_prefill();
         let driver = driver.prepare(&shapes_of(&candidate, &rows, None)).unwrap();
         assert_eq!(
             planned.weight_bytes_read, 0,
@@ -1028,17 +1060,21 @@ fn the_planned_footprints_match_the_numbers_the_full_load_pass_produced() {
         Placement::Single,
         poot_graph_plan::DeviceOptions::none_for(&probe(spirv_target(), 0).0.target_set()),
     )
-    .unwrap();
+    .unwrap()
+    .with_single_row_prefill();
+    // POOT-1796: single-row multi-token prefill (`with_single_row_prefill`) and power-of-two decode
+    // row buckets (`[1, 2, 4]`) keep multi-row `Activation` and `Input` workspace bounded by
+    // `max(decode(rows), prefill(1, chunk))` instead of `prefill(rows, chunk)`.
     let golden = [
         (
             4,
             64,
-            "Activation=838276 Input=156060 Meta=15864 State=12544 Weight=5216",
+            "Activation=271788 Input=91836 Meta=19348 State=12544 Weight=5216",
         ),
         (
             2,
             64,
-            "Activation=419844 Input=102348 Meta=15864 State=6272 Weight=5216",
+            "Activation=230672 Input=83256 Meta=16796 State=6272 Weight=5216",
         ),
         (
             1,
@@ -1053,10 +1089,17 @@ fn the_planned_footprints_match_the_numbers_the_full_load_pass_produced() {
             (candidate.rows.get(), candidate.max_seq.get()),
             (rows, max_seq)
         );
-        let r = [candidate.rows];
+        let r = row_buckets(candidate.rows);
         let planned = planner
             .plan(
-                driver_options(&handle, generate(candidate), DraftPolicy::Off, None, None),
+                driver_options(
+                    &handle,
+                    generate(candidate),
+                    candidate.prefill_chunk,
+                    DraftPolicy::Off,
+                    None,
+                    None,
+                ),
                 &shapes_of(candidate, &r, None),
                 &[],
             )
@@ -1095,10 +1138,18 @@ fn startup_reads_the_weights_once_however_many_candidates_it_plans() {
         let driver = Driver::new(
             Arc::clone(&handle),
             Box::new(executor),
-            driver_options(&handle, generate(chosen), DraftPolicy::Off, None, None),
+            driver_options(
+                &handle,
+                generate(chosen),
+                chosen.prefill_chunk,
+                DraftPolicy::Off,
+                None,
+                None,
+            ),
         )
-        .expect("driver");
-        let rows = [chosen.rows];
+        .expect("driver")
+        .with_single_row_prefill();
+        let rows = row_buckets(chosen.rows);
         let driver = driver
             .prepare(&shapes_of(&chosen, &rows, None))
             .expect("the candidate prepares");
@@ -1147,10 +1198,18 @@ fn loaded_kernels(handle: &Arc<ModelHandle>, candidate: &Candidate) -> HashSet<u
     let driver = Driver::new(
         Arc::clone(handle),
         Box::new(executor),
-        driver_options(handle, generate(candidate), DraftPolicy::Off, None, None),
+        driver_options(
+            handle,
+            generate(candidate),
+            candidate.prefill_chunk,
+            DraftPolicy::Off,
+            None,
+            None,
+        ),
     )
-    .expect("driver");
-    let rows = [candidate.rows];
+    .expect("driver")
+    .with_single_row_prefill();
+    let rows = row_buckets(candidate.rows);
     let driver = driver
         .prepare(&shapes_of(candidate, &rows, None))
         .expect("the candidate prepares");
@@ -1183,12 +1242,20 @@ fn a_planner_resolves_each_distinct_kernel_once_across_candidates() {
             poot_graph_plan::DeviceOptions::none_for(&targets),
         )
         .unwrap()
+        .with_single_row_prefill()
     };
     let plan = |planner: &Planner, candidate: &Candidate| {
-        let rows = [candidate.rows];
+        let rows = row_buckets(candidate.rows);
         planner
             .plan(
-                driver_options(&handle, generate(candidate), DraftPolicy::Off, None, None),
+                driver_options(
+                    &handle,
+                    generate(candidate),
+                    candidate.prefill_chunk,
+                    DraftPolicy::Off,
+                    None,
+                    None,
+                ),
                 &shapes_of(candidate, &rows, None),
                 &[],
             )
@@ -1318,10 +1385,18 @@ fn admission_uses_the_fresh_budget_and_publishes_only_the_chosen_candidate() {
         let driver = Driver::new(
             Arc::clone(&handle),
             Box::new(reference),
-            driver_options(&handle, generate(domain[k]), DraftPolicy::Off, None, None),
+            driver_options(
+                &handle,
+                generate(domain[k]),
+                domain[k].prefill_chunk,
+                DraftPolicy::Off,
+                None,
+                None,
+            ),
         )
-        .expect("driver");
-        let rows = [domain[k].rows];
+        .expect("driver")
+        .with_single_row_prefill();
+        let rows = row_buckets(domain[k].rows);
         let _prepared = driver
             .prepare(&shapes_of(&domain[k], &rows, None))
             .expect("prepares");
@@ -1749,11 +1824,20 @@ fn a_lower_live_budget_than_the_open_time_figure_refuses_the_plan() {
     let oracle = Driver::new(
         Arc::clone(&handle),
         Box::new(executor),
-        driver_options(&handle, generate(first), DraftPolicy::Off, None, None),
+        driver_options(
+            &handle,
+            generate(first),
+            first.prefill_chunk,
+            DraftPolicy::Off,
+            None,
+            None,
+        ),
     )
-    .unwrap();
+    .unwrap()
+    .with_single_row_prefill();
+    let first_rows = row_buckets(first.rows);
     let oracle = oracle
-        .prepare(&shapes_of(&first, &[first.rows], None))
+        .prepare(&shapes_of(&first, &first_rows, None))
         .unwrap();
     let first_bytes: u64 = oracle.live_role_bytes().iter().map(|&(_, b)| b).sum();
     drop(oracle);
@@ -1780,7 +1864,7 @@ fn a_lower_live_budget_than_the_open_time_figure_refuses_the_plan() {
     let smallest = candidates(&handle, &args)
         .into_iter()
         .map(|c| {
-            let rows = [c.rows];
+            let rows = row_buckets(c.rows);
             let targets = probe(target, 0).0.target_set();
             let &[(device, _)] = targets.devices() else {
                 panic!("one device");
@@ -1792,8 +1876,16 @@ fn a_lower_live_budget_than_the_open_time_figure_refuses_the_plan() {
                 poot_graph_plan::DeviceOptions::none_for(&targets),
             )
             .unwrap()
+            .with_single_row_prefill()
             .plan(
-                driver_options(&handle, generate(c), DraftPolicy::Off, None, None),
+                driver_options(
+                    &handle,
+                    generate(c),
+                    c.prefill_chunk,
+                    DraftPolicy::Off,
+                    None,
+                    None,
+                ),
                 &shapes_of(&c, &rows, None),
                 &[],
             )
@@ -1885,11 +1977,19 @@ fn planned_weight_bytes_equal_the_stored_tensor_bytes() {
         Placement::Single,
         poot_graph_plan::DeviceOptions::none_for(&probe(spirv_target(), 0).0.target_set()),
     )
-    .unwrap();
-    let rows = [candidate.rows];
+    .unwrap()
+    .with_single_row_prefill();
+    let rows = row_buckets(candidate.rows);
     let planned = planner
         .plan(
-            driver_options(&handle, generate(candidate), DraftPolicy::Off, None, None),
+            driver_options(
+                &handle,
+                generate(candidate),
+                candidate.prefill_chunk,
+                DraftPolicy::Off,
+                None,
+                None,
+            ),
             &shapes_of(&candidate, &rows, None),
             &[],
         )
@@ -1904,9 +2004,17 @@ fn planned_weight_bytes_equal_the_stored_tensor_bytes() {
     let driver = Driver::new(
         Arc::clone(&handle),
         Box::new(executor),
-        driver_options(&handle, generate(candidate), DraftPolicy::Off, None, None),
+        driver_options(
+            &handle,
+            generate(candidate),
+            candidate.prefill_chunk,
+            DraftPolicy::Off,
+            None,
+            None,
+        ),
     )
-    .unwrap();
+    .unwrap()
+    .with_single_row_prefill();
     let driver = driver.prepare(&shapes_of(&candidate, &rows, None)).unwrap();
     let live = weight(driver.live_role_bytes());
     assert!(live > 0, "the fixture carries weights");
@@ -1992,6 +2100,7 @@ fn a_recurrent_family_plans_many_rows_and_its_state_bytes_grow_with_the_sequence
                         rows: rows[0],
                         max_seq,
                     },
+                    max_seq,
                     DraftPolicy::Off,
                     None,
                     None,
@@ -2224,7 +2333,7 @@ fn smallest_candidate_bytes(
     ])
     .unwrap()
     .with_peer_group(&[DeviceId(0), DeviceId(1)]);
-    let rows = [candidate.rows];
+    let rows = row_buckets(candidate.rows);
     let planned = Planner::new(
         Arc::clone(handle),
         &targets,
@@ -2232,8 +2341,16 @@ fn smallest_candidate_bytes(
         poot_graph_plan::DeviceOptions::none_for(&targets),
     )
     .expect("a planner")
+    .with_single_row_prefill()
     .plan(
-        driver_options(handle, generate(candidate), DraftPolicy::Off, None, None),
+        driver_options(
+            handle,
+            generate(candidate),
+            candidate.prefill_chunk,
+            DraftPolicy::Off,
+            None,
+            None,
+        ),
         &shapes_of(&candidate, &rows, None),
         &[],
     )
@@ -3234,10 +3351,11 @@ fn engine_plan_aligns_paged_max_seq_and_domain_to_blocked_state_granule() {
         NonZeroUsize::new(600).unwrap(),
     );
     let search = candidates(&handle, &args_600);
-    let seqs: Vec<(usize, usize)> = search
+    let mut seqs: Vec<(usize, usize)> = search
         .iter()
         .map(|c| (c.rows.get(), c.max_seq.get()))
         .collect();
+    seqs.dedup();
     assert_eq!(
         seqs,
         [(2, 480), (2, 224), (2, 128), (1, 480), (1, 224), (1, 128)]
@@ -3267,4 +3385,369 @@ fn engine_plan_aligns_paged_max_seq_and_domain_to_blocked_state_granule() {
             max_seq: NonZeroUsize::new(128).unwrap(),
         }
     );
+}
+
+/// POOT-1796 SC-001: `EnginePlan::build` selects a concurrency-, LLC-, and budget-aware prefill
+/// chunk (512 when `rows > 1` with `[1, 2, 4]` decode row buckets and single-row multi-token
+/// prefill, 2048 when `rows == 1` and LLC is unconstrained, capped below 2048 when `DeviceCaps::llc`
+/// saturates), steps `prefill_chunk` down under tight memory before shrinking `max_seq` or `rows`,
+/// honors an explicit `--prefill-chunk` override, and refuses invalid overrides before opening any
+/// device (`PrefillChunkOnEncoder`, `PrefillChunkAboveMaxSeq`, `ChunkNotGranuleAligned`).
+///
+/// Mutations:
+/// - Restore fixed `PREFILL_CHUNK_TOKENS = 128`; default auto chunk assertions (`512` at `rows = 4`,
+///   `2048` at `rows = 1`) go red.
+/// - Omit per-`(rows, max_seq)` chunk halving in `domain`; the `bytes_256` budget shrinks `max_seq`
+///   to `512` instead of keeping `(rows = 4, max_seq = 1024)` at chunk `256`.
+/// - Skip `Planner::cap_auto_prefill_chunks`; the tiny-LLC `rows = 1` target prepares `2048` instead
+///   of capping to `128`.
+#[test]
+fn engine_plan_selects_budget_and_llc_aware_prefill_chunk_and_steps_chunk_down_before_max_seq_or_rows()
+ {
+    let tiny_of = |positions: u32| {
+        let path = crate::tests::write_tiny_gguf_of(positions);
+        let hdl = load_handle(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(hdl.schema().encode().is_none());
+        hdl
+    };
+    let model_4k = tiny_of(4096);
+
+    // 1a. Default `rows = None` (`rows = 4, max_seq = 4096`): prepares `[1, 2, 4]` decode buckets
+    // and caps auto prefill chunk at `512` to protect concurrent decode ITL tail latency, with 0
+    // serving-time recompilations.
+    let default_args = EngineArgs::new(BackendChoice::Wgpu, DraftPolicy::Off);
+    let (executor, _) = probe(spirv_target(), 0);
+    let (started_default, _) = build_with(
+        &default_args,
+        &model_4k,
+        executor,
+        roomy,
+        &EngineHealth::starting(),
+    );
+    let Started {
+        plan: plan_default,
+        driver: driver_default,
+    } = started_default.expect("default rows=4 max_seq=4096 builds");
+    assert_eq!(
+        plan_default.workload,
+        Workload::Generate {
+            rows: NonZeroUsize::new(4).unwrap(),
+            max_seq: NonZeroUsize::new(4096).unwrap(),
+        }
+    );
+    let rows_default: Vec<usize> = plan_default
+        .caps
+        .row_counts
+        .iter()
+        .map(|r| r.get())
+        .collect();
+    assert_eq!(rows_default, [1, 2, 4]);
+    assert_eq!(plan_default.caps.widths.last().map(|w| w.get()), Some(512));
+    assert_eq!(driver_default.stats().compiles, 0);
+    assert_eq!(
+        driver_default.stats().replayed,
+        driver_default.stats().entries_added
+    );
+
+    // 1b. Single-row (`rows = 1, max_seq = 4096`) with unknown LLC (`Calibrated::PORTABLE`)
+    // prepares up to `2048`, whereas `Calibrated::STRIX_HALO_VULKAN` (`32 MiB` LLC) caps a
+    // wide-arena model (`inter = 9728`) below `2048` via `Planner::cap_auto_prefill_chunks`.
+    let wide_dense = {
+        use poot_load::gguf::GgufValue;
+        use std::os::unix::fs::FileExt;
+        let (h, inter, vocab) = (2560u64, 9728u64, 32u64);
+        let shapes = [
+            ("token_embd.weight", vec![h, vocab]),
+            ("output.weight", vec![h, vocab]),
+            ("output_norm.weight", vec![h]),
+            ("blk.0.attn_q.weight", vec![h, h]),
+            ("blk.0.attn_k.weight", vec![h, h]),
+            ("blk.0.attn_v.weight", vec![h, h]),
+            ("blk.0.attn_output.weight", vec![h, h]),
+            ("blk.0.attn_q.bias", vec![h]),
+            ("blk.0.attn_k.bias", vec![h]),
+            ("blk.0.attn_v.bias", vec![h]),
+            ("blk.0.attn_norm.weight", vec![h]),
+            ("blk.0.ffn_norm.weight", vec![h]),
+            ("blk.0.ffn_gate.weight", vec![h, inter]),
+            ("blk.0.ffn_up.weight", vec![h, inter]),
+            ("blk.0.ffn_down.weight", vec![inter, h]),
+        ];
+        let kvs = vec![
+            ("general.architecture", GgufValue::Str("qwen2".into())),
+            ("qwen2.embedding_length", GgufValue::U32(h as u32)),
+            ("qwen2.block_count", GgufValue::U32(1)),
+            ("qwen2.attention.head_count", GgufValue::U32(20)),
+            ("qwen2.attention.head_count_kv", GgufValue::U32(20)),
+            ("qwen2.feed_forward_length", GgufValue::U32(inter as u32)),
+            ("qwen2.context_length", GgufValue::U32(4096)),
+            ("tokenizer.ggml.eos_token_id", GgufValue::U32(0)),
+            (
+                "tokenizer.ggml.tokens",
+                GgufValue::Array(
+                    (0..vocab)
+                        .map(|i| GgufValue::Str(format!("t{i}")))
+                        .collect(),
+                ),
+            ),
+            (
+                "tokenizer.ggml.merges",
+                GgufValue::Array(vec![GgufValue::Str("t0 t1".into())]),
+            ),
+        ];
+        let gstr = |out: &mut Vec<u8>, s: &str| {
+            out.extend((s.len() as u64).to_le_bytes());
+            out.extend(s.as_bytes());
+        };
+        let mut head = b"GGUF".to_vec();
+        head.extend(3u32.to_le_bytes());
+        head.extend((shapes.len() as u64).to_le_bytes());
+        head.extend((kvs.len() as u64).to_le_bytes());
+        for (k, v) in &kvs {
+            gstr(&mut head, k);
+            match v {
+                GgufValue::U32(x) => {
+                    head.extend(4u32.to_le_bytes());
+                    head.extend(x.to_le_bytes());
+                }
+                GgufValue::Str(s) => {
+                    head.extend(8u32.to_le_bytes());
+                    gstr(&mut head, s);
+                }
+                GgufValue::Array(items) => {
+                    head.extend(9u32.to_le_bytes());
+                    head.extend(8u32.to_le_bytes());
+                    head.extend((items.len() as u64).to_le_bytes());
+                    for item in items {
+                        let GgufValue::Str(s) = item else {
+                            unreachable!()
+                        };
+                        gstr(&mut head, s);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        let mut offset = 0u64;
+        for (name, ne) in &shapes {
+            offset = offset.next_multiple_of(32);
+            gstr(&mut head, name);
+            head.extend((ne.len() as u32).to_le_bytes());
+            for d in ne {
+                head.extend(d.to_le_bytes());
+            }
+            head.extend(0u32.to_le_bytes()); // F32
+            head.extend(offset.to_le_bytes());
+            offset += ne.iter().product::<u64>() * 4;
+        }
+        while !head.len().is_multiple_of(32) {
+            head.push(0);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "poot_serve_wide_qwen2_{}.gguf",
+            crate::tests::unique_fixture_suffix()
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        file.write_all_at(&head, 0).unwrap();
+        file.set_len(head.len() as u64 + offset.next_multiple_of(32))
+            .unwrap();
+        let hdl = load_handle(&path);
+        let _ = std::fs::remove_file(&path);
+        hdl
+    };
+    let single_row_args = default_args
+        .clone()
+        .with_shape(Some(NonZeroUsize::MIN), NonZeroUsize::new(4096).unwrap());
+    let mut portable_target = spirv_target();
+    gpu_caps_mut(&mut portable_target).perf_calibration =
+        poot_target::calibration::Calibrated::Portable;
+    let (executor, _) = probe(portable_target, 0);
+    let (started_single, _) = build_with(
+        &single_row_args,
+        &wide_dense,
+        executor,
+        roomy,
+        &EngineHealth::starting(),
+    );
+    let started_single = started_single.expect("rows=1 max_seq=4096 with unknown LLC builds");
+    assert_eq!(
+        started_single.plan.caps.widths.last().map(|w| w.get()),
+        Some(2048)
+    );
+
+    let (executor, _) = probe(spirv_target(), 0);
+    let (started_llc, _) = build_with(
+        &single_row_args,
+        &wide_dense,
+        executor,
+        roomy,
+        &EngineHealth::starting(),
+    );
+    let started_llc = started_llc.expect("rows=1 with 32 MiB Strix Halo LLC builds");
+    let capped_chunk = started_llc
+        .plan
+        .caps
+        .widths
+        .last()
+        .expect("prefill widths")
+        .get();
+    assert!(
+        capped_chunk < 2048,
+        "32 MiB LLC must cap wide-arena auto prefill chunk below 2048, got {capped_chunk}"
+    );
+
+    // 2. Tight-budget step-down on a generation-only model (`schema().encode().is_none()`, where
+    // prefill chunk width determines peak workspace): at `(rows = 4, max_seq = 1024)`, a budget
+    // equal to the `chunk = 256` candidate (`< bytes_512`) steps `prefill_chunk` down from `512`
+    // to `256` while preserving `rows = 4` and `max_seq = 1024`.
+    let model_1k = tiny_of(1024);
+    let args_1k = EngineArgs::new(BackendChoice::Wgpu, DraftPolicy::Off).with_shape(
+        Some(NonZeroUsize::new(4).unwrap()),
+        NonZeroUsize::new(1024).unwrap(),
+    );
+    let dom_1k = candidates(&model_1k, &args_1k);
+    assert_eq!(
+        (
+            dom_1k[0].rows.get(),
+            dom_1k[0].max_seq.get(),
+            dom_1k[0].prefill_chunk.get()
+        ),
+        (4, 1024, 512)
+    );
+    assert_eq!(
+        (
+            dom_1k[1].rows.get(),
+            dom_1k[1].max_seq.get(),
+            dom_1k[1].prefill_chunk.get()
+        ),
+        (4, 1024, 256)
+    );
+    let bytes_512 = live_total(&model_1k, &dom_1k[0]);
+    let bytes_256 = live_total(&model_1k, &dom_1k[1]);
+    assert!(
+        bytes_256 < bytes_512,
+        "smaller prefill chunk must reduce live workspace: 256={bytes_256} vs 512={bytes_512}"
+    );
+    let (executor, _) = probe(spirv_target(), 0);
+    let (fitted_256, _) = build_with(
+        &args_1k,
+        &model_1k,
+        executor,
+        |_| known(bytes_256 + SUPPORT_RESERVE_BYTES),
+        &EngineHealth::starting(),
+    );
+    let fitted_256 = fitted_256.expect("chunk=256 fits tight budget at rows=4 max_seq=1024");
+    assert_eq!(
+        fitted_256.plan.workload,
+        Workload::Generate {
+            rows: NonZeroUsize::new(4).unwrap(),
+            max_seq: NonZeroUsize::new(1024).unwrap(),
+        }
+    );
+    assert_eq!(
+        fitted_256.plan.caps.widths.last().map(|w| w.get()),
+        Some(256)
+    );
+
+    // 3a. Explicit `--prefill-chunk` override (`1024` at `rows = 4`, overriding the `512`
+    // multi-row auto cap, and `256` at `rows = 4`).
+    for explicit in [256usize, 1024] {
+        let override_args = args_1k
+            .clone()
+            .with_prefill_chunk(NonZeroUsize::new(explicit));
+        let (executor, _) = probe(spirv_target(), 0);
+        let (started_override, _) = build_with(
+            &override_args,
+            &model_1k,
+            executor,
+            roomy,
+            &EngineHealth::starting(),
+        );
+        let started_override = started_override.expect("explicit --prefill-chunk builds");
+        assert_eq!(
+            started_override.plan.caps.widths.last().map(|w| w.get()),
+            Some(explicit)
+        );
+    }
+
+    // 3b. Typed pre-device refusals on invalid `--prefill-chunk`: encoder-only model, above aligned
+    // `max_seq`, and off-granule (`chunk = 5` vs `prefill_granule = 4`).
+    let encoder = crate::tests::encoder_routes::encoder_handle(None);
+    let (executor, _) = probe(spirv_target(), 0);
+    let (refused_encoder, opened_enc) = build_with(
+        &default_args
+            .clone()
+            .with_prefill_chunk(NonZeroUsize::new(128)),
+        &encoder,
+        executor,
+        roomy,
+        &EngineHealth::starting(),
+    );
+    assert!(
+        matches!(refused_encoder, Err(StartupError::PrefillChunkOnEncoder)),
+        "expected PrefillChunkOnEncoder, got {:?}",
+        refused_encoder.err()
+    );
+    assert!(opened_enc.is_empty());
+
+    let (executor, _) = probe(spirv_target(), 0);
+    let (refused_above, opened_above) = build_with(
+        &default_args
+            .clone()
+            .with_shape(None, NonZeroUsize::new(256).unwrap())
+            .with_prefill_chunk(NonZeroUsize::new(512)),
+        &model_4k,
+        executor,
+        roomy,
+        &EngineHealth::starting(),
+    );
+    assert!(
+        matches!(
+            refused_above,
+            Err(StartupError::PrefillChunkAboveMaxSeq {
+                chunk: 512,
+                max_seq: 256,
+            })
+        ),
+        "expected PrefillChunkAboveMaxSeq, got {:?}",
+        refused_above.err()
+    );
+    assert!(opened_above.is_empty());
+
+    let mut granule_fixture = poot_models::test_support::family_fixtures::base(
+        poot_models::model::FamilyKey::new("deepseek4"),
+    );
+    granule_fixture.config["max_position_embeddings"] = serde_json::json!(256);
+    let dir = write_family_checkpoint("deepseek4_granule4", &granule_fixture);
+    let registry = poot_models::registry::Registry::builtin().expect("builtin registry");
+    let granule_handle = Arc::new(
+        ModelHandle::load(&dir, &registry, &poot_llm::driver::LoadOptions::default())
+            .expect("deepseek4 fixture loads"),
+    );
+    drop(dir);
+    let g = granule_handle.config().prefill_granule.get();
+    assert!(g > 1, "deepseek4 declares prefill_granule > 1 (got {g})");
+    let (executor, _) = probe(spirv_target(), 0);
+    let (refused_granule, opened_granule) = build_with(
+        &default_args
+            .clone()
+            .with_shape(None, NonZeroUsize::new(256).unwrap())
+            .with_prefill_chunk(NonZeroUsize::new(g + 1)),
+        &granule_handle,
+        executor,
+        roomy,
+        &EngineHealth::starting(),
+    );
+    assert!(
+        matches!(
+            refused_granule,
+            Err(StartupError::Driver(DriverError::InvalidOptions(
+                InvalidOptions::ChunkNotGranuleAligned { chunk, granule }
+            ))) if chunk == g + 1 && granule == g
+        ),
+        "expected ChunkNotGranuleAligned, got {:?}",
+        refused_granule.err()
+    );
+    assert!(opened_granule.is_empty());
 }

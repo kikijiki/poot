@@ -215,6 +215,7 @@ fn defaults_are_the_documented_ones() {
     assert_eq!(config.rate_limit_rpm, 0);
     assert_eq!(config.max_connections, 4096);
     assert_eq!((config.rows, config.max_seq.get()), (None, 4096));
+    assert_eq!(config.prefill_chunk, None);
     assert_eq!(config.max_pending_requests.get(), 256);
     assert_eq!(config.max_body_mib, 4);
     assert_eq!(config.max_image_body_mib, 64);
@@ -986,5 +987,32 @@ fn hosted_weights_and_low_ram_flags_parse_into_engine_args_and_refuse_conflicts(
     ] {
         let refused = parse(flags).expect_err(&format!("{flags:?} must fail at parse"));
         assert!(refused.contains(expected), "{flags:?}: {refused}");
+    }
+}
+
+/// POOT-1796 SC-001: `--prefill-chunk` defaults to `None`, forwards a positive integer into
+/// `EngineArgs::prefill_chunk`, and refuses zero, negative, and non-numeric values at parse.
+///
+/// Mutation: drop `.with_prefill_chunk(...)` in `startup::engine_args`, or parse `--prefill-chunk`
+/// as `usize` (accepting `0`); the assertion or zero refusal goes red.
+#[test]
+fn prefill_chunk_flag_reaches_engine_args_and_refuses_non_positive_values() {
+    assert_eq!(
+        engine_args(&config(&[]), DraftPolicy::Off).prefill_chunk,
+        None
+    );
+    let parsed = config(&["--prefill-chunk", "512"]);
+    assert_eq!(parsed.prefill_chunk, NonZeroUsize::new(512));
+    assert_eq!(
+        engine_args(&parsed, DraftPolicy::Off).prefill_chunk,
+        NonZeroUsize::new(512)
+    );
+    for flags in [
+        ["--prefill-chunk", "0"],
+        ["--prefill-chunk", "-1"],
+        ["--prefill-chunk", "many"],
+    ] {
+        let error = parse(&flags).expect_err("a non-positive prefill chunk is refused at parse");
+        assert!(error.contains(flags[1]), "{flags:?}: {error}");
     }
 }

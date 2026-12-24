@@ -599,11 +599,15 @@ mod tiny_gguf;
 /// A tiny all-F32 deepseek2-architecture GGUF (two layers, a 4-token vocabulary): a decoder the
 /// registry loads as a `ModelHandle`, the way the server loads one.
 pub(crate) fn write_tiny_gguf() -> std::path::PathBuf {
+    write_tiny_gguf_of(64)
+}
+
+pub(crate) fn write_tiny_gguf_of(positions: u32) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
         "poot_serve_deepseek2_fixture_{}.gguf",
         unique_fixture_suffix()
     ));
-    tiny_gguf::write_tiny_deepseek2_gguf(&path, 64);
+    tiny_gguf::write_tiny_deepseek2_gguf(&path, positions);
     path
 }
 

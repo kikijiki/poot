@@ -235,6 +235,14 @@ pub(crate) struct ServeConfig {
     /// before the model's own limit caps it. The memory fit may reduce it. At least 1.
     #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_SEQ, value_parser = parse_max_seq)]
     pub(crate) max_seq: NonZeroUsize,
+    /// Widest prefill piece, in tokens, of a generative model: a positive multiple of the model's prefill
+    /// granule, at most the effective `--max-seq` (after model and paged-granule alignment). Without it,
+    /// the engine plan picks a concurrency- and LLC-aware ceiling (up to 512 tokens at more than one row
+    /// so concurrent decode tail latency stays bounded, up to 2048 tokens at one row, capped by the
+    /// device's last-level cache and MoE sparsity when known) and halves it down to 128 tokens before
+    /// reducing `--max-seq` or `--rows` when device memory is tight. Refused for encoder-only models.
+    #[arg(long, value_name = "TOKENS", value_parser = parse_prefill_chunk)]
+    pub(crate) prefill_chunk: Option<NonZeroUsize>,
     /// Speculate by prompt lookup: propose the K tokens that followed the latest earlier occurrence of
     /// the sequence's last NGRAM tokens, written `NGRAM:K` (split at the first colon). Exclusive with
     /// `--draft-model`.
@@ -708,6 +716,10 @@ fn parse_rows(raw: &str) -> Result<NonZeroUsize, ConfigError> {
 
 fn parse_max_seq(raw: &str) -> Result<NonZeroUsize, ConfigError> {
     positive(raw, "the position count")
+}
+
+fn parse_prefill_chunk(raw: &str) -> Result<NonZeroUsize, ConfigError> {
+    positive(raw, "the prefill chunk")
 }
 
 fn parse_expert_pool(raw: &str) -> Result<NonZeroUsize, ConfigError> {

@@ -1233,34 +1233,10 @@ pub fn fit_prefill_chunk(
     let planner = Planner::new(Arc::clone(handle), targets, Placement::Single, devices)
         .map_err(CandidatePlanError::from)?;
     let candidates = policy.candidates();
-    let active_candidates = if policy.is_auto() && candidates.len() > 1 {
-        if let Some(llc_bytes) = target_llc_bytes(targets) {
-            let has_matrix_units = target_has_matrix_units(targets);
-            let probe = probe_tokens(candidates[0], handle.config().prefill_granule);
-            let (probe_options, prompt, row, head) = probe_plan_inputs(options, shapes, probe);
-            let probe_shapes = probe_shapes(shapes.layout, &prompt, &row, &head);
-            let max_rows = shapes
-                .rows
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(NonZeroUsize::MIN);
-            match planner.plan_workload_keeping(probe_options, Some((&probe_shapes, &[])), None) {
-                Ok((_, programs)) => extract_profile(&programs).map_or(candidates, |profile| {
-                    apply_llc_cap(
-                        candidates,
-                        Some(llc_bytes),
-                        profile,
-                        max_rows,
-                        has_matrix_units,
-                    )
-                }),
-                Err(error) if error.capacity_refusal().is_some() => candidates,
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            candidates
-        }
+    let active_candidates = if policy.is_auto() {
+        planner
+            .cap_auto_prefill_chunks(options, shapes, candidates)?
+            .0
     } else {
         candidates
     };
@@ -1313,6 +1289,8 @@ pub struct Planner {
     kernels: SharedKernels,
     /// Pool rows per routed selection when the planned drivers page their experts.
     pool: Option<NonZeroUsize>,
+    /// Whether planned drivers prepare multi-token prefill pieces one row at a time.
+    single_row_prefill: bool,
     /// The compile facts of the devices planned for ([`Planner::new`]).
     devices: DeviceOptions,
     /// The region loaders of the devices planned for whose artifacts are regions
@@ -1345,6 +1323,7 @@ impl Planner {
             placed,
             kernels: SharedKernels::new(target),
             pool: None,
+            single_row_prefill: false,
             devices,
             region_loaders: BTreeMap::new(),
         })
@@ -1377,6 +1356,65 @@ impl Planner {
     pub fn with_expert_pool(mut self, slots_per_layer: NonZeroUsize) -> Self {
         self.pool = Some(slots_per_layer);
         self
+    }
+
+    /// Plan candidates whose multi-token prefill steps prepare and execute one row at a time
+    /// ([`Driver::with_single_row_prefill`]), while decode and verify windows prepare across
+    /// `ServingShapes::rows`.
+    #[must_use]
+    pub fn with_single_row_prefill(mut self) -> Self {
+        self.single_row_prefill = true;
+        self
+    }
+
+    /// Cap descending `candidates` by the target's last-level cache (`DeviceCaps::llc_bytes`) and
+    /// the model's compiled prefill activation/MoE profile ([`PrefillChunkPolicy::Auto`] rule),
+    /// returning `(capped_candidates, weight_bytes_read, kernels_resolved)`.
+    /// Returns `(candidates, 0, 0)` when fewer than two candidates are supplied, when `llc_bytes`
+    /// is unknown, or when the probe candidate itself hits a planning capacity refusal.
+    pub fn cap_auto_prefill_chunks<'a>(
+        &self,
+        options: &DriverOptions,
+        shapes: &ServingShapes<'_>,
+        candidates: &'a [NonZeroUsize],
+    ) -> Result<(&'a [NonZeroUsize], u64, u64), CandidatePlanError> {
+        if candidates.len() <= 1 {
+            return Ok((candidates, 0, 0));
+        }
+        let targets = self.placed.targets();
+        let Some(llc_bytes) = target_llc_bytes(targets) else {
+            return Ok((candidates, 0, 0));
+        };
+        let has_matrix_units = target_has_matrix_units(targets);
+        let probe = probe_tokens(candidates[0], self.handle.config().prefill_granule);
+        let (probe_options, prompt, row, head) = probe_plan_inputs(options, shapes, probe);
+        let probe_shapes = probe_shapes(shapes.layout, &prompt, &row, &head);
+        let active_rows = if self.single_row_prefill {
+            NonZeroUsize::MIN
+        } else {
+            shapes
+                .rows
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(NonZeroUsize::MIN)
+        };
+        match self.plan_workload_keeping(probe_options, Some((&probe_shapes, &[])), None) {
+            Ok((planned, programs)) => {
+                let capped = extract_profile(&programs).map_or(candidates, |profile| {
+                    apply_llc_cap(
+                        candidates,
+                        Some(llc_bytes),
+                        profile,
+                        active_rows,
+                        has_matrix_units,
+                    )
+                });
+                Ok((capped, planned.weight_bytes_read, planned.kernels_resolved))
+            }
+            Err(error) if error.capacity_refusal().is_some() => Ok((candidates, 0, 0)),
+            Err(error) => Err(error),
+        }
     }
 
     /// Prepare `shapes` under `options` on [`PlanningDevice`]s and return what that allocated; with
@@ -1509,6 +1547,9 @@ impl Planner {
                 )?
             }
         };
+        if self.single_row_prefill {
+            driver = driver.with_single_row_prefill();
+        }
         if let Some(slots) = self.pool {
             driver = driver.with_expert_pool(slots)?;
         }
